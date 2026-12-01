@@ -108,6 +108,25 @@ Then('the second {string} says {string}', async function (sel: string, text: str
   assert((await els[1].getText()) === text, 'second element text');
 });
 
+Then(
+  'indexing {string} before awaiting it reads {string}, counts {int} and finds nothing past the end',
+  async function (sel: string, text: string, n: number) {
+    assert((await $$(sel)[1].getText()) === text, 'chained element text');
+    assert((await $$(sel).length) === n, 'chained length');
+    assert((await $$(sel)[n]) === undefined, 'past the end');
+    assert((await $$(sel)[n].isExisting()) === false, 'out-of-bounds isExisting');
+    assert((await $$(sel).at(-1).getText()) === 'three', 'negative at() index');
+    const iterated: string[] = [];
+    for await (const el of $$(sel)) iterated.push(await el.getText());
+    assert(iterated.length === n && iterated[1] === text, 'async iteration');
+  },
+);
+
+Then('a selector chained from {string} may name {string} itself', async function (scope: string, self: string) {
+  const target = await $(scope).$(`${self} .slot-target`);
+  assert((await target.getText()) === 'A', 'querySelectorAll semantics from the element');
+});
+
 Then('{string} has {int} children', async function (sel: string, n: number) {
   await expect($(sel)).toHaveChildren(n);
 });
@@ -143,6 +162,23 @@ Then('{string} is {int} by {int}', async function (sel: string, w: number, h: nu
 
 When('I press Control and a', async function () {
   await browser.keys([UNICODE_CHARACTERS.Control, 'a']);
+});
+
+When('I clear {string} the way a suite on this platform does', async function (sel: string) {
+  await $(sel).click();
+  const selectAll = process.platform === 'darwin' ? UNICODE_CHARACTERS.Command : UNICODE_CHARACTERS.Control;
+  await browser.keys([selectAll, 'a']);
+  await browser.keys([UNICODE_CHARACTERS.Backspace]);
+});
+
+// A suite tells `I open link from (seen )?mail` apart with `seen != null`,
+// as cucumber-js hands it `null` for the group that did not match.
+Then(/^a regex step (passes|leaves) its (matched )?(?:unmatched )?optional group (?:null|as text)$/, function (
+  verb: string,
+  matched: string | null,
+) {
+  if (verb === 'leaves') assert(matched === null, `unmatched group: ${JSON.stringify(matched)}`);
+  else assert(matched === 'matched ', `matched group: ${JSON.stringify(matched)}`);
 });
 
 Then('the keys log reads {string}', async function (text: string) {
@@ -304,4 +340,7 @@ Then('clicks follow WebDriver Element Click', async function () {
     message = (e as Error).message;
   }
   if (!message.includes('element click intercepted') || !message.includes('id="cover"')) throw new Error(`intercept: ${message}`);
+  // Scrolled to the panel's bottom edge, the button would sit under the sticky footer.
+  await $('#mid-panel').click();
+  if ((await $('#mid-panel').getAttribute('data-clicked')) !== 'yes') throw new Error('a button in a scrolled panel was not clicked');
 });

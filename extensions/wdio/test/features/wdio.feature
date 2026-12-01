@@ -25,6 +25,8 @@ Feature: WebdriverIO commands on ferridriver
     Then "#name" has value "Salama"
     When I add "!" to "#name"
     Then "#name" has value "Salama!"
+    When I set "#name" to "*aB3!5Q$4#%^&()_+-=[]{};:',.<>/?`~| zZ9"
+    Then "#name" has value "*aB3!5Q$4#%^&()_+-=[]{};:',.<>/?`~| zZ9"
     When I select "Beta" by visible text in "#pick"
     Then "#pick" has value "b"
     When I select attribute "data-code" "bee" in "#pick"
@@ -39,7 +41,9 @@ Feature: WebdriverIO commands on ferridriver
     And function selectors find what the function returns
     And the texts of "#list li" are "one,two,three"
     And the second "#list li" says "two"
+    And indexing "#list li" before awaiting it reads "two", counts 3 and finds nothing past the end
     And "#list" has 3 children
+    And a selector chained from "#slot-a" may name "#slot-a" itself
 
   Scenario: offsets, CSS and geometry
     When I click "#pad" at 30, 10 from its center
@@ -53,10 +57,14 @@ Feature: WebdriverIO commands on ferridriver
     When I click "#name"
     And I press Control and a
     Then the keys log reads "mod+a;"
+    When I clear "#name" the way a suite on this platform does
+    Then "#name" has value ""
 
   Scenario: execute and executeAsync spread their arguments
     Then execute returns the tag names of "#go" and "#name"
     And executeAsync doubles 21
+    And a regex step leaves its unmatched optional group null
+    And a regex step passes its matched optional group as text
 
   Scenario: frames and windows
     When I switch to the frame "#frame"

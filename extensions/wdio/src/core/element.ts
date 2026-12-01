@@ -617,11 +617,16 @@ export function findElement(selector: Selector | ((...a: never[]) => unknown), p
 
 function collectionOf(selector: string, root: Page | Frame, parent?: WdioElement): Locator {
   const lowered = lowerSelector(selector);
-  return parent && !lowered.absolute ? parent.locator.locator(lowered.selector) : root.locator(lowered.selector);
+  if (!parent || lowered.absolute) return root.locator(lowered.selector);
+  return parent.locator.locator(lowered.scoped ?? lowered.selector);
 }
 
 /** What `$$` returns: awaitable as an array, and iterable with async callbacks as webdriverio's is. */
 export type ElementArray = Promise<WdioElement[]> & {
+  readonly [index: number]: WdioElement & Promise<WdioElement | undefined>;
+  readonly length: Promise<number>;
+  at(index: number): WdioElement & Promise<WdioElement | undefined>;
+  [Symbol.asyncIterator](): AsyncIterableIterator<WdioElement>;
   map<T>(fn: (el: WdioElement, i: number) => T | Promise<T>): Promise<T[]>;
   forEach(fn: (el: WdioElement, i: number) => unknown): Promise<void>;
   filter(fn: (el: WdioElement, i: number) => unknown): Promise<WdioElement[]>;
@@ -640,15 +645,27 @@ export function findElements(selector: string | ((...a: never[]) => unknown), pa
     const origin: ElementArrayOrigin & { parent?: WdioElement } = { selector, parent };
     return Object.assign(out, origin);
   });
-  return wrapArray(resolved);
+  return wrapArray(resolved, (index) => new WdioElement(selector, parent, root, collection, index));
 }
 
-export function wrapArray(resolved: Promise<WdioElement[]>): ElementArray {
+export function wrapArray(
+  resolved: Promise<WdioElement[]>,
+  fallbackAt?: (index: number) => WdioElement,
+): ElementArray {
   const verdicts = async (fn: (el: WdioElement, i: number) => unknown) => {
     const els = await resolved;
     return { els, results: await Promise.all(els.map((el, i) => fn(el, i))) };
   };
-  return Object.assign(resolved, {
+  const array = Object.assign(resolved, {
+    at: (index: number) =>
+      chainable(
+        resolved.then((els) => els.at(index)),
+        fallbackAt && index >= 0 ? () => fallbackAt(index) : undefined,
+      ) as WdioElement & Promise<WdioElement | undefined>,
+    [Symbol.asyncIterator]: async function* (): AsyncIterableIterator<WdioElement> {
+      const els = await resolved;
+      for (const el of els) yield el;
+    },
     map: async <T>(fn: (el: WdioElement, i: number) => T | Promise<T>) => (await verdicts(fn)).results as T[],
     forEach: async (fn: (el: WdioElement, i: number) => unknown) => {
       await verdicts(fn);
@@ -663,5 +680,21 @@ export function wrapArray(resolved: Promise<WdioElement[]>): ElementArray {
     },
     some: async (fn: (el: WdioElement, i: number) => unknown) => (await verdicts(fn)).results.some(Boolean),
     every: async (fn: (el: WdioElement, i: number) => unknown) => (await verdicts(fn)).results.every(Boolean),
+  });
+  // webdriverio's chainable array answers `$$(s)[i]` with that element, still
+  // chainable, or `undefined` past the end, and `$$(s).length` with the count.
+  return new Proxy(array, {
+    get(target, prop) {
+      if (typeof prop === 'string' && /^\d+$/.test(prop)) {
+        const idx = Number(prop);
+        return chainable(
+          target.then((els) => els[idx]),
+          fallbackAt ? () => fallbackAt(idx) : undefined,
+        );
+      }
+      if (prop === 'length') return target.then((els) => els.length);
+      const value: unknown = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+    },
   }) as ElementArray;
 }

@@ -1046,6 +1046,7 @@ fn step_param_to_jsarg(p: &StepParam) -> JsArg {
       type_name: type_name.clone(),
       raw: value.clone(),
     },
+    StepParam::Absent => JsArg::Null,
   }
 }
 

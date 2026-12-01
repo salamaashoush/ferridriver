@@ -327,6 +327,43 @@ pub fn provided_externals() -> Vec<String> {
     .collect()
 }
 
+/// What each served specifier's provider file exports, so the bundler binds an
+/// import of a name the provider lacks to `undefined`, as a per-file transpiler
+/// running under Node would. A provider whose exports cannot be listed is left out.
+#[must_use]
+pub fn provided_export_names() -> Vec<(String, Vec<String>)> {
+  let table = crate::provided_modules::provided_modules();
+  table
+    .specifiers()
+    .into_iter()
+    .filter_map(|specifier| {
+      let names = export_names_of(&table.get(specifier)?.file)?;
+      Some((specifier.to_string(), names))
+    })
+    .collect()
+}
+
+fn export_names_of(file: &std::path::Path) -> Option<Vec<String>> {
+  type Listed = rustc_hash::FxHashMap<std::path::PathBuf, (u64, Option<Vec<String>>)>;
+  static LISTED: std::sync::LazyLock<std::sync::RwLock<Listed>> = std::sync::LazyLock::new(Default::default);
+
+  let stamp = ferrijs_bundle::source_stamp(file)?;
+  {
+    let listed = LISTED.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, names)) = listed.get(file)
+      && *at == stamp
+    {
+      return names.clone();
+    }
+  }
+  let names = ferrijs_bundle::module_export_names(file);
+  LISTED
+    .write()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .insert(file.to_path_buf(), (stamp, names.clone()));
+  names
+}
+
 /// The loader pair for package-provided specifiers, chained after the
 /// runtime's native table.
 ///

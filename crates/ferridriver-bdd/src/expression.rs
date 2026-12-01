@@ -255,13 +255,17 @@ pub fn extract_params_with_custom(
   let mut params = Vec::with_capacity(types.len());
 
   for info in infos {
-    let cap = match &info.slot {
-      ParamSlot::Positional(index) => captures.get(*index).map_or("", |m| m.as_str()),
-      ParamSlot::Named(names) => names
-        .iter()
-        .find_map(|name| captures.name(name))
-        .map_or("", |m| m.as_str()),
+    let matched = match &info.slot {
+      ParamSlot::Positional(index) => captures.get(*index),
+      ParamSlot::Named(names) => names.iter().find_map(|name| captures.name(name)),
     };
+    // Only a raw regular expression can leave a group out of a match; every
+    // cucumber-expression parameter takes part in it.
+    if matched.is_none() {
+      params.push(StepParam::Absent);
+      continue;
+    }
+    let cap = matched.map_or("", |m| m.as_str());
 
     let param = match &info.ty {
       ParamType::String => StepParam::String(cap.to_string()),
@@ -302,6 +306,31 @@ pub fn extract_params_with_custom(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn an_optional_regex_group_that_did_not_match_is_absent() {
+    let regex = regex::Regex::new(r"^I open link from (seen )?mail with (.*)$").unwrap();
+    let infos = vec![
+      ParamInfo::positional(ParamType::Word, 0, 1),
+      ParamInfo::positional(ParamType::Word, 1, 2),
+    ];
+    let types = vec![ParamType::Word; 2];
+    let extract = |text: &str| extract_params(&regex.captures(text).unwrap(), &types, &infos).unwrap();
+
+    let unseen = extract("I open link from mail with Please Sign");
+    assert!(matches!(unseen[0], StepParam::Absent), "{unseen:?}");
+    assert!(matches!(&unseen[1], StepParam::Word(s) if s == "Please Sign"));
+
+    let seen = extract("I open link from seen mail with Please Sign");
+    assert!(matches!(&seen[0], StepParam::Word(s) if s == "seen "), "{seen:?}");
+
+    let empty = extract("I open link from mail with ");
+    assert!(matches!(empty[0], StepParam::Absent), "{empty:?}");
+    assert!(
+      matches!(&empty[1], StepParam::Word(s) if s.is_empty()),
+      "a matched empty capture is an empty string, not Absent: {empty:?}"
+    );
+  }
 
   #[test]
   fn compile_simple_string() {

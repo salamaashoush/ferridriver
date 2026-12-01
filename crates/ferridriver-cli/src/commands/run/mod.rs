@@ -618,7 +618,7 @@ impl Drop for TmpEntryGuard {
   }
 }
 
-/// Resolve the rolldown entry path + bundler cwd for a module-mode run.
+/// Resolve the bundler entry path + cwd for a module-mode run.
 /// File inputs bundle in place (imports resolve against the file's dir);
 /// inline sources are written to a temp `.ts` entry in `cwd` so relative
 /// imports resolve against `cwd`, cleaned up via the returned guard.
@@ -629,16 +629,47 @@ fn bundle_entry(
 ) -> anyhow::Result<(std::path::PathBuf, std::path::PathBuf, Option<TmpEntryGuard>)> {
   match origin {
     ScriptOrigin::File(p) => {
-      let dir = p
+      // The bundler resolves the entry against the directory it is handed, not the
+      // process's, so a relative entry must be anchored here first.
+      let entry = cwd.join(p);
+      let dir = entry
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .map_or_else(|| cwd.to_path_buf(), std::path::Path::to_path_buf);
-      Ok((p.clone(), dir, None))
+      Ok((entry, dir, None))
     },
     ScriptOrigin::Inline => {
       let entry = cwd.join(format!(".ferridriver-run-{}.ts", std::process::id()));
       std::fs::write(&entry, source).map_err(|e| anyhow::anyhow!("write temp entry {}: {e}", entry.display()))?;
       Ok((entry.clone(), cwd.to_path_buf(), Some(TmpEntryGuard(entry))))
     },
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{ScriptOrigin, bundle_entry};
+  use std::path::Path;
+
+  #[test]
+  fn a_relative_entry_is_anchored_at_the_cwd_once() {
+    let cwd = Path::new("/work/project");
+    let origin = ScriptOrigin::File("pkgs/app/src/main.ts".into());
+
+    let (entry, dir, tmp) = bundle_entry(&origin, "", cwd).expect("entry");
+
+    assert_eq!(entry, Path::new("/work/project/pkgs/app/src/main.ts"));
+    assert_eq!(dir, Path::new("/work/project/pkgs/app/src"));
+    assert!(tmp.is_none());
+  }
+
+  #[test]
+  fn an_absolute_entry_is_used_as_given() {
+    let origin = ScriptOrigin::File("/elsewhere/main.ts".into());
+
+    let (entry, dir, _) = bundle_entry(&origin, "", Path::new("/work/project")).expect("entry");
+
+    assert_eq!(entry, Path::new("/elsewhere/main.ts"));
+    assert_eq!(dir, Path::new("/elsewhere"));
   }
 }

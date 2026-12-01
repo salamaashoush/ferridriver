@@ -106,6 +106,8 @@ impl BundlerEnv {
   /// The bundler's own options, with the package-provided specifiers as
   /// externals.
   fn options(&self) -> BundlerOptions {
+    let externals = crate::bindings::native_modules::provided_externals();
+    let shared_realm = !externals.is_empty() || MULTI_GRAPH_REALM.load(std::sync::atomic::Ordering::Acquire);
     BundlerOptions {
       alias: self.alias.clone(),
       virtual_modules: self.virtual_modules.clone(),
@@ -113,10 +115,30 @@ impl BundlerEnv {
       main_fields: self.main_fields.clone(),
       alias_fields: self.alias_fields.clone(),
       tsconfig: self.tsconfig.clone(),
-      externals: crate::bindings::native_modules::provided_externals(),
+      externals,
       shim_missing_exports: self.shim_missing_exports,
+      // Keep per-importer export pruning on for single-graph realms (so unused
+      // barrel exports are skipped), and turn it off once extensions, providers,
+      // or multiple script graphs share a realm: QuickJS links by module name,
+      // so the first copy loaded serves every graph.
+      prune_unused_exports: !shared_realm,
+      external_exports: if self.shim_missing_exports {
+        crate::bindings::native_modules::provided_export_names()
+      } else {
+        Vec::new()
+      },
     }
   }
+}
+
+/// Set once the host knows multiple compiled graphs (extensions, providers,
+/// or test + script bundles) will share a `QuickJS` realm.
+static MULTI_GRAPH_REALM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Record that this process links more than one compiled module graph into a
+/// single realm, disabling per-graph unused-export pruning.
+pub fn mark_multi_graph_realm() {
+  MULTI_GRAPH_REALM.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Process-global bundler environment, installed once by the host (CLI /
@@ -797,6 +819,9 @@ pub async fn compile_and_extract_extensions(
   groups: &[Vec<PathBuf>],
   policy: &ferridriver_config::ExtensionPolicyConfig,
 ) -> (Vec<CompiledExtension>, Vec<(PathBuf, ScriptError)>) {
+  if !groups.is_empty() {
+    mark_multi_graph_realm();
+  }
   let shims_fp = match bundle_env_fingerprint() {
     Ok(fp) => fp,
     Err(e) => {
