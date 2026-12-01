@@ -451,6 +451,11 @@ test-bdd *args:
   cargo build --locked --bin ferridriver --bin ferridriver-fixtures
   ./target/debug/ferridriver bdd --headless {{args}} tests/features/
 
+# The WebdriverIO extension's own suite, against its static fixture.
+test-wdio *args:
+  cargo build --locked --bin ferridriver
+  cd extensions/wdio/test && ../../../target/debug/ferridriver bdd --no-inherit --headless {{args}}
+
 # Bump version everywhere, commit, tag, and push to trigger release CI.
 # Usage: just release 0.3.0
 release version:

@@ -19,7 +19,7 @@
           { "text": "Auto-waiting", "link": "/concepts/auto-waiting" },
           { "text": "Fixtures", "link": "/concepts/fixtures" },
           { "text": "Parallelism", "link": "/concepts/parallelism-and-isolation" },
-          { "text": "Migrating from Playwright", "link": "/concepts/migrating-from-playwright" }
+          { "text": "Migrating from Playwright", "link": "/concepts/migrating-from-playwright" },{"text":"Migrating from WebdriverIO","link":"/concepts/migrating-from-webdriverio"}
         ]
       }
     ],
