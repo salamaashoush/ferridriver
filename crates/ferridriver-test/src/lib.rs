@@ -148,7 +148,6 @@ fn install_harness_debug(
 /// Entry point called by `main!()`. Parses CLI args, loads config,
 /// discovers tests, and runs them, and returns the run's exit status
 /// for `main` to hand back to the process.
-#[must_use]
 pub fn run_harness() -> std::process::ExitCode {
   logging::init_from_env();
 
