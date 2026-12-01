@@ -1,0 +1,24 @@
+{
+  "name": "ferridriver-wdio",
+  "version": "0.8.1",
+  "private": true,
+  "description": "Runs WebdriverIO 7 + Cucumber suites on ferridriver: browser, $, $$, expect-webdriverio and @testing-library/webdriverio over Playwright locators.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "ferridriver": {
+    "apiVersion": 2,
+    "name": "ferridriver-wdio",
+    "entries": [{ "path": "./src/install.ts", "hosts": ["bdd"] }],
+    "provides": {
+      "modules": {
+        "ferridriver-wdio": "./src/core/index.ts",
+        "webdriverio": "./src/modules/webdriverio.ts",
+        "@wdio/globals": "./src/modules/globals.ts",
+        "expect-webdriverio": "./src/modules/expect-webdriverio.ts",
+        "@wdio/utils": "./src/modules/wdio-utils.ts",
+        "@testing-library/webdriverio": "./src/modules/testing-library.ts",
+        "@wdio/cucumber-framework": "./src/modules/cucumber-framework.ts"
+      }
+    }
+  }
+}

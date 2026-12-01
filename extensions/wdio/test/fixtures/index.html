@@ -1,0 +1,52 @@
+<!doctype html>
+<html>
+<head>
+  <title>WDIO shim fixture</title>
+  <style>
+    #hidden { display: none; }
+    #faded { opacity: 0; }
+    #pad { position: absolute; left: 400px; top: 40px; width: 200px; height: 100px; background: rgb(10, 20, 30); }
+    #far { margin-top: 3000px; }
+    .brand { background-color: rgb(255, 0, 128); }
+    @keyframes pulse { from { transform: scale(1); } to { transform: scale(1.05); } }
+    #pulsing { animation: pulse 0.3s infinite alternate; }
+    #covered { position: relative; }
+    #cover { position: absolute; top: 0; left: 0; width: 120px; height: 40px; background: rgba(0,0,0,0.1); }
+  </style>
+</head>
+<body>
+  <h1 data-testid="heading">Fixture</h1>
+  <a href="/other.html">Other page</a>
+  <button id="go" aria-label="Go now" aria-describedby="go-help" onclick="document.getElementById('out').textContent = 'clicked'">Go</button>
+  <span id="go-help">Runs it</span>
+  <button id="disabled" disabled>Nope</button>
+  <p id="out"></p>
+  <p id="mixed">Save <b>now</b></p>
+  <label for="name">Your name</label>
+  <input id="name" placeholder="Type a name" value="initial">
+  <input id="file" type="file">
+  <select id="pick">
+    <option value="a">Alpha</option>
+    <option value="b" data-code="bee">Beta</option>
+  </select>
+  <input id="check" type="checkbox">
+  <div id="hidden">secret</div>
+  <div id="faded">invisible</div>
+  <div id="pad" class="brand target"></div>
+  <p id="keys"></p>
+  <button id="pulsing" onclick="this.dataset.clicked='yes'">Pulsing</button>
+  <div id="covered"><button id="under">Under</button><div id="cover"></div></div>
+  <ul id="list"><li>one</li><li>two</li><li>three</li></ul>
+  <iframe id="frame" name="inner" src="/frame.html"></iframe>
+  <div id="far">far away</div>
+  <script>
+    document.getElementById('pad').addEventListener('mousedown', (e) => {
+      const r = e.currentTarget.getBoundingClientRect();
+      e.currentTarget.dataset.at = `${Math.round(e.clientX - r.left)},${Math.round(e.clientY - r.top)}`;
+    });
+    document.getElementById('name').addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && !['Control', 'Meta'].includes(e.key)) document.getElementById('keys').textContent += `mod+${e.key};`;
+    });
+  </script>
+</body>
+</html>
