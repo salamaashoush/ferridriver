@@ -14,7 +14,9 @@
   },
   "files": [
     "index.d.ts",
-    "script.d.ts"
+    "script.d.ts",
+    "cucumber.d.ts",
+    "bdd.d.ts"
   ],
   "dependencies": {
     "@types/node": "*"

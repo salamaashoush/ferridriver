@@ -27,7 +27,7 @@ pub type CompiledBundle = ferrijs::CompiledModule;
 /// resolution controls) plus the `[test].tsconfig` selection. Applied to
 /// EVERY bundle ferridriver produces -- BDD step files, extensions,
 /// `ferridriver run` scripts.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct BundlerEnv {
   /// `specifier -> absolute shim file path`. The shim is bundled and
   /// transpiled like any other source (so `.ts` works) and lands in the
@@ -44,6 +44,14 @@ pub struct BundlerEnv {
   /// The tsconfig whose `paths` / `baseUrl` govern resolution. `None`
   /// leaves rolldown's per-module upward discovery in place.
   pub tsconfig: Option<PathBuf>,
+  /// See `BundlerConfig::shim_missing_exports`.
+  pub shim_missing_exports: bool,
+}
+
+impl Default for BundlerEnv {
+  fn default() -> Self {
+    Self::from_config(&ferridriver_config::BundlerConfig::default(), Path::new(""))
+  }
 }
 
 impl BundlerEnv {
@@ -72,6 +80,7 @@ impl BundlerEnv {
       main_fields: cfg.main_fields.clone(),
       alias_fields: cfg.alias_fields.clone(),
       tsconfig: None,
+      shim_missing_exports: cfg.shim_missing_exports,
     }
   }
 
@@ -105,6 +114,7 @@ impl BundlerEnv {
       alias_fields: self.alias_fields.clone(),
       tsconfig: self.tsconfig.clone(),
       externals: crate::bindings::native_modules::provided_externals(),
+      shim_missing_exports: self.shim_missing_exports,
     }
   }
 }
@@ -971,6 +981,19 @@ async fn extract_per_host(
   let last_miss = miss_idx.last().copied().unwrap_or(0);
   let mut snapshots: FxHashMap<usize, ExtensionSnapshot> = FxHashMap::default();
   for (host, rt) in contexts {
+    let providers: Vec<(String, Arc<[u8]>)> = (0..=last_miss)
+      .filter_map(|i| {
+        let (bytecode, label) = match &slots[i] {
+          Slot::Hit(hit) => (Arc::clone(&hit.bytecode), hit.module_name.clone()),
+          Slot::Miss { .. } => (Arc::clone(emitted.get(&i)?), extension_module_name(&groups[i])),
+          Slot::Failed(_) => return None,
+        };
+        crate::provided_modules::is_provided_specifier(&label).then_some((label, bytecode))
+      })
+      .collect();
+    if let Err(e) = stage_providers(rt, providers).await {
+      tracing::warn!(target: "ferridriver::extensions", host = host.as_str(), error = %e.message, "extension.extract.stage_failed");
+    }
     for i in 0..=last_miss {
       let (bytecode, label, is_miss) = match &slots[i] {
         Slot::Hit(hit) => (Arc::clone(&hit.bytecode), hit.module_name.clone(), false),
@@ -1228,6 +1251,18 @@ async fn extraction_hosts(
 /// The evaluation matters even for a file whose registrations are
 /// already cached: the files after it must see the world a session
 /// would have given them.
+/// Stage every provider in an extraction realm, as a session does, so a
+/// provider importing another links against it rather than a stub.
+async fn stage_providers(rt: &ferrijs::Runtime, providers: Vec<(String, Arc<[u8]>)>) -> Result<(), ScriptError> {
+  ferrijs::vm_with!(rt.handle() => |ctx| {
+    for (specifier, bytecode) in providers {
+      crate::bindings::native_modules::stage_provider(&ctx, &specifier, bytecode);
+    }
+    Ok::<(), ScriptError>(())
+  })
+  .await?
+}
+
 async fn eval_and_slice(rt: &ferrijs::Runtime, bytecode: &[u8], label: &str) -> Result<HostRegistrations, ScriptError> {
   let bytecode = bytecode.to_vec();
   let label = label.to_string();
@@ -1243,6 +1278,13 @@ async fn eval_and_slice(rt: &ferrijs::Runtime, bytecode: &[u8], label: &str) -> 
     ferrijs::console_fmt::install_console(&ctx, Arc::clone(&console))
       .map_err(|e| ScriptError::internal(format!("install console: {e}")))?;
 
+    // A provider an earlier file imported has loaded and evaluated
+    // already; evaluating its bytecode again would make a second instance.
+    if crate::provided_modules::is_provided_specifier(&label)
+      && crate::bindings::native_modules::take_staged_provider(&ctx, &label).is_none()
+    {
+      return Ok(HostRegistrations::default());
+    }
     let marks = crate::bindings::registry::registry_marks(&ctx)?;
     let evaled = ferrijs::eval_bytecode(&ctx, &bytecode, &label).await;
     for entry in console.drain() {

@@ -79,6 +79,9 @@ pub struct ScriptEngineConfig {
   /// Empty ⇒ `sidecars.connect` rejects every name. Connecting is by name only
   /// (no arbitrary spawn from the sandbox).
   pub sidecars: Vec<crate::sidecar::SidecarSpec>,
+  /// Where `sidecars.connect` keeps its live transports. `None` gives the
+  /// session a pool of its own.
+  pub sidecar_pool: Option<crate::bindings::SidecarPool>,
   /// When set, `console.*` calls stream to this sink as they happen and
   /// `ScriptResult.console` stays empty. `None` (the default) keeps the
   /// buffered form every machine consumer reads.
@@ -121,6 +124,7 @@ impl Default for ScriptEngineConfig {
       max_session_vms: DEFAULT_MAX_SESSION_VMS,
       session_idle_ttl: Some(DEFAULT_SESSION_IDLE_TTL),
       sidecars: Vec::new(),
+      sidecar_pool: None,
       console_sink: None,
       secrets: ferridriver::response::Secrets::default(),
       artifacts_budget: None,
@@ -565,6 +569,7 @@ struct FerridriverExtension {
   session: Option<String>,
   extensions: Vec<crate::bindings::ExtensionBinding>,
   sidecars: Vec<crate::sidecar::SidecarSpec>,
+  sidecar_pool: Option<crate::bindings::SidecarPool>,
   test_debug: Option<Arc<dyn crate::bindings::TestDebugControl>>,
   script_id: Option<String>,
   fetch: Arc<crate::bindings::net_policy::SessionFetch>,
@@ -600,6 +605,7 @@ impl ferrijs::Extension for FerridriverExtension {
     let session = self.session.clone();
     let extensions = self.extensions.clone();
     let sidecars = self.sidecars.clone();
+    let sidecar_pool = self.sidecar_pool.clone();
     let test_debug = self.test_debug.clone();
     let script_id = self.script_id.clone();
     let fetch = Arc::clone(&self.fetch);
@@ -679,7 +685,7 @@ impl ferrijs::Extension for FerridriverExtension {
 
       // `sidecars.connect(name)` -- declared external processes driven over
       // fd 3/4. Connect is by declared name only; no arbitrary spawn.
-      crate::bindings::install_sidecars(&ctx, &sidecars)?;
+      crate::bindings::install_sidecars(&ctx, &sidecars, sidecar_pool)?;
 
       crate::bindings::runtime::install_host(&ctx, host.as_str())?;
       crate::bindings::runtime::install_totp(&ctx)?;
@@ -785,6 +791,7 @@ impl Session {
             ..spec.clone()
           })
           .collect(),
+        sidecar_pool: config.sidecar_pool.clone(),
         test_debug: config.test_debug.clone(),
         script_id: config.script_id.clone(),
         fetch: Arc::clone(&fetch),

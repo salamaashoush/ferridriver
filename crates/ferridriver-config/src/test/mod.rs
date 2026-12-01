@@ -38,6 +38,22 @@ pub enum StableCheck {
   Frame,
 }
 
+/// How long a BDD step VM lives (`[test] isolate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BddIsolation {
+  /// One VM per worker for every file it runs, as cucumber-js shares one
+  /// process.
+  #[default]
+  Worker,
+  /// One VM per feature file, as `WebdriverIO`'s cucumber framework gives
+  /// each spec file a worker process.
+  Feature,
+  /// One VM per scenario, as `WebdriverIO` does once a suite splits every
+  /// scenario into a spec file of its own to run them in parallel.
+  Scenario,
+}
+
 /// Test runner configuration.
 #[expect(
   clippy::struct_excessive_bools,
@@ -156,6 +172,9 @@ pub struct TestConfig {
   /// a built-in expression that also matches one of its lines is an
   /// Ambiguous failure it cannot fix from its own source.
   pub builtin_steps: bool,
+  /// How long a JS/TS step VM lives: module state, and `BeforeAll` /
+  /// `AfterAll`, start fresh with each one.
+  pub isolate: BddIsolation,
   pub order: String,
   pub language: Option<String>,
   /// Cucumber `--world-parameters`: JSON exposed to every scenario as
@@ -295,6 +314,7 @@ impl Default for TestConfig {
       strict: true,
       examples_title_format: None,
       builtin_steps: true,
+      isolate: BddIsolation::Worker,
       order: "defined".into(),
       language: None,
       world_parameters: serde_json::Value::Null,

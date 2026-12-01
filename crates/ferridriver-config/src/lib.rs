@@ -447,6 +447,7 @@ pub enum ExtensionCommandsCeiling {
 /// conditions = ["browser"]
 /// mainFields = ["module", "main"]
 /// aliasFields = [["browser"]]
+/// shimMissingExports = true
 ///
 /// [bundler.alias]
 /// "@wdio/utils" = "./shims/wdio-utils.ts"
@@ -485,6 +486,13 @@ pub struct BundlerConfig {
   /// `exports`. Each entry is a field path, so `[["browser"]]` selects
   /// the top-level `browser` field. Empty by default.
   pub alias_fields: Vec<Vec<String>>,
+  /// Bind an import of a name its module does not export to `undefined`
+  /// rather than failing the bundle. On by default: a TypeScript file
+  /// that re-exports a type with plain `export { T } from` loads under
+  /// Playwright and every other per-file transpiler, which leave the
+  /// re-export for `CommonJS` to read as `undefined`. Off makes such an
+  /// import a bundle error naming the module and the name.
+  pub shim_missing_exports: bool,
 }
 
 impl Default for BundlerConfig {
@@ -495,6 +503,7 @@ impl Default for BundlerConfig {
       conditions: Vec::new(),
       main_fields: vec!["module".to_string(), "main".to_string()],
       alias_fields: Vec::new(),
+      shim_missing_exports: true,
     }
   }
 }

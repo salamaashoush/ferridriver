@@ -372,6 +372,7 @@ export interface FerridriverTestConfig {
   globalTimeout?: unknown;
   hasBdd?: unknown;
   ignoreSnapshots?: unknown;
+  isolate?: unknown;
   language?: unknown;
   maxFailures?: unknown;
   maxParallelProjects?: unknown;

@@ -470,6 +470,7 @@ The `TestConfig` Rust type is the canonical reference. Notable fields:
 | `order`                | enum      | `defined` | `defined` / `random[:SEED]` (BDD) |
 | `language`             | string?   | none    | Default Gherkin keyword language |
 | `worldParameters`      | JSON      | `{}`    | Passed to JS `this.parameters` (BDD) |
+| `isolate`              | string    | `"worker"` | How long a JS/TS step VM lives, with its module state and `BeforeAll`/`AfterAll`: `"worker"` (one per worker, as cucumber-js), `"feature"` (one per feature file, as WebdriverIO runs each spec file in its own worker) or `"scenario"` (one per scenario, as WebdriverIO does when it splits scenarios into spec files to run them in parallel) (BDD) |
 | `features`             | `Vec<String>` | `[]` | Feature file globs (BDD) |
 | `steps`                | `Vec<String>` | `[]` | JS / TS step file globs (BDD) |
 | `tsconfig`             | path?     | none    | Pins the tsconfig whose `paths` / `baseUrl` govern bundling for the whole graph. Unset leaves rolldown's per-module upward discovery of `tsconfig.json`, so this is what selects a config discovery would not find (`tsconfig.test.json`). A path naming no file fails the bundle. |
@@ -584,6 +585,7 @@ extensions and `ferridriver run` scripts.
 conditions = ["browser"]
 mainFields = ["module", "main"]
 aliasFields = [["browser"]]
+shimMissingExports = true
 
 [bundler.alias]
 "@wdio/utils" = "./shims/wdio-utils.ts"
@@ -599,6 +601,7 @@ aliasFields = [["browser"]]
 | `conditions`     | `Vec<String>` | `[]`    | Extra `exports` / `imports` condition names, APPENDED to the base set (`default`, plus `import` or `require` per import kind). A package's `browser` branch is taken only when `"browser"` is listed |
 | `mainFields`     | `Vec<String>` | `["module", "main"]` | `package.json` fields consulted when no `exports` entry matches. An empty list disables main-field resolution, which leaves such a package unresolvable |
 | `aliasFields`    | `Vec<Vec<String>>` | `[]` | `package.json` fields holding a legacy path-remapping OBJECT (`{"./node.js": "./browser.js"}`) — a different mechanism from a `browser` condition inside `exports`. `[["browser"]]` selects the top-level `browser` field |
+| `shimMissingExports` | `bool` | `true` | An import of a name its module does not export reads `undefined` instead of failing the bundle. TypeScript that re-exports a type with plain `export { T } from` relies on it, as it loads under Playwright and every per-file transpiler. `false` makes it a bundle error naming the module and the name |
 
 Every one of these participates in the bytecode cache key, and the
 governing tsconfig is tracked as a bundle input, so changing a condition

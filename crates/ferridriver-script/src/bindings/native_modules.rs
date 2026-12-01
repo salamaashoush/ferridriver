@@ -36,12 +36,18 @@ const FERRIDRIVER_MODULE_NAMES: &[&str] = &[
   "@playwright/test",
   "playwright/test",
   "@cucumber/cucumber",
+  // cucumber-js published as `cucumber` until 7.0; suites written then
+  // still import the old name.
+  "cucumber",
 ];
 
 /// Specifiers ferridriver serves that are ONE module under several
 /// names. The standard library's own table carries the same information for the Node
 /// modules (`url` / `node:url`, ...).
-const FERRIDRIVER_SPECIFIER_GROUPS: &[&[&str]] = &[&["@ferridriver/test", "@playwright/test", "playwright/test"]];
+const FERRIDRIVER_SPECIFIER_GROUPS: &[&[&str]] = &[
+  &["@ferridriver/test", "@playwright/test", "playwright/test"],
+  &["@cucumber/cucumber", "cucumber"],
+];
 
 /// Specifier namespaces no package may claim, beyond the ones the
 /// runtime already serves.
@@ -277,7 +283,7 @@ pub fn register(registry: &mut ModuleRegistry) -> Result<(), String> {
     test_namespace,
   ))?;
   registry.register(NativeModule::new::<CucumberModule, _>(
-    ["@cucumber/cucumber"],
+    ["@cucumber/cucumber", "cucumber"],
     cucumber_namespace,
   ))?;
   for prefix in RESERVED_PREFIXES {
@@ -361,6 +367,15 @@ impl Loader for ProvidedLoader {
     _attributes: Option<ImportAttributes<'js>>,
   ) -> rquickjs::Result<Module<'js>> {
     if crate::provided_modules::is_provided_specifier(path) {
+      if let Some(bytecode) = take_staged_provider(ctx, path) {
+        // SAFETY: staged bytecode is a provider's own `Module::write`
+        // output, from this rquickjs/QuickJS build or from the cache
+        // whose ABI tag guarantees one; the same precondition
+        // `install_one_extension` relies on.
+        #[expect(unsafe_code, reason = "rquickjs declares loading module bytecode unsafe")]
+        let module = unsafe { Module::load(ctx.clone(), &bytecode) };
+        return module;
+      }
       return Module::declare(ctx.clone(), path, "export {};\n");
     }
     Err(rquickjs::Error::new_loading(path))
@@ -435,6 +450,37 @@ fn fd_prop<'js>(ctx: &Ctx<'js>, name: &str) -> rquickjs::Result<Value<'js>> {
 ///
 /// Propagates the underlying property reads; `None` for a specifier no
 /// native module serves.
+/// Provider bytecode a VM holds but has not loaded yet, by specifier.
+///
+/// Providers import one another, and a provider evaluated before the one
+/// it imports would link against the loader's empty stub. Staging every
+/// provider first lets the loader load an imported one on demand, so
+/// `QuickJS` evaluates it ahead of its importer whatever order the
+/// providers were listed in.
+#[derive(rquickjs::JsLifetime)]
+struct StagedProviders(std::cell::RefCell<rustc_hash::FxHashMap<String, std::sync::Arc<[u8]>>>);
+
+/// Hand a VM a provider's bytecode, to be loaded the first time its
+/// specifier is imported or installed.
+pub fn stage_provider(ctx: &Ctx<'_>, specifier: &str, bytecode: std::sync::Arc<[u8]>) {
+  if ctx.userdata::<StagedProviders>().is_none() {
+    let _ = ctx.store_userdata(StagedProviders(std::cell::RefCell::new(
+      rustc_hash::FxHashMap::default(),
+    )));
+  }
+  if let Some(ud) = ctx.userdata::<StagedProviders>() {
+    ud.0.borrow_mut().insert(specifier.to_string(), bytecode);
+  }
+}
+
+/// Take a staged provider's bytecode, so it loads exactly once. `None`
+/// once it has loaded, which is how an installer knows an importer
+/// already pulled it in.
+#[must_use]
+pub fn take_staged_provider(ctx: &Ctx<'_>, specifier: &str) -> Option<std::sync::Arc<[u8]>> {
+  ctx.userdata::<StagedProviders>()?.0.borrow_mut().remove(specifier)
+}
+
 /// Namespaces of the package-provided modules this VM has evaluated,
 /// keyed by specifier. What `require('<specifier>')` answers, since it
 /// is synchronous and cannot await a dynamic import.
@@ -694,6 +740,9 @@ const CUCUMBER_EXPORTS: &[&str] = &[
   "setDefinitionFunctionWrapper",
   "setWorldConstructor",
   "setParallelCanAssign",
+  "World",
+  "Status",
+  "DataTable",
 ];
 
 fn cucumber_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {

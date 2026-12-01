@@ -102,6 +102,9 @@ pub(crate) struct StepReg {
   /// `None` when that parameter is a plain identifier (the cucumber
   /// World style) or a rest pattern, which names nothing resolvable.
   pub(crate) requested: Option<Vec<String>>,
+  /// The body's declared parameter count (`fn.length`), which decides
+  /// whether it takes the World first or cucumber-js's bare arguments.
+  pub(crate) arity: usize,
 }
 
 pub(crate) struct HookReg {
@@ -115,6 +118,8 @@ pub(crate) struct HookReg {
   /// Fixture names destructured from the body's first parameter (see
   /// [`StepReg::requested`]).
   pub(crate) requested: Option<Vec<String>>,
+  /// See [`StepReg::arity`].
+  pub(crate) arity: usize,
 }
 
 pub(crate) struct ParamTypeReg {

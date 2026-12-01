@@ -121,7 +121,9 @@ impl Dispatcher {
       hooks: Arc::clone(&retry.hooks),
       suite_mode: retry.suite_mode,
     };
-    let item = if retry.suite_mode == SuiteMode::Serial {
+    let item = if retry.suite_mode == SuiteMode::Parallel {
+      WorkItem::Single(Box::new(assignment))
+    } else {
       let mut assignments = Vec::with_capacity(retry.serial_tail.len() + 1);
       assignments.push(assignment);
       assignments.extend(retry.serial_tail);
@@ -130,8 +132,6 @@ impl Dispatcher {
         assignments,
         hooks: retry.hooks,
       })
-    } else {
-      WorkItem::Single(Box::new(assignment))
     };
     let _ = self.tx.try_send(item);
   }

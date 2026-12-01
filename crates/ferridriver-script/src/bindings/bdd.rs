@@ -93,6 +93,8 @@ impl StepKind {
 #[derive(Debug, Clone, Default)]
 pub struct HookArg {
   pub name: String,
+  /// The feature file the scenario came from, as cucumber-js's `pickle.uri`.
+  pub uri: String,
   pub tags: Vec<String>,
   /// Cucumber status: `PENDING` for `Before` (not yet run), `PASSED` /
   /// `FAILED` for `After`.
@@ -125,6 +127,13 @@ pub struct DataTableJs {
 
 #[rquickjs::methods]
 impl DataTableJs {
+  /// `new DataTable(rows)`, as cucumber-js builds one from a raw table.
+  #[qjs(constructor)]
+  #[must_use]
+  pub fn new(rows: Vec<Vec<String>>) -> Self {
+    Self { rows }
+  }
+
   /// Every row including the header.
   #[qjs(rename = "raw")]
   #[must_use]
@@ -253,8 +262,9 @@ fn register_step_in(kind: StepKind, args: &[Value<'_>], fixture_set: Option<usiz
     )
   })?;
   let timeout_ms = timeout_from_opts(&args[1..]);
-  let requested = crate::bindings::test::destructured_keys(&ctx, &func);
+  let requested = requested_fixtures(&ctx, &func);
   note_unnamed_fixtures(fixture_set, requested.as_ref(), "step", &pat);
+  let arity = declared_arity(&func);
   let saved = Persistent::save(&ctx, func);
   with_registry(&ctx, |reg| {
     reg.steps.push(StepReg {
@@ -265,6 +275,7 @@ fn register_step_in(kind: StepKind, args: &[Value<'_>], fixture_set: Option<usiz
       timeout_ms,
       fixture_set,
       requested,
+      arity,
     });
   })
   .map_err(|e| throw_script_error(&ctx, &e))
@@ -292,6 +303,35 @@ fn note_unnamed_fixtures(fixture_set: Option<usize>, requested: Option<&Vec<Stri
      the chain it was bound to is set up for it. Write ({{ myFixture }}, …) to name what it needs — page, \
      context, request, browser and the World surface are on that same object either way"
   );
+}
+
+fn declared_arity(func: &Function<'_>) -> usize {
+  func.get::<_, usize>("length").unwrap_or(0)
+}
+
+/// The fixtures a step or hook body names. A parameterless ARROW names
+/// none and cannot reach the World. A parameterless classic `function`
+/// can, through `this` (`function () { this.page.goto(...) }`, the shape
+/// every cucumber-js suite is written in), so what it uses is unknowable
+/// rather than nothing.
+fn requested_fixtures<'js>(ctx: &Ctx<'js>, func: &Function<'js>) -> Option<Vec<String>> {
+  let requested = crate::bindings::test::destructured_keys(ctx, func)?;
+  if requested.is_empty() && is_classic_function(func) {
+    return None;
+  }
+  Some(requested)
+}
+
+fn is_classic_function(func: &Function<'_>) -> bool {
+  let source: Option<String> = func
+    .as_object()
+    .and_then(|o| o.get::<_, Function<'_>>("toString").ok())
+    .and_then(|f| f.call((rquickjs::function::This(func.clone()),)).ok());
+  source.is_some_and(|src| {
+    let src = src.trim_start();
+    let src = src.strip_prefix("async").map_or(src, str::trim_start);
+    src.starts_with("function")
+  })
 }
 
 fn register_hook(kind: &str, args: &[Value<'_>]) -> rquickjs::Result<()> {
@@ -328,10 +368,11 @@ fn register_hook_in(kind: &str, args: &[Value<'_>], fixture_set: Option<usize>) 
   // `BeforeAll` / `AfterAll` run without a scenario, so they get the
   // world-shaped object rather than a fixture bag — naming fixtures
   // there resolves nothing, and warning about it would be noise.
-  let requested = crate::bindings::test::destructured_keys(&ctx, &func);
+  let requested = requested_fixtures(&ctx, &func);
   if !matches!(kind, "BeforeAll" | "AfterAll") {
     note_unnamed_fixtures(fixture_set, requested.as_ref(), "hook", kind);
   }
+  let arity = declared_arity(&func);
   let saved = Persistent::save(&ctx, func);
   with_registry(&ctx, |reg| {
     reg.hooks.push(HookReg {
@@ -341,6 +382,7 @@ fn register_hook_in(kind: &str, args: &[Value<'_>], fixture_set: Option<usize>) 
       timeout_ms,
       fixture_set,
       requested,
+      arity,
     });
   })
   .map_err(|e| throw_script_error(&ctx, &e))
@@ -430,6 +472,15 @@ pub async fn drain_attachments(vm: &ferrijs::VmHandle) -> Result<Vec<ScriptAttac
   .await?
 }
 
+const WORLD_CLASS: &str = r"(class World {
+  constructor(options) {
+    const { attach, log, parameters } = options || {};
+    if (attach !== undefined) this.attach = attach;
+    if (log !== undefined) this.log = log;
+    this.parameters = parameters === undefined ? {} : parameters;
+  }
+})";
+
 /// Install the native cucumber + MCP-tool surface and the shared
 /// extension registry as context userdata. Idempotent; called once at
 /// `Session::create`.
@@ -511,6 +562,28 @@ pub fn install_bdd<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
   let set_parallel_can_assign = Function::new(ctx.clone(), |_: Opt<Value<'_>>| {})?;
   g.set("setParallelCanAssign", set_parallel_can_assign.clone())?;
   bdd.set("setParallelCanAssign", set_parallel_can_assign)?;
+
+  // cucumber-js's base World and its Status enum, so a suite's
+  // `class CustomWorld extends World` and `Status.FAILED` comparisons
+  // load unmodified. A class rather than a native constructor because
+  // it is extended from JS.
+  let world: Value<'_> = ctx.eval(WORLD_CLASS)?;
+  bdd.set("World", world)?;
+  let status = Object::new(ctx.clone())?;
+  for name in [
+    "UNKNOWN",
+    "PASSED",
+    "SKIPPED",
+    "PENDING",
+    "UNDEFINED",
+    "AMBIGUOUS",
+    "FAILED",
+  ] {
+    status.set(name, name)?;
+  }
+  bdd.set("Status", status)?;
+  let data_table: Value<'_> = g.get("DataTable")?;
+  bdd.set("DataTable", data_table)?;
 
   let fd = crate::bindings::runtime::ensure_ferridriver(ctx)?;
   fd.set("bdd", bdd)?;
@@ -937,13 +1010,17 @@ pub async fn invoke_step(
   let source = source.to_string();
 
   crate::vm_with!(vm => |ctx| {
-    let (func, world, wrapper, timeout_ms) = with_registry(&ctx, |reg| {
+    let cucumber_arity = params.len() + usize::from(data_table.is_some()) + usize::from(doc_string.is_some());
+    let (func, world, wrapper, timeout_ms, world_first) = with_registry(&ctx, |reg| {
       let step = reg
         .steps
         .get(idx)
         .ok_or_else(|| ScriptError::internal(format!("step index {idx} out of range")))?;
       let t = step.timeout_ms.or(Some(reg.default_timeout_ms)).filter(|&v| v > 0);
-      Ok::<_, ScriptError>((step.func.clone(), reg.current_world.clone(), reg.def_fn_wrapper.clone(), t))
+      let world_first = step.fixture_set.is_some()
+        || (step.arity > 0 && step.requested.is_some())
+        || step.arity > cucumber_arity;
+      Ok::<_, ScriptError>((step.func.clone(), reg.current_world.clone(), reg.def_fn_wrapper.clone(), t, world_first))
     })??;
 
     let mut func = func.restore(&ctx).map_err(|e| ScriptError::internal(e.to_string()))?;
@@ -961,23 +1038,22 @@ pub async fn invoke_step(
       None => Object::new(ctx.clone()).map_err(|e| ScriptError::internal(e.to_string()))?,
     };
 
-    // The per-scenario World is always the FIRST positional argument
-    // and is also bound as `this`. Same shape for every body — arrow,
-    // classic `function`, async, shorthand methods.
-    //
-    //   Given("I have {int} cukes", (world, n) => { world.count = n; })
-    //   Given("I have {int} cukes", function (world, n) { this.count = n; })
-    //
-    // Both work identically; the second form just chooses to use `this`
-    // instead of the first arg.
-    let n = 1 + params.len() + usize::from(data_table.is_some()) + usize::from(doc_string.is_some());
+    // The World is `this` for every body. It is ALSO the first positional
+    // argument when the body asks for it: a destructured first parameter
+    // (`({ page }, n) =>`), a `bindSteps` registrar, or one declared
+    // parameter more than the step captures (`(world, n) =>`). Anything
+    // else is a cucumber-js body, `function (n) { this.count = n }`, and
+    // receives the captured arguments alone, as cucumber-js passes them.
+    let n = usize::from(world_first) + cucumber_arity;
     let mut args = Args::new(ctx.clone(), n);
     args
       .this(world_obj.clone())
       .map_err(|e| ScriptError::internal(e.to_string()))?;
-    args
-      .push_arg(world_obj)
-      .map_err(|e| ScriptError::internal(e.to_string()))?;
+    if world_first {
+      args
+        .push_arg(world_obj)
+        .map_err(|e| ScriptError::internal(e.to_string()))?;
+    }
     for p in &params {
       match p {
         JsArg::Str(s) => args.push_arg(s.as_str()).map_err(|e| ScriptError::internal(e.to_string()))?,
@@ -1064,6 +1140,30 @@ async fn push_custom_arg<'js>(
   }
 }
 
+/// cucumber-js's hook parameter: `{ pickle: { name, uri, tags }, result:
+/// { status, message? } }`.
+fn hook_param<'js>(ctx: &Ctx<'js>, a: HookArg) -> rquickjs::Result<Object<'js>> {
+  let param = Object::new(ctx.clone())?;
+  let pickle = Object::new(ctx.clone())?;
+  pickle.set("name", a.name)?;
+  pickle.set("uri", a.uri)?;
+  let tags = rquickjs::Array::new(ctx.clone())?;
+  for (i, t) in a.tags.iter().enumerate() {
+    let to = Object::new(ctx.clone())?;
+    to.set("name", t.clone())?;
+    tags.set(i, to)?;
+  }
+  pickle.set("tags", tags)?;
+  let result = Object::new(ctx.clone())?;
+  result.set("status", a.status)?;
+  if let Some(m) = a.message {
+    result.set("message", m)?;
+  }
+  param.set("pickle", pickle)?;
+  param.set("result", result)?;
+  Ok(param)
+}
+
 /// Invoke hook `idx`. Same bridge as [`invoke_step`].
 ///
 /// # Errors
@@ -1079,49 +1179,53 @@ pub async fn invoke_hook(
   let source = source.to_string();
   let arg = arg.cloned();
   crate::vm_with!(vm => |ctx| {
-    let (func, world, timeout_ms) = with_registry(&ctx, |reg| {
+    let (func, world, timeout_ms, world_first) = with_registry(&ctx, |reg| {
       let hook = reg
         .hooks
         .get(idx)
         .ok_or_else(|| ScriptError::internal(format!("hook index {idx} out of range")))?;
       let t = hook.timeout_ms.or(Some(reg.default_timeout_ms)).filter(|&v| v > 0);
-      Ok::<_, ScriptError>((hook.func.clone(), reg.current_world.clone(), t))
+      let world_first = hook.fixture_set.is_some() || (hook.arity > 0 && hook.requested.is_some()) || hook.arity >= 2;
+      Ok::<_, ScriptError>((hook.func.clone(), reg.current_world.clone(), t, world_first))
     })??;
     let func = func.restore(&ctx).map_err(|e| ScriptError::internal(e.to_string()))?;
     let world_obj = match world {
       Some(w) => w.restore(&ctx).map_err(|e| ScriptError::internal(e.to_string()))?,
       None => Object::new(ctx.clone()).map_err(|e| ScriptError::internal(e.to_string()))?,
     };
-    // Hooks: World is always arg[0] and `this`. The cucumber-shaped
-    // hook parameter (`{ pickle, result }`) follows as arg[1] when
-    // present (`After(world, hookInfo)`).
-    let n_args = 1 + usize::from(arg.is_some());
-    let mut args = Args::new(ctx.clone(), n_args);
+    // Hooks: the World is `this`. A body that takes it first (a
+    // destructured parameter, a `bindSteps` hook, or `(world, info)`)
+    // gets the cucumber hook parameter second. A single plain parameter
+    // is either ferridriver's `(world) =>` or cucumber-js's
+    // `function (testCase)`; it receives the World with the hook
+    // parameter's fields on it, which satisfies both readings.
+    let param = match arg {
+      Some(a) => Some(hook_param(&ctx, a).map_err(|e| ScriptError::internal(e.to_string()))?),
+      None => None,
+    };
+    let mut args = Args::new(ctx.clone(), 1 + usize::from(world_first && param.is_some()));
     args
       .this(world_obj.clone())
       .map_err(|e| ScriptError::internal(e.to_string()))?;
-    args
-      .push_arg(world_obj)
-      .map_err(|e| ScriptError::internal(e.to_string()))?;
-    if let Some(a) = arg {
-      let param = Object::new(ctx.clone()).map_err(|e| ScriptError::internal(e.to_string()))?;
-      let pickle = Object::new(ctx.clone()).map_err(|e| ScriptError::internal(e.to_string()))?;
-      pickle.set("name", a.name).map_err(|e| ScriptError::internal(e.to_string()))?;
-      let tags = rquickjs::Array::new(ctx.clone()).map_err(|e| ScriptError::internal(e.to_string()))?;
-      for (i, t) in a.tags.iter().enumerate() {
-        let to = Object::new(ctx.clone()).map_err(|e| ScriptError::internal(e.to_string()))?;
-        to.set("name", t.clone()).map_err(|e| ScriptError::internal(e.to_string()))?;
-        tags.set(i, to).map_err(|e| ScriptError::internal(e.to_string()))?;
+    if world_first {
+      args
+        .push_arg(world_obj)
+        .map_err(|e| ScriptError::internal(e.to_string()))?;
+      if let Some(param) = param {
+        args.push_arg(param).map_err(|e| ScriptError::internal(e.to_string()))?;
       }
-      pickle.set("tags", tags).map_err(|e| ScriptError::internal(e.to_string()))?;
-      let result = Object::new(ctx.clone()).map_err(|e| ScriptError::internal(e.to_string()))?;
-      result.set("status", a.status).map_err(|e| ScriptError::internal(e.to_string()))?;
-      if let Some(m) = a.message {
-        result.set("message", m).map_err(|e| ScriptError::internal(e.to_string()))?;
+    } else {
+      if let Some(param) = &param {
+        for key in ["pickle", "result"] {
+          let v: Value<'_> = param.get(key).map_err(|e| ScriptError::internal(e.to_string()))?;
+          world_obj
+            .prop(key, rquickjs::object::Property::from(v).writable().configurable())
+            .map_err(|e| ScriptError::internal(e.to_string()))?;
+        }
       }
-      param.set("pickle", pickle).map_err(|e| ScriptError::internal(e.to_string()))?;
-      param.set("result", result).map_err(|e| ScriptError::internal(e.to_string()))?;
-      args.push_arg(param).map_err(|e| ScriptError::internal(e.to_string()))?;
+      args
+        .push_arg(world_obj)
+        .map_err(|e| ScriptError::internal(e.to_string()))?;
     }
     let called: rquickjs::Result<rquickjs::promise::MaybePromise<'_>> = args.apply(&func);
     let mp = match called.catch(&ctx) {

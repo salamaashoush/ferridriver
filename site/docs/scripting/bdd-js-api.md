@@ -67,8 +67,27 @@ anything that is not a `test` object throws, naming what was expected.
 
 ### What a step receives
 
-One object per scenario is both `this` and the first argument of every
-step and hook in it:
+One object per scenario is `this` in every step and hook in it. It is
+also the FIRST argument whenever the body asks for it:
+
+- the first parameter is destructured: `async ({ page }, n) => …`;
+- the step came from a `bindSteps(test)` registrar;
+- the body declares one parameter more than the step captures:
+  `(world, n) => …` for a step with one `{int}`.
+
+Any other body is a cucumber-js body and receives the captured
+arguments alone, exactly as cucumber-js passes them:
+`function (n) { this.count = n; }`. A suite written for cucumber-js
+therefore runs unmodified, and one written World-first keeps working.
+
+Hooks follow the same rule. A hook whose single parameter is a plain
+name, `function (testCase) { … }` or `(world) => { … }`, receives the
+scenario object carrying cucumber-js's hook fields, so both readings
+work: `testCase.pickle.name`, `testCase.pickle.uri`,
+`testCase.pickle.tags`, `testCase.result.status`, and `world.page`. A
+hook declared `(world, testCase) =>` gets the two separately.
+
+The scenario object carries:
 
 - the scenario's browser bindings — `page`, `context`, `request`,
   `browser` — plus `browserName`, `headless`, `isMobile`, `hasTouch`,
@@ -104,8 +123,8 @@ Playwright spec gets, including `{ scope: 'worker' }` fixtures shared by
 every scenario one worker runs, and `option: true` fixtures overridden
 from the `use` block or an `@use(...)` tag.
 
-A body whose first parameter is a plain identifier (the classic
-`function (world)` style) keeps working and still receives that same
+A World-first body whose first parameter is a plain identifier
+(`function (world, n)`) keeps working and still receives that same
 object — it simply names no fixtures, so none of the chain's are set up
 for it. That answer is the named diagnostic
 `bdd.fixtures.not_destructured`, visible under `--verbose` or
@@ -185,6 +204,22 @@ setWorldConstructor(class MyWorld {
 `setWorldConstructor` is per-VM (last call wins). Fixtures (`page`,
 `context`, `browser`, `request`) are augmented onto the instance after
 construction.
+
+A cucumber-js World extends the runtime's own base class, which
+`@cucumber/cucumber` exports beside `Status` and `DataTable`:
+
+```ts
+import { World, Status, DataTable, setWorldConstructor } from "@cucumber/cucumber";
+
+class AcmeWorld extends World {
+  tenant = this.parameters.tenant ?? "default";
+}
+setWorldConstructor(AcmeWorld);
+```
+
+`World`'s constructor takes `{ attach, log, parameters }` as cucumber-js's
+does. The same module also answers to `cucumber`, the name cucumber-js
+was published under before 7.0, so older suites' imports resolve too.
 
 ## Step return values
 

@@ -1117,7 +1117,7 @@ impl TestRunner {
           );
         },
         Some(label) => {
-          let assignments = assign(crate::model::SuiteMode::Serial);
+          let assignments = assign(suite.mode);
           let group = (suite.file.clone(), label.to_string(), repeat_each_index);
           if let Some(&index) = serial_batches.get(&group)
             && let Some(crate::dispatcher::WorkItem::Serial(batch)) = units.get_mut(index)
@@ -1532,17 +1532,25 @@ fn shared_browser_pool(
     .and_then(|v| v.parse::<usize>().ok())
     .filter(|&n| n > 0)
     .unwrap_or(DEFAULT_WORKERS_PER_SHARED_BROWSER);
-  let handles = if share_enabled
+  // A persistent profile holds one browser process: Chrome refuses a second
+  // launch into a `--user-data-dir` in use (exit 21), so every worker of a
+  // run whose plan pins one shares a single browser, whatever the pool size.
+  let pinned_profile = launch_plan.user_data_dir.is_some();
+  let handles = if (share_enabled || pinned_profile)
     && !has_shared_browser
     && num_workers > 1
-    && workers_per_browser > 1
+    && (workers_per_browser > 1 || pinned_profile)
     && *connection == ConnectMode::Launch
     && (matches!(
       launch_plan.backend,
       ferridriver::backend::BackendKind::CdpPipe | ferridriver::backend::BackendKind::CdpWs
     ) || (!cfg!(windows) && launch_plan.backend == ferridriver::backend::BackendKind::WebKit))
   {
-    let pool_size = (num_workers as usize).div_ceil(workers_per_browser);
+    let pool_size = if pinned_profile {
+      1
+    } else {
+      (num_workers as usize).div_ceil(workers_per_browser)
+    };
     (0..pool_size)
       .map(|_| {
         Arc::new(

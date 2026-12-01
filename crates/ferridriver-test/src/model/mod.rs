@@ -180,6 +180,9 @@ pub enum SuiteMode {
   /// Tests run sequentially in one worker. If one fails, rest are skipped.
   /// Maps to `test.describe.serial()`.
   Serial,
+  /// Tests run in order in one worker, and a failure does not skip the
+  /// rest: Playwright's `default` mode, and how `WebdriverIO` runs a spec file.
+  Ordered,
 }
 
 /// A group of tests (maps to `test.describe` / `#[cfg(test)] mod`).
@@ -207,7 +210,7 @@ impl TestSuite {
   /// when its tests schedule independently.
   #[must_use]
   pub fn serial_label(&self) -> Option<&str> {
-    (self.mode == SuiteMode::Serial).then(|| self.serial_scope.as_deref().unwrap_or(&self.name))
+    (self.mode != SuiteMode::Parallel).then(|| self.serial_scope.as_deref().unwrap_or(&self.name))
   }
 
   /// The machine-independent name of this suite's serial group under

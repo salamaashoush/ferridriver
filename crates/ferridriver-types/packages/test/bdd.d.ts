@@ -50,21 +50,75 @@ declare global {
     tags?: string;
   }
 
+  /// A step body that takes the World first, then the captured arguments:
+  /// a destructured first parameter, or one more than the step captures.
   type StepBody<TFixtures> = (
     this: FerriWorld<TFixtures>,
     world: FerriWorld<TFixtures>,
     ...args: any[]
   ) => unknown | Promise<unknown>;
 
+  /// A cucumber-js step body: the captured arguments alone, the World as `this`.
+  type CucumberStepBody<TFixtures> = (this: FerriWorld<TFixtures>, ...args: any[]) => unknown | Promise<unknown>;
+
+  /// A tag on the scenario a hook runs for.
+  interface PickleTag {
+    name: string;
+  }
+
+  /// The scenario a hook runs for.
+  interface Pickle {
+    name: string;
+    /// The feature file it comes from.
+    uri: string;
+    tags: PickleTag[];
+  }
+
+  /// How the scenario went: `PENDING` before it runs, then `PASSED` or `FAILED`.
+  interface TestCaseResult {
+    status: string;
+    message?: string;
+  }
+
+  /// cucumber-js's hook parameter.
+  interface HookInfo {
+    pickle: Pickle;
+    result: TestCaseResult;
+  }
+
+  /// A hook body. A single plain parameter receives the World carrying the
+  /// `HookInfo` fields; `(world, info)` receives the two separately.
   type HookBody<TFixtures> = (
     this: FerriWorld<TFixtures>,
-    world: FerriWorld<TFixtures>,
-    info?: { pickle: { name: string; tags: { name: string }[] }; result: { status: string; message?: string } },
+    world: FerriWorld<TFixtures> & HookInfo,
+    info: HookInfo,
   ) => unknown | Promise<unknown>;
+
+  /// A custom cucumber-expression parameter type.
+  interface ParameterTypeDefinition {
+    name: string;
+    /// Matched inside the step expression.
+    regexp: string | RegExp;
+    /// Turns the matched text into the value the step receives.
+    transformer?: (...matches: string[]) => unknown;
+  }
+
+  /// What a World constructor is given.
+  interface WorldOptions {
+    parameters: Record<string, unknown>;
+    attach?: CucumberWorld['attach'];
+    log?: CucumberWorld['log'];
+  }
+
+  type WorldConstructor = new (options: WorldOptions) => object;
+
+  type DefinitionFunction = (...args: any[]) => unknown;
 
   interface StepRegistrar<TFixtures = object> {
     (pattern: string | RegExp, body: StepBody<TFixtures>): void;
     (pattern: string | RegExp, options: StepOptions, body: StepBody<TFixtures>): void;
+    (pattern: string | RegExp, body: CucumberStepBody<TFixtures>): void;
+    (pattern: string | RegExp, options: StepOptions, body: CucumberStepBody<TFixtures>): void;
   }
 
   interface HookRegistrar<TFixtures = object> {
@@ -109,25 +163,19 @@ declare global {
   /// its first parameter.
   function bindSteps<TFixtures>(test: TestType<TFixtures>): BoundSteps<TFixtures>;
 
-  /// A custom cucumber-expression parameter type. `regexp` is matched
-  /// inside the step expression; `transformer` (if given) turns the
-  /// matched text into the value the step receives.
-  function defineParameterType(definition: {
-    name: string;
-    regexp: string | RegExp;
-    transformer?: (...matches: string[]) => unknown;
-  }): void;
+  /// A custom cucumber-expression parameter type.
+  function defineParameterType(definition: ParameterTypeDefinition): void;
 
   /// Default step/hook timeout in milliseconds.
   function setDefaultTimeout(ms: number): void;
 
   /// Wrap every step body (cross-cutting retry/log/trace).
-  function setDefinitionFunctionWrapper(wrapper: (body: (...args: any[]) => unknown) => (...args: any[]) => unknown): void;
+  function setDefinitionFunctionWrapper(wrapper: (body: DefinitionFunction) => DefinitionFunction): void;
 
   /// The class instances become the prototype of each scenario's
   /// object, so its methods and constructor-set fields are reachable
   /// through `this`.
-  function setWorldConstructor(ctor: new (options: { parameters: Record<string, unknown> }) => object): void;
+  function setWorldConstructor(ctor: WorldConstructor): void;
 
   /// Accepted for cucumber-js compatibility and intentionally inert:
   /// ferridriver parallelises at the worker level, not per pickle.
