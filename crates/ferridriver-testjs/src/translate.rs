@@ -30,8 +30,8 @@ struct SuiteChain {
   timeout_ms: Option<u64>,
 }
 
-fn remap_file(bundle: &CompiledBundle, cwd: &Path, line: u32, col: u32) -> Option<(String, u32)> {
-  let (src, src_line, _src_col) = bundle.remap(line, col)?;
+fn remap_file(bundle: &CompiledBundle, cwd: &Path, file: &str, line: u32, col: u32) -> Option<(String, u32)> {
+  let (src, src_line, _src_col) = bundle.remap_frame(file, line, col)?;
   let abs = resolve_source(cwd, &src);
   let process_dir = std::env::current_dir().ok();
   let rel = abs
@@ -262,7 +262,7 @@ fn hooks_for(
       // Root hooks apply per FILE: a top-level beforeEach in a.test.ts
       // must not run for b.test.ts's tests bundled alongside it.
       if scope.is_none() {
-        let hook_file = remap_file(bundle, cwd, h.line, h.col).map(|(f, _)| f);
+        let hook_file = remap_file(bundle, cwd, &h.file, h.line, h.col).map(|(f, _)| f);
         if hook_file.as_deref() != Some(test_file) {
           continue;
         }
@@ -306,7 +306,7 @@ fn modifiers_for(
         continue;
       }
       if scope.is_none() {
-        let declared_in = remap_file(bundle, cwd, m.line, m.col).map(|(f, _)| f);
+        let declared_in = remap_file(bundle, cwd, &m.file, m.line, m.col).map(|(f, _)| f);
         if declared_in.as_deref() != Some(test_file) {
           continue;
         }
@@ -338,17 +338,29 @@ fn file_scope(collected: &CollectedTests, bundle: &CompiledBundle, cwd: &Path, f
     annotations: Vec::new(),
   };
   for a in &collected.file_annotations {
-    if remap_file(bundle, cwd, a.line, a.col).map(|(f, _)| f).as_deref() == Some(file) {
+    if remap_file(bundle, cwd, &a.file, a.line, a.col)
+      .map(|(f, _)| f)
+      .as_deref()
+      == Some(file)
+    {
       out.annotations.push(a.annotation.clone());
     }
   }
   for u in &collected.file_use {
-    if remap_file(bundle, cwd, u.line, u.col).map(|(f, _)| f).as_deref() == Some(file) {
+    if remap_file(bundle, cwd, &u.file, u.line, u.col)
+      .map(|(f, _)| f)
+      .as_deref()
+      == Some(file)
+    {
       merge_bag(&mut out.use_options, &u.options);
     }
   }
   for c in &collected.file_configure {
-    if remap_file(bundle, cwd, c.line, c.col).map(|(f, _)| f).as_deref() == Some(file) {
+    if remap_file(bundle, cwd, &c.file, c.line, c.col)
+      .map(|(f, _)| f)
+      .as_deref()
+      == Some(file)
+    {
       if let Some(mode) = &c.mode {
         out.mode = Some(match mode.as_str() {
           "serial" => SuiteMode::Serial,
@@ -713,7 +725,7 @@ fn lower_test(
   let collected = &cx.source.collected;
   let bundle = &cx.source.bundle;
   let test = &collected.tests[test_idx];
-  let (file, line) = remap_file(bundle, cx.cwd, test.line, test.col)
+  let (file, line) = remap_file(bundle, cx.cwd, &test.file, test.line, test.col)
     .ok_or_else(|| anyhow::anyhow!("test `{}` has no source-mapped location", test.title))?;
   let fscope = file_scope(collected, bundle, cx.cwd, &file);
   let chain = chain_for(collected, test.suite);
@@ -903,7 +915,7 @@ fn lower_all_hooks(
       "beforeAll" | "afterAll" => h.kind.clone(),
       _ => continue,
     };
-    let Some((file, _)) = remap_file(bundle, cwd, h.line, h.col) else {
+    let Some((file, _)) = remap_file(bundle, cwd, &h.file, h.line, h.col) else {
       continue;
     };
     // The hook's own `use` layers, exactly as a test in the same scope

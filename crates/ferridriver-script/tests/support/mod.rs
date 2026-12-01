@@ -49,7 +49,7 @@ impl ferridriver_test::step::StepDriver for MockBridge {
       .iter()
       .map(|f| match f {
         StepFrame::Source(loc) => loc.clone(),
-        StepFrame::Host { line, column } => ferridriver_test::model::StepLocation {
+        StepFrame::Host { line, column, .. } => ferridriver_test::model::StepLocation {
           file: "bundle.js".to_string(),
           line: *line,
           column: *column,

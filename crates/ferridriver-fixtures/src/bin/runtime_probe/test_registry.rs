@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use ferridriver_script::{
-  CollectedAnnotation, ExtensionHost, RunContext, ScriptEngineConfig, Session, bundle_and_compile_named, collect_tests,
-  eval_bundle,
+  CollectedAnnotation, CompiledBundleExt as _, ExtensionHost, RunContext, ScriptEngineConfig, Session,
+  bundle_and_compile_named, collect_tests, eval_bundle,
 };
 use serde_json::{Value, json};
 
@@ -36,7 +36,7 @@ pub(crate) async fn collect(
       "title": test.title, "suite": test.suite, "annotations": annotations(&test.annotations),
       "timeoutMs": test.timeout_ms, "retries": test.retries, "requested": test.requested,
       "fixtureSet": test.fixture_set, "hasEachArg": test.has_each_arg,
-      "line": test.line, "col": test.col, "source": bundle.remap(test.line, test.col),
+      "line": test.line, "col": test.col, "source": bundle.remap_frame(&test.file, test.line, test.col),
     })).collect::<Vec<_>>(),
     "suites": registry.suites.iter().map(|suite| json!({
       "name": suite.name, "parent": suite.parent, "mode": suite.mode,

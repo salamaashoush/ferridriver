@@ -72,7 +72,7 @@ pub(super) fn step_callable<'js>(ctx: &Ctx<'js>, expectation: StepExpectation) -
               frames
                 .0
                 .into_iter()
-                .map(|(_, line, column)| StepFrame::Host { line, column })
+                .map(|(file, line, column)| StepFrame::Host { file, line, column })
                 .collect(),
             )
             .expecting(expectation);

@@ -21,6 +21,7 @@ pub struct CollectedTest {
   pub fixture_set: usize,
   pub has_each_arg: bool,
   /// Bundled-output position; remap via the bundle's source map.
+  pub file: String,
   pub line: u32,
   pub col: u32,
 }
@@ -35,6 +36,7 @@ pub struct CollectedSuite {
   pub use_options: Option<serde_json::Value>,
   pub retries: Option<u32>,
   pub timeout_ms: Option<u64>,
+  pub file: String,
   pub line: u32,
   pub col: u32,
 }
@@ -51,6 +53,7 @@ pub struct CollectedModifier {
   pub suite: Option<usize>,
   pub description: Option<String>,
   pub requested: Option<Vec<String>>,
+  pub file: String,
   pub line: u32,
   pub col: u32,
 }
@@ -60,6 +63,7 @@ pub struct CollectedTestHook {
   pub kind: String,
   pub suite: Option<usize>,
   pub requested: Option<Vec<String>>,
+  pub file: String,
   pub line: u32,
   pub col: u32,
 }
@@ -77,6 +81,7 @@ pub struct CollectedFixture {
 #[derive(Debug, Clone)]
 pub struct CollectedFileAnnotation {
   pub annotation: CollectedAnnotation,
+  pub file: String,
   pub line: u32,
   pub col: u32,
 }
@@ -84,6 +89,7 @@ pub struct CollectedFileAnnotation {
 #[derive(Debug, Clone)]
 pub struct CollectedFileUse {
   pub options: serde_json::Value,
+  pub file: String,
   pub line: u32,
   pub col: u32,
 }
@@ -94,6 +100,7 @@ pub struct CollectedFileConfigure {
   pub mode: Option<String>,
   pub retries: Option<u32>,
   pub timeout_ms: Option<u64>,
+  pub file: String,
   pub line: u32,
   pub col: u32,
 }
@@ -172,6 +179,7 @@ pub async fn collect_tests(vm: &ferrijs::VmHandle) -> Result<CollectedTests, Scr
           requested: t.requested.clone(),
           fixture_set: t.fixture_set,
           has_each_arg: t.each_arg.is_some(),
+          file: t.file.clone(),
           line: t.line,
           col: t.col,
         })
@@ -187,6 +195,7 @@ pub async fn collect_tests(vm: &ferrijs::VmHandle) -> Result<CollectedTests, Scr
           use_options: s.use_options.clone(),
           retries: s.retries,
           timeout_ms: s.timeout_ms,
+          file: s.file.clone(),
           line: s.line,
           col: s.col,
         })
@@ -198,6 +207,7 @@ pub async fn collect_tests(vm: &ferrijs::VmHandle) -> Result<CollectedTests, Scr
           kind: h.kind.clone(),
           suite: h.suite,
           requested: h.requested.clone(),
+          file: h.file.clone(),
           line: h.line,
           col: h.col,
         })
@@ -210,6 +220,7 @@ pub async fn collect_tests(vm: &ferrijs::VmHandle) -> Result<CollectedTests, Scr
           suite: m.suite,
           description: m.description.clone(),
           requested: m.requested.clone(),
+          file: m.file.clone(),
           line: m.line,
           col: m.col,
         })
@@ -219,6 +230,7 @@ pub async fn collect_tests(vm: &ferrijs::VmHandle) -> Result<CollectedTests, Scr
         .iter()
         .map(|a| CollectedFileAnnotation {
           annotation: a.annotation.clone(),
+          file: a.file.clone(),
           line: a.line,
           col: a.col,
         })
@@ -230,6 +242,7 @@ pub async fn collect_tests(vm: &ferrijs::VmHandle) -> Result<CollectedTests, Scr
         .iter()
         .map(|u| CollectedFileUse {
           options: u.options.clone(),
+          file: u.file.clone(),
           line: u.line,
           col: u.col,
         })
@@ -241,6 +254,7 @@ pub async fn collect_tests(vm: &ferrijs::VmHandle) -> Result<CollectedTests, Scr
           mode: mode_str(c.mode),
           retries: c.retries,
           timeout_ms: c.timeout_ms,
+          file: c.file.clone(),
           line: c.line,
           col: c.col,
         })

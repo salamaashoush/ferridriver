@@ -137,6 +137,13 @@ pub trait SourceMap: Send + Sync {
   /// `(file, line, column)` in the original source for a position in
   /// the executed code, or `None` when the position cannot be mapped.
   fn remap(&self, line: u32, column: u32) -> Option<(String, u32, u32)>;
+
+  /// `(file, line, column)` in the original source for a position in a
+  /// specific executed module (for multi-file staged module graphs where
+  /// each module carries its own source map).
+  fn remap_file(&self, _file: &str, line: u32, column: u32) -> Option<(String, u32, u32)> {
+    self.remap(line, column)
+  }
 }
 
 /// A host's watchdog for a runaway body — the interpreter-level
