@@ -464,7 +464,7 @@ impl Probe {
 
   async fn run(&mut self, operation: Operation) -> Result<Value> {
     match operation {
-      Operation::SessionTable { request } => session_table::run(&self.context, request).await,
+      Operation::SessionTable { request } => Box::pin(session_table::run(&self.context, request)).await,
       Operation::SidecarTransport { binary, actions } => sidecar::run(binary, actions).await,
       Operation::BrowserEngine { scripts } => browser_engine::run(&self.context, scripts).await,
       Operation::ConfigContracts { modes } => Ok(config_layers::contracts(modes)),
