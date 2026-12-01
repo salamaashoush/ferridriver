@@ -573,6 +573,11 @@ fn extension_logger<'js>(ctx: &Ctx<'js>, tool: &str) -> rquickjs::Result<Value<'
 /// registry is missing, or rebuilding the `tools` global fails.
 pub async fn install_extensions(ctx: &Ctx<'_>, files: &[ExtensionBinding]) -> rquickjs::Result<()> {
   for file in files {
+    if let Some(specifier) = &file.provides {
+      crate::bindings::native_modules::stage_provider(ctx, specifier, std::sync::Arc::clone(&file.bytecode));
+    }
+  }
+  for file in files {
     let before = crate::bindings::registry::registration_counts(ctx).map_err(|e| throw_script_error(ctx, &e))?;
     if let Err(e) = install_one_extension(ctx, file).await {
       let (detail, refused_by_policy) = match e {
@@ -679,6 +684,15 @@ async fn install_one_extension(ctx: &Ctx<'_>, file: &ExtensionBinding) -> rquick
   // registry, and the module evaluates as part of `eval()` below.
   if let Some(mapper) = file.source_map.clone() {
     crate::bindings::call_site::register_bundle(ctx, mapper);
+  }
+  if let Some(specifier) = &file.provides
+    && crate::bindings::native_modules::take_staged_provider(ctx, specifier).is_none()
+  {
+    // An earlier provider imported this one, which loaded and evaluated
+    // it then; loading the bytecode again would make a second instance.
+    let namespace: Object<'_> = Module::import(ctx, specifier.as_str())?.into_future().await?;
+    crate::bindings::native_modules::remember_provided_namespace(ctx, specifier, &namespace);
+    return Ok(());
   }
   // SAFETY: `file.bytecode` was produced by `Module::write` by this
   // exact rquickjs/QuickJS build with native endianness — either in

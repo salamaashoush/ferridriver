@@ -231,3 +231,11 @@ opt-level = 1
 
 [profile.dev.package.ferridriver-mcp]
 opt-level = 1
+
+[patch.crates-io]
+ferrijs = { git = "https://github.com/salamaashoush/ferrijs", branch = "feat/node-suite-compat" }
+ferrijs-std = { git = "https://github.com/salamaashoush/ferrijs", branch = "feat/node-suite-compat" }
+ferrijs-fetch = { git = "https://github.com/salamaashoush/ferrijs", branch = "feat/node-suite-compat" }
+ferrijs-bundle = { git = "https://github.com/salamaashoush/ferrijs", branch = "feat/node-suite-compat" }
+ferrijs-permissions = { git = "https://github.com/salamaashoush/ferrijs", branch = "feat/node-suite-compat" }
+ferrijs-serde = { git = "https://github.com/salamaashoush/ferrijs", branch = "feat/node-suite-compat" }

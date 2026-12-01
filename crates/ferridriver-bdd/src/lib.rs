@@ -615,6 +615,8 @@ pub async fn build_bdd_plan(
         open_use_keys: Arc::from([]),
         extensions: Arc::clone(&bindings),
         builtin_steps: config.builtin_steps,
+        isolate: config.isolate,
+        worker_index: None,
       };
       let registry = js::collect_step_registry(bundle, &cwd, &setup)
         .await

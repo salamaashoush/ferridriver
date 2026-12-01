@@ -444,6 +444,7 @@ impl Worker {
         continue;
       }
 
+      let mode = assignment.suite_mode;
       let mut result = ferridriver_expect::with_expect_config(
         self.expect_config(),
         Box::pin(self.run_single(browser, custom_pool, active_suites, assignment)),
@@ -456,7 +457,9 @@ impl Worker {
         results.push(result);
         break;
       }
-      if result.outcome.status == TestStatus::Failed || result.outcome.status == TestStatus::TimedOut {
+      if mode == crate::model::SuiteMode::Serial
+        && (result.outcome.status == TestStatus::Failed || result.outcome.status == TestStatus::TimedOut)
+      {
         serial_failed = true;
       }
       results.push(result);

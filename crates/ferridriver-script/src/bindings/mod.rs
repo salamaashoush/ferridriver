@@ -97,7 +97,7 @@ pub use mouse::MouseJs;
 pub use network::{RequestJs, ResponseJs, RouteJs, WebSocketJs};
 pub use page::PageJs;
 pub use registry::{CollectedAllow, CollectedTool, ScriptAttachment, tools_len, tools_snapshot};
-pub use sidecars::{SidecarJs, SidecarsJs, install_sidecars};
+pub use sidecars::{SidecarJs, SidecarPool, SidecarsJs, install_sidecars, sidecar_pool};
 pub use test::{
   CollectedAnnotation, CollectedFileConfigure, CollectedFileUse, CollectedFixture, CollectedSuite, CollectedTest,
   CollectedTestHook, CollectedTests, TEST_SKIP_SENTINEL, collect_tests, install_test, run_script_test,

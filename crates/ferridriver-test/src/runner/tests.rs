@@ -531,3 +531,18 @@ mod project_filter_tests {
     let _ = std::fs::remove_dir_all(&base);
   }
 }
+
+#[test]
+fn a_pinned_profile_shares_one_browser_across_every_worker() {
+  let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let free = LaunchPlan::default();
+  let (_, handles) = shared_browser_pool(&free, &ConnectMode::Launch, 9, false, false, &failed);
+  assert_eq!(handles.len(), 3, "an unpinned run pools four workers per browser");
+
+  let pinned = LaunchPlan {
+    user_data_dir: Some("/tmp/acme-profile".into()),
+    ..LaunchPlan::default()
+  };
+  let (_, handles) = shared_browser_pool(&pinned, &ConnectMode::Launch, 9, false, false, &failed);
+  assert_eq!(handles.len(), 1, "a second browser in one profile exits at launch");
+}

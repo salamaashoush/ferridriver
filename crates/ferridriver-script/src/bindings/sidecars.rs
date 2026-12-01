@@ -41,6 +41,26 @@ use crate::sidecar::{Sidecar, SidecarSpec};
 
 const DEFAULT_SEND_TIMEOUT_MS: u64 = 30_000;
 
+/// Live sidecar transports by declared name. A session gets one of its own
+/// unless its host hands it a shared pool: a sidecar is a request/response
+/// service, so VMs a host builds and discards (a BDD step VM per feature or
+/// per scenario) can share one warm process rather than each spawning a
+/// cold one.
+#[derive(Clone, Default)]
+pub struct SidecarPool(Arc<Mutex<FxHashMap<String, Arc<Sidecar>>>>);
+
+impl std::fmt::Debug for SidecarPool {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("SidecarPool")
+  }
+}
+
+/// A fresh, empty pool.
+#[must_use]
+pub fn sidecar_pool() -> SidecarPool {
+  SidecarPool::default()
+}
+
 /// Monotonic source of both connection-handle ids and per-listener ids.
 /// Globally unique is stronger than needed (listener ids only need to be
 /// unique within a handle) but keeps the counter logic trivial.
@@ -101,6 +121,24 @@ impl SidecarsJs {
     };
     let instance = Class::instance(ctx.clone(), wrapper)?;
     IntoJs::into_js(instance, &ctx)
+  }
+}
+
+/// `send(method, params, options)`: how long this one request may take,
+/// for a method known to be slow (creating a user, reading a mailbox),
+/// in place of the transport's 30 s default.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SendOptions {
+  pub timeout_ms: Option<u64>,
+}
+
+impl<'js> rquickjs::FromJs<'js> for SendOptions {
+  fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<Self> {
+    if value.is_undefined() || value.is_null() {
+      return Ok(Self::default());
+    }
+    crate::bindings::convert::serde_from_js(ctx, value)
   }
 }
 
@@ -243,6 +281,7 @@ impl SidecarJs {
     ctx: Ctx<'js>,
     method: String,
     params: Opt<Value<'js>>,
+    options: Opt<SendOptions>,
   ) -> rquickjs::Result<Value<'js>> {
     let params_json = match params.0 {
       Some(v) if !v.is_null() && !v.is_undefined() => {
@@ -250,7 +289,8 @@ impl SidecarJs {
       },
       _ => None,
     };
-    match self.inner.send(&method, params_json, self.default_timeout_ms).await {
+    let timeout_ms = options.0.and_then(|o| o.timeout_ms).unwrap_or(self.default_timeout_ms);
+    match self.inner.send(&method, params_json, timeout_ms).await {
       Ok(res) => crate::bindings::convert::json_to_js(&ctx, &res),
       Err(e) => Err(throw(&ctx, &e.to_string())),
     }
@@ -455,7 +495,7 @@ impl SidecarJs {
 ///
 /// When defining the classes, creating the instance or setting the global
 /// fails.
-pub fn install_sidecars(ctx: &Ctx<'_>, specs: &[SidecarSpec]) -> rquickjs::Result<()> {
+pub fn install_sidecars(ctx: &Ctx<'_>, specs: &[SidecarSpec], pool: Option<SidecarPool>) -> rquickjs::Result<()> {
   let g = ctx.globals();
   Class::<SidecarsJs>::define(&g)?;
   Class::<SidecarJs>::define(&g)?;
@@ -467,7 +507,7 @@ pub fn install_sidecars(ctx: &Ctx<'_>, specs: &[SidecarSpec]) -> rquickjs::Resul
     ctx.clone(),
     SidecarsJs {
       specs: Arc::new(map),
-      live: Arc::new(Mutex::new(FxHashMap::default())),
+      live: pool.unwrap_or_else(sidecar_pool).0,
     },
   )?;
   g.set("sidecars", inst)?;

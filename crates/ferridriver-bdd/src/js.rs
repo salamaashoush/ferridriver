@@ -129,6 +129,10 @@ pub struct BddSessionSetup {
   pub extensions: Arc<[ferridriver_script::ExtensionBinding]>,
   /// Include ferridriver's built-in Rust step library.
   pub builtin_steps: bool,
+  /// How long a step VM lives (`isolate`).
+  pub isolate: ferridriver_test::config::BddIsolation,
+  /// The worker the VM runs on, whose sidecar processes it shares.
+  pub worker_index: Option<u32>,
 }
 
 impl Default for BddSessionSetup {
@@ -138,6 +142,8 @@ impl Default for BddSessionSetup {
       open_use_keys: Arc::from([]),
       extensions: Arc::from([]),
       builtin_steps: true,
+      isolate: ferridriver_test::config::BddIsolation::Worker,
+      worker_index: None,
     }
   }
 }
@@ -361,6 +367,7 @@ impl JsBddSession {
 
     let engine_config = ScriptEngineConfig {
       sidecars: BDD_SIDECARS.get().cloned().unwrap_or_default(),
+      sidecar_pool: Some(bdd_sidecar_pool(setup.worker_index)),
       env: ferridriver_test::config::run_env(),
       ..Default::default()
     };
@@ -668,6 +675,7 @@ impl JsBddSession {
 
     let before_arg = HookArg {
       name: scenario.name.clone(),
+      uri: scenario.feature_path.display().to_string(),
       tags: scenario.tags.clone(),
       status: "PENDING".to_string(),
       message: None,
@@ -763,6 +771,7 @@ impl JsBddSession {
     });
     let after_arg = HookArg {
       name: scenario.name.clone(),
+      uri: scenario.feature_path.display().to_string(),
       tags: scenario.tags.clone(),
       status: if failed { "FAILED" } else { "PASSED" }.to_string(),
       message: after_msg,
@@ -816,6 +825,7 @@ impl JsBddSession {
     // skipped steps (after a failure) get no step hooks at all.
     let step_hook_arg = HookArg {
       name: scenario.name.clone(),
+      uri: scenario.feature_path.display().to_string(),
       tags: scenario.tags.clone(),
       status: "PENDING".to_string(),
       message: None,
@@ -855,6 +865,7 @@ impl JsBddSession {
     // failure), reverse registration order, warn-only on error.
     let after_step_arg = HookArg {
       name: scenario.name.clone(),
+      uri: scenario.feature_path.display().to_string(),
       tags: scenario.tags.clone(),
       status: match &status {
         JsStepStatus::Passed => "PASSED".to_string(),
@@ -983,6 +994,7 @@ pub async fn collect_step_registry(
   };
   let engine_config = ScriptEngineConfig {
     sidecars: BDD_SIDECARS.get().cloned().unwrap_or_default(),
+    sidecar_pool: Some(bdd_sidecar_pool(None)),
     env: ferridriver_test::config::run_env(),
     ..Default::default()
   };
@@ -1058,7 +1070,11 @@ type WorkerSessionCell = OnceCell<Arc<JsBddSession>>;
 /// fails, it just answers with the wrong registry. Projects that share
 /// a step graph still share one VM, because the key is the bundle's
 /// content.
-type WorkerSessions = DashMap<(u32, u64), Arc<WorkerSessionCell>>;
+type WorkerSessions = DashMap<SessionKey, Arc<WorkerSessionCell>>;
+
+/// A worker, the step graph it loads, and, under `isolate`, the feature
+/// file or scenario the VM belongs to (`None` shares it across them).
+type SessionKey = (u32, u64, Option<Arc<str>>);
 static WORKER_SESSIONS: OnceLock<WorkerSessions> = OnceLock::new();
 
 /// Content key for a compiled step bundle.
@@ -1089,6 +1105,21 @@ pub fn set_bdd_script_caps(caps: ferridriver_script::ScriptCaps) {
 /// declared sidecars (`sidecars.connect` rejects every name).
 static BDD_SIDECARS: OnceLock<Vec<ferridriver_script::sidecar::SidecarSpec>> = OnceLock::new();
 
+/// The sidecar pool of a worker. Every step VM the worker builds (one per
+/// feature or scenario under `isolate`) talks to the same warm process, and
+/// workers keep one each, as they did when each worker had one VM: a
+/// sidecar that holds per-caller state, such as a cookie jar, is never
+/// shared between scenarios running at once. A sidecar exits when the run
+/// does, as its fd 3/4 close with this process.
+fn bdd_sidecar_pool(worker: Option<u32>) -> ferridriver_script::bindings::SidecarPool {
+  static POOLS: OnceLock<DashMap<Option<u32>, ferridriver_script::bindings::SidecarPool>> = OnceLock::new();
+  POOLS
+    .get_or_init(DashMap::new)
+    .entry(worker)
+    .or_insert_with(ferridriver_script::bindings::sidecar_pool)
+    .clone()
+}
+
 /// Install the declared sidecar specs for the BDD step VM. Call before the
 /// run; idempotent (first set wins).
 pub fn set_bdd_sidecars(sidecars: Vec<ferridriver_script::sidecar::SidecarSpec>) {
@@ -1112,13 +1143,13 @@ pub fn bdd_sidecars() -> Vec<ferridriver_script::sidecar::SidecarSpec> {
 /// cleanup with their fixture scope, before their browser closes.
 pub async fn teardown_worker_sessions() {
   let Some(map) = WORKER_SESSIONS.get() else { return };
-  let keys: Vec<(u32, u64)> = map.iter().map(|entry| *entry.key()).collect();
+  let keys: Vec<SessionKey> = map.iter().map(|entry| entry.key().clone()).collect();
   for key in keys {
     teardown_worker_session(key).await;
   }
 }
 
-async fn teardown_worker_session(key: (u32, u64)) {
+async fn teardown_worker_session(key: SessionKey) {
   let Some(map) = WORKER_SESSIONS.get() else { return };
   let Some((_, cell)) = map.remove(&key) else { return };
   let Some(session) = cell.get() else { return };
@@ -1138,13 +1169,35 @@ async fn worker_session(
   cwd: Arc<Path>,
   setup: BddSessionSetup,
   fixtures: &FixturePool,
+  feature: &Path,
+  scenario_id: &str,
 ) -> Result<Arc<JsBddSession>, String> {
   let owner = fixtures
     .scope_root(ferridriver_test::FixtureScope::Worker)
     .ok_or_else(|| "BDD session requires a worker fixture scope".to_string())?;
   let map = WORKER_SESSIONS.get_or_init(DashMap::new);
+  let feature: Option<Arc<str>> = match setup.isolate {
+    ferridriver_test::config::BddIsolation::Worker => None,
+    ferridriver_test::config::BddIsolation::Feature => Some(Arc::from(feature.display().to_string())),
+    ferridriver_test::config::BddIsolation::Scenario => Some(Arc::from(scenario_id)),
+  };
+  let mut setup = setup;
+  setup.worker_index = Some(worker_index);
+  if feature.is_some() {
+    // A worker runs one file at a time: the VM of any other file it ran
+    // is finished, so its AfterAll runs and its fixtures tear down now.
+    let finished: Vec<SessionKey> = map
+      .iter()
+      .map(|entry| entry.key().clone())
+      .filter(|key| key.0 == worker_index && key.1 == bundle_key && key.2 != feature)
+      .collect();
+    for key in finished {
+      teardown_worker_session(key).await;
+    }
+  }
+  let key: SessionKey = (worker_index, bundle_key, feature);
   let cell = map
-    .entry((worker_index, bundle_key))
+    .entry(key.clone())
     .or_insert_with(|| Arc::new(OnceCell::new()))
     .clone();
   cell
@@ -1154,14 +1207,15 @@ async fn worker_session(
           .await
           .map_err(|e| e.to_string())?,
       );
-      let name = format!("__bdd_session_{bundle_key}");
+      let name = format!("__bdd_session_{bundle_key}_{}", key.2.as_deref().unwrap_or_default());
       owner.inject(&name, Arc::clone(&session));
       owner.register_teardown(
         &name,
         Arc::clone(&session) as _,
         Arc::new(move |_| {
+          let key = key.clone();
           Box::pin(async move {
-            teardown_worker_session((worker_index, bundle_key)).await;
+            teardown_worker_session(key).await;
             Ok(())
           })
         }),
@@ -1245,6 +1299,28 @@ fn scenario_verdict(result: &JsScenarioResult, strict: bool) -> Result<(), ferri
   Err(ferridriver_test::model::TestFailure::msg(msg))
 }
 
+/// How a feature's scenarios are scheduled. A feature with a VM of its
+/// own (`isolate = "feature"`) is one worker's, start to finish.
+fn suite_mode(is_serial: bool, isolate: ferridriver_test::config::BddIsolation) -> ferridriver_test::model::SuiteMode {
+  use ferridriver_test::model::SuiteMode;
+  if is_serial {
+    SuiteMode::Serial
+  } else if isolate == ferridriver_test::config::BddIsolation::Feature {
+    SuiteMode::Ordered
+  } else {
+    SuiteMode::Parallel
+  }
+}
+
+/// What names a scenario's VM under `isolate = "scenario"`.
+fn scenario_vm_key(scenario: &ScenarioExecution) -> Arc<str> {
+  Arc::from(format!(
+    "{}:{}",
+    scenario.feature_path.display(),
+    crate::translate::scenario_line(scenario).unwrap_or(0)
+  ))
+}
+
 /// Translate parsed Gherkin features into a `TestPlan` whose scenarios
 /// execute through per-worker JS sessions. Reuses the core
 /// `feature`/`scenario`/`filter` expansion and the shared
@@ -1259,7 +1335,7 @@ pub fn translate_features_js(
   extensions: Arc<[ferridriver_script::ExtensionBinding]>,
   options: &crate::scenario::ExpandOptions,
 ) -> ferridriver_test::model::TestPlan {
-  use ferridriver_test::model::{ExpectedStatus, Hooks, SuiteMode, TestCase, TestFailure, TestFn, TestSuite};
+  use ferridriver_test::model::{ExpectedStatus, Hooks, TestCase, TestFailure, TestFn, TestSuite};
 
   let cwd: Arc<Path> = Arc::from(cwd);
   let step_graph = bundle_key(bundle);
@@ -1271,6 +1347,8 @@ pub fn translate_features_js(
     open_use_keys: config.open_use_keys().into_iter().cloned().collect(),
     extensions,
     builtin_steps: config.builtin_steps,
+    isolate: config.isolate,
+    worker_index: None,
   };
   let browser_config = Arc::new(config.browser.clone());
   let mut suites = Vec::new();
@@ -1291,6 +1369,7 @@ pub fn translate_features_js(
       // refcount bump instead of deep-cloning the step Vec twice (mirrors
       // the Rust-step path in `translate::translate_scenario`).
       let id = crate::translate::scenario_id(&scenario, crate::translate::scenario_line(&scenario));
+      let scenario_key = scenario_vm_key(&scenario);
       let annotations = crate::translate::scenario_annotations(&scenario);
       let use_options = crate::translate::scenario_use_options(&scenario);
       let metadata = serde_json::to_value(&scenario.source).ok();
@@ -1304,6 +1383,7 @@ pub fn translate_features_js(
 
       let test_fn: TestFn = Arc::new(move |pool: FixturePool| {
         let scenario = Arc::clone(&scenario);
+        let scenario_key = Arc::clone(&scenario_key);
         let bundle = Arc::clone(&bundle);
         let cwd = Arc::clone(&cwd);
         let browser_config = Arc::clone(&browser_config);
@@ -1320,9 +1400,18 @@ pub fn translate_features_js(
             .await
             .map_err(|e| TestFailure::wrap("fixture 'request' failed", &e))?;
 
-          let session = worker_session(test_info.worker_index, bundle, step_graph, cwd, setup, &pool)
-            .await
-            .map_err(|e| TestFailure::msg(format!("JS step load failed: {e}")))?;
+          let session = Box::pin(worker_session(
+            test_info.worker_index,
+            bundle,
+            step_graph,
+            cwd,
+            setup,
+            &pool,
+            &scenario.feature_path,
+            &scenario_key,
+          ))
+          .await
+          .map_err(|e| TestFailure::msg(format!("JS step load failed: {e}")))?;
 
           let mut world = scenario_world(&pool, &session, &scenario, &test_info, request, &browser_config).await?;
 
@@ -1353,11 +1442,7 @@ pub fn translate_features_js(
       tests,
       hooks: Hooks::default(),
       annotations: Vec::new(),
-      mode: if is_serial {
-        SuiteMode::Serial
-      } else {
-        SuiteMode::Parallel
-      },
+      mode: suite_mode(is_serial, config.isolate),
     });
   }
 

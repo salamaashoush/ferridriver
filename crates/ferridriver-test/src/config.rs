@@ -7,12 +7,12 @@
 //! and failure types defined in this crate.
 
 pub use ferridriver_config::test::{
-  BrowserConfig, CliOverrides, ColorSchemeSetting, ContextConfig, DEFAULT_EXPECT_TIMEOUT_MS, ExpectConfig,
-  GeolocationConfig, GracefulShutdown, HttpCredentialsConfig, ProjectConfig, ProxyConfig, ReportSlowTestsConfig,
-  ReporterConfig, RetryStrategy, ScreenshotMode, ScreenshotOption, ShardArg, StringOrList, TestConfig, TestLocation,
-  ToHaveScreenshotConfig, ToMatchAriaSnapshotConfig, ToMatchSnapshotConfig, ToPassConfig, TraceMode, TraceOption,
-  UpdateSnapshotsMode, VideoConfig, VideoMode, VideoOption, ViewportConfig, ViewportOverride, WebServerConfig,
-  expand_device_keys,
+  BddIsolation, BrowserConfig, CliOverrides, ColorSchemeSetting, ContextConfig, DEFAULT_EXPECT_TIMEOUT_MS,
+  ExpectConfig, GeolocationConfig, GracefulShutdown, HttpCredentialsConfig, ProjectConfig, ProxyConfig,
+  ReportSlowTestsConfig, ReporterConfig, RetryStrategy, ScreenshotMode, ScreenshotOption, ShardArg, StringOrList,
+  TestConfig, TestLocation, ToHaveScreenshotConfig, ToMatchAriaSnapshotConfig, ToMatchSnapshotConfig, ToPassConfig,
+  TraceMode, TraceOption, UpdateSnapshotsMode, VideoConfig, VideoMode, VideoOption, ViewportConfig, ViewportOverride,
+  WebServerConfig, expand_device_keys,
 };
 
 use std::path::Path;

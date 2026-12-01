@@ -64,6 +64,8 @@ impl From<Argument> for JsArg {
 #[derive(Deserialize)]
 pub(crate) struct HookArgument {
   name: String,
+  #[serde(default)]
+  uri: String,
   tags: Vec<String>,
   status: String,
   message: Option<String>,
@@ -166,6 +168,7 @@ async fn execute(
     Action::Hook { index, argument } => {
       let argument = argument.map(|arg| HookArg {
         name: arg.name,
+        uri: arg.uri,
         tags: arg.tags,
         status: arg.status,
         message: arg.message,

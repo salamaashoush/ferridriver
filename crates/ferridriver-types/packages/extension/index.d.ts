@@ -100,11 +100,21 @@ export interface Artifacts {
  * Long-lived: the connection belongs to the session, so repeated calls do
  * not pay a process spawn.
  */
+export interface SidecarSendOptions {
+  /** How long this request may take, in place of the 30 s default. */
+  timeoutMs?: number;
+}
+
+export interface SidecarCall {
+  method: string;
+  params?: unknown;
+}
+
 export interface Sidecar {
   readonly name: string;
-  send<T = unknown>(method: string, params?: unknown): Promise<T>;
+  send<T = unknown>(method: string, params?: unknown, options?: SidecarSendOptions): Promise<T>;
   /** Pipeline many calls in one round trip; results are positional. */
-  sendMany<T = unknown>(calls: { method: string; params?: unknown }[]): Promise<T[]>;
+  sendMany<T = unknown>(calls: SidecarCall[]): Promise<T[]>;
   on(event: string, listener: (payload: unknown) => void): (payload: unknown) => void;
   once<T = unknown>(event: string): Promise<T>;
   off(event: string, listener?: (payload: unknown) => void): void;
@@ -465,6 +475,7 @@ declare global {
     globalTimeout?: unknown;
     hasBdd?: unknown;
     ignoreSnapshots?: unknown;
+    isolate?: unknown;
     language?: unknown;
     maxFailures?: unknown;
     maxParallelProjects?: unknown;
