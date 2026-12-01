@@ -14,14 +14,9 @@
 pub mod bridge;
 
 pub use bridge::{InfoBridge, WorldMeta, merge_use_options, static_annotation_pairs, world_data};
+pub use ferrijs_test::host::{BridgeFuture, DeadlineControl, RunTestSpec, SourceMap, TestInfoData};
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
-
-/// Future type of the async [`TestHostBridge`] methods.
-pub type BridgeFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
 /// Subject of a snapshot matcher, handed across the bridge as owned
 /// core handles (no host-side values leave the host). Cloneable because
@@ -130,81 +125,6 @@ pub enum AriaExpectation {
   File(crate::snapshot_path::SnapshotName),
 }
 
-/// A host's map from the code it actually executes back to the file the
-/// author wrote. A bundling host implements it over its source map; a
-/// host that runs sources as-is can implement it as the identity.
-pub trait SourceMap: Send + Sync {
-  /// `(file, line, column)` in the original source for a position in
-  /// the executed code, or `None` when the position cannot be mapped.
-  fn remap(&self, line: u32, column: u32) -> Option<(String, u32, u32)>;
-
-  /// `(file, line, column)` in the original source for a position in a
-  /// specific executed module (for multi-file staged module graphs where
-  /// each module carries its own source map).
-  fn remap_file(&self, _file: &str, line: u32, column: u32) -> Option<(String, u32, u32)> {
-    self.remap(line, column)
-  }
-}
-
-/// A host's watchdog for a runaway body — the interpreter-level
-/// interrupt the runner re-arms when a test asks for more time
-/// (`test.slow()`, `testInfo.setTimeout()`).
-pub trait DeadlineControl: Send + Sync {
-  fn arm(&self, timeout: Duration);
-  fn disarm(&self);
-}
-
-/// Static test metadata for one invocation — what a host mirrors onto
-/// its `testInfo`.
-#[derive(Debug, Clone)]
-pub struct TestInfoData {
-  pub title: String,
-  pub title_path: Vec<String>,
-  pub file: String,
-  pub line: u32,
-  pub column: u32,
-  pub retry: u32,
-  pub worker_index: u32,
-  pub parallel_index: u32,
-  pub repeat_each_index: u32,
-  pub timeout_ms: u64,
-  /// `passed` | `failed` | `timedOut` | `skipped`
-  pub expected_status: String,
-  pub tags: Vec<String>,
-  pub output_dir: String,
-  pub snapshot_dir: String,
-  pub snapshot_suffix: String,
-  pub project_name: Option<String>,
-  /// Playwright's `testInfo.config` — the resolved `FullConfig`, the
-  /// same document the reporter API hands a reporter, so the two cannot
-  /// describe different runs.
-  pub config: serde_json::Value,
-}
-
-impl Default for TestInfoData {
-  fn default() -> Self {
-    Self {
-      title: String::new(),
-      title_path: Vec::new(),
-      file: String::new(),
-      line: 0,
-      column: 0,
-      retry: 0,
-      worker_index: 0,
-      parallel_index: 0,
-      repeat_each_index: 0,
-      timeout_ms: 0,
-      expected_status: String::new(),
-      tags: Vec::new(),
-      output_dir: String::new(),
-      snapshot_dir: String::new(),
-      snapshot_suffix: String::new(),
-      project_name: None,
-      config: serde_json::Value::Null,
-    }
-  }
-}
-
 /// Per-test fixtures + config scalars the runner resolved before
 /// dispatching into a host.
 #[derive(Clone, Default)]
@@ -229,23 +149,4 @@ pub struct TestWorldData {
   /// matchers use.
   pub expect: Arc<crate::config::ExpectConfig>,
   pub info: TestInfoData,
-}
-
-/// One test invocation: the host's registry index plus the each-hook
-/// indices the body runs between (outer-first for before, inner-first
-/// for after). Hooks run inside the test so custom fixtures are shared
-/// between hooks and body, and a hook failure fails the test —
-/// Playwright semantics.
-#[derive(Debug, Clone, Default)]
-pub struct RunTestSpec {
-  pub test_idx: usize,
-  /// Suite modifiers (`test.skip(callback)` and friends) that apply to
-  /// this test, outer scope first. Evaluated BEFORE `hooks_before` —
-  /// Playwright orders them the same way ("Modifiers first, then
-  /// hooks", `worker/workerMain.ts:556`), because a modifier decides
-  /// whether the hooks should run at all.
-  pub modifiers: Vec<usize>,
-  pub hooks_before: Vec<usize>,
-  pub hooks_after: Vec<usize>,
-  pub source_label: String,
 }

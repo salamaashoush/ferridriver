@@ -22,51 +22,7 @@ use crate::config::BrowserConfig;
 
 // ── Types ──
 
-/// Fixture lifecycle scope.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FixtureScope {
-  /// Created fresh for each test, torn down after.
-  Test,
-  /// Shared across all tests in a single worker.
-  Worker,
-  /// Shared across all workers (global setup/teardown).
-  Global,
-}
-
-impl FixtureScope {
-  /// The name this scope is written as in a `{ scope: … }` option bag
-  /// and printed as in a diagnostic.
-  #[must_use]
-  pub fn label(self) -> &'static str {
-    match self {
-      Self::Test => "test",
-      Self::Worker => "worker",
-      Self::Global => "global",
-    }
-  }
-
-  /// Parse the name a host wrote, or `None` when it is not a scope.
-  #[must_use]
-  pub fn from_label(name: &str) -> Option<Self> {
-    match name {
-      "test" => Some(Self::Test),
-      "worker" => Some(Self::Worker),
-      "global" => Some(Self::Global),
-      _ => None,
-    }
-  }
-
-  /// Widening rank: a fixture may depend only on one that lives at
-  /// least as long as it does (`Test` < `Worker` < `Global`).
-  #[must_use]
-  pub fn rank(self) -> u8 {
-    match self {
-      Self::Test => 0,
-      Self::Worker => 1,
-      Self::Global => 2,
-    }
-  }
-}
+pub use ferrijs_test::fixture::FixtureScope;
 
 /// Type-erased fixture value stored in the pool.
 type ArcValue = Arc<dyn Any + Send + Sync>;

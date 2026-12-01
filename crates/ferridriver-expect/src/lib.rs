@@ -1,136 +1,37 @@
-//! Value matchers (Jest-compatible) and asymmetric matchers for
-//! ferridriver's `expect()` API. Shared between the test runner
-//! (`ferridriver-test`) and the `QuickJS` scripting layer
-//! (`ferridriver-script`) so both surfaces dispatch through the same
-//! Rust core (per [the Rust-is-the-source-of-truth rule]).
+//! Value matchers (Jest-compatible), asymmetric matchers, and web-first
+//! browser matchers for ferridriver's `expect()` API.
 //!
-//! Web-first matchers (locator/page/apiResponse) still live in
-//! `ferridriver-test::expect` because they need the test runner's
-//! polling + screenshot context. This crate is intentionally tiny:
-//! `regex`, `serde`, `serde_json` deps only.
-//!
-//! [the Rust-is-the-source-of-truth rule]: https://github.com/salamaashoush/ferridriver/blob/main/CLAUDE.md
+//! All core value/asymmetric/live/soft/extend matchers are re-exported
+//! directly from [`ferrijs_expect`] so `ferrijs` and `ferridriver` share a
+//! single implementation. This crate layers browser-specific web-first
+//! matchers (`locator`, `page`, `api_response`) and trace-integrated polling
+//! on top.
 
 pub mod api_response;
-pub mod asymmetric;
 pub mod builder;
-pub mod diff;
-pub mod equality;
-pub mod extend;
 pub mod locator;
 pub mod page;
 pub mod poll;
-pub mod soft;
-pub mod subject;
-pub mod throw;
-pub mod value;
 mod web;
 
-pub use asymmetric::{
-  ASYM_TAG_KEY, Asymmetric, CustomAsymmetric, Evaluator, TypeTag, deep_equal, deep_equal_with, match_object,
-  match_object_with,
+pub use ferrijs_expect::{
+  ASYM_TAG_KEY, AssertionFailure, Asymmetric, BUILTIN_MATCHER_NAMES, CallerLocation, CustomAsymmetric, EqualityMode,
+  Evaluator, ExpectConfigure, ExpectFn, ExpectLive, ExpectMeta, ExpectValue, JsType, LiveError, LiveValue,
+  MatcherContext, MatcherInputError, MatcherResult, MatcherSet, NO_MESSAGE, PatternError, PromiseMismatch, PromiseMode,
+  PropSegment, Setting, Shape, SoftSink, StringOrRegex, ThrowMatcher, ThrownError, TypeTag, ValueMatcher, absorb,
+  absorb_result, asymmetric, compile_js_regex, deep_equal, deep_equal_with, default_failure, diff, equality, equals,
+  expect_fn, expect_live, expect_value, extend, finalize, invalid_result_message, is_builtin_matcher, js_regex_source,
+  json_diff, match_object, match_object_with, matcher, normalize_white_space, not_a_matcher_message, pattern,
+  pretty_json, promise_failure, run_value_matcher, shadowed_names, soft, subject, throw, unified_diff, value,
+  with_sink,
 };
+
 pub use builder::{
   CheckedOptions, CssPseudo, Expect, ExpectPoll, HaveCssOptions, InViewportOptions, ToPassOptions, expect,
   expect_configured, expect_poll, to_pass, to_pass_with_options,
-};
-pub use diff::{json_diff, pretty_json, unified_diff};
-pub use equality::{Mode as EqualityMode, equals};
-pub use extend::{
-  BUILTIN_MATCHER_NAMES, ExpectConfigure, ExpectMeta, MatcherContext, MatcherResult, MatcherSet, NO_MESSAGE, Setting,
-  ValueMatcher, default_failure, finalize, invalid_result_message, is_builtin_matcher, matcher, not_a_matcher_message,
-  run_value_matcher, shadowed_names,
 };
 pub use locator::TextMatchOptions;
 pub use poll::{
   DEFAULT_EXPECT_TIMEOUT, ExpectContext, MatchError, POLL_INTERVALS, current_expect_config, default_expect_timeout,
   poll_traced, poll_until, set_default_expect_timeout, with_expect_config,
 };
-pub use soft::{SoftSink, absorb, absorb_result, with_sink};
-pub use subject::{
-  ExpectLive, JsType, LiveError, LiveValue, MatcherInputError, PromiseMismatch, PromiseMode, PropSegment, Shape,
-  expect_live, promise_failure,
-};
-pub use throw::{ExpectFn, ThrowMatcher, ThrownError, expect_fn};
-pub use value::{ExpectValue, StringOrRegex, expect_value};
-
-/// Failure produced by a synchronous value matcher.
-///
-/// `message` is the formatted, JS-ready failure body (already includes
-/// the diff inline so the rquickjs error and a Rust panic carry the
-/// same text). `diff` is the same diff in isolation — handy for
-/// reporters that want to colorize / re-render it. `location` is the
-/// `#[track_caller]` site that invoked the matcher; the test-runner
-/// adapter splices it into the printed failure.
-#[derive(Debug, Clone)]
-pub struct AssertionFailure {
-  pub message: String,
-  pub diff: Option<String>,
-  pub location: Option<CallerLocation>,
-  /// Raised by a `.soft()` assertion: the current test records it and
-  /// carries on instead of stopping here. See [`crate::soft`].
-  pub soft: bool,
-  /// The page's accessibility tree where a web-first assertion failed:
-  /// Playwright's `errorContext`.
-  pub error_context: Option<String>,
-}
-
-/// Source location captured at the matcher call site. `'static` strings
-/// come straight from `std::panic::Location` — no allocations on the
-/// happy path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CallerLocation {
-  pub file: &'static str,
-  pub line: u32,
-  pub column: u32,
-}
-
-impl CallerLocation {
-  #[must_use]
-  pub fn from_std(loc: &'static std::panic::Location<'static>) -> Self {
-    Self {
-      file: loc.file(),
-      line: loc.line(),
-      column: loc.column(),
-    }
-  }
-}
-
-impl std::fmt::Display for CallerLocation {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    write!(f, "{}:{}:{}", self.file, self.line, self.column)
-  }
-}
-
-impl AssertionFailure {
-  pub fn new(message: impl Into<String>, diff: Option<String>) -> Self {
-    Self {
-      message: message.into(),
-      diff,
-      location: None,
-      soft: false,
-      error_context: None,
-    }
-  }
-
-  /// Mark it soft only when the assertion was.
-  #[must_use]
-  pub fn with_soft(mut self, soft: bool) -> Self {
-    self.soft = soft;
-    self
-  }
-
-  #[must_use]
-  pub fn with_location(mut self, loc: CallerLocation) -> Self {
-    self.location = Some(loc);
-    self
-  }
-}
-
-impl std::fmt::Display for AssertionFailure {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.write_str(&self.message)
-  }
-}
-
-impl std::error::Error for AssertionFailure {}

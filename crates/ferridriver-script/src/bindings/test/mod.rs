@@ -32,9 +32,7 @@ pub use collect::{
   CollectedSuite, CollectedTest, CollectedTestHook, CollectedTests, collect_tests,
 };
 pub use registry::{CollectedAnnotation, CollectedSuiteMode, TEST_SKIP_SENTINEL, base_is_sealed, seal_base_fixtures};
-pub(crate) use registry::{
-  TestRegistry, current_bridge, destructured_keys, fixture_set_of, optional_bridge, with_test_registry,
-};
+pub(crate) use registry::{TestRegistry, current_bridge, destructured_keys, fixture_set_of, with_test_registry};
 pub(crate) use runner::{resolve_custom_fixtures, teardown_test_fixtures};
 pub use runner::{run_script_test, run_standalone_hook, run_test, teardown_worker_fixtures};
 pub(crate) use step::{

@@ -3,11 +3,9 @@
 
 mod info;
 mod outcome;
-mod step;
 #[cfg(test)]
 mod tests;
 
-use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -15,125 +13,15 @@ use std::time::Duration;
 
 use crate::fixture::FixturePool;
 
+pub use ferrijs_test::model::{
+  HookOwner, HookPhase, HookRegistration, HookScope, ShardInfo, StepCategory, StepLocation, StepStatus, SuiteMode,
+  TestId, TestStep, hex_prefix, nest_steps,
+};
 pub use info::{OpenStep, OpenSteps, RecordedStep, StepHandle, TestInfo, TestOutput};
 pub use outcome::{
   Attachment, AttachmentBody, Context, ExpectedStatus, TestAnnotation, TestFailure, TestModifiers, TestOutcome,
   TestOutcomeKind, TestStatus, outcome_kind,
 };
-pub use step::{StepCategory, StepLocation, StepStatus, TestStep, nest_steps};
-
-// ── Test Identity ──
-
-/// Globally unique test identifier.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct TestId {
-  pub repeat_each_index: u32,
-  pub file: String,
-  pub suite: Option<String>,
-  pub name: String,
-  /// Source line number (used by rerun reporter for `file:line` output).
-  pub line: Option<usize>,
-  /// Source column, when the discovery layer parsed one. Reporters that
-  /// mirror Playwright's JSON report emit `{file, line, column}` triples.
-  pub column: Option<usize>,
-  /// `file` relative to the config root, `/`-separated. `file` is
-  /// relative to the working directory, which differs between machines
-  /// and invocations, so identity ([`Self::stable_id`]) hashes this
-  /// instead. `None` until [`TestPlan::anchor`] has run.
-  pub root_path: Option<String>,
-}
-
-impl TestId {
-  /// Stable full name for display.
-  ///
-  /// Rendered from [`Self::title_path`], so what a reporter prints and
-  /// what a step's title path continues can never disagree: one nested
-  /// `describe` per segment, joined for display with ` > `.
-  #[must_use]
-  pub fn full_name(&self) -> String {
-    self.title_path().join(" > ")
-  }
-
-  #[must_use]
-  pub fn execution_key(&self) -> String {
-    let name = self.full_name();
-    if self.repeat_each_index == 0 {
-      name
-    } else {
-      format!("{name} (repeat:{})", self.repeat_each_index)
-    }
-  }
-
-  /// File path with optional line number (e.g., `features/login.feature:15`).
-  #[must_use]
-  pub fn file_location(&self) -> String {
-    match self.line {
-      Some(line) => format!("{}:{}", self.file, line),
-      None => self.file.clone(),
-    }
-  }
-
-  /// The title path a UI shows: file, then each enclosing suite, then the
-  /// test's own name.
-  ///
-  /// The ONE derivation. `testInfo.titlePath`, `stepInfo.titlePath`,
-  /// [`Self::full_name`] and [`Self::stable_id`] all read it, so a
-  /// nested `describe` is one segment for every consumer. A suite id is
-  /// `file::outer::inner`; a file-level suite carries the file itself,
-  /// which would otherwise print twice.
-  #[must_use]
-  pub fn title_path(&self) -> Vec<String> {
-    let mut titles = vec![self.file.clone()];
-    if let Some(suite) = &self.suite
-      && *suite != self.file
-    {
-      let path = suite.strip_prefix(&format!("{}::", self.file)).unwrap_or(suite);
-      titles.extend(path.split("::").map(ToString::to_string));
-    }
-    titles.push(self.name.clone());
-    titles
-  }
-
-  /// The file as identity sees it: relative to the config root once the
-  /// plan is anchored, the working-directory path before.
-  #[must_use]
-  pub fn anchored_file(&self) -> &str {
-    self.root_path.as_deref().unwrap_or(&self.file)
-  }
-
-  /// Short, stable, filesystem- and URL-safe identity for this test in
-  /// `project`.
-  ///
-  /// Shaped exactly like Playwright's
-  /// (`suiteUtils.ts::bindFileSuiteToProject`): the file's hash, a dash,
-  /// then the hash of the project-qualified title path. Two things
-  /// depend on it being this and not a display name — a live trace is
-  /// found on disk by `<testId>.json`, and a UI asks to run tests by id.
-  #[must_use]
-  pub fn stable_id(&self, project: &str) -> String {
-    let file = self.anchored_file();
-    let file_id = ferridriver::tracing::sha1_hex(file.as_bytes());
-    let titles = self.title_path();
-    let mut expression = format!("[project={project}]{file}\u{1e}{}", titles[1..].join("\u{1e}"));
-    if self.repeat_each_index > 0 {
-      use std::fmt::Write;
-      let _ = write!(expression, " (repeat:{})", self.repeat_each_index);
-    }
-    let test_id = ferridriver::tracing::sha1_hex(expression.as_bytes());
-    format!("{}-{}", hex_prefix(&file_id, 20), hex_prefix(&test_id, 20))
-  }
-}
-
-/// The first `len` characters of a hex digest, or all of it when shorter.
-pub(crate) fn hex_prefix(digest: &str, len: usize) -> &str {
-  digest.get(..len).unwrap_or(digest)
-}
-
-impl fmt::Display for TestId {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str(&self.full_name())
-  }
-}
 
 // ── Test Function ──
 
@@ -170,20 +58,6 @@ pub struct TestCase {
 }
 
 // ── Test Suite ──
-
-/// How tests within a suite are scheduled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SuiteMode {
-  /// Tests run in parallel (default for fullyParallel, or `test.describe.parallel()`).
-  #[default]
-  Parallel,
-  /// Tests run sequentially in one worker. If one fails, rest are skipped.
-  /// Maps to `test.describe.serial()`.
-  Serial,
-  /// Tests run in order in one worker, and a failure does not skip the
-  /// rest: Playwright's `default` mode, and how `WebdriverIO` runs a spec file.
-  Ordered,
-}
 
 /// A group of tests (maps to `test.describe` / `#[cfg(test)] mod`).
 #[derive(Clone)]
@@ -333,12 +207,6 @@ impl TestPlan {
   }
 }
 
-#[derive(Debug, Clone)]
-pub struct ShardInfo {
-  pub current: u32,
-  pub total: u32,
-}
-
 // ── Plan Builder ──
 
 /// Suite metadata for plan building.
@@ -357,38 +225,6 @@ pub struct HookDef {
   /// Suite ID this hook belongs to. Empty string = root/default suite.
   pub suite_id: String,
   pub kind: HookKind,
-}
-
-/// Generic lifecycle phase shared across all front-end hook syntaxes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HookPhase {
-  Before,
-  After,
-}
-
-/// Generic lifecycle scope shared across E2E and BDD hooks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HookScope {
-  Suite,
-  Scenario,
-  Step,
-}
-
-/// Where a hook attaches in the runner model.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HookOwner {
-  Root,
-  Suite(String),
-}
-
-/// Unified hook registration metadata used by adapters before execution hooks are built.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HookRegistration {
-  pub phase: HookPhase,
-  pub scope: HookScope,
-  pub owner: HookOwner,
-  pub tags: Option<String>,
-  pub requested_fixtures: Vec<String>,
 }
 
 /// Hook kind with the associated callback.
