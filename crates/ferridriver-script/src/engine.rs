@@ -998,6 +998,7 @@ impl Session {
     }
     let install = self.globals_install(context);
     let bytecode = Arc::clone(&bundle.bytecode);
+    let graph = bundle.graph.clone();
     let mapper = bundle.mapper();
     let args = args.to_vec();
     let run = self.rt.run(
@@ -1005,6 +1006,9 @@ impl Session {
       Box::new(move |ctx| {
         Box::pin(async move {
           install_call_globals(&ctx, install)?;
+          if let Some(graph) = &graph {
+            ferrijs::modules::stage_graph(&ctx, graph);
+          }
           let value = ferrijs::module_body(&ctx, &bytecode, mapper, &args).await?;
           // A module that registered a tool at its top level has no
           // callable until the bindings are rebuilt.

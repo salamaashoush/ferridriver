@@ -100,6 +100,19 @@ pub(super) fn ensure_context_event_pump(ctx: &Ctx<'_>) -> tokio::sync::mpsc::Sen
   tx
 }
 
+/// Wait until every event already queued on this context's event pump has been
+/// dispatched to its JS listeners. No-op when no context listener has been
+/// registered yet.
+pub(crate) async fn drain_context_event_pump(ctx: &Ctx<'_>) {
+  let tx = ctx.userdata::<ContextEventPumpUd>().map(|ud| ud.0.clone());
+  if let Some(tx) = tx {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    if tx.send(ContextEventMsg::Drain(done_tx)).await.is_ok() {
+      let _ = done_rx.await;
+    }
+  }
+}
+
 /// Lift a context event into the live class instance Playwright hands a
 /// listener — the same mapping `waitForEvent` performs.
 pub(super) fn context_event_to_js<'js>(
