@@ -99,7 +99,28 @@ pub fn install_expect(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
 fn locator_subtitle(_ctx: &Ctx<'_>, value: &Value<'_>) -> Option<String> {
   Class::<LocatorJs>::from_value(value)
     .ok()
-    .map(|c| c.borrow().inner_ref().selector().to_string())
+    .map(|c| ferridriver::locator_generator::as_locator_description(c.borrow().inner_ref().selector()))
+}
+
+/// Strip leading `QuickJS` synthetic wrapper frames (`eval_script`, `<eval>`,
+/// `<input>`) introduced by `abort.rs` and `MATCHER_STEPS` so async matcher
+/// failures point straight at the caller's line.
+fn strip_synthetic_frames(stack: &str) -> String {
+  let kept: Vec<&str> = stack
+    .lines()
+    .filter(|line| {
+      let trimmed = line.trim();
+      !trimmed.contains("(eval_script:")
+        && !trimmed.starts_with("at eval_script:")
+        && !trimmed.contains("(<eval>:")
+        && !trimmed.contains("(<input>:")
+    })
+    .collect();
+  if kept.is_empty() {
+    stack.to_string()
+  } else {
+    kept.join("\n")
+  }
 }
 
 // ── Shared helpers for web-first matchers ────────────────────────────
@@ -123,8 +144,8 @@ impl WebExpectState {
       message: expect.message().map(str::to_string),
       stack: expect
         .stack()
-        .map(str::to_string)
-        .or_else(|| call_stack.as_deref().map(str::to_string)),
+        .map(strip_synthetic_frames)
+        .or_else(|| call_stack.as_deref().map(strip_synthetic_frames)),
     }
   }
 

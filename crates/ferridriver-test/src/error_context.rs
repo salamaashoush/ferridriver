@@ -161,7 +161,8 @@ fn first_user_frame(stack: &str) -> Option<(String, u32, u32)> {
     let line_number = parts.next()?.parse::<u32>().ok()?;
     let file = parts.next()?;
     let in_dependency = file.contains("/node_modules/") || file.contains("\\node_modules\\");
-    (!file.is_empty() && !in_dependency).then(|| (file.to_string(), line_number, column))
+    let synthetic = file == "eval_script" || file.starts_with('<');
+    (!file.is_empty() && !in_dependency && !synthetic).then(|| (file.to_string(), line_number, column))
   })
 }
 
@@ -278,5 +279,9 @@ mod tests {
       Some(("tests/a.rs".to_string(), 10, 7))
     );
     assert_eq!(first_user_frame("    at <anonymous> (native)"), None);
+    assert_eq!(
+      first_user_frame("    at toHaveText (eval_script:10:19)\n    at <anonymous> (probe.spec.ts:4:43)"),
+      Some(("probe.spec.ts".to_string(), 4, 43))
+    );
   }
 }

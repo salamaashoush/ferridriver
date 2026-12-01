@@ -234,15 +234,3 @@ opt-level = 1
 
 [profile.dev.package.ferridriver-mcp]
 opt-level = 1
-
-[patch.crates-io]
-ferrijs = { git = "https://github.com/salamaashoush/ferrijs", tag = "v0.11.0" }
-ferrijs-std = { git = "https://github.com/salamaashoush/ferrijs", tag = "v0.11.0" }
-ferrijs-fetch = { git = "https://github.com/salamaashoush/ferrijs", tag = "v0.11.0" }
-ferrijs-bundle = { git = "https://github.com/salamaashoush/ferrijs", tag = "v0.11.0" }
-ferrijs-permissions = { git = "https://github.com/salamaashoush/ferrijs", tag = "v0.11.0" }
-ferrijs-serde = { git = "https://github.com/salamaashoush/ferrijs", tag = "v0.11.0" }
-ferrijs-intl = { git = "https://github.com/salamaashoush/ferrijs", tag = "v0.11.0" }
-ferrijs-expect = { git = "https://github.com/salamaashoush/ferrijs", tag = "v0.11.0" }
-ferrijs-test = { git = "https://github.com/salamaashoush/ferrijs", tag = "v0.11.0" }
-ferrijs-testjs = { git = "https://github.com/salamaashoush/ferrijs", tag = "v0.11.0" }
