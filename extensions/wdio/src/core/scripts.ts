@@ -182,22 +182,30 @@ export function clickPoint(elem: Element): ClickVerdict {
     const box = elem.getBoundingClientRect();
     if (box.width === 0 && box.height === 0) return { error: 'not interactable' };
   }
-  elem.scrollIntoView({ block: 'end', inline: 'nearest' });
-  const rect = elem.getClientRects()[0] ?? elem.getBoundingClientRect();
-  if (rect.width === 0 || rect.height === 0) return { error: 'not interactable' };
-  const x = rect.left + rect.width / 2;
-  const y = rect.top + rect.height / 2;
-  let hit = elem.ownerDocument.elementFromPoint(x, y);
-  while (hit && hit.shadowRoot) {
-    const inner = hit.shadowRoot.elementFromPoint(x, y);
-    if (!inner || inner === hit) break;
-    hit = inner;
-  }
-  if (hit && (hit === elem || elem.contains(hit))) return { x, y };
-  // A label's click lands on its control, which may sit elsewhere.
-  if (hit && elem instanceof HTMLLabelElement && elem.control && (hit === elem.control || elem.control.contains(hit))) {
-    return { x, y };
-  }
-  const by = hit ? `<${hit.tagName.toLowerCase()}${hit.id ? ` id="${hit.id}"` : ''}${hit.className && typeof hit.className === 'string' ? ` class="${hit.className}"` : ''}>` : undefined;
-  return { error: 'intercepted', by };
+  const probe = (): ClickVerdict => {
+    const rect = Array.from(elem.getClientRects()).find((r) => r.width > 0 && r.height > 0) ?? elem.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return { error: 'not interactable' };
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    let hit = elem.ownerDocument.elementFromPoint(x, y);
+    while (hit && hit.shadowRoot) {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    if (hit && (hit === elem || elem.contains(hit))) return { x, y };
+    // A label's click lands on its control, which may sit elsewhere.
+    if (hit && elem instanceof HTMLLabelElement && elem.control && (hit === elem.control || elem.control.contains(hit))) {
+      return { x, y };
+    }
+    const by = hit ? `<${hit.tagName.toLowerCase()}${hit.id ? ` id="${hit.id}"` : ''}${hit.className && typeof hit.className === 'string' ? ` class="${hit.className}"` : ''}>` : undefined;
+    return { error: 'intercepted', by };
+  };
+  // Avoid scrolling when the element is already in view and unobstructed
+  // (e.g. a hover menu that closes on scroll). Otherwise centre it as
+  // chromedriver does, where `block: 'end'` parks it under a sticky footer.
+  const first = probe();
+  if ('x' in first) return first;
+  elem.scrollIntoView({ block: 'center', inline: 'center' });
+  return probe();
 }

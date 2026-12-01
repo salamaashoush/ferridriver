@@ -7,6 +7,27 @@ export interface Lowered {
   selector: string;
   /** An XPath that starts at the document root, even when chained from an element. */
   absolute: boolean;
+  /** What to use instead of `selector` when the lookup is chained from an element. */
+  scoped?: string;
+}
+
+/**
+ * WebDriver's Find Element From Element runs CSS as `querySelectorAll` on the
+ * element: the selector matches against the whole document and only the
+ * results must be descendants, so `.wrapper .target` from the `.wrapper`
+ * itself finds its target. Playwright's CSS engine matches inside the scope
+ * alone, which finds nothing there.
+ */
+export const QUERY_SELECTOR_ENGINE = 'wdio-css';
+
+export function querySelectorEngine(): {
+  query(root: ParentNode, selector: string): Element | null;
+  queryAll(root: ParentNode, selector: string): Element[];
+} {
+  return {
+    query: (root, selector) => root.querySelector(selector),
+    queryAll: (root, selector) => Array.from(root.querySelectorAll(selector)),
+  };
 }
 
 function xpathLiteral(text: string): string {
@@ -78,5 +99,6 @@ export function lowerSelector(selector: string): Lowered {
 
   // WebdriverIO's deep selector pierces shadow roots; Playwright's CSS engine
   // already does.
-  return { selector: `css=${s.replace(/\s*>>>\s*/g, ' ')}`, absolute: false };
+  if (s.includes('>>>')) return { selector: `css=${s.replace(/\s*>>>\s*/g, ' ')}`, absolute: false };
+  return { selector: `css=${s}`, absolute: false, scoped: `${QUERY_SELECTOR_ENGINE}=${s}` };
 }

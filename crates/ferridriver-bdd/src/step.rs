@@ -41,7 +41,13 @@ pub enum StepParam {
   Int(i64),
   Float(f64),
   Word(String),
-  Custom { type_name: String, value: String },
+  Custom {
+    type_name: String,
+    value: String,
+  },
+  /// An optional regular-expression group that did not take part in the match.
+  /// cucumber-js hands a step `null` for it, which `seen != null` style checks rely on.
+  Absent,
 }
 
 impl StepParam {
@@ -53,6 +59,7 @@ impl StepParam {
       Self::Int(i) => i.to_string(),
       Self::Float(f) => f.to_string(),
       Self::Custom { value, .. } => value.clone(),
+      Self::Absent => String::new(),
     }
   }
 
@@ -65,6 +72,7 @@ impl StepParam {
       Self::String(s) | Self::Word(s) => s.parse().ok(),
       Self::Float(f) => Some(float_to_int(*f)),
       Self::Custom { value, .. } => value.parse().ok(),
+      Self::Absent => None,
     }
   }
 
@@ -75,6 +83,7 @@ impl StepParam {
       Self::Int(i) => Some(int_to_float(*i)),
       Self::String(s) | Self::Word(s) => s.parse().ok(),
       Self::Custom { value, .. } => value.parse().ok(),
+      Self::Absent => None,
     }
   }
 }

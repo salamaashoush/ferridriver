@@ -12,6 +12,9 @@
     #pulsing { animation: pulse 0.3s infinite alternate; }
     #covered { position: relative; }
     #cover { position: absolute; top: 0; left: 0; width: 120px; height: 40px; background: rgba(0,0,0,0.1); }
+    #panel { height: 120px; overflow: auto; }
+    #panel .row { height: 40px; }
+    #panel-footer { position: sticky; bottom: 0; height: 40px; background: rgb(200, 200, 200); }
   </style>
 </head>
 <body>
@@ -36,7 +39,14 @@
   <p id="keys"></p>
   <button id="pulsing" onclick="this.dataset.clicked='yes'">Pulsing</button>
   <div id="covered"><button id="under">Under</button><div id="cover"></div></div>
+  <div id="panel">
+    <div class="row"></div><div class="row"></div><div class="row"></div><div class="row"></div>
+    <div class="row"><button id="mid-panel" onclick="this.dataset.clicked='yes'">In the panel</button></div>
+    <div class="row"></div><div class="row"></div><div class="row"></div><div class="row"></div>
+    <div id="panel-footer">Sticky footer</div>
+  </div>
   <ul id="list"><li>one</li><li>two</li><li>three</li></ul>
+  <div class="slot" id="slot-a"><span class="slot-target">A</span></div>
   <iframe id="frame" name="inner" src="/frame.html"></iframe>
   <div id="far">far away</div>
   <script>

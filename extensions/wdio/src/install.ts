@@ -4,11 +4,12 @@
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 
-import type { BrowserContext, Download, Page } from '@ferridriver/test';
+import { type BrowserContext, type Download, type Page, selectors } from '@ferridriver/test';
 import { Before, After, setDefaultTimeout } from '@cucumber/cucumber';
 import { defineDefaults } from 'ferridriver';
 import { $, $$, bind, browser, config, expect, unbind } from 'ferridriver-wdio';
 
+import { QUERY_SELECTOR_ENGINE, querySelectorEngine } from './core/selector';
 import type { CucumberOpts, WorldParameters } from './core/types';
 
 // A WebdriverIO suite brings its whole step library; a built-in step that
@@ -16,6 +17,9 @@ import type { CucumberOpts, WorldParameters } from './core/types';
 // And WebdriverIO runs each spec file in a worker of its own, so a page
 // object's module state starts fresh per feature file.
 defineDefaults({ test: { builtinSteps: false, isolate: "feature" } });
+
+// Before any page loads, so every document the suite opens carries it.
+await selectors.register(QUERY_SELECTOR_ENGINE, querySelectorEngine);
 
 /** The scenario's World, as far as binding WebdriverIO to it reads it. */
 type ScenarioWorld = FerriWorld & {

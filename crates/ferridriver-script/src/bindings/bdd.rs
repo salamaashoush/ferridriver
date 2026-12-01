@@ -973,6 +973,8 @@ pub enum JsArg {
     type_name: String,
     raw: String,
   },
+  /// An optional group that did not match, passed as `null` as cucumber-js does.
+  Null,
 }
 
 /// Outcome of a JS step/hook beyond plain pass (cucumber return
@@ -1057,6 +1059,9 @@ pub async fn invoke_step(
         JsArg::Int(i) => args.push_arg(*i).map_err(|e| ScriptError::internal(e.to_string()))?,
         JsArg::Float(f) => args.push_arg(*f).map_err(|e| ScriptError::internal(e.to_string()))?,
         JsArg::Custom { type_name, raw } => push_custom_arg(&ctx, &mut args, type_name, raw, &source).await?,
+        JsArg::Null => args
+          .push_arg(Value::new_null(ctx.clone()))
+          .map_err(|e| ScriptError::internal(e.to_string()))?,
       }
     }
     if let Some(rows) = data_table {

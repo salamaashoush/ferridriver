@@ -205,6 +205,7 @@ pub async fn load(
   if gated.files.is_empty() {
     return (gated, Vec::new(), Vec::new());
   }
+  crate::bundle::mark_multi_graph_realm();
   // rolldown resolves a bundle entry from an absolute id; a relative
   // path (`extensions = ["gateway.ts"]`) would fail with UnresolvedEntry.
   let mut compile_failures = Vec::new();

@@ -495,6 +495,9 @@ pub async fn load_ts_tests(config: &TestConfig, cwd: &Path) -> anyhow::Result<Op
   if files.is_empty() && script_files.is_empty() {
     return Ok(None);
   }
+  if !script_files.is_empty() && (!files.is_empty() || script_files.len() > 1) {
+    ferridriver_script::bundle::mark_multi_graph_realm();
+  }
   // Workers evaluate the test bundle whether or not there are test files,
   // so a run of scripts alone gets an empty one.
   let bundle = Arc::new(if files.is_empty() {

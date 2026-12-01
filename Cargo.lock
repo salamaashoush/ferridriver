@@ -2219,9 +2219,9 @@ dependencies = [
 
 [[package]]
 name = "ferrijs"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff86d335f074dbbbe26dd6bcbee22271cfbbe78624473f98e6b2aeb9a00f5f8b"
+checksum = "44987fec4ec1455d6d98e603c0b283e954a740b003df506d39bb4a5c7a808b89"
 dependencies = [
  "bytes",
  "ferrijs-fetch",
@@ -2246,9 +2246,9 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-bundle"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dddb65666bcaa5fe05fdfda43c90caf8f7658ee2a56876149a095c5096c9da1a"
+checksum = "34e0414356ba78cfb259917d72edc975302715e0ed542aae7b5e50c1d1d943e6"
 dependencies = [
  "dunce",
  "ferrijs",
@@ -2266,9 +2266,9 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-expect"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e71a42e6e38a12cf566793bca8b9ab231d0c472707f542ec55c666149480bfa"
+checksum = "2d4a9e6cda5903cbdaaa3e41540ebe2822f92229552977f75e6f4f24bf23c9d3"
 dependencies = [
  "regex",
  "serde",
@@ -2279,9 +2279,9 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-fetch"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9953eefcdf066a87f76c9de988308d77d96ddb035543dd1177cfdb7d4fdaa92e"
+checksum = "fee9e41158fc8bfbdba4aa869e4c7e7531414119d3ccc556f1ae81387cbcb372"
 dependencies = [
  "bytes",
  "ferrijs-permissions",
@@ -2299,9 +2299,9 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-intl"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41d60c390a118a3ef397b73570fe541c58a24329199849ebd0ee8294c79dfec6"
+checksum = "dbd726fa2a857e7c6aca21733094c239d60c1a0437ab106dcd0f3093ed063fb5"
 dependencies = [
  "ferrijs-std",
  "fixed_decimal",
@@ -2315,9 +2315,9 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-napi"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47c474e5592774842a1f12ef165dc8ecbe7a575d959efad6ac9325cc084753f2"
+checksum = "23d20daad04097138380684ec8c9473e9c7cb36f13a7b3a42531b46b766c87fe"
 dependencies = [
  "ferrijs-std",
  "libc",
@@ -2329,18 +2329,18 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-permissions"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bee7f3faa7635185c36ffaa3a520d29ec4a0caef071e8b6aa777331a8adfbbc7"
+checksum = "3116825cc9f3c9de58f6c14224bca2f8913d294fd38ad8209fbe49b3b56d13cf"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "ferrijs-serde"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bc2b7f5024443ef1cf56493fddd369c431b40d36e828faac4248f866aac943b"
+checksum = "99a265c785f9757a58a993df9d4e8e4447454383cafe2d2cdd232bc9b4d5ed34"
 dependencies = [
  "rquickjs",
  "serde",
@@ -2348,9 +2348,9 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-std"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c3157515760a7da175d995b919e7ddc7b2d0dd8b3604906e87e08bfe64ee857"
+checksum = "54c4b685bc5df3f93ae4d4ac77c896dc11fa246d0c8548060f137a7733f58927"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
@@ -2403,9 +2403,9 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-test"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62e89bb609a380ee126b2f3f7184aa1a60e01020dd9269284b28d37b65466ad2"
+checksum = "dc2494ebcd9f40d675c96c4536e55726673932af3ef6cf83cac9223e1abb2032"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -2427,9 +2427,9 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-testjs"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb0473394fccead5217bbfb9c08983541f14deabf71e202a84b97b8a64a3a3f5"
+checksum = "b149d5ec171871033b83b1d5b1f98f29f2b80440fcdd8f71f3fc334ab69954c1"
 dependencies = [
  "anyhow",
  "dashmap",
