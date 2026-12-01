@@ -1600,6 +1600,7 @@ dependencies = [
  "ferridriver-types",
  "ferridriver-webdriver-proto",
  "ferridriver-webkit-proto",
+ "ferrijs-expect",
  "ferrijs-fetch",
  "ferrijs-permissions",
  "futures",
@@ -1825,6 +1826,7 @@ version = "0.8.1"
 dependencies = [
  "ferridriver",
  "ferridriver-config",
+ "ferrijs-expect",
  "pretty_assertions",
  "regex",
  "serde",
@@ -2015,6 +2017,7 @@ dependencies = [
  "ferrijs-permissions",
  "ferrijs-serde",
  "ferrijs-std",
+ "ferrijs-testjs",
  "futures",
  "inventory",
  "jsonschema",
@@ -2076,6 +2079,7 @@ dependencies = [
  "ferridriver-test-macros",
  "ferridriver-trace",
  "ferridriver-viewer",
+ "ferrijs-test",
  "flate2",
  "futures",
  "glob",
@@ -2216,7 +2220,7 @@ dependencies = [
 [[package]]
 name = "ferrijs"
 version = "0.10.1"
-source = "git+https://github.com/salamaashoush/ferrijs?branch=feat%2Fnode-suite-compat#11c5b93c17fd0ec07f032a5c6fe27efe39ff4051"
+source = "git+https://github.com/salamaashoush/ferrijs?branch=feat%2Fnode-suite-compat#1ade5f9a2b442e3ba0d663aa6f5ecaabde84d7cc"
 dependencies = [
  "bytes",
  "ferrijs-fetch",
@@ -2242,7 +2246,7 @@ dependencies = [
 [[package]]
 name = "ferrijs-bundle"
 version = "0.10.1"
-source = "git+https://github.com/salamaashoush/ferrijs?branch=feat%2Fnode-suite-compat#11c5b93c17fd0ec07f032a5c6fe27efe39ff4051"
+source = "git+https://github.com/salamaashoush/ferrijs?branch=feat%2Fnode-suite-compat#1ade5f9a2b442e3ba0d663aa6f5ecaabde84d7cc"
 dependencies = [
  "dunce",
  "ferrijs",
@@ -2259,9 +2263,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrijs-expect"
+version = "0.10.1"
+source = "git+https://github.com/salamaashoush/ferrijs?branch=feat%2Fnode-suite-compat#1ade5f9a2b442e3ba0d663aa6f5ecaabde84d7cc"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+ "similar",
+ "tokio",
+]
+
+[[package]]
 name = "ferrijs-fetch"
 version = "0.10.1"
-source = "git+https://github.com/salamaashoush/ferrijs?branch=feat%2Fnode-suite-compat#11c5b93c17fd0ec07f032a5c6fe27efe39ff4051"
+source = "git+https://github.com/salamaashoush/ferrijs?branch=feat%2Fnode-suite-compat#1ade5f9a2b442e3ba0d663aa6f5ecaabde84d7cc"
 dependencies = [
  "bytes",
  "ferrijs-permissions",
@@ -2280,7 +2296,7 @@ dependencies = [
 [[package]]
 name = "ferrijs-intl"
 version = "0.10.1"
-source = "git+https://github.com/salamaashoush/ferrijs?branch=feat%2Fnode-suite-compat#11c5b93c17fd0ec07f032a5c6fe27efe39ff4051"
+source = "git+https://github.com/salamaashoush/ferrijs?branch=feat%2Fnode-suite-compat#1ade5f9a2b442e3ba0d663aa6f5ecaabde84d7cc"
 dependencies = [
  "ferrijs-std",
  "fixed_decimal",
@@ -2295,7 +2311,7 @@ dependencies = [
 [[package]]
 name = "ferrijs-napi"
 version = "0.10.1"
-source = "git+https://github.com/salamaashoush/ferrijs?branch=feat%2Fnode-suite-compat#11c5b93c17fd0ec07f032a5c6fe27efe39ff4051"
+source = "git+https://github.com/salamaashoush/ferrijs?branch=feat%2Fnode-suite-compat#1ade5f9a2b442e3ba0d663aa6f5ecaabde84d7cc"
 dependencies = [
  "ferrijs-std",
  "libc",
@@ -2308,7 +2324,7 @@ dependencies = [
 [[package]]
 name = "ferrijs-permissions"
 version = "0.10.1"
-source = "git+https://github.com/salamaashoush/ferrijs?branch=feat%2Fnode-suite-compat#11c5b93c17fd0ec07f032a5c6fe27efe39ff4051"
+source = "git+https://github.com/salamaashoush/ferrijs?branch=feat%2Fnode-suite-compat#1ade5f9a2b442e3ba0d663aa6f5ecaabde84d7cc"
 dependencies = [
  "serde",
 ]
@@ -2316,7 +2332,7 @@ dependencies = [
 [[package]]
 name = "ferrijs-serde"
 version = "0.10.1"
-source = "git+https://github.com/salamaashoush/ferrijs?branch=feat%2Fnode-suite-compat#11c5b93c17fd0ec07f032a5c6fe27efe39ff4051"
+source = "git+https://github.com/salamaashoush/ferrijs?branch=feat%2Fnode-suite-compat#1ade5f9a2b442e3ba0d663aa6f5ecaabde84d7cc"
 dependencies = [
  "rquickjs",
  "serde",
@@ -2325,7 +2341,7 @@ dependencies = [
 [[package]]
 name = "ferrijs-std"
 version = "0.10.1"
-source = "git+https://github.com/salamaashoush/ferrijs?branch=feat%2Fnode-suite-compat#11c5b93c17fd0ec07f032a5c6fe27efe39ff4051"
+source = "git+https://github.com/salamaashoush/ferrijs?branch=feat%2Fnode-suite-compat#1ade5f9a2b442e3ba0d663aa6f5ecaabde84d7cc"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
@@ -2374,6 +2390,53 @@ dependencies = [
  "url",
  "windows-sys 0.61.2",
  "zstd",
+]
+
+[[package]]
+name = "ferrijs-test"
+version = "0.10.1"
+source = "git+https://github.com/salamaashoush/ferrijs?branch=feat%2Fnode-suite-compat#1ade5f9a2b442e3ba0d663aa6f5ecaabde84d7cc"
+dependencies = [
+ "async-channel",
+ "async-trait",
+ "base64 0.23.1",
+ "console",
+ "dashmap",
+ "ferrijs-expect",
+ "futures",
+ "glob",
+ "regex",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "similar",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "ferrijs-testjs"
+version = "0.10.1"
+source = "git+https://github.com/salamaashoush/ferrijs?branch=feat%2Fnode-suite-compat#1ade5f9a2b442e3ba0d663aa6f5ecaabde84d7cc"
+dependencies = [
+ "anyhow",
+ "dashmap",
+ "ferrijs",
+ "ferrijs-bundle",
+ "ferrijs-expect",
+ "ferrijs-permissions",
+ "ferrijs-serde",
+ "ferrijs-std",
+ "ferrijs-test",
+ "futures",
+ "regex",
+ "rquickjs",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -5257,7 +5320,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.13.0",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -6056,7 +6119,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d43fb82d550b07e6f929a58d7d0935182602f48ddead875f5ee313c41c8f07fe"
 dependencies = [
  "annotate-snippets",
- "base64 0.22.1",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -6566,7 +6629,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",

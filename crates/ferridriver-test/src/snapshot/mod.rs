@@ -110,7 +110,7 @@ impl<'a> Report<'a> {
         files.baseline.display().to_string(),
         SnapshotStatus::Passed,
       )
-      .with_budget(options),
+      .with_image_budget(options.threshold, options.max_diff_pixels, options.max_diff_pixel_ratio),
       attachments: Vec::new(),
     }
   }
@@ -123,7 +123,12 @@ impl<'a> Report<'a> {
 
   pub(super) fn measured(&mut self, comparison: Option<&ImageComparison>) {
     if let Some(comparison) = comparison {
-      self.record.measured(comparison);
+      self.record.set_image_metrics(
+        comparison.diff_pixels,
+        comparison.diff_ratio(),
+        comparison.width,
+        comparison.height,
+      );
     }
   }
 

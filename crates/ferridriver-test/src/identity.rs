@@ -7,7 +7,11 @@
 //! from the file relative to the config root (Playwright's `configDir`),
 //! which is the same wherever the suite is checked out.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
+
+pub use ferrijs_test::identity::{
+  comparable_path, epoch_ms_to_iso8601, normalize_path, now_iso8601, relative_to, sha1_hex,
+};
 
 use crate::config::TestConfig;
 
@@ -22,56 +26,10 @@ pub fn root(config: &TestConfig) -> PathBuf {
     .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// `path` in the form a prefix comparison can trust.
-///
-/// Canonical when the path exists, so a symlinked temp directory (`/var` vs
-/// `/private/var`) resolves the same way on both sides; otherwise absolute
-/// and lexically normalized, since a `..` kept verbatim is under no prefix.
-#[must_use]
-pub fn comparable_path(path: &Path) -> PathBuf {
-  if let Ok(real) = std::fs::canonicalize(path) {
-    return real;
-  }
-  let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-  ferridriver_config::layer::normalize_path(&absolute)
-}
-
-/// `file` relative to `root` (already a [`comparable_path`]), with `/`
-/// separators on every platform. A file outside the root climbs out of it
-/// with `..`, which is still the same string on every machine that checks
-/// the two out side by side.
-#[must_use]
-pub fn relative_to(root: &Path, file: &str) -> String {
-  let file = comparable_path(Path::new(file));
-  let root: Vec<Component<'_>> = root.components().collect();
-  let target: Vec<Component<'_>> = file.components().collect();
-  let common = root.iter().zip(&target).take_while(|(a, b)| a == b).count();
-  if common == 0 {
-    return slashes(&file);
-  }
-  let mut parts: Vec<String> = std::iter::repeat_n("..".to_string(), root.len() - common).collect();
-  parts.extend(
-    target[common..]
-      .iter()
-      .map(|component| component.as_os_str().to_string_lossy().into_owned()),
-  );
-  parts.join("/")
-}
-
-/// `path` with `/` separators. Joining components would put a separator
-/// after the root (`//repo`) and, on Windows, between the drive and the
-/// root (`C:/\\repo`), so the separators are swapped in place instead.
-fn slashes(path: &Path) -> String {
-  let text = path.to_string_lossy();
-  if std::path::MAIN_SEPARATOR == '/' {
-    text.into_owned()
-  } else {
-    text.replace(std::path::MAIN_SEPARATOR, "/")
-  }
-}
-
 #[cfg(test)]
 mod tests {
+  use std::path::Path;
+
   use super::*;
   use crate::model::{TestId, TestPlan, TestSuite};
 

@@ -194,12 +194,24 @@ test("expect takes a custom message", async () => {
 });
 
 test("the core builtin list matches the shipped matchers", async () => {
-  const { value } = await script("const proto = Object.getPrototypeOf(expect(1));\n     return Object.getOwnPropertyNames(proto).filter(n => n.startsWith('to')).sort();");
-  const source = await readFile(join(repo, 'crates/ferridriver-expect/src/extend.rs'), 'utf8');
-  const declaration = source.match(/pub const BUILTIN_MATCHER_NAMES:[\s\S]*?= &\[([\s\S]*?)\];/);
-  assert.ok(declaration);
-  const listed = [...declaration[1].matchAll(/"([^"\n]+)"/g)].map(match => match[1]);
-  assert.deepEqual(value, listed);
+  // Every shipped `to*` matcher on Expect.prototype must be recognized as a
+  // built-in by `ferrijs-expect::BUILTIN_MATCHER_NAMES` (so `expect.extend`
+  // does not mutate the base `expect` for it). Exact equality against
+  // `ferridriver_expect::BUILTIN_MATCHER_NAMES` is also enforced by a Rust
+  // unit test in `ferridriver-script`.
+  const { value } = await script(`
+    const proto = Object.getPrototypeOf(expect(1));
+    const names = Object.getOwnPropertyNames(proto).filter(n => n.startsWith('to')).sort();
+    const before = Object.fromEntries(names.map(n => [n, expect(1)[n]]));
+    const overrides = Object.fromEntries(names.map(n => [n, () => ({ pass: true, message: () => 'custom' })]));
+    const extended = expect.extend(overrides);
+    const shadowedOnBase = names.filter(n => expect(1)[n] !== before[n]);
+    const availableOnExtended = names.filter(n => typeof extended(1)[n] === 'function');
+    return { count: names.length, shadowedOnBase, availableOnExtendedCount: availableOnExtended.length };
+  `);
+  assert.ok(value.count >= 50, `expected >=50 built-in matchers, got ${value.count}`);
+  assert.deepEqual(value.shadowedOnBase, []);
+  assert.equal(value.availableOnExtendedCount, value.count);
 });
 
 test("to equal compares maps and sets", async () => {

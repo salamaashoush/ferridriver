@@ -598,7 +598,8 @@ pub(crate) fn set_current_test(
   obj.set("testInfo", info_obj.clone()).map_err(se)?;
   // The `expect` block this test's project resolved to — every bare
   // `expect(...)` the body makes starts from its timeout.
-  crate::bindings::expect::set_expect_defaults(ctx, Arc::clone(&world.expect));
+  crate::bindings::expect::set_expect_defaults(ctx, &world.expect);
+  crate::bindings::expect::set_expect_bridge(ctx, Some(Arc::clone(&bridge)));
 
   let world_saved = Persistent::save(ctx, obj);
   let info_saved = Persistent::save(ctx, info_obj);
@@ -699,6 +700,7 @@ pub(crate) fn fixture_table(reg: &TestRegistry) -> Vec<CollectedFixture> {
 /// Clear the current-test slot (the BDD host ends a scenario without
 /// going through [`run_test`]).
 pub(crate) fn clear_current_test(ctx: &Ctx<'_>) -> Result<(), ScriptError> {
+  crate::bindings::expect::set_expect_bridge(ctx, None);
   with_test_registry(ctx, |r| r.current = None)
 }
 

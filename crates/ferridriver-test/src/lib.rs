@@ -30,7 +30,6 @@ pub type Result<T> = std::result::Result<T, model::TestFailure>;
 
 // -- Core modules --
 pub mod api_steps;
-pub mod artifacts;
 pub mod comparator;
 pub mod config;
 pub mod context;
@@ -40,26 +39,19 @@ pub mod debug;
 pub mod discovery;
 pub mod dispatcher;
 pub mod error_context;
-pub mod exit;
 pub mod expect;
 pub mod fixture;
-pub mod fixture_graph;
-pub mod git_info;
 pub mod host;
 pub mod identity;
 pub mod interactive;
 pub mod listing;
-pub mod locks;
 pub mod logging;
 pub mod model;
 pub mod reporter;
-pub mod retry;
 pub mod runner;
 pub mod server;
 pub mod shard;
 pub mod snapshot;
-pub mod snapshot_path;
-pub mod snapshot_record;
 pub mod step;
 pub mod test_server;
 pub(crate) mod timings;
@@ -70,6 +62,9 @@ pub mod ui_server;
 pub mod ui_wire;
 pub mod watch;
 pub mod worker;
+
+// -- Shared core modules re-exported from ferrijs-test --
+pub use ferrijs_test::{artifacts, exit, fixture_graph, git_info, locks, retry, snapshot_path, snapshot_record};
 
 // -- Re-exports --
 pub use config::{CliOverrides, TestConfig, parse_common_cli_args};

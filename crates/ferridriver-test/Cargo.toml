@@ -22,6 +22,7 @@ tokio-console = ["dep:console-subscriber", "tokio/tracing"]
 ferridriver = { workspace = true }
 ferridriver-config = { workspace = true }
 ferridriver-expect = { workspace = true }
+ferrijs-test = { workspace = true }
 ferridriver-test-macros = { workspace = true }
 ferridriver-viewer = { workspace = true }
 ferridriver-trace = { workspace = true }

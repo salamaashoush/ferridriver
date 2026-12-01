@@ -38,6 +38,9 @@ pub struct InfoBridge {
   static_annotations: Vec<(String, Option<String>)>,
   attachment_count: AtomicUsize,
   failure_context: Mutex<Option<String>>,
+  /// Memoized `(file, line, column) -> StepLocation` remaps so repeated
+  /// assertions inside loops pay one source-map lookup instead of thousands.
+  location_cache: Mutex<rustc_hash::FxHashMap<(String, u32, u32), Option<StepLocation>>>,
 }
 
 impl InfoBridge {
@@ -61,6 +64,7 @@ impl InfoBridge {
       static_annotations,
       attachment_count: AtomicUsize::new(0),
       failure_context: Mutex::new(None),
+      location_cache: Mutex::new(rustc_hash::FxHashMap::default()),
     }
   }
 
@@ -88,12 +92,20 @@ impl InfoBridge {
   }
 
   fn remap_location(&self, file: &str, line: u32, col: u32) -> Option<StepLocation> {
-    let (src, src_line, src_col) = self.source_map.remap_file(file, line, col)?;
-    Some(StepLocation {
-      file: self.relative(&src),
-      line: src_line,
-      column: src_col,
-    })
+    let key = (file.to_string(), line, col);
+    if let Some(cached) = Self::lock(&self.location_cache).get(&key) {
+      return cached.clone();
+    }
+    let resolved = self
+      .source_map
+      .remap_file(file, line, col)
+      .map(|(src, src_line, src_col)| StepLocation {
+        file: self.relative(&src),
+        line: src_line,
+        column: src_col,
+      });
+    Self::lock(&self.location_cache).insert(key, resolved.clone());
+    resolved
   }
 
   /// Reporters show a path relative to where the run was started, so an

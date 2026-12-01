@@ -168,6 +168,9 @@ ferrijs-fetch = "0.10.1"
 ferrijs-bundle = "0.10.1"
 ferrijs-permissions = "0.10.1"
 ferrijs-serde = "0.10.1"
+ferrijs-expect = "0.10.1"
+ferrijs-test = "0.10.1"
+ferrijs-testjs = "0.10.1"
 
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
@@ -240,3 +243,6 @@ ferrijs-bundle = { git = "https://github.com/salamaashoush/ferrijs", branch = "f
 ferrijs-permissions = { git = "https://github.com/salamaashoush/ferrijs", branch = "feat/node-suite-compat" }
 ferrijs-serde = { git = "https://github.com/salamaashoush/ferrijs", branch = "feat/node-suite-compat" }
 ferrijs-intl = { git = "https://github.com/salamaashoush/ferrijs", branch = "feat/node-suite-compat" }
+ferrijs-expect = { git = "https://github.com/salamaashoush/ferrijs", branch = "feat/node-suite-compat" }
+ferrijs-test = { git = "https://github.com/salamaashoush/ferrijs", branch = "feat/node-suite-compat" }
+ferrijs-testjs = { git = "https://github.com/salamaashoush/ferrijs", branch = "feat/node-suite-compat" }

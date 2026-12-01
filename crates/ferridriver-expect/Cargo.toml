@@ -16,6 +16,7 @@ workspace = true
 [dependencies]
 ferridriver = { workspace = true }
 ferridriver-config = { workspace = true }
+ferrijs-expect = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 regex = { workspace = true }

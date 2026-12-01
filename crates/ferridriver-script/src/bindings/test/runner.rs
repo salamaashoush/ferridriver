@@ -19,7 +19,7 @@ use super::registry::{
   BASE_FIXTURE_SET, FixtureBox, PendingFixture, TEST_SKIP_SENTINEL, TestRegistry, WorkerFixture,
   fold_pushed_annotations, optional_bridge, truthy, with_test_registry,
 };
-use super::step::{fixture_slots, se, set_current_test};
+use super::step::{clear_current_test, fixture_slots, se, set_current_test};
 
 /// Playwright raises these as load errors, failing every test in the
 /// file; ferridriver raises them per function, so only the test that
@@ -130,11 +130,10 @@ async fn resolve_one_fixture<'js>(
       Ok(())
     },
     (Plan::Factory { factory, worker_scoped }, None) => {
-      setup
-        .around(ctx, &name, || {
-          run_fixture_factory(ctx, world_obj, reg_idx, &name, factory, worker_scoped, source_label)
-        })
-        .await
+      Box::pin(setup.around(ctx, &name, || {
+        run_fixture_factory(ctx, world_obj, reg_idx, &name, factory, worker_scoped, source_label)
+      }))
+      .await
     },
   }
 }
@@ -532,7 +531,7 @@ pub async fn run_test(
 
     fold_pushed_annotations(&ctx);
     let teardown = teardown_test_fixtures(&ctx).await;
-    let _ = with_test_registry(&ctx, |r| r.current = None);
+    let _ = clear_current_test(&ctx);
     match (result, teardown) {
       (Err(e), _) | (Ok(()), Err(e)) => Err(e),
       (Ok(()), Ok(())) => Ok(()),
@@ -569,7 +568,7 @@ pub async fn run_script_test(
     clear_script_globals(&ctx);
     fold_pushed_annotations(&ctx);
     let teardown = teardown_test_fixtures(&ctx).await;
-    let _ = with_test_registry(&ctx, |r| r.current = None);
+    let _ = clear_current_test(&ctx);
     match (result, teardown) {
       (Err(thrown), _) => {
         bridge.set_failure_context(thrown.aria_snapshot);
@@ -879,7 +878,7 @@ pub async fn run_standalone_hook(
 
     fold_pushed_annotations(&ctx);
     let teardown = teardown_test_fixtures(&ctx).await;
-    let _ = with_test_registry(&ctx, |r| r.current = None);
+    let _ = clear_current_test(&ctx);
     match (result, teardown) {
       (Err(e), _) | (Ok(()), Err(e)) => Err(e),
       (Ok(()), Ok(())) => Ok(()),
