@@ -4,7 +4,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ferridriver::chromium;
-use ferridriver::error::{FerriError, Result};
+use ferridriver::error::Result;
 use ferridriver::options::{BrowserContextOptions, LaunchOptions, ViewportOption};
 use ferridriver::page::Page;
 
@@ -156,7 +156,8 @@ async fn wait_for_stop(page: &Arc<Page>) -> Result<bool> {
   #[cfg(unix)]
   {
     use tokio::signal::unix::{SignalKind, signal};
-    let mut term = signal(SignalKind::terminate()).map_err(|e| FerriError::backend(format!("signal: {e}")))?;
+    let mut term =
+      signal(SignalKind::terminate()).map_err(|e| ferridriver::error::FerriError::backend(format!("signal: {e}")))?;
     tokio::select! {
       _ = page.wait_for_event("close", Some(86_400_000)) => Ok(true),
       _ = tokio::signal::ctrl_c() => { eprintln!("\nRecording stopped."); Ok(false) }
