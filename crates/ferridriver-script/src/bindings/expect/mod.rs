@@ -90,6 +90,7 @@ pub fn install_expect(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   ferrijs_testjs::expect_api::install_expect_core(ctx)?;
   ferrijs_testjs::expect_api::set_subject_subtitle(ctx, locator_subtitle);
   ferrijs_testjs::expect_api::install_prototype_matchers(ctx, |proto| matchers::install_web_matchers(ctx, proto))?;
+  crate::bindings::abort::wrap_class::<ExpectJs>(ctx)?;
   crate::bindings::runtime::mirror_global(ctx, "expect")?;
   crate::bindings::runtime::mirror_global(ctx, "mergeExpects")?;
   Ok(())
