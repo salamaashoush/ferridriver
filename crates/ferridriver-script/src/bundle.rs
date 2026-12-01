@@ -271,9 +271,13 @@ where
   F: for<'js> FnOnce(&rquickjs::Ctx<'js>, rquickjs::Object<'js>) -> Result<(), ScriptError> + Send + 'static,
 {
   let bytecode = Arc::clone(&bundle.bytecode);
+  let graph = bundle.graph.clone();
   let label = bundle.module_name.clone();
   let mapper = bundle.mapper();
   ferrijs::vm_with!(vm => |ctx| {
+    if let Some(graph) = &graph {
+      ferrijs::modules::stage_graph(&ctx, graph);
+    }
     ferrijs::source_map::register_bundle(&ctx, mapper);
     let evaluated = ferrijs::eval_bytecode(&ctx, &bytecode, &label).await?;
     // A bundle's top level may register tools of its own; the callables
@@ -342,10 +346,16 @@ impl CompiledBundleExt for CompiledBundle {
         let Some((file, l, c)) = ferrijs::source_map::innermost_frame(line) else {
           return line.to_string();
         };
-        if file != self.module_name {
-          return line.to_string();
-        }
-        match self.remap(l, c) {
+        let mapped = if file == self.module_name {
+          self.remap(l, c)
+        } else if let Some(graph) = &self.graph
+          && let Some(staged) = graph.get_module(&file)
+        {
+          SourceMapper::new(staged.id.clone(), staged.source_map.clone()).remap(l, c)
+        } else {
+          None
+        };
+        match mapped {
           Some((src, sl, sc)) => line.replace(&format!("{file}:{l}:{c}"), &format!("{src}:{sl}:{sc}")),
           None => line.to_string(),
         }
@@ -355,12 +365,21 @@ impl CompiledBundleExt for CompiledBundle {
   }
 
   fn source_files(&self, cwd: &Path) -> Vec<PathBuf> {
-    self
+    let mut out: Vec<PathBuf> = self
       .source_map
       .sources()
       .iter()
       .map(|src| resolve_source(cwd, src))
-      .collect()
+      .collect();
+    if let Some(graph) = &self.graph {
+      for m in &graph.modules {
+        let p = PathBuf::from(&m.id);
+        if p.is_file() && !out.contains(&p) {
+          out.push(p);
+        }
+      }
+    }
+    out
   }
 }
 
@@ -563,6 +582,9 @@ pub struct CompiledExtension {
   pub files: Vec<PathBuf>,
   pub index: usize,
   pub bytecode: Arc<[u8]>,
+  /// Optional multi-file dependency graph staged before `bytecode` evaluates
+  /// (populated by the rolldown-free `oxc` graph compiler).
+  pub graph: Option<Arc<ferrijs::modules::ModuleGraph>>,
   /// The module name baked into `bytecode`, which is what `QuickJS`
   /// labels this extension's stack frames with — the key a session's
   /// source-map registry is looked up by.
@@ -609,6 +631,7 @@ impl CompiledExtension {
 /// handing out code compiled from the old helper.
 struct CachedExtension {
   bytecode: Arc<[u8]>,
+  graph: Option<Arc<ferrijs::modules::ModuleGraph>>,
   snapshot: ExtensionSnapshot,
   module_name: String,
   source_map_json: Option<String>,
@@ -642,6 +665,7 @@ fn extension_cache() -> &'static ExtensionCache {
 fn remember_extension(
   key: u64,
   bytecode: &Arc<[u8]>,
+  graph: Option<Arc<ferrijs::modules::ModuleGraph>>,
   snapshot: &ExtensionSnapshot,
   module_name: &str,
   source_map_json: Option<&str>,
@@ -655,6 +679,7 @@ fn remember_extension(
       key,
       CachedExtension {
         bytecode: Arc::clone(bytecode),
+        graph,
         snapshot: snapshot.clone(),
         module_name: module_name.to_string(),
         source_map_json: source_map_json.map(str::to_string),
@@ -841,6 +866,7 @@ fn lookup_slot(group: &[PathBuf], shims_fp: u64) -> Slot {
     }
     Some(Loaded {
       bytecode: Arc::clone(&hit.bytecode),
+      graph: hit.graph.clone(),
       snapshot: hit.snapshot.clone(),
       module_name: hit.module_name.clone(),
       source_map_json: hit.source_map_json.clone(),
@@ -862,8 +888,15 @@ fn lookup_slot(group: &[PathBuf], shims_fp: u64) -> Slot {
       let snapshot = decode_aux(e.aux.as_deref())?;
       Some((e.bytecode, e.module_name, e.source_map_json, e.inputs, snapshot))
     }) {
-      Some((bytecode, module_name, source_map_json, inputs, snapshot)) => {
-        let bc: Arc<[u8]> = Arc::from(bytecode.into_boxed_slice());
+      Some((payload, module_name, source_map_json, inputs, snapshot)) => {
+        let decoded = ferrijs::CompiledModule::decode_payload(
+          &payload,
+          module_name.clone(),
+          LazyMap::from_json(source_map_json.as_deref()),
+          Some(ext_cwd),
+        );
+        let bc = decoded.bytecode;
+        let graph = decoded.graph;
         // The map and the module name come back with the entry:
         // dropping them here is what made a cache hit report
         // bundled offsets where a cold compile reported the
@@ -875,6 +908,7 @@ fn lookup_slot(group: &[PathBuf], shims_fp: u64) -> Slot {
         remember_extension(
           inmem_key,
           &bc,
+          graph.clone(),
           &snapshot,
           &module_name,
           source_map_json.as_deref(),
@@ -882,6 +916,7 @@ fn lookup_slot(group: &[PathBuf], shims_fp: u64) -> Slot {
         );
         Slot::Hit(Loaded {
           bytecode: bc,
+          graph,
           snapshot,
           module_name,
           source_map_json,
@@ -935,6 +970,9 @@ async fn bundle_misses(groups: &[Vec<PathBuf>], miss_idx: &[usize], slots: &mut 
   bundled
 }
 
+type EmittedExtension = (Arc<[u8]>, Option<Arc<ferrijs::modules::ModuleGraph>>);
+type StagedProvider = (String, Arc<[u8]>, Option<Arc<ferrijs::modules::ModuleGraph>>);
+
 /// Compile every bundled miss to bytecode. A failed compile turns its slot
 /// into a failure.
 async fn compile_misses(
@@ -943,14 +981,14 @@ async fn compile_misses(
   miss_idx: &[usize],
   bundled: &Bundled,
   slots: &mut [Slot],
-) -> FxHashMap<usize, Arc<[u8]>> {
-  let mut emitted: FxHashMap<usize, Arc<[u8]>> = FxHashMap::default();
+) -> FxHashMap<usize, EmittedExtension> {
+  let mut emitted: FxHashMap<usize, EmittedExtension> = FxHashMap::default();
   for &i in miss_idx {
     let Some(code) = bundled.code.get(&i) else { continue };
     let module_name = extension_module_name(&groups[i]);
     match compiler.compile_source(code, &module_name, None).await {
       Ok(module) => {
-        emitted.insert(i, module.bytecode);
+        emitted.insert(i, (module.bytecode, module.graph));
       },
       Err(e) => slots[i] = Slot::Failed(e),
     }
@@ -960,63 +998,51 @@ async fn compile_misses(
 
 /// What every missed file registers under each host.
 ///
-/// One pass per host. What a file registers is a function of
-/// `ferridriver.host` — an extension that only calls `defineTool`
-/// under `mcp` and `Given` under `bdd` reported, under a
-/// single-host extraction, exactly half of itself.
-///
-/// Within a pass: file order, hits included. A session evaluates
-/// every extension it was given into one VM, so extraction has to
-/// reach each file in a context where the earlier ones have
-/// already run. Stopping at the LAST miss costs nothing — a hit
-/// after it has no cold file left to observe what it would leave
-/// behind.
+/// One pass per host, executed concurrently across the four independent host
+/// runtimes. What a file registers is a function of `ferridriver.host` — an
+/// extension that only calls `defineTool` under `mcp` and `Given` under `bdd`
+/// reported, under a single-host extraction, exactly half of itself.
 async fn extract_per_host(
   contexts: &[(crate::ExtensionHost, ferrijs::Runtime)],
   groups: &[Vec<PathBuf>],
   miss_idx: &[usize],
   slots: &[Slot],
-  emitted: &FxHashMap<usize, Arc<[u8]>>,
+  emitted: &FxHashMap<usize, EmittedExtension>,
 ) -> FxHashMap<usize, ExtensionSnapshot> {
   let last_miss = miss_idx.last().copied().unwrap_or(0);
-  let mut snapshots: FxHashMap<usize, ExtensionSnapshot> = FxHashMap::default();
-  for (host, rt) in contexts {
-    let providers: Vec<(String, Arc<[u8]>)> = (0..=last_miss)
+  let per_host_results = futures::future::join_all(contexts.iter().map(|(host, rt)| async move {
+    let providers: Vec<StagedProvider> = (0..=last_miss)
       .filter_map(|i| {
-        let (bytecode, label) = match &slots[i] {
-          Slot::Hit(hit) => (Arc::clone(&hit.bytecode), hit.module_name.clone()),
-          Slot::Miss { .. } => (Arc::clone(emitted.get(&i)?), extension_module_name(&groups[i])),
+        let (bytecode, graph, label) = match &slots[i] {
+          Slot::Hit(hit) => (Arc::clone(&hit.bytecode), hit.graph.clone(), hit.module_name.clone()),
+          Slot::Miss { .. } => {
+            let (bc, g) = emitted.get(&i)?;
+            (Arc::clone(bc), g.clone(), extension_module_name(&groups[i]))
+          },
           Slot::Failed(_) => return None,
         };
-        crate::provided_modules::is_provided_specifier(&label).then_some((label, bytecode))
+        crate::provided_modules::is_provided_specifier(&label).then_some((label, bytecode, graph))
       })
       .collect();
     if let Err(e) = stage_providers(rt, providers).await {
       tracing::warn!(target: "ferridriver::extensions", host = host.as_str(), error = %e.message, "extension.extract.stage_failed");
     }
+    let mut host_entries: Vec<(usize, HostRegistrations)> = Vec::new();
     for i in 0..=last_miss {
-      let (bytecode, label, is_miss) = match &slots[i] {
-        Slot::Hit(hit) => (Arc::clone(&hit.bytecode), hit.module_name.clone(), false),
+      let (bytecode, graph, label, is_miss) = match &slots[i] {
+        Slot::Hit(hit) => (Arc::clone(&hit.bytecode), hit.graph.clone(), hit.module_name.clone(), false),
         Slot::Miss { .. } => match emitted.get(&i) {
-          Some(bc) => (Arc::clone(bc), extension_module_name(&groups[i]), true),
+          Some((bc, g)) => (Arc::clone(bc), g.clone(), extension_module_name(&groups[i]), true),
           None => continue,
         },
         Slot::Failed(_) => continue,
       };
-      match eval_and_slice(rt, &bytecode, &label).await {
+      match eval_and_slice(rt, &bytecode, graph, &label).await {
         Ok(registrations) => {
           if is_miss {
-            snapshots
-              .entry(i)
-              .or_default()
-              .hosts
-              .insert(host.as_str().to_string(), registrations);
+            host_entries.push((i, registrations));
           }
         },
-        // Recorded against THIS host, not against the file: a
-        // session installs per file per host and skips the pairing
-        // that throws, so condemning the file everywhere would
-        // report a package as broken that three hosts run fine.
         Err(e) => {
           tracing::warn!(
             target: "ferridriver::extensions",
@@ -1026,17 +1052,30 @@ async fn extract_per_host(
             "extension.extract.host_failed: the file threw under this host"
           );
           if is_miss {
-            snapshots.entry(i).or_default().hosts.insert(
-              host.as_str().to_string(),
+            host_entries.push((
+              i,
               HostRegistrations {
                 error: Some(e.message),
                 error_name: e.name,
                 ..HostRegistrations::default()
               },
-            );
+            ));
           }
         },
       }
+    }
+    (host.as_str().to_string(), host_entries)
+  }))
+  .await;
+
+  let mut snapshots: FxHashMap<usize, ExtensionSnapshot> = FxHashMap::default();
+  for (host_name, entries) in per_host_results {
+    for (i, registrations) in entries {
+      snapshots
+        .entry(i)
+        .or_default()
+        .hosts
+        .insert(host_name.clone(), registrations);
     }
   }
   snapshots
@@ -1049,7 +1088,7 @@ fn persist_misses(
   groups: &[Vec<PathBuf>],
   miss_idx: &[usize],
   slots: &mut [Slot],
-  emitted: &FxHashMap<usize, Arc<[u8]>>,
+  emitted: &FxHashMap<usize, EmittedExtension>,
   mut snapshots: FxHashMap<usize, ExtensionSnapshot>,
   bundled: &Bundled,
 ) {
@@ -1057,22 +1096,16 @@ fn persist_misses(
     let Slot::Miss { inmem_key, disk_key } = slots[i] else {
       continue;
     };
-    let Some(bytecode) = emitted.get(&i) else { continue };
+    let Some((bytecode, graph)) = emitted.get(&i) else {
+      continue;
+    };
     let snapshot = snapshots.remove(&i).unwrap_or_default();
-    // Throwing under one host is the file's business; throwing
-    // under EVERY host is a file that cannot work anywhere — a
-    // registration the operator ceiling refuses, say — and that is
-    // a failure, not a snapshot full of errors.
     if !snapshot.hosts.is_empty() && snapshot.hosts.values().all(|h| h.error.is_some()) {
       let (first, name) = snapshot
         .hosts
         .values()
         .find_map(|h| h.error.clone().map(|message| (message, h.error_name.clone())))
         .unwrap_or_else(|| ("extension failed under every host".to_string(), None));
-      // The thrown error's NAME decides whether the failure may be
-      // skipped, so rebuilding it as a plain internal error is how
-      // an `[extensions.policy]` refusal used to reach the loader
-      // as a skippable compile failure.
       slots[i] = Slot::Failed(if name.as_deref() == Some(crate::error::EXTENSION_POLICY_ERROR) {
         crate::error::policy_error(first)
       } else {
@@ -1081,17 +1114,33 @@ fn persist_misses(
       continue;
     }
     let module_name = extension_module_name(&groups[i]);
-    // Inputs = this group's files plus their transitive imports
-    // (from the module graph), so an edited helper invalidates the
-    // entry in BOTH tiers.
     let map = bundled.map.get(&i).cloned().flatten();
     let modules = bundled.modules.get(&i).cloned().unwrap_or_default();
     let inputs = ferrijs_bundle::cache::input_set(&groups[i], &modules);
     let aux = encode_aux(&snapshot);
-    bytecode_cache().store(disk_key, bytecode, &module_name, map.as_deref(), Some(&aux), &inputs);
-    remember_extension(inmem_key, bytecode, &snapshot, &module_name, map.as_deref(), inputs);
+    let mut compiled = ferrijs::CompiledModule::single(
+      module_name.clone(),
+      Arc::clone(bytecode),
+      LazyMap::from_json(map.as_deref()),
+      Some(group_cwd(&groups[i])),
+    );
+    if let Some(g) = graph {
+      compiled = compiled.with_graph(Arc::clone(g));
+    }
+    let payload = compiled.encode_payload();
+    bytecode_cache().store(disk_key, &payload, &module_name, map.as_deref(), Some(&aux), &inputs);
+    remember_extension(
+      inmem_key,
+      bytecode,
+      graph.clone(),
+      &snapshot,
+      &module_name,
+      map.as_deref(),
+      inputs,
+    );
     slots[i] = Slot::Hit(Loaded {
       bytecode: Arc::clone(bytecode),
+      graph: graph.clone(),
       snapshot,
       module_name,
       source_map_json: map,
@@ -1106,6 +1155,7 @@ fn persist_misses(
 /// a freshly compiled one's.
 struct Loaded {
   bytecode: Arc<[u8]>,
+  graph: Option<Arc<ferrijs::modules::ModuleGraph>>,
   snapshot: ExtensionSnapshot,
   module_name: String,
   source_map_json: Option<String>,
@@ -1140,6 +1190,7 @@ fn finish(slots: Vec<Slot>, groups: &[Vec<PathBuf>]) -> (Vec<CompiledExtension>,
         files: groups[i].clone(),
         index: survivors.len(),
         bytecode: hit.bytecode,
+        graph: hit.graph,
         module_name: hit.module_name,
         source_map_json: hit.source_map_json,
         snapshot: hit.snapshot,
@@ -1229,20 +1280,19 @@ async fn extraction_hosts(
   policy: &ferridriver_config::ExtensionPolicyConfig,
 ) -> Result<Vec<(crate::ExtensionHost, ferrijs::Runtime)>, ScriptError> {
   use crate::ExtensionHost as H;
-  let mut out = Vec::new();
-  for host in [H::Mcp, H::Bdd, H::Test, H::Script] {
-    let rt = ferrijs::Runtime::builder()
-      .permissions(ferrijs::Permissions::none())
-      .without_fetch()
-      .extension(ExtractionExtension {
-        policy: policy.clone(),
-        host,
-      })
-      .build()
-      .await?;
-    out.push((host, rt));
-  }
-  Ok(out)
+  futures::future::try_join_all([H::Mcp, H::Bdd, H::Test, H::Script].into_iter().map(|host| {
+    let policy = policy.clone();
+    async move {
+      let rt = ferrijs::Runtime::builder()
+        .permissions(ferrijs::Permissions::none())
+        .without_fetch()
+        .extension(ExtractionExtension { policy, host })
+        .build()
+        .await?;
+      Ok::<_, ScriptError>((host, rt))
+    }
+  }))
+  .await
 }
 
 /// Load + evaluate one extension's bytecode in a host realm and slice
@@ -1253,9 +1303,12 @@ async fn extraction_hosts(
 /// would have given them.
 /// Stage every provider in an extraction realm, as a session does, so a
 /// provider importing another links against it rather than a stub.
-async fn stage_providers(rt: &ferrijs::Runtime, providers: Vec<(String, Arc<[u8]>)>) -> Result<(), ScriptError> {
+async fn stage_providers(rt: &ferrijs::Runtime, providers: Vec<StagedProvider>) -> Result<(), ScriptError> {
   ferrijs::vm_with!(rt.handle() => |ctx| {
-    for (specifier, bytecode) in providers {
+    for (specifier, bytecode, graph) in providers {
+      if let Some(g) = &graph {
+        ferrijs::modules::stage_graph(&ctx, g);
+      }
       crate::bindings::native_modules::stage_provider(&ctx, &specifier, bytecode);
     }
     Ok::<(), ScriptError>(())
@@ -1263,11 +1316,19 @@ async fn stage_providers(rt: &ferrijs::Runtime, providers: Vec<(String, Arc<[u8]
   .await?
 }
 
-async fn eval_and_slice(rt: &ferrijs::Runtime, bytecode: &[u8], label: &str) -> Result<HostRegistrations, ScriptError> {
+async fn eval_and_slice(
+  rt: &ferrijs::Runtime,
+  bytecode: &[u8],
+  graph: Option<Arc<ferrijs::modules::ModuleGraph>>,
+  label: &str,
+) -> Result<HostRegistrations, ScriptError> {
   let bytecode = bytecode.to_vec();
   let label = label.to_string();
   let cfg_default = crate::engine::ScriptEngineConfig::default();
   ferrijs::vm_with!(rt.handle() => |ctx| {
+    if let Some(g) = &graph {
+      ferrijs::modules::stage_graph(&ctx, g);
+    }
     // Fresh capture per file: whatever the extension's top level logs
     // is forwarded to tracing under the module label after eval.
     let console = std::sync::Arc::new(ferrijs::ConsoleCapture::new(

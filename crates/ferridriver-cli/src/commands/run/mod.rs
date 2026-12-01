@@ -187,9 +187,7 @@ pub(crate) async fn run(file_config: FerridriverConfig, args: cli::RunArgs) -> a
 
   let opts = ferridriver_script::RunOptions {
     timeout: args.timeout_ms.map(std::time::Duration::from_millis),
-    memory: None,
-    stack: None,
-    gc_threshold: None,
+    ..ferridriver_script::RunOptions::default()
   };
 
   // Default is Node-shaped streaming; `--json` keeps the buffered document

@@ -165,7 +165,7 @@ ferridriver-codegen = { path = "crates/ferridriver-codegen", version = "0.8.1" }
 ferrijs = { version = "0.10.1", features = ["intl"] }
 ferrijs-std = "0.10.1"
 ferrijs-fetch = "0.10.1"
-ferrijs-bundle = "0.10.1"
+ferrijs-bundle = { version = "0.10.1", default-features = false }
 ferrijs-permissions = "0.10.1"
 ferrijs-serde = "0.10.1"
 
@@ -239,3 +239,4 @@ ferrijs-fetch = { git = "https://github.com/salamaashoush/ferrijs", branch = "fe
 ferrijs-bundle = { git = "https://github.com/salamaashoush/ferrijs", branch = "feat/node-suite-compat" }
 ferrijs-permissions = { git = "https://github.com/salamaashoush/ferrijs", branch = "feat/node-suite-compat" }
 ferrijs-serde = { git = "https://github.com/salamaashoush/ferrijs", branch = "feat/node-suite-compat" }
+ferrijs-intl = { git = "https://github.com/salamaashoush/ferrijs", branch = "feat/node-suite-compat" }

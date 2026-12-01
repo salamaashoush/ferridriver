@@ -56,6 +56,9 @@ pub struct ExtensionBinding {
   /// leaves the frames unmapped rather than mapped through some other
   /// bundle's map.
   pub source_map: Option<crate::bundle::SourceMapper>,
+  /// Optional staged multi-file dependency graph produced by the
+  /// rolldown-free `oxc` graph compiler.
+  pub graph: Option<Arc<ferrijs::modules::ModuleGraph>>,
 }
 
 /// The `commands` object a extension handler receives. Holds this tool's
@@ -573,6 +576,9 @@ fn extension_logger<'js>(ctx: &Ctx<'js>, tool: &str) -> rquickjs::Result<Value<'
 /// registry is missing, or rebuilding the `tools` global fails.
 pub async fn install_extensions(ctx: &Ctx<'_>, files: &[ExtensionBinding]) -> rquickjs::Result<()> {
   for file in files {
+    if let Some(graph) = &file.graph {
+      ferrijs::modules::stage_graph(ctx, graph);
+    }
     if let Some(specifier) = &file.provides {
       crate::bindings::native_modules::stage_provider(ctx, specifier, std::sync::Arc::clone(&file.bytecode));
     }

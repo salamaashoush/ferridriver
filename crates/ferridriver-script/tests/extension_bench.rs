@@ -68,6 +68,7 @@ fn bindings(compiled: &[Compiled]) -> Vec<ExtensionBinding> {
       name: c.name.clone(),
       source_map: None,
       provides: None,
+      graph: None,
     })
     .collect()
 }

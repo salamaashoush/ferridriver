@@ -371,6 +371,7 @@ impl Probe {
         name: compiled.path.display().to_string(),
         source_map: None,
         provides: None,
+        graph: compiled.graph,
       })
       .collect();
     self.context.host = ExtensionHost::Mcp;

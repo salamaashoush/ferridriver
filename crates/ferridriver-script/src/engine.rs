@@ -141,7 +141,7 @@ impl ScriptEngineConfig {
       memory: self.default_memory_limit,
       stack: self.default_stack_size,
       gc_threshold: self.default_gc_threshold,
-      timeout: self.default_timeout,
+      timeout: Some(self.default_timeout),
       ..ferrijs::Limits::default()
     }
   }
@@ -152,6 +152,7 @@ impl ScriptEngineConfig {
       max_bytes: self.max_console_bytes,
       max_entry_bytes: self.max_console_entry_bytes,
       sink: self.console_sink.clone(),
+      ..ferrijs::ConsoleOptions::default()
     }
   }
 }
@@ -807,6 +808,7 @@ impl Session {
         .process(ferrijs::ProcessOptions {
           cwd: Some(script_root.to_string_lossy().into_owned()),
           argv: vec!["script".to_string()],
+          ..ferrijs::ProcessOptions::default()
         })
         .identity(ferrijs::Identity::new("ferridriver", env!("CARGO_PKG_VERSION")))
         .permissions(context.caps.realm_permissions())

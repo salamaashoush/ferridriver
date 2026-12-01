@@ -144,9 +144,7 @@ impl ScriptHost for SessionScriptHost {
 
     let options = RunOptions {
       timeout: request.timeout_ms.map(std::time::Duration::from_millis),
-      memory: None,
-      stack: None,
-      gc_threshold: None,
+      ..RunOptions::default()
     };
 
     // Compile before taking the slot lock: a syntax error should not make

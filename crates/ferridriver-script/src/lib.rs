@@ -73,6 +73,7 @@ pub use engine::{
 pub use error::{ScriptError, ScriptErrorKind};
 pub use extension_load::{GatedExtensions, extension_defaults, gate, load_bindings};
 pub use ferridriver_config::ExtensionSpec;
+pub use ferrijs::modules::ModuleGraph;
 pub use ferrijs::{ConsoleCapture, ConsoleSink, VmHandle};
 pub use output_dir::OutputDir;
 pub use provided_modules::{PackageClaims, ProvidedModule, ProvidedModuleTable};

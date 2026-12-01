@@ -611,6 +611,9 @@ async fn drive_script(
     .map_err(se)?;
   globals.set("test", test).map_err(se)?;
 
+  if let Some(graph) = &script.graph {
+    ferrijs::modules::stage_graph(ctx, graph);
+  }
   crate::bindings::call_site::register_bundle(ctx, script.mapper());
   // SAFETY: `script.bytecode` was produced by `Module::write` by this
   // exact rquickjs/QuickJS build, in this process or restored from the
