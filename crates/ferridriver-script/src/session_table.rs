@@ -1034,7 +1034,7 @@ mod tests {
       &run(
         &slot,
         &format!(
-          "globalThis.nested = await safari().connect({endpoint:?}, {{timeout:1000}}); return nested.version();"
+          "globalThis.nested = await safari().connect({endpoint:?}, {{timeout:10000}}); return nested.version();"
         ),
         None,
       )

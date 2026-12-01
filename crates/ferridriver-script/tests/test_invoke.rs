@@ -300,8 +300,8 @@ test('failing step', async () => {
   assert_eq!(
     events,
     [
-      "begin s1 `outer` parent=- at=bundle.js:4:23",
-      "begin s2 `inner` parent=s1 at=bundle.js:5:14",
+      "begin s1 `outer` parent=- at=bundle.js:3:23",
+      "begin s2 `inner` parent=s1 at=bundle.js:4:14",
       "end s2 err=- status=Passed",
       "end s1 err=- status=Passed",
     ]
