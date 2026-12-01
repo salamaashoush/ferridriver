@@ -578,6 +578,45 @@ pub(crate) fn disposed_error() -> FerriError {
   }
 }
 
+/// Playwright's `normalizeEvaluationExpression`
+/// (`packages/playwright-core/src/server/javascript.ts`): a function's
+/// source becomes an expression `eval` can return. A `function` keyword
+/// form is parenthesised, since `eval("function f() {}")` is a statement
+/// that yields `undefined`, and a method shorthand (`foo(a) { ... }`, what
+/// `String(obj.foo)` gives for `{ foo(a) {} }`) gains the `function`
+/// keyword it lacks.
+///
+/// Playwright decides "shorthand or not" by trying `new Function`; with no
+/// JS parser here, anything that is neither a `function` form nor an arrow
+/// is taken to be a shorthand, which is the only other thing
+/// `Function.prototype.toString` produces for a callable.
+#[must_use]
+pub fn normalize_evaluation_expression(expression: &str, is_function: Option<bool>) -> String {
+  use std::sync::OnceLock;
+
+  static FUNCTION_KEYWORD: OnceLock<Option<regex::Regex>> = OnceLock::new();
+  static ARROW: OnceLock<Option<regex::Regex>> = OnceLock::new();
+  let function_keyword = FUNCTION_KEYWORD
+    .get_or_init(|| regex::Regex::new(r"^(async)?\s*function(\s|\(|\*)").ok())
+    .as_ref();
+  let arrow = ARROW
+    .get_or_init(|| regex::Regex::new(r"^(async\s*)?(\(|[\p{L}_$][\p{L}\p{N}_$]*\s*=>)").ok())
+    .as_ref();
+  let is_keyword_form = |e: &str| function_keyword.is_some_and(|re| re.is_match(e));
+
+  let mut expression = expression.trim().to_string();
+  if is_function == Some(true) && !is_keyword_form(&expression) && !arrow.is_some_and(|re| re.is_match(&expression)) {
+    expression = match expression.strip_prefix("async ") {
+      Some(rest) => format!("async function {}", rest.trim_start()),
+      None => format!("function {expression}"),
+    };
+  }
+  if is_keyword_form(&expression) {
+    expression = format!("({expression})");
+  }
+  expression
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -613,5 +652,31 @@ mod tests {
     let e = disposed_error();
     assert!(e.to_string().contains("JSHandle is disposed"), "message drift: {e}");
     assert_eq!(e.name(), "TargetClosedError");
+  }
+
+  #[test]
+  fn evaluation_expression_normalizes_every_function_form() {
+    use super::normalize_evaluation_expression as n;
+    assert_eq!(n("(a) => a", Some(true)), "(a) => a");
+    assert_eq!(n("a => a", Some(true)), "a => a");
+    assert_eq!(n("async (a) => a", Some(true)), "async (a) => a");
+    assert_eq!(
+      n("function (a) { return a; }", Some(true)),
+      "(function (a) { return a; })"
+    );
+    assert_eq!(n("function foo(a) {}", Some(true)), "(function foo(a) {})");
+    assert_eq!(
+      n("function anonymous(a\n) {\n}", Some(true)),
+      "(function anonymous(a\n) {\n})"
+    );
+    assert_eq!(n("async function (a) {}", Some(true)), "(async function (a) {})");
+    assert_eq!(n("function* gen() {}", Some(true)), "(function* gen() {})");
+    assert_eq!(n("foo(a) { return a; }", Some(true)), "(function foo(a) { return a; })");
+    assert_eq!(n("async foo(a) {}", Some(true)), "(async function foo(a) {})");
+    assert_eq!(n("  document.title  ", Some(false)), "document.title");
+    assert_eq!(
+      n("function () { return 1; }", Some(false)),
+      "(function () { return 1; })"
+    );
   }
 }
