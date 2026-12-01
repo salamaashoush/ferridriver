@@ -597,7 +597,7 @@ async fn convert_value(value: ferridriver::protocol::SerializedValue, expression
       let back = quickjs_arg_to_serialized(&ctx, Some(js))?;
       Ok(json!({ "serialized": back.value, "handles": back.handles, "probe": probe }))
     })
-    .await
+    .await?
 }
 
 fn expand_feature(source: &str, title_format: Option<String>) -> Result<Value> {

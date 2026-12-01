@@ -288,11 +288,7 @@ impl Page {
   /// same source [`crate::frame::Frame::url`] uses — no backend round-trip.
   #[must_use]
   pub fn url(&self) -> String {
-    let url = self.with_frame_cache(|c| {
-      c.record(&c.main_frame_id())
-        .map(|r| r.info.url.clone())
-        .unwrap_or_default()
-    });
+    let url = self.with_frame_cache(|c| c.record(&c.main_frame_id()).map_or_default(|r| r.info.url.clone()));
     // See [`Frame::url`]: no navigation has committed yet.
     if url.is_empty() {
       return String::from("about:blank");

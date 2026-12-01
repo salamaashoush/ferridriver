@@ -639,8 +639,7 @@ impl BrowserState {
       .instances
       .get_mut(&*key.instance)
       .and_then(|inst| inst.contexts.remove(&*key.context))
-      .map(|ctx| ctx.pages)
-      .unwrap_or_default();
+      .map_or_default(|ctx| ctx.pages);
     self.purge_context_registries(&key.to_composite()).await;
     pages
   }
@@ -670,8 +669,7 @@ impl BrowserState {
       let (ctx_id, pages) = inst
         .context(&key.context)
         .ok()
-        .map(|c| (c.cdp_context_id.clone(), c.pages.clone()))
-        .unwrap_or_default();
+        .map_or_default(|c| (c.cdp_context_id.clone(), c.pages.clone()));
       let download_touched = download_opt_touched || pages.iter().any(AnyPage::download_behavior_touched);
       let single_page_target = if pages.len() == 1 {
         pages[0].cdp_target_id().map(str::to_string)
@@ -858,8 +856,7 @@ impl BrowserState {
       .instances
       .get(&*key.instance)
       .and_then(|inst| inst.contexts.get(&*key.context))
-      .map(|c| (**c.ref_map.load()).clone())
-      .unwrap_or_default()
+      .map_or_default(|c| (**c.ref_map.load()).clone())
   }
 
   /// Get an `Arc` handle to a context's ref map `ArcSwap` for lock-free access.

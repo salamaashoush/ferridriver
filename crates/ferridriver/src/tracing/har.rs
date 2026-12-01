@@ -426,9 +426,8 @@ pub(super) async fn build_entry(
 
   // Request cookies come from the `Cookie:` header (harTracer.ts:304):
   // each `;`-separated pair is one cookie.
-  let request_cookies = find_header("cookie")
-    .map(|value| value.split(';').filter_map(har_parse_cookie).collect())
-    .unwrap_or_default();
+  let request_cookies =
+    find_header("cookie").map_or_default(|value| value.split(';').filter_map(har_parse_cookie).collect());
 
   let (response_out, server_meta) = build_response(req, recorder, attachments).await;
   let ServerMeta {

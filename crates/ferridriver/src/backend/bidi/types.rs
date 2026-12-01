@@ -235,30 +235,24 @@ impl RemoteValue {
         Some(value.clone())
       },
       Self::Array { value, .. } => {
-        let arr = value
-          .as_ref()
-          .map(|items| {
-            items
-              .iter()
-              .map(|v| v.to_json().unwrap_or(serde_json::Value::Null))
-              .collect::<Vec<_>>()
-          })
-          .unwrap_or_default();
+        let arr = value.as_ref().map_or_default(|items| {
+          items
+            .iter()
+            .map(|v| v.to_json().unwrap_or(serde_json::Value::Null))
+            .collect::<Vec<_>>()
+        });
         Some(serde_json::Value::Array(arr))
       },
       Self::Object { value, .. } | Self::Map { value, .. } => {
         Some(serde_json::Value::Object(entries_to_json_map(value.as_ref())))
       },
       Self::Set { value, .. } | Self::NodeList { value, .. } | Self::HtmlCollection { value, .. } => {
-        let arr = value
-          .as_ref()
-          .map(|items| {
-            items
-              .iter()
-              .map(|v| v.to_json().unwrap_or(serde_json::Value::Null))
-              .collect::<Vec<_>>()
-          })
-          .unwrap_or_default();
+        let arr = value.as_ref().map_or_default(|items| {
+          items
+            .iter()
+            .map(|v| v.to_json().unwrap_or(serde_json::Value::Null))
+            .collect::<Vec<_>>()
+        });
         Some(serde_json::Value::Array(arr))
       },
       Self::RegExp { value } => {

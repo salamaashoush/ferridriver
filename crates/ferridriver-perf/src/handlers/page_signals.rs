@@ -72,8 +72,7 @@ impl PageSignals {
               request_id: event
                 .args_get("id")
                 .and_then(serde_json::Value::as_i64)
-                .map(|id| format!("{}.{id}", event.pid))
-                .unwrap_or_default(),
+                .map_or_default(|id| format!("{}.{id}", event.pid)),
             });
           }
         },

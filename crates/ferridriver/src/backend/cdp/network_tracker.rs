@@ -91,13 +91,12 @@ impl NetworkTracker {
     let headers = req
       .and_then(|r| r.get("headers"))
       .and_then(|h| h.as_object())
-      .map(|obj| {
+      .map_or_default(|obj| {
         obj
           .iter()
           .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
           .collect::<Headers>()
-      })
-      .unwrap_or_default();
+      });
     let post_data = req
       .and_then(|r| r.get("postData"))
       .and_then(|v| v.as_str())
@@ -377,16 +376,12 @@ impl NetworkTracker {
       .get("protocol")
       .and_then(|v| v.as_str())
       .map(std::string::ToString::to_string);
-    let headers = resp
-      .get("headers")
-      .and_then(|h| h.as_object())
-      .map(|obj| {
-        obj
-          .iter()
-          .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
-          .collect::<Headers>()
-      })
-      .unwrap_or_default();
+    let headers = resp.get("headers").and_then(|h| h.as_object()).map_or_default(|obj| {
+      obj
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
+        .collect::<Headers>()
+    });
     let remote_addr = resp.get("remoteIPAddress").and_then(|v| v.as_str()).map(|ip| {
       let port = resp
         .get("remotePort")
@@ -408,7 +403,7 @@ impl NetworkTracker {
         valid_from: obj.get("validFrom").and_then(serde_json::Value::as_f64),
         valid_to: obj.get("validTo").and_then(serde_json::Value::as_f64),
       });
-    let timing = resp.get("timing").map(parse_timing).unwrap_or_default();
+    let timing = resp.get("timing").map_or_default(parse_timing);
     request.update_timing(timing);
 
     let body_fn = self.make_response_body_fn(request_id);

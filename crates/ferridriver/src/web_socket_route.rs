@@ -521,8 +521,7 @@ impl PageWsRouter {
     let protocols = payload
       .get("protocols")
       .and_then(Value::as_array)
-      .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-      .unwrap_or_default();
+      .map_or_default(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect());
 
     // Page-scope routes win over context-scope routes; within a scope
     // the newest registration wins — mirrors Playwright's

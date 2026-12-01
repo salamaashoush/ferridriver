@@ -136,13 +136,10 @@ pub(crate) fn print(report: &Report) -> anyhow::Result<()> {
     }
     ui::say(&ui::kv("entries", &format!("{count} file(s)")));
     for entry in spec["entries"].as_array().into_iter().flatten() {
-      let narrowed = entry["hosts"]
-        .as_array()
-        .map(|hosts| {
-          let names: Vec<&str> = hosts.iter().filter_map(serde_json::Value::as_str).collect();
-          ui::dim(&format!("  [{}]", names.join(", ")))
-        })
-        .unwrap_or_default();
+      let narrowed = entry["hosts"].as_array().map_or_default(|hosts| {
+        let names: Vec<&str> = hosts.iter().filter_map(serde_json::Value::as_str).collect();
+        ui::dim(&format!("  [{}]", names.join(", ")))
+      });
       let path = entry["path"].as_str().unwrap_or_default();
       ui::say(&ui::sub_item(&format!(
         "{}{narrowed}",

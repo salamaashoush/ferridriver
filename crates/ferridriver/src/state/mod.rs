@@ -968,8 +968,7 @@ impl BrowserState {
     let scoped = self
       .context_traces_dir
       .lock()
-      .map(|map| map.get(composite_key).cloned())
-      .unwrap_or_default();
+      .map_or_default(|map| map.get(composite_key).cloned());
     scoped.or_else(|| self.traces_dir.clone())
   }
 
@@ -1197,8 +1196,7 @@ impl ContextPages {
     self
       .lock()
       .get(composite)
-      .map(|pages| pages.iter().filter(|page| !page.is_closed()).cloned().collect())
-      .unwrap_or_default()
+      .map_or_default(|pages| pages.iter().filter(|page| !page.is_closed()).cloned().collect())
   }
 
   fn forget(&self, composite: &str) {
@@ -1236,8 +1234,7 @@ impl VisitedOrigins {
     self
       .lock()
       .get(composite)
-      .map(|origins| origins.iter().cloned().collect())
-      .unwrap_or_default()
+      .map_or_default(|origins| origins.iter().cloned().collect())
   }
 
   /// Replace the origins of `composite`, as restoring a storage state

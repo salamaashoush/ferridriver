@@ -726,13 +726,12 @@ impl CdpPage {
       let headers: FxHashMap<String, String> = req_obj
         .and_then(|r| r.get("headers"))
         .and_then(|h| h.as_object())
-        .map(|obj| {
+        .map_or_default(|obj| {
           obj
             .iter()
             .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
             .collect()
-        })
-        .unwrap_or_default();
+        });
 
       let intercepted = crate::route::InterceptedRequest {
         request_id: request_id.to_string(),

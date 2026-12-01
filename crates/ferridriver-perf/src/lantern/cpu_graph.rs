@@ -190,13 +190,12 @@ fn link_task(
     let stack_urls: Vec<&str> = data
       .get("stackTrace")
       .and_then(serde_json::Value::as_array)
-      .map(|frames| {
+      .map_or_default(|frames| {
         frames
           .iter()
           .filter_map(|f| f.get("url").and_then(serde_json::Value::as_str))
           .collect()
-      })
-      .unwrap_or_default();
+      });
 
     match child.name.as_ref() {
       "TimerInstall" => {

@@ -123,8 +123,7 @@ fn value_to_args(value: &serde_json::Value) -> Vec<String> {
     serde_json::Value::Object(map) => map
       .get("args")
       .and_then(serde_json::Value::as_array)
-      .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-      .unwrap_or_default(),
+      .map_or_default(|items| items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()),
     serde_json::Value::String(text) => text
       .lines()
       .map(str::trim)
@@ -345,8 +344,8 @@ fn execute(resolved: &ResolvedCommand) -> Result<serde_json::Value, String> {
     }
   };
 
-  let stdout = stdout_reader.map(join_pipe).unwrap_or_default();
-  let stderr = stderr_reader.map(join_pipe).unwrap_or_default();
+  let stdout = stdout_reader.map_or_default(join_pipe);
+  let stderr = stderr_reader.map_or_default(join_pipe);
   if !status.success() {
     return Err(format!("command failed (exit {status}): {}", stderr.trim()));
   }

@@ -270,16 +270,13 @@ async fn fetch_url(world: &mut BrowserWorld, url: String) {
   let parsed: serde_json::Value =
     serde_json::from_str(&result).map_err(|e| StepError::from(format!("parse fetch result: {e}")))?;
 
-  let headers: rustc_hash::FxHashMap<String, String> = parsed
-    .get("headers")
-    .and_then(|h| h.as_object())
-    .map(|obj| {
+  let headers: rustc_hash::FxHashMap<String, String> =
+    parsed.get("headers").and_then(|h| h.as_object()).map_or_default(|obj| {
       obj
         .iter()
         .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
         .collect()
-    })
-    .unwrap_or_default();
+    });
 
   world.set_state(LastFetchResponse {
     status: parsed

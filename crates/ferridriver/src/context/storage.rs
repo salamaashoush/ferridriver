@@ -516,8 +516,7 @@ impl crate::http_client::ContextBridge for ContextRef {
         base_url: opts.base_url,
         extra_http_headers: opts
           .extra_http_headers
-          .map(|headers| headers.into_iter().collect())
-          .unwrap_or_default(),
+          .map_or_default(|headers| headers.into_iter().collect()),
         user_agent: opts.user_agent,
         ignore_https_errors: opts.ignore_https_errors.unwrap_or(false),
       })

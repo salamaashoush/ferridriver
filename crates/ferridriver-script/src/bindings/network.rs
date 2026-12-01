@@ -968,7 +968,7 @@ struct JsContinueOptions {
 /// Lower the Playwright `Headers` record (`{name: value}`) the bindings
 /// accept down to the `Vec<(String, String)>` core expects.
 fn headers_to_pairs(map: Option<JsHeadersMap>) -> Vec<(String, String)> {
-  map.map(|m| m.into_iter().collect()).unwrap_or_default()
+  map.map_or_default(|m| m.into_iter().collect())
 }
 
 #[rquickjs::methods]

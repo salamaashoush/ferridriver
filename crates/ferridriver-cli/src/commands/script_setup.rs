@@ -147,8 +147,7 @@ pub(crate) fn sidecar_specs(config: &FerridriverConfig) -> Vec<ferridriver_scrip
       env: s
         .env
         .as_ref()
-        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        .unwrap_or_default(),
+        .map_or_default(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
       cwd: s.cwd.clone(),
     })
     .collect()

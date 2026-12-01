@@ -1329,8 +1329,7 @@ impl Worker {
     let output = test_info
       .output
       .lock()
-      .map(|mut held| std::mem::take(&mut *held))
-      .unwrap_or_default();
+      .map_or_default(|mut held| std::mem::take(&mut *held));
 
     // `errors` leads with the hard failure and then the soft assertions
     // the test collected: reporters that show every error read it, and
@@ -1412,14 +1411,12 @@ impl Worker {
       test_info
         .snapshot_attachments
         .lock()
-        .map(|mut held| std::mem::take(&mut *held))
-        .unwrap_or_default(),
+        .map_or_default(|mut held| std::mem::take(&mut *held)),
     );
     let snapshots = test_info
       .snapshots
       .lock()
-      .map(|mut held| std::mem::take(&mut *held))
-      .unwrap_or_default();
+      .map_or_default(|mut held| std::mem::take(&mut *held));
 
     // Attach or clean up video recording.
     // For buffered mode, video_path is only Some when the test failed (already filtered).

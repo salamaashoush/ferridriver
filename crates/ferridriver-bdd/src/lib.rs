@@ -303,19 +303,16 @@ fn extension_specs(overrides: &ferridriver_test::config::CliOverrides) -> Vec<fe
     // The env fallback has no declaring file, so its entries resolve
     // against the process cwd.
     let base = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    std::env::var("FERRIDRIVER_EXTENSIONS")
-      .ok()
-      .map(|s| {
-        s.split(',')
-          .map(str::trim)
-          .filter(|s| !s.is_empty())
-          .map(|spec| ferridriver_script::ExtensionSpec {
-            spec: spec.to_string(),
-            base_dir: base.clone(),
-          })
-          .collect()
-      })
-      .unwrap_or_default()
+    std::env::var("FERRIDRIVER_EXTENSIONS").ok().map_or_default(|s| {
+      s.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|spec| ferridriver_script::ExtensionSpec {
+          spec: spec.to_string(),
+          base_dir: base.clone(),
+        })
+        .collect()
+    })
   } else {
     overrides.extensions.clone()
   }

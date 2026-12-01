@@ -241,7 +241,7 @@ impl StderrTail {
   /// stderr or has printed nothing yet.
   #[must_use]
   pub fn lines(&self) -> Vec<String> {
-    self.0.lock().map(|b| b.iter().cloned().collect()).unwrap_or_default()
+    self.0.lock().map_or_default(|b| b.iter().cloned().collect())
   }
 
   /// The tail rendered for an error message, or `None` when nothing was

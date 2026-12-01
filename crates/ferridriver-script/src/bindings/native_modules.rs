@@ -174,7 +174,7 @@ pub fn set_module_aliases(aliases: impl IntoIterator<Item = (String, String)>) -
   let mut guard = MODULE_ALIASES
     .write()
     .unwrap_or_else(std::sync::PoisonError::into_inner);
-  let mut merged: Vec<(String, String)> = guard.as_ref().map(|a| a.to_vec()).unwrap_or_default();
+  let mut merged: Vec<(String, String)> = guard.as_ref().map_or_default(|a| a.to_vec());
   for (from, to) in list {
     match merged.iter_mut().find(|(existing, _)| *existing == from) {
       Some(entry) if entry.1 == to => {},

@@ -71,7 +71,7 @@ impl BidiNetworkTracker {
     }
     let url = req.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("GET").to_string();
-    let header_entries = req.get("headers").map(parse_bidi_header_entries).unwrap_or_default();
+    let header_entries = req.get("headers").map_or_default(parse_bidi_header_entries);
     let headers = crate::network::headers_array_to_map(&header_entries);
     let raw_headers_fn = crate::network::known_raw_headers(header_entries);
     let resource_type = resource_type_from_bidi(req, params).to_string();
@@ -409,7 +409,7 @@ impl BidiNetworkTracker {
       .get("fromCache")
       .and_then(serde_json::Value::as_bool)
       .unwrap_or(false);
-    let entries = resp.get("headers").map(parse_bidi_header_entries).unwrap_or_default();
+    let entries = resp.get("headers").map_or_default(parse_bidi_header_entries);
     let headers = crate::network::headers_array_to_map(&entries);
     let body_fn = self.make_body_fn(request_id);
     let raw_headers_fn = crate::network::known_raw_headers(entries);
@@ -554,23 +554,20 @@ pub(in crate::backend::bidi::page) fn parse_bidi_headers(headers_val: &serde_jso
 /// as two entries and nothing has to be un-joined to see them. Reading
 /// it straight into a map is what used to lose them.
 pub(super) fn parse_bidi_header_entries(headers_val: &serde_json::Value) -> Vec<crate::network::HeaderEntry> {
-  headers_val
-    .as_array()
-    .map(|arr| {
-      arr
-        .iter()
-        .filter_map(|entry| {
-          Some(crate::network::HeaderEntry {
-            name: entry.get("name")?.as_str()?.to_string(),
-            value: entry
-              .get("value")
-              .and_then(|v| v.get("value"))
-              .and_then(|v| v.as_str())
-              .unwrap_or("")
-              .to_string(),
-          })
+  headers_val.as_array().map_or_default(|arr| {
+    arr
+      .iter()
+      .filter_map(|entry| {
+        Some(crate::network::HeaderEntry {
+          name: entry.get("name")?.as_str()?.to_string(),
+          value: entry
+            .get("value")
+            .and_then(|v| v.get("value"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
         })
-        .collect()
-    })
-    .unwrap_or_default()
+      })
+      .collect()
+  })
 }

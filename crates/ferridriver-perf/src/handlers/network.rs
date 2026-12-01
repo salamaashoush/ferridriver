@@ -339,9 +339,9 @@ fn resolve(id: &str, partial: &Partial<'_>) -> Option<NetworkRequest> {
     request_id: id.to_string(),
     url: send_data.url,
     method: send_data.request_method,
-    mime_type: response_data.as_ref().map(|r| r.mime_type.clone()).unwrap_or_default(),
+    mime_type: response_data.as_ref().map_or_default(|r| r.mime_type.clone()),
     resource_type: send_data.resource_type,
-    protocol: response_data.as_ref().map(|r| r.protocol.clone()).unwrap_or_default(),
+    protocol: response_data.as_ref().map_or_default(|r| r.protocol.clone()),
     priority: partial
       .change_priority
       .and_then(|event| {
@@ -360,17 +360,12 @@ fn resolve(id: &str, partial: &Partial<'_>) -> Option<NetworkRequest> {
     frame: send_data.frame,
     render_blocking: send_data.render_blocking,
     fetch_priority_hint: send_data.fetch_priority_hint,
-    initiator_type: send_data
-      .initiator
-      .as_ref()
-      .map(|i| i.r#type.clone())
-      .unwrap_or_default(),
-    initiator_url: send_data.initiator.as_ref().map(|i| i.url.clone()).unwrap_or_default(),
+    initiator_type: send_data.initiator.as_ref().map_or_default(|i| i.r#type.clone()),
+    initiator_url: send_data.initiator.as_ref().map_or_default(|i| i.url.clone()),
     response_headers: response_data
       .as_ref()
       .and_then(|r| r.headers.as_ref())
-      .map(|h| h.iter().map(|h| (h.name.clone(), h.value.clone())).collect())
-      .unwrap_or_default(),
+      .map_or_default(|h| h.iter().map(|h| (h.name.clone(), h.value.clone())).collect()),
     decoded_body_length: finish_data.as_ref().map_or(0, |f| f.decoded_body_length),
     encoded_data_length: finish_data.as_ref().map_or_else(
       || response_data.as_ref().map_or(0, |r| r.encoded_data_length),

@@ -100,8 +100,7 @@ fn gherkin_line(action: &ActionInfo, secrets: &Secrets) -> String {
     .unwrap_or_default();
   let value = call_args(action)
     .first()
-    .map(|(_, value)| render_plain(value, secrets))
-    .unwrap_or_default();
+    .map_or_default(|(_, value)| render_plain(value, secrets));
   match (action.method.as_str(), selector.is_empty(), value.is_empty()) {
     ("goto", _, false) => format!("When I navigate to \"{value}\""),
     ("fill", false, false) => format!("When I fill \"{selector}\" with \"{value}\""),

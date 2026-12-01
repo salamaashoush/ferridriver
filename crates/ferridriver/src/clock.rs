@@ -188,10 +188,7 @@ impl Clock {
   async fn evaluate_in_live_frames(&self, expression: &str) -> Result<()> {
     let pages = {
       let state = self.ctx.state().read().await;
-      state
-        .context(self.ctx.name())
-        .map(|c| c.pages.clone())
-        .unwrap_or_default()
+      state.context(self.ctx.name()).map_or_default(|c| c.pages.clone())
     };
     for page in pages {
       // Main frame first (frame-id-less evaluate), then every subframe

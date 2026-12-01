@@ -539,8 +539,7 @@ impl BidiBrowser {
       .params
       .get("intercepts")
       .and_then(serde_json::Value::as_array)
-      .map(|ids| ids.iter().filter_map(serde_json::Value::as_str).collect())
-      .unwrap_or_default();
+      .map_or_default(|ids| ids.iter().filter_map(serde_json::Value::as_str).collect());
     if !session.scopes.blocked_by_session_only(&intercepts) {
       return;
     }

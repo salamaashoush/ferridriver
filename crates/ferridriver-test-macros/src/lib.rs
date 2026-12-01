@@ -123,7 +123,7 @@ impl FerritestArgs {
   fn apply_meta(&mut self, meta: &Meta) -> syn::Result<()> {
     match meta {
       Meta::NameValue(nv) => {
-        let ident = nv.path.get_ident().map(ToString::to_string).unwrap_or_default();
+        let ident = nv.path.get_ident().map_or_default(ToString::to_string);
         match ident.as_str() {
           "retries" => {
             if let Expr::Lit(lit) = &nv.value
@@ -198,7 +198,7 @@ impl FerritestArgs {
         }
       },
       Meta::Path(p) => {
-        let ident = p.get_ident().map(ToString::to_string).unwrap_or_default();
+        let ident = p.get_ident().map_or_default(ToString::to_string);
         match ident.as_str() {
           "skip" => self.skip = Some(Condition::Always),
           "slow" => self.slow = Some(Condition::Always),
@@ -734,7 +734,7 @@ impl Parse for FixtureArgs {
     for meta in metas {
       match &meta {
         Meta::NameValue(nv) => {
-          let ident = nv.path.get_ident().map(ToString::to_string).unwrap_or_default();
+          let ident = nv.path.get_ident().map_or_default(ToString::to_string);
           match ident.as_str() {
             "scope" => {
               if let syn::Expr::Lit(lit) = &nv.value
@@ -769,7 +769,7 @@ impl Parse for FixtureArgs {
           }
         },
         Meta::Path(p) => {
-          let ident = p.get_ident().map(ToString::to_string).unwrap_or_default();
+          let ident = p.get_ident().map_or_default(ToString::to_string);
           match ident.as_str() {
             "auto" => args.auto = true,
             _ => return Err(syn::Error::new_spanned(p, format!("unknown fixture flag: {ident}"))),

@@ -363,17 +363,14 @@ fn inherited_paths(tsconfig_path: &Path) -> Option<serde_json::Value> {
   let rebased: serde_json::Map<String, serde_json::Value> = paths
     .iter()
     .map(|(pattern, targets)| {
-      let absolute: Vec<serde_json::Value> = targets
-        .as_array()
-        .map(|t| {
-          t.iter()
-            .map(|target| match target.as_str() {
-              Some(s) => serde_json::Value::String(base.join(s).display().to_string()),
-              None => target.clone(),
-            })
-            .collect()
-        })
-        .unwrap_or_default();
+      let absolute: Vec<serde_json::Value> = targets.as_array().map_or_default(|t| {
+        t.iter()
+          .map(|target| match target.as_str() {
+            Some(s) => serde_json::Value::String(base.join(s).display().to_string()),
+            None => target.clone(),
+          })
+          .collect()
+      });
       (pattern.clone(), serde_json::Value::Array(absolute))
     })
     .collect();

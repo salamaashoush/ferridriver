@@ -80,7 +80,7 @@ impl PageBackref {
 
   #[must_use]
   pub fn weak(&self) -> std::sync::Weak<crate::page::Page> {
-    self.upgrade().as_ref().map(Arc::downgrade).unwrap_or_default()
+    self.upgrade().as_ref().map_or_default(Arc::downgrade)
   }
 
   /// Whether `other` is the slot of the same page.

@@ -440,8 +440,7 @@ pub fn one_line_summary(model: &TraceModel) -> String {
   let browser = model
     .contexts
     .first()
-    .map(|context| context.browser_name.clone())
-    .unwrap_or_default();
+    .map_or_default(|context| context.browser_name.clone());
   let mut parts = vec![format!("{actions} actions"), format_ms(duration)];
   if !browser.is_empty() {
     parts.insert(0, browser);

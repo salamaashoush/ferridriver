@@ -454,8 +454,7 @@ fn hosts_json(
     let groups = registrations
       .iter()
       .find(|(h, _)| h == host)
-      .map(|(_, groups)| groups.as_slice())
-      .unwrap_or_default();
+      .map_or_default(|(_, groups)| groups.as_slice());
     let entries: Vec<serde_json::Value> = groups
       .iter()
       .map(|group| {
@@ -479,7 +478,7 @@ fn hosts_json(
         serde_json::json!({
           "files": group.files,
           "kinds": kinds,
-          "tools": regs.map(|r| r.tools.clone()).unwrap_or_default(),
+          "tools": regs.map_or_default(|r| r.tools.clone()),
           "error": regs.and_then(|r| r.error.clone()),
         })
       })

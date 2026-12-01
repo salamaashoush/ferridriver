@@ -185,8 +185,7 @@ impl BrowserInstaller {
       os_release
         .lines()
         .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
-        .map(|value| value.trim_matches('"').to_owned())
-        .unwrap_or_default()
+        .map_or_default(|value| value.trim_matches('"').to_owned())
     };
     let (id, version_id) = (field("ID"), field("VERSION_ID"));
     let candidates: Vec<&AptSystem> = apt

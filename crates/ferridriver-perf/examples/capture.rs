@@ -39,8 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   // on an ordinary trace.
   let extra: Vec<String> = std::env::args()
     .find_map(|arg| arg.strip_prefix('+').map(str::to_string))
-    .map(|list| list.split(',').map(str::to_string).collect())
-    .unwrap_or_default();
+    .map_or_default(|list| list.split(',').map(str::to_string).collect());
   let categories: Option<Vec<String>> = (!extra.is_empty()).then(|| {
     let mut all: Vec<String> = ferridriver::trace_categories::DEFAULT
       .iter()

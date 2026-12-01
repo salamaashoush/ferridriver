@@ -38,7 +38,7 @@ default-members = [
 [workspace.package]
 version = "0.8.1"
 edition = "2024"
-rust-version = "1.97.0"
+rust-version = "1.98.0"
 license = "MIT OR Apache-2.0"
 authors = ["Salama Ashoush"]
 repository = "https://github.com/salamaashoush/ferridriver"
@@ -162,15 +162,15 @@ ferridriver-codegen = { path = "crates/ferridriver-codegen", version = "0.8.1" }
 # `[patch.crates-io]` section rather than editing the versions here.
 # `intl`: spec code calls `Intl`, `localeCompare` and `toLocaleString`
 # as it does under Node, so the runner's realms carry ICU4X's.
-ferrijs = { version = "0.11.0", features = ["intl"] }
-ferrijs-std = "0.11.0"
-ferrijs-fetch = "0.11.0"
-ferrijs-bundle = "0.11.0"
-ferrijs-permissions = "0.11.0"
-ferrijs-serde = "0.11.0"
-ferrijs-expect = "0.11.0"
-ferrijs-test = "0.11.0"
-ferrijs-testjs = "0.11.0"
+ferrijs = { version = "0.12.0", features = ["intl"] }
+ferrijs-std = "0.12.0"
+ferrijs-fetch = "0.12.0"
+ferrijs-bundle = "0.12.0"
+ferrijs-permissions = "0.12.0"
+ferrijs-serde = "0.12.0"
+ferrijs-expect = "0.12.0"
+ferrijs-test = "0.12.0"
+ferrijs-testjs = "0.12.0"
 
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"

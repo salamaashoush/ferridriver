@@ -215,7 +215,7 @@ fn list_traces(config: &FerridriverConfig, args: &cli::TraceLsArgs) -> anyhow::R
   let mut rows = Vec::with_capacity(traces.len());
   for path in traces {
     let summary = load(&path).map(|model| dump::one_line_summary(&model));
-    let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or_default();
+    let size = std::fs::metadata(&path).map_or_default(|meta| meta.len());
     rows.push((path, size, summary));
   }
 

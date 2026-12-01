@@ -546,11 +546,7 @@ fn screenshot_difference(report: &mut Report<'_>, error: &str, images: &Images<'
     format!("Screenshot comparison failed:\n\n  {error}"),
     format!(
       "\n  Snapshot: {}\n",
-      files
-        .baseline
-        .file_name()
-        .map(|n| n.to_string_lossy())
-        .unwrap_or_default()
+      files.baseline.file_name().map_or_default(|n| n.to_string_lossy())
     ),
     format!("Expected: {}", files.baseline.display()),
   ];
@@ -651,8 +647,7 @@ fn compare_existing_png(
   let name = paths
     .baseline
     .file_name()
-    .map(|n| n.to_string_lossy().into_owned())
-    .unwrap_or_default();
+    .map_or_default(|n| n.to_string_lossy().into_owned());
   Err(TestFailure {
     message: format!(
       "Screenshot comparison failed:\n\n  {}\n\n  Snapshot: {name}\n\nExpected: {}\nReceived: {}\n    Diff: {}",

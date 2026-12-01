@@ -266,11 +266,7 @@ impl McpServer {
     // Which artifacts already existed, so the sweep below can tell this
     // call's outputs from every earlier call's. The sandbox outlives the
     // call, so its whole record is not "what this call wrote".
-    let artifacts_before = self
-      .artifacts_dir
-      .as_ref()
-      .map(|sandbox| sandbox.written())
-      .unwrap_or_default();
+    let artifacts_before = self.artifacts_dir.as_ref().map_or_default(|sandbox| sandbox.written());
 
     // Resolve the script source from either `source` (inline) or `path`
     // (file under script_root). Exactly one must be provided. A file

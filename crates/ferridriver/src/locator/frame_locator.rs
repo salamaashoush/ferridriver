@@ -316,10 +316,7 @@ pub(super) fn lower_drop_files(files: Option<crate::options::InputFiles>) -> Res
       for p in paths {
         let bytes = std::fs::read(&p)
           .map_err(|e| crate::error::FerriError::Backend(format!("failed to read file {}: {e}", p.display())))?;
-        let name = p
-          .file_name()
-          .map(|n| n.to_string_lossy().into_owned())
-          .unwrap_or_default();
+        let name = p.file_name().map_or_default(|n| n.to_string_lossy().into_owned());
         out.push(serde_json::json!({
           "name": name,
           "mimeType": guess_mime_type(&name),
@@ -641,7 +638,7 @@ pub(super) async fn render_aria_snapshot(frame: &crate::frame::Frame, json: &[se
   let rendered = frame
     .evaluate(&js, crate::protocol::SerializedArgument::default(), Some(true))
     .await?;
-  Ok(rendered.as_str().map(str::to_owned).unwrap_or_default())
+  Ok(rendered.as_str().map_or_default(str::to_owned))
 }
 
 /// Resolve one child iframe (`refv`) into its content frame, snapshot
@@ -717,8 +714,7 @@ async fn aria_child_snapshot(
     .evaluate(&body_js, crate::protocol::SerializedArgument::default(), Some(true))
     .await?
     .as_str()
-    .map(std::string::ToString::to_string)
-    .unwrap_or_default();
+    .map_or_default(std::string::ToString::to_string);
   if raw_s.is_empty() {
     return Ok(Vec::new());
   }

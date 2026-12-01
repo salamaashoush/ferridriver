@@ -92,8 +92,7 @@ async fn finished<T>(done: &AtomicBool, leg: impl std::future::Future<Output = T
 fn running_detail(pid: Option<u32>) -> String {
   pid
     .and_then(ferridriver::backend::process::describe_process)
-    .map(|detail| format!(": {detail}"))
-    .unwrap_or_default()
+    .map_or_default(|detail| format!(": {detail}"))
 }
 
 #[cfg(not(target_os = "linux"))]

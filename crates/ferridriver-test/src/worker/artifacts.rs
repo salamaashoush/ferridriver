@@ -226,10 +226,7 @@ pub(super) fn record_failure_in_trace(run: &AttemptRun, ended: &AttemptEnd, scre
       Err(_) => Some(format!(
         "Test timeout of {}ms exceeded{}.",
         ended.timeout_dur.as_millis(),
-        ended
-          .timed_out_while
-          .map(|phase| format!(" while {phase}"))
-          .unwrap_or_default()
+        ended.timed_out_while.map_or_default(|phase| format!(" while {phase}"))
       )),
       Ok(Ok(())) => None,
     };
@@ -362,9 +359,7 @@ pub(super) fn raw_result(
       Some(TestFailure {
         message: format!(
           "test timed out after {timeout_dur:?}{}{pending_calls}",
-          timed_out_while
-            .map(|phase| format!(" while {phase}"))
-            .unwrap_or_default(),
+          timed_out_while.map_or_default(|phase| format!(" while {phase}")),
         ),
         stack: None,
         diff: None,

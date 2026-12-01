@@ -305,13 +305,12 @@ impl JUnitReporter {
     let stack = attempt
       .error
       .as_ref()
-      .map(|e| e.stack.clone().unwrap_or_else(|| e.message.clone()))
-      .unwrap_or_default();
+      .map_or_default(|e| e.stack.clone().unwrap_or_else(|| e.message.clone()));
     let mut xml = String::new();
     let _ = writeln!(
       xml,
       r#"      <{element} message="{}" type="{}" time="{:.3}">"#,
-      self.attr(&info.as_ref().map(|i| i.message.clone()).unwrap_or_default()),
+      self.attr(&info.as_ref().map_or_default(|i| i.message.clone())),
       self.attr(info.as_ref().map_or("FAILURE", |i| i.kind.as_str())),
       attempt.duration.as_secs_f64(),
     );

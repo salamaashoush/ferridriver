@@ -171,20 +171,17 @@ pub async fn search_page(page: &AnyPage, opts: &SearchOptions) -> Result<SearchR
 
   let total = usize::try_from(data["total"].as_u64().unwrap_or(0)).unwrap_or(0);
   let has_more = data["has_more"].as_bool().unwrap_or(false);
-  let matches = data["matches"]
-    .as_array()
-    .map(|arr| {
-      arr
-        .iter()
-        .map(|m| SearchMatch {
-          match_text: m["match_text"].as_str().unwrap_or("").to_string(),
-          context: m["context"].as_str().unwrap_or("").to_string(),
-          element_path: m["element_path"].as_str().unwrap_or("").to_string(),
-          char_position: usize::try_from(m["char_position"].as_u64().unwrap_or(0)).unwrap_or(0),
-        })
-        .collect()
-    })
-    .unwrap_or_default();
+  let matches = data["matches"].as_array().map_or_default(|arr| {
+    arr
+      .iter()
+      .map(|m| SearchMatch {
+        match_text: m["match_text"].as_str().unwrap_or("").to_string(),
+        context: m["context"].as_str().unwrap_or("").to_string(),
+        element_path: m["element_path"].as_str().unwrap_or("").to_string(),
+        char_position: usize::try_from(m["char_position"].as_u64().unwrap_or(0)).unwrap_or(0),
+      })
+      .collect()
+  });
 
   Ok(SearchResult {
     matches,
@@ -268,29 +265,26 @@ pub async fn find_elements(page: &AnyPage, opts: &FindElementsOptions) -> Result
   }
 
   let total = usize::try_from(data["total"].as_u64().unwrap_or(0)).unwrap_or(0);
-  let elements = data["elements"]
-    .as_array()
-    .map(|arr| {
-      arr
-        .iter()
-        .map(|el| {
-          let mut attrs = FxHashMap::default();
-          if let Some(obj) = el["attrs"].as_object() {
-            for (k, v) in obj {
-              attrs.insert(k.clone(), v.as_str().unwrap_or("").to_string());
-            }
+  let elements = data["elements"].as_array().map_or_default(|arr| {
+    arr
+      .iter()
+      .map(|el| {
+        let mut attrs = FxHashMap::default();
+        if let Some(obj) = el["attrs"].as_object() {
+          for (k, v) in obj {
+            attrs.insert(k.clone(), v.as_str().unwrap_or("").to_string());
           }
-          FoundElement {
-            index: usize::try_from(el["index"].as_u64().unwrap_or(0)).unwrap_or(0),
-            tag: el["tag"].as_str().unwrap_or("?").to_string(),
-            text: el["text"].as_str().map(std::string::ToString::to_string),
-            attrs,
-            children_count: usize::try_from(el["children_count"].as_u64().unwrap_or(0)).unwrap_or(0),
-          }
-        })
-        .collect()
-    })
-    .unwrap_or_default();
+        }
+        FoundElement {
+          index: usize::try_from(el["index"].as_u64().unwrap_or(0)).unwrap_or(0),
+          tag: el["tag"].as_str().unwrap_or("?").to_string(),
+          text: el["text"].as_str().map(std::string::ToString::to_string),
+          attrs,
+          children_count: usize::try_from(el["children_count"].as_u64().unwrap_or(0)).unwrap_or(0),
+        }
+      })
+      .collect()
+  });
 
   Ok(FindResult { elements, total })
 }
@@ -398,20 +392,17 @@ pub async fn get_dropdown_options(element: &AnyElement, page: &AnyPage) -> Resul
     return Err(FerriError::Backend(err.to_string()));
   }
 
-  let opts = result["options"]
-    .as_array()
-    .map(|arr| {
-      arr
-        .iter()
-        .map(|o| DropdownOption {
-          index: usize::try_from(o["index"].as_u64().unwrap_or(0)).unwrap_or(0),
-          text: o["text"].as_str().unwrap_or("").to_string(),
-          value: o["value"].as_str().unwrap_or("").to_string(),
-          selected: o["selected"].as_bool().unwrap_or(false),
-        })
-        .collect()
-    })
-    .unwrap_or_default();
+  let opts = result["options"].as_array().map_or_default(|arr| {
+    arr
+      .iter()
+      .map(|o| DropdownOption {
+        index: usize::try_from(o["index"].as_u64().unwrap_or(0)).unwrap_or(0),
+        text: o["text"].as_str().unwrap_or("").to_string(),
+        value: o["value"].as_str().unwrap_or("").to_string(),
+        selected: o["selected"].as_bool().unwrap_or(false),
+      })
+      .collect()
+  });
 
   Ok(opts)
 }

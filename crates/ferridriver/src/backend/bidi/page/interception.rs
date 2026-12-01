@@ -130,8 +130,7 @@ impl BidiPage {
         .unwrap_or("GET");
       let headers: FxHashMap<String, String> = req_obj
         .and_then(|r| r.get("headers"))
-        .map(parse_bidi_headers)
-        .unwrap_or_default();
+        .map_or_default(parse_bidi_headers);
 
       // The original method/headers are forwarded when a `url` override
       // is applied (continue resolves to the new URL's content with the
@@ -173,7 +172,7 @@ impl BidiPage {
           intercepted.post_data = Some(String::from_utf8_lossy(&bytes).into_owned());
         }
         let action = crate::route::run_route_chain(&routes2, intercepted).await;
-        let network = network.lock().map(|settings| settings.clone()).unwrap_or_default();
+        let network = network.lock().map_or_default(|settings| settings.clone());
         execute_bidi_route_action(
           &session2.transport,
           &request_id_owned,

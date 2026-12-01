@@ -489,11 +489,7 @@ struct CallLog {
 impl CallLog {
   fn new(assertion: &WebAssert<'_>) -> Self {
     let not = if assertion.params.is_not { "not " } else { "" };
-    let target = assertion
-      .receiver
-      .description()
-      .map(|s| format!(" {s}"))
-      .unwrap_or_default();
+    let target = assertion.receiver.description().map_or_default(|s| format!(" {s}"));
     let mut header = vec![format!(
       "Expect \"{not}{}\"{target} with timeout {}ms",
       assertion.method,

@@ -779,8 +779,7 @@ impl ContextRef {
     let guard = callbacks.read().await;
     guard
       .get(&self.key.to_composite())
-      .map(|m| m.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect())
-      .unwrap_or_default()
+      .map_or_default(|m| m.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect())
   }
 
   /// The context's init-script callbacks on a popup still paused before
@@ -807,8 +806,7 @@ impl ContextRef {
       let guard = bindings_handle.read().await;
       guard
         .get(&composite)
-        .map(|m| m.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect::<Vec<_>>())
-        .unwrap_or_default()
+        .map_or_default(|m| m.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect::<Vec<_>>())
     };
     for (name, binding) in bindings {
       let binding_for_page = bind_source(binding, composite.clone());
@@ -1274,7 +1272,7 @@ impl ContextRef {
     };
     let pages = {
       let state = self.state.read().await;
-      state.context(&self.name).map(|c| c.pages.clone()).unwrap_or_default()
+      state.context(&self.name).map_or_default(|c| c.pages.clone())
     };
     let titles = crate::tracing::collect_page_titles(&pages).await;
     for recorder in recorders {

@@ -88,17 +88,14 @@ fn diff_for_class(
   current: &Analysis,
   after: Option<&Aggregate>,
 ) -> Option<ClassDiff> {
-  let deleted: Vec<usize> = before.map(|aggregate| aggregate.idxs.clone()).unwrap_or_default();
-  let added: Vec<usize> = after.map(|aggregate| aggregate.idxs.clone()).unwrap_or_default();
+  let deleted: Vec<usize> = before.map_or_default(|aggregate| aggregate.idxs.clone());
+  let added: Vec<usize> = after.map_or_default(|aggregate| aggregate.idxs.clone());
 
   // Upstream reads the name off the current snapshot's aggregate and
   // falls back to the base's. Which it picks cannot matter: the class
   // key holds the name, so two aggregates under one key agree about it.
   let mut diff = ClassDiff {
-    name: after
-      .or(before)
-      .map(|aggregate| aggregate.name.clone())
-      .unwrap_or_default(),
+    name: after.or(before).map_or_default(|aggregate| aggregate.name.clone()),
     ..ClassDiff::default()
   };
 
