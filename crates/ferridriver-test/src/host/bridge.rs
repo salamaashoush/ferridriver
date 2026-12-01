@@ -87,9 +87,8 @@ impl InfoBridge {
     self.test_info.close_open_steps("step never completed (test aborted)");
   }
 
-  fn remap_location(&self, location: Option<(u32, u32)>) -> Option<StepLocation> {
-    let (line, col) = location?;
-    let (src, src_line, src_col) = self.source_map.remap(line, col)?;
+  fn remap_location(&self, file: &str, line: u32, col: u32) -> Option<StepLocation> {
+    let (src, src_line, src_col) = self.source_map.remap_file(file, line, col)?;
     Some(StepLocation {
       file: self.relative(&src),
       line: src_line,
@@ -117,8 +116,8 @@ impl InfoBridge {
       .frames
       .into_iter()
       .filter_map(|frame| match frame {
-        crate::step::StepFrame::Host { line, column } => self
-          .remap_location(Some((line, column)))
+        crate::step::StepFrame::Host { file, line, column } => self
+          .remap_location(&file, line, column)
           .map(crate::step::StepFrame::Source),
         source @ crate::step::StepFrame::Source(_) => Some(source),
       })

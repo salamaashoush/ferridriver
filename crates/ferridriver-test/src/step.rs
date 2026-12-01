@@ -57,7 +57,7 @@ pub enum StepExpectation {
 /// that already knows the authored position passes it directly.
 #[derive(Debug, Clone)]
 pub enum StepFrame {
-  Host { line: u32, column: u32 },
+  Host { file: String, line: u32, column: u32 },
   Source(StepLocation),
 }
 

@@ -539,10 +539,10 @@ fn begin_matcher_step<'js>(
     return None;
   }
   let mut spec = step.spec();
-  if let Some((_, line, column)) = crate::bindings::call_site::capture_frame(ctx) {
+  if let Some((file, line, column)) = crate::bindings::call_site::capture_frame(ctx) {
     spec
       .frames
-      .push(ferridriver_test::step::StepFrame::Host { line, column });
+      .push(ferridriver_test::step::StepFrame::Host { file, line, column });
   }
   let step_id = bridge.open_step_now(spec, nests)?;
   if step.is_soft

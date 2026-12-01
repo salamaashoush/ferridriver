@@ -129,7 +129,7 @@ pub(super) fn make_hook_fn<'js>(
           &ScriptError::internal(format!("test.{kind} has no function body")),
         )
       })?;
-      let (line, col) = capture_location(&ctx);
+      let (file, line, col) = capture_location(&ctx);
       let requested = destructured_keys(&ctx, &func);
       let saved = Persistent::save(&ctx, func);
       with_test_registry(&ctx, |r| {
@@ -139,6 +139,7 @@ pub(super) fn make_hook_fn<'js>(
           fixture_set,
           func: saved,
           requested,
+          file,
           line,
           col,
         });
@@ -163,10 +164,15 @@ pub(super) fn make_use_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>
         &ScriptError::internal("test.use options must be a plain object".to_string()),
       ));
     }
-    let (line, col) = capture_location(&ctx);
+    let (file, line, col) = capture_location(&ctx);
     with_test_registry(&ctx, |r| match r.describe_stack.last().copied() {
       Some(idx) => merge_use(&mut r.suites[idx].use_options, &options),
-      None => r.file_use.push(FileUseReg { options, line, col }),
+      None => r.file_use.push(FileUseReg {
+        options,
+        file,
+        line,
+        col,
+      }),
     })
     .map_err(|e| throw_script_error(&ctx, &e))
   })
@@ -243,7 +249,7 @@ pub(super) fn register_suite(
   mode: Option<CollectedSuiteMode>,
   annotations: Vec<CollectedAnnotation>,
 ) -> rquickjs::Result<usize> {
-  let (line, col) = capture_location(ctx);
+  let (file, line, col) = capture_location(ctx);
   if annotations.iter().any(|a| a.kind == "only") {
     with_test_registry(ctx, |r| r.has_only = true).map_err(|e| throw_script_error(ctx, &e))?;
   }
@@ -257,6 +263,7 @@ pub(super) fn register_suite(
       use_options: None,
       retries: None,
       timeout_ms: None,
+      file,
       line,
       col,
     });
@@ -423,7 +430,7 @@ pub(super) fn make_describe_configure_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Resul
         .ok()
         .map(crate::bindings::convert::f64_to_u64);
       let locks = lock_annotations(&ctx, &opts)?;
-      let (line, col) = capture_location(&ctx);
+      let (file, line, col) = capture_location(&ctx);
       with_test_registry(&ctx, |r| {
         if let Some(idx) = r.describe_stack.last().copied() {
           let s = &mut r.suites[idx];
@@ -442,14 +449,17 @@ pub(super) fn make_describe_configure_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Resul
             mode,
             retries,
             timeout_ms,
+            file: file.clone(),
             line,
             col,
           });
-          r.file_annotations.extend(
-            locks
-              .into_iter()
-              .map(|annotation| FileAnnotationReg { annotation, line, col }),
-          );
+          r.file_annotations
+            .extend(locks.into_iter().map(|annotation| FileAnnotationReg {
+              annotation,
+              file: file.clone(),
+              line,
+              col,
+            }));
         }
       })
       .map_err(|e| throw_script_error(&ctx, &e))

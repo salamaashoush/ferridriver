@@ -61,6 +61,7 @@ pub(crate) struct TestReg {
   pub(crate) each_arg: Option<serde_json::Value>,
   /// Bundled-output location of the registration call (remapped to the
   /// original source by the glue via the bundle's source map).
+  pub(crate) file: String,
   pub(crate) line: u32,
   pub(crate) col: u32,
 }
@@ -73,6 +74,7 @@ pub(crate) struct SuiteReg {
   pub(crate) use_options: Option<serde_json::Value>,
   pub(crate) retries: Option<u32>,
   pub(crate) timeout_ms: Option<u64>,
+  pub(crate) file: String,
   pub(crate) line: u32,
   pub(crate) col: u32,
 }
@@ -87,6 +89,7 @@ pub(crate) struct TestHookReg {
   pub(crate) fixture_set: usize,
   pub(crate) func: Persistent<Function<'static>>,
   pub(crate) requested: Option<Vec<String>>,
+  pub(crate) file: String,
   pub(crate) line: u32,
   pub(crate) col: u32,
 }
@@ -130,6 +133,7 @@ pub(crate) struct FixtureReg {
 /// location travels with the bag.
 pub(crate) struct FileUseReg {
   pub(crate) options: serde_json::Value,
+  pub(crate) file: String,
   pub(crate) line: u32,
   pub(crate) col: u32,
 }
@@ -139,6 +143,7 @@ pub(crate) struct FileConfigureReg {
   pub(crate) mode: Option<CollectedSuiteMode>,
   pub(crate) retries: Option<u32>,
   pub(crate) timeout_ms: Option<u64>,
+  pub(crate) file: String,
   pub(crate) line: u32,
   pub(crate) col: u32,
 }
@@ -256,6 +261,7 @@ pub(crate) struct ModifierReg {
   pub(crate) description: Option<String>,
   /// Fixture names destructured from the callback's parameter.
   pub(crate) requested: Option<Vec<String>>,
+  pub(crate) file: String,
   pub(crate) line: u32,
   pub(crate) col: u32,
 }
@@ -263,6 +269,7 @@ pub(crate) struct ModifierReg {
 /// A file-scope static annotation and where it was written.
 pub(crate) struct FileAnnotationReg {
   pub(crate) annotation: CollectedAnnotation,
+  pub(crate) file: String,
   pub(crate) line: u32,
   pub(crate) col: u32,
 }
@@ -337,8 +344,8 @@ pub(crate) fn with_test_registry<R>(ctx: &Ctx<'_>, f: impl FnOnce(&mut TestRegis
 /// Bundled-output `line:col` of the innermost JS frame in a fresh stack
 /// trace — the user's registration call site. The glue remaps the
 /// position to the original `.ts`/`.js` via the bundle's source map.
-pub(super) fn capture_location(ctx: &Ctx<'_>) -> (u32, u32) {
-  crate::bindings::call_site::capture_frame(ctx).map_or((0, 0), |(_, line, col)| (line, col))
+pub(super) fn capture_location(ctx: &Ctx<'_>) -> (String, u32, u32) {
+  crate::bindings::call_site::capture_frame(ctx).unwrap_or_else(|| (String::new(), 0, 0))
 }
 
 // ── Fixture inference ────────────────────────────────────────────────
@@ -577,7 +584,7 @@ pub(super) fn push_test<'js>(
       )),
     ));
   }
-  let (line, col) = capture_location(ctx);
+  let (file, line, col) = capture_location(ctx);
   let requested = destructured_keys(ctx, &reg.body);
   let saved = Persistent::save(ctx, reg.body);
   let mut annotations = extra.to_vec();
@@ -596,6 +603,7 @@ pub(super) fn push_test<'js>(
       requested,
       fixture_set,
       each_arg,
+      file,
       line,
       col,
     });
@@ -658,7 +666,7 @@ pub(super) fn modifier_call<'js>(
   let reason = modifier_description(args);
 
   if let Some(func) = callback {
-    let (line, col) = capture_location(ctx);
+    let (file, line, col) = capture_location(ctx);
     let requested = destructured_keys(ctx, &func);
     let saved = Persistent::save(ctx, func);
     return with_test_registry(ctx, |r| {
@@ -668,6 +676,7 @@ pub(super) fn modifier_call<'js>(
         func: saved,
         description: reason,
         requested,
+        file,
         line,
         col,
       });
@@ -682,10 +691,15 @@ pub(super) fn modifier_call<'js>(
     return Ok(());
   }
   let annotation = modifier_annotation(kind, reason);
-  let (line, col) = capture_location(ctx);
+  let (file, line, col) = capture_location(ctx);
   with_test_registry(ctx, |r| match r.describe_stack.last().copied() {
     Some(idx) => r.suites[idx].annotations.push(annotation),
-    None => r.file_annotations.push(FileAnnotationReg { annotation, line, col }),
+    None => r.file_annotations.push(FileAnnotationReg {
+      annotation,
+      file,
+      line,
+      col,
+    }),
   })
   .map_err(|e| throw_script_error(ctx, &e))
 }

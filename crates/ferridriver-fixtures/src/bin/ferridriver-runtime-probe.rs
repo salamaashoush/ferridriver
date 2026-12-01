@@ -538,9 +538,9 @@ impl Probe {
       Operation::EnterVm { source, idle_ms } => self.enter_vm(source, idle_ms).await,
       Operation::SetAliases { aliases } => {
         ferridriver_script::set_module_aliases(aliases).map_err(anyhow::Error::msg)?;
-        Ok(json!(ferridriver_script::module_aliases()))
+        Ok(json!(&*ferridriver_script::module_aliases()))
       },
-      Operation::Aliases => Ok(json!(ferridriver_script::module_aliases())),
+      Operation::Aliases => Ok(json!(&*ferridriver_script::module_aliases())),
       Operation::CacheInfo => Ok(cache_info()),
       Operation::CacheStore { request } => Ok(store_cache(&self.root, request)),
       Operation::CacheLoad { key } => Ok(cached_entry(key)),

@@ -304,6 +304,11 @@ pub trait CompiledBundleExt {
   /// original source location via the source map.
   fn remap_stack(&self, stack: &str) -> String;
 
+  /// Remap a `(file, line, col)` frame from either the entry chunk or any
+  /// staged dependency module in the bundle's `ModuleGraph` back to its
+  /// original source location.
+  fn remap_frame(&self, file: &str, line: u32, col: u32) -> Option<(String, u32, u32)>;
+
   /// Every source file that went into this bundle (entry + transitive
   /// imports), resolved to absolute paths against `cwd`. Read from the
   /// source map's `sources`; synthetic (non-file) sources are skipped.
@@ -339,6 +344,22 @@ impl CompiledBundleExt for CompiledBundle {
     m
   }
 
+  fn remap_frame(&self, file: &str, line: u32, col: u32) -> Option<(String, u32, u32)> {
+    if file.is_empty() || file == self.module_name {
+      return self.remap(line, col);
+    }
+    if let Some(graph) = &self.graph
+      && let Some(staged) = graph.get_module(file)
+    {
+      if staged.source_map.is_some() {
+        return SourceMapper::new(staged.id.clone(), staged.source_map.clone()).remap(line, col);
+      }
+      // Plain `.js`/`.mjs` zero-transform modules have 1:1 coordinates with disk.
+      return Some((staged.id.clone(), line, col));
+    }
+    None
+  }
+
   fn remap_stack(&self, stack: &str) -> String {
     stack
       .split('\n')
@@ -346,16 +367,7 @@ impl CompiledBundleExt for CompiledBundle {
         let Some((file, l, c)) = ferrijs::source_map::innermost_frame(line) else {
           return line.to_string();
         };
-        let mapped = if file == self.module_name {
-          self.remap(l, c)
-        } else if let Some(graph) = &self.graph
-          && let Some(staged) = graph.get_module(&file)
-        {
-          SourceMapper::new(staged.id.clone(), staged.source_map.clone()).remap(l, c)
-        } else {
-          None
-        };
-        match mapped {
+        match self.remap_frame(&file, l, c) {
           Some((src, sl, sc)) => line.replace(&format!("{file}:{l}:{c}"), &format!("{src}:{sl}:{sc}")),
           None => line.to_string(),
         }
@@ -409,10 +421,7 @@ impl BundleSourceMap {
         let Some((file, l, c)) = ferrijs::source_map::innermost_frame(line) else {
           return line.to_string();
         };
-        if file != self.bundle.module_name {
-          return line.to_string();
-        }
-        match ferridriver_test::host::SourceMap::remap(self, l, c) {
+        match ferridriver_test::host::SourceMap::remap_file(self, &file, l, c) {
           Some((src, sl, sc)) => line.replace(&format!("{file}:{l}:{c}"), &format!("{src}:{sl}:{sc}")),
           None => line.to_string(),
         }
@@ -425,6 +434,11 @@ impl BundleSourceMap {
 impl ferridriver_test::host::SourceMap for BundleSourceMap {
   fn remap(&self, line: u32, column: u32) -> Option<(String, u32, u32)> {
     let (src, src_line, src_col) = self.bundle.remap(line, column)?;
+    Some((resolve_source(&self.cwd, &src).display().to_string(), src_line, src_col))
+  }
+
+  fn remap_file(&self, file: &str, line: u32, column: u32) -> Option<(String, u32, u32)> {
+    let (src, src_line, src_col) = self.bundle.remap_frame(file, line, column)?;
     Some((resolve_source(&self.cwd, &src).display().to_string(), src_line, src_col))
   }
 }
