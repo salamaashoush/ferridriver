@@ -1524,6 +1524,8 @@ impl AnyPage {
     is_function: Option<bool>,
     return_by_value: bool,
   ) -> crate::error::Result<crate::js_handle::EvaluateResult> {
+    let expression = crate::js_handle::normalize_evaluation_expression(fn_source, is_function);
+    let fn_source = expression.as_str();
     page_dispatch!(
       self,
       call_utility_evaluate(fn_source, args, handles, frame_id, is_function, return_by_value)

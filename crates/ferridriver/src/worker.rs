@@ -169,12 +169,15 @@ const WORKER_EVAL_WRAPPER: &str = "function(isFn, expr, count, serializedArgs) {
 /// The expression that evaluates `fn_source` with `args` in a worker and
 /// answers the serialised result as a JSON string.
 fn evaluation_expression(fn_source: &str, is_function: Option<bool>, args: &[SerializedValue]) -> Result<String> {
+  let source = serde_json::to_string(&crate::js_handle::normalize_evaluation_expression(
+    fn_source,
+    is_function,
+  ))?;
   let is_function = match is_function {
     Some(true) => "true",
     Some(false) => "false",
     None => "null",
   };
-  let source = serde_json::to_string(fn_source)?;
   let serialized = serde_json::to_string(&serde_json::to_string(args)?)?;
   let utility = crate::selectors::UTILITY_SCRIPT_JS;
   Ok(format!(
