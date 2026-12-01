@@ -605,8 +605,7 @@ pub async fn run_ts_tests_with(mut config: TestConfig, overrides: CliOverrides) 
     let caps = TEST_SCRIPT_CAPS.get().cloned().unwrap_or_default();
     let sidecar_names: Vec<String> = TEST_SIDECARS
       .get()
-      .map(|s| s.iter().map(|s| s.name.clone()).collect())
-      .unwrap_or_default();
+      .map_or_default(|s| s.iter().map(|s| s.name.clone()).collect());
     let env = ferridriver_script::RequirementEnv::from_caps(&caps, &sidecar_names);
     set_test_extensions(
       ferridriver_script::load_bindings(

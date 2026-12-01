@@ -541,13 +541,9 @@ fn parse_console(event: &serde_json::Value) -> ConsoleMessage {
     message_type: string(event, "messageType"),
     text: string(event, "text"),
     page_id: opt_string(event, "pageId"),
-    url: location.map(|location| string(location, "url")).unwrap_or_default(),
-    line_number: location
-      .map(|location| integer(location, "lineNumber"))
-      .unwrap_or_default(),
-    column_number: location
-      .map(|location| integer(location, "columnNumber"))
-      .unwrap_or_default(),
+    url: location.map_or_default(|location| string(location, "url")),
+    line_number: location.map_or_default(|location| integer(location, "lineNumber")),
+    column_number: location.map_or_default(|location| integer(location, "columnNumber")),
   }
 }
 
@@ -593,10 +589,10 @@ fn parse_network(network: &str) -> Vec<NetworkEntry> {
         .filter(|value| *value >= 0.0)
     };
     entries.push(NetworkEntry {
-      method: request.map(|r| string(r, "method")).unwrap_or_default(),
-      url: request.map(|r| string(r, "url")).unwrap_or_default(),
-      status: response.map(|r| integer(r, "status")).unwrap_or_default(),
-      mime_type: content.map(|c| string(c, "mimeType")).unwrap_or_default(),
+      method: request.map_or_default(|r| string(r, "method")),
+      url: request.map_or_default(|r| string(r, "url")),
+      status: response.map_or_default(|r| integer(r, "status")),
+      mime_type: content.map_or_default(|c| string(c, "mimeType")),
       duration_ms: number(snapshot, "time").max(0.0),
       start_time: snapshot.get("_monotonicTime").and_then(serde_json::Value::as_f64),
       timings: NetworkTimings {
@@ -619,8 +615,8 @@ fn parse_network(network: &str) -> Vec<NetworkEntry> {
         .filter(|ip| !ip.is_empty()),
       page_id: opt_string(snapshot, "pageref"),
       failure: opt_string(snapshot, "_failureText").or_else(|| response.and_then(|r| opt_string(r, "_failureText"))),
-      request_headers: request.map(|r| headers(r.get("headers"))).unwrap_or_default(),
-      response_headers: response.map(|r| headers(r.get("headers"))).unwrap_or_default(),
+      request_headers: request.map_or_default(|r| headers(r.get("headers"))),
+      response_headers: response.map_or_default(|r| headers(r.get("headers"))),
       body: content
         .and_then(|c| opt_string(c, "_sha1"))
         .map(|sha1| format!("resources/{sha1}")),
@@ -630,34 +626,28 @@ fn parse_network(network: &str) -> Vec<NetworkEntry> {
 }
 
 fn headers(value: Option<&serde_json::Value>) -> Vec<Header> {
-  value
-    .and_then(serde_json::Value::as_array)
-    .map(|headers| {
-      headers
-        .iter()
-        .map(|header| Header {
-          name: string(header, "name"),
-          value: string(header, "value"),
-        })
-        .collect()
-    })
-    .unwrap_or_default()
+  value.and_then(serde_json::Value::as_array).map_or_default(|headers| {
+    headers
+      .iter()
+      .map(|header| Header {
+        name: string(header, "name"),
+        value: string(header, "value"),
+      })
+      .collect()
+  })
 }
 
 fn parse_stack(value: Option<&serde_json::Value>) -> Vec<StackFrame> {
-  value
-    .and_then(serde_json::Value::as_array)
-    .map(|frames| {
-      frames
-        .iter()
-        .map(|frame| StackFrame {
-          file: string(frame, "file"),
-          line: integer(frame, "line"),
-          column: integer(frame, "column"),
-        })
-        .collect()
-    })
-    .unwrap_or_default()
+  value.and_then(serde_json::Value::as_array).map_or_default(|frames| {
+    frames
+      .iter()
+      .map(|frame| StackFrame {
+        file: string(frame, "file"),
+        line: integer(frame, "line"),
+        column: integer(frame, "column"),
+      })
+      .collect()
+  })
 }
 
 fn string(value: &serde_json::Value, key: &str) -> String {

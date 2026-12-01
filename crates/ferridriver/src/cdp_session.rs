@@ -291,8 +291,7 @@ fn dispatch(inner: &SessionInner, event: &serde_json::Value) {
     let method_cbs: Vec<CdpEventCallback> = registry
       .by_method
       .get(method)
-      .map(|ls| ls.iter().map(|l| Arc::clone(&l.callback)).collect())
-      .unwrap_or_default();
+      .map_or_default(|ls| ls.iter().map(|l| Arc::clone(&l.callback)).collect());
     if let Some(listeners) = registry.by_method.get_mut(method) {
       listeners.retain(|l| !l.once);
     }

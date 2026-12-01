@@ -418,8 +418,7 @@ mod context_bound_tests {
             .lines()
             .filter_map(|line| line.split_once(':'))
             .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-            .map(|(_, value)| value.trim().to_string())
-            .unwrap_or_default();
+            .map_or_default(|(_, value)| value.trim().to_string());
           log.lock().unwrap().push(authorization.clone());
           // base64("user:pass")
           let resp = if authorization == "Basic dXNlcjpwYXNz" {

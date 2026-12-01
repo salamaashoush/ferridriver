@@ -108,7 +108,7 @@ impl Parse for HookArgs {
       let metas = Punctuated::<Meta, Token![,]>::parse_terminated(input)?;
       for meta in metas {
         if let Meta::NameValue(nv) = &meta {
-          let ident = nv.path.get_ident().map(ToString::to_string).unwrap_or_default();
+          let ident = nv.path.get_ident().map_or_default(ToString::to_string);
           match ident.as_str() {
             "tags" => {
               if let syn::Expr::Lit(lit) = &nv.value
@@ -434,7 +434,7 @@ impl Parse for ParamTypeArgs {
 
     for meta in metas {
       if let Meta::NameValue(nv) = &meta {
-        let ident = nv.path.get_ident().map(ToString::to_string).unwrap_or_default();
+        let ident = nv.path.get_ident().map_or_default(ToString::to_string);
         if let syn::Expr::Lit(lit) = &nv.value
           && let Lit::Str(s) = &lit.lit
         {

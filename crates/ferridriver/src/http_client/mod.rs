@@ -517,7 +517,7 @@ impl HttpClient {
         })
       },
       ClientMode::Standalone(standalone) => Ok(crate::options::StorageState {
-        cookies: standalone.pool.as_pool().jar().map(|jar| jar.all()).unwrap_or_default(),
+        cookies: standalone.pool.as_pool().jar().map_or_default(|jar| jar.all()),
         origins: standalone.origins.clone(),
         credentials: None,
       }),
@@ -573,7 +573,7 @@ impl HttpClient {
         },
         None => Vec::new(),
       },
-      ClientMode::Standalone(standalone) => standalone.pool.as_pool().jar().map(|jar| jar.all()).unwrap_or_default(),
+      ClientMode::Standalone(standalone) => standalone.pool.as_pool().jar().map_or_default(|jar| jar.all()),
     };
     cookies_for_urls(all, urls)
   }

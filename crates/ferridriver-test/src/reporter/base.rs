@@ -925,8 +925,7 @@ pub fn starting_message(screen: Screen, total: usize, workers: u32, metadata: &s
   let shuffle = metadata
     .get("shuffleSeed")
     .and_then(serde_json::Value::as_str)
-    .map(|seed| format!(", shuffle seed {seed}"))
-    .unwrap_or_default();
+    .map_or_default(|seed| format!(", shuffle seed {seed}"));
   format!(
     "\n{}{total}{}{workers}{}",
     screen.dim("Running "),

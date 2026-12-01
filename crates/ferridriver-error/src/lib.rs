@@ -22,7 +22,7 @@ pub enum FerriError {
   /// `TimeoutError` — message format `"Timeout {timeout_ms}ms exceeded"` with
   /// an optional `"while {operation}"` suffix, then the `Call log:` an
   /// action records while it retries.
-  #[error("Timeout {timeout_ms}ms exceeded{}{}", .operation.as_ref().map(|op| format!(" while {op}")).unwrap_or_default(), format_call_log(.call_log))]
+  #[error("Timeout {timeout_ms}ms exceeded{}{}", .operation.as_ref().map_or_default(|op| format!(" while {op}")), format_call_log(.call_log))]
   Timeout {
     /// Short phrase describing what was being waited on, e.g. `"navigating to https://..."`.
     operation: Option<String>,
@@ -33,7 +33,7 @@ pub enum FerriError {
 
   /// Target page, context, browser, or session has been closed. Mirrors
   /// Playwright's `TargetClosedError`.
-  #[error("Target page, context or browser has been closed{}", .reason.as_ref().map(|r| format!(": {r}")).unwrap_or_default())]
+  #[error("Target page, context or browser has been closed{}", .reason.as_ref().map_or_default(|r| format!(": {r}")))]
   TargetClosed { reason: Option<String> },
 
   /// Locator resolved to more than one element under strict-mode evaluation.

@@ -624,15 +624,13 @@ impl TestInfo {
         .get(parent)
         .cloned()
     });
-    let stack = location
-      .map(|loc| {
-        vec![ferridriver::trace::StackFrame {
-          file: loc.file.clone(),
-          line: loc.line,
-          column: loc.column,
-        }]
-      })
-      .unwrap_or_default();
+    let stack = location.map_or_default(|loc| {
+      vec![ferridriver::trace::StackFrame {
+        file: loc.file.clone(),
+        line: loc.line,
+        column: loc.column,
+      }]
+    });
     let span = ferridriver::trace::begin_custom_action(
       &composite,
       ferridriver::trace::CustomAction {
@@ -732,7 +730,7 @@ impl TestInfo {
       })
       .collect();
     let mut open = lock(&self.open_steps);
-    let parent_boxed = open.scoped.last().map(|s| s.boxed_stack.clone()).unwrap_or_default();
+    let parent_boxed = open.scoped.last().map_or_default(|s| s.boxed_stack.clone());
     let (location, boxed_stack) = crate::step::resolve_location(&spec.options, &frames, &parent_boxed);
 
     let mut title_path = self.title_path.clone();
@@ -850,7 +848,7 @@ impl TestInfo {
         }
       },
       title_path: self.title_path.clone(),
-      snapshot_suffix: self.snapshot_suffix.try_lock().map(|s| s.clone()).unwrap_or_default(),
+      snapshot_suffix: self.snapshot_suffix.try_lock().map_or_default(|s| s.clone()),
       screenshot_template: expect.to_have_screenshot.path_template.clone(),
       aria_template: expect.to_match_aria_snapshot.path_template.clone(),
       config_template: self.snapshot_path_template.clone(),

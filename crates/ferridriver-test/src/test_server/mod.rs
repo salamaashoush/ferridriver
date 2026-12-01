@@ -65,17 +65,12 @@ impl Request {
   /// A `params` field as a string list (`locations`, `testIds`, …).
   #[must_use]
   pub fn string_list(&self, key: &str) -> Vec<String> {
-    self
-      .params
-      .get(key)
-      .and_then(Value::as_array)
-      .map(|values| {
-        values
-          .iter()
-          .filter_map(|v| v.as_str().map(ToString::to_string))
-          .collect()
-      })
-      .unwrap_or_default()
+    self.params.get(key).and_then(Value::as_array).map_or_default(|values| {
+      values
+        .iter()
+        .filter_map(|v| v.as_str().map(ToString::to_string))
+        .collect()
+    })
   }
 
   /// A `params` field as a string.

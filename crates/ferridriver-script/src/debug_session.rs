@@ -426,11 +426,7 @@ fn session_id_for(test: &str) -> String {
 }
 
 fn print_stop(pending: &PendingAction) {
-  let at = pending
-    .location
-    .as_ref()
-    .map(|l| format!(" at {l}"))
-    .unwrap_or_default();
+  let at = pending.location.as_ref().map_or_default(|l| format!(" at {l}"));
   eprintln!("  stopped before {}{at}", pending.title);
 }
 

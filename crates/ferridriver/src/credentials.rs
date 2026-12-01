@@ -170,13 +170,12 @@ impl CredentialStore {
     let allowed: Vec<&str> = req
       .get("allowCredentials")
       .and_then(serde_json::Value::as_array)
-      .map(|list| {
+      .map_or_default(|list| {
         list
           .iter()
           .filter_map(|d| d.get("id").and_then(serde_json::Value::as_str))
           .collect()
-      })
-      .unwrap_or_default();
+      });
     let mut records = self.records();
     let candidate = if allowed.is_empty() {
       records.iter_mut().find(|r| r.credential.rp_id == rp_id && r.resident)

@@ -276,8 +276,7 @@ mod project_plan_tests {
         .map(|test| {
           let name = std::path::Path::new(&test.id.file)
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|n| n.to_string_lossy().into_owned());
           (test.record.project, name)
         })
         .collect()

@@ -224,10 +224,7 @@ impl Tracing {
 
   async fn context_pages(&self) -> Vec<crate::backend::AnyPage> {
     let state = self.ctx.state().read().await;
-    state
-      .context(self.ctx.name())
-      .map(|c| c.pages.clone())
-      .unwrap_or_default()
+    state.context(self.ctx.name()).map_or_default(|c| c.pages.clone())
   }
 
   /// Playwright: `tracing.startChunk(options?: { name?, title? })`.
@@ -348,10 +345,7 @@ impl Tracing {
     let mut frame_to_page: rustc_hash::FxHashMap<String, String> = rustc_hash::FxHashMap::default();
     {
       let state = self.ctx.state().read().await;
-      let pages = state
-        .context(self.ctx.name())
-        .map(|c| c.pages.clone())
-        .unwrap_or_default();
+      let pages = state.context(self.ctx.name()).map_or_default(|c| c.pages.clone());
       drop(state);
       for page in pages {
         let page_ref = crate::trace::trace_page_id(&page);
@@ -416,10 +410,7 @@ impl Tracing {
   async fn start_screencast_pumps(&self, recorder: &std::sync::Arc<crate::trace::TraceRecorder>) {
     let pages = {
       let state = self.ctx.state().read().await;
-      state
-        .context(self.ctx.name())
-        .map(|c| c.pages.clone())
-        .unwrap_or_default()
+      state.context(self.ctx.name()).map_or_default(|c| c.pages.clone())
     };
     for page in pages {
       crate::trace::spawn_screencast_pump(recorder, &page).await;

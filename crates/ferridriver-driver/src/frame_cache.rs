@@ -134,12 +134,12 @@ impl FrameCache {
     }
     let existing = self.by_id.get(&id);
     let merged_name = if info.name.is_empty() {
-      existing.map(|r| r.info.name.clone()).unwrap_or_default()
+      existing.map_or_default(|r| r.info.name.clone())
     } else {
       info.name.clone()
     };
     let merged_url = if info.url.is_empty() {
-      existing.map(|r| r.info.url.clone()).unwrap_or_default()
+      existing.map_or_default(|r| r.info.url.clone())
     } else {
       info.url.clone()
     };
@@ -189,12 +189,12 @@ impl FrameCache {
     // arrives with an empty one (same reasoning as `attach` — BiDi's
     // navigation events do not carry the iframe's DOM-side name).
     let merged_name = if info.name.is_empty() {
-      existing.map(|r| r.info.name.clone()).unwrap_or_default()
+      existing.map_or_default(|r| r.info.name.clone())
     } else {
       info.name.clone()
     };
     let merged_url = if info.url.is_empty() {
-      existing.map(|r| r.info.url.clone()).unwrap_or_default()
+      existing.map_or_default(|r| r.info.url.clone())
     } else {
       info.url.clone()
     };

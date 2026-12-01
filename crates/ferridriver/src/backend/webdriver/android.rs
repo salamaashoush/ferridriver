@@ -133,13 +133,12 @@ async fn attach(
     .ok_or_else(|| FerriError::protocol("Chrome discovery", "response omitted webSocketDebuggerUrl"))?;
   let socket_headers = headers
     .filter(|_| super::same_origin(endpoint, socket))
-    .map(|headers| {
+    .map_or_default(|headers| {
       headers
         .iter()
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
-    })
-    .unwrap_or_default();
+    });
   let browser = Box::pin(crate::backend::cdp::CdpBrowser::connect_owned_webdriver(
     socket,
     &socket_headers,

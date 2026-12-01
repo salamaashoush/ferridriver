@@ -307,8 +307,7 @@ impl<'js> ArgWalk<'_, 'js> {
       Ok(
         obj
           .get::<_, Option<rquickjs::convert::Coerced<String>>>(key)?
-          .map(|s| s.0)
-          .unwrap_or_default(),
+          .map_or_default(|s| s.0),
       )
     };
     if v.is_error() {
@@ -346,7 +345,7 @@ impl<'js> ArgWalk<'_, 'js> {
     let to_json = || -> rquickjs::Result<String> {
       let method: rquickjs::Function<'js> = obj.get("toJSON")?;
       let json: Option<rquickjs::convert::Coerced<String>> = method.call((rquickjs::function::This(obj.clone()),))?;
-      Ok(json.map(|s| s.0).unwrap_or_default())
+      Ok(json.map_or_default(|s| s.0))
     };
     if is(&self.globals, "Date")? {
       return Ok(Some(SerializedValue::Date(to_json()?)));
@@ -386,8 +385,7 @@ impl<'js> ArgWalk<'_, 'js> {
         let display = v
           .clone()
           .get::<rquickjs::convert::Coerced<String>>()
-          .map(|s| s.0)
-          .unwrap_or_default();
+          .map_or_default(|s| s.0);
         let message = ferridriver::protocol::unexpected_value_error(&self.path, &display).to_string();
         Err(throw_named(self.ctx, "Error", message))
       },

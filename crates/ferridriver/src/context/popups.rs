@@ -196,8 +196,7 @@ impl PageRegistries {
       let guard = self.bindings.read().await;
       guard
         .get(composite)
-        .map(|m| m.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect::<Vec<_>>())
-        .unwrap_or_default()
+        .map_or_default(|m| m.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect::<Vec<_>>())
     };
     for (name, binding) in bindings {
       page
@@ -209,8 +208,7 @@ impl PageRegistries {
       let guard = self.callbacks.read().await;
       guard
         .get(composite)
-        .map(|m| m.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect::<Vec<_>>())
-        .unwrap_or_default()
+        .map_or_default(|m| m.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect::<Vec<_>>())
     };
     for (name, binding) in callbacks {
       page
@@ -242,15 +240,12 @@ impl PageRegistries {
     }
     let scripts: Vec<_> = {
       let guard = self.init_scripts.read().await;
-      guard
-        .get(composite)
-        .map(|entries| {
-          entries
-            .iter()
-            .map(|e| (e.id, e.source.clone(), Arc::clone(&e.installed)))
-            .collect()
-        })
-        .unwrap_or_default()
+      guard.get(composite).map_or_default(|entries| {
+        entries
+          .iter()
+          .map(|e| (e.id, e.source.clone(), Arc::clone(&e.installed)))
+          .collect()
+      })
     };
     for (key, source, installed) in scripts {
       let id = page.inner().add_context_init_script(key, &source).await?;

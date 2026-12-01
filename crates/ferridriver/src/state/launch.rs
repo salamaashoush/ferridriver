@@ -701,8 +701,7 @@ impl LaunchSpec {
     let proxy_flags = eff
       .proxy
       .as_ref()
-      .map(|proxy| proxy.launch_flags(eff.backend_kind))
-      .unwrap_or_default();
+      .map_or_default(|proxy| proxy.launch_flags(eff.backend_kind));
 
     Ok(match eff.backend_kind {
       BackendKind::WebDriver => {

@@ -191,7 +191,7 @@ pub(super) fn infer_interface_definitions(snapshot: &Snapshot) -> Vec<InterfaceD
     if count < least {
       break;
     }
-    let properties = candidates.get(&name).map(|entry| entry.0.clone()).unwrap_or_default();
+    let properties = candidates.get(&name).map_or_default(|entry| entry.0.clone());
     sorted.push(InterfaceDefinition { name, properties });
   }
   sorted

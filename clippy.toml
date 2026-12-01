@@ -3,7 +3,7 @@
 # a lower number here is not a compatibility guarantee — it only hides
 # newer std APIs from clippy (which is what kept the deprecated
 # `AtomicU32::fetch_update` in place after its rename to `try_update`).
-msrv = "1.97.0"
+msrv = "1.98.0"
 cognitive-complexity-threshold = 30
 too-many-lines-threshold = 100
 # 8 rather than 7 because every JS-exposed action method carries a

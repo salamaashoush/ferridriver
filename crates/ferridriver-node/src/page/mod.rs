@@ -452,8 +452,7 @@ impl Page {
     let mask_selectors: Vec<String> = options
       .as_ref()
       .and_then(|o| o.mask.as_ref())
-      .map(|m| m.iter().map(|l| l.selector.clone()).collect())
-      .unwrap_or_default();
+      .map_or_default(|m| m.iter().map(|l| l.selector.clone()).collect());
     let mut opts: ferridriver::options::ScreenshotOptions = options.map_or_else(Default::default, Into::into);
     opts.mask = mask_selectors.into_iter().map(|sel| self.inner.locator(&sel)).collect();
     let bytes = self

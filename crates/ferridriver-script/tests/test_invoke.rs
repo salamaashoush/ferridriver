@@ -934,11 +934,7 @@ test.describe('untouched', () => {
   .await?;
   let suite_of = |title: &str| -> Result<_, String> {
     let t = &h.collected.tests[title_index(&h.collected, title)?];
-    Ok(
-      t.suite
-        .map(|i| h.collected.suites[i].annotations.clone())
-        .unwrap_or_default(),
-    )
+    Ok(t.suite.map_or_default(|i| h.collected.suites[i].annotations.clone()))
   };
   let annotated = suite_of("a")?;
   assert!(

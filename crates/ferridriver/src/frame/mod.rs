@@ -76,7 +76,7 @@ impl Frame {
   pub fn name(&self) -> String {
     self
       .page
-      .with_frame_cache(|c| c.record(&self.id).map(|r| r.info.name.clone()).unwrap_or_default())
+      .with_frame_cache(|c| c.record(&self.id).map_or_default(|r| r.info.name.clone()))
   }
 
   /// Frame URL.
@@ -86,7 +86,7 @@ impl Frame {
   pub fn url(&self) -> String {
     let (url, is_main) = self.page.with_frame_cache(|c| {
       (
-        c.record(&self.id).map(|r| r.info.url.clone()).unwrap_or_default(),
+        c.record(&self.id).map_or_default(|r| r.info.url.clone()),
         c.main_frame_id() == self.id,
       )
     });

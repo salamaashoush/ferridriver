@@ -535,8 +535,7 @@ pub async fn select_options(
     parsed
       .get("selected")
       .and_then(|v| v.as_array())
-      .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-      .unwrap_or_default(),
+      .map_or_default(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect()),
   )
 }
 

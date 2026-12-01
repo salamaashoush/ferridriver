@@ -90,7 +90,7 @@ fn throttling_in_the_use_block_reaches_the_context_options() {
 #[test]
 fn an_unknown_network_preset_fails_the_config_rather_than_running_unthrottled() {
   let parsed: Result<ContextConfig, _> = serde_json::from_value(serde_json::json!({ "networkConditions": "dial-up" }));
-  let message = parsed.err().map(|e| e.to_string()).unwrap_or_default();
+  let message = parsed.err().map_or_default(|e| e.to_string());
   assert!(message.contains("unknown network preset"), "{message}");
 }
 

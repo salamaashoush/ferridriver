@@ -583,8 +583,7 @@ impl AndroidDevice {
     let mut args = options
       .proxy
       .as_ref()
-      .map(|proxy| proxy.launch_flags(crate::backend::BackendKind::CdpWs))
-      .unwrap_or_default();
+      .map_or_default(|proxy| proxy.launch_flags(crate::backend::BackendKind::CdpWs));
     args.extend(options.args);
     // Validates the package before it is spliced into a shell command.
     let line = super::super::command_line(&pkg, &args, &socket, false)?;

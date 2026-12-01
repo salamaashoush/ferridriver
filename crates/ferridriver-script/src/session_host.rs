@@ -208,8 +208,7 @@ impl ScriptHost for SessionScriptHost {
       .config
       .artifacts
       .as_ref()
-      .map(|artifacts| artifacts.written())
-      .unwrap_or_default();
+      .map_or_default(|artifacts| artifacts.written());
 
     // `epoch` stays `None`: a session host owns exactly one browser for its
     // whole life, so the browser-swap rebuild the MCP server needs cannot

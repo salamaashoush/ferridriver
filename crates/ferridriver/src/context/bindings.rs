@@ -42,7 +42,7 @@ impl ContextRef {
     // Apply to every page already open in this context.
     let pages = {
       let state = self.state.read().await;
-      state.context(&self.name).map(|c| c.pages.clone()).unwrap_or_default()
+      state.context(&self.name).map_or_default(|c| c.pages.clone())
     };
     let composite = self.key.to_composite();
     for page in &pages {
@@ -97,7 +97,7 @@ impl ContextRef {
     }
     let pages = {
       let state = self.state.read().await;
-      state.context(&self.name).map(|c| c.pages.clone()).unwrap_or_default()
+      state.context(&self.name).map_or_default(|c| c.pages.clone())
     };
     for page in &pages {
       page.remove_exposed_function(name).await?;

@@ -418,11 +418,9 @@ fn register_attachment(args: &[Value<'_>], is_log: bool) -> rquickjs::Result<()>
     let text = args
       .iter()
       .map(|v| {
-        v.as_string().and_then(|s| s.to_string().ok()).unwrap_or_else(|| {
-          serde_from_js::<serde_json::Value>(&ctx, v.clone())
-            .map(|j| j.to_string())
-            .unwrap_or_default()
-        })
+        v.as_string()
+          .and_then(|s| s.to_string().ok())
+          .unwrap_or_else(|| serde_from_js::<serde_json::Value>(&ctx, v.clone()).map_or_default(|j| j.to_string()))
       })
       .collect::<Vec<_>>()
       .join(" ");
@@ -728,8 +726,7 @@ impl CollectedRegistry {
     self
       .fixture_sets
       .get(fixture_set)
-      .map(Vec::as_slice)
-      .unwrap_or_default()
+      .map_or_default(Vec::as_slice)
       .iter()
       .map(|&i| {
         let f = &self.fixtures[i];

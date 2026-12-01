@@ -668,8 +668,7 @@ mod tests {
       .split("\"--disable-features=")
       .nth(1)
       .and_then(|rest| rest.split('"').next())
-      .map(|features| features.split(',').collect())
-      .unwrap_or_default()
+      .map_or_default(|features| features.split(',').collect())
   }
 
   #[test]

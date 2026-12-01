@@ -1119,7 +1119,7 @@ pub(super) fn shuffle_work(units: &mut [crate::dispatcher::WorkItem], seed: &str
       crate::dispatcher::WorkItem::Single(assignment) => Some(&assignment.test.id),
       crate::dispatcher::WorkItem::Serial(batch) => batch.assignments.first().map(|a| &a.test.id),
     };
-    let key = first.map(crate::model::TestId::execution_key).unwrap_or_default();
+    let key = first.map_or_default(crate::model::TestId::execution_key);
     sha2::Sha256::digest(format!(
       "{seed}\x1e{}\x1e{key}",
       first.map_or("", |id| id.file.as_str())

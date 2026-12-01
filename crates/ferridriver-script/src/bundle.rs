@@ -526,7 +526,7 @@ impl ExtensionSnapshot {
   /// array its consumer deserialises.
   #[must_use]
   pub fn tools_json(&self, host: &str) -> String {
-    let tools = self.hosts.get(host).map(|h| h.tools.as_slice()).unwrap_or_default();
+    let tools = self.hosts.get(host).map_or_default(|h| h.tools.as_slice());
     serde_json::to_string(tools).unwrap_or_else(|_| "[]".to_string())
   }
 
@@ -546,7 +546,7 @@ impl ExtensionSnapshot {
   /// order.
   #[must_use]
   pub fn defaults_for(&self, host: &str) -> &[serde_json::Value] {
-    self.hosts.get(host).map(|h| h.defaults.as_slice()).unwrap_or_default()
+    self.hosts.get(host).map_or_default(|h| h.defaults.as_slice())
   }
 
   /// Whether the file registered anything at all, under any host.

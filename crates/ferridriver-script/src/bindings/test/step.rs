@@ -620,8 +620,7 @@ pub(crate) fn fixture_slots(reg: &TestRegistry, fixture_set: usize) -> Vec<Fixtu
   reg
     .fixture_sets
     .get(fixture_set)
-    .map(Vec::as_slice)
-    .unwrap_or_default()
+    .map_or_default(Vec::as_slice)
     .iter()
     .map(|&i| {
       let f = &reg.fixtures[i];

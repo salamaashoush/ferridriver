@@ -239,8 +239,7 @@ impl SidecarJs {
               r.by_handle
                 .get(&handle_id)
                 .and_then(|m| m.get(&method))
-                .map(|v| v.iter().map(|(_, f)| f.clone()).collect())
-                .unwrap_or_default()
+                .map_or_default(|v| v.iter().map(|(_, f)| f.clone()).collect())
             });
             if targets.is_empty() {
               continue;

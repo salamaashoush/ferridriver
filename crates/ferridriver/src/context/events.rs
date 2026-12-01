@@ -160,7 +160,7 @@ impl ContextRef {
     }
     let pages = {
       let state = self.state.read().await;
-      state.context(&self.name).map(|c| c.pages.clone()).unwrap_or_default()
+      state.context(&self.name).map_or_default(|c| c.pages.clone())
     };
     for page in &pages {
       for function in &arg.functions {
@@ -193,7 +193,7 @@ impl ContextRef {
       }
       let pages = {
         let state = this.state.read().await;
-        state.context(&this.name).map(|c| c.pages.clone()).unwrap_or_default()
+        state.context(&this.name).map_or_default(|c| c.pages.clone())
       };
       for page in &pages {
         for name in &names {
@@ -231,7 +231,7 @@ impl ContextRef {
 
     let inner_pages = {
       let state = self.state.read().await;
-      state.context(&self.name).map(|c| c.pages.clone()).unwrap_or_default()
+      state.context(&self.name).map_or_default(|c| c.pages.clone())
     };
     for page in inner_pages {
       let id = page.add_context_init_script(registry_id, &source).await?;
@@ -286,8 +286,7 @@ impl ContextRef {
       let guard = registry.read().await;
       guard
         .get(&composite)
-        .map(|names| names.keys().cloned().collect())
-        .unwrap_or_default()
+        .map_or_default(|names| names.keys().cloned().collect())
     };
     for name in bindings {
       self.remove_exposed_binding(&name).await?;
@@ -341,15 +340,12 @@ impl ContextRef {
     let scripts: Vec<_> = {
       let registry = Arc::clone(&self.state.read().await.context_init_scripts);
       let guard = registry.read().await;
-      guard
-        .get(&self.key.to_composite())
-        .map(|entries| {
-          entries
-            .iter()
-            .map(|e| (e.id, e.source.clone(), Arc::clone(&e.installed)))
-            .collect()
-        })
-        .unwrap_or_default()
+      guard.get(&self.key.to_composite()).map_or_default(|entries| {
+        entries
+          .iter()
+          .map(|e| (e.id, e.source.clone(), Arc::clone(&e.installed)))
+          .collect()
+      })
     };
     for (key, source, installed) in scripts {
       let id = page.inner().add_context_init_script(key, &source).await?;
@@ -569,7 +565,7 @@ impl ContextRef {
     // `expose_binding` / `route_web_socket`.
     let inner_pages = {
       let state = self.state.read().await;
-      state.context(&self.name).map(|c| c.pages.clone()).unwrap_or_default()
+      state.context(&self.name).map_or_default(|c| c.pages.clone())
     };
     for page in inner_pages {
       page.route(registration.clone()).await?;
@@ -629,7 +625,7 @@ impl ContextRef {
     // `expose_binding`.
     let inner_pages = {
       let state = self.state.read().await;
-      state.context(&self.name).map(|c| c.pages.clone()).unwrap_or_default()
+      state.context(&self.name).map_or_default(|c| c.pages.clone())
     };
     for inner in inner_pages {
       let page = Page::with_context(inner, self.clone());
@@ -742,7 +738,7 @@ impl ContextRef {
     }
     let inner_pages = {
       let state = self.state.read().await;
-      state.context(&self.name).map(|c| c.pages.clone()).unwrap_or_default()
+      state.context(&self.name).map_or_default(|c| c.pages.clone())
     };
     for page in inner_pages {
       page
@@ -771,7 +767,7 @@ impl ContextRef {
     }
     let inner_pages = {
       let state = self.state.read().await;
-      state.context(&self.name).map(|c| c.pages.clone()).unwrap_or_default()
+      state.context(&self.name).map_or_default(|c| c.pages.clone())
     };
     for page in inner_pages {
       page

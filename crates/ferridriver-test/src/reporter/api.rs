@@ -526,7 +526,7 @@ pub fn case(root: &Path, project_name: &str, test: &crate::model::TestCase) -> C
       column: test.id.column.unwrap_or(0),
     },
     expected_status: base::expected_status_str(test.expected_status).to_string(),
-    timeout: test.timeout.map(ms).unwrap_or_default(),
+    timeout: test.timeout.map_or_default(ms),
     retries: test.retries.unwrap_or_default(),
     repeat_each_index: test.id.repeat_each_index,
     tags: tags(&test.annotations),

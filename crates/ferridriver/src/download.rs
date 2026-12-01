@@ -213,12 +213,7 @@ impl Download {
   /// `download.suggestedFilename(): string`.
   #[must_use]
   pub fn suggested_filename(&self) -> String {
-    self
-      .inner
-      .suggested_filename
-      .lock()
-      .map(|g| g.clone())
-      .unwrap_or_default()
+    self.inner.suggested_filename.lock().map_or_default(|g| g.clone())
   }
 
   /// Owning page (weak). Returns `None` if the page has been dropped.

@@ -88,25 +88,13 @@ impl Route {
   /// The URL of the intercepted request.
   #[napi(getter)]
   pub fn url(&self) -> Result<String> {
-    Ok(
-      self
-        .lock()?
-        .as_ref()
-        .map(|r| r.request().url.clone())
-        .unwrap_or_default(),
-    )
+    Ok(self.lock()?.as_ref().map_or_default(|r| r.request().url.clone()))
   }
 
   /// The HTTP method of the intercepted request.
   #[napi(getter)]
   pub fn method(&self) -> Result<String> {
-    Ok(
-      self
-        .lock()?
-        .as_ref()
-        .map(|r| r.request().method.clone())
-        .unwrap_or_default(),
-    )
+    Ok(self.lock()?.as_ref().map_or_default(|r| r.request().method.clone()))
   }
 
   /// The resource type (Document, Script, Stylesheet, Image, etc.).
@@ -116,8 +104,7 @@ impl Route {
       self
         .lock()?
         .as_ref()
-        .map(|r| r.request().resource_type.clone())
-        .unwrap_or_default(),
+        .map_or_default(|r| r.request().resource_type.clone()),
     )
   }
 
@@ -229,7 +216,7 @@ impl Route {
       .take()
       .ok_or_else(|| napi::Error::from_reason("Route already handled"))?;
 
-    inner.continue_route(options.map(ContinueOptions::into_core).unwrap_or_default());
+    inner.continue_route(options.map_or_default(ContinueOptions::into_core));
     Ok(())
   }
 
@@ -247,7 +234,7 @@ impl Route {
       .take()
       .ok_or_else(|| napi::Error::from_reason("Route already handled"))?;
 
-    inner.fallback(options.map(ContinueOptions::into_core).unwrap_or_default());
+    inner.fallback(options.map_or_default(ContinueOptions::into_core));
     Ok(())
   }
 

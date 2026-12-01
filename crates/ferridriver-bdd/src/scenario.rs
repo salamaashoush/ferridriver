@@ -278,8 +278,7 @@ pub fn expand_feature_with(parsed: &ParsedFeature, options: &ExpandOptions) -> V
   let background_steps: Vec<ScenarioStep> = feature
     .background
     .as_ref()
-    .map(|bg| bg.steps.iter().map(gherkin_step_to_scenario_step).collect())
-    .unwrap_or_default();
+    .map_or_default(|bg| bg.steps.iter().map(gherkin_step_to_scenario_step).collect());
 
   let mut scenarios = Vec::new();
   let context = ExpandContext {
@@ -295,8 +294,7 @@ pub fn expand_feature_with(parsed: &ParsedFeature, options: &ExpandOptions) -> V
     let rule_background: Vec<ScenarioStep> = rule
       .background
       .as_ref()
-      .map(|bg| bg.steps.iter().map(gherkin_step_to_scenario_step).collect())
-      .unwrap_or_default();
+      .map_or_default(|bg| bg.steps.iter().map(gherkin_step_to_scenario_step).collect());
     let rule_tags = extract_tags(&rule.tags);
     let rule_tag_refs = parsed.tag_lines(rule.position.line, &rule.tags);
     context.expand_scenarios(
@@ -358,7 +356,7 @@ impl ExpandContext<'_> {
     let parsed = self.parsed;
     let feature = &parsed.feature;
     let rule_background = rule.map_or(&[][..], |r| r.background);
-    let describe_prefix: Vec<String> = rule.map(|r| vec![r.name.to_string()]).unwrap_or_default();
+    let describe_prefix: Vec<String> = rule.map_or_default(|r| vec![r.name.to_string()]);
 
     for scenario in scenarios {
       let scenario_tag_refs = parsed.tag_lines(scenario.position.line, &scenario.tags);
@@ -467,7 +465,7 @@ impl ExpandContext<'_> {
 }
 
 fn description(text: Option<&str>) -> String {
-  text.map(|d| d.trim_end().to_string()).unwrap_or_default()
+  text.map_or_default(|d| d.trim_end().to_string())
 }
 
 fn gherkin_step_to_scenario_step(step: &gherkin::Step) -> ScenarioStep {

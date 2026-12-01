@@ -61,7 +61,6 @@ impl VarsStore for InMemoryVars {
     self
       .inner
       .read()
-      .map(|guard| guard.keys().cloned().collect())
-      .unwrap_or_default()
+      .map_or_default(|guard| guard.keys().cloned().collect())
   }
 }

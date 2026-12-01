@@ -176,8 +176,7 @@ fn find_forced_reflows(events: &[TraceEvent<'_>]) -> Vec<ForcedReflow> {
           .iter()
           .rev()
           .find(|(_, name)| !name.is_empty())
-          .map(|(_, name)| name.clone())
-          .unwrap_or_default(),
+          .map_or_default(|(_, name)| name.clone()),
       });
       continue;
     }

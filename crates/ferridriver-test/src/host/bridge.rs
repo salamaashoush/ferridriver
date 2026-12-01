@@ -437,21 +437,17 @@ fn screenshot_options_from_json(
     // Playwright takes `Array<Locator>`; a Locator lowers to its
     // selector on the way through, and a bare selector string is
     // accepted too because that is what a TOML/JSON caller can write.
-    mask: v
-      .get("mask")
-      .and_then(serde_json::Value::as_array)
-      .map(|a| {
-        a.iter()
-          .filter_map(|m| match m {
-            serde_json::Value::String(sel) => Some(sel.clone()),
-            other => other
-              .get("selector")
-              .and_then(serde_json::Value::as_str)
-              .map(str::to_string),
-          })
-          .collect()
-      })
-      .unwrap_or_default(),
+    mask: v.get("mask").and_then(serde_json::Value::as_array).map_or_default(|a| {
+      a.iter()
+        .filter_map(|m| match m {
+          serde_json::Value::String(sel) => Some(sel.clone()),
+          other => other
+            .get("selector")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        })
+        .collect()
+    }),
     full_page: v.get("fullPage").and_then(serde_json::Value::as_bool),
     omit_background: v.get("omitBackground").and_then(serde_json::Value::as_bool),
     ignore: ignore_snapshots,

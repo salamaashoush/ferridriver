@@ -122,8 +122,7 @@ impl ContextScopes {
       .lock()
       .contexts
       .get(user_context)
-      .map(|scope| scope.routes.clone())
-      .unwrap_or_default()
+      .map_or_default(|scope| scope.routes.clone())
   }
 
   /// Whether the session intercept alone blocked a request, so that no

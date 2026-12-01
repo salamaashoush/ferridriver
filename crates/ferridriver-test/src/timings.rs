@@ -40,8 +40,7 @@ impl Timings {
       .ok()
       .and_then(|bytes| serde_json::from_slice::<Stored>(&bytes).ok())
       .filter(|stored| stored.version == VERSION)
-      .map(|stored| stored.tests)
-      .unwrap_or_default();
+      .map_or_default(|stored| stored.tests);
     Self {
       path,
       tests: Mutex::new(tests),

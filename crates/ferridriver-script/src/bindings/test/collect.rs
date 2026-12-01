@@ -131,8 +131,7 @@ impl CollectedTests {
     self
       .fixture_sets
       .get(fixture_set)
-      .map(Vec::as_slice)
-      .unwrap_or_default()
+      .map_or_default(Vec::as_slice)
       .iter()
       .map(|&i| {
         let f = &self.fixtures[i];
