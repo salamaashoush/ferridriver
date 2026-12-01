@@ -495,6 +495,19 @@ pub(crate) fn ensure_event_pump(ctx: &rquickjs::Ctx<'_>) -> tokio::sync::mpsc::S
   tx
 }
 
+/// Wait until every event already queued on this context's page-event pump has
+/// been dispatched to its JS listeners. No-op when no page listener has been
+/// registered yet.
+pub(crate) async fn drain_event_pump(ctx: &rquickjs::Ctx<'_>) {
+  let tx = ctx.userdata::<PageEventPumpUd>().map(|ud| ud.0.clone());
+  if let Some(tx) = tx {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    if tx.send(PageEventMsg::Drain(done_tx)).await.is_ok() {
+      let _ = done_rx.await;
+    }
+  }
+}
+
 /// Ensure the page-callbacks userdata exists on this context.
 /// Idempotent; called at `Session::create` and defensively from the
 /// `page.route` / `exposeFunction` / `startScreencast` bindings.

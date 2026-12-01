@@ -693,6 +693,7 @@ impl Page {
     self.inner.close_page(opts).await?;
     // Playwright emits 'close' on the page once it is closed.
     self.inner.events().emit(PageEvent::Close);
+    self.inner.events().flush().await;
 
     // Remove closed page from context's page list so context.pages() stays accurate.
     if let Some(ctx) = &self.context_ref {

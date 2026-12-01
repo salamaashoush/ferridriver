@@ -1124,13 +1124,12 @@ crate::bindings::macros::qjs_impl! {
       .scope(async move {
         let opts = parse_page_close_options(&ctx, options)?;
         self.inner.close().maybe_options(opts).await.into_js_with(&ctx)?;
-        // Let the event pump (same executor) drain the 'close' emission so
-        // close-listeners still find their callbacks in the registry, then
-        // release this page's persisted `page.on` callbacks — the session
-        // VM (and its userdata registry) outlives the page, so without
-        // this the `Persistent`s would sit in the registry for the VM's
-        // remaining life.
-        tokio::task::yield_now().await;
+        // Drain the page and context event pumps (FIFO barrier) so `'close'`
+        // listeners — including `context.on('close')` for a `browser.newPage()`
+        // owned context — have already run before `page.close()` resolves and
+        // before we release this page's persisted callbacks from the registry.
+        drain_event_pump(&ctx).await;
+        crate::bindings::context::drain_context_event_pump(&ctx).await;
         let page_key = self.inner.backend_page_id();
         let ids = with_page_callbacks(&ctx, |r| {
           r.remove_routes_for_owner(&RouteOwner::Page(page_key));

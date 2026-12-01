@@ -1155,6 +1155,7 @@ impl ContextRef {
     }
     if first_close {
       self.events.emit(crate::events::ContextEvent::Close(self.clone()));
+      self.events.flush().await;
     }
     Ok(())
   }

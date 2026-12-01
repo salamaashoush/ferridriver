@@ -116,11 +116,16 @@ struct StampedEvent<E> {
 
 static EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
+enum DispatchMsg<E> {
+  Event(StampedEvent<E>),
+  Flush(tokio::sync::oneshot::Sender<()>),
+}
+
 struct EmitterInner<E> {
-  queue_tx: mpsc::UnboundedSender<StampedEvent<E>>,
+  queue_tx: mpsc::UnboundedSender<DispatchMsg<E>>,
   shared: Arc<EmitterShared<E>>,
   /// `Some(rx)` until the dispatcher task is spawned; taken exactly once.
-  pending_rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<StampedEvent<E>>>>,
+  pending_rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<DispatchMsg<E>>>>,
   dispatcher_running: AtomicBool,
   /// Runtime handle captured at construction so listener registration
   /// works from non-async contexts (NAPI).
@@ -145,15 +150,20 @@ fn lock_or_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 async fn dispatch_loop<E: EmitterEvent>(
   shared: Arc<EmitterShared<E>>,
-  mut rx: mpsc::UnboundedReceiver<StampedEvent<E>>,
+  mut rx: mpsc::UnboundedReceiver<DispatchMsg<E>>,
 ) {
   let mut fired: Vec<Arc<dyn Fn(E) + Send + Sync>> = Vec::new();
-  let mut batch: Vec<StampedEvent<E>> = Vec::new();
+  let mut batch: Vec<DispatchMsg<E>> = Vec::new();
   // Batch drain: one task wakeup services everything queued, instead of
   // one wakeup per event — the dominant dispatcher cost under storm.
   while rx.recv_many(&mut batch, 128).await > 0 {
-    for event in batch.drain(..) {
-      dispatch_event(&shared, event, &mut fired);
+    for msg in batch.drain(..) {
+      match msg {
+        DispatchMsg::Event(event) => dispatch_event(&shared, event, &mut fired),
+        DispatchMsg::Flush(done) => {
+          let _ = done.send(());
+        },
+      }
     }
   }
 }
@@ -360,7 +370,24 @@ impl<E: EmitterEvent> Emitter<E> {
       return;
     }
     self.ensure_dispatcher();
-    let _ = self.inner.queue_tx.send(StampedEvent { event, sequence });
+    let _ = self
+      .inner
+      .queue_tx
+      .send(DispatchMsg::Event(StampedEvent { event, sequence }));
+  }
+
+  /// Wait until every event emitted before this call has been dispatched
+  /// to all listeners, observers, bridges, and subscribers.
+  ///
+  /// No-op when no dispatcher has ever been started (no consumers attached).
+  pub async fn flush(&self) {
+    if !self.inner.dispatcher_running.load(Ordering::Acquire) {
+      return;
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if self.inner.queue_tx.send(DispatchMsg::Flush(tx)).is_ok() {
+      let _ = rx.await;
+    }
   }
 
   /// Whether at least one consumer (state observer, bridge, listener, or

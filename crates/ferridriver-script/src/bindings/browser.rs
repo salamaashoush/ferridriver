@@ -106,6 +106,9 @@ crate::bindings::macros::qjs_impl! {
       .close()
       .await
       .map_err(|e| crate::bindings::convert::ferri_throw(&ctx, &e))?;
+    crate::bindings::page::drain_event_pump(&ctx).await;
+    crate::bindings::context::drain_context_event_pump(&ctx).await;
+    drain_browser_event_pump(&ctx).await;
     Ok(())
   }
 
@@ -649,6 +652,7 @@ enum BrowserEventMsg {
     remove_after: bool,
     event: ferridriver::events::BrowserEvent,
   },
+  Drain(tokio::sync::oneshot::Sender<()>),
 }
 
 #[derive(JsLifetime)]
@@ -665,12 +669,18 @@ fn ensure_browser_event_pump(ctx: &Ctx<'_>) -> tokio::sync::mpsc::Sender<Browser
   let (tx, mut rx) = tokio::sync::mpsc::channel::<BrowserEventMsg>(BROWSER_EVENT_PUMP_CAPACITY);
   let pump_ctx = ctx.clone();
   ctx.spawn(async move {
-    while let Some(BrowserEventMsg::Event {
-      id,
-      remove_after,
-      event,
-    }) = rx.recv().await
-    {
+    while let Some(msg) = rx.recv().await {
+      let BrowserEventMsg::Event {
+        id,
+        remove_after,
+        event,
+      } = msg
+      else {
+        if let BrowserEventMsg::Drain(done) = msg {
+          let _ = done.send(());
+        }
+        continue;
+      };
       let Ok(Some(f)) = with_browser_callbacks(&pump_ctx, |r| {
         let entry = r.listeners.get(&id).map(|e| e.listener.clone());
         if remove_after {
@@ -688,6 +698,16 @@ fn ensure_browser_event_pump(ctx: &Ctx<'_>) -> tokio::sync::mpsc::Sender<Browser
   });
   let _ = ctx.store_userdata(BrowserEventPumpUd(tx.clone()));
   tx
+}
+
+async fn drain_browser_event_pump(ctx: &Ctx<'_>) {
+  let tx = ctx.userdata::<BrowserEventPumpUd>().map(|ud| ud.0.clone());
+  if let Some(tx) = tx {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    if tx.send(BrowserEventMsg::Drain(done_tx)).await.is_ok() {
+      let _ = done_rx.await;
+    }
+  }
 }
 
 /// The class instance a browser event hands its listener.

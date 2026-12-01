@@ -365,6 +365,19 @@ impl Browser {
       .emit(crate::events::BrowserEvent::Disconnected(self.clone()));
   }
 
+  async fn announce_disconnect_and_flush(&self, contexts: Vec<ContextRef>) {
+    for context in &contexts {
+      context.did_close();
+    }
+    self
+      .events
+      .emit(crate::events::BrowserEvent::Disconnected(self.clone()));
+    for context in &contexts {
+      context.events().flush().await;
+    }
+    self.events.flush().await;
+  }
+
   /// Wrap an existing shared state as a Browser handle.
   /// Used by MCP server and other contexts that already manage browser state.
   ///
@@ -987,7 +1000,7 @@ impl Browser {
       }
       let first_close = !self.disconnected.swap(true, std::sync::atomic::Ordering::SeqCst);
       if first_close {
-        self.announce_disconnect(owned);
+        self.announce_disconnect_and_flush(owned).await;
       }
       return Ok(());
     }
@@ -1000,7 +1013,7 @@ impl Browser {
     let result = state.shutdown().await;
     drop(state);
     if first_close {
-      self.announce_disconnect(contexts);
+      self.announce_disconnect_and_flush(contexts).await;
     }
     result
   }
