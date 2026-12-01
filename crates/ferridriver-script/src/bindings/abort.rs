@@ -16,6 +16,8 @@ use rquickjs::function::Func;
 use rquickjs::{Ctx, Function, JsLifetime, Object, Value};
 
 const WRAP_METHODS: &str = r"(proto, arm, disarm) => {
+  if (Object.prototype.hasOwnProperty.call(proto, '_abortWrapped')) return;
+  Object.defineProperty(proto, '_abortWrapped', { value: true });
   for (const key of Object.getOwnPropertyNames(proto)) {
     if (key === 'constructor') continue;
     const desc = Object.getOwnPropertyDescriptor(proto, key);
@@ -116,6 +118,20 @@ fn wrap<'js, C: JsClass<'js>>(ctx: &Ctx<'js>, patch: &Function<'js>) -> rquickjs
   patch.call::<_, ()>((proto, arm, disarm))
 }
 
+/// Wrap all methods on `C`'s prototype to intercept `{ signal }` option bags.
+///
+/// Called by [`install`] for classes defined up front, and by late-installed
+/// surfaces (such as [`crate::bindings::expect::install_expect`]) whose
+/// prototype methods are attached after `define_classes`.
+///
+/// # Errors
+///
+/// When evaluating the wrapper helper or patching the prototype fails.
+pub(crate) fn wrap_class<'js, C: JsClass<'js>>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
+  let patch: Function<'js> = ctx.eval(WRAP_METHODS)?;
+  wrap::<C>(ctx, &patch)
+}
+
 /// Wrap the methods of every class whose calls take an option bag.
 ///
 /// # Errors
@@ -138,6 +154,5 @@ pub fn install(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   wrap::<crate::bindings::RouteJs>(ctx, &patch)?;
   wrap::<crate::bindings::WebSocketJs>(ctx, &patch)?;
   wrap::<crate::bindings::DownloadJs>(ctx, &patch)?;
-  wrap::<crate::bindings::expect::ExpectJs>(ctx, &patch)?;
   Ok(())
 }
