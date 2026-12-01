@@ -32,9 +32,11 @@ pub struct LoadedExtension {
   /// One manifest per tool declared in the file. May be empty: an entry
   /// can contribute only BDD steps or script-host globals.
   pub tools: Vec<ToolManifest>,
-  /// Precompiled `QuickJS` bytecode of the rolldown-bundled module,
+  /// Precompiled `QuickJS` bytecode of the compiled module,
   /// shared (`Arc`) so handing it to a session VM is a refcount bump.
   pub bytecode: Arc<[u8]>,
+  /// Optional staged multi-file dependency graph (rolldown-free `oxc` mode).
+  pub graph: Option<Arc<ferridriver_script::ModuleGraph>>,
   pub path: PathBuf,
   /// Maps this file's bundled frames back to the author's source, keyed
   /// by the module name its bytecode carries.
@@ -129,6 +131,7 @@ pub async fn load_all(
     loaded.push(LoadedExtension {
       tools,
       bytecode: cp.bytecode,
+      graph: cp.graph,
       path: cp.path,
       source_map,
     });

@@ -258,8 +258,7 @@ impl McpServer {
     let options = RunOptions {
       timeout: p.timeout_ms.map(Duration::from_millis),
       memory: p.memory_limit_mb.and_then(|mb| usize::try_from(mb * 1024 * 1024).ok()),
-      stack: None,
-      gc_threshold: None,
+      ..RunOptions::default()
     };
 
     let args = p.args.unwrap_or_default();

@@ -439,6 +439,7 @@ impl McpServer {
       .iter()
       .map(|f| ferridriver_script::ExtensionBinding {
         bytecode: Arc::clone(&f.bytecode),
+        graph: f.graph.clone(),
         name: f.path.display().to_string(),
         source_map: f.source_map.clone(),
         provides: ferridriver_script::provided_modules::provider_module_name(&f.path),

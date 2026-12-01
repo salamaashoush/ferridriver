@@ -1203,7 +1203,7 @@ async fn worker_session(
   cell
     .get_or_try_init(|| async move {
       let session = Arc::new(
-        JsBddSession::load(bundle, &cwd, &setup)
+        Box::pin(JsBddSession::load(bundle, &cwd, &setup))
           .await
           .map_err(|e| e.to_string())?,
       );

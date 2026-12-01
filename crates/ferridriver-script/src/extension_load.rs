@@ -315,6 +315,7 @@ pub async fn load_bindings(
       source_map: Some(cp.mapper()),
       provides: crate::provided_modules::provider_module_name(&cp.path),
       bytecode: cp.bytecode,
+      graph: cp.graph,
       name: cp.path.display().to_string(),
     })
     .collect()

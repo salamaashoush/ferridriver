@@ -65,6 +65,7 @@ pub(crate) async fn compile(root: &Path, context: &mut RunContext, request: Comp
         name: compiled.path.display().to_string(),
         source_map: None,
         provides: None,
+        graph: compiled.graph,
       }),
   );
   Ok(result)
