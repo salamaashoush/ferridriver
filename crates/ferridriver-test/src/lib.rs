@@ -68,31 +68,15 @@ pub mod tui_reporter;
 pub mod ui_server;
 #[cfg(not(feature = "ui-server"))]
 pub(crate) mod ui_server {
-  pub(crate) fn register_live_trace(_test_full_name: &str, _composite: &str) {}
-  pub(crate) fn unregister_live_trace(_test_full_name: &str) {}
-}
-#[cfg(feature = "ui-server")]
-pub mod ui_wire;
-#[cfg(not(feature = "ui-server"))]
-pub(crate) mod ui_wire {
-  pub(crate) const UI_SOCK_ENV: &str = "FERRITEST_UI_SOCK";
+  pub(crate) fn register_live_trace(test_full_name: &str, composite: &str) {
+    crate::ui_wire::register_live_trace(test_full_name, composite);
+  }
 
-  #[expect(
-    clippy::unused_async,
-    reason = "matches the async signature of `ui_wire::run_harness_ui` when `ui-server` is enabled"
-  )]
-  pub(crate) async fn run_harness_ui(
-    _sock_path: std::path::PathBuf,
-    _config: crate::config::TestConfig,
-    _overrides: crate::config::CliOverrides,
-  ) -> i32 {
-    eprintln!(
-      "Error: UI mode requires the `ui-server` feature on `ferridriver-test` \
-       (enable `features = [\"ui-server\"]` or `features = [\"full\"]`)."
-    );
-    crate::exit::USAGE
+  pub(crate) fn unregister_live_trace(test_full_name: &str) {
+    crate::ui_wire::unregister_live_trace(test_full_name);
   }
 }
+pub mod ui_wire;
 #[cfg(any(feature = "watch-ui", feature = "ui-server"))]
 pub mod watch;
 pub mod worker;

@@ -332,10 +332,6 @@ impl<'a> WebAssert<'a> {
     if let Some(locator) = self.receiver.description() {
       lines.push(format!("Locator: {pad}{locator}"));
     }
-    let page_url = self.receiver.page().url();
-    if !page_url.is_empty() && !matches!(self.method, "toHaveURL" | "toContainURL") {
-      lines.push(format!("Page URL: {page_url}"));
-    }
     lines.extend([expected, received].into_iter().flatten().filter(|l| !l.is_empty()));
     if verdict.timed_out && !self.timeout.is_zero() {
       lines.push(format!("Timeout: {pad}{}ms", self.timeout.as_millis()));
@@ -349,6 +345,10 @@ impl<'a> WebAssert<'a> {
     );
     lines.push(String::new());
     lines.extend(log.render());
+    let page_url = self.receiver.page().url();
+    if !page_url.is_empty() && !matches!(self.method, "toHaveURL" | "toContainURL") {
+      lines.push(format!("Page URL: {page_url}"));
+    }
     let mut failure = AssertionFailure::new(header, Some(lines.join("\n"))).with_location(self.location);
     failure.error_context.clone_from(&verdict.aria_snapshot);
     failure

@@ -512,9 +512,11 @@ mod tests {
 
   #[test]
   fn harness_and_config_flags_export_expected_env_vars() {
+    let config_path = std::env::temp_dir().join("custom-ferridriver.toml");
+    let config_path_str = config_path.to_string_lossy().into_owned();
     let args = parse_rust_test(&[
       "-c",
-      "/tmp/custom-ferridriver.toml",
+      &config_path_str,
       "--no-inherit",
       "--headed",
       "--browser",
@@ -554,7 +556,7 @@ mod tests {
     let envs = cmd_envs(&cmd);
     assert_eq!(
       envs.get("FERRIDRIVER_CONFIG").and_then(Option::as_deref),
-      Some("/tmp/custom-ferridriver.toml")
+      Some(config_path_str.as_str())
     );
     assert_eq!(envs.get("FERRIDRIVER_NO_INHERIT").and_then(Option::as_deref), Some("1"));
     assert_eq!(envs.get("FERRITEST_HEADLESS").and_then(Option::as_deref), Some("0"));
