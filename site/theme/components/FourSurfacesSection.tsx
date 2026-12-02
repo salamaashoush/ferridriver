@@ -5,8 +5,20 @@ import { CodeView } from './CodeView';
 
 export function FourSurfacesSection() {
   const [activeId, setActiveId] = useState(SURFACE_ITEMS[0].id);
+  const [activeCodeTabId, setActiveCodeTabId] = useState<string | null>(null);
+
   const activeSurface =
     SURFACE_ITEMS.find((item) => item.id === activeId) ?? SURFACE_ITEMS[0];
+
+  const codeTabs = activeSurface.codeTabs;
+  const activeCodeTab = codeTabs
+    ? (codeTabs.find((tab) => tab.id === activeCodeTabId) ?? codeTabs[0])
+    : null;
+
+  const displayedFilename = activeCodeTab?.filename ?? activeSurface.filename;
+  const displayedLanguage = activeCodeTab?.language ?? activeSurface.language;
+  const displayedCode = activeCodeTab?.code ?? activeSurface.code;
+  const displayedCli = activeCodeTab?.cliCommand ?? activeSurface.cliCommand;
 
   return (
     <section className="fd-section" id="surfaces">
@@ -37,7 +49,10 @@ export function FourSurfacesSection() {
                 role="tab"
                 aria-selected={isActive}
                 className={`fd-surface-card${isActive ? ' is-active' : ''}`}
-                onClick={() => setActiveId(item.id)}
+                onClick={() => {
+                  setActiveId(item.id);
+                  setActiveCodeTabId(item.codeTabs?.[0]?.id ?? null);
+                }}
               >
                 <span className="fd-surface-eyebrow">{item.eyebrow}</span>
                 <span className="fd-surface-title">{item.title}</span>
@@ -70,7 +85,7 @@ export function FourSurfacesSection() {
 
             <div className="fd-surface-cli">
               <span className="fd-terminal-prompt">$</span>
-              <code>{activeSurface.cliCommand}</code>
+              <code>{displayedCli}</code>
             </div>
 
             <div className="fd-surface-links">
@@ -88,15 +103,44 @@ export function FourSurfacesSection() {
           </div>
 
           <div className="fd-surface-code">
-            <div className="fd-code-chrome">
-              <span className="fd-terminal-file">{activeSurface.filename}</span>
-              <span className="fd-terminal-lang">{activeSurface.language}</span>
-            </div>
+            {codeTabs && activeCodeTab ? (
+              <>
+                <div className="fd-code-chrome fd-code-chrome-tabs">
+                  <div
+                    className="fd-code-tabs"
+                    role="tablist"
+                    aria-label={`${activeSurface.title} workflows`}
+                  >
+                    {codeTabs.map((tab) => {
+                      const isTabActive = tab.id === activeCodeTab.id;
+                      return (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={isTabActive}
+                          className={`fd-code-tab${isTabActive ? ' is-active' : ''}`}
+                          onClick={() => setActiveCodeTabId(tab.id)}
+                        >
+                          {tab.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className="fd-terminal-subbar">
+                  <span className="fd-terminal-file">{displayedFilename}</span>
+                  <span className="fd-terminal-lang">{displayedLanguage}</span>
+                </div>
+              </>
+            ) : (
+              <div className="fd-code-chrome">
+                <span className="fd-terminal-file">{displayedFilename}</span>
+                <span className="fd-terminal-lang">{displayedLanguage}</span>
+              </div>
+            )}
             <div className="fd-code-scroll">
-              <CodeView
-                code={activeSurface.code}
-                language={activeSurface.language}
-              />
+              <CodeView code={displayedCode} language={displayedLanguage} />
             </div>
           </div>
         </div>

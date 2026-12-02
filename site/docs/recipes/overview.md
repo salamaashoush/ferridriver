@@ -1,6 +1,6 @@
 ---
 title: Recipes
-description: Copy-paste browser automation patterns for auth state, network mocking, file uploads and downloads, cookies, multi-tab flows, mobile emulation, traces, and GitHub Actions CI.
+description: Copy-paste browser automation patterns for auth state, network mocking, file uploads and downloads, cookies, multi-tab flows, mobile emulation, traces, audits and performance, clock/TOTP/WebAuthn, and GitHub Actions CI.
 ---
 
 # Recipes
@@ -16,6 +16,8 @@ Practical, copy-paste patterns lifted from real Ferridriver suites. Every patter
 | [Multiple tabs and windows](/recipes/multiple-tabs) | Opening tabs, handling popups with `expect_popup` / `waitForEvent('popup')`, OAuth flows |
 | [Mobile emulation](/recipes/mobile-emulation) | Device descriptors, touch, geolocation, timezone, locale, dark mode, real Android/iOS pointers |
 | [Screenshots and traces](/recipes/screenshots-and-traces) | Page and element captures, masking, visual & ARIA snapshots, traces, video |
+| [Audits, performance, accessibility, and heap diffing](/recipes/audits-and-performance) | Lighthouse page quality audits, 19 DevTools performance insights + Lantern, axe-core 4.12.1, V8 heap leak diffing, throttling, 3P dev tools, Markdown/AI snapshots |
+| [Clock mocking, TOTP 2FA, and virtual WebAuthn passkeys](/recipes/clock-totp-webauthn) | Deterministic `page.clock`, built-in RFC 6238 `totp()` / `Totp`, virtual P-256 passkeys via `context.credentials` and `storageState` |
 | [CI on GitHub Actions](/recipes/ci-github-actions) | Prebuilt binary installs, sharded runs, blob report merging, JUnit, and failure artifacts |
 
 :::info Runtime compatibility

@@ -47,7 +47,9 @@ export function HeroSection() {
             <span className="fd-status-sep" aria-hidden="true">
               ·
             </span>
-            <span>Single Binary · Zero Node Required</span>
+            <span>
+              8 Browser &amp; Mobile Targets · Built-In Audits &amp; MCP
+            </span>
             <span className="fd-status-arrow" aria-hidden="true">
               →
             </span>
@@ -61,9 +63,10 @@ export function HeroSection() {
 
           <p className="fd-hero-lead">
             The Playwright-compatible engine built for raw speed and zero bloat.
-            Drive Chromium, Firefox, WebKit, Safari, and mobile — with native
-            Rust &amp; TypeScript test runners, drop-in BDD, and an AI-ready MCP
-            server in one binary.
+            Drive Chromium, Firefox, WebKit, Safari, Lightpanda, Ladybird,
+            Android, and iOS — with native Rust &amp; TypeScript runners, Rust +
+            hybrid BDD, built-in Lighthouse &amp; DevTools diagnostics, and a
+            13-tool MCP server in one binary.
           </p>
 
           <div className="fd-hero-actions">

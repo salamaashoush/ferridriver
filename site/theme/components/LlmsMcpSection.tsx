@@ -1,7 +1,7 @@
 import { withBase } from '@rspress/core/runtime';
 import { Link } from '@rspress/core/theme';
 import { useState } from 'react';
-import { MCP_SETUP_TABS } from '../data/landingData';
+import { MCP_POWERHOUSE_ITEMS, MCP_SETUP_TABS } from '../data/landingData';
 import { CodeView } from './CodeView';
 
 export function LlmsMcpSection() {
@@ -45,9 +45,21 @@ export function LlmsMcpSection() {
           </h2>
           <p className="fd-section-desc">
             Give Claude, Cursor, Windsurf, or Antigravity direct browser control
-            in 13 laser-focused MCP tools — plus instant access to the full docs
-            corpus via <code>llms.txt</code> and one-click Markdown.
+            in 13 laser-focused MCP tools — with hot-reloadable TypeScript
+            extensions, fd 3/4 sidecars, WebMCP, automatic secret redaction, and
+            instant docs via <code>llms.txt</code>.
           </p>
+        </div>
+
+        {/* 3×2 MCP Powerhouse Feature Grid */}
+        <div className="fd-mcp-power-grid">
+          {MCP_POWERHOUSE_ITEMS.map((item) => (
+            <div key={item.title} className="fd-mcp-power-card">
+              <span className="fd-mcp-power-eyebrow">{item.eyebrow}</span>
+              <h3 className="fd-mcp-power-title">{item.title}</h3>
+              <p className="fd-mcp-power-desc">{item.description}</p>
+            </div>
+          ))}
         </div>
 
         <div className="fd-llm-split">

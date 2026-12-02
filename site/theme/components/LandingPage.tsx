@@ -1,5 +1,7 @@
 import { ArchitectureDiagram } from './ArchitectureDiagram';
 import { BenchmarkComparisonSection } from './BenchmarkComparisonSection';
+import { BrowserMatrixSection } from './BrowserMatrixSection';
+import { DiagnosticsShowcaseSection } from './DiagnosticsShowcaseSection';
 import { FinalCtaFooter } from './FinalCtaFooter';
 import { FourSurfacesSection } from './FourSurfacesSection';
 import { HeroSection } from './HeroSection';
@@ -13,6 +15,8 @@ export function LandingPage() {
       <HeroSection />
       <ProofStrip />
       <FourSurfacesSection />
+      <BrowserMatrixSection />
+      <DiagnosticsShowcaseSection />
       <ArchitectureDiagram />
       <RustEcosystemSection />
       <BenchmarkComparisonSection />

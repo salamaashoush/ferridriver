@@ -26,6 +26,15 @@ export interface ProofMetric {
   detail: string;
 }
 
+export interface SurfaceCodeTab {
+  id: string;
+  label: string;
+  filename: string;
+  language: CodeLanguage;
+  cliCommand: string;
+  code: string;
+}
+
 export interface SurfaceItem {
   id: string;
   eyebrow: string;
@@ -37,10 +46,51 @@ export interface SurfaceItem {
   filename: string;
   language: CodeLanguage;
   code: string;
+  codeTabs?: SurfaceCodeTab[];
   links: Array<{
     label: string;
     href: string;
   }>;
+}
+
+export type BrowserBadgeTone = 'default' | 'stable' | 'experimental' | 'mobile';
+
+export interface BrowserTarget {
+  id:
+    | 'chromium'
+    | 'firefox'
+    | 'webkit'
+    | 'safari'
+    | 'lightpanda'
+    | 'ladybird'
+    | 'android'
+    | 'ios';
+  name: string;
+  badge: string;
+  tone: BrowserBadgeTone;
+  protocol: string;
+  description: string;
+}
+
+export interface DiagnosticTab {
+  id: 'perf' | 'quality' | 'a11y' | 'heap';
+  label: string;
+  badge: string;
+  filename: string;
+  language: CodeLanguage;
+  code: string;
+}
+
+export interface DevtoolsStripItem {
+  eyebrow: string;
+  title: string;
+  description: string;
+}
+
+export interface McpPowerhouseItem {
+  eyebrow: string;
+  title: string;
+  description: string;
 }
 
 export interface RustFrameworkCard {
@@ -227,29 +277,33 @@ return {
 
 export const PROOF_METRICS: ProofMetric[] = [
   {
-    value: '4 Protocols',
-    label: 'One Dispatch Core',
-    detail: 'CDP · WebKit · BiDi · WebDriver across 6 desktop + mobile targets',
+    value: '8 Targets',
+    label: 'Every Engine & Device',
+    detail:
+      'Chromium, Firefox, WebKit, Safari, Lightpanda, Ladybird, Android & iOS',
   },
   {
     value: '1 Binary',
     label: 'Zero Runtime Sprawl',
-    detail: 'Zero Node or Bun required for TS specs, BDD, MCP, or trace viewer',
+    detail: 'Pure-Rust Oxc + QuickJS for TS specs, BDD, audits, traces & MCP',
   },
   {
-    value: '1.5–1.9×',
-    label: 'Suite Throughput',
-    detail: 'Faster full DOM suites · up to 58× dispatch · 77% less RAM',
+    value: '58× / 4.4×',
+    label: 'Speed & Efficiency',
+    detail:
+      'Up to 58× faster dispatch · 1.5–1.9× DOM suites · 4.4× less RAM (77%)',
   },
   {
-    value: '281 Crates',
-    label: 'Lean Rust Graph',
-    detail: 'Lean default Rust dep graph for fast cargo builds',
+    value: '19 + 10 + 67',
+    label: 'Built-In Audits',
+    detail:
+      'DevTools perf insights, Lighthouse quality, axe-core a11y & heap diffs',
   },
   {
     value: '13 MCP Tools',
-    label: 'Agent-Native',
-    detail: 'llms.txt + run_script + WebMCP native for coding agents',
+    label: 'Low Context Tax',
+    detail:
+      'Low context tax · Hot-reloadable extensions, fd 3/4 sidecars & WebMCP',
   },
 ];
 
@@ -337,18 +391,99 @@ backend = "webkit"`,
     eyebrow: 'Surface 03',
     title: 'Native BDD / Gherkin',
     tagline:
-      '163 built-in steps plus Rust, JS/TS, and playwright-bdd step bodies.',
+      'Compiled Rust #[given], drop-in playwright-bdd & 163 built-in steps.',
     description:
-      'Execute .feature files directly from the ferridriver binary with zero Cucumber runtime boilerplate. Start immediately with 163 built-in browser steps, then layer custom TypeScript or Rust step definitions as flows grow.',
+      'Execute .feature files directly on the parallel Rust runner with zero Cucumber boilerplate. Start with 163 zero-config built-in steps, write compiled Rust #[given]/#[when]/#[then] handlers, or drop in playwright-bdd and @cucumber/cucumber TypeScript steps — and mix all three in one feature file.',
     highlights: [
-      'Supports Given/When/Then hooks, Scenario Outlines, DataTables, and tag filters',
-      'Native TypeScript step bodies compiled once to QuickJS bytecode',
-      'Compatible with playwright-bdd style createBdd() step authoring',
+      'Compiled Rust BDD (#[given]/#[when]/#[then]) sharing your domain types & expect()',
+      'Hybrid Rust + TS/JS steps + 163 built-in zero-config steps merged in one run',
+      'Drop-in playwright-bdd (createBdd) & @cucumber/cucumber via pure-Rust Oxc + QuickJS',
     ],
-    cliCommand: 'ferridriver bdd features/ --tags "@smoke and not @wip"',
-    filename: 'steps/cart.steps.ts',
-    language: 'ts',
-    code: `import { Given, When, Then, expect } from '@ferridriver/bdd';
+    cliCommand: 'cargo test --test bdd',
+    filename: 'tests/steps.rs',
+    language: 'rust',
+    code: `use ferridriver_bdd::prelude::*;
+use ferridriver_expect::expect;
+
+#[given("I open the store catalog")]
+async fn open_catalog(
+    world: &mut BrowserWorld,
+) -> Result<(), StepError> {
+    world.page()?.goto("/catalog").await?;
+    Ok(())
+}
+
+#[when("I add {string} to the cart")]
+async fn add_to_cart(
+    world: &mut BrowserWorld,
+    item: String,
+) -> Result<(), StepError> {
+    world.page()?
+        .get_by_role("article").name(&item)
+        .get_by_role("button").name("Add to cart")
+        .click().await?;
+    Ok(())
+}
+
+#[then("the cart badge shows {int}")]
+async fn check_badge(
+    world: &mut BrowserWorld,
+    count: i64,
+) -> Result<(), StepError> {
+    let badge = world.page()?.get_by_test_id("cart-count");
+    expect(&badge).to_have_text(count.to_string()).await?;
+    Ok(())
+}`,
+    codeTabs: [
+      {
+        id: 'rust-bdd',
+        label: 'Rust #[given]',
+        filename: 'tests/steps.rs',
+        language: 'rust',
+        cliCommand: 'cargo test --test bdd',
+        code: `use ferridriver_bdd::prelude::*;
+use ferridriver_expect::expect;
+
+#[given("I open the store catalog")]
+async fn open_catalog(
+    world: &mut BrowserWorld,
+) -> Result<(), StepError> {
+    world.page()?.goto("/catalog").await?;
+    Ok(())
+}
+
+#[when("I add {string} to the cart")]
+async fn add_to_cart(
+    world: &mut BrowserWorld,
+    item: String,
+) -> Result<(), StepError> {
+    world.page()?
+        .get_by_role("article").name(&item)
+        .get_by_role("button").name("Add to cart")
+        .click().await?;
+    Ok(())
+}
+
+#[then("the cart badge shows {int}")]
+async fn check_badge(
+    world: &mut BrowserWorld,
+    count: i64,
+) -> Result<(), StepError> {
+    let badge = world.page()?.get_by_test_id("cart-count");
+    expect(&badge).to_have_text(count.to_string()).await?;
+    Ok(())
+}`,
+      },
+      {
+        id: 'ts-bdd',
+        label: 'TS / playwright-bdd',
+        filename: 'steps/cart.steps.ts',
+        language: 'ts',
+        cliCommand: 'ferridriver bdd features/',
+        code: `import { expect } from '@ferridriver/test';
+import { createBdd } from 'playwright-bdd';
+
+const { Given, When, Then } = createBdd();
 
 Given('I open the store catalog', async ({ page }) => {
   await page.goto('/catalog');
@@ -363,6 +498,26 @@ When('I add {string} to the cart', async ({ page }, item: string) => {
 Then('the cart badge shows {int}', async ({ page }, count: number) => {
   await expect(page.getByTestId('cart-count')).toHaveText(String(count));
 });`,
+      },
+      {
+        id: 'hybrid-feature',
+        label: 'Hybrid .feature',
+        filename: 'features/checkout.feature',
+        language: 'gherkin',
+        cliCommand: 'ferridriver bdd features/ --workers 4',
+        code: `@smoke
+Feature: Hybrid cart checkout
+  # Built-in, compiled Rust, and TS steps in the same scenario
+  Scenario: Apply promo code and verify receipt
+    Given I navigate to "/catalog"
+    And a seeded promo code "FORGE20" exists in Rust state
+    When I add "Titanium Anvil" to the cart
+    And I fill "#promo-code" with "FORGE20"
+    And I click the button "Apply"
+    Then the cart badge shows 1
+    And the element "[data-testid='total']" should have text "$49.00"`,
+      },
+    ],
     links: [
       { label: 'BDD overview', href: '/bdd/overview' },
       { label: 'JS / TS step API', href: '/bdd/javascript-api' },
@@ -390,7 +545,7 @@ const quality = await page.checkPageQuality();
 const devTools = await page.developerTools();
 
 return {
-  heapNodes: snapshot.nodeCount,
+  heapNodes: snapshot.nodeCount(),
   qualityChecks: quality.audits.length,
   pageTools: devTools.map((t) => t.name),
 };`,
@@ -655,7 +810,7 @@ claude mcp add ferridriver -- ferridriver mcp --backend webkit --headless`,
   },
   {
     id: 'cursor',
-    label: 'Cursor / Claude Desktop',
+    label: 'Cursor / Desktop',
     filename: 'mcp.json / claude_desktop_config.json',
     language: 'json',
     code: `{
@@ -669,7 +824,7 @@ claude mcp add ferridriver -- ferridriver mcp --backend webkit --headless`,
   },
   {
     id: 'windsurf',
-    label: 'Windsurf / Antigravity',
+    label: 'Windsurf',
     filename: 'mcp_config.json',
     language: 'json',
     code: `{
@@ -683,7 +838,7 @@ claude mcp add ferridriver -- ferridriver mcp --backend webkit --headless`,
   },
   {
     id: 'http',
-    label: 'HTTP Remote',
+    label: 'HTTP',
     filename: 'terminal',
     language: 'bash',
     code: `# Localhost HTTP endpoint (http://127.0.0.1:8080/mcp)
@@ -692,5 +847,242 @@ ferridriver mcp --transport http --port 8080
 # Multi-client remote host (bearer token required off-loopback)
 FERRIDRIVER_MCP_TOKEN="$TOKEN" \\
   ferridriver mcp --transport http --host 0.0.0.0 --port 8080`,
+  },
+  {
+    id: 'extension',
+    label: 'Extension',
+    filename: 'extensions/release-gate.ts',
+    language: 'ts',
+    code: `// Dev loop: ferridriver ext dev ./extensions
+// Live reload: ferridriver_extensions({ action: "reload" })
+defineTool({
+  name: 'acme.release_gate',
+  description: 'Audit accessibility & Lighthouse page quality',
+  exposeAsMcpTool: true,
+  inputSchema: {
+    type: 'object',
+    properties: { url: { type: 'string' } },
+    required: ['url'],
+  },
+  async handler({ page, args }) {
+    await page.goto(args.url as string);
+    const [a11y, quality] = await Promise.all([
+      page.checkAccessibility({ tags: ['wcag2a', 'wcag2aa'] }),
+      page.checkPageQuality(),
+    ]);
+    return {
+      violations: a11y.violations.length,
+      failedAudits: quality.audits.filter((a) => !a.passed).map((a) => a.id),
+    };
+  },
+});`,
+  },
+];
+
+export const BROWSER_TARGETS: BrowserTarget[] = [
+  {
+    id: 'chromium',
+    name: 'Chromium',
+    badge: 'DEFAULT',
+    tone: 'default',
+    protocol: 'CDP Pipe / WS',
+    description:
+      'chrome-headless-shell over CDP Pipe/WS. Default for maximum speed, performance tracing, and V8 heap snapshots.',
+  },
+  {
+    id: 'firefox',
+    name: 'Firefox',
+    badge: 'STABLE',
+    tone: 'stable',
+    protocol: 'WebDriver BiDi',
+    description:
+      'Native WebDriver BiDi with full recordHar, downloads, network interception, and accessibility snapshots.',
+  },
+  {
+    id: 'webkit',
+    name: 'WebKit',
+    badge: 'STABLE',
+    tone: 'stable',
+    protocol: 'WebKit Inspector',
+    description:
+      'Cross-platform Playwright WebKit across Linux, macOS, and Windows (Playwright.exe / pw_run.sh).',
+  },
+  {
+    id: 'safari',
+    name: 'Real Safari',
+    badge: 'STABLE',
+    tone: 'stable',
+    protocol: 'W3C WebDriver',
+    description:
+      'Native macOS safaridriver W3C WebDriver for authentic Apple WebKit verification.',
+  },
+  {
+    id: 'lightpanda',
+    name: 'Lightpanda',
+    badge: 'EXPERIMENTAL',
+    tone: 'experimental',
+    protocol: 'CDP WebSocket',
+    description:
+      'Ultra-fast Zig headless browser over CDP WebSocket. SHA-256 verified install via ferridriver install lightpanda.',
+  },
+  {
+    id: 'ladybird',
+    name: 'Ladybird',
+    badge: 'EXPERIMENTAL',
+    tone: 'experimental',
+    protocol: 'WebDriver / BiDi',
+    description:
+      'Independent, from-scratch web engine over WebDriver / BiDi. SHA-256 verified install via ferridriver install ladybird.',
+  },
+  {
+    id: 'android',
+    name: 'Android & WebView',
+    badge: 'MOBILE',
+    tone: 'mobile',
+    protocol: 'Rust ADB · API 35',
+    description:
+      'Pure-Rust ferridriver-adb TCP wire protocol, managed API 35 emulator, auto 10.0.2.2 loopback, Chrome + WebView + native UI Automator.',
+  },
+  {
+    id: 'ios',
+    name: 'iOS Simulator',
+    badge: 'MOBILE',
+    tone: 'mobile',
+    protocol: 'CoreSimulator',
+    description:
+      'Real Mobile Safari on CoreSimulator with isolated Appium/XCUITest orchestration.',
+  },
+];
+
+export const DIAGNOSTIC_TABS: DiagnosticTab[] = [
+  {
+    id: 'perf',
+    label: 'DevTools Perf',
+    badge: '19 Insights + Lantern',
+    filename: 'tests/perf.rs',
+    language: 'rust',
+    code: `// Also available in TS (page.startTracing / stopTracing)
+// and MCP: diagnostics({ type: "trace_start" | "trace_stop" })
+page.start_tracing(None).await?;
+page.goto("https://app.example.com").await?;
+let events = page.stop_tracing().await?;
+
+let report = ferridriver_perf::analyze_values(&events);
+let lcp = report.metrics.largest_contentful_paint.unwrap();
+
+assert!(lcp < 2500.0, "LCP regression: {lcp:.0} ms");
+assert!(report.metrics.cumulative_layout_shift < 0.1);`,
+  },
+  {
+    id: 'quality',
+    label: 'Lighthouse Quality',
+    badge: '10 Audits',
+    filename: 'tests/quality.spec.ts',
+    language: 'ts',
+    code: `// Rust: let report = page.check_page_quality().await?;
+import { test, expect } from '@ferridriver/test';
+
+test('passes all 10 Lighthouse SEO & Best-Practices audits', async ({ page }) => {
+  await page.goto('https://app.example.com');
+
+  const report = await page.checkPageQuality();
+  const failed = report.audits.filter((a) => !a.passed);
+  expect(failed).toEqual([]);
+});`,
+  },
+  {
+    id: 'a11y',
+    label: 'axe-core A11y',
+    badge: '67 Lighthouse Rules',
+    filename: 'tests/a11y.spec.ts',
+    language: 'ts',
+    code: `// Powered by axe-core/4.12.1 + 28 LIGHTHOUSE_ENABLED_RULES
+const a11y = await page.checkAccessibility({
+  include: ['main'],
+  tags: ['wcag2a', 'wcag2aa'],
+});
+
+const blocking = a11y.violations.filter(
+  (v) => v.impact === 'critical' || v.impact === 'serious',
+);
+expect(blocking).toEqual([]);`,
+  },
+  {
+    id: 'heap',
+    label: 'V8 Heap Diffs',
+    badge: 'Leak Detection',
+    filename: 'tests/heap-leak.spec.ts',
+    language: 'ts',
+    code: `const before = await page.takeHeapSnapshot();
+
+for (let i = 0; i < 10; i++) {
+  await page.getByRole('button', { name: 'Open modal' }).click();
+  await page.keyboard.press('Escape');
+}
+
+const after = await page.takeHeapSnapshot();
+const diff = after.diffSince(before);
+const leaker = diff.find((d) => d.countDelta > 0)!;
+const paths = after.retainingPaths(leaker.addedIds[0]);`,
+  },
+];
+
+export const DEVTOOLS_STRIP_ITEMS: DevtoolsStripItem[] = [
+  {
+    eyebrow: 'Offline HTML Viewer',
+    title: 'Embedded Trace Viewer',
+    description:
+      '100% offline HTML trace viewer with timeline, filmstrip, network waterfall, DOM snapshots, and console.',
+  },
+  {
+    eyebrow: 'Live Watch Explorer',
+    title: 'Interactive --ui Mode',
+    description:
+      'Live watch-mode test explorer over WebSockets for both Rust #[ferritest] and TypeScript suites.',
+  },
+  {
+    eyebrow: 'Record & Pick',
+    title: 'Multi-Language Codegen',
+    description:
+      'Record flows or --pick-locator directly into Rust, TypeScript, or Gherkin BDD steps.',
+  },
+];
+
+export const MCP_POWERHOUSE_ITEMS: McpPowerhouseItem[] = [
+  {
+    eyebrow: 'Low Context Tax',
+    title: '13 Tools vs 58–69',
+    description:
+      'Agents spend tokens reasoning instead of parsing massive tool schemas, collapsing multi-step flows into one turn.',
+  },
+  {
+    eyebrow: 'Live Iteration',
+    title: 'Hot-Reloadable Extensions',
+    description:
+      'Author custom TypeScript tools with defineTool, iterate live with ferridriver ext dev, and reload mid-session with ferridriver_extensions({ action: "reload" }).',
+  },
+  {
+    eyebrow: 'Dedicated Pipes',
+    title: 'fd 3/4 Sidecars',
+    description:
+      'Spawn long-lived helper processes over dedicated NUL-delimited pipes without polluting MCP stdio.',
+  },
+  {
+    eyebrow: 'Multi-Turn State',
+    title: 'Named Sessions',
+    description:
+      'Persist isolated browser contexts across agent turns, parallel tabs, and multi-step workflows.',
+  },
+  {
+    eyebrow: 'Page-Exposed Tools',
+    title: 'WebMCP Support',
+    description:
+      'Discover and invoke page-exposed webmcp_tools and webmcp_call directly across every frame.',
+  },
+  {
+    eyebrow: 'Automatic Scrubbing',
+    title: 'Secrets Redaction',
+    description:
+      'Multi-encoding <secret>NAME</secret> scrubbing across URLs, JSON escapes, Base64, and <credential> headers.',
   },
 ];

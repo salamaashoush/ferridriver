@@ -1,0 +1,392 @@
+---
+title: Clock mocking, TOTP 2FA, and virtual WebAuthn passkeys
+description: Control browser time deterministically with page.clock, generate RFC 6238 TOTP 2FA codes without external packages, and test WebAuthn passkeys with context.credentials and storageState.
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# Clock mocking, TOTP 2FA, and virtual WebAuthn passkeys
+
+Authentication flows, session timeouts, countdown timers, and passkey ceremonies are common sources of test flakiness. Ferridriver builds three primitives directly into the engine — deterministic fake clocks, native RFC 6238 TOTP generation, and a cross-backend virtual WebAuthn authenticator — with zero third-party npm packages or browser-specific flags required.
+
+## 1. Deterministic clock mocking (`page.clock` / `context.clock`)
+
+`page.clock` and `context.clock` refer to the same context-level fake clock controller. Every method auto-installs the clock engine on first use, fakes `Date`, `setTimeout`, `setInterval`, `requestAnimationFrame`, `performance.now`, `Intl`, and `AbortSignal.timeout`, and replays its timeline across navigations and iframes.
+
+| TypeScript | Rust | Behavior |
+|---|---|---|
+| `clock.install({ time? })` | `clock.install(Option<ClockTime>)` | Installs the fake clock and auto-advances from `time` (default: current system time) |
+| `clock.pauseAt(time)` | `clock.pause_at(ClockTime)` | Advances to `time`, fires due timers, then freezes time |
+| `clock.fastForward(ticks)` | `clock.fast_forward(ClockTicks)` | Jumps forward by `ticks`, firing each due timer at most once ("laptop lid closed" semantics) |
+| `clock.runFor(ticks)` | `clock.run_for(ClockTicks)` | Steps forward by `ticks`, firing every due timer (including repeating `setInterval` callbacks) |
+| `clock.resume()` | `clock.resume()` | Resumes auto-advancing time after `pauseAt` |
+| `clock.setFixedTime(time)` | `clock.set_fixed_time(ClockTime)` | Freezes `Date.now()` at `time` while timers keep ticking normally |
+| `clock.setSystemTime(time)` | `clock.set_system_time(ClockTime)` | Jumps the wall clock to `time` without firing timers |
+
+Accepted inputs:
+- **Time instants** (`ClockTime`): epoch milliseconds (`number` / `ClockTime::Millis`), ISO-8601 strings (`"2026-06-01T09:00:00Z"`), human-readable date strings (`"Feb 1 2024 10:30 GMT"`), or JS `Date` objects in TypeScript.
+- **Tick durations** (`ClockTicks`): milliseconds (`1500` / `ClockTicks::Millis(1500.0)`) or `"ss"`, `"mm:ss"`, `"hh:mm:ss"` strings (`"05:00"` / `ClockTicks::Text("05:00".into())`).
+
+<Tabs groupId="lang">
+<Tab label="TypeScript">
+
+```ts title="tests/clock.spec.ts"
+import { test, expect } from '@ferridriver/test';
+
+test('verifies polling and session expiry without real waits', async ({ page }) => {
+  // Freeze at a known timestamp before loading the app
+  await page.clock.install({ time: new Date('2026-06-01T09:00:00Z') });
+  await page.goto('https://app.example.com/session');
+
+  // Advance to a specific instant and pause
+  await page.clock.pauseAt('2026-06-01T09:05:00Z');
+
+  // Fire every 1-minute interval tick over 3 minutes
+  await page.clock.runFor('03:00');
+  await expect(page.getByTestId('poll-count')).toHaveText('3');
+
+  // Jump past a 30-minute idle timeout in one hop (each due timer fires at most once)
+  await page.clock.fastForward('30:00');
+  await expect(page.getByText('Session expired')).toBeVisible();
+
+  // Resume normal clock progression
+  await page.clock.resume();
+});
+
+test('pins Date.now() for deterministic UI timestamps', async ({ context, page }) => {
+  await context.clock.setFixedTime('2026-06-01T12:00:00Z');
+  await page.goto('https://app.example.com/invoice');
+  await expect(page.getByTestId('issued-at')).toHaveText('2026-06-01');
+
+  // Shift wall clock without firing scheduled timers
+  await context.clock.setSystemTime('2026-07-01T12:00:00Z');
+});
+```
+
+</Tab>
+<Tab label="Rust">
+
+```rust title="tests/clock.rs"
+use ferridriver::clock::{ClockTicks, ClockTime};
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn verifies_polling_and_session_expiry(
+    context: &BrowserContext,
+    page: &Page,
+) -> ferridriver_test::Result<()> {
+    // context.clock() returns Clock directly; page.clock() returns Option<Clock>
+    let clock = context.clock();
+
+    clock
+        .install(Some(ClockTime::Text("2026-06-01T09:00:00Z".into())))
+        .await?;
+    page.goto("https://app.example.com/session").await?;
+
+    clock
+        .pause_at(ClockTime::Text("2026-06-01T09:05:00Z".into()))
+        .await?;
+
+    // Fire every 1-minute interval callback over 3 minutes
+    clock.run_for(ClockTicks::Text("03:00".into())).await?;
+    expect(page.get_by_test_id("poll-count")).to_have_text("3").await?;
+
+    // Jump 30 minutes forward, firing each due timer at most once
+    clock.fast_forward(ClockTicks::Text("30:00".into())).await?;
+    expect(page.get_by_text("Session expired")).to_be_visible().await?;
+
+    clock.resume().await?;
+    Ok(())
+}
+
+#[ferritest]
+async fn pins_fixed_and_system_time(
+    context: &BrowserContext,
+    page: &Page,
+) -> ferridriver_test::Result<()> {
+    let clock = context.clock();
+    clock
+        .set_fixed_time(ClockTime::Text("2026-06-01T12:00:00Z".into()))
+        .await?;
+    page.goto("https://app.example.com/invoice").await?;
+    expect(page.get_by_test_id("issued-at"))
+        .to_have_text("2026-06-01")
+        .await?;
+
+    // Move wall clock without firing timers
+    clock
+        .set_system_time(ClockTime::Text("2026-07-01T12:00:00Z".into()))
+        .await?;
+    Ok(())
+}
+```
+
+</Tab>
+</Tabs>
+
+## 2. Built-in RFC 6238 TOTP 2FA
+
+Sign in to accounts protected by authenticator apps without installing `otpauth` or `speakeasy`. Ferridriver implements RFC 6238 TOTP in Rust using HMAC-SHA1, HMAC-SHA256, or HMAC-SHA512.
+
+Pass either:
+- A raw Base32 secret as authenticator apps display it (case, spaces, dashes, and `=` padding are ignored), or
+- A full `otpauth://totp/...` URI — Ferridriver automatically extracts `secret`, `digits`, `period`, and `algorithm` from the URI query parameters.
+
+Defaults follow the standard authenticator profile: `6` digits, `30`-second period, and `SHA1`.
+
+<Tabs groupId="lang">
+<Tab label="TypeScript">
+
+```ts title="tests/mfa-login.spec.ts"
+import { test, expect, totp } from '@ferridriver/test';
+
+test('signs in through TOTP two-factor authentication', async ({ page }) => {
+  await page.goto('https://app.example.com/login');
+  await page.getByLabel('Email').fill('ada@example.com');
+  await page.getByLabel('Password').fill(process.env.TEST_PASSWORD!);
+  await page.getByRole('button', { name: 'Continue' }).click();
+
+  // Accepts a Base32 secret (spaces/case ignored) or a full otpauth://totp/ URI
+  const code = totp(process.env.MFA_SECRET!);
+  await page.getByLabel('Authenticator code').fill(code);
+  await page.getByRole('button', { name: 'Verify' }).click();
+
+  await expect(page).toHaveURL('https://app.example.com/dashboard');
+});
+
+test('supports otpauth URIs and custom TOTP parameters', () => {
+  // Parameters embedded in an otpauth://totp/ URI apply automatically
+  const fromUri = totp(
+    'otpauth://totp/Acme:ada@example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&algorithm=SHA1',
+    { timestamp: 59 },
+  );
+  expect(fromUri).toBe('94287082');
+
+  // Or override digits, period, algorithm, and timestamp explicitly
+  const custom = totp('GEZD GNBV GY3T QOJQ GEZD GNBV GY3T QOJQ', {
+    digits: 6,
+    period: 30,
+    algorithm: 'SHA256',
+    timestamp: 1_700_000_000,
+  });
+  expect(custom).toHaveLength(6);
+});
+```
+
+</Tab>
+<Tab label="Rust">
+
+```rust title="tests/mfa_login.rs"
+use ferridriver::totp::{Algorithm, Totp};
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn signs_in_with_totp_2fa(page: &Page) -> ferridriver_test::Result<()> {
+    page.goto("https://app.example.com/login").await?;
+    page.get_by_label("Email").fill("ada@example.com").await?;
+    page.get_by_label("Password")
+        .fill(std::env::var("TEST_PASSWORD")?)
+        .await?;
+    page.get_by_role("button").name("Continue").click().await?;
+
+    // Accepts either a Base32 secret or an otpauth://totp/... URI
+    let secret = std::env::var("MFA_SECRET")?;
+    let code = Totp::parse(&secret)?.code()?;
+    page.get_by_label("Authenticator code").fill(code).await?;
+    page.get_by_role("button").name("Verify").click().await?;
+
+    expect(page)
+        .to_have_url("https://app.example.com/dashboard")
+        .await?;
+    Ok(())
+}
+
+#[test]
+fn parses_otpauth_uris_and_deterministic_timestamps() -> ferridriver::Result<()> {
+    let from_uri = Totp::parse(
+        "otpauth://totp/Acme:ada@example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&algorithm=SHA1",
+    )?;
+    assert_eq!(from_uri.code_at(59)?, "94287082");
+
+    let mut custom = Totp::parse("GEZD GNBV GY3T QOJQ GEZD GNBV GY3T QOJQ")?;
+    custom.digits = 6;
+    custom.period = 30;
+    custom.algorithm = Algorithm::Sha256;
+    assert_eq!(custom.code_at(1_700_000_000)?.len(), 6);
+    Ok(())
+}
+```
+
+</Tab>
+</Tabs>
+
+:::warning Keep TOTP seeds out of source control
+Store `MFA_SECRET` in CI secrets or a local `.env` file excluded from Git, just like passwords and `.auth/` storage state files.
+:::
+
+## 3. Virtual WebAuthn passkeys (`context.credentials`)
+
+`context.credentials` provides a virtual **P-256 ECDSA (`ES256`)** WebAuthn authenticator scoped to a `BrowserContext`. Calling `install()` intercepts `navigator.credentials.create()` and `navigator.credentials.get()` across all current and future pages in the context, returning CBOR-encoded attestation (`fmt: "none"`) and bumping each credential's `signCount` on every assertion.
+
+Because the virtual authenticator is wired through a context binding and init script rather than Chromium-only CDP commands, **passkey tests run identically on Chromium, Firefox, WebKit, and Safari**.
+
+### Register, inspect, seed, and persist passkeys
+
+Use `storageState({ path, credentials: true })` / `storage_state().path(...).credentials(true)` to save virtual passkeys alongside cookies and `localStorage`. When a subsequent `BrowserContext` loads that state file, Ferridriver automatically restores the credentials and installs the virtual authenticator.
+
+<Tabs groupId="lang">
+<Tab label="TypeScript">
+
+```ts title="tests/passkeys.spec.ts"
+import { test, expect } from '@ferridriver/test';
+
+test('registers a passkey, saves it to storageState, and signs in', async ({ browser, context, page }) => {
+  // 1. Install the virtual WebAuthn authenticator before visiting the page
+  await context.credentials.install();
+  await page.goto('https://app.example.com/settings/security');
+
+  // Trigger the app's navigator.credentials.create() ceremony
+  await page.getByRole('button', { name: 'Add passkey' }).click();
+  await expect(page.getByText('Passkey added')).toBeVisible();
+
+  // Inspect created credentials (base64url id, rpId, userHandle, keys, signCount)
+  const created = await context.credentials.get({ rpId: 'app.example.com' });
+  expect(created).toHaveLength(1);
+
+  // Persist cookies, localStorage, and virtual passkeys together
+  await context.storageState({ path: '.auth/passkey.json', credentials: true });
+
+  // 2. Restore in a fresh context — authenticator is auto-installed with the saved key
+  const restored = await browser.newContext({ storageState: '.auth/passkey.json' });
+  const signInPage = await restored.newPage();
+  await signInPage.goto('https://app.example.com/login');
+
+  // Trigger navigator.credentials.get()
+  await signInPage.getByRole('button', { name: 'Sign in with passkey' }).click();
+  await expect(signInPage).toHaveURL('https://app.example.com/dashboard');
+
+  // Verify the assertion incremented signCount
+  const [used] = await restored.credentials.get({ id: created[0].id });
+  expect(used.signCount).toBeGreaterThan(created[0].signCount);
+
+  await restored.close();
+});
+
+test('pre-seeds and deletes a virtual passkey directly', async ({ context }) => {
+  await context.credentials.install();
+
+  // Omitted fields (id, userHandle, P-256 keypair, signCount) are generated automatically
+  const seeded = await context.credentials.create('app.example.com', {
+    userHandle: 'dXNlci00Mg',
+    signCount: 1,
+  });
+  expect(seeded.rpId).toBe('app.example.com');
+
+  await context.credentials.delete(seeded.id);
+  expect(await context.credentials.get({ id: seeded.id })).toEqual([]);
+});
+```
+
+</Tab>
+<Tab label="Rust">
+
+```rust title="tests/passkeys.rs"
+use ferridriver::credentials::{CredentialCreateOptions, CredentialFilter};
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn registers_persists_and_uses_passkey(
+    browser: &Browser,
+    context: &BrowserContext,
+    page: &Page,
+) -> ferridriver_test::Result<()> {
+    // 1. Install the virtual P-256 WebAuthn authenticator
+    context.credentials().install().await?;
+    page.goto("https://app.example.com/settings/security").await?;
+
+    page.get_by_role("button").name("Add passkey").click().await?;
+    expect(page.get_by_text("Passkey added")).to_be_visible().await?;
+
+    let created = context
+        .credentials()
+        .get(CredentialFilter {
+            rp_id: Some("app.example.com".into()),
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(created.len(), 1);
+
+    // Save passkeys into storageState alongside cookies and localStorage
+    std::fs::create_dir_all(".auth")?;
+    context
+        .storage_state()
+        .path(".auth/passkey.json")
+        .credentials(true)
+        .await?;
+
+    // 2. Restore in a fresh context — virtual authenticator is auto-installed
+    let restored = browser
+        .new_context()
+        .storage_state(StorageStateInput::Path(".auth/passkey.json".into()))
+        .await?;
+    let sign_in_page = restored.new_page().await?;
+    sign_in_page.goto("https://app.example.com/login").await?;
+    sign_in_page
+        .get_by_role("button")
+        .name("Sign in with passkey")
+        .click()
+        .await?;
+    expect(&sign_in_page)
+        .to_have_url("https://app.example.com/dashboard")
+        .await?;
+
+    let updated = restored
+        .credentials()
+        .get(CredentialFilter {
+            id: Some(created[0].id.clone()),
+            ..Default::default()
+        })
+        .await;
+    assert!(updated[0].sign_count > created[0].sign_count);
+
+    restored.close().await?;
+    Ok(())
+}
+
+#[ferritest]
+async fn seeds_and_deletes_passkey(context: &BrowserContext) -> ferridriver_test::Result<()> {
+    let creds = context.credentials();
+    creds.install().await?;
+
+    let seeded = creds
+        .create(
+            "app.example.com",
+            CredentialCreateOptions {
+                user_handle: Some("dXNlci00Mg".into()),
+                sign_count: Some(1),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(seeded.rp_id, "app.example.com");
+
+    creds.delete(&seeded.id).await;
+    let remaining = creds
+        .get(CredentialFilter {
+            id: Some(seeded.id),
+            ..Default::default()
+        })
+        .await;
+    assert!(remaining.is_empty());
+    Ok(())
+}
+```
+
+</Tab>
+</Tabs>
+
+## Next steps
+
+- Reuse saved auth and passkey state across projects and roles in [Login and saved auth state](/recipes/login-and-auth-state).
+- Combine clock control with deterministic API mocks in [Network mocking](/recipes/network-mocking).
+- Inspect `localStorage`, `sessionStorage`, IndexedDB, and OPFS persistence in [Cookies and storage](/recipes/cookies-and-storage).
