@@ -2,14 +2,14 @@ import { Link } from '@rspress/core/theme';
 
 const TOP_SURFACES = [
   { label: 'Rust #[ferritest]', sub: 'cargo test · AppServer' },
-  { label: 'TS / JS Specs', sub: 'Rolldown + QuickJS' },
+  { label: 'TS / JS Specs', sub: 'Oxc + QuickJS' },
   { label: 'Gherkin / BDD', sub: '163 steps · playwright-bdd' },
   { label: 'MCP Agent', sub: '13 tools · run_script' },
 ];
 
 const CORE_CAPABILITIES = [
   'Auto-wait & Strict Locators',
-  'QuickJS + Rolldown Engine',
+  'Oxc + QuickJS Engine',
   'Network Route & HAR Replay',
   'Playwright ZIP Trace + Viewer',
 ];

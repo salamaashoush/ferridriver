@@ -12,7 +12,7 @@ Ferridriver includes a native Cucumber and Gherkin framework that translates `.f
 Under the hood, Gherkin files parse in parallel and resolve steps through a two-tier matcher (an exact literal hash table first, followed by compiled Cucumber Expressions and regular expressions). You can author steps in TypeScript or JavaScript, use the **163 built-in declarative steps**, write Rust step handlers, or combine them in the same suite.
 
 :::tip Migrating from `playwright-bdd` or `@cucumber/cucumber`
-Existing `playwright-bdd` (`createBdd`, `defineBddConfig`, `defineBddProject`, `cucumberReporter`, `$tags`/`$testInfo`/`$step`/`$uri`/`$test`/`$workerInfo`) and `@cucumber/cucumber` suites run natively with zero Node.js and zero codegen step. Ferridriver auto-discovers `playwright.config.ts` and bundles TypeScript step files on the fly with Rolldown.
+Existing `playwright-bdd` (`createBdd`, `defineBddConfig`, `defineBddProject`, `cucumberReporter`, `$tags`/`$testInfo`/`$step`/`$uri`/`$test`/`$workerInfo`) and `@cucumber/cucumber` suites run natively with zero Node.js and zero codegen step. Ferridriver auto-discovers `playwright.config.ts` and compiles TypeScript step files on the fly with its pure-Rust Oxc (`ferrijs-bundle`) compiler.
 :::
 
 ## Three ways to author BDD
@@ -48,7 +48,7 @@ ferridriver bdd --steps 'steps/**/*.{js,ts}' tests/features/
 ferridriver bdd --list-steps
 ```
 
-Step files are bundled with Rolldown, compiled to QuickJS bytecode once, and loaded per worker from a content-hashed disk cache. On repeat runs, unchanged source files skip both bundling and bytecode compilation.
+Step files are compiled with Oxc (`ferrijs-bundle`) into QuickJS bytecode once and loaded per worker from a content-hashed disk cache. On repeat runs, unchanged source files skip both compilation and bytecode generation.
 
 See the [JavaScript & TypeScript API](/bdd/javascript-api) guide for `createBdd(test)`, custom fixtures, `@cucumber/cucumber` World classes, and `playwright.config.ts` auto-discovery.
 

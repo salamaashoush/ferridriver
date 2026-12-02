@@ -1,11 +1,11 @@
 ---
 title: Scripting Overview
-description: Embedded QuickJS engine and Rolldown bundler powering Ferridriver's five JavaScript and TypeScript surfaces with shared globals, bytecode caching, and permissions.
+description: Embedded QuickJS engine and pure-Rust Oxc (ferrijs-bundle) module-graph compiler powering Ferridriver's five JavaScript and TypeScript surfaces with shared globals, bytecode caching, and permissions.
 ---
 
 # Scripting Overview
 
-Ferridriver embeds a QuickJS engine (`ferridriver-script`) and exposes it across **five first-class surfaces**. All five share one bundler (Rolldown), one bytecode cache, one set of globals, and one permission model.
+Ferridriver embeds a QuickJS engine (`ferridriver-script`) and exposes it across **five first-class surfaces**. All five share one pure-Rust Oxc (`ferrijs-bundle`) compiler, one bytecode cache, one set of globals, and one permission model.
 
 | Surface | Entry point | What you write |
 |---------|-------------|----------------|
@@ -22,23 +22,23 @@ All five call directly into the Rust core (`Page`, `BrowserContext`, `Locator`, 
 ```text title="pipeline"
 source files (.js / .ts / .mjs / .tsx / ...)
         │
-        ▼  Rolldown (TypeScript + node_modules + tree-shake, Platform::Neutral, ESM)
+        ▼  Oxc / ferrijs-bundle (TypeScript + node_modules module graph, ESM)
         │
         ▼  QuickJS bytecode (in-memory + ABI-tagged disk cache)
         │
-        ▼  Module::load per session VM (no re-parse, imports already inlined)
+        ▼  Module::load per session VM (no re-parse, imports pre-resolved)
         │
         ▼  Top-level Given() / defineTool() / defineFixtures() register into Rust
 ```
 
-- **Full TypeScript and ESM imports.** Relative imports (`import './helpers.ts'`), npm dependencies, `import { defineTool, bdd } from 'ferridriver'`, `@ferridriver/test`, and `@cucumber/cucumber` are bundled and tree-shaken automatically.
-- **Bytecode caching.** An in-process cache serves repeat runs within one process, and a cross-process disk cache (under your user cache directory or `FERRIDRIVER_CACHE_DIR`) lets unchanged source trees skip both Rolldown and QuickJS compilation on fresh starts. Entries live under an ABI-tagged directory (QuickJS version, architecture, endianness, pointer width) so mismatches recompile cleanly. Set `FERRIDRIVER_NO_BYTECODE_CACHE=1` to disable disk caching.
-- **Fault isolation.** Bundle or compile errors are reported per file and skipped; one bad extension file does not prevent the server from starting.
+- **Full TypeScript and ESM imports.** Relative imports (`import './helpers.ts'`), npm dependencies, `import { defineTool, bdd } from 'ferridriver'`, `@ferridriver/test`, and `@cucumber/cucumber` are resolved and transformed automatically by Oxc (`oxc_parser`, `oxc_transformer`, `oxc_resolver`, `oxc_codegen`).
+- **Bytecode caching.** An in-process cache serves repeat runs within one process, and a cross-process disk cache (under your user cache directory or `FERRIDRIVER_CACHE_DIR`) lets unchanged source trees skip both Oxc and QuickJS compilation on fresh starts. Entries live under an ABI-tagged directory (QuickJS version, architecture, endianness, pointer width) so mismatches recompile cleanly. Set `FERRIDRIVER_NO_BYTECODE_CACHE=1` to disable disk caching.
+- **Fault isolation.** Compile errors are reported per file and skipped; one bad extension file does not prevent the server from starting.
 - **Source-mapped stack traces.** Thrown errors map back to your original `.ts:line:col`.
 
 ## Built-in Node modules
 
-Because Rolldown targets `Platform::Neutral`, QuickJS runs without Node or Bun in the execution path. Instead, Ferridriver provides a curated set of native Node builtins (importable with or without the `node:` prefix and reachable via `require()`):
+QuickJS runs without Node or Bun in the execution path. Instead, Ferridriver provides a curated set of native Node builtins (importable with or without the `node:` prefix and reachable via `require()`):
 
 | Module | Summary |
 |--------|---------|

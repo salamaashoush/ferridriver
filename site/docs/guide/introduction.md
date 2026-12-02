@@ -26,7 +26,7 @@ Pick the workflow that matches how your team ships:
 |---|---|---|
 | **Single CLI binary** | [`ferridriver-cli`](https://crates.io/crates/ferridriver-cli) (`ferridriver`) | `init`, `test`, `rust-test`, `bdd`, `run`, `mcp`, `codegen`, `session`, `trace`, `merge-reports`, `install`, `upgrade`, `config`, `browser`, `doctor`, `ext`, `completions` |
 | **Rust library & runner** | [`ferridriver`](https://crates.io/crates/ferridriver), [`ferridriver-test`](https://crates.io/crates/ferridriver-test), [`ferridriver-expect`](https://crates.io/crates/ferridriver-expect) | Core browser API, `#[ferritest]` parallel runner, scoped fixtures, hooks, and auto-retrying assertions |
-| **Zero-Node TS/JS runner** | [`@ferridriver/test`](https://www.npmjs.com/package/@ferridriver/test) + `ferridriver test` | Playwright-compatible TypeScript/JavaScript specs bundled with rolldown and executed on embedded QuickJS |
+| **Zero-Node TS/JS runner** | [`@ferridriver/test`](https://www.npmjs.com/package/@ferridriver/test) + `ferridriver test` | Playwright-compatible TypeScript/JavaScript specs compiled with Oxc (`ferrijs-bundle`) and executed on embedded QuickJS |
 | **Node / Bun browser API** | [`@ferridriver/node`](https://www.npmjs.com/package/@ferridriver/node) | NAPI-RS bindings exposing the Rust engine directly to Node.js and Bun automation scripts |
 | **BDD framework** | [`ferridriver-bdd`](https://crates.io/crates/ferridriver-bdd) + `ferridriver bdd` | Native Gherkin runner supporting Rust and JS/TS step definitions, `bindSteps`, and `playwright-bdd` workflows |
 | **MCP server** | [`ferridriver-mcp`](https://crates.io/crates/ferridriver-mcp) + `ferridriver mcp` | 13-tool MCP server over stdio or Streamable HTTP with `run_script` and WebMCP tool discovery |

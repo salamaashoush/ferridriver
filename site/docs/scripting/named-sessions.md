@@ -35,7 +35,7 @@ The few dedicated protocol verbs exist only for streaming work that scripts cann
 
 | Responsibility | Client (`ferridriver run`) | Host (`ferridriver session open`) |
 |----------------|----------------------------|-----------------------------------|
-| Bundling (Rolldown, TypeScript) | Yes | — |
+| Module-graph compilation (Oxc / `ferrijs-bundle`, TypeScript) | Yes | — |
 | Bytecode compilation | — | Yes |
 | Browser, pages, and cookies | — | Yes |
 | `scriptRoot` / `artifactsRoot` & `fs` execution | — | Yes |

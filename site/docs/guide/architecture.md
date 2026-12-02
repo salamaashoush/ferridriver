@@ -99,7 +99,7 @@ See [Backends](/concepts/backends) for guidance on choosing a backend or browser
 
 Every test — Rust `#[ferritest]`, parameterized `#[ferritest_each]`, TypeScript `ferridriver test` specs, and Gherkin scenarios — flows through one execution pipeline: `TestRunner::run()`.
 
-- `ferridriver-testjs` bundles TypeScript specs with rolldown, compiles them to QuickJS bytecode once (persisted in a content-hashed disk cache), and translates them into a `TestPlan`.
+- `ferridriver-testjs` compiles TypeScript spec graphs with Oxc (`ferrijs-bundle`) into QuickJS bytecode once (persisted in a content-hashed disk cache), and translates them into a `TestPlan`.
 - `ferridriver-bdd` parses `.feature` files into the same `TestPlan` and executes Rust or QuickJS-backed step bodies inside the same workers.
 
 ```mermaid

@@ -404,10 +404,10 @@ export default defineConfig({
 
 ## TypeScript config (`ferridriver.config.ts`)
 
-`.ts` and `.js` configs are standard config formats, not a separate code path. They hold the exact same document schema as `ferridriver.toml`, bundle through the same Rolldown → QuickJS pipeline (so you can import local helpers with zero build step), and layer cleanly with document configs.
+`.ts` and `.js` configs are standard config formats, not a separate code path. They hold the exact same document schema as `ferridriver.toml`, compile through the same Oxc (`ferrijs-bundle`) → QuickJS pipeline (so you can import local helpers with zero build step), and layer cleanly with document configs.
 
 :::info Zero JS overhead for TOML/YAML/JSON configs
-If your config stack contains only document files (`ferridriver.toml`, `.yaml`, `.json`), Ferridriver never initializes Rolldown or QuickJS — keeping Rust-only test startup fast (+2.1 ms above process floor for document configs vs. +4.9 ms for module configs).
+If your config stack contains only document files (`ferridriver.toml`, `.yaml`, `.json`), Ferridriver never initializes Oxc or QuickJS — keeping Rust-only test startup fast (+2.1 ms above process floor for document configs vs. +4.9 ms for module configs).
 :::
 
 :::warning Bootstrap-only settings
@@ -603,7 +603,7 @@ timeout = 600   # does not inherit maxDiffPixelRatio above
 
 ## Bundler
 
-`[bundler]` controls how Rolldown resolves and transforms JS/TS imports across spec files, BDD steps, extensions, and `ferridriver run` scripts. Place `[bundler]` in a document config (`ferridriver.toml`, `.yaml`, or `.json`).
+`[bundler]` controls how Oxc (`ferrijs-bundle` / `oxc_resolver`) resolves and transforms JS/TS imports across spec files, BDD steps, extensions, and `ferridriver run` scripts. Place `[bundler]` in a document config (`ferridriver.toml`, `.yaml`, or `.json`).
 
 ```toml title="ferridriver.toml"
 [bundler]

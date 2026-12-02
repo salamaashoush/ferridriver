@@ -7,7 +7,7 @@ description: Unified Playwright-shaped test runner for TypeScript specs, Rust te
 
 Ferridriver ships a unified, Playwright-shaped test runner built in Rust. It executes the same worker pool, fixture lifecycle, auto-retrying assertions, tracing, and reporting pipeline across every authoring style:
 
-- **TypeScript & JS specs** (`ferridriver test`, `@ferridriver/test`) — zero Node.js or Bun required; Rolldown bundles specs into cached QuickJS bytecode.
+- **TypeScript & JS specs** (`ferridriver test`, `@ferridriver/test`) — zero Node.js or Bun required; Oxc (`ferrijs-bundle`) compiles specs into cached QuickJS bytecode.
 - **Rust tests** (`#[ferritest]`, `ferridriver-test`) — native `cargo test` and `ferridriver rust-test` harnesses with shared domain types and in-process servers.
 - **BDD / Gherkin** (`ferridriver bdd`) — `.feature` files backed by Rust or JavaScript / TypeScript step definitions.
 - **Plain scripts** (`scriptMatch`) — zero-boilerplate top-level `await` checks with `page`, `expect`, and `test` already in scope.

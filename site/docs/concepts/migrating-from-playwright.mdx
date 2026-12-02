@@ -31,7 +31,7 @@ You do **not** have to rewrite your TypeScript suite to adopt ferridriver. Choos
 
 ## Path 1: Run existing Playwright TypeScript suites directly
 
-`ferridriver test` bundles `.spec.ts` / `.test.ts` files with rolldown and executes them on the embedded QuickJS engine — no Node.js process per worker.
+`ferridriver test` compiles `.spec.ts` / `.test.ts` files with Oxc (`ferrijs-bundle`) and executes them on the embedded QuickJS engine — no Node.js process per worker.
 
 `@playwright/test` and `playwright/test` are **already resolved natively** by `ferridriver test` with zero `--module-alias` flag required. Existing specs importing from `@playwright/test` run as-is:
 
@@ -52,7 +52,7 @@ For custom aliases in `ferridriver.toml`:
 
 ### Porting `playwright.config.ts` to `ferridriver.config.ts`
 
-TypeScript config files (`ferridriver.config.ts` or `--config <file>.ts`) are evaluated natively through rolldown + QuickJS and export a `FerridriverConfig` object shaped as `{ test: { ... } }`. Because Playwright's config places runner keys at the top level, wrap those top-level keys under `test:` when porting a `playwright.config.ts`:
+TypeScript config files (`ferridriver.config.ts` or `--config <file>.ts`) are evaluated natively through Oxc (`ferrijs-bundle`) + QuickJS and export a `FerridriverConfig` object shaped as `{ test: { ... } }`. Because Playwright's config places runner keys at the top level, wrap those top-level keys under `test:` when porting a `playwright.config.ts`:
 
 ```ts title="ferridriver.config.ts"
 import { defineConfig } from '@ferridriver/test';

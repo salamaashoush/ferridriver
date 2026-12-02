@@ -162,7 +162,7 @@ test('applies promo code with mocked pricing API', async ({ page }) => {
         tone: 'pass',
       },
       {
-        text: '  Rolldown + QuickJS · 1 passed · no Node or Bun required',
+        text: '  Oxc + QuickJS · 1 passed · no Node or Bun required',
         tone: 'muted',
       },
     ],
@@ -239,7 +239,7 @@ export const PROOF_METRICS: ProofMetric[] = [
   {
     value: '1.5–1.9×',
     label: 'Suite Throughput',
-    detail: 'Faster suite wall-time vs Playwright · 76% less RAM',
+    detail: 'Faster full DOM suites · up to 58× dispatch · 77% less RAM',
   },
   {
     value: '281 Crates',
@@ -301,7 +301,7 @@ async fn signs_in(
     title: 'Playwright / TypeScript',
     tagline: 'Run Playwright-authored specs with zero Node.js in the loop.',
     description:
-      'Rolldown bundles TypeScript specs in milliseconds and QuickJS workers execute them directly on top of the Rust engine. Keep your familiar test(), expect(), fixtures, and page.route() API — or import @ferridriver/node via NAPI-RS.',
+      'Oxc compiles TypeScript specs in milliseconds and QuickJS workers execute them directly on top of the Rust engine. Keep your familiar test(), expect(), fixtures, and page.route() API — or import @ferridriver/node via NAPI-RS.',
     highlights: [
       'Drop-in @ferridriver/test and Playwright-compatible spec execution',
       'Thread + QuickJS workers avoid Node.js per-worker memory overhead',
@@ -477,6 +477,45 @@ export const RUST_FRAMEWORKS: RustFrameworkCard[] = [
   },
 ];
 
+export const BENCHMARK_RUST: BenchmarkRow[] = [
+  {
+    label: 'Runner dispatch (96 tests, no fixtures, 4w)',
+    note: 'M5 Max 18-core · compiled #[ferritest] binary vs Playwright 1.65.2',
+    ferriDisplay: '11.6 ms',
+    pwDisplay: '672 ms',
+    ferriValue: 11.6,
+    pwValue: 672,
+    ratioBadge: '57.9× faster',
+  },
+  {
+    label: '96 hermetic DOM tests (4 workers)',
+    note: 'M5 Max 18-core · identical chrome-headless-shell-1255 · fullyParallel',
+    ferriDisplay: '1,567 ms',
+    pwDisplay: '2,439 ms',
+    ferriValue: 1567,
+    pwValue: 2439,
+    ratioBadge: '1.56× faster',
+  },
+  {
+    label: '96 hermetic DOM tests (12 workers)',
+    note: 'M5 Max 18-core · 12 parallel workers · identical chrome-headless-shell-1255',
+    ferriDisplay: '1,195 ms',
+    pwDisplay: '2,149 ms',
+    ferriValue: 1195,
+    pwValue: 2149,
+    ratioBadge: '1.80× faster',
+  },
+  {
+    label: 'Peak process-tree RSS (96 DOM tests, 4w)',
+    note: '4.40× less RAM · native Rust harness + browsers summed',
+    ferriDisplay: '584 MB',
+    pwDisplay: '2.57 GB',
+    ferriValue: 584,
+    pwValue: 2570,
+    ratioBadge: '77% less RAM',
+  },
+];
+
 export const BENCHMARK_SUITES: BenchmarkRow[] = [
   {
     label: 'Runner dispatch (96 tests, no fixtures, 4w)',
@@ -576,9 +615,9 @@ export const WHY_TEAMS_SWITCH: SwitchReason[] = [
       'Run Rust tests, TypeScript specs, Gherkin BDD, codegen, trace viewer, and an MCP server from a single executable.',
   },
   {
-    title: 'Up to 23× faster dispatch & 76% less RAM',
+    title: 'Up to 58× faster dispatch & 77% less RAM',
     detail:
-      'Thread-pooled QuickJS workers scale cleanly across 12+ cores without per-worker Node.js process overhead.',
+      'Compiled #[ferritest] binaries hit 11.6 ms dispatch (58×) and thread-pooled QuickJS TS hits 29 ms (23×) with 4× lower peak memory.',
   },
   {
     title: 'Drop-in Playwright & playwright-bdd APIs',

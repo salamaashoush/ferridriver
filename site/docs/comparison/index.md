@@ -87,18 +87,18 @@ A smaller MCP tool surface reduces per-turn prompt token overhead because every 
 
 All figures below come directly from the reproducible harnesses documented in [`BENCHMARKING.md`](https://github.com/salamaashoush/ferridriver/blob/main/BENCHMARKING.md) (`scripts/bench-vs-playwright.sh`). Both tools drive the exact same `chromium_headless_shell-1255` binary with identical `fullyParallel` and worker settings, interleaved after warmup.
 
-### Whole-suite A/B (`ferridriver test` vs `playwright test`)
+### Whole-suite 3-way A/B (`Rust #[ferritest]` vs `ferridriver test` vs `playwright test`)
 
-Measured on Apple M5 Max (18-core), `ferridriver 0.8.1` (`release-fast`, `cdp-pipe`) vs `Playwright 1.65.2`, identical `chromium_headless_shell-1255`, `fullyParallel` on both sides, medians of 5 interleaved runs after warmup:
+Measured on Apple M5 Max (18-core), `ferridriver 0.8.1` (release `#[ferritest]` binary and `ferridriver test` on `cdp-pipe`) vs `Playwright 1.65.2` (Node.js), driving the identical `chromium_headless_shell-1255` binary with `fullyParallel` on every runner, medians of 5 runs after warmup:
 
-| Workload | Ferridriver | Playwright | Speedup / Savings (median) |
-|----------|-------------|------------|----------------------------|
-| Runner dispatch (96 tests, no fixtures, 4w) | **29 ms** | 672 ms | **23.2× faster** |
-| 96 hermetic DOM tests (4 workers) | **1,616 ms** | 2,439 ms | **1.51× faster** |
-| 96 hermetic DOM tests (12 workers) | **1,160 ms** | 2,149 ms | **1.85× faster** |
-| Peak process-tree RSS (96 DOM tests, 4w) | **604 MB** | 2.57 GB | **4.25× less RAM (76% less memory)** |
+| Workload | `Rust #[ferritest]` | `ferridriver test` (TS/QuickJS) | `Playwright 1.65.2` (Node.js) |
+|----------|---------------------|----------------------------------|-------------------------------|
+| Runner dispatch (96 tests, no fixtures, 4w) | **11.6 ms** (57.9× faster) | **29 ms** (23.2× faster) | 672 ms |
+| 96 hermetic DOM tests (4 workers) | **1,567 ms** (1.56× faster) | **1,616 ms** (1.51× faster) | 2,439 ms |
+| 96 hermetic DOM tests (12 workers) | **1,195 ms** (1.80× faster) | **1,160 ms** (1.85× faster) | 2,149 ms |
+| Peak process-tree RSS (96 DOM tests, 4w) | **584 MB** (77% less RAM) | **604 MB** (76% less RAM) | 2.57 GB |
 
-Because each Ferridriver worker is an in-process thread + QuickJS VM rather than a full Node.js process, memory stays dramatically lower (**604 MB** vs **2.57 GB**) and throughput continues scaling cleanly at 12 workers (**1,160 ms** vs **2,149 ms**).
+Compiled `#[ferritest]` binaries eliminate JS runtime startup altogether (**11.6 ms** dispatch, **584 MB** peak RSS), while `ferridriver test` runs each TypeScript worker as an in-process thread + QuickJS VM (**29 ms** dispatch, **604 MB** peak RSS) instead of spawning a full Node.js process per worker (**2.57 GB**). Both Ferridriver surfaces scale cleanly to 12 workers (**1,195 ms** / **1,160 ms** vs **2,149 ms**).
 
 ### Per-operation median latency
 
@@ -112,4 +112,4 @@ Measured on Apple M5 Max (18-core), `ferridriver 0.8.1` vs `Playwright 1.65.2`, 
 | `locator.allTextContents()` (20 rows) | **0.28 ms** | 0.88 ms | **3.2× faster** |
 | `page.screenshot()` | **16.7 ms** | 33.3 ms | **2.0× faster** |
 
-Once tests touch the browser, fresh renderer startup and Blink's first layout are paid by Chromium itself regardless of driver — which is why full browser-bound suites land around **1.51×–1.85×** faster (4–12 workers) alongside **23.2×** faster runner dispatch and **76% less memory**.
+Once tests touch the browser, fresh renderer startup and Blink's first layout are paid by Chromium itself regardless of driver — which is why full browser-bound suites land around **1.51×–1.85×** faster (4–12 workers) alongside up to **57.9×** faster runner dispatch and **76%–77% less memory**.

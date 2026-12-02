@@ -194,7 +194,7 @@ The `markdown` reporter writes `report.md` and automatically appends the same su
 
 ## Custom reporters
 
-Any reporter name that is not a built-in is resolved as a TypeScript or JavaScript module path (relative to the working directory, then `testDir`). Its default export is bundled through Rolldown → QuickJS and constructed once per run with the entry's options plus `configDir` and `outputDir`.
+Any reporter name that is not a built-in is resolved as a TypeScript or JavaScript module path (relative to the working directory, then `testDir`). Its default export is compiled through Oxc (`ferrijs-bundle`) → QuickJS and constructed once per run with the entry's options plus `configDir` and `outputDir`.
 
 ```toml title="ferridriver.toml"
 [[test.reporter]]

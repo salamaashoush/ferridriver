@@ -397,12 +397,12 @@ Ferridriver's **163 built-in steps** (`crates/ferridriver-bdd/src/steps/`) merge
 
 ```ts title="steps/imports.ts"
 import { createBdd } from 'playwright-bdd';       // served natively by runtime
-import { helper } from './helpers.js';            // bundled by Rolldown
-import * as utils from '../shared/utils.ts';      // TypeScript bundled by Rolldown
-import semver from 'semver';                      // node_modules bundled by Rolldown
+import { helper } from './helpers.js';            // compiled by Oxc (ferrijs-bundle)
+import * as utils from '../shared/utils.ts';      // TypeScript compiled by Oxc (ferrijs-bundle)
+import semver from 'semver';                      // node_modules resolved by Oxc (ferrijs-bundle)
 ```
 
-- **Bundled ESM `import`:** Local `.ts`/`.js` files and packages installed in `node_modules` are resolved and tree-shaken by Rolldown at startup, then cached as QuickJS bytecode.
+- **Compiled ESM `import`:** Local `.ts`/`.js` files and packages installed in `node_modules` are resolved and compiled by Oxc (`ferrijs-bundle`) at startup, then cached as QuickJS bytecode.
 - **Native built-ins (`import` and `require`):** Specifiers served by the runtime (`playwright-bdd`, `@cucumber/cucumber`, `cucumber`, `@ferridriver/test`, `@playwright/test`, `ferridriver`, and supported `node:*` modules) are resolved natively via both ESM `import` and CommonJS `require()`.
 - **No dynamic Node.js loader:** Outside bundled modules and the native built-in table, there is no runtime filesystem `require()` loader.
 

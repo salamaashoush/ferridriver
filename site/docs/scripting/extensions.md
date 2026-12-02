@@ -233,7 +233,7 @@ After editing an extension file on disk, call `ferridriver_extensions` with `{ "
 
 - **`activate()` / `onLoad()` hooks:** ES module top-level evaluation already serves as your initialization hook.
 - **Custom load ordering:** Files sort deterministically by path; cross-file ordering is not configurable.
-- **Implicit cross-plugin state bus:** Share helpers via standard ES `import` statements (Rolldown deduplicates shared modules).
+- **Implicit cross-plugin state bus:** Share helpers via standard ES `import` statements (Oxc / `ferrijs-bundle` deduplicates shared modules).
 - **Ordered middleware pipeline:** Not shipped; use [Capabilities](/scripting/capabilities) for policy enforcement.
 
 ## Next

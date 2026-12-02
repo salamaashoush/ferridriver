@@ -120,7 +120,7 @@ Relative paths resolve under `artifacts_root`; absolute paths are used as writte
 
 ## `require.resolve`
 
-Resolves modules relative to the calling file — even after Rolldown bundling, by mapping the call site back through source maps:
+Resolves modules relative to the calling file — even after Oxc (`ferrijs-bundle`) compilation, by mapping the call site back through source maps:
 
 ```ts title="resolve-usage.ts"
 require.resolve("./reporter");        // absolute path with extension
@@ -132,7 +132,7 @@ Throws `Cannot find module '<specifier>' from <dir>` when unresolved. The `{ pat
 
 ## Absent by design
 
-- `module`, `__dirname`, and `__filename` — no CommonJS runtime (Rolldown handles `require` at bundle time; runtime `require` serves native builtins).
+- `module`, `__dirname`, and `__filename` — no CommonJS runtime (Oxc / `ferrijs-bundle` handles static `require` at compile time; runtime `require` serves native builtins).
 - Low-level Node networking and threading modules (`cluster`, `http`, `https`, `net`, `tls`, `dgram`, `dns`, `vm`, `worker_threads`).
 - Browser DOM globals (`window`, `document`, `localStorage`) — these live inside `page.evaluate(...)`, not in runner script scope.
 

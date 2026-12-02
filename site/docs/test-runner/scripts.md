@@ -30,7 +30,7 @@ Each script executes as a single test titled after its filename without extensio
 
 Plain scripts participate in the entire runner lifecycle: configured traces, video, screenshots, retries, `--repeat-each`, projects, reporters, and automatic fixtures contributed by extensions via `defineFixtures`. Every browser call records a `pw:api` step, and `test.step()` groups steps cleanly in reports and traces.
 
-Each script bundles independently with Rolldown, so stack traces and steps point directly to your source file and line numbers. Scripts are evaluated fresh on each attempt and repetition — never during collection — so `ferridriver test --list` compiles scripts without executing them.
+Each script compiles independently with Oxc (`ferrijs-bundle`), so stack traces and steps point directly to your source file and line numbers. Scripts are evaluated fresh on each attempt and repetition — never during collection — so `ferridriver test --list` compiles scripts without executing them.
 
 ## Discovery rules
 

@@ -153,7 +153,7 @@ ferridriver bdd [FEATURE_GLOB...] [--tags EXPR] [--steps GLOB]...
 
 Runs Gherkin `.feature` files (including `path:line` targeting for individual scenarios or Scenario Outline rows) through the same test runner as `ferridriver test` — so `--ui`, `--debug`, `--watch`, `--shard`, `--project`, `-j`/`--workers`, `-u`/`--update-snapshots`, `--reporter`, and all browser flags work identically.
 
-`--steps` loads JavaScript / TypeScript step-definition globs (repeatable; overrides `[test].steps`, defaulting to `steps/**/*.{js,ts}` and `step_definitions/**/*.{js,ts}`). Files are bundled with Rolldown and executed in the embedded QuickJS runtime alongside the built-in Rust step library.
+`--steps` loads JavaScript / TypeScript step-definition globs (repeatable; overrides `[test].steps`, defaulting to `steps/**/*.{js,ts}` and `step_definitions/**/*.{js,ts}`). Files are compiled with Oxc (`ferrijs-bundle`) and executed in the embedded QuickJS runtime alongside the built-in Rust step library.
 
 ## `ferridriver rust-test`
 

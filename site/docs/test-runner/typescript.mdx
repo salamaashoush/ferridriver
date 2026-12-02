@@ -7,7 +7,7 @@ import { Tab, Tabs } from '@rspress/core/theme';
 
 # TypeScript & JS specs
 
-Run Playwright-style TypeScript and JavaScript test suites directly with `ferridriver test` — no Node.js, npm, or Bun installation required. Ferridriver bundles your specs with Rolldown and executes them inside an embedded QuickJS runtime backed by a content-addressed bytecode cache.
+Run Playwright-style TypeScript and JavaScript test suites directly with `ferridriver test` — no Node.js, npm, or Bun installation required. Ferridriver compiles your specs with its pure-Rust Oxc (`ferrijs-bundle`) compiler and executes them inside an embedded QuickJS runtime backed by a content-addressed bytecode cache.
 
 ## Quickstart
 

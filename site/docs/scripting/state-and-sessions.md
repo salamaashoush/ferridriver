@@ -89,7 +89,7 @@ See [BDD JS / TS API](/bdd/javascript-api) for World and hook details.
 
 ## Sharing code via ES imports
 
-Share helpers and in-memory caches across extensions with normal ES `import` statements rather than relying on `globalThis`. Rolldown deduplicates imported modules so every extension sees the same module instance:
+Share helpers and in-memory caches across extensions with normal ES `import` statements rather than relying on `globalThis`. The Oxc (`ferrijs-bundle`) module-graph compiler deduplicates imported modules so every extension sees the same module instance:
 
 ```ts title="shared/state.ts"
 export const cache = new Map<string, unknown>();

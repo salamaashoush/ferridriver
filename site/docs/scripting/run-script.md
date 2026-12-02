@@ -23,7 +23,7 @@ description: Parameters, return payloads, globals, and configuration for executi
 Pass either `source` (inline JavaScript) or `path` (path to a `.js`, `.mjs`, `.ts`, `.tsx`, `.mts`, or `.cts` file — relative to `script_root` or absolute) — never both.
 
 - **Inline `source`** runs inside an async IIFE: top-level `await` works, and `return <value>` sets the script result.
-- **Module `path`** (any TypeScript file, or any file with top-level `import` / `export`) is bundled with Rolldown and executed as an ES module whose `default` export is the result. Plain `.js` files without `import` / `export` keep the `return <value>` convention. Relative paths resolve against `script_root`; absolute paths are used as written.
+- **Module `path`** (any TypeScript file, or any file with top-level `import` / `export`) is compiled with Oxc (`ferrijs-bundle`) and executed as an ES module whose `default` export is the result. Plain `.js` files without `import` / `export` keep the `return <value>` convention. Relative paths resolve against `script_root`; absolute paths are used as written.
 - **`code_language`** optionally records every browser action performed by the script and returns reproducing lines in `"ts"`, `"rust"`, or `"gherkin"` under the response's `code` array.
 
 :::warning Prevent prompt injection with `args`
@@ -123,7 +123,7 @@ import { commands, fs, vars, defineTool, tools, bdd } from 'ferridriver';
 import { Given, When, Then } from '@cucumber/cucumber';
 ```
 
-When using `path` with a `.ts` or ESM file on disk, Rolldown bundles local imports and `node_modules` dependencies before loading the module into QuickJS. Inline `source` strings do not resolve arbitrary `node_modules` at runtime.
+When using `path` with a `.ts` or ESM file on disk, Oxc (`ferrijs-bundle`) resolves and compiles local imports and `node_modules` dependencies before loading the module into QuickJS. Inline `source` strings do not resolve arbitrary `node_modules` at runtime.
 
 ## Examples
 

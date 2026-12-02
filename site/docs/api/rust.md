@@ -25,7 +25,7 @@ Ferridriver `v0.8.1` is organized into **29 publishable crates** on [crates.io](
 | Crate | docs.rs | Purpose |
 |-------|---------|---------|
 | [`ferridriver-mcp`](https://crates.io/crates/ferridriver-mcp) | [docs](https://docs.rs/ferridriver-mcp/0.8.1) | Model Context Protocol server (`McpServer`, stdio and Streamable HTTP transports, extension router) |
-| [`ferridriver-script`](https://crates.io/crates/ferridriver-script) | [docs](https://docs.rs/ferridriver-script/0.8.1) | Sandboxed QuickJS scripting runtime, Rolldown bundler, bytecode cache, and Playwright-shaped JS bindings |
+| [`ferridriver-script`](https://crates.io/crates/ferridriver-script) | [docs](https://docs.rs/ferridriver-script/0.8.1) | Sandboxed QuickJS scripting runtime, pure-Rust Oxc (`ferrijs-bundle`) compiler, bytecode cache, and Playwright-shaped JS bindings |
 | [`ferridriver-testjs`](https://crates.io/crates/ferridriver-testjs/0.8.1) | [docs](https://docs.rs/ferridriver-testjs/0.8.1) | TypeScript / JavaScript `@ferridriver/test` front-end for the native test runner |
 | [`ferridriver-codegen`](https://crates.io/crates/ferridriver-codegen) | [docs](https://docs.rs/ferridriver-codegen/0.8.1) | Interactive action recorder, locator picker, and TypeScript / Rust / Gherkin emitters |
 | [`ferridriver-adb`](https://crates.io/crates/ferridriver-adb) | [docs](https://docs.rs/ferridriver-adb/0.8.1) | ADB wire-protocol client and Android UI Automator driver |

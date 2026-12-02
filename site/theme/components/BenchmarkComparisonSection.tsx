@@ -2,15 +2,21 @@ import { Link } from '@rspress/core/theme';
 import { useState } from 'react';
 import {
   BENCHMARK_PER_OP,
+  BENCHMARK_RUST,
   BENCHMARK_SUITES,
   WHY_TEAMS_SWITCH,
 } from '../data/landingData';
 
-type BenchView = 'suite' | 'per-op';
+type BenchView = 'rust' | 'suite' | 'per-op';
 
 export function BenchmarkComparisonSection() {
-  const [view, setView] = useState<BenchView>('suite');
-  const rows = view === 'suite' ? BENCHMARK_SUITES : BENCHMARK_PER_OP;
+  const [view, setView] = useState<BenchView>('rust');
+  const rows =
+    view === 'rust'
+      ? BENCHMARK_RUST
+      : view === 'suite'
+        ? BENCHMARK_SUITES
+        : BENCHMARK_PER_OP;
 
   return (
     <section className="fd-section fd-section-alt" id="benchmarks">
@@ -21,10 +27,10 @@ export function BenchmarkComparisonSection() {
             Built to outrun Node. Engineered to scale.
           </h2>
           <p className="fd-section-desc">
-            Identical specs, identical <code>chrome-headless-shell</code>{' '}
-            binary, <code>fullyParallel</code> on both sides — dramatically
-            faster wall-time and 76% less memory because threads and QuickJS
-            replace heavy per-worker Node processes.
+            Identical workloads, identical <code>chrome-headless-shell</code>{' '}
+            binary, <code>fullyParallel</code> on both sides — up to 58× faster
+            dispatch, 1.5–1.9× faster DOM suites, and up to 77% less memory
+            across native Rust and QuickJS workers.
           </p>
         </div>
 
@@ -40,11 +46,20 @@ export function BenchmarkComparisonSection() {
                 <button
                   type="button"
                   role="tab"
+                  aria-selected={view === 'rust'}
+                  className={`fd-seg-btn${view === 'rust' ? ' is-active' : ''}`}
+                  onClick={() => setView('rust')}
+                >
+                  Rust #[ferritest]
+                </button>
+                <button
+                  type="button"
+                  role="tab"
                   aria-selected={view === 'suite'}
                   className={`fd-seg-btn${view === 'suite' ? ' is-active' : ''}`}
                   onClick={() => setView('suite')}
                 >
-                  Whole-Suite A/B
+                  TS Suite A/B
                 </button>
                 <button
                   type="button"
@@ -126,9 +141,10 @@ export function BenchmarkComparisonSection() {
             </div>
 
             <p className="fd-bench-footnote">
-              ferridriver 0.8.1 vs Playwright 1.65.2 · Apple M5 Max (18-core) ·
-              identical <code>chrome-headless-shell-1255</code> · n=5
-              interleaved medians (suite) / n=25 medians (per-op).
+              ferridriver 0.8.1 (release <code>#[ferritest]</code> &amp; QuickJS
+              TS) vs Playwright 1.65.2 · Apple M5 Max (18-core) · identical{' '}
+              <code>chrome-headless-shell-1255</code> · n=5 medians after warmup
+              (suites) / n=25 medians (per-op).
             </p>
           </div>
 
