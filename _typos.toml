@@ -50,6 +50,8 @@ unparseable = "unparseable"
 udid = "udid"
 # COSE is CBOR Object Signing and Encryption, the key format WebAuthn uses
 cose = "cose"
+# `ratatui` is the Rust TUI crate name
+ratatui = "ratatui"
 
 [default.extend-identifiers]
 # Intentional misspelling in Playwright-ported code

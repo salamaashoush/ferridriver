@@ -11,16 +11,36 @@ compiled in, so they work offline with no npm install.
 ferridriver [GLOBAL FLAGS] <SUBCOMMAND> [ARGS]
 ```
 
-| Subcommand           | Purpose |
-|----------------------|---------|
-| `ferridriver mcp`    | Run the MCP server (stdio or HTTP) for AI agents |
-| `ferridriver bdd`    | Run Gherkin features (Rust and / or JS / TS step bodies) |
-| `ferridriver test`   | Wrap `cargo nextest` / `cargo test` for Rust unit and integration tests |
-| `ferridriver run`    | Execute a JavaScript / TypeScript script with Playwright-style bindings |
-| `ferridriver install`| Download browser binaries into the local cache |
-| `ferridriver codegen`| Record interactions in a headed browser or a live session; emit a script or a spec |
-| `ferridriver trace`  | Read a recorded trace: open it in the viewer, print it, list them |
+| Subcommand                | Purpose |
+|---------------------------|---------|
+| `ferridriver init`        | Scaffold a new TypeScript, BDD, or Rust (`--rust`) test project |
+| `ferridriver mcp`         | Run the MCP server (stdio or HTTP) for AI agents |
+| `ferridriver test`        | Run TypeScript / JavaScript Playwright-style specs (`*.spec.ts`, `*.test.ts`) without Node |
+| `ferridriver rust-test`   | Run Rust `#[ferritest]` harnesses and Cargo tests (`cargo test` / `cargo nextest`) |
+| `ferridriver bdd`         | Run Gherkin features (Rust and / or JS / TS step bodies) |
+| `ferridriver run`         | Execute a JavaScript / TypeScript script with Playwright-style bindings |
+| `ferridriver install`     | Download browser binaries into the local cache |
+| `ferridriver codegen`     | Record interactions in a headed browser or a live session; emit a script or a spec |
+| `ferridriver trace`       | Read a recorded trace: open it in the viewer, print it, list them |
 | `ferridriver merge-reports` | Fold several shards' `blob` reports into one report |
+
+## `ferridriver init`
+
+```
+ferridriver init [DIR] [--rust | --ts | --bdd] [--config-format toml|yaml|json] [--force]
+```
+
+Scaffolds a ready-to-run project in `DIR` (defaults to the current directory):
+
+- **`--rust`:** scaffolds a Rust E2E integration test harness (`tests/e2e.rs`
+  with `#[ferritest]` + `ferridriver_test::main!()`), `ferridriver.toml`, and
+  prints the `Cargo.toml` `[[test]]` / `[dev-dependencies]` snippet.
+  Auto-selected when `Cargo.toml` is present unless `--ts` or `--bdd` is passed.
+- **`--ts` (alias `--js`):** writes `ferridriver.toml`, a starter TypeScript
+  spec (`tests/example.spec.ts`), and editor type declarations (default when no
+  `Cargo.toml` is present).
+- **`--bdd`:** scaffolds `features/` and `steps/` for `ferridriver bdd`.
+- **`--force`:** overwrite files that already exist instead of skipping them.
 
 ## Codegen
 
@@ -124,12 +144,46 @@ running when the run ends.
 ## `ferridriver test`
 
 ```
-ferridriver test [FILTER] [-p PACKAGE]... [--runner nextest|cargo]
-                 [--profile PROFILE] [-- PASSTHROUGH...]
+ferridriver test [FILES...] [-g PATTERN] [-G PATTERN] [--tag NAME]
+                 [--last-failed] [--only-changed [REF]] [--list]
+                 [--retries N] [--timeout MS] [--max-failures N]
+                 [--repeat-each N] [--shuffle [SEED]] [--forbid-only]
+                 [--module-alias SPEC=MOD]... [--ui [--ui-port N]]
+                 [RUNNER FLAGS] [BROWSER FLAGS]
 ```
 
-Auto-detects `cargo-nextest` and falls back to `cargo test`. Useful in
-mixed projects where one command should drive any Rust test target.
+Runs Playwright-shaped TypeScript / JavaScript test specs (`*.spec.ts`,
+`*.test.ts`) inside the embedded QuickJS engine — no Node.js required.
+Supports `path:line` targeting, `--module-alias @playwright/test=@ferridriver/test`,
+sharding, retries, traces, and all built-in reporters.
+
+## `ferridriver rust-test`
+
+```
+ferridriver rust-test [FILTER] [-p PACKAGE]... [--test TARGET]... [--lib] [--bins]
+                      [-F FEATURES]... [--all-features] [--release] [--list]
+                      [--runner nextest|cargo] [--profile PROFILE]
+                      [--headed|--headless] [--browser NAME] [--backend BACKEND]
+                      [-j, --workers N] [-g PATTERN] [--tag NAME] [--retries N]
+                      [--timeout MS] [--trace MODE] [--video MODE]
+                      [--reporter NAME]... [--project NAME]... [--last-failed]
+                      [-u, --update-snapshots [MODE]]
+                      [--watch | --ui [--ui-port N]]
+                      [-- PASSTHROUGH...]
+```
+
+Runs Rust `#[ferritest]` harness binaries (and standard Rust test targets) via
+`cargo test` or `cargo nextest`, forwarding browser and harness flags as
+`FERRITEST_*` environment variables so non-harness unit tests in the same
+workspace ignore them cleanly.
+
+- `--test <TARGET>` selects one or more integration test binaries (for example
+  `ferridriver rust-test --test e2e --headed`), forwarded to `cargo test --test <TARGET>`.
+- `-p <PACKAGE>`, `--lib`, `--bins`, `-F/--features`, `--all-features`, and
+  `--release` pass straight through to Cargo.
+- `--watch` re-runs the command whenever a `.rs` file changes.
+- `--ui` launches the embedded Playwright UI-mode web app backed by `cargo test`
+  cycles streaming events over a Unix socket.
 
 ## `ferridriver run`
 
@@ -219,8 +273,9 @@ model for a script to read.
 ## UI mode
 
 ```
-ferridriver test --ui [--ui-port N]
-ferridriver bdd  --ui [--ui-port N] FEATURE_GLOB...
+ferridriver test      --ui [--ui-port N]
+ferridriver rust-test --ui [--ui-port N] [-p PACKAGE]... [--test TARGET]...
+ferridriver bdd       --ui [--ui-port N] FEATURE_GLOB...
 ```
 
 Serves Playwright's UI-mode app — the real one, embedded in this binary —

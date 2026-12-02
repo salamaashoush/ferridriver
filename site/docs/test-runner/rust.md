@@ -2,16 +2,28 @@
 
 Write tests with `#[ferritest]`; generate a harness with
 `ferridriver_test::main!()`; run with `cargo test`. A complete runnable
-project lives at `examples/rust-e2e` in the repository.
+project — including a full-stack in-process Axum + JSON API example — lives at
+`examples/rust-e2e` in the repository.
+
+Building a web app in Axum, Actix-web, Loco, Ferro, Leptos, Dioxus, or HTMX?
+See [Testing Rust Web Apps](/test-runner/frameworks) for copy-paste guides.
 
 ## Project layout
+
+Scaffold a Rust E2E suite in an existing Cargo project with:
+
+```bash
+ferridriver init --rust
+```
+
+Or add the harness manually:
 
 ```
 my-project/
 ├── Cargo.toml
 ├── ferridriver.toml         # optional, auto-discovered
 └── tests/
-    ├── harness.rs           # main!() — one per test binary
+    ├── e2e.rs               # main!() — one per test binary
     ├── homepage.rs
     └── login.rs
 ```
@@ -19,73 +31,152 @@ my-project/
 ## Harness
 
 ```rust
-// tests/harness.rs
+// tests/e2e.rs
 mod homepage;
 mod login;
 ferridriver_test::main!();
+```
+
+Or pass an async setup closure to `main!(|harness| ...)` to start an
+in-process web server (`AppServer::spawn_tcp` / `AppServer::spawn_std_tcp`),
+set `base_url`, and seed global fixtures before the suite runs:
+
+```rust
+// tests/e2e.rs
+use ferridriver_test::prelude::*;
+
+mod homepage;
+mod login;
+
+ferridriver_test::main!(|harness| async move {
+    let server = AppServer::spawn_tcp(|listener, shutdown| async move {
+        axum::serve(listener, my_app::router())
+            .with_graceful_shutdown(shutdown)
+            .await
+    })
+    .await?;
+
+    let code = harness
+        .base_url(server.base_url())
+        .fixture("api_token", "test-secret".to_string())
+        .run()
+        .await;
+
+    server.shutdown().await;
+    Ok::<_, TestFailure>(code)
+});
 ```
 
 ```toml
 # Cargo.toml
 [[test]]
 name = "e2e"
-path = "tests/harness.rs"
 harness = false
 
 [dev-dependencies]
-ferridriver-test = "0.5"
+ferridriver-test = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread"] }
 ```
 
-## Tests and fixture parameters
+## Tests, return types, and fixture parameters
 
-`#[ferritest]` functions declare what they need as parameters: `Arc<T>`
-parameters resolve the fixture named after the parameter, and a
-`TestContext` parameter gives dynamic access (`ctx.get::<T>("name")`).
+`#[ferritest]` functions declare what they need as parameters: `&T` or `Arc<T>`
+parameters resolve the fixture named after the parameter (or override the name
+with `#[from("fixture_name")]`), and a `TestContext` parameter gives dynamic
+access (`ctx.get::<T>("name")`).
+
+Bodies can either omit a return type (implicit `?` against `TestFailure`) or
+declare an explicit return type implementing `IntoTestResult` — including `()`,
+`ferridriver_test::Result<()>`, `anyhow::Result<()>`, or
+`Result<(), Box<dyn std::error::Error>>`:
 
 ```rust
 // tests/homepage.rs
 use ferridriver_test::prelude::*;
 
 #[ferritest]
-async fn loads_homepage(page: Arc<Page>) {
+async fn loads_homepage(page: &Page) -> ferridriver_test::Result<()> {
     page.goto("https://example.com").await?;
-    expect(&page).to_have_title("Example Domain").await?;
+    expect(page).to_have_title("Example Domain").await?;
+    expect(page.get_by_role("heading")).to_have_text("Example Domain").await?;
+    Ok(())
 }
 
 #[ferritest(retries = 2, tag = "smoke")]
-async fn login_flow(page: Arc<Page>, request: Arc<HttpClient>) {
-    request.post("/api/seed").await?;
-    page.goto("https://app.example.com/login").await?;
-    page.locator("#email").fill("user@example.com").await?;
-    page.locator("button[type=submit]").click().await?;
-    expect(&page).to_have_url("/dashboard").await?;
+async fn login_flow(page: &Page, request: &HttpClient) -> anyhow::Result<()> {
+    let seed = request.post("/api/seed").await?;
+    expect(&seed).to_be_ok()?;
+
+    step("submit credentials", || async {
+        page.goto("/login").await?;
+        page.locator("#email").fill("user@example.com").await?;
+        page.locator("button[type=submit]").click().await?;
+        Ok::<_, TestFailure>(())
+    })
+    .await?;
+
+    expect(page).to_have_url("/dashboard").await?;
+    Ok(())
 }
 ```
 
-Built-in fixtures: `page: Arc<Page>` (fresh per test),
-`context: Arc<BrowserContext>`, `browser: Arc<Browser>` (worker-shared),
-`request: Arc<HttpClient>` (worker-shared, picks up `baseURL`),
-`test_info: Arc<TestInfo>`.
+Built-in fixtures:
 
-The generated wrapper returns `Result<(), TestFailure>` and propagates
-`?` — the body can use `?` freely on anything that converts into
-`TestFailure`. Plain `assert!` / `assert_eq!` / panics are caught and
-reported as that test's failure, with the panic's backtrace attached.
+| Parameter | Type | Scope |
+|---|---|---|
+| `page` | `&Page` / `Arc<Page>` | Test — fresh page per test |
+| `context` | `&BrowserContext` / `Arc<BrowserContext>` | Test |
+| `request` | `&HttpClient` / `Arc<HttpClient>` | Test — picks up `baseURL` or a custom `base_url` fixture |
+| `test_info` | `&TestInfo` / `Arc<TestInfo>` | Test — retry index, output dir, attachments |
+| `browser` | `&Browser` / `Arc<Browser>` | Worker — shared across the worker's tests |
+
+Plain `assert!` / `assert_eq!` / panics are caught and reported as that test's
+failure, with the panic's backtrace attached. Standard Rust `#[ignore]`,
+`#[ignore = "reason"]`, `#[should_panic]`, and
+`#[should_panic(expected = "...")]` attributes work on `#[ferritest]` and
+`#[ferritest_each]` functions:
+
+```rust
+#[ferritest]
+#[ignore = "requires staging credentials"]
+async fn staging_oauth(page: &Page) -> ferridriver_test::Result<()> {
+    page.goto("https://staging.example.com/oauth").await?;
+    Ok(())
+}
+
+#[ferritest]
+#[should_panic(expected = "invalid role")]
+async fn panics_on_invalid_state() {
+    panic!("invalid role");
+}
+```
 
 ## Driving the browser
 
 Every option-taking operation is a deferred action: await it directly for
 defaults, or chain option setters first — no `None` arguments, no option
-structs at call sites.
+structs at call sites. Timeouts accept untyped millisecond literals (`2_000`)
+or a `Duration`:
 
 ```rust
-page.goto(url).wait_until(LoadState::NetworkIdle).timeout(Duration::from_secs(10)).await?;
+page.goto(url).wait_until(LoadState::NetworkIdle).timeout(10_000).await?;
 page.get_by_role("button").name("Save").click().await?;
 locator.click().button(MouseButton::Right).position((8.0, 8.0)).await?;
+page.wait_for_url("**/dashboard").timeout(5_000).await?;
 let png = page.screenshot().full_page(true).await?;
 
 // Typed evaluate: serde on both sides.
 let count: u32 = page.eval("() => document.images.length").await?;
+
+// Network mocking with ergonomic JSON responses.
+page.route(
+    UrlMatcher::glob("**/api/status")?,
+    Arc::new(|route: Route| {
+        let _ = route.fulfill_json(&json!({ "ok": true }));
+    }),
+    None,
+)
+.await?;
 
 // Event waits arm before the action runs — no subscribe race.
 let (download, ()) = page.expect_download(|| page.click("#export")).await?;
@@ -93,32 +184,51 @@ let (download, ()) = page.expect_download(|| page.click("#export")).await?;
 
 ## Custom fixtures
 
-`#[fixture]` registers a scoped, dependency-injected fixture; teardown is
-declared on the returned value:
+`#[fixture]` registers a scoped, dependency-injected fixture. Fixtures can be
+infallible (`-> T` or `-> Fixture<T>`) or fallible (`-> Result<T, E>` or
+`-> Result<Fixture<T>, E>`), with optional cleanup via `.on_teardown(...)` or
+`.on_teardown_result(...)`:
 
 ```rust
 #[fixture(scope = "worker")]
-async fn db(_ctx: TestContext) -> ferridriver_test::Result<Fixture<DbHandle>> {
+async fn db() -> ferridriver_test::Result<Fixture<DbHandle>> {
     let db = DbHandle::connect().await?;
     Ok(Fixture::new(db).on_teardown(|db| async move { db.drop_schema().await; }))
 }
 
+#[fixture(scope = "test")]
+fn seeded_users() -> Vec<String> {
+    vec!["alice".into(), "bob".into()]
+}
+
 #[ferritest]
-async fn lists_users(page: Arc<Page>, db: Arc<DbHandle>) { /* ... */ }
+async fn lists_users(page: &Page, db: &DbHandle, seeded_users: &Vec<String>) {
+    /* ... */
+}
 ```
+
+See [Fixtures and hooks](/test-runner/fixtures-and-hooks) for global fixtures,
+`#[from("name")]` aliases, overridable `base_url`, and parent-module hook
+inheritance.
 
 ## Run
 
 ```bash
 cargo test --test e2e
-cargo test --test e2e -- --backend webkit -j 1
+cargo test --test e2e login_flow
+cargo test --test e2e -- --headed --backend webkit -j 1
 cargo test --test e2e -- -g smoke --retries 2
-ferridriver test --headless --grep smoke     # forwards flags as FERRITEST_* env vars
+ferridriver rust-test --test e2e --headed --grep smoke
 ```
 
 Tests run headless by default; pass `--headed` to watch them in a window.
-Under cargo-nextest a `harness = false` binary appears as a single test;
-filter inside the harness with `--grep` / `FERRITEST_GREP` instead.
+The harness understands standard libtest flags (`[FILTER...]`, `--exact`,
+`--skip`, `--ignored`, `--include-ignored`, `--list --format terse`,
+`--test-threads`), so `cargo test --test e2e my_test` works out of the box.
+`ferridriver rust-test` wraps `cargo test` / `cargo nextest` and forwards
+common runner flags (`--headed`, `--backend`, `--workers`, `--grep`, `--tag`,
+`--retries`, `--watch`, `--ui`) to harness binaries via `FERRITEST_*`
+environment variables.
 
 ## `#[ferritest]` attributes
 
@@ -126,6 +236,7 @@ filter inside the harness with `--grep` / `FERRITEST_GREP` instead.
 retries = N             # per-test retry count
 timeout = "30s"         # per-test timeout — "500ms", "30s", "5m", ...
 tag     = "smoke"       # tag for --tag filtering (repeatable)
+lock    = "db"          # named mutex across tests (`serial` = lock = "serial")
 
 skip                    # unconditional skip
 skip    = "firefox"     # conditional — browser name, platform name,
@@ -147,7 +258,7 @@ Context overrides use structured keys (Playwright's `test.use`):
 viewport = "390x844"    locale = "de-DE"       color_scheme = "dark"
 timezone_id = "..."     user_agent = "..."     device_scale_factor = 2.0
 is_mobile  has_touch  offline  java_script_enabled = false  bypass_csp
-accept_downloads  ignore_https_errors
+accept_downloads  ignore_https_errors  base_url = "..."
 use_options = r#"{...}"#   # raw-JSON escape hatch for the rest
 ```
 
@@ -158,13 +269,15 @@ use_options = r#"{...}"#   # raw-JSON escape hatch for the rest
     ("https://example.com",   "Example Domain"),
     ("https://rust-lang.org", "Rust Programming Language"),
 ], names = ["example.com", "rust-lang.org"])]
-async fn title_check(page: Arc<Page>, url: &str, title: &str) {
+async fn title_check(page: &Page, url: &str, title: &str) -> ferridriver_test::Result<()> {
     page.goto(url).await?;
-    expect(&page).to_contain_title(title).await?;
+    expect(page).to_contain_title(title).await?;
+    Ok(())
 }
 ```
 
 Generates one test per row — named after the `names` entry, or the row
 values when `names` is omitted. Fixture parameters come first; the
 remaining parameters receive the tuple elements. Every `#[ferritest]`
-attribute is accepted and applies to all rows.
+attribute (plus `#[ignore]` and `#[should_panic]`) is accepted and applies
+to all rows.

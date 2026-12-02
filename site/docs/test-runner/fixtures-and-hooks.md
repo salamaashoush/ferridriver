@@ -1,22 +1,24 @@
 # Fixtures and hooks
 
-Dependency-injected fixtures with three scopes and automatic LIFO
-teardown. Hooks attach to the suite or test lifecycle.
+Dependency-injected fixtures with three scopes (`Global`, `Worker`, `Test`)
+and automatic LIFO teardown. Hooks attach to the suite or test lifecycle and
+inherit across nested modules.
 
 ## Built-in fixtures
 
-| Name        | Scope  | Type              |
-|-------------|--------|-------------------|
-| `browser`   | Worker | `Arc<Browser>`    |
-| `context`   | Test   | `Arc<BrowserContext>` |
-| `page`      | Test   | `Arc<Page>`       |
-| `test_info` | Test   | `Arc<TestInfo>`   |
+| Name        | Scope  | Parameter type                         | Notes |
+|-------------|--------|----------------------------------------|-------|
+| `browser`   | Worker | `&Browser` or `Arc<Browser>`           | Reused across tests on the same worker |
+| `context`   | Test   | `&BrowserContext` or `Arc<BrowserContext>` | Fresh browser context per test |
+| `page`      | Test   | `&Page` or `Arc<Page>`                 | Fresh page per test (resolves `baseURL`) |
+| `request`   | Test   | `&HttpClient` or `Arc<HttpClient>`     | Fresh HTTP client per test (resolves `baseURL`) |
+| `test_info` | Test   | `&TestInfo` or `Arc<TestInfo>`         | Retry index, output dir, attachments, steps |
 
 ## Scope hierarchy
 
 ```mermaid
 flowchart TB
-  G["Global pool\nshared across all workers"] --> W["Worker pool\none per worker"]
+  G["Global pool\nshared once across all workers"] --> W["Worker pool\none per worker"]
   W --> T["Test pool\none per test"]
 
   classDef global fill:#ede9fe,stroke:#6d28d9,color:#1e1b4b
@@ -27,74 +29,57 @@ flowchart TB
   class T test
 ```
 
+- **`Global` (`FixtureScope::Global`)**: Instantiated at most once per test
+  run and shared across every worker (guarded by per-fixture setup locks so
+  concurrent workers never initialize it twice). Torn down in LIFO order after
+  all workers finish. Values can also be seeded programmatically before the run
+  via `Harness::fixture("name", value)` or `Harness::fixture_arc("name", arc)`.
+- **`Worker` (`FixtureScope::Worker`)**: One instance per parallel worker,
+  reused across all tests dispatched to that worker, torn down in LIFO order on
+  worker shutdown.
+- **`Test` (`FixtureScope::Test`, default)**: Fresh instance per test, torn
+  down in LIFO order right after the test body and `#[after_each]` hooks run.
+
 `pool.get::<T>("name")` walks the scope chain, resolves dependencies
-recursively, caches values, and registers teardown. The DAG is validated
-at startup.
+recursively, caches values, and registers teardowns. The fixture DAG and scope
+rules (for example, a worker fixture cannot depend on a test-scoped fixture)
+are validated at startup before any test executes.
 
-## Hooks
+## Injecting fixtures (`&T`, `Arc<T>`, `#[from("...")]`)
 
-All hook macros (`#[before_all]`, `#[after_all]`, `#[before_each]`,
-`#[after_each]`) take no attributes. Hook parameters resolve fixtures the
-same way tests do — a `TestContext` or typed `Arc<T>` fixture parameters.
-Suite hooks (`before_all` / `after_all`) run once per suite per worker;
-each hooks (`before_each` / `after_each`) run for every test.
+Tests, hooks, and custom fixtures declare dependencies directly in their
+parameter list:
+
+- **`&T`** (idiomatic default): borrows the resolved fixture value directly
+  (`page: &Page`, `request: &HttpClient`, `db: &SqlitePool`).
+- **`Arc<T>`**: receives the shared `Arc<T>` handle (handy when cloning into a
+  spawned task or when a custom `#[fixture]` depends on `page: Arc<Page>`).
+- **`#[from("fixture_name")]`**: binds a fixture under a different local
+  parameter name, or resolves a wildcard parameter.
+- **`ctx: TestContext`**: dynamic/lazy access (`ctx.page().await?`,
+  `ctx.request().await?`, `ctx.get::<T>("name").await?`).
 
 ```rust
-use ferridriver_test::prelude::*;
-
-#[before_all]
-async fn setup_db(ctx: TestContext) {
-    // Once per suite per worker, before any test runs.
+#[ferritest]
+async fn creates_order(
+    page: &Page,
+    request: &HttpClient,
+    #[from("seeded_users")] users: &Vec<String>,
+) -> ferridriver_test::Result<()> {
+    let resp = request.get("/api/users").await?;
+    expect(&resp).to_have_status(200)?;
+    page.goto(&format!("/users/{}", users[0])).await?;
+    expect(page.locator("h1")).to_have_text(&users[0]).await?;
+    Ok(())
 }
-
-#[after_all]
-async fn teardown_db(ctx: TestContext) {
-    // Once per suite per worker, after all tests finish.
-}
-
-#[before_each]
-async fn set_auth(context: Arc<BrowserContext>) {
-    context.add_cookies(vec![/* ... */]).await?;
-}
-
-#[after_each]
-async fn dump_logs(ctx: TestContext) {
-    // Always runs, even on failure.
-}
-```
-
-## Per-test lifecycle
-
-```mermaid
-sequenceDiagram
-  autonumber
-  participant W as Worker
-  participant S as Suite hooks
-  participant T as Test body
-  participant F as Fixtures
-
-  S->>W: beforeAll (once per worker per suite)
-  loop each test
-    W->>F: create fresh context + page
-    W->>F: inject browser, context, page, test_info
-    W->>T: beforeEach
-    W->>T: run body (timeout; 3x for slow)
-    W->>T: afterEach (runs even on failure)
-    alt test failed
-      W->>W: screenshot
-    end
-    W->>F: close context + teardown fixtures (LIFO)
-  end
-  W->>S: afterAll (on worker shutdown)
 ```
 
 ## Custom fixtures
 
-Use the `#[fixture]` attribute to register a custom value. The body takes
-a `TestContext`, returns `ferridriver_test::Result<T>`, and the value is
-shared as `Arc<T>`. Retrieve it from a test with `ctx.get::<T>("name")`.
-The function is an `async fn` when it awaits something and a plain `fn`
-otherwise.
+Use `#[fixture]` to register a custom fixture. The function may be `fn` or
+`async fn`, may take zero parameters or depend on other fixtures, and may be
+**infallible** (`-> T` or `-> Fixture<T>`) or **fallible** (`-> Result<T, E>`
+or `-> Result<Fixture<T>, E>`):
 
 ```rust
 use ferridriver_test::prelude::*;
@@ -104,53 +89,177 @@ struct AdminUser {
     email: String,
 }
 
-#[fixture(scope = "test")]
-fn admin_user(_ctx: TestContext) -> ferridriver_test::Result<AdminUser> {
-    Ok(AdminUser {
+/// Infallible test-scoped fixture — no `Result` wrapper needed.
+#[fixture]
+fn admin_user() -> AdminUser {
+    AdminUser {
         name: "admin".into(),
         email: "admin@example.com".into(),
+    }
+}
+
+/// Global fixture shared once across all workers with async LIFO teardown.
+#[fixture(scope = "global")]
+async fn api_server() -> ferridriver_test::Result<Fixture<AppServer>> {
+    let server = AppServer::spawn_tcp(|listener, shutdown| async move {
+        axum::serve(listener, my_app::router())
+            .with_graceful_shutdown(shutdown)
+            .await
     })
+    .await?;
+
+    Ok(Fixture::new(server).on_teardown(|server| async move {
+        server.shutdown().await;
+    }))
 }
 ```
+
+### Teardown: `on_teardown` and `on_teardown_result`
+
+Wrap any fixture value in `Fixture::new(value)` to attach cleanup that runs
+automatically in **reverse setup order (LIFO)** when the fixture's scope ends:
+
+- **`.on_teardown(|val: Arc<T>| async move { ... })`** — infallible async
+  cleanup.
+- **`.on_teardown_result(|val: Arc<T>| async move { ... })`** — fallible async
+  cleanup returning `Result<(), E>`. If a teardown returns `Err`, the test (for
+  test-scoped fixtures) or the run (for worker/global fixtures) fails with that
+  error, while deeper fixtures in the stack still complete their teardown in
+  LIFO order.
 
 ```rust
-#[ferritest]
-async fn shows_admin(ctx: TestContext) {
-    let user = ctx.get::<AdminUser>("admin_user").await?;
-    let page = ctx.page().await?;
-    page.goto(&format!("/users/{}", user.name)).await?;
-    expect(&page.locator("h1")).to_have_text(&user.email).await?;
+#[fixture(scope = "test")]
+async fn temp_workspace() -> ferridriver_test::Result<Fixture<std::path::PathBuf>> {
+    let dir = std::env::temp_dir().join(format!("e2e-{}", uuid::Uuid::new_v4()));
+    tokio::fs::create_dir_all(&dir).await?;
+    Ok(Fixture::new(dir).on_teardown_result(|dir| async move {
+        tokio::fs::remove_dir_all(dir.as_ref()).await
+    }))
 }
 ```
 
-`scope` is `"test"` (default), `"worker"`, or `"global"`; add `auto` to
-resolve the fixture for every test in scope, and `timeout = "10s"` to
-bound setup. Fixtures can depend on built-in or other custom fixtures —
-resolve them lazily with `ctx.get` inside the body. The fixture DAG is
-validated at startup: a cycle aborts the run before any test starts.
+### Overriding `base_url` with a fixture
+
+Both built-in `page` and `request` fixtures automatically check for a
+user-defined fixture named `base_url` returning `String`. This makes per-test
+or global in-process servers plug straight into relative URLs like
+`page.goto("/todos")` and `request.get("/api/todos")`:
+
+```rust
+#[fixture(scope = "global")]
+fn base_url(api_server: &AppServer) -> String {
+    api_server.base_url().to_owned()
+}
+```
+
+You can also define `base_url` at `scope = "test"` depending on a per-test
+server fixture so every parallel test gets its own isolated origin.
+
+### Fixture attributes
+
+- `scope = "test"` (default) | `"worker"` | `"global"`
+- `auto` — resolve this fixture automatically for every test in scope even when
+  not listed in the test's parameters (Playwright's `auto: true`).
+- `timeout = "10s"` — override setup timeout for this fixture.
+
+## Hooks
+
+All hook macros (`#[before_all]`, `#[after_all]`, `#[before_each]`,
+`#[after_each]`) take no attributes. Hook parameters resolve fixtures the same
+way tests do (`&T`, `Arc<T>`, `#[from("...")]`, or `TestContext`), and hooks
+support both implicit `?` and explicit `IntoTestResult` return types.
+
+- Suite hooks (`#[before_all]` / `#[after_all]`) run once per suite per worker.
+- Test hooks (`#[before_each]` / `#[after_each]`) run around every test.
+- **Parent-module inheritance**: hooks declared at the crate root apply to
+  every suite in the binary, and hooks declared in a parent module apply to all
+  nested child modules. `before_*` hooks execute **outermost-to-innermost** (in
+  source order within each module); `after_*` hooks execute
+  **innermost-to-outermost**.
+
+```rust
+use ferridriver_test::prelude::*;
+
+#[before_each]
+async fn set_auth(context: &BrowserContext) -> ferridriver_test::Result<()> {
+    context.add_cookies(vec![/* ... */]).await?;
+    Ok(())
+}
+
+mod billing {
+    use ferridriver_test::prelude::*;
+
+    // Runs AFTER the crate-root `set_auth` hook.
+    #[before_each]
+    async fn open_billing(page: &Page) -> ferridriver_test::Result<()> {
+        page.goto("/billing").await?;
+        Ok(())
+    }
+
+    // Runs BEFORE any parent `#[after_each]` hooks, even if the test fails.
+    #[after_each]
+    async fn capture_url(page: &Page, test_info: &TestInfo) {
+        test_info.attach("final_url", "text/plain", page.url()).await;
+    }
+
+    #[ferritest]
+    async fn shows_invoices(page: &Page) -> ferridriver_test::Result<()> {
+        expect(page.get_by_role("heading")).to_have_text("Invoices").await?;
+        Ok(())
+    }
+}
+```
+
+## Per-test lifecycle
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant G as Global pool
+  participant W as Worker
+  participant S as Suite hooks
+  participant T as Test body
+  participant F as Fixtures
+
+  G->>W: inherit Global fixtures
+  S->>W: beforeAll (outer -> inner, once per worker per suite)
+  loop each test
+    W->>F: resolve auto + requested Test fixtures (incl. base_url, context, page, request)
+    W->>T: beforeEach (outer -> inner)
+    W->>T: run body (timeout; 3x for slow)
+    W->>T: afterEach (inner -> outer, runs even on failure)
+    alt test failed
+      W->>W: screenshot / trace / video
+    end
+    W->>F: close context + teardown Test fixtures (LIFO)
+  end
+  W->>S: afterAll (inner -> outer, on worker shutdown)
+  W->>G: teardown Worker fixtures (LIFO)
+  G->>G: teardown Global fixtures (LIFO)
+```
 
 ## Hooks vs fixtures
 
 Both run around tests; they solve different problems:
 
-- **Fixtures** are *pull*-based. The test asks for what it needs;
-  unused fixtures never run. They carry values.
-- **Hooks** are *push*-based. They run for every test in the suite
-  whether the test uses them or not. They carry side effects.
+- **Fixtures** are *pull*-based. The test asks for what it needs; unused
+  fixtures never run (unless marked `auto`). They carry typed values and
+  automatic LIFO teardown.
+- **Hooks** are *push*-based. They run for every test in the module (and its
+  submodules) whether the test references them or not. They carry side effects.
 
-If you have a value to inject, make it a fixture. If you have a side
-effect that every test needs regardless of the body (metrics tagging,
-screenshot on failure, log-capture setup), make it a hook.
+If you have a value to inject or a resource with setup + cleanup, make it a
+fixture. If you have a side effect that every test in a module needs (opening a
+shared starting route, logging diagnostics on failure), make it a hook.
 
 ## Practical guidance
 
-- **Prefer test-scope over worker-scope.** If a fixture is cheap (tens
-  of ms), recreate it. You save a class of "why did this test pollute
-  the next one" bugs.
-- **Don't hide `ctx.page()` behind a fixture.** `page` is already a
-  test-scoped built-in; a custom one would just be an alias.
-- **Worker-scope is for things that are truly expensive** — a browser,
-  a webdriver session, a seeded database snapshot.
-- **Global-scope is for things that are `#[ignore]`-able by design** —
-  integration-test infrastructure you start once (a docker-compose
-  stack, a migrated DB, a webhook listener).
+- **Prefer test-scope over worker-scope.** If a fixture is cheap (tens of ms),
+  recreate it per test so parallel tests never pollute one another.
+- **Use `Global` scope for one-per-run infrastructure.** An in-process
+  `AppServer`, a migrated shared database container, or an auth token minted
+  once per run belongs in `#[fixture(scope = "global")]` or `Harness::fixture`.
+- **Use `Worker` scope for expensive per-worker state** — like a browser
+  instance or a per-worker database schema.
+- **Don't wrap `page` in a redundant alias fixture.** `page` is already a
+  test-scoped built-in; pass `page: &Page` directly.
