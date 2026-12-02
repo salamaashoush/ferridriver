@@ -27,7 +27,7 @@ pub use ferrijs_expect::{
 };
 
 pub use builder::{
-  CheckedOptions, CssPseudo, Expect, ExpectPoll, HaveCssOptions, InViewportOptions, ToPassOptions, expect,
+  AsSubject, CheckedOptions, CssPseudo, Expect, ExpectPoll, HaveCssOptions, InViewportOptions, ToPassOptions, expect,
   expect_configured, expect_poll, to_pass, to_pass_with_options,
 };
 pub use locator::TextMatchOptions;

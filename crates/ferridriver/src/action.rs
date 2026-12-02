@@ -554,6 +554,17 @@ impl<T> Action<'_, crate::http_client::RequestOptions, T> {
     self
   }
 
+  /// Serialize any [`serde::Serialize`] value as the JSON request body
+  /// (`content-type: application/json`).
+  ///
+  /// # Errors
+  ///
+  /// Returns [`crate::error::FerriError`] if `body` fails to serialize to JSON.
+  pub fn json_body<B: serde::Serialize>(mut self, body: &B) -> Result<Self> {
+    self.opts.json_data = Some(serde_json::to_value(body)?);
+    Ok(self)
+  }
+
   /// Playwright's `form` option: an `application/x-www-form-urlencoded`
   /// body.
   pub fn form<K: Into<String>, V: Into<String>>(mut self, fields: impl IntoIterator<Item = (K, V)>) -> Self {
@@ -611,5 +622,29 @@ impl<T> Action<'_, crate::http_client::RequestOptions, T> {
   pub fn ignore_https_errors(mut self, ignore: bool) -> Self {
     self.opts.ignore_https_errors = Some(ignore);
     self
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::Action;
+  use crate::http_client::RequestOptions;
+
+  #[tokio::test]
+  async fn request_action_json_body_serializes_typed_struct() {
+    #[derive(serde::Serialize)]
+    struct CreateUser<'a> {
+      name: &'a str,
+      active: bool,
+    }
+
+    let action: Action<'_, RequestOptions, Option<serde_json::Value>> =
+      Action::new(|opts: RequestOptions| Box::pin(async move { Ok(opts.json_data) }));
+    let payload = CreateUser {
+      name: "ada",
+      active: true,
+    };
+    let captured = action.json_body(&payload).unwrap().timeout(1_500).await.unwrap();
+    assert_eq!(captured, Some(serde_json::json!({ "name": "ada", "active": true })));
   }
 }

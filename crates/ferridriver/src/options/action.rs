@@ -547,6 +547,18 @@ impl From<u64> for Polling {
   }
 }
 
+impl From<u32> for Polling {
+  fn from(ms: u32) -> Self {
+    Self::Interval(u64::from(ms))
+  }
+}
+
+impl From<i32> for Polling {
+  fn from(ms: i32) -> Self {
+    Self::Interval(u64::try_from(ms).unwrap_or(0))
+  }
+}
+
 impl From<std::time::Duration> for Polling {
   fn from(interval: std::time::Duration) -> Self {
     Self::Interval(u64::try_from(interval.as_millis()).unwrap_or(u64::MAX))
@@ -677,6 +689,18 @@ impl MediaOverride {
 impl From<Option<String>> for MediaOverride {
   fn from(o: Option<String>) -> Self {
     o.map_or(Self::Unchanged, Self::Set)
+  }
+}
+
+impl From<&str> for MediaOverride {
+  fn from(value: &str) -> Self {
+    Self::Set(value.to_owned())
+  }
+}
+
+impl From<String> for MediaOverride {
+  fn from(value: String) -> Self {
+    Self::Set(value)
   }
 }
 

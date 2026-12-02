@@ -2,17 +2,15 @@
 //! aria matchers live in `ferridriver-test` because they need the
 //! test-runner's snapshot directory + image pipeline.
 
-use std::borrow::Borrow;
-
 use ferridriver::Page;
 use ferridriver::expect::ExpectParams;
 
 use crate::AssertionFailure;
-use crate::builder::Expect;
+use crate::builder::{AsSubject, Expect};
 use crate::value::StringOrRegex;
 use crate::web::{Printed, Receiver, WebAssert, expected_text};
 
-impl<P: Borrow<Page>> Expect<'_, P> {
+impl<P: AsSubject<Page>> Expect<P> {
   async fn page_text(
     &self,
     method: &'static str,
@@ -26,11 +24,13 @@ impl<P: Borrow<Page>> Expect<'_, P> {
     params.expected_text = Some(vec![expected_text(&expected, substring, normalize, ignore_case)]);
     WebAssert {
       method,
-      receiver: Receiver::Page(self.subject.borrow()),
+      receiver: Receiver::Page(self.subject.as_subject()),
       params,
       printed: Printed::Text { expected, substring },
       timeout: self.timeout,
       is_soft: self.is_soft,
+      message: self.message.as_deref(),
+      location: self.location,
     }
     .run()
     .await

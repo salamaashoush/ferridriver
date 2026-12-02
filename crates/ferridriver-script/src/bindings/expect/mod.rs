@@ -149,7 +149,7 @@ impl WebExpectState {
     }
   }
 
-  pub(super) fn build<'a, T>(&self, subject: &'a T) -> ferridriver_expect::Expect<'a, T> {
+  pub(super) fn build<'a, T>(&self, subject: &'a T) -> ferridriver_expect::Expect<&'a T> {
     let mut e = ferridriver_expect::expect_configured(subject, self.timeout);
     if self.is_not {
       e = e.not();

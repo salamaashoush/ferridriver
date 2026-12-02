@@ -44,10 +44,11 @@ impl Page {
   /// Returns an error if the route interception cannot be set up.
   pub async fn route(
     &self,
-    matcher: crate::url_matcher::UrlMatcher,
+    matcher: impl Into<crate::url_matcher::UrlMatcher>,
     handler: crate::route::RouteHandler,
     times: Option<u32>,
   ) -> Result<crate::disposable::Disposable> {
+    let matcher = matcher.into();
     self
       .inner
       .route(crate::route::RegisteredRoute::new(matcher.clone(), handler, times).with_client(self.http_client()))
