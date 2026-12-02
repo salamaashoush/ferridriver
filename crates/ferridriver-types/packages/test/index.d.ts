@@ -214,59 +214,73 @@ export type FixtureValue<T, TFixtures> =
 /// await the result, so an async callback works and simply is not typed.
 export type ConditionBody<TFixtures> = (fixtures: TFixtures) => boolean;
 
-export interface TestType<TFixtures = TestFixtures> {
-  (title: string, body: TestBody<TFixtures>): void;
-  (title: string, details: TestDetails, body: TestBody<TFixtures>): void;
+export interface TestType<TFixtures = TestFixtures, TWorkerFixtures = object> {
+  (title: string, body: TestBody<TFixtures & TWorkerFixtures>): void;
+  (title: string, details: TestDetails, body: TestBody<TFixtures & TWorkerFixtures>): void;
 
-  skip(title: string, body: TestBody<TFixtures>): void;
-  skip(title: string, details: TestDetails, body: TestBody<TFixtures>): void;
+  skip(title: string, body: TestBody<TFixtures & TWorkerFixtures>): void;
+  skip(title: string, details: TestDetails, body: TestBody<TFixtures & TWorkerFixtures>): void;
   skip(): void;
   skip(description: string): void;
   skip(condition: boolean, description?: string): void;
-  skip(callback: ConditionBody<TFixtures>, description?: string): void;
+  skip(callback: ConditionBody<TFixtures & TWorkerFixtures>, description?: string): void;
 
-  fixme(title: string, body: TestBody<TFixtures>): void;
-  fixme(title: string, details: TestDetails, body: TestBody<TFixtures>): void;
+  fixme(title: string, body: TestBody<TFixtures & TWorkerFixtures>): void;
+  fixme(title: string, details: TestDetails, body: TestBody<TFixtures & TWorkerFixtures>): void;
   fixme(): void;
   fixme(description: string): void;
   fixme(condition: boolean, description?: string): void;
-  fixme(callback: ConditionBody<TFixtures>, description?: string): void;
+  fixme(callback: ConditionBody<TFixtures & TWorkerFixtures>, description?: string): void;
 
-  fail(title: string, body: TestBody<TFixtures>): void;
-  fail(title: string, details: TestDetails, body: TestBody<TFixtures>): void;
+  fail(title: string, body: TestBody<TFixtures & TWorkerFixtures>): void;
+  fail(title: string, details: TestDetails, body: TestBody<TFixtures & TWorkerFixtures>): void;
   fail(): void;
   fail(description: string): void;
   fail(condition: boolean, description?: string): void;
-  fail(callback: ConditionBody<TFixtures>, description?: string): void;
+  fail(callback: ConditionBody<TFixtures & TWorkerFixtures>, description?: string): void;
 
-  slow(title: string, body: TestBody<TFixtures>): void;
-  slow(title: string, details: TestDetails, body: TestBody<TFixtures>): void;
+  slow(title: string, body: TestBody<TFixtures & TWorkerFixtures>): void;
+  slow(title: string, details: TestDetails, body: TestBody<TFixtures & TWorkerFixtures>): void;
   slow(): void;
   slow(description: string): void;
   slow(condition: boolean, description?: string): void;
-  slow(callback: ConditionBody<TFixtures>, description?: string): void;
+  slow(callback: ConditionBody<TFixtures & TWorkerFixtures>, description?: string): void;
 
-  only(title: string, body: TestBody<TFixtures>): void;
-  only(title: string, details: TestDetails, body: TestBody<TFixtures>): void;
+  only(title: string, body: TestBody<TFixtures & TWorkerFixtures>): void;
+  only(title: string, details: TestDetails, body: TestBody<TFixtures & TWorkerFixtures>): void;
 
-  each<Row>(rows: Row[]): (titleTemplate: string, body: (fixtures: TFixtures, row: Row) => void | Promise<void>) => void;
+  each<Row>(
+    rows: Row[]
+  ): (titleTemplate: string, body: (fixtures: TFixtures & TWorkerFixtures, row: Row) => void | Promise<void>) => void;
 
-  beforeAll(body: (fixtures: TFixtures, testInfo: TestInfo) => void | Promise<void>): void;
-  beforeAll(title: string, body: (fixtures: TFixtures, testInfo: TestInfo) => void | Promise<void>): void;
-  afterAll(body: (fixtures: TFixtures, testInfo: TestInfo) => void | Promise<void>): void;
-  afterAll(title: string, body: (fixtures: TFixtures, testInfo: TestInfo) => void | Promise<void>): void;
-  beforeEach(body: (fixtures: TFixtures, testInfo: TestInfo) => void | Promise<void>): void;
-  beforeEach(title: string, body: (fixtures: TFixtures, testInfo: TestInfo) => void | Promise<void>): void;
-  afterEach(body: (fixtures: TFixtures, testInfo: TestInfo) => void | Promise<void>): void;
-  afterEach(title: string, body: (fixtures: TFixtures, testInfo: TestInfo) => void | Promise<void>): void;
+  beforeAll(body: (fixtures: TFixtures & TWorkerFixtures, testInfo: TestInfo) => void | Promise<void>): void;
+  beforeAll(
+    title: string,
+    body: (fixtures: TFixtures & TWorkerFixtures, testInfo: TestInfo) => void | Promise<void>
+  ): void;
+  afterAll(body: (fixtures: TFixtures & TWorkerFixtures, testInfo: TestInfo) => void | Promise<void>): void;
+  afterAll(
+    title: string,
+    body: (fixtures: TFixtures & TWorkerFixtures, testInfo: TestInfo) => void | Promise<void>
+  ): void;
+  beforeEach(body: (fixtures: TFixtures & TWorkerFixtures, testInfo: TestInfo) => void | Promise<void>): void;
+  beforeEach(
+    title: string,
+    body: (fixtures: TFixtures & TWorkerFixtures, testInfo: TestInfo) => void | Promise<void>
+  ): void;
+  afterEach(body: (fixtures: TFixtures & TWorkerFixtures, testInfo: TestInfo) => void | Promise<void>): void;
+  afterEach(
+    title: string,
+    body: (fixtures: TFixtures & TWorkerFixtures, testInfo: TestInfo) => void | Promise<void>
+  ): void;
 
   use(options: Record<string, unknown>): void;
   setTimeout(timeout: number): void;
   info(): TestInfo;
   step: StepFunction;
-  extend<T extends object>(fixtures: {
-    [K in keyof T]: FixtureValue<T[K], TFixtures & T>;
-  }): TestType<TFixtures & T>;
+  extend<T extends object, W extends object = object>(fixtures: {
+    [K in keyof (T & W)]: FixtureValue<(T & W)[K], TFixtures & TWorkerFixtures & T & W>;
+  }): TestType<TFixtures & T, TWorkerFixtures & W>;
 
   describe: DescribeFunction;
 }
@@ -303,15 +317,24 @@ export const describe: DescribeFunction;
 /// a suite that composes fixture chains expects.
 export const _baseTest: TestType;
 
-/** The fixtures of every `test` in the list, intersected. */
-type MergedFixtures<List> = List extends [TestType<infer T>, ...infer Rest] ? T & MergedFixtures<Rest> : TestFixtures;
+/** The test-scoped fixtures of every `test` in the list, intersected. */
+type MergedTestFixtures<List> = List extends [TestType<infer T, any>, ...infer Rest]
+  ? T & MergedTestFixtures<Rest>
+  : TestFixtures;
+
+/** The worker-scoped fixtures of every `test` in the list, intersected. */
+type MergedWorkerFixtures<List> = List extends [TestType<any, infer W>, ...infer Rest]
+  ? W & MergedWorkerFixtures<Rest>
+  : object;
 
 /**
  * Compose independent `test.extend` chains into one `test`. Fixtures the
  * chains share are registered once, so a shared registration never
  * becomes an override of itself.
  */
-export function mergeTests<List extends unknown[]>(...tests: List): TestType<MergedFixtures<List>>;
+export function mergeTests<List extends unknown[]>(
+  ...tests: List
+): TestType<MergedTestFixtures<List>, MergedWorkerFixtures<List>>;
 
 /**
  * A `ferridriver.config.ts` module's default export: the same document

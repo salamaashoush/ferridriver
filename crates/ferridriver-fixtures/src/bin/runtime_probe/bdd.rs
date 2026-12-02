@@ -56,7 +56,10 @@ impl From<Argument> for JsArg {
       Argument::String { value } => Self::Str(value),
       Argument::Int { value } => Self::Int(value),
       Argument::Float { value } => Self::Float(value),
-      Argument::Custom { name, raw } => Self::Custom { type_name: name, raw },
+      Argument::Custom { name, raw } => Self::Custom {
+        type_name: name,
+        groups: vec![raw],
+      },
     }
   }
 }
@@ -67,7 +70,7 @@ pub(crate) struct HookArgument {
   #[serde(default)]
   uri: String,
   tags: Vec<String>,
-  status: String,
+  status: Option<String>,
   message: Option<String>,
 }
 
@@ -160,10 +163,12 @@ async fn execute(
     },
     Action::Step { index, args } => {
       let args: Vec<JsArg> = args.into_iter().map(Into::into).collect();
-      Ok(match invoke_step(&vm, index, &args, None, None, module).await {
-        Ok(outcome) => json!({ "outcome": format!("{outcome:?}") }),
-        Err(error) => json!({ "error": error }),
-      })
+      Ok(
+        match invoke_step(&vm, index, args, None, None, None, module.to_string()).await {
+          Ok(outcome) => json!({ "outcome": format!("{outcome:?}") }),
+          Err(error) => json!({ "error": error }),
+        },
+      )
     },
     Action::Hook { index, argument } => {
       let argument = argument.map(|arg| HookArg {
@@ -172,6 +177,7 @@ async fn execute(
         tags: arg.tags,
         status: arg.status,
         message: arg.message,
+        ..HookArg::default()
       });
       let outcome = invoke_hook(&vm, index, argument.as_ref(), module).await?;
       Ok(json!({ "outcome": format!("{outcome:?}") }))
@@ -184,7 +190,7 @@ async fn execute(
         .collect(),
     )),
     Action::End => {
-      end_scenario(&vm).await?;
+      let _ = end_scenario(&vm).await?;
       Ok(Value::Null)
     },
     Action::TeardownWorker => {

@@ -21,9 +21,10 @@
   },
   "include": [
     "**/*.ts",
-    "../crates/ferridriver-types/packages/test/cucumber.d.ts"
+    "../crates/ferridriver-types/packages/test/cucumber.d.ts",
+    "../crates/ferridriver-types/packages/test/playwright-bdd.d.ts"
   ],
-  "//exclude": "The driving acceptance suite imports `playwright-bdd`, a specifier served at RUN time by examples/bdd-suite-extension. In a user's tree those types come from the real package; here there is no package to resolve, and pointing `paths` at the example would type-check the acceptance suite against the stand-in rather than against what it stands in for.",
+  "//exclude": "The driving acceptance suite destructures dynamic extension fixtures (`api`, `apiOrigin`) contributed at runtime by examples/bdd-suite-extension rather than declared on tests/acceptance/driving/fixtures.ts, so strict createBdd(test) rejects those undeclared fixture keys.",
   "exclude": [
     "acceptance/driving/**"
   ]

@@ -16,12 +16,12 @@ interface CucumberModule {
   defineStep: StepRegistrar;
   And: StepRegistrar;
   But: StepRegistrar;
-  Before: HookRegistrar;
-  After: HookRegistrar;
-  BeforeAll: HookRegistrar;
-  AfterAll: HookRegistrar;
-  BeforeStep: HookRegistrar;
-  AfterStep: HookRegistrar;
+  Before: HookRegistrar<HookInfo>;
+  After: HookRegistrar<HookInfo>;
+  BeforeAll: TestRunHookRegistrar;
+  AfterAll: TestRunHookRegistrar;
+  BeforeStep: HookRegistrar<StepHookInfo>;
+  AfterStep: HookRegistrar<StepHookInfo>;
   defineParameterType: typeof defineParameterType;
   setDefaultTimeout: typeof setDefaultTimeout;
   setDefinitionFunctionWrapper: typeof setDefinitionFunctionWrapper;
@@ -47,15 +47,69 @@ declare module '@cucumber/cucumber' {
   export const setDefinitionFunctionWrapper: CucumberModule['setDefinitionFunctionWrapper'];
   export const setWorldConstructor: CucumberModule['setWorldConstructor'];
   export const setParallelCanAssign: CucumberModule['setParallelCanAssign'];
-  export type IWorldOptions = WorldOptions;
-  export type ITestCaseHookParameter = HookInfo;
 
-  /// cucumber-js's base World, for a suite's `class AcmeWorld extends World`.
-  export class World {
-    constructor(options: WorldOptions);
-    parameters: Record<string, unknown>;
-    attach: CucumberWorld['attach'];
-    log: CucumberWorld['log'];
+  export type ICreateAttachment = globalThis.ICreateAttachment;
+  export type ICreateLog = globalThis.ICreateLog;
+  export type ICreateLink = globalThis.ICreateLink;
+  export type IWorldOptions<ParametersType = any> = WorldOptions<ParametersType>;
+  export type ITestCaseHookParameter = HookInfo;
+  export type ITestStepHookParameter = StepHookInfo;
+  export type TestStepResultStatus = globalThis.TestStepResultStatus;
+  export type TestStepResult = TestCaseResult;
+
+  export type IDefineStepOptions = StepOptions;
+  export type IDefineTestCaseHookOptions = HookOptions;
+  export type IDefineTestStepHookOptions = HookOptions;
+  export interface IDefineTestRunHookOptions {
+    name?: string;
+    timeout?: number;
+  }
+  export type IDefineParameterTypeOptions<T = unknown> = ParameterTypeDefinition<T>;
+
+  export interface StepDefinition {
+    readonly id: string;
+    readonly keyword: string;
+    readonly line: number;
+    readonly pattern: string | RegExp;
+    readonly uri: string;
+    readonly code: DefinitionFunction;
+    readonly options: IDefineStepOptions;
+  }
+
+  export interface BeforeHookDefinition {
+    readonly id: string;
+    readonly line: number;
+    readonly name?: string;
+    readonly tagExpression?: string;
+    readonly uri: string;
+    readonly code: DefinitionFunction;
+    readonly options: IDefineTestCaseHookOptions;
+  }
+
+  export interface AfterHookDefinition {
+    readonly id: string;
+    readonly line: number;
+    readonly name?: string;
+    readonly tagExpression?: string;
+    readonly uri: string;
+    readonly code: DefinitionFunction;
+    readonly options: IDefineTestCaseHookOptions;
+  }
+
+  export interface IWorld<ParametersType = any> {
+    attach: ICreateAttachment;
+    log: ICreateLog;
+    link: ICreateLink;
+    parameters: ParametersType;
+  }
+
+  /** cucumber-js's base World, for a suite's `class AcmeWorld extends World<MyParams>`. */
+  export class World<ParametersType = any> implements IWorld<ParametersType> {
+    constructor(options: IWorldOptions<ParametersType>);
+    parameters: ParametersType;
+    attach: ICreateAttachment;
+    log: ICreateLog;
+    link: ICreateLink;
   }
 
   export const Status: {
@@ -68,7 +122,7 @@ declare module '@cucumber/cucumber' {
     readonly FAILED: 'FAILED';
   };
 
-  export const DataTable: new (rows: string[][]) => DataTable;
+  export const DataTable: new (rows: string[][]) => globalThis.DataTable;
   export type DataTable = globalThis.DataTable;
   export type TableDefinition = globalThis.DataTable;
 }

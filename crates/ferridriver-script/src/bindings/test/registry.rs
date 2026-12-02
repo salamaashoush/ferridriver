@@ -359,52 +359,11 @@ pub(crate) fn destructured_keys<'js>(ctx: &Ctx<'js>, func: &Function<'js>) -> Op
 }
 
 pub(super) fn function_source<'js>(_ctx: &Ctx<'js>, func: &Function<'js>) -> Option<String> {
-  let to_string: Function<'_> = func.as_object()?.get("toString").ok()?;
-  to_string
-    .call::<_, String>((rquickjs::function::This(func.clone()),))
-    .ok()
+  crate::bindings::registry::function_source(func)
 }
 
 pub(super) fn parse_destructured_keys(src: &str) -> Option<Vec<String>> {
-  use std::sync::OnceLock;
-
-  use regex::Regex;
-  static EMPTY_RE: OnceLock<Option<Regex>> = OnceLock::new();
-  static RE: OnceLock<Option<Regex>> = OnceLock::new();
-  if let Some(re) = EMPTY_RE
-    .get_or_init(|| Regex::new(r"(?s)^\s*(?:async\s+)?(?:function\b[^(]*)?\(\s*\)").ok())
-    .as_ref()
-    && re.is_match(src)
-  {
-    // `() => {}` — provably parameterless, so provably fixtureless.
-    return Some(Vec::new());
-  }
-  let re = RE
-    .get_or_init(|| Regex::new(r"(?s)^\s*(?:async\s+)?(?:function\b[^(]*)?\(\s*\{([^}]*)\}").ok())
-    .as_ref()?;
-  let caps = re.captures(src)?;
-  let mut out = Vec::new();
-  for raw in caps[1].split(',') {
-    let part = raw.trim();
-    if part.is_empty() {
-      continue;
-    }
-    if part.starts_with("...") {
-      return None;
-    }
-    let key = part
-      .split(':')
-      .next()
-      .unwrap_or(part)
-      .split('=')
-      .next()
-      .unwrap_or(part)
-      .trim();
-    if !key.is_empty() {
-      out.push(key.to_string());
-    }
-  }
-  Some(out)
+  crate::bindings::registry::parse_destructured_keys(src)
 }
 
 // ── Registration parsing ─────────────────────────────────────────────
@@ -585,7 +544,7 @@ pub(super) fn push_test<'js>(
     ));
   }
   let (file, line, col) = capture_location(ctx);
-  let requested = destructured_keys(ctx, &reg.body);
+  let requested = super::destructured_keys(ctx, &reg.body);
   let saved = Persistent::save(ctx, reg.body);
   let mut annotations = extra.to_vec();
   annotations.extend(reg.details.annotations);

@@ -76,12 +76,13 @@ Then("no step named the auto fixture and it still ran", async function () {
 });
 
 When("I use the nested fixtures", async function ({ inner }) {
-  this.seenInner = inner;
+  (this as { seenInner?: string }).seenInner = inner;
 });
 
 Then("the nested fixture value is {string}", async function (world, expected: string) {
-  if (world.seenInner !== expected) {
-    throw new Error(`nested fixture is ${JSON.stringify(world.seenInner)}, expected ${JSON.stringify(expected)}`);
+  const seenInner = (world as { seenInner?: string }).seenInner;
+  if (seenInner !== expected) {
+    throw new Error(`nested fixture is ${JSON.stringify(seenInner)}, expected ${JSON.stringify(expected)}`);
   }
 });
 
@@ -111,7 +112,7 @@ Then("the test fixture was set up {int} time(s)", async function (_world, times:
 });
 
 Then("the world carries the browser bindings", async function (world) {
-  for (const key of ["page", "context", "request", "browser"]) {
+  for (const key of ["page", "context", "request", "browser"] as const) {
     if (world[key] === undefined) {
       throw new Error(`world is missing ${key}`);
     }

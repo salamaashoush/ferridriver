@@ -10,13 +10,23 @@
     },
     "./script": {
       "types": "./script.d.ts"
+    },
+    "./bdd": {
+      "types": "./bdd.d.ts"
+    },
+    "./cucumber": {
+      "types": "./cucumber.d.ts"
+    },
+    "./playwright-bdd": {
+      "types": "./playwright-bdd.d.ts"
     }
   },
   "files": [
     "index.d.ts",
     "script.d.ts",
     "cucumber.d.ts",
-    "bdd.d.ts"
+    "bdd.d.ts",
+    "playwright-bdd.d.ts"
   ],
   "dependencies": {
     "@types/node": "*"

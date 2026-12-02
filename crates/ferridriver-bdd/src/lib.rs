@@ -43,8 +43,13 @@ extern crate self as ferridriver_bdd;
 // Re-export proc macros.
 pub use ferridriver_bdd_macros::{after, before, given, param_type, step, then, when};
 
-// Re-export inventory so proc macro expansions can find it in downstream crates.
+// Re-export inventory and core error/helper types so proc macro expansions
+// work in downstream crates without an explicit direct dependency on `ferridriver`.
+pub use ferridriver::FerriError;
 pub use inventory;
+
+pub use crate::snippet::SnippetStyle;
+pub use crate::step::FromStepParam;
 
 pub mod data_table;
 pub mod dry_run;
@@ -66,7 +71,7 @@ pub mod world;
 
 /// Prelude: commonly used types for step definition files.
 pub mod prelude {
-  pub use crate::step::{DataTable, StepError, StepParam};
+  pub use crate::step::{DataTable, FromStepParam, StepError, StepParam};
   pub use crate::step_err;
   pub use crate::world::BrowserWorld;
 
@@ -388,7 +393,7 @@ fn list_scenarios(
       continue;
     };
     for issue in found {
-      fatal |= issue.kind == "ambiguous" || strict;
+      fatal |= issue.kind != "undefined" || strict;
       errors.push(ferridriver_test::listing::ListError {
         message: format!("{} step: {}{}", issue.kind, issue.keyword, issue.text),
         stable_id: Some(test.record.stable_id.clone()),
@@ -552,8 +557,9 @@ pub async fn build_bdd_plan(
       None => None,
     },
   };
-  let feature_set = feature::FeatureSet::discover_and_parse(&patterns, &config.test_ignore)
-    .map_err(|e| PlanError::Usage(format!("feature discovery error: {e}")))?;
+  let feature_set =
+    feature::FeatureSet::discover_and_parse_with_language(&patterns, &config.test_ignore, config.language.as_deref())
+      .map_err(|e| PlanError::Usage(format!("feature discovery error: {e}")))?;
   if feature_set.features.is_empty() {
     // Not an error: one-shot runs report "no scenarios found" and exit
     // 0 (pre-watch behavior); watch cycles simply idle until the next
@@ -606,26 +612,209 @@ pub async fn build_bdd_plan(
       .await
       .map_err(|e| PlanError::Suite(format!("step bundle error: {e}")))?;
     let bindings: Arc<[ferridriver_script::ExtensionBinding]> = Arc::from(bindings);
+    let setup = js::BddSessionSetup {
+      world_parameters: config.world_parameters.clone(),
+      open_use_keys: Arc::from([]),
+      extensions: Arc::clone(&bindings),
+      builtin_steps: config.builtin_steps,
+      isolate: config.isolate,
+      worker_index: None,
+      default_step_timeout_ms: Some(config.timeout),
+      browser_name: config.browser.browser.clone(),
+      project_name: config.name.clone(),
+    };
     let (mut plan, issues) = if config.dry_run {
-      let setup = js::BddSessionSetup {
-        world_parameters: config.world_parameters.clone(),
-        open_use_keys: Arc::from([]),
-        extensions: Arc::clone(&bindings),
-        builtin_steps: config.builtin_steps,
-        isolate: config.isolate,
-        worker_index: None,
-      };
       let registry = js::collect_step_registry(bundle, &cwd, &setup)
         .await
         .map_err(|e| PlanError::Suite(format!("step bundle error: {e}")))?;
-      dry_run::translate(&feature_set, &registry, config, &options, false)
+      dry_run::translate_with_style(
+        &feature_set,
+        &registry,
+        config,
+        &options,
+        false,
+        snippet::SnippetStyle::TypeScript,
+      )
     } else {
+      // Probe the step bundle once (no hooks, no browser) so each scenario's
+      // `fixture_requests` is accurate — activating ContextPool prewarming for
+      // browser scenarios while keeping pure-data scenarios browserless. If
+      // the probe fails (e.g. a step file intentionally throws on load), fall
+      // back to `None` so the worker reports the error through the configured
+      // reporters.
+      let probe = js::collect_plan_probe(Arc::clone(&bundle), &cwd, &setup).await.ok();
       (
-        js::translate_features_js(&feature_set, config, &bundle, &cwd, bindings, &options),
+        js::translate_features_js_with_probe(&feature_set, config, &bundle, &cwd, bindings, &options, probe.as_ref()),
         dry_run::StepIssues::default(),
       )
     };
     plan.anchor(&root);
     Ok(BddPlan { plan, issues })
+  }
+}
+
+/// One registered step definition returned by [`collect_listed_steps`] for
+/// `ferridriver bdd --list-steps`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ListedStep {
+  pub kind: String,
+  pub expression: String,
+  pub file: String,
+  pub line: u32,
+}
+
+/// Collect all registered BDD step definitions (built-in and/or custom JS/TS)
+/// with their kind, expression, and source location for `--list-steps`.
+///
+/// # Errors
+///
+/// When the JS/TS step bundle fails to discover, bundle, or evaluate.
+pub async fn collect_listed_steps(
+  config: &ferridriver_test::config::TestConfig,
+  overrides: &ferridriver_test::config::CliOverrides,
+) -> Result<Vec<ListedStep>, PlanError> {
+  let js_globs: Vec<String> = if overrides.bdd_steps.is_empty() {
+    config.steps.clone()
+  } else {
+    overrides.bdd_steps.clone()
+  };
+  let extensions = extension_specs(overrides);
+
+  let registry = if js_globs.is_empty() && extensions.is_empty() {
+    if config.builtin_steps {
+      registry::StepRegistry::build()
+    } else {
+      registry::StepRegistry::empty()
+    }
+  } else {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let caps = js::bdd_script_caps();
+    let sidecar_names: Vec<String> = js::bdd_sidecars().iter().map(|s| s.name.clone()).collect();
+    let env = ferridriver_script::RequirementEnv::from_caps(&caps, &sidecar_names);
+    let bindings = ferridriver_script::load_bindings(
+      &extensions,
+      &env,
+      &caps.extension_policy,
+      ferridriver_script::ExtensionHost::Bdd,
+    )
+    .await;
+    let bundle = js::bundle_steps_with(&js_globs, &extensions, &cwd)
+      .await
+      .map_err(|e| PlanError::Suite(format!("step bundle error: {e}")))?;
+    let setup = js::BddSessionSetup {
+      world_parameters: config.world_parameters.clone(),
+      open_use_keys: std::sync::Arc::from([]),
+      extensions: std::sync::Arc::from(bindings),
+      builtin_steps: config.builtin_steps,
+      isolate: config.isolate,
+      worker_index: None,
+      default_step_timeout_ms: Some(config.timeout),
+      browser_name: config.browser.browser.clone(),
+      project_name: config.name.clone(),
+    };
+    js::collect_step_registry(bundle, &cwd, &setup)
+      .await
+      .map_err(|e| PlanError::Suite(format!("step bundle error: {e}")))?
+  };
+
+  Ok(
+    registry
+      .steps()
+      .iter()
+      .map(|s| ListedStep {
+        kind: s.kind.to_string(),
+        expression: s.expression.clone(),
+        file: s.location.file.to_string(),
+        line: s.location.line,
+      })
+      .collect(),
+  )
+}
+
+#[cfg(test)]
+mod macro_tests {
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicBool, Ordering};
+
+  use crate::prelude::*;
+
+  static STEP_HOOK_RAN: AtomicBool = AtomicBool::new(false);
+  static NEG_ORDER_HOOK_RAN: AtomicBool = AtomicBool::new(false);
+
+  #[param_type(name = "__macro_doubled", regex = r"\d+")]
+  fn parse_macro_doubled(raw: &str) -> StepParam {
+    StepParam::Int(raw.parse::<i64>().unwrap_or(0) * 2)
+  }
+
+  #[given("__macro_test custom world with {int} and {word} and {__macro_doubled}")]
+  async fn custom_world_typed_params(
+    ctx: &mut BrowserWorld,
+    count: u32,
+    flag: bool,
+    doubled: i32,
+  ) -> Result<(), StepError> {
+    ctx.set_var("res", format!("{count}:{flag}:{doubled}"));
+    Ok(())
+  }
+
+  #[when("__macro_test table and docstring")]
+  async fn table_and_doc(ctx: &mut BrowserWorld, rows: Option<&DataTable>, doc_string: Option<&str>) {
+    let row_count = rows.map_or(0, DataTable::len);
+    let doc = doc_string.unwrap_or("");
+    ctx.set_var("td", format!("{row_count}:{doc}"));
+  }
+
+  #[before(scenario, tags = "@__macro_test_tag", order = -10)]
+  async fn macro_before_neg_order(ctx: &mut BrowserWorld) -> Result<(), crate::FerriError> {
+    NEG_ORDER_HOOK_RAN.store(true, Ordering::SeqCst);
+    ctx.set_var("hooked", "yes");
+    Ok(())
+  }
+
+  #[after(step, tags = "@__macro_test_tag", order = 5)]
+  async fn macro_after_step(ctx: &mut BrowserWorld, step_text: &str) {
+    STEP_HOOK_RAN.store(true, Ordering::SeqCst);
+    ctx.set_var("last_step", step_text);
+  }
+
+  #[tokio::test]
+  async fn proc_macros_expand_and_execute_end_to_end() {
+    let registry = Arc::new(crate::registry::StepRegistry::build());
+    let test_info = Arc::new(ferridriver_test::model::TestInfo::new_anonymous());
+    let request = Arc::new(ferridriver::http_client::HttpClient::new(
+      ferridriver::http_client::HttpClientOptions::default(),
+    ));
+    let mut world =
+      BrowserWorld::without_browser(test_info, request, ferridriver_test::config::BrowserConfig::default());
+
+    let m = registry
+      .find_match("__macro_test custom world with 7 and true and 21")
+      .unwrap();
+    (m.def.handler)(&mut world, m.params, None, None).await.unwrap();
+    assert_eq!(world.var("res"), Some("7:true:42"));
+
+    let m2 = registry.find_match("__macro_test table and docstring").unwrap();
+    let tbl = DataTable::new(vec![vec!["a".into()], vec!["b".into()]]);
+    (m2.def.handler)(&mut world, m2.params, Some(&tbl), Some("payload"))
+      .await
+      .unwrap();
+    assert_eq!(world.var("td"), Some("2:payload"));
+
+    let tags = vec!["@__macro_test_tag".to_string()];
+    registry
+      .hooks()
+      .run_scenario(crate::hook::HookPoint::BeforeScenario, &mut world, &tags)
+      .await
+      .unwrap();
+    assert!(NEG_ORDER_HOOK_RAN.load(Ordering::SeqCst));
+    assert_eq!(world.var("hooked"), Some("yes"));
+
+    registry
+      .hooks()
+      .run_step(crate::hook::HookPoint::AfterStep, &mut world, "hello step", &tags)
+      .await
+      .unwrap();
+    assert!(STEP_HOOK_RAN.load(Ordering::SeqCst));
+    assert_eq!(world.var("last_step"), Some("hello step"));
   }
 }

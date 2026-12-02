@@ -206,13 +206,29 @@ const EXAMPLE_FEATURE: &str = r#"Feature: Example
     Then the title contains "Example"
 "#;
 
-const EXAMPLE_STEPS: &str = r"import { Given, Then, expect } from '@ferridriver/test'
+const EXAMPLE_STEPS: &str = r"import { expect } from '@ferridriver/test'
+import { createBdd } from 'playwright-bdd'
 
-Given('I open {string}', async function (url: string) {
-  await this.page.goto(url)
+const { Given, Then } = createBdd()
+
+Given('I open {string}', async ({ page }, url: string) => {
+  await page.goto(url)
 })
 
-Then('the title contains {string}', async function (fragment: string) {
-  expect(await this.page.title()).toContain(fragment)
+Then('the title contains {string}', async ({ page }, fragment: string) => {
+  await expect(page).toHaveTitle(new RegExp(fragment))
 })
 ";
+
+#[cfg(test)]
+mod tests {
+  use super::EXAMPLE_STEPS;
+
+  #[test]
+  fn bdd_scaffold_uses_playwright_bdd_create_bdd() {
+    assert!(EXAMPLE_STEPS.contains("from 'playwright-bdd'"));
+    assert!(EXAMPLE_STEPS.contains("createBdd()"));
+    assert!(EXAMPLE_STEPS.contains("import { expect } from '@ferridriver/test'"));
+    assert!(!EXAMPLE_STEPS.contains("import { Given"));
+  }
+}
