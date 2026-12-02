@@ -9,15 +9,24 @@ publish = false
 name = "e2e"
 harness = false
 
-[dependencies]
-ferridriver = { path = "../../crates/ferridriver" }
-ferridriver-test = { path = "../../crates/ferridriver-test" }
+[features]
+default = []
 # Linking the scripting engine is what makes `cargo test --test e2e --
 # --debug` able to stop a test and publish its browser as a session: it
 # registers the runner's session publisher.
-ferridriver-script = { path = "../../crates/ferridriver-script" }
+script-debug = ["dep:ferridriver-script"]
+
+[dependencies]
+ferridriver = { path = "../../crates/ferridriver" }
+ferridriver-test = { path = "../../crates/ferridriver-test" }
+ferridriver-script = { path = "../../crates/ferridriver-script", optional = true }
 tokio = { workspace = true }
 regex = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

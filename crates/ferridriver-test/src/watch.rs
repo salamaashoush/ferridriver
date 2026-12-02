@@ -90,9 +90,10 @@ impl FileWatcher {
           match ext {
             "rs" | "ts" | "tsx" | "js" | "jsx" | "mts" | "mjs" | "feature" => {},
             "toml" | "json" => {
-              // Only config files — not arbitrary data files.
+              // Only config and manifest files — not arbitrary data files.
               let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-              if !name.starts_with("ferridriver.config")
+              if !name.starts_with("ferridriver")
+                && name != "Cargo.toml"
                 && !name.starts_with("tsconfig")
                 && !name.starts_with("package")
               {

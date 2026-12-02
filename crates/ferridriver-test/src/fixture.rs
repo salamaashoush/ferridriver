@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dashmap::DashMap;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use ferridriver::Browser;
 use ferridriver::options::LaunchPlan;
@@ -60,7 +60,8 @@ pub struct Fixture<T> {
   teardown: Option<FixtureTeardown<T>>,
 }
 
-type FixtureTeardown<T> = Box<dyn FnOnce(Arc<T>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+type FixtureTeardown<T> =
+  Box<dyn FnOnce(Arc<T>) -> Pin<Box<dyn Future<Output = ferridriver::Result<()>> + Send>> + Send>;
 
 impl<T: Any + Send + Sync> Fixture<T> {
   pub fn new(value: T) -> Self {
@@ -74,7 +75,33 @@ impl<T: Any + Send + Sync> Fixture<T> {
     F: FnOnce(Arc<T>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
   {
-    self.teardown = Some(Box::new(move |value| Box::pin(teardown(value))));
+    self.teardown = Some(Box::new(move |value| {
+      Box::pin(async move {
+        teardown(value).await;
+        Ok(())
+      })
+    }));
+    self
+  }
+
+  /// Attach a fallible async teardown, run when the fixture's scope ends.
+  /// Any returned error fails the test (for test-scoped fixtures) or the
+  /// run (for worker/global fixtures) while still allowing deeper fixtures
+  /// to tear down in LIFO order.
+  #[must_use]
+  pub fn on_teardown_result<F, Fut, E>(mut self, teardown: F) -> Self
+  where
+    F: FnOnce(Arc<T>) -> Fut + Send + 'static,
+    Fut: Future<Output = std::result::Result<(), E>> + Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+  {
+    self.teardown = Some(Box::new(move |value| {
+      Box::pin(async move {
+        teardown(value)
+          .await
+          .map_err(|err| ferridriver::FerriError::backend(err.to_string()))
+      })
+    }));
     self
   }
 
@@ -87,10 +114,7 @@ impl<T: Any + Send + Sync> Fixture<T> {
       Arc::new(move |value: ArcValue| -> TeardownFuture {
         let f = cell.lock().ok().and_then(|mut guard| guard.take());
         match (f, value.downcast::<T>()) {
-          (Some(f), Ok(typed)) => Box::pin(async move {
-            f(typed).await;
-            Ok(())
-          }),
+          (Some(f), Ok(typed)) => f(typed),
           _ => Box::pin(async {
             Err(ferridriver::FerriError::backend(
               "fixture teardown was consumed or received the wrong value type",
@@ -143,8 +167,19 @@ pub struct FixturePool {
 struct FixturePoolInner {
   /// Cached fixture values — lock-free concurrent map.
   values: DashMap<String, ArcValue>,
+  /// Per-fixture setup locks so concurrent workers resolving the same
+  /// `Global` (or `Worker`) fixture never initialize it twice.
+  setup_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
   /// Fixture definitions (shared reference).
   defs: Arc<FxHashMap<String, FixtureDef>>,
+  /// Fixture names registered directly on this pool (as opposed to
+  /// inherited from `parent`). Used when `delegate_same_scope` is true so
+  /// a suite overlay delegates worker fixtures to its parent worker pool
+  /// while keeping its own suite-local overrides (`browser`/`context`/`page`).
+  local_defs: FxHashSet<String>,
+  /// When true, a fixture whose scope equals this pool's scope and is not
+  /// in `local_defs` delegates to `parent` when `parent` has the same scope.
+  delegate_same_scope: bool,
   /// The same definitions as the workspace's one fixture graph sees
   /// them, so ordering, cycles, auto fixtures and the scope rule are
   /// decided by `fixture_graph` here exactly as they are for a JS
@@ -164,10 +199,14 @@ impl FixturePool {
   #[must_use]
   pub fn new(defs: FxHashMap<String, FixtureDef>, scope: FixtureScope) -> Self {
     let slots: Arc<[_]> = slots_of(&defs).into();
+    let local_defs: FxHashSet<String> = defs.keys().cloned().collect();
     Self {
       inner: Arc::new(FixturePoolInner {
         values: DashMap::new(),
+        setup_locks: DashMap::new(),
         defs: Arc::new(defs),
+        local_defs,
+        delegate_same_scope: false,
         slots,
         teardown_stack: std::sync::Mutex::new(Vec::new()),
         teardown_lock: tokio::sync::Mutex::new(()),
@@ -177,13 +216,22 @@ impl FixturePool {
     }
   }
 
+  /// This pool's own lifecycle scope.
+  #[must_use]
+  pub fn scope(&self) -> FixtureScope {
+    self.inner.scope
+  }
+
   /// Create a child pool that inherits parent fixtures for cross-scope access.
   #[must_use]
   pub fn child(&self, scope: FixtureScope) -> Self {
     Self {
       inner: Arc::new(FixturePoolInner {
         values: DashMap::new(),
+        setup_locks: DashMap::new(),
         defs: Arc::clone(&self.inner.defs),
+        local_defs: FxHashSet::default(),
+        delegate_same_scope: false,
         slots: Arc::clone(&self.inner.slots),
         teardown_stack: std::sync::Mutex::new(Vec::new()),
         teardown_lock: tokio::sync::Mutex::new(()),
@@ -218,13 +266,44 @@ impl FixturePool {
   /// specialized for a single test execution without mutating shared state.
   #[must_use]
   pub fn child_with_defs(&self, defs: FxHashMap<String, FixtureDef>, scope: FixtureScope) -> Self {
+    let local_defs: FxHashSet<String> = defs.keys().cloned().collect();
     let mut merged = (*self.inner.defs).clone();
     merged.extend(defs);
     let slots: Arc<[_]> = slots_of(&merged).into();
     Self {
       inner: Arc::new(FixturePoolInner {
         values: DashMap::new(),
+        setup_locks: DashMap::new(),
         defs: Arc::new(merged),
+        local_defs,
+        delegate_same_scope: false,
+        slots,
+        teardown_stack: std::sync::Mutex::new(Vec::new()),
+        teardown_lock: tokio::sync::Mutex::new(()),
+        parent: Some(self.clone()),
+        scope,
+      }),
+    }
+  }
+
+  /// Like [`Self::child_with_defs`], but delegates non-local fixtures of the
+  /// same scope to `self`. Used for suite-hook pools (`beforeAll` / `afterAll`)
+  /// so suite-local overrides (`browser`/`context`/`page`) stay isolated to the
+  /// suite while shared worker fixtures resolve once on the worker pool and are
+  /// reused by every test on that worker.
+  #[must_use]
+  pub(crate) fn child_overlay(&self, defs: FxHashMap<String, FixtureDef>, scope: FixtureScope) -> Self {
+    let local_defs: FxHashSet<String> = defs.keys().cloned().collect();
+    let mut merged = (*self.inner.defs).clone();
+    merged.extend(defs);
+    let slots: Arc<[_]> = slots_of(&merged).into();
+    Self {
+      inner: Arc::new(FixturePoolInner {
+        values: DashMap::new(),
+        setup_locks: DashMap::new(),
+        defs: Arc::new(merged),
+        local_defs,
+        delegate_same_scope: true,
         slots,
         teardown_stack: std::sync::Mutex::new(Vec::new()),
         teardown_lock: tokio::sync::Mutex::new(()),
@@ -310,6 +389,46 @@ impl FixturePool {
     self.inner.values.insert(name.to_string(), value as ArcValue);
   }
 
+  /// Inject a type-erased pre-created fixture value into the pool.
+  pub(crate) fn inject_any(&self, name: &str, value: ArcValue) {
+    self.inner.values.insert(name.to_string(), value);
+  }
+
+  /// Whether a fixture named `name` is defined or already cached on this pool
+  /// or any of its parent pools.
+  #[must_use]
+  pub fn has_fixture(&self, name: &str) -> bool {
+    self.inner.values.contains_key(name)
+      || self.inner.defs.contains_key(name)
+      || self
+        .inner
+        .parent
+        .as_ref()
+        .is_some_and(|parent| parent.has_fixture(name))
+  }
+
+  /// Whether any fixture in `requests` (or any of its transitive dependencies
+  /// in this pool) is a browser fixture (`page`, `context`, or `browser`).
+  #[must_use]
+  pub(crate) fn requests_browser_fixture(&self, requests: &[String]) -> bool {
+    let mut visited = FxHashSet::default();
+    let mut stack: Vec<&str> = requests.iter().map(String::as_str).collect();
+    while let Some(name) = stack.pop() {
+      if matches!(name, "page" | "context" | "browser") {
+        return true;
+      }
+      if !visited.insert(name) {
+        continue;
+      }
+      if let Some(def) = self.inner.defs.get(name) {
+        for dep in &def.dependencies {
+          stack.push(dep.as_str());
+        }
+      }
+    }
+    false
+  }
+
   /// Resolve a fixture by name without knowing its concrete type.
   ///
   /// # Errors
@@ -326,23 +445,25 @@ impl FixturePool {
       .map_err(|error| ferridriver::FerriError::invalid_argument("fixture", error))?;
     for pos in order {
       let slot = &self.inner.slots[pos];
-      if slot.scope == FixtureScope::Worker {
+      if slot.scope == FixtureScope::Worker || slot.scope == FixtureScope::Global {
         self.resolve(&slot.name).await?;
       }
     }
     Ok(())
   }
 
-  /// Names of every fixture marked `auto: true` whose scope matches the
-  /// argument or any narrower scope (Test fixtures get included for
-  /// Test pools; Worker auto fixtures get included for Worker pools).
-  /// Walks the parent chain so worker-scope auto fixtures are visible
-  /// from a test-scope child pool.
+  /// Names of every fixture marked `auto: true` whose scope matches `scope`
+  /// exactly (e.g. `Global` auto fixtures only for `Global`, `Worker` only for
+  /// `Worker`, `Test` only for `Test`). Walks the parent chain so parent defs
+  /// at that scope are included without duplicating names.
   #[must_use]
   pub fn auto_fixture_names_for(&self, scope: FixtureScope) -> Vec<String> {
-    let mut names: Vec<String> = crate::fixture_graph::auto_slots(&self.inner.slots, scope)
-      .into_iter()
-      .map(|pos| self.inner.slots[pos].name.clone())
+    let mut names: Vec<String> = self
+      .inner
+      .slots
+      .iter()
+      .filter(|slot| slot.auto && slot.scope == scope)
+      .map(|slot| slot.name.clone())
       .collect();
     if let Some(parent) = &self.inner.parent {
       for n in parent.auto_fixture_names_for(scope) {
@@ -354,14 +475,18 @@ impl FixturePool {
     names
   }
 
-  /// Tear down all fixtures in this pool (reverse order).
+  /// Tear down all fixtures in this pool in reverse registration (LIFO) order.
+  ///
+  /// Always pops and runs every remaining teardown even if an earlier one
+  /// returns an error or panics, so deeper fixtures are never leaked.
   ///
   /// # Errors
   ///
-  /// Returns the first teardown failure; the fixtures still on the stack
-  /// stay there for a later call.
+  /// Returns all teardown failures aggregated into a single error if any
+  /// fixture teardown failed or panicked.
   pub async fn teardown_all(&self) -> ferridriver::Result<()> {
     let _cleanup = self.inner.teardown_lock.lock().await;
+    let mut errors: Vec<String> = Vec::new();
     loop {
       let item = self
         .inner
@@ -370,15 +495,15 @@ impl FixturePool {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .last()
         .cloned();
-      let Some(item) = item else { return Ok(()) };
+      let Some(item) = item else { break };
       let mut pending = item.pending.lock().await;
       tracing::debug!(target: "ferridriver::fixture", fixture = item.name, "tearing down fixture");
       let future = pending.get_or_insert_with(|| teardown_future(Arc::clone(&item.callback), Arc::clone(&item.value)));
       let result = future.await;
       pending.take();
-      result.map_err(|error| {
-        ferridriver::FerriError::backend(format!("fixture '{}' teardown failed: {error}", item.name))
-      })?;
+      if let Err(error) = result {
+        errors.push(format!("fixture '{}' teardown failed: {error}", item.name));
+      }
       self
         .inner
         .values
@@ -389,6 +514,11 @@ impl FixturePool {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|entry| !Arc::ptr_eq(entry, &item));
+    }
+    if errors.is_empty() {
+      Ok(())
+    } else {
+      Err(ferridriver::FerriError::backend(errors.join("; ")))
     }
   }
 }
@@ -410,6 +540,24 @@ fn teardown_future(callback: TeardownFn, value: ArcValue) -> TeardownFuture {
         )))
       })
   })
+}
+
+/// Whether `pool` should delegate resolution of `name` (with `scope`) to its
+/// `parent` pool.
+fn should_delegate_to_parent<'a>(pool: &'a FixturePool, name: &str, scope: FixtureScope) -> Option<&'a FixturePool> {
+  let parent = pool.inner.parent.as_ref()?;
+  if scope.rank() > pool.inner.scope.rank() {
+    return Some(parent);
+  }
+  if pool.inner.delegate_same_scope
+    && scope == pool.inner.scope
+    && parent.inner.scope == pool.inner.scope
+    && !pool.inner.local_defs.contains(name)
+    && parent.inner.defs.contains_key(name)
+  {
+    return Some(parent);
+  }
+  None
 }
 
 /// Ensure a fixture is resolved (trigger creation without needing a
@@ -436,9 +584,7 @@ fn ensure_resolved(
         None => Err(FerriError::backend(format!("fixture '{name}' not defined"))),
       };
     };
-    if def.scope.rank() > pool.inner.scope.rank()
-      && let Some(parent) = &pool.inner.parent
-    {
+    if let Some(parent) = should_delegate_to_parent(&pool, &name, def.scope) {
       return ensure_resolved(parent, &name).await;
     }
 
@@ -450,9 +596,7 @@ fn ensure_resolved(
       if pool.cached_value(&slot.name).is_some() {
         continue;
       }
-      if slot.scope.rank() > pool.inner.scope.rank()
-        && let Some(parent) = &pool.inner.parent
-      {
+      if let Some(parent) = should_delegate_to_parent(&pool, &slot.name, slot.scope) {
         ensure_resolved(parent, &slot.name).await?;
         continue;
       }
@@ -466,6 +610,21 @@ fn ensure_resolved(
 /// teardown. Every path into a fixture goes through here.
 async fn set_up(pool: &FixturePool, name: &str) -> ferridriver::error::Result<()> {
   use ferridriver::FerriError;
+  let lock = Arc::clone(
+    pool
+      .inner
+      .setup_locks
+      .entry(name.to_string())
+      .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+      .value(),
+  );
+  let _setup_guard = lock.lock().await;
+  // Double-check after acquiring the per-fixture lock so concurrent workers
+  // resolving the same Global (or Worker) fixture never initialize it twice.
+  if pool.inner.values.contains_key(name) {
+    return Ok(());
+  }
+
   let def = pool
     .inner
     .defs
@@ -529,9 +688,9 @@ fn slots_of(defs: &FxHashMap<String, FixtureDef>) -> Vec<crate::fixture_graph::F
 /// Fixtures the worker puts into its pools itself rather than through a
 /// [`FixtureDef`] in [`builtin_fixtures`], at the scope each lives in, so
 /// a `#[fixture]` may depend on them and the scope rule still holds (a
-/// worker fixture cannot take `test_info`).
+/// worker fixture cannot take `request` or `test_info`).
 const INJECTED_FIXTURES: &[(&str, FixtureScope)] =
-  &[("request", FixtureScope::Worker), ("test_info", FixtureScope::Test)];
+  &[("request", FixtureScope::Test), ("test_info", FixtureScope::Test)];
 
 /// Validate that fixture definitions form a DAG (no cycles) and that no
 /// fixture depends on one that does not outlive it.
@@ -540,7 +699,24 @@ const INJECTED_FIXTURES: &[(&str, FixtureScope)] =
 ///
 /// The reason from [`crate::fixture_graph`], which is the same text a JS
 /// chain or a BDD scenario would report for the same shape.
+#[cfg_attr(
+  not(test),
+  expect(dead_code, reason = "used by unit tests and callers without seeded globals")
+)]
 pub(crate) fn validate_dag(defs: &FxHashMap<String, FixtureDef>) -> Result<(), String> {
+  validate_dag_with_globals(defs, &[])
+}
+
+/// Like [`validate_dag`], also registering programmatically seeded
+/// [`FixtureScope::Global`] fixture names (e.g. from [`crate::app::Harness::fixture`]).
+///
+/// # Errors
+///
+/// The reason from [`crate::fixture_graph`].
+pub(crate) fn validate_dag_with_globals(
+  defs: &FxHashMap<String, FixtureDef>,
+  seeded_globals: &[String],
+) -> Result<(), String> {
   let mut slots = slots_of(defs);
   for (name, scope) in INJECTED_FIXTURES {
     if !defs.contains_key(*name) {
@@ -550,6 +726,18 @@ pub(crate) fn validate_dag(defs: &FxHashMap<String, FixtureDef>) -> Result<(), S
         deps: Vec::new(),
         auto: false,
         scope: *scope,
+        option: false,
+      });
+    }
+  }
+  for name in seeded_globals {
+    if !defs.contains_key(name) && !slots.iter().any(|s| s.name == *name) {
+      slots.push(crate::fixture_graph::FixtureSlot {
+        reg: slots.len(),
+        name: name.clone(),
+        deps: Vec::new(),
+        auto: false,
+        scope: FixtureScope::Global,
         option: false,
       });
     }
@@ -741,18 +929,19 @@ mod setup_tests {
   }
 
   #[test]
-  fn fixtures_may_depend_on_the_worker_injected_request_and_test_info() {
+  fn test_fixtures_may_depend_on_request_and_test_info_but_worker_cannot() {
     let defs = FxHashMap::from_iter([
-      (
-        "app_version".into(),
-        def("app_version", FixtureScope::Worker, &["request"]),
-      ),
+      ("worker_cfg".into(), def("worker_cfg", FixtureScope::Worker, &[])),
       (
         "titled".into(),
-        def("titled", FixtureScope::Test, &["test_info", "app_version"]),
+        def("titled", FixtureScope::Test, &["request", "test_info", "worker_cfg"]),
       ),
     ]);
     assert_eq!(validate_dag(&defs), Ok(()));
+
+    let bad_worker = FxHashMap::from_iter([("bad_req".into(), def("bad_req", FixtureScope::Worker, &["request"]))]);
+    let err = validate_dag(&bad_worker).unwrap_err();
+    assert!(err.contains("\"bad_req\"") && err.contains("\"request\""), "{err}");
   }
 
   #[test]
@@ -769,5 +958,158 @@ mod setup_tests {
       validate_dag(&defs).unwrap_err(),
       "Fixture \"lonely\" has unknown parameter \"nobody\"."
     );
+  }
+
+  #[tokio::test]
+  async fn concurrent_global_fixture_resolution_deduplicates_setup() {
+    let starts = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&starts);
+    let global_def = FixtureDef {
+      name: "shared_app".into(),
+      scope: FixtureScope::Global,
+      dependencies: vec![],
+      setup: Arc::new(move |_| {
+        let count = Arc::clone(&count);
+        Box::pin(async move {
+          tokio::time::sleep(Duration::from_millis(50)).await;
+          let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+          Ok(Arc::new(n) as ArcValue)
+        })
+      }),
+      teardown: None,
+      timeout: Duration::ZERO,
+      auto: false,
+    };
+    let global_pool = FixturePool::new(
+      FxHashMap::from_iter([("shared_app".into(), global_def)]),
+      FixtureScope::Global,
+    );
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+      let worker_pool = global_pool.child(FixtureScope::Worker);
+      handles.push(tokio::spawn(async move {
+        worker_pool.get::<usize>("shared_app").await.expect("global fixture")
+      }));
+    }
+    let mut values = Vec::new();
+    for h in handles {
+      values.push(h.await.expect("task"));
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "global setup must run once");
+    for v in &values[1..] {
+      assert!(Arc::ptr_eq(&values[0], v), "all workers must share one Arc");
+    }
+  }
+
+  #[test]
+  fn auto_fixture_names_for_matches_exact_scope_only() {
+    let mut g = def("g_auto", FixtureScope::Global, &[]);
+    g.auto = true;
+    let mut w = def("w_auto", FixtureScope::Worker, &[]);
+    w.auto = true;
+    let mut t = def("t_auto", FixtureScope::Test, &[]);
+    t.auto = true;
+    let defs = FxHashMap::from_iter([("g_auto".into(), g), ("w_auto".into(), w), ("t_auto".into(), t)]);
+    let global = FixturePool::new(defs, FixtureScope::Global);
+    let worker = global.child(FixtureScope::Worker);
+    let test = worker.child(FixtureScope::Test);
+
+    assert_eq!(global.auto_fixture_names_for(FixtureScope::Global), vec!["g_auto"]);
+    assert_eq!(worker.auto_fixture_names_for(FixtureScope::Worker), vec!["w_auto"]);
+    assert_eq!(test.auto_fixture_names_for(FixtureScope::Test), vec!["t_auto"]);
+  }
+
+  #[tokio::test]
+  async fn suite_overlay_shares_worker_fixtures_with_tests() {
+    let starts = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&starts);
+    let db_def = FixtureDef {
+      name: "db".into(),
+      scope: FixtureScope::Worker,
+      dependencies: vec![],
+      setup: Arc::new(move |_| {
+        let count = Arc::clone(&count);
+        Box::pin(async move {
+          let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+          Ok(Arc::new(n) as ArcValue)
+        })
+      }),
+      teardown: None,
+      timeout: Duration::ZERO,
+      auto: false,
+    };
+    let worker_pool = FixturePool::new(FxHashMap::from_iter([("db".into(), db_def)]), FixtureScope::Worker);
+    let suite_override = FixtureDef {
+      name: "page".into(),
+      scope: FixtureScope::Worker,
+      dependencies: vec![],
+      setup: Arc::new(|_| Box::pin(async { Ok(Arc::new("suite-page".to_string()) as ArcValue) })),
+      teardown: None,
+      timeout: Duration::ZERO,
+      auto: false,
+    };
+    let suite_pool = worker_pool.child_overlay(
+      FxHashMap::from_iter([("page".into(), suite_override)]),
+      FixtureScope::Worker,
+    );
+    let test_pool = worker_pool.child(FixtureScope::Test);
+
+    let from_suite = suite_pool.get::<usize>("db").await.expect("suite db");
+    let from_test = test_pool.get::<usize>("db").await.expect("test db");
+    assert_eq!(
+      starts.load(Ordering::SeqCst),
+      1,
+      "worker fixture must not instantiate twice"
+    );
+    assert!(Arc::ptr_eq(&from_suite, &from_test));
+    assert_eq!(
+      *suite_pool.get::<String>("page").await.expect("suite page"),
+      "suite-page"
+    );
+  }
+
+  #[tokio::test]
+  async fn on_teardown_result_surfaces_errors_and_drains_lifo() {
+    let log = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+    let pool = FixturePool::new(FxHashMap::default(), FixtureScope::Test);
+
+    let log_a = Arc::clone(&log);
+    let (val_a, td_a) = Fixture::new("a".to_string())
+      .on_teardown(move |_| async move {
+        log_a.lock().unwrap().push("a");
+      })
+      .into_parts();
+    let val_a = Arc::new(val_a);
+    pool.inject("a", Arc::clone(&val_a));
+    pool.register_teardown("a", val_a, td_a.expect("td_a"));
+
+    let log_b = Arc::clone(&log);
+    let (val_b, td_b) = Fixture::new("b".to_string())
+      .on_teardown_result(move |_| async move {
+        log_b.lock().unwrap().push("b");
+        Err("boom-b")
+      })
+      .into_parts();
+    let val_b = Arc::new(val_b);
+    pool.inject("b", Arc::clone(&val_b));
+    pool.register_teardown("b", val_b, td_b.expect("td_b"));
+
+    let log_c = Arc::clone(&log);
+    let (val_c, td_c) = Fixture::new("c".to_string())
+      .on_teardown(move |_| async move {
+        log_c.lock().unwrap().push("c");
+        panic!("panic-c");
+      })
+      .into_parts();
+    let val_c = Arc::new(val_c);
+    pool.inject("c", Arc::clone(&val_c));
+    pool.register_teardown("c", val_c, td_c.expect("td_c"));
+
+    let err = pool.teardown_all().await.expect_err("must aggregate teardown errors");
+    let msg = err.to_string();
+    assert!(msg.contains("panic-c"), "{msg}");
+    assert!(msg.contains("boom-b"), "{msg}");
+    assert_eq!(*log.lock().unwrap(), vec!["c", "b", "a"]);
+    assert!(pool.teardown_all().await.is_ok(), "stack must be fully drained");
   }
 }
