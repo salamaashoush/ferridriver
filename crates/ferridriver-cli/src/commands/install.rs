@@ -52,10 +52,7 @@ enum Target {
 }
 
 pub(crate) async fn run(args: cli::InstallArgs) -> anyhow::Result<()> {
-  let mut browsers = args.browsers;
-  if browsers.is_empty() {
-    browsers.push("chromium".to_string());
-  }
+  let browsers = expand_install_browsers(args.browsers);
   let targets = browsers
     .iter()
     .map(|browser| {
@@ -245,5 +242,51 @@ impl Phase {
         None
       },
     }
+  }
+}
+
+/// Expand requested install targets to match Playwright's defaults:
+/// - Empty target list defaults to `["chromium", "chromium-headless-shell"]`.
+/// - Requesting `"chromium"` also installs `"chromium-headless-shell"` unless
+///   already listed, so headless runs use the fast headless shell out of the box.
+fn expand_install_browsers(mut browsers: Vec<String>) -> Vec<String> {
+  if browsers.is_empty() {
+    browsers.push("chromium".to_string());
+  }
+  let wants_chromium = browsers.iter().any(|b| b == "chromium");
+  let wants_shell = browsers.iter().any(|b| b == "chromium-headless-shell");
+  if wants_chromium && !wants_shell {
+    if let Some(pos) = browsers.iter().position(|b| b == "chromium") {
+      browsers.insert(pos + 1, "chromium-headless-shell".to_string());
+    } else {
+      browsers.push("chromium-headless-shell".to_string());
+    }
+  }
+  browsers
+}
+
+#[cfg(test)]
+mod tests {
+  use super::expand_install_browsers;
+
+  #[test]
+  fn default_and_chromium_install_include_headless_shell() {
+    assert_eq!(
+      expand_install_browsers(vec![]),
+      vec!["chromium", "chromium-headless-shell"]
+    );
+    assert_eq!(
+      expand_install_browsers(vec!["chromium".into()]),
+      vec!["chromium", "chromium-headless-shell"]
+    );
+    assert_eq!(
+      expand_install_browsers(vec!["chromium".into(), "chromium-headless-shell".into()]),
+      vec!["chromium", "chromium-headless-shell"]
+    );
+    assert_eq!(
+      expand_install_browsers(vec!["chromium-headless-shell".into()]),
+      vec!["chromium-headless-shell"]
+    );
+    assert_eq!(expand_install_browsers(vec!["firefox".into()]), vec!["firefox"]);
   }
 }
