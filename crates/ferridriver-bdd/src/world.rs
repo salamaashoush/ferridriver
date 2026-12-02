@@ -48,12 +48,29 @@ impl BrowserWorld {
     request: Arc<ferridriver::http_client::HttpClient>,
     browser_config: ferridriver_test::config::BrowserConfig,
   ) -> Self {
+    Self::without_browser_with_modifiers(
+      test_info,
+      request,
+      browser_config,
+      Arc::new(ferridriver_test::model::TestModifiers::default()),
+    )
+  }
+
+  /// Create a world without browser fixtures, sharing live `TestModifiers`
+  /// with the test worker so runtime `skip()` / `slow()` / `fail()` calls take effect.
+  #[must_use]
+  pub fn without_browser_with_modifiers(
+    test_info: Arc<ferridriver_test::model::TestInfo>,
+    request: Arc<ferridriver::http_client::HttpClient>,
+    browser_config: ferridriver_test::config::BrowserConfig,
+    modifiers: Arc<ferridriver_test::model::TestModifiers>,
+  ) -> Self {
     Self {
       fixtures: None,
       test_info,
       request,
       browser_config,
-      modifiers: Arc::new(ferridriver_test::model::TestModifiers::default()),
+      modifiers,
       vars: FxHashMap::default(),
       state: FxHashMap::default(),
       registry: None,
@@ -126,6 +143,12 @@ impl BrowserWorld {
   #[must_use]
   pub fn request(&self) -> &ferridriver::http_client::HttpClient {
     &self.request
+  }
+
+  /// Clone the underlying `Arc<HttpClient>` handle for API requests.
+  #[must_use]
+  pub fn request_arc(&self) -> Arc<ferridriver::http_client::HttpClient> {
+    Arc::clone(&self.request)
   }
 
   #[must_use]
@@ -251,6 +274,12 @@ impl BrowserWorld {
 
   pub async fn log(&self, text: &str) {
     self.attach("log", "text/plain", text.as_bytes().to_vec()).await;
+  }
+
+  /// Attach a URI link (`text/uri-list`), matching Cucumber's `World.link(url, title?)`.
+  pub async fn link(&self, url: &str, title: Option<&str>) {
+    let name = title.unwrap_or(url);
+    self.attach(name, "text/uri-list", url.as_bytes().to_vec()).await;
   }
 
   /// # Errors

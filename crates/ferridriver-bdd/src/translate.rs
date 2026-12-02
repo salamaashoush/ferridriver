@@ -41,8 +41,9 @@ pub fn translate_features(
     let feature_path = feature.path.display().to_string();
     let feature_tags = crate::feature::extract_tags(&feature.feature.tags);
 
-    // @serial tag on any scenario means the whole feature runs serially.
-    let is_serial = scenarios.iter().any(|s| s.tags.iter().any(|t| t == "@serial"));
+    // Execution mode tags (@serial, @mode:serial, @mode:parallel, @mode:default).
+    let mode = suite_mode_from_tags(scenarios.iter().flat_map(|s| s.tags.iter().map(String::as_str)))
+      .unwrap_or(SuiteMode::Parallel);
 
     let test_cases: Vec<TestCase> = scenarios
       .into_iter()
@@ -56,11 +57,7 @@ pub fn translate_features(
       tests: test_cases,
       hooks: build_feature_hooks(registry, &feature_tags, config),
       annotations: Vec::new(),
-      mode: if is_serial {
-        SuiteMode::Serial
-      } else {
-        SuiteMode::Parallel
-      },
+      mode,
     });
   }
 
@@ -179,6 +176,55 @@ async fn build_suite_world(
     bdd_data_table: None,
     bdd_doc_string: None,
   }))
+}
+
+/// Extract per-scenario retry override from `@retries:N` tags (playwright-bdd).
+/// When repeated, the last valid `@retries:N` tag wins.
+#[must_use]
+pub fn scenario_retries(scenario: &ScenarioExecution) -> Option<u32> {
+  let mut retries = None;
+  for tag in &scenario.tags {
+    if let Some(raw) = tag.strip_prefix("@retries:")
+      && let Ok(n) = raw.parse::<u32>()
+    {
+      retries = Some(n);
+    }
+  }
+  retries
+}
+
+/// Extract per-scenario timeout override from `@timeout:N` tags (milliseconds, playwright-bdd).
+/// When repeated, the last valid `@timeout:N` tag wins.
+#[must_use]
+pub fn scenario_timeout(scenario: &ScenarioExecution) -> Option<Duration> {
+  let mut timeout = None;
+  for tag in &scenario.tags {
+    if let Some(raw) = tag.strip_prefix("@timeout:")
+      && let Ok(ms) = raw.parse::<u64>()
+    {
+      timeout = Some(Duration::from_millis(ms));
+    }
+  }
+  timeout
+}
+
+/// Resolve suite execution mode from `@serial`, `@mode:serial`, `@mode:parallel`,
+/// and `@mode:default` tags.
+///
+/// Returns `None` when no mode tag is present so callers can apply their default.
+/// When multiple mode tags appear, the last one wins.
+#[must_use]
+pub fn suite_mode_from_tags<'a>(tags: impl IntoIterator<Item = &'a str>) -> Option<SuiteMode> {
+  let mut mode = None;
+  for tag in tags {
+    match tag {
+      "@serial" | "@mode:serial" => mode = Some(SuiteMode::Serial),
+      "@mode:parallel" => mode = Some(SuiteMode::Parallel),
+      "@mode:default" => mode = Some(SuiteMode::Ordered),
+      _ => {},
+    }
+  }
+  mode
 }
 
 /// Map `@use(key=value, ...)` tags to a Playwright-style `use` bag for
@@ -349,6 +395,8 @@ fn translate_scenario(scenario: ScenarioExecution, registry: Arc<StepRegistry>, 
   // it via a cheap refcount bump instead of deep-cloning the step Vec.
   let annotations = scenario_annotations(&scenario);
   let use_options = scenario_use_options(&scenario);
+  let retries = scenario_retries(&scenario);
+  let timeout = scenario_timeout(&scenario);
   let line = scenario_line(&scenario);
   // The Gherkin facts a cucumber-json document quotes and the run never
   // reads. Carried as opaque metadata, so the core stays domain-free.
@@ -449,8 +497,8 @@ fn translate_scenario(scenario: ScenarioExecution, registry: Arc<StepRegistry>, 
       "request".to_string(),
     ],
     annotations,
-    timeout: None,
-    retries: None,
+    timeout,
+    retries,
     expected_status: ExpectedStatus::Pass,
     use_options,
     metadata,
@@ -545,9 +593,30 @@ impl StepObserver for TestInfoObserver {
 /// nearest definitions, and a snippet that would implement it.
 #[must_use]
 pub fn undefined_step_message(step: &ScenarioStep, text: &str, suggestions: &[String]) -> String {
+  undefined_step_message_with_style(step, None, text, suggestions, crate::snippet::SnippetStyle::Rust)
+}
+
+/// Like [`undefined_step_message`], generating the snippet in the requested
+/// [`SnippetStyle`](crate::snippet::SnippetStyle) and resolving `And`/`But`/`*`
+/// from `prev_keyword`.
+#[must_use]
+pub fn undefined_step_message_with_style(
+  step: &ScenarioStep,
+  prev_keyword: Option<&str>,
+  text: &str,
+  suggestions: &[String],
+  style: crate::snippet::SnippetStyle,
+) -> String {
   use std::fmt::Write as _;
   let keyword = step.keyword.trim();
-  let snippet = crate::snippet::generate_snippet(keyword, text, step.table.is_some(), step.docstring.is_some());
+  let snippet = crate::snippet::generate_snippet_for_style(
+    keyword,
+    prev_keyword,
+    text,
+    step.table.is_some(),
+    step.docstring.is_some(),
+    style,
+  );
   let mut msg = format!("undefined step: \"{text}\"");
   if !suggestions.is_empty() {
     msg.push_str("\n  did you mean:");
@@ -604,6 +673,9 @@ pub async fn execute_bdd_step(
         &matches,
         &expressions,
       )));
+    },
+    Err(e @ MatchError::ParamParse { .. }) => {
+      return Err(crate::step::StepError::from(e.to_string()));
     },
   };
 
@@ -706,5 +778,26 @@ mod use_options_tests {
         .any(|a| matches!(a, TestAnnotation::Info { type_name, .. } if type_name == "use")),
       "@use must not leak into Info annotations: {annotations:?}"
     );
+  }
+
+  #[test]
+  fn retries_timeout_and_mode_special_tags() {
+    let s = scenario_with_tags(&["@retries:2", "@timeout:15000", "@mode:serial"]);
+    assert_eq!(scenario_retries(&s), Some(2));
+    assert_eq!(scenario_timeout(&s), Some(Duration::from_secs(15)));
+    assert_eq!(
+      suite_mode_from_tags(s.tags.iter().map(String::as_str)),
+      Some(SuiteMode::Serial)
+    );
+
+    assert_eq!(suite_mode_from_tags(["@serial"]), Some(SuiteMode::Serial));
+    assert_eq!(suite_mode_from_tags(["@mode:parallel"]), Some(SuiteMode::Parallel));
+    assert_eq!(suite_mode_from_tags(["@mode:default"]), Some(SuiteMode::Ordered));
+    assert_eq!(suite_mode_from_tags(["@smoke"]), None);
+
+    // Invalid numeric tags are ignored rather than panicking.
+    let invalid = scenario_with_tags(&["@retries:abc", "@timeout:-5"]);
+    assert_eq!(scenario_retries(&invalid), None);
+    assert_eq!(scenario_timeout(&invalid), None);
   }
 }

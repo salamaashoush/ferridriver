@@ -200,7 +200,7 @@ impl From<ScenarioResult> for ScenarioJson {
       ScenarioStatus::Passed => ScenarioOutcome::Passed,
       ScenarioStatus::Failed => ScenarioOutcome::Failed,
       ScenarioStatus::Skipped => ScenarioOutcome::Skipped,
-      ScenarioStatus::Undefined => ScenarioOutcome::Undefined,
+      ScenarioStatus::Undefined | ScenarioStatus::Pending => ScenarioOutcome::Undefined,
     };
     let steps = r
       .steps
