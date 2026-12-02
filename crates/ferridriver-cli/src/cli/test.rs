@@ -84,6 +84,10 @@ pub(crate) struct TestRunArgs {
   pub browser: BrowserArgs,
 }
 
+#[expect(
+  clippy::struct_excessive_bools,
+  reason = "clap derives one independent `--flag` per bool; folding them into enums would change the command line"
+)]
 #[derive(Args)]
 pub(crate) struct RustTestArgs {
   #[command(flatten)]
@@ -96,16 +100,52 @@ pub(crate) struct RustTestArgs {
   #[arg(short = 'p', long = "package", help_heading = "Selection")]
   pub packages: Vec<String>,
 
+  /// Integration test target (`--test <TARGET>`). May be repeated.
+  #[arg(long = "test", value_name = "TARGET", help_heading = "Selection")]
+  pub tests: Vec<String>,
+
+  /// Test only this package's library (`--lib`).
+  #[arg(long, help_heading = "Selection")]
+  pub lib: bool,
+
+  /// Test all binaries (`--bins`).
+  #[arg(long, help_heading = "Selection")]
+  pub bins: bool,
+
+  /// List tests without running them (exported as `FERRITEST_LIST=1` and
+  /// forwarded to the underlying runner).
+  #[arg(long, conflicts_with_all = ["watch", "ui"], help_heading = "Selection")]
+  pub list: bool,
+
+  /// Space or comma separated list of Cargo features to activate (`-F`).
+  /// May be repeated.
+  #[arg(short = 'F', long = "features", value_name = "FEATURES", help_heading = "Cargo")]
+  pub features: Vec<String>,
+
+  /// Activate all available Cargo features (`--all-features`).
+  #[arg(long, help_heading = "Cargo")]
+  pub all_features: bool,
+
+  /// Build test artifacts in release mode (`--release`).
+  #[arg(long, help_heading = "Cargo")]
+  pub release: bool,
+
   /// Force a specific runner backend regardless of config.
   #[arg(long, value_enum, help_heading = "Run")]
   pub runner: Option<TestRunner>,
 
-  /// nextest profile name.
+  /// Runner profile name: passed as `--profile <NAME>` to `cargo nextest`,
+  /// or exported as `FERRITEST_PROFILE` when running through `cargo test`.
   #[arg(long, help_heading = "Run")]
   pub profile: Option<String>,
 
   #[command(flatten)]
   pub windows: HarnessWindows,
+
+  /// Browser engine for ferritest harness binaries (`chromium`, `firefox`,
+  /// `webkit`, `safari`; exported as `FERRITEST_BROWSER`).
+  #[arg(long, value_name = "NAME", help_heading = "Harness")]
+  pub browser: Option<String>,
 
   /// Browser backend for ferritest harness binaries (`cdp`, `bidi`,
   /// `webkit`, `webdriver`, or `cdp-pipe`/`cdp-ws`; exported as
@@ -115,7 +155,7 @@ pub(crate) struct RustTestArgs {
 
   /// Worker count for ferritest harness binaries (exported as
   /// `FERRITEST_WORKERS`).
-  #[arg(long, help_heading = "Harness")]
+  #[arg(short = 'j', long, help_heading = "Harness")]
   pub workers: Option<usize>,
 
   /// Test-title filter for ferritest harness binaries (exported as
@@ -133,10 +173,69 @@ pub(crate) struct RustTestArgs {
   #[arg(long, help_heading = "Harness")]
   pub retries: Option<u32>,
 
+  /// Per-test timeout in milliseconds for ferritest harness binaries
+  /// (exported as `FERRITEST_TIMEOUT`).
+  #[arg(long, value_name = "MS", help_heading = "Harness")]
+  pub timeout: Option<u64>,
+
+  /// Trace recording mode for ferritest harness binaries (`off`, `on`,
+  /// `retain-on-failure`, `on-first-retry`; exported as
+  /// `FERRIDRIVER_TRACE` and `FERRITEST_TRACE`).
+  #[arg(long, value_name = "MODE", help_heading = "Harness")]
+  pub trace: Option<String>,
+
+  /// Video recording mode for ferritest harness binaries (`off`, `on`,
+  /// `retain-on-failure`, `on-first-retry`; exported as
+  /// `FERRIDRIVER_VIDEO` and `FERRITEST_VIDEO`).
+  #[arg(long, value_name = "MODE", help_heading = "Harness")]
+  pub video: Option<String>,
+
+  /// Reporter for ferritest harness binaries, repeatable (e.g.
+  /// `--reporter list --reporter junit=results.xml`; exported as
+  /// `FERRITEST_REPORTER`).
+  #[arg(long, value_name = "NAME", help_heading = "Harness")]
+  pub reporter: Vec<String>,
+
+  /// Run only the named `[test.projects]` entries in ferritest harness
+  /// binaries, repeatable (exported as `FERRITEST_PROJECT`).
+  #[arg(long, value_name = "NAME", help_heading = "Harness")]
+  pub project: Vec<String>,
+
+  /// Re-run only the tests that failed in the previous run (exported as
+  /// `FERRITEST_LAST_FAILED=1`).
+  #[arg(long, help_heading = "Harness")]
+  pub last_failed: bool,
+
+  /// Update snapshots in ferritest harness binaries (`all`, `changed`,
+  /// `missing`, `none`, or `default`; bare `-u` / `--update-snapshots`
+  /// means `changed`; exported as `FERRITEST_UPDATE_SNAPSHOTS`).
+  #[arg(
+    long,
+    short = 'u',
+    value_name = "MODE",
+    num_args = 0..=1,
+    default_missing_value = "changed",
+    value_parser = ferridriver_config::test::UpdateSnapshotsMode::parse,
+    help_heading = "Harness"
+  )]
+  pub update_snapshots: Option<ferridriver_config::test::UpdateSnapshotsMode>,
+
+  /// Pause test execution in ferritest harness binaries for debugging
+  /// (`start` or `fail`; bare `--debug` means `start`; exported as
+  /// `FERRITEST_DEBUG`).
+  #[arg(
+    long,
+    value_name = "WHERE",
+    num_args = 0..=1,
+    default_missing_value = "start",
+    help_heading = "Harness"
+  )]
+  pub debug: Option<ferridriver_test::debug::DebugMode>,
+
   /// Watch mode: run the tests, then re-run the same command whenever a
-  /// `.rs` file changes (`testIgnore` patterns from the config are
-  /// excluded). A change arriving mid-run queues one re-run after the
-  /// current cycle finishes.
+  /// `.rs`, `ferridriver.toml`, or `Cargo.toml` file changes (`testIgnore`
+  /// patterns from the config are excluded). A change arriving mid-run
+  /// queues one re-run after the current cycle finishes.
   #[arg(long, conflicts_with = "ui", help_heading = "Run")]
   pub watch: bool,
 
@@ -146,7 +245,11 @@ pub(crate) struct RustTestArgs {
   /// enumerate ferritest harness binaries); harness binaries stream
   /// events back over a unix socket. Filtering happens in-app, so
   /// --grep and positional filters conflict with this flag.
-  #[arg(long, conflicts_with_all = ["filter", "grep", "passthrough"], help_heading = "Run")]
+  #[arg(
+    long,
+    conflicts_with_all = ["filter", "grep", "passthrough", "lib", "bins", "list"],
+    help_heading = "Run"
+  )]
   pub ui: bool,
 
   /// Port for the --ui server (defaults to an ephemeral free port;
@@ -159,7 +262,7 @@ pub(crate) struct RustTestArgs {
   pub passthrough: Vec<String>,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum TestRunner {
   Nextest,
   Cargo,

@@ -8,6 +8,10 @@ use clap::Args;
 
 use super::browser::{BrowserArgs, TransportArgs};
 
+#[expect(
+  clippy::struct_excessive_bools,
+  reason = "clap derives one independent `--flag` per bool; folding them into enums would change the command line"
+)]
 #[derive(Args)]
 pub(crate) struct InitArgs {
   /// Directory to scaffold. Defaults to the current one.
@@ -18,8 +22,19 @@ pub(crate) struct InitArgs {
   #[arg(long = "config-format", value_name = "EXT", default_value = "toml", value_parser = ["toml", "yaml", "json"])]
   pub config_format: String,
 
+  /// Scaffold a Rust `ferridriver-test` harness (`tests/e2e.rs`) and a Rust
+  /// `ferridriver.toml`. Auto-selected when `Cargo.toml` is present unless
+  /// `--ts` or `--bdd` is passed.
+  #[arg(long, conflicts_with_all = ["bdd", "ts"])]
+  pub rust: bool,
+
+  /// Scaffold TypeScript specs (`tests/example.spec.ts`) even when
+  /// `Cargo.toml` is present in the target directory.
+  #[arg(long, alias = "js", conflicts_with = "rust")]
+  pub ts: bool,
+
   /// Also scaffold a feature file and a step file for `ferridriver bdd`.
-  #[arg(long)]
+  #[arg(long, conflicts_with = "rust")]
   pub bdd: bool,
 
   /// Overwrite files that already exist. Without it, anything present is
