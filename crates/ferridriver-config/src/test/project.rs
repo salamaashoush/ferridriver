@@ -220,11 +220,11 @@ pub struct ProjectConfig {
   /// A project's BDD corpus is a discovery of its own, not a subset of a
   /// shared one — which is why the runner takes a plan per project when
   /// any of these three is set.
-  #[serde(default)]
+  #[serde(default, deserialize_with = "optional_patterns")]
   pub features: Option<Vec<String>>,
   /// Step-definition globs this project loads, overriding `[test].steps`.
   /// Two projects with different step graphs get different worker VMs.
-  #[serde(default)]
+  #[serde(default, deserialize_with = "optional_patterns")]
   pub steps: Option<Vec<String>>,
   /// A Cucumber tag EXPRESSION selecting this project's scenarios —
   /// `@smoke and not @wip`, the same grammar `--tags` takes.

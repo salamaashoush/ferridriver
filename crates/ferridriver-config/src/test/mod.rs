@@ -108,9 +108,11 @@ pub struct TestConfig {
   pub repeat_each: u32,
   pub forbid_only: bool,
   pub fully_parallel: bool,
+  #[serde(deserialize_with = "one_or_many_patterns")]
   pub features: Vec<String>,
   /// JavaScript step-definition file globs. Loaded into the shared
   /// `QuickJS` engine (cucumber-js `import`/`require` equivalent).
+  #[serde(deserialize_with = "one_or_many_patterns")]
   pub steps: Vec<String>,
   pub tags: Option<String>,
   pub dry_run: bool,

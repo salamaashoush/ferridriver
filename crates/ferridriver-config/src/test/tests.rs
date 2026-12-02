@@ -570,3 +570,131 @@ mod firefox_user_prefs_tests {
     );
   }
 }
+
+#[cfg(test)]
+mod bdd_patterns_config_tests {
+  use super::TestConfig;
+
+  #[test]
+  fn root_features_and_steps_accept_single_string_or_array() {
+    let single: TestConfig = toml::from_str(
+      r#"
+        features = "features/**/*.feature"
+        steps = "steps/**/*.ts"
+      "#,
+    )
+    .expect("single-string toml");
+    assert_eq!(single.features, vec!["features/**/*.feature"]);
+    assert_eq!(single.steps, vec!["steps/**/*.ts"]);
+
+    let many: TestConfig = toml::from_str(
+      r#"
+        features = ["a/*.feature", "b/*.feature"]
+        steps = ["steps/common.ts", "steps/auth.ts"]
+      "#,
+    )
+    .expect("array toml");
+    assert_eq!(many.features, vec!["a/*.feature", "b/*.feature"]);
+    assert_eq!(many.steps, vec!["steps/common.ts", "steps/auth.ts"]);
+
+    // JSON single string, array, null, and round-trip.
+    let from_json: TestConfig = serde_json::from_value(serde_json::json!({
+      "features": "e2e/*.feature",
+      "steps": ["steps/a.ts", "steps/b.ts"],
+    }))
+    .expect("json");
+    assert_eq!(from_json.features, vec!["e2e/*.feature"]);
+    assert_eq!(from_json.steps, vec!["steps/a.ts", "steps/b.ts"]);
+
+    let round_trip: TestConfig =
+      serde_json::from_value(serde_json::to_value(&from_json).expect("serialize")).expect("round-trip");
+    assert_eq!(round_trip.features, vec!["e2e/*.feature"]);
+    assert_eq!(round_trip.steps, vec!["steps/a.ts", "steps/b.ts"]);
+
+    let nulled: TestConfig = serde_json::from_value(serde_json::json!({
+      "features": null,
+      "steps": null,
+    }))
+    .expect("null json");
+    assert_eq!(nulled.features, Vec::<String>::new());
+    assert_eq!(nulled.steps, Vec::<String>::new());
+  }
+
+  #[test]
+  fn project_features_and_steps_accept_single_string_or_array_and_merge() {
+    let cfg: TestConfig = toml::from_str(
+      r#"
+        features = "features/**/*.feature"
+        steps = "steps/base.ts"
+
+        [[projects]]
+        name = "single"
+        features = "features/smoke.feature"
+        steps = "steps/smoke.ts"
+
+        [[projects]]
+        name = "many"
+        features = ["features/a.feature", "features/b.feature"]
+        steps = ["steps/a.ts", "steps/b.ts"]
+
+        [[projects]]
+        name = "inherited"
+      "#,
+    )
+    .expect("project toml");
+
+    assert_eq!(
+      cfg.projects[0].features.as_deref(),
+      Some(&["features/smoke.feature".to_string()][..])
+    );
+    assert_eq!(
+      cfg.projects[0].steps.as_deref(),
+      Some(&["steps/smoke.ts".to_string()][..])
+    );
+    assert_eq!(
+      cfg.projects[1].features.as_deref(),
+      Some(&["features/a.feature".to_string(), "features/b.feature".to_string()][..])
+    );
+    assert_eq!(
+      cfg.projects[1].steps.as_deref(),
+      Some(&["steps/a.ts".to_string(), "steps/b.ts".to_string()][..])
+    );
+    assert_eq!(cfg.projects[2].features, None);
+    assert_eq!(cfg.projects[2].steps, None);
+
+    let merged_single = cfg.merge_project(&cfg.projects[0]);
+    assert_eq!(merged_single.features, vec!["features/smoke.feature"]);
+    assert_eq!(merged_single.steps, vec!["steps/smoke.ts"]);
+
+    let merged_many = cfg.merge_project(&cfg.projects[1]);
+    assert_eq!(merged_many.features, vec!["features/a.feature", "features/b.feature"]);
+    assert_eq!(merged_many.steps, vec!["steps/a.ts", "steps/b.ts"]);
+
+    let merged_inherited = cfg.merge_project(&cfg.projects[2]);
+    assert_eq!(merged_inherited.features, vec!["features/**/*.feature"]);
+    assert_eq!(merged_inherited.steps, vec!["steps/base.ts"]);
+
+    // JSON project round-trip & null handling.
+    let from_json: TestConfig = serde_json::from_value(serde_json::json!({
+      "projects": [
+        { "name": "p1", "features": "f.feature", "steps": "s.ts" },
+        { "name": "p2", "features": null, "steps": null }
+      ]
+    }))
+    .expect("json projects");
+    assert_eq!(
+      from_json.projects[0].features.as_deref(),
+      Some(&["f.feature".to_string()][..])
+    );
+    assert_eq!(from_json.projects[0].steps.as_deref(), Some(&["s.ts".to_string()][..]));
+    assert_eq!(from_json.projects[1].features, None);
+    assert_eq!(from_json.projects[1].steps, None);
+
+    let round_trip: TestConfig =
+      serde_json::from_value(serde_json::to_value(&from_json).expect("serialize")).expect("round-trip");
+    assert_eq!(round_trip.projects[0].features, from_json.projects[0].features);
+    assert_eq!(round_trip.projects[0].steps, from_json.projects[0].steps);
+    assert_eq!(round_trip.projects[1].features, None);
+    assert_eq!(round_trip.projects[1].steps, None);
+  }
+}
