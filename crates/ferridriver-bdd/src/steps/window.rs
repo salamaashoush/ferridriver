@@ -8,15 +8,7 @@ use std::time::Duration;
 
 use crate::step::StepError;
 use ferridriver_bdd_macros::{step, then, when};
-use ferridriver_test::expect::{AssertionFailure, expect_poll};
-
-fn to_step_err(e: AssertionFailure) -> StepError {
-  StepError {
-    message: e.message,
-    diff: e.diff.map(|d| (d, String::new())),
-    pending: false,
-  }
-}
+use ferridriver_test::expect::expect_poll;
 
 #[when("I open a new tab")]
 async fn open_new_tab(world: &mut BrowserWorld) {
@@ -26,7 +18,8 @@ async fn open_new_tab(world: &mut BrowserWorld) {
     .await
     .map_err(|e| StepError::wrap("open new tab", &e))?;
 
-  // Replace the active page with the newly opened tab.
+  // Replace the active page with the newly opened tab and clear any frame context.
+  let _ = world.take_state::<super::ActiveFrame>();
   world.set_page(page)?;
 }
 
@@ -49,6 +42,7 @@ async fn switch_to_tab(world: &mut BrowserWorld, index: i64) {
     .await
     .map_err(|e| StepError::wrap(format!("bring tab {idx} to front"), &e))?;
 
+  let _ = world.take_state::<super::ActiveFrame>();
   world.set_page(page)?;
 }
 
@@ -59,6 +53,8 @@ async fn close_current_tab(world: &mut BrowserWorld) {
     .close()
     .await
     .map_err(|e| StepError::wrap("close tab", &e))?;
+
+  let _ = world.take_state::<super::ActiveFrame>();
 
   // After closing, switch to the first remaining page if available.
   let pages = world
@@ -83,7 +79,7 @@ async fn should_see_tab_count(world: &mut BrowserWorld, expected: i64) {
   .with_timeout(Duration::from_secs(5))
   .to_equal(expected_count)
   .await
-  .map_err(to_step_err)?;
+  .map_err(StepError::from)?;
 }
 
 #[step("I bring tab to front")]

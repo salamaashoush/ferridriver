@@ -3,6 +3,7 @@
 //! Uses the `page.route()` / `page.unroute()` API to intercept, mock,
 //! and block network requests during BDD scenarios.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use crate::step::StepError;
@@ -10,6 +11,36 @@ use crate::world::BrowserWorld;
 use ferridriver::route::{ContinueOverrides, FulfillResponse, InterceptedRequest};
 use ferridriver::url_matcher::UrlMatcher;
 use ferridriver_bdd_macros::{given, then, when};
+use ferridriver_test::expect::expect_poll;
+
+/// Matches an intercepted request URL against either a Playwright glob
+/// (when the pattern contains glob metacharacters such as `*` or `{...}`)
+/// or a plain substring (so both `"/api/users"` and `"**/api/users"` work).
+#[derive(Clone)]
+pub(crate) enum RequestMatcher {
+  Substring(String),
+  Glob(UrlMatcher),
+}
+
+impl RequestMatcher {
+  pub(crate) fn parse(pattern: &str) -> Result<Self, StepError> {
+    if pattern.contains(['*', '{', '}']) {
+      let matcher =
+        UrlMatcher::glob(pattern).map_err(|e| StepError::wrap(format!("invalid url pattern \"{pattern}\""), &e))?;
+      Ok(Self::Glob(matcher))
+    } else {
+      Ok(Self::Substring(pattern.to_string()))
+    }
+  }
+
+  #[must_use]
+  pub(crate) fn matches(&self, url: &str) -> bool {
+    match self {
+      Self::Substring(sub) => url.contains(sub.as_str()),
+      Self::Glob(matcher) => matcher.matches(url),
+    }
+  }
+}
 
 /// Thread-safe log of intercepted requests stored in world state.
 #[derive(Clone, Default)]
@@ -17,17 +48,61 @@ pub struct InterceptedRequests(Arc<Mutex<Vec<InterceptedRequest>>>);
 
 impl InterceptedRequests {
   fn push(&self, req: InterceptedRequest) {
-    if let Ok(mut log) = self.0.lock() {
-      log.push(req);
-    }
+    self
+      .0
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .push(req);
   }
 
-  fn count_matching(&self, pattern: &str) -> usize {
-    let Ok(log) = self.0.lock() else {
-      return 0;
-    };
-    log.iter().filter(|r| r.url.contains(pattern)).count()
+  fn count_matching(&self, matcher: &RequestMatcher) -> usize {
+    let log = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    log.iter().filter(|r| matcher.matches(&r.url)).count()
   }
+}
+
+/// Infer MIME content type from a fixture file extension.
+fn content_type_for_path(path: &Path) -> &'static str {
+  match path.extension().and_then(|e| e.to_str()) {
+    Some("json") => "application/json",
+    Some("html" | "htm") => "text/html",
+    Some("xml") => "application/xml",
+    Some("txt") => "text/plain",
+    Some("css") => "text/css",
+    Some("js") => "application/javascript",
+    _ => "application/octet-stream",
+  }
+}
+
+/// Shared implementation for fixture-backed route mocks.
+async fn mock_fixture_route(
+  world: &BrowserWorld,
+  pattern: &str,
+  fixture_path: &str,
+  status: i32,
+) -> Result<(), StepError> {
+  let path = world.resolve_fixture_path(fixture_path);
+  let body = std::fs::read(&path).map_err(|e| StepError::from(format!("read fixture {}: {e}", path.display())))?;
+  let content_type = content_type_for_path(&path).to_string();
+  let matcher =
+    UrlMatcher::glob(pattern).map_err(|e| StepError::wrap(format!("invalid url pattern \"{pattern}\""), &e))?;
+  world
+    .page()?
+    .route(
+      matcher,
+      Arc::new(move |route| {
+        route.fulfill(FulfillResponse {
+          status,
+          body: body.clone(),
+          content_type: Some(content_type.clone()),
+          ..FulfillResponse::default()
+        });
+      }),
+      None,
+    )
+    .await
+    .map_err(|e| StepError::wrap(format!("mock with fixture \"{fixture_path}\""), &e))?;
+  Ok(())
 }
 
 /// Get or initialize the intercepted-requests tracker in world state.
@@ -88,76 +163,13 @@ async fn mock_with_json(world: &mut BrowserWorld, pattern: String, json_body: St
 
 #[given("I mock requests to {string} with fixture {string}")]
 async fn mock_with_fixture(world: &mut BrowserWorld, pattern: String, fixture_path: String) {
-  let path = world.resolve_fixture_path(&fixture_path);
-  let body = std::fs::read(&path).map_err(|e| StepError::from(format!("read fixture {}: {e}", path.display())))?;
-
-  // Infer content type from extension.
-  let content_type = match path.extension().and_then(|e| e.to_str()) {
-    Some("json") => "application/json",
-    Some("html" | "htm") => "text/html",
-    Some("xml") => "application/xml",
-    Some("txt") => "text/plain",
-    Some("css") => "text/css",
-    Some("js") => "application/javascript",
-    _ => "application/octet-stream",
-  }
-  .to_string();
-
-  let matcher =
-    UrlMatcher::glob(&pattern).map_err(|e| StepError::wrap(format!("invalid url pattern \"{pattern}\""), &e))?;
-  world
-    .page()?
-    .route(
-      matcher,
-      Arc::new(move |route| {
-        route.fulfill(FulfillResponse {
-          status: 200,
-          body: body.clone(),
-          content_type: Some(content_type.clone()),
-          ..FulfillResponse::default()
-        });
-      }),
-      None,
-    )
-    .await
-    .map_err(|e| StepError::wrap(format!("mock with fixture \"{fixture_path}\""), &e))?;
+  mock_fixture_route(world, &pattern, &fixture_path, 200).await?;
 }
 
 #[given("I mock requests to {string} with fixture {string} and status {int}")]
 async fn mock_with_fixture_and_status(world: &mut BrowserWorld, pattern: String, fixture_path: String, status: i64) {
   let status = i32::try_from(status).map_err(|_| StepError::from(format!("invalid status code: {status}")))?;
-  let path = world.resolve_fixture_path(&fixture_path);
-  let body = std::fs::read(&path).map_err(|e| StepError::from(format!("read fixture {}: {e}", path.display())))?;
-
-  let content_type = match path.extension().and_then(|e| e.to_str()) {
-    Some("json") => "application/json",
-    Some("html" | "htm") => "text/html",
-    Some("xml") => "application/xml",
-    Some("txt") => "text/plain",
-    Some("css") => "text/css",
-    Some("js") => "application/javascript",
-    _ => "application/octet-stream",
-  }
-  .to_string();
-
-  let matcher =
-    UrlMatcher::glob(&pattern).map_err(|e| StepError::wrap(format!("invalid url pattern \"{pattern}\""), &e))?;
-  world
-    .page()?
-    .route(
-      matcher,
-      Arc::new(move |route| {
-        route.fulfill(FulfillResponse {
-          status,
-          body: body.clone(),
-          content_type: Some(content_type.clone()),
-          ..FulfillResponse::default()
-        });
-      }),
-      None,
-    )
-    .await
-    .map_err(|e| StepError::wrap(format!("mock with fixture \"{fixture_path}\""), &e))?;
+  mock_fixture_route(world, &pattern, &fixture_path, status).await?;
 }
 
 #[given("I block requests to {string}")]
@@ -210,26 +222,34 @@ async fn remove_route(world: &mut BrowserWorld, pattern: String) {
 #[then("a request to {string} should have been made")]
 async fn assert_request_made(world: &mut BrowserWorld, pattern: String) {
   let tracker = intercepted_requests(world);
-  let count = tracker.count_matching(&pattern);
-  if count == 0 {
-    return Err(StepError::from(format!(
+  let matcher = RequestMatcher::parse(&pattern)?;
+  expect_poll(move || {
+    let t = tracker.clone();
+    let m = matcher.clone();
+    async move { t.count_matching(&m) > 0 }
+  })
+  .to_equal(true)
+  .await
+  .map_err(|_| {
+    StepError::from(format!(
       "expected at least one request matching \"{pattern}\", but none were intercepted"
-    )));
-  }
+    ))
+  })?;
 }
 
-#[then("{int} requests to {string} should have been made")]
+#[then("{int} request(s) to {string} should have been made")]
 async fn assert_request_count(world: &mut BrowserWorld, expected: i64, pattern: String) {
   let tracker = intercepted_requests(world);
-  let actual = tracker.count_matching(&pattern);
-  let expected_usize = usize::try_from(expected).map_err(|_| StepError::from(format!("invalid count: {expected}")))?;
-  if actual != expected_usize {
-    return Err(StepError {
-      message: format!("expected {expected_usize} request(s) matching \"{pattern}\", but found {actual}"),
-      diff: Some((expected_usize.to_string(), actual.to_string())),
-      pending: false,
-    });
-  }
+  let expected_usize = super::non_negative(expected, "a request count")?;
+  let matcher = RequestMatcher::parse(&pattern)?;
+  expect_poll(move || {
+    let t = tracker.clone();
+    let m = matcher.clone();
+    async move { t.count_matching(&m) }
+  })
+  .to_equal(expected_usize)
+  .await
+  .map_err(StepError::from)?;
 }
 
 // ── Fetch + response assertion (cucumber-rest-bdd style) ───────────────
@@ -298,6 +318,7 @@ async fn response_status_should_be(world: &mut BrowserWorld, expected: i64) {
       message: format!("expected response status {expected}, got {}", resp.status),
       diff: Some((expected.to_string(), resp.status.to_string())),
       pending: false,
+      skipped: false,
     });
   }
 }
@@ -310,6 +331,7 @@ async fn response_body_should_contain(world: &mut BrowserWorld, expected: String
       message: format!("response body does not contain \"{expected}\""),
       diff: Some((expected, resp.body)),
       pending: false,
+      skipped: false,
     });
   }
 }
@@ -322,6 +344,7 @@ async fn response_body_should_equal(world: &mut BrowserWorld, expected: String) 
       message: "response body does not match expected".to_string(),
       diff: Some((expected, resp.body)),
       pending: false,
+      skipped: false,
     });
   }
 }
@@ -335,6 +358,7 @@ async fn response_header_should_contain(world: &mut BrowserWorld, header: String
       message: format!("response header \"{header}\" does not contain \"{expected}\" (got \"{header_val}\")"),
       diff: Some((expected, header_val.to_string())),
       pending: false,
+      skipped: false,
     });
   }
 }

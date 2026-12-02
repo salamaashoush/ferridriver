@@ -15,9 +15,7 @@ async fn press_key(world: &mut BrowserWorld, key: String) {
 
 #[when("I press {string} on {string}")]
 async fn press_key_on(world: &mut BrowserWorld, key: String, selector: String) {
-  world
-    .page()?
-    .locator(&selector)
+  super::selector_locator(world, &selector)?
     .press(&key)
     .await
     .map_err(|e| StepError::wrap(format!("press \"{key}\" on \"{selector}\""), &e))?;

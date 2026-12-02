@@ -1,12 +1,39 @@
 //! LocalStorage/SessionStorage step definitions.
 
 use crate::step::StepError;
-use ferridriver_bdd_macros::{step, when};
+use crate::world::BrowserWorld;
+use ferridriver_bdd_macros::{step, then, when};
+use ferridriver_test::expect::expect_poll;
 
 /// The step's text as the page function's argument, never spliced into its
 /// source, so no value can end the string it would sit in.
 fn strings(values: &[&str]) -> Result<ferridriver::protocol::SerializedArgument, StepError> {
   ferridriver::protocol::argument_from_serde(values).map_err(|e| StepError::wrap("serialize the step's values", &e))
+}
+
+async fn assert_storage_equals(
+  world: &BrowserWorld,
+  storage_obj: &'static str,
+  key: &str,
+  expected: &str,
+) -> Result<(), StepError> {
+  let page = std::sync::Arc::clone(world.page()?);
+  let arg = strings(&[key])?;
+  let expr = format!("([key]) => {storage_obj}.getItem(key)");
+  expect_poll(move || {
+    let p = std::sync::Arc::clone(&page);
+    let arg = arg.clone();
+    let expr = expr.clone();
+    async move {
+      p.evaluate(&expr, arg, Some(true))
+        .await
+        .ok()
+        .and_then(|val| val.as_str().map(str::to_string))
+    }
+  })
+  .to_equal(Some(expected.to_string()))
+  .await
+  .map_err(StepError::from)
 }
 
 #[when("I set local storage {string} to {string}")]
@@ -81,6 +108,16 @@ async fn clear_session_storage(world: &mut BrowserWorld) {
     )
     .await
     .map_err(|e| StepError::wrap("clear sessionStorage", &e))?;
+}
+
+#[then("local storage {string} should equal {string}")]
+async fn local_storage_should_equal(world: &mut BrowserWorld, key: String, expected: String) {
+  assert_storage_equals(world, "localStorage", &key, &expected).await?;
+}
+
+#[then("session storage {string} should equal {string}")]
+async fn session_storage_should_equal(world: &mut BrowserWorld, key: String, expected: String) {
+  assert_storage_equals(world, "sessionStorage", &key, &expected).await?;
 }
 
 // ── Storage State save/load (Playwright auth pattern) ──────────────────

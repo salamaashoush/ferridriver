@@ -38,6 +38,7 @@ async fn evaluate_and_expect(world: &mut BrowserWorld, expression: String, expec
       message: format!("evaluate {expression}: expected {expected:?}, got {actual:?}"),
       diff: Some((expected, actual)),
       pending: false,
+      skipped: false,
     });
   }
 }

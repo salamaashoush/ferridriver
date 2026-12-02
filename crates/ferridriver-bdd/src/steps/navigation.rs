@@ -2,19 +2,12 @@
 
 use crate::step::StepError;
 use ferridriver_bdd_macros::{given, step, then};
-use ferridriver_test::expect::{AssertionFailure, expect};
-
-fn to_step_err(e: AssertionFailure) -> StepError {
-  StepError {
-    message: e.message,
-    diff: e.diff.map(|d| (d, String::new())),
-    pending: false,
-  }
-}
+use ferridriver_test::expect::expect;
 
 #[given("I navigate to {string}")]
 async fn navigate(world: &mut BrowserWorld, url: String) {
   let resolved = super::resolve_url(&url);
+  let _ = world.take_state::<super::ActiveFrame>();
   world
     .page()?
     .goto(&resolved)
@@ -24,6 +17,7 @@ async fn navigate(world: &mut BrowserWorld, url: String) {
 
 #[given("I go back")]
 async fn go_back(world: &mut BrowserWorld) {
+  let _ = world.take_state::<super::ActiveFrame>();
   world
     .page()?
     .go_back()
@@ -33,6 +27,7 @@ async fn go_back(world: &mut BrowserWorld) {
 
 #[given("I go forward")]
 async fn go_forward(world: &mut BrowserWorld) {
+  let _ = world.take_state::<super::ActiveFrame>();
   world
     .page()?
     .go_forward()
@@ -42,6 +37,7 @@ async fn go_forward(world: &mut BrowserWorld) {
 
 #[step("I reload the page")]
 async fn reload(world: &mut BrowserWorld) {
+  let _ = world.take_state::<super::ActiveFrame>();
   world
     .page()?
     .reload()
@@ -54,7 +50,7 @@ async fn url_contains(world: &mut BrowserWorld, expected: String) {
   expect(world.page()?)
     .to_contain_url(&expected)
     .await
-    .map_err(to_step_err)?;
+    .map_err(StepError::from)?;
 }
 
 #[then("the URL should be {string}")]
@@ -62,5 +58,23 @@ async fn url_equals(world: &mut BrowserWorld, expected: String) {
   expect(world.page()?)
     .to_have_url(expected.as_str())
     .await
-    .map_err(to_step_err)?;
+    .map_err(StepError::from)?;
+}
+
+#[then("the URL should not contain {string}")]
+async fn url_not_contains(world: &mut BrowserWorld, expected: String) {
+  expect(world.page()?)
+    .not()
+    .to_contain_url(&expected)
+    .await
+    .map_err(StepError::from)?;
+}
+
+#[then("the URL should not be {string}")]
+async fn url_not_equals(world: &mut BrowserWorld, expected: String) {
+  expect(world.page()?)
+    .not()
+    .to_have_url(expected.as_str())
+    .await
+    .map_err(StepError::from)?;
 }

@@ -25,6 +25,7 @@ async fn take_screenshot(world: &mut BrowserWorld) {
     .await
     .map_err(|e| StepError::wrap("screenshot", &e))?;
   check_png("screenshot", &bytes)?;
+  world.attach("screenshot", "image/png", bytes).await;
 }
 
 #[step("I take a full page screenshot")]
@@ -36,17 +37,19 @@ async fn take_full_page_screenshot(world: &mut BrowserWorld) {
     .await
     .map_err(|e| StepError::wrap("full page screenshot", &e))?;
   check_png("full page screenshot", &bytes)?;
+  world.attach("full-page-screenshot", "image/png", bytes).await;
 }
 
 #[step("I take a screenshot of {string}")]
 async fn take_screenshot_of(world: &mut BrowserWorld, selector: String) {
-  let bytes = world
-    .page()?
-    .locator(&selector)
+  let bytes = super::selector_locator(world, &selector)?
     .screenshot()
     .await
     .map_err(|e| StepError::wrap(format!("screenshot of \"{selector}\""), &e))?;
   check_png(&format!("screenshot of \"{selector}\""), &bytes)?;
+  world
+    .attach(&format!("screenshot-{selector}"), "image/png", bytes)
+    .await;
 }
 
 #[step("I take a snapshot")]
@@ -61,4 +64,5 @@ async fn take_snapshot(world: &mut BrowserWorld) {
       "snapshot returned an empty accessibility tree".to_string(),
     ));
   }
+  world.attach("snapshot", "text/yaml", snapshot.full.into_bytes()).await;
 }
