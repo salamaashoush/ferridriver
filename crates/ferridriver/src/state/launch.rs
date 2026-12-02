@@ -8,7 +8,7 @@ use rustc_hash::FxHashMap as HashMap;
 
 use super::discover::{
   chrome_flags_with, detect_firefox, detect_ladybird, detect_lightpanda, discover_chrome_ws, discover_ws_with_headers,
-  resolve_chromium,
+  resolve_chromium_for_channel,
 };
 use super::{
   BrowserInstance, BrowserState, ConnectMode, ContextPages, InstanceOverridesFn, InstanceResolverFn, PendingOwner,
@@ -639,7 +639,7 @@ impl LaunchSpec {
         if browser_kind == self.browser_kind {
           self.chromium_path.clone()
         } else {
-          browser_executable(browser_kind, headless)
+          browser_executable(browser_kind, headless, None)
         }
       }),
       user_data_dir: overrides.user_data_dir.or_else(|| self.user_data_dir.clone()),
@@ -897,9 +897,9 @@ pub(super) async fn launch_lightpanda(eff: &EffectiveLaunch) -> Result<AnyBrowse
   Ok(AnyBrowser::Cdp(browser))
 }
 
-pub(super) fn browser_executable(kind: crate::options::BrowserKind, headless: bool) -> String {
+pub(super) fn browser_executable(kind: crate::options::BrowserKind, headless: bool, channel: Option<&str>) -> String {
   match kind {
-    crate::options::BrowserKind::Chromium => resolve_chromium(headless),
+    crate::options::BrowserKind::Chromium => resolve_chromium_for_channel(headless, channel),
     crate::options::BrowserKind::Firefox => std::env::var("FIREFOX_PATH")
       .ok()
       .or_else(|| detect_firefox().ok())

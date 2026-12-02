@@ -398,12 +398,15 @@ pub(crate) const CHROMIUM_SWITCHES: &[&str] = &[
 /// Precedence (headless=true):
 /// 1. `CHROMIUM_HEADLESS_SHELL_PATH` env var
 /// 2. `CHROMIUM_PATH` env var (explicit user override always wins over auto-detection)
-/// 3. ferridriver's own cache: its headless shell, then its Chromium
-/// 4. Playwright's headless shell
+/// 3. Headless shell: ferridriver's own cache first, then Playwright's cache
+/// 4. ferridriver's own Chromium cache
 /// 5. Auto-detect regular Chrome (`detect_chromium()`)
 ///
-/// A build in ferridriver's cache outranks any build in Playwright's, so a
-/// Playwright install elsewhere on the machine never changes the browser.
+/// Matches Playwright's default (`options.headless ? "chromium-headless-shell" : "chromium"`):
+/// headless runs use the lightweight `chrome-headless-shell` binary whenever one is
+/// installed, while ferridriver's own cache still outranks Playwright's cache for the
+/// same binary kind. Pass `channel: "chromium"` or `CHROMIUM_PATH` to opt into full
+/// Chromium in headless mode.
 ///
 /// Precedence (headless=false):
 /// 1. `CHROMIUM_PATH` env var
@@ -428,8 +431,8 @@ pub fn resolve_chromium(headless: bool) -> String {
     let installer = crate::install::BrowserInstaller::new();
     if let Some(p) = installer
       .find_installed_headless_shell()
-      .or_else(|| installer.find_installed_chromium())
       .or_else(|| playwright_build(crate::install::CachedBrowser::ChromiumHeadlessShell))
+      .or_else(|| installer.find_installed_chromium())
     {
       return p;
     }
@@ -437,6 +440,16 @@ pub fn resolve_chromium(headless: bool) -> String {
 
   // Headed mode, or no headless shell found: use regular Chrome
   detect_chromium()
+}
+
+/// Like [`resolve_chromium`], honoring Playwright's `channel: "chromium"` (and
+/// `"chrome-for-testing"`) opt-in to full Chromium in headless mode.
+#[must_use]
+pub(super) fn resolve_chromium_for_channel(headless: bool, channel: Option<&str>) -> String {
+  if matches!(channel, Some("chromium" | "chrome-for-testing")) {
+    return detect_chromium();
+  }
+  resolve_chromium(headless)
 }
 
 /// Auto-detect Chrome Headless Shell binary on the system.

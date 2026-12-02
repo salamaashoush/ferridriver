@@ -631,7 +631,7 @@ impl BrowserState {
   pub fn with_plan(connect_mode: ConnectMode, plan: crate::options::LaunchPlan) -> Self {
     let chromium_path = plan
       .executable_path
-      .unwrap_or_else(|| browser_executable(plan.kind, plan.headless));
+      .unwrap_or_else(|| browser_executable(plan.kind, plan.headless, plan.channel.as_deref()));
     Self {
       instances: HashMap::default(),
       pending_cleanup: Vec::new(),
