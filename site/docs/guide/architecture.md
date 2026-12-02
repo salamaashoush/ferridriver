@@ -1,86 +1,106 @@
+---
+title: Architecture
+description: How ferridriver's single Rust browser core connects to the Rust and TypeScript test runners, BDD, MCP, codegen, embedded trace viewer, and 4 wire protocols.
+---
+
 # Architecture
 
-ferridriver is a single Rust engine wrapped in many shapes. The test
-runner, BDD framework, MCP server, and NAPI binding don't ship their own
-browser logic — they all dispatch to the same core. That is where the
-consistency comes from, and it is also where the speed comes from.
+ferridriver is a single Rust engine wrapped in multiple frontends. The Rust test runner, TypeScript test runner, BDD framework, MCP server, code generator, trace viewer, and Node/Bun NAPI binding do not duplicate browser logic — they all dispatch to the same core crate. That shared core is where both consistency and speed come from.
 
 ## Layers
 
 ```mermaid
 flowchart TB
-  N["@ferridriver/node (NAPI core binding)"]
+  N["@ferridriver/node\n(NAPI-RS for Node / Bun)"]
 
-  subgraph RustTools [Rust tools]
-    C["ferridriver-cli (mcp · bdd · test · run · install)"]
-    D["ferridriver-test (TestRunner)"]
-    E["ferridriver-bdd"]
-    EX["ferridriver-expect"]
-    F["ferridriver-mcp (13 tools)"]
-    S["ferridriver-script (QuickJS: run_script · JS/TS BDD steps · extensions)"]
+  subgraph Frontends [CLI & Test Frontends]
+    CLI["ferridriver-cli\n(init · test · rust-test · bdd · run · mcp · codegen · trace · install)"]
+    TJS["ferridriver-testjs\n(Playwright-style TS specs)"]
+    TEST["ferridriver-test\n(TestRunner · workers · fixtures · reporters)"]
+    BDD["ferridriver-bdd\n(Gherkin parser & executor)"]
+    EX["ferridriver-expect\n(38 auto-retrying matchers)"]
+    MCP["ferridriver-mcp\n(13 tools + WebMCP)"]
+    CG["ferridriver-codegen\n(recorder & emitters)"]
+    VW["ferridriver-viewer\n(embedded trace viewer & UI mode)"]
+    SCR["ferridriver-script\n(embedded QuickJS: TS specs · BDD · run_script · extensions)"]
   end
 
-  Core["ferridriver (core)\nBrowser · Page · Locator · Frame · Context · ElementHandle"]
+  subgraph Analysis [Diagnostics & Audits]
+    PERF["ferridriver-perf\n(CWV · Lantern)"]
+    HEAP["ferridriver-heap\n(V8 heap snapshots)"]
+    AUD["ferridriver-audits\n(axe · security · SEO)"]
+  end
 
-  subgraph Backends
+  Core["ferridriver (core)\nBrowser · BrowserContext · Page · Frame · Locator · ElementHandle"]
+
+  subgraph Backends [Wire Protocols & Mobile]
     direction LR
-    B1["CDP (pipe / ws)"]
-    B2["WebKit (Playwright)"]
-    B3["BiDi (Firefox / Ladybird)"]
-    B4["WebDriver (Classic)"]
+    B1["CDP (pipe / ws)\nChromium · Headless Shell · Lightpanda"]
+    B2["WebKit Inspector\nPlaywright WebKit"]
+    B3["WebDriver BiDi\nFirefox · Safari · Ladybird · Chromium"]
+    B4["Classic WebDriver\nSafari · Ladybird · ChromeDriver"]
+    B5["Mobile\nferridriver-adb (Android/WebView) · iOS Simulator"]
   end
 
   N --> Core
-  C --> F
-  C --> E
-  C --> S
-  F --> Core
-  F --> S
-  E --> D
-  E --> S
-  D --> Core
-  D --> EX
+  CLI --> TJS
+  CLI --> BDD
+  CLI --> MCP
+  CLI --> CG
+  CLI --> VW
+  TJS --> TEST
+  TJS --> SCR
+  BDD --> TEST
+  BDD --> SCR
+  MCP --> Core
+  MCP --> SCR
+  CG --> Core
+  TEST --> Core
+  TEST --> EX
   EX --> Core
-  S --> Core
+  SCR --> Core
+  SCR --> EX
+  PERF --> Core
+  HEAP --> Core
+  AUD --> Core
   Core --> B1
   Core --> B2
   Core --> B3
   Core --> B4
+  Core --> B5
 
   classDef rustLayer fill:#fef3c7,stroke:#b45309,color:#1c1917
+  classDef analysisLayer fill:#dbeafe,stroke:#1e40af,color:#0f172a
   classDef coreLayer fill:#dcfce7,stroke:#15803d,color:#052e16
   classDef backendLayer fill:#ede9fe,stroke:#6d28d9,color:#1e1b4b
-  class N,C,D,E,EX,F,S rustLayer
+  class N,CLI,TJS,TEST,BDD,EX,MCP,CG,VW,SCR rustLayer
+  class PERF,HEAP,AUD analysisLayer
   class Core coreLayer
-  class B1,B2,B3,B4 backendLayer
+  class B1,B2,B3,B4,B5 backendLayer
 ```
 
-A Gherkin step, a Rust `#[ferritest]`, an MCP tool call, and a Node.js
-`page.click()` all reach the same `Page::click` in `ferridriver`.
+A Rust `#[ferritest]`, a TypeScript spec in `ferridriver test`, a Gherkin step in `ferridriver bdd`, an MCP `run_script` call, and a Node.js `page.locator(...).click()` all converge on the exact same `Page::click` in `ferridriver`.
 
-## Backends at a glance
+## Wire protocols and targets
 
-| Protocol    | Browser            | Transport                                       | Default? |
-|-------------|--------------------|--------------------------------------------------|----------|
-| `cdp`       | Chromium / Chrome / Lightpanda | Unix pipes (`pipe`, default) or WebSocket (`ws`) | yes |
-| `webkit`    | Playwright WebKit  | Playwright Inspector protocol over `pw_run.sh` (NUL-delimited JSON) | |
-| `bidi`      | Firefox / Ladybird | WebDriver BiDi over WebSocket                    |          |
-| `webdriver` | Safari / Ladybird  | W3C Classic WebDriver over HTTP                  |          |
+| Protocol | Transport | Targets | Default? |
+|---|---|---|---|
+| `cdp` | Unix pipes (`pipe`, default) or WebSocket (`ws`) | Chromium (`chrome-headless-shell` when headless), Chrome, Lightpanda (`ws`) | Yes |
+| `webkit` | NUL-delimited JSON over Inspector pipe (`pw_run.sh`) | Playwright WebKit (Linux, macOS) | |
+| `bidi` | WebDriver BiDi over WebSocket | Firefox, Safari, Ladybird, Chromium | |
+| `webdriver` | W3C Classic WebDriver over HTTP | Safari, Ladybird, Chromium (`chromedriver`), Selenium/Appium grids | |
+| Mobile | ADB wire protocol (`ferridriver-adb`) / `simctl` | Android Chrome & WebView, iOS Simulator (macOS) | |
 
-Backends dispatch through a Rust `enum` (`BackendKind`), not a trait
-object. Calls monomorphize to a single backend path — no vtable lookup,
-the compiler can inline across the boundary. You pay for exactly one
-backend per process.
+Backends dispatch through a Rust `enum` (`BackendKind`), not a trait object. Calls monomorphize to a single backend path with zero vtable lookup, allowing the compiler to inline across the boundary.
 
-See [Concepts → Backends](/concepts/backends) for when to pick which.
+See [Backends](/concepts/backends) for guidance on choosing a backend or browser target.
 
-## Test execution
+## Test execution pipeline
 
-Every test — Rust `#[ferritest]`, parameterized `#[ferritest_each]`, and
-BDD scenarios — runs through one pipeline: `TestRunner::run()`. The BDD
-crate translates `.feature` files into the same `TestPlan`; JavaScript /
-TypeScript step bodies execute on the embedded QuickJS engine inside that
-pipeline. There is no second runner.
+Every test — Rust `#[ferritest]`, parameterized `#[ferritest_each]`, TypeScript `ferridriver test` specs, and Gherkin scenarios — flows through one execution pipeline: `TestRunner::run()`.
+
+- `ferridriver-testjs` bundles TypeScript specs with rolldown, compiles them to QuickJS bytecode once (persisted in a content-hashed disk cache), and translates them into a `TestPlan`.
+- `ferridriver-bdd` parses `.feature` files into the same `TestPlan` and executes Rust or QuickJS-backed step bodies inside the same workers.
 
 ```mermaid
 flowchart LR
@@ -110,15 +130,11 @@ flowchart LR
   class disp router
 ```
 
-A few consequences:
+Key properties of this pipeline:
 
-- **Workers launch browsers concurrently** via `tokio::join!`, not
-  sequentially. On a warm machine, overlapping launches save 80–100 ms
-  per extra worker.
-- **The dispatcher is work-stealing**. Fast workers pick up more tests.
-  You don't hand-balance anything.
-- **Retry re-enqueues**. A failed test goes back on the shared queue —
-  any worker can grab it, not just the one that failed.
+- **Concurrent browser startup.** Workers launch their browsers concurrently via `tokio::join!`, overlapping startup latency across workers.
+- **Work-stealing dispatch.** Workers pull items from an MPMC channel as they finish, so fast workers pick up more tests automatically.
+- **Worker-agnostic retries.** Failed tests are re-enqueued onto the shared queue so any idle worker can run the retry.
 
 ## A single test, end to end
 
@@ -136,41 +152,29 @@ sequenceDiagram
   W->>B: ensure launched (once per worker)
   W->>Ctx: create fresh context
   Ctx->>P: new page
-  W->>W: inject fixtures (browser, context, page, test_info)
-  W->>T: beforeEach(ctx)
+  W->>W: resolve fixtures (browser, context, page, request, test_info)
+  W->>T: beforeEach
   W->>T: run test body
   T->>P: actions + assertions (auto-wait)
-  W->>T: afterEach(ctx)
+  W->>T: afterEach
   alt on failure
-    W->>P: screenshot
+    W->>P: screenshot / trace / video
   end
   W->>Ctx: close
   W->>D: result (Passed / Failed / Flaky / Skipped)
 ```
 
-Three things to notice:
+Notice three guarantees:
 
-- The `Browser` survives between tests. The `BrowserContext` does not.
-- `afterEach` runs even when the test body fails. That is how teardown
-  stays reliable.
-- Retry is separate from this loop — a failed test goes back into the
-  dispatcher; the diagram plays out again, possibly on a different
-  worker.
+- The `Browser` survives across tests on a worker; the `BrowserContext` is created fresh and closed after every test.
+- `afterEach` hooks and fixture teardowns run in LIFO order even when the test body fails.
+- Retries re-enter the dispatcher cleanly with a fresh context, possibly on a different worker.
 
-## Why the shape is this shape
+## Why the architecture looks like this
 
-- **One engine, many frontends.** Adding a new test style (a new macro,
-  a new DSL, an MCP tool) doesn't fork the execution path. It translates
-  into a `TestPlan` and lets the core handle the rest.
-- **Rust owns the hot path.** Polling, actionability checks, selector
-  compilation, CDP transport — all Rust. The TypeScript `expect` wrapper
-  is a thin shim that issues one NAPI call per assertion; the retry loop
-  stays inside Rust.
-- **Per-worker browser, per-test context.** Launching a browser is the
-  most expensive thing you can do. Creating a context is cheap. Amortize
-  the first, refresh the second.
-- **Dispatch via enum, not trait object.** Uniform API without the
-  vtable cost.
+- **One engine, many frontends.** Adding a test style, reporter, or MCP tool does not fork browser automation. Every frontend translates into `TestPlan` or calls `ferridriver` directly.
+- **Rust owns the hot path.** Selector parsing, actionability checks, CDP/BiDi/WebKit framing, and `expect` retry loops all run in Rust. TypeScript `test()` and `expect()` run natively inside the embedded QuickJS engine (`ferridriver-script`) directly over `ferridriver-expect` — with no Node.js process and no IPC hop. Meanwhile, `@ferridriver/node` exposes the core browser API to external Node.js/Bun scripts via NAPI-RS.
+- **Per-worker browser, per-test context.** Launching a browser is expensive; creating a `BrowserContext` is cheap. Amortize the browser across a worker and refresh the context for every test.
+- **Zero-dependency tooling.** The trace viewer, UI mode, and HTML report live in `ferridriver-viewer` and are compiled directly into the CLI binary, so `ferridriver trace view` and `--ui` work completely offline.
 
-For the file-level map, see the [workspace section in the root
-README](https://github.com/salamaashoush/ferridriver#project-layout).
+For the full 30-crate workspace layout, see the [Project layout table in the repository README](https://github.com/salamaashoush/ferridriver#project-layout).

@@ -1,0 +1,180 @@
+---
+title: Installation
+description: Install the ferridriver CLI, Rust crates (v0.8, MSRV 1.98.0), npm packages, and any of the 13 supported browser and tool targets.
+---
+
+import { PackageManagerTabs, Tab, Tabs } from '@rspress/core/theme';
+
+# Installation
+
+Install the `ferridriver` CLI binary for TypeScript tests, BDD, scripting, MCP, and browser management — or add the Rust crates or npm packages directly to your project.
+
+## CLI binary
+
+### One-line install (Linux, macOS)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/salamaashoush/ferridriver/main/install.sh | bash
+```
+
+The installer sets up system dependencies, downloads the verified `ferridriver` binary to `FERRIDRIVER_INSTALL_DIR` (default `$HOME/.ferridriver/bin`), and installs Chromium.
+
+Pass options to customize the install:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/salamaashoush/ferridriver/main/install.sh | bash -s -- --no-browser   # skip Chromium download
+curl -fsSL https://raw.githubusercontent.com/salamaashoush/ferridriver/main/install.sh | bash -s -- --deps-only    # system deps only
+curl -fsSL https://raw.githubusercontent.com/salamaashoush/ferridriver/main/install.sh | bash -s -- --canary       # rolling build from main
+```
+
+### Prebuilt binaries (6 targets)
+
+Prebuilt archives are published on [GitHub Releases](https://github.com/salamaashoush/ferridriver/releases/latest) for all six targets:
+
+| Platform | Target triple | Archive |
+|---|---|---|
+| Linux x86\_64 (static musl) | `x86_64-unknown-linux-musl` | `.tar.gz` |
+| Linux aarch64 (static musl) | `aarch64-unknown-linux-musl` | `.tar.gz` |
+| macOS x86\_64 | `x86_64-apple-darwin` | `.tar.gz` |
+| macOS arm64 (Apple Silicon) | `aarch64-apple-darwin` | `.tar.gz` |
+| Windows x86\_64 (MSVC) | `x86_64-pc-windows-msvc` | `.zip` |
+| Windows aarch64 (MSVC) | `aarch64-pc-windows-msvc` | `.zip` |
+
+Or install from source via Cargo (MSRV **1.98.0**):
+
+```bash
+cargo install ferridriver-cli
+```
+
+### Upgrading
+
+Keep the CLI up to date in place with `ferridriver upgrade`:
+
+```bash
+ferridriver upgrade            # update to the latest release on your channel
+ferridriver upgrade --check    # check for updates without modifying the binary
+ferridriver upgrade --canary   # switch to the rolling build from main
+ferridriver upgrade --stable   # switch a canary build back to stable releases
+ferridriver upgrade --tag v0.8.1
+```
+
+## Rust crates
+
+Current release series: **`0.8`** (`0.8.1`). Minimum supported Rust version (MSRV): **`1.98.0`**.
+
+```toml title="Cargo.toml"
+[dependencies]
+ferridriver = "0.8"
+
+[dev-dependencies]
+ferridriver-test = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+```
+
+Companion crates published in lockstep: `ferridriver-expect`, `ferridriver-bdd`, `ferridriver-mcp`, and their matching `*-macros` crates. No build-time system libraries are required beyond a working linker and `pkg-config` on Linux.
+
+## TypeScript, Node.js, and Bun packages
+
+<Tabs groupId="pkg">
+<Tab label="@ferridriver/test">
+
+Type declarations for `ferridriver test` specs, `ferridriver bdd` steps, and plain scripts (`@ferridriver/test/script`). No Node.js runtime is needed to execute tests — the `ferridriver` binary runs them directly.
+
+<PackageManagerTabs command="install -D @ferridriver/test" />
+
+</Tab>
+<Tab label="@ferridriver/node">
+
+NAPI-RS browser automation API for Node.js and Bun scripts.
+
+<PackageManagerTabs command="install @ferridriver/node" />
+
+Platform binaries resolve automatically via `optionalDependencies`:
+
+| Platform | Package |
+|---|---|
+| macOS arm64 | `@ferridriver/node-darwin-arm64` |
+| Linux x64 (glibc) | `@ferridriver/node-linux-x64-gnu` |
+| Linux arm64 (glibc) | `@ferridriver/node-linux-arm64-gnu` |
+| Windows x64 (MSVC) | `@ferridriver/node-win32-x64-msvc` |
+| Windows arm64 (MSVC) | `@ferridriver/node-win32-arm64-msvc` |
+
+</Tab>
+<Tab label="@ferridriver/extension">
+
+Type declarations for authoring custom ferridriver extensions (`defineTool`, `defineFixtures`, and manifest types).
+
+<PackageManagerTabs command="install -D @ferridriver/extension" />
+
+</Tab>
+</Tabs>
+
+## Browsers and companion tools
+
+`ferridriver install` downloads browsers and companion tools into a local cache. All **13** targets are supported:
+
+| Target | What it installs |
+|---|---|
+| `chromium` | Chromium for Testing (default when no target is passed) |
+| `chromium-headless-shell` | Lightweight headless Chromium shell (preferred automatically in headless mode) |
+| `chromedriver` | ChromeDriver matching the newest cached Chromium for Classic WebDriver |
+| `firefox` | Bundled Firefox build for WebDriver BiDi |
+| `webkit` | Playwright WebKit build (Linux and macOS) |
+| `safari` | Configures Safari / `safaridriver` automation on macOS |
+| `ladybird` | Official Ladybird release (macOS Apple Silicon and Linux x86\_64 / arm64) |
+| `lightpanda` | Official Lightpanda release (macOS and Linux x86\_64 / arm64) |
+| `android` | Android SDK command-line tools, platform-tools (`adb`), and emulator image |
+| `android-driver` | Pair of Android UI Automator APKs used by the Android device API |
+| `ios` | iOS Simulator runtime verification and setup on macOS |
+| `axe` | `axe-core` rule engine for accessibility audits |
+| `ffmpeg` | Static `ffmpeg` build for `--video` test recording |
+
+Common install commands:
+
+```bash
+ferridriver install chromium                           # default browser
+ferridriver install chromium-headless-shell            # faster headless Chromium
+ferridriver install --with-deps chromium               # Linux: also install system libs
+ferridriver install firefox webkit                     # cross-browser coverage
+ferridriver install chromium chromedriver              # Classic WebDriver for Chromium
+ferridriver install ladybird lightpanda                # independent engines
+ferridriver install axe ffmpeg                         # accessibility audits & video recording
+```
+
+### Cache location and pruning
+
+Override the browser cache directory with `FERRIDRIVER_BROWSERS_PATH`. Defaults:
+
+- **Linux:** `~/.cache/ferridriver/`
+- **macOS:** `~/Library/Caches/ferridriver/`
+- **Windows:** `%LOCALAPPDATA%\ferridriver\`
+
+Installing a target removes older cached versions of that same target while leaving newer builds (such as a beta beside stable) and other browsers intact. Pass `--no-remove` to keep every version:
+
+```bash
+ferridriver install --no-remove chromium
+```
+
+### WebKit notes
+
+:::warning Linux and macOS only
+The `webkit` backend runs on **Linux and macOS only** — there is no Windows build because Playwright's `--inspector-pipe` transport relies on a Unix fork/dup model. It uses Playwright's WebKit build, not macOS `WKWebView`.
+:::
+
+WebKit binaries are discovered in this order:
+
+1. `FERRIDRIVER_WEBKIT` pointing at a Playwright WebKit checkout containing `pw_run.sh`.
+2. An existing Playwright cache (`npx playwright install webkit`).
+3. The ferridriver cache populated by `ferridriver install webkit`.
+
+To pin a specific Playwright WebKit revision from `browsers.json` programmatically, use `BrowserInstaller::install_webkit_revision` (with `with_download_hosts` for private mirrors).
+
+### Ladybird and Lightpanda notes
+
+- **Ladybird:** `ferridriver install ladybird` downloads the latest release from `download.ladybird.org/releases.json` (SHA-256 verified). Lookup order: `LADYBIRD_PATH`, ferridriver cache, then `/Applications/Ladybird.app` (macOS) or `/opt/ladybird` (Linux). Linux requires glibc 2.39+.
+- **Lightpanda:** `ferridriver install lightpanda` downloads the latest GitHub release (SHA-256 verified; set `GITHUB_TOKEN` on shared CI to avoid API rate limits). Lookup order: `LIGHTPANDA_PATH`, ferridriver cache, then `lightpanda` on `PATH`. Lightpanda has no native Windows build; run it in WSL.
+
+### Android and iOS notes
+
+- **Android:** `ferridriver install android` provisions the Android SDK and emulator (pass `--accept-licenses`, `--android-api-level`, or `--android-sdk` as needed). Run `ferridriver install android-driver` to fetch the UI Automator APKs required for native device actions.
+- **iOS:** `ferridriver install ios` requires macOS with Xcode and Simulator runtimes installed.

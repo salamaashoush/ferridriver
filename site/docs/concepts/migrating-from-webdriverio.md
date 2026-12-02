@@ -1,24 +1,29 @@
-# Coming from WebdriverIO
+---
+title: Migrating from WebdriverIO
+description: Run existing WebdriverIO 7 Cucumber suites on ferridriver bdd without rewriting step definitions or page objects using the ferridriver-wdio extension.
+---
 
-A WebdriverIO 7 suite written for `@wdio/cucumber-framework` runs on
-`ferridriver bdd` without editing its step definitions or page objects.
-The `ferridriver-wdio` extension package, which ships in the repository
-under `extensions/wdio`, supplies what such a suite imports:
+# Migrating from WebdriverIO
 
-| Specifier | What it serves |
+A WebdriverIO 7 suite built on `@wdio/cucumber-framework` can run directly on `ferridriver bdd` without rewriting its step definitions or page objects.
+
+The `ferridriver-wdio` extension package (located under `extensions/wdio` in the repository) provides the module specifiers a WebdriverIO suite imports:
+
+| Specifier | What it provides |
 |---|---|
 | `webdriverio`, `@wdio/globals` | `browser`, `driver`, `$`, `$$` |
-| `expect-webdriverio` | `expect` with WebdriverIO's matchers, and `setOptions` |
+| `expect-webdriverio` | `expect` with WebdriverIO matchers and `setOptions` |
 | `@testing-library/webdriverio` | `setupBrowser`, `within`, `configure` |
 | `@wdio/utils` | `UNICODE_CHARACTERS` |
-| `@wdio/cucumber-framework` | the cucumber registrars |
+| `@wdio/cucumber-framework` | Cucumber step and hook registrars |
 
-It also installs `browser`, `$`, `$$` and `expect` as globals, which is
-how a WebdriverIO suite reaches them, and turns off ferridriver's
-built-in step library, since a WebdriverIO suite brings its own.
+The extension also installs `browser`, `$`, `$$`, and `expect` as globals and disables ferridriver's built-in step library so your suite's own step definitions do not collide with it.
 
-```toml
-# ferridriver.toml, next to the suite
+## Configuration
+
+Add the `ferridriver-wdio` extension and mirror the keys your steps read from `wdio.conf` under `[test.worldParameters.wdio]`:
+
+```toml title="ferridriver.toml"
 extensions = ["../path/to/ferridriver/extensions/wdio"]
 
 [test]
@@ -32,73 +37,67 @@ cucumberOpts = { timeout = 60000 }
 downloadsDir = "tmp/downloads"
 ```
 
-`worldParameters.wdio` is the suite's `wdio.conf` for whatever the
-steps read: every key lands on `browser.config`, and the shim reads
-`baseUrl`, `waitforTimeout`, `waitforInterval`, `cucumberOpts.timeout`
-(the step timeout, 60s when unset, as WebdriverIO's cucumber framework
-has it) and `downloadsDir` (where every download is saved under the
-name the browser suggests, as Chrome's `download.default_directory`
-puts it).
+Every key under `worldParameters.wdio` is exposed on `browser.config`. The shim reads:
 
-## What maps onto what
+- `baseUrl` — base URL for relative `browser.url(...)` calls.
+- `waitforTimeout` and `waitforInterval` — default polling limits for `waitFor*` commands.
+- `cucumberOpts.timeout` — step timeout (defaults to `60000` ms when omitted, matching `@wdio/cucumber-framework`).
+- `downloadsDir` — destination folder where downloads are saved using the browser's suggested filename.
 
-Every WebdriverIO element is a Playwright locator taking the FIRST
-match. WebdriverIO never complains about a second match; Playwright's
-strict mode would. An element remembers the frame it was found in, as a
-WebDriver element reference belongs to its browsing context.
+## How WebdriverIO APIs map to ferridriver
 
-| WebdriverIO | ferridriver |
+:::note First-match semantics instead of strict mode
+Every WebdriverIO element maps to a Playwright locator taking the *first* match. WebdriverIO never errors when multiple nodes match a selector, whereas Playwright strict mode would. Each element also remembers the frame it was queried in, matching WebDriver browsing-context semantics.
+:::
+
+| WebdriverIO API | ferridriver mapping |
 |---|---|
-| CSS, `//xpath`, `(//xpath)[1]`, `./relative` | the same selector; an absolute XPath from an element still searches the whole document, as WebDriver does |
-| `=Link text`, `*=Partial`, `h1=Text`, `div.class*=Text` | the equivalent XPath |
-| `a >>> b` | `a b`: Playwright's CSS already pierces shadow roots |
-| `isDisplayed`, `isClickable`, `isDisplayedInViewport`, `isFocused` | WebdriverIO's own in-page scripts, so a visibility verdict is the one the suite got before |
-| `getText` | the rendered text, empty for an element that is not displayed |
-| `click({ x, y })` | offsets from the element's centre |
-| `moveTo({ xOffset, yOffset })` | offsets from its top-left corner (WebdriverIO 7) |
-| `setValue`, `addValue` | key presses after focus; a file input receives the path instead |
-| `browser.keys`, `performActions`, `releaseActions` | W3C input actions over Playwright's mouse and keyboard, tick by tick |
-| `execute`, `executeAsync` | `evaluate` in the current frame, arguments spread, elements passed as handles |
-| `switchToFrame`, `switchToParentFrame` | a frame stack every later command resolves against |
-| `getWindowHandles`, `switchToWindow`, `switchWindow`, `newWindow` | the context's pages |
-| `waitUntil`, `waitForDisplayed`, `waitForExist`, ... | polling with WebdriverIO's timeouts and messages |
-| `addCommand`, `overwriteCommand` | the same, on `browser` or on every element |
+| CSS, `//xpath`, `(//xpath)[1]`, `./relative` | Same selector; absolute XPath from a child element still searches the whole document as in WebDriver |
+| `=Link text`, `*=Partial`, `h1=Text`, `div.class*=Text` | Translated to the equivalent XPath expression |
+| `a >>> b` | `a b` (Playwright's CSS engine already pierces shadow roots) |
+| `isDisplayed`, `isClickable`, `isDisplayedInViewport`, `isFocused` | WebdriverIO's own in-page check scripts, preserving existing visibility verdicts |
+| `getText` | Rendered visible text (empty string when the element is not displayed) |
+| `click({ x, y })` | Pointer offsets from the element's center |
+| `moveTo({ xOffset, yOffset })` | Pointer offsets from the element's top-left corner (WebdriverIO 7 convention) |
+| `setValue`, `addValue` | Focus + key presses; file inputs receive the file path directly |
+| `browser.keys`, `performActions`, `releaseActions` | W3C input actions replayed tick-by-tick over Playwright's mouse and keyboard |
+| `execute`, `executeAsync` | `evaluate` in the active frame with spread arguments and element handles |
+| `switchToFrame`, `switchToParentFrame` | Frame stack applied to all subsequent commands |
+| `getWindowHandles`, `switchToWindow`, `switchWindow`, `newWindow` | Mapped to pages within the current `BrowserContext` |
+| `waitUntil`, `waitForDisplayed`, `waitForExist`, ... | Polling with WebdriverIO's configured timeouts and error messages |
+| `addCommand`, `overwriteCommand` | Registered on `browser` or on every element instance |
 
-`expect(element)`, `expect(browser)` and `expect($$(...))` get
-expect-webdriverio's matchers, with its 2s default wait; anything else
-goes to the runtime's Jest-shaped `expect`. Testing-library queries
-match roles and labels through Playwright's engines, and text, test ids,
-placeholders, titles, alt text and display values with
-dom-testing-library's own rules.
+`expect(element)`, `expect(browser)`, and `expect($$(...))` use `expect-webdriverio` matchers with a 2 s default wait; all other values delegate to the runtime's Jest-compatible `expect`. Testing Library queries resolve roles and labels through Playwright's selector engines and text, test IDs, placeholders, titles, alt text, and display values using `dom-testing-library` rules.
 
-## What a suite's helpers need
+## Wiring custom suite helpers
 
-A suite usually leans on a helper package of its own, for logging in,
-seeding data or reading an inbox. That belongs in a second extension
-package that provides the helper's specifier and registers its commands
-on the shim's `browser`:
+Most WebdriverIO suites rely on an internal helper package (for authentication, seeding data, or reading test emails). Package that helper as a second ferridriver extension that registers custom commands on the shim's `browser`:
 
-```ts
-// acme-wdio/src/install.ts
-import { Given } from "@cucumber/cucumber";
-import { browser } from "ferridriver-wdio";
+```ts title="acme-wdio/src/install.ts"
+import { Given } from '@cucumber/cucumber';
+import { browser } from 'ferridriver-wdio';
 
-browser.addCommand("acmeLogin", async (user: string) => {
+browser.addCommand('acmeLogin', async (user: string) => {
   await browser.url(`/login?as=${user}`);
 });
 
-Given("I am logged in as {string}", async function (user: string) {
+Given('I am logged in as {string}', async function (user: string) {
   await browser.acmeLogin(user);
 });
 ```
 
-List it after `ferridriver-wdio` in `extensions`, so its commands are on
-`browser` before the suite's steps run.
+List your helper extension *after* `ferridriver-wdio` in `extensions` so its custom commands attach to `browser` before step definitions execute.
 
-## Not supported
+## Unsupported features
 
-`browser.mock` and other network interception, the `aria/`, `-android`
-and `-ios` selector strategies, `react$`, alerts (`acceptAlert` and
-friends), and `@wdio/mocha-framework` suites. A WebdriverIO command the
-shim lacks fails as `not a function` naming it, rather than doing
-something else.
+:::warning Known WebdriverIO shim gaps
+The following WebdriverIO features are not implemented in `ferridriver-wdio`:
+
+- `browser.mock` and WebdriverIO-style network interception
+- `aria/`, `-android`, and `-ios` selector strategies
+- `react$` component queries
+- Classic alert commands (`acceptAlert` and related methods)
+- `@wdio/mocha-framework` suites
+
+Calling an unimplemented command fails immediately with a `not a function` error naming the missing method rather than silently misbehaving.
+:::

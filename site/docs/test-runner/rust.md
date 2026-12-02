@@ -1,12 +1,13 @@
+---
+title: Rust tests
+description: "Write browser E2E tests in native Rust with #[ferritest], dependency-injected fixtures, auto-retrying assertions, cargo test, and ferridriver rust-test."
+---
+
 # Rust tests
 
-Write tests with `#[ferritest]`; generate a harness with
-`ferridriver_test::main!()`; run with `cargo test`. A complete runnable
-project — including a full-stack in-process Axum + JSON API example — lives at
-`examples/rust-e2e` in the repository.
+Write end-to-end tests in Rust with `#[ferritest]`, generate a test harness with `ferridriver_test::main!()`, and run them with `cargo test` or `ferridriver rust-test`. A complete runnable example — including an in-process Axum server and JSON API tests — lives at `examples/rust-e2e` in the repository.
 
-Building a web app in Axum, Actix-web, Loco, Ferro, Leptos, Dioxus, or HTMX?
-See [Testing Rust Web Apps](/test-runner/frameworks) for copy-paste guides.
+Building a web app in Axum, Actix-web, Loco, Ferro, Leptos, Dioxus, or HTMX? See [Testing Rust Web Apps](/test-runner/frameworks) for copy-paste guides. Prefer writing Playwright-style TypeScript specs? See [TypeScript & JS specs](/test-runner/typescript).
 
 ## Project layout
 
@@ -18,7 +19,7 @@ ferridriver init --rust
 
 Or add the harness manually:
 
-```
+```text
 my-project/
 ├── Cargo.toml
 ├── ferridriver.toml         # optional, auto-discovered
@@ -30,19 +31,15 @@ my-project/
 
 ## Harness
 
-```rust
-// tests/e2e.rs
+```rust title="tests/e2e.rs"
 mod homepage;
 mod login;
 ferridriver_test::main!();
 ```
 
-Or pass an async setup closure to `main!(|harness| ...)` to start an
-in-process web server (`AppServer::spawn_tcp` / `AppServer::spawn_std_tcp`),
-set `base_url`, and seed global fixtures before the suite runs:
+Or pass an async setup closure to `main!(|harness| ...)` to start an in-process web server (`AppServer::spawn_tcp` / `AppServer::spawn_std_tcp`), set `base_url`, and seed global fixtures before the suite runs:
 
-```rust
-// tests/e2e.rs
+```rust title="tests/e2e.rs"
 use ferridriver_test::prelude::*;
 
 mod homepage;
@@ -67,8 +64,7 @@ ferridriver_test::main!(|harness| async move {
 });
 ```
 
-```toml
-# Cargo.toml
+```toml title="Cargo.toml"
 [[test]]
 name = "e2e"
 harness = false
@@ -78,20 +74,17 @@ ferridriver-test = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 ```
 
+:::info Lean default features on `ferridriver-test`
+`ferridriver-test` ships with `default = []` so your Cargo test binaries compile fast without pulling in TUI or web server crates. Optional features (`watch-ui`, `ui-server`, and `full`) are only needed if you invoke `--watch` or `--ui` directly on the compiled `cargo test` binary. Running `ferridriver rust-test --ui` or `ferridriver rust-test --watch` works out of the box with lean defaults because the CLI hosts the UI server and streams events from the test binary over a local socket.
+:::
+
 ## Tests, return types, and fixture parameters
 
-`#[ferritest]` functions declare what they need as parameters: `&T` or `Arc<T>`
-parameters resolve the fixture named after the parameter (or override the name
-with `#[from("fixture_name")]`), and a `TestContext` parameter gives dynamic
-access (`ctx.get::<T>("name")`).
+`#[ferritest]` functions declare what they need as parameters: `&T` or `Arc<T>` parameters resolve the fixture named after the parameter (or override the name with `#[from("fixture_name")]`), and a `TestContext` parameter gives dynamic access (`ctx.get::<T>("name")`).
 
-Bodies can either omit a return type (implicit `?` against `TestFailure`) or
-declare an explicit return type implementing `IntoTestResult` — including `()`,
-`ferridriver_test::Result<()>`, `anyhow::Result<()>`, or
-`Result<(), Box<dyn std::error::Error>>`:
+Bodies can omit a return type (implicit `?` against `TestFailure`) or declare any explicit return type implementing `IntoTestResult` — including `()`, `ferridriver_test::Result<()>`, `anyhow::Result<()>`, or `Result<(), Box<dyn std::error::Error>>`:
 
-```rust
-// tests/homepage.rs
+```rust title="tests/homepage.rs"
 use ferridriver_test::prelude::*;
 
 #[ferritest]
@@ -130,13 +123,9 @@ Built-in fixtures:
 | `test_info` | `&TestInfo` / `Arc<TestInfo>` | Test — retry index, output dir, attachments |
 | `browser` | `&Browser` / `Arc<Browser>` | Worker — shared across the worker's tests |
 
-Plain `assert!` / `assert_eq!` / panics are caught and reported as that test's
-failure, with the panic's backtrace attached. Standard Rust `#[ignore]`,
-`#[ignore = "reason"]`, `#[should_panic]`, and
-`#[should_panic(expected = "...")]` attributes work on `#[ferritest]` and
-`#[ferritest_each]` functions:
+Plain `assert!` / `assert_eq!` / panics are caught and reported as that test's failure, with the panic's backtrace attached. Standard Rust `#[ignore]`, `#[ignore = "reason"]`, `#[should_panic]`, and `#[should_panic(expected = "...")]` attributes work on `#[ferritest]` and `#[ferritest_each]` functions:
 
-```rust
+```rust title="tests/annotations.rs"
 #[ferritest]
 #[ignore = "requires staging credentials"]
 async fn staging_oauth(page: &Page) -> ferridriver_test::Result<()> {
@@ -153,10 +142,7 @@ async fn panics_on_invalid_state() {
 
 ## Driving the browser
 
-Every option-taking operation is a deferred action: await it directly for
-defaults, or chain option setters first — no `None` arguments, no option
-structs at call sites. Timeouts accept untyped millisecond literals (`2_000`)
-or a `Duration`:
+Every option-taking operation is a deferred action: await it directly for defaults, or chain option setters first — no `None` arguments, no option structs at call sites. Timeouts accept untyped millisecond literals (`2_000`) or a `Duration`:
 
 ```rust
 page.goto(url).wait_until(LoadState::NetworkIdle).timeout(10_000).await?;
@@ -184,12 +170,9 @@ let (download, ()) = page.expect_download(|| page.click("#export")).await?;
 
 ## Custom fixtures
 
-`#[fixture]` registers a scoped, dependency-injected fixture. Fixtures can be
-infallible (`-> T` or `-> Fixture<T>`) or fallible (`-> Result<T, E>` or
-`-> Result<Fixture<T>, E>`), with optional cleanup via `.on_teardown(...)` or
-`.on_teardown_result(...)`:
+`#[fixture]` registers a scoped, dependency-injected fixture. Fixtures can be infallible (`-> T` or `-> Fixture<T>`) or fallible (`-> Result<T, E>` or `-> Result<Fixture<T>, E>`), with optional cleanup via `.on_teardown(...)` or `.on_teardown_result(...)`:
 
-```rust
+```rust title="tests/fixtures.rs"
 #[fixture(scope = "worker")]
 async fn db() -> ferridriver_test::Result<Fixture<DbHandle>> {
     let db = DbHandle::connect().await?;
@@ -207,11 +190,9 @@ async fn lists_users(page: &Page, db: &DbHandle, seeded_users: &Vec<String>) {
 }
 ```
 
-See [Fixtures and hooks](/test-runner/fixtures-and-hooks) for global fixtures,
-`#[from("name")]` aliases, overridable `base_url`, and parent-module hook
-inheritance.
+See [Fixtures and hooks](/test-runner/fixtures-and-hooks) for global fixtures, `#[from("name")]` aliases, overridable `base_url`, and parent-module hook inheritance.
 
-## Run
+## Running tests
 
 ```bash
 cargo test --test e2e
@@ -219,20 +200,20 @@ cargo test --test e2e login_flow
 cargo test --test e2e -- --headed --backend webkit -j 1
 cargo test --test e2e -- -g smoke --retries 2
 ferridriver rust-test --test e2e --headed --grep smoke
+ferridriver rust-test --test e2e --ui
 ```
 
-Tests run headless by default; pass `--headed` to watch them in a window.
-The harness understands standard libtest flags (`[FILTER...]`, `--exact`,
-`--skip`, `--ignored`, `--include-ignored`, `--list --format terse`,
-`--test-threads`), so `cargo test --test e2e my_test` works out of the box.
-`ferridriver rust-test` wraps `cargo test` / `cargo nextest` and forwards
-common runner flags (`--headed`, `--backend`, `--workers`, `--grep`, `--tag`,
-`--retries`, `--watch`, `--ui`) to harness binaries via `FERRITEST_*`
-environment variables.
+Tests run headless by default; pass `--headed` to watch them in a window. The harness understands standard libtest flags (`[FILTER...]`, `--exact`, `--skip`, `--ignored`, `--include-ignored`, `--list --format terse`, `--test-threads`), so `cargo test --test e2e my_test` works out of the box.
+
+`ferridriver rust-test` wraps `cargo test` / `cargo nextest` and forwards runner flags (`--headed`, `--backend`, `--workers`, `--grep`, `--tag`, `--retries`, `--watch`, `--ui`, `--debug`) to harness binaries via `FERRITEST_*` environment variables.
+
+:::tip Live debugging with `--debug`
+Pass `ferridriver rust-test --test e2e --debug` (or `--debug=fail`) to pause the test in place and publish its live browser as a [named session](/scripting/named-sessions) so you can step through actions or inspect DOM state interactively.
+:::
 
 ## `#[ferritest]` attributes
 
-```
+```text
 retries = N             # per-test retry count
 timeout = "30s"         # per-test timeout — "500ms", "30s", "5m", ...
 tag     = "smoke"       # tag for --tag filtering (repeatable)
@@ -254,7 +235,7 @@ info    = "JIRA-123"    # arbitrary metadata
 
 Context overrides use structured keys (Playwright's `test.use`):
 
-```
+```text
 viewport = "390x844"    locale = "de-DE"       color_scheme = "dark"
 timezone_id = "..."     user_agent = "..."     device_scale_factor = 2.0
 is_mobile  has_touch  offline  java_script_enabled = false  bypass_csp
@@ -264,7 +245,7 @@ use_options = r#"{...}"#   # raw-JSON escape hatch for the rest
 
 ## Parameterized tests
 
-```rust
+```rust title="tests/titles.rs"
 #[ferritest_each(data = [
     ("https://example.com",   "Example Domain"),
     ("https://rust-lang.org", "Rust Programming Language"),
@@ -276,8 +257,4 @@ async fn title_check(page: &Page, url: &str, title: &str) -> ferridriver_test::R
 }
 ```
 
-Generates one test per row — named after the `names` entry, or the row
-values when `names` is omitted. Fixture parameters come first; the
-remaining parameters receive the tuple elements. Every `#[ferritest]`
-attribute (plus `#[ignore]` and `#[should_panic]`) is accepted and applies
-to all rows.
+`#[ferritest_each]` generates one test per row — named after the `names` entry, or the row values when `names` is omitted. Fixture parameters come first; the remaining parameters receive the tuple elements. Every `#[ferritest]` attribute (plus `#[ignore]` and `#[should_panic]`) applies to all generated rows.

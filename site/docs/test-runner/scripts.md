@@ -1,52 +1,54 @@
+---
+title: Plain scripts
+description: Run zero-boilerplate TypeScript and JavaScript browser checks via scriptMatch with page, expect, and test already in scope.
+---
+
 # Plain scripts
 
-A file named by `[test] scriptMatch` runs as a plain script: no import, no
-`test()` call, just the steps.
+Any file matched by `[test] scriptMatch` runs as a plain script: no imports, no `test()` wrapper — just top-level `await` steps.
 
-```ts
+```ts title="checks/signup.ts"
 await page.goto('https://example.com/');
 await page.getByRole('link', { name: 'Learn more' }).click();
 await expect(page).toHaveURL(/iana/);
 ```
 
-```toml
+```toml title="ferridriver.toml"
 [test]
 scriptMatch = ["checks/*.ts"]
 ```
 
-Each script is one test, titled by its file name without the extensions
-(`checks/signup.ts` is `signup`). Its body is the file's top level, with
-top-level `await`, and these in scope:
+## Globals in scope
 
-- `page`, `context`, `browser` and `request`: the test's own fixtures,
-  configured by `use` exactly as a test file's are.
-- `expect`, with every matcher.
-- `test`, the base test, for `test.step()` and `test.info()`.
+Each script executes as a single test titled after its filename without extensions (so `checks/signup.ts` becomes `signup`). The top-level body has these globals pre-bound:
 
-Everything a test gets, a script gets: the configured trace, video and
-screenshot, retries, `--repeat-each`, every project, every reporter, and
-the automatic fixtures and overrides an extension contributes with
-`defineFixtures`. Every browser call is a `pw:api` step of the test, and
-`test.step()` names a group of them.
+- `page`, `context`, `browser`, and `request` — configured by `use` identically to standard specs.
+- `expect` — every built-in assertion and matcher.
+- `test` — the base test object for `test.step()` and `test.info()`.
 
-A script can import other modules; it is bundled on its own, so an error
-or a step names the line of the file it was written in. It is evaluated
-afresh for every attempt and repetition, never at collection, so listing
-(`ferridriver test --list`) compiles a script and runs none of it.
+## Runner integration
 
-A script declares no tests: `test('...', ...)` inside one fails the run
-and says so. A file both `testMatch` and `scriptMatch` name is a script.
-A config that sets only `scriptMatch` discovers no test files, where one
-setting neither falls back to `**/*.spec.ts` and `**/*.test.ts`.
+Plain scripts participate in the entire runner lifecycle: configured traces, video, screenshots, retries, `--repeat-each`, projects, reporters, and automatic fixtures contributed by extensions via `defineFixtures`. Every browser call records a `pw:api` step, and `test.step()` groups steps cleanly in reports and traces.
 
-## Types
+Each script bundles independently with Rolldown, so stack traces and steps point directly to your source file and line numbers. Scripts are evaluated fresh on each attempt and repetition — never during collection — so `ferridriver test --list` compiles scripts without executing them.
 
-`@ferridriver/test/script` declares the script globals. Reference it from
-a script, or name it in a `tsconfig.json`:
+## Discovery rules
 
-```ts
+- Calling `test('...', ...)` inside a plain script fails the run with a clear diagnostic.
+- If a file matches both `testMatch` and `scriptMatch`, it runs as a plain script.
+- A config setting only `scriptMatch` discovers no spec files; a config setting neither defaults to `**/*.spec.ts` and `**/*.test.ts`.
+
+## TypeScript editor types
+
+`@ferridriver/test/script` declares the script globals separately from `@ferridriver/test` (because standard spec files receive fixtures via test parameters rather than globals). Reference it at the top of a script or include it in `tsconfig.json`:
+
+```ts title="checks/signup.ts"
 /// <reference types="@ferridriver/test/script" />
+
+await page.goto('https://example.com/');
+await expect(page).toHaveTitle(/Example/);
 ```
 
-It is kept apart from `@ferridriver/test` because a test file has none of
-these globals; its fixtures arrive as the test function's argument.
+:::tip Need hooks, `describe`, or custom fixtures?
+Graduate to standard spec files with `import { test, expect } from '@ferridriver/test'` — see [TypeScript & JS specs](/test-runner/typescript) and [Configuration](/test-runner/config).
+:::

@@ -1,0 +1,197 @@
+---
+title: Hooks & Lifecycle Tags
+description: Attach setup and teardown hooks across scenario, worker, feature, and step boundaries in TypeScript/JavaScript or Rust, and control scenario execution with Gherkin tags.
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# Hooks & lifecycle tags
+
+Lifecycle hooks run setup and teardown code around workers, features, scenarios, and individual steps. Every hook supports optional tag filter expressions and explicit execution ordering.
+
+## Available hook points
+
+| Scope | TypeScript / JS (`playwright-bdd` & Cucumber) | Rust | Runs |
+| --- | --- | --- | --- |
+| Worker / run | `BeforeWorker`, `AfterWorker`, `BeforeAll`, `AfterAll` | `#[before(all)]`, `#[after(all)]` | Once per worker / feature lifecycle |
+| Feature | — | `#[before(feature)]`, `#[after(feature)]` | Before and after a `.feature` file |
+| Scenario | `BeforeScenario`, `AfterScenario`, `Before`, `After` | `#[before(scenario)]`, `#[after(scenario)]` | Around every matching scenario |
+| Step | `BeforeStep`, `AfterStep` | `#[before(step)]`, `#[after(step)]` | Around every step in a matching scenario |
+
+<Tabs groupId="lang">
+  <Tab label="TypeScript / JS">
+
+Use `createBdd()` from `playwright-bdd` to destructure fixtures (`page`, `$tags`, `$testInfo`, `$step`, `$workerInfo`), or import Cucumber-style hooks from `@cucumber/cucumber`:
+
+```ts title="steps/hooks.ts"
+import { createBdd } from 'playwright-bdd';
+
+const {
+  BeforeWorker,
+  AfterWorker,
+  BeforeScenario,
+  AfterScenario,
+  BeforeStep,
+  AfterStep,
+} = createBdd();
+
+BeforeWorker(async ({ $workerInfo }) => {
+  console.log(`Worker ${$workerInfo.workerIndex} starting`);
+});
+
+AfterWorker(async ({ $workerInfo }) => {
+  console.log(`Worker ${$workerInfo.workerIndex} finished`);
+});
+
+BeforeScenario(async ({ context }) => {
+  await context.clearCookies();
+});
+
+BeforeScenario({ tags: '@auth', order: 10 }, async ({ page }) => {
+  await page.goto('https://app.example.com/login');
+});
+
+AfterScenario(async ({ page, $testInfo }) => {
+  if ($testInfo.status === 'failed') {
+    await $testInfo.attach('failure-screenshot', {
+      body: await page.screenshot(),
+      contentType: 'image/png',
+    });
+  }
+});
+
+BeforeStep(async ({ $step }) => {
+  // Runs before every step with access to $step.title
+});
+
+AfterStep(async ({ $step }) => {
+  // Runs after every step, even on step failure
+});
+```
+
+`@cucumber/cucumber` hooks (`Before`, `After`, `BeforeAll`, `AfterAll`, `BeforeStep`, `AfterStep`) work identically with `this` bound to the scenario World:
+
+```ts title="steps/cucumber-hooks.ts"
+import { After, AfterAll, Before, BeforeAll } from '@cucumber/cucumber';
+
+Before({ tags: '@auth' }, async function () {
+  await this.page.goto('https://app.example.com/login');
+});
+
+After(async function (scenario) {
+  if (scenario?.result?.status === 'FAILED') {
+    await this.attach(await this.page.screenshot(), 'image/png');
+  }
+});
+
+BeforeAll(async () => {
+  // Worker-level setup
+});
+
+AfterAll(async () => {
+  // Worker-level teardown
+});
+```
+
+  </Tab>
+  <Tab label="Rust">
+
+Attach Rust hooks with `#[before(...)]` and `#[after(...)]` attributes from `ferridriver_bdd::prelude::*`:
+
+```rust title="tests/hooks.rs"
+use ferridriver_bdd::prelude::*;
+
+#[before(all)]
+async fn start_database() {
+    // Runs once before scenarios start
+}
+
+#[before(scenario)]
+async fn fresh_world(world: &mut BrowserWorld) {
+    world.set_var("started_at", &chrono::Utc::now().to_rfc3339());
+}
+
+#[before(scenario, tags = "@auth", order = 10)]
+async fn login(world: &mut BrowserWorld) {
+    world.page()?.goto("https://app.example.com/login").await?;
+}
+
+#[after(scenario)]
+async fn cleanup_scenario(world: &mut BrowserWorld) {
+    // Runs on every scenario, even when earlier hooks or steps fail
+    let _ = world;
+}
+
+#[after(all)]
+async fn stop_database() {
+    // Worker/suite teardown
+}
+```
+
+  </Tab>
+</Tabs>
+
+## Tag-driven scenario modifiers
+
+Special Gherkin tags control execution behavior directly on a feature, rule, or scenario—matching `playwright-bdd` and Playwright conventions:
+
+| Tag | Effect |
+| --- | --- |
+| `@only` | Run only tagged scenarios (guard in CI with `--forbid-only`) |
+| `@skip`, `@skip(cond)` | Skip the scenario unconditionally or when `cond` matches |
+| `@fixme`, `@fixme(cond)` | Mark the scenario as expected-broken and skip it |
+| `@fail`, `@fail(cond)` | Expect the scenario to fail |
+| `@slow`, `@slow(cond)` | Triple the scenario timeout |
+| `@wip`, `@pending` | Skip the scenario as work-in-progress |
+| `@retries:N` | Override the retry count for this scenario (e.g. `@retries:2`) |
+| `@timeout:N` | Override the scenario timeout in milliseconds (e.g. `@timeout:15000`) |
+| `@mode:serial`, `@serial` | Run scenarios in the feature serially in order |
+| `@mode:parallel` | Run scenarios in the feature in parallel (default) |
+| `@mode:default` | Run scenarios in defined order without aborting on failure |
+| `@use(key=value, ...)` | Override context options before browser context creation (e.g. `@use(locale=fr-FR, hasTouch)`) |
+
+```gherkin title="tests/features/payments.feature"
+@mode:serial
+Feature: Payment retries
+
+  @retries:2 @timeout:15000 @use(locale=en-GB)
+  Scenario: Handle transient gateway latency
+    Given I navigate to "/checkout"
+    When I click the "Pay now" button
+    Then I should see "Payment complete"
+```
+
+## Tag filter expressions
+
+Hook `tags` filters accept the same boolean expression grammar as the `--tags` CLI flag:
+
+```text title="tag-expressions"
+@smoke
+not @wip
+@smoke and not @wip
+@fast or @critical
+(@smoke or @regression) and not @wip
+```
+
+## Ordering
+
+`order` is an integer (`i32` in Rust, `number` in JS/TS)—lower values run earlier during setup:
+
+- `Before*` hooks run in **ascending** `order`.
+- `After*` hooks run in **descending** `order` (LIFO), so teardown mirrors setup.
+
+## Hook failure semantics
+
+:::info Cleanup guarantee
+`After*` hooks always run even when earlier `Before*` hooks, steps, or other `After*` hooks fail.
+:::
+
+- **Failing `Before` hook:** The scenario is marked failed, its steps do not execute, and all matching `After` hooks still run.
+- **Failing `After` hook:** The scenario is marked failed even if every step passed, and subsequent `After` hooks still run.
+- **`BeforeAll` / `AfterAll` failures:** Failures stay isolated and do not cascade into unrelated suites.
+
+## Learn more
+
+- [BDD overview](/bdd/overview) — authoring styles and fixtures
+- [JavaScript & TypeScript API](/bdd/javascript-api) — `createBdd`, `$`-fixtures, and World options
+- [Running BDD tests](/bdd/running) — `--tags`, `--forbid-only`, and CLI flags

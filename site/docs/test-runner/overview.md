@@ -1,46 +1,37 @@
+---
+title: Test runner
+description: Unified Playwright-shaped test runner for TypeScript specs, Rust tests, BDD features, and plain scripts with parallel workers, auto-retrying assertions, traces, and UI mode.
+---
+
 # Test runner
 
-Playwright-shaped runner for Rust. Parallel workers, auto-retrying
-assertions, DAG-resolved fixtures, hooks, retries with flaky detection,
-snapshots, traces, and a wide set of reporters. Runs the same execution
-pipeline whether tests are written in Rust or as Gherkin features (with
-Rust or JavaScript / TypeScript step bodies).
+Ferridriver ships a unified, Playwright-shaped test runner built in Rust. It executes the same worker pool, fixture lifecycle, auto-retrying assertions, tracing, and reporting pipeline across every authoring style:
 
-## Features
+- **TypeScript & JS specs** (`ferridriver test`, `@ferridriver/test`) — zero Node.js or Bun required; Rolldown bundles specs into cached QuickJS bytecode.
+- **Rust tests** (`#[ferritest]`, `ferridriver-test`) — native `cargo test` and `ferridriver rust-test` harnesses with shared domain types and in-process servers.
+- **BDD / Gherkin** (`ferridriver bdd`) — `.feature` files backed by Rust or JavaScript / TypeScript step definitions.
+- **Plain scripts** (`scriptMatch`) — zero-boilerplate top-level `await` checks with `page`, `expect`, and `test` already in scope.
 
-- **Parallel execution.** N workers, each with its own browser. MPMC
-  work-stealing dispatch. Browsers launch concurrently (`tokio::join!`),
-  saving 80–100 ms per extra worker on warm machines.
-- **Serial suites.** `SuiteMode::Serial` runs tests in order and skips
-  the rest on first failure.
-- **Auto-retrying assertions.** `expect()` polls on the Playwright
-  schedule (`100, 250, 500, 1000, 1000, ...` ms).
-- **Fixtures.** DAG-resolved, scoped (global / worker / test), injected
-  via `FixturePool`.
-- **Hooks.** `#[before_all]`, `#[after_all]`, `#[before_each]`,
-  `#[after_each]`, per-suite per-worker tracking.
-- **Retries with flaky detection.** Failed tests re-dispatched; final
-  status is `Flaky` if a later attempt passes.
-- **Reporters.** list, line, dot, progress, JSON (Playwright's shape),
-  JUnit, HTML, blob + `merge-reports`, GitHub annotations, markdown,
-  TAP, TeamCity, CTRF, allure, rerun, Cucumber Messages, cucumber-json,
-  usage, null — multiplexed via an event bus. See
-  [Reporters](/test-runner/reporters).
-- **Snapshots.** Text `.snap` files with unified diff, plus pixel-diff
-  PNG snapshots.
-- **Traces.** Playwright-compatible ZIP traces (viewable with
-  `npx playwright show-trace`).
-- **Filters.** `--grep`, `--grep-invert` (`-G`), `--tag`, `--shard`,
-  `--last-failed`, `--forbid-only`, `--project`.
-- **Order.** `--shuffle` runs files, and tests in parallel mode, in a
-  random order and prints the seed; `--shuffle <seed>` repeats it.
-- **Reporters.** `--reporter` replaces the configured reporters;
-  `--add-reporter` adds one on top of them.
+## Capabilities
 
-## Entry points
+- **Parallel workers.** Runs `N` workers with MPMC work-stealing dispatch, launching each worker's browser concurrently (`tokio::join!`) to save 80–100 ms per extra worker on warm machines.
+- **Serial & locked suites.** `SuiteMode::Serial` (Rust) and `test.describe.serial` (TS) run tests in order and skip remaining tests on first failure; named `lock` groups serialize only tests that share a resource.
+- **Auto-retrying assertions.** `expect()` polls in Rust on Playwright's schedule (`100, 250, 500, 1000, 1000, ...` ms) — **68+ matchers in Rust** (46+ web-first, HTTP, snapshot, and poll matchers plus 22 Jest value matchers) and **54+ built-ins in JS/TS**.
+- **Scoped fixtures & hooks.** Dependency-injected fixtures (`global`, `worker`, `test`) with automatic LIFO teardown, plus `beforeAll`, `afterAll`, `beforeEach`, and `afterEach` hooks.
+- **Retries with flaky detection.** Failed tests re-run immediately or in isolation; a test that passes on a later attempt is reported as `Flaky`.
+- **Interactive UI & live debugging.** Launch `--ui` for a localhost web app with live results, watch re-runs, and embedded traces, or pause a test in place with `--debug` / `--debug=fail` to inspect the live browser via [named sessions](/scripting/named-sessions).
+- **Traces & snapshots.** Record Playwright-compatible ZIP traces and inspect them locally with `ferridriver trace view` (embedded viewer), `ferridriver trace show` (terminal summary), or `ferridriver trace ls`. Compare text `.snap` files, ARIA trees, and pixel-diff PNG screenshots.
+- **Composable reporters.** Multiplex events to `list`, `line`, `dot`, `progress`, `json`, `junit`, `html`, `blob` + `merge-reports`, `stream`, `github`, `markdown`, `tap`, `teamcity`, `ctrf`, `perfetto`, `allure`, `rerun`, `cucumber-json`, `messages`, `usage`, or custom TS reporters. Pass `--reporter` to replace configured reporters or `--add-reporter` to append one.
+- **Selection, sharding & ordering.** Filter runs with `--grep`, `--grep-invert` (`-G`), `--tag`, `--project`, `--last-failed`, `--only-changed`, `--forbid-only`, and `--shard X/N`. Randomize execution order with `--shuffle` and reproduce any run with `--shuffle <seed>`.
 
-- [Rust](/test-runner/rust) — `#[ferritest]`, `ferridriver_test::main!()`, `cargo test`-driven.
-- [BDD](/bdd/overview) — Gherkin features with Rust or JS / TS step bodies via `ferridriver bdd`.
-- [`expect` matchers](/test-runner/expect) — all 38 matchers with auto-retry.
-- [Fixtures and hooks](/test-runner/fixtures-and-hooks) — wiring test state.
-- [Configuration](/test-runner/config) — `ferridriver.{toml,yaml,json}`, env vars, CLI flags.
+## Where to go next
+
+- [TypeScript & JS specs](/test-runner/typescript) — `@ferridriver/test`, custom fixtures, Playwright compatibility via `--module-alias`, `--ui`, and `--debug`.
+- [Rust tests](/test-runner/rust) — `#[ferritest]`, `ferridriver_test::main!()`, `cargo test`, and `ferridriver rust-test`.
+- [Testing Rust web apps](/test-runner/frameworks) — copy-paste guides for Axum, Loco, Ferro, Actix-web, Leptos, Dioxus, and HTMX.
+- [Plain scripts](/test-runner/scripts) — run boilerplate-free checks via `scriptMatch`.
+- [BDD / Gherkin](/bdd/overview) — feature files with Rust or JS/TS step definitions via `ferridriver bdd`.
+- [`expect` matchers](/test-runner/expect) — complete Rust and TypeScript assertion reference.
+- [Fixtures and hooks](/test-runner/fixtures-and-hooks) — scoped dependency injection and test lifecycle.
+- [Reporters](/test-runner/reporters) — built-in formats, sharded `blob` merging, and custom TypeScript reporters.
+- [Configuration](/test-runner/config) — `ferridriver.{toml,yaml,json}` and `ferridriver.config.ts`, projects, `use`, media modes, and bundler options.

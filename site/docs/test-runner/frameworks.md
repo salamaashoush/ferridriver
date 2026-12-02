@@ -1,28 +1,22 @@
+---
+title: Testing Rust web apps
+description: Copy-paste E2E browser testing guides for Axum, Ferro, Kit, Cot, Loco.rs, Actix-web, Leptos, Dioxus, and HTMX in native Rust without Node.js.
+---
+
 # Testing Rust Web Apps
 
-Test your Rust web application end-to-end in a real browser — Chromium, Firefox,
-or WebKit — without Node.js, npm, or a second language.
+Test your Rust web application end-to-end in a real browser — Chromium, Firefox, or WebKit — without Node.js, npm, or a second language. (Prefer Playwright-style TypeScript specs? See [TypeScript & JS specs](/test-runner/typescript).)
 
 ## Why E2E test Rust apps in Rust?
 
-- **Zero Node.js toolchain.** One `Cargo.toml`, one `cargo test --test e2e`, one
-  CI environment. No `package.json`, no TypeScript test harness drifting behind
-  your Rust backend.
-- **Shared Rust domain types.** Import your app's own `Todo`, `User`, and
-  request/response DTOs directly inside E2E tests. A field rename in your backend
-  fails `cargo test` at compile time.
-- **In-process servers on ephemeral ports.** `AppServer::spawn_tcp` and
-  `AppServer::spawn_std_tcp` bind `127.0.0.1:0`, spawn your router on the test
-  Tokio runtime, and trigger graceful shutdown automatically.
-- **Direct DB and application-state assertions.** Drive the real UI in Chromium,
-  assert HTTP API responses with `expect(&resp).to_have_status(200)?`, and query
-  your SQLx / SeaORM pool or in-memory state in the very same test function.
+- **Zero Node.js toolchain.** One `Cargo.toml`, one `cargo test --test e2e`, one CI environment. No `package.json`, no TypeScript test harness drifting behind your Rust backend.
+- **Shared Rust domain types.** Import your app's own `Todo`, `User`, and request/response DTOs directly inside E2E tests. A field rename in your backend fails `cargo test` at compile time.
+- **In-process servers on ephemeral ports.** `AppServer::spawn_tcp` and `AppServer::spawn_std_tcp` bind `127.0.0.1:0`, spawn your router on the test Tokio runtime, and trigger graceful shutdown automatically.
+- **Direct DB and application-state assertions.** Drive the real UI in Chromium, assert HTTP API responses with `expect(&resp).to_have_status(200)?`, and query your SQLx / SeaORM pool or in-memory state in the very same test function.
 
-Add `ferridriver-test` to `[dev-dependencies]` and declare a `harness = false`
-integration test binary:
+Add `ferridriver-test` to `[dev-dependencies]` and declare a `harness = false` integration test binary:
 
-```toml
-# Cargo.toml
+```toml title="Cargo.toml"
 [dev-dependencies]
 ferridriver-test = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
@@ -32,30 +26,26 @@ name = "e2e"
 harness = false
 ```
 
-Run it like any Cargo integration test:
+Run it like any Cargo integration test, or launch the interactive UI with `ferridriver rust-test --ui` (works out of the box with `ferridriver-test`'s lean `default = []` features):
 
 ```bash
 ferridriver install chromium
 cargo test --test e2e
 cargo test --test e2e creates_todo -- --headed
+ferridriver rust-test --test e2e --ui
 ```
 
 ---
 
 ## Axum
 
-Two patterns cover almost every Axum codebase: a **shared global server** for
-fast read-mostly suites, and a **per-test isolated server** when every test
-needs a clean database.
+Two patterns cover almost every Axum codebase: a **shared global server** for fast read-mostly suites, and a **per-test isolated server** when every test needs a clean database.
 
 ### Shared global server with `Harness`
 
-Start one in-process Axum server in `ferridriver_test::main!(|harness| ...)`,
-wire its ephemeral address as the default `base_url`, and seed shared state into
-the global fixture pool:
+Start one in-process Axum server in `ferridriver_test::main!(|harness| ...)`, wire its ephemeral address as the default `base_url`, and seed shared state into the global fixture pool:
 
-```rust
-// tests/e2e.rs
+```rust title="tests/e2e.rs"
 use std::sync::Arc;
 use ferridriver_test::prelude::*;
 use my_app::{AppState, CreateTodo, Todo, router};
@@ -117,12 +107,9 @@ ferridriver_test::main!(|harness| async move {
 
 ### Per-test isolated server + fresh SQLite/SQLx DB
 
-When tests mutate database state in parallel, spawn a fresh server and
-in-memory SQLite (or per-test Postgres schema) inside a test-scoped
-`#[fixture]`. Override the built-in `base_url` fixture so `page.goto("/...")`
-and `request.get("/...")` automatically resolve against that test's server:
+When tests mutate database state in parallel, spawn a fresh server and in-memory SQLite (or per-test Postgres schema) inside a test-scoped `#[fixture]`. Override the built-in `base_url` fixture so `page.goto("/...")` and `request.get("/...")` automatically resolve against that test's server:
 
-```rust
+```rust title="tests/isolated_e2e.rs"
 use ferridriver_test::prelude::*;
 use sqlx::SqlitePool;
 
@@ -175,23 +162,17 @@ async fn signup_persists_user_row(page: &Page, app: &TestApp) -> ferridriver_tes
 ferridriver_test::main!();
 ```
 
-Every parallel worker runs each test against its own ephemeral port and its own
-isolated SQLite pool, with automatic LIFO teardown when the test finishes.
+Every parallel worker runs each test against its own ephemeral port and its own isolated SQLite pool, with automatic LIFO teardown when the test finishes.
 
 ---
 
 ## Full-Stack Rust Frameworks (Ferro, Kit, Cot & Laravel-inspired stacks)
 
-Modern batteries-included Rust web frameworks — such as **Ferro**, **Kit**,
-**Cot**, and custom Laravel-inspired stacks built on Axum + Tokio + SeaORM +
-Inertia.js / Askama / HTMX — expose an application router or test-server
-builder directly in Rust.
+Modern batteries-included Rust web frameworks — such as **Ferro**, **Kit**, **Cot**, and custom Laravel-inspired stacks built on Axum + Tokio + SeaORM + Inertia.js / Askama / HTMX — expose an application router or test-server builder directly in Rust.
 
-With `ferridriver-test`, you test the full stack (migrations, middleware, CSRF
-tokens, session cookies, Inertia/SSR rendering, and SeaORM models) inside a
-single Rust binary:
+With `ferridriver-test`, you test the full stack (migrations, middleware, CSRF tokens, session cookies, Inertia/SSR rendering, and SeaORM models) inside a single Rust binary:
 
-```rust
+```rust title="tests/fullstack_e2e.rs"
 use ferridriver_test::prelude::*;
 use sea_orm::{Database, DatabaseConnection, EntityTrait};
 
@@ -244,23 +225,17 @@ async fn inertia_or_ssr_dashboard_flow(
 }
 ```
 
-### Pairing E2E tests with `ferridriver mcp`
-
-During development, run `ferridriver mcp` alongside your framework's dev server
-so coding agents (Claude Code, Cursor, Codex, etc.) can inspect live DOM/ARIA
-snapshots, click through Inertia/HTMX flows, and check network errors, then
-lock every fixed bug into a permanent `#[ferritest]` regression test in
-`tests/e2e.rs`. Both use the exact same browser engine and locator semantics.
+:::tip Pairing E2E tests with `ferridriver mcp` and `--debug`
+During development, run `ferridriver mcp` alongside your dev server so coding agents can inspect live DOM/ARIA snapshots and network errors, or pause a failing Rust test with `ferridriver rust-test --debug=fail` to inspect the live page over a [named session](/scripting/named-sessions). Both share the exact same browser engine and locator semantics.
+:::
 
 ---
 
 ## Loco.rs
 
-Loco.rs apps boot cleanly in-process via `loco_rs::boot::create_app`. Bind its
-router with `AppServer::spawn_tcp` and expose Loco's `AppContext` as a fixture
-so tests can assert against SeaORM and Loco's stub mailer directly:
+Loco.rs apps boot cleanly in-process via `loco_rs::boot::create_app`. Bind its router with `AppServer::spawn_tcp` and expose Loco's `AppContext` as a fixture so tests can assert against SeaORM and Loco's stub mailer directly:
 
-```rust
+```rust title="tests/loco_e2e.rs"
 use ferridriver_test::prelude::*;
 use loco_rs::{
     app::AppContext,
@@ -325,11 +300,9 @@ ferridriver_test::main!();
 
 ## Actix-web
 
-Actix-web's `HttpServer::listen` takes a `std::net::TcpListener`. Use
-`AppServer::spawn_std_tcp` and forward the `ShutdownSignal` to Actix's
-`ServerHandle::stop(true)`:
+Actix-web's `HttpServer::listen` takes a `std::net::TcpListener`. Use `AppServer::spawn_std_tcp` and forward the `ShutdownSignal` to Actix's `ServerHandle::stop(true)`:
 
-```rust
+```rust title="tests/actix_e2e.rs"
 use actix_web::{App, HttpResponse, HttpServer, web};
 use ferridriver_test::prelude::*;
 
@@ -362,9 +335,7 @@ ferridriver_test::main!(|harness| async move {
 });
 ```
 
-`AppServer::spawn_std_tcp` binds `127.0.0.1:0` synchronously before spawning
-the server task, so `server.base_url()` is ready immediately with zero port
-conflicts across parallel runs.
+`AppServer::spawn_std_tcp` binds `127.0.0.1:0` synchronously before spawning the server task, so `server.base_url()` is ready immediately with zero port conflicts across parallel runs.
 
 ---
 
@@ -372,17 +343,12 @@ conflicts across parallel runs.
 
 ### SSR + Wasm hydration
 
-Full-stack Leptos (Axum/Actix) and Dioxus Fullstack apps serve SSR HTML first
-and then attach event listeners once the WebAssembly bundle hydrates. Start the
-SSR server in-process with `AppServer::spawn_tcp` (just like the Axum section
-above), and follow these hydration best practices so tests are never flaky:
+Full-stack Leptos (Axum/Actix) and Dioxus Fullstack apps serve SSR HTML first and then attach event listeners once the WebAssembly bundle hydrates. Start the SSR server in-process with `AppServer::spawn_tcp` (just like the Axum section above), and follow these hydration practices so tests are never flaky:
 
-1. **Never use `page.wait_for_timeout(...)` for hydration.** Rely on
-   auto-retrying web-first assertions or an explicit hydration marker.
-2. **Expose a hydration attribute in dev/test builds** (e.g., set
-   `data-hydrated="true"` on `<body>` inside a root `Effect` / `use_effect`):
+1. **Never use `page.wait_for_timeout(...)` for hydration.** Rely on auto-retrying web-first assertions or an explicit hydration marker.
+2. **Expose a hydration attribute in dev/test builds** (for example, set `data-hydrated="true"` on `<body>` inside a root `Effect` / `use_effect`):
 
-   ```rust
+   ```rust title="tests/hydration_e2e.rs"
    #[ferritest]
    async fn counter_increments_after_hydration(page: &Page) -> ferridriver_test::Result<()> {
        page.goto("/").await?;
@@ -397,8 +363,7 @@ above), and follow these hydration best practices so tests are never flaky:
    }
    ```
 
-3. **Retry idempotent interactions with `to_pass`** when you cannot add a
-   hydration marker to a third-party widget:
+3. **Retry idempotent interactions with `to_pass`** when you cannot add a hydration marker to a third-party widget:
 
    ```rust
    to_pass(|| async {
@@ -411,43 +376,35 @@ above), and follow these hydration best practices so tests are never flaky:
 
 ### Client-side Wasm (CSR) apps
 
-A CSR app (Leptos CSR, Dioxus Web, Yew) compiles for `wasm32-unknown-unknown`,
-while the E2E harness runs on your host target. Gate `ferridriver-test` under
-host-only `dev-dependencies`:
+A CSR app (Leptos CSR, Dioxus Web, Yew) compiles for `wasm32-unknown-unknown`, while the E2E harness runs on your host target. Gate `ferridriver-test` under host-only `dev-dependencies`:
 
-```toml
-# Cargo.toml
+```toml title="Cargo.toml"
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 ferridriver-test = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
-Build the static bundle first (`trunk build` or `dx build --platform web`) and
-let `ferridriver.toml` serve the built files with SPA fallback:
+Build the static bundle first (`trunk build` or `dx build --platform web`) and let `ferridriver.toml` serve the built files with SPA fallback:
 
-```toml
-# ferridriver.toml
+```toml title="ferridriver.toml"
 [[test.webServer]]
 staticDir = "dist"   # Trunk; for Dioxus: "target/dx/<app>/debug/web/public"
 spa = true           # Fallback client-side routes to index.html
 ```
 
-Prefer pre-built `staticDir` over `command = "trunk serve"` or `dx serve`: dev
-servers often answer HTTP requests while Wasm is still compiling, causing early
-tests to hit a build-progress screen.
+:::tip Prefer pre-built `staticDir` over live dev servers
+Dev servers like `trunk serve` or `dx serve` often answer HTTP requests while Wasm is still compiling, causing early tests to hit a build-progress screen.
+:::
 
 ---
 
 ## HTMX + Askama / Maud
 
-Server-rendered HTML templates (Askama, Maud, Tera, MiniJinja) paired with HTMX
-need **zero JavaScript build step** — and with `ferridriver-test`, your E2E
-suite needs zero JavaScript too.
+Server-rendered HTML templates (Askama, Maud, Tera, MiniJinja) paired with HTMX need **zero JavaScript build step** — and with `ferridriver-test`, your E2E suite needs zero JavaScript too.
 
-Because `expect(...)` auto-retries on Playwright's polling schedule, HTMX DOM
-swaps require no manual sleeps:
+Because `expect(...)` auto-retries on Playwright's polling schedule, HTMX DOM swaps require no manual sleeps:
 
-```rust
+```rust title="tests/htmx_e2e.rs"
 #[ferritest]
 async fn htmx_adds_and_deletes_item(
     page: &Page,
@@ -481,11 +438,9 @@ async fn htmx_adds_and_deletes_item(
 
 ## CI Workflow (GitHub Actions)
 
-No `actions/setup-node`, no `npm ci`, no Playwright JavaScript package. Install
-the `ferridriver` CLI, cache the browser binary, and run `cargo test --test e2e`:
+No `actions/setup-node`, no `npm ci`, no Playwright JavaScript package. Install the `ferridriver` CLI, cache the browser binary, and run `cargo test --test e2e`:
 
-```yaml
-# .github/workflows/e2e.yml
+```yaml title=".github/workflows/e2e.yml"
 name: E2E Tests
 
 on:
@@ -530,6 +485,4 @@ jobs:
             test-results/
 ```
 
-See [Rust tests](/test-runner/rust) for the full `#[ferritest]` reference and
-[Fixtures and hooks](/test-runner/fixtures-and-hooks) for scoped lifecycle
-management.
+See [Rust tests](/test-runner/rust) for the full `#[ferritest]` reference and [Fixtures and hooks](/test-runner/fixtures-and-hooks) for scoped lifecycle management.

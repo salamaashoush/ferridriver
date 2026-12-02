@@ -1,0 +1,214 @@
+---
+title: Backends
+description: Choose across ferridriver's 4 wire protocols (CDP pipe/ws, WebKit Inspector, WebDriver BiDi, Classic WebDriver), 6 desktop browsers, and Android/iOS mobile targets.
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# Backends
+
+ferridriver runs **four wire protocols** (five backends) behind one `Browser` / `BrowserContext` / `Page` / `Locator` API. Every browser speaks one of those protocols, so moving a suite between browsers is a project config change rather than a rewrite.
+
+## Wire protocols at a glance
+
+| Protocol | Transport | Browsers | When to use |
+|---|---|---|---|
+| `cdp` (default) | `pipe` (default) or `ws` | Chromium, Chrome, Lightpanda (`ws`) | Default choice. `pipe` gives the lowest latency; `ws` attaches to a running Chrome or drives Lightpanda. |
+| `webkit` | Inspector pipe | Playwright WebKit | Safari-family rendering coverage on Linux and macOS |
+| `bidi` | WebSocket | Firefox, Safari, Ladybird, Chromium | Firefox, Ladybird, and WebDriver BiDi interop |
+| `webdriver` | HTTP | Safari, Ladybird, Chromium (`chromedriver`), W3C drivers | Real Safari, Selenium grids, Appium |
+
+Legacy combined names (`cdp-pipe`, `cdp-ws`, and `cdp-raw`) are still accepted wherever `backend` is configured, and `protocol` works as an alias for `backend`.
+
+## Desktop browsers
+
+| Browser | Default protocol / transport | Other protocols | Platforms |
+|---|---|---|---|
+| `chromium` | `cdp` (`pipe`) | `cdp` (`ws`), `bidi`, `webdriver` (`chromedriver`) | Linux, macOS, Windows |
+| `firefox` | `bidi` | `webdriver` (connect) | Linux, macOS, Windows |
+| `webkit` | `webkit` | — | Linux, macOS |
+| `safari` | `webdriver` | `bidi` | macOS |
+| `ladybird` | `bidi` | `webdriver` | Linux, macOS |
+| `lightpanda` | `cdp` (`ws`) | — | Linux, macOS |
+
+When a browser does not implement a specific protocol command, ferridriver returns a typed `Unsupported` error. Where a session exposes both BiDi and Classic WebDriver, the `bidi` backend transparently falls back to Classic for operations missing in BiDi (such as cookies or file inputs).
+
+If a browser lacks BiDi user contexts, it runs with a single browsing context per session and the runner restarts the browser after a failure. Any test that times out gets a fresh browser on every backend so a hung page cannot poison subsequent tests.
+
+## Chromium & `chrome-headless-shell` (`cdp`)
+
+By default, headless Chromium launches **`chrome-headless-shell`** — a lighter, faster binary that omits full desktop UI chrome. Run `ferridriver install chromium-headless-shell` (or `ferridriver install chromium`) to populate the cache.
+
+- **Headless default:** resolves `CHROMIUM_HEADLESS_SHELL_PATH`, `CHROMIUM_PATH`, ferridriver's cache (`chromium-headless-shell`, then `chromium`), Playwright's cache, and finally system Chrome.
+- **Full Chromium in headless mode:** set `channel: "chromium"` (or `LaunchOptions { channel: Some("chromium".into()), .. }`) when you need full-Chromium headless features such as browser extensions.
+- **Channel installs:** set `channel` to `"chrome"`, `"chrome-beta"`, `"chrome-canary"`, or `"msedge"` to target an installed system channel.
+- **Classic WebDriver (`chromedriver`):** run `ferridriver install chromium chromedriver` to fetch the matching ChromeDriver binary for your cached Chromium version.
+
+### `cdp` (`transport = "pipe"`) — default
+
+Chromium over Unix pipes (file descriptors 3 and 4). ferridriver launches the browser process directly and communicates over inherited pipes.
+
+- **Strengths:** lowest latency (no WebSocket framing or TCP loopback), deterministic process cleanup when pipes close, full per-worker parallelism.
+- **Limits:** ferridriver must launch the browser itself; it cannot attach to an existing Chrome process over pipes.
+
+### `cdp` (`transport = "ws"`) — launch or attach over WebSocket
+
+The same CDP protocol over a WebSocket (`--backend cdp --cdp-transport ws`, or `backend = "cdp"` with `transport = "ws"` in config). Use `ws` to attach to a persistent Chrome profile, work inside environments that restrict inherited file descriptors, or share one browser across tools.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="cdp_ws.rs"
+use ferridriver::browser_type::{BrowserType, chromium};
+use ferridriver::options::{BrowserTypeOptions, ChromiumTransport, LaunchOptions};
+
+// Launch Chromium over WebSocket
+let browser = BrowserType::chromium_with(&BrowserTypeOptions {
+    transport: Some(ChromiumTransport::Ws),
+    ..Default::default()
+})
+.launch(LaunchOptions::default())
+.await?;
+
+// Or attach to an already-running Chrome instance
+let browser = chromium()
+    .connect("ws://localhost:9222/devtools/browser/abcd-1234", Default::default())
+    .await?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="cdp_ws.ts"
+import { chromium } from '@ferridriver/node';
+
+// Launch Chromium over WebSocket
+const browser = await chromium({ transport: 'ws' }).launch();
+
+// Or attach to an already-running Chrome instance
+const attached = await chromium().connect(
+  'ws://localhost:9222/devtools/browser/abcd-1234',
+);
+```
+
+</Tab>
+</Tabs>
+
+## `webkit` — Playwright WebKit
+
+Speaks Playwright's WebKit Inspector protocol over a NUL-delimited JSON pipe to `pw_run.sh`.
+
+:::warning Linux and macOS only
+The `webkit` backend supports **Linux and macOS only**. There is no Windows support because Playwright's `--inspector-pipe` transport relies on Unix `fork`/`dup` process semantics.
+:::
+
+- **Real WebKit / JavaScriptCore** rendering and JS engine, supporting PDF generation, video recording, network interception, and per-frame execution contexts.
+- Install with `ferridriver install webkit`, reuse an existing `npx playwright install webkit` cache, or point `FERRIDRIVER_WEBKIT` at a checkout containing `pw_run.sh`.
+
+### Raw WebKit Inspector access
+
+`context.new_webkit_session(&page)` exposes a raw WebKit Inspector session on the page's main target (the WebKit counterpart to `new_cdp_session`) for domains such as `LayerTree`:
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="webkit_session.rs"
+let session = context.new_webkit_session(&page)?;
+session.send("LayerTree.enable", serde_json::json!({})).await?;
+let document = session.send("DOM.getDocument", serde_json::json!({})).await?;
+let layers = session
+    .send(
+        "LayerTree.layersForNode",
+        serde_json::json!({ "nodeId": document["root"]["nodeId"] }),
+    )
+    .await?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="webkit_session.ts"
+const session = await context.newWebKitSession(page);
+await session.send('LayerTree.enable', {});
+const document = await session.send('DOM.getDocument', {});
+const layers = await session.send('LayerTree.layersForNode', {
+  nodeId: document.root.nodeId,
+});
+```
+
+</Tab>
+</Tabs>
+
+`send` automatically follows cross-process navigations to the live target. `session.events()` streams events in wire order until that target exits.
+
+## `bidi` — Firefox via WebDriver BiDi
+
+Launches Firefox with an isolated profile and speaks **WebDriver BiDi** over WebSocket.
+
+- **Bundled install:** run `ferridriver install firefox` to download Firefox into the local cache, or set `executable_path` / `executablePath` to target a system Firefox binary.
+- **Real Gecko engine:** full Gecko layout, SpiderMonkey JS engine, and Firefox networking stack.
+- **Known protocol gaps:** HAR recording and download interception return `FerriError::Unsupported` under BiDi.
+
+## `ladybird` — Ladybird over BiDi or Classic WebDriver
+
+Starts the `WebDriver` service shipped beside Ladybird, negotiates a BiDi socket (`webSocketUrl: true`), and drives it over `bidi` (or `webdriver` for Classic HTTP). Install with `ferridriver install ladybird` or set `LADYBIRD_PATH`.
+
+- **Single browsing context:** Ladybird does not yet implement BiDi user contexts, so `browser.newContext()` is unavailable and tests reuse the default context.
+- **Fixed launch args:** the `WebDriver` service constructs Ladybird's own command line, so custom browser flags and launch-level proxies are not supported.
+- **Alpha coverage:** unimplemented commands (emulation, permissions, dialog events, isolated sandboxes) return typed `Unsupported` errors (sandbox scripts fall back to the page realm).
+
+## `lightpanda` — Lightpanda over CDP (`ws`)
+
+Drives `lightpanda serve` on an ephemeral loopback port via CDP over WebSocket (`backend = "cdp"`, `transport = "ws"`). Install with `ferridriver install lightpanda`.
+
+- **Defaults ferridriver tunes automatically:** raises `--cdp-max-connections` to 128 (one CDP connection per context), sets `--cdp-max-message-size` to 64 MiB, disables Lightpanda's 15 s `--http-timeout` so ferridriver timeouts govern, enables sub-resource loading (`--load-resources`), and disables usage telemetry and Prometheus metrics (all overridable via launch `args` / `env`).
+- **What works:** `Page.printToPDF`, `Accessibility.getFullAXTree`, cookies, `Fetch` network interception, `IndexedDB` storage state, and raw `CDPSession`.
+- **Limits:** headless only; minimal layout (pixel snapshots differ from Chromium); no video screencast; popups, blocking dialogs, file choosers, downloads, throttling, heap snapshots, and coverage return `Unsupported`. No native Windows build (run in WSL).
+
+## Mobile targets (Android & iOS Simulator)
+
+ferridriver extends the same engine to real mobile browsers and embedded WebViews:
+
+- **Android (`ferridriver-adb`):** connects directly to the ADB wire protocol to drive Chrome for Android and inspectable Android WebViews on physical devices or emulators. Run `ferridriver install android` to provision the SDK/emulator and `ferridriver install android-driver` for the UI Automator APKs used by native device actions (`AndroidDevice`, `AndroidWebView`). Loopback URLs (`localhost`, `127.0.0.1`) automatically map to the emulator host alias (`10.0.2.2`).
+- **iOS Simulator (macOS):** boots and manages Simulator runtimes on macOS via `simctl` for mobile Safari/WebKit automation. Verify setup with `ferridriver install ios`.
+
+## Cross-backend test matrix
+
+Configure multiple projects in `ferridriver.toml` and target any slice with `--project <name>`:
+
+```toml title="ferridriver.toml"
+[[test.projects]]
+name = "chromium"
+[test.projects.browser]
+browser = "chromium"
+
+[[test.projects]]
+name = "firefox"
+[test.projects.browser]
+browser = "firefox"
+backend = "bidi"
+
+[[test.projects]]
+name = "webkit"
+[test.projects.browser]
+browser = "webkit"
+backend = "webkit"
+```
+
+## Transport latency notes
+
+Approximate per-action protocol round-trip times on a warm local machine:
+
+| Backend | Per-action RTT (p50) | Notes |
+|---|---|---|
+| `cdp` (`pipe`) | ~0.7 ms | Raw pipe I/O, zero framing |
+| `webkit` | ~1.0 ms | NUL-delimited JSON over pipe |
+| `cdp` (`ws`) | ~1.2 ms | WebSocket over loopback |
+| `bidi` | ~1.5 ms | BiDi event loop is slightly chattier |
+
+## Picking in practice
+
+- **New test suite:** start on `cdp` (`pipe`, default) with `chrome-headless-shell`, then add `firefox` (`bidi`) and `webkit` projects for cross-browser CI coverage.
+- **Debugging a single test:** pass `--headed -j 1` (or `--ui`) for linear, visible execution.
+- **Attaching to a logged-in Chrome:** use `cdp` with `transport = "ws"` and `chromium().connect(...)` or `--auto-connect chrome`.
+- **Mobile testing:** use `ferridriver-adb` for Android Chrome/WebView and iOS Simulator on macOS.
