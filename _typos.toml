@@ -50,6 +50,8 @@ unparseable = "unparseable"
 udid = "udid"
 # COSE is CBOR Object Signing and Encryption, the key format WebAuthn uses
 cose = "cose"
+# Portuguese Gherkin Scenario Outline keyword ("Esquema do Cenario" / "Delineacao do Cenario")
+Cenario = "Cenario"
 
 [default.extend-identifiers]
 # Intentional misspelling in Playwright-ported code
