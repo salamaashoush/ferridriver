@@ -62,48 +62,52 @@ async fn send_post_no_body(world: &mut BrowserWorld, url: String) {
   world.set_state(LastHttpResponse(resp));
 }
 
+/// Build `RequestOptions` from a raw body string, parsing JSON at most once.
+pub(crate) fn build_body_options(body: &str) -> RequestOptions {
+  match serde_json::from_str::<serde_json::Value>(body) {
+    Ok(json) => RequestOptions {
+      json_data: Some(json),
+      ..Default::default()
+    },
+    Err(_) => RequestOptions {
+      data: Some(body.as_bytes().to_vec()),
+      ..Default::default()
+    },
+  }
+}
+
+async fn send_request_with_body(
+  world: &mut BrowserWorld,
+  method: &str,
+  url: &str,
+  body: &str,
+) -> Result<(), StepError> {
+  let url_resolved = super::resolve_url(url);
+  let ctx = get_or_create_ctx(world)?;
+  let opts = build_body_options(body);
+  let resp = match method {
+    "POST" => ctx.post(&url_resolved).options(opts).await,
+    "PUT" => ctx.put(&url_resolved).options(opts).await,
+    "PATCH" => ctx.patch(&url_resolved).options(opts).await,
+    other => {
+      let mut opts = opts;
+      opts.method = Some(other.to_string());
+      ctx.fetch(&url_resolved).options(opts).await
+    },
+  }
+  .map_err(|e| StepError::wrap(format!("{method} {url}"), &e))?;
+  world.set_state(LastHttpResponse(resp));
+  Ok(())
+}
+
 #[when("I send a POST request to {string} with body:")]
 async fn send_post_with_body(world: &mut BrowserWorld, url: String, docstring: Option<&str>) {
-  let url_resolved = super::resolve_url(&url);
-  let body = docstring.unwrap_or("").to_string();
-  let ctx = get_or_create_ctx(world)?;
-  let opts = RequestOptions {
-    json_data: serde_json::from_str(&body).ok(),
-    data: if serde_json::from_str::<serde_json::Value>(&body).is_err() {
-      Some(body.into_bytes())
-    } else {
-      None
-    },
-    ..Default::default()
-  };
-  let resp = ctx
-    .post(&url_resolved)
-    .options(opts)
-    .await
-    .map_err(|e| StepError::wrap(format!("POST {url}"), &e))?;
-  world.set_state(LastHttpResponse(resp));
+  send_request_with_body(world, "POST", &url, docstring.unwrap_or("")).await?;
 }
 
 #[when("I send a PUT request to {string} with body:")]
 async fn send_put_with_body(world: &mut BrowserWorld, url: String, docstring: Option<&str>) {
-  let url_resolved = super::resolve_url(&url);
-  let body = docstring.unwrap_or("").to_string();
-  let ctx = get_or_create_ctx(world)?;
-  let opts = RequestOptions {
-    json_data: serde_json::from_str(&body).ok(),
-    data: if serde_json::from_str::<serde_json::Value>(&body).is_err() {
-      Some(body.into_bytes())
-    } else {
-      None
-    },
-    ..Default::default()
-  };
-  let resp = ctx
-    .put(&url_resolved)
-    .options(opts)
-    .await
-    .map_err(|e| StepError::wrap(format!("PUT {url}"), &e))?;
-  world.set_state(LastHttpResponse(resp));
+  send_request_with_body(world, "PUT", &url, docstring.unwrap_or("")).await?;
 }
 
 #[when("I send a DELETE request to {string}")]
@@ -119,24 +123,7 @@ async fn send_delete(world: &mut BrowserWorld, url: String) {
 
 #[when("I send a PATCH request to {string} with body:")]
 async fn send_patch_with_body(world: &mut BrowserWorld, url: String, docstring: Option<&str>) {
-  let url_resolved = super::resolve_url(&url);
-  let body = docstring.unwrap_or("").to_string();
-  let ctx = get_or_create_ctx(world)?;
-  let opts = RequestOptions {
-    json_data: serde_json::from_str(&body).ok(),
-    data: if serde_json::from_str::<serde_json::Value>(&body).is_err() {
-      Some(body.into_bytes())
-    } else {
-      None
-    },
-    ..Default::default()
-  };
-  let resp = ctx
-    .patch(&url_resolved)
-    .options(opts)
-    .await
-    .map_err(|e| StepError::wrap(format!("PATCH {url}"), &e))?;
-  world.set_state(LastHttpResponse(resp));
+  send_request_with_body(world, "PATCH", &url, docstring.unwrap_or("")).await?;
 }
 
 // ── Response assertion steps ───────────────────────────────────────────
@@ -150,6 +137,7 @@ async fn api_response_status(world: &mut BrowserWorld, expected: i64) {
       message: format!("expected API response status {expected}, got {actual}"),
       diff: Some((expected.to_string(), actual.to_string())),
       pending: false,
+      skipped: false,
     });
   }
 }
@@ -174,6 +162,7 @@ async fn api_response_body_contains(world: &mut BrowserWorld, expected: String) 
       message: format!("API response body does not contain \"{expected}\""),
       diff: Some((expected, body)),
       pending: false,
+      skipped: false,
     });
   }
 }
@@ -187,6 +176,7 @@ async fn api_response_body_equals(world: &mut BrowserWorld, expected: String) {
       message: "API response body does not match expected".to_string(),
       diff: Some((expected, body)),
       pending: false,
+      skipped: false,
     });
   }
 }
@@ -200,6 +190,7 @@ async fn api_response_header_contains(world: &mut BrowserWorld, header: String, 
       message: format!("API response header \"{header}\" does not contain \"{expected}\" (got \"{header_val}\")"),
       diff: Some((expected, header_val)),
       pending: false,
+      skipped: false,
     });
   }
 }

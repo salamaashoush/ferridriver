@@ -7,9 +7,7 @@ use ferridriver_bdd_macros::when;
 
 #[when("I attach file {string} to {string}")]
 async fn attach_file(world: &mut BrowserWorld, file_path: String, selector: String) {
-  world
-    .page()?
-    .locator(&selector)
+  super::selector_locator(world, &selector)?
     .set_input_files(ferridriver::options::InputFiles::Paths(vec![std::path::PathBuf::from(
       &file_path,
     )]))
@@ -32,9 +30,7 @@ async fn attach_files(world: &mut BrowserWorld, selector: String, table: Option<
     return Err(StepError::from("data table contained no file paths"));
   }
 
-  world
-    .page()?
-    .locator(&selector)
+  super::selector_locator(world, &selector)?
     .set_input_files(ferridriver::options::InputFiles::Paths(paths))
     .await
     .map_err(|e| StepError::wrap(format!("attach files to \"{selector}\""), &e))?;
