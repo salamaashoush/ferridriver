@@ -141,7 +141,9 @@ fn find_checker(search_roots: &[PathBuf]) -> Option<Checker> {
         TS_PACKAGE.to_string(),
         TS_PACKAGE_BIN.to_string(),
       ],
-      env: Vec::new(),
+      // Every output line counts as a diagnostic, and npm's own notices and
+      // warnings (an unknown key in a user's .npmrc) would fail a clean check.
+      env: vec![("npm_config_loglevel".to_string(), "error".to_string())],
       fetches: true,
     });
   }
