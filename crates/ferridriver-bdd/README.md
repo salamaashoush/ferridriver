@@ -14,23 +14,25 @@ Rust or in JavaScript / TypeScript; both share one registry.
 ```rust
 use ferridriver_bdd::prelude::*;
 
-#[given("I navigate to {string}")]
-async fn navigate(world: &mut BrowserWorld, url: String) {
-    world.page().goto(&url).await.unwrap();
+#[given("I open the checkout page at {string}")]
+async fn open_checkout(world: &mut BrowserWorld, url: String) -> Result<(), StepError> {
+    world.page()?.goto(&url).await.map_err(|e| step_err!("{e}"))?;
+    Ok(())
 }
 
-#[when("I click {string}")]
-async fn click(world: &mut BrowserWorld, selector: String) {
-    world.page().locator(&selector).click().await.unwrap();
+#[when("I submit the checkout form {string}")]
+async fn submit_checkout(world: &mut BrowserWorld, selector: String) -> Result<(), StepError> {
+    world.page()?.locator(&selector).click().await.map_err(|e| step_err!("{e}"))?;
+    Ok(())
 }
 
-#[then("the page should contain text {string}")]
-async fn check_text(
+#[then("the receipt body should contain text {string}")]
+async fn check_receipt(
     world: &mut BrowserWorld,
     text: String,
 ) -> Result<(), StepError> {
     let body = world
-        .page()
+        .page()?
         .locator("body")
         .text_content()
         .await
@@ -67,32 +69,45 @@ cargo test --test bdd
 ferridriver bdd tests/features/
 ```
 
-## JavaScript / TypeScript step bodies
+## JavaScript / TypeScript step bodies (`playwright-bdd` & `@cucumber/cucumber`)
+
+Drop-in support for both `playwright-bdd` (`import { createBdd, DataTable, defineBddConfig, cucumberReporter } from 'playwright-bdd'`) and `@cucumber/cucumber`:
 
 ```ts
 // steps/login.ts
-Given('I navigate to {string}', async function (url: string) {
-  await this.page.goto(url);
+import { expect } from '@ferridriver/test';
+import { createBdd } from 'playwright-bdd';
+
+const { Given, When, Then } = createBdd();
+
+Given('I open the app at {string}', async ({ page }, url: string) => {
+  await page.goto(url);
 });
 
-When('I click {string}', async function (selector: string) {
-  await this.page.locator(selector).click();
+When('I press the {string} action', async ({ page }, label: string) => {
+  await page.getByRole('button', { name: label }).click();
 });
 
-Then('the URL contains {string}', async function (fragment: string) {
-  if (!this.page.url().includes(fragment)) throw new Error('mismatch');
+Then('the URL contains {string}', async ({ page }, fragment: string) => {
+  await expect(page).toHaveURL(new RegExp(fragment));
 });
 ```
 
 ```bash
 ferridriver bdd --steps 'steps/**/*.{js,ts}' tests/features/
+ferridriver bdd --list-steps
 ```
 
 `Given` / `When` / `Then` / `defineStep` (with `And` / `But` aliases) /
 `Before` / `After` / `BeforeAll` / `AfterAll` / `BeforeStep` / `AfterStep` /
+`BeforeScenario` / `AfterScenario` / `BeforeWorker` / `AfterWorker` /
 `defineParameterType` / `setWorldConstructor` / `setDefaultTimeout` /
-`setDefinitionFunctionWrapper` are globals. `this` is the World — `page`,
-`context`, `browser`, `request`, `parameters`, `attach`, `log`, `skip`.
+`setDefinitionFunctionWrapper` are supported. Built-in `playwright-bdd`
+`$`-fixtures (`$tags`, `$testInfo`, `$step`, `$uri`, `$test`, `$workerInfo`),
+`createBdd(test, { worldFixture })`, and `@retries:N` / `@timeout:N` /
+`@mode:serial` tags work out of the box. Set `builtinSteps = false` in `[test]`
+if your suite defines its own steps with identical expressions to the built-in
+library.
 
 Files are bundled with rolldown (TypeScript + `node_modules` + tree-shake),
 compiled to QuickJS bytecode once at startup, and `Module::load`ed per
@@ -143,34 +158,34 @@ Scenario Outline placeholders (`<key>`) substitute into step text, table
 cells, and doc strings recursively. At runtime, `$key` interpolation
 reaches into `world.vars()` / `world.set_var(name, value)`.
 
-## Built-in steps (145)
+## Built-in steps (163)
 
 Source: `crates/ferridriver-bdd/src/steps/`. Counts reflect actual
 `#[given]` / `#[when]` / `#[then]` / `#[step]` registrations.
 
 | Module       | Count | Coverage |
 |--------------|-------|----------|
-| `assertion`  | 34    | Text, visibility, value, attribute, class, state, count, role, ARIA |
-| `interaction`| 20    | Click / double-click / right-click, fill, clear, type, hover, focus, blur, drag, scroll, select, check, uncheck |
-| `network`    | 14    | Route, fulfill, continue, abort, request / response waits, HAR |
+| `assertion`  | 38    | Text, visibility (`I should see`/`not see`), value, attribute, class, state, count, role, ARIA, negated title |
+| `interaction`| 23    | Click / double-click / right-click, button/link/field semantic actions, fill, clear, type, hover, focus, blur, drag, scroll, select, check, uncheck |
+| `network`    | 14    | Route, fulfill, continue, abort, auto-waiting request / response assertions (glob & substring), HAR |
 | `api`        | 11    | API request context: GET/POST/PUT/DELETE/PATCH, headers, body, status / JSON assertions |
-| `storage`    | 8     | localStorage / sessionStorage get / set / clear / remove |
-| `wait`       | 7     | Wait for selector / text / navigation / seconds / load state |
-| `navigation` | 6     | Navigate, back, forward, reload, URL assertions |
-| `frame`      | 6     | Switch frames by name / index, main frame, frame queries |
-| `dialog`     | 5     | Accept / dismiss, prompt text, assert message |
+| `wait`       | 10    | Wait for selector / text / navigation / seconds / load state / URL, `within N seconds` wrapper |
+| `storage`    | 10    | localStorage / sessionStorage get / set / clear / remove / auto-waiting equality assertions |
+| `navigation` | 8     | Navigate, back, forward, reload, positive and negated URL assertions |
+| `frame`      | 6     | Auto-waiting switch frames by name / index, main frame, frame-scoped selector routing |
 | `emulation`  | 6     | Viewport, user agent, geolocation, color scheme, timezone, locale |
-| `mouse`      | 5     | Move to coordinates, scroll by delta, wheel, button holds |
 | `window`     | 5     | Window size, maximize / minimize, tab / window switching |
+| `mouse`      | 5     | Move to coordinates, scroll by delta, wheel, button holds |
+| `dialog`     | 5     | Replaceable accept / dismiss, prompt text, assert message |
+| `cookie`     | 5     | Add, delete, clear all, auto-waiting existence & value assertions |
+| `variable`   | 4     | Set, store text / value, assert variable equality |
+| `screenshot` | 4     | Full page, named file, element-scoped, ARIA snapshot (attached to report) |
 | `keyboard`   | 4     | Press key, press on selector, repeat N times, type slowly |
 | `javascript` | 3     | Execute, evaluate, inject script |
-| `cookie`     | 3     | Add, delete, clear all |
-| `screenshot` | 3     | Full page, named file, element-scoped |
-| `variable`   | 3     | Set, store text / attribute / property / count of selector |
-| `file`       | 2     | Upload to input, assert download |
+| `file`       | 2     | Upload single or multiple files to input |
 
-Call `StepRegistry::reference()` from a `bdd_main!()` binary for the live
-expression list with parameter types.
+Run `ferridriver bdd --list-steps` (or `--list-steps --format json`) or call
+`StepRegistry::reference()` from a `bdd_main!()` binary for the live expression list.
 
 ## Reporters
 

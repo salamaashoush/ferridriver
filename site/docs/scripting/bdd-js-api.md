@@ -1,17 +1,45 @@
 # BDD JavaScript / TypeScript API
 
-Cucumber-js-shaped surface, native-backed. Step bodies in JS / TS run
+Drop-in support for both **`playwright-bdd`** (`import { createBdd, DataTable, defineBddConfig, cucumberReporter } from 'playwright-bdd'`)
+and **`@cucumber/cucumber`**, native-backed. Step bodies in JS / TS run
 through the same Rust `TestRunner` that drives Rust `#[ferritest]`
 tests — same workers, retries, reporters, fixtures.
 
-## Step registration
+## `playwright-bdd` drop-in API
 
 ```ts
-Given("I navigate to {string}", async function (url: string) {
+import { expect, test as base } from '@ferridriver/test';
+import { createBdd } from 'playwright-bdd';
+
+const test = base.extend<{ cart: Cart }>({
+  cart: async ({ page }, use) => { await use(await Cart.open(page)); },
+});
+
+const { Given, When, Then, BeforeScenario, AfterScenario } = createBdd(test);
+
+BeforeScenario(async ({ $tags, $testInfo }) => {
+  // $tags, $testInfo, $step, $uri, $test, and $workerInfo are built-in fixtures
+});
+
+Given('a cart with {int} items', async ({ cart }, count: number) => {
+  await cart.fill(count);
+});
+```
+
+`createBdd()` works with zero arguments (using default browser fixtures), with a custom `test` chain (`createBdd(test)`), or with Cucumber-style `this` binding (`createBdd(test, { worldFixture: 'world' })`). Per-scenario tags `@retries:N`, `@timeout:N`, and `@mode:serial` / `@mode:parallel` are honoured automatically.
+
+## `@cucumber/cucumber` step registration
+
+> Note: If your custom steps reuse the same expression as a built-in step (such as `I navigate to {string}`), set `builtinSteps = false` in `[test]` to avoid ambiguity.
+
+```ts
+import { Given, When, Then, defineStep } from '@cucumber/cucumber';
+
+Given("I open the checkout at {string}", async function (url: string) {
   await this.page.goto(url);
 });
 
-When("I click {string}", async function (selector: string) {
+When("I trigger selector {string}", async function (selector: string) {
   await this.page.locator(selector).click();
 });
 
@@ -20,7 +48,7 @@ Then("the URL contains {string}", async function (fragment: string) {
 });
 
 // Keyword-agnostic (matches Given / When / Then / And / But)
-defineStep("I wait {int} seconds", async function (n: number) {
+defineStep("I pause {int} seconds", async function (n: number) {
   await new Promise((r) => setTimeout(r, n * 1000));
 });
 ```
@@ -186,8 +214,9 @@ carrying fixtures and helpers:
 | `this.browser`        | `Browser`       | Multi-page operations. |
 | `this.request`        | `APIRequestContext` | Runner-side HTTP. Net-restricted if `allow.net` is set. |
 | `this.parameters`     | `Record<string, any>` | `--world-parameters` JSON. |
-| `this.attach(content, mediaType?)` | function | Attach bytes / strings to the test report (screenshots, logs). |
+| `this.attach(content, mediaTypeOrOptions?)` | function | Attach bytes / strings to the test report (accepts a MIME string or `{ mediaType, fileName }`). |
 | `this.log(message)`   | function        | Free-text log line attached to the report. |
+| `this.link(url, title?)` | function     | Attach a `text/uri-list` link to the test report. |
 | `this.skip()`         | function        | Mark scenario as skipped (throws the `__ferri_skip__` sentinel). |
 
 ### Custom World
