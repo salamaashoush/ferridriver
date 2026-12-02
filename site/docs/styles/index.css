@@ -1,52 +1,309 @@
+/* ==========================================================================
+   Ferridriver — "Forged Precision" Design System
+   Light: Warm Alabaster + Oxidized Copper
+   Dark (html.rp-dark, html.dark): Forged Obsidian + Bright Copper
+   ========================================================================== */
+
 :root {
+  /* Typography */
+  --fd-font-display:
+    "Space Grotesk", "Inter", ui-sans-serif, system-ui, -apple-system,
+    sans-serif;
+  --rp-font-family-base:
+    "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+    Helvetica, Arial, sans-serif;
+  --rp-font-family-mono:
+    "JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
+    "Liberation Mono", monospace;
+  --rp-code-font-family: var(--rp-font-family-mono);
+
+  /* Brand — Oxidized Copper (Light) */
   --rp-c-brand: #c97b4a;
   --rp-c-brand-light: #dea584;
-  --rp-c-brand-lighter: #e7baa0;
-  --rp-c-brand-dark: #a85f30;
-  --rp-c-brand-darker: #864a23;
-  --rp-c-brand-tint: rgba(222, 165, 132, 0.12);
-  --rp-code-font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo,
-    Consolas, "Liberation Mono", monospace;
-  --rp-font-family-base: ui-sans-serif, system-ui, -apple-system, "Segoe UI",
-    Roboto, Helvetica, Arial, sans-serif, "Apple Color Emoji",
-    "Segoe UI Emoji";
-  --rp-home-hero-name-color: var(--rp-c-brand);
-  --rp-home-hero-name-background: linear-gradient(
-    120deg,
-    var(--rp-c-brand) 0%,
-    var(--rp-c-brand-light) 100%
-  );
+  --rp-c-brand-lighter: #ecd0be;
+  --rp-c-brand-dark: #a65728;
+  --rp-c-brand-darker: #844119;
+  --rp-c-brand-tint: rgba(201, 123, 74, 0.12);
+
+  /* Surfaces — Warm Alabaster */
+  --rp-c-bg: #fbfaf7;
+  --rp-c-bg-soft: #f4f1ea;
+  --rp-c-bg-mute: #ebe6dc;
+  --rp-c-bg-alt: #f7f4ee;
+
+  /* Ink & Borders */
+  --rp-c-text-0: #111216;
+  --rp-c-text-1: #1c1e24;
+  --rp-c-text-2: #505562;
+  --rp-c-text-3: #767c8b;
+  --rp-c-text-4: #a2a7b3;
+  --rp-c-divider: rgba(28, 30, 36, 0.14);
+  --rp-c-divider-light: rgba(28, 30, 36, 0.08);
+  --rp-c-link: #a65728;
+
+  /* Code Blocks (Light) */
+  --rp-code-title-bg: #f1ede4;
+  --rp-code-block-bg: #f6f3ec;
+  --rp-code-block-border: 1px solid rgba(28, 30, 36, 0.09);
+  --rp-c-text-code: #8b4720;
+  --rp-c-text-code-bg: rgba(201, 123, 74, 0.1);
+  --rp-c-text-code-border: rgba(201, 123, 74, 0.18);
+
+  /* Callouts (Light) */
+  --rp-container-note-border: rgba(28, 30, 36, 0.12);
+  --rp-container-note-bg: #f4f1ea;
+  --rp-container-tip-border: rgba(16, 134, 92, 0.24);
+  --rp-container-tip-text: #0f7652;
+  --rp-container-tip-bg: rgba(16, 134, 92, 0.07);
+  --rp-container-info-border: rgba(166, 87, 40, 0.28);
+  --rp-container-info-text: #9d4f22;
+  --rp-container-info-bg: rgba(201, 123, 74, 0.08);
+  --rp-container-warning-border: rgba(180, 118, 12, 0.34);
+  --rp-container-warning-text: #8c5a08;
+  --rp-container-warning-bg: rgba(217, 154, 38, 0.1);
+  --rp-container-danger-border: rgba(190, 44, 62, 0.26);
+  --rp-container-danger-text: #a92234;
+  --rp-container-danger-bg: rgba(190, 44, 62, 0.07);
+
+  /* Ferridriver Semantic Landing Tokens (Light) */
+  --fd-bg: #fbfaf7;
+  --fd-surface: #ffffff;
+  --fd-surface-muted: #f4f1ea;
+  --fd-surface-hover: #f9f6f0;
+  --fd-border: rgba(28, 30, 36, 0.1);
+  --fd-border-strong: rgba(28, 30, 36, 0.18);
+  --fd-ink: #14161b;
+  --fd-ink-muted: #4b505d;
+  --fd-ink-subtle: #747a88;
+  --fd-copper: #c97b4a;
+  --fd-copper-strong: #a65728;
+  --fd-copper-soft: rgba(201, 123, 74, 0.12);
+  --fd-copper-border: rgba(201, 123, 74, 0.32);
+  --fd-copper-glow: rgba(201, 123, 74, 0.16);
+  --fd-grid-dot: rgba(28, 30, 36, 0.11);
+  --fd-emerald: #0f7d58;
+  --fd-emerald-bg: rgba(15, 125, 88, 0.1);
+  --fd-amber: #a8640c;
+  --fd-amber-bg: rgba(168, 100, 12, 0.1);
+  --fd-shadow-sm:
+    0 1px 2px rgba(17, 18, 22, 0.04), 0 1px 3px rgba(17, 18, 22, 0.03);
+  --fd-shadow-md:
+    0 10px 30px -12px rgba(17, 18, 22, 0.12), 0 2px 6px rgba(17, 18, 22, 0.04);
+  --fd-shadow-terminal:
+    0 24px 60px -20px rgba(10, 11, 15, 0.38), 0 4px 14px rgba(10, 11, 15, 0.18);
+
+  /* Forged Terminal Surface (always dark slate/obsidian) */
+  --fd-term-bg: #0f1117;
+  --fd-term-header: #151821;
+  --fd-term-footer: #0b0d12;
+  --fd-term-border: rgba(236, 232, 225, 0.1);
+  --fd-term-ink: #ece8e1;
+  --fd-term-muted: #8b92a2;
 }
 
-.dark {
+html.rp-dark,
+html.dark {
+  /* Brand — Bright Hammered Copper (Dark) */
   --rp-c-brand: #dea584;
-  --rp-c-brand-light: #e7baa0;
-  --rp-c-brand-lighter: #f0cebb;
+  --rp-c-brand-light: #e8bc9f;
+  --rp-c-brand-lighter: #f4d6c2;
   --rp-c-brand-dark: #c97b4a;
-  --rp-c-brand-darker: #a85f30;
-  --rp-c-brand-tint: rgba(222, 165, 132, 0.18);
+  --rp-c-brand-darker: #a65728;
+  --rp-c-brand-tint: rgba(222, 165, 132, 0.15);
+
+  /* Surfaces — Forged Obsidian */
+  --rp-c-bg: #0c0d10;
+  --rp-c-bg-soft: #13151b;
+  --rp-c-bg-mute: #1b1f28;
+  --rp-c-bg-alt: #08090c;
+
+  /* Ink & Borders */
+  --rp-c-text-0: #faf8f5;
+  --rp-c-text-1: #ece8e1;
+  --rp-c-text-2: #9ea4b3;
+  --rp-c-text-3: #6c7280;
+  --rp-c-text-4: #444954;
+  --rp-c-divider: rgba(236, 232, 225, 0.14);
+  --rp-c-divider-light: rgba(236, 232, 225, 0.08);
+  --rp-c-link: #dea584;
+
+  /* Code Blocks (Dark) */
+  --rp-code-title-bg: #151820;
+  --rp-code-block-bg: #101218;
+  --rp-code-block-border: 1px solid rgba(236, 232, 225, 0.09);
+  --rp-c-text-code: #e8bc9f;
+  --rp-c-text-code-bg: rgba(222, 165, 132, 0.12);
+  --rp-c-text-code-border: rgba(222, 165, 132, 0.2);
+
+  /* Callouts (Dark — fixes Rspress v2 .dark selector gap) */
+  --rp-container-note-border: rgba(236, 232, 225, 0.12);
+  --rp-container-note-text: #ece8e1;
+  --rp-container-note-bg: #14171f;
+  --rp-container-tip-border: rgba(62, 196, 128, 0.28);
+  --rp-container-tip-text: #4ad493;
+  --rp-container-tip-bg: rgba(26, 152, 98, 0.12);
+  --rp-container-info-border: rgba(222, 165, 132, 0.3);
+  --rp-container-info-text: #e8bc9f;
+  --rp-container-info-bg: rgba(222, 165, 132, 0.1);
+  --rp-container-warning-border: rgba(251, 180, 81, 0.32);
+  --rp-container-warning-text: #f7be65;
+  --rp-container-warning-bg: rgba(251, 180, 81, 0.1);
+  --rp-container-danger-border: rgba(247, 110, 133, 0.34);
+  --rp-container-danger-text: #f87c91;
+  --rp-container-danger-bg: rgba(237, 60, 80, 0.12);
+
+  /* Ferridriver Semantic Landing Tokens (Dark) */
+  --fd-bg: #0c0d10;
+  --fd-surface: #12141a;
+  --fd-surface-muted: #171a22;
+  --fd-surface-hover: #1c202a;
+  --fd-border: rgba(236, 232, 225, 0.09);
+  --fd-border-strong: rgba(236, 232, 225, 0.17);
+  --fd-ink: #f3efe9;
+  --fd-ink-muted: #a1a8b6;
+  --fd-ink-subtle: #6e7585;
+  --fd-copper: #dea584;
+  --fd-copper-strong: #ebbea2;
+  --fd-copper-soft: rgba(222, 165, 132, 0.13);
+  --fd-copper-border: rgba(222, 165, 132, 0.32);
+  --fd-copper-glow: rgba(222, 165, 132, 0.18);
+  --fd-grid-dot: rgba(236, 232, 225, 0.1);
+  --fd-emerald: #4ad493;
+  --fd-emerald-bg: rgba(74, 212, 147, 0.12);
+  --fd-amber: #f5b95b;
+  --fd-amber-bg: rgba(245, 185, 91, 0.12);
+  --fd-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --fd-shadow-md: 0 14px 36px -14px rgba(0, 0, 0, 0.55);
+  --fd-shadow-terminal:
+    0 28px 64px -20px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(222, 165, 132, 0.12);
 }
 
-.rspress-home-hero-name {
-  font-family: var(--rp-code-font-family);
-  letter-spacing: -0.04em;
+/* ==========================================================================
+   Global Typography & Focus Precision
+   ========================================================================== */
+
+html {
+  background-color: var(--rp-c-bg);
+  color: var(--rp-c-text-1);
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
-.rspress-nav-menu-group-title,
-.rspress-sidebar-collapse {
-  font-weight: 600;
+:focus-visible {
+  outline: 2px solid var(--rp-c-brand);
+  outline-offset: 2px;
+  border-radius: 4px;
 }
 
 code,
 pre {
+  font-family: var(--rp-font-family-mono);
   font-feature-settings: "ss02", "cv11";
 }
 
-.language-bash::before,
-.language-shell::before {
-  content: "shell";
+/* ==========================================================================
+   Rspress v2 Navigation & Chrome Polish
+   ========================================================================== */
+
+.rp-nav {
+  background: color-mix(in srgb, var(--rp-c-bg) 82%, transparent);
+  backdrop-filter: blur(14px) saturate(140%);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  border-bottom: 1px solid var(--rp-c-divider-light);
 }
 
-table {
-  font-size: 0.92em;
+.rp-sidebar-item {
+  border-radius: 7px;
+  font-size: 0.875rem;
+}
+
+.rp-sidebar-item--active {
+  color: var(--rp-c-link);
+  background-color: var(--rp-c-brand-tint);
+  font-weight: 600;
+  box-shadow: inset 2px 0 0 var(--rp-c-brand);
+}
+
+.rp-codeblock {
+  border-radius: 12px;
+  border: var(--rp-code-block-border);
+  box-shadow: var(--fd-shadow-sm);
+}
+
+.rp-codeblock__title {
+  font-size: 0.8125rem;
+  letter-spacing: -0.01em;
+  color: var(--rp-c-text-2);
+}
+
+.rp-callout {
+  border-radius: 10px;
+  padding: 16px 20px 12px;
+}
+
+.rp-callout__title {
+  font-family: var(--fd-font-display);
+  font-size: 0.9375rem;
+  letter-spacing: -0.01em;
+}
+
+.rp-callout__title:before {
+  left: -20px;
+  width: 3px;
+}
+
+/* LLM Actions UI (.rp-llms-container / .rp-llms-button) */
+.rp-llms-container {
+  gap: 8px;
+  margin-top: 8px;
+  margin-bottom: 22px;
+}
+
+.rp-llms-button {
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 7px;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  border: 1px solid var(--rp-c-divider);
+  background: var(--fd-surface);
+  color: var(--rp-c-text-2);
+  transition:
+    border-color 0.16s ease,
+    color 0.16s ease,
+    background-color 0.16s ease;
+}
+
+.rp-llms-button:hover {
+  border-color: var(--fd-copper-border);
+  background: var(--fd-copper-soft);
+  color: var(--rp-c-link);
+  box-shadow: none;
+}
+
+/* Doc Headings & Tables */
+.rp-doc h1,
+.rp-doc h2,
+.rp-doc h3 {
+  font-family: var(--fd-font-display);
+  letter-spacing: -0.025em;
+}
+
+.rp-doc table {
+  font-size: 0.885rem;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.rp-doc table th {
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--rp-c-text-2);
+  background: var(--rp-c-bg-soft);
+}
+
+.rp-doc table tr:hover td {
+  background: var(--rp-c-bg-soft);
 }

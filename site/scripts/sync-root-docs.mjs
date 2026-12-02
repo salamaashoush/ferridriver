@@ -17,17 +17,23 @@ const GH = 'https://github.com/salamaashoush/ferridriver/blob/main';
 
 /** Rewrite known relative links to absolute GitHub URLs. */
 function rewriteRepoLinks(md) {
-  return md
-    // ./path → GitHub link, preserving anchors
-    .replace(/\]\(\.\/([^)]+)\)/g, (_, p) => {
-      // Keep site-internal absolute links untouched
-      return `](${GH}/${p})`;
-    });
+  return (
+    md
+      // ./path → GitHub link, preserving anchors
+      .replace(/\]\(\.\/([^)]+)\)/g, (_, p) => {
+        // Keep site-internal absolute links untouched
+        return `](${GH}/${p})`;
+      })
+  );
 }
 
 const files = [
-  { src: 'CHANGELOG.md',     dest: 'docs/changelog.md',     title: 'Changelog' },
-  { src: 'CONTRIBUTING.md',  dest: 'docs/contributing.md',  title: 'Contributing' },
+  { src: 'CHANGELOG.md', dest: 'docs/changelog.md', title: 'Changelog' },
+  {
+    src: 'CONTRIBUTING.md',
+    dest: 'docs/contributing.md',
+    title: 'Contributing',
+  },
 ];
 
 for (const { src, dest } of files) {
