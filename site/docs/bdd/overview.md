@@ -4,32 +4,35 @@ Cucumber / Gherkin framework for ferridriver. Translates `.feature` files
 into parallel test execution via the core `TestRunner` — same worker
 pool, retries, reporters, and fixtures as Rust tests.
 
-**146 built-in steps** backed by the Page / Locator API (not raw JS
-`evaluate`). All selectors support the Playwright engine syntax
-(`role=`, `text=`, `label=`, …).
+**163 built-in steps** backed by the Page / Locator API (not raw JS
+`evaluate`), plus drop-in support for `playwright-bdd` (`import { createBdd } from 'playwright-bdd'`)
+and `@cucumber/cucumber`. All selectors support the Playwright engine syntax
+(`role=`, `text=`, `label=`, …) and automatically respect active iframe context.
 
 ## Rust step bodies
 
 ```rust
 use ferridriver_bdd::prelude::*;
 
-#[given("I navigate to {string}")]
-async fn navigate(world: &mut BrowserWorld, url: String) {
-    world.page().goto(&url, None).await.unwrap();
+#[given("I open the checkout page at {string}")]
+async fn open_checkout(world: &mut BrowserWorld, url: String) -> Result<(), StepError> {
+    world.page()?.goto(&url).await.map_err(|e| step_err!("{e}"))?;
+    Ok(())
 }
 
-#[when("I click {string}")]
-async fn click(world: &mut BrowserWorld, selector: String) {
-    world.page().locator(&selector).click().await.unwrap();
+#[when("I submit the checkout form {string}")]
+async fn submit_checkout(world: &mut BrowserWorld, selector: String) -> Result<(), StepError> {
+    world.page()?.locator(&selector).click().await.map_err(|e| step_err!("{e}"))?;
+    Ok(())
 }
 
-#[then("the page body should contain text {string}")]
+#[then("the receipt body should contain text {string}")]
 async fn contains(
     world: &mut BrowserWorld,
     text: String,
 ) -> Result<(), StepError> {
     let body = world
-        .page()
+        .page()?
         .locator("body")
         .text_content()
         .await
@@ -55,35 +58,43 @@ cargo test --test bdd
 ferridriver bdd tests/features/
 ```
 
-## JavaScript / TypeScript step bodies
+## JavaScript / TypeScript step bodies (`playwright-bdd` & `@cucumber/cucumber`)
 
 ```ts
 // steps/login.ts
-Given('I navigate to {string}', async function (url: string) {
-  await this.page.goto(url);
+import { expect } from '@ferridriver/test';
+import { createBdd } from 'playwright-bdd';
+
+const { Given, When, Then } = createBdd();
+
+Given('I open the app at {string}', async ({ page }, url: string) => {
+  await page.goto(url);
 });
 
-When('I click {string}', async function (selector: string) {
-  await this.page.locator(selector).click();
+When('I press the {string} action', async ({ page }, label: string) => {
+  await page.getByRole('button', { name: label }).click();
 });
 
-Then('the URL contains {string}', async function (fragment: string) {
-  if (!this.page.url().includes(fragment)) {
-    throw new Error(`URL ${this.page.url()} does not contain ${fragment}`);
-  }
+Then('the URL contains {string}', async ({ page }, fragment: string) => {
+  await expect(page).toHaveURL(new RegExp(fragment));
 });
 ```
 
 ```bash
 ferridriver bdd --steps 'steps/**/*.{js,ts}' tests/features/
+ferridriver bdd --list-steps
 ```
 
-`Given` / `When` / `Then` / `defineStep` / `And` / `But` / `Before` /
-`After` / `BeforeAll` / `AfterAll` / `BeforeStep` / `AfterStep` /
+`playwright-bdd` (`createBdd`, `DataTable`, `defineBddConfig`, `cucumberReporter`,
+`$tags`/`$testInfo`/`$step`/`$uri`/`$test`/`$workerInfo` fixtures, `BeforeScenario`/
+`AfterScenario`/`BeforeWorker`/`AfterWorker`, `@retries:N`/`@timeout:N`/`@mode:serial`)
+and `@cucumber/cucumber` (`Given` / `When` / `Then` / `defineStep` / `And` / `But` /
+`Before` / `After` / `BeforeAll` / `AfterAll` / `BeforeStep` / `AfterStep` /
 `defineParameterType` / `setWorldConstructor` / `setDefaultTimeout` /
-`setDefinitionFunctionWrapper` are globals. `this` is the World,
+`setDefinitionFunctionWrapper`) are served natively. `this` is the World,
 carrying `page` / `context` / `request` / `browser` / `parameters` /
-`attach` / `log` / `skip`.
+`attach` / `log` / `link` / `skip`. Set `builtinSteps = false` in `[test]` if your
+suite overrides built-in step expressions.
 
 `DataTable` exposes `raw`/`rows`/`hashes`/`rowsHash`/`transpose`.
 Returning `'pending'` or `'skipped'` (or calling `this.skip()`) marks the
@@ -171,6 +182,6 @@ Scenario Outline: user <name> is <age>
 
 ## Learn more
 
-- [Built-in steps](/bdd/steps) — all 146 steps grouped by category
+- [Built-in steps](/bdd/steps) — all 163 steps grouped by category
 - [Hooks](/bdd/hooks) — lifecycle points and tag filters
 - [Running](/bdd/running) — CLI, reporters, profiles
