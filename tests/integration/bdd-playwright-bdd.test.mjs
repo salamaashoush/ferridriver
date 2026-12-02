@@ -361,3 +361,60 @@ headless = true
   assert.match(result.text, /ambig\.steps\.ts/);
   assert.match(result.text, /builtinSteps = false/);
 });
+
+test('auto-discovers untouched playwright.config.ts with defineBddConfig and test from playwright-bdd', async () => {
+  const cwd = await workspace({
+    'playwright.config.ts': `import { defineConfig } from '@playwright/test';
+import { defineBddConfig, cucumberReporter } from 'playwright-bdd';
+
+const testDir = defineBddConfig({
+  features: 'features/*.feature',
+  steps: 'features/steps/*.ts',
+});
+
+export default defineConfig({
+  testDir,
+  workers: 1,
+  reporter: [cucumberReporter('json', { outputFile: 'report.json' })],
+  use: {
+    baseURL: 'https://example.test',
+  },
+});
+`,
+    'features/sample.feature': `Feature: Untouched playwright-bdd config
+  Scenario: Uses test exported from playwright-bdd and baseURL from playwright.config.ts
+    Given I navigate to "/dashboard"
+    Then the target URL is "https://example.test/dashboard"
+`,
+    'features/steps/fixtures.ts': `import { test as base, createBdd } from 'playwright-bdd';
+
+export const test = base.extend<{ nav: { url: string } }>({
+  nav: async ({}, use) => {
+    await use({ url: '' });
+  },
+});
+
+export const { Given, Then } = createBdd(test);
+`,
+    'features/steps/index.ts': `import { expect } from '@playwright/test';
+import { Given, Then } from './fixtures.js';
+
+Given('I navigate to {string}', async ({ nav, baseURL }, path: string) => {
+  nav.url = (baseURL ?? '') + path;
+});
+
+Then('the target URL is {string}', async ({ nav }, expected: string) => {
+  expect(nav.url).toBe(expected);
+});
+`,
+  });
+
+  // Zero flags beyond --no-inherit: auto-discovers playwright.config.ts,
+  // wires defineBddConfig features/steps, disables builtinSteps so `I navigate to {string}`
+  // does not collide with built-ins, and writes cucumber-json report.
+  passed(await run(['bdd', '--no-inherit'], { cwd }));
+  const report = JSON.parse(await readFile(join(cwd, 'report.json'), 'utf8'));
+  assert.equal(report.length, 1);
+  assert.equal(report[0].elements[0].steps.every((s) => s.result.status === 'passed'), true);
+});
+

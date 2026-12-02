@@ -1900,16 +1900,20 @@ fn scenario_verdict(result: &JsScenarioResult, strict: bool) -> Result<(), ferri
 
 /// How a feature's scenarios are scheduled. Respects `@serial` /
 /// `@mode:serial` / `@mode:parallel` / `@mode:default` tags, falling back to
-/// `SuiteMode::Ordered` under `isolate = "feature"` (one worker start-to-finish)
-/// or `SuiteMode::Parallel` otherwise.
+/// `SuiteMode::Parallel` when `fully_parallel` is enabled (and isolation is not
+/// per-feature), or `SuiteMode::Ordered` otherwise — matching Playwright's rule
+/// that scenarios within one file execute in declaration order unless
+/// `fullyParallel: true` or `@mode:parallel` is set, while separate feature
+/// files run in parallel across workers.
 fn suite_mode(
   tag_mode: Option<ferridriver_test::model::SuiteMode>,
   isolate: ferridriver_test::config::BddIsolation,
+  fully_parallel: bool,
 ) -> ferridriver_test::model::SuiteMode {
   use ferridriver_test::model::SuiteMode;
   if let Some(mode) = tag_mode {
     mode
-  } else if isolate == ferridriver_test::config::BddIsolation::Feature {
+  } else if isolate == ferridriver_test::config::BddIsolation::Feature || !fully_parallel {
     SuiteMode::Ordered
   } else {
     SuiteMode::Parallel
@@ -2167,7 +2171,7 @@ pub fn translate_features_js_with_probe(
       tests,
       hooks: Hooks::default(),
       annotations: Vec::new(),
-      mode: suite_mode(tag_mode, config.isolate),
+      mode: suite_mode(tag_mode, config.isolate, config.fully_parallel),
     });
   }
 

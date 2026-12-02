@@ -720,15 +720,15 @@ Feature: Empty outline
   fn french_scenario_outline_with_zero_examples_is_skipped() {
     let source = "\
 Fonctionnalité: Plan vide
-  Plan du scénario: Sans exemples
+  Plan du scénario: Sans table
     Soit <n> pommes
 
-  Scénario: Concret
+  Scénario: Actif
     Soit 1 pomme
 ";
     let set = FeatureSet::parse_text_with_language(source, Some("fr")).unwrap();
     let scenarios = expand_feature(&set.features[0]);
     assert_eq!(scenarios.len(), 1);
-    assert_eq!(scenarios[0].name, "Concret");
+    assert_eq!(scenarios[0].name, "Actif");
   }
 }

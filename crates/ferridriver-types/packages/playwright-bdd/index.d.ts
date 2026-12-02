@@ -3,7 +3,9 @@
 // by `ferridriver ext types` so `import { createBdd } from 'playwright-bdd'`
 // typechecks without installing `playwright-bdd`.
 
-import type { TestFixtures, TestInfo, TestType, WorkerInfo, test } from '@ferridriver/test';
+import type { TestFixtures, TestInfo, TestType, WorkerInfo, test as baseTest } from '@ferridriver/test';
+
+export declare const test: TestType<TestFixtures & BddBuiltInFixtures, Record<string, never>>;
 
 export interface BddStepInfo {
   readonly title: string;
@@ -223,10 +225,10 @@ export interface CreateBddOptions<TWorldFixture extends string = string> {
 }
 
 export function createBdd<
-  T extends TestType<any, any> = typeof test,
+  T extends TestType<any, any> = typeof baseTest,
   K extends keyof AllFixturesOf<T> & string = never,
 >(customTest: T, options: { worldFixture: K }): BddWorldFixtures<AllFixturesOf<T>[K], WorkerFixturesOf<T>>;
-export function createBdd<T extends TestType<any, any> = typeof test>(
+export function createBdd<T extends TestType<any, any> = typeof baseTest>(
   customTest?: T,
   options?: { worldFixture?: undefined }
 ): BddFixtures<TestFixturesOf<T>, WorkerFixturesOf<T>>;
@@ -295,6 +297,24 @@ export interface BddConfig {
 
 /** Configure `playwright-bdd` and return the generated `testDir` path. */
 export function defineBddConfig(config: BddConfig): string;
+
+export interface BddProjectConfig extends BddConfig {
+  name?: string;
+}
+
+/** Configure a named `playwright-bdd` project and return `{ name, testDir }`. */
+export function defineBddProject(config: BddProjectConfig): { name?: string; testDir: string };
+
+export interface ParameterTypeDefinition<T = unknown> {
+  name: string;
+  regexp: RegExp | string | ReadonlyArray<RegExp | string>;
+  transformer?: (...matches: string[]) => T;
+  useForSnippets?: boolean;
+  preferForRegexpMatch?: boolean;
+}
+
+/** Register a custom Cucumber expression parameter type (`{name}`). */
+export function defineParameterType<T = unknown>(definition: ParameterTypeDefinition<T>): void;
 
 export type CucumberReporterType =
   | 'html'

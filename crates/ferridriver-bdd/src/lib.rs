@@ -484,10 +484,26 @@ pub async fn build_bdd_plans(
   extensions: &[ferridriver_script::ExtensionSpec],
   only_features: Option<&[std::path::PathBuf]>,
 ) -> Result<BddPlans, PlanError> {
+  // Skip building an unused root `shared` plan when every configured project
+  // declares its own BDD corpus (features, steps, or tags) — otherwise a root
+  // config with no `steps` wastes discovery work and emits spurious undefined
+  // step issues during `--list` / `--dry-run`.
+  let all_projects_have_own_corpus = !config.projects.is_empty()
+    && config
+      .projects
+      .iter()
+      .all(|p| p.features.is_some() || p.steps.is_some() || p.tags.is_some());
   let BddPlan {
     plan: shared,
     mut issues,
-  } = build_bdd_plan(config, js_globs, extensions, only_features).await?;
+  } = if all_projects_have_own_corpus {
+    BddPlan {
+      plan: ferridriver_test::model::TestPlan::default(),
+      issues: dry_run::StepIssues::default(),
+    }
+  } else {
+    build_bdd_plan(config, js_globs, extensions, only_features).await?
+  };
   let mut per_project = rustc_hash::FxHashMap::default();
   if config.projects.is_empty() {
     return Ok(BddPlans {

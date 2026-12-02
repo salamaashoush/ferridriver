@@ -819,23 +819,36 @@ impl ModuleDef for CucumberModule {
   }
 }
 
-/// `import { createBdd, DataTable, defineBddConfig, cucumberReporter } from 'playwright-bdd'` —
-/// drop-in `playwright-bdd` v7/v8 runtime surface, read off `ferridriver.bdd`.
+/// `import { test, createBdd, DataTable, defineBddConfig, defineBddProject, defineParameterType, cucumberReporter } from 'playwright-bdd'` —
+/// drop-in `playwright-bdd` v7/v8 runtime surface, read off `ferridriver.bdd` and `ferridriver.test`.
 pub struct PlaywrightBddModule;
 
 const PLAYWRIGHT_BDD_EXPORTS: &[&str] = &[
   "default",
+  "test",
   "createBdd",
   "DataTable",
   "defineBddConfig",
+  "defineBddProject",
+  "defineParameterType",
   "cucumberReporter",
 ];
 
 fn playwright_bdd_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
   let bdd_obj = fd_prop(ctx, "bdd")?.into_object();
+  let test_val = fd_prop(ctx, "test")?;
   let ns = Object::new(ctx.clone())?;
   let default_obj = Object::new(ctx.clone())?;
-  for name in ["createBdd", "DataTable", "defineBddConfig", "cucumberReporter"] {
+  ns.set("test", test_val.clone())?;
+  default_obj.set("test", test_val)?;
+  for name in [
+    "createBdd",
+    "DataTable",
+    "defineBddConfig",
+    "defineBddProject",
+    "defineParameterType",
+    "cucumberReporter",
+  ] {
     let v: Value<'js> = match &bdd_obj {
       Some(o) => o.get(name)?,
       None => Value::new_undefined(ctx.clone()),
