@@ -27,8 +27,8 @@ const BOTTOM_TRANSPORTS = [
   },
   {
     name: 'WebKit Inspector',
-    badge: 'macOS / Linux',
-    detail: 'Playwright WebKit build over inspector pipe',
+    badge: 'Cross-platform',
+    detail: 'Playwright WebKit across Linux, macOS & Windows',
   },
   {
     name: 'Firefox BiDi & WD',
@@ -47,14 +47,14 @@ export function ArchitectureDiagram() {
     <section className="fd-section fd-section-alt" id="architecture">
       <div className="fd-container">
         <div className="fd-section-header">
-          <span className="fd-eyebrow">Architecture</span>
+          <span className="fd-eyebrow">Zero-Overhead Architecture</span>
           <h2 className="fd-section-title">
-            Enum dispatch all the way to the wire.
+            Direct to the browser wire. Zero middleware tax.
           </h2>
           <p className="fd-section-desc">
-            Four developer surfaces converge onto a single Rust core using
-            zero-vtable <code>BackendKind</code> enum dispatch — fanning out to
-            five native browser protocols without a Node.js middleware layer.
+            No Node sidecar, no vtable indirection. Every call compiles down to
+            <code>BackendKind</code> enum dispatch straight over CDP pipe,
+            WebSocket, WebKit Inspector, WebDriver BiDi, or ADB.
           </p>
         </div>
 

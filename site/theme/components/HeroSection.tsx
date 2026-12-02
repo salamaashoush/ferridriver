@@ -60,18 +60,19 @@ export function HeroSection() {
           </h1>
 
           <p className="fd-hero-lead">
-            A Playwright-compatible automation engine across Chromium, Firefox,
-            WebKit, Safari, and mobile — shipping a native Rust &amp; TypeScript
-            test runner, Gherkin BDD, and a 13-tool MCP server in one binary.
+            The Playwright-compatible engine built for raw speed and zero bloat.
+            Drive Chromium, Firefox, WebKit, Safari, and mobile — with native
+            Rust &amp; TypeScript test runners, drop-in BDD, and an AI-ready MCP
+            server in one binary.
           </p>
 
           <div className="fd-hero-actions">
             <Link href="/guide/quickstart" className="fd-btn fd-btn-primary">
-              Get started
+              Start in 30 seconds
               <span aria-hidden="true">→</span>
             </Link>
             <Link href="/comparison/" className="fd-btn fd-btn-secondary">
-              Why ferridriver
+              See why teams switch
             </Link>
             <a
               href="https://github.com/salamaashoush/ferridriver"

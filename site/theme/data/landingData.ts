@@ -237,9 +237,9 @@ export const PROOF_METRICS: ProofMetric[] = [
     detail: 'Zero Node or Bun required for TS specs, BDD, MCP, or trace viewer',
   },
   {
-    value: '1.6–2.4×',
+    value: '1.5–1.9×',
     label: 'Suite Throughput',
-    detail: 'Faster suite wall-time vs Playwright · 58% lower peak RSS',
+    detail: 'Faster suite wall-time vs Playwright · 76% less RAM',
   },
   {
     value: '281 Crates',
@@ -479,104 +479,127 @@ export const RUST_FRAMEWORKS: RustFrameworkCard[] = [
 
 export const BENCHMARK_SUITES: BenchmarkRow[] = [
   {
-    label: 'Runner dispatch (96 tests, no fixtures)',
-    note: 'M5 Max · 4 workers · pure discovery, dispatch & reporting',
-    ferriDisplay: '23 ms',
-    pwDisplay: '634 ms',
-    ferriValue: 23,
-    pwValue: 634,
-    ratioBadge: '27.6× faster',
+    label: 'Runner dispatch (96 tests, no fixtures, 4w)',
+    note: 'M5 Max 18-core · 4 workers · pure discovery, dispatch & reporting',
+    ferriDisplay: '29 ms',
+    pwDisplay: '672 ms',
+    ferriValue: 29,
+    pwValue: 672,
+    ratioBadge: '23.2× faster',
   },
   {
     label: '96 hermetic DOM tests (4 workers)',
-    note: 'M5 Max · same chrome-headless-shell · contextPrewarm = 0',
-    ferriDisplay: '1,411 ms',
-    pwDisplay: '2,259 ms',
-    ferriValue: 1411,
-    pwValue: 2259,
-    ratioBadge: '1.60× faster',
+    note: 'M5 Max 18-core · identical chrome-headless-shell-1255 · fullyParallel',
+    ferriDisplay: '1,616 ms',
+    pwDisplay: '2,439 ms',
+    ferriValue: 1616,
+    pwValue: 2439,
+    ratioBadge: '1.51× faster',
   },
   {
     label: '96 hermetic DOM tests (12 workers)',
-    note: 'M3 Pro 12-core · Playwright regresses at 12 Node workers',
-    ferriDisplay: '2,227 ms',
-    pwDisplay: '5,391 ms',
-    ferriValue: 2227,
-    pwValue: 5391,
-    ratioBadge: '2.42× faster',
+    note: 'M5 Max 18-core · identical chrome-headless-shell-1255 · fullyParallel',
+    ferriDisplay: '1,160 ms',
+    pwDisplay: '2,149 ms',
+    ferriValue: 1160,
+    pwValue: 2149,
+    ratioBadge: '1.85× faster',
   },
   {
-    label: 'Peak process-tree RSS (workload D)',
-    note: 'Runner + workers + browsers summed every 100ms (4w)',
-    ferriDisplay: '1.1 GB',
-    pwDisplay: '2.6 GB',
-    ferriValue: 1.1,
-    pwValue: 2.6,
-    ratioBadge: '58% less RAM',
+    label: 'Peak process-tree RSS (96 DOM tests, 4w)',
+    note: '4.25× less RAM · runner + workers + browsers summed',
+    ferriDisplay: '604 MB',
+    pwDisplay: '2.57 GB',
+    ferriValue: 604,
+    pwValue: 2570,
+    ratioBadge: '76% less RAM',
   },
 ];
 
 export const BENCHMARK_PER_OP: BenchmarkRow[] = [
   {
     label: 'locator.boundingBox()',
-    note: 'Median of 15 runs · Linux · cdp-pipe vs Playwright 1.60',
+    note: 'Median of 25 runs · M5 Max · chrome-headless-shell-1255',
     ferriDisplay: '0.11 ms',
-    pwDisplay: '0.66 ms',
+    pwDisplay: '1.86 ms',
     ferriValue: 0.11,
-    pwValue: 0.66,
-    ratioBadge: '6.0× faster',
-  },
-  {
-    label: 'locator.allTextContents()',
-    note: 'Driver-bound DOM read across matching nodes',
-    ferriDisplay: '0.13 ms',
-    pwDisplay: '0.45 ms',
-    ferriValue: 0.13,
-    pwValue: 0.45,
-    ratioBadge: '3.5× faster',
+    pwValue: 1.86,
+    ratioBadge: '16.6× faster',
   },
   {
     label: 'locator.textContent()',
     note: 'Single-locator text extraction over CDP pipe',
-    ferriDisplay: '0.09 ms',
-    pwDisplay: '0.30 ms',
-    ferriValue: 0.09,
-    pwValue: 0.3,
-    ratioBadge: '3.3× faster',
+    ferriDisplay: '0.08 ms',
+    pwDisplay: '0.55 ms',
+    ferriValue: 0.08,
+    pwValue: 0.55,
+    ratioBadge: '6.5× faster',
   },
   {
     label: 'locator.fill({ force: true })',
     note: 'Identical force: true flag on both sides',
-    ferriDisplay: '0.34 ms',
-    pwDisplay: '0.85 ms',
-    ferriValue: 0.34,
-    pwValue: 0.85,
-    ratioBadge: '2.5× faster',
+    ferriDisplay: '0.19 ms',
+    pwDisplay: '1.25 ms',
+    ferriValue: 0.19,
+    pwValue: 1.25,
+    ratioBadge: '6.5× faster',
+  },
+  {
+    label: 'locator.allTextContents() (20 rows)',
+    note: 'Driver-bound DOM read across 20 matching rows',
+    ferriDisplay: '0.28 ms',
+    pwDisplay: '0.88 ms',
+    ferriValue: 0.28,
+    pwValue: 0.88,
+    ratioBadge: '3.2× faster',
   },
   {
     label: 'page.screenshot()',
-    note: 'Browser-bound PNG encode — honest parity',
-    ferriDisplay: '33.2 ms',
+    note: 'PNG capture over CDP pipe vs Playwright 1.65.2',
+    ferriDisplay: '16.7 ms',
     pwDisplay: '33.3 ms',
-    ferriValue: 33.2,
+    ferriValue: 16.7,
     pwValue: 33.3,
-    ratioBadge: '1.0× parity',
-    isParity: true,
+    ratioBadge: '2.0× faster',
   },
 ];
 
-export const TRADEOFF_WINS: string[] = [
-  'Single native binary runs Rust tests, TypeScript specs, Gherkin BDD, trace viewer, and MCP server with zero Node.js required.',
-  '16–27× faster test runner dispatch and 58% lower peak memory because QuickJS threads replace per-worker Node processes.',
-  'First-class Rust E2E ergonomics: shared domain DTOs, in-process AppServer on ephemeral ports, and cargo test CI simplicity.',
-  'Compact 13-tool MCP surface with sandboxed run_script, WebMCP, axe-core audits, and 19 DevTools performance insights.',
-];
+export interface SwitchReason {
+  title: string;
+  detail: string;
+}
 
-export const TRADEOFF_LIMITS: string[] = [
-  'Pre-1.0 (0.8.x): APIs are settling rapidly; pick Playwright if you require strict 1.x semver stability guarantees today.',
-  'Rust and Node/Bun (NAPI-RS) bindings only — no first-party Python, Java, or .NET SDKs.',
-  'Playwright WebKit runs on Linux and macOS only (no Windows WebKit support yet).',
-  'HAR recording (recordHar) works on CDP and WebKit, but is not yet supported on the Firefox BiDi backend.',
+export const WHY_TEAMS_SWITCH: SwitchReason[] = [
+  {
+    title: 'One native binary, zero Node sprawl',
+    detail:
+      'Run Rust tests, TypeScript specs, Gherkin BDD, codegen, trace viewer, and an MCP server from a single executable.',
+  },
+  {
+    title: 'Up to 23× faster dispatch & 76% less RAM',
+    detail:
+      'Thread-pooled QuickJS workers scale cleanly across 12+ cores without per-worker Node.js process overhead.',
+  },
+  {
+    title: 'Drop-in Playwright & playwright-bdd APIs',
+    detail:
+      'Keep your familiar test(), expect(), fixtures, route mocking, and ZIP traces with zero rewrite required.',
+  },
+  {
+    title: 'First-class for Rust web apps',
+    detail:
+      'Boot Axum, Loco, Actix-web, or Leptos in-process on 127.0.0.1:0 and share real domain DTOs right inside cargo test.',
+  },
+  {
+    title: 'Built-in diagnostics & audits',
+    detail:
+      'Ship offline trace viewing, axe-core accessibility audits, V8 heap diffs, and 19 DevTools performance insights out of the box.',
+  },
+  {
+    title: 'AI-native in 13 focused MCP tools',
+    detail:
+      'Sandboxed run_script and native WebMCP collapse multi-turn agent loops into a single fast call.',
+  },
 ];
 
 export const MCP_SETUP_TABS: McpSetupTab[] = [

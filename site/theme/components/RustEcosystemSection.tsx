@@ -6,14 +6,14 @@ export function RustEcosystemSection() {
     <section className="fd-section" id="rust-ecosystem">
       <div className="fd-container">
         <div className="fd-section-header">
-          <span className="fd-eyebrow">Built for the Rust Web Ecosystem</span>
+          <span className="fd-eyebrow">Made for Rust Web Apps</span>
           <h2 className="fd-section-title">
-            End-to-end tests in the same crate as your server.
+            End-to-end browser tests right inside <code>cargo test</code>.
           </h2>
           <p className="fd-section-desc">
-            Stop maintaining a drifting JavaScript harness beside your Rust web
-            stack. Spawn your router in-process on an ephemeral port, import
-            your real DTOs, and run browser tests with <code>cargo test</code>.
+            Ditch the separate JavaScript test repo. Boot your router in-process
+            on an ephemeral port, share your real domain structs and DB pools,
+            and ship full-stack Rust web apps with total confidence.
           </p>
         </div>
 

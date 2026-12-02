@@ -39,14 +39,14 @@ export function LlmsMcpSection() {
     <section className="fd-section" id="agents-and-llms">
       <div className="fd-container">
         <div className="fd-section-header">
-          <span className="fd-eyebrow">Built for Coding Agents &amp; LLMs</span>
+          <span className="fd-eyebrow">AI-Native Automation &amp; Docs</span>
           <h2 className="fd-section-title">
-            First-class context for humans and agents alike.
+            Supercharge coding agents with live browsers &amp; clean context.
           </h2>
           <p className="fd-section-desc">
-            Point your coding assistant at clean Markdown docs via{' '}
-            <code>llms.txt</code> and connect it directly to a live browser with
-            the built-in 13-tool MCP server.
+            Give Claude, Cursor, Windsurf, or Antigravity direct browser control
+            in 13 laser-focused MCP tools — plus instant access to the full docs
+            corpus via <code>llms.txt</code> and one-click Markdown.
           </p>
         </div>
 

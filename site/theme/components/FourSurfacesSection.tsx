@@ -12,14 +12,14 @@ export function FourSurfacesSection() {
     <section className="fd-section" id="surfaces">
       <div className="fd-container">
         <div className="fd-section-header">
-          <span className="fd-eyebrow">Four Surfaces · One Binary</span>
+          <span className="fd-eyebrow">One Engine · Every Workflow</span>
           <h2 className="fd-section-title">
-            Use the workflow your team already speaks.
+            Write tests in Rust, TypeScript, or Gherkin. Automate with AI.
           </h2>
           <p className="fd-section-desc">
-            Every surface shares the same Rust locator engine, auto-waiting,
-            network interception, and Playwright-compatible trace recorder — no
-            separate sidecars or mismatched browser versions.
+            Every workflow runs natively on the same Rust core — giving your
+            entire team identical auto-waiting, strict locators, network
+            interception, and instant ZIP traces from one binary.
           </p>
         </div>
 

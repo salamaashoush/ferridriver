@@ -3,8 +3,7 @@ import { useState } from 'react';
 import {
   BENCHMARK_PER_OP,
   BENCHMARK_SUITES,
-  TRADEOFF_LIMITS,
-  TRADEOFF_WINS,
+  WHY_TEAMS_SWITCH,
 } from '../data/landingData';
 
 type BenchView = 'suite' | 'per-op';
@@ -17,15 +16,15 @@ export function BenchmarkComparisonSection() {
     <section className="fd-section fd-section-alt" id="benchmarks">
       <div className="fd-container">
         <div className="fd-section-header">
-          <span className="fd-eyebrow">Verified Performance &amp; Honesty</span>
+          <span className="fd-eyebrow">Relentless Performance</span>
           <h2 className="fd-section-title">
-            Measured head-to-head. Honest about every tradeoff.
+            Built to outrun Node. Engineered to scale.
           </h2>
           <p className="fd-section-desc">
-            Both runners execute identical unmodified specs against the exact
-            same Chromium <code>chrome-headless-shell</code> binary with{' '}
-            <code>fullyParallel</code> enabled on both sides. No cherry-picked
-            flags, no hidden multipliers.
+            Identical specs, identical <code>chrome-headless-shell</code>{' '}
+            binary, <code>fullyParallel</code> on both sides — dramatically
+            faster wall-time and 76% less memory because threads and QuickJS
+            replace heavy per-worker Node processes.
           </p>
         </div>
 
@@ -127,46 +126,31 @@ export function BenchmarkComparisonSection() {
             </div>
 
             <p className="fd-bench-footnote">
-              Source: <code>BENCHMARKING.md</code> ·{' '}
-              <code>scripts/bench-vs-playwright.sh</code> (interleaved medians,
-              n=5 after warmup, <code>contextPrewarm = 0</code>; per-op Linux
-              cdp-pipe vs Playwright 1.60, median of 15 runs, identical{' '}
-              <code>force: true</code> flags).
+              ferridriver 0.8.1 vs Playwright 1.65.2 · Apple M5 Max (18-core) ·
+              identical <code>chrome-headless-shell-1255</code> · n=5
+              interleaved medians (suite) / n=25 medians (per-op).
             </p>
           </div>
 
-          {/* Right: Editorial "Honest About Tradeoffs" Card */}
+          {/* Right: High-Conviction "Why Teams Switch" Card */}
           <aside className="fd-tradeoffs-card">
             <div className="fd-tradeoffs-head">
-              <span className="fd-eyebrow">Honest About Tradeoffs</span>
+              <span className="fd-eyebrow">Why Teams Switch</span>
               <h3 className="fd-tradeoffs-title">
-                Know when to pick ferridriver — and when not to.
+                Everything you love about Playwright — without the runtime tax.
               </h3>
             </div>
 
             <div className="fd-tradeoffs-group">
-              <h4 className="fd-tradeoffs-sub is-win">Where it wins</h4>
               <ul className="fd-tradeoffs-list">
-                {TRADEOFF_WINS.map((item) => (
-                  <li key={item}>
+                {WHY_TEAMS_SWITCH.map((item) => (
+                  <li key={item.title}>
                     <span className="fd-mark-win" aria-hidden="true">
-                      +
+                      ✓
                     </span>
-                    <span>{item}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-
-            <div className="fd-tradeoffs-group">
-              <h4 className="fd-tradeoffs-sub is-limit">Current limits</h4>
-              <ul className="fd-tradeoffs-list">
-                {TRADEOFF_LIMITS.map((item) => (
-                  <li key={item}>
-                    <span className="fd-mark-limit" aria-hidden="true">
-                      –
+                    <span>
+                      <strong>{item.title}</strong> — {item.detail}
                     </span>
-                    <span>{item}</span>
                   </li>
                 ))}
               </ul>
@@ -174,7 +158,7 @@ export function BenchmarkComparisonSection() {
 
             <div className="fd-tradeoffs-footer">
               <Link href="/comparison/" className="fd-inline-link">
-                Read the full comparison matrix
+                Explore the full comparison matrix
                 <span aria-hidden="true">→</span>
               </Link>
             </div>

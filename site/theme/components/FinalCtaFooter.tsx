@@ -11,23 +11,23 @@ export function FinalCtaFooter() {
         <div className="fd-container">
           <div className="fd-cta-box">
             <div className="fd-cta-copy">
-              <span className="fd-eyebrow">Ready to forge</span>
+              <span className="fd-eyebrow">Ship faster today</span>
               <h2 className="fd-cta-title">
-                Run faster browser suites — in a single binary.
+                One binary. Every browser. Blazing fast suites.
               </h2>
               <p className="fd-cta-desc">
-                Install <code>ferridriver</code> in seconds, run your first
-                Rust, TypeScript, or Gherkin spec, and inspect traces with zero
-                runtime overhead.
+                Install <code>ferridriver</code> in seconds and run your first
+                Rust, TypeScript, BDD, or AI browser workflow with zero runtime
+                bloat.
               </p>
             </div>
             <div className="fd-cta-actions">
               <Link href="/guide/quickstart" className="fd-btn fd-btn-primary">
-                Get started
+                Start in 30 seconds
                 <span aria-hidden="true">→</span>
               </Link>
               <Link href="/cli/ferridriver" className="fd-btn fd-btn-secondary">
-                CLI Reference
+                Explore the CLI
               </Link>
             </div>
           </div>
