@@ -1,111 +1,78 @@
-# Scripting overview
+---
+title: Scripting Overview
+description: Embedded QuickJS engine and Rolldown bundler powering Ferridriver's five JavaScript and TypeScript surfaces with shared globals, bytecode caching, and permissions.
+---
 
-ferridriver embeds a QuickJS engine (`ferridriver-script`) and exposes
-it to four first-class surfaces. All four share one bundler
-(rolldown), one bytecode cache, one set of globals, and one sandbox.
+# Scripting Overview
 
-| Surface              | Entry point                          | What you write |
-|----------------------|--------------------------------------|----------------|
-| **MCP `run_script`** | tool call from an LLM client          | sandboxed JavaScript against the live browser session |
-| **BDD JS / TS steps**| `ferridriver bdd --steps 'steps/**/*.{js,ts}'` | `Given` / `When` / `Then` step bodies for `.feature` files |
-| **Extensions**       | `extensions = ["@scope/pkg", "./extensions"]` in `ferridriver.toml` | ESM packages or source files that register MCP tools (`tool`) and / or BDD steps |
-| **Standalone scripts** | `ferridriver run script.ts`        | Playwright-style scripts with `chromium()` / `firefox()` / `webkit()` globals |
+Ferridriver embeds a QuickJS engine (`ferridriver-script`) and exposes it across **five first-class surfaces**. All five share one bundler (Rolldown), one bytecode cache, one set of globals, and one permission model.
 
-All four reach the same Rust core (`Page`, `BrowserContext`, `Locator`,
-`APIRequestContext`). The JS layer is a thin binding — the hot path
-(actionability checks, polling, network) stays in Rust.
+| Surface | Entry point | What you write |
+|---------|-------------|----------------|
+| **MCP `run_script`** | Tool call from an MCP client | Sandboxed JS/TS scripts against the live browser session |
+| **Native JS / TS test specs** | `ferridriver test` (`@ferridriver/test`) | Playwright-compatible `test(...)`, fixtures, and `expect(...)` specs |
+| **BDD JS / TS steps** | `ferridriver bdd --steps 'steps/**/*.{js,ts}'` | `Given` / `When` / `Then` step bodies and hooks for `.feature` files |
+| **Extensions** | `extensions = ["@scope/pkg", "./extensions"]` in `ferridriver.toml` | ESM packages or files registering MCP tools, BDD steps, test fixtures, or defaults |
+| **Standalone scripts** | `ferridriver run script.ts` | Playwright-style scripts with `chromium()` / `firefox()` / `webkit()` globals (or `--session` against a live browser) |
+
+All five call directly into the Rust core (`Page`, `BrowserContext`, `Locator`, `APIRequestContext`). JavaScript is a thin binding layer — actionability checks, polling, and network I/O stay in Rust.
 
 ## Pipeline (compile once, run many)
 
-```
+```text title="pipeline"
 source files (.js / .ts / .mjs / .tsx / ...)
         │
-        ▼  rolldown (TypeScript + node_modules + tree-shake, Platform::Neutral, OutputFormat::Esm)
+        ▼  Rolldown (TypeScript + node_modules + tree-shake, Platform::Neutral, ESM)
         │
-        ▼  QuickJS bytecode (in-memory, content-hash cached)
+        ▼  QuickJS bytecode (in-memory + ABI-tagged disk cache)
         │
-        ▼  Module::load per session VM (no re-parse, no resolver — imports already inlined)
+        ▼  Module::load per session VM (no re-parse, imports already inlined)
         │
-        ▼  top-level Given() / tool() side effects populate the Rust ExtensionRegistry
+        ▼  Top-level Given() / tool() / defineFixtures() register into Rust
 ```
 
-- **Imports work.** `import './helpers.ts'`, `import pkg from 'some-dep'`,
-  and `import { tool, bdd } from 'ferridriver'` are bundled and
-  tree-shaken. Cucumber-compatible code can import from
-  `@cucumber/cucumber`.
-- **No Node, no Bun in the run path.** Rolldown runs `Platform::Neutral`;
-  QuickJS has no Node builtins. The runtime serves a small set of them
-  natively instead, importable with or without the `node:` prefix and
-  also reachable through `require()`:
+- **Full TypeScript and ESM imports.** Relative imports (`import './helpers.ts'`), npm dependencies, `import { tool, bdd } from 'ferridriver'`, `@ferridriver/test`, and `@cucumber/cucumber` are bundled and tree-shaken automatically.
+- **Bytecode caching.** An in-process cache serves repeat runs within one process, and a cross-process disk cache (under your user cache directory or `FERRIDRIVER_CACHE_DIR`) lets unchanged source trees skip both Rolldown and QuickJS compilation on fresh starts. Entries live under an ABI-tagged directory (QuickJS version, architecture, endianness, pointer width) so mismatches recompile cleanly. Set `FERRIDRIVER_NO_BYTECODE_CACHE=1` to disable disk caching.
+- **Fault isolation.** Bundle or compile errors are reported per file and skipped; one bad extension file does not prevent the server from starting.
+- **Source-mapped stack traces.** Thrown errors map back to your original `.ts:line:col`.
 
-  | Module   | Surface |
-  |----------|---------|
-  | `fs`     | The scoped file I/O of the `fs` global |
-  | `path`   | POSIX `join` / `resolve` / `dirname` / `basename` / `extname` / `normalize` / `relative` / `isAbsolute` / `sep` / `delimiter` |
-  | `buffer` | `Buffer` — a real `Uint8Array` subclass, so index access and every typed-array method work. `from` / `alloc` / `allocUnsafe` / `concat` / `isBuffer` / `isEncoding` / `byteLength`, instance `toString` / `write` / `copy` / `subarray` / `equals` / `toJSON` and the `readUInt32BE`-style numeric accessors, plus `atob` / `btoa` / `constants`. The string-aware `includes` / `indexOf` / `fill` overrides and `swap*` / `compare` are not implemented |
-  | `os`     | `platform` / `arch` / `type` / `release` / `version` / `machine` / `endianness` / `EOL` / `devNull` / `homedir` / `tmpdir` / `hostname` / `availableParallelism` / `cpus` / `totalmem` / `freemem` / `uptime` / `loadavg` / `userInfo` / `getPriority` / `setPriority` / `networkInterfaces`. No `os.constants` |
-  | `util`   | `format` / `formatWithOptions` / `inspect` (the same renderer `console` uses) / `promisify` / `callbackify` / `deprecate` / `inherits` / `types.*` / `isDeepStrictEqual`, plus the `TextEncoder` / `TextDecoder` globals |
-  | `events` | `EventEmitter` — the same class `require('events')` returns, so a subclass built either way passes `instanceof` |
-  | `assert` | The callable `assert`, `ok` / `equal` / `strictEqual` / `deepEqual` / `deepStrictEqual` (and the `not…` twins) / `match` / `doesNotMatch` / `throws` / `doesNotThrow` / `rejects` / `doesNotReject` / `fail` / `ifError`, plus `assert.strict` and `assert/strict`. Failures throw an `AssertionError` carrying `actual` / `expected` / `operator` / `code` |
-  | `url`    | The `URL` / `URLSearchParams` globals, plus `fileURLToPath` / `pathToFileURL` / `format`. No legacy `url.parse` |
-  | `process` | The `process` global itself — `import process from 'node:process'` and `globalThis.process` are one object |
-  | `timers` | The runtime's `setTimeout` / `setInterval` / `setImmediate` and their `clear…` twins; `timers/promises` adds the promise-returning `setTimeout` / `setImmediate` |
+## Built-in Node modules
 
-  Anything else Node ships (`child_process`, `net`, `http`, `worker_threads`, …)
-  is absent by design.
-- **Bytecode is cached in-memory and on disk.** An in-process cache
-  serves repeat compiles within one process; a cross-process disk cache
-  (under the user cache dir, or `FERRIDRIVER_CACHE_DIR`) lets an
-  unchanged source tree skip both rolldown and the QuickJS compile on a
-  fresh start. Disk entries live under an ABI-tag directory (QuickJS
-  version, arch, endianness, pointer width) so `Module::load` only ever
-  reads bytecode from a matching toolchain; a mismatch misses and
-  recompiles. Set `FERRIDRIVER_NO_BYTECODE_CACHE` to disable the disk
-  cache.
-- **One bad file does not abort the batch.** Bundle / compile failures
-  are reported per file and skipped; the server still starts.
-- **Errors are source-mapped.** A thrown error in a bundled step is
-  reported at the original `.ts:line:col`, stack included.
+Because Rolldown targets `Platform::Neutral`, QuickJS runs without Node or Bun in the execution path. Instead, Ferridriver provides a curated set of native Node builtins (importable with or without the `node:` prefix and reachable via `require()`):
+
+| Module | Summary |
+|--------|---------|
+| `fs` | Sync entry points and `fs.promises` (same object as the `fs` global) |
+| `child_process` | `spawn`, `exec`, `execFile` (plus `util.promisify` and `*Sync` forms), gated by `[scripting.permissions] run` |
+| `path` | POSIX path utilities (`join`, `resolve`, `dirname`, `basename`, `extname`, `normalize`, `relative`, `isAbsolute`, `sep`, `delimiter`) |
+| `buffer` | `Buffer` (`Uint8Array` subclass) with `from`, `alloc`, `concat`, `toString`, numeric readers/writers, `atob`, `btoa`, and `constants` |
+| `os` | Host metadata (`platform`, `arch`, `cpus`, `homedir`, `tmpdir`, `hostname`, `availableParallelism`, `networkInterfaces`, etc.) |
+| `util` | `format`, `inspect`, `promisify`, `callbackify`, `deprecate`, `inherits`, `types.*`, `isDeepStrictEqual`, `TextEncoder`, `TextDecoder` |
+| `events` | `EventEmitter` shared across `import` and `require()` |
+| `assert` | Callable `assert`, `ok`, `strictEqual`, `deepStrictEqual`, `throws`, `rejects`, `match`, `assert.strict`, and `assert/strict` |
+| `url` | `URL`, `URLSearchParams`, `fileURLToPath`, `pathToFileURL`, and `format` |
+| `process` | Same sandbox-safe object as `globalThis.process` (`process.env` defaults to `{}`) |
+| `timers` | `setTimeout`, `setInterval`, `setImmediate`, `clear*`, and `timers/promises` |
+
+Other Node modules (`net`, `http`, `https`, `tls`, `dgram`, `dns`, `cluster`, `vm`, `worker_threads`) are absent by design. See [Sandbox](/scripting/sandbox) for exact semantics and permission controls.
 
 ## Picking a surface
 
-- **MCP `run_script`** — agent-driven flows. One tool call runs many
-  browser operations in one LLM turn. See [`/mcp/tools`](/mcp/tools)
-  and the [run_script reference](/scripting/run-script).
-- **BDD JS / TS steps** — human-readable `.feature` files with step
-  bodies your TS team already knows how to write. See
-  [`/scripting/bdd-js-api`](/scripting/bdd-js-api) and
-  [`/bdd/overview`](/bdd/overview).
-- **Extensions** — when one `.ts` file should contribute *both* a
-  reusable MCP tool *and* matching BDD step. The same file can ship
-  both. See [`/scripting/extensions`](/scripting/extensions).
-- **Standalone scripts** — one-off automation runs from the CLI
-  (`ferridriver run`).
-- **Named sessions** — the same scripts against a browser that stays
-  open between commands, so state accumulates across runs
-  (`ferridriver run --session <id>`). See
-  [`/scripting/named-sessions`](/scripting/named-sessions).
+- **MCP `run_script`** — agent-driven automation where one tool call runs multi-step browser flows in one LLM turn. See [MCP Tools](/mcp/tools) and [`run_script` Reference](/scripting/run-script).
+- **Native JS / TS tests** — full Playwright-style test suites with parallel workers, fixtures, retries, and traces. See [Test Runner Overview](/test-runner/overview).
+- **BDD JS / TS steps** — readable `.feature` scenarios backed by TypeScript step definitions. See [BDD Overview](/bdd/overview) and [BDD JS / TS API](/bdd/javascript-api).
+- **Extensions** — share reusable MCP tools, BDD steps, test fixtures, and config defaults across hosts from one package. See [Extensions](/scripting/extensions).
+- **Standalone scripts & named sessions** — run one-off scripts with `ferridriver run`, or keep a browser alive across CLI runs with `ferridriver run --session <id>`. See [Named Sessions](/scripting/named-sessions).
 
 ## Pages in this section
 
-- [Extensions](/scripting/extensions) — `tool`, `exposeAsMcpTool`,
-  `ferridriver.host`, handler context, lifecycle.
-- [BDD JS / TS API](/scripting/bdd-js-api) — full Cucumber-shaped
-  reference: `Given` / `When` / `Then` / `defineStep`, hooks, World,
-  `DataTable`, parameter types.
-- [`run_script` reference](/scripting/run-script) — the MCP action
-  path: parameters, return shape, globals.
-- [Named sessions](/scripting/named-sessions) — `ferridriver run
-  --session`: a browser that outlives the command, streamed console,
-  where bundling and compiling each happen.
-- [Sandbox](/scripting/sandbox) — `process`, `fetch`, `fs`,
-  `AbortController`, `ReadableStream`, `Blob`, `FormData`, what is
-  absent.
-- [Capabilities](/scripting/capabilities) — `allow.commands` (declared
-  shell / argv commands) and `allow.net` (HTTP host allow-list).
-- [State and sessions](/scripting/state-and-sessions) — `globalThis`
-  vs `vars`, session lifetime, isolation, BDD per-scenario World.
+- [`run_script` Reference](/scripting/run-script) — MCP scripting parameters, globals, return shapes, and configuration
+- [Named Sessions](/scripting/named-sessions) — persistent CLI browsers, live tracing, codegen, `test --debug`, secrets, and remote screencasting
+- [Extensions](/scripting/extensions) — `tool`, `exposeAsMcpTool`, `defineFixtures`, `defineDefaults`, and `ferridriver.host`
+- [WebMCP](/scripting/webmcp) — discover and call page-registered WebMCP tools across frames and backends
+- [Sandbox & Runtime APIs](/scripting/sandbox) — `process`, WHATWG `fetch`, `fs`, `child_process`, `artifacts`, and absent APIs
+- [Capabilities](/scripting/capabilities) — default-deny `allow.commands` and `allow.net` manifests
+- [Sidecars](/scripting/sidecars) — long-lived external helper processes over private fd 3/4 JSON pipes
+- [State and Sessions](/scripting/state-and-sessions) — `globalThis` vs durable `vars`, session isolation, and BDD per-scenario World
 
-Design rationale (why the system is shaped this way — VS Code / Deno /
-WASM / Rollup comparison) is in the maintainer note
-[`docs/plugin-architecture.md`](https://github.com/salamaashoush/ferridriver/blob/main/docs/plugin-architecture.md).
+See [BDD JS / TS API](/bdd/javascript-api) for the Cucumber-compatible step definition reference.

@@ -1,0 +1,311 @@
+---
+title: Network mocking
+description: Intercept, mock, abort, and modify HTTP requests with page.route() and context.route(), replay HAR archives with routeFromHAR, and record traffic with recordHar.
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# Network mocking
+
+Use `page.route()` or `context.route()` to intercept requests matching a URL glob or regular expression. Each handler calls `fulfill` (return a mock response), `continue` / `continue_route` (forward with modifications), or `abort` (fail the request with a network error).
+
+## Mock a JSON response
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/network.rs"
+use ferridriver::route::{Route, RouteHandler};
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn mocks_user_list(page: &Page) -> ferridriver_test::Result<()> {
+    let handler: RouteHandler = Arc::new(|route: Route| {
+        let _ = route.fulfill_json(&json!([
+            { "id": 1, "name": "Ada" },
+            { "id": 2, "name": "Grace" },
+        ]));
+    });
+    page.route(UrlMatcher::glob("**/api/users")?, handler, None).await?;
+
+    page.goto("https://app.example.com/users").await?;
+    expect(page.locator(".user-row")).timeout(2_000).to_have_count(2).await?;
+    Ok(())
+}
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/network.spec.ts"
+import { test, expect } from '@ferridriver/test';
+
+test('mocks user list', async ({ page }) => {
+  await page.route('**/api/users', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify([
+        { id: 1, name: 'Ada' },
+        { id: 2, name: 'Grace' },
+      ]),
+    }),
+  );
+
+  await page.goto('https://app.example.com/users');
+  await expect(page.locator('.user-row')).toHaveCount(2);
+});
+```
+
+</Tab>
+</Tabs>
+
+## Block third-party trackers
+
+Abort analytics, ads, or heavy assets so tests stay fast and deterministic.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/network.rs"
+use ferridriver::route::{Route, RouteHandler};
+use ferridriver_test::prelude::*;
+
+let block: RouteHandler = Arc::new(|route: Route| {
+    route.abort(Some("blockedbyclient"));
+});
+page.route(
+    UrlMatcher::glob("**/{google-analytics,segment,mixpanel}.com/**")?,
+    block,
+    None,
+).await?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/network.spec.ts"
+await page.route('**/{google-analytics,segment,mixpanel}.com/**', (route) =>
+  route.abort('blockedbyclient'),
+);
+```
+
+</Tab>
+</Tabs>
+
+## Modify outgoing requests
+
+Forward a request to the real server while injecting headers or overriding the URL or method.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/network.rs"
+use ferridriver::route::{ContinueOverrides, Route, RouteHandler};
+use ferridriver_test::prelude::*;
+
+let modify: RouteHandler = Arc::new(|route: Route| {
+    let mut headers: Vec<(String, String)> = route
+        .request()
+        .headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    headers.push(("x-test-run".into(), "ci-12345".into()));
+    route.continue_route(ContinueOverrides {
+        headers: Some(headers),
+        ..Default::default()
+    });
+});
+page.route(UrlMatcher::glob("**/api/**")?, modify, None).await?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/network.spec.ts"
+await page.route('**/api/**', (route) => {
+  const headers = {
+    ...route.request().headers(),
+    'x-test-run': 'ci-12345',
+  };
+  return route.continue({ headers });
+});
+```
+
+</Tab>
+</Tabs>
+
+## Wait for a specific response
+
+Start waiting before or alongside the action that triggers the request so you never miss a fast response.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/network.rs"
+use ferridriver_test::prelude::*;
+
+let wait = page.wait_for_response(UrlMatcher::glob("**/api/checkout")?, Some(30_000));
+page.get_by_role("button").name("Place order").click().await?;
+let response = wait.await?;
+
+assert_eq!(response.status(), 200);
+let body: serde_json::Value = response.json().await?;
+assert_eq!(body["order_id"], "abc-123");
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/network.spec.ts"
+const responsePromise = page.waitForResponse('**/api/checkout');
+await page.getByRole('button', { name: 'Place order' }).click();
+const response = await responsePromise;
+
+expect(response.status()).toBe(200);
+const body = await response.json();
+expect(body.order_id).toBe('abc-123');
+```
+
+</Tab>
+</Tabs>
+
+## Context-wide routing
+
+Register routes on `BrowserContext` when traffic spans multiple tabs, popups, or service workers.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/network.rs"
+use ferridriver::route::{Route, RouteHandler};
+use ferridriver_test::prelude::*;
+
+let handler: RouteHandler = Arc::new(|route: Route| {
+    let _ = route.fulfill_json(&json!({ "ok": true }));
+});
+context.route(UrlMatcher::glob("**/api/**")?, handler, None).await?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/network.spec.ts"
+await context.route('**/api/**', (route) =>
+  route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({ ok: true }),
+  }),
+);
+```
+
+</Tab>
+</Tabs>
+
+## HAR replay and recording
+
+Replay recorded network fixtures from a `.har` or `.zip` archive with `routeFromHAR` across all backends, or record new traffic with `recordHar` (or `update: true` on `routeFromHAR`).
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/har.rs"
+use std::path::Path;
+use ferridriver::options::{RecordHarContent, RecordHarOptions};
+use ferridriver_test::prelude::*;
+
+// Replay responses from an existing HAR archive (works on all backends)
+#[ferritest]
+async fn replays_har(page: &Page) -> ferridriver_test::Result<()> {
+    page.route_from_har(Path::new("fixtures/api.har"))
+        .url(UrlMatcher::glob("**/api/**")?)
+        .await?;
+
+    page.goto("https://app.example.com/users").await?;
+    expect(page.locator(".user-row")).to_have_count(2).await?;
+    Ok(())
+}
+
+// Record traffic into a HAR archive (flushed when the context closes)
+#[ferritest]
+async fn records_har(browser: &Browser) -> ferridriver_test::Result<()> {
+    let context = browser
+        .new_context()
+        .record_har(RecordHarOptions {
+            path: "test-results/network.har".into(),
+            content: Some(RecordHarContent::Embed),
+            mode: None,
+            omit_content: None,
+            url_filter: None,
+        })
+        .await?;
+    let page = context.new_page().await?;
+    page.goto("https://app.example.com/users").await?;
+    context.close().await?;
+    Ok(())
+}
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/har.spec.ts"
+import { test, expect } from '@ferridriver/test';
+
+// Replay recorded responses from a HAR file
+test('replays API responses from HAR', async ({ page }) => {
+  await page.routeFromHAR('fixtures/api.har', {
+    url: '**/api/**',
+    notFound: 'fallback',
+  });
+
+  await page.goto('https://app.example.com/users');
+  await expect(page.locator('.user-row')).toHaveCount(2);
+});
+
+// Record traffic into a HAR archive (flushed on context.close())
+test('records HAR on a dedicated context', async ({ browser }) => {
+  const context = await browser.newContext({
+    recordHar: { path: 'test-results/network.har', content: 'embed' },
+  });
+  const page = await context.newPage();
+  await page.goto('https://app.example.com/users');
+  await context.close();
+});
+```
+
+</Tab>
+</Tabs>
+
+:::warning Backend support for HAR recording
+- **`routeFromHAR` replay** works on every backend (`cdp`, `webkit`, `bidi`, and `webdriver`).
+- **`recordHar` recording** is implemented on `cdp` (`transport = "pipe"` or `"ws"`) and `webkit`, and is unsupported on `bidi`.
+:::
+
+## Removing routes
+
+Remove a route when you no longer want to intercept matching requests, or let context teardown clean it up automatically at the end of the test.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/network.rs"
+// Remove all page-scoped handlers matching this pattern
+page.unroute(&UrlMatcher::glob("**/api/users")?, None).await?;
+
+// Or dispose the handle returned by page.route(...)
+let sub = page.route(UrlMatcher::glob("**/api/users")?, handler, None).await?;
+sub.dispose().await?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/network.spec.ts"
+await page.unroute('**/api/users');
+```
+
+</Tab>
+</Tabs>

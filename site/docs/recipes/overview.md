@@ -1,19 +1,24 @@
+---
+title: Recipes
+description: Copy-paste browser automation patterns for auth state, network mocking, file uploads and downloads, cookies, multi-tab flows, mobile emulation, traces, and GitHub Actions CI.
+---
+
 # Recipes
 
-Practical patterns lifted from real ferridriver suites. Each page is
-self-contained and copy-paste ready.
+Practical, copy-paste patterns lifted from real Ferridriver suites. Every pattern is shown side by side in **Rust** and **TypeScript**.
 
 | Recipe | What it covers |
 |--------|----------------|
-| [Login and saved auth state](/recipes/login-and-auth-state) | Sign in once, reuse the session across tests |
-| [Network mocking](/recipes/network-mocking) | `route()` to fulfill / abort / continue; HAR replay |
-| [File upload and download](/recipes/file-upload-download) | `setInputFiles`, capturing downloads via the `download` event |
-| [Cookies and storage](/recipes/cookies-and-storage) | `addCookies`, `storageState`, per-context overrides |
-| [Multiple tabs and windows](/recipes/multiple-tabs) | New pages, popup handling, switching active tab |
-| [Mobile emulation](/recipes/mobile-emulation) | Viewport, user agent, touch, device scale factor |
-| [Screenshots and traces](/recipes/screenshots-and-traces) | Full page, element, masking, Playwright-compatible traces |
-| [CI on GitHub Actions](/recipes/ci-github-actions) | Sharded matrix, JUnit upload, video on failure |
+| [Login and saved auth state](/recipes/login-and-auth-state) | Sign in once, save `storageState`, reuse across tests and roles |
+| [Network mocking](/recipes/network-mocking) | `route()` to fulfill, abort, or modify requests; HAR replay and recording |
+| [File upload and download](/recipes/file-upload-download) | `setInputFiles`, in-memory payloads, race-free downloads, file choosers |
+| [Cookies and storage](/recipes/cookies-and-storage) | `addCookies`, `storageState`, `localStorage`, and `sessionStorage` init scripts |
+| [Multiple tabs and windows](/recipes/multiple-tabs) | Opening tabs, handling popups with `expect_popup` / `waitForEvent('popup')`, OAuth flows |
+| [Mobile emulation](/recipes/mobile-emulation) | Device descriptors, touch, geolocation, timezone, locale, dark mode, real Android/iOS pointers |
+| [Screenshots and traces](/recipes/screenshots-and-traces) | Page and element captures, masking, visual & ARIA snapshots, traces, video |
+| [CI on GitHub Actions](/recipes/ci-github-actions) | Prebuilt binary installs, sharded runs, blob report merging, JUnit, and failure artifacts |
 
-Each Rust snippet assumes a `#[ferritest]` body unless noted; each
-TypeScript snippet assumes `@ferridriver/node`. The browser calls are
-identical across languages — only the harness differs.
+:::info Runtime compatibility
+- **Rust** snippets assume a `#[ferritest]` harness (`ferridriver_test::prelude::*`) unless noted.
+- **TypeScript** snippets work with both **`@ferridriver/test`** (the native `ferridriver test` runner — no Node.js required) and **`@ferridriver/node`** (Node.js or Bun via NAPI-RS). Browser calls are identical; only the test harness wrapper differs.
+:::

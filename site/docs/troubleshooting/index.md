@@ -1,135 +1,122 @@
+---
+title: Troubleshooting
+description: Common fixes for Ferridriver installation, browser launches, test timeouts, strict locators, MCP scripting permissions, CI speed, and worker tuning.
+---
+
 # Troubleshooting
 
-Common failures and their fixes. If your problem is not here, file an
-issue at <https://github.com/salamaashoush/ferridriver/issues> with the
-output of `ferridriver -vv ...` and a minimal repro.
+Common failures and their fixes. If your issue is not listed here, open an issue at [github.com/salamaashoush/ferridriver/issues](https://github.com/salamaashoush/ferridriver/issues) with the output of `ferridriver -vv ...` and a minimal reproduction.
 
-## Install
+Start any diagnosis with:
+
+```bash
+ferridriver doctor
+```
+
+## Installation
 
 ### `command not found: ferridriver`
 
-The binary is not on `PATH`. The install script drops it in
-`$HOME/.ferridriver/bin` (override with `FERRIDRIVER_INSTALL_DIR`). Add
-that to `PATH` or use the cargo path:
+The binary is not on your `PATH`. The install script places `ferridriver` in `$HOME/.ferridriver/bin` (override with `FERRIDRIVER_INSTALL_DIR`); `cargo install` places it in `$HOME/.cargo/bin`.
 
 ```bash
-export PATH="$HOME/.cargo/bin:$HOME/.ferridriver/bin:$PATH"
+export PATH="$HOME/.ferridriver/bin:$HOME/.cargo/bin:$PATH"
 ```
 
 ### `cargo install ferridriver-cli` fails on Linux
 
-You need `pkg-config` and `libclang-dev` for some transitive deps:
+Building from source requires Rust `1.98.0+`, `pkg-config`, and `libclang-dev` for transitive dependencies (or install the prebuilt binary via `install.sh` to skip compilation):
 
 ```bash
 sudo apt-get install -y pkg-config libclang-dev   # Debian / Ubuntu
-sudo pacman -S pkgconf clang                       # Arch
-sudo dnf install pkg-config clang-devel            # Fedora
+sudo pacman -S pkgconf clang                      # Arch
+sudo dnf install pkg-config clang-devel           # Fedora
 ```
 
-### `ferridriver install chromium` hangs / times out
+### `ferridriver install chromium` hangs or times out
 
-Behind a proxy: set `HTTPS_PROXY` and `HTTP_PROXY` before running.
-ferridriver retries downloads up to 5 times before giving up.
+Behind a corporate proxy, export `HTTPS_PROXY` and `HTTP_PROXY` before running. Ferridriver retries downloads automatically before failing.
 
-If you already have Chrome / Chromium installed elsewhere, point at it
-instead and skip the download:
+If Chrome or Chromium is already installed on the host, point at it directly instead of downloading:
 
 ```bash
-FERRIDRIVER_BROWSERS_PATH=/path/to/your/cache ferridriver mcp
-# or per-launch:
-LaunchOptions { executable_path: Some("/usr/bin/chromium".into()), .. }
+FERRIDRIVER_BROWSERS_PATH=/path/to/cache ferridriver test
+# or per launch:
+ferridriver test --executable-path /usr/bin/chromium
 ```
 
 ## Browsers
 
 ### `Chromium not found` / `Failed to launch browser`
 
-ferridriver searches: `FERRIDRIVER_BROWSERS_PATH`, then the platform
-cache (`~/.cache/ferridriver/` on Linux,
-`~/Library/Caches/ferridriver/` on macOS,
-`%LOCALAPPDATA%/ferridriver/` on Windows), then the system Chromium.
+Ferridriver searches `FERRIDRIVER_BROWSERS_PATH`, then the platform cache (`~/.cache/ferridriver/` on Linux, `~/Library/Caches/ferridriver/` on macOS, `%LOCALAPPDATA%/ferridriver/` on Windows), then system Chromium.
 
-Fix:
+Install the browser (and Linux shared libraries when needed):
 
 ```bash
 ferridriver install chromium
-# or
-ferridriver install --with-deps chromium   # also installs Linux libs
+# Linux CI / minimal containers:
+ferridriver install --with-deps chromium
 ```
 
-### Linux: Chromium starts then crashes with `SUID sandbox`
+### Linux: Chromium crashes with `SUID sandbox`
 
-Either install setuid Chromium dependencies (`--with-deps` covers them)
-or disable the sandbox for headless CI:
+Either install Linux system dependencies with `ferridriver install --with-deps chromium` or disable the Chromium sandbox inside unprivileged containers:
 
-```rust
-LaunchOptions {
-    args: vec!["--no-sandbox".into(), "--disable-setuid-sandbox".into()],
-    ..Default::default()
-}
+```toml title="ferridriver.toml"
+[test.browser]
+args = ["--no-sandbox", "--disable-setuid-sandbox"]
 ```
 
 ### `Playwright WebKit binary not found`
 
-Download the WebKit binary, or point ferridriver at an existing one:
+Download WebKit straight into the Ferridriver cache:
 
 ```bash
-# Download into the ferridriver cache
-ferridriver install webkit
-
-# Or install via Playwright (one-time)
-npx playwright install webkit
-
-# Or set the override
-export FERRIDRIVER_WEBKIT=/path/to/playwright/webkit-XXXX/
+ferridriver install --with-deps webkit
 ```
 
-ferridriver searches: `FERRIDRIVER_WEBKIT`, then the Playwright cache
-(`~/.cache/ms-playwright/webkit-*` on Linux,
-`~/Library/Caches/ms-playwright/webkit-*` on macOS), then the
-ferridriver cache.
+You can also point `FERRIDRIVER_WEBKIT` at an existing Playwright WebKit directory; Ferridriver checks `FERRIDRIVER_WEBKIT`, the Playwright cache (`~/.cache/ms-playwright/webkit-*` / `~/Library/Caches/ms-playwright/webkit-*`), and its own cache.
 
-### Firefox: `firefox: command not found`
+### Firefox not found
 
-Install Firefox locally — ferridriver does not bundle it. Then either
-put it on `PATH` or set the launch option:
-
-```rust
-LaunchOptions {
-    executable_path: Some("/usr/bin/firefox".into()),
-    ..Default::default()
-}
-```
-
-## Tests
-
-### Tests flake at `workers = 8` but pass at `workers = 4`
-
-You have a hidden shared-state dependency — a database row, a
-localStorage key, a login session, a port. Find it; do not lower the
-worker count as a workaround.
-
-Bisect by tag:
+Install Firefox into Ferridriver's cache:
 
 ```bash
-ferridriver bdd --workers 8 --tags '@db'        # narrow scope
+ferridriver install --with-deps firefox
+```
+
+Or point at an existing local Firefox installation via `--executable-path /usr/bin/firefox` or `[test.browser] executablePath`.
+
+## Tests & assertions
+
+### Tests flake at `--workers 8` but pass at `--workers 4`
+
+You have a hidden shared-state dependency (a database row, shared user account, fixed port, or shared auth token). Isolate the resource or serialize the conflicting tests with `lock` instead of lowering workers globally.
+
+Bisect by tag or grep:
+
+```bash
+ferridriver test --workers 8 --tag @db
 ferridriver bdd --workers 8 --tags 'not @db'
 ```
 
 ### `Timeout: element not actionable`
 
-The element existed at 5s but wasn't visible, attached, or enabled.
-Common causes:
+The element matched the selector but was not visible, stable, enabled, or unobstructed before the timeout elapsed. Common causes:
 
-- Element is behind a modal / overlay → close it first.
-- Element only appears after a network call → assert visibility
-  explicitly first: `expect(&loc).to_be_visible().with_timeout(...)`.
-- Element is in an iframe → use `page.frame_locator("iframe").locator(...)`.
+- **Covered by a modal or overlay:** dismiss the overlay first.
+- **Populated after an async request:** wait on visibility with an explicit timeout before interacting:
 
-### `StrictModeViolation: locator resolved to 3 elements`
+```rust
+expect(&loc).timeout(10_000).to_be_visible().await?;
+```
 
-Selectors are strict by default. Either narrow the selector or pick
-one:
+- **Inside an iframe:** target it through `page.frame_locator("iframe").locator(...)`.
+
+### `StrictModeViolation: locator resolved to N elements`
+
+Locators are strict by default. Narrow the selector, filter by text/role, or pick a specific match:
 
 ```rust
 page.locator(".btn").first().click().await?;
@@ -137,37 +124,36 @@ page.locator(".btn").nth(1).click().await?;
 page.locator(".btn:visible").click().await?;
 ```
 
-### `to_have_text` fails but the text looks identical
+### `to_have_text` fails when the text looks identical
 
-Whitespace. ferridriver compares `text_content()` which preserves
-internal whitespace. Use `to_contain_text` or normalize:
-
-```rust
-expect(&loc).to_have_text(text.trim()).await?;
-```
-
-### Assertion times out at exactly 5000ms every time
-
-Default `expectTimeout`. Either fix the underlying wait or bump the
-timeout:
+Whitespace differences. Use `to_contain_text` for substring checks or trim/normalize expected strings:
 
 ```rust
-expect(&loc).to_be_visible().with_timeout(Duration::from_secs(30)).await?;
+expect(&loc).to_have_text(expected.trim()).await?;
 ```
 
-```toml
-[test]
-expectTimeout = 10000
+### Assertion times out at 5,000 ms
+
+`expectTimeout` defaults to `5000` ms. Override it on a single assertion with `.timeout(ms)` (chained *before* the matcher):
+
+```rust
+expect(&loc).timeout(30_000).to_be_visible().await?;
 ```
 
-## MCP server
+Or raise the project default in `ferridriver.toml`:
 
-### Claude / Cursor can't find the server
+```toml title="ferridriver.toml"
+[test.expect]
+timeout = 10000
+```
 
-The client launches `ferridriver` from its own `PATH`, which usually
-isn't your shell `PATH`. Use an absolute path in the config:
+## MCP server & scripting sandbox
 
-```json
+### Claude Desktop / Cursor cannot find `ferridriver`
+
+Desktop GUI clients launch MCP servers with a minimal `PATH` that omits `~/.ferridriver/bin` and `~/.cargo/bin`. Configure the absolute path:
+
+```json title="mcp.json"
 {
   "mcpServers": {
     "ferridriver": {
@@ -178,90 +164,57 @@ isn't your shell `PATH`. Use an absolute path in the config:
 }
 ```
 
-### `run_script` reports `sandbox_violation`
+### Script permission or missing Node builtin error
 
-The script tried to import `node_modules` or read outside `script_root`.
-Bare specifiers (`import 'lodash'`) are rejected — bundle helpers via
-the extension system or read paths relative to `script_root`.
+Ferridriver's embedded QuickJS runtime bundles dependencies with Rolldown and provides a curated Node-compatible subset (`fs`, `fetch`, `child_process`, `Buffer`, `TextEncoder`/`TextDecoder`, `require.resolve`). See [Scripting sandbox](/scripting/sandbox) for the exact boundaries:
+
+- **Absent server/low-level Node modules:** `node:http`, `node:https`, `node:net`, `node:tls`, `node:cluster`, `node:worker_threads`, `node:vm`, and `process.exit` are intentionally absent. Use `fetch` / `request` for HTTP, or run external tools via `child_process` / extension `commands`.
+- **Blocked external command or network host:** Extension tools enforce default-deny `allow.commands` and optional `allow.net` ceilings, and `child_process` checks `[scripting.permissions] run`. Grant the command or host explicitly in `ferridriver.toml`.
+- **`fs` callbacks:** Callback-style `fs.readFile(path, cb)` is not implemented — use `await fs.promises.readFile(...)` or `fs.readFileSync(...)`.
 
 ### `process.env` is empty
 
-By design. Allow specific keys via the config:
+By design, scripts see `{}` unless variables are explicitly allow-listed in `ferridriver.toml`:
 
-```toml
+```toml title="ferridriver.toml"
 [scripting]
 allowEnv = ["HOME", "TZ", "DATABASE_URL"]
+# Or allow all variables in trusted suites:
+# allowEnv = ["*"]
 ```
 
-Names not listed remain absent. There is no way to widen this from
-inside a script.
+### MCP element refs (`[ref=eN]`) click the wrong element
 
-### MCP refs (`[ref=eN]`) point at the wrong element
+Refs belong to the most recent `snapshot`. After navigation, `page(select)`, or a DOM-mutating `run_script`, take a new `snapshot` before clicking by ref. Inside `run_script`, prefer Playwright locators (`page.getByRole`, `page.getByText`) that re-query the live DOM.
 
-Refs are tied to the most recent `snapshot`. After `navigate`,
-`page(select)`, or any DOM-mutating `run_script`, old refs are stale.
-Re-snapshot before clicking. Prefer Playwright-style locators
-(`getByRole`, `getByText`) inside `run_script` — they survive DOM churn.
+## CI & performance
 
-## CI
+### CI runs much slower than local
 
-### CI is 3× slower than local
-
-Likely missing browser cache between runs. Add:
-
-```yaml
-- uses: actions/cache@v4
-  with:
-    path: ~/.cache/ferridriver
-    key: ${{ runner.os }}-ferridriver-browsers-v1
-```
-
-See [Recipes → CI](/recipes/ci-github-actions).
+Cache `~/.cache/ferridriver` between runs and install the prebuilt binary with `install.sh` instead of compiling from source. See [CI on GitHub Actions](/recipes/ci-github-actions).
 
 ### Tests pass locally, fail in CI
 
-Common causes:
+- **CPU contention:** Cap workers and raise timeouts in a CI profile (`ferridriver test --profile ci` or `ferridriver rust-test --profile ci`):
 
-- **CPU contention.** CI runners are slower than laptops. Either pin
-  `workers = 2` or bump `timeout` for CI:
-
-  ```toml
-  [test.profiles.ci]
-  timeout = 60000
-  expectTimeout = 10000
-  workers = 2
-  ```
-
-  Run with `--profile ci`.
-
-- **Missing system fonts.** Some rendering tests rely on fonts your
-  local machine has installed. Install Liberation Sans /
-  DejaVu / Noto in CI.
-
-- **Headless behavior.** A few sites detect headless mode and serve
-  different HTML. Run locally with `--headed` to confirm.
-
-## Performance
-
-### `--workers 8` is slower than `--workers 4`
-
-Past 4–8 workers you start thrashing I/O and RAM on most laptops and
-small CI runners. Each worker is a full Chromium process — RAM usage
-scales linearly.
-
-### Browser launches dominate the run
-
-You may be launching too often. The default model is one browser per
-worker per run; if you see "launch" lines for every test, a fixture or
-hook is closing the worker browser between tests instead of reusing it.
-
-### Build is slow
-
-Use the `release-fast` profile for iteration:
-
-```bash
-just build-fast
+```toml title="ferridriver.toml"
+[test.profiles.ci]
+timeout = 60000
+expectTimeout = 10000
+workers = 2
 ```
 
-Thin LTO and parallel codegen cut release build time by ~40% vs the
-default `release` profile (full LTO).
+- **Missing system fonts:** Install Liberation, DejaVu, or Noto fonts in Linux CI containers so visual snapshots and layout metrics match.
+- **Headless detection:** Run locally with `--headed` vs `--headless` to verify whether the target site serves different markup.
+
+### Too many workers slow the suite down
+
+Each worker maintains its own browser connection and contexts; past your machine's physical core and memory budget, extra Chromium renderers thrash CPU and RAM. Leave `workers` unset (defaults to half of logical cores) or benchmark `2`, `4`, and `6` workers on your CI runner size.
+
+### Slow Rust release builds while developing
+
+Use the `release-fast` Cargo profile (thin LTO + 16 codegen units) instead of full LTO:
+
+```bash
+cargo build --profile release-fast
+```

@@ -1,72 +1,50 @@
-# Named sessions (`run --session`)
+---
+title: Named Sessions
+description: Keep a browser alive across CLI runs with ferridriver session open and run --session, live tracing, codegen, test debugging, secret redaction, and remote screencasting.
+---
 
-A **named session** is a browser that outlives the command that opened
-it. You open it once, then run script after script against it from your
-terminal — each run sees the same pages, cookies, storage and `globalThis`
-the previous one left behind.
+# Named Sessions (`run --session`)
 
-This is the CLI counterpart to the MCP server: same engine, same globals,
-same sandbox, no MCP client required.
+A **named session** is a browser that outlives the command that opened it. You launch it once, then run script after script against it from your terminal — every run shares the same pages, cookies, storage, and `globalThis` left behind by earlier runs.
 
-```bash
-# open a browser and publish it under an id
+Named sessions are the CLI counterpart to the MCP server: the same QuickJS engine, the same globals, and the same permission model, without requiring an MCP client.
+
+```bash title="terminal"
+# Open a browser and publish it under an id
 ferridriver session open work https://example.com
 
-# run scripts against it — the page is already there
+# Run scripts against it — the page is already live
 ferridriver run --session work --eval "return page.url()"
 ferridriver run --session work --eval "await page.click('text=Sign in'); return page.url()"
 ferridriver run --session work login.ts -- alice@example.com
 
-# see what is live, then shut it down
+# Inspect live sessions, then close when done
 ferridriver session list
 ferridriver session close work
 ```
 
-A session lives until it is closed. A supervisor that starts sessions for
-its own work can tie one to itself instead: `session open --exit-with-stdin`
-hands the command's standard input to the session's host, and the session
-closes its browser and ends when that input does. Started with a pipe the
-supervisor keeps open, the session goes with the supervisor however it
-exits, a kill included.
+A session stays open until you close it. Supervisors that launch sessions programmatically can bind the session's lifetime to their own pipe with `ferridriver session open --exit-with-stdin`: when standard input closes (including if the supervisor is killed), the host closes the browser and exits cleanly.
 
-## Why it is a script, not a verb
+## Why scripts instead of subcommands?
 
-Everything you do *to* a session is one command: run this script. There is
-no `click` verb, no `fill` verb, no `snapshot` verb — because every one of
-them would be a worse version of the scripting API you already have, and
-would drift behind it. `session attach` is itself just a script that
-returns `page.snapshotForAI()`.
+Everything you do to a named session goes through one command: `ferridriver run --session <id>`. Rather than duplicating `click`, `fill`, and `snapshot` CLI verbs that drift behind the API, you get the full scripting surface — loops, conditionals, `try`/`catch`, `expect` assertions, `request` HTTP calls, and extension `tools.*`. Even `session attach` is just a script returning `page.snapshotForAI()`.
 
-The few other verbs exist for what a script cannot do well: streaming
-screencast frames out, relaying input in one event at a time, and recording
-what a person does (see [Watching, driving and recording
-remotely](#watching-driving-and-recording-remotely)).
-
-That means everything a local `ferridriver run` can do, a session run can
-do: loops, conditionals, `try`/`catch`, computed values, `expect`
-assertions, `request` HTTP calls, extension `tools.*`.
+The few dedicated protocol verbs exist only for streaming work that scripts cannot express well: live screencast frames, individual relayed mouse/keyboard events, and interactive action recording (see [Watching, driving, and recording remotely](#watching-driving-and-recording-remotely)).
 
 ## What runs where
 
-| | Client (`ferridriver run`) | Host (`ferridriver session open`) |
-|---|---|---|
-| Bundling (rolldown, TypeScript) | yes | — |
-| Compile to bytecode | — | yes |
-| Browser, pages, cookies | — | yes |
-| `fs` / `artifacts` sandbox roots | — | yes |
-| Extensions (`tools.*`) | — | yes |
-| Console rendering | yes | — |
+| Responsibility | Client (`ferridriver run`) | Host (`ferridriver session open`) |
+|----------------|----------------------------|-----------------------------------|
+| Bundling (Rolldown, TypeScript) | Yes | — |
+| Bytecode compilation | — | Yes |
+| Browser, pages, and cookies | — | Yes |
+| `fs` / `artifacts` sandbox roots | — | Yes |
+| Extensions (`tools.*`) | — | Yes |
+| Console output rendering | Yes | — |
 
-The split is deliberate. **Bundling is the client's job** because relative
-imports and `node_modules` resolve against the directory you typed the
-command in — the host cannot know it. **Compiling is the host's job**
-because the bytecode must be loaded by the host's own QuickJS build; only
-bundled source crosses the wire, never bytecode.
+The split is intentional. The **client bundles** so relative imports and `node_modules` resolve against the directory where you invoked `ferridriver run`. The **host compiles** so QuickJS loads bytecode built by its own binary — only bundled source crosses the wire.
 
-So a TypeScript file with imports works exactly as it does locally:
-
-```ts
-// login.ts
+```ts title="login.ts"
 import { credentials } from "./fixtures/users";
 
 await page.fill("#email", credentials.email);
@@ -75,102 +53,89 @@ await page.click("button[type=submit]");
 export default await page.title();
 ```
 
-```bash
+```bash title="terminal"
 ferridriver run --session work login.ts
 ```
 
-## Console streams
+## Streaming console & live action traces
 
-`console.log` inside a session run reaches your terminal *while the script
-is still running*, on the stream Node would use (`log`/`info`/`debug` to
-stdout, `warn`/`error`/`trace` to stderr) — the host emits an event per
-line rather than handing back a block at the end.
+### Console streams
 
-`--json` still emits exactly one document: the client folds the lines it
-streamed into the result's `console` array.
+`console.log` inside a session run streams to your terminal while the script is executing, matching Node's stream split (`log`/`info`/`debug` to stdout, `warn`/`error`/`trace` to stderr). With `--json`, the client still emits a single JSON document with all streamed lines folded into `console`:
 
-```bash
+```bash title="terminal"
 ferridriver run --session work --json --eval "console.log('hi'); return 1"
 ```
 
-```jsonc
-{ "status": "ok", "value": 1, "duration_ms": 4,
-  "console": [{ "level": "log", "message": "hi", "ts_ms": 1 }] }
+```jsonc title="json-output.jsonc"
+{
+  "status": "ok",
+  "value": 1,
+  "duration_ms": 4,
+  "console": [{ "level": "log", "message": "hi", "ts_ms": 1 }]
+}
 ```
 
-## Watching what the script does
+### Action tracing (`--trace`)
 
-`--trace` streams every browser action back as it happens — start, call log,
-duration — the same lines a local run prints:
+Pass `--trace` to stream every browser action as it happens (start, call log, and duration):
 
-```bash
+```bash title="terminal"
 ferridriver run -s work --trace --eval "await page.locator('button').click()"
 ```
 
-```
+```text title="trace-output"
 › locator.click button
   · waiting for locator('button')
 ✓ locator.click 39ms
 ```
 
-The host scopes the observer to your session key, so two clients tracing two
-contexts of one session never see each other's actions. A run that does not
-ask for it installs nothing.
+The observer is scoped to your session key, so tracing one context never leaks actions from another context, and runs without `--trace` pay zero overhead.
 
-## Turning a session into a test
+## Turning a session into a test (`--code`)
 
-`--code` renders each action the script performed as source. That is the whole
-of "codegen by doing": drive the app, keep what it wrote.
+Pass `--code` to render every browser action your script executed as clean source code:
 
-```bash
+```bash title="terminal"
 ferridriver run -s work --code --eval "await page.goto('/login'); await page.locator('#email').fill('a@b.c')"
 ```
 
-```js
+```ts title="generated.ts"
 await page.goto('/login');
 await page.locator('#email').fill('a@b.c');
 ```
 
-`--code rust` and `--code gherkin` render the same actions in the other two
-surfaces — a `#[ferritest]` body or `.feature` steps:
+Use `--code rust` for `#[ferritest]` statements or `--code gherkin` for `.feature` steps:
 
-```
+```text title="code-formats"
 page.locator("#email").fill("a@b.c").await?;
 When I fill "#email" with "a@b.c"
 ```
 
-`--code-out <file>` writes the lines wrapped in that language's scaffolding,
-producing a file that runs unchanged both standalone and against a session:
+Write a runnable file directly with `--code-out <file>`:
 
-```bash
-ferridriver run -s work --code-out login.ts --eval "…"
+```bash title="terminal"
+ferridriver run -s work --code-out login.ts --eval "..."
 ferridriver run login.ts             # launches its own browser
-ferridriver run -s work login.ts     # reuses the session's page
+ferridriver run -s work login.ts     # reuses the session's live page
 ```
 
-Both work because the scaffolding defines `page` only when there isn't one,
-and every emitted line drives plain `page`.
+Add `--as-test` to wrap the emitted TypeScript as an `@ferridriver/test` spec ready for `ferridriver test`:
 
-`--as-test` wraps the TypeScript as an `@ferridriver/test` spec instead, one
-`test` whose body is what ran, for `ferridriver test` to run. It applies to
-the `--code-out` file and to the `--report` code section, which then holds
-the whole spec, so an agent exploring a session ends with a test it can save:
-
-```bash
-ferridriver run -s work --as-test --code-out login.spec.ts --eval "…"
+```bash title="terminal"
+ferridriver run -s work --as-test --code-out login.spec.ts --eval "..."
 ferridriver test login.spec.ts
 ```
 
-## The response contract (`--report`)
+## Structured reports (`--report`)
 
-A run tells you what it returned. `--report` also tells you what state you are
-now in, as titled sections an agent can skim without parsing anything:
+Pass `--report` to print titled sections summarizing the return value, emitted code (when `--code` is set), and live page state left behind after the run:
 
-```bash
+```bash title="terminal"
 ferridriver run -s work --report --code --eval "await page.goto('https://example.com/login')"
 ```
 
-````
+````markdown title="report-output"
 ### Result
 done
 
@@ -185,34 +150,17 @@ await page.goto('https://example.com/login');
 - Console: 1 errors, 0 warnings
 ````
 
-Sections appear only when they have something to say: no `### Error` on
-success, no `### Ran ferridriver code` without `--code`, no console line when
-the page logged nothing.
+Empty sections are omitted automatically. With `--json`, the report fields fold into the single JSON document under `report`. Local `ferridriver run` invocations (without `--session`) include everything except `### Page`, since the script owns and tears down its own browser.
 
-The `### Page` section is read live in the host once the script finishes, so
-it describes where the run *left* the session — the page your next command
-will act on. Reading it costs one round-trip, which is why a run that does not
-pass `--report` does not pay for it.
+## Debugging tests live (`--debug`)
 
-With `--json` the same parts are folded into the result document under
-`report` instead of printed, so a machine consumer still reads exactly one
-object.
+Normally, a failing test tears down its browser context in `afterEach`, leaving only a screenshot and stack trace. `ferridriver test --debug` pauses execution while the browser is still live and publishes it as a named session so you can inspect the exact fixtures, cookies, and intercepted routes.
 
-A local `ferridriver run` (no `--session`) reports everything except the page:
-the script owns the browser it launched, and the CLI holds no handle to it.
-
-## Debugging a test (`test --debug`)
-
-A test normally leaves nothing you can reach: it runs, `afterEach` tears
-the context down, and you are left with a screenshot and a stack.
-`ferridriver test --debug` stops it while everything is still live and
-publishes the browser as a session.
-
-```bash
+```bash title="terminal"
 ferridriver test --debug
 ```
 
-```
+```text title="debug-banner"
 ─── starting: tests/login.spec.ts > rejects a stale token ───
   at tests/login.spec.ts:42
 
@@ -227,240 +175,149 @@ ferridriver test --debug
   stopped before page.goto at tests/login.spec.ts:43
 ```
 
-The run stops in front of each API call, before it happens. The context
-holds everything the fixtures set up — the login, the seeded rows, the
-intercepted routes — so the whole scripting surface applies to the exact
-state the test is in:
+Always pass `--context` (as printed in the banner) so your script attaches to the test's live context rather than a blank one:
 
-```bash
-ferridriver run -s tw-… --context context-0 --eval "return await page.locator('#error').count()"
-ferridriver run -s tw-… --context context-0 --code --eval "await page.locator('#retry').click()"
+```bash title="terminal"
+ferridriver run -s tw-... --context context-0 --eval "return await page.locator('#error').count()"
+ferridriver run -s tw-... --context context-0 --code --eval "await page.locator('#retry').click()"
 ```
 
-Pass `--context` to reach the test's own context; without it you land on a
-fresh one and see none of the state.
+Inside a debug session, the `testDebug` global controls stepping (feature-detect it with `typeof testDebug !== "undefined"`):
 
-`testDebug` is the stopped run itself, and exists only in a session that a
-stop published — a script can feature-detect it with `typeof testDebug`:
+| Call | Behavior |
+|------|----------|
+| `await testDebug.info()` | Returns `{ test, location, error, paused, resumed, action }` (`location` is source-mapped to your `.ts` or `.rs` line) |
+| `await testDebug.stepOver()` | Execute the paused API call and stop before the next one |
+| `await testDebug.pauseAt('spec.ts:42')` | Continue until reaching a call at that file suffix and line (omit `:line` to stop on every call in the file) |
+| `await testDebug.resume()` | Let the test run to completion |
+| `await testDebug.paused()` | Return whether the test is currently paused |
 
-| | |
-|---|---|
-| `await testDebug.info()` | `{ test, location, error, paused, resumed, action }` |
-| `await testDebug.stepOver()` | run the call it is stopped at, stop before the next |
-| `await testDebug.pauseAt('spec.ts:42')` | run on until a call written at that line |
-| `await testDebug.resume()` | let the test run to the end |
-| `await testDebug.paused()` | whether it is stopped right now |
+:::tip Jump straight to a failure
+Use `--debug=fail` when you already know which test breaks. Instead of pausing before every call, the runner executes normally and stops between the failing assertion and teardown with `info().error` populated and the page still live.
+:::
 
-`info().action` is the call it is stopped in front of — `{ title, location }`,
-where `location` is the line in your `.ts`, mapped back through the bundle's
-source map. `pauseAt` takes any suffix of a path, so `'login.spec.ts:42'` and
-the absolute path both work; drop the `:line` to stop at every call in a file.
+### Debugging BDD and Rust tests
 
-Stepping is a script call rather than a protocol verb on purpose: anything a
-script can say goes through `run`, and adding `resume` / `step-over` to the
-wire would start rebuilding the verb table this design replaced. A binding costs nothing
-on the wire and composes with everything else a script can already do.
+The same `--debug` and `--debug=fail` flags work across JS/TS tests, BDD scenarios, and Rust `#[ferritest]` suites:
 
-`--debug=fail` stops at the first failure instead, between the body and the
-teardown, with the page still on it and `info().error` carrying the failure.
-That is the one to reach for when you already know which test breaks and want
-to see the wreckage rather than walk up to it.
-
-### The same flag on BDD and Rust tests
-
-```bash
-ferridriver bdd --debug                          # stops inside the step body
-cargo test --test e2e -- --debug --headless      # stops inside the #[ferritest]
+```bash title="terminal"
+ferridriver bdd --debug                         # stops inside the step body
+ferridriver rust-test --debug                   # stops inside #[ferritest] (sets FERRITEST_DEBUG=start)
+ferridriver rust-test --debug=fail              # stops on first failure before teardown
+cargo test --test e2e -- --debug --headless     # also supported directly via cargo test
 ```
 
-A scenario and a `#[ferritest]` are both tests to the runner, so stopping,
-`stepOver`, `pauseAt` and `resume` work the same on all three. Locations
-follow the language you wrote: a BDD stop reports the line in the step's
-`.ts`, a Rust stop reports the line in the `.rs`.
+Rust test debugging works out of the box with the default `ferridriver-test` crate — no extra Cargo feature flag is required. Source locations follow the language you wrote (`.ts` for specs and BDD steps, `.rs` for `#[ferritest]`).
 
-A Rust harness needs the `debug-session` feature, because publishing a
-session pulls in the scripting engine and a harness that never debugs should
-not pay to build it:
+`--debug` forces a single worker and stops after the first failure so terminal output and browser state stay predictable. The test timeout pauses while you are stopped at a breakpoint and resumes between steps, so inspecting a page never causes a spurious timeout.
 
-```toml
-ferridriver-test = { version = "…", features = ["debug-session"] }
-```
+## Secrets redaction
 
-`--debug` forces a single worker and stops the run after one failure: a
-parked worker beside running ones makes the output unreadable and the browser
-contended. The test's own timeout does not run while it is stopped, so you
-can read a page for as long as you like — but it still applies between stops,
-so a test that hangs on its own still fails. Stopping never changes the
-verdict.
+Declare secret values in `ferridriver.toml` so they never appear verbatim in returned values, console logs, page URLs, error messages, or failure code frames:
 
-## Secrets
-
-Declared secrets never reach a caller verbatim. Name them in config — values
-live in a dotenv file or the environment, not in the document:
-
-```toml
+```toml title="ferridriver.toml"
 [secrets]
-file = ".env.secrets"          # NAME=value per line, relative to this config
-env = ["APP_PASSWORD"]         # or read from the environment by name
+file = ".env.secrets"    # NAME=value per line, relative to this config
+env = ["APP_PASSWORD"]   # or read from the environment by name
 ```
 
-Every route out is covered: a returned value, a console line the script wrote,
-a page URL, an error message, and the code frame around a failure all come
-back with the value replaced by `<secret>NAME</secret>`.
+Every matching value is replaced on the host before crossing the wire with `<secret>NAME</secret>`. Emitted `--code` goes a step further and writes environment variable lookups so generated files are safe to commit:
 
-Echoed code goes one better and reads the value from the environment, so the
-generated file is committable:
-
-```bash
+```bash title="terminal"
 ferridriver run -s work --code --eval "await page.locator('#pw').fill(args[0])" -- "$APP_PASSWORD"
 ```
 
-```js
+```ts title="generated-secret.ts"
 await page.locator('#pw').fill(process.env['APP_PASSWORD']);
 ```
 
-`--code rust` renders `std::env::var("APP_PASSWORD")`; Gherkin renders the
-placeholder `<APP_PASSWORD>`.
+`--code rust` emits `std::env::var("APP_PASSWORD")`, and `--code gherkin` emits `<APP_PASSWORD>`. Note that `ferridriver session open` forwards your `--config` and `--no-inherit` flags to the spawned host so config resolution stays consistent.
 
-This is a convenience, not a security boundary: only the values you declare
-are matched, and a value the page reshapes (re-encoded, split, embedded in a
-token) passes through. Redaction happens in the host, before the wire, so a
-client never receives the secret in the first place.
+:::warning Redaction is a convenience, not a security boundary
+Only exact declared values are matched. A secret that a page reshapes (re-encodes, splits, or embeds inside a JWT) passes through untouched. Treat redaction as accidental-leak protection, not isolation against untrusted scripts.
+:::
 
-Note that `ferridriver session open` forwards the `--config` and
-`--no-inherit` you passed it to the host it spawns — otherwise the session
-would run under a different configuration than the command that opened it.
+## Bounded artifacts directory
 
-## Keeping the artifacts directory bounded
+Long-lived sessions can accumulate screenshots, PDFs, and traces. Configure a byte ceiling in `ferridriver.toml`:
 
-A session that stays open for days accumulates screenshots, PDFs and traces
-from runs whose results were read and forgotten. Give the directory a ceiling:
-
-```toml
+```toml title="ferridriver.toml"
 artifactsRoot = ".ferridriver/artifacts"
-artifactsMaxBytes = 536870912          # 512 MiB
+artifactsMaxBytes = 536870912  # 512 MiB
 ```
 
-After each run that writes an artifact, least-recently-modified files are
-deleted until the directory fits again — never the ones that run just wrote,
-so a path you were handed still resolves. Unset means no ceiling.
+After any run that writes an artifact, Ferridriver deletes the least-recently-modified files until usage drops below the ceiling — never deleting files created by the run that just finished. Leave `artifactsMaxBytes` unset for no limit.
 
-## State between runs
+## State, contexts, and extensions
 
-Everything in [State and sessions](/scripting/state-and-sessions) applies:
-`globalThis` is shared working space for the session, `vars` is the durable
-string store that survives a VM reset, and browser handles are re-resolved
-per run so they are never stale.
+- **State between runs:** Everything in [State and Sessions](/scripting/state-and-sessions) applies — `globalThis` persists across runs in the session, `vars` survives VM resets, and browser handles re-resolve per run.
+- **Isolated contexts:** Pass `--context <name>` to give each persona its own cookies, storage, VM, and `vars`:
+  ```bash title="terminal"
+  ferridriver run -s work --context admin --eval "return context.cookies()"
+  ferridriver run -s work --context guest --eval "return context.cookies()"
+  ```
+- **Host-owned extensions:** Load extensions once when opening the session so every subsequent run shares `tools.*`:
+  ```bash title="terminal"
+  ferridriver session open work --extension ./gateway.ts
+  ferridriver run -s work --eval "return await tools.gateway.token()"
+  ```
+  Passing `--extension` to `run --session` is rejected because the client process does not load host extensions.
+- **Binding from a script:** Call `await browser.bind("id")` inside a standalone script to publish a browser you launched directly:
+  ```ts title="bind-session.ts"
+  const browser = await chromium().launch();
+  await browser.bind("scripted");
+  ```
+  Then attach from another terminal with `ferridriver run --session scripted --eval "return await page.snapshotForAI()"`.
 
-```bash
-ferridriver run -s work --eval "globalThis.count = 1; return null"
-ferridriver run -s work --eval "return ++globalThis.count"   # 2
+## Watching, driving, and recording remotely
+
+A web application can place a headless session's browser in front of a remote user — streaming its screen, relaying mouse and keyboard input, and recording user actions as a test. Open three separate connections (one per stream, since each connection answers commands sequentially and streams hold their connection open).
+
+Start the host on TCP:
+
+```bash title="terminal"
+FERRIDRIVER_SESSION_TOKEN="..." ferridriver session open rec https://example.com \
+  --headless --host 0.0.0.0 --port 9300
 ```
 
-## Contexts
+The session protocol uses NUL-delimited JSON frames (`\0`). Clients send `{"id": 1, "verb": "...", "args": {...}}` (with an optional `"context"` field); the server replies with zero or more `{"type": "event", "id": 1, "event": "...", ...}` frames followed by one `{"type": "response", "id": 1, "ok": true, "text": "..."}`.
 
-`--context` selects a browser context inside the session — its own cookies
-and storage, its own VM, its own `vars`.
+### 1. Authenticate
 
-```bash
-ferridriver run -s work --context admin --eval "return context.cookies()"
-ferridriver run -s work --context guest --eval "return context.cookies()"
+When the endpoint requires a token, send `session.auth` as the very first command on every connection (`SessionClient::connect` does this automatically):
+
+```json title="auth.json"
+{"id": 0, "verb": "session.auth", "args": {"token": "..."}}
 ```
 
-## Extensions belong to the host
+Any other first command is rejected and closes the connection.
 
-Extensions are loaded once, by the session host, so every run sees the same
-`tools.*`:
+### 2. Watch (`screencast` & `page.select`)
 
-```bash
-ferridriver session open work --extension ./gateway.ts
-ferridriver run -s work --eval "return await tools.gateway.token()"
-```
+Start a screencast stream to receive `pages` tab-list events and base64 JPEG `frame` events for the selected page:
 
-Passing `--extension` to `run --session` is rejected — it would silently do
-nothing, since this process never loads them.
-
-## Binding from inside a script
-
-`browser.bind(id)` publishes a browser a script already launched, with the
-same sandbox roots, caps and extensions that script has. Another terminal
-can then run against it immediately:
-
-```ts
-const browser = await chromium.launch();
-await browser.bind("scripted");
-```
-
-```bash
-ferridriver run --session scripted --eval "return await page.snapshotForAI()"
-```
-
-## Watching, driving and recording remotely
-
-A web app can put a session's headless browser in front of a user on
-another machine: show its screen, pass their mouse and keyboard through,
-and record what they do as a test. Three streams make that up, each on a
-connection of its own, since a connection answers its commands in order and
-a stream holds its connection until it ends.
-
-Listen on TCP so the relay can reach the host:
-
-```bash
-FERRIDRIVER_SESSION_TOKEN=… ferridriver session open rec https://example.com --headless --host 0.0.0.0 --port 9300
-```
-
-The wire is the one every session speaks: JSON frames, each ended by a NUL
-byte. A client sends `{"id": 1, "verb": "...", "args": {...}}`; the server
-answers with any number of `{"type": "event", "id": 1, "event": "...", ...}`
-frames and then one `{"type": "response", "id": 1, "ok": true, "text": "..."}`.
-An optional `"context"` field picks a browser context.
-
-**Authenticating.** When the endpoint carries a token
-(`ws://host:9300/?token=…`), the first command on every connection must be
-
-```json
-{"id": 0, "verb": "session.auth", "args": {"token": "…"}}
-```
-
-and any other first command is refused and the connection closed.
-`SessionClient::connect` does this itself from the endpoint string.
-
-**Watching.** `screencast` streams the selected page's frames, and the
-context's pages, until the client hangs up or no page is left:
-
-```json
+```json title="screencast-request.json"
 {"id": 1, "verb": "screencast", "args": {"quality": 80, "max_width": 1280, "max_height": 720}}
 ```
 
-```json
-{"type": "event", "id": 1, "event": "pages", "pages": [{"page": "8E1A...", "url": "https://example.com/", "title": "Shop", "selected": true}, {"page": "9F2B...", "url": "https://example.com/help", "title": "Help", "selected": false}]}
+```json title="screencast-events.json"
+{"type": "event", "id": 1, "event": "pages", "pages": [{"page": "8E1A...", "url": "https://example.com/", "title": "Shop", "selected": true}]}
 {"type": "event", "id": 1, "event": "frame", "data": "<base64 JPEG>", "timestamp_ms": 1730000000500, "viewport_width": 1280, "viewport_height": 720}
 ```
 
-The image may be scaled down; `viewport_width` x `viewport_height` is the
-CSS-pixel viewport it depicts, the space input coordinates are in.
+Images may be scaled down; `viewport_width` x `viewport_height` reports the CSS-pixel coordinate space for input events. Switch the selected tab with `page.select`:
 
-A `pages` event comes first and again whenever a page opens, loads,
-navigates or closes, or the selection moves, as Playwright's dashboard
-pushes its tab list. `page` is the target id `input` and `page.select`
-take. The frames follow the selected page.
-
-**Selecting a page.** Each context has one selected page: the one a `run`,
-`input` without a `page`, and the screencast act on. A page the page opens
-(a popup, a `target=_blank` link) is listed and leaves the selection where
-it was; it is selected by opening only when the context has no other page.
-`page.select` moves it, answering with the pages:
-
-```json
+```json title="page-select.json"
 {"id": 9, "verb": "page.select", "args": {"page": "9F2B..."}}
 ```
 
-When the selected page closes, the first page left is selected.
+Popups and `target="_blank"` tabs appear in `pages` without stealing selection; when the selected page closes, the first remaining page becomes selected.
 
-**Driving.** `input` dispatches one event through the browser's own input
-protocol (CDP `Input.*` on Chromium), with no script compiled per event:
+### 3. Drive (`input`)
 
-```json
+Dispatch low-latency mouse and keyboard events directly through the browser's input protocol (CDP `Input.*` on Chromium) with no script compilation per event:
+
+```json title="input-events.json"
 {"id": 2, "verb": "input", "args": {"type": "mouse_move", "x": 120, "y": 35}}
 {"id": 3, "verb": "input", "args": {"type": "mouse_down", "x": 120, "y": 35, "button": "left", "click_count": 1}}
 {"id": 4, "verb": "input", "args": {"type": "mouse_up", "x": 120, "y": 35, "button": "left", "click_count": 1}}
@@ -470,54 +327,34 @@ protocol (CDP `Input.*` on Chromium), with no script compiled per event:
 {"id": 8, "verb": "input", "args": {"type": "insert_text", "text": "hello"}}
 ```
 
-`click_count` is the press's place in a run of clicks, so a double click is
-two presses with 1 and then 2. A wheel scrolls whatever is under `(x, y)`.
-An event goes to the selected page, or to the page its `"page"` field
-names by target id.
+Use `click_count: 1` then `2` for double-clicks, and optionally pass `"page": "<target-id>"` to target a non-selected page.
 
-**Recording.** `recorder.start` records whatever reaches the page, a
-person at a headed window or relayed input alike, and streams each action
-with the statement that reproduces it, until `recorder.stop` or a hang-up:
+### 4. Record (`recorder.*`)
 
-```json
+`recorder.start` captures actions reaching the page (whether from a headed window or relayed `input`) and streams each recorded action with its generated statement until `recorder.stop`:
+
+```json title="recorder-start.json"
 {"id": 1, "verb": "recorder.start", "args": {"language": "ts", "target": "test", "title": "signs in", "url": "https://example.com/login"}}
 ```
 
-```json
+```json title="recorder-events.json"
 {"type": "event", "id": 1, "event": "recorded", "action": {"type": "click", "selector": "internal:role=button[name=\"Sign in\"i]", "locator": "getByRole('button', { name: 'Sign in' })"}, "code": "await page.getByRole('button', { name: 'Sign in' }).click();"}
 {"type": "event", "id": 1, "event": "recorder_mode", "mode": "recording"}
 ```
 
-Actions are `navigate`, `click`, `dblclick`, `fill`, `press`, `select`,
-`check`, `uncheck`, `upload`, and the assertions `assertVisible`,
-`assertText`, `assertValue`, `assertChecked`, `assertUrl` and `assertTitle`.
-A `recorded` event with `"replaces_previous": true` supersedes the action
-before it (a click that turned into a double click). Locators come from the
-same generator as `page.pickLocator()`, so they prefer role, label and test
-id over CSS.
+Recorded actions cover `navigate`, `click`, `dblclick`, `fill`, `press`, `select`, `check`, `uncheck`, `upload`, and assertions (`assertVisible`, `assertText`, `assertValue`, `assertChecked`, `assertUrl`, `assertTitle`). Events with `"replaces_previous": true` supersede the preceding action (for example, a click promoted to a double-click). Locators prefer role, label, and test ID over CSS.
 
-To record an assertion the way Playwright's toolbar does, switch mode and
-let the user click the element; the click is not passed to the page, and
-the recorder returns to `recording` on its own:
+Switch into assertion-picking mode (`recording`, `none`, `assertingVisibility`, `assertingText`, `assertingValue`) or assert page properties directly:
 
-```json
+```json title="recorder-assertions.json"
 {"id": 9, "verb": "recorder.mode", "args": {"mode": "assertingText"}}
-```
-
-Modes are `recording`, `none` (paused), `assertingVisibility`,
-`assertingText` and `assertingValue`. The page itself is asserted directly:
-
-```json
 {"id": 10, "verb": "recorder.assert", "args": {"kind": "url"}}
 {"id": 11, "verb": "recorder.assert", "args": {"kind": "title"}}
 ```
 
-`recorder.stop` (and the `recorder.start` command it ends) answers with the
-whole recording, `text` holding `{"source": "<the spec>", "actions": [...]}`.
-With `"target": "test"`, the default for TypeScript, `source` is a spec
-`ferridriver test` runs:
+`recorder.stop` resolves with `{"source": "<generated spec>", "actions": [...]}`. With `"target": "test"` (the TypeScript default), `source` is a complete `@ferridriver/test` file:
 
-```ts
+```ts title="login.spec.ts"
 import { test, expect } from '@ferridriver/test';
 
 test('signs in', async ({ page }) => {
@@ -528,34 +365,17 @@ test('signs in', async ({ page }) => {
 });
 ```
 
-From a terminal the same recorder is `ferridriver codegen --attach rec
---target test -o login.spec.ts`; type `visible`, `text` or `value` and
-Enter, then click an element, to record an assertion about it, and `stop`
-or Ctrl+C to finish.
+From the terminal, drive the same recorder with `ferridriver codegen --attach rec --target test -o login.spec.ts` (type `visible`, `text`, or `value` + Enter, click an element to record an assertion, and type `stop` or press Ctrl+C when finished).
 
-In Rust, `ferridriver::codegen::recorder::Recorder::attach(&page, sink)`
-is the recorder itself, on any page, and `Page::screencast_frames` the frame
-stream; the session verbs are those two plus the page's own mouse and
-keyboard.
+In Rust, embed the same primitives directly with `ferridriver_codegen::recorder::Recorder::attach(&page, sink)` and `Page::screencast_frames`.
 
-## The trust boundary
+## Trust boundary
 
-A client that reaches a session's socket runs code in the host process.
-The registry directory (`<cache>/ferridriver/sessions`, or
-`FERRIDRIVER_SESSION_DIR`) and the socket inside it are owner-only, and
-that is the whole access boundary for a Unix socket.
+:::warning Socket and TCP access boundaries
+Any client that reaches a session's socket executes code inside the host process:
 
-A TCP endpoint (`session open --host/--port`, or `browser.bind(id, { host,
-port })`) has no filesystem to lean on, so it takes a token. Beyond
-loopback one is always required: `FERRIDRIVER_SESSION_TOKEN` (or
-`browser.bind`'s `token` option) when given, otherwise a generated one. The
-endpoint string carries it as `?token=`, so whoever is handed the endpoint
-can connect and nobody else can; `session list` shows it only with
-`--format json`. A loopback endpoint stays open to local processes unless
-you pass a token. Treat a TCP bind as an explicit decision to widen the
-boundary, not a default.
+- **Unix sockets** live inside an owner-only registry directory (`<cache>/ferridriver/sessions`, or `FERRIDRIVER_SESSION_DIR`) — filesystem permissions form the entire boundary.
+- **TCP endpoints** (`session open --host/--port` or `browser.bind(id, { host, port })`) have no filesystem ACL. Binding beyond loopback always requires a token (`FERRIDRIVER_SESSION_TOKEN`, `browser.bind`'s `token` option, or an auto-generated token). The endpoint URL carries `?token=...`, and `session list` reveals it only with `--format json`. Loopback TCP endpoints stay open to local processes unless you pass a token. Treat any TCP bind as an explicit decision to widen the trust boundary.
+:::
 
-Sessions are keyed to the build that opened them: attaching with a
-different ferridriver version reports a version mismatch rather than
-decoding a wire it does not speak. Close and reopen the session after an
-upgrade.
+Sessions are keyed to the Ferridriver build that opened them; attaching with a different version reports a version mismatch rather than misinterpreting wire frames. Close and reopen sessions after upgrading.

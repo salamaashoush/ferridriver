@@ -1,0 +1,198 @@
+---
+title: Multiple tabs and windows
+description: Open additional tabs in a shared BrowserContext, capture popups with expect_popup and waitForEvent('popup'), automate OAuth popups, and switch tabs in MCP sessions.
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# Multiple tabs and windows
+
+Ferridriver models every tab and popup window as a `Page` owned by the same `BrowserContext`. Tabs in a context share cookies, `localStorage`, and network routes.
+
+## Open a new tab
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/tabs.rs"
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn checkout_in_new_tab(context: &BrowserContext) -> ferridriver_test::Result<()> {
+    let second = context.new_page().await?;
+    second.goto("https://app.example.com/cart").await?;
+    expect(second.locator(".cart-total"))
+        .timeout(2_000)
+        .to_have_text("$42.00")
+        .await?;
+
+    second.close().await?;
+    Ok(())
+}
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/tabs.spec.ts"
+import { test, expect } from '@ferridriver/test';
+
+test('checks out in a second tab', async ({ context }) => {
+  const second = await context.newPage();
+  await second.goto('https://app.example.com/cart');
+  await expect(second.locator('.cart-total')).toHaveText('$42.00');
+
+  await second.close();
+});
+```
+
+</Tab>
+</Tabs>
+
+## Capture a popup opened by the page
+
+When clicking a `target="_blank"` link or a `window.open(...)` button opens a new tab or popup, subscribe to the `popup` event before triggering the click.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/tabs.rs"
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn captures_blank_target_popup(page: &Page) -> ferridriver_test::Result<()> {
+    page.goto("https://app.example.com/reports").await?;
+
+    let (popup, ()) = page
+        .expect_popup(|| page.locator("a[target=_blank]").click())
+        .await?;
+
+    popup.wait_for_load_state(Some("load")).await?;
+    expect(&popup).to_have_url("https://reports.example.com/").await?;
+    Ok(())
+}
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/tabs.spec.ts"
+import { test, expect } from '@ferridriver/test';
+
+test('captures a target=_blank popup', async ({ page }) => {
+  await page.goto('https://app.example.com/reports');
+
+  const [popup] = await Promise.all([
+    page.waitForEvent('popup'),
+    page.locator('a[target=_blank]').click(),
+  ]);
+
+  await popup.waitForLoadState('load');
+  await expect(popup).toHaveURL('https://reports.example.com/');
+});
+```
+
+</Tab>
+</Tabs>
+
+## OAuth popup flow
+
+Combine `expect_popup` / `waitForEvent('popup')` with assertions on the opener page after the provider redirects and closes the popup.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/oauth.rs"
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn oauth_login(page: &Page) -> ferridriver_test::Result<()> {
+    page.goto("https://app.example.com/login").await?;
+
+    let (popup, ()) = page
+        .expect_popup(|| page.locator("button.sign-in-with-github").click())
+        .await?;
+
+    popup.locator("#login_field").fill("ada").await?;
+    popup.locator("#password").fill("secret").await?;
+    popup.locator("input[type=submit]").click().await?;
+    popup.locator("button[name=authorize]").click().await?;
+
+    expect(page).timeout(5_000).to_have_url("/dashboard").await?;
+    Ok(())
+}
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/oauth.spec.ts"
+import { test, expect } from '@ferridriver/test';
+
+test('signs in through an OAuth popup', async ({ page }) => {
+  await page.goto('https://app.example.com/login');
+
+  const [popup] = await Promise.all([
+    page.waitForEvent('popup'),
+    page.locator('button.sign-in-with-github').click(),
+  ]);
+
+  await popup.locator('#login_field').fill('ada');
+  await popup.locator('#password').fill('secret');
+  await popup.locator('input[type=submit]').click();
+  await popup.locator('button[name=authorize]').click();
+
+  await expect(page).toHaveURL('/dashboard');
+});
+```
+
+</Tab>
+</Tabs>
+
+## List and close open tabs
+
+`context.pages()` returns all open pages in the context synchronously.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/tabs.rs"
+for tab in context.pages() {
+    println!("{} — {}", tab.url(), tab.title().await?);
+    if tab.url().contains("/old-flow") {
+        tab.close().await?;
+    }
+}
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/tabs.spec.ts"
+for (const tab of context.pages()) {
+  console.log(`${tab.url()} — ${await tab.title()}`);
+  if (tab.url().includes('/old-flow')) {
+    await tab.close();
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+## MCP server: switching tabs
+
+In an MCP session, the `page` tool manages open tabs:
+
+```jsonc
+{ "tool": "page", "arguments": { "action": "list" } }
+{ "tool": "page", "arguments": { "action": "select", "page_index": 1 } }
+{ "tool": "page", "arguments": { "action": "new", "url": "https://example.com" } }
+{ "tool": "page", "arguments": { "action": "close", "page_index": 0 } }
+```
+
+A popup or `target="_blank"` tab does not automatically steal focus — the response lists it under `### Open tabs` (and under `tabs` in `run_script` JSON) while the session stays on the opener until you call `page(select)`. A newly opened tab only becomes active automatically when no other tab is open.
+
+:::warning Re-snapshot after switching tabs
+Element refs (`[ref=eN]`) from a previous `snapshot` become invalid after `page(select)` or `page(new)`. Take a fresh snapshot before clicking by ref.
+:::

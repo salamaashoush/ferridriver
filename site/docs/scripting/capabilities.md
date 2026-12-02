@@ -1,10 +1,13 @@
+---
+title: Capabilities
+description: Declarative default-deny allow.commands and allow.net capability manifests enforced in Rust for Ferridriver extensions and scripts.
+---
+
 # Capabilities
 
-`allow` is a declarative, **default-deny** capability manifest enforced
-in Rust at the binding boundary. The handler source cannot grant itself
-authority it did not declare.
+`allow` is a declarative, **default-deny** capability manifest enforced in Rust at the binding boundary. An extension handler cannot escalate beyond the authority declared in its manifest.
 
-```ts
+```ts title="extensions/git-sha.ts"
 import { tool } from "ferridriver";
 
 tool({
@@ -22,145 +25,111 @@ tool({
     },
     net: ["api.github.com", "*.github.io"],
   },
-  handler: async ({ commands, request }) => {
+  handler: async ({ commands }) => {
     const sha = await commands.run("headSha", { repo: "/srv/app" });
     return { sha: sha.trim() };
   },
 });
 ```
 
-| Field      | Default | Meaning |
-|------------|---------|---------|
-| `commands` | `{}`    | Name → command (shell string or spec object; `persistent` opt-in). Alias `exec`. |
-| `net`      | `[]`    | Host allow-list for `request` + `fetch`; empty = unrestricted (back-compat). |
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `commands` | `{}` | Map of command name -> shell string or spec object (`persistent` opt-in). Alias: `exec`. |
+| `net` | `[]` | Host allow-list for `request` and `fetch`. Empty = unrestricted (backwards-compatible default). |
 
 ## `allow.commands` (alias `allow.exec`)
 
-A name → command map. The handler may only run commands it declared
-(default-deny). Each value is a **shorthand string** (a `sh -c` line)
-or a **spec object**.
+Handlers may execute only the named commands declared in their own `allow.commands` map. Each entry is either a shorthand shell string (`sh -c <string>`) or a spec object.
 
-The same command schema is available to first-party scripts and BDD
-step files through config:
+First-party scripts and BDD steps can declare commands using the same schema in `ferridriver.toml`:
 
-```toml
+```toml title="ferridriver.toml"
 [scripting.allow.commands]
 headSha = { run = ["git", "rev-parse", "HEAD"], output = "text" }
 ```
 
-Then:
-
-```ts
+```ts title="scripts/check-sha.ts"
 import { commands } from "ferridriver";
 
 const sha = await commands.run("headSha");
 ```
 
-Plugin/tool handlers do **not** inherit these configured commands
-automatically; a tool still needs its own `allow.commands` declaration.
+Extension tool handlers never inherit `[scripting.allow.commands]` automatically — every tool must declare its own `allow.commands`.
 
 ### Spec object fields
 
-| Field        | Default | Meaning |
-|--------------|---------|---------|
-| `run`        | required | String ⇒ `sh -c <string>`. Array ⇒ direct exec, no shell. |
-| `timeoutMs`  | none    | Per-call timeout. Process group killed on expiry. |
-| `env`        | `[]`    | Server env names to pass through. Otherwise only `PATH` is kept. |
-| `cwd`        | none    | Working directory. |
-| `output`     | `"text"`| Stdout shape: `text` (trimmed string) / `json` (parsed; invalid throws) / `lines` (array of non-empty trimmed lines). |
-| `persistent` | `false` | Run as a long-running process. See below. |
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `run` | required | String (`sh -c <string>`) or string array (direct exec without a shell). |
+| `timeoutMs` | — | Per-call timeout in milliseconds. Kills the entire process group on expiry. |
+| `env` | `[]` | Host environment variable names to forward (otherwise only `PATH` is inherited). |
+| `cwd` | — | Working directory for the command. |
+| `output` | `"text"` | Stdout parser: `"text"` (trimmed string), `"json"` (parsed JSON; invalid throws), or `"lines"` (array of non-empty trimmed lines). |
+| `persistent` | `false` | Run as a long-lived session process (see below). |
 
-### Invocation
+### Invocation rules
 
-```ts
+```ts title="scripts/run-command.ts"
 const out = await commands.run("name", { var1: "value1", var2: 42 });
 ```
 
-Semantics:
+- Calling an undeclared command name throws.
+- Output exceeding 8 MiB, a non-zero exit status, or a timeout throws (and kills the whole process group on timeout).
+- `${name}` placeholders are substituted strictly: every placeholder must be supplied, and every value must be a string, number, or boolean. Missing keys or object/array values throw.
+- **Argv form** (`run: [...]`) passes each value directly as a literal OS argument — shell metacharacters are completely inert. **Shell form** (`run: "..."`) single-quote-escapes each interpolated value. Prefer argv form unless you genuinely need shell pipelines.
 
-- An **undeclared** `name` throws.
-- Output past 8 MiB, non-zero exit, or timeout throws (the whole
-  process group is killed on timeout).
-- `${name}` is **strictly** substituted: every placeholder must be a
-  supplied value and every value must be a string / number / boolean.
-  A missing placeholder or an object / array value throws — no silent
-  empty.
-- **Shell form** single-quote-escapes each value; **argv form does not
-  need to** — values are passed as literal arguments, so shell
-  metacharacters in them are inert. Prefer argv unless you actually
-  need a pipeline.
+:::warning Shell-form trust boundary
+A shell-form `run` string is author-supplied code executing with the server process's authority — `$(...)`, `&&`, `|`, and redirections are active, and only `${values}` are escaped.
 
-### Trust boundary
+- **Template** = trusted code you commit; **values** = untrusted data.
+- Never write a shell template that re-evaluates an interpolated value (such as `sh -c "${x}"` or `eval ${x}`), as that defeats escaping.
+- Prefer argv arrays whenever possible to eliminate the shell entirely.
+:::
 
-A shell-form `run` line is **author-supplied code with the server
-process's authority** — `$(…)`, `&&`, `|`, redirection are live; only
-the `${values}` are escaped. Argv form removes the shell entirely.
+### Persistent commands (servers & watchers)
 
-**Never** write a shell line that re-evaluates a value
-(`sh -c "${x}"`, `eval ${x}`) — that defeats the escaping.
+Set `persistent: true` for long-running processes such as dev servers or watchers. Their lifetime is tied to the **session**, not a single call:
 
-> Template = trusted code you commit; values = untrusted data.
-
-### Persistent commands (servers, watchers)
-
-Declare `persistent: true` for a long-running process. It is managed
-with a different verb set; its lifetime is the **session's**, not the
-call's:
-
-```ts
-allow: {
-  commands: {
-    dev: { run: "npm run dev", persistent: true },
+```ts title="extensions/dev-server.ts"
+tool({
+  name: "app.dev",
+  allow: {
+    commands: {
+      dev: { run: "npm run dev", persistent: true },
+    },
   },
-},
-handler: async ({ commands }) => {
-  await commands.start("dev");          // { name, pid }; idempotent if up
-  const s = await commands.status("dev"); // { running, pid, exitCode, uptimeMs, stdout, stderr }
-  await commands.stop("dev");           // SIGKILLs the process group
-},
+  handler: async ({ commands }) => {
+    await commands.start("dev");            // { name, pid }; idempotent if running
+    const s = await commands.status("dev"); // { running, pid, exitCode, uptimeMs, stdout, stderr }
+    await commands.stop("dev");             // SIGKILLs the process group
+    return s;
+  },
+});
 ```
 
-- `run` on a `persistent` spec (or `start` / `status` / `stop` on a
-  one-shot spec) throws — the kinds don't mix.
-- The process **survives a script-VM rebuild** (timeout, OOM, browser
-  relaunch) so a dev server keeps running across calls. It is killed
-  when the session ends (idle-TTL reap, explicit close, server
-  shutdown), on `stop`, or if it exits on its own.
-- `status` returns the last ~64 KiB of stdout / stderr as a ring buffer
-  — a chatty server won't grow memory unbounded. Max 16 persistent
-  processes per session.
+- Mixing one-shot `run` with `persistent: true` (or `start` / `status` / `stop` with one-shot specs) throws.
+- Persistent processes survive script-VM rebuilds (timeouts, OOMs, browser relaunches) and stop automatically when the session closes, idles out, or the server exits.
+- `status` returns the trailing ~64 KiB of stdout and stderr from a bounded ring buffer. Each session supports up to 16 concurrent persistent processes.
 
 ## `allow.net`
 
-A host allow-list scoping the handler's HTTP — both the `request`
-client and the global `fetch` (they share one core, so the list binds
-both).
+`allow.net` restricts outbound HTTP made through both `request` and WHATWG `fetch` (they share one Rust HTTP core, so neither can bypass the other).
 
-| State        | Behavior |
-|--------------|----------|
-| Empty / absent | HTTP is unrestricted (back-compat default). |
-| Non-empty    | `request` and `fetch` flip to **default-deny**. |
+| Configuration | Behavior |
+|---------------|----------|
+| Empty or omitted | Outbound HTTP is unrestricted (default for backwards compatibility). |
+| Non-empty list | `request` and `fetch` flip to **default-deny**, allowing only matching hosts. |
 
-Each entry is an **exact host** (`api.acme.com`) or a **leading-wildcard
-suffix** (`*.acme.com`, which also matches the bare apex `acme.com`). Any
-other host throws before the request is made.
+Entries match either an **exact host** (`api.acme.com`) or a **leading-wildcard suffix** (`*.acme.com`, which also matches the apex `acme.com`). Any non-matching host throws before any network I/O occurs.
 
-The policy follows the **running handler**: a tool calling another tool,
-or two tools running concurrently, each see only their own declared
-list.
+The active policy follows the running handler: nested tool calls and concurrent handlers each see only their own declared `allow.net` list.
 
-### What `allow.net` does NOT cover
+### What `allow.net` does not cover
 
-`allow.net` scopes HTTP (`request` + `fetch`) **only**. `page` /
-`context` browser navigation is a separate, deliberately ungated
-authority — an automation tool must be able to navigate.
+:::warning Scope of `allow.net`
+`allow.net` governs runner-side HTTP (`request` and `fetch`) only. Browser navigation via `page` and `context` is deliberately ungated so automation tools can navigate freely. Because extension handler contexts do not expose a separate filesystem handle, there is no `allow.fs` capability; use `[scripting.permissions]` in `ferridriver.toml` to restrict script filesystem access.
+:::
 
-There is no `fs` capability: the handler context exposes no filesystem
-handle, so an `fs` scope would gate nothing.
+## Auditing loaded capabilities
 
-## Auditing what loaded
-
-Call the built-in `ferridriver_extensions` MCP tool with
-`include_schema: true` to see every loaded extension, its tools, their
-`exposeAsMcpTool` status, their `timeoutMs`, and their declared
-capabilities — useful for security review before deploying a server.
+Call the built-in `ferridriver_extensions` MCP tool with `{ "include_schema": true }` to inspect every loaded extension, its tools, `exposeAsMcpTool` flags, timeouts, declared `allow.commands` / `allow.net` manifests, load errors, and operator policy warnings before deploying a server.

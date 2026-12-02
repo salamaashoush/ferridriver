@@ -1,145 +1,84 @@
-# Sandbox
+---
+title: Sandbox & Runtime APIs
+description: Curated web standards, Node builtins, filesystem behavior, child_process permissions, and intentionally absent APIs in Ferridriver's QuickJS runtime.
+---
 
-QuickJS by itself has no Node builtins. ferridriver adds a curated,
-sandbox-safe subset so real npm packages and modern web code work. This
-page lists what is present, what is not, and what is gated.
+# Sandbox & Runtime APIs
+
+QuickJS has no Node builtins on its own. Ferridriver adds a curated, sandbox-aware set of web standards and Node modules so modern TypeScript, npm helpers, and test suites work smoothly without requiring Node or Bun at runtime.
 
 ## `process`
 
-Always available (no authority, real values):
+Always available with real host metadata and a closed-by-default environment:
 
-| Member                       | Notes |
-|------------------------------|-------|
-| `platform`, `arch`, `version`, `versions`, `release` | Real host values. `process.versions.node` is **never present** — `versions` is `{ ferridriver, quickjs }` only. |
-| `argv`                       | `["ferridriver", "script"]` |
-| `pid`                        | Real PID |
-| `nextTick(cb)`               | FIFO microtask (via `queueMicrotask`) — not Node's separate higher-priority queue |
-| `hrtime()` / `hrtime.bigint()` | Returns `[seconds, nanos]` / `bigint` ns |
-| `stdout` / `stderr`          | `.write(chunk)` routes into the captured console (`stdout`→`log`, `stderr`→`error`). One trailing newline trimmed. Returns `true`. `isTTY` is `false`. |
-| `cwd()`                      | Returns the sandbox root, never the real cwd |
-| `env`                        | **Defaults to `{}`.** Names listed in `[scripting] allowEnv` and present in the server's environment appear, frozen. A name you didn't list is simply absent — there is no way to read an unlisted variable. `allowEnv = ["*"]` lists every variable, as Node exposes them, for a trusted suite whose specs or child processes read the launcher's environment. |
+| Member | Behavior |
+|--------|----------|
+| `platform`, `arch`, `version`, `versions`, `release` | Real host values. `process.versions` contains `{ ferridriver, quickjs }` only (`process.versions.node` is never present). |
+| `argv` | `["ferridriver", "script"]` |
+| `pid` | Real process ID |
+| `nextTick(cb)` | FIFO microtask via `queueMicrotask` |
+| `hrtime()` / `hrtime.bigint()` | Returns `[seconds, nanos]` / `bigint` nanoseconds |
+| `stdout` / `stderr` | `.write(chunk)` routes to the captured console (`stdout` -> `log`, `stderr` -> `error`), trims one trailing newline, returns `true`; `isTTY` is `false` |
+| `cwd()` | Returns the configured `script_root`, never the host's ambient cwd |
+| `env` | **Defaults to `{}`.** Only names listed in `[scripting] allowEnv` that exist in the host environment appear (frozen). Setting `allowEnv = ["*"]` exposes the full launcher environment for trusted suites. |
 
 ### Absent on purpose
 
-- `process.exit` — throws (a script must never kill the server)
-- `process.binding`, `process.dlopen`, `process.kill`, `process.chdir`, `process.setuid`, …
-- Anything that would grant ambient authority not declared in the
-  capability manifest.
+- `process.exit` — throws so a script can never terminate the MCP server or runner.
+- `process.binding`, `process.dlopen`, `process.kill`, `process.chdir`, `process.setuid`, and similar ambient-authority hooks.
 
-## `fetch`
+:::warning Keep `allowEnv` minimal for untrusted inputs
+Only set `allowEnv = ["*"]` for trusted local test suites whose specs or child processes expect the full host environment. For MCP servers or shared runners, list only the exact variable names your scripts need.
+:::
 
-Web-standard `fetch(input, init?)` with the WHATWG globals `Headers`,
-`Request`, `Response`, `AbortController`, `AbortSignal`, `Blob`,
-`FormData`, `ReadableStream` — constructible; `instanceof` works.
+## `fetch` and WHATWG web APIs
 
-```ts
+Standard `fetch(input, init?)` is built in alongside constructible `Headers`, `Request`, `Response`, `AbortController`, `AbortSignal`, `Blob`, `FormData`, and `ReadableStream` (`instanceof` works across all of them).
+
+```ts title="fetch-example.ts"
 const r = await fetch("https://api.example.com/x", {
-  method:  "POST",
+  method: "POST",
   headers: { "content-type": "application/json" },
-  body:    { hello: "world" },   // object ⇒ JSON; string ⇒ sent as-is
-  signal:  AbortSignal.timeout(5000),
+  body: { hello: "world" }, // plain object -> JSON; string -> sent as-is
+  signal: AbortSignal.timeout(5000),
 });
 if (!r.ok) throw new Error(`HTTP ${r.status}`);
 const data = await r.json();
 ```
 
-### `Headers`
+### Supported web primitives
 
-Spec-compliant: case-insensitive, `, `-combined, `set-cookie` separate
-+ `getSetCookie()`, real iterators, `forEach`.
+- **`Headers`:** case-insensitive, comma-combined, separate `set-cookie` handling with `getSetCookie()`, iterators, and `forEach`.
+- **`Request`:** `url`, `method`, `headers`, `redirect`, `credentials`, and `bodyUsed`. Pass abort signals via `fetch(req, { signal })` (signals attached directly to a `Request` instance are not forwarded yet).
+- **`Response`:** `status`, `ok`, `statusText`, `url`, `redirected`, `type`, `bodyUsed`, `headers`, `text()`, `json()`, `arrayBuffer()`, `clone()`, and static `Response.json()` / `error()` / `redirect()`. Calling `clone()` on an unread streamed response throws (no stream tee yet).
+- **`Response.body` (`ReadableStream`):** pulls `Uint8Array` chunks live off the socket without buffering large payloads:
+  ```ts title="stream-response.ts"
+  for await (const chunk of res.body) {
+    // chunk is a Uint8Array
+  }
+  ```
+  Custom `new ReadableStream({ start(c) { c.enqueue(x); c.close(); } })` is supported; `pull`, `tee`, and BYOB readers are not implemented yet.
+- **`AbortController` / `AbortSignal`:** `controller.abort(reason?)`, `signal.aborted`, `signal.reason`, `signal.throwIfAborted()`, `onabort`, `addEventListener("abort", ...)`, `AbortSignal.abort()`, `AbortSignal.timeout(ms)`, and `AbortSignal.any([...])`. Cancels in-flight `fetch` calls immediately.
+- **`Blob` & `FormData`:**
+  ```ts title="multipart-upload.ts"
+  const fd = new FormData();
+  fd.append("file", new Blob([bytes], { type: "image/png" }), "logo.png");
+  fd.set("name", "ada");
+  await fetch(url, { method: "POST", body: fd });
+  ```
+  `FormData` sends `multipart/form-data`. Its `entries()` / `forEach` helpers return arrays rather than native iterators.
 
-### `Request`
+### Shared HTTP core
 
-`new Request(url|Request, init?)` carries `url` / `method` / `headers` /
-`redirect` / `credentials` / `bodyUsed`. Accepted by `fetch`.
+`fetch` runs on the same Rust HTTP core as the Playwright-style `request` global. Cookies, sessions, and any [`allow.net`](/scripting/capabilities#allow-net) host allow-list bind both equally with no bypass path.
 
-Known subset: a `signal` set on a `Request` instance is not yet
-forwarded — pass it via `init.signal` instead.
-
-### `Response`
-
-`status` / `ok` / `statusText` / `url` / `redirected` / `type` /
-`bodyUsed` / `headers`. Single-use `text()` / `json()` /
-`arrayBuffer()`. `clone()`. Static `Response.json()` / `error()` /
-`redirect()`.
-
-Known subset: `clone()` of a not-yet-read **streamed** `Response`
-throws (no stream tee yet).
-
-### `Response.body` — streaming
-
-`Response.body` is a `ReadableStream` that pulls chunks **live off the
-socket**. A large or streamed body is not fully buffered.
-
-```ts
-const reader = res.body.getReader();
-while (true) {
-  const { value, done } = await reader.read();
-  if (done) break;
-  // value: Uint8Array
-}
-
-// Or async-iterate
-for await (const chunk of res.body) {
-  // chunk: Uint8Array
-}
-```
-
-`text()` / `json()` / `arrayBuffer()` drain it on demand.
-
-`new ReadableStream({ start(c) { c.enqueue(x); c.close(); } })` works.
-
-Known subset: no `pull`, no `tee`, no BYOB readers.
-
-### `AbortController` / `AbortSignal`
-
-Standard. `controller.abort(reason?)`, `signal.aborted`,
-`signal.reason`, `signal.throwIfAborted()`, `signal.onabort`,
-`signal.addEventListener("abort", ...)`, `AbortSignal.abort()` /
-`AbortSignal.timeout(ms)` / `AbortSignal.any([...])`.
-
-`fetch(url, { signal })` rejects an already-aborted call before any I/O
-and cancels an in-flight request.
-
-### `Blob`, `FormData`
-
-```ts
-new Blob([uint8, string], { type: "application/octet-stream" });
-// .size / .type / .text() / .arrayBuffer() / .bytes() / .slice() / .stream()
-
-const fd = new FormData();
-fd.append("file", new Blob([bytes], { type: "image/png" }), "logo.png");
-fd.set("name", "ada");
-await fetch(url, { method: "POST", body: fd });
-// Sent as multipart/form-data
-```
-
-Both accepted as `fetch` bodies. `Blob` sends its bytes + type;
-`FormData` is sent as `multipart/form-data`.
-
-Known subset: `FormData` iteration is via `entries()` / `forEach`
-returning arrays (not native iterators).
-
-### One HTTP core
-
-`fetch` runs on the **same HTTP core as the `request` global** — so
-cookies / sessions are shared and any
-[`allow.net`](/scripting/capabilities#allow-net) restriction on a
-tool's `request` binds `fetch` the same way (no second stack, no
-bypass).
-
-`request` (the Playwright-style API) stays; `fetch` is the standard
-entry point. The Playwright page-network `Request` / `Response` (from
-`page.on(...)`, `route`, navigation) are unchanged but are **not**
-global constructors — the bare `Request` / `Response` globals are the
-fetch classes.
+Note that the bare `Request` and `Response` globals are the WHATWG fetch classes; Playwright page-network request/response objects come only from `page.on(...)`, `route`, and navigation results.
 
 ## `fs`
 
-Node's `fs`, as a global — the same object `import fs from "node:fs"`
-answers with, sync entry points plus `fs.promises`:
+The `fs` global (identical to `import fs from "node:fs"`) exposes Node's synchronous entry points plus `fs.promises`:
 
-```ts
+```ts title="fs-usage.ts"
 const text = await fs.promises.readFile("input.txt", "utf8");
 const bytes = await fs.promises.readFile("photo.png");
 await fs.promises.writeFile("out.txt", "hello");
@@ -147,83 +86,58 @@ const entries = await fs.promises.readdir(".");
 const exists = fs.existsSync("config.json");
 ```
 
-A relative path resolves against the process working directory and an
-absolute path is used as written, as in Node. There is no path
-confinement: the paths a suite handles are produced by the runner
-(`testInfo.outputPath()`, `testInfo.snapshotPath()`, `download.path()`),
-they are absolute, and a prefix check on one module was never a boundary
-while the same script reaches the network, the browser and `commands`.
+Relative paths resolve against the process working directory and absolute paths are used as written — matching Node's behavior so absolute runner paths like `testInfo.outputPath()`, `testInfo.snapshotPath()`, and `download.path()` work directly. Callback-style methods (`fs.readFile(path, cb)`) and streams are not provided; use `fs.promises` or `*Sync` methods.
 
-Not served: the callback API (`fs.readFile(path, cb)`) and streams. Use
-the promise or sync form.
+To restrict which paths a script may read or write, configure `[scripting.permissions]` (`read` / `write`) in `ferridriver.toml`.
 
 ## `child_process`
 
-`node:child_process` is Node's: `spawn`, `exec`, `execFile` (with their
-`util.promisify` forms), and `spawnSync`, `execSync` and `execFileSync`.
-Each start asks the realm's `run` grant for the program it executes, the
-shell for `exec`, `execSync` and `shell: true`. A program is granted by
-name (found on `PATH`) or by path.
+`node:child_process` provides `spawn`, `exec`, `execFile` (including `util.promisify` support), `spawnSync`, `execSync`, and `execFileSync`.
 
-A child runs outside the sandbox with ferridriver's own authority, so
-granting a program grants whatever it can do. The realm's default
-permissions grant every program, as they grant every file; narrow it in
-`[scripting.permissions]`:
+Each invocation checks the realm's `run` permission against the target executable (or the system shell when using `exec`, `execSync`, or `shell: true`). Child environments come from the `env` option or default to `process.env`, so children inherit only variables permitted by `[scripting] allowEnv`.
 
-```toml
+:::warning Restrict `child_process` in untrusted environments
+A spawned child runs outside QuickJS with Ferridriver's own OS authority. By default, realm permissions mirror the host (unrestricted except `allowEnv`). Narrow allowed programs in `ferridriver.toml`:
+
+```toml title="ferridriver.toml"
 [scripting.permissions]
 run = ["bun", "git"]
 ```
-
-A child's environment is the `env` option, or `process.env` when there
-is none, so it sees what the script sees: list what it needs in
-`allowEnv`, or `"*"` for all of it.
+:::
 
 ## `artifacts`
 
-Dedicated output directory (`artifacts_root` from MCP config), for
-results the agent wants to hand back to the caller:
+Dedicated output helper anchored at `artifacts_root` (default `./.ferridriver/artifacts`), intended for screenshots, HTML snapshots, PDFs, and traces returned to callers:
 
-```ts
+```ts title="artifacts-usage.ts"
 await artifacts.write("dashboard.html", "<html>...</html>");
 await artifacts.writeBytes("screenshot.png", await page.screenshot());
 const items = await artifacts.list();
 await artifacts.remove("old.html");
 ```
 
-A relative name is anchored at the artifacts root; an absolute path is
-used as written.
+Relative paths resolve under `artifacts_root`; absolute paths are used as written.
 
 ## `require.resolve`
 
-Node's, answered relative to the file that wrote the call — including a
-file that was bundled into a larger module, because the position is
-mapped back through the bundle's source map:
+Resolves modules relative to the calling file — even after Rolldown bundling, by mapping the call site back through source maps:
 
-```ts
-require.resolve("./reporter");        // absolute path, extension appended
+```ts title="resolve-usage.ts"
+require.resolve("./reporter");        // absolute path with extension
 require.resolve("@acme/kit/helper");  // walks node_modules upward
-require.resolve("fs");                // a builtin answers with itself
+require.resolve("fs");                // builtin resolves to itself
 ```
 
-Throws `Cannot find module '<specifier>' from <dir>` when nothing
-resolves, as Node does. Absent: the `{ paths }` option and
-`require.resolve.paths()` — both describe a module search path this
-runtime does not have.
+Throws `Cannot find module '<specifier>' from <dir>` when unresolved. The `{ paths }` option and `require.resolve.paths()` are intentionally absent.
 
-## What is absent
+## Absent by design
 
-- `module`, `__dirname`, `__filename` — no CommonJS at runtime (rolldown
-  handles `require` calls at bundle time; `require` itself serves the
-  native specifiers, and `require.resolve` answers paths).
-- Node's `cluster`, `http`, `https`, `net`, `tls`,
-  `dgram`, `dns`, `vm`, `worker_threads`, `crypto.createServer`, …
-- Browser DOM globals (`window`, `document`, `localStorage`, …) — these
-  exist **inside `page.evaluate`**, not in script scope.
+- `module`, `__dirname`, and `__filename` — no CommonJS runtime (Rolldown handles `require` at bundle time; runtime `require` serves native builtins).
+- Low-level Node networking and threading modules (`cluster`, `http`, `https`, `net`, `tls`, `dgram`, `dns`, `vm`, `worker_threads`, `crypto.createServer`).
+- Browser DOM globals (`window`, `document`, `localStorage`) — these live inside `page.evaluate(...)`, not in runner script scope.
 
 ## See also
 
-- [Capabilities](/scripting/capabilities) — `allow.commands`, `allow.net`
-- [State and sessions](/scripting/state-and-sessions) — `globalThis`,
-  `vars`, session lifetime
-- [`run_script` reference](/scripting/run-script) — globals and return shape
+- [Capabilities](/scripting/capabilities) — declarative `allow.commands` and `allow.net` policies
+- [State and Sessions](/scripting/state-and-sessions) — `globalThis`, `vars`, and session isolation
+- [`run_script` Reference](/scripting/run-script) — MCP scripting globals and return payloads

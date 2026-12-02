@@ -1,184 +1,216 @@
-# Tools
+---
+title: MCP Tools Reference
+description: Complete reference for all 13 Ferridriver MCP tools covering navigation, accessibility snapshots, diagnostics, run_script, run_bdd, WebMCP, and extension hot-reload.
+---
 
-The MCP surface is scripting-focused: **thirteen tools**. `run_script` is the
-primary action path — a sandboxed QuickJS runtime with live `page`,
-`context`, `request`, and `browser` bindings over the ferridriver core.
-The rest are cheap observation and session-bootstrap primitives.
+# Tools Reference
 
-All tools accept an optional `session` parameter (default: `"default"`).
-Sessions have isolated cookies, storage, and network state.
+Ferridriver's MCP server exposes **thirteen tools**. Use `run_script` as your primary action path — a sandboxed QuickJS runtime with live `page`, `context`, `request`, and `browser` bindings — and rely on the remaining tools for fast observation, diagnostics, BDD runs, WebMCP, and extension management.
 
-```
-session: "admin"          isolated context named "admin"
-session: "staging:qa"     context "qa" on Chrome instance "staging"
+All browser-backed tools accept an optional `session` parameter (default: `"default"`). Sessions isolate cookies, storage, and network state using the `instance:context` format:
+
+```text title="sessions"
+session: "admin"          isolated context "admin" on the default browser instance
+session: "staging:qa"     context "qa" on browser instance "staging"
 ```
 
 ## Recommended workflow
 
-1. `navigate` (or `connect`) to bring up a session.
-2. `snapshot` to see the accessibility tree and pick refs / selectors.
-3. Act via `run_script` — one call executes many browser operations
-   without LLM round-trips between them.
-4. `snapshot` again to verify.
+1. Call `navigate` (or `connect`) to open or attach to a session.
+2. Call `snapshot` to inspect the accessibility tree and identify roles, labels, or `[ref=eN]` handles.
+3. Act with `run_script` so multi-step interactions execute atomically in a single LLM turn.
+4. Call `snapshot` or `diagnostics` to verify the resulting state.
 
-## Navigation (3)
+## Session & navigation (3)
 
-- **`connect`** — attach to a running Chrome (debugger URL or
-  `auto_discover`). Parameters: `url?`, `auto_discover?`, `channel?`
-  (default `"stable"`), `user_data_dir?`.
-- **`navigate`** — go to a URL; returns a fresh accessibility snapshot,
-  and the page's [WebMCP tools](#webmcp-2) when it registers any.
-  Parameters: `url` (required), `wait_until?`
-  (`commit` / `load` / `domcontentloaded` / `networkidle` / `none`;
-  default `commit`).
-- **`page`** — manage pages / tabs. Parameters: `action` (`back` /
-  `forward` / `reload` / `new` / `close` / `select` / `list` /
-  `close_browser`), `url?`, `page_index?`. A tab a page opens is listed
-  under `### Open tabs` in the next response and stays unselected until
-  `select` switches to it.
+### `connect`
+
+Attach to a running Chrome or Chromium instance via a debugger URL or automatic `DevToolsActivePort` discovery.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `url` | `string` | — | WebSocket (`ws://...`) or HTTP (`http://...`) debugger URL. Omit for auto-discovery. |
+| `auto_discover` | `boolean` | — | Auto-discover a running Chrome instance from `DevToolsActivePort`. Ignored if `url` is set. |
+| `channel` | `string` | `"stable"` | Chrome channel for auto-discovery: `stable`, `beta`, `canary`, or `chromium`. |
+| `user_data_dir` | `string` | — | Custom Chrome user data directory for auto-discovery. |
+| `session` | `string` | `"default"` | Target `instance:context` session key. |
+
+### `navigate`
+
+Navigate the active tab to a URL and return a fresh accessibility snapshot. When the main frame registers [WebMCP](/scripting/webmcp) tools, the reply appends a `### WebMCP tools` section automatically.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `url` | `string` | required | Target URL to load. |
+| `wait_until` | `string` | `"commit"` | Lifecycle wait: `commit`, `load`, `domcontentloaded`, `networkidle`, or `none`. |
+| `session` | `string` | `"default"` | Target `instance:context` session key. |
+
+### `page`
+
+Manage tabs, history, contexts, and browser instances. Popups and `target="_blank"` tabs appear under `### Open tabs` in subsequent replies and stay unselected until you switch with `select`.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `action` | `string` | required | One of: `back`, `forward`, `reload`, `new`, `close`, `select`, `list`, `close_context`, `close_instance`, `close_browser`. |
+| `url` | `string` | — | URL to open when `action` is `"new"`. |
+| `page_index` | `integer` | — | Zero-based tab index for `select` or `close`. |
+| `session` | `string` | `"default"` | Target `instance:context` session key. |
 
 ## Observation (4)
 
-- **`snapshot`** — **primary grounding tool.** Returns the page as an
-  accessibility tree with `[ref=eN]` handles, roles, and visible text.
-  Always your first action before deciding on selectors. Parameters:
-  `depth?` (unlimited if omitted), `track?` (incremental snapshot key —
-  shows only what changed since the last snapshot with the same key).
-- **`screenshot`** — PNG / JPEG / WebP base64 image. Use sparingly — much
-  heavier than `snapshot`. Reach for it when the a11y tree is ambiguous
-  (icons, canvas, complex layout). Parameters: `format?` (default
-  `png`), `quality?` (0–100 for jpeg / webp), `full_page?`, `selector?`.
-- **`evaluate`** — run a single JavaScript expression in the page and
-  return its JSON-serialized value. Quick reads only; use `run_script`
-  for multi-step logic.
-- **`search_page`** — grep-like text search across the page (literal or
-  regex) with surrounding context. Fast, token-cheap. Parameters:
-  `pattern`, `regex?`, `case_sensitive?`, `context_chars?` (default
-  150), `selector?`, `max_results?` (default 25).
+### `snapshot`
+
+Primary grounding tool. Returns an LLM-optimized accessibility tree with `[ref=eN]` handles, ARIA roles, and visible text. Always call `snapshot` before choosing selectors.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `depth` | `integer` | unlimited | Tree depth limit (`-1` or omitted = unlimited, `0` = root only). |
+| `track` | `string` | — | Incremental snapshot key. Repeat calls with the same key return only changed or added nodes. |
+| `session` | `string` | `"default"` | Target `instance:context` session key. |
+
+### `screenshot`
+
+Capture a PNG, JPEG, or WebP base64 image. Reach for screenshots when visual layout, icons, or canvas rendering makes the accessibility tree ambiguous.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `format` | `string` | `"png"` | Image encoding: `png`, `jpeg`, or `webp`. |
+| `quality` | `integer` | `80` | Compression quality (`0`–`100`) for `jpeg` and `webp`; ignored for `png`. |
+| `full_page` | `boolean` | `false` | Capture the full scrollable page instead of the viewport. |
+| `selector` | `string` | — | CSS selector to screenshot a specific element. |
+| `timeout` | `integer` | `30000` | Milliseconds to wait for `selector` before failing. Lower this when probing optional elements. |
+| `session` | `string` | `"default"` | Target `instance:context` session key. |
+
+### `evaluate`
+
+Run a single JavaScript expression inside the page context and return its JSON-serialized value. Use for quick reads; use `run_script` for multi-step flows.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `expression` | `string` | required | JavaScript expression to evaluate in the active document. |
+| `session` | `string` | `"default"` | Target `instance:context` session key. |
+
+### `search_page`
+
+Fast, token-cheap grep across page content (literal or regex) with surrounding text context.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `pattern` | `string` | required | Text or regular expression to search for. |
+| `regex` | `boolean` | `false` | Interpret `pattern` as a regular expression. |
+| `case_sensitive` | `boolean` | `false` | Enable case-sensitive matching. |
+| `context_chars` | `integer` | `150` | Characters of surrounding context per match. |
+| `selector` | `string` | — | CSS selector to restrict the search scope. |
+| `max_results` | `integer` | `25` | Maximum number of matches to return. |
+| `session` | `string` | `"default"` | Target `instance:context` session key. |
 
 ## Diagnostics (1)
 
-- **`diagnostics`** — session telemetry. Parameters: `type` (`console`
-  / `network` / `trace_start` / `trace_stop`), `level?`, `limit?`
-  (default 50).
+### `diagnostics`
+
+Inspect console logs, network requests, or performance traces recorded on the active session.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `type` | `string` | required | One of: `console`, `network`, `trace_start`, `trace_stop`. |
+| `level` | `string` | `"all"` | Console severity filter: `log`, `warn`, `error`, `info`, `debug`, or `all`. |
+| `limit` | `integer` | `50` | Maximum entries to return. |
+| `filter` | `string` | — | Case-insensitive substring match applied before `limit` (matches request URL for `network`, message text for `console`). |
+| `summary` | `boolean` | `false` | For `network`: return compact `{ method, status, url }` objects instead of full records with all request and response headers. |
+| `session` | `string` | `"default"` | Target `instance:context` session key. |
+
+:::tip Keep network payloads small
+Full network records include every request and response header and can reach hundreds of kilobytes on complex pages. Pass `summary: true` (and `filter` when targeting an API prefix) unless you specifically need headers.
+:::
 
 ## Scripting (1)
 
-- **`run_script`** — the action path. Execute JavaScript in a sandboxed
-  QuickJS runtime against the current session.
+### `run_script`
 
-### `run_script` globals
+Execute JavaScript or TypeScript in the server's embedded QuickJS runtime against live `page`, `context`, `request`, `browser`, `expect`, `vars`, `fs`, `artifacts`, `commands`, `tools`, and WHATWG `fetch` globals.
 
-| Global    | Description |
-|-----------|-------------|
-| `page`    | `Page` — `goto`, `click`, `fill`, `hover`, `press`, `type`, `check`, `uncheck`, `selectOption`, `locator`, `getByRole` / `getByText` / `getByLabel` / `getByPlaceholder` / `getByAltText` / `getByTestId`, `waitForSelector`, `textContent`, `innerText`, `innerHTML`, `inputValue`, `getAttribute`, visibility / state predicates, `evaluate`, `title`, `url`, `content`, `setContent`, `markdown`, `screenshot`, `reload`, `goBack`, `goForward`, `close`, `isClosed` |
-| `Locator` | Returned from `page.locator` / `page.getBy*`. `click`, `dblclick`, `fill`, `type`, `press`, `hover`, `focus`, `blur`, `check`, `uncheck`, `setChecked`, `clear`, `selectOption`, `scrollIntoViewIfNeeded`, `count`, `textContent`, `innerText`, `innerHTML`, `inputValue`, `getAttribute`, visibility / state predicates, `first` / `last` / `nth` / `locator`, `allTextContents` / `allInnerTexts`, `evaluate` |
-| `context` | `BrowserContext` — `cookies`, `addCookies`, `clearCookies`, `deleteCookie`, `grantPermissions`, `clearPermissions`, `setGeolocation`, `setOffline`, `setExtraHTTPHeaders`, `addInitScript`, `name`, `close` |
-| `request` | `APIRequestContext` for runner-side HTTP — `get`, `post`, `put`, `delete`, `patch`, `head`, `fetch`. Returns `APIResponse` with `status`, `ok`, `url`, `text`, `json`, `headersArray`, `header` |
-| `browser` | Browser handle for multi-page operations |
-| `args`    | Positional arguments. Bound, never interpolated into the source — use this for any caller-controlled data (prompt-injection safe) |
-| `vars`    | Session-scoped string store: `get` / `set` / `has` / `delete` / `keys`. Persists across `run_script` calls in the same session |
-| `console` | Captured `log` / `info` / `warn` / `error` / `debug` — 1000 entries / 1 MiB total / 8 KiB per entry, ANSI-stripped, returned in the result |
-| `fs`      | Node's `node:fs`: the sync entry points plus `fs.promises`. Paths resolve as they do in Node |
-| `artifacts` | Dedicated output directory: `write`, `writeBytes`, `read`, `readBytes`, `list`, `exists`, `remove`. For screenshots, PDFs, traces |
-| `fetch`, `Headers`, `Request`, `Response`, `AbortController`, `Blob`, `FormData`, `ReadableStream` | Standard web APIs |
-| `process` | Sandbox-safe subset (`platform`, `arch`, `versions`, `cwd`, `stdout`, `stderr`). `process.env` is `{}` by default; opt-in keys via `[scripting] allowEnv`. `process.exit` and friends are absent |
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `source` | `string` | — | Inline JavaScript wrapped in an async IIFE (`return <value>` sets the result). Mutually exclusive with `path`. |
+| `path` | `string` | — | Relative path under `script_root` (`.js`, `.mjs`, `.ts`, `.tsx`, `.mts`, `.cts`). Mutually exclusive with `source`. |
+| `args` | `array` | `[]` | Positional arguments bound to the `args` global (never interpolated into `source`). |
+| `timeout_ms` | `integer` | `300000` | Per-call wall-clock timeout in milliseconds (capped by server maximum). |
+| `memory_limit_mb` | `integer` | `256` | Per-call QuickJS memory quota in MiB. |
+| `code_language` | `string` | — | Optionally emit reproducing code lines in `ts`, `rust`, or `gherkin`. |
+| `session` | `string` | `"default"` | Target `instance:context` session key. |
 
-ES module `import './foo.js'` resolves inside `script_root` with the
-same sandbox rules. Bare specifiers (`import 'lodash'`) are rejected —
-no `node_modules` resolution.
+Scripts that throw return `status: "error"` inside the structured JSON payload rather than an MCP protocol error, so callers can inspect the error kind, line, column, source snippet, and captured console output cleanly.
 
-### `run_script` parameters
-
-```jsonc
-{
-  "source": "await page.goto(args[0]); return await page.title();",
-  "args":   ["https://example.com"],
-  "timeout_ms":      30000,    // optional; default 5 minutes
-  "memory_limit_mb": 256,       // optional; default 256 MiB
-  "session":         "default"  // optional
-}
-```
-
-Pass either `source` (inline JavaScript) or `path` (relative path to a
-`.js` / `.mjs` file under `script_root`) — not both.
-
-### `run_script` return
-
-Always a structured JSON payload:
-
-```jsonc
-// Success
-{
-  "status": "ok",
-  "value":  /* whatever the script returned, JSON-serialized */,
-  "duration_ms": 42,
-  "console": [
-    { "level": "log",  "message": "starting", "ts_ms": 0 },
-    { "level": "warn", "message": "retry attempt 2", "ts_ms": 30 }
-  ]
-}
-
-// Failure (script threw, hit timeout / memory limit, or a sandbox violation)
-{
-  "status": "error",
-  "error": {
-    "kind": "runtime",
-      // or: syntax | timeout | memory_limit | sandbox_violation | internal
-    "message": "Cannot read property 'click' of null",
-    "stack":   "at <anonymous> (eval_script:14:21)\n...",
-    "line":    14,
-    "column":  21,
-    "source_snippet": "12: ...\n13: ...\n14: >>> await page.click('.foo')\n15: ..."
-  },
-  "duration_ms": 12,
-  "console": [ ... ]
-}
-```
-
-Scripts that throw surface as `status: "error"` in the payload — not as
-MCP-level errors — so callers can inspect the failure without catching
-protocol exceptions.
+See the [`run_script` Reference](/scripting/run-script) for the full list of globals, return shapes, module imports, configuration, and examples.
 
 ## BDD (1)
 
-- **`run_bdd`** — run Gherkin features, inline or from files, through
-  the same engine as `ferridriver bdd`, JS and TS step files included.
+### `run_bdd`
+
+Run Gherkin features (inline text or `.feature` files) against the session's live browser page using the same engine as `ferridriver bdd`, combining built-in Rust steps with JS/TS step definitions.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `gherkin` | `string` | — | Inline Gherkin feature text. Mutually exclusive with `features`. |
+| `features` | `string[]` | config | Feature file paths or globs (mutually exclusive with `gherkin`). Defaults to `[test].features`. |
+| `steps` | `string[]` | config | JS/TS step-definition globs added on top of built-in Rust steps. Overrides `[test].steps`. |
+| `tags` | `string` | — | Tag filter expression, such as `@smoke and not @wip`. |
+| `grep` | `string` | — | Case-insensitive substring filter on scenario names. |
+| `dry_run` | `boolean` | `false` | Parse and report scenarios and steps without executing them. |
+| `fail_fast` | `boolean` | `false` | Stop after the first failing scenario. |
+| `strict` | `boolean` | `false` | Treat undefined or pending steps as failures. |
+| `step_timeout` | `integer` | config | Per-step timeout in milliseconds for built-in Rust steps. |
+| `language` | `string` | — | Gherkin keyword language for feature files (for example, `en`, `de`, `fr`). |
+| `world_parameters` | `object` | config | JSON object exposed to JS steps as `this.parameters`. |
+| `session` | `string` | `"default"` | Target `instance:context` session key. |
+
+See [BDD Overview](/bdd/overview) and [BDD JS / TS API](/bdd/javascript-api) for writing Gherkin features and step definitions.
 
 ## WebMCP (2)
 
-Tools a page registers for agents through
-[WebMCP](/scripting/webmcp). Chromium needs
-`chromeArgs = ["--enable-features=WebMCP"]` under `[mcp.browser]`.
+Call tools that web pages expose directly to agents through [WebMCP](/scripting/webmcp). Enable it in Chromium by setting `chromeArgs = ["--enable-features=WebMCP"]` under `[mcp.browser]` in `ferridriver.toml`.
 
-- **`webmcp_tools`** — list the tools of every frame: name, title,
-  description, input schema, hints (read-only, consequential, untrusted
-  content) and the frame that registers each. Parameters: `timeout?`.
-- **`webmcp_call`** — call a tool and return its result as JSON. The
-  page runs the tool itself, so it may navigate or wait for the user. A
-  call that outlives `timeout` is canceled in the page. Parameters:
-  `name`, `input?` (an object matching the tool's schema), `frame?`
-  (frame name or URL, when several frames register the same name),
-  `timeout?`.
+### `webmcp_tools`
 
-`navigate`, `page new` and the `page` actions that move or switch the
-page append a `### WebMCP tools` section when the main frame registers
-tools, so an agent learns a page offers them without asking.
+List tools registered across every frame, including each tool's name, title, description, JSON input schema, hints (`readOnly`, `consequential`, `untrustedContent`), and owning frame.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `timeout` | `integer` | page default | Milliseconds to wait for the page to respond. |
+| `session` | `string` | `"default"` | Target `instance:context` session key. |
+
+### `webmcp_call`
+
+Invoke a page-registered WebMCP tool and return its JSON result. The page executes the tool directly, so it may navigate or await user interaction. Calls exceeding `timeout` cancel via the tool's `AbortSignal`.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `name` | `string` | required | Tool name as reported by `webmcp_tools`. |
+| `input` | `object` | `{}` | JSON object matching the tool's input schema. |
+| `frame` | `string` | — | Frame name or URL when multiple frames register the same tool name. |
+| `timeout` | `integer` | page default | Milliseconds before canceling the call in the page (`0` waits without limit). |
+| `session` | `string` | `"default"` | Target `instance:context` session key. |
+
+`navigate` and `page` actions that load or switch tabs append a `### WebMCP tools` section whenever the main frame registers tools, so agents discover them automatically.
 
 ## Introspection (1)
 
-- **`ferridriver_extensions`** — list extensions loaded at server
-  startup. Discover available plugin tools and audit declared
-  capabilities. Parameters: `include_schema?` (default false; when
-  true, returns each tool's full JSON `inputSchema`).
+### `ferridriver_extensions`
+
+Inspect loaded extensions or hot-reload them from disk without restarting the MCP server.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `action` | `string` | `"list"` | `"list"` reports the live registry; `"reload"` re-reads, re-bundles, and re-installs every configured extension from disk first, then reports the new registry. |
+| `include_schema` | `boolean` | `false` | Include each tool's full JSON `inputSchema` and `outputSchema` in the output. |
+
+Passing `action: "reload"` replaces promoted tools in place, sends a `tools/list_changed` notification when the advertised tool set changes, and recycles live session script VMs so open sessions pick up your edited code on the next call while preserving their browser pages, cookies, `vars`, and persistent processes. The report also includes any load errors (such as unmet `ferridriver.requires`) and operator policy conflict warnings.
 
 ## Accessibility snapshots
 
-`snapshot` returns an LLM-optimized tree. Refs are tied to that specific
-snapshot — any `navigate`, `page(select)`, or DOM-mutating `run_script`
-invalidates them. Re-snapshot before acting.
+`snapshot` returns a compact accessibility tree with element references:
 
-```
+```text title="snapshot"
 ### Page
 - URL: https://example.com
 - Title: Example Domain
@@ -190,6 +222,8 @@ invalidates them. Re-snapshot before acting.
   - link "Learn more" [ref=e4] [url=https://iana.org/domains/example]
 ```
 
-When scripting, prefer Playwright-style locators (`page.getByRole`,
-`page.getByText`, `page.locator`) — they survive re-snapshots and DOM
-churn, unlike raw refs.
+Refs are valid only for that snapshot — any `navigate`, `page(select)`, or DOM-mutating `run_script` invalidates them.
+
+:::tip Prefer semantic locators in scripts
+Inside `run_script`, use Playwright-style locators (`page.getByRole`, `page.getByLabel`, `page.getByText`, `page.locator`) instead of raw snapshot refs. Semantic locators survive DOM churn and auto-wait for actionability.
+:::

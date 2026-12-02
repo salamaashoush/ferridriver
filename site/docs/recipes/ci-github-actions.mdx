@@ -1,0 +1,349 @@
+---
+title: CI on GitHub Actions
+description: Run sharded Rust, TypeScript, and BDD browser test suites on GitHub Actions with prebuilt binaries, cached browsers, blob report merging, and failure artifacts.
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# CI on GitHub Actions
+
+Install the prebuilt `ferridriver` release binary in seconds, cache browsers across runs, shard across a matrix, merge sharded `blob` reports into a single HTML and JUnit report, and upload screenshots, videos, and traces on failure.
+
+:::tip Use the prebuilt release binary in CI
+Install `ferridriver` via `install.sh` instead of compiling `ferridriver-cli` from source with `cargo install`. The prebuilt binary downloads in a few seconds and includes the embedded QuickJS runtime, trace viewer, and HTML report assets.
+:::
+
+## Sharded workflows with merged reports
+
+Each shard runs with `--reporter blob` (writing `test-results/report-N.zip`), uploads its blob archive, and a final `merge-reports` job combines every shard into one unified HTML and JUnit report.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```yaml title=".github/workflows/e2e.yml"
+name: e2e-rust
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1/4, 2/4, 3/4, 4/4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install ferridriver binary
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/salamaashoush/ferridriver/main/install.sh | bash -s -- --no-browser
+          echo "$HOME/.ferridriver/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ferridriver
+          key: ${{ runner.os }}-ferridriver-browsers-v1
+
+      - name: Install browsers
+        run: ferridriver install --with-deps chromium
+
+      - name: Run Rust E2E shard
+        run: |
+          cargo test --test e2e --release -- \
+            --shard ${{ matrix.shard }} \
+            --retries 1 \
+            --reporter terminal,github,blob
+
+      - name: Upload blob report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: blob-report-${{ strategy.job-index }}
+          path: test-results/report-*.zip
+
+      - name: Upload failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifacts-${{ strategy.job-index }}
+          path: |
+            test-results/**/*.png
+            test-results/**/*.mp4
+            test-results/**/*.webm
+            test-results/**/trace.zip
+          retention-days: 7
+
+  merge-reports:
+    if: always()
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install ferridriver binary
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/salamaashoush/ferridriver/main/install.sh | bash -s -- --no-browser
+          echo "$HOME/.ferridriver/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: blob-report-*
+          path: all-blob-reports
+          merge-multiple: true
+
+      - name: Merge shard reports
+        run: ferridriver merge-reports all-blob-reports --reporter html --reporter junit=test-results/junit.xml
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-report
+          path: test-results/
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```yaml title=".github/workflows/e2e.yml"
+name: e2e-ts
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1/4, 2/4, 3/4, 4/4]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ferridriver binary
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/salamaashoush/ferridriver/main/install.sh | bash -s -- --no-browser
+          echo "$HOME/.ferridriver/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ferridriver
+          key: ${{ runner.os }}-ferridriver-browsers-v1
+
+      - name: Install browsers
+        run: ferridriver install --with-deps chromium
+
+      - name: Run TypeScript specs
+        run: |
+          ferridriver test \
+            --shard ${{ matrix.shard }} \
+            --retries 1 \
+            --reporter line \
+            --reporter github \
+            --reporter blob
+
+      - name: Upload blob report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: blob-report-${{ strategy.job-index }}
+          path: test-results/report-*.zip
+
+      - name: Upload failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifacts-${{ strategy.job-index }}
+          path: |
+            test-results/**/*.png
+            test-results/**/*.mp4
+            test-results/**/*.webm
+            test-results/**/trace.zip
+          retention-days: 7
+
+  merge-reports:
+    if: always()
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install ferridriver binary
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/salamaashoush/ferridriver/main/install.sh | bash -s -- --no-browser
+          echo "$HOME/.ferridriver/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: blob-report-*
+          path: all-blob-reports
+          merge-multiple: true
+
+      - name: Merge shard reports
+        run: ferridriver merge-reports all-blob-reports --reporter html --reporter junit=test-results/junit.xml
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-report
+          path: test-results/
+```
+
+</Tab>
+<Tab label="BDD">
+
+```yaml title=".github/workflows/e2e.yml"
+name: e2e-bdd
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1/4, 2/4, 3/4, 4/4]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ferridriver binary
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/salamaashoush/ferridriver/main/install.sh | bash -s -- --no-browser
+          echo "$HOME/.ferridriver/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ferridriver
+          key: ${{ runner.os }}-ferridriver-browsers-v1
+
+      - name: Install browsers
+        run: ferridriver install --with-deps chromium
+
+      - name: Run Gherkin features
+        run: |
+          ferridriver bdd \
+            --shard ${{ matrix.shard }} \
+            --workers 4 \
+            --tags 'not @wip' \
+            --reporter list \
+            --reporter github \
+            --reporter blob \
+            tests/features/
+
+      - name: Upload blob report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: blob-report-${{ strategy.job-index }}
+          path: test-results/report-*.zip
+
+      - name: Upload failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifacts-${{ strategy.job-index }}
+          path: |
+            test-results/**/*.png
+            test-results/**/*.mp4
+            test-results/**/*.webm
+            test-results/**/trace.zip
+          retention-days: 7
+
+  merge-reports:
+    if: always()
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install ferridriver binary
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/salamaashoush/ferridriver/main/install.sh | bash -s -- --no-browser
+          echo "$HOME/.ferridriver/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: blob-report-*
+          path: all-blob-reports
+          merge-multiple: true
+
+      - name: Merge shard reports
+        run: ferridriver merge-reports all-blob-reports --reporter html --reporter junit=test-results/junit.xml
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-report
+          path: test-results/
+```
+
+</Tab>
+</Tabs>
+
+:::info Passing reporters to Rust test harnesses
+Both `cargo test --test e2e -- --reporter terminal,junit=results.xml` and `ferridriver rust-test --test e2e --reporter list --reporter junit=results.xml` accept `--reporter` directly on the command line, in addition to `[[test.reporter]]` in `ferridriver.toml`.
+:::
+
+## Cross-browser matrix
+
+Install Chromium, Firefox, and WebKit together with a single `ferridriver install` command — no Node.js or `npx playwright install` required:
+
+```yaml title=".github/workflows/cross-browser.yml"
+strategy:
+  fail-fast: false
+  matrix:
+    project: [chromium, firefox, webkit]
+    shard: [1/2, 2/2]
+steps:
+  # ... checkout, install ferridriver, restore ~/.cache/ferridriver
+  - name: Install browsers
+    run: ferridriver install --with-deps chromium firefox webkit
+
+  - name: Run tests
+    run: |
+      ferridriver test \
+        --project ${{ matrix.project }} \
+        --shard ${{ matrix.shard }} \
+        --reporter blob
+```
+
+## Publish JUnit results directly in pull requests
+
+Pair the merged JUnit report with [`dorny/test-reporter`](https://github.com/dorny/test-reporter) and the built-in `github` reporter for inline failure annotations:
+
+```yaml title=".github/workflows/e2e.yml"
+- name: Publish PR test report
+  if: always()
+  uses: dorny/test-reporter@v1
+  with:
+    name: E2E tests
+    path: test-results/junit.xml
+    reporter: java-junit
+```
+
+## Run the MCP server in CI
+
+For agent-driven evaluation jobs running inside CI:
+
+```yaml title=".github/workflows/agent-eval.yml"
+- name: Start MCP server
+  run: |
+    ferridriver mcp --transport http --port 8080 --headless &
+    timeout 30 bash -c 'until curl -fsS http://127.0.0.1:8080/mcp >/dev/null 2>&1; do sleep 1; done'
+
+- name: Run agent evaluation
+  run: bun run scripts/agent-eval.ts
+```

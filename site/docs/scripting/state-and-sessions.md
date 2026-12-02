@@ -1,137 +1,104 @@
-# State and sessions
+---
+title: State and Sessions
+description: Session isolation, globalThis versus durable vars persistence, browser handle freshness, and BDD per-scenario World lifecycles.
+---
 
-What you can rely on between calls, when running under the MCP server.
+# State and Sessions
+
+Understand what persists between script and tool calls under the MCP server, named CLI sessions, and the BDD / test runners.
 
 ## Sessions
 
-A **session** is identified by the `session` argument
-(`instance:context`, default `"default"`). All `run_script` calls and
-all plugin tool calls that share a session also share state.
+Every MCP call targets a **session** identified by `session` (`instance:context`, default `"default"`). All `run_script` and extension tool calls sharing the same session key share browser state and script state.
 
-```
-session: "admin"          isolated context named "admin" in default instance
-session: "staging:qa"     context "qa" on Chrome instance "staging"
-session: "default"        the implicit default
+```text title="sessions"
+session: "admin"          isolated context "admin" on the default browser instance
+session: "staging:qa"     context "qa" on browser instance "staging"
+session: "default"        implicit default ("default:default")
 ```
 
-- **Instance** (before `:`): selects the browser process. Each can have
-  its own Chrome flags, DNS rules, profile.
-- **Context** (after `:`): isolates cookies / storage within that
-  browser.
+- **Instance** (before `:`): selects the browser process with its own launch flags, proxy, DNS rules, and profile.
+- **Context** (after `:`): isolates cookies, localStorage, and network state inside that browser.
 
-Different sessions never share state. Calls within one session are
-serialised (no two run at once); different sessions run independently.
+Different sessions never share state and run independently in parallel. Calls targeting the same session are serialized so two scripts never race on one tab.
 
 ## Two ways to keep state
 
-### `globalThis`
+### `globalThis` (fast working memory)
 
-Anything you assign at the top level — `globalThis.cache = …`,
-`function f() {}`, `var x` — stays visible to later calls in the **same
-session**. Use it for rich working state: parsed data, helper closures,
-accumulated results.
+Assignments on `globalThis` (`globalThis.cache = ...`, top-level `var`, helper functions) stay visible to later calls in the same session. Use `globalThis` for rich in-memory state such as parsed objects, helper closures, or accumulated data.
 
-### `vars`
+### `vars` (durable string store)
 
-A small string→string store: `vars.set(name, value)`, `vars.get(name)`,
-`vars.has(name)`, `vars.delete(name)`, `vars.keys()`.
+`vars` is a session-scoped `string -> string` store (`vars.set`, `vars.get`, `vars.has`, `vars.delete`, `vars.keys`) backed in Rust outside QuickJS. Use it for small values that must survive a VM reset — captured auth tokens, pagination cursors, or workflow IDs.
 
-Use it for the few values that must **outlive a reset** of
-`globalThis` (see below): an auth token you captured once, a pagination
-cursor, a feature flag.
-
-```js
-// First call — discover, cache, persist
+```js title="state-example.js"
+// First call: discover, cache in memory, persist critical values
 const token = await page.evaluate(() => localStorage.token);
 globalThis.parsed = parseSomethingExpensive();
 vars.set("auth_token", token);
 return "ready";
 
 // Later call in the same session
-const token = vars.get("auth_token");        // always present
-const parsed = globalThis.parsed;            // present unless VM reset
+const token = vars.get("auth_token");  // always present
+const parsed = globalThis.parsed;      // present unless VM reset
 ```
 
-## When `globalThis` resets (and `vars` does not)
+## When `globalThis` resets (and `vars` survives)
 
-`globalThis` is fast but not permanent. It is wiped — silently, you
-just see a fresh global on the next call — when any of these happen:
+`globalThis` is silently wiped to a clean VM on the next call if:
 
-- a call hits its timeout or runs the browser / runtime out of memory;
-- the session's browser is relaunched or reconnected (a new browser
-  session under the same name — old page references would be dead);
-- the server is busy with many sessions and reclaims an idle one's
-  working memory to serve others.
+- A script hits its timeout or runs out of memory.
+- The session's browser relaunches or reconnects (preventing dead references).
+- Extensions are hot-reloaded via `ferridriver_extensions(action: "reload")`.
+- The server reclaims an idle session's script VM under memory pressure.
 
-`vars` survives all of those for the life of the session. The session
-itself (and its `vars`) ends only when it sits unused past the idle
-timeout (default 30 minutes), is closed explicitly, or the server
-stops.
+`vars` survives every one of those events for the lifetime of the session, ending only when the session exceeds its idle timeout (default 30 minutes), is explicitly closed, or the server stops.
 
-**Rule of thumb:** build freely in `globalThis`; copy into `vars` the
-handful of things you cannot afford to recompute or re-fetch after a
-reset.
+:::tip Rule of thumb
+Build rich working structures freely in `globalThis`, and mirror the handful of strings you cannot afford to recompute into `vars`.
+:::
 
-## Browser handles never cache
+## Never cache browser handles
 
-`page`, `context`, `request`, `browser` always reflect the **session's
-current** browser — never cache them in `globalThis`. Cache what you
-*read* from them, not the handles.
+`page`, `context`, `request`, and `browser` are re-bound on every call to always reflect the session's live browser. Cache values you *read* from them, never the handles themselves.
 
-```js
-// Bad: handle goes stale after browser relaunch
+```js title="handle-freshness.js"
+// Bad: handle goes stale if the browser relaunches or tabs change
 globalThis.savedPage = page;
 
-// Good: cache the read
+// Good: cache extracted data instead
 globalThis.savedTitle = await page.title();
 ```
 
-## Isolation between tools
+## Shared `globalThis` within a session
 
-Tools and scripts in one session **share the same `globalThis`** — it
-is shared working space, not a sandbox between tools. Don't depend on
-another tool's globals, and don't clobber built-ins
-(`globalThis.JSON`, prototypes) — a tool that does will break later
-calls in that session.
+:::warning Tools in one session share `globalThis`
+Extension tools and `run_script` calls inside the same session share one `globalThis` working space — it is not an isolation boundary between tools. Never depend on undocumented globals from another tool, and never monkey-patch built-ins (`JSON`, `Array.prototype`, `fetch`), because mutations affect later calls in that session. Different sessions are completely isolated.
+:::
 
-Different sessions are fully isolated; their globals never see each
-other.
+## BDD: per-scenario World
 
-## BDD: per-scenario World, not session
+Under `ferridriver bdd`, state isolation works differently from interactive MCP sessions. Each worker runs one QuickJS VM; scenarios run in parallel across workers and serially within each worker:
 
-Under the test runner the model **differs**. There is one VM per
-worker; scenarios run parallel across workers and serial within one.
+- The **World** (`this`) is rebuilt fresh for every scenario (`this.page`, `this.context`, and custom fields reset cleanly).
+- `setWorldConstructor` and `setDefinitionFunctionWrapper` apply per worker VM (last registration wins).
+- Use `this` (the World) for per-scenario state and `BeforeAll` / `AfterAll` hooks for run-level setup instead of `vars` or `globalThis`.
 
-- The **World** (`this`) is rebuilt per scenario — `this.page`,
-  `this.context`, etc. are fresh.
-- `setWorldConstructor` and `setDefinitionFunctionWrapper` are per-VM
-  (last call wins).
-- `vars` / `globalThis` continuity is **not** a BDD concept — use the
-  `World` for per-scenario state, hooks for per-feature / per-run
-  state.
+See [BDD JS / TS API](/bdd/javascript-api) for World and hook details.
 
-## Imports
+## Sharing code via ES imports
 
-No cross-file or cross-plugin shared state beyond what you `import`
-directly. Share helpers by importing them — there is no implicit
-cross-plugin channel by design.
+Share helpers and in-memory caches across extensions with normal ES `import` statements rather than relying on `globalThis`. Rolldown deduplicates imported modules so every extension sees the same module instance:
 
-```ts
-// shared/state.ts
+```ts title="shared/state.ts"
 export const cache = new Map<string, unknown>();
+```
 
-// extension-a.ts
+```ts title="extensions/reader-writer.ts"
 import { cache } from "./shared/state.js";
 import { tool } from "ferridriver";
 
 tool({ name: "a.read", handler: () => cache.get("key") });
-
-// extension-b.ts
-import { cache } from "./shared/state.js";
-import { tool } from "ferridriver";
-
 tool({ name: "b.write", handler: ({ args }) => cache.set("key", args.value) });
 ```
-
-Both files import the **same** module instance (rolldown deduplicates),
-so they share `cache` at runtime.

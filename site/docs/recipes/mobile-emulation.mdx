@@ -1,0 +1,222 @@
+---
+title: Mobile emulation
+description: Emulate mobile devices with Playwright device descriptors, touch input, geolocation, timezone, locale, and dark mode, or drive real Android and iOS devices.
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# Mobile emulation
+
+Ferridriver bundles Playwright's full device descriptor catalog as `devices` in `@ferridriver/test`, `@ferridriver/node`, `ferridriver::devices`, and `ferridriver.toml`. Emulate viewports, device scale factor, touch input, geolocation, timezone, locale, and color scheme per test or per project.
+
+:::tip Need real mobile devices instead of desktop emulation?
+Ferridriver also drives real **Android devices, emulators, and WebViews** over ADB (`ferridriver::android`, `ferridriver-adb`, and `_android` in TypeScript) as well as **iOS Simulators** (`ferridriver::ios`). Install device tooling with `ferridriver install android android-driver` or `ferridriver install ios`.
+:::
+
+## Configure a mobile project
+
+Set `device = "iPhone 15 Pro"` in `[test.projects.use]` to pre-seed `userAgent`, `viewport`, `screen`, `deviceScaleFactor`, `isMobile`, `hasTouch`, and `defaultBrowserType` (`webkit`). Any extra key beside `device` overrides the descriptor.
+
+```toml title="ferridriver.toml"
+[[test.projects]]
+name = "iphone-15-pro"
+[test.projects.use]
+device = "iPhone 15 Pro"
+locale = "en-US"
+```
+
+Or define the same project in `ferridriver.config.ts`:
+
+```ts title="ferridriver.config.ts"
+import { defineConfig, devices } from '@ferridriver/test';
+
+export default defineConfig({
+  test: {
+    projects: [
+      {
+        name: 'iphone-15-pro',
+        use: {
+          ...devices['iPhone 15 Pro'],
+          locale: 'en-US',
+        },
+      },
+    ],
+  },
+});
+```
+
+Run just that project:
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```bash
+ferridriver rust-test --test e2e --project iphone-15-pro
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```bash
+ferridriver test --project iphone-15-pro
+```
+
+</Tab>
+</Tabs>
+
+## Per-test device context
+
+Spread a device descriptor into `browser.newContext` in TypeScript, or build a custom mobile context in Rust.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/mobile.rs"
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn mobile_layout(browser: &Browser) -> ferridriver_test::Result<()> {
+    let context = browser
+        .new_context()
+        .viewport(ViewportOption::Size { width: 393, height: 659 })
+        .device_scale_factor(3.0)
+        .mobile(true)
+        .has_touch(true)
+        .user_agent(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) \
+             AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 \
+             Mobile/15E148 Safari/604.1",
+        )
+        .locale("en-US")
+        .await?;
+
+    let page = context.new_page().await?;
+    page.goto("https://example.com").await?;
+    expect(page.locator(".mobile-nav")).timeout(2_000).to_be_visible().await?;
+    Ok(())
+}
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/mobile.spec.ts"
+import { test, expect, devices } from '@ferridriver/test';
+// When driving browsers from Node or Bun, import `devices` from '@ferridriver/node'.
+
+test('renders mobile navigation', async ({ browser }) => {
+  const context = await browser.newContext({
+    ...devices['iPhone 15 Pro'],
+    locale: 'en-US',
+  });
+  const page = await context.newPage();
+
+  await page.goto('https://example.com');
+  await expect(page.locator('.mobile-nav')).toBeVisible();
+  await context.close();
+});
+```
+
+</Tab>
+</Tabs>
+
+## Touch interactions
+
+When `hasTouch` is enabled, tap elements or screen coordinates with `tap()` instead of `click()`.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/mobile.rs"
+page.touchscreen().tap(200.0, 400.0).await?;
+page.locator("button.cta").tap().await?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/mobile.spec.ts"
+await page.touchscreen.tap(200, 400);
+await page.locator('button.cta').tap();
+```
+
+</Tab>
+</Tabs>
+
+## Geolocation, timezone, and locale
+
+Grant the `geolocation` permission alongside coordinates, and set `timezoneId` and `locale` so `Intl` and `Date` reflect the target region.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/mobile.rs"
+use ferridriver::options::Geolocation;
+
+let context = browser
+    .new_context()
+    .geolocation(Geolocation {
+        latitude: 48.858844,
+        longitude: 2.294351,
+        accuracy: 20.0,
+    })
+    .permissions(vec!["geolocation".into()])
+    .timezone_id("Europe/Paris")
+    .locale("fr-FR")
+    .await?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/mobile.spec.ts"
+const context = await browser.newContext({
+  geolocation: { latitude: 48.858844, longitude: 2.294351, accuracy: 20 },
+  permissions: ['geolocation'],
+  timezoneId: 'Europe/Paris',
+  locale: 'fr-FR',
+});
+```
+
+</Tab>
+</Tabs>
+
+## Color scheme, contrast, and reduced motion
+
+Override media features at context creation or dynamically on an open page:
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/mobile.rs"
+use ferridriver_test::prelude::*;
+
+let context = browser
+    .new_context()
+    .color_scheme(MediaOverride::Set("dark".into()))
+    .contrast(MediaOverride::Set("more".into()))
+    .reduced_motion(MediaOverride::Set("reduce".into()))
+    .await?;
+
+// Or toggle on an existing page
+page.emulate_media()
+    .color_scheme(MediaOverride::Set("dark".into()))
+    .await?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/mobile.spec.ts"
+const context = await browser.newContext({
+  colorScheme: 'dark',
+  contrast: 'more',
+  reducedMotion: 'reduce',
+});
+
+// Or toggle on an existing page
+await page.emulateMedia({ colorScheme: 'dark' });
+```
+
+</Tab>
+</Tabs>

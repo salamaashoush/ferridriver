@@ -1,32 +1,39 @@
-# MCP server
+---
+title: MCP Server
+description: Scripting-focused MCP server for browser automation with 13 tools, sandboxed run_script execution, WebMCP support, and isolated multi-session contexts.
+---
 
-Scripting-focused MCP server for browser automation. **Ten tools.**
-`navigate`, `connect`, `page` (session bootstrap) · `snapshot`,
-`screenshot`, `evaluate`, `search_page`, `diagnostics` (observation) ·
-`run_script` (action) · `ferridriver_extensions` (introspection).
+# MCP Server
 
-Works with any MCP client: Claude Code, Claude Desktop, Cursor, …
+Ferridriver ships a scripting-focused MCP server for browser automation with **thirteen tools**. It works with any MCP client, including Claude Code, Cursor, Claude Desktop, Windsurf, and remote HTTP clients.
 
-## Design
+- **Session & navigation (3):** `connect`, `navigate`, `page`
+- **Observation (4):** `snapshot`, `screenshot`, `evaluate`, `search_page`
+- **Diagnostics (1):** `diagnostics`
+- **Scripting (1):** `run_script`
+- **BDD (1):** `run_bdd`
+- **WebMCP (2):** `webmcp_tools`, `webmcp_call`
+- **Introspection (1):** `ferridriver_extensions`
 
-LLMs drive this server like they drive a JavaScript runtime:
+## Why thirteen tools?
 
-- **Observe** via `snapshot` (accessibility tree) or `screenshot`
-  (visual fallback).
-- **Act** via `run_script` — a single tool call that runs sandboxed
-  JavaScript against the live session. One script can navigate, fill
-  forms, click, assert, and make HTTP calls in one atomic LLM turn.
-  Multi-step flows take a single round-trip.
-- **Verify** with another `snapshot` or `evaluate`.
+Most browser MCP servers expose 58 to 69 granular action tools (`click`, `fill`, `hover`, `press_key`, `select_option`, and so on). Loading dozens of JSON schemas consumes thousands of context tokens on every turn, and chaining individual tool calls forces an LLM round-trip for every button click or form field.
 
-Browser interaction flows through `run_script` bindings (`page`,
-`context`, `request`, `browser`) — Playwright-shaped APIs over the
-ferridriver core. See [Tools](/mcp/tools) for the full script surface.
+Ferridriver flips that model so agents drive the server like a JavaScript runtime:
 
-## Running
+- **Observe** with `snapshot` (compact accessibility tree), `search_page`, or `screenshot` (visual fallback when layout or canvas matters).
+- **Act** with `run_script` — one tool call executes sandboxed JavaScript or TypeScript against live `page`, `context`, `request`, and `browser` bindings. A single turn can navigate, fill a multi-field form, assert state, and call an API without intermediate round-trips.
+- **Delegate to the page** with `webmcp_tools` and `webmcp_call` when a site exposes structured [WebMCP](/scripting/webmcp) tools directly.
+- **Verify** with another `snapshot`, `evaluate`, or `diagnostics` call.
 
-```bash
-# stdio (Claude Code, Cursor, Claude Desktop)
+:::tip Grounding agents automatically
+You can point AI agents at `/ferridriver/llms.txt` (compact documentation index) or `/ferridriver/llms-full.txt` (full reference corpus) so they load Ferridriver's scripting, locator, and test APIs without guesswork.
+:::
+
+## Running the server
+
+```bash title="terminal"
+# stdio (Claude Code, Cursor, Claude Desktop, Windsurf)
 ferridriver mcp
 
 # HTTP on port 8080
@@ -43,28 +50,27 @@ ferridriver mcp --auto-connect chrome
 ferridriver mcp --connect ws://localhost:9222/devtools/browser/...
 ```
 
-## Sessions
+## Isolated sessions
 
-All tools accept an optional `session` parameter
-(default: `"default"`). Format: `instance:context` — `instance` selects
-the browser process, `context` selects the BrowserContext within it.
-Sessions have isolated cookies, localStorage, and network state.
+Every browser tool accepts an optional `session` parameter (default: `"default"`). Sessions use the format `instance:context`, where `instance` selects the browser process (flags, proxy, DNS, profile) and `context` selects an isolated `BrowserContext` inside it with its own cookies, storage, and network state.
 
+```text title="sessions"
+session: "admin"          isolated context "admin" on the default browser instance
+session: "staging:qa"     context "qa" on browser instance "staging"
 ```
-session: "admin"          isolated context named "admin"
-session: "staging:qa"     context "qa" on Chrome instance "staging"
-```
+
+:::info Bare names are contexts
+A `session` value without a colon (`"staging"`) selects a context named `"staging"` on the `"default"` instance, not a separate browser instance. Always pass `"instance:context"` (such as `"staging:admin"`) when targeting a configured environment instance.
+:::
 
 ## Extensions
 
-JS / TS extension files can register additional MCP tools via
-`tool` and / or BDD steps via `Given` / `When` / `Then`. They run
-on the same QuickJS engine as `run_script` and BDD step bodies. See
-[`docs/extensions.md`](https://github.com/salamaashoush/ferridriver/blob/main/docs/extensions.md)
-for the authoring contract (manifest, capabilities, `allow.commands`,
-`allow.net`).
+JavaScript and TypeScript extension files can register additional MCP tools via `tool(...)` and BDD steps via `Given` / `When` / `Then`. They run on the same QuickJS engine as `run_script`, enforce JSON Schema input validation and declared capabilities, and can be hot-reloaded from disk via `ferridriver_extensions`.
+
+See [Extensions](/scripting/extensions) for the authoring contract and [Capabilities](/scripting/capabilities) for `allow.commands` and `allow.net`.
 
 ## Next
 
-- [Tools](/mcp/tools) — the 10-tool surface plus the `run_script` script API
-- [Setup](/mcp/setup) — client configuration snippets (Claude Code, Cursor, Claude Desktop)
+- [Client Setup](/mcp/setup) — configure Claude Code, Cursor, Claude Desktop, Windsurf, or remote HTTP clients
+- [Tools Reference](/mcp/tools) — parameters and behavior for all 13 built-in tools
+- [`run_script` Reference](/scripting/run-script) — globals, return payloads, and examples

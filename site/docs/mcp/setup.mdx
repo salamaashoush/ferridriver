@@ -1,0 +1,138 @@
+---
+title: MCP Client Setup
+description: Configure Ferridriver's MCP server for Claude Code, Cursor, Claude Desktop, Windsurf, Antigravity, or remote HTTP clients with bearer token authentication.
+---
+
+import { Tabs, Tab } from '@rspress/core/theme';
+
+# Client Setup
+
+Connect any MCP client to `ferridriver mcp` over stdio (local) or HTTP (remote). Make sure you have installed the `ferridriver` binary first — see [Installation](/guide/installation) for crates.io, GitHub Releases, and the installer script.
+
+## Configure your client
+
+<Tabs>
+  <Tab label="Claude Code">
+
+Register the server directly from your terminal:
+
+```bash title="terminal"
+claude mcp add ferridriver -- ferridriver mcp
+
+# Or pass backend and browser flags
+claude mcp add ferridriver -- ferridriver mcp --backend webkit --headless
+```
+
+  </Tab>
+  <Tab label="Cursor">
+
+Add Ferridriver to `.cursor/mcp.json` (project-scoped) or `~/.cursor/mcp.json` (global):
+
+```json title=".cursor/mcp.json"
+{
+  "mcpServers": {
+    "ferridriver": {
+      "command": "ferridriver",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Pass additional CLI flags in `args` when needed (for example, `["mcp", "--backend", "bidi", "--headless"]`).
+
+  </Tab>
+  <Tab label="Claude Desktop">
+
+Add Ferridriver to `claude_desktop_config.json` (macOS path: `~/Library/Application Support/Claude/claude_desktop_config.json`):
+
+```json title="claude_desktop_config.json"
+{
+  "mcpServers": {
+    "ferridriver": {
+      "command": "ferridriver",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+With custom backend flags:
+
+```json title="claude_desktop_config.json"
+{
+  "mcpServers": {
+    "ferridriver": {
+      "command": "ferridriver",
+      "args": ["mcp", "--backend", "webkit", "--headless"]
+    }
+  }
+}
+```
+
+  </Tab>
+  <Tab label="Windsurf / Antigravity">
+
+Add Ferridriver to your MCP server configuration file (for example, `~/.codeium/windsurf/mcp_config.json` or your workspace MCP config):
+
+```json title="mcp_config.json"
+{
+  "mcpServers": {
+    "ferridriver": {
+      "command": "ferridriver",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+  </Tab>
+  <Tab label="HTTP Remote">
+
+Start the server with the HTTP transport:
+
+```bash title="terminal"
+# Local loopback only (127.0.0.1)
+ferridriver mcp --transport http --port 8080
+```
+
+Point your MCP client at `http://localhost:8080/mcp`.
+
+To bind a non-loopback address and serve remote machines, pass `--host` together with a bearer token via `FERRIDRIVER_MCP_TOKEN` (or `--token`):
+
+```bash title="terminal"
+FERRIDRIVER_MCP_TOKEN="$TOKEN" ferridriver mcp \
+  --transport http \
+  --host 0.0.0.0 \
+  --port 8080
+```
+
+Clients must send `Authorization: Bearer <token>`; any missing or invalid token receives `401 Unauthorized`.
+
+  </Tab>
+</Tabs>
+
+:::warning HTTP remote security & token isolation
+The HTTP server refuses to bind a non-loopback address without `FERRIDRIVER_MCP_TOKEN` (or `--token`). Repeat `--token` or pass a comma-separated list in `FERRIDRIVER_MCP_TOKEN` to isolate multiple clients:
+
+- Each token receives its own browser instances, so one client cannot reach another client's pages or sessions.
+- Clients sharing the same token share its browsers, separated only by their `session` keys.
+- Ferridriver does not terminate TLS itself; place a TLS-terminating reverse proxy in front of `--transport http` on untrusted networks.
+:::
+
+## Install browsers
+
+Install any supported browser directly through the CLI:
+
+```bash title="terminal"
+ferridriver install chromium                  # default (Chromium)
+ferridriver install firefox                   # Firefox for WebDriver BiDi
+ferridriver install webkit                    # WebKit
+ferridriver install --with-deps chromium      # Linux: browser + system libraries
+```
+
+:::tip Existing WebKit builds
+If you already have a Playwright WebKit binary installed (`npx playwright install webkit`), you can point Ferridriver at it via the `FERRIDRIVER_WEBKIT` environment variable instead of downloading another copy.
+:::
+
+See [Installation](/guide/installation) for platform details, Linux system dependencies, and Windows notes.

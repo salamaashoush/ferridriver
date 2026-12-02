@@ -1,0 +1,184 @@
+---
+title: Login and saved auth state
+description: Sign in once, save cookies and localStorage with storageState, and reuse authenticated sessions across tests and user roles.
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# Login and saved auth state
+
+Sign in once, dump the browser storage state to disk, and reuse it across every test that needs an authenticated session. You skip repeated login flows and eliminate form-fill flakiness.
+
+## Capture the state once
+
+Save cookies and `localStorage` right after your login succeeds. Wire this up as a [global setup project](/test-runner/config) so CI refreshes the state file before authenticated suites run.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/auth.setup.rs"
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn save_auth(context: &BrowserContext, page: &Page) -> ferridriver_test::Result<()> {
+    page.goto("https://app.example.com/login").await?;
+    page.locator("#email").fill("user@example.com").await?;
+    page.locator("#password").fill("secret").await?;
+    page.locator("button[type=submit]").click().await?;
+    expect(page).timeout(5_000).to_have_url("/dashboard").await?;
+
+    std::fs::create_dir_all(".auth")?;
+    context.storage_state().path(".auth/admin.json").await?;
+    Ok(())
+}
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/auth.setup.ts"
+import { test, expect } from '@ferridriver/test';
+
+test('save admin auth state', async ({ context, page }) => {
+  await page.goto('https://app.example.com/login');
+  await page.getByLabel('Email').fill('user@example.com');
+  await page.getByLabel('Password').fill('secret');
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await expect(page).toHaveURL('/dashboard');
+
+  await context.storageState({ path: '.auth/admin.json' });
+});
+```
+
+</Tab>
+</Tabs>
+
+:::tip Standalone scripts with `@ferridriver/node`
+Outside `ferridriver test`, launch a browser directly via `chromium().launch()` from `@ferridriver/node`, sign in, and call `await context.storageState({ path: '.auth/admin.json' })`. Load it later with `await browser.newContext({ storageState: '.auth/admin.json' })`.
+:::
+
+## Reuse it everywhere
+
+Point `[test.use]` at the saved JSON file in `ferridriver.toml`. Every `BrowserContext` created by the runner starts with those cookies and `localStorage` entries already hydrated.
+
+```toml title="ferridriver.toml"
+[test.use]
+storageState = ".auth/admin.json"
+```
+
+Or pass it programmatically when creating a context manually:
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/dashboard.rs"
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn loads_authed_context(browser: &Browser) -> ferridriver_test::Result<()> {
+    let context = browser
+        .new_context()
+        .storage_state(StorageStateInput::Path(".auth/admin.json".into()))
+        .await?;
+    let page = context.new_page().await?;
+
+    page.goto("https://app.example.com/dashboard").await?;
+    expect(page.get_by_role("heading")).to_have_text("Dashboard").await?;
+    Ok(())
+}
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/dashboard.spec.ts"
+import { test, expect } from '@ferridriver/test';
+
+test.use({ storageState: '.auth/admin.json' });
+
+test('opens dashboard already signed in', async ({ page }) => {
+  await page.goto('https://app.example.com/dashboard');
+  await expect(page.getByRole('heading')).toHaveText('Dashboard');
+});
+```
+
+</Tab>
+</Tabs>
+
+## Multiple roles
+
+Store one state file per role (for example `.auth/admin.json` and `.auth/editor.json`) and assign each to a project under `[test.projects.use]`:
+
+```toml title="ferridriver.toml"
+[[test.projects]]
+name = "admin"
+[test.projects.use]
+storageState = ".auth/admin.json"
+
+[[test.projects]]
+name = "editor"
+[test.projects.use]
+storageState = ".auth/editor.json"
+```
+
+Run a single role or all roles together:
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```bash
+ferridriver rust-test --test e2e --project admin
+ferridriver rust-test --test e2e --project editor
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```bash
+ferridriver test --project admin
+ferridriver test --project editor
+```
+
+</Tab>
+</Tabs>
+
+## Detect expired state early
+
+When a cookie expires or credentials rotate, the first authenticated navigation redirects to `/login`. Catch that immediately in a `before_each` / `beforeEach` hook so failures point to stale auth rather than a missing element.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/e2e.rs"
+use ferridriver_test::prelude::*;
+
+#[before_each]
+async fn ensure_authed(page: &Page) -> ferridriver_test::Result<()> {
+    page.goto("https://app.example.com/").await?;
+    if page.url().contains("/login") {
+        return Err(TestFailure::msg("auth state expired — re-run save_auth"));
+    }
+    Ok(())
+}
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/dashboard.spec.ts"
+import { test } from '@ferridriver/test';
+
+test.beforeEach(async ({ page }) => {
+  await page.goto('https://app.example.com/');
+  if (page.url().includes('/login')) {
+    throw new Error('auth state expired — re-run auth.setup.ts');
+  }
+});
+```
+
+</Tab>
+</Tabs>
+
+:::warning Keep `.auth/` out of Git
+Saved storage state contains live session tokens and cookies. Add `.auth/` to `.gitignore` so credentials never end up in version control.
+:::
