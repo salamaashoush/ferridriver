@@ -24,6 +24,18 @@ pub(crate) struct BddArgs {
   #[arg(long, help_heading = "Selection")]
   pub tags: Option<String>,
 
+  /// Only run scenarios whose full title matches this substring/regex.
+  #[arg(long, short = 'g', visible_alias = "name", help_heading = "Selection")]
+  pub grep: Option<String>,
+
+  /// Skip scenarios whose full title matches this substring/regex.
+  #[arg(long, short = 'G', help_heading = "Selection")]
+  pub grep_invert: Option<String>,
+
+  /// Only re-run the scenarios that failed in the previous run.
+  #[arg(long, help_heading = "Selection")]
+  pub last_failed: bool,
+
   /// Run every scenario without executing a step: each step is matched
   /// against the step definitions and reported, undefined and ambiguous
   /// ones as failures (undefined only pending with `--no-strict`). No
@@ -38,6 +50,37 @@ pub(crate) struct BddArgs {
   /// listing (undefined ones only under `--strict`, the default).
   #[arg(long, help_heading = "Selection")]
   pub list: bool,
+
+  /// List all registered step definitions (built-in and custom) with their
+  /// kind, expression, and source location without running scenarios.
+  /// Supports `--format json`.
+  #[arg(long, help_heading = "Selection")]
+  pub list_steps: bool,
+
+  /// Retry count for failing scenarios.
+  #[arg(long, help_heading = "Run")]
+  pub retries: Option<u32>,
+
+  /// Per-scenario timeout in milliseconds.
+  #[arg(long, help_heading = "Run")]
+  pub timeout: Option<u64>,
+
+  /// Stop after this many failures.
+  #[arg(long, help_heading = "Run")]
+  pub max_failures: Option<u32>,
+
+  /// Run each scenario N times.
+  #[arg(long, help_heading = "Run")]
+  pub repeat_each: Option<u32>,
+
+  /// Fail the run when `@only` is present (CI guard).
+  #[arg(long, help_heading = "Run")]
+  pub forbid_only: bool,
+
+  /// Schedule scenarios in a random order; pass a seed to reproduce a
+  /// previous order.
+  #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "SEED", help_heading = "Run")]
+  pub shuffle: Option<String>,
 
   /// Treat undefined or pending steps as failures (default).
   #[arg(long, overrides_with = "no_strict", help_heading = "Gherkin")]
@@ -88,5 +131,54 @@ impl BddArgs {
       (_, true) => Some(false),
       _ => None,
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use clap::Parser;
+
+  use super::BddArgs;
+
+  #[derive(Parser)]
+  struct Wrapper {
+    #[command(flatten)]
+    bdd: BddArgs,
+  }
+
+  #[test]
+  fn parses_list_steps_and_runner_selection_flags() {
+    let parsed = Wrapper::try_parse_from([
+      "bdd",
+      "--list-steps",
+      "--name",
+      "checkout",
+      "-G",
+      "flaky",
+      "--retries",
+      "2",
+      "--timeout",
+      "15000",
+      "--max-failures",
+      "3",
+      "--repeat-each",
+      "2",
+      "--forbid-only",
+      "--last-failed",
+      "--shuffle",
+      "99",
+    ])
+    .expect("bdd flags parse");
+
+    assert!(parsed.bdd.list_steps);
+    assert_eq!(parsed.bdd.grep.as_deref(), Some("checkout"));
+    assert_eq!(parsed.bdd.grep_invert.as_deref(), Some("flaky"));
+    assert_eq!(parsed.bdd.retries, Some(2));
+    assert_eq!(parsed.bdd.timeout, Some(15000));
+    assert_eq!(parsed.bdd.max_failures, Some(3));
+    assert_eq!(parsed.bdd.repeat_each, Some(2));
+    assert!(parsed.bdd.forbid_only);
+    assert!(parsed.bdd.last_failed);
+    assert_eq!(parsed.bdd.shuffle.as_deref(), Some("99"));
   }
 }

@@ -39,6 +39,8 @@ const FERRIDRIVER_MODULE_NAMES: &[&str] = &[
   // cucumber-js published as `cucumber` until 7.0; suites written then
   // still import the old name.
   "cucumber",
+  // Drop-in `playwright-bdd` v7/v8 runtime surface.
+  "playwright-bdd",
 ];
 
 /// Specifiers ferridriver serves that are ONE module under several
@@ -285,6 +287,10 @@ pub fn register(registry: &mut ModuleRegistry) -> Result<(), String> {
   registry.register(NativeModule::new::<CucumberModule, _>(
     ["@cucumber/cucumber", "cucumber"],
     cucumber_namespace,
+  ))?;
+  registry.register(NativeModule::new::<PlaywrightBddModule, _>(
+    ["playwright-bdd"],
+    playwright_bdd_namespace,
   ))?;
   for prefix in RESERVED_PREFIXES {
     registry.reserve_prefix(*prefix);
@@ -802,5 +808,43 @@ impl ModuleDef for CucumberModule {
 
   fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> rquickjs::Result<()> {
     export_from(exports, &cucumber_namespace(ctx)?, CUCUMBER_EXPORTS)
+  }
+}
+
+/// `import { createBdd, DataTable, defineBddConfig, cucumberReporter } from 'playwright-bdd'` —
+/// drop-in `playwright-bdd` v7/v8 runtime surface, read off `ferridriver.bdd`.
+pub struct PlaywrightBddModule;
+
+const PLAYWRIGHT_BDD_EXPORTS: &[&str] = &[
+  "default",
+  "createBdd",
+  "DataTable",
+  "defineBddConfig",
+  "cucumberReporter",
+];
+
+fn playwright_bdd_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
+  let bdd_obj = fd_prop(ctx, "bdd")?.into_object();
+  let ns = Object::new(ctx.clone())?;
+  let default_obj = Object::new(ctx.clone())?;
+  for name in ["createBdd", "DataTable", "defineBddConfig", "cucumberReporter"] {
+    let v: Value<'js> = match &bdd_obj {
+      Some(o) => o.get(name)?,
+      None => Value::new_undefined(ctx.clone()),
+    };
+    ns.set(name, v.clone())?;
+    default_obj.set(name, v)?;
+  }
+  ns.set("default", default_obj)?;
+  Ok(ns)
+}
+
+impl ModuleDef for PlaywrightBddModule {
+  fn declare(decl: &Declarations<'_>) -> rquickjs::Result<()> {
+    declare_all(decl, PLAYWRIGHT_BDD_EXPORTS)
+  }
+
+  fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> rquickjs::Result<()> {
+    export_from(exports, &playwright_bdd_namespace(ctx)?, PLAYWRIGHT_BDD_EXPORTS)
   }
 }

@@ -1,9 +1,9 @@
 //! JavaScript step definitions driven by the shared `QuickJS` engine.
 //!
 //! `ferridriver-script` owns the VM and every binding (`page`,
-//! `locator`, ...); this module loads cucumber-js-shaped `.js` step
-//! files into that VM as ES modules (so shared `import './helpers.js'`
-//! works) and drives them from the Rust BDD core
+//! `locator`, ...); this module loads cucumber-js and `playwright-bdd`
+//! `.js`/`.ts` step files into that VM as ES modules (so shared
+//! `import './helpers.js'` works) and drives them from the Rust BDD core
 //! (`feature`/`scenario`/`filter`/`registry`). No matching, outline
 //! expansion or tag logic lives here.
 //!
@@ -20,21 +20,22 @@
 //! scenario that worker runs.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
+use ferridriver_script::bindings::bdd::{
+  PickleStepArg, WorkerHookWorld, set_default_timeout_if_unset, set_worker_hook_world,
+};
 use ferridriver_script::{
   CompiledBundle, CompiledBundleExt as _, HookArg, InMemoryVars, JsArg, RunContext, ScenarioSpec, ScriptAttachment,
-  ScriptEngineConfig, Session, StepOutcome, VmHandle, begin_scenario, bundle_and_compile, collect_registry,
-  drain_attachments, end_scenario, eval_bundle, invoke_hook, invoke_step, is_source_file, set_hook_world,
+  ScriptEngineConfig, Session, StepOutcome, TEST_SKIP_SENTINEL, VmHandle, begin_scenario, bundle_and_compile,
+  collect_registry, drain_attachments, end_scenario, eval_bundle, invoke_hook, invoke_step, is_source_file,
 };
 use ferridriver_test::FixturePool;
 use ferridriver_test::fixture_graph::dominant_fixture_set;
-use ferridriver_test::host::TestWorldData;
-use ferridriver_test::host::{InfoBridge, static_annotation_pairs};
-use ferridriver_test::model::{AttachmentBody, TestFixtures, TestInfo};
+use ferridriver_test::host::{InfoBridge, TestWorldData, static_annotation_pairs};
+use ferridriver_test::model::{AttachmentBody, TestFixtures, TestInfo, TestModifiers};
 use tokio::sync::OnceCell;
 
 use crate::feature::FeatureSet;
@@ -53,6 +54,11 @@ const DEFAULT_STEP_GLOBS: &[&str] = &[
   "step_definitions/**/*.js",
   "step_definitions/**/*.ts",
 ];
+
+/// Typed world state carrying the currently executing step's text into
+/// [`js_step_handler`] so `invoke_step` updates `$step.title` in-place
+/// without an extra VM round-trip.
+struct CurrentStepTitle(String);
 
 /// Status of one step in a JS-driven scenario.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,17 +87,331 @@ pub struct JsScenarioResult {
   pub tags: Vec<String>,
   pub steps: Vec<JsStepResult>,
   pub passed: bool,
+  /// True when the scenario was dynamically skipped (`this.skip()`,
+  /// `return 'skipped'`, `test.skip()`, `testInfo.skip()`) with no failure.
+  pub skipped: bool,
 }
 
-/// One registered JS hook, with the fixture chain and names its body
-/// resolves from (`bindSteps(test)` registrations; the ambient
-/// `Before`/`After` resolve from the base chain).
+/// Lifecycle point of a JS hook, used to partition hooks into dedicated
+/// pre-sorted buckets at load time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookKind {
+  BeforeAll,
+  AfterAll,
+  Before,
+  After,
+  BeforeStep,
+  AfterStep,
+}
+
+impl HookKind {
+  fn from_str(s: &str) -> Option<Self> {
+    match s {
+      "BeforeAll" => Some(Self::BeforeAll),
+      "AfterAll" => Some(Self::AfterAll),
+      "Before" => Some(Self::Before),
+      "After" => Some(Self::After),
+      "BeforeStep" => Some(Self::BeforeStep),
+      "AfterStep" => Some(Self::AfterStep),
+      _ => None,
+    }
+  }
+
+  const fn is_after(self) -> bool {
+    matches!(self, Self::AfterAll | Self::After | Self::AfterStep)
+  }
+
+  const fn default_title(self) -> &'static str {
+    match self {
+      Self::BeforeAll => "BeforeAll hook",
+      Self::AfterAll => "AfterAll hook",
+      Self::Before => "Before hook",
+      Self::After => "After hook",
+      Self::BeforeStep => "BeforeStep hook",
+      Self::AfterStep => "AfterStep hook",
+    }
+  }
+}
+
+/// One registered JS hook, with the fixture chain, names, ordering, and
+/// remapped source location captured at registration time.
 struct HookEntry {
   idx: usize,
-  kind: String,
+  name: Option<String>,
+  order: i32,
   tags: Option<TagExpression>,
   fixture_set: usize,
   requested: Option<Vec<String>>,
+  location: Option<ferridriver_test::model::StepLocation>,
+}
+
+/// Hooks partitioned by [`HookKind`], pre-sorted stably by `order`
+/// (ascending FIFO for `Before*`; descending LIFO for `After*`).
+#[derive(Default)]
+struct PartitionedHooks {
+  before_all: Vec<HookEntry>,
+  after_all: Vec<HookEntry>,
+  before: Vec<HookEntry>,
+  after: Vec<HookEntry>,
+  before_step: Vec<HookEntry>,
+  after_step: Vec<HookEntry>,
+}
+
+impl PartitionedHooks {
+  fn from_collected(hooks: &[ferridriver_script::CollectedHook], bundle: &CompiledBundle) -> anyhow::Result<Self> {
+    let mut out = Self::default();
+    for (idx, h) in hooks.iter().enumerate() {
+      let Some(kind) = HookKind::from_str(&h.hook_type) else {
+        continue;
+      };
+      let tags = match h.tags.as_deref() {
+        Some(raw) => Some(TagExpression::parse(raw).map_err(|e| {
+          anyhow::anyhow!(
+            "invalid tag expression `{raw}` on {} hook{}: {e}",
+            h.hook_type,
+            h.name.as_deref().map_or_default(|n| format!(" `{n}`"))
+          )
+        })?),
+        None => None,
+      };
+      let location = remap_js_location(bundle, h.file.as_deref(), h.line)
+        .map(|(file, line)| ferridriver_test::model::StepLocation::new(file, line));
+      let entry = HookEntry {
+        idx,
+        name: h.name.clone(),
+        order: h.order.unwrap_or(0),
+        tags,
+        fixture_set: h.fixture_set.unwrap_or(0),
+        requested: h.requested.clone(),
+        location,
+      };
+      out.bucket_mut(kind).push(entry);
+    }
+    // Stable FIFO sort for `Before*`; stable LIFO (higher order first,
+    // last-registered first on ties) for `After*`.
+    out.before_all.sort_by_key(|h| h.order);
+    out.before.sort_by_key(|h| h.order);
+    out.before_step.sort_by_key(|h| h.order);
+
+    out.after_all.sort_by_key(|h| h.order);
+    out.after_all.reverse();
+    out.after.sort_by_key(|h| h.order);
+    out.after.reverse();
+    out.after_step.sort_by_key(|h| h.order);
+    out.after_step.reverse();
+
+    Ok(out)
+  }
+
+  fn bucket(&self, kind: HookKind) -> &[HookEntry] {
+    match kind {
+      HookKind::BeforeAll => &self.before_all,
+      HookKind::AfterAll => &self.after_all,
+      HookKind::Before => &self.before,
+      HookKind::After => &self.after,
+      HookKind::BeforeStep => &self.before_step,
+      HookKind::AfterStep => &self.after_step,
+    }
+  }
+
+  fn bucket_mut(&mut self, kind: HookKind) -> &mut Vec<HookEntry> {
+    match kind {
+      HookKind::BeforeAll => &mut self.before_all,
+      HookKind::AfterAll => &mut self.after_all,
+      HookKind::Before => &mut self.before,
+      HookKind::After => &mut self.after,
+      HookKind::BeforeStep => &mut self.before_step,
+      HookKind::AfterStep => &mut self.after_step,
+    }
+  }
+
+  fn matching<'a>(&'a self, kind: HookKind, tags: Option<&[String]>) -> Vec<&'a HookEntry> {
+    let bucket = self.bucket(kind);
+    if bucket.is_empty() {
+      return Vec::new();
+    }
+    bucket
+      .iter()
+      .filter(|h| match (h.tags.as_ref(), tags) {
+        (Some(expr), Some(t)) => expr.matches(t),
+        (Some(_), None) => false,
+        (None, _) => true,
+      })
+      .collect()
+  }
+
+  fn scenario_hooks_iter(&self) -> impl Iterator<Item = &HookEntry> {
+    self
+      .before
+      .iter()
+      .chain(self.after.iter())
+      .chain(self.before_step.iter())
+      .chain(self.after_step.iter())
+  }
+}
+
+/// Outcome of running a set of hooks at one lifecycle point.
+enum HookRunOutcome {
+  Passed,
+  Skipped,
+  Pending,
+  Failed(String),
+}
+
+/// Remap a captured JS call-site `(file, line)` through the bundle's source
+/// map so diagnostics and `--list-steps` point to the original `.ts`/`.js`
+/// source line.
+fn remap_js_location(bundle: &CompiledBundle, file: Option<&str>, line: u32) -> Option<(String, u32)> {
+  let file = file?;
+  if let Some((src, src_line, _col)) = bundle.remap_frame(file, line, 0) {
+    return Some((src, src_line));
+  }
+  Some((file.to_string(), line))
+}
+
+/// Format a [`MatchError::Ambiguous`] error with an extra hint when one of the
+/// conflicting definitions is a ferridriver built-in step and another is a user
+/// JS/TS step.
+fn format_ambiguous_error(err: &MatchError) -> String {
+  let base = err.to_string();
+  if let MatchError::Ambiguous { matches, .. } = err {
+    let has_builtin = matches.iter().any(|loc| {
+      loc.file.contains("crates/ferridriver-bdd/src/steps/") || loc.file.starts_with("crates/ferridriver-bdd/")
+    });
+    let has_user = matches.iter().any(|loc| {
+      !loc.file.contains("crates/ferridriver-bdd/src/steps/") && !loc.file.starts_with("crates/ferridriver-bdd/")
+    });
+    if has_builtin && has_user {
+      return format!(
+        "{base}\n\nHint: one of the matching definitions is a ferridriver built-in step. \
+         Set `builtinSteps = false` in `[test]` to disable built-in steps."
+      );
+    }
+  }
+  base
+}
+
+/// Shared fixture-need analysis for both [`JsBddSession`] and [`StepPlanProbe`].
+fn scenario_fixtures_for(
+  fixture_sets: &[Vec<usize>],
+  hooks: &PartitionedHooks,
+  matches: &[Result<StepMatch<'_>, MatchError>],
+  tags: &[String],
+) -> Result<(usize, Vec<String>), String> {
+  let mut sets: Vec<usize> = Vec::new();
+  let mut names: Vec<String> = Vec::new();
+  let mut take = |set: usize, requested: Option<&Vec<String>>| {
+    if !sets.contains(&set) {
+      sets.push(set);
+    }
+    for n in requested.into_iter().flatten() {
+      if !names.contains(n) {
+        names.push(n.clone());
+      }
+    }
+  };
+  for m in matches.iter().flatten() {
+    if let Some(f) = &m.def.fixtures {
+      take(f.set, f.names.as_ref());
+    }
+  }
+  for hook in hooks.scenario_hooks_iter() {
+    let applies = match hook.tags.as_ref() {
+      Some(expr) => expr.matches(tags),
+      None => true,
+    };
+    if applies {
+      take(hook.fixture_set, hook.requested.as_ref());
+    }
+  }
+  let set = dominant_fixture_set(fixture_sets, &sets)?;
+  Ok((set, names))
+}
+
+fn needs_browser_for(
+  fixture_sets: &[Vec<usize>],
+  fixture_slots: &[Vec<ferridriver_test::fixture_graph::FixtureSlot>],
+  hooks: &PartitionedHooks,
+  matches: &[Result<StepMatch<'_>, MatchError>],
+  tags: &[String],
+) -> Result<bool, String> {
+  use ferridriver_test::fixture_graph::{resolution_order, resolve_dep};
+  if matches
+    .iter()
+    .flatten()
+    .any(|matched| matched.def.fixtures.as_ref().is_none_or(|f| f.names.is_none()))
+  {
+    return Ok(true);
+  }
+  for hook in hooks.scenario_hooks_iter() {
+    let applies = match hook.tags.as_ref() {
+      Some(expr) => expr.matches(tags),
+      None => true,
+    };
+    if applies && hook.requested.is_none() {
+      return Ok(true);
+    }
+  }
+  let (set, requested) = scenario_fixtures_for(fixture_sets, hooks, matches, tags)?;
+  let slots = fixture_slots.get(set).map_or(&[][..], Vec::as_slice);
+  let browser_fixture = |name: &str| matches!(name, "page" | "context" | "browser");
+  if requested
+    .iter()
+    .any(|name| browser_fixture(name) && resolve_dep(slots, name, None).is_none())
+  {
+    return Ok(true);
+  }
+  for pos in resolution_order(slots, &requested, &|_| true)? {
+    if slots[pos]
+      .deps
+      .iter()
+      .any(|name| browser_fixture(name) && resolve_dep(slots, name, Some(pos)).is_none())
+    {
+      return Ok(true);
+    }
+  }
+  Ok(false)
+}
+
+/// Snapshot of a step bundle's registrations built once at plan-construction
+/// time (no `BeforeAll`, no browser) so [`translate_features_js_with_probe`]
+/// can populate accurate per-scenario [`ferridriver_test::model::TestCase::fixture_requests`] —
+/// enabling `ContextPool` prewarming for browser scenarios while keeping
+/// pure-data scenarios browserless.
+pub struct StepPlanProbe {
+  registry: StepRegistry,
+  hooks: PartitionedHooks,
+  fixture_sets: Vec<Vec<usize>>,
+  fixture_slots: Vec<Vec<ferridriver_test::fixture_graph::FixtureSlot>>,
+}
+
+impl StepPlanProbe {
+  /// Whether `scenario` needs browser fixtures (`browser`/`context`/`page`).
+  ///
+  /// # Errors
+  ///
+  /// When the scenario mixes steps from unrelated `test.extend` chains or
+  /// has an invalid fixture dependency graph.
+  pub fn needs_browser(&self, scenario: &ScenarioExecution) -> Result<bool, String> {
+    let matches: Vec<Result<StepMatch<'_>, MatchError>> = scenario
+      .steps
+      .iter()
+      .map(|step| self.registry.find_match(&step.text))
+      .collect();
+    needs_browser_for(
+      &self.fixture_sets,
+      &self.fixture_slots,
+      &self.hooks,
+      &matches,
+      &scenario.tags,
+    )
+  }
+
+  /// Consume the probe and return its compiled [`StepRegistry`].
+  #[must_use]
+  pub fn into_registry(self) -> StepRegistry {
+    self.registry
+  }
 }
 
 /// A loaded JS step suite bound to one shared-engine session (one per
@@ -99,7 +419,7 @@ struct HookEntry {
 pub struct JsBddSession {
   session: Session,
   registry: Arc<StepRegistry>,
-  hooks: Vec<HookEntry>,
+  hooks: PartitionedHooks,
   bundle: Arc<CompiledBundle>,
   cwd: Arc<Path>,
   /// The `test.extend` chains the step bundle registered, indexed by
@@ -109,6 +429,12 @@ pub struct JsBddSession {
   /// Cucumber `--world-parameters` exposed to every scenario as
   /// `this.parameters`.
   world_parameters: serde_json::Value,
+  worker_index: u32,
+  browser_name: String,
+  project_name: Option<String>,
+  /// Weak reference to the worker's browser (when available) so `AfterAll` /
+  /// `AfterWorker` can access `{ browser }` without pinning the browser alive.
+  worker_browser: Option<Weak<ferridriver::Browser>>,
 }
 
 /// Everything a worker's step VM is built from, beyond the compiled
@@ -133,6 +459,13 @@ pub struct BddSessionSetup {
   pub isolate: ferridriver_test::config::BddIsolation,
   /// The worker the VM runs on, whose sidecar processes it shares.
   pub worker_index: Option<u32>,
+  /// Default per-step timeout (ms) from `--step-timeout` / `[test].timeout`,
+  /// seeded into the VM unless the suite called `setDefaultTimeout(...)`.
+  pub default_step_timeout_ms: Option<u64>,
+  /// Browser name exposed to worker hooks (`BeforeWorker` / `AfterWorker`).
+  pub browser_name: String,
+  /// Optional project name exposed on `$workerInfo.project.name`.
+  pub project_name: Option<String>,
 }
 
 impl Default for BddSessionSetup {
@@ -144,6 +477,9 @@ impl Default for BddSessionSetup {
       builtin_steps: true,
       isolate: ferridriver_test::config::BddIsolation::Worker,
       worker_index: None,
+      default_step_timeout_ms: None,
+      browser_name: String::new(),
+      project_name: None,
     }
   }
 }
@@ -271,6 +607,7 @@ async fn open_step(
   test_info: &TestInfo,
   feature_path: &str,
   step: &crate::scenario::ScenarioStep,
+  expression: Option<&str>,
 ) -> ferridriver_test::model::StepHandle {
   let location =
     ferridriver_test::model::StepLocation::new(feature_path.to_string(), u32::try_from(step.line).unwrap_or(0));
@@ -285,27 +622,30 @@ async fn open_step(
     "bdd_keyword": step.keyword.trim(),
     "bdd_text": step.text,
     "bdd_line": step.line,
+    "bdd_expression": expression.unwrap_or(""),
     "bdd_arguments": step.cucumber_arguments(),
   }));
   handle
 }
 
-/// Forward the scenario's queued `this.attach`/`this.log` attachments
-/// into the test result so the messages / HTML / Allure reporters
-/// surface them (the Cucumber screenshot-/text-on-failure idiom). The
-/// name is derived from the media type (Cucumber attachments are
-/// unnamed).
+/// Forward the scenario's queued `this.attach`/`this.log`/`this.link`
+/// attachments into the test result so the messages / HTML / Allure
+/// reporters surface them.
 async fn forward_attachments(test_info: &TestInfo, atts: Vec<ScriptAttachment>) {
   for a in atts {
-    let name = if a.media_type.starts_with("image/") {
-      "screenshot"
-    } else if a.media_type.starts_with("text/x.cucumber.log") {
-      "log"
-    } else {
-      "attachment"
-    };
+    let name = a.file_name.unwrap_or_else(|| {
+      if a.media_type.starts_with("image/") {
+        "screenshot".to_string()
+      } else if a.media_type.starts_with("text/x.cucumber.log") {
+        "log".to_string()
+      } else if a.media_type == "text/uri-list" {
+        "link".to_string()
+      } else {
+        "attachment".to_string()
+      }
+    });
     test_info
-      .attach(name.to_string(), a.media_type, AttachmentBody::Bytes(a.bytes))
+      .attach(name, a.media_type, AttachmentBody::Bytes(a.bytes))
       .await;
   }
 }
@@ -316,8 +656,8 @@ impl JsBddSession {
     Arc::clone(&self.registry)
   }
 
-  /// Drain attachments queued by `this.attach`/`this.log` during the
-  /// just-run scenario (clears the queue for the next scenario).
+  /// Drain attachments queued by `this.attach`/`this.log`/`this.link` during
+  /// the just-run scenario (clears the queue for the next scenario).
   pub async fn drain_attachments(&self) -> Vec<ScriptAttachment> {
     drain_attachments(&self.session.vm_handle()).await.unwrap_or_default()
   }
@@ -331,7 +671,7 @@ impl JsBddSession {
   /// As [`bundle_steps`] and [`JsBddSession::load`].
   pub async fn from_globs(globs: &[String], cwd: &Path) -> anyhow::Result<Self> {
     let bundle = bundle_steps(globs, cwd).await?;
-    Self::load(bundle, cwd, &BddSessionSetup::default()).await
+    Box::pin(Self::load(bundle, cwd, &BddSessionSetup::default())).await
   }
 
   /// Create a shared-engine session and link the precompiled bundled
@@ -342,9 +682,36 @@ impl JsBddSession {
   /// # Errors
   ///
   /// When the session cannot be created, the bundle or an extension fails to evaluate, a
-  /// registered step or parameter type is invalid, a config `use` key matches no fixture,
-  /// or a `BeforeAll` hook throws.
+  /// registered step, hook tag expression, or parameter type is invalid, a config `use`
+  /// key matches no fixture, or a `BeforeAll` hook throws.
   pub async fn load(bundle: Arc<CompiledBundle>, cwd: &Path, setup: &BddSessionSetup) -> anyhow::Result<Self> {
+    Box::pin(Self::load_with_pool(bundle, cwd, setup, None)).await
+  }
+
+  async fn resolve_before_all_browser(
+    hooks: &PartitionedHooks,
+    worker_pool: Option<&FixturePool>,
+  ) -> Option<Arc<ferridriver::Browser>> {
+    let pool = worker_pool.filter(|_| !hooks.before_all.is_empty())?;
+    let explicitly_wants_browser = hooks
+      .before_all
+      .iter()
+      .any(|h| h.requested.as_ref().is_some_and(|r| r.iter().any(|n| n == "browser")));
+    if explicitly_wants_browser {
+      pool.get::<ferridriver::Browser>("browser").await.ok()
+    } else {
+      pool
+        .scope_root(ferridriver_test::FixtureScope::Worker)
+        .and_then(|root| root.try_get_cached::<ferridriver::Browser>("browser"))
+    }
+  }
+
+  async fn load_with_pool(
+    bundle: Arc<CompiledBundle>,
+    cwd: &Path,
+    setup: &BddSessionSetup,
+    worker_pool: Option<&FixturePool>,
+  ) -> anyhow::Result<Self> {
     let world_parameters = setup.world_parameters.clone();
     let open_use_keys: &[String] = &setup.open_use_keys;
     let run_ctx = RunContext {
@@ -357,10 +724,6 @@ impl JsBddSession {
       browser: None,
       extensions: setup.extensions.to_vec(),
       host: ferridriver_script::ExtensionHost::Bdd,
-      // `[scripting]` caps threaded from resolved config by the
-      // `ferridriver bdd` entry (`set_bdd_script_caps`), exactly like
-      // the MCP server. Unset (macro/harness path with no config) ⇒
-      // locked down — the safe default.
       caps: BDD_SCRIPT_CAPS.get().cloned().unwrap_or_default(),
       session: None,
     };
@@ -375,17 +738,19 @@ impl JsBddSession {
       .await
       .map_err(|e| anyhow::anyhow!("session create: {}", e.message))?;
 
-    // Link the single bundled module (top-level Given/When/Then run).
     let vm = session.vm_handle();
     eval_bundle(&vm, &bundle)
       .await
       .map_err(|e| anyhow::anyhow!("step bundle failed to load: {}", bundle.format_error(&e)))?;
+    if let Some(timeout_ms) = setup.default_step_timeout_ms {
+      set_default_timeout_if_unset(&vm, timeout_ms)
+        .await
+        .map_err(|e| anyhow::anyhow!("seed default timeout: {}", e.message))?;
+    }
     let snapshot = collect_registry(&vm)
       .await
       .map_err(|e| anyhow::anyhow!("collect registry: {}", e.message))?;
 
-    // The chains exist now, so the config's open `use` keys can be
-    // decided — the same check the spec host runs after collection.
     if !open_use_keys.is_empty() {
       let chains: Vec<_> = (0..snapshot.fixture_sets.len())
         .map(|set| snapshot.fixture_slots(set))
@@ -395,23 +760,13 @@ impl JsBddSession {
     }
 
     let registry = step_registry(&vm, &bundle, &snapshot, setup.builtin_steps)?;
-
-    let hooks = snapshot
-      .hooks
-      .iter()
-      .enumerate()
-      .map(|(i, h)| HookEntry {
-        idx: i,
-        kind: h.hook_type.clone(),
-        tags: h.tags.as_deref().and_then(|t| TagExpression::parse(t).ok()),
-        fixture_set: h.fixture_set.unwrap_or(0),
-        requested: h.requested.clone(),
-      })
-      .collect();
-
+    let hooks = PartitionedHooks::from_collected(&snapshot.hooks, &bundle)?;
     let fixture_slots = (0..snapshot.fixture_sets.len())
       .map(|set| snapshot.fixture_slots(set))
       .collect();
+    let before_all_browser = Self::resolve_before_all_browser(&hooks, worker_pool).await;
+    let worker_browser = before_all_browser.as_ref().map(Arc::downgrade);
+
     let session = Self {
       session,
       registry: Arc::new(registry),
@@ -421,60 +776,142 @@ impl JsBddSession {
       fixture_sets: snapshot.fixture_sets,
       fixture_slots,
       world_parameters,
+      worker_index: setup.worker_index.unwrap_or(0),
+      browser_name: setup.browser_name.clone(),
+      project_name: setup.project_name.clone(),
+      worker_browser,
     };
-    // `BeforeAll` runs before any scenario exists, so it gets the
-    // world-shaped object rather than a fixture bag.
-    set_hook_world(&vm, &session.world_parameters)
+
+    if !session.hooks.before_all.is_empty() {
+      set_worker_hook_world(
+        &vm,
+        &session.world_parameters,
+        WorkerHookWorld {
+          browser: before_all_browser,
+          browser_name: session.browser_name.clone(),
+          worker_index: session.worker_index,
+          project_name: session.project_name.clone(),
+        },
+      )
       .await
       .map_err(|e| anyhow::anyhow!("world for BeforeAll: {}", e.message))?;
-    session
-      .run_hooks("BeforeAll", None, None)
-      .await
-      .map_err(|e| anyhow::anyhow!(e))?;
+      if let HookRunOutcome::Failed(msg) = session
+        .run_hooks(HookKind::BeforeAll, None, None, HookArg::default)
+        .await
+      {
+        anyhow::bail!("{msg}");
+      }
+    }
     Ok(session)
   }
 
-  /// The hooks of one kind that apply to `tags`, in run order (reverse
-  /// registration for the `After*` family, as cucumber-js does).
-  fn applicable_hooks(&self, kind: &str, tags: Option<&[String]>) -> Vec<&HookEntry> {
-    let mut hooks: Vec<&HookEntry> = self
-      .hooks
-      .iter()
-      .filter(|h| h.kind == kind)
-      .filter(|h| match (h.tags.as_ref(), tags) {
-        (Some(expr), Some(t)) => expr.matches(t),
-        (Some(_), None) => false,
-        (None, _) => true,
-      })
-      .collect();
-    if kind == "After" || kind == "AfterAll" || kind == "AfterStep" {
-      hooks.reverse();
+  /// Run matching hooks of `kind`. Checks for empty/non-matching hooks BEFORE
+  /// calling `arg_builder` (avoiding wasted allocations when no hooks match).
+  ///
+  /// For `After*` hooks, runs ALL matching hooks even if one fails and
+  /// aggregates every error. Records hook execution steps onto `test_info`
+  /// when provided.
+  async fn run_hooks(
+    &self,
+    kind: HookKind,
+    tags: Option<&[String]>,
+    test_info: Option<&TestInfo>,
+    arg_builder: impl FnOnce() -> HookArg,
+  ) -> HookRunOutcome {
+    let matched = self.hooks.matching(kind, tags);
+    if matched.is_empty() {
+      return HookRunOutcome::Passed;
     }
-    hooks
-  }
-
-  async fn run_hooks(&self, kind: &str, tags: Option<&[String]>, arg: Option<&HookArg>) -> Result<(), String> {
     let vm = self.session.vm_handle();
-    let indices: Vec<usize> = self.applicable_hooks(kind, tags).iter().map(|h| h.idx).collect();
-    for idx in indices {
-      if let Err(e) = invoke_hook(&vm, idx, arg, &self.bundle.module_name).await {
-        return Err(self.bundle.format_error(&e));
+    let arg = (!matches!(kind, HookKind::BeforeAll | HookKind::AfterAll)).then(arg_builder);
+    let is_after = kind.is_after();
+    let mut after_errors: Vec<String> = Vec::new();
+
+    for hook in matched {
+      let handle = match test_info {
+        Some(ti) => {
+          let title = hook.name.as_deref().unwrap_or_else(|| kind.default_title());
+          Some(
+            ti.begin_step_at(
+              title.to_string(),
+              ferridriver_test::model::StepCategory::Hook,
+              hook.location.clone(),
+            )
+            .await,
+          )
+        },
+        None => None,
+      };
+      match invoke_hook(&vm, hook.idx, arg.as_ref(), &self.bundle.module_name).await {
+        Ok(StepOutcome::Passed) => {
+          if let Some(h) = handle {
+            h.end(None);
+          }
+        },
+        Ok(StepOutcome::Skipped) => {
+          if let Some(h) = handle {
+            h.skip(None);
+          }
+          if !is_after {
+            return HookRunOutcome::Skipped;
+          }
+        },
+        Ok(StepOutcome::Pending) => {
+          if let Some(h) = handle {
+            h.pending(None);
+          }
+          if !is_after {
+            return HookRunOutcome::Pending;
+          }
+        },
+        Err(e) => {
+          let msg = self.bundle.format_error(&e);
+          if let Some(h) = handle {
+            h.end(Some(msg.clone()));
+          }
+          if is_after {
+            after_errors.push(msg);
+          } else {
+            return HookRunOutcome::Failed(msg);
+          }
+        },
       }
     }
-    Ok(())
+
+    if after_errors.is_empty() {
+      HookRunOutcome::Passed
+    } else {
+      HookRunOutcome::Failed(after_errors.join("\n"))
+    }
   }
 
-  /// Run-level `AfterAll` hooks (once per worker session).
+  /// Run-level `AfterAll` / `AfterWorker` hooks (once per worker session).
+  /// Runs ALL `AfterAll` hooks even if one fails.
   ///
   /// # Errors
   ///
-  /// The formatted error of the first hook that throws.
+  /// The formatted error(s) of any hook that throws.
   pub async fn after_all(&self) -> Result<(), String> {
+    if self.hooks.after_all.is_empty() {
+      return Ok(());
+    }
     let vm = self.session.vm_handle();
-    set_hook_world(&vm, &self.world_parameters)
-      .await
-      .map_err(|e| format!("world for AfterAll: {}", e.message))?;
-    self.run_hooks("AfterAll", None, None).await
+    set_worker_hook_world(
+      &vm,
+      &self.world_parameters,
+      WorkerHookWorld {
+        browser: self.worker_browser.as_ref().and_then(Weak::upgrade),
+        browser_name: self.browser_name.clone(),
+        worker_index: self.worker_index,
+        project_name: self.project_name.clone(),
+      },
+    )
+    .await
+    .map_err(|e| format!("world for AfterAll: {}", e.message))?;
+    match self.run_hooks(HookKind::AfterAll, None, None, HookArg::default).await {
+      HookRunOutcome::Failed(msg) => Err(msg),
+      HookRunOutcome::Passed | HookRunOutcome::Skipped | HookRunOutcome::Pending => Ok(()),
+    }
   }
 
   /// Resume every suspended worker-scoped fixture factory of this
@@ -490,98 +927,44 @@ impl JsBddSession {
       .map_err(|e| self.bundle.format_error(&e))
   }
 
-  /// Which fixture chain this scenario resolves against, and every name
-  /// its steps and hooks destructure off it. Auto fixtures of the chain
-  /// are added by the resolver, so they need not be listed here.
-  fn scenario_fixtures(
-    &self,
-    matches: &[Result<StepMatch<'_>, MatchError>],
-    tags: &[String],
-  ) -> Result<(usize, Vec<String>), String> {
-    let mut sets: Vec<usize> = Vec::new();
-    let mut names: Vec<String> = Vec::new();
-    let mut take = |set: usize, requested: Option<&Vec<String>>| {
-      if !sets.contains(&set) {
-        sets.push(set);
-      }
-      for n in requested.into_iter().flatten() {
-        if !names.contains(n) {
-          names.push(n.clone());
-        }
-      }
-    };
-    for m in matches.iter().flatten() {
-      if let Some(f) = &m.def.fixtures {
-        take(f.set, f.names.as_ref());
-      }
-    }
-    for kind in ["Before", "After", "BeforeStep", "AfterStep"] {
-      for hook in self.applicable_hooks(kind, Some(tags)) {
-        take(hook.fixture_set, hook.requested.as_ref());
-      }
-    }
-    let set = dominant_fixture_set(&self.fixture_sets, &sets)?;
-    Ok((set, names))
-  }
-
-  fn needs_browser(&self, scenario: &ScenarioExecution) -> Result<bool, String> {
-    use ferridriver_test::fixture_graph::{resolution_order, resolve_dep};
-    let matches: Vec<_> = scenario
+  fn match_steps(&self, scenario: &ScenarioExecution) -> Vec<Result<StepMatch<'_>, MatchError>> {
+    scenario
       .steps
       .iter()
       .map(|step| self.registry.find_match(&step.text))
-      .collect();
-    if matches
-      .iter()
-      .flatten()
-      .any(|matched| matched.def.fixtures.as_ref().is_none_or(|f| f.names.is_none()))
-    {
-      return Ok(true);
-    }
-    for kind in ["Before", "After", "BeforeStep", "AfterStep"] {
-      if self
-        .applicable_hooks(kind, Some(&scenario.tags))
-        .iter()
-        .any(|hook| hook.requested.is_none())
-      {
-        return Ok(true);
-      }
-    }
-    let (set, requested) = self.scenario_fixtures(&matches, &scenario.tags)?;
-    let slots = self.fixture_slots.get(set).map_or(&[][..], Vec::as_slice);
-    let browser_fixture = |name: &str| matches!(name, "page" | "context" | "browser");
-    if requested
-      .iter()
-      .any(|name| browser_fixture(name) && resolve_dep(slots, name, None).is_none())
-    {
-      return Ok(true);
-    }
-    for pos in resolution_order(slots, &requested, &|_| true)? {
-      if slots[pos]
-        .deps
-        .iter()
-        .any(|name| browser_fixture(name) && resolve_dep(slots, name, Some(pos)).is_none())
-      {
-        return Ok(true);
-      }
-    }
-    Ok(false)
+      .collect()
+  }
+
+  fn needs_browser_for_matches(
+    &self,
+    matches: &[Result<StepMatch<'_>, MatchError>],
+    tags: &[String],
+  ) -> Result<bool, String> {
+    needs_browser_for(&self.fixture_sets, &self.fixture_slots, &self.hooks, matches, tags)
   }
 
   /// The fixtures + `testInfo` a scenario runs against — lowered by the
   /// same core helper the Playwright-spec host uses, so a step body
   /// sees exactly what a test body sees. The `use` bag is the project's
   /// `use` block overlaid with the scenario's own `@use(...)` tags.
-  fn world_data(scenario: &ScenarioExecution, scenario_world: &BrowserWorld) -> TestWorldData {
+  fn world_data(
+    scenario: &ScenarioExecution,
+    scenario_world: &BrowserWorld,
+    cached_config_use: Option<&serde_json::Value>,
+  ) -> TestWorldData {
     let test_info = scenario_world.test_info();
-    let config_use = test_info
-      .config_snapshot
-      .as_ref()
-      .and_then(|c| serde_json::to_value(&c.browser.use_options).ok());
-    let use_options = ferridriver_test::host::merge_use_options(
-      config_use.as_ref(),
-      crate::translate::scenario_use_options(scenario).as_ref(),
-    );
+    let fallback_config_use;
+    let config_use = if let Some(cached) = cached_config_use {
+      Some(cached)
+    } else {
+      fallback_config_use = test_info
+        .config_snapshot
+        .as_ref()
+        .and_then(|c| serde_json::to_value(&c.browser.use_options).ok());
+      fallback_config_use.as_ref()
+    };
+    let use_options =
+      ferridriver_test::host::merge_use_options(config_use, crate::translate::scenario_use_options(scenario).as_ref());
     let file = scenario.feature_path.display().to_string();
     let mut world = ferridriver_test::host::world_data(ferridriver_test::host::WorldMeta {
       test_info,
@@ -602,41 +985,44 @@ impl JsBddSession {
       world.context = Some(Arc::clone(&fixtures.context));
       world.browser = Some(Arc::clone(&fixtures.browser));
     }
-    world.request = Some(Arc::new(scenario_world.request().clone()));
+    world.request = Some(scenario_world.request_arc());
     world
   }
 
   /// Execute one expanded scenario: bind its World from the fixtures,
   /// run `Before` hooks, the steps, then `After` hooks.
   pub async fn run_scenario(&self, scenario: &ScenarioExecution, world: &mut BrowserWorld) -> JsScenarioResult {
+    let matches = self.match_steps(scenario);
+    let (result, _attachments) = Box::pin(self.run_scenario_matched(scenario, world, matches, None, 0)).await;
+    result
+  }
+
+  async fn run_scenario_matched(
+    &self,
+    scenario: &ScenarioExecution,
+    world: &mut BrowserWorld,
+    matches: Vec<Result<StepMatch<'_>, MatchError>>,
+    cached_config_use: Option<&serde_json::Value>,
+    max_retries: u32,
+  ) -> (JsScenarioResult, Vec<ScriptAttachment>) {
     let vm = self.session.vm_handle();
+    let scenario_started = Instant::now();
 
     // Mirror the Rust executor: scope `world.resolve_fixture_path(...)`
     // to the feature file's directory so steps like
     // `I mock requests to "..." with fixture "mocks/page.html"` resolve
-    // relative to the feature, not the process cwd. Without this the
-    // JS-driven path resolves against cwd and every fixture-file step
-    // errors with `No such file or directory`.
+    // relative to the feature, not the process cwd.
     if let Some(dir) = scenario.feature_path.parent() {
       world.set_feature_dir(dir.to_path_buf());
     }
 
-    // Match every step up front: a scenario's fixture chain is decided
-    // by what its steps destructure, and that has to be known before
-    // the first `Before` hook runs. The matches are then consumed by
-    // the execution loop below, so no step is matched twice.
-    let matches: Vec<Result<StepMatch<'_>, MatchError>> = scenario
-      .steps
-      .iter()
-      .map(|step| self.registry.find_match(&step.text))
-      .collect();
-
-    let (fixture_set, requested) = match self.scenario_fixtures(&matches, &scenario.tags) {
-      Ok(v) => v,
-      Err(msg) => return Self::world_failure(scenario, msg),
-    };
+    let (fixture_set, requested) =
+      match scenario_fixtures_for(&self.fixture_sets, &self.hooks, &matches, &scenario.tags) {
+        Ok(v) => v,
+        Err(msg) => return (Self::world_failure(scenario, msg), Vec::new()),
+      };
     let spec = ScenarioSpec {
-      world: Self::world_data(scenario, world),
+      world: Self::world_data(scenario, world, cached_config_use),
       parameters: self.world_parameters.clone(),
       fixture_set,
       requested,
@@ -660,72 +1046,145 @@ impl JsBddSession {
       // A factory that failed halfway may have parked earlier ones at
       // their `use()`; resume them, or they leak into the next scenario
       // with nothing left holding their teardown.
-      if let Err(teardown) = end_scenario(&vm).await {
-        tracing::warn!(
-          target: "ferridriver::bdd",
-          error = %self.bundle.format_error(&teardown),
-          "fixture teardown after a failed scenario setup"
-        );
-      }
-      return Self::world_failure(scenario, message);
+      let attachments = match end_scenario(&vm).await {
+        Ok(atts) => atts,
+        Err(teardown) => {
+          tracing::warn!(
+            target: "ferridriver::bdd",
+            error = %self.bundle.format_error(&teardown),
+            "fixture teardown after a failed scenario setup"
+          );
+          Vec::new()
+        },
+      };
+      return (Self::world_failure(scenario, message), attachments);
     }
 
     let mut steps = Vec::with_capacity(scenario.steps.len());
-    let mut failed = false;
+    let (mut failed, mut skipped) = self.run_before_and_steps(world, scenario, matches, &mut steps).await;
 
-    let before_arg = HookArg {
-      name: scenario.name.clone(),
-      uri: scenario.feature_path.display().to_string(),
-      tags: scenario.tags.clone(),
-      status: "PENDING".to_string(),
-      message: None,
-    };
-    if let Err(msg) = self.run_hooks("Before", Some(&scenario.tags), Some(&before_arg)).await {
-      steps.push(JsStepResult {
-        keyword: "Before".into(),
-        text: "hook".into(),
-        line: 0,
-        duration: Duration::ZERO,
-        status: JsStepStatus::Failed(msg),
-      });
+    let (teardown_failed, attachments) = self
+      .finish_scenario(
+        &vm,
+        world,
+        scenario,
+        failed,
+        skipped,
+        scenario_started.elapsed(),
+        max_retries,
+        &mut steps,
+      )
+      .await;
+    if teardown_failed {
       failed = true;
+      skipped = false;
     }
 
-    if !failed {
-      failed = self.run_steps(world, scenario, matches, &mut steps).await;
-    }
-    if self.finish_scenario(&vm, world, scenario, failed, &mut steps).await {
-      failed = true;
-    }
-
-    // Runtime annotations into the test result, and any step a mid-step
-    // failure left open closed, exactly as the spec host does.
     bridge.flush().await;
 
-    JsScenarioResult {
-      name: scenario.name.clone(),
-      tags: scenario.tags.clone(),
-      passed: !failed,
-      steps,
+    (
+      JsScenarioResult {
+        name: scenario.name.clone(),
+        tags: scenario.tags.clone(),
+        passed: !failed && !skipped,
+        skipped,
+        steps,
+      },
+      attachments,
+    )
+  }
+
+  async fn run_before_and_steps(
+    &self,
+    world: &mut BrowserWorld,
+    scenario: &ScenarioExecution,
+    matches: Vec<Result<StepMatch<'_>, MatchError>>,
+    steps: &mut Vec<JsStepResult>,
+  ) -> (bool, bool) {
+    let test_info = Arc::clone(world.test_info());
+    let before_outcome = self
+      .run_hooks(HookKind::Before, Some(&scenario.tags), Some(&test_info), || HookArg {
+        name: scenario.name.clone(),
+        uri: scenario.feature_path.display().to_string(),
+        tags: scenario.tags.clone(),
+        status: None,
+        ..HookArg::default()
+      })
+      .await;
+
+    match before_outcome {
+      HookRunOutcome::Passed => {
+        let (steps_failed, steps_skipped) = self.run_steps(world, scenario, matches, steps).await;
+        (steps_failed, steps_skipped && !steps_failed)
+      },
+      HookRunOutcome::Skipped => {
+        self.record_skipped_steps(&test_info, scenario, steps).await;
+        (false, true)
+      },
+      HookRunOutcome::Pending => {
+        steps.push(JsStepResult {
+          keyword: "Before".into(),
+          text: "hook".into(),
+          line: 0,
+          duration: Duration::ZERO,
+          status: JsStepStatus::Pending,
+        });
+        self.record_skipped_steps(&test_info, scenario, steps).await;
+        (true, false)
+      },
+      HookRunOutcome::Failed(msg) => {
+        steps.push(JsStepResult {
+          keyword: "Before".into(),
+          text: "hook".into(),
+          line: 0,
+          duration: Duration::ZERO,
+          status: JsStepStatus::Failed(msg),
+        });
+        self.record_skipped_steps(&test_info, scenario, steps).await;
+        (true, false)
+      },
+    }
+  }
+
+  async fn record_skipped_steps(
+    &self,
+    test_info: &TestInfo,
+    scenario: &ScenarioExecution,
+    steps: &mut Vec<JsStepResult>,
+  ) {
+    let feature_path = scenario.feature_path.display().to_string();
+    for step in &scenario.steps {
+      let handle = open_step(test_info, &feature_path, step, None).await;
+      handle.skip(None);
+      steps.push(JsStepResult {
+        keyword: step.keyword.clone(),
+        text: step.text.clone(),
+        line: step.line,
+        duration: Duration::ZERO,
+        status: JsStepStatus::Skipped,
+      });
     }
   }
 
   /// Run the scenario's steps in order, each after its predecessor
   /// passed; once one does not, the rest are reported skipped. Returns
-  /// whether a step did not pass.
+  /// `(had_failure_or_pending, had_skip)`.
   async fn run_steps(
     &self,
     world: &mut BrowserWorld,
     scenario: &ScenarioExecution,
     matches: Vec<Result<StepMatch<'_>, MatchError>>,
     steps: &mut Vec<JsStepResult>,
-  ) -> bool {
+  ) -> (bool, bool) {
+    let mut stop = false;
     let mut failed = false;
+    let mut skipped = false;
     let test_info = Arc::clone(world.test_info());
     let feature_path = scenario.feature_path.display().to_string();
-    for (step, matched) in scenario.steps.iter().zip(matches) {
-      let handle = open_step(&test_info, &feature_path, step).await;
-      if failed {
+    for (step_idx, (step, matched)) in scenario.steps.iter().zip(matches).enumerate() {
+      let expression = matched.as_ref().ok().map(|m| m.def.expression.as_str());
+      let handle = open_step(&test_info, &feature_path, step, expression).await;
+      if stop {
         handle.skip(None);
         steps.push(JsStepResult {
           keyword: step.keyword.clone(),
@@ -737,8 +1196,18 @@ impl JsBddSession {
         continue;
       }
       let started = Instant::now();
-      let status = self.run_step(world, scenario, step, matched, handle).await;
-      failed = !matches!(status, JsStepStatus::Passed);
+      let status = self.run_step(world, scenario, step_idx, step, matched, handle).await;
+      match &status {
+        JsStepStatus::Passed => {},
+        JsStepStatus::Skipped => {
+          stop = true;
+          skipped = true;
+        },
+        JsStepStatus::Failed(_) | JsStepStatus::Undefined(_) | JsStepStatus::Pending => {
+          stop = true;
+          failed = true;
+        },
+      }
       steps.push(JsStepResult {
         keyword: step.keyword.clone(),
         text: step.text.clone(),
@@ -747,44 +1216,62 @@ impl JsBddSession {
         status,
       });
     }
-    failed
+    (failed, skipped)
   }
 
-  /// Run the `After` hooks, then tear the scenario's fixtures down.
-  /// Returns whether either failed.
+  /// Run the `After` hooks, then tear the scenario's fixtures down and drain
+  /// attachments in the same VM round-trip. Returns `(teardown_failed, attachments)`.
+  #[expect(
+    clippy::too_many_arguments,
+    reason = "internal scenario teardown helper threading scenario metadata and timing"
+  )]
   async fn finish_scenario(
     &self,
     vm: &VmHandle,
     world: &BrowserWorld,
     scenario: &ScenarioExecution,
     failed: bool,
+    skipped: bool,
+    elapsed: Duration,
+    max_retries: u32,
     steps: &mut Vec<JsStepResult>,
-  ) -> bool {
+  ) -> (bool, Vec<ScriptAttachment>) {
     let mut teardown_failed = false;
+    let test_info = world.test_info();
     // After hooks always run (cleanup), even on failure. Pass the
     // scenario result so `After(s => { if (s.result.status === 'FAILED')
     // ... })` works (the screenshot-on-failure idiom).
-    let after_msg = steps.iter().find_map(|s| match &s.status {
-      JsStepStatus::Failed(m) | JsStepStatus::Undefined(m) => Some(m.clone()),
-      JsStepStatus::Pending => Some(format!("pending: {}{}", s.keyword, s.text)),
-      _ => None,
-    });
-    let after_arg = HookArg {
-      name: scenario.name.clone(),
-      uri: scenario.feature_path.display().to_string(),
-      tags: scenario.tags.clone(),
-      status: if failed { "FAILED" } else { "PASSED" }.to_string(),
-      message: after_msg,
-    };
-    if let Err(msg) = self.run_hooks("After", Some(&scenario.tags), Some(&after_arg)).await {
-      world.test_info().record_step(ferridriver_test::model::RecordedStep {
-        title: "After hook".to_string(),
-        category: ferridriver_test::model::StepCategory::Hook,
-        status: ferridriver_test::model::StepStatus::Failed,
-        duration: Duration::ZERO,
-        error: Some(msg.clone()),
-        metadata: None,
-      });
+    let will_be_retried = failed && test_info.retry < max_retries;
+    let duration_ns = u64::try_from(elapsed.as_nanos()).ok();
+    let after_outcome = self
+      .run_hooks(HookKind::After, Some(&scenario.tags), Some(test_info), || {
+        let after_msg = steps.iter().find_map(|s| match &s.status {
+          JsStepStatus::Failed(m) | JsStepStatus::Undefined(m) => Some(m.clone()),
+          JsStepStatus::Pending => Some(format!("pending: {}{}", s.keyword, s.text)),
+          _ => None,
+        });
+        let status = if failed {
+          "FAILED"
+        } else if skipped {
+          "SKIPPED"
+        } else {
+          "PASSED"
+        };
+        HookArg {
+          name: scenario.name.clone(),
+          uri: scenario.feature_path.display().to_string(),
+          tags: scenario.tags.clone(),
+          status: Some(status.to_string()),
+          message: after_msg,
+          duration_ns,
+          pickle_step: None,
+          test_step_id: None,
+          will_be_retried,
+        }
+      })
+      .await;
+
+    if let HookRunOutcome::Failed(msg) = after_outcome {
       steps.push(JsStepResult {
         keyword: "After".into(),
         text: "hook".into(),
@@ -795,19 +1282,23 @@ impl JsBddSession {
       teardown_failed = true;
     }
 
-    // Teardown last: the fixture factories resume (LIFO) only once the
-    // last step and every `After` hook are done with what they set up.
-    if let Err(e) = end_scenario(vm).await {
-      steps.push(JsStepResult {
-        keyword: "Fixture".into(),
-        text: "teardown".into(),
-        line: 0,
-        duration: Duration::ZERO,
-        status: JsStepStatus::Failed(self.bundle.format_error(&e)),
-      });
-      teardown_failed = true;
-    }
-    teardown_failed
+    // Teardown last: resume fixture factories (LIFO) and drain attachments
+    // in one VM round-trip.
+    let attachments = match end_scenario(vm).await {
+      Ok(atts) => atts,
+      Err(e) => {
+        steps.push(JsStepResult {
+          keyword: "Fixture".into(),
+          text: "teardown".into(),
+          line: 0,
+          duration: Duration::ZERO,
+          status: JsStepStatus::Failed(self.bundle.format_error(&e)),
+        });
+        teardown_failed = true;
+        drain_attachments(vm).await.unwrap_or_default()
+      },
+    };
+    (teardown_failed, attachments)
   }
 
   /// Run one matched step between its `BeforeStep` and `AfterStep`
@@ -816,73 +1307,106 @@ impl JsBddSession {
     &self,
     world: &mut BrowserWorld,
     scenario: &ScenarioExecution,
+    step_idx: usize,
     step: &crate::scenario::ScenarioStep,
     matched: Result<StepMatch<'_>, MatchError>,
     step_handle: ferridriver_test::model::StepHandle,
   ) -> JsStepStatus {
-    // BeforeStep hooks — mirror the Rust executor: a failing
-    // step-scoped hook warns but never fails the step itself, and
-    // skipped steps (after a failure) get no step hooks at all.
-    let step_hook_arg = HookArg {
-      name: scenario.name.clone(),
-      uri: scenario.feature_path.display().to_string(),
-      tags: scenario.tags.clone(),
-      status: "PENDING".to_string(),
-      message: None,
-    };
-    if let Err(msg) = self
-      .run_hooks("BeforeStep", Some(&scenario.tags), Some(&step_hook_arg))
-      .await
-    {
-      tracing::warn!(step = %step.text, "BeforeStep hook failed: {msg}");
-    }
+    let step_started = Instant::now();
+    let test_info = Arc::clone(world.test_info());
+    let test_step_id = format!("step-{step_idx}");
 
-    let status = match matched {
-      // An ambiguous step is a definition bug, not a missing
-      // definition: it fails the scenario even under --no-strict,
-      // exactly as the Rust-step executor treats it.
-      Err(e @ crate::step::MatchError::Ambiguous { .. }) => JsStepStatus::Failed(e.to_string()),
-      Err(e) => {
-        // JS step authors need a JS snippet, not a Rust skeleton.
-        let snip = crate::snippet::generate_js_snippet(
-          &step.keyword,
-          &step.text,
-          step.table.is_some(),
-          step.docstring.is_some(),
-        );
-        JsStepStatus::Undefined(format!("{e}\n\nImplement with:\n\n{snip}"))
-      },
-      Ok(m) => {
-        let fut = (m.def.handler)(world, m.params, step.table.as_ref(), step.docstring.as_deref());
-        match fut.await {
-          Ok(()) => JsStepStatus::Passed,
-          Err(e) if e.pending => JsStepStatus::Pending,
-          Err(e) => JsStepStatus::Failed(e.to_string()),
+    // BeforeStep hooks — failure, skip, or pending prevents the step body
+    // from running (cucumber-js & Rust executor parity).
+    let before_outcome = self
+      .run_hooks(HookKind::BeforeStep, Some(&scenario.tags), Some(&test_info), || {
+        HookArg {
+          name: scenario.name.clone(),
+          uri: scenario.feature_path.display().to_string(),
+          tags: scenario.tags.clone(),
+          status: None,
+          message: None,
+          duration_ns: None,
+          pickle_step: Some(PickleStepArg {
+            text: step.text.clone(),
+            keyword: step.keyword.clone(),
+          }),
+          test_step_id: Some(test_step_id.clone()),
+          will_be_retried: false,
         }
+      })
+      .await;
+
+    let mut status = match before_outcome {
+      HookRunOutcome::Failed(msg) => JsStepStatus::Failed(msg),
+      HookRunOutcome::Skipped => JsStepStatus::Skipped,
+      HookRunOutcome::Pending => JsStepStatus::Pending,
+      HookRunOutcome::Passed => match matched {
+        // An ambiguous step or parameter parse error is a definition/data bug,
+        // not a missing definition: it fails the scenario even under --no-strict.
+        Err(ref e @ (MatchError::Ambiguous { .. } | MatchError::ParamParse { .. })) => {
+          JsStepStatus::Failed(format_ambiguous_error(e))
+        },
+        Err(e) => {
+          // JS step authors need a JS snippet, not a Rust skeleton.
+          let snip = crate::snippet::generate_js_snippet(
+            &step.keyword,
+            &step.text,
+            step.table.is_some(),
+            step.docstring.is_some(),
+          );
+          JsStepStatus::Undefined(format!("{e}\n\nImplement with:\n\n{snip}"))
+        },
+        Ok(m) => {
+          world.set_state(CurrentStepTitle(step.text.clone()));
+          let fut = (m.def.handler)(world, m.params, step.table.as_ref(), step.docstring.as_deref());
+          match fut.await {
+            Ok(()) => JsStepStatus::Passed,
+            Err(e) if e.is_pending() => JsStepStatus::Pending,
+            Err(e) if e.is_skipped() => JsStepStatus::Skipped,
+            Err(e) => JsStepStatus::Failed(e.to_string()),
+          }
+        },
       },
     };
-    // AfterStep hooks — always run for an executed step (even on
-    // failure), reverse registration order, warn-only on error.
-    let after_step_arg = HookArg {
-      name: scenario.name.clone(),
-      uri: scenario.feature_path.display().to_string(),
-      tags: scenario.tags.clone(),
-      status: match &status {
-        JsStepStatus::Passed => "PASSED".to_string(),
-        JsStepStatus::Pending => "PENDING".to_string(),
-        JsStepStatus::Skipped => "SKIPPED".to_string(),
-        JsStepStatus::Failed(_) | JsStepStatus::Undefined(_) => "FAILED".to_string(),
-      },
-      message: match &status {
-        JsStepStatus::Failed(m) | JsStepStatus::Undefined(m) => Some(m.clone()),
-        _ => None,
-      },
-    };
-    if let Err(msg) = self
-      .run_hooks("AfterStep", Some(&scenario.tags), Some(&after_step_arg))
-      .await
-    {
-      tracing::warn!(step = %step.text, "AfterStep hook failed: {msg}");
+
+    // AfterStep hooks — always run for an executed step (even on failure or
+    // skip), reverse registration order; hook failure fails the step.
+    let step_dur_ns = u64::try_from(step_started.elapsed().as_nanos()).ok();
+    let after_outcome = self
+      .run_hooks(HookKind::AfterStep, Some(&scenario.tags), Some(&test_info), || {
+        let status_str = match &status {
+          JsStepStatus::Passed => "PASSED",
+          JsStepStatus::Pending => "PENDING",
+          JsStepStatus::Skipped => "SKIPPED",
+          JsStepStatus::Failed(_) | JsStepStatus::Undefined(_) => "FAILED",
+        };
+        let message = match &status {
+          JsStepStatus::Failed(m) | JsStepStatus::Undefined(m) => Some(m.clone()),
+          _ => None,
+        };
+        HookArg {
+          name: scenario.name.clone(),
+          uri: scenario.feature_path.display().to_string(),
+          tags: scenario.tags.clone(),
+          status: Some(status_str.to_string()),
+          message,
+          duration_ns: step_dur_ns,
+          pickle_step: Some(PickleStepArg {
+            text: step.text.clone(),
+            keyword: step.keyword.clone(),
+          }),
+          test_step_id: Some(test_step_id),
+          will_be_retried: false,
+        }
+      })
+      .await;
+
+    if let HookRunOutcome::Failed(msg) = after_outcome {
+      status = match status {
+        JsStepStatus::Failed(prev) => JsStepStatus::Failed(format!("{prev}\nAfterStep hook failed: {msg}")),
+        _ => JsStepStatus::Failed(msg),
+      };
     }
 
     match &status {
@@ -909,6 +1433,7 @@ impl JsBddSession {
         status: JsStepStatus::Failed(message),
       }],
       passed: false,
+      skipped: false,
     }
   }
 }
@@ -928,11 +1453,7 @@ fn step_registry(
   };
   for pt in &snapshot.param_types {
     registry
-      .register_param_type(CustomParamType {
-        name: pt.name.clone(),
-        regex: pt.regexp.clone(),
-        transformer: None,
-      })
+      .register_param_type(CustomParamType::new(pt.name.clone(), pt.regexp.clone()))
       .map_err(|e| anyhow::anyhow!("defineParameterType `{}`: {}", pt.name, e))?;
   }
   for (idx, step) in snapshot.steps.iter().enumerate() {
@@ -943,9 +1464,9 @@ fn step_registry(
       _ => StepKind::Step,
     };
     let handler = js_step_handler(vm.clone(), idx, Arc::clone(bundle));
-    let loc = StepLocation {
-      file: JS_STEP_LOCATION,
-      line: 0,
+    let loc = match remap_js_location(bundle, step.file.as_deref(), step.line) {
+      Some((file, line)) => StepLocation::new(file, line),
+      None => StepLocation::new(JS_STEP_LOCATION, 0),
     };
     registry
       .register_js(
@@ -967,18 +1488,20 @@ fn step_registry(
   Ok(registry)
 }
 
-/// The step registry a worker would build from `bundle`, for matching
-/// steps without running them (`--dry-run`, `--list`). The bundle's top
-/// level is evaluated, as cucumber's dry run loads support code, but no
-/// hook runs and no browser is involved.
+/// Evaluate `bundle` in a lightweight VM (no hooks run, no browser) and return
+/// a [`StepPlanProbe`] containing the compiled [`StepRegistry`], hooks, and
+/// fixture graph needed for `--dry-run`, `--list`, `--list-steps`, and
+/// accurate per-scenario `fixture_requests` planning.
 ///
 /// # Errors
-/// When the step bundle fails to evaluate or registers an invalid step.
-pub async fn collect_step_registry(
+///
+/// When the step bundle fails to evaluate or registers an invalid step,
+/// hook tag expression, or parameter type.
+pub async fn collect_plan_probe(
   bundle: Arc<CompiledBundle>,
   cwd: &Path,
   setup: &BddSessionSetup,
-) -> anyhow::Result<StepRegistry> {
+) -> anyhow::Result<StepPlanProbe> {
   let run_ctx = RunContext {
     vars: Arc::new(InMemoryVars::new()),
     script_root: cwd.to_path_buf(),
@@ -1008,28 +1531,50 @@ pub async fn collect_step_registry(
   let snapshot = collect_registry(&vm)
     .await
     .map_err(|e| anyhow::anyhow!("collect registry: {}", e.message))?;
-  step_registry(&vm, &bundle, &snapshot, setup.builtin_steps)
+  let registry = step_registry(&vm, &bundle, &snapshot, setup.builtin_steps)?;
+  let hooks = PartitionedHooks::from_collected(&snapshot.hooks, &bundle)?;
+  let fixture_slots = (0..snapshot.fixture_sets.len())
+    .map(|set| snapshot.fixture_slots(set))
+    .collect();
+  Ok(StepPlanProbe {
+    registry,
+    hooks,
+    fixture_sets: snapshot.fixture_sets,
+    fixture_slots,
+  })
+}
+
+/// The step registry a worker would build from `bundle`, for matching
+/// steps without running them (`--dry-run`, `--list`, `--list-steps`). The
+/// bundle's top level is evaluated, as cucumber's dry run loads support code,
+/// but no hook runs and no browser is involved.
+///
+/// # Errors
+///
+/// When the step bundle fails to evaluate or registers an invalid step.
+pub async fn collect_step_registry(
+  bundle: Arc<CompiledBundle>,
+  cwd: &Path,
+  setup: &BddSessionSetup,
+) -> anyhow::Result<StepRegistry> {
+  collect_plan_probe(bundle, cwd, setup)
+    .await
+    .map(StepPlanProbe::into_registry)
 }
 
 fn js_step_handler(vm: VmHandle, idx: usize, bundle: Arc<CompiledBundle>) -> StepHandler {
-  Arc::new(move |_world, params, table, doc| {
+  Arc::new(move |world, params, table, doc| {
     let vm = vm.clone();
     let bundle = Arc::clone(&bundle);
-    let params_json: Vec<JsArg> = params.iter().map(step_param_to_jsarg).collect();
+    let params_js: Vec<JsArg> = params.iter().map(step_param_to_jsarg).collect();
     let data_table: Option<Vec<Vec<String>>> = table.map(|t| t.raw().to_vec());
     let doc_string: Option<String> = doc.map(str::to_string);
+    let step_title: Option<String> = world.get_state::<CurrentStepTitle>().map(|t| t.0.clone());
+    let source = bundle.module_name.clone();
     Box::pin(async move {
-      match invoke_step(
-        &vm,
-        idx,
-        &params_json,
-        data_table.as_deref(),
-        doc_string.as_deref(),
-        &bundle.module_name,
-      )
-      .await
-      {
-        Ok(StepOutcome::Passed | StepOutcome::Skipped) => Ok(()),
+      match invoke_step(&vm, idx, params_js, data_table, doc_string, step_title, source).await {
+        Ok(StepOutcome::Passed) => Ok(()),
+        Ok(StepOutcome::Skipped) => Err(StepError::skipped("step skipped")),
         Ok(StepOutcome::Pending) => Err(StepError::pending("step returned 'pending'")),
         Err(e) => Err(StepError::from(bundle.format_error(&e))),
       }
@@ -1039,12 +1584,22 @@ fn js_step_handler(vm: VmHandle, idx: usize, bundle: Arc<CompiledBundle>) -> Ste
 
 fn step_param_to_jsarg(p: &StepParam) -> JsArg {
   match p {
-    StepParam::String(s) | StepParam::Word(s) => JsArg::Str(s.clone()),
+    StepParam::String(s) | StepParam::Word(s) | StepParam::BigInt(s) | StepParam::BigDecimal(s) => {
+      JsArg::Str(s.clone())
+    },
     StepParam::Int(i) => JsArg::Int(*i),
     StepParam::Float(f) => JsArg::Float(*f),
-    StepParam::Custom { type_name, value } => JsArg::Custom {
+    StepParam::Custom {
+      type_name,
+      value,
+      groups,
+    } => JsArg::Custom {
       type_name: type_name.clone(),
-      raw: value.clone(),
+      groups: if groups.is_empty() {
+        vec![value.clone()]
+      } else {
+        groups.clone()
+      },
     },
     StepParam::Absent => JsArg::Null,
   }
@@ -1052,29 +1607,23 @@ fn step_param_to_jsarg(p: &StepParam) -> JsArg {
 
 // ── Per-worker session cache + TestRunner integration ────────────────
 //
-// Per-worker `OnceCell`s keyed by `worker_index`. The outer `DashMap`
-// is sharded so concurrent workers fetching their own slot don't
-// contend on a single mutex. The inner `OnceCell` is per-worker, so
-// `JsBddSession::load(...)` for worker N proceeds in parallel with
-// worker M's load — only the same worker's repeated calls collapse to
-// one init (the desired behaviour). Previous design used
-// `Mutex<HashMap>` and held the lock across `load().await`, which
-// serialised the first-scenario session load across every worker.
+// Per-worker `OnceCell`s keyed by `(worker_index, bundle_key, isolation_scope)`.
+// The outer `DashMap` is sharded so concurrent workers fetching their own slot
+// don't contend on a single mutex.
+//
+// IMPORTANT: we NEVER pin `Arc<JsBddSession>` inside the worker `FixturePool`:
+// doing so would keep every per-feature / per-scenario QuickJS VM + OS thread
+// alive until worker exit. Instead, one worker-level cleanup sentinel per
+// `(worker_index, bundle_key)` tears down whatever remains in `WORKER_SESSIONS`
+// when the worker exits, while `isolate = "feature"` evicts finished features
+// immediately and `isolate = "scenario"` tears down immediately at the end of
+// each scenario (and keys by retry attempt so retries never reuse dirty VMs).
 
 type WorkerSessionCell = OnceCell<Arc<JsBddSession>>;
-/// Keyed on the worker AND the step graph it loads.
-///
-/// Two projects can bring different `steps` globs, and a worker runs
-/// scenarios from both. Keyed on the worker alone, the second project's
-/// scenarios would silently execute against the first project's step
-/// definitions — the `OnceCell` is already initialised, so nothing
-/// fails, it just answers with the wrong registry. Projects that share
-/// a step graph still share one VM, because the key is the bundle's
-/// content.
 type WorkerSessions = DashMap<SessionKey, Arc<WorkerSessionCell>>;
 
 /// A worker, the step graph it loads, and, under `isolate`, the feature
-/// file or scenario the VM belongs to (`None` shares it across them).
+/// file or scenario+retry the VM belongs to (`None` shares it across them).
 type SessionKey = (u32, u64, Option<Arc<str>>);
 static WORKER_SESSIONS: OnceLock<WorkerSessions> = OnceLock::new();
 
@@ -1150,6 +1699,18 @@ pub async fn teardown_worker_sessions() {
   }
 }
 
+async fn teardown_worker_sessions_for(worker_index: u32, bundle_key: u64) {
+  let Some(map) = WORKER_SESSIONS.get() else { return };
+  let keys: Vec<SessionKey> = map
+    .iter()
+    .map(|entry| entry.key().clone())
+    .filter(|k| k.0 == worker_index && k.1 == bundle_key)
+    .collect();
+  for key in keys {
+    teardown_worker_session(key).await;
+  }
+}
+
 async fn teardown_worker_session(key: SessionKey) {
   let Some(map) = WORKER_SESSIONS.get() else { return };
   let Some((_, cell)) = map.remove(&key) else { return };
@@ -1163,82 +1724,114 @@ async fn teardown_worker_session(key: SessionKey) {
   }
 }
 
+#[expect(
+  clippy::too_many_arguments,
+  reason = "worker session lookup takes worker/bundle/isolation context"
+)]
 async fn worker_session(
   worker_index: u32,
   bundle: Arc<CompiledBundle>,
   bundle_key: u64,
   cwd: Arc<Path>,
-  setup: BddSessionSetup,
+  setup: &BddSessionSetup,
   fixtures: &FixturePool,
   feature: &Path,
   scenario_id: &str,
-) -> Result<Arc<JsBddSession>, String> {
+  retry: u32,
+) -> Result<(Arc<JsBddSession>, SessionKey), String> {
   let owner = fixtures
     .scope_root(ferridriver_test::FixtureScope::Worker)
     .ok_or_else(|| "BDD session requires a worker fixture scope".to_string())?;
   let map = WORKER_SESSIONS.get_or_init(DashMap::new);
-  let feature: Option<Arc<str>> = match setup.isolate {
+
+  // Register ONE lightweight worker-level teardown sentinel per
+  // `(worker_index, bundle_key)` — never pinning `Arc<JsBddSession>` on
+  // `owner`, so evicted feature/scenario VMs drop immediately.
+  let sentinel = format!("__bdd_worker_cleanup_{bundle_key}");
+  if owner.try_get_cached::<()>(&sentinel).is_none() {
+    let token = Arc::new(());
+    owner.inject(&sentinel, Arc::clone(&token));
+    owner.register_teardown(
+      &sentinel,
+      token as _,
+      Arc::new(move |_| {
+        Box::pin(async move {
+          teardown_worker_sessions_for(worker_index, bundle_key).await;
+          Ok(())
+        })
+      }),
+    );
+  }
+
+  let scope_key: Option<Arc<str>> = match setup.isolate {
     ferridriver_test::config::BddIsolation::Worker => None,
     ferridriver_test::config::BddIsolation::Feature => Some(Arc::from(feature.display().to_string())),
-    ferridriver_test::config::BddIsolation::Scenario => Some(Arc::from(scenario_id)),
+    ferridriver_test::config::BddIsolation::Scenario => Some(Arc::from(format!("{scenario_id}#retry{retry}"))),
   };
-  let mut setup = setup;
-  setup.worker_index = Some(worker_index);
-  if feature.is_some() {
-    // A worker runs one file at a time: the VM of any other file it ran
-    // is finished, so its AfterAll runs and its fixtures tear down now.
+  let mut worker_setup = setup.clone();
+  worker_setup.worker_index = Some(worker_index);
+
+  if scope_key.is_some() {
+    // A worker runs one feature/scenario at a time: any previous VM for this
+    // `(worker_index, bundle_key)` is finished, so tear it down and drop its
+    // OS thread immediately (at most 1 live VM per worker).
     let finished: Vec<SessionKey> = map
       .iter()
       .map(|entry| entry.key().clone())
-      .filter(|key| key.0 == worker_index && key.1 == bundle_key && key.2 != feature)
+      .filter(|key| key.0 == worker_index && key.1 == bundle_key && key.2 != scope_key)
       .collect();
     for key in finished {
       teardown_worker_session(key).await;
     }
   }
-  let key: SessionKey = (worker_index, bundle_key, feature);
+
+  let key: SessionKey = (worker_index, bundle_key, scope_key);
   let cell = map
     .entry(key.clone())
     .or_insert_with(|| Arc::new(OnceCell::new()))
     .clone();
-  cell
+  let session = cell
     .get_or_try_init(|| async move {
       let session = Arc::new(
-        Box::pin(JsBddSession::load(bundle, &cwd, &setup))
-          .await
-          .map_err(|e| e.to_string())?,
-      );
-      let name = format!("__bdd_session_{bundle_key}_{}", key.2.as_deref().unwrap_or_default());
-      owner.inject(&name, Arc::clone(&session));
-      owner.register_teardown(
-        &name,
-        Arc::clone(&session) as _,
-        Arc::new(move |_| {
-          let key = key.clone();
-          Box::pin(async move {
-            teardown_worker_session(key).await;
-            Ok(())
-          })
-        }),
+        Box::pin(JsBddSession::load_with_pool(
+          bundle,
+          &cwd,
+          &worker_setup,
+          Some(fixtures),
+        ))
+        .await
+        .map_err(|e| e.to_string())?,
       );
       Ok::<_, String>(session)
     })
     .await
-    .cloned()
+    .cloned()?;
+  Ok((session, key))
 }
 
 /// The world a JS scenario runs in: browser fixtures only when one of its
-/// steps or hooks needs them.
+/// pre-matched steps or applicable hooks needs them, wired with the worker's
+/// live `TestModifiers` so `test.skip()` / `test.fail()` / `test.slow()` take
+/// effect on both browser and browserless paths.
 async fn scenario_world(
   pool: &FixturePool,
   session: &JsBddSession,
-  scenario: &ScenarioExecution,
+  matches: &[Result<StepMatch<'_>, MatchError>],
+  tags: &[String],
   test_info: &Arc<TestInfo>,
   request: Arc<ferridriver::http_client::HttpClient>,
   browser_config: &ferridriver_test::config::BrowserConfig,
 ) -> Result<BrowserWorld, ferridriver_test::model::TestFailure> {
   use ferridriver_test::model::TestFailure;
-  let world = if session.needs_browser(scenario).map_err(TestFailure::msg)? {
+  let modifiers: Arc<TestModifiers> = pool
+    .get("__test_modifiers")
+    .await
+    .unwrap_or_else(|_| Arc::new(TestModifiers::default()));
+
+  let world = if session
+    .needs_browser_for_matches(matches, tags)
+    .map_err(TestFailure::msg)?
+  {
     let browser = pool
       .get("browser")
       .await
@@ -1257,20 +1850,25 @@ async fn scenario_world(
       context,
       request,
       test_info: Arc::clone(test_info),
-      modifiers: Arc::new(ferridriver_test::model::TestModifiers::default()),
+      modifiers,
       browser_config: browser_config.clone(),
       bdd_args: None,
       bdd_data_table: None,
       bdd_doc_string: None,
     })
   } else {
-    BrowserWorld::without_browser(Arc::clone(test_info), request, browser_config.clone())
+    BrowserWorld::without_browser_with_modifiers(Arc::clone(test_info), request, browser_config.clone(), modifiers)
   };
   Ok(world)
 }
 
 /// The test outcome of a finished JS scenario.
 fn scenario_verdict(result: &JsScenarioResult, strict: bool) -> Result<(), ferridriver_test::model::TestFailure> {
+  if result.skipped {
+    return Err(ferridriver_test::model::TestFailure::msg(format!(
+      "{TEST_SKIP_SENTINEL}scenario skipped"
+    )));
+  }
   if result.passed {
     return Ok(());
   }
@@ -1300,12 +1898,17 @@ fn scenario_verdict(result: &JsScenarioResult, strict: bool) -> Result<(), ferri
   Err(ferridriver_test::model::TestFailure::msg(msg))
 }
 
-/// How a feature's scenarios are scheduled. A feature with a VM of its
-/// own (`isolate = "feature"`) is one worker's, start to finish.
-fn suite_mode(is_serial: bool, isolate: ferridriver_test::config::BddIsolation) -> ferridriver_test::model::SuiteMode {
+/// How a feature's scenarios are scheduled. Respects `@serial` /
+/// `@mode:serial` / `@mode:parallel` / `@mode:default` tags, falling back to
+/// `SuiteMode::Ordered` under `isolate = "feature"` (one worker start-to-finish)
+/// or `SuiteMode::Parallel` otherwise.
+fn suite_mode(
+  tag_mode: Option<ferridriver_test::model::SuiteMode>,
+  isolate: ferridriver_test::config::BddIsolation,
+) -> ferridriver_test::model::SuiteMode {
   use ferridriver_test::model::SuiteMode;
-  if is_serial {
-    SuiteMode::Serial
+  if let Some(mode) = tag_mode {
+    mode
   } else if isolate == ferridriver_test::config::BddIsolation::Feature {
     SuiteMode::Ordered
   } else {
@@ -1322,11 +1925,26 @@ fn scenario_vm_key(scenario: &ScenarioExecution) -> Arc<str> {
   ))
 }
 
+/// Deterministic Fisher-Yates shuffle matching `translate::fisher_yates_shuffle`.
+fn fisher_yates_shuffle<T>(items: &mut [T], seed: u64) {
+  let len = items.len();
+  if len <= 1 {
+    return;
+  }
+  let mut state = seed;
+  for i in (1..len).rev() {
+    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let j = usize::try_from(z % (i as u64 + 1)).unwrap_or(i);
+    items.swap(i, j);
+  }
+}
+
 /// Translate parsed Gherkin features into a `TestPlan` whose scenarios
-/// execute through per-worker JS sessions. Reuses the core
-/// `feature`/`scenario`/`filter` expansion and the shared
-/// annotation/ordering helpers — only the per-scenario `test_fn`
-/// differs from the Rust-step path.
+/// execute through per-worker JS sessions.
 #[must_use]
 pub fn translate_features_js(
   feature_set: &FeatureSet,
@@ -1336,24 +1954,198 @@ pub fn translate_features_js(
   extensions: Arc<[ferridriver_script::ExtensionBinding]>,
   options: &crate::scenario::ExpandOptions,
 ) -> ferridriver_test::model::TestPlan {
-  use ferridriver_test::model::{ExpectedStatus, Hooks, TestCase, TestFailure, TestFn, TestSuite};
+  translate_features_js_with_probe(feature_set, config, bundle, cwd, extensions, options, None)
+}
 
-  let cwd: Arc<Path> = Arc::from(cwd);
-  let step_graph = bundle_key(bundle);
-  // Open `use` keys travel with the plan: what each one means is only
-  // decidable once a worker VM has evaluated the step bundle and its
-  // `test.extend` chains exist.
-  let setup = BddSessionSetup {
-    world_parameters: config.world_parameters.clone(),
-    open_use_keys: config.open_use_keys().into_iter().cloned().collect(),
-    extensions,
-    builtin_steps: config.builtin_steps,
-    isolate: config.isolate,
-    worker_index: None,
+struct JsPlanContext {
+  cwd: Arc<Path>,
+  bundle: Arc<CompiledBundle>,
+  step_graph: u64,
+  setup: Arc<BddSessionSetup>,
+  cached_config_use: Option<Arc<serde_json::Value>>,
+  browser_config: Arc<ferridriver_test::config::BrowserConfig>,
+  default_retries: u32,
+  strict: bool,
+}
+
+fn js_fixture_requests(scenario: &ScenarioExecution, probe: Option<&StepPlanProbe>) -> Vec<String> {
+  if probe.is_some_and(|p| p.needs_browser(scenario).unwrap_or(false)) {
+    vec!["browser", "context", "page", "test_info", "request"]
+      .into_iter()
+      .map(str::to_string)
+      .collect()
+  } else {
+    vec!["test_info".to_string(), "request".to_string()]
+  }
+}
+
+fn build_js_test_case(
+  scenario: ScenarioExecution,
+  ctx: &JsPlanContext,
+  probe: Option<&StepPlanProbe>,
+) -> ferridriver_test::model::TestCase {
+  use ferridriver_test::model::{ExpectedStatus, TestCase, TestFailure, TestFn};
+
+  let id = crate::translate::scenario_id(&scenario, crate::translate::scenario_line(&scenario));
+  let scenario_key = scenario_vm_key(&scenario);
+  let annotations = crate::translate::scenario_annotations(&scenario);
+  let use_options = crate::translate::scenario_use_options(&scenario);
+  let retries = crate::translate::scenario_retries(&scenario);
+  let timeout = crate::translate::scenario_timeout(&scenario);
+  let effective_max_retries = retries.unwrap_or(ctx.default_retries);
+  let metadata = serde_json::to_value(&scenario.source).ok();
+  let fixture_requests = js_fixture_requests(&scenario, probe);
+  let scenario = Arc::new(scenario);
+
+  let bundle = Arc::clone(&ctx.bundle);
+  let cwd = Arc::clone(&ctx.cwd);
+  let browser_config = Arc::clone(&ctx.browser_config);
+  let cached_config_use = ctx.cached_config_use.clone();
+  let bdd_strict = ctx.strict;
+  let step_graph = ctx.step_graph;
+  let setup = Arc::clone(&ctx.setup);
+
+  let test_fn: TestFn = Arc::new(move |pool: FixturePool| {
+    let scenario = Arc::clone(&scenario);
+    let scenario_key = Arc::clone(&scenario_key);
+    let bundle = Arc::clone(&bundle);
+    let cwd = Arc::clone(&cwd);
+    let browser_config = Arc::clone(&browser_config);
+    let cached_config_use = cached_config_use.clone();
+    let setup = Arc::clone(&setup);
+    Box::pin(async move {
+      let test_info: Arc<TestInfo> = pool
+        .get("test_info")
+        .await
+        .map_err(|e| TestFailure::wrap("fixture 'test_info' failed", &e))?;
+      let request = pool
+        .get("request")
+        .await
+        .map_err(|e| TestFailure::wrap("fixture 'request' failed", &e))?;
+
+      let (session, session_key) = Box::pin(worker_session(
+        test_info.worker_index,
+        bundle,
+        step_graph,
+        cwd,
+        &setup,
+        &pool,
+        &scenario.feature_path,
+        &scenario_key,
+        test_info.retry,
+      ))
+      .await
+      .map_err(|e| TestFailure::msg(format!("JS step load failed: {e}")))?;
+
+      let scenario_isolated = setup.isolate == ferridriver_test::config::BddIsolation::Scenario;
+      let matches = session.match_steps(&scenario);
+      let outcome = match scenario_world(
+        &pool,
+        &session,
+        &matches,
+        &scenario.tags,
+        &test_info,
+        request,
+        &browser_config,
+      )
+      .await
+      {
+        Ok(mut world) => {
+          let (result, attachments) = Box::pin(session.run_scenario_matched(
+            &scenario,
+            &mut world,
+            matches,
+            cached_config_use.as_deref(),
+            effective_max_retries,
+          ))
+          .await;
+          forward_attachments(&test_info, attachments).await;
+          scenario_verdict(&result, bdd_strict)
+        },
+        Err(err) => Err(err),
+      };
+
+      if scenario_isolated {
+        drop(session);
+        teardown_worker_session(session_key).await;
+      }
+      outcome
+    })
+  });
+
+  TestCase {
+    metadata,
+    id,
+    test_fn,
+    fixture_requests,
+    annotations,
+    timeout,
+    retries,
+    expected_status: ExpectedStatus::Pass,
+    use_options,
+  }
+}
+
+fn apply_scenario_order(suites: &mut [ferridriver_test::model::TestSuite], order: &str) {
+  if !order.starts_with("random") {
+    return;
+  }
+  let seed: u64 = if let Some(seed_str) = order.strip_prefix("random:") {
+    seed_str.parse().unwrap_or_else(|_| {
+      use std::hash::{Hash, Hasher};
+      let mut hasher = std::collections::hash_map::DefaultHasher::new();
+      seed_str.hash(&mut hasher);
+      hasher.finish()
+    })
+  } else {
+    std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .map_or(42, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
   };
-  let browser_config = Arc::new(config.browser.clone());
-  let mut suites = Vec::new();
+  tracing::info!("shuffling scenarios with seed {seed}");
+  for suite in suites {
+    fisher_yates_shuffle(&mut suite.tests, seed);
+  }
+}
 
+/// Like [`translate_features_js`], using an optional [`StepPlanProbe`] to
+/// populate accurate per-scenario `fixture_requests` so browser scenarios
+/// activate `ContextPool` prewarming and launch outside scenario #1's timeout
+/// budget while browserless scenarios never launch a browser.
+#[must_use]
+pub fn translate_features_js_with_probe(
+  feature_set: &FeatureSet,
+  config: &ferridriver_test::config::TestConfig,
+  bundle: &Arc<CompiledBundle>,
+  cwd: &Path,
+  extensions: Arc<[ferridriver_script::ExtensionBinding]>,
+  options: &crate::scenario::ExpandOptions,
+  probe: Option<&StepPlanProbe>,
+) -> ferridriver_test::model::TestPlan {
+  use ferridriver_test::model::{Hooks, TestSuite};
+
+  let ctx = JsPlanContext {
+    cwd: Arc::from(cwd),
+    bundle: Arc::clone(bundle),
+    step_graph: bundle_key(bundle),
+    setup: Arc::new(BddSessionSetup {
+      world_parameters: config.world_parameters.clone(),
+      open_use_keys: config.open_use_keys().into_iter().cloned().collect(),
+      extensions,
+      builtin_steps: config.builtin_steps,
+      isolate: config.isolate,
+      worker_index: None,
+      default_step_timeout_ms: Some(config.timeout),
+      browser_name: config.browser.browser.clone(),
+      project_name: config.name.clone(),
+    }),
+    cached_config_use: serde_json::to_value(&config.browser.use_options).ok().map(Arc::new),
+    browser_config: Arc::new(config.browser.clone()),
+    default_retries: config.retries,
+    strict: config.strict,
+  };
+
+  let mut suites = Vec::new();
   for feature in &feature_set.features {
     let scenarios = crate::scenario::expand_feature_with(feature, options);
     if scenarios.is_empty() {
@@ -1361,80 +2153,12 @@ pub fn translate_features_js(
     }
     let feature_name = feature.feature.name.clone();
     let feature_path = feature.path.display().to_string();
-    let is_serial = scenarios.iter().any(|s| s.tags.iter().any(|t| t == "@serial"));
-
-    let mut tests = Vec::new();
-    for scenario in scenarios {
-      // Build the immutable TestCase metadata up front, then move the
-      // scenario into an Arc so the per-invocation closure shares it via a
-      // refcount bump instead of deep-cloning the step Vec twice (mirrors
-      // the Rust-step path in `translate::translate_scenario`).
-      let id = crate::translate::scenario_id(&scenario, crate::translate::scenario_line(&scenario));
-      let scenario_key = scenario_vm_key(&scenario);
-      let annotations = crate::translate::scenario_annotations(&scenario);
-      let use_options = crate::translate::scenario_use_options(&scenario);
-      let metadata = serde_json::to_value(&scenario.source).ok();
-      let scenario = Arc::new(scenario);
-
-      let bundle = Arc::clone(bundle);
-      let cwd = Arc::clone(&cwd);
-      let browser_config = Arc::clone(&browser_config);
-      let bdd_strict = config.strict;
-      let setup = setup.clone();
-
-      let test_fn: TestFn = Arc::new(move |pool: FixturePool| {
-        let scenario = Arc::clone(&scenario);
-        let scenario_key = Arc::clone(&scenario_key);
-        let bundle = Arc::clone(&bundle);
-        let cwd = Arc::clone(&cwd);
-        let browser_config = Arc::clone(&browser_config);
-        let bdd_strict = bdd_strict;
-        let step_graph = step_graph;
-        let setup = setup.clone();
-        Box::pin(async move {
-          let test_info: Arc<TestInfo> = pool
-            .get("test_info")
-            .await
-            .map_err(|e| TestFailure::wrap("fixture 'test_info' failed", &e))?;
-          let request = pool
-            .get("request")
-            .await
-            .map_err(|e| TestFailure::wrap("fixture 'request' failed", &e))?;
-
-          let session = Box::pin(worker_session(
-            test_info.worker_index,
-            bundle,
-            step_graph,
-            cwd,
-            setup,
-            &pool,
-            &scenario.feature_path,
-            &scenario_key,
-          ))
-          .await
-          .map_err(|e| TestFailure::msg(format!("JS step load failed: {e}")))?;
-
-          let mut world = scenario_world(&pool, &session, &scenario, &test_info, request, &browser_config).await?;
-
-          let result = session.run_scenario(&scenario, &mut world).await;
-          forward_attachments(&test_info, session.drain_attachments().await).await;
-
-          scenario_verdict(&result, bdd_strict)
-        })
-      });
-
-      tests.push(TestCase {
-        metadata,
-        id,
-        test_fn,
-        fixture_requests: vec!["test_info".to_string(), "request".to_string()],
-        annotations,
-        timeout: None,
-        retries: None,
-        expected_status: ExpectedStatus::Pass,
-        use_options,
-      });
-    }
+    let tag_mode =
+      crate::translate::suite_mode_from_tags(scenarios.iter().flat_map(|s| s.tags.iter().map(String::as_str)));
+    let tests = scenarios
+      .into_iter()
+      .map(|s| build_js_test_case(s, &ctx, probe))
+      .collect();
 
     suites.push(TestSuite {
       serial_scope: None,
@@ -1443,9 +2167,11 @@ pub fn translate_features_js(
       tests,
       hooks: Hooks::default(),
       annotations: Vec::new(),
-      mode: suite_mode(is_serial, config.isolate),
+      mode: suite_mode(tag_mode, config.isolate),
     });
   }
+
+  apply_scenario_order(&mut suites, &config.order);
 
   let total_tests = suites.iter().map(|s| s.tests.len()).sum();
   ferridriver_test::model::TestPlan {
@@ -1453,5 +2179,239 @@ pub fn translate_features_js(
     suites,
     total_tests,
     shard: None,
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  async fn session_from_js(src: &str) -> JsBddSession {
+    let bundle = Arc::new(
+      ferridriver_script::compile_bundled_source(src, "steps.ts", None)
+        .await
+        .expect("compile steps"),
+    );
+    JsBddSession::load(
+      bundle,
+      Path::new("."),
+      &BddSessionSetup {
+        builtin_steps: false,
+        ..Default::default()
+      },
+    )
+    .await
+    .expect("load session")
+  }
+
+  fn dummy_world() -> BrowserWorld {
+    let test_info = Arc::new(TestInfo::new_anonymous());
+    let request = Arc::new(ferridriver::http_client::HttpClient::new(
+      ferridriver::http_client::HttpClientOptions::default(),
+    ));
+    BrowserWorld::without_browser(test_info, request, ferridriver_test::config::BrowserConfig::default())
+  }
+
+  fn simple_scenario(steps: &[(&str, &str)], tags: &[&str]) -> ScenarioExecution {
+    ScenarioExecution {
+      feature_name: "Demo".into(),
+      feature_path: PathBuf::from("demo.feature"),
+      describe_path: Vec::new(),
+      name: "demo scenario".into(),
+      tags: tags.iter().map(|t| (*t).to_string()).collect(),
+      steps: steps
+        .iter()
+        .enumerate()
+        .map(|(i, (kw, text))| crate::scenario::ScenarioStep {
+          keyword: (*kw).to_string(),
+          text: (*text).to_string(),
+          line: i + 3,
+          table: None,
+          docstring: None,
+          docstring_line: 0,
+          docstring_media_type: None,
+        })
+        .collect(),
+      location: "demo.feature:2".into(),
+      example_values: None,
+      source: crate::scenario::ScenarioSource::default(),
+    }
+  }
+
+  #[tokio::test]
+  async fn invalid_hook_tag_expression_fails_loudly_at_load() {
+    let bundle = Arc::new(
+      ferridriver_script::compile_bundled_source("Before({ tags: '((invalid' }, () => {});", "steps.ts", None)
+        .await
+        .unwrap(),
+    );
+    let err = JsBddSession::load(
+      bundle,
+      Path::new("."),
+      &BddSessionSetup {
+        builtin_steps: false,
+        ..Default::default()
+      },
+    )
+    .await
+    .err()
+    .expect("invalid tag expression must fail load");
+    assert!(err.to_string().contains("invalid tag expression"), "{err}");
+  }
+
+  #[tokio::test]
+  async fn hook_ordering_error_aggregation_and_before_step_failure() {
+    let src = r"
+      globalThis.log = [];
+      Before({ name: 'b2', order: 10 }, () => { globalThis.log.push('b2'); });
+      Before({ name: 'b1', order: -5 }, () => { globalThis.log.push('b1'); });
+      After({ name: 'a1', order: 0 }, () => { globalThis.log.push('a1'); throw new Error('after-1'); });
+      After({ name: 'a2', order: 0 }, () => { globalThis.log.push('a2'); throw new Error('after-2'); });
+      After({ name: 'a3', order: 10 }, () => { globalThis.log.push('a3'); });
+      BeforeStep({ name: 'bs-fail' }, () => { throw new Error('before-step-boom'); });
+      AfterStep({ name: 'as-run' }, () => { globalThis.log.push('after-step'); });
+      Given('a step', () => { globalThis.log.push('step-body'); });
+      Given('verify log', () => {
+        const expected = 'b1,b2,after-step,a3,a2,a1';
+        if (globalThis.log.join(',') !== expected) {
+          throw new Error('got ' + globalThis.log.join(','));
+        }
+      });
+    ";
+    let session = session_from_js(src).await;
+    let mut world = dummy_world();
+    let sc = simple_scenario(&[("Given ", "a step")], &[]);
+    let res = session.run_scenario(&sc, &mut world).await;
+    assert!(!res.passed);
+    assert!(!res.skipped);
+    // Step failed due to BeforeStep hook (not warn-only!)
+    assert!(matches!(&res.steps[0].status, JsStepStatus::Failed(m) if m.contains("before-step-boom")));
+    // Both failing After hooks ran and their errors were aggregated.
+    let after_step = res.steps.iter().find(|s| s.keyword == "After").expect("after failure");
+    match &after_step.status {
+      JsStepStatus::Failed(m) => {
+        assert!(m.contains("after-2") && m.contains("after-1"), "got: {m}");
+      },
+      other => panic!("expected Failed, got {other:?}"),
+    }
+  }
+
+  #[tokio::test]
+  async fn step_skip_stops_remaining_steps_and_propagates_skip_verdict() {
+    let src = r"
+      globalThis.ranSecond = false;
+      Given('first skips', function () { this.skip(); });
+      Then('second should not run', () => { globalThis.ranSecond = true; });
+    ";
+    let session = session_from_js(src).await;
+    let mut world = dummy_world();
+    let sc = simple_scenario(&[("Given ", "first skips"), ("Then ", "second should not run")], &[]);
+    let res = session.run_scenario(&sc, &mut world).await;
+    assert!(res.skipped);
+    assert!(!res.passed);
+    assert_eq!(res.steps[0].status, JsStepStatus::Skipped);
+    assert_eq!(res.steps[1].status, JsStepStatus::Skipped);
+    let verdict = scenario_verdict(&res, true).unwrap_err();
+    assert!(verdict.message.contains(TEST_SKIP_SENTINEL), "got: {}", verdict.message);
+  }
+
+  #[test]
+  fn step_param_to_jsarg_preserves_bigint_bigdecimal_and_multi_group_custom() {
+    assert!(matches!(
+      step_param_to_jsarg(&StepParam::BigInt("999999999999999999999".into())),
+      JsArg::Str(ref s) if s == "999999999999999999999"
+    ));
+    assert!(matches!(
+      step_param_to_jsarg(&StepParam::BigDecimal("123.4567890123456789".into())),
+      JsArg::Str(ref s) if s == "123.4567890123456789"
+    ));
+    match step_param_to_jsarg(&StepParam::Custom {
+      type_name: "range".into(),
+      value: "1..5".into(),
+      groups: vec!["1".into(), "5".into()],
+    }) {
+      JsArg::Custom { type_name, groups } => {
+        assert_eq!(type_name, "range");
+        assert_eq!(groups, vec!["1", "5"]);
+      },
+      other => panic!("expected Custom, got {other:?}"),
+    }
+  }
+
+  #[test]
+  fn ambiguous_step_colliding_with_builtin_includes_hint() {
+    let err = MatchError::Ambiguous {
+      text: "I navigate to \"/\"".into(),
+      matches: vec![
+        StepLocation::new("crates/ferridriver-bdd/src/steps/navigation.rs", 20),
+        StepLocation::new("steps/nav.ts", 5),
+      ],
+      expressions: vec!["I navigate to {string}".into(), "I navigate to {string}".into()],
+    };
+    let formatted = format_ambiguous_error(&err);
+    assert!(formatted.contains("builtinSteps = false"), "{formatted}");
+  }
+
+  #[tokio::test]
+  async fn translate_features_js_wires_tags_order_and_probe_fixture_requests() {
+    let gherkin = r"
+@mode:serial
+Feature: Wiring
+  @retries:2 @timeout:45000
+  Scenario: Data only
+    Given data step
+
+  Scenario: Needs browser
+    Given browser step
+";
+    let feature_set = FeatureSet::parse_text(gherkin).unwrap();
+    let src = r"
+      import { createBdd } from 'playwright-bdd';
+      const { Given } = createBdd();
+      Given('data step', async () => {});
+      Given('browser step', async ({ page }) => { void page; });
+    ";
+    let bundle = Arc::new(
+      ferridriver_script::compile_bundled_source(src, "steps.ts", None)
+        .await
+        .unwrap(),
+    );
+    let setup = BddSessionSetup {
+      builtin_steps: false,
+      ..Default::default()
+    };
+    let probe = collect_plan_probe(Arc::clone(&bundle), Path::new("."), &setup)
+      .await
+      .unwrap();
+    let cfg = ferridriver_test::config::TestConfig {
+      builtin_steps: false,
+      order: "random:42".into(),
+      ..ferridriver_test::config::TestConfig::default()
+    };
+
+    let plan = translate_features_js_with_probe(
+      &feature_set,
+      &cfg,
+      &bundle,
+      Path::new("."),
+      Arc::from([]),
+      &crate::scenario::ExpandOptions::default(),
+      Some(&probe),
+    );
+    assert_eq!(plan.suites.len(), 1);
+    assert_eq!(plan.suites[0].mode, ferridriver_test::model::SuiteMode::Serial);
+    let data_tc = plan.suites[0].tests.iter().find(|t| t.id.name == "Data only").unwrap();
+    assert_eq!(data_tc.retries, Some(2));
+    assert_eq!(data_tc.timeout, Some(Duration::from_secs(45)));
+    assert!(!data_tc.fixture_requests.iter().any(|f| f == "browser"));
+    assert!(!data_tc.fixture_requests.iter().any(|f| f == "page"));
+
+    let browser_tc = plan.suites[0]
+      .tests
+      .iter()
+      .find(|t| t.id.name == "Needs browser")
+      .unwrap();
+    assert!(browser_tc.fixture_requests.iter().any(|f| f == "browser"));
+    assert!(browser_tc.fixture_requests.iter().any(|f| f == "page"));
   }
 }
