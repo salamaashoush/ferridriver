@@ -1,13 +1,81 @@
 //! Cucumber Messages reporter: NDJSON event stream per the Cucumber Messages protocol.
 
-use std::io::Write;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
 use crate::reporter::{Reporter, ReporterEvent};
 
 pub struct CucumberMessagesReporter {
   output_path: PathBuf,
-  messages: Vec<serde_json::Value>,
+  writer: Option<BufWriter<File>>,
+  write_error: Option<std::io::Error>,
+}
+
+// ── Wire envelopes ──
+
+#[derive(serde::Serialize)]
+struct Timestamp {
+  seconds: u64,
+  nanos: u32,
+}
+
+#[derive(serde::Serialize)]
+enum Envelope<'a> {
+  #[serde(rename = "testRunStarted")]
+  RunStarted(TestRunStarted),
+  #[serde(rename = "testCaseStarted")]
+  CaseStarted(TestCaseStarted<'a>),
+  #[serde(rename = "testStepFinished")]
+  StepFinished(TestStepFinished<'a>),
+  #[serde(rename = "testCaseFinished")]
+  CaseFinished(TestCaseFinished<'a>),
+  #[serde(rename = "testRunFinished")]
+  RunFinished(TestRunFinished),
+}
+
+#[derive(serde::Serialize)]
+struct TestRunStarted {
+  timestamp: Timestamp,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TestCaseStarted<'a> {
+  id: &'a str,
+  test_case_id: &'a str,
+  attempt: u32,
+  timestamp: Timestamp,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TestStepFinished<'a> {
+  test_step_id: &'a str,
+  test_case_started_id: &'a str,
+  test_step_result: TestStepResult<'a>,
+  timestamp: Timestamp,
+}
+
+#[derive(serde::Serialize)]
+struct TestStepResult<'a> {
+  status: &'static str,
+  duration: Timestamp,
+  message: Option<&'a str>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TestCaseFinished<'a> {
+  test_case_started_id: &'a str,
+  timestamp: Timestamp,
+  will_be_retried: bool,
+}
+
+#[derive(serde::Serialize)]
+struct TestRunFinished {
+  timestamp: Timestamp,
+  success: bool,
 }
 
 impl CucumberMessagesReporter {
@@ -15,7 +83,43 @@ impl CucumberMessagesReporter {
   pub fn new(output_path: PathBuf) -> Self {
     Self {
       output_path,
-      messages: Vec::new(),
+      writer: None,
+      write_error: None,
+    }
+  }
+
+  fn ensure_writer(&mut self) -> Option<&mut BufWriter<File>> {
+    if self.write_error.is_some() {
+      return None;
+    }
+    if self.writer.is_none() {
+      if let Some(parent) = self.output_path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(err) = std::fs::create_dir_all(parent)
+      {
+        self.write_error = Some(err);
+        return None;
+      }
+      match File::create(&self.output_path) {
+        Ok(file) => self.writer = Some(BufWriter::new(file)),
+        Err(err) => {
+          self.write_error = Some(err);
+          return None;
+        },
+      }
+    }
+    self.writer.as_mut()
+  }
+
+  fn write_envelope(&mut self, envelope: &Envelope<'_>) {
+    let Some(writer) = self.ensure_writer() else {
+      return;
+    };
+    let result = serde_json::to_writer(&mut *writer, envelope)
+      .map_err(std::io::Error::from)
+      .and_then(|()| writer.write_all(b"\n"));
+    if let Err(err) = result {
+      self.write_error = Some(err);
     }
   }
 }
@@ -25,13 +129,12 @@ impl Reporter for CucumberMessagesReporter {
   async fn on_event(&mut self, event: &ReporterEvent) {
     match event {
       ReporterEvent::TestStarted { test_id, attempt, .. } => {
-        self.messages.push(serde_json::json!({
-          "testCaseStarted": {
-            "id": test_id.execution_key(),
-            "testCaseId": test_id.execution_key(),
-            "attempt": attempt,
-            "timestamp": timestamp_now(),
-          }
+        let key = test_id.execution_key();
+        self.write_envelope(&Envelope::CaseStarted(TestCaseStarted {
+          id: &key,
+          test_case_id: &key,
+          attempt: *attempt,
+          timestamp: timestamp_now(),
         }));
       },
       ReporterEvent::StepFinished(event) => {
@@ -39,44 +142,42 @@ impl Reporter for CucumberMessagesReporter {
           return;
         }
         let status = if event.error.is_some() { "FAILED" } else { "PASSED" };
-        self.messages.push(serde_json::json!({
-          "testStepFinished": {
-            "testStepId": event.step_id,
-            "testCaseStartedId": event.test_id.execution_key(),
-            "testStepResult": {
-              "status": status,
-              "duration": { "seconds": event.duration.as_secs(), "nanos": event.duration.subsec_nanos() },
-              "message": event.error,
+        let key = event.test_id.execution_key();
+        self.write_envelope(&Envelope::StepFinished(TestStepFinished {
+          test_step_id: &event.step_id,
+          test_case_started_id: &key,
+          test_step_result: TestStepResult {
+            status,
+            duration: Timestamp {
+              seconds: event.duration.as_secs(),
+              nanos: event.duration.subsec_nanos(),
             },
-            "timestamp": timestamp_now(),
-          }
+            message: event.error.as_deref(),
+          },
+          timestamp: timestamp_now(),
         }));
       },
       ReporterEvent::TestFinished { outcome } => {
-        let test_id = &outcome.test_id;
+        let key = outcome.test_id.execution_key();
         // `willBeRetried` is about *this* attempt: only a failure with
         // attempts left is retried. Reporting it for a passing test made
         // every scenario look flaky to a Cucumber consumer.
         let will_be_retried = outcome.status.is_failure() && outcome.attempt < outcome.max_attempts;
-        self.messages.push(serde_json::json!({
-          "testCaseFinished": {
-            "testCaseStartedId": test_id.execution_key(),
-            "timestamp": timestamp_now(),
-            "willBeRetried": will_be_retried,
-          }
+        self.write_envelope(&Envelope::CaseFinished(TestCaseFinished {
+          test_case_started_id: &key,
+          timestamp: timestamp_now(),
+          will_be_retried,
         }));
       },
       ReporterEvent::RunStarted { .. } => {
-        self
-          .messages
-          .push(serde_json::json!({ "testRunStarted": { "timestamp": timestamp_now() } }));
+        self.write_envelope(&Envelope::RunStarted(TestRunStarted {
+          timestamp: timestamp_now(),
+        }));
       },
       ReporterEvent::RunFinished { failed, status, .. } => {
-        self.messages.push(serde_json::json!({
-          "testRunFinished": {
-            "timestamp": timestamp_now(),
-            "success": *failed == 0 && *status == crate::reporter::RunStatus::Passed,
-          }
+        self.write_envelope(&Envelope::RunFinished(TestRunFinished {
+          timestamp: timestamp_now(),
+          success: *failed == 0 && *status == crate::reporter::RunStatus::Passed,
         }));
       },
       _ => {},
@@ -84,24 +185,34 @@ impl Reporter for CucumberMessagesReporter {
   }
 
   async fn finalize(&mut self) -> ferridriver::error::Result<()> {
-    if let Some(parent) = self.output_path.parent() {
-      std::fs::create_dir_all(parent)?;
+    if let Some(err) = self.write_error.take() {
+      return Err(err.into());
     }
-    let mut file = std::fs::File::create(&self.output_path)?;
-    for msg in &self.messages {
-      serde_json::to_writer(&mut file, msg)?;
-      writeln!(file)?;
+    // Empty runs (0 events) still produce the output file cleanly.
+    if self.writer.is_none() {
+      if let Some(parent) = self.output_path.parent()
+        && !parent.as_os_str().is_empty()
+      {
+        std::fs::create_dir_all(parent)?;
+      }
+      self.writer = Some(BufWriter::new(File::create(&self.output_path)?));
+    }
+    if let Some(writer) = self.writer.as_mut() {
+      writer.flush()?;
     }
     tracing::info!("Cucumber Messages written to {}", self.output_path.display());
     Ok(())
   }
 }
 
-fn timestamp_now() -> serde_json::Value {
+fn timestamp_now() -> Timestamp {
   let d = std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)
     .unwrap_or_default();
-  serde_json::json!({ "seconds": d.as_secs(), "nanos": d.subsec_nanos() })
+  Timestamp {
+    seconds: d.as_secs(),
+    nanos: d.subsec_nanos(),
+  }
 }
 
 #[cfg(test)]
@@ -273,5 +384,92 @@ mod tests {
     assert_eq!(result["status"], "PASSED");
     assert_eq!(result["duration"]["seconds"], 1);
     assert_eq!(result["duration"]["nanos"], 500_000_000_u64);
+  }
+
+  #[tokio::test]
+  async fn empty_run_creates_an_empty_ndjson_file() {
+    let dir = scoped("messages-empty");
+    let path = dir.0.join("nested").join("empty.ndjson");
+    let mut reporter = CucumberMessagesReporter::new(path.clone());
+    reporter.finalize().await.expect("finalize");
+
+    assert!(path.exists(), "empty run still creates output file");
+    assert_eq!(messages_of(&path), Vec::<serde_json::Value>::new());
+  }
+
+  #[tokio::test]
+  async fn full_lifecycle_streams_expected_ndjson_schema() {
+    let dir = scoped("messages-lifecycle");
+    let path = dir.0.join("nested").join("stream.ndjson");
+    let mut reporter = CucumberMessagesReporter::new(path.clone());
+    let outcome = scenario("signs in", TestStatus::Failed, Vec::new());
+    let test_id = outcome.test_id.clone();
+    let expected_key = test_id.execution_key();
+
+    reporter
+      .on_event(&ReporterEvent::RunStarted {
+        total_tests: 1,
+        num_workers: 1,
+        metadata: serde_json::Value::Null,
+        start_time: std::time::SystemTime::UNIX_EPOCH,
+        preamble: Arc::new(crate::reporter::api::RunPreamble::empty()),
+      })
+      .await;
+    reporter
+      .on_event(&ReporterEvent::TestStarted {
+        test_id: test_id.clone(),
+        project: String::new(),
+        attempt: 0,
+        worker_id: 0,
+      })
+      .await;
+    // Invisible step should not produce an envelope.
+    reporter
+      .on_event(&ReporterEvent::StepFinished(Arc::new(
+        crate::reporter::StepFinishedEvent {
+          project: String::new(),
+          test_id: test_id.clone(),
+          step_id: "hidden".into(),
+          title: "internal".into(),
+          category: StepCategory::PwApi,
+          duration: Duration::from_millis(5),
+          error: None,
+          metadata: None,
+          annotations: Vec::new(),
+        },
+      )))
+      .await;
+    reporter
+      .on_event(&ReporterEvent::StepFinished(Arc::new(
+        crate::reporter::StepFinishedEvent {
+          project: String::new(),
+          test_id: test_id.clone(),
+          step_id: "s-fail".into(),
+          title: "Then it works".into(),
+          category: StepCategory::TestStep,
+          duration: Duration::from_millis(250),
+          error: Some("boom".into()),
+          metadata: None,
+          annotations: Vec::new(),
+        },
+      )))
+      .await;
+    reporter.on_event(&ReporterEvent::TestFinished { outcome }).await;
+    reporter.on_event(&run_finished(1, RunStatus::Failed)).await;
+    reporter.finalize().await.expect("finalize");
+
+    let msgs = messages_of(&path);
+    assert_eq!(msgs.len(), 5);
+    assert!(msgs[0]["testRunStarted"]["timestamp"]["seconds"].is_u64());
+    assert_eq!(msgs[1]["testCaseStarted"]["id"], expected_key);
+    assert_eq!(msgs[1]["testCaseStarted"]["testCaseId"], expected_key);
+    assert_eq!(msgs[1]["testCaseStarted"]["attempt"], 0);
+    assert_eq!(msgs[2]["testStepFinished"]["testStepId"], "s-fail");
+    assert_eq!(msgs[2]["testStepFinished"]["testCaseStartedId"], expected_key);
+    assert_eq!(msgs[2]["testStepFinished"]["testStepResult"]["status"], "FAILED");
+    assert_eq!(msgs[2]["testStepFinished"]["testStepResult"]["message"], "boom");
+    assert_eq!(msgs[3]["testCaseFinished"]["testCaseStartedId"], expected_key);
+    assert_eq!(msgs[3]["testCaseFinished"]["willBeRetried"], false);
+    assert_eq!(msgs[4]["testRunFinished"]["success"], false);
   }
 }

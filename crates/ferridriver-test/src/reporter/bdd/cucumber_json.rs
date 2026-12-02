@@ -12,11 +12,13 @@
 //! translator. A test with none is still reported, with the fields it
 //! cannot know left at their empty defaults.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use base64::Engine;
+use rustc_hash::FxHashMap;
 
-use crate::model::{AttachmentBody, StepCategory, StepStatus, TestOutcome, TestStep};
+use crate::model::{Attachment, AttachmentBody, StepCategory, StepStatus, TestOutcome, TestStep};
 use crate::reporter::{Reporter, ReporterEvent};
 
 /// Playwright's title separator, which `playwright-bdd` uses to join a
@@ -26,10 +28,12 @@ const PROJECT_SEPARATOR: &str = " \u{203a} ";
 pub struct CucumberJsonReporter {
   output_path: PathBuf,
   features: Vec<CucumberFeature>,
-  /// `(project, uri)` of each feature entry, in the order they were
-  /// first seen. The KEY is not the feature name: two projects running
-  /// one feature file are two entries, and two files may share a name.
-  keys: Vec<(String, String)>,
+  /// Two-level `(project -> uri -> index)` map into `self.features`.
+  /// The key is not the feature name: two projects running one feature
+  /// file are two entries, and two files may share a name. Splitting the
+  /// key into two levels lets lookups by `(&str, &str)` run in O(1) with
+  /// zero `String` allocations on hit.
+  key_index: FxHashMap<String, FxHashMap<String, usize>>,
   options: Options,
 }
 
@@ -172,7 +176,7 @@ impl CucumberJsonReporter {
     Self {
       output_path,
       features: Vec::new(),
-      keys: Vec::new(),
+      key_index: FxHashMap::default(),
       options: Options {
         skip_attachments: true,
         ..Options::default()
@@ -204,10 +208,9 @@ impl CucumberJsonReporter {
 
   /// The feature entry for this outcome, created on first sight.
   fn feature_for(&mut self, outcome: &TestOutcome, source: &Source) -> usize {
-    let project = outcome.project_name.clone();
-    let uri = outcome.test_id.file.clone();
-    let key = (project.clone(), uri.clone());
-    if let Some(index) = self.keys.iter().position(|existing| *existing == key) {
+    let project = outcome.project_name.as_str();
+    let uri = outcome.test_id.file.as_str();
+    if let Some(&index) = self.key_index.get(project).and_then(|by_uri| by_uri.get(uri)) {
       return index;
     }
     let feature_name = if source.feature_name.is_empty() {
@@ -215,8 +218,16 @@ impl CucumberJsonReporter {
     } else {
       source.feature_name.clone()
     };
-    let qualified = name_with_project(&project, &feature_name);
-    self.keys.push(key);
+    let qualified = name_with_project(project, &feature_name);
+    let index = self.features.len();
+    let uri_owned = uri.to_owned();
+    if let Some(by_uri) = self.key_index.get_mut(project) {
+      by_uri.insert(uri_owned.clone(), index);
+    } else {
+      let mut by_uri = FxHashMap::default();
+      by_uri.insert(uri_owned.clone(), index);
+      self.key_index.insert(project.to_owned(), by_uri);
+    }
     self.features.push(CucumberFeature {
       description: source.feature_description.clone(),
       elements: Vec::new(),
@@ -233,10 +244,10 @@ impl CucumberJsonReporter {
         feature_name
       },
       tags: source.feature_tags.iter().cloned().map(SourceTag::into_tag).collect(),
-      uri,
-      metadata: self.metadata(&project),
+      uri: uri_owned,
+      metadata: self.metadata(project),
     });
-    self.features.len() - 1
+    index
   }
 
   fn metadata(&self, project: &str) -> Option<serde_json::Value> {
@@ -266,6 +277,11 @@ impl CucumberJsonReporter {
   }
 
   fn steps(&self, outcome: &TestOutcome) -> Vec<CucumberStep> {
+    let attachments_by_step = if self.options.skip_attachments || outcome.attachments.is_empty() {
+      FxHashMap::default()
+    } else {
+      index_attachments(outcome)
+    };
     let mut steps = Vec::new();
     // Cucumber calls every hook before the first real step "Before" and
     // every one after it "After".
@@ -274,23 +290,26 @@ impl CucumberJsonReporter {
       match step.category {
         StepCategory::TestStep => {
           before_hooks = false;
-          steps.push(self.visible_step(step, outcome));
+          steps.push(self.visible_step(step, &attachments_by_step));
         },
-        StepCategory::Hook => steps.push(self.hook_step(step, before_hooks, outcome)),
+        StepCategory::Hook => steps.push(self.hook_step(step, before_hooks, &attachments_by_step)),
         _ => {},
       }
     }
     steps
   }
 
-  fn visible_step(&self, step: &TestStep, outcome: &TestOutcome) -> CucumberStep {
+  fn visible_step(&self, step: &TestStep, attachments_by_step: &FxHashMap<&str, Vec<&Attachment>>) -> CucumberStep {
     CucumberStep {
-      arguments: Some(meta_value(step, "bdd_arguments").unwrap_or_else(|| serde_json::json!([]))),
-      embeddings: self.embeddings(step, outcome),
+      arguments: Some(
+        meta_value(step, "bdd_arguments")
+          .cloned()
+          .unwrap_or_else(|| serde_json::json!([])),
+      ),
+      embeddings: self.embeddings(step, attachments_by_step),
       hidden: None,
       keyword: Some(extract_keyword(step)),
       line: meta_value(step, "bdd_line")
-        .as_ref()
         .and_then(serde_json::Value::as_u64)
         .and_then(|v| usize::try_from(v).ok()),
       name: Some(extract_text(step)),
@@ -298,10 +317,15 @@ impl CucumberJsonReporter {
     }
   }
 
-  fn hook_step(&self, step: &TestStep, before: bool, outcome: &TestOutcome) -> CucumberStep {
+  fn hook_step(
+    &self,
+    step: &TestStep,
+    before: bool,
+    attachments_by_step: &FxHashMap<&str, Vec<&Attachment>>,
+  ) -> CucumberStep {
     CucumberStep {
       arguments: None,
-      embeddings: self.embeddings(step, outcome),
+      embeddings: self.embeddings(step, attachments_by_step),
       hidden: Some(true),
       keyword: Some(if before {
         "Before".to_string()
@@ -316,27 +340,43 @@ impl CucumberJsonReporter {
 
   /// The attachments this step produced, base64 as Cucumber embeds
   /// them. Skipped by default, as `playwright-bdd` skips them.
-  fn embeddings(&self, step: &TestStep, outcome: &TestOutcome) -> Option<Vec<CucumberEmbedding>> {
+  fn embeddings(
+    &self,
+    step: &TestStep,
+    attachments_by_step: &FxHashMap<&str, Vec<&Attachment>>,
+  ) -> Option<Vec<CucumberEmbedding>> {
     if self.options.skip_attachments {
       return None;
     }
-    let embeddings: Vec<CucumberEmbedding> = outcome
-      .attachments
+    let attachments = attachments_by_step.get(step.step_id.as_str())?;
+    let embeddings: Vec<CucumberEmbedding> = attachments
       .iter()
-      .filter(|attachment| attachment.step_id.as_deref() == Some(step.step_id.as_str()))
       .filter_map(|attachment| {
-        let bytes = match &attachment.body {
-          AttachmentBody::Bytes(bytes) => bytes.clone(),
-          AttachmentBody::Path(path) => std::fs::read(path).ok()?,
+        let data = match &attachment.body {
+          AttachmentBody::Bytes(bytes) => base64::engine::general_purpose::STANDARD.encode(bytes),
+          AttachmentBody::Path(path) => {
+            let bytes = std::fs::read(path).ok()?;
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+          },
         };
         Some(CucumberEmbedding {
-          data: base64::engine::general_purpose::STANDARD.encode(bytes),
+          data,
           mime_type: attachment.content_type.clone(),
         })
       })
       .collect();
     (!embeddings.is_empty()).then_some(embeddings)
   }
+}
+
+fn index_attachments(outcome: &TestOutcome) -> FxHashMap<&str, Vec<&Attachment>> {
+  let mut by_step: FxHashMap<&str, Vec<&Attachment>> = FxHashMap::default();
+  for attachment in &outcome.attachments {
+    if let Some(step_id) = attachment.step_id.as_deref() {
+      by_step.entry(step_id).or_default().push(attachment);
+    }
+  }
+  by_step
 }
 
 fn step_result(step: &TestStep) -> CucumberStepResult {
@@ -353,23 +393,19 @@ fn step_result(step: &TestStep) -> CucumberStepResult {
   }
 }
 
-fn meta_value(step: &TestStep, key: &str) -> Option<serde_json::Value> {
-  step.metadata.as_ref()?.get(key).cloned()
+fn meta_value<'a>(step: &'a TestStep, key: &str) -> Option<&'a serde_json::Value> {
+  step.metadata.as_ref()?.get(key)
 }
 
 fn extract_keyword(step: &TestStep) -> String {
-  if let Some(meta) = &step.metadata
-    && let Some(kw) = meta.get("bdd_keyword").and_then(|v| v.as_str())
-  {
+  if let Some(kw) = meta_value(step, "bdd_keyword").and_then(serde_json::Value::as_str) {
     return format!("{kw} ");
   }
   step.title.split_whitespace().next().map_or_default(|w| format!("{w} "))
 }
 
 fn extract_text(step: &TestStep) -> String {
-  if let Some(meta) = &step.metadata
-    && let Some(text) = meta.get("bdd_text").and_then(|v| v.as_str())
-  {
+  if let Some(text) = meta_value(step, "bdd_text").and_then(serde_json::Value::as_str) {
     return text.to_string();
   }
   step.title.clone()
@@ -383,18 +419,20 @@ impl Reporter for CucumberJsonReporter {
     };
     let source: Source = outcome
       .case_metadata
-      .clone()
-      .and_then(|value| serde_json::from_value(value).ok())
+      .as_ref()
+      .and_then(|value| <Source as serde::Deserialize>::deserialize(value).ok())
       .unwrap_or_default();
     let steps = self.steps(outcome);
+    let index = self.feature_for(outcome, &source);
     let name = outcome.test_id.name.clone();
+    let id = Self::element_id(&source, &name);
     let element = CucumberScenario {
-      description: source.scenario_description.clone(),
-      id: Self::element_id(&source, &name),
+      description: source.scenario_description,
+      id,
       keyword: if source.scenario_keyword.is_empty() {
         "Scenario".to_string()
       } else {
-        source.scenario_keyword.clone()
+        source.scenario_keyword
       },
       line: if source.scenario_line > 0 {
         source.scenario_line
@@ -403,19 +441,22 @@ impl Reporter for CucumberJsonReporter {
       },
       name,
       steps,
-      tags: source.tags.iter().cloned().map(SourceTag::into_tag).collect(),
+      tags: source.tags.into_iter().map(SourceTag::into_tag).collect(),
       scenario_type: "scenario".to_string(),
     };
-    let index = self.feature_for(outcome, &source);
     self.features[index].elements.push(element);
   }
 
   async fn finalize(&mut self) -> ferridriver::error::Result<()> {
-    if let Some(parent) = self.output_path.parent() {
+    if let Some(parent) = self.output_path.parent()
+      && !parent.as_os_str().is_empty()
+    {
       let _ = std::fs::create_dir_all(parent);
     }
-    let json = serde_json::to_string_pretty(&self.features)?;
-    std::fs::write(&self.output_path, json)?;
+    let file = std::fs::File::create(&self.output_path)?;
+    let mut writer = std::io::BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut writer, &self.features)?;
+    writer.flush()?;
     Ok(())
   }
 }
@@ -426,7 +467,7 @@ mod tests {
   use std::time::Duration;
 
   use super::*;
-  use crate::model::{Attachment, StepCategory, TestId, TestStatus};
+  use crate::model::{StepCategory, TestId, TestStatus};
 
   struct ScopedDir(PathBuf);
   impl Drop for ScopedDir {
@@ -772,5 +813,204 @@ mod tests {
     assert_eq!(doc[0]["keyword"], "Feature");
     assert_eq!(doc[0]["elements"][0]["keyword"], "Scenario");
     assert_eq!(doc[0]["elements"][0]["line"], 5, "and the line to the test's own");
+  }
+
+  fn scenario_in_file(
+    file: &str,
+    feature_name: &str,
+    name: &str,
+    project: &str,
+    steps: Vec<TestStep>,
+  ) -> Arc<TestOutcome> {
+    let mut meta = source();
+    meta["featureName"] = feature_name.into();
+    Arc::new(TestOutcome {
+      test_id: TestId {
+        root_path: None,
+        repeat_each_index: 0,
+        file: file.into(),
+        suite: Some(feature_name.into()),
+        name: name.into(),
+        line: Some(5),
+        column: None,
+      },
+      status: TestStatus::Passed,
+      duration: Duration::from_millis(60),
+      max_attempts: 1,
+      steps,
+      project_name: project.to_string(),
+      case_metadata: Some(meta),
+      ..Default::default()
+    })
+  }
+
+  #[tokio::test]
+  async fn features_preserve_first_seen_order_when_scenarios_interleave() {
+    let dir = scoped("cucumber-grouping-order");
+    let mut reporter = CucumberJsonReporter::new(dir.0.join("cucumber.json"));
+    let doc = write(
+      &mut reporter,
+      vec![
+        scenario_in_file("features/alpha.feature", "Alpha", "first alpha", "chromium", vec![]),
+        scenario_in_file("features/beta.feature", "Beta", "only beta", "chromium", vec![]),
+        scenario_in_file("features/alpha.feature", "Alpha", "second alpha", "chromium", vec![]),
+        scenario_in_file("features/gamma.feature", "Gamma", "only gamma", "chromium", vec![]),
+        scenario_in_file("features/beta.feature", "Beta", "second beta", "chromium", vec![]),
+      ],
+    )
+    .await;
+
+    let features = doc.as_array().expect("features array");
+    assert_eq!(features.len(), 3);
+    assert_eq!(features[0]["uri"], "features/alpha.feature");
+    assert_eq!(features[1]["uri"], "features/beta.feature");
+    assert_eq!(features[2]["uri"], "features/gamma.feature");
+
+    let alpha_names: Vec<&str> = features[0]["elements"]
+      .as_array()
+      .expect("alpha elements")
+      .iter()
+      .map(|e| e["name"].as_str().expect("name"))
+      .collect();
+    assert_eq!(alpha_names, vec!["first alpha", "second alpha"]);
+
+    let beta_names: Vec<&str> = features[1]["elements"]
+      .as_array()
+      .expect("beta elements")
+      .iter()
+      .map(|e| e["name"].as_str().expect("name"))
+      .collect();
+    assert_eq!(beta_names, vec!["only beta", "second beta"]);
+  }
+
+  #[tokio::test]
+  async fn multi_project_and_same_name_files_stay_isolated() {
+    let dir = scoped("cucumber-multi-project");
+    let mut config = crate::config::TestConfig::default();
+    config.browser.browser = "chromium".to_string();
+    let mut reporter = CucumberJsonReporter::new(dir.0.join("cucumber.json")).with_options(
+      &[
+        ("addProjectToFeatureName".to_string(), serde_json::Value::Bool(true)),
+        ("addMetadata".to_string(), serde_json::Value::String("object".into())),
+      ]
+      .into_iter()
+      .collect(),
+      &config,
+    );
+
+    let doc = write(
+      &mut reporter,
+      vec![
+        scenario_in_file("features/a/auth.feature", "Auth", "s1", "chromium", vec![]),
+        scenario_in_file("features/b/auth.feature", "Auth", "s2", "chromium", vec![]),
+        scenario_in_file("features/a/auth.feature", "Auth", "s3", "firefox", vec![]),
+        scenario_in_file("features/a/auth.feature", "Auth", "s4", "chromium", vec![]),
+      ],
+    )
+    .await;
+
+    let features = doc.as_array().expect("features array");
+    assert_eq!(features.len(), 3);
+    assert_eq!(features[0]["uri"], "features/a/auth.feature");
+    assert_eq!(features[0]["name"], "chromium › Auth");
+    assert_eq!(features[0]["metadata"]["Project"], "chromium");
+    assert_eq!(features[0]["elements"].as_array().expect("elements").len(), 2);
+    assert_eq!(features[0]["elements"][0]["name"], "s1");
+    assert_eq!(features[0]["elements"][1]["name"], "s4");
+
+    assert_eq!(features[1]["uri"], "features/b/auth.feature");
+    assert_eq!(features[1]["elements"].as_array().expect("elements").len(), 1);
+
+    assert_eq!(features[2]["uri"], "features/a/auth.feature");
+    assert_eq!(features[2]["name"], "firefox › Auth");
+    assert_eq!(features[2]["metadata"]["Project"], "firefox");
+    assert_eq!(features[2]["elements"].as_array().expect("elements").len(), 1);
+  }
+
+  #[tokio::test]
+  async fn empty_run_streams_valid_empty_json_array() {
+    let dir = scoped("cucumber-empty");
+    let mut reporter = CucumberJsonReporter::new(dir.0.join("nested").join("cucumber.json"));
+    let doc = write(&mut reporter, Vec::new()).await;
+    assert_eq!(doc, serde_json::json!([]));
+  }
+
+  #[tokio::test]
+  async fn attachments_are_embedded_only_on_their_matching_step_or_hook() {
+    let dir = scoped("cucumber-embed-by-step");
+    let disk_file = dir.0.join("note.txt");
+    std::fs::write(&disk_file, b"hello").expect("write note");
+
+    let mut config = crate::config::TestConfig::default();
+    config.browser.browser = "chromium".to_string();
+    let mut reporter = CucumberJsonReporter::new(dir.0.join("cucumber.json")).with_options(
+      &[("skipAttachments".to_string(), serde_json::Value::Bool(false))]
+        .into_iter()
+        .collect(),
+      &config,
+    );
+
+    let mut outcome = (*scenario(
+      "embeds per step",
+      "chromium",
+      vec![
+        hook("setup"),
+        step("Given", "first", StepStatus::Passed, None),
+        step("When", "second", StepStatus::Passed, None),
+      ],
+      source(),
+    ))
+    .clone();
+    outcome.attachments = vec![
+      Attachment {
+        name: "orphan".into(),
+        content_type: "text/plain".into(),
+        body: AttachmentBody::Bytes(b"ignored".to_vec()),
+        step_id: None,
+      },
+      Attachment {
+        name: "first-bytes".into(),
+        content_type: "text/plain".into(),
+        body: AttachmentBody::Bytes(b"one".to_vec()),
+        step_id: Some("s-first".into()),
+      },
+      Attachment {
+        name: "hook-note".into(),
+        content_type: "text/plain".into(),
+        body: AttachmentBody::Path(disk_file),
+        step_id: Some("h-setup".into()),
+      },
+      Attachment {
+        name: "first-extra".into(),
+        content_type: "image/png".into(),
+        body: AttachmentBody::Bytes(vec![1, 2, 3, 4]),
+        step_id: Some("s-first".into()),
+      },
+      Attachment {
+        name: "unknown-step".into(),
+        content_type: "text/plain".into(),
+        body: AttachmentBody::Bytes(b"nope".to_vec()),
+        step_id: Some("s-nonexistent".into()),
+      },
+    ];
+
+    let doc = write(&mut reporter, vec![Arc::new(outcome)]).await;
+    let steps = &doc[0]["elements"][0]["steps"];
+
+    // Before hook got its file-backed attachment.
+    let hook_embeds = steps[0]["embeddings"].as_array().expect("hook embeddings");
+    assert_eq!(hook_embeds.len(), 1);
+    assert_eq!(hook_embeds[0]["mime_type"], "text/plain");
+    assert_eq!(hook_embeds[0]["data"], "aGVsbG8=");
+
+    // First step got both of its attachments in original order.
+    let first_embeds = steps[1]["embeddings"].as_array().expect("first step embeddings");
+    assert_eq!(first_embeds.len(), 2);
+    assert_eq!(first_embeds[0]["data"], "b25l");
+    assert_eq!(first_embeds[1]["mime_type"], "image/png");
+    assert_eq!(first_embeds[1]["data"], "AQIDBA==");
+
+    // Second step had no attachments, so `embeddings` is omitted.
+    assert!(steps[2].get("embeddings").is_none());
   }
 }
