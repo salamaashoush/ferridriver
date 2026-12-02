@@ -17,6 +17,10 @@ const PROJECT_BASENAMES: &[&str] = &[
   "ferridriver.config.mts",
   "ferridriver.config.js",
   "ferridriver.config.mjs",
+  "playwright.config.ts",
+  "playwright.config.mts",
+  "playwright.config.js",
+  "playwright.config.mjs",
 ];
 
 /// Personal-override basenames, searched alongside [`PROJECT_BASENAMES`].

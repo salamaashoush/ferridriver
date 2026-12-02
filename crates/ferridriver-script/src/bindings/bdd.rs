@@ -692,6 +692,9 @@ pub fn install_bdd<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
   let define_bdd_config = make_define_bdd_config_fn(ctx)?;
   define_bdd_config.set_name("defineBddConfig")?;
   bdd.set("defineBddConfig", define_bdd_config)?;
+  let define_bdd_project = make_define_bdd_project_fn(ctx)?;
+  define_bdd_project.set_name("defineBddProject")?;
+  bdd.set("defineBddProject", define_bdd_project)?;
   let cucumber_reporter = make_cucumber_reporter_fn(ctx)?;
   cucumber_reporter.set_name("cucumberReporter")?;
   bdd.set("cucumberReporter", cucumber_reporter)?;
@@ -872,19 +875,114 @@ fn make_create_bdd_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
   )
 }
 
+/// Record a `defineBddConfig` / `defineBddProject` call on
+/// `ferridriver.bdd.__capturedBddConfigs` so `config_module::evaluate` can
+/// translate an untouched `playwright.config.ts` into a ferridriver test config.
+fn record_captured_bdd_config<'js>(
+  ctx: &Ctx<'js>,
+  config: Option<&Object<'js>>,
+  output_dir: &str,
+  project_name: Option<&str>,
+) -> rquickjs::Result<()> {
+  let g = ctx.globals();
+  let Ok(fd) = g.get::<_, Object<'js>>("ferridriver") else {
+    return Ok(());
+  };
+  let Ok(bdd) = fd.get::<_, Object<'js>>("bdd") else {
+    return Ok(());
+  };
+  let list: rquickjs::Array<'js> = match bdd.get::<_, Value<'js>>("__capturedBddConfigs") {
+    Ok(v) if v.is_array() => v.into_array().ok_or(rquickjs::Error::Unknown)?,
+    _ => {
+      let arr = rquickjs::Array::new(ctx.clone())?;
+      bdd.set("__capturedBddConfigs", arr.clone())?;
+      arr
+    },
+  };
+  let entry = Object::new(ctx.clone())?;
+  entry.set("outputDir", output_dir)?;
+  if let Some(name) = project_name {
+    entry.set("name", name)?;
+  }
+  if let Some(cfg) = config {
+    for key in [
+      "features",
+      "paths",
+      "steps",
+      "require",
+      "import",
+      "featuresRoot",
+      "tags",
+      "language",
+      "examplesTitleFormat",
+      "worldParameters",
+      "matchKeywords",
+      "name",
+    ] {
+      if let Ok(val) = cfg.get::<_, Value<'js>>(key)
+        && !val.is_undefined()
+        && !val.is_null()
+      {
+        entry.set(key, val)?;
+      }
+    }
+  }
+  let idx = list.len();
+  list.set(idx, entry)?;
+  Ok(())
+}
+
 /// `defineBddConfig(config)` — returns `config?.outputDir ?? '.features-gen'`
-/// for compatibility with `playwright.config.ts`.
+/// for compatibility with `playwright.config.ts`, and records the config so
+/// `config_module::evaluate` can wire `features`/`steps` automatically.
 fn make_define_bdd_config_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
-  Function::new(ctx.clone(), |config: Opt<Value<'js>>| -> rquickjs::Result<String> {
-    let output_dir = config
-      .0
-      .and_then(|v| v.as_object().cloned())
-      .and_then(|o| o.get::<_, Value<'_>>("outputDir").ok())
-      .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
-      .filter(|s| !s.is_empty())
-      .unwrap_or_else(|| ".features-gen".to_string());
-    Ok(output_dir)
-  })
+  Function::new(
+    ctx.clone(),
+    |ctx: Ctx<'js>, config: Opt<Value<'js>>| -> rquickjs::Result<String> {
+      let obj = config.0.and_then(|v| v.as_object().cloned());
+      let output_dir = obj
+        .as_ref()
+        .and_then(|o| o.get::<_, Value<'_>>("outputDir").ok())
+        .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ".features-gen".to_string());
+      record_captured_bdd_config(&ctx, obj.as_ref(), &output_dir, None)?;
+      Ok(output_dir)
+    },
+  )
+}
+
+/// `defineBddProject(config)` — returns `{ name, testDir }` matching
+/// `playwright-bdd`'s project helper, and records the project BDD config.
+fn make_define_bdd_project_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+  Function::new(
+    ctx.clone(),
+    |ctx: Ctx<'js>, config: Opt<Value<'js>>| -> rquickjs::Result<Object<'js>> {
+      let obj = config.0.and_then(|v| v.as_object().cloned());
+      let name = obj
+        .as_ref()
+        .and_then(|o| o.get::<_, Value<'_>>("name").ok())
+        .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
+        .filter(|s| !s.is_empty());
+      let output_dir = obj
+        .as_ref()
+        .and_then(|o| o.get::<_, Value<'_>>("outputDir").ok())
+        .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| match &name {
+          Some(n) => format!(".features-gen/{n}"),
+          None => ".features-gen".to_string(),
+        });
+      record_captured_bdd_config(&ctx, obj.as_ref(), &output_dir, name.as_deref())?;
+      let out = Object::new(ctx.clone())?;
+      match name {
+        Some(n) => out.set("name", n)?,
+        None => out.set("name", Value::new_undefined(ctx))?,
+      }
+      out.set("testDir", output_dir)?;
+      Ok(out)
+    },
+  )
 }
 
 /// `cucumberReporter(type, options?)` — returns `[mappedType, options ?? {}]`.
