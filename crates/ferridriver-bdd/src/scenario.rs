@@ -65,6 +65,8 @@ pub struct ScenarioStep {
   pub table: Option<crate::data_table::DataTable>,
   /// Optional doc string.
   pub docstring: Option<String>,
+  /// Optional doc string media type (e.g. `json`, `xml`), extracted from the opening fence.
+  pub docstring_media_type: Option<String>,
   /// Line number in the feature file.
   pub line: usize,
   /// Line the step's docstring opens on, for a report that quotes it.
@@ -73,7 +75,7 @@ pub struct ScenarioStep {
 
 impl ScenarioStep {
   /// Cucumber's `step.arguments`: a data table as `{rows:[{cells}]}`, a
-  /// docstring as `{content, line}`, and an empty list for a bare step.
+  /// docstring as `{content, line[, content_type]}`, and an empty list for a bare step.
   #[must_use]
   pub fn cucumber_arguments(&self) -> serde_json::Value {
     if let Some(table) = &self.table {
@@ -85,7 +87,16 @@ impl ScenarioStep {
       return serde_json::json!([{ "rows": rows }]);
     }
     if let Some(docstring) = &self.docstring {
-      return serde_json::json!([{ "content": docstring, "line": self.docstring_line }]);
+      let mut arg = serde_json::Map::new();
+      arg.insert("content".to_string(), serde_json::Value::String(docstring.clone()));
+      arg.insert("line".to_string(), serde_json::Value::from(self.docstring_line));
+      if let Some(media_type) = &self.docstring_media_type {
+        arg.insert(
+          "content_type".to_string(),
+          serde_json::Value::String(media_type.clone()),
+        );
+      }
+      return serde_json::Value::Array(vec![serde_json::Value::Object(arg)]);
     }
     serde_json::json!([])
   }
@@ -117,9 +128,8 @@ impl<'a> ExamplesTitle<'a> {
     }
   }
 
-  fn build(&mut self, examples: &gherkin::Examples, headers: &[String], row: &[String]) -> String {
+  fn build_with_template(&mut self, template: &str, headers: &[String], row: &[String]) -> String {
     self.index += 1;
-    let template = self.template(examples, headers);
     let mut params: FxHashMap<String, String> = FxHashMap::default();
     params.insert("_index_".to_string(), self.index.to_string());
     for (i, header) in headers.iter().enumerate() {
@@ -127,7 +137,7 @@ impl<'a> ExamplesTitle<'a> {
         params.insert(header.clone(), value.clone());
       }
     }
-    fill_template(&template, &params)
+    fill_template(template, &params)
   }
 
   fn template(&self, examples: &gherkin::Examples, headers: &[String]) -> String {
@@ -195,49 +205,64 @@ fn names_a_column(text: &str, headers: &[String]) -> bool {
 }
 
 /// `playwright-bdd`'s `GherkinTemplate.extractParams`: every `<...>`.
-fn template_params(text: &str) -> Vec<String> {
+fn template_params(text: &str) -> Vec<&str> {
+  if !text.contains('<') {
+    return Vec::new();
+  }
   let mut params = Vec::new();
-  let bytes: Vec<char> = text.chars().collect();
-  let mut i = 0;
-  while i < bytes.len() {
-    if bytes[i] == '<'
-      && let Some(close) = (i + 1..bytes.len()).find(|&j| bytes[j] == '>')
-      && close > i + 1
-    {
-      params.push(bytes[i + 1..close].iter().collect());
-      i = close + 1;
-      continue;
+  let mut rest = text;
+  while let Some((_, after_open)) = rest.split_once('<') {
+    let Some((inside, after_close)) = after_open.split_once('>') else {
+      break;
+    };
+    let key = inside.rsplit_once('<').map_or(inside, |(_, inner)| inner);
+    if !key.is_empty() {
+      params.push(key);
     }
-    i += 1;
+    rest = after_close;
   }
   params
 }
 
-/// `playwright-bdd`'s `GherkinTemplate.fill`: substitute every `<...>`
-/// the params name, and leave one they do not exactly as written.
+/// Single-pass `<key>` template substitution.
+///
+/// Substitutes every `<key>` present in `params` in one left-to-right scan
+/// without rescanning replacement text (preventing non-deterministic cascading
+/// substitutions when a column value itself contains `<other>`). Unknown
+/// placeholders are preserved verbatim.
 fn fill_template(template: &str, params: &FxHashMap<String, String>) -> String {
-  let mut out = String::with_capacity(template.len());
-  let chars: Vec<char> = template.chars().collect();
-  let mut i = 0;
-  while i < chars.len() {
-    if chars[i] == '<'
-      && let Some(close) = (i + 1..chars.len()).find(|&j| chars[j] == '>')
-      && close > i + 1
-    {
-      let key: String = chars[i + 1..close].iter().collect();
-      if let Some(value) = params.get(&key) {
-        out.push_str(value);
-      } else {
-        out.push('<');
-        out.push_str(&key);
-        out.push('>');
-      }
-      i = close + 1;
-      continue;
-    }
-    out.push(chars[i]);
-    i += 1;
+  if !template.contains('<') || params.is_empty() {
+    return template.to_string();
   }
+  let mut out = String::with_capacity(template.len());
+  let mut rest = template;
+  while let Some((before, after_open)) = rest.split_once('<') {
+    out.push_str(before);
+    let Some((inside, after_close)) = after_open.split_once('>') else {
+      out.push('<');
+      out.push_str(after_open);
+      return out;
+    };
+    let (prefix_literal, key) = match inside.rsplit_once('<') {
+      Some((lit, inner)) => (Some(lit), inner),
+      None => (None, inside),
+    };
+    if let Some(lit) = prefix_literal {
+      out.push('<');
+      out.push_str(lit);
+    }
+    if !key.is_empty()
+      && let Some(value) = params.get(key)
+    {
+      out.push_str(value);
+    } else {
+      out.push('<');
+      out.push_str(key);
+      out.push('>');
+    }
+    rest = after_close;
+  }
+  out.push_str(rest);
   out
 }
 
@@ -275,10 +300,12 @@ pub fn expand_feature_with(parsed: &ParsedFeature, options: &ExpandOptions) -> V
   let feature_tags = extract_tags(&feature.tags);
   let feature_tag_refs = parsed.tag_lines(feature.position.line, &feature.tags);
 
-  let background_steps: Vec<ScenarioStep> = feature
-    .background
-    .as_ref()
-    .map_or_default(|bg| bg.steps.iter().map(gherkin_step_to_scenario_step).collect());
+  let background_steps: Vec<ScenarioStep> = feature.background.as_ref().map_or_default(|bg| {
+    bg.steps
+      .iter()
+      .map(|s| gherkin_step_to_scenario_step(parsed, s))
+      .collect()
+  });
 
   let mut scenarios = Vec::new();
   let context = ExpandContext {
@@ -291,10 +318,12 @@ pub fn expand_feature_with(parsed: &ParsedFeature, options: &ExpandOptions) -> V
   context.expand_scenarios(&feature.scenarios, None, &mut scenarios);
 
   for rule in &feature.rules {
-    let rule_background: Vec<ScenarioStep> = rule
-      .background
-      .as_ref()
-      .map_or_default(|bg| bg.steps.iter().map(gherkin_step_to_scenario_step).collect());
+    let rule_background: Vec<ScenarioStep> = rule.background.as_ref().map_or_default(|bg| {
+      bg.steps
+        .iter()
+        .map(|s| gherkin_step_to_scenario_step(parsed, s))
+        .collect()
+    });
     let rule_tags = extract_tags(&rule.tags);
     let rule_tag_refs = parsed.tag_lines(rule.position.line, &rule.tags);
     context.expand_scenarios(
@@ -379,8 +408,13 @@ impl ExpandContext<'_> {
       steps.extend_from_slice(rule_background);
 
       if scenario.examples.is_empty() {
+        // Per the Gherkin specification, a Scenario Outline with no Examples
+        // blocks produces zero pickles (skip instead of emitting an unexpanded template).
+        if is_scenario_outline_keyword(&scenario.keyword) {
+          continue;
+        }
         let mut steps = steps;
-        steps.extend(scenario.steps.iter().map(gherkin_step_to_scenario_step));
+        steps.extend(scenario.steps.iter().map(|s| gherkin_step_to_scenario_step(parsed, s)));
         let mut source = self.source(rule, scenario);
         source.tags = base_tag_refs;
         out.push(ScenarioExecution {
@@ -412,6 +446,7 @@ impl ExpandContext<'_> {
         let example_tag_refs = parsed.tag_lines(example.position.line, &example.tags);
         let row_lines = parsed.table_row_lines(table.position.line, table.rows.len());
         let headers = &table.rows[0];
+        let title_template = titles.template(example, headers);
 
         for (row_idx, row) in table.rows[1..].iter().enumerate() {
           let mut values: FxHashMap<String, String> = FxHashMap::default();
@@ -423,18 +458,8 @@ impl ExpandContext<'_> {
 
           let mut row_steps = steps.clone();
           row_steps.extend(scenario.steps.iter().map(|s| {
-            let mut step = gherkin_step_to_scenario_step(s);
-            step.text = substitute_placeholders(&step.text, &values);
-            if let Some(table) = &mut step.table {
-              for row in table.iter_mut() {
-                for cell in row.iter_mut() {
-                  *cell = substitute_placeholders(cell, &values);
-                }
-              }
-            }
-            if let Some(ds) = &mut step.docstring {
-              *ds = substitute_placeholders(ds, &values);
-            }
+            let mut step = gherkin_step_to_scenario_step(parsed, s);
+            substitute_step_placeholders(&mut step, &values);
             step
           }));
 
@@ -450,7 +475,7 @@ impl ExpandContext<'_> {
           out.push(ScenarioExecution {
             feature_name: feature.name.clone(),
             feature_path: parsed.path.clone(),
-            name: titles.build(example, headers, row),
+            name: titles.build_with_template(&title_template, headers, row),
             describe_path: describe.clone(),
             tags: base_tags.iter().cloned().chain(example_tags.iter().cloned()).collect(),
             steps: row_steps,
@@ -464,29 +489,84 @@ impl ExpandContext<'_> {
   }
 }
 
+/// Whether `keyword` is a Gherkin `Scenario Outline` / `Scenario Template` keyword
+/// (including localized i18n keywords).
+fn is_scenario_outline_keyword(keyword: &str) -> bool {
+  let kw = keyword.trim();
+  matches!(
+    kw,
+    "Scenario Outline"
+      | "Scenario Template"
+      | "Plan du scénario"
+      | "Plan du Scénario"
+      | "Szenariogrundriss"
+      | "Szenarien"
+      | "Esquema del escenario"
+      | "Esquema de escenario"
+      | "Esquema do Cenário"
+      | "Esquema do Cenario"
+      | "Delineação do Cenário"
+      | "Delineacao do Cenario"
+      | "Schema dello scenario"
+      | "Scenariovoorbeeld"
+      | "Abstract Scenario"
+      | "Szablon scenariusza"
+      | "Структура сценария"
+      | "シナリオアウトライン"
+      | "シナリオテンプレート"
+      | "テンプレ"
+      | "シナリオテンプレ"
+      | "场景大纲"
+      | "剧本大纲"
+      | "場景大綱"
+      | "劇本大綱"
+      | "시나리오 개요"
+      | "مخطط السيناريو"
+  )
+}
+
 fn description(text: Option<&str>) -> String {
   text.map_or_default(|d| d.trim_end().to_string())
 }
 
-fn gherkin_step_to_scenario_step(step: &gherkin::Step) -> ScenarioStep {
+fn gherkin_step_to_scenario_step(parsed: &ParsedFeature, step: &gherkin::Step) -> ScenarioStep {
+  let (docstring, docstring_media_type, docstring_line) = match &step.docstring {
+    Some(raw) => {
+      let (content, media_type, line) = parsed.extract_docstring(step.position.line, raw);
+      (Some(content), media_type, line)
+    },
+    None => (None, None, 0),
+  };
   ScenarioStep {
     keyword: step.keyword.clone(),
     text: step.value.clone(),
     table: step.table.as_ref().map(crate::feature::table_to_vec),
-    docstring: step.docstring.clone(),
+    docstring,
+    docstring_media_type,
     line: step.position.line,
-    // The AST places a docstring only by its step; the opening fence is
-    // the next line a report can name.
-    docstring_line: step.position.line + 1,
+    docstring_line,
+  }
+}
+
+fn substitute_step_placeholders(step: &mut ScenarioStep, values: &FxHashMap<String, String>) {
+  step.text = substitute_placeholders(&step.text, values);
+  if let Some(table) = &mut step.table {
+    for row in table.iter_mut() {
+      for cell in row.iter_mut() {
+        *cell = substitute_placeholders(cell, values);
+      }
+    }
+  }
+  if let Some(ds) = &mut step.docstring {
+    *ds = substitute_placeholders(ds, values);
   }
 }
 
 fn substitute_placeholders(text: &str, values: &FxHashMap<String, String>) -> String {
-  let mut result = text.to_string();
-  for (key, val) in values {
-    result = result.replace(&format!("<{key}>"), val);
+  if !text.contains('<') || values.is_empty() {
+    return text.to_string();
   }
-  result
+  fill_template(text, values)
 }
 
 // ── Scenario result types ──
@@ -508,6 +588,7 @@ pub enum ScenarioStatus {
   Failed,
   Skipped,
   Undefined,
+  Pending,
 }
 
 /// Result of executing a single step.
@@ -543,5 +624,111 @@ impl ScenarioResult {
   #[must_use]
   pub fn should_retry(&self, max_retries: u32) -> bool {
     self.status == ScenarioStatus::Failed && self.attempt < max_retries
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::feature::FeatureSet;
+
+  #[test]
+  fn docstring_extracts_media_type_dedents_cleanly_and_records_line() {
+    let source = "\
+Feature: DocStrings
+  Scenario: JSON and XML payloads
+    Given a JSON payload:
+      # comment before fence
+      \"\"\"json
+      {
+        \"hello\": \"world\"
+      }
+      \"\"\"
+    When an XML payload:
+      ```xml
+      <root>
+        <item/>
+      </root>
+      ```
+    Then a plain payload:
+      \"\"\"
+      line one
+        indented two
+      \"\"\"
+";
+    let set = FeatureSet::parse_text(source).unwrap();
+    let scenarios = expand_feature(&set.features[0]);
+    assert_eq!(scenarios.len(), 1);
+    let steps = &scenarios[0].steps;
+    assert_eq!(steps.len(), 3);
+
+    // JSON docstring
+    assert_eq!(steps[0].docstring_media_type.as_deref(), Some("json"));
+    assert_eq!(steps[0].docstring.as_deref(), Some("{\n  \"hello\": \"world\"\n}"));
+    assert_eq!(steps[0].docstring_line, 5);
+    let args = steps[0].cucumber_arguments();
+    assert_eq!(args[0]["content_type"], "json");
+    assert_eq!(args[0]["line"], 5);
+    assert_eq!(args[0]["content"], "{\n  \"hello\": \"world\"\n}");
+
+    // XML docstring with backtick fence
+    assert_eq!(steps[1].docstring_media_type.as_deref(), Some("xml"));
+    assert_eq!(steps[1].docstring.as_deref(), Some("<root>\n  <item/>\n</root>"));
+    assert_eq!(steps[1].docstring_line, 11);
+    assert_eq!(steps[1].cucumber_arguments()[0]["content_type"], "xml");
+
+    // Plain docstring has no content_type key
+    assert_eq!(steps[2].docstring_media_type, None);
+    assert_eq!(steps[2].docstring.as_deref(), Some("line one\n  indented two"));
+    assert!(steps[2].cucumber_arguments()[0].get("content_type").is_none());
+  }
+
+  #[test]
+  fn substitute_placeholders_is_single_pass_and_non_cascading() {
+    let mut values = FxHashMap::default();
+    values.insert("a".to_string(), "<b>".to_string());
+    values.insert("b".to_string(), "EXPLODED".to_string());
+
+    // Regardless of FxHashMap iteration order, <a> must NOT be re-substituted into EXPLODED.
+    assert_eq!(
+      substitute_placeholders("first=<a> second=<b>", &values),
+      "first=<b> second=EXPLODED"
+    );
+    // Unmatched angle brackets and expressions with '<' before placeholders are preserved.
+    assert_eq!(substitute_placeholders("x < y and <a>", &values), "x < y and <b>");
+    // Fast path with no '<'
+    assert_eq!(substitute_placeholders("plain text", &values), "plain text");
+  }
+
+  #[test]
+  fn scenario_outline_with_zero_examples_is_skipped() {
+    let source = "\
+Feature: Empty outline
+  Scenario Outline: No examples here
+    Given I have <count> items
+
+  Scenario: Concrete scenario
+    Given I have 1 item
+";
+    let set = FeatureSet::parse_text(source).unwrap();
+    let scenarios = expand_feature(&set.features[0]);
+    assert_eq!(scenarios.len(), 1);
+    assert_eq!(scenarios[0].name, "Concrete scenario");
+  }
+
+  #[test]
+  fn french_scenario_outline_with_zero_examples_is_skipped() {
+    let source = "\
+Fonctionnalité: Plan vide
+  Plan du scénario: Sans exemples
+    Soit <n> pommes
+
+  Scénario: Concret
+    Soit 1 pomme
+";
+    let set = FeatureSet::parse_text_with_language(source, Some("fr")).unwrap();
+    let scenarios = expand_feature(&set.features[0]);
+    assert_eq!(scenarios.len(), 1);
+    assert_eq!(scenarios[0].name, "Concret");
   }
 }

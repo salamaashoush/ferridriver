@@ -30,6 +30,7 @@ fn make_scenario(n: usize) -> ScenarioExecution {
     let docstring = (i == 5).then(|| "a multi-line\npayload body\nfor the step".to_string());
     steps.push(ScenarioStep {
       docstring_line: 0,
+      docstring_media_type: None,
       keyword: "When ".to_string(),
       text: format!("I click the \"submit-button-number-{i}\" control"),
       table,

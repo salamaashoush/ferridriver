@@ -4,6 +4,18 @@
 //! this module can produce a Rust function skeleton that the user can
 //! copy-paste into their step definition file and fill in.
 
+/// Target syntax style for generated undefined-step snippets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SnippetStyle {
+  /// Rust proc-macro step (`#[given("...")] async fn ...`).
+  #[default]
+  Rust,
+  /// Cucumber-js TypeScript step (`Given('...', async function (arg0: number) { return 'pending'; });`).
+  TypeScript,
+  /// `playwright-bdd` TypeScript step (`Given('...', async ({ page }, arg0: number) => { ... });`).
+  PlaywrightBdd,
+}
+
 /// Generate a Rust step definition skeleton for an undefined Gherkin step.
 ///
 /// # Arguments
@@ -18,16 +30,62 @@
 /// A complete Rust function skeleton with `todo!()` body.
 #[must_use]
 pub fn generate_snippet(keyword: &str, text: &str, has_table: bool, has_docstring: bool) -> String {
-  // 1. Analyze the step text and build the expression pattern + parameter list.
   let (expression, params) = analyze_step_text(text);
-
-  // 2. Generate a snake_case function name.
   let fn_name = to_snake_case_fn_name(&expression);
-
-  // 3. Map keyword to attribute.
   let attr = keyword_to_attribute(keyword);
+  format_rust_snippet(attr, &expression, &fn_name, &params, has_table, has_docstring)
+}
 
-  // 4. Build parameter list.
+/// Generate a step definition skeleton in the requested [`SnippetStyle`],
+/// resolving `And` / `But` / `*` from `prev_keyword` (defaulting to `Given`).
+#[must_use]
+pub fn generate_snippet_for_style(
+  keyword: &str,
+  prev_keyword: Option<&str>,
+  step_text: &str,
+  has_table: bool,
+  has_docstring: bool,
+  style: SnippetStyle,
+) -> String {
+  let (expression, params) = analyze_step_text(step_text);
+  let resolved = resolve_keyword(keyword, prev_keyword);
+
+  match style {
+    SnippetStyle::Rust => {
+      let fn_name = to_snake_case_fn_name(&expression);
+      let attr = match resolved {
+        "When" => "when",
+        "Then" => "then",
+        _ => "given",
+      };
+      format_rust_snippet(attr, &expression, &fn_name, &params, has_table, has_docstring)
+    },
+    SnippetStyle::TypeScript => {
+      let arglist = format_ts_params(&params, has_table, has_docstring);
+      let escaped = escape_single_quoted_js(&expression);
+      format!("{resolved}('{escaped}', async function ({arglist}) {{\n  return 'pending';\n}});")
+    },
+    SnippetStyle::PlaywrightBdd => {
+      let extra = format_ts_params(&params, has_table, has_docstring);
+      let arglist = if extra.is_empty() {
+        "{ page }".to_string()
+      } else {
+        format!("{{ page }}, {extra}")
+      };
+      let escaped = escape_single_quoted_js(&expression);
+      format!("{resolved}('{escaped}', async ({arglist}) => {{\n  // TODO: implement step\n}});")
+    },
+  }
+}
+
+fn format_rust_snippet(
+  attr: &str,
+  expression: &str,
+  fn_name: &str,
+  params: &[&'static str],
+  has_table: bool,
+  has_docstring: bool,
+) -> String {
   let mut all_params = vec!["world: &mut BrowserWorld".to_string()];
   for (i, param_type) in params.iter().enumerate() {
     all_params.push(format!("arg{i}: {param_type}"));
@@ -38,10 +96,52 @@ pub fn generate_snippet(keyword: &str, text: &str, has_table: bool, has_docstrin
   if has_docstring {
     all_params.push("docstring: Option<&str>".to_string());
   }
-
   let params_str = all_params.join(", ");
+  let rust_expr = escape_rust_string_literal(expression);
 
-  format!("#[{attr}(\"{expression}\")]\nasync fn {fn_name}({params_str}) {{\n  todo!(\"implement step\")\n}}")
+  format!("#[{attr}(\"{rust_expr}\")]\nasync fn {fn_name}({params_str}) {{\n  todo!(\"implement step\")\n}}")
+}
+
+fn format_ts_params(params: &[&'static str], has_table: bool, has_docstring: bool) -> String {
+  let mut args: Vec<String> = params
+    .iter()
+    .enumerate()
+    .map(|(i, ty)| {
+      let ts_ty = match *ty {
+        "i64" | "f64" => "number",
+        _ => "string",
+      };
+      format!("arg{i}: {ts_ty}")
+    })
+    .collect();
+  if has_table {
+    args.push("dataTable: DataTable".to_string());
+  }
+  if has_docstring {
+    args.push("docString: string".to_string());
+  }
+  args.join(", ")
+}
+
+fn resolve_keyword(keyword: &str, prev_keyword: Option<&str>) -> &'static str {
+  match keyword.trim() {
+    "Given" => "Given",
+    "When" => "When",
+    "Then" => "Then",
+    _ => match prev_keyword.map(str::trim) {
+      Some("When") => "When",
+      Some("Then") => "Then",
+      _ => "Given",
+    },
+  }
+}
+
+fn escape_rust_string_literal(s: &str) -> String {
+  s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn escape_single_quoted_js(s: &str) -> String {
+  s.replace('\\', "\\\\").replace('\'', "\\'")
 }
 
 /// Generate a cucumber-js-shaped JS step-definition snippet for an
@@ -52,13 +152,7 @@ pub fn generate_snippet(keyword: &str, text: &str, has_table: bool, has_docstrin
 #[must_use]
 pub fn generate_js_snippet(keyword: &str, text: &str, has_table: bool, has_docstring: bool) -> String {
   let (expression, params) = analyze_step_text(text);
-  let kw = match keyword.trim() {
-    "When" => "When",
-    "Then" => "Then",
-    // And/But/* inherit the prior step's kind in Gherkin; cucumber-js
-    // emits `Given` for these in snippets.
-    _ => "Given",
-  };
+  let kw = resolve_keyword(keyword, None);
   let mut args: Vec<String> = (0..params.len()).map(|i| format!("arg{i}")).collect();
   if has_table {
     args.push("dataTable".to_string());
@@ -67,12 +161,21 @@ pub fn generate_js_snippet(keyword: &str, text: &str, has_table: bool, has_docst
     args.push("docString".to_string());
   }
   let arglist = args.join(", ");
-  let escaped = expression.replace('\\', "\\\\").replace('\'', "\\'");
+  let escaped = escape_single_quoted_js(&expression);
   format!(
     "{kw}('{escaped}', async function ({arglist}) {{\n  \
        // Write code here that turns the phrase above into concrete actions\n  \
        return 'pending';\n}});"
   )
+}
+
+/// Push a literal character into a Cucumber expression pattern, escaping
+/// Cucumber expression metacharacters `(`, `)`, `/`, `{`, `}`, and `\`.
+fn push_cucumber_literal(out: &mut String, ch: char) {
+  if matches!(ch, '(' | ')' | '/' | '{' | '}' | '\\') {
+    out.push('\\');
+  }
+  out.push(ch);
 }
 
 /// Analyze step text, replacing quoted strings, floats, and integers with
@@ -89,22 +192,35 @@ fn analyze_step_text(text: &str) -> (String, Vec<&'static str>) {
     let ch = chars[i];
 
     // Detect quoted strings: "..." or '...'
-    if ch == '"' || ch == '\'' {
+    // Single-quoted strings must sit on non-alphanumeric boundaries so apostrophe
+    // contractions like `don't` or `user's` are never misparsed as `{string}`.
+    if ch == '"' || (ch == '\'' && (i == 0 || !chars[i - 1].is_alphanumeric())) {
       let quote = ch;
-      // Find the closing quote.
       let mut j = i + 1;
-      while j < len && chars[j] != quote {
+      let mut found_close = None;
+      while j < len {
+        if chars[j] == '\\' && j + 1 < len {
+          j += 2;
+          continue;
+        }
+        if chars[j] == quote {
+          if quote == '\'' && j + 1 < len && chars[j + 1].is_alphanumeric() {
+            // Apostrophe inside a contraction (e.g. `don't`) — keep scanning.
+            j += 1;
+            continue;
+          }
+          found_close = Some(j);
+          break;
+        }
         j += 1;
       }
-      if j < len {
-        // Found closing quote — replace entire quoted segment with {string}.
+      if let Some(close_idx) = found_close {
         result.push_str("{string}");
         params.push("String");
-        i = j + 1;
+        i = close_idx + 1;
         continue;
       }
-      // No closing quote — treat as literal.
-      result.push(ch);
+      push_cucumber_literal(&mut result, ch);
       i += 1;
       continue;
     }
@@ -143,12 +259,12 @@ fn analyze_step_text(text: &str) -> (String, Vec<&'static str>) {
       }
       // Not a valid standalone number — rewind and emit as literal.
       i = start;
-      result.push(chars[i]);
+      push_cucumber_literal(&mut result, chars[i]);
       i += 1;
       continue;
     }
 
-    result.push(ch);
+    push_cucumber_literal(&mut result, ch);
     i += 1;
   }
 
@@ -189,8 +305,14 @@ fn to_snake_case_fn_name(expression: &str) -> String {
   let mut i = 0;
 
   while i < len {
+    if chars[i] == '\\' && i + 1 < len {
+      // Escaped literal character (e.g. `\{`, `\(`, `\/`) — emit as separator.
+      result.push('_');
+      i += 2;
+      continue;
+    }
     if chars[i] == '{' {
-      // Find the closing brace.
+      // Find the closing brace of an unescaped placeholder.
       if let Some(j) = chars[i..].iter().position(|&c| c == '}') {
         let placeholder: String = chars[i + 1..i + j].iter().collect();
         result.push_str(&placeholder);
@@ -227,19 +349,88 @@ fn to_snake_case_fn_name(expression: &str) -> String {
   let trimmed = deduped.trim_matches('_');
 
   // Truncate to 60 characters (at underscore boundary if possible).
-  if trimmed.len() <= 60 {
-    return trimmed.to_string();
-  }
+  let mut name = if trimmed.len() <= 60 {
+    trimmed.to_string()
+  } else {
+    // `is_alphanumeric` keeps non-ASCII letters, so byte 60 can fall inside one.
+    let (truncated, _) = trimmed.split_at(trimmed.floor_char_boundary(60));
+    // Try to cut at the last underscore to avoid splitting a word.
+    if let Some((head, _)) = truncated.rsplit_once('_')
+      && head.len() > 30
+    {
+      head.to_string()
+    } else {
+      truncated.to_string()
+    }
+  };
 
-  // `is_alphanumeric` keeps non-ASCII letters, so byte 60 can fall inside one.
-  let (truncated, _) = trimmed.split_at(trimmed.floor_char_boundary(60));
-  // Try to cut at the last underscore to avoid splitting a word.
-  if let Some((head, _)) = truncated.rsplit_once('_')
-    && head.len() > 30
-  {
-    return head.to_string();
+  if name.is_empty() {
+    return "step_fn".to_string();
   }
-  truncated.to_string()
+  if name.starts_with(|c: char| c.is_ascii_digit()) {
+    name.insert(0, '_');
+  }
+  if is_rust_reserved_keyword(&name) {
+    name.push_str("_step");
+  }
+  name
+}
+
+fn is_rust_reserved_keyword(ident: &str) -> bool {
+  matches!(
+    ident,
+    "as"
+      | "async"
+      | "await"
+      | "break"
+      | "const"
+      | "continue"
+      | "crate"
+      | "dyn"
+      | "else"
+      | "enum"
+      | "extern"
+      | "false"
+      | "fn"
+      | "for"
+      | "gen"
+      | "if"
+      | "impl"
+      | "in"
+      | "let"
+      | "loop"
+      | "match"
+      | "mod"
+      | "move"
+      | "mut"
+      | "pub"
+      | "ref"
+      | "return"
+      | "self"
+      | "static"
+      | "struct"
+      | "super"
+      | "trait"
+      | "true"
+      | "type"
+      | "unsafe"
+      | "use"
+      | "where"
+      | "while"
+      | "abstract"
+      | "become"
+      | "box"
+      | "do"
+      | "final"
+      | "macro"
+      | "override"
+      | "priv"
+      | "try"
+      | "typeof"
+      | "unsized"
+      | "virtual"
+      | "yield"
+  )
 }
 
 /// Map a Gherkin keyword to the appropriate proc-macro attribute name.
@@ -390,5 +581,98 @@ mod tests {
 
     // And/But snippets emit `Given` (cucumber-js behaviour).
     assert!(generate_js_snippet("And", "x", false, false).starts_with("Given('"));
+  }
+
+  #[test]
+  fn apostrophe_contractions_are_not_treated_as_quoted_strings() {
+    let text = "I don't see the user's profile";
+    let (expr, params) = analyze_step_text(text);
+    assert_eq!(expr, "I don't see the user's profile");
+    assert_eq!(params, [] as [&str; 0]);
+    let compiled = crate::expression::compile(&expr).unwrap();
+    assert!(compiled.regex.is_match(text));
+  }
+
+  #[test]
+  fn escaped_quotes_inside_quoted_strings_stay_single_param() {
+    let double_text = r#"I see "say \"hi\"" on screen"#;
+    let (expr, params) = analyze_step_text(double_text);
+    assert_eq!(expr, "I see {string} on screen");
+    assert_eq!(params, vec!["String"]);
+    let compiled = crate::expression::compile(&expr).unwrap();
+    assert!(compiled.regex.is_match(double_text));
+
+    let single_text = r"I see 'it\'s ok' now";
+    let (expr2, params2) = analyze_step_text(single_text);
+    assert_eq!(expr2, "I see {string} now");
+    assert_eq!(params2, vec!["String"]);
+    let compiled2 = crate::expression::compile(&expr2).unwrap();
+    assert!(compiled2.regex.is_match(single_text));
+  }
+
+  #[test]
+  fn cucumber_metacharacters_are_escaped_and_compile_to_match_original() {
+    let text = "I click (ok) / {foo} in C:\\dir";
+    let (expr, params) = analyze_step_text(text);
+    assert_eq!(expr, r"I click \(ok\) \/ \{foo\} in C:\\dir");
+    assert_eq!(params, [] as [&str; 0]);
+    let compiled = crate::expression::compile(&expr).unwrap();
+    assert!(compiled.regex.is_match(text));
+
+    // Rust snippet must double-escape backslashes so the string literal stays valid Rust.
+    let rust = generate_snippet("When", text, false, false);
+    assert!(
+      rust.contains(r#"#[when("I click \\(ok\\) \\/ \\{foo\\} in C:\\\\dir")]"#),
+      "got: {rust}"
+    );
+  }
+
+  #[test]
+  fn fn_name_handles_leading_digits_empty_and_reserved_keywords() {
+    assert_eq!(to_snake_case_fn_name("404 error page"), "_404_error_page");
+    assert_eq!(to_snake_case_fn_name("!!!"), "step_fn");
+    assert_eq!(to_snake_case_fn_name("match"), "match_step");
+    assert_eq!(to_snake_case_fn_name("type"), "type_step");
+    assert_eq!(to_snake_case_fn_name("async"), "async_step");
+    assert_eq!(to_snake_case_fn_name("self"), "self_step");
+  }
+
+  #[test]
+  fn generate_snippet_for_style_supports_all_styles_and_prev_keyword() {
+    let ts = generate_snippet_for_style(
+      "And",
+      Some("When"),
+      "I add 3 \"apples\"",
+      false,
+      false,
+      SnippetStyle::TypeScript,
+    );
+    assert_eq!(
+      ts,
+      "When('I add {int} {string}', async function (arg0: number, arg1: string) {\n  return 'pending';\n});"
+    );
+
+    let pw = generate_snippet_for_style(
+      "But",
+      Some("Then"),
+      "I have 2 \"pears\"",
+      true,
+      false,
+      SnippetStyle::PlaywrightBdd,
+    );
+    assert_eq!(
+      pw,
+      "Then('I have {int} {string}', async ({ page }, arg0: number, arg1: string, dataTable: DataTable) => {\n  // TODO: implement step\n});"
+    );
+
+    let pw_no_args =
+      generate_snippet_for_style("*", None, "something works", false, false, SnippetStyle::PlaywrightBdd);
+    assert_eq!(
+      pw_no_args,
+      "Given('something works', async ({ page }) => {\n  // TODO: implement step\n});"
+    );
+
+    let rust = generate_snippet_for_style("And", Some("Then"), "the page loads", false, false, SnippetStyle::Rust);
+    assert!(rust.starts_with("#[then(\"the page loads\")]"), "got: {rust}");
   }
 }

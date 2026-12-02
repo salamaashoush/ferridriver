@@ -17,6 +17,25 @@ pub struct CustomParamType {
   pub regex: String,
   /// Optional transformer function that converts the matched text to a `StepParam`.
   pub transformer: Option<ParamTransformer>,
+  /// Whether this parameter type should be considered when generating step snippets (default: `true`).
+  pub use_for_snippets: bool,
+  /// Whether this parameter type is preferred for regexp match resolution (default: `false`).
+  pub prefer_for_regexp_match: bool,
+}
+
+impl CustomParamType {
+  /// Create a custom parameter type with default Cucumber options
+  /// (`use_for_snippets = true`, `prefer_for_regexp_match = false`, `transformer = None`).
+  #[must_use]
+  pub fn new(name: impl Into<String>, regex: impl Into<String>) -> Self {
+    Self {
+      name: name.into(),
+      regex: regex.into(),
+      transformer: None,
+      use_for_snippets: true,
+      prefer_for_regexp_match: false,
+    }
+  }
 }
 
 /// Registry of custom parameter types.
@@ -70,6 +89,11 @@ impl ParameterTypeRegistry {
   #[must_use]
   pub fn is_empty(&self) -> bool {
     self.types.is_empty()
+  }
+
+  /// Iterate over all registered custom parameter types.
+  pub fn iter(&self) -> impl Iterator<Item = &CustomParamType> {
+    self.types.values()
   }
 }
 

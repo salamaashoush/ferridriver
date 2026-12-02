@@ -20,13 +20,14 @@ fn invalid_expr(reason: impl Into<String>) -> FerriError {
   FerriError::invalid_argument("cucumber-expression", reason)
 }
 
-/// Parameter names the cucumber-expressions expander handles itself.
-pub const BUILTIN_PARAM_TYPES: [&str; 5] = ["", "int", "float", "word", "string"];
+/// Built-in Cucumber expression parameter names.
+pub const BUILTIN_PARAM_TYPES: [&str; 7] = ["", "int", "float", "bigint", "bigdecimal", "word", "string"];
 
 /// Custom parameter types, resolved during AST expansion.
 ///
-/// Built-in names resolve to `None` so the expander keeps its own definitions,
-/// which is the same precedence [`param_type_of`] applies.
+/// Built-in names handled natively by `cucumber-expressions` resolve to `None`
+/// so the expander keeps its own definitions. `{bigint}` and `{bigdecimal}` are
+/// provided here as built-in regexes so they cannot be shadowed by user types.
 #[derive(Clone, Copy)]
 struct RegistryParameters<'r>(&'r ParameterTypeRegistry);
 
@@ -36,10 +37,12 @@ impl<'r, 's> ParametersProvider<Spanned<'s>> for RegistryParameters<'r> {
 
   fn get(&self, input: &Spanned<'s>) -> Option<Self::Value> {
     let name: &str = input.fragment();
-    if BUILTIN_PARAM_TYPES.contains(&name) {
-      return None;
+    match name {
+      "" | "int" | "float" | "word" | "string" => None,
+      "bigint" => Some(r"-?\d+"),
+      "bigdecimal" => Some(r"-?\d+(?:\.\d+)?"),
+      _ => self.0.find(name).map(|custom| custom.regex.as_str()),
     }
-    self.0.find(name).map(|custom| custom.regex.as_str())
   }
 }
 
@@ -49,6 +52,8 @@ pub enum ParamType {
   String,
   Int,
   Float,
+  BigInt,
+  BigDecimal,
   Word,
   /// Anonymous capture group.
   Anonymous,
@@ -59,14 +64,14 @@ pub enum ParamType {
 /// Where a parameter's value lives in the compiled regex.
 ///
 /// A parameter expands either to one positional group, or — when its matcher
-/// carries capture groups of its own — to a run of named groups
-/// `__{id}_{n}`, of which the one that participated in the match holds the
-/// value. `{string}` is the built-in case of the latter (`__{id}_0` for the
-/// double-quoted variant, `__{id}_1` for the single-quoted one).
+/// carries capture groups of its own — to a run of pre-resolved integer group
+/// indices (corresponding to the `__{id}_{n}` groups emitted by the expander).
+/// `{string}` is the built-in case of the latter (index 0 for the double-quoted
+/// variant, index 1 for the single-quoted one).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParamSlot {
   Positional(usize),
-  Named(Vec<String>),
+  Groups(Vec<usize>),
 }
 
 /// A parameter with its type, the unique ID assigned by the parser, and the
@@ -168,19 +173,21 @@ fn param_type_of(name: &str) -> ParamType {
     "string" => ParamType::String,
     "int" => ParamType::Int,
     "float" => ParamType::Float,
+    "bigint" => ParamType::BigInt,
+    "bigdecimal" => ParamType::BigDecimal,
     "word" => ParamType::Word,
     "" => ParamType::Anonymous,
     other => ParamType::Custom(other.to_string()),
   }
 }
 
-/// Map every declared parameter onto the capture groups the expander emitted
-/// for it, in order. A parameter owns either a run of `__{id}_{n}` named
-/// groups or exactly one unnamed positional group; anything else means the
-/// expansion and the AST walk disagree, which is a hard error rather than a
-/// silently shifted parameter list.
+/// Map every declared parameter onto the capture group indices the expander
+/// emitted for it, in order. A parameter owns either a run of `__{id}_{n}`
+/// groups (pre-resolved to integer indices) or exactly one unnamed positional
+/// group; anything else means the expansion and the AST walk disagree, which
+/// is a hard error rather than a silently shifted parameter list.
 fn assign_slots(expression: &str, regex: &Regex, declared: Vec<(ParamType, usize)>) -> Result<Vec<ParamInfo>> {
-  let names: Vec<Option<String>> = regex.capture_names().map(|n| n.map(str::to_string)).collect();
+  let names: Vec<Option<&str>> = regex.capture_names().collect();
   let mut infos = Vec::with_capacity(declared.len());
   let mut group = 1_usize;
 
@@ -191,7 +198,7 @@ fn assign_slots(expression: &str, regex: &Regex, declared: Vec<(ParamType, usize
       if !name.starts_with(&prefix) {
         break;
       }
-      own_groups.push(name.clone());
+      own_groups.push(group);
       group += 1;
     }
 
@@ -215,7 +222,7 @@ fn assign_slots(expression: &str, regex: &Regex, declared: Vec<(ParamType, usize
         },
       }
     } else {
-      ParamSlot::Named(own_groups)
+      ParamSlot::Groups(own_groups)
     };
 
     infos.push(ParamInfo { ty, id, slot });
@@ -255,20 +262,77 @@ pub fn extract_params_with_custom(
   let mut params = Vec::with_capacity(types.len());
 
   for info in infos {
+    // Handle `{string}` with quote-aware unescaping: group 0 is double-quoted
+    // (`\"` -> `"`), group 1 is single-quoted (`\'` -> `'`).
+    if info.ty == ParamType::String {
+      let extracted = match &info.slot {
+        ParamSlot::Positional(index) => captures.get(*index).map(|m| m.as_str().to_string()),
+        ParamSlot::Groups(indices) => {
+          if let Some(m) = indices.first().and_then(|&idx| captures.get(idx)) {
+            Some(m.as_str().replace("\\\"", "\""))
+          } else if let Some(m) = indices.get(1).and_then(|&idx| captures.get(idx)) {
+            Some(m.as_str().replace("\\'", "'"))
+          } else {
+            indices
+              .iter()
+              .find_map(|&idx| captures.get(idx))
+              .map(|m| m.as_str().to_string())
+          }
+        },
+      };
+      match extracted {
+        Some(s) => params.push(StepParam::String(s)),
+        None => params.push(StepParam::Absent),
+      }
+      continue;
+    }
+
+    // Handle custom parameter types, collecting ALL participating capture groups
+    // for multi-group regexes (e.g. `([A-Z]{3})-([A-Z]{3})`).
+    if let ParamType::Custom(name) = &info.ty {
+      let groups: Vec<String> = match &info.slot {
+        ParamSlot::Positional(index) => captures.get(*index).map_or_default(|m| vec![m.as_str().to_string()]),
+        ParamSlot::Groups(indices) => indices
+          .iter()
+          .filter_map(|&idx| captures.get(idx).map(|m| m.as_str().to_string()))
+          .collect(),
+      };
+      let Some(first) = groups.first() else {
+        params.push(StepParam::Absent);
+        continue;
+      };
+      let param = match custom_types.and_then(|registry| registry.find(name)) {
+        Some(custom) => match &custom.transformer {
+          Some(transformer) => transformer(first),
+          None => StepParam::Custom {
+            type_name: name.clone(),
+            value: first.clone(),
+            groups,
+          },
+        },
+        None => StepParam::Custom {
+          type_name: name.clone(),
+          value: first.clone(),
+          groups,
+        },
+      };
+      params.push(param);
+      continue;
+    }
+
     let matched = match &info.slot {
       ParamSlot::Positional(index) => captures.get(*index),
-      ParamSlot::Named(names) => names.iter().find_map(|name| captures.name(name)),
+      ParamSlot::Groups(indices) => indices.iter().find_map(|&idx| captures.get(idx)),
     };
     // Only a raw regular expression can leave a group out of a match; every
     // cucumber-expression parameter takes part in it.
-    if matched.is_none() {
+    let Some(m) = matched else {
       params.push(StepParam::Absent);
       continue;
-    }
-    let cap = matched.map_or("", |m| m.as_str());
+    };
+    let cap = m.as_str();
 
     let param = match &info.ty {
-      ParamType::String => StepParam::String(cap.to_string()),
       ParamType::Int => {
         let val = cap
           .parse::<i64>()
@@ -281,20 +345,10 @@ pub fn extract_params_with_custom(
           .map_err(|e| invalid_expr(format!("failed to parse float param \"{cap}\": {e}")))?;
         StepParam::Float(val)
       },
+      ParamType::BigInt => StepParam::BigInt(cap.to_string()),
+      ParamType::BigDecimal => StepParam::BigDecimal(cap.to_string()),
       ParamType::Word | ParamType::Anonymous => StepParam::Word(cap.to_string()),
-      ParamType::Custom(name) => match custom_types.and_then(|registry| registry.find(name)) {
-        Some(custom) => match &custom.transformer {
-          Some(transformer) => transformer(cap),
-          None => StepParam::Custom {
-            type_name: name.clone(),
-            value: cap.to_string(),
-          },
-        },
-        None => StepParam::Custom {
-          type_name: name.clone(),
-          value: cap.to_string(),
-        },
-      },
+      ParamType::String | ParamType::Custom(_) => StepParam::String(cap.to_string()),
     };
 
     params.push(param);
@@ -402,11 +456,7 @@ mod tests {
     let mut reg = ParameterTypeRegistry::new();
     for (name, regex) in types {
       reg
-        .register(crate::param_type::CustomParamType {
-          name: (*name).to_string(),
-          regex: (*regex).to_string(),
-          transformer: None,
-        })
+        .register(crate::param_type::CustomParamType::new(*name, *regex))
         .expect("parameter type should register");
     }
     reg
@@ -429,6 +479,7 @@ mod tests {
       vec![StepParam::Custom {
         type_name: "color".into(),
         value: "green".into(),
+        groups: vec!["green".into()],
       }]
     );
   }
@@ -444,10 +495,12 @@ mod tests {
         StepParam::Custom {
           type_name: "amount".into(),
           value: "42".into(),
+          groups: vec!["42".into()],
         },
         StepParam::Custom {
           type_name: "unit".into(),
           value: "usd".into(),
+          groups: vec!["usd".into()],
         },
       ]
     );
@@ -457,13 +510,68 @@ mod tests {
   fn custom_type_with_inner_capture_groups_matches() {
     let reg = registry(&[("quoted", "\"([^\"]*)\"|'([^']*)'")]);
     let expr = compile_with_custom("I type {quoted} twice", &reg).unwrap();
-    assert!(matches!(expr.param_infos[0].slot, ParamSlot::Named(ref n) if n.len() == 2));
+    assert!(matches!(expr.param_infos[0].slot, ParamSlot::Groups(ref g) if g.len() == 2));
     assert_eq!(
       param_of(&expr, "I type 'hi' twice"),
       vec![StepParam::Custom {
         type_name: "quoted".into(),
         value: "hi".into(),
+        groups: vec!["hi".into()],
       }]
+    );
+  }
+
+  #[test]
+  fn custom_type_with_multiple_participating_capture_groups_collects_all() {
+    let reg = registry(&[("flight", r"([A-Z]{3})-([A-Z]{3})")]);
+    let expr = compile_with_custom("flight {flight} is delayed", &reg).unwrap();
+    assert!(matches!(expr.param_infos[0].slot, ParamSlot::Groups(ref g) if g.len() == 2));
+    assert_eq!(
+      param_of(&expr, "flight LHR-CDG is delayed"),
+      vec![StepParam::Custom {
+        type_name: "flight".into(),
+        value: "LHR".into(),
+        groups: vec!["LHR".into(), "CDG".into()],
+      }]
+    );
+  }
+
+  #[test]
+  fn string_param_unescapes_matching_quotes() {
+    let expr = compile("I say {string}").unwrap();
+    assert_eq!(
+      param_of(&expr, r#"I say "hello \"world\"""#),
+      vec![StepParam::String(r#"hello "world""#.into())]
+    );
+    assert_eq!(
+      param_of(&expr, r"I say 'it\'s fine'"),
+      vec![StepParam::String("it's fine".into())]
+    );
+    // Single-quoted string preserves `\"` verbatim; double-quoted preserves `\'` verbatim.
+    assert_eq!(
+      param_of(&expr, r#"I say 'keep \"this\"'"#),
+      vec![StepParam::String(r#"keep \"this\""#.into())]
+    );
+    assert_eq!(
+      param_of(&expr, r#"I say "keep \'this\'""#),
+      vec![StepParam::String(r"keep \'this\'".into())]
+    );
+  }
+
+  #[test]
+  fn builtin_bigint_and_bigdecimal_params() {
+    let expr = compile("balance is {bigint} with rate {bigdecimal}").unwrap();
+    assert_eq!(expr.param_types, vec![ParamType::BigInt, ParamType::BigDecimal]);
+    assert_eq!(
+      param_of(&expr, "balance is -99999999999999999999999999 with rate 12345.67890"),
+      vec![
+        StepParam::BigInt("-99999999999999999999999999".into()),
+        StepParam::BigDecimal("12345.67890".into()),
+      ]
+    );
+    assert_eq!(
+      param_of(&expr, "balance is 42 with rate -7"),
+      vec![StepParam::BigInt("42".into()), StepParam::BigDecimal("-7".into())]
     );
   }
 
@@ -478,6 +586,7 @@ mod tests {
         StepParam::Custom {
           type_name: "color".into(),
           value: "blue".into(),
+          groups: vec!["blue".into()],
         },
         StepParam::Int(3),
       ]
@@ -487,15 +596,11 @@ mod tests {
   #[test]
   fn custom_type_transformer_runs_on_the_matched_text() {
     let mut reg = ParameterTypeRegistry::new();
-    reg
-      .register(crate::param_type::CustomParamType {
-        name: "amount".into(),
-        regex: r"\d+".into(),
-        transformer: Some(std::sync::Arc::new(|s: &str| {
-          StepParam::Int(s.parse::<i64>().unwrap_or(-1) * 2)
-        })),
-      })
-      .unwrap();
+    let mut pt = crate::param_type::CustomParamType::new("amount", r"\d+");
+    pt.transformer = Some(std::sync::Arc::new(|s: &str| {
+      StepParam::Int(s.parse::<i64>().unwrap_or(-1) * 2)
+    }));
+    reg.register(pt).unwrap();
     let expr = compile_with_custom("I pay {amount}", &reg).unwrap();
     let caps = expr.regex.captures("I pay 21").unwrap();
     let params = extract_params_with_custom(&caps, &expr.param_types, &expr.param_infos, Some(&reg)).unwrap();
@@ -505,29 +610,19 @@ mod tests {
   #[test]
   fn builtin_and_duplicate_names_are_rejected_at_registration() {
     let mut reg = ParameterTypeRegistry::new();
-    let builtin = reg
-      .register(crate::param_type::CustomParamType {
-        name: "int".into(),
-        regex: "one|two".into(),
-        transformer: None,
-      })
-      .unwrap_err()
-      .to_string();
-    assert!(builtin.contains("built-in parameter type"), "got: {builtin}");
+    for builtin_name in ["int", "bigint", "bigdecimal"] {
+      let builtin = reg
+        .register(crate::param_type::CustomParamType::new(builtin_name, "one|two"))
+        .unwrap_err()
+        .to_string();
+      assert!(builtin.contains("built-in parameter type"), "got: {builtin}");
+    }
 
     reg
-      .register(crate::param_type::CustomParamType {
-        name: "color".into(),
-        regex: "red|blue".into(),
-        transformer: None,
-      })
+      .register(crate::param_type::CustomParamType::new("color", "red|blue"))
       .unwrap();
     let dup = reg
-      .register(crate::param_type::CustomParamType {
-        name: "color".into(),
-        regex: "green".into(),
-        transformer: None,
-      })
+      .register(crate::param_type::CustomParamType::new("color", "green"))
       .unwrap_err()
       .to_string();
     assert!(dup.contains("already a parameter type"), "got: {dup}");

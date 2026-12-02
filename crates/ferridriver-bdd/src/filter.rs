@@ -12,8 +12,10 @@ fn invalid(reason: impl Into<String>) -> FerriError {
 }
 
 /// AST for tag filter expressions.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TagExpression {
+  /// Matches every scenario (returned for an empty or whitespace-only expression).
+  Always,
   /// Matches a single tag (e.g., `@smoke`).
   Tag(String),
   /// Negation: `not @tag`.
@@ -27,13 +29,17 @@ pub enum TagExpression {
 impl TagExpression {
   /// Parse a tag expression string.
   ///
+  /// Empty or whitespace-only input produces [`TagExpression::Always`].
+  /// Tag names accept any non-whitespace character except unescaped `(` and `)`,
+  /// with `\` escaping `(`, `)`, space, or `\` (matching `@cucumber/tag-expressions`).
+  ///
   /// Grammar:
   /// ```text
-  /// expr     = or_expr
+  /// expr     = "" | or_expr
   /// or_expr  = and_expr ("or" and_expr)*
   /// and_expr = not_expr ("and" not_expr)*
   /// not_expr = "not" not_expr | atom
-  /// atom     = "@" IDENT | "(" expr ")"
+  /// atom     = "@" TAG_CHARS | "(" expr ")"
   /// ```
   ///
   /// # Errors
@@ -41,6 +47,9 @@ impl TagExpression {
   /// When `input` does not follow the grammar above.
   pub fn parse(input: &str) -> Result<Self> {
     let tokens = tokenize(input)?;
+    if tokens.is_empty() {
+      return Ok(Self::Always);
+    }
     let mut pos = 0;
     let result = parse_or(&tokens, &mut pos)?;
     if pos < tokens.len() {
@@ -53,6 +62,7 @@ impl TagExpression {
   #[must_use]
   pub fn matches(&self, tags: &[String]) -> bool {
     match self {
+      Self::Always => true,
       Self::Tag(t) => tags.iter().any(|tag| tag == t),
       Self::Not(inner) => !inner.matches(tags),
       Self::And(a, b) => a.matches(tags) && b.matches(tags),
@@ -79,7 +89,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
 
   while let Some(&c) = chars.peek() {
     match c {
-      ' ' | '\t' | '\n' | '\r' => {
+      c if c.is_whitespace() => {
         chars.next();
       },
       '(' => {
@@ -94,11 +104,17 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
         chars.next();
         let mut name = String::new();
         while let Some(&nc) = chars.peek() {
-          if nc.is_alphanumeric() || nc == '_' || nc == '-' {
+          if nc == '\\' {
+            chars.next();
+            let Some(escaped) = chars.next() else {
+              return Err(invalid("trailing backslash in tag name"));
+            };
+            name.push(escaped);
+          } else if nc.is_whitespace() || nc == '(' || nc == ')' {
+            break;
+          } else {
             name.push(nc);
             chars.next();
-          } else {
-            break;
           }
         }
         if name.is_empty() {
@@ -109,12 +125,11 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
       _ => {
         let mut word = String::new();
         while let Some(&nc) = chars.peek() {
-          if nc.is_alphanumeric() || nc == '_' {
-            word.push(nc);
-            chars.next();
-          } else {
+          if nc.is_whitespace() || nc == '(' || nc == ')' {
             break;
           }
+          word.push(nc);
+          chars.next();
         }
         match word.as_str() {
           "and" => tokens.push(Token::And),
@@ -250,5 +265,50 @@ mod tests {
     assert!(!expr.matches(&["@smoke".to_string(), "@wip".to_string()]));
     assert!(expr.matches(&["@regression".to_string()]));
     assert!(!expr.matches(&["@other".to_string()]));
+  }
+
+  #[test]
+  fn parse_empty_and_whitespace_matches_everything() {
+    let empty = TagExpression::parse("").unwrap();
+    assert_eq!(empty, TagExpression::Always);
+    assert!(empty.matches(&[]));
+    assert!(empty.matches(&["@anything".to_string()]));
+
+    let ws = TagExpression::parse("   \t\n  ").unwrap();
+    assert_eq!(ws, TagExpression::Always);
+    assert!(ws.matches(&[]));
+  }
+
+  #[test]
+  fn parse_cucumber_special_tag_characters() {
+    for tag in [
+      "@retries:2",
+      "@mode:serial",
+      "@env:staging",
+      "@v1.2",
+      "@team/auth",
+      "@jira#123",
+    ] {
+      let expr = TagExpression::parse(tag).unwrap();
+      assert!(expr.matches(&[tag.to_string()]), "failed to match {tag}");
+      assert!(!expr.matches(&["@other".to_string()]));
+    }
+
+    let combined = TagExpression::parse("(@retries:2 or @env:staging) and not @team/auth").unwrap();
+    assert!(combined.matches(&["@retries:2".to_string()]));
+    assert!(!combined.matches(&["@retries:2".to_string(), "@team/auth".to_string()]));
+  }
+
+  #[test]
+  fn parse_escaped_tag_characters() {
+    let expr = TagExpression::parse(r"@use\(locale=de-DE\) and @a\ b and @path\\x").unwrap();
+    assert!(expr.matches(&[
+      "@use(locale=de-DE)".to_string(),
+      "@a b".to_string(),
+      r"@path\x".to_string(),
+    ]));
+    assert!(!expr.matches(&["@use(locale=de-DE)".to_string()]));
+
+    assert!(TagExpression::parse(r"@dangling\").is_err());
   }
 }

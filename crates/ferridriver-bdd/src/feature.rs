@@ -120,6 +120,82 @@ impl ParsedFeature {
     }
     lines
   }
+
+  /// Extract a step's doc string from source lines, returning `(content, media_type, opening_line)`.
+  ///
+  /// The `gherkin` 0.16 crate does not separate a doc string's media type
+  /// (e.g. `"""json` or `` ```xml ``) from its body, nor does it record the
+  /// fence's line number. Reading the fence directly off the source lines
+  /// recovers both cleanly and dedents the body per the Gherkin specification.
+  #[must_use]
+  pub fn extract_docstring(&self, step_line: usize, fallback: &str) -> (String, Option<String>, usize) {
+    let mut line = step_line + 1;
+    let (opening_line, fence, indent, media_type) = loop {
+      let Some(raw) = self.line(line) else {
+        return (fallback.to_string(), None, step_line + 1);
+      };
+      let trimmed = raw.trim();
+      if trimmed.is_empty() || trimmed.starts_with('#') {
+        line += 1;
+        continue;
+      }
+      let trimmed_start = raw.trim_start();
+      let fence = if trimmed_start.starts_with("\"\"\"") {
+        "\"\"\""
+      } else if trimmed_start.starts_with("```") {
+        "```"
+      } else {
+        return (fallback.to_string(), None, step_line + 1);
+      };
+      let indent = raw.chars().take_while(|c| c.is_whitespace()).count();
+      let after_fence = trimmed_start.strip_prefix(fence).unwrap_or("").trim();
+      let media_type = (!after_fence.is_empty()).then(|| after_fence.to_string());
+      break (line, fence, indent, media_type);
+    };
+
+    let escaped_fence = if fence == "\"\"\"" { "\\\"\\\"\\\"" } else { "\\`\\`\\`" };
+    let mut body_lines = Vec::new();
+    let mut cursor = opening_line + 1;
+    let mut closed = false;
+    while let Some(raw) = self.line(cursor) {
+      let trimmed = raw.trim();
+      if trimmed == fence {
+        closed = true;
+        break;
+      }
+      let dedented = strip_leading_whitespace(raw, indent);
+      let unescaped = if dedented.contains(escaped_fence) {
+        dedented.replace(escaped_fence, fence)
+      } else {
+        dedented.to_string()
+      };
+      body_lines.push(unescaped);
+      cursor += 1;
+    }
+
+    if !closed {
+      return (fallback.to_string(), media_type, opening_line);
+    }
+
+    (body_lines.join("\n"), media_type, opening_line)
+  }
+}
+
+/// Strip up to `max_chars` leading whitespace characters from `line`.
+fn strip_leading_whitespace(line: &str, max_chars: usize) -> &str {
+  let mut remaining = line;
+  let mut stripped = 0;
+  while stripped < max_chars {
+    let mut chars = remaining.chars();
+    match chars.next() {
+      Some(c) if c.is_whitespace() => {
+        remaining = chars.as_str();
+        stripped += 1;
+      },
+      _ => break,
+    }
+  }
+  remaining
 }
 
 /// A collection of parsed features.
@@ -138,6 +214,17 @@ impl FeatureSet {
   ///
   /// When a pattern is not a valid glob.
   pub fn discover(patterns: &[String], ignore: &[String]) -> Result<Vec<PathBuf>> {
+    let compiled_ignore: Vec<glob::Pattern> = ignore
+      .iter()
+      .filter_map(|ig| match glob::Pattern::new(ig) {
+        Ok(p) => Some(p),
+        Err(e) => {
+          tracing::warn!("invalid ignore glob pattern \"{ig}\": {e}");
+          None
+        },
+      })
+      .collect();
+
     let mut files = Vec::new();
 
     for raw_pattern in patterns {
@@ -156,9 +243,7 @@ impl FeatureSet {
         match entry {
           Ok(path) => {
             if path.extension().and_then(|e| e.to_str()) == Some("feature") {
-              let should_ignore = ignore
-                .iter()
-                .any(|ig| glob::Pattern::new(ig).is_ok_and(|p| p.matches_path(&path)));
+              let should_ignore = compiled_ignore.iter().any(|p| p.matches_path(&path));
               if !should_ignore {
                 files.push(path);
               }
@@ -190,29 +275,55 @@ impl FeatureSet {
 
   /// Parse feature files with an optional default language for i18n keyword support.
   ///
+  /// Reads each file once from disk. When more than 4 files are parsed, parsing
+  /// runs in parallel across scoped worker threads while preserving deterministic
+  /// input path order.
+  ///
   /// # Errors
   ///
   /// When `language` names no Gherkin dialect, or a file fails to read or parse.
   pub fn parse_with_language(files: Vec<PathBuf>, language: Option<&str>) -> Result<Self> {
-    let mut features = Vec::with_capacity(files.len());
+    if let Some(lang) = language {
+      gherkin::GherkinEnv::new(lang)
+        .map_err(|e| FerriError::unsupported(format!("unsupported language \"{lang}\": {e}")))?;
+    }
 
-    for path in files {
-      let env = if let Some(lang) = language {
-        gherkin::GherkinEnv::new(lang)
-          .map_err(|e| FerriError::unsupported(format!("unsupported language \"{lang}\": {e}")))?
-      } else {
-        gherkin::GherkinEnv::default()
-      };
-      let mut feature = gherkin::Feature::parse_path(&path, env)
-        .map_err(|e| FerriError::backend(format!("failed to parse {}: {e}", path.display())))?;
-
-      // parse_path may not set the path field, ensure it is set.
-      if feature.path.is_none() {
-        feature.path = Some(path.clone());
+    if files.len() <= 4 {
+      let mut features = Vec::with_capacity(files.len());
+      for path in files {
+        features.push(parse_one_file(path, language)?);
       }
+      return Ok(Self { features });
+    }
 
-      let source = std::fs::read_to_string(&path).unwrap_or_default();
-      features.push(ParsedFeature::with_source(path, feature, &source));
+    let workers = std::thread::available_parallelism()
+      .map_or(4, std::num::NonZeroUsize::get)
+      .min(files.len());
+    let chunk_size = files.len().div_ceil(workers);
+
+    let chunk_results: Vec<Result<Vec<ParsedFeature>>> = std::thread::scope(|scope| {
+      let mut handles = Vec::with_capacity(workers);
+      for chunk in files.chunks(chunk_size) {
+        handles.push(scope.spawn(move || {
+          let mut parsed = Vec::with_capacity(chunk.len());
+          for path in chunk {
+            parsed.push(parse_one_file(path.clone(), language)?);
+          }
+          Ok(parsed)
+        }));
+      }
+      handles
+        .into_iter()
+        .map(|h| {
+          h.join()
+            .unwrap_or_else(|_| Err(FerriError::backend("feature parser thread panicked")))
+        })
+        .collect()
+    });
+
+    let mut features = Vec::with_capacity(files.len());
+    for chunk in chunk_results {
+      features.extend(chunk?);
     }
 
     Ok(Self { features })
@@ -224,7 +335,16 @@ impl FeatureSet {
   ///
   /// When `text` is not valid Gherkin.
   pub fn parse_text(text: &str) -> Result<Self> {
-    let env = gherkin::GherkinEnv::default();
+    Self::parse_text_with_language(text, None)
+  }
+
+  /// Parse inline Gherkin text with an optional default language.
+  ///
+  /// # Errors
+  ///
+  /// When `language` is unsupported or `text` is not valid Gherkin.
+  pub fn parse_text_with_language(text: &str, language: Option<&str>) -> Result<Self> {
+    let env = build_gherkin_env(language)?;
     let feature = gherkin::Feature::parse(text, env)
       .map_err(|e| FerriError::backend(format!("failed to parse Gherkin text: {e}")))?;
     Ok(Self {
@@ -238,12 +358,43 @@ impl FeatureSet {
   ///
   /// As [`Self::discover`] and [`Self::parse`].
   pub fn discover_and_parse(patterns: &[String], ignore: &[String]) -> Result<Self> {
+    Self::discover_and_parse_with_language(patterns, ignore, None)
+  }
+
+  /// Discover and parse `.feature` files with an optional default Gherkin language.
+  ///
+  /// # Errors
+  ///
+  /// As [`Self::discover`] and [`Self::parse_with_language`].
+  pub fn discover_and_parse_with_language(
+    patterns: &[String],
+    ignore: &[String],
+    language: Option<&str>,
+  ) -> Result<Self> {
     let files = Self::discover(patterns, ignore)?;
     if files.is_empty() {
       tracing::warn!("no .feature files found matching patterns: {patterns:?}");
     }
-    Self::parse(files)
+    Self::parse_with_language(files, language)
   }
+}
+
+fn build_gherkin_env(language: Option<&str>) -> Result<gherkin::GherkinEnv> {
+  if let Some(lang) = language {
+    gherkin::GherkinEnv::new(lang).map_err(|e| FerriError::unsupported(format!("unsupported language \"{lang}\": {e}")))
+  } else {
+    Ok(gherkin::GherkinEnv::default())
+  }
+}
+
+fn parse_one_file(path: PathBuf, language: Option<&str>) -> Result<ParsedFeature> {
+  let source = std::fs::read_to_string(&path)
+    .map_err(|e| FerriError::backend(format!("failed to read {}: {e}", path.display())))?;
+  let env = build_gherkin_env(language)?;
+  let mut feature = gherkin::Feature::parse(&source, env)
+    .map_err(|e| FerriError::backend(format!("failed to parse {}: {e}", path.display())))?;
+  feature.path = Some(path.clone());
+  Ok(ParsedFeature::with_source(path, feature, &source))
 }
 
 /// Extract tags from a Gherkin feature/scenario as `@tag` strings.
@@ -259,4 +410,74 @@ pub fn extract_tags(tags: &[String]) -> Vec<String> {
 #[must_use]
 pub fn table_to_vec(table: &gherkin::Table) -> crate::data_table::DataTable {
   crate::data_table::DataTable::new(table.rows.clone())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn discover_and_parse_with_language_parses_french_features() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bonjour.feature");
+    std::fs::write(
+      &path,
+      "Fonctionnalité: Salutations\n  Scénario: Dire bonjour\n    Soit un utilisateur\n",
+    )
+    .unwrap();
+
+    let patterns = vec![dir.path().to_string_lossy().into_owned()];
+    let set = FeatureSet::discover_and_parse_with_language(&patterns, &[], Some("fr")).unwrap();
+    assert_eq!(set.features.len(), 1);
+    assert_eq!(set.features[0].feature.name, "Salutations");
+    assert_eq!(set.features[0].feature.path.as_deref(), Some(path.as_path()));
+  }
+
+  #[test]
+  fn parallel_parse_preserves_deterministic_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = Vec::new();
+    for i in 0..8 {
+      let path = dir.path().join(format!("f_{i:02}.feature"));
+      std::fs::write(
+        &path,
+        format!("Feature: Feature {i}\n  Scenario: S{i}\n    Given step {i}\n"),
+      )
+      .unwrap();
+      paths.push(path);
+    }
+
+    let set = FeatureSet::parse(paths.clone()).unwrap();
+    let names: Vec<&str> = set.features.iter().map(|f| f.feature.name.as_str()).collect();
+    assert_eq!(
+      names,
+      vec![
+        "Feature 0",
+        "Feature 1",
+        "Feature 2",
+        "Feature 3",
+        "Feature 4",
+        "Feature 5",
+        "Feature 6",
+        "Feature 7",
+      ]
+    );
+    for (parsed, expected_path) in set.features.iter().zip(paths.iter()) {
+      assert_eq!(&parsed.path, expected_path);
+      assert_eq!(parsed.feature.path.as_deref(), Some(expected_path.as_path()));
+    }
+  }
+
+  #[test]
+  fn discover_respects_ignore_globs() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("keep.feature"), "Feature: Keep\n").unwrap();
+    std::fs::write(dir.path().join("skip.feature"), "Feature: Skip\n").unwrap();
+
+    let patterns = vec![dir.path().to_string_lossy().into_owned()];
+    let ignore = vec!["**/skip.feature".to_string()];
+    let found = FeatureSet::discover(&patterns, &ignore).unwrap();
+    assert_eq!(found.len(), 1);
+    assert!(found[0].ends_with("keep.feature"));
+  }
 }

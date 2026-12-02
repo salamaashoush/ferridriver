@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use crate::hook::HookPoint;
 use crate::registry::StepRegistry;
 use crate::scenario::{ScenarioExecution, ScenarioResult, ScenarioStatus, ScenarioStep, StepResult, StepStatus};
-use crate::translate::execute_bdd_step;
+use crate::step::MatchError;
+use crate::translate::{ambiguous_step_message, undefined_step_message};
 use crate::world::BrowserWorld;
 
 // ── Step observer ───────────────────────────────────────────────────────────
@@ -103,28 +104,12 @@ impl ScenarioExecutor {
     observer: &dyn StepObserver,
   ) -> ScenarioResult {
     let start = Instant::now();
-
-    // Ensure the world has the registry for step composition (world.run_step()).
-    // Only set if not already pointing to the same registry (avoids Arc clone).
-    if world.registry_arc().as_ref().map(Arc::as_ptr) != Some(Arc::as_ptr(&self.registry)) {
-      world.set_registry(Arc::clone(&self.registry));
-    }
-
-    // Set feature directory for fixture path resolution.
-    if let Some(dir) = scenario.feature_path.parent() {
-      world.set_feature_dir(dir.to_path_buf());
-    }
-
-    // Inject Scenario Outline example values as variables.
-    if let Some(values) = &scenario.example_values {
-      for (key, val) in values {
-        world.set_var(key, val);
-      }
-    }
+    self.prepare_world(world, scenario);
 
     let mut step_results: Vec<StepResult> = Vec::with_capacity(scenario.steps.len());
     let mut had_failure = false;
     let mut failure_message: Option<String> = None;
+    let mut stop_reason: Option<&'static str> = None;
 
     // BeforeScenario hooks.
     if let Err(e) = self
@@ -133,29 +118,20 @@ impl ScenarioExecutor {
       .run_scenario(HookPoint::BeforeScenario, world, &scenario.tags)
       .await
     {
-      return ScenarioResult {
-        feature_name: scenario.feature_name.clone(),
-        feature_path: scenario.feature_path.display().to_string(),
-        scenario_name: scenario.name.clone(),
-        status: ScenarioStatus::Failed,
-        steps: Vec::new(),
-        duration: start.elapsed(),
-        attempt: 1,
-        tags: scenario.tags.clone(),
-        error: Some(format!("BeforeScenario hook failed: {}", e.display_named())),
-        failure_screenshot: None,
-      };
+      had_failure = true;
+      failure_message = Some(format!("BeforeScenario hook failed: {}", e.display_named()));
+      stop_reason = Some("skipped due to BeforeScenario hook failure");
     }
 
-    // Execute steps.
+    // Execute steps (stopping after Failed, Pending, Undefined, or Skipped).
     for step in &scenario.steps {
-      if had_failure {
+      if let Some(reason) = stop_reason {
         let sr = StepResult {
           keyword: step.keyword.clone(),
           text: step.text.clone(),
           status: StepStatus::Skipped,
           duration: Duration::ZERO,
-          error: Some("skipped due to previous failure".to_string()),
+          error: Some(reason.to_string()),
         };
         observer
           .on_step(StepEvent {
@@ -169,24 +145,35 @@ impl ScenarioExecutor {
       }
 
       let sr = self.execute_step(world, scenario, step, observer).await;
-      if sr.status == StepStatus::Failed {
-        had_failure = true;
-        failure_message.clone_from(&sr.error);
+      match sr.status {
+        StepStatus::Passed => {},
+        StepStatus::Failed => {
+          had_failure = true;
+          failure_message.clone_from(&sr.error);
+          stop_reason = Some("skipped due to previous failure");
+        },
+        StepStatus::Undefined => stop_reason = Some("skipped due to previous undefined step"),
+        StepStatus::Pending => stop_reason = Some("skipped due to previous pending step"),
+        StepStatus::Skipped => stop_reason = Some("skipped due to previous skipped step"),
       }
       step_results.push(sr);
     }
 
-    // AfterScenario hooks (always, even on failure).
+    // AfterScenario hooks (always run, even when BeforeScenario or a step failed).
     if let Err(e) = self
       .registry
       .hooks()
       .run_scenario(HookPoint::AfterScenario, world, &scenario.tags)
       .await
     {
-      tracing::warn!("AfterScenario hook failed: {}", e.display_named());
+      had_failure = true;
+      append_error(
+        &mut failure_message,
+        format!("AfterScenario hook failed: {}", e.display_named()),
+      );
     }
 
-    // Screenshot on failure.
+    // Screenshot on failure (including hook failures).
     let failure_screenshot = if had_failure
       && self.screenshot_on_failure
       && let Ok(page) = world.page()
@@ -196,14 +183,7 @@ impl ScenarioExecutor {
       None
     };
 
-    let status = if had_failure {
-      ScenarioStatus::Failed
-    } else if step_results.iter().any(|s| s.status == StepStatus::Pending) {
-      ScenarioStatus::Undefined
-    } else {
-      ScenarioStatus::Passed
-    };
-
+    let status = classify_scenario_status(had_failure, &step_results);
     ScenarioResult {
       feature_name: scenario.feature_name.clone(),
       feature_path: scenario.feature_path.display().to_string(),
@@ -215,6 +195,20 @@ impl ScenarioExecutor {
       tags: scenario.tags.clone(),
       error: failure_message,
       failure_screenshot,
+    }
+  }
+
+  fn prepare_world(&self, world: &mut BrowserWorld, scenario: &ScenarioExecution) {
+    if world.registry_arc().as_ref().map(Arc::as_ptr) != Some(Arc::as_ptr(&self.registry)) {
+      world.set_registry(Arc::clone(&self.registry));
+    }
+    if let Some(dir) = scenario.feature_path.parent() {
+      world.set_feature_dir(dir.to_path_buf());
+    }
+    if let Some(values) = &scenario.example_values {
+      for (key, val) in values {
+        world.set_var(key, val);
+      }
     }
   }
 
@@ -234,31 +228,44 @@ impl ScenarioExecutor {
     // event + trace span) before the handler runs.
     observer.on_step_start(step, &text).await;
 
-    // BeforeStep hooks.
-    if let Err(e) = self
+    // BeforeStep hooks: failure prevents the step body from running and fails the step.
+    let (mut status, mut error) = if let Err(e) = self
       .registry
       .hooks()
       .run_step(HookPoint::BeforeStep, world, &text, &scenario.tags)
       .await
     {
-      tracing::warn!("BeforeStep hook failed: {}", e.display_named());
+      (
+        StepStatus::Failed,
+        Some(format!("BeforeStep hook failed: {}", e.display_named())),
+      )
+    } else {
+      self.run_matched_step(world, &text, step).await
+    };
+
+    // AfterStep hooks (always run, even when BeforeStep or step body failed).
+    if let Err(e) = self
+      .registry
+      .hooks()
+      .run_step(HookPoint::AfterStep, world, &text, &scenario.tags)
+      .await
+    {
+      let hook_msg = format!("AfterStep hook failed: {}", e.display_named());
+      status = StepStatus::Failed;
+      match &mut error {
+        Some(existing) => {
+          existing.push('\n');
+          existing.push_str(&hook_msg);
+        },
+        None => error = Some(hook_msg),
+      }
     }
 
-    // Match and execute.
-    let result = execute_bdd_step(&self.registry, world, &text, step, self.step_timeout, self.strict).await;
-
-    let step_duration = step_start.elapsed();
-
-    let (status, error) = match result {
-      Ok(()) => (StepStatus::Passed, None),
-      Err(e) if e.pending && !self.strict => (StepStatus::Pending, Some(e.to_string())),
-      Err(e) => (StepStatus::Failed, Some(e.to_string())),
-    };
     let sr = StepResult {
       keyword: step.keyword.clone(),
       text: text.clone(),
       status,
-      duration: step_duration,
+      duration: step_start.elapsed(),
       error,
     };
 
@@ -270,16 +277,56 @@ impl ScenarioExecutor {
       })
       .await;
 
-    // AfterStep hooks (always, even on failure).
-    if let Err(e) = self
-      .registry
-      .hooks()
-      .run_step(HookPoint::AfterStep, world, &text, &scenario.tags)
-      .await
-    {
-      tracing::warn!("AfterStep hook failed: {}", e.display_named());
-    }
     sr
+  }
+
+  async fn run_matched_step(
+    &self,
+    world: &mut BrowserWorld,
+    text: &str,
+    step: &ScenarioStep,
+  ) -> (StepStatus, Option<String>) {
+    let step_match = match self.registry.find_match(text) {
+      Ok(m) => m,
+      Err(MatchError::Undefined { text: t, suggestions }) => {
+        let msg = undefined_step_message(step, &t, &suggestions);
+        let status = if self.strict {
+          StepStatus::Failed
+        } else {
+          StepStatus::Undefined
+        };
+        return (status, Some(msg));
+      },
+      Err(MatchError::Ambiguous {
+        text: t,
+        matches,
+        expressions,
+      }) => {
+        return (
+          StepStatus::Failed,
+          Some(ambiguous_step_message(&t, &matches, &expressions)),
+        );
+      },
+      Err(e @ MatchError::ParamParse { .. }) => {
+        return (StepStatus::Failed, Some(e.to_string()));
+      },
+    };
+
+    let table_data = step.table.as_ref();
+    let docstring = step.docstring.as_deref();
+    let handler = &step_match.def.handler;
+    let params = step_match.params;
+
+    match ferridriver::pause::run_within(self.step_timeout, handler(world, params, table_data, docstring)).await {
+      Ok(Ok(())) => (StepStatus::Passed, None),
+      Ok(Err(e)) if e.is_skipped() => (StepStatus::Skipped, Some(e.to_string())),
+      Ok(Err(e)) if e.is_pending() && !self.strict => (StepStatus::Pending, Some(e.to_string())),
+      Ok(Err(e)) => (StepStatus::Failed, Some(e.to_string())),
+      Err(_) => (
+        StepStatus::Failed,
+        Some(format!("step timed out after {}ms", self.step_timeout.as_millis())),
+      ),
+    }
   }
 
   /// Execute a single BDD step (for interactive / REPL use).
@@ -302,21 +349,23 @@ impl ScenarioExecutor {
     let interpolated = world.interpolate(text);
     let start = Instant::now();
 
-    // Match and execute directly -- no ScenarioStep allocation needed.
-    let result = match self.registry.find_match(&interpolated) {
+    let (status, error) = match self.registry.find_match(&interpolated) {
       Ok(step_match) => {
         let handler = &step_match.def.handler;
         match ferridriver::pause::run_within(self.step_timeout, handler(world, step_match.params, table, docstring))
           .await
         {
-          Ok(r) => r,
-          Err(_) => Err(crate::step::StepError::from(format!(
-            "step timed out after {}ms",
-            self.step_timeout.as_millis()
-          ))),
+          Ok(Ok(())) => (StepStatus::Passed, None),
+          Ok(Err(e)) if e.is_skipped() => (StepStatus::Skipped, Some(e.to_string())),
+          Ok(Err(e)) if e.is_pending() && !self.strict => (StepStatus::Pending, Some(e.to_string())),
+          Ok(Err(e)) => (StepStatus::Failed, Some(e.to_string())),
+          Err(_) => (
+            StepStatus::Failed,
+            Some(format!("step timed out after {}ms", self.step_timeout.as_millis())),
+          ),
         }
       },
-      Err(crate::step::MatchError::Undefined { text: t, suggestions }) => {
+      Err(MatchError::Undefined { text: t, suggestions }) => {
         let mut msg = format!("undefined step: \"{t}\"");
         if !suggestions.is_empty() {
           msg.push_str("\n  did you mean:");
@@ -324,13 +373,14 @@ impl ScenarioExecutor {
             let _ = write!(msg, "\n    - {s}");
           }
         }
-        if self.strict {
-          Err(crate::step::StepError::from(msg))
+        let status = if self.strict {
+          StepStatus::Failed
         } else {
-          Err(crate::step::StepError::pending(msg))
-        }
+          StepStatus::Undefined
+        };
+        (status, Some(msg))
       },
-      Err(crate::step::MatchError::Ambiguous {
+      Err(MatchError::Ambiguous {
         text: t,
         matches,
         expressions,
@@ -339,34 +389,17 @@ impl ScenarioExecutor {
         for (i, (loc, expr)) in matches.iter().zip(expressions.iter()).enumerate() {
           let _ = write!(msg, "\n  {}. {} ({})", i + 1, expr, loc);
         }
-        Err(crate::step::StepError::from(msg))
+        (StepStatus::Failed, Some(msg))
       },
+      Err(e @ MatchError::ParamParse { .. }) => (StepStatus::Failed, Some(e.to_string())),
     };
 
-    let duration = start.elapsed();
-
-    match result {
-      Ok(()) => StepResult {
-        keyword: String::new(),
-        text: interpolated,
-        status: StepStatus::Passed,
-        duration,
-        error: None,
-      },
-      Err(e) if e.pending && !self.strict => StepResult {
-        keyword: String::new(),
-        text: interpolated,
-        status: StepStatus::Pending,
-        duration,
-        error: Some(e.to_string()),
-      },
-      Err(e) => StepResult {
-        keyword: String::new(),
-        text: interpolated,
-        status: StepStatus::Failed,
-        duration,
-        error: Some(e.to_string()),
-      },
+    StepResult {
+      keyword: String::new(),
+      text: interpolated,
+      status,
+      duration: start.elapsed(),
+      error,
     }
   }
 
@@ -374,5 +407,324 @@ impl ScenarioExecutor {
   #[must_use]
   pub fn registry(&self) -> &StepRegistry {
     &self.registry
+  }
+}
+
+fn append_error(slot: &mut Option<String>, message: String) {
+  match slot {
+    Some(existing) => {
+      existing.push('\n');
+      existing.push_str(&message);
+    },
+    None => *slot = Some(message),
+  }
+}
+
+fn classify_scenario_status(had_failure: bool, step_results: &[StepResult]) -> ScenarioStatus {
+  if had_failure {
+    ScenarioStatus::Failed
+  } else if step_results.iter().any(|s| s.status == StepStatus::Undefined) {
+    ScenarioStatus::Undefined
+  } else if step_results.iter().any(|s| s.status == StepStatus::Pending) {
+    ScenarioStatus::Pending
+  } else if step_results.iter().any(|s| s.status == StepStatus::Skipped) {
+    ScenarioStatus::Skipped
+  } else {
+    ScenarioStatus::Passed
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::sync::Mutex;
+  use std::sync::atomic::{AtomicBool, Ordering};
+
+  use super::*;
+  use crate::hook::{Hook, HookHandler};
+  use crate::scenario::ScenarioSource;
+  use crate::step::{StepError, StepKind, StepLocation};
+
+  fn make_world() -> BrowserWorld {
+    let test_info = Arc::new(ferridriver_test::model::TestInfo::new_anonymous());
+    let request = Arc::new(ferridriver::http_client::HttpClient::new(
+      ferridriver::http_client::HttpClientOptions::default(),
+    ));
+    BrowserWorld::without_browser(test_info, request, ferridriver_test::config::BrowserConfig::default())
+  }
+
+  fn make_scenario(steps: &[&str]) -> ScenarioExecution {
+    ScenarioExecution {
+      feature_name: "Test Feature".into(),
+      feature_path: std::path::PathBuf::from("test.feature"),
+      name: "Test Scenario".into(),
+      describe_path: Vec::new(),
+      tags: Vec::new(),
+      steps: steps
+        .iter()
+        .enumerate()
+        .map(|(i, text)| ScenarioStep {
+          keyword: "Given ".into(),
+          text: (*text).to_string(),
+          table: None,
+          docstring: None,
+          docstring_media_type: None,
+          line: i + 2,
+          docstring_line: 0,
+        })
+        .collect(),
+      location: "test.feature:1".into(),
+      example_values: None,
+      source: ScenarioSource::default(),
+    }
+  }
+
+  struct RecordingObserver {
+    statuses: Mutex<Vec<(String, StepStatus)>>,
+  }
+
+  impl StepObserver for RecordingObserver {
+    fn on_step<'a>(&'a self, event: StepEvent<'a>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+      let entry = (event.text.to_string(), event.result.status);
+      Box::pin(async move {
+        self.statuses.lock().unwrap().push(entry);
+      })
+    }
+  }
+
+  #[tokio::test]
+  async fn before_scenario_failure_skips_steps_notifies_observer_and_runs_after_scenario() {
+    let mut reg = StepRegistry::empty();
+    let after_ran = Arc::new(AtomicBool::new(false));
+    let after_flag = Arc::clone(&after_ran);
+
+    reg.hooks_mut().register(Hook {
+      point: HookPoint::BeforeScenario,
+      tag_filter: None,
+      order: 0,
+      handler: HookHandler::Global(Arc::new(|| {
+        Box::pin(async { Err(ferridriver::FerriError::backend("setup failed")) })
+      })),
+      location: StepLocation::new("test.rs", 1),
+    });
+    reg.hooks_mut().register(Hook {
+      point: HookPoint::AfterScenario,
+      tag_filter: None,
+      order: 0,
+      handler: HookHandler::Global(Arc::new(move || {
+        let after_flag = Arc::clone(&after_flag);
+        Box::pin(async move {
+          after_flag.store(true, Ordering::SeqCst);
+          Ok(())
+        })
+      })),
+      location: StepLocation::new("test.rs", 2),
+    });
+    reg
+      .register(
+        StepKind::Given,
+        "step a",
+        Arc::new(|_, _, _, _| Box::pin(async { Ok(()) })),
+        StepLocation::new("test.rs", 3),
+      )
+      .unwrap();
+
+    let executor = ScenarioExecutor::new(Arc::new(reg), Duration::from_secs(5), false, false);
+    let observer = RecordingObserver {
+      statuses: Mutex::new(Vec::new()),
+    };
+    let mut world = make_world();
+    let scenario = make_scenario(&["step a", "step b"]);
+
+    let res = executor.run_scenario_observed(&mut world, &scenario, &observer).await;
+    assert_eq!(res.status, ScenarioStatus::Failed);
+    assert!(after_ran.load(Ordering::SeqCst), "AfterScenario must still run");
+    assert_eq!(res.steps.len(), 2);
+    assert!(res.steps.iter().all(|s| s.status == StepStatus::Skipped));
+    assert_eq!(
+      *observer.statuses.lock().unwrap(),
+      vec![
+        ("step a".to_string(), StepStatus::Skipped),
+        ("step b".to_string(), StepStatus::Skipped),
+      ]
+    );
+  }
+
+  #[tokio::test]
+  async fn before_step_failure_fails_step_skips_body_and_runs_after_step() {
+    let mut reg = StepRegistry::empty();
+    let body_ran = Arc::new(AtomicBool::new(false));
+    let after_step_ran = Arc::new(AtomicBool::new(false));
+    let b = Arc::clone(&body_ran);
+    let a = Arc::clone(&after_step_ran);
+    reg.hooks_mut().register(Hook {
+      point: HookPoint::BeforeStep,
+      tag_filter: None,
+      order: 0,
+      handler: HookHandler::Global(Arc::new(|| {
+        Box::pin(async { Err(ferridriver::FerriError::backend("before step err")) })
+      })),
+      location: StepLocation::new("test.rs", 1),
+    });
+    reg.hooks_mut().register(Hook {
+      point: HookPoint::AfterStep,
+      tag_filter: None,
+      order: 0,
+      handler: HookHandler::Global(Arc::new(move || {
+        let a = Arc::clone(&a);
+        Box::pin(async move {
+          a.store(true, Ordering::SeqCst);
+          Ok(())
+        })
+      })),
+      location: StepLocation::new("test.rs", 2),
+    });
+    reg
+      .register(
+        StepKind::Given,
+        "ok step",
+        Arc::new(move |_, _, _, _| {
+          let b = Arc::clone(&b);
+          Box::pin(async move {
+            b.store(true, Ordering::SeqCst);
+            Ok(())
+          })
+        }),
+        StepLocation::new("test.rs", 3),
+      )
+      .unwrap();
+
+    let executor = ScenarioExecutor::new(Arc::new(reg), Duration::from_secs(5), false, false);
+    let mut world = make_world();
+    let res = executor.run_scenario(&mut world, &make_scenario(&["ok step"])).await;
+    assert_eq!(res.status, ScenarioStatus::Failed);
+    assert!(!body_ran.load(Ordering::SeqCst));
+    assert!(after_step_ran.load(Ordering::SeqCst));
+  }
+
+  #[tokio::test]
+  async fn after_step_and_after_scenario_errors_fail_execution() {
+    let mut world = make_world();
+
+    // 1. AfterStep failure fails the step and scenario.
+    let mut after_step_reg = StepRegistry::empty();
+    after_step_reg
+      .register(
+        StepKind::Given,
+        "ok step",
+        Arc::new(|_, _, _, _| Box::pin(async { Ok(()) })),
+        StepLocation::new("test.rs", 1),
+      )
+      .unwrap();
+    after_step_reg.hooks_mut().register(Hook {
+      point: HookPoint::AfterStep,
+      tag_filter: None,
+      order: 0,
+      handler: HookHandler::Global(Arc::new(|| {
+        Box::pin(async { Err(ferridriver::FerriError::backend("after step err")) })
+      })),
+      location: StepLocation::new("test.rs", 2),
+    });
+    let after_step_result = ScenarioExecutor::new(Arc::new(after_step_reg), Duration::from_secs(5), false, false)
+      .run_scenario(&mut world, &make_scenario(&["ok step", "ok step"]))
+      .await;
+    assert_eq!(after_step_result.status, ScenarioStatus::Failed);
+    assert_eq!(after_step_result.steps[0].status, StepStatus::Failed);
+    assert_eq!(after_step_result.steps[1].status, StepStatus::Skipped);
+
+    // 3. AfterScenario failure fails an otherwise passing scenario.
+    let mut after_scenario_reg = StepRegistry::empty();
+    after_scenario_reg
+      .register(
+        StepKind::Given,
+        "ok step",
+        Arc::new(|_, _, _, _| Box::pin(async { Ok(()) })),
+        StepLocation::new("test.rs", 1),
+      )
+      .unwrap();
+    after_scenario_reg.hooks_mut().register(Hook {
+      point: HookPoint::AfterScenario,
+      tag_filter: None,
+      order: 0,
+      handler: HookHandler::Global(Arc::new(|| {
+        Box::pin(async { Err(ferridriver::FerriError::backend("teardown boom")) })
+      })),
+      location: StepLocation::new("test.rs", 2),
+    });
+    let after_scenario_result =
+      ScenarioExecutor::new(Arc::new(after_scenario_reg), Duration::from_secs(5), false, false)
+        .run_scenario(&mut world, &make_scenario(&["ok step"]))
+        .await;
+    assert_eq!(after_scenario_result.status, ScenarioStatus::Failed);
+    assert!(
+      after_scenario_result
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("teardown boom")
+    );
+  }
+
+  #[tokio::test]
+  async fn distinguishes_undefined_pending_and_skipped_and_stops_subsequent_steps() {
+    let mut reg = StepRegistry::empty();
+    let second_ran = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&second_ran);
+    reg
+      .register(
+        StepKind::Given,
+        "pending step",
+        Arc::new(|_, _, _, _| Box::pin(async { Err(StepError::pending("todo")) })),
+        StepLocation::new("test.rs", 1),
+      )
+      .unwrap();
+    reg
+      .register(
+        StepKind::Given,
+        "skipped step",
+        Arc::new(|_, _, _, _| Box::pin(async { Err(StepError::skipped("not applicable")) })),
+        StepLocation::new("test.rs", 2),
+      )
+      .unwrap();
+    reg
+      .register(
+        StepKind::Then,
+        "following step",
+        Arc::new(move |_, _, _, _| {
+          let flag = Arc::clone(&flag);
+          Box::pin(async move {
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+          })
+        }),
+        StepLocation::new("test.rs", 3),
+      )
+      .unwrap();
+
+    let executor = ScenarioExecutor::new(Arc::new(reg), Duration::from_secs(5), false, false);
+    let mut world = make_world();
+
+    let undef = executor
+      .run_scenario(&mut world, &make_scenario(&["no such step", "following step"]))
+      .await;
+    assert_eq!(undef.status, ScenarioStatus::Undefined);
+    assert_eq!(undef.steps[0].status, StepStatus::Undefined);
+    assert_eq!(undef.steps[1].status, StepStatus::Skipped);
+    assert!(!second_ran.load(Ordering::SeqCst));
+
+    let pend = executor
+      .run_scenario(&mut world, &make_scenario(&["pending step", "following step"]))
+      .await;
+    assert_eq!(pend.status, ScenarioStatus::Pending);
+    assert_eq!(pend.steps[0].status, StepStatus::Pending);
+    assert_eq!(pend.steps[1].status, StepStatus::Skipped);
+    assert!(!second_ran.load(Ordering::SeqCst));
+
+    let skip = executor
+      .run_scenario(&mut world, &make_scenario(&["skipped step", "following step"]))
+      .await;
+    assert_eq!(skip.status, ScenarioStatus::Skipped);
+    assert_eq!(skip.steps[0].status, StepStatus::Skipped);
+    assert_eq!(skip.steps[1].status, StepStatus::Skipped);
+    assert!(!second_ran.load(Ordering::SeqCst));
   }
 }
