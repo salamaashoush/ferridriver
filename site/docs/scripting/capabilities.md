@@ -8,25 +8,25 @@ description: Declarative default-deny allow.commands and allow.net capability ma
 `allow` is a declarative, **default-deny** capability manifest enforced in Rust at the binding boundary. An extension handler cannot escalate beyond the authority declared in its manifest.
 
 ```ts title="extensions/git-sha.ts"
-import { tool } from "ferridriver";
+import { defineTool } from 'ferridriver';
 
-tool({
-  name: "git.sha",
+defineTool({
+  name: 'git.sha',
   allow: {
     commands: {
-      headSha: "git -C ${repo} rev-parse HEAD",
+      headSha: 'git -C ${repo} rev-parse HEAD',
       clone: {
-        run: ["git", "clone", "${url}", "${dest}"],
+        run: ['git', 'clone', '${url}', '${dest}'],
         timeoutMs: 60000,
-        env: ["SSH_AUTH_SOCK"],
-        cwd: "/tmp",
-        output: "text",
+        env: ['SSH_AUTH_SOCK'],
+        cwd: '/tmp',
+        output: 'text',
       },
     },
-    net: ["api.github.com", "*.github.io"],
+    net: ['api.github.com', '*.github.io'],
   },
   handler: async ({ commands }) => {
-    const sha = await commands.run("headSha", { repo: "/srv/app" });
+    const sha = await commands.run('headSha', { repo: '/srv/app' });
     return { sha: sha.trim() };
   },
 });
@@ -35,7 +35,7 @@ tool({
 | Field | Default | Meaning |
 |-------|---------|---------|
 | `commands` | `{}` | Map of command name -> shell string or spec object (`persistent` opt-in). Alias: `exec`. |
-| `net` | `[]` | Host allow-list for `request` and `fetch`. Empty = unrestricted (backwards-compatible default). |
+| `net` | `[]` | Host allow-list for `ctx.request` and `ctx.fetch`. Empty = unrestricted (backwards-compatible default). |
 
 ## `allow.commands` (alias `allow.exec`)
 
@@ -71,10 +71,12 @@ Extension tool handlers never inherit `[scripting.allow.commands]` automatically
 
 ```ts title="scripts/run-command.ts"
 const out = await commands.run("name", { var1: "value1", var2: 42 });
+const res = await commands.exec("name", { var1: "value1" }); // { exitCode, success, stdout, stderr }
 ```
 
 - Calling an undeclared command name throws.
-- Output exceeding 8 MiB, a non-zero exit status, or a timeout throws (and kills the whole process group on timeout).
+- `commands.run(name, vars?)` parses stdout according to `output` and throws on non-zero exit status, timeout, or output exceeding 8 MiB (killing the whole process group on timeout).
+- `commands.exec(name, vars?)` returns `{ exitCode, success, stdout, stderr }` without throwing on a non-zero exit code.
 - `${name}` placeholders are substituted strictly: every placeholder must be supplied, and every value must be a string, number, or boolean. Missing keys or object/array values throw.
 - **Argv form** (`run: [...]`) passes each value directly as a literal OS argument — shell metacharacters are completely inert. **Shell form** (`run: "..."`) single-quote-escapes each interpolated value. Prefer argv form unless you genuinely need shell pipelines.
 
@@ -88,48 +90,61 @@ A shell-form `run` string is author-supplied code executing with the server proc
 
 ### Persistent commands (servers & watchers)
 
-Set `persistent: true` for long-running processes such as dev servers or watchers. Their lifetime is tied to the **session**, not a single call:
+Set `persistent: true` for long-running processes such as dev servers, interactive REPLs, or watchers. Their lifetime is tied to the **session**, not a single call:
 
 ```ts title="extensions/dev-server.ts"
-tool({
-  name: "app.dev",
+import { defineTool } from 'ferridriver';
+
+defineTool({
+  name: 'app.dev',
   allow: {
     commands: {
-      dev: { run: "npm run dev", persistent: true },
+      dev: { run: 'npm run dev', persistent: true },
     },
   },
   handler: async ({ commands }) => {
-    await commands.start("dev");            // { name, pid }; idempotent if running
-    const s = await commands.status("dev"); // { running, pid, exitCode, uptimeMs, stdout, stderr }
-    await commands.stop("dev");             // SIGKILLs the process group
-    return s;
+    const proc = commands.start('dev');   // synchronous -> { name, pid }; idempotent if running
+    await commands.waitForOutput('dev', 'listening', 10_000);
+    const s = commands.status('dev');     // synchronous -> { name, running, pid, exitCode, stdout, stderr }
+    await commands.stop('dev');           // SIGKILLs the process group
+    return { proc, s };
   },
 });
 ```
 
-- Mixing one-shot `run` with `persistent: true` (or `start` / `status` / `stop` with one-shot specs) throws.
-- Persistent processes survive script-VM rebuilds (timeouts, OOMs, browser relaunches) and stop automatically when the session closes, idles out, or the server exits.
-- `status` returns the trailing ~64 KiB of stdout and stderr from a bounded ring buffer. Each session supports up to 16 concurrent persistent processes.
+Persistent and interactive processes expose the following methods on `commands`:
+
+- **`start(name, vars?)`** (synchronous) — starts a `persistent: true` command and returns `{ name, pid }` (idempotent while running).
+- **`open(name, vars?)`** (synchronous) — opens an interactive command session with piped stdio and returns `{ name, pid }`.
+- **`write(name, data)`** (async) — writes a string to stdin (`null` closes stdin).
+- **`read(name, timeoutMs?)`** (async) — reads the next available stdout chunk (`null` on EOF).
+- **`wait(name, timeoutMs?)`** (async) — waits for the process to exit and resolves with its exit code.
+- **`waitForOutput(name, text, timeoutMs?)`** (async) — waits until `text` appears in stdout and returns the accumulated output.
+- **`status(name)`** (synchronous) — returns `{ name, running, pid, exitCode, stdout, stderr }` with the trailing ~64 KiB of stdout and stderr from a bounded ring buffer.
+- **`stop(name)`** (async) — kills the process group.
+
+- Mixing one-shot `run` / `exec` with `persistent: true` (or `start` / `status` / `stop` with one-shot specs) throws.
+- Persistent processes survive script-VM rebuilds (timeouts, OOMs, browser relaunches) and stop automatically when the session closes, idles out, or the server exits. Each session supports up to 16 concurrent persistent processes.
 
 ## `allow.net`
 
-`allow.net` restricts outbound HTTP made through both `request` and WHATWG `fetch` (they share one Rust HTTP core, so neither can bypass the other).
+`allow.net` attenuates outbound HTTP made through the handler's **`ctx.request` and `ctx.fetch`** (`handler: async ({ request, fetch }) => ...`). Both share one Rust HTTP core, so neither can bypass the other. Bare global `fetch` and `request` use the realm's policy (default-open) rather than a tool's attenuated `allow.net` scope, so always destructure `request` or `fetch` from the handler context inside extension tools.
 
 | Configuration | Behavior |
 |---------------|----------|
 | Empty or omitted | Outbound HTTP is unrestricted (default for backwards compatibility). |
-| Non-empty list | `request` and `fetch` flip to **default-deny**, allowing only matching hosts. |
+| Non-empty list | `ctx.request` and `ctx.fetch` flip to **default-deny**, allowing only matching hosts. |
 
 Entries match either an **exact host** (`api.acme.com`) or a **leading-wildcard suffix** (`*.acme.com`, which also matches the apex `acme.com`). Any non-matching host throws before any network I/O occurs.
 
-The active policy follows the running handler: nested tool calls and concurrent handlers each see only their own declared `allow.net` list.
+The active policy follows the running handler: nested tool calls and concurrent handlers each receive their own attenuated `request` and `fetch` scoped to their declared `allow.net` list.
 
 ### What `allow.net` does not cover
 
 :::warning Scope of `allow.net`
-`allow.net` governs runner-side HTTP (`request` and `fetch`) only. Browser navigation via `page` and `context` is deliberately ungated so automation tools can navigate freely. Because extension handler contexts do not expose a separate filesystem handle, there is no `allow.fs` capability; use `[scripting.permissions]` in `ferridriver.toml` to restrict script filesystem access.
+`allow.net` governs runner-side HTTP via `ctx.request` and `ctx.fetch` only. Browser navigation via `page` and `context` is deliberately ungated so automation tools can navigate freely. Handler contexts do expose `ctx.fs`, and there is no per-tool `allow.fs` capability because filesystem permissions are configured realm-wide via `[scripting.permissions]` in `ferridriver.toml`.
 :::
 
 ## Auditing loaded capabilities
 
-Call the built-in `ferridriver_extensions` MCP tool with `{ "include_schema": true }` to inspect every loaded extension, its tools, `exposeAsMcpTool` flags, timeouts, declared `allow.commands` / `allow.net` manifests, load errors, and operator policy warnings before deploying a server.
+Call the built-in `ferridriver_extensions` MCP tool with `{ "include_schema": true }` to inspect every loaded extension, its tools, `exposeAsTool` (`exposeAsMcpTool`) flags, timeouts, declared `allow.commands` / `allow.net` manifests, load errors, and operator policy warnings before deploying a server.

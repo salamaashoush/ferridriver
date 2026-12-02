@@ -155,17 +155,19 @@ export const expect = mergeExpects(authExpect, dbExpect);
 
 ## Running existing Playwright suites unchanged
 
-You do not need to rewrite imports in an existing Playwright repository to try Ferridriver. Map `@playwright/test` to `@ferridriver/test` on the command line or in your config file:
+You do not need to rewrite imports in an existing Playwright repository to run it on Ferridriver — **`@playwright/test` and `playwright/test` are already resolved natively** by `ferridriver test`, with zero `--module-alias` flag or `[test.moduleAliases]` entry required.
+
+If your suite wraps Playwright behind a custom or third-party package specifier, remap it on the command line or in a document config:
 
 ```bash
-ferridriver test --module-alias @playwright/test=@ferridriver/test
+ferridriver test --module-alias @acme/pw-test=@ferridriver/test
 ```
 
 Or persist the alias in `ferridriver.toml`:
 
 ```toml title="ferridriver.toml"
 [test.moduleAliases]
-"@playwright/test" = "@ferridriver/test"
+"@acme/pw-test" = "@ferridriver/test"
 ```
 
 :::tip Document config only
@@ -196,7 +198,7 @@ ferridriver test --only-changed main --shard 1/4 --reporter blob
 
 ## Configuration
 
-Configure TypeScript suites in `ferridriver.toml` (or `.yaml` / `.json`) or in `ferridriver.config.ts` using `defineConfig`. Both represent the exact same configuration document and are auto-discovered in the project directory.
+Configure TypeScript suites in `ferridriver.toml` (or `.yaml` / `.json`) or in `ferridriver.config.ts`, which exports a `FerridriverConfig` object (`{ test: { ... } }`) via `defineConfig`. Both represent the exact same configuration document and are auto-discovered in the project directory.
 
 <Tabs groupId="config">
   <Tab label="TOML">

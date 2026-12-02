@@ -206,7 +206,7 @@ await context.route('**/api/**', (route) =>
 
 ## HAR replay and recording
 
-Replay recorded network fixtures from a `.har` or `.zip` archive with `routeFromHAR` across all backends, or record new traffic with `recordHar` (or `update: true` on `routeFromHAR`).
+Replay recorded network fixtures from a `.har` or `.zip` archive with `routeFromHAR`, or record new traffic with `recordHar` (or `update: true` on `routeFromHAR`).
 
 <Tabs groupId="lang">
 <Tab label="Rust">
@@ -216,7 +216,7 @@ use std::path::Path;
 use ferridriver::options::{RecordHarContent, RecordHarOptions};
 use ferridriver_test::prelude::*;
 
-// Replay responses from an existing HAR archive (works on all backends)
+// Replay responses from an existing HAR archive
 #[ferritest]
 async fn replays_har(page: &Page) -> ferridriver_test::Result<()> {
     page.route_from_har(Path::new("fixtures/api.har"))
@@ -279,9 +279,9 @@ test('records HAR on a dedicated context', async ({ browser }) => {
 </Tab>
 </Tabs>
 
-:::warning Backend support for HAR recording
-- **`routeFromHAR` replay** works on every backend (`cdp`, `webkit`, `bidi`, and `webdriver`).
-- **`recordHar` recording** is implemented on `cdp` (`transport = "pipe"` or `"ws"`) and `webkit`, and is unsupported on `bidi`.
+:::info Backend support for routing and HAR
+- **`route`, `unroute`, and `routeFromHAR`** work on `cdp` (`transport = "pipe"` or `"ws"`), `webkit`, and `bidi`. Classic `webdriver` does not expose network interception.
+- **`recordHar` recording** works on `cdp`, `webkit`, and `bidi`. Classic `webdriver` does not expose a network event stream.
 :::
 
 ## Removing routes

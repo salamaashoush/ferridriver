@@ -1,20 +1,19 @@
 ---
 title: Hooks & Lifecycle Tags
-description: Attach setup and teardown hooks across scenario, worker, feature, and step boundaries in TypeScript/JavaScript or Rust, and control scenario execution with Gherkin tags.
+description: Attach setup and teardown hooks across scenario, worker, and step boundaries in TypeScript/JavaScript or Rust, and control scenario execution with Gherkin tags.
 ---
 
 import { Tab, Tabs } from '@rspress/core/theme';
 
 # Hooks & lifecycle tags
 
-Lifecycle hooks run setup and teardown code around workers, features, scenarios, and individual steps. Every hook supports optional tag filter expressions and explicit execution ordering.
+Lifecycle hooks run setup and teardown code around workers, scenarios, and individual steps. Every hook supports optional tag filter expressions and explicit execution ordering.
 
 ## Available hook points
 
 | Scope | TypeScript / JS (`playwright-bdd` & Cucumber) | Rust | Runs |
 | --- | --- | --- | --- |
 | Worker / run | `BeforeWorker`, `AfterWorker`, `BeforeAll`, `AfterAll` | `#[before(all)]`, `#[after(all)]` | Once per worker / feature lifecycle |
-| Feature | — | `#[before(feature)]`, `#[after(feature)]` | Before and after a `.feature` file |
 | Scenario | `BeforeScenario`, `AfterScenario`, `Before`, `After` | `#[before(scenario)]`, `#[after(scenario)]` | Around every matching scenario |
 | Step | `BeforeStep`, `AfterStep` | `#[before(step)]`, `#[after(step)]` | Around every step in a matching scenario |
 
@@ -112,8 +111,13 @@ async fn fresh_world(world: &mut BrowserWorld) {
 }
 
 #[before(scenario, tags = "@auth", order = 10)]
-async fn login(world: &mut BrowserWorld) {
-    world.page()?.goto("https://app.example.com/login").await?;
+async fn login(world: &mut BrowserWorld) -> Result<(), ferridriver_bdd::FerriError> {
+    world
+        .page()
+        .map_err(|e| ferridriver_bdd::FerriError::other(e.to_string()))?
+        .goto("https://app.example.com/login")
+        .await?;
+    Ok(())
 }
 
 #[after(scenario)]
@@ -148,7 +152,7 @@ Special Gherkin tags control execution behavior directly on a feature, rule, or 
 | `@mode:serial`, `@serial` | Run scenarios in the feature serially in order |
 | `@mode:parallel` | Run scenarios in the feature in parallel (default) |
 | `@mode:default` | Run scenarios in defined order without aborting on failure |
-| `@use(key=value, ...)` | Override context options before browser context creation (e.g. `@use(locale=fr-FR, hasTouch)`) |
+| `@use(key=value,...)` | Override context options before browser context creation (e.g. `@use(locale=fr-FR,hasTouch)`) |
 
 ```gherkin title="tests/features/payments.feature"
 @mode:serial

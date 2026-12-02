@@ -48,7 +48,7 @@ ferridriver bdd --list-steps
 ferridriver bdd --list-steps --format json
 ```
 
-From a Rust `bdd_main!()` binary, you can also call `StepRegistry::reference()` programmatically, or pass `--reporter usage` to a run to see step-by-step call counts and durations.
+Pass `--reporter usage` to `ferridriver bdd` to see step-by-step call counts and durations. From a Rust `bdd_main!()` binary, you can also inspect registered steps programmatically with `StepRegistry::reference()`.
 
 ## Steps by module
 
@@ -59,11 +59,11 @@ Counts reflect actual `#[given]`, `#[when]`, `#[then]`, and `#[step]` registrati
 | `assertion` | 38 | Text, visibility (`I should see` / `I should not see`), value, attribute, class, state, count, role, accessible name/description, negated title |
 | `interaction` | 23 | Click / double-click / right-click, semantic button/link/field actions, fill, clear, type, hover, focus, blur, drag, scroll, select, check, uncheck, tap |
 | `network` | 14 | Mock (status/body, JSON, fixture), block, intercept, remove routes, auto-waiting request assertions, fetch and response status/body/header assertions |
-| `api` | 11 | API request context: `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, headers, body, status and JSON assertions |
+| `api` | 11 | API request context: `GET`, `POST` (with optional body), `PUT`, `DELETE`, `PATCH`, plus status, success, body contains/equals, and response header contains assertions |
 | `wait` | 10 | Wait for selector, text, visible/hidden, milliseconds/seconds, page load, load state, URL, plus `within N seconds, ...` retry wrapper |
-| `storage` | 10 | `localStorage` and `sessionStorage` get, set, remove, clear, auto-waiting equality assertions, save/load storage state |
+| `storage` | 10 | `localStorage` and `sessionStorage` set, remove, clear, auto-waiting equality assertions, save/load storage state |
 | `navigation` | 8 | Navigate, back, forward, reload, positive and negated URL assertions |
-| `frame` | 6 | Auto-waiting frame switch by name or index, return to main frame, frame count/existence, evaluate and assert in active frame |
+| `frame` | 6 | Auto-waiting frame switch by name or URL, return to main frame, frame count/existence, evaluate and assert in active frame |
 | `emulation` | 6 | Viewport, user agent, geolocation, color scheme, timezone, locale |
 | `window` | 5 | Open, switch, close tabs, tab count, bring tab to front |
 | `mouse` | 5 | Click at coordinates, move, wheel up/down, drag between coordinates |

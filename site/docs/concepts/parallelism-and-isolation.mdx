@@ -54,7 +54,7 @@ flowchart TB
 
 ## Configuring worker count
 
-Set the default worker count in `ferridriver.toml` or override it on the command line with `-j` / `--workers` (defaults to logical CPU count):
+Set the default worker count in `ferridriver.toml` or override it on the command line with `-j` / `--workers` (defaults to half of logical CPU cores, `(cpus / 2).max(1)`, matching Playwright's `50%`):
 
 ```toml title="ferridriver.toml"
 [test]

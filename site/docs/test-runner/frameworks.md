@@ -46,7 +46,6 @@ Two patterns cover almost every Axum codebase: a **shared global server** for fa
 Start one in-process Axum server in `ferridriver_test::main!(|harness| ...)`, wire its ephemeral address as the default `base_url`, and seed shared state into the global fixture pool:
 
 ```rust title="tests/e2e.rs"
-use std::sync::Arc;
 use ferridriver_test::prelude::*;
 use my_app::{AppState, CreateTodo, Todo, router};
 
@@ -226,7 +225,7 @@ async fn inertia_or_ssr_dashboard_flow(
 ```
 
 :::tip Pairing E2E tests with `ferridriver mcp` and `--debug`
-During development, run `ferridriver mcp` alongside your dev server so coding agents can inspect live DOM/ARIA snapshots and network errors, or pause a failing Rust test with `ferridriver rust-test --debug=fail` to inspect the live page over a [named session](/scripting/named-sessions). Both share the exact same browser engine and locator semantics.
+During development, run `ferridriver mcp` alongside your dev server so coding agents can inspect live DOM/ARIA snapshots and network errors, or pause a failing Rust test with `ferridriver rust-test --debug=fail` to inspect the live page over a [named session](/scripting/named-sessions). Both share the exact same browser engine and locator semantics. Using `--debug` or `--debug=fail` in a Rust harness binary requires adding `ferridriver-script` to `[dev-dependencies]` and linking it in your test file with `use ferridriver_script as _;`.
 :::
 
 ---
@@ -256,7 +255,7 @@ async fn loco_app() -> ferridriver_test::Result<Fixture<LocoTestApp>> {
     let env = Environment::Test;
     let config = Config::new(&env)?;
     let boot = create_app::<App, Migrator>(StartMode::ServerOnly, &env, config).await?;
-    let router = boot.router.context("Loco router missing")?;
+    let router = boot.router.ok_or_else(|| TestFailure::msg("Loco router missing"))?;
     let ctx = boot.app_context;
 
     let server = AppServer::spawn_tcp(|listener, shutdown| async move {
@@ -288,7 +287,12 @@ async fn password_reset_sends_email(
     expect(page.get_by_text("Check your inbox")).to_be_visible().await?;
 
     // Inspect Loco's in-memory test mailer or SeaORM connection via `loco_app.ctx`.
-    let deliveries = loco_app.ctx.mailer.as_ref().context("test mailer")?.deliveries();
+    let deliveries = loco_app
+        .ctx
+        .mailer
+        .as_ref()
+        .ok_or_else(|| TestFailure::msg("test mailer"))?
+        .deliveries();
     assert_eq!(deliveries.len(), 1);
     Ok(())
 }
@@ -366,8 +370,14 @@ Full-stack Leptos (Axum/Actix) and Dioxus Fullstack apps serve SSR HTML first an
 3. **Retry idempotent interactions with `to_pass`** when you cannot add a hydration marker to a third-party widget:
 
    ```rust
-   to_pass(|| async {
-       page.get_by_role("button").name("Open menu").click().await?;
+   use ferridriver_test::expect::AssertionFailure;
+
+   to_pass(Duration::from_secs(5), || async {
+       page.get_by_role("button")
+           .name("Open menu")
+           .click()
+           .await
+           .map_err(|e| AssertionFailure::new(e.to_string(), None))?;
        expect(page.get_by_role("menu")).timeout(500).to_be_visible().await?;
        Ok(())
    })
@@ -376,11 +386,11 @@ Full-stack Leptos (Axum/Actix) and Dioxus Fullstack apps serve SSR HTML first an
 
 ### Client-side Wasm (CSR) apps
 
-A CSR app (Leptos CSR, Dioxus Web, Yew) compiles for `wasm32-unknown-unknown`, while the E2E harness runs on your host target. Gate `ferridriver-test` under host-only `dev-dependencies`:
+A CSR app (Leptos CSR, Dioxus Web, Yew) compiles for `wasm32-unknown-unknown`, while the E2E harness runs on your host target. Gate `ferridriver-test` under host-only `dev-dependencies` and enable the `ui-server` feature so the built-in static file server is compiled in for `[[test.webServer]] staticDir`:
 
 ```toml title="Cargo.toml"
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-ferridriver-test = "0.8"
+ferridriver-test = { version = "0.8", features = ["ui-server"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -414,12 +424,9 @@ async fn htmx_adds_and_deletes_item(
 
     // Fill the form and trigger hx-post="/todos" hx-target="#todo-list" hx-swap="beforeend".
     page.locator("input[name=title]").fill("Zero-JS full-stack").await?;
-    let (resp, ()) = page
-        .expect_response(
-            |r| r.url().ends_with("/todos") && r.status() == 200,
-            || page.get_by_role("button").name("Add").click(),
-        )
-        .await?;
+    let waiter = page.wait_for_response(UrlMatcher::glob("**/todos")?, None);
+    page.get_by_role("button").name("Add").click().await?;
+    let resp = waiter.await?;
     assert_eq!(resp.status(), 200);
 
     // Auto-waits until HTMX finishes swapping the returned <li> fragment into the DOM.

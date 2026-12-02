@@ -96,9 +96,9 @@ export const cache = new Map<string, unknown>();
 ```
 
 ```ts title="extensions/reader-writer.ts"
-import { cache } from "./shared/state.js";
-import { tool } from "ferridriver";
+import { cache } from './shared/state.js';
+import { defineTool } from 'ferridriver';
 
-tool({ name: "a.read", handler: () => cache.get("key") });
-tool({ name: "b.write", handler: ({ args }) => cache.set("key", args.value) });
+defineTool({ name: 'a.read', handler: () => cache.get('key') });
+defineTool({ name: 'b.write', handler: ({ args }) => cache.set('key', args.value) });
 ```

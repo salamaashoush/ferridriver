@@ -28,10 +28,10 @@ source files (.js / .ts / .mjs / .tsx / ...)
         │
         ▼  Module::load per session VM (no re-parse, imports already inlined)
         │
-        ▼  Top-level Given() / tool() / defineFixtures() register into Rust
+        ▼  Top-level Given() / defineTool() / defineFixtures() register into Rust
 ```
 
-- **Full TypeScript and ESM imports.** Relative imports (`import './helpers.ts'`), npm dependencies, `import { tool, bdd } from 'ferridriver'`, `@ferridriver/test`, and `@cucumber/cucumber` are bundled and tree-shaken automatically.
+- **Full TypeScript and ESM imports.** Relative imports (`import './helpers.ts'`), npm dependencies, `import { defineTool, bdd } from 'ferridriver'`, `@ferridriver/test`, and `@cucumber/cucumber` are bundled and tree-shaken automatically.
 - **Bytecode caching.** An in-process cache serves repeat runs within one process, and a cross-process disk cache (under your user cache directory or `FERRIDRIVER_CACHE_DIR`) lets unchanged source trees skip both Rolldown and QuickJS compilation on fresh starts. Entries live under an ABI-tagged directory (QuickJS version, architecture, endianness, pointer width) so mismatches recompile cleanly. Set `FERRIDRIVER_NO_BYTECODE_CACHE=1` to disable disk caching.
 - **Fault isolation.** Bundle or compile errors are reported per file and skipped; one bad extension file does not prevent the server from starting.
 - **Source-mapped stack traces.** Thrown errors map back to your original `.ts:line:col`.
@@ -43,12 +43,24 @@ Because Rolldown targets `Platform::Neutral`, QuickJS runs without Node or Bun i
 | Module | Summary |
 |--------|---------|
 | `fs` | Sync entry points and `fs.promises` (same object as the `fs` global) |
+| `fs/promises` | Promise-based filesystem operations (`readFile`, `writeFile`, `readdir`, `stat`, etc.) |
 | `child_process` | `spawn`, `exec`, `execFile` (plus `util.promisify` and `*Sync` forms), gated by `[scripting.permissions] run` |
-| `path` | POSIX path utilities (`join`, `resolve`, `dirname`, `basename`, `extname`, `normalize`, `relative`, `isAbsolute`, `sep`, `delimiter`) |
+| `path` | Platform path utilities (`join`, `resolve`, `dirname`, `basename`, `extname`, `normalize`, `relative`, `isAbsolute`, `sep`, `delimiter`) |
+| `path/posix` | POSIX-flavor path utilities regardless of host platform |
+| `path/win32` | Windows-flavor path utilities regardless of host platform |
 | `buffer` | `Buffer` (`Uint8Array` subclass) with `from`, `alloc`, `concat`, `toString`, numeric readers/writers, `atob`, `btoa`, and `constants` |
+| `crypto` | Cryptographic hashing, HMAC, random bytes/UUIDs, and Web Crypto (`webcrypto`) |
+| `zlib` | Sync and async compression/decompression (`gzip`, `gunzip`, `deflate`, `inflate`, `brotli*`, `zstd*`) |
+| `string_decoder` | `StringDecoder` for multi-byte UTF-8 and Buffer decoding |
+| `stream` | Node streams (`Readable`, `Writable`, `Duplex`, `Transform`, `PassThrough`, `pipeline`, `finished`) |
+| `stream/promises` | Promise-based `pipeline` and `finished` stream helpers |
+| `stream/web` | WHATWG Web Streams (`ReadableStream`, `WritableStream`, `TransformStream`, readers, and controllers) |
 | `os` | Host metadata (`platform`, `arch`, `cpus`, `homedir`, `tmpdir`, `hostname`, `availableParallelism`, `networkInterfaces`, etc.) |
 | `util` | `format`, `inspect`, `promisify`, `callbackify`, `deprecate`, `inherits`, `types.*`, `isDeepStrictEqual`, `TextEncoder`, `TextDecoder` |
 | `events` | `EventEmitter` shared across `import` and `require()` |
+| `diagnostics_channel` | `channel`, `subscribe`, `unsubscribe`, `hasSubscribers`, `tracingChannel`, and `Channel` |
+| `perf_hooks` | High-resolution performance timing (`performance`) |
+| `tty` | Terminal detection helpers (`isatty`) |
 | `assert` | Callable `assert`, `ok`, `strictEqual`, `deepStrictEqual`, `throws`, `rejects`, `match`, `assert.strict`, and `assert/strict` |
 | `url` | `URL`, `URLSearchParams`, `fileURLToPath`, `pathToFileURL`, and `format` |
 | `process` | Same sandbox-safe object as `globalThis.process` (`process.env` defaults to `{}`) |
@@ -68,7 +80,7 @@ Other Node modules (`net`, `http`, `https`, `tls`, `dgram`, `dns`, `cluster`, `v
 
 - [`run_script` Reference](/scripting/run-script) — MCP scripting parameters, globals, return shapes, and configuration
 - [Named Sessions](/scripting/named-sessions) — persistent CLI browsers, live tracing, codegen, `test --debug`, secrets, and remote screencasting
-- [Extensions](/scripting/extensions) — `tool`, `exposeAsMcpTool`, `defineFixtures`, `defineDefaults`, and `ferridriver.host`
+- [Extensions](/scripting/extensions) — `defineTool`, `exposeAsTool`, `defineFixtures`, `defineDefaults`, and `ferridriver.host`
 - [WebMCP](/scripting/webmcp) — discover and call page-registered WebMCP tools across frames and backends
 - [Sandbox & Runtime APIs](/scripting/sandbox) — `process`, WHATWG `fetch`, `fs`, `child_process`, `artifacts`, and absent APIs
 - [Capabilities](/scripting/capabilities) — default-deny `allow.commands` and `allow.net` manifests

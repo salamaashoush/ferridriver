@@ -65,7 +65,7 @@ jobs:
           cargo test --test e2e --release -- \
             --shard ${{ matrix.shard }} \
             --retries 1 \
-            --reporter terminal,github,blob
+            --reporter github,blob
 
       - name: Upload blob report
         if: always()
@@ -151,7 +151,6 @@ jobs:
           ferridriver test \
             --shard ${{ matrix.shard }} \
             --retries 1 \
-            --reporter line \
             --reporter github \
             --reporter blob
 
@@ -240,7 +239,6 @@ jobs:
             --shard ${{ matrix.shard }} \
             --workers 4 \
             --tags 'not @wip' \
-            --reporter list \
             --reporter github \
             --reporter blob \
             tests/features/
@@ -293,8 +291,8 @@ jobs:
 </Tab>
 </Tabs>
 
-:::info Passing reporters to Rust test harnesses
-Both `cargo test --test e2e -- --reporter terminal,junit=results.xml` and `ferridriver rust-test --test e2e --reporter list --reporter junit=results.xml` accept `--reporter` directly on the command line, in addition to `[[test.reporter]]` in `ferridriver.toml`.
+:::info Passing reporters in CI
+Both `cargo test --test e2e -- --reporter github,blob` and `ferridriver rust-test --test e2e --reporter github --reporter blob` accept `--reporter` directly on the command line, in addition to `[[test.reporter]]` in `ferridriver.toml`. The `github` reporter already wraps `list` terminal output, so do not pair it with `terminal`, `list`, or `line`.
 :::
 
 ## Cross-browser matrix

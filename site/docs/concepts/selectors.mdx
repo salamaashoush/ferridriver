@@ -208,7 +208,8 @@ ferridriver::selectors::set_default_test_id_attribute("data-qa");
 
 // Or override on a single BrowserContext
 let context = browser
-    .new_context(BrowserContextOptions {
+    .new_context()
+    .options(BrowserContextOptions {
         test_id_attribute: Some("data-cy".into()),
         ..Default::default()
     })

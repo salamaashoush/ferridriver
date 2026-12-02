@@ -25,7 +25,7 @@ async fn save_auth(context: &BrowserContext, page: &Page) -> ferridriver_test::R
     page.locator("#email").fill("user@example.com").await?;
     page.locator("#password").fill("secret").await?;
     page.locator("button[type=submit]").click().await?;
-    expect(page).timeout(5_000).to_have_url("/dashboard").await?;
+    expect(page).timeout(5_000).to_have_url("https://app.example.com/dashboard").await?;
 
     std::fs::create_dir_all(".auth")?;
     context.storage_state().path(".auth/admin.json").await?;
@@ -44,7 +44,7 @@ test('save admin auth state', async ({ context, page }) => {
   await page.getByLabel('Email').fill('user@example.com');
   await page.getByLabel('Password').fill('secret');
   await page.getByRole('button', { name: 'Sign in' }).click();
-  await expect(page).toHaveURL('/dashboard');
+  await expect(page).toHaveURL('https://app.example.com/dashboard');
 
   await context.storageState({ path: '.auth/admin.json' });
 });

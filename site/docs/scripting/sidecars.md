@@ -18,7 +18,6 @@ Declare sidecars at the top level of `ferridriver.toml` (as a sibling of `[mcp]`
 name = "formatter"
 command = ["my-formatter", "--serve"]
 cwd = "./tools"
-startupTimeoutMs = 5000
 
 [sidecars.env]
 LOG_LEVEL = "info"
@@ -30,7 +29,6 @@ LOG_LEVEL = "info"
 | `command` | `string[]` | yes | Program and arguments (`command[0]` is the executable; must be non-empty). |
 | `env` | `table<string, string>` | no | Extra environment variables merged onto the inherited environment. |
 | `cwd` | `string` | no | Working directory for the child (defaults to parent cwd). |
-| `startupTimeoutMs` | `integer` | no | Startup wait ceiling in milliseconds (default: `5000`). |
 
 Duplicate `name` entries or an empty `command` array fail configuration loading immediately.
 
@@ -45,8 +43,8 @@ Scripts can connect only to sidecars declared in `ferridriver.toml` — `sidecar
 ```ts title="scripts/use-sidecar.ts"
 const sc = await sidecars.connect("formatter");
 
-// Single request / response
-const result = await sc.send("format", { code, language: "rust" });
+// Single request / response (with optional per-request timeout)
+const result = await sc.send("format", { code, language: "rust" }, { timeoutMs: 10_000 });
 
 // Batched requests in one pipe write (results returned in input order)
 const [a, b] = await sc.sendMany([
@@ -70,7 +68,7 @@ await sc.close();   // stop event pump, close pipe, reap child
 
 ### Methods
 
-- **`send(method, params?) -> Promise<result>`:** Sends `{ id, method, params }` and resolves with the matching response's `result`. Rejects on `{ error }`, timeout, or closed transport. Requests correlate by `id`, so concurrent calls are safe.
+- **`send(method, params?, options?) -> Promise<result>`:** Sends `{ id, method, params }` and resolves with the matching response's `result`. Pass optional `options?: { timeoutMs?: number }` to override the default 30 s per-request timeout. Rejects on `{ error }`, timeout, or closed transport. Requests correlate by `id`, so concurrent calls are safe.
 - **`sendMany(calls) -> Promise<result[]>`:** Writes a batch of `{ method, params? }` calls in a single pipe write and resolves through one promise with positional results (rejecting on the first error, like `Promise.all`). Prefer `sendMany` for fan-outs — it eliminates per-call promise overhead (measured at ~1.7x faster than `Promise.all` on a trivial echo child and ~2.9x on a real request-serving child).
 - **`on(event, cb) -> () => void`:** Registers `cb` for pushed frames whose `method === event` and returns an unsubscribe function. Starts a single background pump per handle on first subscription.
 - **`once(event) -> Promise<params>`:** Resolves with the next matching event's `params` and auto-unsubscribes.

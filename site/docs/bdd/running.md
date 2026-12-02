@@ -75,7 +75,7 @@ ferridriver init --bdd
 | `--debug [start\|fail]` | Pause before the first action (`--debug`) or on first failure (`--debug=fail`) and expose a live browser session for inspection |
 | `--reporter NAME[=TARGET]` | Replace configured reporters (repeatable; `--add-reporter` appends instead) |
 
-All shared browser flags (`--backend`, `--headless`, `--headed`, `--executable-path`, `--connect`, `--auto-connect`, `--user-data-dir`) also apply.
+All shared browser flags (`--browser`, `--backend`, `--cdp-transport`, `--headless`, `--headed`, `--executable-path`, `--connect`, `--auto-connect`, `--user-data-dir`) also apply.
 
 ## Rust / `cargo test`
 

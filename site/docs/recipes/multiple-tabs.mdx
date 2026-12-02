@@ -118,7 +118,7 @@ async fn oauth_login(page: &Page) -> ferridriver_test::Result<()> {
     popup.locator("input[type=submit]").click().await?;
     popup.locator("button[name=authorize]").click().await?;
 
-    expect(page).timeout(5_000).to_have_url("/dashboard").await?;
+    expect(page).timeout(5_000).to_have_url("https://app.example.com/dashboard").await?;
     Ok(())
 }
 ```
@@ -142,7 +142,7 @@ test('signs in through an OAuth popup', async ({ page }) => {
   await popup.locator('input[type=submit]').click();
   await popup.locator('button[name=authorize]').click();
 
-  await expect(page).toHaveURL('/dashboard');
+  await expect(page).toHaveURL('https://app.example.com/dashboard');
 });
 ```
 

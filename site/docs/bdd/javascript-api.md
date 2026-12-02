@@ -5,11 +5,11 @@ description: Drop-in playwright-bdd and @cucumber/cucumber APIs, fixture-bound s
 
 # BDD JavaScript & TypeScript API
 
-Ferridriver provides native, drop-in support for both **`playwright-bdd`** and **`@cucumber/cucumber`**, alongside `@ferridriver/test`'s lower-level `bindSteps(test)` primitive. Step definitions execute on the same Rust `TestRunner` as E2E tests—sharing workers, retries, fixtures, and reporters without Node.js or Bun.
+Ferridriver provides native, drop-in support for both **`playwright-bdd`** and **`@cucumber/cucumber`**, alongside `ferridriver`'s lower-level `bindSteps(test)` primitive (also available on `globalThis`). Step definitions execute on the same Rust `TestRunner` as E2E tests—sharing workers, retries, fixtures, and reporters without Node.js or Bun.
 
 ## `playwright-bdd` drop-in API
 
-Import `createBdd`, `DataTable`, `defineBddConfig`, `defineBddProject`, `defineParameterType`, and `cucumberReporter` directly from `'playwright-bdd'`:
+Import `createBdd`, `test`, `DataTable`, `defineBddConfig`, `defineBddProject`, `defineParameterType`, and `cucumberReporter` directly from `'playwright-bdd'`:
 
 ```ts title="steps/cart.steps.ts"
 import { expect, test as base } from '@ferridriver/test';
@@ -93,7 +93,7 @@ Run `ferridriver ext types` to materialize TypeScript declarations for `playwrig
 
 ## `@cucumber/cucumber` drop-in API
 
-Suites written against `@cucumber/cucumber` (or the legacy pre-7.0 `cucumber` package name) run unmodified. All registrars and helpers are exported from `@cucumber/cucumber` and are also available as globals:
+Suites written against `@cucumber/cucumber` (or the legacy pre-7.0 `cucumber` package name) run unmodified. All step and hook registrars are exported from `@cucumber/cucumber` and are also available on `globalThis`; `World` and `Status` are exported from `@cucumber/cucumber` (and `ferridriver.bdd`), not `globalThis`:
 
 ```ts title="steps/login.steps.ts"
 import { Given, When, Then, defineStep } from '@cucumber/cucumber';
@@ -148,10 +148,11 @@ Given('the report finishes generating', { timeout: 30_000 }, async function () {
 
 ## Binding steps to a fixture chain (`bindSteps`)
 
-`bindSteps(test)` from `@ferridriver/test` is the native primitive behind `createBdd(test)`. It returns step and hook registrars bound to a `test.extend(...)` chain:
+`bindSteps(test)` from `'ferridriver'` (also available on `globalThis`) is the native primitive behind `createBdd(test)`. It returns step and hook registrars bound to a `test.extend(...)` chain:
 
 ```ts title="steps/dashboard.steps.ts"
-import { bindSteps, mergeTests, test } from '@ferridriver/test';
+import { mergeTests, test } from '@ferridriver/test';
+import { bindSteps } from 'ferridriver';
 
 const authed = test.extend<{ session: string }>({
   session: async ({}, use) => {
@@ -187,7 +188,8 @@ The scenario object carries:
 - **Custom World prototype:** if you called `setWorldConstructor`, that instance becomes the scenario object's prototype so custom methods resolve on `this` while dynamic properties (`this.startedAt = ...`) persist across steps
 
 ```ts title="steps/stateful.steps.ts"
-import { bindSteps, test } from '@ferridriver/test';
+import { test } from '@ferridriver/test';
+import { bindSteps } from 'ferridriver';
 
 const { Given, Then } = bindSteps(
   test.extend<{ cart: Cart }>({

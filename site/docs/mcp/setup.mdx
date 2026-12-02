@@ -132,7 +132,7 @@ ferridriver install --with-deps chromium      # Linux: browser + system librarie
 ```
 
 :::tip Existing WebKit builds
-If you already have a Playwright WebKit binary installed (`npx playwright install webkit`), you can point Ferridriver at it via the `FERRIDRIVER_WEBKIT` environment variable instead of downloading another copy.
+If you already have a Playwright WebKit binary installed (`npx playwright install webkit`), Ferridriver discovers Playwright's WebKit cache automatically as a fallback. To point at a specific build explicitly, set `FERRIDRIVER_WEBKIT` to the path of the executable file itself (`pw_run.sh` on Linux/macOS or `Playwright.exe` on Windows), not its parent directory.
 :::
 
 See [Installation](/guide/installation) for platform details, Linux system dependencies, and Windows notes.

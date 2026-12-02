@@ -24,7 +24,7 @@ Pick the workflow that matches how your team ships:
 
 | Component | Crate / package / command | Purpose |
 |---|---|---|
-| **Single CLI binary** | [`ferridriver-cli`](https://crates.io/crates/ferridriver-cli) (`ferridriver`) | `init`, `test`, `rust-test`, `bdd`, `run`, `mcp`, `codegen`, `session`, `trace`, `merge-reports`, `install`, `upgrade`, `config` |
+| **Single CLI binary** | [`ferridriver-cli`](https://crates.io/crates/ferridriver-cli) (`ferridriver`) | `init`, `test`, `rust-test`, `bdd`, `run`, `mcp`, `codegen`, `session`, `trace`, `merge-reports`, `install`, `upgrade`, `config`, `browser`, `doctor`, `ext`, `completions` |
 | **Rust library & runner** | [`ferridriver`](https://crates.io/crates/ferridriver), [`ferridriver-test`](https://crates.io/crates/ferridriver-test), [`ferridriver-expect`](https://crates.io/crates/ferridriver-expect) | Core browser API, `#[ferritest]` parallel runner, scoped fixtures, hooks, and auto-retrying assertions |
 | **Zero-Node TS/JS runner** | [`@ferridriver/test`](https://www.npmjs.com/package/@ferridriver/test) + `ferridriver test` | Playwright-compatible TypeScript/JavaScript specs bundled with rolldown and executed on embedded QuickJS |
 | **Node / Bun browser API** | [`@ferridriver/node`](https://www.npmjs.com/package/@ferridriver/node) | NAPI-RS bindings exposing the Rust engine directly to Node.js and Bun automation scripts |
@@ -37,9 +37,9 @@ Pick the workflow that matches how your team ships:
 
 ferridriver drives **6 desktop browsers** and **2 mobile targets** behind one unified API using **4 wire protocols** across **5 backends** (`cdp-pipe`, `cdp-ws`, `webkit`, `bidi`, and `webdriver`):
 
-- **Chromium / Chrome** — CDP over pipes (`cdp-pipe`, default) or WebSocket (`cdp-ws`), using `chrome-headless-shell` by default when headless. Also supports WebDriver BiDi and Classic WebDriver (`chromedriver`).
+- **Chromium / Chrome** — CDP over pipes (`cdp-pipe`, default) or WebSocket (`cdp-ws`), using `chrome-headless-shell` by default when headless. Also supports WebDriver BiDi (`bidi`) and Classic WebDriver (`webdriver` / `chromedriver`) in connect-only mode (`--connect`).
 - **Firefox** — native WebDriver BiDi (`bidi`) over WebSocket, installable with `ferridriver install firefox`.
-- **Playwright WebKit** — Playwright WebKit Inspector protocol (`webkit`) on Linux and macOS.
+- **Playwright WebKit** — Playwright WebKit Inspector protocol (`webkit`) on Linux, macOS, and Windows.
 - **Real Safari** — W3C Classic WebDriver (`webdriver`) or BiDi on macOS.
 - **Ladybird** — WebDriver BiDi (`bidi`) or Classic WebDriver (`webdriver`) on Linux and macOS.
 - **Lightpanda** — headless-only CDP over WebSocket (`cdp-ws`) on Linux and macOS.

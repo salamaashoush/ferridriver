@@ -29,8 +29,8 @@ Attach to a running Chrome or Chromium instance via a debugger URL or automatic 
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `url` | `string` | — | WebSocket (`ws://...`) or HTTP (`http://...`) debugger URL. Omit for auto-discovery. |
-| `auto_discover` | `boolean` | — | Auto-discover a running Chrome instance from `DevToolsActivePort`. Ignored if `url` is set. |
+| `url` | `string` | — | WebSocket (`ws://...`) or HTTP (`http://...`) debugger URL. Omitting `url` requires setting `auto_discover: true`. |
+| `auto_discover` | `boolean` | `false` | Auto-discover a running Chrome instance from `DevToolsActivePort`. Required when `url` is omitted; ignored if `url` is set. |
 | `channel` | `string` | `"stable"` | Chrome channel for auto-discovery: `stable`, `beta`, `canary`, or `chromium`. |
 | `user_data_dir` | `string` | — | Custom Chrome user data directory for auto-discovery. |
 | `session` | `string` | `"default"` | Target `instance:context` session key. |
@@ -75,7 +75,7 @@ Capture a PNG, JPEG, or WebP base64 image. Reach for screenshots when visual lay
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `format` | `string` | `"png"` | Image encoding: `png`, `jpeg`, or `webp`. |
-| `quality` | `integer` | `80` | Compression quality (`0`–`100`) for `jpeg` and `webp`; ignored for `png`. |
+| `quality` | `integer` | `80` | Compression quality (`0`–`100`) for `jpeg` and `webp` page screenshots; ignored for `png` or when `selector` is set. |
 | `full_page` | `boolean` | `false` | Capture the full scrollable page instead of the viewport. |
 | `selector` | `string` | — | CSS selector to screenshot a specific element. |
 | `timeout` | `integer` | `30000` | Milliseconds to wait for `selector` before failing. Lower this when probing optional elements. |
@@ -132,14 +132,14 @@ Execute JavaScript or TypeScript in the server's embedded QuickJS runtime agains
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `source` | `string` | — | Inline JavaScript wrapped in an async IIFE (`return <value>` sets the result). Mutually exclusive with `path`. |
-| `path` | `string` | — | Relative path under `script_root` (`.js`, `.mjs`, `.ts`, `.tsx`, `.mts`, `.cts`). Mutually exclusive with `source`. |
+| `path` | `string` | — | Path to a script file (`.js`, `.mjs`, `.ts`, `.tsx`, `.mts`, `.cts`); accepts both `script_root`-relative paths and absolute paths. Mutually exclusive with `source`. |
 | `args` | `array` | `[]` | Positional arguments bound to the `args` global (never interpolated into `source`). |
 | `timeout_ms` | `integer` | `300000` | Per-call wall-clock timeout in milliseconds (capped by server maximum). |
 | `memory_limit_mb` | `integer` | `256` | Per-call QuickJS memory quota in MiB. |
 | `code_language` | `string` | — | Optionally emit reproducing code lines in `ts`, `rust`, or `gherkin`. |
 | `session` | `string` | `"default"` | Target `instance:context` session key. |
 
-Scripts that throw return `status: "error"` inside the structured JSON payload rather than an MCP protocol error, so callers can inspect the error kind, line, column, source snippet, and captured console output cleanly.
+Scripts that throw return `isError: true` (a tool execution error, rather than a JSON-RPC protocol error) with a structured JSON payload (`status: "error"`), so callers can inspect the error kind, line, column, source snippet, and captured console output cleanly.
 
 See the [`run_script` Reference](/scripting/run-script) for the full list of globals, return shapes, module imports, configuration, and examples.
 
@@ -158,7 +158,7 @@ Run Gherkin features (inline text or `.feature` files) against the session's liv
 | `grep` | `string` | — | Case-insensitive substring filter on scenario names. |
 | `dry_run` | `boolean` | `false` | Parse and report scenarios and steps without executing them. |
 | `fail_fast` | `boolean` | `false` | Stop after the first failing scenario. |
-| `strict` | `boolean` | `false` | Treat undefined or pending steps as failures. |
+| `strict` | `boolean` | `true` | Treat undefined or pending steps as failures. Inherits `[test].strict` (default `true`). |
 | `step_timeout` | `integer` | config | Per-step timeout in milliseconds for built-in Rust steps. |
 | `language` | `string` | — | Gherkin keyword language for feature files (for example, `en`, `de`, `fr`). |
 | `world_parameters` | `object` | config | JSON object exposed to JS steps as `this.parameters`. |
@@ -168,11 +168,11 @@ See [BDD Overview](/bdd/overview) and [BDD JS / TS API](/bdd/javascript-api) for
 
 ## WebMCP (2)
 
-Call tools that web pages expose directly to agents through [WebMCP](/scripting/webmcp). Enable it in Chromium by setting `chromeArgs = ["--enable-features=WebMCP"]` under `[mcp.browser]` in `ferridriver.toml`.
+Call tools that web pages expose directly to agents through [WebMCP](/scripting/webmcp). Enable it in Chromium by setting `chromeArgs = ["--enable-features=WebMCP"]` under `[mcp.browser]` in `ferridriver.toml`; Firefox also supports WebMCP via the `dom.modelcontext.enabled` preference.
 
 ### `webmcp_tools`
 
-List tools registered across every frame, including each tool's name, title, description, JSON input schema, hints (`readOnly`, `consequential`, `untrustedContent`), and owning frame.
+List tools registered across every frame, including each tool's name, title, description, JSON input schema, hints (`readOnly`, `consequential`, `untrustedContent`, `debugging`, `autosubmits`, and `form` for declarative form tools), and owning frame.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|

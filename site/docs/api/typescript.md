@@ -11,7 +11,7 @@ Ferridriver exposes three TypeScript packages at `v0.8.1`, each targeting a spec
 |---------|---------------|---------|
 | **`@ferridriver/node`** | Node.js `>= 16` or Bun (NAPI-RS native addon) | Programmatic Playwright-compatible browser automation from Node or Bun |
 | **`@ferridriver/test`** | Embedded QuickJS via `ferridriver test` / `ferridriver bdd` (zero Node required) | Playwright-shaped test runner (`test`, `expect`, `defineConfig`, fixtures, BDD helpers, and `.d.ts` editor types) |
-| **`@ferridriver/extension`** | Embedded QuickJS across MCP, test, BDD, and script hosts | Author custom MCP tools (`defineTool`/`tool`), shared base fixtures (`defineFixtures`), and config defaults (`defineDefaults`) |
+| **`@ferridriver/extension`** | Embedded QuickJS across MCP, test, BDD, and script hosts | Author custom MCP tools (`defineTool`), shared base fixtures (`defineFixtures`), and config defaults (`defineDefaults`) |
 
 :::tip Editor autocomplete without `npm install`
 Both `ferridriver init` and `ferridriver ext types` extract the exact `.d.ts` declarations for `@ferridriver/test` and `@ferridriver/extension` straight out of the `ferridriver` binary into `./node_modules` (or `-o <dir>`).
@@ -39,7 +39,9 @@ npm install @ferridriver/node
 | `ladybird` | `() => BrowserType` | Ladybird browser over W3C Classic WebDriver |
 | `lightpanda` | `() => BrowserType` | Lightpanda headless browser over CDP |
 | `devices` | `Record<string, DeviceDescriptor>` | Playwright device registry (`...devices['iPhone 15 Pro']`) |
-| `_android` | `{ devices(opts?), connect(endpoint, opts?) }` | Real Android devices, emulators, Chrome, and WebViews over ADB |
+| `request` | `{ newContext(options?) }` | Standalone HTTP `APIRequestContext` factory (`request.newContext(options?)`) |
+| `selectors` | `{ register(name, script, options?), setTestIdAttribute(attributeName) }` | Custom selector engines (`selectors.register`) and default test ID attribute (`selectors.setTestIdAttribute`) |
+| `_android` | `{ devices(opts?), setDefaultTimeout(timeout), connect(endpoint, opts?) }` | Real Android devices, emulators, Chrome, and WebViews over ADB |
 | Install helpers | `installChromium()`, `installChromiumHeadlessShell()`, `installChromiumWithDeps()`, `installFirefox()`, `installSystemDeps()`, `findInstalledChromium()`, `findInstalledFirefox()`, `findInstalledHeadlessShell()`, `getBrowserCacheDir()` | Programmatic browser download and cache inspection |
 
 ### Core browser classes
@@ -48,7 +50,7 @@ Every class mirrors Playwright's async API while keeping selector resolution, au
 
 - **`BrowserType`**: `name()`, `launch(options?)`, `launchPersistentContext(userDataDir, options?)`, `launchServer(options?)`, `connect(wsEndpoint, options?)`, `connectOverCDP(endpointURL, options?)`, `executablePath()`
 - **`Browser`**: `newContext(options?)`, `newPage(options?)`, `newPageWithUrl(url)`, `defaultContext()`, `contexts()`, `newBrowserCDPSession()`, `version()`, `browserType()`, `isConnected()`, `close(options?)` — plus EventEmitter methods (`on`, `once`, `off`, `addListener`, `removeListener`, `removeAllListeners`, `waitForEvent` for `'context' | 'disconnected'`)
-- **`BrowserContext`**: `newPage()`, `pages()`, `discoverPages()`, `cookies(urls?)`, `addCookies(cookies)`, `clearCookies(options?)`, `deleteCookie(name, domain?)`, `storageState(options?)`, `setStorageState(state)`, `route(url, handler, options?)`, `unroute(url, handler?)`, `routeFromHAR(har, options?)`, `routeWebSocket(url, handler)`, `addInitScript(script, arg?)`, `exposeFunction(name, fn)`, `exposeBinding(name, fn, options?)`, `grantPermissions(perms, options?)`, `clearPermissions()`, `setGeolocation(geo)`, `setOffline(offline)`, `setExtraHTTPHeaders(headers)`, `newCDPSession(page)`, `tracing`, `clock`, `request`, `close()` — plus EventEmitter (`'page'`, `'weberror'`, `'download'`, `'console'`, `'request'`, `'response'`, `'dialog'`, `'close'`, etc.)
+- **`BrowserContext`**: `newPage()`, `pages()`, `discoverPages()`, `cookies(urls?)`, `addCookies(cookies)`, `clearCookies(options?)`, `deleteCookie(name, domain?)`, `storageState(options?)`, `setStorageState(state)`, `route(url, handler, options?)`, `unroute(url, handler?)`, `routeFromHAR(har, options?)`, `routeWebSocket(url, handler)`, `addInitScript(script, arg?)`, `exposeFunction(name, fn)`, `exposeBinding(name, fn)`, `grantPermissions(perms, options?)`, `clearPermissions()`, `setGeolocation(geo)`, `setOffline(offline)`, `setExtraHTTPHeaders(headers)`, `newCDPSession(page)`, `tracing`, `clock`, `request`, `close()` — plus EventEmitter (`'page'`, `'weberror'`, `'download'`, `'console'`, `'request'`, `'response'`, `'dialog'`, `'close'`, etc.)
 - **`Page`**: `goto(url, options?)`, `reload()`, `goBack()`, `goForward()`, `setContent(html, options?)`, `url()`, `title()`, `content()`, `markdown()`, `locator(selector, options?)`, `getByRole()`, `getByText()`, `getByLabel()`, `getByPlaceholder()`, `getByAltText()`, `getByTitle()`, `getByTestId()`, `frameLocator(selector)`, `mainFrame()`, `frames()`, `frame(selector)`, `evaluate(fn, arg?)`, `evaluateHandle(fn, arg?)`, `addScriptTag()`, `addStyleTag()`, `addInitScript()`, `route()`, `unroute()`, `routeFromHAR()`, `waitForEvent(event, optionsOrPredicate?)`, `waitForResponse()`, `waitForRequest()`, `waitForURL()`, `waitForLoadState()`, `waitForSelector()`, `waitForFunction()`, `screenshot(options?)`, `pdf(options?)`, `ariaSnapshot()`, `ariaSnapshotJSON()`, `emulateMedia(options?)`, `setViewportSize()`, `setDefaultTimeout()`, `setDefaultNavigationTimeout()`, `keyboard`, `mouse`, `touchscreen`, `clock`, `coverage`, `request`, `video()`, `checkAccessibility()`, `checkPageQuality()`, `takeHeapSnapshot()`, `pickLocator()`, `webmcp`, `close()` — plus full EventEmitter support
 - **`Locator`**: `click()`, `dblclick()`, `tap()`, `hover()`, `fill()`, `pressSequentially()`, `press()`, `clear()`, `check()`, `uncheck()`, `setChecked()`, `selectOption()`, `setInputFiles()`, `focus()`, `blur()`, `dragTo()`, `scrollIntoViewIfNeeded()`, `textContent()`, `innerText()`, `innerHTML()`, `inputValue()`, `getAttribute()`, `isVisible()`, `isHidden()`, `isEnabled()`, `isDisabled()`, `isChecked()`, `isEditable()`, `count()`, `all()`, `allTextContents()`, `allInnerTexts()`, `boundingBox()`, `screenshot()`, `ariaSnapshot()`, `ariaSnapshotJSON()`, `evaluate()`, `evaluateAll()`, `filter()`, `and()`, `or()`, `first()`, `last()`, `nth()`, `locator()`, `getBy*()`, `frameLocator()`, `waitFor()`
 - **`Frame` & `FrameLocator`**: full frame navigation, evaluation, locators, `waitForNavigation()`, `waitForFunction()`, `childFrames()`, `parentFrame()`, `frameElement()`
@@ -72,7 +74,9 @@ await device.screenshot({ path: 'android.png' });
 await device.close();
 ```
 
-`AndroidDevice` exposes `serial()`, `model()`, `shell()`, `screenshot()`, `push()`, `installApk()`, `open()`, `webViews()`, `webView()`, `launchBrowser()`, `input` (`AndroidInput`), native UI Automator actions (`wait`, `tap`, `longTap`, `fill`, `press`, `drag`, `fling`, `scroll`, `swipe`, `pinchOpen`, `pinchClose`, `info`), and `on`/`waitForEvent` (`'webview' | 'close'`).
+`_android` exposes `devices(options?)` and `setDefaultTimeout(timeout)`. `_android.connect()` always rejects because Ferridriver does not speak the Playwright server protocol — reach remote devices via ADB with `_android.devices({ host, port })`.
+
+`AndroidDevice` exposes `serial()`, `model()`, `setDefaultTimeout(timeout)`, `shell()`, `screenshot()`, `push()`, `installApk()`, `open()`, `webViews()`, `webView()`, `launchBrowser()`, `input` (`AndroidInput`), native UI Automator actions (`wait`, `tap`, `longTap`, `fill`, `press`, `drag`, `fling`, `scroll`, `swipe`, `pinchOpen`, `pinchClose`, `info`), and `on`/`waitForEvent` (`'webview' | 'close'`).
 
 ---
 
@@ -153,7 +157,7 @@ Available both as top-level globals and via `import { ... } from 'ferridriver'`:
 
 | Function | Purpose |
 |----------|---------|
-| `defineTool(def)` / `tool(def)` | Register a named tool callable as `tools['ns.name'](args)` from scripts, or as a first-class MCP tool when `exposeAsTool: true`. Supports `inputSchema`, `outputSchema`, `annotations`, `allow` (`commands`, `net`), `timeoutMs`, and typed `ToolContext<Args, Settings>`. |
+| `defineTool(def)` | Register a named tool callable as `tools['ns.name'](args)` from scripts, or as a first-class MCP tool when `exposeAsTool: true`. Supports `inputSchema`, `outputSchema`, `annotations`, `allow` (`commands`, `net`), `timeoutMs`, and typed `ToolContext<Args, Settings>`. `defineTool` is the TypeScript-typed export in `declare module 'ferridriver'` (`tool` exists as a runtime alias only and is not declared in `module.d.ts`, so use `defineTool` in `.ts` extensions for `ferridriver ext check`). |
 | `defineFixtures(fixtures)` | Contribute fixtures onto the base `test` chain before specs load, so every spec importing `@ferridriver/test` receives them automatically. |
 | `defineDefaults(defaults)` | Contribute lowest-priority default values for `[test]` and `[mcp]` config sections (overridden by project config, env vars, and CLI flags). |
 

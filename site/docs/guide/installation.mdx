@@ -119,13 +119,13 @@ Type declarations for authoring custom ferridriver extensions (`defineTool`, `de
 | `chromium-headless-shell` | Lightweight headless Chromium shell (preferred automatically in headless mode) |
 | `chromedriver` | ChromeDriver matching the newest cached Chromium for Classic WebDriver |
 | `firefox` | Bundled Firefox build for WebDriver BiDi |
-| `webkit` | Playwright WebKit build (Linux and macOS) |
-| `safari` | Configures Safari / `safaridriver` automation on macOS |
+| `webkit` | Playwright WebKit build (Linux, macOS, and Windows) |
+| `safari` | Verifies Safari automation on macOS by detecting `/usr/bin/safaridriver --version` (does not run `safaridriver --enable`) |
 | `ladybird` | Official Ladybird release (macOS Apple Silicon and Linux x86\_64 / arm64) |
 | `lightpanda` | Official Lightpanda release (macOS and Linux x86\_64 / arm64) |
 | `android` | Android SDK command-line tools, platform-tools (`adb`), and emulator image |
 | `android-driver` | Pair of Android UI Automator APKs used by the Android device API |
-| `ios` | iOS Simulator runtime verification and setup on macOS |
+| `ios` | Isolated Node.js runtime, patched Appium/XCUITest driver, and iOS Simulator runtime on macOS |
 | `axe` | `axe-core` rule engine for accessibility audits |
 | `ffmpeg` | Static `ffmpeg` build for `--video` test recording |
 
@@ -157,15 +157,13 @@ ferridriver install --no-remove chromium
 
 ### WebKit notes
 
-:::warning Linux and macOS only
-The `webkit` backend runs on **Linux and macOS only** — there is no Windows build because Playwright's `--inspector-pipe` transport relies on a Unix fork/dup model. It uses Playwright's WebKit build, not macOS `WKWebView`.
-:::
+The `webkit` backend runs on **Linux, macOS, and Windows** using Playwright's WebKit build (`pw_run.sh` on Unix, `Playwright.exe` on Windows) — not macOS `WKWebView`.
 
 WebKit binaries are discovered in this order:
 
-1. `FERRIDRIVER_WEBKIT` pointing at a Playwright WebKit checkout containing `pw_run.sh`.
-2. An existing Playwright cache (`npx playwright install webkit`).
-3. The ferridriver cache populated by `ferridriver install webkit`.
+1. `FERRIDRIVER_WEBKIT` pointing at the WebKit **executable file** (`pw_run.sh` on Linux/macOS, or `Playwright.exe` on Windows — not a directory).
+2. The ferridriver cache populated by `ferridriver install webkit`.
+3. An existing Playwright cache (`npx playwright install webkit`).
 
 To pin a specific Playwright WebKit revision from `browsers.json` programmatically, use `BrowserInstaller::install_webkit_revision` (with `with_download_hosts` for private mirrors).
 
@@ -177,4 +175,4 @@ To pin a specific Playwright WebKit revision from `browsers.json` programmatical
 ### Android and iOS notes
 
 - **Android:** `ferridriver install android` provisions the Android SDK and emulator (pass `--accept-licenses`, `--android-api-level`, or `--android-sdk` as needed). Run `ferridriver install android-driver` to fetch the UI Automator APKs required for native device actions.
-- **iOS:** `ferridriver install ios` requires macOS with Xcode and Simulator runtimes installed.
+- **iOS:** `ferridriver install ios` requires macOS with Xcode and provisions an isolated Node.js runtime, patched Appium/XCUITest driver, and iOS Simulator runtime.

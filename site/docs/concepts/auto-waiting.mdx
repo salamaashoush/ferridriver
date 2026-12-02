@@ -156,14 +156,20 @@ For click-triggered navigations or responses, arm the wait before triggering the
 <Tab label="Rust">
 
 ```rust title="navigation_wait.rs"
+use ferridriver::options::LoadState;
+use ferridriver::url_matcher::UrlMatcher;
+
 page.goto("/dashboard").wait_until(LoadState::NetworkIdle).await?;
 
+// Wait for the next response triggered by an action
 let (resp, ()) = page
-    .expect_response(
-        |r| r.url().ends_with("/api/save") && r.status() == 200,
-        || page.get_by_role("button").name("Save").click(),
-    )
+    .expect_response(|| page.get_by_role("button").name("Add").click())
     .await?;
+
+// Or arm a URL-matched response waiter before triggering the action
+let resp_wait = page.wait_for_response(UrlMatcher::glob("**/api/save")?, None);
+page.get_by_role("button").name("Save").click().await?;
+let save_resp = resp_wait.await?;
 ```
 
 </Tab>

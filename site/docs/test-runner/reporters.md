@@ -231,8 +231,8 @@ export default class FailureReporter implements Reporter {
 
 Custom reporters compile before the first test starts — a resolution, syntax, or constructor error fails the command immediately. Once tests begin, hook errors are isolated and reported without aborting the run.
 
-:::info Sandbox policy
-Custom reporters run inside the standard script sandbox: `fs` is rooted at the project directory and `fetch` enforces your `[scripting]` network policy (allowlist any webhook host there). Reporter `console.log` and `process.stdout.write` go directly to the terminal.
+:::info Runtime access & permissions
+Custom reporters have access to standard `node:fs` (relative paths resolve against the current working directory, with no project-directory jail) and open `fetch` by default unless `[scripting.permissions] net` restricts outbound hosts. Reporter `console.log` and `process.stdout.write` go directly to the terminal.
 :::
 
 ### `Reporter` vs `ReporterV2`

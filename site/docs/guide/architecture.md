@@ -18,7 +18,7 @@ flowchart TB
     TJS["ferridriver-testjs\n(Playwright-style TS specs)"]
     TEST["ferridriver-test\n(TestRunner · workers · fixtures · reporters)"]
     BDD["ferridriver-bdd\n(Gherkin parser & executor)"]
-    EX["ferridriver-expect\n(38 auto-retrying matchers)"]
+    EX["ferridriver-expect\n(68+ Rust matchers)"]
     MCP["ferridriver-mcp\n(13 tools + WebMCP)"]
     CG["ferridriver-codegen\n(recorder & emitters)"]
     VW["ferridriver-viewer\n(embedded trace viewer & UI mode)"]
@@ -85,13 +85,13 @@ A Rust `#[ferritest]`, a TypeScript spec in `ferridriver test`, a Gherkin step i
 
 | Protocol | Transport | Targets | Default? |
 |---|---|---|---|
-| `cdp` | Unix pipes (`pipe`, default) or WebSocket (`ws`) | Chromium (`chrome-headless-shell` when headless), Chrome, Lightpanda (`ws`) | Yes |
-| `webkit` | NUL-delimited JSON over Inspector pipe (`pw_run.sh`) | Playwright WebKit (Linux, macOS) | |
-| `bidi` | WebDriver BiDi over WebSocket | Firefox, Safari, Ladybird, Chromium | |
-| `webdriver` | W3C Classic WebDriver over HTTP | Safari, Ladybird, Chromium (`chromedriver`), Selenium/Appium grids | |
-| Mobile | ADB wire protocol (`ferridriver-adb`) / `simctl` | Android Chrome & WebView, iOS Simulator (macOS) | |
+| `cdp` | OS pipes (Unix fd 3/4, Windows `--remote-debugging-io-pipes`; default) or WebSocket (`ws`) | Chromium (`chrome-headless-shell` when headless), Chrome, Lightpanda (`ws`) | Yes |
+| `webkit` | NUL-delimited JSON over Inspector pipe (`pw_run.sh` / `Playwright.exe`) | Playwright WebKit (Linux, macOS, Windows) | |
+| `bidi` | WebDriver BiDi over WebSocket | Firefox, Safari, Ladybird, Chromium (`--connect`) | |
+| `webdriver` | W3C Classic WebDriver over HTTP | Safari, Ladybird, Chromium (`chromedriver`, `--connect`), Selenium/Appium grids | |
+| Mobile | ADB wire protocol (`ferridriver-adb`) / managed Appium + XCUITest over Classic WebDriver | Android Chrome & WebView, iOS Simulator (macOS) | |
 
-Backends dispatch through a Rust `enum` (`BackendKind`), not a trait object. Calls monomorphize to a single backend path with zero vtable lookup, allowing the compiler to inline across the boundary.
+Backends dispatch through concrete Rust enums (`AnyBrowser`, `AnyPage`, `AnyElement`, selected by `BackendKind`), not trait objects. Calls monomorphize to a single backend path with zero vtable lookup, allowing the compiler to inline across the boundary.
 
 See [Backends](/concepts/backends) for guidance on choosing a backend or browser target.
 
@@ -177,4 +177,4 @@ Notice three guarantees:
 - **Per-worker browser, per-test context.** Launching a browser is expensive; creating a `BrowserContext` is cheap. Amortize the browser across a worker and refresh the context for every test.
 - **Zero-dependency tooling.** The trace viewer, UI mode, and HTML report live in `ferridriver-viewer` and are compiled directly into the CLI binary, so `ferridriver trace view` and `--ui` work completely offline.
 
-For the full 30-crate workspace layout, see the [Project layout table in the repository README](https://github.com/salamaashoush/ferridriver#project-layout).
+For the full 32-crate workspace layout, see the [Project layout table in the repository README](https://github.com/salamaashoush/ferridriver#project-layout).

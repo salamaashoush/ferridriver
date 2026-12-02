@@ -7,12 +7,17 @@ import { Tab, Tabs } from '@rspress/core/theme';
 
 # Configuration
 
-Ferridriver discovers configuration automatically in the current directory and then in `~/.config/ferridriver/`. Override discovery with `-c PATH` or `--config PATH`. Wire keys use **camelCase**.
+Ferridriver discovers configuration automatically and **layers** every matching source by deep-merging from lowest to highest precedence:
 
-Per directory, discovery checks formats in this order:
+1. `/etc/ferridriver/config.*` (system-wide)
+2. `<user_config_dir>/ferridriver/config.*` (`~/Library/Application Support/ferridriver/` on macOS, `~/.config/ferridriver/` on Linux)
+3. Ancestor directories from the git root down to the current directory (`ferridriver.*`)
+4. `./ferridriver.*` (current directory)
+5. `./ferridriver.local.*` (uncommitted local overrides)
+6. `-c PATH` / `--config PATH`
+7. `FERRIDRIVER_<SECTION>__<KEY>` environment variable overrides
 
-1. Document configs: `ferridriver.toml`, `ferridriver.yaml`, `ferridriver.yml`, `ferridriver.json`
-2. Module configs: `ferridriver.config.ts`, `ferridriver.config.mts`, `ferridriver.config.js`, `ferridriver.config.mjs`
+Wire keys use **camelCase**. Per directory, discovery checks document formats (`ferridriver.toml`, `ferridriver.yaml`, `ferridriver.yml`, `ferridriver.json`) and module formats (`ferridriver.config.ts`, `ferridriver.config.mts`, `ferridriver.config.js`, `ferridriver.config.mjs`).
 
 ## Quick example
 
@@ -145,7 +150,7 @@ How BDD project planning works:
 
 The `use` block mirrors Playwright's `use`: it accepts built-in browser context options (`locale`, `colorScheme`, `testIdAttribute`, and more) alongside custom keys mapped to fixtures registered with `{ option: true }`.
 
-You can write `use` at `[test.use]` (or `[test.browser.use]`) and per project at `[test.projects.use]` (or `[test.projects.browser.use]`). When both spellings define the same key, `browser.use` takes precedence.
+You can write `use` at `[test.use]` (or `[test.browser.use]`) and per project at `[test.projects.use]` (or `[test.projects.browser.use]`). At the top level, `[test.browser.use]` wins over `[test.use]`; per project, `[test.projects.use]` takes precedence over `[test.projects.browser.use]`.
 
 <Tabs groupId="config">
   <Tab label="ferridriver.toml">
@@ -480,11 +485,11 @@ The `TestConfig` Rust struct in `ferridriver-config` is the canonical schema. Ke
 |---|---|---|---|
 | `testMatch` | `Vec<String>` | `[]` | Glob patterns for JS/TS spec files |
 | `scriptMatch` | `Vec<String>` | `[]` | Glob patterns for [plain scripts](/test-runner/scripts), each run as one test |
-| `moduleAliases` | `Map<String, String>` | `{}` | Map bare import specifiers to native modules (e.g. `@playwright/test` → `@ferridriver/test`); document configs only |
+| `moduleAliases` | `Map<String, String>` | `{}` | Map bare import specifiers to native modules (note: `@playwright/test` and `playwright/test` are already resolved natively); document configs only |
 | `timeout` | `u64` | `30000` | Per-test timeout in ms; timed-out tests report in-flight browser calls and call logs |
 | `expectTimeout` | `u64` | `5000` | Assertion polling timeout in ms (legacy spelling of `expect.timeout`; nested key wins) |
 | `expect` | object | `{}` | Per-matcher defaults — see [Expect block](#expect-block) |
-| `workers` | `u32` | `0` | `0` = logical CPU count |
+| `workers` | `Option<u32>` | `None` | Positive integer, numeric string, or percentage (for example, `"50%"`). Default `None` uses half of logical CPU cores (`(cpus / 2).max(1)`); `0` is a parse error |
 | `retries` | `u32` | `0` | Per-test retries on failure |
 | `retryStrategy` | enum | `"immediate"` | `"immediate"` or `"isolated"` (retries run last, one at a time) |
 | `fullyParallel` | `bool` | `false` | Run all tests in parallel even within suites |
@@ -493,14 +498,14 @@ The `TestConfig` Rust struct in `ferridriver-config` is the canonical schema. Ke
 | `failFast` | `bool` | `false` | Stop after the first failure |
 | `maxFailures` | `u32` | `0` | Stop after `N` failures (`0` = unlimited) |
 | `globalTimeout` | `u64` | `0` | Whole-run timeout in ms (`0` = unlimited) |
-| `screenshot` | enum / object | `"off"` | `off`, `on`, `only-on-failure`, `on-first-failure` (or `{ mode, fullPage }`) |
+| `screenshot` | enum / object | `"only-on-failure"` | `off`, `on`, `only-on-failure`, `on-first-failure` (or `{ mode, fullPage?, omitBackground? }`) |
 | `screenshotOnFailure` | `bool` | `true` | Legacy boolean spelling of `screenshot = "only-on-failure"` |
-| `video` | enum / object | `{ mode = "off" }` | `off`, `on`, `retain-on-failure`, `on-first-retry` (alias `retry-with-video`), `on-all-retries`, `retain-on-first-failure`, `retain-on-failure-and-retries` |
-| `trace` | enum / object | `"off"` | `off`, `on`, `retain-on-failure`, `on-first-retry` (alias `retry-with-trace`), `on-all-retries`, `retain-on-first-failure`, `retain-on-failure-and-retries` |
+| `video` | enum / object | `{ mode = "off" }` | `off`, `on`, `retain-on-failure`, `on-first-retry` (alias `retry-with-video`), `on-all-retries`, `retain-on-first-failure`, `retain-on-failure-and-retries`. Top-level object form takes `{ mode, width?, height? }` (while `[test.use].video` takes `{ mode, size?: { width, height } }`) |
+| `trace` | enum | `"off"` | String enum only at top level: `off`, `on`, `retain-on-failure`, `on-first-retry` (alias `retry-with-trace`), `on-all-retries`, `retain-on-first-failure`, `retain-on-failure-and-retries`. The object form `{ mode, screenshots?, snapshots?, sources?, attachments? }` lives under `[test.use].trace` |
 | `outputDir` | path | `"test-results"` | Root directory for artifacts and reports |
 | `snapshotDir` | path? | none | Snapshot baseline directory (`{snapshotDir}` in templates) |
 | `snapshotPathTemplate` | string? | legacy | Baseline path pattern — see [Snapshot paths](#snapshot-paths) |
-| `updateSnapshots` | enum | `"missing"` | `all`, `changed`, `missing`, `none` |
+| `updateSnapshots` | enum | `"default"` | `all`, `changed`, `missing`, `none`, `default` |
 | `storageState` | path? | none | Saved auth state JSON |
 | `baseUrl` | string? | none | Base URL for relative `page.goto` and `request` calls |
 | `tsconfig` | path? | none | Pin a specific `tsconfig.json` (such as `tsconfig.test.json`) for bundling; missing file fails the bundle |

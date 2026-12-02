@@ -175,12 +175,12 @@ Synchronous assertions on a captured `ferridriver::http_client::HttpResponse` (f
 | `to_be_greater_than_or_equal(expected)` | Polled value is `>= expected` (`PartialOrd`) |
 | `to_be_less_than(expected)` | Polled value is `< expected` (`PartialOrd`) |
 | `to_be_less_than_or_equal(expected)` | Polled value is `<= expected` (`PartialOrd`) |
-| `to_pass(closure)` | Retry an async block until it returns `Ok(())` |
-| `to_pass_with_options(opts, closure)` | `to_pass` with custom `ToPassOptions` (`timeout`, `intervals`, `message`) |
+| `to_pass(timeout, closure)` | Retry an async block returning `Result<(), AssertionFailure>` until it returns `Ok(())` or `timeout: Duration` elapses |
+| `to_pass_with_options(closure, opts)` | `to_pass` with custom `ToPassOptions` (`timeout`, `intervals`, `message`), imported from `ferridriver_test::expect` |
 
 ### Jest value matchers (22) & custom Rust matchers
 
-The same Jest-compatible equality engine powering TypeScript is available directly in Rust via `expect_value(json)` over `serde_json::Value` (supporting all 22 Jest value matchers below). You can also register custom Rust matchers with `ferridriver_expect::matcher(f)` and invoke them via `expect_value(v).matches("toBeX", &m, &args)` through the identical context, verdict, and message pipeline.
+The same Jest-compatible equality engine powering TypeScript is available directly in Rust: **21** Jest value matchers live on `ExpectValue` via `expect_value(json)` over `serde_json::Value`, and the 22nd (`to_throw`) lives on `ExpectFn` via `expect_fn(caught).to_throw(...)` (imported from `ferridriver_test::expect` or `ferridriver_expect`). You can also register custom Rust matchers with `ferridriver_expect::matcher(f)` and invoke them via `expect_value(v).matches(&m, &args)` (`&ValueMatcher`, `&[Value]`) through the identical context, verdict, and message pipeline.
 
 ---
 
@@ -254,7 +254,7 @@ Every synchronous custom matcher registered via `expect.extend` is automatically
 When a soft assertion fails outside a test (for example, in `ferridriver run` or a standalone Rust `#[tokio::test]`), there is no test sink to collect it, so the failure is raised immediately. Both JS/TS and Rust (`ferridriver_expect::soft`) follow this rule.
 :::
 
-Available JS/TS modifiers: `.not`, `.soft()` (or `expect.soft(...)`), `.withTimeout(ms)`, and `.withMessage(msg)`.
+In strict TypeScript (`@ferridriver/test` types), use `.not`, `expect.soft(...)`, per-matcher `{ timeout }`, `expect(subject, msg)`, and `expect.configure({ message, timeout, soft })`. (`.soft()`, `.withTimeout(ms)`, and `.withMessage(msg)` also exist as runtime aliases on `ExpectJs`.)
 
 ---
 

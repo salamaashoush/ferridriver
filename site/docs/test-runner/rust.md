@@ -75,7 +75,7 @@ tokio = { version = "1", features = ["rt-multi-thread"] }
 ```
 
 :::info Lean default features on `ferridriver-test`
-`ferridriver-test` ships with `default = []` so your Cargo test binaries compile fast without pulling in TUI or web server crates. Optional features (`watch-ui`, `ui-server`, and `full`) are only needed if you invoke `--watch` or `--ui` directly on the compiled `cargo test` binary. Running `ferridriver rust-test --ui` or `ferridriver rust-test --watch` works out of the box with lean defaults because the CLI hosts the UI server and streams events from the test binary over a local socket.
+`ferridriver-test` ships with `default = []` so your Cargo test binaries compile fast without pulling in TUI or web server crates. Compiled `main!()` harness binaries do not accept `--watch` or `--ui` directly — run `ferridriver rust-test --watch` or `ferridriver rust-test --ui` instead, which works out of the box with default features because the CLI hosts the watch/UI server and streams events from the test binary over a local socket. Optional features (`watch-ui`, `ui-server`, and `full`) are only needed when driving `TestRunner::run_watch` or `TestRunner::run_ui` programmatically, and `ui-server` is also required when using `[[test.webServer]] staticDir`.
 :::
 
 ## Tests, return types, and fixture parameters
@@ -96,7 +96,7 @@ async fn loads_homepage(page: &Page) -> ferridriver_test::Result<()> {
 }
 
 #[ferritest(retries = 2, tag = "smoke")]
-async fn login_flow(page: &Page, request: &HttpClient) -> anyhow::Result<()> {
+async fn login_flow(page: &Page, request: &HttpClient) -> ferridriver_test::Result<()> {
     let seed = request.post("/api/seed").await?;
     expect(&seed).to_be_ok()?;
 
@@ -112,6 +112,10 @@ async fn login_flow(page: &Page, request: &HttpClient) -> anyhow::Result<()> {
     Ok(())
 }
 ```
+
+:::info Using `anyhow::Result<()>` with `step()`
+`anyhow::Result<()>` works directly with `FerriError`, `AssertionFailure`, and any `std::error::Error`. Because `step()` returns `Result<T, TestFailure>` and `TestFailure` intentionally does not implement `std::error::Error`, either return `ferridriver_test::Result<()>` (as above) or convert `step()` errors with `.map_err(|e| anyhow::anyhow!("{e}"))?` inside an `anyhow::Result<()>` body.
+:::
 
 Built-in fixtures:
 
@@ -208,7 +212,7 @@ Tests run headless by default; pass `--headed` to watch them in a window. The ha
 `ferridriver rust-test` wraps `cargo test` / `cargo nextest` and forwards runner flags (`--headed`, `--backend`, `--workers`, `--grep`, `--tag`, `--retries`, `--watch`, `--ui`, `--debug`) to harness binaries via `FERRITEST_*` environment variables.
 
 :::tip Live debugging with `--debug`
-Pass `ferridriver rust-test --test e2e --debug` (or `--debug=fail`) to pause the test in place and publish its live browser as a [named session](/scripting/named-sessions) so you can step through actions or inspect DOM state interactively.
+Pass `ferridriver rust-test --test e2e --debug` (or `--debug=fail`) to pause the test in place and publish its live browser as a [named session](/scripting/named-sessions) so you can step through actions or inspect DOM state interactively. Using `--debug` or `--debug=fail` in a Rust test harness requires adding `ferridriver-script` to `[dev-dependencies]` and linking it in your test file with `use ferridriver_script as _;`.
 :::
 
 ## `#[ferritest]` attributes

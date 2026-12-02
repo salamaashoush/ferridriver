@@ -88,8 +88,8 @@ const context = await browser.newContext({
 
 In Rust, chain `.record_har(RecordHarOptions { ... })` on `browser.new_context()`. You can also record or replay HAR archives on a page or context with `routeFromHAR` / `route_from_har`.
 
-- **`recordHar` recording** works on `cdp` (`pipe` and `ws`) and `webkit`, and is unsupported on `bidi`.
-- **`routeFromHAR` replay** works on all backends.
+- **`recordHar` recording** works on `cdp` (`pipe` and `ws`), `webkit`, and `bidi` (Classic `webdriver` has no network event stream).
+- **`route`, `unroute`, and `routeFromHAR`** work on `cdp`, `webkit`, and `bidi` (Classic `webdriver` does not expose network interception).
 
 ## Does the MCP server work with Claude Code?
 

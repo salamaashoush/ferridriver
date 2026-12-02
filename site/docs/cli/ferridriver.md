@@ -68,12 +68,12 @@ Shared by `mcp`, `test`, `bdd`, `codegen`, `session open`, and `config`:
 
 ```text
 --browser NAME             chromium | firefox | webkit | safari | ladybird | lightpanda
---backend BACKEND          cdp | bidi | webkit | webdriver (alias `--protocol`; legacy `cdp-pipe`/`cdp-ws`/`cdp-raw` accepted)
+--backend BACKEND          cdp | bidi | webkit | webdriver (alias `web-driver`; flag alias `--protocol`; legacy `cdp-pipe`/`cdp-ws`/`cdp-raw` accepted)
 --cdp-transport TYPE       pipe (default) | ws (applies to CDP backends)
 --headless / --headed      Force headless or headed window mode (overrides config)
 --executable-path PATH     Path to a local browser binary
 --connect URL              Connect to an already-running browser or WebDriver endpoint
---auto-connect CHANNEL     Discover a running Chrome by channel name (mutually exclusive with `--connect`)
+--auto-connect CHANNEL     Discover a running Chrome by channel name (`--connect` takes precedence when both are passed)
 --user-data-dir DIR        Persistent Chrome profile directory (used by `--auto-connect`)
 ```
 
@@ -106,14 +106,14 @@ Shared by `test` and `bdd`:
 ## `ferridriver init`
 
 ```text
-ferridriver init [DIR] [--rust | --ts | --bdd] [--config-format toml|yaml|json] [--force]
+ferridriver init [DIR] [--rust | [--ts] [--bdd]] [--config-format toml|yaml|json] [--force]
 ```
 
 Scaffolds a ready-to-run project in `DIR` (defaults to the current directory):
 
-- **`--rust`**: writes `tests/e2e.rs` (`#[ferritest]` + `ferridriver_test::main!()`) and `ferridriver.toml`, and prints the `Cargo.toml` snippet. Auto-selected when `Cargo.toml` is present unless `--ts` or `--bdd` is passed.
-- **`--ts`** (alias `--js`): writes `ferridriver.toml`, `tests/example.spec.ts`, `tests/tsconfig.json`, and bundled `.d.ts` declarations (default when no `Cargo.toml` is present).
-- **`--bdd`**: scaffolds `features/` and `steps/` for `ferridriver bdd`.
+- **`--rust`**: writes `tests/e2e.rs` (`#[ferritest]` + `ferridriver_test::main!()`) and `ferridriver.toml`, and prints the `Cargo.toml` snippet. Auto-selected when `Cargo.toml` is present unless `--ts` or `--bdd` is passed; conflicts with `--ts` and `--bdd`.
+- **`--ts`** (alias `--js`): writes `ferridriver.toml`, `tests/example.spec.ts`, `tests/tsconfig.json`, and bundled `@ferridriver/*` `.d.ts` declarations (default when no `Cargo.toml` is present). Can be combined with `--bdd`.
+- **`--bdd`**: scaffolds `tests/features/example.feature` and `tests/steps/example.ts` for `ferridriver bdd`, along with `ferridriver.toml`, `tests/example.spec.ts`, `tests/tsconfig.json`, and bundled `@ferridriver/*` types. Can be combined with `--ts`.
 - **`--force`**: overwrite existing files instead of skipping them.
 
 ## `ferridriver mcp`
@@ -131,7 +131,7 @@ See [MCP overview](/mcp/overview) and [Client setup](/mcp/setup).
 ## `ferridriver test`
 
 ```text
-ferridriver test [FILES...] [-g PATTERN] [-G PATTERN] [--tag NAME]
+ferridriver test [FILES...] [-g, --grep PATTERN] [-G, --grep-invert PATTERN] [--tag NAME]
                  [--last-failed] [--only-changed [REF]] [--list]
                  [--retries N] [--timeout MS] [--max-failures N]
                  [--repeat-each N] [--shuffle [SEED]] [--forbid-only]
@@ -158,11 +158,11 @@ Runs Gherkin `.feature` files (including `path:line` targeting for individual sc
 ## `ferridriver rust-test`
 
 ```text
-ferridriver rust-test [FILTER] [-p PACKAGE]... [--test TARGET]... [--lib] [--bins]
-                      [-F FEATURES]... [--all-features] [--release] [--list]
+ferridriver rust-test [FILTER] [-p, --package PACKAGE]... [--test TARGET]... [--lib] [--bins]
+                      [-F, --features FEATURES]... [--all-features] [--release] [--list]
                       [--runner nextest|cargo] [--profile PROFILE]
                       [--headed | --headless] [--browser NAME] [--backend BACKEND]
-                      [-j, --workers N] [-g PATTERN] [--tag NAME] [--retries N]
+                      [-j, --workers N] [-g, --grep PATTERN] [--tag NAME] [--retries N]
                       [--timeout MS] [--trace MODE] [--video MODE]
                       [--reporter NAME]... [--project NAME]... [--last-failed]
                       [-u, --update-snapshots [MODE]]
@@ -180,14 +180,14 @@ Runs Rust `#[ferritest]` harness binaries and standard Cargo tests via `cargo ne
 ## `ferridriver run`
 
 ```text
-ferridriver run [SCRIPT|-] [-e CODE] [--instance NAME [--headed] [--fresh]]
+ferridriver run [SCRIPT|-] [-e, --eval CODE] [--instance NAME [--headed] [--fresh]]
                 [-s, --session ID [--context CTX]] [--extension SPEC]...
                 [--timeout-ms MS] [--trace]
                 [--code [ts|rust|gherkin]] [--code-out FILE] [--as-test] [--report]
                 [CONFIG FLAGS] [-- ARGS...]
 ```
 
-Executes a TypeScript or JavaScript script with Playwright-style globals (`chromium`, `firefox`, `webkit`, `safari`, `ladybird`, `lightpanda`, `request`, `fs`, `commands`, and `page` / `context` / `browser` when bound via `--instance` or `--session`). Pass `-` to read from stdin or `-e` for inline source. Positional arguments after `--` are exposed as `args`.
+Executes a TypeScript or JavaScript script with Playwright-style globals (`chromium`, `firefox`, `webkit`, `safari`, `ladybird`, `lightpanda`, `request`, `fs`, `commands`). Passing `--session` binds `page`, `context`, and `request` (not `browser`); passing `--instance` binds `browser` as well. Pass `-` to read from stdin or `-e`/`--eval` for inline source. Positional arguments after `--` are exposed as `args`.
 
 - `--code` / `--code-out` / `--as-test` echo every executed action as runnable TypeScript, a `@ferridriver/test` spec, a Rust `#[ferritest]`, or a Gherkin `.feature` file.
 - `--report` prints agent-facing Markdown sections (result, emitted code, and live page state for `--session` runs).
@@ -208,7 +208,7 @@ Supported targets (13 total):
 | Desktop browsers | `chromium`, `chromium-headless-shell`, `firefox`, `webkit`, `safari`, `ladybird`, `lightpanda` |
 | WebDriver | `chromedriver` (matched to installed Chromium for classic WebDriver) |
 | Mobile | `android` (SDK/emulator components), `android-driver` (UI Automator APKs for `AndroidDevice`), `ios` (iOS Simulator tooling) |
-| Companion tools | `axe` (axe-core bundle for accessibility audits), `ffmpeg` (video encoder for Firefox and WebKit) |
+| Companion tools | `axe` (axe-core bundle for accessibility audits), `ffmpeg` (video encoder for Firefox, WebKit, and Chromium screencast capture) |
 
 - `--with-deps`: installs required Linux system libraries via the platform package manager.
 - `--no-remove`: retains older cached builds instead of pruning superseded versions.
@@ -223,12 +223,12 @@ ferridriver codegen [URL] [-o, --output FILE] [--language ts|rust|gherkin]
                     [--pick-locator] [BROWSER FLAGS]
 ```
 
-Opens a headed browser (or attaches to a live named session with `--attach`), records clicks, fills, selects, and navigations as Playwright-style locators, and writes code to `--output` or stdout.
+Opens a headed Chromium browser (or attaches to a live named session with `--attach`), records clicks, fills, selects, and navigations as Playwright-style locators, and writes code to `--output` or stdout. Standalone headed mode launches Chromium directly (`[BROWSER FLAGS]` are accepted for CLI compatibility, but standalone headed mode always uses Chromium).
 
 - `--language`: `ts` (default), `rust` (`#[ferritest]`), or `gherkin` (`.feature`).
-- `--target` (for `ts`): `script` (runnable via `ferridriver run` or MCP `run_script`), `test` (`@ferridriver/test` spec, with optional `--title`), or `plain` (bare steps for `[test] scriptMatch` files).
+- `--target` (for `ts`): `script` (runnable via `ferridriver run` or MCP `run_script`), `test` (`@ferridriver/test` spec; `--title` sets the test title in `--attach` mode), or `plain` (bare steps for `[test] scriptMatch` files).
 - `--pick-locator`: opens the page, waits for a click, and prints the generated Playwright-style selector for that element (incompatible with `--attach`).
-- Interactive terminal commands while recording: type `visible`, `text`, or `value` + Enter then click an element to record an assertion; `url` / `title` assert the page; `pause` / `record` toggle recording; `stop` or Ctrl+C finishes.
+- Interactive terminal commands (in `--attach` mode): type `visible`, `text`, or `value` + Enter then click an element to record an assertion; `url` / `title` assert the page; `pause` / `record` toggle recording; `stop` or Ctrl+C finishes.
 
 ## `ferridriver session`
 
@@ -348,9 +348,9 @@ See [Reporters](/test-runner/reporters) for the full reporter catalog and config
 | Variable | Purpose |
 |----------|---------|
 | `RUST_LOG` | Standard tracing filter (highest priority), e.g. `RUST_LOG=warn,ferridriver::cdp=trace`. |
-| `FERRIDRIVER_DEBUG` | Category filter when `RUST_LOG` is unset (`*`/`all`, `cdp`, `step`/`steps`, `hook`/`hooks`, `worker`, `fixture`, `reporter`, `action`, `runner`). |
+| `FERRIDRIVER_DEBUG` | Category filter when `RUST_LOG` is unset (`*`/`all`, `cdp`, `napi`, `step`/`steps`, `hook`/`hooks`, `worker`, `fixture`, `reporter`, `action`, `runner`, or arbitrary Rust tracing target names). |
 | `FERRIDRIVER_NO_INHERIT` | Set to `1` to disable config layer inheritance (equivalent to `--no-inherit`, propagates to child processes). |
-| `FERRIDRIVER_PROFILE` | `chrome` writes `trace-{pid}.json`; `console` enables `tokio-console`. |
+| `FERRIDRIVER_PROFILE` | `chrome` writes `trace-{pid}.json` (requires building `ferridriver-cli` with `--features profiling`). |
 | `FERRIDRIVER_TRACE_FILE` | Override Chrome trace output path. |
 | `FERRIDRIVER_BROWSERS_PATH` | Override the browser binary cache directory. |
 | `FERRIDRIVER_WEBKIT` | Override the Playwright WebKit binary path. |

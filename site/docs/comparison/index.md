@@ -17,7 +17,7 @@ An honest comparison between Ferridriver and the four browser-automation framewo
 | **Browsers & mobile** | Chromium (`chrome-headless-shell` default), Firefox, WebKit (PW build), real Safari (`safaridriver`), Ladybird, Lightpanda, Android (ADB / Chrome / WebView), iOS Simulator | Chromium (`chrome-headless-shell`), Firefox, WebKit (PW build), Android | Chromium, Firefox | All major + vendor drivers | Chromium, Firefox, Edge |
 | **Real Safari** | Yes (`safaridriver`) | No (Playwright WebKit) | No | Yes (`safaridriver`) | No |
 | **Auto-wait & strict locators** | Yes (in Rust core) | Yes | Manual `waitForSelector` | Manual | Yes (auto-wait) |
-| **Network mocking & HAR** | `route` / `unroute` / `routeFromHAR` replay (all backends); `recordHar` (CDP & WebKit) | `route` / HAR replay & recording | `setRequestInterception` | Proxy / BiDi | `cy.intercept` |
+| **Network mocking & HAR** | `route` / `unroute` / `routeFromHAR` replay & `recordHar` recording (CDP, WebKit, and BiDi; Classic `webdriver` has no network interception) | `route` / HAR replay & recording | `setRequestInterception` | Proxy / BiDi | `cy.intercept` |
 | **Trace viewer & UI mode** | Playwright v8 trace ZIP, viewer & UI mode embedded in binary (offline) | Yes | No | BiDi traces | Runner UI |
 | **Test framework** | Rust `ferridriver-test` (`#[ferritest]`) **and** native TS/JS `ferridriver test` (`@ferridriver/test`) | `@playwright/test` | BYO (Jest/Vitest) | BYO per language | Built-in |
 | **BDD / Gherkin** | Bundled (`ferridriver-bdd`, 163 built-in steps) + native `playwright-bdd` & `@cucumber/cucumber` drop-in | Community plugins | Community plugins | Per-language Cucumber | Community plugins |
@@ -41,7 +41,6 @@ An honest comparison between Ferridriver and the four browser-automation framewo
 
 - **You need a stable 1.x API contract today** (Ferridriver is pre-1.0).
 - **You need first-class Python, Java, or .NET SDKs.**
-- **You need Windows WebKit builds** (Ferridriver supports WebKit on Linux and macOS).
 - **You want `@playwright/cli` + SKILLs markdown workflows** for coding agents rather than an MCP server or `ferridriver run --report`.
 
 ### Pick Puppeteer when
@@ -60,12 +59,11 @@ An honest comparison between Ferridriver and the four browser-automation framewo
 
 - **Pre-1.0 stability:** Minor releases (`0.8` → `0.9`) may still include breaking API changes until `1.0.0`.
 - **Language bindings:** Rust and TypeScript/JavaScript (`@ferridriver/test`, `@ferridriver/node`) are first-class; Python, Java, and .NET SDKs are not planned.
-- **WebKit platform coverage:** Playwright WebKit runs on Linux and macOS (use Chromium, Firefox, or Edge on Windows).
-- **HAR recording on BiDi:** `routeFromHAR` replay works on every backend, while `recordHar` recording is supported on CDP (`pipe` / `ws`) and WebKit and returns `Unsupported` on Firefox BiDi.
+- **Classic WebDriver & BiDi protocol limits:** `route`, `unroute`, `routeFromHAR`, and `recordHar` all work across CDP (`pipe` / `ws`), WebKit, and BiDi, while Classic `webdriver` does not expose network interception. On BiDi, `Download.cancel()`, engine tracing / `metrics()`, certain `emulateMedia` overrides (`media`, `reducedMotion`, `forcedColors`, `contrast`), keyboard-modifier mouse actions, background color override, and WebSocket frame observation return `Unsupported`.
 - **Playwright CLI skills bundle:** Ferridriver exposes coding agents through its 13-tool MCP server, named sessions (`ferridriver session`), and `ferridriver run --report`, rather than a separate `@playwright/cli`-style skills pack.
 
 :::info Features that shipped since earlier releases
-`recordHar` recording (CDP & WebKit), interactive locator picking (`ferridriver codegen --pick-locator` and the embedded recorder app), and Chromium extension loading (`--load-extension` via launch `args` / persistent contexts) are all implemented and tested.
+`recordHar` recording (CDP, WebKit, and BiDi), cross-platform Playwright WebKit (Linux, macOS, and Windows), interactive locator picking (`ferridriver codegen --pick-locator` and the embedded recorder app), and Chromium extension loading (`LaunchOptions.extensions` alongside `--load-extension` via launch `args` / persistent contexts) are all implemented and tested.
 :::
 
 ## Agent tooling
@@ -87,38 +85,31 @@ A smaller MCP tool surface reduces per-turn prompt token overhead because every 
 
 ## Verified benchmarks
 
-All figures below come directly from the reproducible harnesses documented in [`BENCHMARKING.md`](https://github.com/salamaashoush/ferridriver/blob/main/BENCHMARKING.md). Both tools drive the exact same `chromium_headless_shell` binary with identical `fullyParallel` and worker settings, interleaved after warmup.
+All figures below come directly from the reproducible harnesses documented in [`BENCHMARKING.md`](https://github.com/salamaashoush/ferridriver/blob/main/BENCHMARKING.md) (`scripts/bench-vs-playwright.sh`). Both tools drive the exact same `chromium_headless_shell-1255` binary with identical `fullyParallel` and worker settings, interleaved after warmup.
 
 ### Whole-suite A/B (`ferridriver test` vs `playwright test`)
 
-Measured on macOS (M5 Max 18-core, 48 GB RAM), `cdp-pipe` vs Playwright 1.64.1, 4 workers, `fullyParallel`, default `contextPrewarm = 0`, medians of 5 interleaved runs:
+Measured on Apple M5 Max (18-core), `ferridriver 0.8.1` (`release-fast`, `cdp-pipe`) vs `Playwright 1.65.2`, identical `chromium_headless_shell-1255`, `fullyParallel` on both sides, medians of 5 interleaved runs after warmup:
 
-| Workload | Ferridriver | Playwright | Speedup (median) |
-|----------|-------------|------------|------------------|
-| 96 tests, no fixtures (pure runner dispatch) | **23 ms** | 634 ms | **27.6×** |
-| 96 tests, `{ page }` fixture, empty body | **906 ms** | 1,523 ms | **1.68×** |
-| 96 hermetic DOM tests | **1,411 ms** | 2,259 ms | **1.60×** |
+| Workload | Ferridriver | Playwright | Speedup / Savings (median) |
+|----------|-------------|------------|----------------------------|
+| Runner dispatch (96 tests, no fixtures, 4w) | **29 ms** | 672 ms | **23.2× faster** |
+| 96 hermetic DOM tests (4 workers) | **1,616 ms** | 2,439 ms | **1.51× faster** |
+| 96 hermetic DOM tests (12 workers) | **1,160 ms** | 2,149 ms | **1.85× faster** |
+| Peak process-tree RSS (96 DOM tests, 4w) | **604 MB** | 2.57 GB | **4.25× less RAM (76% less memory)** |
 
-On the 96-test hermetic DOM suite, total process-tree peak RSS (runner + workers + browsers) was **~1.1 GB** for Ferridriver vs **~2.6 GB** for Playwright, using **6.0 s** vs **10.6 s** of CPU time.
+Because each Ferridriver worker is an in-process thread + QuickJS VM rather than a full Node.js process, memory stays dramatically lower (**604 MB** vs **2.57 GB**) and throughput continues scaling cleanly at 12 workers (**1,160 ms** vs **2,149 ms**).
 
-### Worker scaling (96 hermetic DOM tests)
+### Per-operation median latency
 
-Measured on macOS (M3 Pro 12-core, 36 GB RAM), `cdp-pipe` vs Playwright 1.62.1:
+Measured on Apple M5 Max (18-core), `ferridriver 0.8.1` vs `Playwright 1.65.2`, identical `chrome-headless-shell-1255`, medians of 25 runs after warmup (`force: true` on both sides for actions):
 
-| Workers | Ferridriver | Playwright | Speedup |
-|---------|-------------|------------|---------|
-| 1 | 8,366 ms | 13,563 ms | 1.62× |
-| 2 | 5,206 ms | 8,456 ms | 1.62× |
-| 4 | 3,315 ms | 5,921 ms | 1.79× |
-| 8 | 2,497 ms | 5,186 ms | 2.08× |
-| 12 | **2,227 ms** | 5,391 ms | **2.42×** |
+| Operation | Ferridriver | Playwright | Speedup (median) |
+|-----------|-------------|------------|------------------|
+| `locator.boundingBox()` | **0.11 ms** | 1.86 ms | **16.6× faster** |
+| `locator.textContent()` | **0.08 ms** | 0.55 ms | **6.5× faster** |
+| `locator.fill({ force: true })` | **0.19 ms** | 1.25 ms | **6.5× faster** |
+| `locator.allTextContents()` (20 rows) | **0.28 ms** | 0.88 ms | **3.2× faster** |
+| `page.screenshot()` | **16.7 ms** | 33.3 ms | **2.0× faster** |
 
-Because each Ferridriver worker is a thread + QuickJS VM rather than a full Node.js process, scaling continues smoothly at high worker counts where Playwright's Node worker processes begin to contend.
-
-### Per-operation latency
-
-Measured on Linux (`cdp-pipe` vs Playwright Chromium, 15 runs after 3 warmups, `force: true` on both sides for actions):
-
-- **Driver-bound DOM & locator reads:** **2–6× faster** (`boundingBox` 6.0×, `allTextContents` 3.5×, `textContent` 3.3×, `innerText` 3.0×, `title` 2.1×).
-- **Screenshots:** **1.0× parity** (33.2 ms vs 33.3 ms — dominated by Chromium's PNG encoder).
-- **Suite-level floor:** Once tests touch the browser, fresh renderer startup (~42 ms) and Blink's first layout (~34 ms) are paid by Chromium itself regardless of driver, which is why real browser-bound suites land around **1.6×–2.4×** faster rather than the 27.6× runner-dispatch multiplier.
+Once tests touch the browser, fresh renderer startup and Blink's first layout are paid by Chromium itself regardless of driver — which is why full browser-bound suites land around **1.51×–1.85×** faster (4–12 workers) alongside **23.2×** faster runner dispatch and **76% less memory**.

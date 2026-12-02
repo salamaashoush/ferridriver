@@ -38,11 +38,11 @@ The few dedicated protocol verbs exist only for streaming work that scripts cann
 | Bundling (Rolldown, TypeScript) | Yes | — |
 | Bytecode compilation | — | Yes |
 | Browser, pages, and cookies | — | Yes |
-| `fs` / `artifacts` sandbox roots | — | Yes |
+| `scriptRoot` / `artifactsRoot` & `fs` execution | — | Yes |
 | Extensions (`tools.*`) | — | Yes |
 | Console output rendering | Yes | — |
 
-The split is intentional. The **client bundles** so relative imports and `node_modules` resolve against the directory where you invoked `ferridriver run`. The **host compiles** so QuickJS loads bytecode built by its own binary — only bundled source crosses the wire.
+The split is intentional. The **client bundles** so relative imports and `node_modules` resolve against the directory where you invoked `ferridriver run`. The **host compiles** so QuickJS loads bytecode built by its own binary — only bundled source crosses the wire. On the host, `fs` is standard `node:fs` (not path-jailed to `scriptRoot`, and governed by `[scripting.permissions]`), while `scriptRoot` anchors `path` lookups and relative imports and `artifactsRoot` anchors `artifacts.*`.
 
 ```ts title="login.ts"
 import { credentials } from "./fixtures/users";
@@ -182,15 +182,16 @@ ferridriver run -s tw-... --context context-0 --eval "return await page.locator(
 ferridriver run -s tw-... --context context-0 --code --eval "await page.locator('#retry').click()"
 ```
 
-Inside a debug session, the `testDebug` global controls stepping (feature-detect it with `typeof testDebug !== "undefined"`):
+Inside a debug session, the `testDebug` global controls stepping (feature-detect it with `typeof testDebug !== "undefined"`). All six `testDebug` methods (`info`, `stepOver`, `pauseAt`, `resume`, `paused`, `resumed`) are synchronous:
 
 | Call | Behavior |
 |------|----------|
-| `await testDebug.info()` | Returns `{ test, location, error, paused, resumed, action }` (`location` is source-mapped to your `.ts` or `.rs` line) |
-| `await testDebug.stepOver()` | Execute the paused API call and stop before the next one |
-| `await testDebug.pauseAt('spec.ts:42')` | Continue until reaching a call at that file suffix and line (omit `:line` to stop on every call in the file) |
-| `await testDebug.resume()` | Let the test run to completion |
-| `await testDebug.paused()` | Return whether the test is currently paused |
+| `testDebug.info()` | Returns `{ test, location, error, paused, resumed, action }` (`location` is source-mapped to your `.ts` or `.rs` line) |
+| `testDebug.stepOver()` | Execute the paused API call and stop before the next one |
+| `testDebug.pauseAt('spec.ts:42')` | Continue until reaching a call at that file suffix and line (omit `:line` to stop on every call in the file) |
+| `testDebug.resume()` | Let the test run to completion |
+| `testDebug.paused()` | Return whether the test is currently paused |
+| `testDebug.resumed()` | Return whether the test has been resumed to run to completion |
 
 :::tip Jump straight to a failure
 Use `--debug=fail` when you already know which test breaks. Instead of pausing before every call, the runner executes normally and stops between the failing assertion and teardown with `info().error` populated and the page still live.

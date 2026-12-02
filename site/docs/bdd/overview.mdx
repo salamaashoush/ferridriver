@@ -113,9 +113,11 @@ async fn check_receipt(
 }
 ```
 
-Wire a harness-free test binary entry point:
+Wire a harness-free test binary entry point and include your step module so Cargo links the step definitions:
 
 ```rust title="tests/bdd.rs"
+mod steps;
+
 ferridriver_bdd::bdd_main!();
 ```
 
@@ -134,7 +136,7 @@ If your custom steps intentionally reuse an expression defined by the built-in l
 
 ## Fixtures in a scenario
 
-With `createBdd(test)` from `playwright-bdd` or `bindSteps(test)` from `@ferridriver/test`, step definitions participate in the same dependency-ordered fixture graph as Playwright specs:
+With `createBdd(test)` from `playwright-bdd` or `bindSteps(test)` from `ferridriver` (also available on `globalThis`), step definitions participate in the same dependency-ordered fixture graph as Playwright specs:
 
 ```ts title="steps/cart.ts"
 import { test as base } from '@ferridriver/test';

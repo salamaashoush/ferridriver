@@ -13,7 +13,7 @@ Always available with real host metadata and a closed-by-default environment:
 
 | Member | Behavior |
 |--------|----------|
-| `platform`, `arch`, `version`, `versions`, `release` | Real host values. `process.versions` contains `{ ferridriver, quickjs }` only (`process.versions.node` is never present). |
+| `platform`, `arch`, `version`, `versions`, `release` | Real host values. `process.versions` contains `{ ferridriver, ferrijs, quickjs }` (`process.versions.node` is never present). |
 | `argv` | `["ferridriver", "script"]` |
 | `pid` | Real process ID |
 | `nextTick(cb)` | FIFO microtask via `queueMicrotask` |
@@ -33,7 +33,7 @@ Only set `allowEnv = ["*"]` for trusted local test suites whose specs or child p
 
 ## `fetch` and WHATWG web APIs
 
-Standard `fetch(input, init?)` is built in alongside constructible `Headers`, `Request`, `Response`, `AbortController`, `AbortSignal`, `Blob`, `FormData`, and `ReadableStream` (`instanceof` works across all of them).
+Standard `fetch(input, init?)` is built in alongside constructible `Headers`, `Request`, `Response`, `AbortController`, `AbortSignal`, `Blob`, `FormData`, `ReadableStream`, `WritableStream`, and `TransformStream` (`instanceof` works across all of them).
 
 ```ts title="fetch-example.ts"
 const r = await fetch("https://api.example.com/x", {
@@ -49,15 +49,15 @@ const data = await r.json();
 ### Supported web primitives
 
 - **`Headers`:** case-insensitive, comma-combined, separate `set-cookie` handling with `getSetCookie()`, iterators, and `forEach`.
-- **`Request`:** `url`, `method`, `headers`, `redirect`, `credentials`, and `bodyUsed`. Pass abort signals via `fetch(req, { signal })` (signals attached directly to a `Request` instance are not forwarded yet).
-- **`Response`:** `status`, `ok`, `statusText`, `url`, `redirected`, `type`, `bodyUsed`, `headers`, `text()`, `json()`, `arrayBuffer()`, `clone()`, and static `Response.json()` / `error()` / `redirect()`. Calling `clone()` on an unread streamed response throws (no stream tee yet).
-- **`Response.body` (`ReadableStream`):** pulls `Uint8Array` chunks live off the socket without buffering large payloads:
+- **`Request`:** `url`, `method`, `headers`, `redirect`, `credentials`, `signal`, and `bodyUsed`. Abort signals attached via `new Request(url, { signal })` are forwarded to `fetch` (and can also be passed via `fetch(req, { signal })`).
+- **`Response`:** `status`, `ok`, `statusText`, `url`, `redirected`, `type`, `bodyUsed`, `headers`, `text()`, `json()`, `arrayBuffer()`, `clone()`, and static `Response.json()` / `error()` / `redirect()`. Calling `clone()` on an unread streamed response tees the underlying stream so both responses can be read independently.
+- **`Response.body` & Web Streams:** pulls `Uint8Array` chunks live off the socket without buffering large payloads:
   ```ts title="stream-response.ts"
   for await (const chunk of res.body) {
     // chunk is a Uint8Array
   }
   ```
-  Custom `new ReadableStream({ start(c) { c.enqueue(x); c.close(); } })` is supported; `pull`, `tee`, and BYOB readers are not implemented yet.
+  Full WHATWG Web Streams are implemented — including custom `ReadableStream` (`start`, `pull`, `cancel`, `tee`, `ReadableStreamBYOBReader`), `WritableStream`, and `TransformStream` (also importable from `node:stream/web`).
 - **`AbortController` / `AbortSignal`:** `controller.abort(reason?)`, `signal.aborted`, `signal.reason`, `signal.throwIfAborted()`, `onabort`, `addEventListener("abort", ...)`, `AbortSignal.abort()`, `AbortSignal.timeout(ms)`, and `AbortSignal.any([...])`. Cancels in-flight `fetch` calls immediately.
 - **`Blob` & `FormData`:**
   ```ts title="multipart-upload.ts"
@@ -66,7 +66,7 @@ const data = await r.json();
   fd.set("name", "ada");
   await fetch(url, { method: "POST", body: fd });
   ```
-  `FormData` sends `multipart/form-data`. Its `entries()` / `forEach` helpers return arrays rather than native iterators.
+  `FormData` sends `multipart/form-data`. Its `entries()`, `keys()`, `values()`, and `[Symbol.iterator]()` methods return live iterators.
 
 ### Shared HTTP core
 
@@ -133,7 +133,7 @@ Throws `Cannot find module '<specifier>' from <dir>` when unresolved. The `{ pat
 ## Absent by design
 
 - `module`, `__dirname`, and `__filename` — no CommonJS runtime (Rolldown handles `require` at bundle time; runtime `require` serves native builtins).
-- Low-level Node networking and threading modules (`cluster`, `http`, `https`, `net`, `tls`, `dgram`, `dns`, `vm`, `worker_threads`, `crypto.createServer`).
+- Low-level Node networking and threading modules (`cluster`, `http`, `https`, `net`, `tls`, `dgram`, `dns`, `vm`, `worker_threads`).
 - Browser DOM globals (`window`, `document`, `localStorage`) — these live inside `page.evaluate(...)`, not in runner script scope.
 
 ## See also

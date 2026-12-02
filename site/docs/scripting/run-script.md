@@ -20,10 +20,10 @@ description: Parameters, return payloads, globals, and configuration for executi
 }
 ```
 
-Pass either `source` (inline JavaScript) or `path` (relative path to a `.js`, `.mjs`, `.ts`, `.tsx`, `.mts`, or `.cts` file under `script_root`) — never both.
+Pass either `source` (inline JavaScript) or `path` (path to a `.js`, `.mjs`, `.ts`, `.tsx`, `.mts`, or `.cts` file — relative to `script_root` or absolute) — never both.
 
 - **Inline `source`** runs inside an async IIFE: top-level `await` works, and `return <value>` sets the script result.
-- **Module `path`** (any TypeScript file, or any file with top-level `import` / `export`) is bundled with Rolldown and executed as an ES module whose `default` export is the result. Plain `.js` files without `import` / `export` keep the `return <value>` convention. The `path` parameter resolves strictly under `script_root` — absolute paths, `..` traversal, and symlinks escaping `script_root` are rejected.
+- **Module `path`** (any TypeScript file, or any file with top-level `import` / `export`) is bundled with Rolldown and executed as an ES module whose `default` export is the result. Plain `.js` files without `import` / `export` keep the `return <value>` convention. Relative paths resolve against `script_root`; absolute paths are used as written.
 - **`code_language`** optionally records every browser action performed by the script and returns reproducing lines in `"ts"`, `"rust"`, or `"gherkin"` under the response's `code` array.
 
 :::warning Prevent prompt injection with `args`
@@ -32,7 +32,7 @@ Never interpolate caller-controlled or page-scraped strings into `source`. Alway
 
 ## Return shape
 
-`run_script` always returns a structured JSON payload. Thrown errors surface as `status: "error"` inside the payload rather than as MCP protocol exceptions, so callers can inspect failures and console logs cleanly.
+`run_script` always returns a structured JSON payload. Thrown errors return `isError: true` (a tool execution error rather than a JSON-RPC protocol error) carrying `status: "error"` inside the structured payload, so callers can inspect failures and console logs cleanly.
 
 ### Success
 
@@ -65,7 +65,7 @@ Never interpolate caller-controlled or page-scraped strings into `source`. Alway
   "status": "error",
   "error": {
     "kind": "runtime",
-    // syntax | runtime | timeout | memory_limit | sandbox_violation | internal
+    // syntax | runtime | timeout | memory_limit | internal
     "message": "Cannot read property 'click' of null",
     "stack": "at <anonymous> (eval_script:14:21)\n...",
     "line": 14,
@@ -109,18 +109,18 @@ Tabs opened by the page (popups or `target="_blank"` links) appear in `tabs` but
 | `fetch` & web APIs | Standard `fetch`, `Headers`, `Request`, `Response`, `AbortController`, `AbortSignal`, `Blob`, `FormData`, `ReadableStream` — see [Sandbox](/scripting/sandbox) |
 | `process` | Sandbox-safe subset (`platform`, `arch`, `versions`, `cwd`, `stdout`, `stderr`). `process.env` is `{}` by default; allow-list keys via `[scripting] allowEnv` |
 | `expect` | Auto-retrying matchers from `ferridriver-expect`, callable directly in JS |
-| `commands` | Sandboxed command runner from `[scripting.allow.commands]` (`run`, `start`, `status`, `stop`) |
+| `commands` | Sandboxed command runner from `[scripting.allow.commands]` (`run`, `exec`, `start`, `open`, `write`, `read`, `wait`, `waitForOutput`, `status`, `stop`) |
 | `tools` | Callable extension namespace (`acme.login` is available as `tools.acme.login(args)`) |
 | `sidecars` | `sidecars.connect(name)` for declared long-lived helper processes — see [Sidecars](/scripting/sidecars) |
-| `ferridriver` | Canonical host object exposing `host`, `commands`, `fs`, `vars`, `sidecars`, `artifacts`, `bdd`, `tool`, `tools`, and live browser bindings |
+| `ferridriver` | Canonical host object exposing `host`, `commands`, `fs`, `vars`, `sidecars`, `artifacts`, `bdd`, `defineTool` (alias `tool`), `tools`, and live browser bindings |
 
 ### Module imports
 
 Relative ES module imports (`import './helper.js'`) resolve against `script_root`. Runtime bare specifiers are limited to Ferridriver's built-in shims and native Node builtins:
 
-```js title="imports.js"
-import { commands, fs, vars, tool, tools, bdd } from "ferridriver";
-import { Given, When, Then } from "@cucumber/cucumber";
+```ts title="imports.ts"
+import { commands, fs, vars, defineTool, tools, bdd } from 'ferridriver';
+import { Given, When, Then } from '@cucumber/cucumber';
 ```
 
 When using `path` with a `.ts` or ESM file on disk, Rolldown bundles local imports and `node_modules` dependencies before loading the module into QuickJS. Inline `source` strings do not resolve arbitrary `node_modules` at runtime.
@@ -191,7 +191,7 @@ The MCP server sets default execution bounds: a 5-minute timeout, a 256 MiB memo
 
 Understand the distinction between **anchors** and **permissions**:
 
-- `script_root` anchors `path` lookups (which strictly block traversal outside `script_root`) and relative ES module imports.
+- `script_root` anchors relative `path` lookups and relative ES module imports (absolute `path` values are used as written).
 - `artifacts_root` anchors relative paths passed to `artifacts.*` (absolute paths are used as written).
 - `fs` is Node's `node:fs`: relative paths resolve against the process working directory and absolute paths are used as written — `fs` is not path-jailed to `script_root`.
 - What confines a script's access is the operator's `[scripting]` configuration in `ferridriver.toml`:

@@ -65,7 +65,7 @@ A `session` value without a colon (`"staging"`) selects a context named `"stagin
 
 ## Extensions
 
-JavaScript and TypeScript extension files can register additional MCP tools via `tool(...)` and BDD steps via `Given` / `When` / `Then`. They run on the same QuickJS engine as `run_script`, enforce JSON Schema input validation and declared capabilities, and can be hot-reloaded from disk via `ferridriver_extensions`.
+JavaScript and TypeScript extension files can register additional MCP tools via `defineTool(...)` (the canonical TypeScript export; `tool(...)` is its runtime alias) and BDD steps via `Given` / `When` / `Then`. They run on the same QuickJS engine as `run_script`, enforce JSON Schema input validation and declared capabilities, and can be hot-reloaded from disk via `ferridriver_extensions`.
 
 See [Extensions](/scripting/extensions) for the authoring contract and [Capabilities](/scripting/capabilities) for `allow.commands` and `allow.net`.
 

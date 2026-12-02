@@ -62,6 +62,7 @@ By default, `page.webmcp` inspects the main frame and `frame.webmcp` inspects th
 ```ts title="all-frames.ts"
 const everywhere = await page.webmcp.tools({ allFrames: true });
 const checkout = page.frame("checkout");
+if (!checkout) throw new Error("checkout frame not found");
 await checkout.webmcp.tools();
 ```
 
