@@ -1,0 +1,282 @@
+---
+title: Screenshots and traces
+description: Capture full-page and masked screenshots, run visual and ARIA snapshot assertions, record Playwright-compatible traces and videos, and inspect them in the embedded viewer.
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# Screenshots and traces
+
+Capture deterministic screenshots, run visual and accessibility snapshot assertions, record Playwright-compatible trace archives and videos, and inspect them offline with Ferridriver's embedded trace viewer.
+
+## Page and element screenshots
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/screenshots.rs"
+use ferridriver::options::{AnimationsMode, CaretMode};
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn captures_screenshots(page: &Page) -> ferridriver_test::Result<()> {
+    page.goto("https://app.example.com/dashboard").await?;
+
+    // Full-page PNG
+    let png = page.screenshot().full_page(true).await?;
+    std::fs::write("dashboard.png", png)?;
+
+    // JPEG with quality and animations disabled
+    let jpg = page
+        .screenshot()
+        .format(ScreenshotFormat::Jpeg)
+        .quality(80)
+        .animations(AnimationsMode::Disabled)
+        .caret(CaretMode::Hide)
+        .await?;
+    std::fs::write("dashboard.jpg", jpg)?;
+
+    // Element screenshot
+    let chart = page.locator(".chart").screenshot().await?;
+    std::fs::write("chart.png", chart)?;
+    Ok(())
+}
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/screenshots.spec.ts"
+import { test } from '@ferridriver/test';
+
+test('captures page and element screenshots', async ({ page }) => {
+  await page.goto('https://app.example.com/dashboard');
+
+  // Full-page PNG written directly to disk
+  await page.screenshot({ path: 'dashboard.png', fullPage: true });
+
+  // JPEG with animations disabled
+  await page.screenshot({
+    path: 'dashboard.jpg',
+    type: 'jpeg',
+    quality: 80,
+    animations: 'disabled',
+    caret: 'hide',
+  });
+
+  // Element screenshot
+  const chart = await page.locator('.chart').screenshot();
+  await fs.promises.writeFile('chart.png', chart);
+});
+```
+
+</Tab>
+</Tabs>
+
+## Mask dynamic regions
+
+Overlay a solid rectangle over clocks, ads, or user-specific fields before capturing.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/screenshots.rs"
+let png = page
+    .screenshot()
+    .full_page(true)
+    .mask([
+        page.locator(".user-email"),
+        page.locator(".credit-card"),
+    ])
+    .mask_color("#FF00FF")
+    .await?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/screenshots.spec.ts"
+await page.screenshot({
+  path: 'masked.png',
+  fullPage: true,
+  mask: [page.locator('.user-email'), page.locator('.credit-card')],
+  maskColor: '#FF00FF',
+});
+```
+
+</Tab>
+</Tabs>
+
+To mask regions across every `toHaveScreenshot` / `to_have_screenshot` assertion automatically, configure them once in `ferridriver.toml`:
+
+```toml title="ferridriver.toml"
+[test.expect.toHaveScreenshot]
+mask = ["[data-testid=clock]", ".ad-slot"]
+maskColor = "#FF00FF"
+```
+
+## Visual and ARIA snapshot assertions
+
+Visual snapshots compare against a committed PNG baseline and emit `-expected.png`, `-actual.png`, and `-diff.png` attachments on mismatch (see [Snapshot comparisons](/test-runner/reporters#snapshot-comparisons)). ARIA snapshots assert the accessibility tree in compact YAML.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/snapshots.rs"
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn dashboard_snapshots(page: &Page) -> ferridriver_test::Result<()> {
+    page.goto("https://app.example.com/dashboard").await?;
+
+    expect(page.locator(".main"))
+        .to_have_screenshot("dashboard.png")
+        .await?;
+
+    expect(page)
+        .to_match_aria_snapshot(
+            r#"
+- banner:
+  - link "Dashboard"
+  - link "Settings"
+- heading "Welcome, Ada" [level=1]
+- button "Sign out"
+"#,
+        )
+        .await?;
+    Ok(())
+}
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/snapshots.spec.ts"
+import { test, expect } from '@ferridriver/test';
+
+test('matches visual and ARIA snapshots', async ({ page }) => {
+  await page.goto('https://app.example.com/dashboard');
+
+  await expect(page.locator('.main')).toHaveScreenshot('dashboard.png');
+  await expect(page).toMatchAriaSnapshot(`
+    - banner:
+      - link "Dashboard"
+      - link "Settings"
+    - heading "Welcome, Ada" [level=1]
+    - button "Sign out"
+  `);
+});
+```
+
+</Tab>
+</Tabs>
+
+Refresh baselines with `-u` / `--update-snapshots` (`all`, `changed`, `missing`, `none`, or `default`):
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```bash
+ferridriver rust-test --test e2e --update-snapshots changed
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```bash
+ferridriver test --update-snapshots changed
+```
+
+</Tab>
+</Tabs>
+
+## Playwright-compatible traces
+
+Enable automatic trace recording in `[test.use]` (or per project under `[test.projects.use]`):
+
+```toml title="ferridriver.toml"
+[test.use]
+trace = "retain-on-failure"
+```
+
+Supported trace modes:
+
+| Mode | When recorded | When kept |
+|------|---------------|-----------|
+| `off` | Never | Never |
+| `on` | Every attempt | Always |
+| `retain-on-failure` | Every attempt | Only when the attempt fails |
+| `on-first-retry` (alias `retry-with-trace`) | First retry only | Always |
+| `on-all-retries` | Every retry (`retry > 0`) | Always |
+| `retain-on-first-failure` | First attempt only | Only when the first attempt fails |
+| `retain-on-failure-and-retries` | Every attempt | When failed or on any retry |
+
+### Inspect traces in the embedded viewer
+
+The Playwright trace viewer ships compiled inside the `ferridriver` binary — no npm, no download, works offline:
+
+```bash
+ferridriver trace view                    # opens the newest trace in an app window
+ferridriver trace view path/to/trace.zip  # opens a specific archive
+ferridriver trace view --no-open --port 9323
+```
+
+Because Ferridriver writes Playwright version 8 trace archives, `npx playwright show-trace` and [trace.playwright.dev](https://trace.playwright.dev) open the exact same files.
+
+For SSH sessions, CI logs, or AI coding agents, inspect traces directly in the terminal:
+
+```bash
+ferridriver trace show           # call tree, timings, failures
+ferridriver trace show --errors  # failures, console errors, failed requests only
+ferridriver trace show --json    # structured JSON output
+ferridriver trace ls             # list recorded traces newest-first
+```
+
+### Manual tracing
+
+Record a trace around a specific sequence of steps in code:
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/tracing.rs"
+context
+    .tracing()
+    .start()
+    .screenshots(true)
+    .snapshots(true)
+    .sources(true)
+    .await?;
+page.goto("https://app.example.com").await?;
+page.locator("button.cta").click().await?;
+context.tracing().stop().path("trace.zip").await?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/tracing.spec.ts"
+await context.tracing.start({ screenshots: true, snapshots: true, sources: true });
+await context.tracing.group('checkout');
+await page.goto('https://app.example.com');
+await page.locator('button.cta').click();
+await context.tracing.groupEnd();
+await context.tracing.stop({ path: 'trace.zip' });
+```
+
+</Tab>
+</Tabs>
+
+## Video recording
+
+Configure video recording in `[test.use]` (mode string or table with `size`):
+
+```toml title="ferridriver.toml"
+[test.use]
+video = { mode = "retain-on-failure", size = { width = 1280, height = 720 } }
+```
+
+Without an explicit `size`, recordings scale the viewport down to fit within `800×800` (a `1280×720` viewport records at `800×450`).
+
+- **Chromium** encodes video in-browser (AV1 in `.mp4`).
+- **Firefox and WebKit** record via `ffmpeg` — install a compatible build with `ferridriver install ffmpeg` (or use an `ffmpeg` on `PATH`), producing VP9 `.webm` (or H.264 `.mp4` when VP9 is unavailable).

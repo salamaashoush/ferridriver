@@ -1,0 +1,242 @@
+---
+title: Parallelism and isolation
+description: How ferridriver runs tests concurrently with per-worker browsers, fresh per-test contexts, serial suites, CI sharding with blob report merging, and context prewarming.
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# Parallelism and isolation
+
+ferridriver's test runner is built around two strict invariants:
+
+1. **Every test gets a fresh `BrowserContext`** — cookies, `localStorage`, permissions, and network routes never leak between tests.
+2. **Every worker owns one long-lived `Browser`** — browser launch cost is amortized across every test that worker executes.
+
+## Worker model
+
+```mermaid
+flowchart TB
+  start([run start]) --> disp(["Dispatcher\nMPMC work-stealing channel"])
+
+  disp --> W0["Worker 0"]
+  disp --> W1["Worker 1"]
+  disp --> W2["Worker 2"]
+  disp --> W3["Worker 3"]
+
+  W0 --> B0["Browser\n(per-worker, long-lived)"]
+  W1 --> B1["Browser"]
+  W2 --> B2["Browser"]
+  W3 --> B3["Browser"]
+
+  B0 --> C0["Context\n(per-test, fresh)"]
+  B1 --> C1["Context"]
+  B2 --> C2["Context"]
+  B3 --> C3["Context"]
+
+  C0 --> P0["Page"]
+  C1 --> P1["Page"]
+  C2 --> P2["Page"]
+  C3 --> P3["Page"]
+
+  classDef dispatcher fill:#ede9fe,stroke:#6d28d9,color:#1e1b4b
+  classDef worker fill:#fef3c7,stroke:#b45309,color:#1c1917
+  classDef browser fill:#dbeafe,stroke:#1e40af,color:#0f172a
+  classDef context fill:#dcfce7,stroke:#15803d,color:#052e16
+  class disp dispatcher
+  class W0,W1,W2,W3 worker
+  class B0,B1,B2,B3 browser
+  class C0,C1,C2,C3,P0,P1,P2,P3 context
+```
+
+- **Concurrent boot:** workers launch their browsers concurrently via `tokio::join!`, overlapping startup cost across workers.
+- **Work-stealing dispatch:** an unbounded MPMC channel feeds tests to workers as they become idle, so fast workers automatically take more work without manual balancing.
+- **Clean teardown:** every context closes right after its test finishes (capturing screenshots, traces, or videos on failure), while the worker's browser stays warm for the next test.
+
+## Configuring worker count
+
+Set the default worker count in `ferridriver.toml` or override it on the command line with `-j` / `--workers` (defaults to half of logical CPU cores, `(cpus / 2).max(1)`, matching Playwright's `50%`):
+
+```toml title="ferridriver.toml"
+[test]
+workers = 4
+```
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```bash
+cargo test --test e2e -- -j 4
+ferridriver rust-test --test e2e --workers 4
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```bash
+ferridriver test --workers 4
+ferridriver bdd --workers 4 tests/features/
+```
+
+</Tab>
+</Tabs>
+
+:::tip Pin workers in CI
+On shared CI runners with fixed CPU quotas, pin `workers` explicitly (for example, `workers = 2` or `workers = 4`) instead of letting auto-detection oversubscribe the host.
+:::
+
+## Test isolation and built-in fixtures
+
+Every test injects only the fixtures it needs:
+
+- **`&Browser` / `browser`** (worker-scoped) — shared across all tests on a worker.
+- **`&BrowserContext` / `context`** (test-scoped) — freshly created before the test and closed right after.
+- **`&Page` / `page`** (test-scoped) — opened inside the fresh context.
+- **`&HttpClient` / `request`** (test-scoped) — isolated HTTP client configured with `baseURL`.
+- **`&TestInfo` / `testInfo`** (test-scoped) — retry attempt, output directory, annotations, and attachments.
+
+Because each context is discarded after its test, cookies, storage, and route handlers set inside test A can never pollute test B — even when both run back-to-back on the same worker.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="isolation.rs"
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn isolated_session(
+    page: &Page,
+    context: &BrowserContext,
+    request: &HttpClient,
+    test_info: &TestInfo,
+) -> ferridriver_test::Result<()> {
+    let resp = request.get("/api/health").await?;
+    expect(&resp).to_be_ok()?;
+    page.goto("/").await?;
+    test_info.attach("url", "text/plain", page.url()).await;
+    let _ = context;
+    Ok(())
+}
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="isolation.spec.ts"
+import { test, expect } from '@ferridriver/test';
+
+test('isolated session', async ({ page, context, request }, testInfo) => {
+  const resp = await request.get('/api/health');
+  expect(resp.ok()).toBe(true);
+  await page.goto('/');
+  await testInfo.attach('url', { body: page.url(), contentType: 'text/plain' });
+  void context;
+});
+```
+
+</Tab>
+</Tabs>
+
+## Tuning context creation (`contextPrewarm`)
+
+Creating a fresh Chromium `BrowserContext` spawns a new renderer process (~40 ms wall clock). When your machine has spare CPU cores beyond `workers`, you can move context creation off the critical path with `[test] contextPrewarm`:
+
+```toml title="ferridriver.toml"
+[test]
+workers = 4
+contextPrewarm = 2   # default: 0 (off)
+```
+
+`contextPrewarm` pre-creates fresh contexts in the background while the current test runs — isolation is unchanged because every test still receives a brand-new context.
+
+:::warning Leave `contextPrewarm = 0` when CPU-bound
+Pre-creating renderer processes increases peak memory and competes for CPU if `workers` already saturates your cores. Only enable `contextPrewarm` when `workers` leaves idle CPU capacity. (Chromium also supports `contextReuse = true` to empty and recycle a worker's previous context when tests do not rely on per-context proxies or URL-embedded credentials.)
+:::
+
+## Parallel vs. serial suites
+
+By default, every test is dispatched independently in parallel. Mark a suite `serial` only when tests share external state that cannot be isolated per test (such as an ordered checkout workflow against a shared staging record):
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="serial_suite.rs"
+#[ferritest_suite(mode = "serial")]
+mod payment_flow {
+    use ferridriver_test::prelude::*;
+
+    #[ferritest]
+    async fn initiate_payment(page: &Page) -> ferridriver_test::Result<()> {
+        page.goto("/checkout").await?;
+        Ok(())
+    }
+
+    #[ferritest]
+    async fn verify_receipt(page: &Page) -> ferridriver_test::Result<()> {
+        // Skipped automatically if initiate_payment fails
+        page.goto("/receipt").await?;
+        Ok(())
+    }
+}
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="serial_suite.spec.ts"
+import { test } from '@ferridriver/test';
+
+test.describe.serial('payment flow', () => {
+  test('initiate payment', async ({ page }) => {
+    await page.goto('/checkout');
+  });
+
+  test('verify receipt', async ({ page }) => {
+    // Skipped automatically if initiate payment fails
+    await page.goto('/receipt');
+  });
+});
+```
+
+</Tab>
+</Tabs>
+
+A serial suite is dispatched as a single unit to one worker, executes in source order, and skips remaining tests in that group on the first failure while other workers continue running unrelated parallel tests.
+
+## Sharding and merging CI reports
+
+Split large suites across CI jobs with `--shard N/M` and collect each shard's `--reporter blob` archive, then fold every shard into a single unified HTML, JUnit, or JSON report with `ferridriver merge-reports`:
+
+```bash
+# Shard jobs (run in parallel across CI machines)
+ferridriver test --shard 1/3 --reporter blob
+ferridriver test --shard 2/3 --reporter blob
+ferridriver test --shard 3/3 --reporter blob
+
+# Final merge job (downloads all blob zips into blob-reports/)
+ferridriver merge-reports blob-reports/ --reporter html --reporter junit=test-results/junit.xml
+```
+
+- **Duration-balanced / custom sharding:** pass `--shard-assignment <file>` alongside `--shard N/M` to supply a deterministic test-to-shard mapping (for example, generated from historical test timings). Serial groups are validated so a group is never split across shards.
+- **Exit code:** `ferridriver merge-reports` exits non-zero if any merged test failed, so the merge job can gate CI directly.
+
+## Retries and flaky detection
+
+A failed test is re-enqueued onto the shared channel so any idle worker can run the retry. Final status distinguishes true regressions from flakes:
+
+| Attempt history | Final status |
+|---|---|
+| First attempt passed | `Passed` |
+| Earlier attempt failed, later attempt passed | `Flaky` (reported separately) |
+| All attempts failed | `Failed` |
+| Skipped | `Skipped` |
+
+```bash
+ferridriver test --retries 2
+cargo test --test e2e -- --retries 2
+```
+
+## Practical guidance
+
+- **Start at `workers = 4`.** On most laptops and CI runners, four workers strike the best balance before memory and I/O contention climb.
+- **Fix shared-state races instead of lowering workers.** If a suite passes at `-j 1` and flakes at `-j 4`, isolate the underlying database row, port, or session — in Rust, per-test `AppServer` + SQLite fixtures solve this cleanly.
+- **Use `serial` sparingly.** Serial groups serialize work on one worker; prefer independent test-scoped fixtures whenever possible.

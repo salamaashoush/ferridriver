@@ -1,0 +1,174 @@
+---
+title: Quickstart
+description: Get a working ferridriver flow running in 30 seconds in Rust, zero-Node TypeScript, Gherkin BDD, or MCP for AI agents.
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# Quickstart
+
+Choose the workflow you want to try first. Every tab uses the same Rust browser engine underneath — make sure you have installed the CLI and a browser (`ferridriver install chromium`) from [Installation](/guide/installation).
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+Scaffold a Rust E2E suite inside an existing Cargo project:
+
+```bash
+ferridriver init --rust
+```
+
+Add `ferridriver-test` and declare the `harness = false` integration test in your `Cargo.toml`:
+
+```toml title="Cargo.toml"
+[dev-dependencies]
+ferridriver-test = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[[test]]
+name = "e2e"
+harness = false
+```
+
+Write your test with `#[ferritest]`, `&Page` fixture injection, and auto-retrying `expect(...)` matchers:
+
+```rust title="tests/e2e.rs"
+use ferridriver_test::prelude::*;
+
+ferridriver_test::main!();
+
+#[ferritest]
+async fn homepage_loads(page: &Page) -> ferridriver_test::Result<()> {
+    page.goto("https://example.com").await?;
+    expect(page).to_have_title("Example Domain").await?;
+    expect(page.get_by_role("heading")).to_have_text("Example Domain").await?;
+    Ok(())
+}
+```
+
+Run it directly with Cargo or via the ferridriver wrapper:
+
+```bash
+cargo test --test e2e
+ferridriver rust-test --test e2e --headed
+```
+
+:::tip Testing a Rust web app?
+Use `AppServer::spawn_tcp` (or `AppServer::spawn_std_tcp` for Actix-web) to boot your Axum, Actix-web, Loco, Leptos, or HTMX server in-process on an ephemeral port and share Rust domain types directly with your tests. See [Testing Rust web apps](/test-runner/frameworks).
+:::
+
+</Tab>
+<Tab label="TypeScript">
+
+### Native zero-Node test runner (`ferridriver test`)
+
+Scaffold a TypeScript test project — no Node.js or `node_modules` required to run specs:
+
+```bash
+ferridriver init --ts
+```
+
+This creates `ferridriver.toml` and a Playwright-compatible spec:
+
+```ts title="tests/example.spec.ts"
+import { test, expect } from '@ferridriver/test';
+
+test('the heading is visible', async ({ page }) => {
+  await page.goto('https://example.com');
+  await expect(page).toHaveTitle(/Example/);
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Example Domain');
+});
+```
+
+Run the suite directly with the `ferridriver` binary:
+
+```bash
+ferridriver test
+ferridriver test --headed --ui
+```
+
+### Standalone script in Node.js or Bun (`@ferridriver/node`)
+
+If you want to drive the Rust engine from an existing Node.js or Bun script instead of `ferridriver test`:
+
+```ts title="scrape.ts"
+import { chromium } from '@ferridriver/node';
+
+const browser = await chromium().launch();
+const page = await browser.newPageWithUrl('https://example.com');
+
+await page.getByRole('link', { name: 'Learn more' }).click();
+const png = await page.screenshot({ fullPage: true });
+
+await browser.close();
+```
+
+</Tab>
+<Tab label="BDD">
+
+Scaffold a Gherkin feature and TypeScript step definitions:
+
+```bash
+ferridriver init --bdd
+```
+
+This generates a `.feature` file and matching TypeScript steps executed natively on the embedded QuickJS engine (no Node.js needed):
+
+```gherkin title="tests/features/example.feature"
+Feature: Example
+
+  Scenario: the page has a title
+    Given I open "https://example.com"
+    Then the title contains "Example"
+```
+
+```ts title="tests/steps/example.ts"
+import { Given, Then, expect } from '@ferridriver/test';
+
+Given('I open {string}', async function (url: string) {
+  await this.page.goto(url);
+});
+
+Then('the title contains {string}', async function (fragment: string) {
+  expect(await this.page.title()).toContain(fragment);
+});
+```
+
+Run the feature suite:
+
+```bash
+ferridriver bdd
+ferridriver bdd --headed --reporter html
+```
+
+See [BDD overview](/bdd/overview) for all 163 built-in steps, Rust step bodies, and `bindSteps` fixture chains.
+
+</Tab>
+<Tab label="MCP">
+
+Connect `ferridriver mcp` to Claude Code in one command:
+
+```bash
+claude mcp add ferridriver -- ferridriver mcp
+```
+
+By default, `ferridriver mcp` launches Chromium **headless** over stdio. Pass `--headed` when you want to watch the agent interact with a visible browser window, or switch transports and backends:
+
+```bash
+ferridriver mcp --headed                             # visible browser window
+ferridriver mcp --backend webkit                     # Playwright WebKit
+ferridriver mcp --transport http --port 8080         # Streamable HTTP transport
+ferridriver mcp --auto-connect chrome                # attach to a running Chrome
+```
+
+See [MCP setup](/mcp/setup) for Claude Desktop, Cursor, and bearer-token HTTP configuration.
+
+</Tab>
+</Tabs>
+
+## Where to go next
+
+- [Architecture](/guide/architecture) — understand how the Rust core, embedded QuickJS runtime, and wire backends fit together.
+- [Selectors](/concepts/selectors) — CSS, ARIA role, text, test-ID, and chained locators.
+- [Auto-waiting](/concepts/auto-waiting) — how actionability checks and `expect` polling eliminate test flake.
+- [Migrating from Playwright](/concepts/migrating-from-playwright) — run existing Playwright TypeScript suites directly or port to Rust.

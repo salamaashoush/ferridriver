@@ -7,5 +7,7 @@
   "multiple-tabs",
   "mobile-emulation",
   "screenshots-and-traces",
+  "audits-and-performance",
+  "clock-totp-webauthn",
   "ci-github-actions"
 ]

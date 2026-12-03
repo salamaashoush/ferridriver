@@ -1,0 +1,275 @@
+---
+title: Migrating from Playwright
+description: Run existing Playwright and playwright-bdd TypeScript suites directly with zero Node or rewrites via ferridriver test and ferridriver bdd, port tests to Rust, or swap @playwright/mcp for ferridriver mcp.
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# Migrating from Playwright
+
+ferridriver implements Playwright's `Browser`, `BrowserContext`, `Page`, `Frame`, `Locator`, and `expect` surface in Rust — and ships a native zero-Node TypeScript runner alongside its Rust runner, BDD runner, codegen, embedded trace viewer, and MCP server.
+
+You do **not** have to rewrite your TypeScript suite to adopt ferridriver. Choose the path that fits your team:
+
+1. **Run existing Playwright TypeScript suites directly** with `ferridriver test` (zero Node.js in the run path).
+2. **Run existing `playwright-bdd` suites as-is** with `ferridriver bdd` — zero `bddgen` codegen step and zero step rewrites.
+3. **Port tests to Rust** (`#[ferritest]`, `&Page`, `AppServer`) for full-stack Rust web apps.
+4. **Replace `@playwright/mcp`** with the single-binary `ferridriver mcp` server.
+
+## What replaces what
+
+| Playwright tool | ferridriver equivalent |
+|---|---|
+| `@playwright/test` (`npx playwright test`) | `ferridriver test` (native zero-Node TS/JS runner) or `ferridriver-test` (`#[ferritest]` in Rust) |
+| `playwright` (Node/Bun library) | `@ferridriver/node` (NAPI-RS for Node/Bun) or the `ferridriver` crate (Rust) |
+| `playwright-bdd` (`bddgen` + `playwright test`) | `ferridriver bdd` (native Gherkin + TS/JS or Rust steps, no codegen step) |
+| `@playwright/mcp` (`npx @playwright/mcp`) | `ferridriver mcp` (single binary, 13 tools + WebMCP, headless by default) |
+| `playwright codegen` | `ferridriver codegen` (emits TS scripts/specs, Rust `#[ferritest]`, or Gherkin) |
+| `npx playwright show-trace` | `ferridriver trace view` (embedded offline viewer; Playwright trace ZIPs are also compatible) |
+| `npx playwright merge-reports` | `ferridriver merge-reports` (folds `--reporter blob` archives from CI shards) |
+| `npx playwright install` | `ferridriver install` (bundles Chromium, `chromium-headless-shell`, Firefox, WebKit, and more — or reuses Playwright's cache) |
+
+## Path 1: Run existing Playwright TypeScript suites directly
+
+`ferridriver test` compiles `.spec.ts` / `.test.ts` files with Oxc (`ferrijs-bundle`) and executes them on the embedded QuickJS engine — no Node.js process per worker.
+
+`@playwright/test` and `playwright/test` are **already resolved natively** by `ferridriver test` with zero `--module-alias` flag required. Existing specs importing from `@playwright/test` run as-is:
+
+```bash
+# Run an existing Playwright TypeScript suite directly
+ferridriver test
+
+# Optional: map additional custom package specifiers
+ferridriver test --module-alias playwright=@ferridriver/node
+```
+
+For custom aliases in `ferridriver.toml`:
+
+```toml title="ferridriver.toml"
+[test.moduleAliases]
+"playwright" = "ferridriver"
+```
+
+### Keep your existing `playwright.config.ts`
+
+You do not need to rename or rewrite your Playwright config file. Ferridriver auto-discovers `playwright.config.ts`, `playwright.config.mts`, `playwright.config.js`, and `playwright.config.mjs` (checked in that order after `ferridriver.config.*`; `.cjs` and `.cts` files are accepted via `--config`).
+
+Flat Playwright configs exporting top-level runner keys (`testDir`, `testMatch`, `testIgnore`, `projects`, `use`, `reporter`, `workers`, `retries`, `timeout`, `fullyParallel`, `forbidOnly`, `webServer`, `expect`, `globalSetup`, `globalTeardown`, `snapshotPathTemplate`, `outputDir`, `grep`, `grepInvert`, `maxFailures`, `repeatEach`, `features`, `steps`) are automatically normalized under `test:` — no wrapping or key renaming required:
+
+```ts title="playwright.config.ts"
+import { defineConfig } from '@playwright/test';
+
+export default defineConfig({
+  testDir: './tests',
+  workers: 4,
+  retries: 1,
+  use: {
+    baseURL: 'http://127.0.0.1:3000',
+    trace: 'on-first-retry',
+  },
+});
+```
+
+Porting to `ferridriver.config.ts` (wrapping runner options under `test:`) is optional and only needed when adding ferridriver-specific top-level sections such as `browser`, `mcp`, or `sidecars`. Bootstrap-only keys (`extensions`, `bundler`, `scripting`, and `[test.moduleAliases]`) go in a sibling `ferridriver.toml`.
+
+## Path 2: Run existing `playwright-bdd` suites (zero-rewrite drop-in)
+
+`'playwright-bdd'` is a natively resolved module in ferridriver exporting `test`, `createBdd`, `DataTable`, `defineBddConfig`, `defineBddProject`, `defineParameterType`, and `cucumberReporter`.
+
+Keep your existing `.feature` files, `playwright.config.ts` (`defineBddConfig`, `defineBddProject`, and `cucumberReporter`), and `import { createBdd } from 'playwright-bdd'` step definitions unmodified — just drop `npx bddgen` and run `ferridriver bdd`:
+
+```ts title="tests/steps/auth.ts"
+import { createBdd } from 'playwright-bdd';
+import { test } from '../fixtures';
+
+const { Given } = createBdd(test);
+
+Given('I am on the login page', async ({ page, $tags }) => {
+  await page.goto('/login');
+});
+```
+
+```bash
+# Before (playwright-bdd)
+npx bddgen && npx playwright test
+
+# After (ferridriver)
+ferridriver bdd
+```
+
+What works out of the box:
+
+- **All six `$`-fixtures:** `$tags`, `$testInfo`, `$step`, `$uri`, `$test`, and `$workerInfo` are injected alongside your custom `test.extend(...)` fixtures with full worker/test scoping and LIFO teardown.
+- **Custom world fixtures:** `createBdd(test, { worldFixture })` binds your fixture as `this` inside step bodies.
+- **Automatic config wiring:** `defineBddConfig(...)` and `defineBddProject(...)` wire your `features`, `steps`, `tags`, `language`, `examplesTitleFormat`, and `worldParameters`, automatically strip synthetic `.features-gen` `outputDir` paths, and default `builtinSteps: false` so ferridriver's built-in steps never collide with yours.
+- **Title paths and comments:** `Feature > Rule > Outline > Scenario` title paths and `# title-format:` comments carry over intact.
+- **Editor typechecking without `npm install`:** run `ferridriver ext types` to generate `.d.ts` ambient declarations for `'playwright-bdd'` and `'@playwright/test'` without installing npm packages.
+
+:::info Optional lower-level primitive
+Ferridriver also exposes `bindSteps(test)` as an optional lower-level native primitive for binding steps to a `test.extend(...)` chain directly — it is not required to migrate an existing `playwright-bdd` suite. See [BDD JavaScript / TypeScript API](/bdd/javascript-api) for `createBdd`, `bindSteps`, `mergeTests`, and cucumber-js compatibility.
+:::
+
+## Path 3: Port to Rust (`ferridriver-test`)
+
+If your application is written in Rust, porting E2E tests to `#[ferritest]` removes Node.js from your CI entirely and lets tests share your app's Rust types and boot your server in-process with `AppServer`.
+
+### Side-by-side: browser automation
+
+<Tabs groupId="migrate">
+<Tab label="Playwright">
+
+```ts title="login.ts"
+import { chromium } from 'playwright';
+
+const browser = await chromium.launch({ channel: 'chromium' });
+const page = await browser.newPage();
+
+await page.goto('https://app.example.com/login');
+await page.getByLabel('Email').fill('user@example.com');
+await page.getByRole('button', { name: 'Sign in' }).click();
+await page.waitForURL('**/dashboard');
+
+await browser.close();
+```
+
+</Tab>
+<Tab label="ferridriver (TS)">
+
+```ts title="login.ts"
+import { chromium } from '@ferridriver/node';
+
+const browser = await chromium().launch({ channel: 'chromium' });
+const page = await browser.newPage();
+
+await page.goto('https://app.example.com/login');
+await page.getByLabel('Email').fill('user@example.com');
+await page.getByRole('button', { name: 'Sign in' }).click();
+await page.waitForURL('**/dashboard');
+
+await browser.close();
+```
+
+</Tab>
+<Tab label="ferridriver (Rust)">
+
+```rust title="login.rs"
+use ferridriver::browser_type::chromium;
+use ferridriver::options::LaunchOptions;
+use ferridriver::url_matcher::UrlMatcher;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let browser = chromium()
+        .launch(LaunchOptions {
+            channel: Some("chromium".into()),
+            ..Default::default()
+        })
+        .await?;
+    let page = browser.page().await?;
+
+    page.goto("https://app.example.com/login").await?;
+    page.get_by_label("Email").fill("user@example.com").await?;
+    page.get_by_role("button").name("Sign in").click().await?;
+    page.wait_for_url(UrlMatcher::glob("**/dashboard")?).await?;
+
+    browser.close().await?;
+    Ok(())
+}
+```
+
+</Tab>
+</Tabs>
+
+### Side-by-side: test specs
+
+<Tabs groupId="migrate">
+<Tab label="Playwright">
+
+```ts title="homepage.spec.ts"
+import { test, expect } from '@playwright/test';
+
+test('loads homepage', async ({ page }) => {
+  await page.goto('https://example.com');
+  await expect(page).toHaveTitle('Example Domain');
+  const cta = page.getByRole('button', { name: 'Continue' }).or(
+    page.getByRole('link', { name: 'Learn more' }),
+  );
+  await expect(cta).toBeVisible();
+});
+```
+
+</Tab>
+<Tab label="ferridriver (TS)">
+
+```ts title="homepage.spec.ts"
+import { test, expect } from '@ferridriver/test';
+
+test('loads homepage', async ({ page }) => {
+  await page.goto('https://example.com');
+  await expect(page).toHaveTitle('Example Domain');
+  const cta = page.getByRole('button', { name: 'Continue' }).or(
+    page.getByRole('link', { name: 'Learn more' }),
+  );
+  await expect(cta).toBeVisible();
+});
+```
+
+</Tab>
+<Tab label="ferridriver (Rust)">
+
+```rust title="tests/homepage.rs"
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn loads_homepage(page: &Page) -> ferridriver_test::Result<()> {
+    page.goto("https://example.com").await?;
+    expect(page).to_have_title("Example Domain").await?;
+    let cta = page
+        .get_by_role("button")
+        .name("Continue")
+        .or(&page.get_by_role("link").name("Learn more"));
+    expect(&cta).to_be_visible().await?;
+    Ok(())
+}
+```
+
+</Tab>
+</Tabs>
+
+See [Testing Rust web apps](/test-runner/frameworks) for in-process `AppServer` patterns with Axum, Actix-web, Loco, Leptos, and HTMX.
+
+## Path 4: Replace `@playwright/mcp`
+
+Swap the MCP server command in your AI agent configuration — no `npx`, instant startup, and headless by default (pass `--headed` to open a visible browser window):
+
+```jsonc title="mcp_config.json"
+// Before
+{ "mcpServers": { "playwright": { "command": "npx", "args": ["@playwright/mcp@latest"] } } }
+
+// After
+{ "mcpServers": { "ferridriver": { "command": "ferridriver", "args": ["mcp"] } } }
+```
+
+Or add it directly in Claude Code:
+
+```bash
+claude mcp add ferridriver -- ferridriver mcp
+```
+
+See [MCP setup](/mcp/setup) for HTTP transport, bearer tokens, and `--auto-connect chrome`.
+
+## Key parity notes
+
+- **Locator combinators:** `.or()` and `.and()` work directly across TypeScript (`ferridriver test` and `@ferridriver/node`) and Rust (`Locator::or`, `Locator::and`) — no method renaming needed.
+- **Custom test-ID attribute:** `testIdAttribute` in `use` / `ferridriver.toml`, `selectors.setTestIdAttribute('data-qa')`, and `BrowserContextOptions::test_id_attribute` all work like Playwright.
+- **Browser channels and installs:** `LaunchOptions::channel` (Rust) and `channel` (TS/config) accept `"chromium"` or `"chrome-for-testing"` to opt out of `chrome-headless-shell` into full Chromium. `ferridriver install firefox`, `chromium`, `chromium-headless-shell`, and `webkit` all download directly into the local cache.
+- **Offline traces & UI mode:** `ferridriver trace view` opens Playwright-format `trace.zip` files in an embedded viewer with zero network or Node.js dependency. `ferridriver trace show` prints trace timelines right in the terminal.
+- **Event emitters:** `page`, `context`, and `browser` expose the Node-style `EventEmitter` surface (`on`, `once`, `off`, `removeAllListeners`) in TypeScript.
+
+## Migration checklist
+
+1. Install the CLI (`install.sh` or GitHub Releases) and browsers (`ferridriver install chromium firefox webkit`).
+2. Run your existing TypeScript suite immediately with `ferridriver test` — your `playwright.config.ts` is auto-discovered and normalized with zero edits.
+3. For `playwright-bdd`, drop `npx bddgen` and run `ferridriver bdd` directly against your unmodified `playwright.config.ts`, `.feature` files, and `createBdd(test)` step definitions.
+4. For Rust applications, run `ferridriver init --rust` and move tests into `#[ferritest]` with `&Page` and `AppServer`.
+5. Replace `npx playwright show-trace` with `ferridriver trace view` and `npx @playwright/mcp` with `ferridriver mcp`.

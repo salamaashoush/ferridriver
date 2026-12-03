@@ -1,0 +1,202 @@
+---
+title: BDD Overview
+description: Run Cucumber and Gherkin feature files in parallel through Ferridriver's native Rust test runner using playwright-bdd, @cucumber/cucumber, 163 built-in steps, or Rust step definitions.
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# BDD (Gherkin)
+
+Ferridriver includes a native Cucumber and Gherkin framework that translates `.feature` files directly onto its core `TestRunner`. Your scenarios share the same parallel worker pool, retries, fixtures, traces, and streaming `O(1)` reporters as Playwright-style and Rust E2E tests.
+
+Under the hood, Gherkin files parse in parallel and resolve steps through a two-tier matcher (an exact literal hash table first, followed by compiled Cucumber Expressions and regular expressions). You can author steps in TypeScript or JavaScript, use the **163 built-in declarative steps**, write Rust step handlers, or combine them in the same suite.
+
+:::tip Migrating from `playwright-bdd` or `@cucumber/cucumber`
+Existing `playwright-bdd` (`createBdd`, `test`, `defineBddConfig`, `defineBddProject`, `cucumberReporter`, `$tags`/`$testInfo`/`$step`/`$uri`/`$test`/`$workerInfo`) and `@cucumber/cucumber` suites run natively with zero Node.js and zero codegen step. Ferridriver auto-discovers `playwright.config.ts`, `.mts`, `.js`, and `.mjs` (accepting either a scalar glob string or an array for `features` and `steps`) and compiles TypeScript step files on the fly with its pure-Rust Oxc (`ferrijs-bundle`) compiler.
+:::
+
+## Three ways to author BDD
+
+Choose the authoring style that fits your project, or mix them inside the same feature file.
+
+<Tabs groupId="lang">
+  <Tab label="Playwright-BDD / TS">
+
+Write TypeScript or JavaScript step definitions using the drop-in `playwright-bdd` or `@cucumber/cucumber` APIs—no Node.js, no Bun, and no `node_modules` required at runtime.
+
+```ts title="steps/checkout.ts"
+import { expect } from '@ferridriver/test';
+import { createBdd } from 'playwright-bdd';
+
+const { Given, When, Then } = createBdd();
+
+Given('I open the app at {string}', async ({ page }, url: string) => {
+  await page.goto(url);
+});
+
+When('I press the {string} action', async ({ page }, label: string) => {
+  await page.getByRole('button', { name: label }).click();
+});
+
+Then('the URL contains {string}', async ({ page }, fragment: string) => {
+  await expect(page).toHaveURL(new RegExp(fragment));
+});
+```
+
+```bash title="terminal"
+ferridriver bdd --steps 'steps/**/*.{js,ts}' tests/features/
+ferridriver bdd --list-steps
+```
+
+Step files are compiled with Oxc (`ferrijs-bundle`) into QuickJS bytecode once and loaded per worker from a content-hashed disk cache. On repeat runs, unchanged source files skip both compilation and bytecode generation.
+
+See the [JavaScript & TypeScript API](/bdd/javascript-api) guide for `createBdd(test)`, custom fixtures, `@cucumber/cucumber` World classes, and `playwright.config.ts` (`.mts`, `.js`, `.mjs`) auto-discovery.
+
+  </Tab>
+  <Tab label="Built-in Steps">
+
+Ferridriver ships **163 built-in declarative steps** across 18 modules—all backed by the Page and Locator APIs rather than raw JS evaluation. Selectors support Playwright engine syntax (`role=`, `text=`, `label=`) and automatically respect the active iframe context with zero ambiguity.
+
+```gherkin title="tests/features/checkout.feature"
+Feature: Checkout flow
+
+  Scenario: Customer completes an order
+    Given I navigate to "https://shop.example.com/checkout"
+    When I fill the "Email" field with "ada@example.com"
+    And I check "#terms"
+    And I click the "Place order" button
+    Then the URL should contain "/confirmation"
+    And I should see "Order confirmed"
+```
+
+```bash title="terminal"
+ferridriver bdd tests/features/
+```
+
+No step definition files are needed. Browse every category in [Built-in steps](/bdd/steps) or run `ferridriver bdd --list-steps` to inspect the full expression list in your terminal.
+
+  </Tab>
+  <Tab label="Rust Steps">
+
+Define compiled, strongly typed steps with `#[given]`, `#[when]`, `#[then]`, and `#[step]` macros from `ferridriver-bdd`:
+
+```rust title="tests/steps.rs"
+use ferridriver_bdd::prelude::*;
+
+#[given("I open the checkout page at {string}")]
+async fn open_checkout(world: &mut BrowserWorld, url: String) -> Result<(), StepError> {
+    world.page()?.goto(&url).await?;
+    Ok(())
+}
+
+#[when("I submit the checkout form {string}")]
+async fn submit_checkout(world: &mut BrowserWorld, selector: String) -> Result<(), StepError> {
+    world.page()?.locator(&selector).click().await?;
+    Ok(())
+}
+
+#[then("the receipt body should contain text {string}")]
+async fn check_receipt(
+    world: &mut BrowserWorld,
+    text: String,
+) -> Result<(), StepError> {
+    let body = world
+        .page()?
+        .locator("body")
+        .text_content()
+        .await?
+        .unwrap_or_default();
+    if !body.contains(&text) {
+        return Err(step_err!("text {text:?} not found"));
+    }
+    Ok(())
+}
+```
+
+Wire a harness-free test binary entry point and include your step module so Cargo links the step definitions:
+
+```rust title="tests/bdd.rs"
+mod steps;
+
+ferridriver_bdd::bdd_main!();
+```
+
+```bash title="terminal"
+cargo test --test bdd
+```
+
+  </Tab>
+</Tabs>
+
+## Hybrid suites (Rust + JS / TS)
+
+The Rust step registry and the JS/TS step registry merge into one shared registry. A single `.feature` file can freely combine built-in steps, custom Rust steps, and JS/TS step definitions, and lifecycle hooks from both sides run together.
+
+If your custom steps intentionally reuse an expression defined by the built-in library (such as `I navigate to {string}`), set `builtinSteps = false` under `[test]` in `ferridriver.toml`. Projects using `playwright.config.ts` (or `.mts`, `.js`, `.mjs`) with `defineBddConfig` or `defineBddProject` disable built-in steps automatically.
+
+## Fixtures in a scenario
+
+With `createBdd(test)` from `playwright-bdd` or `bindSteps(test)` from `ferridriver` (also available on `globalThis`), step definitions participate in the same dependency-ordered fixture graph as Playwright specs:
+
+```ts title="steps/cart.ts"
+import { test as base } from '@ferridriver/test';
+import { createBdd } from 'playwright-bdd';
+
+const test = base.extend<{ cart: Cart }>({
+  cart: async ({ page }, use) => {
+    await use(await Cart.open(page));
+  },
+});
+
+const { Given, Then } = createBdd(test);
+
+Given('a cart with {int} items', async ({ cart }, count: number) => {
+  await cart.fill(count);
+});
+
+Then('the cart shows {int} items', async ({ cart }, expected: number) => {
+  await cart.expectCount(expected);
+});
+```
+
+Fixtures resolve in dependency order before the first `Before` hook—including `auto` fixtures and `{ scope: 'worker' }` fixtures shared across scenarios on a worker—and tear down in LIFO order after the final `After` hook. Steps bound to unrelated `test` chains fail up front and point you to `mergeTests(...)`.
+
+## Gherkin coverage
+
+Ferridriver implements Gherkin 6+ in full:
+
+- `Feature`, `Rule`, `Background`, `Scenario`, and `Scenario Outline` (with named `Examples` blocks)
+- Tag boolean expressions (`and`, `or`, `not`, and parentheses) plus tag-driven modifiers like `@only`, `@skip`, `@retries:N`, `@timeout:N`, and `@mode:serial`
+- `DataTable` arguments (`raw`, `rows`, `hashes`, `rowsHash`, `transpose`) and doc strings with media-type hints (such as `"""json`)
+- The asterisk (`*`) step keyword and 70+ i18n keyword languages via `--language` or `# language: xx`
+
+## How a scenario is named
+
+Each `Rule` and `Scenario Outline` forms a suite around its children, producing a title path of `<feature> > [rule >] [outline >] <scenario>`. This matches the nesting `playwright-bdd` generates and is the title matched by `--grep`, rerun files, and reporters.
+
+Each `Examples` row takes its title from the first rule that applies:
+
+1. A `# title-format:` comment directly above `Examples:` (or above its first tag).
+2. The `Examples` block name, if it references a column inside `<>`.
+3. The `Scenario Outline` name, if it references a column inside `<>`.
+4. `[test].examplesTitleFormat` in your config file.
+5. `Example #<_index_>`.
+
+Each `<column>` placeholder expands to that row's cell value, and `<_index_>` expands to the 1-based row index across every `Examples` block in the outline. Placeholders without a matching column stay unchanged.
+
+```gherkin title="tests/features/users.feature"
+Scenario Outline: user <name> is <age>
+  Given I navigate to "/users/<name>"
+
+  # title-format: <name>, aged <age> (#<_index_>)
+  Examples:
+    | name | age |
+    | Ada  | 36  |
+```
+
+## Learn more
+
+- [Built-in steps](/bdd/steps) — all 163 declarative steps across 18 modules
+- [JavaScript & TypeScript API](/bdd/javascript-api) — `playwright-bdd`, `@cucumber/cucumber`, fixtures, and Worlds
+- [Hooks & lifecycle tags](/bdd/hooks) — scenario, worker, and step hooks plus tag modifiers
+- [Running BDD tests](/bdd/running) — CLI flags, `cargo test`, sharding, and reporters

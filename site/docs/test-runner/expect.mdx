@@ -1,0 +1,263 @@
+---
+title: expect
+description: Auto-retrying web-first, HTTP, snapshot, polling, and Jest-compatible value matchers in Rust (68+ matchers) and TypeScript (54+ built-ins).
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# `expect`
+
+Auto-retrying assertions powered by `ferridriver-expect`. All polling, actionability checks, and retries execute inside the Rust core — the JavaScript and TypeScript binding is a thin QuickJS wrapper, so the retry loop never crosses the language boundary.
+
+## Quick comparison
+
+<Tabs groupId="lang">
+  <Tab label="Rust">
+
+```rust title="tests/assertions.rs"
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn verifies_dashboard(page: &Page, request: &HttpClient) -> ferridriver_test::Result<()> {
+    // Auto-retrying page & locator assertions (owned or borrowed subjects)
+    page.goto("/dashboard").await?;
+    expect(page).to_have_title("Dashboard").await?;
+    expect(page.get_by_role("heading")).timeout(3_000).to_have_text("Welcome").await?;
+
+    // Synchronous HTTP response assertions
+    let resp = request.get("/api/health").await?;
+    expect(&resp).to_be_ok()?;
+    expect(&resp).to_have_status(200)?;
+    expect(&resp).to_have_header("content-type", regex::Regex::new("application/json")?)?;
+
+    // Soft assertions collect failures without stopping the test
+    expect(page.locator(".banner")).soft().not().to_be_visible().await?;
+
+    // Poll arbitrary async state until it converges
+    expect_poll(|| async { page.locator("li.item").count().await.unwrap_or(0) })
+        .to_be_greater_than_or_equal(3)
+        .await?;
+
+    Ok(())
+}
+```
+
+  </Tab>
+  <Tab label="TypeScript">
+
+```ts title="tests/assertions.spec.ts"
+import { test, expect } from '@ferridriver/test';
+
+test('verifies dashboard', async ({ page, request }) => {
+  // Auto-retrying page & locator assertions
+  await page.goto('/dashboard');
+  await expect(page).toHaveTitle('Dashboard');
+  await expect(page.getByRole('heading')).toHaveText('Welcome', { timeout: 3_000 });
+
+  // HTTP response assertion
+  const resp = await request.get('/api/health');
+  expect(resp).toBeOK();
+
+  // Soft assertions collect failures without stopping the test
+  await expect.soft(page.locator('.banner')).not.toBeVisible();
+
+  // Poll arbitrary async state until it converges
+  await expect.poll(async () => page.locator('li.item').count()).toBeGreaterThanOrEqual(3);
+});
+```
+
+  </Tab>
+</Tabs>
+
+---
+
+## Rust matchers (68+ total)
+
+Rust provides **46+ web-first, HTTP, snapshot, and polling matchers** alongside **22 Jest-compatible value matchers** (68+ total).
+
+`expect(subject)` accepts both owned values (`expect(page.locator("#out"))`, `expect(resp)`) and borrowed references (`expect(&page)`, `expect(&locator)`, `expect(&resp)`). String matchers accept `impl Into<StringOrRegex>`, so you can pass either a `&str` or a `regex::Regex`.
+
+### Modifiers
+
+Chain modifiers on any `Expect<T>` builder before calling a matcher:
+
+| Modifier | Effect |
+|---|---|
+| `.not()` | Invert the assertion |
+| `.timeout(ms_or_duration)` | Override timeout with an integer millisecond literal (`2_000`) or `Duration` |
+| `.with_timeout(Duration)` | Override timeout with a `std::time::Duration` |
+| `.soft()` | Record failures on the test's soft sink and continue execution |
+| `.with_message(msg)` | Prefix failure diagnostics with a custom message |
+
+### Page (6)
+
+| Matcher | Description |
+|---|---|
+| `to_have_title` | Page title matches string or regex (whitespace-normalized) |
+| `to_contain_title` | Page title contains substring |
+| `to_have_url` / `to_have_url_with` | Page URL matches string or regex (`_with` adds `ignore_case`) |
+| `to_contain_url` | Page URL contains substring |
+| `to_have_screenshot` / `to_have_screenshot_with` | Page screenshot matches baseline PNG within diff budget |
+| `to_match_aria_snapshot` | Page accessibility tree matches expected YAML snapshot |
+
+### Locator (31)
+
+#### Visibility & state (11)
+
+| Matcher | Variants / notes |
+|---|---|
+| `to_be_visible` | `to_be_visible_with(bool)` |
+| `to_be_hidden` | Hidden or detached |
+| `to_be_enabled` | `to_be_enabled_with(bool)` |
+| `to_be_disabled` | Disabled form control or fieldset descendant |
+| `to_be_checked` | `to_be_checked_with(CheckedOptions)` (`checked`, `indeterminate`) |
+| `to_be_editable` | `to_be_editable_with(bool)` |
+| `to_be_readonly` | Input or textarea has `readOnly` set |
+| `to_be_attached` | `to_be_attached_with(bool)` |
+| `to_be_empty` | Empty text content or input value |
+| `to_be_focused` | Element is `document.activeElement` |
+| `to_be_in_viewport` | `to_be_in_viewport_with(InViewportOptions)` (`ratio`) |
+
+#### Text & value (6)
+
+| Matcher | Variants / notes |
+|---|---|
+| `to_have_text` | `to_have_text_with` (`TextMatchOptions`) |
+| `to_contain_text` | `to_contain_text_with` (`TextMatchOptions`) |
+| `to_have_value` | Single input / select / textarea value |
+| `to_have_values` | Multi-select selected values |
+| `to_have_texts` | Exact ordered texts across matched elements (`to_have_text_array_with`) |
+| `to_contain_texts` | Substring texts across matched elements (`to_contain_text_array_with`) |
+
+#### Attributes, classes, CSS & ARIA (9)
+
+| Matcher | Variants / notes |
+|---|---|
+| `to_have_attribute` | `to_have_attribute_with` (`ignore_case`), `to_have_attribute_exists` |
+| `to_have_class` | Exact class attribute match (`to_have_class_array`) |
+| `to_contain_class` | Space-separated class token membership (`to_contain_class_array`) |
+| `to_have_css` | Computed style property (`to_have_css_with` for `::before` / `::after`) |
+| `to_have_id` | Element `id` attribute |
+| `to_have_role` | Computed ARIA role |
+| `to_have_accessible_name` | `to_have_accessible_name_with` |
+| `to_have_accessible_description` | `to_have_accessible_description_with` |
+| `to_have_accessible_error_message` | `to_have_accessible_error_message_with` |
+
+#### Properties, count & snapshots (5)
+
+| Matcher | Description |
+|---|---|
+| `to_have_js_property` | Live DOM JavaScript property equals `serde_json::Value` |
+| `to_have_count` | Locator resolves to exact element count |
+| `to_match_snapshot` | Element text matches `.snap` baseline with unified diff |
+| `to_have_screenshot` / `to_have_screenshot_with` | Element screenshot matches PNG baseline within pixel diff budget |
+| `to_match_aria_snapshot` | Element accessibility subtree matches expected YAML snapshot |
+
+### HTTP / `HttpResponse` (3)
+
+Synchronous assertions on a captured `ferridriver::http_client::HttpResponse` (from `request: &HttpClient`). All three support `.not()`, `.soft()`, and `.with_message(...)`.
+
+| Matcher | Description |
+|---|---|
+| `to_be_ok()` | Response status is in `200..=299` |
+| `to_have_status(u16)` | Response status equals the exact status code |
+| `to_have_header(name, expected)` | Case-insensitive header name matches string or `regex::Regex` |
+
+### Poll & `to_pass` (8)
+
+`expect_poll(closure)` repeatedly invokes an async generator until its result satisfies a matcher or the deadline expires. Chain `.with_timeout(Duration)`, `.with_intervals(Vec<u64>)`, `.with_message(msg)`, or `.not()` before awaiting:
+
+| Matcher / helper | Description |
+|---|---|
+| `to_equal(expected)` | Polled value equals `expected` (`PartialEq`) |
+| `to_satisfy(predicate, description)` | Polled value passes a custom predicate |
+| `to_be_greater_than(expected)` | Polled value is `> expected` (`PartialOrd`) |
+| `to_be_greater_than_or_equal(expected)` | Polled value is `>= expected` (`PartialOrd`) |
+| `to_be_less_than(expected)` | Polled value is `< expected` (`PartialOrd`) |
+| `to_be_less_than_or_equal(expected)` | Polled value is `<= expected` (`PartialOrd`) |
+| `to_pass(timeout, closure)` | Retry an async block returning `Result<(), AssertionFailure>` until it returns `Ok(())` or `timeout: Duration` elapses |
+| `to_pass_with_options(closure, opts)` | `to_pass` with custom `ToPassOptions` (`timeout`, `intervals`, `message`), imported from `ferridriver_test::expect` |
+
+### Jest value matchers (22) & custom Rust matchers
+
+The same Jest-compatible equality engine powering TypeScript is available directly in Rust: **21** Jest value matchers live on `ExpectValue` via `expect_value(json)` over `serde_json::Value`, and the 22nd (`to_throw`) lives on `ExpectFn` via `expect_fn(caught).to_throw(...)` (imported from `ferridriver_test::expect` or `ferridriver_expect`). You can also register custom Rust matchers with `ferridriver_expect::matcher(f)` and invoke them via `expect_value(v).matches(&m, &args)` (`&ValueMatcher`, `&[Value]`) through the identical context, verdict, and message pipeline.
+
+---
+
+## JavaScript / TypeScript matchers (54+ built-ins)
+
+`expect` is available in `ferridriver test` specs (`import { expect } from '@ferridriver/test'`), [plain scripts](/test-runner/scripts), `ferridriver run`, BDD JS/TS step bodies, and extensions. String matchers accept both strings and native `RegExp` values.
+
+`expect(subject, messageOrOptions?)` retains the value you pass and dispatches web-first matchers based on its runtime type (`Locator`, `Page`, `APIResponse`, or function). Value matchers work on any subject — including a function, a `Locator`, or a `Page`.
+
+### Value matchers (Jest-style, 22)
+
+`toBe`, `toEqual`, `toStrictEqual`, `toBeNull`, `toBeUndefined`, `toBeDefined`, `toBeTruthy`, `toBeFalsy`, `toBeNaN`, `toBeCloseTo`, `toBeGreaterThan`, `toBeGreaterThanOrEqual`, `toBeLessThan`, `toBeLessThanOrEqual`, `toContain`, `toContainEqual`, `toHaveLength`, `toHaveProperty`, `toMatch`, `toMatchObject`, `toBeInstanceOf`, `toThrow`.
+
+Key semantics (matching Jest and Playwright):
+
+- **Live-value identity:** `toBe` uses `Object.is` (two distinct structurally equal objects fail `toBe` — use `toEqual`), `toBeInstanceOf` evaluates `instanceof`, `toContain` tests substrings on strings and iterates any iterable, `toHaveLength` reads `.length` (including function arity), and `null` and `undefined` remain distinct.
+- **Invalid receivers:** Calling a matcher on an incompatible receiver (such as `toContain` on `null` or `toHaveLength` on a value without a numeric `.length`) throws a `TypeError` that `.not` does not invert.
+- **Structural equality:** `toEqual` ignores `undefined`-valued keys; `toStrictEqual` checks constructors and sparse arrays; `toMatchObject` checks recursive subsets. `Map`, `Set`, `Date`, `RegExp`, `Error`, typed arrays, and `bigint` compare natively, and cyclic graphs terminate cleanly.
+- **Property reads:** `toHaveProperty` reads the live property, so getters and inherited fields work as expected.
+
+### Web-first & API matchers
+
+| Subject | Matchers |
+|---|---|
+| **`Page` (6)** | `toHaveTitle`, `toContainTitle`, `toHaveURL`, `toContainURL`, `toHaveScreenshot`, `toMatchAriaSnapshot` |
+| **`Locator` — state (10)** | `toBeVisible`, `toBeHidden`, `toBeEnabled`, `toBeDisabled`, `toBeChecked`, `toBeEditable`, `toBeAttached`, `toBeEmpty`, `toBeFocused`, `toBeInViewport` |
+| **`Locator` — text & value (6)** | `toHaveText`, `toContainText`, `toHaveTexts`, `toContainTexts`, `toHaveValue`, `toHaveValues` |
+| **`Locator` — attributes & ARIA (9)** | `toHaveAttribute`, `toHaveClass`, `toContainClass`, `toHaveCSS`, `toHaveId`, `toHaveRole`, `toHaveAccessibleName`, `toHaveAccessibleDescription`, `toHaveAccessibleErrorMessage` |
+| **`Locator` — properties, count & snapshots (5)** | `toHaveJSProperty`, `toHaveCount`, `toMatchSnapshot`, `toHaveScreenshot`, `toMatchAriaSnapshot` |
+| **`APIResponse` (1)** | `toBeOK` |
+
+### Polling & `toPass`
+
+- **`expect.poll(fn, messageOrOptions?)`:** Polls `fn` until a Jest matcher or `.toSatisfy(predicate)` passes. Options accept `{ message?, timeout?, intervals? }`. `.toBe` polls with `Object.is`; `.toEqual` polls with structural equality.
+- **`expect(fn).toPass(options?)`:** Retries an entire async assertion block until it completes without throwing, using `{ timeout?, intervals? }`.
+
+### Asymmetric matchers
+
+Use asymmetric matchers inside `toEqual`, `toMatchObject`, or `toContainEqual`:
+
+- `expect.any(Ctor)`, `expect.anything()`
+- `expect.arrayContaining(items)`, `expect.arrayOf(sample)`
+- `expect.objectContaining(subset)`
+- `expect.stringContaining(substr)`, `expect.stringMatching(pattern)`
+- `expect.closeTo(num, digits?)`
+- Negated shorthands under `expect.not.*`
+
+Every synchronous custom matcher registered via `expect.extend` is automatically exposed as an asymmetric matcher (for example, `expect.toBeEven()`) as well. Async matchers cannot be used asymmetrically because structural comparison is synchronous.
+
+### Promises (`.resolves` and `.rejects`)
+
+- Chain `.resolves` or `.rejects` on a promise (or a function returning a promise) and `await` the resulting assertion.
+- `.resolves.not` and `.rejects.not` compose one level deep.
+- The settled value is re-dispatched by runtime type, so a promise resolving to a `Locator` unlocks locator matchers.
+- Under `.rejects`, the rejection reason becomes the subject directly, so `toThrow` inspects it as the thrown error rather than invoking it.
+- `expect.poll(...).resolves` is rejected with Playwright's diagnostic message.
+
+### Custom matchers & configuration
+
+- **`expect.extend({ toBeX(received, ...args) { ... } })`:** Returns a new `expect` carrying your custom matchers (both sync and async). Non-built-in names are also added to the receiver `expect`, while built-in names are only shadowed on the returned instance. Custom matchers work with `.`, `.not`, `.resolves`, and `.rejects`.
+- **Matcher context:** Inside a custom matcher body, `this` exposes `isNot`, `isSoft`, `promise`, `timeout`, and `utils` (`printReceived`, `printExpected`, `stringify`, `matcherHint`). Return `{ pass, message?, expected?, actual?, log? }`.
+- **`expect.configure({ message?, timeout?, soft? })`:** Returns a new `expect` with custom defaults without mutating the original.
+- **`mergeExpects(a, b, ...)`:** Combines custom matchers from multiple extended `expect` instances into one.
+- **`expect.getState()`:** Provided for Jest compatibility.
+
+### Soft assertions & modifiers
+
+`expect.soft(...)` and `expect.configure({ soft: true })` record failures against the running test and continue executing. The test fails at the end with every soft failure listed, and `testInfo.errors` exposes them while the test is running. Value, web-first, and custom matchers all honor soft mode.
+
+:::info Outside a test runner
+When a soft assertion fails outside a test (for example, in `ferridriver run` or a standalone Rust `#[tokio::test]`), there is no test sink to collect it, so the failure is raised immediately. Both JS/TS and Rust (`ferridriver_expect::soft`) follow this rule.
+:::
+
+In strict TypeScript (`@ferridriver/test` types), use `.not`, `expect.soft(...)`, per-matcher `{ timeout }`, `expect(subject, msg)`, and `expect.configure({ message, timeout, soft })`. (`.soft()`, `.withTimeout(ms)`, and `.withMessage(msg)` also exist as runtime aliases on `ExpectJs`.)
+
+---
+
+## Retry cadence
+
+Polling follows Playwright's backoff schedule: `100, 250, 500, 1000` ms, then `1000` ms thereafter until `expect.timeout` (or `expectTimeout`, default `5000` ms) elapses. Because the retry loop and actionability checks run natively in Rust, each JS/TS assertion crosses the FFI boundary only once.

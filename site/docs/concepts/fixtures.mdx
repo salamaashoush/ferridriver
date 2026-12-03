@@ -1,0 +1,181 @@
+---
+title: Fixtures
+description: Mental model for ferridriver's scoped, dependency-injected fixture system across Rust, TypeScript, and Gherkin BDD — scopes, LIFO teardown, and hooks vs. fixtures.
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# Fixtures
+
+A fixture is a dependency-injected resource with automatic setup and teardown. Tests declare the values they need; ferridriver resolves dependencies lazily in DAG order, caches them according to scope, and tears them down in reverse order (LIFO) when the scope exits.
+
+This page explains the shared mental model across Rust, TypeScript, and BDD. For the complete Rust macro and hook reference, see [Fixtures and hooks](/test-runner/fixtures-and-hooks).
+
+## Three scopes
+
+```mermaid
+flowchart TB
+  G["Global pool\nshared once across all workers"] --> W["Worker pool\none per worker, inherits Global"]
+  W --> T["Test pool\none per test, inherits Worker"]
+
+  classDef global fill:#ede9fe,stroke:#6d28d9,color:#1e1b4b
+  classDef worker fill:#fef3c7,stroke:#b45309,color:#1c1917
+  classDef test fill:#dcfce7,stroke:#15803d,color:#052e16
+  class G global
+  class W worker
+  class T test
+```
+
+- **`Global`** — instantiated at most once per run and shared across every worker (e.g., an in-process `AppServer` or a migrated test container). Torn down after all workers finish.
+- **`Worker`** — instantiated once per worker and reused across tests on that worker (e.g., the `Browser` instance or a per-worker DB schema). Torn down on worker shutdown.
+- **`Test` (default)** — instantiated fresh for each test and torn down immediately afterward (e.g., `BrowserContext`, `Page`, `HttpClient`, seeded test records).
+
+Scope rules are validated at startup: a narrower scope can depend on a wider scope (a test fixture can read a worker fixture), while a wider scope can never depend on a narrower one.
+
+## Built-in fixtures
+
+Every runner provides the same five core fixtures out of the box:
+
+| Fixture | Scope | Purpose |
+|---|---|---|
+| `browser` | Worker | Worker-owned `Browser` process |
+| `context` | Test | Fresh `BrowserContext` with isolated cookies, storage, and routes |
+| `page` | Test | Fresh `Page` opened inside `context` (resolves `baseURL` / `base_url`) |
+| `request` | Test | Isolated HTTP API client (`HttpClient` / `APIRequestContext`) |
+| `test_info` / `testInfo` | Test | Test metadata, retry index, output directory, and attachments |
+
+## Defining custom fixtures across languages
+
+The same dependency graph, scope model, and LIFO teardown apply whether you write tests in Rust, TypeScript, or Gherkin BDD:
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+Declare fixtures with `#[fixture]`, inject them by reference (`&T`), and wrap values in `Fixture::new(value).on_teardown(...)` when async cleanup is needed:
+
+```rust title="tests/fixtures.rs"
+use ferridriver_test::prelude::*;
+
+struct AuthSession {
+    email: String,
+    token: String,
+}
+
+#[fixture(scope = "test")]
+async fn auth_session(request: &HttpClient) -> ferridriver_test::Result<Fixture<AuthSession>> {
+    let resp = request.post("/api/test-session").await?;
+    let token: String = resp.text()?;
+    let session = AuthSession {
+        email: "ada@example.com".into(),
+        token,
+    };
+
+    Ok(Fixture::new(session).on_teardown(|s| async move {
+        // Runs automatically in LIFO order when the test finishes
+        let _ = s.token;
+    }))
+}
+
+#[ferritest]
+async fn opens_account(page: &Page, auth_session: &AuthSession) -> ferridriver_test::Result<()> {
+    page.goto(&format!("/account?token={}", auth_session.token)).await?;
+    expect(page.get_by_role("heading")).to_contain_text(&auth_session.email).await?;
+    Ok(())
+}
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+Extend the base `test` object with `test.extend<...>()`. Code before `await use(value)` runs during setup; code after `await use(value)` runs during LIFO teardown:
+
+```ts title="tests/fixtures.ts"
+import { test as base, expect } from '@ferridriver/test';
+
+type AuthSession = { email: string; token: string };
+
+export const test = base.extend<{ authSession: AuthSession }>({
+  authSession: async ({ request }, use) => {
+    const resp = await request.post('/api/test-session');
+    const token = await resp.text();
+    const session = { email: 'ada@example.com', token };
+
+    await use(session);
+
+    // Teardown runs automatically in LIFO order after the test
+    await request.delete(`/api/test-session/${token}`);
+  },
+});
+
+test('opens account', async ({ page, authSession }) => {
+  await page.goto(`/account?token=${authSession.token}`);
+  await expect(page.getByRole('heading')).toContainText(authSession.email);
+});
+```
+
+</Tab>
+<Tab label="BDD">
+
+Bind Gherkin step registrars to any `test.extend` chain using `bindSteps(test)`. Steps destructure fixtures from their first parameter and share the exact same setup and LIFO teardown graph:
+
+```ts title="tests/steps/account.ts"
+import { bindSteps, expect, test as base } from '@ferridriver/test';
+
+const authed = base.extend<{ authToken: string }>({
+  authToken: async ({ request }, use) => {
+    const resp = await request.post('/api/test-session');
+    const token = await resp.text();
+    await use(token);
+    await request.delete(`/api/test-session/${token}`);
+  },
+});
+
+const { Given, Then } = bindSteps(authed);
+
+Given('I open my account page', async function ({ page, authToken }) {
+  await page.goto(`/account?token=${authToken}`);
+});
+
+Then('I see my email address', async function ({ page }) {
+  await expect(page.getByRole('heading')).toContainText('ada@example.com');
+});
+```
+
+</Tab>
+</Tabs>
+
+## Lifecycle and LIFO teardown
+
+When a test requests fixtures `A`, `B` (depends on `A`), and `C` (depends on `B`), setup resolves `A → B → C` and teardown always unwinds `C → B → A` — even if the test body throws or fails an assertion:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as Test body
+  participant A as Fixture A
+  participant B as Fixture B (needs A)
+  participant C as Fixture C (needs B)
+
+  T->>A: setup
+  A-->>T: value
+  T->>B: setup (reuses cached A)
+  B-->>T: value
+  T->>C: setup (reuses cached B)
+  C-->>T: value
+  Note over T: test body runs
+  T->>C: teardown (LIFO)
+  T->>B: teardown
+  T->>A: teardown
+```
+
+## Fixtures vs. hooks
+
+Both run around tests, but they serve different roles:
+
+- **Fixtures are pull-based.** Only the fixtures requested by a test (or marked `auto`) are created. They pass typed values into tests and pair setup directly with teardown.
+- **Hooks are push-based.** `#[before_each]` / `test.beforeEach` / `Before` run for every test in a module or suite whether the body references them or not. Use hooks for universal side effects like diagnostic logging or navigating to a shared starting route.
+
+## Where to go next
+
+- [Fixtures and hooks](/test-runner/fixtures-and-hooks) — full Rust reference (`Global`/`Worker`/`Test`, `#[from("...")]`, overriding `base_url`, `on_teardown_result`, parent-module hook inheritance).
+- [BDD JavaScript / TypeScript API](/bdd/javascript-api) — `bindSteps`, `mergeTests`, worker-scoped BDD fixtures, and World constructors.

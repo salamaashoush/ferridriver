@@ -1,0 +1,255 @@
+---
+title: TypeScript & JS specs
+description: Write Playwright-compatible TypeScript and JavaScript browser tests with @ferridriver/test and run them natively with zero Node.js or Bun required.
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# TypeScript & JS specs
+
+Run Playwright-style TypeScript and JavaScript test suites directly with `ferridriver test` — no Node.js, npm, or Bun installation required. Ferridriver compiles your specs with its pure-Rust Oxc (`ferrijs-bundle`) compiler and executes them inside an embedded QuickJS runtime backed by a content-addressed bytecode cache.
+
+## Quickstart
+
+Scaffold a TypeScript test project in the current directory:
+
+```bash
+ferridriver init
+```
+
+:::tip Inside a Cargo workspace?
+When `Cargo.toml` is present, `ferridriver init` defaults to a Rust harness. Pass `ferridriver init --ts` to scaffold TypeScript specs instead.
+:::
+
+`ferridriver init` creates:
+
+- `ferridriver.toml` — runner and browser configuration.
+- `tests/example.spec.ts` — a starter Playwright-style spec importing from `@ferridriver/test`.
+- `tests/tsconfig.json` — TypeScript project settings for your editor.
+- `node_modules/@ferridriver/test/` — bundled `.d.ts` declarations extracted straight from the binary so your editor gets full autocomplete without `npm install`.
+
+Install a browser once and run the suite:
+
+```bash
+ferridriver install chromium
+ferridriver test
+```
+
+## Writing specs with `@ferridriver/test`
+
+`@ferridriver/test` mirrors `@playwright/test` so familiar test organization, hooks, annotations, and assertions carry over directly.
+
+```ts title="tests/checkout.spec.ts"
+import { test, expect, devices } from '@ferridriver/test';
+
+test.describe('Checkout flow', () => {
+  test.beforeEach(async ({ page }) => {
+    await page.goto('/shop');
+  });
+
+  test('adds an item to the cart', { tag: '@smoke' }, async ({ page }) => {
+    await test.step('select product', async () => {
+      await page.getByRole('button', { name: 'Add to cart' }).first().click();
+    });
+
+    await expect(page.getByTestId('cart-count')).toHaveText('1');
+  });
+
+  test('renders mobile navigation', async ({ browser }) => {
+    const context = await browser.newContext(devices['iPhone 15']);
+    const mobilePage = await context.newPage();
+    await mobilePage.goto('/shop');
+    await expect(mobilePage.getByRole('button', { name: 'Menu' })).toBeVisible();
+    await context.close();
+  });
+});
+```
+
+### Built-in fixtures
+
+Every test and hook receives fixtures as its first argument and `testInfo` as its second argument (or via `test.info()`):
+
+| Fixture | Scope | Description |
+|---|---|---|
+| `page` | Test | Fresh page per test, configured by `use` |
+| `context` | Test | Isolated browser context per test |
+| `request` | Test | `APIRequestContext` inheriting `baseURL`, headers, and proxy |
+| `browser` | Worker | Shared browser instance reused across tests on the worker |
+| `browserName` | Worker | Active engine name (`'chromium'`, `'firefox'`, `'webkit'`, etc.) |
+| `headless` | Worker | Whether the browser launched headless |
+| `isMobile`, `hasTouch` | Test | Active device emulation flags |
+| `baseURL` | Test | Resolved base URL for relative `page.goto` and `request` calls |
+| `testInfo` | Test | Retry count, output paths, attachments, annotations, and soft errors |
+
+### Organizing suites, hooks, and modifiers
+
+- **Suites & execution mode:** `test.describe`, `test.describe.serial`, `test.describe.parallel`, `test.describe.each`, and `test.describe.configure({ mode, retries, timeout, lock })`.
+- **Hooks:** `test.beforeAll`, `test.afterAll`, `test.beforeEach`, and `test.afterEach` at file or `describe` scope.
+- **Scoped options:** `test.use({ locale: 'de-DE', colorScheme: 'dark', baseURL: '...' })` overrides context and option fixtures for the enclosing file or `describe` block.
+- **Annotations & guards:** `test.skip`, `test.fixme`, `test.fail`, `test.slow`, and `test.only` work both as test declarations (`test.skip('wip', ...)`) and runtime/conditional guards (`test.skip(({ browserName }) => browserName === 'webkit', 'WebKit bug')`).
+- **Steps & timeouts:** Group actions in traces and reports with `await test.step('name', async () => { ... })`, and adjust timeouts per test with `test.setTimeout(60_000)`.
+
+See [`expect` matchers](/test-runner/expect) for all 54+ built-in assertions, asymmetric matchers, polling, and custom matchers.
+
+## Custom fixtures and composition
+
+Define reusable, typed fixtures with `test.extend<Fixtures>({ ... })`. Each fixture calls `await use(value)` to hand its value to the test, and everything after `use(...)` runs as automatic teardown.
+
+```ts title="tests/fixtures.ts"
+import { test as base, expect as baseExpect } from '@ferridriver/test';
+
+type AuthFixtures = {
+  role: 'guest' | 'admin';
+  authedPage: import('@ferridriver/test').Page;
+};
+
+type WorkerFixtures = {
+  tenantId: string;
+};
+
+export const authTest = base.extend<AuthFixtures & WorkerFixtures>({
+  // Option fixture: overridable from ferridriver.toml / ferridriver.config.ts or test.use()
+  role: ['guest', { option: true }],
+
+  // Worker-scoped fixture: created once per parallel worker
+  tenantId: [
+    async ({}, use, workerInfo) => {
+      await use(`tenant-${workerInfo.workerIndex}`);
+    },
+    { scope: 'worker' },
+  ],
+
+  // Test-scoped fixture with automatic teardown
+  authedPage: async ({ page, role, tenantId }, use) => {
+    await page.goto(`/login?role=${role}&tenant=${tenantId}`);
+    await use(page);
+    await page.evaluate(() => localStorage.clear());
+  },
+});
+
+export const authExpect = baseExpect.extend({
+  toBeSignedIn(received: string) {
+    const pass = received.startsWith('session_');
+    return {
+      pass,
+      message: () => `expected ${received} to be a valid session token`,
+    };
+  },
+});
+```
+
+Fixture options support `scope: 'test' | 'worker'`, `auto: true` (always runs even when not destructured), `option: true` (configurable in `use`), `timeout`, `title`, and `box`.
+
+### Composing with `mergeTests` and `mergeExpects`
+
+When multiple modules extend `@ferridriver/test` or `expect` independently, combine them into one shared `test` and `expect` without duplicating base registrations:
+
+```ts title="tests/merged.ts"
+import { mergeTests, mergeExpects } from '@ferridriver/test';
+import { authTest, authExpect } from './fixtures';
+import { dbTest, dbExpect } from './db-fixtures';
+
+export const test = mergeTests(authTest, dbTest);
+export const expect = mergeExpects(authExpect, dbExpect);
+```
+
+## Running existing Playwright suites unchanged
+
+You do not need to rewrite imports in an existing Playwright repository to run it on Ferridriver — **`@playwright/test` and `playwright/test` are already resolved natively** by `ferridriver test`, with zero `--module-alias` flag or `[test.moduleAliases]` entry required.
+
+If your suite wraps Playwright behind a custom or third-party package specifier, remap it on the command line or in a document config:
+
+```bash
+ferridriver test --module-alias @acme/pw-test=@ferridriver/test
+```
+
+Or persist the alias in `ferridriver.toml`:
+
+```toml title="ferridriver.toml"
+[test.moduleAliases]
+"@acme/pw-test" = "@ferridriver/test"
+```
+
+:::tip Document config only
+`[test.moduleAliases]` must be set via `--module-alias` or in a document config (`ferridriver.toml`, `.yaml`, or `.json`) rather than `ferridriver.config.ts`. The loader resolves module aliases before compiling any TypeScript file.
+:::
+
+## Interactive workflows and CLI flags
+
+`ferridriver test` supports fast local feedback loops and CI slicing out of the box:
+
+- **Interactive UI mode (`--ui`):** Starts a localhost web app (`--ui-port` to pin the port) that lists your tests, streams live results, re-runs on file changes, and records traces for every test so you can open them straight in the embedded trace viewer.
+- **Live browser debugging (`--debug`, `--debug=fail`):** Forces a single worker and pauses execution while publishing the live browser as a [named session](/scripting/named-sessions). Bare `--debug` pauses before the first browser API call (`testDebug.stepOver()`, `testDebug.pauseAt('spec.ts:42')`, `testDebug.resume()`); `--debug=fail` pauses on the first failure before teardown so you can inspect the broken page live.
+- **Watch mode (`--watch`):** Re-runs affected specs on save, with an interactive terminal TUI when attached to a TTY.
+- **Targeted re-runs:** Re-run only previous failures with `--last-failed`, only specs changed since a git ref with `--only-changed` (default `HEAD`), or a single test by location with `ferridriver test tests/checkout.spec.ts:12`.
+- **Filtering & listing:** Narrow runs with `-g` / `--grep`, `-G` / `--grep-invert`, `--tag`, and `--project`. Preview discovery without launching a browser using `--list` (or `--list --format json` for stable test IDs).
+- **CI sharding:** Split suites across machines with `--shard 1/4` (or `--shard-assignment FILE` for duration-balanced orchestration), emit `blob` reports, and combine them with `ferridriver merge-reports`. See [Reporters](/test-runner/reporters).
+
+```bash
+# Interactive UI mode with trace viewer
+ferridriver test --ui
+
+# Re-run only failures and pause on the first broken assertion
+ferridriver test --last-failed --debug=fail
+
+# Run only tests changed since main, across 4 shards
+ferridriver test --only-changed main --shard 1/4 --reporter blob
+```
+
+## Configuration
+
+Configure TypeScript suites in `ferridriver.toml` (or `.yaml` / `.json`) or in `ferridriver.config.ts`, which exports a `FerridriverConfig` object (`{ test: { ... } }`) via `defineConfig`. Both represent the exact same configuration document and are auto-discovered in the project directory.
+
+<Tabs groupId="config">
+  <Tab label="TOML">
+
+```toml title="ferridriver.toml"
+[test]
+testDir = "./tests"
+workers = 4
+retries = 1
+
+[test.use]
+baseURL = "http://localhost:3000"
+trace = "retain-on-failure"
+screenshot = "only-on-failure"
+
+[[test.projects]]
+name = "chromium"
+[test.projects.browser]
+browser = "chromium"
+
+[[test.projects]]
+name = "mobile"
+[test.projects.use]
+device = "iPhone 15"
+```
+
+  </Tab>
+  <Tab label="TypeScript">
+
+```ts title="ferridriver.config.ts"
+import { defineConfig, devices } from '@ferridriver/test';
+
+export default defineConfig({
+  test: {
+    testDir: './tests',
+    workers: 4,
+    retries: 1,
+    use: {
+      baseURL: 'http://localhost:3000',
+      trace: 'retain-on-failure',
+      screenshot: 'only-on-failure',
+    },
+    projects: [
+      { name: 'chromium', browser: { browser: 'chromium' } },
+      { name: 'mobile', use: { ...devices['iPhone 15'] } },
+    ],
+  },
+});
+```
+
+  </Tab>
+</Tabs>
+
+See [Configuration](/test-runner/config) for the full schema, `defineTestConfig`, web servers, snapshot path templates, and bundler settings. For zero-boilerplate top-level scripts without `test()` wrappers, see [Plain scripts](/test-runner/scripts).

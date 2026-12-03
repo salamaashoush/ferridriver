@@ -1,207 +1,215 @@
-# `run_script` reference
+---
+title: run_script Reference
+description: Parameters, return payloads, globals, and configuration for executing multi-step JavaScript and TypeScript in the MCP server's embedded QuickJS runtime.
+---
 
-`run_script` is the action path of the MCP server. It runs sandboxed
-JavaScript against the live browser session — `page`, `context`,
-`request`, `browser`, and standard web APIs are bound globals. One tool
-call can navigate, fill forms, click, assert, and make HTTP calls in
-one atomic LLM turn.
+# `run_script` Reference
+
+`run_script` is the primary action tool of the MCP server. It executes sandboxed JavaScript or TypeScript against the live browser session with `page`, `context`, `request`, `browser`, `expect`, and standard web APIs already bound. One tool call can navigate, fill forms, click, assert, and make HTTP requests in a single LLM turn.
 
 ## Parameters
 
-```jsonc
+```jsonc title="run_script-params.jsonc"
 {
   "source": "await page.goto(args[0]); return await page.title();",
-  "args":   ["https://example.com"],
-  "timeout_ms":      30000,    // optional; default 5 minutes
-  "memory_limit_mb": 256,      // optional; default 256 MiB
-  "session":         "default" // optional; format "instance:context"
+  "args": ["https://example.com"],
+  "timeout_ms": 30000,       // optional; default 5 minutes (300000 ms)
+  "memory_limit_mb": 256,    // optional; default 256 MiB
+  "code_language": "ts",     // optional; "ts" | "rust" | "gherkin"
+  "session": "default"       // optional; format "instance:context"
 }
 ```
 
-Pass either `source` (inline JavaScript) **or** `path` (relative path
-to a `.js` / `.mjs` / `.ts` / `.tsx` / `.mts` / `.cts` file under
-`script_root`) — not both. A TypeScript file, or any file with
-top-level `import` / `export`, is bundled and run as an ES module
-whose `default` export is the result.
+Pass either `source` (inline JavaScript) or `path` (path to a `.js`, `.mjs`, `.ts`, `.tsx`, `.mts`, or `.cts` file — relative to `script_root` or absolute) — never both.
 
-`source` is wrapped in an async IIFE; use `return <value>` for the
-result. Top-level `await` works.
+- **Inline `source`** runs inside an async IIFE: top-level `await` works, and `return <value>` sets the script result.
+- **Module `path`** (any TypeScript file, or any file with top-level `import` / `export`) is compiled with Oxc (`ferrijs-bundle`) and executed as an ES module whose `default` export is the result. Plain `.js` files without `import` / `export` keep the `return <value>` convention. Relative paths resolve against `script_root`; absolute paths are used as written.
+- **`code_language`** optionally records every browser action performed by the script and returns reproducing lines in `"ts"`, `"rust"`, or `"gherkin"` under the response's `code` array.
 
-`args` is bound to the global of the same name. It is **never**
-interpolated into the source string — use this for any caller-controlled
-data to keep prompt-injection out.
+:::warning Prevent prompt injection with `args`
+Never interpolate caller-controlled or page-scraped strings into `source`. Always pass external values through `args` — values are bound directly to the `args` global and never parsed as source code.
+:::
 
 ## Return shape
 
-Always a structured JSON payload:
+`run_script` always returns a structured JSON payload. Thrown errors return `isError: true` (a tool execution error rather than a JSON-RPC protocol error) carrying `status: "error"` inside the structured payload, so callers can inspect failures and console logs cleanly.
 
 ### Success
 
-```jsonc
+```jsonc title="success-response.jsonc"
 {
   "status": "ok",
-  "value":  /* whatever the script returned, JSON-serialized */,
+  "value": "Example Domain",
   "duration_ms": 42,
   "console": [
-    { "level": "log",  "message": "starting", "ts_ms": 0 },
+    { "level": "log", "message": "starting", "ts_ms": 0 },
     { "level": "warn", "message": "retry attempt 2", "ts_ms": 30 }
-  ]
+  ],
+  "code": [
+    "await page.goto('https://example.com');"
+  ],
+  "page": {
+    "url": "https://example.com/",
+    "title": "Example Domain",
+    "console_errors": 0,
+    "console_warnings": 0,
+    "page_errors": 0
+  }
 }
 ```
 
 ### Failure
 
-```jsonc
+```jsonc title="error-response.jsonc"
 {
   "status": "error",
   "error": {
-    "kind":           "runtime",
-      // or: syntax | timeout | memory_limit | sandbox_violation | internal
-    "message":        "Cannot read property 'click' of null",
-    "stack":          "at <anonymous> (eval_script:14:21)\n...",
-    "line":           14,
-    "column":         21,
+    "kind": "runtime",
+    // syntax | runtime | timeout | memory_limit | internal
+    "message": "Cannot read property 'click' of null",
+    "stack": "at <anonymous> (eval_script:14:21)\n...",
+    "line": 14,
+    "column": 21,
     "source_snippet": "12: ...\n13: ...\n14: >>> await page.click('.foo')\n15: ..."
   },
   "duration_ms": 12,
-  "console": [ ... ]
+  "console": []
 }
 ```
 
-Scripts that throw surface as `status: "error"` **in the payload** —
-not as MCP-level errors. Callers can inspect the failure without
-catching protocol exceptions.
+### Multi-tab metadata
 
-Beside either shape, `page` describes the page the session is on (`url`,
-`title`, console and page error counts), the one the next call acts on.
-When the session has more or fewer than one tab, `tabs` lists them in
-the order `page(select)` indexes them:
+When the session has more or fewer than one tab, the response includes a `tabs` array indexed the same way as `page(action: "select", page_index)`:
 
-```jsonc
-"tabs": [
-  { "index": 0, "url": "https://example.com/", "title": "Shop", "current": true },
-  { "index": 1, "url": "https://example.com/help", "title": "Help", "current": false }
-]
+```jsonc title="tabs-response.jsonc"
+{
+  "tabs": [
+    { "index": 0, "url": "https://example.com/", "title": "Shop", "current": true },
+    { "index": 1, "url": "https://example.com/help", "title": "Help", "current": false }
+  ]
+}
 ```
 
-A tab the script opened (a popup, a `target=_blank` link) is listed there
-and stays unselected: the next call acts on `page` until
-`page(action: "select", page_index)` switches.
+Tabs opened by the page (popups or `target="_blank"` links) appear in `tabs` but stay unselected until you explicitly switch to them.
 
 ## Globals
 
-| Global    | What it is |
-|-----------|------------|
-| `page`    | Playwright-shaped `Page` — `goto`, `click`, `fill`, `hover`, `press`, `type`, `check`, `uncheck`, `selectOption`, `locator`, `getByRole` / `getByText` / `getByLabel` / `getByPlaceholder` / `getByAltText` / `getByTestId`, `waitForSelector`, `textContent`, `innerText`, `innerHTML`, `inputValue`, `getAttribute`, visibility / state predicates, `evaluate`, `title`, `url`, `content`, `setContent`, `markdown`, `screenshot`, `reload`, `goBack`, `goForward`, `close`, `isClosed` |
-| `Locator` | Returned from `page.locator` / `page.getBy*`. Full set of action and query methods |
-| `context` | `BrowserContext` — `cookies`, `addCookies`, `clearCookies`, `deleteCookie`, `grantPermissions`, `clearPermissions`, `setGeolocation`, `setOffline`, `setExtraHTTPHeaders`, `addInitScript`, `name`, `close` |
-| `request` | `APIRequestContext` — `get` / `post` / `put` / `delete` / `patch` / `head` / `fetch`. Returns `APIResponse` (`status`, `ok`, `url`, `text`, `json`, `headersArray`, `header`) |
-| `browser` | Browser handle for multi-page operations |
-| `args`    | Positional arguments bound to the script. Access via `args[0]`, `args[1]`. **Use this for any caller-controlled data** — bound values are safe from source-level injection |
-| `vars`    | Session-scoped string store: `get` / `set` / `has` / `delete` / `keys`. Persists across `run_script` calls in the same session |
-| `console` | Captured `log` / `info` / `warn` / `error` / `debug` — 1000 entries / 1 MiB total / 8 KiB per entry, ANSI-stripped, returned in the result |
-| `fs`      | Node's `node:fs`: `readFileSync`, `writeFileSync`, `readdirSync`, `existsSync`, `statSync`, … plus `fs.promises`. Paths resolve as they do in Node |
-| `artifacts` | Dedicated output dir: `write`, `writeBytes`, `read`, `readBytes`, `list`, `exists`, `remove`. For screenshots, PDFs, traces |
-| `fetch` / `Headers` / `Request` / `Response` / `AbortController` / `AbortSignal` / `Blob` / `FormData` / `ReadableStream` | Standard web APIs — see [Sandbox](/scripting/sandbox) |
-| `process` | Sandbox-safe subset. `process.env` is `{}` by default; opt-in keys via `[scripting] allowEnv` |
-| `expect` | Auto-retrying matchers — same as Rust `ferridriver-expect`, callable from JS |
-| `commands` | Sandboxed command runner from `[scripting.allow.commands]`: `run`, `start`, `status`, `stop` |
-| `tools` | Callable extension/tool namespace. A tool named `acme.login` is available as `tools.acme.login(args)` |
-| `ferridriver` | Canonical host object. Mirrors `host`, `commands`, `fs`, `vars`, `sidecars`, `artifacts`, `bdd`, `tool`, `tools`, and live browser bindings |
+| Global | What it provides |
+|--------|------------------|
+| `page` | Playwright-shaped `Page` (`goto`, `click`, `fill`, `hover`, `press`, `type`, `check`, `uncheck`, `selectOption`, `locator`, `getByRole` / `getByText` / `getByLabel` / `getByPlaceholder` / `getByAltText` / `getByTestId`, `waitForSelector`, `textContent`, `innerText`, `innerHTML`, `inputValue`, `getAttribute`, visibility and state predicates, `evaluate`, `title`, `url`, `content`, `setContent`, `markdown`, `screenshot`, `reload`, `goBack`, `goForward`, `close`, `isClosed`) |
+| `Locator` | Returned by `page.locator` and `page.getBy*` with full action, chaining (`first`, `last`, `nth`, `locator`), and query methods |
+| `context` | `BrowserContext` (`cookies`, `addCookies`, `clearCookies`, `deleteCookie`, `grantPermissions`, `clearPermissions`, `setGeolocation`, `setOffline`, `setExtraHTTPHeaders`, `addInitScript`, `name`, `close`) |
+| `request` | Runner-side `APIRequestContext` (`get`, `post`, `put`, `delete`, `patch`, `head`, `fetch`) returning `APIResponse` (`status`, `ok`, `url`, `text`, `json`, `headersArray`, `header`) |
+| `browser` | Root browser handle for multi-page operations |
+| `args` | Positional arguments passed via the `args` parameter (`args[0]`, `args[1]`, ...) |
+| `vars` | Durable session-scoped string store (`get`, `set`, `has`, `delete`, `keys`) that survives VM resets |
+| `console` | Captured `log`, `info`, `warn`, `error`, and `debug` (up to 1,000 entries, 1 MiB total, 8 KiB per entry, ANSI-stripped) |
+| `fs` | Node's `node:fs` (`readFileSync`, `writeFileSync`, `readdirSync`, `existsSync`, `statSync`, plus `fs.promises`). Paths resolve as in Node; governed by `[scripting.permissions]` |
+| `artifacts` | Dedicated output directory helper (`write`, `writeBytes`, `read`, `readBytes`, `list`, `exists`, `remove`) anchored at `artifacts_root` for relative paths |
+| `fetch` & web APIs | Standard `fetch`, `Headers`, `Request`, `Response`, `AbortController`, `AbortSignal`, `Blob`, `FormData`, `ReadableStream` — see [Sandbox](/scripting/sandbox) |
+| `process` | Sandbox-safe subset (`platform`, `arch`, `versions`, `cwd`, `stdout`, `stderr`). `process.env` is `{}` by default; allow-list keys via `[scripting] allowEnv` |
+| `expect` | Auto-retrying matchers from `ferridriver-expect`, callable directly in JS |
+| `commands` | Sandboxed command runner from `[scripting.allow.commands]` (`run`, `exec`, `start`, `open`, `write`, `read`, `wait`, `waitForOutput`, `status`, `stop`) |
+| `tools` | Callable extension namespace (`acme.login` is available as `tools.acme.login(args)`) |
+| `sidecars` | `sidecars.connect(name)` for declared long-lived helper processes — see [Sidecars](/scripting/sidecars) |
+| `ferridriver` | Canonical host object exposing `host`, `commands`, `fs`, `vars`, `sidecars`, `artifacts`, `bdd`, `defineTool` (alias `tool`), `tools`, and live browser bindings |
 
-`ES module import './foo.js'` resolves inside `script_root` with the
-same sandbox rules. Bare runtime modules are limited to ferridriver's
-shims:
+### Module imports
 
-```js
-import { commands, fs, vars, tool, tools, bdd } from "ferridriver";
-import { Given, When, Then } from "@cucumber/cucumber";
+Relative ES module imports (`import './helper.js'`) resolve against `script_root`. Runtime bare specifiers are limited to Ferridriver's built-in shims and native Node builtins:
+
+```ts title="imports.ts"
+import { commands, fs, vars, defineTool, tools, bdd } from 'ferridriver';
+import { Given, When, Then } from '@cucumber/cucumber';
 ```
 
-Other bare specifiers (`import 'lodash'`) are rejected — no
-`node_modules` resolution at runtime.
+When using `path` with a `.ts` or ESM file on disk, Oxc (`ferrijs-bundle`) resolves and compiles local imports and `node_modules` dependencies before loading the module into QuickJS. Inline `source` strings do not resolve arbitrary `node_modules` at runtime.
 
 ## Examples
 
-### Login + extract
+### Login and extract session state
 
-```js
+```js title="login-extract.js"
 await page.goto(args[0]);
 await page.getByLabel("Email").fill(args[1]);
 await page.getByLabel("Password").fill(args[2]);
 await page.getByRole("button", { name: "Sign in" }).click();
 await page.waitForSelector('[data-testid="dashboard"]');
 return {
-  title:   await page.title(),
+  title: await page.title(),
   cookies: await context.cookies(),
 };
 ```
 
-Call as:
+Invoke with bound arguments:
 
-```jsonc
+```jsonc title="login-call.jsonc"
 {
   "source": "...",
   "args": ["https://app.example.com/login", "ada@example.com", "secret"]
 }
 ```
 
-### Cross-call session state
+### Persist values across calls with `vars`
 
-```js
+```js title="save-token.js"
 // First call
 vars.set("auth_token", await page.evaluate(() => localStorage.token));
 return "saved";
 ```
 
-```js
+```js title="use-token.js"
 // Later call in the same session
 const token = vars.get("auth_token");
-await request.get("https://api.example.com/me", {
+const res = await request.get("https://api.example.com/me", {
   headers: { authorization: `Bearer ${token}` },
 });
+return await res.json();
 ```
 
-### Scraping with `request`
+### Call APIs with `request` or WHATWG `fetch`
 
-```js
-const r = await request.get(args[0]);
+```js title="api-fetch.js"
+const r = await fetch("https://api.example.com/users", {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: { name: "Ada" }, // plain object is JSON-encoded
+});
 if (!r.ok) throw new Error(`HTTP ${r.status}`);
 return await r.json();
 ```
 
-### Web `fetch` (WHATWG-spec)
+`fetch` shares the same HTTP core as `request`, so cookies, sessions, and any `allow.net` restrictions apply equally to both.
 
-```js
-const r = await fetch("https://api.example.com/users", {
-  method:  "POST",
-  headers: { "content-type": "application/json" },
-  body:    { name: "Ada" },   // object ⇒ JSON-encoded
-});
-return await r.json();
-```
+:::tip Turn exploratory runs into tests
+Pass `"code_language": "ts"` (or `"rust"` / `"gherkin"`) on `run_script` to get back clean Playwright-shaped statements reproducing every browser action your script executed.
+:::
 
-`fetch` shares the same HTTP core as `request` — cookies, sessions, and
-any `allow.net` restriction bind both.
+## Configuration & filesystem posture
 
-## Configuration
+The MCP server sets default execution bounds: a 5-minute timeout, a 256 MiB memory quota, `script_root` at `./.ferridriver/scripts`, and `artifacts_root` at `./.ferridriver/artifacts`. You can override `timeout_ms` and `memory_limit_mb` per call up to the server ceiling.
 
-The engine defaults are fixed in the server: a 5-minute timeout, a
-256 MiB memory quota, `script_root` at `./.ferridriver/scripts` (for
-`path` / `fs` / imports), and `artifacts_root` at
-`./.ferridriver/artifacts` (for `artifacts.*`). Override the timeout and
-memory quota per call via the `timeout_ms` / `memory_limit_mb`
-parameters above (each capped by the server maximum).
+Understand the distinction between **anchors** and **permissions**:
 
-The one scripting knob in `ferridriver.toml` is the `process.env`
-allow-list:
+- `script_root` anchors relative `path` lookups and relative ES module imports (absolute `path` values are used as written).
+- `artifacts_root` anchors relative paths passed to `artifacts.*` (absolute paths are used as written).
+- `fs` is Node's `node:fs`: relative paths resolve against the process working directory and absolute paths are used as written — `fs` is not path-jailed to `script_root`.
+- What confines a script's access is the operator's `[scripting]` configuration in `ferridriver.toml`:
 
-```toml
+```toml title="ferridriver.toml"
 [scripting]
+# Environment variables visible via process.env (default: [] -> {})
 allowEnv = ["HOME", "TZ"]
+
+# Optional realm permissions (default: unrestricted except allowEnv)
+[scripting.permissions]
+read = ["./.ferridriver", "./fixtures"]
+write = ["./.ferridriver/artifacts"]
+run = ["git"]
+
+# First-party declared commands exposed via the `commands` global
+[scripting.allow.commands]
+headSha = { run = ["git", "rev-parse", "HEAD"], output = "text" }
 ```
 
-See [Sandbox](/scripting/sandbox) for `process` / `fetch` / `fs` /
-`AbortController` details and what is absent, and
-[State and sessions](/scripting/state-and-sessions) for `globalThis` vs
-`vars` lifetime.
+See [Sandbox & Runtime APIs](/scripting/sandbox) for details on `process`, `fs`, `child_process`, and `fetch`, and [State and Sessions](/scripting/state-and-sessions) for `globalThis` versus `vars` lifetimes.
