@@ -56,11 +56,16 @@ pub fn run(requests: &[NetworkRequest], lantern: Option<&crate::lantern::Context
 
     let wasted = (1.0 - hit_probability) * count_to_f64(request.encoded_data_length);
     wasted_total += wasted;
-    items.push(Item {
-      label: request.url.clone(),
-      value: wasted,
-      unit: "bytes",
-    });
+    let mut item = Item::new(request.url.clone(), wasted, "bytes")
+      .with_url(request.url.clone())
+      .with_wasted_bytes(wasted);
+    if let Some(ctx) = lantern {
+      let ms = crate::lantern::wasted_ms_from_bytes(wasted, ctx.network_analysis());
+      if ms > 0.0 {
+        item = item.with_wasted_ms(ms);
+      }
+    }
+    items.push(item);
   }
 
   items.sort_by(|a, b| b.value.total_cmp(&a.value));
@@ -115,15 +120,140 @@ fn caching_disabled(request: &NetworkRequest, directives: &CacheControl) -> bool
   directives.forbids_reuse
 }
 
-/// `max-age` when present, otherwise whatever `expires` leaves.
+/// `max-age` when present, otherwise the TTL implied by `Expires` against
+/// the response `Date` header (or Unix-epoch `start_time` / 0 fallback).
 ///
-/// An unparseable `expires` counts as already expired, which is how a
-/// browser treats it.
+/// An unparseable `Expires` counts as already expired (`0.0`), which is how
+/// browsers treat it per RFC 9111 §5.3.
 fn cache_lifetime_seconds(request: &NetworkRequest, directives: &CacheControl) -> Option<f64> {
   if let Some(max_age) = directives.max_age {
     return Some(max_age);
   }
-  request.header("expires").map(|_| 0.0)
+  let expires_raw = request.header("expires")?;
+  let Some(expires_epoch) = parse_http_date(expires_raw) else {
+    return Some(0.0);
+  };
+  let date_epoch = request.header("date").and_then(parse_http_date).unwrap_or_else(|| {
+    // Only use `start_time` if it is on a Unix-epoch scale (post-2000);
+    // Chrome trace timestamps are usually monotonic uptime microseconds.
+    let start_secs = crate::units::micros_to_ms(request.start_time) / 1000.0;
+    if start_secs > 946_684_800.0 { start_secs } else { 0.0 }
+  });
+  Some((expires_epoch - date_epoch).max(0.0))
+}
+
+/// Parse an HTTP-date (RFC 9110 §5.6.7: IMF-fixdate / RFC 1123, RFC 850,
+/// or ANSI C `asctime()`) into Unix epoch seconds.
+#[must_use]
+pub fn parse_http_date(input: &str) -> Option<f64> {
+  let tokens: Vec<&str> = input.split_whitespace().collect();
+  let (year, month, day, time_str) = match tokens.as_slice() {
+    // RFC 850: `Sunday, 06-Nov-94 08:49:37 GMT`
+    [weekday, date_s, time_s, ..] if weekday.ends_with(',') && date_s.contains('-') => {
+      let mut parts = date_s.split('-');
+      let day: u32 = parts.next()?.parse().ok()?;
+      let month = parse_month(parts.next()?)?;
+      let year = parse_year(parts.next()?)?;
+      if parts.next().is_some() {
+        return None;
+      }
+      (year, month, day, *time_s)
+    },
+    // IMF-fixdate / RFC 1123: `Sun, 06 Nov 1994 08:49:37 GMT`
+    [weekday, day_s, mon_s, year_s, time_s, ..] if weekday.ends_with(',') => {
+      let day: u32 = day_s.parse().ok()?;
+      let month = parse_month(mon_s)?;
+      let year = parse_year(year_s)?;
+      (year, month, day, *time_s)
+    },
+    // ANSI C `asctime()`: `Sun Nov  6 08:49:37 1994`
+    [_weekday, mon_s, day_s, time_s, year_s] => {
+      let month = parse_month(mon_s)?;
+      let day: u32 = day_s.parse().ok()?;
+      let year = parse_year(year_s)?;
+      (year, month, day, *time_s)
+    },
+    _ => return None,
+  };
+
+  let mut hms = time_str.split(':');
+  let hour: i64 = hms.next()?.parse().ok()?;
+  let minute: i64 = hms.next()?.parse().ok()?;
+  let second: i64 = hms.next()?.parse().ok()?;
+  if hms.next().is_some() || !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+    return None;
+  }
+
+  let days = days_from_civil(year, month, day)?;
+  let secs = days
+    .checked_mul(86_400)?
+    .checked_add(hour * 3600 + minute * 60 + second)?;
+  Some(count_to_f64(secs))
+}
+
+fn parse_month(s: &str) -> Option<u32> {
+  if s.eq_ignore_ascii_case("jan") {
+    Some(1)
+  } else if s.eq_ignore_ascii_case("feb") {
+    Some(2)
+  } else if s.eq_ignore_ascii_case("mar") {
+    Some(3)
+  } else if s.eq_ignore_ascii_case("apr") {
+    Some(4)
+  } else if s.eq_ignore_ascii_case("may") {
+    Some(5)
+  } else if s.eq_ignore_ascii_case("jun") {
+    Some(6)
+  } else if s.eq_ignore_ascii_case("jul") {
+    Some(7)
+  } else if s.eq_ignore_ascii_case("aug") {
+    Some(8)
+  } else if s.eq_ignore_ascii_case("sep") {
+    Some(9)
+  } else if s.eq_ignore_ascii_case("oct") {
+    Some(10)
+  } else if s.eq_ignore_ascii_case("nov") {
+    Some(11)
+  } else if s.eq_ignore_ascii_case("dec") {
+    Some(12)
+  } else {
+    None
+  }
+}
+
+fn parse_year(s: &str) -> Option<i64> {
+  let y: i64 = s.parse().ok()?;
+  if s.len() == 2 {
+    Some(if y < 70 { 2000 + y } else { 1900 + y })
+  } else if (1970..=9999).contains(&y) {
+    Some(y)
+  } else {
+    None
+  }
+}
+
+/// Howard Hinnant's civil-date to days-since-Unix-epoch algorithm.
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+  if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    return None;
+  }
+  let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+  let max_day = match month {
+    2 if is_leap => 29,
+    2 => 28,
+    4 | 6 | 9 | 11 => 30,
+    _ => 31,
+  };
+  if day > max_day {
+    return None;
+  }
+  let y = year - i64::from(month <= 2);
+  let era = y.div_euclid(400);
+  let yoe = y.rem_euclid(400);
+  let m = i64::from(month);
+  let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(day) - 1;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  Some(era * 146_097 + doe - 719_468)
 }
 
 #[derive(Default)]
@@ -201,4 +331,64 @@ fn linear_interpolation(x0: f64, y0: f64, x1: f64, y1: f64, x: f64) -> f64 {
     return y0;
   }
   y0 + (x - x0) * (y1 - y0) / (x1 - x0)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn parses_all_three_rfc9110_http_date_formats() {
+    // Sun, 06 Nov 1994 08:49:37 GMT == 784_111_777
+    let expected = 784_111_777.0;
+    let imf = parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT");
+    let rfc850 = parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT");
+    let asctime = parse_http_date("Sun Nov  6 08:49:37 1994");
+    assert_eq!(imf, Some(expected));
+    assert_eq!(rfc850, Some(expected));
+    assert_eq!(asctime, Some(expected));
+
+    // Leap day valid in 2024, invalid in 2023.
+    assert!(parse_http_date("Thu, 29 Feb 2024 12:00:00 GMT").is_some());
+    assert!(parse_http_date("Wed, 29 Feb 2023 12:00:00 GMT").is_none());
+    // Invalid / non-date Expires values.
+    assert!(parse_http_date("0").is_none());
+    assert!(parse_http_date("-1").is_none());
+    assert!(parse_http_date("not-a-date").is_none());
+  }
+
+  #[test]
+  fn expires_header_computes_real_ttl_against_date_header() {
+    let make_req = |expires: &str| NetworkRequest {
+      url: "https://site.example/app.js".into(),
+      status_code: 200,
+      resource_type: "Script".into(),
+      protocol: "h2".into(),
+      encoded_data_length: 50_000,
+      response_headers: vec![
+        ("Date".into(), "Wed, 01 Jan 2025 00:00:00 GMT".into()),
+        ("Expires".into(), expires.into()),
+      ],
+      ..Default::default()
+    };
+
+    // 1-hour TTL -> flagged with wasted bytes and structured fields.
+    let short_insight = run(&[make_req("Wed, 01 Jan 2025 01:00:00 GMT")], None);
+    assert_eq!(short_insight.severity, Severity::Fail);
+    assert_eq!(short_insight.items.len(), 1);
+    assert_eq!(
+      short_insight.items[0].url.as_deref(),
+      Some("https://site.example/app.js")
+    );
+    assert!(short_insight.items[0].wasted_bytes.is_some_and(|b| b > 0.0));
+
+    // 1-year TTL -> passes (>= 30 days).
+    let long_insight = run(&[make_req("Thu, 01 Jan 2026 00:00:00 GMT")], None);
+    assert_eq!(long_insight.severity, Severity::Pass);
+    assert!(long_insight.items.is_empty());
+
+    // Already-expired date -> treated as explicit opt-out (TTL 0).
+    let expired_insight = run(&[make_req("Tue, 31 Dec 2024 00:00:00 GMT")], None);
+    assert_eq!(expired_insight.severity, Severity::Pass);
+  }
 }

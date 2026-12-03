@@ -180,7 +180,9 @@ pub(super) fn build_retainers(snapshot: &Snapshot) -> (Vec<usize>, Vec<usize>, V
     *start = next_slot;
     // The slice's first slot holds its own remaining count while it
     // fills, which is what lets this run without a second array.
-    retaining_nodes[next_slot] = arrivals;
+    if arrivals > 0 {
+      retaining_nodes[next_slot] = arrivals;
+    }
     next_slot += arrivals;
   }
   first_retainer_index[node_count] = retaining_nodes.len();
@@ -463,7 +465,11 @@ pub(super) fn dominators_and_retained_sizes(
   } = numbering;
 
   let mut ancestor = vec![0usize; length];
-  let mut bucket: Vec<Vec<usize>> = vec![Vec::new(); length];
+  // Intrusive singly-linked lists replace `Vec<Vec<usize>>`: each vertex
+  // enters at most one semidominator bucket over the entire pass, so two
+  // flat arrays eliminate per-node heap allocations.
+  let mut bucket_head = vec![usize::MAX; length];
+  let mut bucket_next = vec![usize::MAX; length];
   let mut dom = vec![0usize; length];
   let mut compression_stack = vec![0usize; length];
   let root_vertex = root + 1;
@@ -490,17 +496,22 @@ pub(super) fn dominators_and_retained_sizes(
       semi[target] = semi[root_vertex];
     }
 
-    bucket[vertex[semi[target]]].push(target);
+    let semi_vertex = vertex[semi[target]];
+    bucket_next[target] = bucket_head[semi_vertex];
+    bucket_head[semi_vertex] = target;
     ancestor[target] = parent[target];
 
-    let pending = std::mem::take(&mut bucket[parent[target]]);
-    for deferred in pending {
+    let mut deferred = std::mem::replace(&mut bucket_head[parent[target]], usize::MAX);
+    while deferred != usize::MAX {
+      let next = bucket_next[deferred];
+      bucket_next[deferred] = usize::MAX;
       let candidate = evaluate(deferred, &mut ancestor, &mut label, &semi, &mut compression_stack);
       dom[deferred] = if semi[candidate] < semi[deferred] {
         candidate
       } else {
         parent[target]
       };
+      deferred = next;
     }
   }
 
@@ -687,4 +698,90 @@ fn distance_filter<'a>(
   }
 
   true
+}
+
+#[cfg(test)]
+mod tests {
+  use super::build_retainers;
+  use crate::{Analysis, Snapshot};
+
+  fn minimal_snapshot_json(node_count: usize, edge_count: usize, nodes: &[u64], edges: &[u64]) -> String {
+    serde_json::json!({
+      "snapshot": {
+        "meta": {
+          "node_fields": ["type", "name", "id", "self_size", "edge_count", "detachedness"],
+          "node_types": [
+            ["hidden", "array", "string", "object", "code", "closure", "regexp", "number", "native", "synthetic"],
+            "string",
+            "number",
+            "number",
+            "number",
+            "number"
+          ],
+          "edge_fields": ["type", "name_or_index", "to_node"],
+          "edge_types": [
+            ["context", "element", "property", "internal", "hidden", "shortcut", "weak"],
+            "string_or_number",
+            "node"
+          ]
+        },
+        "node_count": node_count,
+        "edge_count": edge_count
+      },
+      "nodes": nodes,
+      "edges": edges,
+      "strings": ["", "(root)", "Window", "Orphan", "child"]
+    })
+    .to_string()
+  }
+
+  #[test]
+  fn build_retainers_handles_last_node_with_zero_incoming_edges() -> crate::Result<()> {
+    // 3 nodes (6 fields each):
+    //   0: synthetic "(root)" -> 1 edge pointing to node 1 (index 6)
+    //   1: object "Window"    -> 0 edges
+    //   2: object "Orphan"    -> 0 edges, 0 incoming retainers (last node)
+    let nodes = [
+      9, 1, 1, 0, 1, 0, // node 0
+      3, 2, 3, 64, 0, 0, // node 1
+      3, 3, 5, 32, 0, 0, // node 2 (last node, 0 retainers)
+    ];
+    let edges = [
+      2, 4, 6, // property "child" -> node 1
+    ];
+    let text = minimal_snapshot_json(3, 1, &nodes, &edges);
+    let snapshot = Snapshot::parse(&text)?;
+
+    let (retaining_nodes, retaining_edges, first_retainer_index) = build_retainers(&snapshot);
+    assert_eq!(retaining_nodes, vec![0]);
+    assert_eq!(retaining_edges, vec![0]);
+    assert_eq!(first_retainer_index, vec![0, 0, 1, 1]);
+
+    // Full analysis pipeline must also complete without panicking.
+    let analysis = Analysis::new(snapshot);
+    assert_eq!(analysis.dominators.len(), 3);
+    assert_eq!(analysis.retained_size(1), 64);
+    assert_eq!(analysis.retained_size(2), 32);
+    Ok(())
+  }
+
+  #[test]
+  fn build_retainers_handles_zero_edges_snapshot() -> crate::Result<()> {
+    let nodes = [
+      9, 1, 1, 0, 0, 0, // node 0
+      3, 3, 5, 48, 0, 0, // node 1
+    ];
+    let text = minimal_snapshot_json(2, 0, &nodes, &[]);
+    let snapshot = Snapshot::parse(&text)?;
+
+    let (retaining_nodes, retaining_edges, first_retainer_index) = build_retainers(&snapshot);
+    assert_eq!(retaining_nodes.len(), 0);
+    assert_eq!(retaining_edges.len(), 0);
+    assert_eq!(first_retainer_index, vec![0, 0, 0]);
+
+    let analysis = Analysis::new(snapshot);
+    assert_eq!(analysis.dominators.len(), 2);
+    assert_eq!(analysis.retained_size(1), 48);
+    Ok(())
+  }
 }

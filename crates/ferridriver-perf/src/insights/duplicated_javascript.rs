@@ -58,16 +58,19 @@ pub fn run(scripts: &[Script], lantern: Option<&crate::lantern::Context>) -> Ins
     for url in urls.iter().skip(1).filter(|url| **url != "(inline)") {
       *wasted_by_url.entry(url).or_default() += len_to_f64(content.len());
     }
-    items.push(Item {
-      label: format!(
-        "{} bytes shipped {} times: {}",
-        content.len(),
-        urls.len(),
-        urls.join(", ")
-      ),
-      value: count_to_f64(wasted),
-      unit: "bytes",
-    });
+    items.push(
+      Item::new(
+        format!(
+          "{} bytes shipped {} times: {}",
+          content.len(),
+          urls.len(),
+          urls.join(", ")
+        ),
+        count_to_f64(wasted),
+        "bytes",
+      )
+      .with_wasted_bytes(count_to_f64(wasted)),
+    );
   }
 
   items.sort_by(|a, b| b.value.total_cmp(&a.value));

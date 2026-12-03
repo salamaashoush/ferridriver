@@ -75,10 +75,13 @@ pub fn run(requests: &[NetworkRequest], document_url: &str, lantern: Option<&cra
   let items: Vec<Item> = longest
     .iter()
     .enumerate()
-    .map(|(depth, index)| Item {
-      label: format!("{}{}", "  ".repeat(depth), requests[*index].url),
-      value: micros_to_ms(requests[*index].end_time - requests[*index].start_time),
-      unit: "ms",
+    .map(|(depth, index)| {
+      Item::new(
+        format!("{}{}", "  ".repeat(depth), requests[*index].url),
+        micros_to_ms(requests[*index].end_time - requests[*index].start_time),
+        "ms",
+      )
+      .with_url(requests[*index].url.clone())
     })
     .collect();
 

@@ -1594,6 +1594,7 @@ dependencies = [
  "ferridriver-error",
  "ferridriver-heap",
  "ferridriver-install",
+ "ferridriver-perf",
  "ferridriver-process",
  "ferridriver-trace",
  "ferridriver-transport",

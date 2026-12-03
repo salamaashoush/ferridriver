@@ -13,7 +13,14 @@ mod classify;
 mod context;
 mod graph;
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use rustc_hash::FxHashMap;
+
 use crate::format::Snapshot;
+use crate::query::Aggregate;
 use classify::{
   InterfaceIndex, apply_interface_definitions, calculate_object_names, infer_interface_definitions, is_plain_js_object,
 };
@@ -82,6 +89,10 @@ pub struct Analysis {
   pub native_context: Vec<i64>,
   /// The native contexts themselves, in node order.
   pub native_context_ordinals: Vec<usize>,
+  /// Lazy `node_id -> ordinal` index for O(1) lookups via [`Analysis::ordinal_for_id`].
+  pub(crate) id_to_ordinal: OnceLock<FxHashMap<u64, usize>>,
+  /// Lazy cache of unfiltered class aggregates, shared across repeated queries.
+  pub(crate) cached_aggregates: OnceLock<BTreeMap<String, Aggregate>>,
 }
 
 impl Analysis {
@@ -140,6 +151,8 @@ impl Analysis {
       interfaces,
       native_context,
       native_context_ordinals,
+      id_to_ordinal: OnceLock::new(),
+      cached_aggregates: OnceLock::new(),
     }
   }
 
@@ -233,15 +246,22 @@ impl Analysis {
   /// reader nothing, so it is named after the properties it carries.
   #[must_use]
   pub fn node_name(&self, ordinal: usize) -> String {
+    self.node_name_cow(ordinal).into_owned()
+  }
+
+  /// Borrowed variant of [`Analysis::node_name`], avoiding allocation for
+  /// every node except concatenated strings and plain `Object` shapes.
+  #[must_use]
+  pub fn node_name_cow(&self, ordinal: usize) -> Cow<'_, str> {
     let snapshot = &self.snapshot;
     let kind = snapshot.node_type(ordinal);
     if kind == snapshot.node_types.cons_string {
-      return self.cons_string_name(ordinal);
+      return Cow::Owned(self.cons_string_name(ordinal));
     }
     if kind == snapshot.node_types.object && snapshot.raw_node_name(ordinal) == "Object" {
-      return self.plain_object_name(ordinal);
+      return Cow::Owned(self.plain_object_name(ordinal));
     }
-    snapshot.raw_node_name(ordinal).to_string()
+    Cow::Borrowed(snapshot.raw_node_name(ordinal))
   }
 
   /// Assemble a concatenated string from its pieces.

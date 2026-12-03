@@ -31,10 +31,8 @@ pub fn run(renderer: &Renderer) -> Insight {
 
   let mut items: Vec<Item> = by_function
     .into_iter()
-    .map(|(function, (total_ms, count))| Item {
-      label: format!("{function} x{count}"),
-      value: total_ms,
-      unit: "ms",
+    .map(|(function, (total_ms, count))| {
+      Item::new(format!("{function} x{count}"), total_ms, "ms").with_wasted_ms(total_ms)
     })
     .collect();
   items.sort_by(|a, b| b.value.total_cmp(&a.value));

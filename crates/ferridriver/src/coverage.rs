@@ -44,6 +44,76 @@ pub struct JsCoverageEntry {
   pub functions: Vec<Value>,
 }
 
+impl JsCoverageEntry {
+  /// Total byte length of the script.
+  ///
+  /// Uses `source.len()` when the script source was captured, falling back to
+  /// the maximum `endOffset` reported across `functions` ranges otherwise.
+  #[must_use]
+  pub fn total_bytes(&self) -> usize {
+    if let Some(ref source) = self.source {
+      return source.len();
+    }
+    let max_end = self
+      .collect_ranges()
+      .into_iter()
+      .map(|(_, end, _)| end)
+      .max()
+      .unwrap_or(0);
+    usize::try_from(max_end).unwrap_or(usize::MAX)
+  }
+
+  /// Number of executed (used) bytes, computed by flattening V8's nested
+  /// `FunctionCoverage` byte ranges so inner `count == 0` blocks punch holes
+  /// out of outer executed functions and inner executed closures reclaim them.
+  #[must_use]
+  pub fn used_bytes(&self) -> usize {
+    let total = self.total_bytes();
+    if total == 0 {
+      return 0;
+    }
+    let total_u64 = u64::try_from(total).unwrap_or(u64::MAX);
+    let nested = self.collect_ranges();
+    if nested.is_empty() {
+      return 0;
+    }
+    let used: u64 = flatten_used_ranges(nested, 1)
+      .into_iter()
+      .map(|r| {
+        let start = r.start.min(total_u64);
+        let end = r.end.min(total_u64);
+        end.saturating_sub(start)
+      })
+      .sum();
+    usize::try_from(used).unwrap_or(total).min(total)
+  }
+
+  /// Number of unexecuted (unused) bytes: `total_bytes() - used_bytes()`.
+  #[must_use]
+  pub fn unused_bytes(&self) -> usize {
+    self.total_bytes().saturating_sub(self.used_bytes())
+  }
+
+  fn collect_ranges(&self) -> Vec<(u64, u64, u64)> {
+    let mut nested = Vec::new();
+    for func in &self.functions {
+      for range in func.get("ranges").and_then(Value::as_array).into_iter().flatten() {
+        let (Some(start), Some(end), Some(count)) = (
+          range.get("startOffset").and_then(Value::as_u64),
+          range.get("endOffset").and_then(Value::as_u64),
+          range.get("count").and_then(Value::as_u64),
+        ) else {
+          continue;
+        };
+        if end > start {
+          nested.push((start, end, count));
+        }
+      }
+    }
+    nested
+  }
+}
+
 /// A used range of a stylesheet, as offsets into its text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct CoverageRange {
@@ -58,6 +128,65 @@ pub struct CssCoverageEntry {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub text: Option<String>,
   pub ranges: Vec<CoverageRange>,
+}
+
+impl CssCoverageEntry {
+  /// Total byte length of the stylesheet.
+  ///
+  /// Uses `text.len()` when stylesheet text was captured, falling back to the
+  /// maximum `end` offset in `ranges` otherwise.
+  #[must_use]
+  pub fn total_bytes(&self) -> usize {
+    if let Some(ref text) = self.text {
+      return text.len();
+    }
+    let max_end = self.ranges.iter().map(|r| r.end).max().unwrap_or(0);
+    usize::try_from(max_end).unwrap_or(usize::MAX)
+  }
+
+  /// Number of used bytes across `ranges`, safely merging any overlapping or
+  /// unsorted intervals and clamping to [`Self::total_bytes`].
+  #[must_use]
+  pub fn used_bytes(&self) -> usize {
+    let total = self.total_bytes();
+    if total == 0 || self.ranges.is_empty() {
+      return 0;
+    }
+    let total_u64 = u64::try_from(total).unwrap_or(u64::MAX);
+    let mut intervals: Vec<(u64, u64)> = self
+      .ranges
+      .iter()
+      .filter_map(|r| {
+        let start = r.start.min(total_u64);
+        let end = r.end.min(total_u64);
+        (end > start).then_some((start, end))
+      })
+      .collect();
+    if intervals.is_empty() {
+      return 0;
+    }
+    intervals.sort_unstable_by_key(|&(start, end)| (start, end));
+    let mut used: u64 = 0;
+    let mut cur_start = intervals[0].0;
+    let mut cur_end = intervals[0].1;
+    for &(start, end) in intervals.iter().skip(1) {
+      if start <= cur_end {
+        cur_end = cur_end.max(end);
+      } else {
+        used = used.saturating_add(cur_end - cur_start);
+        cur_start = start;
+        cur_end = end;
+      }
+    }
+    used = used.saturating_add(cur_end - cur_start);
+    usize::try_from(used).unwrap_or(total).min(total)
+  }
+
+  /// Number of unused bytes in the stylesheet: `total_bytes() - used_bytes()`.
+  #[must_use]
+  pub fn unused_bytes(&self) -> usize {
+    self.total_bytes().saturating_sub(self.used_bytes())
+  }
 }
 
 /// What a coverage run has collected so far, filled from event callbacks.
@@ -439,10 +568,20 @@ impl Coverage {
 /// rule ranges flattened into the disjoint ranges where the innermost
 /// rule was used, dropping ranges of one character or less.
 fn disjoint_ranges(nested: Vec<(u64, u64, u64)>) -> Vec<CoverageRange> {
+  flatten_used_ranges(nested, 2)
+}
+
+/// Flatten nested `(start, end, count)` intervals into disjoint ranges where
+/// the innermost covering interval has `count > 0`, retaining ranges whose
+/// byte length is at least `min_len`.
+fn flatten_used_ranges(nested: Vec<(u64, u64, u64)>, min_len: u64) -> Vec<CoverageRange> {
   // (offset, is_end, length, count)
   let mut points: Vec<(u64, bool, u64, u64)> = Vec::with_capacity(nested.len() * 2);
   for (start, end, count) in nested {
-    let length = end.saturating_sub(start);
+    if end <= start {
+      continue;
+    }
+    let length = end - start;
     points.push((start, false, length, count));
     points.push((end, true, length, count));
   }
@@ -453,11 +592,12 @@ fn disjoint_ranges(nested: Vec<(u64, u64, u64)>) -> Vec<CoverageRange> {
       .then_with(|| b.1.cmp(&a.1))
       .then_with(|| {
         if a.1 {
-          // Two ends: the shorter range closes first.
-          a.2.cmp(&b.2)
+          // Two ends: shorter range closes first; for equal spans higher count closes first.
+          a.2.cmp(&b.2).then_with(|| b.3.cmp(&a.3))
         } else {
-          // Two starts: the longer range opens first.
-          b.2.cmp(&a.2)
+          // Two starts: longer range opens first; for equal spans lower count opens first
+          // so a non-zero count sits on top of the stack.
+          b.2.cmp(&a.2).then_with(|| a.3.cmp(&b.3))
         }
       })
   });
@@ -481,7 +621,7 @@ fn disjoint_ranges(nested: Vec<(u64, u64, u64)>) -> Vec<CoverageRange> {
       stack.push(count);
     }
   }
-  results.retain(|range| range.end - range.start > 1);
+  results.retain(|range| range.end.saturating_sub(range.start) >= min_len);
   results
 }
 
@@ -505,5 +645,101 @@ mod tests {
       ]
     );
     assert!(disjoint_ranges(vec![(5, 6, 1)]).is_empty(), "one character is dropped");
+  }
+
+  #[test]
+  fn js_coverage_entry_computes_nested_used_and_unused_bytes() {
+    // 100-byte script:
+    // - top-level [0, 100) executed (count 1)
+    // - unused function [20, 60) not executed (count 0), EXCEPT nested closure [30, 40) executed (count 3)
+    // - function [70, 90) executed (count 2) with dead branch [75, 85) (count 0)
+    // Unused intervals: [20, 30) = 10, [40, 60) = 20, [75, 85) = 10 => 40 unused, 60 used.
+    let entry = JsCoverageEntry {
+      url: "https://example.test/app.js".into(),
+      script_id: "1".into(),
+      source: Some("a".repeat(100)),
+      functions: vec![
+        json!({
+          "functionName": "",
+          "isBlockCoverage": true,
+          "ranges": [{ "startOffset": 0, "endOffset": 100, "count": 1 }]
+        }),
+        json!({
+          "functionName": "unusedOuter",
+          "isBlockCoverage": true,
+          "ranges": [
+            { "startOffset": 20, "endOffset": 60, "count": 0 },
+            { "startOffset": 30, "endOffset": 40, "count": 3 }
+          ]
+        }),
+        json!({
+          "functionName": "withDeadBranch",
+          "isBlockCoverage": true,
+          "ranges": [
+            { "startOffset": 70, "endOffset": 90, "count": 2 },
+            { "startOffset": 75, "endOffset": 85, "count": 0 }
+          ]
+        }),
+      ],
+    };
+    assert_eq!(entry.total_bytes(), 100);
+    assert_eq!(entry.used_bytes(), 60);
+    assert_eq!(entry.unused_bytes(), 40);
+
+    // Without source text, total_bytes falls back to max endOffset.
+    let no_source = JsCoverageEntry {
+      url: "https://example.test/chunk.js".into(),
+      script_id: "2".into(),
+      source: None,
+      functions: vec![json!({
+        "functionName": "",
+        "ranges": [
+          { "startOffset": 0, "endOffset": 80, "count": 1 },
+          { "startOffset": 50, "endOffset": 80, "count": 0 }
+        ]
+      })],
+    };
+    assert_eq!(no_source.total_bytes(), 80);
+    assert_eq!(no_source.used_bytes(), 50);
+    assert_eq!(no_source.unused_bytes(), 30);
+
+    // Script with zero functions executed is 100% unused.
+    let never_run = JsCoverageEntry {
+      url: "https://example.test/lazy.js".into(),
+      script_id: "3".into(),
+      source: Some("x".repeat(42)),
+      functions: Vec::new(),
+    };
+    assert_eq!(never_run.total_bytes(), 42);
+    assert_eq!(never_run.used_bytes(), 0);
+    assert_eq!(never_run.unused_bytes(), 42);
+  }
+
+  #[test]
+  fn css_coverage_entry_computes_total_used_and_unused_bytes() {
+    let entry = CssCoverageEntry {
+      url: "https://example.test/site.css".into(),
+      text: Some("b".repeat(200)),
+      // Deliberately unsorted and overlapping ranges: [10, 40) U [30, 60) = [10, 60) (50 bytes)
+      // plus [100, 125) (25 bytes) => 75 used, 125 unused.
+      ranges: vec![
+        CoverageRange { start: 100, end: 125 },
+        CoverageRange { start: 10, end: 40 },
+        CoverageRange { start: 30, end: 60 },
+      ],
+    };
+    assert_eq!(entry.total_bytes(), 200);
+    assert_eq!(entry.used_bytes(), 75);
+    assert_eq!(entry.unused_bytes(), 125);
+
+    // Missing text falls back to max range end.
+    let no_text = CssCoverageEntry {
+      url: "https://example.test/inline.css".into(),
+      text: None,
+      ranges: vec![CoverageRange { start: 20, end: 50 }],
+    };
+    assert_eq!(no_text.total_bytes(), 50);
+    assert_eq!(no_text.used_bytes(), 30);
+    assert_eq!(no_text.unused_bytes(), 20);
   }
 }

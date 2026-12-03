@@ -56,13 +56,18 @@ pub fn run(timings: &[SelectorTiming]) -> Insight {
   let mut items: Vec<Item> = timings
     .iter()
     .filter(|t| t.elapsed_us >= SLOW_SELECTOR_THRESHOLD_US)
-    .map(|t| Item {
-      label: format!(
-        "{} ({} attempts, {} matches)",
-        t.selector, t.match_attempts, t.match_count
-      ),
-      value: micros_to_ms(t.elapsed_us),
-      unit: "ms",
+    .map(|t| {
+      let ms = micros_to_ms(t.elapsed_us);
+      Item::new(
+        format!(
+          "{} ({} attempts, {} matches)",
+          t.selector, t.match_attempts, t.match_count
+        ),
+        ms,
+        "ms",
+      )
+      .with_selector(t.selector.clone())
+      .with_wasted_ms(ms)
     })
     .collect();
   items.sort_by(|a, b| b.value.total_cmp(&a.value));

@@ -34,6 +34,7 @@ const MAX_ITERATIONS: usize = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
+  Unreachable,
   NotReady,
   Ready,
   InProgress,
@@ -53,9 +54,14 @@ struct Timing {
 }
 
 /// What one simulation run changes as it goes.
+///
+/// Indexed densely by `NodeId` (`0..graph.nodes.len()`) so the hot event
+/// loop avoids hash lookups, per-iteration allocations, and `Timing` clones.
 struct Run {
-  state: FxHashMap<NodeId, State>,
-  timings: FxHashMap<NodeId, Timing>,
+  state: Vec<State>,
+  timings: Vec<Timing>,
+  active_cpu: usize,
+  active_network: usize,
   pool: ConnectionPool,
   dns: DnsCache,
 }
@@ -121,120 +127,118 @@ impl<'a> Simulator<'a> {
       });
     }
 
+    let mut state = vec![State::Unreachable; graph.nodes.len()];
+    for &node in &reachable {
+      state[node] = State::NotReady;
+    }
     let mut run = Run {
-      state: reachable.iter().map(|n| (*n, State::NotReady)).collect(),
-      timings: FxHashMap::default(),
+      state,
+      timings: vec![Timing::default(); graph.nodes.len()],
+      active_cpu: 0,
+      active_network: 0,
       pool: ConnectionPool::new(self.facts, self.analysis, self.rtt, self.throughput),
       dns: DnsCache::new(self.rtt),
     };
     let mut total_elapsed = 0.0f64;
+    let mut ready: Vec<NodeId> = Vec::new();
+    let mut in_progress: Vec<NodeId> = Vec::new();
+    let mut completed: Vec<NodeId> = Vec::new();
 
-    run.mark_ready_if_possible(graph, graph.root, total_elapsed);
+    run.mark_ready_if_possible(graph, graph.root, total_elapsed, &mut ready);
 
     for iteration in 0.. {
       if iteration > MAX_ITERATIONS {
         return Err(SimulationError::TooManyIterations);
       }
-      let ready: Vec<NodeId> = ordered(&run.state, State::Ready, graph, self.facts);
-      if ready.is_empty() && !run.state.values().any(|s| *s == State::InProgress) {
+      if ready.is_empty() && in_progress.is_empty() {
         break;
       }
 
-      for node in ready {
-        self.start_if_possible(graph, node, total_elapsed, &mut run);
+      sort_ready(&mut ready, graph, self.facts);
+      for &node in &ready {
+        self.start_if_possible(graph, node, total_elapsed, &mut run, &mut in_progress);
       }
-      let in_progress: Vec<NodeId> = run
-        .state
-        .iter()
-        .filter(|(_, s)| **s == State::InProgress)
-        .map(|(n, _)| *n)
-        .collect();
+      ready.retain(|&node| run.state[node] == State::Ready);
+
       if in_progress.is_empty() {
         return Err(SimulationError::Stalled);
       }
 
       // Every in-flight request shares the link.
-      let in_flight = in_progress
-        .iter()
-        .filter(|n| matches!(graph.nodes[**n].kind, NodeKind::Network(_)))
-        .count();
-      if in_flight > 0 {
+      if run.active_network > 0 {
         run
           .pool
-          .set_shared_throughput(self.throughput / crate::units::len_to_f64(in_flight));
+          .set_shared_throughput(self.throughput / crate::units::len_to_f64(run.active_network));
       }
 
-      let minimum = in_progress
-        .iter()
-        .map(|node| self.estimate_time_remaining(graph, *node, &mut run))
-        .fold(f64::INFINITY, f64::min);
+      let mut minimum = f64::INFINITY;
+      for &node in &in_progress {
+        let est = self.estimate_time_remaining(graph, node, &mut run);
+        if est < minimum {
+          minimum = est;
+        }
+      }
       if !minimum.is_finite() {
         return Err(SimulationError::TooManyIterations);
       }
       total_elapsed += minimum;
 
-      for node in in_progress {
-        self.advance(graph, node, minimum, total_elapsed, &mut run);
+      completed.clear();
+      for &node in &in_progress {
+        if self.advance(graph, node, minimum, total_elapsed, &mut run) {
+          completed.push(node);
+        }
       }
-      // A completed node may have unblocked others.
-      for node in graph.reachable() {
-        if run.state.get(&node) == Some(&State::NotReady) {
-          run.mark_ready_if_possible(graph, node, total_elapsed);
+      in_progress.retain(|&node| run.state[node] == State::InProgress);
+
+      // A completed node may have unblocked its dependents.
+      for &node in &completed {
+        for &dependent in &graph.dependents[node] {
+          if run.state[dependent] == State::NotReady {
+            run.mark_ready_if_possible(graph, dependent, total_elapsed, &mut ready);
+          }
         }
       }
     }
 
+    let mut node_timings = FxHashMap::with_capacity_and_hasher(reachable.len(), rustc_hash::FxBuildHasher);
+    for node in reachable {
+      let t = &run.timings[node];
+      node_timings.insert(node, (t.start_time, t.end_time));
+    }
+
     Ok(SimulationResult {
       time_ms: total_elapsed,
-      node_timings: run
-        .timings
-        .into_iter()
-        .map(|(node, t)| (node, (t.start_time, t.end_time)))
-        .collect(),
+      node_timings,
     })
   }
 
-  fn start_if_possible(&self, graph: &Graph, node: NodeId, now: f64, run: &mut Run) {
-    let start = |run: &mut Run| {
-      run.state.insert(node, State::InProgress);
-      let timing = run.timings.entry(node).or_default();
-      timing.start_time = now;
-    };
-
+  fn start_if_possible(&self, graph: &Graph, node: NodeId, now: f64, run: &mut Run, in_progress: &mut Vec<NodeId>) {
     match graph.nodes[node].kind {
       // One main thread, so one CPU task at a time.
       NodeKind::Cpu { .. } => {
-        if !run
-          .state
-          .iter()
-          .any(|(n, s)| *s == State::InProgress && matches!(graph.nodes[*n].kind, NodeKind::Cpu { .. }))
-        {
-          start(run);
+        if run.active_cpu == 0 {
+          run.start(graph, node, now, in_progress);
         }
       },
       NodeKind::Network(request) => {
         let fact = &self.facts[request];
         if fact.delivery.is_connectionless() {
-          start(run);
+          run.start(graph, node, now, in_progress);
           return;
         }
-        let active = run
-          .state
-          .iter()
-          .filter(|(n, s)| **s == State::InProgress && matches!(graph.nodes[**n].kind, NodeKind::Network(_)))
-          .count();
-        if active >= MAXIMUM_CONCURRENT_REQUESTS {
+        if run.active_network >= MAXIMUM_CONCURRENT_REQUESTS {
           return;
         }
         if run.pool.acquire(request).is_some() {
-          start(run);
+          run.start(graph, node, now, in_progress);
         }
       },
     }
   }
 
   fn estimate_time_remaining(&self, graph: &Graph, node: NodeId, run: &mut Run) -> f64 {
-    let timing = run.timings.entry(node).or_default().clone();
+    let timing = &mut run.timings[node];
     let estimated = match graph.nodes[node].kind {
       NodeKind::Cpu {
         duration_us,
@@ -279,14 +283,14 @@ impl<'a> Simulator<'a> {
       },
     };
     let estimated = estimated + timing.time_elapsed_overshoot;
-    run.timings.entry(node).or_default().estimated_time_elapsed = estimated;
+    timing.estimated_time_elapsed = estimated;
     estimated
   }
 
-  fn advance(&self, graph: &Graph, node: NodeId, period: f64, now: f64, run: &mut Run) {
-    let timing = run.timings.entry(node).or_default().clone();
+  fn advance(&self, graph: &Graph, node: NodeId, period: f64, now: f64, run: &mut Run) -> bool {
+    let estimated = run.timings[node].estimated_time_elapsed;
     // The node whose estimate set the period is the one that finishes.
-    let finished = (timing.estimated_time_elapsed - period).abs() < f64::EPSILON;
+    let finished = (estimated - period).abs() < f64::EPSILON;
 
     let connectionless = match graph.nodes[node].kind {
       NodeKind::Cpu { .. } => true,
@@ -298,17 +302,18 @@ impl<'a> Simulator<'a> {
 
     if connectionless {
       if finished {
-        run.complete(node, now);
-      } else {
-        run.timings.entry(node).or_default().time_elapsed += period;
+        run.complete(graph, node, now);
+        return true;
       }
-      return;
+      run.timings[node].time_elapsed += period;
+      return false;
     }
 
     let NodeKind::Network(request) = graph.nodes[node].kind else {
-      return;
+      return false;
     };
     let fact = &self.facts[request];
+    let timing = &mut run.timings[node];
     let dns_time = run.dns.time_until_resolution(&fact.host, timing.start_time, true);
     let remaining = crate::units::count_to_f64(fact.transfer_size) - timing.bytes_downloaded;
     let calculation = run.pool.active(request).simulate_download_until(
@@ -327,37 +332,52 @@ impl<'a> Simulator<'a> {
 
     if finished {
       run.pool.release(request);
-      run.complete(node, now);
+      run.complete(graph, node, now);
+      true
     } else {
-      let timing = run.timings.entry(node).or_default();
       timing.time_elapsed += calculation.time_elapsed;
       timing.time_elapsed_overshoot += calculation.time_elapsed - period;
       timing.bytes_downloaded += calculation.bytes_downloaded;
+      false
     }
   }
 }
 
 impl Run {
-  fn mark_ready_if_possible(&mut self, graph: &Graph, node: NodeId, now: f64) {
+  fn mark_ready_if_possible(&mut self, graph: &Graph, node: NodeId, now: f64, ready: &mut Vec<NodeId>) {
     if graph.dependencies[node]
       .iter()
-      .all(|d| self.state.get(d) == Some(&State::Complete))
+      .all(|&d| self.state[d] == State::Complete)
     {
-      self.state.insert(node, State::Ready);
-      self.timings.entry(node).or_default().start_time = now;
+      self.state[node] = State::Ready;
+      self.timings[node].start_time = now;
+      ready.push(node);
     }
   }
 
-  fn complete(&mut self, node: NodeId, now: f64) {
-    self.state.insert(node, State::Complete);
-    self.timings.entry(node).or_default().end_time = now;
+  fn start(&mut self, graph: &Graph, node: NodeId, now: f64, in_progress: &mut Vec<NodeId>) {
+    self.state[node] = State::InProgress;
+    self.timings[node].start_time = now;
+    match graph.nodes[node].kind {
+      NodeKind::Cpu { .. } => self.active_cpu += 1,
+      NodeKind::Network(_) => self.active_network += 1,
+    }
+    in_progress.push(node);
+  }
+
+  fn complete(&mut self, graph: &Graph, node: NodeId, now: f64) {
+    self.state[node] = State::Complete;
+    self.timings[node].end_time = now;
+    match graph.nodes[node].kind {
+      NodeKind::Cpu { .. } => self.active_cpu = self.active_cpu.saturating_sub(1),
+      NodeKind::Network(_) => self.active_network = self.active_network.saturating_sub(1),
+    }
   }
 }
 
 /// Ready nodes in the order a browser would start them: by priority,
 /// then by when they were observed to start.
-fn ordered(state: &FxHashMap<NodeId, State>, want: State, graph: &Graph, facts: &[RequestFacts]) -> Vec<NodeId> {
-  let mut nodes: Vec<NodeId> = state.iter().filter(|(_, s)| **s == want).map(|(n, _)| *n).collect();
+fn sort_ready(nodes: &mut [NodeId], graph: &Graph, facts: &[RequestFacts]) {
   nodes.sort_by(|a, b| {
     let key = |node: &NodeId| {
       let penalty = match graph.nodes[*node].kind {
@@ -368,7 +388,6 @@ fn ordered(state: &FxHashMap<NodeId, State>, want: State, graph: &Graph, facts: 
     };
     key(a).total_cmp(&key(b))
   });
-  nodes
 }
 
 /// Lower-priority requests are started later, in round trips.

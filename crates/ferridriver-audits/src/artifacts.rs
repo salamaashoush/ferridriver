@@ -1,19 +1,20 @@
-//! Page-quality audit artifact structs and DOM gatherer.
+//! Page-quality audit artifact structs and single-round-trip DOM gatherer.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use ferridriver_error::{FerriError, Result};
 
 // ── Artifacts ───────────────────────────────────────────────────────────
 
-/// Everything the seven audits read, gathered in one evaluate.
+/// Everything the page-quality audits read, gathered in one evaluate plus
+/// optional main-document response headers and `/robots.txt`.
 ///
 /// Deliberately smaller than Lighthouse's artifacts. Both image audits
 /// discard `isCss` images before looking at anything else, so CSS
 /// background images are never collected; nothing here needs a node's
 /// devtools path, so a CSS selector and a snippet stand in for
 /// `NodeDetails`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Artifacts {
   /// `null` when the document has no doctype at all.
@@ -31,9 +32,21 @@ pub struct Artifacts {
   pub links: Vec<Link>,
   #[serde(default)]
   pub viewport: Viewport,
-  /// The document's own URL, which both anchor audits resolve against.
+  /// The document's own URL, which anchor, canonical, and HTTPS audits resolve against.
   #[serde(default)]
   pub url: String,
+  /// `document.title` gathered from the DOM.
+  #[serde(default)]
+  pub document_title: String,
+  /// Console errors observed on the page (populated by the caller or test harness).
+  #[serde(default)]
+  pub console_errors: Vec<ConsoleErrorArtifact>,
+  /// Subresource URLs loaded or referenced by the page (used by `is-on-https`).
+  #[serde(default)]
+  pub subresource_urls: Vec<String>,
+  /// JSON-LD structured data blocks (`<script type="application/ld+json">`).
+  #[serde(default)]
+  pub structured_data: Vec<StructuredDataArtifact>,
   /// The response that produced the current document. Not gathered from
   /// the page -- nothing page-side can read a status or a response
   /// header -- so `check_page_quality` fills it in from the context's
@@ -42,26 +55,59 @@ pub struct Artifacts {
   #[serde(default)]
   pub main_document: Option<MainDocument>,
   /// `/robots.txt` for the document's origin, fetched only when
-  /// `is-crawlable` is in the run.
+  /// `is-crawlable` or `robots-txt` is in the run.
   #[serde(default)]
   pub robots_txt: Option<RobotsTxt>,
 }
 
-/// The main document's own response, which is where both the status and
-/// `X-Robots-Tag` live.
+/// One browser console error captured during page load or interaction.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsoleErrorArtifact {
+  #[serde(default)]
+  pub message: String,
+  #[serde(default)]
+  pub source: String,
+  #[serde(default)]
+  pub url: String,
+}
+
+/// One structured-data block extracted from the DOM (e.g. JSON-LD).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StructuredDataArtifact {
+  /// Format identifier, e.g. `"json-ld"`.
+  #[serde(default)]
+  pub kind: String,
+  /// Raw text content of the `<script>` tag.
+  #[serde(default)]
+  pub raw: String,
+  #[serde(default)]
+  pub valid_json: bool,
+  #[serde(default)]
+  pub has_context: bool,
+  #[serde(default)]
+  pub has_type: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error: Option<String>,
+}
+
+/// The main document's own response, which is where status codes,
+/// `X-Robots-Tag`, `Link`, `Content-Type`, and security headers live.
 ///
 /// Lighthouse reads it out of the `DevtoolsLog` the same way
 /// (`core/computed/main-resource.js`): the LAST document request whose
 /// URL matches the document's, so a `location.reload()` and a redirect
 /// chain both resolve to the response actually on screen.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MainDocument {
   pub url: String,
   pub status_code: i64,
   /// In wire order, duplicates preserved where the engine preserves
-  /// them: `X-Robots-Tag` is a header a server sends more than once,
-  /// and each copy is its own directive.
+  /// them: `X-Robots-Tag`, `Link`, and `Content-Security-Policy` are
+  /// headers a server may send more than once, and each copy is its own
+  /// directive.
   ///
   /// Gecko joins repeated response headers before `WebDriver` `BiDi`
   /// sees them, so on Firefox a header sent twice arrives as one entry
@@ -74,7 +120,7 @@ pub struct MainDocument {
 
 /// What `/robots.txt` answered, in the shape Lighthouse's `RobotsTxt`
 /// gatherer produces.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RobotsTxt {
   /// `None` when the request could not be made at all.
@@ -86,7 +132,7 @@ pub struct RobotsTxt {
   pub content: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Doctype {
   pub name: String,
@@ -96,21 +142,29 @@ pub struct Doctype {
   pub document_compat_mode: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Meta {
   /// Lowercased, as Lighthouse's gatherer lowercases it.
+  #[serde(default)]
   pub name: String,
+  #[serde(default)]
   pub content: String,
-  /// `is-crawlable` reports the offending element, so a `<meta>` needs
-  /// the same locating pair every other artifact carries.
+  /// Lowercased `http-equiv` attribute (e.g. `content-type`, `content-security-policy`).
+  #[serde(default)]
+  pub http_equiv: String,
+  /// Value of the `charset` attribute, e.g. `utf-8`.
+  #[serde(default)]
+  pub charset: String,
+  /// `is-crawlable` and `viewport` report the offending element, so a
+  /// `<meta>` carries the same locating pair every other artifact carries.
   #[serde(default)]
   pub selector: String,
   #[serde(default)]
   pub snippet: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Anchor {
   /// The resolved `href` property. Empty when it would not resolve.
@@ -134,7 +188,7 @@ pub struct Anchor {
   pub snippet: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Image {
   /// `currentSrc`, so `srcset` and `media` have already been resolved.
@@ -145,14 +199,30 @@ pub struct Image {
   pub displayed_height: f64,
   pub client_rect: Rect,
   /// Absent when the browser's `naturalWidth` cannot be trusted, which
-  /// is any `<picture>` child or anything with a `srcset`.
+  /// is any `<picture>` child or a density-descriptor `srcset`.
   #[serde(default)]
   pub natural_dimensions: Option<Dimensions>,
   pub object_fit: String,
   pub rendering: String,
+  #[serde(default)]
+  pub selector: String,
+  #[serde(default)]
+  pub snippet: String,
+  /// Whether the `alt` attribute is present on the `<img>` element.
+  #[serde(default)]
+  pub has_alt: bool,
+  /// Value of the `alt` attribute (empty string if missing or `alt=""`).
+  #[serde(default)]
+  pub alt: String,
+  /// Value of the `role` attribute.
+  #[serde(default)]
+  pub role: String,
+  /// Whether the element (or an ancestor) carries `aria-hidden="true"`.
+  #[serde(default)]
+  pub aria_hidden: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Rect {
   pub top: f64,
@@ -161,14 +231,14 @@ pub struct Rect {
   pub right: f64,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Dimensions {
   pub width: f64,
   pub height: f64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Input {
   pub r#type: String,
@@ -185,7 +255,7 @@ pub struct Input {
 /// Body links are dropped by the gatherer, matching Lighthouse's
 /// `link.source === 'body'` skip: a canonical outside the head is not
 /// one a crawler honours.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Link {
   pub rel: String,
@@ -196,7 +266,7 @@ pub struct Link {
   pub hreflang: String,
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Viewport {
   pub inner_width: f64,
@@ -213,14 +283,27 @@ pub struct Viewport {
 /// its own remote-value format, which is slower and loses shapes.
 ///
 /// `preventsPaste` is the one thing here that is not a read. Lighthouse
-/// dispatches a cancelable `paste` at every input and sees whether
-/// anything cancelled it, because an attribute cannot tell you that a
-/// listener will call `preventDefault`. A synthetic event carries no
-/// clipboard data and `isTrusted: false`, so a handler that acts on the
-/// pasted text does nothing with it.
-const GATHER: &str = r"
+/// dispatches a cancelable `paste` at every editable input and sees
+/// whether anything cancelled it, because an attribute cannot tell you
+/// that a listener will call `preventDefault`. A synthetic event carries
+/// no clipboard data and `isTrusted: false`, so a handler that acts on
+/// the pasted text does nothing with it.
+const GATHER: &str = r#"
 (() => {
   const MAX_SNIPPET = 200;
+
+  const queryAllDeep = (root, sel) => {
+    const out = [];
+    const walk = (node) => {
+      if (!node || !node.querySelectorAll) return;
+      for (const el of node.querySelectorAll(sel)) out.push(el);
+      for (const el of node.querySelectorAll('*')) {
+        if (el.shadowRoot) walk(el.shadowRoot);
+      }
+    };
+    walk(root);
+    return out;
+  };
 
   const selectorFor = (el) => {
     if (el.id) return '#' + CSS.escape(el.id);
@@ -255,6 +338,8 @@ const GATHER: &str = r"
   const metas = [...document.querySelectorAll('head meta')].map(meta => ({
     name: (meta.name || '').toLowerCase(),
     content: meta.content || '',
+    httpEquiv: (meta.httpEquiv || meta.getAttribute('http-equiv') || '').toLowerCase(),
+    charset: (meta.getAttribute('charset') || '').trim(),
     selector: selectorFor(meta),
     snippet: snippetFor(meta),
   }));
@@ -274,12 +359,12 @@ const GATHER: &str = r"
       const childLang = child.closest('[lang]')?.getAttribute('lang');
       if (!childLang) continue;
       if (!current) { current = childLang; continue; }
-      if (current.split('-')[0] !== childLang.split('-')[0]) return null;
+      if (current.split('-')[0].toLowerCase() !== childLang.split('-')[0].toLowerCase()) return null;
     }
     return current ?? node.closest('[lang]')?.getAttribute('lang') ?? null;
   };
 
-  const anchors = [...document.querySelectorAll('a')].map(a => ({
+  const anchors = queryAllDeep(document, 'a').map(a => ({
     href: a.href ?? '',
     rawHref: a.getAttribute('href') || '',
     name: a.name || '',
@@ -294,22 +379,30 @@ const GATHER: &str = r"
     snippet: snippetFor(a),
   }));
 
-  const images = [...document.querySelectorAll('img')].map(img => {
+  const DENSITY_SRCSET_RE = /\s\d+(?:\.\d+)?x(?:\s*,|\s*$)/;
+  const images = queryAllDeep(document, 'img').map(img => {
     const style = window.getComputedStyle(img);
     const isPicture = !!img.parentElement && img.parentElement.tagName === 'PICTURE';
-    // naturalWidth reports the chosen source, which for a picture or a
-    // srcset is not the one `src` names, so Lighthouse refuses to use it.
-    const trustNatural = !isPicture && !img.srcset;
+    const srcset = img.srcset || '';
+    // Only null out naturalDimensions for <picture> children or density-descriptor
+    // srcsets (e.g. `2x`), preserving width-descriptor srcsets (e.g. `640w`).
+    const trustNatural = !isPicture && !DENSITY_SRCSET_RE.test(srcset);
     const rect = img.getBoundingClientRect();
     return {
       src: img.currentSrc || '',
-      srcset: img.srcset || '',
+      srcset,
       displayedWidth: img.width,
       displayedHeight: img.height,
       clientRect: { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right },
       naturalDimensions: trustNatural ? { width: img.naturalWidth, height: img.naturalHeight } : null,
       objectFit: style.getPropertyValue('object-fit'),
       rendering: style.getPropertyValue('image-rendering'),
+      selector: selectorFor(img),
+      snippet: snippetFor(img),
+      hasAlt: img.hasAttribute('alt'),
+      alt: img.getAttribute('alt') || '',
+      role: img.getAttribute('role') || '',
+      ariaHidden: img.getAttribute('aria-hidden') === 'true' || !!img.closest('[aria-hidden="true"]'),
     };
   });
 
@@ -322,12 +415,65 @@ const GATHER: &str = r"
     hreflang: link.hreflang || '',
   }));
 
-  const inputs = [...document.querySelectorAll('textarea, input, select')].map(el => ({
-    type: el.type || '',
-    preventsPaste: el.readOnly ? null : !el.dispatchEvent(new ClipboardEvent('paste', { cancelable: true })),
-    selector: selectorFor(el),
-    snippet: snippetFor(el),
-  }));
+  const NON_PASTEABLE_TYPES = new Set([
+    'hidden', 'checkbox', 'radio', 'submit', 'button', 'reset', 'image',
+  ]);
+  const inputs = queryAllDeep(document, 'textarea, input, select')
+    .filter(el => !el.disabled && !NON_PASTEABLE_TYPES.has((el.type || '').toLowerCase()))
+    .map(el => {
+      let preventsPaste = null;
+      if (!el.readOnly) {
+        try {
+          preventsPaste = !el.dispatchEvent(new ClipboardEvent('paste', { cancelable: true }));
+        } catch (_) {
+          preventsPaste = null;
+        }
+      }
+      return {
+        type: el.type || '',
+        preventsPaste,
+        selector: selectorFor(el),
+        snippet: snippetFor(el),
+      };
+    });
+
+  const subresourceSet = new Set();
+  try {
+    for (const entry of performance.getEntriesByType('resource')) {
+      if (entry && entry.name) subresourceSet.add(entry.name);
+    }
+  } catch (_) {}
+  for (const el of queryAllDeep(document, 'img[src], script[src], link[href], iframe[src], video[src], audio[src], source[src]')) {
+    const u = el.currentSrc || el.src || el.href || '';
+    if (u) subresourceSet.add(u);
+  }
+
+  const structuredData = [...document.querySelectorAll('script[type="application/ld+json"]')].map(script => {
+    const raw = (script.textContent || '').trim();
+    let validJson = false;
+    let hasContext = false;
+    let hasType = false;
+    let error = null;
+    try {
+      const parsed = JSON.parse(raw);
+      validJson = true;
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      for (const item of items) {
+        if (item && typeof item === 'object') {
+          if ('@context' in item) hasContext = true;
+          if ('@type' in item) hasType = true;
+          if (Array.isArray(item['@graph'])) {
+            for (const g of item['@graph']) {
+              if (g && typeof g === 'object' && '@type' in g) hasType = true;
+            }
+          }
+        }
+      }
+    } catch (e) {
+      error = String(e && e.message ? e.message : e);
+    }
+    return { kind: 'json-ld', raw, validJson, hasContext, hasType, error };
+  });
 
   return JSON.stringify({
     doctype,
@@ -342,9 +488,12 @@ const GATHER: &str = r"
       devicePixelRatio: window.devicePixelRatio,
     },
     url: document.location.href,
+    documentTitle: document.title || '',
+    subresourceUrls: [...subresourceSet],
+    structuredData,
   });
 })
-";
+"#;
 
 /// The single expression that gathers everything.
 #[must_use]

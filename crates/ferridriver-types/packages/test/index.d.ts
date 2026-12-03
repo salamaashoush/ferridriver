@@ -491,6 +491,18 @@ export interface TotpOptions {
  */
 export function totp(secret: string, options?: TotpOptions): string;
 
+/**
+ * ferridriver extension: analyse a Chrome performance trace (raw JSON string,
+ * UTF-8 bytes, the event array returned by `page.stopTracing()`, or a
+ * `{ traceEvents }` object) into Core Web Vitals, Lighthouse v12 Performance
+ * scoring, Lantern simulated projections, main-thread diagnostics, and
+ * DevTools insights.
+ */
+export function analyzeTrace(
+  trace: string | Uint8Array | ArrayBuffer | Array<Record<string, unknown>> | { traceEvents: Array<Record<string, unknown>> },
+  options?: AnalyzeTraceOptions,
+): PerformanceReport;
+
 /** Secondary browser factories, independent of the project's backend. */
 export const chromium: (options?: { transport?: 'pipe' | 'ws' }) => BrowserType;
 export const firefox: () => BrowserType;
@@ -1153,6 +1165,9 @@ export interface ScreenshotOptions extends LocatorScreenshotOptions {
   fullPage?: boolean;
 }
 
+/** Severity tier assigned by axe-core to a failing rule. */
+export type AccessibilityImpact = 'minor' | 'moderate' | 'serious' | 'critical';
+
 /** Options for `page.checkAccessibility`. */
 export interface AccessibilityAuditOptions {
   /** CSS selectors to audit. Omitted or empty audits the whole document. */
@@ -1164,7 +1179,14 @@ export interface AccessibilityAuditOptions {
    * empty runs every rule axe-core has.
    */
   tags?: string[];
+  /** Specific axe-core rule IDs to disable (`rules: { [id]: { enabled: false } }`). */
+  disableRules?: string[];
+  /** Drop violations whose impact is below this minimum threshold. */
+  minImpact?: AccessibilityImpact;
 }
+
+/** Alias of {@link AccessibilityAuditOptions}. */
+export type AccessibilityOptions = AccessibilityAuditOptions;
 
 /** One element a rule had something to say about. */
 export interface AccessibilityNode {
@@ -1179,7 +1201,7 @@ export interface AccessibilityNode {
 export interface AccessibilityRule {
   id: string;
   /** `minor`, `moderate`, `serious` or `critical`. */
-  impact?: string;
+  impact?: string | null;
   help: string;
   helpUrl: string;
   /** Which standards the rule belongs to (`wcag2a`, `best-practice`). */
@@ -1198,22 +1220,36 @@ export interface AccessibilityReport {
   inapplicable: AccessibilityRule[];
   /** The engine that produced this, e.g. `axe-core/4.12.1`. */
   engine: string;
+  /** Weighted 0–100 Lighthouse accessibility category score, or `null` when no rules were decided. */
+  lighthouseScore?: number | null;
 }
+
+/** Lighthouse category for `page.checkPageQuality`. */
+export type PageQualityCategory = 'seo' | 'best-practices';
+
+/** How Lighthouse displays and scores an audit result. */
+export type ScoreDisplayMode = 'binary' | 'informative' | 'not-applicable';
 
 /** Options for `page.checkPageQuality`. */
 export interface PageQualityOptions {
   /**
    * Lighthouse audit ids to run, e.g. `meta-description`. Omitted or
-   * empty runs all ten.
+   * empty runs every audit matching `categories` and not listed in `exclude`.
    */
   only?: string[];
+  /** Audit ids to skip. */
+  exclude?: string[];
+  /** Restrict to specific Lighthouse categories. Empty includes all categories. */
+  categories?: PageQualityCategory[];
+  /** Whether to keep `not-applicable` audits in `report.audits`. Defaults to `true`. */
+  includeNotApplicable?: boolean;
 }
 
 /** One element an audit objected to. */
 export interface PageAuditItem {
   /** A CSS selector locating the element. */
   selector: string;
-  /** The element's opening tag, truncated. */
+  /** The element's opening tag, header, or URL, truncated. */
   snippet: string;
   /**
    * Whatever the audit has to say about this element: the offending
@@ -1226,7 +1262,7 @@ export interface PageAuditItem {
 export interface PageAuditResult {
   /** Lighthouse's own audit id, e.g. `image-aspect-ratio`. */
   id: string;
-  category: 'seo' | 'best-practices';
+  category: PageQualityCategory;
   /** Lighthouse's title for the state this audit is in. */
   title: string;
   passed: boolean;
@@ -1234,18 +1270,300 @@ export interface PageAuditResult {
   explanation?: string | null;
   /** The elements behind a failure, which is the part anyone acts on. */
   items: PageAuditItem[];
+  /** Scoring display mode (`binary`, `informative`, or `not-applicable`). */
+  scoreDisplayMode: ScoreDisplayMode;
+  /** Normalized Lighthouse score (`0.0..=1.0`), omitted for informative/N/A audits. */
+  score?: number;
+  /** Lighthouse category weight for weighted category scoring. */
+  weight: number;
+  /** Documentation URL explaining how to resolve failures. */
+  helpUrl?: string;
+}
+
+/** Aggregate 0–100 Lighthouse category scores computed from a {@link PageQualityReport}. */
+export interface PageQualityScores {
+  seo?: number;
+  bestPractices?: number;
+  /** Advisory 0–100 score across the five security header checks. */
+  security?: number;
+}
+
+/** Counts of audits by verdict bucket. */
+export interface PageQualitySummary {
+  passed: number;
+  failed: number;
+  informative: number;
+  notApplicable: number;
 }
 
 /**
- * What the live-page Lighthouse audits concluded.
- *
- * Eight of the ten read nothing but the DOM. `http-status-code` and
- * `is-crawlable` also read the main document's own response, and are
- * absent from `audits` for a document that arrived without one --
- * `about:blank`, `setContent`, or a page opened outside a context.
+ * Combined verdicts, category scores, and summary counts from running
+ * Lighthouse SEO, Best Practices, and Security header audits.
  */
 export interface PageQualityReport {
   audits: PageAuditResult[];
+  scores: PageQualityScores;
+  summary: PageQualitySummary;
+}
+
+/** Lighthouse scoring and Lantern throttling preset. */
+export type ScoringPreset = 'mobile' | 'desktop';
+
+/** Options for `page.analyzePerformance`. */
+export interface PerformanceOptions {
+  /** Optional URL to navigate to while tracing. */
+  url?: string;
+  /** Reload the current page while tracing when `url` is omitted. Defaults to `false`. */
+  reload?: boolean;
+  /** Lighthouse scoring and Lantern throttling preset. Defaults to `'mobile'`. */
+  preset?: ScoringPreset;
+  /** Collect V8 JS and Blink CSS coverage during the trace for unused code insights. */
+  includeCoverage?: boolean;
+  /** Enable Blink CSS selector statistics during the trace for `SlowCSSSelector`. */
+  includeSelectorStats?: boolean;
+  /** Optional sandbox-writable file path to save the raw Chrome trace JSON bytes to. */
+  saveTracePath?: string;
+  /** Number of `requestAnimationFrame` cycles to wait after load before stopping the trace. Defaults to `2`. */
+  settleFrames?: number;
+  /** Optional custom Chrome trace categories override. */
+  categories?: string[];
+}
+
+/** Per-URL code coverage summary passed to `analyzeTrace`. */
+export interface CoverageEntrySummary {
+  url: string;
+  totalBytes?: number;
+  usedBytes?: number;
+  unusedBytes?: number;
+}
+
+/** Optional JS and CSS coverage data passed to `analyzeTrace`. */
+export interface TraceCoverageData {
+  js?: CoverageEntrySummary[];
+  css?: CoverageEntrySummary[];
+}
+
+/** Options for standalone `analyzeTrace(trace, options?)`. */
+export interface AnalyzeTraceOptions {
+  preset?: ScoringPreset;
+  coverage?: TraceCoverageData;
+}
+
+/** Core Web Vitals and load metrics extracted from a Chrome trace. */
+export interface PerformanceMetrics {
+  firstPaint: number | null;
+  firstContentfulPaint: number | null;
+  largestContentfulPaint: number | null;
+  domContentLoaded: number | null;
+  load: number | null;
+  cumulativeLayoutShift: number;
+  /** Longest interaction duration in milliseconds (INP). */
+  interactionToNextPaint: number | null;
+  timeToFirstByte?: number;
+  totalBlockingTime?: number;
+  timeToInteractive?: number;
+  maxPotentialFid?: number;
+  totalRequests: number;
+  totalTransferBytes: number;
+}
+
+/** Lighthouse v10/v12 Performance category score and per-metric sub-scores. */
+export interface PerformanceScore {
+  preset: ScoringPreset;
+  /** Weighted score in `0..=100`, re-normalized over available metrics. */
+  overall: number;
+  /** First Contentful Paint score in `0.0..=1.0`. */
+  fcp?: number;
+  /** Largest Contentful Paint score in `0.0..=1.0`. */
+  lcp?: number;
+  /** Total Blocking Time score in `0.0..=1.0`. */
+  tbt?: number;
+  /** Cumulative Layout Shift score in `0.0..=1.0`. */
+  cls?: number;
+  /** Speed Index score in `0.0..=1.0`. */
+  si?: number;
+}
+
+/** Lantern simulated metric projections under a standard throttling preset. */
+export interface SimulatedMetrics {
+  preset: string;
+  fcpMs?: number;
+  lcpMs?: number;
+  tbtMs?: number;
+}
+
+/** A top-level main-thread task exceeding 50 ms. */
+export interface LongTask {
+  startMs: number;
+  durationMs: number;
+  blockingMs: number;
+  url?: string;
+}
+
+/** Self-time attributed to one Lighthouse main-thread work category. */
+export interface MainThreadCategory {
+  category: string;
+  durationMs: number;
+}
+
+/** JavaScript execution and parse/compile time attributed to one script URL. */
+export interface ScriptBootup {
+  url: string;
+  totalMs: number;
+  scriptingMs: number;
+  scriptParseCompileMs: number;
+}
+
+/** One pass/fail condition inside a {@link PerformanceInsight}. */
+export interface PerformanceInsightCheck {
+  name: string;
+  passed: boolean;
+  detail: string;
+}
+
+/** A specific offender found by a {@link PerformanceInsight}. */
+export interface PerformanceInsightItem {
+  label: string;
+  value: number;
+  unit: string;
+  url?: string;
+  selector?: string;
+  wastedBytes?: number;
+  wastedMs?: number;
+}
+
+/** One DevTools-style performance insight derived from a Chrome trace. */
+export interface PerformanceInsight {
+  key: string;
+  title: string;
+  description: string;
+  severity: 'pass' | 'informative' | 'fail';
+  checks: PerformanceInsightCheck[];
+  metrics: Array<[string, number]>;
+  items: PerformanceInsightItem[];
+}
+
+/** Where a request's time went, in milliseconds. */
+export interface PerformanceRequestPhases {
+  queueingMs: number;
+  dnsMs: number;
+  connectMs: number;
+  sslMs: number;
+  waitingMs: number;
+  downloadMs: number;
+}
+
+/** One resolved network request in the trace waterfall. */
+export interface PerformanceRequestSummary {
+  url: string;
+  method: string;
+  status: number;
+  mimeType: string;
+  protocol: string;
+  transferBytes: number;
+  durationMs: number;
+  serverResponseMs: number;
+  renderBlocking: boolean;
+  startMs: number;
+  phases: PerformanceRequestPhases;
+}
+
+/** Full performance analysis report returned by `page.analyzePerformance()` and `analyzeTrace()`. */
+export interface PerformanceReport {
+  url: string;
+  /** Wall time the trace covers, in milliseconds. */
+  durationMs: number;
+  eventCount: number;
+  metrics: PerformanceMetrics;
+  score?: PerformanceScore;
+  simulated?: SimulatedMetrics;
+  longTasks: LongTask[];
+  mainThreadBreakdown: MainThreadCategory[];
+  bootupTime: ScriptBootup[];
+  insights: PerformanceInsight[];
+  /** The resolved waterfall, slowest first. */
+  requests: PerformanceRequestSummary[];
+}
+
+/** Top-level Lighthouse category selector for `page.audit`. */
+export type AuditCategorySelection = 'performance' | 'accessibility' | 'best-practices' | 'seo';
+
+/** Unified 0–100 Lighthouse category scores across all audit categories. */
+export interface AuditScores {
+  performance?: number;
+  accessibility?: number;
+  bestPractices?: number;
+  seo?: number;
+  security?: number;
+}
+
+/** Core Web Vitals and accessibility counts evaluated alongside category scores. */
+export interface AuditMetrics {
+  lcpMs?: number;
+  fcpMs?: number;
+  tbtMs?: number;
+  cls?: number;
+  a11yViolations?: number;
+}
+
+/** Thresholds for gating CI runs or regression checks against an {@link AuditReport}. */
+export interface AuditBudget {
+  minPerformance?: number;
+  minAccessibility?: number;
+  minBestPractices?: number;
+  minSeo?: number;
+  minSecurity?: number;
+  maxLcpMs?: number;
+  maxFcpMs?: number;
+  maxTbtMs?: number;
+  maxCls?: number;
+  maxA11yViolations?: number;
+}
+
+/** One threshold exceeded when evaluating an {@link AuditBudget}. */
+export interface BudgetViolation {
+  metric: string;
+  actual: string;
+  threshold: string;
+}
+
+/** Options for `page.audit`. */
+export interface AuditOptions {
+  /** Optional URL to navigate to before/during auditing. */
+  url?: string;
+  /** Whether to reload when `url` is omitted. Defaults to `true` when `performance` is selected and `url` is omitted. */
+  reload?: boolean;
+  /** Lighthouse performance scoring preset. Defaults to `'mobile'`. */
+  preset?: ScoringPreset;
+  /** Categories to include. Omitted or empty runs all four. */
+  categories?: AuditCategorySelection[];
+  /** Collect JS & CSS coverage during the performance trace. */
+  includeCoverage?: boolean;
+  /** Enable Blink CSS selector stats during the performance trace. */
+  includeSelectorStats?: boolean;
+  /** Optional sandbox-writable path to write the raw Chrome performance trace JSON. */
+  saveTracePath?: string;
+  /** Options forwarded to `page.checkAccessibility`. */
+  accessibility?: AccessibilityOptions;
+  /** Options forwarded to `page.checkPageQuality`. */
+  pageQuality?: PageQualityOptions;
+  /** Optional CI budget thresholds evaluated against the combined scores and Core Web Vitals. */
+  budget?: AuditBudget;
+}
+
+/** Combined report returned by `page.audit()`. */
+export interface AuditReport {
+  url: string;
+  preset: ScoringPreset;
+  scores: AuditScores;
+  metrics?: AuditMetrics;
+  performance?: PerformanceReport;
+  accessibility?: AccessibilityReport;
+  accessibilityError?: string;
+  pageQuality?: PageQualityReport;
+  budgetViolations: BudgetViolation[];
+  /** `true` when no configured budget thresholds were violated (or when no budget was supplied). */
+  passedBudget: boolean;
 }
 
 /** One callable a page exposes about itself. */
@@ -1557,19 +1875,108 @@ export interface HeapQueryOptions {
   sortBy?: 'retainedSize' | 'selfSize' | 'id';
 }
 
+/** Tuning knobs for `heapSnapshot.detectLeaks(before, options?)`. */
+export interface LeakOptions {
+  /** Maximum number of growing classes to include in `growingClasses`. Defaults to `10`. */
+  topClasses?: number;
+  /** Minimum net byte growth (`sizeDelta`) for a class to be reported as growing. Defaults to `10000`. */
+  minDeltaBytes?: number;
+  /** Maximum retaining path chains to format per leaked class sample object. Defaults to `2`. */
+  maxRetainingPaths?: number;
+  /** Maximum retaining-path depth (also bounds dominator chain display). Defaults to `12`. */
+  maxPathDepth?: number;
+}
+
+/** One class that grew between the baseline and current snapshot. */
+export interface LeakedClass {
+  name: string;
+  countDelta: number;
+  sizeDelta: number;
+  addedCount: number;
+  sampleNodeId?: number;
+  dominatorChain: string[];
+  retainingPaths: string[];
+}
+
+/** One detached DOM tree node and a compact retaining path keeping it alive. */
+export interface DetachedDomItem {
+  id: number;
+  name: string;
+  retainedSize: number;
+  retainingPath?: string;
+}
+
+/** Aggregate view of detached DOM nodes in a snapshot. */
+export interface DetachedDomSummary {
+  count: number;
+  /** Non-overlapping retained size held by detached DOM subtrees. */
+  retainedBytes: number;
+  topNodes: DetachedDomItem[];
+}
+
+/** Compact per-class summary for {@link HeapSummaryReport}. */
+export interface HeapClassAggregateSummary {
+  classKey: string;
+  name: string;
+  count: number;
+  selfSize: number;
+  retainedSize: number;
+  distance: number;
+}
+
+/** Single-call leak report comparing a current snapshot against a baseline. */
+export interface LeakReport {
+  v8DeltaBytes: number;
+  nativeDeltaBytes: number;
+  totalDeltaBytes: number;
+  detachedDomDeltaCount: number;
+  detachedDomDeltaBytes: number;
+  growingClasses: LeakedClass[];
+  detachedDom: DetachedDomSummary;
+  topDuplicateStrings: HeapDuplicateString[];
+}
+
+/** Single-call overview of one heap snapshot. */
+export interface HeapSummaryReport {
+  statistics: HeapStatistics;
+  topClasses: HeapClassAggregateSummary[];
+  detachedDom: DetachedDomSummary;
+  contextSummary: HeapContextSummary;
+  topDuplicateStrings: HeapDuplicateString[];
+}
+
+/** Static constructors on the global `HeapSnapshot` class. */
+export interface HeapSnapshotConstructor {
+  /**
+   * Parse a `.heapsnapshot` JSON string into a queryable {@link HeapSnapshot}.
+   * Pass `{ compact: true }` to discard the raw JSON buffer immediately after parsing.
+   */
+  parse(json: string, options?: { compact?: boolean }): HeapSnapshot;
+  /** Read a `.heapsnapshot` file from disk and parse it compactly. */
+  fromFile(path: string): Promise<HeapSnapshot>;
+}
+
+/** Static constructors for parsing `.heapsnapshot` text or files without a live page. */
+export const HeapSnapshot: HeapSnapshotConstructor;
+
 /**
  * A captured V8 heap, with the queries on it.
  *
- * Returned by `page.takeHeapSnapshot()`. Every object is addressed by
- * `id`, which is what the answers carry and what survives from one
- * snapshot to the next.
+ * Returned by `page.takeHeapSnapshot()`, `HeapSnapshot.parse()`, or
+ * `HeapSnapshot.fromFile()`. Every object is addressed by `id`, which is
+ * what the answers carry and what survives from one snapshot to the next.
  */
 export interface HeapSnapshot {
   /**
    * The snapshot as a `.heapsnapshot` file holds it. Pair with
    * `artifacts.writeBytes` to open it in the DevTools Memory panel.
+   * Empty when parsed compactly or after `dropRawJson()`.
    */
   bytes(): Uint8Array;
+  /** Release the retained raw `.heapsnapshot` JSON buffer while keeping all analysis queries intact. */
+  dropRawJson(): void;
+  /** Whether the raw `.heapsnapshot` JSON text is still retained in memory. */
+  hasRawJson(): boolean;
   statistics(): HeapStatistics;
   totalSize(): number;
   nodeCount(): number;
@@ -1602,6 +2009,18 @@ export interface HeapSnapshot {
    * page session: objects are matched by id.
    */
   diffSince(base: HeapSnapshot): HeapClassDiff[];
+  /**
+   * Compare this snapshot against an earlier `before` snapshot and return a
+   * structured leak report covering V8/native deltas, top growing classes
+   * with dominators and retaining paths, detached DOM growth, and duplicate strings.
+   */
+  detectLeaks(before: HeapSnapshot, options?: LeakOptions): LeakReport;
+  /**
+   * Summarize this heap snapshot in a single structured report: breakdown
+   * statistics, top classes by retained size, detached DOM subtrees,
+   * closure context retention, and top duplicate strings.
+   */
+  summaryReport(topClasses?: number): HeapSummaryReport;
 }
 
 export interface GetByRoleOptions {
@@ -2474,11 +2893,26 @@ export interface Page {
   // `page.accessibility` is the accessibility TREE, a different
   // question. This runs axe-core in the page and reports what it found.
   // Needs the engine on disk: `ferridriver install axe`.
-  checkAccessibility(options?: AccessibilityAuditOptions): Promise<AccessibilityReport>;
+  checkAccessibility(options?: AccessibilityOptions): Promise<AccessibilityReport>;
 
-  // The seven Lighthouse audits that score a page as it stands, ported
-  // from Lighthouse's own source. Also a ferridriver extension.
+  // Lighthouse SEO, Best Practices, and Security header audits over the
+  // live page, ported from Lighthouse's own source.
   checkPageQuality(options?: PageQualityOptions): Promise<PageQualityReport>;
+
+  /**
+   * Record a Chrome performance trace (plus optional JS/CSS coverage and
+   * Blink selector stats) and return Core Web Vitals, Lighthouse v12
+   * Performance scoring, Lantern simulated projections, main-thread
+   * diagnostics, waterfall requests, and DevTools insights. Chromium only.
+   */
+  analyzePerformance(options?: PerformanceOptions): Promise<PerformanceReport>;
+
+  /**
+   * Run a unified Lighthouse-style audit across Performance, Accessibility,
+   * Best Practices, SEO, and Security headers, computing 0–100 category
+   * scores and evaluating optional CI budget thresholds.
+   */
+  audit(options?: AuditOptions): Promise<AuditReport>;
 
   // Capture a V8 heap snapshot, garbage collected first, and hand back
   // a handle with the queries on it. Chromium-only: the format is V8's,
@@ -3213,6 +3647,11 @@ declare global {
   function safari(): BrowserType;
   function ladybird(): BrowserType;
   function lightpanda(): BrowserType;
+  function analyzeTrace(
+    trace: string | Uint8Array | ArrayBuffer | Array<Record<string, unknown>> | { traceEvents: Array<Record<string, unknown>> },
+    options?: AnalyzeTraceOptions,
+  ): PerformanceReport;
+  const HeapSnapshot: HeapSnapshotConstructor;
   const commands: Commands;
 
   // `require` serves the native specifiers; `require.resolve` answers a

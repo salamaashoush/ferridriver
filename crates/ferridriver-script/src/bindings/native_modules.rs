@@ -591,6 +591,8 @@ const FERRIDRIVER_EXPORTS: &[&str] = &[
   "sidecars",
   "artifacts",
   "totp",
+  "analyzeTrace",
+  "HeapSnapshot",
   "page",
   "context",
   "browser",
@@ -627,6 +629,7 @@ fn ferridriver_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
     "sidecars",
     "artifacts",
     "totp",
+    "analyzeTrace",
   ] {
     ns.set(name, fd_prop(ctx, name)?)?;
   }
@@ -641,6 +644,7 @@ fn ferridriver_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
   )?;
   ns.set("defineTool", fd_prop(ctx, "tool")?)?;
   for name in [
+    "HeapSnapshot",
     "page",
     "context",
     "browser",
@@ -688,6 +692,8 @@ const TEST_EXPORTS: &[&str] = &[
   // Not Playwright's: a sign-in behind an authenticator app is the usual
   // reason a suite reaches for a helper library, and tests import from here.
   "totp",
+  "analyzeTrace",
+  "HeapSnapshot",
   "test",
   "describe",
   "expect",
@@ -735,6 +741,8 @@ fn test_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
     ("_android", global(ctx, "_android")?),
     ("request", global(ctx, "request")?),
     ("totp", fd_prop(ctx, "totp")?),
+    ("analyzeTrace", fd_prop(ctx, "analyzeTrace")?),
+    ("HeapSnapshot", global(ctx, "HeapSnapshot")?),
   ];
   let ns = test.as_object().cloned().unwrap_or(Object::new(ctx.clone())?);
   for (name, value) in members {

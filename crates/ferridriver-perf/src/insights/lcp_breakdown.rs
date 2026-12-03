@@ -40,37 +40,33 @@ pub fn run(
 
   let mut items = Vec::new();
   let ttfb = micros_to_ms(first_byte_ts - navigation_ts);
-  items.push(Item {
-    label: "Time to first byte".into(),
-    value: ttfb,
-    unit: "ms",
-  });
+  items.push(Item::new("Time to first byte", ttfb, "ms"));
 
   match paint.request.map(|i| &requests[i]) {
     // Image LCP: the request splits the middle into waiting for the
     // fetch to start and the fetch itself.
     Some(lcp_request) => {
-      items.push(Item {
-        label: "Resource load delay".into(),
-        value: micros_to_ms(lcp_request.start_time - first_byte_ts),
-        unit: "ms",
-      });
-      items.push(Item {
-        label: "Resource load duration".into(),
-        value: micros_to_ms(lcp_request.timing.finish_time - lcp_request.start_time),
-        unit: "ms",
-      });
-      items.push(Item {
-        label: "Element render delay".into(),
-        value: micros_to_ms(lcp_ts - lcp_request.timing.finish_time),
-        unit: "ms",
-      });
+      items.push(Item::new(
+        "Resource load delay",
+        micros_to_ms(lcp_request.start_time - first_byte_ts),
+        "ms",
+      ));
+      items.push(Item::new(
+        "Resource load duration",
+        micros_to_ms(lcp_request.timing.finish_time - lcp_request.start_time),
+        "ms",
+      ));
+      items.push(Item::new(
+        "Element render delay",
+        micros_to_ms(lcp_ts - lcp_request.timing.finish_time),
+        "ms",
+      ));
     },
-    None => items.push(Item {
-      label: "Element render delay".into(),
-      value: micros_to_ms(lcp_ts - first_byte_ts),
-      unit: "ms",
-    }),
+    None => items.push(Item::new(
+      "Element render delay",
+      micros_to_ms(lcp_ts - first_byte_ts),
+      "ms",
+    )),
   }
 
   // A negative subpart means the timestamps disagree, which happens on

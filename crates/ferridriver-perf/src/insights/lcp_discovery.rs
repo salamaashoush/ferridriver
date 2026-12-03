@@ -8,7 +8,7 @@
 
 use crate::handlers::network::NetworkRequest;
 use crate::handlers::paint::LargestPaint;
-use crate::insights::{Check, Insight, Severity};
+use crate::insights::{Check, Insight, Item, Severity};
 
 #[must_use]
 pub fn run(document: Option<&NetworkRequest>, requests: &[NetworkRequest], paint: &LargestPaint) -> Insight {
@@ -69,6 +69,12 @@ pub fn run(document: Option<&NetworkRequest>, requests: &[NetworkRequest], paint
   ];
 
   let failed = checks.iter().any(|c| !c.passed);
+  let items = if failed {
+    let duration_ms = crate::units::micros_to_ms(lcp_request.end_time - lcp_request.start_time);
+    vec![Item::new(lcp_request.url.clone(), duration_ms, "ms").with_url(lcp_request.url.clone())]
+  } else {
+    Vec::new()
+  };
   Insight {
     key: "LCPDiscovery".into(),
     title: TITLE.into(),
@@ -76,7 +82,7 @@ pub fn run(document: Option<&NetworkRequest>, requests: &[NetworkRequest], paint
     severity: if failed { Severity::Fail } else { Severity::Pass },
     checks,
     metrics: Vec::new(),
-    items: Vec::new(),
+    items,
   }
 }
 

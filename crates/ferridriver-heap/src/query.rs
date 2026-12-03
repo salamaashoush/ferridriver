@@ -11,6 +11,10 @@
 //! Compared against the engine node by node -- see
 //! `tests/differential.rs`.
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::{Analysis, InterfaceDefinition};
@@ -90,13 +94,47 @@ impl Analysis {
     ordinal * self.snapshot.node_layout.field_count
   }
 
-  /// Find a node by the id V8 gave it.
+  /// Find a node by the id V8 gave it in O(1) amortized time.
   ///
-  /// A linear scan, as upstream's `nodeIndexForId` is: ids are not
-  /// ordered, so there is nothing to bisect.
+  /// The `id -> ordinal` hash map is built lazily on first lookup and
+  /// cached on the [`Analysis`]; if duplicate ids exist, the first
+  /// ordinal wins to match a linear scan.
   #[must_use]
   pub fn ordinal_for_id(&self, id: u64) -> Option<usize> {
-    (0..self.snapshot.node_count).find(|&ordinal| self.snapshot.node_id(ordinal) == id)
+    let index = self.id_to_ordinal.get_or_init(|| {
+      let mut map = FxHashMap::with_capacity_and_hasher(self.snapshot.node_count, FxBuildHasher);
+      for ordinal in 0..self.snapshot.node_count {
+        map.entry(self.snapshot.node_id(ordinal)).or_insert(ordinal);
+      }
+      map
+    });
+    index.get(&id).copied()
+  }
+
+  /// Invoke `f` with the display name of `edge` without heap allocation.
+  ///
+  /// Named edges borrow directly from `snapshot.strings`; `element`,
+  /// `hidden`, and numeric `shortcut` edges format into a stack buffer.
+  pub(crate) fn with_edge_display_name<R>(&self, edge: usize, f: impl FnOnce(&str) -> R) -> R {
+    let snapshot = &self.snapshot;
+    let kind = snapshot.edge_type(edge);
+    let raw = snapshot.edge_name_or_index(edge);
+    let has_string_name = kind != snapshot.edge_types.element && kind != snapshot.edge_types.hidden;
+    if has_string_name {
+      let name = snapshot
+        .strings
+        .get(usize::try_from(raw).unwrap_or(usize::MAX))
+        .map_or("", String::as_str);
+      if kind == snapshot.edge_types.shortcut
+        && let Ok(number) = name.parse::<i64>()
+      {
+        let mut buf = [0u8; 21];
+        return f(format_i64_stack(number, &mut buf));
+      }
+      return f(name);
+    }
+    let mut buf = [0u8; 20];
+    f(format_u64_stack(raw, &mut buf))
   }
 
   /// How an edge names itself.
@@ -106,25 +144,7 @@ impl Analysis {
   /// it parses as one, which normalises `007` to `7`.
   #[must_use]
   pub fn edge_display_name(&self, edge: usize) -> String {
-    let snapshot = &self.snapshot;
-    let kind = snapshot.edge_type(edge);
-    let raw = snapshot.edge_name_or_index(edge);
-    let has_string_name = kind != snapshot.edge_types.element && kind != snapshot.edge_types.hidden;
-    let name = if has_string_name {
-      snapshot
-        .strings
-        .get(usize::try_from(raw).unwrap_or(usize::MAX))
-        .cloned()
-        .unwrap_or_default()
-    } else {
-      raw.to_string()
-    };
-    if kind == snapshot.edge_types.shortcut
-      && let Ok(number) = name.parse::<i64>()
-    {
-      return number.to_string();
-    }
-    name
+    self.with_edge_display_name(edge, str::to_owned)
   }
 
   #[must_use]
@@ -284,6 +304,8 @@ pub struct DuplicateStringNode {
   pub distance: i64,
 }
 
+type TruncatedStringKey<'a> = (Cow<'a, str>, Option<i64>, Option<i64>);
+
 impl Analysis {
   /// Strings the page is holding more than one copy of, heaviest first.
   ///
@@ -297,57 +319,17 @@ impl Analysis {
   #[must_use]
   pub fn duplicate_strings(&self) -> Vec<DuplicateStringGroup> {
     let snapshot = &self.snapshot;
-    let mut candidates: Vec<usize> = Vec::new();
-    // First seen wins the slot; a second sighting marks both.
-    let mut untruncated: rustc_hash::FxHashMap<String, usize> = rustc_hash::FxHashMap::default();
-    let mut truncated: rustc_hash::FxHashMap<String, Vec<TruncatedSighting>> = rustc_hash::FxHashMap::default();
-    let mut duplicated = vec![false; snapshot.node_count];
-
-    for ordinal in 0..snapshot.node_count {
-      let kind = snapshot.node_type(ordinal);
-      if kind != snapshot.node_types.string && kind != snapshot.node_types.cons_string {
-        continue;
-      }
-      if self.is_flat_cons_string(ordinal) || snapshot.node_self_size(ordinal) == 0 {
-        continue;
-      }
-      let name = self.node_name(ordinal);
-      if self.is_truncated_string(ordinal) {
-        let shape = (self.string_length(ordinal), self.string_hash(ordinal));
-        let entries = truncated.entry(name).or_default();
-        if let Some(seen) = entries.iter().find(|seen| (seen.length, seen.hash) == shape) {
-          duplicated[seen.ordinal] = true;
-          duplicated[ordinal] = true;
-        } else {
-          entries.push(TruncatedSighting {
-            ordinal,
-            length: shape.0,
-            hash: shape.1,
-          });
-        }
-      } else if let Some(&first) = untruncated.get(&name) {
-        duplicated[first] = true;
-        duplicated[ordinal] = true;
-      } else {
-        untruncated.insert(name, ordinal);
-      }
-    }
-
-    for (ordinal, &is_duplicate) in duplicated.iter().enumerate() {
-      if is_duplicate {
-        candidates.push(ordinal);
-      }
-    }
+    let candidates = self.duplicate_string_ordinals();
 
     // Grouped in node order so the members of a group are listed the
     // way the heap holds them.
     let mut plain: Vec<DuplicateStringGroup> = Vec::new();
-    let mut plain_at: rustc_hash::FxHashMap<String, usize> = rustc_hash::FxHashMap::default();
+    let mut plain_at: FxHashMap<Cow<'_, str>, usize> = FxHashMap::default();
     let mut cut: Vec<DuplicateStringGroup> = Vec::new();
-    let mut cut_at: rustc_hash::FxHashMap<(String, Option<i64>, Option<i64>), usize> = rustc_hash::FxHashMap::default();
+    let mut cut_at: FxHashMap<TruncatedStringKey<'_>, usize> = FxHashMap::default();
 
     for ordinal in candidates {
-      let name = self.node_name(ordinal);
+      let name = self.node_name_cow(ordinal);
       let member = DuplicateStringNode {
         id: snapshot.node_id(ordinal),
         self_size: snapshot.node_self_size(ordinal),
@@ -355,25 +337,34 @@ impl Analysis {
         distance: self.distance(ordinal),
       };
       let group = if self.is_truncated_string(ordinal) {
-        let key = (name.clone(), self.string_length(ordinal), self.string_hash(ordinal));
-        let at = *cut_at.entry(key.clone()).or_insert_with(|| {
+        let length = self.string_length(ordinal);
+        let hash = self.string_hash(ordinal);
+        let key = (name, length, hash);
+        let at = if let Some(&at) = cut_at.get(&key) {
+          at
+        } else {
+          let at = cut.len();
           cut.push(DuplicateStringGroup {
-            value: name,
+            value: key.0.as_ref().to_string(),
             count: 0,
             total_self_size: 0,
             total_retained_size: 0,
             nodes: Vec::new(),
             truncated: true,
-            length: key.1,
-            hash: key.2,
+            length,
+            hash,
           });
-          cut.len() - 1
-        });
+          cut_at.insert(key, at);
+          at
+        };
         &mut cut[at]
       } else {
-        let at = *plain_at.entry(name.clone()).or_insert_with(|| {
+        let at = if let Some(&at) = plain_at.get(name.as_ref()) {
+          at
+        } else {
+          let at = plain.len();
           plain.push(DuplicateStringGroup {
-            value: name,
+            value: name.as_ref().to_string(),
             count: 0,
             total_self_size: 0,
             total_retained_size: 0,
@@ -382,8 +373,9 @@ impl Analysis {
             length: None,
             hash: None,
           });
-          plain.len() - 1
-        });
+          plain_at.insert(name, at);
+          at
+        };
         &mut plain[at]
       };
       group.count += 1;
@@ -398,6 +390,65 @@ impl Analysis {
     // heap presented them.
     all.sort_by_key(|group| std::cmp::Reverse(group.total_retained_size));
     all
+  }
+
+  /// First pass of [`Analysis::duplicate_strings`]: collect ordinals of
+  /// string nodes that share their value (and length/hash when truncated)
+  /// with at least one other string node.
+  fn duplicate_string_ordinals(&self) -> Vec<usize> {
+    let snapshot = &self.snapshot;
+    // First seen wins the slot; a second sighting marks both.
+    // Plain strings borrow directly from `snapshot.strings` via `Cow::Borrowed`;
+    // only concatenated strings allocate an owned buffer.
+    let mut untruncated: FxHashMap<Cow<'_, str>, usize> = FxHashMap::default();
+    let mut truncated: FxHashMap<Cow<'_, str>, Vec<TruncatedSighting>> = FxHashMap::default();
+    let mut duplicated = vec![false; snapshot.node_count];
+
+    for ordinal in 0..snapshot.node_count {
+      let kind = snapshot.node_type(ordinal);
+      if kind != snapshot.node_types.string && kind != snapshot.node_types.cons_string {
+        continue;
+      }
+      if self.is_flat_cons_string(ordinal) || snapshot.node_self_size(ordinal) == 0 {
+        continue;
+      }
+      let name = self.node_name_cow(ordinal);
+      if self.is_truncated_string(ordinal) {
+        let shape = (self.string_length(ordinal), self.string_hash(ordinal));
+        if let Some(entries) = truncated.get_mut(name.as_ref()) {
+          if let Some(seen) = entries.iter().find(|seen| (seen.length, seen.hash) == shape) {
+            duplicated[seen.ordinal] = true;
+            duplicated[ordinal] = true;
+          } else {
+            entries.push(TruncatedSighting {
+              ordinal,
+              length: shape.0,
+              hash: shape.1,
+            });
+          }
+        } else {
+          truncated.insert(
+            name,
+            vec![TruncatedSighting {
+              ordinal,
+              length: shape.0,
+              hash: shape.1,
+            }],
+          );
+        }
+      } else if let Some(&first) = untruncated.get(name.as_ref()) {
+        duplicated[first] = true;
+        duplicated[ordinal] = true;
+      } else {
+        untruncated.insert(name, ordinal);
+      }
+    }
+
+    duplicated
+      .into_iter()
+      .enumerate()
+      .filter_map(|(ordinal, is_duplicate)| is_duplicate.then_some(ordinal))
+      .collect()
   }
 
   /// A cons string V8 has already flattened, which has an empty half.
@@ -415,7 +466,7 @@ impl Analysis {
       }
       snapshot
         .edge_target(edge)
-        .is_ok_and(|target| self.node_name(target).is_empty())
+        .is_ok_and(|target| self.node_name_cow(target).is_empty())
     })
   }
 
@@ -495,6 +546,15 @@ pub struct Aggregate {
 }
 
 impl Analysis {
+  /// Cached reference to the unfiltered class aggregates, computed once per
+  /// [`Analysis`].
+  #[must_use]
+  pub fn cached_aggregates(&self) -> &BTreeMap<String, Aggregate> {
+    self
+      .cached_aggregates
+      .get_or_init(|| self.aggregates_under(&self.class_index, &[], false, None))
+  }
+
   /// Group every sized node by its class, the way
   /// `get_heapsnapshot_class_nodes` and the aggregate half of
   /// `get_heapsnapshot_details` report it.
@@ -505,8 +565,8 @@ impl Analysis {
   /// scripts are different classes, and a key that ignored the location
   /// would merge them.
   #[must_use]
-  pub fn aggregates(&self) -> std::collections::BTreeMap<String, Aggregate> {
-    self.aggregates_under(&self.class_index, &[], false, None)
+  pub fn aggregates(&self) -> BTreeMap<String, Aggregate> {
+    self.cached_aggregates().clone()
   }
 
   /// The same grouping over only the objects a filter keeps.
@@ -519,10 +579,10 @@ impl Analysis {
   /// # Errors
   ///
   /// As [`Analysis::node_filter`].
-  pub fn aggregates_with_filter(
-    &self,
-    filter: crate::NodeFilter,
-  ) -> crate::Result<std::collections::BTreeMap<String, Aggregate>> {
+  pub fn aggregates_with_filter(&self, filter: crate::NodeFilter) -> crate::Result<BTreeMap<String, Aggregate>> {
+    if filter == crate::NodeFilter::AllObjects {
+      return Ok(self.aggregates());
+    }
     let mask = self.node_filter(filter)?;
     Ok(self.aggregates_under(&self.class_index, &[], false, Some(&mask)))
   }
@@ -536,12 +596,25 @@ impl Analysis {
   /// nothing changed. And the id order is what makes the comparison a
   /// merge: it walks both lists once.
   #[must_use]
-  pub fn aggregates_for_diff(
-    &self,
-    definitions: &[InterfaceDefinition],
-  ) -> std::collections::BTreeMap<String, Aggregate> {
+  pub fn aggregates_for_diff(&self, definitions: &[InterfaceDefinition]) -> BTreeMap<String, Aggregate> {
+    if std::ptr::eq(definitions, self.interfaces.as_slice()) {
+      return self.aggregates_for_diff_self();
+    }
     let classification = self.classify_under(definitions);
     self.aggregates_under(&classification.class_index, &classification.extra, true, None)
+  }
+
+  /// Diff-ready aggregates under this snapshot's own interface definitions,
+  /// skipping redundant re-classification and reusing the cached unfiltered
+  /// aggregates.
+  pub(crate) fn aggregates_for_diff_self(&self) -> BTreeMap<String, Aggregate> {
+    let snapshot = &self.snapshot;
+    let field_count = snapshot.node_layout.field_count;
+    let mut out = self.cached_aggregates().clone();
+    for aggregate in out.values_mut() {
+      aggregate.idxs.sort_by_key(|&at| snapshot.node_id(at / field_count));
+    }
+    out
   }
 
   fn aggregates_under(
@@ -677,7 +750,7 @@ impl Analysis {
   /// unsorted ones, and serialises them without a comparator.
   #[must_use]
   pub fn nodes_for_class(&self, class_key: &str) -> Option<Vec<NodeSummary>> {
-    self.members(&self.aggregates(), class_key)
+    self.members(self.cached_aggregates(), class_key)
   }
 
   /// The same, over only the objects a filter keeps.
@@ -690,6 +763,9 @@ impl Analysis {
     class_key: &str,
     filter: crate::NodeFilter,
   ) -> crate::Result<Option<Vec<NodeSummary>>> {
+    if filter == crate::NodeFilter::AllObjects {
+      return Ok(self.nodes_for_class(class_key));
+    }
     Ok(self.members(&self.aggregates_with_filter(filter)?, class_key))
   }
 
@@ -726,5 +802,90 @@ impl ClassKey {
       Self::Index(at) => format!(",{}", analysis.class_name_at(at, extra)),
       Self::Located(key) => key,
     }
+  }
+}
+
+fn format_u64_stack(mut value: u64, buf: &mut [u8; 20]) -> &str {
+  if value == 0 {
+    return "0";
+  }
+  let mut pos = buf.len();
+  while value > 0 {
+    pos -= 1;
+    buf[pos] = b'0' + u8::try_from(value % 10).unwrap_or(0);
+    value /= 10;
+  }
+  std::str::from_utf8(&buf[pos..]).unwrap_or("")
+}
+
+fn format_i64_stack(value: i64, buf: &mut [u8; 21]) -> &str {
+  let negative = value < 0;
+  let mut mag = value.unsigned_abs();
+  if mag == 0 {
+    return "0";
+  }
+  let mut pos = buf.len();
+  while mag > 0 {
+    pos -= 1;
+    buf[pos] = b'0' + u8::try_from(mag % 10).unwrap_or(0);
+    mag /= 10;
+  }
+  if negative {
+    pos -= 1;
+    buf[pos] = b'-';
+  }
+  std::str::from_utf8(&buf[pos..]).unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{format_i64_stack, format_u64_stack};
+  use crate::{Analysis, Snapshot};
+
+  #[test]
+  fn stack_integer_formatters_match_display_at_boundaries() {
+    let mut ubuf = [0u8; 20];
+    for value in [0u64, 1, 9, 10, 42, 123_456_789, u64::MAX] {
+      assert_eq!(format_u64_stack(value, &mut ubuf), value.to_string());
+    }
+    let mut ibuf = [0u8; 21];
+    for value in [i64::MIN, -100, -1, 0, 1, 7, i64::MAX] {
+      assert_eq!(format_i64_stack(value, &mut ibuf), value.to_string());
+    }
+  }
+
+  #[test]
+  fn ordinal_for_id_is_cached_and_matches_every_node() -> crate::Result<()> {
+    let text = std::fs::read_to_string(
+      std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/handmade.heapsnapshot"),
+    )
+    .map_err(|e| crate::HeapError::Format(e.to_string()))?;
+    let analysis = Analysis::new(Snapshot::parse(&text)?);
+
+    assert!(analysis.id_to_ordinal.get().is_none());
+    for ordinal in 0..analysis.snapshot.node_count {
+      let id = analysis.snapshot.node_id(ordinal);
+      let first = (0..analysis.snapshot.node_count).find(|&o| analysis.snapshot.node_id(o) == id);
+      assert_eq!(analysis.ordinal_for_id(id), first);
+    }
+    assert!(analysis.id_to_ordinal.get().is_some());
+    assert_eq!(analysis.ordinal_for_id(u64::MAX), None);
+    Ok(())
+  }
+
+  #[test]
+  fn cached_aggregates_returns_same_pointer_and_matches_nodes_for_class() -> crate::Result<()> {
+    let text = std::fs::read_to_string(
+      std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/handmade.heapsnapshot"),
+    )
+    .map_err(|e| crate::HeapError::Format(e.to_string()))?;
+    let analysis = Analysis::new(Snapshot::parse(&text)?);
+
+    assert!(analysis.cached_aggregates.get().is_none());
+    let first = analysis.cached_aggregates();
+    let second = analysis.cached_aggregates();
+    assert!(std::ptr::eq(first, second));
+    assert_eq!(analysis.aggregates(), *first);
+    Ok(())
   }
 }

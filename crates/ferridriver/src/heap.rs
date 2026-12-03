@@ -28,6 +28,8 @@
 //! # }
 //! ```
 
+use std::path::Path;
+
 use ferridriver_heap::{Analysis, Snapshot};
 use serde::{Deserialize, Serialize};
 
@@ -37,9 +39,10 @@ use crate::error::{FerriError, Result};
 // re-exported here rather than making every binding layer depend on
 // `ferridriver-heap` directly.
 pub use ferridriver_heap::{
-  DominatorStep, DuplicateStringGroup, DuplicateStringNode, EdgeSummary, LimitsReached, NativeContextSize,
-  NativeContextSizes, NativeStatistics, NodeFilter, NodeSummary, ObjectInfo, ObjectQuery, PathLimits, QuerySort,
-  RetainedByContextSummary, RetainingEdge, RetainingPaths, Statistics, V8Statistics,
+  ClassAggregateSummary, DetachedDomItem, DetachedDomSummary, DominatorStep, DuplicateStringGroup, DuplicateStringNode,
+  EdgeSummary, HeapStatistics, HeapSummaryReport, LeakOptions, LeakReport, LeakedClass, LimitsReached,
+  NativeContextSize, NativeContextSizes, NativeStatistics, NodeFilter, NodeSummary, ObjectInfo, ObjectQuery,
+  PathLimits, QuerySort, RetainedByContextSummary, RetainingEdge, RetainingPaths, Statistics, V8Statistics,
 };
 
 /// One class of objects, counted and measured.
@@ -89,12 +92,17 @@ pub struct HeapClassDiff {
 /// A heap snapshot, parsed and analysed.
 #[derive(Debug)]
 pub struct HeapSnapshot {
-  json: String,
+  json: Option<String>,
   analysis: Analysis,
 }
 
 impl HeapSnapshot {
-  /// Read a `.heapsnapshot`.
+  /// Read a `.heapsnapshot`, retaining the raw JSON so [`Self::as_json`] /
+  /// [`Self::bytes`] can write it back out for Chrome `DevTools`.
+  ///
+  /// For large snapshots where raw JSON export is not needed, prefer
+  /// [`Self::parse_compact`] or [`Self::into_compact`] to immediately release
+  /// the raw JSON buffer.
   ///
   /// # Errors
   ///
@@ -104,16 +112,79 @@ impl HeapSnapshot {
     let json = json.into();
     let snapshot = Snapshot::parse(&json).map_err(|e| FerriError::backend(e.to_string()))?;
     Ok(Self {
-      json,
+      json: Some(json),
       analysis: Analysis::new(snapshot),
     })
   }
 
+  /// Parse a `.heapsnapshot` and immediately discard the raw JSON text after
+  /// building the [`Analysis`] graph.
+  ///
+  /// On real-world 200+ MB snapshots this cuts peak retained memory roughly in
+  /// half while preserving every analysis query. [`Self::as_json`] returns `""`
+  /// and [`Self::has_raw_json`] returns `false` on a compact snapshot.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`FerriError::Backend`] where the text is not a snapshot,
+  /// or declares a layout its own arrays contradict.
+  pub fn parse_compact(json: &str) -> Result<Self> {
+    let snapshot = Snapshot::parse(json).map_err(|e| FerriError::backend(e.to_string()))?;
+    Ok(Self {
+      json: None,
+      analysis: Analysis::new(snapshot),
+    })
+  }
+
+  /// Read a `.heapsnapshot` file asynchronously from disk and parse it
+  /// compactly (dropping the raw JSON buffer once parsed).
+  ///
+  /// # Errors
+  ///
+  /// Returns [`FerriError::Backend`] if the file cannot be read or is not a
+  /// valid V8 heap snapshot.
+  pub async fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+    let path = path.as_ref();
+    let json = tokio::fs::read_to_string(path)
+      .await
+      .map_err(|e| FerriError::backend(format!("failed to read heap snapshot {}: {e}", path.display())))?;
+    Self::parse_compact(&json)
+  }
+
   /// The file this was read from, or would be written to. Writing it
   /// out gives a `.heapsnapshot` the `DevTools` Memory panel opens.
+  ///
+  /// Returns `""` when the snapshot was parsed compactly via
+  /// [`Self::parse_compact`] / [`Self::from_file`] or after
+  /// [`Self::drop_raw_json`] / [`Self::into_compact`].
   #[must_use]
   pub fn as_json(&self) -> &str {
-    &self.json
+    self.json.as_deref().unwrap_or("")
+  }
+
+  /// Raw UTF-8 bytes of the retained `.heapsnapshot` JSON (empty if compact).
+  #[must_use]
+  pub fn bytes(&self) -> &[u8] {
+    self.as_json().as_bytes()
+  }
+
+  /// Release the retained raw `.heapsnapshot` JSON buffer while keeping the
+  /// parsed [`Analysis`] graph intact.
+  pub fn drop_raw_json(&mut self) {
+    self.json = None;
+  }
+
+  /// Consume `self`, dropping any retained raw `.heapsnapshot` JSON buffer.
+  #[must_use]
+  pub fn into_compact(mut self) -> Self {
+    self.json = None;
+    self
+  }
+
+  /// Whether the raw `.heapsnapshot` JSON text is still retained in memory.
+  #[must_use]
+  pub fn has_raw_json(&self) -> bool {
+    self.json.is_some()
   }
 
   /// The analysis underneath, for anything this surface does not name.
@@ -354,10 +425,135 @@ impl HeapSnapshot {
     diffs
   }
 
+  /// Compare `self` against an earlier `base` snapshot and produce a single
+  /// structured leak report covering V8/native deltas, top growing classes
+  /// with dominator chains and retaining paths, detached DOM growth, and
+  /// duplicate strings.
+  #[must_use]
+  pub fn detect_leaks(&self, base: &Self, opts: &ferridriver_heap::LeakOptions) -> ferridriver_heap::LeakReport {
+    self.analysis.detect_leaks(&base.analysis, opts)
+  }
+
+  /// Summarize this heap snapshot in a single structured report: breakdown
+  /// statistics, top classes by retained size, detached DOM subtrees,
+  /// closure context retention, and duplicate strings.
+  #[must_use]
+  pub fn summary_report(&self, top_classes: usize) -> ferridriver_heap::HeapSummaryReport {
+    self.analysis.summary_report(top_classes)
+  }
+
   fn ordinal(&self, node_id: u64) -> Result<usize> {
     self
       .analysis
       .ordinal_for_id(node_id)
       .ok_or_else(|| FerriError::invalid_argument("nodeId", format!("no object with id {node_id} in this snapshot")))
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn minimal_snapshot_json(extra_node: bool) -> String {
+    if extra_node {
+      r#"{
+        "snapshot": {
+          "meta": {
+            "node_fields": ["type", "name", "id", "self_size", "edge_count", "trace_node_id", "detachedness"],
+            "node_types": [["hidden", "array", "string", "object", "code", "closure", "regexp", "number", "native", "synthetic", "concatenated string", "sliced string", "symbol", "bigint"], "string", "number", "number", "number", "number", "number"],
+            "edge_fields": ["type", "name_or_index", "to_node"],
+            "edge_types": [["context", "element", "property", "internal", "hidden", "shortcut", "weak"], "string_or_number", "node"]
+          },
+          "node_count": 3,
+          "edge_count": 2
+        },
+        "nodes": [
+          9, 1, 1, 0, 2, 0, 0,
+          3, 2, 2, 64, 0, 0, 0,
+          3, 3, 3, 2048, 0, 0, 0
+        ],
+        "edges": [
+          2, 4, 7,
+          2, 5, 14
+        ],
+        "strings": ["", "(GC roots)", "Window", "LeakedItem", "win", "leak"]
+      }"#
+      .to_string()
+    } else {
+      r#"{
+        "snapshot": {
+          "meta": {
+            "node_fields": ["type", "name", "id", "self_size", "edge_count", "trace_node_id", "detachedness"],
+            "node_types": [["hidden", "array", "string", "object", "code", "closure", "regexp", "number", "native", "synthetic", "concatenated string", "sliced string", "symbol", "bigint"], "string", "number", "number", "number", "number", "number"],
+            "edge_fields": ["type", "name_or_index", "to_node"],
+            "edge_types": [["context", "element", "property", "internal", "hidden", "shortcut", "weak"], "string_or_number", "node"]
+          },
+          "node_count": 2,
+          "edge_count": 1
+        },
+        "nodes": [
+          9, 1, 1, 0, 1, 0, 0,
+          3, 2, 2, 64, 0, 0, 0
+        ],
+        "edges": [
+          2, 4, 7
+        ],
+        "strings": ["", "(GC roots)", "Window", "LeakedItem", "win", "leak"]
+      }"#
+      .to_string()
+    }
+  }
+
+  #[test]
+  fn parse_and_compact_lifecycle_and_reports() -> Result<()> {
+    let base_json = minimal_snapshot_json(false);
+    let mut base = HeapSnapshot::parse(base_json.clone())?;
+    assert!(base.has_raw_json());
+    assert_eq!(base.as_json(), base_json);
+    assert_eq!(base.bytes(), base_json.as_bytes());
+    base.drop_raw_json();
+    assert!(!base.has_raw_json());
+    assert_eq!(base.as_json(), "");
+    assert_eq!(base.bytes(), b"");
+
+    let grown = HeapSnapshot::parse_compact(&minimal_snapshot_json(true))?;
+    assert!(!grown.has_raw_json());
+    assert_eq!(grown.as_json(), "");
+    assert_eq!(grown.node_count(), 3);
+
+    let summary = grown.summary_report(5);
+    assert!(summary.statistics.total >= 2048);
+    assert_ne!(summary.top_classes.len(), 0);
+
+    let leaks = grown.detect_leaks(
+      &base,
+      &LeakOptions {
+        top_classes: 5,
+        min_delta_bytes: 1,
+        max_retaining_paths: 2,
+        max_path_depth: 8,
+      },
+    );
+    assert!(leaks.total_delta_bytes >= 2048);
+    assert!(leaks.growing_classes.iter().any(|c| c.name == "LeakedItem"));
+
+    let retained = HeapSnapshot::parse(base_json)?.into_compact();
+    assert!(!retained.has_raw_json());
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn from_file_loads_compact_snapshot() -> Result<()> {
+    let dir = tempfile::tempdir().map_err(|e| FerriError::backend(e.to_string()))?;
+    let path = dir.path().join("test.heapsnapshot");
+    tokio::fs::write(&path, minimal_snapshot_json(true))
+      .await
+      .map_err(|e| FerriError::backend(e.to_string()))?;
+
+    let snap = HeapSnapshot::from_file(&path).await?;
+    assert!(!snap.has_raw_json());
+    assert_eq!(snap.node_count(), 3);
+    assert!(snap.total_size() >= 2048);
+    Ok(())
   }
 }

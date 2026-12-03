@@ -20,6 +20,16 @@ fn js_int<T: TryInto<i64>>(value: T) -> i64 {
   value.try_into().unwrap_or(i64::MAX)
 }
 
+/// Convert a JS integer parameter into a `u64`, rejecting negative values cleanly.
+fn non_negative_u64(value: i64, field: &str) -> Result<u64> {
+  u64::try_from(value).map_err(|_| {
+    napi::Error::new(
+      napi::Status::InvalidArg,
+      format!("{field} must be non-negative, got {value}"),
+    )
+  })
+}
+
 /// One object as every list here reports it.
 #[napi(object)]
 #[derive(Debug, Clone)]
@@ -91,9 +101,8 @@ pub struct HeapObject {
   #[napi(js_name = "type")]
   pub kind: String,
   pub node_index: i64,
-  /// `0` attached, `1` reachable from a detached node, `2` detached,
-  /// after propagation through the graph -- which is what makes it
-  /// worth reading.
+  /// `0` unknown, `1` attached, `2` detached, after propagation through
+  /// the graph -- which is what makes it worth reading.
   pub detachedness: i64,
   pub self_size: i64,
   pub retained_size: i64,
@@ -244,8 +253,9 @@ pub struct HeapClassOptions {
 /// cannot disagree about what an unknown name means.
 fn node_filter(options: Option<HeapClassOptions>) -> Result<ferridriver::heap::NodeFilter> {
   let options = options.unwrap_or_default();
-  ferridriver::heap::NodeFilter::parse(options.filter_name.as_deref(), options.object_id.map(i64::unsigned_abs))
-    .map_err(|e| napi::Error::from_reason(e.to_string()))
+  let object_id = options.object_id.map(|v| non_negative_u64(v, "objectId")).transpose()?;
+  ferridriver::heap::NodeFilter::parse(options.filter_name.as_deref(), object_id)
+    .map_err(|e| napi::Error::new(napi::Status::InvalidArg, e.to_string()))
 }
 
 /// One JavaScript realm, and how much of the heap it owns.
@@ -523,10 +533,22 @@ impl TryFrom<HeapQueryOptions> for ferridriver::heap::ObjectQuery {
       class_name: options.class_name,
       property_name: options.property_name,
       node_type: options.node_type,
-      min_retained_size: options.min_retained_size.map(i64::cast_unsigned),
-      max_retained_size: options.max_retained_size.map(i64::cast_unsigned),
-      min_self_size: options.min_self_size.map(i64::cast_unsigned),
-      max_self_size: options.max_self_size.map(i64::cast_unsigned),
+      min_retained_size: options
+        .min_retained_size
+        .map(|v| non_negative_u64(v, "minRetainedSize"))
+        .transpose()?,
+      max_retained_size: options
+        .max_retained_size
+        .map(|v| non_negative_u64(v, "maxRetainedSize"))
+        .transpose()?,
+      min_self_size: options
+        .min_self_size
+        .map(|v| non_negative_u64(v, "minSelfSize"))
+        .transpose()?,
+      max_self_size: options
+        .max_self_size
+        .map(|v| non_negative_u64(v, "maxSelfSize"))
+        .transpose()?,
       is_detached: options.is_detached,
       sort_by,
     })
@@ -553,6 +575,21 @@ impl HeapSnapshot {
   reason = "napi-derive takes JS strings, functions and option bags only by value"
 )]
 impl HeapSnapshot {
+  /// Parse a `.heapsnapshot` JSON string directly offline.
+  #[napi(factory)]
+  pub fn parse(json: String) -> Result<Self> {
+    let snapshot = ferridriver::heap::HeapSnapshot::parse(json).into_napi()?;
+    Ok(Self::new(snapshot))
+  }
+
+  /// Read a `.heapsnapshot` file asynchronously from disk and parse it
+  /// compactly (releasing the raw JSON text once parsed).
+  #[napi]
+  pub async fn from_file(path: String) -> Result<Self> {
+    let snapshot = ferridriver::heap::HeapSnapshot::from_file(&path).await.into_napi()?;
+    Ok(Self::new(snapshot))
+  }
+
   /// The snapshot as a `.heapsnapshot` file holds it. Write it out to
   /// open it in the `DevTools` Memory panel.
   #[napi]
@@ -630,31 +667,26 @@ impl HeapSnapshot {
   /// What one object is.
   #[napi]
   pub fn object(&self, node_id: i64) -> Result<HeapObject> {
-    Ok(self.inner.object(node_id.cast_unsigned()).into_napi()?.into())
+    let id = non_negative_u64(node_id, "nodeId")?;
+    Ok(self.inner.object(id).into_napi()?.into())
   }
 
   /// What this object points at.
   #[napi]
   pub fn edges(&self, node_id: i64) -> Result<Vec<HeapEdge>> {
-    Ok(
-      self
-        .inner
-        .edges(node_id.cast_unsigned())
-        .into_napi()?
-        .into_iter()
-        .map(Into::into)
-        .collect(),
-    )
+    let id = non_negative_u64(node_id, "nodeId")?;
+    Ok(self.inner.edges(id).into_napi()?.into_iter().map(Into::into).collect())
   }
 
   /// What points at this object; each answer names the retainer, not
   /// the object retained.
   #[napi]
   pub fn retainers(&self, node_id: i64) -> Result<Vec<HeapEdge>> {
+    let id = non_negative_u64(node_id, "nodeId")?;
     Ok(
       self
         .inner
-        .retainers(node_id.cast_unsigned())
+        .retainers(id)
         .into_napi()?
         .into_iter()
         .map(Into::into)
@@ -666,10 +698,11 @@ impl HeapSnapshot {
   /// first: the answer to why it is still alive.
   #[napi]
   pub fn retaining_paths(&self, node_id: i64, options: Option<HeapRetainingPathOptions>) -> Result<HeapRetainingPaths> {
+    let id = non_negative_u64(node_id, "nodeId")?;
     Ok(
       self
         .inner
-        .retaining_paths(node_id.cast_unsigned(), Some(options.unwrap_or_default().into()))
+        .retaining_paths(id, Some(options.unwrap_or_default().into()))
         .into_napi()?
         .into(),
     )
@@ -679,10 +712,11 @@ impl HeapSnapshot {
   /// a time: itself first and the root last.
   #[napi]
   pub fn dominators(&self, node_id: i64) -> Result<Vec<HeapDominator>> {
+    let id = non_negative_u64(node_id, "nodeId")?;
     Ok(
       self
         .inner
-        .dominators(node_id.cast_unsigned())
+        .dominators(id)
         .into_napi()?
         .into_iter()
         .map(Into::into)
@@ -716,5 +750,132 @@ impl HeapSnapshot {
   #[napi]
   pub fn diff_since(&self, base: &HeapSnapshot) -> Vec<HeapClassDiff> {
     self.inner.diff_since(&base.inner).into_iter().map(Into::into).collect()
+  }
+
+  /// Compare this snapshot against an earlier `before` snapshot and return a
+  /// structured leak report (V8/native deltas, top growing classes with
+  /// dominator chains and retaining paths, detached DOM growth, and duplicate
+  /// strings).
+  #[napi]
+  pub fn detect_leaks(&self, before: &HeapSnapshot, options: Option<serde_json::Value>) -> Result<serde_json::Value> {
+    let opts: ferridriver::heap::LeakOptions = match options {
+      Some(value) if !value.is_null() => serde_json::from_value(value)
+        .map_err(|e| napi::Error::new(napi::Status::InvalidArg, format!("invalid detectLeaks options: {e}")))?,
+      _ => ferridriver::heap::LeakOptions::default(),
+    };
+    let report = self.inner.detect_leaks(&before.inner, &opts);
+    serde_json::to_value(&report).map_err(|e| napi::Error::from_reason(format!("failed to serialize leak report: {e}")))
+  }
+
+  /// Summarize this heap snapshot in a single structured report: breakdown
+  /// statistics, top classes by retained size, detached DOM subtrees,
+  /// closure context retention, and duplicate strings.
+  #[napi]
+  pub fn summary_report(&self, top_classes: Option<u32>) -> Result<serde_json::Value> {
+    let top = top_classes.map_or(10, |n| usize::try_from(n).unwrap_or(usize::MAX));
+    let report = self.inner.summary_report(top);
+    serde_json::to_value(&report)
+      .map_err(|e| napi::Error::from_reason(format!("failed to serialize heap summary report: {e}")))
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn minimal_snapshot_json(extra_node: bool) -> String {
+    if extra_node {
+      r#"{
+        "snapshot": {
+          "meta": {
+            "node_fields": ["type", "name", "id", "self_size", "edge_count", "trace_node_id", "detachedness"],
+            "node_types": [["hidden", "array", "string", "object", "code", "closure", "regexp", "number", "native", "synthetic", "concatenated string", "sliced string", "symbol", "bigint"], "string", "number", "number", "number", "number", "number"],
+            "edge_fields": ["type", "name_or_index", "to_node"],
+            "edge_types": [["context", "element", "property", "internal", "hidden", "shortcut", "weak"], "string_or_number", "node"]
+          },
+          "node_count": 3,
+          "edge_count": 2
+        },
+        "nodes": [
+          9, 1, 1, 0, 2, 0, 0,
+          3, 2, 2, 64, 0, 0, 0,
+          3, 3, 3, 2048, 0, 0, 0
+        ],
+        "edges": [
+          2, 4, 7,
+          2, 5, 14
+        ],
+        "strings": ["", "(GC roots)", "Window", "LeakedItem", "win", "leak"]
+      }"#
+      .to_owned()
+    } else {
+      r#"{
+        "snapshot": {
+          "meta": {
+            "node_fields": ["type", "name", "id", "self_size", "edge_count", "trace_node_id", "detachedness"],
+            "node_types": [["hidden", "array", "string", "object", "code", "closure", "regexp", "number", "native", "synthetic", "concatenated string", "sliced string", "symbol", "bigint"], "string", "number", "number", "number", "number", "number"],
+            "edge_fields": ["type", "name_or_index", "to_node"],
+            "edge_types": [["context", "element", "property", "internal", "hidden", "shortcut", "weak"], "string_or_number", "node"]
+          },
+          "node_count": 2,
+          "edge_count": 1
+        },
+        "nodes": [
+          9, 1, 1, 0, 1, 0, 0,
+          3, 2, 2, 64, 0, 0, 0
+        ],
+        "edges": [
+          2, 4, 7
+        ],
+        "strings": ["", "(GC roots)", "Window", "LeakedItem", "win", "leak"]
+      }"#
+      .to_owned()
+    }
+  }
+
+  #[test]
+  fn negative_ids_and_size_bounds_return_invalid_arg() {
+    let filter_err = node_filter(Some(HeapClassOptions {
+      filter_name: Some("attributedToNativeContext".into()),
+      object_id: Some(-5),
+    }))
+    .unwrap_err();
+    assert_eq!(filter_err.status, napi::Status::InvalidArg);
+
+    let query_err = ferridriver::heap::ObjectQuery::try_from(HeapQueryOptions {
+      min_retained_size: Some(-1),
+      ..Default::default()
+    })
+    .unwrap_err();
+    assert_eq!(query_err.status, napi::Status::InvalidArg);
+
+    let snap = HeapSnapshot::parse(minimal_snapshot_json(false)).unwrap();
+    assert_eq!(snap.object(-1).unwrap_err().status, napi::Status::InvalidArg);
+    assert_eq!(snap.edges(-1).unwrap_err().status, napi::Status::InvalidArg);
+    assert_eq!(snap.retainers(-1).unwrap_err().status, napi::Status::InvalidArg);
+    assert_eq!(
+      snap.retaining_paths(-1, None).unwrap_err().status,
+      napi::Status::InvalidArg
+    );
+    assert_eq!(snap.dominators(-1).unwrap_err().status, napi::Status::InvalidArg);
+  }
+
+  #[test]
+  fn parse_summary_report_and_detect_leaks_work() {
+    let before = HeapSnapshot::parse(minimal_snapshot_json(false)).unwrap();
+    let after = HeapSnapshot::parse(minimal_snapshot_json(true)).unwrap();
+
+    let summary = after.summary_report(Some(5)).unwrap();
+    assert!(summary["statistics"]["total"].as_u64().unwrap_or(0) >= 2048);
+
+    let leaks = after
+      .detect_leaks(&before, Some(serde_json::json!({ "minDeltaBytes": 1 })))
+      .unwrap();
+    assert!(leaks["totalDeltaBytes"].as_i64().unwrap_or(0) >= 2048);
+    assert!(
+      leaks["growingClasses"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|c| c["name"] == "LeakedItem"))
+    );
   }
 }

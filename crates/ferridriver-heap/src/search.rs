@@ -53,6 +53,35 @@ pub struct ObjectQuery {
   pub sort_by: Option<QuerySort>,
 }
 
+enum ResolvedNodeType {
+  Any,
+  None,
+  Exact(u64),
+  Fallback(String),
+}
+
+impl ResolvedNodeType {
+  fn resolve(wanted: Option<&str>, type_names: &[String]) -> Self {
+    let Some(kind) = wanted else {
+      return Self::Any;
+    };
+    let lower = kind.to_lowercase();
+    if lower.is_empty() {
+      return Self::Fallback(lower);
+    }
+    let mut matched_id: Option<u64> = None;
+    for (at, name) in type_names.iter().enumerate() {
+      if name.to_lowercase() == lower {
+        if matched_id.is_some() {
+          return Self::Fallback(lower);
+        }
+        matched_id = Some(at as u64);
+      }
+    }
+    matched_id.map_or(Self::None, Self::Exact)
+  }
+}
+
 impl Analysis {
   /// Every object matching the query, in the order it asked for.
   ///
@@ -63,9 +92,12 @@ impl Analysis {
   pub fn query_objects(&self, query: &ObjectQuery) -> Result<Vec<NodeSummary>> {
     let class_name = compile(query.class_name.as_deref(), "className")?;
     let property_name = compile(query.property_name.as_deref(), "propertyName")?;
-    let node_type = query.node_type.as_ref().map(|kind| kind.to_lowercase());
-
     let snapshot = &self.snapshot;
+    let node_type = ResolvedNodeType::resolve(query.node_type.as_deref(), &snapshot.node_type_names);
+    if matches!(node_type, ResolvedNodeType::None) {
+      return Ok(Vec::new());
+    }
+
     let mut matched: Vec<usize> = Vec::new();
     for ordinal in 0..snapshot.node_count {
       let self_size = snapshot.node_self_size(ordinal);
@@ -86,19 +118,28 @@ impl Analysis {
       {
         continue;
       }
-      if let Some(pattern) = &class_name
-        && !pattern.is_match(&self.node_name(ordinal))
-      {
-        continue;
+      match &node_type {
+        ResolvedNodeType::Any => {},
+        ResolvedNodeType::None => continue,
+        ResolvedNodeType::Exact(wanted) => {
+          if snapshot.node_type(ordinal) != *wanted {
+            continue;
+          }
+        },
+        ResolvedNodeType::Fallback(wanted) => {
+          if snapshot.node_type_name(ordinal).to_lowercase() != *wanted {
+            continue;
+          }
+        },
       }
-      if let Some(wanted) = &node_type
-        && snapshot.node_type_name(ordinal).to_lowercase() != *wanted
+      if let Some(pattern) = &class_name
+        && !pattern.is_match(self.node_name_cow(ordinal).as_ref())
       {
         continue;
       }
       if let Some(pattern) = &property_name
         && !(snapshot.first_edge_index[ordinal]..snapshot.first_edge_index[ordinal + 1])
-          .any(|edge| pattern.is_match(&self.edge_display_name(edge)))
+          .any(|edge| self.with_edge_display_name(edge, |name| pattern.is_match(name)))
       {
         continue;
       }

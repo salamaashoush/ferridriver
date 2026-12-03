@@ -334,11 +334,87 @@ action_options!(crate::accessibility::AccessibilityOptions {
   strs include: String,
   strs exclude: String,
   strs tags: String,
+  strs disable_rules: String,
+  opt min_impact: crate::accessibility::AccessibilityImpact,
 });
 
 action_options!(crate::audits::PageQualityOptions {
   strs only: String,
+  strs exclude: String,
+  vec categories: crate::audits::AuditCategory,
+  raw include_not_applicable: bool,
 });
+
+#[cfg(feature = "audit")]
+action_options!(crate::audit::PerformanceOptions {
+  opt url: String,
+  raw reload: bool,
+  raw preset: ferridriver_perf::ScoringPreset,
+  raw include_coverage: bool,
+  raw include_selector_stats: bool,
+  opt save_trace_path: std::path::PathBuf,
+  raw settle_frames: u32,
+});
+
+#[cfg(feature = "audit")]
+impl<T> Action<'_, crate::audit::PerformanceOptions, T> {
+  /// Use the Lighthouse Mobile scoring & Lantern Slow-4G preset.
+  pub fn mobile(mut self) -> Self {
+    self.opts.preset = ferridriver_perf::ScoringPreset::Mobile;
+    self
+  }
+
+  /// Use the Lighthouse Desktop scoring & Lantern Dense-4G preset.
+  pub fn desktop(mut self) -> Self {
+    self.opts.preset = ferridriver_perf::ScoringPreset::Desktop;
+    self
+  }
+
+  /// Override the Chrome tracing categories recorded for this run.
+  pub fn categories(mut self, value: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    self.opts.categories = Some(value.into_iter().map(Into::into).collect());
+    self
+  }
+}
+
+#[cfg(feature = "audit")]
+action_options!(crate::audit::AuditOptions {
+  opt url: String,
+  opt reload: bool,
+  raw preset: ferridriver_perf::ScoringPreset,
+  vec categories: crate::audit::AuditCategorySelection,
+  raw include_coverage: bool,
+  raw include_selector_stats: bool,
+  opt save_trace_path: std::path::PathBuf,
+  opt budget: crate::audits::AuditBudget,
+});
+
+#[cfg(feature = "audit")]
+impl<T> Action<'_, crate::audit::AuditOptions, T> {
+  /// Use the Lighthouse Mobile scoring & Lantern Slow-4G preset.
+  pub fn mobile(mut self) -> Self {
+    self.opts.preset = ferridriver_perf::ScoringPreset::Mobile;
+    self
+  }
+
+  /// Use the Lighthouse Desktop scoring & Lantern Dense-4G preset.
+  pub fn desktop(mut self) -> Self {
+    self.opts.preset = ferridriver_perf::ScoringPreset::Desktop;
+    self
+  }
+
+  /// Configure the nested [`crate::accessibility::AccessibilityOptions`].
+  pub fn accessibility_options(mut self, opts: crate::accessibility::AccessibilityOptions) -> Self {
+    self.opts.accessibility = opts;
+    self
+  }
+
+  /// Configure the nested [`crate::audits::PageQualityOptions`].
+  pub fn page_quality_options(mut self, opts: crate::audits::PageQualityOptions) -> Self {
+    self.opts.page_quality = opts;
+    self
+  }
+}
 
 action_options!(crate::options::AddScriptTagOptions {
   opt content: String,

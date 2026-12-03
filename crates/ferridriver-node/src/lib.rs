@@ -70,3 +70,4 @@ pub use install::{
   install_firefox, install_system_deps,
 };
 pub use selectors::{register_selector_engine, set_test_id_attribute};
+pub use types::analyze_trace;

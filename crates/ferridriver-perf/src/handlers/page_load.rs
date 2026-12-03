@@ -48,18 +48,20 @@ impl PageLoadMetrics {
 
     let mut shifts: Vec<LayoutShift> = Vec::new();
 
+    let main_frame = meta.main_frame_id.as_str();
+    let is_main_frame = |event: &TraceEvent<'_>| main_frame.is_empty() || belongs_to_main_frame(event, main_frame);
+
     for event in events {
+      // Match the event name FIRST so `event.data()` is never called on
+      // the 99.5% of trace events that are not page-load markers.
       // Markers for other frames describe an iframe's load, not the
       // page's, and would silently overwrite the main frame's numbers.
-      if !meta.main_frame_id.is_empty() && !belongs_to_main_frame(event, &meta.main_frame_id) {
-        continue;
-      }
       match event.name.as_ref() {
-        "firstPaint" => metrics.first_paint = Some(to_ms(event.ts)),
-        "firstContentfulPaint" => metrics.first_contentful_paint = Some(to_ms(event.ts)),
+        "firstPaint" if is_main_frame(event) => metrics.first_paint = Some(to_ms(event.ts)),
+        "firstContentfulPaint" if is_main_frame(event) => metrics.first_contentful_paint = Some(to_ms(event.ts)),
         // Candidates supersede one another; the last before load wins,
         // which is exactly what taking every candidate in order gives.
-        "largestContentfulPaint::Candidate" => {
+        "largestContentfulPaint::Candidate" if is_main_frame(event) => {
           metrics.largest_contentful_paint = Some(to_ms(event.ts));
           if let Some(data) = event.data() {
             metrics.lcp_size = data.get("size").and_then(serde_json::Value::as_f64);
@@ -69,9 +71,15 @@ impl PageLoadMetrics {
               .is_some_and(|t| t == "image");
           }
         },
-        "MarkDOMContent" => metrics.dom_content_loaded = Some(to_ms(event.ts)),
-        "MarkLoad" => metrics.load = Some(to_ms(event.ts)),
-        "LayoutShift" => {
+        "MarkDOMContent" if is_main_frame(event) => metrics.dom_content_loaded = Some(to_ms(event.ts)),
+        "domContentLoadedEventEnd" if metrics.dom_content_loaded.is_none() && is_main_frame(event) => {
+          metrics.dom_content_loaded = Some(to_ms(event.ts));
+        },
+        "MarkLoad" if is_main_frame(event) => metrics.load = Some(to_ms(event.ts)),
+        "loadEventEnd" if metrics.load.is_none() && is_main_frame(event) => {
+          metrics.load = Some(to_ms(event.ts));
+        },
+        "LayoutShift" if is_main_frame(event) => {
           if let Some(data) = event.data() {
             // A shift within 500ms of a user interaction is excluded
             // from CLS by definition: the user asked for it.

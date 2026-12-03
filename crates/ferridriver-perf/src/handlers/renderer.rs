@@ -126,7 +126,7 @@ impl Renderer {
       }
     }
 
-    renderer.forced_reflows = find_forced_reflows(events);
+    renderer.forced_reflows = find_forced_reflows(events, main);
     renderer
   }
 }
@@ -142,25 +142,38 @@ impl Renderer {
 /// Two stacks are maintained. `all_events` holds whatever encloses the
 /// current event, and returning to depth one means a new top-level task
 /// began, which is when the previous task's reflow total is final.
-/// `js_invocations` holds only script frames, so a non-empty one means
-/// the layout below it was forced rather than scheduled.
-fn find_forced_reflows(events: &[TraceEvent<'_>]) -> Vec<ForcedReflow> {
+/// `js_invocations` holds only script frames (lazily keeping `&TraceEvent`
+/// so `args` is only parsed if a reflow actually fires inside), so a
+/// non-empty stack means the layout below it was forced rather than
+/// scheduled.
+fn find_forced_reflows(events: &[TraceEvent<'_>], main: Option<(i64, i64)>) -> Vec<ForcedReflow> {
   let threshold = f64_to_micros(FORCED_REFLOW_THRESHOLD_MS * MILLIS_TO_MICROS);
   let mut found = Vec::new();
   let mut all_events: Vec<Micro> = Vec::new();
-  let mut js_invocations: Vec<(Micro, String)> = Vec::new();
+  let mut js_invocations: Vec<(Micro, &TraceEvent<'_>)> = Vec::new();
   let mut task_reflows: Vec<ForcedReflow> = Vec::new();
 
   for event in events {
+    if let Some((pid, tid)) = main
+      && (event.pid != pid || event.tid != tid)
+    {
+      continue;
+    }
+
     let end = event.end();
     // Anything that finished before this event started no longer
-    // encloses it.
-    all_events.retain(|open_end| event.ts <= *open_end);
+    // encloses it. On a single thread events are nested in trace order,
+    // so popping from the top is O(1) amortized.
+    while all_events.last().is_some_and(|open_end| event.ts > *open_end) {
+      all_events.pop();
+    }
     all_events.push(end);
-    js_invocations.retain(|(open_end, _)| event.ts <= *open_end);
+    while js_invocations.last().is_some_and(|(open_end, _)| event.ts > *open_end) {
+      js_invocations.pop();
+    }
 
     if is_js_invocation(&event.name) {
-      js_invocations.push((end, script_frame(event)));
+      js_invocations.push((end, event));
       continue;
     }
     if !js_invocations.is_empty() && REFLOW_EVENTS.contains(&event.name.as_ref()) {
@@ -172,11 +185,13 @@ fn find_forced_reflows(events: &[TraceEvent<'_>]) -> Vec<ForcedReflow> {
         // that is what a developer would go and change; the outermost
         // frame is usually `EventDispatch`, which names only the event
         // type and attributes every reflow on the page to "click".
+        // Resolved lazily so `args` is untouched unless a reflow fires.
         function: js_invocations
           .iter()
           .rev()
-          .find(|(_, name)| !name.is_empty())
-          .map_or_default(|(_, name)| name.clone()),
+          .map(|(_, js_event)| script_frame(js_event))
+          .find(|name| !name.is_empty())
+          .unwrap_or_default(),
       });
       continue;
     }

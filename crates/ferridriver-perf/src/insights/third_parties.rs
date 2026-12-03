@@ -13,6 +13,21 @@ use crate::insights::{Check, Insight, Item, Severity};
 
 #[must_use]
 pub fn run(requests: &[NetworkRequest], first_party_url: &str) -> Insight {
+  run_with_cpu(requests, first_party_url, &FxHashMap::default())
+}
+
+/// Same as [`run`], additionally attributing main-thread CPU time per
+/// third-party host onto each item (`wasted_ms`) and `thirdPartyMainThreadMs`.
+#[expect(
+  clippy::implicit_hasher,
+  reason = "FxHashMap is the workspace-enforced hash map type"
+)]
+#[must_use]
+pub fn run_with_cpu(
+  requests: &[NetworkRequest],
+  first_party_url: &str,
+  cpu_by_host: &FxHashMap<String, f64>,
+) -> Insight {
   // Without a first party there is nothing to be third TO. Reporting
   // every origin as third-party would be strictly worse than saying
   // nothing, so an unresolvable page URL yields an empty result.
@@ -29,17 +44,33 @@ pub fn run(requests: &[NetworkRequest], first_party_url: &str) -> Insight {
     *bytes_by_origin.entry(origin).or_default() += request.encoded_data_length;
   }
 
+  let mut total_cpu_ms = 0.0;
   let mut items: Vec<Item> = bytes_by_origin
     .into_iter()
-    .map(|(origin, bytes)| Item {
-      label: origin,
-      value: crate::units::count_to_f64(bytes),
-      unit: "bytes",
+    .map(|(origin, bytes)| {
+      let bytes_f = crate::units::count_to_f64(bytes);
+      let mut item = Item::new(origin.clone(), bytes_f, "bytes")
+        .with_url(origin.clone())
+        .with_wasted_bytes(bytes_f);
+      if let Some(&cpu_ms) = cpu_by_host.get(&origin)
+        && cpu_ms > 0.0
+      {
+        total_cpu_ms += cpu_ms;
+        item = item.with_wasted_ms(cpu_ms);
+      }
+      item
     })
     .collect();
-  items.sort_by(|a, b| b.value.total_cmp(&a.value));
+  items.sort_by(|a, b| b.value.total_cmp(&a.value).then_with(|| a.label.cmp(&b.label)));
 
   let total: f64 = items.iter().map(|i| i.value).sum();
+  let mut metrics = vec![
+    ("thirdPartyOrigins".into(), crate::units::len_to_f64(items.len())),
+    ("thirdPartyBytes".into(), total),
+  ];
+  if total_cpu_ms > 0.0 {
+    metrics.push(("thirdPartyMainThreadMs".into(), total_cpu_ms));
+  }
   Insight {
     key: "ThirdParties".into(),
     title: "Third parties".into(),
@@ -61,6 +92,13 @@ pub fn run(requests: &[NetworkRequest], first_party_url: &str) -> Insight {
       passed: items.is_empty(),
       detail: if items.is_empty() {
         "No third-party requests".into()
+      } else if total_cpu_ms > 0.0 {
+        format!(
+          "{} third-party origins, {:.0} KB transferred, {:.0} ms main-thread time",
+          items.len(),
+          total / 1024.0,
+          total_cpu_ms
+        )
       } else {
         format!(
           "{} third-party origins, {:.0} KB transferred",
@@ -69,10 +107,7 @@ pub fn run(requests: &[NetworkRequest], first_party_url: &str) -> Insight {
         )
       },
     }],
-    metrics: vec![
-      ("thirdPartyOrigins".into(), crate::units::len_to_f64(items.len())),
-      ("thirdPartyBytes".into(), total),
-    ],
+    metrics,
     items,
   }
 }

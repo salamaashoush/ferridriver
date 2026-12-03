@@ -5,7 +5,7 @@
 //! boundary via [`super::convert::FerriResultCtxExt`].
 
 pub(crate) mod callbacks;
-mod capture;
+pub(crate) mod capture;
 mod events;
 pub(crate) mod options;
 mod profiler;
@@ -59,8 +59,6 @@ pub struct PageJs {
   locator_handler_ids: Arc<std::sync::Mutex<rustc_hash::FxHashMap<String, Vec<u64>>>>,
   #[qjs(skip_trace)]
   coverage_session: Arc<tokio::sync::Mutex<Option<ferridriver::CdpSession>>>,
-  #[qjs(skip_trace)]
-  cpu_profile_session: Arc<tokio::sync::Mutex<Option<ferridriver::CdpSession>>>,
 }
 
 impl PageJs {
@@ -71,7 +69,6 @@ impl PageJs {
       vm: None,
       locator_handler_ids: Arc::new(std::sync::Mutex::new(rustc_hash::FxHashMap::default())),
       coverage_session: Arc::new(tokio::sync::Mutex::new(None)),
-      cpu_profile_session: Arc::new(tokio::sync::Mutex::new(None)),
     }
   }
 
@@ -82,7 +79,6 @@ impl PageJs {
       vm: Some(vm),
       locator_handler_ids: Arc::new(std::sync::Mutex::new(rustc_hash::FxHashMap::default())),
       coverage_session: Arc::new(tokio::sync::Mutex::new(None)),
-      cpu_profile_session: Arc::new(tokio::sync::Mutex::new(None)),
     }
   }
 
@@ -895,10 +891,9 @@ crate::bindings::macros::qjs_impl! {
 
   /// ferridriver extension: `page.checkPageQuality(options?)`.
   ///
-  /// The ten Lighthouse audits that score a page as it stands. Pass
-  /// `{ only: ['meta-description'] }` to run a subset. `http-status-code`
-  /// and `is-crawlable` need the main document's own response and are
-  /// absent for a document that arrived without one.
+  /// The Lighthouse SEO, Best Practices, and Security header audits over the
+  /// live page. Pass `{ only?, exclude?, categories?, includeNotApplicable? }`
+  /// to filter which audits run or appear in the report.
   ///
   /// # Errors
   ///
@@ -913,6 +908,54 @@ crate::bindings::macros::qjs_impl! {
   ) -> rquickjs::Result<rquickjs::Value<'js>> {
     call_site
       .scope(async move { self.check_page_quality_impl(&ctx, options).await })
+      .await
+  }
+
+  /// ferridriver extension: `page.analyzePerformance(options?)`.
+  ///
+  /// Records a Chrome performance trace (plus optional JS/CSS coverage and
+  /// Blink selector stats) and returns Core Web Vitals, Lighthouse v12
+  /// Performance scoring, Lantern simulated projections, main-thread
+  /// diagnostics, waterfall requests, and `DevTools` insights. Chromium only.
+  ///
+  /// # Errors
+  ///
+  /// Rejects with a `TypeError` when `options` is malformed, a sandbox error
+  /// when `saveTracePath` is not writable, and with the core failure
+  /// (`TimeoutError`, `TargetClosedError` or `FerriError`) when tracing or
+  /// analysis fails.
+  #[qjs(rename = "analyzePerformance")]
+  pub async fn analyze_performance<'js>(
+    &self,
+    call_site: crate::bindings::CallSite,
+    ctx: rquickjs::Ctx<'js>,
+    options: Opt<rquickjs::Value<'js>>,
+  ) -> rquickjs::Result<rquickjs::Value<'js>> {
+    call_site
+      .scope(async move { self.analyze_performance_impl(&ctx, options).await })
+      .await
+  }
+
+  /// ferridriver extension: `page.audit(options?)`.
+  ///
+  /// Runs a unified Lighthouse-style audit across Performance, Accessibility,
+  /// Best Practices, SEO, and Security headers, computing 0–100 category
+  /// scores and evaluating optional CI budget thresholds.
+  ///
+  /// # Errors
+  ///
+  /// Rejects with a `TypeError` when `options` is malformed, a sandbox error
+  /// when `saveTracePath` is not writable, and with the core failure
+  /// (`TimeoutError`, `TargetClosedError` or `FerriError`) when the audit fails.
+  #[qjs(rename = "audit")]
+  pub async fn audit<'js>(
+    &self,
+    call_site: crate::bindings::CallSite,
+    ctx: rquickjs::Ctx<'js>,
+    options: Opt<rquickjs::Value<'js>>,
+  ) -> rquickjs::Result<rquickjs::Value<'js>> {
+    call_site
+      .scope(async move { self.audit_impl(&ctx, options).await })
       .await
   }
 

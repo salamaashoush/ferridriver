@@ -147,15 +147,20 @@ pub fn run(scripts: &[Script], lantern: Option<&crate::lantern::Context>) -> Ins
 
     let mut found: Vec<&str> = matched.into_iter().collect();
     found.sort_unstable();
-    items.push(Item {
-      label: format!(
+    let mut item = Item::new(
+      format!(
         "{} ({})",
         if script.url.is_empty() { "(inline)" } else { &script.url },
         found.join(", ")
       ),
-      value: f64::from(wasted),
-      unit: "bytes",
-    });
+      f64::from(wasted),
+      "bytes",
+    )
+    .with_wasted_bytes(f64::from(wasted));
+    if !script.url.is_empty() {
+      item = item.with_url(script.url.clone());
+    }
+    items.push(item);
   }
 
   items.sort_by(|a, b| b.value.total_cmp(&a.value));

@@ -223,12 +223,13 @@ impl McpServer {
   }
 
   /// Release everything the server holds for `context` after its
-  /// browser-side state is gone: the caches, and the script session
-  /// (its `QuickJS` VM, `vars`, and HTTP client). Without the session
-  /// drop, closing a context left a warm VM alive until the LRU cap or
+  /// browser-side state is gone: the caches, diagnostics snapshots, and the
+  /// script session (its `QuickJS` VM, `vars`, and HTTP client). Without the
+  /// session drop, closing a context left a warm VM alive until the LRU cap or
   /// the idle TTL got to it.
   pub(crate) async fn release_context(&self, context: &str) -> Result<(), String> {
     self.invalidate_context(context);
+    self.state.clear_diagnostics(context);
     self.sessions.remove(context).await.map_err(|error| error.message)
   }
 
@@ -326,6 +327,16 @@ impl McpServer {
   pub async fn page(&self, context: &str) -> Result<Arc<Page>, ErrorData> {
     let any_page = Box::pin(self.ensure_active_page(context)).await?;
     Ok(self.wrapper_for(context, any_page).await)
+  }
+
+  /// Return the active `Page` for `context` if one is already open, without
+  /// cold-starting a browser or opening a new tab.
+  pub(crate) async fn existing_page(&self, context: &str) -> Option<Arc<Page>> {
+    let any_page = {
+      let state = self.state.read().await;
+      state.active_page(context).ok().cloned()
+    }?;
+    Some(self.wrapper_for(context, any_page).await)
   }
 
   /// Cached-or-fresh `Page` wrapper for `context` over `any_page`.

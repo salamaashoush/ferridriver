@@ -370,10 +370,11 @@ impl Page {
   /// bundled, so this throws until it has been.
   #[napi]
   pub async fn check_accessibility(&self, options: Option<AccessibilityAuditOptions>) -> Result<AccessibilityReport> {
+    let core_opts = options.map(TryInto::try_into).transpose()?;
     let report = self
       .inner
       .check_accessibility()
-      .maybe_options(options.map(Into::into))
+      .maybe_options(core_opts)
       .await
       .into_napi()?;
     Ok(report.into())
@@ -424,24 +425,65 @@ impl Page {
     Ok(crate::heap::HeapSnapshot::new(snapshot))
   }
 
-  /// Audit the page against the ten Lighthouse checks that score a
-  /// live page: `doctype`, `meta-description`, `canonical`,
-  /// `crawlable-anchors`, `link-text`, `image-aspect-ratio`,
-  /// `image-size-responsive`, `paste-preventing-inputs`,
-  /// `http-status-code` and `is-crawlable`.
-  ///
-  /// The last two read the main document's own response rather than the
-  /// DOM, and are absent from the report for a document that arrived
-  /// without one.
+  /// Audit the page against Lighthouse SEO, Best Practices, and Security
+  /// header checks.
   #[napi]
   pub async fn check_page_quality(&self, options: Option<PageQualityOptions>) -> Result<PageQualityReport> {
+    let core_opts = options.map(TryInto::try_into).transpose()?;
     let report = self
       .inner
       .check_page_quality()
-      .maybe_options(options.map(Into::into))
+      .maybe_options(core_opts)
       .await
       .into_napi()?;
-    Ok(report.into())
+    Ok(PageQualityReport::from_core(report, self.inner.url()))
+  }
+
+  /// Run a unified Lighthouse-style audit across Performance, Accessibility,
+  /// Best Practices, SEO, and Security headers, returning the full
+  /// `UnifiedAuditReport` JSON object along with `passedBudget` and `markdown`.
+  #[napi(
+    ts_args_type = "options?: Record<string, unknown>",
+    ts_return_type = "Promise<Record<string, unknown>>"
+  )]
+  pub async fn audit(&self, options: Option<serde_json::Value>) -> Result<serde_json::Value> {
+    let opts: ferridriver::audit::AuditOptions = match options {
+      Some(value) if !value.is_null() => serde_json::from_value(value)
+        .map_err(|e| napi::Error::new(napi::Status::InvalidArg, format!("invalid audit options: {e}")))?,
+      _ => ferridriver::audit::AuditOptions::default(),
+    };
+    let report = self.inner.audit().options(opts).await.into_napi()?;
+    let passed_budget = report.passed_budget();
+    let markdown = report.to_markdown();
+    let mut value = serde_json::to_value(&report)
+      .map_err(|e| napi::Error::from_reason(format!("failed to serialize audit report: {e}")))?;
+    if let serde_json::Value::Object(map) = &mut value {
+      map.insert("passedBudget".to_owned(), serde_json::Value::Bool(passed_budget));
+      map.insert("markdown".to_owned(), serde_json::Value::String(markdown));
+    }
+    Ok(value)
+  }
+
+  /// Record a Chrome performance trace and analyze it with `ferridriver-perf`,
+  /// returning Core Web Vitals, Lighthouse v12 Performance scoring, Lantern
+  /// simulated projections, main-thread diagnostics, and insights. Chromium only.
+  #[napi(
+    ts_args_type = "options?: Record<string, unknown>",
+    ts_return_type = "Promise<Record<string, unknown>>"
+  )]
+  pub async fn analyze_performance(&self, options: Option<serde_json::Value>) -> Result<serde_json::Value> {
+    let opts: ferridriver::audit::PerformanceOptions = match options {
+      Some(value) if !value.is_null() => serde_json::from_value(value).map_err(|e| {
+        napi::Error::new(
+          napi::Status::InvalidArg,
+          format!("invalid analyzePerformance options: {e}"),
+        )
+      })?,
+      _ => ferridriver::audit::PerformanceOptions::default(),
+    };
+    let report = self.inner.analyze_performance().options(opts).await.into_napi()?;
+    serde_json::to_value(&report)
+      .map_err(|e| napi::Error::from_reason(format!("failed to serialize performance report: {e}")))
   }
 
   // ── Screenshots ─────────────────────────────────────────────────────────
@@ -627,6 +669,20 @@ impl Page {
   #[napi(ts_return_type = "Promise<Array<any>>")]
   pub async fn stop_tracing(&self) -> Result<Vec<serde_json::Value>> {
     self.inner.stop_tracing().await.map_err(crate::error::to_napi)
+  }
+
+  /// Start V8 CPU profiling on this page. Chromium only.
+  #[napi]
+  pub async fn start_cpu_profile(&self) -> Result<()> {
+    self.inner.start_cpu_profile().await.into_napi()
+  }
+
+  /// Stop V8 CPU profiling and return the Chrome `DevTools` `.cpuprofile`
+  /// JSON object (`nodes`, `startTime`, `endTime`, `samples`, `timeDeltas`).
+  /// Chromium only.
+  #[napi(ts_return_type = "Promise<Record<string, unknown>>")]
+  pub async fn stop_cpu_profile(&self) -> Result<serde_json::Value> {
+    self.inner.stop_cpu_profile().await.into_napi()
   }
 
   #[napi]

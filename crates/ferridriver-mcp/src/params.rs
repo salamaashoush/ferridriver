@@ -85,124 +85,6 @@ pub struct NavigateParams {
   pub session: SessionParam,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct NewPageParams {
-  #[schemars(description = "URL to open.")]
-  pub url: Option<String>,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct ClosePageParams {
-  #[schemars(description = "Page index to close.")]
-  pub page_index: usize,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct SelectPageParams {
-  #[schemars(description = "Page index.")]
-  pub page_index: usize,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct ClickParams {
-  #[schemars(description = "Element ref from snapshot.")]
-  pub r#ref: Option<String>,
-  #[schemars(description = "CSS selector fallback.")]
-  pub selector: Option<String>,
-  #[schemars(description = "Double click.")]
-  pub double_click: Option<bool>,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct ClickAtParams {
-  #[schemars(description = "X coordinate in viewport pixels.")]
-  pub x: f64,
-  #[schemars(description = "Y coordinate in viewport pixels.")]
-  pub y: f64,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct HoverParams {
-  #[schemars(description = "Element ref.")]
-  pub r#ref: Option<String>,
-  #[schemars(description = "CSS selector.")]
-  pub selector: Option<String>,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct FillParams {
-  #[schemars(description = "Element ref.")]
-  pub r#ref: Option<String>,
-  #[schemars(description = "CSS selector.")]
-  pub selector: Option<String>,
-  #[schemars(description = "Value to fill.")]
-  pub value: String,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct TypeTextParams {
-  #[schemars(
-    description = "Text to send as keyboard input. Types into whichever element is focused—use click(ref=...) on the field first."
-  )]
-  pub text: String,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct PressKeyParams {
-  #[schemars(
-    description = "Key or shortcut. Examples: Enter, Tab, ArrowDown, Escape, Control+a, Meta+v, Control+Shift+t (Playwright-style)."
-  )]
-  pub key: String,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct DragParams {
-  #[schemars(description = "Start X coordinate in viewport pixels.")]
-  pub from_x: f64,
-  #[schemars(description = "Start Y coordinate in viewport pixels.")]
-  pub from_y: f64,
-  #[schemars(description = "End X coordinate in viewport pixels.")]
-  pub to_x: f64,
-  #[schemars(description = "End Y coordinate in viewport pixels.")]
-  pub to_y: f64,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct ScrollParams {
-  #[schemars(description = "Horizontal scroll amount in pixels. Positive = right, negative = left.")]
-  pub delta_x: Option<f64>,
-  #[schemars(
-    description = "Vertical scroll amount in pixels. Positive = down, negative = up. Common values: 300 (one scroll), -300 (scroll up)."
-  )]
-  pub delta_y: Option<f64>,
-  #[schemars(
-    description = "CSS selector to scroll into view. When provided, delta_x/delta_y are ignored and the element is scrolled into the viewport."
-  )]
-  pub selector: Option<String>,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
 /// Encoding for a captured screenshot.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -293,122 +175,6 @@ pub struct SnapshotParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct SessionOnlyParams {
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct SetCookieParams {
-  pub name: String,
-  pub value: String,
-  pub domain: Option<String>,
-  pub path: Option<String>,
-  pub secure: Option<bool>,
-  pub http_only: Option<bool>,
-  pub expires: Option<f64>,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct DeleteCookieParams_ {
-  pub name: String,
-  pub domain: Option<String>,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct EmulateDeviceParams {
-  pub width: Option<i64>,
-  pub height: Option<i64>,
-  pub device_scale_factor: Option<f64>,
-  pub mobile: Option<bool>,
-  pub user_agent: Option<String>,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct SetGeolocationParams {
-  pub latitude: f64,
-  pub longitude: f64,
-  pub accuracy: Option<f64>,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct SetNetworkStateParams {
-  #[schemars(description = "offline or online.")]
-  pub state: String,
-  pub download_throughput: Option<f64>,
-  pub upload_throughput: Option<f64>,
-  pub latency: Option<f64>,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct LocalStorageKeyParams {
-  pub key: String,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct LocalStorageSetParams {
-  pub key: String,
-  pub value: String,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct SetContentParams {
-  pub html: String,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct ConsoleMessagesParams {
-  #[schemars(description = "Filter: log, warn, error, info, debug, or all.")]
-  pub level: Option<String>,
-  #[schemars(description = "Max messages to return.")]
-  pub limit: Option<usize>,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct NetworkRequestsParams {
-  #[schemars(description = "Max requests to return.")]
-  pub limit: Option<usize>,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct FormField {
-  #[schemars(description = "Element ref.")]
-  pub r#ref: Option<String>,
-  #[schemars(description = "CSS selector.")]
-  pub selector: Option<String>,
-  #[schemars(description = "Value to fill.")]
-  pub value: String,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct FillFormParams {
-  #[schemars(description = "Array of {ref, selector, value} fields.")]
-  pub fields: Vec<FormField>,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SearchPageParams {
   #[schemars(description = "Text or regex pattern to search for in page content.")]
   pub pattern: String,
@@ -426,43 +192,7 @@ pub struct SearchPageParams {
   pub session: SessionParam,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct SelectOptionParams {
-  #[schemars(description = "Element ref from snapshot.")]
-  pub r#ref: Option<String>,
-  #[schemars(description = "CSS selector.")]
-  pub selector: Option<String>,
-  #[schemars(description = "Option value to select.")]
-  pub value: Option<String>,
-  #[schemars(description = "Option text/label to select.")]
-  pub label: Option<String>,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct GetDropdownOptionsParams {
-  #[schemars(description = "Element ref from snapshot.")]
-  pub r#ref: Option<String>,
-  #[schemars(description = "CSS selector.")]
-  pub selector: Option<String>,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct UploadFileParams {
-  #[schemars(description = "Element ref from snapshot (preferred for file inputs).")]
-  pub r#ref: Option<String>,
-  #[schemars(description = "CSS selector for the file input when `ref` is not used.")]
-  pub selector: Option<String>,
-  #[schemars(description = "Absolute path to the file to upload.")]
-  pub path: String,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-// ── Consolidated param types (used by refactored tool modules) ─────────────
+// ── Consolidated param types ─────────────────────────────────────────────────
 
 /// What `page` should do to the session's tabs, context, or browser.
 ///
@@ -507,70 +237,6 @@ pub struct PageParams {
   pub session: SessionParam,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct CookiesParams {
-  #[schemars(description = "Action: get, set, delete, clear.")]
-  pub action: String,
-  #[schemars(description = "Cookie name (required for set/delete).")]
-  pub name: Option<String>,
-  #[schemars(description = "Cookie value (required for set).")]
-  pub value: Option<String>,
-  #[schemars(description = "Cookie domain (e.g. '.example.com'). Required for set. Used to scope delete.")]
-  pub domain: Option<String>,
-  #[schemars(description = "Cookie path. Defaults to '/'.")]
-  pub path: Option<String>,
-  #[schemars(description = "Restrict cookie to HTTPS only. Default: false.")]
-  pub secure: Option<bool>,
-  #[schemars(description = "Prevent JavaScript access to cookie. Default: false.")]
-  pub http_only: Option<bool>,
-  #[schemars(description = "Cookie expiry as Unix timestamp in seconds. Omit for session cookie.")]
-  pub expires: Option<f64>,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct StorageParams {
-  #[schemars(description = "Action: get, set, list, clear.")]
-  pub action: String,
-  #[schemars(description = "Storage key (required for get/set).")]
-  pub key: Option<String>,
-  #[schemars(description = "Storage value (required for set).")]
-  pub value: Option<String>,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct EmulateParams {
-  #[schemars(description = "Viewport width in pixels. Common: 375 (iPhone), 768 (tablet), 1280 (desktop).")]
-  pub width: Option<i64>,
-  #[schemars(description = "Viewport height in pixels.")]
-  pub height: Option<i64>,
-  #[schemars(description = "Device pixel ratio. 1.0 = standard, 2.0 = retina/HiDPI, 3.0 = ultra-high density.")]
-  pub device_scale_factor: Option<f64>,
-  #[schemars(description = "Enable mobile mode (touch events, mobile viewport behavior). Default: false.")]
-  pub mobile: Option<bool>,
-  #[schemars(description = "Custom User-Agent string to override the browser default.")]
-  pub user_agent: Option<String>,
-  #[schemars(description = "Latitude for geolocation override (-90 to 90).")]
-  pub latitude: Option<f64>,
-  #[schemars(description = "Longitude for geolocation override (-180 to 180).")]
-  pub longitude: Option<f64>,
-  #[schemars(description = "Geolocation accuracy in meters. Default: 1.0.")]
-  pub accuracy: Option<f64>,
-  #[schemars(description = "Network state: 'offline' (disable network) or 'online' (restore network).")]
-  pub network: Option<String>,
-  #[schemars(description = "Network latency in milliseconds. Simulates slow connections.")]
-  pub latency: Option<f64>,
-  #[schemars(description = "Download speed limit in bytes/sec. -1 = unlimited. Example: 50000 = ~50KB/s (slow 3G).")]
-  pub download_throughput: Option<f64>,
-  #[schemars(description = "Upload speed limit in bytes/sec. -1 = unlimited.")]
-  pub upload_throughput: Option<f64>,
-  #[serde(flatten)]
-  pub session: SessionParam,
-}
-
 /// What `diagnostics` should report.
 ///
 /// A closed set rather than a free `String` so the accepted values live in the
@@ -580,14 +246,38 @@ pub struct EmulateParams {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticsKind {
-  /// Console messages (log/warn/error).
+  /// Console messages (`console.*` + uncaught `pageerror`s) with pagination and filtering.
   Console,
-  /// HTTP requests seen since load.
+  /// Full detail for one console entry by `id`, including CDP stack frames.
+  ConsoleDetail,
+  /// HTTP requests seen since load, with optional `resource_type`, `filter`, pagination, and `summary`.
   Network,
-  /// Begin performance tracing.
+  /// Full detail for one HTTP request by `id` (request/response headers, timing, security, bounded body).
+  NetworkDetail,
+  /// Begin performance tracing (or run a 1-call trace + analysis when `auto_stop: true`).
   TraceStart,
-  /// End tracing and report metrics.
+  /// End tracing and report Core Web Vitals, Lighthouse Performance score, Lantern projections, and insights.
   TraceStop,
+  /// Drill into one insight key (or `"waterfall"`) from the last cached trace.
+  TraceInsight,
+  /// Unified Lighthouse-style audit across Performance, Accessibility, Best Practices, SEO, and Security.
+  Audit,
+  /// Axe-core accessibility audit with Lighthouse 0-100 Accessibility score and worst-first violations.
+  Accessibility,
+  /// Lighthouse-compatible SEO, Best Practices, and Security header checks.
+  PageQuality,
+  /// Capture a compact V8 heap snapshot and return summary stats, top classes, detached DOM, and duplicate strings.
+  HeapSummary,
+  /// Capture and cache a compact V8 heap baseline for subsequent leak diffing.
+  HeapBaseline,
+  /// Capture a new compact V8 heap snapshot and diff against baseline (or previous snapshot) to detect leaks.
+  HeapDiff,
+  /// Query the latest cached V8 heap snapshot (`retaining_paths`, `dominators`, `retainers`, `object`, `duplicate_strings`, `detached_dom`).
+  HeapQuery,
+  /// Start V8 JS and Blink CSS code coverage tracking (Chromium only).
+  CoverageStart,
+  /// Stop JS and CSS code coverage tracking and return top unused assets.
+  CoverageStop,
 }
 
 /// Severity filter for the console feed.
@@ -598,7 +288,7 @@ pub enum ConsoleLevel {
   Log,
   /// `console.warn`.
   Warn,
-  /// `console.error`.
+  /// `console.error` and uncaught `pageerror` exceptions.
   Error,
   /// `console.info`.
   Info,
@@ -610,39 +300,204 @@ pub enum ConsoleLevel {
 }
 
 impl ConsoleLevel {
-  /// Whether a message of this `console.*` type passes the filter.
+  /// Whether a message of this `console.*` type (or `pageerror`) passes the filter.
   #[must_use]
   pub fn accepts(self, type_str: &str) -> bool {
     match self {
       Self::All => true,
       Self::Log => type_str == "log",
       Self::Warn => matches!(type_str, "warn" | "warning"),
-      Self::Error => type_str == "error",
+      Self::Error => matches!(type_str, "error" | "pageerror"),
       Self::Info => type_str == "info",
       Self::Debug => type_str == "debug",
     }
   }
 }
 
+/// Accept either a JSON string or an unsigned integer for `DiagnosticsParams::id`
+/// so callers can pass `id: "1234.5"`, `id: "3"`, or `id: 3` seamlessly.
+fn deserialize_opt_string_or_u64<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  struct IdVisitor;
+
+  impl<'de> serde::de::Visitor<'de> for IdVisitor {
+    type Value = Option<String>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      formatter.write_str("a string, non-negative integer, or null")
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+      Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+      Ok(None)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+      D: serde::Deserializer<'de>,
+    {
+      deserializer.deserialize_any(self)
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+      Ok(Some(v.to_string()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+      Ok(Some(v))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+      Ok(Some(v.to_string()))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+    where
+      E: serde::de::Error,
+    {
+      u64::try_from(v)
+        .map(|n| Some(n.to_string()))
+        .map_err(|_| E::custom("id must be non-negative"))
+    }
+  }
+
+  deserializer.deserialize_option(IdVisitor)
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct DiagnosticsParams {
-  #[schemars(description = "REQUIRED. One of: console, network, trace_start, trace_stop.")]
+  #[schemars(
+    description = "REQUIRED. One of: console, console_detail, network, network_detail, trace_start, trace_stop, \
+                   trace_insight, audit, accessibility, page_quality, heap_summary, heap_baseline, heap_diff, \
+                   heap_query, coverage_start, coverage_stop."
+  )]
   pub r#type: DiagnosticsKind,
   #[schemars(description = "Filter level for console: log, warn, error, info, debug, all (default).")]
+  #[serde(default)]
   pub level: Option<ConsoleLevel>,
-  #[schemars(description = "Max entries to return. Defaults to 50.")]
+  #[schemars(
+    description = "Max entries/items to return. Defaults to 50 for logs, 30 for waterfall, 20 for coverage, 10 for heap, 5 for reports."
+  )]
+  #[serde(default)]
   pub limit: Option<usize>,
+  #[schemars(description = "Pagination offset (0-based) for console, network, or waterfall listings.")]
+  #[serde(default)]
+  pub offset: Option<usize>,
   #[schemars(
     description = "Case-insensitive substring match. For network, matches the request URL; for console, matches the \
-                   message text. Applied before `limit`, so the newest N *matching* entries come back."
+                   message text. Applied before pagination."
   )]
+  #[serde(default)]
   pub filter: Option<String>,
   #[schemars(
-    description = "For network: return only { method, status, url } per request instead of the full record. Full \
-                   records include every request and response header and can run to hundreds of KB on a real page, so \
-                   prefer this unless you specifically need headers."
+    description = "For network: case-insensitive resource type filter (e.g. 'fetch', 'xhr', 'script', 'document', 'stylesheet', 'image')."
   )]
+  #[serde(default)]
+  pub resource_type: Option<String>,
+  #[schemars(
+    description = "For console_detail / network_detail: entry ID (string request ID or numeric index from console/network listing)."
+  )]
+  #[schemars(with = "Option<String>")]
+  #[serde(default, deserialize_with = "deserialize_opt_string_or_u64")]
+  pub id: Option<String>,
+  #[schemars(description = "Optional numeric index alias for console_detail / network_detail when `id` is omitted.")]
+  #[serde(default)]
+  pub index: Option<usize>,
+  #[schemars(
+    description = "For network: return compact { id, method, status, resourceType, url, failure } per request instead \
+                   of full records with request/response headers."
+  )]
+  #[serde(default)]
   pub summary: Option<bool>,
+  #[schemars(
+    description = "For trace_start / audit / coverage_start: whether to reload the page during capture. \
+                   Defaults to true for trace_start(auto_stop=true) and performance audits."
+  )]
+  #[serde(default)]
+  pub reload: Option<bool>,
+  #[schemars(
+    description = "For trace_start: when true, runs a complete 1-call performance trace + analysis (reloading by default) and caches the report."
+  )]
+  #[serde(default)]
+  pub auto_stop: Option<bool>,
+  #[schemars(
+    description = "Lighthouse scoring and Lantern throttling preset for audit / trace: 'mobile' (default) or 'desktop'."
+  )]
+  #[serde(default)]
+  pub preset: Option<String>,
+  #[schemars(
+    description = "Category selector: for audit ('performance', 'accessibility', 'best-practices', 'seo'); \
+                   for page_quality ('seo', 'best-practices'); for trace_start (custom Chrome trace categories)."
+  )]
+  #[serde(default)]
+  pub categories: Option<Vec<String>>,
+  #[schemars(
+    description = "For audit / trace_start(auto_stop=true): collect V8 JS and Blink CSS coverage for UnusedJavaScript/UnusedCSS insights."
+  )]
+  #[serde(default)]
+  pub include_coverage: Option<bool>,
+  #[schemars(
+    description = "For audit / trace_start: enable Blink CSS selector statistics for SlowCSSSelector insight."
+  )]
+  #[serde(default)]
+  pub include_selector_stats: Option<bool>,
+  #[schemars(
+    description = "For trace_start(auto_stop=true) / trace_stop / audit: persist raw trace or report artifact under artifacts_root."
+  )]
+  #[serde(default)]
+  pub save: Option<bool>,
+  #[schemars(
+    description = "For trace_insight: insight key from the last trace (case-insensitive, e.g. 'RenderBlocking', 'LCPBreakdown', 'UnusedJavaScript') \
+                   or 'waterfall' for the network waterfall."
+  )]
+  #[serde(default)]
+  pub insight: Option<String>,
+  #[schemars(description = "For accessibility: CSS selectors to restrict the axe-core audit to.")]
+  #[serde(default)]
+  pub include: Option<Vec<String>>,
+  #[schemars(description = "For accessibility (CSS selectors to skip) or page_quality (audit IDs to skip).")]
+  #[serde(default)]
+  pub exclude: Option<Vec<String>>,
+  #[schemars(
+    description = "For accessibility: axe-core rule tags to run (e.g. 'wcag2a', 'wcag2aa', 'best-practice')."
+  )]
+  #[serde(default)]
+  pub tags: Option<Vec<String>>,
+  #[schemars(description = "For accessibility: specific axe-core rule IDs to disable.")]
+  #[serde(default)]
+  pub disable_rules: Option<Vec<String>>,
+  #[schemars(
+    description = "For accessibility: minimum violation impact to report ('minor', 'moderate', 'serious', 'critical')."
+  )]
+  #[serde(default)]
+  pub min_impact: Option<String>,
+  #[schemars(description = "For page_quality: restrict to these audit IDs (e.g. ['meta-description', 'csp-xss']).")]
+  #[serde(default)]
+  pub only: Option<Vec<String>>,
+  #[schemars(
+    description = "For heap_query: V8 heap object ID (numeric, e.g. from heap_diff sample ID or heap_summary)."
+  )]
+  #[serde(default)]
+  pub node_id: Option<u64>,
+  #[schemars(
+    description = "For heap_query: 'retaining_paths' | 'dominators' | 'retainers' | 'object' (require node_id), \
+                   or 'duplicate_strings' | 'detached_dom' (no node_id needed)."
+  )]
+  #[serde(default)]
+  pub query_mode: Option<String>,
+  #[schemars(description = "For heap_query: optional class name regex filter when querying detached DOM or objects.")]
+  #[serde(default)]
+  pub class_name: Option<String>,
+  #[schemars(
+    description = "Output format: 'markdown' (default for audit/accessibility/page_quality/trace/heap/coverage) or 'json'."
+  )]
+  #[serde(default)]
+  pub format: Option<String>,
   #[serde(flatten)]
   pub session: SessionParam,
 }
@@ -710,9 +565,14 @@ pub struct WebMcpCallParams {
   #[schemars(description = "Tool input: a JSON object matching the tool's input schema. Default: {}.")]
   pub input: Option<serde_json::Map<String, serde_json::Value>>,
   #[schemars(
-    description = "Name or URL of the frame that registers the tool, from `webmcp_tools`. Needed only when several frames register the same name."
+    description = "Name or URL of the frame that registers the tool, from `webmcp_tools`. Needed only when several frames register the same name (WebMCP tools only)."
   )]
   pub frame: Option<String>,
+  #[schemars(
+    description = "Tool source: 'webmcp' or 'devtools_3p'. Omit to try WebMCP first and fall back to 3P developer tools."
+  )]
+  #[serde(default)]
+  pub source: Option<String>,
   #[schemars(
     description = "Milliseconds before the call is canceled in the page. Default: the page's default timeout; 0 waits without limit."
   )]

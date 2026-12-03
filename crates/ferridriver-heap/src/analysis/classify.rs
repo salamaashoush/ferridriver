@@ -256,9 +256,8 @@ impl InterfaceIndex {
         // us can never advance again.
         let exhausted = self.tree[state]
           .next
-          .keys()
-          .max()
-          .is_none_or(|greatest| property >= greatest.as_str());
+          .last_key_value()
+          .is_none_or(|(greatest, _)| property >= greatest.as_str());
         if !exhausted {
           next_states.push(state);
         }

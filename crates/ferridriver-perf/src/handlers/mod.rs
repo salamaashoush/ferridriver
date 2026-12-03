@@ -4,6 +4,7 @@
 //! question, mirroring devtools-frontend's `handlers/` directory.
 
 pub mod interactions;
+pub mod main_thread;
 pub mod meta;
 pub mod network;
 pub mod page_load;
@@ -17,7 +18,7 @@ use rustc_hash::FxHashMap;
 use crate::event::TraceEvent;
 
 /// What Chrome has called a top-level task across versions.
-const SCHEDULABLE_TASKS: [&str; 4] = [
+pub(crate) const SCHEDULABLE_TASKS: [&str; 4] = [
   "RunTask",
   "ThreadControllerImpl::RunTask",
   "ThreadControllerImpl::DoWork",

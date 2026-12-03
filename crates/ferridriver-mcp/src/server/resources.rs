@@ -275,7 +275,7 @@ impl McpServer {
       ),
       Prompt::new(
         "audit-accessibility",
-        Some("Check page accessibility using the a11y tree"),
+        Some("Run axe-core accessibility & page-quality audits with Lighthouse 0-100 scores"),
         Some(vec![
           PromptArgument::new("url")
             .with_description("URL to audit")
@@ -302,7 +302,7 @@ impl McpServer {
 
   /// The body of `ServerHandler::get_prompt`: builds the messages for one
   /// named prompt, which the trait boundary widens to the MRTR response enum.
-  pub(super) fn prompt_messages(request: &GetPromptRequestParams) -> Result<GetPromptResult, ErrorData> {
+  pub(crate) fn prompt_messages(request: &GetPromptRequestParams) -> Result<GetPromptResult, ErrorData> {
     let args = request.arguments.clone().unwrap_or_default();
     let get_arg = |key: &str| -> String { args.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string() };
     let url = get_arg("url");
@@ -317,7 +317,7 @@ impl McpServer {
         Ok(GetPromptResult::new(vec![PromptMessage::new_text(
           Role::User,
           format!(
-            "{nav}Debug the current page:\n1. Take a snapshot to understand the page structure\n2. Check console_messages for errors\n3. Check network_requests for failed requests (4xx/5xx)\n4. Report all issues found with suggested fixes"
+            "{nav}Debug the current page:\n1. Take a snapshot to understand the page structure\n2. Call diagnostics(type='console', level='error') to inspect console errors and uncaught pageerrors (use console_detail for stack traces)\n3. Call diagnostics(type='network', summary=true) to find failed requests (4xx/5xx) and inspect them with network_detail\n4. Report all issues found with suggested fixes"
           ),
         )]))
       },
@@ -336,7 +336,7 @@ impl McpServer {
       "audit-accessibility" => Ok(GetPromptResult::new(vec![PromptMessage::new_text(
         Role::User,
         format!(
-          "Audit the accessibility of {url}:\n1. Navigate to the page\n2. Take a snapshot (a11y tree)\n3. Check for: missing labels, incorrect heading hierarchy, images without alt text, interactive elements without accessible names, form inputs without labels\n4. Report issues with severity and how to fix each one"
+          "Audit the accessibility and page quality of {url}:\n1. Navigate to {url}\n2. Call diagnostics(type='accessibility') to run axe-core and get the Lighthouse 0-100 Accessibility score and worst-first violations\n3. Call diagnostics(type='page_quality') to check SEO, Best Practices, and Security header scores\n4. Report the scores, every violation/failure with its selector and impact, and concrete fixes"
         ),
       )])),
       "compare-sessions" => {

@@ -28,7 +28,13 @@
 pub mod abort;
 pub mod accessibility;
 pub mod action;
+#[cfg(feature = "audit")]
+pub mod audit;
+pub use ferridriver_audits;
 pub use ferridriver_audits as audits;
+pub use ferridriver_heap;
+#[cfg(feature = "audit")]
+pub use ferridriver_perf;
 pub mod browser;
 pub mod browser_resources;
 pub mod browser_server;

@@ -64,11 +64,15 @@ pub fn run(shifts: &[LayoutShift], culprits: &[Culprit], cls: f64) -> Insight {
       continue;
     }
     for culprit in blamed {
-      items.push(Item {
-        label: format!("{}: {}", culprit.kind.label(), culprit.detail),
-        value: shift.score,
-        unit: "shift score",
-      });
+      let mut item = Item::new(
+        format!("{}: {}", culprit.kind.label(), culprit.detail),
+        shift.score,
+        "shift score",
+      );
+      if culprit.detail.contains("://") {
+        item = item.with_url(culprit.detail.clone());
+      }
+      items.push(item);
     }
   }
   items.sort_by(|a, b| b.value.total_cmp(&a.value));

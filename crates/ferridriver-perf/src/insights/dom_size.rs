@@ -27,20 +27,20 @@ pub fn run(renderer: &Renderer) -> Insight {
 
   for layout in &renderer.layouts {
     if layout.dur >= threshold_us && layout.size > LAYOUT_OBJECTS_THRESHOLD {
-      items.push(Item {
-        label: format!("Layout ({} objects)", layout.size),
-        value: micros_to_ms(layout.dur),
-        unit: "ms",
-      });
+      items.push(Item::new(
+        format!("Layout ({} objects)", layout.size),
+        micros_to_ms(layout.dur),
+        "ms",
+      ));
     }
   }
   for recalc in &renderer.style_recalcs {
     if recalc.dur >= threshold_us && recalc.size > STYLE_RECALC_ELEMENTS_THRESHOLD {
-      items.push(Item {
-        label: format!("Style recalculation ({} elements)", recalc.size),
-        value: micros_to_ms(recalc.dur),
-        unit: "ms",
-      });
+      items.push(Item::new(
+        format!("Style recalculation ({} elements)", recalc.size),
+        micros_to_ms(recalc.dur),
+        "ms",
+      ));
     }
   }
   items.sort_by(|a, b| b.value.total_cmp(&a.value));

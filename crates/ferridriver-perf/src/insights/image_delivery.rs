@@ -119,11 +119,17 @@ pub fn run(requests: &[NetworkRequest], images: &[PaintedImage], lantern: Option
     total_savings += image_savings;
     wasted_by_url.insert(request.url.as_str(), count_to_f64(image_savings));
     for (savings, label) in optimizations {
-      items.push(Item {
-        label,
-        value: count_to_f64(savings),
-        unit: "bytes",
-      });
+      let bytes_f = count_to_f64(savings);
+      let mut item = Item::new(label, bytes_f, "bytes")
+        .with_url(request.url.clone())
+        .with_wasted_bytes(bytes_f);
+      if let Some(ctx) = lantern {
+        let ms = crate::lantern::wasted_ms_from_bytes(bytes_f, ctx.network_analysis());
+        if ms > 0.0 {
+          item = item.with_wasted_ms(ms);
+        }
+      }
+      items.push(item);
     }
   }
 

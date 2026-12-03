@@ -13,6 +13,7 @@
 //! * every command carries `after_help` examples, which is what people
 //!   actually read.
 
+mod audit;
 mod bdd;
 mod browser;
 mod config;
@@ -25,6 +26,9 @@ mod test;
 mod tools;
 mod trace;
 
+#[cfg(test)]
+pub(crate) use audit::AuditPreset;
+pub(crate) use audit::{AuditArgs, AuditFormat, AuditHeapArgs, AuditSubcommand, AuditTraceArgs, OfflineAuditFormat};
 pub(crate) use bdd::BddArgs;
 pub(crate) use browser::{BrowserArgs, EffectiveBrowser, Transport, effective_browser};
 pub(crate) use config::{ConfigArgs, DoctorArgs};
@@ -92,8 +96,14 @@ pub(crate) struct Cli {
   /// json` (or `junit`, `html`, `blob`, `stream`) for `test` and `bdd`.
   /// `test --list` and `bdd --list` do read it, and print the listing as
   /// one JSON document.
-  #[arg(long, global = true, value_enum, default_value = "human", help_heading = "Global")]
-  pub format: FormatArg,
+  #[arg(
+    long,
+    global = true,
+    value_parser = ["human", "json"],
+    default_value = "human",
+    help_heading = "Global"
+  )]
+  pub format: String,
 
   /// Shorthand for `--format json`.
   #[arg(long, global = true, conflicts_with = "format", help_heading = "Global")]
@@ -114,14 +124,6 @@ pub(crate) struct Cli {
 
   #[command(subcommand)]
   pub command: Command,
-}
-
-/// `--format`, mapped onto [`ui::Format`] so the presentation layer owns the
-/// meaning and clap only owns the spelling.
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum FormatArg {
-  Human,
-  Json,
 }
 
 /// Which configuration layers a command reads.
@@ -195,6 +197,7 @@ impl Cli {
       Command::Doctor(a) => a.config.clone(),
       Command::Ext(a) => a.config.clone(),
       Command::Trace(a) => a.config.clone(),
+      Command::Audit(a) => a.config.clone(),
       Command::MergeReports(a) => a.config.clone(),
       Command::Init(_)
       | Command::Install(_)
@@ -214,15 +217,16 @@ impl Cli {
   /// JS runtime overhead.
   #[must_use]
   pub(crate) fn reads_config(&self) -> bool {
-    !matches!(
-      self.command,
+    match &self.command {
+      Command::Audit(a) => a.subcommand.is_none() && a.session.is_none(),
       Command::Init(_)
-        | Command::Install(_)
-        | Command::Codegen(_)
-        | Command::Browser(_)
-        | Command::Upgrade(_)
-        | Command::Completions(_)
-    )
+      | Command::Install(_)
+      | Command::Codegen(_)
+      | Command::Browser(_)
+      | Command::Upgrade(_)
+      | Command::Completions(_) => false,
+      _ => true,
+    }
   }
 
   /// Whether this command launches browsers directly and should reclaim
@@ -241,6 +245,7 @@ impl Cli {
       | Command::Codegen(_)
       | Command::Browser(_)
       | Command::Doctor(_) => true,
+      Command::Audit(a) => a.subcommand.is_none() && a.session.is_none(),
       Command::Session(a) => matches!(a.command, SessionCommand::Open(_) | SessionCommand::Host(_)),
       Command::Init(_)
       | Command::Mcp(_)
@@ -262,9 +267,10 @@ impl Cli {
       ColorArg::Always => ui::ColorChoice::Always,
       ColorArg::Never => ui::ColorChoice::Never,
     };
-    let format = match (self.json, self.format) {
-      (true, _) | (_, FormatArg::Json) => ui::Format::Json,
-      (false, FormatArg::Human) => ui::Format::Human,
+    let format = if self.json || self.format == "json" {
+      ui::Format::Json
+    } else {
+      ui::Format::Human
     };
     (color, format, self.quiet)
   }
@@ -417,6 +423,18 @@ pub(crate) enum Command {
     ferridriver trace view                 the newest trace\n  \
     ferridriver trace show --errors        just what failed, as text")]
   Trace(TraceArgs),
+
+  /// Run Lighthouse-style audits (Performance, Accessibility, Best Practices,
+  /// SEO, Security) with CI budgets, or analyse Chrome traces and V8 heap
+  /// snapshots offline.
+  #[command(after_help = "Examples:\n  \
+    ferridriver audit https://example.com\n  \
+    ferridriver audit https://example.com --preset desktop --budget performance=90,lcp=2500\n  \
+    ferridriver audit https://example.com --format html -o report.html --save-trace trace.json\n  \
+    ferridriver audit --session dev --coverage --selector-stats\n  \
+    ferridriver audit trace trace.json --insight RenderBlocking\n  \
+    ferridriver audit heap before.heapsnapshot --diff after.heapsnapshot")]
+  Audit(AuditArgs),
 
   /// Merge the `blob` reports of several shards into one report.
   ///

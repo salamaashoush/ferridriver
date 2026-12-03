@@ -286,17 +286,56 @@ pub(crate) fn parse_har_options<'js>(
   Ok(out)
 }
 
-/// Shape of `page.screenshot` options accepted from JS. Full Playwright
 /// `page.checkAccessibility(options?)`. A ferridriver extension, so
-/// there is no Playwright declaration to mirror; the fields are
-/// axe-core's own `context` and `runOnly` narrowed to what a caller
-/// reaches for.
+/// there is no Playwright declaration to mirror; the fields cover
+/// axe-core's `context`, `runOnly`, per-rule disables, and host-side
+/// minimum impact filtering.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct JsAccessibilityOptions {
   pub include: Option<Vec<String>>,
   pub exclude: Option<Vec<String>>,
   pub tags: Option<Vec<String>>,
+  pub disable_rules: Option<Vec<String>>,
+  pub min_impact: Option<String>,
+}
+
+pub(super) fn parse_accessibility_options_inner(
+  ctx: &rquickjs::Ctx<'_>,
+  parsed: JsAccessibilityOptions,
+) -> rquickjs::Result<ferridriver::accessibility::AccessibilityOptions> {
+  let min_impact = match parsed.min_impact {
+    Some(ref value) => Some(
+      ferridriver::accessibility::AccessibilityImpact::from_str_lossy(value).ok_or_else(|| {
+        type_error(
+          ctx,
+          format!(
+            "checkAccessibility options: invalid minImpact {value:?} \
+             (expected 'minor', 'moderate', 'serious', or 'critical')"
+          ),
+        )
+      })?,
+    ),
+    None => None,
+  };
+  Ok(ferridriver::accessibility::AccessibilityOptions {
+    include: parsed.include.unwrap_or_default(),
+    exclude: parsed.exclude.unwrap_or_default(),
+    tags: parsed.tags.unwrap_or_default(),
+    disable_rules: parsed.disable_rules.unwrap_or_default(),
+    min_impact,
+  })
+}
+
+pub(super) fn parse_accessibility_options<'js>(
+  ctx: &rquickjs::Ctx<'js>,
+  options: Opt<rquickjs::Value<'js>>,
+) -> rquickjs::Result<ferridriver::accessibility::AccessibilityOptions> {
+  let parsed: JsAccessibilityOptions = match options.into_inner() {
+    Some(value) if !value.is_undefined() && !value.is_null() => serde_from_js(ctx, value)?,
+    _ => JsAccessibilityOptions::default(),
+  };
+  parse_accessibility_options_inner(ctx, parsed)
 }
 
 /// `page.checkPageQuality(options?)`. Also a ferridriver extension; the
@@ -305,6 +344,175 @@ pub(super) struct JsAccessibilityOptions {
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct JsPageQualityOptions {
   pub only: Option<Vec<String>>,
+  pub exclude: Option<Vec<String>>,
+  pub categories: Option<Vec<String>>,
+  pub include_not_applicable: Option<bool>,
+}
+
+pub(super) fn parse_page_quality_options_inner(
+  ctx: &rquickjs::Ctx<'_>,
+  parsed: JsPageQualityOptions,
+) -> rquickjs::Result<ferridriver::audits::PageQualityOptions> {
+  let defaults = ferridriver::audits::PageQualityOptions::default();
+  let mut categories = Vec::new();
+  if let Some(raw_categories) = parsed.categories {
+    categories.reserve(raw_categories.len());
+    for category in raw_categories {
+      match category.as_str() {
+        "seo" => categories.push(ferridriver::audits::AuditCategory::Seo),
+        "best-practices" | "bestPractices" => categories.push(ferridriver::audits::AuditCategory::BestPractices),
+        other => {
+          return Err(type_error(
+            ctx,
+            format!("checkPageQuality options: invalid category {other:?} (expected 'seo' or 'best-practices')"),
+          ));
+        },
+      }
+    }
+  }
+  Ok(ferridriver::audits::PageQualityOptions {
+    only: parsed.only.unwrap_or_default(),
+    exclude: parsed.exclude.unwrap_or_default(),
+    categories,
+    include_not_applicable: parsed.include_not_applicable.unwrap_or(defaults.include_not_applicable),
+  })
+}
+
+pub(super) fn parse_page_quality_options<'js>(
+  ctx: &rquickjs::Ctx<'js>,
+  options: Opt<rquickjs::Value<'js>>,
+) -> rquickjs::Result<ferridriver::audits::PageQualityOptions> {
+  let parsed: JsPageQualityOptions = match options.into_inner() {
+    Some(value) if !value.is_undefined() && !value.is_null() => serde_from_js(ctx, value)?,
+    _ => JsPageQualityOptions::default(),
+  };
+  parse_page_quality_options_inner(ctx, parsed)
+}
+
+pub(crate) fn parse_scoring_preset(
+  ctx: &rquickjs::Ctx<'_>,
+  preset: Option<&str>,
+  caller: &str,
+) -> rquickjs::Result<ferridriver::ferridriver_perf::ScoringPreset> {
+  match preset {
+    None | Some("mobile") => Ok(ferridriver::ferridriver_perf::ScoringPreset::Mobile),
+    Some("desktop") => Ok(ferridriver::ferridriver_perf::ScoringPreset::Desktop),
+    Some(other) => Err(type_error(
+      ctx,
+      format!("{caller}: invalid preset {other:?} (expected 'mobile' or 'desktop')"),
+    )),
+  }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct JsPerformanceOptions {
+  url: Option<String>,
+  reload: Option<bool>,
+  preset: Option<String>,
+  include_coverage: Option<bool>,
+  include_selector_stats: Option<bool>,
+  save_trace_path: Option<String>,
+  settle_frames: Option<u32>,
+  categories: Option<Vec<String>>,
+}
+
+pub(super) fn parse_performance_options<'js>(
+  ctx: &rquickjs::Ctx<'js>,
+  options: Opt<rquickjs::Value<'js>>,
+) -> rquickjs::Result<ferridriver::audit::PerformanceOptions> {
+  let defaults = ferridriver::audit::PerformanceOptions::default();
+  let Some(value) = options.into_inner().filter(|v| !v.is_undefined() && !v.is_null()) else {
+    return Ok(defaults);
+  };
+  let parsed: JsPerformanceOptions = serde_from_js(ctx, value)?;
+  if let Some(ref path) = parsed.save_trace_path {
+    crate::bindings::convert::writable(ctx, std::path::Path::new(path))?;
+  }
+  let preset = parse_scoring_preset(ctx, parsed.preset.as_deref(), "analyzePerformance options")?;
+  Ok(ferridriver::audit::PerformanceOptions {
+    url: parsed.url,
+    reload: parsed.reload.unwrap_or(defaults.reload),
+    preset,
+    include_coverage: parsed.include_coverage.unwrap_or(defaults.include_coverage),
+    include_selector_stats: parsed.include_selector_stats.unwrap_or(defaults.include_selector_stats),
+    save_trace_path: parsed.save_trace_path.map(std::path::PathBuf::from),
+    settle_frames: parsed.settle_frames.unwrap_or(defaults.settle_frames),
+    categories: parsed.categories,
+  })
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct JsAuditOptions {
+  url: Option<String>,
+  reload: Option<bool>,
+  preset: Option<String>,
+  categories: Option<Vec<String>>,
+  include_coverage: Option<bool>,
+  include_selector_stats: Option<bool>,
+  save_trace_path: Option<String>,
+  accessibility: Option<JsAccessibilityOptions>,
+  page_quality: Option<JsPageQualityOptions>,
+  budget: Option<ferridriver::audits::AuditBudget>,
+}
+
+pub(super) fn parse_audit_options<'js>(
+  ctx: &rquickjs::Ctx<'js>,
+  options: Opt<rquickjs::Value<'js>>,
+) -> rquickjs::Result<ferridriver::audit::AuditOptions> {
+  let defaults = ferridriver::audit::AuditOptions::default();
+  let Some(value) = options.into_inner().filter(|v| !v.is_undefined() && !v.is_null()) else {
+    return Ok(defaults);
+  };
+  let parsed: JsAuditOptions = serde_from_js(ctx, value)?;
+  if let Some(ref path) = parsed.save_trace_path {
+    crate::bindings::convert::writable(ctx, std::path::Path::new(path))?;
+  }
+  let preset = parse_scoring_preset(ctx, parsed.preset.as_deref(), "audit options")?;
+  let mut categories = Vec::new();
+  if let Some(raw_categories) = parsed.categories {
+    categories.reserve(raw_categories.len());
+    for category in raw_categories {
+      match category.as_str() {
+        "performance" => categories.push(ferridriver::audit::AuditCategorySelection::Performance),
+        "accessibility" => categories.push(ferridriver::audit::AuditCategorySelection::Accessibility),
+        "best-practices" | "bestPractices" => {
+          categories.push(ferridriver::audit::AuditCategorySelection::BestPractices);
+        },
+        "seo" => categories.push(ferridriver::audit::AuditCategorySelection::Seo),
+        other => {
+          return Err(type_error(
+            ctx,
+            format!(
+              "audit options: invalid category {other:?} \
+               (expected 'performance', 'accessibility', 'best-practices', or 'seo')"
+            ),
+          ));
+        },
+      }
+    }
+  }
+  let accessibility = match parsed.accessibility {
+    Some(a11y) => parse_accessibility_options_inner(ctx, a11y)?,
+    None => ferridriver::accessibility::AccessibilityOptions::default(),
+  };
+  let page_quality = match parsed.page_quality {
+    Some(pq) => parse_page_quality_options_inner(ctx, pq)?,
+    None => ferridriver::audits::PageQualityOptions::default(),
+  };
+  Ok(ferridriver::audit::AuditOptions {
+    url: parsed.url,
+    reload: parsed.reload,
+    preset,
+    categories,
+    include_coverage: parsed.include_coverage.unwrap_or(defaults.include_coverage),
+    include_selector_stats: parsed.include_selector_stats.unwrap_or(defaults.include_selector_stats),
+    save_trace_path: parsed.save_trace_path.map(std::path::PathBuf::from),
+    accessibility,
+    page_quality,
+    budget: parsed.budget,
+  })
 }
 
 /// `PageScreenshotOptions` surface per
@@ -591,4 +799,134 @@ pub(crate) fn parse_role_options<'js>(
     selected,
     include_hidden,
   })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use ferridriver::accessibility::{AccessibilityImpact, AccessibilityReport, AccessibilityRule};
+  use ferridriver::audit::AuditCategorySelection;
+  use ferridriver::audits::AuditCategory;
+  use ferridriver::ferridriver_perf::ScoringPreset;
+
+  #[test]
+  fn parse_accessibility_and_page_quality_options() {
+    let rt = rquickjs::Runtime::new().expect("runtime");
+    let ctx = rquickjs::Context::full(&rt).expect("context");
+    ctx.with(|ctx| {
+      let val: rquickjs::Value<'_> = ctx
+        .eval(
+          "({ include: ['#main'], exclude: ['.ads'], tags: ['wcag2a'], disableRules: ['color-contrast'], minImpact: 'serious' })",
+        )
+        .expect("eval a11y");
+      let a11y = parse_accessibility_options(&ctx, Opt(Some(val))).expect("parse a11y");
+      assert_eq!(a11y.include, vec!["#main"]);
+      assert_eq!(a11y.exclude, vec![".ads"]);
+      assert_eq!(a11y.tags, vec!["wcag2a"]);
+      assert_eq!(a11y.disable_rules, vec!["color-contrast"]);
+      assert_eq!(a11y.min_impact, Some(AccessibilityImpact::Serious));
+
+      let bad: rquickjs::Value<'_> = ctx.eval("({ minImpact: 'severe' })").expect("eval bad a11y");
+      assert!(parse_accessibility_options(&ctx, Opt(Some(bad))).is_err());
+      let _ = ctx.catch();
+
+      let pq_val: rquickjs::Value<'_> = ctx
+        .eval(
+          "({ only: ['meta-description'], exclude: ['robots-txt'], categories: ['seo', 'best-practices'], includeNotApplicable: false })",
+        )
+        .expect("eval pq");
+      let pq = parse_page_quality_options(&ctx, Opt(Some(pq_val))).expect("parse pq");
+      assert_eq!(pq.only, vec!["meta-description"]);
+      assert_eq!(pq.exclude, vec!["robots-txt"]);
+      assert_eq!(pq.categories, vec![AuditCategory::Seo, AuditCategory::BestPractices]);
+      assert!(!pq.include_not_applicable);
+
+      let pq_default = parse_page_quality_options(&ctx, Opt(None)).expect("parse default pq");
+      assert!(pq_default.include_not_applicable);
+
+      let bad_pq: rquickjs::Value<'_> = ctx.eval("({ categories: ['unknown'] })").expect("eval bad pq");
+      assert!(parse_page_quality_options(&ctx, Opt(Some(bad_pq))).is_err());
+      let _ = ctx.catch();
+    });
+  }
+
+  #[test]
+  fn parse_performance_and_audit_options_and_accessibility_score_wire_shape() {
+    let rt = rquickjs::Runtime::new().expect("runtime");
+    let ctx = rquickjs::Context::full(&rt).expect("context");
+    ctx.with(|ctx| {
+      let perf_val: rquickjs::Value<'_> = ctx
+        .eval(
+          "({ url: 'https://example.com', reload: true, preset: 'desktop', includeCoverage: true, includeSelectorStats: true, settleFrames: 4, categories: ['devtools.timeline'] })",
+        )
+        .expect("eval perf");
+      let perf = parse_performance_options(&ctx, Opt(Some(perf_val))).expect("parse perf");
+      assert_eq!(perf.url.as_deref(), Some("https://example.com"));
+      assert!(perf.reload);
+      assert_eq!(perf.preset, ScoringPreset::Desktop);
+      assert!(perf.include_coverage);
+      assert!(perf.include_selector_stats);
+      assert_eq!(perf.settle_frames, 4);
+      assert_eq!(perf.categories, Some(vec!["devtools.timeline".to_string()]));
+
+      let audit_val: rquickjs::Value<'_> = ctx
+        .eval(
+          r"({
+            url: 'https://example.com',
+            reload: false,
+            preset: 'desktop',
+            categories: ['performance', 'accessibility', 'best-practices', 'seo'],
+            includeCoverage: true,
+            includeSelectorStats: true,
+            accessibility: { disableRules: ['region'], minImpact: 'moderate' },
+            pageQuality: { exclude: ['robots-txt'], includeNotApplicable: false },
+            budget: { minPerformance: 85, maxLcpMs: 2500, maxCls: 0.1, maxA11yViolations: 0 }
+          })",
+        )
+        .expect("eval audit");
+      let audit = parse_audit_options(&ctx, Opt(Some(audit_val))).expect("parse audit");
+      assert_eq!(audit.url.as_deref(), Some("https://example.com"));
+      assert_eq!(audit.reload, Some(false));
+      assert_eq!(audit.preset, ScoringPreset::Desktop);
+      assert_eq!(
+        audit.categories,
+        vec![
+          AuditCategorySelection::Performance,
+          AuditCategorySelection::Accessibility,
+          AuditCategorySelection::BestPractices,
+          AuditCategorySelection::Seo,
+        ]
+      );
+      assert_eq!(audit.accessibility.disable_rules, vec!["region"]);
+      assert_eq!(audit.accessibility.min_impact, Some(AccessibilityImpact::Moderate));
+      assert_eq!(audit.page_quality.exclude, vec!["robots-txt"]);
+      assert!(!audit.page_quality.include_not_applicable);
+      let budget = audit.budget.expect("budget");
+      assert_eq!(budget.min_performance, Some(85));
+      assert_eq!(budget.max_lcp_ms, Some(2500.0));
+      assert_eq!(budget.max_cls, Some(0.1));
+      assert_eq!(budget.max_a11y_violations, Some(0));
+
+      let report = AccessibilityReport {
+        passes: vec![AccessibilityRule {
+          id: "document-title".into(),
+          impact: None,
+          help: "Document has title".into(),
+          help_url: String::new(),
+          tags: Vec::new(),
+          nodes: Vec::new(),
+        }],
+        engine: "axe-core/4.12.0".into(),
+        ..Default::default()
+      };
+      let js_val = crate::bindings::convert::serde_to_js(
+        &ctx,
+        &crate::bindings::page::capture::JsAccessibilityReport::from(&report),
+      )
+      .expect("serialize report");
+      let obj = js_val.into_object().expect("report object");
+      let score: Option<u8> = obj.get("lighthouseScore").expect("lighthouseScore");
+      assert_eq!(score, Some(100));
+    });
+  }
 }
