@@ -1,10 +1,9 @@
 [
   "overview",
-  "extensions",
-  "bdd-js-api",
   "run-script",
-  "webmcp",
   "named-sessions",
+  "extensions",
+  "webmcp",
   "sandbox",
   "capabilities",
   "sidecars",

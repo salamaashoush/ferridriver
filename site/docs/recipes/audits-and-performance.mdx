@@ -1,0 +1,629 @@
+---
+title: Audits, performance, accessibility, and heap diffing
+description: Run Lighthouse-style page quality audits, 19 Chrome DevTools performance insights with Lantern simulation, axe-core 4.12.1 accessibility checks, V8 heap leak diffing, throttling, and AI page extraction directly from Ferridriver.
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# Audits, performance, accessibility, and heap diffing
+
+Ferridriver ships native Rust diagnostic engines directly inside the framework and CLI. Instead of bolting on Lighthouse, Puppeteer, Node.js scripts, or a dozen separate DevTools MCP tools, you can assert SEO quality, Core Web Vitals, accessibility rules, and V8 memory leaks inside the same test or agent session that drives your app.
+
+## 1. Lighthouse-style page quality audits (`ferridriver-audits`)
+
+`page.checkPageQuality()` / `page.check_page_quality()` runs ten live-page SEO and best-practices audits ported directly from Lighthouse's source. Eight read only the DOM; `http-status-code` and `is-crawlable` also inspect the main document's HTTP response (and `/robots.txt` for `is-crawlable`) from the context's network log.
+
+| Audit ID | Category | What it checks |
+|---|---|---|
+| `doctype` | `best-practices` | Verifies an HTML doctype (`CSS1Compat`) so the page does not trigger quirks mode |
+| `meta-description` | `seo` | Ensures a non-empty `<meta name="description">` element is present |
+| `canonical` | `seo` | Validates `rel="canonical"` links (absolute URL, no conflicting duplicates, valid against `hreflang` and root path) |
+| `crawlable-anchors` | `seo` | Flags `<a>` tags with uncrawlable `href` values (`javascript:void(0)`, `file:`, empty/unresolvable URLs, or inline `onclick` without `href`) |
+| `link-text` | `seo` | Flags generic anchor text (such as "click here", "learn more", "read more") across nine languages |
+| `image-aspect-ratio` | `best-practices` | Detects raster images rendered with a distorted aspect ratio (`>= 2 px` off natural ratio) |
+| `image-size-responsive` | `best-practices` | Flags visible raster images whose natural pixel dimensions fall short of displayed size and quantized DPR |
+| `paste-preventing-inputs` | `best-practices` | Detects input fields that block pasting |
+| `http-status-code` | `seo` | Fails when the main document returned a `4xx` or `5xx` HTTP status code |
+| `is-crawlable` | `seo` | Checks `<meta name="robots">` (and bot-specific metas), `X-Robots-Tag` headers, and `/robots.txt` for directives blocking all crawlers |
+
+:::info When `http-status-code` and `is-crawlable` are omitted
+If the current document arrived without an HTTP response of its own (for example `about:blank` or `page.setContent()`), Ferridriver omits `http-status-code` and `is-crawlable` from `report.audits` rather than guessing — matching Lighthouse's `notApplicable` behavior.
+:::
+
+<Tabs groupId="lang">
+<Tab label="TypeScript">
+
+```ts title="tests/page-quality.spec.ts"
+import { test, expect } from '@ferridriver/test';
+
+test('passes Lighthouse SEO and best-practices checks', async ({ page }) => {
+  await page.goto('https://app.example.com/');
+
+  // Run all 10 live-page audits
+  const report = await page.checkPageQuality();
+  const failures = report.audits.filter((audit) => !audit.passed);
+  expect(failures).toEqual([]);
+
+  // Or narrow to a subset (skipping network log / robots.txt fetches when unneeded)
+  const seoOnly = await page.checkPageQuality({
+    only: ['meta-description', 'canonical', 'link-text'],
+  });
+  for (const audit of seoOnly.audits) {
+    expect(audit.passed, `${audit.id}: ${audit.explanation ?? ''}`).toBe(true);
+  }
+});
+```
+
+</Tab>
+<Tab label="Rust">
+
+```rust title="tests/page_quality.rs"
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn passes_page_quality_audits(page: &Page) -> ferridriver_test::Result<()> {
+    page.goto("https://app.example.com/").await?;
+
+    // Run all 10 live-page audits
+    let report = page.check_page_quality().await?;
+    assert!(
+        report.failures().is_empty(),
+        "failed audits: {:#?}",
+        report.failures(),
+    );
+
+    // Or filter to specific audit IDs
+    let filtered = page
+        .check_page_quality()
+        .only(["meta-description", "canonical", "link-text"])
+        .await?;
+    assert!(filtered.failures().is_empty());
+    Ok(())
+}
+```
+
+</Tab>
+</Tabs>
+
+## 2. Chrome DevTools performance insights & Lantern simulator (`ferridriver-perf`)
+
+`ferridriver-perf` is a pure-Rust port of Chrome DevTools' `models/trace` handlers, all **19 Performance panel insights**, and the **Lantern** counterfactual load simulator. Capture a Chromium trace with `startTracing` / `stopTracing`, and feed the trace events into `ferridriver_perf::analyze_values(&events)` (or let the MCP `diagnostics` tool analyze them automatically).
+
+### All 19 performance insights
+
+| Insight key | Title | What it diagnoses |
+|---|---|---|
+| `DocumentLatency` | Document request latency | Redirect chains, slow TTFB, and uncompressed main-document responses |
+| `LCPBreakdown` | LCP breakdown | Splits Largest Contentful Paint into TTFB, resource load delay, load duration, and render delay |
+| `LCPDiscovery` | LCP request discovery | Checks whether the LCP image was discoverable in HTML, eagerly loaded, and prioritized with `fetchpriority="high"` |
+| `RenderBlocking` | Render-blocking requests | Lists requests blocking first paint along with Lantern-predicted FCP/LCP savings |
+| `INPBreakdown` | INP breakdown | Splits the longest interaction into input delay, processing duration, and presentation delay |
+| `DOMSize` | Optimize DOM size | Flags slow layout and style recalculations driven by oversized DOM trees |
+| `ForcedReflow` | Forced reflow | Detects synchronous layout reads mid-frame (`offsetHeight`, `getBoundingClientRect`) after DOM writes |
+| `CLSCulprits` | Layout shift culprits | Attributes cumulative layout shifts to unsized images, injected elements, and web font swaps |
+| `ImageDelivery` | Improve image delivery | Calculates wasted bytes from unoptimized image formats and oversized intrinsic dimensions |
+| `NetworkDependencyTree` | Network dependency tree | Identifies serial request chains where each resource waits on its initiator |
+| `CharacterSet` | Character encoding | Checks for a `Content-Type` charset header or `<meta charset>` within the first 1,024 bytes |
+| `DuplicatedJavaScript` | Duplicated JavaScript | Detects duplicate script payloads transferred more than once |
+| `LegacyJavaScript` | Legacy JavaScript | Scans script payloads for unnecessary `core-js` polyfills and Babel transforms |
+| `SlowCSSSelector` | CSS selector costs | Reports expensive CSS selector matching when Blink selector stats categories are enabled |
+| `Cache` | Use efficient cache lifetimes | Flags static assets served with short or missing cache headers |
+| `FontDisplay` | Font display | Flags web fonts (`block`, `fallback`, `auto`) hiding text while loading |
+| `Viewport` | Optimize viewport for mobile | Verifies `<meta name="viewport" content="width=device-width">` to avoid tap delays |
+| `ModernHTTP` | Modern HTTP | Identifies origins still serving subresources over HTTP/1.x |
+| `ThirdParties` | Third parties | Summarizes transfer bytes and main-thread time grouped by third-party origin |
+
+### Lantern counterfactual simulation & throttling presets
+
+Insights that estimate byte or blocking savings (`RenderBlocking`, `ImageDelivery`, `Cache`, `DuplicatedJavaScript`, `LegacyJavaScript`, `ModernHTTP`, `NetworkDependencyTree`) run **Lantern** (`ferridriver_perf::lantern::Context`) over the page's request and CPU dependency graph to emit `estimatedSavingsFcpMs` and `estimatedSavingsLcpMs`.
+
+You can also project observed traces onto mobile or desktop network/CPU profiles with `lantern::Context::paint_estimate(...)` using built-in presets in `ferridriver_perf::lantern::constants`:
+
+- `MOBILE_SLOW_4G` — Lighthouse's default (150 ms RTT, 1.6 Mbps throughput, 4x CPU slowdown)
+- `MOBILE_REGULAR_3G` — 300 ms RTT, 700 Kbps throughput, 4x CPU slowdown
+- `DESKTOP_DENSE_4G` — 40 ms RTT, 10 Mbps throughput, 1x CPU
+- `Throttling::observed(rtt_ms, throughput_bps)` — the trace's own observed conditions
+
+:::tip Wait two animation frames before stopping a trace
+Core Web Vitals paint markers (FCP and LCP candidates) emit when the compositor commits a frame, which can happen after the `load` event fires. Wait two `requestAnimationFrame` ticks before calling `stopTracing()` / `stop_tracing()`. To populate `SlowCSSSelector`, append `disabled-by-default-blink.debug` and `disabled-by-default-devtools.timeline.invalidationTracking` to `ferridriver::trace_categories::DEFAULT`.
+:::
+
+<Tabs groupId="lang">
+<Tab label="TypeScript">
+
+```ts title="tests/perf-trace.spec.ts"
+import { test, expect } from '@ferridriver/test';
+
+test('captures a Chromium trace and CPU profile', async ({ page }) => {
+  // Capture Chromium DevTools trace events
+  await page.startTracing();
+  await page.goto('https://app.example.com/');
+  await page.evaluate(
+    () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+  );
+  const events = await page.stopTracing();
+  expect(events.length).toBeGreaterThan(0);
+
+  // Sample V8 CPU profile around an interaction
+  await page.startCPUProfile();
+  await page.getByRole('button', { name: 'Compute report' }).click();
+  const { profile } = await page.stopCPUProfile();
+  expect(profile).toBeDefined();
+});
+```
+
+</Tab>
+<Tab label="Rust">
+
+```rust title="tests/perf_insights.rs"
+use ferridriver::protocol::serializers::SerializedArgument;
+use ferridriver_perf::insights::Severity;
+use ferridriver_perf::lantern;
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn asserts_core_web_vitals_and_insights(
+    context: &BrowserContext,
+    page: &Page,
+) -> ferridriver_test::Result<()> {
+    // Pass None for DevTools/Lighthouse default trace categories
+    page.start_tracing(None).await?;
+    page.goto("https://app.example.com/").await?;
+    page.wait_for_load_state(None).await?;
+
+    // Let two compositor frames commit so FCP/LCP markers are recorded
+    page.evaluate(
+        "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(1))))",
+        SerializedArgument::default(),
+        None,
+    )
+    .await?;
+
+    let events = page.stop_tracing().await?;
+    let report = ferridriver_perf::analyze_values(&events);
+
+    if let Some(lcp) = report.metrics.largest_contentful_paint {
+        assert!(lcp < 2_500.0, "LCP regressed to {lcp:.0} ms");
+    }
+    assert!(report.metrics.cumulative_layout_shift < 0.1);
+
+    let failing: Vec<&str> = report
+        .insights
+        .iter()
+        .filter(|i| i.severity == Severity::Fail)
+        .map(|i| i.key.as_str())
+        .collect();
+    assert!(failing.is_empty(), "failing perf insights: {failing:?}");
+
+    // Optional: project observed trace under Lighthouse MOBILE_SLOW_4G throttling
+    let parsed = ferridriver_perf::event::from_values(&events);
+    let meta = ferridriver_perf::handlers::meta::Meta::from_events(&parsed);
+    let reqs = ferridriver_perf::handlers::network::from_events(&parsed);
+    let load = ferridriver_perf::handlers::page_load::PageLoadMetrics::from_events(&parsed, &meta);
+    let fcp_ts = load.first_contentful_paint.map(|ms| meta.time_origin() + ferridriver_perf::units::ms_to_micros(ms));
+    let lcp_ts = load.largest_contentful_paint.map(|ms| meta.time_origin() + ferridriver_perf::units::ms_to_micros(ms));
+    if let Some(sim) = lantern::Context::build(&reqs, &meta.main_frame_url, &parsed, fcp_ts, lcp_ts) {
+        if let Some(est) = sim.paint_estimate(lantern::constants::MOBILE_SLOW_4G) {
+            assert!(est.largest_contentful_paint_ms < 4_000.0);
+        }
+    }
+
+    // Sample a V8 CPU profile via raw CDP session
+    let cdp = context.new_cdp_session(page).await?;
+    cdp.send("Profiler.enable", serde_json::json!({})).await?;
+    cdp.send("Profiler.start", serde_json::json!({})).await?;
+    page.get_by_role("button").name("Compute report").click().await?;
+    let profile = cdp.send("Profiler.stop", serde_json::json!({})).await?;
+    cdp.send("Profiler.disable", serde_json::json!({})).await?;
+    assert!(profile.get("profile").is_some());
+    Ok(())
+}
+```
+
+</Tab>
+<Tab label="MCP">
+
+```json title="mcp-trace.json"
+// 1. Begin Chromium trace recording
+{
+  "tool": "diagnostics",
+  "arguments": { "type": "trace_start" }
+}
+
+// 2. Navigate or interact with the page using `navigate` / `interact`
+
+// 3. Stop tracing — waits two frames automatically, runs ferridriver-perf,
+//    and returns Core Web Vitals + all 19 insight verdicts as compact Markdown
+{
+  "tool": "diagnostics",
+  "arguments": { "type": "trace_stop" }
+}
+```
+
+</Tab>
+</Tabs>
+
+## 3. Accessibility audits with axe-core 4.12.1 (`ferridriver install axe`)
+
+Ferridriver runs **axe-core 4.12.1** inside the page in a single evaluation call, so accessibility auditing works identically across **Chromium, Firefox, WebKit, and Safari**.
+
+Install the SHA-256-verified axe-core bundle into Ferridriver's local cache once:
+
+```bash
+ferridriver install axe
+```
+
+- **Full Lighthouse parity by default:** When you omit `tags`, Ferridriver explicitly enables all 28 `LIGHTHOUSE_ENABLED_RULES` (including the 5 rules axe hides or marks `experimental` by default: `identical-links-same-purpose`, `target-size`, `label-content-name-mismatch`, `table-fake-caption`, and `td-has-header`), covering all **67 Lighthouse accessibility audits** alongside axe-core's complete rule set.
+- **Scoped and tagged runs:** Pass `include` / `exclude` CSS selectors to scope the audit to regions you own, or `tags` (such as `["wcag2a", "wcag2aa"]`) to run only matching standards.
+- **Four outcomes:** Every report returns `violations`, `passes`, `incomplete`, and `inapplicable`. Inspect `incomplete` when auditing contrast or complex ARIA patterns where axe requires human review rather than assuming a pass.
+
+<Tabs groupId="lang">
+<Tab label="TypeScript">
+
+```ts title="tests/accessibility.spec.ts"
+import { test, expect } from '@ferridriver/test';
+
+test('has no critical or serious WCAG violations', async ({ page }) => {
+  await page.goto('https://app.example.com/checkout');
+
+  // Unfiltered run enables all 28 Lighthouse rules (covering all 67 Lighthouse a11y audits)
+  const full = await page.checkAccessibility();
+  expect(full.engine).toMatch(/^axe-core\//);
+
+  const blockers = full.violations.filter(
+    (rule) => rule.impact === 'critical' || rule.impact === 'serious',
+  );
+  expect(blockers).toEqual([]);
+
+  // Scope to main content, exclude third-party widgets, and restrict to WCAG 2.0 A/AA
+  const scoped = await page.checkAccessibility({
+    include: ['main'],
+    exclude: ['.third-party-chat'],
+    tags: ['wcag2a', 'wcag2aa'],
+  });
+  expect(scoped.violations).toEqual([]);
+});
+```
+
+</Tab>
+<Tab label="Rust">
+
+```rust title="tests/accessibility.rs"
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn has_no_accessibility_violations(page: &Page) -> ferridriver_test::Result<()> {
+    page.goto("https://app.example.com/checkout").await?;
+
+    // Unfiltered run enables all 28 Lighthouse rules + every axe-core rule
+    let report = page.check_accessibility().await?;
+    assert_eq!(report.engine, "axe-core/4.12.1");
+
+    for rule in report.violations_by_impact() {
+        eprintln!(
+            "[{}] {} ({} nodes): {}",
+            rule.impact.as_deref().unwrap_or("unknown"),
+            rule.id,
+            rule.nodes.len(),
+            rule.help_url,
+        );
+    }
+    assert_eq!(report.violation_count(), 0);
+
+    // Scoped run with CSS include/exclude and WCAG tags
+    let scoped = page
+        .check_accessibility()
+        .include(["main"])
+        .exclude([".third-party-chat"])
+        .tags(["wcag2a", "wcag2aa"])
+        .await?;
+    assert_eq!(scoped.violation_count(), 0);
+    Ok(())
+}
+```
+
+</Tab>
+</Tabs>
+
+## 4. V8 heap snapshots, dominators, and memory leak diffing (`ferridriver-heap`)
+
+`page.takeHeapSnapshot()` / `page.take_heap_snapshot()` forces garbage collection before capturing the V8 heap and returns an analyzed `HeapSnapshot` handle powered by `ferridriver-heap` — a Rust port of Chrome DevTools' `HeapSnapshot.ts` graph engine.
+
+Instead of juggling 13 separate DevTools heap MCP tools that repeatedly re-parse `.heapsnapshot` files from disk, one `HeapSnapshot` object gives you class aggregates, before/after leak diffs, retaining paths to GC roots, dominator chains, duplicate strings, realm attribution, and regex object search in memory.
+
+:::info Chromium only
+V8 heap snapshots are supported on Chromium (`cdp`). Calling `takeHeapSnapshot` / `take_heap_snapshot` on WebKit, Firefox (`bidi`), or Classic WebDriver returns a typed `Unsupported` error.
+:::
+
+<Tabs groupId="lang">
+<Tab label="TypeScript">
+
+```ts title="tests/memory-leak.spec.ts"
+import { test, expect } from '@ferridriver/test';
+
+test('opening and closing the modal does not leak detached nodes', async ({ page }) => {
+  await page.goto('https://app.example.com/workspace');
+
+  // Force GC and capture baseline
+  const before = await page.takeHeapSnapshot();
+
+  // Exercise the suspected leak flow repeatedly
+  for (let i = 0; i < 5; i++) {
+    await page.getByRole('button', { name: 'Open modal' }).click();
+    await page.getByRole('button', { name: 'Close' }).click();
+  }
+
+  const after = await page.takeHeapSnapshot();
+
+  // 1. Diff classes allocated since baseline
+  const diffs = after.diffSince(before);
+  const leaked = diffs.find((d) => d.name === 'ModalController' && d.countDelta > 0);
+  if (leaked) {
+    const sampleId = leaked.addedIds[0];
+    // 2. Inspect GC root retaining paths and dominator chain
+    const paths = after.retainingPaths(sampleId, { maxDepth: 20, maxNodes: 2000 });
+    const dominators = after.dominators(sampleId);
+    console.log('Retaining paths:', paths.paths, 'Dominators:', dominators);
+  }
+  expect(leaked).toBeUndefined();
+
+  // 3. Inspect detached DOM retainers, closures, realms, duplicate strings, and queries
+  const detached = after.classes({ filterName: 'objectsRetainedByDetachedDomNodes' });
+  const closures = after.contextSummary();
+  const realms = after.nativeContexts();
+  const dupStrings = after.duplicateStrings();
+  const bigObjects = after.query({
+    className: '^Modal',
+    minRetainedSize: 10_240,
+    isDetached: true,
+    sortBy: 'retainedSize',
+  });
+
+  expect(detached.length).toBe(0);
+  expect(bigObjects).toEqual([]);
+  expect(closures.totalSize).toBeGreaterThan(0);
+  expect(realms.nativeContexts.length).toBeGreaterThan(0);
+  expect(dupStrings.filter((s) => s.totalSelfSize > 1_000_000)).toEqual([]);
+});
+```
+
+</Tab>
+<Tab label="Rust">
+
+```rust title="tests/memory_leak.rs"
+use ferridriver::heap::{NodeFilter, ObjectQuery, PathLimits, QuerySort};
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn detects_heap_leaks_across_interactions(page: &Page) -> ferridriver_test::Result<()> {
+    page.goto("https://app.example.com/workspace").await?;
+
+    // Force GC and capture baseline
+    let before = page.take_heap_snapshot().await?;
+
+    for _ in 0..5 {
+        page.get_by_role("button").name("Open modal").click().await?;
+        page.get_by_role("button").name("Close").click().await?;
+    }
+
+    let after = page.take_heap_snapshot().await?;
+
+    // 1. Diff classes that grew since the baseline snapshot
+    for diff in after.diff_since(&before) {
+        if diff.name == "ModalController" && diff.count_delta > 0 {
+            if let Some(&node_id) = diff.added_ids.first() {
+                let paths = after.retaining_paths(
+                    node_id,
+                    Some(PathLimits { depth: 20, nodes: 2_000, siblings: 50 }),
+                )?;
+                let dominators = after.dominators(node_id)?;
+                panic!(
+                    "ModalController leaked {} instances; paths={:?}, dominators={:?}",
+                    diff.count_delta, paths.paths, dominators
+                );
+            }
+        }
+    }
+
+    // 2. Check detached DOM retainers, closures, realms, duplicate strings, and queries
+    let detached = after.classes_with_filter(NodeFilter::ObjectsRetainedByDetachedDomNodes)?;
+    let closures = after.context_summary();
+    let realms = after.native_contexts();
+    let dup_strings = after.duplicate_strings();
+    let matches = after.query(&ObjectQuery {
+        class_name: Some("^Modal".into()),
+        min_retained_size: Some(10_240),
+        is_detached: Some(true),
+        sort_by: Some(QuerySort::RetainedSize),
+        ..Default::default()
+    })?;
+
+    assert!(detached.is_empty());
+    assert!(matches.is_empty());
+    assert!(closures.total_size > 0);
+    assert!(!realms.native_contexts.is_empty());
+    assert!(dup_strings.iter().all(|g| g.total_self_size <= 1_000_000));
+    Ok(())
+}
+```
+
+</Tab>
+</Tabs>
+
+You can also export `after.bytes()` (TypeScript) or `after.as_json()` (Rust) to write a standard `.heapsnapshot` file that opens directly in Chrome DevTools' Memory panel.
+
+## 5. Network/CPU throttling, 3P developer tools, and AI page extraction
+
+### Network and CPU throttling (Chromium)
+
+Throttle every open and future page in a `BrowserContext` using Chrome DevTools' exact presets (`'slow-3g'`, `'slow-4g'`, `'fast-4g'`), custom latency/throughput values, and CPU slowdown multipliers:
+
+<Tabs groupId="lang">
+<Tab label="TypeScript">
+
+```ts title="tests/throttling.spec.ts"
+import { test } from '@ferridriver/test';
+
+test('tests loading states under slow 4G and 4x CPU slowdown', async ({ context, page }) => {
+  await context.setNetworkConditions('slow-4g');
+  // Or custom: { latency: 400, downloadThroughput: 250_000, uploadThroughput: 100_000 }
+  await context.setCPUThrottling(4);
+
+  await page.goto('https://app.example.com/dashboard');
+
+  // Pass null to lift throttling
+  await context.setNetworkConditions(null);
+  await context.setCPUThrottling(null);
+});
+```
+
+</Tab>
+<Tab label="Rust">
+
+```rust title="tests/throttling.rs"
+use ferridriver::options::NetworkConditions;
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn throttles_network_and_cpu(
+    context: &BrowserContext,
+    page: &Page,
+) -> ferridriver_test::Result<()> {
+    context
+        .set_network_conditions(NetworkConditions::preset("slow-4g"))
+        .await?;
+    context.set_cpu_throttling(Some(4.0)).await?;
+
+    page.goto("https://app.example.com/dashboard").await?;
+
+    // Pass None to lift throttling
+    context.set_network_conditions(None).await?;
+    context.set_cpu_throttling(None).await?;
+    Ok(())
+}
+```
+
+</Tab>
+</Tabs>
+
+### Third-party page developer tools (`devtoolstooldiscovery`)
+
+Pages can expose structured domain actions via the `devtoolstooldiscovery` DOM event (the same contract used by `chrome-devtools-mcp`). Because Ferridriver dispatches it as a standard DOM event, `developerTools()` and `executeDeveloperTool()` work on **every backend** (Chromium, Firefox, WebKit, Safari).
+
+<Tabs groupId="lang">
+<Tab label="TypeScript">
+
+```ts title="tests/developer-tools.spec.ts"
+import { test, expect } from '@ferridriver/test';
+
+test('discovers and calls page-exposed developer tools', async ({ page }) => {
+  await page.goto('https://app.example.com/');
+
+  const groups = await page.developerTools();
+  const names = groups.flatMap((group) => group.tools.map((t) => t.name));
+  expect(names).toContain('getCartSummary');
+
+  const summary = await page.executeDeveloperTool('getCartSummary', {
+    includeTotals: true,
+  });
+  expect(summary).toBeDefined();
+});
+```
+
+</Tab>
+<Tab label="Rust">
+
+```rust title="tests/developer_tools.rs"
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn calls_page_developer_tools(page: &Page) -> ferridriver_test::Result<()> {
+    page.goto("https://app.example.com/").await?;
+
+    let groups = page.developer_tools().await?;
+    assert!(groups.iter().flat_map(|g| &g.tools).any(|t| t.name == "getCartSummary"));
+
+    let summary = page
+        .execute_developer_tool(
+            "getCartSummary",
+            Some(serde_json::json!({ "includeTotals": true })),
+        )
+        .await?;
+    assert!(!summary.is_null());
+    Ok(())
+}
+```
+
+</Tab>
+</Tabs>
+
+### Clean Markdown and incremental AI snapshots
+
+Extract readable page content as Markdown with `page.markdown()`, or capture an accessibility tree with interactive element refs (`ref=e1`, `ref=e2`) and incremental diffs using `page.snapshotForAI()` / `page.snapshot_for_ai()`.
+
+<Tabs groupId="lang">
+<Tab label="TypeScript">
+
+```ts title="tests/ai-extraction.spec.ts"
+import { test, expect } from '@ferridriver/test';
+
+test('extracts Markdown and incremental AI accessibility snapshots', async ({ page }) => {
+  await page.goto('https://app.example.com/docs');
+
+  const md = await page.markdown();
+  expect(md).toContain('# Getting started');
+
+  // First call records a baseline under the track key
+  const initial = await page.snapshotForAI({ depth: 6, track: 'docs-flow' });
+  expect(initial.full).toContain('button');
+
+  await page.getByRole('button', { name: 'Expand menu' }).click();
+
+  // Subsequent call with the same track key populates `incremental` with only changed nodes
+  const next = await page.snapshotForAI({ depth: 6, track: 'docs-flow' });
+  expect(next.incremental).toBeDefined();
+  expect(Object.keys(next.refMap).length).toBeGreaterThan(0);
+});
+```
+
+</Tab>
+<Tab label="Rust">
+
+```rust title="tests/ai_extraction.rs"
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn extracts_markdown_and_ai_snapshots(page: &Page) -> ferridriver_test::Result<()> {
+    page.goto("https://app.example.com/docs").await?;
+
+    let md = page.markdown().await?;
+    assert!(md.contains("# Getting started"));
+
+    let initial = page
+        .snapshot_for_ai()
+        .depth(6)
+        .track("docs-flow")
+        .await?;
+    assert!(!initial.full.is_empty());
+
+    page.get_by_role("button").name("Expand menu").click().await?;
+
+    let next = page
+        .snapshot_for_ai()
+        .depth(6)
+        .track("docs-flow")
+        .await?;
+    assert!(next.incremental.is_some());
+    assert!(!next.ref_map.is_empty());
+    Ok(())
+}
+```
+
+</Tab>
+</Tabs>
+
+## Next steps
+
+- Capture visual baselines, Playwright-compatible traces, and video in [Screenshots and traces](/recipes/screenshots-and-traces).
+- Expose `diagnostics` and page snapshots to coding agents via [MCP tools](/mcp/tools).
+- Compare protocol capabilities across browsers in [Backends](/concepts/backends).

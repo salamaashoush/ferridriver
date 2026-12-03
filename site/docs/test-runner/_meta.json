@@ -1,6 +1,8 @@
 [
   "overview",
+  "typescript",
   "rust",
+  "frameworks",
   "scripts",
   "expect",
   "fixtures-and-hooks",

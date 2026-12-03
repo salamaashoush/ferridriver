@@ -1,0 +1,236 @@
+---
+title: Selectors
+description: Write resilient locators with ferridriver's Playwright-compatible selector engine — CSS, ARIA roles, text, labels, chaining, and configurable test-ID attributes.
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# Selectors
+
+Every call to `page.locator(...)` or `locator.locator(...)` accepts a **selector string**. ferridriver implements the Playwright selector engine in Rust: each selector parses into a pipeline of parts and evaluates against the DOM through a lightweight engine injected once per page.
+
+For most tests, prefer the typed `get_by_*` / `getBy*` helpers — they target user-facing attributes (roles, labels, visible text) and construct properly escaped selector chains automatically.
+
+## CSS is the default
+
+Any selector string without a recognized engine prefix is treated as CSS:
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="css_selectors.rs"
+page.locator("#email")
+page.locator(".btn.primary")
+page.locator("button[type=submit]")
+page.locator("form > input:first-child")
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="css_selectors.ts"
+page.locator('#email');
+page.locator('.btn.primary');
+page.locator('button[type=submit]');
+page.locator('form > input:first-child');
+```
+
+</Tab>
+</Tabs>
+
+## Selector engines
+
+Prefix a selector part with `engine=` to select a specific matching strategy:
+
+| Prefix | Matches |
+|---|---|
+| `css=` | CSS selectors (default; prefix optional) |
+| `text=` | Visible text (substring by default; quote for exact: `text="Hello"`) |
+| `role=` | ARIA role with optional refiners (`role=button[name="Save"]`) |
+| `label=` | Form label text (resolves to the associated control) |
+| `placeholder=` | Input `placeholder` attribute |
+| `alt=` | Image `alt` attribute |
+| `title=` | Any element's `title` attribute |
+| `testid=` | Configured test-ID attribute (`data-testid` by default) |
+| `xpath=` | XPath expression |
+| `id=` | Exact `id` attribute |
+| `nth=N` | Nth match from the previous part (0-indexed) |
+| `visible=true` | Filters previous matches to visible elements only |
+| `has=...` | Keeps elements that contain a descendant matching the inner selector |
+| `has-text=...` | Keeps elements whose text contains the argument |
+| `has-not=...` | Inverse of `has` |
+| `has-not-text=...` | Inverse of `has-text` |
+
+## Chaining with `>>`
+
+The `>>` combinator narrows scope: each part's matching nodes become the roots for the next part's query.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="chaining.rs"
+// Buttons named "Delete" inside a table row
+page.locator("css=tr.row >> role=button[name=Delete]")
+
+// First list item containing "Keep"
+page.locator("css=li >> has-text=Keep >> nth=0")
+
+// Visible h2 headings containing "Section"
+page.locator("css=h2 >> visible=true >> has-text=Section")
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="chaining.ts"
+// Buttons named "Delete" inside a table row
+page.locator('css=tr.row >> role=button[name=Delete]');
+
+// First list item containing "Keep"
+page.locator('css=li >> has-text=Keep >> nth=0');
+
+// Visible h2 headings containing "Section"
+page.locator('css=h2 >> visible=true >> has-text=Section');
+```
+
+</Tab>
+</Tabs>
+
+## Role selectors
+
+`role=` supports every WAI-ARIA role and all Playwright refiners:
+
+```text
+role=button                         any button
+role=button[name="Save"]            button with accessible name "Save"
+role=button[name=/^Save/i]          regex match on accessible name
+role=heading[level=2]               level-2 heading
+role=checkbox[checked=true]         checked checkbox
+role=tab[selected=true]             selected tab
+role=link[expanded=false]           collapsed expandable link
+role=option[pressed=false]          unpressed toggle option
+role=menuitem[disabled=true]        disabled menu item
+role=textbox[exact=true]            exact name match (default is substring)
+role=img[include-hidden=true]       include ARIA-hidden elements
+```
+
+## Text and label matching
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="text_matching.rs"
+use ferridriver::options::StringOrRegex;
+
+page.get_by_text("Sign in").exact(true);
+page.get_by_text(StringOrRegex::regex("^Sign", "i"));
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="text_matching.ts"
+page.getByText('Sign in', { exact: true });
+page.getByText(/^Sign/i);
+```
+
+</Tab>
+</Tabs>
+
+In raw selector strings:
+
+```text
+text="Hello"            exact match (quoted)
+text=Hello              substring match (unquoted)
+text=/^Hello$/i         regex with flags
+```
+
+## Typed `getBy*` / `get_by_*` locators
+
+Use typed getters to keep tests readable and resilient to markup refactors:
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="typed_locators.rs"
+page.get_by_role("button").name("Save");
+page.get_by_text("Hello");
+page.get_by_label("Email");
+page.get_by_placeholder("you@example.com");
+page.get_by_alt_text("Logo");
+page.get_by_title("Settings");
+page.get_by_test_id("login-form");
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="typed_locators.ts"
+page.getByRole('button', { name: 'Save' });
+page.getByText('Hello');
+page.getByLabel('Email');
+page.getByPlaceholder('you@example.com');
+page.getByAltText('Logo');
+page.getByTitle('Settings');
+page.getByTestId('login-form');
+```
+
+</Tab>
+</Tabs>
+
+## Custom test-ID attribute
+
+By default, `testid=` and `get_by_test_id` / `getByTestId` match `data-testid`. You can configure a custom attribute (such as `data-qa` or `data-cy`) at the config, project, context, or process level:
+
+### Config file (`ferridriver.toml`)
+
+```toml title="ferridriver.toml"
+[test.use]
+testIdAttribute = "data-qa"
+
+# Or override for a single project
+[[test.projects]]
+name = "legacy-app"
+[test.projects.use]
+testIdAttribute = "data-cy"
+```
+
+### Programmatic API
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="test_id_attribute.rs"
+use ferridriver::options::BrowserContextOptions;
+
+// Process-wide default for every new context
+ferridriver::selectors::set_default_test_id_attribute("data-qa");
+
+// Or override on a single BrowserContext
+let context = browser
+    .new_context()
+    .options(BrowserContextOptions {
+        test_id_attribute: Some("data-cy".into()),
+        ..Default::default()
+    })
+    .await?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="test_id_attribute.ts"
+import { selectors } from '@ferridriver/test';
+
+// Process-wide default (also available in @ferridriver/node)
+selectors.setTestIdAttribute('data-qa');
+```
+
+</Tab>
+</Tabs>
+
+## Performance notes
+
+- **Injected once per page.** The selector engine JavaScript is injected once per page via `addInitScript` and re-bootstrapped on navigation.
+- **Compiled in Rust.** Every selector parses into `Selector { parts: Vec<SelectorPart> }` inside `crates/ferridriver/src/selectors/` before compiling into a single evaluation call.
+- **Lazy by design.** Calling `page.locator(...)` performs zero DOM work until you invoke an action (`click`, `fill`) or assertion (`to_be_visible`, `to_have_text`).

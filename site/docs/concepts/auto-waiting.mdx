@@ -1,0 +1,213 @@
+---
+title: Auto-waiting
+description: How ferridriver eliminates flaky tests with pre-action actionability checks, configurable position-stability checks (StableCheck), and Playwright-schedule expect polling.
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# Auto-waiting
+
+Most E2E test flake comes from three races: clicking before an element is ready, asserting before the DOM settles, or missing a navigation event. ferridriver handles all three automatically — no manual `sleep(200)` or `waitForSelector` boilerplate.
+
+Two waiting layers compose automatically:
+
+1. **Pre-action actionability checks** run before every interaction (`click`, `fill`, `hover`, `press`, `check`), retrying until the element passes all required checks or the action timeout elapses.
+2. **`expect` polling** runs on every web-first assertion (`to_be_visible`, `to_have_text`, `to_have_url`, ...), following Playwright's interval schedule (`[100, 250, 500, 1000, 1000, ...]` ms) up to `expectTimeout` (default `5000` ms).
+
+## Actionability checks before actions
+
+Before dispatching an action, the Rust engine checks that the target element is:
+
+- **Attached** — connected to the DOM (`el.isConnected`).
+- **Visible** — non-zero bounding box with visible `display`, `visibility`, and `opacity`.
+- **Enabled** — not disabled or `aria-disabled="true"`.
+- **Stable** — bounding box has stopped moving across animation frames (animations and layout shifts settle before clicks land).
+- **Receives events** — for pointer actions, hit-testing at the target point resolves to the element or a descendant, not an overlapping modal or overlay.
+
+Each action requires the exact subset it needs: `hover` checks visible and stable; `fill` checks visible, enabled, and editable; `click` checks visible, enabled, stable, and hit-test.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="actionability.rs"
+// No manual wait — fill() waits for #email to be attached, visible, enabled, and editable.
+page.locator("#email").fill("user@example.com").await?;
+page.get_by_role("button").name("Continue").click().await?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="actionability.ts"
+// No manual wait — fill() waits for #email to be attached, visible, enabled, and editable.
+await page.locator('#email').fill('user@example.com');
+await page.getByRole('button', { name: 'Continue' }).click();
+```
+
+</Tab>
+</Tabs>
+
+The retry loop runs inside Rust (`tokio::time::sleep`), so other pages and workers keep making progress while one element is waiting.
+
+### Position-stability checks (`StableCheck`)
+
+Pointer actions (`click`, `hover`, `tap`, `check`) wait for the target's bounding box to stop moving before firing input. On backgrounded pages where `requestAnimationFrame` is throttled, a watchdog timer prevents indefinite stalls.
+
+You can tune the stability strategy via `StableCheck`:
+
+| Mode | Config value | Behavior |
+|---|---|---|
+| `StableCheck::Playwright` (default) | `"playwright"` | Matches Playwright: the bounding box in one animation frame must equal the box in the next frame (~17–33 ms at 60 Hz). |
+| `StableCheck::Frame` | `"frame"` | Compares the box when the action starts against the next animation frame, watched for at least 8 ms (~8–17 ms at 60 Hz). Automatically falls back to `Playwright` while CSS/Web animations are in flight. |
+
+Configure `stableCheck` in `ferridriver.toml` or set it process-wide in Rust:
+
+```toml title="ferridriver.toml"
+[test]
+stableCheck = "frame"   # default: "playwright"
+```
+
+```rust title="stable_check.rs"
+use ferridriver::actions::{StableCheck, set_stable_check};
+
+set_stable_check(StableCheck::Frame);
+```
+
+## `expect` polling on assertions
+
+Calling a web-first matcher starts a Rust-driven retry loop on Playwright's exact backoff cadence:
+
+```text
+attempt #1   check immediately
+attempt #2   wait 100 ms, check
+attempt #3   wait 250 ms, check
+attempt #4   wait 500 ms, check
+attempt #5+  wait 1000 ms, check (repeats until expectTimeout)
+```
+
+In `ferridriver test` and `ferridriver bdd`, TypeScript `expect(...)` executes natively inside the embedded QuickJS runtime (`ferridriver-script`) directly over `ferridriver-expect` in Rust — there is no Node.js process and no NAPI round-trip per retry.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="expect_polling.rs"
+use std::time::Duration;
+use ferridriver_test::prelude::*;
+
+// Polls for up to 5 s (default expectTimeout)
+expect(page.locator("#banner")).to_be_visible().await?;
+
+// Extend timeout for a slow async endpoint
+expect(page.locator(".row"))
+    .with_timeout(Duration::from_secs(30))
+    .to_have_count(10)
+    .await?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="expect_polling.ts"
+import { expect } from '@ferridriver/test';
+
+// Polls for up to 5 s (default expectTimeout)
+await expect(page.locator('#banner')).toBeVisible();
+
+// Extend timeout for a slow async endpoint
+await expect(page.locator('.row')).toHaveCount(10, { timeout: 30_000 });
+```
+
+</Tab>
+</Tabs>
+
+## Negation and soft assertions
+
+- **Negation (`.not()` / `.not`):** flips the pass condition while preserving auto-retrying. `expect(loc).not().to_be_visible()` waits for the element to disappear rather than checking once.
+- **Soft assertions (`.soft()` / `expect.soft(...)`):** records a failure without aborting the test so you can check multiple fields in one run.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="soft_assertions.rs"
+expect(page).soft().with_message("title").to_have_title("Dashboard").await?;
+expect(page.locator("#user")).soft().to_have_text("Ada").await?;
+expect(page.locator("#logout")).soft().to_be_visible().await?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="soft_assertions.ts"
+await expect.soft(page, 'title').toHaveTitle('Dashboard');
+await expect.soft(page.locator('#user')).toHaveText('Ada');
+await expect.soft(page.locator('#logout')).toBeVisible();
+```
+
+</Tab>
+</Tabs>
+
+## Navigations and event waits
+
+`page.goto(url)` waits for the `load` event by default. Choose `domcontentloaded`, `load`, `networkidle`, or `commit` when needed.
+
+For click-triggered navigations or responses, arm the wait before triggering the action so the event can never fire before the listener attaches:
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="navigation_wait.rs"
+use ferridriver::options::LoadState;
+use ferridriver::url_matcher::UrlMatcher;
+
+page.goto("/dashboard").wait_until(LoadState::NetworkIdle).await?;
+
+// Wait for the next response triggered by an action
+let (resp, ()) = page
+    .expect_response(|| page.get_by_role("button").name("Add").click())
+    .await?;
+
+// Or arm a URL-matched response waiter before triggering the action
+let resp_wait = page.wait_for_response(UrlMatcher::glob("**/api/save")?, None);
+page.get_by_role("button").name("Save").click().await?;
+let save_resp = resp_wait.await?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="navigation_wait.ts"
+await page.goto('/dashboard', { waitUntil: 'networkidle' });
+
+const [resp] = await Promise.all([
+  page.waitForResponse((r) => r.url().endsWith('/api/save') && r.status() === 200),
+  page.getByRole('button', { name: 'Save' }).click(),
+]);
+```
+
+</Tab>
+</Tabs>
+
+## Bypassing actionability with `force`
+
+Pass `force` only when you intentionally need to interact with a non-actionable element (for example, verifying that a covered or disabled control ignores clicks):
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="force_click.rs"
+page.locator("#submit").click().force(true).await?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="force_click.ts"
+await page.locator('#submit').click({ force: true });
+```
+
+</Tab>
+</Tabs>
+
+:::tip Prefer raising timeouts over adding sleeps
+Polling short-circuits the moment a condition passes, whereas a fixed `sleep` always wastes the full duration and still flakes under CI load. Increase `expectTimeout` or a single assertion's timeout instead.
+:::

@@ -1,0 +1,211 @@
+---
+title: File upload and download
+description: Upload files from disk or in-memory buffers, handle custom file choosers, and capture downloads without race conditions.
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# File upload and download
+
+Upload files directly to `<input type="file">` elements or via native file-chooser events, and capture browser downloads without timing races.
+
+## Upload files from disk
+
+`set_input_files` / `setInputFiles` accepts a single path or a list of paths for `<input type="file" multiple>`.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/upload.rs"
+use ferridriver::options::InputFiles;
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn uploads_avatar(page: &Page) -> ferridriver_test::Result<()> {
+    page.goto("https://app.example.com/profile").await?;
+
+    page.locator("input[type=file]")
+        .set_input_files(InputFiles::Paths(vec!["fixtures/avatar.png".into()]))
+        .await?;
+
+    page.locator("button[type=submit]").click().await?;
+    expect(page.locator(".upload-status"))
+        .timeout(2_000)
+        .to_have_text("Uploaded")
+        .await?;
+    Ok(())
+}
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/upload.spec.ts"
+import { test, expect } from '@ferridriver/test';
+
+test('uploads avatar', async ({ page }) => {
+  await page.goto('https://app.example.com/profile');
+
+  await page.locator('input[type=file]').setInputFiles('./fixtures/avatar.png');
+  await page.locator('button[type=submit]').click();
+  await expect(page.locator('.upload-status')).toHaveText('Uploaded');
+});
+```
+
+</Tab>
+</Tabs>
+
+Pass multiple paths for multi-file inputs:
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/upload.rs"
+page.locator("input[type=file][multiple]")
+    .set_input_files(InputFiles::Paths(vec![
+        "fixtures/photo-1.jpg".into(),
+        "fixtures/photo-2.jpg".into(),
+    ]))
+    .await?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/upload.spec.ts"
+await page
+  .locator('input[type=file][multiple]')
+  .setInputFiles(['./fixtures/photo-1.jpg', './fixtures/photo-2.jpg']);
+```
+
+</Tab>
+</Tabs>
+
+## Upload from memory (no file on disk)
+
+Create synthetic file payloads inline when generating test data on the fly.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/upload.rs"
+use ferridriver::options::InputFiles;
+use ferridriver_test::prelude::*;
+
+page.locator("input[type=file]")
+    .set_input_files(InputFiles::Payloads(vec![FilePayload {
+        name: "report.csv".into(),
+        mime_type: "text/csv".into(),
+        buffer: b"name,score\nAda,42\n".to_vec(),
+    }]))
+    .await?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/upload.spec.ts"
+await page.locator('input[type=file]').setInputFiles({
+  name: 'report.csv',
+  mimeType: 'text/csv',
+  buffer: Buffer.from('name,score\nAda,42\n'),
+});
+```
+
+</Tab>
+</Tabs>
+
+## Handle file chooser events
+
+When a custom button opens the file picker programmatically instead of exposing a visible `<input type="file">`, pair the click with `expect_file_chooser` / `waitForEvent('filechooser')`.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/upload.rs"
+let (chooser, ()) = page
+    .expect_file_chooser(|| page.get_by_role("button").name("Upload").click())
+    .await?;
+chooser.set_files("fixtures/avatar.png").await?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/upload.spec.ts"
+const [chooser] = await Promise.all([
+  page.waitForEvent('filechooser'),
+  page.getByRole('button', { name: 'Upload' }).click(),
+]);
+await chooser.setFiles('./fixtures/avatar.png');
+```
+
+</Tab>
+</Tabs>
+
+## Capture a download without race conditions
+
+Always subscribe to the `download` event *before* clicking the trigger. In Rust, `page.expect_download(|| ...)` installs the listener before running your closure; in TypeScript, start `page.waitForEvent('download')` alongside the click inside `Promise.all`.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/download.rs"
+use std::path::Path;
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn downloads_csv_report(page: &Page) -> ferridriver_test::Result<()> {
+    page.goto("https://app.example.com/reports").await?;
+
+    let (download, ()) = page
+        .expect_download(|| page.locator("a.download-csv").click())
+        .await?;
+
+    let path = download.path().await?;
+    let bytes = std::fs::read(&path)?;
+    assert!(bytes.starts_with(b"name,score"));
+
+    // Or save directly to a deterministic destination
+    download.save_as(Path::new("test-results/report.csv")).await?;
+    Ok(())
+}
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/download.spec.ts"
+import { test, expect } from '@ferridriver/test';
+
+test('downloads CSV report', async ({ page }) => {
+  await page.goto('https://app.example.com/reports');
+
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.locator('a.download-csv').click(),
+  ]);
+
+  await download.saveAs('test-results/report.csv');
+  const contents = await fs.promises.readFile('test-results/report.csv', 'utf8');
+  expect(contents.startsWith('name,score')).toBe(true);
+});
+```
+
+</Tab>
+</Tabs>
+
+:::tip Type narrowing with `@ferridriver/node`
+In `@ferridriver/node`, `page.waitForEvent('download')` returns a union type; narrow it with `as Download` (`import type { Download } from '@ferridriver/node'`). In `@ferridriver/test`, `page.waitForEvent('download')` is already strongly typed as `Promise<Download>`.
+:::
+
+## Backend notes
+
+| Backend | File upload | File download |
+|---------|-------------|---------------|
+| `cdp` (`transport = "pipe"` / `"ws"`) | Supported | Supported |
+| `webkit` | Supported | Supported |
+| `bidi` | Supported | Supported (`Download.cancel()` is unsupported) |
+| `webdriver` | Supported | Unsupported (`FerriError::Unsupported`) |
+
+Firefox on `bidi` supports download interception via `browser.setDownloadBehavior` and `browsingContext.downloadWillBegin`/`downloadEnd`. Only Classic `webdriver` lacks download interception and returns `FerriError::Unsupported`.

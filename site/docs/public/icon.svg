@@ -1,47 +1,36 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none">
   <title>ferridriver</title>
+  <defs>
+    <linearGradient id="fd-bg" x1="4" y1="2" x2="44" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1e222b"/>
+      <stop offset="100%" stop-color="#0b0c10"/>
+    </linearGradient>
+    <linearGradient id="fd-rim" x1="4" y1="4" x2="44" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f5cfb4" stop-opacity="0.6"/>
+      <stop offset="50%" stop-color="#c97b4a" stop-opacity="0.3"/>
+      <stop offset="100%" stop-color="#dea584" stop-opacity="0.14"/>
+    </linearGradient>
+    <linearGradient id="fd-copper" x1="11" y1="10" x2="38" y2="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f8d8bf"/>
+      <stop offset="55%" stop-color="#dea584"/>
+      <stop offset="100%" stop-color="#c46a34"/>
+    </linearGradient>
+    <linearGradient id="fd-copper-deep" x1="11" y1="22" x2="34" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e8b290"/>
+      <stop offset="100%" stop-color="#a65222"/>
+    </linearGradient>
+  </defs>
 
-  <!-- Left claw with pincer notch -->
-  <path d="M 14 26
-           Q 6 22 2 28
-           Q 0 33 7 35
-           Q 11 35 14 32
-           L 14 30
-           Q 9 30 8 28
-           Q 9 26 14 26 Z"
-        fill="#dea584" stroke="#1f1f1f" stroke-width="1.4" stroke-linejoin="round"/>
+  <rect x="2" y="2" width="44" height="44" rx="12" fill="url(#fd-bg)" stroke="url(#fd-rim)" stroke-width="1.4"/>
 
-  <!-- Right claw with pincer notch -->
-  <path d="M 34 26
-           Q 42 22 46 28
-           Q 48 33 41 35
-           Q 37 35 34 32
-           L 34 30
-           Q 39 30 40 28
-           Q 39 26 34 26 Z"
-        fill="#dea584" stroke="#1f1f1f" stroke-width="1.4" stroke-linejoin="round"/>
+  <!-- Upper forged blade (crisp geometric F top bar) -->
+  <path d="M 15.2 12.2 H 35.6 C 37.0 12.2 37.8 13.8 36.9 14.9 L 33.4 19.2 H 20.4 L 19.4 20.6 H 13.0 L 14.4 13.0 C 14.5 12.5 14.8 12.2 15.2 12.2 Z"
+        fill="url(#fd-copper)"/>
 
-  <!-- Body (wide flat oval — classic Ferris) -->
-  <ellipse cx="24" cy="30" rx="13" ry="8" fill="#dea584" stroke="#1f1f1f" stroke-width="1.5"/>
+  <!-- Lower driving arm (intentional 2.2px precision gap below upper blade) -->
+  <path d="M 12.6 22.8 H 30.8 C 32.1 22.8 32.9 24.4 32.0 25.4 L 28.8 29.2 H 18.6 L 16.9 36.2 C 16.7 37.0 16.0 37.6 15.2 37.6 H 11.4 C 10.4 37.6 9.7 36.7 10.0 35.7 L 12.6 22.8 Z"
+        fill="url(#fd-copper-deep)"/>
 
-  <!-- Eye stalks -->
-  <path d="M 19 22 L 17 14" stroke="#1f1f1f" stroke-width="1.5" stroke-linecap="round"/>
-  <path d="M 29 22 L 31 14" stroke="#1f1f1f" stroke-width="1.5" stroke-linecap="round"/>
-
-  <!-- Eyes -->
-  <circle cx="17" cy="12.5" r="3" fill="#ffffff" stroke="#1f1f1f" stroke-width="1.3"/>
-  <circle cx="31" cy="12.5" r="3" fill="#ffffff" stroke="#1f1f1f" stroke-width="1.3"/>
-  <circle cx="17.7" cy="13" r="1.2" fill="#1f1f1f"/>
-  <circle cx="31.7" cy="13" r="1.2" fill="#1f1f1f"/>
-
-  <!-- Smile -->
-  <path d="M 20 31 Q 24 35 28 31" stroke="#1f1f1f" stroke-width="1.5" fill="none" stroke-linecap="round"/>
-
-  <!-- Six legs -->
-  <line x1="15" y1="37.5" x2="13" y2="43"  stroke="#1f1f1f" stroke-width="1.5" stroke-linecap="round"/>
-  <line x1="19" y1="38"   x2="18" y2="44"  stroke="#1f1f1f" stroke-width="1.5" stroke-linecap="round"/>
-  <line x1="23" y1="38"   x2="23" y2="44.5" stroke="#1f1f1f" stroke-width="1.5" stroke-linecap="round"/>
-  <line x1="27" y1="38"   x2="28" y2="44.5" stroke="#1f1f1f" stroke-width="1.5" stroke-linecap="round"/>
-  <line x1="31" y1="38"   x2="32" y2="44"  stroke="#1f1f1f" stroke-width="1.5" stroke-linecap="round"/>
-  <line x1="35" y1="37.5" x2="37" y2="43"  stroke="#1f1f1f" stroke-width="1.5" stroke-linecap="round"/>
+  <!-- Forward-velocity driver cursor arrow -->
+  <path d="M 27.8 30.2 L 37.4 33.9 L 27.8 37.6 L 30.2 33.9 Z" fill="#f8d8bf"/>
 </svg>

@@ -1,0 +1,658 @@
+---
+title: Configuration
+description: Configure Ferridriver test runs in ferridriver.toml, YAML, JSON, or ferridriver.config.ts — projects, devices, use options, traces, video, snapshots, web servers, and bundler settings.
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# Configuration
+
+Ferridriver discovers configuration automatically and **layers** every matching source by deep-merging from lowest to highest precedence:
+
+1. `/etc/ferridriver/config.*` (system-wide)
+2. `<user_config_dir>/ferridriver/config.*` (`~/Library/Application Support/ferridriver/` on macOS, `~/.config/ferridriver/` on Linux)
+3. Ancestor directories from the git root down to the current directory (`ferridriver.*`)
+4. `./ferridriver.*` (current directory)
+5. `./ferridriver.local.*` (uncommitted local overrides)
+6. `-c PATH` / `--config PATH`
+7. `FERRIDRIVER_<SECTION>__<KEY>` environment variable overrides
+
+Wire keys use **camelCase**. Per directory, discovery checks document formats (`ferridriver.toml`, `ferridriver.yaml`, `ferridriver.yml`, `ferridriver.json`) and module formats (`ferridriver.config.ts`, `ferridriver.config.mts`, `ferridriver.config.js`, `ferridriver.config.mjs`, followed by `playwright.config.ts`, `playwright.config.mts`, `playwright.config.js`, `playwright.config.mjs`). When both a document file and a module file exist in the same directory, both load with the module file folding on top.
+
+## Quick example
+
+<Tabs groupId="config">
+  <Tab label="ferridriver.toml">
+
+```toml title="ferridriver.toml"
+[test]
+workers       = 4
+timeout       = 30000
+expectTimeout = 5000
+retries       = 1
+retryStrategy = "immediate"   # or "isolated": retries run last, one at a time
+fullyParallel = true
+outputDir     = "test-results"
+
+[test.browser]
+backend   = "cdp"
+transport = "pipe"
+headless  = true
+
+[test.browser.viewport]
+width  = 1280
+height = 720
+
+[[test.reporter]]
+name = "terminal"
+
+[[test.reporter]]
+name = "html"
+```
+
+  </Tab>
+  <Tab label="ferridriver.config.ts">
+
+```ts title="ferridriver.config.ts"
+import { defineConfig } from '@ferridriver/test';
+
+export default defineConfig({
+  test: {
+    workers: 4,
+    timeout: 30000,
+    expectTimeout: 5000,
+    retries: 1,
+    retryStrategy: 'immediate', // or 'isolated'
+    fullyParallel: true,
+    outputDir: 'test-results',
+    browser: {
+      backend: 'cdp',
+      transport: 'pipe',
+      headless: true,
+      viewport: { width: 1280, height: 720 },
+    },
+    reporter: ['terminal', 'html'],
+  },
+});
+```
+
+  </Tab>
+</Tabs>
+
+## Projects (matrix runs)
+
+Define `projects` to run the same suite across multiple browsers, viewports, or auth roles. Run a single slice with `--project firefox`.
+
+<Tabs groupId="config">
+  <Tab label="ferridriver.toml">
+
+```toml title="ferridriver.toml"
+[[test.projects]]
+name = "chromium"
+[test.projects.browser]
+browser = "chromium"
+
+[[test.projects]]
+name = "firefox"
+[test.projects.browser]
+browser = "firefox"
+backend = "bidi"
+
+[[test.projects]]
+name = "webkit"
+[test.projects.browser]
+browser = "webkit"
+backend = "webkit"
+```
+
+  </Tab>
+  <Tab label="ferridriver.config.ts">
+
+```ts title="ferridriver.config.ts"
+import { defineConfig } from '@ferridriver/test';
+
+export default defineConfig({
+  test: {
+    projects: [
+      { name: 'chromium', browser: { browser: 'chromium' } },
+      { name: 'firefox', browser: { browser: 'firefox', backend: 'bidi' } },
+      { name: 'webkit', browser: { browser: 'webkit', backend: 'webkit' } },
+    ],
+  },
+});
+```
+
+  </Tab>
+</Tabs>
+
+### BDD projects
+
+A project can declare its own Gherkin discovery inputs — `features` (a glob string or array of globs), `steps` (a glob string or array of globs), and `tags` (a Cucumber tag expression using the same grammar as `--tags`):
+
+```toml title="ferridriver.toml"
+[[test.projects]]
+name = "smoke"
+tags = "@smoke and not @wip"
+
+[[test.projects]]
+name = "regression"
+tags = "@regression"
+```
+
+How BDD project planning works:
+
+- Projects naming `features`, `steps`, or `tags` are planned independently rather than narrowing a single shared corpus.
+- Two projects with different `steps` globs receive separate worker VMs so step definitions never collide.
+- Two projects resolving to identical `features`, `steps`, and `tags` share a single build.
+- `tags` (Cucumber tag expression) is distinct from `tag` (a list of Playwright test tags that must all be present).
+
+## `use` and option fixtures
+
+The `use` block mirrors Playwright's `use`: it accepts built-in browser context options (`locale`, `colorScheme`, `testIdAttribute`, and more) alongside custom keys mapped to fixtures registered with `{ option: true }`.
+
+You can write `use` at `[test.use]` (or `[test.browser.use]`) and per project at `[test.projects.use]` (or `[test.projects.browser.use]`). At the top level, `[test.browser.use]` wins over `[test.use]`; per project, `[test.projects.use]` takes precedence over `[test.projects.browser.use]`.
+
+<Tabs groupId="config">
+  <Tab label="ferridriver.toml">
+
+```toml title="ferridriver.toml"
+[test.use]
+locale  = "de-DE"
+profile = "guest"          # sets the `profile` option fixture
+
+[[test.projects]]
+name = "admin"
+[test.projects.use]
+profile = "admin"          # overrides `profile` for this project only
+```
+
+  </Tab>
+  <Tab label="ferridriver.config.ts">
+
+```ts title="ferridriver.config.ts"
+import { defineConfig } from '@ferridriver/test';
+
+export default defineConfig({
+  test: {
+    use: {
+      locale: 'de-DE',
+      profile: 'guest',
+    },
+    projects: [
+      {
+        name: 'admin',
+        use: { profile: 'admin' },
+      },
+    ],
+  },
+});
+```
+
+  </Tab>
+</Tabs>
+
+Declare the corresponding option fixture in your spec or fixture module:
+
+```ts title="tests/fixtures.ts"
+import { test as base } from '@ferridriver/test';
+
+export const test = base.extend<{ profile: string }>({
+  profile: ['guest', { option: true }],
+});
+```
+
+**Option precedence (highest to lowest):** `test.use(...)` inside a spec (which also accepts `device`) → project `use` → top-level `[test.use]` → the fixture's default value. Each layer merges key by key.
+
+:::warning Non-option fixture keys
+Setting a key in `use` that names a non-option fixture (including `page`, `context`, `request`, or `browser`) fails the run. A key that matches no known option or fixture is reported as `use.unknownKey` and ignored.
+:::
+
+### Runner options in `use`
+
+Playwright places `baseURL`, `actionTimeout`, `navigationTimeout`, `trace`, `video`, and `screenshot` inside `use` so projects can override them independently. Keys in `use` override any top-level `[test]` equivalent.
+
+<Tabs groupId="config">
+  <Tab label="ferridriver.toml">
+
+```toml title="ferridriver.toml"
+[test.use]
+baseURL           = "http://localhost:3000"
+actionTimeout     = 5000
+navigationTimeout = 15000
+trace             = "retain-on-failure"
+video             = "off"
+screenshot        = "only-on-failure"
+```
+
+  </Tab>
+  <Tab label="ferridriver.config.ts">
+
+```ts title="ferridriver.config.ts"
+import { defineConfig } from '@ferridriver/test';
+
+export default defineConfig({
+  test: {
+    use: {
+      baseURL: 'http://localhost:3000',
+      actionTimeout: 5000,
+      navigationTimeout: 15000,
+      trace: { mode: 'on', snapshots: true, sources: false, attachments: false },
+      video: { mode: 'retain-on-failure', size: { width: 640, height: 480 } },
+      screenshot: { mode: 'only-on-failure', fullPage: false },
+    },
+  },
+});
+```
+
+  </Tab>
+</Tabs>
+
+Supported recording modes match Playwright:
+
+- **`trace` and `video` (7 modes):** `off`, `on`, `retain-on-failure`, `on-first-retry` (deprecated aliases `retry-with-trace` / `retry-with-video`), `on-all-retries`, `retain-on-first-failure`, `retain-on-failure-and-retries`.
+- **`screenshot` (4 modes):** `off`, `on`, `only-on-failure`, `on-first-failure`.
+
+Recording and retaining are separate decisions: `retain-on-failure` records every attempt and keeps only failures, whereas `on-first-retry` skips recording on the initial attempt. `actionTimeout` and `navigationTimeout` are test-scoped (settable via `test.use(...)`); `trace`, `video`, and `screenshot` are worker-scoped and come from config or project definitions.
+
+### Devices
+
+Set `device` in TOML or spread `devices[...]` in TypeScript to pre-seed Playwright's device descriptor (`userAgent`, `viewport`, `screen`, `deviceScaleFactor`, `isMobile`, `hasTouch`, and `defaultBrowserType`). Any key written beside it overrides the device defaults.
+
+<Tabs groupId="config">
+  <Tab label="ferridriver.toml">
+
+```toml title="ferridriver.toml"
+[[test.projects]]
+name = "phone"
+[test.projects.use]
+device = "iPhone 15"       # webkit, 393x659, dpr 3, touch
+locale = "de-DE"           # overrides locale without losing device defaults
+```
+
+  </Tab>
+  <Tab label="ferridriver.config.ts">
+
+```ts title="ferridriver.config.ts"
+import { defineConfig, devices } from '@ferridriver/test';
+
+export default defineConfig({
+  test: {
+    projects: [
+      {
+        name: 'phone',
+        use: { ...devices['iPhone 15'], locale: 'de-DE' },
+      },
+    ],
+  },
+});
+```
+
+  </Tab>
+</Tabs>
+
+`defaultBrowserType` only selects the engine when neither `browserName` nor a project browser block specifies one explicitly.
+
+### Proxy
+
+Configure `use.proxy` (or `test.use({ proxy })`) per context. The browser context, `request` fixture, `page.request`, `context.request`, and `route.fetch` all route through it:
+
+```toml title="ferridriver.toml"
+[test.use.proxy]
+server   = "socks5://127.0.0.1:1080"   # http://, https://, socks4://, socks5://
+bypass   = "localhost, .internal.example.com"
+username = "user"
+password = "secret"
+```
+
+Important proxy behavior across backends:
+
+- **No launch-level proxy required:** Context proxies work on Chromium, Firefox, and WebKit without setting a browser-wide launch proxy.
+- **SOCKS5 authentication:** Because browsers speak unauthenticated SOCKS5, authenticated `socks5://` proxies are served through a local loopback relay automatically (with proxy-side DNS resolution, like `socks5h`).
+- **Loopback routing:** By default, `localhost`, `127.0.0.1`, and `::1` travel through the proxy (useful for remote tunnels). List them in `bypass` to hit your local loopback directly. On Chromium, listing any loopback entry bypasses all loopback traffic (`<-loopback>`); on Firefox and WebKit, each listed host is bypassed individually.
+- **Firefox credential scope:** Firefox caches proxy credentials browser-wide per proxy address, whereas Chromium and WebKit isolate credentials per context. Firefox also launches with `network.proxy.allow_hijacking_localhost` enabled; override it via `[test.browser.firefoxUserPrefs]` if needed.
+
+### Remote browsers & browser launch options
+
+Use `ferridriver test --connect <url>` (or `ferridriver bdd --connect <url>`) to attach to an existing browser instead of launching one. To store the endpoint in config, reference a named instance with `connectUrl`:
+
+```toml title="ferridriver.toml"
+[test.browser]
+instance = "grid"
+slowMo   = 100
+
+[browser.instances.grid]
+connectUrl     = "wss://grid.example.com/session/abc"
+connectOptions = { headers = { authorization = "Bearer ..." }, timeout = 30000 }
+```
+
+- `connectOptions.headers` is attached to the WebSocket handshake for `ws://` / `wss://` CDP or BiDi endpoints.
+- `[test.browser].slowMo` pauses after each input and navigation action on both launched and connected browsers.
+- `[test.browser.firefoxUserPrefs]` sets Firefox `about:config` preferences at launch (ignored by other engines):
+
+```toml title="ferridriver.toml"
+[test.browser.firefoxUserPrefs]
+"layout.frame_rate" = 60
+```
+
+## Viewport
+
+When left unset, every Ferridriver host — the test runner, the MCP server, and `ferridriver run` — emulates Playwright's default **1280x720** viewport. Keeping a fixed default prevents persistent profiles (`userDataDir`) from inheriting arbitrary window bounds from a previous run.
+
+To disable viewport emulation so the page matches the window size, set `viewport = null` in YAML, JSON, or TypeScript (omitting `viewport` keeps the `1280x720` default).
+
+```toml title="ferridriver.toml"
+[browser.viewport]
+width  = 1280
+height = 720
+```
+
+```yaml title="ferridriver.yaml"
+# Opt out of viewport emulation entirely
+browser:
+  viewport: null
+```
+
+Precedence, most specific first:
+
+| Source | Scope |
+|---|---|
+| `use: { viewport }` in a spec or project | That test or project |
+| `[test.browser].viewport` | The test runner |
+| `[mcp.browser].viewport` | The MCP server |
+| `[browser].viewport` | Every host |
+| Unset | `1280x720` |
+
+Pages are emulated via `Emulation.setDeviceMetricsOverride`, and headed Chromium resizes its window to match the requested viewport plus window chrome.
+
+## Web server
+
+Start one or more local servers before the suite runs and shut them down automatically afterward. Multiple `webServer` entries run in parallel.
+
+<Tabs groupId="config">
+  <Tab label="ferridriver.toml">
+
+```toml title="ferridriver.toml"
+[[test.webServer]]
+command             = "npm run preview"
+url                 = "http://localhost:4173"
+reuseExistingServer = true
+timeout             = 60000
+```
+
+  </Tab>
+  <Tab label="ferridriver.config.ts">
+
+```ts title="ferridriver.config.ts"
+import { defineConfig } from '@ferridriver/test';
+
+export default defineConfig({
+  test: {
+    webServer: [
+      {
+        command: 'npm run preview',
+        url: 'http://localhost:4173',
+        reuseExistingServer: true,
+        timeout: 60000,
+      },
+    ],
+  },
+});
+```
+
+  </Tab>
+</Tabs>
+
+## TypeScript config (`ferridriver.config.ts`)
+
+`.ts` and `.js` configs are standard config formats, not a separate code path. They hold the exact same document schema as `ferridriver.toml`, compile through the same Oxc (`ferrijs-bundle`) → QuickJS pipeline (so you can import local helpers with zero build step), and layer cleanly with document configs.
+
+:::info Zero JS overhead for TOML/YAML/JSON configs
+If your config stack contains only document files (`ferridriver.toml`, `.yaml`, `.json`), Ferridriver never initializes Oxc or QuickJS — keeping Rust-only test startup fast (+2.1 ms above process floor for document configs vs. +4.9 ms for module configs).
+:::
+
+:::warning Bootstrap-only settings
+Four settings are read before any TypeScript module can be compiled and are rejected by name if placed inside `ferridriver.config.ts`:
+
+- `extensions`
+- `bundler`
+- `scripting`
+- `[test].moduleAliases`
+
+Place these in a `ferridriver.toml`, `.yaml`, or `.json` file alongside your `.ts` config.
+:::
+
+### `defineConfig`
+
+`defineConfig` types and optionally merges multiple full configuration documents from left to right using the same rules as stacked config layers: objects merge key by key; `allowEnv`, `chromeArgs`, `args`, `paths`, and `sidecars` concatenate; other keys (including `projects`) replace earlier values.
+
+```ts title="ferridriver.config.ts"
+import { defineConfig } from '@ferridriver/test';
+import shared from './shared.config';
+
+export default defineConfig(shared, {
+  test: { use: { baseURL: 'http://localhost:3000' } },
+});
+```
+
+### `defineTestConfig`
+
+`defineTestConfig` merges `[test]` sections with Playwright-style semantics: scalars replace, `use` and `expect` merge one level deep, `webServer` concatenates, and `projects` merge by `name` (layering `use` on matching projects and appending new names):
+
+```ts title="ferridriver.config.ts"
+import { defineConfig, defineTestConfig } from '@ferridriver/test';
+import { base } from './shared';
+
+export default defineConfig({
+  test: defineTestConfig(base, {
+    projects: [{ name: 'chromium', retries: 2 }],
+  }),
+});
+```
+
+### Playwright & `playwright-bdd` configs (`playwright.config.ts`)
+
+Existing Playwright config files work out of the box without renaming or wrapping:
+
+- **Flat Playwright configs:** exporting top-level runner keys (`export default defineConfig({ testDir, use, projects, reporter, ... })`) is automatically wrapped under `test:` with no changes.
+- **`playwright-bdd` helpers:** `defineBddConfig(...)`, `defineBddProject(...)`, and `cucumberReporter(...)` from `'playwright-bdd'` are wired automatically into `features`, `steps`, `tags`, `language`, `examplesTitleFormat`, and `worldParameters`, stripping synthetic `.features-gen` `outputDir` paths and defaulting `builtinSteps = false`.
+
+```ts title="playwright.config.ts"
+import { defineConfig } from '@playwright/test';
+import { cucumberReporter, defineBddConfig } from 'playwright-bdd';
+
+const testDir = defineBddConfig({
+  features: 'tests/features/**/*.feature',
+  steps: 'tests/steps/**/*.ts',
+});
+
+export default defineConfig({
+  testDir,
+  reporter: [cucumberReporter('html', { outputFile: 'cucumber-report/index.html' })],
+  use: { baseURL: 'http://127.0.0.1:3000' },
+});
+```
+
+## Precedence & profiles
+
+Configuration resolves from lowest to highest priority:
+
+1. Extension `defineDefaults` contributions
+2. Config files (document and module layers)
+3. `main!()` / `HarnessConfig` builder arguments (Rust)
+4. Environment variables (`FERRIDRIVER_BACKEND`, `FERRIDRIVER_WORKERS`, `FERRIDRIVER_TIMEOUT`, `FERRIDRIVER_RETRIES`, …)
+5. CLI flags (`--headless`, `--backend`, `--workers`, `--timeout`, …)
+
+Define named presets under `[test.profiles.<name>]` and activate them in Rust harnesses with `--profile NAME`:
+
+```toml title="ferridriver.toml"
+[test.profiles.ci]
+workers = 8
+retries = 2
+
+[[test.profiles.ci.reporter]]
+name = "junit"
+
+[[test.profiles.ci.reporter]]
+name = "github"
+```
+
+```bash
+cargo test --test e2e -- --profile ci
+```
+
+## Full `[test]` schema
+
+The `TestConfig` Rust struct in `ferridriver-config` is the canonical schema. Key fields:
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `testMatch` | `Vec<String>` | `[]` | Glob patterns for JS/TS spec files |
+| `scriptMatch` | `Vec<String>` | `[]` | Glob patterns for [plain scripts](/test-runner/scripts), each run as one test |
+| `moduleAliases` | `Map<String, String>` | `{}` | Map bare import specifiers to native modules (`@playwright/test`, `playwright/test`, `playwright-bdd`, `@cucumber/cucumber`, and `cucumber` are already resolved natively); document configs only |
+| `timeout` | `u64` | `30000` | Per-test timeout in ms; timed-out tests report in-flight browser calls and call logs |
+| `expectTimeout` | `u64` | `5000` | Assertion polling timeout in ms (legacy spelling of `expect.timeout`; nested key wins) |
+| `expect` | object | `{}` | Per-matcher defaults — see [Expect block](#expect-block) |
+| `workers` | `Option<u32>` | `None` | Positive integer, numeric string, or percentage (for example, `"50%"`). Default `None` uses half of logical CPU cores (`(cpus / 2).max(1)`); `0` is a parse error |
+| `retries` | `u32` | `0` | Per-test retries on failure |
+| `retryStrategy` | enum | `"immediate"` | `"immediate"` or `"isolated"` (retries run last, one at a time) |
+| `fullyParallel` | `bool` | `false` | Run all tests in parallel even within suites |
+| `repeatEach` | `u32` | `1` | Repeat each test `N` times for flakiness detection |
+| `forbidOnly` | `bool` | `false` | Fail the run if any `#[ferritest(only)]`, JS/TS `test.only`, or BDD `@only` is present |
+| `failFast` | `bool` | `false` | Stop after the first failure |
+| `maxFailures` | `u32` | `0` | Stop after `N` failures (`0` = unlimited) |
+| `globalTimeout` | `u64` | `0` | Whole-run timeout in ms (`0` = unlimited) |
+| `screenshot` | enum / object | `"only-on-failure"` | `off`, `on`, `only-on-failure`, `on-first-failure` (or `{ mode, fullPage?, omitBackground? }`) |
+| `screenshotOnFailure` | `bool` | `true` | Legacy boolean spelling of `screenshot = "only-on-failure"` |
+| `video` | enum / object | `{ mode = "off" }` | `off`, `on`, `retain-on-failure`, `on-first-retry` (alias `retry-with-video`), `on-all-retries`, `retain-on-first-failure`, `retain-on-failure-and-retries`. Top-level object form takes `{ mode, width?, height? }` (while `[test.use].video` takes `{ mode, size?: { width, height } }`) |
+| `trace` | enum | `"off"` | String enum only at top level: `off`, `on`, `retain-on-failure`, `on-first-retry` (alias `retry-with-trace`), `on-all-retries`, `retain-on-first-failure`, `retain-on-failure-and-retries`. The object form `{ mode, screenshots?, snapshots?, sources?, attachments? }` lives under `[test.use].trace` |
+| `outputDir` | path | `"test-results"` | Root directory for artifacts and reports |
+| `snapshotDir` | path? | none | Snapshot baseline directory (`{snapshotDir}` in templates) |
+| `snapshotPathTemplate` | string? | legacy | Baseline path pattern — see [Snapshot paths](#snapshot-paths) |
+| `updateSnapshots` | enum | `"default"` | `all`, `changed`, `missing`, `none`, `default` |
+| `storageState` | path? | none | Saved auth state JSON |
+| `baseUrl` | string? | none | Base URL for relative `page.goto` and `request` calls |
+| `tsconfig` | path? | none | Pin a specific `tsconfig.json` (such as `tsconfig.test.json`) for bundling; missing file fails the bundle |
+| `strict` | `bool` | `true` | (BDD) Fail on undefined/pending steps; `false` or `--no-strict` reports without failing |
+| `order` | enum | `"defined"` | (BDD) `defined` or `random[:SEED]` |
+| `language` | string? | none | (BDD) Default Gherkin keyword language |
+| `worldParameters` | JSON | `{}` | (BDD) Passed to JS `this.parameters` |
+| `isolate` | string | `"worker"` | (BDD) Step VM lifetime: `"worker"`, `"feature"`, or `"scenario"` |
+| `features` | `string \| Vec<String>` | `[]` | (BDD) Feature file glob or array of globs |
+| `steps` | `string \| Vec<String>` | `[]` | (BDD) JS/TS step file glob or array of globs |
+| `builtinSteps` | `bool` | `true` | (BDD) Enable built-in Gherkin steps; automatically set to `false` with `defineBddConfig` / `defineBddProject` |
+| `examplesTitleFormat` | `string?` | none | (BDD) Scenario Outline example title template (defaults to `Example #<_index_>`) |
+| `tags` | `string?` | none | (BDD) Cucumber tag expression filter |
+| `dryRun` | `bool` | `false` | (BDD) Parse features and validate step bindings without running steps or launching a browser |
+
+## Snapshot paths
+
+`snapshotPathTemplate` controls where baselines are stored. By default, Ferridriver uses Playwright's legacy layout (`-snapshots` next to the spec):
+
+```text
+{snapshotDir}/{testFileDir}/{testFileName}-snapshots/{arg}{-projectName}{-snapshotSuffix}{ext}
+```
+
+Override it per matcher with `expect.toHaveScreenshot.pathTemplate` or `expect.toMatchAriaSnapshot.pathTemplate`. Relative templates resolve against the directory of the declaring config file.
+
+| Token | Value |
+|---|---|
+| `{testDir}` | The project's `testDir` |
+| `{snapshotDir}` | The project's `snapshotDir` |
+| `{snapshotSuffix}` | `testInfo.snapshotSuffix` |
+| `{testFileDir}` | Spec directory relative to `testDir` |
+| `{testFilePath}` | Spec path relative to `testDir`, with extension |
+| `{testFileName}` | Spec file name, with extension |
+| `{testFileBaseName}` | Spec file name without extension |
+| `{testName}` | Sanitized test title path |
+| `{projectName}` | Sanitized project name |
+| `{platform}` | `darwin`, `linux`, or `win32` |
+| `{arg}` | Snapshot name passed to the matcher, without extension |
+| `{ext}` | File extension including the leading dot |
+
+You can embed an optional separator inside token braces: `{-projectName}` expands to `-chromium` for a named project and to an empty string when unnamed, so `{arg}{-projectName}{ext}` yields `button.png` in a single-project run and `button-chromium.png` in a matrix.
+
+Call `testInfo.snapshotPath(...name, { kind })` (`'snapshot'`, `'screenshot'`, or `'aria'`) to compute the exact path without incrementing the snapshot counter.
+
+## Expect block
+
+`[test.expect]` sets shared assertion defaults, with per-matcher sub-tables layered beneath any options passed at the call site:
+
+```toml title="ferridriver.toml"
+[test.expect]
+timeout = 5000
+
+[test.expect.toHaveScreenshot]
+threshold         = 0.2
+maxDiffPixels     = 100
+maxDiffPixelRatio = 0.01
+animations        = "disabled"
+caret             = "hide"
+scale             = "css"
+stylePath         = ["screenshot.css"]   # relative to this config file
+pathTemplate      = "{testDir}/__screenshots__/{testFilePath}/{arg}{ext}"
+timeout           = 10000
+mask              = ["[data-testid=clock]", ".ad-slot"]   # masked in every screenshot
+maskColor         = "#FF00FF"
+
+[test.expect.toMatchSnapshot]
+threshold         = 0.2
+maxDiffPixels     = 100
+maxDiffPixelRatio = 0.01
+
+[test.expect.toMatchAriaSnapshot]
+pathTemplate = "{testDir}/__aria__/{testFilePath}/{arg}{ext}"
+children     = "equal"          # contain | equal | deep-equal
+
+[test.expect.toPass]
+timeout   = 10000
+intervals = [100, 250, 500, 1000]
+```
+
+:::tip Global screenshot masking
+`mask` and `maskColor` inside `[test.expect.toHaveScreenshot]` are Ferridriver extensions. Selectors listed in `mask` are masked automatically in every `toHaveScreenshot` call alongside any per-call locator masks; a per-call `maskColor` overrides the config value.
+:::
+
+:::warning Project `expect` replaces top-level `expect`
+Matching Playwright's behavior, a project's `[test.projects.expect]` block **replaces** `[test.expect]` as a whole rather than deep-merging into it. If a project sets only `expect.timeout`, every other matcher setting resets to its built-in default:
+
+```toml title="ferridriver.toml"
+[test.expect]
+timeout = 2500
+[test.expect.toHaveScreenshot]
+maxDiffPixelRatio = 0.4
+
+[[test.projects]]
+name = "fast"
+[test.projects.expect]
+timeout = 600   # does not inherit maxDiffPixelRatio above
+```
+:::
+
+## Bundler
+
+`[bundler]` controls how Oxc (`ferrijs-bundle` / `oxc_resolver`) resolves and transforms JS/TS imports across spec files, BDD steps, extensions, and `ferridriver run` scripts. Place `[bundler]` in a document config (`ferridriver.toml`, `.yaml`, or `.json`).
+
+```toml title="ferridriver.toml"
+[bundler]
+conditions         = ["browser"]
+mainFields         = ["module", "main"]
+aliasFields        = [["browser"]]
+shimMissingExports = true
+
+[bundler.alias]
+"@wdio/utils" = "./shims/wdio-utils.ts"
+
+[bundler.virtualModules]
+"acme:env" = "export const env = 'staging';"
+```
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `alias` | map | `{}` | Remap bare import specifier to a local `.js` / `.ts` shim file |
+| `virtualModules` | map | `{}` | Map import specifier to inline ES-module source without touching disk |
+| `conditions` | `Vec<String>` | `[]` | Extra `exports` / `imports` conditions appended to the base set (`default`, plus `import` or `require`). Include `"browser"` to activate browser branches |
+| `mainFields` | `Vec<String>` | `["module", "main"]` | `package.json` entry fields consulted when no `exports` field matches; an empty list disables main-field fallback |
+| `aliasFields` | `Vec<Vec<String>>` | `[]` | `package.json` fields containing legacy path-remapping objects (for example, `{"./node.js": "./browser.js"}`); `[["browser"]]` selects the top-level `browser` map |
+| `shimMissingExports` | `bool` | `true` | Treat missing named imports as `undefined` (supports TypeScript type re-exports written as `export { T } from`); set `false` to error at bundle time |
+
+Every `[bundler]` option and the active `tsconfig.json` are included in the bytecode cache key, so changing a condition, alias, or `paths` mapping invalidates and rebuilds automatically.

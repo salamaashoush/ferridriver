@@ -1,18 +1,19 @@
 # Writing E2E tests in Rust
 
-ferridriver's test runner is not just a backend for the BDD and NAPI
+ferridriver's test runner is not just a backend for the BDD and TypeScript
 surfaces — it is a first-class Rust E2E framework. This guide covers the
-authoring surface: harness setup, tests, fixtures, hooks, assertions, and
-runtime options.
+authoring surface: harness setup, in-process servers (`AppServer` / `Harness`),
+tests, fixtures, hooks, assertions, and runtime options.
 
 ## Harness setup
 
 Tests live in a normal integration-test binary that replaces libtest with
-the ferridriver runner. In `Cargo.toml`:
+the ferridriver runner. Scaffold one automatically with `ferridriver init --rust`,
+or add it to `Cargo.toml`:
 
 ```toml
 [dev-dependencies]
-ferridriver-test = { path = "../ferridriver-test" }
+ferridriver-test = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [[test]]
@@ -26,9 +27,11 @@ In `tests/e2e.rs`:
 use ferridriver_test::prelude::*;
 
 #[ferritest]
-async fn loads_home_page(page: Arc<Page>) {
+async fn loads_home_page(page: &Page) -> ferridriver_test::Result<()> {
     page.goto("https://example.com").await?;
-    expect(&page).to_have_title("Example Domain").await?;
+    expect(page).to_have_title("Example Domain").await?;
+    expect(page.get_by_role("heading")).to_have_text("Example Domain").await?;
+    Ok(())
 }
 
 ferridriver_test::main!();
@@ -37,19 +40,20 @@ ferridriver_test::main!();
 `main!()` expands to a `main` that reads `ferridriver.toml` (auto-discovered
 walking up from the working directory), applies CLI flags, discovers every
 `#[ferritest]` in the binary, and runs them through the parallel worker pool.
-A complete runnable example lives at `examples/rust-e2e`.
+`main!(|harness| async move { ... })` lets you start an in-process
+`AppServer`, set `base_url`, and seed global fixtures before running tests.
+A complete runnable example — including a full-stack in-process Axum SSR + JSON
+API Todo app — lives at `examples/rust-e2e`.
 
-Under cargo-nextest the harness binary appears as a single opaque test
-(nextest drives libtest binaries per-test; a `harness = false` binary is
-one unit to it). Filter inside the harness instead: `--grep` /
-`FERRITEST_GREP` select individual tests, and the harness's own workers
-provide the parallelism.
-
-Run it like any cargo test, passing runner flags after `--`:
+Run it like any Cargo integration test. The harness understands standard
+libtest positional filters, `--exact`, `--skip`, `--ignored`,
+`--include-ignored`, and `--list --format terse`, plus ferridriver runner flags
+after `--`:
 
 ```sh
 cargo test --test e2e                                  # all tests
-cargo test --test e2e -- --headless --backend webkit   # runner flags
+cargo test --test e2e loads_home_page                  # filter by name
+cargo test --test e2e -- --headed --backend webkit     # runner flags
 cargo test --test e2e -- --grep login --workers 4
 ```
 
@@ -58,38 +62,44 @@ environment variables so they reach harness binaries even when other test
 binaries run in the same invocation:
 
 ```sh
-ferridriver test --headless --backend cdp-pipe --grep login
+ferridriver rust-test --test e2e --headed --backend cdp-pipe --grep login
 ```
 
-## Tests and fixture parameters
+## Tests, return types, and fixture parameters
 
-Tests run in the order they are written: a file's tests by source
-position, the rows of a `#[ferritest_each]` in row order, hooks of one
-kind in declaration order.
+Tests run in the order they are written: a file's tests by source position,
+the rows of a `#[ferritest_each]` in row order, hooks of one kind in
+declaration order.
 
-`#[ferritest]` functions declare what they need as parameters. Two forms:
+`#[ferritest]` functions declare what they need as parameters:
 
-- `name: Arc<T>` — resolves the fixture named `name` (built-in or custom)
-  and injects it. The parameter name is the fixture name; the type is
-  checked at resolution.
+- `name: &T` (idiomatic default) or `name: Arc<T>` — resolves the fixture named
+  `name` (built-in or custom) and injects it. Override the fixture name with
+  `#[from("fixture_name")]` when you want a different local variable name.
 - `ctx: TestContext` — dynamic access to any fixture plus runner services.
 
 Built-in fixtures:
 
 | Parameter | Type | Scope |
 |---|---|---|
-| `page` | `Arc<Page>` | test — fresh page per test |
-| `context` | `Arc<BrowserContext>` | test |
-| `browser` | `Arc<Browser>` | worker — shared across the worker's tests |
-| `request` | `Arc<HttpClient>` | worker — pre-configured with `baseURL` |
-| `test_info` | `Arc<TestInfo>` | test — retry index, output dir, attachments |
+| `page` | `&Page` / `Arc<Page>` | test — fresh page per test |
+| `context` | `&BrowserContext` / `Arc<BrowserContext>` | test |
+| `request` | `&HttpClient` / `Arc<HttpClient>` | test — pre-configured with `baseURL` or a custom `base_url` fixture |
+| `test_info` | `&TestInfo` / `Arc<TestInfo>` | test — retry index, output dir, attachments |
+| `browser` | `&Browser` / `Arc<Browser>` | worker — shared across the worker's tests |
+
+Test bodies may omit a return type (implicit `?` against `TestFailure`) or
+declare any return type implementing `IntoTestResult` (`()`,
+`ferridriver_test::Result<()>`, `anyhow::Result<()>`,
+`Result<(), Box<dyn std::error::Error>>`):
 
 ```rust
 #[ferritest]
-async fn checkout(page: Arc<Page>, request: Arc<HttpClient>) {
+async fn checkout(page: &Page, request: &HttpClient) -> ferridriver_test::Result<()> {
     let seed = request.post("/api/seed").await?;
+    expect(&seed).to_be_ok()?;
     page.goto("/checkout").await?;
-    // ...
+    Ok(())
 }
 ```
 
@@ -97,14 +107,19 @@ async fn checkout(page: Arc<Page>, request: Arc<HttpClient>) {
 `ctx.request().await?`, `ctx.get::<T>("name").await?`) when a test needs
 conditional or late resolution.
 
-### Attribute arguments
+### Attribute arguments and standard Rust attributes
+
+Standard Rust `#[ignore]`, `#[ignore = "reason"]`, `#[should_panic]`, and
+`#[should_panic(expected = "...")]` attributes work on both `#[ferritest]` and
+`#[ferritest_each]`:
 
 ```rust
 #[ferritest(
     retries = 2,               // per-test retry override
     timeout = "30s",           // "30s" or "5000ms"
     tag = "smoke",             // repeatable
-    skip = "backend == webkit | flaky compositor", // condition | reason
+    lock = "db",               // named mutex (`serial` is shorthand for lock = "serial")
+    skip = "webkit | flaky compositor", // condition | reason
     slow,                      // 3x timeout (also: slow = "ci")
     fixme, fail, only,         // Playwright annotations
     info = "issue:PROJ-123",   // structured metadata
@@ -116,7 +131,10 @@ Context overrides per test (Playwright's `test.use`), as structured keys:
 ```rust
 #[ferritest(viewport = "390x844", is_mobile, has_touch, locale = "de-DE",
             color_scheme = "dark", timezone_id = "Europe/Berlin")]
-async fn mobile_dark(page: Arc<Page>) { /* ... */ }
+async fn mobile_dark(page: &Page) -> ferridriver_test::Result<()> {
+    /* ... */
+    Ok(())
+}
 ```
 
 Supported keys: `viewport = "WxH"`, `locale`, `color_scheme`, `timezone_id`,
@@ -132,16 +150,18 @@ on conflict).
 
 `#[ferritest_each]` expands one function into a test per data row. Fixture
 parameters come first, then one parameter per tuple element. Every
-`#[ferritest]` argument is accepted and applies to all rows.
+`#[ferritest]` argument (plus `#[ignore]` and `#[should_panic]`) is accepted
+and applies to all rows.
 
 ```rust
 #[ferritest_each(data = [
     ("admin", "admin@example.com"),
     ("guest", "guest@example.com"),
 ], names = ["admin login", "guest login"], tag = "auth", retries = 1)]
-async fn login(page: Arc<Page>, role: &str, email: &str) {
+async fn login(page: &Page, role: &str, email: &str) -> ferridriver_test::Result<()> {
     page.goto(&format!("/login?role={role}")).await?;
     page.fill("#email", email).await?;
+    Ok(())
 }
 ```
 
@@ -150,53 +170,69 @@ it the row values become the suffix.
 
 ## Custom fixtures
 
-`#[fixture]` registers a scoped, dependency-injected fixture. Parameters
-work exactly like test parameters — `Arc<T>` pulls another fixture by
-parameter name, so dependencies are declared in the signature:
+`#[fixture]` registers a scoped, dependency-injected fixture. Parameters work
+like test parameters (`&T`, `Arc<T>`, `#[from("name")]`, or `TestContext`),
+and bodies can be infallible (`-> T` / `-> Fixture<T>`) or fallible
+(`-> Result<T, E>` / `-> Result<Fixture<T>, E>`):
 
 ```rust
 #[fixture(scope = "worker")]                    // "test" (default) | "worker" | "global"
-async fn db(_ctx: TestContext) -> ferridriver_test::Result<DbHandle> {
+async fn db() -> ferridriver_test::Result<DbHandle> {
     DbHandle::connect().await
 }
 
 #[fixture(scope = "test")]
-async fn seeded_users(db: Arc<DbHandle>) -> ferridriver_test::Result<Vec<User>> {
+async fn seeded_users(db: &DbHandle) -> ferridriver_test::Result<Vec<User>> {
     db.seed_users().await
 }
 
+#[fixture(scope = "test")]
+fn default_tags() -> Vec<String> {
+    vec!["smoke".into(), "rust".into()]
+}
+
 #[ferritest]
-async fn lists_users(page: Arc<Page>, seeded_users: Arc<Vec<User>>) {
+async fn lists_users(page: &Page, seeded_users: &Vec<User>) -> ferridriver_test::Result<()> {
     page.goto("/users").await?;
-    expect(&page.locator("li")).to_have_count(seeded_users.len()).await?;
+    expect(page.locator("li")).to_have_count(seeded_users.len()).await?;
+    Ok(())
 }
 ```
 
-Custom fixtures may depend on any built-in, including `request` and
-`test_info`. Scope still applies: a worker fixture cannot take a
-test-scoped one, and the run fails before any test starts with the
-reason printed.
+Custom fixtures may depend on any built-in (`request`, `test_info`, `browser`,
+`context`, `page` — note that a `#[fixture]` depending on `page` should take
+`page: Arc<Page>` because the macro keeps the original function signature
+callable). Scope rules are validated at startup: a worker or global fixture
+cannot depend on a test-scoped one, and cycles abort the run before any test
+starts.
 
-`#[fixture(auto)]` resolves the fixture for every test in scope without an
-explicit parameter (Playwright's `auto: true`). `timeout = "10s"` bounds
-setup.
+- `scope = "global"` creates one instance shared across all workers for the
+  entire run and tears it down in LIFO order after all workers finish.
+- `#[fixture(auto)]` resolves the fixture for every test in scope without an
+  explicit parameter (Playwright's `auto: true`). `timeout = "10s"` bounds
+  setup.
+- Defining a fixture named `base_url` returning `String` automatically sets the
+  base URL for both built-in `page` and `request` fixtures in that scope.
 
-Fixtures that need cleanup return `Fixture<T>` with an `on_teardown`;
-teardowns run when the fixture's scope ends, in reverse setup order:
+Fixtures that need cleanup return `Fixture<T>` with `.on_teardown(...)` or
+fallible `.on_teardown_result(...)`; teardowns run when the fixture's scope
+ends, in reverse setup order (LIFO):
 
 ```rust
 #[fixture(scope = "worker")]
-async fn db(_ctx: TestContext) -> ferridriver_test::Result<Fixture<DbHandle>> {
+async fn db() -> ferridriver_test::Result<Fixture<DbHandle>> {
     let db = DbHandle::connect().await?;
     Ok(Fixture::new(db).on_teardown(|db| async move { db.drop_schema().await; }))
 }
 ```
 
-## Suites and hooks
+## Suites, hooks, and steps
 
 Modules are suites. `#[before_all]` / `#[after_all]` run once per suite per
 worker; `#[before_each]` / `#[after_each]` wrap every test. Hook parameters
-resolve fixtures the same way tests do.
+resolve fixtures the same way tests do. Hooks declared at the crate root or in
+a parent module are inherited by nested child modules (outer-to-inner for
+`before_*`, inner-to-outer for `after_*`).
 
 ```rust
 #[ferritest_suite(mode = "serial")]   // serial: one worker, source order, stop on failure
@@ -204,12 +240,20 @@ mod payment_flow {
     use ferridriver_test::prelude::*;
 
     #[before_each]
-    async fn login(page: Arc<Page>) {
+    async fn login(page: &Page) -> ferridriver_test::Result<()> {
         page.goto("/login").await?;
+        Ok(())
     }
 
     #[ferritest]
-    async fn initiate(page: Arc<Page>) { /* ... */ }
+    async fn initiate(page: &Page) -> ferridriver_test::Result<()> {
+        step("submit payment", || async {
+            page.get_by_role("button").name("Pay").click().await?;
+            Ok::<_, TestFailure>(())
+        })
+        .await?;
+        Ok(())
+    }
 }
 ```
 
@@ -225,14 +269,16 @@ page.goto(url).wait_until(LoadState::NetworkIdle).timeout(Duration::from_secs(10
 
 page.click("#submit").await?;
 page.locator(".row").click().button(MouseButton::Right).position((8.0, 8.0)).await?;
-locator.fill("hello").timeout(2_000u64).await?;
+locator.fill("hello").timeout(2_000).await?;
+page.wait_for_url("**/dashboard").timeout(5_000).await?;
 
 let png = page.screenshot().full_page(true).format(ScreenshotFormat::Jpeg).await?;
-let ctx = browser.new_context().locale("de-DE").viewport(ViewportOption::Fixed(cfg)).await?;
+let ctx = browser.new_context().locale("de-DE").viewport((1280, 720)).await?;
+// Or explicitly: ViewportOption::Size { width: 1280, height: 720 }
 ```
 
-Locator filters, HTTP requests, function waits and script tags follow
-the same shape:
+Locator filters, HTTP requests, route mocks, function waits, and script tags
+follow the same shape:
 
 ```rust
 let rows = page.get_by_role("listitem");
@@ -240,9 +286,19 @@ rows.filter().has_text("Ship it").click().await?;
 rows.filter().has(page.get_by_role("button").name("Delete")).first();
 
 let res = request.post("/api/todos").json(json!({ "title": "milk" })).header("x-trace", "1").await?;
+expect(&res).to_have_status(201)?;
 let todos: Vec<Todo> = request.get("/api/todos").param("done", "false").await?.json()?;
 
-page.wait_for_function("() => window.appReady").polling(100u64).await?;
+page.route(
+    UrlMatcher::glob("**/api/health")?,
+    Arc::new(|route: Route| {
+        let _ = route.fulfill_json(&json!({ "ok": true }));
+    }),
+    None,
+)
+.await?;
+
+page.wait_for_function("() => window.appReady").polling(100).await?;
 page.wait_for_function_with("n => document.querySelectorAll('li').length === n", &3).await?;
 page.add_script_tag().content("window.seed = 1").await?;
 context.clear_cookies().name("session").await?;
@@ -250,9 +306,10 @@ context.clear_cookies().name("session").await?;
 
 Enumerated options are real enums (`LoadState`, `WaitState`,
 `ScreenshotFormat`, `Role`, `MouseButton`, ...) with `From<&str>` so
-string literals keep working; timeout/delay setters take ms (`u64`) or a
-`Duration`. Bindings and code that already hold a parsed option struct
-pass it wholesale with `.options(bag)` or `.maybe_options(maybe_bag)`.
+string literals keep working; timeout/delay setters take untyped millisecond
+literals (`2_000`) or a `Duration`. Bindings and code that already hold a
+parsed option struct pass it wholesale with `.options(bag)` or
+`.maybe_options(maybe_bag)`.
 
 Typed evaluate wraps the wire protocol with serde on both sides:
 
@@ -275,15 +332,20 @@ let (msg, ()) = page.expect_console(|| page.click("button")).await?;
 
 ## Assertions
 
-`expect()` gives auto-retrying, Playwright-scheduled assertions. Subjects
-are accepted in any borrowable form — `&page` (an `Arc<Page>` fixture),
-`&locator`, temporaries like `&page.locator("h1")`:
+`expect()` gives auto-retrying, Playwright-scheduled assertions. Subjects are
+accepted owned or borrowed — `expect(page)`, `expect(&page)`,
+`expect(page.locator("h1"))`, `expect(&locator)`, `expect(&resp)`:
 
 ```rust
-expect(&page).to_have_title("Dashboard").await?;
-expect(&page.locator("h1")).to_have_text("Welcome").await?;
+expect(page).to_have_title("Dashboard").await?;
+expect(page.locator("h1")).to_have_text("Welcome").await?;
 expect(&locator).not().to_be_visible().await?;
-expect(&locator).with_timeout(Duration::from_secs(10)).to_have_count(3).await?;
+expect(&locator).timeout(10_000).to_have_count(3).await?;
+
+// Synchronous HTTP API response assertions:
+expect(&res).to_be_ok()?;
+expect(&res).to_have_status(200)?;
+expect(&res).to_have_header("content-type", regex::Regex::new("application/json")?)?;
 ```
 
 Wherever Playwright takes `string | RegExp`, pass a string or a
@@ -292,8 +354,8 @@ pattern runs in the page's JavaScript engine, so it must also be a
 valid ECMAScript pattern (a leading `(?i)` becomes the `i` flag).
 
 ```rust
-expect(&page).to_have_url(Regex::new(r"/todos$")?).await?;
-expect(&rows.filter().has_text(Regex::new(r"(?i)^ship")?)).to_have_count(1).await?;
+expect(page).to_have_url(regex::Regex::new(r"/todos$")?).await?;
+expect(rows.filter().has_text(regex::Regex::new(r"(?i)^ship")?)).to_have_count(1).await?;
 ```
 
 `expect_poll` is Playwright's `expect.poll`: the timeout defaults to the
@@ -309,7 +371,8 @@ expect_poll(read_status).not().to_equal("loading".into()).await?;
 Screenshot and ARIA snapshot matchers (`to_have_screenshot`,
 `to_have_screenshot_with`, `to_match_aria_snapshot`) are in the prelude
 and accept the same subjects as every other matcher. `to_pass` and the
-value matchers (`expect_value`) live in `ferridriver_test::expect`.
+value matchers (`expect_value`) live in `ferridriver_test::expect` (and
+prelude).
 
 Plain `assert!` / `assert_eq!` / `panic!` are safe inside tests, fixtures,
 and hooks: the worker catches the unwind and records it as that test's
@@ -335,22 +398,50 @@ if total == 0 {
 
 ## Testing a Rust web app
 
-A server written in Rust can run inside the test process: a fixture
-binds a free port, spawns the router, and shuts it down at teardown.
-Each test then gets its own server and state.
+A server written in Rust can run directly inside the test process via
+`AppServer::spawn_tcp` (Axum, Hyper, Loco, Warp, Poem) or
+`AppServer::spawn_std_tcp` (Actix-web). Start it once globally in
+`main!(|harness| ...)` or per-test inside a `#[fixture]`:
 
 ```rust
-#[fixture]
-async fn app(_ctx: TestContext) -> ferridriver_test::Result<Fixture<String>> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}", listener.local_addr()?);
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    tokio::spawn(async move {
-        axum::serve(listener, my_app::router())
-            .with_graceful_shutdown(async { let _ = stopped.await; })
+// Shared global server with Harness:
+ferridriver_test::main!(|harness| async move {
+    let state = my_app::AppState::in_memory();
+    let app = my_app::router(state.clone());
+    let server = AppServer::spawn_tcp(|listener, shutdown| async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown)
             .await
-    });
-    Ok(Fixture::new(url).on_teardown(|_| async move { let _ = stop.send(()); }))
+    })
+    .await?;
+
+    let code = harness
+        .base_url(server.base_url())
+        .fixture("state", state)
+        .run()
+        .await;
+    server.shutdown().await;
+    Ok::<_, TestFailure>(code)
+});
+```
+
+Or per-test isolated server + `base_url` fixture override:
+
+```rust
+#[fixture(scope = "test")]
+async fn app() -> ferridriver_test::Result<Fixture<AppServer>> {
+    let server = AppServer::spawn_tcp(|listener, shutdown| async move {
+        axum::serve(listener, my_app::router())
+            .with_graceful_shutdown(shutdown)
+            .await
+    })
+    .await?;
+    Ok(Fixture::new(server).on_teardown(|s| async move { s.shutdown().await; }))
+}
+
+#[fixture(scope = "test")]
+fn base_url(app: &AppServer) -> String {
+    app.base_url().to_owned()
 }
 ```
 
@@ -360,7 +451,7 @@ the harness in the same crate by making its dependencies host-only:
 
 ```toml
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-ferridriver-test = "..."
+ferridriver-test = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 ```
 
@@ -378,6 +469,10 @@ Prefer this to `command = "trunk serve"` or `dx serve`: a dev server
 answers its readiness URL while it is still compiling, so the first
 tests reach a build-progress page instead of the app.
 
+See `site/docs/test-runner/frameworks.md` for complete guides for Axum,
+Actix-web, Loco.rs, Ferro/Kit/Cot, Leptos, Dioxus, HTMX + Askama/Maud, and
+Node-free GitHub Actions CI.
+
 ## Configuration
 
 `ferridriver.toml`'s `[test]` section supplies defaults (workers, retries,
@@ -389,13 +484,13 @@ key list.
 
 ## UI mode
 
-`ferridriver test --ui` serves the same localhost web app as
-`ferridriver bdd --ui`: a live test tree, streamed results, and the
-embedded Playwright trace viewer as the detail pane (traces are forced
-on, so every finished test gets one).
+`ferridriver rust-test --ui` serves the same localhost web app as
+`ferridriver test --ui` and `ferridriver bdd --ui`: a live test tree, streamed
+results, and the embedded Playwright trace viewer as the detail pane (traces
+are forced on, so every finished test gets one).
 
 ```sh
-ferridriver test --ui -p my-e2e-package --headless
+ferridriver rust-test --ui -p my-e2e-package --test e2e --headless
 ```
 
 Because `#[ferritest]` tests live in separate harness binaries that must

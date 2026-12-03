@@ -1,149 +1,130 @@
+---
+title: WebMCP
+description: Discover and invoke page-registered WebMCP tools from scripts, tests, Rust, and the MCP server across frames and browser backends.
+---
+
 # WebMCP
 
-[WebMCP](https://github.com/webmachinelearning/webmcp) lets a page hand
-tools to agents: functions it registers with
-`document.modelContext.registerTool()`, or forms it marks with
-`<form toolname>`. Each tool has a name, a description, an input schema
-and hints about what it does. ferridriver lists and calls them from
-scripts, the test runner, Node, Rust and the MCP server, through one
-API: `page.webmcp` and `frame.webmcp`.
+[WebMCP](https://github.com/webmachinelearning/webmcp) lets web pages expose structured tools directly to agents — either programmatically via `document.modelContext.registerTool()` or declaratively via `<form toolname>`. Each tool publishes a name, description, JSON input schema, and behavioral hints.
 
-## Turning it on
+Ferridriver discovers and invokes WebMCP tools from scripts, the test runner, Node, Rust, and the MCP server through one consistent API: `page.webmcp` and `frame.webmcp`.
 
-WebMCP is still behind a flag in browsers.
+## Enabling WebMCP
 
-- **Chromium**: launch with `--enable-features=WebMCP`. Some Chromium
-  builds keep listing and the DevTools calls behind their own features,
-  `WebMCPTesting` and `DevToolsWebMCPSupport`; ferridriver enables both
-  with `WebMCP` so it alone is enough. Chromium reads only the last
-  `--enable-features` it is given; ferridriver merges every one, its own
-  defaults included, into a single switch, so `WebMCP` can go in any of
-  them.
-- **Firefox**: set the preferences `dom.modelcontext.enabled` and
-  `dom.modelcontext.testing.enabled`.
+WebMCP currently lives behind browser feature flags:
 
-```js
-const browser = await chromium().launch({ args: ['--enable-features=WebMCP'] });
+- **Chromium:** launch with `--enable-features=WebMCP`. Ferridriver automatically merges `WebMCPTesting` and `DevToolsWebMCPSupport` into Chromium's `--enable-features` switch alongside its own defaults, so passing `WebMCP` alone is enough.
+- **Firefox:** enable the preferences `dom.modelcontext.enabled` and `dom.modelcontext.testing.enabled`.
+
+```ts title="launch-webmcp.ts"
+const browser = await chromium().launch({
+  args: ["--enable-features=WebMCP"],
+});
 ```
 
-```toml
-# The MCP server's browser
+```toml title="ferridriver.toml"
+# Enable WebMCP in the MCP server's browser
 [mcp.browser]
 chromeArgs = ["--enable-features=WebMCP"]
 ```
 
-The API needs a secure context: an `https:` page, or `http://localhost`
-and `http://127.0.0.1`. A document without WebMCP rejects with
-`WebMCP discovery is unavailable in this document`.
+:::info Secure context required
+WebMCP requires a secure context (`https:` or `http://localhost` / `http://127.0.0.1`). Calling `page.webmcp` on a document where WebMCP is unavailable rejects with `WebMCP discovery is unavailable in this document`.
+:::
 
 ## Listing tools
 
-```js
+```ts title="list-tools.ts"
 const tools = await page.webmcp.tools();
 // [{
-//   name: 'search_flights',
-//   title: 'Search flights',
-//   description: 'Find flights between two airports',
-//   inputSchema: { type: 'object', properties: { from: {...}, to: {...} } },
+//   name: "search_flights",
+//   title: "Search flights",
+//   description: "Find flights between two airports",
+//   inputSchema: { type: "object", properties: { from: { type: "string" }, to: { type: "string" } } },
 //   annotations: { readOnly: true },
-//   origin: 'https://example.com',
-//   frame: { name: '', url: 'https://example.com/' },
+//   origin: "https://example.com",
+//   frame: { name: "", url: "https://example.com/" },
 // }]
 ```
 
 | Field | Meaning |
-|---|---|
-| `name`, `description` | As registered. |
-| `title` | A human-readable label, when the page gave one. |
-| `inputSchema` | The JSON Schema the input must match. A form tool's schema is built from its fields. |
-| `annotations` | The hints that are set: `readOnly`, `untrustedContent` (its output may carry third-party content), `consequential` (it acts with consequences, such as a payment), `debugging`, and `autosubmit` for a form tool that submits itself. |
-| `origin` | The origin of the document that registered it. |
-| `declarative` | `true` for a `<form toolname>` tool. |
-| `frame` | The frame that registered it, by name and URL, as it was when listed. |
+|-------|---------|
+| `name`, `description` | Registered identifier and description. |
+| `title` | Optional human-readable label supplied by the page. |
+| `inputSchema` | JSON Schema for the tool input (auto-generated from fields for `<form toolname>` tools). |
+| `annotations` | Optional hints: `readOnly`, `untrustedContent` (output may include third-party content), `consequential` (side effects such as payments), `debugging`, and `autosubmit` (for self-submitting forms). |
+| `origin` | Origin of the document that registered the tool. |
+| `declarative` | `true` for `<form toolname>` tools. |
+| `frame` | Owning frame's name and URL at listing time. |
 
-`page.webmcp` covers the main frame, and `frame.webmcp` covers that frame
-only. Pass `allFrames: true` to include every descendant frame,
-cross-origin ones too:
+By default, `page.webmcp` inspects the main frame and `frame.webmcp` inspects that single frame. Pass `{ allFrames: true }` to discover tools across every descendant frame, including cross-origin iframes:
 
-```js
+```ts title="all-frames.ts"
 const everywhere = await page.webmcp.tools({ allFrames: true });
-const checkout = page.frame('checkout');
+const checkout = page.frame("checkout");
+if (!checkout) throw new Error("checkout frame not found");
 await checkout.webmcp.tools();
 ```
 
 ## Calling a tool
 
-```js
-const result = await page.webmcp.callTool('search_flights', { from: 'CAI', to: 'AMS' });
+```ts title="call-tool.ts"
+const result = await page.webmcp.callTool("search_flights", {
+  from: "CAI",
+  to: "AMS",
+});
 ```
 
-The page runs the tool itself. It may navigate, change state or wait for
-the user: a form tool without `toolautosubmit` fills its fields and then
-waits for a real submit. The result is whatever the tool returned,
-including `{ isError: true }`, which is a result rather than a failure.
+The page runs the tool directly, so it may navigate, mutate state, or await user confirmation (a declarative form without `toolautosubmit` fills its inputs and waits for a real submit). Whatever the tool returns — including `{ isError: true }` — resolves as the call's return value.
 
-A call rejects when:
+`callTool` rejects when:
 
-- no tool has that name. The error lists the tools the frame does have;
-- the tool throws. The error carries the tool's own message, `WebMCP tool
-  "x" failed: Error: ...`, wherever the browser reports it (see below);
-- the document navigates away, the frame detaches or the page closes
-  while the tool runs;
-- it outlives `timeout`, which defaults to the page's default timeout. `0`
-  waits without limit.
+- No tool matches the requested name (the error lists available tools on the frame).
+- The tool throws (carrying the tool's own message as `WebMCP tool "<name>" failed: ...` where the backend exposes it).
+- The document navigates away, the frame detaches, or the page closes mid-call.
+- The call exceeds `timeout` (defaults to the page timeout; `0` waits without limit).
 
-A call that times out is canceled in the page, not abandoned: the
-`AbortSignal` the tool received in its second argument aborts.
+When a call times out, Ferridriver cancels it in the page rather than abandoning it — aborting the `AbortSignal` passed as the tool's second argument:
 
-```js
+```ts title="cancellable-tool.ts"
 document.modelContext.registerTool({
-  name: 'export_report', description: 'Builds a large report',
+  name: "export_report",
+  description: "Builds a large report",
   execute: async (input, { signal }) => buildReport(input, { signal }),
 });
 ```
 
-With `allFrames: true`, `callTool` finds the tool in any frame, provided
-only one frame registers that name. Otherwise call it through the frame
-that owns it.
+With `{ allFrames: true }`, `callTool` locates the tool in any frame as long as the name is unique across frames; otherwise invoke it on the owning `frame.webmcp`.
 
-## Waiting for a tool
+## Waiting for registration
 
-Pages register tools when their code runs, and a `<form toolname>`
-registers on a later task than the one that inserted it. Wait for the
-tool rather than racing it:
+:::tip Avoid racing dynamic tool registration
+Pages register script tools asynchronously, and `<form toolname>` tools register on a later task after DOM insertion. Wait for the tool explicitly before calling it.
+:::
 
-```js
-await page.webmcp.waitForTool('subscribe', { timeout: 5000 });
-await page.webmcp.callTool('subscribe', { email: 'sashoush@example.com' });
+```ts title="wait-for-tool.ts"
+await page.webmcp.waitForTool("subscribe", { timeout: 5000 });
+await page.webmcp.callTool("subscribe", { email: "ada@example.com" });
 ```
 
-`waitForTool` resolves with the tool once it is registered. On timeout it
-reports that WebMCP is unavailable when the document never had it, and a
-plain timeout otherwise.
+`waitForTool` resolves with the tool descriptor once registered. On timeout, it clearly distinguishes between WebMCP being unavailable in the document versus the tool never registering in time.
 
-## From the MCP server
+## Using WebMCP from the MCP server
 
-The server exposes two tools, and lists the page's tools on its own when
-it navigates.
+The MCP server exposes two dedicated tools (`webmcp_tools` and `webmcp_call`) and automatically appends a `### WebMCP tools` section to `navigate` and tab-switching `page` responses whenever the main frame registers tools.
 
-- **`webmcp_tools`** lists the tools of every frame, with their schema,
-  hints and frame.
-- **`webmcp_call`** calls one by `name` with an `input` object. `frame`
-  (a frame name or URL from the list) picks the frame when several
-  register the same name; `timeout` cancels the call in the page.
+- **`webmcp_tools`** lists tools across all frames with schemas, annotations, and owning frames.
+- **`webmcp_call`** invokes a tool by `name` and `input`, with optional `frame` disambiguation and `timeout` cancellation.
 
-`navigate` and the `page` actions that change the page append a
-`### WebMCP tools` section to their reply when the main frame registers
-any, so an agent learns a page offers tools without asking.
+See [MCP Tools Reference](/mcp/tools#webmcp-2) for full parameter details.
 
-## Backends
+## Backend support
 
 | Backend | Listing | Calling | Cancellation |
-|---|---|---|---|
-| `cdp-pipe`, `cdp-raw` | In an isolated world, unaffected by page scripts that replace `getTools` | Through DevTools, with the tool's own error message | The tool's signal aborts |
-| WebDriver BiDi or Classic to Chromium (ChromeDriver) | In the page | In the page; errors read `the invocation failed` | The tool's signal aborts |
-| `bidi` (Firefox) | In a sandbox | In the page | None: Firefox gives a tool no signal |
-| `webkit` | Unavailable | Unavailable | |
+|---------|---------|---------|--------------|
+| `cdp` (`pipe` / `ws` transport; aliases `cdp-pipe`, `cdp-ws`) | Isolated world (immune to page overrides of `getTools`) | Via DevTools with the tool's own error message | Tool's `AbortSignal` aborts |
+| `webdriver` / WebDriver BiDi to Chromium (ChromeDriver) | In page | In page (errors report `the invocation failed`) | Tool's `AbortSignal` aborts |
+| `bidi` (Firefox) | In sandbox | In page | Not supported (Firefox does not pass an `AbortSignal`) |
+| `webkit` | Unavailable | Unavailable | — |
 
-Firefox also accepts tools from the top-level window only, and does not
-register `<form toolname>` tools.
+Firefox currently supports tools only in the top-level window and does not register declarative `<form toolname>` tools.

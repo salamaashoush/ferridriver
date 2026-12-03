@@ -1,0 +1,219 @@
+---
+title: Cookies and storage
+description: Pre-seed, read, and clear browser cookies, localStorage, and sessionStorage across BrowserContext instances.
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# Cookies and storage
+
+`BrowserContext` owns cookies, `localStorage`, `sessionStorage`, and IndexedDB. Seed them before the first navigation so your application reads the expected state on initial boot.
+
+## Pre-seed a cookie
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/cookies.rs"
+use ferridriver::backend::{CookieData, SameSite};
+use ferridriver_test::prelude::*;
+
+#[ferritest]
+async fn opts_in_to_beta(context: &BrowserContext, page: &Page) -> ferridriver_test::Result<()> {
+    context
+        .add_cookies(vec![CookieData {
+            name: "feature_beta".into(),
+            value: "1".into(),
+            domain: ".example.com".into(),
+            path: "/".into(),
+            expires: None,
+            http_only: false,
+            secure: true,
+            same_site: Some(SameSite::Lax),
+            url: None,
+        }])
+        .await?;
+
+    page.goto("https://app.example.com/").await?;
+    expect(page.locator(".beta-banner")).timeout(2_000).to_be_visible().await?;
+    Ok(())
+}
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/cookies.spec.ts"
+import { test, expect } from '@ferridriver/test';
+
+test('opts in to beta banner', async ({ context, page }) => {
+  await context.addCookies([
+    {
+      name: 'feature_beta',
+      value: '1',
+      domain: '.example.com',
+      path: '/',
+      sameSite: 'Lax',
+      secure: true,
+      httpOnly: false,
+    },
+  ]);
+
+  await page.goto('https://app.example.com/');
+  await expect(page.locator('.beta-banner')).toBeVisible();
+});
+```
+
+</Tab>
+</Tabs>
+
+## Read and clear cookies
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/cookies.rs"
+let cookies = context.cookies().await?;
+for cookie in &cookies {
+    println!("{}={}", cookie.name, cookie.value);
+}
+
+// Delete a single cookie or clear all cookies in the context
+context.delete_cookie("session", Some(".example.com")).await?;
+context.clear_cookies().await?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/cookies.spec.ts"
+const cookies = await context.cookies();
+for (const cookie of cookies) {
+  console.log(`${cookie.name}=${cookie.value}`);
+}
+
+// Clear cookies matching a filter, or omit options to clear all
+await context.clearCookies({ name: 'session', domain: '.example.com' });
+await context.clearCookies();
+```
+
+</Tab>
+</Tabs>
+
+## Pre-seed `localStorage` with `storageState`
+
+Hydrating `localStorage` through `storageState` is more reliable than injecting scripts mid-load because the values exist before any application JavaScript runs.
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/storage.rs"
+use ferridriver_test::prelude::*;
+
+let state = json!({
+    "cookies": [],
+    "origins": [{
+        "origin": "https://app.example.com",
+        "localStorage": [
+            { "name": "feature_beta", "value": "1" },
+            { "name": "preferred_locale", "value": "fr-FR" }
+        ]
+    }]
+});
+
+std::fs::create_dir_all(".auth")?;
+std::fs::write(".auth/seed.json", serde_json::to_vec_pretty(&state)?)?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/storage.spec.ts"
+const state = {
+  cookies: [],
+  origins: [
+    {
+      origin: 'https://app.example.com',
+      localStorage: [
+        { name: 'feature_beta', value: '1' },
+        { name: 'preferred_locale', value: 'fr-FR' },
+      ],
+    },
+  ],
+};
+
+await fs.promises.mkdir('.auth', { recursive: true });
+await fs.promises.writeFile('.auth/seed.json', JSON.stringify(state, null, 2));
+```
+
+</Tab>
+</Tabs>
+
+Point `[test.use]` at the seed file in `ferridriver.toml`:
+
+```toml title="ferridriver.toml"
+[test.use]
+storageState = ".auth/seed.json"
+```
+
+## Snapshot current storage state
+
+Capture both cookies and `localStorage` from an active context, optionally writing directly to a file:
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/storage.rs"
+page.goto("https://app.example.com/").await?;
+let state = context.storage_state().path(".auth/state.json").await?;
+assert!(!state.cookies.is_empty());
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/storage.spec.ts"
+await page.goto('https://app.example.com/');
+const state = await context.storageState({ path: '.auth/state.json' });
+expect(state.cookies.length).toBeGreaterThan(0);
+```
+
+</Tab>
+</Tabs>
+
+## Seed `sessionStorage` with an init script
+
+`storageState` restores cookies and `localStorage` (plus optional IndexedDB). To seed or clear `sessionStorage` before page scripts run, register a context init script:
+
+<Tabs groupId="lang">
+<Tab label="Rust">
+
+```rust title="tests/storage.rs"
+context
+    .add_init_script(
+        r#"
+        window.sessionStorage.setItem('returning_visitor', '1');
+        window.sessionStorage.removeItem('onboarding_step');
+        "#
+        .into(),
+        None,
+    )
+    .await?;
+
+page.goto("https://app.example.com/").await?;
+```
+
+</Tab>
+<Tab label="TypeScript">
+
+```ts title="tests/storage.spec.ts"
+await context.addInitScript(() => {
+  window.sessionStorage.setItem('returning_visitor', '1');
+  window.sessionStorage.removeItem('onboarding_step');
+});
+
+await page.goto('https://app.example.com/');
+```
+
+</Tab>
+</Tabs>

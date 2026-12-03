@@ -1,15 +1,17 @@
+---
+title: Reporters
+description: Built-in terminal, HTML, JUnit, JSON, Perfetto, Allure, stream, and sharded blob reporters plus custom TypeScript reporters.
+---
+
 # Reporters
 
-A run publishes events to every configured reporter at once. Pick them
-on the command line or in the config file; they compose freely, so a CI
-job can print a live `line` view, annotate the PR, and write JUnit XML
-from one run.
+A test run publishes events to every configured reporter simultaneously. Combine them from the CLI or in your config file so a single CI job can print a live `line` view, post GitHub PR annotations, and emit JUnit XML at once.
 
 ```bash
 ferridriver test --reporter line --reporter junit --reporter html
 ```
 
-```toml
+```toml title="ferridriver.toml"
 [[test.reporter]]
 name = "list"
 
@@ -19,124 +21,112 @@ outputFile = "reports/junit.xml"
 includeProjectInTestName = true
 ```
 
-Options may sit beside `name`, as above, or in an explicit table — both
-are read, and the table wins on a collision:
+Reporter options can sit beside `name`, as above, or inside an explicit `[test.reporter.options]` table (the explicit table wins on collision):
 
-```toml
+```toml title="ferridriver.toml"
 [[test.reporter]]
 name = "junit"
 [test.reporter.options]
 outputFile = "reports/junit.xml"
 ```
 
-A reporter with no options can be named on its own:
+When a reporter needs no options, list names directly:
 
-```toml
+```toml title="ferridriver.toml"
+[test]
 reporter = ["list", "html"]
 ```
+
+Use `--reporter` on the CLI to replace configured reporters, or `--add-reporter` to append one without replacing the rest.
 
 ## Built-in reporters
 
 | Name | Output | Notes |
 |---|---|---|
-| `list` (`terminal`, `default`) | terminal | One line per test, then the numbered failure bodies and summary. The default. |
-| `line` | terminal | One self-rewriting status line; failures print above it as they happen. Best for large suites. |
-| `dot` | terminal | One character per test, then the same failure epilogue. |
+| `list` (`terminal`, `default`) | terminal | One line per test, followed by numbered failure bodies and summary (default). |
+| `line` | terminal | Single self-rewriting status line; failures print above it immediately. Ideal for large suites. |
+| `dot` | terminal | One character per test, followed by the standard failure epilogue. |
 | `progress` | terminal | `dot` plus a running `done/total` counter. |
-| `json` | `results.json` | Playwright's `JSONReport` shape. |
+| `json` | `results.json` | Playwright's `JSONReport` schema. |
 | `junit` | `junit.xml` | JUnit XML with Xray-style `<properties>`. |
-| `html` | `report.html` | Self-contained report: every attempt, artifacts, steps. |
-| `blob` | `report.zip` | The event stream itself — input to `merge-reports`. `report-N.zip` under `--shard N/M`. |
-| `stream` | stdout | The blob's event lines, written and flushed as each event happens (see below). |
-| `github` | annotations | GitHub Actions `::error` / `::warning` / `::notice`, wrapping `list`. |
-| `markdown` | `report.md` | Summary table plus per-failure detail; also appended to `$GITHUB_STEP_SUMMARY`. |
-| `tap` / `tap-flat` | terminal | TAP version 13, nested per file or one flat plan. |
-| `teamcity` | terminal | JetBrains service messages, streamed live. |
+| `html` | `report.html` | Self-contained report with attempts, steps, visual diffs, and attachments. |
+| `blob` | `report.zip` | Lossless event archive for `merge-reports` (`report-N.zip` under `--shard N/M`). |
+| `stream` | stdout | Live NDJSON event stream using the blob event schema. |
+| `github` | annotations | GitHub Actions `::error` / `::warning` / `::notice` wrapping `list`. |
+| `markdown` | `report.md` | Summary table and failure details; automatically appended to `$GITHUB_STEP_SUMMARY`. |
+| `tap` / `tap-flat` | terminal | TAP version 13, nested per file or flat plan. |
+| `teamcity` | terminal | JetBrains TeamCity service messages streamed live. |
 | `ctrf` | `ctrf-report.json` | [Common Test Report Format](https://ctrf.io). |
-| `perfetto` | `perfetto.json` | Chrome trace events: one lane per worker, tests and their steps as nested slices. Opens in [ui.perfetto.dev](https://ui.perfetto.dev); an `outputFile` ending in `.gz` is gzipped. |
-| `allure` | `allure-results/` | Allure 2.x results plus attachments. |
-| `rerun` | `@rerun.txt` | Failed test locations for `--last-failed`. Always on. |
-| `cucumber-json` | `cucumber.json` | Cucumber JSON, for BDD runs. |
+| `perfetto` | `perfetto.json` | Chrome trace timeline (one lane per worker; nested test/step slices). Opens in [ui.perfetto.dev](https://ui.perfetto.dev); `.gz` `outputFile` is gzipped. |
+| `allure` | `allure-results/` | Allure 2.x results and attachments. |
+| `rerun` | `@rerun.txt` | Failed test locations used by `--last-failed` (always active). |
+| `cucumber-json` | `cucumber.json` | Cucumber JSON for BDD runs. |
 | `messages` | `cucumber-messages.ndjson` | Cucumber Messages NDJSON. |
 | `usage` | terminal | Step-definition call counts and timings (BDD). |
-| `null` (`empty`) | nothing | Silences reporting entirely. |
+| `null` (`empty`) | nothing | Disables reporting output completely. |
 
-Every terminal reporter ends a run the same way: the numbered failure
-bodies, the slow-file warning, then the counts. A `dot` run that fails
-prints the same diagnostics a `list` run does.
+Every terminal reporter closes a run with the same numbered failure details, slow-file warnings, and final totals, so a failed `dot` run shows the exact same diagnostics as `list`.
 
-## Where files go
+## Output path resolution
 
-A file reporter resolves its path in this order, first match wins:
+File reporters resolve their destination in this order (first match wins):
 
-1. `FERRIDRIVER_<REPORTER>_OUTPUT_FILE` — e.g. `FERRIDRIVER_JUNIT_OUTPUT_FILE=/tmp/j.xml`
-2. the reporter's `outputFile` option
-3. `FERRIDRIVER_<REPORTER>_OUTPUT_DIR` or the `outputDir` option, joined with
-   `FERRIDRIVER_<REPORTER>_OUTPUT_NAME` or the `fileName` option
-4. the run's `outputDir` plus the reporter's default name
+1. `FERRIDRIVER_<REPORTER>_OUTPUT_FILE` (for example, `FERRIDRIVER_JUNIT_OUTPUT_FILE=/tmp/j.xml`)
+2. The reporter's `outputFile` option
+3. `FERRIDRIVER_<REPORTER>_OUTPUT_DIR` or `outputDir`, joined with `FERRIDRIVER_<REPORTER>_OUTPUT_NAME` or `fileName`
+4. The run's `outputDir` plus the reporter's default filename
 
-The environment variables are what a CI matrix uses to give each shard
-its own file without editing the config.
+Use the environment variables in CI matrices to give each job its own output path without modifying config files.
 
 ## Reporter options
 
-Options go beside the reporter's `name` (or in its `options` table), and
-boolean ones can also be flipped from the environment as
-`FERRIDRIVER_<REPORTER>_<OPTION>` (e.g.
-`FERRIDRIVER_JUNIT_INCLUDE_RETRIES=1`).
+Boolean options can also be toggled via environment variables as `FERRIDRIVER_<REPORTER>_<OPTION>` (for example, `FERRIDRIVER_JUNIT_INCLUDE_RETRIES=1`).
 
-**`junit`**
+### `junit`
 
 | Option | Effect |
 |---|---|
 | `includeProjectInTestName` | Prefix each `<testcase name>` with `[project]`. |
-| `includeRetries` | Report each retry as `<flakyFailure>` / `<rerunFailure>` instead of collapsing to the final attempt. |
-| `stripANSIControlSequences` | Drop terminal escapes from attributes and text. |
-| `omitTags` | Leave tag annotations out of `<properties>`. |
-| `suiteId`, `suiteName` | Fill the `<testsuites>` `id` / `name` attributes. |
+| `includeRetries` | Emit retries as `<flakyFailure>` / `<rerunFailure>` instead of collapsing to the final attempt. |
+| `stripANSIControlSequences` | Strip ANSI escape codes from XML attributes and text. |
+| `omitTags` | Omit tag annotations from `<properties>`. |
+| `suiteId`, `suiteName` | Set `<testsuites>` `id` and `name` attributes. |
 
-**`html`**
-
-| Option | Effect |
-|---|---|
-| `open` | `never` (default), `always`, or `on-failure` — whether to open the finished report in a browser. |
-| `mergeFiles` | Group tests by their outermost `describe` instead of the file they are in, so a suite split over several files reads as one. Also `FERRIDRIVER_HTML_MERGE_FILES=1`. |
-
-Each attempt that compared screenshots shows a "Visual comparisons"
-block per comparison: its status, the share of pixels that differ, and
-the expected, actual and diff images side by side, as a slider (the
-actual revealed over the expected) or as the diff alone.
-
-**`blob`**
+### `html`
 
 | Option | Effect |
 |---|---|
-| `path` | Where the zip is written. |
-| `shardIndex`, `shardTotal` | Recorded in the blob header so a merge keeps the run boundary. `--shard` fills both in. |
+| `open` | `never` (default), `always`, or `on-failure` — whether to open the generated report in your browser. |
+| `mergeFiles` | Group tests by outermost `describe` across files (`FERRIDRIVER_HTML_MERGE_FILES=1`). |
 
-**`stream`**
+When an attempt runs screenshot assertions, the HTML report includes a **Visual comparisons** panel showing status, pixel diff ratio, and interactive side-by-side, slider, and diff-only views.
+
+### `blob`
 
 | Option | Effect |
 |---|---|
-| `outputFile` | `stdout` (default, also `-`), `stderr`, `fd:N` for a descriptor the parent left open, or a file path. On the command line: `--reporter stream=fd:3`. |
-| `shardIndex`, `shardTotal` | As for `blob`. |
+| `path` | Destination path for the `.zip` archive. |
+| `shardIndex`, `shardTotal` | Shard metadata recorded in the blob header (populated automatically by `--shard`). |
 
-One JSON line per event, in the blob's schema, starting with the same
-`header` line a blob's `events.jsonl` has and flushed per line, so a
-process reading the other end sees each test as it finishes. Bytes a
-test attached inline (a failure screenshot, `attach(name, { body })`)
-are written under `<outputDir>/stream-attachments/` and referenced by
-absolute path. The lines concatenated are a blob event body:
-`merge-reports` reads a `.jsonl` file the way it reads a zip.
+### `stream`
 
-### Snapshot comparisons
+| Option | Effect |
+|---|---|
+| `outputFile` | `stdout` (default, or `-`), `stderr`, `fd:N` for an inherited file descriptor, or a file path (for example, `--reporter stream=fd:3`). |
+| `shardIndex`, `shardTotal` | Same as `blob`. |
 
-Every `toHaveScreenshot` and `toMatchSnapshot` call (not `.not`, and
-not under `--ignore-snapshots`) leaves one entry in the attempt's
-`outcome.snapshots`, in the blob, the stream and merged reports alike.
-The images it names are among the attempt's attachments, named as
-Playwright names them (`hero-expected.png`, `hero-actual.png`,
-`hero-diff.png`, `hero-previous.png`):
+`stream` flushes one JSON line per event in the blob schema so a parent process sees every test as it finishes. Inline attachments (failure screenshots, `attach(name, { body })`) are written under `<outputDir>/stream-attachments/` and referenced by absolute path. Because the schema matches `events.jsonl`, `ferridriver merge-reports` reads `.jsonl` files directly alongside `.zip` blobs.
+
+### `allure`
+
+| Option | Effect |
+|---|---|
+| `outputDir` | Results directory (default `allure-results`). |
+| `suiteTitle` | Override the suite label. |
+
+### Snapshot comparisons in reports
+
+Every `toHaveScreenshot` and `toMatchSnapshot` assertion (unless negated with `.not` or disabled via `--ignore-snapshots`) appends a structured record to `outcome.snapshots` in `blob`, `stream`, and merged reports. Images are attached using Playwright's naming convention (`hero-expected.png`, `hero-actual.png`, `hero-diff.png`, `hero-previous.png`):
 
 ```json
 {
@@ -159,94 +149,60 @@ Playwright names them (`hero-expected.png`, `hero-actual.png`,
 
 | `status` | Meaning |
 |---|---|
-| `passed` | Matched the baseline within the budget. |
-| `changed` | Differed beyond the budget; the assertion failed. |
-| `missing` | No baseline, and none was written (`--update-snapshots none`, or captures that never settled). |
-| `written` | No baseline; the actual became it. `failed` is true under the default mode, which fails the test softly. |
-| `updated` | A baseline differed and `--update-snapshots changed` or `all` rewrote it. The replaced baseline is attached as `-expected` beside the new `-actual` and the `-diff`, so an update can be reviewed. |
+| `passed` | Matched baseline within the configured pixel budget. |
+| `changed` | Exceeded the pixel budget; assertion failed. |
+| `missing` | No baseline existed and none was written (`--update-snapshots none` or unstable capture). |
+| `written` | No baseline existed; actual output became the baseline (`failed` is `true` under default mode). |
+| `updated` | Baseline differed and `--update-snapshots changed` or `all` replaced it (previous baseline is attached as `-expected`). |
 
-`kind` is `screenshot` for `toHaveScreenshot` and `snapshot` for
-`toMatchSnapshot`. `diff_ratio` is the differing pixels over the
-expected image's pixels, unrounded; `threshold`, `max_diff_pixels` and
-`max_diff_pixel_ratio` are the budget the comparison ran under, absent
-when it took the defaults.
-
-**`allure`**
-
-| Option | Effect |
-|---|---|
-| `outputDir` | Results directory (default `allure-results`). |
-| `suiteTitle` | Overrides the suite label. |
+`kind` is `screenshot` for `toHaveScreenshot` and `snapshot` for `toMatchSnapshot`. `diff_ratio` is unrounded; `threshold`, `max_diff_pixels`, and `max_diff_pixel_ratio` appear whenever non-default budgets are set.
 
 ## Sharded runs and `merge-reports`
 
-Each shard writes a blob; one merge step turns them into the report the
-unsharded run would have produced.
+Run each CI shard with `--reporter blob`, collect the resulting archives into one directory, and run `ferridriver merge-reports` once to produce unified HTML, JUnit, or custom reports:
 
 ```bash
-# on each CI machine: writes test-results/report-$SHARD.zip
+# On each CI machine: writes test-results/report-$SHARD.zip
 ferridriver test --reporter blob --shard $SHARD/$TOTAL
 
-# once, after collecting the zips into blobs/
+# Once, after downloading all shard blobs into ./blobs/
 ferridriver merge-reports blobs --reporter html --reporter junit
 ```
 
-A serial group (`describe.serial`, `describe.configure({ mode: 'serial' })`,
-a `@serial` feature) always lands whole on one shard, and the assignment
-is computed from paths relative to the config, so every machine agrees on
-it whatever directory it runs from. `--shard-assignment FILE` places
-tests explicitly, for an orchestrator balancing shards by duration: a JSON
-object mapping stable ids (from `--list --format json`) to 1-based shard
-indices. A test it does not name is hashed to a shard; a group follows
-any of its tests, and an assignment that splits a group is an error.
+:::tip Deterministic sharding & duration balancing
+- Serial groups (`describe.serial`, `describe.configure({ mode: 'serial' })`, or `@serial` features) always stay intact on one shard.
+- Shard hashing uses paths relative to the config file, so every machine computes the exact same partition regardless of working directory.
+- Pass `--shard-assignment FILE` (a JSON map of stable test IDs from `--list --format json` to 1-based shard indices) to balance shards by historical duration. Unlisted tests fall back to hashing, and splitting a serial group is caught as an error.
+:::
 
-Tests are matched across inputs by stable id. When one test has attempts
-in several inputs (a grid that re-ran it on another machine), they fold
-into one test with every attempt, ordered by start time, and the totals
-are recomputed: a test that failed on one machine and passed on another
-is flaky, not one failure and one pass. JS and TS reporters work in a
-merge as in a run.
+How `merge-reports` combines results:
 
-The blob is lossless: steps, attachments, annotations, stacks, worker
-indexes and start times all round-trip, so a merged HTML or JUnit report
-carries everything a direct run's would. Inline artifacts (a failure
-screenshot) are stored as entries inside the zip rather than inlined
-into the event stream.
+- **Stable ID matching:** Attempts for the same test across multiple shards (such as an external rerun) fold into one test ordered by start time. A test that failed on one machine and passed on another is reclassified as `Flaky`.
+- **Lossless round-trip:** Steps, attachments, annotations, stack traces, worker indices, and timestamps are preserved inside the zip (inline artifacts are stored as zip entries rather than base64 in JSON).
+- **Custom reporters supported:** Both built-in and custom TypeScript reporters work inside `merge-reports`.
+- **CI exit code:** `merge-reports` exits non-zero if any test in the merged suite failed.
 
-`merge-reports` exits non-zero when any test in the merged run failed,
-so it gates a pipeline the same way the shards do.
+## CI integrations (`github` & `markdown`)
 
-## Writing to CI
-
-`github` emits an annotation per failure pointing at the line the error
-actually came from — parsed out of the stack, not the test's declaration
-— plus a run-summary notice and a warning per slow file. It wraps the
-`list` reporter, so the job log stays readable:
+The `github` reporter wraps `list` so terminal logs remain readable while emitting inline PR annotations pointed at the failing stack frame (not just the test declaration), a run-summary notice, and slow-file warnings:
 
 ```bash
 ferridriver test --reporter github
 ```
 
-`markdown` writes `report.md` and, when `GITHUB_STEP_SUMMARY` is set,
-appends the same text there — the summary renders on the job page with
-no extra workflow step.
+The `markdown` reporter writes `report.md` and automatically appends the same summary to `$GITHUB_STEP_SUMMARY` when running in GitHub Actions.
 
 ## Custom reporters
 
-A reporter name that is not one of the built-ins is a path to a module,
-resolved against the working directory and then against `testDir`. The
-module's default export is the reporter class; it is bundled and
-compiled through the same TypeScript pipeline the specs take, and
-constructed once per run with the entry's own options plus `configDir`
-and `outputDir`:
+Any reporter name that is not a built-in is resolved as a TypeScript or JavaScript module path (relative to the working directory, then `testDir`). Its default export is compiled through Oxc (`ferrijs-bundle`) → QuickJS and constructed once per run with the entry's options plus `configDir` and `outputDir`.
 
-```toml
+```toml title="ferridriver.toml"
 [[test.reporter]]
 name = "./reporters/failure-reporter.ts"
 outputFile = "reports/failures.json"
 ```
 
-```ts
+```ts title="reporters/failure-reporter.ts"
 import type { Reporter, ReporterFullConfig, ReporterSuite, ReporterTestCase } from '@ferridriver/test';
 
 export default class FailureReporter implements Reporter {
@@ -259,81 +215,47 @@ export default class FailureReporter implements Reporter {
   }
 
   onTestEnd(test: ReporterTestCase): void {
-    if (test.outcome() === 'unexpected') this.failed.push(test.titlePath().join(' > '));
+    if (test.outcome() === 'unexpected') {
+      this.failed.push(test.titlePath().join(' > '));
+    }
   }
 
   async onEnd(): Promise<void> {
-    await fs.promises.writeFile(this.options.outputFile ?? 'failures.json', JSON.stringify(this.failed));
+    await fs.promises.writeFile(
+      this.options.outputFile ?? 'failures.json',
+      JSON.stringify(this.failed),
+    );
   }
 }
 ```
 
-A reporter runs in the same sandbox every other script does: `fs` is
-rooted at the project directory and `fetch` obeys the `[scripting]`
-network policy, so a reporter that posts to a webhook needs that host
-allowed like any other outbound call.
+Custom reporters compile before the first test starts — a resolution, syntax, or constructor error fails the command immediately. Once tests begin, hook errors are isolated and reported without aborting the run.
 
-The module is compiled before the first test runs, so a reporter that
-does not resolve, does not parse, or throws while constructing fails
-the command rather than the run. Once the run has started, a reporter is
-isolated: a hook that throws is reported and the run carries on, exactly
-as it does upstream.
+:::info Runtime access & permissions
+Custom reporters have access to standard `node:fs` (relative paths resolve against the current working directory, with no project-directory jail) and open `fetch` by default unless `[scripting.permissions] net` restricts outbound hosts. Reporter `console.log` and `process.stdout.write` go directly to the terminal.
+:::
 
-### The two interfaces
+### `Reporter` vs `ReporterV2`
 
-There are two, and which one a class implements is decided by
-`version()`:
+Implement `version()` to opt into Playwright's V2 reporter lifecycle; omit it for classic third-party Playwright reporter compatibility:
 
-| | `Reporter` | `ReporterV2` |
+| Method | `Reporter` | `ReporterV2` |
 |---|---|---|
 | `version()` | absent | returns `'v2'` |
 | `onConfigure(config)` | never called | called first |
 | `onBegin(...)` | `(config, suite)` | `(suite)` |
 
-Everything else is the same. `Reporter` is the interface third-party
-Playwright reporters implement, so an existing one works unchanged.
+### Lifecycle objects & steps
 
-### What a hook is handed
+Hooks receive Playwright-shaped objects: a `Suite` tree (`root → project → file → describe`) with `titlePath()`, `entries()`, `allTests()`, and `project()`; a `TestCase` with `outcome()` and `ok()`; and a `TestResult` whose `status` settles when the attempt ends and whose `attachments` carry `Buffer` bodies.
 
-The objects are Playwright's: a `Suite` tree of root → project → file →
-describe with `titlePath()`, `entries()`, `allTests()` and `project()`;
-a `TestCase` with `outcome()` and `ok()` computed from the results it
-has so far; a `TestResult` whose `status` is `undefined` until the
-attempt ends, and whose `steps` fill in as `onStepBegin` fires; and
-`attachments` whose `body` is a `Buffer`.
+Steps stream live with Playwright categories: `test.step` for user steps, `expect` for assertions (`Expect "toHaveTitle"` with locator subtitle), and `pw:api` for browser actions (`Navigate`, `Click`). Internal getters (`page.title()`), setup calls (`context.addCookies()`), and assertion retry probes stay out of the step list, matching Playwright.
 
-Steps arrive as they happen and nest as Playwright nests them: a
-`test.step` is category `test.step`; every assertion is an `expect` step
-(`Expect "toHaveTitle"`, with the locator as its `subtitle`); every
-browser call is a `pw:api` step titled from Playwright's protocol
-metadata (`Navigate`, `Click` with subtitle `getByRole('heading')`).
-Calls Playwright keeps out of the report stay out here too: getters such
-as `page.title()`, configuration such as `context.addCookies()`, and the
-looks an assertion takes at the page while it retries. The built-in
-`list` and `line` reporters receive all of them and, as upstream, show
-neither browser calls nor assertions.
+### Controlling terminal output (`printsToStdio`)
 
-A reporter runs in the runner process, so its `console.log` and
-`process.stdout.write` reach the terminal.
+Implement `printsToStdio()` to declare whether your reporter writes to the terminal. If no configured reporter prints to stdio (for example, `json` plus a custom file reporter), Ferridriver automatically prepends `line` (or `dot` in CI) so the run is never silent. Reporters that omit `printsToStdio()` are assumed to print.
 
-### Deciding whether the run printed anything
+### Filtering runs (`preprocess`) and overriding status (`onEnd`)
 
-`printsToStdio()` says whether the reporter writes to the terminal. If
-nothing in the whole set does — a run configured with only `json` and a
-custom file reporter, say — a `line` reporter (or `dot` under CI) is put
-in FRONT of the set, so the run is never silent. A reporter that does
-not declare `printsToStdio` counts as one that prints.
-
-### Editing the run, and deciding how it ended
-
-`preprocess({ config, suite, testRun })` runs once before the first
-test with the whole corpus in hand. `testRun.exclude(target)` drops a
-case or a whole suite, `testRun.skip` / `fixme` / `fail` annotate one,
-and `testRun.skipSharding()` says the reporter has taken sharding over.
-Unlike every other hook, an error here is not swallowed — it aborts the
-run rather than letting a half-applied edit reach the workers. The
-handle is dead the moment `preprocess` returns.
-
-`onEnd(result)` may return `{ status }` to change how the run is
-reported to have ended, and the process exit code follows it. The last
-reporter to answer wins.
+- **`preprocess({ config, suite, testRun })`** runs once before the first test with the full suite tree. Call `testRun.exclude(target)`, `testRun.skip` / `fixme` / `fail`, or `testRun.skipSharding()`. Unlike later hooks, an error in `preprocess` aborts the run immediately, and the handle becomes invalid once `preprocess` returns.
+- **`onEnd(result)`** may return `{ status }` to override the final run status and process exit code; the last reporter returning a status wins.
