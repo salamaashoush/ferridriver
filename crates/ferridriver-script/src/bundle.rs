@@ -1304,6 +1304,7 @@ impl ferrijs::Extension for ExtractionExtension {
     // what that host would have seen.
     crate::bindings::runtime::install_host(ctx, self.host.as_str())?;
     crate::bindings::runtime::install_totp(ctx)?;
+    crate::bindings::runtime::install_analyze_trace(ctx)?;
     let _ = ctx.store_userdata(crate::bindings::registry::ExtensionPolicyUd(self.policy.clone()));
     Ok(())
   }

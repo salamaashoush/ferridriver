@@ -5,8 +5,115 @@ use rquickjs::function::Opt;
 use rquickjs::{Ctx, IntoJs, Object, Value};
 
 use super::PageJs;
-use super::options::{JsAccessibilityOptions, JsPageQualityOptions, parse_pdf_options, parse_screenshot_options};
+use super::options::{
+  parse_accessibility_options, parse_audit_options, parse_page_quality_options, parse_pdf_options,
+  parse_performance_options, parse_screenshot_options,
+};
 use crate::bindings::convert::{FerriResultCtxExt, i64_to_f64, json_to_js, serde_from_js, serde_to_js};
+
+/// CamelCase wire projection of [`ferridriver::accessibility::AccessibilityReport`]
+/// including the computed Lighthouse weighted accessibility score.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct JsAccessibilityReport<'a> {
+  pub violations: &'a [ferridriver::accessibility::AccessibilityRule],
+  pub passes: &'a [ferridriver::accessibility::AccessibilityRule],
+  pub incomplete: &'a [ferridriver::accessibility::AccessibilityRule],
+  pub inapplicable: &'a [ferridriver::accessibility::AccessibilityRule],
+  pub engine: &'a str,
+  pub lighthouse_score: Option<u8>,
+}
+
+impl<'a> From<&'a ferridriver::accessibility::AccessibilityReport> for JsAccessibilityReport<'a> {
+  fn from(report: &'a ferridriver::accessibility::AccessibilityReport) -> Self {
+    Self {
+      violations: &report.violations,
+      passes: &report.passes,
+      incomplete: &report.incomplete,
+      inapplicable: &report.inapplicable,
+      engine: &report.engine,
+      lighthouse_score: report.lighthouse_score(),
+    }
+  }
+}
+
+/// CamelCase wire projection of [`ferridriver::ferridriver_perf::Report`] so JS/TS
+/// callers always observe `durationMs`, `eventCount`, `longTasks`,
+/// `mainThreadBreakdown`, and `bootupTime`.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct JsPerformanceReport<'a> {
+  pub url: &'a str,
+  pub duration_ms: f64,
+  pub event_count: usize,
+  pub metrics: &'a ferridriver::ferridriver_perf::Metrics,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub score: Option<&'a ferridriver::ferridriver_perf::PerformanceScore>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub simulated: Option<&'a ferridriver::ferridriver_perf::SimulatedMetrics>,
+  pub long_tasks: &'a [ferridriver::ferridriver_perf::LongTask],
+  pub main_thread_breakdown: &'a [ferridriver::ferridriver_perf::MainThreadCategory],
+  pub bootup_time: &'a [ferridriver::ferridriver_perf::ScriptBootup],
+  pub insights: &'a [ferridriver::ferridriver_perf::insights::Insight],
+  pub requests: &'a [ferridriver::ferridriver_perf::RequestSummary],
+}
+
+impl<'a> From<&'a ferridriver::ferridriver_perf::Report> for JsPerformanceReport<'a> {
+  fn from(report: &'a ferridriver::ferridriver_perf::Report) -> Self {
+    Self {
+      url: &report.url,
+      duration_ms: report.duration_ms,
+      event_count: report.event_count,
+      metrics: &report.metrics,
+      score: report.score.as_ref(),
+      simulated: report.simulated.as_ref(),
+      long_tasks: &report.long_tasks,
+      main_thread_breakdown: &report.main_thread_breakdown,
+      bootup_time: &report.bootup_time,
+      insights: &report.insights,
+      requests: &report.requests,
+    }
+  }
+}
+
+/// CamelCase wire projection of [`ferridriver::audit::UnifiedAuditReport`]
+/// including the computed `passedBudget` boolean and camelCase nested reports.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsUnifiedAuditReport<'a> {
+  url: &'a str,
+  preset: ferridriver::ferridriver_perf::ScoringPreset,
+  scores: ferridriver::audits::AuditScores,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  metrics: Option<&'a ferridriver::audits::AuditMetrics>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  performance: Option<JsPerformanceReport<'a>>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  accessibility: Option<JsAccessibilityReport<'a>>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  accessibility_error: Option<&'a str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  page_quality: Option<&'a ferridriver::audits::PageQualityReport>,
+  budget_violations: &'a [ferridriver::audits::BudgetViolation],
+  passed_budget: bool,
+}
+
+impl<'a> From<&'a ferridriver::audit::UnifiedAuditReport> for JsUnifiedAuditReport<'a> {
+  fn from(report: &'a ferridriver::audit::UnifiedAuditReport) -> Self {
+    Self {
+      url: &report.url,
+      preset: report.preset,
+      scores: report.scores,
+      metrics: report.metrics.as_ref(),
+      performance: report.performance.as_ref().map(JsPerformanceReport::from),
+      accessibility: report.accessibility.as_ref().map(JsAccessibilityReport::from),
+      accessibility_error: report.accessibility_error.as_deref(),
+      page_quality: report.page_quality.as_ref(),
+      budget_violations: &report.budget_violations,
+      passed_budget: report.passed_budget(),
+    }
+  }
+}
 
 impl PageJs {
   pub(super) async fn check_accessibility_impl<'js>(
@@ -14,21 +121,25 @@ impl PageJs {
     ctx: &Ctx<'js>,
     options: Opt<Value<'js>>,
   ) -> rquickjs::Result<Value<'js>> {
-    let parsed: JsAccessibilityOptions = match options.into_inner() {
-      Some(value) if !value.is_undefined() && !value.is_null() => serde_from_js(ctx, value)?,
-      _ => JsAccessibilityOptions::default(),
-    };
-    let report = self
-      .inner
-      .check_accessibility()
-      .options(ferridriver::accessibility::AccessibilityOptions {
-        include: parsed.include.unwrap_or_default(),
-        exclude: parsed.exclude.unwrap_or_default(),
-        tags: parsed.tags.unwrap_or_default(),
-      })
-      .await
-      .into_js_with(ctx)?;
-    serde_to_js(ctx, &report)
+    let opts = parse_accessibility_options(ctx, options)?;
+    let report = self.inner.check_accessibility().options(opts).await.into_js_with(ctx)?;
+    serde_to_js(ctx, &JsAccessibilityReport::from(&report))
+  }
+
+  pub(super) async fn analyze_performance_impl<'js>(
+    &self,
+    ctx: &Ctx<'js>,
+    options: Opt<Value<'js>>,
+  ) -> rquickjs::Result<Value<'js>> {
+    let opts = parse_performance_options(ctx, options)?;
+    let report = self.inner.analyze_performance().options(opts).await.into_js_with(ctx)?;
+    serde_to_js(ctx, &JsPerformanceReport::from(&report))
+  }
+
+  pub(super) async fn audit_impl<'js>(&self, ctx: &Ctx<'js>, options: Opt<Value<'js>>) -> rquickjs::Result<Value<'js>> {
+    let opts = parse_audit_options(ctx, options)?;
+    let report = self.inner.audit().options(opts).await.into_js_with(ctx)?;
+    serde_to_js(ctx, &JsUnifiedAuditReport::from(&report))
   }
 
   pub(super) async fn developer_tools_impl<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
@@ -65,18 +176,8 @@ impl PageJs {
     ctx: &Ctx<'js>,
     options: Opt<Value<'js>>,
   ) -> rquickjs::Result<Value<'js>> {
-    let parsed: JsPageQualityOptions = match options.into_inner() {
-      Some(value) if !value.is_undefined() && !value.is_null() => serde_from_js(ctx, value)?,
-      _ => JsPageQualityOptions::default(),
-    };
-    let report = self
-      .inner
-      .check_page_quality()
-      .options(ferridriver::audits::PageQualityOptions {
-        only: parsed.only.unwrap_or_default(),
-      })
-      .await
-      .into_js_with(ctx)?;
+    let opts = parse_page_quality_options(ctx, options)?;
+    let report = self.inner.check_page_quality().options(opts).await.into_js_with(ctx)?;
     serde_to_js(ctx, &report)
   }
 

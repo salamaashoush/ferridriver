@@ -29,6 +29,7 @@ impl McpServer {
         let count = Box::pin(state.connect_to_url(instance, url)).await.map_err(Self::err)?;
         drop(state);
         self.invalidate_context(s);
+        self.state.clear_diagnostics(s);
         count
       };
       let page = Box::pin(self.page(s)).await?;
@@ -45,6 +46,7 @@ impl McpServer {
           .map_err(Self::err)?;
         drop(state);
         self.invalidate_context(s);
+        self.state.clear_diagnostics(s);
         count
       };
       let page = Box::pin(self.page(s)).await?;

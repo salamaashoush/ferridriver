@@ -620,6 +620,10 @@ impl Request {
   /// would have to be excluded anyway.
   pub async fn to_diagnostic_json(&self) -> serde_json::Value {
     let state = self.inner.state.read().await;
+    let response_headers = state.response.as_ref().map(|r| lowercase_names(&r.provisional_headers));
+    let mime_type = response_headers
+      .as_ref()
+      .and_then(|headers| headers.get("content-type").cloned());
     serde_json::json!({
       "id": self.inner.id,
       "method": self.inner.method,
@@ -627,31 +631,153 @@ impl Request {
       "resourceType": self.inner.resource_type,
       "isNavigationRequest": self.inner.is_navigation_request,
       "status": state.response.as_ref().map(|r| r.status),
-      "mimeType": state
-        .response
-        .as_ref()
-        .and_then(|r| lowercase_names(&r.provisional_headers).remove("content-type")),
+      "mimeType": mime_type,
       "headers": self.inner.provisional_headers,
+      "responseHeaders": response_headers,
       "postData": self.post_data(),
       "failure": self.failure(),
     })
   }
 
-  /// Compact JSON snapshot: method, status, and URL only.
+  /// Compact JSON snapshot: stable id, method, status, resourceType, and URL.
   ///
   /// The full [`Self::to_diagnostic_json`] record carries every request and
   /// response header, which on a real page adds up to hundreds of kilobytes
   /// across the log. Most questions asked of the network log ("where did this
-  /// asset load from", "did this call 404") need only these three fields.
+  /// asset load from", "did this call 404") need only these summary fields,
+  /// while `id` lets callers pick a specific request for [`Self::to_detail_json`].
   pub async fn to_summary_json(&self) -> serde_json::Value {
     let state = self.inner.state.read().await;
     serde_json::json!({
+      "id": self.inner.id,
       "method": self.inner.method,
       "status": state.response.as_ref().map(|r| r.status),
+      "resourceType": self.inner.resource_type,
       "url": self.inner.url,
       "failure": self.failure(),
     })
   }
+
+  /// Full JSON diagnostic detail for a single request, including request and
+  /// response headers, status, resource type, timing, TLS security details,
+  /// and response body (UTF-8 text cleanly truncated to `max_body_bytes` with
+  /// `bodyTruncated` and `bodyBytes`, or base64 for binary/non-UTF-8 payloads).
+  pub async fn to_detail_json(&self, max_body_bytes: usize) -> serde_json::Value {
+    use base64::Engine as _;
+
+    let request_headers = self.all_headers().await.unwrap_or_else(|_| self.headers());
+    let timing = self.timing();
+    let sizes = self.sizes().await.ok();
+    let response = self.existing_response().await;
+
+    let (
+      status,
+      status_text,
+      response_headers,
+      mime_type,
+      http_version,
+      server_addr,
+      security_details,
+      body,
+      body_encoding,
+      body_truncated,
+      body_bytes,
+    ) = if let Some(resp) = response {
+      let headers = resp.all_headers().await.unwrap_or_else(|_| resp.headers());
+      let mime = headers.get("content-type").cloned();
+      let finished = resp.is_finished().await;
+      let http_version = resp.http_version_now().await;
+      let server_addr = if finished { resp.server_addr().await } else { None };
+      let security_details = if finished { resp.security_details().await } else { None };
+      let (body, encoding, truncated, byte_len) = if finished {
+        match resp.body().await {
+          Ok(bytes) => {
+            let total_len = bytes.len();
+            let treat_as_binary = is_binary_mime(mime.as_deref());
+            if !treat_as_binary && let Ok(text) = std::str::from_utf8(&bytes) {
+              if total_len <= max_body_bytes {
+                (Some(text.to_string()), Some("utf8"), false, Some(total_len))
+              } else {
+                let boundary = text.floor_char_boundary(max_body_bytes);
+                let truncated_text = text.get(..boundary).unwrap_or("");
+                (Some(truncated_text.to_string()), Some("utf8"), true, Some(total_len))
+              }
+            } else {
+              let preview_len = total_len.min(max_body_bytes);
+              let slice = bytes.get(..preview_len).unwrap_or(&[]);
+              let encoded = base64::engine::general_purpose::STANDARD.encode(slice);
+              (
+                Some(encoded),
+                Some("base64"),
+                total_len > max_body_bytes,
+                Some(total_len),
+              )
+            }
+          },
+          Err(_) => (None, None, false, None),
+        }
+      } else {
+        (None, None, false, None)
+      };
+      (
+        Some(resp.status()),
+        Some(resp.status_text().to_string()),
+        Some(headers),
+        mime,
+        http_version,
+        server_addr,
+        security_details,
+        body,
+        encoding,
+        truncated,
+        byte_len,
+      )
+    } else {
+      (None, None, None, None, None, None, None, None, None, false, None)
+    };
+
+    serde_json::json!({
+      "id": self.inner.id,
+      "method": self.inner.method,
+      "url": self.inner.url,
+      "resourceType": self.inner.resource_type,
+      "isNavigationRequest": self.inner.is_navigation_request,
+      "status": status,
+      "statusText": status_text,
+      "mimeType": mime_type,
+      "requestHeaders": request_headers,
+      "responseHeaders": response_headers,
+      "postData": self.post_data(),
+      "failure": self.failure(),
+      "timing": timing,
+      "sizes": sizes,
+      "httpVersion": http_version,
+      "serverAddr": server_addr,
+      "securityDetails": security_details,
+      "body": body,
+      "bodyEncoding": body_encoding,
+      "bodyTruncated": body_truncated,
+      "bodyBytes": body_bytes,
+    })
+  }
+}
+
+fn is_binary_mime(mime: Option<&str>) -> bool {
+  let Some(raw) = mime else {
+    return false;
+  };
+  let essence = raw.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+  if essence == "image/svg+xml" {
+    return false;
+  }
+  essence.starts_with("image/")
+    || essence.starts_with("audio/")
+    || essence.starts_with("video/")
+    || essence.starts_with("font/")
+    || matches!(
+      essence.as_str(),
+      "application/octet-stream" | "application/pdf" | "application/zip" | "application/gzip" | "application/wasm"
+    )
 }
 
 /// Construction parameters for a new `Request`.
@@ -839,5 +965,124 @@ impl NavRequestSlot {
       tokio::time::timeout(grace, changed).await.ok()?;
       request = self.get_for(loader_id)?;
     }
+  }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+  use super::*;
+
+  #[tokio::test]
+  async fn diagnostic_summary_and_detail_json_include_headers_ids_and_truncated_bodies() {
+    let mut req_headers = Headers::default();
+    req_headers.insert("Authorization".into(), "Bearer tok".into());
+
+    let request = Request::new(RequestInit {
+      id: "req-42".into(),
+      url: "https://api.example.test/items".into(),
+      method: "POST".into(),
+      resource_type: "Fetch".into(),
+      is_navigation_request: false,
+      post_data: Some(br#"{"q":"rust"}"#.to_vec()),
+      headers: req_headers,
+      frame_id: None,
+      page_guid: None,
+      redirected_from: None,
+      timing: None,
+      raw_headers_fn: None,
+    });
+
+    let mut resp_headers = Headers::default();
+    resp_headers.insert("Content-Type".into(), "application/json; charset=utf-8".into());
+    resp_headers.insert("Cache-Control".into(), "no-store".into());
+
+    let response = Response::new(ResponseInit {
+      url: "https://api.example.test/items".into(),
+      request: request.clone(),
+      status: 200,
+      status_text: "OK".into(),
+      from_service_worker: false,
+      http_version: Some("h2".into()),
+      headers: resp_headers,
+      remote_addr: None,
+      security_details: Some(SecurityDetails {
+        protocol: Some("TLS 1.3".into()),
+        issuer: Some("Let's Encrypt".into()),
+        ..Default::default()
+      }),
+      body_fn: Some(Arc::new(|| {
+        Box::pin(async { Ok("hello 🌍 world!".as_bytes().to_vec()) })
+      })),
+      raw_headers_fn: None,
+    });
+    response.finish_success().await;
+    request.set_response(&response).await;
+
+    let diag = request.to_diagnostic_json().await;
+    assert_eq!(diag["id"], "req-42");
+    assert_eq!(diag["responseHeaders"]["cache-control"], "no-store");
+    assert_eq!(diag["mimeType"], "application/json; charset=utf-8");
+
+    let summary = request.to_summary_json().await;
+    assert_eq!(summary["id"], "req-42");
+    assert_eq!(summary["resourceType"], "Fetch");
+    assert_eq!(summary["status"], 200);
+
+    // Truncate right in the middle of the 4-byte 🌍 emoji (bytes 6..10) to verify char boundary safety.
+    let detail = request.to_detail_json(8).await;
+    assert_eq!(detail["status"], 200);
+    assert_eq!(detail["resourceType"], "Fetch");
+    assert_eq!(detail["requestHeaders"]["authorization"], "Bearer tok");
+    assert_eq!(detail["responseHeaders"]["cache-control"], "no-store");
+    assert_eq!(detail["securityDetails"]["protocol"], "TLS 1.3");
+    assert_eq!(detail["body"], "hello ");
+    assert_eq!(detail["bodyEncoding"], "utf8");
+    assert_eq!(detail["bodyTruncated"], true);
+    assert_eq!(detail["bodyBytes"], "hello 🌍 world!".len());
+  }
+
+  #[tokio::test]
+  async fn detail_json_encodes_binary_bodies_as_base64() {
+    let request = Request::new(RequestInit {
+      id: "req-bin".into(),
+      url: "https://cdn.example.test/logo.png".into(),
+      method: "GET".into(),
+      resource_type: "Image".into(),
+      is_navigation_request: false,
+      post_data: None,
+      headers: Headers::default(),
+      frame_id: None,
+      page_guid: None,
+      redirected_from: None,
+      timing: None,
+      raw_headers_fn: None,
+    });
+
+    let mut resp_headers = Headers::default();
+    resp_headers.insert("Content-Type".into(), "image/png".into());
+
+    let response = Response::new(ResponseInit {
+      url: "https://cdn.example.test/logo.png".into(),
+      request: request.clone(),
+      status: 200,
+      status_text: "OK".into(),
+      from_service_worker: false,
+      http_version: None,
+      headers: resp_headers,
+      remote_addr: None,
+      security_details: None,
+      body_fn: Some(Arc::new(|| {
+        Box::pin(async { Ok(vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A]) })
+      })),
+      raw_headers_fn: None,
+    });
+    response.finish_success().await;
+    request.set_response(&response).await;
+
+    let detail = request.to_detail_json(4).await;
+    assert_eq!(detail["bodyEncoding"], "base64");
+    assert_eq!(detail["bodyTruncated"], true);
+    assert_eq!(detail["bodyBytes"], 6);
+    assert_eq!(detail["body"], "iVBORw==");
   }
 }

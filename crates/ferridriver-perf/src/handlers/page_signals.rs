@@ -147,13 +147,14 @@ pub fn layout_shift_culprits(events: &[TraceEvent<'_>]) -> Vec<crate::insights::
       "RenderFrameImpl::createChildFrame" => CulpritKind::InjectedIframe,
       _ => continue,
     };
+    // `BeginRemoteFontLoad` stores `url` directly on `args`, not under
+    // `args.data`, so check `args.url` first before falling back to
+    // `args.data.url` / `args.data.nodeName`.
     let detail = event
-      .data()
-      .and_then(|d| {
-        d.get("url")
-          .or_else(|| d.get("nodeName"))
-          .and_then(serde_json::Value::as_str)
-      })
+      .args_get("url")
+      .or_else(|| event.data().and_then(|d| d.get("url").or_else(|| d.get("nodeName"))))
+      .and_then(serde_json::Value::as_str)
+      .filter(|s| !s.is_empty())
       .unwrap_or("(unnamed)")
       .to_string();
     culprits.push(Culprit {
@@ -163,4 +164,29 @@ pub fn layout_shift_culprits(events: &[TraceEvent<'_>]) -> Vec<crate::insights::
     });
   }
   culprits
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::insights::cls_culprits::CulpritKind;
+
+  #[test]
+  fn begin_remote_font_load_extracts_url_from_top_level_args() {
+    let raw = br#"[
+      {"name":"BeginRemoteFontLoad","ph":"I","ts":1000,"pid":1,"tid":1,
+       "args":{"url":"https://fonts.example/inter.woff2","display":"swap","id":7}},
+      {"name":"BeginRemoteFontLoad","ph":"I","ts":2000,"pid":1,"tid":1,
+       "args":{"data":{"url":"https://fonts.example/fallback.woff2"}}}
+    ]"#;
+    let events = crate::event::parse(raw);
+    assert!(events.is_ok());
+    let events = events.unwrap_or_default();
+    let culprits = layout_shift_culprits(&events);
+    assert_eq!(culprits.len(), 2);
+    assert_eq!(culprits[0].kind, CulpritKind::WebFont);
+    assert_eq!(culprits[0].detail, "https://fonts.example/inter.woff2");
+    assert_eq!(culprits[1].kind, CulpritKind::WebFont);
+    assert_eq!(culprits[1].detail, "https://fonts.example/fallback.woff2");
+  }
 }

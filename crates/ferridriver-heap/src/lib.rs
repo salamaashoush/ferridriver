@@ -39,6 +39,7 @@ pub mod filters;
 pub mod format;
 pub mod paths;
 pub mod query;
+pub mod report;
 pub mod search;
 
 pub use analysis::{Analysis, Classification, InterfaceDefinition, NativeStatistics, Statistics, V8Statistics};
@@ -49,5 +50,9 @@ pub use format::Snapshot;
 pub use paths::{LimitsReached, PathLimits, RetainingEdge, RetainingPaths};
 pub use query::{
   Aggregate, DominatorStep, DuplicateStringGroup, DuplicateStringNode, EdgeSummary, NodeSummary, ObjectInfo,
+};
+pub use report::{
+  ClassAggregateSummary, DetachedDomItem, DetachedDomSummary, HeapStatistics, HeapSummaryReport, LeakOptions,
+  LeakReport, LeakedClass,
 };
 pub use search::{ObjectQuery, QuerySort};

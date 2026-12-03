@@ -57,11 +57,12 @@ pub fn run(fonts: &[RemoteFont], requests: &[NetworkRequest]) -> Insight {
     if wasted <= 0.0 {
       continue;
     }
-    items.push(Item {
-      label: format!("{} ({})", font.url, font.display),
-      value: wasted.min(MAX_BLOCKING_MS),
-      unit: "ms",
-    });
+    let blocked_ms = wasted.min(MAX_BLOCKING_MS);
+    items.push(
+      Item::new(format!("{} ({})", font.url, font.display), blocked_ms, "ms")
+        .with_url(font.url.clone())
+        .with_wasted_ms(blocked_ms),
+    );
   }
 
   items.sort_by(|a, b| b.value.total_cmp(&a.value));

@@ -560,6 +560,20 @@ impl Page {
     self.inner.start_tracing(categories).await
   }
 
+  /// End the trace and return the raw UTF-8 Chrome trace JSON bytes directly
+  /// from the CDP IO stream, with zero `serde_json::Value` DOM parsing.
+  ///
+  /// Feed the result directly to `ferridriver-perf`'s raw-bytes parser to avoid
+  /// allocating intermediate JSON trees on large traces.
+  ///
+  /// # Errors
+  ///
+  /// [`crate::error::FerriError::Unsupported`] on non-CDP backends, or a
+  /// protocol/timeout error while stopping or reading the stream.
+  pub async fn stop_tracing_raw(&self) -> Result<Vec<u8>> {
+    self.inner.stop_tracing_raw().await
+  }
+
   /// End the trace and return every event recorded, in wire order.
   ///
   /// Feed the result to `ferridriver-perf` to turn it into metrics and
@@ -570,6 +584,33 @@ impl Page {
   /// [`crate::error::FerriError::Unsupported`] on the `BiDi` and `WebKit` backends.
   pub async fn stop_tracing(&self) -> Result<Vec<serde_json::Value>> {
     self.inner.stop_tracing().await
+  }
+
+  // ── CPU Profiling ──────────────────────────────────────────────────────
+
+  /// Start V8 CPU profiling on this page (`Profiler.enable` + `Profiler.start`).
+  ///
+  /// Chromium only.
+  ///
+  /// # Errors
+  ///
+  /// [`crate::error::FerriError::Unsupported`] on non-CDP backends, or a
+  /// protocol error from the browser.
+  pub async fn start_cpu_profile(&self) -> Result<()> {
+    self.inner.start_cpu_profile().await
+  }
+
+  /// Stop V8 CPU profiling (`Profiler.stop` + `Profiler.disable`) and return
+  /// the raw V8 `Profiler.Profile` JSON object.
+  ///
+  /// Chromium only.
+  ///
+  /// # Errors
+  ///
+  /// [`crate::error::FerriError::Unsupported`] on non-CDP backends, or a
+  /// protocol error from the browser.
+  pub async fn stop_cpu_profile(&self) -> Result<serde_json::Value> {
+    self.inner.stop_cpu_profile().await
   }
 
   /// Get performance metrics from the page.

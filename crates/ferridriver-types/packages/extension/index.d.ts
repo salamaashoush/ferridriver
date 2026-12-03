@@ -16,11 +16,14 @@
 
 import type {
   APIRequestContext,
+  AnalyzeTraceOptions,
   Browser,
   BrowserContext,
   BrowserType,
   FixtureValue,
+  HeapSnapshotConstructor,
   Page,
+  PerformanceReport,
   TestFixtures,
   TestType,
   TotpOptions,
@@ -28,17 +31,85 @@ import type {
 
 export type {
   APIRequestContext,
+  AccessibilityAuditOptions,
+  AccessibilityImpact,
+  AccessibilityNode,
+  AccessibilityOptions,
+  AccessibilityReport,
+  AccessibilityRule,
+  AnalyzeTraceOptions,
+  AuditBudget,
+  AuditCategorySelection,
+  AuditMetrics,
+  AuditOptions,
+  AuditReport,
+  AuditScores,
   Browser,
   BrowserContext,
   BrowserType,
+  BudgetViolation,
+  CoverageEntrySummary,
+  DetachedDomItem,
+  DetachedDomSummary,
   ElementHandle,
   Frame,
   FrameLocator,
+  HeapClass,
+  HeapClassAggregateSummary,
+  HeapClassDiff,
+  HeapClassOptions,
+  HeapContextSummary,
+  HeapDominator,
+  HeapDuplicateString,
+  HeapDuplicateStringNode,
+  HeapEdge,
+  HeapNativeContext,
+  HeapNativeContexts,
+  HeapNativeStatistics,
+  HeapNode,
+  HeapNodeFilterName,
+  HeapObject,
+  HeapPathLimitsReached,
+  HeapQueryOptions,
+  HeapRetainingEdge,
+  HeapRetainingPathOptions,
+  HeapRetainingPaths,
+  HeapSnapshot,
+  HeapSnapshotConstructor,
+  HeapStatistics,
+  HeapSummaryReport,
+  HeapV8Statistics,
+  LeakOptions,
+  LeakReport,
+  LeakedClass,
   Locator,
+  LongTask,
+  MainThreadCategory,
   Page,
+  PageAuditItem,
+  PageAuditResult,
+  PageQualityCategory,
+  PageQualityOptions,
+  PageQualityReport,
+  PageQualityScores,
+  PageQualitySummary,
+  PerformanceInsight,
+  PerformanceInsightCheck,
+  PerformanceInsightItem,
+  PerformanceMetrics,
+  PerformanceOptions,
+  PerformanceReport,
+  PerformanceRequestPhases,
+  PerformanceRequestSummary,
+  PerformanceScore,
   Request,
   Response,
   Route,
+  ScoreDisplayMode,
+  ScoringPreset,
+  ScriptBootup,
+  SimulatedMetrics,
+  TraceCoverageData,
 } from '@ferridriver/test';
 
 // ── Handler context ──────────────────────────────────────────────────
@@ -557,6 +628,11 @@ declare global {
     readonly test: TestType;
     /** The current one-time code for a base32 secret or an `otpauth://totp/` link. */
     totp(secret: string, options?: TotpOptions): string;
+    /** Analyse a Chrome performance trace into Core Web Vitals, Lighthouse scoring, and DevTools insights. */
+    analyzeTrace(
+      trace: string | Uint8Array | ArrayBuffer | Array<Record<string, unknown>> | { traceEvents: Array<Record<string, unknown>> },
+      options?: AnalyzeTraceOptions,
+    ): PerformanceReport;
   };
 
   /**
@@ -587,4 +663,10 @@ declare global {
   function chromium(options?: { transport?: 'pipe' | 'ws' }): BrowserType;
   function firefox(): BrowserType;
   function webkit(): BrowserType;
+  /** Analyse a Chrome performance trace into Core Web Vitals, Lighthouse scoring, and DevTools insights. */
+  function analyzeTrace(
+    trace: string | Uint8Array | ArrayBuffer | Array<Record<string, unknown>> | { traceEvents: Array<Record<string, unknown>> },
+    options?: AnalyzeTraceOptions,
+  ): PerformanceReport;
+  const HeapSnapshot: HeapSnapshotConstructor;
 }

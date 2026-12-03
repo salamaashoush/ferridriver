@@ -242,7 +242,7 @@ impl Analysis {
   /// The first edge of any type with this display name.
   fn edge_target_named(&self, ordinal: usize, name: &str) -> Option<usize> {
     (self.snapshot.first_edge_index[ordinal]..self.snapshot.first_edge_index[ordinal + 1])
-      .find(|&edge| self.edge_display_name(edge) == name)
+      .find(|&edge| self.with_edge_display_name(edge, |display| display == name))
       .and_then(|edge| self.snapshot.edge_target(edge).ok())
   }
 

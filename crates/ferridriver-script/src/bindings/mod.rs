@@ -89,6 +89,7 @@ pub use extensions::{
 pub use file_chooser::FileChooserJs;
 pub use frame::FrameJs;
 pub use frame_locator::FrameLocatorJs;
+pub use heap::HeapSnapshotJs;
 pub use http_client::{HttpClientJs, HttpResponseJs};
 pub use js_handle::JSHandleJs;
 pub use keyboard::KeyboardJs;
@@ -156,6 +157,7 @@ pub fn define_classes(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   Class::<BrowserTypeJs>::define(&g)?;
   Class::<browser_type::BrowserServerJs>::define(&g)?;
   Class::<FrameLocatorJs>::define(&g)?;
+  Class::<HeapSnapshotJs>::define(&g)?;
   Class::<crate::bindings::page::TouchscreenJs>::define(&g)?;
   // `Headers` / `Request` / `Response`, `DOMException`, `Event` /
   // `EventTarget`, `AbortController` / `AbortSignal`, the Streams

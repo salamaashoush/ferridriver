@@ -243,6 +243,24 @@ next response and never takes focus by itself: the page you were on stays curren
 you select another. Do not use `evaluate` or `run_script` to enumerate tabs — CDP \
 page-target mapping is only exposed via the `page` tool.\n\
 \n\
+== DIAGNOSTICS & AUDITING ==\n\
+Use `diagnostics` (one tool, 16 modes) for Lighthouse auditing, performance profiling, \
+accessibility, heap leak analysis, coverage, and log inspection:\n\
+- `diagnostics(type='audit')` — unified Lighthouse-style report (Performance, Accessibility, \
+Best Practices, SEO, Security) with `preset` ('mobile'|'desktop'), `categories`, \
+`include_coverage`, and `include_selector_stats`.\n\
+- `diagnostics(type='accessibility')` — axe-core audit with Lighthouse 0-100 Accessibility score.\n\
+- `diagnostics(type='page_quality')` — SEO, Best Practices, and Security header scores.\n\
+- `diagnostics(type='trace_start', auto_stop=true)` (1-call trace + Core Web Vitals + Lantern \
+projections), or manual `trace_start` -> `trace_stop`, then `diagnostics(type='trace_insight', \
+insight='<Key>' | 'waterfall')` for full item drill-down.\n\
+- `diagnostics(type='heap_summary' | 'heap_baseline' | 'heap_diff' | 'heap_query')` — compact \
+V8 heap stats, 1-call leak detection (growing classes + dominators + retaining paths + detached DOM), \
+and retaining-path / duplicate-string / detached-DOM queries.\n\
+- `diagnostics(type='console' | 'console_detail' | 'network' | 'network_detail')` — paginated \
+console/pageerror and network logs with full CDP stack traces, headers, timing, and bounded bodies.\n\
+- `diagnostics(type='coverage_start' | 'coverage_stop')` — JS & CSS unused code coverage.\n\
+\n\
 == SCRIPTING SAFETY ==\n\
 `run_script` runs in a sandboxed QuickJS runtime: no raw filesystem access (only \
 `fs.*` (Node) for source files + `artifacts.*` rooted at artifacts_root \

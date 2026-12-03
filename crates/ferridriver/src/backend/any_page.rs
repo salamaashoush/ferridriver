@@ -1097,6 +1097,39 @@ impl AnyPage {
     }
   }
 
+  // ── CPU profiling ──
+
+  /// Start V8 CPU profiling (`Profiler.enable` + `Profiler.start`).
+  ///
+  /// # Errors
+  ///
+  /// Returns [`crate::error::FerriError::Unsupported`] on non-CDP backends, or
+  /// forwards any CDP protocol failure.
+  pub async fn start_cpu_profile(&self) -> Result<()> {
+    match self {
+      Self::Cdp(p) => p.start_cpu_profile().await,
+      Self::WebKit(_) | Self::Bidi(_) | Self::WebDriver(_) => Err(crate::error::FerriError::unsupported(
+        "CPU profiling is V8-only and only available on Chromium (CDP backends)",
+      )),
+    }
+  }
+
+  /// Stop V8 CPU profiling (`Profiler.stop` + `Profiler.disable`) and return
+  /// the V8 `Profiler.Profile` JSON object.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`crate::error::FerriError::Unsupported`] on non-CDP backends, or
+  /// forwards any CDP protocol failure.
+  pub async fn stop_cpu_profile(&self) -> Result<serde_json::Value> {
+    match self {
+      Self::Cdp(p) => p.stop_cpu_profile().await,
+      Self::WebKit(_) | Self::Bidi(_) | Self::WebDriver(_) => Err(crate::error::FerriError::unsupported(
+        "CPU profiling is V8-only and only available on Chromium (CDP backends)",
+      )),
+    }
+  }
+
   // ── Tracing ──
 
   /// # Errors
@@ -1104,6 +1137,22 @@ impl AnyPage {
   /// Forwards the error of the active backend's `start_tracing`.
   pub async fn start_tracing(&self, categories: Option<&[String]>) -> Result<()> {
     page_dispatch!(self, start_tracing(categories))
+  }
+
+  /// End the trace and return the raw UTF-8 Chrome trace JSON bytes directly
+  /// from the CDP IO stream without DOM-parsing into `serde_json::Value`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`crate::error::FerriError::Unsupported`] on non-CDP backends, or
+  /// forwards the CDP tracing error.
+  pub async fn stop_tracing_raw(&self) -> Result<Vec<u8>> {
+    match self {
+      Self::Cdp(p) => p.stop_tracing_raw().await,
+      Self::WebKit(_) | Self::Bidi(_) | Self::WebDriver(_) => Err(crate::error::FerriError::unsupported(
+        "Performance tracing is Chromium-only (CDP backends)",
+      )),
+    }
   }
 
   /// # Errors

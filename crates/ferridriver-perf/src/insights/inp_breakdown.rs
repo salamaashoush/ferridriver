@@ -36,21 +36,9 @@ pub fn run(interactions: &[Interaction]) -> Insight {
   };
 
   let items = vec![
-    Item {
-      label: "Input delay".into(),
-      value: worst.input_delay_ms,
-      unit: "ms",
-    },
-    Item {
-      label: "Processing duration".into(),
-      value: worst.processing_ms,
-      unit: "ms",
-    },
-    Item {
-      label: "Presentation delay".into(),
-      value: worst.presentation_delay_ms,
-      unit: "ms",
-    },
+    Item::new("Input delay", worst.input_delay_ms, "ms"),
+    Item::new("Processing duration", worst.processing_ms, "ms"),
+    Item::new("Presentation delay", worst.presentation_delay_ms, "ms"),
   ];
 
   let total = worst.duration_ms();

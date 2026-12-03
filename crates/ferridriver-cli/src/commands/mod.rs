@@ -4,6 +4,7 @@
 //! so adding a command means adding a file and one arm rather than growing a
 //! single function past the point anyone can read it.
 
+pub(crate) mod audit;
 pub(crate) mod bdd;
 pub(crate) mod bootstrap;
 pub(crate) mod browser;
@@ -73,6 +74,7 @@ pub(crate) async fn dispatch(
     cli::Command::Doctor(doctor_args) => Box::pin(config::doctor::run(startup, contributed, doctor_args)).await,
     cli::Command::Ext(ext_args) => Box::pin(ext::run(config, ext_args)).await,
     cli::Command::Trace(trace_args) => Box::pin(trace::run(&config, trace_args)).await,
+    cli::Command::Audit(audit_args) => Box::pin(audit::run(config, audit_args)).await,
     cli::Command::MergeReports(merge_args) => Box::pin(merge::run(config, merge_args)).await,
     cli::Command::Upgrade(upgrade_args) => Box::pin(upgrade::run(upgrade_args)).await,
     cli::Command::Completions(completions_args) => completions::run(&completions_args),

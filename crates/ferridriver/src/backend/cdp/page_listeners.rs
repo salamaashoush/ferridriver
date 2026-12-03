@@ -152,7 +152,7 @@ impl CdpPage {
     } else {
       payload.kind
     };
-    let arg_backings = payload
+    let arg_backings: Vec<_> = payload
       .args
       .iter()
       .map(|arg| {
@@ -162,21 +162,23 @@ impl CdpPage {
       })
       .collect();
     let location = cdp_stack_trace_to_location(payload.stack_trace.as_ref());
+    let stack_trace = parse_cdp_stack_frames(payload.stack_trace.as_ref());
     let timestamp = f64_to_u64_saturating(payload.timestamp);
 
-    crate::backend::shared_page::dispatch_console_event(
-      page_backref,
-      console_log,
-      emitter,
-      crate::backend::shared_page::ConsoleEventInput {
-        kind: type_str,
-        explicit_text: None,
-        arg_backings,
-        location,
-        timestamp,
-      },
-    )
-    .await;
+    let Some(page) = page_backref.upgrade() else {
+      return;
+    };
+    let args: Vec<crate::js_handle::JSHandle> = arg_backings
+      .into_iter()
+      .map(|(backing, is_node)| crate::js_handle::JSHandle::from_backing(Arc::clone(&page), backing, is_node))
+      .collect();
+    let msg = ConsoleMessage::new_with_stack_trace(&page, type_str, None, args, location, timestamp, stack_trace);
+    crate::state::push_capped(
+      &mut *console_log.write().await,
+      msg.clone(),
+      crate::state::CONSOLE_LOG_CAP,
+    );
+    emitter.emit(crate::events::PageEvent::Console(msg));
   }
 
   /// Translate `Runtime.exceptionThrown` into [`crate::events::PageEvent::PageError`]
@@ -858,5 +860,73 @@ impl CdpPage {
       },
       _ => {},
     }
+  }
+}
+
+/// Extract CDP `Runtime.StackTrace` `callFrames` (including optional async
+/// `parent` traces, capped at 64 frames) into [`crate::console_message::ConsoleStackFrame`]s.
+fn parse_cdp_stack_frames(stack: Option<&serde_json::Value>) -> Vec<crate::console_message::ConsoleStackFrame> {
+  const MAX_FRAMES: usize = 64;
+  let mut frames = Vec::new();
+  let mut current = stack;
+  while let Some(trace) = current {
+    if let Some(call_frames) = trace.get("callFrames").and_then(serde_json::Value::as_array) {
+      for frame in call_frames {
+        if frames.len() >= MAX_FRAMES {
+          return frames;
+        }
+        frames.push(crate::console_message::ConsoleStackFrame {
+          function_name: frame
+            .get("functionName")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+          url: frame
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+          line_number: frame
+            .get("lineNumber")
+            .and_then(serde_json::Value::as_u64)
+            .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
+          column_number: frame
+            .get("columnNumber")
+            .and_then(serde_json::Value::as_u64)
+            .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
+        });
+      }
+    }
+    current = trace.get("parent");
+  }
+  frames
+}
+
+#[cfg(test)]
+mod stack_frame_tests {
+  use super::parse_cdp_stack_frames;
+
+  #[test]
+  fn parses_call_frames_and_async_parent_stack() {
+    let payload = serde_json::json!({
+      "callFrames": [
+        { "functionName": "inner", "url": "https://example.test/a.js", "lineNumber": 10, "columnNumber": 2 },
+        { "functionName": "", "url": "https://example.test/a.js", "lineNumber": 25, "columnNumber": 0 }
+      ],
+      "parent": {
+        "callFrames": [
+          { "functionName": "onClick", "url": "https://example.test/ui.js", "lineNumber": 7, "columnNumber": 4 }
+        ]
+      }
+    });
+    let frames = parse_cdp_stack_frames(Some(&payload));
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0].function_name, "inner");
+    assert_eq!(frames[0].url, "https://example.test/a.js");
+    assert_eq!(frames[0].line_number, 10);
+    assert_eq!(frames[0].column_number, 2);
+    assert_eq!(frames[2].function_name, "onClick");
+    assert_eq!(frames[2].line_number, 7);
+    assert_eq!(parse_cdp_stack_frames(None), []);
   }
 }

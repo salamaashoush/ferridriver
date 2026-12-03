@@ -5,6 +5,7 @@ mod audits;
 mod navigation;
 
 pub(crate) use actions::*;
+pub use audits::analyze_trace;
 pub(crate) use audits::*;
 pub(crate) use navigation::*;
 

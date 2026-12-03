@@ -62,11 +62,7 @@ pub fn run(requests: &[NetworkRequest], lantern: Option<&crate::lantern::Context
 
   let mut items: Vec<Item> = flagged
     .into_iter()
-    .map(|(origin, count)| Item {
-      label: origin,
-      value: crate::units::len_to_f64(count),
-      unit: "requests",
-    })
+    .map(|(origin, count)| Item::new(origin.clone(), crate::units::len_to_f64(count), "requests").with_url(origin))
     .collect();
   let savings = lantern.map(|context| context.savings_from_multiplexing(&flagged_urls));
   items.sort_by(|a, b| b.value.total_cmp(&a.value));

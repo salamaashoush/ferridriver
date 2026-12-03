@@ -668,30 +668,67 @@ impl CdpPage {
       .transport
       .tap_event_methods(&["HeapProfiler.addHeapSnapshotChunk"], self.session_id.as_deref());
 
-    self
-      .cmd("HeapProfiler.enable", super::super::empty_params())
-      .await
-      .map_err(|e| map_cdp_unsupported(e, "heap snapshots need Chromium"))?;
-    self
-      .cmd("HeapProfiler.collectGarbage", super::super::empty_params())
-      .await?;
-
-    self
-      .cmd(
-        "HeapProfiler.takeHeapSnapshot",
-        serde_json::json!({ "reportProgress": false }),
-      )
-      .await?;
-
-    // Every chunk precedes the command's reply on one connection, so by
-    // the time that reply has been awaited they are all in the channel
-    // and draining what is queued is draining all of it.
-    let mut snapshot = String::new();
-    while let Ok(event) = rx.try_recv() {
-      if let Some(chunk) = event.pointer("/params/chunk").and_then(|v| v.as_str()) {
-        snapshot.push_str(chunk);
+    // Drain chunks concurrently as they arrive on the wire so large snapshots
+    // (200+ MB) are appended directly into a single String instead of queuing
+    // hundreds of megabytes of `serde_json::Value` trees in the unbounded mpsc.
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+    let drainer = tokio::spawn(async move {
+      let mut snapshot = String::new();
+      loop {
+        tokio::select! {
+          biased;
+          maybe_event = rx.recv() => {
+            match maybe_event {
+              Some(event) => {
+                if let Some(chunk) = event.pointer("/params/chunk").and_then(serde_json::Value::as_str) {
+                  snapshot.push_str(chunk);
+                }
+              },
+              None => break,
+            }
+          },
+          _ = &mut done_rx => {
+            // Every chunk preceded the `takeHeapSnapshot` reply on the single
+            // connection, so any chunks not yet polled are already queued.
+            while let Ok(event) = rx.try_recv() {
+              if let Some(chunk) = event.pointer("/params/chunk").and_then(serde_json::Value::as_str) {
+                snapshot.push_str(chunk);
+              }
+            }
+            break;
+          },
+        }
       }
+      snapshot
+    });
+
+    let cmd_result: Result<()> = async {
+      self
+        .cmd("HeapProfiler.enable", super::super::empty_params())
+        .await
+        .map_err(|e| map_cdp_unsupported(e, "heap snapshots need Chromium"))?;
+      self
+        .cmd("HeapProfiler.collectGarbage", super::super::empty_params())
+        .await?;
+      self
+        .cmd(
+          "HeapProfiler.takeHeapSnapshot",
+          serde_json::json!({ "reportProgress": false }),
+        )
+        .await?;
+      Ok(())
     }
+    .await;
+
+    if let Err(err) = cmd_result {
+      drainer.abort();
+      return Err(err);
+    }
+
+    let _ = done_tx.send(());
+    let snapshot = drainer
+      .await
+      .map_err(|e| crate::error::FerriError::backend(format!("heap snapshot drainer failed: {e}")))?;
     if snapshot.is_empty() {
       return Err(crate::error::FerriError::backend(
         "HeapProfiler.takeHeapSnapshot sent no data",
@@ -700,18 +737,58 @@ impl CdpPage {
     Ok(snapshot)
   }
 
+  // ---- CPU profiling ----
+
+  /// Start V8 CPU profiling (`Profiler.enable` + `Profiler.start`).
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if Chrome rejects `Profiler.enable` or `Profiler.start`,
+  /// the target has closed, or the command outlives its time budget.
+  pub async fn start_cpu_profile(&self) -> Result<()> {
+    self
+      .cmd("Profiler.enable", super::super::empty_params())
+      .await
+      .map_err(|e| map_cdp_unsupported(e, "CPU profiling needs Chromium"))?;
+    self
+      .cmd("Profiler.start", super::super::empty_params())
+      .await
+      .map_err(|e| map_cdp_unsupported(e, "CPU profiling needs Chromium"))?;
+    Ok(())
+  }
+
+  /// Stop V8 CPU profiling (`Profiler.stop` + `Profiler.disable`) and return
+  /// the V8 `Profiler.Profile` JSON payload.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if Chrome rejects `Profiler.stop`, returns no `profile`
+  /// object, the target has closed, or the command outlives its time budget.
+  pub async fn stop_cpu_profile(&self) -> Result<serde_json::Value> {
+    let stop_result = self.cmd("Profiler.stop", super::super::empty_params()).await;
+    let _ = self.cmd("Profiler.disable", super::super::empty_params()).await;
+    let mut result = stop_result?;
+    if let Some(profile) = result.as_object_mut().and_then(|map| map.remove("profile")) {
+      return Ok(profile);
+    }
+    Err(FerriError::protocol("Profiler.stop", "missing profile in response"))
+  }
+
   // ---- Tracing ----
 
   fn parse_trace_events(bytes: &[u8]) -> Result<Vec<serde_json::Value>> {
     let value: serde_json::Value = serde_json::from_slice(bytes)
       .map_err(|error| FerriError::protocol("Tracing", format!("invalid trace stream: {error}")))?;
-    if let Some(events) = value.get("traceEvents").and_then(serde_json::Value::as_array) {
-      return Ok(events.clone());
+    match value {
+      serde_json::Value::Object(mut map) => {
+        if let Some(serde_json::Value::Array(events)) = map.remove("traceEvents") {
+          return Ok(events);
+        }
+        Err(FerriError::protocol("Tracing", "trace stream has no traceEvents array"))
+      },
+      serde_json::Value::Array(events) => Ok(events),
+      _ => Err(FerriError::protocol("Tracing", "trace stream has no traceEvents array")),
     }
-    if let Some(events) = value.as_array() {
-      return Ok(events.clone());
-    }
-    Err(FerriError::protocol("Tracing", "trace stream has no traceEvents array"))
   }
 
   /// # Errors
@@ -738,11 +815,12 @@ impl CdpPage {
     Ok(())
   }
 
-  /// End the trace and return every event Chrome recorded.
+  /// End the trace and return the raw UTF-8 Chrome trace JSON bytes directly
+  /// from the CDP IO stream without parsing into `serde_json::Value`.
   ///
   /// The tap is installed BEFORE `Tracing.end` because Chrome announces the
   /// stream handle on the event channel while the command response is in
-  /// flight. The stream is then consumed with IO.read, matching the
+  /// flight. The stream is then consumed with `IO.read`, matching the
   /// `ReturnAsStream` path used by Playwright.
   ///
   /// # Errors
@@ -750,7 +828,7 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Tracing.end`, the target has closed, or the command outlives its
   /// time budget. Also fails when `Tracing.tracingComplete` does not arrive within 30 seconds or names no
   /// stream, or the stream cannot be read.
-  pub async fn stop_tracing(&self) -> Result<Vec<serde_json::Value>> {
+  pub async fn stop_tracing_raw(&self) -> Result<Vec<u8>> {
     let mut rx = self
       .transport
       .tap_event_methods(&["Tracing.tracingComplete"], self.session_id.as_deref());
@@ -766,7 +844,17 @@ impl CdpPage {
       .and_then(serde_json::Value::as_str)
       .ok_or_else(|| FerriError::protocol("Tracing.tracingComplete", "missing stream handle"))?;
 
-    let trace = recording::read_stream(&self.transport, self.session_id.as_deref(), stream).await?;
+    recording::read_stream(&self.transport, self.session_id.as_deref(), stream).await
+  }
+
+  /// End the trace and return every event Chrome recorded.
+  ///
+  /// # Errors
+  ///
+  /// Same as [`Self::stop_tracing_raw`], plus [`FerriError::Protocol`] when the
+  /// stream does not contain a valid `traceEvents` array.
+  pub async fn stop_tracing(&self) -> Result<Vec<serde_json::Value>> {
+    let trace = self.stop_tracing_raw().await?;
     Self::parse_trace_events(&trace)
   }
 
@@ -828,5 +916,34 @@ impl CdpPage {
         object_id: Some(Arc::from(object_id)),
       })),
     }))
+  }
+}
+
+#[cfg(test)]
+mod trace_parse_tests {
+  use super::CdpPage;
+
+  #[test]
+  fn parse_trace_events_moves_trace_events_from_object_envelope() {
+    let raw = br#"{"metadata":{"cpu":8},"traceEvents":[{"name":"RunTask","ph":"X","ts":100},{"name":"Paint","ph":"X","ts":200}]}"#;
+    let events = CdpPage::parse_trace_events(raw).expect("object trace stream");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["name"], "RunTask");
+    assert_eq!(events[1]["name"], "Paint");
+  }
+
+  #[test]
+  fn parse_trace_events_moves_bare_array() {
+    let raw = br#"[{"name":"Layout","ph":"X","ts":42}]"#;
+    let events = CdpPage::parse_trace_events(raw).expect("array trace stream");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["name"], "Layout");
+  }
+
+  #[test]
+  fn parse_trace_events_rejects_missing_or_invalid_payloads() {
+    assert!(CdpPage::parse_trace_events(br#"{"metadata":{}}"#).is_err());
+    assert!(CdpPage::parse_trace_events(br#"{"traceEvents":"not-an-array"}"#).is_err());
+    assert!(CdpPage::parse_trace_events(b"not json").is_err());
   }
 }

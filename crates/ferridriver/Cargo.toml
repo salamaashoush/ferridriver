@@ -14,8 +14,13 @@ categories.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["audit"]
+audit = ["dep:ferridriver-perf"]
+
 [dependencies]
 ferridriver-heap = { workspace = true }
+ferridriver-perf = { workspace = true, optional = true }
 tokio = { workspace = true }
 pin-project-lite = "0.2"
 serde = { workspace = true }

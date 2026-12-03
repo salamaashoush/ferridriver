@@ -29,6 +29,7 @@ fn meta(name: &str, content: &str) -> Meta {
     content: content.into(),
     selector: format!("meta[name={name}]"),
     snippet: format!("<meta name=\"{name}\" content=\"{content}\">"),
+    ..Meta::default()
   }
 }
 
@@ -220,6 +221,9 @@ fn a_stretched_image_fails_and_a_letterboxed_one_does_not() {
     }),
     object_fit: "fill".into(),
     rendering: "auto".into(),
+    selector: "img.hero".into(),
+    snippet: "<img class=\"hero\" src=\"https://example.com/a.png\">".into(),
+    ..Image::default()
   };
   let of = |image: Image| {
     image_aspect_ratio(&Artifacts {
@@ -251,6 +255,9 @@ fn an_image_smaller_than_it_is_drawn_fails_once_it_is_on_screen() {
       }),
       object_fit: "fill".into(),
       rendering: "auto".into(),
+      selector: "img.lowres".into(),
+      snippet: "<img class=\"lowres\" src=\"https://example.com/a.png\">".into(),
+      ..Image::default()
     }],
     viewport: Viewport {
       inner_width: 800.0,
@@ -415,6 +422,7 @@ fn only_narrows_the_run_and_an_empty_list_runs_everything() {
     &Artifacts::default(),
     &PageQualityOptions {
       only: vec!["doctype".into()],
+      ..PageQualityOptions::default()
     },
   );
   assert_eq!(one.audits.len(), 1);
@@ -594,4 +602,951 @@ fn robots_txt_sits_at_the_origin_root_or_nowhere() {
   assert_eq!(robots_txt_url("about:blank"), None);
   assert_eq!(robots_txt_url("data:text/html,<p>x</p>"), None);
   assert_eq!(robots_txt_url("not a url"), None);
+}
+
+// ── Bug fix regression tests (7 verified edge cases) ────────────────────
+
+#[test]
+fn bug1_link_text_case_insensitive_lang_and_whitespace_nofollow() {
+  // Uppercase & underscore language tags must still resolve to their table.
+  let mut en_upper = anchor("/next", &["href"]);
+  en_upper.href = "https://example.com/next".into();
+  en_upper.text = "Click Here".into();
+  en_upper.text_lang = Some("EN_US".into());
+  assert!(link_text_is_non_descriptive(&en_upper, "https://example.com/"));
+
+  let mut de_upper = anchor("/next", &["href"]);
+  de_upper.href = "https://example.com/next".into();
+  de_upper.text = "Hier Klicken".into();
+  de_upper.text_lang = Some("DE-DE".into());
+  assert!(link_text_is_non_descriptive(&de_upper, "https://example.com/"));
+
+  // Tokenized rel check: `my-nofollow` is NOT `nofollow`; `noopener NOFOLLOW` IS.
+  let mut fake_nofollow = anchor("/next", &["href", "rel"]);
+  fake_nofollow.href = "https://example.com/next".into();
+  fake_nofollow.text = "here".into();
+  fake_nofollow.rel = "my-nofollow".into();
+  assert!(link_text_is_non_descriptive(&fake_nofollow, "https://example.com/"));
+
+  let mut real_nofollow = anchor("/next", &["href", "rel"]);
+  real_nofollow.href = "https://example.com/next".into();
+  real_nofollow.text = "here".into();
+  real_nofollow.rel = "noopener\tNOFOLLOW".into();
+  assert!(!link_text_is_non_descriptive(&real_nofollow, "https://example.com/"));
+}
+
+#[test]
+fn bug2_is_crawlable_case_insensitive_bot_prefix_and_multiple_meta_tags() {
+  // All 5 bots blocked using lowercase/mixed-case prefixes in X-Robots-Tag.
+  let headers = vec![
+    header("X-Robots-Tag", "noindex"),
+    header("X-Robots-Tag", "googlebot: noindex"),
+    header("X-Robots-Tag", "BINGBOT: none"),
+    header("X-Robots-Tag", "duckduckbot: noindex"),
+    header("X-Robots-Tag", "ARCHIVE.ORG_BOT: noindex"),
+  ];
+  let report = crawlable(&served(200, headers));
+  assert!(!report.passed);
+
+  // Only lowercase `googlebot: noindex` while others are blocked by meta:
+  // previously `googlebot` failed to match `Googlebot` and passed erroneously!
+  let mut mixed = served(200, vec![header("X-Robots-Tag", "googlebot: noindex")]);
+  mixed.metas = vec![meta("robots", "noindex"), meta("googlebot", "index")];
+  assert!(
+    !crawlable(&mixed).passed,
+    "lowercase googlebot header must block Googlebot even when meta allows it"
+  );
+
+  // Multiple `<meta name="robots">` tags: second tag carrying `noindex` must not be missed.
+  let mut multi_robots = served(200, Vec::new());
+  multi_robots.metas = vec![meta("robots", "follow"), meta("robots", "noindex")];
+  let multi_report = crawlable(&multi_robots);
+  assert!(!multi_report.passed);
+  assert_eq!(multi_report.items.len(), 1);
+
+  // Multiple `<meta name="googlebot">` tags: second tag blocking Googlebot must be checked.
+  let mut multi_googlebot = served(200, Vec::new());
+  multi_googlebot.metas = vec![
+    meta("robots", "noindex"),
+    meta("googlebot", "follow"),
+    meta("googlebot", "noindex"),
+  ];
+  assert!(!crawlable(&multi_googlebot).passed);
+}
+
+#[test]
+fn bug3_crawlable_anchors_case_insensitive_schemes() {
+  assert!(!anchor_is_uncrawlable(
+    &anchor("MAILTO:info@example.com", &["href"]),
+    "https://example.com/"
+  ));
+  assert!(anchor_is_uncrawlable(
+    &anchor("FILE:///etc/passwd", &["href"]),
+    "https://example.com/"
+  ));
+  let mut js_upper = anchor("JAVASCRIPT:VOID(0)", &["href"]);
+  js_upper.href = "javascript:void(0)".into();
+  assert!(anchor_is_uncrawlable(&js_upper, "https://example.com/"));
+  assert!(is_javascript_void("JavaScript:Void(0)"));
+}
+
+#[test]
+fn bug4_canonical_rel_tokens_http_link_query_root_and_not_applicable() {
+  // Multi-token / whitespace-padded rel.
+  let multi_rel = canonical(&Artifacts {
+    links: vec![link(
+      "  Canonical   prev ",
+      "https://example.com/page",
+      "https://example.com/page",
+    )],
+    url: "https://example.com/page".into(),
+    ..Artifacts::default()
+  });
+  assert!(multi_rel.passed);
+  assert_eq!(multi_rel.score_display_mode, ScoreDisplayMode::Binary);
+  assert_eq!(multi_rel.score, Some(1.0));
+
+  // HTTP `Link: <url>; rel="canonical"` header (conflict with HTML link caught).
+  let mut http_canonical = served(
+    200,
+    vec![header("Link", "<https://example.com/other>; rel=\"canonical\"")],
+  );
+  http_canonical.links = vec![link(
+    "canonical",
+    "https://example.com/page",
+    "https://example.com/page",
+  )];
+  let conflict = canonical(&http_canonical);
+  assert!(!conflict.passed);
+  assert!(conflict.explanation.unwrap_or_default().contains("conflicting"));
+
+  // HTTP `Link: <url>; rel="canonical"` alone passes as Binary.
+  let http_only = served(
+    200,
+    vec![header("Link", "<https://example.com/page>; rel=\"canonical\"")],
+  );
+  let http_ok = canonical(&http_only);
+  assert!(http_ok.passed);
+  assert_eq!(http_ok.score_display_mode, ScoreDisplayMode::Binary);
+
+  // Subpage pointing to root WITH query string is NOT a domain-root error.
+  let root_with_query = canonical(&Artifacts {
+    links: vec![link(
+      "canonical",
+      "https://example.com/?page=2",
+      "https://example.com/?page=2",
+    )],
+    url: "https://example.com/deep/page".into(),
+    ..Artifacts::default()
+  });
+  assert!(root_with_query.passed);
+
+  // Missing canonical is NotApplicable (excluded from SEO denominator, passed=true).
+  let absent = canonical(&Artifacts {
+    url: "https://example.com/page".into(),
+    ..Artifacts::default()
+  });
+  assert!(absent.passed);
+  assert_eq!(absent.score_display_mode, ScoreDisplayMode::NotApplicable);
+  assert_eq!(absent.score, None);
+}
+
+#[test]
+fn bug5_images_emit_selectors_and_gather_preserves_width_srcset() {
+  let stretched = image_aspect_ratio(&Artifacts {
+    images: vec![Image {
+      src: "https://example.com/a.png".into(),
+      displayed_width: 200.0,
+      displayed_height: 200.0,
+      natural_dimensions: Some(Dimensions {
+        width: 400.0,
+        height: 100.0,
+      }),
+      object_fit: "fill".into(),
+      rendering: "auto".into(),
+      selector: "#hero-img".into(),
+      snippet: "<img id=\"hero-img\" src=\"a.png\">".into(),
+      ..Image::default()
+    }],
+    ..Artifacts::default()
+  });
+  assert!(!stretched.passed);
+  assert_eq!(stretched.items.len(), 1);
+  assert_eq!(stretched.items[0].selector, "#hero-img");
+  assert_eq!(stretched.items[0].snippet, "<img id=\"hero-img\" src=\"a.png\">");
+
+  let low_res = image_size_responsive(&Artifacts {
+    images: vec![Image {
+      src: "https://example.com/a.png".into(),
+      srcset: "https://example.com/a.png 640w".into(),
+      displayed_width: 200.0,
+      displayed_height: 200.0,
+      client_rect: Rect {
+        top: 0.0,
+        bottom: 200.0,
+        left: 0.0,
+        right: 200.0,
+      },
+      natural_dimensions: Some(Dimensions {
+        width: 100.0,
+        height: 100.0,
+      }),
+      object_fit: "fill".into(),
+      rendering: "auto".into(),
+      selector: "main > img.banner".into(),
+      snippet: "<img class=\"banner\">".into(),
+      ..Image::default()
+    }],
+    viewport: Viewport {
+      inner_width: 800.0,
+      inner_height: 600.0,
+      device_pixel_ratio: 1.0,
+    },
+    ..Artifacts::default()
+  });
+  assert!(!low_res.passed);
+  assert_eq!(low_res.items[0].selector, "main > img.banner");
+  assert_eq!(low_res.items[0].snippet, "<img class=\"banner\">");
+
+  let js = gather_source();
+  assert!(js.contains("DENSITY_SRCSET_RE"));
+  assert!(js.contains("selector: selectorFor(img)"));
+}
+
+#[test]
+fn bug6_gather_supports_shadow_dom_and_guards_clipboard_event() {
+  let js = gather_source();
+  assert!(js.contains("queryAllDeep"));
+  assert!(js.contains("shadowRoot"));
+  assert!(js.contains("NON_PASTEABLE_TYPES"));
+  assert!(js.contains("try {"));
+  assert!(js.contains("ClipboardEvent"));
+  assert!(js.contains("!el.disabled"));
+}
+
+#[test]
+fn legacy_artifact_json_deserializes_with_defaults() {
+  let legacy = r#"{
+    "doctype": null,
+    "metas": [{"name": "description", "content": "hello"}],
+    "anchors": [],
+    "images": [{
+      "src": "https://example.com/a.png",
+      "srcset": "",
+      "displayedWidth": 100,
+      "displayedHeight": 100,
+      "clientRect": {"top": 0, "bottom": 100, "left": 0, "right": 100},
+      "naturalDimensions": {"width": 100, "height": 100},
+      "objectFit": "fill",
+      "rendering": "auto"
+    }],
+    "inputs": [],
+    "links": [],
+    "viewport": {"innerWidth": 800, "innerHeight": 600, "devicePixelRatio": 1},
+    "url": "https://example.com/"
+  }"#;
+  let parsed = parse_artifacts(legacy).expect("legacy payload should deserialize cleanly");
+  assert_eq!(parsed.document_title, "");
+  assert_eq!(parsed.console_errors, [] as [ConsoleErrorArtifact; 0]);
+  assert_eq!(parsed.subresource_urls, [] as [String; 0]);
+  assert_eq!(parsed.structured_data, [] as [StructuredDataArtifact; 0]);
+  assert_eq!(parsed.images[0].selector, "");
+  assert!(!parsed.images[0].has_alt);
+}
+
+// ── New SEO audits (+5) ─────────────────────────────────────────────────
+
+#[test]
+fn document_title_requires_non_empty_trimmed_text() {
+  assert!(!document_title(&Artifacts::default()).passed);
+  assert!(
+    !document_title(&Artifacts {
+      document_title: "   \n\t  ".into(),
+      ..Artifacts::default()
+    })
+    .passed
+  );
+  let ok = document_title(&Artifacts {
+    document_title: "Ferridriver Docs".into(),
+    ..Artifacts::default()
+  });
+  assert!(ok.passed);
+  assert_eq!(ok.score, Some(1.0));
+}
+
+#[test]
+fn image_alt_flags_missing_alt_and_skips_decorative_or_hidden_images() {
+  let missing = Image {
+    src: "https://example.com/a.png".into(),
+    selector: "img.missing".into(),
+    snippet: "<img class=\"missing\" src=\"a.png\">".into(),
+    has_alt: false,
+    ..Image::default()
+  };
+  let empty_alt = Image {
+    src: "https://example.com/b.png".into(),
+    has_alt: true,
+    alt: String::new(),
+    ..Image::default()
+  };
+  let presentation = Image {
+    src: "https://example.com/c.png".into(),
+    has_alt: false,
+    role: "presentation".into(),
+    ..Image::default()
+  };
+  let role_none = Image {
+    src: "https://example.com/d.png".into(),
+    has_alt: false,
+    role: "none".into(),
+    ..Image::default()
+  };
+  let hidden = Image {
+    src: "https://example.com/e.png".into(),
+    has_alt: false,
+    aria_hidden: true,
+    ..Image::default()
+  };
+
+  let fail = image_alt(&Artifacts {
+    images: vec![
+      missing,
+      empty_alt.clone(),
+      presentation.clone(),
+      role_none.clone(),
+      hidden.clone(),
+    ],
+    ..Artifacts::default()
+  });
+  assert!(!fail.passed);
+  assert_eq!(fail.items.len(), 1);
+  assert_eq!(fail.items[0].selector, "img.missing");
+
+  let pass = image_alt(&Artifacts {
+    images: vec![empty_alt, presentation, role_none, hidden],
+    ..Artifacts::default()
+  });
+  assert!(pass.passed);
+}
+
+#[test]
+fn hreflang_validates_codes_urls_and_http_link_headers() {
+  // ISO 639-1 list must remain sorted for binary_search.
+  assert!(crate::seo::ISO_639_1_CODES.windows(2).all(|w| w[0] < w[1]));
+
+  // NotApplicable when no hreflang links exist.
+  let na = hreflang(&Artifacts::default());
+  assert!(na.passed);
+  assert_eq!(na.score_display_mode, ScoreDisplayMode::NotApplicable);
+  assert_eq!(na.score, None);
+
+  // Valid HTML + HTTP Link hreflang entries.
+  let mut valid = served(
+    200,
+    vec![header(
+      "Link",
+      "<https://example.com/es>; rel=\"alternate\"; hreflang=\"es-419\", <https://example.com/>; rel=\"alternate\"; hreflang=\"x-default\"",
+    )],
+  );
+  valid.links = vec![
+    Link {
+      rel: "alternate".into(),
+      href_raw: "https://example.com/zh".into(),
+      href: "https://example.com/zh".into(),
+      hreflang: "zh-Hans-CN".into(),
+    },
+    Link {
+      rel: "alternate".into(),
+      href_raw: "https://example.com/en".into(),
+      href: "https://example.com/en".into(),
+      hreflang: "en-US".into(),
+    },
+  ];
+  let pass = hreflang(&valid);
+  assert!(pass.passed);
+  assert_eq!(pass.score_display_mode, ScoreDisplayMode::Binary);
+
+  // Invalid language code (`xx`), underscore (`en_US`), and relative URL (`/fr`).
+  let bad = hreflang(&Artifacts {
+    links: vec![
+      Link {
+        rel: "alternate".into(),
+        href_raw: "https://example.com/xx".into(),
+        href: "https://example.com/xx".into(),
+        hreflang: "xx".into(),
+      },
+      Link {
+        rel: "alternate".into(),
+        href_raw: "https://example.com/en".into(),
+        href: "https://example.com/en".into(),
+        hreflang: "en_US".into(),
+      },
+      Link {
+        rel: "alternate".into(),
+        href_raw: "/fr".into(),
+        href: "https://example.com/fr".into(),
+        hreflang: "fr".into(),
+      },
+    ],
+    ..Artifacts::default()
+  });
+  assert!(!bad.passed);
+  assert_eq!(bad.items.len(), 3);
+}
+
+#[test]
+fn robots_txt_validates_status_and_syntax() {
+  // Missing / 404 -> NotApplicable.
+  let missing = robots_txt(&Artifacts::default());
+  assert_eq!(missing.score_display_mode, ScoreDisplayMode::NotApplicable);
+
+  let not_found = robots_txt(&Artifacts {
+    robots_txt: Some(RobotsTxt {
+      status: Some(404),
+      content: None,
+    }),
+    ..Artifacts::default()
+  });
+  assert_eq!(not_found.score_display_mode, ScoreDisplayMode::NotApplicable);
+
+  // 5xx -> Fail.
+  let server_err = robots_txt(&Artifacts {
+    robots_txt: Some(RobotsTxt {
+      status: Some(503),
+      content: None,
+    }),
+    ..Artifacts::default()
+  });
+  assert!(!server_err.passed);
+  assert!(server_err.explanation.unwrap_or_default().contains("503"));
+
+  // Valid robots.txt -> Pass.
+  let ok = robots_txt(&Artifacts {
+    robots_txt: Some(RobotsTxt {
+      status: Some(200),
+      content: Some(
+        "# Comment\nUser-agent: *\nDisallow: /private\nAllow: /\nSitemap: https://example.com/sitemap.xml\n".into(),
+      ),
+    }),
+    ..Artifacts::default()
+  });
+  assert!(ok.passed);
+  assert_eq!(ok.score_display_mode, ScoreDisplayMode::Binary);
+
+  // Invalid directives: Disallow before User-agent, unknown directive, relative Sitemap, bad line.
+  let bad = robots_txt(&Artifacts {
+    robots_txt: Some(RobotsTxt {
+      status: Some(200),
+      content: Some("Disallow: /early\nUser-agent: *\nFoo-Bar: 123\nSitemap: /relative.xml\njust garbage\n".into()),
+    }),
+    ..Artifacts::default()
+  });
+  assert!(!bad.passed);
+  assert_eq!(bad.items.len(), 4);
+}
+
+#[test]
+fn structured_data_validates_json_ld_as_informative() {
+  let na = structured_data(&Artifacts::default());
+  assert_eq!(na.score_display_mode, ScoreDisplayMode::NotApplicable);
+
+  let ok = structured_data(&Artifacts {
+    structured_data: vec![StructuredDataArtifact {
+      kind: "json-ld".into(),
+      raw: r#"{"@context":"https://schema.org","@graph":[{"@type":"Organization","name":"Acme"}]}"#.into(),
+      ..StructuredDataArtifact::default()
+    }],
+    ..Artifacts::default()
+  });
+  assert!(ok.passed);
+  assert_eq!(ok.score_display_mode, ScoreDisplayMode::Informative);
+  assert_eq!(ok.score, None);
+
+  let broken = structured_data(&Artifacts {
+    structured_data: vec![
+      StructuredDataArtifact {
+        kind: "json-ld".into(),
+        raw: "{not valid json".into(),
+        ..StructuredDataArtifact::default()
+      },
+      StructuredDataArtifact {
+        kind: "json-ld".into(),
+        raw: r#"{"name":"Missing context and type"}"#.into(),
+        ..StructuredDataArtifact::default()
+      },
+    ],
+    ..Artifacts::default()
+  });
+  assert!(!broken.passed);
+  assert_eq!(broken.score_display_mode, ScoreDisplayMode::Informative);
+  assert_eq!(broken.items.len(), 3);
+}
+
+// ── New Best Practices audits (+4) ──────────────────────────────────────
+
+#[test]
+fn is_on_https_accepts_https_and_loopback_and_rejects_insecure_subresources() {
+  assert_eq!(
+    is_on_https(&Artifacts::default()).score_display_mode,
+    ScoreDisplayMode::NotApplicable
+  );
+
+  for safe in [
+    "https://example.com/app",
+    "http://localhost:3000/app",
+    "http://127.0.0.1:8080/page",
+    "http://[::1]:8080/page",
+  ] {
+    assert!(
+      is_on_https(&Artifacts {
+        url: safe.into(),
+        subresource_urls: vec![
+          "https://cdn.example.com/a.js".into(),
+          "http://localhost:3000/dev.js".into(),
+        ],
+        ..Artifacts::default()
+      })
+      .passed,
+      "{safe} should pass"
+    );
+  }
+
+  let insecure_page = is_on_https(&Artifacts {
+    url: "http://example.com/".into(),
+    ..Artifacts::default()
+  });
+  assert!(!insecure_page.passed);
+  assert_eq!(insecure_page.items.len(), 1);
+
+  let mixed_content = is_on_https(&Artifacts {
+    url: "https://example.com/".into(),
+    subresource_urls: vec![
+      "http://cdn.example.com/script.js".into(),
+      "http://cdn.example.com/script.js".into(), // deduplicated
+      "http://assets.example.com/img.png".into(),
+    ],
+    ..Artifacts::default()
+  });
+  assert!(!mixed_content.passed);
+  assert_eq!(mixed_content.items.len(), 2);
+}
+
+#[test]
+fn errors_in_console_fails_when_errors_are_present() {
+  assert!(errors_in_console(&Artifacts::default()).passed);
+
+  let fail = errors_in_console(&Artifacts {
+    console_errors: vec![ConsoleErrorArtifact {
+      message: "Uncaught TypeError: x is not a function".into(),
+      source: "javascript".into(),
+      url: "https://example.com/app.js".into(),
+    }],
+    ..Artifacts::default()
+  });
+  assert!(!fail.passed);
+  assert_eq!(fail.items.len(), 1);
+  assert!(fail.items[0].detail.contains("TypeError"));
+  assert_eq!(fail.items[0].snippet, "https://example.com/app.js");
+}
+
+#[test]
+fn charset_accepts_header_meta_charset_or_http_equiv() {
+  assert!(!charset(&Artifacts::default()).passed);
+
+  // Content-Type header
+  assert!(charset(&served(200, vec![header("Content-Type", "text/html; charset=utf-8")])).passed);
+
+  // <meta charset="utf-8">
+  assert!(
+    charset(&Artifacts {
+      metas: vec![Meta {
+        charset: "utf-8".into(),
+        ..Meta::default()
+      }],
+      ..Artifacts::default()
+    })
+    .passed
+  );
+
+  // <meta http-equiv="content-type" content="text/html; charset=UTF-8">
+  assert!(
+    charset(&Artifacts {
+      metas: vec![Meta {
+        http_equiv: "content-type".into(),
+        content: "text/html; charset=UTF-8".into(),
+        ..Meta::default()
+      }],
+      ..Artifacts::default()
+    })
+    .passed
+  );
+}
+
+#[test]
+fn viewport_validates_width_and_zoom_restrictions() {
+  assert!(!viewport(&Artifacts::default()).passed);
+
+  assert!(
+    viewport(&Artifacts {
+      metas: vec![meta("viewport", "width=device-width, initial-scale=1")],
+      ..Artifacts::default()
+    })
+    .passed
+  );
+
+  assert!(
+    viewport(&Artifacts {
+      metas: vec![meta("viewport", "width=device-width, maximum-scale=2.0")],
+      ..Artifacts::default()
+    })
+    .passed
+  );
+
+  // Missing width
+  assert!(
+    !viewport(&Artifacts {
+      metas: vec![meta("viewport", "initial-scale=1")],
+      ..Artifacts::default()
+    })
+    .passed
+  );
+
+  // Disables zoom via user-scalable=no
+  assert!(
+    !viewport(&Artifacts {
+      metas: vec![meta("viewport", "width=device-width, user-scalable=no")],
+      ..Artifacts::default()
+    })
+    .passed
+  );
+
+  // Disables zoom via maximum-scale < 2
+  assert!(
+    !viewport(&Artifacts {
+      metas: vec![meta(
+        "viewport",
+        "width=device-width, initial-scale=1, maximum-scale=1.5"
+      )],
+      ..Artifacts::default()
+    })
+    .passed
+  );
+}
+
+// ── Security header audits (+5) ─────────────────────────────────────────
+
+#[test]
+fn security_header_audits_evaluate_strong_weak_and_missing_headers() {
+  // Without main_document or CSP meta, all 5 are NotApplicable.
+  assert_eq!(
+    csp_xss(&Artifacts::default()).score_display_mode,
+    ScoreDisplayMode::NotApplicable
+  );
+  assert_eq!(
+    has_hsts(&Artifacts::default()).score_display_mode,
+    ScoreDisplayMode::NotApplicable
+  );
+  assert_eq!(
+    origin_isolation(&Artifacts::default()).score_display_mode,
+    ScoreDisplayMode::NotApplicable
+  );
+  assert_eq!(
+    clickjacking_mitigation(&Artifacts::default()).score_display_mode,
+    ScoreDisplayMode::NotApplicable
+  );
+  assert_eq!(
+    trusted_types_xss(&Artifacts::default()).score_display_mode,
+    ScoreDisplayMode::NotApplicable
+  );
+
+  // Fully hardened headers -> all 5 informative checks pass (security score = 100).
+  let hardened = served(
+    200,
+    vec![
+      header(
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; require-trusted-types-for 'script'",
+      ),
+      header(
+        "Strict-Transport-Security",
+        "max-age=63072000; includeSubDomains; preload",
+      ),
+      header("Cross-Origin-Opener-Policy", "same-origin"),
+    ],
+  );
+  assert!(csp_xss(&hardened).passed);
+  assert!(has_hsts(&hardened).passed);
+  assert!(origin_isolation(&hardened).passed);
+  assert!(clickjacking_mitigation(&hardened).passed);
+  assert!(trusted_types_xss(&hardened).passed);
+
+  let report = run(&hardened, &PageQualityOptions::default());
+  assert_eq!(report.scores.security, Some(100));
+
+  // Weak CSP (`unsafe-inline`, missing `object-src 'none'`, missing `base-uri`)
+  let weak_csp = csp_xss(&served(
+    200,
+    vec![header("Content-Security-Policy", "script-src 'self' 'unsafe-inline'")],
+  ));
+  assert!(!weak_csp.passed);
+  assert_eq!(weak_csp.score_display_mode, ScoreDisplayMode::Informative);
+  assert_eq!(weak_csp.items.len(), 3);
+
+  // CSP via `<meta http-equiv="Content-Security-Policy">` works for csp-xss & trusted-types,
+  // but does NOT satisfy clickjacking-mitigation (per CSP spec, frame-ancestors is ignored in meta).
+  let mut meta_csp = served(200, Vec::new());
+  meta_csp.metas = vec![Meta {
+    http_equiv: "content-security-policy".into(),
+    content: "script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'"
+      .into(),
+    ..Meta::default()
+  }];
+  assert!(csp_xss(&meta_csp).passed);
+  assert!(trusted_types_xss(&meta_csp).passed);
+  assert!(!clickjacking_mitigation(&meta_csp).passed);
+
+  // X-Frame-Options: SAMEORIGIN satisfies clickjacking-mitigation.
+  assert!(clickjacking_mitigation(&served(200, vec![header("X-Frame-Options", "SAMEORIGIN")])).passed);
+
+  // Short HSTS max-age / missing directives fail.
+  let weak_hsts = has_hsts(&served(200, vec![header("Strict-Transport-Security", "max-age=3600")]));
+  assert!(!weak_hsts.passed);
+  assert_eq!(weak_hsts.items.len(), 3);
+
+  // COOP `same-origin-allow-popups` passes; `unsafe-none` fails.
+  assert!(
+    origin_isolation(&served(
+      200,
+      vec![header(
+        "Cross-Origin-Opener-Policy",
+        "same-origin-allow-popups; report-to=\"default\""
+      )]
+    ))
+    .passed
+  );
+  assert!(!origin_isolation(&served(200, vec![header("Cross-Origin-Opener-Policy", "unsafe-none")])).passed);
+}
+
+// ── Scoring, Filtering, Budget, and Renderers ───────────────────────────
+
+#[test]
+fn weighted_category_scoring_and_filtering_options() {
+  // Clean HTTPS page with all binary audits passing and 2 of 5 security headers passing.
+  let mut clean = served(
+    200,
+    vec![
+      header("Content-Type", "text/html; charset=utf-8"),
+      header("Cross-Origin-Opener-Policy", "same-origin"),
+      header("X-Frame-Options", "DENY"),
+    ],
+  );
+  clean.doctype = Some(Doctype {
+    name: "html".into(),
+    public_id: String::new(),
+    system_id: String::new(),
+    document_compat_mode: "CSS1Compat".into(),
+  });
+  clean.document_title = "Example".into();
+  clean.metas = vec![
+    meta("description", "A clean page"),
+    meta("viewport", "width=device-width, initial-scale=1"),
+  ];
+
+  let report = run_with_options(&clean, &PageQualityOptions::default());
+  assert_eq!(report.scores.seo, Some(100));
+  assert_eq!(report.scores.best_practices, Some(100));
+  assert_eq!(report.scores.security, Some(40)); // 2 / 5 = 40%
+  assert!(
+    report.failures().is_empty(),
+    "informative warnings must not appear in failures()"
+  );
+  assert_eq!(report.warnings().len(), 3); // 3 missing security headers
+  assert!(report.summary.not_applicable >= 4); // canonical, hreflang, robots-txt, structured-data
+
+  // Failing `is-on-https` (weight 5) vs failing `doctype` (weight 1) changes Best Practices score proportionally.
+  let mut insecure = clean.clone();
+  insecure.url = "http://example.com/page".into();
+  insecure.main_document = Some(MainDocument {
+    url: "http://example.com/page".into(),
+    status_code: 200,
+    response_headers: vec![header("Content-Type", "text/html; charset=utf-8")],
+  });
+  let bp_only = run_with_options(
+    &insecure,
+    &PageQualityOptions {
+      categories: vec![AuditCategory::BestPractices],
+      include_not_applicable: false,
+      ..PageQualityOptions::default()
+    },
+  );
+  assert_eq!(bp_only.scores.seo, None);
+  // Binary BP weights: doctype(1) + charset(1) + viewport(1) + aspect(1) + responsive(1) + paste(1) + console(1) = 7 passing, is-on-https(5) failing => 7/12 = 58%
+  assert_eq!(bp_only.scores.best_practices, Some(58));
+  assert!(bp_only.by_category(AuditCategory::Seo).is_empty());
+  assert!(!bp_only.by_category(AuditCategory::BestPractices).is_empty());
+
+  // Exclude option removes specific audits; include_not_applicable=false strips N/A from `audits`.
+  let filtered = run_with_options(
+    &clean,
+    &PageQualityOptions {
+      exclude: vec!["doctype".into(), "has-hsts".into()],
+      include_not_applicable: false,
+      ..PageQualityOptions::default()
+    },
+  );
+  assert!(!filtered.audits.iter().any(|a| a.id == "doctype" || a.id == "has-hsts"));
+  assert!(
+    !filtered
+      .audits
+      .iter()
+      .any(|a| a.score_display_mode == ScoreDisplayMode::NotApplicable)
+  );
+  // Summary still records N/A count even when filtered out of `audits`.
+  assert!(filtered.summary.not_applicable >= 4);
+}
+
+#[test]
+fn options_helper_flags_main_document_and_robots_needs() {
+  let dom_only = PageQualityOptions {
+    only: vec!["doctype".into(), "document-title".into()],
+    ..PageQualityOptions::default()
+  };
+  assert!(!dom_only.needs_main_document());
+  assert!(!dom_only.needs_robots_txt());
+
+  let hsts_only = PageQualityOptions {
+    only: vec!["has-hsts".into()],
+    ..PageQualityOptions::default()
+  };
+  assert!(hsts_only.needs_main_document());
+  assert!(!hsts_only.needs_robots_txt());
+
+  let robots_only = PageQualityOptions {
+    only: vec!["robots-txt".into()],
+    ..PageQualityOptions::default()
+  };
+  assert!(robots_only.needs_robots_txt());
+}
+
+#[test]
+fn audit_budget_evaluates_all_thresholds() {
+  let budget = AuditBudget {
+    min_performance: Some(90),
+    min_accessibility: Some(95),
+    min_best_practices: Some(90),
+    min_seo: Some(90),
+    min_security: Some(80),
+    max_lcp_ms: Some(2500.0),
+    max_fcp_ms: Some(1800.0),
+    max_tbt_ms: Some(200.0),
+    max_cls: Some(0.1),
+    max_a11y_violations: Some(0),
+  };
+
+  let passing_scores = AuditScores {
+    performance: Some(95),
+    accessibility: Some(100),
+    best_practices: Some(92),
+    seo: Some(100),
+    security: Some(80),
+  };
+  let passing_metrics = AuditMetrics {
+    lcp_ms: Some(1800.0),
+    fcp_ms: Some(900.0),
+    tbt_ms: Some(50.0),
+    cls: Some(0.02),
+    a11y_violations: Some(0),
+  };
+  assert_eq!(
+    budget.evaluate(&passing_scores, &passing_metrics),
+    [] as [BudgetViolation; 0]
+  );
+
+  let failing_scores = AuditScores {
+    performance: Some(72),
+    accessibility: Some(88),
+    best_practices: Some(85),
+    seo: Some(80),
+    security: Some(40),
+  };
+  let failing_metrics = AuditMetrics {
+    lcp_ms: Some(3200.0),
+    fcp_ms: Some(2100.0),
+    tbt_ms: Some(450.0),
+    cls: Some(0.25),
+    a11y_violations: Some(3),
+  };
+  let violations = budget.evaluate(&failing_scores, &failing_metrics);
+  assert_eq!(violations.len(), 10);
+  assert!(violations.iter().any(|v| v.metric == "lcp" && v.actual == "3200ms"));
+  assert!(violations.iter().any(|v| v.metric == "cls" && v.actual == "0.250"));
+  assert!(
+    violations
+      .iter()
+      .any(|v| v.metric == "a11y-violations" && v.actual == "3")
+  );
+
+  // Unmeasured (`None`) metrics are skipped cleanly.
+  assert_eq!(
+    budget.evaluate(&AuditScores::default(), &AuditMetrics::default()),
+    [] as [BudgetViolation; 0]
+  );
+}
+
+#[test]
+fn markdown_terminal_and_html_renderers_produce_safe_structured_output() {
+  let mut artifacts = served(200, Vec::new());
+  artifacts.url = "https://example.com/<script>alert(1)</script>".into();
+  artifacts.console_errors = vec![
+    ConsoleErrorArtifact {
+      message: "err 1".into(),
+      source: "js".into(),
+      url: "https://example.com/a.js".into(),
+    },
+    ConsoleErrorArtifact {
+      message: "err 2".into(),
+      source: "js".into(),
+      url: "https://example.com/b.js".into(),
+    },
+  ];
+  let quality = run(&artifacts, &PageQualityOptions::default());
+
+  // Compact Markdown truncation at max_items_per_audit=1.
+  let md = quality.to_markdown(1);
+  assert!(md.contains("**Category Scores:**"));
+  assert!(md.contains("## Failures"));
+  assert!(md.contains("errors-in-console"));
+  assert!(md.contains("... and 1 more"));
+  assert!(md.contains("## Warnings & Security Advisories"));
+
+  let mut unified = AuditReport::from_quality(artifacts.url, quality);
+  unified.title = Some("Test <Title> & Co".into());
+  unified.scores.performance = Some(92);
+  unified.metrics.lcp_ms = Some(1950.0);
+  unified.metrics.cls = Some(0.05);
+  unified.apply_budget(&AuditBudget {
+    min_seo: Some(95),
+    ..AuditBudget::default()
+  });
+
+  let full_md = unified.to_markdown(2);
+  assert!(full_md.contains("# Lighthouse Audit Report"));
+  assert!(full_md.contains("## Budget Violations"));
+  assert!(full_md.contains("LCP"));
+
+  let term = unified.to_terminal(2);
+  assert!(term.contains("FERRIDRIVER AUDIT REPORT"));
+  assert!(term.contains("BUDGET VIOLATIONS"));
+  assert!(term.contains("Performance"));
+
+  let html = render_html_report(&unified);
+  assert!(html.starts_with("<!DOCTYPE html>"));
+  assert!(html.contains("<svg"));
+  assert!(html.contains("Toggle Theme"));
+  assert!(html.contains("Budget Violations"));
+  assert!(html.contains("1950 ms"));
+  // Verify XSS escaping of untrusted URL and title!
+  assert!(!html.contains("<script>alert(1)</script>"));
+  assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+  assert!(html.contains("Test &lt;Title&gt; &amp; Co"));
 }

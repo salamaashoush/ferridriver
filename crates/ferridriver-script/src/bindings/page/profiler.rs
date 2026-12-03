@@ -94,50 +94,13 @@ impl PageJs {
   }
 
   pub(super) async fn start_cpu_profile_impl<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-    let context = self
-      .inner
-      .context()
-      .ok_or_else(|| ferridriver::FerriError::unsupported("CPU profiling requires a browser context"))
-      .into_js_with(ctx)?;
-    let mut profiler = self.cpu_profile_session.lock().await;
-    if profiler.is_some() {
-      return Err(throw_named(
-        ctx,
-        "Error",
-        "page.startCPUProfile: CPU profiling is already started",
-      ));
-    }
-    let session = context.new_cdp_session(&self.inner).await.into_js_with(ctx)?;
-    session
-      .send("Profiler.enable", serde_json::json!({}))
-      .await
-      .into_js_with(ctx)?;
-    let result = session
-      .send("Profiler.start", serde_json::json!({}))
-      .await
-      .into_js_with(ctx)?;
-    *profiler = Some(session);
-    crate::bindings::convert::json_to_js(ctx, &result)
+    self.inner.start_cpu_profile().await.into_js_with(ctx)?;
+    crate::bindings::convert::json_to_js(ctx, &serde_json::json!({}))
   }
 
   pub(super) async fn stop_cpu_profile_impl<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-    let mut profiler = self.cpu_profile_session.lock().await;
-    let Some(session) = profiler.take() else {
-      return Err(throw_named(
-        ctx,
-        "Error",
-        "page.stopCPUProfile: CPU profiling has not been started",
-      ));
-    };
-    let result = session
-      .send("Profiler.stop", serde_json::json!({}))
-      .await
-      .into_js_with(ctx)?;
-    session
-      .send("Profiler.disable", serde_json::json!({}))
-      .await
-      .into_js_with(ctx)?;
-    crate::bindings::convert::json_to_js(ctx, &result)
+    let profile = self.inner.stop_cpu_profile().await.into_js_with(ctx)?;
+    crate::bindings::convert::json_to_js(ctx, &serde_json::json!({ "profile": profile }))
   }
 
   pub(super) fn add_locator_handler_impl<'js>(

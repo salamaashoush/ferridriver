@@ -7,6 +7,17 @@ use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 
+/// Per-session cached diagnostics artifacts (performance trace report and compact V8 heap snapshots).
+///
+/// Heap snapshots stored here must always be compacted via [`ferridriver::heap::HeapSnapshot::into_compact`]
+/// so raw `.heapsnapshot` JSON buffers are never retained in memory.
+#[derive(Debug, Default)]
+pub(crate) struct SessionDiagnostics {
+  pub(crate) last_trace: Option<Arc<ferridriver_perf::Report>>,
+  pub(crate) heap_baseline: Option<Arc<ferridriver::heap::HeapSnapshot>>,
+  pub(crate) heap_latest: Option<Arc<ferridriver::heap::HeapSnapshot>>,
+}
+
 /// Shared state for the MCP server.
 ///
 /// Hot paths (`ref_map` reads, log reads) use extracted `Arc` handles cached in
@@ -24,6 +35,8 @@ pub struct SharedState {
   log_handles: Arc<DashMap<String, ContextLogHandles>>,
   /// Per-context serialization locks (replaces nested `Mutex<HashMap<..>>`).
   pub(super) context_locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
+  /// Per-session cached trace reports and compact heap snapshots.
+  diagnostics: Arc<DashMap<String, SessionDiagnostics>>,
 }
 
 /// Type alias for the `ArcSwap`-wrapped ref map used for wait-free reads.
@@ -36,6 +49,7 @@ impl SharedState {
       ref_maps: Arc::new(DashMap::new()),
       log_handles: Arc::new(DashMap::new()),
       context_locks: Arc::new(DashMap::new()),
+      diagnostics: Arc::new(DashMap::new()),
     }
   }
 
@@ -94,6 +108,46 @@ impl SharedState {
     Some(handles)
   }
 
+  /// Store the latest performance trace report for `context`.
+  pub(crate) fn set_last_trace(&self, context: &str, report: Arc<ferridriver_perf::Report>) {
+    self.diagnostics.entry(context.to_string()).or_default().last_trace = Some(report);
+  }
+
+  /// Retrieve the last cached performance trace report for `context`.
+  pub(crate) fn last_trace(&self, context: &str) -> Option<Arc<ferridriver_perf::Report>> {
+    let entry = self.diagnostics.get(context)?;
+    entry.last_trace.as_ref().map(Arc::clone)
+  }
+
+  /// Store a compact heap snapshot as both the baseline and latest snapshot for `context`.
+  pub(crate) fn set_heap_baseline(&self, context: &str, snapshot: Arc<ferridriver::heap::HeapSnapshot>) {
+    let mut entry = self.diagnostics.entry(context.to_string()).or_default();
+    entry.heap_baseline = Some(Arc::clone(&snapshot));
+    entry.heap_latest = Some(snapshot);
+  }
+
+  /// Store a compact heap snapshot as the latest snapshot for `context`.
+  pub(crate) fn set_heap_latest(&self, context: &str, snapshot: Arc<ferridriver::heap::HeapSnapshot>) {
+    self.diagnostics.entry(context.to_string()).or_default().heap_latest = Some(snapshot);
+  }
+
+  /// Retrieve the cached heap baseline snapshot for `context`.
+  pub(crate) fn heap_baseline(&self, context: &str) -> Option<Arc<ferridriver::heap::HeapSnapshot>> {
+    let entry = self.diagnostics.get(context)?;
+    entry.heap_baseline.as_ref().map(Arc::clone)
+  }
+
+  /// Retrieve the latest cached heap snapshot for `context`.
+  pub(crate) fn heap_latest(&self, context: &str) -> Option<Arc<ferridriver::heap::HeapSnapshot>> {
+    let entry = self.diagnostics.get(context)?;
+    entry.heap_latest.as_ref().map(Arc::clone)
+  }
+
+  /// Drop cached trace reports and heap snapshots for `context`.
+  pub(crate) fn clear_diagnostics(&self, context: &str) {
+    self.diagnostics.remove(context);
+  }
+
   /// Invalidate caches for a context (after `close_page`, new page, etc.).
   ///
   /// The per-context serialization lock deliberately survives: dropping
@@ -111,6 +165,7 @@ impl SharedState {
   pub(crate) fn invalidate_all(&self) {
     self.ref_maps.clear();
     self.log_handles.clear();
+    self.diagnostics.clear();
   }
 
   /// Get a clone of the inner `Arc<RwLock<BrowserState>>` for constructing `ContextRef`.

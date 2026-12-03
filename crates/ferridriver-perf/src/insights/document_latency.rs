@@ -5,7 +5,7 @@
 //! included.
 
 use crate::handlers::network::NetworkRequest;
-use crate::insights::{Check, Insight, Severity};
+use crate::insights::{Check, Insight, Item, Severity};
 
 /// `DevTools` throttling cannot resolve a server response faster than
 /// ~570ms, so the failure line sits at 600ms to keep those out; the
@@ -75,6 +75,21 @@ pub fn run(document: Option<&NetworkRequest>) -> Option<Insight> {
   };
   let overall_savings_ms = response_savings_ms + redirect_ms;
   let failed = checks.iter().any(|c| !c.passed);
+  let mut items = Vec::new();
+  if failed {
+    let mut item = if overall_savings_ms > 0.0 {
+      Item::new(document.url.clone(), overall_savings_ms, "ms").with_wasted_ms(overall_savings_ms)
+    } else if savings > 0 {
+      Item::new(document.url.clone(), crate::units::count_to_f64(savings), "bytes")
+    } else {
+      Item::new(document.url.clone(), server_response_ms, "ms")
+    }
+    .with_url(document.url.clone());
+    if savings > 0 {
+      item = item.with_wasted_bytes(crate::units::count_to_f64(savings));
+    }
+    items.push(item);
+  }
   Some(Insight {
     key: "DocumentLatency".into(),
     title: "Document request latency".into(),
@@ -94,7 +109,7 @@ pub fn run(document: Option<&NetworkRequest>) -> Option<Insight> {
       ("estimatedSavingsFcpMs".into(), overall_savings_ms),
       ("estimatedSavingsLcpMs".into(), overall_savings_ms),
     ],
-    items: Vec::new(),
+    items,
   })
 }
 

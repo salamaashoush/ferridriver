@@ -68,4 +68,6 @@ extend-ignore-re = [
   '"(?:más|mas) informacion"',
   '--disable-fre',
   'hel\\?"lo',
+  # ISO 639-1 language code for North Ndebele in hreflang validation table
+  '"nd"',
 ]

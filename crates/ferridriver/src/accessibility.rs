@@ -17,21 +17,77 @@
 //! count would throw away the part anyone acts on: which element, and
 //! why.
 
+use std::fmt::Write as _;
+use std::sync::{Arc, OnceLock};
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::{FerriError, Result};
 
+/// Severity tier assigned by axe-core to a failing rule, ordered from least
+/// severe (`Minor`) to most severe (`Critical`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessibilityImpact {
+  Minor,
+  Moderate,
+  Serious,
+  Critical,
+}
+
+impl AccessibilityImpact {
+  /// Parse an axe-core impact string case-insensitively, returning `None` for
+  /// unrecognized values.
+  #[must_use]
+  pub fn from_str_lossy(s: &str) -> Option<Self> {
+    match s.trim().to_ascii_lowercase().as_str() {
+      "minor" => Some(Self::Minor),
+      "moderate" => Some(Self::Moderate),
+      "serious" => Some(Self::Serious),
+      "critical" => Some(Self::Critical),
+      _ => None,
+    }
+  }
+
+  /// Lowercase axe-core wire name.
+  #[must_use]
+  pub const fn as_str(self) -> &'static str {
+    match self {
+      Self::Minor => "minor",
+      Self::Moderate => "moderate",
+      Self::Serious => "serious",
+      Self::Critical => "critical",
+    }
+  }
+}
+
+impl std::fmt::Display for AccessibilityImpact {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(self.as_str())
+  }
+}
+
 /// What to run, and over what.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AccessibilityOptions {
   /// Restrict the audit to these CSS selectors. Empty audits the whole
   /// document, which is what axe does by default.
+  #[serde(default)]
   pub include: Vec<String>,
   /// Subtrees to leave out, for regions a page does not own.
+  #[serde(default)]
   pub exclude: Vec<String>,
   /// Rule tags to run, such as `wcag2a` or `best-practice`. Empty runs
   /// every rule axe has.
+  #[serde(default)]
   pub tags: Vec<String>,
+  /// Specific axe-core rule IDs to disable (`rules: { [id]: { enabled: false } }`).
+  #[serde(default)]
+  pub disable_rules: Vec<String>,
+  /// Drop violations whose impact is below this minimum threshold.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub min_impact: Option<AccessibilityImpact>,
 }
 
 /// One element a rule had something to say about.
@@ -91,6 +147,85 @@ pub struct AccessibilityReport {
   pub engine: String,
 }
 
+/// Lighthouse v12/v13 accessibility category audit weights, keyed by axe-core
+/// rule ID. Rules outside this table receive the default weight of `1`.
+pub const LIGHTHOUSE_A11Y_WEIGHTS: &[(&str, u32)] = &[
+  // Weight 10 — critical impact in Lighthouse accessibility category
+  ("aria-allowed-attr", 10),
+  ("aria-hidden-body", 10),
+  ("aria-required-attr", 10),
+  ("aria-required-children", 10),
+  ("aria-required-parent", 10),
+  ("aria-roles", 10),
+  ("aria-valid-attr-value", 10),
+  ("aria-valid-attr", 10),
+  ("button-name", 10),
+  ("document-title", 10),
+  ("html-has-lang", 10),
+  ("image-alt", 10),
+  ("input-image-alt", 10),
+  ("label", 10),
+  ("link-name", 10),
+  ("meta-viewport", 10),
+  ("object-alt", 10),
+  // Weight 7 — serious impact in Lighthouse accessibility category
+  ("aria-command-name", 7),
+  ("aria-dialog-name", 7),
+  ("aria-input-field-name", 7),
+  ("aria-meter-name", 7),
+  ("aria-progressbar-name", 7),
+  ("aria-toggle-field-name", 7),
+  ("aria-tooltip-name", 7),
+  ("aria-treeitem-name", 7),
+  ("bypass", 7),
+  ("color-contrast", 7),
+  ("frame-title", 7),
+  ("html-lang-valid", 7),
+  ("list", 7),
+  ("listitem", 7),
+  ("meta-refresh", 7),
+  ("select-name", 7),
+  ("target-size", 7),
+  ("td-headers-attr", 7),
+  ("th-has-data-cells", 7),
+  ("valid-lang", 7),
+  ("video-caption", 7),
+  // Weight 3 — moderate/minor impact in Lighthouse accessibility category
+  ("accesskeys", 3),
+  ("aria-allowed-role", 3),
+  ("aria-conditional-attr", 3),
+  ("aria-deprecated-role", 3),
+  ("aria-hidden-focus", 3),
+  ("aria-prohibited-attr", 3),
+  ("aria-text", 3),
+  ("definition-list", 3),
+  ("dlitem", 3),
+  ("duplicate-id-aria", 3),
+  ("form-field-multiple-labels", 3),
+  ("heading-order", 3),
+  ("html-xml-lang-mismatch", 3),
+  ("identical-links-same-purpose", 3),
+  ("image-redundant-alt", 3),
+  ("input-button-name", 3),
+  ("label-content-name-mismatch", 3),
+  ("skip-link", 3),
+  ("tabindex", 3),
+  ("table-duplicate-name", 3),
+  ("table-fake-caption", 3),
+  ("td-has-header", 3),
+];
+
+/// Look up the Lighthouse accessibility category weight for an axe-core rule
+/// ID, defaulting to `1` for rules not explicitly weighted in
+/// [`LIGHTHOUSE_A11Y_WEIGHTS`].
+#[must_use]
+pub fn lighthouse_rule_weight(rule_id: &str) -> u32 {
+  LIGHTHOUSE_A11Y_WEIGHTS
+    .iter()
+    .find_map(|&(id, weight)| (id == rule_id).then_some(weight))
+    .unwrap_or(1)
+}
+
 impl AccessibilityReport {
   /// Every element that failed a rule, across all violations.
   #[must_use]
@@ -115,21 +250,242 @@ impl AccessibilityReport {
     });
     rules
   }
+
+  /// Retain only violations whose impact is at least `min_impact`.
+  pub fn filter_by_min_impact(&mut self, min_impact: AccessibilityImpact) {
+    self.violations.retain(|rule| {
+      rule
+        .impact
+        .as_deref()
+        .and_then(AccessibilityImpact::from_str_lossy)
+        .is_some_and(|impact| impact >= min_impact)
+    });
+  }
+
+  /// Apply host-side post-filters from [`AccessibilityOptions`] (currently
+  /// [`AccessibilityOptions::min_impact`]).
+  pub fn apply_options(&mut self, options: &AccessibilityOptions) {
+    if let Some(min_impact) = options.min_impact {
+      self.filter_by_min_impact(min_impact);
+    }
+  }
+
+  /// Weighted 0–100 Lighthouse accessibility category score:
+  /// `round(100 * passed_weight / (passed_weight + failed_weight))`.
+  ///
+  /// Matches Lighthouse by excluding `incomplete` and `inapplicable` rules from
+  /// the denominator. Returns `None` when neither `passes` nor `violations`
+  /// contain any rules.
+  #[must_use]
+  pub fn lighthouse_score(&self) -> Option<u8> {
+    let passed_weight: u64 = self
+      .passes
+      .iter()
+      .map(|rule| u64::from(lighthouse_rule_weight(&rule.id)))
+      .sum();
+    let failed_weight: u64 = self
+      .violations
+      .iter()
+      .map(|rule| u64::from(lighthouse_rule_weight(&rule.id)))
+      .sum();
+    let total = passed_weight + failed_weight;
+    if total == 0 {
+      return None;
+    }
+    let rounded = ((passed_weight * 100) + (total / 2)) / total;
+    Some(u8::try_from(rounded.min(100)).unwrap_or(100))
+  }
+
+  /// Compact, LLM-first markdown summary with Lighthouse score, impact
+  /// breakdown, worst-first violations, truncated HTML snippets (≤180 chars),
+  /// CSS/shadow-piercing selectors, and failure summaries.
+  #[must_use]
+  pub fn to_markdown(&self, max_nodes_per_rule: usize) -> String {
+    let mut out = String::new();
+    match self.lighthouse_score() {
+      Some(score) => {
+        let _ = writeln!(out, "# Accessibility Report (Lighthouse Score: {score}/100)");
+      },
+      None => {
+        let _ = writeln!(out, "# Accessibility Report (Lighthouse Score: N/A)");
+      },
+    }
+    if !self.engine.is_empty() {
+      let _ = writeln!(out, "Engine: {}", self.engine);
+    }
+
+    let (mut critical, mut serious, mut moderate, mut minor) = (0usize, 0usize, 0usize, 0usize);
+    for rule in &self.violations {
+      match rule.impact.as_deref().and_then(AccessibilityImpact::from_str_lossy) {
+        Some(AccessibilityImpact::Critical) => critical += 1,
+        Some(AccessibilityImpact::Serious) => serious += 1,
+        Some(AccessibilityImpact::Moderate) => moderate += 1,
+        Some(AccessibilityImpact::Minor) => minor += 1,
+        None => {},
+      }
+    }
+
+    let _ = writeln!(
+      out,
+      "Summary: {} violation rules ({} nodes), {} passed, {} incomplete, {} inapplicable",
+      self.violations.len(),
+      self.violation_count(),
+      self.passes.len(),
+      self.incomplete.len(),
+      self.inapplicable.len()
+    );
+    let _ = writeln!(
+      out,
+      "Impact: {critical} critical, {serious} serious, {moderate} moderate, {minor} minor"
+    );
+
+    if self.violations.is_empty() {
+      let _ = writeln!(out, "\nNo accessibility violations found.");
+    } else {
+      let _ = writeln!(out, "\n## Violations");
+      for rule in self.violations_by_impact() {
+        let impact = rule.impact.as_deref().unwrap_or("unknown").to_ascii_uppercase();
+        let _ = writeln!(
+          out,
+          "\n### [{impact}] `{}` — {} ({} node{})",
+          rule.id,
+          rule.help,
+          rule.nodes.len(),
+          if rule.nodes.len() == 1 { "" } else { "s" }
+        );
+        if !rule.help_url.is_empty() {
+          let _ = writeln!(out, "Docs: {}", rule.help_url);
+        }
+        let shown = rule.nodes.len().min(max_nodes_per_rule);
+        for node in rule.nodes.iter().take(shown) {
+          let selector = if node.target.is_empty() {
+            "<unknown>".to_string()
+          } else {
+            node.target.join(" | ")
+          };
+          let html = compact_snippet(&node.html, 180);
+          let summary = compact_snippet(&node.failure_summary, 240);
+          let _ = writeln!(out, "- Selector: `{selector}`");
+          if !html.is_empty() {
+            let _ = writeln!(out, "  HTML: `{html}`");
+          }
+          if !summary.is_empty() {
+            let _ = writeln!(out, "  Fix: {summary}");
+          }
+        }
+        if rule.nodes.len() > shown {
+          let remaining = rule.nodes.len() - shown;
+          let _ = writeln!(
+            out,
+            "- ... and {remaining} more node{}",
+            if remaining == 1 { "" } else { "s" }
+          );
+        }
+      }
+    }
+
+    if !self.incomplete.is_empty() {
+      let ids: Vec<&str> = self.incomplete.iter().map(|r| r.id.as_str()).collect();
+      let _ = writeln!(out, "\n## Incomplete (Needs Manual Review)\n{}", ids.join(", "));
+    }
+
+    out
+  }
 }
+
+/// Collapse whitespace into single spaces and cap to at most `max_chars`
+/// Unicode scalar values, appending `...` when truncated.
+fn compact_snippet(s: &str, max_chars: usize) -> String {
+  let mut out = String::new();
+  let mut count = 0usize;
+  let mut prev_ws = false;
+  let mut truncated = false;
+  for ch in s.trim().chars() {
+    let is_ws = ch.is_whitespace();
+    if is_ws {
+      if prev_ws {
+        continue;
+      }
+      prev_ws = true;
+    } else {
+      prev_ws = false;
+    }
+    if count >= max_chars {
+      truncated = true;
+      break;
+    }
+    out.push(if is_ws { ' ' } else { ch });
+    count += 1;
+  }
+  if truncated {
+    let keep = max_chars.saturating_sub(3);
+    let prefix: String = out.chars().take(keep).collect();
+    if max_chars >= 3 { format!("{prefix}...") } else { prefix }
+  } else {
+    out
+  }
+}
+
+/// Minimal page-side probe to check whether `window.axe` is already loaded,
+/// avoiding redundant 560 KB transfers across CDP/WebKit/BiDi.
+pub const HAS_AXE_SCRIPT: &str = "() => typeof window.axe !== 'undefined'";
 
 /// Everything that happens in the page, in one evaluate.
 ///
 /// One call and not two, deliberately. A frame-scoped evaluate can land
 /// in the utility world, and axe defined by one evaluate is then
 /// invisible to the next; running the load and the audit together means
-/// they share a world whatever the backend chose. The load goes through
-/// indirect eval so axe's UMD wrapper sees global scope and attaches to
-/// `window` as it expects, rather than defining itself inside a
-/// function and vanishing.
+/// they share a world whatever the backend chose. The load tries indirect
+/// eval first so axe's UMD wrapper sees global scope and attaches to
+/// `window`, then falls back to `Function` and `<script>` element injection
+/// (forwarding an existing script `nonce` when present) so pages with
+/// `unsafe-eval`-restricted CSP either succeed or report a clear CSP error.
 const INJECT_AND_RUN: &str = r"
 (async (arg) => {
   if (typeof window.axe === 'undefined') {
-    (0, eval)(arg.source);
+    let loadErr = null;
+    try {
+      (0, eval)(arg.source);
+    } catch (e) {
+      loadErr = e;
+    }
+    if (typeof window.axe === 'undefined') {
+      try {
+        (new Function(arg.source)).call(window);
+      } catch (e) {
+        loadErr = loadErr || e;
+      }
+    }
+    if (typeof window.axe === 'undefined' && typeof document !== 'undefined') {
+      try {
+        const script = document.createElement('script');
+        const existingNonce = document.querySelector('script[nonce]');
+        if (existingNonce && existingNonce.nonce) {
+          script.nonce = existingNonce.nonce;
+        }
+        script.textContent = arg.source;
+        const host = document.head || document.documentElement;
+        if (host) {
+          host.appendChild(script);
+          script.remove();
+        }
+      } catch (e) {
+        loadErr = loadErr || e;
+      }
+    }
+    if (typeof window.axe === 'undefined') {
+      const detail = loadErr
+        ? String(loadErr && loadErr.message ? loadErr.message : loadErr)
+        : 'axe-core did not attach to window';
+      const isCsp = loadErr && (
+        loadErr.name === 'EvalError'
+        || /content security policy|unsafe-eval|unsafe-inline/i.test(detail)
+      );
+      const message = isCsp
+        ? 'Content Security Policy (CSP) blocked axe-core injection (' + detail + '). Enable bypassCSP on the browser context or run in an isolated CDP utility world.'
+        : 'axe-core failed to load: ' + detail;
+      return JSON.stringify({ error: message });
+    }
   }
   return await (SCRIPT)(arg.options);
 })
@@ -187,13 +543,19 @@ const RUN_AXE: &str = r"
     runOptions.rules = {};
     for (const id of [ENABLED_RULES]) runOptions.rules[id] = { enabled: true };
   }
+  if (Array.isArray(options.disableRules) && options.disableRules.length) {
+    runOptions.rules = runOptions.rules || {};
+    for (const id of options.disableRules) runOptions.rules[id] = { enabled: false };
+  }
   try {
     const result = await axe.run(Object.keys(context).length ? context : document, runOptions);
     const rule = r => ({
       id: r.id, impact: r.impact ?? null, help: r.help ?? '', helpUrl: r.helpUrl ?? '',
       tags: r.tags ?? [],
       nodes: (r.nodes ?? []).map(n => ({
-        target: (n.target ?? []).map(String), html: n.html ?? '', failureSummary: n.failureSummary ?? '',
+        target: (n.target ?? []).map((t) => Array.isArray(t) ? t.join(' >>> ') : String(t)),
+        html: n.html ?? '',
+        failureSummary: n.failureSummary ?? '',
       })),
     });
     return JSON.stringify({
@@ -231,10 +593,29 @@ pub fn parse_report(payload: &str) -> Result<AccessibilityReport> {
   serde_json::from_str(payload).map_err(|e| FerriError::backend(format!("axe-core result was unreadable: {e}")))
 }
 
+/// Parse an axe-core JSON payload and apply host-side filters from `options`
+/// (such as [`AccessibilityOptions::min_impact`]).
+///
+/// # Errors
+///
+/// Same as [`parse_report`].
+pub fn parse_report_with_options(payload: &str, options: &AccessibilityOptions) -> Result<AccessibilityReport> {
+  let mut report = parse_report(payload)?;
+  report.apply_options(options);
+  Ok(report)
+}
+
+/// The expression that runs an already-injected `window.axe`, avoiding
+/// transmitting the 560 KB bundle again.
+#[must_use]
+pub fn run_existing_axe_source() -> String {
+  RUN_AXE.replace("ENABLED_RULES", LIGHTHOUSE_ENABLED_RULES)
+}
+
 /// The single expression that loads axe and runs it.
 #[must_use]
 pub fn inject_and_run_source() -> String {
-  INJECT_AND_RUN.replace("SCRIPT", &RUN_AXE.replace("ENABLED_RULES", LIGHTHOUSE_ENABLED_RULES))
+  INJECT_AND_RUN.replace("SCRIPT", &run_existing_axe_source())
 }
 
 /// What the page-side call needs, as one argument.
@@ -251,6 +632,8 @@ pub(crate) struct AuditOptions {
   pub include: Vec<String>,
   pub exclude: Vec<String>,
   pub tags: Vec<String>,
+  #[serde(default)]
+  pub disable_rules: Vec<String>,
 }
 
 impl From<AccessibilityOptions> for AuditOptions {
@@ -259,8 +642,92 @@ impl From<AccessibilityOptions> for AuditOptions {
       include: options.include,
       exclude: options.exclude,
       tags: options.tags,
+      disable_rules: options.disable_rules,
     }
   }
+}
+
+static AXE_SOURCE_CACHE: OnceLock<Arc<str>> = OnceLock::new();
+
+/// Read the installed `axe.min.js` asynchronously via `tokio::fs` and cache it
+/// process-wide in an [`OnceLock`].
+///
+/// Calling this repeatedly avoids blocking a Tokio worker thread on disk I/O
+/// and avoids re-allocating the ~560 KB source string on every audit.
+///
+/// # Errors
+///
+/// [`FerriError::Unsupported`] when `axe-core` has not been installed yet.
+pub async fn load_axe_source_cached() -> Result<Arc<str>> {
+  if let Some(cached) = AXE_SOURCE_CACHE.get() {
+    return Ok(Arc::clone(cached));
+  }
+  let path = crate::install::BrowserInstaller::new().axe_core_path();
+  let source = tokio::fs::read_to_string(&path).await.map_err(|e| {
+    FerriError::unsupported(format!(
+      "axe-core is not installed ({e}). Run `ferridriver install axe` to fetch it into {}",
+      path.display()
+    ))
+  })?;
+  let arc: Arc<str> = Arc::from(source);
+  let _ = AXE_SOURCE_CACHE.set(Arc::clone(&arc));
+  Ok(AXE_SOURCE_CACHE.get().map_or(arc, Arc::clone))
+}
+
+/// Run axe-core in the page's isolated utility world when the backend supports
+/// it (e.g. CDP), bypassing strict page CSP and avoiding redundant 560 KB
+/// transfers once `window.axe` is already present in that world.
+///
+/// Returns `None` on backends without a direct utility-world evaluation path
+/// (Classic `WebDriver`), signalling callers to fall back to `Page::evaluate`.
+///
+/// # Errors
+///
+/// [`FerriError::Unsupported`] when `axe-core` is not installed, or
+/// [`FerriError::Backend`] when injection or execution fails.
+pub async fn run_in_utility_world(
+  page: &crate::backend::AnyPage,
+  options: AccessibilityOptions,
+) -> Option<Result<AccessibilityReport>> {
+  let has_axe = match page.evaluate_in_utility(None, &format!("({HAS_AXE_SCRIPT})()")).await? {
+    Ok(Some(serde_json::Value::Bool(present))) => present,
+    Ok(_) => false,
+    Err(err) => return Some(Err(err)),
+  };
+
+  if !has_axe {
+    let source = match load_axe_source_cached().await {
+      Ok(source) => source,
+      Err(err) => return Some(Err(err)),
+    };
+    let inject_expr = format!("{source}\n;typeof window.axe !== 'undefined'");
+    if let Some(Err(err)) = page.evaluate_in_utility(None, &inject_expr).await {
+      return Some(Err(err));
+    }
+  }
+
+  let min_impact = options.min_impact;
+  let audit_opts = AuditOptions::from(options);
+  let opts_json = match serde_json::to_string(&audit_opts) {
+    Ok(json) => json,
+    Err(err) => return Some(Err(FerriError::from(err))),
+  };
+  let expr = format!("({})({opts_json})", run_existing_axe_source());
+  let value = match page.evaluate_in_utility(None, &expr).await? {
+    Ok(value) => value,
+    Err(err) => return Some(Err(err)),
+  };
+  let Some(payload) = value.as_ref().and_then(serde_json::Value::as_str) else {
+    return Some(Err(FerriError::backend("axe-core returned a non-string result")));
+  };
+  let mut report = match parse_report(payload) {
+    Ok(report) => report,
+    Err(err) => return Some(Err(err)),
+  };
+  if let Some(min) = min_impact {
+    report.filter_by_min_impact(min);
+  }
+  Some(Ok(report))
 }
 
 /// Read the installed axe-core, or say how to get it.
@@ -282,6 +749,24 @@ pub fn load_axe_source(path: &std::path::Path) -> Result<String> {
 mod tests {
   use super::*;
 
+  fn make_rule(id: &str, impact: Option<&str>, nodes: usize) -> AccessibilityRule {
+    AccessibilityRule {
+      id: id.into(),
+      impact: impact.map(str::to_string),
+      help: format!("Help for {id}"),
+      help_url: format!("https://dequeuniversity.com/rules/axe/4.12/{id}"),
+      tags: Vec::new(),
+      nodes: vec![
+        AccessibilityNode {
+          target: vec!["html".into()],
+          html: "<div>example</div>".into(),
+          failure_summary: "Fix the element".into(),
+        };
+        nodes
+      ],
+    }
+  }
+
   #[test]
   fn an_error_from_the_page_becomes_a_typed_error_not_a_report() {
     let error = parse_report(r#"{"error":"axe-core did not load"}"#).unwrap_err();
@@ -290,27 +775,12 @@ mod tests {
 
   #[test]
   fn violations_are_ordered_worst_first_then_by_how_many_elements_failed() {
-    let rule = |id: &str, impact: Option<&str>, nodes: usize| AccessibilityRule {
-      id: id.into(),
-      impact: impact.map(str::to_string),
-      help: String::new(),
-      help_url: String::new(),
-      tags: Vec::new(),
-      nodes: vec![
-        AccessibilityNode {
-          target: vec!["html".into()],
-          html: String::new(),
-          failure_summary: String::new()
-        };
-        nodes
-      ],
-    };
     let report = AccessibilityReport {
       violations: vec![
-        rule("minor-one", Some("minor"), 9),
-        rule("critical-one", Some("critical"), 1),
-        rule("serious-few", Some("serious"), 1),
-        rule("serious-many", Some("serious"), 4),
+        make_rule("minor-one", Some("minor"), 9),
+        make_rule("critical-one", Some("critical"), 1),
+        make_rule("serious-few", Some("serious"), 1),
+        make_rule("serious-many", Some("serious"), 4),
       ],
       ..Default::default()
     };
@@ -337,5 +807,153 @@ mod tests {
     assert_eq!(violation.id, "image-alt");
     assert_eq!(violation.nodes[0].target, ["body > img.thumb"]);
     assert!(violation.nodes[0].failure_summary.contains("no alt attribute"));
+  }
+
+  #[test]
+  fn lighthouse_weights_have_no_duplicates() {
+    let mut seen = rustc_hash::FxHashSet::default();
+    for &(id, weight) in LIGHTHOUSE_A11Y_WEIGHTS {
+      assert!(weight > 0, "rule {id} must have positive weight");
+      assert!(seen.insert(id), "duplicate rule id in LIGHTHOUSE_A11Y_WEIGHTS: {id}");
+    }
+    assert_eq!(lighthouse_rule_weight("image-alt"), 10);
+    assert_eq!(lighthouse_rule_weight("color-contrast"), 7);
+    assert_eq!(lighthouse_rule_weight("heading-order"), 3);
+    assert_eq!(lighthouse_rule_weight("some-custom-rule"), 1);
+  }
+
+  #[test]
+  fn lighthouse_score_computes_exact_weighted_percentage_excluding_incomplete_and_inapplicable() {
+    // Empty report has no applicable/decidable rules.
+    assert_eq!(AccessibilityReport::default().lighthouse_score(), None);
+
+    // Only incomplete & inapplicable rules still yield None.
+    let undecided = AccessibilityReport {
+      incomplete: vec![make_rule("color-contrast", Some("serious"), 1)],
+      inapplicable: vec![make_rule("image-alt", None, 0)],
+      ..Default::default()
+    };
+    assert_eq!(undecided.lighthouse_score(), None);
+
+    // Passes: image-alt (10) + color-contrast (7) + unknown-rule (1) = 18
+    // Violations: document-title (10) + heading-order (3) = 13
+    // Incomplete & inapplicable must be excluded from denominator!
+    // Score: round(100 * 18 / (18 + 13)) = round(1800 / 31) = round(58.0645...) = 58.
+    let mixed = AccessibilityReport {
+      passes: vec![
+        make_rule("image-alt", None, 1),
+        make_rule("color-contrast", None, 1),
+        make_rule("custom-pass", None, 1),
+      ],
+      violations: vec![
+        make_rule("document-title", Some("serious"), 1),
+        make_rule("heading-order", Some("moderate"), 1),
+      ],
+      incomplete: vec![make_rule("button-name", Some("critical"), 2)],
+      inapplicable: vec![make_rule("video-caption", None, 0)],
+      engine: "axe-core/4.12.1".into(),
+    };
+    assert_eq!(mixed.lighthouse_score(), Some(58));
+
+    // All pass => 100.
+    let perfect = AccessibilityReport {
+      passes: vec![make_rule("image-alt", None, 1)],
+      ..Default::default()
+    };
+    assert_eq!(perfect.lighthouse_score(), Some(100));
+
+    // All fail => 0.
+    let zero = AccessibilityReport {
+      violations: vec![make_rule("image-alt", Some("critical"), 1)],
+      ..Default::default()
+    };
+    assert_eq!(zero.lighthouse_score(), Some(0));
+
+    // Halfway rounding check: passed=1, failed=7 => 100/8 = 12.5 => rounds to 13.
+    let half_up = AccessibilityReport {
+      passes: vec![make_rule("custom-pass", None, 1)],
+      violations: vec![make_rule("color-contrast", Some("serious"), 1)],
+      ..Default::default()
+    };
+    assert_eq!(half_up.lighthouse_score(), Some(13));
+  }
+
+  #[test]
+  fn min_impact_filtering_drops_lower_severity_violations() {
+    assert_eq!(
+      AccessibilityImpact::from_str_lossy("SERIOUS"),
+      Some(AccessibilityImpact::Serious)
+    );
+    assert_eq!(AccessibilityImpact::from_str_lossy("unknown"), None);
+    assert!(AccessibilityImpact::Minor < AccessibilityImpact::Moderate);
+    assert!(AccessibilityImpact::Moderate < AccessibilityImpact::Serious);
+    assert!(AccessibilityImpact::Serious < AccessibilityImpact::Critical);
+
+    let mut report = AccessibilityReport {
+      violations: vec![
+        make_rule("minor-rule", Some("minor"), 1),
+        make_rule("moderate-rule", Some("moderate"), 1),
+        make_rule("serious-rule", Some("serious"), 1),
+        make_rule("critical-rule", Some("critical"), 1),
+        make_rule("no-impact-rule", None, 1),
+      ],
+      ..Default::default()
+    };
+
+    let opts = AccessibilityOptions {
+      min_impact: Some(AccessibilityImpact::Serious),
+      ..Default::default()
+    };
+    report.apply_options(&opts);
+    let ids: Vec<&str> = report.violations.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["serious-rule", "critical-rule"]);
+  }
+
+  #[test]
+  fn markdown_renders_score_impact_order_truncated_html_and_shadow_targets() {
+    let long_html = format!("<div class=\"card\">{}</div>", "x".repeat(250));
+    let mut critical = make_rule("image-alt", Some("critical"), 2);
+    critical.nodes[0].target = vec!["#shadow-host >>> img.thumb".into()];
+    critical.nodes[0].html = long_html;
+    critical.nodes[0].failure_summary = "Element has no alt attribute".into();
+
+    let report = AccessibilityReport {
+      passes: vec![make_rule("document-title", None, 1)],
+      violations: vec![make_rule("heading-order", Some("moderate"), 1), critical],
+      incomplete: vec![make_rule("color-contrast", Some("serious"), 1)],
+      inapplicable: Vec::new(),
+      engine: "axe-core/4.12.1".into(),
+    };
+
+    let md = report.to_markdown(1);
+    assert!(md.contains("Lighthouse Score: 43/100"), "{md}");
+    assert!(md.contains("1 critical, 0 serious, 1 moderate, 0 minor"), "{md}");
+    // Worst-first: critical before moderate.
+    let crit_pos = md.find("[CRITICAL] `image-alt`").unwrap();
+    let mod_pos = md.find("[MODERATE] `heading-order`").unwrap();
+    assert!(crit_pos < mod_pos, "expected critical before moderate:\n{md}");
+    assert!(md.contains("#shadow-host >>> img.thumb"), "{md}");
+    assert!(md.contains("... and 1 more node"), "{md}");
+    // Truncated HTML line stays <= 180 chars inside backticks.
+    let html_line = md.lines().find(|l| l.trim_start().starts_with("HTML: `")).unwrap();
+    let snippet = html_line.trim().trim_start_matches("HTML: `").trim_end_matches('`');
+    assert!(snippet.chars().count() <= 180, "snippet too long: {}", snippet.len());
+    assert!(snippet.ends_with("..."), "expected ellipsis: {snippet}");
+    assert!(
+      md.contains("## Incomplete (Needs Manual Review)\ncolor-contrast"),
+      "{md}"
+    );
+  }
+
+  #[test]
+  fn generated_scripts_include_shadow_join_disable_rules_and_csp_fallback() {
+    let run = run_existing_axe_source();
+    assert!(run.contains("Array.isArray(t) ? t.join(' >>> ') : String(t)"));
+    assert!(run.contains("options.disableRules"));
+
+    let full = inject_and_run_source();
+    assert!(full.contains("document.createElement('script')"));
+    assert!(full.contains("Content Security Policy (CSP)"));
+    assert!(HAS_AXE_SCRIPT.contains("window.axe"));
   }
 }

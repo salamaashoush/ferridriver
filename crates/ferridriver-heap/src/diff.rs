@@ -55,9 +55,10 @@ impl Analysis {
   #[must_use]
   pub fn diff_since(&self, base: &Analysis) -> BTreeMap<String, ClassDiff> {
     // Both sides grouped by the CURRENT snapshot's shape names: the
-    // base's own names describe the objects the base held.
+    // base's own names describe the objects the base held, while `self`
+    // is already classified under `self.interfaces`.
     let before = base.aggregates_for_diff(&self.interfaces);
-    let after = self.aggregates_for_diff(&self.interfaces);
+    let after = self.aggregates_for_diff_self();
 
     let mut out = BTreeMap::new();
     for (key, aggregate) in &before {
@@ -88,8 +89,8 @@ fn diff_for_class(
   current: &Analysis,
   after: Option<&Aggregate>,
 ) -> Option<ClassDiff> {
-  let deleted: Vec<usize> = before.map_or_default(|aggregate| aggregate.idxs.clone());
-  let added: Vec<usize> = after.map_or_default(|aggregate| aggregate.idxs.clone());
+  let deleted: &[usize] = before.map_or(&[], |aggregate| aggregate.idxs.as_slice());
+  let added: &[usize] = after.map_or(&[], |aggregate| aggregate.idxs.as_slice());
 
   // Upstream reads the name off the current snapshot's aggregate and
   // falls back to the base's. Which it picks cannot matter: the class

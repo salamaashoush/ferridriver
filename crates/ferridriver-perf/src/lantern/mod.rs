@@ -95,6 +95,9 @@ pub struct Context {
   requests: Vec<NetworkRequest>,
   facts: Vec<RequestFacts>,
   analysis: NetworkAnalysis,
+  /// The full page dependency graph (network + CPU tasks), retained for
+  /// simulated Total Blocking Time projection.
+  full_graph: Graph,
   /// The subgraph first contentful paint waited on.
   fcp: Graph,
   /// The subgraph largest contentful paint waited on.
@@ -176,6 +179,7 @@ impl Context {
       requests: requests.to_vec(),
       facts,
       analysis,
+      full_graph: graph,
       fcp,
       lcp,
       fcp_observed,
@@ -239,6 +243,23 @@ impl Context {
       // The largest paint cannot land before the first one.
       largest_contentful_paint_ms: lcp.max(fcp),
     })
+  }
+
+  /// Simulated Total Blocking Time under `throttling`, measured over CPU
+  /// tasks that finish after `fcp_ms` in the simulated full page graph.
+  #[must_use]
+  pub fn simulated_tbt(&self, throttling: Throttling, fcp_ms: f64) -> Option<f64> {
+    let simulator = Simulator::new(&self.facts, &self.analysis, throttling);
+    let result = simulator.simulate(&self.full_graph).ok()?;
+    let mut tbt = 0.0;
+    for (node_id, (start, end)) in &result.node_timings {
+      if matches!(self.full_graph.nodes[*node_id].kind, NodeKind::Cpu { .. }) && *end > fcp_ms {
+        let clipped_start = start.max(fcp_ms);
+        let dur = (*end - clipped_start).max(0.0);
+        tbt += (dur - 50.0).max(0.0);
+      }
+    }
+    Some(tbt.round())
   }
 
   /// `LargestContentfulPaint.getEstimateFromSimulation`: the last thing

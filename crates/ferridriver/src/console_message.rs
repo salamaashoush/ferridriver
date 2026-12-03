@@ -45,12 +45,27 @@ use crate::page::Page;
 /// (`/tmp/playwright/packages/playwright-core/src/server/types.ts:169`).
 /// Defaults to `{ "", 0, 0 }` when the protocol doesn't surface a
 /// stack trace.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ConsoleMessageLocation {
   pub url: String,
   #[serde(rename = "lineNumber")]
   pub line_number: u32,
   #[serde(rename = "columnNumber")]
+  pub column_number: u32,
+}
+
+/// One call frame from a `console.*` stack trace (populated from CDP
+/// `Runtime.consoleAPICalled` `stackTrace.callFrames`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsoleStackFrame {
+  #[serde(default)]
+  pub function_name: String,
+  #[serde(default)]
+  pub url: String,
+  #[serde(default)]
+  pub line_number: u32,
+  #[serde(default)]
   pub column_number: u32,
 }
 
@@ -75,6 +90,7 @@ struct ConsoleMessageState {
   explicit_text: Option<String>,
   args: Vec<JSHandle>,
   location: ConsoleMessageLocation,
+  stack_trace: Vec<ConsoleStackFrame>,
   timestamp: u64,
   /// Weak back-reference to the owning page. `ConsoleMessage::page`
   /// upgrades it; returns `None` if the page has been dropped.
@@ -94,6 +110,21 @@ impl ConsoleMessage {
     location: ConsoleMessageLocation,
     timestamp: u64,
   ) -> Self {
+    Self::new_with_stack_trace(page, type_str, text, args, location, timestamp, Vec::new())
+  }
+
+  /// Construct a new console message carrying full call frames (e.g. from CDP
+  /// `Runtime.consoleAPICalled` `stackTrace.callFrames`).
+  #[must_use]
+  pub fn new_with_stack_trace(
+    page: &Arc<Page>,
+    type_str: impl Into<String>,
+    text: Option<String>,
+    args: Vec<JSHandle>,
+    location: ConsoleMessageLocation,
+    timestamp: u64,
+    stack_trace: Vec<ConsoleStackFrame>,
+  ) -> Self {
     Self {
       inner: Arc::new(ConsoleMessageState {
         type_str: type_str.into(),
@@ -101,6 +132,7 @@ impl ConsoleMessage {
         explicit_text: text,
         args,
         location,
+        stack_trace,
         timestamp,
         page: crate::backend::ErasedWeakPage::from_arc(page),
       }),
@@ -118,6 +150,19 @@ impl ConsoleMessage {
     location: ConsoleMessageLocation,
     timestamp: u64,
   ) -> Self {
+    Self::new_detached_with_stack_trace(type_str, text, args, location, timestamp, Vec::new())
+  }
+
+  /// Ad-hoc constructor carrying full call frames without an owning page.
+  #[must_use]
+  pub fn new_detached_with_stack_trace(
+    type_str: impl Into<String>,
+    text: Option<String>,
+    args: Vec<JSHandle>,
+    location: ConsoleMessageLocation,
+    timestamp: u64,
+    stack_trace: Vec<ConsoleStackFrame>,
+  ) -> Self {
     Self {
       inner: Arc::new(ConsoleMessageState {
         type_str: type_str.into(),
@@ -125,6 +170,7 @@ impl ConsoleMessage {
         explicit_text: text,
         args,
         location,
+        stack_trace,
         timestamp,
         page: crate::backend::ErasedWeakPage::default(),
       }),
@@ -168,6 +214,14 @@ impl ConsoleMessage {
     &self.inner.location
   }
 
+  /// Stack frames recorded at the `console.*` call site (populated on CDP
+  /// from `Runtime.consoleAPICalled.stackTrace.callFrames`, empty on backends
+  /// that do not report call frames).
+  #[must_use]
+  pub fn stack_trace(&self) -> &[ConsoleStackFrame] {
+    &self.inner.stack_trace
+  }
+
   /// Owning page (weak). Returns `None` if the page has been dropped.
   /// Playwright: `ConsoleMessage.page(): Page | null`.
   #[must_use]
@@ -180,6 +234,19 @@ impl ConsoleMessage {
   #[must_use]
   pub fn timestamp(&self) -> u64 {
     self.inner.timestamp
+  }
+
+  /// Full diagnostic JSON view of this console message, including `type`,
+  /// `text`, `location`, `timestamp`, and `stackTrace`.
+  #[must_use]
+  pub fn to_detail_json(&self) -> serde_json::Value {
+    serde_json::json!({
+      "type": self.type_str(),
+      "text": self.text(),
+      "location": self.location(),
+      "timestamp": self.timestamp(),
+      "stackTrace": self.stack_trace(),
+    })
   }
 
   /// The `args: [{ preview, value }]` array the trace's `console`
@@ -237,5 +304,61 @@ fn preview_arg(h: &JSHandle) -> String {
       None => "JSHandle@primitive".to_string(),
     },
     crate::js_handle::JSHandleBacking::Remote(_) => "JSHandle@object".to_string(),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn console_message_exposes_stack_trace_and_detail_json() {
+    let location = ConsoleMessageLocation {
+      url: "https://example.test/app.js".into(),
+      line_number: 41,
+      column_number: 12,
+    };
+    let frames = vec![
+      ConsoleStackFrame {
+        function_name: "handleClick".into(),
+        url: "https://example.test/app.js".into(),
+        line_number: 41,
+        column_number: 12,
+      },
+      ConsoleStackFrame {
+        function_name: "dispatch".into(),
+        url: "https://example.test/framework.js".into(),
+        line_number: 108,
+        column_number: 4,
+      },
+    ];
+    let msg = ConsoleMessage::new_detached_with_stack_trace(
+      "error",
+      Some("boom".into()),
+      Vec::new(),
+      location,
+      1_700_000_000_000,
+      frames.clone(),
+    );
+    assert_eq!(msg.stack_trace(), frames.as_slice());
+
+    let detail = msg.to_detail_json();
+    assert_eq!(detail["type"], "error");
+    assert_eq!(detail["text"], "boom");
+    assert_eq!(detail["timestamp"], 1_700_000_000_000_u64);
+    assert_eq!(detail["location"]["url"], "https://example.test/app.js");
+    assert_eq!(detail["location"]["lineNumber"], 41);
+    assert_eq!(detail["stackTrace"][0]["functionName"], "handleClick");
+    assert_eq!(detail["stackTrace"][1]["lineNumber"], 108);
+
+    // Default constructor leaves stack_trace empty.
+    let plain = ConsoleMessage::new_detached(
+      "log",
+      Some("hi".into()),
+      Vec::new(),
+      ConsoleMessageLocation::default(),
+      0,
+    );
+    assert_eq!(plain.stack_trace(), []);
   }
 }

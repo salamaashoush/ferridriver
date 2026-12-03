@@ -37,16 +37,6 @@ pub fn run(
     .filter(|r| r.timing.finish_time <= first_paint)
     .collect();
 
-  let mut items: Vec<Item> = blocking
-    .iter()
-    .map(|r| Item {
-      label: r.url.clone(),
-      value: crate::units::micros_to_ms(r.end_time - r.start_time),
-      unit: "ms",
-    })
-    .collect();
-  items.sort_by(|a, b| b.value.total_cmp(&a.value));
-
   // What the paint would cost without these requests in its dependency
   // graph. `None` when there was no graph to simulate, in which case
   // only the observed duration is reported.
@@ -54,6 +44,26 @@ pub fn run(
   let estimate = lantern
     .and_then(|context| context.savings_from_removing(&blocking_urls))
     .filter(|e| e.removed_durations_ms.iter().any(|(_, ms)| *ms >= MINIMUM_WASTED_MS));
+
+  let mut items: Vec<Item> = blocking
+    .iter()
+    .map(|r| {
+      let observed_ms = crate::units::micros_to_ms(r.end_time - r.start_time);
+      let wasted_ms = estimate
+        .as_ref()
+        .and_then(|e| {
+          e.removed_durations_ms
+            .iter()
+            .find(|(u, _)| u == &r.url)
+            .map(|(_, ms)| *ms)
+        })
+        .unwrap_or(observed_ms);
+      Item::new(r.url.clone(), observed_ms, "ms")
+        .with_url(r.url.clone())
+        .with_wasted_ms(wasted_ms)
+    })
+    .collect();
+  items.sort_by(|a, b| b.value.total_cmp(&a.value));
 
   let mut metrics: Vec<(String, f64)> = vec![
     ("renderBlockingRequests".into(), crate::units::len_to_f64(items.len())),
