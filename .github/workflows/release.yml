@@ -373,3 +373,74 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release edit "$GITHUB_REF_NAME" --draft=false
+
+      - name: Update Homebrew tap
+        if: env.HOMEBREW_TAP_DEPLOY_KEY != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || format('{0}/homebrew-tap', github.repository_owner) }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          sha_of() {
+            gh release view "$TAG" --json assets \
+              --jq ".assets[] | select(.name == \"$1\") | .digest | sub(\"^sha256:\"; \"\")"
+          }
+          SHA_MAC_ARM=$(sha_of "ferridriver-${VERSION}-aarch64-apple-darwin.tar.gz")
+          SHA_MAC_X64=$(sha_of "ferridriver-${VERSION}-x86_64-apple-darwin.tar.gz")
+          SHA_LIN_ARM=$(sha_of "ferridriver-${VERSION}-aarch64-unknown-linux-musl.tar.gz")
+          SHA_LIN_X64=$(sha_of "ferridriver-${VERSION}-x86_64-unknown-linux-musl.tar.gz")
+
+          KEY_FILE=$(mktemp)
+          trap 'rm -f "$KEY_FILE"' EXIT
+          printf '%s\n' "$HOMEBREW_TAP_DEPLOY_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          export GIT_SSH_COMMAND="ssh -i $KEY_FILE -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+
+          git clone "git@github.com:${HOMEBREW_TAP_REPO}.git" tap
+          mkdir -p tap/Formula
+          cat > tap/Formula/ferridriver.rb <<EOF
+          class Ferridriver < Formula
+            desc "Rust-native browser automation, test runner, BDD runner, and MCP server"
+            homepage "https://salamaashoush.github.io/ferridriver/"
+            version "${VERSION}"
+            license any_of: ["MIT", "Apache-2.0"]
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/${REPO}/releases/download/${TAG}/ferridriver-${VERSION}-aarch64-apple-darwin.tar.gz"
+                sha256 "${SHA_MAC_ARM}"
+              else
+                url "https://github.com/${REPO}/releases/download/${TAG}/ferridriver-${VERSION}-x86_64-apple-darwin.tar.gz"
+                sha256 "${SHA_MAC_X64}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/${REPO}/releases/download/${TAG}/ferridriver-${VERSION}-aarch64-unknown-linux-musl.tar.gz"
+                sha256 "${SHA_LIN_ARM}"
+              else
+                url "https://github.com/${REPO}/releases/download/${TAG}/ferridriver-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+                sha256 "${SHA_LIN_X64}"
+              end
+            end
+
+            def install
+              bin.install "ferridriver"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/ferridriver --version")
+            end
+          end
+          EOF
+
+          cd tap
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add Formula/ferridriver.rb
+          git diff --cached --quiet || (git commit -m "ferridriver ${TAG}" && git push origin HEAD)
