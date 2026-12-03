@@ -82,6 +82,17 @@ struct Checker {
   fetches: bool,
 }
 
+/// Environment overrides that keep npm/npx from printing notices, update
+/// banners, or warnings onto stderr where every line counts as a diagnostic.
+fn npx_quiet_env() -> Vec<(String, String)> {
+  vec![
+    ("npm_config_loglevel".to_string(), "error".to_string()),
+    ("npm_config_update_notifier".to_string(), "false".to_string()),
+    ("npm_config_fund".to_string(), "false".to_string()),
+    ("npm_config_audit".to_string(), "false".to_string()),
+  ]
+}
+
 /// Find a checker, cheapest first:
 ///
 /// 1. `FERRIDRIVER_TSC` — an explicit binary.
@@ -141,9 +152,10 @@ fn find_checker(search_roots: &[PathBuf]) -> Option<Checker> {
         TS_PACKAGE.to_string(),
         TS_PACKAGE_BIN.to_string(),
       ],
-      // Every output line counts as a diagnostic, and npm's own notices and
-      // warnings (an unknown key in a user's .npmrc) would fail a clean check.
-      env: vec![("npm_config_loglevel".to_string(), "error".to_string())],
+      // Every output line counts as a diagnostic, and npm's own notices,
+      // update banners, and warnings (e.g. an unknown key in a user's .npmrc)
+      // would fail a clean check.
+      env: npx_quiet_env(),
       fetches: true,
     });
   }
@@ -477,4 +489,22 @@ fn tsconfig(
   }
 
   serde_json::to_string_pretty(&config).unwrap_or_else(|_| String::from("{}"))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::npx_quiet_env;
+
+  #[test]
+  fn npx_env_suppresses_npm_notices_and_warnings() {
+    let env = npx_quiet_env();
+    assert!(env.iter().any(|(k, v)| k == "npm_config_loglevel" && v == "error"));
+    assert!(
+      env
+        .iter()
+        .any(|(k, v)| k == "npm_config_update_notifier" && v == "false")
+    );
+    assert!(env.iter().any(|(k, v)| k == "npm_config_fund" && v == "false"));
+    assert!(env.iter().any(|(k, v)| k == "npm_config_audit" && v == "false"));
+  }
 }
