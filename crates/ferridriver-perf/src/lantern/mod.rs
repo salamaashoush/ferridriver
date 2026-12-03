@@ -98,6 +98,10 @@ pub struct Context {
   /// The full page dependency graph (network + CPU tasks), retained for
   /// simulated Total Blocking Time projection.
   full_graph: Graph,
+  /// Observed First Contentful Paint timestamp in trace microseconds, used
+  /// to preserve causal FCP ordering for unanchored post-FCP CPU tasks when
+  /// simulating Total Blocking Time.
+  first_paint_ts: Micro,
   /// The subgraph first contentful paint waited on.
   fcp: Graph,
   /// The subgraph largest contentful paint waited on.
@@ -180,6 +184,7 @@ impl Context {
       facts,
       analysis,
       full_graph: graph,
+      first_paint_ts,
       fcp,
       lcp,
       fcp_observed,
@@ -245,21 +250,35 @@ impl Context {
     })
   }
 
-  /// Simulated Total Blocking Time under `throttling`, measured over CPU
-  /// tasks that finish after `fcp_ms` in the simulated full page graph.
+  /// Simulated Total Blocking Time under `throttling`, matching Lighthouse's
+  /// `LanternTotalBlockingTime`: sums blocking time (`(dur - 50ms).max(0)`)
+  /// over simulated CPU tasks between `fcp_ms` and simulated TTI (the first
+  /// 5-second quiet window without >50ms CPU tasks after `fcp_ms`, or
+  /// simulation end), prorating tasks that straddle `fcp_ms`.
   #[must_use]
   pub fn simulated_tbt(&self, throttling: Throttling, fcp_ms: f64) -> Option<f64> {
     let simulator = Simulator::new(&self.facts, &self.analysis, throttling);
     let result = simulator.simulate(&self.full_graph).ok()?;
-    let mut tbt = 0.0;
-    for (node_id, (start, end)) in &result.node_timings {
-      if matches!(self.full_graph.nodes[*node_id].kind, NodeKind::Cpu { .. }) && *end > fcp_ms {
-        let clipped_start = start.max(fcp_ms);
-        let dur = (*end - clipped_start).max(0.0);
-        tbt += (dur - 50.0).max(0.0);
-      }
-    }
-    Some(tbt.round())
+    let mut cpu_tasks: Vec<(f64, f64)> = result
+      .node_timings
+      .iter()
+      .filter(|(node_id, _)| matches!(self.full_graph.nodes[**node_id].kind, NodeKind::Cpu { .. }))
+      .map(|(node_id, &(sim_start, sim_end))| {
+        let node = &self.full_graph.nodes[*node_id];
+        anchor_simulated_cpu_task(
+          sim_start,
+          sim_end,
+          node.start_time_us,
+          node.end_time_us,
+          self.first_paint_ts,
+          fcp_ms,
+        )
+      })
+      .collect();
+    cpu_tasks.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let max_task_end = cpu_tasks.iter().map(|&(_, end)| end).fold(0.0_f64, f64::max);
+    let sim_end_ms = result.time_ms.max(fcp_ms).max(max_task_end);
+    Some(calculate_simulated_tbt(&cpu_tasks, fcp_ms, sim_end_ms).round())
   }
 
   /// `LargestContentfulPaint.getEstimateFromSimulation`: the last thing
@@ -465,4 +484,112 @@ pub fn wasted_ms_from_bytes(wasted_bytes: f64, analysis: &NetworkAnalysis) -> f6
   }
   let wasted_ms = wasted_bytes * 8.0 / bits_per_second * 1000.0;
   (wasted_ms / 10.0).round() * 10.0
+}
+
+const LONG_TASK_THRESHOLD_MS: f64 = 50.0;
+const TTI_QUIET_WINDOW_MS: f64 = 5_000.0;
+
+/// Preserve causal FCP ordering for CPU tasks that ran after observed FCP
+/// (such as inline scripts or post-paint event handlers that only link to the
+/// document root in `full_graph` and would otherwise finish in parallel with
+/// render-blocking subresources before simulated `fcp_ms`).
+fn anchor_simulated_cpu_task(
+  sim_start: f64,
+  sim_end: f64,
+  obs_start_us: Micro,
+  obs_end_us: Micro,
+  obs_fcp_us: Micro,
+  sim_fcp_ms: f64,
+) -> (f64, f64) {
+  let sim_dur = (sim_end - sim_start).max(0.0);
+  if obs_start_us >= obs_fcp_us {
+    let delta_after_fcp_ms = crate::units::micros_to_ms(obs_start_us - obs_fcp_us);
+    let earliest_start = sim_fcp_ms + delta_after_fcp_ms;
+    if sim_start < earliest_start {
+      return (earliest_start, earliest_start + sim_dur);
+    }
+  } else if obs_end_us > obs_fcp_us && sim_end <= sim_fcp_ms {
+    let obs_dur = crate::units::micros_to_ms(obs_end_us - obs_start_us);
+    if obs_dur > 0.0 {
+      let post_fcp_frac = (crate::units::micros_to_ms(obs_end_us - obs_fcp_us) / obs_dur).clamp(0.0, 1.0);
+      let start = sim_fcp_ms - (1.0 - post_fcp_frac) * sim_dur;
+      return (start, start + sim_dur);
+    }
+  }
+  (sim_start, sim_end)
+}
+
+/// Compute simulated TTI (first 5s quiet window without >50ms tasks after
+/// `fcp_ms`, or `sim_end_ms`) and sum prorated blocking time between `fcp_ms`
+/// and that TTI, matching Lighthouse's `calculateSumOfBlockingTime`.
+fn calculate_simulated_tbt(cpu_tasks: &[(f64, f64)], fcp_ms: f64, sim_end_ms: f64) -> f64 {
+  let tti_ms = compute_simulated_tti(cpu_tasks, fcp_ms, sim_end_ms);
+  let mut tbt = 0.0;
+  for &(start, end) in cpu_tasks {
+    let total_dur = (end - start).max(0.0);
+    if total_dur <= LONG_TASK_THRESHOLD_MS || end <= fcp_ms || start >= tti_ms {
+      continue;
+    }
+    let blocking_time = total_dur - LONG_TASK_THRESHOLD_MS;
+    if start < fcp_ms || end > tti_ms {
+      let overlap = (end.min(tti_ms) - start.max(fcp_ms)).max(0.0);
+      tbt += blocking_time * (overlap / total_dur);
+    } else {
+      tbt += blocking_time;
+    }
+  }
+  tbt
+}
+
+fn compute_simulated_tti(cpu_tasks: &[(f64, f64)], fcp_ms: f64, sim_end_ms: f64) -> f64 {
+  let mut window_start = fcp_ms;
+  for &(start, end) in cpu_tasks {
+    let dur = (end - start).max(0.0);
+    if end <= fcp_ms || dur <= LONG_TASK_THRESHOLD_MS {
+      continue;
+    }
+    if start - window_start >= TTI_QUIET_WINDOW_MS {
+      return window_start;
+    }
+    window_start = window_start.max(end);
+  }
+  if sim_end_ms - window_start >= TTI_QUIET_WINDOW_MS {
+    window_start
+  } else {
+    sim_end_ms.max(window_start)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn simulated_tbt_prorates_fcp_straddling_and_caps_at_tti() {
+    // FCP at 200ms.
+    // - [0, 180]: ends before FCP -> 0ms
+    // - [100, 300]: 200ms total (150ms blocking), half after FCP -> 75ms
+    // - [400, 520]: 120ms total -> 70ms blocking
+    // - [550, 590]: 40ms total (<= 50ms) -> 0ms
+    // 5s quiet window after 520ms -> TTI = 520ms.
+    // - [6000, 6400]: post-TTI user interaction -> excluded!
+    let tasks = vec![
+      (0.0, 180.0),
+      (100.0, 300.0),
+      (400.0, 520.0),
+      (550.0, 590.0),
+      (6_000.0, 6_400.0),
+    ];
+    let tbt = calculate_simulated_tbt(&tasks, 200.0, 6_500.0);
+    assert!((tbt - 145.0).abs() < 1e-6, "expected 145.0, got {tbt}");
+  }
+
+  #[test]
+  fn simulated_tbt_uses_simulation_end_when_no_quiet_window_reached() {
+    // FCP at 100ms, sim ends at 1000ms (no 5s quiet window yet).
+    let tasks = vec![(150.0, 250.0), (500.0, 700.0)];
+    let tbt = calculate_simulated_tbt(&tasks, 100.0, 1_000.0);
+    // 50ms + 150ms = 200ms
+    assert!((tbt - 200.0).abs() < 1e-6, "expected 200.0, got {tbt}");
+  }
 }

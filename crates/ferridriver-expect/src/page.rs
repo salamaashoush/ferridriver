@@ -580,7 +580,7 @@ mod tests {
     assert!(err.message.contains("expect(page).toBeAccessible() failed"));
     let detail = err.diff.unwrap_or_default();
     assert!(detail.contains("3 violation(s) across 2 rule(s)"), "{detail}");
-    assert!(detail.contains("Lighthouse score: 37/100"), "{detail}");
+    assert!(detail.contains("Lighthouse score: 29/100"), "{detail}");
     // Worst-first order: critical `image-alt` appears before serious `color-contrast`.
     let alt_pos = detail.find("[critical] image-alt").unwrap_or(usize::MAX);
     let contrast_pos = detail.find("[serious] color-contrast").unwrap_or(usize::MAX);

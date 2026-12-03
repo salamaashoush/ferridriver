@@ -1380,8 +1380,8 @@ fn weighted_category_scoring_and_filtering_options() {
     },
   );
   assert_eq!(bp_only.scores.seo, None);
-  // Binary BP weights: doctype(1) + charset(1) + viewport(1) + aspect(1) + responsive(1) + paste(1) + console(1) = 7 passing, is-on-https(5) failing => 7/12 = 58%
-  assert_eq!(bp_only.scores.best_practices, Some(58));
+  // Binary BP weights: doctype(1) + charset(1) + viewport(1) + aspect(1) + responsive(1) + paste(3) + console(1) = 9 passing, is-on-https(5) failing => 9/14 = 64%
+  assert_eq!(bp_only.scores.best_practices, Some(64));
   assert!(bp_only.by_category(AuditCategory::Seo).is_empty());
   assert!(!bp_only.by_category(AuditCategory::BestPractices).is_empty());
 
@@ -1549,4 +1549,258 @@ fn markdown_terminal_and_html_renderers_produce_safe_structured_output() {
   assert!(!html.contains("<script>alert(1)</script>"));
   assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
   assert!(html.contains("Test &lt;Title&gt; &amp; Co"));
+}
+
+// ── Lighthouse 13.7.0 Category Scoring Conformance ──────────────────────
+
+mod lighthouse_conformance {
+  use super::*;
+
+  /// Clean HTTPS page where all 8 binary Best Practices audits pass, 0 of 5
+  /// informative security headers are present, `canonical` / `hreflang` /
+  /// `robots-txt` are `NotApplicable`, and `structured-data` is `Informative`.
+  fn clean_https_page() -> Artifacts {
+    let mut artifacts = served(200, vec![header("Content-Type", "text/html; charset=utf-8")]);
+    artifacts.doctype = Some(Doctype {
+      name: "html".into(),
+      public_id: String::new(),
+      system_id: String::new(),
+      document_compat_mode: "CSS1Compat".into(),
+    });
+    artifacts.document_title = "Lighthouse 13.7.0 Conformance".into();
+    artifacts.metas = vec![
+      meta("description", "Valid meta description for SEO conformance."),
+      meta("viewport", "width=device-width, initial-scale=1"),
+    ];
+    artifacts.structured_data = vec![StructuredDataArtifact {
+      kind: "json-ld".into(),
+      raw: r#"{"@context":"https://schema.org","@type":"WebPage","name":"Conformance"}"#.into(),
+      ..StructuredDataArtifact::default()
+    }];
+    artifacts
+  }
+
+  /// Same as [`clean_https_page`], plus a valid self-referencing canonical URL
+  /// so there are 7 weight-1 binary SEO audits alongside `is-crawlable`.
+  fn clean_https_page_with_canonical() -> Artifacts {
+    let mut artifacts = clean_https_page();
+    artifacts.links = vec![link(
+      "canonical",
+      "https://example.com/page",
+      "https://example.com/page",
+    )];
+    artifacts
+  }
+
+  fn audit_by_id<'a>(report: &'a PageQualityReport, id: &str) -> Option<&'a AuditResult> {
+    report.audits.iter().find(|a| a.id == id)
+  }
+
+  #[test]
+  fn wire_weights_and_exact_seo_weight_match_lighthouse_13_7_0() {
+    let report = run(&clean_https_page_with_canonical(), &PageQualityOptions::default());
+
+    // Best Practices binary weights (total = 14: 5 + 3 + 1*6).
+    assert_eq!(audit_by_id(&report, "is-on-https").map(|a| a.weight), Some(5));
+    assert_eq!(
+      audit_by_id(&report, "paste-preventing-inputs").map(|a| a.weight),
+      Some(3)
+    );
+    for id in [
+      "image-aspect-ratio",
+      "image-size-responsive",
+      "doctype",
+      "charset",
+      "errors-in-console",
+      "viewport",
+    ] {
+      assert_eq!(
+        audit_by_id(&report, id).map(|a| (a.score_display_mode, a.weight)),
+        Some((ScoreDisplayMode::Binary, 1)),
+        "{id} must be Binary weight 1"
+      );
+    }
+
+    // Security advisories and informative SEO carry weight 0 so they never distort Lighthouse scores.
+    for id in [
+      "structured-data",
+      "csp-xss",
+      "has-hsts",
+      "origin-isolation",
+      "clickjacking-mitigation",
+      "trusted-types-xss",
+    ] {
+      assert_eq!(
+        audit_by_id(&report, id).map(|a| (a.score_display_mode, a.weight)),
+        Some((ScoreDisplayMode::Informative, 0)),
+        "{id} must be Informative weight 0"
+      );
+    }
+
+    // SEO wire weights: `is-crawlable` stays `u32 = 4` on the wire while exact
+    // Lighthouse 13.7.0 scoring weight is `93 / 23 = 4.043478260869565`.
+    assert_eq!(audit_by_id(&report, "is-crawlable").map(|a| a.weight), Some(4));
+    assert!(
+      (lighthouse_seo_weight("is-crawlable", 4) - (93.0_f64 / 23.0_f64)).abs() < 1e-12,
+      "is-crawlable exact weight must equal 93/23"
+    );
+    assert!(
+      (LIGHTHOUSE_IS_CRAWLABLE_WEIGHT - 4.043_478_260_869_565_f64).abs() < 1e-12,
+      "is-crawlable exact weight must match Lighthouse 13.7.0 default-config.js"
+    );
+    for id in [
+      "document-title",
+      "meta-description",
+      "http-status-code",
+      "link-text",
+      "crawlable-anchors",
+      "robots-txt",
+      "image-alt",
+      "hreflang",
+      "canonical",
+    ] {
+      assert_eq!(
+        audit_by_id(&report, id).map(|a| a.weight),
+        Some(1),
+        "{id} must have SEO weight 1"
+      );
+    }
+  }
+
+  #[test]
+  fn best_practices_score_is_100_even_with_zero_security_headers() {
+    let report = run(&clean_https_page(), &PageQualityOptions::default());
+
+    assert_eq!(report.scores.best_practices, Some(100));
+    assert_eq!(report.scores.security, Some(0));
+    assert!(report.failures().is_empty());
+  }
+
+  #[test]
+  fn best_practices_score_when_only_paste_preventing_inputs_fails_is_79() {
+    let mut page = clean_https_page();
+    page.inputs = vec![Input {
+      r#type: "password".into(),
+      prevents_paste: Some(true),
+      selector: "input#password".into(),
+      snippet: "<input id=\"password\" type=\"password\">".into(),
+    }];
+
+    let report = run(&page, &PageQualityOptions::default());
+
+    let failures = report.failures();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].id, "paste-preventing-inputs");
+    assert_eq!(failures[0].weight, 3);
+    // round(100 * 11 / 14) = 79
+    assert_eq!(report.scores.best_practices, Some(79));
+  }
+
+  #[test]
+  fn best_practices_score_when_only_is_on_https_fails_is_64() {
+    let mut page = clean_https_page();
+    page.url = "http://example.com/page".into();
+    page.main_document = Some(MainDocument {
+      url: "http://example.com/page".into(),
+      status_code: 200,
+      response_headers: vec![header("Content-Type", "text/html; charset=utf-8")],
+    });
+
+    let report = run(&page, &PageQualityOptions::default());
+
+    let failures = report.failures();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].id, "is-on-https");
+    assert_eq!(failures[0].weight, 5);
+    // round(100 * 9 / 14) = 64
+    assert_eq!(report.scores.best_practices, Some(64));
+  }
+
+  #[test]
+  fn best_practices_score_when_only_errors_in_console_fails_is_93() {
+    let mut page = clean_https_page();
+    page.console_errors = vec![ConsoleErrorArtifact {
+      message: "Uncaught ReferenceError: boom is not defined".into(),
+      source: "javascript".into(),
+      url: "https://example.com/app.js".into(),
+    }];
+
+    let report = run(&page, &PageQualityOptions::default());
+
+    let failures = report.failures();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].id, "errors-in-console");
+    assert_eq!(failures[0].weight, 1);
+    // round(100 * 13 / 14) = 93
+    assert_eq!(report.scores.best_practices, Some(93));
+  }
+
+  #[test]
+  fn seo_score_is_100_excluding_not_applicable_and_informative_audits() {
+    let mut page = clean_https_page();
+    // Even an informative warning on `structured-data` must never reduce the SEO score.
+    page.structured_data = vec![StructuredDataArtifact {
+      kind: "json-ld".into(),
+      raw: "{invalid json".into(),
+      ..StructuredDataArtifact::default()
+    }];
+
+    let report = run(&page, &PageQualityOptions::default());
+
+    for na_id in ["canonical", "hreflang", "robots-txt"] {
+      assert_eq!(
+        audit_by_id(&report, na_id).map(|a| (a.score_display_mode, a.score)),
+        Some((ScoreDisplayMode::NotApplicable, None)),
+        "{na_id} should be NotApplicable"
+      );
+    }
+    assert_eq!(
+      audit_by_id(&report, "structured-data").map(|a| (a.score_display_mode, a.score, a.passed)),
+      Some((ScoreDisplayMode::Informative, None, false))
+    );
+    assert_eq!(report.scores.seo, Some(100));
+  }
+
+  #[test]
+  fn seo_score_when_only_is_crawlable_fails_matches_lighthouse_13_7_0_exact_integer_63() {
+    let mut page = clean_https_page_with_canonical();
+    page.metas.push(meta("robots", "noindex"));
+
+    let report = run(&page, &PageQualityOptions::default());
+
+    let seo_binary: Vec<&AuditResult> = report
+      .by_category(AuditCategory::Seo)
+      .into_iter()
+      .filter(|a| a.score_display_mode == ScoreDisplayMode::Binary)
+      .collect();
+    assert_eq!(seo_binary.len(), 8, "7 weight-1 SEO audits + is-crawlable");
+    let failures = report.failures();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].id, "is-crawlable");
+    assert_eq!(failures[0].weight, 4);
+    // Exact LH 13.7.0: round(100 * 7.0 / (7.0 + 4.043478260869565)) = 63
+    // (Whereas naive integer weight 4 would wrongly produce round(700 / 11) = 64.)
+    assert_eq!(report.scores.seo, Some(63));
+  }
+
+  #[test]
+  fn seo_score_when_only_meta_description_fails_matches_lighthouse_13_7_0_exact_integer_91() {
+    let mut page = clean_https_page_with_canonical();
+    page.metas.retain(|m| !m.name.eq_ignore_ascii_case("description"));
+
+    let report = run(&page, &PageQualityOptions::default());
+
+    let seo_binary: Vec<&AuditResult> = report
+      .by_category(AuditCategory::Seo)
+      .into_iter()
+      .filter(|a| a.score_display_mode == ScoreDisplayMode::Binary)
+      .collect();
+    assert_eq!(seo_binary.len(), 8, "7 weight-1 SEO audits + is-crawlable");
+    let failures = report.failures();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].id, "meta-description");
+    assert_eq!(failures[0].weight, 1);
+    // Exact LH 13.7.0: round(100 * (6.0 + 4.043478260869565) / (7.0 + 4.043478260869565)) = 91
+    assert_eq!(report.scores.seo, Some(91));
+  }
 }

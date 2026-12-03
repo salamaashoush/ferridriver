@@ -83,6 +83,7 @@ impl McpServer {
       url: None,
       reload: p.reload,
       preset,
+      emulate_viewport: true,
       categories,
       include_coverage: p.include_coverage.unwrap_or(false),
       include_selector_stats: p.include_selector_stats.unwrap_or(false),

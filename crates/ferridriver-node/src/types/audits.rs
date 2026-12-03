@@ -375,6 +375,7 @@ pub fn analyze_trace(json: String, preset: Option<String>) -> Result<serde_json:
   let opts = ferridriver::ferridriver_perf::AnalyzeOptions {
     preset: scoring_preset,
     coverage: None,
+    ..Default::default()
   };
   let bytes = json.into_bytes();
   let report = ferridriver::ferridriver_perf::analyze_json_with_options(&bytes, &opts)

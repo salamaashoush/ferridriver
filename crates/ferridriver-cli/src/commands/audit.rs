@@ -1,16 +1,21 @@
 //! `ferridriver audit` — Lighthouse-style page auditing, CI quality budgets,
 //! and offline Chrome trace / V8 heap snapshot analysis.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use ferridriver::accessibility::AccessibilityReport;
-use ferridriver::audit::{AuditCategorySelection, AuditOptions, BLINK_SELECTOR_STATS_CATEGORY, UnifiedAuditReport};
+use ferridriver::audit::{
+  AuditCategorySelection, AuditOptions, BLINK_SELECTOR_STATS_CATEGORY, UnifiedAuditReport, preset_device_scale_factor,
+  preset_viewport,
+};
 use ferridriver::coverage::{CoverageRange, CssCoverageEntry, JsCoverageEntry};
 use ferridriver::ferridriver_audits::{AuditBudget, AuditMetrics, AuditScores, PageQualityReport};
 use ferridriver::ferridriver_perf::{self, AnalyzeOptions, CoverageData, CoverageEntrySummary, ScoringPreset};
 use ferridriver::heap::{HeapSnapshot, LeakOptions};
-use ferridriver::options::{BrowserContextOptions, BrowserKind, BrowserSelection, LaunchOptions, StorageStateInput};
+use ferridriver::options::{
+  BrowserContextOptions, BrowserKind, BrowserSelection, LaunchOptions, StorageStateInput, ViewportOption,
+};
 use ferridriver_config::FerridriverConfig;
 use ferridriver_session::{ScriptKind, ScriptRequest};
 use serde::Deserialize;
@@ -38,7 +43,7 @@ async fn run_trace(args: cli::AuditTraceArgs) -> anyhow::Result<()> {
     .with_context(|| format!("reading trace {}", args.file.display()))?;
   let opts = AnalyzeOptions {
     preset: args.preset.into(),
-    coverage: None,
+    ..AnalyzeOptions::default()
   };
   let report = ferridriver_perf::analyze_json_with_options(&bytes, &opts)
     .map_err(|e| anyhow::anyhow!("analyzing trace {}: {e}", args.file.display()))?;
@@ -132,6 +137,7 @@ async fn run_live(config: FerridriverConfig, args: cli::AuditArgs) -> anyhow::Re
     include_selector_stats: args.selector_stats,
     save_trace_path: args.save_trace.clone(),
     budget,
+    emulate_viewport: args.session.is_none(),
     ..AuditOptions::default()
   };
 
@@ -176,6 +182,22 @@ async fn run_live(config: FerridriverConfig, args: cli::AuditArgs) -> anyhow::Re
   Ok(())
 }
 
+fn lighthouse_context_options(preset: ScoringPreset, storage_state: Option<PathBuf>) -> BrowserContextOptions {
+  let (width, height) = preset_viewport(preset);
+  let is_mobile = matches!(preset, ScoringPreset::Mobile);
+  BrowserContextOptions {
+    viewport: ViewportOption::Size {
+      width: i64::from(width),
+      height: i64::from(height),
+    },
+    device_scale_factor: Some(preset_device_scale_factor(preset)),
+    is_mobile: Some(is_mobile),
+    has_touch: Some(is_mobile),
+    storage_state: storage_state.map(StorageStateInput::Path),
+    ..BrowserContextOptions::default()
+  }
+}
+
 async fn run_live_standalone(
   config: FerridriverConfig,
   args: &cli::AuditArgs,
@@ -200,19 +222,15 @@ async fn run_live_standalone(
     .with_context(|| format!("launching {} for audit", selection.browser.name()))?;
 
   let outcome: anyhow::Result<UnifiedAuditReport> = async {
-    let page = if let Some(storage_path) = args.storage_state.clone() {
-      let context = browser
-        .new_context()
-        .options(BrowserContextOptions {
-          storage_state: Some(StorageStateInput::Path(storage_path)),
-          ..BrowserContextOptions::default()
-        })
-        .await
-        .context("creating browser context with --storage-state")?;
-      context.new_page().await.context("opening audit page")?
-    } else {
-      browser.new_page().await.context("opening audit page")?
-    };
+    let context = browser
+      .new_context()
+      .options(lighthouse_context_options(
+        audit_opts.preset,
+        args.storage_state.clone(),
+      ))
+      .await
+      .context("creating browser context for audit")?;
+    let page = context.new_page().await.context("opening audit page")?;
 
     page.audit().options(audit_opts).await.context("running page audit")
   }
@@ -248,10 +266,7 @@ async fn run_live_on_instance(
       let context = provisioned
         .browser
         .new_context()
-        .options(BrowserContextOptions {
-          storage_state: Some(StorageStateInput::Path(storage_path)),
-          ..BrowserContextOptions::default()
-        })
+        .options(lighthouse_context_options(audit_opts.preset, Some(storage_path)))
         .await
         .context("creating browser context with --storage-state")?;
       context.new_page().await.context("opening audit page")?
@@ -504,6 +519,7 @@ async fn run_live_on_session(
     let analyze_opts = AnalyzeOptions {
       preset: opts.preset,
       coverage: coverage.as_ref(),
+      ..AnalyzeOptions::default()
     };
     Some(ferridriver_perf::analyze_values_with_options(
       &trace_events,
@@ -624,9 +640,24 @@ fn assemble_unified_report(
   scores.accessibility = accessibility.as_ref().and_then(AccessibilityReport::lighthouse_score);
 
   let measured = AuditMetrics {
-    lcp_ms: performance.as_ref().and_then(|p| p.metrics.largest_contentful_paint),
-    fcp_ms: performance.as_ref().and_then(|p| p.metrics.first_contentful_paint),
-    tbt_ms: performance.as_ref().and_then(|p| p.metrics.total_blocking_time),
+    lcp_ms: performance.as_ref().and_then(|p| {
+      p.simulated
+        .as_ref()
+        .and_then(|s| s.lcp_ms)
+        .or(p.metrics.largest_contentful_paint)
+    }),
+    fcp_ms: performance.as_ref().and_then(|p| {
+      p.simulated
+        .as_ref()
+        .and_then(|s| s.fcp_ms)
+        .or(p.metrics.first_contentful_paint)
+    }),
+    tbt_ms: performance.as_ref().and_then(|p| {
+      p.simulated
+        .as_ref()
+        .and_then(|s| s.tbt_ms)
+        .or(p.metrics.total_blocking_time)
+    }),
     cls: performance.as_ref().map(|p| p.metrics.cumulative_layout_shift),
     a11y_violations: accessibility.as_ref().map(AccessibilityReport::violation_count),
   };
@@ -1144,5 +1175,37 @@ mod tests {
     assert!(heap_md.contains("# Heap Leak Report"), "{heap_md}");
     assert!(heap_md.contains("LeakedItem"), "{heap_md}");
     Ok(())
+  }
+
+  #[test]
+  fn lighthouse_context_options_matches_mobile_and_desktop_presets() {
+    let mobile = lighthouse_context_options(ScoringPreset::Mobile, None);
+    assert_eq!(
+      mobile.viewport,
+      ViewportOption::Size {
+        width: 412,
+        height: 823,
+      }
+    );
+    assert_eq!(mobile.device_scale_factor, Some(1.75));
+    assert_eq!(mobile.is_mobile, Some(true));
+    assert_eq!(mobile.has_touch, Some(true));
+    assert!(mobile.storage_state.is_none());
+
+    let desktop = lighthouse_context_options(ScoringPreset::Desktop, Some(PathBuf::from("auth.json")));
+    assert_eq!(
+      desktop.viewport,
+      ViewportOption::Size {
+        width: 1350,
+        height: 940,
+      }
+    );
+    assert_eq!(desktop.device_scale_factor, Some(1.0));
+    assert_eq!(desktop.is_mobile, Some(false));
+    assert_eq!(desktop.has_touch, Some(false));
+    assert!(matches!(
+      desktop.storage_state,
+      Some(StorageStateInput::Path(ref p)) if p == Path::new("auth.json")
+    ));
   }
 }

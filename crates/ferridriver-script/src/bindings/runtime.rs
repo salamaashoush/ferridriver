@@ -141,6 +141,7 @@ fn analyze_trace<'js>(
   let analyze_opts = ferridriver::ferridriver_perf::AnalyzeOptions {
     preset,
     coverage: parsed_opts.coverage.as_ref(),
+    ..Default::default()
   };
 
   let report = if let Some(text) = trace.as_string() {
