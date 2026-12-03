@@ -12,7 +12,7 @@ Ferridriver includes a native Cucumber and Gherkin framework that translates `.f
 Under the hood, Gherkin files parse in parallel and resolve steps through a two-tier matcher (an exact literal hash table first, followed by compiled Cucumber Expressions and regular expressions). You can author steps in TypeScript or JavaScript, use the **163 built-in declarative steps**, write Rust step handlers, or combine them in the same suite.
 
 :::tip Migrating from `playwright-bdd` or `@cucumber/cucumber`
-Existing `playwright-bdd` (`createBdd`, `defineBddConfig`, `defineBddProject`, `cucumberReporter`, `$tags`/`$testInfo`/`$step`/`$uri`/`$test`/`$workerInfo`) and `@cucumber/cucumber` suites run natively with zero Node.js and zero codegen step. Ferridriver auto-discovers `playwright.config.ts` and compiles TypeScript step files on the fly with its pure-Rust Oxc (`ferrijs-bundle`) compiler.
+Existing `playwright-bdd` (`createBdd`, `test`, `defineBddConfig`, `defineBddProject`, `cucumberReporter`, `$tags`/`$testInfo`/`$step`/`$uri`/`$test`/`$workerInfo`) and `@cucumber/cucumber` suites run natively with zero Node.js and zero codegen step. Ferridriver auto-discovers `playwright.config.ts`, `.mts`, `.js`, and `.mjs` (accepting either a scalar glob string or an array for `features` and `steps`) and compiles TypeScript step files on the fly with its pure-Rust Oxc (`ferrijs-bundle`) compiler.
 :::
 
 ## Three ways to author BDD
@@ -50,7 +50,7 @@ ferridriver bdd --list-steps
 
 Step files are compiled with Oxc (`ferrijs-bundle`) into QuickJS bytecode once and loaded per worker from a content-hashed disk cache. On repeat runs, unchanged source files skip both compilation and bytecode generation.
 
-See the [JavaScript & TypeScript API](/bdd/javascript-api) guide for `createBdd(test)`, custom fixtures, `@cucumber/cucumber` World classes, and `playwright.config.ts` auto-discovery.
+See the [JavaScript & TypeScript API](/bdd/javascript-api) guide for `createBdd(test)`, custom fixtures, `@cucumber/cucumber` World classes, and `playwright.config.ts` (`.mts`, `.js`, `.mjs`) auto-discovery.
 
   </Tab>
   <Tab label="Built-in Steps">
@@ -132,7 +132,7 @@ cargo test --test bdd
 
 The Rust step registry and the JS/TS step registry merge into one shared registry. A single `.feature` file can freely combine built-in steps, custom Rust steps, and JS/TS step definitions, and lifecycle hooks from both sides run together.
 
-If your custom steps intentionally reuse an expression defined by the built-in library (such as `I navigate to {string}`), set `builtinSteps = false` under `[test]` in `ferridriver.toml`. Projects using `playwright.config.ts` with `defineBddConfig` disable built-in steps automatically.
+If your custom steps intentionally reuse an expression defined by the built-in library (such as `I navigate to {string}`), set `builtinSteps = false` under `[test]` in `ferridriver.toml`. Projects using `playwright.config.ts` (or `.mts`, `.js`, `.mjs`) with `defineBddConfig` or `defineBddProject` disable built-in steps automatically.
 
 ## Fixtures in a scenario
 

@@ -28,7 +28,11 @@ ferridriver bdd \
 ferridriver bdd tests/features/checkout.feature:14
 ```
 
-`--steps` is repeatable and overrides `[test].steps` from config. When omitted, Ferridriver loads `steps/**/*.{js,ts}` and `step_definitions/**/*.{js,ts}` (or the globs configured in `ferridriver.toml` / `playwright.config.ts`).
+`--steps` is repeatable and overrides `[test].steps` from config. When `--steps` is omitted:
+
+- Ferridriver uses `[test].steps` from `ferridriver.toml` (or `defineBddConfig` / `defineBddProject` in `playwright.config.*`).
+- If neither `steps` nor `extensions` are configured, Ferridriver runs directly on the Rust/built-in step registry (163 built-in steps) without starting a JS VM.
+- When `extensions` are configured without explicit `steps`, it falls back to `steps/**/*.{js,ts}` and `step_definitions/**/*.{js,ts}`.
 
 To scaffold a new BDD workspace with sample features, steps, and config, run:
 
@@ -70,6 +74,8 @@ ferridriver init --bdd
 | `--strict` / `--no-strict` | Fail on undefined or pending steps (`--strict`, default) or report them without failing (`--no-strict`) |
 | `--language LANG` | Default Gherkin keyword language (`en`, `de`, `fr`, ...) |
 | `--world-parameters JSON` | JSON object exposed as `this.parameters` in every scenario |
+| `-u`, `--update-snapshots [MODE]` | Update visual/ARIA snapshots (`all`, `changed`, `missing`, `none`, or `default`; bare `-u` defaults to `changed`) |
+| `--ignore-snapshots` | Skip screenshot and snapshot comparisons |
 | `--watch` | Re-run automatically when feature or step files change |
 | `--ui` | Launch the interactive localhost UI app with live results and trace links (`--ui-port PORT` sets the port) |
 | `--debug [start\|fail]` | Pause before the first action (`--debug`) or on first failure (`--debug=fail`) and expose a live browser session for inspection |
@@ -121,7 +127,7 @@ Ferridriver supports all core test-runner reporters alongside BDD-specific forma
 | `tap` / `tap-flat` | Test Anything Protocol output (nested or flat) |
 | `teamcity` | TeamCity service messages |
 | `ctrf` | Common Test Report Format JSON (`ctrf-report.json`) |
-| `cucumber-json` | Cucumber JSON document for Cucumber dashboards (`cucumber.json`) |
+| `cucumber-json` / `cucumber` | Cucumber JSON document for Cucumber dashboards (`cucumber.json`) |
 | `messages` / `ndjson` | Cucumber Messages NDJSON stream (`cucumber-messages.ndjson`) |
 | `perfetto` | Perfetto timeline trace (`perfetto.json`) |
 | `allure` | Allure results directory (`allure-results/`) |
@@ -160,4 +166,12 @@ There is no built-in `cucumber-html` reporter. Emit `cucumber-json` and pass the
 
 ## Environment variables
 
-Shared runner environment variables (`FERRIDRIVER_DEBUG`, `FERRIDRIVER_PROFILE`, `RUST_LOG`, and per-reporter `FERRIDRIVER_<NAME>_OUTPUT_FILE`) apply to `ferridriver bdd` runs. See the [CLI reference](/cli/ferridriver) for the full list.
+BDD-specific environment variables:
+
+| Variable | Description |
+| --- | --- |
+| `FERRIDRIVER_FEATURES` | Comma-separated feature file globs (default: `features/**/*.feature`) |
+| `FERRIDRIVER_TAGS` | Tag filter expression (e.g. `@smoke and not @wip`) |
+| `FERRIDRIVER_EXTENSIONS` | Comma-separated extension paths/specs used when `--extension` flags are omitted |
+
+Shared runner environment variables (`FERRIDRIVER_DEBUG`, `FERRIDRIVER_PROFILE`, `RUST_LOG`, and per-reporter `FERRIDRIVER_<NAME>_OUTPUT_FILE`) also apply to `ferridriver bdd` runs. See the [CLI reference](/cli/ferridriver) for the full list.

@@ -63,7 +63,7 @@ Every `playwright-bdd` step and hook can destructure six built-in scenario fixtu
 
 ### Auto-discovered `playwright.config.ts`
 
-If your repository already has a `playwright.config.ts` using `defineBddConfig`, `defineBddProject`, or `cucumberReporter`, run `ferridriver bdd` with no extra flags. Ferridriver auto-discovers the config, wires `features` and `steps`, disables built-in steps to prevent expression collisions, and maps `cucumberReporter(...)` tuples onto native reporters:
+If your repository already has a `playwright.config.ts` (or `.mts`, `.js`, `.mjs`) using `defineBddConfig`, `defineBddProject`, or `cucumberReporter`, run `ferridriver bdd` with no extra flags. Ferridriver auto-discovers the config, wires `features` and `steps` (each accepting either a single glob string or an array), disables built-in steps to prevent expression collisions, and maps `cucumberReporter(...)` tuples onto native reporters:
 
 ```ts title="playwright.config.ts"
 import { defineConfig } from '@playwright/test';
@@ -87,8 +87,10 @@ export default defineConfig({
 
 For multi-project suites, `defineBddProject({ name, features, steps, ... })` returns `{ name, testDir }` directly inside `projects: [...]`.
 
+`cucumberReporter(type, options)` maps `'json'` to `'cucumber-json'` and `'message'` to `'messages'`, passing other reporter names (such as `'junit'`, `'rerun'`, `'usage'`, and `'html'`) through directly. Note that `'cucumber-html'` is not built in—emit `'json'` and pass the generated file to an external HTML generator—and Ferridriver's progress reporter is `'progress'`.
+
 :::tip Editor typechecking without installing npm packages
-Run `ferridriver ext types` to materialize TypeScript declarations for `playwright-bdd`, `@cucumber/cucumber`, and `@ferridriver/test` into `node_modules/` so your editor typechecks imports cleanly without installing any npm packages.
+Run `ferridriver ext types` to materialize TypeScript declarations for `playwright-bdd`, `@cucumber/cucumber`, `cucumber`, `@ferridriver/test`, `@ferridriver/extension`, and `@types/node` into `node_modules/` (or a custom directory via `--out <DIR>`) so your editor typechecks imports cleanly without installing any npm packages.
 :::
 
 ## `@cucumber/cucumber` drop-in API
@@ -134,6 +136,8 @@ Given(/^a case-insensitive (hello) greeting$/i, async function (word: string) {
 });
 ```
 
+Unmatched optional regex capture groups such as `(foo)?` arrive as `null` (not `""`), while a matched empty capture `()` arrives as `""`, matching `@cucumber/cucumber`.
+
 ### Per-step timeout
 
 Pass an options object between the pattern and the handler to override the timeout for a single step:
@@ -174,7 +178,7 @@ Use `bindSteps(mergeTests(a, b))` when steps in the same scenario need fixtures 
 Each scenario creates one shared scenario object that acts as both `this` and the fixture bag. It is passed as the first argument whenever the handler asks for it:
 
 - The first parameter is destructured: `async ({ page }, count) => ...`
-- The step was registered via `createBdd(test)` or `bindSteps(test)`
+- The step was registered via `createBdd(test)` (unless `{ worldFixture }` is configured) or `bindSteps(test)`
 - The handler declares one more parameter than the step pattern captures: `(world, count) => ...` for a pattern with one `{int}`
 
 Any other function signature receives only the captured step arguments—matching `@cucumber/cucumber` exactly (`function (count) { this.count = count; }`).
@@ -216,7 +220,7 @@ If a scenario mixes steps bound to two unrelated `test` chains, Ferridriver fail
 
 ## Hooks
 
-Register lifecycle hooks with `Before` / `BeforeScenario`, `After` / `AfterScenario`, `BeforeStep`, `AfterStep`, `BeforeAll` / `BeforeWorker`, and `AfterAll` / `AfterWorker`:
+Register lifecycle hooks via `@cucumber/cucumber` (`Before`, `After`, `BeforeAll`, `AfterAll`, `BeforeStep`, `AfterStep`) or via `createBdd(...)` / `bindSteps(...)`, which also return the `playwright-bdd` aliases `BeforeScenario`, `AfterScenario`, `BeforeWorker`, and `AfterWorker`:
 
 ```ts title="steps/hooks.ts"
 import { After, Before, BeforeAll } from '@cucumber/cucumber';
@@ -239,6 +243,8 @@ BeforeAll(async () => {
   // Runs once before scenarios on the worker
 });
 ```
+
+Worker-scoped hooks (`BeforeWorker`, `AfterWorker`, `BeforeAll`, and `AfterAll`) receive `{ browser, browserName, $workerInfo }` along with the World helpers (`parameters`, `attach`, `log`, `link`, `skip`), rather than test-scoped fixtures such as `page` or `context`.
 
 See [Hooks & lifecycle tags](/bdd/hooks) for full ordering rules, `playwright-bdd` worker hooks, and tag-driven modifiers (`@retries:N`, `@timeout:N`, `@mode:serial`, `@only`, `@skip`).
 

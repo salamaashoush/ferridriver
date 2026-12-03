@@ -11,11 +11,12 @@ Lifecycle hooks run setup and teardown code around workers, scenarios, and indiv
 
 ## Available hook points
 
-| Scope | TypeScript / JS (`playwright-bdd` & Cucumber) | Rust | Runs |
-| --- | --- | --- | --- |
-| Worker / run | `BeforeWorker`, `AfterWorker`, `BeforeAll`, `AfterAll` | `#[before(all)]`, `#[after(all)]` | Once per worker / feature lifecycle |
-| Scenario | `BeforeScenario`, `AfterScenario`, `Before`, `After` | `#[before(scenario)]`, `#[after(scenario)]` | Around every matching scenario |
-| Step | `BeforeStep`, `AfterStep` | `#[before(step)]`, `#[after(step)]` | Around every step in a matching scenario |
+| Scope | `playwright-bdd` (`createBdd` / `bindSteps`) | `@cucumber/cucumber` | Rust | Runs |
+| --- | --- | --- | --- | --- |
+| Worker / run | `BeforeWorker`, `AfterWorker` (also `BeforeAll`, `AfterAll`) | `BeforeAll`, `AfterAll` | `#[before(all)]`, `#[after(all)]` | Once per worker / suite run |
+| Feature | — | — | `#[before(feature)]`, `#[after(feature)]` | Around each feature (Rust only) |
+| Scenario | `BeforeScenario`, `AfterScenario` (also `Before`, `After`) | `Before`, `After` | `#[before(scenario)]`, `#[after(scenario)]` | Around every matching scenario |
+| Step | `BeforeStep`, `AfterStep` | `BeforeStep`, `AfterStep` | `#[before(step)]`, `#[after(step)]` | Around every step in a matching scenario |
 
 <Tabs groupId="lang">
   <Tab label="TypeScript / JS">
@@ -150,9 +151,14 @@ Special Gherkin tags control execution behavior directly on a feature, rule, or 
 | `@retries:N` | Override the retry count for this scenario (e.g. `@retries:2`) |
 | `@timeout:N` | Override the scenario timeout in milliseconds (e.g. `@timeout:15000`) |
 | `@mode:serial`, `@serial` | Run scenarios in the feature serially in order |
-| `@mode:parallel` | Run scenarios in the feature in parallel (default) |
+| `@mode:parallel` | Run scenarios in the feature in parallel across workers |
 | `@mode:default` | Run scenarios in defined order without aborting on failure |
 | `@use(key=value,...)` | Override context options before browser context creation (e.g. `@use(locale=fr-FR,hasTouch)`) |
+| `@key(value)` | Attach a generic info annotation to the scenario (e.g. `@issue(JIRA-42)` → `TestAnnotation::Info`) |
+
+Separate `.feature` files always run in parallel across workers. Within a single `.feature` file, JS/TS BDD suites run scenarios in **declaration order** (matching Playwright) unless `fullyParallel = true` (with `isolate != "feature"`) or `@mode:parallel` is set; pure-Rust `bdd_main!()` suites default to parallel execution within a feature.
+
+When `@retries:N`, `@timeout:N`, or `@mode:*` tags are repeated (for example, on both a feature and an individual scenario), the last tag wins.
 
 ```gherkin title="tests/features/payments.feature"
 @mode:serial
@@ -179,10 +185,12 @@ not @wip
 
 ## Ordering
 
-`order` is an integer (`i32` in Rust, `number` in JS/TS)—lower values run earlier during setup:
+`order` is an integer (`i32` in Rust, `number` in JS/TS, default `0`)—lower values run earlier during setup:
 
 - `Before*` hooks run in **ascending** `order`.
 - `After*` hooks run in **descending** `order` (LIFO), so teardown mirrors setup.
+
+When multiple hooks share the same `order` (including the default `0`), `Before*` hooks preserve registration order (FIFO) and `After*` hooks run in reverse registration order (LIFO).
 
 ## Hook failure semantics
 

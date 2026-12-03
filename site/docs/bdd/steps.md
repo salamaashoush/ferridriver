@@ -76,7 +76,7 @@ Counts reflect actual `#[given]`, `#[when]`, `#[then]`, and `#[step]` registrati
 | `file` | 2 | Attach one file or multiple files to a file input |
 
 :::tip Overriding built-in step expressions
-If your custom TypeScript, JavaScript, or Rust steps define an expression that matches a built-in step (such as `I navigate to {string}`), Ferridriver reports an ambiguity error pointing to both definitions. Set `builtinSteps = false` under `[test]` in `ferridriver.toml` to disable the built-in library for your suite. Suites configured via `playwright.config.ts` with `defineBddConfig` disable built-in steps automatically.
+If your custom TypeScript, JavaScript, or Rust steps define an expression that matches a built-in step (such as `I navigate to {string}`), Ferridriver reports an ambiguity error pointing to both definitions. Set `builtinSteps = false` under `[test]` in `ferridriver.toml` to disable the built-in library for your suite. Suites configured via `playwright.config.ts` (or `.mts`, `.js`, `.mjs`) with `defineBddConfig` or `defineBddProject` disable built-in steps automatically.
 :::
 
 ## Learn more

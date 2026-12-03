@@ -226,9 +226,9 @@ test('applies promo code with mocked pricing API', async ({ page }) => {
   Scenario: Apply a valid discount code
     Given I navigate to "/checkout"
     When I fill "#promo-code" with "FORGE20"
-    And I click the button "Apply"
-    Then the element "[data-testid='cart-total']" should have text "$49.00"
-    And the element "[role='status']" should be visible`,
+    And I click the "Apply" button
+    Then "[data-testid='cart-total']" should have text "$49.00"
+    And "[role='status']" should be visible`,
     terminalCmd: 'ferridriver bdd features/checkout.feature',
     terminalLines: [
       {
@@ -355,9 +355,9 @@ async fn signs_in(
     title: 'Playwright / TypeScript',
     tagline: 'Run Playwright-authored specs with zero Node.js in the loop.',
     description:
-      'Oxc compiles TypeScript specs in milliseconds and QuickJS workers execute them directly on top of the Rust engine. Keep your familiar test(), expect(), fixtures, and page.route() API — or import @ferridriver/node via NAPI-RS.',
+      'Oxc compiles TypeScript specs in milliseconds and QuickJS workers execute them directly on top of the Rust engine. Ferridriver auto-discovers playwright.config.ts and resolves @playwright/test imports natively with zero config rewrites — or use @ferridriver/node via NAPI-RS.',
     highlights: [
-      'Drop-in @ferridriver/test and Playwright-compatible spec execution',
+      'Auto-discovered playwright.config.ts & native @playwright/test imports with zero rewrites',
       'Thread + QuickJS workers avoid Node.js per-worker memory overhead',
       'Built-in HTML, JUnit, JSON reporters, sharding, and embedded trace viewer',
     ],
@@ -370,12 +370,17 @@ workers = 8
 retries = 1
 trace = "on-first-retry"
 
-[[projects]]
+[[test.projects]]
 name = "chromium"
-backend = "cdp-pipe"
+[test.projects.browser]
+browser = "chromium"
+backend = "cdp"
+transport = "pipe"
 
-[[projects]]
+[[test.projects]]
 name = "webkit"
+[test.projects.browser]
+browser = "webkit"
 backend = "webkit"`,
     links: [
       { label: 'TypeScript & JS tests', href: '/test-runner/typescript' },
@@ -391,13 +396,13 @@ backend = "webkit"`,
     eyebrow: 'Surface 03',
     title: 'Native BDD / Gherkin',
     tagline:
-      'Compiled Rust #[given], drop-in playwright-bdd & 163 built-in steps.',
+      'Compiled Rust #[given], drop-in playwright-bdd, Cucumber & WDIO migration.',
     description:
-      'Execute .feature files directly on the parallel Rust runner with zero Cucumber boilerplate. Start with 163 zero-config built-in steps, write compiled Rust #[given]/#[when]/#[then] handlers, or drop in playwright-bdd and @cucumber/cucumber TypeScript steps — and mix all three in one feature file.',
+      'Execute .feature files directly on the parallel Rust runner with zero Cucumber boilerplate. Start with 163 built-in steps, write compiled Rust #[given]/#[when]/#[then] handlers, auto-discover playwright.config.ts (defineBddConfig/defineBddProject, zero bddgen), or drop in @cucumber/cucumber and WebdriverIO 7 Cucumber (ferridriver-wdio) suites.',
     highlights: [
-      'Compiled Rust BDD (#[given]/#[when]/#[then]) sharing your domain types & expect()',
-      'Hybrid Rust + TS/JS steps + 163 built-in zero-config steps merged in one run',
-      'Drop-in playwright-bdd (createBdd) & @cucumber/cucumber via pure-Rust Oxc + QuickJS',
+      'Auto-discovered playwright.config.ts (defineBddConfig/defineBddProject, zero bddgen) & @cucumber/cucumber',
+      'Drop-in WebdriverIO 7 Cucumber migration via ferridriver-wdio with zero step rewrites',
+      'Hybrid Rust #[given]/#[when]/#[then] + TS/JS + 163 built-in steps merged in one run',
     ],
     cliCommand: 'cargo test --test bdd',
     filename: 'tests/steps.rs',
@@ -513,15 +518,19 @@ Feature: Hybrid cart checkout
     And a seeded promo code "FORGE20" exists in Rust state
     When I add "Titanium Anvil" to the cart
     And I fill "#promo-code" with "FORGE20"
-    And I click the button "Apply"
+    And I click the "Apply" button
     Then the cart badge shows 1
-    And the element "[data-testid='total']" should have text "$49.00"`,
+    And "[data-testid='total']" should have text "$49.00"`,
       },
     ],
     links: [
       { label: 'BDD overview', href: '/bdd/overview' },
       { label: 'JS / TS step API', href: '/bdd/javascript-api' },
       { label: 'Built-in steps', href: '/bdd/steps' },
+      {
+        label: 'WebdriverIO migration',
+        href: '/concepts/migrating-from-webdriverio',
+      },
     ],
   },
   {
@@ -775,9 +784,9 @@ export const WHY_TEAMS_SWITCH: SwitchReason[] = [
       'Compiled #[ferritest] binaries hit 11.6 ms dispatch (58×) and thread-pooled QuickJS TS hits 29 ms (23×) with 4× lower peak memory.',
   },
   {
-    title: 'Drop-in Playwright & playwright-bdd APIs',
+    title: 'Zero-rewrite Playwright, BDD & WDIO migration',
     detail:
-      'Keep your familiar test(), expect(), fixtures, route mocking, and ZIP traces with zero rewrite required.',
+      'Run Playwright, playwright-bdd, @cucumber/cucumber, and WebdriverIO 7 Cucumber suites natively with auto-discovered configs and zero rewrite required.',
   },
   {
     title: 'First-class for Rust web apps',

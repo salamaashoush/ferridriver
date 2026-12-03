@@ -17,7 +17,7 @@ Ferridriver discovers configuration automatically and **layers** every matching 
 6. `-c PATH` / `--config PATH`
 7. `FERRIDRIVER_<SECTION>__<KEY>` environment variable overrides
 
-Wire keys use **camelCase**. Per directory, discovery checks document formats (`ferridriver.toml`, `ferridriver.yaml`, `ferridriver.yml`, `ferridriver.json`) and module formats (`ferridriver.config.ts`, `ferridriver.config.mts`, `ferridriver.config.js`, `ferridriver.config.mjs`).
+Wire keys use **camelCase**. Per directory, discovery checks document formats (`ferridriver.toml`, `ferridriver.yaml`, `ferridriver.yml`, `ferridriver.json`) and module formats (`ferridriver.config.ts`, `ferridriver.config.mts`, `ferridriver.config.js`, `ferridriver.config.mjs`, followed by `playwright.config.ts`, `playwright.config.mts`, `playwright.config.js`, `playwright.config.mjs`). When both a document file and a module file exist in the same directory, both load with the module file folding on top.
 
 ## Quick example
 
@@ -127,7 +127,7 @@ export default defineConfig({
 
 ### BDD projects
 
-A project can declare its own Gherkin discovery inputs — `features` globs, `steps` globs, and `tags` (a Cucumber tag expression using the same grammar as `--tags`):
+A project can declare its own Gherkin discovery inputs — `features` (a glob string or array of globs), `steps` (a glob string or array of globs), and `tags` (a Cucumber tag expression using the same grammar as `--tags`):
 
 ```toml title="ferridriver.toml"
 [[test.projects]]
@@ -449,6 +449,29 @@ export default defineConfig({
 });
 ```
 
+### Playwright & `playwright-bdd` configs (`playwright.config.ts`)
+
+Existing Playwright config files work out of the box without renaming or wrapping:
+
+- **Flat Playwright configs:** exporting top-level runner keys (`export default defineConfig({ testDir, use, projects, reporter, ... })`) is automatically wrapped under `test:` with no changes.
+- **`playwright-bdd` helpers:** `defineBddConfig(...)`, `defineBddProject(...)`, and `cucumberReporter(...)` from `'playwright-bdd'` are wired automatically into `features`, `steps`, `tags`, `language`, `examplesTitleFormat`, and `worldParameters`, stripping synthetic `.features-gen` `outputDir` paths and defaulting `builtinSteps = false`.
+
+```ts title="playwright.config.ts"
+import { defineConfig } from '@playwright/test';
+import { cucumberReporter, defineBddConfig } from 'playwright-bdd';
+
+const testDir = defineBddConfig({
+  features: 'tests/features/**/*.feature',
+  steps: 'tests/steps/**/*.ts',
+});
+
+export default defineConfig({
+  testDir,
+  reporter: [cucumberReporter('html', { outputFile: 'cucumber-report/index.html' })],
+  use: { baseURL: 'http://127.0.0.1:3000' },
+});
+```
+
 ## Precedence & profiles
 
 Configuration resolves from lowest to highest priority:
@@ -485,7 +508,7 @@ The `TestConfig` Rust struct in `ferridriver-config` is the canonical schema. Ke
 |---|---|---|---|
 | `testMatch` | `Vec<String>` | `[]` | Glob patterns for JS/TS spec files |
 | `scriptMatch` | `Vec<String>` | `[]` | Glob patterns for [plain scripts](/test-runner/scripts), each run as one test |
-| `moduleAliases` | `Map<String, String>` | `{}` | Map bare import specifiers to native modules (note: `@playwright/test` and `playwright/test` are already resolved natively); document configs only |
+| `moduleAliases` | `Map<String, String>` | `{}` | Map bare import specifiers to native modules (`@playwright/test`, `playwright/test`, `playwright-bdd`, `@cucumber/cucumber`, and `cucumber` are already resolved natively); document configs only |
 | `timeout` | `u64` | `30000` | Per-test timeout in ms; timed-out tests report in-flight browser calls and call logs |
 | `expectTimeout` | `u64` | `5000` | Assertion polling timeout in ms (legacy spelling of `expect.timeout`; nested key wins) |
 | `expect` | object | `{}` | Per-matcher defaults — see [Expect block](#expect-block) |
@@ -514,8 +537,12 @@ The `TestConfig` Rust struct in `ferridriver-config` is the canonical schema. Ke
 | `language` | string? | none | (BDD) Default Gherkin keyword language |
 | `worldParameters` | JSON | `{}` | (BDD) Passed to JS `this.parameters` |
 | `isolate` | string | `"worker"` | (BDD) Step VM lifetime: `"worker"`, `"feature"`, or `"scenario"` |
-| `features` | `Vec<String>` | `[]` | (BDD) Feature file globs |
-| `steps` | `Vec<String>` | `[]` | (BDD) JS/TS step file globs |
+| `features` | `string \| Vec<String>` | `[]` | (BDD) Feature file glob or array of globs |
+| `steps` | `string \| Vec<String>` | `[]` | (BDD) JS/TS step file glob or array of globs |
+| `builtinSteps` | `bool` | `true` | (BDD) Enable built-in Gherkin steps; automatically set to `false` with `defineBddConfig` / `defineBddProject` |
+| `examplesTitleFormat` | `string?` | none | (BDD) Scenario Outline example title template (defaults to `Example #<_index_>`) |
+| `tags` | `string?` | none | (BDD) Cucumber tag expression filter |
+| `dryRun` | `bool` | `false` | (BDD) Parse features and validate step bindings without running steps or launching a browser |
 
 ## Snapshot paths
 
