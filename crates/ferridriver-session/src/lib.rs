@@ -43,9 +43,9 @@ pub use dispatch::{ActionDetail, Dispatcher, EventSink, PageCounts, ReleaseFutur
 pub use protocol::{
   AUTH_VERB, ActionPhase, CLOSE_VERB, Command, Event, EventPayload, INPUT_VERB, InputEvent, InputRequest,
   PAGE_SELECT_VERB, PageAssertion, PageEntry, PageSelectRequest, RECORDER_ASSERT_VERB, RECORDER_MODE_VERB,
-  RECORDER_SECRET_VERB, RECORDER_START_VERB, RECORDER_STOP_VERB, RUN_VERB, RecorderAssertRequest, RecorderModeRequest,
-  RecorderSecretRequest, RecorderStartRequest, RecordingResult, Response, SCREENCAST_VERB, ScreencastRequest,
-  ScriptKind, ScriptRequest, ServerFrame,
+  RECORDER_NAVIGATE_VERB, RECORDER_SECRET_VERB, RECORDER_START_VERB, RECORDER_STOP_VERB, RUN_VERB,
+  RecorderAssertRequest, RecorderModeRequest, RecorderNavigateRequest, RecorderSecretRequest, RecorderStartRequest,
+  RecordingResult, Response, SCREENCAST_VERB, ScreencastRequest, ScriptKind, ScriptRequest, ServerFrame,
 };
 pub use registry::{Registry, SessionDescriptor};
 pub use server::{Endpoint, SessionServer, endpoint_token};

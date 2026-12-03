@@ -56,6 +56,12 @@ pub enum Action {
     #[serde(default, skip_serializing_if = "ClickOptions::is_plain")]
     options: ClickOptions,
   },
+  /// Hovering an element that revealed a dropdown, mega-menu or popover
+  /// containing the element the user then interacted with.
+  Hover {
+    selector: String,
+    locator: String,
+  },
   /// `value` is `None` for a secret, which `secret` names: the code reads
   /// it from the environment variable of that name.
   Fill {
@@ -212,6 +218,7 @@ impl Action {
     match self {
       Self::Click { selector, locator, .. }
       | Self::Dblclick { selector, locator, .. }
+      | Self::Hover { selector, locator }
       | Self::Fill { selector, locator, .. }
       | Self::Press { selector, locator, .. }
       | Self::Select { selector, locator, .. }
@@ -232,6 +239,7 @@ impl Action {
     match self {
       Self::Click { selector, .. }
       | Self::Dblclick { selector, .. }
+      | Self::Hover { selector, .. }
       | Self::Fill { selector, .. }
       | Self::Press { selector, .. }
       | Self::Select { selector, .. }

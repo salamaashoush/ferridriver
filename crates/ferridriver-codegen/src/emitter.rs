@@ -235,6 +235,7 @@ impl CodeEmitter for RustEmitter {
       Action::Dblclick { selector, options, .. } => {
         format!("{}.dblclick(){}", locator(selector), rust_click_options(options, true))
       },
+      Action::Hover { selector, .. } => format!("{}.hover()", locator(selector)),
       Action::Fill {
         selector,
         value,
@@ -341,6 +342,7 @@ fn typescript_statement(page: &str, action: &Action) -> String {
     Action::Dblclick { locator, options, .. } => {
       format!("await {page}.{locator}.dblclick({});", js_click_options(options))
     },
+    Action::Hover { locator, .. } => format!("await {page}.{locator}.hover();"),
     Action::Fill {
       locator, value, secret, ..
     } => format!(
@@ -595,6 +597,7 @@ impl CodeEmitter for GherkinEmitter {
       },
       Action::Click { selector, .. } => format!("I click \"{selector}\""),
       Action::Dblclick { selector, .. } => format!("I double click \"{selector}\""),
+      Action::Hover { selector, .. } => format!("I hover over \"{selector}\""),
       Action::Fill {
         selector,
         value,

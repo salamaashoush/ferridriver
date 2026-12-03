@@ -23,7 +23,8 @@ use crate::browser_dispatch::{context_key_for, page_for, page_with_target_id};
 use crate::dispatch::EventSink;
 use crate::protocol::{
   EventPayload, InputEvent, InputRequest, PageAssertion, PageEntry, PageSelectRequest, RecorderAssertRequest,
-  RecorderModeRequest, RecorderSecretRequest, RecorderStartRequest, RecordingResult, ScreencastRequest,
+  RecorderModeRequest, RecorderNavigateRequest, RecorderSecretRequest, RecorderStartRequest, RecordingResult,
+  ScreencastRequest,
 };
 
 type Outcome<T> = std::result::Result<T, String>;
@@ -680,6 +681,21 @@ fn dedent(code: &str) -> String {
 }
 
 impl Recordings {
+  pub(crate) async fn navigate(
+    &self,
+    browser: &Browser,
+    context: &str,
+    args: serde_json::Value,
+  ) -> Outcome<ferridriver_codegen::RecordedAction> {
+    let request: RecorderNavigateRequest = parse("recorder.navigate", args)?;
+    let recording = self.get(browser, context)?;
+    let recorder = recording.recorder.lock().await;
+    let recorder = recorder
+      .as_ref()
+      .ok_or_else(|| format!("the recording on context '{context}' is still starting"))?;
+    Ok(recorder.record_navigate(request.url).await)
+  }
+
   /// Make a recorded step's value a secret.
   pub(crate) async fn secret(
     &self,

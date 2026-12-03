@@ -360,6 +360,28 @@ fn a_step_the_host_names_is_rewritten_with_every_later_one_typing_its_value() {
 }
 
 #[test]
+fn consecutive_hovers_on_the_same_target_fold_into_one() {
+  let (shared, _) = shared();
+  let hover = serde_json::json!({
+    "type": "hover",
+    "selector": "internal:role=button[name=\"Solutions\"i]",
+    "locator": "getByRole('button', { name: 'Solutions' })",
+  });
+  let click = serde_json::json!({
+    "type": "click",
+    "selector": "internal:role=link[name=\"Retail\"i]",
+    "locator": "getByRole('link', { name: 'Retail' })",
+  });
+  shared.on_message(FIRST_PAGE, &message(&hover));
+  shared.on_message(FIRST_PAGE, &message(&hover));
+  shared.on_message(FIRST_PAGE, &message(&click));
+  let actions = &shared.state().actions;
+  assert_eq!(actions.len(), 2);
+  assert!(matches!(actions[0].action, Action::Hover { .. }));
+  assert!(matches!(actions[1].action, Action::Click { .. }));
+}
+
+#[test]
 fn a_detached_recorder_records_nothing() {
   let (shared, seen) = shared();
   shared.state().detached = true;

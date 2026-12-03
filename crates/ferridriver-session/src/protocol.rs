@@ -104,6 +104,9 @@ pub const RECORDER_ASSERT_VERB: &str = "recorder.assert";
 /// [`RecorderSecretRequest`], the response `{"name": ..., "steps": [...]}`,
 /// the indices of the steps rewritten.
 pub const RECORDER_SECRET_VERB: &str = "recorder.secret";
+/// Record an explicit navigation (e.g. from a live session's address bar);
+/// args are a [`RecorderNavigateRequest`], the response the recorded action.
+pub const RECORDER_NAVIGATE_VERB: &str = "recorder.navigate";
 
 /// One input event for [`INPUT_VERB`]. Coordinates are CSS pixels in the
 /// page's viewport, the space a screencast frame depicts.
@@ -296,6 +299,12 @@ pub enum PageAssertion {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecorderAssertRequest {
   pub kind: PageAssertion,
+}
+
+/// [`RECORDER_NAVIGATE_VERB`]'s arguments.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecorderNavigateRequest {
+  pub url: String,
 }
 
 /// What a finished recording answers with, as the response text's JSON.

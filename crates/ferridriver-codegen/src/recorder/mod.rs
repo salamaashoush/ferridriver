@@ -523,7 +523,9 @@ impl Shared {
           && (action.action.continues_click(&last.action)
             || matches!(
               (&last.action, &action.action),
-              (Action::Fill { selector: a, .. }, Action::Fill { selector: b, .. }) if a == b
+              (Action::Fill { selector: a, .. }, Action::Fill { selector: b, .. })
+                | (Action::Hover { selector: a, .. }, Action::Hover { selector: b, .. })
+                if a == b
             ))
       });
       let previous = if replaces_previous { state.actions.pop() } else { None };
@@ -1005,6 +1007,20 @@ impl Recorder {
       .shared
       .current_page()
       .unwrap_or_else(|| (FIRST_PAGE.to_string(), Arc::clone(&self.page)))
+  }
+
+  /// Record an explicit navigation (such as typing a URL into the live
+  /// session's address bar) on the page last acted on.
+  pub async fn record_navigate(&self, url: String) -> RecordedAction {
+    self.flush().await;
+    let (alias, _) = self.asserted_page();
+    let action = RecordedAction {
+      page: alias,
+      action: Action::Navigate { url },
+      popup: None,
+    };
+    self.shared.record(action.clone());
+    action
   }
 
   /// Record `toHaveURL` with the current URL of the page last acted on.

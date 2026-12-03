@@ -22,8 +22,9 @@
 
   var mode = 'recording';
   var active = true;
-  var lastUrl = location.href;
   var lastClickTime = 0;
+  var lastPointerDownTime = 0;
+  var lastKeyTime = 0;
   var highlight = null;
   var textCache = new Map();
   // What a click records: the element under the pointer when it last
@@ -31,6 +32,12 @@
   // re-rendering still names what the person was pointing at.
   var hoveredElement = null;
   var hoveredModel = null;
+  // Causality-based hover tracking: remembers hover triggers whose hover
+  // revealed a submenu, mega-menu or popover so clicking an item inside it
+  // records `.hover()` first without spamming hovers on ordinary moves.
+  var lastHoverTrigger = null;
+  var hoverRevealStack = [];
+  var recentHoverTriggers = [];
   // The focused element's selector, taken when it gained focus, so typing
   // into a field whose text changes the selector keeps naming the field.
   var activeModel = null;
@@ -128,6 +135,7 @@
     if (next === mode) return;
     mode = next;
     resetHovered();
+    clearHoverTracking();
     activeModel = null;
   }
 
@@ -135,6 +143,16 @@
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
+  }
+
+  function isOverlayNode(node) {
+    if (!node) return false;
+    var cur = node.nodeType === 1 ? node : node.parentElement;
+    while (cur) {
+      if ((cur.nodeName || '').toLowerCase() === 'x-pw-glass') return true;
+      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+    }
+    return false;
   }
 
   // The highlight's own glass pane is not the page.
@@ -145,7 +163,8 @@
   }
 
   function deepEventTarget(e) {
-    return e.composedPath()[0];
+    var node = e.composedPath()[0];
+    return node && node.nodeType === 3 ? node.parentElement : node;
   }
 
   function deepActiveElement() {
@@ -180,7 +199,11 @@
   }
 
   function hoveredSelectorOr(element) {
-    return hoveredModel ? hoveredModel.selector : selectorFor(element);
+    if (hoveredModel && hoveredElement && hoveredElement.isConnected &&
+        (hoveredElement === element || hoveredElement.contains(element) || element.contains(hoveredElement))) {
+      return hoveredModel.selector;
+    }
+    return selectorFor(element);
   }
 
   function activeSelectorFor(element) {
@@ -232,18 +255,180 @@
 
   // ── What the pointer is over ──
 
+  var LANDMARK_TAGS = { HTML: 1, BODY: 1, MAIN: 1, HEADER: 1, NAV: 1, FOOTER: 1, ASIDE: 1 };
+
+  function isLandmark(el) {
+    if (!el || el.nodeType !== 1) return true;
+    if (LANDMARK_TAGS[(el.tagName || '').toUpperCase()]) return true;
+    var role = el.getAttribute('role');
+    return role === 'navigation' || role === 'banner' || role === 'main' || role === 'contentinfo';
+  }
+
+  function hoverTriggerFor(el) {
+    var cur = el;
+    for (var depth = 0; cur && cur.nodeType === 1 && depth < 5; depth++) {
+      var tag = (cur.tagName || '').toUpperCase();
+      if (LANDMARK_TAGS[tag]) break;
+      if (tag === 'BUTTON' || tag === 'A' || tag === 'SUMMARY' ||
+          cur.hasAttribute('aria-haspopup') || cur.hasAttribute('aria-expanded') ||
+          cur.getAttribute('role') === 'button' || cur.getAttribute('role') === 'menuitem' ||
+          cur.getAttribute('role') === 'tab') {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return el;
+  }
+
+  function clearHoverTracking() {
+    lastHoverTrigger = null;
+    hoverRevealStack = [];
+    recentHoverTriggers = [];
+  }
+
+  function pruneHoverReveals(target) {
+    if (!hoverRevealStack.length) return;
+    hoverRevealStack = hoverRevealStack.filter(function(entry) {
+      if (!entry.triggerEl || !entry.triggerEl.isConnected) return false;
+      if (target && (entry.triggerEl === target || entry.triggerEl.contains(target))) return true;
+      entry.containers = entry.containers.filter(function(c) { return c && c.isConnected; });
+      return entry.containers.some(function(c) { return target && (c === target || c.contains(target)); });
+    });
+  }
+
+  function recordHoverContainer(trigger, container, now) {
+    if (!trigger || !trigger.selector || !container) return;
+    var existing = null;
+    for (var i = hoverRevealStack.length - 1; i >= 0; i--) {
+      if (hoverRevealStack[i].triggerEl === trigger.el) {
+        existing = hoverRevealStack[i];
+        break;
+      }
+    }
+    if (existing) {
+      if (existing.containers.indexOf(container) === -1 && existing.containers.length < 16) {
+        existing.containers.push(container);
+      }
+      existing.at = now;
+      return;
+    }
+    hoverRevealStack.push({
+      triggerEl: trigger.el,
+      triggerSelector: trigger.selector,
+      containers: [container],
+      at: now,
+    });
+    if (hoverRevealStack.length > 6) hoverRevealStack.shift();
+  }
+
+  function findCssHoverTrigger(target) {
+    if (!target || !recentHoverTriggers.length) return null;
+    var now = Date.now();
+    // Walk up from the clicked element to find a floating/submenu container
+    // (absolute/fixed popover or nested list) inside a hovered parent.
+    var sub = null;
+    var cur = target.parentElement;
+    for (var depth = 0; cur && cur.nodeType === 1 && !isLandmark(cur) && depth < 6; depth++) {
+      var pos = '';
+      try { pos = getComputedStyle(cur).position; } catch (e) { pos = ''; }
+      var role = cur.getAttribute('role');
+      var tag = (cur.tagName || '').toUpperCase();
+      if (pos === 'absolute' || pos === 'fixed' || role === 'menu' || role === 'listbox' ||
+          role === 'dialog' || (tag === 'UL' && cur.parentElement && cur.parentElement.tagName === 'LI')) {
+        sub = cur;
+        break;
+      }
+      cur = cur.parentElement;
+    }
+    if (!sub) return null;
+    var wrapper = sub.parentElement;
+    for (var up = 0; wrapper && wrapper.nodeType === 1 && !isLandmark(wrapper) && up < 3; up++) {
+      var hovered = false;
+      try { hovered = wrapper.matches(':hover'); } catch (e) { hovered = false; }
+      if (hovered) {
+        for (var i = recentHoverTriggers.length - 1; i >= 0; i--) {
+          var prev = recentHoverTriggers[i];
+          if (now - prev.at > 4000) continue;
+          if (!prev.el || !prev.el.isConnected || !prev.selector) continue;
+          if (prev.el === target || prev.el.contains(target) || target.contains(prev.el)) continue;
+          if (wrapper.contains(prev.el) && !sub.contains(prev.el)) {
+            return prev.selector;
+          }
+        }
+      }
+      wrapper = wrapper.parentElement;
+    }
+    return null;
+  }
+
+  function emitHoverChainFor(target) {
+    if (!target || !recording()) return;
+    var emitted = {};
+    var matched = false;
+    for (var i = 0; i < hoverRevealStack.length; i++) {
+      var entry = hoverRevealStack[i];
+      if (!entry.triggerEl || !entry.triggerEl.isConnected || !entry.triggerSelector) continue;
+      if (entry.triggerEl === target || entry.triggerEl.contains(target) || target.contains(entry.triggerEl)) continue;
+      var inside = entry.containers.some(function(c) { return c && c.isConnected && c.contains(target); });
+      if (inside && !emitted[entry.triggerSelector]) {
+        emitted[entry.triggerSelector] = true;
+        matched = true;
+        record({ type: 'hover' }, entry.triggerSelector);
+      }
+    }
+    if (!matched) {
+      var cssTrigger = findCssHoverTrigger(target);
+      if (cssTrigger) record({ type: 'hover' }, cssTrigger);
+    }
+    hoverRevealStack = [];
+  }
+
   function installObserver() {
     if (observer || !document.body) return;
     observer = new MutationObserver(function(mutations) {
-      if (!hoveredElement) return;
+      var now = Date.now();
+      var trackHover = recording() &&
+        lastHoverTrigger &&
+        lastHoverTrigger.el &&
+        lastHoverTrigger.el.isConnected &&
+        (now - lastHoverTrigger.at) <= 650 &&
+        (now - lastPointerDownTime) > 450 &&
+        (now - lastClickTime) > 450 &&
+        (now - lastKeyTime) > 450;
+
       for (var i = 0; i < mutations.length; i++) {
-        var removed = mutations[i].removedNodes;
-        for (var j = 0; j < removed.length; j++) {
-          if (removed[j] === hoveredElement || removed[j].contains(hoveredElement)) resetHovered();
+        var m = mutations[i];
+        if (hoveredElement && m.removedNodes && m.removedNodes.length) {
+          for (var j = 0; j < m.removedNodes.length; j++) {
+            if (m.removedNodes[j] === hoveredElement || m.removedNodes[j].contains(hoveredElement)) resetHovered();
+          }
+        }
+        if (!trackHover) continue;
+        if (m.type === 'childList' && m.addedNodes && m.addedNodes.length) {
+          for (var k = 0; k < m.addedNodes.length; k++) {
+            var added = m.addedNodes[k];
+            if (!added || added.nodeType !== 1 || isOverlayNode(added) || isLandmark(added)) continue;
+            if (lastHoverTrigger.el.contains(added)) continue;
+            recordHoverContainer(lastHoverTrigger, added, now);
+          }
+        } else if (m.type === 'attributes') {
+          var el = m.target;
+          if (!el || el.nodeType !== 1 || isOverlayNode(el) || isLandmark(el)) continue;
+          if (el === lastHoverTrigger.el || lastHoverTrigger.el.contains(el)) continue;
+          if (el.contains(lastHoverTrigger.el)) {
+            var tag = (el.tagName || '').toUpperCase();
+            if (tag !== 'LI' && tag !== 'DETAILS' && el.getAttribute('role') !== 'menuitem') continue;
+          }
+          recordHoverContainer(lastHoverTrigger, el, now);
         }
       }
     });
-    observer.observe(document.body, { childList: true, subtree: true });
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['class', 'style', 'hidden', 'inert', 'open', 'aria-hidden', 'aria-expanded', 'data-state', 'data-open'],
+    });
   }
 
   function resetHovered() {
@@ -273,9 +458,30 @@
   document.addEventListener('mousemove', function(e) {
     if (!e.isTrusted || !active || mode === 'none' || onOverlay(e)) return;
     var target = deepEventTarget(e);
+    if (!target || target.nodeType !== 1) return;
     if (hoveredElement === target) return;
     hoveredElement = target;
     updateHovered();
+    if (recording()) {
+      pruneHoverReveals(target);
+      var trigger = hoverTriggerFor(target);
+      if (trigger && trigger.nodeType === 1 && !isLandmark(trigger)) {
+        var now = Date.now();
+        if (!lastHoverTrigger || lastHoverTrigger.el !== trigger) {
+          var sel = (hoveredModel && hoveredModel.elements && hoveredModel.elements[0] === trigger)
+            ? hoveredModel.selector
+            : selectorFor(trigger);
+          if (sel) {
+            lastHoverTrigger = { el: trigger, selector: sel, at: now };
+            recentHoverTriggers = recentHoverTriggers.filter(function(item) {
+              return item.el !== trigger && (now - item.at) < 4000;
+            });
+            recentHoverTriggers.push(lastHoverTrigger);
+            if (recentHoverTriggers.length > 4) recentHoverTriggers.shift();
+          }
+        }
+      }
+    }
   }, true);
 
   document.addEventListener('mouseleave', function(e) {
@@ -290,6 +496,7 @@
   document.addEventListener('scroll', function(e) {
     if (!e.isTrusted || !active) return;
     resetHovered();
+    hoverRevealStack = [];
   }, true);
 
   document.addEventListener('focus', function(e) {
@@ -311,6 +518,7 @@
   document.addEventListener('mousedown', function(e) {
     if (!e.isTrusted || !active || onOverlay(e)) return;
     if (asserting()) { consume(e); return; }
+    lastPointerDownTime = Date.now();
     if (mode !== 'recording' || ignoredMouseTarget(deepEventTarget(e))) return;
     activeModel = hoveredModel;
   }, true);
@@ -347,6 +555,7 @@
 
     var checkbox = asCheckbox(target);
     if (checkbox && e.detail === 1) {
+      emitHoverChainFor(target);
       // `checked` already holds the state the click left.
       record({ type: checkbox.checked ? 'check' : 'uncheck' }, hoveredSelectorOr(target));
       return;
@@ -400,6 +609,7 @@
   }
 
   function recordClick(e, button, clickCount, target) {
+    emitHoverChainFor(target);
     lastClickTime = Date.now();
     var action = { type: clickCount === 2 ? 'dblclick' : 'click' };
     var options = clickOptions(e, button, clickCount);
@@ -493,6 +703,7 @@
       }
       return;
     }
+    lastKeyTime = Date.now();
     if (mode !== 'recording' || !shouldRecordKey(e)) return;
     var target = deepEventTarget(e);
     if (e.key === ' ') {
@@ -512,27 +723,13 @@
     }, true);
   });
 
-  // ── Same-document navigation the page did on its own ──
-
-  function checkNav() {
-    if (location.href === lastUrl) return;
-    lastUrl = location.href;
-    if (!recording() || window.top !== window) return;
-    // A click that changed the URL already says what the user did.
-    if (Date.now() - lastClickTime < 300) return;
-    emit({ type: 'navigate', url: lastUrl });
-  }
-
-  window.addEventListener('popstate', checkNav, true);
-  window.addEventListener('hashchange', checkNav, true);
-  new MutationObserver(checkNav).observe(document, { subtree: true, childList: true });
-
   // ── Controls the host drives ──
 
   window.__fdRecorderSetMode = setMode;
   window.__fdRecorderTeardown = function() {
     active = false;
     resetHovered();
+    clearHoverTracking();
     activeModel = null;
     if (observer) observer.disconnect();
     observer = null;
