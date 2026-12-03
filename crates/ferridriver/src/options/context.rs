@@ -565,6 +565,21 @@ pub enum ViewportOption {
   Size { width: i64, height: i64 },
 }
 
+impl From<(i64, i64)> for ViewportOption {
+  fn from((width, height): (i64, i64)) -> Self {
+    Self::Size { width, height }
+  }
+}
+
+impl From<ViewportConfig> for ViewportOption {
+  fn from(config: ViewportConfig) -> Self {
+    Self::Size {
+      width: config.width,
+      height: config.height,
+    }
+  }
+}
+
 /// `window.screen` size emulation (when viewport is set). Mirrors
 /// `screen: { width, height }` — types.d.ts:22539.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -735,6 +750,42 @@ pub enum StorageStateInput {
   Path(std::path::PathBuf),
   /// Inline state object.
   Inline(serde_json::Value),
+}
+
+impl From<&str> for StorageStateInput {
+  fn from(path: &str) -> Self {
+    Self::Path(std::path::PathBuf::from(path))
+  }
+}
+
+impl From<String> for StorageStateInput {
+  fn from(path: String) -> Self {
+    Self::Path(std::path::PathBuf::from(path))
+  }
+}
+
+impl From<std::path::PathBuf> for StorageStateInput {
+  fn from(path: std::path::PathBuf) -> Self {
+    Self::Path(path)
+  }
+}
+
+impl From<&std::path::Path> for StorageStateInput {
+  fn from(path: &std::path::Path) -> Self {
+    Self::Path(path.to_path_buf())
+  }
+}
+
+impl From<StorageState> for StorageStateInput {
+  fn from(state: StorageState) -> Self {
+    Self::from(&state)
+  }
+}
+
+impl From<&StorageState> for StorageStateInput {
+  fn from(state: &StorageState) -> Self {
+    Self::Inline(serde_json::to_value(state).unwrap_or(serde_json::Value::Null))
+  }
 }
 
 /// Service-worker policy.

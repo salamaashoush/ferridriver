@@ -1100,22 +1100,6 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crossterm"
-version = "0.28.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "829d955a0bb380ef178a640b91779e3987da38c9aea133b20614cfed8cdea9c6"
-dependencies = [
- "bitflags",
- "crossterm_winapi",
- "mio",
- "parking_lot",
- "rustix 0.38.44",
- "signal-hook",
- "signal-hook-mio",
- "winapi",
-]
-
-[[package]]
-name = "crossterm"
 version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b9f2e4c67f833b660cdb0a3523065869fb35570177239812ed4c905aeff87b"
@@ -1127,7 +1111,7 @@ dependencies = [
  "futures-core",
  "mio",
  "parking_lot",
- "rustix 1.1.6",
+ "rustix",
  "signal-hook",
  "signal-hook-mio",
  "winapi",
@@ -1614,7 +1598,7 @@ dependencies = [
  "reqwest",
  "ring",
  "rustc-hash",
- "rustix 1.1.6",
+ "rustix",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -1779,6 +1763,7 @@ dependencies = [
  "anyhow",
  "dirs 7.0.0",
  "ferridriver",
+ "ferridriver-config",
  "ferrijs-permissions",
  "rustc-hash",
  "serde",
@@ -1874,7 +1859,7 @@ name = "ferridriver-gate"
 version = "0.8.1"
 dependencies = [
  "anyhow",
- "rustix 1.1.6",
+ "rustix",
  "serde_json",
  "tokio",
 ]
@@ -1904,7 +1889,7 @@ dependencies = [
  "liblzma",
  "reqwest",
  "rustc-hash",
- "rustix 1.1.6",
+ "rustix",
  "serde",
  "serde_json",
  "sevenz-rust2",
@@ -1989,7 +1974,7 @@ dependencies = [
  "futures",
  "libc",
  "rustc-hash",
- "rustix 1.1.6",
+ "rustix",
  "serde",
  "serde_json",
  "sysinfo",
@@ -2026,7 +2011,7 @@ dependencies = [
  "regex",
  "rquickjs",
  "rustc-hash",
- "rustix 1.1.6",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",
@@ -2051,7 +2036,7 @@ dependencies = [
  "ferridriver-types",
  "getrandom 0.4.3",
  "rustc-hash",
- "rustix 1.1.6",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -2072,7 +2057,7 @@ dependencies = [
  "base64 0.23.1",
  "console",
  "console-subscriber",
- "crossterm 0.29.0",
+ "crossterm",
  "dashmap",
  "ferridriver",
  "ferridriver-config",
@@ -2093,9 +2078,8 @@ dependencies = [
  "num-traits",
  "ratatui",
  "regex",
- "reqwest",
  "rustc-hash",
- "rustix 1.1.6",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -3975,12 +3959,6 @@ dependencies = [
 
 [[package]]
 name = "linux-raw-sys"
-version = "0.4.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d26c52dbd32dccf2d10cac7725f8eae5296885fb5703b261f7d0a0739ec807ab"
-
-[[package]]
-name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
@@ -4803,7 +4781,7 @@ dependencies = [
  "once_cell",
  "percent-encoding",
  "rustc-hash",
- "rustix 1.1.6",
+ "rustix",
  "self_cell",
  "serde",
  "serde_json",
@@ -5557,8 +5535,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "567584a3b0e6a8203c23de40b4861497266725eb5363dbfd18a1edd603cca9f0"
 dependencies = [
  "cfg-if",
- "crossterm 0.28.1",
- "crossterm 0.29.0",
+ "crossterm",
  "instability",
  "ratatui-core",
 ]
@@ -5880,10 +5857,13 @@ dependencies = [
 name = "rust-e2e-example"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "ferridriver",
  "ferridriver-script",
  "ferridriver-test",
  "regex",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -5913,19 +5893,6 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "0.38.44"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fdb5bc1ae2baa591800df16c9ca78619bf65c0488b41b96ccec5d11220d8c154"
-dependencies = [
- "bitflags",
- "errno",
- "libc",
- "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "rustix"
 version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
@@ -5933,7 +5900,7 @@ dependencies = [
  "bitflags",
  "errno",
  "libc",
- "linux-raw-sys 0.12.1",
+ "linux-raw-sys",
  "windows-sys 0.61.2",
 ]
 
@@ -6645,7 +6612,7 @@ dependencies = [
  "fastrand",
  "getrandom 0.4.3",
  "once_cell",
- "rustix 1.1.6",
+ "rustix",
  "windows-sys 0.61.2",
 ]
 
@@ -6655,7 +6622,7 @@ version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
- "rustix 1.1.6",
+ "rustix",
  "windows-sys 0.61.2",
 ]
 
@@ -7620,15 +7587,6 @@ dependencies = [
 
 [[package]]
 name = "windows-sys"
-version = "0.59.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
-dependencies = [
- "windows-targets",
-]
-
-[[package]]
-name = "windows-sys"
 version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
@@ -7773,7 +7731,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "963d6fab92d5504b971dc8bd90ca743c2575e590bc8071ea5bc571598667ae08"
 dependencies = [
  "libc",
- "rustix 1.1.6",
+ "rustix",
 ]
 
 [[package]]

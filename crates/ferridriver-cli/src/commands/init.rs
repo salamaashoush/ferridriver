@@ -31,34 +31,7 @@ impl Wrote {
 
 pub(crate) fn run(args: &cli::InitArgs) -> anyhow::Result<()> {
   let root = args.dir.clone().unwrap_or_else(|| PathBuf::from("."));
-  std::fs::create_dir_all(&root).map_err(|e| anyhow::anyhow!("create {}: {e}", root.display()))?;
-
-  let mut done: Vec<(PathBuf, Wrote)> = Vec::new();
-  let config_name = format!("ferridriver.{}", args.config_format);
-  done.push(write(
-    &root.join(&config_name),
-    &config_document(&args.config_format, args.bdd),
-    args.force,
-  )?);
-  done.push(write(&root.join("tests/example.spec.ts"), EXAMPLE_SPEC, args.force)?);
-  done.push(write(&root.join("tests/tsconfig.json"), TSCONFIG, args.force)?);
-  if args.bdd {
-    done.push(write(
-      &root.join("tests/features/example.feature"),
-      EXAMPLE_FEATURE,
-      args.force,
-    )?);
-    done.push(write(&root.join("tests/steps/example.ts"), EXAMPLE_STEPS, args.force)?);
-  }
-
-  // The declarations an editor resolves `@ferridriver/test` through. Written
-  // into `node_modules` because that is where TypeScript already looks, so no
-  // `paths` mapping and no npm install are involved.
-  let types_root = root.join("node_modules");
-  let written = types::materialize(&types_root).map_err(|e| anyhow::anyhow!("write type declarations: {e}"))?;
-  for (_, path) in &written {
-    done.push((path.clone(), Wrote::Created));
-  }
+  let (done, rust_mode) = scaffold(&root, args)?;
 
   if ui::json() {
     let payload: Vec<serde_json::Value> = done
@@ -90,16 +63,100 @@ pub(crate) fn run(args: &cli::InitArgs) -> anyhow::Result<()> {
     ));
   }
 
-  ui::next_steps(&[
-    ("install a browser", "ferridriver install chromium".to_string()),
-    ("run the example", "ferridriver test".to_string()),
-    if args.bdd {
-      ("run the feature", "ferridriver bdd".to_string())
-    } else {
-      ("check the setup", "ferridriver doctor".to_string())
-    },
-  ]);
+  if rust_mode {
+    ui::section("Cargo.toml");
+    ui::say(&format!(
+      "  Add to {}:\n\n{}\n",
+      ui::path("Cargo.toml"),
+      ui::code(&cargo_toml_snippet())
+    ));
+    ui::next_steps(&[
+      ("install a browser", "ferridriver install chromium".to_string()),
+      ("run with cargo", "cargo test --test e2e".to_string()),
+      ("run with ferridriver", "ferridriver rust-test --test e2e".to_string()),
+      ("check the setup", "ferridriver doctor".to_string()),
+    ]);
+  } else {
+    ui::next_steps(&[
+      ("install a browser", "ferridriver install chromium".to_string()),
+      ("run the example", "ferridriver test".to_string()),
+      if args.bdd {
+        ("run the feature", "ferridriver bdd".to_string())
+      } else {
+        ("check the setup", "ferridriver doctor".to_string())
+      },
+    ]);
+  }
   Ok(())
+}
+
+/// Whether `init` should scaffold a Rust `ferridriver-test` project rather
+/// than TypeScript specs.
+fn is_rust_mode(args: &cli::InitArgs, root: &Path) -> bool {
+  if args.rust {
+    true
+  } else if args.ts || args.bdd {
+    false
+  } else {
+    root.join("Cargo.toml").is_file()
+  }
+}
+
+/// Write the scaffold files into `root` and report `(files, rust_mode)`.
+fn scaffold(root: &Path, args: &cli::InitArgs) -> anyhow::Result<(Vec<(PathBuf, Wrote)>, bool)> {
+  std::fs::create_dir_all(root).map_err(|e| anyhow::anyhow!("create {}: {e}", root.display()))?;
+
+  let rust_mode = is_rust_mode(args, root);
+  let mut done: Vec<(PathBuf, Wrote)> = Vec::new();
+  let config_name = format!("ferridriver.{}", args.config_format);
+
+  if rust_mode {
+    done.push(write(
+      &root.join(&config_name),
+      &rust_config_document(&args.config_format),
+      args.force,
+    )?);
+    done.push(write(&root.join("tests/e2e.rs"), EXAMPLE_RUST_TEST, args.force)?);
+    return Ok((done, true));
+  }
+
+  done.push(write(
+    &root.join(&config_name),
+    &config_document(&args.config_format, args.bdd),
+    args.force,
+  )?);
+  done.push(write(&root.join("tests/example.spec.ts"), EXAMPLE_SPEC, args.force)?);
+  done.push(write(&root.join("tests/tsconfig.json"), TSCONFIG, args.force)?);
+  if args.bdd {
+    done.push(write(
+      &root.join("tests/features/example.feature"),
+      EXAMPLE_FEATURE,
+      args.force,
+    )?);
+    done.push(write(&root.join("tests/steps/example.ts"), EXAMPLE_STEPS, args.force)?);
+  }
+
+  // The declarations an editor resolves `@ferridriver/test` through. Written
+  // into `node_modules` because that is where TypeScript already looks, so no
+  // `paths` mapping and no npm install are involved.
+  let types_root = root.join("node_modules");
+  let written = types::materialize(&types_root).map_err(|e| anyhow::anyhow!("write type declarations: {e}"))?;
+  for (_, path) in &written {
+    done.push((path.clone(), Wrote::Created));
+  }
+
+  Ok((done, false))
+}
+
+fn cargo_toml_snippet() -> String {
+  let version = crate::build_info::RELEASE_VERSION;
+  format!(
+    "  [dev-dependencies]\n  \
+     ferridriver-test = \"{version}\"\n\n  \
+     [[test]]\n  \
+     name = \"e2e\"\n  \
+     harness = false"
+  )
 }
 
 /// Write one file, creating its parent, and report which of the three things
@@ -219,10 +276,192 @@ Then('the title contains {string}', async ({ page }, fragment: string) => {
   await expect(page).toHaveTitle(new RegExp(fragment))
 })
 ";
+/// The starting config for a Rust `ferridriver-test` project: no TypeScript
+/// `testMatch` globs.
+fn rust_config_document(format: &str) -> String {
+  match format {
+    "yaml" => "\
+test:
+  timeout: 30000
+  browser:
+    headless: true
+
+mcp:
+  browser:
+    backend: cdp
+"
+    .to_string(),
+    "json" => "\
+{
+  \"test\": {
+    \"timeout\": 30000,
+    \"browser\": { \"headless\": true }
+  },
+  \"mcp\": { \"browser\": { \"backend\": \"cdp\" } }
+}
+"
+    .to_string(),
+    _ => "\
+# Configuration for `ferridriver rust-test` and `ferridriver-test` harnesses.
+# Every key is camelCase; `ferridriver config` shows what a run resolves to.
+[test]
+timeout = 30000
+
+[test.browser]
+headless = true
+
+# What `ferridriver mcp` serves to a coding agent.
+[mcp.browser]
+backend = \"cdp\"
+"
+    .to_string(),
+  }
+}
+
+const EXAMPLE_RUST_TEST: &str = r#"use ferridriver_test::prelude::*;
+
+ferridriver_test::main!();
+
+#[ferritest]
+async fn homepage_loads(page: &Page) -> ferridriver_test::Result<()> {
+  page.set_content("<h1>Welcome to ferridriver</h1><button>Click me</button>").await?;
+  expect(page.get_by_role("heading")).to_have_text("Welcome to ferridriver").await?;
+  expect(page.get_by_role("button")).to_be_visible().await?;
+  Ok(())
+}
+"#;
 
 #[cfg(test)]
 mod tests {
-  use super::EXAMPLE_STEPS;
+  use clap::Parser as _;
+
+  use super::*;
+
+  fn default_init_args() -> cli::InitArgs {
+    cli::InitArgs {
+      dir: None,
+      config_format: "toml".to_string(),
+      rust: false,
+      ts: false,
+      bdd: false,
+      force: false,
+    }
+  }
+
+  #[test]
+  fn init_rust_flag_scaffolds_rust_files_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut args = default_init_args();
+    args.rust = true;
+
+    let (done, rust_mode) = scaffold(dir.path(), &args).expect("scaffold");
+    assert!(rust_mode);
+    assert_eq!(done.len(), 2);
+
+    let config = std::fs::read_to_string(dir.path().join("ferridriver.toml")).expect("config");
+    assert!(
+      !config.contains("testMatch"),
+      "Rust config must not emit JS testMatch:\n{config}"
+    );
+    assert!(config.contains("[test.browser]"));
+
+    let test_file = std::fs::read_to_string(dir.path().join("tests/e2e.rs")).expect("tests/e2e.rs");
+    assert!(test_file.contains("use ferridriver_test::prelude::*;"));
+    assert!(test_file.contains("ferridriver_test::main!();"));
+    assert!(test_file.contains("#[ferritest]"));
+    assert!(test_file.contains("async fn homepage_loads(page: &Page) -> ferridriver_test::Result<()>"));
+
+    assert!(!dir.path().join("tests/example.spec.ts").exists());
+    assert!(!dir.path().join("tests/tsconfig.json").exists());
+    assert!(!dir.path().join("node_modules").exists());
+  }
+
+  #[test]
+  fn init_auto_detects_cargo_toml_as_rust_mode() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"demo\"\n").expect("write Cargo.toml");
+
+    let args = default_init_args();
+    let (done, rust_mode) = scaffold(dir.path(), &args).expect("scaffold");
+    assert!(rust_mode);
+    assert_eq!(done.len(), 2);
+    assert!(dir.path().join("ferridriver.toml").is_file());
+    assert!(dir.path().join("tests/e2e.rs").is_file());
+    assert!(!dir.path().join("tests/tsconfig.json").exists());
+    assert!(!dir.path().join("node_modules").exists());
+  }
+
+  #[test]
+  fn init_ts_and_bdd_override_cargo_toml_auto_detection() {
+    let ts_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(ts_dir.path().join("Cargo.toml"), "[package]\nname = \"demo\"\n").expect("Cargo.toml");
+    let mut ts_args = default_init_args();
+    ts_args.ts = true;
+
+    let (_, rust_mode) = scaffold(ts_dir.path(), &ts_args).expect("ts scaffold");
+    assert!(!rust_mode);
+    assert!(ts_dir.path().join("tests/example.spec.ts").is_file());
+    assert!(ts_dir.path().join("tests/tsconfig.json").is_file());
+    assert!(!ts_dir.path().join("tests/e2e.rs").exists());
+
+    let bdd_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(bdd_dir.path().join("Cargo.toml"), "[package]\nname = \"demo\"\n").expect("Cargo.toml");
+    let mut bdd_args = default_init_args();
+    bdd_args.bdd = true;
+
+    let (_, rust_mode) = scaffold(bdd_dir.path(), &bdd_args).expect("bdd scaffold");
+    assert!(!rust_mode);
+    assert!(bdd_dir.path().join("tests/features/example.feature").is_file());
+    assert!(bdd_dir.path().join("tests/steps/example.ts").is_file());
+    assert!(!bdd_dir.path().join("tests/e2e.rs").exists());
+  }
+
+  #[test]
+  fn init_without_cargo_toml_keeps_typescript_behavior() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let args = default_init_args();
+
+    let (_, rust_mode) = scaffold(dir.path(), &args).expect("scaffold");
+    assert!(!rust_mode);
+    let config = std::fs::read_to_string(dir.path().join("ferridriver.toml")).expect("config");
+    assert!(config.contains("tests/**/*.spec.ts"));
+    assert!(dir.path().join("tests/example.spec.ts").is_file());
+    assert!(dir.path().join("tests/tsconfig.json").is_file());
+    assert!(dir.path().join("node_modules").is_dir());
+    assert!(!dir.path().join("tests/e2e.rs").exists());
+  }
+
+  #[test]
+  fn rust_config_documents_parse_in_all_formats() {
+    for ext in ["toml", "yaml", "json"] {
+      let dir = tempfile::tempdir().expect("tempdir");
+      let path = dir.path().join(format!("ferridriver.{ext}"));
+      let doc = rust_config_document(ext);
+      assert!(!doc.contains("testMatch"), "{ext} must not contain JS testMatch");
+      std::fs::write(&path, &doc).expect("write config");
+      ferridriver_config::FerridriverConfig::load_from(&path)
+        .unwrap_or_else(|e| panic!("rust {ext} config should parse: {e}"));
+    }
+  }
+
+  #[test]
+  fn init_cli_flags_reject_rust_with_bdd_or_ts() {
+    assert!(cli::Cli::try_parse_from(["ferridriver", "init", "--rust"]).is_ok());
+    assert!(cli::Cli::try_parse_from(["ferridriver", "init", "--ts"]).is_ok());
+    assert!(cli::Cli::try_parse_from(["ferridriver", "init", "--js"]).is_ok());
+    assert!(cli::Cli::try_parse_from(["ferridriver", "init", "--rust", "--bdd"]).is_err());
+    assert!(cli::Cli::try_parse_from(["ferridriver", "init", "--rust", "--ts"]).is_err());
+    assert!(cli::Cli::try_parse_from(["ferridriver", "init", "--rust", "--js"]).is_err());
+  }
+
+  #[test]
+  fn cargo_toml_snippet_mentions_harness_false_and_ferridriver_test() {
+    let snippet = cargo_toml_snippet();
+    assert!(snippet.contains("[dev-dependencies]"));
+    assert!(snippet.contains("ferridriver-test"));
+    assert!(snippet.contains("name = \"e2e\""));
+    assert!(snippet.contains("harness = false"));
+  }
 
   #[test]
   fn bdd_scaffold_uses_playwright_bdd_create_bdd() {

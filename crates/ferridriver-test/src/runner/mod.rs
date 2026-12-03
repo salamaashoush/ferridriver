@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use crate::config::{CliOverrides, TestConfig};
 use crate::dispatcher::Dispatcher;
 use crate::exit;
-use crate::fixture::{FixturePool, FixtureScope, builtin_fixtures, validate_dag};
+use crate::fixture::{FixturePool, FixtureScope, builtin_fixtures, validate_dag_with_globals};
 use crate::model::{Hooks, TestHooks, TestPlan, TestStatus};
 use crate::reporter::{EventBus, EventBusBuilder, ReporterDriver, ReporterEvent, ReporterSet};
 use crate::shard;
@@ -29,10 +29,18 @@ pub struct RunBus {
   extra_reporters: Option<tokio::task::JoinHandle<ReporterSet>>,
 }
 
+#[cfg_attr(
+  not(all(feature = "watch-ui", feature = "ui-server")),
+  expect(
+    dead_code,
+    reason = "session browser helpers in `runner::browser` are only called when `watch_ui` is compiled"
+  )
+)]
 mod browser;
 mod projects;
 #[cfg(test)]
 mod tests;
+#[cfg(all(feature = "watch-ui", feature = "ui-server"))]
 mod watch_ui;
 
 pub use browser::BrowserHandle;
@@ -40,7 +48,110 @@ use browser::{SharedBrowser, build_launch_plan, same_launch};
 pub(crate) use projects::select_projects;
 pub use projects::{ExecuteSummary, PlanNarrower, ProjectHooks, ProjectPlans, ProjectRun, ProjectStream};
 use projects::{shuffle_work, with_shuffle_seed};
+#[cfg(all(feature = "watch-ui", feature = "ui-server"))]
 pub use watch_ui::{PlanBuild, WatchPlanFactory};
+
+#[cfg(not(all(feature = "watch-ui", feature = "ui-server")))]
+mod watch_ui_stub {
+  use super::TestRunner;
+  use crate::exit;
+  use crate::model::TestPlan;
+
+  /// What a cycle's factory produced: the plan, and what went wrong
+  /// building it.
+  #[derive(Default)]
+  pub struct PlanBuild {
+    pub plan: TestPlan,
+    pub errors: Vec<String>,
+  }
+
+  impl PlanBuild {
+    /// A build that went fine.
+    #[must_use]
+    pub fn ok(plan: TestPlan) -> Self {
+      Self {
+        plan,
+        errors: Vec::new(),
+      }
+    }
+
+    /// A build that produced nothing but the reason it produced nothing.
+    #[must_use]
+    pub fn failed(plan: TestPlan, error: impl Into<String>) -> Self {
+      Self {
+        plan,
+        errors: vec![error.into()],
+      }
+    }
+  }
+
+  /// Async closure producing a fresh [`PlanBuild`] for a watch cycle.
+  pub type WatchPlanFactory =
+    Box<dyn Fn(Option<Vec<std::path::PathBuf>>) -> futures::future::BoxFuture<'static, PlanBuild> + Send + Sync>;
+
+  impl TestRunner {
+    /// Run in watch mode (requires the `watch-ui` and `ui-server` / `full` features).
+    #[expect(
+      clippy::unused_async,
+      clippy::unused_async_trait_impl,
+      clippy::needless_pass_by_ref_mut,
+      reason = "matches the signature of `watch_ui::TestRunner::run_watch`"
+    )]
+    pub async fn run_watch(&mut self, _plan_factory: WatchPlanFactory, _watch_root: std::path::PathBuf) -> i32 {
+      eprintln!("Error: --watch mode requires the `full` (watch-ui + ui-server) feature on `ferridriver-test`.");
+      exit::USAGE
+    }
+
+    /// Run in UI mode (requires the `watch-ui` and `ui-server` / `full` features).
+    #[expect(
+      clippy::unused_async,
+      clippy::unused_async_trait_impl,
+      clippy::needless_pass_by_ref_mut,
+      reason = "matches the signature of `watch_ui::TestRunner::run_ui`"
+    )]
+    pub async fn run_ui(
+      &mut self,
+      _plan_factory: WatchPlanFactory,
+      _watch_root: std::path::PathBuf,
+      _port: Option<u16>,
+    ) -> i32 {
+      eprintln!("Error: --ui mode requires the `full` (watch-ui + ui-server) feature on `ferridriver-test`.");
+      exit::USAGE
+    }
+
+    /// Serve the run through the test-server UI app (requires the `watch-ui` and `ui-server` / `full` features).
+    #[expect(
+      clippy::unused_async,
+      clippy::unused_async_trait_impl,
+      clippy::needless_pass_by_ref_mut,
+      reason = "matches the signature of `watch_ui::TestRunner::run_test_server`"
+    )]
+    pub async fn run_test_server(
+      &mut self,
+      _plan_factory: WatchPlanFactory,
+      _root: std::path::PathBuf,
+      _host: Option<String>,
+      _port: Option<u16>,
+    ) -> i32 {
+      eprintln!(
+        "Error: --ui test server mode requires the `full` (watch-ui + ui-server) feature on `ferridriver-test`."
+      );
+      exit::USAGE
+    }
+  }
+}
+
+#[cfg(not(all(feature = "watch-ui", feature = "ui-server")))]
+pub use watch_ui_stub::{PlanBuild, WatchPlanFactory};
+
+/// Libtest `--ignored` / `--include-ignored` selection mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum IgnoredMode {
+  #[default]
+  Normal,
+  OnlyIgnored,
+  IncludeIgnored,
+}
 
 /// Top-level test runner.
 pub struct TestRunner {
@@ -86,6 +197,13 @@ pub struct TestRunner {
   project_roster: Option<Arc<crate::dispatcher::WorkerRoster>>,
   /// Test durations from earlier runs, shared by every project of a run.
   timings: Option<Arc<crate::timings::Timings>>,
+  /// Programmatically seeded `FixtureScope::Global` fixture values (e.g.
+  /// registered via [`crate::app::Harness::fixture`]).
+  seeded_global_fixtures: Arc<FxHashMap<String, Arc<dyn std::any::Any + Send + Sync>>>,
+  /// Listing output format (`--list --format pretty|terse|json`).
+  list_format: crate::config::ListFormat,
+  /// Libtest `--ignored` / `--include-ignored` handling.
+  ignored_mode: IgnoredMode,
 }
 
 /// Drop and annotate what a reporter's `preprocess` asked for, under
@@ -188,6 +306,11 @@ impl TestRunner {
   #[must_use]
   pub fn with_hooks(config: TestConfig, hooks: TestHooks, overrides: CliOverrides) -> Self {
     let reporters = crate::reporter::create_reporters(&config.reporter, &config);
+    let list_format = if overrides.list_json {
+      crate::config::ListFormat::Json
+    } else {
+      crate::config::ListFormat::Default
+    };
     Self {
       config: Arc::new(config),
       hooks,
@@ -202,7 +325,35 @@ impl TestRunner {
       run_slots: None,
       project_roster: None,
       timings: None,
+      seeded_global_fixtures: Arc::new(FxHashMap::default()),
+      list_format,
+      ignored_mode: IgnoredMode::Normal,
     }
+  }
+
+  /// Seed pre-constructed values into the run's shared [`FixtureScope::Global`]
+  /// fixture pool so every worker and test can inject them by name.
+  #[must_use]
+  pub fn with_global_fixtures(mut self, fixtures: FxHashMap<String, Arc<dyn std::any::Any + Send + Sync>>) -> Self {
+    self.seeded_global_fixtures = Arc::new(fixtures);
+    self
+  }
+
+  /// Configure the `--list` output format (including libtest `--format terse`).
+  pub fn set_list_format(&mut self, format: crate::config::ListFormat) {
+    self.list_format = format;
+    self.overrides.list_json = matches!(format, crate::config::ListFormat::Json);
+  }
+
+  /// Configure libtest `--ignored` / `--include-ignored` behavior.
+  pub fn set_ignored_filter(&mut self, ignored_only: bool, include_ignored: bool) {
+    self.ignored_mode = if ignored_only {
+      IgnoredMode::OnlyIgnored
+    } else if include_ignored {
+      IgnoredMode::IncludeIgnored
+    } else {
+      IgnoredMode::Normal
+    };
   }
 
   /// Give each named project the plan it runs, replacing the shared one.
@@ -324,6 +475,9 @@ impl TestRunner {
       run_slots: self.run_slots.clone(),
       project_roster: None,
       timings: self.timings.clone(),
+      seeded_global_fixtures: Arc::clone(&self.seeded_global_fixtures),
+      list_format: self.list_format,
+      ignored_mode: self.ignored_mode,
     }
   }
 
@@ -437,7 +591,22 @@ impl TestRunner {
       return exit::USAGE;
     }
     if self.overrides.list_only {
-      return self.print_list(&plan);
+      return match self.list_format {
+        crate::config::ListFormat::Terse => match self.list(&plan) {
+          Ok(listed) => match crate::listing::print_terse(&listed, &[]) {
+            Ok(()) => exit::PASSED,
+            Err(e) => {
+              eprintln!("Error: could not write the listing: {e}");
+              exit::INFRASTRUCTURE
+            },
+          },
+          Err(message) => {
+            eprintln!("Error: {message}");
+            exit::USAGE
+          },
+        },
+        _ => self.print_list(&plan),
+      };
     }
     // Playwright's `config.expect.timeout`: make the configured default
     // visible to every bare `expect()` in this process. A project with
@@ -596,6 +765,9 @@ impl TestRunner {
     if let Some(tag) = &self.overrides.tag {
       crate::discovery::filter_by_tag(plan, tag);
     }
+    if self.ignored_mode == IgnoredMode::OnlyIgnored {
+      crate::discovery::filter_by_ignored(plan);
+    }
     Ok(())
   }
 
@@ -657,32 +829,19 @@ impl TestRunner {
       Err(summary) => return summary,
     };
 
-    let reporting_enabled = event_bus.has_subscribers();
-    // Boundary events (`RunStarted` / `RunFinished`) are emitted once per
-    // `execute()` for the single-project path, but suppressed when the
-    // multi-project orchestrator drives many `execute()` calls into one
-    // shared bus — it emits a single aggregate boundary itself.
-    let emit_boundary = reporting_enabled && !self.suppress_run_boundary;
+    let emit_boundary = event_bus.has_subscribers() && !self.suppress_run_boundary;
     if emit_boundary {
-      let project_plans = [crate::reporter::api::ProjectPlan {
-        name: self.config.name.as_deref().unwrap_or_default(),
-        config: &self.config,
-        project: None,
-        plan: &plan,
-      }];
-      event_bus.emit(ReporterEvent::RunStarted {
-        total_tests,
-        num_workers,
-        metadata: self.run_metadata(),
-        start_time: std::time::SystemTime::now(),
-        preamble: Arc::new(crate::reporter::api::RunPreamble::build(&self.config, &project_plans)),
-      });
+      self.emit_run_started(&event_bus, &plan, total_tests, num_workers);
     }
 
+    let global_pool = self.build_global_pool(custom_fixtures);
     let start = Instant::now();
 
-    // ── Global setup ──
-    if let Err(e) = self.run_global_setup().await {
+    if let Err(e) = self.set_up_global_scope(&global_pool).await {
+      let _ = global_pool.teardown_all().await;
+      if let Some(mgr) = web_server_manager {
+        mgr.stop().await;
+      }
       Self::report_global_setup_failure(e, &event_bus, emit_boundary, total_tests, start);
       return ExecuteSummary {
         exit_code: 1,
@@ -692,13 +851,19 @@ impl TestRunner {
       };
     }
 
-    let workers = match Box::pin(self.run_workers(&plan, &event_bus, custom_fixtures, num_workers, &project)).await {
-      Ok(workers) => workers,
-      Err(summary) => return summary,
-    };
+    let workers =
+      match Box::pin(self.run_workers(&plan, &event_bus, Arc::clone(&global_pool), num_workers, &project)).await {
+        Ok(workers) => workers,
+        Err(summary) => {
+          let _ = global_pool.teardown_all().await;
+          if let Some(mgr) = web_server_manager {
+            mgr.stop().await;
+          }
+          return summary;
+        },
+      };
 
-    // ── Global teardown (always runs, even if tests failed) ──
-    self.run_global_teardown().await;
+    let global_cleanup_failed = self.tear_down_global_scope(&global_pool, &event_bus).await;
 
     let duration = start.elapsed();
     let counts = RunCounts::of(&workers.attempt_history);
@@ -717,6 +882,7 @@ impl TestRunner {
       crate::artifacts::sweep(&self.config.output_dir);
     }
 
+    let infrastructure_failed = workers.infrastructure_failed || global_cleanup_failed;
     if emit_boundary {
       event_bus.emit(ReporterEvent::RunFinished {
         total: total_tests,
@@ -725,12 +891,12 @@ impl TestRunner {
         skipped: counts.skipped,
         flaky: counts.flaky,
         duration,
-        status: self.run_status(counts.failed > 0 || workers.infrastructure_failed),
+        status: self.run_status(counts.failed > 0 || infrastructure_failed),
       });
     }
 
     ExecuteSummary {
-      exit_code: self.run_exit_code(&counts, workers.infrastructure_failed || workers.launch_failed),
+      exit_code: self.run_exit_code(&counts, infrastructure_failed || workers.launch_failed),
       total: total_tests,
       passed: counts.passed,
       failed: counts.failed,
@@ -750,7 +916,7 @@ impl TestRunner {
     &self,
     plan: &TestPlan,
     event_bus: &EventBus,
-    custom_fixtures: FxHashMap<String, crate::fixture::FixtureDef>,
+    global_pool: Arc<FixturePool>,
     num_workers: u32,
     project: &str,
   ) -> Result<WorkersRun, ExecuteSummary> {
@@ -795,12 +961,13 @@ impl TestRunner {
       config: Arc::clone(&self.config),
       event_bus: event_bus.has_subscribers().then(|| event_bus.clone()),
       live_traces: self.live_traces,
+      run_ignored: self.ignored_mode != IgnoredMode::Normal,
       worker_ids: Arc::clone(&self.worker_ids),
       project_worker_seq: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
       workers_per_browser,
       dispatcher: Arc::clone(&dispatcher),
       result_tx,
-      custom_fixtures,
+      global_pool,
       shared_browser,
       run_shared_handles: run_shared_handles.clone(),
       launch_plan,
@@ -923,7 +1090,8 @@ impl TestRunner {
     for (name, def) in custom_fixtures {
       fixture_defs.insert(name.clone(), def.clone());
     }
-    if let Err(e) = validate_dag(&fixture_defs) {
+    let seeded_names: Vec<String> = self.seeded_global_fixtures.keys().cloned().collect();
+    if let Err(e) = validate_dag_with_globals(&fixture_defs, &seeded_names) {
       tracing::error!(target: "ferridriver::fixture", "fixture DAG error: {e}");
       // Nothing has run yet; without this the run exits non-zero with
       // no output at all, the reason only reachable through RUST_LOG.
@@ -1001,18 +1169,77 @@ impl TestRunner {
     run_metadata
   }
 
-  /// Run every global setup function in order.
+  /// Emit `RunStarted` for a single-project run boundary.
+  fn emit_run_started(&self, event_bus: &EventBus, plan: &TestPlan, total_tests: usize, num_workers: u32) {
+    let project_plans = [crate::reporter::api::ProjectPlan {
+      name: self.config.name.as_deref().unwrap_or_default(),
+      config: &self.config,
+      project: None,
+      plan,
+    }];
+    event_bus.emit(ReporterEvent::RunStarted {
+      total_tests,
+      num_workers,
+      metadata: self.run_metadata(),
+      start_time: std::time::SystemTime::now(),
+      preamble: Arc::new(crate::reporter::api::RunPreamble::build(&self.config, &project_plans)),
+    });
+  }
+
+  /// Build the run's single shared [`FixtureScope::Global`] pool, seeded with
+  /// any programmatic [`crate::app::Harness`] global fixtures.
+  fn build_global_pool(&self, custom_fixtures: FxHashMap<String, crate::fixture::FixtureDef>) -> Arc<FixturePool> {
+    let global_pool = Arc::new(FixturePool::new(custom_fixtures, FixtureScope::Global));
+    for (name, value) in self.seeded_global_fixtures.iter() {
+      global_pool.inject_any(name, Arc::clone(value));
+    }
+    global_pool
+  }
+
+  /// Resolve `Global`-scoped `auto` fixtures once and run all global setup hooks.
+  async fn set_up_global_scope(&self, global_pool: &FixturePool) -> Result<(), crate::model::TestFailure> {
+    for name in global_pool.auto_fixture_names_for(FixtureScope::Global) {
+      let pool = global_pool.clone();
+      crate::worker::run_caught(async move { pool.resolve(&name).await.map_err(crate::model::TestFailure::from) })
+        .await?;
+    }
+    self.run_global_setup(global_pool).await
+  }
+
+  /// Run global teardown hooks and tear down the shared `Global` fixture pool
+  /// once after all workers finish. Returns `true` if any cleanup failed.
+  async fn tear_down_global_scope(&self, global_pool: &FixturePool, event_bus: &EventBus) -> bool {
+    let mut failed = false;
+    for err in self.run_global_teardown(global_pool).await {
+      failed = true;
+      event_bus.emit(ReporterEvent::RunError {
+        error: Box::new(err.context("global teardown failed")),
+      });
+    }
+    if let Err(err) = global_pool.teardown_all().await {
+      failed = true;
+      tracing::error!(target: "ferridriver::runner", "global fixture teardown failed: {err}");
+      event_bus.emit(ReporterEvent::RunError {
+        error: Box::new(crate::model::TestFailure::msg(format!(
+          "global fixture teardown failed: {err}"
+        ))),
+      });
+    }
+    failed
+  }
+
+  /// Run every global setup function in order against the shared Global pool,
+  /// catching panics cleanly.
   ///
   /// # Errors
   ///
-  /// Returns the first setup failure; the ones after it do not run.
-  async fn run_global_setup(&self) -> Result<(), crate::model::TestFailure> {
+  /// Returns the first setup failure or panic; the ones after it do not run.
+  async fn run_global_setup(&self, global_pool: &FixturePool) -> Result<(), crate::model::TestFailure> {
     if self.hooks.global_setup_fns.is_empty() {
       return Ok(());
     }
-    let global_pool = FixturePool::new(FxHashMap::default(), FixtureScope::Global);
     for setup_fn in &self.hooks.global_setup_fns {
-      setup_fn(global_pool.clone()).await?;
+      crate::worker::run_caught(setup_fn(global_pool.clone())).await?;
     }
     Ok(())
   }
@@ -1063,17 +1290,17 @@ impl TestRunner {
     }
   }
 
-  /// Run every global teardown function, logging the ones that fail.
-  async fn run_global_teardown(&self) {
-    if self.hooks.global_teardown_fns.is_empty() {
-      return;
-    }
-    let global_pool = FixturePool::new(FxHashMap::default(), FixtureScope::Global);
+  /// Run every global teardown function against the shared Global pool,
+  /// catching panics and collecting all failures so every teardown runs.
+  async fn run_global_teardown(&self, global_pool: &FixturePool) -> Vec<crate::model::TestFailure> {
+    let mut errors = Vec::new();
     for teardown_fn in &self.hooks.global_teardown_fns {
-      if let Err(e) = teardown_fn(global_pool.clone()).await {
+      if let Err(e) = crate::worker::run_caught(teardown_fn(global_pool.clone())).await {
         tracing::error!(target: "ferridriver::runner", "global teardown error: {e}");
+        errors.push(e);
       }
     }
+    errors
   }
 
   /// The plan as work items: one per parallel test, one batch per serial
@@ -1579,12 +1806,13 @@ struct WorkerSpawner {
   config: Arc<TestConfig>,
   event_bus: Option<EventBus>,
   live_traces: bool,
+  run_ignored: bool,
   worker_ids: Arc<std::sync::atomic::AtomicU32>,
   project_worker_seq: Arc<std::sync::atomic::AtomicUsize>,
   workers_per_browser: usize,
   dispatcher: Arc<Dispatcher>,
   result_tx: mpsc::Sender<WorkerTestResult>,
-  custom_fixtures: FxHashMap<String, crate::fixture::FixtureDef>,
+  global_pool: Arc<FixturePool>,
   shared_browser: Option<Arc<Browser>>,
   run_shared_handles: Vec<Arc<BrowserHandle>>,
   launch_plan: LaunchPlan,
@@ -1599,12 +1827,13 @@ impl WorkerSpawner {
     let config = Arc::clone(&self.config);
     let event_bus = self.event_bus.clone();
     let live_traces = self.live_traces;
+    let run_ignored = self.run_ignored;
     let worker_ids = Arc::clone(&self.worker_ids);
     let project_worker_seq = Arc::clone(&self.project_worker_seq);
     let workers_per_browser = self.workers_per_browser;
     let rx = self.dispatcher.receiver();
     let tx = self.result_tx.clone();
-    let custom_fixtures = self.custom_fixtures.clone();
+    let global_pool = Arc::clone(&self.global_pool);
     let shared = self.shared_browser.clone();
     let run_shared_handles = self.run_shared_handles.clone();
     let plan = self.launch_plan.clone();
@@ -1632,8 +1861,9 @@ impl WorkerSpawner {
       let mut pending = None;
       loop {
         let id = worker_ids.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let worker = Worker::new(id, lease.index(), Arc::clone(&config), event_bus.clone(), live_traces);
-        let custom_pool = FixturePool::new(custom_fixtures.clone(), FixtureScope::Worker);
+        let worker = Worker::new(id, lease.index(), Arc::clone(&config), event_bus.clone(), live_traces)
+          .with_run_ignored(run_ignored);
+        let custom_pool = (*global_pool).clone();
         let browser_handle = if let Some(b) = &shared {
           Arc::new(BrowserHandle::from_shared(Arc::clone(b)))
         } else if let Some(shared_handle) = &run_shared

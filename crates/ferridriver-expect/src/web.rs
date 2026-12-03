@@ -93,6 +93,17 @@ pub(crate) struct WebAssert<'a> {
   pub printed: Printed,
   pub timeout: Duration,
   pub is_soft: bool,
+  pub message: Option<&'a str>,
+  pub location: crate::CallerLocation,
+}
+
+/// Prefix an assertion header with a caller-supplied custom message when set
+/// and non-empty.
+pub(crate) fn prefix_message(custom: Option<&str>, header: String) -> String {
+  match custom.filter(|m| !m.is_empty()) {
+    Some(msg) => format!("{msg}\n\n{header}"),
+    None => header,
+  }
 }
 
 /// What the polling settled on.
@@ -306,7 +317,10 @@ impl<'a> WebAssert<'a> {
       Printed::Truthy { arg, .. } => *arg,
       Printed::Text { .. } | Printed::Equal(_) => "expected",
     };
-    let header = format!("expect({receiver_name}){not}.{}({expectation}) failed", self.method);
+    let header = prefix_message(
+      self.message,
+      format!("expect({receiver_name}){not}.{}({expectation}) failed", self.method),
+    );
     let (expected, received, diff) = self.printed_lines(verdict);
     let align = verdict.error_message.is_none()
       && expected.as_deref().is_some_and(|e| e.starts_with("Expected:"))
@@ -331,7 +345,11 @@ impl<'a> WebAssert<'a> {
     );
     lines.push(String::new());
     lines.extend(log.render());
-    let mut failure = AssertionFailure::new(header, Some(lines.join("\n")));
+    let page_url = self.receiver.page().url();
+    if !page_url.is_empty() && !matches!(self.method, "toHaveURL" | "toContainURL") {
+      lines.push(format!("Page URL: {page_url}"));
+    }
+    let mut failure = AssertionFailure::new(header, Some(lines.join("\n"))).with_location(self.location);
     failure.error_context.clone_from(&verdict.aria_snapshot);
     failure
   }
@@ -691,5 +709,24 @@ mod tests {
     assert_eq!(print_value(&serde_json::json!(3)), "3");
     assert_eq!(print_value(&serde_json::json!(["a", 1])), "[\"a\", 1]");
     assert_eq!(js_string(None), "undefined");
+  }
+
+  #[test]
+  fn prefix_message_prepends_non_empty_custom_message() {
+    assert_eq!(
+      prefix_message(
+        Some("cart badge should update"),
+        "expect(locator).toHaveText(expected) failed".into()
+      ),
+      "cart badge should update\n\nexpect(locator).toHaveText(expected) failed"
+    );
+    assert_eq!(
+      prefix_message(Some(""), "expect(locator).toHaveText(expected) failed".into()),
+      "expect(locator).toHaveText(expected) failed"
+    );
+    assert_eq!(
+      prefix_message(None, "expect(locator).toHaveText(expected) failed".into()),
+      "expect(locator).toHaveText(expected) failed"
+    );
   }
 }

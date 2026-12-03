@@ -267,7 +267,7 @@ pub(super) fn build_suite_effective_context_config(config: &TestConfig) -> Effec
 /// running web process.
 pub(super) fn build_context_options(
   effective: &EffectiveContextConfig,
-  output_dir: &std::path::Path,
+  _output_dir: &std::path::Path,
   backend_kind: ferridriver::backend::BackendKind,
 ) -> ferridriver::options::BrowserContextOptions {
   let ctx_config = &effective.context;
@@ -364,9 +364,6 @@ pub(super) fn build_context_options(
   // an explicit decision the bag has to encode.
   if !ctx_config.accept_downloads && !is_webkit {
     opts.accept_downloads = Some(false);
-  }
-  if ctx_config.accept_downloads && !is_webkit {
-    let _ = std::fs::create_dir_all(output_dir.join("downloads"));
   }
   if !ctx_config.http_credentials.is_empty() {
     opts.http_credentials = Some(core_http_credentials(&ctx_config.http_credentials));

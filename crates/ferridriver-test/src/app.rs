@@ -1,0 +1,462 @@
+//! Framework-agnostic in-process server and harness builder for Rust E2E tests.
+//!
+//! [`AppServer`] binds an ephemeral loopback port (`127.0.0.1:0`) and spawns
+//! any Rust web framework (Axum, Actix-web, Hyper, Warp, Rocket, Poem, etc.)
+//! with a graceful [`ShutdownSignal`]. [`Harness`] wires a base URL and
+//! programmatic [`FixtureScope::Global`](crate::fixture::FixtureScope::Global)
+//! fixtures into `ferridriver_test::main!(|harness| async move { ... })`.
+
+use std::any::Any;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
+use rustc_hash::FxHashMap;
+
+use crate::exit;
+use crate::model::TestFailure;
+
+type SharedShutdown = Shared<BoxFuture<'static, ()>>;
+
+/// Cloneable, awaitable graceful shutdown signal handed to [`AppServer`]
+/// server tasks.
+///
+/// Implements [`Future<Output = ()>`] directly so it plugs straight into
+/// framework graceful-shutdown hooks (such as
+/// `axum::serve(listener, app).with_graceful_shutdown(shutdown)`).
+#[derive(Clone)]
+pub struct ShutdownSignal {
+  triggered: Arc<AtomicBool>,
+  fut: SharedShutdown,
+}
+
+impl ShutdownSignal {
+  /// Returns `true` once shutdown has been triggered.
+  #[must_use]
+  pub fn is_triggered(&self) -> bool {
+    self.triggered.load(Ordering::Acquire)
+  }
+}
+
+impl Future for ShutdownSignal {
+  type Output = ();
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    Pin::new(&mut self.fut).poll(cx)
+  }
+}
+
+struct ShutdownTrigger {
+  triggered: Arc<AtomicBool>,
+  tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+impl ShutdownTrigger {
+  fn pair() -> (Self, ShutdownSignal) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let triggered = Arc::new(AtomicBool::new(false));
+    let fut = async move {
+      let _ = rx.await;
+    }
+    .boxed()
+    .shared();
+    (
+      Self {
+        triggered: Arc::clone(&triggered),
+        tx: std::sync::Mutex::new(Some(tx)),
+      },
+      ShutdownSignal { triggered, fut },
+    )
+  }
+
+  fn fire(&self) {
+    self.triggered.store(true, Ordering::Release);
+    let tx = self.tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(tx) = tx {
+      let _ = tx.send(());
+    }
+  }
+}
+
+enum ShutdownAction {
+  Task(tokio::task::JoinHandle<()>),
+  Custom(Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send + 'static>),
+}
+
+/// An in-process HTTP server bound to an ephemeral loopback port for E2E tests.
+///
+/// Triggers graceful shutdown automatically on [`Drop`], or awaits clean
+/// completion via [`AppServer::shutdown`].
+pub struct AppServer {
+  addr: SocketAddr,
+  base_url: String,
+  trigger: Option<ShutdownTrigger>,
+  action: tokio::sync::Mutex<Option<ShutdownAction>>,
+}
+
+impl AppServer {
+  /// Bind a `tokio::net::TcpListener` on `127.0.0.1:0` and spawn `serve` on the
+  /// active Tokio runtime, passing `(listener, shutdown_signal)`.
+  ///
+  /// Works out of the box with Axum, Hyper, Tonic, Warp, Poem, and any other
+  /// Tokio-listener server.
+  ///
+  /// # Errors
+  ///
+  /// Returns a [`TestFailure`] if binding the loopback listener fails.
+  pub async fn spawn_tcp<F, Fut, E>(serve: F) -> crate::Result<Self>
+  where
+    F: FnOnce(tokio::net::TcpListener, ShutdownSignal) -> Fut + Send + 'static,
+    Fut: Future<Output = std::result::Result<(), E>> + Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+  {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+      .await
+      .map_err(|err| TestFailure::msg(format!("AppServer::spawn_tcp failed to bind 127.0.0.1:0: {err}")))?;
+    let addr = listener
+      .local_addr()
+      .map_err(|err| TestFailure::msg(format!("AppServer::spawn_tcp failed to read local_addr: {err}")))?;
+    let base_url = format!("http://{addr}");
+    let (trigger, signal) = ShutdownTrigger::pair();
+    let handle = tokio::spawn(async move {
+      if let Err(err) = serve(listener, signal).await {
+        tracing::debug!(target: "ferridriver::app", "AppServer task exited with error: {err}");
+      }
+    });
+    tokio::task::yield_now().await;
+    Ok(Self {
+      addr,
+      base_url,
+      trigger: Some(trigger),
+      action: tokio::sync::Mutex::new(Some(ShutdownAction::Task(handle))),
+    })
+  }
+
+  /// Bind a `std::net::TcpListener` on `127.0.0.1:0` and spawn `serve` on the
+  /// active Tokio runtime, passing `(listener, shutdown_signal)`.
+  ///
+  /// Useful for frameworks such as Actix-web that accept a
+  /// [`std::net::TcpListener`].
+  ///
+  /// # Errors
+  ///
+  /// Returns a [`TestFailure`] if binding the loopback listener fails.
+  pub async fn spawn_std_tcp<F, Fut, E>(serve: F) -> crate::Result<Self>
+  where
+    F: FnOnce(std::net::TcpListener, ShutdownSignal) -> Fut + Send + 'static,
+    Fut: Future<Output = std::result::Result<(), E>> + Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+  {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+      .map_err(|err| TestFailure::msg(format!("AppServer::spawn_std_tcp failed to bind 127.0.0.1:0: {err}")))?;
+    let addr = listener
+      .local_addr()
+      .map_err(|err| TestFailure::msg(format!("AppServer::spawn_std_tcp failed to read local_addr: {err}")))?;
+    let base_url = format!("http://{addr}");
+    let (trigger, signal) = ShutdownTrigger::pair();
+    let handle = tokio::spawn(async move {
+      if let Err(err) = serve(listener, signal).await {
+        tracing::debug!(target: "ferridriver::app", "AppServer std task exited with error: {err}");
+      }
+    });
+    tokio::task::yield_now().await;
+    Ok(Self {
+      addr,
+      base_url,
+      trigger: Some(trigger),
+      action: tokio::sync::Mutex::new(Some(ShutdownAction::Task(handle))),
+    })
+  }
+
+  /// Wrap an already-running server at `addr` with a custom async shutdown
+  /// callback.
+  #[must_use]
+  pub fn from_addr(addr: SocketAddr, shutdown: impl FnOnce() -> BoxFuture<'static, ()> + Send + 'static) -> Self {
+    Self {
+      addr,
+      base_url: format!("http://{addr}"),
+      trigger: None,
+      action: tokio::sync::Mutex::new(Some(ShutdownAction::Custom(Box::new(shutdown)))),
+    }
+  }
+
+  /// Base URL of this server (e.g. `"http://127.0.0.1:54321"`).
+  #[must_use]
+  pub fn base_url(&self) -> &str {
+    &self.base_url
+  }
+
+  /// Socket address this server is bound to.
+  #[must_use]
+  pub fn addr(&self) -> SocketAddr {
+    self.addr
+  }
+
+  /// Resolve `path` against this server's base URL.
+  #[must_use]
+  pub fn url(&self, path: &str) -> String {
+    if path.starts_with("http://") || path.starts_with("https://") {
+      path.to_string()
+    } else if path.is_empty() {
+      self.base_url.clone()
+    } else if path.starts_with('/') {
+      format!("{}{path}", self.base_url)
+    } else {
+      format!("{}/{path}", self.base_url)
+    }
+  }
+
+  /// Build an [`ferridriver::http_client::HttpClient`] pre-configured with
+  /// this server's base URL.
+  #[must_use]
+  pub fn request(&self) -> ferridriver::http_client::HttpClient {
+    ferridriver::http_client::HttpClient::new(ferridriver::http_client::HttpClientOptions {
+      base_url: Some(self.base_url.clone()),
+      ..Default::default()
+    })
+  }
+
+  /// Publish this server's base URL as the process-wide default run `baseURL`
+  /// so tests and fixtures that resolve relative URLs pick it up automatically.
+  pub fn publish_as_base_url(&self) {
+    crate::config::publish_run_base_url(&self.base_url);
+  }
+
+  /// Trigger graceful shutdown and wait for the server to stop (idempotent).
+  pub async fn shutdown(&self) {
+    if let Some(trigger) = &self.trigger {
+      trigger.fire();
+    }
+    let action = self.action.lock().await.take();
+    match action {
+      Some(ShutdownAction::Task(mut handle)) => {
+        if tokio::time::timeout(Duration::from_secs(5), &mut handle).await.is_err() {
+          handle.abort();
+          let _ = handle.await;
+        }
+      },
+      Some(ShutdownAction::Custom(shutdown_fn)) => {
+        let _ = tokio::time::timeout(Duration::from_secs(5), shutdown_fn()).await;
+      },
+      None => {},
+    }
+  }
+}
+
+impl Drop for AppServer {
+  fn drop(&mut self) {
+    if let Some(trigger) = &self.trigger {
+      trigger.fire();
+    }
+  }
+}
+
+/// Programmatic test harness builder for Rust E2E binaries.
+///
+/// Allows starting an [`AppServer`], setting a default `base_url`, and seeding
+/// [`FixtureScope::Global`](crate::fixture::FixtureScope::Global) fixtures
+/// before discovering and running all `#[ferritest]` tests in the binary:
+///
+/// ```ignore
+/// ferridriver_test::main!(|harness| async move {
+///     let server = AppServer::spawn_tcp(|listener, shutdown| async move {
+///         axum::serve(listener, my_router())
+///             .with_graceful_shutdown(shutdown)
+///             .await
+///     }).await?;
+///     let code = harness
+///         .base_url(server.base_url())
+///         .fixture("api_token", "secret-token".to_string())
+///         .run()
+///         .await;
+///     server.shutdown().await;
+///     Ok::<_, TestFailure>(code)
+/// });
+/// ```
+#[derive(Default)]
+pub struct Harness {
+  base_url: Option<String>,
+  seeded_fixtures: FxHashMap<String, Arc<dyn Any + Send + Sync>>,
+}
+
+impl Harness {
+  /// Create a new harness builder with no overrides.
+  #[must_use]
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  /// Set the default `base_url` for all tests in this run (CLI `--base-url`
+  /// still wins if explicitly provided).
+  #[must_use]
+  pub fn base_url(mut self, url: impl Into<String>) -> Self {
+    self.base_url = Some(url.into());
+    self
+  }
+
+  /// Seed a pre-constructed value into the run's shared `Global` fixture pool
+  /// so any `#[ferritest]` or `#[fixture]` can inject it by `name`.
+  #[must_use]
+  pub fn fixture<T: Send + Sync + 'static>(mut self, name: impl Into<String>, value: T) -> Self {
+    self.seeded_fixtures.insert(name.into(), Arc::new(value));
+    self
+  }
+
+  /// Seed an already-`Arc`-wrapped value into the run's shared `Global`
+  /// fixture pool.
+  #[must_use]
+  pub fn fixture_arc<T: Send + Sync + 'static>(mut self, name: impl Into<String>, value: Arc<T>) -> Self {
+    self.seeded_fixtures.insert(name.into(), value);
+    self
+  }
+
+  /// Parse CLI arguments, resolve configuration, discover all `#[ferritest]`
+  /// tests in this binary, and execute them.
+  pub async fn run(self) -> std::process::ExitCode {
+    crate::logging::init_from_env();
+
+    let parsed = match crate::config::parse_cli_args() {
+      Ok(parsed) => parsed,
+      Err(err) => {
+        eprintln!("Error: {err}");
+        return to_exit_code(exit::USAGE);
+      },
+    };
+
+    if parsed.show_help {
+      use std::io::Write as _;
+      let mut out = std::io::stdout().lock();
+      let _ = writeln!(out, "{}", crate::config::harness_usage_text());
+      let _ = out.flush();
+      return std::process::ExitCode::SUCCESS;
+    }
+
+    let mut overrides = parsed.overrides;
+    let debug_mode = match crate::config::parse_debug_mode() {
+      Ok(mode) => mode,
+      Err(e) => {
+        eprintln!("--debug: {e}");
+        return to_exit_code(exit::USAGE);
+      },
+    };
+    if let Some(mode) = debug_mode
+      && let Err(message) = crate::install_harness_debug(mode, &mut overrides)
+    {
+      eprintln!("{message}");
+      return to_exit_code(exit::USAGE);
+    }
+
+    let mut config = match crate::config::resolve_config(&overrides) {
+      Ok(config) => config,
+      Err(e) => {
+        eprintln!("config error: {e}");
+        return to_exit_code(exit::USAGE);
+      },
+    };
+
+    if let Some(url) = self.base_url
+      && overrides.base_url.is_none()
+    {
+      config.base_url = Some(url.clone());
+      crate::config::publish_run_base_url(&url);
+    }
+
+    // Spawned by `ferridriver test --ui`: stream the plan + reporter
+    // events back to the CLI's UI server over its unix socket.
+    if let Some(sock_path) = std::env::var_os(crate::ui_wire::UI_SOCK_ENV).filter(|v| !v.is_empty()) {
+      let code = Box::pin(crate::ui_wire::run_harness_ui(sock_path.into(), config, overrides)).await;
+      return to_exit_code(code);
+    }
+
+    let plan = crate::discovery::collect_rust_tests(&config);
+    let mut runner = crate::runner::TestRunner::new(config, overrides).with_global_fixtures(self.seeded_fixtures);
+    runner.set_list_format(parsed.list_format);
+    runner.set_ignored_filter(parsed.ignored_only, parsed.include_ignored);
+    let code = Box::pin(runner.run_with_signals(plan)).await;
+    to_exit_code(code)
+  }
+}
+
+fn to_exit_code(code: i32) -> std::process::ExitCode {
+  u8::try_from(code).map_or(std::process::ExitCode::FAILURE, std::process::ExitCode::from)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use axum::{Router, routing};
+
+  #[tokio::test]
+  async fn spawn_tcp_serves_requests_and_shuts_down_gracefully() {
+    let app = Router::new().route("/ping", routing::get(|| async { "pong" }));
+    let server = AppServer::spawn_tcp(|listener, shutdown| async move {
+      axum::serve(listener, app).with_graceful_shutdown(shutdown).await
+    })
+    .await
+    .expect("spawn_tcp");
+
+    assert!(server.base_url().starts_with("http://127.0.0.1:"));
+    assert_eq!(server.url("/ping"), format!("{}/ping", server.base_url()));
+    assert_eq!(server.url("ping"), format!("{}/ping", server.base_url()));
+
+    let resp = server.request().get("/ping").await.expect("GET /ping");
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().expect("body"), "pong");
+
+    server.shutdown().await;
+    // Idempotent second shutdown.
+    server.shutdown().await;
+  }
+
+  #[tokio::test]
+  async fn spawn_std_tcp_binds_ephemeral_port_and_triggers_shutdown() {
+    let seen = Arc::new(AtomicBool::new(false));
+    let seen_task = Arc::clone(&seen);
+    let server = AppServer::spawn_std_tcp(move |listener, shutdown| async move {
+      let _local = listener.local_addr().expect("local_addr");
+      shutdown.await;
+      seen_task.store(true, Ordering::SeqCst);
+      Ok::<(), std::io::Error>(())
+    })
+    .await
+    .expect("spawn_std_tcp");
+
+    assert_ne!(server.addr().port(), 0);
+    server.shutdown().await;
+    assert!(seen.load(Ordering::SeqCst));
+  }
+
+  #[tokio::test]
+  async fn from_addr_invokes_custom_shutdown() {
+    let stopped = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stopped);
+    let addr: SocketAddr = "127.0.0.1:45678".parse().expect("addr");
+    let server = AppServer::from_addr(addr, move || {
+      async move {
+        flag.store(true, Ordering::SeqCst);
+      }
+      .boxed()
+    });
+    assert_eq!(server.base_url(), "http://127.0.0.1:45678");
+    server.shutdown().await;
+    assert!(stopped.load(Ordering::SeqCst));
+  }
+
+  #[tokio::test]
+  async fn harness_seeds_global_fixtures_into_runner() {
+    let harness = Harness::new()
+      .base_url("http://127.0.0.1:9999")
+      .fixture("greeting", "hello".to_string())
+      .fixture_arc("count", Arc::new(42_u32));
+
+    assert_eq!(harness.base_url.as_deref(), Some("http://127.0.0.1:9999"));
+    assert!(harness.seeded_fixtures.contains_key("greeting"));
+    assert!(harness.seeded_fixtures.contains_key("count"));
+  }
+}

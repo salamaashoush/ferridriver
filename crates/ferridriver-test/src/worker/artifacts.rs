@@ -370,19 +370,26 @@ pub(super) fn raw_result(
   }
 }
 
-/// A teardown that ran out of time fails a test that had passed, and is
-/// one more error on one that had not.
+/// A teardown failure (from `afterEach`, test fixture `on_teardown`, or an
+/// after-hooks timeout) fails a test that had passed, and appends another
+/// error on one that had already failed.
 pub(super) fn with_teardown_failure(
   status: TestStatus,
   error: Option<TestFailure>,
   errors: &mut Vec<TestFailure>,
   teardown_failure: Option<TestFailure>,
+  is_timeout: bool,
 ) -> (TestStatus, Option<TestFailure>) {
   match teardown_failure {
     Some(failure) => {
       errors.push(failure.clone());
       if status == TestStatus::Passed {
-        (TestStatus::TimedOut, Some(failure))
+        let next = if is_timeout {
+          TestStatus::TimedOut
+        } else {
+          TestStatus::Failed
+        };
+        (next, Some(failure))
       } else {
         (status, error.or(Some(failure)))
       }
@@ -499,55 +506,103 @@ std::thread_local! {
   /// `run_caught` right after `catch_unwind` returns on the same thread
   /// (unwinding resolves within the poll that panicked).
   static LAST_PANIC_STACK: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+  /// True while polling a future inside [`run_caught`] / [`with_panic_capture`].
+  /// Keeps the panic hook from forcing expensive backtraces or suppressing
+  /// stderr output for panics outside caught test execution.
+  static IN_CAUGHT_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Chain a capture step onto the process panic hook (once) so test
-/// failures carry the panic's location and backtrace, not just its
-/// message. The previous hook still runs, keeping default stderr output.
+struct PanicScopeGuard(bool);
+
+impl Drop for PanicScopeGuard {
+  fn drop(&mut self) {
+    IN_CAUGHT_TEST.with(|cell| cell.set(self.0));
+  }
+}
+
+struct InCaughtTest<F> {
+  inner: std::pin::Pin<Box<F>>,
+}
+
+impl<F: std::future::Future> std::future::Future for InCaughtTest<F> {
+  type Output = F::Output;
+
+  fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+    let prev = IN_CAUGHT_TEST.with(|cell| cell.replace(true));
+    let _guard = PanicScopeGuard(prev);
+    self.inner.as_mut().poll(cx)
+  }
+}
+
+/// Chain a capture step onto the process panic hook (once) so caught test
+/// failures carry the panic's location and backtrace, not just its message,
+/// without spamming stderr. Panics outside caught test scopes delegate to
+/// the previous hook unchanged.
 pub(super) fn install_panic_capture() {
   static HOOK: std::sync::Once = std::sync::Once::new();
   HOOK.call_once(|| {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-      let location = info.location().map_or_else(
-        || "<unknown>".to_string(),
-        |l| format!("{}:{}:{}", l.file(), l.line(), l.column()),
-      );
-      let backtrace = std::backtrace::Backtrace::force_capture();
-      LAST_PANIC_STACK.with(|cell| *cell.borrow_mut() = Some(format!("panicked at {location}\n{backtrace}")));
-      previous(info);
+      if IN_CAUGHT_TEST.with(std::cell::Cell::get) {
+        let location = info.location().map_or_else(
+          || "<unknown>".to_string(),
+          |l| format!("{}:{}:{}", l.file(), l.line(), l.column()),
+        );
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        LAST_PANIC_STACK.with(|cell| *cell.borrow_mut() = Some(format!("at {location}\n{backtrace}")));
+      } else {
+        previous(info);
+      }
     }));
   });
 }
 
-/// Await a test or hook future, converting a panic (`assert!`, `unwrap`,
-/// ...) into a `TestFailure` so std assertion macros fail the single test
-/// instead of unwinding through the worker.
-pub(super) async fn run_caught<F>(fut: F) -> Result<(), TestFailure>
+/// Poll `fut` inside the panic-capture scope, returning `Ok(output)` on
+/// normal completion or `Err((message, stack))` if it panicked.
+pub(crate) async fn with_panic_capture<F, T>(fut: F) -> Result<T, (String, Option<String>)>
 where
-  F: std::future::Future<Output = Result<(), TestFailure>>,
+  F: std::future::Future<Output = T>,
 {
   use futures::FutureExt;
   install_panic_capture();
-  match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
-    Ok(result) => result,
+  let scoped = InCaughtTest { inner: Box::pin(fut) };
+  match std::panic::AssertUnwindSafe(scoped).catch_unwind().await {
+    Ok(result) => Ok(result),
     Err(payload) => {
       let message = payload
         .downcast_ref::<&'static str>()
         .copied()
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("panic with non-string payload");
+        .unwrap_or("panic with non-string payload")
+        .to_string();
       let stack = LAST_PANIC_STACK.with(|cell| cell.borrow_mut().take());
-      Err(TestFailure {
-        message: format!("panicked: {message}"),
-        stack,
-        diff: None,
-        screenshot: None,
-        error_context: None,
-      })
+      Err((message, stack))
     },
   }
 }
+
+/// Await a test, fixture, or hook future, converting a panic (`assert!`,
+/// `unwrap`, ...) into a [`TestFailure`] so std assertion macros fail the
+/// single test/hook instead of unwinding through the worker.
+pub(crate) async fn run_caught<F>(fut: F) -> Result<(), TestFailure>
+where
+  F: std::future::Future<Output = Result<(), TestFailure>>,
+{
+  match with_panic_capture(fut).await {
+    Ok(result) => result,
+    Err((message, stack)) => Err(TestFailure {
+      message: format!("panicked: {message}"),
+      stack,
+      diff: None,
+      screenshot: None,
+      error_context: None,
+    }),
+  }
+}
+
+/// Independent upper bound for failure-screenshot capture so a wedged page
+/// never starves video stop, trace stop, or context teardown.
+const FAILURE_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Sanitize a test name for use as a filename.
 pub(super) fn sanitize_filename(name: &str) -> String {
@@ -567,6 +622,9 @@ pub(super) fn sanitize_filename(name: &str) -> String {
 /// for it. `fullPage` defaults to true here — Playwright's own default
 /// is the viewport, but a failure artifact nobody asked to crop is more
 /// useful whole; an explicit `fullPage: false` gets the viewport.
+///
+/// Bounded independently to [`FAILURE_SCREENSHOT_TIMEOUT`] so a hung page
+/// does not consume the whole after-hooks budget.
 pub(super) async fn capture_screenshot(
   page: &ferridriver::Page,
   wanted: &crate::config::ScreenshotOption,
@@ -575,9 +633,16 @@ pub(super) async fn capture_screenshot(
     full_page: Some(wanted.full_page.unwrap_or(true)),
     omit_background: wanted.omit_background,
     format: Some("png".into()),
+    timeout: Some(u64::try_from(FAILURE_SCREENSHOT_TIMEOUT.as_millis()).unwrap_or(5_000)),
     ..Default::default()
   };
-  page.screenshot().options(opts).await.ok()
+  ferridriver::pause::run_within(
+    FAILURE_SCREENSHOT_TIMEOUT,
+    std::future::IntoFuture::into_future(page.screenshot().options(opts)),
+  )
+  .await
+  .ok()
+  .and_then(Result::ok)
 }
 
 /// Evaluate an annotation condition string against the current environment.

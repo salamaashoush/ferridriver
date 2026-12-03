@@ -2,22 +2,24 @@
 //!
 //! Provides `#[ferritest]` to register async browser test functions. Test
 //! parameters are fixtures: declare what the test needs and the runner
-//! injects it. `TestContext` gives dynamic access; `Arc<T>` parameters
-//! resolve the fixture whose name matches the parameter name.
+//! injects it. `TestContext` gives dynamic access; `&T` and `Arc<T>`
+//! parameters resolve the fixture whose name matches the parameter name
+//! (or the explicit `#[from("name")]` attribute).
 //!
 //! ```ignore
 //! use ferridriver_test::prelude::*;
 //!
 //! #[ferritest]
-//! async fn basic_navigation(page: Arc<Page>) {
+//! async fn basic_navigation(page: &Page) {
 //!     page.goto("https://example.com").await?;
-//!     expect(&page).to_have_title("Example").await?;
+//!     expect(page).to_have_title("Example").await?;
 //! }
 //!
 //! #[ferritest(retries = 2, timeout = "30s", tag = "smoke", viewport = "1280x720")]
-//! async fn flaky_test(page: Arc<Page>, ctx: TestContext) {
+//! async fn flaky_test(page: &Page, ctx: TestContext) -> ferridriver_test::Result<()> {
 //!     let context = ctx.browser_context().await?;
 //!     // ...
+//!     Ok(())
 //! }
 //! ```
 
@@ -28,10 +30,6 @@ use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{Expr, FnArg, ItemFn, ItemMod, Lit, Meta, Pat, Token, Type, parse_macro_input, parse_quote};
 
-/// Attribute arguments shared by `#[ferritest]` and `#[ferritest_each]`:
-/// `retries`, `timeout`, `tag`, `skip`/`slow`/`fixme`/`fail`, `only`,
-/// `info`, plus context overrides (`viewport`, `locale`, ... or raw
-/// `use_options` JSON).
 /// When a `skip` / `slow` / `fixme` / `fail` annotation applies: a bare
 /// `skip` always, `skip = "firefox"` (or `"firefox | reason"`) only under
 /// that condition.
@@ -40,11 +38,16 @@ enum Condition {
   When(String),
 }
 
+/// Attribute arguments shared by `#[ferritest]` and `#[ferritest_each]`:
+/// `retries`, `timeout`, `tag`, `lock`, `serial`, `skip`/`slow`/`fixme`/`fail`,
+/// `only`, `info`, plus context overrides (`viewport`, `locale`, ... or raw
+/// `use_options` JSON).
 #[derive(Default)]
 struct FerritestArgs {
   retries: Option<u32>,
   timeout_ms: Option<u64>,
   tags: Vec<String>,
+  locks: Vec<String>,
   skip: Option<Condition>,
   slow: Option<Condition>,
   fixme: Option<Condition>,
@@ -61,16 +64,23 @@ struct FerritestArgs {
 }
 
 fn option_tokens<T: quote::ToTokens>(value: Option<T>) -> proc_macro2::TokenStream {
-  value.map_or_else(|| quote! { None }, |v| quote! { Some(#v) })
+  value.map_or_else(
+    || quote! { ::std::option::Option::None },
+    |v| quote! { ::std::option::Option::Some(#v) },
+  )
 }
 
-fn lit_str(nv: &syn::MetaNameValue) -> syn::Result<String> {
+fn lit_str_spanned(nv: &syn::MetaNameValue) -> syn::Result<(String, proc_macro2::Span)> {
   if let Expr::Lit(lit) = &nv.value
     && let Lit::Str(s) = &lit.lit
   {
-    return Ok(s.value());
+    return Ok((s.value(), s.span()));
   }
   Err(syn::Error::new(nv.value.span(), "expected a string literal"))
+}
+
+fn lit_str(nv: &syn::MetaNameValue) -> syn::Result<String> {
+  lit_str_spanned(nv).map(|(s, _)| s)
 }
 
 fn lit_bool(nv: &syn::MetaNameValue) -> syn::Result<bool> {
@@ -119,105 +129,117 @@ const USE_BOOL_KEYS: &[(&str, &str)] = &[
 
 impl FerritestArgs {
   /// Apply one attribute meta. Shared by `#[ferritest]` and
-  /// `#[ferritest_each]` (which additionally handles `data`).
+  /// `#[ferritest_each]` (which additionally handles `data` and `names`).
   fn apply_meta(&mut self, meta: &Meta) -> syn::Result<()> {
     match meta {
-      Meta::NameValue(nv) => {
-        let ident = nv.path.get_ident().map_or_default(ToString::to_string);
-        match ident.as_str() {
-          "retries" => {
-            if let Expr::Lit(lit) = &nv.value
-              && let Lit::Int(i) = &lit.lit
-            {
-              self.retries = Some(i.base10_parse()?);
-              return Ok(());
-            }
-            return Err(syn::Error::new(nv.value.span(), "expected an integer literal"));
-          },
-          "timeout" => self.timeout_ms = Some(parse_duration_str(&lit_str(nv)?)?),
-          "tag" => self.tags.push(lit_str(nv)?),
-          "skip" => self.skip = Some(Condition::When(lit_str(nv)?)),
-          "slow" => self.slow = Some(Condition::When(lit_str(nv)?)),
-          "fixme" => self.fixme = Some(Condition::When(lit_str(nv)?)),
-          "fail" => self.fail = Some(Condition::When(lit_str(nv)?)),
-          "info" => {
-            let val = lit_str(nv)?;
-            if let Some((type_name, desc)) = val.split_once(':') {
-              self.infos.push((type_name.trim().to_string(), desc.trim().to_string()));
-            } else {
-              self.infos.push((val, String::new()));
-            }
-          },
-          "use_options" => {
-            let raw = lit_str(nv)?;
-            let parsed: serde_json::Value = serde_json::from_str(&raw)
-              .map_err(|e| syn::Error::new(nv.value.span(), format!("use_options is not valid JSON: {e}")))?;
-            let serde_json::Value::Object(map) = parsed else {
-              return Err(syn::Error::new(nv.value.span(), "use_options must be a JSON object"));
-            };
-            self.use_raw = Some(map);
-          },
-          "viewport" => {
-            let val = lit_str(nv)?;
-            let parsed = val.split_once('x').and_then(|(w, h)| {
-              let w = w.trim().parse::<i64>().ok()?;
-              let h = h.trim().parse::<i64>().ok()?;
-              Some((w, h))
-            });
-            let Some((w, h)) = parsed else {
-              return Err(syn::Error::new(
-                nv.value.span(),
-                "viewport must be \"<width>x<height>\", e.g. \"1280x720\"",
-              ));
-            };
-            self
-              .use_structured
-              .insert("viewport".into(), serde_json::json!({ "width": w, "height": h }));
-          },
-          "device_scale_factor" => {
-            self
-              .use_structured
-              .insert("deviceScaleFactor".into(), serde_json::json!(lit_f64(nv)?));
-          },
-          other => {
-            if let Some((_, wire)) = USE_STR_KEYS.iter().find(|(attr, _)| *attr == other) {
-              self
-                .use_structured
-                .insert((*wire).to_string(), serde_json::Value::String(lit_str(nv)?));
-            } else if let Some((_, wire)) = USE_BOOL_KEYS.iter().find(|(attr, _)| *attr == other) {
-              self
-                .use_structured
-                .insert((*wire).to_string(), serde_json::Value::Bool(lit_bool(nv)?));
-            } else {
-              return Err(syn::Error::new_spanned(
-                &nv.path,
-                format!("unknown ferritest attribute: {other}"),
-              ));
-            }
-          },
+      Meta::NameValue(nv) => self.apply_name_value(nv),
+      Meta::Path(p) => self.apply_flag(p),
+      Meta::List(_) => Err(syn::Error::new_spanned(meta, "unexpected nested attribute")),
+    }
+  }
+
+  fn apply_name_value(&mut self, nv: &syn::MetaNameValue) -> syn::Result<()> {
+    let ident = nv.path.get_ident().map_or_default(ToString::to_string);
+    match ident.as_str() {
+      "retries" => {
+        if let Expr::Lit(lit) = &nv.value
+          && let Lit::Int(i) = &lit.lit
+        {
+          self.retries = Some(i.base10_parse()?);
+          return Ok(());
+        }
+        return Err(syn::Error::new(nv.value.span(), "expected an integer literal"));
+      },
+      "timeout" => {
+        let (val, span) = lit_str_spanned(nv)?;
+        self.timeout_ms = Some(parse_duration_str(&val, span)?);
+      },
+      "tag" => self.tags.push(lit_str(nv)?),
+      "lock" => self.locks.push(lit_str(nv)?),
+      "skip" => self.skip = Some(Condition::When(lit_str(nv)?)),
+      "slow" => self.slow = Some(Condition::When(lit_str(nv)?)),
+      "fixme" => self.fixme = Some(Condition::When(lit_str(nv)?)),
+      "fail" => self.fail = Some(Condition::When(lit_str(nv)?)),
+      "info" => {
+        let val = lit_str(nv)?;
+        if let Some((type_name, desc)) = val.split_once(':') {
+          self.infos.push((type_name.trim().to_string(), desc.trim().to_string()));
+        } else {
+          self.infos.push((val, String::new()));
         }
       },
-      Meta::Path(p) => {
-        let ident = p.get_ident().map_or_default(ToString::to_string);
-        match ident.as_str() {
-          "skip" => self.skip = Some(Condition::Always),
-          "slow" => self.slow = Some(Condition::Always),
-          "fixme" => self.fixme = Some(Condition::Always),
-          "fail" => self.fail = Some(Condition::Always),
-          "only" => self.only = true,
-          other => {
-            if let Some((_, wire)) = USE_BOOL_KEYS.iter().find(|(attr, _)| *attr == other) {
-              self
-                .use_structured
-                .insert((*wire).to_string(), serde_json::Value::Bool(true));
-            } else {
-              return Err(syn::Error::new_spanned(p, format!("unknown ferritest flag: {other}")));
-            }
-          },
+      "use_options" => {
+        let raw = lit_str(nv)?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw)
+          .map_err(|e| syn::Error::new(nv.value.span(), format!("use_options is not valid JSON: {e}")))?;
+        let serde_json::Value::Object(map) = parsed else {
+          return Err(syn::Error::new(nv.value.span(), "use_options must be a JSON object"));
+        };
+        self.use_raw = Some(map);
+      },
+      "viewport" => {
+        let val = lit_str(nv)?;
+        let parsed = val.split_once('x').and_then(|(w, h)| {
+          let w = w.trim().parse::<i64>().ok()?;
+          let h = h.trim().parse::<i64>().ok()?;
+          Some((w, h))
+        });
+        let Some((w, h)) = parsed else {
+          return Err(syn::Error::new(
+            nv.value.span(),
+            "viewport must be \"<width>x<height>\", e.g. \"1280x720\"",
+          ));
+        };
+        self
+          .use_structured
+          .insert("viewport".into(), serde_json::json!({ "width": w, "height": h }));
+      },
+      "device_scale_factor" => {
+        self
+          .use_structured
+          .insert("deviceScaleFactor".into(), serde_json::json!(lit_f64(nv)?));
+      },
+      other => {
+        if let Some((_, wire)) = USE_STR_KEYS.iter().find(|(attr, _)| *attr == other) {
+          self
+            .use_structured
+            .insert((*wire).to_string(), serde_json::Value::String(lit_str(nv)?));
+        } else if let Some((_, wire)) = USE_BOOL_KEYS.iter().find(|(attr, _)| *attr == other) {
+          self
+            .use_structured
+            .insert((*wire).to_string(), serde_json::Value::Bool(lit_bool(nv)?));
+        } else {
+          return Err(syn::Error::new_spanned(
+            &nv.path,
+            format!("unknown ferritest attribute: {other}"),
+          ));
         }
       },
-      Meta::List(_) => {
-        return Err(syn::Error::new_spanned(meta, "unexpected nested attribute"));
+    }
+    Ok(())
+  }
+
+  fn apply_flag(&mut self, p: &syn::Path) -> syn::Result<()> {
+    let ident = p.get_ident().map_or_default(ToString::to_string);
+    match ident.as_str() {
+      "skip" => self.skip = Some(Condition::Always),
+      "slow" => self.slow = Some(Condition::Always),
+      "fixme" => self.fixme = Some(Condition::Always),
+      "fail" => self.fail = Some(Condition::Always),
+      "only" => self.only = true,
+      "serial" => {
+        if !self.locks.iter().any(|l| l == "serial") {
+          self.locks.push("serial".to_string());
+        }
+      },
+      other => {
+        if let Some((_, wire)) = USE_BOOL_KEYS.iter().find(|(attr, _)| *attr == other) {
+          self
+            .use_structured
+            .insert((*wire).to_string(), serde_json::Value::Bool(true));
+        } else {
+          return Err(syn::Error::new_spanned(p, format!("unknown ferritest flag: {other}")));
+        }
       },
     }
     Ok(())
@@ -239,26 +261,34 @@ impl FerritestArgs {
   fn annotations(&self) -> Vec<proc_macro2::TokenStream> {
     // Helper: parse "condition" or "condition | reason" into (condition, reason) tokens.
     fn annotation_tokens(variant: &str, arg: Option<&Condition>, annotations: &mut Vec<proc_macro2::TokenStream>) {
-      let variant_ident = quote::format_ident!("{}", variant);
+      let variant_ident = format_ident!("{}", variant);
       match arg {
         Some(Condition::Always) => {
-          annotations
-            .push(quote! { ferridriver_test::model::TestAnnotation::#variant_ident { reason: None, condition: None } });
+          annotations.push(quote! {
+            ::ferridriver_test::model::TestAnnotation::#variant_ident {
+              reason: ::std::option::Option::None,
+              condition: ::std::option::Option::None,
+            }
+          });
         },
         Some(Condition::When(val)) => {
           // Support "condition | reason" format.
           if let Some((cond, reason)) = val.split_once('|') {
             let cond = cond.trim();
             let reason = reason.trim();
-            annotations.push(quote! { ferridriver_test::model::TestAnnotation::#variant_ident {
-              reason: Some(#reason.to_string()),
-              condition: Some(#cond.to_string()),
-            } });
+            annotations.push(quote! {
+              ::ferridriver_test::model::TestAnnotation::#variant_ident {
+                reason: ::std::option::Option::Some(::std::string::String::from(#reason)),
+                condition: ::std::option::Option::Some(::std::string::String::from(#cond)),
+              }
+            });
           } else {
-            annotations.push(quote! { ferridriver_test::model::TestAnnotation::#variant_ident {
-              reason: None,
-              condition: Some(#val.to_string()),
-            } });
+            annotations.push(quote! {
+              ::ferridriver_test::model::TestAnnotation::#variant_ident {
+                reason: ::std::option::Option::None,
+                condition: ::std::option::Option::Some(::std::string::String::from(#val)),
+              }
+            });
           }
         },
         None => {},
@@ -271,15 +301,25 @@ impl FerritestArgs {
     annotation_tokens("Fixme", self.fixme.as_ref(), &mut annotations);
     annotation_tokens("Fail", self.fail.as_ref(), &mut annotations);
     if self.only {
-      annotations.push(quote! { ferridriver_test::model::TestAnnotation::Only });
+      annotations.push(quote! { ::ferridriver_test::model::TestAnnotation::Only });
     }
     for tag in &self.tags {
-      annotations.push(quote! { ferridriver_test::model::TestAnnotation::Tag(#tag.to_string()) });
+      annotations.push(quote! {
+        ::ferridriver_test::model::TestAnnotation::Tag(::std::string::String::from(#tag))
+      });
+    }
+    for lock in &self.locks {
+      annotations.push(quote! {
+        ::ferridriver_test::model::TestAnnotation::Lock(::std::string::String::from(#lock))
+      });
     }
     for (type_name, desc) in &self.infos {
-      annotations.push(
-        quote! { ferridriver_test::model::TestAnnotation::Info { type_name: #type_name.to_string(), description: #desc.to_string() } },
-      );
+      annotations.push(quote! {
+        ::ferridriver_test::model::TestAnnotation::Info {
+          type_name: ::std::string::String::from(#type_name),
+          description: ::std::string::String::from(#desc),
+        }
+      });
     }
     annotations
   }
@@ -296,43 +336,156 @@ impl Parse for FerritestArgs {
   }
 }
 
-fn parse_duration_str(s: &str) -> syn::Result<u64> {
+fn parse_duration_str(s: &str, span: proc_macro2::Span) -> syn::Result<u64> {
   let s = s.trim();
-  if let Some(secs) = s.strip_suffix('s') {
-    secs
-      .trim()
-      .parse::<u64>()
-      .map(|v| v * 1000)
-      .map_err(|e| syn::Error::new(proc_macro2::Span::call_site(), format!("invalid timeout: {e}")))
-  } else if let Some(ms) = s.strip_suffix("ms") {
+  if let Some(ms) = s.strip_suffix("ms") {
     ms.trim()
       .parse::<u64>()
-      .map_err(|e| syn::Error::new(proc_macro2::Span::call_site(), format!("invalid timeout: {e}")))
+      .map_err(|e| syn::Error::new(span, format!("invalid timeout: {e}")))
+  } else if let Some(secs) = s.strip_suffix('s') {
+    let val = secs
+      .trim()
+      .parse::<u64>()
+      .map_err(|e| syn::Error::new(span, format!("invalid timeout: {e}")))?;
+    val
+      .checked_mul(1_000)
+      .ok_or_else(|| syn::Error::new(span, "timeout overflows u64 milliseconds"))
+  } else if let Some(mins) = s.strip_suffix('m') {
+    let val = mins
+      .trim()
+      .parse::<u64>()
+      .map_err(|e| syn::Error::new(span, format!("invalid timeout: {e}")))?;
+    val
+      .checked_mul(60_000)
+      .ok_or_else(|| syn::Error::new(span, "timeout overflows u64 milliseconds"))
   } else {
-    s.parse::<u64>().map_err(|e| {
-      syn::Error::new(
-        proc_macro2::Span::call_site(),
-        format!("invalid timeout (use '30s' or '5000ms'): {e}"),
-      )
-    })
+    s.parse::<u64>()
+      .map_err(|e| syn::Error::new(span, format!("invalid timeout (use '500ms', '30s', or '5m'): {e}")))
   }
+}
+
+// ── Standard Rust test attribute support (#[ignore], #[should_panic]) ──
+
+struct ShouldPanic {
+  expected: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum IgnoreAttr {
+  #[default]
+  NotIgnored,
+  Bare,
+  WithReason(String),
+}
+
+#[derive(Default)]
+struct TestAttrModifiers {
+  ignore: IgnoreAttr,
+  should_panic: Option<ShouldPanic>,
+}
+
+/// Parse and strip `#[ignore]` and `#[should_panic]` from a test function's
+/// attributes so they translate into runner annotations / panic wrappers
+/// instead of triggering `unused_attribute` warnings on the generated async fn.
+fn extract_test_attrs(attrs: &mut Vec<syn::Attribute>) -> syn::Result<TestAttrModifiers> {
+  let mut mods = TestAttrModifiers::default();
+  let mut kept = Vec::with_capacity(attrs.len());
+
+  for attr in attrs.drain(..) {
+    if attr.path().is_ident("ignore") {
+      match &attr.meta {
+        Meta::Path(_) => mods.ignore = IgnoreAttr::Bare,
+        Meta::NameValue(nv) => mods.ignore = IgnoreAttr::WithReason(lit_str(nv)?),
+        Meta::List(_) => {
+          return Err(syn::Error::new_spanned(
+            &attr,
+            "expected `#[ignore]` or `#[ignore = \"reason\"]`",
+          ));
+        },
+      }
+    } else if attr.path().is_ident("should_panic") {
+      if mods.should_panic.is_some() {
+        return Err(syn::Error::new_spanned(&attr, "duplicate `#[should_panic]` attribute"));
+      }
+      let sp = match &attr.meta {
+        Meta::Path(_) => ShouldPanic { expected: None },
+        Meta::NameValue(nv) => ShouldPanic {
+          expected: Some(lit_str(nv)?),
+        },
+        Meta::List(list) => {
+          let mut expected = None;
+          list.parse_nested_meta(|meta| {
+            if meta.path.is_ident("expected") {
+              let val = meta.value()?;
+              let s: syn::LitStr = val.parse()?;
+              expected = Some(s.value());
+              Ok(())
+            } else {
+              Err(meta.error("expected `expected = \"...\"`"))
+            }
+          })?;
+          if expected.is_none() {
+            return Err(syn::Error::new_spanned(
+              list,
+              "expected `#[should_panic(expected = \"...\")]`",
+            ));
+          }
+          ShouldPanic { expected }
+        },
+      };
+      mods.should_panic = Some(sp);
+    } else {
+      kept.push(attr);
+    }
+  }
+
+  *attrs = kept;
+  Ok(mods)
+}
+
+fn ignore_annotation_tokens(ignore: &IgnoreAttr) -> Option<proc_macro2::TokenStream> {
+  let reason_tok = match ignore {
+    IgnoreAttr::NotIgnored => return None,
+    IgnoreAttr::Bare => quote! { ::std::option::Option::None },
+    IgnoreAttr::WithReason(r) => quote! { ::std::option::Option::Some(::std::string::String::from(#r)) },
+  };
+  Some(quote! {
+    ::ferridriver_test::model::TestAnnotation::Skip {
+      reason: #reason_tok,
+      condition: ::std::option::Option::None,
+    }
+  })
+}
+
+fn should_panic_expected_tokens(sp: &ShouldPanic) -> proc_macro2::TokenStream {
+  option_tokens(sp.expected.as_deref())
 }
 
 // ── Fixture parameter injection ──
 
-/// How one test-function parameter is bound.
+/// Whether a fixture is injected as `Arc<T>` or as a shared reference `&T`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FixturePassMode {
+  Arc,
+  Ref,
+}
+
+/// How one test / fixture / hook parameter is bound.
 enum ParamBinding {
   /// `ctx: TestContext` — dynamic fixture access.
   Context,
-  /// `page: Arc<Page>` — resolves the fixture named after the parameter.
-  Fixture { inner: Box<Type>, name: String },
+  /// `page: Arc<Page>` or `page: &Page` — resolves the fixture by name.
+  Fixture {
+    inner: Box<Type>,
+    name: String,
+    mode: FixturePassMode,
+  },
   /// Anything else — only valid as a `#[ferritest_each]` data parameter.
   Data,
 }
 
 struct BoundParam {
-  pat: syn::PatIdent,
-  ty: Type,
+  pat: Pat,
   binding: ParamBinding,
 }
 
@@ -348,21 +501,114 @@ fn source_position(fn_name: &syn::Ident) -> (proc_macro2::TokenStream, proc_macr
   )
 }
 
-fn classify_param(arg: &FnArg) -> syn::Result<BoundParam> {
+/// Extract and strip any `#[from("fixture_name")]` attribute on a parameter.
+fn extract_from_attr(attrs: &mut Vec<syn::Attribute>) -> syn::Result<Option<String>> {
+  let mut from_name: Option<String> = None;
+  let mut kept = Vec::with_capacity(attrs.len());
+
+  for attr in attrs.drain(..) {
+    if attr.path().is_ident("from") {
+      if from_name.is_some() {
+        return Err(syn::Error::new_spanned(&attr, "duplicate `#[from]` attribute"));
+      }
+      let lit: syn::LitStr = attr.parse_args()?;
+      from_name = Some(lit.value());
+    } else {
+      kept.push(attr);
+    }
+  }
+
+  *attrs = kept;
+  Ok(from_name)
+}
+
+/// Type-based built-in fixture name fallback for wildcard parameters (`_`).
+fn builtin_fixture_name_for_type(ty: &Type) -> Option<&'static str> {
+  let Type::Path(tp) = ty else {
+    return None;
+  };
+  let ident = tp.path.segments.last()?.ident.to_string();
+  match ident.as_str() {
+    "Page" => Some("page"),
+    "BrowserContext" | "ContextRef" => Some("context"),
+    "Browser" => Some("browser"),
+    "HttpClient" => Some("request"),
+    "TestInfo" => Some("test_info"),
+    _ => None,
+  }
+}
+
+/// Whether `ty` is an obviously unsized built-in reference target (`str` or
+/// `[T]`), used only when `#[ferritest_each(data = [])]` has no rows to infer
+/// data arity from.
+fn is_unsized_data_ref_target(ty: &Type) -> bool {
+  match ty {
+    Type::Slice(_) => true,
+    Type::Path(tp) => tp.path.is_ident("str"),
+    _ => false,
+  }
+}
+
+fn resolve_fixture_name(
+  from_override: Option<String>,
+  pat: &Pat,
+  inner: &Type,
+  span: proc_macro2::Span,
+) -> syn::Result<String> {
+  if let Some(name) = from_override {
+    return Ok(name);
+  }
+  match pat {
+    Pat::Ident(ident) => {
+      let raw = ident.ident.to_string();
+      let trimmed = raw.trim_start_matches('_');
+      if !trimmed.is_empty() {
+        return Ok(trimmed.to_string());
+      }
+      builtin_fixture_name_for_type(inner).map(str::to_string).ok_or_else(|| {
+        syn::Error::new(
+          span,
+          "cannot infer fixture name for underscore parameter; use `#[from(\"fixture_name\")]` or name the parameter after the fixture",
+        )
+      })
+    },
+    Pat::Wild(_) => builtin_fixture_name_for_type(inner).map(str::to_string).ok_or_else(|| {
+      syn::Error::new(
+        span,
+        "cannot infer fixture name for wildcard parameter `_`; use `#[from(\"fixture_name\")]` or name the parameter after the fixture",
+      )
+    }),
+    _ => Err(syn::Error::new(
+      span,
+      "fixture parameters must be plain identifiers or `_`",
+    )),
+  }
+}
+
+fn classify_param(arg: &mut FnArg, allow_data: bool) -> syn::Result<BoundParam> {
   let FnArg::Typed(pt) = arg else {
     return Err(syn::Error::new(arg.span(), "test functions cannot take self"));
   };
-  let Pat::Ident(pat) = pt.pat.as_ref() else {
-    return Err(syn::Error::new(
-      pt.pat.span(),
-      "test parameters must be plain identifiers",
-    ));
-  };
+  let from_override = extract_from_attr(&mut pt.attrs)?;
+  let pat_span = pt.pat.span();
+  let ty_span = pt.ty.span();
+
   let binding = match pt.ty.as_ref() {
     Type::Path(tp) => {
       let last = tp.path.segments.last();
       match last {
-        Some(seg) if seg.ident == "TestContext" => ParamBinding::Context,
+        Some(seg) if seg.ident == "TestContext" => {
+          if from_override.is_some() {
+            return Err(syn::Error::new(ty_span, "`#[from]` cannot be used on `TestContext`"));
+          }
+          if !matches!(pt.pat.as_ref(), Pat::Ident(_) | Pat::Wild(_)) {
+            return Err(syn::Error::new(
+              pat_span,
+              "fixture parameters must be plain identifiers or `_`",
+            ));
+          }
+          ParamBinding::Context
+        },
         Some(seg) if seg.ident == "Arc" => {
           let inner = match &seg.arguments {
             syn::PathArguments::AngleBracketed(ab) => ab.args.iter().find_map(|a| {
@@ -375,26 +621,64 @@ fn classify_param(arg: &FnArg) -> syn::Result<BoundParam> {
             _ => None,
           };
           let Some(inner) = inner else {
-            return Err(syn::Error::new(
-              pt.ty.span(),
-              "Arc fixture parameter needs a type argument",
-            ));
+            return Err(syn::Error::new(ty_span, "Arc fixture parameter needs a type argument"));
           };
-          let name = pat.ident.to_string();
-          let name = name.trim_start_matches('_').to_string();
+          let name = resolve_fixture_name(from_override, pt.pat.as_ref(), &inner, pat_span)?;
           ParamBinding::Fixture {
             inner: Box::new(inner),
             name,
+            mode: FixturePassMode::Arc,
           }
         },
-        _ => ParamBinding::Data,
+        _ => {
+          if from_override.is_some() {
+            return Err(syn::Error::new(
+              ty_span,
+              "`#[from]` requires a fixture parameter of type `&T` or `Arc<T>`",
+            ));
+          }
+          ParamBinding::Data
+        },
       }
     },
-    _ => ParamBinding::Data,
+    Type::Reference(tr) => {
+      if allow_data && from_override.is_none() && is_unsized_data_ref_target(&tr.elem) {
+        ParamBinding::Data
+      } else if tr.mutability.is_some() {
+        return Err(syn::Error::new(
+          ty_span,
+          "fixture parameters cannot be mutable references (`&mut T`); fixtures are shared — use `&T` or `Arc<T>`",
+        ));
+      } else {
+        let inner = tr.elem.as_ref().clone();
+        let name = resolve_fixture_name(from_override, pt.pat.as_ref(), &inner, pat_span)?;
+        ParamBinding::Fixture {
+          inner: Box::new(inner),
+          name,
+          mode: FixturePassMode::Ref,
+        }
+      }
+    },
+    _ => {
+      if from_override.is_some() {
+        return Err(syn::Error::new(
+          ty_span,
+          "`#[from]` requires a fixture parameter of type `&T` or `Arc<T>`",
+        ));
+      }
+      ParamBinding::Data
+    },
   };
+
+  if !allow_data && matches!(binding, ParamBinding::Data) {
+    return Err(syn::Error::new(
+      ty_span,
+      "fixture parameters must be `TestContext`, `&T`, or `Arc<T>` (the fixture name is the parameter name, or override with `#[from(\"name\")]`)",
+    ));
+  }
+
   Ok(BoundParam {
-    pat: pat.clone(),
-    ty: pt.ty.as_ref().clone(),
+    pat: pt.pat.as_ref().clone(),
     binding,
   })
 }
@@ -408,20 +692,67 @@ fn fixture_binding_stmts(params: &[BoundParam]) -> (Vec<proc_macro2::TokenStream
     .iter()
     .any(|p| matches!(p.binding, ParamBinding::Context | ParamBinding::Fixture { .. }));
   if needs_ctx {
-    stmts.push(quote! { let __ferri_ctx = ferridriver_test::TestContext::new(__pool); });
+    stmts.push(quote! { let __ferri_ctx = ::ferridriver_test::TestContext::new(__pool); });
   }
-  for param in params {
+  for (idx, param) in params.iter().enumerate() {
     let pat = &param.pat;
     match &param.binding {
-      ParamBinding::Context => stmts.push(quote! { let #pat = __ferri_ctx.clone(); }),
-      ParamBinding::Fixture { inner, name } => {
+      ParamBinding::Context => stmts.push(quote! { let #pat = ::core::clone::Clone::clone(&__ferri_ctx); }),
+      ParamBinding::Fixture {
+        inner,
+        name,
+        mode: FixturePassMode::Arc,
+      } => {
         names.push(name.clone());
-        stmts.push(quote! { let #pat = __ferri_ctx.get::<#inner>(#name).await?; });
+        stmts.push(quote! {
+          let #pat: ::std::sync::Arc<#inner> = __ferri_ctx.get::<#inner>(#name).await?;
+        });
+      },
+      ParamBinding::Fixture {
+        inner,
+        name,
+        mode: FixturePassMode::Ref,
+      } => {
+        names.push(name.clone());
+        let arc_ident = format_ident!("__ferri_arc_{}", idx);
+        // `ferridriver::Page` exposes its primary navigation/locator methods with
+        // `self: &Arc<Self>` receivers; binding `&Arc<Page>` lets `page: &Page`
+        // call `page.goto(...)` / `page.locator(...)`, pass to `&Page` helpers via
+        // deref coercion, AND work in `expect(page)` / `expect(&page)`.
+        if builtin_fixture_name_for_type(inner) == Some("page") {
+          stmts.push(quote! {
+            let #arc_ident: ::std::sync::Arc<#inner> = __ferri_ctx.get::<#inner>(#name).await?;
+            let #pat: &::std::sync::Arc<#inner> = &#arc_ident;
+          });
+        } else {
+          stmts.push(quote! {
+            let #arc_ident: ::std::sync::Arc<#inner> = __ferri_ctx.get::<#inner>(#name).await?;
+            let #pat: &#inner = ::std::ops::Deref::deref(&#arc_ident);
+          });
+        }
       },
       ParamBinding::Data => {},
     }
   }
   (stmts, names)
+}
+
+/// Evaluate a test or hook body according to its declared return type:
+/// - No explicit return type (`Default`): backward-compatible implicit `?`
+///   against `TestFailure`, falling through to `Ok(())`.
+/// - Explicit return type (`-> R`): evaluate the body as `R` and convert via
+///   `::ferridriver_test::IntoTestResult::into_test_result`.
+fn body_eval_tokens(output: &syn::ReturnType, block: &syn::Block) -> proc_macro2::TokenStream {
+  match output {
+    syn::ReturnType::Default => quote! {
+      #block
+      ::std::result::Result::<(), ::ferridriver_test::model::TestFailure>::Ok(())
+    },
+    syn::ReturnType::Type(_, ret_ty) => quote! {
+      let __ferri_res: #ret_ty = async move #block.await;
+      ::ferridriver_test::IntoTestResult::into_test_result(__ferri_res)
+    },
+  }
 }
 
 /// `#[ferritest]` attribute macro.
@@ -431,15 +762,20 @@ fn fixture_binding_stmts(params: &[BoundParam]) -> (Vec<proc_macro2::TokenStream
 ///
 /// - `ctx: TestContext` — dynamic access to any fixture (`ctx.page()`,
 ///   `ctx.get::<T>("name")`).
-/// - `page: Arc<Page>`, `context: Arc<BrowserContext>`, `browser:
-///   Arc<Browser>`, `request: Arc<HttpClient>`, `test_info: Arc<TestInfo>`
-///   — built-in fixtures, resolved by parameter name.
-/// - `seeded_users: Arc<Vec<User>>` — a custom `#[fixture]`, resolved by
-///   parameter name.
+/// - `page: &Page` / `page: Arc<Page>`, `context: &BrowserContext`,
+///   `browser: &Browser`, `request: &HttpClient`, `test_info: &TestInfo` —
+///   built-in fixtures, resolved by parameter name (or `#[from("name")]`).
+/// - `seeded_users: &Vec<User>` / `Arc<Vec<User>>` — a custom `#[fixture]`,
+///   resolved by parameter name (or `#[from("name")]`).
+///
+/// Supports both implicit `?` bodies (no return type) and explicit return types
+/// implementing `IntoTestResult` (`()`, `ferridriver_test::Result<()>`,
+/// `anyhow::Result<()>`, `Result<(), Box<dyn Error>>`, etc.), as well as
+/// standard `#[ignore]` and `#[should_panic]` attributes.
 ///
 /// ```ignore
 /// #[ferritest]
-/// async fn shows_dashboard(page: Arc<Page>, seeded_users: Arc<Vec<User>>) {
+/// async fn shows_dashboard(page: &Page, seeded_users: &Vec<User>) {
 ///     page.goto("/dashboard").await?;
 ///     expect(&page.locator("h1")).to_have_text(&seeded_users[0].name).await?;
 /// }
@@ -447,60 +783,77 @@ fn fixture_binding_stmts(params: &[BoundParam]) -> (Vec<proc_macro2::TokenStream
 #[proc_macro_attribute]
 pub fn ferritest(attr: TokenStream, item: TokenStream) -> TokenStream {
   let args = parse_macro_input!(attr as FerritestArgs);
-  let input = parse_macro_input!(item as ItemFn);
+  let mut input = parse_macro_input!(item as ItemFn);
+
+  let attr_mods = match extract_test_attrs(&mut input.attrs) {
+    Ok(m) => m,
+    Err(e) => return e.to_compile_error().into(),
+  };
+
+  let params: Vec<BoundParam> = match input
+    .sig
+    .inputs
+    .iter_mut()
+    .map(|arg| classify_param(arg, false))
+    .collect()
+  {
+    Ok(p) => p,
+    Err(e) => return e.to_compile_error().into(),
+  };
 
   let fn_name = &input.sig.ident;
   let fn_name_str = fn_name.to_string();
   let vis = &input.vis;
-  let block = &input.block;
   let attrs = &input.attrs;
-
-  let params: Vec<BoundParam> = match input.sig.inputs.iter().map(classify_param).collect() {
-    Ok(p) => p,
-    Err(e) => return e.to_compile_error().into(),
-  };
-  if let Some(bad) = params.iter().find(|p| matches!(p.binding, ParamBinding::Data)) {
-    return syn::Error::new(
-      bad.ty.span(),
-      "ferritest parameters must be `TestContext` or `Arc<T>` (fixtures are shared; \
-       the fixture name is the parameter name)",
-    )
-    .to_compile_error()
-    .into();
-  }
 
   let (binding_stmts, fixture_names) = fixture_binding_stmts(&params);
   let fixture_array = fixture_names.iter().map(|f| quote! { #f });
 
-  let annotations = args.annotations();
+  let mut annotations = args.annotations();
+  if let Some(ignore_tok) = ignore_annotation_tokens(&attr_mods.ignore) {
+    annotations.push(ignore_tok);
+  }
   let retries_expr = option_tokens(args.retries);
   let timeout_ms_expr = option_tokens(args.timeout_ms);
   let use_options_expr = option_tokens(args.use_options_json());
-
   let (line_expr, column_expr) = source_position(fn_name);
+
+  let body_eval = body_eval_tokens(&input.sig.output, &input.block);
+  let fn_body = if let Some(sp) = &attr_mods.should_panic {
+    let expected_expr = should_panic_expected_tokens(sp);
+    quote! {
+      ::ferridriver_test::assert_should_panic(#expected_expr, async move {
+        #(#binding_stmts)*
+        #body_eval
+      }).await
+    }
+  } else {
+    quote! {
+      #(#binding_stmts)*
+      #body_eval
+    }
+  };
 
   let expanded = quote! {
     #(#attrs)*
-    #vis async fn #fn_name(__pool: ferridriver_test::fixture::FixturePool) -> Result<(), ferridriver_test::model::TestFailure> {
-      #(#binding_stmts)*
-      #block
-      Ok(())
+    #vis async fn #fn_name(__pool: ::ferridriver_test::fixture::FixturePool) -> ::std::result::Result<(), ::ferridriver_test::model::TestFailure> {
+      #fn_body
     }
 
-    ferridriver_test::inventory::submit! {
-      ferridriver_test::discovery::TestRegistration {
-        file: file!(),
+    ::ferridriver_test::inventory::submit! {
+      ::ferridriver_test::discovery::TestRegistration {
+        file: ::core::file!(),
         line: #line_expr,
         column: #column_expr,
         index: 0,
-        module_path: module_path!(),
+        module_path: ::core::module_path!(),
         name: #fn_name_str,
         fixture_requests: &[#(#fixture_array),*],
-        annotations: || vec![#(#annotations),*],
+        annotations: || ::std::vec![#(#annotations),*],
         timeout_ms: #timeout_ms_expr,
         retries: #retries_expr,
         use_options: #use_options_expr,
-        test_fn: |pool| Box::pin(#fn_name(pool)),
+        test_fn: |__pool| ::std::boxed::Box::pin(#fn_name(__pool)),
       }
     }
   };
@@ -511,7 +864,7 @@ pub fn ferritest(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Arguments for `#[ferritest_each]`: `data = [...]` plus every common
 /// `#[ferritest]` argument (`retries`, `tag`, `skip`, `viewport`, ...).
 struct FerritestEachArgs {
-  data: Vec<Vec<Expr>>,
+  data: Vec<(Vec<Expr>, proc_macro2::Span)>,
   /// Optional per-row display names (`names = ["admin", "guest"]`),
   /// used instead of the value-derived suffix.
   names: Option<Vec<String>>,
@@ -520,8 +873,8 @@ struct FerritestEachArgs {
 
 impl Parse for FerritestEachArgs {
   fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-    let mut data: Option<Vec<Vec<Expr>>> = None;
-    let mut names: Option<Vec<String>> = None;
+    let mut data: Option<Vec<(Vec<Expr>, proc_macro2::Span)>> = None;
+    let mut names: Option<(Vec<String>, proc_macro2::Span)> = None;
     let mut common = FerritestArgs::default();
 
     let metas = Punctuated::<Meta, Token![,]>::parse_terminated(input)?;
@@ -533,10 +886,11 @@ impl Parse for FerritestEachArgs {
           };
           let mut rows = Vec::new();
           for elem in &arr.elems {
+            let row_span = elem.span();
             match elem {
-              Expr::Tuple(t) => rows.push(t.elems.iter().cloned().collect()),
-              Expr::Paren(p) => rows.push(vec![(*p.expr).clone()]),
-              other => rows.push(vec![other.clone()]),
+              Expr::Tuple(t) => rows.push((t.elems.iter().cloned().collect(), row_span)),
+              Expr::Paren(p) => rows.push((vec![(*p.expr).clone()], row_span)),
+              other => rows.push((vec![other.clone()], row_span)),
             }
           }
           data = Some(rows);
@@ -556,7 +910,7 @@ impl Parse for FerritestEachArgs {
             }
             return Err(syn::Error::new(elem.span(), "names entries must be string literals"));
           }
-          names = Some(list);
+          names = Some((list, nv.value.span()));
           continue;
         }
       }
@@ -569,28 +923,117 @@ impl Parse for FerritestEachArgs {
         "ferritest_each requires `data = [...]`",
       ));
     };
-    if let Some(names) = &names
-      && names.len() != data.len()
+    if let Some((ref list, names_span)) = names
+      && list.len() != data.len()
     {
       return Err(syn::Error::new(
-        proc_macro2::Span::call_site(),
-        format!("names has {} entries but data has {} rows", names.len(), data.len()),
+        names_span,
+        format!("names has {} entries but data has {} rows", list.len(), data.len()),
       ));
     }
-    Ok(Self { data, names, common })
+    Ok(Self {
+      data,
+      names: names.map(|(list, _)| list),
+      common,
+    })
+  }
+}
+
+/// Split `#[ferritest_each]` parameters into fixture params (leading) and data
+/// params (trailing). When `data` is non-empty, the row arity determines the
+/// exact split point so data params may have any type (including `&str`,
+/// `&[T]`, `&MyType`, or `Arc<T>`).
+fn split_each_params(
+  inputs: &mut Punctuated<FnArg, Token![,]>,
+  data: &[(Vec<Expr>, proc_macro2::Span)],
+  fn_ident: &syn::Ident,
+) -> syn::Result<(Vec<BoundParam>, Vec<syn::PatType>)> {
+  if let Some((first_row, _)) = data.first() {
+    let data_arity = first_row.len();
+    for (row_idx, (row, row_span)) in data.iter().enumerate() {
+      if row.len() != data_arity {
+        return Err(syn::Error::new(
+          *row_span,
+          format!(
+            "data row {row_idx} has {} values, expected {data_arity} to match row 0",
+            row.len()
+          ),
+        ));
+      }
+    }
+    if inputs.len() < data_arity {
+      return Err(syn::Error::new_spanned(
+        fn_ident,
+        format!(
+          "data rows have {data_arity} values but function only has {} parameters",
+          inputs.len()
+        ),
+      ));
+    }
+    let split_idx = inputs.len() - data_arity;
+    let mut fixture_params = Vec::with_capacity(split_idx);
+    let mut data_params = Vec::with_capacity(data_arity);
+
+    for (idx, arg) in inputs.iter_mut().enumerate() {
+      if idx < split_idx {
+        fixture_params.push(classify_param(arg, false)?);
+      } else {
+        let FnArg::Typed(pt) = arg else {
+          return Err(syn::Error::new(arg.span(), "test functions cannot take self"));
+        };
+        if extract_from_attr(&mut pt.attrs)?.is_some() {
+          return Err(syn::Error::new(
+            pt.span(),
+            "`#[from]` is only valid on fixture parameters (which must precede data parameters)",
+          ));
+        }
+        data_params.push(pt.clone());
+      }
+    }
+    Ok((fixture_params, data_params))
+  } else {
+    // Empty `data = []`: classify leading fixture params with the fallback
+    // heuristic and keep the rest as data params on the shared function.
+    let mut fixture_params = Vec::new();
+    let mut data_params = Vec::new();
+    let mut seen_data = false;
+
+    for arg in inputs.iter_mut() {
+      if !seen_data {
+        let bound = classify_param(arg, true)?;
+        if !matches!(bound.binding, ParamBinding::Data) {
+          fixture_params.push(bound);
+          continue;
+        }
+        seen_data = true;
+      }
+      let FnArg::Typed(pt) = arg else {
+        return Err(syn::Error::new(arg.span(), "test functions cannot take self"));
+      };
+      if extract_from_attr(&mut pt.attrs)?.is_some() {
+        return Err(syn::Error::new(
+          pt.span(),
+          "`#[from]` is only valid on fixture parameters (which must precede data parameters)",
+        ));
+      }
+      data_params.push(pt.clone());
+    }
+    Ok((fixture_params, data_params))
   }
 }
 
 /// `#[ferritest_each(data = [("a", 1), ("b", 2)])]` — parameterized test macro.
 ///
-/// Expands a single async test function into N registered tests, one per data
-/// row. Fixture parameters (`TestContext`, `Arc<T>`) come first; the remaining
-/// parameters receive the row values. Accepts every `#[ferritest]` argument
-/// (`retries`, `tag`, `skip`, `viewport`, ...), applied to every generated test.
+/// Expands a single async test function into one shared helper plus N
+/// registered tests, one per data row. Fixture parameters (`TestContext`,
+/// `&T`, `Arc<T>`) come first; the remaining parameters receive the row values.
+/// Accepts every `#[ferritest]` argument (`retries`, `tag`, `lock`, `serial`,
+/// `skip`, `viewport`, ...), as well as `#[ignore]` and `#[should_panic]`,
+/// applied to every generated test.
 ///
 /// ```ignore
 /// #[ferritest_each(data = [("admin", "admin@example.com"), ("guest", "guest@example.com")], tag = "auth")]
-/// async fn login(page: Arc<Page>, role: &str, email: &str) {
+/// async fn login(page: &Page, role: &str, email: &str) {
 ///     page.goto(&format!("/login?role={role}")).await?;
 /// }
 /// ```
@@ -598,48 +1041,38 @@ impl Parse for FerritestEachArgs {
 #[proc_macro_attribute]
 pub fn ferritest_each(attr: TokenStream, item: TokenStream) -> TokenStream {
   let args = parse_macro_input!(attr as FerritestEachArgs);
-  let input = parse_macro_input!(item as ItemFn);
+  let mut input = parse_macro_input!(item as ItemFn);
+
+  let attr_mods = match extract_test_attrs(&mut input.attrs) {
+    Ok(m) => m,
+    Err(e) => return e.to_compile_error().into(),
+  };
+
+  let (fixture_params, data_params) = match split_each_params(&mut input.sig.inputs, &args.data, &input.sig.ident) {
+    Ok(pair) => pair,
+    Err(e) => return e.to_compile_error().into(),
+  };
 
   let fn_name = &input.sig.ident;
   let fn_name_str = fn_name.to_string();
+  let vis = &input.vis;
   let attrs = &input.attrs;
-  let block = &input.block;
 
-  let params: Vec<BoundParam> = match input.sig.inputs.iter().map(classify_param).collect() {
-    Ok(p) => p,
-    Err(e) => return e.to_compile_error().into(),
-  };
-  let (binding_stmts, fixture_names) = fixture_binding_stmts(&params);
-  let data_params: Vec<&BoundParam> = params
-    .iter()
-    .filter(|p| matches!(p.binding, ParamBinding::Data))
-    .collect();
+  let (binding_stmts, fixture_names) = fixture_binding_stmts(&fixture_params);
+  let body_eval = body_eval_tokens(&input.sig.output, &input.block);
 
-  let annotations = args.common.annotations();
+  let mut annotations = args.common.annotations();
+  if let Some(ignore_tok) = ignore_annotation_tokens(&attr_mods.ignore) {
+    annotations.push(ignore_tok);
+  }
   let retries_expr = option_tokens(args.common.retries);
   let timeout_ms_expr = option_tokens(args.common.timeout_ms);
   let use_options_expr = option_tokens(args.common.use_options_json());
-
   let (line_expr, column_expr) = source_position(fn_name);
+  let should_panic_expected = attr_mods.should_panic.as_ref().map(should_panic_expected_tokens);
 
-  // Generate one inventory::submit! per data row.
-  let mut submissions = Vec::new();
-  for (row_idx, row) in args.data.iter().enumerate() {
-    if row.len() != data_params.len() {
-      return syn::Error::new_spanned(
-        &input.sig.ident,
-        format!(
-          "data row {} has {} values but function expects {} data parameters",
-          row_idx,
-          row.len(),
-          data_params.len()
-        ),
-      )
-      .to_compile_error()
-      .into();
-    }
-
-    // Name suffix: explicit `names = [...]` entry, or "(val1, val2)".
+  let mut submissions = Vec::with_capacity(args.data.len());
+  for (row_idx, (row, _row_span)) in args.data.iter().enumerate() {
     let suffix = args.names.as_ref().map_or_else(
       || {
         row
@@ -651,56 +1084,55 @@ pub fn ferritest_each(attr: TokenStream, item: TokenStream) -> TokenStream {
       |names| names[row_idx].clone(),
     );
     let test_name = format!("{fn_name_str} ({suffix})");
-
-    // Build let bindings for data params.
-    let data_bindings: Vec<_> = data_params
-      .iter()
-      .zip(row.iter())
-      .map(|(param, value)| {
-        let pat = &param.pat;
-        let ty = &param.ty;
-        quote! { let #pat: #ty = #value; }
-      })
-      .collect();
-
-    let inner_fn_name = format_ident!("__ferritest_each_{}_{}", fn_name, row_idx);
     let row_index = u32::try_from(row_idx).unwrap_or(u32::MAX);
     let fixture_array = fixture_names.iter().map(|f| quote! { #f });
-    let binding_stmts = binding_stmts.clone();
-    let annotations = annotations.clone();
-    let retries_expr = retries_expr.clone();
-    let timeout_ms_expr = timeout_ms_expr.clone();
-    let use_options_expr = use_options_expr.clone();
+    let row_call = if row.is_empty() {
+      quote! { #fn_name(__pool) }
+    } else {
+      quote! { #fn_name(__pool, #(#row),*) }
+    };
+    let test_expr = if let Some(expected_expr) = &should_panic_expected {
+      quote! { ::ferridriver_test::assert_should_panic(#expected_expr, #row_call) }
+    } else {
+      row_call
+    };
 
     submissions.push(quote! {
-      async fn #inner_fn_name(__pool: ferridriver_test::fixture::FixturePool) -> Result<(), ferridriver_test::model::TestFailure> {
-        #(#binding_stmts)*
-        #(#data_bindings)*
-        #block
-        Ok(())
-      }
-
-      ferridriver_test::inventory::submit! {
-        ferridriver_test::discovery::TestRegistration {
-          file: file!(),
+      ::ferridriver_test::inventory::submit! {
+        ::ferridriver_test::discovery::TestRegistration {
+          file: ::core::file!(),
           line: #line_expr,
           column: #column_expr,
           index: #row_index,
-          module_path: module_path!(),
+          module_path: ::core::module_path!(),
           name: #test_name,
           fixture_requests: &[#(#fixture_array),*],
-          annotations: || vec![#(#annotations),*],
+          annotations: || ::std::vec![#(#annotations),*],
           timeout_ms: #timeout_ms_expr,
           retries: #retries_expr,
           use_options: #use_options_expr,
-          test_fn: |pool| Box::pin(#inner_fn_name(pool)),
+          test_fn: |__pool| ::std::boxed::Box::pin(#test_expr),
         }
       }
     });
   }
 
+  let unused_guard = if args.data.is_empty() {
+    quote! { const _: () = { let _ = #fn_name; }; }
+  } else {
+    quote! {}
+  };
+
   let expanded = quote! {
     #(#attrs)*
+    #vis async fn #fn_name(
+      __pool: ::ferridriver_test::fixture::FixturePool,
+      #(#data_params),*
+    ) -> ::std::result::Result<(), ::ferridriver_test::model::TestFailure> {
+      #(#binding_stmts)*
+      #body_eval
+    }
+    #unused_guard
     #(#submissions)*
   };
 
@@ -710,6 +1142,7 @@ pub fn ferritest_each(attr: TokenStream, item: TokenStream) -> TokenStream {
 // ── Fixture macro ──
 
 /// Fixture lifecycle scope, parsed from `scope = "..."`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FixtureScopeArg {
   Test,
   Worker,
@@ -737,28 +1170,22 @@ impl Parse for FixtureArgs {
           let ident = nv.path.get_ident().map_or_default(ToString::to_string);
           match ident.as_str() {
             "scope" => {
-              if let syn::Expr::Lit(lit) = &nv.value
-                && let Lit::Str(s) = &lit.lit
-              {
-                args.scope = match s.value().as_str() {
-                  "test" => FixtureScopeArg::Test,
-                  "worker" => FixtureScopeArg::Worker,
-                  "global" => FixtureScopeArg::Global,
-                  other => {
-                    return Err(syn::Error::new_spanned(
-                      &nv.value,
-                      format!("unknown fixture scope '{other}' (use \"test\", \"worker\", or \"global\")"),
-                    ));
-                  },
-                };
-              }
+              let (val, span) = lit_str_spanned(nv)?;
+              args.scope = match val.as_str() {
+                "test" => FixtureScopeArg::Test,
+                "worker" => FixtureScopeArg::Worker,
+                "global" => FixtureScopeArg::Global,
+                other => {
+                  return Err(syn::Error::new(
+                    span,
+                    format!("unknown fixture scope '{other}' (use \"test\", \"worker\", or \"global\")"),
+                  ));
+                },
+              };
             },
             "timeout" => {
-              if let syn::Expr::Lit(lit) = &nv.value
-                && let Lit::Str(s) = &lit.lit
-              {
-                args.timeout_ms = Some(parse_duration_str(&s.value())?);
-              }
+              let (val, span) = lit_str_spanned(nv)?;
+              args.timeout_ms = Some(parse_duration_str(&val, span)?);
             },
             _ => {
               return Err(syn::Error::new_spanned(
@@ -784,151 +1211,223 @@ impl Parse for FixtureArgs {
   }
 }
 
-/// Whether a `#[fixture]` fn's return type is
-/// `Result<Fixture<T>>` — the teardown-carrying guard form.
-fn returns_fixture_guard(output: &syn::ReturnType) -> bool {
+/// How a `#[fixture]` function's return type should be unwrapped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FixtureReturnInfo {
+  is_result: bool,
+  is_fixture_guard: bool,
+}
+
+fn type_is_fixture_guard(ty: &Type) -> bool {
+  matches!(
+    ty,
+    Type::Path(tp) if tp.path.segments.last().is_some_and(|s| s.ident == "Fixture")
+  )
+}
+
+/// Inspect a `#[fixture]` fn's return type to distinguish infallible returns
+/// (`T`, `Fixture<T>`, `()`) from fallible returns (`Result<T, E>`,
+/// `Result<Fixture<T>, E>`).
+fn inspect_fixture_return(output: &syn::ReturnType) -> FixtureReturnInfo {
   let syn::ReturnType::Type(_, ty) = output else {
-    return false;
+    return FixtureReturnInfo {
+      is_result: false,
+      is_fixture_guard: false,
+    };
   };
   let Type::Path(tp) = ty.as_ref() else {
-    return false;
+    return FixtureReturnInfo {
+      is_result: false,
+      is_fixture_guard: false,
+    };
   };
-  let Some(result_seg) = tp.path.segments.last() else {
-    return false;
+  let Some(last_seg) = tp.path.segments.last() else {
+    return FixtureReturnInfo {
+      is_result: false,
+      is_fixture_guard: false,
+    };
   };
-  if result_seg.ident != "Result" {
-    return false;
-  }
-  let syn::PathArguments::AngleBracketed(ab) = &result_seg.arguments else {
-    return false;
-  };
-  ab.args.iter().any(|a| {
-    if let syn::GenericArgument::Type(Type::Path(inner)) = a {
-      inner.path.segments.last().is_some_and(|s| s.ident == "Fixture")
-    } else {
-      false
+  if last_seg.ident == "Result" {
+    let is_fixture_guard = match &last_seg.arguments {
+      syn::PathArguments::AngleBracketed(ab) => ab
+        .args
+        .iter()
+        .find_map(|a| {
+          if let syn::GenericArgument::Type(t) = a {
+            Some(t)
+          } else {
+            None
+          }
+        })
+        .is_some_and(type_is_fixture_guard),
+      _ => false,
+    };
+    FixtureReturnInfo {
+      is_result: true,
+      is_fixture_guard,
     }
-  })
+  } else {
+    FixtureReturnInfo {
+      is_result: false,
+      is_fixture_guard: last_seg.ident == "Fixture",
+    }
+  }
+}
+
+/// Build the dependency-resolution statements, call-argument idents, and
+/// dependency name list for a `#[fixture]` setup closure.
+fn fixture_setup_bindings(
+  params: &[BoundParam],
+  fn_name_str: &str,
+) -> (Vec<proc_macro2::TokenStream>, Vec<syn::Ident>, Vec<String>) {
+  let call_args: Vec<syn::Ident> = (0..params.len()).map(|i| format_ident!("__ferri_arg{}", i)).collect();
+  let mut setup_stmts = Vec::new();
+  if !params.is_empty() {
+    setup_stmts.push(quote! {
+      let __ferri_ctx = ::ferridriver_test::TestContext::new(::core::clone::Clone::clone(&__pool));
+    });
+  }
+  let mut dependency_names = Vec::new();
+  for ((idx, p), arg_ident) in params.iter().enumerate().zip(&call_args) {
+    match &p.binding {
+      ParamBinding::Context => {
+        setup_stmts.push(quote! { let #arg_ident = ::core::clone::Clone::clone(&__ferri_ctx); });
+      },
+      ParamBinding::Fixture {
+        inner,
+        name,
+        mode: FixturePassMode::Arc,
+      } => {
+        dependency_names.push(name.clone());
+        setup_stmts.push(quote! {
+          let #arg_ident: ::std::sync::Arc<#inner> = __ferri_ctx.get::<#inner>(#name).await.map_err(|__e| {
+            ::ferridriver_test::__ferridriver::error::FerriError::backend(::std::format!(
+              "fixture '{}' dependency '{}' failed: {}", #fn_name_str, #name, __e
+            ))
+          })?;
+        });
+      },
+      ParamBinding::Fixture {
+        inner,
+        name,
+        mode: FixturePassMode::Ref,
+      } => {
+        dependency_names.push(name.clone());
+        let arc_ident = format_ident!("__ferri_arc{}", idx);
+        setup_stmts.push(quote! {
+          let #arc_ident: ::std::sync::Arc<#inner> = __ferri_ctx.get::<#inner>(#name).await.map_err(|__e| {
+            ::ferridriver_test::__ferridriver::error::FerriError::backend(::std::format!(
+              "fixture '{}' dependency '{}' failed: {}", #fn_name_str, #name, __e
+            ))
+          })?;
+          let #arg_ident: &#inner = ::std::ops::Deref::deref(&#arc_ident);
+        });
+      },
+      ParamBinding::Data => {},
+    }
+  }
+  (setup_stmts, call_args, dependency_names)
 }
 
 /// `#[fixture]` — register a custom, dependency-injected, scoped fixture.
 ///
 /// The function takes fixture parameters like a test (`TestContext` for
-/// dynamic access, `Arc<T>` to resolve another fixture by parameter name)
-/// and returns `ferridriver_test::Result<T>`; it is an `async fn`, or a
-/// plain `fn` when it awaits nothing. The resolved value is shared
-/// as `Arc<T>` and retrieved from a test (or another fixture) via a typed
-/// `Arc<T>` parameter or `ctx.get::<T>("fixture_name")`.
+/// dynamic access, `&T` or `Arc<T>` to resolve another fixture by parameter
+/// name or `#[from("name")]`) and returns either an infallible value (`T` or
+/// `Fixture<T>`) or a fallible `Result<T, E>` / `Result<Fixture<T>, E>`; it may
+/// be an `async fn` or a plain `fn`. The resolved value is shared as `Arc<T>`
+/// and retrieved from a test (or another fixture) via `&T`, `Arc<T>`, or
+/// `ctx.get::<T>("fixture_name")`.
 ///
 /// ```ignore
 /// use ferridriver_test::prelude::*;
-/// use std::sync::Arc;
 ///
 /// #[fixture(scope = "test")]
-/// async fn authed_page(page: Arc<Page>) -> ferridriver_test::Result<Arc<Page>> {
-///     page.goto("https://app.example.com/login").await?;
-///     page.locator("#email").fill("user@example.com").await?;
-///     page.locator("button[type=submit]").click().await?;
-///     Ok(page)
+/// fn seeded_users() -> Vec<String> {
+///     vec!["alice".into(), "bob".into()]
 /// }
 ///
 /// #[ferritest]
-/// async fn shows_dashboard(authed_page: Arc<Arc<Page>>) {
-///     expect(&authed_page.locator("h1")).to_have_text("Dashboard").await?;
+/// async fn shows_users(seeded_users: &Vec<String>) {
+///     assert_eq!(seeded_users.len(), 2);
 /// }
 /// ```
 #[proc_macro_attribute]
 pub fn fixture(attr: TokenStream, item: TokenStream) -> TokenStream {
   let args = parse_macro_input!(attr as FixtureArgs);
-  let input = parse_macro_input!(item as ItemFn);
+  let mut input = parse_macro_input!(item as ItemFn);
 
-  let params: Vec<BoundParam> = match input.sig.inputs.iter().map(classify_param).collect() {
+  let params: Vec<BoundParam> = match input
+    .sig
+    .inputs
+    .iter_mut()
+    .map(|arg| classify_param(arg, false))
+    .collect()
+  {
     Ok(p) => p,
     Err(e) => return e.to_compile_error().into(),
   };
-  if let Some(bad) = params.iter().find(|p| matches!(p.binding, ParamBinding::Data)) {
-    return syn::Error::new(
-      bad.ty.span(),
-      "fixture parameters must be `TestContext` or `Arc<T>` (the fixture name is the parameter name)",
-    )
-    .to_compile_error()
-    .into();
-  }
 
   let fn_name = &input.sig.ident;
   let fn_name_str = fn_name.to_string();
   let builder_ident = format_ident!("__ferridriver_fixture_build_{}", fn_name);
 
   let scope_tok = match args.scope {
-    FixtureScopeArg::Test => quote! { ferridriver_test::fixture::FixtureScope::Test },
-    FixtureScopeArg::Worker => quote! { ferridriver_test::fixture::FixtureScope::Worker },
-    FixtureScopeArg::Global => quote! { ferridriver_test::fixture::FixtureScope::Global },
+    FixtureScopeArg::Test => quote! { ::ferridriver_test::fixture::FixtureScope::Test },
+    FixtureScopeArg::Worker => quote! { ::ferridriver_test::fixture::FixtureScope::Worker },
+    FixtureScopeArg::Global => quote! { ::ferridriver_test::fixture::FixtureScope::Global },
   };
   let timeout_ms = args.timeout_ms.unwrap_or(10_000);
   let auto = args.auto;
 
-  // The setup closure resolves this fixture's own parameters the same way
-  // tests do, then calls the user's function. Fresh idents (not the user's
-  // parameter names) so an `_`-prefixed parameter doesn't become a used
-  // underscore binding in the expansion.
-  let call_args: Vec<syn::Ident> = (0..params.len()).map(|i| format_ident!("__ferri_arg{}", i)).collect();
-  let mut setup_stmts = Vec::new();
-  let needs_ctx = !params.is_empty();
-  if needs_ctx {
-    setup_stmts.push(quote! { let __ferri_ctx = ferridriver_test::TestContext::new(__pool.clone()); });
-  }
-  let mut dependency_names = Vec::new();
-  for (p, arg_ident) in params.iter().zip(&call_args) {
-    match &p.binding {
-      ParamBinding::Context => setup_stmts.push(quote! { let #arg_ident = __ferri_ctx.clone(); }),
-      ParamBinding::Fixture { inner, name } => {
-        dependency_names.push(name.clone());
-        setup_stmts.push(quote! {
-          let #arg_ident = __ferri_ctx.get::<#inner>(#name).await.map_err(|__e| {
-            ferridriver::error::FerriError::backend(::std::format!(
-              "fixture '{}' dependency '{}' failed: {}", #fn_name_str, #name, __e
-            ))
-          })?;
-        });
-      },
-      ParamBinding::Data => {},
-    }
-  }
-  let dependency_array = dependency_names.iter().map(|d| quote! { #d.to_string() });
+  let (setup_stmts, call_args, dependency_names) = fixture_setup_bindings(&params, &fn_name_str);
+  let dependency_array = dependency_names
+    .iter()
+    .map(|d| quote! { ::std::string::String::from(#d) });
 
-  // `Result<Fixture<T>>` bodies carry a teardown: unwrap the guard and
-  // register the teardown on the resolving pool (runs at scope end).
-  let unwrap_guard = if returns_fixture_guard(&input.sig.output) {
+  let ret_info = inspect_fixture_return(&input.sig.output);
+  let await_value = input.sig.asyncness.map(|_| quote! { .await });
+  let invoke_expr = if ret_info.is_result {
+    quote! {
+      let __value = #fn_name(#(#call_args),*)#await_value.map_err(|__e| {
+        ::ferridriver_test::__ferridriver::error::FerriError::backend(::std::format!(
+          "fixture '{}' failed: {}", #fn_name_str, __e
+        ))
+      })?;
+    }
+  } else {
+    quote! {
+      let __value = #fn_name(#(#call_args),*)#await_value;
+    }
+  };
+
+  let unwrap_guard = if ret_info.is_fixture_guard {
     quote! {
       let (__value, __teardown) = __value.into_parts();
-      let __value = ::std::sync::Arc::new(__value);
+      let __value: ::std::sync::Arc<dyn ::std::any::Any + ::std::marker::Send + ::std::marker::Sync> =
+        ::std::sync::Arc::new(__value);
       if let ::std::option::Option::Some(__td) = __teardown {
-        __pool.register_teardown(#fn_name_str, __value.clone(), __td);
+        __pool.register_teardown(#fn_name_str, ::std::sync::Arc::clone(&__value), __td);
       }
     }
   } else {
     quote! { let __value = ::std::sync::Arc::new(__value); }
   };
 
-  // A fixture that awaits nothing can be a plain `fn`.
-  let await_value = input.sig.asyncness.map(|_| quote! { .await });
-
   let expanded = quote! {
-    // Keep the user's function callable.
+    // Keep the user's function callable (with `#[from]` attributes stripped).
     #input
 
     #[doc(hidden)]
-    fn #builder_ident() -> ferridriver_test::fixture::FixtureDef {
-      ferridriver_test::fixture::FixtureDef {
-        name: #fn_name_str.to_string(),
+    fn #builder_ident() -> ::ferridriver_test::fixture::FixtureDef {
+      ::ferridriver_test::fixture::FixtureDef {
+        name: ::std::string::String::from(#fn_name_str),
         scope: #scope_tok,
         dependencies: ::std::vec![#(#dependency_array),*],
-        setup: ::std::sync::Arc::new(|__pool: ferridriver_test::fixture::FixturePool| {
+        setup: ::std::sync::Arc::new(|__pool: ::ferridriver_test::fixture::FixturePool| {
           ::std::boxed::Box::pin(async move {
             #(#setup_stmts)*
-            let __value = #fn_name(#(#call_args),*)#await_value.map_err(|__e| {
-              ferridriver::error::FerriError::backend(::std::format!("fixture '{}' failed: {}", #fn_name_str, __e))
-            })?;
+            #invoke_expr
             #unwrap_guard
             ::std::result::Result::Ok(
               __value as ::std::sync::Arc<dyn ::std::any::Any + ::std::marker::Send + ::std::marker::Sync>,
@@ -941,8 +1440,8 @@ pub fn fixture(attr: TokenStream, item: TokenStream) -> TokenStream {
       }
     }
 
-    ferridriver_test::inventory::submit! {
-      ferridriver_test::discovery::FixtureRegistration {
+    ::ferridriver_test::inventory::submit! {
+      ::ferridriver_test::discovery::FixtureRegistration {
         name: #fn_name_str,
         module_path: ::core::module_path!(),
         build: #builder_ident,
@@ -956,6 +1455,7 @@ pub fn fixture(attr: TokenStream, item: TokenStream) -> TokenStream {
 // ── Suite mode macro ──
 
 /// Suite execution mode parsed from `mode = "..."`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SuiteModeArg {
   Serial,
   Parallel,
@@ -972,20 +1472,17 @@ impl Parse for SuiteArgs {
     for meta in metas {
       match &meta {
         Meta::NameValue(nv) if nv.path.is_ident("mode") => {
-          if let syn::Expr::Lit(lit) = &nv.value
-            && let Lit::Str(s) = &lit.lit
-          {
-            mode = match s.value().as_str() {
-              "serial" => SuiteModeArg::Serial,
-              "parallel" => SuiteModeArg::Parallel,
-              other => {
-                return Err(syn::Error::new_spanned(
-                  &nv.value,
-                  format!("unknown suite mode '{other}' (use \"serial\" or \"parallel\")"),
-                ));
-              },
-            };
-          }
+          let (val, span) = lit_str_spanned(nv)?;
+          mode = match val.as_str() {
+            "serial" => SuiteModeArg::Serial,
+            "parallel" => SuiteModeArg::Parallel,
+            other => {
+              return Err(syn::Error::new(
+                span,
+                format!("unknown suite mode '{other}' (use \"serial\" or \"parallel\")"),
+              ));
+            },
+          };
         },
         _ => {
           return Err(syn::Error::new_spanned(
@@ -1010,9 +1507,9 @@ impl Parse for SuiteArgs {
 ///     use ferridriver_test::prelude::*;
 ///
 ///     #[ferritest]
-///     async fn initiate(page: Arc<Page>) { /* ... */ }
+///     async fn initiate(page: &Page) { /* ... */ }
 ///     #[ferritest]
-///     async fn verify_receipt(page: Arc<Page>) { /* runs only if initiate passed */ }
+///     async fn verify_receipt(page: &Page) { /* runs only if initiate passed */ }
 /// }
 /// ```
 #[proc_macro_attribute]
@@ -1030,16 +1527,16 @@ pub fn ferritest_suite(attr: TokenStream, item: TokenStream) -> TokenStream {
   };
 
   let mode_tok = match args.mode {
-    SuiteModeArg::Serial => quote! { ferridriver_test::model::SuiteMode::Serial },
-    SuiteModeArg::Parallel => quote! { ferridriver_test::model::SuiteMode::Parallel },
+    SuiteModeArg::Serial => quote! { ::ferridriver_test::model::SuiteMode::Serial },
+    SuiteModeArg::Parallel => quote! { ::ferridriver_test::model::SuiteMode::Parallel },
   };
 
   // Inject the registration INSIDE the module so `module_path!()` resolves
   // to this module's path — the same key `#[ferritest]` registrations derive
   // their suite name from.
   let submit: syn::Item = parse_quote! {
-    ferridriver_test::inventory::submit! {
-      ferridriver_test::discovery::SuiteModeRegistration {
+    ::ferridriver_test::inventory::submit! {
+      ::ferridriver_test::discovery::SuiteModeRegistration {
         module_path: ::core::module_path!(),
         mode: #mode_tok,
       }
@@ -1053,51 +1550,61 @@ pub fn ferritest_suite(attr: TokenStream, item: TokenStream) -> TokenStream {
 // ── Hook macros ──
 
 /// Shared implementation for all four hook macros.
-fn hook_impl(kind_tag: &str, is_suite_hook: bool, item: TokenStream) -> TokenStream {
-  let input = parse_macro_input!(item as ItemFn);
-  let fn_name = &input.sig.ident;
-  let vis = &input.vis;
-  let block = &input.block;
-  let attrs = &input.attrs;
+fn hook_impl(
+  macro_name: &str,
+  kind_tag: &str,
+  is_suite_hook: bool,
+  attr: TokenStream,
+  item: TokenStream,
+) -> TokenStream {
+  if !attr.is_empty() {
+    let tokens = proc_macro2::TokenStream::from(attr);
+    return syn::Error::new_spanned(tokens, format!("#[{macro_name}] does not accept any arguments"))
+      .to_compile_error()
+      .into();
+  }
 
-  let kind_ident = format_ident!("{}", kind_tag);
-
-  let params: Vec<BoundParam> = match input.sig.inputs.iter().map(classify_param).collect() {
+  let mut input = parse_macro_input!(item as ItemFn);
+  let params: Vec<BoundParam> = match input
+    .sig
+    .inputs
+    .iter_mut()
+    .map(|arg| classify_param(arg, false))
+    .collect()
+  {
     Ok(p) => p,
     Err(e) => return e.to_compile_error().into(),
   };
-  if let Some(bad) = params.iter().find(|p| matches!(p.binding, ParamBinding::Data)) {
-    return syn::Error::new(
-      bad.ty.span(),
-      "hook parameters must be `TestContext` or `Arc<T>` (the fixture name is the parameter name)",
-    )
-    .to_compile_error()
-    .into();
-  }
+
+  let fn_name = &input.sig.ident;
+  let vis = &input.vis;
+  let attrs = &input.attrs;
+  let kind_ident = format_ident!("{}", kind_tag);
+
   let (binding_stmts, _) = fixture_binding_stmts(&params);
   let (line_expr, _) = source_position(fn_name);
+  let body_eval = body_eval_tokens(&input.sig.output, &input.block);
 
   if is_suite_hook {
     // before_all / after_all: fn(FixturePool) -> Result
     let expanded = quote! {
       #(#attrs)*
-      #vis fn #fn_name(__pool: ferridriver_test::fixture::FixturePool)
-        -> ::std::pin::Pin<Box<dyn ::std::future::Future<Output = Result<(), ferridriver_test::model::TestFailure>> + Send>>
+      #vis fn #fn_name(__pool: ::ferridriver_test::fixture::FixturePool)
+        -> ::std::pin::Pin<::std::boxed::Box<dyn ::std::future::Future<Output = ::std::result::Result<(), ::ferridriver_test::model::TestFailure>> + ::std::marker::Send>>
       {
-        Box::pin(async move {
+        ::std::boxed::Box::pin(async move {
           #(#binding_stmts)*
-          #block
-          Ok(())
+          #body_eval
         })
       }
 
-      ferridriver_test::inventory::submit! {
-        ferridriver_test::discovery::HookRegistration {
-          module_path: module_path!(),
+      ::ferridriver_test::inventory::submit! {
+        ::ferridriver_test::discovery::HookRegistration {
+          module_path: ::core::module_path!(),
           line: #line_expr,
-          suite_hook_fn: Some(#fn_name),
-          each_hook_fn: None,
-          kind: ferridriver_test::discovery::HookKindTag::#kind_ident,
+          suite_hook_fn: ::std::option::Option::Some(#fn_name),
+          each_hook_fn: ::std::option::Option::None,
+          kind: ::ferridriver_test::discovery::HookKindTag::#kind_ident,
         }
       }
     };
@@ -1107,24 +1614,23 @@ fn hook_impl(kind_tag: &str, is_suite_hook: bool, item: TokenStream) -> TokenStr
     let expanded = quote! {
       #(#attrs)*
       #vis fn #fn_name(
-        __pool: ferridriver_test::fixture::FixturePool,
-        __info: ::std::sync::Arc<ferridriver_test::model::TestInfo>,
-      ) -> ::std::pin::Pin<Box<dyn ::std::future::Future<Output = Result<(), ferridriver_test::model::TestFailure>> + Send>>
+        __pool: ::ferridriver_test::fixture::FixturePool,
+        __info: ::std::sync::Arc<::ferridriver_test::model::TestInfo>,
+      ) -> ::std::pin::Pin<::std::boxed::Box<dyn ::std::future::Future<Output = ::std::result::Result<(), ::ferridriver_test::model::TestFailure>> + ::std::marker::Send>>
       {
-        Box::pin(async move {
+        ::std::boxed::Box::pin(async move {
           #(#binding_stmts)*
-          #block
-          Ok(())
+          #body_eval
         })
       }
 
-      ferridriver_test::inventory::submit! {
-        ferridriver_test::discovery::HookRegistration {
-          module_path: module_path!(),
+      ::ferridriver_test::inventory::submit! {
+        ::ferridriver_test::discovery::HookRegistration {
+          module_path: ::core::module_path!(),
           line: #line_expr,
-          suite_hook_fn: None,
-          each_hook_fn: Some(#fn_name),
-          kind: ferridriver_test::discovery::HookKindTag::#kind_ident,
+          suite_hook_fn: ::std::option::Option::None,
+          each_hook_fn: ::std::option::Option::Some(#fn_name),
+          kind: ::ferridriver_test::discovery::HookKindTag::#kind_ident,
         }
       }
     };
@@ -1144,18 +1650,18 @@ fn hook_impl(kind_tag: &str, is_suite_hook: bool, item: TokenStream) -> TokenStr
 ///     }
 ///
 ///     #[ferritest]
-///     async fn test_one(page: Arc<Page>) { ... }
+///     async fn test_one(page: &Page) { ... }
 /// }
 /// ```
 #[proc_macro_attribute]
-pub fn before_all(_attr: TokenStream, item: TokenStream) -> TokenStream {
-  hook_impl("BeforeAll", true, item)
+pub fn before_all(attr: TokenStream, item: TokenStream) -> TokenStream {
+  hook_impl("before_all", "BeforeAll", true, attr, item)
 }
 
 /// Runs once after all tests in the containing module (suite).
 #[proc_macro_attribute]
-pub fn after_all(_attr: TokenStream, item: TokenStream) -> TokenStream {
-  hook_impl("AfterAll", true, item)
+pub fn after_all(attr: TokenStream, item: TokenStream) -> TokenStream {
+  hook_impl("after_all", "AfterAll", true, attr, item)
 }
 
 /// Runs before each test in the containing module (suite).
@@ -1165,21 +1671,254 @@ pub fn after_all(_attr: TokenStream, item: TokenStream) -> TokenStream {
 ///     use ferridriver_test::prelude::*;
 ///
 ///     #[before_each]
-///     async fn login(page: Arc<Page>) {
+///     async fn login(page: &Page) {
 ///         page.goto("/login").await?;
 ///     }
 ///
 ///     #[ferritest]
-///     async fn dashboard_test(page: Arc<Page>) { ... }
+///     async fn dashboard_test(page: &Page) { ... }
 /// }
 /// ```
 #[proc_macro_attribute]
-pub fn before_each(_attr: TokenStream, item: TokenStream) -> TokenStream {
-  hook_impl("BeforeEach", false, item)
+pub fn before_each(attr: TokenStream, item: TokenStream) -> TokenStream {
+  hook_impl("before_each", "BeforeEach", false, attr, item)
 }
 
 /// Runs after each test in the containing module (suite), even on failure.
 #[proc_macro_attribute]
-pub fn after_each(_attr: TokenStream, item: TokenStream) -> TokenStream {
-  hook_impl("AfterEach", false, item)
+pub fn after_each(attr: TokenStream, item: TokenStream) -> TokenStream {
+  hook_impl("after_each", "AfterEach", false, attr, item)
+}
+
+#[cfg(test)]
+mod tests {
+  use proc_macro2::Span;
+  use syn::parse_str;
+
+  use super::*;
+
+  #[test]
+  fn parse_duration_handles_ms_s_m_and_bare_ms() {
+    let span = Span::call_site();
+    assert_eq!(parse_duration_str("500ms", span).unwrap(), 500);
+    assert_eq!(parse_duration_str("0ms", span).unwrap(), 0);
+    assert_eq!(parse_duration_str(" 250 ms ", span).unwrap(), 250);
+    assert_eq!(parse_duration_str("2s", span).unwrap(), 2_000);
+    assert_eq!(parse_duration_str("30s", span).unwrap(), 30_000);
+    assert_eq!(parse_duration_str("5m", span).unwrap(), 300_000);
+    assert_eq!(parse_duration_str("100", span).unwrap(), 100);
+  }
+
+  #[test]
+  fn parse_duration_rejects_invalid_values() {
+    let span = Span::call_site();
+    for bad in ["", "abc", "-5s", "5h", "ms", "s", "m", "999999999999999999m"] {
+      assert!(parse_duration_str(bad, span).is_err(), "expected error for {bad:?}");
+    }
+  }
+
+  #[test]
+  fn ferritest_args_parses_timeout_lock_and_serial() {
+    let args: FerritestArgs = parse_str(r#"timeout = "500ms", lock = "db", serial, tag = "smoke""#).unwrap();
+    assert_eq!(args.timeout_ms, Some(500));
+    assert_eq!(args.locks, vec!["db".to_string(), "serial".to_string()]);
+    assert_eq!(args.tags, vec!["smoke".to_string()]);
+
+    let mins: FerritestArgs = parse_str(r#"timeout = "5m""#).unwrap();
+    assert_eq!(mins.timeout_ms, Some(300_000));
+  }
+
+  #[test]
+  fn fixture_args_rejects_non_string_scope_and_timeout() {
+    assert!(parse_str::<FixtureArgs>("scope = 123").is_err());
+    assert!(parse_str::<FixtureArgs>("timeout = 5000").is_err());
+    assert!(parse_str::<FixtureArgs>(r#"scope = "invalid""#).is_err());
+
+    let ok: FixtureArgs = parse_str(r#"scope = "worker", auto, timeout = "500ms""#).unwrap();
+    assert_eq!(ok.scope, FixtureScopeArg::Worker);
+    assert!(ok.auto);
+    assert_eq!(ok.timeout_ms, Some(500));
+  }
+
+  #[test]
+  fn suite_args_rejects_non_string_mode() {
+    assert!(parse_str::<SuiteArgs>("mode = 123").is_err());
+    assert!(parse_str::<SuiteArgs>(r#"mode = "bogus""#).is_err());
+
+    let serial: SuiteArgs = parse_str(r#"mode = "serial""#).unwrap();
+    assert_eq!(serial.mode, SuiteModeArg::Serial);
+    let parallel: SuiteArgs = parse_str(r#"mode = "parallel""#).unwrap();
+    assert_eq!(parallel.mode, SuiteModeArg::Parallel);
+  }
+
+  #[test]
+  fn inspect_fixture_return_classifies_all_shapes() {
+    let parse_ret = |sig: &str| {
+      let f: ItemFn = parse_str(sig).unwrap();
+      inspect_fixture_return(&f.sig.output)
+    };
+
+    assert_eq!(
+      parse_ret("fn a() {}"),
+      FixtureReturnInfo {
+        is_result: false,
+        is_fixture_guard: false,
+      }
+    );
+    assert_eq!(
+      parse_ret("fn a() -> String { todo!() }"),
+      FixtureReturnInfo {
+        is_result: false,
+        is_fixture_guard: false,
+      }
+    );
+    assert_eq!(
+      parse_ret("fn a() -> Fixture<String> { todo!() }"),
+      FixtureReturnInfo {
+        is_result: false,
+        is_fixture_guard: true,
+      }
+    );
+    assert_eq!(
+      parse_ret("fn a() -> ferridriver_test::Result<String> { todo!() }"),
+      FixtureReturnInfo {
+        is_result: true,
+        is_fixture_guard: false,
+      }
+    );
+    assert_eq!(
+      parse_ret("fn a() -> anyhow::Result<Fixture<DbHandle>> { todo!() }"),
+      FixtureReturnInfo {
+        is_result: true,
+        is_fixture_guard: true,
+      }
+    );
+    assert_eq!(
+      parse_ret("fn a() -> std::result::Result<String, Fixture> { todo!() }"),
+      FixtureReturnInfo {
+        is_result: true,
+        is_fixture_guard: false,
+      }
+    );
+  }
+
+  #[test]
+  fn classify_param_supports_ref_arc_context_wildcards_and_from() {
+    let mut f: ItemFn = parse_str(
+      r#"async fn t(
+        page: &Page,
+        ctx: TestContext,
+        users: Arc<Vec<String>>,
+        _: &BrowserContext,
+        #[from("page")] p: &Page,
+        #[from("seeded_users")] _: Arc<Vec<String>>,
+      ) {}"#,
+    )
+    .unwrap();
+
+    let params: Vec<BoundParam> = f
+      .sig
+      .inputs
+      .iter_mut()
+      .map(|a| classify_param(a, false).unwrap())
+      .collect();
+    assert_eq!(params.len(), 6);
+
+    assert!(matches!(
+      &params[0].binding,
+      ParamBinding::Fixture {
+        name,
+        mode: FixturePassMode::Ref,
+        ..
+      } if name == "page"
+    ));
+    assert!(matches!(&params[1].binding, ParamBinding::Context));
+    assert!(matches!(
+      &params[2].binding,
+      ParamBinding::Fixture {
+        name,
+        mode: FixturePassMode::Arc,
+        ..
+      } if name == "users"
+    ));
+    assert!(matches!(
+      &params[3].binding,
+      ParamBinding::Fixture {
+        name,
+        mode: FixturePassMode::Ref,
+        ..
+      } if name == "context"
+    ));
+    assert!(matches!(
+      &params[4].binding,
+      ParamBinding::Fixture {
+        name,
+        mode: FixturePassMode::Ref,
+        ..
+      } if name == "page"
+    ));
+    assert!(matches!(
+      &params[5].binding,
+      ParamBinding::Fixture {
+        name,
+        mode: FixturePassMode::Arc,
+        ..
+      } if name == "seeded_users"
+    ));
+
+    // Verify `#[from]` was stripped from the AST parameter attributes.
+    if let FnArg::Typed(pt) = &f.sig.inputs[4] {
+      assert_eq!(pt.attrs.len(), 0);
+    }
+  }
+
+  #[test]
+  fn classify_param_rejects_mut_ref_and_unknown_wildcard() {
+    let mut mut_ref: ItemFn = parse_str("async fn t(page: &mut Page) {}").unwrap();
+    assert!(classify_param(&mut mut_ref.sig.inputs[0], false).is_err());
+
+    let mut unknown_wild: ItemFn = parse_str("async fn t(_: &CustomDb) {}").unwrap();
+    assert!(classify_param(&mut unknown_wild.sig.inputs[0], false).is_err());
+  }
+
+  #[test]
+  fn extract_test_attrs_strips_ignore_and_should_panic() {
+    let mut f: ItemFn = parse_str(
+      r#"
+      /// doc kept
+      #[ignore = "flaky upstream"]
+      #[should_panic(expected = "boom")]
+      async fn t() {}
+      "#,
+    )
+    .unwrap();
+
+    let mods = extract_test_attrs(&mut f.attrs).unwrap();
+    assert_eq!(mods.ignore, IgnoreAttr::WithReason("flaky upstream".to_string()));
+    assert_eq!(
+      mods.should_panic.as_ref().and_then(|s| s.expected.as_deref()),
+      Some("boom")
+    );
+    // Only the doc comment remains.
+    assert_eq!(f.attrs.len(), 1);
+    assert!(f.attrs[0].path().is_ident("doc"));
+  }
+
+  #[test]
+  fn split_each_params_handles_ref_fixtures_and_ref_data() {
+    let mut f: ItemFn = parse_str("async fn login(page: &Page, role: &str, count: usize) {}").unwrap();
+    let args: FerritestEachArgs = parse_str(r#"data = [("admin", 1), ("guest", 2)]"#).unwrap();
+    let (fixtures, data) = split_each_params(&mut f.sig.inputs, &args.data, &f.sig.ident).unwrap();
+
+    assert_eq!(fixtures.len(), 1);
+    assert!(matches!(
+      &fixtures[0].binding,
+      ParamBinding::Fixture {
+        name,
+        mode: FixturePassMode::Ref,
+        ..
+      } if name == "page"
+    ));
+    assert_eq!(data.len(), 2);
+  }
 }

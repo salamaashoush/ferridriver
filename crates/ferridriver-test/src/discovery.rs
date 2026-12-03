@@ -117,6 +117,28 @@ fn suite_from_module_path(mp: &str) -> &str {
   mp.split_once("::").map_or(mp, |(_, rest)| rest)
 }
 
+/// Nesting depth of a `module_path!()` (0 for crate root, 1 for `crate::a`,
+/// 2 for `crate::a::b`, etc.).
+fn module_depth(mp: &str) -> usize {
+  mp.matches("::").count()
+}
+
+/// Whether a hook or suite mode declared in `decl_module_path` applies to a
+/// suite with name `suite_name`:
+/// - crate-root declarations (no `"::"`) apply to every suite in the binary;
+/// - module declarations apply to the exact module suite and any nested child
+///   module (`suite.name == prefix || suite.name.starts_with("{prefix}::")`).
+fn module_applies_to_suite(decl_module_path: &str, suite_name: &str) -> bool {
+  if !decl_module_path.contains("::") {
+    return true;
+  }
+  let prefix = suite_from_module_path(decl_module_path);
+  suite_name == prefix
+    || suite_name
+      .strip_prefix(prefix)
+      .is_some_and(|rest| rest.starts_with("::"))
+}
+
 /// Collect all registered tests and build a `TestPlan`.
 pub fn collect_rust_tests(config: &TestConfig) -> TestPlan {
   let mut suites: rustc_hash::FxHashMap<String, TestSuite> = rustc_hash::FxHashMap::default();
@@ -165,46 +187,16 @@ pub fn collect_rust_tests(config: &TestConfig) -> TestPlan {
     suite.tests.push(test_case);
   }
 
-  // Collect hooks and attach them to matching suites.
-  let mut hooks: Vec<&HookRegistration> = inventory::iter::<HookRegistration>.into_iter().collect();
-  hooks.sort_by_key(|reg| (reg.module_path, reg.line));
-  for reg in hooks {
-    let hook_suite = suite_from_module_path(reg.module_path);
-    // Find the matching suite — hooks attach to the suite derived from their module.
-    for suite in suites.values_mut() {
-      if suite.name == hook_suite {
-        match reg.kind {
-          HookKindTag::BeforeAll => {
-            if let Some(f) = reg.suite_hook_fn {
-              suite.hooks.before_all.push(Arc::new(move |pool| f(pool)));
-            }
-          },
-          HookKindTag::AfterAll => {
-            if let Some(f) = reg.suite_hook_fn {
-              suite.hooks.after_all.push(Arc::new(move |pool| f(pool)));
-            }
-          },
-          HookKindTag::BeforeEach => {
-            if let Some(f) = reg.each_hook_fn {
-              suite.hooks.before_each.push(Arc::new(move |pool, info| f(pool, info)));
-            }
-          },
-          HookKindTag::AfterEach => {
-            if let Some(f) = reg.each_hook_fn {
-              suite.hooks.after_each.push(Arc::new(move |pool, info| f(pool, info)));
-            }
-          },
-        }
-      }
-    }
-  }
+  attach_rust_hooks(&mut suites);
 
-  // Apply explicit suite modes from `#[ferritest_suite]`, keyed by the same
-  // module-derived suite name `#[ferritest]` registrations use.
-  for reg in inventory::iter::<SuiteModeRegistration> {
-    let reg_suite = suite_from_module_path(reg.module_path);
+  // Apply explicit suite modes from `#[ferritest_suite]`, ordered from least
+  // specific (crate root / parent module) to most specific (child module) so
+  // nested modules inherit parent mode and can override it.
+  let mut mode_regs: Vec<&SuiteModeRegistration> = inventory::iter::<SuiteModeRegistration>.into_iter().collect();
+  mode_regs.sort_by_key(|reg| (module_depth(reg.module_path), reg.module_path));
+  for reg in mode_regs {
     for suite in suites.values_mut() {
-      if suite.name == reg_suite {
+      if module_applies_to_suite(reg.module_path, &suite.name) {
         suite.mode = reg.mode;
       }
     }
@@ -228,6 +220,71 @@ pub fn collect_rust_tests(config: &TestConfig) -> TestPlan {
   );
   plan.anchor(&crate::identity::root(config));
   plan
+}
+
+/// Attach `inventory`-registered hooks to every matching suite (exact module,
+/// descendant modules via prefix inheritance, and crate-root hooks applying to
+/// all suites). `before_*` hooks run outermost-to-innermost; `after_*` hooks
+/// run innermost-to-outermost.
+fn attach_rust_hooks(suites: &mut rustc_hash::FxHashMap<String, TestSuite>) {
+  let hooks: Vec<&HookRegistration> = inventory::iter::<HookRegistration>.into_iter().collect();
+  let mut before_hooks: Vec<&HookRegistration> = hooks
+    .iter()
+    .copied()
+    .filter(|reg| matches!(reg.kind, HookKindTag::BeforeAll | HookKindTag::BeforeEach))
+    .collect();
+  before_hooks.sort_by_key(|reg| (module_depth(reg.module_path), reg.module_path, reg.line));
+  for reg in before_hooks {
+    for suite in suites.values_mut() {
+      if module_applies_to_suite(reg.module_path, &suite.name) {
+        match reg.kind {
+          HookKindTag::BeforeAll => {
+            if let Some(f) = reg.suite_hook_fn {
+              suite.hooks.before_all.push(Arc::new(move |pool| f(pool)));
+            }
+          },
+          HookKindTag::BeforeEach => {
+            if let Some(f) = reg.each_hook_fn {
+              suite.hooks.before_each.push(Arc::new(move |pool, info| f(pool, info)));
+            }
+          },
+          HookKindTag::AfterAll | HookKindTag::AfterEach => {},
+        }
+      }
+    }
+  }
+
+  let mut after_hooks: Vec<&HookRegistration> = hooks
+    .iter()
+    .copied()
+    .filter(|reg| matches!(reg.kind, HookKindTag::AfterAll | HookKindTag::AfterEach))
+    .collect();
+  after_hooks.sort_by_key(|reg| {
+    (
+      std::cmp::Reverse(module_depth(reg.module_path)),
+      reg.module_path,
+      reg.line,
+    )
+  });
+  for reg in after_hooks {
+    for suite in suites.values_mut() {
+      if module_applies_to_suite(reg.module_path, &suite.name) {
+        match reg.kind {
+          HookKindTag::AfterAll => {
+            if let Some(f) = reg.suite_hook_fn {
+              suite.hooks.after_all.push(Arc::new(move |pool| f(pool)));
+            }
+          },
+          HookKindTag::AfterEach => {
+            if let Some(f) = reg.each_hook_fn {
+              suite.hooks.after_each.push(Arc::new(move |pool, info| f(pool, info)));
+            }
+          },
+          HookKindTag::BeforeAll | HookKindTag::BeforeEach => {},
+        }
+      }
+    }
+  }
 }
 
 /// Discover test files on disk using glob patterns.
@@ -276,10 +333,35 @@ fn apply_filters(mut plan: TestPlan, _config: &TestConfig) -> TestPlan {
 }
 
 /// Filter a test plan by grep pattern.
+///
+/// Matches against the Playwright-style full name (`file > suite > name`),
+/// the libtest/nextest terse name (`suite::name`), and the bare test name
+/// (`name`), so both `--grep` regexes and `cargo test` / `cargo-nextest`
+/// `--exact suite::name` selectors work identically.
 pub fn filter_by_grep(plan: &mut TestPlan, pattern: &str, invert: bool) {
   let is_match = grep_matcher(pattern);
   for suite in &mut plan.suites {
-    suite.tests.retain(|test| is_match(&test.id.full_name()) != invert);
+    suite.tests.retain(|test| {
+      let full = test.id.full_name();
+      let terse = crate::listing::terse_name(&test.id);
+      let matched = is_match(&full) || is_match(&terse) || is_match(&test.id.name);
+      matched != invert
+    });
+  }
+  plan.suites.retain(|s| !s.tests.is_empty());
+  plan.total_tests = plan.suites.iter().map(|s| s.tests.len()).sum();
+}
+
+/// Keep only tests marked as ignored/skipped (`Skip` or `Fixme` annotation),
+/// matching libtest's `--ignored` filter.
+pub fn filter_by_ignored(plan: &mut TestPlan) {
+  for suite in &mut plan.suites {
+    suite.tests.retain(|test| {
+      test
+        .annotations
+        .iter()
+        .any(|a| matches!(a, TestAnnotation::Skip { .. } | TestAnnotation::Fixme { .. }))
+    });
   }
   plan.suites.retain(|s| !s.tests.is_empty());
   plan.total_tests = plan.suites.iter().map(|s| s.tests.len()).sum();
@@ -639,6 +721,24 @@ mod tests {
     assert_eq!(plan.suites[0].tests[0].id.name, "focused");
 
     std::fs::remove_dir_all(&dir).expect("remove the test directory");
+  }
+
+  #[test]
+  fn module_prefix_and_crate_root_inheritance_match_nested_suites() {
+    assert!(module_applies_to_suite("my_e2e", "auth"));
+    assert!(module_applies_to_suite("my_e2e", "auth::login"));
+    assert!(module_applies_to_suite("my_e2e::auth", "auth"));
+    assert!(module_applies_to_suite("my_e2e::auth", "auth::login"));
+    assert!(!module_applies_to_suite("my_e2e::auth", "auth_other"));
+    assert!(!module_applies_to_suite("my_e2e::auth", "billing::checkout"));
+  }
+
+  #[test]
+  fn filter_by_grep_matches_libtest_exact_terse_name() {
+    let mut plan = make_plan(vec![dummy_test("login", vec![]), dummy_test("login_2", vec![])], vec![]);
+    filter_by_grep(&mut plan, "^(?:suite::login)$", false);
+    assert_eq!(plan.total_tests, 1);
+    assert_eq!(plan.suites[0].tests[0].id.name, "login");
   }
 }
 

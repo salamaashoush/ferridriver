@@ -1,4 +1,4 @@
-//! `ferridriver test --ui` — the web UI for `#[ferritest]` harness
+//! `ferridriver rust-test --ui` — the web UI for `#[ferritest]` harness
 //! tests driven through cargo.
 //!
 //! The CLI hosts the same localhost app `bdd --ui` serves
@@ -279,17 +279,22 @@ impl CycleSpawner {
       // List cycles pass `-- --list`: libtest binaries in scope print
       // their list instead of running, and harness binaries take the
       // list-only path via either the `--list` flag or FERRITEST_LIST.
-      // `--tests` selects every test target while skipping doctests
-      // (which cannot hello and would only burn compile time).
+      // When no explicit `--test` targets were named, `--tests` selects
+      // every test target while skipping doctests (which cannot hello and
+      // would only burn compile time).
       CycleKind::List => {
         let mut cmd = super::base_test_command(&self.args, cli::TestRunner::Cargo);
-        cmd.arg("--tests");
+        if self.args.tests.is_empty() {
+          cmd.arg("--tests");
+        }
         cmd.arg("--").arg("--list");
         cmd.env(ui_wire::LIST_ENV, "1");
         cmd
       },
       CycleKind::Run => {
-        let mut cmd = super::base_test_command(&self.args, cli::TestRunner::Cargo);
+        // Target filters are supplied by `scope.binaries` below so clicking
+        // one test never runs sibling `--test` targets.
+        let mut cmd = super::build_base_test_command(&self.args, cli::TestRunner::Cargo, false);
         cmd.env_remove(ui_wire::LIST_ENV);
         cmd
       },
@@ -389,6 +394,111 @@ fn handle_wire_message(
   }
 }
 
+#[cfg(unix)]
+#[expect(
+  clippy::unused_async,
+  reason = "matches the Windows `bind_ui_listener` signature, which awaits `TcpListener::bind`"
+)]
+async fn bind_ui_listener() -> anyhow::Result<(PathBuf, UiListener)> {
+  let sock_path = std::env::temp_dir().join(format!("ferridriver-ui-{}.sock", std::process::id()));
+  let _ = std::fs::remove_file(&sock_path);
+  let listener = tokio::net::UnixListener::bind(&sock_path)
+    .map_err(|e| anyhow::anyhow!("bind UI socket {}: {e}", sock_path.display()))?;
+  Ok((sock_path, listener))
+}
+
+// Windows has no Unix sockets in std; the harnesses connect to loopback.
+#[cfg(windows)]
+async fn bind_ui_listener() -> anyhow::Result<(PathBuf, UiListener)> {
+  let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    .await
+    .map_err(|e| anyhow::anyhow!("bind UI socket: {e}"))?;
+  Ok((PathBuf::from(listener.local_addr()?.to_string()), listener))
+}
+
+fn finish_cycle(finished: &Cycle, ok: bool, sidebar: &mut Sidebar, state: &UiState) {
+  match finished.kind {
+    CycleKind::List => {
+      // A failed list cycle (compile error) produced no hellos —
+      // pruning would wipe the sidebar, so keep the last one.
+      if ok {
+        sidebar.prune_missing();
+      }
+      state.publish_test_list_message(sidebar.combined());
+    },
+    CycleKind::Run => {
+      let total = finished.passed + finished.failed + finished.skipped + finished.flaky;
+      state.publish_wire_event(&serde_json::json!({
+        "type": "runFinished",
+        "totals": {
+          "total": total,
+          "passed": finished.passed,
+          "failed": finished.failed,
+          "skipped": finished.skipped,
+          "flaky": finished.flaky,
+          "durationMs": u64::try_from(finished.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        },
+      }));
+    },
+  }
+  state.set_watch_status("idle");
+}
+
+fn start_queued_command(
+  command: &UiCommand,
+  sidebar: &mut Sidebar,
+  failed: &BTreeSet<String>,
+  workers: u32,
+  state: &UiState,
+  spawner: &mut CycleSpawner,
+) -> Option<Cycle> {
+  if *command == UiCommand::Stop {
+    return None;
+  }
+  let scope = plan_run(command, sidebar, failed)?;
+  state.set_watch_status("running");
+  state.publish_wire_event(&serde_json::json!({
+    "type": "runStarted",
+    "totalTests": scope.planned,
+    "workers": workers,
+  }));
+  sidebar.hellos_this_cycle.clear();
+  match spawner.spawn(CycleKind::Run, Some(scope)) {
+    Ok(started) => Some(started),
+    Err(e) => {
+      crate::ui::stderrln!("Failed to spawn test cycle: {e}");
+      state.set_watch_status("idle");
+      None
+    },
+  }
+}
+
+fn start_list_cycle(sidebar: &mut Sidebar, state: &UiState, spawner: &mut CycleSpawner) -> Option<Cycle> {
+  state.set_watch_status("running");
+  sidebar.hellos_this_cycle.clear();
+  match spawner.spawn(CycleKind::List, None) {
+    Ok(started) => Some(started),
+    Err(e) => {
+      crate::ui::stderrln!("Failed to spawn list cycle: {e}");
+      state.set_watch_status("idle");
+      None
+    },
+  }
+}
+
+fn handle_ui_command(command: UiCommand, cycle: &mut Option<Cycle>, queued: &mut VecDeque<UiCommand>, state: &UiState) {
+  if command == UiCommand::Stop {
+    if let Some(current) = cycle.take() {
+      kill_process_group(current.pid);
+      queued.clear();
+      state.publish_run_cancelled();
+      state.set_watch_status("idle");
+    }
+  } else if !queued.contains(&command) {
+    queued.push_back(command);
+  }
+}
+
 pub(crate) async fn run(config: FerridriverConfig, args: cli::RustTestArgs) -> anyhow::Result<()> {
   if matches!(args.runner, Some(cli::TestRunner::Nextest)) {
     anyhow::bail!(
@@ -396,14 +506,7 @@ pub(crate) async fn run(config: FerridriverConfig, args: cli::RustTestArgs) -> a
        them (it sees zero tests via libtest --list). Drop --runner nextest."
     );
   }
-  let overrides = ferridriver_test::config::CliOverrides {
-    headless_override: args.windows.headless_override(),
-    backend: args.backend.clone(),
-    workers: args.workers.map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
-    tag: args.tag.clone(),
-    retries: args.retries,
-    ..Default::default()
-  };
+  let overrides = super::cli_overrides(&args, cli::TestRunner::Cargo);
   let test_config = ferridriver_test::config::resolve_config_from(*config.test, &overrides)
     .map_err(|e| anyhow::anyhow!("config error: {e}"))?;
   // Stop kills cycles with SIGKILL, so their trace spools never drop;
@@ -417,42 +520,27 @@ pub(crate) async fn run(config: FerridriverConfig, args: cli::RustTestArgs) -> a
   };
   std::fs::create_dir_all(&artifacts_root)?;
 
-  let server = UiServer::start(artifacts_root.clone(), args.ui_port)
-    .await
-    .map_err(|e| anyhow::anyhow!("start UI server: {e}"))?;
   let UiServer {
     addr,
     state,
     mut commands,
-  } = server;
+  } = UiServer::start(artifacts_root.clone(), args.ui_port)
+    .await
+    .map_err(|e| anyhow::anyhow!("start UI server: {e}"))?;
   crate::ui::stdoutln!("\n  ferridriver UI mode\n\n  http://{addr}\n");
 
   let ids_path = std::env::temp_dir().join(format!("ferridriver-ui-{}.ids", std::process::id()));
-  #[cfg(unix)]
-  let (sock_path, listener) = {
-    let sock_path = std::env::temp_dir().join(format!("ferridriver-ui-{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&sock_path);
-    let listener = tokio::net::UnixListener::bind(&sock_path)
-      .map_err(|e| anyhow::anyhow!("bind UI socket {}: {e}", sock_path.display()))?;
-    (sock_path, listener)
-  };
-  // Windows has no Unix sockets in std; the harnesses connect to loopback.
-  #[cfg(windows)]
-  let (sock_path, listener) = {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-      .await
-      .map_err(|e| anyhow::anyhow!("bind UI socket: {e}"))?;
-    (PathBuf::from(listener.local_addr()?.to_string()), listener)
-  };
+  let (sock_path, listener) = bind_ui_listener().await?;
   let _scratch_cleanup = ScratchCleanup(vec![sock_path.clone(), ids_path.clone()]);
   let (wire_tx, mut wire_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
   tokio::spawn(accept_harness_connections(listener, wire_tx));
 
-  // Watch sources: any .rs edit can affect any test in the crate graph,
-  // so changes refresh the sidebar via a list cycle (which recompiles);
-  // re-running is left to an explicit UI command, matching Playwright's
-  // default (watch off).
-  let watcher = ferridriver_test::watch::FileWatcher::new(&cwd, &["**/*.rs".to_string()], &test_config.test_ignore)
+  // Watch sources and config: any `.rs`, `ferridriver.toml`, or `Cargo.toml`
+  // edit can affect any test in the crate graph, so changes refresh the
+  // sidebar via a list cycle (which recompiles); re-running is left to an
+  // explicit UI command, matching Playwright's default (watch off).
+  let globs = super::watch_globs(&args);
+  let watcher = ferridriver_test::watch::FileWatcher::new(&cwd, &globs, &test_config.test_ignore)
     .map_err(|e| anyhow::anyhow!("start file watcher: {e}"))?;
 
   let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, bool)>();
@@ -480,37 +568,12 @@ pub(crate) async fn run(config: FerridriverConfig, args: cli::RustTestArgs) -> a
   loop {
     if cycle.is_none() {
       if let Some(command) = queued.pop_front() {
-        if command != UiCommand::Stop
-          && let Some(scope) = plan_run(&command, &sidebar, &failed)
-        {
-          state.set_watch_status("running");
-          state.publish_wire_event(&serde_json::json!({
-            "type": "runStarted",
-            "totalTests": scope.planned,
-            "workers": workers,
-          }));
-          sidebar.hellos_this_cycle.clear();
-          match spawner.spawn(CycleKind::Run, Some(scope)) {
-            Ok(started) => cycle = Some(started),
-            Err(e) => {
-              crate::ui::stderrln!("Failed to spawn test cycle: {e}");
-              state.set_watch_status("idle");
-            },
-          }
-        }
+        cycle = start_queued_command(&command, &mut sidebar, &failed, workers, &state, &mut spawner);
         continue;
       }
       if refresh_pending {
         refresh_pending = false;
-        state.set_watch_status("running");
-        sidebar.hellos_this_cycle.clear();
-        match spawner.spawn(CycleKind::List, None) {
-          Ok(started) => cycle = Some(started),
-          Err(e) => {
-            crate::ui::stderrln!("Failed to spawn list cycle: {e}");
-            state.set_watch_status("idle");
-          },
-        }
+        cycle = start_list_cycle(&mut sidebar, &state, &mut spawner);
         continue;
       }
     }
@@ -528,34 +591,9 @@ pub(crate) async fn run(config: FerridriverConfig, args: cli::RustTestArgs) -> a
         let Some((generation, ok)) = done else { break };
         // Stale completions (a cycle Stop already killed and dropped)
         // are ignored; only the live cycle's exit ends the run.
-        let Some(finished) = cycle.take_if(|c| c.generation == generation) else {
-          continue;
-        };
-        match finished.kind {
-          CycleKind::List => {
-            // A failed list cycle (compile error) produced no hellos —
-            // pruning would wipe the sidebar, so keep the last one.
-            if ok {
-              sidebar.prune_missing();
-            }
-            state.publish_test_list_message(sidebar.combined());
-          },
-          CycleKind::Run => {
-            let total = finished.passed + finished.failed + finished.skipped + finished.flaky;
-            state.publish_wire_event(&serde_json::json!({
-              "type": "runFinished",
-              "totals": {
-                "total": total,
-                "passed": finished.passed,
-                "failed": finished.failed,
-                "skipped": finished.skipped,
-                "flaky": finished.flaky,
-                "durationMs": u64::try_from(finished.started.elapsed().as_millis()).unwrap_or(u64::MAX),
-              },
-            }));
-          },
+        if let Some(finished) = cycle.take_if(|c| c.generation == generation) {
+          finish_cycle(&finished, ok, &mut sidebar, &state);
         }
-        state.set_watch_status("idle");
       }
 
       change = watcher.recv() => {
@@ -566,16 +604,7 @@ pub(crate) async fn run(config: FerridriverConfig, args: cli::RustTestArgs) -> a
 
       command = commands.recv() => {
         let Some(command) = command else { break };
-        if command == UiCommand::Stop {
-          if let Some(current) = cycle.take() {
-            kill_process_group(current.pid);
-            queued.clear();
-            state.publish_run_cancelled();
-            state.set_watch_status("idle");
-          }
-        } else if !queued.contains(&command) {
-          queued.push_back(command);
-        }
+        handle_ui_command(command, &mut cycle, &mut queued, &state);
       }
     }
   }

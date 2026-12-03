@@ -690,13 +690,7 @@ pub fn parse_file(path: &Path) -> anyhow::Result<Value> {
 
   let value: Value = match ext.as_str() {
     "toml" => toml::from_str(&content).map_err(|e| anyhow::anyhow!("invalid TOML config {}: {e}", path.display()))?,
-    "yaml" | "yml" => {
-      // YAML 1.2 booleans only: `trace: on` names a mode, not `true`.
-      let mut options = serde_saphyr::Options::default();
-      options.strict_booleans = true;
-      serde_saphyr::from_str_with_options(&content, options)
-        .map_err(|e| anyhow::anyhow!("invalid YAML config {}: {e}", path.display()))?
-    },
+    "yaml" | "yml" => parse_yaml(&content, path)?,
     "json" => {
       serde_json::from_str(&content).map_err(|e| anyhow::anyhow!("invalid JSON config {}: {e}", path.display()))?
     },
@@ -713,6 +707,24 @@ pub fn parse_file(path: &Path) -> anyhow::Result<Value> {
   } else {
     value
   })
+}
+
+#[cfg(feature = "yaml")]
+fn parse_yaml(content: &str, path: &Path) -> anyhow::Result<Value> {
+  // YAML 1.2 booleans only: `trace: on` names a mode, not `true`.
+  let mut options = serde_saphyr::Options::default();
+  options.strict_booleans = true;
+  serde_saphyr::from_str_with_options(content, options)
+    .map_err(|e| anyhow::anyhow!("invalid YAML config {}: {e}", path.display()))
+}
+
+#[cfg(not(feature = "yaml"))]
+fn parse_yaml(_content: &str, path: &Path) -> anyhow::Result<Value> {
+  anyhow::bail!(
+    "YAML config {} requires the `yaml` feature on `ferridriver-config` \
+     (enable `features = [\"yaml\"]`, or use `.toml` / `.json`)",
+    path.display()
+  )
 }
 
 /// Remove the `extends` key and return the files it names, resolved

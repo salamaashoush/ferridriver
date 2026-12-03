@@ -6,20 +6,27 @@
 //! servers alike.
 
 use std::fmt::Write as _;
+#[cfg(feature = "ui-server")]
 use std::net::SocketAddr;
+#[cfg(feature = "ui-server")]
 use std::path::PathBuf;
 
+#[cfg(feature = "ui-server")]
 use axum::Router;
+#[cfg(feature = "ui-server")]
 use tower_http::cors::CorsLayer;
+#[cfg(feature = "ui-server")]
 use tower_http::services::{ServeDir, ServeFile};
 
 /// Static-directory web server backing `webServer.staticDir`.
+#[cfg(feature = "ui-server")]
 pub struct TestServer {
   addr: SocketAddr,
   shutdown_tx: tokio::sync::oneshot::Sender<()>,
   handle: tokio::task::JoinHandle<()>,
 }
 
+#[cfg(feature = "ui-server")]
 impl TestServer {
   /// Start from a `WebServerConfig`.
   ///
@@ -87,11 +94,15 @@ pub struct WebServerManager {
 }
 
 enum RunningServer {
+  #[cfg(feature = "ui-server")]
   Static(Box<StaticEntry>),
   Command(Box<CommandEntry>),
-  Reused { url: String },
+  Reused {
+    url: String,
+  },
 }
 
+#[cfg(feature = "ui-server")]
 struct StaticEntry {
   server: TestServer,
   name: String,
@@ -131,6 +142,7 @@ impl WebServerManager {
   #[must_use]
   pub fn first_url(&self) -> Option<String> {
     self.servers.first().map(|s| match s {
+      #[cfg(feature = "ui-server")]
       RunningServer::Static(entry) => entry.server.url(),
       RunningServer::Command(entry) => entry.url.clone(),
       RunningServer::Reused { url } => url.clone(),
@@ -146,6 +158,7 @@ impl WebServerManager {
     for server in self.servers {
       match server {
         RunningServer::Reused { .. } => {},
+        #[cfg(feature = "ui-server")]
         RunningServer::Static(entry) => {
           let StaticEntry { server, name } = *entry;
           tracing::info!(name = %name, "[{name}] Stopping static server");
@@ -177,9 +190,20 @@ async fn start_server(config: &crate::config::WebServerConfig) -> ferridriver::e
         format!("{dir:?} is not a directory; build the app first"),
       ));
     }
-    let server = TestServer::start_with_options(PathBuf::from(dir), config.port, config.spa).await?;
-    tracing::info!(name = %name, "[{name}] Static server ready at {} (serving {})", server.url(), dir);
-    return Ok(RunningServer::Static(Box::new(StaticEntry { server, name })));
+    #[cfg(feature = "ui-server")]
+    {
+      let server = TestServer::start_with_options(PathBuf::from(dir), config.port, config.spa).await?;
+      tracing::info!(name = %name, "[{name}] Static server ready at {} (serving {})", server.url(), dir);
+      return Ok(RunningServer::Static(Box::new(StaticEntry { server, name })));
+    }
+    #[cfg(not(feature = "ui-server"))]
+    {
+      return Err(ferridriver::FerriError::invalid_argument(
+        "webServer.staticDir",
+        "webServer.staticDir requires the `ui-server` feature on `ferridriver-test` \
+         (enable `features = [\"ui-server\"]` or `features = [\"full\"]`)",
+      ));
+    }
   }
   let command = config.command.as_deref().ok_or_else(|| {
     ferridriver::FerriError::invalid_argument(
@@ -490,17 +514,41 @@ fn drain_output(
   });
 }
 
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Readiness-probe HTTP client.
+///
+/// Uses a direct `tokio::net::TcpStream` HTTP/1.1 `GET` probe for `http://`
+/// URLs and lazily falls back to [`ferridriver::http_client::HttpClient`] for
+/// `https://` URLs.
+#[derive(Clone)]
+pub struct ProbeClient {
+  ignore_https_errors: bool,
+  https_client: std::sync::Arc<std::sync::OnceLock<ferridriver::http_client::HttpClient>>,
+}
+
+impl ProbeClient {
+  fn https_client(&self) -> &ferridriver::http_client::HttpClient {
+    self.https_client.get_or_init(|| {
+      ferridriver::http_client::HttpClient::new(ferridriver::http_client::HttpClientOptions {
+        timeout: Some(PROBE_TIMEOUT),
+        ignore_https_errors: self.ignore_https_errors,
+        ..Default::default()
+      })
+    })
+  }
+}
+
 /// Build the readiness-probe HTTP client, optionally accepting
 /// invalid TLS certs when the user passed `ignoreHTTPSErrors: true`
 /// on the `webServer` entry. A short request timeout keeps the probe
 /// non-blocking under the logarithmic backoff loop.
 #[must_use]
-pub fn build_probe_client(ignore_https_errors: bool) -> reqwest::Client {
-  reqwest::Client::builder()
-    .danger_accept_invalid_certs(ignore_https_errors)
-    .timeout(std::time::Duration::from_secs(5))
-    .build()
-    .unwrap_or_else(|_| reqwest::Client::new())
+pub fn build_probe_client(ignore_https_errors: bool) -> ProbeClient {
+  ProbeClient {
+    ignore_https_errors,
+    https_client: std::sync::Arc::new(std::sync::OnceLock::new()),
+  }
 }
 
 /// Single readiness check via HTTP GET. Mirrors Playwright's
@@ -510,7 +558,7 @@ pub async fn http_probe(url: &str, ignore_https_errors: bool) -> bool {
   http_probe_with_client(&build_probe_client(ignore_https_errors), url).await
 }
 
-async fn http_probe_with_client(client: &reqwest::Client, url: &str) -> bool {
+async fn http_probe_with_client(client: &ProbeClient, url: &str) -> bool {
   match probe_status(client, url).await {
     Some(s) if (200..404).contains(&s) => true,
     Some(404) => {
@@ -526,16 +574,67 @@ async fn http_probe_with_client(client: &reqwest::Client, url: &str) -> bool {
   }
 }
 
-async fn probe_status(client: &reqwest::Client, url: &str) -> Option<u16> {
-  match client.get(url).send().await {
-    Ok(resp) => Some(resp.status().as_u16()),
-    Err(_) => None,
+async fn probe_status(client: &ProbeClient, url: &str) -> Option<u16> {
+  let parsed = url::Url::parse(url).ok()?;
+  match parsed.scheme() {
+    "http" => tokio::time::timeout(PROBE_TIMEOUT, tcp_http_probe(&parsed))
+      .await
+      .ok()?,
+    "https" => client.https_client().get(url).await.ok().map(|resp| resp.status()),
+    _ => None,
   }
+}
+
+async fn tcp_http_probe(parsed: &url::Url) -> Option<u16> {
+  use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+
+  let port = parsed.port_or_known_default()?;
+  let host = parsed.host()?;
+  let (mut stream, host_authority) = match host {
+    url::Host::Ipv4(ip) => (tokio::net::TcpStream::connect((ip, port)).await.ok()?, ip.to_string()),
+    url::Host::Ipv6(ip) => (
+      tokio::net::TcpStream::connect((ip, port)).await.ok()?,
+      format!("[{ip}]"),
+    ),
+    url::Host::Domain(domain) => (
+      tokio::net::TcpStream::connect((domain, port)).await.ok()?,
+      domain.to_string(),
+    ),
+  };
+  let host_header = match parsed.port() {
+    Some(explicit) => format!("{host_authority}:{explicit}"),
+    None => host_authority,
+  };
+  let mut target = parsed.path().to_string();
+  if target.is_empty() {
+    target.push('/');
+  }
+  if let Some(query) = parsed.query() {
+    target.push('?');
+    target.push_str(query);
+  }
+  let request = format!(
+    "GET {target} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nUser-Agent: ferridriver-probe\r\n\r\n"
+  );
+  stream.write_all(request.as_bytes()).await.ok()?;
+  stream.flush().await.ok()?;
+
+  let mut reader = tokio::io::BufReader::new(stream.take(1024));
+  let mut status_line = Vec::new();
+  let n = reader.read_until(b'\n', &mut status_line).await.ok()?;
+  if n == 0 {
+    return None;
+  }
+  let line = std::str::from_utf8(&status_line).ok()?;
+  if !line.starts_with("HTTP/") {
+    return None;
+  }
+  line.split_ascii_whitespace().nth(1)?.parse::<u16>().ok()
 }
 
 /// Wait for a URL to become reachable with logarithmic backoff (matching Playwright).
 async fn wait_for_url(
-  client: &reqwest::Client,
+  client: &ProbeClient,
   url: &str,
   deadline: tokio::time::Instant,
   timeout_ms: u64,
@@ -710,5 +809,53 @@ while True:
         "the server outlived stop (graceful: {graceful:?})"
       );
     }
+  }
+}
+
+#[cfg(test)]
+mod probe_tests {
+  use super::http_probe;
+  use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+  async fn spawn_http_stub(handler: impl Fn(&str) -> &'static [u8] + Send + Sync + 'static) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let handler = std::sync::Arc::new(handler);
+    tokio::spawn(async move {
+      while let Ok((mut stream, _)) = listener.accept().await {
+        let handler = std::sync::Arc::clone(&handler);
+        tokio::spawn(async move {
+          let mut reader = BufReader::new(&mut stream);
+          let mut req_line = String::new();
+          let _ = reader.read_line(&mut req_line).await;
+          let path = req_line.split_ascii_whitespace().nth(1).unwrap_or("/");
+          let resp = handler(path);
+          let _ = stream.write_all(resp).await;
+          let _ = stream.shutdown().await;
+        });
+      }
+    });
+    format!("http://{addr}")
+  }
+
+  #[tokio::test]
+  async fn tcp_http_probe_handles_ok_redirect_spa_fallback_and_errors() {
+    let base = spawn_http_stub(|path| match path {
+      "/ok" => b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+      "/redirect" => b"HTTP/1.1 302 Found\r\nLocation: /ok\r\nConnection: close\r\n\r\n",
+      "/spa/index.html" => b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhtml",
+      "/unavailable" => b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n",
+      "/garbage" => b"NOT_HTTP\r\n",
+      _ => b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n",
+    })
+    .await;
+
+    assert!(http_probe(&format!("{base}/ok"), false).await);
+    assert!(http_probe(&format!("{base}/redirect"), false).await);
+    assert!(http_probe(&format!("{base}/spa"), false).await);
+    assert!(!http_probe(&format!("{base}/missing"), false).await);
+    assert!(!http_probe(&format!("{base}/unavailable"), false).await);
+    assert!(!http_probe(&format!("{base}/garbage"), false).await);
+    assert!(!http_probe("http://127.0.0.1:1/unreachable", false).await);
   }
 }

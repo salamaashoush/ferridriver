@@ -197,6 +197,7 @@ pub struct ErrorLocation {
 pub fn parse_error_location(stack: &str) -> Option<ErrorLocation> {
   for line in stack.lines() {
     let line = line.trim();
+    let line = line.strip_prefix("panicked at ").map_or(line, str::trim);
     let candidate = line
       .strip_prefix("at ")
       .map_or(line, str::trim)
@@ -661,17 +662,28 @@ pub fn format_error(screen: Screen, failure: &TestFailure) -> String {
 }
 
 /// Colorize one line of an assertion body: `Expected:`/`Received:`/`Diff:`
-/// labels, and the `-`/`+` markers of a unified diff.
+/// (and web-assertion labels `Expected substring:`, `Expected pattern:`,
+/// `Received string:`, `Locator:`, `Page URL:`), and the `-`/`+` markers
+/// of a unified diff at column 0. Indented `Call log:` bullets (`  - ...`)
+/// are left uncolored instead of being mistaken for diff deletions.
 #[must_use]
 pub fn style_diff_line(screen: Screen, line: &str) -> String {
   let trimmed = line.trim_start();
-  if trimmed.starts_with("Expected:") || trimmed.starts_with("Received:") || trimmed.starts_with("Diff:") {
+  if trimmed.starts_with("Expected:")
+    || trimmed.starts_with("Expected substring:")
+    || trimmed.starts_with("Expected pattern:")
+    || trimmed.starts_with("Received:")
+    || trimmed.starts_with("Received string:")
+    || trimmed.starts_with("Diff:")
+    || trimmed.starts_with("Locator:")
+    || trimmed.starts_with("Page URL:")
+  {
     return screen.paint(line, console::Style::new().bold().cyan());
   }
-  if trimmed.starts_with('-') && !trimmed.starts_with("--") {
+  if line.starts_with('-') && !line.starts_with("--") {
     return screen.red(line);
   }
-  if trimmed.starts_with('+') && !trimmed.starts_with("++") {
+  if line.starts_with('+') && !line.starts_with("++") {
     return screen.green(line);
   }
   line.to_string()
@@ -1202,5 +1214,46 @@ mod tests {
       "junit.xml",
     );
     assert_eq!(path, PathBuf::from("/out/junit.xml"));
+  }
+
+  #[test]
+  fn error_location_strips_panicked_at_prefix() {
+    let loc = parse_error_location("panicked at tests/login.rs:42:9\nstack backtrace:");
+    assert_eq!(
+      loc,
+      Some(ErrorLocation {
+        file: "tests/login.rs".into(),
+        line: 42,
+        column: 9
+      })
+    );
+  }
+
+  #[test]
+  fn style_diff_line_does_not_paint_call_log_bullets_red_and_styles_web_labels() {
+    let screen = Screen {
+      colors: true,
+      width: 100,
+    };
+    let bullet = style_diff_line(screen, "  - Expect \"toHaveText\" with timeout 5000ms");
+    assert_eq!(bullet, "  - Expect \"toHaveText\" with timeout 5000ms");
+    let nested = style_diff_line(screen, "    - waiting for locator('h1')");
+    assert_eq!(nested, "    - waiting for locator('h1')");
+
+    let deletion = style_diff_line(screen, "- Expected  - 1");
+    assert_ne!(
+      deletion, "- Expected  - 1",
+      "diff deletion at column 0 should be styled red"
+    );
+
+    for label in [
+      "Expected substring: \"foo\"",
+      "Expected pattern: /foo/",
+      "Received string: \"bar\"",
+      "Locator: locator('h1')",
+      "Page URL: http://127.0.0.1:8080/",
+    ] {
+      assert_ne!(style_diff_line(screen, label), label, "should style {label}");
+    }
   }
 }

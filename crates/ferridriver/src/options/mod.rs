@@ -806,13 +806,26 @@ impl From<(f64, f64)> for Point {
 }
 
 /// Milliseconds accepted by action-builder timeout/delay setters. Converts
-/// from a bare `u64` (ms, Playwright convention) or a [`std::time::Duration`].
+/// from a bare integer (`u64`, `u32`, `i32` with negatives clamped to `0`) or
+/// a [`std::time::Duration`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimeoutMs(pub u64);
 
 impl From<u64> for TimeoutMs {
   fn from(ms: u64) -> Self {
     Self(ms)
+  }
+}
+
+impl From<u32> for TimeoutMs {
+  fn from(ms: u32) -> Self {
+    Self(u64::from(ms))
+  }
+}
+
+impl From<i32> for TimeoutMs {
+  fn from(ms: i32) -> Self {
+    Self(u64::try_from(ms).unwrap_or(0))
   }
 }
 
@@ -1016,3 +1029,86 @@ pub use launch::{
   ConnectOverCdpOptions, GotoOptions, IgnoreDefaultArgs, InstanceOverrides, LaunchOptions,
   LaunchPersistentContextOptions, LaunchPlan, RecordVideoOptions, VideoSize, construct_url_with_base,
 };
+
+#[cfg(test)]
+mod ergonomics_tests {
+  use super::*;
+
+  #[test]
+  fn timeout_ms_accepts_untyped_u32_i32_u64_and_clamps_negatives() {
+    assert_eq!(TimeoutMs::from(2_000), TimeoutMs(2_000));
+    assert_eq!(TimeoutMs::from(2_000u32), TimeoutMs(2_000));
+    assert_eq!(TimeoutMs::from(2_000u64), TimeoutMs(2_000));
+    assert_eq!(TimeoutMs::from(-500i32), TimeoutMs(0));
+    assert_eq!(TimeoutMs::from(std::time::Duration::from_secs(3)), TimeoutMs(3_000));
+  }
+
+  #[test]
+  fn polling_accepts_untyped_u32_i32_and_clamps_negatives() {
+    assert_eq!(Polling::from(50), Polling::Interval(50));
+    assert_eq!(Polling::from(50u32), Polling::Interval(50));
+    assert_eq!(Polling::from(50u64), Polling::Interval(50));
+    assert_eq!(Polling::from(-10i32), Polling::Interval(0));
+  }
+
+  #[test]
+  fn viewport_option_converts_from_tuple_and_config() {
+    assert_eq!(
+      ViewportOption::from((1280, 720)),
+      ViewportOption::Size {
+        width: 1280,
+        height: 720,
+      }
+    );
+    let cfg = ViewportConfig {
+      width: 800,
+      height: 600,
+      ..ViewportConfig::default()
+    };
+    assert_eq!(
+      ViewportOption::from(cfg),
+      ViewportOption::Size {
+        width: 800,
+        height: 600,
+      }
+    );
+  }
+
+  #[test]
+  fn storage_state_input_converts_from_paths_and_storage_state() {
+    assert!(matches!(
+      StorageStateInput::from("auth.json"),
+      StorageStateInput::Path(ref p) if p == std::path::Path::new("auth.json")
+    ));
+    assert!(matches!(
+      StorageStateInput::from(String::from("state.json")),
+      StorageStateInput::Path(ref p) if p == std::path::Path::new("state.json")
+    ));
+    assert!(matches!(
+      StorageStateInput::from(std::path::PathBuf::from("dir/state.json")),
+      StorageStateInput::Path(ref p) if p == std::path::Path::new("dir/state.json")
+    ));
+    let state = StorageState {
+      cookies: Vec::new(),
+      origins: Vec::new(),
+      credentials: None,
+    };
+    assert!(matches!(
+      StorageStateInput::from(&state),
+      StorageStateInput::Inline(ref v) if v.get("cookies").is_some()
+    ));
+    assert!(matches!(
+      StorageStateInput::from(state),
+      StorageStateInput::Inline(ref v) if v.get("origins").is_some()
+    ));
+  }
+
+  #[test]
+  fn media_override_converts_from_str_and_string() {
+    assert_eq!(MediaOverride::from("dark"), MediaOverride::Set("dark".to_owned()));
+    assert_eq!(
+      MediaOverride::from(String::from("print")),
+      MediaOverride::Set("print".to_owned())
+    );
+  }
+}
