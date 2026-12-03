@@ -1,7 +1,31 @@
 import * as path from 'node:path';
-import { defineConfig } from '@rspress/core';
+import { defineConfig, type RspressPlugin } from '@rspress/core';
 import { pluginLlms } from '@rspress/plugin-llms';
-import mermaid from 'rspress-plugin-mermaid';
+import { RemarkCodeBlockToGlobalComponentPluginFactory } from 'rspress-plugin-devkit';
+
+function ferridriverMermaidPlugin(): RspressPlugin {
+  const remarkMermaid = new RemarkCodeBlockToGlobalComponentPluginFactory({
+    components: [
+      {
+        lang: 'mermaid',
+        componentPath: path.join(
+          __dirname,
+          'theme/components/FerridriverMermaid.tsx',
+        ),
+        childrenProvider: () => [],
+        propsProvider: (code: string) => ({ code }),
+      },
+    ],
+  });
+  return {
+    name: 'ferridriver-mermaid',
+    markdown: {
+      remarkPlugins: [remarkMermaid.remarkPlugin],
+      globalComponents: remarkMermaid.mdxComponents,
+    },
+    builderConfig: remarkMermaid.builderConfig,
+  };
+}
 
 const SITE_URL = 'https://salamaashoush.github.io/ferridriver';
 const OG_IMAGE = `${SITE_URL}/og.png`;
@@ -21,7 +45,7 @@ export default defineConfig({
   },
   logoText: '',
   plugins: [
-    mermaid(),
+    ferridriverMermaidPlugin(),
     pluginLlms({
       exclude: ({ page }) => page.routePath === '/',
       mdFiles: { mdxToMd: true },

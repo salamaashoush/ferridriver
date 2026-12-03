@@ -15,15 +15,12 @@ This page explains the shared mental model across Rust, TypeScript, and BDD. For
 
 ```mermaid
 flowchart TB
-  G["Global pool\nshared once across all workers"] --> W["Worker pool\none per worker, inherits Global"]
-  W --> T["Test pool\none per test, inherits Worker"]
+  G["Global pool<br/>shared once across all workers"] --> W["Worker pool<br/>one per worker, inherits Global"]
+  W --> T["Test pool<br/>one per test, inherits Worker"]
 
-  classDef global fill:#ede9fe,stroke:#6d28d9,color:#1e1b4b
-  classDef worker fill:#fef3c7,stroke:#b45309,color:#1c1917
-  classDef test fill:#dcfce7,stroke:#15803d,color:#052e16
-  class G global
-  class W worker
-  class T test
+  class G fdAmber
+  class W fdCopper
+  class T fdEmerald
 ```
 
 - **`Global`** — instantiated at most once per run and shared across every worker (e.g., an in-process `AppServer` or a migrated test container). Torn down after all workers finish.

@@ -19,16 +19,18 @@ All five call directly into the Rust core (`Page`, `BrowserContext`, `Locator`, 
 
 ## Pipeline (compile once, run many)
 
-```text title="pipeline"
-source files (.js / .ts / .mjs / .tsx / ...)
-        │
-        ▼  Oxc / ferrijs-bundle (TypeScript + node_modules module graph, ESM)
-        │
-        ▼  QuickJS bytecode (in-memory + ABI-tagged disk cache)
-        │
-        ▼  Module::load per session VM (no re-parse, imports pre-resolved)
-        │
-        ▼  Top-level Given() / defineTool() / defineFixtures() register into Rust
+```mermaid
+flowchart TB
+  SRC["Source files<br/>.js · .ts · .mjs · .tsx"] --> BUNDLE["Oxc / ferrijs-bundle<br/>TypeScript + node_modules module graph (ESM)"]
+  BUNDLE --> BC["QuickJS bytecode<br/>in-memory + ABI-tagged disk cache"]
+  BC --> LOAD["Module::load per session VM<br/>no re-parse · imports pre-resolved"]
+  LOAD --> REG["Rust host registration<br/>Given() · defineTool() · defineFixtures()"]
+
+  class SRC fdSlate
+  class BUNDLE fdCopper
+  class BC fdAmber
+  class LOAD fdCopper
+  class REG fdEmerald
 ```
 
 - **Full TypeScript and ESM imports.** Relative imports (`import './helpers.ts'`), npm dependencies, `import { defineTool, bdd } from 'ferridriver'`, `@ferridriver/test`, and `@cucumber/cucumber` are resolved and transformed automatically by Oxc (`oxc_parser`, `oxc_transformer`, `oxc_resolver`, `oxc_codegen`).

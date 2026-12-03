@@ -11,35 +11,35 @@ ferridriver is a single Rust engine wrapped in multiple frontends. The Rust test
 
 ```mermaid
 flowchart TB
-  N["@ferridriver/node\n(NAPI-RS for Node / Bun)"]
+  N["@ferridriver/node<br/>(NAPI-RS for Node / Bun)"]
 
   subgraph Frontends [CLI & Test Frontends]
-    CLI["ferridriver-cli\n(init · test · rust-test · bdd · run · mcp · codegen · trace · install)"]
-    TJS["ferridriver-testjs\n(Playwright-style TS specs)"]
-    TEST["ferridriver-test\n(TestRunner · workers · fixtures · reporters)"]
-    BDD["ferridriver-bdd\n(Gherkin parser & executor)"]
-    EX["ferridriver-expect\n(68+ Rust matchers)"]
-    MCP["ferridriver-mcp\n(13 tools + WebMCP)"]
-    CG["ferridriver-codegen\n(recorder & emitters)"]
-    VW["ferridriver-viewer\n(embedded trace viewer & UI mode)"]
-    SCR["ferridriver-script\n(embedded QuickJS: TS specs · BDD · run_script · extensions)"]
+    CLI["ferridriver-cli<br/>(init · test · rust-test · bdd · run · mcp · codegen · trace · install)"]
+    TJS["ferridriver-testjs<br/>(Playwright-style TS specs)"]
+    TEST["ferridriver-test<br/>(TestRunner · workers · fixtures · reporters)"]
+    BDD["ferridriver-bdd<br/>(Gherkin parser & executor)"]
+    EX["ferridriver-expect<br/>(68+ Rust matchers)"]
+    MCP["ferridriver-mcp<br/>(13 tools + WebMCP)"]
+    CG["ferridriver-codegen<br/>(recorder & emitters)"]
+    VW["ferridriver-viewer<br/>(embedded trace viewer & UI mode)"]
+    SCR["ferridriver-script<br/>(embedded QuickJS: TS specs · BDD · run_script · extensions)"]
   end
 
   subgraph Analysis [Diagnostics & Audits]
-    PERF["ferridriver-perf\n(CWV · Lantern)"]
-    HEAP["ferridriver-heap\n(V8 heap snapshots)"]
-    AUD["ferridriver-audits\n(axe · security · SEO)"]
+    PERF["ferridriver-perf<br/>(CWV · Lantern)"]
+    HEAP["ferridriver-heap<br/>(V8 heap snapshots)"]
+    AUD["ferridriver-audits<br/>(axe · security · SEO)"]
   end
 
-  Core["ferridriver (core)\nBrowser · BrowserContext · Page · Frame · Locator · ElementHandle"]
+  Core["ferridriver (core)<br/>Browser · BrowserContext · Page · Frame · Locator · ElementHandle"]
 
   subgraph Backends [Wire Protocols & Mobile]
     direction LR
-    B1["CDP (pipe / ws)\nChromium · Headless Shell · Lightpanda"]
-    B2["WebKit Inspector\nPlaywright WebKit"]
-    B3["WebDriver BiDi\nFirefox · Safari · Ladybird · Chromium"]
-    B4["Classic WebDriver\nSafari · Ladybird · ChromeDriver"]
-    B5["Mobile\nferridriver-adb (Android/WebView) · iOS Simulator"]
+    B1["CDP (pipe / ws)<br/>Chromium · Headless Shell · Lightpanda"]
+    B2["WebKit Inspector<br/>Playwright WebKit"]
+    B3["WebDriver BiDi<br/>Firefox · Safari · Ladybird · Chromium"]
+    B4["Classic WebDriver<br/>Safari · Ladybird · ChromeDriver"]
+    B5["Mobile<br/>ferridriver-adb (Android/WebView) · iOS Simulator"]
   end
 
   N --> Core
@@ -69,14 +69,10 @@ flowchart TB
   Core --> B4
   Core --> B5
 
-  classDef rustLayer fill:#fef3c7,stroke:#b45309,color:#1c1917
-  classDef analysisLayer fill:#dbeafe,stroke:#1e40af,color:#0f172a
-  classDef coreLayer fill:#dcfce7,stroke:#15803d,color:#052e16
-  classDef backendLayer fill:#ede9fe,stroke:#6d28d9,color:#1e1b4b
-  class N,CLI,TJS,TEST,BDD,EX,MCP,CG,VW,SCR rustLayer
-  class PERF,HEAP,AUD analysisLayer
-  class Core coreLayer
-  class B1,B2,B3,B4,B5 backendLayer
+  class N,CLI,TJS,TEST,BDD,EX,MCP,CG,VW,SCR fdCopper
+  class PERF,HEAP,AUD fdAmber
+  class Core fdEmerald
+  class B1,B2,B3,B4,B5 fdSlate
 ```
 
 A Rust `#[ferritest]`, a TypeScript spec in `ferridriver test`, a Gherkin step in `ferridriver bdd`, an MCP `run_script` call, and a Node.js `page.locator(...).click()` all converge on the exact same `Page::click` in `ferridriver`.
@@ -104,30 +100,27 @@ Every test — Rust `#[ferritest]`, parameterized `#[ferritest_each]`, TypeScrip
 
 ```mermaid
 flowchart LR
-  plan["TestPlan\n(suites + tests)"] --> filter["filter\nshard · grep · tag · only · last-failed"]
-  filter --> dag["validate\nfixture DAG"]
-  dag --> setup["run\nglobal setup"]
-  setup --> disp(["Dispatcher\nMPMC work-stealing channel"])
+  plan["TestPlan<br/>(suites + tests)"] --> filter["filter<br/>shard · grep · tag · only · last-failed"]
+  filter --> dag["validate<br/>fixture DAG"]
+  dag --> setup["run<br/>global setup"]
+  setup --> disp(["Dispatcher<br/>MPMC work-stealing channel"])
 
-  disp --> W0["Worker 0\nBrowser"]
-  disp --> W1["Worker 1\nBrowser"]
-  disp --> W2["Worker 2\nBrowser"]
-  disp --> W3["Worker 3\nBrowser"]
+  disp --> W0["Worker 0<br/>Browser"]
+  disp --> W1["Worker 1<br/>Browser"]
+  disp --> W2["Worker 2<br/>Browser"]
+  disp --> W3["Worker 3<br/>Browser"]
 
-  W0 --> collect["collect results\n+ retry failed tests"]
+  W0 --> collect["collect results<br/>+ retry failed tests"]
   W1 --> collect
   W2 --> collect
   W3 --> collect
 
-  collect --> teardown["run\nglobal teardown"]
+  collect --> teardown["run<br/>global teardown"]
   teardown --> out["exit code"]
 
-  classDef stage fill:#fef3c7,stroke:#b45309,color:#1c1917
-  classDef worker fill:#dcfce7,stroke:#15803d,color:#052e16
-  classDef router fill:#ede9fe,stroke:#6d28d9,color:#1e1b4b
-  class plan,filter,dag,setup,collect,teardown,out stage
-  class W0,W1,W2,W3 worker
-  class disp router
+  class plan,filter,dag,setup,collect,teardown,out fdCopper
+  class W0,W1,W2,W3 fdEmerald
+  class disp fdAmber
 ```
 
 Key properties of this pipeline:

@@ -25,15 +25,12 @@ This page covers Rust's `#[fixture]` and hook macros. For Playwright-style `test
 
 ```mermaid
 flowchart TB
-  G["Global pool\nshared once across all workers"] --> W["Worker pool\none per worker"]
-  W --> T["Test pool\none per test"]
+  G["Global pool<br/>shared once across all workers"] --> W["Worker pool<br/>one per worker"]
+  W --> T["Test pool<br/>one per test"]
 
-  classDef global fill:#ede9fe,stroke:#6d28d9,color:#1e1b4b
-  classDef worker fill:#fef3c7,stroke:#b45309,color:#1c1917
-  classDef test fill:#dcfce7,stroke:#15803d,color:#052e16
-  class G global
-  class W worker
-  class T test
+  class G fdAmber
+  class W fdCopper
+  class T fdEmerald
 ```
 
 - **`Global` (`FixtureScope::Global`)**: Instantiated at most once per test run and shared across every worker (guarded by per-fixture setup locks so concurrent workers never initialize it twice). Torn down in LIFO order after all workers finish. Values can also be seeded before the run via `Harness::fixture("name", value)` or `Harness::fixture_arc("name", arc)`.
