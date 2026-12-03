@@ -225,7 +225,11 @@ impl McpServer {
           (None, None)
         };
 
-        let opts = AnalyzeOptions { preset, coverage: None };
+        let opts = AnalyzeOptions {
+          preset,
+          coverage: None,
+          ..Default::default()
+        };
         let report = Arc::new(
           ferridriver_perf::analyze_json_with_options(&raw_bytes, &opts)
             .map_err(|e| Self::err(format!("Failed to analyze performance trace: {e}")))?,

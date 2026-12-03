@@ -65,9 +65,13 @@ pub const MOBILE_REGULAR_3G: Throttling = Throttling {
 };
 
 /// A broadband desktop connection; no CPU slowdown.
+///
+/// With `cpu_slowdown_multiplier == 1.0`, `layout_task_multiplier` is `1.0`
+/// (matching Lighthouse's `Simulator`, which only applies `0.5` when CPU
+/// slowdown is active so desktop layout is never simulated faster than native).
 pub const DESKTOP_DENSE_4G: Throttling = Throttling {
   rtt_ms: 40.0,
   throughput_bps: 10.0 * 1024.0 * 1024.0,
   cpu_slowdown_multiplier: 1.0,
-  layout_task_multiplier: DEFAULT_LAYOUT_TASK_MULTIPLIER,
+  layout_task_multiplier: 1.0,
 };

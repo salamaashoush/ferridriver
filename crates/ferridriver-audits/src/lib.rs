@@ -416,7 +416,25 @@ fn audit_category(id: &str) -> Option<AuditCategory> {
   }
 }
 
-/// Lighthouse category weight and official documentation URL for each audit.
+/// Exact Lighthouse 13.7.0 `core/config/default-config.js` weight for
+/// `is-crawlable` (`93 / 23 = 4.043478260869565`).
+pub(crate) const LIGHTHOUSE_IS_CRAWLABLE_WEIGHT: f64 = 93.0 / 23.0;
+
+/// Exact Lighthouse 13.7.0 floating-point weight for an SEO audit.
+///
+/// Keeps [`AuditResult::weight`] as `u32` (`4` for `is-crawlable`) on the wire
+/// for backwards compatibility while matching Lighthouse 13.7.0 SEO scores to
+/// the exact integer.
+pub(crate) fn lighthouse_seo_weight(id: &str, wire_weight: u32) -> f64 {
+  if id == "is-crawlable" {
+    LIGHTHOUSE_IS_CRAWLABLE_WEIGHT
+  } else {
+    f64::from(wire_weight)
+  }
+}
+
+/// Lighthouse 13.7.0 (`core/config/default-config.js`) category weight and
+/// official documentation URL for each audit.
 fn audit_metadata(id: &str) -> (u32, Option<&'static str>) {
   match id {
     "doctype" => (
@@ -456,7 +474,7 @@ fn audit_metadata(id: &str) -> (u32, Option<&'static str>) {
       Some("https://developer.chrome.com/docs/lighthouse/best-practices/image-size-responsive/"),
     ),
     "paste-preventing-inputs" => (
-      1,
+      3,
       Some("https://developer.chrome.com/docs/lighthouse/best-practices/paste-preventing-inputs/"),
     ),
     "is-on-https" => (
@@ -476,7 +494,7 @@ fn audit_metadata(id: &str) -> (u32, Option<&'static str>) {
       Some("https://developer.chrome.com/docs/lighthouse/seo/http-status-code/"),
     ),
     "is-crawlable" => (
-      1,
+      4,
       Some("https://developer.chrome.com/docs/lighthouse/seo/is-crawlable/"),
     ),
     "robots-txt" => (1, Some("https://developer.chrome.com/docs/lighthouse/seo/robots-txt/")),
@@ -549,11 +567,7 @@ pub fn run_with_options(artifacts: &Artifacts, options: &PageQualityOptions) -> 
     }
   }
 
-  let scores = CategoryScores {
-    seo: weighted_binary_score(&evaluated, AuditCategory::Seo),
-    best_practices: weighted_binary_score(&evaluated, AuditCategory::BestPractices),
-    security: security_score(&evaluated),
-  };
+  let scores = compute_scores(&evaluated);
 
   let mut summary = PageQualitySummary::default();
   for audit in &evaluated {
@@ -581,6 +595,14 @@ pub fn run_with_options(artifacts: &Artifacts, options: &PageQualityOptions) -> 
   }
 }
 
+fn compute_scores(audits: &[AuditResult]) -> CategoryScores {
+  CategoryScores {
+    seo: weighted_binary_score(audits, AuditCategory::Seo),
+    best_practices: weighted_binary_score(audits, AuditCategory::BestPractices),
+    security: security_score(audits),
+  }
+}
+
 fn weighted_binary_score(audits: &[AuditResult], category: AuditCategory) -> Option<u8> {
   let mut weighted_sum = 0.0_f64;
   let mut total_weight = 0.0_f64;
@@ -591,7 +613,13 @@ fn weighted_binary_score(audits: &[AuditResult], category: AuditCategory) -> Opt
     let Some(score) = audit.score else {
       continue;
     };
-    let w = f64::from(audit.weight.max(1));
+    let w = match category {
+      AuditCategory::Seo => lighthouse_seo_weight(&audit.id, audit.weight),
+      AuditCategory::BestPractices => f64::from(audit.weight),
+    };
+    if w <= 0.0 {
+      continue;
+    }
     weighted_sum += w * score.clamp(0.0, 1.0);
     total_weight += w;
   }

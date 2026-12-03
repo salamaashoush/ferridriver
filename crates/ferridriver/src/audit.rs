@@ -36,11 +36,45 @@ use crate::page::Page;
 /// `SlowCSSSelector` insight.
 pub const BLINK_SELECTOR_STATS_CATEGORY: &str = "disabled-by-default-blink.debug";
 
+/// Exact Lighthouse 13.7.0 mobile emulated viewport (`412×823`, Moto G Power).
+pub const LIGHTHOUSE_MOBILE_VIEWPORT: (u32, u32) = (412, 823);
+
+/// Exact Lighthouse 13.7.0 mobile device scale factor (`1.75`).
+pub const LIGHTHOUSE_MOBILE_DEVICE_SCALE_FACTOR: f64 = 1.75;
+
+/// Exact Lighthouse 13.7.0 desktop emulated viewport (`1350×940`).
+pub const LIGHTHOUSE_DESKTOP_VIEWPORT: (u32, u32) = (1350, 940);
+
+/// Exact Lighthouse 13.7.0 desktop device scale factor (`1.0`).
+pub const LIGHTHOUSE_DESKTOP_DEVICE_SCALE_FACTOR: f64 = 1.0;
+
+/// Return the exact Lighthouse 13.7.0 viewport `(width, height)` for `preset`.
+#[must_use]
+pub const fn preset_viewport(preset: ScoringPreset) -> (u32, u32) {
+  match preset {
+    ScoringPreset::Mobile => LIGHTHOUSE_MOBILE_VIEWPORT,
+    ScoringPreset::Desktop => LIGHTHOUSE_DESKTOP_VIEWPORT,
+  }
+}
+
+/// Return the exact Lighthouse 13.7.0 device scale factor for `preset`.
+#[must_use]
+pub const fn preset_device_scale_factor(preset: ScoringPreset) -> f64 {
+  match preset {
+    ScoringPreset::Mobile => LIGHTHOUSE_MOBILE_DEVICE_SCALE_FACTOR,
+    ScoringPreset::Desktop => LIGHTHOUSE_DESKTOP_DEVICE_SCALE_FACTOR,
+  }
+}
+
 const DEFAULT_SETTLE_FRAMES: u32 = 3;
 const DEFAULT_REPORT_ITEMS: usize = 5;
 
 const fn default_settle_frames() -> u32 {
   DEFAULT_SETTLE_FRAMES
+}
+
+const fn default_emulate_viewport() -> bool {
+  true
 }
 
 /// Page-side settle helper: wait (up to 2 s) for pending `<img>` loads, wait
@@ -154,7 +188,7 @@ pub enum AuditCategorySelection {
 }
 
 /// Options for [`Page::audit`].
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuditOptions {
   /// Optional URL to navigate to before/during auditing.
@@ -192,6 +226,29 @@ pub struct AuditOptions {
   /// Core Web Vitals.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub budget: Option<AuditBudget>,
+  /// Emulate the Lighthouse 13.7.0 viewport for [`Self::preset`] (`412×823`
+  /// Mobile / `1350×940` Desktop) during the audit and restore the caller's
+  /// prior viewport afterwards. Defaults to `true`.
+  #[serde(default = "default_emulate_viewport")]
+  pub emulate_viewport: bool,
+}
+
+impl Default for AuditOptions {
+  fn default() -> Self {
+    Self {
+      url: None,
+      reload: None,
+      preset: ScoringPreset::default(),
+      categories: Vec::new(),
+      include_coverage: false,
+      include_selector_stats: false,
+      save_trace_path: None,
+      accessibility: AccessibilityOptions::default(),
+      page_quality: PageQualityOptions::default(),
+      budget: None,
+      emulate_viewport: default_emulate_viewport(),
+    }
+  }
 }
 
 /// Combined result returned by [`Page::audit`].
@@ -394,9 +451,24 @@ fn build_unified_report(
   scores.accessibility = accessibility.as_ref().and_then(AccessibilityReport::lighthouse_score);
 
   let measured = AuditMetrics {
-    lcp_ms: performance.as_ref().and_then(|p| p.metrics.largest_contentful_paint),
-    fcp_ms: performance.as_ref().and_then(|p| p.metrics.first_contentful_paint),
-    tbt_ms: performance.as_ref().and_then(|p| p.metrics.total_blocking_time),
+    lcp_ms: performance.as_ref().and_then(|p| {
+      p.simulated
+        .as_ref()
+        .and_then(|s| s.lcp_ms)
+        .or(p.metrics.largest_contentful_paint)
+    }),
+    fcp_ms: performance.as_ref().and_then(|p| {
+      p.simulated
+        .as_ref()
+        .and_then(|s| s.fcp_ms)
+        .or(p.metrics.first_contentful_paint)
+    }),
+    tbt_ms: performance.as_ref().and_then(|p| {
+      p.simulated
+        .as_ref()
+        .and_then(|s| s.tbt_ms)
+        .or(p.metrics.total_blocking_time)
+    }),
     cls: performance.as_ref().map(|p| p.metrics.cumulative_layout_shift),
     a11y_violations: accessibility.as_ref().map(AccessibilityReport::violation_count),
   };
@@ -520,6 +592,7 @@ impl Page {
     let analyze_opts = AnalyzeOptions {
       preset: opts.preset,
       coverage: coverage.as_ref(),
+      ..AnalyzeOptions::default()
     };
     ferridriver_perf::analyze_json_with_options(&raw_bytes, &analyze_opts)
       .map_err(|e| FerriError::backend(format!("failed to analyze performance trace: {e}")))
@@ -562,6 +635,30 @@ impl Page {
   }
 
   async fn audit_impl(self: &Arc<Self>, opts: AuditOptions) -> Result<UnifiedAuditReport> {
+    let saved_viewport = if opts.emulate_viewport {
+      let current = self.viewport_size();
+      let (target_w, target_h) = preset_viewport(opts.preset);
+      let target = (i64::from(target_w), i64::from(target_h));
+      if current == Some(target) {
+        None
+      } else {
+        self.set_viewport_size(target.0, target.1).await?;
+        current
+      }
+    } else {
+      None
+    };
+
+    let outcome = Box::pin(self.run_audit_body(opts)).await;
+
+    if let Some((prev_w, prev_h)) = saved_viewport {
+      let _ = self.set_viewport_size(prev_w, prev_h).await;
+    }
+
+    outcome
+  }
+
+  async fn run_audit_body(self: &Arc<Self>, opts: AuditOptions) -> Result<UnifiedAuditReport> {
     let selected = ResolvedCategories::from_selection(&opts.categories);
 
     let performance = if selected.performance() {
@@ -785,14 +882,14 @@ mod tests {
       Some(quality),
       Some(&budget),
     );
-    assert_eq!(report.scores.accessibility, Some(50));
+    assert_eq!(report.scores.accessibility, Some(41));
     assert_eq!(report.metrics.as_ref().and_then(|m| m.a11y_violations), Some(1));
     assert!(!report.passed_budget());
     assert_eq!(report.budget_violations.len(), 2);
 
     let audit_report = report.to_audit_report();
     assert_eq!(audit_report.url, "https://site.example/");
-    assert_eq!(audit_report.scores.accessibility, Some(50));
+    assert_eq!(audit_report.scores.accessibility, Some(41));
 
     let md = report.to_markdown();
     assert!(md.contains("https://site.example/"), "{md}");
@@ -824,5 +921,84 @@ mod tests {
         .to_terminal()
         .contains("Accessibility skipped: axe-core is not installed")
     );
+  }
+
+  #[test]
+  fn lighthouse_viewport_presets_and_emulate_viewport_defaults() -> serde_json::Result<()> {
+    assert_eq!(LIGHTHOUSE_MOBILE_VIEWPORT, (412, 823));
+    assert_eq!(LIGHTHOUSE_DESKTOP_VIEWPORT, (1350, 940));
+    assert_eq!(preset_viewport(ScoringPreset::Mobile), (412, 823));
+    assert_eq!(preset_viewport(ScoringPreset::Desktop), (1350, 940));
+    assert!((preset_device_scale_factor(ScoringPreset::Mobile) - 1.75).abs() < f64::EPSILON);
+    assert!((preset_device_scale_factor(ScoringPreset::Desktop) - 1.0).abs() < f64::EPSILON);
+
+    // Default `AuditOptions` enables Lighthouse viewport emulation.
+    assert!(AuditOptions::default().emulate_viewport);
+
+    // Backwards-compatible serde: missing field defaults to `true`, explicit `false` disables.
+    let from_empty: AuditOptions = serde_json::from_str("{}")?;
+    assert!(from_empty.emulate_viewport);
+    let disabled: AuditOptions = serde_json::from_str(r#"{"emulateViewport":false}"#)?;
+    assert!(!disabled.emulate_viewport);
+    Ok(())
+  }
+
+  #[test]
+  fn unified_audit_report_prefers_simulated_metrics_with_observed_fallback() {
+    let base_perf = || {
+      let mut perf = ferridriver_perf::analyze_values(&[]);
+      perf.url = "https://site.example/".into();
+      perf.metrics = ferridriver_perf::Metrics {
+        first_contentful_paint: Some(120.0),
+        largest_contentful_paint: Some(250.0),
+        total_blocking_time: Some(15.0),
+        cumulative_layout_shift: 0.02,
+        ..Default::default()
+      };
+      perf
+    };
+
+    // When Lantern simulated projections are present, use them for FCP/LCP/TBT.
+    let mut with_sim = base_perf();
+    with_sim.simulated = Some(ferridriver_perf::SimulatedMetrics {
+      preset: "mobile".into(),
+      fcp_ms: Some(1450.0),
+      lcp_ms: Some(2300.0),
+      tbt_ms: Some(85.0),
+    });
+    let sim_report = build_unified_report(
+      "https://site.example/".into(),
+      ScoringPreset::Mobile,
+      Some(with_sim),
+      None,
+      None,
+      None,
+      None,
+    );
+    assert_eq!(sim_report.metrics.as_ref().and_then(|m| m.fcp_ms), Some(1450.0));
+    assert_eq!(sim_report.metrics.as_ref().and_then(|m| m.lcp_ms), Some(2300.0));
+    assert_eq!(sim_report.metrics.as_ref().and_then(|m| m.tbt_ms), Some(85.0));
+    assert_eq!(sim_report.metrics.as_ref().and_then(|m| m.cls), Some(0.02));
+
+    // When simulated metrics are absent (or partially absent), fall back to observed.
+    let mut partial_sim = base_perf();
+    partial_sim.simulated = Some(ferridriver_perf::SimulatedMetrics {
+      preset: "desktop".into(),
+      fcp_ms: Some(410.0),
+      lcp_ms: None,
+      tbt_ms: None,
+    });
+    let fallback_report = build_unified_report(
+      "https://site.example/".into(),
+      ScoringPreset::Desktop,
+      Some(partial_sim),
+      None,
+      None,
+      None,
+      None,
+    );
+    assert_eq!(fallback_report.metrics.as_ref().and_then(|m| m.fcp_ms), Some(410.0));
+    assert_eq!(fallback_report.metrics.as_ref().and_then(|m| m.lcp_ms), Some(250.0));
+    assert_eq!(fallback_report.metrics.as_ref().and_then(|m| m.tbt_ms), Some(15.0));
   }
 }

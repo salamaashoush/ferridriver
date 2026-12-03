@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 
 pub use handlers::main_thread::{LongTask, MainThreadCategory, ScriptBootup};
 pub use insights::unused_code::{CoverageData, CoverageEntrySummary};
-pub use scoring::{PerformanceScore, ScoreInputs, ScoringPreset};
+pub use scoring::{PerformanceScore, ScoreInputs, ScoringPreset, ScoringThrottling};
 
 use handlers::meta::Meta;
 use handlers::network::NetworkRequest;
@@ -53,10 +53,11 @@ pub enum Error {
 /// Alias for [`Error`], returned by JSON trace parsing entrypoints.
 pub type ParseError = Error;
 
-/// Options controlling Lighthouse scoring preset and optional coverage insights.
+/// Options controlling Lighthouse scoring preset, throttling mode, and optional coverage insights.
 #[derive(Debug, Clone, Default)]
 pub struct AnalyzeOptions<'a> {
   pub preset: ScoringPreset,
+  pub throttling: ScoringThrottling,
   pub coverage: Option<&'a CoverageData>,
 }
 
@@ -83,6 +84,8 @@ pub struct Report {
   pub metrics: Metrics,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub score: Option<PerformanceScore>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub observed_score: Option<PerformanceScore>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub simulated: Option<SimulatedMetrics>,
   #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -94,6 +97,8 @@ pub struct Report {
   pub insights: Vec<Insight>,
   /// The resolved waterfall, slowest first.
   pub requests: Vec<RequestSummary>,
+  #[serde(skip)]
+  score_is_simulated: bool,
 }
 
 impl Report {
@@ -125,9 +130,15 @@ impl Report {
     );
 
     if let Some(score) = &self.score {
-      write_score_section(&mut out, score);
+      write_score_section(
+        &mut out,
+        score,
+        self.observed_score.as_ref(),
+        self.simulated.as_ref(),
+        self.score_is_simulated,
+      );
     }
-    write_metrics_section(&mut out, &self.metrics);
+    write_metrics_section(&mut out, &self.metrics, self.simulated.as_ref());
     if let Some(sim) = &self.simulated {
       let _ = writeln!(out, "## Lantern Simulated Projection ({})", sim.preset);
       write_opt_ms(&mut out, "Simulated FCP", sim.fcp_ms);
@@ -141,13 +152,24 @@ impl Report {
   }
 }
 
-fn write_score_section(out: &mut String, score: &PerformanceScore) {
+fn write_score_section(
+  out: &mut String,
+  score: &PerformanceScore,
+  observed_score: Option<&PerformanceScore>,
+  simulated: Option<&SimulatedMetrics>,
+  score_is_simulated: bool,
+) {
   let _ = writeln!(
     out,
     "## Performance Score ({}): {}/100",
     score.preset.as_str(),
     score.overall
   );
+  if score_is_simulated && let Some(sim) = simulated {
+    let _ = writeln!(out, "- Throttling: simulated ({})", sim.preset);
+  } else {
+    let _ = writeln!(out, "- Throttling: observed");
+  }
   let mut parts = Vec::new();
   if let Some(v) = score.fcp {
     parts.push(format!("FCP {:.0}", v * 100.0));
@@ -167,16 +189,34 @@ fn write_score_section(out: &mut String, score: &PerformanceScore) {
   if !parts.is_empty() {
     let _ = writeln!(out, "- Sub-scores: {}", parts.join(" | "));
   }
+  if score_is_simulated && let Some(obs) = observed_score {
+    let _ = writeln!(out, "- Observed score: {}/100", obs.overall);
+  }
   out.push('\n');
 }
 
-fn write_metrics_section(out: &mut String, metrics: &Metrics) {
+fn write_metrics_section(out: &mut String, metrics: &Metrics, simulated: Option<&SimulatedMetrics>) {
   let _ = writeln!(out, "## Core Web Vitals & Metrics");
   write_opt_ms(out, "TTFB", metrics.time_to_first_byte);
   write_opt_ms(out, "FP", metrics.first_paint);
-  write_opt_ms(out, "FCP", metrics.first_contentful_paint);
-  write_opt_ms(out, "LCP", metrics.largest_contentful_paint);
-  write_opt_ms(out, "TBT", metrics.total_blocking_time);
+  write_opt_ms_with_sim(
+    out,
+    "FCP",
+    metrics.first_contentful_paint,
+    simulated.and_then(|s| s.fcp_ms),
+  );
+  write_opt_ms_with_sim(
+    out,
+    "LCP",
+    metrics.largest_contentful_paint,
+    simulated.and_then(|s| s.lcp_ms),
+  );
+  write_opt_ms_with_sim(
+    out,
+    "TBT",
+    metrics.total_blocking_time,
+    simulated.and_then(|s| s.tbt_ms),
+  );
   let _ = writeln!(out, "- CLS: {:.4}", metrics.cumulative_layout_shift);
   write_opt_ms(out, "INP", metrics.interaction_to_next_paint);
   write_opt_ms(out, "TTI", metrics.time_to_interactive);
@@ -184,6 +224,21 @@ fn write_metrics_section(out: &mut String, metrics: &Metrics) {
   write_opt_ms(out, "DOMContentLoaded", metrics.dom_content_loaded);
   write_opt_ms(out, "Load", metrics.load);
   out.push('\n');
+}
+
+fn write_opt_ms_with_sim(out: &mut String, name: &str, observed: Option<f64>, simulated: Option<f64>) {
+  match (observed, simulated) {
+    (Some(obs), Some(sim)) => {
+      let _ = writeln!(out, "- {name}: {obs:.1} ms (simulated: {sim:.1} ms)");
+    },
+    (Some(obs), None) => {
+      let _ = writeln!(out, "- {name}: {obs:.1} ms");
+    },
+    (None, Some(sim)) => {
+      let _ = writeln!(out, "- {name}: (simulated: {sim:.1} ms)");
+    },
+    (None, None) => {},
+  }
 }
 
 fn write_main_thread_section(out: &mut String, report: &Report) {
@@ -409,25 +464,8 @@ pub fn analyze_with_options(events: &[event::TraceEvent<'_>], opts: &AnalyzeOpti
     .map(|first_byte_ts| units::micros_to_ms(first_byte_ts - meta.time_origin()))
     .filter(|ms| *ms >= 0.0);
 
-  let has_timing_metric = metrics.first_contentful_paint.is_some()
-    || metrics.largest_contentful_paint.is_some()
-    || main_thread.total_blocking_time_ms.is_some();
-  let score = has_timing_metric
-    .then(|| {
-      PerformanceScore::compute(
-        opts.preset,
-        ScoreInputs {
-          fcp_ms: metrics.first_contentful_paint,
-          lcp_ms: metrics.largest_contentful_paint,
-          tbt_ms: main_thread.total_blocking_time_ms,
-          cls: Some(metrics.cumulative_layout_shift),
-          si_ms: None,
-        },
-      )
-    })
-    .flatten();
-
   let simulated = build_simulated_metrics(lantern, opts.preset);
+  let (score, observed_score, score_is_simulated) = compute_scores(opts, &metrics, &main_thread, simulated.as_ref());
 
   let origin = requests.iter().map(|r| r.start_time).min().unwrap_or_default();
   let mut summaries: Vec<RequestSummary> = requests.iter().map(|r| summarize(r, origin)).collect();
@@ -455,12 +493,14 @@ pub fn analyze_with_options(events: &[event::TraceEvent<'_>], opts: &AnalyzeOpti
       total_transfer_bytes: requests.iter().map(|r| r.encoded_data_length).sum(),
     },
     score,
+    observed_score,
     simulated,
     long_tasks: main_thread.long_tasks,
     main_thread_breakdown: main_thread.main_thread_breakdown,
     bootup_time: main_thread.bootup_time,
     insights,
     requests: summaries,
+    score_is_simulated,
   }
 }
 
@@ -538,6 +578,47 @@ fn build_insights(
     insights.push(insights::unused_code::run_unused_css(&coverage.css, requests, lantern));
   }
   insights
+}
+
+fn compute_scores(
+  opts: &AnalyzeOptions<'_>,
+  metrics: &PageLoadMetrics,
+  main_thread: &handlers::main_thread::MainThreadSummary,
+  simulated: Option<&SimulatedMetrics>,
+) -> (Option<PerformanceScore>, Option<PerformanceScore>, bool) {
+  let has_paint_metric = metrics.first_contentful_paint.is_some() || metrics.largest_contentful_paint.is_some();
+  let observed_score = has_paint_metric
+    .then(|| {
+      PerformanceScore::compute(
+        opts.preset,
+        ScoreInputs {
+          fcp_ms: metrics.first_contentful_paint,
+          lcp_ms: metrics.largest_contentful_paint,
+          tbt_ms: main_thread.total_blocking_time_ms,
+          cls: Some(metrics.cumulative_layout_shift),
+          si_ms: None,
+        },
+      )
+    })
+    .flatten();
+
+  if opts.throttling == ScoringThrottling::Simulated
+    && let Some(sim) = simulated
+  {
+    let sim_score = PerformanceScore::compute(
+      opts.preset,
+      ScoreInputs {
+        fcp_ms: sim.fcp_ms.or(metrics.first_contentful_paint),
+        lcp_ms: sim.lcp_ms.or(metrics.largest_contentful_paint),
+        tbt_ms: sim.tbt_ms.or(main_thread.total_blocking_time_ms),
+        cls: Some(metrics.cumulative_layout_shift),
+        si_ms: None,
+      },
+    );
+    (sim_score, observed_score, true)
+  } else {
+    (observed_score.clone(), observed_score, false)
+  }
 }
 
 fn build_simulated_metrics(lantern: Option<&lantern::Context>, preset: ScoringPreset) -> Option<SimulatedMetrics> {
@@ -632,6 +713,7 @@ mod tests {
     };
     let opts = AnalyzeOptions {
       preset: ScoringPreset::Desktop,
+      throttling: ScoringThrottling::Simulated,
       coverage: Some(&coverage),
     };
     let report = analyze_json_with_options(raw, &opts);

@@ -387,6 +387,7 @@ action_options!(crate::audit::AuditOptions {
   raw include_selector_stats: bool,
   opt save_trace_path: std::path::PathBuf,
   opt budget: crate::audits::AuditBudget,
+  raw emulate_viewport: bool,
 });
 
 #[cfg(feature = "audit")]

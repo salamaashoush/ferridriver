@@ -147,83 +147,81 @@ pub struct AccessibilityReport {
   pub engine: String,
 }
 
-/// Lighthouse v12/v13 accessibility category audit weights, keyed by axe-core
-/// rule ID. Rules outside this table receive the default weight of `1`.
+/// Exact 58 weighted accessibility rules from Lighthouse 13.7.0
+/// (`core/config/default-config.js`), keyed by axe-core rule ID.
+///
+/// Non-Lighthouse and zero-weight axe rules (such as
+/// `scrollable-region-focusable` and `region`) are intentionally omitted and
+/// excluded from the category score denominator.
 pub const LIGHTHOUSE_A11Y_WEIGHTS: &[(&str, u32)] = &[
-  // Weight 10 — critical impact in Lighthouse accessibility category
+  ("accesskeys", 7),
   ("aria-allowed-attr", 10),
+  ("aria-command-name", 7),
+  ("aria-conditional-attr", 7),
+  ("aria-deprecated-role", 1),
+  ("aria-dialog-name", 7),
   ("aria-hidden-body", 10),
+  ("aria-hidden-focus", 7),
+  ("aria-input-field-name", 7),
+  ("aria-meter-name", 7),
+  ("aria-progressbar-name", 7),
+  ("aria-prohibited-attr", 7),
   ("aria-required-attr", 10),
   ("aria-required-children", 10),
   ("aria-required-parent", 10),
   ("aria-roles", 10),
-  ("aria-valid-attr-value", 10),
-  ("aria-valid-attr", 10),
-  ("button-name", 10),
-  ("document-title", 10),
-  ("html-has-lang", 10),
-  ("image-alt", 10),
-  ("input-image-alt", 10),
-  ("label", 10),
-  ("link-name", 10),
-  ("meta-viewport", 10),
-  ("object-alt", 10),
-  // Weight 7 — serious impact in Lighthouse accessibility category
-  ("aria-command-name", 7),
-  ("aria-dialog-name", 7),
-  ("aria-input-field-name", 7),
-  ("aria-meter-name", 7),
-  ("aria-progressbar-name", 7),
+  ("aria-text", 7),
   ("aria-toggle-field-name", 7),
   ("aria-tooltip-name", 7),
   ("aria-treeitem-name", 7),
+  ("aria-valid-attr-value", 10),
+  ("aria-valid-attr", 10),
+  ("button-name", 10),
   ("bypass", 7),
   ("color-contrast", 7),
+  ("definition-list", 7),
+  ("dlitem", 7),
+  ("document-title", 7),
+  ("duplicate-id-aria", 10),
+  ("form-field-multiple-labels", 3),
   ("frame-title", 7),
+  ("heading-order", 3),
+  ("html-has-lang", 7),
   ("html-lang-valid", 7),
+  ("html-xml-lang-mismatch", 3),
+  ("image-alt", 10),
+  ("input-button-name", 10),
+  ("input-image-alt", 10),
+  ("label", 10),
+  ("link-in-text-block", 7),
+  ("link-name", 7),
   ("list", 7),
   ("listitem", 7),
-  ("meta-refresh", 7),
-  ("select-name", 7),
+  ("meta-refresh", 10),
+  ("meta-viewport", 10),
+  ("object-alt", 7),
+  ("select-name", 10),
+  ("skip-link", 3),
+  ("tabindex", 7),
   ("target-size", 7),
   ("td-headers-attr", 7),
   ("th-has-data-cells", 7),
   ("valid-lang", 7),
-  ("video-caption", 7),
-  // Weight 3 — moderate/minor impact in Lighthouse accessibility category
-  ("accesskeys", 3),
-  ("aria-allowed-role", 3),
-  ("aria-conditional-attr", 3),
-  ("aria-deprecated-role", 3),
-  ("aria-hidden-focus", 3),
-  ("aria-prohibited-attr", 3),
-  ("aria-text", 3),
-  ("definition-list", 3),
-  ("dlitem", 3),
-  ("duplicate-id-aria", 3),
-  ("form-field-multiple-labels", 3),
-  ("heading-order", 3),
-  ("html-xml-lang-mismatch", 3),
-  ("identical-links-same-purpose", 3),
-  ("image-redundant-alt", 3),
-  ("input-button-name", 3),
-  ("label-content-name-mismatch", 3),
-  ("skip-link", 3),
-  ("tabindex", 3),
-  ("table-duplicate-name", 3),
-  ("table-fake-caption", 3),
-  ("td-has-header", 3),
+  ("video-caption", 10),
+  ("landmark-one-main", 3),
+  ("autocomplete-valid", 1),
+  ("presentation-role-conflict", 1),
+  ("svg-img-alt", 1),
 ];
 
-/// Look up the Lighthouse accessibility category weight for an axe-core rule
-/// ID, defaulting to `1` for rules not explicitly weighted in
-/// [`LIGHTHOUSE_A11Y_WEIGHTS`].
+/// Look up the Lighthouse 13.7.0 accessibility category weight for an axe-core
+/// rule ID, returning `None` for non-Lighthouse or zero-weight rules excluded
+/// from Lighthouse's accessibility category score denominator.
 #[must_use]
-pub fn lighthouse_rule_weight(rule_id: &str) -> u32 {
+pub fn lighthouse_rule_weight(rule_id: &str) -> Option<u32> {
   LIGHTHOUSE_A11Y_WEIGHTS
     .iter()
     .find_map(|&(id, weight)| (id == rule_id).then_some(weight))
-    .unwrap_or(1)
 }
 
 impl AccessibilityReport {
@@ -270,24 +268,38 @@ impl AccessibilityReport {
     }
   }
 
-  /// Weighted 0–100 Lighthouse accessibility category score:
+  /// Weighted 0–100 Lighthouse 13.7.0 accessibility category score:
   /// `round(100 * passed_weight / (passed_weight + failed_weight))`.
   ///
-  /// Matches Lighthouse by excluding `incomplete` and `inapplicable` rules from
-  /// the denominator. Returns `None` when neither `passes` nor `violations`
-  /// contain any rules.
+  /// Matches Lighthouse by summing weights exclusively for rules present in
+  /// [`LIGHTHOUSE_A11Y_WEIGHTS`], excluding non-Lighthouse axe rules as well as
+  /// `incomplete` and `inapplicable` rules from the denominator. If a rule
+  /// appears in both `passes` and `violations`, it is counted once as failed.
+  /// Returns `None` when neither `passes` nor `violations` contain any
+  /// weighted Lighthouse rules.
   #[must_use]
   pub fn lighthouse_score(&self) -> Option<u8> {
-    let passed_weight: u64 = self
-      .passes
-      .iter()
-      .map(|rule| u64::from(lighthouse_rule_weight(&rule.id)))
-      .sum();
-    let failed_weight: u64 = self
-      .violations
-      .iter()
-      .map(|rule| u64::from(lighthouse_rule_weight(&rule.id)))
-      .sum();
+    let mut failed_ids = rustc_hash::FxHashSet::default();
+    let mut failed_weight: u64 = 0;
+    for rule in &self.violations {
+      if let Some(weight) = lighthouse_rule_weight(&rule.id)
+        && failed_ids.insert(rule.id.as_str())
+      {
+        failed_weight += u64::from(weight);
+      }
+    }
+
+    let mut passed_ids = rustc_hash::FxHashSet::default();
+    let mut passed_weight: u64 = 0;
+    for rule in &self.passes {
+      if !failed_ids.contains(rule.id.as_str())
+        && let Some(weight) = lighthouse_rule_weight(&rule.id)
+        && passed_ids.insert(rule.id.as_str())
+      {
+        passed_weight += u64::from(weight);
+      }
+    }
+
     let total = passed_weight + failed_weight;
     if total == 0 {
       return None;
@@ -811,15 +823,36 @@ mod tests {
 
   #[test]
   fn lighthouse_weights_have_no_duplicates() {
+    assert_eq!(LIGHTHOUSE_A11Y_WEIGHTS.len(), 58);
     let mut seen = rustc_hash::FxHashSet::default();
     for &(id, weight) in LIGHTHOUSE_A11Y_WEIGHTS {
       assert!(weight > 0, "rule {id} must have positive weight");
       assert!(seen.insert(id), "duplicate rule id in LIGHTHOUSE_A11Y_WEIGHTS: {id}");
     }
-    assert_eq!(lighthouse_rule_weight("image-alt"), 10);
-    assert_eq!(lighthouse_rule_weight("color-contrast"), 7);
-    assert_eq!(lighthouse_rule_weight("heading-order"), 3);
-    assert_eq!(lighthouse_rule_weight("some-custom-rule"), 1);
+    // Weight 10
+    assert_eq!(lighthouse_rule_weight("image-alt"), Some(10));
+    assert_eq!(lighthouse_rule_weight("duplicate-id-aria"), Some(10));
+    assert_eq!(lighthouse_rule_weight("meta-refresh"), Some(10));
+    assert_eq!(lighthouse_rule_weight("select-name"), Some(10));
+    assert_eq!(lighthouse_rule_weight("video-caption"), Some(10));
+    // Weight 7
+    assert_eq!(lighthouse_rule_weight("color-contrast"), Some(7));
+    assert_eq!(lighthouse_rule_weight("document-title"), Some(7));
+    assert_eq!(lighthouse_rule_weight("link-name"), Some(7));
+    assert_eq!(lighthouse_rule_weight("link-in-text-block"), Some(7));
+    // Weight 3
+    assert_eq!(lighthouse_rule_weight("heading-order"), Some(3));
+    assert_eq!(lighthouse_rule_weight("landmark-one-main"), Some(3));
+    assert_eq!(lighthouse_rule_weight("skip-link"), Some(3));
+    // Weight 1
+    assert_eq!(lighthouse_rule_weight("aria-deprecated-role"), Some(1));
+    assert_eq!(lighthouse_rule_weight("autocomplete-valid"), Some(1));
+    assert_eq!(lighthouse_rule_weight("presentation-role-conflict"), Some(1));
+    assert_eq!(lighthouse_rule_weight("svg-img-alt"), Some(1));
+    // Non-Lighthouse / zero-weight axe rules return None
+    assert_eq!(lighthouse_rule_weight("scrollable-region-focusable"), None);
+    assert_eq!(lighthouse_rule_weight("region"), None);
+    assert_eq!(lighthouse_rule_weight("some-custom-rule"), None);
   }
 
   #[test]
@@ -835,10 +868,18 @@ mod tests {
     };
     assert_eq!(undecided.lighthouse_score(), None);
 
-    // Passes: image-alt (10) + color-contrast (7) + unknown-rule (1) = 18
-    // Violations: document-title (10) + heading-order (3) = 13
+    // Non-Lighthouse axe rules alone do not contribute to the denominator.
+    let non_lighthouse_only = AccessibilityReport {
+      passes: vec![make_rule("region", None, 1)],
+      violations: vec![make_rule("scrollable-region-focusable", Some("serious"), 1)],
+      ..Default::default()
+    };
+    assert_eq!(non_lighthouse_only.lighthouse_score(), None);
+
+    // Passes: image-alt (10) + color-contrast (7) = 17 (custom-pass excluded)
+    // Violations: document-title (7) + heading-order (3) = 10 (scrollable-region-focusable excluded)
     // Incomplete & inapplicable must be excluded from denominator!
-    // Score: round(100 * 18 / (18 + 13)) = round(1800 / 31) = round(58.0645...) = 58.
+    // Score: round(100 * 17 / (17 + 10)) = round(1700 / 27) = round(62.9629...) = 63.
     let mixed = AccessibilityReport {
       passes: vec![
         make_rule("image-alt", None, 1),
@@ -848,12 +889,13 @@ mod tests {
       violations: vec![
         make_rule("document-title", Some("serious"), 1),
         make_rule("heading-order", Some("moderate"), 1),
+        make_rule("scrollable-region-focusable", Some("serious"), 2),
       ],
       incomplete: vec![make_rule("button-name", Some("critical"), 2)],
       inapplicable: vec![make_rule("video-caption", None, 0)],
       engine: "axe-core/4.12.1".into(),
     };
-    assert_eq!(mixed.lighthouse_score(), Some(58));
+    assert_eq!(mixed.lighthouse_score(), Some(63));
 
     // All pass => 100.
     let perfect = AccessibilityReport {
@@ -869,13 +911,101 @@ mod tests {
     };
     assert_eq!(zero.lighthouse_score(), Some(0));
 
-    // Halfway rounding check: passed=1, failed=7 => 100/8 = 12.5 => rounds to 13.
+    // Halfway rounding check: passed=1 (autocomplete-valid), failed=7 (color-contrast) => 100/8 = 12.5 => 13.
     let half_up = AccessibilityReport {
-      passes: vec![make_rule("custom-pass", None, 1)],
+      passes: vec![make_rule("autocomplete-valid", None, 1)],
       violations: vec![make_rule("color-contrast", Some("serious"), 1)],
       ..Default::default()
     };
     assert_eq!(half_up.lighthouse_score(), Some(13));
+  }
+
+  #[test]
+  fn lighthouse_13_7_conformance_mobile_96_and_desktop_93() {
+    let mobile_passing_ids = [
+      "aria-allowed-attr",
+      "aria-conditional-attr",
+      "aria-deprecated-role",
+      "aria-hidden-body",
+      "aria-hidden-focus",
+      "aria-prohibited-attr",
+      "aria-required-attr",
+      "aria-roles",
+      "aria-valid-attr",
+      "aria-valid-attr-value",
+      "button-name",
+      "bypass",
+      "document-title",
+      "duplicate-id-aria",
+      "heading-order",
+      "html-has-lang",
+      "html-lang-valid",
+      "image-alt",
+      "landmark-one-main",
+      "link-in-text-block",
+      "link-name",
+      "list",
+      "listitem",
+      "meta-viewport",
+    ];
+    assert_eq!(mobile_passing_ids.len(), 24);
+
+    // Real Lighthouse 13.7.0 Mobile run: 24 passing (weight 184) + 1 failing
+    // `color-contrast` (weight 7) + non-Lighthouse `scrollable-region-focusable`
+    // violation (excluded) => round(100 * 184 / 191) = 96.
+    let mobile = AccessibilityReport {
+      passes: mobile_passing_ids.iter().map(|id| make_rule(id, None, 1)).collect(),
+      violations: vec![
+        make_rule("color-contrast", Some("serious"), 2),
+        make_rule("scrollable-region-focusable", Some("serious"), 1),
+        make_rule("region", Some("moderate"), 3),
+      ],
+      incomplete: vec![make_rule("target-size", Some("serious"), 1)],
+      inapplicable: vec![make_rule("video-caption", None, 0)],
+      engine: "axe-core/4.12.1".into(),
+    };
+    assert_eq!(mobile.lighthouse_score(), Some(96));
+
+    // Real Lighthouse 13.7.0 Desktop run: 23 passing (weight 177) + failing
+    // `color-contrast` (7) + failing `link-name` (7) => round(100 * 177 / 191) = 93.
+    let desktop_passing: Vec<AccessibilityRule> = mobile_passing_ids
+      .iter()
+      .filter(|&&id| id != "link-name")
+      .map(|id| make_rule(id, None, 1))
+      .collect();
+    assert_eq!(desktop_passing.len(), 23);
+
+    let desktop = AccessibilityReport {
+      passes: desktop_passing,
+      violations: vec![
+        make_rule("color-contrast", Some("serious"), 2),
+        make_rule("link-name", Some("serious"), 1),
+      ],
+      engine: "axe-core/4.12.1".into(),
+      ..Default::default()
+    };
+    assert_eq!(desktop.lighthouse_score(), Some(93));
+  }
+
+  #[test]
+  fn lighthouse_score_counts_rule_in_both_passes_and_violations_as_failed_once() {
+    // If axe reports the same rule in both `passes` and `violations` (or repeats
+    // a rule ID), it must count once as failed and never be added to `passed_weight`.
+    // Passed: document-title (7). Failed: image-alt (10).
+    // Score: round(100 * 7 / 17) = 41 (NOT 17 / 27 = 63).
+    let report = AccessibilityReport {
+      passes: vec![
+        make_rule("image-alt", None, 2),
+        make_rule("document-title", None, 1),
+        make_rule("document-title", None, 1),
+      ],
+      violations: vec![
+        make_rule("image-alt", Some("critical"), 1),
+        make_rule("image-alt", Some("critical"), 1),
+      ],
+      ..Default::default()
+    };
+    assert_eq!(report.lighthouse_score(), Some(41));
   }
 
   #[test]
@@ -926,7 +1056,7 @@ mod tests {
     };
 
     let md = report.to_markdown(1);
-    assert!(md.contains("Lighthouse Score: 43/100"), "{md}");
+    assert!(md.contains("Lighthouse Score: 35/100"), "{md}");
     assert!(md.contains("1 critical, 0 serious, 1 moderate, 0 minor"), "{md}");
     // Worst-first: critical before moderate.
     let crit_pos = md.find("[CRITICAL] `image-alt`").unwrap();

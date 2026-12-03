@@ -30,6 +30,27 @@ impl ScoringPreset {
   }
 }
 
+/// Whether performance scoring evaluates Lantern simulated metrics (matching
+/// Lighthouse's default `throttlingMethod: 'simulate'`) or raw observed metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScoringThrottling {
+  #[default]
+  Simulated,
+  Observed,
+}
+
+impl ScoringThrottling {
+  /// Human-readable label for reports.
+  #[must_use]
+  pub const fn as_str(self) -> &'static str {
+    match self {
+      Self::Simulated => "simulated",
+      Self::Observed => "observed",
+    }
+  }
+}
+
 /// Control points `(p10, median)` and weight for one Lighthouse metric.
 #[derive(Debug, Clone, Copy)]
 struct Curve {
