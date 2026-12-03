@@ -147,73 +147,86 @@ async fn cancelled_fixture_teardown_resumes_the_original_continuation() {
 }
 
 #[tokio::test]
-async fn failed_fixture_cleanup_retains_its_value_and_dependencies_for_retry() {
+async fn failed_fixture_cleanup_drains_remaining_dependencies_in_lifo_order() {
   use std::sync::atomic::{AtomicUsize, Ordering};
   let pool = pool_with_custom_fixtures(FixtureScope::Worker);
-  let attempts = Arc::new(AtomicUsize::new(0));
+  let order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
   let dependencies_closed = Arc::new(AtomicUsize::new(0));
   let provider = Arc::new(());
   pool.inject("provider", Arc::clone(&provider));
   let closed = Arc::clone(&dependencies_closed);
+  let order_p = Arc::clone(&order);
   pool.register_teardown(
     "provider",
     provider,
     Arc::new(move |_| {
       let closed = Arc::clone(&closed);
+      let order_p = Arc::clone(&order_p);
       Box::pin(async move {
+        order_p.lock().expect("order").push("provider");
         closed.fetch_add(1, Ordering::SeqCst);
         Ok(())
       })
     }),
   );
-  pool.inject("consumer", Arc::clone(&attempts));
+  let consumer = Arc::new(());
+  pool.inject("consumer", Arc::clone(&consumer));
+  let order_c = Arc::clone(&order);
   pool.register_teardown(
     "consumer",
-    Arc::<AtomicUsize>::clone(&attempts),
-    Arc::new(move |value| {
+    consumer,
+    Arc::new(move |_| {
+      let order_c = Arc::clone(&order_c);
       Box::pin(async move {
-        let attempts = value.downcast::<AtomicUsize>().expect("same owned value");
-        if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-          Err(ferridriver::FerriError::backend("sashoush cleanup unavailable"))
-        } else {
-          Ok(())
-        }
+        order_c.lock().expect("order").push("consumer");
+        Err(ferridriver::FerriError::backend("sashoush cleanup unavailable"))
       })
     }),
   );
   let error = pool.teardown_all().await.expect_err("failed consumer");
   assert!(error.to_string().contains("sashoush cleanup unavailable"));
-  assert_eq!(dependencies_closed.load(Ordering::SeqCst), 0);
-  assert!(Arc::ptr_eq(
-    &pool.try_get_cached::<AtomicUsize>("consumer").expect("retained"),
-    &attempts
-  ));
-  pool.inject("consumer", Arc::new("replacement".to_string()));
-  pool.teardown_all().await.expect("retry");
-  assert_eq!(attempts.load(Ordering::SeqCst), 2);
-  assert_eq!(dependencies_closed.load(Ordering::SeqCst), 1);
+  assert_eq!(
+    dependencies_closed.load(Ordering::SeqCst),
+    1,
+    "deeper provider teardown must still run when consumer teardown fails"
+  );
+  assert_eq!(*order.lock().expect("order"), ["consumer", "provider"]);
   assert!(pool.try_get_cached::<()>("provider").is_none());
-  assert!(pool.try_get_cached::<String>("consumer").is_some());
+  assert!(pool.try_get_cached::<()>("consumer").is_none());
+  // Stack is drained after teardown_all.
+  pool.teardown_all().await.expect("subsequent teardown is a no-op");
 }
 
 #[tokio::test]
-async fn panicked_oneshot_fixture_cleanup_cannot_report_success_on_retry() {
+async fn panicked_fixture_cleanup_is_caught_and_drains_remaining_fixtures() {
   let pool = pool_with_custom_fixtures(FixtureScope::Worker);
+  let deeper_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let flag = Arc::clone(&deeper_ran);
+  let (base_val, base_td) = Fixture::new("base".to_string())
+    .on_teardown(move |_| async move {
+      flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    })
+    .into_parts();
+  let base_val = Arc::new(base_val);
+  pool.inject("base", Arc::clone(&base_val));
+  pool.register_teardown("base", base_val, base_td.expect("teardown"));
+
   let (value, teardown) = Fixture::new("sashoush".to_string())
     .on_teardown(|_| async move { panic!("sashoush cleanup panic") })
     .into_parts();
   let value = Arc::new(value);
   pool.inject("panicked", Arc::clone(&value));
   pool.register_teardown("panicked", value, teardown.expect("teardown"));
+
   let error = pool.teardown_all().await.expect_err("panic reported");
   assert!(error.to_string().contains("sashoush cleanup panic"));
-  assert!(pool.try_get_cached::<String>("panicked").is_some());
-  let error = pool
-    .teardown_all()
-    .await
-    .expect_err("consumed callback cannot confirm cleanup");
-  assert!(error.to_string().contains("consumed"));
-  assert!(pool.try_get_cached::<String>("panicked").is_some());
+  assert!(
+    deeper_ran.load(std::sync::atomic::Ordering::SeqCst),
+    "base teardown must still run after outer teardown panics"
+  );
+  assert!(pool.try_get_cached::<String>("panicked").is_none());
+  assert!(pool.try_get_cached::<String>("base").is_none());
+  pool.teardown_all().await.expect("drained stack succeeds");
 }
 
 #[tokio::test]
@@ -281,7 +294,7 @@ async fn worker_completion_propagates_fixture_cleanup_failure() {
     .err()
     .expect("worker must not acknowledge failed cleanup");
   assert!(error.to_string().contains("sashoush worker cleanup failed"));
-  assert!(pool.try_get_cached::<()>("sashoush").is_some());
+  assert!(pool.try_get_cached::<()>("sashoush").is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -366,4 +379,351 @@ async fn ferritest_each_rows_with_fixtures_and_args() {
     let pool = pool_with_custom_fixtures(FixtureScope::Test);
     (reg.test_fn)(pool).await.expect("each-row body passes");
   }
+}
+
+static RUNNER_TEARDOWN_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[expect(clippy::unnecessary_wraps, reason = "`#[fixture]` maps errors into setup failures")]
+#[fixture(scope = "test")]
+fn runner_tracked(_ctx: TestContext) -> ferridriver_test::Result<Fixture<String>> {
+  Ok(Fixture::new("live".to_string()).on_teardown(|_| async move {
+    RUNNER_TEARDOWN_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+  }))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_runner_runs_test_scoped_on_teardown_on_pass_fail_and_panic() {
+  use ferridriver_test::{
+    CliOverrides, SuiteDef, SuiteMode, TestCase, TestConfig, TestId, TestPlanBuilder, TestRunner,
+  };
+  use std::sync::atomic::Ordering;
+
+  RUNNER_TEARDOWN_COUNT.store(0, Ordering::SeqCst);
+
+  let make_case = |name: &str, body: ferridriver_test::TestFn| TestCase {
+    id: TestId {
+      file: "fixtures.rs".into(),
+      suite: Some("teardown_suite".into()),
+      name: name.into(),
+      ..TestId::default()
+    },
+    test_fn: body,
+    fixture_requests: vec!["runner_tracked".into()],
+    annotations: Vec::new(),
+    timeout: None,
+    retries: Some(0),
+    expected_status: ferridriver_test::model::ExpectedStatus::Pass,
+    use_options: None,
+    metadata: None,
+  };
+
+  let mut builder = TestPlanBuilder::new();
+  builder.add_suite(SuiteDef {
+    id: "teardown_suite".into(),
+    name: "teardown_suite".into(),
+    file: "fixtures.rs".into(),
+    mode: SuiteMode::Parallel,
+    serial_scope: None,
+  });
+  builder.add_test(make_case(
+    "passing_test",
+    Arc::new(|pool| {
+      Box::pin(async move {
+        let v = pool.get::<String>("runner_tracked").await?;
+        assert_eq!(&*v, "live");
+        Ok(())
+      })
+    }),
+  ));
+  builder.add_test(make_case(
+    "failing_test",
+    Arc::new(|pool| {
+      Box::pin(async move {
+        let _v = pool.get::<String>("runner_tracked").await?;
+        Err(TestFailure::msg("deliberate failure"))
+      })
+    }),
+  ));
+  builder.add_test(make_case(
+    "panicking_test",
+    Arc::new(|pool| {
+      Box::pin(async move {
+        let _v = pool.get::<String>("runner_tracked").await?;
+        panic!("deliberate panic");
+      })
+    }),
+  ));
+
+  let tmp = tempfile::tempdir().expect("tempdir");
+  let config = TestConfig {
+    workers: Some(1),
+    reporter: Vec::new(),
+    output_dir: tmp.path().to_path_buf(),
+    ..TestConfig::default()
+  };
+  let mut runner = TestRunner::new(config, CliOverrides::default());
+  let code = runner.run(builder.build()).await;
+  assert_ne!(code, 0, "failing/panicking tests must exit non-zero");
+  assert_eq!(
+    RUNNER_TEARDOWN_COUNT.load(Ordering::SeqCst),
+    3,
+    "test-scoped on_teardown must execute for passing, failing, and panicking tests"
+  );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn before_all_failure_fails_the_run() {
+  use ferridriver_test::{
+    CliOverrides, HookDef, HookKind, SuiteDef, SuiteMode, TestCase, TestConfig, TestId, TestPlanBuilder, TestRunner,
+  };
+
+  let mut builder = TestPlanBuilder::new();
+  builder.add_suite(SuiteDef {
+    id: "bad_before_all".into(),
+    name: "bad_before_all".into(),
+    file: "fixtures.rs".into(),
+    mode: SuiteMode::Parallel,
+    serial_scope: None,
+  });
+  builder.add_hook(HookDef {
+    suite_id: "bad_before_all".into(),
+    kind: HookKind::BeforeAll(Arc::new(|_| {
+      Box::pin(async { Err(TestFailure::msg("beforeAll boom")) })
+    })),
+  });
+  builder.add_test(TestCase {
+    id: TestId {
+      file: "fixtures.rs".into(),
+      suite: Some("bad_before_all".into()),
+      name: "never_runs".into(),
+      ..TestId::default()
+    },
+    test_fn: Arc::new(|_| Box::pin(async { Ok(()) })),
+    fixture_requests: Vec::new(),
+    annotations: Vec::new(),
+    timeout: None,
+    retries: Some(0),
+    expected_status: ferridriver_test::model::ExpectedStatus::Pass,
+    use_options: None,
+    metadata: None,
+  });
+  let tmp = tempfile::tempdir().expect("tempdir");
+  let mut runner = TestRunner::new(
+    TestConfig {
+      workers: Some(1),
+      reporter: Vec::new(),
+      output_dir: tmp.path().to_path_buf(),
+      ..TestConfig::default()
+    },
+    CliOverrides::default(),
+  );
+  assert_ne!(
+    runner.run(builder.build()).await,
+    0,
+    "beforeAll error must produce non-zero exit code"
+  );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_each_failure_fails_passing_test_and_runs_remaining_hooks() {
+  use ferridriver_test::{
+    CliOverrides, HookDef, HookKind, SuiteDef, SuiteMode, TestCase, TestConfig, TestId, TestPlanBuilder, TestRunner,
+  };
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let second_after_each = Arc::new(AtomicUsize::new(0));
+  let counter = Arc::clone(&second_after_each);
+  let mut builder = TestPlanBuilder::new();
+  builder.add_suite(SuiteDef {
+    id: "bad_after_each".into(),
+    name: "bad_after_each".into(),
+    file: "fixtures.rs".into(),
+    mode: SuiteMode::Parallel,
+    serial_scope: None,
+  });
+  builder.add_hook(HookDef {
+    suite_id: "bad_after_each".into(),
+    kind: HookKind::AfterEach(Arc::new(|_, _| {
+      Box::pin(async { Err(TestFailure::msg("afterEach boom")) })
+    })),
+  });
+  builder.add_hook(HookDef {
+    suite_id: "bad_after_each".into(),
+    kind: HookKind::AfterEach(Arc::new(move |_, _| {
+      let counter = Arc::clone(&counter);
+      Box::pin(async move {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      })
+    })),
+  });
+  builder.add_test(TestCase {
+    id: TestId {
+      file: "fixtures.rs".into(),
+      suite: Some("bad_after_each".into()),
+      name: "passing_body".into(),
+      ..TestId::default()
+    },
+    test_fn: Arc::new(|_| Box::pin(async { Ok(()) })),
+    fixture_requests: Vec::new(),
+    annotations: Vec::new(),
+    timeout: None,
+    retries: Some(0),
+    expected_status: ferridriver_test::model::ExpectedStatus::Pass,
+    use_options: None,
+    metadata: None,
+  });
+  let tmp = tempfile::tempdir().expect("tempdir");
+  let mut runner = TestRunner::new(
+    TestConfig {
+      workers: Some(1),
+      reporter: Vec::new(),
+      output_dir: tmp.path().to_path_buf(),
+      ..TestConfig::default()
+    },
+    CliOverrides::default(),
+  );
+  assert_ne!(
+    runner.run(builder.build()).await,
+    0,
+    "afterEach error must fail a passing test"
+  );
+  assert_eq!(
+    second_after_each.load(Ordering::SeqCst),
+    1,
+    "remaining afterEach hooks must still run after an earlier afterEach fails"
+  );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_all_failure_fails_the_run() {
+  use ferridriver_test::{
+    CliOverrides, HookDef, HookKind, SuiteDef, SuiteMode, TestCase, TestConfig, TestId, TestPlanBuilder, TestRunner,
+  };
+
+  let mut builder = TestPlanBuilder::new();
+  builder.add_suite(SuiteDef {
+    id: "bad_after_all".into(),
+    name: "bad_after_all".into(),
+    file: "fixtures.rs".into(),
+    mode: SuiteMode::Parallel,
+    serial_scope: None,
+  });
+  builder.add_hook(HookDef {
+    suite_id: "bad_after_all".into(),
+    kind: HookKind::BeforeAll(Arc::new(|_| Box::pin(async { Ok(()) }))),
+  });
+  builder.add_hook(HookDef {
+    suite_id: "bad_after_all".into(),
+    kind: HookKind::AfterAll(Arc::new(|_| Box::pin(async { Err(TestFailure::msg("afterAll boom")) }))),
+  });
+  builder.add_test(TestCase {
+    id: TestId {
+      file: "fixtures.rs".into(),
+      suite: Some("bad_after_all".into()),
+      name: "passes".into(),
+      ..TestId::default()
+    },
+    test_fn: Arc::new(|_| Box::pin(async { Ok(()) })),
+    fixture_requests: Vec::new(),
+    annotations: Vec::new(),
+    timeout: None,
+    retries: Some(0),
+    expected_status: ferridriver_test::model::ExpectedStatus::Pass,
+    use_options: None,
+    metadata: None,
+  });
+  let tmp = tempfile::tempdir().expect("tempdir");
+  let mut runner = TestRunner::new(
+    TestConfig {
+      workers: Some(1),
+      reporter: Vec::new(),
+      output_dir: tmp.path().to_path_buf(),
+      ..TestConfig::default()
+    },
+    CliOverrides::default(),
+  );
+  assert_ne!(runner.run(builder.build()).await, 0, "afterAll error must fail the run");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runner_seeds_global_fixtures_and_overridable_base_url_for_request() {
+  use ferridriver_test::{
+    AppServer, CliOverrides, SuiteDef, SuiteMode, TestCase, TestConfig, TestId, TestPlanBuilder, TestRunner,
+  };
+  use std::any::Any;
+
+  // Bind an ephemeral HTTP server and provide its URL via a seeded `base_url`
+  // global fixture — `request.get("/hello")` must automatically resolve against it!
+  let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+  let addr = listener.local_addr().expect("addr");
+  let server_task = tokio::spawn(async move {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if let Ok((mut stream, _)) = listener.accept().await {
+      let mut buf = [0u8; 512];
+      let _ = stream.read(&mut buf).await;
+      let _ = stream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+        .await;
+    }
+  });
+  let server = AppServer::from_addr(addr, move || {
+    Box::pin(async move {
+      server_task.abort();
+    })
+  });
+
+  let mut seeded: rustc_hash::FxHashMap<String, Arc<dyn Any + Send + Sync>> = rustc_hash::FxHashMap::default();
+  seeded.insert("base_url".into(), Arc::new(server.base_url().to_string()));
+  seeded.insert("shared_secret".into(), Arc::new("top-secret".to_string()));
+
+  let mut builder = TestPlanBuilder::new();
+  builder.add_suite(SuiteDef {
+    id: "global_suite".into(),
+    name: "global_suite".into(),
+    file: "fixtures.rs".into(),
+    mode: SuiteMode::Parallel,
+    serial_scope: None,
+  });
+  builder.add_test(TestCase {
+    id: TestId {
+      file: "fixtures.rs".into(),
+      suite: Some("global_suite".into()),
+      name: "uses_seeded_global_and_base_url".into(),
+      ..TestId::default()
+    },
+    test_fn: Arc::new(|pool| {
+      Box::pin(async move {
+        let secret = pool.get::<String>("shared_secret").await?;
+        assert_eq!(&*secret, "top-secret");
+        let request = pool.get::<ferridriver::http_client::HttpClient>("request").await?;
+        let resp = request.get("/hello").await?;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.text()?, "hello");
+        Ok(())
+      })
+    }),
+    fixture_requests: vec!["shared_secret".into(), "request".into()],
+    annotations: Vec::new(),
+    timeout: None,
+    retries: Some(0),
+    expected_status: ferridriver_test::model::ExpectedStatus::Pass,
+    use_options: None,
+    metadata: None,
+  });
+
+  let tmp = tempfile::tempdir().expect("tempdir");
+  let mut runner = TestRunner::new(
+    TestConfig {
+      workers: Some(1),
+      reporter: Vec::new(),
+      output_dir: tmp.path().to_path_buf(),
+      ..TestConfig::default()
+    },
+    CliOverrides::default(),
+  )
+  .with_global_fixtures(seeded);
+  let code = runner.run(builder.build()).await;
+  server.shutdown().await;
+  assert_eq!(code, 0, "seeded global fixtures and base_url fixture must pass");
 }

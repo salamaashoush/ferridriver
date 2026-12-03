@@ -89,6 +89,30 @@ impl From<UrlMatcher> for UrlCondition {
   }
 }
 
+impl From<regex::Regex> for UrlCondition {
+  fn from(re: regex::Regex) -> Self {
+    Self::Matcher(UrlMatcher::from(re))
+  }
+}
+
+impl From<&str> for UrlCondition {
+  fn from(pattern: &str) -> Self {
+    Self::Matcher(UrlMatcher::glob_or_literal(pattern))
+  }
+}
+
+impl From<String> for UrlCondition {
+  fn from(pattern: String) -> Self {
+    Self::Matcher(UrlMatcher::glob_or_literal(pattern))
+  }
+}
+
+impl From<&String> for UrlCondition {
+  fn from(pattern: &String) -> Self {
+    Self::Matcher(UrlMatcher::glob_or_literal(pattern.as_str()))
+  }
+}
+
 impl fmt::Debug for UrlCondition {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.write_str(&self.describe())
@@ -272,6 +296,15 @@ impl UrlMatcher {
     Ok(Self::Glob { pattern, regex })
   }
 
+  /// Build a matcher from a Playwright-style glob string, falling back to an
+  /// exact string match if the converted regex fails to compile (for example on
+  /// unbalanced `{` / `}` braces).
+  #[must_use]
+  pub fn glob_or_literal(pattern: impl Into<String>) -> Self {
+    let pattern = pattern.into();
+    Self::glob(pattern.clone()).unwrap_or_else(|_| Self::predicate(move |url| url == pattern))
+  }
+
   /// Wrap a pre-compiled regex in a matcher.
   #[must_use]
   pub fn regex(re: regex::Regex) -> Self {
@@ -368,6 +401,12 @@ impl UrlMatcher {
       (Self::Predicate(a), Self::Predicate(b)) => Arc::ptr_eq(a, b),
       _ => false,
     }
+  }
+}
+
+impl From<regex::Regex> for UrlMatcher {
+  fn from(re: regex::Regex) -> Self {
+    Self::Regex(re)
   }
 }
 
@@ -646,5 +685,36 @@ mod tests {
     let g = UrlMatcher::glob("x").unwrap();
     let r = UrlMatcher::regex(regex::Regex::new("x").unwrap());
     assert!(!g.equivalent(&r));
+  }
+
+  #[tokio::test]
+  async fn url_condition_from_str_string_and_regex() {
+    let from_str: UrlCondition = "**/dashboard".into();
+    assert!(from_str.test("https://example.com/app/dashboard").await.unwrap());
+    assert!(!from_str.test("https://example.com/login").await.unwrap());
+
+    let owned = String::from("**/settings/*");
+    let from_string_ref: UrlCondition = (&owned).into();
+    assert!(
+      from_string_ref
+        .test("https://example.com/settings/profile")
+        .await
+        .unwrap()
+    );
+    let from_string: UrlCondition = owned.into();
+    assert!(from_string.test("https://example.com/settings/profile").await.unwrap());
+
+    let re = regex::Regex::new(r"/users/\d+$").unwrap();
+    let from_regex: UrlCondition = re.clone().into();
+    assert!(from_regex.test("https://example.com/users/42").await.unwrap());
+    assert!(!from_regex.test("https://example.com/users/abc").await.unwrap());
+
+    let matcher: UrlMatcher = re.into();
+    assert!(matcher.matches("https://example.com/users/99"));
+
+    // Unbalanced braces fall back cleanly to exact literal comparison instead of panicking.
+    let unbalanced: UrlCondition = "https://example.com/{unclosed".into();
+    assert!(unbalanced.test("https://example.com/{unclosed").await.unwrap());
+    assert!(!unbalanced.test("https://example.com/other").await.unwrap());
   }
 }

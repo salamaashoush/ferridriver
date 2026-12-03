@@ -151,7 +151,8 @@ fn code_frame(error: &TestFailure, cwd: &Path) -> Option<String> {
 fn first_user_frame(stack: &str) -> Option<(String, u32, u32)> {
   stack.lines().find_map(|raw| {
     let line = raw.trim();
-    let line = line.strip_prefix("at ").unwrap_or(line);
+    let line = line.strip_prefix("panicked at ").map_or(line, str::trim);
+    let line = line.strip_prefix("at ").map_or(line, str::trim);
     let location = line
       .strip_suffix(')')
       .and_then(|framed| framed.rsplit_once('('))
@@ -282,6 +283,10 @@ mod tests {
     assert_eq!(
       first_user_frame("    at toHaveText (eval_script:10:19)\n    at <anonymous> (probe.spec.ts:4:43)"),
       Some(("probe.spec.ts".to_string(), 4, 43))
+    );
+    assert_eq!(
+      first_user_frame("panicked at tests/e2e.rs:25:9\nstack backtrace:"),
+      Some(("tests/e2e.rs".to_string(), 25, 9))
     );
   }
 }

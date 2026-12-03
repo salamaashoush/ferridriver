@@ -3,100 +3,127 @@
 //! Run with a browser installed (`ferridriver install chromium`):
 //!
 //! ```sh
-//! cargo test -p rust-e2e-example --test e2e -- --headless
-//! cargo test -p rust-e2e-example --test e2e -- --grep dashboard --workers 1
+//! cargo test -p rust-e2e-example --test e2e
+//! cargo test -p rust-e2e-example --test e2e axum_app -- --headed
+//! cargo test -p rust-e2e-example --test e2e -- --grep checkout --workers 1
 //! ```
 //!
-//! See docs/rust-testing.md for the full authoring guide.
+//! See `docs/rust-testing.md` and `site/docs/test-runner/frameworks.md` for
+//! the full authoring guides.
+
+#[cfg(feature = "script-debug")]
+use ferridriver_script as _;
 
 use ferridriver_test::prelude::*;
 
-/// A custom fixture: seeded data shared per test, with cleanup.
+#[path = "support/axum_app.rs"]
+mod axum_app;
+
+/// Infallible custom fixture — plain return type, no `Result` wrapper needed.
 #[fixture(scope = "test")]
-#[expect(
-  clippy::unnecessary_wraps,
-  reason = "`#[fixture]` takes the teardown-carrying form only as `Result<Fixture<T>>`"
-)]
-fn seeded_users(_ctx: TestContext) -> ferridriver_test::Result<Fixture<Vec<String>>> {
-  let users = vec!["alice".to_string(), "bob".to_string()];
-  Ok(Fixture::new(users).on_teardown(|users| async move {
-    // Real fixtures would release external resources here.
-    drop(users);
-  }))
+fn default_labels() -> Vec<String> {
+  vec!["smoke".to_owned(), "rust".to_owned()]
 }
 
-/// Typed fixture parameters: `page` is a built-in, `seeded_users` the
-/// custom fixture above (parameter name = fixture name).
+/// Custom fixture with async LIFO cleanup via `Fixture::new(...).on_teardown(...)`.
+#[fixture(scope = "test")]
+fn seeded_users() -> Fixture<Vec<String>> {
+  let users = vec!["alice".to_owned(), "bob".to_owned()];
+  Fixture::new(users).on_teardown(|users| async move {
+    // Real fixtures would release external resources here.
+    drop(users);
+  })
+}
+
+/// Typed `&T` fixture injection, owned `expect(...)` subjects, and explicit
+/// `-> ferridriver_test::Result<()>`.
 #[ferritest]
-async fn lists_seeded_users(page: Arc<Page>, seeded_users: Arc<Vec<String>>) {
+async fn lists_seeded_users(
+  page: &Page,
+  seeded_users: &Vec<String>,
+  default_labels: &Vec<String>,
+) -> ferridriver_test::Result<()> {
   page
     .goto("data:text/html,<ul><li>alice</li><li>bob</li></ul><h1>Users</h1>")
     .await?;
-  expect(&page.get_by_role("heading")).to_have_text("Users").await?;
+  expect(page.get_by_role("heading")).to_have_text("Users").await?;
   let count: usize = page.eval("() => document.querySelectorAll('li').length").await?;
   assert_eq!(count, seeded_users.len());
+  assert_eq!(default_labels.len(), 2);
+  Ok(())
 }
 
-/// Action builders: options chain as setters, no bags at call sites.
+/// Action builders: untyped millisecond timeouts and chained setters.
 #[ferritest(tag = "smoke", viewport = "800x600")]
-async fn fills_a_form(page: Arc<Page>) {
+async fn fills_a_form(page: &Page) -> ferridriver_test::Result<()> {
   page
     .goto("data:text/html,<input id='name'><button id='go'>Go</button><p id='out'></p>")
     .await?;
-  page.fill("#name", "ferris").timeout(2_000u64).await?;
-  page
-    .eval::<()>(
-      "() => document.querySelector('#go').addEventListener('click', () => { \
-         document.querySelector('#out').textContent = document.querySelector('#name').value; })",
-    )
+  step("fill name and submit", || async {
+    page.fill("#name", "ferris").timeout(2_000).await?;
+    page
+      .eval::<()>(
+        "() => document.querySelector('#go').addEventListener('click', () => { \
+           document.querySelector('#out').textContent = document.querySelector('#name').value; })",
+      )
+      .await?;
+    page.locator("#go").click().await?;
+    Ok::<_, TestFailure>(())
+  })
+  .await?;
+  expect(page.locator("#out"))
+    .timeout(2_000)
+    .to_have_text("ferris")
     .await?;
-  page.locator("#go").click().await?;
-  expect(&page.locator("#out")).to_have_text("ferris").await?;
+  Ok(())
 }
 
 /// Event combinator: the waiter arms before the action runs.
 #[ferritest]
-async fn captures_console_from_click(page: Arc<Page>) {
+async fn captures_console_from_click(page: &Page) -> ferridriver_test::Result<()> {
   page
     .goto("data:text/html,<button onclick=\"console.log('clicked')\">go</button>")
     .await?;
   let (message, ()) = page.expect_console(|| page.click("button")).await?;
   assert_eq!(message.text(), "clicked");
+  Ok(())
 }
 
-/// Parameterized rows with readable names.
+/// Parameterized rows with readable names and `&Page` injection.
 #[ferritest_each(data = [("alice", 5), ("bob", 3)], names = ["alice length", "bob length"])]
-async fn name_lengths(page: Arc<Page>, name: &str, len: usize) {
+async fn name_lengths(page: &Page, name: &str, len: usize) -> ferridriver_test::Result<()> {
   page.goto(&format!("data:text/html,<p>{name}</p>")).await?;
   let text: String = page.locator("p").eval("el => el.textContent").await?;
   assert_eq!(text.len(), len);
+  Ok(())
 }
 
 /// Filters chain like the getters, and `string | RegExp` is one type
 /// for locators and assertions alike.
 #[ferritest]
-async fn filters_and_regexes(page: Arc<Page>) {
+async fn filters_and_regexes(page: &Page) -> ferridriver_test::Result<()> {
   page
     .goto("data:text/html,<ul><li class='done'>Ship it <button>x</button></li><li>Write tests</li></ul>")
     .await?;
   let items = page.get_by_role("listitem");
   let shipped = items.filter().has_text(regex::Regex::new(r"(?i)^ship")?);
   expect(&shipped).to_have_class(regex::Regex::new(r"\bdone\b")?).await?;
-  expect(&items.filter().has(page.get_by_role("button")))
+  expect(items.filter().has(page.get_by_role("button")))
     .to_have_count(1)
     .await?;
-  expect(&items.filter().has_not_text("Ship"))
+  expect(items.filter().has_not_text("Ship"))
     .to_have_text("Write tests")
     .await?;
-  expect(&page.get_by_role("list"))
+  expect(page.get_by_role("list"))
     .to_match_aria_snapshot("- listitem: Write tests")
     .await?;
+  Ok(())
 }
 
 /// `?` takes any error, `Context` explains a missing value, and polling
 /// uses the configured expect timeout unless told otherwise.
 #[ferritest]
-async fn errors_polling_and_attachments(page: Arc<Page>, test_info: Arc<TestInfo>) {
+async fn errors_polling_and_attachments(page: &Page, test_info: &TestInfo) -> ferridriver_test::Result<()> {
   page
     .goto("data:text/html,<p id='n'>0</p><script>setTimeout(() => n.textContent = '3', 300)</script>")
     .await?;
@@ -109,20 +136,25 @@ async fn errors_polling_and_attachments(page: Arc<Page>, test_info: Arc<TestInfo
       .flatten()
       .unwrap_or_default()
   };
-  expect_poll(read).not().to_equal("0".to_string()).await?;
+  expect_poll(read).not().to_equal("0".to_owned()).await?;
   let count: u32 = read().await.parse()?;
   assert_eq!(count, 3);
-  let first_even = [1u32, 5, 8]
+  let first_even = [1_u32, 5, 8]
     .into_iter()
     .find(|n| n % 2 == 0)
     .context("no even number")?;
   assert_eq!(first_even, 8);
   test_info.attach("count", "text/plain", count.to_string()).await;
+  Ok(())
 }
 
-/// Script and wait helpers take their options as setters too.
+/// Script tags, function waits, and ergonomic `FulfillResponse::json`.
 #[ferritest]
-async fn script_tags_and_function_waits(page: Arc<Page>) {
+async fn script_tags_function_waits_and_json_fulfill(page: &Page) -> ferridriver_test::Result<()> {
+  let sample = FulfillResponse::json(&json!({ "status": "ok" }))?;
+  assert_eq!(sample.status, 200);
+  assert_eq!(sample.content_type.as_deref(), Some("application/json"));
+
   page.goto("data:text/html,<p>ready?</p>").await?;
   page
     .add_script_tag()
@@ -130,14 +162,33 @@ async fn script_tags_and_function_waits(page: Arc<Page>) {
     .await?;
   page
     .wait_for_function("() => window.ready === 'yes'")
-    .polling(50u64)
+    .polling(50)
     .await?;
   let flag: String = page.eval("() => window.ready").await?;
   assert_eq!(flag, "yes");
   page
     .wait_for_function_with("n => document.querySelectorAll('p').length === n", &1)
-    .timeout(2_000u64)
+    .timeout(2_000)
     .await?;
+  Ok(())
+}
+
+/// Standard Rust `#[should_panic(expected = "...")]` works on `#[ferritest]`.
+#[ferritest]
+#[should_panic(expected = "expected invariant violation")]
+async fn verifies_should_panic_attribute() {
+  let actual = 1_u32 + 1;
+  assert_eq!(actual, 3, "expected invariant violation");
+}
+
+/// Standard Rust `#[ignore = "..."]` skips the test unless `--ignored` or
+/// `--include-ignored` is passed.
+#[ferritest]
+#[ignore = "demonstrates standard Rust #[ignore] support"]
+async fn ignored_external_smoke(page: &Page) -> ferridriver_test::Result<()> {
+  page.goto("https://example.com").await?;
+  expect(page).to_have_title("Example Domain").await?;
+  Ok(())
 }
 
 /// Repetitions whose `shows_cart` has run, so `pays` can prove it came second.
@@ -149,29 +200,32 @@ mod checkout_flow {
   use ferridriver_test::prelude::*;
 
   #[before_each]
-  async fn open_cart(page: Arc<Page>) {
+  async fn open_cart(page: &Page) -> ferridriver_test::Result<()> {
     page
       .goto("data:text/html,<h1>Cart</h1><button id='pay'>Pay</button>")
       .await?;
+    Ok(())
   }
 
   #[ferritest]
-  async fn shows_cart(page: Arc<Page>, test_info: Arc<TestInfo>) {
-    expect(&page.get_by_role("heading")).to_have_text("Cart").await?;
+  async fn shows_cart(page: &Page, test_info: &TestInfo) -> ferridriver_test::Result<()> {
+    expect(page.get_by_role("heading")).to_have_text("Cart").await?;
     super::CARTS_SHOWN
       .lock()
       .map_err(TestFailure::msg)?
       .push(test_info.repeat_each_index);
+    Ok(())
   }
 
   #[ferritest]
-  async fn pays(page: Arc<Page>, test_info: Arc<TestInfo>) {
+  async fn pays(page: &Page, test_info: &TestInfo) -> ferridriver_test::Result<()> {
     page.get_by_role("button").name("Pay").click().await?;
     let shown = super::CARTS_SHOWN.lock().map_err(TestFailure::msg)?;
     assert!(
       shown.contains(&test_info.repeat_each_index),
       "serial tests run in source order"
     );
+    Ok(())
   }
 }
 

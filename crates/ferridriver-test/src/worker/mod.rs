@@ -30,13 +30,13 @@ mod resources;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use artifacts::test_artifact_dir_name;
 use artifacts::{
   RawResult, absolutize, after_hooks_step, artifact_dir_name, capture_screenshot, describe_pending_calls,
-  evaluate_condition, failure_attachments, judge, raw_result, record_failure_in_trace, redact_trace, run_caught,
-  sanitize_filename, snapshot_dir, stop_video, take_page_snapshot, video_file, wants_page_snapshot,
-  with_teardown_failure, write_error_context,
+  evaluate_condition, failure_attachments, judge, raw_result, record_failure_in_trace, redact_trace, sanitize_filename,
+  snapshot_dir, stop_video, take_page_snapshot, video_file, wants_page_snapshot, with_teardown_failure,
+  write_error_context,
 };
+pub(crate) use artifacts::{run_caught, test_artifact_dir_name, with_panic_capture};
 #[cfg(test)]
 use context_config::{EffectiveContextConfig, build_context_options, config_viewport};
 use context_config::{build_effective_context_config, build_suite_effective_context_config, core_http_credentials};
@@ -94,8 +94,9 @@ pub struct WorkerTestResult {
 /// Per-suite state tracked on this worker.
 struct SuiteState {
   repeat_each_index: u32,
+  worker_auto_ran: bool,
   before_all_ran: bool,
-  before_all_failed: bool,
+  before_all_error: Option<TestFailure>,
   hooks: Arc<Hooks>,
   fixture_pool: FixturePool,
 }
@@ -115,6 +116,9 @@ pub struct Worker {
   /// this run (a UI following the live trace). Off for a plain run: the
   /// trace is only read once it has been zipped, so buffering wins.
   live_traces: bool,
+  /// Run tests annotated with `skip`/`fixme` instead of skipping them
+  /// (libtest `--ignored` / `--include-ignored`).
+  run_ignored: bool,
   /// Contexts pre-created for this worker's upcoming tests. Shared by
   /// every test the worker runs; drained when the worker exits.
   pool: Arc<crate::context_pool::ContextPool>,
@@ -130,8 +134,17 @@ impl Worker {
       config,
       event_bus,
       live_traces,
+      run_ignored: false,
       pool,
     }
+  }
+
+  /// Run tests marked `skip` / `fixme` rather than skipping them
+  /// (`--ignored` / `--include-ignored`).
+  #[must_use]
+  pub(crate) fn with_run_ignored(mut self, run_ignored: bool) -> Self {
+    self.run_ignored = run_ignored;
+    self
   }
 
   /// The run facts every outcome this worker produces carries: which
@@ -251,7 +264,9 @@ impl Worker {
   }
 
   /// Run `afterAll` for every suite whose `beforeAll` ran on this worker.
-  async fn run_after_all(&self, active_suites: &FxHashMap<String, SuiteState>) {
+  /// Returns every hook failure so worker teardown surfaces them as run errors.
+  async fn run_after_all(&self, active_suites: &FxHashMap<String, SuiteState>) -> Vec<String> {
+    let mut errors = Vec::new();
     for (suite_key, state) in active_suites {
       if !state.before_all_ran {
         continue;
@@ -276,9 +291,11 @@ impl Worker {
         };
         if let Err(e) = self.run_suite_hook(hook, &state.fixture_pool, step).await {
           tracing::warn!(target: "ferridriver::worker", "afterAll error: {e}");
+          errors.push(format!("afterAll failed for '{suite_key}': {e}"));
         }
       }
     }
+    errors
   }
 
   /// Run work items from `rx` until it closes or `stop_flag` is set, then
@@ -331,6 +348,7 @@ impl Worker {
       let _held = crate::locks::acquire(locks.iter().map(String::as_str)).await;
       match item {
         WorkItem::Single(assignment) => {
+          self.pool.set_remaining_work(rx.len() + usize::from(pending.is_some()));
           let result = ferridriver_expect::with_expect_config(
             self.expect_config(),
             Box::pin(self.run_single(&browser_handle, &custom_fixture_pool, &mut active_suites, *assignment)),
@@ -343,7 +361,8 @@ impl Worker {
         },
         WorkItem::Serial(batch) => {
           let results =
-            Box::pin(self.run_serial_batch(&browser_handle, &custom_fixture_pool, &mut active_suites, batch)).await;
+            Box::pin(self.run_serial_batch(&browser_handle, &custom_fixture_pool, &mut active_suites, batch, &rx))
+              .await;
           for result in results {
             if result_tx.send(result).await.is_err() {
               break;
@@ -358,18 +377,23 @@ impl Worker {
     }
 
     // Run afterAll for every suite that had beforeAll on this worker.
-    Box::pin(self.run_after_all(&active_suites)).await;
+    let mut cleanup_errors = Box::pin(self.run_after_all(&active_suites)).await;
 
-    let mut cleanup_errors = Vec::new();
     for state in active_suites.values() {
       if let Err(error) = state.fixture_pool.teardown_all().await {
         cleanup_errors.push(error.to_string());
       }
     }
-    for pool in [&custom_fixture_pool, &root_fixture_pool] {
-      if let Err(error) = pool.teardown_all().await {
-        cleanup_errors.push(error.to_string());
-      }
+    if let Err(error) = custom_fixture_pool.teardown_all().await {
+      cleanup_errors.push(error.to_string());
+    }
+    // Global fixture pools are owned and torn down once by the runner after
+    // all workers finish; a worker only tears down a caller-supplied Worker
+    // root pool.
+    if root_fixture_pool.scope() != FixtureScope::Global
+      && let Err(error) = root_fixture_pool.teardown_all().await
+    {
+      cleanup_errors.push(error.to_string());
     }
 
     // Close contexts pre-created for tests that never arrived, before
@@ -402,12 +426,14 @@ impl Worker {
     custom_pool: &FixturePool,
     active_suites: &mut FxHashMap<String, SuiteState>,
     batch: SerialBatch,
+    rx: &async_channel::Receiver<WorkItem>,
   ) -> Vec<WorkerTestResult> {
     let mut results = Vec::with_capacity(batch.assignments.len());
     let mut serial_failed = false;
 
     let mut assignments = batch.assignments.into_iter();
     while let Some(assignment) = assignments.next() {
+      self.pool.set_remaining_work(rx.len() + assignments.len());
       if serial_failed {
         // Skip remaining tests in the serial suite.
         let test = &assignment.test;
@@ -514,34 +540,41 @@ impl Worker {
       "dispatching test",
     );
 
-    // If beforeAll failed, skip this test.
-    if Box::pin(self.ensure_suite_ready(browser, custom_pool, active_suites, &assignment)).await {
+    // Check static skip/fixme annotations BEFORE setting up the suite so
+    // `beforeAll` and worker auto fixtures do not run when every test in a
+    // suite is skipped.
+    if !self.run_ignored && should_skip(test, &self.config.browser) {
       let outcome = TestOutcome {
         test_id: test.id.clone(),
         status: TestStatus::Skipped,
         duration: Duration::ZERO,
         attempt,
         max_attempts,
-        error: Some(TestFailure {
-          message: format!("skipped: beforeAll failed for suite '{}'", assignment.suite_key),
-          stack: None,
-          diff: None,
-          screenshot: None,
-          error_context: None,
-        }),
         annotations: test.annotations.clone(),
         ..self.outcome_base(test, SystemTime::now())
       };
       return self.finish(outcome, false, assignment);
     }
 
-    if should_skip(test, &self.config.browser) {
+    // If a worker auto fixture or beforeAll hook failed/panicked, fail this
+    // test with that error so the run exits non-zero and reporters display it.
+    if let Some(failure) = Box::pin(self.ensure_suite_ready(browser, custom_pool, active_suites, &assignment)).await {
+      if let Some(event_bus) = &self.event_bus {
+        event_bus.emit(ReporterEvent::TestStarted {
+          test_id: test.id.clone(),
+          project: self.config.name.clone().unwrap_or_default(),
+          attempt,
+          worker_id: self.id,
+        });
+      }
       let outcome = TestOutcome {
         test_id: test.id.clone(),
-        status: TestStatus::Skipped,
+        status: TestStatus::Failed,
         duration: Duration::ZERO,
         attempt,
         max_attempts,
+        errors: vec![failure.clone()],
+        error: Some(failure),
         annotations: test.annotations.clone(),
         ..self.outcome_base(test, SystemTime::now())
       };
@@ -582,15 +615,16 @@ impl Worker {
 
   /// Set up the test's suite on this worker the first time one of its
   /// tests arrives: its fixture pool, its worker-scope `auto` fixtures and
-  /// its `beforeAll` hooks. Returns whether a `beforeAll` hook failed, in
-  /// which case none of the suite's tests run.
+  /// its `beforeAll` hooks. Returns `Some(TestFailure)` when a worker `auto`
+  /// fixture or `beforeAll` hook failed/panicked/timed out, in which case
+  /// the suite's tests fail with that error.
   async fn ensure_suite_ready(
     &self,
     browser: &Arc<crate::runner::BrowserHandle>,
     custom_pool: &FixturePool,
     active_suites: &mut FxHashMap<String, SuiteState>,
     assignment: &TestAssignment,
-  ) -> bool {
+  ) -> Option<TestFailure> {
     let test_id = &assignment.test.id;
     let suite_key = &assignment.suite_key;
     let hooks = &assignment.hooks;
@@ -607,26 +641,37 @@ impl Worker {
         Arc::clone(&self.pool),
         false,
       ));
-      let suite_pool = custom_pool.child_with_defs(build_suite_fixture_defs(&suite_resources), FixtureScope::Worker);
+      // Use `child_overlay` so suite-specific browser/context/page stay local
+      // to the suite while custom worker fixtures delegate to `custom_pool`
+      // and are shared with every test on this worker (no double instantiation).
+      let suite_pool = custom_pool.child_overlay(build_suite_fixture_defs(&suite_resources), FixtureScope::Worker);
       suite_pool.inject("test_info", suite_test_info);
 
       SuiteState {
         repeat_each_index: test_id.repeat_each_index,
+        worker_auto_ran: false,
         before_all_ran: false,
-        before_all_failed: false,
+        before_all_error: None,
         hooks: Arc::clone(hooks),
         fixture_pool: suite_pool,
       }
     });
 
     // Worker-scope `auto: true` fixtures resolve once before beforeAll runs.
-    for name in suite_state.fixture_pool.auto_fixture_names_for(FixtureScope::Worker) {
-      if let Err(e) = suite_state.fixture_pool.resolve(&name).await {
-        tracing::warn!(target: "ferridriver::worker", "auto fixture '{name}' (suite) failed: {e}");
+    if !suite_state.worker_auto_ran {
+      suite_state.worker_auto_ran = true;
+      for name in suite_state.fixture_pool.auto_fixture_names_for(FixtureScope::Worker) {
+        let pool = suite_state.fixture_pool.clone();
+        let res = run_caught(async move { pool.resolve(&name).await.map_err(TestFailure::from) }).await;
+        if let Err(e) = res {
+          tracing::error!(target: "ferridriver::worker", "worker auto fixture failed: {e}");
+          suite_state.before_all_error = Some(e);
+          break;
+        }
       }
     }
 
-    if !suite_state.before_all_ran && !hooks.before_all.is_empty() {
+    if suite_state.before_all_error.is_none() && !suite_state.before_all_ran && !hooks.before_all.is_empty() {
       for (i, hook) in hooks.before_all.iter().enumerate() {
         let step = SuiteHookStep {
           test_id: test_id.clone(),
@@ -637,17 +682,17 @@ impl Worker {
         let result = self.run_suite_hook(hook, &suite_state.fixture_pool, step).await;
         if let Err(e) = result {
           tracing::error!(target: "ferridriver::worker", "beforeAll failed for {suite_key}: {e}");
-          suite_state.before_all_failed = true;
+          suite_state.before_all_error = Some(e.context(format!("beforeAll failed for suite '{suite_key}'")));
           break;
         }
       }
       suite_state.before_all_ran = true;
     }
-    suite_state.before_all_failed
+    suite_state.before_all_error.clone()
   }
 
   /// Run one `beforeAll` / `afterAll` hook, reported as a step of
-  /// `step.test_id`.
+  /// `step.test_id`, bounded by `config.timeout`.
   async fn run_suite_hook(
     &self,
     hook: &crate::model::SuiteHookFn,
@@ -669,8 +714,20 @@ impl Worker {
         },
       )));
     }
+    let timeout = Duration::from_millis(self.config.timeout);
     let start = Instant::now();
-    let result = run_caught(hook(pool.clone())).await;
+    let result = if timeout.is_zero() {
+      run_caught(hook(pool.clone())).await
+    } else {
+      match ferridriver::pause::run_within(timeout, run_caught(hook(pool.clone()))).await {
+        Ok(res) => res,
+        Err(_) => Err(TestFailure::msg(format!(
+          "{} timeout of {}ms exceeded.",
+          step.title,
+          timeout.as_millis()
+        ))),
+      }
+    };
     let duration = start.elapsed();
     if let Some(event_bus) = &self.event_bus {
       event_bus.emit(ReporterEvent::StepFinished(Arc::new(
@@ -818,25 +875,15 @@ impl Worker {
     let hooks = &assignment.hooks;
     let start = Instant::now();
     let started_at = SystemTime::now();
-    let run = self.prepare_attempt(browser, custom_pool, test, attempt, self.timeout_for(test), start);
+    let timeout = self.timeout_for(test);
+    let run = self.prepare_attempt(browser, custom_pool, test, attempt, timeout, start);
 
     let setup = match Box::pin(self.set_up_attempt(&run, test, attempt, &hooks.before_each)).await {
       Ok(setup) => setup,
       Err(e) => {
-        let () = run.resources.close().await;
-        let failure = TestFailure::wrap("failed to create page", &e);
-        let outcome = TestOutcome {
-          test_id: test_id.clone(),
-          status: TestStatus::Failed,
-          duration: start.elapsed(),
-          attempt,
-          max_attempts,
-          errors: vec![failure.clone()],
-          error: Some(failure),
-          annotations: test.annotations.clone(),
-          ..self.outcome_base(test, started_at)
-        };
-        return (outcome, attempt < max_attempts);
+        return self
+          .handle_setup_failure(&run, test, attempt, max_attempts, timeout, start, started_at, &e)
+          .await;
       },
     };
     let AttemptSetup {
@@ -844,7 +891,7 @@ impl Worker {
       budget_started,
       before_each_err,
       timed_out_while,
-      mut page_for_artifacts,
+      page_for_artifacts,
       video_handle,
       api_steps: _api_steps,
     } = setup;
@@ -883,7 +930,7 @@ impl Worker {
     }
 
     let after = AfterBudget::new(&self.config, timeout_dur);
-    let mut teardown_stuck = Box::pin(run.run_after_each(&hooks.after_each, &after)).await;
+    let (mut teardown_stuck, teardown_errors) = run.tear_down_hooks_and_fixtures(&hooks.after_each, &after).await;
 
     // Release the debugger's hold before the artifacts are collected: the
     // session it published points at this test's context, and the next
@@ -892,11 +939,10 @@ impl Worker {
       hook.test_finished().await;
     }
 
-    if page_for_artifacts.is_none() {
-      page_for_artifacts = run.test_pool.try_get_cached::<ferridriver::Page>("page");
-    }
-    let test_failed =
-      timeout_result.as_ref().is_err() || timeout_result.as_ref().is_ok_and(std::result::Result::is_err);
+    let page_for_artifacts = resolve_artifact_page(page_for_artifacts, &run).await;
+    let test_failed = timeout_result.as_ref().is_err()
+      || timeout_result.as_ref().is_ok_and(std::result::Result::is_err)
+      || !teardown_errors.is_empty();
     let ended = AttemptEnd {
       attempt,
       test_failed,
@@ -920,9 +966,77 @@ impl Worker {
       max_attempts,
       interrupted,
       artifacts,
-      teardown_failure: teardown_stuck.map(|phase| after.exceeded_while(phase)),
+      teardown_errors,
+      teardown_timeout: teardown_stuck.map(|phase| after.exceeded_while(phase)),
     };
     Box::pin(self.settle_outcome(test, &run, ended, settled)).await
+  }
+
+  /// Tear down any partially initialized test-scoped fixtures and browser
+  /// context when attempt setup fails (e.g. video page creation fails).
+  #[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper extracted from run_attempt to keep attempt flow concise"
+  )]
+  async fn handle_setup_failure(
+    &self,
+    run: &AttemptRun,
+    test: &crate::model::TestCase,
+    attempt: u32,
+    max_attempts: u32,
+    timeout: Duration,
+    start: Instant,
+    started_at: SystemTime,
+    err: &ferridriver::FerriError,
+  ) -> (TestOutcome, bool) {
+    let after = AfterBudget::new(&self.config, timeout);
+    let mut teardown_stuck = None;
+    let fixture_teardown_err = after_hooks_step(
+      after.start,
+      &after.updates,
+      &mut teardown_stuck,
+      "tearing down test fixtures",
+      run.test_pool.teardown_all(),
+    )
+    .await
+    .and_then(Result::err)
+    .map(TestFailure::from);
+    let _ = after_hooks_step(
+      after.start,
+      &after.updates,
+      &mut teardown_stuck,
+      "closing the browser context",
+      run.resources.close(),
+    )
+    .await;
+    let failure = TestFailure::wrap("failed to create page", err);
+    let mut errors = vec![failure.clone()];
+    let (status, error) = with_teardown_failure(
+      TestStatus::Failed,
+      Some(failure),
+      &mut errors,
+      fixture_teardown_err,
+      false,
+    );
+    let (status, error) = with_teardown_failure(
+      status,
+      error,
+      &mut errors,
+      teardown_stuck.map(|phase| after.exceeded_while(phase)),
+      true,
+    );
+    let outcome = TestOutcome {
+      test_id: test.id.clone(),
+      status,
+      duration: start.elapsed(),
+      attempt,
+      max_attempts,
+      errors,
+      error,
+      annotations: test.annotations.clone(),
+      ..self.outcome_base(test, started_at)
+    };
+    (outcome, attempt < max_attempts)
   }
 
   /// `--debug`: the body has not started and the context is live, which is
@@ -986,14 +1100,17 @@ impl Worker {
     attempt: u32,
     before_each: &[crate::model::HookFn],
   ) -> Result<AttemptSetup, ferridriver::FerriError> {
-    // Worker-scoped fixtures (the browser) are set up outside the test's
+    // Worker-scoped and global-scoped fixtures are set up outside the test's
     // budget, as Playwright gives them a slot of their own.
-    let mut before_each_err = run
-      .test_pool
-      .resolve_worker_dependencies(&test.fixture_requests)
-      .await
-      .err()
-      .map(TestFailure::from);
+    let mut before_each_err = run_caught(async {
+      run
+        .test_pool
+        .resolve_worker_dependencies(&test.fixture_requests)
+        .await
+        .map_err(TestFailure::from)
+    })
+    .await
+    .err();
 
     // Test-scoped fixture setup, beforeEach and the body then spend one
     // budget, as they do in Playwright (`workerMain.ts` runs them in the
@@ -1008,14 +1125,21 @@ impl Worker {
     let mut timed_out_while: Option<&'static str> = None;
     if before_each_err.is_none() {
       match run.set_up_auto_fixtures(budget).await {
-        Ok(result) => before_each_err = result.err().map(TestFailure::from),
+        Ok(result) => before_each_err = result.err(),
         Err(ferridriver::pause::Timedout) => timed_out_while = Some("setting up fixtures"),
       }
     }
 
     let mut page_for_artifacts = None;
     let mut video_handle = None;
-    if before_each_err.is_none() && timed_out_while.is_none() && self.config.video.mode.should_record(attempt) {
+    let wants_page = test.fixture_requests.iter().any(|f| f == "page");
+    let has_browser_request =
+      run.test_pool.requests_browser_fixture(&test.fixture_requests) || run.resources.current_context().await.is_some();
+    if before_each_err.is_none()
+      && timed_out_while.is_none()
+      && self.config.video.mode.should_record(attempt)
+      && (wants_page || has_browser_request)
+    {
       match Box::pin(self.start_video(run, budget, attempt)).await {
         VideoStart::TimedOut => timed_out_while = Some("setting up fixtures"),
         VideoStart::Started { page, handle } => {
@@ -1263,7 +1387,8 @@ impl Worker {
       max_attempts,
       interrupted,
       artifacts,
-      teardown_failure,
+      teardown_errors,
+      teardown_timeout,
     } = settled;
     let Artifacts {
       screenshot,
@@ -1336,7 +1461,7 @@ impl Worker {
     // `error` stays the first for the ones that show one.
     let mut errors: Vec<TestFailure> = error.iter().cloned().collect();
     errors.extend(soft_errors);
-    let (status, error) = with_teardown_failure(status, error, &mut errors, teardown_failure);
+    let (status, error) = apply_teardown_outcomes(status, error, &mut errors, teardown_errors, teardown_timeout);
     let outcome = TestOutcome {
       test_id: test_id.clone(),
       status,
@@ -1457,30 +1582,38 @@ struct AttemptRun {
 
 impl AttemptRun {
   /// `fut` as the test's own code runs: its calls filed under the test,
-  /// its soft assertions collected on it.
+  /// its soft assertions collected on it, and its [`TestInfo`] bound to
+  /// the task-local step context.
   fn in_test_scope<F: std::future::Future>(&self, fut: F) -> impl std::future::Future<Output = F::Output> {
-    ferridriver::trace::with_call_owner(
-      Arc::clone(&self.call_owner),
-      ferridriver_expect::with_sink(
-        Arc::clone(&self.test_info) as Arc<dyn ferridriver_expect::SoftSink>,
-        fut,
+    crate::with_current_test_info(
+      Arc::clone(&self.test_info),
+      ferridriver::trace::with_call_owner(
+        Arc::clone(&self.call_owner),
+        ferridriver_expect::with_sink(
+          Arc::clone(&self.test_info) as Arc<dyn ferridriver_expect::SoftSink>,
+          fut,
+        ),
       ),
     )
   }
 
   /// Playwright `auto: true` fixtures resolve regardless of whether the
-  /// test body destructured them. Walk the full def graph for this scope
-  /// (and any narrower parents) and pre-resolve.
+  /// test body destructured them. Walk the full def graph for `Test` scope
+  /// and pre-resolve, catching panics cleanly.
   async fn set_up_auto_fixtures(
     &self,
     budget: ferridriver::pause::BudgetStart,
-  ) -> Result<ferridriver::Result<()>, ferridriver::pause::Timedout> {
-    ferridriver::pause::run_within_updates_from(budget, self.modifiers.timeout_updates.subscribe(), async {
-      for name in self.test_pool.auto_fixture_names_for(FixtureScope::Test) {
-        self.test_pool.resolve(&name).await?;
-      }
-      Ok::<(), ferridriver::FerriError>(())
-    })
+  ) -> Result<Result<(), TestFailure>, ferridriver::pause::Timedout> {
+    ferridriver::pause::run_within_updates_from(
+      budget,
+      self.modifiers.timeout_updates.subscribe(),
+      self.in_test_scope(run_caught(async {
+        for name in self.test_pool.auto_fixture_names_for(FixtureScope::Test) {
+          self.test_pool.resolve(&name).await.map_err(TestFailure::from)?;
+        }
+        Ok(())
+      })),
+    )
     .await
   }
 
@@ -1516,9 +1649,15 @@ impl AttemptRun {
   }
 
   /// Run the `afterEach` hooks in order on the after-hooks budget. A
-  /// failing hook is logged and the rest still run; one that runs the
-  /// budget out stops them, and the phase it stopped in is returned.
-  async fn run_after_each(&self, hooks: &[crate::model::HookFn], after: &AfterBudget) -> Option<&'static str> {
+  /// failing/panicking hook is collected and the remaining hooks still run;
+  /// one that runs the budget out stops them, returning the phase it stopped
+  /// in alongside any errors collected so far.
+  async fn run_after_each(
+    &self,
+    hooks: &[crate::model::HookFn],
+    after: &AfterBudget,
+  ) -> (Option<&'static str>, Vec<TestFailure>) {
+    let mut errors = Vec::new();
     for (i, hook) in hooks.iter().enumerate() {
       let step_handle = self
         .test_info
@@ -1534,15 +1673,62 @@ impl AttemptRun {
         let message = format!("afterEach timeout of {}ms exceeded.", after.limit.as_millis());
         tracing::warn!(target: "ferridriver::worker", "{message}");
         step_handle.end(Some(message));
-        return Some("running afterEach hooks");
+        return (Some("running afterEach hooks"), errors);
       };
       step_handle.end(result.as_ref().err().map(|e| e.message.clone()));
       if let Err(e) = result {
         tracing::warn!(target: "ferridriver::worker", "afterEach error: {e}");
+        errors.push(e);
       }
     }
-    None
+    (None, errors)
   }
+
+  /// Run `afterEach` hooks followed by test-scoped fixture teardown
+  /// (`on_teardown` / `on_teardown_result`) in LIFO order under `after`,
+  /// before closing the browser context.
+  async fn tear_down_hooks_and_fixtures(
+    &self,
+    hooks: &[crate::model::HookFn],
+    after: &AfterBudget,
+  ) -> (Option<&'static str>, Vec<TestFailure>) {
+    let (mut teardown_stuck, mut teardown_errors) = Box::pin(self.run_after_each(hooks, after)).await;
+    if let Some(Err(err)) = after_hooks_step(
+      after.start,
+      &after.updates,
+      &mut teardown_stuck,
+      "tearing down test fixtures",
+      self.test_pool.teardown_all(),
+    )
+    .await
+    {
+      teardown_errors.push(TestFailure::from(err));
+    }
+    (teardown_stuck, teardown_errors)
+  }
+}
+
+/// Find the page to capture failure artifacts from: the video page if opened,
+/// else the cached `page` fixture, else the first page discovered on the
+/// active context.
+async fn resolve_artifact_page(
+  existing: Option<Arc<ferridriver::Page>>,
+  run: &AttemptRun,
+) -> Option<Arc<ferridriver::Page>> {
+  if existing.is_some() {
+    return existing;
+  }
+  if let Some(page) = run.test_pool.try_get_cached::<ferridriver::Page>("page") {
+    return Some(page);
+  }
+  run
+    .resources
+    .current_context()
+    .await?
+    .discover_pages()
+    .await
+    .ok()
+    .and_then(|pages| pages.into_iter().next())
 }
 
 /// After hooks get a budget of their own, the larger of the configured
@@ -1623,7 +1809,10 @@ struct Settled {
   /// The browser calls a timeout interrupted.
   interrupted: Vec<ferridriver::trace::PendingCall>,
   artifacts: Artifacts,
-  teardown_failure: Option<TestFailure>,
+  /// Errors from `afterEach` hooks and test-scoped fixture teardowns.
+  teardown_errors: Vec<TestFailure>,
+  /// Timeout error if `AfterBudget` expired during teardown.
+  teardown_timeout: Option<TestFailure>,
 }
 
 /// What a test recorded on its `TestInfo` while it ran.
@@ -1665,6 +1854,21 @@ struct SuiteHookStep {
   title: String,
   /// How the step's error reads.
   describe: fn(&TestFailure) -> String,
+}
+
+/// Apply non-timeout teardown failures (`afterEach`, fixture `on_teardown`) and
+/// any after-hooks timeout onto the attempt's settled status and error list.
+fn apply_teardown_outcomes(
+  mut status: TestStatus,
+  mut error: Option<TestFailure>,
+  errors: &mut Vec<TestFailure>,
+  teardown_errors: Vec<TestFailure>,
+  teardown_timeout: Option<TestFailure>,
+) -> (TestStatus, Option<TestFailure>) {
+  for failure in teardown_errors {
+    (status, error) = with_teardown_failure(status, error, errors, Some(failure), false);
+  }
+  with_teardown_failure(status, error, errors, teardown_timeout, true)
 }
 
 /// `beforeEach`, or `beforeEach [1]` when the suite has several.

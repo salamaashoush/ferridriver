@@ -10,7 +10,6 @@
 //! sync; a lagged tab is resynchronized from the state snapshot instead
 //! of silently missing updates.
 
-use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -24,60 +23,16 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use tokio::sync::{broadcast, mpsc};
 
-use crate::model::{AttachmentBody, TestOutcome, TestPlan};
+use crate::model::TestPlan;
+#[cfg(test)]
+use crate::model::{AttachmentBody, TestOutcome};
 use crate::reporter::{ReporterEvent, Subscription};
+#[cfg(test)]
+use crate::ui_wire::encode_url_path;
+use crate::ui_wire::{export_live_trace_zip, is_loopback_origin, test_list_json};
+pub use crate::ui_wire::{register_live_trace, reporter_event_to_json, start_live_trace_server, unregister_live_trace};
 
 const INDEX_HTML: &str = include_str!("ui_assets/index.html");
-
-/// Live-trace registry: the composite session key of the in-progress
-/// trace for each running test, keyed by the test's full name. The
-/// worker publishes into it when a test's trace starts and removes the
-/// entry when the trace stops; the `/live-trace` endpoint reads it to
-/// export a snapshot of the still-growing trace on demand. Process-
-/// global (like the core recorder registry) so the worker and the UI
-/// server share it without threading a handle through the run loop.
-static LIVE_TRACES: std::sync::LazyLock<std::sync::Mutex<rustc_hash::FxHashMap<String, String>>> =
-  std::sync::LazyLock::new(|| std::sync::Mutex::new(rustc_hash::FxHashMap::default()));
-
-/// Last exported live snapshot per composite — polls where the trace
-/// grew nothing since serve the cached bytes instead of paying an
-/// O(trace) zip re-export per tick. Entries are evicted when their
-/// trace unregisters, so the map only ever holds actively watched
-/// recordings.
-static EXPORT_CACHE: std::sync::LazyLock<std::sync::Mutex<rustc_hash::FxHashMap<String, (u64, axum::body::Bytes)>>> =
-  std::sync::LazyLock::new(|| std::sync::Mutex::new(rustc_hash::FxHashMap::default()));
-
-/// Publish the active trace's composite key for `test_full_name` so the
-/// UI server can export live snapshots while the test runs.
-pub fn register_live_trace(test_full_name: &str, composite: &str) {
-  LIVE_TRACES
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .insert(test_full_name.to_string(), composite.to_string());
-}
-
-/// Drop the live-trace entry for `test_full_name` (trace stopped) and
-/// evict its cached export snapshot.
-pub fn unregister_live_trace(test_full_name: &str) {
-  let composite = LIVE_TRACES
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .remove(test_full_name);
-  if let Some(composite) = composite {
-    EXPORT_CACHE
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .remove(&composite);
-  }
-}
-
-fn live_trace_composite(test_full_name: &str) -> Option<String> {
-  LIVE_TRACES
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .get(test_full_name)
-    .cloned()
-}
 
 /// The trace viewer this server hands out.
 ///
@@ -355,33 +310,6 @@ impl UiServer {
   }
 }
 
-/// Bind a minimal server exposing ONLY `/live-trace` on an ephemeral
-/// localhost port. Harness binaries under `ferridriver test --ui` run in
-/// a separate process from the CLI's UI server, so the CLI cannot export
-/// their in-progress recorder spools; each harness serves its own live
-/// snapshots and advertises the absolute URL on `testStarted`
-/// (responses carry `Access-Control-Allow-Origin: *`, so the app's
-/// poller fetches them cross-origin).
-///
-/// # Errors
-///
-/// Errors if the listener cannot bind.
-pub async fn start_live_trace_server() -> ferridriver::error::Result<SocketAddr> {
-  use ferridriver::FerriError;
-
-  let app = Router::new().route("/live-trace", get(live_trace));
-  let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-    .await
-    .map_err(|e| FerriError::backend(format!("bind live-trace server: {e}")))?;
-  let addr = listener
-    .local_addr()
-    .map_err(|e| FerriError::backend(format!("live-trace server local_addr: {e}")))?;
-  tokio::spawn(async move {
-    let _ = axum::serve(listener, app).await;
-  });
-  Ok(addr)
-}
-
 async fn index() -> Html<&'static str> {
   Html(INDEX_HTML)
 }
@@ -434,42 +362,11 @@ async fn live_trace(
   headers: axum::http::HeaderMap,
   Query(params): Query<rustc_hash::FxHashMap<String, String>>,
 ) -> Response {
-  use ferridriver::trace::LiveTraceSnapshot;
-
   let Some(key) = params.get("key") else {
     return StatusCode::BAD_REQUEST.into_response();
   };
-  let Some(composite) = live_trace_composite(key) else {
-    return StatusCode::NOT_FOUND.into_response();
-  };
-
-  let cached = EXPORT_CACHE
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .get(&composite)
-    .cloned();
-  let known_version = cached.as_ref().map(|(version, _)| *version);
-
-  let composite_owned = composite.clone();
-  let exported =
-    tokio::task::spawn_blocking(move || ferridriver::trace::export_live_snapshot(&composite_owned, known_version))
-      .await;
-
-  let served = match exported {
-    Ok(Ok(LiveTraceSnapshot::Unchanged(_))) => cached.map(|(_, bytes)| bytes),
-    Ok(Ok(LiveTraceSnapshot::Zip { version, bytes })) => {
-      let bytes = axum::body::Bytes::from(bytes);
-      EXPORT_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(composite, (version, bytes.clone()));
-      Some(bytes)
-    },
-    _ => None,
-  };
-
-  match served {
-    Some(bytes) => live_trace_response(&headers, bytes),
+  match export_live_trace_zip(key).await {
+    Some(bytes) => live_trace_response(&headers, axum::body::Bytes::copy_from_slice(&bytes)),
     None => StatusCode::NOT_FOUND.into_response(),
   }
 }
@@ -504,23 +401,6 @@ async fn ws_upgrade(
     Some(_) => return StatusCode::FORBIDDEN.into_response(),
   }
   ws.on_upgrade(move |socket| client_session(socket, state))
-}
-
-/// Whether `origin` is an http(s) origin on a loopback host. Loopback
-/// pages (this app, another local dev server) may talk to the server;
-/// external origins may not.
-fn is_loopback_origin(origin: &str) -> bool {
-  let Some(rest) = origin
-    .strip_prefix("http://")
-    .or_else(|| origin.strip_prefix("https://"))
-  else {
-    return false;
-  };
-  let host = match rest.rsplit_once(':') {
-    Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
-    _ => rest,
-  };
-  matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
 /// CORS reflection for artifact/live-trace responses: echo the caller's
@@ -632,67 +512,6 @@ fn resolve_artifact_path(root: &Path, relative: &str) -> Option<PathBuf> {
   canonical.starts_with(&canonical_root).then_some(canonical)
 }
 
-/// Percent-encode a string for use as a URL query-parameter value
-/// (encodes `/` too, unlike [`encode_url_path`]). The `/live-trace`
-/// handler reads it back via axum's query decoding.
-fn encode_query_value(value: &str) -> String {
-  let mut encoded = String::with_capacity(value.len());
-  for byte in value.bytes() {
-    match byte {
-      b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => encoded.push(byte as char),
-      _ => {
-        let _ = write!(encoded, "%{byte:02X}");
-      },
-    }
-  }
-  encoded
-}
-
-/// Percent-encode a relative artifact path for use in a URL path,
-/// keeping `/` separators intact.
-fn encode_url_path(relative: &str) -> String {
-  let mut encoded = String::with_capacity(relative.len());
-  for byte in relative.bytes() {
-    match byte {
-      b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => encoded.push(byte as char),
-      _ => {
-        let _ = write!(encoded, "%{byte:02X}");
-      },
-    }
-  }
-  encoded
-}
-
-/// Build the `testList` message from a plan, overlaying known statuses.
-pub(crate) fn test_list_json(plan: &TestPlan, statuses: &rustc_hash::FxHashMap<String, String>) -> serde_json::Value {
-  let suites: Vec<serde_json::Value> = plan
-    .suites
-    .iter()
-    .map(|suite| {
-      let tests: Vec<serde_json::Value> = suite
-        .tests
-        .iter()
-        .map(|test| {
-          let id = test.id.execution_key();
-          let status = statuses.get(&id).map_or("idle", String::as_str);
-          serde_json::json!({
-            "id": id,
-            "title": test.id.name,
-            "file": test.id.file_location(),
-            "status": status,
-          })
-        })
-        .collect();
-      serde_json::json!({
-        "title": suite.name,
-        "file": suite.file,
-        "tests": tests,
-      })
-    })
-    .collect();
-  serde_json::json!({ "type": "testList", "suites": suites })
-}
-
 /// Drop snapshot statuses/outcomes whose test id no longer appears in
 /// the `testList` message about to be published.
 fn prune_to_listed_tests(snapshot: &mut UiSnapshot, list: &serde_json::Value) {
@@ -726,138 +545,6 @@ fn overlay_statuses(list: &mut serde_json::Value, statuses: &rustc_hash::FxHashM
       }
     }
   }
-}
-
-/// Map a [`ReporterEvent`] to its websocket JSON message. Explicit
-/// mapping — the wire shape is API; internal reporter types stay
-/// unserialized.
-#[must_use]
-pub fn reporter_event_to_json(event: &ReporterEvent, artifacts_root: &Path) -> serde_json::Value {
-  match event {
-    ReporterEvent::RunStarted {
-      total_tests,
-      num_workers,
-      ..
-    } => serde_json::json!({
-      "type": "runStarted",
-      "totalTests": total_tests,
-      "workers": num_workers,
-    }),
-    ReporterEvent::WorkerStarted { worker_id } => serde_json::json!({
-      "type": "workerStarted",
-      "workerId": worker_id,
-    }),
-    ReporterEvent::TestStarted { test_id, attempt, .. } => serde_json::json!({
-      "type": "testStarted",
-      "id": test_id.execution_key(),
-      "attempt": attempt,
-      // Live-trace snapshot endpoint the viewer polls while the test
-      // runs (404 until the test's trace actually starts). The key is
-      // the test's execution key, percent-encoded as a query value.
-      "liveTraceUrl": format!("/live-trace?key={}", encode_query_value(&test_id.execution_key())),
-    }),
-    ReporterEvent::StepStarted(step) => serde_json::json!({
-      "type": "stepStarted",
-      "id": step.test_id.execution_key(),
-      "stepId": step.step_id,
-      "parentStepId": step.parent_step_id,
-      "title": step.title,
-      "category": step.category.to_string(),
-      // The step's own file — a `.feature` line for BDD, the call site
-      // for `test.step`.
-      "location": step.location.as_ref().map(ToString::to_string),
-    }),
-    ReporterEvent::StepFinished(step) => serde_json::json!({
-      "type": "stepFinished",
-      "id": step.test_id.execution_key(),
-      "stepId": step.step_id,
-      "title": step.title,
-      "category": step.category.to_string(),
-      "durationMs": u64::try_from(step.duration.as_millis()).unwrap_or(u64::MAX),
-      "error": step.error,
-    }),
-    ReporterEvent::TestFinished { outcome } => serde_json::json!({
-      "type": "testFinished",
-      "id": outcome.test_id.execution_key(),
-      "outcome": outcome_json(outcome, artifacts_root),
-    }),
-    ReporterEvent::WorkerFinished { worker_id } => serde_json::json!({
-      "type": "workerFinished",
-      "workerId": worker_id,
-    }),
-    ReporterEvent::RunFinished {
-      total,
-      passed,
-      failed,
-      skipped,
-      flaky,
-      duration,
-      status,
-    } => serde_json::json!({
-      "type": "runFinished",
-      "status": status.as_str(),
-      "totals": {
-        "total": total,
-        "passed": passed,
-        "failed": failed,
-        "skipped": skipped,
-        "flaky": flaky,
-        "durationMs": u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
-      },
-    }),
-    ReporterEvent::TestOutput(output) => serde_json::json!({
-      "type": "testOutput",
-      "id": output.test_id.execution_key(),
-      "stream": if output.stderr { "stderr" } else { "stdout" },
-      "text": output.text,
-    }),
-    ReporterEvent::RunError { error } => serde_json::json!({
-      "type": "runError",
-      "error": error.message,
-      "stack": error.stack,
-    }),
-  }
-}
-
-fn outcome_json(outcome: &TestOutcome, artifacts_root: &Path) -> serde_json::Value {
-  let attachments: Vec<serde_json::Value> = outcome
-    .attachments
-    .iter()
-    .map(|attachment| {
-      let mut entry = serde_json::json!({
-        "name": attachment.name,
-        "contentType": attachment.content_type,
-      });
-      if let AttachmentBody::Path(ref path) = attachment.body {
-        entry["path"] = serde_json::Value::String(path.display().to_string());
-        if let Ok(relative) = path.strip_prefix(artifacts_root) {
-          // A URL path separates with `/` whatever the platform's paths use.
-          let relative = relative
-            .components()
-            .map(|component| component.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
-          let encoded = encode_url_path(&relative);
-          entry["urlPath"] = serde_json::Value::String(format!("/artifact/{encoded}"));
-        }
-      }
-      entry
-    })
-    .collect();
-  serde_json::json!({
-    "status": outcome.status.to_string(),
-    // How the attempt reads once its declared expectation is applied:
-    // a `test.fail()` test carries `status: "failed"` and
-    // `outcome: "expected"`, and a UI colors by the latter.
-    "outcome": crate::model::outcome_kind(&[outcome.status], outcome.expected_status).as_str(),
-    "expectedStatus": crate::reporter::base::expected_status_str(outcome.expected_status),
-    "durationMs": u64::try_from(outcome.duration.as_millis()).unwrap_or(u64::MAX),
-    "attempt": outcome.attempt,
-    "error": outcome.error.as_ref().map(ToString::to_string),
-    "attachments": attachments,
-    "stdout": outcome.stdout,
-    "stderr": outcome.stderr,
-  })
 }
 
 #[cfg(test)]

@@ -7,7 +7,15 @@ use rustc_hash::FxHashMap;
 use tokio::sync::Mutex;
 
 use super::context_config::{EffectiveContextConfig, build_context_options};
-use crate::fixture::{FixtureDef, FixtureScope};
+use crate::fixture::{FixtureDef, FixturePool, FixtureScope};
+
+async fn resolve_base_url_fixture(pool: &FixturePool) -> ferridriver::error::Result<Option<String>> {
+  if !pool.has_fixture("base_url") {
+    return Ok(None);
+  }
+  let url = pool.get::<String>("base_url").await?;
+  Ok(Some((*url).clone()))
+}
 
 enum TestBrowserState {
   Empty,
@@ -22,6 +30,9 @@ enum TestBrowserState {
 pub(super) struct TestBrowserResources {
   handle: Arc<crate::runner::BrowserHandle>,
   effective: EffectiveContextConfig,
+  /// Optional override resolved lazily from a user-defined `#[fixture]` named
+  /// `base_url` returning `String`.
+  base_url_override: std::sync::RwLock<Option<String>>,
   output_dir: std::path::PathBuf,
   state: Mutex<TestBrowserState>,
   trace: Option<TraceSpec>,
@@ -105,12 +116,33 @@ impl TestBrowserResources {
     Self {
       handle,
       effective,
+      base_url_override: std::sync::RwLock::new(None),
       output_dir,
       state: Mutex::new(TestBrowserState::Empty),
       trace,
       pool,
       wants_page,
     }
+  }
+
+  pub(super) fn set_base_url_override(&self, url: String) {
+    *self
+      .base_url_override
+      .write()
+      .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(url);
+  }
+
+  fn effective_config(&self) -> EffectiveContextConfig {
+    let mut effective = self.effective.clone();
+    if let Some(url) = self
+      .base_url_override
+      .read()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .as_ref()
+    {
+      effective.request_base_url = Some(url.clone());
+    }
+    effective
   }
 
   /// Take a context+page pair for this test, from the pool when one was
@@ -127,8 +159,9 @@ impl TestBrowserResources {
       return None;
     }
     let backend = browser.backend_kind();
-    let opts = build_context_options(&self.effective, &self.output_dir, backend);
-    let key = self.effective.pool_key(backend);
+    let effective = self.effective_config();
+    let opts = build_context_options(&effective, &self.output_dir, backend);
+    let key = effective.pool_key(backend);
     Some(Box::pin(self.pool.acquire(browser, &key, &opts, backend)).await)
   }
 
@@ -137,7 +170,8 @@ impl TestBrowserResources {
   /// does.
   pub(super) async fn browser(&self) -> ferridriver::error::Result<Arc<ferridriver::Browser>> {
     let browser = self.handle.get().await?;
-    let opts = build_context_options(&self.effective, &self.output_dir, browser.backend_kind());
+    let effective = self.effective_config();
+    let opts = build_context_options(&effective, &self.output_dir, browser.backend_kind());
     Ok(Arc::new(browser.inheriting_context_options(opts)))
   }
 
@@ -230,7 +264,8 @@ impl TestBrowserResources {
           };
           return Ok(ctx);
         }
-        let opts = build_context_options(&self.effective, &self.output_dir, browser.backend_kind());
+        let effective = self.effective_config();
+        let opts = build_context_options(&effective, &self.output_dir, browser.backend_kind());
         let (ctx, page) = new_test_context(&browser, opts).await?;
         let ctx = Arc::new(ctx);
         self.adopt_context(&ctx).await;
@@ -275,7 +310,8 @@ impl TestBrowserResources {
           };
           return Ok(page);
         }
-        let opts = build_context_options(&self.effective, &self.output_dir, backend);
+        let effective = self.effective_config();
+        let opts = build_context_options(&effective, &self.output_dir, backend);
         let (ctx, page) = new_test_context(&browser, opts.clone()).await?;
         let ctx = Arc::new(ctx);
         self.adopt_context(&ctx).await;
@@ -428,9 +464,12 @@ fn build_browser_fixture_defs(
       dependencies: vec![WORKER_BROWSER_LAUNCH.into()],
       setup: Arc::new({
         let resources = Arc::clone(resources);
-        move |_pool| {
+        move |pool| {
           let resources = Arc::clone(&resources);
           Box::pin(async move {
+            if let Some(url) = resolve_base_url_fixture(&pool).await? {
+              resources.set_base_url_override(url);
+            }
             let browser = Box::pin(resources.browser()).await?;
             Ok(browser as Arc<dyn std::any::Any + Send + Sync>)
           })
@@ -450,9 +489,12 @@ fn build_browser_fixture_defs(
       dependencies: vec!["browser".into()],
       setup: Arc::new({
         let resources = Arc::clone(resources);
-        move |_pool| {
+        move |pool| {
           let resources = Arc::clone(&resources);
           Box::pin(async move {
+            if let Some(url) = resolve_base_url_fixture(&pool).await? {
+              resources.set_base_url_override(url);
+            }
             let ctx = Box::pin(resources.context()).await?;
             Ok(ctx as Arc<dyn std::any::Any + Send + Sync>)
           })
@@ -472,9 +514,12 @@ fn build_browser_fixture_defs(
       dependencies: vec!["browser".into()],
       setup: Arc::new({
         let resources = Arc::clone(resources);
-        move |_pool| {
+        move |pool| {
           let resources = Arc::clone(&resources);
           Box::pin(async move {
+            if let Some(url) = resolve_base_url_fixture(&pool).await? {
+              resources.set_base_url_override(url);
+            }
             let page = Box::pin(resources.page()).await?;
             Ok(page as Arc<dyn std::any::Any + Send + Sync>)
           })
@@ -498,14 +543,15 @@ pub(super) fn build_request_def(
     name: "request".into(),
     scope: FixtureScope::Test,
     dependencies: vec![],
-    setup: Arc::new(move |_pool| {
+    setup: Arc::new(move |pool| {
       let base_url = base_url.clone();
       let http_credentials = http_credentials.clone();
       let proxy = proxy.clone();
       Box::pin(async move {
+        let resolved_base_url = resolve_base_url_fixture(&pool).await?.or(base_url);
         Ok(Arc::new(ferridriver::http_client::HttpClient::new(
           ferridriver::http_client::HttpClientOptions {
-            base_url,
+            base_url: resolved_base_url,
             http_credentials,
             proxy,
             ..Default::default()

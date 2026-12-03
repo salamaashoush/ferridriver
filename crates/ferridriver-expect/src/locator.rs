@@ -9,15 +9,13 @@
 //! expression the page's engine judges and how a failure prints. The
 //! judging and the retrying are in the `web` module.
 
-use std::borrow::Borrow;
-
 use ferridriver::Locator;
 use ferridriver::expect::ExpectParams;
 
 use crate::AssertionFailure;
-use crate::builder::{CheckedOptions, Expect, HaveCssOptions, InViewportOptions};
+use crate::builder::{AsSubject, CheckedOptions, Expect, HaveCssOptions, InViewportOptions};
 use crate::value::StringOrRegex;
-use crate::web::{Printed, Receiver, Shown, WebAssert, expected_text};
+use crate::web::{Printed, Receiver, Shown, WebAssert, expected_text, prefix_message};
 
 /// Options shared by the text matchers (`toHaveText` / `toContainText`).
 /// Mirrors Playwright's `{ ignoreCase?, useInnerText? }`.
@@ -27,15 +25,17 @@ pub struct TextMatchOptions {
   pub use_inner_text: bool,
 }
 
-impl<L: Borrow<Locator>> Expect<'_, L> {
+impl<L: AsSubject<Locator>> Expect<L> {
   fn web(&self, method: &'static str, params: ExpectParams, printed: Printed) -> WebAssert<'_> {
     WebAssert {
       method,
-      receiver: Receiver::Locator(self.subject.borrow()),
+      receiver: Receiver::Locator(self.subject.as_subject()),
       params,
       printed,
       timeout: self.timeout,
       is_soft: self.is_soft,
+      message: self.message.as_deref(),
+      location: self.location,
     }
   }
 
@@ -631,10 +631,15 @@ impl<L: Borrow<Locator>> Expect<'_, L> {
   pub async fn to_have_role(&self, expected: impl Into<StringOrRegex>) -> Result<(), AssertionFailure> {
     let expected = expected.into();
     if matches!(expected, StringOrRegex::Regex { .. }) {
-      return Err(AssertionFailure::new(
-        "\"role\" argument in toHaveRole must be a string",
-        None,
-      ));
+      let header = prefix_message(
+        self.message.as_deref(),
+        "\"role\" argument in toHaveRole must be a string".to_owned(),
+      );
+      return crate::soft::absorb(
+        AssertionFailure::new(header, None)
+          .with_location(self.location)
+          .with_soft(self.is_soft),
+      );
     }
     self
       .text("toHaveRole", self.params("to.have.role"), expected, false, false, None)

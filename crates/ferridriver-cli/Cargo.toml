@@ -26,8 +26,8 @@ profiling = ["ferridriver-test/profiling"]
 async-trait = { workspace = true }
 ferridriver-mcp = { workspace = true }
 ferridriver-script = { workspace = true }
-ferridriver-config = { workspace = true }
-ferridriver-test = { workspace = true }
+ferridriver-config = { workspace = true, features = ["yaml"] }
+ferridriver-test = { workspace = true, features = ["full"] }
 ferridriver-bdd = { workspace = true }
 ferridriver-testjs = { workspace = true }
 ferridriver-session = { workspace = true }

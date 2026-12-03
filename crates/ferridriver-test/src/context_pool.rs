@@ -50,6 +50,10 @@ pub(crate) type PoolKey = String;
 /// exact rather than best-effort.
 pub(crate) struct ContextPool {
   depth: usize,
+  /// Upper bound on speculative prewarm entries based on remaining queued work
+  /// (`0` when no queued tests remain so the final test does not spawn wasted
+  /// background contexts).
+  speculative_cap: AtomicUsize,
   inbox: Mutex<Inbox>,
   /// Pre-creation stops for the rest of the worker's life once a refill
   /// fails: nothing was waiting on it, so there is no test to attribute
@@ -89,6 +93,7 @@ impl ContextPool {
     let (tx, rx) = mpsc::unbounded_channel();
     Arc::new(Self {
       depth,
+      speculative_cap: AtomicUsize::new(depth),
       inbox: Mutex::new(Inbox {
         ready: VecDeque::new(),
         rx,
@@ -100,6 +105,12 @@ impl ContextPool {
       hits: AtomicUsize::new(0),
       misses: AtomicUsize::new(0),
     })
+  }
+
+  /// Bound future speculative pre-creations by the remaining queued work on
+  /// this worker (`0` when no queued work remains).
+  pub(crate) fn set_remaining_work(&self, remaining: usize) {
+    self.speculative_cap.store(remaining.min(self.depth), Ordering::Relaxed);
   }
 
   /// Take a context+page for `key`.
@@ -117,7 +128,7 @@ impl ContextPool {
   ) -> ferridriver::error::Result<(Arc<ferridriver::ContextRef>, Arc<ferridriver::Page>)> {
     let prepared = loop {
       let mut inbox = self.inbox.lock().await;
-      inbox.drain_arrivals();
+      inbox.drain_arrivals(&self.disabled);
       if let Some(prepared) = inbox.take(key) {
         self.hits.fetch_add(1, Ordering::Relaxed);
         // Replace what was just taken while this test runs. Refilling
@@ -148,14 +159,14 @@ impl ContextPool {
       }
       // Single-consumer: this worker is the only `acquire` in flight, so
       // awaiting here cannot strand another test's arrival.
-      inbox.await_one().await;
+      inbox.await_one(&self.disabled).await;
     };
 
     browser.publish_context(&prepared.ctx);
     Ok((prepared.ctx, prepared.page))
   }
 
-  /// Top the pool up to `depth`, counting what is already in flight.
+  /// Top the pool up to `min(depth, speculative_cap)`, counting what is already in flight.
   fn spawn_refills(
     self: &Arc<Self>,
     inbox: &mut Inbox,
@@ -164,10 +175,11 @@ impl ContextPool {
     opts: &ferridriver::options::BrowserContextOptions,
     backend: ferridriver::backend::BackendKind,
   ) {
-    if self.depth == 0 || self.disabled.load(Ordering::Relaxed) {
+    let target = self.depth.min(self.speculative_cap.load(Ordering::Relaxed));
+    if target == 0 || self.disabled.load(Ordering::Relaxed) {
       return;
     }
-    let want = self.depth.saturating_sub(inbox.ready.len() + inbox.in_flight);
+    let want = target.saturating_sub(inbox.ready.len() + inbox.in_flight);
     for _ in 0..want {
       inbox.in_flight += 1;
       let tx = inbox.tx.clone();
@@ -245,7 +257,7 @@ impl ContextPool {
       "context pool",
     );
     while inbox.in_flight + inbox.promoting > 0 {
-      inbox.await_one().await;
+      inbox.await_one(&self.disabled).await;
     }
     let held: Vec<Prepared> = inbox.ready.drain(..).collect();
     drop(inbox);
@@ -257,22 +269,22 @@ impl ContextPool {
 
 impl Inbox {
   /// Move everything the spawned refills have delivered into `ready`.
-  fn drain_arrivals(&mut self) {
+  fn drain_arrivals(&mut self, disabled: &AtomicBool) {
     while let Ok(msg) = self.rx.try_recv() {
-      self.accept(msg);
+      self.accept(msg, disabled);
     }
   }
 
   /// Block until one more delivery lands. Only called with something
   /// outstanding, and every spawned task sends exactly one message, so
   /// this cannot wait forever.
-  async fn await_one(&mut self) {
+  async fn await_one(&mut self, disabled: &AtomicBool) {
     if let Some(msg) = self.rx.recv().await {
-      self.accept(msg);
+      self.accept(msg, disabled);
     }
   }
 
-  fn accept(&mut self, msg: Delivery) {
+  fn accept(&mut self, msg: Delivery, disabled: &AtomicBool) {
     if msg.promotion {
       self.promoting = self.promoting.saturating_sub(1);
     } else {
@@ -280,7 +292,10 @@ impl Inbox {
     }
     match msg.result {
       Ok(prepared) => self.ready.push_back(prepared),
-      Err(e) => tracing::debug!(target: "ferridriver::worker", "context prewarm failed: {e}"),
+      Err(e) => {
+        disabled.store(true, Ordering::Relaxed);
+        tracing::debug!(target: "ferridriver::worker", "context prewarm failed: {e}");
+      },
     }
   }
 

@@ -230,6 +230,72 @@ where
   }
 }
 
+/// Convert a `#[ferritest]` body's return value into the runner's uniform
+/// `Result<(), TestFailure>`.
+///
+/// Implemented for `()` and for `Result<(), E>` where `E: fmt::Display + 'static`
+/// (covering [`TestFailure`], [`ferridriver::FerriError`],
+/// [`ferridriver_expect::AssertionFailure`], [`anyhow::Error`],
+/// `Box<dyn std::error::Error>`, `Box<dyn std::error::Error + Send + Sync>`,
+/// `String`, `&'static str`, and any standard error type).
+pub trait IntoTestResult {
+  /// Convert this test return value into a runner result.
+  ///
+  /// # Errors
+  ///
+  /// Returns the [`TestFailure`] when the test returned an `Err`.
+  fn into_test_result(self) -> std::result::Result<(), TestFailure>;
+}
+
+impl IntoTestResult for () {
+  fn into_test_result(self) -> std::result::Result<(), TestFailure> {
+    Ok(())
+  }
+}
+
+impl<E: fmt::Display + 'static> IntoTestResult for std::result::Result<(), E> {
+  fn into_test_result(self) -> std::result::Result<(), TestFailure> {
+    self.map_err(|err| {
+      let mut slot = Some(err);
+      let any: &mut dyn std::any::Any = &mut slot;
+      if let Some(failure) = any.downcast_mut::<Option<TestFailure>>().and_then(Option::take) {
+        return failure;
+      }
+      if let Some(ferri) = any
+        .downcast_mut::<Option<ferridriver::FerriError>>()
+        .and_then(Option::take)
+      {
+        return TestFailure::from_ferri(&ferri);
+      }
+      if let Some(assertion) = any
+        .downcast_mut::<Option<ferridriver_expect::AssertionFailure>>()
+        .and_then(Option::take)
+      {
+        return crate::expect::value::assertion_failure(assertion);
+      }
+      if let Some(anyhow_err) = any.downcast_mut::<Option<anyhow::Error>>().and_then(Option::take) {
+        return TestFailure::msg(format!("{anyhow_err:#}"));
+      }
+      if let Some(boxed) = any
+        .downcast_mut::<Option<Box<dyn std::error::Error>>>()
+        .and_then(Option::take)
+      {
+        return TestFailure::from_error(boxed.as_ref());
+      }
+      if let Some(boxed) = any
+        .downcast_mut::<Option<Box<dyn std::error::Error + Send + Sync>>>()
+        .and_then(Option::take)
+      {
+        return TestFailure::from_error(boxed.as_ref());
+      }
+      match slot {
+        Some(err) => TestFailure::msg(err),
+        None => TestFailure::msg(""),
+      }
+    })
+  }
+}
+
 /// Attach context to a failure on its way out, as `anyhow::Context`:
 ///
 /// ```ignore
@@ -272,5 +338,47 @@ impl<T> Context<T> for Option<T> {
 
   fn with_context<C: fmt::Display>(self, context: impl FnOnce() -> C) -> std::result::Result<T, TestFailure> {
     self.ok_or_else(|| TestFailure::msg(context()))
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn into_test_result_supports_unit_anyhow_boxed_error_and_strings() {
+    assert!(().into_test_result().is_ok());
+
+    let anyhow_err: std::result::Result<(), anyhow::Error> = Err(anyhow::anyhow!("root cause").context("outer layer"));
+    let failure = anyhow_err.into_test_result().expect_err("anyhow err");
+    assert!(failure.message.contains("outer layer"), "{}", failure.message);
+    assert!(failure.message.contains("root cause"), "{}", failure.message);
+
+    let boxed_err: std::result::Result<(), Box<dyn std::error::Error>> =
+      Err(Box::new(std::io::Error::other("io failure")));
+    let failure = boxed_err.into_test_result().expect_err("boxed err");
+    assert!(failure.message.contains("io failure"), "{}", failure.message);
+
+    let str_err: std::result::Result<(), &str> = Err("str failure");
+    assert_eq!(str_err.into_test_result().expect_err("str").message, "str failure");
+
+    let string_err: std::result::Result<(), String> = Err("string failure".to_string());
+    assert_eq!(
+      string_err.into_test_result().expect_err("string").message,
+      "string failure"
+    );
+
+    let rich = TestFailure {
+      message: "assertion failed".into(),
+      stack: Some("at tests/e2e.rs:10:5".into()),
+      diff: Some("- expected\n+ actual".into()),
+      screenshot: None,
+      error_context: Some("- button".into()),
+    };
+    let preserved: std::result::Result<(), TestFailure> = Err(rich);
+    let out = preserved.into_test_result().expect_err("preserved");
+    assert_eq!(out.stack.as_deref(), Some("at tests/e2e.rs:10:5"));
+    assert_eq!(out.diff.as_deref(), Some("- expected\n+ actual"));
+    assert_eq!(out.error_context.as_deref(), Some("- button"));
   }
 }

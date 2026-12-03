@@ -18,7 +18,7 @@ ferridriver = { workspace = true }
 ferridriver-codegen = { workspace = true }
 ferridriver-perf = { workspace = true }
 ferridriver-script = { workspace = true }
-ferridriver-config = { workspace = true }
+ferridriver-config = { workspace = true, features = ["yaml"] }
 ferridriver-bdd = { workspace = true }
 ferridriver-test = { workspace = true }
 rmcp = { workspace = true }

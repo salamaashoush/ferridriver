@@ -102,6 +102,23 @@ pub use page::Page;
 pub use url_matcher::{UrlMatcher, UrlPredicate};
 pub use video::Video;
 
+/// Commonly used browser automation types and entry points.
+pub mod prelude {
+  pub use crate::browser::Browser;
+  pub use crate::browser_type::{BrowserType, chromium, firefox, webkit};
+  pub use crate::context::ContextRef;
+  pub use crate::error::{FerriError, Result};
+  pub use crate::frame::Frame;
+  pub use crate::http_client::{HttpClient, HttpResponse};
+  pub use crate::locator::Locator;
+  pub use crate::options::{
+    FilePayload, LoadState, MediaOverride, MouseButton, SelectOptionValue, StorageStateInput, ViewportOption,
+  };
+  pub use crate::page::Page;
+  pub use crate::route::{ContinueOverrides, FulfillResponse, Route};
+  pub use crate::url_matcher::UrlMatcher;
+}
+
 // ── Public lower-level modules (needed by MCP server and consumers) ──
 pub mod backend;
 pub mod route;

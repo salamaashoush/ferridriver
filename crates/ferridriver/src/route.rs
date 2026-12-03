@@ -88,6 +88,66 @@ impl Default for FulfillResponse {
 }
 
 impl FulfillResponse {
+  /// Build a `200 OK` JSON response (`content-type: application/json`).
+  ///
+  /// # Errors
+  ///
+  /// Returns [`crate::error::FerriError`] if `value` fails to serialize.
+  pub fn json<T: serde::Serialize>(value: &T) -> crate::error::Result<Self> {
+    let body = serde_json::to_vec(value)?;
+    Ok(Self {
+      status: 200,
+      headers: Vec::new(),
+      body,
+      content_type: Some("application/json".to_owned()),
+    })
+  }
+
+  /// Build a `200 OK` plain-text response (`content-type: text/plain; charset=utf-8`).
+  #[must_use]
+  pub fn text(body: impl Into<String>) -> Self {
+    Self {
+      status: 200,
+      headers: Vec::new(),
+      body: body.into().into_bytes(),
+      content_type: Some("text/plain; charset=utf-8".to_owned()),
+    }
+  }
+
+  /// Build a `200 OK` HTML response (`content-type: text/html; charset=utf-8`).
+  #[must_use]
+  pub fn html(body: impl Into<String>) -> Self {
+    Self {
+      status: 200,
+      headers: Vec::new(),
+      body: body.into().into_bytes(),
+      content_type: Some("text/html; charset=utf-8".to_owned()),
+    }
+  }
+
+  /// Build an empty response with the given HTTP status code.
+  #[must_use]
+  pub fn status(status: i32) -> Self {
+    Self {
+      status,
+      ..Self::default()
+    }
+  }
+
+  /// Override the HTTP status code on this response.
+  #[must_use]
+  pub fn with_status(mut self, status: i32) -> Self {
+    self.status = status;
+    self
+  }
+
+  /// Append a response header.
+  #[must_use]
+  pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+    self.headers.push((name.into(), value.into()));
+    self
+  }
+
   /// Effective response headers, appending `content-type` when `content_type`
   /// is set and no `content-type` header (case-insensitive) is already present.
   #[must_use]
@@ -350,11 +410,27 @@ impl Route {
     }
   }
 
+  /// Fulfill with a JSON-serialized `200 OK` response (`content-type: application/json`).
+  ///
+  /// # Errors
+  ///
+  /// Returns [`crate::error::FerriError`] if `value` fails to serialize.
+  pub fn fulfill_json<T: serde::Serialize>(self, value: &T) -> crate::error::Result<()> {
+    let response = FulfillResponse::json(value)?;
+    self.fulfill(response);
+    Ok(())
+  }
+
   /// Continue the request, optionally with modifications.
   pub fn continue_route(mut self, overrides: ContinueOverrides) {
     if let Some(tx) = self.action_tx.take() {
       let _ = tx.send(RouteAction::Continue(overrides));
     }
+  }
+
+  /// Continue the request without modifications.
+  pub fn continue_default(self) {
+    self.continue_route(ContinueOverrides::default());
   }
 
   /// Fall back to the next matching handler, applying the given
@@ -375,6 +451,11 @@ impl Route {
     if let Some(tx) = self.action_tx.take() {
       let _ = tx.send(RouteAction::Abort(error_code.unwrap_or("failed").to_string()));
     }
+  }
+
+  /// Abort the request with the default `'failed'` error reason.
+  pub fn abort_default(self) {
+    self.abort(None);
   }
 
   /// Report that this handler's JS URL predicate did not match the
@@ -1059,5 +1140,67 @@ mod tests {
     assert_eq!(req.resource_type(), "Fetch");
     assert_eq!(req.post_data().as_deref(), Some("hello"));
     assert!(!req.is_navigation_request());
+  }
+
+  #[tokio::test]
+  async fn fulfill_response_constructors_and_route_helpers() {
+    #[derive(serde::Serialize)]
+    struct Payload {
+      ok: bool,
+      count: u32,
+    }
+
+    let json = FulfillResponse::json(&Payload { ok: true, count: 3 })
+      .unwrap()
+      .with_status(201)
+      .with_header("x-test", "1");
+    assert_eq!(json.status, 201);
+    assert_eq!(json.content_type.as_deref(), Some("application/json"));
+    assert_eq!(
+      serde_json::from_slice::<serde_json::Value>(&json.body).unwrap(),
+      serde_json::json!({ "ok": true, "count": 3 })
+    );
+    assert!(json.effective_headers().iter().any(|(k, v)| k == "x-test" && v == "1"));
+
+    let text = FulfillResponse::text("hello");
+    assert_eq!(text.status, 200);
+    assert_eq!(text.body, b"hello");
+    assert_eq!(text.content_type.as_deref(), Some("text/plain; charset=utf-8"));
+
+    let html = FulfillResponse::html("<h1>hi</h1>");
+    assert_eq!(html.status, 200);
+    assert_eq!(html.body, b"<h1>hi</h1>");
+    assert_eq!(html.content_type.as_deref(), Some("text/html; charset=utf-8"));
+
+    let empty = FulfillResponse::status(204);
+    assert_eq!(empty.status, 204);
+    assert_eq!(empty.body, b"");
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    Route::new(sample_request(), tx)
+      .fulfill_json(&Payload { ok: true, count: 7 })
+      .unwrap();
+    match rx.await.unwrap() {
+      RouteAction::Fulfill(resp) => {
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.content_type.as_deref(), Some("application/json"));
+        assert_eq!(
+          serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap(),
+          serde_json::json!({ "ok": true, "count": 7 })
+        );
+      },
+      other => panic!("expected Fulfill, got {other:?}"),
+    }
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    Route::new(sample_request(), tx).continue_default();
+    assert!(matches!(rx.await.unwrap(), RouteAction::Continue(_)));
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    Route::new(sample_request(), tx).abort_default();
+    match rx.await.unwrap() {
+      RouteAction::Abort(reason) => assert_eq!(reason, "failed"),
+      other => panic!("expected Abort, got {other:?}"),
+    }
   }
 }

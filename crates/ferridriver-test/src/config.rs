@@ -20,19 +20,80 @@ use std::path::PathBuf;
 
 // ── CLI parsing ─────────────────────────────────────────────────────────────
 
-/// Parse common CLI args from `std::env::args()` into [`CliOverrides`].
-///
-/// Handles all flags shared between E2E tests and BDD tests, plus BDD-specific
-/// flags (`--tags`, `--dry-run`, `--strict`, `--fail-fast`, `--step-timeout`,
-/// `--order`, `--language`). BDD flags are silently ignored when running
-/// non-BDD test runs.
-///
-/// `FERRITEST_*` environment variables seed the overrides first (the channel
-/// `ferridriver test` uses to reach harness binaries spawned through
-/// cargo/nextest, where extra CLI flags would be rejected by libtest
-/// binaries in the same run); explicit CLI flags win over them.
-/// `--debug`, `--debug start` or `--debug fail` from a harness binary's own
-/// argv.
+/// Output format selected for `--list`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ListFormat {
+  #[default]
+  Default,
+  Json,
+  /// Libtest / `cargo-nextest` compatible `<suite>::<name>: test` lines with no footer.
+  Terse,
+}
+
+/// Full result of parsing a Rust test harness binary's CLI arguments.
+#[expect(
+  clippy::struct_excessive_bools,
+  reason = "each bool represents an independent libtest CLI switch (--exact, --help, --ignored, --include-ignored)"
+)]
+#[derive(Debug, Clone, Default)]
+pub struct ParsedCliArgs {
+  pub overrides: CliOverrides,
+  pub list_format: ListFormat,
+  pub exact: bool,
+  pub show_help: bool,
+  pub ignored_only: bool,
+  pub include_ignored: bool,
+}
+
+/// Usage text printed for `--help` / `-h`.
+#[must_use]
+pub fn harness_usage_text() -> &'static str {
+  "\
+Usage: <test-binary> [OPTIONS] [FILTER...]
+
+Libtest / cargo-nextest compatible options:
+  [FILTER...]              Run only tests matching these substrings (or exact names with --exact)
+      --exact              Match filters against the exact test name
+      --skip <FILTER>      Skip tests matching FILTER (repeatable)
+      --list               List tests without running them
+      --format <FMT>       Listing format: pretty, terse, json
+      --test-threads <N>   Alias for --workers
+      --ignored            Run (or list) only skipped/ignored tests
+      --include-ignored    Run both normal and skipped/ignored tests
+      --nocapture          Accepted for cargo test / nextest compatibility
+  -h, --help               Show this help message and exit
+
+Ferridriver test options:
+  -j, --workers <N|P%>     Number of parallel workers (or CPU percentage)
+      --headed             Run browser in headed mode
+      --headless           Run browser in headless mode
+      --browser <NAME>     Browser engine: chromium, firefox, webkit, safari
+      --backend <NAME>     Protocol backend: cdp-pipe, cdp-ws, bidi, webkit
+      --base-url <URL>     Base URL for page.goto() and request fixtures
+  -c, --config <PATH>      Path to ferridriver.toml
+      --reporter <LIST>    Reporters (comma-separated or repeatable)
+      --retries <N>        Number of retries on failure
+      --timeout <MS>       Per-test timeout in milliseconds
+      --global-timeout <MS> Overall run timeout in milliseconds
+  -g, --grep <PATTERN>     Run tests matching regex PATTERN
+  -G, --grep-invert <PAT>  Exclude tests matching regex PAT
+      --tag <TAG>          Run only tests with TAG
+      --project <NAME>     Run only the named project (repeatable)
+      --shard <X/N>        Run shard X of N
+      --shuffle [SEED]     Randomize test execution order
+      --repeat-each <N>    Run each test N times
+  -x, --max-failures <N>   Stop after N failures (-x stops after 1)
+      --forbid-only        Fail if any test is marked .only
+      --last-failed        Re-run only tests that failed in the last run
+  -u, --update-snapshots [MODE] Update snapshots (all, changed, missing, none, default)
+      --ignore-snapshots   Skip snapshot comparisons
+      --video <MODE>       Video mode (off, on, retain-on-failure, on-first-retry)
+      --trace <MODE>       Trace mode (off, on, retain-on-failure, on-first-retry)
+      --debug [start|fail] Pause test execution for debugging"
+}
+
+/// `--debug`, `--debug start`, `--debug fail`, or `--debug=start|fail` from a
+/// harness binary's own argv.
 ///
 /// Parsed apart from [`CliOverrides`] because that type lives in
 /// `ferridriver-config`, below the debug surface — and a config field
@@ -43,39 +104,207 @@ use std::path::PathBuf;
 /// Returns the reason when `--debug` is followed by a value other than
 /// `start` or `fail`.
 pub fn parse_debug_mode() -> Result<Option<crate::debug::DebugMode>, String> {
-  let args: Vec<String> = std::env::args().collect();
-  let Some(at) = args.iter().position(|a| a == "--debug") else {
-    return Ok(None);
-  };
-  match args.get(at + 1).filter(|v| !v.starts_with('-')) {
+  if let Some(mode) = parse_debug_mode_from(std::env::args())? {
+    return Ok(Some(mode));
+  }
+  match std::env::var("FERRITEST_DEBUG").ok().filter(|v| !v.is_empty()) {
     Some(value) => value.parse().map(Some),
-    None => Ok(Some(crate::debug::DebugMode::Start)),
+    None => Ok(None),
   }
 }
 
+fn parse_debug_mode_from<I, S>(args: I) -> Result<Option<crate::debug::DebugMode>, String>
+where
+  I: IntoIterator<Item = S>,
+  S: Into<String>,
+{
+  let args: Vec<String> = args.into_iter().map(Into::into).collect();
+  for (idx, arg) in args.iter().enumerate().skip(1) {
+    if arg == "--" {
+      break;
+    }
+    if arg == "--debug" {
+      return match args.get(idx + 1).filter(|v| !v.starts_with('-')) {
+        Some(value) => value.parse().map(Some),
+        None => Ok(Some(crate::debug::DebugMode::Start)),
+      };
+    }
+    if let Some(value) = arg.strip_prefix("--debug=") {
+      return value.parse().map(Some);
+    }
+  }
+  Ok(None)
+}
+
+/// Parse CLI args from `std::env::args()` for a Rust test harness binary,
+/// supporting libtest / `cargo-nextest` flags, `=`-separated values,
+/// positional test filters, and rejecting unknown `--flags`.
+///
+/// # Errors
+///
+/// Returns a human-readable usage error on an unknown flag, a missing flag
+/// value, or a malformed numeric/enum flag value.
+pub fn parse_cli_args() -> Result<ParsedCliArgs, String> {
+  parse_cli_args_from(std::env::args())
+}
+
+/// Parse CLI args from an explicit argument iterator (`argv[0]` is the binary
+/// name and is skipped).
+///
+/// # Errors
+///
+/// Returns a human-readable usage error on an unknown flag, a missing flag
+/// value, or a malformed numeric/enum flag value.
+pub fn parse_cli_args_from<I, S>(args: I) -> Result<ParsedCliArgs, String>
+where
+  I: IntoIterator<Item = S>,
+  S: Into<String>,
+{
+  parse_cli_args_inner(args, true)
+}
+
+/// Parse common CLI args from `std::env::args()` into [`CliOverrides`].
+///
+/// Handles all flags shared between E2E tests and BDD tests, plus BDD-specific
+/// flags (`--tags`, `--dry-run`, `--strict`, `--fail-fast`, `--step-timeout`,
+/// `--order`, `--language`). Unknown flags are ignored for backward
+/// compatibility with front-ends (such as `ferridriver-bdd`) that parse their
+/// own additional flags; Rust test harnesses should use [`parse_cli_args`].
+///
+/// `FERRITEST_*` environment variables seed the overrides first (the channel
+/// `ferridriver test` uses to reach harness binaries spawned through
+/// cargo/nextest, where extra CLI flags would be rejected by libtest
+/// binaries in the same run); explicit CLI flags win over them.
 #[must_use]
 pub fn parse_common_cli_args() -> CliOverrides {
-  let args: Vec<String> = std::env::args().collect();
-  let mut overrides = CliOverrides::default();
-  apply_env_overrides(&mut overrides);
-  let mut i = 1;
-  while let Some(arg) = args.get(i) {
-    let value = args.get(i + 1);
-    let consumed = if apply_cli_switch(&mut overrides, arg) {
-      false
-    } else if apply_cli_value(&mut overrides, arg, value) {
-      true
-    } else {
-      apply_cli_optional_value(&mut overrides, arg, value).unwrap_or(false)
-    };
-    i += 1 + usize::from(consumed);
-  }
-  overrides
+  parse_cli_args_inner(std::env::args(), false).map_or_default(|parsed| parsed.overrides)
 }
 
-/// A flag that takes no value. `false` when `arg` is not one.
-fn apply_cli_switch(overrides: &mut CliOverrides, arg: &str) -> bool {
-  match arg {
+fn parse_cli_args_inner<I, S>(args: I, strict: bool) -> Result<ParsedCliArgs, String>
+where
+  I: IntoIterator<Item = S>,
+  S: Into<String>,
+{
+  let args: Vec<String> = args.into_iter().map(Into::into).collect();
+  let mut parsed = ParsedCliArgs::default();
+  apply_env_overrides(&mut parsed.overrides);
+  if parsed.overrides.list_json {
+    parsed.list_format = ListFormat::Json;
+  }
+
+  let mut positional_filters: Vec<String> = Vec::new();
+  let mut skip_patterns: Vec<String> = Vec::new();
+  let mut explicit_grep = false;
+  let mut explicit_grep_invert: Option<String> = None;
+  let mut after_double_dash = false;
+  let mut i = 1;
+
+  while let Some(arg) = args.get(i) {
+    if !after_double_dash && arg == "--" {
+      after_double_dash = true;
+      i += 1;
+      continue;
+    }
+
+    if after_double_dash || !arg.starts_with('-') || arg == "-" {
+      positional_filters.push(arg.clone());
+      i += 1;
+      continue;
+    }
+
+    let (flag, eq_val) = match arg.split_once('=') {
+      Some((flag, val)) => (flag, Some(val)),
+      None => (arg.as_str(), None),
+    };
+    let next_val = args.get(i + 1).map(String::as_str);
+
+    if let Some(handled) = apply_cli_switch(&mut parsed, flag, eq_val, strict)? {
+      let () = handled;
+      i += 1;
+      continue;
+    }
+
+    if let Some(consumed_next) = apply_cli_value(
+      &mut parsed,
+      flag,
+      eq_val,
+      next_val,
+      &mut explicit_grep,
+      &mut explicit_grep_invert,
+      &mut skip_patterns,
+      strict,
+    )? {
+      i += 1 + usize::from(consumed_next);
+      continue;
+    }
+
+    if let Some(consumed_next) = apply_cli_optional_value(&mut parsed.overrides, flag, eq_val, next_val)? {
+      i += 1 + usize::from(consumed_next);
+      continue;
+    }
+
+    if strict {
+      return Err(format!(
+        "unknown option '{flag}'. Run with --help to see supported options."
+      ));
+    }
+    i += 1;
+  }
+
+  // Apply positional filters (e.g. `cargo test --test e2e my_test`) when no
+  // explicit `--grep` flag was supplied on the command line.
+  if !positional_filters.is_empty() && !explicit_grep {
+    let escaped: Vec<String> = positional_filters.iter().map(|p| regex::escape(p)).collect();
+    let pattern = if parsed.exact {
+      format!("^(?:{})$", escaped.join("|"))
+    } else {
+      escaped.join("|")
+    };
+    parsed.overrides.grep = Some(pattern);
+  }
+
+  // Combine `--grep-invert` and libtest `--skip <pat>` filters.
+  let mut invert_parts: Vec<String> = Vec::new();
+  if let Some(inv) = explicit_grep_invert {
+    invert_parts.push(inv);
+  }
+  if !skip_patterns.is_empty() {
+    let escaped: Vec<String> = skip_patterns.iter().map(|p| regex::escape(p)).collect();
+    let skip_re = if parsed.exact {
+      format!("^(?:{})$", escaped.join("|"))
+    } else {
+      escaped.join("|")
+    };
+    invert_parts.push(skip_re);
+  }
+  if !invert_parts.is_empty() {
+    let combined = if invert_parts.len() == 1 {
+      invert_parts.remove(0)
+    } else {
+      invert_parts
+        .into_iter()
+        .map(|p| format!("(?:{p})"))
+        .collect::<Vec<_>>()
+        .join("|")
+    };
+    parsed.overrides.grep_invert = Some(combined);
+  }
+
+  Ok(parsed)
+}
+
+/// A flag that takes no value. Returns `Ok(Some(()))` when recognized,
+/// `Ok(None)` when `flag` is not a switch, or `Err` if given an unexpected
+/// `=value` in strict mode.
+fn apply_cli_switch(
+  parsed: &mut ParsedCliArgs,
+  flag: &str,
+  eq_val: Option<&str>,
+  strict: bool,
+) -> Result<Option<()>, String> {
+  let overrides = &mut parsed.overrides;
+  match flag {
+    "--help" | "-h" => parsed.show_help = true,
     "--headless" => overrides.headless_override = Some(true),
     "--headed" => overrides.headless_override = Some(false),
     "--list" => overrides.list_only = true,
@@ -91,65 +320,239 @@ fn apply_cli_switch(overrides: &mut CliOverrides, arg: &str) -> bool {
     "--strict" => overrides.bdd_strict = Some(true),
     "--no-strict" => overrides.bdd_strict = Some(false),
     "--fail-fast" => overrides.bdd_fail_fast = true,
-    _ => return false,
+    "--exact" => parsed.exact = true,
+    "--ignored" => parsed.ignored_only = true,
+    "--include-ignored" => parsed.include_ignored = true,
+    "--nocapture" | "--no-capture" | "--show-output" | "--quiet" | "-q" => {},
+    _ => return Ok(None),
   }
-  true
+  if eq_val.is_some() && strict {
+    return Err(format!("flag '{flag}' does not take a value"));
+  }
+  Ok(Some(()))
 }
 
-/// A flag whose value is the next argument, taken whatever it is. `false`
-/// when `arg` is not one.
-fn apply_cli_value(overrides: &mut CliOverrides, arg: &str, value: Option<&String>) -> bool {
-  match arg {
-    "--workers" | "-j" => overrides.workers = value.and_then(|v| ferridriver_config::test::parse_workers(v).ok()),
-    "--retries" => overrides.retries = value.and_then(|v| v.parse().ok()),
-    "--timeout" => overrides.timeout = value.and_then(|v| v.parse().ok()),
-    "--backend" => overrides.backend = value.cloned(),
-    "--grep" | "-g" => overrides.grep = value.cloned(),
-    "--tag" => overrides.tag = value.cloned(),
-    "--max-failures" => overrides.max_failures = value.and_then(|v| v.parse().ok()),
-    "--repeat-each" => overrides.repeat_each = value.and_then(|v| v.parse().ok()),
-    "--global-timeout" => overrides.global_timeout = value.and_then(|v| v.parse().ok()),
-    "--tsconfig" => overrides.tsconfig = value.cloned(),
-    "--project" => {
-      if let Some(name) = value {
-        overrides.project_filter.push(name.clone());
+/// A flag that requires a value (either `--flag=value` or `--flag value`).
+/// Returns `Ok(Some(consumed_next))` when recognized, `Ok(None)` otherwise.
+#[expect(
+  clippy::too_many_lines,
+  reason = "centralizes every value-taking CLI flag in one match for clear error messages"
+)]
+fn apply_cli_value(
+  parsed: &mut ParsedCliArgs,
+  flag: &str,
+  eq_val: Option<&str>,
+  next_val: Option<&str>,
+  explicit_grep: &mut bool,
+  explicit_grep_invert: &mut Option<String>,
+  skip_patterns: &mut Vec<String>,
+  strict: bool,
+) -> Result<Option<bool>, String> {
+  let is_value_flag = matches!(
+    flag,
+    "--workers"
+      | "-j"
+      | "--test-threads"
+      | "--retries"
+      | "--timeout"
+      | "--browser"
+      | "--backend"
+      | "--base-url"
+      | "--config"
+      | "-c"
+      | "--reporter"
+      | "--add-reporter"
+      | "--grep"
+      | "-g"
+      | "--grep-invert"
+      | "-G"
+      | "--skip"
+      | "--tag"
+      | "--max-failures"
+      | "--repeat-each"
+      | "--global-timeout"
+      | "--output"
+      | "--output-dir"
+      | "--tsconfig"
+      | "--project"
+      | "--teardown"
+      | "--profile"
+      | "--video"
+      | "--trace"
+      | "--shard"
+      | "--format"
+      | "--color"
+      | "--tags"
+      | "-t"
+      | "--step-timeout"
+      | "--order"
+      | "--language"
+  );
+  if !is_value_flag {
+    return Ok(None);
+  }
+
+  let (val, consumed_next) = match (eq_val, next_val) {
+    (Some(v), _) => (v, false),
+    (None, Some(v)) => (v, true),
+    (None, None) => {
+      if strict {
+        return Err(format!("flag '{flag}' requires a value"));
+      }
+      return Ok(Some(false));
+    },
+  };
+
+  let overrides = &mut parsed.overrides;
+  match flag {
+    "--workers" | "-j" | "--test-threads" => match ferridriver_config::test::parse_workers(val) {
+      Ok(w) => overrides.workers = Some(w),
+      Err(e) if strict => return Err(format!("invalid value for '{flag}': {e}")),
+      Err(_) => {},
+    },
+    "--retries" => match val.parse() {
+      Ok(v) => overrides.retries = Some(v),
+      Err(e) if strict => return Err(format!("invalid value for '{flag}': {e}")),
+      Err(_) => {},
+    },
+    "--timeout" => match val.parse() {
+      Ok(v) => overrides.timeout = Some(v),
+      Err(e) if strict => return Err(format!("invalid value for '{flag}': {e}")),
+      Err(_) => {},
+    },
+    "--browser" => overrides.browser = Some(val.to_string()),
+    "--backend" => overrides.backend = Some(val.to_string()),
+    "--base-url" => overrides.base_url = Some(val.to_string()),
+    "--config" | "-c" => overrides.config_path = Some(val.to_string()),
+    "--reporter" => {
+      for entry in val.split(',') {
+        let entry = entry.trim();
+        if !entry.is_empty() {
+          overrides.reporter.push(entry.to_string());
+        }
       }
     },
-    "--teardown" => overrides.teardown = value.cloned(),
-    "--profile" => overrides.profile = value.cloned(),
-    "--tags" | "-t" => overrides.bdd_tags = value.cloned(),
-    "--step-timeout" => overrides.bdd_step_timeout = value.and_then(|v| v.parse().ok()),
-    "--order" => overrides.bdd_order = value.cloned(),
-    "--language" => overrides.bdd_language = value.cloned(),
-    _ => return false,
+    "--add-reporter" => overrides.add_reporter.push(val.to_string()),
+    "--grep" | "-g" => {
+      *explicit_grep = true;
+      overrides.grep = Some(val.to_string());
+    },
+    "--grep-invert" | "-G" => {
+      *explicit_grep_invert = Some(val.to_string());
+    },
+    "--skip" => skip_patterns.push(val.to_string()),
+    "--tag" => overrides.tag = Some(val.to_string()),
+    "--max-failures" => match val.parse() {
+      Ok(v) => overrides.max_failures = Some(v),
+      Err(e) if strict => return Err(format!("invalid value for '{flag}': {e}")),
+      Err(_) => {},
+    },
+    "--repeat-each" => match val.parse() {
+      Ok(v) => overrides.repeat_each = Some(v),
+      Err(e) if strict => return Err(format!("invalid value for '{flag}': {e}")),
+      Err(_) => {},
+    },
+    "--global-timeout" => match val.parse() {
+      Ok(v) => overrides.global_timeout = Some(v),
+      Err(e) if strict => return Err(format!("invalid value for '{flag}': {e}")),
+      Err(_) => {},
+    },
+    "--output" | "--output-dir" => overrides.output_dir = Some(val.to_string()),
+    "--tsconfig" => overrides.tsconfig = Some(val.to_string()),
+    "--project" => overrides.project_filter.push(val.to_string()),
+    "--teardown" => overrides.teardown = Some(val.to_string()),
+    "--profile" => overrides.profile = Some(val.to_string()),
+    "--video" => overrides.video = Some(val.to_string()),
+    "--trace" => overrides.trace = Some(val.to_string()),
+    "--shard" => match ShardArg::parse(val) {
+      Ok(s) => overrides.shard = Some(s),
+      Err(e) if strict => return Err(format!("invalid value for '{flag}': {e}")),
+      Err(_) => {},
+    },
+    "--format" => match val {
+      "terse" => {
+        parsed.list_format = ListFormat::Terse;
+        overrides.list_json = false;
+      },
+      "json" => {
+        parsed.list_format = ListFormat::Json;
+        overrides.list_json = true;
+      },
+      "pretty" | "default" => {
+        parsed.list_format = ListFormat::Default;
+        overrides.list_json = false;
+      },
+      other if strict => {
+        return Err(format!(
+          "invalid value '{other}' for '--format' (expected pretty, terse, or json)"
+        ));
+      },
+      _ => {},
+    },
+    "--color" => {},
+    "--tags" | "-t" => overrides.bdd_tags = Some(val.to_string()),
+    "--step-timeout" => match val.parse() {
+      Ok(v) => overrides.bdd_step_timeout = Some(v),
+      Err(e) if strict => return Err(format!("invalid value for '{flag}': {e}")),
+      Err(_) => {},
+    },
+    "--order" => overrides.bdd_order = Some(val.to_string()),
+    "--language" => overrides.bdd_language = Some(val.to_string()),
+    _ => return Ok(None),
   }
-  true
+
+  Ok(Some(consumed_next))
 }
 
-/// A flag whose value is optional. `Some(true)` when it took the next
-/// argument as its value, `None` when `arg` is not one.
-fn apply_cli_optional_value(overrides: &mut CliOverrides, arg: &str, value: Option<&String>) -> Option<bool> {
-  match arg {
+/// A flag whose value is optional. Returns `Ok(Some(consumed_next))` when
+/// recognized, `Ok(None)` otherwise.
+fn apply_cli_optional_value(
+  overrides: &mut CliOverrides,
+  flag: &str,
+  eq_val: Option<&str>,
+  next_val: Option<&str>,
+) -> Result<Option<bool>, String> {
+  match flag {
     // Consumed by `parse_debug_mode`; skipped here so its optional value
     // is not mistaken for a positional.
-    "--debug" => Some(value.is_some_and(|v| !v.starts_with('-'))),
+    "--debug" => Ok(Some(eq_val.is_none() && next_val.is_some_and(|v| !v.starts_with('-')))),
+    "--shuffle" => {
+      if let Some(seed) = eq_val {
+        overrides.shuffle = Some(seed.to_string());
+        Ok(Some(false))
+      } else {
+        overrides.shuffle = Some("random".to_string());
+        Ok(Some(false))
+      }
+    },
     "--update-snapshots" | "-u" => {
+      if let Some(val) = eq_val {
+        let mode = UpdateSnapshotsMode::parse(val)?;
+        overrides.update_snapshots = Some(mode);
+        return Ok(Some(false));
+      }
       // A bare flag means `changed`, Playwright's preset.
-      let parsed = value.and_then(|v| UpdateSnapshotsMode::parse(v).ok());
+      let parsed = next_val.and_then(|v| UpdateSnapshotsMode::parse(v).ok());
       overrides.update_snapshots = Some(parsed.unwrap_or(UpdateSnapshotsMode::Changed));
-      Some(parsed.is_some())
+      Ok(Some(parsed.is_some()))
     },
-    "--only-changed" => match value {
-      Some(value) if !value.starts_with('-') => {
-        overrides.only_changed = Some(value.clone());
-        Some(true)
-      },
-      _ => {
-        overrides.only_changed = Some(String::new());
-        Some(false)
-      },
+    "--only-changed" => {
+      if let Some(val) = eq_val {
+        overrides.only_changed = Some(val.to_string());
+        return Ok(Some(false));
+      }
+      match next_val {
+        Some(value) if !value.starts_with('-') => {
+          overrides.only_changed = Some(value.to_string());
+          Ok(Some(true))
+        },
+        _ => {
+          overrides.only_changed = Some(String::new());
+          Ok(Some(false))
+        },
+      }
     },
-    _ => None,
+    _ => Ok(None),
   }
 }
 
@@ -207,11 +610,18 @@ fn exact_id_alternation(ids: &[&str]) -> String {
 }
 
 fn apply_env_overrides(overrides: &mut CliOverrides) {
-  fn env(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.is_empty())
-  }
+  apply_env_overrides_from(overrides, |name| std::env::var(name).ok().filter(|v| !v.is_empty()));
+}
+
+fn apply_env_overrides_from<F>(overrides: &mut CliOverrides, env: F)
+where
+  F: Fn(&str) -> Option<String>,
+{
   if let Some(v) = env("FERRITEST_HEADLESS") {
     overrides.headless_override = Some(v != "0" && v != "false");
+  }
+  if let Some(v) = env("FERRITEST_BROWSER") {
+    overrides.browser = Some(v);
   }
   if let Some(v) = env("FERRITEST_BACKEND") {
     overrides.backend = Some(v);
@@ -243,6 +653,37 @@ fn apply_env_overrides(overrides: &mut CliOverrides) {
   }
   if let Some(v) = env("FERRITEST_TIMEOUT") {
     overrides.timeout = v.parse().ok();
+  }
+  if let Some(v) = env("FERRITEST_TRACE") {
+    overrides.trace = Some(v);
+  }
+  if let Some(v) = env("FERRITEST_VIDEO") {
+    overrides.video = Some(v);
+  }
+  if let Some(v) = env("FERRITEST_REPORTER") {
+    overrides.reporter = v
+      .split(',')
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(str::to_string)
+      .collect();
+  }
+  if let Some(v) = env("FERRITEST_PROJECT") {
+    overrides.project_filter = v
+      .split(',')
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(str::to_string)
+      .collect();
+  }
+  if env("FERRITEST_LAST_FAILED").is_some_and(|v| v != "0" && v != "false") {
+    overrides.last_failed = true;
+  }
+  if let Some(v) = env("FERRITEST_UPDATE_SNAPSHOTS") {
+    overrides.update_snapshots = UpdateSnapshotsMode::parse(&v).ok();
+  }
+  if let Some(v) = env("FERRITEST_PROFILE") {
+    overrides.profile = Some(v);
   }
   if env("FERRITEST_LIST").is_some_and(|v| v != "0" && v != "false") {
     overrides.list_only = true;
@@ -610,5 +1051,108 @@ mod tests {
       err.to_string().contains("expected <specifier>=<native module>"),
       "{err}"
     );
+  }
+
+  #[test]
+  fn cli_parses_equals_flags_and_libtest_flags() {
+    let parsed = super::parse_cli_args_from([
+      "e2e",
+      "--workers=2",
+      "--test-threads=3",
+      "--grep=login",
+      "--grep-invert=slow",
+      "--skip=flaky",
+      "--nocapture",
+      "--ignored",
+      "--include-ignored",
+      "--browser=firefox",
+      "--base-url=http://127.0.0.1:4000",
+      "--config=custom.toml",
+      "--reporter=list,json",
+      "--shuffle=42",
+      "--list",
+      "--format=terse",
+    ])
+    .expect("valid libtest + ferridriver args");
+
+    assert_eq!(parsed.overrides.workers, Some(3));
+    assert_eq!(parsed.overrides.grep.as_deref(), Some("login"));
+    assert_eq!(parsed.overrides.grep_invert.as_deref(), Some("(?:slow)|(?:flaky)"));
+    assert_eq!(parsed.overrides.browser.as_deref(), Some("firefox"));
+    assert_eq!(parsed.overrides.base_url.as_deref(), Some("http://127.0.0.1:4000"));
+    assert_eq!(parsed.overrides.config_path.as_deref(), Some("custom.toml"));
+    assert_eq!(parsed.overrides.reporter, vec!["list", "json"]);
+    assert_eq!(parsed.overrides.shuffle.as_deref(), Some("42"));
+    assert!(parsed.overrides.list_only);
+    assert_eq!(parsed.list_format, super::ListFormat::Terse);
+    assert!(parsed.ignored_only);
+    assert!(parsed.include_ignored);
+  }
+
+  #[test]
+  fn cli_maps_positional_args_and_exact_to_grep() {
+    let sub = super::parse_cli_args_from(["e2e", "alpha", "beta (1)"]).expect("positionals");
+    assert_eq!(sub.overrides.grep.as_deref(), Some(r"alpha|beta \(1\)"));
+
+    let exact = super::parse_cli_args_from(["e2e", "suite::my_test", "--exact"]).expect("exact");
+    assert!(exact.exact);
+    assert_eq!(exact.overrides.grep.as_deref(), Some("^(?:suite::my_test)$"));
+  }
+
+  #[test]
+  fn cli_handles_help_json_format_and_rejects_unknown_flags() {
+    let help = super::parse_cli_args_from(["e2e", "--help"]).expect("help");
+    assert!(help.show_help);
+
+    let json_list = super::parse_cli_args_from(["e2e", "--list", "--format", "json"]).expect("json");
+    assert_eq!(json_list.list_format, super::ListFormat::Json);
+    assert!(json_list.overrides.list_json);
+
+    let err = super::parse_cli_args_from(["e2e", "--definitely-not-a-flag"]).expect_err("unknown flag");
+    assert!(err.contains("--definitely-not-a-flag"), "{err}");
+  }
+
+  #[test]
+  fn env_overrides_cover_forwarded_rust_test_vars() {
+    let vars = std::collections::BTreeMap::from([
+      ("FERRITEST_HEADLESS", "0"),
+      ("FERRITEST_BROWSER", "firefox"),
+      ("FERRITEST_BACKEND", "bidi"),
+      ("FERRITEST_WORKERS", "2"),
+      ("FERRITEST_GREP", "checkout"),
+      ("FERRITEST_TAG", "smoke"),
+      ("FERRITEST_RETRIES", "1"),
+      ("FERRITEST_TIMEOUT", "45000"),
+      ("FERRITEST_TRACE", "retain-on-failure"),
+      ("FERRITEST_VIDEO", "on-first-retry"),
+      ("FERRITEST_REPORTER", "list, junit=results.xml"),
+      ("FERRITEST_PROJECT", "desktop, mobile"),
+      ("FERRITEST_LAST_FAILED", "1"),
+      ("FERRITEST_UPDATE_SNAPSHOTS", "all"),
+      ("FERRITEST_PROFILE", "ci"),
+      ("FERRITEST_LIST", "1"),
+    ]);
+    let mut overrides = CliOverrides::default();
+    super::apply_env_overrides_from(&mut overrides, |name| vars.get(name).map(|v| (*v).to_string()));
+
+    assert_eq!(overrides.headless_override, Some(false));
+    assert_eq!(overrides.browser.as_deref(), Some("firefox"));
+    assert_eq!(overrides.backend.as_deref(), Some("bidi"));
+    assert_eq!(overrides.workers, Some(2));
+    assert_eq!(overrides.grep.as_deref(), Some("checkout"));
+    assert_eq!(overrides.tag.as_deref(), Some("smoke"));
+    assert_eq!(overrides.retries, Some(1));
+    assert_eq!(overrides.timeout, Some(45_000));
+    assert_eq!(overrides.trace.as_deref(), Some("retain-on-failure"));
+    assert_eq!(overrides.video.as_deref(), Some("on-first-retry"));
+    assert_eq!(overrides.reporter, vec!["list", "junit=results.xml"]);
+    assert_eq!(overrides.project_filter, vec!["desktop", "mobile"]);
+    assert!(overrides.last_failed);
+    assert_eq!(
+      overrides.update_snapshots,
+      Some(ferridriver_config::test::UpdateSnapshotsMode::All)
+    );
+    assert_eq!(overrides.profile.as_deref(), Some("ci"));
+    assert!(overrides.list_only);
   }
 }

@@ -19,8 +19,8 @@ pub use ferrijs_test::model::{
 };
 pub use info::{OpenStep, OpenSteps, RecordedStep, StepHandle, TestInfo, TestOutput};
 pub use outcome::{
-  Attachment, AttachmentBody, Context, ExpectedStatus, TestAnnotation, TestFailure, TestModifiers, TestOutcome,
-  TestOutcomeKind, TestStatus, outcome_kind,
+  Attachment, AttachmentBody, Context, ExpectedStatus, IntoTestResult, TestAnnotation, TestFailure, TestModifiers,
+  TestOutcome, TestOutcomeKind, TestStatus, outcome_kind,
 };
 
 // ── Test Function ──

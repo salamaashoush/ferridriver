@@ -18,10 +18,10 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
 ferridriver = { workspace = true }
-ferridriver-config = { workspace = true }
+ferridriver-config = { workspace = true, features = ["yaml"] }
 ferridriver-script = { workspace = true }
 ferridriver-bdd = { workspace = true }
-ferridriver-test = { workspace = true }
+ferridriver-test = { workspace = true, features = ["ui-server"] }
 ferrijs-bundle = { workspace = true }
 ferrijs-permissions = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

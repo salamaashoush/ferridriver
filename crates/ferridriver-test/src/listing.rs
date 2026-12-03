@@ -197,6 +197,52 @@ pub fn report(listed: &[ListedTest], errors: &[ListError]) -> ListReport {
   }
 }
 
+/// Libtest / `cargo-nextest` terse test name: `<suite>::<name>` when the test
+/// belongs to a non-empty suite, or `<name>` otherwise.
+#[must_use]
+pub fn terse_name(id: &TestId) -> String {
+  match id.suite.as_deref().filter(|s| !s.is_empty()) {
+    Some(suite) => format!("{suite}::{}", id.name),
+    None => id.name.clone(),
+  }
+}
+
+/// Print the listing in libtest / `cargo-nextest` terse format:
+/// `<suite>::<name>: test` (or `<name>: test`) with NO footer.
+///
+/// # Errors
+///
+/// Returns the error when stdout cannot be written.
+pub fn print_terse(listed: &[ListedTest], errors: &[ListError]) -> std::io::Result<()> {
+  use std::io::Write as _;
+  let mut out = std::io::stdout().lock();
+  for test in listed {
+    writeln!(out, "{}: test", terse_name(&test.id))?;
+  }
+  out.flush()?;
+  for error in errors {
+    eprintln!("Error: {}", error.message);
+  }
+  Ok(())
+}
+
+/// Print the listing in the requested [`crate::config::ListFormat`].
+///
+/// # Errors
+///
+/// Returns the error when stdout cannot be written or JSON serialization fails.
+pub fn print_with_format(
+  listed: &[ListedTest],
+  errors: &[ListError],
+  format: crate::config::ListFormat,
+) -> std::io::Result<()> {
+  match format {
+    crate::config::ListFormat::Default => print(listed, errors, false),
+    crate::config::ListFormat::Json => print(listed, errors, true),
+    crate::config::ListFormat::Terse => print_terse(listed, errors),
+  }
+}
+
 /// Print the listing: the JSON document on stdout, or the text form, one
 /// test per line (`[project] ` in front when there is one) and a count.
 ///
@@ -312,5 +358,22 @@ mod tests {
     assert_eq!(json["tests"][0]["groupKey"], "[chromium] tests/cart.spec.ts > checkout");
     assert_eq!(json["tests"][0]["line"], 12);
     assert!(json["tests"][0].get("stepIssues").is_none());
+  }
+
+  #[test]
+  fn terse_name_formats_with_and_without_suite() {
+    let with_suite = TestId {
+      suite: Some("auth::login".into()),
+      name: "signs_in".into(),
+      ..TestId::default()
+    };
+    assert_eq!(terse_name(&with_suite), "auth::login::signs_in");
+
+    let no_suite = TestId {
+      suite: None,
+      name: "top_level".into(),
+      ..TestId::default()
+    };
+    assert_eq!(terse_name(&no_suite), "top_level");
   }
 }

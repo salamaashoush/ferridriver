@@ -530,10 +530,11 @@ impl ContextRef {
   /// Returns an error if the context does not exist or route registration fails.
   pub async fn route(
     &self,
-    matcher: crate::url_matcher::UrlMatcher,
+    matcher: impl Into<crate::url_matcher::UrlMatcher>,
     handler: crate::route::RouteHandler,
     times: Option<u32>,
   ) -> Result<crate::disposable::Disposable> {
+    let matcher = matcher.into();
     let params = serde_json::json!({ "url": matcher.describe() });
     self
       .traced("route", params, async {

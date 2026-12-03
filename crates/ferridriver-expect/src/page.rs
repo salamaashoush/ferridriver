@@ -14,7 +14,7 @@ use ferridriver::audits::{AuditCategory, PageQualityOptions, PageQualityReport};
 use ferridriver::expect::ExpectParams;
 
 use crate::AssertionFailure;
-use crate::builder::Expect;
+use crate::builder::{AsSubject, Expect};
 use crate::value::StringOrRegex;
 use crate::web::{Printed, Receiver, WebAssert, expected_text};
 
@@ -22,7 +22,7 @@ const MAX_DISPLAYED_RULES: usize = 5;
 const MAX_DISPLAYED_SELECTORS: usize = 3;
 const DEFAULT_PASSING_SCORE: u8 = 90;
 
-impl<P: Borrow<Page>> Expect<'_, P> {
+impl<P: AsSubject<Page>> Expect<P> {
   async fn page_text(
     &self,
     method: &'static str,
@@ -36,11 +36,13 @@ impl<P: Borrow<Page>> Expect<'_, P> {
     params.expected_text = Some(vec![expected_text(&expected, substring, normalize, ignore_case)]);
     WebAssert {
       method,
-      receiver: Receiver::Page(self.subject.borrow()),
+      receiver: Receiver::Page(self.subject.as_subject()),
       params,
       printed: Printed::Text { expected, substring },
       timeout: self.timeout,
       is_soft: self.is_soft,
+      message: self.message.as_deref(),
+      location: self.location,
     }
     .run()
     .await
@@ -116,7 +118,7 @@ impl<P: Borrow<Page>> Expect<'_, P> {
   }
 }
 
-impl<P: Borrow<Arc<Page>>> Expect<'_, P> {
+impl<P: Borrow<Arc<Page>>> Expect<P> {
   fn finish_page_audit(&self, result: Result<(), AssertionFailure>) -> Result<(), AssertionFailure> {
     result.or_else(|mut failure| {
       if let Some(prefix) = &self.message {
