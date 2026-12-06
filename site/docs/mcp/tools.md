@@ -60,12 +60,16 @@ Manage tabs, history, contexts, and browser instances. Popups and `target="_blan
 
 ### `snapshot`
 
-Primary grounding tool. Returns an LLM-optimized accessibility tree with `[ref=eN]` handles, ARIA roles, and visible text. Always call `snapshot` before choosing selectors.
+Primary grounding tool. Returns an LLM-optimized accessibility tree (`format: "aria"`, default) with `[ref=eN]` handles, ARIA roles, and visible text, or readable Markdown (`format: "markdown"`). Always call `snapshot` before choosing selectors.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `depth` | `integer` | unlimited | Tree depth limit (`-1` or omitted = unlimited, `0` = root only). |
 | `track` | `string` | — | Incremental snapshot key. Repeat calls with the same key return only changed or added nodes. |
+| `selector` | `string` | — | CSS selector or landmark (for example, `"main"`, `"#checkout-form"`, `"nav"`) to scope the snapshot to a specific subtree. Returns an error if no element matches. |
+| `interactive_only` | `boolean` | `false` | Filter the accessibility tree to keep only interactive elements (`button`, `link`, `textbox`, `combobox`, `checkbox`, `tab`, `menuitem`, `dialog`, and similar controls) plus the headings and landmarks that contain them. |
+| `max_chars` | `integer` | — | Maximum characters to return before truncating at a UTF-8 character boundary with an omitted-character footer. |
+| `format` | `string` | `"aria"` | Output format: `"aria"` (compact accessibility tree) or `"markdown"` (readable Markdown extraction via `page.markdown()`). |
 | `session` | `string` | `"default"` | Target `instance:context` session key. |
 
 ### `screenshot`
@@ -132,7 +136,7 @@ Execute JavaScript or TypeScript in the server's embedded QuickJS runtime agains
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `source` | `string` | — | Inline JavaScript wrapped in an async IIFE (`return <value>` sets the result). Mutually exclusive with `path`. |
-| `path` | `string` | — | Path to a script file (`.js`, `.mjs`, `.ts`, `.tsx`, `.mts`, `.cts`); accepts both `script_root`-relative paths and absolute paths. Mutually exclusive with `source`. |
+| `path` | `string` | — | Path to a script file (`.js`, `.mjs`, `.ts`, `.tsx`, `.mts`, `.cts`). Relative paths resolve against `script_root`. In `standard` sandbox mode, absolute paths are also accepted; under `--sandbox strict`, paths outside `script_root`, `..` components, and symlinks escaping `script_root` are rejected. Mutually exclusive with `source`. |
 | `args` | `array` | `[]` | Positional arguments bound to the `args` global (never interpolated into `source`). |
 | `timeout_ms` | `integer` | `300000` | Per-call wall-clock timeout in milliseconds (capped by server maximum). |
 | `memory_limit_mb` | `integer` | `256` | Per-call QuickJS memory quota in MiB. |
@@ -227,3 +231,15 @@ Refs are valid only for that snapshot — any `navigate`, `page(select)`, or DOM
 :::tip Prefer semantic locators in scripts
 Inside `run_script`, use Playwright-style locators (`page.getByRole`, `page.getByLabel`, `page.getByText`, `page.locator`) instead of raw snapshot refs. Semantic locators survive DOM churn and auto-wait for actionability.
 :::
+
+## Untrusted page-content framing
+
+When the server runs with `--frame-untrusted` or `--sandbox strict` (or `[mcp] frameUntrusted = true`), outputs derived from untrusted web pages (`snapshot`, `search_page`, and `webmcp_call`) are wrapped in structural boundary tags:
+
+```xml title="untrusted-page-content"
+<untrusted-page-content origin="https://example.com">
+...
+</untrusted-page-content>
+```
+
+Any embedded `</untrusted-page-content>` sequence inside page text is neutralized before wrapping so hostile page content cannot close the boundary early.

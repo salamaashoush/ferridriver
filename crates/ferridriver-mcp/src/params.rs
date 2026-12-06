@@ -162,6 +162,17 @@ pub struct EvaluateParams {
   pub session: SessionParam,
 }
 
+/// Output format for the `snapshot` tool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SnapshotFormat {
+  /// Compact accessibility tree with `[ref=eN]` handles (default).
+  #[default]
+  Aria,
+  /// Readable Markdown extraction of the page content.
+  Markdown,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SnapshotParams {
   #[serde(flatten)]
@@ -172,6 +183,27 @@ pub struct SnapshotParams {
     description = "Track key for incremental snapshots. When set, subsequent calls with the same key return only changed/new nodes."
   )]
   pub track: Option<String>,
+  #[schemars(
+    description = "CSS selector or landmark to scope the snapshot to (e.g. 'main', '#checkout-form', 'nav'). \
+    Captures only the matching subtree and returns a helpful error if the selector does not match."
+  )]
+  pub selector: Option<String>,
+  #[schemars(
+    description = "When true, filter the accessibility snapshot to keep only interactive elements \
+    (buttons, links, inputs, tabs, menus, dialogs, etc.) plus the headings and landmarks that \
+    contain them. Reduces token usage on content-heavy pages. Default: false."
+  )]
+  pub interactive_only: Option<bool>,
+  #[schemars(
+    description = "Maximum characters to return before truncating safely at a UTF-8 char boundary \
+    with a footer reporting omitted characters."
+  )]
+  pub max_chars: Option<usize>,
+  #[schemars(
+    description = "Output format: 'aria' (default, compact accessibility tree) or 'markdown' \
+    (readable Markdown extraction of page content)."
+  )]
+  pub format: Option<SnapshotFormat>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

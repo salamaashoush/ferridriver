@@ -114,7 +114,8 @@ impl McpServer {
           let val = execute_devtools_3p(&page, &p.name, params_val)
             .await
             .map_err(Self::err)?;
-          return Ok(self.ok_text(format_json_value(&val)));
+          let body = self.maybe_wrap_untrusted(&page.url(), format_json_value(&val));
+          return Ok(self.ok_text(body));
         }
 
         let (webmcp, all_frames) = match p.frame.as_deref() {
@@ -147,7 +148,8 @@ impl McpServer {
             let text = result
               .to_json_like()
               .map_or_else(|| "undefined".to_owned(), |value| format_json_value(&value));
-            Ok(self.ok_text(text))
+            let body = self.maybe_wrap_untrusted(&page.url(), text);
+            Ok(self.ok_text(body))
           },
           Err(webmcp_err) if source == ToolSource::Auto && p.frame.is_none() => {
             if let Ok(groups) = page.developer_tools().await
@@ -157,7 +159,8 @@ impl McpServer {
                 .execute_developer_tool(&p.name, Some(serde_json::Value::Object(input_map)))
                 .await
                 .map_err(Self::err)?;
-              return Ok(self.ok_text(format_json_value(&val)));
+              let body = self.maybe_wrap_untrusted(&page.url(), format_json_value(&val));
+              return Ok(self.ok_text(body));
             }
             Err(Self::err(webmcp_err))
           },
