@@ -70,6 +70,7 @@ pub(crate) use ferridriver_driver::operation_budget;
 pub mod options;
 pub mod page;
 pub mod page_tools;
+pub mod pool;
 pub use ferridriver_driver::pause;
 pub(crate) use ferridriver_driver::permissions;
 pub mod protocol;
