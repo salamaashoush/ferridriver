@@ -352,6 +352,12 @@ pub(super) fn build_context_options(
   if ctx_config.ignore_https_errors && !is_webkit {
     opts.ignore_https_errors = Some(true);
   }
+  if !ctx_config.ca_certs.is_empty() {
+    opts.ca_certs.clone_from(&ctx_config.ca_certs);
+  }
+  if !ctx_config.client_certificates.is_empty() {
+    opts.client_certificates = Some(ctx_config.client_certificates.clone());
+  }
   // Note: `ctx_config.accept_downloads` defaults to `true` (Playwright
   // parity). We deliberately don't pass that through to
   // `BrowserContextOptions.accept_downloads` here — doing so makes

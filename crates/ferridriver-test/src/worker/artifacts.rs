@@ -213,8 +213,8 @@ pub(super) async fn stop_video(
   }
 }
 
-/// Record the failure into the attempt's trace, and the failure
-/// screenshot as an `attach` action beside it.
+/// Record the attempt outcome into the trace: the failure error (when the
+/// attempt failed) and any captured screenshot as an `attach` action beside it.
 pub(super) fn record_failure_in_trace(run: &AttemptRun, ended: &AttemptEnd, screenshot: Option<&[u8]>) {
   let test_id = &run.test_info.test_id;
   // The failure itself goes into the trace, not just the call that
@@ -249,10 +249,11 @@ pub(super) fn record_failure_in_trace(run: &AttemptRun, ended: &AttemptEnd, scre
     }
   }
 
-  // Mirror the failure screenshot into the trace as an `attach`
-  // action (Playwright's test runner does the same), so the viewer's
+  // Mirror the screenshot into the trace as an `attach` action
+  // (Playwright's test runner does the same), so the viewer's
   // Attachments tab carries it alongside the timeline.
   if let Some(png) = screenshot {
+    let attachment_name = screenshot_attachment_name(ended.test_failed);
     let composite = run
       .trace_composite
       .lock()
@@ -264,7 +265,7 @@ pub(super) fn record_failure_in_trace(run: &AttemptRun, ended: &AttemptEnd, scre
         ferridriver::trace::CustomAction {
           class: "Test",
           method: "attach",
-          title: "attach \"screenshot-on-failure\"".to_string(),
+          title: format!("attach \"{attachment_name}\""),
           params: serde_json::json!({}),
           parent_id: None,
           step_id: None,
@@ -273,27 +274,48 @@ pub(super) fn record_failure_in_trace(run: &AttemptRun, ended: &AttemptEnd, scre
         },
       )
     {
-      span.attach("screenshot-on-failure", "image/png", png.to_vec());
+      span.attach(attachment_name, "image/png", png.to_vec());
       span.finish_message(None);
     }
   }
 }
 
-/// The failure screenshot, written beside the test's other output (or
+/// Attachment name for an automatic end-of-test screenshot.
+pub(super) const fn screenshot_attachment_name(test_failed: bool) -> &'static str {
+  if test_failed {
+    "screenshot-on-failure"
+  } else {
+    "screenshot"
+  }
+}
+
+/// File name for an automatic end-of-test screenshot written to the test's
+/// output directory.
+pub(super) fn screenshot_filename(test_failed: bool, attempt: u32) -> String {
+  if test_failed {
+    format!("test-failed-attempt{attempt}.png")
+  } else {
+    format!("test-passed-attempt{attempt}.png")
+  }
+}
+
+/// The attempt screenshot, written beside the test's other output (or
 /// carried inline when it cannot be), and the trace.
 pub(super) fn failure_attachments(
   test_info: &TestInfo,
   attempt: u32,
+  test_failed: bool,
   screenshot: Option<&[u8]>,
   trace_path: Option<std::path::PathBuf>,
 ) -> Vec<Attachment> {
   let mut attachments = Vec::new();
   if let Some(png) = screenshot {
+    let attachment_name = screenshot_attachment_name(test_failed);
     let _ = std::fs::create_dir_all(&test_info.output_dir);
-    let screenshot_path = test_info.output_dir.join(format!("test-failed-attempt{attempt}.png"));
+    let screenshot_path = test_info.output_dir.join(screenshot_filename(test_failed, attempt));
     match std::fs::write(&screenshot_path, png) {
       Ok(()) => attachments.push(Attachment {
-        name: "screenshot-on-failure".into(),
+        name: attachment_name.into(),
         content_type: "image/png".into(),
         body: AttachmentBody::Path(screenshot_path),
         step_id: None,
@@ -301,7 +323,7 @@ pub(super) fn failure_attachments(
       Err(e) => {
         tracing::warn!(target: "ferridriver::worker", "screenshot write failed: {e}");
         attachments.push(Attachment {
-          name: "screenshot-on-failure".into(),
+          name: attachment_name.into(),
           content_type: "image/png".into(),
           body: AttachmentBody::Bytes(png.to_vec()),
           step_id: None,

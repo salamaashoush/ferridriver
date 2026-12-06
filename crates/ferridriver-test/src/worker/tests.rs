@@ -1,4 +1,7 @@
-use super::{EffectiveContextConfig, after_hooks_step, artifact_dir_name, build_context_options, config_viewport};
+use super::{
+  EffectiveContextConfig, after_hooks_step, artifact_dir_name, build_context_options, config_viewport,
+  failure_attachments,
+};
 use crate::config::{ContextConfig, ViewportConfig, expand_device_keys};
 
 #[test]
@@ -181,4 +184,41 @@ fn default_and_disabled_viewports_do_not_share_pooled_contexts() {
     build_context_options(&default, std::path::Path::new("."), backend).viewport,
     ferridriver::options::ViewportOption::Default
   );
+}
+
+#[test]
+fn passing_and_failing_screenshots_use_distinct_names_and_paths() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let mut info = crate::model::TestInfo::new_anonymous();
+  info.output_dir = dir.path().to_path_buf();
+  let png = b"\x89PNG\r\n\x1a\n";
+
+  let passed = failure_attachments(&info, 1, false, Some(png), None);
+  assert_eq!(passed.len(), 1);
+  assert_eq!(passed[0].name, "screenshot");
+  assert_eq!(passed[0].content_type, "image/png");
+  match &passed[0].body {
+    crate::model::AttachmentBody::Path(path) => {
+      assert_eq!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("test-passed-attempt1.png")
+      );
+      assert_eq!(std::fs::read(path).expect("read passed png"), png);
+    },
+    other @ crate::model::AttachmentBody::Bytes(_) => panic!("expected Path attachment, got {other:?}"),
+  }
+
+  let failed = failure_attachments(&info, 2, true, Some(png), None);
+  assert_eq!(failed.len(), 1);
+  assert_eq!(failed[0].name, "screenshot-on-failure");
+  match &failed[0].body {
+    crate::model::AttachmentBody::Path(path) => {
+      assert_eq!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("test-failed-attempt2.png")
+      );
+      assert_eq!(std::fs::read(path).expect("read failed png"), png);
+    },
+    other @ crate::model::AttachmentBody::Bytes(_) => panic!("expected Path attachment, got {other:?}"),
+  }
 }

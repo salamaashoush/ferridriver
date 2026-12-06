@@ -497,11 +497,18 @@ impl TestRunner {
       .config
       .projects
       .iter()
-      .map(|project| ProjectRun {
-        name: project.name.clone(),
-        config: Arc::new(self.config.merge_project(project)),
-        project: Some(project.clone()),
-        plan: self.project_plans.get(&project.name),
+      .map(|project| {
+        let mut config = self.config.merge_project(project);
+        if let Some(headless) = self.overrides.headless_override {
+          config.browser.headless = headless;
+          config.browser.headless_override = Some(headless);
+        }
+        ProjectRun {
+          name: project.name.clone(),
+          config: Arc::new(config),
+          project: Some(project.clone()),
+          plan: self.project_plans.get(&project.name),
+        }
       })
       .collect()
   }

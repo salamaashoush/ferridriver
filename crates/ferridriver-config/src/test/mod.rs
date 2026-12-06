@@ -367,6 +367,9 @@ impl TestConfig {
       if let Some(browser) = &project.browser {
         keys.extend(browser.use_options.extra.keys());
       }
+      if let Some(used) = &project.use_options {
+        keys.extend(used.extra.keys());
+      }
     }
     keys.sort_unstable();
     keys.dedup();
@@ -393,6 +396,10 @@ impl TestConfig {
   /// into the top-level field so every consumer keeps asking one place.
   pub fn apply_use_options(&mut self) {
     let used = self.browser.use_options.clone();
+    if let Some(headless) = used.headless {
+      self.browser.headless = headless;
+      self.browser.headless_override = Some(headless);
+    }
     if let Some(ref url) = used.base_url {
       self.base_url = Some(url.clone());
     }
@@ -501,38 +508,7 @@ impl TestConfig {
     }
 
     if let Some(ref pb) = project.browser {
-      if pb.browser != "auto" || pb.backend != "auto" {
-        merged.browser.browser.clone_from(&pb.browser);
-        merged.browser.backend.clone_from(&pb.backend);
-        merged.browser.transport = pb.transport;
-      } else if pb.transport.is_some() {
-        merged.browser.transport = pb.transport;
-      }
-      if let Some(ref ch) = pb.channel {
-        merged.browser.channel = Some(ch.clone());
-      }
-      if !pb.headless {
-        merged.browser.headless = false;
-      }
-      if let Some(ref ep) = pb.executable_path {
-        merged.browser.executable_path = Some(ep.clone());
-      }
-      if !pb.args.is_empty() {
-        merged.browser.args.clone_from(&pb.args);
-      }
-      if let Some(ref vp) = pb.viewport {
-        merged.browser.viewport = Some(vp.clone());
-      }
-      if let Some(slow_mo) = pb.slow_mo {
-        merged.browser.slow_mo = Some(slow_mo);
-      }
-      // A project's preferences add to the suite's, and win per name.
-      merged.browser.firefox_user_prefs.extend(
-        pb.firefox_user_prefs
-          .iter()
-          .map(|(name, value)| (name.clone(), value.clone())),
-      );
-      merge_context(&mut merged.browser.use_options, &pb.use_options);
+      merge_project_browser(&mut merged.browser, pb);
     }
     if let Some(ref project_use) = project.use_options {
       merge_context(&mut merged.browser.use_options, project_use);
@@ -545,6 +521,55 @@ impl TestConfig {
 
     merged
   }
+}
+
+/// Overlay a project's `[projects.browser]` block onto the suite's browser
+/// config, preserving parent `headless` when the project omitted it.
+fn merge_project_browser(base: &mut BrowserConfig, pb: &BrowserConfig) {
+  if pb.browser != "auto" || pb.backend != "auto" {
+    base.browser.clone_from(&pb.browser);
+    base.backend.clone_from(&pb.backend);
+    base.transport = pb.transport;
+    base.engine_defaulted = false;
+    // Explicit project `browser`/`backend` supersedes an inherited root
+    // `use.browserName` unless the project's own `use` overrides it below.
+    base.use_options.browser_name = None;
+  } else if pb.transport.is_some() {
+    base.transport = pb.transport;
+  }
+  if let Some(ref ch) = pb.channel {
+    base.channel = Some(ch.clone());
+  }
+  if let Some(headless) = pb.headless_override {
+    base.headless = headless;
+    base.headless_override = Some(headless);
+    base.use_options.headless = None;
+  } else if !pb.headless {
+    // Programmatic Rust construction that flipped `headless` to `false`
+    // directly without going through serde.
+    base.headless = false;
+    base.headless_override = Some(false);
+    base.use_options.headless = None;
+  }
+  if let Some(ref ep) = pb.executable_path {
+    base.executable_path = Some(ep.clone());
+  }
+  if !pb.args.is_empty() {
+    base.args.clone_from(&pb.args);
+  }
+  if let Some(ref vp) = pb.viewport {
+    base.viewport = Some(vp.clone());
+  }
+  if let Some(slow_mo) = pb.slow_mo {
+    base.slow_mo = Some(slow_mo);
+  }
+  // A project's preferences add to the suite's, and win per name.
+  base.firefox_user_prefs.extend(
+    pb.firefox_user_prefs
+      .iter()
+      .map(|(name, value)| (name.clone(), value.clone())),
+  );
+  merge_context(&mut base.use_options, &pb.use_options);
 }
 
 /// The `use` keys a device descriptor pre-seeds, plus the runner
@@ -563,6 +588,9 @@ fn merge_device_and_runner_keys(base: &mut ContextConfig, overlay: &ContextConfi
   }
   if overlay.browser_name.is_some() {
     base.browser_name.clone_from(&overlay.browser_name);
+  }
+  if overlay.headless.is_some() {
+    base.headless = overlay.headless;
   }
   if overlay.default_browser_type.is_some() {
     base.default_browser_type.clone_from(&overlay.default_browser_type);
@@ -645,6 +673,12 @@ fn merge_context(base: &mut ContextConfig, overlay: &ContextConfig) {
   }
   if overlay.ignore_https_errors != defaults.ignore_https_errors {
     base.ignore_https_errors = overlay.ignore_https_errors;
+  }
+  if !overlay.ca_certs.is_empty() {
+    base.ca_certs.clone_from(&overlay.ca_certs);
+  }
+  if !overlay.client_certificates.is_empty() {
+    base.client_certificates.clone_from(&overlay.client_certificates);
   }
   if overlay.proxy.is_some() {
     base.proxy.clone_from(&overlay.proxy);

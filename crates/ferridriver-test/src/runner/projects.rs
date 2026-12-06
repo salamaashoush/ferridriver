@@ -542,6 +542,10 @@ impl TestRunner {
     let mut exempt: rustc_hash::FxHashSet<usize> = rustc_hash::FxHashSet::default();
     for &idx in scheduled.iter().rev() {
       let mut mc = self.config.merge_project(&projects[idx]);
+      if let Some(headless) = self.overrides.headless_override {
+        mc.browser.headless = headless;
+        mc.browser.headless_override = Some(headless);
+      }
       mc.web_server = Vec::new();
       let mut p = self
         .project_plans

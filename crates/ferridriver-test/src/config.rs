@@ -835,6 +835,8 @@ fn apply_reporter_overrides(config: &mut TestConfig, overrides: &CliOverrides) {
 fn apply_browser_overrides(config: &mut TestConfig, overrides: &CliOverrides) {
   if let Some(headless) = overrides.headless_override {
     config.browser.headless = headless;
+    config.browser.headless_override = Some(headless);
+    config.browser.use_options.headless = Some(headless);
   }
   if let Some(ref b) = overrides.browser {
     config.browser.browser.clone_from(b);
