@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use ferrijs_fetch as fetch;
 
-use crate::options::{HttpCredentials, HttpCredentialsSend, ProxyConfig};
+use crate::options::{ClientCertificate, HttpCredentials, HttpCredentialsSend, ProxyConfig};
 
 pub use ferrijs_fetch::{
   BridgeFuture, ContextBridge, ContextDefaults, Credentials, FetchError, MultipartField, MultipartValue, NetGuard,
@@ -36,6 +36,7 @@ pub use ferrijs_fetch::{
 mod response;
 #[cfg(test)]
 mod tests;
+mod tls_client;
 
 pub use response::HttpResponse;
 
@@ -62,7 +63,17 @@ pub struct HttpClientOptions {
   /// Playwright `proxy`: an HTTP(S) or SOCKS proxy every request goes
   /// through, credentials included.
   pub proxy: Option<ProxyConfig>,
+  /// Playwright `clientCertificates`: per-origin mTLS client certificates.
+  pub client_certificates: Vec<ClientCertificate>,
+  /// Custom root CA certificates (inline PEM strings or paths to PEM files)
+  /// trusted in addition to the platform trust store.
+  pub ca_certs: Vec<String>,
 }
+
+/// Live TLS settings (`client_certificates`, `ca_certs`) resolved from a
+/// browser context for a context-bound [`HttpClient`].
+pub type LiveTls =
+  Arc<dyn Fn() -> futures::future::BoxFuture<'static, (Vec<ClientCertificate>, Vec<String>)> + Send + Sync>;
 
 /// The credentials a context-bound client answers challenges with, read
 /// when one is needed so `setHTTPCredentials` after the client was made
@@ -301,6 +312,8 @@ struct StandaloneState {
   /// The `origins` of the `storageState` a standalone client was made
   /// with, handed back by [`HttpClient::storage_state`].
   origins: Vec<crate::options::OriginState>,
+  proxy: Option<ProxyConfig>,
+  tls: tls_client::TlsConfig,
 }
 
 /// State owned by a browser-context-bound [`HttpClient`] (`page.request` /
@@ -314,6 +327,7 @@ struct ContextBoundState {
   context: Option<Arc<dyn ContextHandle>>,
   credentials: Option<LiveHttpCredentials>,
   proxy: Option<ContextProxy>,
+  tls: Option<LiveTls>,
 }
 
 /// Discriminates standalone clients (own jar + fixed options) from
@@ -449,19 +463,26 @@ impl HttpClient {
         fail_on_status_code: options.fail_on_status_code,
         max_redirects: options.max_redirects,
         origins: Vec::new(),
+        proxy: options.proxy,
+        tls: tls_client::TlsConfig {
+          client_certificates: options.client_certificates,
+          ca_certs: options.ca_certs,
+        },
       }),
       default_timeout: options.timeout.unwrap_or(Duration::from_secs(30)),
     }
   }
 
   /// Create a validated standalone HTTP client, optionally seeded from a
-  /// `storageState`. Validates `options.proxy` up front so both the NAPI
-  /// and `QuickJS` bindings report the same error before any request runs.
+  /// `storageState`. Validates `options.proxy`, `options.client_certificates`,
+  /// and `options.ca_certs` up front so both the NAPI and `QuickJS` bindings
+  /// report the same error before any request runs.
   ///
   /// # Errors
   ///
-  /// Returns an error if `options.proxy` is invalid or if `storage_state`
-  /// contains a malformed cookie.
+  /// Returns an error if `options.proxy`, `options.client_certificates`, or
+  /// `options.ca_certs` is invalid/unsupported, or if `storage_state` contains
+  /// a malformed cookie.
   pub fn try_new(
     options: HttpClientOptions,
     storage_state: Option<crate::options::StorageState>,
@@ -469,6 +490,7 @@ impl HttpClient {
     if let Some(proxy) = &options.proxy {
       proxy.validate()?;
     }
+    tls_client::validate_tls_options(&options.client_certificates, &options.ca_certs)?;
     let client = Self::new(options);
     match storage_state {
       Some(state) => client.with_storage_state(state),
@@ -538,6 +560,7 @@ impl HttpClient {
         context: None,
         credentials: None,
         proxy: None,
+        tls: None,
       }),
       default_timeout: Duration::from_secs(30),
     }
@@ -649,6 +672,16 @@ impl HttpClient {
         resolve,
         pool: Arc::new(tokio::sync::OnceCell::new()),
       });
+    }
+    self
+  }
+
+  /// Read custom TLS settings (`client_certificates`, `ca_certs`) live from a
+  /// browser context.
+  #[must_use]
+  pub fn with_live_tls(mut self, resolve: LiveTls) -> Self {
+    if let ClientMode::ContextBound(bound) = &mut self.mode {
+      bound.tls = Some(resolve);
     }
     self
   }
@@ -994,6 +1027,32 @@ impl HttpClient {
     crate::action::Action::new(move |opts: RequestOptions| Box::pin(async move { self.fetch_impl(&url, opts).await }))
   }
 
+  async fn tls_config(&self) -> tls_client::TlsConfig {
+    match &self.mode {
+      ClientMode::Standalone(standalone) => standalone.tls.clone(),
+      ClientMode::ContextBound(bound) => match &bound.tls {
+        Some(read) => {
+          let (client_certificates, ca_certs) = read().await;
+          tls_client::TlsConfig {
+            client_certificates,
+            ca_certs,
+          }
+        },
+        None => tls_client::TlsConfig::default(),
+      },
+    }
+  }
+
+  async fn effective_proxy(&self) -> Option<ProxyConfig> {
+    match &self.mode {
+      ClientMode::Standalone(standalone) => standalone.proxy.clone(),
+      ClientMode::ContextBound(bound) => match &bound.proxy {
+        Some(live) => (live.resolve)().await,
+        None => None,
+      },
+    }
+  }
+
   async fn fetch_impl(&self, url: &str, opts: RequestOptions) -> crate::error::Result<HttpResponse> {
     let fail_on_status_code = opts
       .fail_on_status_code
@@ -1001,8 +1060,29 @@ impl HttpClient {
       .unwrap_or(false);
     let request = self.build_request(url, opts).await?;
     let method = request.method.clone();
-    let response = self.send_prepared(request).await?;
-    let http = HttpResponse::buffer(response).await?;
+    let tls = self.tls_config().await;
+    let http = if !tls.is_empty() && tls.applies_to(request.url.as_str()) {
+      let proxy = self.effective_proxy().await;
+      let credentials = self.http_credentials().await;
+      let auth_header_for_401 =
+        crate::options::matching_http_credentials(&credentials, request.url.as_str()).map(basic_authorization);
+      let standalone_pool = match &self.mode {
+        ClientMode::Standalone(standalone) => Some(standalone.pool.as_pool()),
+        ClientMode::ContextBound(_) => None,
+      };
+      tls_client::send_custom_tls(
+        request,
+        &tls,
+        proxy.as_ref(),
+        standalone_pool,
+        self.bridge(),
+        auth_header_for_401,
+      )
+      .await?
+    } else {
+      let response = self.send_prepared(request).await?;
+      HttpResponse::buffer(response).await?
+    };
     if fail_on_status_code && fails_status(http.status()) {
       return Err(crate::error::FerriError::Backend(format!(
         "{} {} failed: {} {}",

@@ -434,6 +434,33 @@ impl LaunchPlan {
       traces_dir: opts.traces_dir,
     }
   }
+
+  /// Lower custom root CA certificates into browser launch arguments.
+  ///
+  /// On Chromium, computes the base64 SHA-256 SPKI hash of each certificate
+  /// and appends (or merges into) `--ignore-certificate-errors-spki-list=...`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`crate::error::FerriError::InvalidArgument`] when any CA entry
+  /// cannot be read or parsed as PEM/X.509, and
+  /// [`crate::error::FerriError::Unsupported`] on non-Chromium browsers that
+  /// do not accept Chromium's SPKI allowlist flag.
+  pub fn apply_ca_certs(&mut self, ca_certs: &[String]) -> crate::error::Result<()> {
+    if ca_certs.is_empty() {
+      return Ok(());
+    }
+    if self.kind != BrowserKind::Chromium {
+      // Validate first so malformed certificates still report InvalidArgument.
+      let _ = super::spki_list_from_ca_certs(ca_certs)?;
+      return Err(crate::error::FerriError::unsupported(format!(
+        "caCerts SPKI trust list is only supported on Chromium ({} does not accept \
+         --ignore-certificate-errors-spki-list; use ignoreHTTPSErrors or the OS/NSS trust store)",
+        self.kind.name()
+      )));
+    }
+    super::append_chromium_spki_flag(&mut self.args, ca_certs)
+  }
 }
 
 impl Default for ViewportConfig {

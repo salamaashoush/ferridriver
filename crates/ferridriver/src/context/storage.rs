@@ -367,6 +367,19 @@ impl ContextRef {
           Box::pin(async move { context.state.read().await.effective_proxy(&context.key.to_composite()) })
         }
       }))
+      .with_live_tls(std::sync::Arc::new({
+        let context = self.clone();
+        move || {
+          let context = context.clone();
+          Box::pin(async move {
+            let state = context.state.read().await;
+            let opts = state
+              .get_context_options(&context.key.to_composite())
+              .unwrap_or_default();
+            (opts.client_certificates.unwrap_or_default(), opts.ca_certs)
+          })
+        }
+      }))
   }
 
   /// Playwright: `context.clearCookies(options?: { name?, domain?, path?

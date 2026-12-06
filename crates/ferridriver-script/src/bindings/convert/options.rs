@@ -42,6 +42,18 @@ pub(crate) fn check_context_paths(
   if let Some(ferridriver::options::StorageStateInput::Path(path)) = &options.storage_state {
     readable(ctx, path)?;
   }
+  if let Some(certs) = &options.client_certificates {
+    for cert in certs {
+      for path in [&cert.cert_path, &cert.key_path, &cert.pfx_path].into_iter().flatten() {
+        readable(ctx, path)?;
+      }
+    }
+  }
+  for entry in &options.ca_certs {
+    if !entry.contains("-----BEGIN CERTIFICATE-----") {
+      readable(ctx, std::path::Path::new(entry))?;
+    }
+  }
   Ok(())
 }
 

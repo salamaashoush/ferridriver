@@ -685,4 +685,74 @@ mod context_bound_tests {
     assert!(log[0].contains("UA:FerriUA/9.9"), "got {:?}", log[0]);
     assert!(log[0].contains("XCTX:live"), "got {:?}", log[0]);
   }
+
+  #[test]
+  fn try_new_validates_client_certificates_and_ca_certs() {
+    const CERT: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBdjCCARygAwIBAgIUJIbm+KNi3H63GFV7nxLgGAuHamIwCgYIKoZIzj0EAwIw
+ITEfMB0GA1UEAwwWZmVycmlkcml2ZXItdGVzdC5sb2NhbDAeFw0yNjEyMDYyMDU1
+MjBaFw0zNjEyMDMyMDU1MjBaMCExHzAdBgNVBAMMFmZlcnJpZHJpdmVyLXRlc3Qu
+bG9jYWwwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQbeBdrKmcWaZjEAF+1ApNX
+6HOUIv+wgjMg2CrdQYuYwFFO9eABUL245gMCKPvarUWG5a1RIz6UZwu+ryLD8hrD
+ozIwMDAdBgNVHQ4EFgQUskD+YoE9Bsu39uQvsMvWQVMwCMMwDwYDVR0TAQH/BAUw
+AwEB/zAKBggqhkjOPQQDAgNIADBFAiBCiqhxfAWkKz8RcGXFtfSk+G9O3c+e9VW7
+gKAnG/ecnQIhAPuAo/Z+rADs8kOxhHJiOAdblgFKQmgiWuTWkyCSUFi3
+-----END CERTIFICATE-----
+";
+    const KEY: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgHOUToS0cyZj9fbw2
+KJDffFNKL426CXW5EmQyZM1iT7+hRANCAAQbeBdrKmcWaZjEAF+1ApNX6HOUIv+w
+gjMg2CrdQYuYwFFO9eABUL245gMCKPvarUWG5a1RIz6UZwu+ryLD8hrD
+-----END PRIVATE KEY-----
+";
+
+    let valid = HttpClientOptions {
+      client_certificates: vec![crate::options::ClientCertificate {
+        origin: "https://mtls.example.test".into(),
+        cert: Some(CERT.as_bytes().to_vec()),
+        key: Some(KEY.as_bytes().to_vec()),
+        ..Default::default()
+      }],
+      ca_certs: vec![CERT.to_string()],
+      ..HttpClientOptions::default()
+    };
+    assert!(HttpClient::try_new(valid, None).is_ok());
+
+    // Build an actual reqwest::Client with both identity and custom root CA.
+    let identity = crate::options::ClientCertificate {
+      origin: "https://mtls.example.test".into(),
+      cert: Some(CERT.as_bytes().to_vec()),
+      key: Some(KEY.as_bytes().to_vec()),
+      ..Default::default()
+    }
+    .to_reqwest_identity()
+    .expect("identity");
+    let roots = crate::options::reqwest_root_certificates(&[CERT.to_string()]).expect("roots");
+    assert!(
+      tls_client::build_reqwest_client(Some(identity), &roots, false, None, reqwest::redirect::Policy::none()).is_ok()
+    );
+
+    // Invalid CA PEM fails eagerly in try_new.
+    let bad_ca = HttpClientOptions {
+      ca_certs: vec!["-----BEGIN CERTIFICATE-----\nnot-base64!!!\n-----END CERTIFICATE-----".into()],
+      ..HttpClientOptions::default()
+    };
+    assert!(HttpClient::try_new(bad_ca, None).is_err());
+
+    // PFX reports explicit Unsupported in try_new.
+    let pfx = HttpClientOptions {
+      client_certificates: vec![crate::options::ClientCertificate {
+        origin: "https://mtls.example.test".into(),
+        pfx: Some(vec![0x30, 0x06, 0x02, 0x01, 0x03]),
+        ..Default::default()
+      }],
+      ..HttpClientOptions::default()
+    };
+    assert!(matches!(
+      HttpClient::try_new(pfx, None),
+      Err(crate::error::FerriError::Unsupported(_))
+    ));
+  }
 }
