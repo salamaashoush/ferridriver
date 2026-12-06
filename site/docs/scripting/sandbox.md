@@ -118,6 +118,15 @@ await artifacts.remove("old.html");
 
 Relative paths resolve under `artifacts_root`; absolute paths are used as written.
 
+## MCP strict sandbox profile
+
+By default, `ferridriver mcp` runs in `standard` sandbox mode so local developer workflows keep full host filesystem and `[scripting.permissions]` flexibility. For remote or untrusted agent sessions, start the server with `--sandbox strict` (or set `[mcp] sandbox = "strict"` in `ferridriver.toml`):
+
+- **`run_script` `path` jail:** paths outside `script_root`, `..` traversal components, and symlinks whose canonical target escapes `script_root` are rejected.
+- **Locked-down scripting permissions:** the realm's effective permissions are intersected with a strict ceiling — `read` is limited to `[script_root, artifacts_root]`, `write` is limited to `[artifacts_root]`, `run` (`child_process`), `ffi`, and `sys` are disabled, and `allow_env` / `process.env` are forced empty. Any narrower operator `[scripting.permissions]` (such as a `net` allow-list) is preserved.
+- **Untrusted page-content framing:** `snapshot`, `search_page`, and `webmcp_call` wrap page-derived outputs in `<untrusted-page-content origin="...">...</untrusted-page-content>` tags by default (controllable independently with `--frame-untrusted` or `[mcp] frameUntrusted`).
+- **Remote artifacts:** pair with `--remote-artifacts` (`[mcp] remoteArtifacts = true`) to withhold host filesystem paths from server instructions and require `artifact://` MCP resource URIs.
+
 ## `require.resolve`
 
 Resolves modules relative to the calling file — even after Oxc (`ferrijs-bundle`) compilation, by mapping the call site back through source maps:

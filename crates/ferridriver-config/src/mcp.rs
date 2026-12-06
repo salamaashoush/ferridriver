@@ -29,6 +29,39 @@ pub use crate::browser::{DEFAULT_CACHE_TTL, DISCOVER_TCP_TIMEOUT, ws_endpoint_is
 /// Default MCP server name returned by `get_info`.
 pub const DEFAULT_SERVER_NAME: &str = "ferridriver";
 
+/// Execution sandbox profile for the MCP server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxProfile {
+  /// Default local-developer profile: inherits `[scripting.permissions]` and
+  /// accepts both relative and absolute `run_script` file paths.
+  #[default]
+  Standard,
+  /// Hardened profile for untrusted or remote MCP clients: jails `run_script`
+  /// `path` inside `script_root`, locks down scripting permissions (`read` to
+  /// `[script_root, artifacts_root]`, `write` to `[artifacts_root]`, `run:
+  /// false`, `allow_env: []`), and enables untrusted page-content framing by
+  /// default.
+  Strict,
+}
+
+impl SandboxProfile {
+  /// Canonical wire spelling of the profile.
+  #[must_use]
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Standard => "standard",
+      Self::Strict => "strict",
+    }
+  }
+}
+
+impl std::fmt::Display for SandboxProfile {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(self.as_str())
+  }
+}
+
 /// Root MCP-section configuration loaded from a unified
 /// `ferridriver.{toml,yaml,json}` file under the `[mcp]` table.
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -38,6 +71,18 @@ pub struct McpConfig {
   pub server: ServerConfig,
   /// Browser launch and instance configuration.
   pub browser: BrowserConfig,
+  /// Execution sandbox profile (`"standard"` default, or `"strict"`).
+  pub sandbox: Option<SandboxProfile>,
+  /// Hide host filesystem paths from MCP server instructions and direct
+  /// callers to fetch outputs exclusively via `artifact://` resource URIs.
+  #[serde(alias = "remote_artifacts")]
+  pub remote_artifacts: Option<bool>,
+  /// Wrap untrusted page outputs (`snapshot`, `search_page`, `webmcp_call`)
+  /// in `<untrusted-page-content origin="...">...</untrusted-page-content>`
+  /// boundary tags. Defaults to `true` under `sandbox = "strict"`, `false`
+  /// otherwise.
+  #[serde(alias = "frame_untrusted")]
+  pub frame_untrusted: Option<bool>,
 
   // -- runtime fields (not deserialized) --
   /// Cached command outputs (populated at runtime).
@@ -455,6 +500,33 @@ impl McpConfig {
   #[must_use]
   pub fn server_name(&self) -> &str {
     self.server.name.as_deref().unwrap_or(DEFAULT_SERVER_NAME)
+  }
+
+  /// Active sandbox profile (`standard` by default).
+  #[must_use]
+  pub fn sandbox_profile(&self) -> SandboxProfile {
+    self.sandbox.unwrap_or_default()
+  }
+
+  /// Whether the strict MCP sandbox profile is active.
+  #[must_use]
+  pub fn strict_sandbox(&self) -> bool {
+    self.sandbox_profile() == SandboxProfile::Strict
+  }
+
+  /// Whether remote-artifacts mode is active (host paths omitted from
+  /// server instructions).
+  #[must_use]
+  pub fn remote_artifacts(&self) -> bool {
+    self.remote_artifacts.unwrap_or(false)
+  }
+
+  /// Whether untrusted page outputs are wrapped in
+  /// `<untrusted-page-content>` tags. Defaults to `true` when strict
+  /// sandbox is active.
+  #[must_use]
+  pub fn frame_untrusted(&self) -> bool {
+    self.frame_untrusted.unwrap_or_else(|| self.strict_sandbox())
   }
 
   /// Resolve final server instructions, blending defaults with
@@ -1016,5 +1088,41 @@ mod tests {
       "null must reach the field, not collapse into None"
     );
     assert!(config.viewport().is_none());
+  }
+
+  #[test]
+  fn sandbox_remote_artifacts_and_untrusted_framing_defaults_and_overrides() {
+    let default_cfg = McpConfig::default();
+    assert_eq!(default_cfg.sandbox_profile(), SandboxProfile::Standard);
+    assert!(!default_cfg.strict_sandbox());
+    assert!(!default_cfg.remote_artifacts());
+    assert!(!default_cfg.frame_untrusted());
+
+    let strict_cfg: McpConfig = serde_json::from_value(serde_json::json!({
+      "sandbox": "strict",
+      "remoteArtifacts": true
+    }))
+    .expect("parse strict");
+    assert_eq!(strict_cfg.sandbox_profile(), SandboxProfile::Strict);
+    assert!(strict_cfg.strict_sandbox());
+    assert!(strict_cfg.remote_artifacts());
+    assert!(strict_cfg.frame_untrusted(), "strict enables framing by default");
+
+    let strict_no_frame: McpConfig = serde_json::from_value(serde_json::json!({
+      "sandbox": "strict",
+      "frameUntrusted": false
+    }))
+    .expect("parse strict with framing disabled");
+    assert!(strict_no_frame.strict_sandbox());
+    assert!(!strict_no_frame.frame_untrusted());
+
+    let snake_aliases: McpConfig = serde_json::from_value(serde_json::json!({
+      "remote_artifacts": true,
+      "frame_untrusted": true
+    }))
+    .expect("parse snake_case aliases");
+    assert!(!snake_aliases.strict_sandbox());
+    assert!(snake_aliases.remote_artifacts());
+    assert!(snake_aliases.frame_untrusted());
   }
 }

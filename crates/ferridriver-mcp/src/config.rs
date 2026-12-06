@@ -6,7 +6,7 @@
 
 pub use ferridriver_config::browser::InstanceConfig;
 pub use ferridriver_config::mcp::{
-  BrowserConfig, DEFAULT_CACHE_TTL, DEFAULT_SERVER_NAME, DISCOVER_TCP_TIMEOUT, McpConfig, ServerConfig,
+  BrowserConfig, DEFAULT_CACHE_TTL, DEFAULT_SERVER_NAME, DISCOVER_TCP_TIMEOUT, McpConfig, SandboxProfile, ServerConfig,
 };
 
 /// Backwards-compatible alias. Prefer `McpConfig`.
@@ -70,6 +70,18 @@ impl McpServerConfig for McpConfig {
 
   fn server_instructions(&self) -> &str {
     McpConfig::server_instructions(self, DEFAULT_INSTRUCTIONS)
+  }
+
+  fn strict_sandbox(&self) -> bool {
+    McpConfig::strict_sandbox(self)
+  }
+
+  fn remote_artifacts(&self) -> bool {
+    McpConfig::remote_artifacts(self)
+  }
+
+  fn frame_untrusted(&self) -> bool {
+    McpConfig::frame_untrusted(self)
   }
 }
 
@@ -184,5 +196,17 @@ impl McpServerConfig for ferridriver_config::FerridriverConfig {
 
   fn server_instructions(&self) -> &str {
     self.mcp.server_instructions(DEFAULT_INSTRUCTIONS)
+  }
+
+  fn strict_sandbox(&self) -> bool {
+    self.mcp.strict_sandbox()
+  }
+
+  fn remote_artifacts(&self) -> bool {
+    self.mcp.remote_artifacts()
+  }
+
+  fn frame_untrusted(&self) -> bool {
+    self.mcp.frame_untrusted()
   }
 }

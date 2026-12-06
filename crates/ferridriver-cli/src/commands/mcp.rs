@@ -9,6 +9,37 @@ use crate::cli;
 use crate::commands::script_setup;
 use crate::ui;
 
+fn apply_security_flags(mcp: &mut ferridriver_config::mcp::McpConfig, args: &cli::McpArgs) {
+  if let Some(sandbox) = args.sandbox {
+    mcp.sandbox = Some(sandbox.into());
+  }
+  if args.remote_artifacts {
+    mcp.remote_artifacts = Some(true);
+  }
+  if args.frame_untrusted {
+    mcp.frame_untrusted = Some(true);
+  }
+}
+
+fn resolve_http_tokens(cli_tokens: &[String]) -> Vec<Option<String>> {
+  let mut given = cli_tokens.to_vec();
+  if given.is_empty()
+    && let Ok(from_env) = std::env::var("FERRIDRIVER_MCP_TOKEN")
+  {
+    given = from_env
+      .split(',')
+      .map(str::trim)
+      .filter(|token| !token.is_empty())
+      .map(str::to_string)
+      .collect();
+  }
+  if given.is_empty() {
+    vec![None]
+  } else {
+    given.into_iter().map(Some).collect()
+  }
+}
+
 pub(crate) async fn run(mut config: FerridriverConfig, args: cli::McpArgs) -> anyhow::Result<()> {
   // The mcp section drives chrome args, instances, and server metadata.
   // CLI flags fall back when the [mcp] section is empty so the user can
@@ -30,6 +61,8 @@ pub(crate) async fn run(mut config: FerridriverConfig, args: cli::McpArgs) -> an
   }
   let (backend, headless) = (effective.backend, effective.headless);
   let connect_mode = args.browser.connect_mode();
+
+  apply_security_flags(&mut config.mcp, &args);
 
   let caps = ferridriver_script::ScriptCaps::from_scripting(&scripting)
     .with_extension_policy(extension_policy)
@@ -70,22 +103,7 @@ pub(crate) async fn run(mut config: FerridriverConfig, args: cli::McpArgs) -> an
       }
       // One server, with its own browsers, per token: a client cannot reach
       // another's pages by guessing its session key.
-      let mut given = args.transport.tokens.clone();
-      if given.is_empty()
-        && let Ok(from_env) = std::env::var("FERRIDRIVER_MCP_TOKEN")
-      {
-        given = from_env
-          .split(',')
-          .map(str::trim)
-          .filter(|token| !token.is_empty())
-          .map(str::to_string)
-          .collect();
-      }
-      let tokens: Vec<Option<String>> = if given.is_empty() {
-        vec![None]
-      } else {
-        given.into_iter().map(Some).collect()
-      };
+      let tokens = resolve_http_tokens(&args.transport.tokens);
       let mut clients = Vec::with_capacity(tokens.len());
       for token in tokens {
         let mut server = build();

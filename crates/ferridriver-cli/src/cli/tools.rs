@@ -43,6 +43,25 @@ pub(crate) struct InitArgs {
   pub force: bool,
 }
 
+/// CLI spelling of `[mcp] sandbox`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum SandboxProfileArg {
+  /// Default local-developer profile.
+  Standard,
+  /// Hardened profile: `run_script` path jail, locked-down permissions, and
+  /// untrusted page-content framing.
+  Strict,
+}
+
+impl From<SandboxProfileArg> for ferridriver_config::mcp::SandboxProfile {
+  fn from(value: SandboxProfileArg) -> Self {
+    match value {
+      SandboxProfileArg::Standard => Self::Standard,
+      SandboxProfileArg::Strict => Self::Strict,
+    }
+  }
+}
+
 #[derive(Args)]
 pub(crate) struct McpArgs {
   #[command(flatten)]
@@ -53,6 +72,25 @@ pub(crate) struct McpArgs {
 
   #[command(flatten)]
   pub transport: TransportArgs,
+
+  /// Execution sandbox profile (`standard` or `strict`). In `strict` mode,
+  /// `run_script` confines file paths to `script_root`, locks down scripting
+  /// permissions (`read` to `[script_root, artifacts_root]`, `write` to
+  /// `[artifacts_root]`, `run: false`, `allow_env: []`), and wraps untrusted
+  /// page outputs in `<untrusted-page-content>` tags.
+  #[arg(long, value_enum, help_heading = "Security")]
+  pub sandbox: Option<SandboxProfileArg>,
+
+  /// Omit host filesystem paths from MCP server instructions and direct
+  /// remote callers to fetch outputs exclusively via `artifact://` URIs.
+  #[arg(long, help_heading = "Security")]
+  pub remote_artifacts: bool,
+
+  /// Wrap untrusted page outputs (`snapshot`, `search_page`, `webmcp_call`)
+  /// in `<untrusted-page-content origin="...">...</untrusted-page-content>`
+  /// tags. Enabled automatically under `--sandbox strict`.
+  #[arg(long, help_heading = "Security")]
+  pub frame_untrusted: bool,
 }
 
 #[derive(Args)]
