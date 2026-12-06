@@ -8,8 +8,10 @@
 //! the event.
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
+use ferridriver::backend::{ImageFormat, ScreenshotCapture, ScreenshotScale};
 use ferridriver::options::MouseButton;
 use ferridriver::page::{MouseDownOptions, MouseUpOptions};
 use ferridriver::{Browser, Page};
@@ -21,22 +23,34 @@ use tokio::sync::watch;
 
 use crate::browser_dispatch::{context_key_for, page_for, page_with_target_id};
 use crate::dispatch::EventSink;
+use crate::pacer::{
+  ACK_PACING_TIMEOUT, MAX_SETTLE_PNG_BYTES, RESIZE_DEBOUNCE, SCREENCAST_QUALITY_LEGACY_DEFAULT, SCREENCAST_QUALITY_LOW,
+  SCREENCAST_QUALITY_NORMAL, SETTLE_DELAY, ScreencastView, Screencasts,
+};
 use crate::protocol::{
-  EventPayload, InputEvent, InputRequest, PageAssertion, PageEntry, PageSelectRequest, RecorderAssertRequest,
-  RecorderModeRequest, RecorderNavigateRequest, RecorderSecretRequest, RecorderStartRequest, RecordingResult,
-  ScreencastRequest,
+  EventPayload, FrameFormat, InputEvent, InputRequest, PageAssertion, PageEntry, PageSelectRequest, QualityTier,
+  RecorderAssertRequest, RecorderModeRequest, RecorderNavigateRequest, RecorderSecretRequest, RecorderStartRequest,
+  RecordingResult, ScreencastAckRequest, ScreencastRequest, ScreencastResizeRequest,
 };
 
-type Outcome<T> = std::result::Result<T, String>;
+pub(crate) type Outcome<T> = std::result::Result<T, String>;
 
-fn parse<T: serde::de::DeserializeOwned>(verb: &str, args: serde_json::Value) -> Outcome<T> {
+pub(crate) fn parse<T: serde::de::DeserializeOwned>(verb: &str, args: serde_json::Value) -> Outcome<T> {
   serde_json::from_value(args).map_err(|e| format!("malformed {verb} request: {e}"))
 }
 
-async fn page(browser: &Browser, context: &str) -> Outcome<Arc<Page>> {
+pub(crate) async fn page(browser: &Browser, context: &str) -> Outcome<Arc<Page>> {
   page_for(browser, context)
     .await
     .map_err(|e| format!("opening a page for context '{context}': {e}"))
+}
+
+pub(crate) fn now_millis() -> u64 {
+  SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .ok()
+    .and_then(|d| u64::try_from(d.as_millis()).ok())
+    .unwrap_or(0)
 }
 
 // ── input ──
@@ -141,14 +155,14 @@ impl Selections {
     self.sender(key).subscribe()
   }
 
-  fn moved(&self, key: &str) {
+  pub(crate) fn moved(&self, key: &str) {
     self.sender(key).send_modify(|generation| *generation += 1);
   }
 }
 
 /// The open pages of the context `key` names, in the order they opened,
 /// and the one selected.
-async fn open_pages(browser: &Browser, key: &str) -> Outcome<(Vec<Arc<Page>>, Option<usize>)> {
+pub(crate) async fn open_pages(browser: &Browser, key: &str) -> Outcome<(Vec<Arc<Page>>, Option<usize>)> {
   let (pages, selected) = browser
     .state()
     .write()
@@ -167,7 +181,7 @@ async fn open_pages(browser: &Browser, key: &str) -> Outcome<(Vec<Arc<Page>>, Op
 
 /// What a viewer is told about `pages`. The title is read from the
 /// backend page, so the read never shows in a traced run's actions.
-async fn entries(pages: &[Arc<Page>], selected: Option<usize>) -> Vec<PageEntry> {
+pub(crate) async fn entries(pages: &[Arc<Page>], selected: Option<usize>) -> Vec<PageEntry> {
   let mut entries = Vec::with_capacity(pages.len());
   for (index, page) in pages.iter().enumerate() {
     entries.push(PageEntry {
@@ -312,13 +326,13 @@ struct Cast {
 }
 
 impl Cast {
-  async fn start(page: Arc<Page>, request: &ScreencastRequest) -> Outcome<Self> {
+  async fn start(page: Arc<Page>, quality: u8, max_width: Option<u32>, max_height: Option<u32>) -> Outcome<Self> {
     let (viewport_width, viewport_height) = viewport(&page).await;
     let frames = page
       .screencast_frames(
-        request.quality.unwrap_or(80),
-        request.max_width.unwrap_or(viewport_width),
-        request.max_height.unwrap_or(viewport_height),
+        quality,
+        max_width.unwrap_or(viewport_width),
+        max_height.unwrap_or(viewport_height),
       )
       .await
       .map_err(|e| format!("starting the screencast: {e}"))?;
@@ -329,17 +343,25 @@ impl Cast {
     })
   }
 
-  fn send(&self, events: &EventSink, (data, timestamp): (Vec<u8>, f64)) {
-    let (viewport_width, viewport_height) = self
+  fn current_viewport(&self) -> (u32, u32) {
+    self
       .page
       .viewport_size()
       .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
-      .unwrap_or(self.viewport);
+      .unwrap_or(self.viewport)
+  }
+
+  fn send(&self, events: &EventSink, (data, timestamp): (Vec<u8>, f64), seq: u64, quality_tier: Option<QualityTier>) {
+    let (viewport_width, viewport_height) = self.current_viewport();
     events.send(EventPayload::Frame {
       data: base64::engine::general_purpose::STANDARD.encode(data),
       timestamp_ms: frame_millis(timestamp),
       viewport_width,
       viewport_height,
+      seq,
+      format: FrameFormat::Jpeg,
+      settle: false,
+      quality_tier,
     });
   }
 }
@@ -368,6 +390,352 @@ async fn watch_pages(
   Ok(Watched { pages, selected })
 }
 
+type SettleResult = Option<(u64, Vec<u8>, (u32, u32))>;
+
+fn cancel_settle(
+  deadline: &mut Option<(tokio::time::Instant, u64)>,
+  task: &mut Option<tokio::task::JoinHandle<SettleResult>>,
+) {
+  *deadline = None;
+  if let Some(handle) = task.take() {
+    handle.abort();
+  }
+}
+
+async fn next_cast_frame(cast: &mut Option<Cast>) -> Option<(Vec<u8>, f64)> {
+  match cast {
+    Some(c) => c.frames.next().await,
+    None => std::future::pending().await,
+  }
+}
+
+async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
+  match deadline {
+    Some(when) => tokio::time::sleep_until(when).await,
+    None => std::future::pending().await,
+  }
+}
+
+async fn poll_settle_task(
+  task: &mut Option<tokio::task::JoinHandle<SettleResult>>,
+) -> std::result::Result<SettleResult, tokio::task::JoinError> {
+  match task {
+    Some(handle) => handle.await,
+    None => std::future::pending().await,
+  }
+}
+
+fn effective_quality(request: &ScreencastRequest, view: ScreencastView, tier: QualityTier) -> u8 {
+  let normal = view.quality.or(request.quality).unwrap_or(if request.adaptive {
+    SCREENCAST_QUALITY_NORMAL
+  } else {
+    SCREENCAST_QUALITY_LEGACY_DEFAULT
+  });
+  if !request.adaptive {
+    return normal;
+  }
+  let low = request.low_quality.unwrap_or(SCREENCAST_QUALITY_LOW).min(normal);
+  match tier {
+    QualityTier::Normal => normal,
+    QualityTier::Low => low,
+  }
+}
+
+async fn start_cast_or_follow(
+  browser: &Browser,
+  key: &str,
+  events: &EventSink,
+  watch: &mut PagesWatch,
+  told: &mut Option<Vec<PageEntry>>,
+  mut next: Arc<Page>,
+  quality: u8,
+  view: ScreencastView,
+) -> Outcome<Option<(Arc<Page>, Cast)>> {
+  loop {
+    match Cast::start(Arc::clone(&next), quality, view.max_width, view.max_height).await {
+      Ok(started) => return Ok(Some((next, started))),
+      Err(_) if next.is_closed() => {
+        let watched = watch_pages(browser, key, events, told).await?;
+        watch.hold(&watched.pages);
+        let Some(selected) = watched.selected else {
+          return Ok(None);
+        };
+        next = selected;
+      },
+      Err(error) => return Err(error),
+    }
+  }
+}
+
+/// Acknowledge frames up to `seq` on active screencast streams for `context`.
+pub(crate) fn screencast_ack(
+  browser: &Browser,
+  context: &str,
+  args: serde_json::Value,
+  screencasts: &Screencasts,
+) -> Outcome<()> {
+  let ScreencastAckRequest { seq } = parse("screencast.ack", args)?;
+  let key = key(browser, context)?;
+  screencasts.ack(&key, seq);
+  Ok(())
+}
+
+/// Update target dimensions, quality, or pause state (`0x0` pauses emission)
+/// on active screencast streams for `context`.
+pub(crate) fn screencast_resize(
+  browser: &Browser,
+  context: &str,
+  args: serde_json::Value,
+  screencasts: &Screencasts,
+) -> Outcome<()> {
+  let resize: ScreencastResizeRequest = parse("screencast.resize", args)?;
+  let key = key(browser, context)?;
+  screencasts.resize(&key, resize);
+  Ok(())
+}
+
+fn spawn_settle_capture(
+  active_page: &Arc<Page>,
+  fallback_vp: (u32, u32),
+  expected_seq: u64,
+) -> tokio::task::JoinHandle<SettleResult> {
+  let capture_page = Arc::clone(active_page);
+  tokio::spawn(async move {
+    let capture = ScreenshotCapture {
+      format: ImageFormat::Png,
+      document_rect: None,
+      viewport_rect: None,
+      quality: None,
+      fits_viewport: true,
+      scale: ScreenshotScale::Css,
+    };
+    let png = capture_page.inner().take_screenshot(capture).await.ok()?;
+    let vp = capture_page
+      .viewport_size()
+      .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
+      .unwrap_or(fallback_vp);
+    Some((expected_seq, png, vp))
+  })
+}
+
+struct ScreencastRunner<'a> {
+  browser: &'a Browser,
+  key: String,
+  request: ScreencastRequest,
+  events: &'a EventSink,
+  pacer: Arc<crate::pacer::FramePacer>,
+  watch: PagesWatch,
+  told: Option<Vec<PageEntry>>,
+  view: ScreencastView,
+  active_page: Arc<Page>,
+  cast: Option<Cast>,
+  casting: bool,
+  resize_deadline: Option<tokio::time::Instant>,
+  settle_deadline: Option<(tokio::time::Instant, u64)>,
+  settle_task: Option<tokio::task::JoinHandle<SettleResult>>,
+  settle_delay: Duration,
+  max_settle_bytes: usize,
+  ack_pacing: Duration,
+}
+
+impl ScreencastRunner<'_> {
+  async fn restart_cast(&mut self, target: Arc<Page>) -> Outcome<bool> {
+    if let Some(old) = self.cast.take() {
+      old.frames.stop().await;
+    }
+    let quality = effective_quality(&self.request, self.view, self.pacer.quality_tier());
+    match start_cast_or_follow(
+      self.browser,
+      &self.key,
+      self.events,
+      &mut self.watch,
+      &mut self.told,
+      target,
+      quality,
+      self.view,
+    )
+    .await?
+    {
+      Some((next_page, started)) => {
+        self.active_page = next_page;
+        self.cast = Some(started);
+        self.casting = true;
+        Ok(true)
+      },
+      None => Ok(false),
+    }
+  }
+
+  async fn on_frame(&mut self, frame: (Vec<u8>, f64)) -> Outcome<bool> {
+    cancel_settle(&mut self.settle_deadline, &mut self.settle_task);
+    if self.request.adaptive {
+      self.pacer.wait_for_pacing(self.ack_pacing).await;
+    }
+    let produced = self.pacer.on_produced();
+    let tier = self.request.adaptive.then_some(produced.tier);
+    if let Some(active) = &self.cast {
+      active.send(self.events, frame, produced.seq, tier);
+    }
+    if self.request.settle_png {
+      self.settle_deadline = Some((tokio::time::Instant::now() + self.settle_delay, produced.seq));
+    }
+    if self.request.adaptive && produced.tier_changed && !self.view.paused {
+      return self.restart_cast(Arc::clone(&self.active_page)).await;
+    }
+    Ok(true)
+  }
+
+  async fn on_settle_due(&mut self) -> Outcome<bool> {
+    let Some((_, expected_seq)) = self.settle_deadline.take() else {
+      return Ok(true);
+    };
+    if self.view.paused || !self.casting {
+      return Ok(true);
+    }
+    if self.request.adaptive {
+      if self.pacer.recover_if_uncongested() && !self.restart_cast(Arc::clone(&self.active_page)).await? {
+        return Ok(false);
+      }
+      if self.pacer.is_congested() {
+        return Ok(true);
+      }
+    }
+    let fallback_vp = self.cast.as_ref().map_or((1280, 720), Cast::current_viewport);
+    self.settle_task = Some(spawn_settle_capture(&self.active_page, fallback_vp, expected_seq));
+    Ok(true)
+  }
+
+  fn on_settle_done(&mut self, completed: std::result::Result<SettleResult, tokio::task::JoinError>) {
+    self.settle_task = None;
+    if let Ok(Some((expected_seq, png, (viewport_width, viewport_height)))) = completed
+      && !self.view.paused
+      && self.casting
+      && self.pacer.produced() == expected_seq
+      && png.len() <= self.max_settle_bytes
+    {
+      let produced = self.pacer.on_produced();
+      self.events.send(EventPayload::Frame {
+        data: base64::engine::general_purpose::STANDARD.encode(png),
+        timestamp_ms: now_millis(),
+        viewport_width,
+        viewport_height,
+        seq: produced.seq,
+        format: FrameFormat::Png,
+        settle: true,
+        quality_tier: self.request.adaptive.then_some(produced.tier),
+      });
+    }
+  }
+
+  async fn on_view_change(&mut self, next_view: ScreencastView) -> Outcome<bool> {
+    if next_view == self.view {
+      return Ok(true);
+    }
+    let was_paused = self.view.paused;
+    self.view = next_view;
+    cancel_settle(&mut self.settle_deadline, &mut self.settle_task);
+    if self.view.paused {
+      self.resize_deadline = None;
+      if let Some(old) = self.cast.take() {
+        old.frames.stop().await;
+      }
+      self.casting = false;
+      Ok(true)
+    } else if was_paused {
+      self.resize_deadline = None;
+      self.restart_cast(Arc::clone(&self.active_page)).await
+    } else {
+      self.resize_deadline = Some(tokio::time::Instant::now() + RESIZE_DEBOUNCE);
+      Ok(true)
+    }
+  }
+
+  async fn on_pages_changed(&mut self, ended: bool) -> Outcome<bool> {
+    let watched = watch_pages(self.browser, &self.key, self.events, &mut self.told).await?;
+    self.watch.hold(&watched.pages);
+    let Some(next) = watched.selected else { return Ok(false) };
+    if next.inner().same_backend_page(self.active_page.inner()) {
+      if ended {
+        self.casting = false;
+        return Ok(true);
+      }
+      if self.casting || self.view.paused {
+        return Ok(true);
+      }
+    }
+    cancel_settle(&mut self.settle_deadline, &mut self.settle_task);
+    self.resize_deadline = None;
+    self.active_page = Arc::clone(&next);
+    if self.view.paused {
+      if let Some(old) = self.cast.take() {
+        old.frames.stop().await;
+      }
+      self.casting = false;
+      return Ok(true);
+    }
+    self.restart_cast(next).await
+  }
+}
+
+impl<'a> ScreencastRunner<'a> {
+  async fn init(
+    browser: &'a Browser,
+    context: &str,
+    key: String,
+    request: ScreencastRequest,
+    events: &'a EventSink,
+    pacer: Arc<crate::pacer::FramePacer>,
+    view: ScreencastView,
+  ) -> Outcome<Self> {
+    let mut watch = PagesWatch::start(browser, &key).await;
+    let mut told = None;
+    let active_page = page(browser, context).await?;
+    let cast = if view.paused {
+      None
+    } else {
+      let quality = effective_quality(&request, view, pacer.quality_tier());
+      Some(Cast::start(Arc::clone(&active_page), quality, view.max_width, view.max_height).await?)
+    };
+    let watched = watch_pages(browser, &key, events, &mut told).await?;
+    watch.hold(&watched.pages);
+
+    Ok(Self {
+      browser,
+      key,
+      settle_delay: Duration::from_millis(
+        request
+          .settle_delay_ms
+          .unwrap_or_else(|| u64::try_from(SETTLE_DELAY.as_millis()).unwrap_or(220)),
+      ),
+      max_settle_bytes: request.max_settle_bytes.unwrap_or(MAX_SETTLE_PNG_BYTES),
+      ack_pacing: Duration::from_millis(
+        request
+          .ack_pacing_ms
+          .unwrap_or_else(|| u64::try_from(ACK_PACING_TIMEOUT.as_millis()).unwrap_or(50)),
+      ),
+      request,
+      events,
+      pacer,
+      watch,
+      told,
+      view,
+      active_page,
+      casting: cast.is_some(),
+      cast,
+      resize_deadline: None,
+      settle_deadline: None,
+      settle_task: None,
+    })
+  }
+
+  async fn shutdown(&mut self) {
+    cancel_settle(&mut self.settle_deadline, &mut self.settle_task);
+    if let Some(old) = self.cast.take() {
+      old.frames.stop().await;
+    }
+  }
+}
+
 /// Stream the selected page's frames to `events`, moving to whichever page
 /// is selected next, with the page list each time it changes, until the
 /// client hangs up or no page is left.
@@ -377,30 +745,59 @@ pub(crate) async fn screencast(
   args: serde_json::Value,
   events: &EventSink,
   selections: &Selections,
+  screencasts: &Screencasts,
 ) -> Outcome<()> {
   let request: ScreencastRequest = parse("screencast", args)?;
   let key = key(browser, context)?;
-  let mut watch = PagesWatch::start(browser, &key).await;
+  let (guard, mut view_rx) = screencasts.register(&key, &request);
+  let pacer = Arc::clone(&guard.pacer);
   let mut selection = selections.subscribe(&key);
-  let mut told = None;
-  let mut cast = Cast::start(page(browser, context).await?, &request).await?;
-  let watched = watch_pages(browser, &key, events, &mut told).await?;
-  watch.hold(&watched.pages);
-  // Off while the cast page's frames have stopped and it is still listed,
-  // as a page whose close is not reported yet is: the list changing next
-  // says what to cast.
-  let mut casting = true;
+  let initial_view = *view_rx.borrow_and_update();
+  let mut runner = ScreencastRunner::init(browser, context, key, request, events, pacer, initial_view).await?;
+
   loop {
+    let settle_at = runner.settle_deadline.map(|(when, _)| when);
     let ended = tokio::select! {
       () = events.closed() => break,
-      frame = cast.frames.next(), if casting => match frame {
+      frame = next_cast_frame(&mut runner.cast), if runner.casting => match frame {
         Some(frame) => {
-          cast.send(events, frame);
+          if !runner.on_frame(frame).await? {
+            break;
+          }
           continue;
         },
         None => true,
       },
-      () = watch.changed() => false,
+      () = sleep_until_opt(runner.resize_deadline), if runner.resize_deadline.is_some() => {
+        runner.resize_deadline = None;
+        if !runner.view.paused {
+          cancel_settle(&mut runner.settle_deadline, &mut runner.settle_task);
+          if !runner.restart_cast(Arc::clone(&runner.active_page)).await? {
+            break;
+          }
+        }
+        continue;
+      },
+      () = sleep_until_opt(settle_at), if settle_at.is_some() && runner.settle_task.is_none() => {
+        if !runner.on_settle_due().await? {
+          break;
+        }
+        continue;
+      },
+      completed = poll_settle_task(&mut runner.settle_task), if runner.settle_task.is_some() => {
+        runner.on_settle_done(completed);
+        continue;
+      },
+      changed = view_rx.changed() => {
+        if changed.is_ok() {
+          let next_view = *view_rx.borrow_and_update();
+          if !runner.on_view_change(next_view).await? {
+            break;
+          }
+        }
+        continue;
+      },
+      () = runner.watch.changed() => false,
       changed = selection.changed() => {
         if changed.is_err() {
           break;
@@ -408,40 +805,11 @@ pub(crate) async fn screencast(
         false
       },
     };
-    let watched = watch_pages(browser, &key, events, &mut told).await?;
-    watch.hold(&watched.pages);
-    let Some(next) = watched.selected else { break };
-    if next.inner().same_backend_page(cast.page.inner()) {
-      if ended {
-        casting = false;
-        continue;
-      }
-      if casting {
-        continue;
-      }
+    if !runner.on_pages_changed(ended).await? {
+      break;
     }
-    cast.frames.stop().await;
-    // The page selected next may close before its frames start, as a
-    // page does that is closed right after the one before it: then the
-    // page selected after it is cast.
-    let mut next = next;
-    cast = loop {
-      match Cast::start(Arc::clone(&next), &request).await {
-        Ok(started) => break started,
-        Err(_) if next.is_closed() => {
-          let watched = watch_pages(browser, &key, events, &mut told).await?;
-          watch.hold(&watched.pages);
-          let Some(selected) = watched.selected else {
-            return Ok(());
-          };
-          next = selected;
-        },
-        Err(error) => return Err(error),
-      }
-    };
-    casting = true;
   }
-  cast.frames.stop().await;
+  runner.shutdown().await;
   Ok(())
 }
 
@@ -497,7 +865,7 @@ impl Drop for Registration<'_> {
 
 /// The table key for a context name: the composite it resolves to, so
 /// `default` and `instance:default` name the same recording.
-fn key(browser: &Browser, context: &str) -> Outcome<String> {
+pub(crate) fn key(browser: &Browser, context: &str) -> Outcome<String> {
   context_key_for(browser, context)
     .map(|key| key.to_composite())
     .map_err(|e| e.to_string())

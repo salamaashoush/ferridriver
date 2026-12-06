@@ -293,17 +293,26 @@ When the endpoint requires a token, send `session.auth` as the very first comman
 
 Any other first command is rejected and closes the connection.
 
-### 2. Watch (`screencast` & `page.select`)
+### 2. Watch (`screencast`, `screencast.ack`, `screencast.resize` & `page.select`)
 
-Start a screencast stream to receive `pages` tab-list events and base64 JPEG `frame` events for the selected page:
+Start a screencast stream to receive `pages` tab-list events and base64 `frame` events for the selected page. Set `adaptive: true` for congestion-based JPEG quality hysteresis (`72` normal / `52` low with 4-frame drop streak, 12-frame recovery streak, and 2 s cooldown) and `settle_png: true` to emit a lossless PNG settle frame 220 ms after motion stops (dropped if larger than 2 MiB):
 
 ```json title="screencast-request.json"
-{"id": 1, "verb": "screencast", "args": {"quality": 80, "max_width": 1280, "max_height": 720}}
+{"id": 1, "verb": "screencast", "args": {"quality": 72, "max_width": 1280, "max_height": 720, "adaptive": true, "settle_png": true}}
 ```
 
 ```json title="screencast-events.json"
 {"type": "event", "id": 1, "event": "pages", "pages": [{"page": "8E1A...", "url": "https://example.com/", "title": "Shop", "selected": true}]}
-{"type": "event", "id": 1, "event": "frame", "data": "<base64 JPEG>", "timestamp_ms": 1730000000500, "viewport_width": 1280, "viewport_height": 720}
+{"type": "event", "id": 1, "event": "frame", "data": "<base64 JPEG>", "timestamp_ms": 1730000000500, "viewport_width": 1280, "viewport_height": 720, "seq": 1, "quality_tier": "normal"}
+{"type": "event", "id": 1, "event": "frame", "data": "<base64 PNG>", "timestamp_ms": 1730000000720, "viewport_width": 1280, "viewport_height": 720, "seq": 2, "format": "png", "settle": true}
+```
+
+Acknowledge flushed frames with `screencast.ack` so the pacer tracks in-flight depth, and update dimensions or pause capture (`0x0` stops encoding while keeping the stream and `pages` events subscribed; active resizes are debounced by 120 ms) with `screencast.resize`:
+
+```json title="screencast-control.json"
+{"id": 2, "verb": "screencast.ack", "args": {"seq": 1}}
+{"id": 3, "verb": "screencast.resize", "args": {"max_width": 1920, "max_height": 1080, "quality": 72}}
+{"id": 4, "verb": "screencast.resize", "args": {"max_width": 0, "max_height": 0}}
 ```
 
 Images may be scaled down; `viewport_width` x `viewport_height` reports the CSS-pixel coordinate space for input events. Switch the selected tab with `page.select`:
@@ -369,6 +378,49 @@ test('signs in', async ({ page }) => {
 From the terminal, drive the same recorder with `ferridriver codegen --attach rec --target test -o login.spec.ts` (type `visible`, `text`, or `value` + Enter, click an element to record an assertion, and type `stop` or press Ctrl+C when finished).
 
 In Rust, embed the same primitives directly with `ferridriver_codegen::recorder::Recorder::attach(&page, sink)` and `Page::screencast_frames`.
+
+### 5. Emulate (`emulation.set`)
+
+Apply mid-session emulation overrides across all open pages in the context (or a single `"page"` target id) and persist context-wide overrides for newly opened tabs. Supported fields include `device`, `viewport`, `screen`, `deviceScaleFactor`, `isMobile`, `hasTouch`, `userAgent`, `colorScheme`, `reducedMotion`, `locale`, `timezone`, `geolocation`, `clearGeolocation`, and `extraHttpHeaders`. Any override unsupported by the active engine is reported in `unsupported` rather than failing the session:
+
+```json title="emulation-set.json"
+{"id": 12, "verb": "emulation.set", "args": {"device": "iPhone 15", "colorScheme": "dark", "reducedMotion": "reduce", "timezone": "Europe/Berlin"}}
+```
+
+```json title="emulation-result.json"
+{"applied": ["device", "viewport", "screen", "deviceScaleFactor", "userAgent", "colorScheme", "reducedMotion", "timezone"], "unsupported": ["isMobile", "hasTouch"]}
+```
+
+### 6. Native `<select>` Picker & Browser Chrome (`picker.*` & `chrome`)
+
+Because headless browsers draw native `<select>` popups outside the page compositor, remote viewers can inspect and choose options directly across nested iframes (up to 8 levels deep) with `picker.hit_test` and `picker.select`:
+
+```json title="picker.json"
+{"id": 13, "verb": "picker.hit_test", "args": {"x": 210, "y": 140}}
+{"id": 14, "verb": "picker.select", "args": {"x": 210, "y": 140, "index": 2}}
+```
+
+`picker.hit_test` responds with `{"x": ..., "y": ..., "width": ..., "height": ..., "options": [{"label": "...", "selected": true, "disabled": false}]}` or `null` when `(x, y)` does not hit an enabled single-select `<select>`. `picker.select` updates `selectedIndex` and dispatches DOM `input` and `change` events, responding with `{"selected": true}`.
+
+Drive browser chrome navigation and tabs with `chrome` (`navigate`, `back`, `forward`, `reload`, `new_tab`, `close_tab`). `close_tab` refuses to close the last remaining open tab so the live session stays intact:
+
+```json title="chrome.json"
+{"id": 15, "verb": "chrome", "args": {"action": "navigate", "url": "https://example.com"}}
+{"id": 16, "verb": "chrome", "args": {"action": "new_tab", "url": "https://example.com/docs"}}
+{"id": 17, "verb": "chrome", "args": {"action": "close_tab"}}
+```
+
+### 7. Evidence stream (`evidence.subscribe`)
+
+Subscribe to a unified stream of `evidence` events covering `console` (page console and uncaught errors), `network` (completed and failed requests), and `navigation` (`opened`, `navigated`, `load`, `closed`) entries. Every outbound string is scrubbed through the host's `Secrets` redactor before crossing the wire:
+
+```json title="evidence-subscribe.json"
+{"id": 18, "verb": "evidence.subscribe", "args": {"console": true, "network": true, "navigation": true, "include_headers": false, "max_text_bytes": 4000}}
+```
+
+```json title="evidence-event.json"
+{"type": "event", "id": 18, "event": "evidence", "entry": {"kind": "console", "page": "8E1A...", "ts_ms": 1730000001000, "source": "console", "level": "error", "text": "request failed"}}
+```
 
 ## Trust boundary
 

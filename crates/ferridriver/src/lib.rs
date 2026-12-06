@@ -72,6 +72,7 @@ pub mod page;
 pub mod page_tools;
 pub use ferridriver_driver::pause;
 pub(crate) use ferridriver_driver::permissions;
+pub mod picker;
 pub mod protocol;
 pub mod response;
 pub(crate) mod snapshotter;
