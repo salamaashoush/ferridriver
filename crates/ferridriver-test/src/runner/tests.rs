@@ -545,3 +545,164 @@ fn a_pinned_profile_shares_one_browser_across_every_worker() {
   let (_, handles) = shared_browser_pool(&pinned, &ConnectMode::Launch, 9, false, false, &failed);
   assert_eq!(handles.len(), 1, "a second browser in one profile exits at launch");
 }
+
+fn single_smoke_plan(test_fn: crate::model::TestFn) -> crate::model::TestPlan {
+  use crate::model::{ExpectedStatus, Hooks, SuiteMode, TestCase, TestId, TestPlan, TestSuite};
+  TestPlan {
+    repetitions_expanded: false,
+    suites: vec![TestSuite {
+      serial_scope: None,
+      name: "smoke".into(),
+      file: "smoke.spec.ts".into(),
+      tests: vec![TestCase {
+        metadata: None,
+        id: TestId {
+          root_path: None,
+          repeat_each_index: 0,
+          file: "smoke.spec.ts".into(),
+          suite: Some("smoke".into()),
+          name: "works".into(),
+          line: Some(1),
+          column: None,
+        },
+        test_fn,
+        fixture_requests: Vec::new(),
+        annotations: Vec::new(),
+        timeout: None,
+        retries: None,
+        expected_status: ExpectedStatus::Pass,
+        use_options: None,
+      }],
+      hooks: Hooks::default(),
+      annotations: Vec::new(),
+      mode: SuiteMode::Parallel,
+    }],
+    total_tests: 1,
+    shard: None,
+  }
+}
+
+#[tokio::test]
+async fn three_projects_with_use_browser_name_resolve_and_execute_distinctly() {
+  use crate::config::{CliOverrides, ContextConfig, ProjectConfig, TestConfig};
+  use crate::reporter::EventBusBuilder;
+  use ferridriver::backend::BackendKind;
+  use ferridriver::options::BrowserKind;
+
+  let project_with_browser = |name: &str| ProjectConfig {
+    name: name.into(),
+    use_options: Some(ContextConfig {
+      browser_name: Some(name.into()),
+      ..ContextConfig::default()
+    }),
+    ..ProjectConfig::default()
+  };
+
+  let mut config = TestConfig {
+    projects: vec![
+      project_with_browser("chromium"),
+      project_with_browser("firefox"),
+      project_with_browser("webkit"),
+    ],
+    workers: Some(3),
+    reporter: Vec::new(),
+    ..TestConfig::default()
+  };
+  // Mirrors `resolve_config_from`: root normalizes before project merge.
+  config.browser.apply_use_engine();
+  config.browser.normalize();
+
+  let ran = Arc::new(std::sync::Mutex::new(Vec::<(String, String, String)>::new()));
+  let ran_in_test = Arc::clone(&ran);
+  let test_fn: crate::model::TestFn = Arc::new(move |ctx| {
+    let ran_in_test = Arc::clone(&ran_in_test);
+    Box::pin(async move {
+      let info = ctx
+        .get::<crate::model::TestInfo>("test_info")
+        .await
+        .expect("test_info fixture");
+      let snap = info.config_snapshot.as_ref().expect("config snapshot");
+      ran_in_test.lock().expect("lock").push((
+        snap.name.clone().unwrap_or_default(),
+        snap.browser.browser.clone(),
+        snap.browser.backend.clone(),
+      ));
+      Ok(())
+    })
+  });
+
+  let plan = single_smoke_plan(test_fn);
+  let runner = TestRunner::new(config, CliOverrides::default());
+
+  // 1. Listing reports all 3 projects distinctly.
+  let listed = runner.list(&plan).expect("list succeeds");
+  let listed_projects: Vec<&str> = listed.iter().map(|t| t.record.project.as_str()).collect();
+  assert_eq!(listed_projects, vec!["chromium", "firefox", "webkit"]);
+
+  // 2. Each project resolves to its own distinct (BackendKind, BrowserKind) launch plan.
+  let resolved_plans: Vec<(String, BackendKind, BrowserKind)> = runner
+    .project_runs()
+    .into_iter()
+    .map(|run| {
+      let launch = super::browser::build_launch_plan(&run.config.browser).expect("valid launch plan");
+      (run.name, launch.backend, launch.kind)
+    })
+    .collect();
+  assert_eq!(
+    resolved_plans,
+    vec![
+      ("chromium".into(), BackendKind::CdpPipe, BrowserKind::Chromium),
+      ("firefox".into(), BackendKind::Bidi, BrowserKind::Firefox),
+      ("webkit".into(), BackendKind::WebKit, BrowserKind::WebKit),
+    ]
+  );
+
+  // 3. Executing the multi-project plan schedules and runs all 3 projects, not just the first.
+  let bus = EventBusBuilder::new().build();
+  let summary = runner
+    .execute_projects_with_summary(plan, bus, super::ProjectHooks::default())
+    .await;
+  assert_eq!(summary.exit_code, 0);
+  assert_eq!(summary.total, 3);
+  assert_eq!(summary.passed, 3);
+  assert_eq!(summary.failed, 0);
+
+  let mut executed = ran.lock().expect("lock").clone();
+  executed.sort();
+  assert_eq!(
+    executed,
+    vec![
+      ("chromium".into(), "chromium".into(), "cdp-pipe".into()),
+      ("firefox".into(), "firefox".into(), "bidi".into()),
+      ("webkit".into(), "webkit".into(), "webkit".into()),
+    ]
+  );
+}
+
+#[test]
+fn build_launch_plan_lowers_ca_certs_into_chromium_spki_flag() {
+  const TEST_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBdjCCARygAwIBAgIUJIbm+KNi3H63GFV7nxLgGAuHamIwCgYIKoZIzj0EAwIw
+ITEfMB0GA1UEAwwWZmVycmlkcml2ZXItdGVzdC5sb2NhbDAeFw0yNjEyMDYyMDU1
+MjBaFw0zNjEyMDMyMDU1MjBaMCExHzAdBgNVBAMMFmZlcnJpZHJpdmVyLXRlc3Qu
+bG9jYWwwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQbeBdrKmcWaZjEAF+1ApNX
+6HOUIv+wgjMg2CrdQYuYwFFO9eABUL245gMCKPvarUWG5a1RIz6UZwu+ryLD8hrD
+ozIwMDAdBgNVHQ4EFgQUskD+YoE9Bsu39uQvsMvWQVMwCMMwDwYDVR0TAQH/BAUw
+AwEB/zAKBggqhkjOPQQDAgNIADBFAiBCiqhxfAWkKz8RcGXFtfSk+G9O3c+e9VW7
+gKAnG/ecnQIhAPuAo/Z+rADs8kOxhHJiOAdblgFKQmgiWuTWkyCSUFi3
+-----END CERTIFICATE-----
+";
+  let mut browser = crate::config::BrowserConfig::default();
+  browser.use_options.ca_certs = vec![TEST_CERT_PEM.to_string()];
+  browser.normalize();
+
+  let plan = super::browser::build_launch_plan(&browser).expect("build launch plan");
+  assert!(
+    plan
+      .args
+      .contains(&"--ignore-certificate-errors-spki-list=49ejM3yD3l1HHKvL1HGPLQAlawrfM7P25XF74rp3wi4=".to_string()),
+    "expected SPKI flag in {:?}",
+    plan.args
+  );
+}

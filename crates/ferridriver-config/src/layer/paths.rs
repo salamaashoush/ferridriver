@@ -18,6 +18,9 @@ const PATH_KEYS: &[&str] = &[
   "tsconfig",
   "storageState",
   "cwd",
+  "certPath",
+  "keyPath",
+  "pfxPath",
 ];
 
 /// Leaf key names holding an ARRAY of filesystem paths.
@@ -118,6 +121,9 @@ pub(super) fn anchor_paths(value: &mut Value, dir: &Path) {
           // `file` is too common a leaf name to anchor globally, so the
           // secrets table anchors its own member.
           "secrets" => anchor_member(child, "file", dir),
+          // `caCerts` holds either inline PEM strings or filesystem paths.
+          // Only anchor entries that are paths, leaving inline PEM untouched.
+          "caCerts" => anchor_ca_certs(child, dir),
           // Anchoring matches a LEAF KEY NAME at any depth, so a
           // caller-keyed map must be skipped whole: an instance's env
           // variable (or a request header) literally named `cwd` /
@@ -150,6 +156,17 @@ pub(super) fn anchor_paths(value: &mut Value, dir: &Path) {
 fn anchor_member(value: &mut Value, member: &str, dir: &Path) {
   if let Some(child) = value.as_object_mut().and_then(|map| map.get_mut(member)) {
     anchor_in_place(child, dir);
+  }
+}
+
+fn anchor_ca_certs(value: &mut Value, dir: &Path) {
+  if let Some(items) = value.as_array_mut() {
+    for item in items {
+      let is_inline_pem = item.as_str().is_some_and(|s| s.contains("-----BEGIN CERTIFICATE-----"));
+      if !is_inline_pem {
+        anchor_in_place(item, dir);
+      }
+    }
   }
 }
 

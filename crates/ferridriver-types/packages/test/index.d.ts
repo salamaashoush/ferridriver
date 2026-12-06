@@ -3247,6 +3247,18 @@ export interface NetworkConditions {
   uploadThroughput?: number;
 }
 
+/** Per-origin client TLS certificate for mutual TLS (mTLS). */
+export interface ClientCertificate {
+  origin: string;
+  cert?: Buffer | Uint8Array | string;
+  certPath?: string;
+  key?: Buffer | Uint8Array | string;
+  keyPath?: string;
+  pfx?: Buffer | Uint8Array | string;
+  pfxPath?: string;
+  passphrase?: string;
+}
+
 export interface BrowserContextOptions {
   viewport?: { width: number; height: number } | null;
   userAgent?: string;
@@ -3274,6 +3286,10 @@ export interface BrowserContextOptions {
   javaScriptEnabled?: boolean;
   bypassCSP?: boolean;
   ignoreHTTPSErrors?: boolean;
+  /** Custom root CA certificates (inline PEM strings or paths to PEM files). */
+  caCerts?: string[];
+  /** Per-origin client TLS certificates for mTLS authentication. */
+  clientCertificates?: ClientCertificate[];
   acceptDownloads?: boolean;
   baseURL?: string;
   storageState?: string | StorageState;
@@ -3409,6 +3425,10 @@ export interface APIRequestNewContextOptions {
   extraHTTPHeaders?: Record<string, string>;
   httpCredentials?: HttpCredentials | HttpCredentials[];
   ignoreHTTPSErrors?: boolean;
+  /** Custom root CA certificates (inline PEM strings or paths to PEM files). */
+  caCerts?: string[];
+  /** Per-origin client TLS certificates for mTLS authentication. */
+  clientCertificates?: ClientCertificate[];
   timeout?: number;
   userAgent?: string;
   failOnStatusCode?: boolean;

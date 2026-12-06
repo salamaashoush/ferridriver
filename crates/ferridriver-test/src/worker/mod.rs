@@ -258,6 +258,9 @@ impl Worker {
           .proxy
           .as_ref()
           .map(crate::config::ProxyConfig::to_engine),
+        self.config.browser.use_options.ignore_https_errors,
+        self.config.browser.use_options.client_certificates.clone(),
+        self.config.browser.use_options.ca_certs.clone(),
       ),
     );
     worker_defs
@@ -1246,7 +1249,11 @@ impl Worker {
           after.start,
           &after.updates,
           teardown_stuck,
-          "capturing the failure screenshot",
+          if ended.test_failed {
+            "capturing the failure screenshot"
+          } else {
+            "capturing screenshot"
+          },
           capture_screenshot(page, &self.config.screenshot),
         )
         .await
@@ -1398,7 +1405,7 @@ impl Worker {
     } = artifacts;
     let duration = start.elapsed();
 
-    let attachments = failure_attachments(test_info, attempt, screenshot.as_deref(), trace_path);
+    let attachments = failure_attachments(test_info, attempt, test_failed, screenshot.as_deref(), trace_path);
 
     let raw = raw_result(
       timeout_result,

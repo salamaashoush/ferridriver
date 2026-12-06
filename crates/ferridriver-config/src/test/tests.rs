@@ -697,4 +697,226 @@ mod bdd_patterns_config_tests {
     assert_eq!(round_trip.projects[1].features, None);
     assert_eq!(round_trip.projects[1].steps, None);
   }
+
+  #[test]
+  fn project_browser_headless_inherits_parent_when_omitted_and_overrides_when_set() {
+    let headed_parent: TestConfig = toml::from_str(
+      r#"
+        [browser]
+        headless = false
+
+        [[projects]]
+        name = "firefox-inherit"
+        [projects.browser]
+        browser = "firefox"
+
+        [[projects]]
+        name = "firefox-explicit-headless"
+        [projects.browser]
+        browser = "firefox"
+        headless = true
+
+        [[projects]]
+        name = "use-explicit-headless"
+        [projects.use]
+        headless = true
+      "#,
+    )
+    .expect("parse headed parent");
+    assert!(!headed_parent.browser.headless);
+    assert_eq!(
+      headed_parent.projects[0]
+        .browser
+        .as_ref()
+        .expect("project browser")
+        .headless_override,
+      None
+    );
+    assert!(
+      !headed_parent.merge_project(&headed_parent.projects[0]).browser.headless,
+      "omitting headless on a project browser block must inherit parent headless=false"
+    );
+    assert!(
+      headed_parent.merge_project(&headed_parent.projects[1]).browser.headless,
+      "explicit headless=true on a project browser block must override parent headless=false"
+    );
+    assert!(
+      headed_parent.merge_project(&headed_parent.projects[2]).browser.headless,
+      "explicit use.headless=true on a project must override parent headless=false"
+    );
+
+    let headless_parent: TestConfig = toml::from_str(
+      r#"
+        [browser]
+        headless = true
+
+        [[projects]]
+        name = "firefox-inherit"
+        [projects.browser]
+        browser = "firefox"
+
+        [[projects]]
+        name = "firefox-explicit-headed"
+        [projects.browser]
+        browser = "firefox"
+        headless = false
+
+        [[projects]]
+        name = "use-explicit-headed"
+        [projects.use]
+        headless = false
+      "#,
+    )
+    .expect("parse headless parent");
+    assert!(
+      headless_parent
+        .merge_project(&headless_parent.projects[0])
+        .browser
+        .headless,
+      "omitting headless on a project browser block must inherit parent headless=true"
+    );
+    assert!(
+      !headless_parent
+        .merge_project(&headless_parent.projects[1])
+        .browser
+        .headless,
+      "explicit headless=false on a project browser block must override parent headless=true"
+    );
+    assert!(
+      !headless_parent
+        .merge_project(&headless_parent.projects[2])
+        .browser
+        .headless,
+      "explicit use.headless=false on a project must override parent headless=true"
+    );
+
+    // JSON round-trip preserves omitted `headless` on project browser blocks.
+    let round_trip: TestConfig =
+      serde_json::from_value(serde_json::to_value(&headed_parent).expect("serialize")).expect("round-trip");
+    assert_eq!(
+      round_trip.projects[0]
+        .browser
+        .as_ref()
+        .expect("round-trip project browser")
+        .headless_override,
+      None
+    );
+    assert!(!round_trip.merge_project(&round_trip.projects[0]).browser.headless);
+  }
+
+  #[test]
+  fn projects_differing_only_in_use_browser_name_resolve_distinct_engines() {
+    let mut cfg: TestConfig = toml::from_str(
+      r#"
+        [[projects]]
+        name = "chromium"
+        [projects.use]
+        browserName = "chromium"
+
+        [[projects]]
+        name = "firefox"
+        [projects.use]
+        browserName = "firefox"
+
+        [[projects]]
+        name = "webkit"
+        [projects.use]
+        browserName = "webkit"
+      "#,
+    )
+    .expect("parse multi-project config");
+    // Root config is normalized before projects merge from it (defaulting to chromium/cdp-pipe).
+    cfg.browser.apply_use_engine();
+    cfg.browser.normalize();
+    assert_eq!(
+      (cfg.browser.browser.as_str(), cfg.browser.backend.as_str()),
+      ("chromium", "cdp-pipe")
+    );
+
+    let chromium = cfg.merge_project(&cfg.projects[0]);
+    assert_eq!(
+      (chromium.browser.browser.as_str(), chromium.browser.backend.as_str()),
+      ("chromium", "cdp-pipe")
+    );
+    assert!(chromium.browser.resolve_kinds().is_ok());
+
+    let firefox = cfg.merge_project(&cfg.projects[1]);
+    assert_eq!(
+      (firefox.browser.browser.as_str(), firefox.browser.backend.as_str()),
+      ("firefox", "bidi")
+    );
+    assert!(firefox.browser.resolve_kinds().is_ok());
+
+    let webkit = cfg.merge_project(&cfg.projects[2]);
+    assert_eq!(
+      (webkit.browser.browser.as_str(), webkit.browser.backend.as_str()),
+      ("webkit", "webkit")
+    );
+    assert!(webkit.browser.resolve_kinds().is_ok());
+  }
+
+  #[test]
+  fn client_certificates_and_ca_certs_deserialize_merge_and_anchor_paths() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("ferridriver.toml");
+    let inline_pem = "-----BEGIN CERTIFICATE-----\\nAAAA\\n-----END CERTIFICATE-----";
+    std::fs::write(
+      &cfg_path,
+      format!(
+        r#"
+[test.use]
+caCerts = ["certs/root.pem", "{inline_pem}"]
+
+[[test.use.clientCertificates]]
+origin = "https://api.internal:8443"
+certPath = "certs/client.crt"
+keyPath = "certs/client.key"
+
+[[test.projects]]
+name = "override"
+[test.projects.use]
+caCerts = ["certs/project-ca.pem"]
+"#
+      ),
+    )
+    .expect("write ferridriver.toml");
+
+    let mut opts = crate::layer::LoadOptions::isolated(dir.path());
+    opts.explicit = Some(cfg_path);
+    let resolved = crate::layer::resolve(&opts).expect("resolve config");
+    let test = &resolved.config.test;
+
+    assert_eq!(test.browser.use_options.ca_certs.len(), 2);
+    assert_eq!(
+      test.browser.use_options.ca_certs[0],
+      dir.path().join("certs/root.pem").to_string_lossy()
+    );
+    assert_eq!(
+      test.browser.use_options.ca_certs[1], "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+      "inline PEM entries must not be rewritten as paths"
+    );
+
+    assert_eq!(test.browser.use_options.client_certificates.len(), 1);
+    let cc = &test.browser.use_options.client_certificates[0];
+    assert_eq!(cc.origin, "https://api.internal:8443");
+    assert_eq!(
+      cc.cert_path.as_deref(),
+      Some(dir.path().join("certs/client.crt").as_path())
+    );
+    assert_eq!(
+      cc.key_path.as_deref(),
+      Some(dir.path().join("certs/client.key").as_path())
+    );
+
+    let merged = test.merge_project(&test.projects[0]);
+    assert_eq!(
+      merged.browser.use_options.ca_certs,
+      vec![dir.path().join("certs/project-ca.pem").to_string_lossy().into_owned()]
+    );
+    assert_eq!(
+      merged.browser.use_options.client_certificates.len(),
+      1,
+      "unset project clientCertificates inherits parent's list"
+    );
+  }
 }

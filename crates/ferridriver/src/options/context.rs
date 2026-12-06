@@ -1,6 +1,6 @@
 //! `BrowserContextOptions`, emulation, viewport, network, proxy, and highlight option types.
 
-use super::{EmulateMediaOptions, MediaOverride, RecordVideoOptions, ViewportConfig};
+use super::{ClientCertificate, EmulateMediaOptions, MediaOverride, RecordVideoOptions, ViewportConfig};
 
 // ── BrowserContextOptions ──────────────────────────────────────────────────
 
@@ -819,6 +819,16 @@ pub struct BrowserContextOptions {
   pub test_id_attribute: Option<String>,
   pub base_url: Option<String>,
   pub bypass_csp: Option<bool>,
+  /// Custom root CA certificates (inline PEM strings or paths to PEM files) to
+  /// trust. On Chromium launches, lowered to
+  /// `--ignore-certificate-errors-spki-list=<spki,...>`; also trusted by
+  /// context-bound [`crate::http_client::HttpClient`] requests.
+  pub ca_certs: Vec<String>,
+  /// Per-origin client TLS certificates for mutual TLS (`clientCertificates`).
+  /// Supported natively on [`crate::http_client::HttpClient`]; browser
+  /// protocols that cannot apply per-context mTLS natively return
+  /// [`crate::error::FerriError::Unsupported`].
+  pub client_certificates: Option<Vec<ClientCertificate>>,
   /// `null` → no emulation, the page follows the browser's own
   /// appearance; a value → apply it; absent → `light`, whatever the
   /// host's appearance, as in Playwright.
@@ -905,6 +915,15 @@ impl BrowserContextOptions {
         .or_else(|| base.test_id_attribute.clone()),
       base_url: self.base_url.clone().or_else(|| base.base_url.clone()),
       bypass_csp: self.bypass_csp.or(base.bypass_csp),
+      ca_certs: if self.ca_certs.is_empty() {
+        base.ca_certs.clone()
+      } else {
+        self.ca_certs.clone()
+      },
+      client_certificates: self
+        .client_certificates
+        .clone()
+        .or_else(|| base.client_certificates.clone()),
       color_scheme: media(&self.color_scheme, &base.color_scheme),
       contrast: media(&self.contrast, &base.contrast),
       device_scale_factor: self.device_scale_factor.or(base.device_scale_factor),

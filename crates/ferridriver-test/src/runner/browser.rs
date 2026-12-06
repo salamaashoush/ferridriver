@@ -106,6 +106,10 @@ pub(super) fn build_launch_plan(browser_config: &crate::config::BrowserConfig) -
   if browser_config.use_options.ignore_https_errors {
     args.push("--ignore-certificate-errors".to_string());
   }
+  if !browser_config.use_options.ca_certs.is_empty() && kind == ferridriver::options::BrowserKind::Chromium {
+    ferridriver::options::append_chromium_spki_flag(&mut args, &browser_config.use_options.ca_certs)
+      .map_err(|error| error.to_string())?;
+  }
 
   // Force headless under CI even if the config left the default
   // (`false`) in place. Headed Chrome / Firefox on a runner with no

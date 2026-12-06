@@ -220,7 +220,8 @@ struct JsNewContextOptions {
   max_redirects: Option<u32>,
   storage_state: Option<serde_json::Value>,
   proxy: Option<JsProxy>,
-  client_certificates: Option<serde_json::Value>,
+  client_certificates: Option<Vec<ferridriver::options::ClientCertificate>>,
+  ca_certs: Option<Vec<String>>,
 }
 
 /// Playwright's `ProxySettings`.
@@ -253,11 +254,17 @@ fn new_api_context<'js>(
     let guard = authority.guard(ctx);
     ferridriver::http_client::check_proxy(proxy, &guard).into_js_with(ctx)?;
   }
-  if options.client_certificates.is_some() {
-    return Err(type_error(
-      ctx,
-      "clientCertificates is not supported for request.newContext yet",
-    ));
+  let client_certificates = options.client_certificates.unwrap_or_default();
+  for cert in &client_certificates {
+    for path in [&cert.cert_path, &cert.key_path, &cert.pfx_path].into_iter().flatten() {
+      crate::bindings::convert::readable(ctx, path)?;
+    }
+  }
+  let ca_certs = options.ca_certs.unwrap_or_default();
+  for entry in &ca_certs {
+    if !entry.contains("-----BEGIN CERTIFICATE-----") {
+      crate::bindings::convert::readable(ctx, std::path::Path::new(entry))?;
+    }
   }
   let storage = match options.storage_state {
     None => None,
@@ -285,6 +292,8 @@ fn new_api_context<'js>(
     fail_on_status_code: options.fail_on_status_code,
     max_redirects: options.max_redirects,
     proxy,
+    client_certificates,
+    ca_certs,
   };
   let client = HttpClient::try_new(core, storage).into_js_with(ctx)?;
   Ok(HttpClientJs {

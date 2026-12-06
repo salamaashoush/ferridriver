@@ -366,6 +366,8 @@ pub(crate) struct JsBrowserContextOptions {
   base_url: Option<String>,
   #[serde(rename = "bypassCSP")]
   bypass_csp: Option<bool>,
+  ca_certs: Option<Vec<String>>,
+  client_certificates: Option<Vec<ferridriver::options::ClientCertificate>>,
   #[serde(deserialize_with = "written")]
   color_scheme: Option<serde_json::Value>,
   #[serde(deserialize_with = "written")]
@@ -564,6 +566,8 @@ impl JsBrowserContextOptions {
       accept_downloads: self.accept_downloads,
       base_url: self.base_url,
       bypass_csp: self.bypass_csp,
+      ca_certs: self.ca_certs.unwrap_or_default(),
+      client_certificates: self.client_certificates,
       color_scheme: lower_media(self.color_scheme),
       contrast: lower_media(self.contrast),
       device_scale_factor: self.device_scale_factor,

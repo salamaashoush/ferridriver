@@ -419,7 +419,21 @@ impl BrowserType {
     resources: Option<&crate::BrowserResources>,
   ) -> Result<ContextRef> {
     let LaunchPersistentContextOptions { launch, context } = options;
+    if let Some(certs) = context.client_certificates.as_deref()
+      && !certs.is_empty()
+    {
+      for cert in certs {
+        cert.validate()?;
+      }
+      return Err(crate::error::FerriError::unsupported(format!(
+        "clientCertificates is not natively supported on {} browser contexts (CDP/BiDi/WebKit \
+         protocols cannot install per-context mTLS client certificates without a MITM proxy); \
+         use HttpClient / request.newContext() for mTLS requests",
+        self.kind.name()
+      )));
+    }
     let mut plan = LaunchPlan::from_public(self.kind, self.transport, launch);
+    plan.apply_ca_certs(&context.ca_certs)?;
     plan.backend =
       crate::options::BrowserSelection::resolve(Some(self.kind), self.backend.or(Some(plan.backend)))?.backend;
     plan.user_data_dir = Some(user_data_dir.to_string_lossy().into_owned());

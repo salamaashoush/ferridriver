@@ -123,6 +123,55 @@ mod tests {
     assert!(DEVICES_JSON.contains("\"iPhone 15\": {"));
   }
 
+  /// Every `include_str!` / `include_bytes!` inside `ferridriver-types` must
+  /// stay strictly inside `CARGO_MANIFEST_DIR`; reaching outside breaks
+  /// `cargo vendor` and `cargo package`.
+  #[test]
+  fn all_embedded_files_live_inside_crate_root() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+      .canonicalize()
+      .expect("canonical manifest dir");
+    let src_dir = manifest_dir.join("src");
+    let mut stack = vec![src_dir];
+    let mut checked = 0usize;
+    while let Some(dir) = stack.pop() {
+      for entry in std::fs::read_dir(&dir).expect("read src dir") {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+          stack.push(path);
+          continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+          continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("read rs source");
+        let parent = path.parent().expect("rs file parent");
+        for needle in ["include_str!(\"", "include_bytes!(\""] {
+          let mut rest = text.as_str();
+          while let Some((_, after)) = rest.split_once(needle) {
+            if let Some((rel, tail)) = after.split_once("\")") {
+              let resolved = parent
+                .join(rel)
+                .canonicalize()
+                .unwrap_or_else(|e| panic!("{}: failed to resolve {rel:?}: {e}", path.display()));
+              assert!(
+                resolved.starts_with(&manifest_dir),
+                "{} embeds {rel:?} which resolves outside crate root {}",
+                path.display(),
+                manifest_dir.display()
+              );
+              checked += 1;
+              rest = tail;
+            } else {
+              break;
+            }
+          }
+        }
+      }
+    }
+    assert!(checked >= 10, "expected to verify embedded files, found {checked}");
+  }
+
   #[test]
   fn test_declarations_take_node_s_own_types() {
     assert!(TEST_DTS.starts_with("/// <reference types=\"node\" />"));
