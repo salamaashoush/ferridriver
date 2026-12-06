@@ -292,6 +292,8 @@ pub enum DiagnosticsKind {
   TraceStop,
   /// Drill into one insight key (or `"waterfall"`) from the last cached trace.
   TraceInsight,
+  /// Inspect a recorded Playwright/ferridriver `.zip` trace archive offline without launching a browser.
+  TraceInspect,
   /// Unified Lighthouse-style audit across Performance, Accessibility, Best Practices, SEO, and Security.
   Audit,
   /// Axe-core accessibility audit with Lighthouse 0-100 Accessibility score and worst-first violations.
@@ -405,8 +407,8 @@ where
 pub struct DiagnosticsParams {
   #[schemars(
     description = "REQUIRED. One of: console, console_detail, network, network_detail, trace_start, trace_stop, \
-                   trace_insight, audit, accessibility, page_quality, heap_summary, heap_baseline, heap_diff, \
-                   heap_query, coverage_start, coverage_stop."
+                   trace_insight, trace_inspect, audit, accessibility, page_quality, heap_summary, heap_baseline, \
+                   heap_diff, heap_query, coverage_start, coverage_stop."
   )]
   pub r#type: DiagnosticsKind,
   #[schemars(description = "Filter level for console: log, warn, error, info, debug, all (default).")]
@@ -489,6 +491,18 @@ pub struct DiagnosticsParams {
   )]
   #[serde(default)]
   pub insight: Option<String>,
+  #[schemars(
+    description = "For trace_inspect: path to a recorded trace.zip archive (or loose trace directory) to inspect \
+                   offline without launching a browser. Under strict sandbox mode, confined to artifacts_root and script_root."
+  )]
+  #[serde(default)]
+  pub trace_path: Option<String>,
+  #[schemars(
+    description = "For trace_inspect: when true, list only failed actions alongside errors, failed network requests, \
+                   console errors, and deterministic heal candidates. Default: false."
+  )]
+  #[serde(default)]
+  pub errors_only: Option<bool>,
   #[schemars(description = "For accessibility: CSS selectors to restrict the axe-core audit to.")]
   #[serde(default)]
   pub include: Option<Vec<String>>,
