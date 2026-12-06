@@ -36,6 +36,8 @@ pub struct RunScriptParams {
     `fs` (Node's `node:fs`: readFileSync/writeFileSync/readdirSync/existsSync plus `promises`), \
     `artifacts` (write/writeBytes/read/readBytes/list/exists/remove — dedicated output dir for \
     screenshots, PDFs, traces; scoped to the configured artifacts_root), \
+    `secrets` (fill(selector, name) for origin-scoped blind secret injection and list() for \
+    configured secret metadata without values), \
     `page` / `context` / `request` (live browser bindings). \
     Do NOT interpolate caller-controlled data into this string; pass it via `args` instead."
   )]
@@ -220,6 +222,7 @@ impl McpServer {
     `fs` (Node's `node:fs`, including `fs.promises`), \
     `artifacts` (write/writeBytes/read/readBytes/list/exists/remove, dedicated output dir for \
     screenshots / PDFs / traces; pair with `page.screenshot()` or `page.pdf()` to save bytes), \
+    `secrets` (blind origin-scoped `secrets.fill(selector, name)` and metadata-only `secrets.list()`), \
     `page` / `context` / `request` (live browser bindings). \
     The session VM persists between calls (same `globalThis` + `vars`), but `page.on(...)` \
     listeners only execute while a script is actively running — events arriving between calls \
@@ -394,7 +397,7 @@ impl McpServer {
     let mut value = serde_json::to_value(&output).map_err(|e| McpServer::err(format!("serialize result: {e}")))?;
     // The engine already redacted the console, the value and the error; this
     // covers what the tool added around them (the page URL and title).
-    self.secrets.redact_json(&mut value);
+    self.redact_json(&mut value);
     let json = serde_json::to_string_pretty(&value).map_err(|e| McpServer::err(format!("serialize result: {e}")))?;
 
     // Build the return: one JSON text block is the mechanical payload the
@@ -404,13 +407,13 @@ impl McpServer {
     // Ahead of it, the same run as titled sections — the shape an agent reads
     // without parsing. Cheap to skip past, and it is what carries the page
     // the session is now on into a skimmed reading.
-    let sections = self.run_script_sections(
+    let sections = self.redact_str(&self.run_script_sections(
       result,
       &code,
       p.code_language.as_deref(),
       tabs.as_deref(),
       page_state.as_ref(),
-    );
+    ));
     if !sections.is_empty() {
       contents.insert(0, ContentBlock::text(sections));
     }

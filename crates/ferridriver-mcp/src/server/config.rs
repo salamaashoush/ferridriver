@@ -213,6 +213,34 @@ pub trait McpServerConfig: Send + Sync + 'static {
   fn frame_untrusted(&self) -> bool {
     self.strict_sandbox()
   }
+
+  /// Optional browser navigation egress policy (`[browser.policy]` /
+  /// `[mcp.browser.policy]`).
+  ///
+  /// When `Some`, `navigate` and `page(action="new")` validate target URLs
+  /// against scheme, allow/deny host patterns, and private-network rules
+  /// before the browser touches them.
+  ///
+  /// Default: `None` (unrestricted).
+  fn navigation_policy(&self) -> Option<ferridriver::navigation_policy::NavigationPolicy> {
+    None
+  }
+
+  /// Origin-scoped secrets eligible for blind injection via `secrets.fill`
+  /// inside `run_script`.
+  ///
+  /// Default: empty store.
+  fn scoped_secrets(&self) -> std::sync::Arc<ferridriver::secret_fill::ScopedSecretStore> {
+    std::sync::Arc::new(ferridriver::secret_fill::ScopedSecretStore::default())
+  }
+
+  /// Whether `WebMCP` tools annotated `consequential = true` require explicit
+  /// confirmation via a single-use HMAC-bound `confirmation_token`.
+  ///
+  /// Default: mirrors [`Self::strict_sandbox`].
+  fn confirm_consequential(&self) -> bool {
+    self.strict_sandbox()
+  }
 }
 
 /// Long enough for the fetch a click kicked off to land, short enough

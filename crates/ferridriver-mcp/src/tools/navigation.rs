@@ -73,6 +73,7 @@ impl McpServer {
     meta: rmcp::model::RequestMetaObject,
     peer: rmcp::service::Peer<rmcp::RoleServer>,
   ) -> Result<CallToolResult, ErrorData> {
+    self.check_navigation_policy(&p.url).await?;
     let token = meta.get_progress_token();
     McpServer::emit_progress(
       &peer,
@@ -131,6 +132,9 @@ impl McpServer {
           .await
       },
       PageAction::New => {
+        if let Some(url) = p.url.as_deref() {
+          self.check_navigation_policy(url).await?;
+        }
         self
           .on_session(p.session.as_opt(), async |s| {
             let url = p.url.as_deref().unwrap_or("about:blank");
@@ -248,5 +252,80 @@ impl McpServer {
         Ok(self.ok_text("Browser closed."))
       },
     }
+  }
+}
+
+impl McpServer {
+  async fn check_navigation_policy(&self, url: &str) -> Result<(), ErrorData> {
+    if let Some(policy) = self.config.navigation_policy() {
+      policy.check_url_async(url).await.map_err(Self::err)?;
+    }
+    Ok(())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::sync::Arc;
+
+  use ferridriver::backend::BackendKind;
+  use ferridriver::navigation_policy::NavigationPolicy;
+  use ferridriver::state::ConnectMode;
+  use rmcp::handler::server::wrapper::Parameters;
+
+  use crate::params::{PageAction, PageParams, SessionParam};
+  use crate::server::{McpServer, McpServerConfig};
+
+  struct PolicyConfig {
+    policy: NavigationPolicy,
+  }
+
+  impl McpServerConfig for PolicyConfig {
+    fn navigation_policy(&self) -> Option<NavigationPolicy> {
+      Some(self.policy.clone())
+    }
+  }
+
+  #[tokio::test]
+  async fn page_new_and_policy_check_reject_blocked_urls_before_launching_browser() {
+    let config = Arc::new(PolicyConfig {
+      policy: NavigationPolicy {
+        allow_navigate: vec!["example.com".to_owned(), "*.example.com".to_owned()],
+        deny_navigate: vec!["admin.example.com".to_owned()],
+        block_private_networks: true,
+        allow_schemes: vec!["http".to_owned(), "https".to_owned()],
+      },
+    });
+    let server = McpServer::with_config(ConnectMode::Launch, BackendKind::CdpPipe, config);
+
+    let err_private = server
+      .page_manage(Parameters(PageParams {
+        action: PageAction::New,
+        url: Some("http://169.254.169.254/latest/meta-data/".to_owned()),
+        page_index: None,
+        session: SessionParam::default(),
+      }))
+      .await
+      .expect_err("cloud metadata IP must be blocked before browser launch");
+    assert!(
+      err_private.message.contains("blocked by policy"),
+      "{}",
+      err_private.message
+    );
+
+    let err_denied = server
+      .check_navigation_policy("https://admin.example.com/panel")
+      .await
+      .expect_err("denied host must be rejected");
+    assert!(err_denied.message.contains("denyNavigate"), "{}", err_denied.message);
+
+    let err_scheme = server
+      .check_navigation_policy("file:///etc/passwd")
+      .await
+      .expect_err("file scheme must be rejected");
+    assert!(err_scheme.message.contains("scheme"), "{}", err_scheme.message);
+
+    // `about:blank` stays permitted for initial tab creation.
+    assert!(server.check_navigation_policy("about:blank").await.is_ok());
   }
 }
