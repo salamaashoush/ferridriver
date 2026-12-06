@@ -42,9 +42,13 @@ pub struct HttpClientOptions {
   /// An HTTP(S) or SOCKS proxy every request goes through, credentials
   /// included.
   pub proxy: Option<crate::context::NapiProxyConfig>,
-  /// Not supported yet for API contexts; refused rather than ignored.
-  #[napi(ts_type = "Array<Record<string, unknown>>")]
+  /// Per-origin client TLS certificates for mutual TLS.
+  #[napi(
+    ts_type = "Array<{ origin: string; certPath?: string; cert?: Buffer | string; keyPath?: string; key?: Buffer | string; pfxPath?: string; pfx?: Buffer | string; passphrase?: string }>"
+  )]
   pub client_certificates: Option<serde_json::Value>,
+  /// Extra PEM root CA certificates (inline PEM text or file paths) to trust.
+  pub ca_certs: Option<Vec<String>>,
 }
 
 /// Per-request options. Mirrors Playwright's `APIRequestContext`
@@ -306,11 +310,13 @@ pub fn new_context(env: &napi::Env, options: Option<HttpClientOptions>) -> Resul
 
 fn build_context(options: Option<HttpClientOptions>) -> Result<HttpClient> {
   let opts = options.unwrap_or_default();
-  if opts.client_certificates.is_some() {
-    return Err(crate::error::to_napi(ferridriver::error::FerriError::unsupported(
-      "clientCertificates is not supported for request.newContext yet",
-    )));
-  }
+  let client_certificates = opts
+    .client_certificates
+    .map(serde_json::from_value::<Vec<ferridriver::options::ClientCertificate>>)
+    .transpose()
+    .map_err(|e| napi::Error::from_reason(format!("clientCertificates: {e}")))?
+    .unwrap_or_default();
+  let ca_certs = opts.ca_certs.unwrap_or_default();
   let proxy = opts.proxy.map(|p| ferridriver::options::ProxyConfig {
     server: p.server,
     bypass: p.bypass,
@@ -340,6 +346,8 @@ fn build_context(options: Option<HttpClientOptions>) -> Result<HttpClient> {
     fail_on_status_code: opts.fail_on_status_code,
     max_redirects: opts.max_redirects,
     proxy,
+    client_certificates,
+    ca_certs,
   };
   let client = ferridriver::http_client::HttpClient::try_new(core_opts, storage).into_napi()?;
   Ok(HttpClient::wrap(client))
@@ -474,13 +482,23 @@ mod tests {
   use super::*;
 
   #[tokio::test]
-  async fn options_it_cannot_honour_are_refused() {
-    let certificates = HttpClientOptions {
+  async fn client_certificates_are_validated_at_context_creation() {
+    let empty = HttpClientOptions {
       client_certificates: Some(serde_json::json!([])),
       ..HttpClientOptions::default()
     };
-    let refused = build_context(Some(certificates)).err().map(|e| e.reason);
-    assert!(refused.is_some_and(|reason| reason.contains("clientCertificates is not supported")));
+    assert!(build_context(Some(empty)).is_ok());
+
+    let bad_origin = HttpClientOptions {
+      client_certificates: Some(serde_json::json!([{
+        "origin": "http://insecure.example.com",
+        "cert": "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----",
+        "key": "-----BEGIN PRIVATE KEY-----\nAA==\n-----END PRIVATE KEY-----"
+      }])),
+      ..HttpClientOptions::default()
+    };
+    let refused = build_context(Some(bad_origin)).err().map(|e| e.reason);
+    assert!(refused.is_some_and(|reason| reason.contains("https")));
     assert!(build_context(None).is_ok());
   }
 

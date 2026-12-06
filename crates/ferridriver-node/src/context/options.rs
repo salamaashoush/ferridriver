@@ -60,6 +60,13 @@ pub struct NapiBrowserContextOptions {
   pub base_url: Option<String>,
   #[napi(js_name = "bypassCSP")]
   pub bypass_csp: Option<bool>,
+  /// Per-origin client TLS certificates for mutual TLS.
+  #[napi(
+    ts_type = "Array<{ origin: string; certPath?: string; cert?: Buffer | string; keyPath?: string; key?: Buffer | string; pfxPath?: string; pfx?: Buffer | string; passphrase?: string }>"
+  )]
+  pub client_certificates: Option<serde_json::Value>,
+  /// Extra PEM root CA certificates (inline PEM text or file paths) to trust.
+  pub ca_certs: Option<Vec<String>>,
   #[napi(ts_type = "null | 'light' | 'dark' | 'no-preference'")]
   pub color_scheme: Option<napi::Either<String, napi::bindgen_prelude::Null>>,
   #[napi(ts_type = "null | 'no-preference' | 'more'")]
@@ -360,6 +367,12 @@ impl NapiBrowserContextOptions {
       serde_json::Value::Null => None,
       inline => Some(fo::StorageStateInput::Inline(inline)),
     });
+    let client_certificates = self
+      .client_certificates
+      .map(serde_json::from_value::<Vec<fo::ClientCertificate>>)
+      .transpose()
+      .map_err(|e| napi::Error::from_reason(format!("clientCertificates: {e}")))?;
+    let ca_certs = self.ca_certs.unwrap_or_default();
     Ok(fo::BrowserContextOptions {
       // Not a public `newContext` option in Playwright either: the
       // attribute is set by `selectors.setTestIdAttribute` or the test
@@ -368,6 +381,8 @@ impl NapiBrowserContextOptions {
       accept_downloads: self.accept_downloads,
       base_url: self.base_url,
       bypass_csp: self.bypass_csp,
+      client_certificates,
+      ca_certs,
       color_scheme,
       contrast,
       device_scale_factor: self.device_scale_factor,
