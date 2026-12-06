@@ -41,7 +41,9 @@ pub(crate) use session::{
   SessionArgs, SessionCommand, SessionHostArgs, SessionListArgs, SessionOpenArgs, SessionTargetArgs,
 };
 pub(crate) use test::{RustTestArgs, TestRunArgs, TestRunner};
-pub(crate) use tools::{CodegenArgs, CompletionsArgs, InitArgs, InstallArgs, McpArgs, MergeReportsArgs, UpgradeArgs};
+pub(crate) use tools::{
+  AgentTarget, CodegenArgs, CompletionsArgs, InitArgs, InstallArgs, McpArgs, MergeReportsArgs, UpgradeArgs,
+};
 pub(crate) use trace::{TraceArgs, TraceCommand, TraceLsArgs, TraceSection, TraceShowArgs, TraceViewArgs};
 pub(crate) use worker::WorkerArgs;
 

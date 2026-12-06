@@ -1919,6 +1919,7 @@ dependencies = [
  "ferridriver-perf",
  "ferridriver-script",
  "ferridriver-test",
+ "ferridriver-trace",
  "jsonschema",
  "ring",
  "rmcp",

@@ -112,16 +112,23 @@ Fast, token-cheap grep across page content (literal or regex) with surrounding t
 
 ### `diagnostics`
 
-Inspect console logs, network requests, or performance traces recorded on the active session.
+Inspect console logs, network requests, performance traces, audits, heap snapshots, code coverage, or offline recorded `.zip` trace archives.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `type` | `string` | required | One of: `console`, `network`, `trace_start`, `trace_stop`. |
+| `type` | `string` | required | One of: `console`, `console_detail`, `network`, `network_detail`, `trace_start`, `trace_stop`, `trace_insight`, `trace_inspect`, `audit`, `accessibility`, `page_quality`, `heap_summary`, `heap_baseline`, `heap_diff`, `heap_query`, `coverage_start`, `coverage_stop`. |
 | `level` | `string` | `"all"` | Console severity filter: `log`, `warn`, `error`, `info`, `debug`, or `all`. |
-| `limit` | `integer` | `50` | Maximum entries to return. |
-| `filter` | `string` | — | Case-insensitive substring match applied before `limit` (matches request URL for `network`, message text for `console`). |
-| `summary` | `boolean` | `false` | For `network`: return compact `{ method, status, url }` objects instead of full records with all request and response headers. |
-| `session` | `string` | `"default"` | Target `instance:context` session key. |
+| `limit` | `integer` | varies | Maximum entries to return (defaults to `50` for logs, `30` for `trace_inspect` and waterfall, `20` for coverage, `10` for heap, `5` for reports). |
+| `filter` | `string` | — | Case-insensitive substring match applied before `limit` (matches request URL for `network`, message text for `console`, or action/error/network text for `trace_inspect`). |
+| `summary` | `boolean` | `false` | For `network`: return compact `{ id, method, status, resourceType, url, failure }` objects instead of full records with all request and response headers. |
+| `trace_path` | `string` | — | For `trace_inspect`: path to a recorded `trace.zip` archive (or loose trace directory) inspected completely offline without launching a browser. Under `--sandbox strict`, paths are confined to `artifacts_root` and `script_root`. |
+| `errors_only` | `boolean` | `false` | For `trace_inspect`: include only failed actions alongside trace errors, failing network requests (4xx/5xx/network errors), console errors, and deterministic `heal_candidates`. |
+| `format` | `string` | `"markdown"` | Output format (`"markdown"` or `"json"`). `trace_inspect` responses are capped at an 8 KiB token budget in both formats. |
+| `session` | `string` | `"default"` | Target `instance:context` session key (unused by offline `trace_inspect`). |
+
+:::tip Offline CI trace debugging with `trace_inspect`
+Call `diagnostics(type="trace_inspect", trace_path="test-results/.../trace.zip", errors_only=true)` to inspect a recorded trace without starting a browser. When a failed interaction recorded a `locatorBundle` and page fingerprints, `trace_inspect` includes ranked Playwright `heal_candidates` (`getByTestId`, `getByRole`, `getByLabel`) while never suggesting edits to `expect(...)` assertions.
+:::
 
 :::tip Keep network payloads small
 Full network records include every request and response header and can reach hundreds of kilobytes on complex pages. Pass `summary: true` (and `filter` when targeting an API prefix) unless you specifically need headers.

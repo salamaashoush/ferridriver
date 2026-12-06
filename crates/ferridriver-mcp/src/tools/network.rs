@@ -15,6 +15,7 @@ impl McpServer {
     `trace_start` (begin trace; pass `auto_stop: true` for a 1-call trace + Core Web Vitals + Lantern analysis), \
     `trace_stop` (stop trace and analyze), \
     `trace_insight` (full item drill-down for an `insight` key or `waterfall` from the last trace), \
+    `trace_inspect` (offline inspection of a recorded `.zip` trace archive via `trace_path`, with `errors_only`, `limit`, `filter`, and deterministic `heal_candidates` — no browser launched), \
     `console` / `console_detail` (paginated console + uncaught pageerrors; detail by `id` includes CDP stack frames), \
     `network` / `network_detail` (paginated HTTP log with `resource_type`, `filter`, `summary`; detail by `id` includes headers, timing, security, and bounded body), \
     `heap_summary` / `heap_baseline` / `heap_diff` / `heap_query` (compact V8 heap stats, 1-call leak detection, and retaining-path/dominator/detached-DOM queries), \
@@ -31,6 +32,7 @@ impl McpServer {
       DiagnosticsKind::TraceStart => Box::pin(self.diag_trace_start(p)).await,
       DiagnosticsKind::TraceStop => Box::pin(self.diag_trace_stop(p)).await,
       DiagnosticsKind::TraceInsight => Box::pin(self.diag_trace_insight(p)).await,
+      DiagnosticsKind::TraceInspect => Box::pin(self.diag_trace_inspect(p)).await,
       DiagnosticsKind::Audit => Box::pin(self.diag_audit(p)).await,
       DiagnosticsKind::Accessibility => Box::pin(self.diag_accessibility(p)).await,
       DiagnosticsKind::PageQuality => Box::pin(self.diag_page_quality(p)).await,

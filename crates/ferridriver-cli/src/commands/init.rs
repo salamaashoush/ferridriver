@@ -13,14 +13,15 @@ use crate::commands::ext::types;
 use crate::ui;
 
 /// What happened to one scaffolded file.
-enum Wrote {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wrote {
   Created,
   Skipped,
   Replaced,
 }
 
 impl Wrote {
-  fn label(&self) -> String {
+  fn label(self) -> String {
     match self {
       Self::Created => ui::success("created"),
       Self::Replaced => ui::success("replaced"),
@@ -117,6 +118,11 @@ fn scaffold(root: &Path, args: &cli::InitArgs) -> anyhow::Result<(Vec<(PathBuf, 
       args.force,
     )?);
     done.push(write(&root.join("tests/e2e.rs"), EXAMPLE_RUST_TEST, args.force)?);
+    if let Some(targets) = args.agents.as_deref() {
+      done.extend(crate::commands::init_agents::scaffold_agents(
+        root, targets, args.force,
+      )?);
+    }
     return Ok((done, true));
   }
 
@@ -143,6 +149,12 @@ fn scaffold(root: &Path, args: &cli::InitArgs) -> anyhow::Result<(Vec<(PathBuf, 
   let written = types::materialize(&types_root).map_err(|e| anyhow::anyhow!("write type declarations: {e}"))?;
   for (_, path) in &written {
     done.push((path.clone(), Wrote::Created));
+  }
+
+  if let Some(targets) = args.agents.as_deref() {
+    done.extend(crate::commands::init_agents::scaffold_agents(
+      root, targets, args.force,
+    )?);
   }
 
   Ok((done, false))
@@ -344,6 +356,7 @@ mod tests {
       rust: false,
       ts: false,
       bdd: false,
+      agents: None,
       force: false,
     }
   }
