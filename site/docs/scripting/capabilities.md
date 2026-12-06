@@ -181,6 +181,38 @@ Inside `run_script`, the `secrets` global exposes two safe methods:
 
 Every resolved scoped secret value is automatically registered with the output redactor so console logs, errors, and MCP responses never leak plaintext.
 
+## RFC 9421 Web Bot Auth signing (`[webBotAuth]`)
+
+To authenticate automated traffic cryptographically with Ed25519 HTTP Message Signatures (RFC 9421 / Web Bot Auth) without relying on static IP allowlists or shared bypass secrets, configure `[webBotAuth]` in `ferridriver.toml`:
+
+```toml title="ferridriver.toml"
+[webBotAuth]
+enabled = true
+signatureAgent = "https://agent.example.com/.well-known/http-message-signatures-directory"
+privateKeyEnv = "WEB_BOT_AUTH_PRIVATE_KEY"
+label = "sig1"
+tag = "web-bot-auth"
+validitySecs = 300
+origins = ["https://app.example.com", "https://*.example.com"]
+```
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `enabled` | `false` | Enables RFC 9421 signing for matching outbound requests. |
+| `signatureAgent` | required | HTTPS URL of the agent's public key directory (`/.well-known/http-message-signatures-directory`), emitted as an RFC 8941 quoted string in `Signature-Agent`. |
+| `keyId` | derived | Optional `keyid` override. Defaults to the RFC 7638 SHA-256 JWK thumbprint of the Ed25519 public key. |
+| `privateKeyEnv` | — | Environment variable holding a PKCS#8 PEM private key or raw 32-byte base64url Ed25519 seed (mutually exclusive with `privateKeyPath` and `privateKeyPem`). |
+| `privateKeyPath` | — | Path to a PKCS#8 PEM private key file. |
+| `privateKeyPem` | — | Inline PKCS#8 PEM private key (intended for ephemeral/local tests; redacted from debug output). |
+| `label` | `"sig1"` | RFC 9421 signature dictionary label. |
+| `tag` | `"web-bot-auth"` | RFC 9421 `tag` parameter. |
+| `validitySecs` | `300` | Signature lifetime in seconds (`expires = created + validitySecs`, maximum `3600`). |
+| `includeMethod` | `false` | Also cover `"@method"` in the signature base alongside `"@authority"` and `"signature-agent"`. |
+| `includePath` | `false` | Also cover `"@path"` in the signature base. |
+| `origins` | `[]` | Allowlisted RFC 6454 origin patterns. Empty signs nothing (fail-closed). |
+
+Outbound `HttpClient` requests receive fresh `Signature-Agent`, `Signature-Input`, and `Signature` headers only when the request origin matches `origins`. Non-allowlisted third-party origins never receive signatures, and cross-origin redirects off the allowlist strip all signature headers before following the redirect.
+
 ## Auditing loaded capabilities
 
 Call the built-in `ferridriver_extensions` MCP tool with `{ "include_schema": true }` to inspect every loaded extension, its tools, `exposeAsTool` (`exposeAsMcpTool`) flags, timeouts, declared `allow.commands` / `allow.net` manifests, load errors, and operator policy warnings before deploying a server.

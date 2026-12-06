@@ -348,6 +348,7 @@ fn build_context(options: Option<HttpClientOptions>) -> Result<HttpClient> {
     proxy,
     client_certificates,
     ca_certs,
+    web_bot_auth: None,
   };
   let client = ferridriver::http_client::HttpClient::try_new(core_opts, storage).into_napi()?;
   Ok(HttpClient::wrap(client))

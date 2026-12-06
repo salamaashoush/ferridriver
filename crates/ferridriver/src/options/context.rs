@@ -866,6 +866,9 @@ pub struct BrowserContextOptions {
   pub timezone_id: Option<String>,
   pub user_agent: Option<String>,
   pub viewport: ViewportOption,
+  /// Optional RFC 9421 Web Bot Auth configuration for signing outbound
+  /// requests to allowlisted origins.
+  pub web_bot_auth: Option<Box<crate::web_bot_auth::WebBotAuthConfig>>,
 }
 
 impl BrowserContextOptions {
@@ -962,6 +965,7 @@ impl BrowserContextOptions {
         ViewportOption::Default => base.viewport.clone(),
         ref own => own.clone(),
       },
+      web_bot_auth: self.web_bot_auth.clone().or_else(|| base.web_bot_auth.clone()),
     }
   }
 

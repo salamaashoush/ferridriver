@@ -81,6 +81,7 @@ pub mod secret_fill;
 pub(crate) mod snapshotter;
 pub use ferridriver_driver::totp;
 pub use ferridriver_driver::url_matcher;
+pub mod web_bot_auth;
 pub mod web_error;
 pub mod web_mcp;
 
