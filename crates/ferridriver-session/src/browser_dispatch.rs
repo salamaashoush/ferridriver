@@ -16,15 +16,19 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use ferridriver::response::Secrets;
 use ferridriver::state::{BrowserState, SessionKey};
 use ferridriver::{Browser, Page};
 use tokio::sync::RwLock;
 
 use crate::dispatch::{Dispatcher, EventSink, ScriptHost};
 use crate::drive::{Recordings, Selections};
+use crate::pacer::Screencasts;
 use crate::protocol::{
-  Command, INPUT_VERB, PAGE_SELECT_VERB, RECORDER_ASSERT_VERB, RECORDER_MODE_VERB, RECORDER_NAVIGATE_VERB,
-  RECORDER_SECRET_VERB, RECORDER_START_VERB, RECORDER_STOP_VERB, RUN_VERB, Response, SCREENCAST_VERB, ScriptRequest,
+  CHROME_VERB, Command, EMULATION_SET_VERB, EVIDENCE_SUBSCRIBE_VERB, INPUT_VERB, PAGE_SELECT_VERB,
+  PICKER_HIT_TEST_VERB, PICKER_SELECT_VERB, RECORDER_ASSERT_VERB, RECORDER_MODE_VERB, RECORDER_NAVIGATE_VERB,
+  RECORDER_SECRET_VERB, RECORDER_START_VERB, RECORDER_STOP_VERB, RUN_VERB, Response, SCREENCAST_ACK_VERB,
+  SCREENCAST_RESIZE_VERB, SCREENCAST_VERB, ScriptRequest,
 };
 
 /// Runs session commands against a live browser.
@@ -34,6 +38,8 @@ pub struct BrowserDispatcher {
   script_host: Option<Arc<dyn ScriptHost>>,
   recordings: Recordings,
   selections: Selections,
+  screencasts: Screencasts,
+  secrets: Secrets,
 }
 
 impl BrowserDispatcher {
@@ -46,6 +52,8 @@ impl BrowserDispatcher {
       script_host: None,
       recordings: Recordings::default(),
       selections: Selections::default(),
+      screencasts: Screencasts::default(),
+      secrets: Secrets::default(),
     }
   }
 
@@ -57,6 +65,20 @@ impl BrowserDispatcher {
   pub fn with_script_host(mut self, host: Arc<dyn ScriptHost>) -> Self {
     self.script_host = Some(host);
     self
+  }
+
+  /// Install the host's secret redactor used to scrub outbound evidence
+  /// events before they cross the wire.
+  #[must_use]
+  pub fn with_secrets(mut self, secrets: Secrets) -> Self {
+    self.secrets = secrets;
+    self
+  }
+
+  /// The secret redactor attached to this dispatcher.
+  #[must_use]
+  pub fn secrets(&self) -> &Secrets {
+    &self.secrets
   }
 
   /// The browser-engine name for the registry descriptor.
@@ -74,6 +96,96 @@ impl BrowserDispatcher {
   fn context_of(command: &Command) -> &str {
     command.context.as_deref().unwrap_or("default")
   }
+
+  async fn dispatch_drive(
+    &self,
+    id: u64,
+    context: &str,
+    verb: &str,
+    args: serde_json::Value,
+    events: &EventSink,
+  ) -> Option<Response> {
+    let json = |value: std::result::Result<serde_json::Value, String>| match value {
+      Ok(value) => Response::ok_json(id, &value),
+      Err(error) => Response::err(id, error),
+    };
+    let unit = |res: std::result::Result<(), String>| match res {
+      Ok(()) => Response::ok(id, ""),
+      Err(error) => Response::err(id, error),
+    };
+    let response = match verb {
+      INPUT_VERB => unit(crate::drive::input(&self.browser, context, args).await),
+      PAGE_SELECT_VERB => {
+        let result = crate::drive::select(&self.browser, context, args, &self.selections).await;
+        json(result.and_then(|pages| to_json(&pages)))
+      },
+      SCREENCAST_VERB => unit(
+        crate::drive::screencast(
+          &self.browser,
+          context,
+          args,
+          events,
+          &self.selections,
+          &self.screencasts,
+        )
+        .await,
+      ),
+      SCREENCAST_ACK_VERB => unit(crate::drive::screencast_ack(
+        &self.browser,
+        context,
+        args,
+        &self.screencasts,
+      )),
+      SCREENCAST_RESIZE_VERB => unit(crate::drive::screencast_resize(
+        &self.browser,
+        context,
+        args,
+        &self.screencasts,
+      )),
+      EMULATION_SET_VERB => {
+        let result = crate::emulation::set(&self.browser, context, args).await;
+        json(result.and_then(|r| to_json(&r)))
+      },
+      PICKER_HIT_TEST_VERB => {
+        let result = crate::picker::hit_test(&self.browser, context, args).await;
+        json(result.and_then(|p| to_json(&p)))
+      },
+      PICKER_SELECT_VERB => {
+        let result = crate::picker::select(&self.browser, context, args).await;
+        json(result.and_then(|r| to_json(&r)))
+      },
+      CHROME_VERB => {
+        let result = crate::picker::chrome(&self.browser, context, args, &self.selections).await;
+        json(result.and_then(|r| to_json(&r)))
+      },
+      EVIDENCE_SUBSCRIBE_VERB => {
+        unit(crate::evidence::subscribe(&self.browser, context, args, events, &self.secrets).await)
+      },
+      RECORDER_START_VERB => {
+        let result = self.recordings.start(&self.browser, context, args, events).await;
+        json(result.and_then(|r| to_json(&r)))
+      },
+      RECORDER_STOP_VERB => {
+        let result = self.recordings.stop(&self.browser, context).await;
+        json(result.and_then(|r| to_json(&r)))
+      },
+      RECORDER_MODE_VERB => {
+        let result = self.recordings.mode(&self.browser, context, args).await;
+        json(result.map(|mode| serde_json::json!({ "mode": mode.as_str() })))
+      },
+      RECORDER_ASSERT_VERB => {
+        let result = self.recordings.assert(&self.browser, context, args).await;
+        json(result.and_then(|a| to_json(&a)))
+      },
+      RECORDER_SECRET_VERB => json(self.recordings.secret(&self.browser, context, args).await),
+      RECORDER_NAVIGATE_VERB => {
+        let result = self.recordings.navigate(&self.browser, context, args).await;
+        json(result.and_then(|a| to_json(&a)))
+      },
+      _ => return None,
+    };
+    Some(response)
+  }
 }
 
 #[async_trait]
@@ -81,64 +193,21 @@ impl Dispatcher for BrowserDispatcher {
   async fn dispatch(&self, command: Command, events: EventSink) -> Response {
     let id = command.id;
     let context = Self::context_of(&command).to_owned();
-    let json = |value: std::result::Result<serde_json::Value, String>| match value {
-      Ok(value) => Response::ok_json(id, &value),
-      Err(error) => Response::err(id, error),
-    };
-    match command.verb.as_str() {
-      RUN_VERB => {},
-      INPUT_VERB => {
-        return match crate::drive::input(&self.browser, &context, command.args).await {
-          Ok(()) => Response::ok(id, ""),
-          Err(error) => Response::err(id, error),
-        };
-      },
-      PAGE_SELECT_VERB => {
-        let result = crate::drive::select(&self.browser, &context, command.args, &self.selections).await;
-        return json(result.and_then(|pages| to_json(&pages)));
-      },
-      SCREENCAST_VERB => {
-        let cast = crate::drive::screencast(&self.browser, &context, command.args, &events, &self.selections);
-        return match cast.await {
-          Ok(()) => Response::ok(id, ""),
-          Err(error) => Response::err(id, error),
-        };
-      },
-      RECORDER_START_VERB => {
-        let result = self
-          .recordings
-          .start(&self.browser, &context, command.args, &events)
-          .await;
-        return json(result.and_then(|r| to_json(&r)));
-      },
-      RECORDER_STOP_VERB => {
-        let result = self.recordings.stop(&self.browser, &context).await;
-        return json(result.and_then(|r| to_json(&r)));
-      },
-      RECORDER_MODE_VERB => {
-        let result = self.recordings.mode(&self.browser, &context, command.args).await;
-        return json(result.map(|mode| serde_json::json!({ "mode": mode.as_str() })));
-      },
-      RECORDER_ASSERT_VERB => {
-        let result = self.recordings.assert(&self.browser, &context, command.args).await;
-        return json(result.and_then(|a| to_json(&a)));
-      },
-      RECORDER_SECRET_VERB => {
-        return json(self.recordings.secret(&self.browser, &context, command.args).await);
-      },
-      RECORDER_NAVIGATE_VERB => {
-        let result = self.recordings.navigate(&self.browser, &context, command.args).await;
-        return json(result.and_then(|a| to_json(&a)));
-      },
-      other => {
-        return Response::err(
-          id,
-          format!(
-            "unknown command verb '{other}': a bound browser accepts {}",
-            self.verbs().join(", ")
-          ),
-        );
-      },
+    if command.verb != RUN_VERB {
+      if let Some(response) = self
+        .dispatch_drive(id, &context, command.verb.as_str(), command.args, &events)
+        .await
+      {
+        return response;
+      }
+      return Response::err(
+        id,
+        format!(
+          "unknown command verb '{}': a bound browser accepts {}",
+          command.verb,
+          self.verbs().join(", ")
+        ),
+      );
     }
     let Some(host) = &self.script_host else {
       return Response::err(command.id, "scripting is not available on this session server");
@@ -167,6 +236,13 @@ impl Dispatcher for BrowserDispatcher {
       INPUT_VERB,
       PAGE_SELECT_VERB,
       SCREENCAST_VERB,
+      SCREENCAST_ACK_VERB,
+      SCREENCAST_RESIZE_VERB,
+      EMULATION_SET_VERB,
+      PICKER_HIT_TEST_VERB,
+      PICKER_SELECT_VERB,
+      CHROME_VERB,
+      EVIDENCE_SUBSCRIBE_VERB,
       RECORDER_START_VERB,
       RECORDER_STOP_VERB,
       RECORDER_MODE_VERB,

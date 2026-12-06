@@ -28,6 +28,9 @@
 //! a client watching and driving at once uses one connection per stream.
 //! Hanging up ends a stream.
 
+use std::collections::BTreeMap;
+
+pub use ferridriver::picker::{NativePicker, NativePickerOption};
 use serde::{Deserialize, Serialize};
 
 /// A single request from a client to a session server.
@@ -87,6 +90,33 @@ pub const PAGE_SELECT_VERB: &str = "page.select";
 /// change, until the client hangs up or no page is left; args are a
 /// [`ScreencastRequest`].
 pub const SCREENCAST_VERB: &str = "screencast";
+/// Acknowledge screencast frames flushed by the client up to a sequence
+/// number for adaptive congestion pacing; args are a [`ScreencastAckRequest`].
+pub const SCREENCAST_ACK_VERB: &str = "screencast.ack";
+/// Update the active screencast's target dimensions, JPEG quality, or pause
+/// state (`0x0` pauses frame emission while keeping the stream subscribed);
+/// args are a [`ScreencastResizeRequest`].
+pub const SCREENCAST_RESIZE_VERB: &str = "screencast.resize";
+/// Apply runtime emulation overrides mid-session across the active context or
+/// a named page; args are an [`EmulationPatch`], response is an
+/// [`EmulationResult`].
+pub const EMULATION_SET_VERB: &str = "emulation.set";
+/// Hit-test a native `<select>` element at viewport coordinates `(x, y)`
+/// across nested iframes; args are a [`PickerHitTestRequest`], response is a
+/// [`NativePicker`] or JSON `null`.
+pub const PICKER_HIT_TEST_VERB: &str = "picker.hit_test";
+/// Select an option on a native `<select>` element at `(x, y)` and dispatch
+/// `input` + `change` events; args are a [`PickerSelectRequest`], response is
+/// a [`PickerSelectResult`].
+pub const PICKER_SELECT_VERB: &str = "picker.select";
+/// Drive browser chrome navigation and tabs (`navigate`, `back`, `forward`,
+/// `reload`, `new_tab`, `close_tab`); args are a [`ChromeAction`], response is
+/// a [`ChromeResult`].
+pub const CHROME_VERB: &str = "chrome";
+/// Stream secret-redacted [`EventPayload::Evidence`] entries (`console`,
+/// `network`, `navigation`) for the context until the client hangs up or the
+/// context closes; args are an [`EvidenceSubscribeRequest`].
+pub const EVIDENCE_SUBSCRIBE_VERB: &str = "evidence.subscribe";
 /// Record the context's pages and their frames, streaming
 /// [`EventPayload::Recorded`] and [`EventPayload::RecorderMode`] until
 /// [`RECORDER_STOP_VERB`] or a hang-up; args are a [`RecorderStartRequest`],
@@ -227,16 +257,357 @@ pub struct PageEntry {
   pub selected: bool,
 }
 
+/// Image encoding of a screencast [`EventPayload::Frame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameFormat {
+  #[default]
+  Jpeg,
+  Png,
+}
+
+impl FrameFormat {
+  #[must_use]
+  pub const fn is_default(self) -> bool {
+    matches!(self, Self::Jpeg)
+  }
+}
+
+#[expect(
+  clippy::trivially_copy_pass_by_ref,
+  reason = "serde skip_serializing_if passes the field by reference"
+)]
+const fn is_default_frame_format(format: &FrameFormat) -> bool {
+  format.is_default()
+}
+
+/// Adaptive screencast JPEG quality tier chosen from uplink congestion
+/// hysteresis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityTier {
+  #[default]
+  Normal,
+  Low,
+}
+
+#[expect(
+  clippy::trivially_copy_pass_by_ref,
+  reason = "serde skip_serializing_if passes the field by reference"
+)]
+const fn is_zero_u64(v: &u64) -> bool {
+  *v == 0
+}
+
+const fn default_true() -> bool {
+  true
+}
+
+const fn default_max_evidence_text() -> usize {
+  4000
+}
+
 /// [`SCREENCAST_VERB`]'s arguments. Frames are JPEG, scaled down to fit
 /// `max_width` x `max_height`; unset bounds default to the viewport.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+///
+/// Accepts both `snake_case` and `camelCase` keys for all optional fields so
+/// existing clients continue working unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreencastRequest {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub quality: Option<u8>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
+  /// Congested-tier JPEG quality when [`Self::adaptive`] is enabled (default 52).
+  #[serde(default, skip_serializing_if = "Option::is_none", alias = "lowQuality")]
+  pub low_quality: Option<u8>,
+  #[serde(default, skip_serializing_if = "Option::is_none", alias = "maxWidth")]
   pub max_width: Option<u32>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[serde(default, skip_serializing_if = "Option::is_none", alias = "maxHeight")]
   pub max_height: Option<u32>,
+  /// Enable congestion-based quality hysteresis and ack pacing.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub adaptive: bool,
+  /// Emit a lossless PNG settle frame after motion stops.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "settlePng")]
+  pub settle_png: bool,
+  /// Idle delay before capturing a settle PNG (default 220 ms).
+  #[serde(default, skip_serializing_if = "Option::is_none", alias = "settleDelayMs")]
+  pub settle_delay_ms: Option<u64>,
+  /// Drop a settle PNG if encoded bytes exceed this cap (default 2 MiB).
+  #[serde(default, skip_serializing_if = "Option::is_none", alias = "maxSettleBytes")]
+  pub max_settle_bytes: Option<usize>,
+  /// Max deferral waiting for [`SCREENCAST_ACK_VERB`] before self-pacing
+  /// (default 50 ms).
+  #[serde(default, skip_serializing_if = "Option::is_none", alias = "ackPacingMs")]
+  pub ack_pacing_ms: Option<u64>,
+}
+
+/// [`SCREENCAST_ACK_VERB`]'s arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreencastAckRequest {
+  /// Highest frame sequence number flushed by the client to its viewer.
+  pub seq: u64,
+}
+
+/// [`SCREENCAST_RESIZE_VERB`]'s arguments. Passing `0x0` (or `paused: true`)
+/// pauses frame emission while keeping the screencast stream subscribed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreencastResizeRequest {
+  #[serde(alias = "max_width")]
+  pub max_width: u32,
+  #[serde(alias = "max_height")]
+  pub max_height: u32,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub quality: Option<u8>,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub paused: bool,
+}
+
+impl ScreencastResizeRequest {
+  /// Whether this resize request pauses frame emission (`0x0` or `paused: true`).
+  #[must_use]
+  pub const fn is_paused(&self) -> bool {
+    self.paused || self.max_width == 0 || self.max_height == 0
+  }
+}
+
+/// Logical CSS viewport dimensions for [`EmulationPatch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewportSize {
+  pub width: u32,
+  pub height: u32,
+}
+
+/// Emulated screen geometry and device characteristics for [`EmulationPatch`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenPatch {
+  pub width: u32,
+  pub height: u32,
+  #[serde(default, skip_serializing_if = "Option::is_none", alias = "device_scale_factor")]
+  pub device_scale_factor: Option<f64>,
+  #[serde(default, skip_serializing_if = "Option::is_none", alias = "is_mobile")]
+  pub is_mobile: Option<bool>,
+  #[serde(default, skip_serializing_if = "Option::is_none", alias = "has_touch")]
+  pub has_touch: Option<bool>,
+}
+
+/// Geographic location override for [`EmulationPatch`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GeolocationPatch {
+  pub latitude: f64,
+  pub longitude: f64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub accuracy: Option<f64>,
+}
+
+/// [`EMULATION_SET_VERB`]'s arguments: partial mid-session emulation update.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmulationPatch {
+  /// Optional target id of a single page to update. When absent, applies to
+  /// all open pages in the context and persists for newly opened pages.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub page: Option<String>,
+  /// Playwright device preset name (e.g. `"iPhone 15"`). Explicit fields in
+  /// this patch override the preset's defaults.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub device: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub viewport: Option<ViewportSize>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub screen: Option<ScreenPatch>,
+  #[serde(default, skip_serializing_if = "Option::is_none", alias = "device_scale_factor")]
+  pub device_scale_factor: Option<f64>,
+  #[serde(default, skip_serializing_if = "Option::is_none", alias = "is_mobile")]
+  pub is_mobile: Option<bool>,
+  #[serde(default, skip_serializing_if = "Option::is_none", alias = "has_touch")]
+  pub has_touch: Option<bool>,
+  #[serde(default, skip_serializing_if = "Option::is_none", alias = "user_agent")]
+  pub user_agent: Option<String>,
+  /// `"light"`, `"dark"`, `"no-preference"`, or `"null"` / `""` to clear.
+  #[serde(default, skip_serializing_if = "Option::is_none", alias = "color_scheme")]
+  pub color_scheme: Option<String>,
+  /// `"reduce"`, `"no-preference"`, or `"null"` / `""` to clear.
+  #[serde(default, skip_serializing_if = "Option::is_none", alias = "reduced_motion")]
+  pub reduced_motion: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub locale: Option<String>,
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    alias = "timezoneId",
+    alias = "timezone_id"
+  )]
+  pub timezone: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub geolocation: Option<GeolocationPatch>,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "clear_geolocation")]
+  pub clear_geolocation: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none", alias = "extra_http_headers")]
+  pub extra_http_headers: Option<BTreeMap<String, String>>,
+}
+
+/// Structured response for [`EMULATION_SET_VERB`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmulationResult {
+  pub applied: Vec<String>,
+  pub unsupported: Vec<String>,
+}
+
+/// [`PICKER_HIT_TEST_VERB`]'s arguments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickerHitTestRequest {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub page: Option<String>,
+  pub x: f64,
+  pub y: f64,
+}
+
+/// [`PICKER_SELECT_VERB`]'s arguments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickerSelectRequest {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub page: Option<String>,
+  pub x: f64,
+  pub y: f64,
+  pub index: usize,
+}
+
+/// Response for [`PICKER_SELECT_VERB`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickerSelectResult {
+  pub selected: bool,
+}
+
+/// [`CHROME_VERB`]'s arguments: browser chrome navigation and tab actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ChromeAction {
+  Navigate {
+    url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page: Option<String>,
+  },
+  Back {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page: Option<String>,
+  },
+  Forward {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page: Option<String>,
+  },
+  Reload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page: Option<String>,
+  },
+  NewTab {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+  },
+  CloseTab {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page: Option<String>,
+  },
+}
+
+/// Response for [`CHROME_VERB`]: updated page strip and affected page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChromeResult {
+  pub pages: Vec<PageEntry>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub page: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub url: Option<String>,
+}
+
+/// [`EVIDENCE_SUBSCRIBE_VERB`]'s arguments.
+#[expect(
+  clippy::struct_excessive_bools,
+  reason = "wire protocol DTO carrying independent subscription filter flags"
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceSubscribeRequest {
+  #[serde(default = "default_true")]
+  pub console: bool,
+  #[serde(default = "default_true")]
+  pub network: bool,
+  #[serde(default = "default_true", alias = "pages")]
+  pub navigation: bool,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "includeHeaders")]
+  pub include_headers: bool,
+  #[serde(default = "default_max_evidence_text", alias = "maxTextBytes")]
+  pub max_text_bytes: usize,
+}
+
+impl Default for EvidenceSubscribeRequest {
+  fn default() -> Self {
+    Self {
+      console: true,
+      network: true,
+      navigation: true,
+      include_headers: false,
+      max_text_bytes: default_max_evidence_text(),
+    }
+  }
+}
+
+/// One secret-redacted evidence record streamed inside
+/// [`EventPayload::Evidence`].
+///
+/// No field here is a float, keeping `Event` flattening safe when
+/// `serde_json`'s `arbitrary_precision` feature is enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EvidenceEntry {
+  Console {
+    page: String,
+    ts_ms: u64,
+    /// `"console"` or `"pageerror"`.
+    source: String,
+    level: String,
+    text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    line: Option<u32>,
+  },
+  Network {
+    page: String,
+    request_id: String,
+    ts_ms: u64,
+    method: String,
+    url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transfer_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    request_headers: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    response_headers: Vec<(String, String)>,
+  },
+  Navigation {
+    page: String,
+    ts_ms: u64,
+    /// `"opened"`, `"navigated"`, `"load"`, `"title"`, or `"closed"`.
+    event: String,
+    url: String,
+    #[serde(default)]
+    title: String,
+  },
 }
 
 /// [`RECORDER_START_VERB`]'s arguments.
@@ -446,10 +817,14 @@ pub enum EventPayload {
   Code {
     line: String,
   },
-  /// One screencast frame, for [`SCREENCAST_VERB`]. `data` is a base64 JPEG;
+  /// One screencast frame, for [`SCREENCAST_VERB`]. `data` is a base64 JPEG
+  /// (or PNG when `format == FrameFormat::Png` for a settle frame);
   /// `viewport_width` x `viewport_height` is the CSS-pixel viewport it
   /// depicts, the space [`InputEvent`] coordinates are in, whatever size
   /// the image was scaled to. `timestamp_ms` is the backend's frame clock.
+  ///
+  /// Optional pacing/settle fields default cleanly and are omitted when unset
+  /// so older clients continue decoding frames unchanged.
   ///
   /// No field here is a float: event payloads are flattened, and a flattened
   /// float does not decode where `serde_json`'s `arbitrary_precision` is on,
@@ -459,6 +834,14 @@ pub enum EventPayload {
     timestamp_ms: u64,
     viewport_width: u32,
     viewport_height: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    seq: u64,
+    #[serde(default, skip_serializing_if = "is_default_frame_format")]
+    format: FrameFormat,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    settle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quality_tier: Option<QualityTier>,
   },
   /// One recorded action, for [`RECORDER_START_VERB`], with the statements
   /// that reproduce it. `replacesIndex` is the index, in the list of
@@ -507,6 +890,10 @@ pub enum EventPayload {
     console_warnings: usize,
     #[serde(default)]
     page_errors: usize,
+  },
+  /// One secret-redacted evidence entry for [`EVIDENCE_SUBSCRIBE_VERB`].
+  Evidence {
+    entry: EvidenceEntry,
   },
 }
 
@@ -857,5 +1244,254 @@ mod tests {
     let back: Response = serde_json::from_str(&serde_json::to_string(&err).unwrap()).unwrap();
     assert!(!back.ok);
     assert_eq!(back.error.as_deref(), Some("boom"));
+  }
+
+  #[test]
+  fn legacy_frame_event_decodes_and_default_frame_preserves_wire_shape() {
+    // Older host sends only the 4 original fields.
+    let legacy = serde_json::json!({
+      "type": "event",
+      "id": 1,
+      "event": "frame",
+      "data": "/9j/abc",
+      "timestamp_ms": 100,
+      "viewport_width": 1280,
+      "viewport_height": 720,
+    });
+    let ServerFrame::Event(Event {
+      payload:
+        EventPayload::Frame {
+          data,
+          timestamp_ms,
+          viewport_width,
+          viewport_height,
+          seq,
+          format,
+          settle,
+          quality_tier,
+        },
+      ..
+    }) = serde_json::from_value::<ServerFrame>(legacy.clone()).unwrap()
+    else {
+      panic!("legacy frame decoded as another frame");
+    };
+    assert_eq!(data, "/9j/abc");
+    assert_eq!((timestamp_ms, viewport_width, viewport_height), (100, 1280, 720));
+    assert_eq!(seq, 0);
+    assert_eq!(format, FrameFormat::Jpeg);
+    assert!(!settle);
+    assert_eq!(quality_tier, None);
+
+    // Re-serializing default optional fields keeps exact backward-compatible JSON.
+    let wire = serde_json::to_value(ServerFrame::Event(Event {
+      id: 1,
+      payload: EventPayload::Frame {
+        data,
+        timestamp_ms,
+        viewport_width,
+        viewport_height,
+        seq,
+        format,
+        settle,
+        quality_tier,
+      },
+    }))
+    .unwrap();
+    assert_eq!(wire, legacy);
+
+    // Adaptive settle PNG frame carries all new optional fields cleanly.
+    let settle_frame = ServerFrame::Event(Event {
+      id: 2,
+      payload: EventPayload::Frame {
+        data: "iVBORw0KGgo=".into(),
+        timestamp_ms: 250,
+        viewport_width: 1280,
+        viewport_height: 720,
+        seq: 42,
+        format: FrameFormat::Png,
+        settle: true,
+        quality_tier: Some(QualityTier::Low),
+      },
+    });
+    let settle_wire = serde_json::to_value(&settle_frame).unwrap();
+    assert_eq!(settle_wire["seq"], 42);
+    assert_eq!(settle_wire["format"], "png");
+    assert_eq!(settle_wire["settle"], true);
+    assert_eq!(settle_wire["quality_tier"], "low");
+    let back: ServerFrame = serde_json::from_value(settle_wire).unwrap();
+    assert!(matches!(
+      back,
+      ServerFrame::Event(Event {
+        payload: EventPayload::Frame {
+          seq: 42,
+          format: FrameFormat::Png,
+          settle: true,
+          quality_tier: Some(QualityTier::Low),
+          ..
+        },
+        ..
+      })
+    ));
+  }
+
+  #[test]
+  fn screencast_control_requests_accept_snake_and_camel_case() {
+    let legacy_req: ScreencastRequest = serde_json::from_value(serde_json::json!({
+      "quality": 80,
+      "max_width": 1280,
+      "max_height": 720,
+    }))
+    .unwrap();
+    assert_eq!(legacy_req.quality, Some(80));
+    assert_eq!(legacy_req.max_width, Some(1280));
+    assert_eq!(legacy_req.max_height, Some(720));
+    assert!(!legacy_req.adaptive);
+    assert!(!legacy_req.settle_png);
+
+    let v2_req: ScreencastRequest = serde_json::from_value(serde_json::json!({
+      "quality": 72,
+      "lowQuality": 52,
+      "maxWidth": 1920,
+      "maxHeight": 1080,
+      "adaptive": true,
+      "settlePng": true,
+      "settleDelayMs": 220,
+      "maxSettleBytes": 2_097_152,
+      "ackPacingMs": 50,
+    }))
+    .unwrap();
+    assert!(v2_req.adaptive);
+    assert!(v2_req.settle_png);
+    assert_eq!(v2_req.low_quality, Some(52));
+    assert_eq!(v2_req.max_width, Some(1920));
+    assert_eq!(v2_req.max_height, Some(1080));
+    assert_eq!(v2_req.settle_delay_ms, Some(220));
+    assert_eq!(v2_req.max_settle_bytes, Some(2_097_152));
+    assert_eq!(v2_req.ack_pacing_ms, Some(50));
+
+    let ack: ScreencastAckRequest = serde_json::from_value(serde_json::json!({ "seq": 19 })).unwrap();
+    assert_eq!(ack.seq, 19);
+
+    let pause_zero: ScreencastResizeRequest =
+      serde_json::from_value(serde_json::json!({ "max_width": 0, "max_height": 0 })).unwrap();
+    assert!(pause_zero.is_paused());
+
+    let active_resize: ScreencastResizeRequest =
+      serde_json::from_value(serde_json::json!({ "maxWidth": 1024, "maxHeight": 768, "quality": 65 })).unwrap();
+    assert!(!active_resize.is_paused());
+    assert_eq!(active_resize.quality, Some(65));
+
+    let explicit_pause: ScreencastResizeRequest =
+      serde_json::from_value(serde_json::json!({ "maxWidth": 1024, "maxHeight": 768, "paused": true })).unwrap();
+    assert!(explicit_pause.is_paused());
+  }
+
+  #[test]
+  fn emulation_patch_and_result_roundtrip() {
+    let patch: EmulationPatch = serde_json::from_value(serde_json::json!({
+      "page": "P1",
+      "device": "iPhone 15",
+      "viewport": { "width": 393, "height": 659 },
+      "screen": { "width": 393, "height": 852, "deviceScaleFactor": 3.0, "isMobile": true, "hasTouch": true },
+      "colorScheme": "dark",
+      "reducedMotion": "reduce",
+      "locale": "fr-FR",
+      "timezoneId": "Europe/Paris",
+      "geolocation": { "latitude": 48.8566, "longitude": 2.3522, "accuracy": 10.0 },
+      "userAgent": "CustomUA/1.0",
+    }))
+    .unwrap();
+    assert_eq!(patch.page.as_deref(), Some("P1"));
+    assert_eq!(patch.device.as_deref(), Some("iPhone 15"));
+    assert_eq!(patch.timezone.as_deref(), Some("Europe/Paris"));
+    assert_eq!(patch.reduced_motion.as_deref(), Some("reduce"));
+
+    let wire = serde_json::to_string(&patch).unwrap();
+    let back: EmulationPatch = serde_json::from_str(&wire).unwrap();
+    assert_eq!(back, patch);
+
+    // Also accepts snake_case aliases.
+    let snake: EmulationPatch = serde_json::from_value(serde_json::json!({
+      "color_scheme": "light",
+      "reduced_motion": "no-preference",
+      "clear_geolocation": true,
+      "user_agent": "UA",
+      "timezone": "UTC",
+    }))
+    .unwrap();
+    assert!(snake.clear_geolocation);
+    assert_eq!(snake.timezone.as_deref(), Some("UTC"));
+
+    let result = EmulationResult {
+      applied: vec!["viewport".into(), "colorScheme".into()],
+      unsupported: vec!["hasTouch".into()],
+    };
+    let back_res: EmulationResult = serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+    assert_eq!(back_res, result);
+  }
+
+  #[test]
+  fn picker_chrome_and_evidence_wire_frames_roundtrip() {
+    let hit: PickerHitTestRequest =
+      serde_json::from_value(serde_json::json!({ "x": 12.5, "y": 44.0, "page": "T1" })).unwrap();
+    assert_eq!(hit.page.as_deref(), Some("T1"));
+    assert!((hit.x - 12.5).abs() < f64::EPSILON);
+
+    let sel: PickerSelectRequest =
+      serde_json::from_value(serde_json::json!({ "x": 12.5, "y": 44.0, "index": 2 })).unwrap();
+    assert_eq!(sel.index, 2);
+    assert!(sel.page.is_none());
+
+    for raw in [
+      serde_json::json!({ "action": "navigate", "url": "https://example.com" }),
+      serde_json::json!({ "action": "back" }),
+      serde_json::json!({ "action": "forward", "page": "T2" }),
+      serde_json::json!({ "action": "reload" }),
+      serde_json::json!({ "action": "new_tab", "url": "https://example.com/2" }),
+      serde_json::json!({ "action": "close_tab" }),
+      serde_json::json!({ "action": "close_tab", "page": "T2" }),
+    ] {
+      let action: ChromeAction = serde_json::from_value(raw.clone()).unwrap();
+      assert_eq!(serde_json::to_value(&action).unwrap(), raw);
+    }
+
+    let sub_default: EvidenceSubscribeRequest = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert!(sub_default.console && sub_default.network && sub_default.navigation);
+    assert!(!sub_default.include_headers);
+    assert_eq!(sub_default.max_text_bytes, 4000);
+
+    let ev = ServerFrame::Event(Event {
+      id: 11,
+      payload: EventPayload::Evidence {
+        entry: EvidenceEntry::Network {
+          page: "P1".into(),
+          request_id: "req-1".into(),
+          ts_ms: 1_730_000_000_000,
+          method: "POST".into(),
+          url: "https://example.com/api".into(),
+          status: Some(201),
+          duration_ms: Some(45),
+          mime_type: Some("application/json".into()),
+          transfer_bytes: Some(512),
+          failure: None,
+          request_headers: vec![("accept".into(), "application/json".into())],
+          response_headers: Vec::new(),
+        },
+      },
+    });
+    let ev_wire = serde_json::to_value(&ev).unwrap();
+    assert_eq!(ev_wire["event"], "evidence");
+    assert_eq!(ev_wire["entry"]["kind"], "network");
+    assert!(ev_wire["entry"].get("response_headers").is_none());
+    let back: ServerFrame = serde_json::from_value(ev_wire).unwrap();
+    assert!(matches!(
+      back,
+      ServerFrame::Event(Event {
+        payload: EventPayload::Evidence {
+          entry: EvidenceEntry::Network { status: Some(201), .. }
+        },
+        ..
+      })
+    ));
   }
 }
