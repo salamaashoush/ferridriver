@@ -13,6 +13,7 @@ pub(crate) mod completions;
 pub(crate) mod config;
 pub(crate) mod ext;
 pub(crate) mod init;
+pub(crate) mod init_agents;
 pub(crate) mod install;
 pub(crate) mod instance;
 pub(crate) mod lifetime;

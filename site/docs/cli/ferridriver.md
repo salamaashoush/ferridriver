@@ -107,7 +107,8 @@ Shared by `test` and `bdd`:
 ## `ferridriver init`
 
 ```text
-ferridriver init [DIR] [--rust | [--ts] [--bdd]] [--config-format toml|yaml|json] [--force]
+ferridriver init [DIR] [--rust | [--ts] [--bdd]] [--agents [claude|cursor|codex|all]]
+                 [--config-format toml|yaml|json] [--force]
 ```
 
 Scaffolds a ready-to-run project in `DIR` (defaults to the current directory):
@@ -115,6 +116,7 @@ Scaffolds a ready-to-run project in `DIR` (defaults to the current directory):
 - **`--rust`**: writes `tests/e2e.rs` (`#[ferritest]` + `ferridriver_test::main!()`) and `ferridriver.toml`, and prints the `Cargo.toml` snippet. Auto-selected when `Cargo.toml` is present unless `--ts` or `--bdd` is passed; conflicts with `--ts` and `--bdd`.
 - **`--ts`** (alias `--js`): writes `ferridriver.toml`, `tests/example.spec.ts`, `tests/tsconfig.json`, and bundled `@ferridriver/*` `.d.ts` declarations (default when no `Cargo.toml` is present). Can be combined with `--bdd`.
 - **`--bdd`**: scaffolds `tests/features/example.feature` and `tests/steps/example.ts` for `ferridriver bdd`, along with `ferridriver.toml`, `tests/example.spec.ts`, `tests/tsconfig.json`, and bundled `@ferridriver/*` types. Can be combined with `--ts`.
+- **`--agents [TARGETS]`**: scaffolds Planner, Generator, and Healer agent definitions wired to Ferridriver's MCP workflow (`snapshot(interactive_only=true)`, `run_script(code_language="ts")`, offline `diagnostics(type="trace_inspect")`, and `ferridriver test`). Accepts `claude` (`.claude/agents/ferridriver-{planner,generator,healer}.md`), `cursor` (`.cursor/rules/ferridriver-agents.mdc`), `codex` (`AGENTS.ferridriver.md`), `all`, or a comma-separated list (for example `--agents claude,cursor`). Passing bare `--agents` defaults to `all`. Existing files are never overwritten unless `--force` is passed.
 - **`--force`**: overwrite existing files instead of skipping them.
 
 ## `ferridriver mcp`

@@ -8,6 +8,19 @@ use clap::Args;
 
 use super::browser::{BrowserArgs, TransportArgs};
 
+/// Target coding-agent platforms for `ferridriver init --agents`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, clap::ValueEnum)]
+pub(crate) enum AgentTarget {
+  /// Claude Code subagents under `.claude/agents/`.
+  Claude,
+  /// Cursor rules under `.cursor/rules/ferridriver-agents.mdc`.
+  Cursor,
+  /// Codex agent instructions (`AGENTS.ferridriver.md`).
+  Codex,
+  /// Scaffold definitions for Claude Code, Cursor, and Codex.
+  All,
+}
+
 #[expect(
   clippy::struct_excessive_bools,
   reason = "clap derives one independent `--flag` per bool; folding them into enums would change the command line"
@@ -36,6 +49,20 @@ pub(crate) struct InitArgs {
   /// Also scaffold a feature file and a step file for `ferridriver bdd`.
   #[arg(long, conflicts_with = "rust")]
   pub bdd: bool,
+
+  /// Scaffold Planner, Generator, and Healer agent definitions for `claude`,
+  /// `cursor`, `codex`, or `all`. Passing `--agents` with no value defaults to
+  /// `all`; pass a comma-separated list (for example `--agents claude,cursor`)
+  /// to select specific targets.
+  #[arg(
+    long,
+    value_name = "TARGETS",
+    num_args = 0..=1,
+    default_missing_value = "all",
+    value_delimiter = ',',
+    value_enum
+  )]
+  pub agents: Option<Vec<AgentTarget>>,
 
   /// Overwrite files that already exist. Without it, anything present is
   /// left alone and reported as skipped.
