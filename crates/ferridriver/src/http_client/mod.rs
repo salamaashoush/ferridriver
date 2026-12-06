@@ -68,6 +68,11 @@ pub struct HttpClientOptions {
   /// Custom root CA certificates (inline PEM strings or paths to PEM files)
   /// trusted in addition to the platform trust store.
   pub ca_certs: Vec<String>,
+  /// Optional RFC 9421 Web Bot Auth signer configuration. When set, outbound
+  /// requests whose origin matches [`crate::web_bot_auth::WebBotAuthConfig::origins`]
+  /// automatically carry `Signature-Agent`, `Signature-Input`, and `Signature`
+  /// headers. Requests to non-allowlisted origins never receive signatures.
+  pub web_bot_auth: Option<crate::web_bot_auth::WebBotAuthConfig>,
 }
 
 /// Live TLS settings (`client_certificates`, `ca_certs`) resolved from a
@@ -296,6 +301,14 @@ struct ResolvedDefaults {
   ctx_style: bool,
 }
 
+#[derive(Clone, Default)]
+enum ConfiguredSigner {
+  #[default]
+  None,
+  Ready(Arc<crate::web_bot_auth::WebBotAuthSigner>),
+  Invalid(String),
+}
+
 /// State owned by a standalone [`HttpClient`] (`request.newContext()` /
 /// `HttpClient::new`). Holds its own reqwest cookie jar, fixed options,
 /// credentials, and initial `storageState` origins.
@@ -314,6 +327,7 @@ struct StandaloneState {
   origins: Vec<crate::options::OriginState>,
   proxy: Option<ProxyConfig>,
   tls: tls_client::TlsConfig,
+  web_bot_auth: ConfiguredSigner,
 }
 
 /// State owned by a browser-context-bound [`HttpClient`] (`page.request` /
@@ -328,6 +342,7 @@ struct ContextBoundState {
   credentials: Option<LiveHttpCredentials>,
   proxy: Option<ContextProxy>,
   tls: Option<LiveTls>,
+  web_bot_auth: Option<Arc<crate::web_bot_auth::WebBotAuthSigner>>,
 }
 
 /// Discriminates standalone clients (own jar + fixed options) from
@@ -335,7 +350,7 @@ struct ContextBoundState {
 /// mode-specific invariants are enforced by the type system.
 #[derive(Clone)]
 enum ClientMode {
-  Standalone(StandaloneState),
+  Standalone(Box<StandaloneState>),
   ContextBound(ContextBoundState),
 }
 
@@ -449,8 +464,19 @@ impl HttpClient {
   /// Create a new standalone HTTP client (its own reqwest cookie jar).
   #[must_use]
   pub fn new(options: HttpClientOptions) -> Self {
+    let web_bot_auth = match options.web_bot_auth.as_ref() {
+      None => ConfiguredSigner::None,
+      Some(cfg) => match crate::web_bot_auth::WebBotAuthSigner::from_config(cfg) {
+        Ok(signer) => ConfiguredSigner::Ready(Arc::new(signer)),
+        Err(err) => ConfiguredSigner::Invalid(err.to_string()),
+      },
+    };
+    Self::from_options_and_signer(options, web_bot_auth)
+  }
+
+  fn from_options_and_signer(options: HttpClientOptions, web_bot_auth: ConfiguredSigner) -> Self {
     Self {
-      mode: ClientMode::Standalone(StandaloneState {
+      mode: ClientMode::Standalone(Box::new(StandaloneState {
         pool: ErasedClientPool::new(
           fetch::ClientPool::standalone(options.ignore_https_errors)
             .with_proxy(options.proxy.as_ref().map(ProxyConfig::transport)),
@@ -468,21 +494,22 @@ impl HttpClient {
           client_certificates: options.client_certificates,
           ca_certs: options.ca_certs,
         },
-      }),
+        web_bot_auth,
+      })),
       default_timeout: options.timeout.unwrap_or(Duration::from_secs(30)),
     }
   }
 
   /// Create a validated standalone HTTP client, optionally seeded from a
   /// `storageState`. Validates `options.proxy`, `options.client_certificates`,
-  /// and `options.ca_certs` up front so both the NAPI and `QuickJS` bindings
-  /// report the same error before any request runs.
+  /// `options.ca_certs`, and `options.web_bot_auth` up front so both the NAPI
+  /// and `QuickJS` bindings report the same error before any request runs.
   ///
   /// # Errors
   ///
-  /// Returns an error if `options.proxy`, `options.client_certificates`, or
-  /// `options.ca_certs` is invalid/unsupported, or if `storage_state` contains
-  /// a malformed cookie.
+  /// Returns an error if `options.proxy`, `options.client_certificates`,
+  /// `options.ca_certs`, or `options.web_bot_auth` is invalid/unsupported, or
+  /// if `storage_state` contains a malformed cookie.
   pub fn try_new(
     options: HttpClientOptions,
     storage_state: Option<crate::options::StorageState>,
@@ -491,7 +518,11 @@ impl HttpClient {
       proxy.validate()?;
     }
     tls_client::validate_tls_options(&options.client_certificates, &options.ca_certs)?;
-    let client = Self::new(options);
+    let web_bot_auth = match options.web_bot_auth.as_ref() {
+      None => ConfiguredSigner::None,
+      Some(cfg) => ConfiguredSigner::Ready(Arc::new(crate::web_bot_auth::WebBotAuthSigner::from_config(cfg)?)),
+    };
+    let client = Self::from_options_and_signer(options, web_bot_auth);
     match storage_state {
       Some(state) => client.with_storage_state(state),
       None => Ok(client),
@@ -561,6 +592,7 @@ impl HttpClient {
         credentials: None,
         proxy: None,
         tls: None,
+        web_bot_auth: None,
       }),
       default_timeout: Duration::from_secs(30),
     }
@@ -686,6 +718,35 @@ impl HttpClient {
     self
   }
 
+  /// Attach a pre-built RFC 9421 Web Bot Auth signer to this client.
+  ///
+  /// Outbound requests whose origin matches the signer's allowlist receive
+  /// fresh `Signature-Agent`, `Signature-Input`, and `Signature` headers;
+  /// requests to non-allowlisted origins (including cross-origin redirects)
+  /// never receive signatures.
+  #[must_use]
+  pub fn with_web_bot_auth(mut self, signer: Arc<crate::web_bot_auth::WebBotAuthSigner>) -> Self {
+    match &mut self.mode {
+      ClientMode::Standalone(standalone) => standalone.web_bot_auth = ConfiguredSigner::Ready(signer),
+      ClientMode::ContextBound(bound) => bound.web_bot_auth = Some(signer),
+    }
+    self
+  }
+
+  fn web_bot_auth_signer(&self) -> crate::error::Result<Option<Arc<crate::web_bot_auth::WebBotAuthSigner>>> {
+    match &self.mode {
+      ClientMode::Standalone(standalone) => match &standalone.web_bot_auth {
+        ConfiguredSigner::None => Ok(None),
+        ConfiguredSigner::Ready(signer) => Ok(Some(Arc::clone(signer))),
+        ConfiguredSigner::Invalid(message) => Err(crate::error::FerriError::invalid_argument(
+          "webBotAuth",
+          message.clone(),
+        )),
+      },
+      ClientMode::ContextBound(bound) => Ok(bound.web_bot_auth.as_ref().map(Arc::clone)),
+    }
+  }
+
   fn bridge(&self) -> Option<&Arc<dyn ContextBridge>> {
     match &self.mode {
       ClientMode::ContextBound(bound) => Some(&bound.bridge),
@@ -746,6 +807,14 @@ impl HttpClient {
   /// Send a prepared request over this client's transport pool.
   async fn send_prepared(&self, request: fetch::Request) -> crate::error::Result<fetch::Response> {
     let pool = self.transport_pool().await;
+    if let Some(signer) = self.web_bot_auth_signer()?
+      && request.redirect == RedirectMode::Follow
+      && request.max_redirects != Some(0)
+    {
+      return send_with_signed_redirects(&pool, self.bridge(), request, &signer)
+        .await
+        .map_err(|e| crate::error::FerriError::backend(e.to_string()));
+    }
     fetch::send(&pool, self.bridge(), request)
       .await
       .map_err(|e| crate::error::FerriError::backend(e.to_string()))
@@ -832,27 +901,34 @@ impl HttpClient {
     for (name, value) in request.headers {
       headers.set(&name, value);
     }
+    let signer = self
+      .web_bot_auth_signer()
+      .map_err(|e| fetch::FetchError::Bridge(e.to_string()))?;
+    if let Some(signer) = signer.as_deref() {
+      apply_web_bot_auth_headers(signer, &url, method.as_str(), &mut headers);
+    }
 
     let pool = self.transport_pool().await;
-    fetch::send(
-      &pool,
-      self.bridge(),
-      fetch::Request {
-        method,
-        url,
-        headers,
-        body: request.body,
-        redirect: request.redirect,
-        credentials: request.credentials,
-        max_redirects: None,
-        max_retries: 0,
-        timeout: request.timeout.unwrap_or(self.default_timeout),
-        ignore_https_errors: defaults.ignore_https_errors,
-        net_guard: request.net_guard,
-        challenge: None,
-      },
-    )
-    .await
+    let built = fetch::Request {
+      method,
+      url,
+      headers,
+      body: request.body,
+      redirect: request.redirect,
+      credentials: request.credentials,
+      max_redirects: None,
+      max_retries: 0,
+      timeout: request.timeout.unwrap_or(self.default_timeout),
+      ignore_https_errors: defaults.ignore_https_errors,
+      net_guard: request.net_guard,
+      challenge: None,
+    };
+    if let Some(signer) = signer.as_deref()
+      && built.redirect == RedirectMode::Follow
+    {
+      return send_with_signed_redirects(&pool, self.bridge(), built, signer).await;
+    }
+    fetch::send(&pool, self.bridge(), built).await
   }
 
   /// Lower the Playwright option bag into a [`fetch::Request`], resolving
@@ -883,6 +959,10 @@ impl HttpClient {
       for (k, v) in request_headers {
         headers.set(&k, v);
       }
+    }
+
+    if let Some(signer) = self.web_bot_auth_signer()? {
+      apply_web_bot_auth_headers(&signer, &request_url, method.as_str(), &mut headers);
     }
 
     // Read credentials once for both `send: 'always'` (applied after the
@@ -1243,5 +1323,132 @@ fn resolve_url(base_url: Option<&str>, url: &str) -> crate::error::Result<reqwes
         "invalid URL \"{url}\": no baseURL to resolve against"
       ))),
     },
+  }
+}
+
+fn strip_web_bot_auth_headers(headers: &mut fetch::Headers) {
+  let kept: Vec<(String, String)> = headers
+    .entries()
+    .iter()
+    .filter(|(name, _)| {
+      !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "signature-agent" | "signature-input" | "signature"
+      )
+    })
+    .cloned()
+    .collect();
+  *headers = fetch::Headers::from_pairs(kept);
+}
+
+fn apply_web_bot_auth_headers(
+  signer: &crate::web_bot_auth::WebBotAuthSigner,
+  url: &reqwest::Url,
+  method: &str,
+  headers: &mut fetch::Headers,
+) {
+  strip_web_bot_auth_headers(headers);
+  if let Some(signed) = signer.sign_request(url.as_str(), method) {
+    for (name, value) in signed.as_pairs() {
+      headers.set(name, value.to_owned());
+    }
+  }
+}
+
+fn is_redirect_status(status: u16) -> bool {
+  matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Step redirects manually when a [`crate::web_bot_auth::WebBotAuthSigner`] is
+/// active so each hop strips prior signature headers and only re-signs when the
+/// redirect target's origin is allowlisted (with a fresh `@authority`).
+async fn send_with_signed_redirects(
+  pool: &fetch::ClientPool,
+  bridge: Option<&Arc<dyn ContextBridge>>,
+  request: fetch::Request,
+  signer: &crate::web_bot_auth::WebBotAuthSigner,
+) -> Result<fetch::Response, fetch::FetchError> {
+  let max_hops = request.max_redirects.unwrap_or(20);
+  let mut current_url = request.url;
+  let mut current_method = request.method;
+  let mut current_headers = request.headers;
+  let mut body_bytes = request.body.collect().await?;
+  let credentials = request.credentials;
+  let max_retries = request.max_retries;
+  let timeout = request.timeout;
+  let ignore_https_errors = request.ignore_https_errors;
+  let net_guard = request.net_guard;
+  let challenge = request.challenge;
+
+  let mut hops: u32 = 0;
+  loop {
+    apply_web_bot_auth_headers(signer, &current_url, current_method.as_str(), &mut current_headers);
+    let hop_request = fetch::Request {
+      method: current_method.clone(),
+      url: current_url.clone(),
+      headers: current_headers.clone(),
+      body: fetch::Body::from_bytes(body_bytes.to_vec()),
+      redirect: RedirectMode::Manual,
+      credentials,
+      max_redirects: Some(0),
+      max_retries,
+      timeout,
+      ignore_https_errors,
+      net_guard: net_guard.clone(),
+      challenge: challenge.clone(),
+    };
+    let mut response = fetch::send(pool, bridge, hop_request).await?;
+    if !is_redirect_status(response.status) {
+      response.redirected = hops > 0;
+      response.unfollowed_redirect = false;
+      return Ok(response);
+    }
+
+    let Some(location) = response.headers.get("location") else {
+      response.redirected = hops > 0;
+      response.unfollowed_redirect = false;
+      return Ok(response);
+    };
+
+    if hops >= max_hops {
+      return Err(fetch::FetchError::Bridge(format!(
+        "too many redirects (exceeded {max_hops})"
+      )));
+    }
+    hops += 1;
+
+    let next_url = current_url
+      .join(location.trim())
+      .map_err(|e| fetch::FetchError::InvalidUrl(format!("invalid redirect location {location:?}: {e}")))?;
+
+    let cross_origin = current_url.origin() != next_url.origin();
+    let rewrite_to_get =
+      response.status == 303 || (matches!(response.status, 301 | 302) && current_method == reqwest::Method::POST);
+
+    let filtered: Vec<(String, String)> = current_headers
+      .entries()
+      .iter()
+      .filter(|(name, _)| {
+        let lower = name.to_ascii_lowercase();
+        if matches!(lower.as_str(), "signature-agent" | "signature-input" | "signature") {
+          return false;
+        }
+        if cross_origin && matches!(lower.as_str(), "authorization" | "cookie") {
+          return false;
+        }
+        if rewrite_to_get && matches!(lower.as_str(), "content-type" | "content-length") {
+          return false;
+        }
+        true
+      })
+      .cloned()
+      .collect();
+    current_headers = fetch::Headers::from_pairs(filtered);
+
+    if rewrite_to_get {
+      current_method = reqwest::Method::GET;
+      body_bytes = bytes::Bytes::new();
+    }
+    current_url = next_url;
   }
 }

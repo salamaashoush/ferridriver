@@ -43,6 +43,7 @@ pub mod mcp;
 pub mod navigation;
 pub mod secrets;
 pub mod test;
+pub mod web_bot_auth;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -106,6 +107,8 @@ pub struct FerridriverConfig {
   pub artifacts_max_bytes: Option<u64>,
   /// Values that must never reach a caller verbatim.
   pub secrets: SecretsConfig,
+  /// RFC 9421 Web Bot Auth request signing configuration (`[webBotAuth]`).
+  pub web_bot_auth: WebBotAuthFileConfig,
   /// Scripting-engine limits (per-call timeout, memory ceiling, console
   /// caps, session-VM pool).
   pub engine: EngineConfig,
@@ -491,6 +494,7 @@ pub use command_spec::{CommandOutput, CommandRun, CommandSpec, ResolvedCommand, 
 pub use extension_manifest::{ExtensionManifest, ExtensionProvides, ExtensionRequires};
 pub use navigation::NavigationPolicyConfig;
 pub use secrets::{ScopedSecretConfig, SecretsConfig};
+pub use web_bot_auth::WebBotAuthFileConfig;
 
 impl FerridriverConfig {
   /// Load the unified configuration by resolving the whole layer
@@ -670,6 +674,7 @@ impl FerridriverConfig {
           .map_err(|e| anyhow::anyhow!("[test] project '{}': {e}", project.name))?;
       }
     }
+    self.web_bot_auth.validate()?;
     Ok(())
   }
 }

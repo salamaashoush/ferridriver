@@ -756,3 +756,198 @@ gjMg2CrdQYuYwFFO9eABUL245gMCKPvarUWG5a1RIz6UZwu+ryLD8hrD
     ));
   }
 }
+
+#[cfg(test)]
+mod web_bot_auth_tests {
+  use std::fmt::Write as _;
+  use std::io::{Read, Write};
+  use std::net::TcpListener;
+  use std::sync::{Arc, Mutex};
+  use std::time::{SystemTime, UNIX_EPOCH};
+
+  use super::*;
+  use crate::web_bot_auth::{WebBotAuthConfig, WebBotAuthSigner, verify_request};
+
+  type CapturedHeaders = Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>;
+
+  fn spawn_header_capture_server(
+    handler: impl Fn(&str) -> (u16, Vec<(String, String)>, &'static str) + Send + Sync + 'static,
+  ) -> (String, String, CapturedHeaders) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let captured: CapturedHeaders = Arc::new(Mutex::new(Vec::new()));
+    let captured_bg = Arc::clone(&captured);
+    let handler = Arc::new(handler);
+
+    std::thread::spawn(move || {
+      for mut stream in listener.incoming().flatten() {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut buf = [0_u8; 8192];
+        let mut total = 0;
+        while total < buf.len() {
+          match stream.read(&mut buf[total..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+              total += n;
+              if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+              }
+            },
+          }
+        }
+        let raw = String::from_utf8_lossy(&buf[..total]);
+        let mut lines = raw.split("\r\n");
+        let req_line = lines.next().unwrap_or_default();
+        let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+        let mut headers = Vec::new();
+        for line in lines {
+          if line.is_empty() {
+            break;
+          }
+          if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+          }
+        }
+        captured_bg.lock().unwrap().push((path.to_owned(), headers));
+
+        let (status, resp_headers, body) = handler(path);
+        let mut resp = format!("HTTP/1.1 {status} OK\r\nContent-Length: {}\r\n", body.len());
+        for (k, v) in resp_headers {
+          let _ = write!(resp, "{k}: {v}\r\n");
+        }
+        resp.push_str("Connection: close\r\n\r\n");
+        resp.push_str(body);
+        let _ = stream.write_all(resp.as_bytes());
+      }
+    });
+
+    let authority = format!("127.0.0.1:{}", addr.port());
+    let base = format!("http://{authority}");
+    (base, authority, captured)
+  }
+
+  fn now_unix() -> u64 {
+    SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .expect("system time")
+      .as_secs()
+  }
+
+  #[tokio::test]
+  async fn signs_allowlisted_origin_and_omits_third_party_origins() {
+    let (allowed_base, allowed_authority, allowed_log) = spawn_header_capture_server(|_| (200, vec![], "ok"));
+    let (third_party_base, _third_party_authority, third_party_log) =
+      spawn_header_capture_server(|_| (200, vec![], "third-party"));
+
+    let kp = WebBotAuthSigner::generate_keypair().expect("generate keypair");
+    let client = HttpClient::try_new(
+      HttpClientOptions {
+        web_bot_auth: Some(WebBotAuthConfig {
+          private_key_pkcs8_pem: Some(kp.private_key_pkcs8_pem.clone()),
+          signature_agent: "https://agent.example.com/.well-known/http-message-signatures-directory".to_owned(),
+          origins: vec![allowed_base.clone()],
+          ..WebBotAuthConfig::default()
+        }),
+        ..HttpClientOptions::default()
+      },
+      None,
+    )
+    .expect("build signed client");
+
+    let resp = client.get(&format!("{allowed_base}/check")).await.expect("get allowed");
+    assert_eq!(resp.status(), 200);
+
+    {
+      let captured = allowed_log.lock().unwrap();
+      assert_eq!(captured.len(), 1);
+      let headers = &captured[0].1;
+      assert!(headers.iter().any(|(k, _)| k == "signature-agent"));
+      assert!(headers.iter().any(|(k, _)| k == "signature-input"));
+      assert!(headers.iter().any(|(k, _)| k == "signature"));
+      verify_request(&allowed_authority, headers, &kp.public_jwk, now_unix()).expect("verify signed HTTP request");
+    }
+
+    // Non-allowlisted third-party origin must NEVER receive signatures.
+    let resp = client
+      .get(&format!("{third_party_base}/pixel"))
+      .await
+      .expect("get third party");
+    assert_eq!(resp.status(), 200);
+
+    let captured = third_party_log.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    let headers = &captured[0].1;
+    assert!(!headers.iter().any(|(k, _)| k == "signature-agent"));
+    assert!(!headers.iter().any(|(k, _)| k == "signature-input"));
+    assert!(!headers.iter().any(|(k, _)| k == "signature"));
+  }
+
+  #[tokio::test]
+  async fn redirects_strip_signatures_off_allowlist_and_resign_on_allowlist() {
+    let (second_allowed_base, second_authority, second_log) = spawn_header_capture_server(|_| (200, vec![], "second"));
+    let (third_party_base, _third_authority, third_log) = spawn_header_capture_server(|_| (200, vec![], "third"));
+
+    let to_second = format!("{second_allowed_base}/landed");
+    let to_third = format!("{third_party_base}/leaked");
+    let (first_base, first_authority, first_log) = spawn_header_capture_server(move |path| match path {
+      "/to-second" => (302, vec![("Location".into(), to_second.clone())], ""),
+      "/to-third" => (302, vec![("Location".into(), to_third.clone())], ""),
+      _ => (200, vec![], "first"),
+    });
+
+    let kp = WebBotAuthSigner::generate_keypair().expect("generate keypair");
+    let client = HttpClient::try_new(
+      HttpClientOptions {
+        web_bot_auth: Some(WebBotAuthConfig {
+          private_key_pkcs8_pem: Some(kp.private_key_pkcs8_pem.clone()),
+          signature_agent: "https://agent.example.com/.well-known/http-message-signatures-directory".to_owned(),
+          origins: vec![first_base.clone(), second_allowed_base.clone()],
+          ..WebBotAuthConfig::default()
+        }),
+        ..HttpClientOptions::default()
+      },
+      None,
+    )
+    .expect("build client");
+
+    // Hop 1 (allowed) -> Hop 2 (allowed): both hops receive valid signatures for their own @authority.
+    let resp = client
+      .get(&format!("{first_base}/to-second"))
+      .await
+      .expect("redirect to second");
+    assert_eq!(resp.status(), 200);
+    assert!(resp.redirected());
+    assert_eq!(resp.text().unwrap(), "second");
+
+    let first_headers = first_log.lock().unwrap()[0].1.clone();
+    verify_request(&first_authority, &first_headers, &kp.public_jwk, now_unix()).expect("verify hop 1");
+    let second_headers = second_log.lock().unwrap()[0].1.clone();
+    verify_request(&second_authority, &second_headers, &kp.public_jwk, now_unix()).expect("verify hop 2");
+
+    // Hop 1 (allowed) -> Hop 2 (non-allowlisted): signature headers MUST be stripped before hitting third party.
+    let resp = client
+      .get(&format!("{first_base}/to-third"))
+      .await
+      .expect("redirect to third");
+    assert_eq!(resp.status(), 200);
+    assert!(resp.redirected());
+    assert_eq!(resp.text().unwrap(), "third");
+
+    let third_headers = third_log.lock().unwrap()[0].1.clone();
+    assert!(!third_headers.iter().any(|(k, _)| k == "signature-agent"));
+    assert!(!third_headers.iter().any(|(k, _)| k == "signature-input"));
+    assert!(!third_headers.iter().any(|(k, _)| k == "signature"));
+  }
+
+  #[test]
+  fn invalid_web_bot_auth_config_fails_eagerly_in_try_new() {
+    let bad = HttpClientOptions {
+      web_bot_auth: Some(WebBotAuthConfig {
+        signature_agent: "http://insecure.example.com/dir".to_owned(),
+        ..WebBotAuthConfig::default()
+      }),
+      ..HttpClientOptions::default()
+    };
+    assert!(HttpClient::try_new(bad, None).is_err());
+  }
+}

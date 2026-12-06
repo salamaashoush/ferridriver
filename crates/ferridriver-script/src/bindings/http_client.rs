@@ -294,6 +294,7 @@ fn new_api_context<'js>(
     proxy,
     client_certificates,
     ca_certs,
+    web_bot_auth: None,
   };
   let client = HttpClient::try_new(core, storage).into_js_with(ctx)?;
   Ok(HttpClientJs {
