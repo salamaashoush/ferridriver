@@ -26,6 +26,7 @@ pub(crate) mod suite;
 pub(crate) mod test;
 pub(crate) mod trace;
 pub(crate) mod upgrade;
+pub(crate) mod worker;
 
 use ferridriver_config::FerridriverConfig;
 
@@ -78,5 +79,6 @@ pub(crate) async fn dispatch(
     cli::Command::MergeReports(merge_args) => Box::pin(merge::run(config, merge_args)).await,
     cli::Command::Upgrade(upgrade_args) => Box::pin(upgrade::run(upgrade_args)).await,
     cli::Command::Completions(completions_args) => completions::run(&completions_args),
+    cli::Command::Worker(worker_args) => Box::pin(worker::run(config, worker_args)).await,
   }
 }

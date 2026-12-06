@@ -50,6 +50,7 @@ async-trait = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
 rustc-hash = "2"
+sha2 = { workspace = true }
 inventory = "0.3"
 dashmap = { workspace = true }
 libc = { workspace = true }
