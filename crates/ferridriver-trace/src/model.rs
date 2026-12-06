@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Where a trace's entries are read from.
 pub enum TraceSource {
@@ -114,10 +114,54 @@ impl TraceSource {
   }
 }
 
+/// Multi-locator metadata captured alongside an interaction action so a broken
+/// selector can be matched deterministically against a newer DOM snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LocatorBundle {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub role: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub name: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub label: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub test_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub placeholder: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub text: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub css: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub tag: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub landmark: Option<String>,
+}
+
+/// Compact structural fingerprint of a single DOM element for deterministic
+/// cross-run locator healing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DomFingerprint {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub aria_role: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub accessible_name: Option<String>,
+  #[serde(default)]
+  pub tag: String,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub attributes: BTreeMap<String, String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub ancestor_roles: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub sibling_index: Option<u32>,
+}
+
 /// One call recorded in the trace: a browser action, an expect, or a test
 /// step, assembled from its `before` / `input` / `after` lines.
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Action {
   pub call_id: String,
   pub parent_id: Option<String>,
@@ -135,6 +179,10 @@ pub struct Action {
   pub logs: Vec<String>,
   pub stack: Vec<StackFrame>,
   pub point: Option<(f64, f64)>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub locator_bundle: Option<LocatorBundle>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub dom_fingerprint: Option<DomFingerprint>,
 }
 
 impl Action {
@@ -142,6 +190,17 @@ impl Action {
   #[must_use]
   pub fn duration_ms(&self) -> Option<f64> {
     self.end_time.map(|end| (end - self.start_time).max(0.0))
+  }
+
+  /// Qualified API call name (for example `Locator.click` or `Expect.toHaveText`).
+  #[must_use]
+  pub fn api_name(&self) -> String {
+    match (self.class.is_empty(), self.method.is_empty()) {
+      (false, false) => format!("{}.{}", self.class, self.method),
+      (true, false) => self.method.clone(),
+      (false, true) => self.class.clone(),
+      (true, true) => self.title.clone(),
+    }
   }
 
   /// The target as the script wrote it (`getByRole('button', { name: 'Go' })`),
@@ -163,15 +222,15 @@ impl Action {
   }
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct ActionError {
   pub name: String,
   pub message: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Attachment {
   pub name: String,
   pub content_type: String,
@@ -181,8 +240,8 @@ pub struct Attachment {
   pub path: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct StackFrame {
   pub file: String,
   pub line: u32,
@@ -319,6 +378,9 @@ pub struct ContextEntry {
   pub screencast_frames: Vec<ScreencastFrame>,
   /// Pages seen in the trace, in first-seen order.
   pub pages: Vec<String>,
+  /// Page element fingerprints recorded for deterministic locator healing.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub page_elements: Vec<DomFingerprint>,
 }
 
 /// A whole trace: one entry per recorded context.
@@ -433,6 +495,14 @@ fn parse_context(prefix: &str, trace: &str) -> ContextEntry {
         if let Some(action) = action_mut(&actions, &mut ordered, &event) {
           apply_after(action, &event);
         }
+        if let Some(elements) = parse_dom_fingerprints(event.get("pageElements")) {
+          context.page_elements.extend(elements);
+        }
+      },
+      "page-elements" | "dom-fingerprints" => {
+        if let Some(elements) = parse_dom_fingerprints(event.get("elements").or_else(|| event.get("pageElements"))) {
+          context.page_elements.extend(elements);
+        }
       },
       "log" => {
         if let Some(action) = action_mut(&actions, &mut ordered, &event) {
@@ -492,6 +562,8 @@ fn parse_before(event: &serde_json::Value) -> Action {
     page_id: opt_string(event, "pageId"),
     start_time: number(event, "startTime"),
     stack: parse_stack(event.get("stack")),
+    locator_bundle: parse_locator_bundle(event.get("locatorBundle")),
+    dom_fingerprint: parse_dom_fingerprint(event.get("domFingerprint")),
     ..Action::default()
   }
 }
@@ -511,6 +583,12 @@ fn apply_after(action: &mut Action, event: &serde_json::Value) {
   if action.point.is_none() {
     action.point = parse_point(event);
   }
+  if action.locator_bundle.is_none() {
+    action.locator_bundle = parse_locator_bundle(event.get("locatorBundle"));
+  }
+  if action.dom_fingerprint.is_none() {
+    action.dom_fingerprint = parse_dom_fingerprint(event.get("domFingerprint"));
+  }
   for attachment in event
     .get("attachments")
     .and_then(serde_json::Value::as_array)
@@ -524,6 +602,18 @@ fn apply_after(action: &mut Action, event: &serde_json::Value) {
       path: opt_string(attachment, "path"),
     });
   }
+}
+
+fn parse_locator_bundle(value: Option<&serde_json::Value>) -> Option<LocatorBundle> {
+  serde_json::from_value(value?.clone()).ok()
+}
+
+fn parse_dom_fingerprint(value: Option<&serde_json::Value>) -> Option<DomFingerprint> {
+  serde_json::from_value(value?.clone()).ok()
+}
+
+fn parse_dom_fingerprints(value: Option<&serde_json::Value>) -> Option<Vec<DomFingerprint>> {
+  serde_json::from_value(value?.clone()).ok()
 }
 
 fn parse_point(event: &serde_json::Value) -> Option<(f64, f64)> {
@@ -877,5 +967,29 @@ mod tests {
     std::fs::write(&path, b"nope").expect("write");
     let error = TraceModel::load(&TraceSource::Dir(dir.path().to_path_buf())).expect_err("must fail");
     assert!(error.contains("no .trace stream"), "{error}");
+  }
+
+  #[test]
+  fn trace_stream_parses_optional_locator_bundle_and_page_elements() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let stream = concat!(
+      r#"{"version":8,"type":"context-options","origin":"library","browserName":"chromium","platform":"darwin","wallTime":1,"monotonicTime":0,"options":{}}"#,
+      "\n",
+      r##"{"type":"before","callId":"call@1","startTime":10,"class":"Locator","method":"click","title":"locator.click","params":{"selector":"#old-id"},"locatorBundle":{"role":"button","name":"Pay Now","testId":"pay-btn","css":"#old-id","landmark":"main"}}"##,
+      "\n",
+      r#"{"type":"after","callId":"call@1","endTime":50,"error":{"name":"TimeoutError","message":"locator not found"},"pageElements":[{"ariaRole":"button","accessibleName":"Pay Now","tag":"button","attributes":{"data-testid":"pay-btn"},"ancestorRoles":["main"],"siblingIndex":0}]}"#,
+      "\n",
+    );
+    std::fs::write(dir.path().join("trace.trace"), stream).expect("write");
+    let model = TraceModel::load(&TraceSource::Dir(dir.path().to_path_buf())).expect("model");
+    let ctx = &model.contexts[0];
+    let action = &ctx.actions[0];
+    assert_eq!(
+      action.locator_bundle.as_ref().and_then(|b| b.test_id.as_deref()),
+      Some("pay-btn")
+    );
+    assert_eq!(ctx.page_elements.len(), 1);
+    let candidates = crate::heal::rank_heal_candidates(action, &ctx.page_elements);
+    assert_eq!(candidates[0].locator, "getByTestId('pay-btn')");
   }
 }
