@@ -365,6 +365,8 @@ pub struct BrowserSectionConfig {
   pub instance_discover_command: Option<CommandSpec>,
   /// Cache TTL in seconds for command outputs (default: 300).
   pub command_cache_ttl: Option<u64>,
+  /// Browser navigation egress policy (`[browser.policy]`).
+  pub policy: Option<crate::navigation::NavigationPolicyConfig>,
 }
 
 /// Borrowed view of a section's instance-routing config, so one

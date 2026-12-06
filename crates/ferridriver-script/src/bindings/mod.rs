@@ -56,6 +56,7 @@ pub mod network;
 pub mod page;
 pub mod registry;
 pub mod runtime;
+pub mod secrets;
 pub mod sidecars;
 pub mod test;
 pub mod test_debug;
@@ -98,6 +99,7 @@ pub use mouse::MouseJs;
 pub use network::{RequestJs, ResponseJs, RouteJs, WebSocketJs};
 pub use page::PageJs;
 pub use registry::{CollectedAllow, CollectedTool, ScriptAttachment, tools_len, tools_snapshot};
+pub use secrets::SecretsJs;
 pub use sidecars::{SidecarJs, SidecarPool, SidecarsJs, install_sidecars, sidecar_pool};
 pub use test::{
   CollectedAnnotation, CollectedFileConfigure, CollectedFileUse, CollectedFixture, CollectedSuite, CollectedTest,
@@ -136,6 +138,7 @@ pub fn define_classes(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   Class::<KeyboardJs>::define(&g)?;
   Class::<MouseJs>::define(&g)?;
   Class::<ArtifactsJs>::define(&g)?;
+  Class::<SecretsJs>::define(&g)?;
   Class::<JSHandleJs>::define(&g)?;
   Class::<ElementHandleJs>::define(&g)?;
   // Playwright page-network `Request`/`Response` are NOT globalised
@@ -299,5 +302,22 @@ pub fn install_artifacts(ctx: &Ctx<'_>, sandbox: Arc<crate::output_dir::OutputDi
   let js_art = Class::instance(ctx.clone(), ArtifactsJs::new(sandbox))?;
   ctx.globals().set("artifacts", js_art)?;
   crate::bindings::runtime::mirror_global(ctx, "artifacts")?;
+  Ok(())
+}
+
+/// Install the `secrets` global — blind origin-scoped secret injection
+/// (`secrets.fill(selector, name)` and `secrets.list()`).
+///
+/// # Errors
+///
+/// When creating the `Secrets` instance or setting the global fails.
+pub fn install_secrets(
+  ctx: &Ctx<'_>,
+  store: Arc<ferridriver::secret_fill::ScopedSecretStore>,
+  page: Option<Arc<ferridriver::Page>>,
+) -> rquickjs::Result<()> {
+  let js_secrets = Class::instance(ctx.clone(), SecretsJs::new(store, page))?;
+  ctx.globals().set("secrets", js_secrets)?;
+  crate::bindings::runtime::mirror_global(ctx, "secrets")?;
   Ok(())
 }

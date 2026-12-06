@@ -114,7 +114,19 @@ await page.webmcp.callTool("subscribe", { email: "ada@example.com" });
 The MCP server exposes two dedicated tools (`webmcp_tools` and `webmcp_call`) and automatically appends a `### WebMCP tools` section to `navigate` and tab-switching `page` responses whenever the main frame registers tools.
 
 - **`webmcp_tools`** lists tools across all frames with schemas, annotations, and owning frames.
-- **`webmcp_call`** invokes a tool by `name` and `input`, with optional `frame` disambiguation and `timeout` cancellation.
+- **`webmcp_call`** invokes a tool by `name` and `input`, with optional `frame` disambiguation, `timeout` cancellation, and `confirmation_token` approval for consequential actions.
+
+### Consequential tool confirmation (`confirmConsequential`)
+
+WebMCP tools that perform side effects (such as payments or destructive mutations) declare `annotations.consequential = true`. Enable `[mcp] confirmConsequential = true` (enabled automatically under `[mcp] sandbox = "strict"`) to require explicit two-step confirmation before `webmcp_call` executes them:
+
+```toml title="ferridriver.toml"
+[mcp]
+confirmConsequential = true
+```
+
+1. The first `webmcp_call` without `confirmation_token` does not execute the page tool. Instead it returns a structured `confirmation_required` payload containing the tool name, origin, input payload, and a short-lived single-use HMAC-SHA256 `confirmationToken` bound to `(session, tool, canonical_input_hash, expiry)`.
+2. After approval, re-call `webmcp_call` with the exact same `name`, `input`, and `confirmation_token`. The server verifies the HMAC binding, consumes the single-use token (rejecting replays or modified inputs), and executes the tool.
 
 See [MCP Tools Reference](/mcp/tools#webmcp-2) for full parameter details.
 

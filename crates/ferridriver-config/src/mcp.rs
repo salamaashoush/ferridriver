@@ -83,6 +83,11 @@ pub struct McpConfig {
   /// otherwise.
   #[serde(alias = "frame_untrusted")]
   pub frame_untrusted: Option<bool>,
+  /// Require explicit single-use confirmation tokens before invoking a
+  /// `WebMCP` tool annotated with `consequential = true`. Defaults to `true`
+  /// under `sandbox = "strict"`, `false` otherwise.
+  #[serde(alias = "confirm_consequential")]
+  pub confirm_consequential: Option<bool>,
 
   // -- runtime fields (not deserialized) --
   /// Cached command outputs (populated at runtime).
@@ -194,6 +199,9 @@ pub struct BrowserConfig {
   /// Defaults for instances not listed in `instances`.
   #[serde(alias = "default_instance")]
   pub default_instance: Option<InstanceConfig>,
+  /// Browser navigation egress policy (`[mcp.browser.policy]`), overriding
+  /// top-level `[browser.policy]` when set.
+  pub policy: Option<crate::navigation::NavigationPolicyConfig>,
   /// The top-level `[browser]` registry, copied in when the document is
   /// resolved so this section can fall back to it. Not a user-writable key
   /// here: it is declared once at the top level.
@@ -527,6 +535,26 @@ impl McpConfig {
   #[must_use]
   pub fn frame_untrusted(&self) -> bool {
     self.frame_untrusted.unwrap_or_else(|| self.strict_sandbox())
+  }
+
+  /// Whether `WebMCP` tools annotated `consequential = true` require explicit
+  /// single-use confirmation before execution. Defaults to `true` when strict
+  /// sandbox is active.
+  #[must_use]
+  pub fn confirm_consequential(&self) -> bool {
+    self.confirm_consequential.unwrap_or_else(|| self.strict_sandbox())
+  }
+
+  /// Effective browser navigation egress policy (`[mcp.browser.policy]`
+  /// overriding `[browser.policy]`), or `None` when no policy is configured.
+  #[must_use]
+  pub fn navigation_policy(&self) -> Option<ferridriver::navigation_policy::NavigationPolicy> {
+    self
+      .browser
+      .policy
+      .as_ref()
+      .or_else(|| self.browser.global_browser.as_ref().and_then(|g| g.policy.as_ref()))
+      .map(crate::navigation::NavigationPolicyConfig::to_policy)
   }
 
   /// Resolve final server instructions, blending defaults with

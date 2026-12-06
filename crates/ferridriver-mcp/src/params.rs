@@ -609,6 +609,12 @@ pub struct WebMcpCallParams {
     description = "Milliseconds before the call is canceled in the page. Default: the page's default timeout; 0 waits without limit."
   )]
   pub timeout: Option<u64>,
+  #[schemars(
+    description = "Single-use confirmation token returned by a prior `confirmation_required` challenge \
+    when calling a WebMCP tool annotated `consequential: true`."
+  )]
+  #[serde(default)]
+  pub confirmation_token: Option<String>,
   #[serde(flatten)]
   pub session: SessionParam,
 }

@@ -59,6 +59,13 @@ pub struct McpServer {
   /// Resolved once at construction: reading a dotenv file per tool call
   /// would put a filesystem read on every response's hot path.
   pub(crate) secrets: ferridriver::response::Secrets,
+  /// Redactor built from `config.scoped_secrets()` so blind-injected scoped
+  /// secrets are always redacted even when a custom `McpServerConfig` only
+  /// overrides `scoped_secrets()`.
+  pub(crate) scoped_secrets_redactor: ferridriver::response::Secrets,
+  /// Single-use HMAC-SHA256 confirmation token gate for consequential `WebMCP`
+  /// tools.
+  pub(crate) confirmation_gate: Arc<crate::tools::webmcp::ConfirmationGate>,
   /// All live script sessions: one persistent `QuickJS` VM + its
   /// session-scoped `vars` + the browser generation it was built
   /// against, per session name, behind one lock each. Shared by
@@ -206,7 +213,13 @@ impl McpServer {
     // Scripting engine + artifacts. The artifacts needs an existing canonical
     // directory; we create the configured root up front and log (not panic)
     // if initialisation fails so the rest of the server still works.
-    let script_engine = Arc::new(ferridriver_script::ScriptEngine::new(config.script_engine_config()));
+    let mut engine_cfg = config.script_engine_config();
+    let scoped_secrets = config.scoped_secrets();
+    if engine_cfg.scoped_secrets.is_empty() && !scoped_secrets.is_empty() {
+      engine_cfg.scoped_secrets = Arc::clone(&scoped_secrets);
+    }
+    let scoped_secrets_redactor = engine_cfg.scoped_secrets.to_redactor();
+    let script_engine = Arc::new(ferridriver_script::ScriptEngine::new(engine_cfg));
     let sessions = Arc::new(ferridriver_script::SessionTable::new(
       script_engine.config().max_session_vms,
       script_engine.config().session_idle_ttl,
@@ -263,6 +276,8 @@ impl McpServer {
       artifacts_dir,
       artifacts_budget,
       secrets,
+      scoped_secrets_redactor,
+      confirmation_gate: Arc::new(crate::tools::webmcp::ConfirmationGate::new()),
       sessions,
       script_caps: ferridriver_script::ScriptCaps::default(),
       extension_registry: Arc::new(arc_swap::ArcSwap::from_pointee(LoadedExtensions::default())),

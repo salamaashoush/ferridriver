@@ -142,8 +142,44 @@ The active policy follows the running handler: nested tool calls and concurrent 
 ### What `allow.net` does not cover
 
 :::warning Scope of `allow.net`
-`allow.net` governs runner-side HTTP via `ctx.request` and `ctx.fetch` only. Browser navigation via `page` and `context` is deliberately ungated so automation tools can navigate freely. Handler contexts do expose `ctx.fs`, and there is no per-tool `allow.fs` capability because filesystem permissions are configured realm-wide via `[scripting.permissions]` in `ferridriver.toml`.
+`allow.net` governs runner-side HTTP via `ctx.request` and `ctx.fetch` only. To restrict browser navigations, configure `[browser.policy]` below. Handler contexts do expose `ctx.fs`, and there is no per-tool `allow.fs` capability because filesystem permissions are configured realm-wide via `[scripting.permissions]` in `ferridriver.toml`.
 :::
+
+## Browser navigation egress policy (`[browser.policy]`)
+
+Configure `[browser.policy]` (or `[mcp.browser.policy]` for MCP-only overrides) in `ferridriver.toml` to restrict which URLs the browser may navigate to via MCP `navigate` and `page(action = "new")`:
+
+```toml title="ferridriver.toml"
+[browser.policy]
+allowNavigate = ["example.com", "*.example.com", "api.partner.io:8443"]
+denyNavigate = ["admin.example.com"]
+blockPrivateNetworks = true
+allowSchemes = ["http", "https"]
+```
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `allowNavigate` | `[]` | Exact hosts, subdomain wildcards (`*.example.com`), `host:port`, or URL/path globs. Empty allows all non-denied hosts. |
+| `denyNavigate` | `[]` | Patterns that are always rejected. Takes precedence over `allowNavigate`. |
+| `blockPrivateNetworks` | `false` | Blocks loopback (`127.0.0.0/8`, `::1`), RFC 1918, CGNAT (`100.64.0.0/10`), link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), IPv6 ULA (`fc00::/7`), IPv4-mapped IPv6 (`::ffff:0:0/96`), NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`), and `localhost` / `*.localhost`. Performs async DNS resolution to defend against DNS rebinding. |
+| `allowSchemes` | `["http", "https"]` | Permitted URL schemes (`about:blank` is always allowed for initial blank tab creation). |
+
+## Origin-scoped blind secret injection (`[secrets.scoped]` and `secrets.fill`)
+
+To fill credentials into web pages without exposing plaintext values to scripts or LLM context, declare origin-scoped secrets under `[secrets.scoped.<NAME>]`:
+
+```toml title="ferridriver.toml"
+[secrets.scoped.APP_PASSWORD]
+env = "APP_PASSWORD"
+origins = ["https://app.example.com", "https://*.example.com"]
+```
+
+Inside `run_script`, the `secrets` global exposes two safe methods:
+
+- **`await secrets.fill(selector, name)`** — verifies that `page.url()` matches one of the secret's `origins`, confirms the target element is not inside a cross-origin iframe (checking the element's owning frame origin as well), and fills the element without returning plaintext.
+- **`secrets.list()`** — returns `{ name, origins }[]` metadata only (never secret values).
+
+Every resolved scoped secret value is automatically registered with the output redactor so console logs, errors, and MCP responses never leak plaintext.
 
 ## Auditing loaded capabilities
 

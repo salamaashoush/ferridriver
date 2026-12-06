@@ -54,6 +54,23 @@ impl McpServer {
       );
     }
 
+    if self.config.navigation_policy().is_some() {
+      out.push_str(
+        "\n\n== NAVIGATION EGRESS POLICY ==\n\
+         Browser navigations (`navigate`, `page(action='new')`) are restricted by `[browser.policy]` \
+         scheme, allow/deny host, and private-network rules.",
+      );
+    }
+
+    if self.config.confirm_consequential() {
+      out.push_str(
+        "\n\n== WEBMCP CONSEQUENTIAL CONFIRMATION ==\n\
+         Calling a WebMCP tool annotated `consequential: true` returns a `confirmation_required` \
+         challenge with a single-use `confirmationToken`. Re-invoke `webmcp_call` with the exact \
+         same tool name, input, and `confirmation_token` only after explicit approval.",
+      );
+    }
+
     if self.config.remote_artifacts() {
       if self.artifacts_dir.is_some() {
         out.push_str(
@@ -676,6 +693,22 @@ impl McpServer {
     f(context).await
   }
 
+  /// Redact all declared and scoped secret values from a string.
+  pub(crate) fn redact_str(&self, input: &str) -> String {
+    let first = self.secrets.redact(input);
+    if self.scoped_secrets_redactor.is_empty() {
+      first.into_owned()
+    } else {
+      self.scoped_secrets_redactor.redact(&first).into_owned()
+    }
+  }
+
+  /// Redact all declared and scoped secret values in a JSON document.
+  pub(crate) fn redact_json(&self, value: &mut serde_json::Value) {
+    self.secrets.redact_json(value);
+    self.scoped_secrets_redactor.redact_json(value);
+  }
+
   /// A text content block with declared secrets redacted.
   ///
   /// Tools build their replies through this rather than `ContentBlock::text`
@@ -683,7 +716,8 @@ impl McpServer {
   /// a page's own text (an evaluated value, a snapshot, a search hit) is a
   /// routine place for a credential to surface.
   pub(crate) fn text(&self, body: impl Into<String>) -> ContentBlock {
-    ContentBlock::text(self.secrets.redact(&body.into()).into_owned())
+    let raw = body.into();
+    ContentBlock::text(self.redact_str(&raw))
   }
 
   /// A success reply carrying one redacted text block.
