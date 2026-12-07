@@ -5,7 +5,7 @@ description: Reference for @ferridriver/node (NAPI-RS for Node and Bun), @ferrid
 
 # TypeScript API reference
 
-Ferridriver exposes three TypeScript packages at `v0.8.1`, each targeting a specific workflow:
+Ferridriver exposes three TypeScript packages at `v0.9.0`, each targeting a specific workflow:
 
 | Package | Where it runs | Purpose |
 |---------|---------------|---------|

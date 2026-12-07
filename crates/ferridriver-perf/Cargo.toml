@@ -23,7 +23,7 @@ regex = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-ferridriver = { workspace = true }
+ferridriver = { path = "../ferridriver" }
 flate2 = { workspace = true }
 tokio = { workspace = true }
 

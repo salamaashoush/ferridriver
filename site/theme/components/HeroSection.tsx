@@ -43,7 +43,7 @@ export function HeroSection() {
         <div className="fd-hero-copy">
           <Link href="/changelog" className="fd-status-pill">
             <span className="fd-status-dot" aria-hidden="true" />
-            <span className="fd-status-version">v0.8.1</span>
+            <span className="fd-status-version">v0.9.0</span>
             <span className="fd-status-sep" aria-hidden="true">
               ·
             </span>

@@ -13,7 +13,7 @@ or add it to `Cargo.toml`:
 
 ```toml
 [dev-dependencies]
-ferridriver-test = "0.8"
+ferridriver-test = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [[test]]
@@ -451,7 +451,7 @@ the harness in the same crate by making its dependencies host-only:
 
 ```toml
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-ferridriver-test = "0.8"
+ferridriver-test = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 ```
 

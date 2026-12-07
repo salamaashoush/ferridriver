@@ -29,7 +29,7 @@
 
   <rect x="76" y="72" width="370" height="36" rx="18" fill="#151820" stroke="#dea584" stroke-opacity="0.32"/>
   <circle cx="100" cy="90" r="4.5" fill="#dea584"/>
-  <text x="116" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="600" fill="#dea584">v0.8.1 · SINGLE BINARY · ZERO NODE</text>
+  <text x="116" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="600" fill="#dea584">v0.9.0 · SINGLE BINARY · ZERO NODE</text>
 
   <!-- Large geometric emblem on right -->
   <g transform="translate(852, 134) scale(5.9)">

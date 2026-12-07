@@ -318,7 +318,7 @@ ferridriver merge-reports blobs/ --reporter html --reporter junit=test-results/j
 ferridriver upgrade [--check] [--canary | --stable] [--tag TAG] [--force]
 ```
 
-Downloads and replaces the running `ferridriver` binary in place from GitHub Releases. Use `--check` to inspect available updates without modifying disk, `--canary` to track builds from `main`, `--stable` to return to tagged releases, or `--tag v0.8.1` to pin a specific version.
+Downloads and replaces the running `ferridriver` binary in place from GitHub Releases. Use `--check` to inspect available updates without modifying disk, `--canary` to track builds from `main`, `--stable` to return to tagged releases, or `--tag v0.9.0` to pin a specific version.
 
 ## `ferridriver completions`
 

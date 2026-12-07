@@ -98,8 +98,8 @@ path = "tests/bdd.rs"
 harness = false
 
 [dev-dependencies]
-ferridriver-bdd  = "0.8"
-ferridriver-test = "0.8"
+ferridriver-bdd  = "0.9"
+ferridriver-test = "0.9"
 ```
 
 ```bash title="terminal"

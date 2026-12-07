@@ -70,7 +70,7 @@ name = "e2e"
 harness = false
 
 [dev-dependencies]
-ferridriver-test = "0.8"
+ferridriver-test = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 ```
 

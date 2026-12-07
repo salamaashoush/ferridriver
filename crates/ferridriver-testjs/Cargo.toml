@@ -2,7 +2,11 @@
 name = "ferridriver-testjs"
 version.workspace = true
 edition.workspace = true
-license = "MIT"
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "TypeScript test-file front-end for the ferridriver test runner (QuickJS-native)"
 
 [dependencies]

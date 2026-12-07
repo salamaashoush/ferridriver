@@ -18,7 +18,7 @@ Add `ferridriver-test` to `[dev-dependencies]` and declare a `harness = false` i
 
 ```toml title="Cargo.toml"
 [dev-dependencies]
-ferridriver-test = "0.8"
+ferridriver-test = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [[test]]
@@ -390,7 +390,7 @@ A CSR app (Leptos CSR, Dioxus Web, Yew) compiles for `wasm32-unknown-unknown`, w
 
 ```toml title="Cargo.toml"
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-ferridriver-test = { version = "0.8", features = ["ui-server"] }
+ferridriver-test = { version = "0.9", features = ["ui-server"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 

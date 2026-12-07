@@ -1,6 +1,6 @@
 {
   "name": "playwright-bdd",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "description": "Type declarations for ferridriver's built-in `playwright-bdd` v7/v8 runtime",
   "license": "MIT",
   "types": "./index.d.ts",
@@ -10,7 +10,7 @@
     }
   },
   "peerDependencies": {
-    "@ferridriver/test": "0.8.1"
+    "@ferridriver/test": "0.9.0"
   },
   "files": [
     "index.d.ts"
