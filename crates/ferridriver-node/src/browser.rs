@@ -194,7 +194,7 @@ impl Browser {
     strictSelectors?: boolean;
     timezoneId?: string;
     userAgent?: string;
-    viewport?: { width: number; height: number };
+    viewport?: { width: number; height: number } | 'maximized';
     /**
      * Set to `true` to opt out of viewport emulation entirely —
      * equivalent to Playwright's `viewport: null`. napi-rs cannot

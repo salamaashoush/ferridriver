@@ -16,10 +16,14 @@ pub(crate) fn action_log_line(msg: &str) -> String {
   let Some((_, after)) = msg.split_once("error:not") else {
     return msg.strip_prefix("backend error: ").unwrap_or(msg).to_string();
   };
-  let state: String = after.chars().take_while(char::is_ascii_alphanumeric).collect();
+  let state: String = after
+    .chars()
+    .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+    .collect();
   match state.as_str() {
     "inviewport" => "element is outside of the viewport".to_string(),
     "connected" => "element is not attached to the DOM".to_string(),
+    "non-inert" => "element is inert".to_string(),
     _ => format!("element is not {state}"),
   }
 }
@@ -196,4 +200,24 @@ pub(crate) fn is_retryable_action_error(msg: &str) -> bool {
     // re-resolving until its deadline (Playwright retries the pointer
     // action on `hitTargetDescription` the same way).
     || msg.contains("intercepts pointer events")
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn action_log_line_formats_non_inert_as_inert_and_retries() {
+    assert_eq!(action_log_line("error:notnon-inert"), "element is inert");
+    assert!(is_retryable_action_error("backend error: error:notnon-inert"));
+    assert_eq!(action_log_line("error:notvisible"), "element is not visible");
+    assert_eq!(
+      action_log_line("error:notconnected"),
+      "element is not attached to the DOM"
+    );
+    assert_eq!(
+      action_log_line("error:notinviewport"),
+      "element is outside of the viewport"
+    );
+  }
 }

@@ -5,10 +5,30 @@
 //! listeners. Created via `browser.newBrowserCDPSession()` or
 //! `browserContext.newCDPSession(page)`; Chromium-only.
 
+use std::time::Duration;
+
 use napi::Result;
 use napi_derive::napi;
 
 use crate::error::IntoNapi;
+
+/// Options for `CDPSession.send(method, params?, options?)`.
+#[napi(object, object_to_js = false)]
+#[derive(Default)]
+pub struct CdpSendOptions {
+  pub timeout: Option<f64>,
+  #[napi(ts_type = "AbortSignal")]
+  pub signal: Option<crate::abort::Signal>,
+}
+crate::abort::signalled!(CdpSendOptions);
+
+fn lower_cdp_send_options(mut options: Option<CdpSendOptions>) -> ferridriver::CdpSendOptions {
+  let signal = crate::abort::take(&mut options);
+  let timeout = options
+    .and_then(|o| o.timeout)
+    .map(|ms| Duration::from_millis(crate::types::f64_to_u64(ms)));
+  ferridriver::CdpSendOptions { timeout, signal }
+}
 
 type EventTsfn =
   napi::threadsafe_function::ThreadsafeFunction<serde_json::Value, (), serde_json::Value, napi::Status, false, true, 0>;
@@ -37,15 +57,25 @@ impl CDPSession {
   reason = "napi-derive takes JS strings, functions and option bags only by value"
 )]
 impl CDPSession {
-  /// Playwright: `cdpSession.send(method, params?)`. Sends a raw
+  /// Playwright: `cdpSession.send(method, params?, options?)`. Sends a raw
   /// protocol command on this session and resolves with the result.
-  #[napi(ts_args_type = "method: string, params?: object", ts_return_type = "Promise<any>")]
-  pub async fn send(&self, method: String, params: Option<serde_json::Value>) -> Result<serde_json::Value> {
+  #[napi(
+    ts_args_type = "method: string, params?: object, options?: { timeout?: number, signal?: AbortSignal }",
+    ts_return_type = "Promise<any>"
+  )]
+  pub async fn send(
+    &self,
+    method: String,
+    params: Option<serde_json::Value>,
+    options: Option<CdpSendOptions>,
+  ) -> Result<serde_json::Value> {
+    let send_opts = lower_cdp_send_options(options);
     self
       .inner
-      .send(
+      .send_with_options(
         &method,
         params.unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new())),
+        send_opts,
       )
       .await
       .into_napi()
@@ -124,5 +154,24 @@ impl CDPSession {
     };
     self.listeners.record(event, id, fn_ref);
     Ok(())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn lower_cdp_send_options_maps_timeout_and_defaults() {
+    let default = lower_cdp_send_options(None);
+    assert!(default.timeout.is_none());
+    assert!(default.signal.is_none());
+
+    let opts = lower_cdp_send_options(Some(CdpSendOptions {
+      timeout: Some(250.0),
+      signal: None,
+    }));
+    assert_eq!(opts.timeout, Some(Duration::from_millis(250)));
+    assert!(opts.signal.is_none());
   }
 }

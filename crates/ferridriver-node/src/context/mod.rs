@@ -6,8 +6,9 @@ mod options;
 use events::build_context_event_callback;
 pub(crate) use events::{BindingSourceJs, ContextEventArg};
 pub(crate) use options::{
-  NapiBrowserContextOptions, NapiHttpCredentialsInput, NapiProxyConfig, NapiStorageState, NapiStorageStateOptions,
-  NapiViewportSize, RecordVideoOptionsJs, cookie_urls, http_credentials_list, resolve_storage_state_input,
+  NapiBrowserContextOptions, NapiHttpCredentialsInput, NapiNewPageOptions, NapiProxyConfig, NapiStorageState,
+  NapiStorageStateOptions, NapiViewportSize, RecordVideoOptionsJs, cookie_urls, http_credentials_list,
+  resolve_storage_state_input,
 };
 
 use crate::error::IntoNapi;
@@ -132,9 +133,16 @@ impl BrowserContext {
   }
 
   /// Create a new page in this context.
-  #[napi(ts_return_type = "Promise<Page>")]
-  pub async fn new_page(&self) -> Result<crate::identity::PageObject> {
-    let page = Box::pin(self.inner.new_page()).await.into_napi()?;
+  /// Playwright: `browserContext.newPage(options?: { background?: boolean }): Promise<Page>`.
+  #[napi(
+    ts_args_type = "options?: { background?: boolean }",
+    ts_return_type = "Promise<Page>"
+  )]
+  pub async fn new_page(&self, options: Option<NapiNewPageOptions>) -> Result<crate::identity::PageObject> {
+    let opts = ferridriver::options::NewPageOptions {
+      background: options.and_then(|o| o.background).unwrap_or(false),
+    };
+    let page = Box::pin(self.inner.new_page_with_options(opts)).await.into_napi()?;
     Ok(crate::identity::PageObject(page))
   }
 

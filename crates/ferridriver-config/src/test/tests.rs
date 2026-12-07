@@ -342,6 +342,39 @@ mod use_options_tests {
       panic!("expected explicit viewport")
     };
     assert_eq!((size.width, size.height), (412, 823));
+
+    let maximized: super::BrowserConfig = serde_json::from_value(serde_json::json!({"viewport":"maximized"})).unwrap();
+    assert!(maximized.viewport_maximized);
+    assert!(matches!(
+      maximized.viewport,
+      Some(crate::browser::ViewportOverride::Disabled)
+    ));
+    assert_eq!(
+      maximized.viewport_option(),
+      ferridriver::options::ViewportOption::Maximized
+    );
+    let serialized = serde_json::to_value(&maximized).unwrap();
+    assert_eq!(serialized.get("viewport"), Some(&serde_json::json!("maximized")));
+
+    let use_max = config(
+      r#"
+        [browser.use]
+        viewport = "maximized"
+      "#,
+    );
+    assert!(use_max.browser.use_options.viewport_maximized);
+    assert_eq!(
+      use_max.browser.viewport_option(),
+      ferridriver::options::ViewportOption::Maximized
+    );
+    assert_eq!(
+      serde_json::to_value(&use_max.browser.use_options)
+        .unwrap()
+        .get("viewport"),
+      Some(&serde_json::json!("maximized"))
+    );
+
+    assert!(serde_json::from_value::<super::BrowserConfig>(serde_json::json!({"viewport":"fullscreen"})).is_err());
   }
 
   use super::{ProjectConfig, TestConfig};

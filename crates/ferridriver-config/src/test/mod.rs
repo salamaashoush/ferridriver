@@ -559,6 +559,7 @@ fn merge_project_browser(base: &mut BrowserConfig, pb: &BrowserConfig) {
   }
   if let Some(ref vp) = pb.viewport {
     base.viewport = Some(vp.clone());
+    base.viewport_maximized = pb.viewport_maximized;
   }
   if let Some(slow_mo) = pb.slow_mo {
     base.slow_mo = Some(slow_mo);
@@ -582,6 +583,7 @@ fn merge_device_and_runner_keys(base: &mut ContextConfig, overlay: &ContextConfi
   }
   if overlay.viewport.is_some() {
     base.viewport.clone_from(&overlay.viewport);
+    base.viewport_maximized = overlay.viewport_maximized;
   }
   if overlay.screen.is_some() {
     base.screen.clone_from(&overlay.screen);

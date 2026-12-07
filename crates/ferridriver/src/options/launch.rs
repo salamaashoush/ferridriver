@@ -250,11 +250,17 @@ pub struct ConnectOptions {
 
 /// Connect-over-CDP options bag for `browserType.connectOverCDP(endpointURL, options)`.
 /// Chromium-only.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConnectOverCdpOptions {
   pub headers: Option<rustc_hash::FxHashMap<String, String>>,
   pub slow_mo: Option<u64>,
   pub timeout: Option<u64>,
+  /// Base directory for artifacts (traces, downloads) on the attached browser.
+  pub artifacts_dir: Option<std::path::PathBuf>,
+  /// Skip intrusive default overrides (default media emulation, download
+  /// behavior) on existing default contexts while keeping focus emulation
+  /// enabled (Playwright #44101).
+  pub no_defaults: bool,
 }
 
 /// Persistent-context launch options bag for
@@ -339,6 +345,8 @@ pub struct LaunchPlan {
   pub connection_headers: Option<rustc_hash::FxHashMap<String, String>>,
   pub auto_connect: Option<AutoConnectOptions>,
   pub default_viewport: Option<ViewportConfig>,
+  /// Launch with `--start-maximized` on Chromium and skip `--window-size`.
+  pub maximized_viewport: bool,
   pub slow_mo: Option<u64>,
   pub timeout: Option<u64>,
   pub downloads_path: Option<std::path::PathBuf>,
@@ -350,6 +358,9 @@ pub struct LaunchPlan {
   pub firefox_user_prefs: Option<rustc_hash::FxHashMap<String, serde_json::Value>>,
   pub proxy: Option<ProxyConfig>,
   pub traces_dir: Option<std::path::PathBuf>,
+  /// Skip intrusive default overrides on existing default contexts while
+  /// keeping focus emulation enabled (`connectOverCDP({ noDefaults: true })`).
+  pub no_defaults: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -373,6 +384,7 @@ impl Default for LaunchPlan {
       connection_headers: None,
       auto_connect: None,
       default_viewport: Some(ViewportConfig::default()),
+      maximized_viewport: false,
       slow_mo: None,
       timeout: None,
       downloads_path: None,
@@ -384,6 +396,7 @@ impl Default for LaunchPlan {
       firefox_user_prefs: None,
       proxy: None,
       traces_dir: None,
+      no_defaults: false,
     }
   }
 }
@@ -421,6 +434,7 @@ impl LaunchPlan {
       connection_headers: None,
       auto_connect: None,
       default_viewport: Some(ViewportConfig::default()),
+      maximized_viewport: false,
       slow_mo: opts.slow_mo,
       timeout: opts.timeout,
       downloads_path: opts.downloads_path,
@@ -432,6 +446,7 @@ impl LaunchPlan {
       firefox_user_prefs: opts.firefox_user_prefs,
       proxy: opts.proxy,
       traces_dir: opts.traces_dir,
+      no_defaults: false,
     }
   }
 
@@ -606,5 +621,29 @@ mod url_resolution_tests {
       "https://example.com"
     );
     assert_eq!(construct_url_with_base(base, "http://["), "http://[");
+  }
+}
+
+#[cfg(test)]
+mod connect_over_cdp_tests {
+  use super::{ConnectOverCdpOptions, LaunchPlan};
+
+  #[test]
+  fn connect_over_cdp_options_defaults_and_fields() {
+    let default = ConnectOverCdpOptions::default();
+    assert!(default.artifacts_dir.is_none());
+    assert!(!default.no_defaults);
+
+    let opts = ConnectOverCdpOptions {
+      artifacts_dir: Some(std::path::PathBuf::from("/tmp/artifacts")),
+      no_defaults: true,
+      ..ConnectOverCdpOptions::default()
+    };
+    assert_eq!(opts.artifacts_dir, Some(std::path::PathBuf::from("/tmp/artifacts")));
+    assert!(opts.no_defaults);
+
+    let plan = LaunchPlan::default();
+    assert!(!plan.no_defaults);
+    assert!(!plan.maximized_viewport);
   }
 }

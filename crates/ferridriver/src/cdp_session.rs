@@ -16,11 +16,25 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use rustc_hash::FxHashMap;
 
+use crate::abort::AbortSignal;
 use crate::backend::cdp::transport::CdpTransport;
 use crate::error::{FerriError, Result};
+
+/// Per-command options for [`CdpSession::send_with_options`].
+///
+/// Mirrors Playwright's `cdpSession.send(method, params?, options?: { timeout?: number; signal?: AbortSignal })`.
+#[derive(Debug, Clone, Default)]
+pub struct CdpSendOptions {
+  /// Maximum time to wait for the protocol reply. `None` or [`Duration::ZERO`]
+  /// waits without an extra per-command timeout.
+  pub timeout: Option<Duration>,
+  /// Optional cancellation signal; aborts the wait with [`FerriError::Aborted`].
+  pub signal: Option<AbortSignal>,
+}
 
 /// Callback invoked with a protocol event's `params` object.
 pub type CdpEventCallback = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
@@ -124,16 +138,34 @@ impl CdpSession {
   ///
   /// Errors if the session was detached or the protocol reports an error.
   pub async fn send(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+    self.send_with_options(method, params, CdpSendOptions::default()).await
+  }
+
+  /// Send a raw protocol command on this session with optional per-command
+  /// timeout and cancellation signal. Playwright:
+  /// `cdpSession.send(method, params?, options?: { timeout?: number; signal?: AbortSignal })`.
+  ///
+  /// # Errors
+  ///
+  /// Errors if the session was detached, the abort signal fired, the timeout
+  /// elapsed, or the protocol reports an error.
+  pub async fn send_with_options(
+    &self,
+    method: &str,
+    params: serde_json::Value,
+    options: CdpSendOptions,
+  ) -> Result<serde_json::Value> {
     if self.inner.detached.load(Ordering::SeqCst) {
       return Err(FerriError::target_closed(Some(
         "Session already detached. Most likely the page has been closed.".to_string(),
       )));
     }
-    self
+    let signal = options.signal.or_else(crate::abort::current);
+    let fut = self
       .inner
       .transport
-      .send_command(Some(&self.inner.session_id), method, &params)
-      .await
+      .send_command(Some(&self.inner.session_id), method, &params);
+    race_cdp_send(method, options.timeout, signal, fut).await
   }
 
   /// Detach the session. Playwright: `cdpSession.detach()` —
@@ -304,5 +336,118 @@ fn dispatch(inner: &SessionInner, event: &serde_json::Value) {
   }
   for cb in wildcard_cbs {
     cb(serde_json::json!({ "method": method, "params": params.clone() }));
+  }
+}
+
+/// Race a CDP command future against an optional per-command timeout and
+/// optional [`AbortSignal`]. Pre-aborted signals fail immediately without
+/// polling `fut`.
+async fn race_cdp_send<T>(
+  method: &str,
+  timeout: Option<Duration>,
+  signal: Option<AbortSignal>,
+  fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+  if let Some(ref sig) = signal
+    && sig.is_aborted()
+  {
+    return Err(sig.error());
+  }
+  let timed = async {
+    match timeout.filter(|d| !d.is_zero()) {
+      Some(duration) => {
+        let timeout_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        tokio::time::timeout(duration, fut)
+          .await
+          .map_err(|_| FerriError::timeout(format!("cdpSession.send({method})"), timeout_ms))?
+      },
+      None => fut.await,
+    }
+  };
+  match signal {
+    Some(sig) => {
+      tokio::select! {
+        biased;
+        result = timed => result,
+        () = sig.aborted() => Err(sig.error()),
+      }
+    },
+    None => timed.await,
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[tokio::test]
+  async fn race_cdp_send_resolves_when_command_completes_before_timeout() {
+    let res = race_cdp_send("Runtime.evaluate", Some(Duration::from_secs(1)), None, async {
+      Ok::<_, FerriError>(serde_json::json!({ "ok": true }))
+    })
+    .await
+    .unwrap();
+    assert_eq!(res, serde_json::json!({ "ok": true }));
+  }
+
+  #[tokio::test]
+  async fn race_cdp_send_times_out_when_deadline_elapses() {
+    let err = race_cdp_send(
+      "Page.navigate",
+      Some(Duration::from_millis(15)),
+      None,
+      std::future::pending::<Result<serde_json::Value>>(),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.is_timeout_error(), "expected timeout error, got {err:?}");
+    assert!(err.to_string().contains("Page.navigate"));
+  }
+
+  #[tokio::test]
+  async fn race_cdp_send_zero_timeout_does_not_expire_immediately() {
+    let res = race_cdp_send("Browser.getVersion", Some(Duration::ZERO), None, async {
+      tokio::time::sleep(Duration::from_millis(5)).await;
+      Ok::<_, FerriError>(42)
+    })
+    .await
+    .unwrap();
+    assert_eq!(res, 42);
+  }
+
+  #[tokio::test]
+  async fn race_cdp_send_refuses_already_aborted_signal_without_running_future() {
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran_inner = Arc::clone(&ran);
+    let signal = AbortSignal::refused("already cancelled");
+    let err = race_cdp_send("DOM.getDocument", None, Some(signal), async move {
+      ran_inner.store(true, Ordering::SeqCst);
+      Ok::<_, FerriError>(())
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err.name(), "AbortError");
+    assert_eq!(err.to_string(), crate::abort::ABORTED);
+    assert!(!ran.load(Ordering::SeqCst));
+  }
+
+  #[tokio::test]
+  async fn race_cdp_send_aborts_in_flight_command_when_signal_fires() {
+    let signal = AbortSignal::new();
+    let aborter = signal.clone();
+    tokio::spawn(async move {
+      tokio::time::sleep(Duration::from_millis(10)).await;
+      aborter.abort("user aborted");
+    });
+    let err = race_cdp_send(
+      "Runtime.evaluate",
+      Some(Duration::from_secs(5)),
+      Some(signal),
+      std::future::pending::<Result<serde_json::Value>>(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.name(), "AbortError");
+    assert_eq!(err.to_string(), "user aborted");
   }
 }

@@ -419,4 +419,9 @@ pub struct ConnectOverCdpOptions {
   pub headers: Option<crate::types::HashMap<String, String>>,
   pub slow_mo: Option<u32>,
   pub timeout: Option<u32>,
+  /// Base directory for traces and downloads on the attached browser.
+  pub artifacts_dir: Option<String>,
+  /// Skip intrusive default overrides on existing default contexts while
+  /// keeping focus emulation enabled (Playwright #44101).
+  pub no_defaults: Option<bool>,
 }

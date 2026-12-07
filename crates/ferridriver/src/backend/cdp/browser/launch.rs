@@ -184,11 +184,13 @@ impl CdpBrowser {
     let transport = Arc::new(Box::pin(ws::WsTransport::connect_with_headers(ws_url, &FxHashMap::default())).await?);
     let attached_targets: AttachedTargets = Arc::new(std::sync::Mutex::new(FxHashMap::default()));
     let spares = Arc::new(recycle::Spares::default());
+    let network_registry = Arc::new(ContextNetworkRegistry::default());
     let headful = false;
     let headful_flag = Arc::new(std::sync::atomic::AtomicBool::new(headful));
     let (popup_taps, create_ledger, attach_tasks, popups) = Self::spawn_attach_listener(
       &transport,
       &downloads_dir,
+      &network_registry,
       &attached_targets,
       &spares,
       headful_flag,
@@ -224,6 +226,7 @@ impl CdpBrowser {
     Ok((
       Self {
         transport,
+        network_registry,
         downloads_dir,
         child: Arc::new(tokio::sync::Mutex::new(None)),
         attached_targets,
@@ -231,6 +234,7 @@ impl CdpBrowser {
         isolated_contexts: true,
         flavor,
         headful,
+        default_overrides: DefaultOverrides::Apply,
         front_tab: Arc::default(),
         spares,
         attach_tasks: Arc::new(attach_tasks),
@@ -254,6 +258,7 @@ impl CdpBrowser {
     transport: &Arc<CdpTransport>,
     targets: &[ferridriver_cdp_proto::target::TargetInfo],
     attached: &mut FxHashMap<String, Option<String>>,
+    no_defaults: bool,
   ) -> Result<bool> {
     let created = created_browser_contexts(transport).await?;
     for target in targets {
@@ -278,6 +283,7 @@ impl CdpBrowser {
         false,
         None,
         CdpFlavor::Chromium,
+        no_defaults,
       ))
       .await?;
       attached.insert(target_id, sid);
@@ -311,6 +317,7 @@ impl CdpBrowser {
     transport: &Arc<CdpTransport>,
     create_ledger: &Arc<CreateLedger>,
     attached: &mut FxHashMap<String, Option<String>>,
+    no_defaults: bool,
   ) -> Result<()> {
     // Same ledger bracket as `new_page` — auto-attach is armed, so
     // this created target must not be mistaken for a noopener popup.
@@ -325,6 +332,7 @@ impl CdpBrowser {
           browser_context_id: None,
           width: None,
           height: None,
+          background: None,
         },
       )
       .await;
@@ -365,6 +373,7 @@ impl CdpBrowser {
       false,
       None,
       CdpFlavor::Chromium,
+      no_defaults,
     ))
     .await?;
     let _ = transport
@@ -378,7 +387,16 @@ impl CdpBrowser {
   }
 
   pub(crate) async fn connect_with_headers(ws_url: &str, headers: &FxHashMap<String, String>) -> Result<Self> {
-    Self::connect_opening(ws_url, headers, true).await
+    Self::connect_with_options(ws_url, headers, None, false).await
+  }
+
+  pub(crate) async fn connect_with_options(
+    ws_url: &str,
+    headers: &FxHashMap<String, String>,
+    downloads_path: Option<&std::path::Path>,
+    no_defaults: bool,
+  ) -> Result<Self> {
+    Self::connect_opening(ws_url, headers, true, downloads_path, no_defaults).await
   }
 
   /// Connect, and with `open_default_page` give a browser with no page a
@@ -389,14 +407,20 @@ impl CdpBrowser {
     ws_url: &str,
     headers: &FxHashMap<String, String>,
     open_default_page: bool,
+    downloads_path: Option<&std::path::Path>,
+    no_defaults: bool,
   ) -> Result<Self> {
     let transport = Arc::new(Box::pin(ws::WsTransport::connect_with_headers(ws_url, headers)).await?);
 
-    // Capture product version for `browser.version()` — same handshake
-    // Playwright's CRBrowser.connect does.
-    let version_resp = transport
-      .send(None, &ferridriver_cdp_proto::browser::GetVersion {})
-      .await?;
+    // Capture product version for `browser.version()` and enable target discovery
+    // in one pipelined RTT (CDP executes root commands in FIFO order).
+    let (version_resp, _) = tokio::try_join!(
+      transport.send(None, &ferridriver_cdp_proto::browser::GetVersion {}),
+      transport.send(
+        None,
+        &ferridriver_cdp_proto::target::SetDiscoverTargets { discover: true },
+      ),
+    )?;
     let version: Arc<str> = if version_resp.product.is_empty() {
       Arc::from("Unknown")
     } else {
@@ -405,20 +429,15 @@ impl CdpBrowser {
     let headful = !version.starts_with("HeadlessChrome");
     let isolated_contexts = !version_resp.user_agent.contains("Android");
 
-    transport
-      .send(
-        None,
-        &ferridriver_cdp_proto::target::SetDiscoverTargets { discover: true },
-      )
-      .await?;
-
-    let downloads_dir = new_downloads_dir()?;
+    let downloads_dir = downloads_dir_for(downloads_path)?;
     let attached_targets: AttachedTargets = Arc::new(std::sync::Mutex::new(FxHashMap::default()));
     let spares = Arc::new(recycle::Spares::default());
+    let network_registry = Arc::new(ContextNetworkRegistry::default());
     let headful_flag = Arc::new(std::sync::atomic::AtomicBool::new(headful));
     let (popup_taps, create_ledger, attach_tasks, popups) = Self::spawn_attach_listener(
       &transport,
       &downloads_dir,
+      &network_registry,
       &attached_targets,
       &spares,
       headful_flag,
@@ -426,29 +445,27 @@ impl CdpBrowser {
     );
 
     // CDP can emit attachedToTarget before setAutoAttach replies. The
-    // listener must already own its tap or paused startup targets are lost.
-    transport
-      .send(
+    // listener already owns its tap; pipeline setAutoAttach and getTargets in
+    // one RTT so attach-time discovery pays one round trip instead of two.
+    let (_, result) = tokio::try_join!(
+      transport.send(
         None,
         &ferridriver_cdp_proto::target::SetAutoAttach {
           auto_attach: true,
           wait_for_debugger_on_start: true,
           flatten: Some(true),
         },
-      )
-      .await?;
-
-    // Find existing page targets
-    let result = transport
-      .send(None, &ferridriver_cdp_proto::target::GetTargets {})
-      .await?;
+      ),
+      transport.send(None, &ferridriver_cdp_proto::target::GetTargets {}),
+    )?;
 
     let mut attached = FxHashMap::default();
-    let found_page = Self::attach_first_existing_page(&transport, &result.target_infos, &mut attached).await?;
+    let found_page =
+      Self::attach_first_existing_page(&transport, &result.target_infos, &mut attached, no_defaults).await?;
 
     // If no existing page, create one
     if !found_page && open_default_page {
-      Self::open_blank_page(&transport, &create_ledger, &mut attached).await?;
+      Self::open_blank_page(&transport, &create_ledger, &mut attached, no_defaults).await?;
     }
 
     // Hand the targets discovered above to the shared cache the attach
@@ -459,6 +476,7 @@ impl CdpBrowser {
 
     Ok(Self {
       transport,
+      network_registry,
       downloads_dir,
       child: Arc::new(tokio::sync::Mutex::new(None)),
       attached_targets,
@@ -466,6 +484,7 @@ impl CdpBrowser {
       isolated_contexts,
       flavor: CdpFlavor::Chromium,
       headful,
+      default_overrides: DefaultOverrides::from_no_defaults(no_defaults),
       front_tab: Arc::default(),
       spares,
       attach_tasks: Arc::new(attach_tasks),

@@ -522,6 +522,7 @@ impl JsBrowserContextOptions {
     let viewport = match self.viewport {
       None => fo::ViewportOption::Default,
       Some(serde_json::Value::Null) => fo::ViewportOption::Null,
+      Some(serde_json::Value::String(ref s)) if s == "maximized" => fo::ViewportOption::Maximized,
       Some(v) => {
         let parsed: Result<JsViewportSize, _> = serde_json::from_value(v);
         match parsed {

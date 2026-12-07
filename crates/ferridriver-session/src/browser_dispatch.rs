@@ -143,7 +143,7 @@ impl BrowserDispatcher {
         &self.screencasts,
       )),
       EMULATION_SET_VERB => {
-        let result = crate::emulation::set(&self.browser, context, args).await;
+        let result = Box::pin(crate::emulation::set(&self.browser, context, args)).await;
         json(result.and_then(|r| to_json(&r)))
       },
       PICKER_HIT_TEST_VERB => {

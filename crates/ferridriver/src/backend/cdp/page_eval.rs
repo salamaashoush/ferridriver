@@ -85,6 +85,9 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Browser.setDownloadBehavior`, the target has closed, or the command
   /// outlives its time budget.
   pub async fn enable_download_behavior(&self) -> Result<()> {
+    if self.no_defaults {
+      return Ok(());
+    }
     if self
       .download_behavior_enabled
       .swap(true, std::sync::atomic::Ordering::Relaxed)

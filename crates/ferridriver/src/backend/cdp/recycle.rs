@@ -301,6 +301,7 @@ impl CdpBrowser {
   /// Returns the disposal's error when a proxied or connection-routed
   /// context had to be disposed synchronously.
   pub async fn retire_context(&self, browser_context_id: &str, origins: &[String], hints: RetireHints) -> Result<()> {
+    self.network_registry.clear_context(browser_context_id);
     // A context on a connection of its own goes with that connection.
     if lock(&self.spares.proxied).contains(browser_context_id) || self.routes_context(browser_context_id) {
       return self.dispose_context(browser_context_id).await;

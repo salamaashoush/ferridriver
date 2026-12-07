@@ -226,13 +226,18 @@ impl PageRegistries {
         .await?;
     }
     let routes = {
-      let mut guard = self.routes.write().await;
-      match guard.get_mut(composite) {
-        Some(entries) => {
-          entries.retain(crate::route::RegisteredRoute::live);
-          entries.clone()
-        },
-        None => Vec::new(),
+      let has_routes = self.routes.read().await.contains_key(composite);
+      if has_routes {
+        let mut guard = self.routes.write().await;
+        match guard.get_mut(composite) {
+          Some(entries) => {
+            entries.retain(crate::route::RegisteredRoute::live);
+            entries.clone()
+          },
+          None => Vec::new(),
+        }
+      } else {
+        Vec::new()
       }
     };
     for registration in routes {
@@ -270,7 +275,7 @@ pub(super) fn effective_viewport(
     return plan_viewport;
   };
   match opts.viewport {
-    crate::options::ViewportOption::Null => None,
+    crate::options::ViewportOption::Null | crate::options::ViewportOption::Maximized => None,
     crate::options::ViewportOption::Size { .. } => opts.resolved_viewport(),
     crate::options::ViewportOption::Default => plan_viewport,
   }

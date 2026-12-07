@@ -519,7 +519,7 @@ impl Locator {
           let fd = page.injected_script().await?;
           let state_raw = el
             .call_js_fn_value(&format!(
-              "function() {{ return {fd}.checkElementStates(this, ['visible', 'enabled']); }}"
+              "function() {{ return {fd}.checkElementStates(this, ['visible', 'enabled', 'non-inert']); }}"
             ))
             .await?
             .and_then(|v| v.as_str().map(std::string::ToString::to_string))
