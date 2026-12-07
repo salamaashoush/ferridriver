@@ -675,7 +675,8 @@ fn document_reporter(
     "html" => {
       let mut reporter = html::HtmlReporter::new(out("report.html"))
         .with_merge_files(base::bool_option(opts, "html", "mergeFiles"))
-        .with_only_failures(base::bool_option(opts, "html", "onlyFailures"));
+        .with_only_failures(base::bool_option(opts, "html", "onlyFailures"))
+        .with_no_copy_prompt(base::bool_option(opts, "html", "noCopyPrompt"));
       if let Some(open) = base::str_option(opts, "open") {
         reporter = reporter.with_open_mode(html::OpenMode::parse(&open));
       }
@@ -911,5 +912,32 @@ mod tests {
     let html_text = std::fs::read_to_string(dir.path().join("report.html")).expect("html");
     assert!(!html_text.contains("passing test"), "{html_text}");
     assert!(html_text.contains("failing test"), "{html_text}");
+  }
+
+  #[tokio::test]
+  async fn html_reporter_parses_camel_and_snake_no_copy_prompt() {
+    for key in ["noCopyPrompt", "no_copy_prompt"] {
+      let dir = tempfile::tempdir().expect("tempdir");
+      let cfg = TestConfig {
+        output_dir: dir.path().to_path_buf(),
+        ..TestConfig::default()
+      };
+      let mut opts = BTreeMap::new();
+      opts.insert(key.into(), serde_json::json!(true));
+      let mut set = create_reporters_mode(
+        &[ReporterConfig {
+          name: "html".into(),
+          options: opts,
+        }],
+        &cfg,
+        ReporterMode::Merge,
+      );
+      set.finalize().await;
+      let html_text = std::fs::read_to_string(dir.path().join("report.html")).expect("html");
+      assert!(
+        html_text.contains("\"no_copy_prompt\":true"),
+        "option `{key}` should serialize no_copy_prompt:true"
+      );
+    }
   }
 }
