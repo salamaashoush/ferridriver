@@ -94,6 +94,12 @@ impl BrowserContext {
     crate::clock::Clock::wrap(self.inner.clone())
   }
 
+  /// Playwright: `browserContext.debugger` — programmatic stepping debugger (1.59).
+  #[napi(getter)]
+  pub fn debugger(&self) -> crate::debugger::ContextDebugger {
+    crate::debugger::ContextDebugger::wrap(self.inner.debugger())
+  }
+
   /// Playwright: `browserContext.credentials` — the virtual WebAuthn
   /// authenticator.
   #[napi(getter)]

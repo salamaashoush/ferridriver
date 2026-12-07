@@ -327,6 +327,7 @@ fn lower_connect_over_cdp_options(opts: ConnectOverCdpOptions) -> core_opts::Con
     timeout: opts.timeout.map(u64::from),
     artifacts_dir: opts.artifacts_dir.map(std::path::PathBuf::from),
     no_defaults: opts.no_defaults.unwrap_or(false),
+    is_local: opts.is_local,
   }
 }
 
@@ -393,6 +394,7 @@ mod tests {
     let default = lower_connect_over_cdp_options(ConnectOverCdpOptions::default());
     assert!(default.artifacts_dir.is_none());
     assert!(!default.no_defaults);
+    assert!(default.is_local.is_none());
 
     let custom = lower_connect_over_cdp_options(ConnectOverCdpOptions {
       headers: None,
@@ -400,6 +402,7 @@ mod tests {
       timeout: Some(5000),
       artifacts_dir: Some("/tmp/pw-artifacts".into()),
       no_defaults: Some(true),
+      is_local: Some(true),
     });
     assert_eq!(custom.slow_mo, Some(25));
     assert_eq!(custom.timeout, Some(5000));
@@ -408,5 +411,6 @@ mod tests {
       Some(std::path::PathBuf::from("/tmp/pw-artifacts"))
     );
     assert!(custom.no_defaults);
+    assert_eq!(custom.is_local, Some(true));
   }
 }

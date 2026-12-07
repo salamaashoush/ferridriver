@@ -64,6 +64,13 @@ crate::bindings::macros::qjs_impl! {
     crate::bindings::clock::ClockJs::new(Arc::clone(&self.inner))
   }
 
+  /// `context.debugger` — Playwright 1.59 programmatic stepping debugger.
+  #[qjs(get, rename = "debugger")]
+  #[must_use]
+  pub fn debugger(&self) -> crate::bindings::debugger::DebuggerJs {
+    crate::bindings::debugger::DebuggerJs::new(self.inner.debugger())
+  }
+
   /// `context.credentials` — the virtual WebAuthn authenticator.
   #[qjs(get, rename = "credentials")]
   #[must_use]

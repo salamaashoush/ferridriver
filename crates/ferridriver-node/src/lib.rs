@@ -24,6 +24,7 @@ mod console_message;
 mod context;
 mod coverage;
 mod credentials;
+mod debugger;
 mod devices;
 mod dialog;
 mod disposable;

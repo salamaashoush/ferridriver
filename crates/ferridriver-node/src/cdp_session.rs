@@ -30,8 +30,29 @@ fn lower_cdp_send_options(mut options: Option<CdpSendOptions>) -> ferridriver::C
   ferridriver::CdpSendOptions { timeout, signal }
 }
 
+/// Cross-thread payload handed to `CDPSession` JS event listeners.
+///
+/// Protocol events and wildcard `'event'` listeners deliver JSON payloads;
+/// `'close'` delivers the live [`CDPSession`] wrapper (matching Playwright 1.59).
+pub enum CdpEventArg {
+  Json(serde_json::Value),
+  Session(ferridriver::CdpSession),
+}
+
+#[expect(unsafe_code, reason = "napi-rs declares ToNapiValue::to_napi_value unsafe")]
+impl napi::bindgen_prelude::ToNapiValue for CdpEventArg {
+  unsafe fn to_napi_value(env: napi::sys::napi_env, val: Self) -> napi::Result<napi::sys::napi_value> {
+    match val {
+      // SAFETY: `env` is the live environment napi-rs handed this conversion.
+      Self::Json(value) => unsafe { serde_json::Value::to_napi_value(env, value) },
+      // SAFETY: `env` is the live environment napi-rs handed this conversion.
+      Self::Session(session) => unsafe { CDPSession::to_napi_value(env, CDPSession::wrap(session)) },
+    }
+  }
+}
+
 type EventTsfn =
-  napi::threadsafe_function::ThreadsafeFunction<serde_json::Value, (), serde_json::Value, napi::Status, false, true, 0>;
+  napi::threadsafe_function::ThreadsafeFunction<CdpEventArg, (), CdpEventArg, napi::Status, false, true, 0>;
 
 /// Raw CDP session attached to a page target or the browser target.
 #[napi]
@@ -39,7 +60,7 @@ pub struct CDPSession {
   inner: ferridriver::CdpSession,
   /// Listener-id registry so `off(event, listener)` can match the JS
   /// function by identity (`env.strict_equals`), like `page.off`.
-  listeners: crate::emitter::ListenerRegistry<serde_json::Value, ferridriver::cdp_session::CdpListenerId>,
+  listeners: crate::emitter::ListenerRegistry<CdpEventArg, ferridriver::cdp_session::CdpListenerId>,
 }
 
 impl CDPSession {
@@ -88,36 +109,29 @@ impl CDPSession {
     self.inner.detach().await.into_napi()
   }
 
-  /// Register a protocol-event listener. The listener receives the
-  /// event's `params` object; the special event name `'event'` receives
-  /// every event as `{ method, params }` (Playwright wildcard).
-  #[napi(ts_args_type = "event: string, listener: (params: any) => void")]
-  pub fn on(
-    &self,
-    event: String,
-    listener: napi::bindgen_prelude::Function<'static, serde_json::Value, ()>,
-  ) -> Result<()> {
+  /// Register a protocol-event or lifecycle listener. `'close'` fires once
+  /// with the session when detached/closed; `'event'` is the lazy wildcard
+  /// receiving `{ method, params }`; any other name listens for that CDP
+  /// method's `params`.
+  #[napi(ts_args_type = "event: 'close' | 'event' | string, listener: (arg: any) => void")]
+  pub fn on(&self, event: String, listener: napi::bindgen_prelude::Function<'static, CdpEventArg, ()>) -> Result<()> {
     self.register(&event, &listener, false)
   }
 
   /// One-shot variant of [`Self::on`].
-  #[napi(ts_args_type = "event: string, listener: (params: any) => void")]
-  pub fn once(
-    &self,
-    event: String,
-    listener: napi::bindgen_prelude::Function<'static, serde_json::Value, ()>,
-  ) -> Result<()> {
+  #[napi(ts_args_type = "event: 'close' | 'event' | string, listener: (arg: any) => void")]
+  pub fn once(&self, event: String, listener: napi::bindgen_prelude::Function<'static, CdpEventArg, ()>) -> Result<()> {
     self.register(&event, &listener, true)
   }
 
   /// Remove a previously registered listener (matched by function
   /// identity, like `page.off`).
-  #[napi(ts_args_type = "event: string, listener: (params: any) => void")]
+  #[napi(ts_args_type = "event: 'close' | 'event' | string, listener: (arg: any) => void")]
   pub fn off(
     &self,
     env: napi::Env,
     event: String,
-    listener: napi::bindgen_prelude::Function<'static, serde_json::Value, ()>,
+    listener: napi::bindgen_prelude::Function<'static, CdpEventArg, ()>,
   ) -> Result<()> {
     for id in self.listeners.take_matching(env, &event, &listener)? {
       self.inner.off(id);
@@ -130,7 +144,7 @@ impl CDPSession {
   fn register(
     &self,
     event: &str,
-    listener: &napi::bindgen_prelude::Function<'static, serde_json::Value, ()>,
+    listener: &napi::bindgen_prelude::Function<'static, CdpEventArg, ()>,
     once: bool,
   ) -> Result<()> {
     let fn_ref = listener.create_ref()?;
@@ -140,17 +154,47 @@ impl CDPSession {
       .weak::<true>()
       .max_queue_size::<0>()
       .build()?;
-    let callback: ferridriver::cdp_session::CdpEventCallback = std::sync::Arc::new(move |params| {
-      tsfn.call(
-        params,
-        napi::threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
-      );
-    });
-    let id = match (event, once) {
-      ("event", false) => self.inner.on_any(callback),
-      ("event", true) => self.inner.once_any(callback),
-      (_, false) => self.inner.on(event, callback),
-      (_, true) => self.inner.once(event, callback),
+    let id = match event {
+      "close" => {
+        let session = self.inner.clone();
+        let cb: ferridriver::cdp_session::CdpCloseCallback = std::sync::Arc::new(move || {
+          tsfn.call(
+            CdpEventArg::Session(session.clone()),
+            napi::threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
+          );
+        });
+        if once {
+          self.inner.once_close(cb)
+        } else {
+          self.inner.on_close(cb)
+        }
+      },
+      "event" => {
+        let cb: ferridriver::cdp_session::CdpWildcardCallback = std::sync::Arc::new(move |method, params| {
+          tsfn.call(
+            CdpEventArg::Json(serde_json::json!({ "method": method, "params": params })),
+            napi::threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
+          );
+        });
+        if once {
+          self.inner.once_event(cb)
+        } else {
+          self.inner.on_event(cb)
+        }
+      },
+      _ => {
+        let cb: ferridriver::cdp_session::CdpEventCallback = std::sync::Arc::new(move |params| {
+          tsfn.call(
+            CdpEventArg::Json(params),
+            napi::threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
+          );
+        });
+        if once {
+          self.inner.once(event, cb)
+        } else {
+          self.inner.on(event, cb)
+        }
+      },
     };
     self.listeners.record(event, id, fn_ref);
     Ok(())

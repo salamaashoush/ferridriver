@@ -250,7 +250,8 @@ pub struct ConnectOptions {
 
 /// Connect-over-CDP options bag for `browserType.connectOverCDP(endpointURL, options)`.
 /// Chromium-only.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct ConnectOverCdpOptions {
   pub headers: Option<rustc_hash::FxHashMap<String, String>>,
   pub slow_mo: Option<u64>,
@@ -261,6 +262,10 @@ pub struct ConnectOverCdpOptions {
   /// behavior) on existing default contexts while keeping focus emulation
   /// enabled (Playwright #44101).
   pub no_defaults: bool,
+  /// Tells ferridriver that it runs on the same host as the CDP server so
+  /// local file-path fast paths can be used (Playwright 1.58).
+  #[serde(default, rename = "isLocal")]
+  pub is_local: Option<bool>,
 }
 
 /// Persistent-context launch options bag for
@@ -361,6 +366,8 @@ pub struct LaunchPlan {
   /// Skip intrusive default overrides on existing default contexts while
   /// keeping focus emulation enabled (`connectOverCDP({ noDefaults: true })`).
   pub no_defaults: bool,
+  /// Explicit host-colocation hint (`connectOverCDP({ isLocal })`).
+  pub is_local: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -397,6 +404,7 @@ impl Default for LaunchPlan {
       proxy: None,
       traces_dir: None,
       no_defaults: false,
+      is_local: None,
     }
   }
 }
@@ -447,6 +455,7 @@ impl LaunchPlan {
       proxy: opts.proxy,
       traces_dir: opts.traces_dir,
       no_defaults: false,
+      is_local: None,
     }
   }
 
@@ -636,17 +645,25 @@ mod connect_over_cdp_tests {
     let default = ConnectOverCdpOptions::default();
     assert!(default.artifacts_dir.is_none());
     assert!(!default.no_defaults);
+    assert!(default.is_local.is_none());
 
     let opts = ConnectOverCdpOptions {
       artifacts_dir: Some(std::path::PathBuf::from("/tmp/artifacts")),
       no_defaults: true,
+      is_local: Some(true),
       ..ConnectOverCdpOptions::default()
     };
     assert_eq!(opts.artifacts_dir, Some(std::path::PathBuf::from("/tmp/artifacts")));
     assert!(opts.no_defaults);
+    assert_eq!(opts.is_local, Some(true));
+
+    let parsed: ConnectOverCdpOptions = serde_json::from_str(r#"{"isLocal":true,"noDefaults":true}"#).unwrap();
+    assert_eq!(parsed.is_local, Some(true));
+    assert!(parsed.no_defaults);
 
     let plan = LaunchPlan::default();
     assert!(!plan.no_defaults);
     assert!(!plan.maximized_viewport);
+    assert!(plan.is_local.is_none());
   }
 }
