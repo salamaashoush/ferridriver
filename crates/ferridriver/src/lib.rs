@@ -45,6 +45,7 @@ pub mod console_message;
 pub mod context;
 pub mod coverage;
 pub mod credentials;
+pub mod debugger;
 pub use ferridriver_types::devices;
 pub mod dialog;
 pub use ferridriver_driver::disposable;

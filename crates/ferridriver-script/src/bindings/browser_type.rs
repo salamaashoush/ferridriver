@@ -346,6 +346,7 @@ struct JsConnectOverCdpOptions {
   timeout: Option<u64>,
   artifacts_dir: Option<String>,
   no_defaults: Option<bool>,
+  is_local: Option<bool>,
 }
 
 fn parse_launch_options<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<LaunchOptions> {
@@ -409,6 +410,7 @@ fn parse_connect_over_cdp_options<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rqu
     timeout: parsed.timeout,
     artifacts_dir: parsed.artifacts_dir.map(std::path::PathBuf::from),
     no_defaults: parsed.no_defaults.unwrap_or(false),
+    is_local: parsed.is_local,
   })
 }
 

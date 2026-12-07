@@ -309,6 +309,7 @@ impl BrowserType {
       timeout: options.timeout,
       artifacts_dir: None,
       no_defaults: false,
+      is_local: None,
     };
     self
       .connect_over_cdp_with_resources(ws_endpoint, cdp_opts, resources)
@@ -348,6 +349,7 @@ impl BrowserType {
       downloads_path: options.artifacts_dir.clone(),
       traces_dir: options.artifacts_dir,
       no_defaults: options.no_defaults,
+      is_local: options.is_local,
       default_viewport: None,
       ..LaunchPlan::default()
     };

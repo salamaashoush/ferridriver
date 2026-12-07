@@ -32,6 +32,7 @@ pub mod context;
 pub mod convert;
 pub mod coverage;
 pub mod credentials;
+pub mod debugger;
 pub mod define_config;
 pub mod dialog;
 pub mod disposable;
@@ -79,6 +80,7 @@ pub use browser_type::{BrowserTypeJs, install_browser_type};
 pub use call_site::CallSite;
 pub use console_message::ConsoleMessageJs;
 pub use context::BrowserContextJs;
+pub use debugger::DebuggerJs;
 pub use dialog::DialogJs;
 pub use disposable::DisposableJs;
 pub use download::DownloadJs;
@@ -162,6 +164,7 @@ pub fn define_classes(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   Class::<FrameLocatorJs>::define(&g)?;
   Class::<HeapSnapshotJs>::define(&g)?;
   Class::<cdp_session::CdpSessionJs>::define(&g)?;
+  Class::<DebuggerJs>::define(&g)?;
   Class::<crate::bindings::page::TouchscreenJs>::define(&g)?;
   // `Headers` / `Request` / `Response`, `DOMException`, `Event` /
   // `EventTarget`, `AbortController` / `AbortSignal`, the Streams

@@ -20,7 +20,12 @@ use crate::bindings::page::{PageCallbacks, with_page_callbacks};
 /// pump.
 const CDP_PUMP_CAPACITY: usize = 1024;
 
-type CdpPumpMsg = (u64, serde_json::Value);
+enum CdpPumpPayload {
+  Json(serde_json::Value),
+  Close(ferridriver::CdpSession),
+}
+
+type CdpPumpMsg = (u64, bool, CdpPumpPayload);
 
 #[derive(JsLifetime)]
 struct CdpEventPumpUd(tokio::sync::mpsc::Sender<CdpPumpMsg>);
@@ -36,12 +41,24 @@ fn ensure_cdp_pump(ctx: &Ctx<'_>) -> tokio::sync::mpsc::Sender<CdpPumpMsg> {
   let (tx, mut rx) = tokio::sync::mpsc::channel::<CdpPumpMsg>(CDP_PUMP_CAPACITY);
   let pump_ctx = ctx.clone();
   ctx.spawn(async move {
-    while let Some((id, payload)) = rx.recv().await {
-      let Ok(Some(saved)) = with_page_callbacks(&pump_ctx, |r| r.get_cdp_listener(id)) else {
+    while let Some((id, remove_after, payload)) = rx.recv().await {
+      let Ok(Some(saved)) = with_page_callbacks(&pump_ctx, |r| {
+        let cb = r.get_cdp_listener(id);
+        if remove_after {
+          r.remove_cdp_listener(id);
+        }
+        cb
+      }) else {
         continue;
       };
       let Ok(f) = saved.restore(&pump_ctx) else { continue };
-      let Ok(arg) = json_to_js(&pump_ctx, &payload) else {
+      let Ok(arg) = (match payload {
+        CdpPumpPayload::Json(value) => json_to_js(&pump_ctx, &value),
+        CdpPumpPayload::Close(session) => {
+          rquickjs::class::Class::instance(pump_ctx.clone(), CdpSessionJs::new(session))
+            .and_then(|instance| rquickjs::IntoJs::into_js(instance, &pump_ctx))
+        },
+      }) else {
         continue;
       };
       // A throwing listener is swallowed so one bad handler can't kill
@@ -250,16 +267,42 @@ impl CdpSessionJs {
     let saved = crate::bindings::page::SavedCallback::save(ctx, handler);
     with_page_callbacks(ctx, |r| r.insert_cdp_listener(id, event.to_string(), saved))?;
     let pump = ensure_cdp_pump(ctx);
-    let callback: ferridriver::cdp_session::CdpEventCallback = std::sync::Arc::new(move |payload| {
-      // Backend thread — never touch the VM here; buffer through the
-      // pump (dropped beyond capacity, same as the page-event pump).
-      let _ = pump.try_send((id, payload));
-    });
-    let core_id = match (event, once) {
-      ("event", false) => self.inner.on_any(callback),
-      ("event", true) => self.inner.once_any(callback),
-      (_, false) => self.inner.on(event, callback),
-      (_, true) => self.inner.once(event, callback),
+    let core_id = match event {
+      "close" => {
+        let session = self.inner.clone();
+        let cb: ferridriver::cdp_session::CdpCloseCallback = std::sync::Arc::new(move || {
+          // Close fires at most once, so always release the saved callback.
+          let _ = pump.try_send((id, true, CdpPumpPayload::Close(session.clone())));
+        });
+        if once {
+          self.inner.once_close(cb)
+        } else {
+          self.inner.on_close(cb)
+        }
+      },
+      "event" => {
+        let cb: ferridriver::cdp_session::CdpWildcardCallback = std::sync::Arc::new(move |method, params| {
+          let payload = serde_json::json!({ "method": method, "params": params });
+          let _ = pump.try_send((id, once, CdpPumpPayload::Json(payload)));
+        });
+        if once {
+          self.inner.once_event(cb)
+        } else {
+          self.inner.on_event(cb)
+        }
+      },
+      _ => {
+        let cb: ferridriver::cdp_session::CdpEventCallback = std::sync::Arc::new(move |payload| {
+          // Backend thread — never touch the VM here; buffer through the
+          // pump (dropped beyond capacity, same as the page-event pump).
+          let _ = pump.try_send((id, once, CdpPumpPayload::Json(payload)));
+        });
+        if once {
+          self.inner.once(event, cb)
+        } else {
+          self.inner.on(event, cb)
+        }
+      },
     };
     self.core_ids.borrow_mut().push((id, core_id));
     Ok(())
