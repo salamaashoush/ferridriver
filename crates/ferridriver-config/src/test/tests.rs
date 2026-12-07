@@ -922,7 +922,7 @@ caCerts = ["certs/project-ca.pem"]
     assert_eq!(test.browser.use_options.ca_certs.len(), 2);
     assert_eq!(
       test.browser.use_options.ca_certs[0],
-      dir.path().join("certs/root.pem").to_string_lossy()
+      dir.path().join("certs").join("root.pem").to_string_lossy()
     );
     assert_eq!(
       test.browser.use_options.ca_certs[1], "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
@@ -934,17 +934,24 @@ caCerts = ["certs/project-ca.pem"]
     assert_eq!(cc.origin, "https://api.internal:8443");
     assert_eq!(
       cc.cert_path.as_deref(),
-      Some(dir.path().join("certs/client.crt").as_path())
+      Some(dir.path().join("certs").join("client.crt").as_path())
     );
     assert_eq!(
       cc.key_path.as_deref(),
-      Some(dir.path().join("certs/client.key").as_path())
+      Some(dir.path().join("certs").join("client.key").as_path())
     );
 
     let merged = test.merge_project(&test.projects[0]);
     assert_eq!(
       merged.browser.use_options.ca_certs,
-      vec![dir.path().join("certs/project-ca.pem").to_string_lossy().into_owned()]
+      vec![
+        dir
+          .path()
+          .join("certs")
+          .join("project-ca.pem")
+          .to_string_lossy()
+          .into_owned()
+      ]
     );
     assert_eq!(
       merged.browser.use_options.client_certificates.len(),

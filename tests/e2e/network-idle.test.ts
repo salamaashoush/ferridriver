@@ -6,13 +6,15 @@
 
 import { describe, expect, test } from '@ferridriver/test';
 
+const SLOW_FETCH_DOC =
+  "<!doctype html><script>window.done = false; fetch('/fx/slow?ms=800').then(() => (window.done = true));</script>";
+
 describe('waitForLoadState networkidle', () => {
   test('waits for the requests in flight, then for 500ms of quiet', async ({ page }) => {
-    await page.goto('/fx/landed');
-    await page.evaluate(() => {
-      (window as any).done = false;
-      fetch('/fx/slow?ms=800').then(() => ((window as any).done = true));
-    });
+    await page.route('**/fx/network-idle-doc*', (route) =>
+      route.fulfill({ status: 200, contentType: 'text/html', body: SLOW_FETCH_DOC }),
+    );
+    await page.goto('/fx/network-idle-doc');
     await page.waitForLoadState('networkidle');
     expect(await page.evaluate(() => (window as any).done)).toBe(true);
   });
@@ -31,13 +33,12 @@ describe('waitForLoadState networkidle', () => {
   });
 
   test('a new document goes quiet again before it counts', async ({ page }) => {
+    await page.route('**/fx/network-idle-doc*', (route) =>
+      route.fulfill({ status: 200, contentType: 'text/html', body: SLOW_FETCH_DOC }),
+    );
     await page.goto('/fx/landed');
     await page.waitForLoadState('networkidle');
-    await page.goto('/fx/landed?again');
-    await page.evaluate(() => {
-      (window as any).done = false;
-      fetch('/fx/slow?ms=800').then(() => ((window as any).done = true));
-    });
+    await page.goto('/fx/network-idle-doc?again');
     await page.waitForLoadState('networkidle');
     expect(await page.evaluate(() => (window as any).done)).toBe(true);
   });
