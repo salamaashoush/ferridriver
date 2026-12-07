@@ -603,6 +603,7 @@ pub(crate) fn set_current_test(
 
   let world_saved = Persistent::save(ctx, obj);
   let info_saved = Persistent::save(ctx, info_obj);
+  let (abort_tx, _abort_rx) = tokio::sync::watch::channel(None);
   with_test_registry(ctx, |r| {
     r.current = Some(CurrentTest {
       world: world_saved,
@@ -610,6 +611,7 @@ pub(crate) fn set_current_test(
       bridge,
       pending: Vec::new(),
       annotations: None,
+      abort_tx,
     });
   })
 }

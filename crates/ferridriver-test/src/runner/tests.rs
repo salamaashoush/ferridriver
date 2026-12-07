@@ -706,3 +706,162 @@ gKAnG/ecnQIhAPuAo/Z+rADs8kOxhHJiOAdblgFKQmgiWuTWkyCSUFi3
     plan.args
   );
 }
+
+fn two_test_shard_plan() -> crate::model::TestPlan {
+  use std::sync::Arc;
+
+  use crate::model::{ExpectedStatus, Hooks, SuiteMode, TestCase, TestId, TestPlan, TestSuite};
+
+  let noop: crate::model::TestFn = Arc::new(|_| Box::pin(async { Ok(()) }));
+  TestPlan {
+    repetitions_expanded: false,
+    total_tests: 2,
+    shard: None,
+    suites: vec![TestSuite {
+      name: "a.spec.ts".into(),
+      file: "a.spec.ts".into(),
+      mode: SuiteMode::Parallel,
+      serial_scope: None,
+      hooks: Hooks::default(),
+      annotations: Vec::new(),
+      tests: ["alpha", "beta"]
+        .into_iter()
+        .map(|name| TestCase {
+          id: TestId {
+            root_path: None,
+            repeat_each_index: 0,
+            file: "a.spec.ts".into(),
+            suite: None,
+            name: name.into(),
+            line: Some(1),
+            column: Some(1),
+          },
+          test_fn: Arc::clone(&noop),
+          fixture_requests: Vec::new(),
+          annotations: Vec::new(),
+          timeout: None,
+          retries: None,
+          expected_status: ExpectedStatus::Pass,
+          use_options: None,
+          metadata: None,
+        })
+        .collect(),
+    }],
+  }
+}
+
+#[tokio::test]
+async fn sharded_run_fails_when_zero_tests_match_across_all_shards_unless_pass_with_no_tests() {
+  use crate::config::ShardArg;
+
+  let two_tests = two_test_shard_plan();
+
+  // 1. 0 tests match across all shards (unmatched grep) -> exit_code 1 + "No tests found" RunError.
+  let mut overrides = CliOverrides {
+    grep: Some("definitely-matches-nothing".into()),
+    shard: Some(ShardArg { current: 1, total: 4 }),
+    ..CliOverrides::default()
+  };
+  let runner = TestRunner::new(TestConfig::default(), overrides.clone());
+  let mut builder = EventBusBuilder::new();
+  let mut sub = builder.subscribe();
+  let bus = builder.build();
+  let summary = runner.execute_with_summary(two_tests.clone(), bus.clone()).await;
+  bus.close();
+  assert_eq!(summary.exit_code, 1);
+  let mut saw_no_tests = false;
+  while let Some(ev) = sub.rx.recv().await {
+    if let crate::reporter::ReporterEvent::RunError { error } = ev
+      && error.message.contains("No tests found")
+    {
+      saw_no_tests = true;
+    }
+  }
+  assert!(saw_no_tests, "expected RunError with 'No tests found'");
+
+  // 2. Same 0-match sharded run with --pass-with-no-tests -> exit_code 0.
+  overrides.pass_with_no_tests = true;
+  let runner = TestRunner::new(TestConfig::default(), overrides);
+  let summary = runner
+    .execute_with_summary(two_tests.clone(), EventBusBuilder::new().build())
+    .await;
+  assert_eq!(summary.exit_code, 0);
+
+  // 3. 2 tests across 4 shards: at least two shards receive 0 tests, and ALL shards exit 0!
+  let mut empty_shards = 0usize;
+  for current in 1..=4 {
+    let ov = CliOverrides {
+      shard: Some(ShardArg { current, total: 4 }),
+      ..CliOverrides::default()
+    };
+    let runner = TestRunner::new(TestConfig::default(), ov);
+    let summary = runner
+      .execute_with_summary(two_tests.clone(), EventBusBuilder::new().build())
+      .await;
+    assert_eq!(summary.exit_code, 0, "shard {current}/4 should exit 0");
+    if summary.total == 0 {
+      empty_shards += 1;
+    }
+  }
+  assert!(empty_shards >= 2, "expected at least 2 empty shards out of 4");
+}
+
+#[tokio::test]
+async fn multi_project_sharded_run_fails_only_when_zero_tests_match_before_sharding() {
+  use crate::config::{ProjectConfig, ShardArg};
+
+  let two_tests = two_test_shard_plan();
+  let mp_cfg = TestConfig {
+    projects: vec![ProjectConfig {
+      name: "p1".into(),
+      ..ProjectConfig::default()
+    }],
+    ..TestConfig::default()
+  };
+  let mut mp_ov = CliOverrides {
+    grep: Some("nope".into()),
+    shard: Some(ShardArg { current: 1, total: 4 }),
+    ..CliOverrides::default()
+  };
+  let runner = TestRunner::new(mp_cfg.clone(), mp_ov.clone());
+  let summary = runner
+    .execute_projects_with_summary(
+      two_tests.clone(),
+      EventBusBuilder::new().build(),
+      super::ProjectHooks::default(),
+    )
+    .await;
+  assert_eq!(summary.exit_code, 1);
+
+  mp_ov.pass_with_no_tests = true;
+  let runner = TestRunner::new(mp_cfg.clone(), mp_ov);
+  let summary = runner
+    .execute_projects_with_summary(
+      two_tests.clone(),
+      EventBusBuilder::new().build(),
+      super::ProjectHooks::default(),
+    )
+    .await;
+  assert_eq!(summary.exit_code, 0);
+
+  let mut mp_empty_shards = 0usize;
+  for current in 1..=4 {
+    let ov = CliOverrides {
+      shard: Some(ShardArg { current, total: 4 }),
+      ..CliOverrides::default()
+    };
+    let runner = TestRunner::new(mp_cfg.clone(), ov);
+    let summary = runner
+      .execute_projects_with_summary(
+        two_tests.clone(),
+        EventBusBuilder::new().build(),
+        super::ProjectHooks::default(),
+      )
+      .await;
+    assert_eq!(summary.exit_code, 0, "multi-project shard {current}/4 should exit 0");
+    if summary.total == 0 {
+      mp_empty_shards += 1;
+    }
+  }
+  assert!(mp_empty_shards >= 2);
+}

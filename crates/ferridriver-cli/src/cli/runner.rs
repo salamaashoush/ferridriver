@@ -75,7 +75,7 @@ pub(crate) struct RunnerArgs {
   /// Reporter name, repeatable (e.g. `--reporter line --reporter junit`),
   /// optionally with a target: `--reporter junit=results.xml`.
   ///
-  /// Terminal: `list` (default), `line`, `dot`, `progress`, `github`,
+  /// Terminal: `list` (default), `line`, `dot`, `failures`, `progress`, `github`,
   /// `tap`, `tap-flat`, `teamcity`, `usage`, `null`.
   /// Files: `json`, `junit`, `html`, `blob`, `markdown`, `ctrf`,
   /// `perfetto`, `allure`, `rerun`, `cucumber-json`, `messages`.

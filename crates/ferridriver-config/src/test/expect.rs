@@ -35,6 +35,52 @@ impl ExpectConfig {
   }
 }
 
+/// Image format for `expect.toHaveScreenshot.type` (`"png" | "jpeg" | "webp"`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenshotFormat {
+  #[default]
+  Png,
+  Jpeg,
+  Webp,
+}
+
+impl ScreenshotFormat {
+  #[must_use]
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Png => "png",
+      Self::Jpeg => "jpeg",
+      Self::Webp => "webp",
+    }
+  }
+
+  /// Default file extension (including the leading dot) for unnamed screenshots.
+  #[must_use]
+  pub fn extension(self) -> &'static str {
+    match self {
+      Self::Png => ".png",
+      Self::Jpeg => ".jpeg",
+      Self::Webp => ".webp",
+    }
+  }
+}
+
+impl std::str::FromStr for ScreenshotFormat {
+  type Err = String;
+
+  fn from_str(s: &str) -> Result<Self, Self::Err> {
+    match s {
+      "png" => Ok(Self::Png),
+      "jpeg" | "jpg" => Ok(Self::Jpeg),
+      "webp" => Ok(Self::Webp),
+      other => Err(format!(
+        "Invalid screenshot type \"{other}\": expected \"png\", \"jpeg\", or \"webp\""
+      )),
+    }
+  }
+}
+
 /// `expect.toHaveScreenshot` defaults. Every key but `mask` and
 /// `maskColor` is Playwright's; the per-call option bag layers on top of
 /// whatever is set here.
@@ -47,6 +93,9 @@ pub struct ToHaveScreenshotConfig {
   pub animations: Option<String>,
   pub caret: Option<String>,
   pub scale: Option<String>,
+  /// Image format for captured screenshots (`"png" | "jpeg" | "webp"`).
+  #[serde(rename = "type")]
+  pub r#type: Option<ScreenshotFormat>,
   /// Stylesheet(s) applied before the screenshot. Relative entries are
   /// anchored to the directory of the config file that declared them
   /// (Playwright resolves against `configDir`).
@@ -186,4 +235,23 @@ pub(super) fn deserialize_optional_workers<'de, D: serde::Deserializer<'de>>(
     .map(WorkersValue::resolve)
     .transpose()
     .map_err(serde::de::Error::custom)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn to_have_screenshot_config_deserializes_type_webp() {
+    let cfg: ToHaveScreenshotConfig = serde_json::from_value(serde_json::json!({
+      "type": "webp",
+      "threshold": 0.1
+    }))
+    .expect("deserialize config");
+    assert_eq!(cfg.r#type, Some(ScreenshotFormat::Webp));
+    assert_eq!(cfg.threshold, Some(0.1));
+    assert_eq!(ScreenshotFormat::Webp.extension(), ".webp");
+    assert_eq!(ScreenshotFormat::Png.extension(), ".png");
+    assert_eq!(ScreenshotFormat::Jpeg.extension(), ".jpeg");
+  }
 }

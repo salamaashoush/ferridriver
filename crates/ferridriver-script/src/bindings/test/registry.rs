@@ -29,6 +29,7 @@ pub const TEST_SKIP_SENTINEL: &str = "__FERRIDRIVER_SKIP__:";
 pub enum CollectedSuiteMode {
   Serial,
   Parallel,
+  Default,
 }
 
 /// One registration-time annotation (`test.skip('t', fn)` forms,
@@ -179,6 +180,10 @@ pub(crate) struct CurrentTest {
   /// Lazily initialized on first `testInfo.annotations` access so tests that
   /// never touch `annotations` skip two JS array allocations and teardown fold.
   pub(crate) annotations: Option<AnnotationsMirror>,
+  /// Abort signal fired by `test.abort(message?)`, waking any awaiting test,
+  /// fixture, or hook future immediately even when invoked from a route
+  /// handler, event listener, or timer callback.
+  pub(crate) abort_tx: tokio::sync::watch::Sender<Option<String>>,
 }
 
 /// `testInfo.annotations` as Playwright has it: one array the test may
@@ -646,7 +651,8 @@ pub(super) fn modifier_call<'js>(
   // Static form. Playwright returns early on an explicitly falsy
   // condition (`testType.ts:234-235`), so `test.skip(false)` leaves no
   // annotation rather than an inert one a reporter would render.
-  if args.first().is_some_and(|v| !truthy(v)) {
+  // A lone string argument (even `""`) is a description, not a condition.
+  if !modifier_condition(args) {
     return Ok(());
   }
   let annotation = modifier_annotation(kind, reason);
@@ -674,8 +680,23 @@ pub(super) fn modifier_description(args: &[Value<'_>]) -> Option<String> {
     .and_then(|s| s.to_string().ok())
 }
 
+/// Whether a modifier's arguments satisfy its condition.
+///
+/// - `test.skip()` -> `true` (unconditional)
+/// - `test.skip(description)` -> `true` even when `description === ""`, because
+///   a single string argument is the description overload, not a boolean
+///   condition.
+/// - `test.skip(condition, description?)` -> JS truthiness of `condition`.
+pub(super) fn modifier_condition(args: &[Value<'_>]) -> bool {
+  match args {
+    [] => true,
+    [only] if only.as_string().is_some() => true,
+    [first, ..] => truthy(first),
+  }
+}
+
 /// JS truthiness for a modifier condition. `test.skip(0)` and
-/// `test.skip('')` are falsy upstream, so a bare `as_bool` (which
+/// `test.skip('', 'reason')` are falsy upstream, so a bare `as_bool` (which
 /// answers `None` for anything but a boolean) would turn them into
 /// unconditional skips.
 pub(super) fn truthy(v: &Value<'_>) -> bool {
@@ -718,9 +739,9 @@ pub(crate) fn current_bridge(ctx: &Ctx<'_>, what: &str) -> rquickjs::Result<Arc<
 /// `fail` flips the expected outcome; `slow` triples the timeout.
 pub(super) fn runtime_modifier(ctx: &Ctx<'_>, kind: &str, args: &[Value<'_>]) -> rquickjs::Result<()> {
   let bridge = current_bridge(ctx, &format!("test.{kind}()"))?;
-  // No argument at all is unconditional; otherwise JS falsiness decides,
-  // so `test.skip(0)` is a no-op rather than an unconditional skip.
-  let condition = args.first().is_none_or(truthy);
+  // No argument or a lone string description (even `""`) is unconditional;
+  // otherwise JS falsiness of the condition decides.
+  let condition = modifier_condition(args);
   let reason = modifier_description(args);
   if !condition {
     return Ok(());

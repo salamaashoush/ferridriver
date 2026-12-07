@@ -186,6 +186,7 @@ fn chain_for(collected: &CollectedTests, suite: Option<usize>) -> SuiteChain {
     if let Some(mode) = &s.mode {
       chain.mode = Some(match mode.as_str() {
         "serial" => SuiteMode::Serial,
+        "default" => SuiteMode::Ordered,
         _ => SuiteMode::Parallel,
       });
     }
@@ -364,6 +365,7 @@ fn file_scope(collected: &CollectedTests, bundle: &CompiledBundle, cwd: &Path, f
       if let Some(mode) = &c.mode {
         out.mode = Some(match mode.as_str() {
           "serial" => SuiteMode::Serial,
+          "default" => SuiteMode::Ordered,
           _ => SuiteMode::Parallel,
         });
       }

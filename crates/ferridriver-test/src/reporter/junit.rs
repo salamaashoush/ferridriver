@@ -26,6 +26,7 @@ pub struct JUnitReporter {
   include_retries: bool,
   strip_ansi: bool,
   omit_tags: bool,
+  only_failures: bool,
   suite_id: String,
   suite_name: String,
 }
@@ -41,9 +42,18 @@ impl JUnitReporter {
       include_retries: false,
       strip_ansi: false,
       omit_tags: false,
+      only_failures: false,
       suite_id: String::new(),
       suite_name: String::new(),
     }
+  }
+
+  /// Include only unexpected, flaky, and interrupted tests in the report
+  /// (Playwright's `onlyFailures`).
+  #[must_use]
+  pub fn with_only_failures(mut self, only_failures: bool) -> Self {
+    self.only_failures = only_failures;
+    self
   }
 
   /// Prefix every `<testcase name>` with `[project]`. Without it, two
@@ -121,6 +131,9 @@ impl JUnitReporter {
     let mut order: Vec<(String, String)> = Vec::new();
     let mut grouped: rustc_hash::FxHashMap<(String, String), Vec<&TestRecord>> = rustc_hash::FxHashMap::default();
     for record in self.collector.records() {
+      if self.only_failures && !record.is_failure_or_flaky() {
+        continue;
+      }
       let key = (record.key.project.clone(), record.key.file.clone());
       if !grouped.contains_key(&key) {
         order.push(key.clone());
@@ -508,5 +521,51 @@ impl Reporter for JUnitReporter {
     std::fs::write(&self.output_path, xml)?;
     tracing::info!("JUnit report written to {}", self.output_path.display());
     Ok(())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::sync::Arc;
+
+  use super::*;
+  use crate::model::TestId;
+
+  fn outcome(file: &str, name: &str, status: TestStatus, attempt: u32) -> Arc<TestOutcome> {
+    Arc::new(TestOutcome {
+      test_id: TestId {
+        file: file.into(),
+        name: name.into(),
+        ..Default::default()
+      },
+      status,
+      attempt,
+      ..Default::default()
+    })
+  }
+
+  #[tokio::test]
+  async fn only_failures_omits_passing_and_skipped_cases() {
+    let mut reporter = JUnitReporter::new(PathBuf::from("junit.xml")).with_only_failures(true);
+    for o in [
+      outcome("clean.spec.ts", "passes", TestStatus::Passed, 1),
+      outcome("clean.spec.ts", "skipped", TestStatus::Skipped, 1),
+      outcome("mixed.spec.ts", "fails", TestStatus::Failed, 1),
+      outcome("mixed.spec.ts", "times out", TestStatus::TimedOut, 1),
+      outcome("mixed.spec.ts", "flaky", TestStatus::Failed, 1),
+      outcome("mixed.spec.ts", "flaky", TestStatus::Passed, 2),
+      outcome("mixed.spec.ts", "interrupted", TestStatus::Interrupted, 1),
+    ] {
+      reporter.on_event(&ReporterEvent::TestFinished { outcome: o }).await;
+    }
+
+    let xml = reporter.render();
+    assert!(!xml.contains("clean.spec.ts"), "{xml}");
+    assert!(!xml.contains(r#"name="passes""#), "{xml}");
+    assert!(!xml.contains(r#"name="skipped""#), "{xml}");
+    assert!(xml.contains(r#"name="fails""#), "{xml}");
+    assert!(xml.contains(r#"name="times out""#), "{xml}");
+    assert!(xml.contains(r#"name="flaky""#), "{xml}");
+    assert!(xml.contains(r#"name="interrupted""#), "{xml}");
   }
 }

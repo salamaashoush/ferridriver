@@ -183,6 +183,7 @@ pub struct HtmlReporter {
   collector: ResultCollector,
   open: OpenMode,
   merge_files: bool,
+  only_failures: bool,
 }
 
 impl HtmlReporter {
@@ -193,7 +194,16 @@ impl HtmlReporter {
       collector: ResultCollector::new(),
       open: OpenMode::Never,
       merge_files: false,
+      only_failures: false,
     }
+  }
+
+  /// Include only unexpected, flaky, and interrupted tests in the report
+  /// (Playwright's `onlyFailures`).
+  #[must_use]
+  pub fn with_only_failures(mut self, only_failures: bool) -> Self {
+    self.only_failures = only_failures;
+    self
   }
 
   /// Playwright's `mergeFiles`: group tests by their outermost
@@ -219,6 +229,7 @@ impl HtmlReporter {
       .collector
       .records()
       .iter()
+      .filter(|record| !self.only_failures || record.is_failure_or_flaky())
       .map(|record| html_test(record, self.merge_files))
       .collect();
     HtmlReport {
@@ -1061,5 +1072,24 @@ mod tests {
     let report = reporter.report();
     assert_eq!(report.errors.len(), 1);
     assert_eq!(report.errors[0].location.as_deref(), Some("setup.ts:3:1"));
+  }
+
+  #[tokio::test]
+  async fn only_failures_filters_passing_and_skipped_tests() {
+    let mut reporter = HtmlReporter::new(PathBuf::from("report.html")).with_only_failures(true);
+    for o in [
+      outcome("passes", TestStatus::Passed, 1),
+      outcome("skipped", TestStatus::Skipped, 1),
+      outcome("fails", TestStatus::Failed, 1),
+      outcome("times out", TestStatus::TimedOut, 1),
+      outcome("flaky", TestStatus::Failed, 1),
+      outcome("flaky", TestStatus::Passed, 2),
+      outcome("interrupted", TestStatus::Interrupted, 1),
+    ] {
+      record(&mut reporter, o).await;
+    }
+    let report = reporter.report();
+    let names: Vec<&str> = report.tests.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["fails", "times out", "flaky", "interrupted"]);
   }
 }

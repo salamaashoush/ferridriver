@@ -154,7 +154,8 @@ pub fn compare_images(
 }
 
 /// [`compare_images`], keeping the pixel counts a report shows beside the
-/// verdict.
+/// verdict, and PNG-encoding the diff image when the images differ beyond
+/// the budget.
 ///
 /// # Errors
 /// When the expected image is not of its format, or either fails to decode.
@@ -163,6 +164,34 @@ pub fn measure_images(
   actual: &[u8],
   expected: &[u8],
   options: &ImageComparatorOptions,
+) -> Result<ImageComparison, String> {
+  measure_images_inner(format, actual, expected, options, true)
+}
+
+/// [`measure_images`] without allocating or PNG-encoding a diff image.
+///
+/// Used by retry loops (`expect_screenshot`) so intermediate attempts pay
+/// only for pixel comparison and never allocate diff RGBA buffers or run
+/// PNG compression until a final failure needs the diff artifact. On
+/// mismatch, [`ImageMismatch::diff`] is left empty.
+///
+/// # Errors
+/// When the expected image is not of its format, or either fails to decode.
+pub fn measure_images_no_diff(
+  format: ImageFormat,
+  actual: &[u8],
+  expected: &[u8],
+  options: &ImageComparatorOptions,
+) -> Result<ImageComparison, String> {
+  measure_images_inner(format, actual, expected, options, false)
+}
+
+fn measure_images_inner(
+  format: ImageFormat,
+  actual: &[u8],
+  expected: &[u8],
+  options: &ImageComparatorOptions,
+  compute_diff: bool,
 ) -> Result<ImageComparison, String> {
   format.validate(expected)?;
   let decode = |bytes: &[u8]| -> Result<Image, String> {
@@ -199,13 +228,13 @@ pub fn measure_images(
     expected = expected.padded(width, height);
   }
   let (w, h) = (width as usize, height as usize);
-  let mut diff = vec![0u8; w * h * 4];
+  let mut diff = if compute_diff { Some(vec![0u8; w * h * 4]) } else { None };
   let count = match options.comparator {
-    Comparator::SsimCie94 => ssim_cie94(&expected.data, &actual.data, Some(&mut diff), w, h, 1.0),
+    Comparator::SsimCie94 => ssim_cie94(&expected.data, &actual.data, diff.as_deref_mut(), w, h, 1.0),
     Comparator::Pixelmatch => pixelmatch(
       &expected.data,
       &actual.data,
-      Some(&mut diff),
+      diff.as_deref_mut(),
       w,
       h,
       options.threshold.unwrap_or(0.2),
@@ -239,11 +268,16 @@ pub fn measure_images(
   if pixels_mismatch.is_empty() && sizes_mismatch.is_empty() {
     return Ok(comparison);
   }
-  let mut png = Vec::new();
-  image::RgbaImage::from_raw(width, height, diff)
-    .ok_or("diff image size")?
-    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-    .map_err(|e| e.to_string())?;
+  let png = if let Some(diff_rgba) = diff {
+    let mut png = Vec::new();
+    image::RgbaImage::from_raw(width, height, diff_rgba)
+      .ok_or("diff image size")?
+      .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+      .map_err(|e| e.to_string())?;
+    png
+  } else {
+    Vec::new()
+  };
   comparison.mismatch = Some(ImageMismatch {
     message: sizes_mismatch + &pixels_mismatch,
     diff: png,

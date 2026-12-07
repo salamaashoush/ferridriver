@@ -22,6 +22,7 @@ pub struct JsonReporter {
   output_path: PathBuf,
   collector: ResultCollector,
   config: Option<Box<TestConfig>>,
+  only_failures: bool,
 }
 
 // ── Report shape ──
@@ -170,7 +171,16 @@ impl JsonReporter {
       output_path,
       collector: ResultCollector::new(),
       config: None,
+      only_failures: false,
     }
+  }
+
+  /// Include only unexpected, flaky, and interrupted tests in the report
+  /// (Playwright's `onlyFailures`).
+  #[must_use]
+  pub fn with_only_failures(mut self, only_failures: bool) -> Self {
+    self.only_failures = only_failures;
+    self
   }
 
   /// Carry the run's configuration into the report's `config` block.
@@ -210,9 +220,12 @@ impl JsonReporter {
       .collector
       .by_file()
       .into_iter()
-      .map(|(file, records)| {
+      .filter_map(|(file, records)| {
         let mut specs: Vec<JsonSpec> = Vec::new();
         for record in records {
+          if self.only_failures && !record.is_failure_or_flaky() {
+            continue;
+          }
           let id = record.id();
           let title = id.name.clone();
           let line = id.line.unwrap_or(0);
@@ -238,14 +251,17 @@ impl JsonReporter {
             }),
           }
         }
-        JsonSuite {
+        if specs.is_empty() {
+          return None;
+        }
+        Some(JsonSuite {
           title: file.clone(),
           file,
           line: 0,
           column: 0,
           specs,
           suites: None,
-        }
+        })
       })
       .collect()
   }
@@ -418,5 +434,48 @@ impl Reporter for JsonReporter {
     std::fs::write(&self.output_path, json)?;
     tracing::info!("JSON report written to {}", self.output_path.display());
     Ok(())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::sync::Arc;
+
+  use super::*;
+  use crate::model::{TestId, TestStatus};
+
+  fn outcome(file: &str, name: &str, status: TestStatus, attempt: u32) -> Arc<TestOutcome> {
+    Arc::new(TestOutcome {
+      test_id: TestId {
+        file: file.into(),
+        name: name.into(),
+        ..Default::default()
+      },
+      status,
+      attempt,
+      ..Default::default()
+    })
+  }
+
+  #[tokio::test]
+  async fn only_failures_keeps_failed_timed_out_flaky_and_interrupted() {
+    let mut reporter = JsonReporter::new(PathBuf::from("results.json")).with_only_failures(true);
+    for o in [
+      outcome("clean.spec.ts", "passes", TestStatus::Passed, 1),
+      outcome("clean.spec.ts", "skipped", TestStatus::Skipped, 1),
+      outcome("mixed.spec.ts", "fails", TestStatus::Failed, 1),
+      outcome("mixed.spec.ts", "times out", TestStatus::TimedOut, 1),
+      outcome("mixed.spec.ts", "flaky", TestStatus::Failed, 1),
+      outcome("mixed.spec.ts", "flaky", TestStatus::Passed, 2),
+      outcome("mixed.spec.ts", "interrupted", TestStatus::Interrupted, 1),
+    ] {
+      reporter.on_event(&ReporterEvent::TestFinished { outcome: o }).await;
+    }
+
+    let report = reporter.serialize();
+    assert_eq!(report.suites.len(), 1, "file with only clean/skipped tests is omitted");
+    assert_eq!(report.suites[0].file, "mixed.spec.ts");
+    let titles: Vec<&str> = report.suites[0].specs.iter().map(|s| s.title.as_str()).collect();
+    assert_eq!(titles, ["fails", "times out", "flaky", "interrupted"]);
   }
 }

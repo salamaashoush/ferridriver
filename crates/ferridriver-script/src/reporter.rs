@@ -480,6 +480,29 @@ fn test_run_obj<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
       )?,
     )?;
   }
+  obj.set(
+    "mode",
+    Function::new(
+      ctx.clone(),
+      |ctx: Ctx<'_>, target: Value<'_>| -> rquickjs::Result<String> {
+        guard(&ctx, "mode")?;
+        let Some(obj) = target.as_object() else {
+          return Err(ctx.throw("TestRun.mode() expects a Suite object.".into_js(&ctx)?));
+        };
+        if let Ok(mode) = obj.get::<_, String>("_mode") {
+          return Ok(mode);
+        }
+        let mut node = obj.get::<_, Value<'_>>("parent").ok().and_then(Value::into_object);
+        while let Some(current) = node {
+          if let Ok(mode) = current.get::<_, String>("_mode") {
+            return Ok(mode);
+          }
+          node = current.get::<_, Value<'_>>("parent").ok().and_then(Value::into_object);
+        }
+        Ok("default".to_string())
+      },
+    )?,
+  )?;
   Ok(obj)
 }
 
@@ -770,6 +793,9 @@ fn suite_obj<'js>(ctx: &Ctx<'js>, suite: &api::Suite, index: &Object<'js>) -> rq
   }
   if let Some(project) = &suite.project {
     obj.set("_project", crate::bindings::convert::json_to_js(ctx, project)?)?;
+  }
+  if let Some(mode) = &suite.mode {
+    obj.set("_mode", mode.clone())?;
   }
   let title_path = suite.title_path.clone();
   obj.set("titlePath", Function::new(ctx.clone(), move || title_path.clone())?)?;
@@ -1374,4 +1400,104 @@ pub async fn install(
   }
   ferridriver_test::reporter::set_reporter_factory(Arc::new(factory));
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use ferridriver_test::reporter::TestRunEdits;
+
+  fn describe_suite(title: &str, mode: &str) -> api::Suite {
+    api::Suite {
+      title: title.into(),
+      kind: api::SuiteKind::Describe,
+      mode: Some(mode.into()),
+      ..api::Suite::default()
+    }
+  }
+
+  #[tokio::test]
+  async fn preprocess_exposes_test_run_mode_for_suites() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let reporter_path = dir.path().join("mode-reporter.ts");
+    std::fs::write(
+      &reporter_path,
+      r"
+export default class ModeReporter {
+  private savedRun: any;
+  preprocess({ suite, testRun }: any) {
+    this.savedRun = testRun;
+    const fileSuite = suite.suites[0].suites[0];
+    const modes = fileSuite.suites.map((s: any) => `${s.title}:${testRun.mode(s)}`);
+    if (modes.join(',') !== 'serial-group:serial,parallel-group:parallel,default-group:default') {
+      throw new Error(`unexpected modes: ${modes.join(',')}`);
+    }
+    const proj = suite.suites[0].project();
+    if (proj.workers !== 2) {
+      throw new Error(`unexpected project.workers: ${proj.workers}`);
+    }
+  }
+  onBegin(suite: any) {
+    try {
+      this.savedRun.mode(suite);
+      throw new Error('expected TestRun.mode outside preprocess to throw');
+    } catch (e: any) {
+      if (!String(e).includes('Reporter.preprocess')) {
+        throw e;
+      }
+    }
+  }
+}
+",
+    )
+    .expect("write reporter");
+
+    let entry = ReporterConfig {
+      name: reporter_path.display().to_string(),
+      options: std::collections::BTreeMap::new(),
+    };
+    let config = TestConfig::default();
+    let module = Arc::new(
+      load(&entry, &config, dir.path(), ScriptCaps::default(), None)
+        .await
+        .expect("load reporter"),
+    );
+    let mut reporter = module.reporter();
+
+    let preamble = api::RunPreamble {
+      config: serde_json::json!({}),
+      suite: api::Suite {
+        kind: api::SuiteKind::Root,
+        title_path: vec![String::new()],
+        mode: Some("default".into()),
+        suites: vec![api::Suite {
+          title: "chromium".into(),
+          kind: api::SuiteKind::Project,
+          title_path: vec![String::new(), "chromium".into()],
+          project: Some(serde_json::json!({ "name": "chromium", "workers": 2 })),
+          mode: Some("default".into()),
+          suites: vec![api::Suite {
+            title: "a.spec.ts".into(),
+            kind: api::SuiteKind::File,
+            title_path: vec![String::new(), "chromium".into(), "a.spec.ts".into()],
+            mode: Some("default".into()),
+            suites: vec![
+              describe_suite("serial-group", "serial"),
+              describe_suite("parallel-group", "parallel"),
+              describe_suite("default-group", "default"),
+            ],
+            ..api::Suite::default()
+          }],
+          ..api::Suite::default()
+        }],
+        ..api::Suite::default()
+      },
+    };
+
+    let mut edits = TestRunEdits::default();
+    reporter
+      .preprocess(&preamble, &mut edits)
+      .await
+      .expect("preprocess succeeds and validates modes + project.workers");
+  }
 }
