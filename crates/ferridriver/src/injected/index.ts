@@ -1036,7 +1036,7 @@ if (!(window.__fd instanceof Object)) {
         if (!r.length) return JSON.stringify({ result: 'error:notfound' });
         const el = r[0];
         if (!force) {
-          const state = checkElementStates(el, ['visible', 'enabled', 'editable']);
+          const state = checkElementStates(el, ['visible', 'enabled', 'editable', 'non-inert']);
           if (state !== 'done') return JSON.stringify({ result: state });
         }
         return JSON.stringify({ result: fillElement(el, value) });

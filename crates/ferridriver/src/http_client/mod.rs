@@ -33,6 +33,7 @@ pub use ferrijs_fetch::{
   serialize_multipart,
 };
 
+pub mod cookie;
 mod response;
 #[cfg(test)]
 mod tests;
@@ -206,8 +207,13 @@ pub struct RequestOptions {
   pub method: Option<String>,
   /// Extra headers for this request.
   pub headers: Option<Vec<(String, String)>>,
-  /// Raw request body.
+  /// Raw binary request body (always sent verbatim without JSON encoding).
   pub data: Option<Vec<u8>>,
+  /// String request body (`data: string` from JS / callers). Sent verbatim
+  /// unless `Content-Type` has media type `application/json` (case-insensitive,
+  /// ignoring parameters) and the string is not already valid JSON, in which
+  /// case it is JSON-encoded per Playwright 1.65.
+  pub text_data: Option<String>,
   /// JSON request body (serialized automatically, sets Content-Type).
   pub json_data: Option<serde_json::Value>,
   /// URL-encoded form data.
@@ -315,6 +321,7 @@ enum ConfiguredSigner {
 #[derive(Clone)]
 struct StandaloneState {
   pool: ErasedClientPool,
+  jar: Arc<cookie::CookieStore>,
   base_url: Option<String>,
   extra_headers: Vec<(String, String)>,
   ignore_https_errors: bool,
@@ -394,10 +401,7 @@ pub(crate) fn rewrite_cookie(
       }
       let parsed = reqwest::Url::parse(&url).map_err(|e| invalid(format!("Invalid cookie url {url:?}: {e}")))?;
       cookie.domain = parsed.host_str().unwrap_or_default().to_string();
-      let path = parsed.path();
-      cookie.path = path
-        .rsplit_once('/')
-        .map_or_else(|| "/".to_string(), |(dir, _)| format!("{dir}/"));
+      cookie.path = cookie::default_cookie_path(parsed.path());
       cookie.secure = parsed.scheme() == "https";
     },
     None if cookie.domain.is_empty() || cookie.path.is_empty() => {
@@ -455,7 +459,7 @@ pub fn cookies_for_urls(
   Ok(
     cookies
       .into_iter()
-      .filter(|cookie| urls.iter().any(|url| fetch::cookie::cookie_matches_url(cookie, url)))
+      .filter(|cookie| urls.iter().any(|url| cookie::cookie_matches_url(cookie, url)))
       .collect(),
   )
 }
@@ -477,10 +481,13 @@ impl HttpClient {
   fn from_options_and_signer(options: HttpClientOptions, web_bot_auth: ConfiguredSigner) -> Self {
     Self {
       mode: ClientMode::Standalone(Box::new(StandaloneState {
+        // Use a jar-less pool so `send_request_loop` owns all cookie matching,
+        // `Set-Cookie` parsing, and `Cookie` header serialization via our
+        // RFC 6265 `cookie` module.
         pool: ErasedClientPool::new(
-          fetch::ClientPool::standalone(options.ignore_https_errors)
-            .with_proxy(options.proxy.as_ref().map(ProxyConfig::transport)),
+          fetch::ClientPool::bridged().with_proxy(options.proxy.as_ref().map(ProxyConfig::transport)),
         ),
+        jar: Arc::new(cookie::CookieStore::default()),
         base_url: options.base_url,
         extra_headers: options.extra_http_headers,
         ignore_https_errors: options.ignore_https_errors,
@@ -537,14 +544,12 @@ impl HttpClient {
   /// A cookie with neither a `url` nor a `domain`/`path` pair.
   pub fn with_storage_state(mut self, state: crate::options::StorageState) -> crate::error::Result<Self> {
     if let ClientMode::Standalone(standalone) = &mut self.mode {
-      if let Some(jar) = standalone.pool.as_pool().jar() {
-        let cookies = state
-          .cookies
-          .into_iter()
-          .map(stored_cookie)
-          .collect::<crate::error::Result<Vec<_>>>()?;
-        jar.add(cookies);
-      }
+      let cookies = state
+        .cookies
+        .into_iter()
+        .map(stored_cookie)
+        .collect::<crate::error::Result<Vec<_>>>()?;
+      standalone.jar.add(cookies);
       standalone.origins = state.origins;
     }
     Ok(self)
@@ -570,7 +575,7 @@ impl HttpClient {
         })
       },
       ClientMode::Standalone(standalone) => Ok(crate::options::StorageState {
-        cookies: standalone.pool.as_pool().jar().map_or_default(|jar| jar.all()),
+        cookies: standalone.jar.all(),
         origins: standalone.origins.clone(),
         credentials: None,
       }),
@@ -628,7 +633,7 @@ impl HttpClient {
         },
         None => Vec::new(),
       },
-      ClientMode::Standalone(standalone) => standalone.pool.as_pool().jar().map_or_default(|jar| jar.all()),
+      ClientMode::Standalone(standalone) => standalone.jar.all(),
     };
     cookies_for_urls(all, urls)
   }
@@ -646,13 +651,11 @@ impl HttpClient {
         None => Ok(()),
       },
       ClientMode::Standalone(standalone) => {
-        if let Some(jar) = standalone.pool.as_pool().jar() {
-          let cookies = cookies
-            .into_iter()
-            .map(stored_cookie)
-            .collect::<crate::error::Result<Vec<_>>>()?;
-          jar.add(cookies);
-        }
+        let cookies = cookies
+          .into_iter()
+          .map(stored_cookie)
+          .collect::<crate::error::Result<Vec<_>>>()?;
+        standalone.jar.add(cookies);
         Ok(())
       },
     }
@@ -677,10 +680,8 @@ impl HttpClient {
         None => Ok(()),
       },
       ClientMode::Standalone(standalone) => {
-        if let Some(jar) = standalone.pool.as_pool().jar() {
-          let filter = options.compile()?;
-          jar.remove(|cookie| filter.matches(cookie));
-        }
+        let filter = options.compile()?;
+        standalone.jar.remove(|cookie| filter.matches(cookie));
         Ok(())
       },
     }
@@ -804,18 +805,18 @@ impl HttpClient {
     }
   }
 
+  fn cookie_backend(&self) -> CookieBackend<'_> {
+    match &self.mode {
+      ClientMode::Standalone(standalone) => CookieBackend::Standalone(&standalone.jar),
+      ClientMode::ContextBound(bound) => CookieBackend::Bridge(&bound.bridge),
+    }
+  }
+
   /// Send a prepared request over this client's transport pool.
   async fn send_prepared(&self, request: fetch::Request) -> crate::error::Result<fetch::Response> {
     let pool = self.transport_pool().await;
-    if let Some(signer) = self.web_bot_auth_signer()?
-      && request.redirect == RedirectMode::Follow
-      && request.max_redirects != Some(0)
-    {
-      return send_with_signed_redirects(&pool, self.bridge(), request, &signer)
-        .await
-        .map_err(|e| crate::error::FerriError::backend(e.to_string()));
-    }
-    fetch::send(&pool, self.bridge(), request)
+    let signer = self.web_bot_auth_signer()?;
+    send_request_loop(&pool, self.cookie_backend(), signer.as_deref(), request)
       .await
       .map_err(|e| crate::error::FerriError::backend(e.to_string()))
   }
@@ -904,9 +905,6 @@ impl HttpClient {
     let signer = self
       .web_bot_auth_signer()
       .map_err(|e| fetch::FetchError::Bridge(e.to_string()))?;
-    if let Some(signer) = signer.as_deref() {
-      apply_web_bot_auth_headers(signer, &url, method.as_str(), &mut headers);
-    }
 
     let pool = self.transport_pool().await;
     let built = fetch::Request {
@@ -923,12 +921,7 @@ impl HttpClient {
       net_guard: request.net_guard,
       challenge: None,
     };
-    if let Some(signer) = signer.as_deref()
-      && built.redirect == RedirectMode::Follow
-    {
-      return send_with_signed_redirects(&pool, self.bridge(), built, signer).await;
-    }
-    fetch::send(&pool, self.bridge(), built).await
+    send_request_loop(&pool, self.cookie_backend(), signer.as_deref(), built).await
   }
 
   /// Lower the Playwright option bag into a [`fetch::Request`], resolving
@@ -940,7 +933,9 @@ impl HttpClient {
     let ignore_default = defaults.ignore_https_errors;
 
     let mut request_url = resolve_url(defaults.base_url.as_deref(), url)?;
-    if let Some(params) = &opts.params {
+    if let Some(params) = &opts.params
+      && !params.is_empty()
+    {
       let mut qp = request_url.query_pairs_mut();
       for (k, v) in params {
         qp.append_pair(k, v);
@@ -980,7 +975,7 @@ impl HttpClient {
       })
     });
 
-    // Request body (mutually exclusive: multipart, json, form, raw data).
+    // Request body (mutually exclusive: multipart, json, form, text_data, raw data).
     let body = if let Some(fields) = &opts.multipart {
       let (bytes, content_type) = fetch::serialize_multipart(fields, &fetch::multipart_boundary());
       headers.set("content-type", content_type);
@@ -993,6 +988,19 @@ impl HttpClient {
       let encoded = serde_urlencoded::to_string(form)
         .map_err(|e| crate::error::FerriError::Backend(format!("serialize form data: {e}")))?;
       fetch::Body::from_bytes(encoded.into_bytes())
+    } else if let Some(text) = opts.text_data {
+      let is_json = headers.get_first("content-type").is_some_and(is_json_content_type);
+      let bytes = if is_json {
+        if serde_json::from_str::<serde_json::Value>(&text).is_ok() {
+          text.into_bytes()
+        } else {
+          serde_json::to_vec(&text)?
+        }
+      } else {
+        headers.set_if_absent("content-type", "application/octet-stream");
+        text.into_bytes()
+      };
+      fetch::Body::from_bytes(bytes)
     } else if let Some(data) = opts.data {
       headers.set_if_absent("content-type", "application/octet-stream");
       fetch::Body::from_bytes(data)
@@ -1146,15 +1154,15 @@ impl HttpClient {
       let credentials = self.http_credentials().await;
       let auth_header_for_401 =
         crate::options::matching_http_credentials(&credentials, request.url.as_str()).map(basic_authorization);
-      let standalone_pool = match &self.mode {
-        ClientMode::Standalone(standalone) => Some(standalone.pool.as_pool()),
+      let standalone_jar = match &self.mode {
+        ClientMode::Standalone(standalone) => Some(standalone.jar.as_ref()),
         ClientMode::ContextBound(_) => None,
       };
       tls_client::send_custom_tls(
         request,
         &tls,
         proxy.as_ref(),
-        standalone_pool,
+        standalone_jar,
         self.bridge(),
         auth_header_for_401,
       )
@@ -1204,6 +1212,11 @@ impl RequestOptions {
       (Some(base), Some(options)) => (base, options),
       (base, options) => return base.or(options),
     };
+    let override_has_body = options.data.is_some()
+      || options.text_data.is_some()
+      || options.json_data.is_some()
+      || options.form.is_some()
+      || options.multipart.is_some();
     Some(Self {
       method: options.method.or(base.method),
       headers: match (options.headers, base.headers) {
@@ -1218,11 +1231,26 @@ impl RequestOptions {
         },
         (explicit, inherited) => explicit.or(inherited),
       },
-      data: options.data.or_else(|| {
-        (options.json_data.is_none() && options.form.is_none() && options.multipart.is_none()).then_some(base.data)?
-      }),
+      data: options.data.or_else(|| (!override_has_body).then_some(base.data)?),
+      text_data: options
+        .text_data
+        .or_else(|| (!override_has_body).then_some(base.text_data)?),
       ..options
     })
+  }
+
+  /// Parse a Playwright `params` query string (stripping an optional leading
+  /// `'?'`) into ordered `(key, value)` pairs using `application/x-www-form-urlencoded`
+  /// semantics (matching `URLSearchParams`).
+  #[must_use]
+  pub fn parse_params_string(query: &str) -> Vec<(String, String)> {
+    let trimmed = query.strip_prefix('?').unwrap_or(query);
+    if trimmed.is_empty() {
+      return Vec::new();
+    }
+    url::form_urlencoded::parse(trimmed.as_bytes())
+      .map(|(k, v)| (k.into_owned(), v.into_owned()))
+      .collect()
   }
 
   /// # Errors
@@ -1269,35 +1297,69 @@ impl RequestOptions {
   }
 
   /// Playwright's `data` routing (`client/fetch.ts` `serializePostData`)
-  /// as the `(data, json_data)` pair [`RequestOptions`] carries: a
-  /// string is a raw body, a byte array is a raw body, and any other
-  /// serializable value is sent as JSON. An explicit `json` always wins.
+  /// into `(data, text_data, json_data)`: a string lands in `text_data` (so
+  /// `build_request` can apply Playwright 1.65's `application/json*` string
+  /// encoding), a byte array lands in `data` (always sent verbatim), and any
+  /// other serializable value lands in `json_data`. An explicit `json` always
+  /// wins.
   ///
-  /// Shared so the NAPI and `QuickJS` bindings cannot route the same
-  /// `data` value to different bodies — which they did, NAPI JSON-ifying
-  /// the byte arrays `QuickJS` sent raw.
+  /// Shared so the NAPI and `QuickJS` bindings cannot route the same `data`
+  /// value to different bodies.
   #[must_use]
-  pub fn split_data(
-    data: Option<serde_json::Value>,
-    json: Option<serde_json::Value>,
-  ) -> (Option<Vec<u8>>, Option<serde_json::Value>) {
+  pub fn split_data(data: Option<serde_json::Value>, json: Option<serde_json::Value>) -> SplitData {
     match (data, json) {
-      (_, Some(json)) => (None, Some(json)),
-      (Some(serde_json::Value::String(s)), None) => (Some(s.into_bytes()), None),
+      (_, Some(json)) => SplitData {
+        json_data: Some(json),
+        ..SplitData::default()
+      },
+      (Some(serde_json::Value::String(s)), None) => SplitData {
+        text_data: Some(s),
+        ..SplitData::default()
+      },
       (Some(serde_json::Value::Array(items)), None) => {
         match items
           .iter()
           .map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
           .collect::<Option<Vec<u8>>>()
         {
-          Some(bytes) => (Some(bytes), None),
-          None => (None, Some(serde_json::Value::Array(items))),
+          Some(bytes) => SplitData {
+            data: Some(bytes),
+            ..SplitData::default()
+          },
+          None => SplitData {
+            json_data: Some(serde_json::Value::Array(items)),
+            ..SplitData::default()
+          },
         }
       },
-      (Some(value), None) => (None, Some(value)),
-      (None, None) => (None, None),
+      (Some(value), None) => SplitData {
+        json_data: Some(value),
+        ..SplitData::default()
+      },
+      (None, None) => SplitData::default(),
     }
   }
+}
+
+/// Result of routing Playwright's `data` / `json` option values into
+/// mutually exclusive body slots on [`RequestOptions`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SplitData {
+  /// Raw binary bytes (sent verbatim, never JSON-encoded).
+  pub data: Option<Vec<u8>>,
+  /// String payload (JSON-encoded only when `Content-Type` is `application/json*`
+  /// and the string is not already valid JSON).
+  pub text_data: Option<String>,
+  /// Structured JSON payload.
+  pub json_data: Option<serde_json::Value>,
+}
+
+/// Whether `content_type` has media type `application/json` (case-insensitive,
+/// ignoring parameters such as `; charset=UTF-8`).
+#[must_use]
+pub(crate) fn is_json_content_type(content_type: &str) -> bool {
+  let media_type = content_type.split(';').next().unwrap_or("").trim();
+  media_type.eq_ignore_ascii_case("application/json")
 }
 
 /// Return `options` with its method set to `method` (verb convenience
@@ -1359,96 +1421,250 @@ fn is_redirect_status(status: u16) -> bool {
   matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
-/// Step redirects manually when a [`crate::web_bot_auth::WebBotAuthSigner`] is
-/// active so each hop strips prior signature headers and only re-signs when the
-/// redirect target's origin is allowlisted (with a fresh `@authority`).
-async fn send_with_signed_redirects(
-  pool: &fetch::ClientPool,
-  bridge: Option<&Arc<dyn ContextBridge>>,
-  request: fetch::Request,
-  signer: &crate::web_bot_auth::WebBotAuthSigner,
-) -> Result<fetch::Response, fetch::FetchError> {
-  let max_hops = request.max_redirects.unwrap_or(20);
-  let mut current_url = request.url;
-  let mut current_method = request.method;
-  let mut current_headers = request.headers;
-  let mut body_bytes = request.body.collect().await?;
-  let credentials = request.credentials;
-  let max_retries = request.max_retries;
-  let timeout = request.timeout;
-  let ignore_https_errors = request.ignore_https_errors;
-  let net_guard = request.net_guard;
-  let challenge = request.challenge;
+#[derive(Clone, Copy)]
+enum CookieBackend<'a> {
+  Standalone(&'a cookie::CookieStore),
+  Bridge(&'a Arc<dyn ContextBridge>),
+}
 
+impl CookieBackend<'_> {
+  async fn cookie_header(self, url: &reqwest::Url) -> Result<Option<String>, fetch::FetchError> {
+    match self {
+      Self::Standalone(jar) => Ok(jar.cookie_header(url)),
+      Self::Bridge(bridge) => {
+        let all = bridge
+          .cookies()
+          .await
+          .map_err(|e| fetch::FetchError::Network(e.to_string()))?;
+        Ok(cookie::format_cookie_header(&all, url))
+      },
+    }
+  }
+
+  async fn store_set_cookies(self, credentials: Credentials, request_url: &reqwest::Url, set_cookies: &[&str]) {
+    if set_cookies.is_empty() {
+      return;
+    }
+    let parsed = cookie::parse_set_cookie_headers(request_url, set_cookies);
+    if parsed.is_empty() {
+      return;
+    }
+    match self {
+      Self::Standalone(jar) if credentials != Credentials::Omit => {
+        jar.add(parsed);
+      },
+      Self::Bridge(bridge) => {
+        let Err(batch_err) = bridge.add_cookies(parsed.clone()).await else {
+          return;
+        };
+        tracing::warn!("context-bound request: batch addCookies failed ({batch_err}), retrying individually");
+        for item in parsed {
+          let name = item.name.clone();
+          if let Err(e) = bridge.add_cookies(vec![item]).await {
+            tracing::warn!("context-bound request: dropping Set-Cookie {name:?}: {e}");
+          }
+        }
+      },
+      Self::Standalone(_) => {},
+    }
+  }
+}
+
+async fn prepare_hop_headers(
+  base_headers: &fetch::Headers,
+  cookie_backend: CookieBackend<'_>,
+  signer: Option<&crate::web_bot_auth::WebBotAuthSigner>,
+  url: &reqwest::Url,
+  method: &reqwest::Method,
+  credentials: Credentials,
+  keep_explicit_cookie: bool,
+) -> Result<fetch::Headers, fetch::FetchError> {
+  let mut hop_headers = base_headers.clone();
+  if credentials == Credentials::Omit {
+    hop_headers.remove("cookie");
+  } else if !keep_explicit_cookie {
+    hop_headers.remove("cookie");
+    if let Some(cookie_val) = cookie_backend.cookie_header(url).await? {
+      hop_headers.set("cookie", cookie_val);
+    }
+  }
+  if let Some(signer) = signer {
+    apply_web_bot_auth_headers(signer, url, method.as_str(), &mut hop_headers);
+  }
+  Ok(hop_headers)
+}
+
+fn rewrite_redirect_state(
+  status: u16,
+  from_url: &reqwest::Url,
+  to_url: &reqwest::Url,
+  has_signer: bool,
+  method: &mut reqwest::Method,
+  replay_body: &mut Option<bytes::Bytes>,
+  headers: &mut fetch::Headers,
+) {
+  let rewrite_to_get = ((status == 301 || status == 302) && *method == reqwest::Method::POST)
+    || (status == 303 && *method != reqwest::Method::GET && *method != reqwest::Method::HEAD);
+  if rewrite_to_get {
+    *method = reqwest::Method::GET;
+    *replay_body = None;
+    for name in [
+      "content-encoding",
+      "content-language",
+      "content-length",
+      "content-location",
+      "content-type",
+    ] {
+      headers.remove(name);
+    }
+  }
+  headers.remove("cookie");
+  if has_signer {
+    strip_web_bot_auth_headers(headers);
+  }
+  if from_url.origin() != to_url.origin() {
+    headers.remove("authorization");
+  }
+}
+
+fn redirect_follow_limit(redirect: RedirectMode, max_redirects: Option<u32>) -> Option<u32> {
+  match redirect {
+    RedirectMode::Manual | RedirectMode::Error => None,
+    RedirectMode::Follow => match max_redirects {
+      Some(0) => None,
+      Some(n) => Some(n),
+      None => Some(20),
+    },
+  }
+}
+
+async fn prepare_loop_body(
+  body: fetch::Body,
+  follow_limit: Option<u32>,
+) -> Result<(Option<bytes::Bytes>, Option<fetch::Body>, bool), fetch::FetchError> {
+  let body_debug = format!("{body:?}");
+  let is_single_use = body_debug == "Body::Stream" || body_debug == "Body::Response";
+  if follow_limit.is_none() || is_single_use {
+    Ok((None, Some(body), is_single_use))
+  } else if body.is_empty() {
+    Ok((None, None, false))
+  } else {
+    Ok((Some(body.collect().await?), None, false))
+  }
+}
+
+/// Unified per-hop send and redirect loop over a jar-less `ferrijs_fetch`
+/// pool. Handles RFC 6265 cookie attachment and `Set-Cookie` persistence on
+/// every hop (standalone jar or browser context bridge), optional RFC 9421
+/// Web Bot Auth per-hop signing, and redirect/timeout budgets.
+async fn send_request_loop(
+  pool: &fetch::ClientPool,
+  cookie_backend: CookieBackend<'_>,
+  signer: Option<&crate::web_bot_auth::WebBotAuthSigner>,
+  request: fetch::Request,
+) -> Result<fetch::Response, fetch::FetchError> {
+  let fetch::Request {
+    mut method,
+    mut url,
+    mut headers,
+    body,
+    redirect,
+    credentials,
+    max_redirects,
+    max_retries,
+    timeout,
+    ignore_https_errors,
+    net_guard,
+    challenge,
+  } = request;
+
+  let method_str = method.to_string();
+  let resolved_url = url.to_string();
+  let explicit_cookie_header = headers.contains("cookie");
+  let follow_limit = redirect_follow_limit(redirect, max_redirects);
+  let (mut replay_body, mut single_use_body, is_single_use_body) = prepare_loop_body(body, follow_limit).await?;
+  let deadline = tokio::time::Instant::now() + timeout;
   let mut hops: u32 = 0;
+
   loop {
-    apply_web_bot_auth_headers(signer, &current_url, current_method.as_str(), &mut current_headers);
+    let timeout_left = deadline
+      .checked_duration_since(tokio::time::Instant::now())
+      .filter(|d| !d.is_zero())
+      .ok_or_else(|| fetch::FetchError::Timeout(format!("{method_str} {resolved_url} timed out")))?;
+
+    let hop_headers = prepare_hop_headers(
+      &headers,
+      cookie_backend,
+      signer,
+      &url,
+      &method,
+      credentials,
+      hops == 0 && explicit_cookie_header,
+    )
+    .await?;
+
+    let hop_body = single_use_body
+      .take()
+      .or_else(|| replay_body.clone().map(fetch::Body::from_bytes))
+      .unwrap_or_else(fetch::Body::empty);
+
     let hop_request = fetch::Request {
-      method: current_method.clone(),
-      url: current_url.clone(),
-      headers: current_headers.clone(),
-      body: fetch::Body::from_bytes(body_bytes.to_vec()),
+      method: method.clone(),
+      url: url.clone(),
+      headers: hop_headers,
+      body: hop_body,
       redirect: RedirectMode::Manual,
       credentials,
       max_redirects: Some(0),
       max_retries,
-      timeout,
+      timeout: timeout_left,
       ignore_https_errors,
       net_guard: net_guard.clone(),
       challenge: challenge.clone(),
     };
-    let mut response = fetch::send(pool, bridge, hop_request).await?;
-    if !is_redirect_status(response.status) {
-      response.redirected = hops > 0;
-      response.unfollowed_redirect = false;
-      return Ok(response);
+
+    let mut response = fetch::send(pool, None, hop_request).await?;
+    cookie_backend
+      .store_set_cookies(credentials, &url, &response.headers.get_set_cookie())
+      .await;
+
+    let status = response.status;
+    if is_redirect_status(status)
+      && let Some(limit) = follow_limit
+      && let Some(location) = response.headers.get_first("location")
+    {
+      if hops >= limit {
+        return Err(fetch::FetchError::TooManyRedirects(limit));
+      }
+      if is_single_use_body && status != 303 {
+        return Err(fetch::FetchError::RedirectRefused(format!(
+          "{method_str} {resolved_url}: cannot follow a redirect for a request with a streaming body"
+        )));
+      }
+      let next_url = url
+        .join(location.trim())
+        .map_err(|e| fetch::FetchError::InvalidUrl(format!("invalid redirect location {location:?}: {e}")))?;
+      rewrite_redirect_state(
+        status,
+        &url,
+        &next_url,
+        signer.is_some(),
+        &mut method,
+        &mut replay_body,
+        &mut headers,
+      );
+      url = next_url;
+      hops += 1;
+      continue;
     }
 
-    let Some(location) = response.headers.get("location") else {
-      response.redirected = hops > 0;
-      response.unfollowed_redirect = false;
-      return Ok(response);
-    };
-
-    if hops >= max_hops {
-      return Err(fetch::FetchError::Bridge(format!(
-        "too many redirects (exceeded {max_hops})"
+    if redirect == RedirectMode::Error && (300..400).contains(&status) {
+      return Err(fetch::FetchError::RedirectRefused(format!(
+        "{method_str} {resolved_url}: unexpected redirect (redirect: \"error\")"
       )));
     }
-    hops += 1;
-
-    let next_url = current_url
-      .join(location.trim())
-      .map_err(|e| fetch::FetchError::InvalidUrl(format!("invalid redirect location {location:?}: {e}")))?;
-
-    let cross_origin = current_url.origin() != next_url.origin();
-    let rewrite_to_get =
-      response.status == 303 || (matches!(response.status, 301 | 302) && current_method == reqwest::Method::POST);
-
-    let filtered: Vec<(String, String)> = current_headers
-      .entries()
-      .iter()
-      .filter(|(name, _)| {
-        let lower = name.to_ascii_lowercase();
-        if matches!(lower.as_str(), "signature-agent" | "signature-input" | "signature") {
-          return false;
-        }
-        if cross_origin && matches!(lower.as_str(), "authorization" | "cookie") {
-          return false;
-        }
-        if rewrite_to_get && matches!(lower.as_str(), "content-type" | "content-length") {
-          return false;
-        }
-        true
-      })
-      .cloned()
-      .collect();
-    current_headers = fetch::Headers::from_pairs(filtered);
-
-    if rewrite_to_get {
-      current_method = reqwest::Method::GET;
-      body_bytes = bytes::Bytes::new();
-    }
-    current_url = next_url;
+    response.redirected = hops > 0;
+    response.unfollowed_redirect = redirect == RedirectMode::Manual && (300..400).contains(&status);
+    return Ok(response);
   }
 }

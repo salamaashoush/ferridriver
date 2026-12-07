@@ -29,15 +29,23 @@ mod response_tests {
     };
     assert_eq!(
       rewritten("https://example.com/app/page.html?q=1"),
-      ("example.com".into(), "/app/".into(), true, None)
+      ("example.com".into(), "/app".into(), true, None)
+    );
+    assert_eq!(
+      rewritten("https://example.com/foo/bar"),
+      ("example.com".into(), "/foo".into(), true, None)
     );
     assert_eq!(
       rewritten("http://example.com"),
       ("example.com".into(), "/".into(), false, None)
     );
     assert_eq!(
+      rewritten("http://example.com/single"),
+      ("example.com".into(), "/".into(), false, None)
+    );
+    assert_eq!(
       rewritten("http://127.0.0.1:8080/a/b/"),
-      ("127.0.0.1".into(), "/a/b/".into(), false, None)
+      ("127.0.0.1".into(), "/a/b".into(), false, None)
     );
 
     let refused = |cookie| rewrite_cookie(cookie).unwrap_err().to_string();
@@ -949,5 +957,385 @@ mod web_bot_auth_tests {
       ..HttpClientOptions::default()
     };
     assert!(HttpClient::try_new(bad, None).is_err());
+  }
+}
+
+#[cfg(test)]
+mod rfc6265_and_request_parity_tests {
+  use std::io::{Read as _, Write as _};
+  use std::net::TcpListener;
+  use std::sync::{Arc, Mutex};
+
+  use super::cookie::{
+    cookie_domain_matches, cookie_matches_url, cookie_path_matches, default_cookie_path, format_cookie_header,
+    parse_raw_set_cookie, parse_set_cookie_headers,
+  };
+  use super::*;
+
+  fn mk_cookie(name: &str, value: &str, domain: &str, path: &str, secure: bool) -> crate::backend::CookieData {
+    crate::backend::CookieData {
+      name: name.into(),
+      value: value.into(),
+      domain: domain.into(),
+      path: path.into(),
+      secure,
+      http_only: false,
+      expires: None,
+      same_site: Some(crate::backend::SameSite::Lax),
+      url: None,
+    }
+  }
+
+  #[derive(Debug, Clone)]
+  struct CapturedRequest {
+    path_and_query: String,
+    cookie: String,
+    content_type: String,
+    body: Vec<u8>,
+  }
+
+  fn spawn_echo_server(
+    handler: impl Fn(&str) -> (u16, Vec<(String, String)>, &'static str) + Send + Sync + 'static,
+  ) -> (String, Arc<Mutex<Vec<CapturedRequest>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let log: Arc<Mutex<Vec<CapturedRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let log_srv = Arc::clone(&log);
+    let handler = Arc::new(handler);
+
+    std::thread::spawn(move || {
+      for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { break };
+        let log = Arc::clone(&log_srv);
+        let handler = Arc::clone(&handler);
+        std::thread::spawn(move || {
+          let mut buf = Vec::new();
+          let mut byte = [0u8; 1];
+          while !buf.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+            buf.push(byte[0]);
+          }
+          let header_text = String::from_utf8_lossy(&buf).to_string();
+          let mut lines = header_text.lines();
+          let req_line = lines.next().unwrap_or_default();
+          let path_and_query = req_line.split_whitespace().nth(1).unwrap_or("/").to_string();
+          let mut cookie = String::new();
+          let mut content_type = String::new();
+          let mut content_length = 0usize;
+          for line in lines {
+            let Some((k, v)) = line.split_once(':') else { continue };
+            match k.to_ascii_lowercase().as_str() {
+              "cookie" => cookie = v.trim().to_string(),
+              "content-type" => content_type = v.trim().to_string(),
+              "content-length" => content_length = v.trim().parse().unwrap_or(0),
+              _ => {},
+            }
+          }
+          let mut body = vec![0u8; content_length];
+          if content_length > 0 {
+            let _ = stream.read_exact(&mut body);
+          }
+          log.lock().unwrap().push(CapturedRequest {
+            path_and_query: path_and_query.clone(),
+            cookie,
+            content_type,
+            body,
+          });
+          let (status, resp_headers, resp_body) = handler(&path_and_query);
+          let mut resp = format!(
+            "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n",
+            resp_body.len()
+          );
+          for (k, v) in resp_headers {
+            use std::fmt::Write as _;
+            let _ = write!(resp, "{k}: {v}\r\n");
+          }
+          resp.push_str("\r\n");
+          resp.push_str(resp_body);
+          let _ = stream.write_all(resp.as_bytes());
+          let _ = stream.shutdown(std::net::Shutdown::Both);
+        });
+      }
+    });
+
+    (format!("http://{addr}"), log)
+  }
+
+  #[test]
+  fn rfc6265_path_matching_strict_boundaries() {
+    // Path=/api matches /api, /api/, /api/v2, but NOT /apiv2.
+    assert!(cookie_path_matches("/api", "/api"));
+    assert!(cookie_path_matches("/api/", "/api"));
+    assert!(cookie_path_matches("/api/v2", "/api"));
+    assert!(!cookie_path_matches("/apiv2", "/api"));
+    assert!(!cookie_path_matches("/", "/api"));
+
+    // Path=/foo/ matches /foo/ and /foo/bar, but NOT /foo.
+    assert!(!cookie_path_matches("/foo", "/foo/"));
+    assert!(cookie_path_matches("/foo/", "/foo/"));
+    assert!(cookie_path_matches("/foo/bar", "/foo/"));
+    assert!(!cookie_path_matches("/foobar", "/foo/"));
+
+    // Root path matches everything rooted at '/'.
+    assert!(cookie_path_matches("/", "/"));
+    assert!(cookie_path_matches("/anything", "/"));
+    assert!(cookie_path_matches("/a/b/c", "/"));
+  }
+
+  #[test]
+  fn rfc6265_domain_matching_host_only_vs_dot_domain() {
+    // Host-only cookie: exact hostname only (case-insensitive), never subdomains.
+    assert!(cookie_domain_matches("example.com", "example.com"));
+    assert!(cookie_domain_matches("EXAMPLE.COM", "example.com"));
+    assert!(!cookie_domain_matches("sub.example.com", "example.com"));
+    assert!(!cookie_domain_matches("a.b.example.com", "example.com"));
+    assert!(!cookie_domain_matches("notexample.com", "example.com"));
+
+    // Dot-domain cookie: apex domain and subdomains on a dot boundary.
+    assert!(cookie_domain_matches("example.com", ".example.com"));
+    assert!(cookie_domain_matches("sub.example.com", ".example.com"));
+    assert!(cookie_domain_matches("a.b.example.com", ".example.com"));
+    assert!(cookie_domain_matches("SUB.EXAMPLE.COM", ".example.com"));
+    assert!(!cookie_domain_matches("notexample.com", ".example.com"));
+    assert!(!cookie_domain_matches("example.com.evil.com", ".example.com"));
+
+    // IP addresses only match exact host, never dot-domain suffixes.
+    assert!(cookie_domain_matches("127.0.0.1", "127.0.0.1"));
+    assert!(!cookie_domain_matches("127.0.0.1", ".0.1"));
+  }
+
+  #[test]
+  fn rfc6265_default_cookie_path_excludes_trailing_slash() {
+    assert_eq!(default_cookie_path("/foo/bar"), "/foo");
+    assert_eq!(default_cookie_path("/foo/bar/baz"), "/foo/bar");
+    assert_eq!(default_cookie_path("/foo/"), "/foo");
+    assert_eq!(default_cookie_path("/foo"), "/");
+    assert_eq!(default_cookie_path("/"), "/");
+    assert_eq!(default_cookie_path(""), "/");
+    assert_eq!(default_cookie_path("relative/path"), "/");
+  }
+
+  #[test]
+  fn rfc6265_nameless_cookies_parse_and_serialize_without_equals() {
+    let parsed = parse_raw_set_cookie("token; Path=/; HttpOnly").expect("nameless cookie");
+    assert_eq!(parsed.name, "");
+    assert_eq!(parsed.value, "token");
+    assert_eq!(parsed.path, "/");
+    assert!(parsed.http_only);
+
+    let leading_eq = parse_raw_set_cookie("=tok2; Path=/").expect("leading-equals nameless cookie");
+    assert_eq!(leading_eq.name, "");
+    assert_eq!(leading_eq.value, "tok2");
+
+    // Empty name AND empty value are ignored.
+    assert!(parse_raw_set_cookie("").is_none());
+    assert!(parse_raw_set_cookie("; Path=/").is_none());
+    assert!(parse_raw_set_cookie("=; Path=/").is_none());
+
+    // Response Set-Cookie parsing applies default-path without trailing slash.
+    let resp_url = reqwest::Url::parse("https://example.com/foo/bar").unwrap();
+    let from_headers = parse_set_cookie_headers(&resp_url, &["token", "a=1"]);
+    assert_eq!(from_headers.len(), 2);
+    assert_eq!(from_headers[0].name, "");
+    assert_eq!(from_headers[0].value, "token");
+    assert_eq!(from_headers[0].domain, "example.com");
+    assert_eq!(from_headers[0].path, "/foo");
+
+    // Outgoing Cookie header formats nameless cookies as `token`, NOT `=token`.
+    let header = format_cookie_header(&from_headers, &reqwest::Url::parse("https://example.com/foo").unwrap());
+    assert_eq!(header.as_deref(), Some("token; a=1"));
+  }
+
+  #[test]
+  fn cookie_matches_url_enforces_path_domain_and_secure() {
+    let url = |u: &str| reqwest::Url::parse(u).unwrap();
+    let api = mk_cookie("k", "1", "example.com", "/api", false);
+    assert!(cookie_matches_url(&api, &url("http://example.com/api")));
+    assert!(cookie_matches_url(&api, &url("http://example.com/api/v2")));
+    assert!(!cookie_matches_url(&api, &url("http://example.com/apiv2")));
+    assert!(!cookie_matches_url(&api, &url("http://sub.example.com/api")));
+
+    let trailing = mk_cookie("k", "1", ".example.com", "/foo/", false);
+    assert!(!cookie_matches_url(&trailing, &url("http://example.com/foo")));
+    assert!(cookie_matches_url(&trailing, &url("http://example.com/foo/")));
+    assert!(cookie_matches_url(&trailing, &url("http://sub.example.com/foo/bar")));
+
+    let secure = mk_cookie("s", "1", "example.com", "/", true);
+    assert!(!cookie_matches_url(&secure, &url("http://example.com/")));
+    assert!(cookie_matches_url(&secure, &url("https://example.com/")));
+    let local_secure = mk_cookie("s", "1", "localhost", "/", true);
+    assert!(cookie_matches_url(&local_secure, &url("http://localhost/")));
+  }
+
+  #[tokio::test]
+  async fn standalone_client_enforces_rfc6265_paths_and_nameless_cookies_over_http() {
+    let (base, log) = spawn_echo_server(|path| match path {
+      "/set" => (
+        200,
+        vec![
+          ("Set-Cookie".into(), "baretoken; Path=/".into()),
+          ("Set-Cookie".into(), "api=1; Path=/api".into()),
+          ("Set-Cookie".into(), "slash=2; Path=/foo/".into()),
+        ],
+        "ok",
+      ),
+      _ => (200, vec![], "ok"),
+    });
+
+    let client = HttpClient::new(HttpClientOptions::default());
+    client.get(&format!("{base}/set")).await.unwrap();
+
+    // Verify stored nameless cookie in jar.
+    let stored = client.cookies(&[]).await.unwrap();
+    let nameless = stored
+      .iter()
+      .find(|c| c.name.is_empty())
+      .expect("nameless cookie stored");
+    assert_eq!(nameless.value, "baretoken");
+
+    // /apiv2 must NOT receive `api=1`, only `baretoken` (without leading '=').
+    client.get(&format!("{base}/apiv2")).await.unwrap();
+    // /api/v2 MUST receive `api=1` and `baretoken`.
+    client.get(&format!("{base}/api/v2")).await.unwrap();
+    // /foo must NOT receive `slash=2`.
+    client.get(&format!("{base}/foo")).await.unwrap();
+    // /foo/bar MUST receive `slash=2` and `baretoken`.
+    client.get(&format!("{base}/foo/bar")).await.unwrap();
+
+    let entries = log.lock().unwrap();
+    assert_eq!(entries[1].cookie, "baretoken");
+    assert_eq!(entries[2].cookie, "api=1; baretoken");
+    assert_eq!(entries[3].cookie, "baretoken");
+    assert_eq!(entries[4].cookie, "slash=2; baretoken");
+  }
+
+  #[tokio::test]
+  async fn json_content_type_with_charset_encodes_non_json_strings_only() {
+    let (base, log) = spawn_echo_server(|_| (200, vec![], "ok"));
+    let client = HttpClient::new(HttpClientOptions::default());
+
+    // 1. Valid JSON string with `application/json;charset=UTF-8` -> sent as-is.
+    let valid_json_opts = RequestOptions {
+      headers: Some(vec![("Content-Type".into(), "application/json;charset=UTF-8".into())]),
+      text_data: Some(r#"{"hello":"world"}"#.into()),
+      ..RequestOptions::default()
+    };
+    client
+      .post(&format!("{base}/valid"))
+      .options(valid_json_opts)
+      .await
+      .unwrap();
+
+    // 2. Non-JSON string with mixed-case `Application/JSON; charset=utf-8` -> JSON-encoded.
+    let non_json_opts = RequestOptions {
+      headers: Some(vec![("CONTENT-TYPE".into(), "Application/JSON; charset=utf-8".into())]),
+      text_data: Some("plain \"quoted\" text".into()),
+      ..RequestOptions::default()
+    };
+    client
+      .post(&format!("{base}/plain"))
+      .options(non_json_opts)
+      .await
+      .unwrap();
+
+    // 3. Raw bytes (`data`) with `application/json;charset=UTF-8` -> ALWAYS sent verbatim.
+    let raw_bytes_opts = RequestOptions {
+      headers: Some(vec![("Content-Type".into(), "application/json;charset=UTF-8".into())]),
+      data: Some(b"raw non-json bytes".to_vec()),
+      ..RequestOptions::default()
+    };
+    client
+      .post(&format!("{base}/raw"))
+      .options(raw_bytes_opts)
+      .await
+      .unwrap();
+
+    // 4. Non-JSON Content-Type with string -> sent verbatim without JSON encoding.
+    let text_plain_opts = RequestOptions {
+      headers: Some(vec![("Content-Type".into(), "text/plain; charset=utf-8".into())]),
+      text_data: Some("plain text".into()),
+      ..RequestOptions::default()
+    };
+    client
+      .post(&format!("{base}/text"))
+      .options(text_plain_opts)
+      .await
+      .unwrap();
+
+    // 5. Context-level extraHTTPHeaders `application/json; charset=UTF-8` also applies.
+    let json_client = HttpClient::new(HttpClientOptions {
+      extra_http_headers: vec![("Content-Type".into(), "application/json; charset=UTF-8".into())],
+      ..HttpClientOptions::default()
+    });
+    json_client
+      .post(&format!("{base}/ctx-header"))
+      .options(RequestOptions {
+        text_data: Some("bare-string".into()),
+        ..RequestOptions::default()
+      })
+      .await
+      .unwrap();
+
+    let entries = log.lock().unwrap();
+    assert_eq!(entries[0].body, br#"{"hello":"world"}"#);
+    assert_eq!(entries[0].content_type, "application/json;charset=UTF-8");
+
+    assert_eq!(entries[1].body, br#""plain \"quoted\" text""#);
+    assert_eq!(entries[1].content_type, "Application/JSON; charset=utf-8");
+
+    assert_eq!(entries[2].body, b"raw non-json bytes");
+    assert_eq!(entries[2].content_type, "application/json;charset=UTF-8");
+
+    assert_eq!(entries[3].body, b"plain text");
+    assert_eq!(entries[3].content_type, "text/plain; charset=utf-8");
+
+    assert_eq!(entries[4].body, br#""bare-string""#);
+  }
+
+  #[tokio::test]
+  async fn query_params_append_onto_existing_url_query_without_replacing() {
+    let (base, log) = spawn_echo_server(|_| (200, vec![], "ok"));
+    let client = HttpClient::new(HttpClientOptions::default());
+
+    let parsed = RequestOptions::parse_params_string("?a=1&b=two&existing=extra");
+    assert_eq!(
+      parsed,
+      vec![
+        ("a".into(), "1".into()),
+        ("b".into(), "two".into()),
+        ("existing".into(), "extra".into()),
+      ]
+    );
+    assert_eq!(
+      RequestOptions::parse_params_string("x=hello+world&y=%2Ffoo"),
+      vec![("x".into(), "hello world".into()), ("y".into(), "/foo".into())]
+    );
+    assert_eq!(RequestOptions::parse_params_string("?"), Vec::<(String, String)>::new());
+    assert_eq!(RequestOptions::parse_params_string(""), Vec::<(String, String)>::new());
+
+    client
+      .get(&format!("{base}/items?existing=0&keep=yes"))
+      .options(RequestOptions {
+        params: Some(parsed),
+        ..RequestOptions::default()
+      })
+      .await
+      .unwrap();
+
+    // Empty params list must not add a stray '?' to a queryless URL.
+    client
+      .get(&format!("{base}/clean"))
+      .options(RequestOptions {
+        params: Some(Vec::new()),
+        ..RequestOptions::default()
+      })
+      .await
+      .unwrap();
+
+    let entries = log.lock().unwrap();
+    assert_eq!(
+      entries[0].path_and_query,
+      "/items?existing=0&keep=yes&a=1&b=two&existing=extra"
+    );
+    assert_eq!(entries[1].path_and_query, "/clean");
   }
 }

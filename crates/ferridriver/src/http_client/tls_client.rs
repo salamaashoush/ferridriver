@@ -114,7 +114,7 @@ pub(super) async fn send_custom_tls(
   request: fetch::Request,
   tls: &TlsConfig,
   proxy: Option<&ProxyConfig>,
-  standalone_pool: Option<&fetch::ClientPool>,
+  standalone_jar: Option<&super::cookie::CookieStore>,
   bridge: Option<&Arc<dyn ContextBridge>>,
   auth_header_for_401: Option<String>,
 ) -> Result<HttpResponse> {
@@ -136,7 +136,7 @@ pub(super) async fn send_custom_tls(
   let client = build_reqwest_client(identity, &root_certs, request.ignore_https_errors, proxy, policy)?;
 
   let mut headers = request.headers;
-  attach_cookies(&request.url, request.credentials, &mut headers, standalone_pool, bridge).await;
+  attach_cookies(&request.url, request.credentials, &mut headers, standalone_jar, bridge).await;
 
   let body_bytes = request
     .body
@@ -180,7 +180,7 @@ async fn attach_cookies(
   url: &reqwest::Url,
   credentials: Credentials,
   headers: &mut fetch::Headers,
-  standalone_pool: Option<&fetch::ClientPool>,
+  standalone_jar: Option<&super::cookie::CookieStore>,
   bridge: Option<&Arc<dyn ContextBridge>>,
 ) {
   let has_cookie_header = headers
@@ -188,13 +188,15 @@ async fn attach_cookies(
     .iter()
     .any(|(name, _)| name.eq_ignore_ascii_case("cookie"));
   if credentials != Credentials::Omit && !has_cookie_header {
-    let cookies = load_cookies_for_url(url, standalone_pool, bridge).await;
-    if !cookies.is_empty() {
-      let header_val = cookies
-        .iter()
-        .map(|c| format!("{}={}", c.name, c.value))
-        .collect::<Vec<_>>()
-        .join("; ");
+    let header_val = if let Some(bridge) = bridge {
+      let all = bridge.cookies().await.unwrap_or_default();
+      super::cookie::format_cookie_header(&all, url)
+    } else if let Some(jar) = standalone_jar {
+      jar.cookie_header(url)
+    } else {
+      None
+    };
+    if let Some(header_val) = header_val {
       headers.set("cookie", header_val);
     }
   }
@@ -285,22 +287,4 @@ async fn dispatch_once(
     req = req.body(body);
   }
   req.send().await.map_err(|error| FerriError::backend(error.to_string()))
-}
-
-async fn load_cookies_for_url(
-  url: &reqwest::Url,
-  standalone_pool: Option<&fetch::ClientPool>,
-  bridge: Option<&Arc<dyn ContextBridge>>,
-) -> Vec<crate::backend::CookieData> {
-  let all = if let Some(bridge) = bridge {
-    bridge.cookies().await.unwrap_or_default()
-  } else if let Some(pool) = standalone_pool {
-    pool.jar().map_or_default(|jar| jar.all())
-  } else {
-    Vec::new()
-  };
-  all
-    .into_iter()
-    .filter(|cookie| fetch::cookie::cookie_matches_url(cookie, url))
-    .collect()
 }
