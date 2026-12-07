@@ -49,7 +49,7 @@ impl WsTransport {
     }
     let budget = crate::operation_budget::OperationBudget::current(30_000)?;
     let (ws_stream, _) = budget
-      .wait(Box::pin(tokio_tungstenite::connect_async_with_config(
+      .wait(Box::pin(ferridriver_transport::ws::connect_async_with_config(
         request, None, true,
       )))
       .await

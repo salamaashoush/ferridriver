@@ -27,7 +27,7 @@ async fn observe(server: &FixtureServer, scenario: Scenario) -> Result<Value> {
     },
     Scenario::Websocket => {
       let url = format!("{}/fx/ws", server.url().replacen("http", "ws", 1));
-      let (mut socket, _) = tokio_tungstenite::connect_async(&url).await?;
+      let (mut socket, _) = Box::pin(tokio_tungstenite::connect_async(&url)).await?;
       socket
         .send(tokio_tungstenite::tungstenite::Message::Text("ping-1".into()))
         .await?;

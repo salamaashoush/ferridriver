@@ -224,9 +224,7 @@ async fn connect_socket(
   let request = websocket_request(ws_url, headers)?;
   let budget = OperationBudget::current(30_000)?;
   let (socket, _) = budget
-    .wait(Box::pin(tokio_tungstenite::connect_async_with_config(
-      request, None, true,
-    )))
+    .wait(Box::pin(crate::ws::connect_async_with_config(request, None, true)))
     .await
     .map_err(|error| error.error("connecting BiDi WebSocket"))?
     .map_err(|error| FerriError::backend(format!("BiDi WebSocket connection failed: {error}")))?;

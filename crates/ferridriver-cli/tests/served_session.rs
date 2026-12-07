@@ -130,7 +130,7 @@ fn cli_in(registry: &std::path::Path, dir: &std::path::Path, args: &[&str]) -> a
 /// reporting each page's target id as it appears.
 async fn watch_pages(endpoint: &str) -> anyhow::Result<mpsc::UnboundedReceiver<String>> {
   use tokio_tungstenite::tungstenite::Message;
-  let (socket, _) = tokio_tungstenite::connect_async(endpoint).await?;
+  let (socket, _) = Box::pin(tokio_tungstenite::connect_async(endpoint)).await?;
   let (mut sink, mut source) = socket.split();
   sink
     .send(Message::text(
@@ -337,7 +337,7 @@ struct Cdp {
 impl Cdp {
   async fn connect(endpoint: &str) -> anyhow::Result<Self> {
     Ok(Self {
-      socket: tokio_tungstenite::connect_async(endpoint).await?.0,
+      socket: Box::pin(tokio_tungstenite::connect_async(endpoint)).await?.0,
       next: 0,
     })
   }
