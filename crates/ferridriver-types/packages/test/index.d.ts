@@ -29,17 +29,30 @@ export interface TestProject {
   name: string;
 }
 
+export interface TestInfoError {
+  message?: string;
+  stack?: string;
+  value?: string;
+  cause?: TestInfoError;
+  errorContext?: string;
+  location?: Location;
+}
+
 export interface TestInfo {
+  readonly testId: string;
   readonly title: string;
   readonly titlePath: string[];
   readonly file: string;
   readonly line: number;
   readonly column: number;
+  readonly fn: Function;
   readonly retry: number;
   readonly workerIndex: number;
   readonly parallelIndex: number;
   readonly repeatEachIndex: number;
   readonly timeout: number;
+  readonly duration: number;
+  readonly status?: 'passed' | 'failed' | 'timedOut' | 'skipped' | 'interrupted';
   readonly expectedStatus: 'passed' | 'failed' | 'timedOut' | 'skipped';
   readonly tags: string[];
   readonly outputDir: string;
@@ -50,8 +63,10 @@ export interface TestInfo {
   readonly config: Record<string, unknown>;
   /** What the test declared and recorded; pushing onto it records the annotation, as in Playwright. */
   annotations: TestDetailsAnnotation[];
+  readonly attachments: ReporterAttachment[];
   readonly attachmentCount: number;
-  readonly errors: string[];
+  readonly error?: TestInfoError;
+  readonly errors: Array<TestInfoError | string>;
   attach(
     name: string,
     contentType: string,
@@ -189,6 +204,7 @@ export interface FixtureOptions {
 /// What a worker-scoped fixture is given as its third argument: the part
 /// of `TestInfo` every test in the worker shares.
 export interface WorkerInfo {
+  readonly config: ReporterFullConfig;
   readonly workerIndex: number;
   readonly parallelIndex: number;
   readonly project: TestProject;
@@ -888,6 +904,7 @@ export interface GenericMatchers {
   toMatchObject(subset: object): void;
   toBeInstanceOf(ctor: Function): void;
   toThrow(matcher?: string | RegExp | Function | { message?: string | RegExp; name?: string }): void | Promise<void>;
+  toThrowError(matcher?: string | RegExp | Function | { message?: string | RegExp; name?: string }): void | Promise<void>;
   toMatchSnapshot(name: string | ReadonlyArray<string>, options?: SnapshotComparisonOptions): void;
   toMatchSnapshot(options?: SnapshotComparisonOptions & { name?: string | ReadonlyArray<string> }): void;
 }
@@ -2592,8 +2609,9 @@ export interface ConsoleMessage {
   type(): string;
   text(): string;
   args(): JSHandle[];
-  location(): { url: string; lineNumber: number; columnNumber: number };
+  location(): { url: string; line: number; column: number; lineNumber: number; columnNumber: number };
   page(): Page | null;
+  worker(): Worker | null;
 }
 
 export interface Dialog {
@@ -2613,6 +2631,7 @@ export interface Download {
   failure(): Promise<string | null>;
   cancel(): Promise<void>;
   delete(): Promise<void>;
+  createReadStream(): Promise<unknown>;
   page(): Page | null;
 }
 
@@ -2666,9 +2685,13 @@ export interface CDPSession {
     params?: Record<string, unknown>,
     options?: { timeout?: number; signal?: AbortSignal }
   ): Promise<unknown>;
-  on(event: string, handler: (params: unknown) => void): void;
-  once(event: string, handler: (params: unknown) => void): void;
-  off(event: string, handler: (params: unknown) => void): void;
+  on(event: 'close', handler: (session: CDPSession) => void): this;
+  on(event: 'event', handler: (payload: { method: string; params: unknown }) => void): this;
+  on(event: string, handler: (params: unknown) => void): this;
+  once(event: 'close', handler: (session: CDPSession) => void): this;
+  once(event: 'event', handler: (payload: { method: string; params: unknown }) => void): this;
+  once(event: string, handler: (params: unknown) => void): this;
+  off(event: string, handler?: (params: unknown) => void): this;
   detach(): Promise<void>;
 }
 
@@ -2678,12 +2701,18 @@ export interface Worker {
   /** Runs in the worker's global scope; `arg` crosses by value. */
   evaluate<R, Arg>(pageFunction: PageFunction<Arg, R>, arg: Arg): Promise<NoInfer<R>>;
   evaluate<R>(pageFunction: PageFunction<void, R>, arg?: undefined): Promise<NoInfer<R>>;
+  evaluateHandle<R, Arg>(pageFunction: PageFunction<Arg, R>, arg: Arg): Promise<JSHandle<R>>;
+  evaluateHandle<R>(pageFunction: PageFunction<void, R>, arg?: undefined): Promise<JSHandle<R>>;
   waitForEvent(event: 'close', optionsOrTimeout?: number | { timeout?: number }): Promise<Worker>;
+  waitForEvent(event: 'console', optionsOrTimeout?: number | { timeout?: number }): Promise<ConsoleMessage>;
   on(event: 'close', listener: (worker: Worker) => void): this;
+  on(event: 'console', listener: (message: ConsoleMessage) => void): this;
   addListener(event: 'close', listener: (worker: Worker) => void): this;
+  addListener(event: 'console', listener: (message: ConsoleMessage) => void): this;
   once(event: 'close', listener: (worker: Worker) => void): this;
-  off(event: 'close', listener?: (worker: Worker) => void): this;
-  removeListener(event: 'close', listener?: (worker: Worker) => void): this;
+  once(event: 'console', listener: (message: ConsoleMessage) => void): this;
+  off(event: 'close' | 'console', listener?: (arg: any) => void): this;
+  removeListener(event: 'close' | 'console', listener?: (arg: any) => void): this;
 }
 
 /** What each page event hands its listeners and `waitForEvent`. */
@@ -3015,8 +3044,10 @@ export interface Disposable {
 }
 
 export interface ScreencastFrame {
-  buffer: Buffer;
+  data: Buffer;
   timestamp: number;
+  viewportWidth: number;
+  viewportHeight: number;
 }
 
 export interface ScreencastStartOptions {
@@ -3070,6 +3101,7 @@ export interface Cookie {
   httpOnly?: boolean;
   secure?: boolean;
   sameSite?: 'Strict' | 'Lax' | 'None';
+  partitionKey?: string;
 }
 
 /** One IndexedDB database of an origin, as Playwright's `storageState` writes it. */
@@ -3124,11 +3156,38 @@ export interface Credentials {
   install(): Promise<void>;
 }
 
+export interface DebuggerLocation {
+  file: string;
+  line?: number;
+  column?: number;
+}
+
+export interface DebuggerPausedDetails {
+  location: DebuggerLocation;
+  title: string;
+}
+
+export interface Debugger {
+  on(event: 'pausedstatechanged', listener: () => void): this;
+  once(event: 'pausedstatechanged', listener: () => void): this;
+  addListener(event: 'pausedstatechanged', listener: () => void): this;
+  removeListener(event: 'pausedstatechanged', listener: () => void): this;
+  off(event: 'pausedstatechanged', listener?: () => void): this;
+  prependListener(event: 'pausedstatechanged', listener: () => void): this;
+  requestPause(): Promise<void>;
+  resume(): Promise<void>;
+  next(): Promise<void>;
+  runTo(location: DebuggerLocation): Promise<void>;
+  pausedDetails(): DebuggerPausedDetails | null;
+}
+
 export interface BrowserContext {
   newPage(options?: { background?: boolean }): Promise<Page>;
   // Playwright's pages() is synchronous; ferridriver resolves the list
   // from the Rust browser state, so it is a promise here.
   pages(): Page[];
+  serviceWorkers(): Worker[];
+  readonly debugger: Debugger;
   // pages() after asking the browser which windows it has: a classic
   // WebDriver session is not told of one opened behind its back.
   discoverPages(): Promise<Page[]>;
@@ -3252,6 +3311,7 @@ export interface BrowserType {
       timeout?: number;
       artifactsDir?: string;
       noDefaults?: boolean;
+      isLocal?: boolean;
     }
   ): Promise<Browser>;
   launchPersistentContext(userDataDir: string, options?: BrowserContextOptions & LaunchOptions): Promise<BrowserContext>;
@@ -3390,6 +3450,8 @@ export interface Browser {
   isConnected(): boolean;
   close(): Promise<void>;
   newBrowserCDPSession(): Promise<CDPSession>;
+  startTracing(page?: Page, options?: { path?: string; screenshots?: boolean; categories?: string[] }): Promise<void>;
+  stopTracing(): Promise<Buffer>;
   waitForEvent(event: 'context' | 'disconnected', optionsOrPredicate?: number | ((event: unknown) => boolean) | { predicate?: (event: unknown) => boolean; timeout?: number; signal?: AbortSignal }): Promise<unknown>;
   on(event: 'context' | 'disconnected', handler: (arg: unknown) => void): this;
   addListener(event: 'context' | 'disconnected', handler: (arg: unknown) => void): this;
@@ -3498,6 +3560,7 @@ export interface APIRequestNewContextOptions {
 }
 
 export interface APIRequestContext {
+  readonly tracing: Tracing;
   /**
    * Playwright's `request.newContext(options?)`: a standalone context
    * with its own cookies, under the same network policy as this one.
@@ -3687,7 +3750,7 @@ export interface Reporter {
   onTestEnd?(test: ReporterTestCase, result: ReporterTestResult): void;
   onStepBegin?(test: ReporterTestCase, result: ReporterTestResult, step: ReporterTestStep): void;
   onStepEnd?(test: ReporterTestCase, result: ReporterTestResult, step: ReporterTestStep): void;
-  onError?(error: ReporterTestError): void;
+  onError?(error: ReporterTestError, workerInfo?: WorkerInfo): void;
   onEnd?(result: ReporterFullResult): void | Promise<{ status?: ReporterFullResult['status'] } | undefined | void>;
   onExit?(): void | Promise<void>;
   printsToStdio?(): boolean;
@@ -3706,7 +3769,7 @@ export interface ReporterV2 {
   onTestEnd?(test: ReporterTestCase, result: ReporterTestResult): void;
   onStepBegin?(test: ReporterTestCase, result: ReporterTestResult, step: ReporterTestStep): void;
   onStepEnd?(test: ReporterTestCase, result: ReporterTestResult, step: ReporterTestStep): void;
-  onError?(error: ReporterTestError): void;
+  onError?(error: ReporterTestError, workerInfo?: WorkerInfo): void;
   onEnd?(result: ReporterFullResult): void | Promise<{ status?: ReporterFullResult['status'] } | undefined | void>;
   onExit?(): void | Promise<void>;
   printsToStdio?(): boolean;
