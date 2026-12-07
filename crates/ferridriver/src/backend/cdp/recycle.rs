@@ -927,6 +927,18 @@ async fn clear_kept_session_on(
   session: &str,
   plan: ClearPlan<'_>,
 ) -> Result<()> {
+  if !plan.network_dirty && !plan.permissions_dirty && !plan.download_touched && plan.origins.is_empty() {
+    let on_page = Some(session);
+    tokio::try_join!(
+      transport.send_command_raw(on_page, "Page.resetNavigationHistory", super::EMPTY_PARAMS_RAW),
+      transport.send_command_raw(
+        on_page,
+        "Runtime.evaluate",
+        r#"{"expression":"window.name = ''; undefined"}"#,
+      ),
+    )?;
+    return Ok(());
+  }
   let mut cmds = Vec::with_capacity(6 + plan.origins.len());
   push_clears(&mut cmds, transport, browser_context_id, session, &plan);
   futures::future::try_join_all(cmds).await?;

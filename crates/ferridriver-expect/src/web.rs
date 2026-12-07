@@ -150,18 +150,27 @@ fn settled(error: &FerriError) -> bool {
   )
 }
 
-/// `retryWithProgressAndBackoff`: the large steps are dropped for short
-/// timeouts so a 100ms assertion still gets several looks.
-fn backoff(timeout: Option<Duration>) -> Vec<u64> {
-  let mut scale = vec![20, 50, 100, 100, 500];
-  if let Some(timeout) = timeout {
-    let limit = timeout.as_millis() / 5;
-    while scale.last().is_some_and(|last| u128::from(*last) > limit) {
-      scale.pop();
-    }
+/// `retryWithProgressAndBackoff` step schedule (leading `0` plus Playwright's
+/// progressive delays). Stored inline to avoid per-assertion `Vec` allocations.
+const BACKOFF_SCALE: [u64; 6] = [0, 20, 50, 100, 100, 500];
+
+/// Active prefix length of [`BACKOFF_SCALE`]: the large steps are dropped for
+/// short timeouts so a 100ms assertion still gets several looks.
+fn backoff_len(timeout: Option<Duration>) -> usize {
+  let Some(timeout) = timeout else {
+    return BACKOFF_SCALE.len();
+  };
+  let limit = timeout.as_millis() / 5;
+  let mut len = BACKOFF_SCALE.len();
+  while len > 1 && u128::from(BACKOFF_SCALE[len - 1]) > limit {
+    len -= 1;
   }
-  scale.insert(0, 0);
-  scale
+  len
+}
+
+fn backoff_step(timeout: Option<Duration>, step: usize) -> u64 {
+  let len = backoff_len(timeout);
+  BACKOFF_SCALE[step.min(len - 1)]
 }
 
 impl<'a> WebAssert<'a> {
@@ -171,11 +180,15 @@ impl<'a> WebAssert<'a> {
     self,
   ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AssertionFailure>> + Send + 'a>> {
     Box::pin(async move {
-      let span = self
-        .receiver
-        .page()
-        .begin_expect_trace(self.method, self.trace_params())
-        .await;
+      let span = if ferridriver::trace::call_origins_wanted() {
+        self
+          .receiver
+          .page()
+          .begin_expect_trace(self.method, self.trace_params())
+          .await
+      } else {
+        None
+      };
       let result = ferridriver::trace::within_assertion(self.poll()).await;
       if let Some(span) = span {
         self
@@ -208,7 +221,7 @@ impl<'a> WebAssert<'a> {
     // Playwright's `timeout: 0` is no timeout at all.
     let limit = (!self.timeout.is_zero()).then_some(self.timeout);
     let deadline = limit.map(|limit| tokio::time::Instant::now() + limit);
-    let mut log = CallLog::new(self);
+    let mut log = CallLog::default();
     let mut last: Option<ExpectOutcome> = None;
 
     // Playwright fails an assertion whose `signal` fires the way it fails
@@ -221,7 +234,6 @@ impl<'a> WebAssert<'a> {
     // resolves immediately inside the same RTT instead of bouncing between
     // `expect_once` and `waitForChange`. Slices stay capped at 500ms so
     // frame-hop re-resolution, navigations, and aborts react promptly.
-    let steps = backoff(limit);
     let mut err_step = 0usize;
     let mut first = true;
     loop {
@@ -271,7 +283,7 @@ impl<'a> WebAssert<'a> {
         Err(_) => {
           // Transient error (frame navigating / not attached yet): brief
           // backoff before retrying.
-          let pause = Duration::from_millis(steps[err_step.min(steps.len() - 1)].max(20));
+          let pause = Duration::from_millis(backoff_step(limit, err_step).max(20));
           err_step = err_step.saturating_add(1);
           let left = deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
           if left.is_some_and(|r| r.is_zero()) || aborted() {
@@ -344,7 +356,7 @@ impl<'a> WebAssert<'a> {
         .map(|e| e.trim_end_matches('\n').to_owned()),
     );
     lines.push(String::new());
-    lines.extend(log.render());
+    lines.extend(log.render_for(self));
     let page_url = self.receiver.page().url();
     if !page_url.is_empty() && !matches!(self.method, "toHaveURL" | "toContainURL") {
       lines.push(format!("Page URL: {page_url}"));
@@ -499,13 +511,17 @@ impl Shown {
 
 /// Collapses identical consecutive attempts the way upstream's call log
 /// does (`N × locator resolved to ...`).
+///
+/// Header lines (`Expect ...` and `waiting for ...`) are formatted lazily only
+/// when rendering a failure, keeping first-try passing assertions allocation-free
+/// and avoiding two redundant selector parses per assertion.
+#[derive(Default)]
 struct CallLog {
-  header: Vec<String>,
   attempts: Vec<(usize, Vec<String>)>,
 }
 
 impl CallLog {
-  fn new(assertion: &WebAssert<'_>) -> Self {
+  fn header_lines(assertion: &WebAssert<'_>) -> Vec<String> {
     let not = if assertion.params.is_not { "not " } else { "" };
     let target = assertion.receiver.description().map_or_default(|s| format!(" {s}"));
     let mut header = vec![format!(
@@ -516,10 +532,7 @@ impl CallLog {
     if let Some(target) = assertion.receiver.waiting_for() {
       header.push(format!("waiting for {target}"));
     }
-    Self {
-      header,
-      attempts: Vec::new(),
-    }
+    header
   }
 
   fn attempt(&mut self, lines: &[String]) {
@@ -529,9 +542,13 @@ impl CallLog {
     }
   }
 
-  fn render(&self) -> Vec<String> {
+  fn render_for(&self, assertion: &WebAssert<'_>) -> Vec<String> {
+    self.render_with_header(&Self::header_lines(assertion))
+  }
+
+  fn render_with_header(&self, header: &[String]) -> Vec<String> {
     let mut out = vec!["Call log:".to_owned()];
-    out.extend(self.header.iter().map(|line| format!("  - {line}")));
+    out.extend(header.iter().map(|line| format!("  - {line}")));
     for (count, lines) in &self.attempts {
       for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
@@ -662,18 +679,19 @@ mod tests {
 
   #[test]
   fn short_timeouts_drop_the_long_backoff_steps() {
-    assert_eq!(backoff(Some(Duration::from_millis(1000))), vec![0, 20, 50, 100, 100]);
-    assert_eq!(backoff(Some(Duration::from_secs(5))), vec![0, 20, 50, 100, 100, 500]);
-    assert_eq!(backoff(Some(Duration::from_millis(50))), vec![0]);
-    assert_eq!(backoff(None), vec![0, 20, 50, 100, 100, 500]);
+    let steps = |t| &BACKOFF_SCALE[..backoff_len(t)];
+    assert_eq!(steps(Some(Duration::from_millis(1000))), &[0, 20, 50, 100, 100]);
+    assert_eq!(steps(Some(Duration::from_secs(5))), &[0, 20, 50, 100, 100, 500]);
+    assert_eq!(steps(Some(Duration::from_millis(50))), &[0]);
+    assert_eq!(steps(None), &[0, 20, 50, 100, 100, 500]);
+    assert_eq!(backoff_step(Some(Duration::from_millis(1000)), 99), 100);
+    assert_eq!(backoff_step(Some(Duration::from_millis(50)), 4), 0);
   }
 
   #[test]
   fn repeated_attempts_collapse_in_the_call_log() {
-    let mut log = CallLog {
-      header: vec!["waiting for locator('input')".into()],
-      attempts: Vec::new(),
-    };
+    let mut log = CallLog::default();
+    let header = vec!["waiting for locator('input')".into()];
     let attempt = vec![
       "  locator resolved to <input/>".to_owned(),
       "  unexpected value \"unchecked\"".to_owned(),
@@ -681,7 +699,7 @@ mod tests {
     log.attempt(&attempt);
     log.attempt(&attempt);
     assert_eq!(
-      log.render().join("\n"),
+      log.render_with_header(&header).join("\n"),
       "Call log:\n  - waiting for locator('input')\n    - 2 × locator resolved to <input/>\n    - unexpected value \"unchecked\""
     );
   }
@@ -727,6 +745,23 @@ mod tests {
     assert_eq!(
       prefix_message(None, "expect(locator).toHaveText(expected) failed".into()),
       "expect(locator).toHaveText(expected) failed"
+    );
+  }
+
+  #[test]
+  fn lazy_call_log_starts_empty_and_preserves_distinct_attempts() {
+    let mut log = CallLog::default();
+    assert_eq!(log.attempts.len(), 0);
+    let header = vec!["Expect \"toHaveText\" with timeout 5000ms".into()];
+    assert_eq!(
+      log.render_with_header(&header),
+      vec!["Call log:", "  - Expect \"toHaveText\" with timeout 5000ms"]
+    );
+    log.attempt(&["  unexpected value \"a\"".into()]);
+    log.attempt(&["  unexpected value \"b\"".into()]);
+    assert_eq!(
+      log.render_with_header(&header).join("\n"),
+      "Call log:\n  - Expect \"toHaveText\" with timeout 5000ms\n    - unexpected value \"a\"\n    - unexpected value \"b\""
     );
   }
 }

@@ -509,21 +509,20 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Runtime.evaluate`, the target has closed, or the command outlives
   /// its time budget.
   pub async fn url(&self) -> Result<Option<String>> {
-    let result = self
-      .cmd(
+    let mut result = self
+      .cmd_raw(
         "Runtime.evaluate",
-        serde_json::json!({
-            "expression": "location.href",
-            "returnByValue": true,
-        }),
+        r#"{"expression":"location.href","returnByValue":true}"#,
       )
       .await?;
     Ok(
       result
-        .get("result")
-        .and_then(|r| r.get("value"))
-        .and_then(|v| v.as_str())
-        .map(std::string::ToString::to_string),
+        .get_mut("result")
+        .and_then(|r| r.get_mut("value"))
+        .and_then(|v| match v.take() {
+          serde_json::Value::String(s) => Some(s),
+          _ => None,
+        }),
     )
   }
 
@@ -532,21 +531,20 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Runtime.evaluate`, the target has closed, or the command outlives
   /// its time budget.
   pub async fn title(&self) -> Result<Option<String>> {
-    let result = self
-      .cmd(
+    let mut result = self
+      .cmd_raw(
         "Runtime.evaluate",
-        serde_json::json!({
-            "expression": "document.title",
-            "returnByValue": true,
-        }),
+        r#"{"expression":"document.title","returnByValue":true}"#,
       )
       .await?;
     Ok(
       result
-        .get("result")
-        .and_then(|r| r.get("value"))
-        .and_then(|v| v.as_str())
-        .map(std::string::ToString::to_string),
+        .get_mut("result")
+        .and_then(|r| r.get_mut("value"))
+        .and_then(|v| match v.take() {
+          serde_json::Value::String(s) => Some(s),
+          _ => None,
+        }),
     )
   }
 }
