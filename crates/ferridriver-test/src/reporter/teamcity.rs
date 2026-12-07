@@ -213,7 +213,7 @@ impl Reporter for TeamCityReporter {
         self.out.write_raw(&block);
       },
 
-      ReporterEvent::RunError { error } => {
+      ReporterEvent::RunError { error, .. } => {
         self.out.write(&message(
           "message",
           &[

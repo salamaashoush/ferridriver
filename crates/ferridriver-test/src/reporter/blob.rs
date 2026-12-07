@@ -125,6 +125,8 @@ pub enum WireEvent {
   },
   RunError {
     error: WireFailure,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_info: Option<Box<crate::reporter::api::WorkerInfo>>,
   },
   WorkerFinished {
     worker_id: u32,
@@ -627,8 +629,9 @@ impl WireEvent {
       ReporterEvent::TestFinished { outcome } => Self::TestFinished {
         outcome: Box::new(WireOutcome::from_runtime(outcome, sink)),
       },
-      ReporterEvent::RunError { error } => Self::RunError {
+      ReporterEvent::RunError { error, worker_info } => Self::RunError {
         error: wire_failure(error, sink),
+        worker_info: worker_info.clone(),
       },
       ReporterEvent::WorkerFinished { worker_id } => Self::WorkerFinished { worker_id: *worker_id },
       ReporterEvent::RunFinished {
@@ -697,8 +700,9 @@ impl WireEvent {
       Self::TestFinished { outcome } => ReporterEvent::TestFinished {
         outcome: Arc::new(outcome.into_runtime(resources)),
       },
-      Self::RunError { error } => ReporterEvent::RunError {
+      Self::RunError { error, worker_info } => ReporterEvent::RunError {
         error: Box::new(runtime_failure(error, resources)),
+        worker_info,
       },
       Self::WorkerFinished { worker_id } => ReporterEvent::WorkerFinished { worker_id },
       Self::RunFinished {

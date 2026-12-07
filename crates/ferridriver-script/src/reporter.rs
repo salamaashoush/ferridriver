@@ -49,7 +49,7 @@ enum Protocol {
 /// so an error or a chunk that arrives before the suite exists would
 /// reach it before it knows the config.
 enum Deferred {
-  Error(api::ReportedError),
+  Error(Box<api::ReportedError>, Option<Box<api::WorkerInfo>>),
   Stdio {
     stderr: bool,
     text: String,
@@ -604,6 +604,25 @@ fn error_obj<'js>(ctx: &Ctx<'js>, error: &api::ReportedError) -> rquickjs::Resul
   Ok(obj)
 }
 
+fn worker_info_obj<'js>(ctx: &Ctx<'js>, info: &api::WorkerInfo) -> rquickjs::Result<Object<'js>> {
+  let obj = Object::new(ctx.clone())?;
+  obj.set("workerIndex", info.worker_index)?;
+  obj.set("parallelIndex", info.parallel_index)?;
+  if let Some(project) = &info.project {
+    obj.set("project", crate::bindings::convert::json_to_js(ctx, project)?)?;
+  } else {
+    obj.set("project", Object::new(ctx.clone())?)?;
+  }
+  if let Some(config) = &info.config {
+    obj.set("config", crate::bindings::convert::json_to_js(ctx, config)?)?;
+  } else if let Ok(Some(saved_cfg)) = state(ctx, |s| s.config.clone())
+    && let Ok(cfg) = saved_cfg.restore(ctx)
+  {
+    obj.set("config", cfg)?;
+  }
+  Ok(obj)
+}
+
 fn attachment_obj<'js>(ctx: &Ctx<'js>, attachment: &api::Attachment) -> rquickjs::Result<Object<'js>> {
   let obj = Object::new(ctx.clone())?;
   obj.set("name", attachment.name.clone())?;
@@ -960,9 +979,12 @@ fn flush_deferred(ctx: &Ctx<'_>) -> Result<(), ScriptError> {
   let deferred = state(ctx, |s| std::mem::take(&mut s.deferred))?;
   for item in deferred {
     match item {
-      Deferred::Error(error) => {
-        let value = js(error_obj(ctx, &error))?.into_value();
-        dispatch(ctx, "onError", vec![value])?;
+      Deferred::Error(error, worker_info) => {
+        let mut args = vec![js(error_obj(ctx, &error))?.into_value()];
+        if let Some(wi) = worker_info {
+          args.push(js(worker_info_obj(ctx, &wi))?.into_value());
+        }
+        dispatch(ctx, "onError", args)?;
       },
       Deferred::Stdio {
         stderr,
@@ -1131,14 +1153,20 @@ impl JsReporter {
     self.report("onTestEnd", outcome);
   }
 
-  async fn run_error(&mut self, error: api::ReportedError) {
+  async fn run_error(&mut self, error: api::ReportedError, worker_info: Option<api::WorkerInfo>) {
     let Some(vm) = self.vm().await else { return };
     let outcome = crate::vm_with!(vm => |ctx| {
       if !state(&ctx, |s| s.began)? && state(&ctx, |s| s.protocol)? == Protocol::V1 {
-        return state(&ctx, |s| s.deferred.push(Deferred::Error(error)));
+        return state(&ctx, |s| {
+          s.deferred
+            .push(Deferred::Error(Box::new(error), worker_info.map(Box::new)));
+        });
       }
-      let value = js(error_obj(&ctx, &error))?.into_value();
-      dispatch(&ctx, "onError", vec![value])
+      let mut args = vec![js(error_obj(&ctx, &error))?.into_value()];
+      if let Some(wi) = worker_info {
+        args.push(js(worker_info_obj(&ctx, &wi))?.into_value());
+      }
+      dispatch(&ctx, "onError", args)
     })
     .await;
     self.report("onError", outcome);
@@ -1252,8 +1280,10 @@ impl Reporter for JsReporter {
         let id = outcome.test_id.stable_id(&outcome.project_name);
         self.test_end(id, outcome.attempt, api::attempt(outcome)).await;
       },
-      ReporterEvent::RunError { error } => {
-        self.run_error(api::error(error, None)).await;
+      ReporterEvent::RunError { error, worker_info } => {
+        self
+          .run_error(api::error(error, None), worker_info.as_deref().cloned())
+          .await;
       },
       ReporterEvent::RunFinished { status, duration, .. } => {
         let result = api::FullResult {
@@ -1499,5 +1529,105 @@ export default class ModeReporter {
       .preprocess(&preamble, &mut edits)
       .await
       .expect("preprocess succeeds and validates modes + project.workers");
+  }
+
+  #[tokio::test]
+  async fn on_error_delivers_worker_info_as_second_argument() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out_file = dir.path().join("errors.json");
+    let reporter_path = dir.path().join("error-reporter.ts");
+    std::fs::write(
+      &reporter_path,
+      format!(
+        r"
+import fs from 'node:fs';
+export default class ErrorReporter {{
+  private records: any[] = [];
+  version() {{ return 'v2'; }}
+  onError(error: any, workerInfo?: any) {{
+    this.records.push({{
+      message: error.message,
+      hasWorkerInfo: workerInfo !== undefined,
+      workerIndex: workerInfo?.workerIndex,
+      parallelIndex: workerInfo?.parallelIndex,
+      projectName: workerInfo?.project?.name,
+      configWorkers: workerInfo?.config?.workers,
+    }});
+  }}
+  onEnd() {{
+    fs.writeFileSync({}, JSON.stringify(this.records));
+  }}
+}}
+",
+        serde_json::to_string(&out_file.display().to_string()).expect("json path")
+      ),
+    )
+    .expect("write reporter");
+
+    let entry = ReporterConfig {
+      name: reporter_path.display().to_string(),
+      options: std::collections::BTreeMap::new(),
+    };
+    let config = TestConfig::default();
+    let module = Arc::new(
+      load(&entry, &config, dir.path(), ScriptCaps::default(), None)
+        .await
+        .expect("load reporter"),
+    );
+    let mut reporter = module.reporter();
+
+    reporter
+      .on_event(&ReporterEvent::RunStarted {
+        total_tests: 1,
+        num_workers: 2,
+        metadata: serde_json::Value::Null,
+        start_time: std::time::SystemTime::now(),
+        preamble: Arc::new(api::RunPreamble::empty()),
+      })
+      .await;
+    // 1. Run-level error (no workerInfo)
+    reporter
+      .on_event(&ReporterEvent::RunError {
+        error: Box::new(ferridriver_test::model::TestFailure::msg("global setup failed")),
+        worker_info: None,
+      })
+      .await;
+    // 2. Worker-level error (with WorkerInfo)
+    reporter
+      .on_event(&ReporterEvent::RunError {
+        error: Box::new(ferridriver_test::model::TestFailure::msg(
+          "worker fixture teardown failed",
+        )),
+        worker_info: Some(Box::new(api::WorkerInfo {
+          worker_index: 3,
+          parallel_index: 1,
+          project: Some(serde_json::json!({ "name": "chromium" })),
+          config: Some(serde_json::json!({ "workers": 4 })),
+        })),
+      })
+      .await;
+    reporter
+      .on_event(&ReporterEvent::RunFinished {
+        total: 1,
+        passed: 1,
+        failed: 0,
+        skipped: 0,
+        flaky: 0,
+        duration: std::time::Duration::from_millis(10),
+        status: RunStatus::Failed,
+      })
+      .await;
+
+    let raw = std::fs::read_to_string(&out_file).expect("read errors.json");
+    let records: serde_json::Value = serde_json::from_str(&raw).expect("parse json");
+    assert_eq!(records[0]["message"], "global setup failed");
+    assert_eq!(records[0]["hasWorkerInfo"], false);
+
+    assert_eq!(records[1]["message"], "worker fixture teardown failed");
+    assert_eq!(records[1]["hasWorkerInfo"], true);
+    assert_eq!(records[1]["workerIndex"], 3);
+    assert_eq!(records[1]["parallelIndex"], 1);
+    assert_eq!(records[1]["projectName"], "chromium");
+    assert_eq!(records[1]["configWorkers"], 4);
   }
 }

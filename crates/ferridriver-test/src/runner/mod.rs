@@ -731,6 +731,7 @@ impl TestRunner {
     if event_bus.has_subscribers() {
       event_bus.emit(ReporterEvent::RunError {
         error: Box::new(crate::model::TestFailure::msg("No tests found")),
+        worker_info: None,
       });
     }
     ExecuteSummary {
@@ -1143,6 +1144,7 @@ impl TestRunner {
       // no output at all, the reason only reachable through RUST_LOG.
       event_bus.emit(ReporterEvent::RunError {
         error: Box::new(crate::model::TestFailure::msg(format!("Invalid fixtures: {e}"))),
+        worker_info: None,
       });
       return Err(ExecuteSummary {
         exit_code: exit::FAILED,
@@ -1185,6 +1187,7 @@ impl TestRunner {
         // and a report with no tests and this error beats a silent one.
         event_bus.emit(ReporterEvent::RunError {
           error: Box::new(crate::model::TestFailure::msg(format!("webServer start failed: {e}"))),
+          worker_info: None,
         });
         Err(ExecuteSummary {
           exit_code: exit::INFRASTRUCTURE,
@@ -1260,6 +1263,7 @@ impl TestRunner {
       failed = true;
       event_bus.emit(ReporterEvent::RunError {
         error: Box::new(err.context("global teardown failed")),
+        worker_info: None,
       });
     }
     if let Err(err) = global_pool.teardown_all().await {
@@ -1269,6 +1273,7 @@ impl TestRunner {
         error: Box::new(crate::model::TestFailure::msg(format!(
           "global fixture teardown failed: {err}"
         ))),
+        worker_info: None,
       });
     }
     failed
@@ -1313,6 +1318,7 @@ impl TestRunner {
         screenshot: None,
         error_context: None,
       }),
+      worker_info: None,
     });
     event_bus.emit(ReporterEvent::RunFinished {
       total: total_tests,
@@ -1506,7 +1512,7 @@ impl TestRunner {
     &self,
     cx: ResultCollection<'_>,
     mut result_rx: mpsc::Receiver<WorkerTestResult>,
-    worker_handles: &mut Vec<tokio::task::JoinHandle<ferridriver::Result<()>>>,
+    worker_handles: &mut Vec<tokio::task::JoinHandle<Result<(), WorkerExitError>>>,
   ) -> AttemptHistory {
     let ResultCollection {
       dispatcher,
@@ -1703,25 +1709,43 @@ fn record_attempt(
   }
 }
 
+/// Worker exit failure carrying the originating worker's [`api::WorkerInfo`]
+/// so `Reporter.onError(error, workerInfo)` receives it.
+struct WorkerExitError {
+  worker_info: crate::reporter::api::WorkerInfo,
+  error: ferridriver::FerriError,
+}
+
 /// Wait for every worker to finish. Returns whether any failed to clean
-/// up, each failure reported on `event_bus` as a run error.
+/// up, each failure reported on `event_bus` as a run error with the
+/// originating worker's `WorkerInfo` when available.
 async fn join_workers(
-  worker_handles: Vec<tokio::task::JoinHandle<ferridriver::Result<()>>>,
+  worker_handles: Vec<tokio::task::JoinHandle<Result<(), WorkerExitError>>>,
   event_bus: &EventBus,
 ) -> bool {
   let mut infrastructure_failed = false;
   for handle in worker_handles {
-    let outcome = handle
-      .await
-      .map_err(|error| error.to_string())
-      .and_then(|result| result.map_err(|error| error.to_string()));
-    if let Err(error) = outcome {
-      infrastructure_failed = true;
-      event_bus.emit(ReporterEvent::RunError {
-        error: Box::new(crate::model::TestFailure::msg(format!(
-          "worker cleanup failed: {error}"
-        ))),
-      });
+    match handle.await {
+      Ok(Ok(())) => {},
+      Ok(Err(worker_err)) => {
+        infrastructure_failed = true;
+        event_bus.emit(ReporterEvent::RunError {
+          error: Box::new(crate::model::TestFailure::msg(format!(
+            "worker cleanup failed: {}",
+            worker_err.error
+          ))),
+          worker_info: Some(Box::new(worker_err.worker_info)),
+        });
+      },
+      Err(join_err) => {
+        infrastructure_failed = true;
+        event_bus.emit(ReporterEvent::RunError {
+          error: Box::new(crate::model::TestFailure::msg(format!(
+            "worker cleanup failed: {join_err}"
+          ))),
+          worker_info: None,
+        });
+      },
     }
   }
   infrastructure_failed
@@ -1869,7 +1893,7 @@ struct WorkerSpawner {
 }
 
 impl WorkerSpawner {
-  fn spawn(&self, place: crate::dispatcher::RosterPlace) -> tokio::task::JoinHandle<ferridriver::Result<()>> {
+  fn spawn(&self, place: crate::dispatcher::RosterPlace) -> tokio::task::JoinHandle<Result<(), WorkerExitError>> {
     let config = Arc::clone(&self.config);
     let event_bus = self.event_bus.clone();
     let live_traces = self.live_traces;
@@ -1932,13 +1956,17 @@ impl WorkerSpawner {
           Arc::clone(&stop_flag),
           pending,
         ))
-        .await?;
+        .await
+        .map_err(|error| WorkerExitError {
+          worker_info: crate::reporter::api::worker_info(id, lease.index(), &config),
+          error,
+        })?;
         pending = exit.pending;
         if (pending.is_none() && !exit.restart) || stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
           break;
         }
       }
-      Ok::<(), ferridriver::FerriError>(())
+      Ok::<(), WorkerExitError>(())
     })
   }
 }

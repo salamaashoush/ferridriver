@@ -58,11 +58,11 @@ pub struct TestInfo {
   /// Set when the attempt failed in a way a retry cannot fix
   /// (Playwright's `_hasNonRetriableError`).
   pub non_retriable: Arc<std::sync::atomic::AtomicBool>,
-  /// Hard errors collected during test execution. The worker pushes
-  /// the primary failure here after the test body returns; afterEach
-  /// hooks observe the full list. Mirrors Playwright's
-  /// `testInfo.errors`.
-  pub errors: Arc<Mutex<Vec<TestFailure>>>,
+  /// Hard errors collected during test execution (including each flattened
+  /// sub-error of an `AggregateError`). The worker drains this alongside
+  /// `soft_errors` when settling the attempt; `afterEach` hooks observe the
+  /// full list. Mirrors Playwright's `testInfo.errors`.
+  pub errors: Arc<std::sync::Mutex<Vec<TestFailure>>>,
   /// Optional suffix used to differentiate snapshot files between
   /// configurations. Mirrors Playwright's `testInfo.snapshotSuffix`.
   pub snapshot_suffix: Arc<Mutex<String>>,
@@ -198,7 +198,7 @@ impl TestInfo {
       steps: Arc::default(),
       soft_errors: Arc::new(std::sync::Mutex::new(Vec::new())),
       non_retriable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-      errors: Arc::new(Mutex::new(Vec::new())),
+      errors: Arc::new(std::sync::Mutex::new(Vec::new())),
       snapshot_suffix: Arc::new(Mutex::new(String::new())),
       column: None,
       project: None,
@@ -380,6 +380,27 @@ impl TestInfo {
       .collect()
   }
 
+  /// Record a hard error thrown during test or hook execution (including
+  /// each flattened sub-error of an `AggregateError`).
+  pub fn add_error(&self, error: TestFailure) {
+    self
+      .errors
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .push(error);
+  }
+
+  /// Drain all recorded hard errors for final reporting.
+  #[must_use]
+  pub fn drain_errors(&self) -> Vec<TestFailure> {
+    self
+      .errors
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .drain(..)
+      .collect()
+  }
+
   /// The failures a soft assertion has recorded so far, without
   /// draining them — what `testInfo.errors` reads.
   #[must_use]
@@ -391,6 +412,21 @@ impl TestInfo {
       .iter()
       .map(|e| e.message.clone())
       .collect()
+  }
+
+  /// All error messages recorded on this attempt so far (hard errors first,
+  /// then soft-assertion errors) — what `testInfo.errors` reads.
+  #[must_use]
+  pub fn all_error_messages(&self) -> Vec<String> {
+    let mut out: Vec<String> = self
+      .errors
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .iter()
+      .map(|e| e.message.clone())
+      .collect();
+    out.extend(self.soft_error_messages());
+    out
   }
 
   /// Record a test step.

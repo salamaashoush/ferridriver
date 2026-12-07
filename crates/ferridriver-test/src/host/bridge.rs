@@ -37,6 +37,10 @@ pub struct InfoBridge {
   /// runtime ones.
   static_annotations: Vec<(String, Option<String>)>,
   attachment_count: AtomicUsize,
+  /// Sync mirror of recorded attachments for `testInfo.attachments`.
+  recorded_attachments: Mutex<Vec<crate::reporter::api::Attachment>>,
+  /// Current attempt status for `testInfo.status` (e.g. observed in `afterEach`).
+  status: Mutex<Option<String>>,
   failure_context: Mutex<Option<String>>,
   /// Memoized `(file, line, column) -> StepLocation` remaps so repeated
   /// assertions inside loops pay one source-map lookup instead of thousands.
@@ -63,6 +67,8 @@ impl InfoBridge {
       annotations: Mutex::new(Vec::new()),
       static_annotations,
       attachment_count: AtomicUsize::new(0),
+      recorded_attachments: Mutex::new(Vec::new()),
+      status: Mutex::new(None),
       failure_context: Mutex::new(None),
       location_cache: Mutex::new(rustc_hash::FxHashMap::default()),
     }
@@ -157,6 +163,12 @@ impl TestHostBridge for InfoBridge {
   fn attach(&self, name: String, content_type: String, body: Vec<u8>, step_id: Option<String>) -> BridgeFuture<()> {
     let info = Arc::clone(&self.test_info);
     self.attachment_count.fetch_add(1, Ordering::Relaxed);
+    Self::lock(&self.recorded_attachments).push(crate::reporter::api::Attachment {
+      name: name.clone(),
+      content_type: content_type.clone(),
+      path: None,
+      body: Some(body.clone()),
+    });
     Box::pin(async move {
       info
         .attach_to_step(name, content_type, AttachmentBody::Bytes(body), step_id)
@@ -246,8 +258,53 @@ impl TestHostBridge for InfoBridge {
     Ok(resolved.absolute_snapshot_path.display().to_string())
   }
 
+  fn record_error(&self, message: String, stack: Option<String>, diff: Option<String>, error_context: Option<String>) {
+    self.test_info.add_error(crate::model::TestFailure {
+      message,
+      stack,
+      diff,
+      screenshot: None,
+      error_context,
+    });
+  }
+
+  fn attachments(&self) -> Vec<crate::reporter::api::Attachment> {
+    Self::lock(&self.recorded_attachments).clone()
+  }
+
+  fn duration_ms(&self) -> u64 {
+    u64::try_from(self.test_info.elapsed().as_millis()).unwrap_or(u64::MAX)
+  }
+
+  fn status(&self) -> Option<String> {
+    let explicit = Self::lock(&self.status).clone();
+    if let Some(status) = explicit {
+      return Some(status);
+    }
+    if self.modifiers.skipped.load(Ordering::Relaxed) {
+      return Some("skipped".to_string());
+    }
+    if !self.test_info.all_error_messages().is_empty() {
+      return Some("failed".to_string());
+    }
+    None
+  }
+
+  fn set_status(&self, status: String) {
+    *Self::lock(&self.status) = Some(status);
+  }
+
+  fn test_id(&self) -> Option<String> {
+    Some(
+      self
+        .test_info
+        .test_id
+        .stable_id(self.test_info.project_name().as_deref().unwrap_or_default()),
+    )
+  }
+
   fn errors(&self) -> Vec<String> {
-    self.test_info.soft_error_messages()
+    self.test_info.all_error_messages()
   }
 
   fn call_owner(&self) -> Option<String> {

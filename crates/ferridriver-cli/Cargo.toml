@@ -71,17 +71,17 @@ tempfile = "3"
 # before handing a tsconfig to serde_json, so `ext check` reads an
 # author's `paths` through the same parser the bundler resolved it with.
 json-strip-comments = "3"
+# `show-report` serves `.zip` HTML report archives directly in-memory without
+# extracting to disk, and Windows `upgrade` unpacks release zips.
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
-# Windows releases are zip archives.
-zip = { version = "9", default-features = false, features = ["deflate"] }
 # Keeps the session host from inheriting the opener's stdio handles.
 windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }
 sha1 = "0.11"
-zip = { version = "9", default-features = false, features = ["deflate"] }
 base64 = { workspace = true }
 tokio-tungstenite = "0.30"
 futures = { workspace = true }

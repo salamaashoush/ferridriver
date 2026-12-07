@@ -1067,6 +1067,7 @@ mod tests {
           screenshot: None,
           error_context: None,
         }),
+        worker_info: None,
       })
       .await;
     let report = reporter.report();

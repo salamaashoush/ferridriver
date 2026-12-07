@@ -42,7 +42,8 @@ pub(crate) use session::{
 };
 pub(crate) use test::{RustTestArgs, TestRunArgs, TestRunner};
 pub(crate) use tools::{
-  AgentTarget, CodegenArgs, CompletionsArgs, InitArgs, InstallArgs, McpArgs, MergeReportsArgs, UpgradeArgs,
+  AgentTarget, CodegenArgs, CompletionsArgs, InitArgs, InstallArgs, McpArgs, MergeReportsArgs, ShowReportArgs,
+  UpgradeArgs,
 };
 pub(crate) use trace::{TraceArgs, TraceCommand, TraceLsArgs, TraceSection, TraceShowArgs, TraceViewArgs};
 pub(crate) use worker::WorkerArgs;
@@ -203,6 +204,7 @@ impl Cli {
       Command::Trace(a) => a.config.clone(),
       Command::Audit(a) => a.config.clone(),
       Command::MergeReports(a) => a.config.clone(),
+      Command::ShowReport(a) => a.config.clone(),
       Command::Worker(a) => a.config.clone(),
       Command::Init(_)
       | Command::Install(_)
@@ -260,6 +262,7 @@ impl Cli {
       | Command::Ext(_)
       | Command::Trace(_)
       | Command::MergeReports(_)
+      | Command::ShowReport(_)
       | Command::Upgrade(_)
       | Command::Completions(_) => false,
     }
@@ -458,6 +461,16 @@ pub(crate) enum Command {
       ferridriver merge-reports shard-*/report.zip --reporter html --reporter junit"
   )]
   MergeReports(MergeReportsArgs),
+
+  /// Serve an HTML test report directory or `.zip` archive directly in-memory.
+  #[command(
+    name = "show-report",
+    after_help = "Examples:\n  \
+      ferridriver show-report\n  \
+      ferridriver show-report playwright-report\n  \
+      ferridriver show-report report.zip --port 9323 --no-open"
+  )]
+  ShowReport(ShowReportArgs),
 
   /// Replace this binary with the newest release.
   #[command(after_help = "Examples:\n  \

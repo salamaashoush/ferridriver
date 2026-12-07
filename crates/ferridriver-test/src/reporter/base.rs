@@ -426,7 +426,7 @@ impl ResultCollector {
         self.run.start_time = *start_time;
         None
       },
-      ReporterEvent::RunError { error } => {
+      ReporterEvent::RunError { error, .. } => {
         self.errors.push((**error).clone());
         None
       },

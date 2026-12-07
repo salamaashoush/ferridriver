@@ -77,7 +77,7 @@ impl Reporter for ProgressReporter {
       ReporterEvent::RunStarted { total_tests, .. } => {
         self.total = *total_tests;
       },
-      ReporterEvent::RunError { error } => {
+      ReporterEvent::RunError { error, .. } => {
         self
           .out
           .write(&format!("\n{}", screen.red(&base::format_error(screen, error))));

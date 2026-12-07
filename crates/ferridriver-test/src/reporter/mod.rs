@@ -160,9 +160,12 @@ pub enum ReporterEvent {
   /// subscriber and every reporter within one.
   TestFinished { outcome: Arc<TestOutcome> },
   /// An error that belongs to no single test — a config failure, a
-  /// worker that died, a global-setup throw. Mirrors Playwright's
-  /// `Reporter.onError`.
-  RunError { error: Box<crate::model::TestFailure> },
+  /// worker that died, a global-setup throw, or a worker fixture teardown
+  /// failure. Mirrors Playwright 1.60's `Reporter.onError(error, workerInfo?)`.
+  RunError {
+    error: Box<crate::model::TestFailure>,
+    worker_info: Option<Box<api::WorkerInfo>>,
+  },
   /// A worker has shut down.
   WorkerFinished { worker_id: u32 },
   /// The entire run completed.
@@ -200,6 +203,12 @@ pub struct TestRunEdits {
 pub trait Reporter: Send + Sync {
   /// Called for every event.
   async fn on_event(&mut self, event: &ReporterEvent);
+
+  /// Called on run-level or worker-level errors, with the originating
+  /// [`api::WorkerInfo`] when the error came from a worker (Playwright 1.60's
+  /// `Reporter.onError(error, workerInfo?)`). Default impl is a no-op so
+  /// existing reporters remain source-compatible.
+  async fn on_error(&mut self, _error: &crate::model::TestFailure, _worker_info: Option<&api::WorkerInfo>) {}
 
   /// Called after the run to finalize output (write files, close streams).
   async fn finalize(&mut self) -> ferridriver::error::Result<()> {
@@ -268,6 +277,9 @@ impl ReporterSet {
   pub async fn emit(&mut self, event: &ReporterEvent) {
     for reporter in &mut self.reporters {
       reporter.on_event(event).await;
+      if let ReporterEvent::RunError { error, worker_info } = event {
+        reporter.on_error(error, worker_info.as_deref()).await;
+      }
     }
   }
 

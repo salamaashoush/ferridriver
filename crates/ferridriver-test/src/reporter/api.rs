@@ -247,6 +247,36 @@ impl Suite {
   }
 }
 
+/// Playwright 1.60's `WorkerInfo`, passed as the optional 2nd argument to
+/// `Reporter.onError(error, workerInfo)` when an error originates inside a
+/// worker (such as worker-scoped fixture teardown or `afterAll` failures).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerInfo {
+  pub worker_index: u32,
+  pub parallel_index: u32,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub project: Option<serde_json::Value>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub config: Option<serde_json::Value>,
+}
+
+/// Build a [`WorkerInfo`] snapshot for a worker running under `config`.
+#[must_use]
+pub fn worker_info(worker_index: u32, parallel_index: u32, config: &TestConfig) -> WorkerInfo {
+  let project = config
+    .name
+    .as_deref()
+    .and_then(|name| config.projects.iter().find(|p| p.name == name))
+    .map_or_else(|| full_project(config, None), |p| full_project(config, Some(p)));
+  WorkerInfo {
+    worker_index,
+    parallel_index,
+    project: Some(project),
+    config: Some(full_config(config)),
+  }
+}
+
 /// Playwright's `FullResult` — how the whole run ended.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

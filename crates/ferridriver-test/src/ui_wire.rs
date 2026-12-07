@@ -292,10 +292,11 @@ pub fn reporter_event_to_json(event: &ReporterEvent, artifacts_root: &Path) -> s
       "stream": if output.stderr { "stderr" } else { "stdout" },
       "text": output.text,
     }),
-    ReporterEvent::RunError { error } => serde_json::json!({
+    ReporterEvent::RunError { error, worker_info } => serde_json::json!({
       "type": "runError",
       "error": error.message,
       "stack": error.stack,
+      "workerInfo": worker_info,
     }),
   }
 }

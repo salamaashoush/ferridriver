@@ -198,7 +198,7 @@ impl Reporter for GithubReporter {
             self.annotate_failures(&key);
           }
         },
-        ReporterEvent::RunError { error } => {
+        ReporterEvent::RunError { error, .. } => {
           let message = base::format_error(self.screen, error);
           let location = base::failure_location(error, &crate::model::TestId::default());
           self.log(
