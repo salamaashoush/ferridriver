@@ -257,10 +257,7 @@ impl CdpPage {
         let worker = crate::worker::Worker::new(
           ev.session_id.clone(),
           ev.target_info.url,
-          Arc::new(CdpWorker {
-            transport: Arc::clone(transport),
-            session_id: Arc::from(ev.session_id.as_str()),
-          }),
+          Arc::new(CdpWorker::new(Arc::clone(transport), Arc::from(ev.session_id.as_str()))),
         );
         workers.insert(ev.session_id, worker.clone());
         emitter.emit(crate::events::PageEvent::Worker(worker));

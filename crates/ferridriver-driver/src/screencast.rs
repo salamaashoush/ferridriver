@@ -55,12 +55,28 @@ pub struct ScreencastFrame {
   /// The backend's own frame timestamp, in seconds. Its clock differs per
   /// backend, so wall-time consumers use `received_at` instead.
   pub timestamp: f64,
+  /// Viewport/device width in CSS pixels reported by the protocol metadata
+  /// (e.g. CDP `Page.screencastFrame` `metadata.deviceWidth`), when available.
+  pub device_width: Option<u32>,
+  /// Viewport/device height in CSS pixels reported by the protocol metadata
+  /// (e.g. CDP `Page.screencastFrame` `metadata.deviceHeight`), when available.
+  pub device_height: Option<u32>,
   pub received_at: Instant,
+}
+
+/// Raw frame emitted by a backend screencast stream before hub fanout stamps
+/// `received_at`.
+#[derive(Debug, Clone)]
+pub struct RawScreencastFrame {
+  pub data: Vec<u8>,
+  pub timestamp: f64,
+  pub device_width: Option<u32>,
+  pub device_height: Option<u32>,
 }
 
 /// A backend frame stream plus the signal that ends it. After the signal
 /// the backend forwards the frames it already has, then closes the stream.
-pub type RawScreencast = (mpsc::UnboundedReceiver<(Vec<u8>, f64)>, oneshot::Sender<()>);
+pub type RawScreencast = (mpsc::UnboundedReceiver<RawScreencastFrame>, oneshot::Sender<()>);
 
 pub trait ScreencastSource: Clone + Send + Sync + 'static {
   fn start_stream(&self, params: ScreencastParams) -> impl Future<Output = Result<RawScreencast>> + Send;
@@ -257,10 +273,12 @@ impl ScreencastHub {
     let stream_ended = Arc::clone(&ended);
     let fanout = Arc::clone(&self.fanout);
     let task = tokio::spawn(async move {
-      while let Some((data, timestamp)) = raw.recv().await {
+      while let Some(raw_frame) = raw.recv().await {
         let frame = ScreencastFrame {
-          data,
-          timestamp,
+          data: raw_frame.data,
+          timestamp: raw_frame.timestamp,
+          device_width: raw_frame.device_width,
+          device_height: raw_frame.device_height,
           received_at: Instant::now(),
         };
         fanout.lock().unwrap_or_else(PoisonError::into_inner).publish(frame);
@@ -367,7 +385,7 @@ impl Drop for ScreencastSubscription {
 mod tests {
   use super::*;
 
-  type FrameSender = mpsc::UnboundedSender<(Vec<u8>, f64)>;
+  type FrameSender = mpsc::UnboundedSender<RawScreencastFrame>;
 
   #[derive(Default)]
   struct FakeState {
@@ -394,7 +412,12 @@ mod tests {
         .live
         .as_ref()
         .unwrap()
-        .send((vec![byte], f64::from(byte)))
+        .send(RawScreencastFrame {
+          data: vec![byte],
+          timestamp: f64::from(byte),
+          device_width: Some(1280),
+          device_height: Some(720),
+        })
         .unwrap();
     }
   }
@@ -410,7 +433,7 @@ mod tests {
         state.live.is_none(),
         "second backend screencast started while one is live"
       );
-      let (inner_tx, mut inner_rx) = mpsc::unbounded_channel::<(Vec<u8>, f64)>();
+      let (inner_tx, mut inner_rx) = mpsc::unbounded_channel::<RawScreencastFrame>();
       let (tx, rx) = mpsc::unbounded_channel();
       let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
       state.live = Some(inner_tx);

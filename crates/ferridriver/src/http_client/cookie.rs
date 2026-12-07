@@ -148,6 +148,7 @@ pub fn parse_raw_set_cookie(header: &str) -> Option<CookieData> {
     expires: None,
     same_site: Some(SameSite::Lax),
     url: None,
+    partition_key: None,
   };
   let mut has_max_age = false;
 
@@ -276,7 +277,7 @@ pub fn format_cookie_header(cookies: &[CookieData], url: &reqwest::Url) -> Optio
 }
 
 fn same_cookie(a: &CookieData, b: &CookieData) -> bool {
-  a.name == b.name && a.domain.eq_ignore_ascii_case(&b.domain) && a.path == b.path
+  a.name == b.name && a.domain.eq_ignore_ascii_case(&b.domain) && a.path == b.path && a.partition_key == b.partition_key
 }
 
 /// Standalone in-memory RFC 6265 cookie jar for [`super::HttpClient`].

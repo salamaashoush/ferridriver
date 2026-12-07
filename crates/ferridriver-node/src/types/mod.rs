@@ -428,6 +428,8 @@ pub struct CookieData {
   /// Playwright `SetNetworkCookieParam.url` — when set, the browser
   /// derives domain/path from it. Absent on cookies read back.
   pub url: Option<String>,
+  /// Optional CHIPS partition key (top-level site origin, Playwright 1.54).
+  pub partition_key: Option<String>,
 }
 
 /// Performance metric.
@@ -582,6 +584,7 @@ impl From<&CookieData> for ferridriver::backend::CookieData {
         .as_deref()
         .and_then(|v| v.parse::<ferridriver::backend::SameSite>().ok()),
       url: o.url.clone(),
+      partition_key: o.partition_key.clone(),
     }
   }
 }
@@ -598,6 +601,7 @@ impl From<&ferridriver::backend::CookieData> for CookieData {
       expires: o.expires,
       same_site: o.same_site.map(|ss| ss.as_str().to_string()),
       url: o.url.clone(),
+      partition_key: o.partition_key.clone(),
     }
   }
 }
@@ -1036,3 +1040,29 @@ crate::abort::signalled!(
   WaitForUrlOptions,
   WaitOptions,
 );
+
+#[cfg(test)]
+mod cookie_tests {
+  use super::CookieData;
+
+  #[test]
+  fn napi_cookie_data_roundtrips_partition_key() {
+    let napi_cookie = CookieData {
+      name: "__Host-chip".into(),
+      value: "v".into(),
+      domain: "embed.example.com".into(),
+      path: "/".into(),
+      secure: true,
+      http_only: true,
+      expires: None,
+      same_site: Some("None".into()),
+      url: None,
+      partition_key: Some("https://top.example.com".into()),
+    };
+    let core = ferridriver::backend::CookieData::from(&napi_cookie);
+    assert_eq!(core.partition_key.as_deref(), Some("https://top.example.com"));
+    let back = CookieData::from(&core);
+    assert_eq!(back.partition_key.as_deref(), Some("https://top.example.com"));
+    assert_eq!(back.same_site.as_deref(), Some("None"));
+  }
+}

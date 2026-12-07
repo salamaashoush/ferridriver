@@ -263,6 +263,15 @@ pub(in crate::backend::bidi::page) fn parse_bidi_cookie(c: &serde_json::Value) -
     _ => None,
   });
 
+  let partition_key = c.get("partitionKey").and_then(|v| {
+    ferridriver_cdp_proto::network::parse_cdp_partition_key(v).or_else(|| {
+      v.get("sourceOrigin")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    })
+  });
+
   CookieData {
     name,
     value,
@@ -273,6 +282,7 @@ pub(in crate::backend::bidi::page) fn parse_bidi_cookie(c: &serde_json::Value) -
     expires,
     same_site,
     url: None,
+    partition_key,
   }
 }
 

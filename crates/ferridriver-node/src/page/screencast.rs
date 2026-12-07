@@ -23,6 +23,8 @@ use crate::error::IntoNapi;
 pub(super) struct ScreencastFrameData {
   pub data: Buffer,
   pub timestamp: f64,
+  pub viewport_width: u32,
+  pub viewport_height: u32,
 }
 
 /// Overlay handle returned by `page.screencast.showOverlay(...)`.
@@ -84,7 +86,7 @@ impl Screencast {
   /// Playwright: `screencast.start(options?)`: starts video recording and/or
   /// live frame streaming. Returns a `Disposable` with `[Symbol.asyncDispose]`.
   #[napi(
-    ts_args_type = "options?: { path?: string; video?: { path?: string }; size?: { width: number; height: number }; fps?: number; quality?: number; onFrame?: (frame: { data: Buffer; timestamp: number }) => void | Promise<void> }",
+    ts_args_type = "options?: { path?: string; video?: { path?: string }; size?: { width: number; height: number }; fps?: number; quality?: number; onFrame?: (frame: { data: Buffer; timestamp: number; viewportWidth: number; viewportHeight: number }) => void | Promise<void> }",
     ts_return_type = "Promise<Disposable & { [Symbol.asyncDispose](): Promise<void> }>"
   )]
   pub fn start<'env>(
@@ -132,10 +134,12 @@ impl Screencast {
           .weak::<true>()
           .max_queue_size::<0>()
           .build()?;
-        start_opts.on_frame = Some(Arc::new(move |data, timestamp| {
+        start_opts.on_frame = Some(Arc::new(move |frame| {
           let payload = ScreencastFrameData {
-            data: Buffer::from(data),
-            timestamp,
+            data: Buffer::from(frame.data),
+            timestamp: frame.timestamp,
+            viewport_width: frame.viewport_width,
+            viewport_height: frame.viewport_height,
           };
           tsfn.call(
             payload,

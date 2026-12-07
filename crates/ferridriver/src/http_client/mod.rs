@@ -28,17 +28,29 @@ use ferrijs_fetch as fetch;
 use crate::options::{ClientCertificate, HttpCredentials, HttpCredentialsSend, ProxyConfig};
 
 pub use ferrijs_fetch::{
-  BridgeFuture, ContextBridge, ContextDefaults, Credentials, FetchError, MultipartField, MultipartValue, NetGuard,
-  NetPolicy, RedirectMode, RemoteAddr, ResponseType, multipart_boundary, multipart_boundary_of, parse_multipart,
+  BridgeFuture, ContextDefaults, Credentials, FetchError, MultipartField, MultipartValue, NetGuard, NetPolicy,
+  RedirectMode, RemoteAddr, ResponseType, multipart_boundary, multipart_boundary_of, parse_multipart,
   serialize_multipart,
 };
 
+/// Browser-context bridge for a context-bound [`HttpClient`]. Kept in
+/// `ferridriver` so cookie reads/writes carry full [`crate::backend::CookieData`]
+/// including CHIPS `partition_key`.
+pub trait ContextBridge: Send + Sync {
+  fn defaults(&self) -> BridgeFuture<'_, ContextDefaults>;
+  fn cookies(&self) -> BridgeFuture<'_, Vec<crate::backend::CookieData>>;
+  fn add_cookies(&self, cookies: Vec<crate::backend::CookieData>) -> BridgeFuture<'_, ()>;
+}
+
+#[path = "tracing.rs"]
+mod client_tracing;
 pub mod cookie;
 mod response;
 #[cfg(test)]
 mod tests;
 mod tls_client;
 
+pub(crate) use client_tracing::HttpClientTracing;
 pub use response::HttpResponse;
 
 /// Options for creating an `HttpClient`.
@@ -368,6 +380,7 @@ enum ClientMode {
 pub struct HttpClient {
   mode: ClientMode,
   default_timeout: Duration,
+  tracing: HttpClientTracing,
 }
 
 /// Playwright's `rewriteCookies` (`server/network.ts`): a cookie given
@@ -504,6 +517,7 @@ impl HttpClient {
         web_bot_auth,
       })),
       default_timeout: options.timeout.unwrap_or(Duration::from_secs(30)),
+      tracing: HttpClientTracing::default(),
     }
   }
 
@@ -600,6 +614,7 @@ impl HttpClient {
         web_bot_auth: None,
       }),
       default_timeout: Duration::from_secs(30),
+      tracing: HttpClientTracing::default(),
     }
   }
 
@@ -611,6 +626,15 @@ impl HttpClient {
       bound.context = Some(Arc::new(context));
     }
     self
+  }
+
+  /// Playwright: `apiRequestContext.tracing` — returns a [`crate::tracing::Tracing`]
+  /// controller (`start`, `startChunk`, `stopChunk`, `stop`, `group`, `groupEnd`)
+  /// recording HTTP request/response events made through this [`HttpClient`]
+  /// into Playwright-compatible trace archives.
+  #[must_use]
+  pub fn tracing(&self) -> crate::tracing::Tracing {
+    crate::tracing::Tracing::for_http_client(self.tracing.clone())
   }
 
   /// Playwright: `apiRequestContext.cookies(urls?)`. The cookies a
@@ -1148,8 +1172,14 @@ impl HttpClient {
       .unwrap_or(false);
     let request = self.build_request(url, opts).await?;
     let method = request.method.clone();
+    let trace_span = self.tracing.begin_request(
+      method.as_str(),
+      request.url.as_str(),
+      request.headers.entries().to_vec(),
+      -1,
+    );
     let tls = self.tls_config().await;
-    let http = if !tls.is_empty() && tls.applies_to(request.url.as_str()) {
+    let send_result = if !tls.is_empty() && tls.applies_to(request.url.as_str()) {
       let proxy = self.effective_proxy().await;
       let credentials = self.http_credentials().await;
       let auth_header_for_401 =
@@ -1166,19 +1196,37 @@ impl HttpClient {
         self.bridge(),
         auth_header_for_401,
       )
-      .await?
+      .await
     } else {
-      let response = self.send_prepared(request).await?;
-      HttpResponse::buffer(response).await?
+      match self.send_prepared(request).await {
+        Ok(response) => HttpResponse::buffer(response).await,
+        Err(err) => Err(err),
+      }
+    };
+    let http = match send_result {
+      Ok(http) => http,
+      Err(err) => {
+        if let Some(span) = trace_span {
+          span.finish_error(&err.to_string());
+        }
+        return Err(err);
+      },
     };
     if fail_on_status_code && fails_status(http.status()) {
-      return Err(crate::error::FerriError::Backend(format!(
+      let msg = format!(
         "{} {} failed: {} {}",
         method,
         http.url(),
         http.status(),
         http.status_text()
-      )));
+      );
+      if let Some(span) = trace_span {
+        span.finish_response(&http, Some(msg.clone()));
+      }
+      return Err(crate::error::FerriError::Backend(msg));
+    }
+    if let Some(span) = trace_span {
+      span.finish_response(&http, None);
     }
     Ok(http)
   }

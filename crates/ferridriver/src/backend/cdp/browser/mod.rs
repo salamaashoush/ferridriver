@@ -1213,6 +1213,291 @@ impl CdpBrowser {
     let mut guard = self.child.try_lock().ok()?;
     guard.as_mut().map(super::super::process::ChildGroup::is_running)
   }
+
+  /// Start a Chromium `DevTools` trace recording (`browser.startTracing`).
+  ///
+  /// Uses `transferMode: "ReturnAsStream"` for chunked `IO.read` streaming,
+  /// and also taps `Tracing.dataCollected` so a CDP server that falls back to
+  /// `ReportEvents` is handled cleanly.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if Chrome rejects `Tracing.start` or the transport is gone.
+  pub(crate) async fn start_devtools_tracing(
+    &self,
+    session_id: Option<String>,
+    categories: &[String],
+    path: Option<std::path::PathBuf>,
+  ) -> Result<DevToolsTracingHandle> {
+    start_devtools_tracing_on_transport(Arc::clone(&self.transport), session_id, categories, path).await
+  }
+}
+
+/// Active browser-level Chromium `DevTools` trace recording returned by
+/// [`CdpBrowser::start_devtools_tracing`].
+pub(crate) struct DevToolsTracingHandle {
+  transport: Arc<CdpTransport>,
+  session_id: Option<String>,
+  path: Option<std::path::PathBuf>,
+  events_rx: tokio::sync::mpsc::UnboundedReceiver<Arc<serde_json::Value>>,
+}
+
+async fn start_devtools_tracing_on_transport(
+  transport: Arc<CdpTransport>,
+  session_id: Option<String>,
+  categories: &[String],
+  path: Option<std::path::PathBuf>,
+) -> Result<DevToolsTracingHandle> {
+  // Tap both `Tracing.tracingComplete` and `Tracing.dataCollected` BEFORE
+  // `Tracing.start` so no events are missed in the gap before stop.
+  let events_rx = transport.tap_event_methods(
+    &["Tracing.tracingComplete", "Tracing.dataCollected"],
+    session_id.as_deref(),
+  );
+  let categories_csv = categories.join(",");
+  transport
+    .send(
+      session_id.as_deref(),
+      &ferridriver_cdp_proto::tracing::Start {
+        categories: Some(&categories_csv),
+        transfer_mode: Some("ReturnAsStream"),
+      },
+    )
+    .await
+    .map_err(|e| map_cdp_unsupported(e, "browser.startTracing() is only supported on Chromium (CDP backends)"))?;
+
+  Ok(DevToolsTracingHandle {
+    transport,
+    session_id,
+    path,
+    events_rx,
+  })
+}
+
+impl DevToolsTracingHandle {
+  /// Stop the active `DevTools` trace, stream the JSON trace bytes (or assemble
+  /// them from `Tracing.dataCollected` events if the server did not return a
+  /// stream handle), optionally persist to `path`, and return the raw bytes.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if `Tracing.end` fails, `Tracing.tracingComplete` times
+  /// out, reading the IO stream fails, or writing `path` fails.
+  pub(crate) async fn stop(mut self) -> Result<Vec<u8>> {
+    self
+      .transport
+      .send(self.session_id.as_deref(), &ferridriver_cdp_proto::tracing::End {})
+      .await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut collected_events: Vec<serde_json::Value> = Vec::new();
+    let stream_handle: Option<String> = loop {
+      let remaining = deadline
+        .checked_duration_since(tokio::time::Instant::now())
+        .ok_or_else(|| FerriError::timeout("Tracing.tracingComplete", 30_000))?;
+      let event = tokio::time::timeout(remaining, self.events_rx.recv())
+        .await
+        .map_err(|_| FerriError::timeout("Tracing.tracingComplete", 30_000))?
+        .ok_or_else(|| FerriError::backend("CDP event stream closed before Tracing.tracingComplete"))?;
+
+      match event.get("method").and_then(serde_json::Value::as_str) {
+        Some("Tracing.dataCollected") => {
+          if let Some(items) = event.pointer("/params/value").and_then(serde_json::Value::as_array) {
+            collected_events.extend(items.iter().cloned());
+          }
+        },
+        Some("Tracing.tracingComplete") => {
+          break event
+            .pointer("/params/stream")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        },
+        _ => {},
+      }
+    };
+
+    let bytes = if let Some(handle) = stream_handle {
+      recording::read_stream(&self.transport, self.session_id.as_deref(), &handle).await?
+    } else {
+      serde_json::to_vec(&serde_json::json!({ "traceEvents": collected_events }))
+        .map_err(|e| FerriError::protocol("Tracing", format!("serialize collected trace events: {e}")))?
+    };
+
+    if let Some(path) = self.path {
+      if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+      {
+        tokio::fs::create_dir_all(parent)
+          .await
+          .map_err(|e| FerriError::backend(format!("create trace parent dir {}: {e}", parent.display())))?;
+      }
+      tokio::fs::write(&path, &bytes)
+        .await
+        .map_err(|e| FerriError::backend(format!("write trace file {}: {e}", path.display())))?;
+    }
+
+    Ok(bytes)
+  }
+}
+
+#[cfg(test)]
+mod tracing_tests {
+  use super::*;
+  use crate::backend::cdp::transport::CdpDispatcher;
+
+  fn test_transport() -> (
+    Arc<CdpTransport>,
+    Arc<CdpDispatcher>,
+    tokio::sync::mpsc::Receiver<Vec<u8>>,
+  ) {
+    let dispatcher = Arc::new(CdpDispatcher::new());
+    let (write_tx, out_rx) = tokio::sync::mpsc::channel(16);
+    let transport = Arc::new(CdpTransport::from_pipe(
+      write_tx,
+      Arc::clone(&dispatcher),
+      crate::backend::transport_tasks::TransportTasks::new(tokio::sync::watch::channel(false).0, Vec::new()),
+    ));
+    (transport, dispatcher, out_rx)
+  }
+
+  fn send_json(dispatcher: &CdpDispatcher, value: &serde_json::Value) {
+    dispatcher.dispatch_message(value.to_string().as_bytes());
+  }
+
+  #[tokio::test]
+  async fn devtools_tracing_reads_return_as_stream_and_writes_path() {
+    let (transport, dispatcher, mut out_rx) = test_transport();
+
+    let temp_dir = std::env::temp_dir().join(format!("fd-browser-trace-test-{}", std::process::id()));
+    let trace_path = temp_dir.join("trace.json");
+
+    let dispatcher_srv = Arc::clone(&dispatcher);
+    let server = tokio::spawn(async move {
+      let mut read_count = 0u32;
+      while let Some(raw) = out_rx.recv().await {
+        let trimmed = raw.strip_suffix(b"\0").unwrap_or(&raw);
+        let msg: serde_json::Value = serde_json::from_slice(trimmed).unwrap();
+        let id = msg["id"].as_u64().unwrap();
+        let method = msg["method"].as_str().unwrap();
+        match method {
+          "Tracing.start" => {
+            assert_eq!(msg["params"]["transferMode"], "ReturnAsStream");
+            assert_eq!(msg["params"]["categories"], "devtools.timeline,toplevel");
+            send_json(&dispatcher_srv, &serde_json::json!({ "id": id, "result": {} }));
+          },
+          "Tracing.end" => {
+            send_json(&dispatcher_srv, &serde_json::json!({ "id": id, "result": {} }));
+            send_json(
+              &dispatcher_srv,
+              &serde_json::json!({
+                "method": "Tracing.tracingComplete",
+                "params": { "stream": "stream-42" }
+              }),
+            );
+          },
+          "IO.read" => {
+            read_count += 1;
+            if read_count == 1 {
+              send_json(
+                &dispatcher_srv,
+                &serde_json::json!({
+                  "id": id,
+                  "result": {
+                    "data": "{\"traceEvents\":[{\"name\":\"start\"}",
+                    "base64Encoded": false,
+                    "eof": false
+                  }
+                }),
+              );
+            } else {
+              use base64::Engine as _;
+              let tail = base64::engine::general_purpose::STANDARD.encode("]}");
+              send_json(
+                &dispatcher_srv,
+                &serde_json::json!({
+                  "id": id,
+                  "result": {
+                    "data": tail,
+                    "base64Encoded": true,
+                    "eof": true
+                  }
+                }),
+              );
+            }
+          },
+          "IO.close" => {
+            send_json(&dispatcher_srv, &serde_json::json!({ "id": id, "result": {} }));
+            break;
+          },
+          other => panic!("unexpected CDP method: {other}"),
+        }
+      }
+    });
+
+    let cats = vec!["devtools.timeline".to_string(), "toplevel".to_string()];
+    let handle = start_devtools_tracing_on_transport(transport, None, &cats, Some(trace_path.clone()))
+      .await
+      .unwrap();
+    let bytes = handle.stop().await.unwrap();
+    server.await.unwrap();
+
+    let expected = br#"{"traceEvents":[{"name":"start"}]}"#;
+    assert_eq!(bytes, expected);
+    let on_disk = tokio::fs::read(&trace_path).await.unwrap();
+    assert_eq!(on_disk, expected);
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+  }
+
+  #[tokio::test]
+  async fn devtools_tracing_falls_back_to_data_collected_when_no_stream() {
+    let (transport, dispatcher, mut out_rx) = test_transport();
+
+    let dispatcher_srv = Arc::clone(&dispatcher);
+    let server = tokio::spawn(async move {
+      while let Some(raw) = out_rx.recv().await {
+        let trimmed = raw.strip_suffix(b"\0").unwrap_or(&raw);
+        let msg: serde_json::Value = serde_json::from_slice(trimmed).unwrap();
+        let id = msg["id"].as_u64().unwrap();
+        match msg["method"].as_str().unwrap() {
+          "Tracing.start" => {
+            send_json(&dispatcher_srv, &serde_json::json!({ "id": id, "result": {} }));
+          },
+          "Tracing.end" => {
+            send_json(&dispatcher_srv, &serde_json::json!({ "id": id, "result": {} }));
+            send_json(
+              &dispatcher_srv,
+              &serde_json::json!({
+                "method": "Tracing.dataCollected",
+                "params": { "value": [{ "name": "evt1" }, { "name": "evt2" }] }
+              }),
+            );
+            send_json(
+              &dispatcher_srv,
+              &serde_json::json!({
+                "method": "Tracing.tracingComplete",
+                "params": {}
+              }),
+            );
+            break;
+          },
+          other => panic!("unexpected CDP method: {other}"),
+        }
+      }
+    });
+
+    let cats = vec!["devtools.timeline".to_string()];
+    let handle = start_devtools_tracing_on_transport(transport, None, &cats, None)
+      .await
+      .unwrap();
+    let bytes = handle.stop().await.unwrap();
+    server.await.unwrap();
+
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(parsed["traceEvents"].as_array().unwrap().len(), 2);
+    assert_eq!(parsed["traceEvents"][0]["name"], "evt1");
+    assert_eq!(parsed["traceEvents"][1]["name"], "evt2");
+  }
 }
 
 mod launch;

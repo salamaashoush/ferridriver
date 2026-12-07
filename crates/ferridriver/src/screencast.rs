@@ -11,7 +11,7 @@
 //!     size?: { width: number; height: number };
 //!     fps?: number;
 //!     quality?: number;
-//!     onFrame?: (frame: { data: Buffer; timestamp: number }) => Promise<void> | void;
+//!     onFrame?: (frame: { data: Buffer; timestamp: number; viewportWidth: number; viewportHeight: number }) => Promise<void> | void;
 //!   }): Promise<Disposable>;
 //!   stop(): Promise<void>;
 //!   showActions(options?: {
@@ -61,8 +61,23 @@ pub const DEFAULT_ACTION_FONT_SIZE_PX: u32 = 24;
 /// Default chapter overlay display duration in milliseconds.
 pub const DEFAULT_CHAPTER_DURATION_MS: u64 = 2_000;
 
-/// Callback invoked for each live screencast frame with `(jpeg_bytes, presentation_timestamp_secs)`.
-pub type OnFrameCallback = Arc<dyn Fn(Vec<u8>, f64) + Send + Sync + 'static>;
+/// Live screencast frame delivered to [`ScreencastStartOptions::on_frame`].
+///
+/// Mirrors Playwright 1.64+ `onFrame` payload `{ data, timestamp, viewportWidth, viewportHeight }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScreencastFrame {
+  /// Raw JPEG bytes.
+  pub data: Vec<u8>,
+  /// Presentation timestamp in seconds.
+  pub timestamp: f64,
+  /// Viewport width in CSS pixels (`metadata.deviceWidth` on CDP, or the page's viewport size).
+  pub viewport_width: u32,
+  /// Viewport height in CSS pixels (`metadata.deviceHeight` on CDP, or the page's viewport size).
+  pub viewport_height: u32,
+}
+
+/// Callback invoked for each live screencast frame.
+pub type OnFrameCallback = Arc<dyn Fn(ScreencastFrame) + Send + Sync + 'static>;
 
 /// Options for [`Screencast::start`].
 #[derive(Clone, Default)]
@@ -76,7 +91,7 @@ pub struct ScreencastStartOptions {
   pub fps: Option<u32>,
   /// Optional JPEG quality (`1..=100`, default `90`).
   pub quality: Option<u8>,
-  /// Optional live frame callback receiving `(jpeg_bytes, presentation_timestamp_secs)`.
+  /// Optional live frame callback receiving [`ScreencastFrame`].
   pub on_frame: Option<OnFrameCallback>,
 }
 
@@ -129,7 +144,7 @@ impl ScreencastStartOptions {
 
   /// Register a live frame callback.
   #[must_use]
-  pub fn on_frame(mut self, callback: impl Fn(Vec<u8>, f64) + Send + Sync + 'static) -> Self {
+  pub fn on_frame(mut self, callback: impl Fn(ScreencastFrame) + Send + Sync + 'static) -> Self {
     self.on_frame = Some(Arc::new(callback));
     self
   }
@@ -490,6 +505,33 @@ impl std::fmt::Debug for OverlayHandle {
   }
 }
 
+/// Resolve a backend frame's viewport dimensions in CSS pixels with zero extra RTT:
+/// prefer protocol metadata (`deviceWidth`/`deviceHeight` on CDP), fall back to
+/// the page's cached viewport size, and finally to the screencast frame dimensions.
+fn resolve_viewport_dimensions(
+  device_width: Option<u32>,
+  device_height: Option<u32>,
+  page_viewport: Option<(i64, i64)>,
+  fallback: (u32, u32),
+) -> (u32, u32) {
+  if let (Some(w), Some(h)) = (device_width, device_height)
+    && w > 0
+    && h > 0
+  {
+    return (w, h);
+  }
+  if let Some((w, h)) = page_viewport
+    && w > 0
+    && h > 0
+  {
+    return (
+      u32::try_from(w).unwrap_or(fallback.0),
+      u32::try_from(h).unwrap_or(fallback.1),
+    );
+  }
+  fallback
+}
+
 /// Resolve a backend frame timestamp to a valid presentation timestamp in
 /// seconds, falling back to current Unix epoch seconds if the backend emitted
 /// an invalid or non-positive sentinel.
@@ -671,6 +713,7 @@ impl Screencast {
         },
       };
       let min_interval = explicit_fps.map(|rate| Duration::from_secs_f64(1.0 / f64::from(rate)));
+      let page_ref = Arc::clone(&self.page);
       let pump_task = tokio::spawn(async move {
         let mut last_emitted: Option<Instant> = None;
         while let Some(frame) = frames.recv().await {
@@ -682,7 +725,18 @@ impl Screencast {
           }
           last_emitted = Some(frame.received_at);
           let ts = resolve_frame_timestamp(frame.timestamp);
-          on_frame(frame.data, ts);
+          let (viewport_width, viewport_height) = resolve_viewport_dimensions(
+            frame.device_width,
+            frame.device_height,
+            page_ref.viewport_size(),
+            (width, height),
+          );
+          on_frame(ScreencastFrame {
+            data: frame.data,
+            timestamp: ts,
+            viewport_width,
+            viewport_height,
+          });
         }
       });
       Some(LiveFrameStream {
@@ -1019,7 +1073,7 @@ mod tests {
       .size(1281, 721)
       .fps(60)
       .quality(85)
-      .on_frame(|_bytes, _ts| {});
+      .on_frame(|_frame| {});
     assert_eq!(custom.path, Some(PathBuf::from("/tmp/demo.mp4")));
     assert_eq!(custom.resolved_size(None), (1280, 720));
     assert_eq!(custom.resolved_fps(), 60);
@@ -1096,5 +1150,29 @@ mod tests {
     assert!(resolve_frame_timestamp(-5.0) > 0.0);
     assert!(resolve_frame_timestamp(f64::NAN) > 0.0);
     assert!(resolve_frame_timestamp(f64::INFINITY) > 0.0);
+  }
+
+  #[test]
+  fn resolve_viewport_dimensions_prefers_metadata_then_page_viewport_then_fallback() {
+    // CDP metadata deviceWidth/deviceHeight wins when both are non-zero.
+    assert_eq!(
+      resolve_viewport_dimensions(Some(1440), Some(900), Some((1280, 720)), (800, 600)),
+      (1440, 900)
+    );
+    // Falls back to page viewport when metadata is absent or zero.
+    assert_eq!(
+      resolve_viewport_dimensions(None, None, Some((1280, 720)), (800, 600)),
+      (1280, 720)
+    );
+    assert_eq!(
+      resolve_viewport_dimensions(Some(0), Some(900), Some((1280, 720)), (800, 600)),
+      (1280, 720)
+    );
+    // Falls back to resolved screencast size when both metadata and page viewport are absent.
+    assert_eq!(resolve_viewport_dimensions(None, None, None, (800, 600)), (800, 600));
+    assert_eq!(
+      resolve_viewport_dimensions(None, None, Some((0, -1)), (640, 480)),
+      (640, 480)
+    );
   }
 }

@@ -87,7 +87,14 @@ impl BidiPage {
       cookie_obj["sameSite"] = json!(ss.as_str().to_lowercase());
     }
 
-    let params = json!({"cookie": cookie_obj, "partition": self.cookie_partition()});
+    let mut partition = self.cookie_partition();
+    if let Some(ref pk) = cookie.partition_key
+      && let Some(obj) = partition.as_object_mut()
+    {
+      obj.insert("sourceOrigin".to_string(), json!(pk));
+    }
+
+    let params = json!({"cookie": cookie_obj, "partition": partition});
     if self.session.try_command("storage.setCookie", params).await?.is_none() {
       return self.session.classic_page(&self.context_id)?.set_cookie(cookie).await;
     }

@@ -80,6 +80,7 @@ async fn set_cookie(world: &mut BrowserWorld, name: String, value: String) {
       expires: None,
       same_site: None,
       url: None,
+      partition_key: None,
     }])
     .await
     .map_err(|e| StepError::wrap("set cookie", &e))?;

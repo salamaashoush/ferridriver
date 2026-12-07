@@ -18,6 +18,7 @@ mod response_tests {
       expires: None,
       same_site: None,
       url: url.map(str::to_string),
+      partition_key: None,
     }
   }
 
@@ -330,6 +331,7 @@ mod context_bound_tests {
       expires: None,
       same_site: None,
       url: None,
+      partition_key: None,
     }
   }
 
@@ -983,6 +985,7 @@ mod rfc6265_and_request_parity_tests {
       expires: None,
       same_site: Some(crate::backend::SameSite::Lax),
       url: None,
+      partition_key: None,
     }
   }
 
@@ -1337,5 +1340,176 @@ mod rfc6265_and_request_parity_tests {
       "/items?existing=0&keep=yes&a=1&b=two&existing=extra"
     );
     assert_eq!(entries[1].path_and_query, "/clean");
+  }
+
+  #[tokio::test]
+  async fn standalone_cookie_jar_preserves_partition_key_and_separates_partitions() {
+    let client = HttpClient::new(HttpClientOptions::default());
+    let mut c1 = mk_cookie("chip", "site-a", "embed.example.com", "/", true);
+    c1.partition_key = Some("https://a.example.com".into());
+    let mut c2 = mk_cookie("chip", "site-b", "embed.example.com", "/", true);
+    c2.partition_key = Some("https://b.example.com".into());
+    let c3 = mk_cookie("chip", "unpartitioned", "embed.example.com", "/", true);
+
+    client.add_cookies(vec![c1, c2, c3]).await.unwrap();
+    let stored = client.cookies(&[]).await.unwrap();
+    assert_eq!(stored.len(), 3);
+    assert_eq!(stored[0].partition_key.as_deref(), Some("https://a.example.com"));
+    assert_eq!(stored[1].partition_key.as_deref(), Some("https://b.example.com"));
+    assert_eq!(stored[2].partition_key, None);
+
+    // Replacing a cookie with the same (name, domain, path, partition_key) updates only that entry.
+    let mut c1_updated = mk_cookie("chip", "site-a-v2", "embed.example.com", "/", true);
+    c1_updated.partition_key = Some("https://a.example.com".into());
+    client.add_cookies(vec![c1_updated]).await.unwrap();
+
+    let after = client.cookies(&[]).await.unwrap();
+    assert_eq!(after.len(), 3);
+    assert!(
+      after
+        .iter()
+        .any(|c| c.partition_key.as_deref() == Some("https://a.example.com") && c.value == "site-a-v2")
+    );
+    assert!(
+      after
+        .iter()
+        .any(|c| c.partition_key.as_deref() == Some("https://b.example.com") && c.value == "site-b")
+    );
+
+    // JSON round-trip uses Playwright's camelCase `partitionKey` key and omits when None.
+    let wire_some = serde_json::to_value(&after[2]).unwrap();
+    assert_eq!(wire_some["partitionKey"], "https://a.example.com");
+    let wire_none = serde_json::to_value(after.iter().find(|c| c.partition_key.is_none()).unwrap()).unwrap();
+    assert!(wire_none.get("partitionKey").is_none());
+  }
+
+  fn read_trace_zip_entries(zip_path: &std::path::Path) -> (String, String, Vec<String>) {
+    use std::io::Read as _;
+    let file = std::fs::File::open(zip_path).unwrap();
+    let mut archive = zip::ZipArchive::new(file).unwrap();
+    let mut trace = String::new();
+    let mut network = String::new();
+    let mut names = Vec::new();
+    for i in 0..archive.len() {
+      let mut entry = archive.by_index(i).unwrap();
+      let name = entry.name().unwrap().to_string();
+      let ext = std::path::Path::new(&name).extension().and_then(|e| e.to_str());
+      if ext.is_some_and(|e| e.eq_ignore_ascii_case("trace")) {
+        entry.read_to_string(&mut trace).unwrap();
+      } else if ext.is_some_and(|e| e.eq_ignore_ascii_case("network")) {
+        entry.read_to_string(&mut network).unwrap();
+      }
+      names.push(name);
+    }
+    (trace, network, names)
+  }
+
+  fn has_resource_with_ext(names: &[String], expected_ext: &str) -> bool {
+    names.iter().any(|n| {
+      n.starts_with("resources/")
+        && std::path::Path::new(n)
+          .extension()
+          .is_some_and(|e| e.eq_ignore_ascii_case(expected_ext))
+    })
+  }
+
+  #[tokio::test]
+  async fn standalone_http_client_tracing_records_requests_groups_and_chunks() {
+    let (base, _log) = spawn_echo_server(|path_and_query| {
+      if path_and_query.starts_with("/chunk1") {
+        (
+          200,
+          vec![("Content-Type".into(), "application/json".into())],
+          r#"{"step":1}"#,
+        )
+      } else {
+        (201, vec![("Content-Type".into(), "text/plain".into())], "chunk-two-ok")
+      }
+    });
+
+    let client = HttpClient::new(HttpClientOptions::default());
+    let tracing = client.tracing();
+    assert!(tracing.stop().await.is_err());
+    assert!(tracing.group("early".into(), None).is_err());
+
+    let dir = std::env::temp_dir().join(format!("fd-api-trace-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let chunk1_zip = dir.join("chunk1.zip");
+    let final_zip = dir.join("final.zip");
+
+    tracing
+      .start()
+      .options(crate::trace::TracingStartOptions {
+        title: Some("api-test".into()),
+        ..Default::default()
+      })
+      .await
+      .unwrap();
+    assert!(tracing.start().await.is_err());
+
+    tracing.group("fetch-group".into(), None).unwrap();
+    assert_eq!(client.get(&format!("{base}/chunk1?a=1")).await.unwrap().status(), 200);
+    tracing.group_end().unwrap();
+
+    tracing
+      .stop_chunk()
+      .options(crate::trace::TracingStopOptions {
+        path: Some(chunk1_zip.clone()),
+      })
+      .await
+      .unwrap();
+
+    tracing
+      .start_chunk()
+      .options(crate::trace::TracingChunkOptions {
+        name: None,
+        title: Some("second-chunk".into()),
+      })
+      .await
+      .unwrap();
+    assert_eq!(client.post(&format!("{base}/chunk2")).await.unwrap().status(), 201);
+
+    tracing
+      .stop()
+      .options(crate::trace::TracingStopOptions {
+        path: Some(final_zip.clone()),
+      })
+      .await
+      .unwrap();
+
+    let (trace1, net1, names1) = read_trace_zip_entries(&chunk1_zip);
+    assert!(trace1.contains("fetch-group"), "missing group in trace1: {trace1}");
+    assert!(
+      trace1.contains("APIRequestContext"),
+      "missing action in trace1: {trace1}"
+    );
+    assert!(net1.contains("/chunk1?a=1"), "missing /chunk1 in net1: {net1}");
+    assert!(!net1.contains("/chunk2"), "chunk2 leaked into chunk1: {net1}");
+    assert!(
+      has_resource_with_ext(&names1, "json"),
+      "missing json resource: {names1:?}"
+    );
+
+    let (trace2, net2, names2) = read_trace_zip_entries(&final_zip);
+    assert!(
+      trace2.contains("second-chunk"),
+      "missing chunk title in trace2: {trace2}"
+    );
+    assert!(net2.contains("/chunk2"), "missing /chunk2 in net2: {net2}");
+    assert!(!net2.contains("/chunk1"), "chunk1 leaked into final: {net2}");
+    assert!(
+      has_resource_with_ext(&names2, "txt"),
+      "missing txt resource: {names2:?}"
+    );
+
+    assert!(
+      tracing
+        .start_har(dir.join("x.har"), crate::tracing::StartHarOptions::default())
+        .await
+        .unwrap_err()
+        .is_unsupported()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
   }
 }

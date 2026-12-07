@@ -542,6 +542,9 @@ pub(super) fn cookie_from_cdp(c: &serde_json::Value) -> CookieData {
       .and_then(|v| v.as_str())
       .and_then(|v| v.parse::<super::super::SameSite>().ok()),
     url: None,
+    partition_key: c
+      .get("partitionKey")
+      .and_then(ferridriver_cdp_proto::network::parse_cdp_partition_key),
   }
 }
 
@@ -570,6 +573,9 @@ pub(super) fn cookie_to_cdp(cookie: &CookieData) -> serde_json::Value {
   }
   if let Some(ss) = cookie.same_site {
     params["sameSite"] = serde_json::json!(ss.as_str());
+  }
+  if let Some(pk) = &cookie.partition_key {
+    params["partitionKey"] = serde_json::json!(ferridriver_cdp_proto::network::cdp_partition_key_param(pk));
   }
   params
 }
@@ -646,5 +652,56 @@ mod tests {
       weak.upgrade().is_none(),
       "NetworkTracker must not retain a strong Arc cycle through tracked requests/responses"
     );
+  }
+
+  #[test]
+  fn cookie_from_and_to_cdp_roundtrips_string_and_object_partition_keys() {
+    let legacy = serde_json::json!({
+      "name": "__Host-a",
+      "value": "1",
+      "domain": "embed.example.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "None",
+      "partitionKey": "https://top.example.com"
+    });
+    let from_legacy = cookie_from_cdp(&legacy);
+    assert_eq!(from_legacy.partition_key.as_deref(), Some("https://top.example.com"));
+
+    let chrome129 = serde_json::json!({
+      "name": "__Host-b",
+      "value": "2",
+      "domain": "embed.example.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": false,
+      "partitionKey": {
+        "topLevelSite": "https://parent.example.org",
+        "hasCrossSiteAncestor": true
+      }
+    });
+    let from_obj = cookie_from_cdp(&chrome129);
+    assert_eq!(from_obj.partition_key.as_deref(), Some("https://parent.example.org"));
+
+    let wire = cookie_to_cdp(&from_obj);
+    assert_eq!(
+      wire["partitionKey"],
+      serde_json::json!({
+        "topLevelSite": "https://parent.example.org",
+        "hasCrossSiteAncestor": false
+      })
+    );
+    let roundtrip = cookie_from_cdp(&wire);
+    assert_eq!(roundtrip.partition_key, from_obj.partition_key);
+
+    let plain = cookie_from_cdp(&serde_json::json!({
+      "name": "plain",
+      "value": "x",
+      "domain": "example.com",
+      "path": "/"
+    }));
+    assert_eq!(plain.partition_key, None);
+    assert!(cookie_to_cdp(&plain).get("partitionKey").is_none());
   }
 }
