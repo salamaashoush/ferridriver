@@ -91,6 +91,13 @@ pub fn install_expect(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   ferrijs_testjs::expect_api::set_subject_subtitle(ctx, locator_subtitle);
   ferrijs_testjs::expect_api::install_prototype_matchers(ctx, |proto| matchers::install_web_matchers(ctx, proto))?;
   crate::bindings::abort::wrap_class::<ExpectJs>(ctx)?;
+  // Alias `toThrowError` directly onto `Expect.prototype` after `wrap_class`
+  // so it reuses the exact same step- and abort-wrapped `toThrow` function
+  // without double-wrapping.
+  if let Some(proto) = Class::<ExpectJs>::prototype(ctx)? {
+    let to_throw: Value<'_> = proto.get("toThrow")?;
+    proto.set("toThrowError", to_throw)?;
+  }
   crate::bindings::runtime::mirror_global(ctx, "expect")?;
   crate::bindings::runtime::mirror_global(ctx, "mergeExpects")?;
   Ok(())
@@ -374,11 +381,78 @@ mod tests {
            return Object.getOwnPropertyNames(proto).filter(n => n.startsWith('to')).sort(); })()",
         )
         .expect("eval shipped matchers");
-      let expected: Vec<String> = ferridriver_expect::BUILTIN_MATCHER_NAMES
+      let mut expected: Vec<String> = ferridriver_expect::BUILTIN_MATCHER_NAMES
         .iter()
         .map(|s| (*s).to_string())
         .collect();
+      if !expected.iter().any(|name| name == "toThrowError") {
+        expected.push("toThrowError".to_string());
+        expected.sort();
+      }
       assert_eq!(shipped, expected);
     });
+  }
+
+  #[tokio::test]
+  async fn to_throw_error_aliases_to_throw_including_not() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let run_ctx = crate::engine::RunContext {
+      vars: std::sync::Arc::new(crate::vars::InMemoryVars::new()),
+      script_root: dir.path().to_path_buf(),
+      artifacts: None,
+      page: None,
+      browser_context: None,
+      request: None,
+      browser: None,
+      extensions: Vec::new(),
+      host: crate::engine::ExtensionHost::Test,
+      caps: crate::engine::ScriptCaps::default(),
+      session: None,
+    };
+    let session = crate::engine::Session::create(crate::engine::ScriptEngineConfig::default(), &run_ctx)
+      .await
+      .expect("create session");
+    let run = session
+      .execute(
+        r"
+const e = expect(() => {});
+if (e.toThrowError !== e.toThrow) throw new Error('expected exact alias');
+
+await expect(() => { throw new Error('boom'); }).toThrowError();
+await expect(() => { throw new Error('boom'); }).toThrowError('boom');
+await expect(() => { throw new Error('boom'); }).toThrowError(/bo+m/);
+await expect(() => { throw new TypeError('bad type'); }).toThrowError(TypeError);
+await expect(async () => { throw new Error('async boom'); }).toThrowError('async boom');
+
+await expect(() => 'ok').not.toThrowError();
+await expect(() => { throw new Error('alpha'); }).not.toThrowError('beta');
+
+let threwOnNoThrow = false;
+try {
+  await expect(() => 'ok').toThrowError();
+} catch {
+  threwOnNoThrow = true;
+}
+if (!threwOnNoThrow) throw new Error('expected toThrowError to fail when fn does not throw');
+
+let threwOnNegatedMatch = false;
+try {
+  await expect(() => { throw new Error('boom'); }).not.toThrowError('boom');
+} catch {
+  threwOnNegatedMatch = true;
+}
+if (!threwOnNegatedMatch) throw new Error('expected not.toThrowError to fail when matching error is thrown');
+
+return true;
+",
+        &[],
+        crate::engine::RunOptions::default(),
+        &run_ctx,
+      )
+      .await;
+    match run.result.outcome {
+      crate::result::Outcome::Ok { success } => assert_eq!(success.value, serde_json::json!(true)),
+      crate::result::Outcome::Error { error } => panic!("toThrowError checks failed: {error}"),
+    }
   }
 }
