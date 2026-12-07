@@ -253,6 +253,69 @@ crate::bindings::macros::qjs_impl! {
     rquickjs::IntoJs::into_js(instance, &ctx)
   }
 
+  /// Playwright: `browser.startTracing(page?, { path?, screenshots?, categories? }): Promise<void>`.
+  /// Chromium-only.
+  ///
+  /// # Errors
+  ///
+  /// Rejects with a `PermissionDeniedError` when `path` is outside the realm's
+  /// write grant, a `TypeError` for malformed options, or the core error on
+  /// non-Chromium backends or concurrent tracing.
+  #[qjs(rename = "startTracing")]
+  pub async fn start_tracing<'js>(
+    &self,
+    ctx: Ctx<'js>,
+    page: Opt<Value<'js>>,
+    options: Opt<Value<'js>>,
+  ) -> rquickjs::Result<()> {
+    let (page_arc, opts_val) = match (page.0, options.0) {
+      (Some(first), second) if !first.is_undefined() && !first.is_null() => {
+        if let Ok(cls) = Class::<crate::bindings::page::PageJs>::from_value(&first) {
+          (Some(cls.borrow().inner_arc()), second)
+        } else if second.is_none() || second.as_ref().is_some_and(|v| v.is_undefined() || v.is_null()) {
+          // Allow ergonomic `browser.startTracing({ path, ... })` as well as `(undefined, opts)`.
+          (None, Some(first))
+        } else {
+          return Err(crate::bindings::convert::type_error(
+            &ctx,
+            "browser.startTracing: first argument must be a Page or undefined",
+          ));
+        }
+      },
+      (_, second) => (None, second),
+    };
+    let parsed: JsBrowserTracingOptions = match opts_val {
+      Some(v) if !v.is_undefined() && !v.is_null() => serde_from_js(&ctx, v)?,
+      _ => JsBrowserTracingOptions::default(),
+    };
+    if let Some(ref path) = parsed.path {
+      crate::bindings::convert::writable(&ctx, std::path::Path::new(path))?;
+    }
+    let core_opts = ferridriver::browser::BrowserTracingOptions {
+      path: parsed.path.map(std::path::PathBuf::from),
+      screenshots: parsed.screenshots.unwrap_or(false),
+      categories: parsed.categories,
+    };
+    self
+      .inner
+      .start_tracing(page_arc.as_deref(), core_opts)
+      .await
+      .into_js_with(&ctx)
+  }
+
+  /// Playwright: `browser.stopTracing(): Promise<Buffer>`. Chromium-only.
+  ///
+  /// # Errors
+  ///
+  /// Rejects with the core error if tracing was not started, off Chromium, or
+  /// if reading/writing the trace fails.
+  #[qjs(rename = "stopTracing")]
+  pub async fn stop_tracing<'js>(&self, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    let bytes = self.inner.stop_tracing().await.into_js_with(&ctx)?;
+    let ab = rquickjs::ArrayBuffer::new(ctx.clone(), bytes)?;
+    crate::bindings::convert::node_buffer(&ctx, ab)
+  }
+
   /// The active page of the default context (mirrors NAPI `browser.page()`).
   ///
   /// # Errors
@@ -328,6 +391,15 @@ crate::bindings::macros::qjs_impl! {
 }
 }
 
+/// JS-side shape for [`BrowserJs::start_tracing`]'s option bag.
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct JsBrowserTracingOptions {
+  path: Option<String>,
+  screenshots: Option<bool>,
+  categories: Option<Vec<String>>,
+}
+
 /// JS-side shape for [`BrowserJs::bind`]'s option bag.
 #[derive(serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -366,6 +438,8 @@ pub(crate) struct JsBrowserContextOptions {
   base_url: Option<String>,
   #[serde(rename = "bypassCSP")]
   bypass_csp: Option<bool>,
+  ca_certs: Option<Vec<String>>,
+  client_certificates: Option<Vec<ferridriver::options::ClientCertificate>>,
   #[serde(deserialize_with = "written")]
   color_scheme: Option<serde_json::Value>,
   #[serde(deserialize_with = "written")]
@@ -484,6 +558,7 @@ struct JsRecordHarOptions {
 struct JsRecordVideoOptions {
   dir: String,
   size: Option<JsVideoSize>,
+  fps: Option<f64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -520,6 +595,7 @@ impl JsBrowserContextOptions {
     let viewport = match self.viewport {
       None => fo::ViewportOption::Default,
       Some(serde_json::Value::Null) => fo::ViewportOption::Null,
+      Some(serde_json::Value::String(ref s)) if s == "maximized" => fo::ViewportOption::Maximized,
       Some(v) => {
         let parsed: Result<JsViewportSize, _> = serde_json::from_value(v);
         match parsed {
@@ -545,6 +621,7 @@ impl JsBrowserContextOptions {
         width: crate::bindings::convert::f64_to_u32(s.width),
         height: crate::bindings::convert::f64_to_u32(s.height),
       }),
+      fps: rv.fps.map(crate::bindings::convert::f64_to_u32),
     });
     let screen = self.screen.map(|s| fo::ScreenSize {
       width: s.width,
@@ -564,6 +641,8 @@ impl JsBrowserContextOptions {
       accept_downloads: self.accept_downloads,
       base_url: self.base_url,
       bypass_csp: self.bypass_csp,
+      ca_certs: self.ca_certs.unwrap_or_default(),
+      client_certificates: self.client_certificates,
       color_scheme: lower_media(self.color_scheme),
       contrast: lower_media(self.contrast),
       device_scale_factor: self.device_scale_factor,
@@ -615,6 +694,7 @@ impl JsBrowserContextOptions {
       timezone_id: self.timezone_id,
       user_agent: self.user_agent,
       viewport,
+      web_bot_auth: None,
     }
   }
 }

@@ -95,6 +95,9 @@ pub fn parse_cookie(c: &Value) -> CookieData {
       .map(|e| if is_session_sentinel(e) { e } else { e / 1000.0 }),
     same_site,
     url: None,
+    partition_key: c
+      .get("partitionKey")
+      .and_then(ferridriver_cdp_proto::network::parse_cdp_partition_key),
   }
 }
 

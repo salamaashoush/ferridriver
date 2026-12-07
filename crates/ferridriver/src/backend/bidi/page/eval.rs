@@ -225,19 +225,32 @@ impl BidiPage {
   /// Returns an error when the `script.callFunction` command that writes `html` into the document
   /// fails.
   pub async fn set_content(&self, html: &str) -> Result<()> {
-    self
-      .cmd(
-        "script.callFunction",
-        json!({
-          "functionDeclaration": "(html) => { document.open(); document.write(html); document.close(); }",
-          "target": {"context": &*self.context_id},
-          "arguments": [{"type": "string", "value": html}],
-          "awaitPromise": false,
-          "resultOwnership": "none"
-        }),
-      )
-      .await?;
-    Ok(())
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+      match self
+        .cmd(
+          "script.callFunction",
+          json!({
+            "functionDeclaration": "(html) => { document.open(); document.write(html); document.close(); }",
+            "target": {"context": &*self.context_id},
+            "arguments": [{"type": "string", "value": html}],
+            "awaitPromise": false,
+            "resultOwnership": "none"
+          }),
+        )
+        .await
+      {
+        Ok(_) => return Ok(()),
+        Err(err)
+          if !self.is_closed()
+            && Self::is_retryable_context_error(&err.to_string())
+            && tokio::time::Instant::now() < deadline =>
+        {
+          tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        },
+        Err(err) => return Err(err),
+      }
+    }
   }
 
   /// Write `html` into the document and evaluate the `readyState`/iframe check
@@ -252,19 +265,32 @@ impl BidiPage {
     } else {
       "(html) => { document.open(); document.write(html); document.close(); return document.readyState === 'complete' ? (document.querySelector('iframe,frame') ? 2 : 1) : 0; }"
     };
-    let result = self
-      .cmd(
-        "script.callFunction",
-        json!({
-          "functionDeclaration": decl,
-          "target": {"context": &*self.context_id},
-          "arguments": [{"type": "string", "value": html}],
-          "awaitPromise": false,
-          "resultOwnership": "none"
-        }),
-      )
-      .await?;
-    Ok(result.pointer("/result/value").cloned())
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+      match self
+        .cmd(
+          "script.callFunction",
+          json!({
+            "functionDeclaration": decl,
+            "target": {"context": &*self.context_id},
+            "arguments": [{"type": "string", "value": html}],
+            "awaitPromise": false,
+            "resultOwnership": "none"
+          }),
+        )
+        .await
+      {
+        Ok(result) => return Ok(result.pointer("/result/value").cloned()),
+        Err(err)
+          if !self.is_closed()
+            && Self::is_retryable_context_error(&err.to_string())
+            && tokio::time::Instant::now() < deadline =>
+        {
+          tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        },
+        Err(err) => return Err(err),
+      }
+    }
   }
 
   // ── Utility-script evaluate (Playwright `page.evaluate(fn, arg)`) ──────

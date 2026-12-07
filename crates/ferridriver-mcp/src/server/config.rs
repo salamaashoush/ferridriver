@@ -177,6 +177,70 @@ pub trait McpServerConfig: Send + Sync + 'static {
   fn settle_timeout_ms(&self) -> u64 {
     DEFAULT_SETTLE_TIMEOUT_MS
   }
+
+  /// Whether the strict MCP sandbox profile is active (`--sandbox strict`).
+  ///
+  /// When `true`:
+  /// - `run_script` `path` rejects paths outside `script_root`, `..`
+  ///   components, and symlinks whose canonical target escapes `script_root`.
+  /// - Scripting permissions are narrowed to reading `[script_root,
+  ///   artifacts_root]`, writing `[artifacts_root]`, `run: false`, and an
+  ///   empty `allow_env`.
+  ///
+  /// Default: `false` (standard mode) for backward compatibility.
+  fn strict_sandbox(&self) -> bool {
+    false
+  }
+
+  /// Whether this server is serving remote clients that cannot access host
+  /// filesystem paths directly (`--remote-artifacts`).
+  ///
+  /// When `true`, server instructions omit host paths for `script_root` and
+  /// `artifacts_root` and direct callers to fetch outputs exclusively via
+  /// `artifact://` MCP resource URIs.
+  ///
+  /// Default: `false`.
+  fn remote_artifacts(&self) -> bool {
+    false
+  }
+
+  /// Whether untrusted page outputs (`snapshot`, `search_page`,
+  /// `webmcp_call`) are wrapped in
+  /// `<untrusted-page-content origin="...">...</untrusted-page-content>`
+  /// boundary tags for structural prompt-injection defense.
+  ///
+  /// Default: mirrors [`Self::strict_sandbox`].
+  fn frame_untrusted(&self) -> bool {
+    self.strict_sandbox()
+  }
+
+  /// Optional browser navigation egress policy (`[browser.policy]` /
+  /// `[mcp.browser.policy]`).
+  ///
+  /// When `Some`, `navigate` and `page(action="new")` validate target URLs
+  /// against scheme, allow/deny host patterns, and private-network rules
+  /// before the browser touches them.
+  ///
+  /// Default: `None` (unrestricted).
+  fn navigation_policy(&self) -> Option<ferridriver::navigation_policy::NavigationPolicy> {
+    None
+  }
+
+  /// Origin-scoped secrets eligible for blind injection via `secrets.fill`
+  /// inside `run_script`.
+  ///
+  /// Default: empty store.
+  fn scoped_secrets(&self) -> std::sync::Arc<ferridriver::secret_fill::ScopedSecretStore> {
+    std::sync::Arc::new(ferridriver::secret_fill::ScopedSecretStore::default())
+  }
+
+  /// Whether `WebMCP` tools annotated `consequential = true` require explicit
+  /// confirmation via a single-use HMAC-bound `confirmation_token`.
+  ///
+  /// Default: mirrors [`Self::strict_sandbox`].
+  fn confirm_consequential(&self) -> bool {
+    self.strict_sandbox()
+  }
 }
 
 /// Long enough for the fetch a click kicked off to land, short enough
@@ -262,12 +326,12 @@ console/pageerror and network logs with full CDP stack traces, headers, timing, 
 - `diagnostics(type='coverage_start' | 'coverage_stop')` — JS & CSS unused code coverage.\n\
 \n\
 == SCRIPTING SAFETY ==\n\
-`run_script` runs in a sandboxed QuickJS runtime: no raw filesystem access (only \
-`fs.*` (Node) for source files + `artifacts.*` rooted at artifacts_root \
-for outputs), no runner-side network except via `request.*` (HttpClient), no \
-`process` / `require` / bare `import`. Caller-controlled data MUST be passed via the \
-`args` array, never interpolated into the `source` string — the engine does not protect \
-against source-level injection.";
+`run_script` runs in an embedded QuickJS runtime (`ferrijs`) with curated Node/web APIs \
+(`fs`, `process` with closed-by-default `env`, `fetch`, `artifacts`, `page`, `context`, `request`). \
+Filesystem, subprocess (`child_process`), and environment permissions are governed by the active \
+sandbox profile (`standard` vs `--sandbox strict`) and `[scripting]` config. Caller-controlled \
+data MUST be passed via the `args` array, never interpolated into the `source` string — the engine \
+does not protect against source-level injection.";
 
 /// Default config for standalone ferridriver (no customization).
 pub struct DefaultConfig;

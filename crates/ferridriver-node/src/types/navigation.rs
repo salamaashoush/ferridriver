@@ -419,4 +419,12 @@ pub struct ConnectOverCdpOptions {
   pub headers: Option<crate::types::HashMap<String, String>>,
   pub slow_mo: Option<u32>,
   pub timeout: Option<u32>,
+  /// Base directory for traces and downloads on the attached browser.
+  pub artifacts_dir: Option<String>,
+  /// Skip intrusive default overrides on existing default contexts while
+  /// keeping focus emulation enabled (Playwright #44101).
+  pub no_defaults: Option<bool>,
+  /// Tells ferridriver that it runs on the same host as the CDP server so
+  /// local file-path fast paths can be used (Playwright 1.58).
+  pub is_local: Option<bool>,
 }

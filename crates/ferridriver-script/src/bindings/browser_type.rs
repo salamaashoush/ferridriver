@@ -344,6 +344,9 @@ struct JsConnectOverCdpOptions {
   headers: Option<rustc_hash::FxHashMap<String, String>>,
   slow_mo: Option<u64>,
   timeout: Option<u64>,
+  artifacts_dir: Option<String>,
+  no_defaults: Option<bool>,
+  is_local: Option<bool>,
 }
 
 fn parse_launch_options<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<LaunchOptions> {
@@ -398,10 +401,16 @@ fn parse_connect_options<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Re
 
 fn parse_connect_over_cdp_options<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<ConnectOverCdpOptions> {
   let parsed: JsConnectOverCdpOptions = serde_from_js(ctx, value)?;
+  if let Some(ref dir) = parsed.artifacts_dir {
+    crate::bindings::convert::writable(ctx, std::path::Path::new(dir))?;
+  }
   Ok(ConnectOverCdpOptions {
     headers: parsed.headers,
     slow_mo: parsed.slow_mo,
     timeout: parsed.timeout,
+    artifacts_dir: parsed.artifacts_dir.map(std::path::PathBuf::from),
+    no_defaults: parsed.no_defaults.unwrap_or(false),
+    is_local: parsed.is_local,
   })
 }
 

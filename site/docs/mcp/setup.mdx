@@ -120,6 +120,34 @@ The HTTP server refuses to bind a non-loopback address without `FERRIDRIVER_MCP_
 - Ferridriver does not terminate TLS itself; place a TLS-terminating reverse proxy in front of `--transport http` on untrusted networks.
 :::
 
+## Hardened and remote deployments
+
+For remote HTTP servers or untrusted agent sessions, combine `--sandbox strict` and `--remote-artifacts`:
+
+```bash title="terminal"
+FERRIDRIVER_MCP_TOKEN="$TOKEN" ferridriver mcp \
+  --transport http \
+  --host 0.0.0.0 \
+  --port 8080 \
+  --sandbox strict \
+  --remote-artifacts
+```
+
+| Flag | Config key (`[mcp]`) | Default | Behavior |
+|------|----------------------|---------|----------|
+| `--sandbox <standard\|strict>` | `sandbox` | `"standard"` | In `strict` mode, `run_script` confines file paths inside `script_root` (rejecting paths outside `script_root`, `..` traversal, and symlink escapes), narrows scripting permissions (`read` to `[script_root, artifacts_root]`, `write` to `[artifacts_root]`, `run: false`, `allow_env: []`), and enables untrusted page-content framing. |
+| `--remote-artifacts` | `remoteArtifacts` | `false` | Omits host filesystem paths (`script_root`, `artifacts_root`) from MCP server instructions and directs clients to fetch outputs exclusively via `artifact://` MCP resource URIs. |
+| `--frame-untrusted` | `frameUntrusted` | mirrors `strict` | Wraps page-derived outputs (`snapshot`, `search_page`, `webmcp_call`) in `<untrusted-page-content origin="...">...</untrusted-page-content>` boundary tags. |
+
+The same settings can be pinned in `ferridriver.toml`:
+
+```toml title="ferridriver.toml"
+[mcp]
+sandbox = "strict"
+remoteArtifacts = true
+frameUntrusted = true
+```
+
 ## Install browsers
 
 Install any supported browser directly through the CLI:

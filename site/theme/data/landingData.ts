@@ -1044,10 +1044,10 @@ export const DEVTOOLS_STRIP_ITEMS: DevtoolsStripItem[] = [
       '100% offline HTML trace viewer with timeline, filmstrip, network waterfall, DOM snapshots, and console.',
   },
   {
-    eyebrow: 'Live Watch Explorer',
+    eyebrow: 'Live Watch Workbench',
     title: 'Interactive --ui Mode',
     description:
-      'Live watch-mode test explorer over WebSockets for both Rust #[ferritest] and TypeScript suites.',
+      'Live WebSocket test workbench with Inspector, Speedboard, Timeline, 1:1 pixel zoom loupe, and embedded traces for Rust, TypeScript, and BDD suites.',
   },
   {
     eyebrow: 'Record & Pick',

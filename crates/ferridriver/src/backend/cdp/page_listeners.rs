@@ -3,9 +3,10 @@
 use serde::Deserialize as _;
 
 use super::{
-  Arc, BindingCall, CdpPage, CdpTransport, CdpWorker, ConsoleMessage, DownloadsDir, FxHashMap, NetworkRequest,
-  NetworkTracker, RwLock, UTILITY_WORLD, cdp_exception_to_error_details, cdp_exception_to_location,
-  cdp_remote_object_to_backing, cdp_stack_trace_to_location, f64_to_u64_saturating, transport,
+  Arc, BindingCall, CdpPage, CdpTransport, CdpWorker, ConsoleMessage, ContextNetworkRegistry, DownloadsDir, FxHashMap,
+  NetworkRequest, NetworkTracker, RwLock, UTILITY_WORLD, apply_worker_network_conditions,
+  cdp_exception_to_error_details, cdp_exception_to_location, cdp_remote_object_to_backing, cdp_stack_trace_to_location,
+  f64_to_u64_saturating, transport,
 };
 
 impl CdpPage {
@@ -90,6 +91,8 @@ impl CdpPage {
     let page_backref = self.page_backref.clone();
     let frame_cache = Arc::clone(&self.frame_cache);
     let file_chooser_manager = self.file_chooser_manager.clone();
+    let network_registry = Arc::clone(&self.network_registry);
+    let browser_context_id = self.browser_context_id.clone();
 
     tokio::spawn(async move {
       let mut workers: FxHashMap<String, crate::worker::Worker> = FxHashMap::default();
@@ -116,7 +119,15 @@ impl CdpPage {
           "Inspector.targetCrashed" => emitter.emit(crate::events::PageEvent::Crash),
           "Target.attachedToTarget" | "Target.detachedFromTarget" => {
             if let Some(params) = event.get("params") {
-              Self::handle_worker_event(method, params, &transport, &emitter, &mut workers);
+              Self::handle_worker_event(
+                method,
+                params,
+                &transport,
+                &emitter,
+                &network_registry,
+                browser_context_id.as_deref(),
+                &mut workers,
+              );
             }
           },
           "Page.frameAttached" | "Page.frameNavigated" => {
@@ -209,28 +220,44 @@ impl CdpPage {
 
   /// Dedicated workers auto-attach under the page's session. The
   /// browser-wide attach listener resumes them; this announces each
-  /// as a [`crate::worker::Worker`] and closes it when its session goes.
+  /// as a [`crate::worker::Worker`], registers it with the context's offline
+  /// registry so `setOffline()` toggles reach it (Playwright #44516), and
+  /// closes it when its session goes.
   fn handle_worker_event(
     method: &str,
     params: &serde_json::Value,
     transport: &Arc<CdpTransport>,
     emitter: &crate::events::EventEmitter,
+    network_registry: &Arc<ContextNetworkRegistry>,
+    browser_context_id: Option<&str>,
     workers: &mut FxHashMap<String, crate::worker::Worker>,
   ) {
     match ferridriver_cdp_proto::CdpEvent::parse(method, params) {
       Some(ferridriver_cdp_proto::CdpEvent::DetachedFromTarget(ev)) => {
+        network_registry.remove_session(&ev.session_id);
         if let Some(worker) = workers.remove(&ev.session_id) {
           worker.did_close();
         }
       },
       Some(ferridriver_cdp_proto::CdpEvent::AttachedToTarget(ev)) if ev.target_info.target_type == "worker" => {
+        let ctx_key = ev
+          .target_info
+          .browser_context_id
+          .as_deref()
+          .or(browser_context_id)
+          .unwrap_or("");
+        network_registry.register_worker(&ev.session_id, ctx_key);
+        if let Some((offline, conditions)) = network_registry.conditions_for(ctx_key) {
+          let transport = Arc::clone(transport);
+          let sid = ev.session_id.clone();
+          tokio::spawn(async move {
+            apply_worker_network_conditions(&transport, &sid, offline, conditions).await;
+          });
+        }
         let worker = crate::worker::Worker::new(
           ev.session_id.clone(),
           ev.target_info.url,
-          Arc::new(CdpWorker {
-            transport: Arc::clone(transport),
-            session_id: Arc::from(ev.session_id.as_str()),
-          }),
+          Arc::new(CdpWorker::new(Arc::clone(transport), Arc::from(ev.session_id.as_str()))),
         );
         workers.insert(ev.session_id, worker.clone());
         emitter.emit(crate::events::PageEvent::Worker(worker));

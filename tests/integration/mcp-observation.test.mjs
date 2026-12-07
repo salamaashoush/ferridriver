@@ -46,7 +46,7 @@ for (const backend of ['cdp-pipe', 'cdp-raw', 'bidi', 'webkit']) {
         await text('diagnostics', { type: 'trace_start' });
         await text('evaluate', { expression: 'for(let i=0;i<1000;i++) Math.sqrt(i)' });
         const trace = await text('diagnostics', { type: 'trace_stop' });
-        for (const expected of ['Trace stopped', 'Requests:', 'Insights']) assert.ok(trace.includes(expected));
+        for (const expected of ['# Performance Report:', 'Core Web Vitals', 'Insights']) assert.ok(trace.includes(expected), trace);
       }
     } finally {
       await client.close();

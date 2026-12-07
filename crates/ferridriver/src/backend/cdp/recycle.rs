@@ -301,6 +301,7 @@ impl CdpBrowser {
   /// Returns the disposal's error when a proxied or connection-routed
   /// context had to be disposed synchronously.
   pub async fn retire_context(&self, browser_context_id: &str, origins: &[String], hints: RetireHints) -> Result<()> {
+    self.network_registry.clear_context(browser_context_id);
     // A context on a connection of its own goes with that connection.
     if lock(&self.spares.proxied).contains(browser_context_id) || self.routes_context(browser_context_id) {
       return self.dispose_context(browser_context_id).await;
@@ -926,6 +927,18 @@ async fn clear_kept_session_on(
   session: &str,
   plan: ClearPlan<'_>,
 ) -> Result<()> {
+  if !plan.network_dirty && !plan.permissions_dirty && !plan.download_touched && plan.origins.is_empty() {
+    let on_page = Some(session);
+    tokio::try_join!(
+      transport.send_command_raw(on_page, "Page.resetNavigationHistory", super::EMPTY_PARAMS_RAW),
+      transport.send_command_raw(
+        on_page,
+        "Runtime.evaluate",
+        r#"{"expression":"window.name = ''; undefined"}"#,
+      ),
+    )?;
+    return Ok(());
+  }
   let mut cmds = Vec::with_capacity(6 + plan.origins.len());
   push_clears(&mut cmds, transport, browser_context_id, session, &plan);
   futures::future::try_join_all(cmds).await?;

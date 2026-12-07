@@ -123,9 +123,30 @@ pub struct AxProperty {
   pub value: Option<serde_json::Value>,
 }
 
-/// One cookie as the browser stores it: the engine's record, which is
-/// Playwright's `Cookie` / `SetNetworkCookieParam` shape.
-pub type CookieData = ferrijs_fetch::Cookie;
+/// One cookie as the browser stores it: Playwright's `Cookie` /
+/// `SetNetworkCookieParam` shape, including CHIPS `partitionKey` (Playwright 1.54).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CookieData {
+  pub name: String,
+  pub value: String,
+  pub domain: String,
+  pub path: String,
+  pub secure: bool,
+  pub http_only: bool,
+  /// Unix time in seconds; `-1` or `None` for a session cookie.
+  pub expires: Option<f64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub same_site: Option<SameSite>,
+  /// A URL to derive `domain` / `path` from when the jar supports it
+  /// (Playwright's `SetNetworkCookieParam.url`). Never populated on a
+  /// cookie read back from a jar.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub url: Option<String>,
+  /// Optional CHIPS partition key (top-level site origin, e.g. `"https://example.com"`).
+  #[serde(default, rename = "partitionKey", skip_serializing_if = "Option::is_none")]
+  pub partition_key: Option<String>,
+}
 /// Cookie `SameSite` attribute (`Strict | Lax | None`).
 pub use ferrijs_fetch::SameSite;
 
@@ -151,6 +172,8 @@ pub struct SetCookieParams {
   pub expires: Option<f64>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub same_site: Option<SameSite>,
+  #[serde(default, rename = "partitionKey", skip_serializing_if = "Option::is_none")]
+  pub partition_key: Option<String>,
 }
 
 impl From<SetCookieParams> for CookieData {
@@ -165,6 +188,7 @@ impl From<SetCookieParams> for CookieData {
       expires: p.expires,
       same_site: p.same_site,
       url: p.url,
+      partition_key: p.partition_key,
     }
   }
 }

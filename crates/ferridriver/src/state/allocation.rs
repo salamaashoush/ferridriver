@@ -159,6 +159,8 @@ impl Allocation {
           effective.backend_kind,
           spec.connection_headers.as_ref(),
           &effective.args,
+          spec.downloads_path.as_deref(),
+          spec.no_defaults,
         );
         if matches!(
           other,

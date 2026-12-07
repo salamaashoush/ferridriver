@@ -761,19 +761,30 @@ function fakePerformance(clock: ClockController, performance: Builtins['performa
   const result: any = {
     now: () => clock.performanceNow(),
   };
-  result.__defineGetter__('timeOrigin', () => clock._now.origin || 0);
-  // eslint-disable-next-line no-proto
-  for (const key of Object.keys((performance as any).__proto__)) {
-    if (key === 'now' || key === 'timeOrigin')
-      continue;
-    if (key === 'getEntries' || key === 'getEntriesByName' || key === 'getEntriesByType')
-      result[key] = () => [];
-    else if (key === 'mark')
-      result[key] = (name: string) => new FakePerformanceEntry(name, 'mark', 0, 0);
-    else if (key === 'measure')
-      result[key] = (name: string) => new FakePerformanceEntry(name, 'measure', 0, 50);
-    else
-      result[key] = () => {};
+  Object.defineProperty(result, 'timeOrigin', {
+    get: () => clock._now.origin || 0,
+    enumerable: true,
+    configurable: true,
+  });
+  for (let proto = Object.getPrototypeOf(performance); proto && proto !== Object.prototype; proto = Object.getPrototypeOf(proto)) {
+    for (const key of Object.keys(proto)) {
+      if (key in result)
+        continue;
+      if (key === 'getEntries' || key === 'getEntriesByName' || key === 'getEntriesByType')
+        result[key] = () => [];
+      else if (key === 'mark')
+        result[key] = (name: string) => new FakePerformanceEntry(name, 'mark', 0, 0);
+      else if (key === 'measure')
+        result[key] = (name: string) => new FakePerformanceEntry(name, 'measure', 0, 50);
+      else if (key === 'addEventListener' || key === 'removeEventListener' || key === 'dispatchEvent')
+        result[key] = (...args: any[]) => (performance as any)[key](...args);
+      else
+        result[key] = () => {};
+    }
+  }
+  for (const key of ['addEventListener', 'removeEventListener', 'dispatchEvent'] as const) {
+    if (!(key in result) && typeof (performance as any)[key] === 'function')
+      result[key] = (...args: any[]) => (performance as any)[key](...args);
   }
   return result;
 }

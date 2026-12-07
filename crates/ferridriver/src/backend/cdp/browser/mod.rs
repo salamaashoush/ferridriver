@@ -136,6 +136,7 @@ impl Clone for CdpBrowser {
       isolated_contexts: self.isolated_contexts,
       flavor: self.flavor,
       headful: self.headful,
+      default_overrides: self.default_overrides,
       front_tab: Arc::clone(&self.front_tab),
       popup_taps: Arc::clone(&self.popup_taps),
       create_ledger: Arc::clone(&self.create_ledger),
@@ -143,6 +144,7 @@ impl Clone for CdpBrowser {
       user_data_dir: self.user_data_dir.as_ref().map(Arc::clone),
       flushes_on_close: self.flushes_on_close,
       connections: self.connections.clone(),
+      network_registry: Arc::clone(&self.network_registry),
       downloads_dir: Arc::clone(&self.downloads_dir),
       attach_tasks: Arc::clone(&self.attach_tasks),
       webdriver: self.webdriver.clone(),
@@ -338,6 +340,7 @@ pub(super) struct AttachCtx {
   transport: Arc<CdpTransport>,
   taps: crate::backend::PopupTaps,
   downloads_dir: Arc<DownloadsDir>,
+  network_registry: Arc<ContextNetworkRegistry>,
   ledger: Arc<CreateLedger>,
   attached: AttachedTargets,
   spares: Arc<recycle::Spares>,
@@ -402,6 +405,7 @@ impl CdpBrowser {
     unpause: bool,
     init_script: Option<&str>,
     flavor: CdpFlavor,
+    no_defaults: bool,
   ) -> Result<Option<Vec<super::super::FrameInfo>>> {
     // Page bootstrap has no context options yet; a `screen` in the bag
     // is applied by `apply_context_options`, which re-sends this
@@ -413,10 +417,22 @@ impl CdpBrowser {
     // emulation are feature-specific and can be enabled later if needed.
     let vp_fut = async {
       if let Some(params) = vp_params {
-        transport
-          .send_command(session_id, "Emulation.setDeviceMetricsOverride", &params)
-          .await
-          .map(|_| ())
+        if viewport.is_some_and(|v| v.has_touch) && !flavor.is_lightpanda() {
+          let (r_vp, _) = tokio::join!(
+            transport.send_command(session_id, "Emulation.setDeviceMetricsOverride", &params),
+            transport.send_command_raw(
+              session_id,
+              "Emulation.setTouchEmulationEnabled",
+              r#"{"enabled":true,"maxTouchPoints":5}"#,
+            ),
+          );
+          r_vp.map(|_| ())
+        } else {
+          transport
+            .send_command(session_id, "Emulation.setDeviceMetricsOverride", &params)
+            .await
+            .map(|_| ())
+        }
       } else {
         Ok(())
       }
@@ -496,6 +512,17 @@ impl CdpBrowser {
       if flavor.is_lightpanda() {
         return Ok::<(), FerriError>(());
       }
+      // Keep focus emulation enabled even under `connectOverCDP({ noDefaults: true })`
+      // (Playwright #44101), while skipping intrusive default media emulation.
+      if no_defaults {
+        let (f1, f2) = tokio::join!(
+          transport.send_command_raw(session_id, "Emulation.setFocusEmulationEnabled", ENABLED_TRUE_RAW),
+          transport.send_command_raw(session_id, "Inspector.enable", EMPTY_PARAMS_RAW),
+        );
+        f1?;
+        f2?;
+        return Ok(());
+      }
       let (f1, f2, f3) = tokio::join!(
         transport.send_command_raw(session_id, "Emulation.setFocusEmulationEnabled", ENABLED_TRUE_RAW),
         transport.send_command_raw(session_id, "Inspector.enable", EMPTY_PARAMS_RAW),
@@ -557,10 +584,12 @@ impl CdpBrowser {
     }
     let attached_targets: AttachedTargets = Arc::new(std::sync::Mutex::new(FxHashMap::default()));
     let spares = Arc::new(recycle::Spares::default());
+    let network_registry = Arc::new(ContextNetworkRegistry::default());
     let headful_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (popup_taps, create_ledger, attach_tasks, popups) = Self::spawn_attach_listener(
       &transport,
       &downloads_dir,
+      &network_registry,
       &attached_targets,
       &spares,
       Arc::clone(&headful_flag),
@@ -599,11 +628,13 @@ impl CdpBrowser {
       isolated_contexts,
       flavor,
       headful,
+      default_overrides: DefaultOverrides::Apply,
       front_tab: Arc::default(),
       spares,
       flushes_on_close: user_data_dir.is_none(),
       connections: None,
       user_data_dir: user_data_dir.map(|td| Arc::new(super::super::async_tempdir::AsyncTempDir::new(td))),
+      network_registry,
       downloads_dir,
       popup_taps,
       create_ledger,
@@ -678,6 +709,7 @@ impl CdpBrowser {
           false,
           None,
           self.flavor,
+          self.default_overrides.is_skipped(),
         ))
         .await?;
 
@@ -695,6 +727,9 @@ impl CdpBrowser {
     let lc_state = Arc::new(std::sync::Mutex::new(LifecycleState::new()));
     let lc_notify = Arc::new(tokio::sync::Notify::new());
     let shared = super::super::SharedPageState::new(&target_id);
+    if let Some(ref session_id) = sid {
+      self.network_registry.register_page_session(session_id, None);
+    }
     CdpPage(Arc::new(CdpPageInner {
       shared,
       transport: Arc::clone(&self.transport),
@@ -716,6 +751,7 @@ impl CdpBrowser {
       last_metrics_params: Arc::new(std::sync::Mutex::new(None)),
       last_media_params: Arc::new(std::sync::Mutex::new(None)),
       headful: self.headful,
+      no_defaults: self.default_overrides.is_skipped(),
       flavor: self.flavor,
       window_id: Arc::new(tokio::sync::OnceCell::new()),
       context_screen: Arc::new(std::sync::Mutex::new(None)),
@@ -735,6 +771,7 @@ impl CdpBrowser {
       listener_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
       drag_manager: DragManagerState::new(),
       touch_emulation_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+      network_registry: Arc::clone(&self.network_registry),
     }))
   }
 
@@ -798,6 +835,7 @@ impl CdpBrowser {
       return Ok(());
     }
     self.forget_spare(browser_context_id);
+    self.network_registry.clear_context(browser_context_id);
     self
       .transport
       .send(
@@ -816,7 +854,7 @@ impl CdpBrowser {
   /// while the create is in flight the attach listener parks no-opener
   /// page targets instead of claiming them as `noopener` popups — the
   /// attach event can beat this response.
-  async fn create_owned_target(&self, browser_context_id: Option<&str>) -> Result<String> {
+  async fn create_owned_target(&self, browser_context_id: Option<&str>, background: bool) -> Result<String> {
     self.create_ledger.begin_create();
     let result = self
       .transport
@@ -827,6 +865,7 @@ impl CdpBrowser {
           browser_context_id,
           width: None,
           height: None,
+          background: background.then_some(true),
         },
       )
       .await;
@@ -839,12 +878,16 @@ impl CdpBrowser {
 
   /// Create a page target and wait for its auto-attached session. The
   /// target comes back paused (`waitForDebuggerOnStart`).
-  async fn create_attached_target(&self, browser_context_id: Option<&str>) -> Result<(String, Option<String>)> {
+  async fn create_attached_target(
+    &self,
+    browser_context_id: Option<&str>,
+    background: bool,
+  ) -> Result<(String, Option<String>)> {
     // Tap BEFORE createTarget so we can't miss the auto-attach; a
     // broadcast drop here was a 30s new_page hang.
     let mut event_rx = self.transport.tap_event_methods(&["Target.attachedToTarget"], None);
 
-    let target_id = self.create_owned_target(browser_context_id).await?;
+    let target_id = self.create_owned_target(browser_context_id, background).await?;
 
     // Wait for Target.attachedToTarget event (from setAutoAttach in init).
     // The target is paused (waitForDebuggerOnStart) so we can set up everything.
@@ -881,14 +924,17 @@ impl CdpBrowser {
     browser_context_id: Option<&str>,
     viewport: Option<&crate::options::ViewportConfig>,
     desired_metrics: Option<&serde_json::Value>,
+    background: bool,
   ) -> Result<(
     String,
     Option<String>,
     Option<Vec<super::super::FrameInfo>>,
-    serde_json::Value,
+    Option<serde_json::Value>,
   )> {
     use futures::FutureExt;
-    let kept = browser_context_id.and_then(|context| Some((context, self.spares.take_page(context)?)));
+    let kept = (!background)
+      .then(|| browser_context_id.and_then(|context| Some((context, self.spares.take_page(context)?))))
+      .flatten();
     let inject_src = crate::selectors::lazy_inject_js();
     if let Some((context, page)) = kept {
       let adopted = self.adopt_kept_page(context, page, &inject_src).boxed().await?;
@@ -926,14 +972,15 @@ impl CdpBrowser {
         .lock()
         .map_err(|e| FerriError::Backend(format!("Lock poisoned: {e}")))?
         .insert(adopted.target.clone(), sid.clone());
-      Ok((adopted.target, sid, None, adopted.applied_media))
+      Ok((adopted.target, sid, None, Some(adopted.applied_media)))
     } else {
-      let (target_id, sid) = self.create_attached_target(browser_context_id).await?;
+      let (target_id, sid) = self.create_attached_target(browser_context_id, background).await?;
       self
         .attached_targets
         .lock()
         .map_err(|e| FerriError::Backend(format!("Lock poisoned: {e}")))?
         .insert(target_id.clone(), sid.clone());
+      let skip_default_media = self.default_overrides.is_skipped() && browser_context_id.is_none();
       let frame_tree_seed = Self::enable_domains(
         &self.transport,
         sid.as_deref(),
@@ -941,10 +988,11 @@ impl CdpBrowser {
         true,
         Some(inject_src.as_ref()),
         self.flavor,
+        skip_default_media,
       )
       .boxed()
       .await?;
-      let default_media = default_emulated_media_params();
+      let applied_media = (!skip_default_media).then(default_emulated_media_params);
       if let Some(session) = sid.as_deref() {
         // Clear bootstrap commands from dirty tracking so a clean test on this
         // fresh page can use the keep-session fast path on retirement.
@@ -955,13 +1003,13 @@ impl CdpBrowser {
             &target_id,
             session,
             desired_metrics.cloned(),
-            default_media.clone(),
+            applied_media.clone().unwrap_or_else(default_emulated_media_params),
             true,
             inject_src.into_owned(),
           );
         }
       }
-      Ok((target_id, sid, frame_tree_seed, default_media))
+      Ok((target_id, sid, frame_tree_seed, applied_media))
     }
   }
 
@@ -975,9 +1023,30 @@ impl CdpBrowser {
     browser_context_id: Option<&str>,
     viewport: Option<&crate::options::ViewportConfig>,
   ) -> Result<AnyPage> {
+    self
+      .new_page_with_options(
+        url,
+        browser_context_id,
+        viewport,
+        crate::options::NewPageOptions::default(),
+      )
+      .await
+  }
+
+  /// # Errors
+  ///
+  /// Returns an error if creating or adopting the page's target fails, enabling its protocol domains fails, a
+  /// lock is poisoned, or the initial navigation to `url` fails.
+  pub async fn new_page_with_options(
+    &self,
+    url: &str,
+    browser_context_id: Option<&str>,
+    viewport: Option<&crate::options::ViewportConfig>,
+    options: crate::options::NewPageOptions,
+  ) -> Result<AnyPage> {
     if let Some(page) = browser_context_id
       .zip(self.connections.as_ref())
-      .and_then(|(context, connections)| connections.new_page(context, url, viewport))
+      .and_then(|(context, connections)| connections.new_page_with_options(context, url, viewport, options))
     {
       return page.await;
     }
@@ -985,7 +1054,12 @@ impl CdpBrowser {
     self.spares.record_default_metrics(desired_metrics.as_ref());
 
     let (target_id, sid, frame_tree_seed, applied_media) = self
-      .acquire_page_target(browser_context_id, viewport, desired_metrics.as_ref())
+      .acquire_page_target(
+        browser_context_id,
+        viewport,
+        desired_metrics.as_ref(),
+        options.background,
+      )
       .await?;
 
     let lc_state = Arc::new(std::sync::Mutex::new(LifecycleState::new()));
@@ -998,6 +1072,11 @@ impl CdpBrowser {
       .injected
       .store(true, std::sync::atomic::Ordering::Relaxed);
     let shared = super::super::SharedPageState::new(&target_id);
+    if let Some(ref session_id) = sid {
+      self
+        .network_registry
+        .register_page_session(session_id, browser_context_id);
+    }
     let page = CdpPage(Arc::new(CdpPageInner {
       shared,
       transport: Arc::clone(&self.transport),
@@ -1019,8 +1098,9 @@ impl CdpBrowser {
       // Seed the metrics and media caches with the exact params just shipped,
       // so `apply_context_options` skips redundant RTTs when defaults match.
       last_metrics_params: Arc::new(std::sync::Mutex::new(desired_metrics)),
-      last_media_params: Arc::new(std::sync::Mutex::new(Some(applied_media))),
+      last_media_params: Arc::new(std::sync::Mutex::new(applied_media)),
       headful: self.headful,
+      no_defaults: self.default_overrides.is_skipped() && browser_context_id.is_none(),
       flavor: self.flavor,
       window_id: Arc::new(tokio::sync::OnceCell::new()),
       context_screen: Arc::new(std::sync::Mutex::new(None)),
@@ -1039,7 +1119,10 @@ impl CdpBrowser {
       network_idle: Arc::default(),
       listener_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
       drag_manager: DragManagerState::new(),
-      touch_emulation_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+      touch_emulation_enabled: Arc::new(std::sync::atomic::AtomicBool::new(
+        viewport.is_some_and(|v| v.has_touch) && !self.flavor.is_lightpanda(),
+      )),
+      network_registry: Arc::clone(&self.network_registry),
     }));
 
     // Register lifecycle tracker in the transport reader (synchronous update, zero overhead)
@@ -1129,6 +1212,291 @@ impl CdpBrowser {
   pub(crate) fn child_is_running(&self) -> Option<bool> {
     let mut guard = self.child.try_lock().ok()?;
     guard.as_mut().map(super::super::process::ChildGroup::is_running)
+  }
+
+  /// Start a Chromium `DevTools` trace recording (`browser.startTracing`).
+  ///
+  /// Uses `transferMode: "ReturnAsStream"` for chunked `IO.read` streaming,
+  /// and also taps `Tracing.dataCollected` so a CDP server that falls back to
+  /// `ReportEvents` is handled cleanly.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if Chrome rejects `Tracing.start` or the transport is gone.
+  pub(crate) async fn start_devtools_tracing(
+    &self,
+    session_id: Option<String>,
+    categories: &[String],
+    path: Option<std::path::PathBuf>,
+  ) -> Result<DevToolsTracingHandle> {
+    start_devtools_tracing_on_transport(Arc::clone(&self.transport), session_id, categories, path).await
+  }
+}
+
+/// Active browser-level Chromium `DevTools` trace recording returned by
+/// [`CdpBrowser::start_devtools_tracing`].
+pub(crate) struct DevToolsTracingHandle {
+  transport: Arc<CdpTransport>,
+  session_id: Option<String>,
+  path: Option<std::path::PathBuf>,
+  events_rx: tokio::sync::mpsc::UnboundedReceiver<Arc<serde_json::Value>>,
+}
+
+async fn start_devtools_tracing_on_transport(
+  transport: Arc<CdpTransport>,
+  session_id: Option<String>,
+  categories: &[String],
+  path: Option<std::path::PathBuf>,
+) -> Result<DevToolsTracingHandle> {
+  // Tap both `Tracing.tracingComplete` and `Tracing.dataCollected` BEFORE
+  // `Tracing.start` so no events are missed in the gap before stop.
+  let events_rx = transport.tap_event_methods(
+    &["Tracing.tracingComplete", "Tracing.dataCollected"],
+    session_id.as_deref(),
+  );
+  let categories_csv = categories.join(",");
+  transport
+    .send(
+      session_id.as_deref(),
+      &ferridriver_cdp_proto::tracing::Start {
+        categories: Some(&categories_csv),
+        transfer_mode: Some("ReturnAsStream"),
+      },
+    )
+    .await
+    .map_err(|e| map_cdp_unsupported(e, "browser.startTracing() is only supported on Chromium (CDP backends)"))?;
+
+  Ok(DevToolsTracingHandle {
+    transport,
+    session_id,
+    path,
+    events_rx,
+  })
+}
+
+impl DevToolsTracingHandle {
+  /// Stop the active `DevTools` trace, stream the JSON trace bytes (or assemble
+  /// them from `Tracing.dataCollected` events if the server did not return a
+  /// stream handle), optionally persist to `path`, and return the raw bytes.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if `Tracing.end` fails, `Tracing.tracingComplete` times
+  /// out, reading the IO stream fails, or writing `path` fails.
+  pub(crate) async fn stop(mut self) -> Result<Vec<u8>> {
+    self
+      .transport
+      .send(self.session_id.as_deref(), &ferridriver_cdp_proto::tracing::End {})
+      .await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut collected_events: Vec<serde_json::Value> = Vec::new();
+    let stream_handle: Option<String> = loop {
+      let remaining = deadline
+        .checked_duration_since(tokio::time::Instant::now())
+        .ok_or_else(|| FerriError::timeout("Tracing.tracingComplete", 30_000))?;
+      let event = tokio::time::timeout(remaining, self.events_rx.recv())
+        .await
+        .map_err(|_| FerriError::timeout("Tracing.tracingComplete", 30_000))?
+        .ok_or_else(|| FerriError::backend("CDP event stream closed before Tracing.tracingComplete"))?;
+
+      match event.get("method").and_then(serde_json::Value::as_str) {
+        Some("Tracing.dataCollected") => {
+          if let Some(items) = event.pointer("/params/value").and_then(serde_json::Value::as_array) {
+            collected_events.extend(items.iter().cloned());
+          }
+        },
+        Some("Tracing.tracingComplete") => {
+          break event
+            .pointer("/params/stream")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        },
+        _ => {},
+      }
+    };
+
+    let bytes = if let Some(handle) = stream_handle {
+      recording::read_stream(&self.transport, self.session_id.as_deref(), &handle).await?
+    } else {
+      serde_json::to_vec(&serde_json::json!({ "traceEvents": collected_events }))
+        .map_err(|e| FerriError::protocol("Tracing", format!("serialize collected trace events: {e}")))?
+    };
+
+    if let Some(path) = self.path {
+      if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+      {
+        tokio::fs::create_dir_all(parent)
+          .await
+          .map_err(|e| FerriError::backend(format!("create trace parent dir {}: {e}", parent.display())))?;
+      }
+      tokio::fs::write(&path, &bytes)
+        .await
+        .map_err(|e| FerriError::backend(format!("write trace file {}: {e}", path.display())))?;
+    }
+
+    Ok(bytes)
+  }
+}
+
+#[cfg(test)]
+mod tracing_tests {
+  use super::*;
+  use crate::backend::cdp::transport::CdpDispatcher;
+
+  fn test_transport() -> (
+    Arc<CdpTransport>,
+    Arc<CdpDispatcher>,
+    tokio::sync::mpsc::Receiver<Vec<u8>>,
+  ) {
+    let dispatcher = Arc::new(CdpDispatcher::new());
+    let (write_tx, out_rx) = tokio::sync::mpsc::channel(16);
+    let transport = Arc::new(CdpTransport::from_pipe(
+      write_tx,
+      Arc::clone(&dispatcher),
+      crate::backend::transport_tasks::TransportTasks::new(tokio::sync::watch::channel(false).0, Vec::new()),
+    ));
+    (transport, dispatcher, out_rx)
+  }
+
+  fn send_json(dispatcher: &CdpDispatcher, value: &serde_json::Value) {
+    dispatcher.dispatch_message(value.to_string().as_bytes());
+  }
+
+  #[tokio::test]
+  async fn devtools_tracing_reads_return_as_stream_and_writes_path() {
+    let (transport, dispatcher, mut out_rx) = test_transport();
+
+    let temp_dir = std::env::temp_dir().join(format!("fd-browser-trace-test-{}", std::process::id()));
+    let trace_path = temp_dir.join("trace.json");
+
+    let dispatcher_srv = Arc::clone(&dispatcher);
+    let server = tokio::spawn(async move {
+      let mut read_count = 0u32;
+      while let Some(raw) = out_rx.recv().await {
+        let trimmed = raw.strip_suffix(b"\0").unwrap_or(&raw);
+        let msg: serde_json::Value = serde_json::from_slice(trimmed).unwrap();
+        let id = msg["id"].as_u64().unwrap();
+        let method = msg["method"].as_str().unwrap();
+        match method {
+          "Tracing.start" => {
+            assert_eq!(msg["params"]["transferMode"], "ReturnAsStream");
+            assert_eq!(msg["params"]["categories"], "devtools.timeline,toplevel");
+            send_json(&dispatcher_srv, &serde_json::json!({ "id": id, "result": {} }));
+          },
+          "Tracing.end" => {
+            send_json(&dispatcher_srv, &serde_json::json!({ "id": id, "result": {} }));
+            send_json(
+              &dispatcher_srv,
+              &serde_json::json!({
+                "method": "Tracing.tracingComplete",
+                "params": { "stream": "stream-42" }
+              }),
+            );
+          },
+          "IO.read" => {
+            read_count += 1;
+            if read_count == 1 {
+              send_json(
+                &dispatcher_srv,
+                &serde_json::json!({
+                  "id": id,
+                  "result": {
+                    "data": "{\"traceEvents\":[{\"name\":\"start\"}",
+                    "base64Encoded": false,
+                    "eof": false
+                  }
+                }),
+              );
+            } else {
+              use base64::Engine as _;
+              let tail = base64::engine::general_purpose::STANDARD.encode("]}");
+              send_json(
+                &dispatcher_srv,
+                &serde_json::json!({
+                  "id": id,
+                  "result": {
+                    "data": tail,
+                    "base64Encoded": true,
+                    "eof": true
+                  }
+                }),
+              );
+            }
+          },
+          "IO.close" => {
+            send_json(&dispatcher_srv, &serde_json::json!({ "id": id, "result": {} }));
+            break;
+          },
+          other => panic!("unexpected CDP method: {other}"),
+        }
+      }
+    });
+
+    let cats = vec!["devtools.timeline".to_string(), "toplevel".to_string()];
+    let handle = start_devtools_tracing_on_transport(transport, None, &cats, Some(trace_path.clone()))
+      .await
+      .unwrap();
+    let bytes = handle.stop().await.unwrap();
+    server.await.unwrap();
+
+    let expected = br#"{"traceEvents":[{"name":"start"}]}"#;
+    assert_eq!(bytes, expected);
+    let on_disk = tokio::fs::read(&trace_path).await.unwrap();
+    assert_eq!(on_disk, expected);
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+  }
+
+  #[tokio::test]
+  async fn devtools_tracing_falls_back_to_data_collected_when_no_stream() {
+    let (transport, dispatcher, mut out_rx) = test_transport();
+
+    let dispatcher_srv = Arc::clone(&dispatcher);
+    let server = tokio::spawn(async move {
+      while let Some(raw) = out_rx.recv().await {
+        let trimmed = raw.strip_suffix(b"\0").unwrap_or(&raw);
+        let msg: serde_json::Value = serde_json::from_slice(trimmed).unwrap();
+        let id = msg["id"].as_u64().unwrap();
+        match msg["method"].as_str().unwrap() {
+          "Tracing.start" => {
+            send_json(&dispatcher_srv, &serde_json::json!({ "id": id, "result": {} }));
+          },
+          "Tracing.end" => {
+            send_json(&dispatcher_srv, &serde_json::json!({ "id": id, "result": {} }));
+            send_json(
+              &dispatcher_srv,
+              &serde_json::json!({
+                "method": "Tracing.dataCollected",
+                "params": { "value": [{ "name": "evt1" }, { "name": "evt2" }] }
+              }),
+            );
+            send_json(
+              &dispatcher_srv,
+              &serde_json::json!({
+                "method": "Tracing.tracingComplete",
+                "params": {}
+              }),
+            );
+            break;
+          },
+          other => panic!("unexpected CDP method: {other}"),
+        }
+      }
+    });
+
+    let cats = vec!["devtools.timeline".to_string()];
+    let handle = start_devtools_tracing_on_transport(transport, None, &cats, None)
+      .await
+      .unwrap();
+    let bytes = handle.stop().await.unwrap();
+    server.await.unwrap();
+
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(parsed["traceEvents"].as_array().unwrap().len(), 2);
+    assert_eq!(parsed["traceEvents"][0]["name"], "evt1");
+    assert_eq!(parsed["traceEvents"][1]["name"], "evt2");
   }
 }
 

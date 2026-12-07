@@ -8,6 +8,19 @@ use clap::Args;
 
 use super::browser::{BrowserArgs, TransportArgs};
 
+/// Target coding-agent platforms for `ferridriver init --agents`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, clap::ValueEnum)]
+pub(crate) enum AgentTarget {
+  /// Claude Code subagents under `.claude/agents/`.
+  Claude,
+  /// Cursor rules under `.cursor/rules/ferridriver-agents.mdc`.
+  Cursor,
+  /// Codex agent instructions (`AGENTS.ferridriver.md`).
+  Codex,
+  /// Scaffold definitions for Claude Code, Cursor, and Codex.
+  All,
+}
+
 #[expect(
   clippy::struct_excessive_bools,
   reason = "clap derives one independent `--flag` per bool; folding them into enums would change the command line"
@@ -37,10 +50,43 @@ pub(crate) struct InitArgs {
   #[arg(long, conflicts_with = "rust")]
   pub bdd: bool,
 
+  /// Scaffold Planner, Generator, and Healer agent definitions for `claude`,
+  /// `cursor`, `codex`, or `all`. Passing `--agents` with no value defaults to
+  /// `all`; pass a comma-separated list (for example `--agents claude,cursor`)
+  /// to select specific targets.
+  #[arg(
+    long,
+    value_name = "TARGETS",
+    num_args = 0..=1,
+    default_missing_value = "all",
+    value_delimiter = ',',
+    value_enum
+  )]
+  pub agents: Option<Vec<AgentTarget>>,
+
   /// Overwrite files that already exist. Without it, anything present is
   /// left alone and reported as skipped.
   #[arg(long)]
   pub force: bool,
+}
+
+/// CLI spelling of `[mcp] sandbox`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum SandboxProfileArg {
+  /// Default local-developer profile.
+  Standard,
+  /// Hardened profile: `run_script` path jail, locked-down permissions, and
+  /// untrusted page-content framing.
+  Strict,
+}
+
+impl From<SandboxProfileArg> for ferridriver_config::mcp::SandboxProfile {
+  fn from(value: SandboxProfileArg) -> Self {
+    match value {
+      SandboxProfileArg::Standard => Self::Standard,
+      SandboxProfileArg::Strict => Self::Strict,
+    }
+  }
 }
 
 #[derive(Args)]
@@ -53,6 +99,25 @@ pub(crate) struct McpArgs {
 
   #[command(flatten)]
   pub transport: TransportArgs,
+
+  /// Execution sandbox profile (`standard` or `strict`). In `strict` mode,
+  /// `run_script` confines file paths to `script_root`, locks down scripting
+  /// permissions (`read` to `[script_root, artifacts_root]`, `write` to
+  /// `[artifacts_root]`, `run: false`, `allow_env: []`), and wraps untrusted
+  /// page outputs in `<untrusted-page-content>` tags.
+  #[arg(long, value_enum, help_heading = "Security")]
+  pub sandbox: Option<SandboxProfileArg>,
+
+  /// Omit host filesystem paths from MCP server instructions and direct
+  /// remote callers to fetch outputs exclusively via `artifact://` URIs.
+  #[arg(long, help_heading = "Security")]
+  pub remote_artifacts: bool,
+
+  /// Wrap untrusted page outputs (`snapshot`, `search_page`, `webmcp_call`)
+  /// in `<untrusted-page-content origin="...">...</untrusted-page-content>`
+  /// tags. Enabled automatically under `--sandbox strict`.
+  #[arg(long, help_heading = "Security")]
+  pub frame_untrusted: bool,
 }
 
 #[derive(Args)]
@@ -158,6 +223,30 @@ pub(crate) struct MergeReportsArgs {
   /// config's `outputDir`.
   #[arg(long)]
   pub output_dir: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub(crate) struct ShowReportArgs {
+  #[command(flatten)]
+  pub config: super::ConfigSource,
+
+  /// Path to an HTML report directory (`playwright-report` /
+  /// `ferridriver-report`) or a `.zip` report archive.
+  #[arg(value_name = "REPORT")]
+  pub report: Option<PathBuf>,
+
+  /// Host address to bind the report server on.
+  #[arg(long, default_value = "127.0.0.1", value_name = "HOST", help_heading = "Server")]
+  pub host: String,
+
+  /// Port to bind the report server on (`0` picks a free port; defaults to
+  /// 9323 with fallback to an ephemeral port when omitted).
+  #[arg(long, value_name = "PORT", help_heading = "Server")]
+  pub port: Option<u16>,
+
+  /// Print the URL and keep serving without opening a browser window.
+  #[arg(long, help_heading = "Server")]
+  pub no_open: bool,
 }
 
 // Independent flags with no relationship to each other: grouping them into

@@ -211,6 +211,21 @@ impl UiState {
     self.send(&serde_json::json!({ "type": "runCancelled" }));
   }
 
+  /// Clear stored statuses, outcomes, and last-run totals from the
+  /// snapshot and notify all connected tabs so they reset to idle
+  /// without restarting the server.
+  pub fn clear_results(&self) {
+    let mut snapshot = self.snapshot.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    snapshot.statuses.clear();
+    snapshot.outcomes.clear();
+    snapshot.last_run = None;
+    if let Some(ref mut list) = snapshot.test_list {
+      reset_list_statuses(list);
+    }
+    drop(snapshot);
+    self.send(&serde_json::json!({ "type": "resultsCleared" }));
+  }
+
   /// Messages that bring a fresh (or lagged) tab up to date: the test
   /// list, every known test outcome, the last run's totals, and the
   /// watch status.
@@ -445,7 +460,9 @@ async fn client_session(mut socket: WebSocket, state: Arc<UiState>) {
       incoming = socket.recv() => {
         match incoming {
           Some(Ok(Message::Text(text))) => {
-            if let Some(command) = UiCommand::parse(&text) {
+            if is_clear_results_cmd(&text) {
+              state.clear_results();
+            } else if let Some(command) = UiCommand::parse(&text) {
               let _ = state.commands.send(command);
             }
           },
@@ -525,6 +542,35 @@ fn prune_to_listed_tests(snapshot: &mut UiSnapshot, list: &serde_json::Value) {
   }
   snapshot.statuses.retain(|id, _| live.contains(id));
   snapshot.outcomes.retain(|id, _| live.contains(id));
+}
+
+/// Whether a client websocket frame requests clearing stored run results.
+fn is_clear_results_cmd(text: &str) -> bool {
+  serde_json::from_str::<serde_json::Value>(text)
+    .ok()
+    .and_then(|value| {
+      value
+        .get("cmd")
+        .and_then(|cmd| cmd.as_str())
+        .map(|s| s == "clearResults")
+    })
+    .unwrap_or(false)
+}
+
+/// Reset every test's baked-in `status` field in a cached `testList` to
+/// `"idle"` so connecting tabs after `clearResults` do not see stale dots.
+fn reset_list_statuses(list: &mut serde_json::Value) {
+  let Some(suites) = list.get_mut("suites").and_then(|s| s.as_array_mut()) else {
+    return;
+  };
+  for suite in suites {
+    let Some(tests) = suite.get_mut("tests").and_then(|t| t.as_array_mut()) else {
+      continue;
+    };
+    for test in tests {
+      test["status"] = serde_json::Value::String("idle".to_string());
+    }
+  }
 }
 
 /// Overlay the latest statuses onto a cached `testList` message.
@@ -607,6 +653,54 @@ mod tests {
     let snapshot = state.snapshot.read().expect("lock");
     assert_eq!(snapshot.statuses["a"], "idle");
     assert_eq!(snapshot.statuses["b"], "passed");
+  }
+
+  #[test]
+  fn clear_results_resets_snapshot_and_broadcasts() {
+    let (events, mut rx) = tokio::sync::broadcast::channel(16);
+    let (commands, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let state = UiState {
+      events,
+      commands,
+      artifacts_root: PathBuf::from("/tmp"),
+      snapshot: std::sync::RwLock::new(UiSnapshot::default()),
+    };
+    state.publish_test_list_message(serde_json::json!({
+      "type": "testList",
+      "suites": [{
+        "title": "s",
+        "file": "f.spec.ts",
+        "tests": [{ "id": "f.spec.ts > s > one", "title": "one", "file": "f.spec.ts", "status": "idle" }],
+      }],
+    }));
+    state.publish_wire_event(&serde_json::json!({
+      "type": "testFinished",
+      "id": "f.spec.ts > s > one",
+      "outcome": { "status": "failed", "durationMs": 50 },
+    }));
+    state.publish_wire_event(&serde_json::json!({
+      "type": "runFinished",
+      "totals": { "total": 1, "passed": 0, "failed": 1, "skipped": 0, "flaky": 0, "durationMs": 50 },
+    }));
+    while rx.try_recv().is_ok() {}
+
+    assert!(is_clear_results_cmd(r#"{"cmd":"clearResults"}"#));
+    assert!(!is_clear_results_cmd(r#"{"cmd":"runAll"}"#));
+
+    state.clear_results();
+    let broadcast: serde_json::Value = serde_json::from_str(&rx.try_recv().expect("broadcast")).expect("json");
+    assert_eq!(broadcast["type"].as_str(), Some("resultsCleared"));
+
+    let snapshot = state.snapshot.read().expect("lock");
+    assert!(snapshot.statuses.is_empty());
+    assert!(snapshot.outcomes.is_empty());
+    assert!(snapshot.last_run.is_none());
+    drop(snapshot);
+
+    let replayed = state.snapshot_messages();
+    assert_eq!(replayed.len(), 2, "only testList + watchStatus should replay");
+    let list: serde_json::Value = serde_json::from_str(&replayed[0]).expect("list json");
+    assert_eq!(list["suites"][0]["tests"][0]["status"].as_str(), Some("idle"));
   }
 
   #[test]

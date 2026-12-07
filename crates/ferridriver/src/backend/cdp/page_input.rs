@@ -1,8 +1,46 @@
 //! `CdpPage` mouse, keyboard, touch, and native drag-and-drop input.
 
+use ferridriver_cdp_proto::input::{
+  DispatchMouseEvent, DispatchTouchEvent, InsertText, MouseButton, MouseEventType, TouchPoint,
+};
+
 use super::{
   Arc, CdpPage, DRAG_CLEANUP_JS, DRAG_SETUP_JS, KeyStroke, Result, cdp_button_bit, key_down_params, key_up_params,
 };
+
+fn mouse_button(button: &str) -> MouseButton {
+  match button {
+    "left" => MouseButton::Left,
+    "middle" => MouseButton::Middle,
+    "right" => MouseButton::Right,
+    "back" => MouseButton::Back,
+    "forward" => MouseButton::Forward,
+    _ => MouseButton::None,
+  }
+}
+
+fn mouse_event(
+  event_type: MouseEventType,
+  x: f64,
+  y: f64,
+  modifiers: u32,
+  button: Option<MouseButton>,
+  buttons: Option<u32>,
+  click_count: Option<u32>,
+) -> DispatchMouseEvent {
+  DispatchMouseEvent {
+    event_type,
+    x,
+    y,
+    modifiers: Some(modifiers),
+    button,
+    buttons,
+    click_count,
+    delta_x: None,
+    delta_y: None,
+    pointer_type: None,
+  }
+}
 
 impl CdpPage {
   // ---- Input ----
@@ -21,15 +59,10 @@ impl CdpPage {
   /// outlives its time budget.
   pub async fn click_at_opts(&self, x: f64, y: f64, button: &str, click_count: u32) -> Result<()> {
     let mods = self.keyboard.modifiers();
-    let press = self.cmd(
-      "Input.dispatchMouseEvent",
-      serde_json::json!({"type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": click_count, "modifiers": mods}),
-    );
-    let release = self.cmd(
-      "Input.dispatchMouseEvent",
-      serde_json::json!({"type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": click_count, "modifiers": mods}),
-    );
-    let _ = tokio::try_join!(press, release)?;
+    let btn = Some(mouse_button(button));
+    let press_cmd = mouse_event(MouseEventType::Pressed, x, y, mods, btn, None, Some(click_count));
+    let release_cmd = mouse_event(MouseEventType::Released, x, y, mods, btn, None, Some(click_count));
+    let _ = tokio::try_join!(self.send_typed(&press_cmd), self.send_typed(&release_cmd))?;
     if let Ok(mut guard) = self.last_cursor_pos.lock() {
       *guard = Some((x, y));
     }
@@ -40,41 +73,18 @@ impl CdpPage {
   /// Pipelines the (optional pre-press move +) press + release in one
   /// `try_join!` so the renderer sees them back-to-back at one CDP RTT.
   async fn single_click_fast_path(&self, x: f64, y: f64, button: &str, mods: u32, skip_move: bool) -> Result<()> {
-    let press = self.cmd(
-      "Input.dispatchMouseEvent",
-      serde_json::json!({
-        "type": "mousePressed",
-        "x": x,
-        "y": y,
-        "button": button,
-        "clickCount": 1,
-        "modifiers": mods,
-      }),
-    );
-    let release = self.cmd(
-      "Input.dispatchMouseEvent",
-      serde_json::json!({
-        "type": "mouseReleased",
-        "x": x,
-        "y": y,
-        "button": button,
-        "clickCount": 1,
-        "modifiers": mods,
-      }),
-    );
+    let btn = Some(mouse_button(button));
+    let press_cmd = mouse_event(MouseEventType::Pressed, x, y, mods, btn, None, Some(1));
+    let release_cmd = mouse_event(MouseEventType::Released, x, y, mods, btn, None, Some(1));
     if skip_move {
-      let _ = tokio::try_join!(press, release)?;
+      let _ = tokio::try_join!(self.send_typed(&press_cmd), self.send_typed(&release_cmd))?;
     } else {
-      let moved = self.cmd(
-        "Input.dispatchMouseEvent",
-        serde_json::json!({
-          "type": "mouseMoved",
-          "x": x,
-          "y": y,
-          "modifiers": mods,
-        }),
-      );
-      let _ = tokio::try_join!(moved, press, release)?;
+      let move_cmd = mouse_event(MouseEventType::Moved, x, y, mods, None, None, None);
+      let _ = tokio::try_join!(
+        self.send_typed(&move_cmd),
+        self.send_typed(&press_cmd),
+        self.send_typed(&release_cmd),
+      )?;
     }
     Ok(())
   }
@@ -117,34 +127,16 @@ impl CdpPage {
         self.single_click_fast_path(x, y, button, mods, skip_move).await?;
       } else {
         // Pipeline move + all press/release pairs (e.g. dblclick) in one batch.
+        let btn = Some(mouse_button(button));
         let mut events = Vec::with_capacity((usize::from(!skip_move)) + (args.click_count as usize) * 2);
         if !skip_move {
-          events.push(serde_json::json!({
-            "type": "mouseMoved",
-            "x": x,
-            "y": y,
-            "modifiers": mods,
-          }));
+          events.push(mouse_event(MouseEventType::Moved, x, y, mods, None, None, None));
         }
         for n in 1..=args.click_count {
-          events.push(serde_json::json!({
-            "type": "mousePressed",
-            "x": x,
-            "y": y,
-            "button": button,
-            "clickCount": n,
-            "modifiers": mods,
-          }));
-          events.push(serde_json::json!({
-            "type": "mouseReleased",
-            "x": x,
-            "y": y,
-            "button": button,
-            "clickCount": n,
-            "modifiers": mods,
-          }));
+          events.push(mouse_event(MouseEventType::Pressed, x, y, mods, btn, None, Some(n)));
+          events.push(mouse_event(MouseEventType::Released, x, y, mods, btn, None, Some(n)));
         }
-        futures::future::try_join_all(events.into_iter().map(|ev| self.cmd("Input.dispatchMouseEvent", ev))).await?;
+        futures::future::try_join_all(events.iter().map(|ev| self.send_typed(ev))).await?;
       }
       if let Ok(mut guard) = self.last_cursor_pos.lock() {
         *guard = Some((x, y));
@@ -289,23 +281,25 @@ impl CdpPage {
         .touch_emulation_enabled
         .store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    let start = self.cmd(
-      "Input.dispatchTouchEvent",
-      serde_json::json!({
-        "type": "touchStart",
-        "modifiers": mods,
-        "touchPoints": [{ "x": x, "y": y }],
-      }),
-    );
-    let end = self.cmd(
-      "Input.dispatchTouchEvent",
-      serde_json::json!({
-        "type": "touchEnd",
-        "modifiers": mods,
-        "touchPoints": [],
-      }),
-    );
-    let _ = tokio::try_join!(start, end)?;
+    let touch_point = [TouchPoint {
+      x,
+      y,
+      radius_x: None,
+      radius_y: None,
+      force: None,
+      id: None,
+    }];
+    let start_cmd = DispatchTouchEvent {
+      event_type: "touchStart",
+      touch_points: &touch_point,
+      modifiers: Some(mods),
+    };
+    let end_cmd = DispatchTouchEvent {
+      event_type: "touchEnd",
+      touch_points: &[],
+      modifiers: Some(mods),
+    };
+    let _ = tokio::try_join!(self.send_typed(&start_cmd), self.send_typed(&end_cmd))?;
     Ok(())
   }
 
@@ -658,7 +652,7 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Input.insertText`, the target has closed, or the command outlives
   /// its time budget.
   pub async fn insert_text(&self, text: &str) -> Result<()> {
-    self.cmd("Input.insertText", serde_json::json!({"text": text})).await?;
+    self.send_typed(&InsertText { text }).await?;
     Ok(())
   }
 
@@ -680,5 +674,21 @@ impl CdpPage {
   pub(crate) async fn dispatch_key_up(&self, _name: &str, stroke: &KeyStroke) -> Result<()> {
     self.cmd("Input.dispatchKeyEvent", key_up_params(stroke)).await?;
     Ok(())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn mouse_button_maps_all_cdp_buttons() {
+    assert_eq!(mouse_button("left"), MouseButton::Left);
+    assert_eq!(mouse_button("middle"), MouseButton::Middle);
+    assert_eq!(mouse_button("right"), MouseButton::Right);
+    assert_eq!(mouse_button("back"), MouseButton::Back);
+    assert_eq!(mouse_button("forward"), MouseButton::Forward);
+    assert_eq!(mouse_button("none"), MouseButton::None);
+    assert_eq!(mouse_button("unknown"), MouseButton::None);
   }
 }

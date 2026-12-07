@@ -330,6 +330,8 @@ pub struct ContextRef {
   /// [`BrowserState::context_closed`]). `false` from handle creation
   /// until [`Self::close`] flips it `true`; backs [`Self::is_closed`].
   closed: Arc<std::sync::atomic::AtomicBool>,
+  /// Shared per-context programmatic debugger (`context.debugger`).
+  debugger: Arc<crate::debugger::ContextDebugger>,
   /// The state's lock-free page registry, shared by every clone of this
   /// handle. Empty until the handle has reached the state once: at
   /// construction when its lock was free, or on the first call that
@@ -375,8 +377,9 @@ impl ContextRef {
     let events = registries.events(&composite);
     let closed = registries.closed(&composite);
     let test_id_attribute = registries.test_id_attribute(&composite);
+    let debugger = registries.debugger(&composite);
     let pages = registries.pages();
-    let context = Self::from_parts(state, name, key, events, closed, test_id_attribute);
+    let context = Self::from_parts(state, name, key, events, closed, test_id_attribute, debugger);
     let _ = context.pages.set(pages);
     context
   }
@@ -388,6 +391,7 @@ impl ContextRef {
     events: crate::events::ContextEventEmitter,
     closed: Arc<std::sync::atomic::AtomicBool>,
     test_id_attribute: Arc<std::sync::RwLock<Option<String>>>,
+    debugger: Arc<crate::debugger::ContextDebugger>,
   ) -> Self {
     Self {
       state,
@@ -399,6 +403,7 @@ impl ContextRef {
       events,
       browser: None,
       closed,
+      debugger,
       pages: Arc::new(std::sync::OnceLock::new()),
     }
   }
@@ -426,14 +431,16 @@ impl ContextRef {
     // only, matching the old behaviour. `get_or_create_context_events`
     // itself uses a `std::sync::Mutex` so it doesn't need the tokio
     // read guard to stay alive beyond the call.
-    let (key, events, closed, test_id_attribute, pages) = match state.try_read() {
+    let (key, events, closed, test_id_attribute, debugger, pages) = match state.try_read() {
       Ok(s) => {
         let key = s.session_key(&name);
+        let composite = key.to_composite();
         (
-          key.clone(),
-          s.get_or_create_context_events(&key.to_composite()),
-          s.get_or_create_context_closed(&key.to_composite()),
-          s.get_or_create_context_test_id_attribute(&key.to_composite()),
+          key,
+          s.get_or_create_context_events(&composite),
+          s.get_or_create_context_closed(&composite),
+          s.get_or_create_context_test_id_attribute(&composite),
+          s.get_or_create_context_debugger(&composite),
           Some(s.context_pages.clone()),
         )
       },
@@ -442,12 +449,13 @@ impl ContextRef {
         crate::events::ContextEventEmitter::new(),
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
         Arc::new(std::sync::RwLock::new(None)),
+        Arc::new(crate::debugger::ContextDebugger::new()),
         // The page registry is the state's own: there is no stand-in,
         // and `page_registry` reaches it once the lock is free.
         None,
       ),
     };
-    let context = Self::from_parts(state, name, key, events, closed, test_id_attribute);
+    let context = Self::from_parts(state, name, key, events, closed, test_id_attribute, debugger);
     if let Some(pages) = pages {
       let _ = context.pages.set(pages);
     }
@@ -549,6 +557,25 @@ impl ContextRef {
   ///
   /// Returns an error if page creation fails.
   pub async fn new_page(&self) -> Result<Arc<Page>> {
+    self
+      .new_page_with_options(crate::options::NewPageOptions::default())
+      .await
+  }
+
+  /// Create a new page in this context with explicit [`crate::options::NewPageOptions`].
+  ///
+  /// Playwright: `browserContext.newPage({ background?: boolean })` (#44146).
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if page creation fails.
+  pub async fn new_page_with_options(&self, options: crate::options::NewPageOptions) -> Result<Arc<Page>> {
+    if self.debugger.is_armed() {
+      let location = crate::trace::call_origin_here()
+        .location
+        .map(crate::debugger::DebuggerLocation::from);
+      self.debugger.before_action("browserContext.newPage", location).await;
+    }
     // The launch runs off the state lock: holding the write guard
     // across a browser spawn stalls every other session in the process,
     // including ones on a different instance.
@@ -569,21 +596,23 @@ impl ContextRef {
 
     let (any_page, browser_context_id) = if &*self.key.context == "default" {
       (
-        Box::pin(plan.browser.new_page(
+        Box::pin(plan.browser.new_page_with_options(
           "about:blank",
           plan.browser_context_id.as_deref(),
           effective_viewport.as_ref(),
+          options,
         ))
         .await?,
         None,
       )
     } else if let Some(existing_ctx_id) = plan.browser_context_id.clone() {
       (
-        Box::pin(
-          plan
-            .browser
-            .new_page("about:blank", Some(&existing_ctx_id), effective_viewport.as_ref()),
-        )
+        Box::pin(plan.browser.new_page_with_options(
+          "about:blank",
+          Some(&existing_ctx_id),
+          effective_viewport.as_ref(),
+          options,
+        ))
         .await?,
         Some(existing_ctx_id),
       )
@@ -598,11 +627,12 @@ impl ContextRef {
       //     overrides applied in `attach()` before the about:blank document
       //     becomes scriptable.
       let ctx_id = Box::pin(self.create_backend_context(&plan.browser, ctx_opts.as_ref())).await?;
-      let page = Box::pin(
-        plan
-          .browser
-          .new_page("about:blank", Some(&ctx_id), effective_viewport.as_ref()),
-      )
+      let page = Box::pin(plan.browser.new_page_with_options(
+        "about:blank",
+        Some(&ctx_id),
+        effective_viewport.as_ref(),
+        options,
+      ))
       .await?;
       (page, Some(ctx_id))
     };
@@ -630,7 +660,9 @@ impl ContextRef {
       Box::pin(page.inner().set_proxy(proxy)).await?;
     }
 
-    apply_context_options_or_defaults(&page, ctx_opts.as_ref()).await?;
+    if !(plan.no_defaults && ctx_opts.is_none()) {
+      apply_context_options_or_defaults(&page, ctx_opts.as_ref()).await?;
+    }
     if let Some(opts) = ctx_opts.as_ref() {
       self.install_record_har(opts).await;
       Box::pin(self.hydrate_storage_state(opts)).await?;
@@ -902,6 +934,12 @@ impl ContextRef {
     crate::clock::Clock::new(self.clone())
   }
 
+  /// `context.debugger` handle. Playwright: `browserContext.debugger` (1.59).
+  #[must_use]
+  pub fn debugger(&self) -> crate::debugger::ContextDebugger {
+    (*self.debugger).clone()
+  }
+
   /// Composite session key (`instance:context`) identifying this context.
   #[must_use]
   pub fn composite(&self) -> String {
@@ -922,6 +960,13 @@ impl ContextRef {
     op: impl std::future::Future<Output = Result<T>> + 'a,
   ) -> impl std::future::Future<Output = Result<T>> + 'a {
     Box::pin(async move {
+      if self.debugger.is_armed() {
+        let title = format!("browserContext.{method}");
+        let location = crate::trace::call_origin_here()
+          .location
+          .map(crate::debugger::DebuggerLocation::from);
+        self.debugger.before_action(&title, location).await;
+      }
       let composite = self.composite();
       let span = crate::trace::begin_action(Some(&composite), "BrowserContext", method, None, params);
       let span = crate::trace::open_action(span).await;
@@ -1122,6 +1167,7 @@ impl ContextRef {
 
   pub(crate) async fn close_impl(&self, opts: Option<crate::options::ContextCloseOptions>) -> Result<()> {
     let first_close = !self.closed.swap(true, std::sync::atomic::Ordering::SeqCst);
+    self.debugger.close();
     // Flush `routeFromHAR(update: true)` recorders while the network log
     // is still reachable — Playwright writes the updated HAR on context
     // close (`browserContext.ts` exports every live HAR recorder).
@@ -1161,6 +1207,7 @@ impl ContextRef {
   /// The context went away with its browser: `close` fires once, as it
   /// does for [`Self::close`].
   pub(crate) fn did_close(&self) {
+    self.debugger.close();
     if !self.closed.swap(true, std::sync::atomic::Ordering::SeqCst) {
       self.events.emit(crate::events::ContextEvent::Close(self.clone()));
     }
@@ -1190,6 +1237,9 @@ impl ContextRef {
   /// context's browser.
   pub(crate) async fn shares_host_files(&self) -> bool {
     let state = self.state.read().await;
+    if let Some(is_local) = state.is_local {
+      return is_local;
+    }
     state
       .page_open_plan(&self.key)
       .ok()
@@ -1444,6 +1494,82 @@ mod tests {
     d.dispose().await.expect("dispose");
     d.dispose().await.expect("dispose");
     assert_eq!(count.load(Ordering::SeqCst), 1);
+  }
+
+  #[tokio::test]
+  async fn context_debugger_is_shared_and_wakes_on_context_close() {
+    let state =
+      BrowserState::with_plan(crate::state::ConnectMode::Launch, crate::options::LaunchPlan::default()).into_shared();
+    let ctx_a = ContextRef::new_async(Arc::clone(&state), "default".to_string()).await;
+    let ctx_b = ContextRef::new_async(Arc::clone(&state), "default".to_string()).await;
+
+    let dbg_a = ctx_a.debugger();
+    let dbg_b = ctx_b.debugger();
+    let mut events = dbg_b.subscribe_paused_state_changed();
+    dbg_a.request_pause();
+    assert!(dbg_b.is_armed());
+
+    let ctx_task = ctx_a.clone();
+    let task = tokio::spawn(async move {
+      ctx_task
+        .traced("clearPermissions", serde_json::json!({}), async { Ok(()) })
+        .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+      .await
+      .expect("paused")
+      .expect("channel open");
+    assert_eq!(
+      dbg_b.paused_details().map(|d| d.title),
+      Some("browserContext.clearPermissions".to_string())
+    );
+
+    ctx_b.close().await.expect("close context");
+    tokio::time::timeout(std::time::Duration::from_secs(2), task)
+      .await
+      .expect("parked context action woke on close")
+      .expect("no panic")
+      .expect("action ok");
+    assert!(!dbg_a.is_armed());
+    assert!(dbg_b.paused_details().is_none());
+  }
+
+  #[tokio::test]
+  async fn browser_state_is_local_reflects_connect_over_cdp_hint() {
+    let remote_default = BrowserState::with_plan(
+      crate::state::ConnectMode::ConnectUrl("ws://127.0.0.1:9222/devtools/browser/1".to_string()),
+      crate::options::LaunchPlan::default(),
+    );
+    assert!(!remote_default.is_local());
+
+    let local_launch =
+      BrowserState::with_plan(crate::state::ConnectMode::Launch, crate::options::LaunchPlan::default());
+    assert!(local_launch.is_local());
+
+    let local_cdp = BrowserState::with_plan(
+      crate::state::ConnectMode::ConnectUrl("ws://127.0.0.1:9222/devtools/browser/1".to_string()),
+      crate::options::LaunchPlan {
+        is_local: Some(true),
+        ..crate::options::LaunchPlan::default()
+      },
+    );
+    assert!(local_cdp.is_local());
+    let shared = local_cdp.into_shared();
+    let ctx = ContextRef::new_async(shared, "default".to_string()).await;
+    assert!(ctx.shares_host_files().await);
+
+    let remote_cdp = BrowserState::with_plan(
+      crate::state::ConnectMode::Launch,
+      crate::options::LaunchPlan {
+        is_local: Some(false),
+        ..crate::options::LaunchPlan::default()
+      },
+    );
+    assert!(!remote_cdp.is_local());
+    let shared_remote = remote_cdp.into_shared();
+    let ctx_remote = ContextRef::new_async(shared_remote, "default".to_string()).await;
+    assert!(!ctx_remote.shares_host_files().await);
   }
 }
 

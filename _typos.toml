@@ -74,4 +74,6 @@ extend-ignore-re = [
   'hel\\?"lo',
   # ISO 639-1 language code for North Ndebele in hreflang validation table
   '"nd"',
+  # Base64-encoded PEM certificates and private keys in TLS test fixtures
+  '-----BEGIN [A-Z ]+-----[\s\S]*?-----END [A-Z ]+-----',
 ]

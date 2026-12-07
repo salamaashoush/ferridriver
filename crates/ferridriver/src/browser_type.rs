@@ -307,6 +307,9 @@ impl BrowserType {
       headers: options.headers,
       slow_mo: options.slow_mo,
       timeout: options.timeout,
+      artifacts_dir: None,
+      no_defaults: false,
+      is_local: None,
     };
     self
       .connect_over_cdp_with_resources(ws_endpoint, cdp_opts, resources)
@@ -343,6 +346,10 @@ impl BrowserType {
       connection_headers: options.headers,
       timeout: options.timeout,
       slow_mo: options.slow_mo,
+      downloads_path: options.artifacts_dir.clone(),
+      traces_dir: options.artifacts_dir,
+      no_defaults: options.no_defaults,
+      is_local: options.is_local,
       default_viewport: None,
       ..LaunchPlan::default()
     };
@@ -419,7 +426,25 @@ impl BrowserType {
     resources: Option<&crate::BrowserResources>,
   ) -> Result<ContextRef> {
     let LaunchPersistentContextOptions { launch, context } = options;
+    if let Some(certs) = context.client_certificates.as_deref()
+      && !certs.is_empty()
+    {
+      for cert in certs {
+        cert.validate()?;
+      }
+      return Err(crate::error::FerriError::unsupported(format!(
+        "clientCertificates is not natively supported on {} browser contexts (CDP/BiDi/WebKit \
+         protocols cannot install per-context mTLS client certificates without a MITM proxy); \
+         use HttpClient / request.newContext() for mTLS requests",
+        self.kind.name()
+      )));
+    }
     let mut plan = LaunchPlan::from_public(self.kind, self.transport, launch);
+    if context.viewport.is_maximized() {
+      plan.default_viewport = None;
+      plan.maximized_viewport = true;
+    }
+    plan.apply_ca_certs(&context.ca_certs)?;
     plan.backend =
       crate::options::BrowserSelection::resolve(Some(self.kind), self.backend.or(Some(plan.backend)))?.backend;
     plan.user_data_dir = Some(user_data_dir.to_string_lossy().into_owned());

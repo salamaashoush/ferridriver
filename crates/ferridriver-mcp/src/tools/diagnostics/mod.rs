@@ -160,6 +160,7 @@ mod tests {
       ("trace_start", DiagnosticsKind::TraceStart),
       ("trace_stop", DiagnosticsKind::TraceStop),
       ("trace_insight", DiagnosticsKind::TraceInsight),
+      ("trace_inspect", DiagnosticsKind::TraceInspect),
       ("audit", DiagnosticsKind::Audit),
       ("accessibility", DiagnosticsKind::Accessibility),
       ("page_quality", DiagnosticsKind::PageQuality),
@@ -184,6 +185,17 @@ mod tests {
 
     let idx_only: DiagnosticsParams = serde_json::from_value(json!({ "type": "console_detail", "index": 3 }))?;
     assert_eq!(idx_only.index, Some(3));
+
+    let trace_inspect: DiagnosticsParams = serde_json::from_value(json!({
+      "type": "trace_inspect",
+      "trace_path": "test-results/trace.zip",
+      "errors_only": true,
+      "limit": 10
+    }))?;
+    assert_eq!(trace_inspect.r#type, DiagnosticsKind::TraceInspect);
+    assert_eq!(trace_inspect.trace_path.as_deref(), Some("test-results/trace.zip"));
+    assert_eq!(trace_inspect.errors_only, Some(true));
+    assert_eq!(trace_inspect.limit, Some(10));
 
     // ConsoleLevel accepts pageerror under Error and All.
     assert!(ConsoleLevel::Error.accepts("pageerror"));

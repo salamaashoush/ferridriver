@@ -250,11 +250,22 @@ pub struct ConnectOptions {
 
 /// Connect-over-CDP options bag for `browserType.connectOverCDP(endpointURL, options)`.
 /// Chromium-only.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct ConnectOverCdpOptions {
   pub headers: Option<rustc_hash::FxHashMap<String, String>>,
   pub slow_mo: Option<u64>,
   pub timeout: Option<u64>,
+  /// Base directory for artifacts (traces, downloads) on the attached browser.
+  pub artifacts_dir: Option<std::path::PathBuf>,
+  /// Skip intrusive default overrides (default media emulation, download
+  /// behavior) on existing default contexts while keeping focus emulation
+  /// enabled (Playwright #44101).
+  pub no_defaults: bool,
+  /// Tells ferridriver that it runs on the same host as the CDP server so
+  /// local file-path fast paths can be used (Playwright 1.58).
+  #[serde(default, rename = "isLocal")]
+  pub is_local: Option<bool>,
 }
 
 /// Persistent-context launch options bag for
@@ -339,6 +350,8 @@ pub struct LaunchPlan {
   pub connection_headers: Option<rustc_hash::FxHashMap<String, String>>,
   pub auto_connect: Option<AutoConnectOptions>,
   pub default_viewport: Option<ViewportConfig>,
+  /// Launch with `--start-maximized` on Chromium and skip `--window-size`.
+  pub maximized_viewport: bool,
   pub slow_mo: Option<u64>,
   pub timeout: Option<u64>,
   pub downloads_path: Option<std::path::PathBuf>,
@@ -350,6 +363,11 @@ pub struct LaunchPlan {
   pub firefox_user_prefs: Option<rustc_hash::FxHashMap<String, serde_json::Value>>,
   pub proxy: Option<ProxyConfig>,
   pub traces_dir: Option<std::path::PathBuf>,
+  /// Skip intrusive default overrides on existing default contexts while
+  /// keeping focus emulation enabled (`connectOverCDP({ noDefaults: true })`).
+  pub no_defaults: bool,
+  /// Explicit host-colocation hint (`connectOverCDP({ isLocal })`).
+  pub is_local: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -373,6 +391,7 @@ impl Default for LaunchPlan {
       connection_headers: None,
       auto_connect: None,
       default_viewport: Some(ViewportConfig::default()),
+      maximized_viewport: false,
       slow_mo: None,
       timeout: None,
       downloads_path: None,
@@ -384,6 +403,8 @@ impl Default for LaunchPlan {
       firefox_user_prefs: None,
       proxy: None,
       traces_dir: None,
+      no_defaults: false,
+      is_local: None,
     }
   }
 }
@@ -421,6 +442,7 @@ impl LaunchPlan {
       connection_headers: None,
       auto_connect: None,
       default_viewport: Some(ViewportConfig::default()),
+      maximized_viewport: false,
       slow_mo: opts.slow_mo,
       timeout: opts.timeout,
       downloads_path: opts.downloads_path,
@@ -432,7 +454,36 @@ impl LaunchPlan {
       firefox_user_prefs: opts.firefox_user_prefs,
       proxy: opts.proxy,
       traces_dir: opts.traces_dir,
+      no_defaults: false,
+      is_local: None,
     }
+  }
+
+  /// Lower custom root CA certificates into browser launch arguments.
+  ///
+  /// On Chromium, computes the base64 SHA-256 SPKI hash of each certificate
+  /// and appends (or merges into) `--ignore-certificate-errors-spki-list=...`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`crate::error::FerriError::InvalidArgument`] when any CA entry
+  /// cannot be read or parsed as PEM/X.509, and
+  /// [`crate::error::FerriError::Unsupported`] on non-Chromium browsers that
+  /// do not accept Chromium's SPKI allowlist flag.
+  pub fn apply_ca_certs(&mut self, ca_certs: &[String]) -> crate::error::Result<()> {
+    if ca_certs.is_empty() {
+      return Ok(());
+    }
+    if self.kind != BrowserKind::Chromium {
+      // Validate first so malformed certificates still report InvalidArgument.
+      let _ = super::spki_list_from_ca_certs(ca_certs)?;
+      return Err(crate::error::FerriError::unsupported(format!(
+        "caCerts SPKI trust list is only supported on Chromium ({} does not accept \
+         --ignore-certificate-errors-spki-list; use ignoreHTTPSErrors or the OS/NSS trust store)",
+        self.kind.name()
+      )));
+    }
+    super::append_chromium_spki_flag(&mut self.args, ca_certs)
   }
 }
 
@@ -465,11 +516,14 @@ pub struct RecordVideoOptions {
   /// pixels so `libx264` accepts them without `yuv420p`-conversion
   /// warnings.
   pub size: Option<VideoSize>,
+  /// Optional recording frame rate in frames per second (`1..=120`,
+  /// default `25`). Matches Playwright's `recordVideo.fps`.
+  pub fps: Option<u32>,
 }
 
 /// Video frame dimensions for [`RecordVideoOptions::size`]. Matches
 /// `recordVideo.size: { width, height }` shape.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoSize {
   pub width: u32,
   pub height: u32,
@@ -579,5 +633,37 @@ mod url_resolution_tests {
       "https://example.com"
     );
     assert_eq!(construct_url_with_base(base, "http://["), "http://[");
+  }
+}
+
+#[cfg(test)]
+mod connect_over_cdp_tests {
+  use super::{ConnectOverCdpOptions, LaunchPlan};
+
+  #[test]
+  fn connect_over_cdp_options_defaults_and_fields() {
+    let default = ConnectOverCdpOptions::default();
+    assert!(default.artifacts_dir.is_none());
+    assert!(!default.no_defaults);
+    assert!(default.is_local.is_none());
+
+    let opts = ConnectOverCdpOptions {
+      artifacts_dir: Some(std::path::PathBuf::from("/tmp/artifacts")),
+      no_defaults: true,
+      is_local: Some(true),
+      ..ConnectOverCdpOptions::default()
+    };
+    assert_eq!(opts.artifacts_dir, Some(std::path::PathBuf::from("/tmp/artifacts")));
+    assert!(opts.no_defaults);
+    assert_eq!(opts.is_local, Some(true));
+
+    let parsed: ConnectOverCdpOptions = serde_json::from_str(r#"{"isLocal":true,"noDefaults":true}"#).unwrap();
+    assert_eq!(parsed.is_local, Some(true));
+    assert!(parsed.no_defaults);
+
+    let plan = LaunchPlan::default();
+    assert!(!plan.no_defaults);
+    assert!(!plan.maximized_viewport);
+    assert!(plan.is_local.is_none());
   }
 }

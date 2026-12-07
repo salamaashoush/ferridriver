@@ -166,10 +166,7 @@ impl CdpPage {
     quality: u8,
     max_width: u32,
     max_height: u32,
-  ) -> Result<(
-    tokio::sync::mpsc::UnboundedReceiver<(Vec<u8>, f64)>,
-    tokio::sync::oneshot::Sender<()>,
-  )> {
+  ) -> Result<crate::backend::screencast::RawScreencast> {
     // Subscribe to the event stream BEFORE firing `Page.startScreencast`
     // so the very first `Page.screencastFrame` event isn't lost in the
     // gap between the command being sent and the listener subscribing.
@@ -219,7 +216,7 @@ impl CdpPage {
   fn spawn_screencast_listener(
     transport: Arc<CdpTransport>,
     session_id: Option<Arc<str>>,
-    frame_tx: tokio::sync::mpsc::UnboundedSender<(Vec<u8>, f64)>,
+    frame_tx: tokio::sync::mpsc::UnboundedSender<crate::backend::screencast::RawScreencastFrame>,
     shutdown_rx: tokio::sync::oneshot::Receiver<()>,
   ) {
     // Subscribed here, not in the task: frames sent before the task is
@@ -265,7 +262,7 @@ impl CdpPage {
     event: &serde_json::Value,
     session_id: Option<&Arc<str>>,
     transport: &Arc<CdpTransport>,
-    frame_tx: &tokio::sync::mpsc::UnboundedSender<(Vec<u8>, f64)>,
+    frame_tx: &tokio::sync::mpsc::UnboundedSender<crate::backend::screencast::RawScreencastFrame>,
   ) {
     if let Some(expected_sid) = session_id {
       let event_sid = event.get("sessionId").and_then(|v| v.as_str());
@@ -277,8 +274,8 @@ impl CdpPage {
       return;
     }
     let Some(params) = event.get("params") else { return };
-    let timestamp = params
-      .get("metadata")
+    let metadata = params.get("metadata");
+    let timestamp = metadata
       .and_then(|m| m.get("timestamp"))
       .and_then(serde_json::Value::as_f64)
       .unwrap_or_else(|| {
@@ -287,10 +284,26 @@ impl CdpPage {
           .unwrap_or_default()
           .as_secs_f64()
       });
+    let parse_dim = |key: &str| -> Option<u32> {
+      let val = metadata?.get(key)?;
+      val.as_u64().and_then(|n| u32::try_from(n).ok()).or_else(|| {
+        val
+          .as_f64()
+          .filter(|v| v.is_finite() && *v > 0.0)
+          .and_then(|v| format!("{:.0}", v.round()).parse::<u32>().ok())
+      })
+    };
+    let device_width = parse_dim("deviceWidth");
+    let device_height = parse_dim("deviceHeight");
     if let Some(data_str) = params.get("data").and_then(|v| v.as_str())
       && let Ok(jpeg_bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data_str)
     {
-      let _ = frame_tx.send((jpeg_bytes, timestamp));
+      let _ = frame_tx.send(crate::backend::screencast::RawScreencastFrame {
+        data: jpeg_bytes,
+        timestamp,
+        device_width,
+        device_height,
+      });
     }
     let ack_id = params.get("sessionId").and_then(serde_json::Value::as_i64).unwrap_or(0);
     let t = Arc::clone(transport);

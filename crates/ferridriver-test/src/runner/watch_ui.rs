@@ -53,9 +53,7 @@ impl TestRunner {
 
     match tui_result {
       Ok((mut tui, tui_tx)) => {
-        self
-          .run_watch_tui(&mut tui, tui_tx, &watcher, &plan_factory, &browser)
-          .await;
+        Box::pin(self.run_watch_tui(&mut tui, tui_tx, &watcher, &plan_factory, &browser)).await;
         tui.shutdown();
       },
       Err(e) => {
@@ -167,7 +165,7 @@ impl TestRunner {
             WatchCommand::Quit => break,
             WatchCommand::RunAll => {
               grep_filter = None;
-              tui.active_filter = None;
+              tui.set_active_filter(None);
               if self.run_with_tui_drain(plan_or_report(plan_factory(None).await), tui).await { break; }
               tui.set_status(crate::tui::WatchStatus::Idle);
             }
@@ -191,6 +189,13 @@ impl TestRunner {
                 crate::discovery::filter_by_grep(&mut plan, pattern, false);
               }
               if self.run_with_tui_drain(plan, tui).await { break; }
+              tui.set_status(crate::tui::WatchStatus::Idle);
+            }
+            WatchCommand::RunTest(selector) => {
+              let mut plan = plan_or_report(plan_factory(None).await);
+              filter_plan_by_test_id(&mut plan, &selector);
+              if plan.total_tests > 0
+                && self.run_with_tui_drain(plan, tui).await { break; }
               tui.set_status(crate::tui::WatchStatus::Idle);
             }
             WatchCommand::FilterByName(pattern) => {
@@ -690,4 +695,28 @@ fn retain_tests_in_files(plan: &mut TestPlan, changed_paths: &[std::path::PathBu
   }
   plan.suites.retain(|s| !s.tests.is_empty());
   plan.total_tests = plan.suites.iter().map(|s| s.tests.len()).sum();
+}
+
+/// Narrow a plan to a single test matching `selector` by execution key,
+/// full name, or exact display/test name.
+fn filter_plan_by_test_id(plan: &mut TestPlan, selector: &str) {
+  let has_exact_key = plan.suites.iter().any(|suite| {
+    suite
+      .tests
+      .iter()
+      .any(|test| test.id.execution_key() == selector || test.id.full_name() == selector)
+  });
+
+  if has_exact_key {
+    for suite in &mut plan.suites {
+      suite
+        .tests
+        .retain(|test| test.id.execution_key() == selector || test.id.full_name() == selector);
+    }
+    plan.suites.retain(|s| !s.tests.is_empty());
+    plan.total_tests = plan.suites.iter().map(|s| s.tests.len()).sum();
+  } else {
+    let exact = format!("^{}$", regex::escape(selector));
+    crate::discovery::filter_by_grep(plan, &exact, false);
+  }
 }

@@ -49,7 +49,7 @@ enum Protocol {
 /// so an error or a chunk that arrives before the suite exists would
 /// reach it before it knows the config.
 enum Deferred {
-  Error(api::ReportedError),
+  Error(Box<api::ReportedError>, Option<Box<api::WorkerInfo>>),
   Stdio {
     stderr: bool,
     text: String,
@@ -480,6 +480,29 @@ fn test_run_obj<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
       )?,
     )?;
   }
+  obj.set(
+    "mode",
+    Function::new(
+      ctx.clone(),
+      |ctx: Ctx<'_>, target: Value<'_>| -> rquickjs::Result<String> {
+        guard(&ctx, "mode")?;
+        let Some(obj) = target.as_object() else {
+          return Err(ctx.throw("TestRun.mode() expects a Suite object.".into_js(&ctx)?));
+        };
+        if let Ok(mode) = obj.get::<_, String>("_mode") {
+          return Ok(mode);
+        }
+        let mut node = obj.get::<_, Value<'_>>("parent").ok().and_then(Value::into_object);
+        while let Some(current) = node {
+          if let Ok(mode) = current.get::<_, String>("_mode") {
+            return Ok(mode);
+          }
+          node = current.get::<_, Value<'_>>("parent").ok().and_then(Value::into_object);
+        }
+        Ok("default".to_string())
+      },
+    )?,
+  )?;
   Ok(obj)
 }
 
@@ -577,6 +600,25 @@ fn error_obj<'js>(ctx: &Ctx<'js>, error: &api::ReportedError) -> rquickjs::Resul
   }
   if let Some(snippet) = &error.snippet {
     obj.set("snippet", snippet.clone())?;
+  }
+  Ok(obj)
+}
+
+fn worker_info_obj<'js>(ctx: &Ctx<'js>, info: &api::WorkerInfo) -> rquickjs::Result<Object<'js>> {
+  let obj = Object::new(ctx.clone())?;
+  obj.set("workerIndex", info.worker_index)?;
+  obj.set("parallelIndex", info.parallel_index)?;
+  if let Some(project) = &info.project {
+    obj.set("project", crate::bindings::convert::json_to_js(ctx, project)?)?;
+  } else {
+    obj.set("project", Object::new(ctx.clone())?)?;
+  }
+  if let Some(config) = &info.config {
+    obj.set("config", crate::bindings::convert::json_to_js(ctx, config)?)?;
+  } else if let Ok(Some(saved_cfg)) = state(ctx, |s| s.config.clone())
+    && let Ok(cfg) = saved_cfg.restore(ctx)
+  {
+    obj.set("config", cfg)?;
   }
   Ok(obj)
 }
@@ -771,6 +813,9 @@ fn suite_obj<'js>(ctx: &Ctx<'js>, suite: &api::Suite, index: &Object<'js>) -> rq
   if let Some(project) = &suite.project {
     obj.set("_project", crate::bindings::convert::json_to_js(ctx, project)?)?;
   }
+  if let Some(mode) = &suite.mode {
+    obj.set("_mode", mode.clone())?;
+  }
   let title_path = suite.title_path.clone();
   obj.set("titlePath", Function::new(ctx.clone(), move || title_path.clone())?)?;
   obj.set(
@@ -934,9 +979,12 @@ fn flush_deferred(ctx: &Ctx<'_>) -> Result<(), ScriptError> {
   let deferred = state(ctx, |s| std::mem::take(&mut s.deferred))?;
   for item in deferred {
     match item {
-      Deferred::Error(error) => {
-        let value = js(error_obj(ctx, &error))?.into_value();
-        dispatch(ctx, "onError", vec![value])?;
+      Deferred::Error(error, worker_info) => {
+        let mut args = vec![js(error_obj(ctx, &error))?.into_value()];
+        if let Some(wi) = worker_info {
+          args.push(js(worker_info_obj(ctx, &wi))?.into_value());
+        }
+        dispatch(ctx, "onError", args)?;
       },
       Deferred::Stdio {
         stderr,
@@ -1105,14 +1153,20 @@ impl JsReporter {
     self.report("onTestEnd", outcome);
   }
 
-  async fn run_error(&mut self, error: api::ReportedError) {
+  async fn run_error(&mut self, error: api::ReportedError, worker_info: Option<api::WorkerInfo>) {
     let Some(vm) = self.vm().await else { return };
     let outcome = crate::vm_with!(vm => |ctx| {
       if !state(&ctx, |s| s.began)? && state(&ctx, |s| s.protocol)? == Protocol::V1 {
-        return state(&ctx, |s| s.deferred.push(Deferred::Error(error)));
+        return state(&ctx, |s| {
+          s.deferred
+            .push(Deferred::Error(Box::new(error), worker_info.map(Box::new)));
+        });
       }
-      let value = js(error_obj(&ctx, &error))?.into_value();
-      dispatch(&ctx, "onError", vec![value])
+      let mut args = vec![js(error_obj(&ctx, &error))?.into_value()];
+      if let Some(wi) = worker_info {
+        args.push(js(worker_info_obj(&ctx, &wi))?.into_value());
+      }
+      dispatch(&ctx, "onError", args)
     })
     .await;
     self.report("onError", outcome);
@@ -1226,8 +1280,10 @@ impl Reporter for JsReporter {
         let id = outcome.test_id.stable_id(&outcome.project_name);
         self.test_end(id, outcome.attempt, api::attempt(outcome)).await;
       },
-      ReporterEvent::RunError { error } => {
-        self.run_error(api::error(error, None)).await;
+      ReporterEvent::RunError { error, worker_info } => {
+        self
+          .run_error(api::error(error, None), worker_info.as_deref().cloned())
+          .await;
       },
       ReporterEvent::RunFinished { status, duration, .. } => {
         let result = api::FullResult {
@@ -1374,4 +1430,204 @@ pub async fn install(
   }
   ferridriver_test::reporter::set_reporter_factory(Arc::new(factory));
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use ferridriver_test::reporter::TestRunEdits;
+
+  fn describe_suite(title: &str, mode: &str) -> api::Suite {
+    api::Suite {
+      title: title.into(),
+      kind: api::SuiteKind::Describe,
+      mode: Some(mode.into()),
+      ..api::Suite::default()
+    }
+  }
+
+  #[tokio::test]
+  async fn preprocess_exposes_test_run_mode_for_suites() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let reporter_path = dir.path().join("mode-reporter.ts");
+    std::fs::write(
+      &reporter_path,
+      r"
+export default class ModeReporter {
+  private savedRun: any;
+  preprocess({ suite, testRun }: any) {
+    this.savedRun = testRun;
+    const fileSuite = suite.suites[0].suites[0];
+    const modes = fileSuite.suites.map((s: any) => `${s.title}:${testRun.mode(s)}`);
+    if (modes.join(',') !== 'serial-group:serial,parallel-group:parallel,default-group:default') {
+      throw new Error(`unexpected modes: ${modes.join(',')}`);
+    }
+    const proj = suite.suites[0].project();
+    if (proj.workers !== 2) {
+      throw new Error(`unexpected project.workers: ${proj.workers}`);
+    }
+  }
+  onBegin(suite: any) {
+    try {
+      this.savedRun.mode(suite);
+      throw new Error('expected TestRun.mode outside preprocess to throw');
+    } catch (e: any) {
+      if (!String(e).includes('Reporter.preprocess')) {
+        throw e;
+      }
+    }
+  }
+}
+",
+    )
+    .expect("write reporter");
+
+    let entry = ReporterConfig {
+      name: reporter_path.display().to_string(),
+      options: std::collections::BTreeMap::new(),
+    };
+    let config = TestConfig::default();
+    let module = Arc::new(
+      load(&entry, &config, dir.path(), ScriptCaps::default(), None)
+        .await
+        .expect("load reporter"),
+    );
+    let mut reporter = module.reporter();
+
+    let preamble = api::RunPreamble {
+      config: serde_json::json!({}),
+      suite: api::Suite {
+        kind: api::SuiteKind::Root,
+        title_path: vec![String::new()],
+        mode: Some("default".into()),
+        suites: vec![api::Suite {
+          title: "chromium".into(),
+          kind: api::SuiteKind::Project,
+          title_path: vec![String::new(), "chromium".into()],
+          project: Some(serde_json::json!({ "name": "chromium", "workers": 2 })),
+          mode: Some("default".into()),
+          suites: vec![api::Suite {
+            title: "a.spec.ts".into(),
+            kind: api::SuiteKind::File,
+            title_path: vec![String::new(), "chromium".into(), "a.spec.ts".into()],
+            mode: Some("default".into()),
+            suites: vec![
+              describe_suite("serial-group", "serial"),
+              describe_suite("parallel-group", "parallel"),
+              describe_suite("default-group", "default"),
+            ],
+            ..api::Suite::default()
+          }],
+          ..api::Suite::default()
+        }],
+        ..api::Suite::default()
+      },
+    };
+
+    let mut edits = TestRunEdits::default();
+    reporter
+      .preprocess(&preamble, &mut edits)
+      .await
+      .expect("preprocess succeeds and validates modes + project.workers");
+  }
+
+  #[tokio::test]
+  async fn on_error_delivers_worker_info_as_second_argument() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out_file = dir.path().join("errors.json");
+    let reporter_path = dir.path().join("error-reporter.ts");
+    std::fs::write(
+      &reporter_path,
+      format!(
+        r"
+import fs from 'node:fs';
+export default class ErrorReporter {{
+  private records: any[] = [];
+  version() {{ return 'v2'; }}
+  onError(error: any, workerInfo?: any) {{
+    this.records.push({{
+      message: error.message,
+      hasWorkerInfo: workerInfo !== undefined,
+      workerIndex: workerInfo?.workerIndex,
+      parallelIndex: workerInfo?.parallelIndex,
+      projectName: workerInfo?.project?.name,
+      configWorkers: workerInfo?.config?.workers,
+    }});
+  }}
+  onEnd() {{
+    fs.writeFileSync({}, JSON.stringify(this.records));
+  }}
+}}
+",
+        serde_json::to_string(&out_file.display().to_string()).expect("json path")
+      ),
+    )
+    .expect("write reporter");
+
+    let entry = ReporterConfig {
+      name: reporter_path.display().to_string(),
+      options: std::collections::BTreeMap::new(),
+    };
+    let config = TestConfig::default();
+    let module = Arc::new(
+      load(&entry, &config, dir.path(), ScriptCaps::default(), None)
+        .await
+        .expect("load reporter"),
+    );
+    let mut reporter = module.reporter();
+
+    reporter
+      .on_event(&ReporterEvent::RunStarted {
+        total_tests: 1,
+        num_workers: 2,
+        metadata: serde_json::Value::Null,
+        start_time: std::time::SystemTime::now(),
+        preamble: Arc::new(api::RunPreamble::empty()),
+      })
+      .await;
+    // 1. Run-level error (no workerInfo)
+    reporter
+      .on_event(&ReporterEvent::RunError {
+        error: Box::new(ferridriver_test::model::TestFailure::msg("global setup failed")),
+        worker_info: None,
+      })
+      .await;
+    // 2. Worker-level error (with WorkerInfo)
+    reporter
+      .on_event(&ReporterEvent::RunError {
+        error: Box::new(ferridriver_test::model::TestFailure::msg(
+          "worker fixture teardown failed",
+        )),
+        worker_info: Some(Box::new(api::WorkerInfo {
+          worker_index: 3,
+          parallel_index: 1,
+          project: Some(serde_json::json!({ "name": "chromium" })),
+          config: Some(serde_json::json!({ "workers": 4 })),
+        })),
+      })
+      .await;
+    reporter
+      .on_event(&ReporterEvent::RunFinished {
+        total: 1,
+        passed: 1,
+        failed: 0,
+        skipped: 0,
+        flaky: 0,
+        duration: std::time::Duration::from_millis(10),
+        status: RunStatus::Failed,
+      })
+      .await;
+
+    let raw = std::fs::read_to_string(&out_file).expect("read errors.json");
+    let records: serde_json::Value = serde_json::from_str(&raw).expect("parse json");
+    assert_eq!(records[0]["message"], "global setup failed");
+    assert_eq!(records[0]["hasWorkerInfo"], false);
+
+    assert_eq!(records[1]["message"], "worker fixture teardown failed");
+    assert_eq!(records[1]["hasWorkerInfo"], true);
+    assert_eq!(records[1]["workerIndex"], 3);
+    assert_eq!(records[1]["parallelIndex"], 1);
+    assert_eq!(records[1]["projectName"], "chromium");
+    assert_eq!(records[1]["configWorkers"], 4);
+  }
 }

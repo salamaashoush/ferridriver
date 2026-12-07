@@ -205,7 +205,7 @@ impl Worker {
       steps: Arc::default(),
       soft_errors: Arc::new(std::sync::Mutex::new(Vec::new())),
       non_retriable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-      errors: Arc::new(Mutex::new(Vec::new())),
+      errors: Arc::new(std::sync::Mutex::new(Vec::new())),
       snapshot_suffix: Arc::new(Mutex::new(String::new())),
       column: None,
       project: None,
@@ -258,6 +258,9 @@ impl Worker {
           .proxy
           .as_ref()
           .map(crate::config::ProxyConfig::to_engine),
+        self.config.browser.use_options.ignore_https_errors,
+        self.config.browser.use_options.client_certificates.clone(),
+        self.config.browser.use_options.ca_certs.clone(),
       ),
     );
     worker_defs
@@ -778,7 +781,7 @@ impl Worker {
       steps: Arc::default(),
       soft_errors: Arc::new(std::sync::Mutex::new(Vec::new())),
       non_retriable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-      errors: Arc::new(Mutex::new(Vec::new())),
+      errors: Arc::new(std::sync::Mutex::new(Vec::new())),
       snapshot_suffix: Arc::new(Mutex::new(String::new())),
       column: None,
       project: None,
@@ -1246,7 +1249,11 @@ impl Worker {
           after.start,
           &after.updates,
           teardown_stuck,
-          "capturing the failure screenshot",
+          if ended.test_failed {
+            "capturing the failure screenshot"
+          } else {
+            "capturing screenshot"
+          },
           capture_screenshot(page, &self.config.screenshot),
         )
         .await
@@ -1398,7 +1405,7 @@ impl Worker {
     } = artifacts;
     let duration = start.elapsed();
 
-    let attachments = failure_attachments(test_info, attempt, screenshot.as_deref(), trace_path);
+    let attachments = failure_attachments(test_info, attempt, test_failed, screenshot.as_deref(), trace_path);
 
     let raw = raw_result(
       timeout_result,
@@ -1456,11 +1463,11 @@ impl Worker {
       .lock()
       .map_or_default(|mut held| std::mem::take(&mut *held));
 
-    // `errors` leads with the hard failure and then the soft assertions
-    // the test collected: reporters that show every error read it, and
-    // `error` stays the first for the ones that show one.
-    let mut errors: Vec<TestFailure> = error.iter().cloned().collect();
-    errors.extend(soft_errors);
+    // `errors` leads with the hard failure (and any additional flattened
+    // errors recorded on `TestInfo`, e.g. from `AggregateError` or `afterEach`),
+    // then the soft assertions the test collected: reporters that show every
+    // error read it, and `error` stays the first for the ones that show one.
+    let mut errors = collect_attempt_errors(error.as_ref(), test_info.drain_errors(), soft_errors);
     let (status, error) = apply_teardown_outcomes(status, error, &mut errors, teardown_errors, teardown_timeout);
     let outcome = TestOutcome {
       test_id: test_id.clone(),
@@ -1854,6 +1861,33 @@ struct SuiteHookStep {
   title: String,
   /// How the step's error reads.
   describe: fn(&TestFailure) -> String,
+}
+
+/// Combine the primary attempt error, any additional hard errors recorded on
+/// `TestInfo` (such as flattened `AggregateError` sub-errors or `afterEach`
+/// failures, deduplicating at most the single primary message), and soft
+/// assertion errors into `TestOutcome.errors`.
+fn collect_attempt_errors(
+  primary: Option<&TestFailure>,
+  recorded_errors: Vec<TestFailure>,
+  soft_errors: Vec<TestFailure>,
+) -> Vec<TestFailure> {
+  let mut errors: Vec<TestFailure> = Vec::new();
+  if let Some(first) = primary {
+    errors.push(first.clone());
+    let mut skipped_primary = false;
+    for extra in recorded_errors {
+      if !skipped_primary && extra.message == first.message {
+        skipped_primary = true;
+        continue;
+      }
+      errors.push(extra);
+    }
+  } else {
+    errors.extend(recorded_errors);
+  }
+  errors.extend(soft_errors);
+  errors
 }
 
 /// Apply non-timeout teardown failures (`afterEach`, fixture `on_teardown`) and

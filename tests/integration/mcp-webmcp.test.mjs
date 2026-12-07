@@ -34,14 +34,14 @@ test('MCP lists a page\'s WebMCP tools on navigation and calls them by name', as
       await page.route('http://127.0.0.1:47839/', route => route.fulfill({contentType: 'text/html', body: ${JSON.stringify(page)}}));
       return true;`);
     const navigated = text(ok(await client.call('navigate', { url: 'http://127.0.0.1:47839/' })));
-    assert.match(navigated, /### WebMCP tools \(3\)/);
-    assert.match(navigated, /- set_message \(Set message\): Updates the message/);
+    assert.match(navigated, /### Page tools \(3\)/);
+    assert.match(navigated, /- set_message \[source: webmcp\] \(Set message\): Updates the message/);
     assert.match(navigated, /hints: read-only/);
     assert.doesNotMatch(navigated, /side_tool/, 'the navigation reply lists only the main frame');
 
     const listed = text(ok(await client.call('webmcp_tools')));
-    assert.match(listed, /### WebMCP tools \(4\)/);
-    assert.match(listed, /- side_tool: Lives in the side frame\n {2}frame named "side": http:\/\/127\.0\.0\.1:47839\/side/);
+    assert.match(listed, /### Page tools \(4\)/);
+    assert.match(listed, /- side_tool \[source: webmcp\]: Lives in the side frame\n {2}frame named "side": http:\/\/127\.0\.0\.1:47839\/side/);
 
     assert.deepEqual(JSON.parse(text(ok(await client.call('webmcp_call', {
       name: 'set_message', input: { message: 'sashoush' },

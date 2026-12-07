@@ -67,6 +67,63 @@ struct BrowserInner {
   connected: Arc<std::sync::atomic::AtomicBool>,
   /// What `browser.browserType()` answers.
   factory: crate::browser_type::BrowserType,
+  /// Active Chromium `DevTools` trace recording (`browser.startTracing` / `stopTracing`).
+  devtools_tracing: tokio::sync::Mutex<Option<crate::backend::cdp::DevToolsTracingHandle>>,
+}
+
+/// Options for [`Browser::start_tracing`].
+///
+/// Mirrors Playwright's `browser.startTracing(page?, options?)`
+/// (`packages/playwright-core/src/client/browser.ts`):
+///
+/// ```text
+/// startTracing(page?: Page, options?: {
+///   path?: string;
+///   screenshots?: boolean;
+///   categories?: string[];
+/// }): Promise<void>;
+/// stopTracing(): Promise<Buffer>;
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BrowserTracingOptions {
+  /// Optional output file path to write the recorded Chrome trace JSON to.
+  pub path: Option<std::path::PathBuf>,
+  /// Include screenshots (`disabled-by-default-devtools.screenshot`) in the trace.
+  pub screenshots: bool,
+  /// Custom Chrome trace categories; defaults to Playwright's Chromium tracing categories.
+  pub categories: Option<Vec<String>>,
+}
+
+/// Playwright's default Chromium trace categories (`server/chromium/crBrowser.ts`).
+const DEFAULT_BROWSER_TRACE_CATEGORIES: &[&str] = &[
+  "-*",
+  "devtools.timeline",
+  "v8.execute",
+  "disabled-by-default-devtools.timeline",
+  "disabled-by-default-devtools.timeline.frame",
+  "toplevel",
+  "blink.console",
+  "blink.user_timing",
+  "latencyInfo",
+  "disabled-by-default-devtools.timeline.stack",
+  "disabled-by-default-v8.cpu_profiler",
+  "disabled-by-default-v8.cpu_profiler.hires",
+];
+
+const SCREENSHOTS_TRACE_CATEGORY: &str = "disabled-by-default-devtools.screenshot";
+
+fn resolve_browser_trace_categories(options: &BrowserTracingOptions) -> Vec<String> {
+  let mut categories: Vec<String> = match &options.categories {
+    Some(custom) => custom.clone(),
+    None => DEFAULT_BROWSER_TRACE_CATEGORIES
+      .iter()
+      .map(|c| (*c).to_string())
+      .collect(),
+  };
+  if options.screenshots && !categories.iter().any(|c| c == SCREENSHOTS_TRACE_CATEGORY) {
+    categories.push(SCREENSHOTS_TRACE_CATEGORY.to_string());
+  }
+  categories
 }
 
 /// Browser instance. Manages contexts, pages, and browser lifecycle.
@@ -174,6 +231,7 @@ impl Browser {
       connected,
       context_names: default_context_registry(),
       factory,
+      devtools_tracing: tokio::sync::Mutex::new(None),
     })
   }
 
@@ -258,6 +316,7 @@ impl Browser {
       }])),
       connected,
       factory,
+      devtools_tracing: tokio::sync::Mutex::new(None),
     });
     Ok(browser.watch_connection(Some(closed)))
   }
@@ -287,6 +346,7 @@ impl Browser {
       context_names: default_context_registry(),
       connected: Arc::clone(&guard.connected),
       factory: browser_type,
+      devtools_tracing: tokio::sync::Mutex::new(None),
     });
     drop(guard);
     Ok(browser.watch_connection(Some(closed)))
@@ -446,6 +506,7 @@ impl Browser {
       connected,
       context_names: default_context_registry(),
       factory,
+      devtools_tracing: tokio::sync::Mutex::new(None),
     })
   }
 
@@ -1101,6 +1162,95 @@ impl Browser {
       .ok_or_else(|| crate::error::FerriError::backend("browser is not launched".to_string()))?;
     browser.new_browser_cdp_session().await
   }
+
+  /// Start recording a Chromium `DevTools` performance trace.
+  ///
+  /// Mirrors Playwright's `browser.startTracing(page?, { path?, screenshots?, categories? })`
+  /// (`packages/playwright-core/src/client/browser.ts`). Chromium-only.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`crate::error::FerriError::Unsupported`] on non-Chromium backends,
+  /// [`crate::error::FerriError::InvalidArgument`] if a trace is already active
+  /// or `page` is not a Chromium page, or a protocol error if `Tracing.start` fails.
+  pub async fn start_tracing(&self, page: Option<&Page>, options: BrowserTracingOptions) -> Result<()> {
+    if !matches!(
+      self.inner.backend_kind,
+      crate::backend::BackendKind::CdpPipe | crate::backend::BackendKind::CdpWs
+    ) {
+      return Err(crate::error::FerriError::unsupported(
+        "browser.startTracing() is only supported on Chromium (CDP backends)",
+      ));
+    }
+    let mut slot = self.inner.devtools_tracing.lock().await;
+    if slot.is_some() {
+      return Err(crate::error::FerriError::invalid_argument(
+        "tracing",
+        "Cannot start recording trace while already recording trace",
+      ));
+    }
+    let any_browser = {
+      let state = self.inner.state.read().await;
+      state
+        .instance_browser(&self.inner.instance)
+        .cloned()
+        .ok_or_else(|| crate::error::FerriError::backend("browser is not launched".to_string()))?
+    };
+    let crate::backend::AnyBrowser::Cdp(cdp_browser) = any_browser else {
+      return Err(crate::error::FerriError::unsupported(
+        "browser.startTracing() is only supported on Chromium (CDP backends)",
+      ));
+    };
+    let session_id = match page {
+      Some(p) => match p.inner() {
+        crate::backend::AnyPage::Cdp(cdp_page) => cdp_page.primary_session_id().map(str::to_string),
+        _ => {
+          return Err(crate::error::FerriError::invalid_argument(
+            "page",
+            "page does not belong to a Chromium (CDP) browser",
+          ));
+        },
+      },
+      None => None,
+    };
+    let categories = resolve_browser_trace_categories(&options);
+    let handle = cdp_browser
+      .start_devtools_tracing(session_id, &categories, options.path)
+      .await?;
+    *slot = Some(handle);
+    Ok(())
+  }
+
+  /// Stop the active Chromium `DevTools` performance trace started by
+  /// [`Self::start_tracing`], optionally writing it to `path`, and return the
+  /// raw UTF-8 Chrome trace JSON bytes.
+  ///
+  /// Mirrors Playwright's `browser.stopTracing(): Promise<Buffer>`
+  /// (`packages/playwright-core/src/client/browser.ts`). Chromium-only.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`crate::error::FerriError::Unsupported`] on non-Chromium backends,
+  /// [`crate::error::FerriError::InvalidArgument`] if no trace is running, or a
+  /// protocol/I/O error while reading or writing the trace.
+  pub async fn stop_tracing(&self) -> Result<Vec<u8>> {
+    if !matches!(
+      self.inner.backend_kind,
+      crate::backend::BackendKind::CdpPipe | crate::backend::BackendKind::CdpWs
+    ) {
+      return Err(crate::error::FerriError::unsupported(
+        "browser.stopTracing() is only supported on Chromium (CDP backends)",
+      ));
+    }
+    let handle = self
+      .inner
+      .devtools_tracing
+      .lock()
+      .await
+      .take()
+      .ok_or_else(|| crate::error::FerriError::invalid_argument("tracing", "Must start tracing before stopping"))?;
+    handle.stop().await
+  }
 }
 
 #[cfg(test)]
@@ -1149,5 +1299,60 @@ mod tests {
       Ok(Some(crate::events::ContextEvent::Close(_)))
     ));
     drop(guard);
+  }
+
+  #[test]
+  fn browser_trace_categories_apply_defaults_custom_and_screenshots() {
+    let defaults = resolve_browser_trace_categories(&BrowserTracingOptions::default());
+    assert!(defaults.iter().any(|c| c == "devtools.timeline"));
+    assert!(!defaults.iter().any(|c| c == SCREENSHOTS_TRACE_CATEGORY));
+
+    let with_shots = resolve_browser_trace_categories(&BrowserTracingOptions {
+      screenshots: true,
+      ..Default::default()
+    });
+    assert!(with_shots.iter().any(|c| c == SCREENSHOTS_TRACE_CATEGORY));
+
+    let custom = resolve_browser_trace_categories(&BrowserTracingOptions {
+      categories: Some(vec!["toplevel".into(), SCREENSHOTS_TRACE_CATEGORY.into()]),
+      screenshots: true,
+      path: None,
+    });
+    assert_eq!(custom.len(), 2);
+    assert_eq!(
+      custom
+        .iter()
+        .filter(|c| c.as_str() == SCREENSHOTS_TRACE_CATEGORY)
+        .count(),
+      1
+    );
+  }
+
+  #[tokio::test]
+  async fn browser_tracing_rejects_stop_without_start_and_non_chromium_backends() {
+    let browser = Browser::from_state(BrowserState::with_plan(
+      crate::state::ConnectMode::Launch,
+      crate::options::LaunchPlan::default(),
+    ));
+    let err = browser.stop_tracing().await.unwrap_err();
+    assert!(err.to_string().contains("Must start tracing before stopping"));
+
+    let bidi_browser = Browser::from_parts(
+      BrowserState::with_plan(crate::state::ConnectMode::Launch, crate::options::LaunchPlan::default()).into_shared(),
+      Arc::from("firefox/135.0"),
+      crate::backend::BackendKind::Bidi,
+      true,
+      Arc::default(),
+      Arc::default(),
+      Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    );
+    assert!(
+      bidi_browser
+        .start_tracing(None, BrowserTracingOptions::default())
+        .await
+        .unwrap_err()
+        .is_unsupported()
+    );
+    assert!(bidi_browser.stop_tracing().await.unwrap_err().is_unsupported());
   }
 }

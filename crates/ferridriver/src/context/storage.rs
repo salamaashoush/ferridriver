@@ -47,6 +47,9 @@ impl ContextRef {
   pub async fn cookies(&self) -> Result<Vec<CookieData>> {
     self
       .traced("cookies", serde_json::json!({}), async {
+        if let Some((cdp, ctx_id)) = self.cdp_cookie_target(false).await? {
+          return cdp.context_cookies(ctx_id.as_deref()).await;
+        }
         let Some(jar) = self.cookie_jar(false).await? else {
           return Ok(Vec::new());
         };
@@ -216,20 +219,21 @@ impl ContextRef {
   /// Returns an error if the context has no page to act through, or if
   /// clearing / applying cookies or localStorage fails.
   pub async fn set_storage_state(&self, state: &serde_json::Value) -> Result<()> {
-    // Clear current cookies for the whole context.
-    self.clear_cookies().await?;
+    let was_open = self.is_open().await;
+    if was_open {
+      // Clear current cookies for the whole context.
+      self.clear_cookies().await?;
 
-    // Clear localStorage on every live page (each in its own origin scope).
-    let pages = self.discover_pages().await?;
-    for page in &pages {
-      let _ = page.inner.evaluate("localStorage.clear()").await;
+      // Clear localStorage on every live page (each in its own origin scope).
+      let pages = self.discover_pages().await?;
+      for page in &pages {
+        let _ = page.inner.evaluate("localStorage.clear()").await;
+      }
     }
 
-    // A context opens in the browser with its first page.
-    if pages.is_empty() && !self.is_open().await {
-      Box::pin(self.new_page()).await?;
-    }
-    Box::pin(self.restore_storage_state(state, true)).await?;
+    // A context opens in the browser with its first page when non-empty storage
+    // needs a live page or backend context.
+    Box::pin(self.restore_storage_state(state, was_open)).await?;
     self.credentials().restore(state_credentials(state)?).await
   }
 
@@ -240,6 +244,7 @@ impl ContextRef {
   /// that remains.
   pub(super) async fn restore_storage_state(&self, state: &serde_json::Value, reset: bool) -> Result<()> {
     let composite = self.key.to_composite();
+    let cookies = parse_storage_cookies(state);
     let entries: Vec<(&str, &serde_json::Value)> = state
       .get("origins")
       .and_then(|v| v.as_array())
@@ -260,9 +265,32 @@ impl ContextRef {
       Vec::new()
     };
 
+    // Fast path (Playwright #44461 / #44359): on a brand-new context with no
+    // origin storage to restore or clear, avoid spawning and closing a
+    // throwaway `open_storage_page()` altogether.
+    if entries.is_empty() && emptied.is_empty() {
+      if !cookies.is_empty() {
+        self.write_cookies_raw(cookies).await?;
+      }
+      if reset {
+        self
+          .state
+          .read()
+          .await
+          .visited_origins
+          .replace(&composite, std::iter::empty::<String>());
+      }
+      return Ok(());
+    }
+
+    // Ensure the backend context exists before opening a storage page (e.g.
+    // `setStorageState` called before the first `newPage`).
+    Box::pin(self.ensure_backend_context()).await?;
     let page = self.open_storage_page().await?;
     let restored = async {
-      page.restore_cookies(state).await?;
+      if !cookies.is_empty() {
+        self.write_cookies_raw(cookies).await?;
+      }
       for origin in &emptied {
         page.restore_origin_storage(origin, None).await?;
       }
@@ -309,26 +337,62 @@ impl ContextRef {
     let count = cookies.len();
     self
       .traced("addCookies", serde_json::json!({ "cookies": count }), async move {
+        if cookies.is_empty() {
+          return Ok(());
+        }
         // Playwright resolves a cookie's `url` here, not in the browser.
         let cookies = cookies
           .into_iter()
           .map(crate::http_client::rewrite_cookie)
           .collect::<Result<Vec<_>>>()?;
-        // Before the first page Playwright still sets them, on the browser
-        // context itself, so a spec may seed cookies first.
-        let Some(jar) = self.cookie_jar(true).await? else {
-          return Ok(());
-        };
-        let mut outcome = Ok(());
-        for cookie in cookies {
-          outcome = jar.page().set_cookie(cookie).await;
-          if outcome.is_err() {
-            break;
-          }
-        }
-        outcome.and(jar.done().await)
+        self.write_cookies_raw(cookies).await
       })
       .await
+  }
+
+  /// Write pre-validated cookies into the context: one batched `Storage.setCookies`
+  /// on CDP (without needing to spawn a storage page), or per-cookie via `cookie_jar`
+  /// on other backends.
+  async fn write_cookies_raw(&self, cookies: Vec<CookieData>) -> Result<()> {
+    if cookies.is_empty() {
+      return Ok(());
+    }
+    if let Some((cdp, ctx_id)) = self.cdp_cookie_target(true).await? {
+      return cdp.add_context_cookies(ctx_id.as_deref(), &cookies).await;
+    }
+    // Before the first page Playwright still sets them, on the browser
+    // context itself, so a spec may seed cookies first.
+    let Some(jar) = self.cookie_jar(true).await? else {
+      return Ok(());
+    };
+    let mut outcome = Ok(());
+    for cookie in cookies {
+      outcome = jar.page().set_cookie(cookie).await;
+      if outcome.is_err() {
+        break;
+      }
+    }
+    outcome.and(jar.done().await)
+  }
+
+  /// Resolve a direct CDP browser-level cookie target (`Storage.getCookies` /
+  /// `Storage.setCookies` / `Storage.clearCookies`) so cookie operations avoid
+  /// opening throwaway pages or paying N sequential per-cookie RTTs.
+  async fn cdp_cookie_target(&self, create: bool) -> Result<Option<(crate::backend::cdp::CdpBrowser, Option<String>)>> {
+    if create {
+      Box::pin(self.ensure_backend_context()).await?;
+    }
+    let state = self.state.read().await;
+    let Ok(plan) = state.page_open_plan(&self.key) else {
+      return Ok(None);
+    };
+    let crate::backend::AnyBrowser::Cdp(cdp) = plan.browser else {
+      return Ok(None);
+    };
+    if &*self.key.context != "default" && plan.browser_context_id.is_none() {
+      return Ok(None);
+    }
+    Ok(Some((cdp, plan.browser_context_id)))
   }
 
   /// The context-bound HTTP client backing Playwright's
@@ -367,6 +431,19 @@ impl ContextRef {
           Box::pin(async move { context.state.read().await.effective_proxy(&context.key.to_composite()) })
         }
       }))
+      .with_live_tls(std::sync::Arc::new({
+        let context = self.clone();
+        move || {
+          let context = context.clone();
+          Box::pin(async move {
+            let state = context.state.read().await;
+            let opts = state
+              .get_context_options(&context.key.to_composite())
+              .unwrap_or_default();
+            (opts.client_certificates.unwrap_or_default(), opts.ca_certs)
+          })
+        }
+      }))
   }
 
   /// Playwright: `context.clearCookies(options?: { name?, domain?, path?
@@ -398,6 +475,9 @@ impl ContextRef {
   async fn clear_all_cookies(&self) -> Result<()> {
     self
       .traced("clearCookies", serde_json::json!({}), async {
+        if let Some((cdp, ctx_id)) = self.cdp_cookie_target(false).await? {
+          return cdp.clear_context_cookies(ctx_id.as_deref()).await;
+        }
         let Some(jar) = self.cookie_jar(false).await? else {
           return Ok(());
         };
@@ -476,6 +556,33 @@ impl ContextRef {
   }
 }
 
+/// Parse cookies from a serialized `StorageState` JSON object.
+fn parse_storage_cookies(state: &serde_json::Value) -> Vec<CookieData> {
+  let Some(cookies) = state.get("cookies").and_then(|v| v.as_array()) else {
+    return Vec::new();
+  };
+  cookies
+    .iter()
+    .map(|c| CookieData {
+      name: c.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+      value: c.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+      domain: c.get("domain").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+      path: c.get("path").and_then(|v| v.as_str()).unwrap_or("/").to_string(),
+      secure: c.get("secure").and_then(serde_json::Value::as_bool).unwrap_or(false),
+      http_only: c.get("httpOnly").and_then(serde_json::Value::as_bool).unwrap_or(false),
+      expires: c.get("expires").and_then(serde_json::Value::as_f64),
+      same_site: c
+        .get("sameSite")
+        .and_then(|v| v.as_str())
+        .and_then(|v| v.parse::<crate::backend::SameSite>().ok()),
+      url: None,
+      partition_key: c
+        .get("partitionKey")
+        .and_then(ferridriver_cdp_proto::network::parse_cdp_partition_key),
+    })
+    .collect()
+}
+
 /// The storage state a context was given, read from its file if a path.
 pub(super) fn storage_state_value(storage: &crate::options::StorageStateInput) -> Result<serde_json::Value> {
   match storage {
@@ -542,5 +649,44 @@ impl crate::http_client::ContextBridge for ContextRef {
         .await
         .map_err(|e| crate::http_client::FetchError::Bridge(e.to_string()))
     })
+  }
+}
+
+#[cfg(test)]
+mod storage_tests {
+  use super::parse_storage_cookies;
+
+  #[test]
+  fn parse_storage_cookies_handles_empty_and_populated_states() {
+    assert_eq!(
+      parse_storage_cookies(&serde_json::json!({})),
+      [] as [crate::backend::CookieData; 0]
+    );
+    assert_eq!(
+      parse_storage_cookies(&serde_json::json!({ "cookies": [], "origins": [] })),
+      [] as [crate::backend::CookieData; 0]
+    );
+
+    let parsed = parse_storage_cookies(&serde_json::json!({
+      "cookies": [{
+        "name": "sid",
+        "value": "abc",
+        "domain": "example.com",
+        "path": "/app",
+        "secure": true,
+        "httpOnly": true,
+        "expires": 123_456.0,
+        "sameSite": "Strict"
+      }]
+    }));
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].name, "sid");
+    assert_eq!(parsed[0].value, "abc");
+    assert_eq!(parsed[0].domain, "example.com");
+    assert_eq!(parsed[0].path, "/app");
+    assert!(parsed[0].secure);
+    assert!(parsed[0].http_only);
+    assert_eq!(parsed[0].expires, Some(123_456.0));
+    assert_eq!(parsed[0].same_site, Some(crate::backend::SameSite::Strict));
   }
 }

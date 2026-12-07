@@ -354,7 +354,7 @@ async fn join(
       return Ok(());
     },
   };
-  let (browser, _) = tokio_tungstenite::connect_async(upstream)
+  let (browser, _) = ferridriver_transport::ws::connect_async(upstream)
     .await
     .map_err(|e| format!("browser: {e}"))?;
   let (mut client_tx, mut client_rx) = client.split();
@@ -389,7 +389,7 @@ async fn answer_proxy_challenges(
   credentials: crate::options::HttpCredentials,
 ) -> Result<tokio::task::JoinHandle<()>> {
   let refused = |e: &dyn std::fmt::Display| FerriError::backend(format!("launchServer: proxy credentials: {e}"));
-  let (socket, _) = tokio_tungstenite::connect_async(upstream)
+  let (socket, _) = ferridriver_transport::ws::connect_async(upstream)
     .await
     .map_err(|e| refused(&e))?;
   let (mut sink, mut stream) = socket.split();

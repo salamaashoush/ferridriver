@@ -732,6 +732,9 @@ impl Page {
           .and_then(|v| v.as_str())
           .and_then(|v| v.parse::<crate::backend::SameSite>().ok()),
         url: None,
+        partition_key: c
+          .get("partitionKey")
+          .and_then(ferridriver_cdp_proto::network::parse_cdp_partition_key),
       };
       self.inner.set_cookie(cookie).await?;
     }

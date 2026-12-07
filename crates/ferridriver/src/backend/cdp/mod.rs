@@ -68,6 +68,10 @@ pub(crate) const UTILITY_WORLD: &str = "__ferridriver_utility";
 pub struct CdpWorker {
   transport: Arc<CdpTransport>,
   session_id: Arc<str>,
+  /// Cached `Runtime.RemoteObjectId` of `globalThis` (with `globalThis.__fd`
+  /// bootstrapped) so subsequent evaluations run via `Runtime.callFunctionOn`
+  /// without re-shipping the utility script.
+  global_object_id: Arc<tokio::sync::OnceCell<String>>,
 }
 
 impl Clone for CdpWorker {
@@ -75,35 +79,149 @@ impl Clone for CdpWorker {
     Self {
       transport: Arc::clone(&self.transport),
       session_id: Arc::clone(&self.session_id),
+      global_object_id: Arc::clone(&self.global_object_id),
     }
   }
 }
 
 impl crate::worker::WorkerSession for CdpWorker {
-  fn evaluate<'a>(&'a self, expression: &'a str) -> futures::future::BoxFuture<'a, Result<serde_json::Value>> {
-    Box::pin(self.evaluate_expression(expression))
+  fn call_utility_evaluate<'a>(
+    &'a self,
+    fn_source: &'a str,
+    args: &'a [crate::protocol::SerializedValue],
+    handles: &'a [crate::protocol::HandleId],
+    is_function: Option<bool>,
+    return_by_value: bool,
+  ) -> futures::future::BoxFuture<'a, Result<crate::js_handle::EvaluateResult>> {
+    Box::pin(self.call_utility_evaluate_impl(fn_source, args, handles, is_function, return_by_value))
+  }
+
+  fn release_handle<'a>(
+    &'a self,
+    remote: &'a crate::js_handle::HandleRemote,
+  ) -> futures::future::BoxFuture<'a, Result<()>> {
+    Box::pin(self.release_handle_impl(remote))
   }
 }
 
 impl CdpWorker {
-  async fn evaluate_expression(&self, expression: &str) -> Result<serde_json::Value> {
+  pub(super) fn new(transport: Arc<CdpTransport>, session_id: Arc<str>) -> Self {
+    Self {
+      transport,
+      session_id,
+      global_object_id: Arc::new(tokio::sync::OnceCell::new()),
+    }
+  }
+
+  async fn ensure_global_object(&self) -> Result<&str> {
+    let id = self
+      .global_object_id
+      .get_or_try_init(|| async {
+        let expression = crate::worker::worker_bootstrap_expression();
+        let response = self
+          .transport
+          .send_command(
+            Some(&self.session_id),
+            "Runtime.evaluate",
+            &serde_json::json!({
+              "expression": expression,
+              "returnByValue": false,
+            }),
+          )
+          .await?;
+        if let Some(exception) = response.get("exceptionDetails") {
+          return Err(FerriError::evaluation(cdp_get_exception_message(exception)));
+        }
+        response
+          .pointer("/result/objectId")
+          .and_then(serde_json::Value::as_str)
+          .map(str::to_string)
+          .ok_or_else(|| FerriError::protocol("Runtime.evaluate", "worker global has no objectId"))
+      })
+      .await?;
+    Ok(id.as_str())
+  }
+
+  async fn call_utility_evaluate_impl(
+    &self,
+    fn_source: &str,
+    args: &[crate::protocol::SerializedValue],
+    handles: &[crate::protocol::HandleId],
+    is_function: Option<bool>,
+    return_by_value: bool,
+  ) -> Result<crate::js_handle::EvaluateResult> {
+    let global_id = self.ensure_global_object().await?;
+    let normalized = crate::js_handle::normalize_evaluation_expression(fn_source, is_function);
+    let serialized_args = serde_json::to_string(args)?;
+
+    let mut call_args = Vec::with_capacity(5 + handles.len());
+    call_args.push(serde_json::json!({ "value": is_function }));
+    call_args.push(serde_json::json!({ "value": return_by_value }));
+    call_args.push(serde_json::json!({ "value": normalized }));
+    call_args.push(serde_json::json!({ "value": args.len() }));
+    call_args.push(serde_json::json!({ "value": serialized_args }));
+    for handle in handles {
+      match handle {
+        crate::protocol::HandleId::Cdp { object_id, session_id }
+          if session_id.as_deref() == Some(&*self.session_id) =>
+        {
+          call_args.push(serde_json::json!({ "objectId": object_id }));
+        },
+        _ => {
+          return Err(FerriError::invalid_argument(
+            "arg",
+            "a handle belongs to its own realm and cannot be passed to a worker",
+          ));
+        },
+      }
+    }
+
     let response = self
       .transport
       .send_command(
         Some(&self.session_id),
-        "Runtime.evaluate",
-        &serde_json::json!({ "expression": expression, "awaitPromise": true, "returnByValue": true }),
+        "Runtime.callFunctionOn",
+        &serde_json::json!({
+          "objectId": global_id,
+          "functionDeclaration": crate::worker::WORKER_UTILITY_EVAL_WRAPPER,
+          "arguments": call_args,
+          "awaitPromise": true,
+          "returnByValue": return_by_value,
+        }),
       )
       .await?;
     if let Some(exception) = response.get("exceptionDetails") {
       return Err(FerriError::evaluation(cdp_get_exception_message(exception)));
     }
-    Ok(
-      response
-        .pointer("/result/value")
-        .cloned()
-        .unwrap_or(serde_json::Value::Null),
-    )
+    let result_obj = response.get("result").cloned().unwrap_or(serde_json::Value::Null);
+    if return_by_value {
+      let raw = result_obj.get("value").cloned().unwrap_or(serde_json::Value::Null);
+      Ok(crate::js_handle::EvaluateResult::Value(
+        crate::worker::decode_evaluation(raw)?,
+      ))
+    } else {
+      let backing = cdp_remote_object_to_backing(&result_obj, Some(Arc::clone(&self.session_id)));
+      Ok(crate::js_handle::EvaluateResult::Handle(backing, false))
+    }
+  }
+
+  async fn release_handle_impl(&self, remote: &crate::js_handle::HandleRemote) -> Result<()> {
+    let crate::js_handle::HandleRemote::Cdp { object_id, .. } = remote else {
+      return Ok(());
+    };
+    match self
+      .transport
+      .send_command(
+        Some(&self.session_id),
+        "Runtime.releaseObject",
+        &serde_json::json!({ "objectId": &**object_id }),
+      )
+      .await
+    {
+      Ok(_) => Ok(()),
+      Err(err) if err.is_target_closed_error() => Ok(()),
+      Err(err) => Err(err),
+    }
   }
 }
 
@@ -123,6 +241,25 @@ pub(crate) enum CdpFlavor {
 impl CdpFlavor {
   pub(crate) const fn is_lightpanda(self) -> bool {
     matches!(self, Self::Lightpanda)
+  }
+}
+
+/// Whether default-context pages receive intrusive defaults (media emulation,
+/// download behavior) on `connectOverCDP`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum DefaultOverrides {
+  #[default]
+  Apply,
+  Skip,
+}
+
+impl DefaultOverrides {
+  pub(crate) const fn from_no_defaults(no_defaults: bool) -> Self {
+    if no_defaults { Self::Skip } else { Self::Apply }
+  }
+
+  pub(crate) const fn is_skipped(self) -> bool {
+    matches!(self, Self::Skip)
   }
 }
 
@@ -154,6 +291,9 @@ pub struct CdpBrowser {
   /// and discover paths never saw one, and the browser on the other end
   /// of a discover command is the only thing that knows how it started.
   headful: bool,
+  /// Skip intrusive default overrides (media emulation, download behavior) on
+  /// the existing default context while keeping focus emulation enabled.
+  default_overrides: DefaultOverrides,
   /// Held by whichever page is being captured in a browser that draws
   /// only the tab in front. See [`Self::front_tab_turn`].
   front_tab: Arc<tokio::sync::Mutex<()>>,
@@ -184,6 +324,9 @@ pub struct CdpBrowser {
   /// connections its contexts live on. `None`: every context is on this
   /// browser's own connection.
   connections: Option<Arc<connections::ContextConnections>>,
+  /// Per-context offline/network emulation state and active dedicated worker
+  /// sessions, shared with pages and the attach listener (Playwright #44516).
+  network_registry: Arc<ContextNetworkRegistry>,
   /// One downloads directory per browser, shared by every page it
   /// opens. Chrome names downloads uniquely (`allowAndName`), so a
   /// per-page directory bought nothing and cost a mkdir on every page
@@ -217,6 +360,7 @@ impl Drop for AttachTasks {
   }
 }
 
+pub(crate) use browser::DevToolsTracingHandle;
 use browser::{
   AUTOATTACH_PARAMS_RAW, AttachedTargets, CreateLedger, EMPTY_PARAMS_RAW, ENABLED_TRUE_RAW, FRONT_TAB_ATTEMPTS,
   FRONT_TAB_DRAWN, default_emulated_media_params, default_emulated_media_raw, glob_to_cdp_url_pattern,
@@ -497,18 +641,47 @@ pub struct LifecycleState {
 /// two `CdpPage` construction sites (attach-to-existing and `new_page`).
 fn new_downloads_dir() -> Result<Arc<DownloadsDir>> {
   Ok(Arc::new(DownloadsDir {
-    local: tempfile::Builder::new()
-      .prefix("ferridriver-downloads-")
-      .tempdir()
-      .map_err(|e| FerriError::Backend(format!("downloads tempdir: {e}")))?,
+    local: LocalDownloadsDir::Temp(
+      tempfile::Builder::new()
+        .prefix("ferridriver-downloads-")
+        .tempdir()
+        .map_err(|e| FerriError::Backend(format!("downloads tempdir: {e}")))?,
+    ),
     remote: std::sync::OnceLock::new(),
   }))
+}
+
+fn downloads_dir_for(path: Option<&std::path::Path>) -> Result<Arc<DownloadsDir>> {
+  match path {
+    Some(dir) => {
+      std::fs::create_dir_all(dir).map_err(|e| FerriError::Backend(format!("create artifacts/downloads dir: {e}")))?;
+      Ok(Arc::new(DownloadsDir {
+        local: LocalDownloadsDir::Fixed(dir.to_path_buf()),
+        remote: std::sync::OnceLock::new(),
+      }))
+    },
+    None => new_downloads_dir(),
+  }
+}
+
+enum LocalDownloadsDir {
+  Temp(tempfile::TempDir),
+  Fixed(std::path::PathBuf),
+}
+
+impl LocalDownloadsDir {
+  fn path(&self) -> &std::path::Path {
+    match self {
+      Self::Temp(dir) => dir.path(),
+      Self::Fixed(path) => path.as_path(),
+    }
+  }
 }
 
 /// Where a browser's downloads are kept on this machine, and where the
 /// browser writes them when that is somewhere else.
 pub(crate) struct DownloadsDir {
-  local: tempfile::TempDir,
+  local: LocalDownloadsDir,
   remote: std::sync::OnceLock<crate::download::RemoteDownloads>,
 }
 
@@ -538,6 +711,135 @@ impl LifecycleState {
       fired: 0,
       crashed: false,
     }
+  }
+}
+
+/// Build the CDP `Network.emulateNetworkConditions` params object.
+pub(crate) fn network_conditions_params(
+  offline: bool,
+  conditions: crate::options::NetworkConditions,
+) -> serde_json::Value {
+  serde_json::json!({
+    "offline": offline,
+    "latency": conditions.latency,
+    "downloadThroughput": conditions.download_throughput.unwrap_or(-1.0),
+    "uploadThroughput": conditions.upload_throughput.unwrap_or(-1.0),
+  })
+}
+
+/// Apply `Network.emulateNetworkConditions` to an attached dedicated worker
+/// session (Playwright #44516). Pipelines `Network.enable` and
+/// `Network.emulateNetworkConditions` in FIFO order; errors are ignored because
+/// a worker may detach concurrently or attach through multiple scopes.
+pub(crate) async fn apply_worker_network_conditions(
+  transport: &CdpTransport,
+  worker_session_id: &str,
+  offline: bool,
+  conditions: crate::options::NetworkConditions,
+) {
+  let params = network_conditions_params(offline, conditions);
+  let _ = tokio::join!(
+    transport.send_command_raw(Some(worker_session_id), "Network.enable", EMPTY_PARAMS_RAW),
+    transport.send_command(Some(worker_session_id), "Network.emulateNetworkConditions", &params),
+  );
+}
+
+/// Shared per-context offline/network state and active dedicated worker
+/// sessions for a [`CdpBrowser`].
+///
+/// Tracks:
+/// - current `(offline, NetworkConditions)` per `browserContextId` (`""` for default context)
+/// - active page `sessionId` -> context key (so page-scoped worker attach events
+///   missing `targetInfo.browserContextId` still resolve their context)
+/// - active dedicated worker `sessionId` -> context key (so `setOffline()` toggles
+///   fan out `Network.emulateNetworkConditions` to every running dedicated worker)
+#[derive(Default)]
+pub(crate) struct ContextNetworkRegistry {
+  inner: std::sync::Mutex<ContextNetworkRegistryInner>,
+}
+
+#[derive(Default)]
+struct ContextNetworkRegistryInner {
+  by_context: FxHashMap<String, (bool, crate::options::NetworkConditions)>,
+  page_sessions: FxHashMap<String, String>,
+  worker_sessions: FxHashMap<String, String>,
+}
+
+impl ContextNetworkRegistry {
+  fn lock(&self) -> std::sync::MutexGuard<'_, ContextNetworkRegistryInner> {
+    self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+  }
+
+  pub(crate) fn context_key(browser_context_id: Option<&str>) -> &str {
+    browser_context_id.unwrap_or("")
+  }
+
+  pub(crate) fn register_page_session(&self, page_session_id: &str, browser_context_id: Option<&str>) {
+    self.lock().page_sessions.insert(
+      page_session_id.to_string(),
+      Self::context_key(browser_context_id).to_string(),
+    );
+  }
+
+  pub(crate) fn resolve_context_key(
+    &self,
+    browser_context_id: Option<&str>,
+    parent_session_id: Option<&str>,
+  ) -> String {
+    if let Some(ctx) = browser_context_id {
+      return ctx.to_string();
+    }
+    if let Some(parent) = parent_session_id
+      && let Some(ctx) = self.lock().page_sessions.get(parent)
+    {
+      return ctx.clone();
+    }
+    String::new()
+  }
+
+  pub(crate) fn register_worker(&self, worker_session_id: &str, context_key: &str) {
+    self
+      .lock()
+      .worker_sessions
+      .insert(worker_session_id.to_string(), context_key.to_string());
+  }
+
+  pub(crate) fn remove_session(&self, session_id: &str) {
+    let mut inner = self.lock();
+    inner.worker_sessions.remove(session_id);
+    inner.page_sessions.remove(session_id);
+  }
+
+  pub(crate) fn set_context_conditions(
+    &self,
+    browser_context_id: Option<&str>,
+    offline: bool,
+    conditions: crate::options::NetworkConditions,
+  ) -> Vec<String> {
+    let key = Self::context_key(browser_context_id);
+    let mut inner = self.lock();
+    if offline || conditions.is_throttled() {
+      inner.by_context.insert(key.to_string(), (offline, conditions));
+    } else {
+      inner.by_context.remove(key);
+    }
+    inner
+      .worker_sessions
+      .iter()
+      .filter(|(_, ctx)| ctx.as_str() == key)
+      .map(|(sid, _)| sid.clone())
+      .collect()
+  }
+
+  pub(crate) fn conditions_for(&self, context_key: &str) -> Option<(bool, crate::options::NetworkConditions)> {
+    self.lock().by_context.get(context_key).copied()
+  }
+
+  pub(crate) fn clear_context(&self, browser_context_id: &str) {
+    let mut inner = self.lock();
+    inner.by_context.remove(browser_context_id);
+    inner.page_sessions.retain(|_, ctx| ctx != browser_context_id);
+    inner.worker_sessions.retain(|_, ctx| ctx != browser_context_id);
   }
 }
 
@@ -625,6 +927,7 @@ pub struct CdpPageInner {
   /// Whether the browser draws real window chrome (see
   /// [`CdpBrowser::headful`]).
   headful: bool,
+  no_defaults: bool,
   flavor: CdpFlavor,
   /// The browser window this page's target lives in, resolved on first
   /// use by `Browser.getWindowForTarget`.
@@ -719,6 +1022,8 @@ pub struct CdpPageInner {
   /// Cached latch for `Emulation.setTouchEmulationEnabled` so repeated `tap()`
   /// calls on the same page skip the redundant enable RTT.
   touch_emulation_enabled: Arc<std::sync::atomic::AtomicBool>,
+  /// Shared per-context offline/network state and dedicated worker registry.
+  network_registry: Arc<ContextNetworkRegistry>,
 }
 
 impl std::ops::Deref for CdpPageInner {
@@ -1212,5 +1517,80 @@ impl Clone for CdpElement {
       session_id: self.session_id.clone(),
       handles: Arc::clone(&self.handles),
     }
+  }
+}
+
+#[cfg(test)]
+mod worker_offline_and_downloads_tests {
+  use super::*;
+  use crate::options::NetworkConditions;
+
+  #[test]
+  fn network_registry_tracks_offline_workers_per_context_and_parent_session() {
+    let reg = ContextNetworkRegistry::default();
+    reg.register_page_session("page-sess-1", Some("ctx-1"));
+    reg.register_page_session("page-sess-default", None);
+
+    // Resolve context from parent page session when browserContextId is omitted.
+    assert_eq!(reg.resolve_context_key(None, Some("page-sess-1")), "ctx-1");
+    assert_eq!(reg.resolve_context_key(Some("ctx-2"), Some("page-sess-1")), "ctx-2");
+    assert_eq!(reg.resolve_context_key(None, Some("page-sess-default")), "");
+
+    // Register workers in isolated and default contexts.
+    reg.register_worker("worker-1", "ctx-1");
+    reg.register_worker("worker-default", "");
+
+    // Toggling offline on ctx-1 targets only ctx-1's workers and stores state for future workers.
+    let affected = reg.set_context_conditions(Some("ctx-1"), true, NetworkConditions::NONE);
+    assert_eq!(affected, vec!["worker-1".to_string()]);
+    assert_eq!(reg.conditions_for("ctx-1"), Some((true, NetworkConditions::NONE)));
+    assert_eq!(reg.conditions_for(""), None);
+
+    // Toggling back online clears stored state and still returns attached workers to reset them.
+    let reset = reg.set_context_conditions(Some("ctx-1"), false, NetworkConditions::NONE);
+    assert_eq!(reset, vec!["worker-1".to_string()]);
+    assert_eq!(reg.conditions_for("ctx-1"), None);
+
+    // Detaching a worker removes it from future updates.
+    reg.remove_session("worker-1");
+    assert_eq!(
+      reg.set_context_conditions(Some("ctx-1"), true, NetworkConditions::NONE),
+      [] as [String; 0]
+    );
+
+    // Clearing a context drops state, page sessions, and workers for that context only.
+    reg.register_worker("worker-2", "ctx-1");
+    reg.clear_context("ctx-1");
+    assert_eq!(reg.conditions_for("ctx-1"), None);
+    assert_eq!(reg.resolve_context_key(None, Some("page-sess-1")), "");
+    let default_affected = reg.set_context_conditions(None, true, NetworkConditions::NONE);
+    assert_eq!(default_affected, vec!["worker-default".to_string()]);
+  }
+
+  #[test]
+  fn network_conditions_params_serializes_unthrottled_as_minus_one() {
+    let params = network_conditions_params(true, NetworkConditions::NONE);
+    assert_eq!(
+      params,
+      serde_json::json!({
+        "offline": true,
+        "latency": 0.0,
+        "downloadThroughput": -1.0,
+        "uploadThroughput": -1.0,
+      })
+    );
+  }
+
+  #[test]
+  fn downloads_dir_for_uses_caller_artifacts_dir_without_removing_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let artifacts = tmp.path().join("custom-artifacts");
+    {
+      let dir = downloads_dir_for(Some(&artifacts)).unwrap();
+      assert_eq!(dir.path(), artifacts.as_path());
+      assert!(artifacts.is_dir());
+    }
+    // Dropping a Fixed DownloadsDir must NOT delete the caller's artifactsDir.
+    assert!(artifacts.is_dir());
   }
 }

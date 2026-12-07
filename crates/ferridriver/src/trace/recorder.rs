@@ -229,7 +229,7 @@ impl TraceRecorder {
 
   /// What a newly recorded action nests under: the live span when one is
   /// open (a test step), otherwise the innermost `tracing.group()`.
-  pub(super) fn current_parent(&self) -> Option<String> {
+  pub(crate) fn current_parent(&self) -> Option<String> {
     let span = self
       .current_parent
       .lock()
@@ -418,7 +418,14 @@ impl TraceRecorder {
       self.title().as_deref(),
       &self.context_options,
     );
-    let mut location = self.location();
+    let current_location = self.location();
+    let mut location = if current_location.owned {
+      let mut fresh = TraceLocation::temporary();
+      fresh.name = current_location.name;
+      fresh
+    } else {
+      current_location
+    };
     if let Some(name) = name {
       location.name = name;
     }

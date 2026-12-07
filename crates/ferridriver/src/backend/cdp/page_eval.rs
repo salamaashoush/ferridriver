@@ -85,6 +85,9 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Browser.setDownloadBehavior`, the target has closed, or the command
   /// outlives its time budget.
   pub async fn enable_download_behavior(&self) -> Result<()> {
+    if self.no_defaults {
+      return Ok(());
+    }
     if self
       .download_behavior_enabled
       .swap(true, std::sync::atomic::Ordering::Relaxed)
@@ -138,68 +141,62 @@ impl CdpPage {
     {
       return Box::pin(renderer.evaluate_in_utility_world(Some(fid), expression)).await;
     }
-    let fid = match frame_id {
-      Some(id) => id.to_owned(),
-      None => self.peek_main_frame_id().unwrap_or_else(|| self.target_id.to_string()),
-    };
+    let fid: &str = frame_id
+      .or_else(|| self.main_frame_id.get().map(String::as_str))
+      .unwrap_or(&self.target_id);
     let mut ctx_id = self
       .utility_contexts
       .read()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .get(&fid)
+      .get(fid)
       .copied();
     for attempt in 0..2 {
       let context_id = if let Some(id) = ctx_id {
         id
       } else {
         let world = self
-          .cmd(
-            "Page.createIsolatedWorld",
-            serde_json::json!({
-              "frameId": fid,
-              "worldName": UTILITY_WORLD,
-              "grantUniveralAccess": true,
-            }),
-          )
+          .send_typed(&ferridriver_cdp_proto::page::CreateIsolatedWorld {
+            frame_id: fid,
+            world_name: Some(UTILITY_WORLD),
+            grant_univeral_access: Some(true),
+          })
           .await?;
-        let id = world["executionContextId"]
-          .as_i64()
-          .ok_or_else(|| FerriError::protocol("Page.createIsolatedWorld", "missing execution context"))?;
+        let id = world.execution_context_id;
         self
           .utility_contexts
           .write()
           .unwrap_or_else(std::sync::PoisonError::into_inner)
-          .insert(fid.clone(), id);
+          .insert(fid.to_owned(), id);
         id
       };
       let eval_res = self
-        .cmd(
-          "Runtime.evaluate",
-          serde_json::json!({
-            "expression": expression,
-            "contextId": context_id,
-            "returnByValue": true,
-            "awaitPromise": true,
-          }),
-        )
+        .send_typed(&ferridriver_cdp_proto::runtime::Evaluate {
+          expression,
+          context_id: Some(context_id),
+          return_by_value: Some(true),
+          await_promise: Some(true),
+          user_gesture: None,
+          silent: None,
+        })
         .await;
       match eval_res {
         Ok(result) => {
-          if let Some(exception) = result.get("exceptionDetails") {
-            let text = exception
-              .get("text")
-              .and_then(|v| v.as_str())
-              .unwrap_or("Evaluation error");
-            return Err(FerriError::Backend(text.to_string()));
+          if let Some(exception) = result.exception_details {
+            let text = if exception.text.is_empty() {
+              "Evaluation error".to_string()
+            } else {
+              exception.text
+            };
+            return Err(FerriError::Backend(text));
           }
-          return Ok(result.get("result").and_then(|r| r.get("value")).cloned());
+          return Ok(result.result.value);
         },
         Err(err) if attempt == 0 && err.to_string().contains("Cannot find context") => {
           self
             .utility_contexts
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&fid);
+            .remove(fid);
           ctx_id = None;
         },
         Err(err) => return Err(err),
@@ -215,25 +212,26 @@ impl CdpPage {
   /// throws.
   pub async fn evaluate(&self, expression: &str) -> Result<Option<serde_json::Value>> {
     let result = self
-      .cmd(
-        "Runtime.evaluate",
-        serde_json::json!({
-            "expression": expression,
-            "returnByValue": true,
-            "awaitPromise": true,
-        }),
-      )
+      .send_typed(&ferridriver_cdp_proto::runtime::Evaluate {
+        expression,
+        context_id: None,
+        return_by_value: Some(true),
+        await_promise: Some(true),
+        user_gesture: None,
+        silent: None,
+      })
       .await?;
 
-    if let Some(exception) = result.get("exceptionDetails") {
-      let text = exception
-        .get("text")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Evaluation error");
-      return Err(FerriError::Backend(text.to_string()));
+    if let Some(exception) = result.exception_details {
+      let text = if exception.text.is_empty() {
+        "Evaluation error".to_string()
+      } else {
+        exception.text
+      };
+      return Err(FerriError::Backend(text));
     }
 
-    Ok(result.get("result").and_then(|r| r.get("value")).cloned())
+    Ok(result.result.value)
   }
 
   pub(super) fn peek_frame_context(&self, frame_id: &str) -> Option<i64> {
@@ -593,19 +591,16 @@ impl CdpPage {
     if return_by_value {
       // The wrapper JSON.stringified the isomorphic wire shape so
       // CDP just ships a string back. `result.value` is that string;
-      // JSON.parse it and hand to the SerializedValue deserializer.
-      // `null` (from `undefined` sentinel) maps to
+      // deserialize directly into `SerializedValue` without an intermediate
+      // `serde_json::Value` tree. `null` (from `undefined` sentinel) maps to
       // `SerializedValue::Special(Undefined)`.
-      let wire = result_obj.get("value").cloned().unwrap_or(serde_json::Value::Null);
-      let parsed: crate::protocol::SerializedValue = match wire {
-        serde_json::Value::Null => crate::protocol::SerializedValue::Special(crate::protocol::SpecialValue::Undefined),
-        serde_json::Value::String(ref s) => {
-          let inner: serde_json::Value = serde_json::from_str(s)
-            .map_err(|e| FerriError::Backend(format!("call_utility_evaluate: parse inner JSON: {e}")))?;
-          serde_json::from_value(inner)
-            .map_err(|e| FerriError::Backend(format!("call_utility_evaluate: parse result: {e}")))?
+      let parsed: crate::protocol::SerializedValue = match result_obj.get("value") {
+        None | Some(serde_json::Value::Null) => {
+          crate::protocol::SerializedValue::Special(crate::protocol::SpecialValue::Undefined)
         },
-        other => serde_json::from_value(other)
+        Some(serde_json::Value::String(s)) => serde_json::from_str(s)
+          .map_err(|e| FerriError::Backend(format!("call_utility_evaluate: parse inner JSON: {e}")))?,
+        Some(other) => serde_json::from_value(other.clone())
           .map_err(|e| FerriError::Backend(format!("call_utility_evaluate: parse result: {e}")))?,
       };
       Ok(crate::js_handle::EvaluateResult::Value(parsed))
@@ -832,25 +827,25 @@ impl CdpPage {
     }
     let ctx_id = self.resolve_frame_context(frame_id).await?;
     let result = self
-      .cmd(
-        "Runtime.evaluate",
-        serde_json::json!({
-            "expression": expression,
-            "contextId": ctx_id,
-            "returnByValue": true,
-            "awaitPromise": true,
-        }),
-      )
+      .send_typed(&ferridriver_cdp_proto::runtime::Evaluate {
+        expression,
+        context_id: Some(ctx_id),
+        return_by_value: Some(true),
+        await_promise: Some(true),
+        user_gesture: None,
+        silent: None,
+      })
       .await?;
 
-    if let Some(exception) = result.get("exceptionDetails") {
-      let text = exception
-        .get("text")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Evaluation error");
-      return Err(FerriError::Backend(text.to_string()));
+    if let Some(exception) = result.exception_details {
+      let text = if exception.text.is_empty() {
+        "Evaluation error".to_string()
+      } else {
+        exception.text
+      };
+      return Err(FerriError::Backend(text));
     }
-    Ok(result.get("result").and_then(|r| r.get("value")).cloned())
+    Ok(result.result.value)
   }
 
   // ---- Elements ----
@@ -1000,22 +995,21 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Runtime.evaluate`, the target has closed, or the command outlives
   /// its time budget.
   pub async fn content(&self) -> Result<String> {
-    let result = self
-      .cmd(
+    let mut result = self
+      .cmd_raw(
         "Runtime.evaluate",
-        serde_json::json!({
-            "expression": "document.documentElement.outerHTML",
-            "returnByValue": true,
-        }),
+        r#"{"expression":"document.documentElement.outerHTML","returnByValue":true}"#,
       )
       .await?;
     Ok(
       result
-        .get("result")
-        .and_then(|r| r.get("value"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string(),
+        .get_mut("result")
+        .and_then(|r| r.get_mut("value"))
+        .and_then(|v| match v.take() {
+          serde_json::Value::String(s) => Some(s),
+          _ => None,
+        })
+        .unwrap_or_default(),
     )
   }
 
@@ -1041,10 +1035,7 @@ impl CdpPage {
     // Selector engine is already injected via Page.addScriptToEvaluateOnNewDocument
     // during page setup, so setDocumentContent triggers it automatically.
     self
-      .cmd(
-        "Page.setDocumentContent",
-        serde_json::json!({"frameId": frame_id, "html": html}),
-      )
+      .send_typed(&ferridriver_cdp_proto::page::SetDocumentContent { frame_id, html })
       .await?;
     Ok(())
   }
@@ -1073,25 +1064,22 @@ impl CdpPage {
       })
       .await?;
 
-    let set_fut = self.cmd(
-      "Page.setDocumentContent",
-      serde_json::json!({"frameId": frame_id, "html": html}),
-    );
-    let check_fut = self.cmd(
-      "Runtime.evaluate",
-      serde_json::json!({
-        "expression": check_js,
-        "returnByValue": true,
-        "awaitPromise": false,
-      }),
-    );
-    let (set_res, check_res) = tokio::join!(set_fut, check_fut);
+    let set_cmd = ferridriver_cdp_proto::page::SetDocumentContent { frame_id, html };
+    let check_cmd = ferridriver_cdp_proto::runtime::Evaluate {
+      expression: check_js,
+      context_id: None,
+      return_by_value: Some(true),
+      await_promise: Some(false),
+      user_gesture: None,
+      silent: None,
+    };
+    let (set_res, check_res) = tokio::join!(self.send_typed(&set_cmd), self.send_typed(&check_cmd));
     set_res?;
     Ok(check_res.ok().and_then(|res| {
-      if res.get("exceptionDetails").is_some() {
+      if res.exception_details.is_some() {
         return None;
       }
-      res.get("result").and_then(|r| r.get("value")).cloned()
+      res.result.value
     }))
   }
 }

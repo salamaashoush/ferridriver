@@ -6,7 +6,7 @@ use tokio_tungstenite::tungstenite::Message;
 #[tokio::main]
 async fn main() -> Result<()> {
   let url = std::env::args().nth(1).context("WebSocket URL required")?;
-  let (mut socket, _) = tokio_tungstenite::connect_async(url).await?;
+  let (mut socket, _) = Box::pin(tokio_tungstenite::connect_async(url)).await?;
   let mut input = BufReader::new(tokio::io::stdin()).lines();
   let mut output = tokio::io::stdout();
   output.write_all(b"{\"connected\":true}\n").await?;

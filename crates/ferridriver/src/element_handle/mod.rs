@@ -114,6 +114,7 @@ fn expect_bool(v: &SerializedValue, what: &str) -> Result<bool> {
 /// underlying [`JSHandle`].
 #[derive(Clone)]
 pub struct ElementHandle {
+  page: Arc<Page>,
   js_handle: JSHandle,
   /// The remote `js_handle` is backed by, held here so the DOM-element
   /// invariant holds by construction rather than by a match on the backing.
@@ -139,8 +140,9 @@ impl ElementHandle {
   /// / `evaluate_to_element`).
   pub(crate) async fn from_any_element(page: Arc<Page>, element: AnyElement) -> Result<Self> {
     let remote = crate::backend::element_handle_remote(&element).await?;
-    let js_handle = JSHandle::new(page, remote.clone());
+    let js_handle = JSHandle::new(Arc::clone(&page), remote.clone());
     Ok(Self {
+      page,
       js_handle,
       remote,
       element: Arc::new(element),
@@ -152,8 +154,14 @@ impl ElementHandle {
   /// [`JSHandle::as_element`] when re-wrapping a `JSHandle` whose
   /// remote turns out to be a DOM node — the handle's disposed flag,
   /// page, and remote are reused so the two views share a lifecycle.
-  pub(crate) fn from_js_handle_and_element(js_handle: JSHandle, remote: HandleRemote, element: AnyElement) -> Self {
+  pub(crate) fn from_js_handle_and_element(
+    page: Arc<Page>,
+    js_handle: JSHandle,
+    remote: HandleRemote,
+    element: AnyElement,
+  ) -> Self {
     Self {
+      page,
       js_handle,
       remote,
       element: Arc::new(element),
@@ -180,7 +188,7 @@ impl ElementHandle {
   /// Owning page.
   #[must_use]
   pub fn page(&self) -> &Arc<Page> {
-    self.js_handle.page()
+    &self.page
   }
 
   /// Borrow the backend `AnyElement`. Phase-E action methods use this to

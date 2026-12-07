@@ -25,6 +25,7 @@ mod session;
 mod test;
 mod tools;
 mod trace;
+mod worker;
 
 #[cfg(test)]
 pub(crate) use audit::AuditPreset;
@@ -40,8 +41,12 @@ pub(crate) use session::{
   SessionArgs, SessionCommand, SessionHostArgs, SessionListArgs, SessionOpenArgs, SessionTargetArgs,
 };
 pub(crate) use test::{RustTestArgs, TestRunArgs, TestRunner};
-pub(crate) use tools::{CodegenArgs, CompletionsArgs, InitArgs, InstallArgs, McpArgs, MergeReportsArgs, UpgradeArgs};
+pub(crate) use tools::{
+  AgentTarget, CodegenArgs, CompletionsArgs, InitArgs, InstallArgs, McpArgs, MergeReportsArgs, ShowReportArgs,
+  UpgradeArgs,
+};
 pub(crate) use trace::{TraceArgs, TraceCommand, TraceLsArgs, TraceSection, TraceShowArgs, TraceViewArgs};
+pub(crate) use worker::WorkerArgs;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -199,6 +204,8 @@ impl Cli {
       Command::Trace(a) => a.config.clone(),
       Command::Audit(a) => a.config.clone(),
       Command::MergeReports(a) => a.config.clone(),
+      Command::ShowReport(a) => a.config.clone(),
+      Command::Worker(a) => a.config.clone(),
       Command::Init(_)
       | Command::Install(_)
       | Command::Codegen(_)
@@ -244,6 +251,7 @@ impl Cli {
       | Command::Run(_)
       | Command::Codegen(_)
       | Command::Browser(_)
+      | Command::Worker(_)
       | Command::Doctor(_) => true,
       Command::Audit(a) => a.subcommand.is_none() && a.session.is_none(),
       Command::Session(a) => matches!(a.command, SessionCommand::Open(_) | SessionCommand::Host(_)),
@@ -254,6 +262,7 @@ impl Cli {
       | Command::Ext(_)
       | Command::Trace(_)
       | Command::MergeReports(_)
+      | Command::ShowReport(_)
       | Command::Upgrade(_)
       | Command::Completions(_) => false,
     }
@@ -453,6 +462,16 @@ pub(crate) enum Command {
   )]
   MergeReports(MergeReportsArgs),
 
+  /// Serve an HTML test report directory or `.zip` archive directly in-memory.
+  #[command(
+    name = "show-report",
+    after_help = "Examples:\n  \
+      ferridriver show-report\n  \
+      ferridriver show-report playwright-report\n  \
+      ferridriver show-report report.zip --port 9323 --no-open"
+  )]
+  ShowReport(ShowReportArgs),
+
   /// Replace this binary with the newest release.
   #[command(after_help = "Examples:\n  \
     ferridriver upgrade                 the newest release on your channel\n  \
@@ -468,4 +487,12 @@ pub(crate) enum Command {
     ferridriver completions bash >> ~/.bashrc\n  \
     ferridriver completions fish > ~/.config/fish/completions/ferridriver.fish")]
   Completions(CompletionsArgs),
+
+  /// Run a long-lived worker daemon with a warm browser pool and `QuickJS`
+  /// bytecode cache over NUL-delimited JSON.
+  #[command(after_help = "Examples:\n  \
+    ferridriver worker --stdio\n  \
+    ferridriver worker --stdio --max-browsers 4 --max-runs 100 --exit-with-stdin\n  \
+    ferridriver worker --listen 127.0.0.1:9400 --token \"$FERRIDRIVER_WORKER_TOKEN\"")]
+  Worker(WorkerArgs),
 }

@@ -623,7 +623,7 @@ async fn forward_run(
           attempts.remove(&id);
         }
       },
-      ReporterEvent::RunError { error } => {
+      ReporterEvent::RunError { error, .. } => {
         events.report(tele::error(&error.message));
       },
       ReporterEvent::RunStarted { .. }

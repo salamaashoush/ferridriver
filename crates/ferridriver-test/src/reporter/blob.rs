@@ -125,6 +125,8 @@ pub enum WireEvent {
   },
   RunError {
     error: WireFailure,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_info: Option<Box<crate::reporter::api::WorkerInfo>>,
   },
   WorkerFinished {
     worker_id: u32,
@@ -627,8 +629,9 @@ impl WireEvent {
       ReporterEvent::TestFinished { outcome } => Self::TestFinished {
         outcome: Box::new(WireOutcome::from_runtime(outcome, sink)),
       },
-      ReporterEvent::RunError { error } => Self::RunError {
+      ReporterEvent::RunError { error, worker_info } => Self::RunError {
         error: wire_failure(error, sink),
+        worker_info: worker_info.clone(),
       },
       ReporterEvent::WorkerFinished { worker_id } => Self::WorkerFinished { worker_id: *worker_id },
       ReporterEvent::RunFinished {
@@ -697,8 +700,9 @@ impl WireEvent {
       Self::TestFinished { outcome } => ReporterEvent::TestFinished {
         outcome: Arc::new(outcome.into_runtime(resources)),
       },
-      Self::RunError { error } => ReporterEvent::RunError {
+      Self::RunError { error, worker_info } => ReporterEvent::RunError {
         error: Box::new(runtime_failure(error, resources)),
+        worker_info,
       },
       Self::WorkerFinished { worker_id } => ReporterEvent::WorkerFinished { worker_id },
       Self::RunFinished {
@@ -781,6 +785,7 @@ pub struct BlobReporter {
   buffer: Vec<u8>,
   shard_index: Option<u32>,
   shard_total: Option<u32>,
+  clean_output_dir: bool,
   /// Opened on the first event so an unused reporter leaves no file.
   writer: Option<ResourceWriter>,
 }
@@ -873,14 +878,25 @@ impl BlobReporter {
       buffer: Vec::new(),
       shard_index: None,
       shard_total: None,
+      clean_output_dir: true,
       writer: None,
     }
+  }
+
+  /// Control whether existing entries in the output directory are removed
+  /// before creating the blob archive. Disabled for sharded runs and
+  /// explicit output file paths so sibling shard archives are preserved.
+  #[must_use]
+  pub fn with_clean_output_dir(mut self, clean: bool) -> Self {
+    self.clean_output_dir = clean;
+    self
   }
 
   #[must_use]
   pub fn with_shard(mut self, current: u32, total: u32) -> Self {
     self.shard_index = Some(current);
     self.shard_total = Some(total);
+    self.clean_output_dir = false;
     self
   }
 
@@ -893,10 +909,15 @@ impl BlobReporter {
   fn writer(&mut self) -> Option<&mut ResourceWriter> {
     if self.writer.is_none() {
       if let Some(parent) = self.out_path.parent()
-        && let Err(e) = std::fs::create_dir_all(parent)
+        && !parent.as_os_str().is_empty()
       {
-        tracing::warn!("blob: could not create {}: {e}", parent.display());
-        return None;
+        if self.clean_output_dir {
+          clean_blob_output_dir(parent);
+        }
+        if let Err(e) = std::fs::create_dir_all(parent) {
+          tracing::warn!("blob: could not create {}: {e}", parent.display());
+          return None;
+        }
       }
       let file = match std::fs::File::create(&self.out_path) {
         Ok(file) => file,
@@ -914,6 +935,64 @@ impl BlobReporter {
       write_event(&mut self.buffer, &header);
     }
     self.writer.as_mut()
+  }
+}
+
+/// Returns true when `dir` is a dedicated output directory safe to clear
+/// before writing a fresh blob zip (never filesystem root, `$HOME`, the
+/// system temp root, the current working directory or an ancestor of it,
+/// or a git repository root).
+fn is_safe_blob_output_dir(dir: &std::path::Path) -> bool {
+  if dir.as_os_str().is_empty() || !dir.is_dir() {
+    return false;
+  }
+  if dir.join(".git").exists() {
+    return false;
+  }
+  let Ok(canon) = std::fs::canonicalize(dir) else {
+    return false;
+  };
+  if canon.parent().is_none() {
+    return false;
+  }
+  if let Ok(cwd) = std::env::current_dir().and_then(std::fs::canonicalize)
+    && (canon == cwd || cwd.starts_with(&canon))
+  {
+    return false;
+  }
+  if let Ok(tmp) = std::fs::canonicalize(std::env::temp_dir())
+    && canon == tmp
+  {
+    return false;
+  }
+  if let Some(home) = std::env::var_os("HOME")
+    && let Ok(home) = std::fs::canonicalize(home)
+    && (canon == home || home.starts_with(&canon))
+  {
+    return false;
+  }
+  true
+}
+
+/// Remove existing entries inside the blob output directory so stale
+/// reports from earlier runs are not picked up by `merge-reports`.
+fn clean_blob_output_dir(dir: &std::path::Path) {
+  if !is_safe_blob_output_dir(dir) {
+    return;
+  }
+  let Ok(entries) = std::fs::read_dir(dir) else {
+    return;
+  };
+  for entry in entries.flatten() {
+    let path = entry.path();
+    let res = if path.is_dir() && !path.is_symlink() {
+      std::fs::remove_dir_all(&path)
+    } else {
+      std::fs::remove_file(&path)
+    };
+    if let Err(e) = res {
+      tracing::warn!("blob: could not clean {}: {e}", path.display());
+    }
   }
 }
 
@@ -1304,5 +1383,39 @@ mod tests {
       elsewhere.file = "/other/checkout/a.spec.ts".into();
       elsewhere.stable_id("chromium")
     });
+  }
+
+  #[tokio::test]
+  async fn blob_reporter_cleans_stale_entries_in_output_dir() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let blob_dir = dir.path().join("blob-report");
+    std::fs::create_dir_all(blob_dir.join("stale-sub")).expect("mkdir");
+    let stale_zip = blob_dir.join("report-old.zip");
+    std::fs::write(&stale_zip, b"stale").expect("write stale");
+    std::fs::write(blob_dir.join("stale-sub/nested.txt"), b"nested").expect("write nested");
+
+    let fresh_zip = blob_dir.join("report.zip");
+    let mut reporter = BlobReporter::new(fresh_zip.clone());
+    reporter.finalize().await.expect("finalize");
+
+    assert!(fresh_zip.exists(), "fresh report should be written");
+    assert!(!stale_zip.exists(), "stale zip should be cleaned");
+    assert!(!blob_dir.join("stale-sub").exists(), "stale subdir should be cleaned");
+  }
+
+  #[tokio::test]
+  async fn blob_reporter_refuses_to_clean_repo_root_or_temp_root() {
+    assert!(!is_safe_blob_output_dir(&std::env::temp_dir()));
+    assert!(!is_safe_blob_output_dir(std::path::Path::new("")));
+    assert!(!is_safe_blob_output_dir(std::path::Path::new(".")));
+
+    let fake_repo = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(fake_repo.path().join(".git")).expect("mkdir .git");
+    let keep = fake_repo.path().join("keep.txt");
+    std::fs::write(&keep, b"important").expect("write keep");
+
+    let mut reporter = BlobReporter::new(fake_repo.path().join("report.zip"));
+    reporter.finalize().await.expect("finalize");
+    assert!(keep.exists(), "repo root contents must never be deleted");
   }
 }

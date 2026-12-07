@@ -160,10 +160,24 @@ pub(crate) fn bundler_env() -> Arc<BundlerEnv> {
     .unwrap_or_default()
 }
 
+/// Resolve the explicit bytecode cache directory from env overrides:
+/// `FERRIDRIVER_CACHE_DIR` takes precedence over `PLAYWRIGHT_TRANSFORM_CACHE_DIR`,
+/// and empty values are ignored so they fall through.
+fn resolve_cache_dir(
+  ferridriver_cache_dir: Option<std::ffi::OsString>,
+  playwright_transform_cache_dir: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+  ferridriver_cache_dir
+    .filter(|v| !v.is_empty())
+    .or_else(|| playwright_transform_cache_dir.filter(|v| !v.is_empty()))
+    .map(|dir| PathBuf::from(dir).join("ferridriver"))
+}
+
 /// Where compiled bytecode is kept between processes:
-/// `$FERRIDRIVER_CACHE_DIR/ferridriver`, else the platform user cache
-/// under `ferridriver`; nowhere when `FERRIDRIVER_NO_BYTECODE_CACHE` is
-/// set.
+/// `$FERRIDRIVER_CACHE_DIR/ferridriver`, else
+/// `$PLAYWRIGHT_TRANSFORM_CACHE_DIR/ferridriver`, else the platform user
+/// cache under `ferridriver`; nowhere when `FERRIDRIVER_NO_BYTECODE_CACHE`
+/// is set.
 #[must_use]
 pub fn bytecode_cache() -> BytecodeCache {
   static CACHE: std::sync::OnceLock<BytecodeCache> = std::sync::OnceLock::new();
@@ -172,8 +186,11 @@ pub fn bytecode_cache() -> BytecodeCache {
       if std::env::var_os("FERRIDRIVER_NO_BYTECODE_CACHE").is_some() {
         return BytecodeCache::disabled();
       }
-      match std::env::var_os("FERRIDRIVER_CACHE_DIR") {
-        Some(dir) => BytecodeCache::at(PathBuf::from(dir).join("ferridriver")),
+      match resolve_cache_dir(
+        std::env::var_os("FERRIDRIVER_CACHE_DIR"),
+        std::env::var_os("PLAYWRIGHT_TRANSFORM_CACHE_DIR"),
+      ) {
+        Some(dir) => BytecodeCache::at(dir),
         None => BytecodeCache::for_app("ferridriver"),
       }
     })
@@ -1395,4 +1412,30 @@ async fn eval_and_slice(
     crate::bindings::registry::registrations_since(&ctx, marks)
   })
   .await?
+}
+
+#[cfg(test)]
+mod tests {
+  use std::ffi::OsString;
+  use std::path::PathBuf;
+
+  use super::resolve_cache_dir;
+
+  #[test]
+  fn bytecode_cache_prefers_ferridriver_then_playwright_transform_cache_dir() {
+    assert_eq!(
+      resolve_cache_dir(Some(OsString::from("/fd-cache")), Some(OsString::from("/pw-cache"))),
+      Some(PathBuf::from("/fd-cache/ferridriver"))
+    );
+    assert_eq!(
+      resolve_cache_dir(None, Some(OsString::from("/pw-cache"))),
+      Some(PathBuf::from("/pw-cache/ferridriver"))
+    );
+    assert_eq!(
+      resolve_cache_dir(Some(OsString::new()), Some(OsString::from("/pw-cache"))),
+      Some(PathBuf::from("/pw-cache/ferridriver"))
+    );
+    assert_eq!(resolve_cache_dir(None, None), None);
+    assert_eq!(resolve_cache_dir(Some(OsString::new()), Some(OsString::new())), None);
+  }
 }

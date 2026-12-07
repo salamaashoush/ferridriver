@@ -197,6 +197,10 @@ pub struct Suite {
   /// The `FullProject` a project-level suite answers `project()` with.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub project: Option<serde_json::Value>,
+  /// Suite execution mode (`"default" | "parallel" | "serial"`), exposed via
+  /// `TestRun.mode(suite)` in `Reporter.preprocess`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub mode: Option<String>,
   pub suites: Vec<Suite>,
   pub tests: Vec<Case>,
 }
@@ -215,6 +219,9 @@ impl Suite {
   /// carries only the slice of the tree it ran. Suites match on
   /// (title, kind); a case already present by id is not duplicated.
   pub fn merge_from(&mut self, other: Self) {
+    if self.mode.is_none() && other.mode.is_some() {
+      self.mode = other.mode;
+    }
     for suite in other.suites {
       match self
         .suites
@@ -237,6 +244,36 @@ impl Suite {
       suite.collect_cases(out);
     }
     out.extend(self.tests.iter());
+  }
+}
+
+/// Playwright 1.60's `WorkerInfo`, passed as the optional 2nd argument to
+/// `Reporter.onError(error, workerInfo)` when an error originates inside a
+/// worker (such as worker-scoped fixture teardown or `afterAll` failures).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerInfo {
+  pub worker_index: u32,
+  pub parallel_index: u32,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub project: Option<serde_json::Value>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub config: Option<serde_json::Value>,
+}
+
+/// Build a [`WorkerInfo`] snapshot for a worker running under `config`.
+#[must_use]
+pub fn worker_info(worker_index: u32, parallel_index: u32, config: &TestConfig) -> WorkerInfo {
+  let project = config
+    .name
+    .as_deref()
+    .and_then(|name| config.projects.iter().find(|p| p.name == name))
+    .map_or_else(|| full_project(config, None), |p| full_project(config, Some(p)));
+  WorkerInfo {
+    worker_index,
+    parallel_index,
+    project: Some(project),
+    config: Some(full_config(config)),
   }
 }
 
@@ -362,32 +399,42 @@ pub fn full_config(config: &TestConfig) -> serde_json::Value {
 #[must_use]
 pub fn full_project(config: &TestConfig, project: Option<&ProjectConfig>) -> serde_json::Value {
   let root_dir = root_dir(config);
-  match project {
-    None => serde_json::json!({
-      "outputDir": config.output_dir,
-      "repeatEach": config.repeat_each,
-      "retries": config.retries,
-      "metadata": config.metadata,
-      "id": config.name.clone().unwrap_or_default(),
-      "name": config.name.clone().unwrap_or_default(),
-      "testDir": root_dir,
-      "testIgnore": config.test_ignore,
-      "testMatch": config.test_match,
-      "timeout": config.timeout,
-    }),
-    Some(project) => serde_json::json!({
-      "outputDir": project.output_dir.clone().unwrap_or_else(|| config.output_dir.display().to_string()),
-      "repeatEach": project.repeat_each.unwrap_or(config.repeat_each),
-      "retries": project.retries.unwrap_or(config.retries),
-      "metadata": serde_json::json!({ "project": project.name }),
-      "id": project.name,
-      "name": project.name,
-      "testDir": project.test_dir.clone().unwrap_or_else(|| root_dir.clone()),
-      "testIgnore": project.test_ignore.clone().unwrap_or_else(|| config.test_ignore.clone()),
-      "testMatch": project.test_match.clone().unwrap_or_else(|| config.test_match.clone()),
-      "timeout": project.timeout.unwrap_or(config.timeout),
-    }),
+  let (mut value, workers) = match project {
+    None => (
+      serde_json::json!({
+        "outputDir": config.output_dir,
+        "repeatEach": config.repeat_each,
+        "retries": config.retries,
+        "metadata": config.metadata,
+        "id": config.name.clone().unwrap_or_default(),
+        "name": config.name.clone().unwrap_or_default(),
+        "testDir": root_dir,
+        "testIgnore": config.test_ignore,
+        "testMatch": config.test_match,
+        "timeout": config.timeout,
+      }),
+      config.workers,
+    ),
+    Some(project) => (
+      serde_json::json!({
+        "outputDir": project.output_dir.clone().unwrap_or_else(|| config.output_dir.display().to_string()),
+        "repeatEach": project.repeat_each.unwrap_or(config.repeat_each),
+        "retries": project.retries.unwrap_or(config.retries),
+        "metadata": serde_json::json!({ "project": project.name }),
+        "id": project.name,
+        "name": project.name,
+        "testDir": project.test_dir.clone().unwrap_or_else(|| root_dir.clone()),
+        "testIgnore": project.test_ignore.clone().unwrap_or_else(|| config.test_ignore.clone()),
+        "testMatch": project.test_match.clone().unwrap_or_else(|| config.test_match.clone()),
+        "timeout": project.timeout.unwrap_or(config.timeout),
+      }),
+      project.workers,
+    ),
+  };
+  if let (Some(map), Some(workers)) = (value.as_object_mut(), workers) {
+    map.insert("workers".into(), serde_json::json!(workers));
   }
+  value
 }
 
 fn root_dir(config: &TestConfig) -> String {
@@ -395,6 +442,14 @@ fn root_dir(config: &TestConfig) -> String {
 }
 
 // ── Suite tree ──
+
+fn suite_mode_str(mode: crate::model::SuiteMode) -> &'static str {
+  match mode {
+    crate::model::SuiteMode::Parallel => "parallel",
+    crate::model::SuiteMode::Serial => "serial",
+    crate::model::SuiteMode::Ordered => "default",
+  }
+}
 
 fn root_suite(config: &TestConfig, projects: &[ProjectPlan<'_>]) -> Suite {
   let root = Path::new(config.test_dir.as_deref().unwrap_or("."));
@@ -404,6 +459,7 @@ fn root_suite(config: &TestConfig, projects: &[ProjectPlan<'_>]) -> Suite {
     title_path: vec![String::new()],
     location: None,
     project: None,
+    mode: Some("default".to_string()),
     suites: projects.iter().map(|p| project_suite(root, config, p)).collect(),
     tests: Vec::new(),
   }
@@ -413,17 +469,25 @@ fn project_suite(root: &Path, config: &TestConfig, project: &ProjectPlan<'_>) ->
   // Playwright's root title is the empty string and every title path
   // starts with it, so a project's path is ["", "<project>"].
   let title_path = vec![String::new(), project.name.to_string()];
+  let default_mode = if project.config.fully_parallel {
+    "parallel"
+  } else {
+    "default"
+  };
   let mut suite = Suite {
     title: project.name.to_string(),
     kind: SuiteKind::Project,
     title_path: title_path.clone(),
     location: None,
     project: Some(full_project(config, project.project)),
+    mode: Some(default_mode.to_string()),
     suites: Vec::new(),
     tests: Vec::new(),
   };
   for file in file_nodes(project.plan) {
-    suite.suites.push(file.into_suite(root, project.name, &title_path));
+    suite
+      .suites
+      .push(file.into_suite(root, project.name, &title_path, default_mode));
   }
   suite
 }
@@ -435,12 +499,13 @@ fn project_suite(root: &Path, config: &TestConfig, project: &ProjectPlan<'_>) ->
 struct Node<'a> {
   title: String,
   file: &'a str,
+  mode: Option<crate::model::SuiteMode>,
   children: Vec<Node<'a>>,
   cases: Vec<&'a crate::model::TestCase>,
 }
 
 impl Node<'_> {
-  fn into_suite(self, root: &Path, project_name: &str, parent_path: &[String]) -> Suite {
+  fn into_suite(self, root: &Path, project_name: &str, parent_path: &[String], inherited_mode: &'static str) -> Suite {
     let mut title_path = parent_path.to_vec();
     title_path.push(self.title.clone());
     let location = Location {
@@ -453,15 +518,17 @@ impl Node<'_> {
     } else {
       SuiteKind::Describe
     };
+    let mode_str = self.mode.map_or(inherited_mode, suite_mode_str);
     Suite {
       title: self.title,
       kind,
       location: Some(location),
       project: None,
+      mode: Some(mode_str.to_string()),
       suites: self
         .children
         .into_iter()
-        .map(|child| child.into_suite(root, project_name, &title_path))
+        .map(|child| child.into_suite(root, project_name, &title_path, mode_str))
         .collect(),
       tests: self
         .cases
@@ -486,6 +553,7 @@ fn file_nodes(plan: &TestPlan) -> Vec<Node<'_>> {
       for describe in &describes {
         target = node_for(&mut target.children, describe, &suite.file);
       }
+      target.mode.get_or_insert(suite.mode);
       target.cases.push(test);
     }
   }
@@ -499,6 +567,7 @@ fn node_for<'a, 'p>(nodes: &'a mut Vec<Node<'p>>, title: &str, file: &'p str) ->
     nodes.push(Node {
       title: title.to_string(),
       file,
+      mode: None,
       children: Vec::new(),
       cases: Vec::new(),
     });
@@ -735,4 +804,108 @@ pub fn outcome_of(statuses: &[String], expected_status: &str) -> &'static str {
 #[must_use]
 pub fn ok_of(statuses: &[String], expected_status: &str) -> bool {
   outcome_of(statuses, expected_status) != "unexpected"
+}
+
+#[cfg(test)]
+mod tests {
+  use std::sync::Arc;
+
+  use super::*;
+  use crate::model::{Hooks, SuiteMode, TestCase, TestSuite};
+
+  fn dummy_case(file: &str, suite: Option<&str>, name: &str) -> TestCase {
+    TestCase {
+      id: TestId {
+        root_path: None,
+        repeat_each_index: 0,
+        file: file.into(),
+        suite: suite.map(str::to_string),
+        name: name.into(),
+        line: Some(1),
+        column: Some(1),
+      },
+      test_fn: Arc::new(|_| Box::pin(async { Ok(()) })),
+      fixture_requests: Vec::new(),
+      annotations: Vec::new(),
+      timeout: None,
+      retries: None,
+      expected_status: ExpectedStatus::Pass,
+      use_options: None,
+      metadata: None,
+    }
+  }
+
+  #[test]
+  fn full_project_exposes_workers_when_configured() {
+    let mut cfg = TestConfig::default();
+    assert!(full_project(&cfg, None).get("workers").is_none());
+
+    cfg.workers = Some(3);
+    assert_eq!(full_project(&cfg, None).get("workers"), Some(&serde_json::json!(3)));
+
+    let mut proj = ProjectConfig {
+      name: "chromium".into(),
+      ..ProjectConfig::default()
+    };
+    assert!(full_project(&cfg, Some(&proj)).get("workers").is_none());
+
+    proj.workers = Some(2);
+    assert_eq!(
+      full_project(&cfg, Some(&proj)).get("workers"),
+      Some(&serde_json::json!(2))
+    );
+  }
+
+  #[test]
+  fn suite_tree_records_execution_modes() {
+    let cfg = TestConfig::default();
+    let plan = TestPlan {
+      repetitions_expanded: false,
+      total_tests: 3,
+      shard: None,
+      suites: vec![
+        TestSuite {
+          name: "a.spec.ts::serial group".into(),
+          file: "a.spec.ts".into(),
+          tests: vec![dummy_case("a.spec.ts", Some("a.spec.ts::serial group"), "s1")],
+          hooks: Hooks::default(),
+          annotations: Vec::new(),
+          mode: SuiteMode::Serial,
+          serial_scope: None,
+        },
+        TestSuite {
+          name: "a.spec.ts::parallel group".into(),
+          file: "a.spec.ts".into(),
+          tests: vec![dummy_case("a.spec.ts", Some("a.spec.ts::parallel group"), "p1")],
+          hooks: Hooks::default(),
+          annotations: Vec::new(),
+          mode: SuiteMode::Parallel,
+          serial_scope: None,
+        },
+        TestSuite {
+          name: "a.spec.ts::default group".into(),
+          file: "a.spec.ts".into(),
+          tests: vec![dummy_case("a.spec.ts", Some("a.spec.ts::default group"), "d1")],
+          hooks: Hooks::default(),
+          annotations: Vec::new(),
+          mode: SuiteMode::Ordered,
+          serial_scope: None,
+        },
+      ],
+    };
+
+    let preamble = RunPreamble::build(
+      &cfg,
+      &[ProjectPlan {
+        name: "default",
+        config: &cfg,
+        project: None,
+        plan: &plan,
+      }],
+    );
+    let file_suite = &preamble.suite.suites[0].suites[0];
+    assert_eq!(file_suite.suites[0].mode.as_deref(), Some("serial"));
+    assert_eq!(file_suite.suites[1].mode.as_deref(), Some("parallel"));
+    assert_eq!(file_suite.suites[2].mode.as_deref(), Some("default"));
+  }
 }

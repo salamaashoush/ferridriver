@@ -1,6 +1,6 @@
 //! `BrowserContextOptions`, emulation, viewport, network, proxy, and highlight option types.
 
-use super::{EmulateMediaOptions, MediaOverride, RecordVideoOptions, ViewportConfig};
+use super::{ClientCertificate, EmulateMediaOptions, MediaOverride, RecordVideoOptions, ViewportConfig};
 
 // ── BrowserContextOptions ──────────────────────────────────────────────────
 
@@ -552,8 +552,10 @@ pub enum RecordHarMode {
 }
 
 /// Logical viewport dimensions for [`BrowserContextOptions::viewport`].
-/// Three states: `Default` (omit → browser default), `Null` (explicit
-/// null → opt out of viewport emulation), or `Size(w,h)`.
+/// Four states: `Default` (omit → browser default), `Null` (explicit
+/// null → opt out of viewport emulation), `Maximized` (`"maximized"` →
+/// opt out of fixed viewport and maximize the browser window, Playwright #43363),
+/// or `Size(w, h)`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ViewportOption {
   /// Field absent — default 1280x720.
@@ -561,8 +563,18 @@ pub enum ViewportOption {
   Default,
   /// Field explicitly `null` — opt out of fixed viewport.
   Null,
+  /// Field explicitly `"maximized"` — opt out of fixed viewport and maximize window.
+  Maximized,
   /// Concrete viewport size.
   Size { width: i64, height: i64 },
+}
+
+impl ViewportOption {
+  /// Returns `true` when the caller requested `viewport: "maximized"`.
+  #[must_use]
+  pub const fn is_maximized(&self) -> bool {
+    matches!(self, Self::Maximized)
+  }
 }
 
 impl From<(i64, i64)> for ViewportOption {
@@ -788,6 +800,16 @@ impl From<&StorageState> for StorageStateInput {
   }
 }
 
+/// Options for `browserContext.newPage(options?)`.
+///
+/// Mirrors Playwright's `browserContext.newPage({ background?: boolean })` (#44146).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NewPageOptions {
+  /// Open the page in a background tab without activating/focusing it.
+  pub background: bool,
+}
+
 /// Service-worker policy.
 /// `serviceWorkers: "allow" | "block"` — types.d.ts:22557.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -819,6 +841,16 @@ pub struct BrowserContextOptions {
   pub test_id_attribute: Option<String>,
   pub base_url: Option<String>,
   pub bypass_csp: Option<bool>,
+  /// Custom root CA certificates (inline PEM strings or paths to PEM files) to
+  /// trust. On Chromium launches, lowered to
+  /// `--ignore-certificate-errors-spki-list=<spki,...>`; also trusted by
+  /// context-bound [`crate::http_client::HttpClient`] requests.
+  pub ca_certs: Vec<String>,
+  /// Per-origin client TLS certificates for mutual TLS (`clientCertificates`).
+  /// Supported natively on [`crate::http_client::HttpClient`]; browser
+  /// protocols that cannot apply per-context mTLS natively return
+  /// [`crate::error::FerriError::Unsupported`].
+  pub client_certificates: Option<Vec<ClientCertificate>>,
   /// `null` → no emulation, the page follows the browser's own
   /// appearance; a value → apply it; absent → `light`, whatever the
   /// host's appearance, as in Playwright.
@@ -856,6 +888,9 @@ pub struct BrowserContextOptions {
   pub timezone_id: Option<String>,
   pub user_agent: Option<String>,
   pub viewport: ViewportOption,
+  /// Optional RFC 9421 Web Bot Auth configuration for signing outbound
+  /// requests to allowlisted origins.
+  pub web_bot_auth: Option<Box<crate::web_bot_auth::WebBotAuthConfig>>,
 }
 
 impl BrowserContextOptions {
@@ -868,7 +903,7 @@ impl BrowserContextOptions {
   #[must_use]
   pub fn resolved_viewport(&self) -> Option<ViewportConfig> {
     let (width, height) = match self.viewport {
-      ViewportOption::Null => return None,
+      ViewportOption::Null | ViewportOption::Maximized => return None,
       ViewportOption::Default => (
         crate::state::DEFAULT_VIEWPORT_WIDTH,
         crate::state::DEFAULT_VIEWPORT_HEIGHT,
@@ -905,6 +940,15 @@ impl BrowserContextOptions {
         .or_else(|| base.test_id_attribute.clone()),
       base_url: self.base_url.clone().or_else(|| base.base_url.clone()),
       bypass_csp: self.bypass_csp.or(base.bypass_csp),
+      ca_certs: if self.ca_certs.is_empty() {
+        base.ca_certs.clone()
+      } else {
+        self.ca_certs.clone()
+      },
+      client_certificates: self
+        .client_certificates
+        .clone()
+        .or_else(|| base.client_certificates.clone()),
       color_scheme: media(&self.color_scheme, &base.color_scheme),
       contrast: media(&self.contrast, &base.contrast),
       device_scale_factor: self.device_scale_factor.or(base.device_scale_factor),
@@ -943,6 +987,7 @@ impl BrowserContextOptions {
         ViewportOption::Default => base.viewport.clone(),
         ref own => own.clone(),
       },
+      web_bot_auth: self.web_bot_auth.clone().or_else(|| base.web_bot_auth.clone()),
     }
   }
 
@@ -1075,5 +1120,42 @@ impl From<&str> for HighlightStyle {
 impl From<String> for HighlightStyle {
   fn from(s: String) -> Self {
     Self::Css(s)
+  }
+}
+
+#[cfg(test)]
+mod viewport_option_tests {
+  use super::{BrowserContextOptions, NewPageOptions, ViewportOption};
+
+  #[test]
+  fn maximized_viewport_resolves_to_no_fixed_metrics_and_layers_cleanly() {
+    let opts = BrowserContextOptions {
+      viewport: ViewportOption::Maximized,
+      ..BrowserContextOptions::default()
+    };
+    assert!(opts.viewport.is_maximized());
+    assert!(opts.resolved_viewport().is_none());
+
+    let base = BrowserContextOptions {
+      viewport: ViewportOption::Size {
+        width: 800,
+        height: 600,
+      },
+      ..BrowserContextOptions::default()
+    };
+    assert_eq!(opts.layered_over(&base).viewport, ViewportOption::Maximized);
+    assert_eq!(
+      BrowserContextOptions::default().layered_over(&opts).viewport,
+      ViewportOption::Maximized
+    );
+  }
+
+  #[test]
+  fn new_page_options_defaults_to_foreground_and_deserializes_background() {
+    assert!(!NewPageOptions::default().background);
+    let parsed: NewPageOptions = serde_json::from_str(r#"{"background":true}"#).unwrap();
+    assert!(parsed.background);
+    let empty: NewPageOptions = serde_json::from_str("{}").unwrap();
+    assert!(!empty.background);
   }
 }

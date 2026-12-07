@@ -536,7 +536,8 @@ pub(crate) async fn run_on_session(
       | ferridriver_session::EventPayload::Pages { .. }
       | ferridriver_session::EventPayload::Recorded { .. }
       | ferridriver_session::EventPayload::RecorderMode { .. }
-      | ferridriver_session::EventPayload::Secret { .. } => {},
+      | ferridriver_session::EventPayload::Secret { .. }
+      | ferridriver_session::EventPayload::Evidence { .. } => {},
     })
     .await?;
 

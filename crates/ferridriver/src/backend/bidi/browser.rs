@@ -671,6 +671,30 @@ impl BidiBrowser {
     user_context_id: Option<&str>,
     viewport: Option<&crate::options::ViewportConfig>,
   ) -> Result<AnyPage> {
+    self
+      .new_page_with_options(
+        url,
+        user_context_id,
+        viewport,
+        crate::options::NewPageOptions::default(),
+      )
+      .await
+  }
+
+  /// Create a new page (tab) with [`crate::options::NewPageOptions`] and optionally navigate.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error when the `browsingContext.create` command fails or returns no context id, or
+  /// when waiting for the page to be ready, emulating `viewport`, or navigating to `url` fails,
+  /// including a timeout when that load takes longer than 30 seconds.
+  pub async fn new_page_with_options(
+    &self,
+    url: &str,
+    user_context_id: Option<&str>,
+    viewport: Option<&crate::options::ViewportConfig>,
+    options: crate::options::NewPageOptions,
+  ) -> Result<AnyPage> {
     let mut rx = self.session.transport.tap_events();
     self.create_ledger.begin_create();
     let created = self
@@ -679,7 +703,7 @@ impl BidiBrowser {
       .send(&ferridriver_bidi_proto::browsing_context::Create {
         kind: ferridriver_bidi_proto::browsing_context::CreateType::Window,
         reference_context: None,
-        background: None,
+        background: options.background.then_some(true),
         user_context: user_context_id,
       })
       .await

@@ -53,7 +53,7 @@ crate::bindings::macros::qjs_impl! {
   #[qjs(get, rename = "tracing")]
   #[must_use]
   pub fn tracing(&self) -> crate::bindings::tracing::TracingJs {
-    crate::bindings::tracing::TracingJs::new(Arc::clone(&self.inner))
+    crate::bindings::tracing::TracingJs::new(&self.inner)
   }
 
   /// `context.clock` — Playwright's fake-time controller. Exposed as a
@@ -62,6 +62,13 @@ crate::bindings::macros::qjs_impl! {
   #[must_use]
   pub fn clock(&self) -> crate::bindings::clock::ClockJs {
     crate::bindings::clock::ClockJs::new(Arc::clone(&self.inner))
+  }
+
+  /// `context.debugger` — Playwright 1.59 programmatic stepping debugger.
+  #[qjs(get, rename = "debugger")]
+  #[must_use]
+  pub fn debugger(&self) -> crate::bindings::debugger::DebuggerJs {
+    crate::bindings::debugger::DebuggerJs::new(self.inner.debugger())
   }
 
   /// `context.credentials` — the virtual WebAuthn authenticator.
@@ -820,7 +827,7 @@ crate::bindings::macros::qjs_impl! {
 
   // ── Page creation ──────────────────────────────────────────────────────
 
-  /// Playwright: `browser.newContext().newPage(): Promise<Page>` —
+  /// Playwright: `browserContext.newPage(options?: { background?: boolean }): Promise<Page>` —
   /// `/tmp/playwright/packages/playwright-core/types/types.d.ts` (on
   /// `BrowserContext`). Opens a new tab in this context; the returned
   /// [`crate::bindings::page::PageJs`] inherits the context's
@@ -829,16 +836,22 @@ crate::bindings::macros::qjs_impl! {
   ///
   /// # Errors
   ///
-  /// Rejects with the core error when the browser cannot open the page.
+  /// Rejects with a `TypeError` for malformed options or the core error when
+  /// the browser cannot open the page.
   #[qjs(rename = "newPage")]
   pub async fn new_page<'js>(
     &self,
     call_site: crate::bindings::CallSite,
     ctx: Ctx<'js>,
+    options: Opt<Value<'js>>,
   ) -> rquickjs::Result<Value<'js>> {
+    let opts = match options.0 {
+      Some(v) if !v.is_undefined() && !v.is_null() => serde_from_js::<ferridriver::options::NewPageOptions>(&ctx, v)?,
+      _ => ferridriver::options::NewPageOptions::default(),
+    };
     call_site
       .scope(async move {
-        let page = self.inner.new_page().await.into_js_with(&ctx)?;
+        let page = self.inner.new_page_with_options(opts).await.into_js_with(&ctx)?;
         let instance = crate::bindings::identity::page_object(&ctx, page)?;
         rquickjs::IntoJs::into_js(instance, &ctx)
       })
@@ -891,6 +904,7 @@ crate::bindings::macros::qjs_impl! {
     struct JsRecordVideoOptions {
       dir: String,
       size: Option<JsVideoSize>,
+      fps: Option<f64>,
     }
     #[derive(serde::Deserialize)]
     struct JsVideoSize {
@@ -905,6 +919,7 @@ crate::bindings::macros::qjs_impl! {
         width: crate::bindings::convert::f64_to_u32(s.width),
         height: crate::bindings::convert::f64_to_u32(s.height),
       }),
+      fps: parsed.fps.map(crate::bindings::convert::f64_to_u32),
     };
     self.inner.set_record_video(opts).await.into_js_with(&ctx)
   }

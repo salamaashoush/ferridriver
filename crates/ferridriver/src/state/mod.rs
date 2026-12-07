@@ -232,6 +232,8 @@ pub struct PageOpenPlan {
   pub browser: AnyBrowser,
   pub viewport: Option<crate::options::ViewportConfig>,
   pub browser_context_id: Option<String>,
+  /// True for the default context of a browser attached with `noDefaults: true`.
+  pub no_defaults: bool,
 }
 
 impl BrowserInstance {
@@ -349,6 +351,22 @@ pub(crate) enum Listing {
   Popup,
 }
 
+/// Initial window sizing policy for browser launches (`viewport: "maximized"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindowMode {
+  #[default]
+  Normal,
+  Maximized,
+}
+
+/// Default-context overrides policy (`connectOverCDP({ noDefaults })`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContextDefaultsPolicy {
+  #[default]
+  Apply,
+  Skip,
+}
+
 /// All browser state -- manages multiple Chrome instances, each with contexts and pages.
 pub struct BrowserState {
   instances: HashMap<String, BrowserInstance>,
@@ -417,12 +435,21 @@ pub struct BrowserState {
   pub user_data_dir: Option<String>,
   /// Default viewport for new pages.
   pub default_viewport: Option<crate::options::ViewportConfig>,
+  /// Whether launch should maximize the browser window (`--start-maximized`).
+  pub window_mode: WindowMode,
   /// Where a recording writes its loose trace files (Playwright's
   /// `browserType.launch({ tracesDir })`). Unset means a temporary
   /// directory that is discarded once the trace has been exported; a
   /// runner that wants its live traces readable while a test runs points
   /// this at a directory it serves.
   pub traces_dir: Option<std::path::PathBuf>,
+  /// Base directory for downloads on launched or attached browsers.
+  pub downloads_path: Option<std::path::PathBuf>,
+  /// Skip intrusive default overrides on existing default contexts
+  /// (`connectOverCDP({ noDefaults: true })`).
+  pub context_defaults_policy: ContextDefaultsPolicy,
+  /// Explicit host-colocation hint from `connectOverCDP({ isLocal })`.
+  pub is_local: Option<bool>,
   /// Per-context override of [`Self::traces_dir`], keyed by composite
   /// session key.
   ///
@@ -459,6 +486,9 @@ pub struct BrowserState {
   /// context must not disagree about what `getByTestId` reads. Absent
   /// until something overrides the process default.
   pub context_test_id_attribute: Arc<std::sync::Mutex<HashMap<String, TestIdAttributeSlot>>>,
+  /// Per-context programmatic debugger (`context.debugger`), shared by every
+  /// `ContextRef` clone with the same composite key.
+  pub context_debuggers: Arc<std::sync::Mutex<HashMap<String, Arc<crate::debugger::ContextDebugger>>>>,
   /// Per-context `recordVideo` configuration registry. Mirrors
   /// `context_events` above: sync `std::sync::Mutex` so the
   /// non-async setter (`ContextRef::set_record_video`) can write
@@ -659,12 +689,25 @@ impl BrowserState {
       headless: plan.headless,
       user_data_dir: plan.user_data_dir,
       default_viewport: plan.default_viewport,
+      window_mode: if plan.maximized_viewport {
+        WindowMode::Maximized
+      } else {
+        WindowMode::Normal
+      },
       traces_dir: plan.traces_dir,
+      downloads_path: plan.downloads_path,
+      context_defaults_policy: if plan.no_defaults {
+        ContextDefaultsPolicy::Skip
+      } else {
+        ContextDefaultsPolicy::Apply
+      },
+      is_local: plan.is_local,
       context_traces_dir: Arc::new(std::sync::Mutex::new(HashMap::default())),
       close_reason: None,
       context_events: Arc::new(std::sync::Mutex::new(HashMap::default())),
       context_closed: Arc::new(std::sync::Mutex::new(HashMap::default())),
       context_test_id_attribute: Arc::new(std::sync::Mutex::new(HashMap::default())),
+      context_debuggers: Arc::new(std::sync::Mutex::new(HashMap::default())),
       record_video: Arc::new(std::sync::Mutex::new(HashMap::default())),
       context_options: Arc::new(std::sync::Mutex::new(HashMap::default())),
       context_defaults: Arc::default(),
@@ -802,6 +845,20 @@ impl BrowserState {
   #[must_use]
   pub fn backend_kind(&self) -> BackendKind {
     self.backend_kind
+  }
+
+  /// Whether this browser runs on the same host filesystem as ferridriver.
+  ///
+  /// Mirrors Playwright's `connectOverCDP({ isLocal })` hint (Playwright 1.58):
+  /// an explicit `isLocal` value overrides the mode heuristic; otherwise local
+  /// launches and auto-connect default to `true` and remote connections default
+  /// to `false`.
+  #[must_use]
+  pub fn is_local(&self) -> bool {
+    if let Some(is_local) = self.is_local {
+      return is_local;
+    }
+    matches!(self.connect_mode, ConnectMode::Launch | ConnectMode::AutoConnect { .. })
   }
 
   pub(crate) fn browser_kind(&self) -> crate::options::BrowserKind {
@@ -1048,6 +1105,21 @@ impl BrowserState {
     )
   }
 
+  /// Look up (or lazily create) the shared programmatic debugger for a
+  /// context's composite key. See [`Self::context_debuggers`].
+  #[must_use]
+  pub fn get_or_create_context_debugger(&self, key: &str) -> Arc<crate::debugger::ContextDebugger> {
+    let mut map = match self.context_debuggers.lock() {
+      Ok(g) => g,
+      Err(poisoned) => poisoned.into_inner(),
+    };
+    Arc::clone(
+      map
+        .entry(key.to_string())
+        .or_insert_with(|| Arc::new(crate::debugger::ContextDebugger::new())),
+    )
+  }
+
   /// Record the reason given to `Browser::close({ reason })` so downstream
   /// `TargetClosed` errors can carry it through to consumers.
   pub fn set_close_reason(&mut self, reason: String) {
@@ -1099,6 +1171,7 @@ impl BrowserState {
       events: Arc::clone(&self.context_events),
       closed: Arc::clone(&self.context_closed),
       test_id_attribute: Arc::clone(&self.context_test_id_attribute),
+      debuggers: Arc::clone(&self.context_debuggers),
       pages: self.context_pages.clone(),
       known_instances: Arc::clone(&self.known_instances),
     }
@@ -1121,6 +1194,7 @@ pub(crate) struct ContextRegistries {
   events: Arc<std::sync::Mutex<HashMap<String, crate::events::ContextEventEmitter>>>,
   closed: Arc<std::sync::Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
   test_id_attribute: Arc<std::sync::Mutex<HashMap<String, TestIdAttributeSlot>>>,
+  debuggers: Arc<std::sync::Mutex<HashMap<String, Arc<crate::debugger::ContextDebugger>>>>,
   pages: ContextPages,
   known_instances: KnownInstances,
 }
@@ -1161,6 +1235,16 @@ impl ContextRegistries {
     let slot = Arc::new(std::sync::RwLock::new(None));
     map.insert(composite.to_string(), Arc::clone(&slot));
     slot
+  }
+
+  pub(crate) fn debugger(&self, composite: &str) -> Arc<crate::debugger::ContextDebugger> {
+    let mut map = self.debuggers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = map.get(composite) {
+      return Arc::clone(existing);
+    }
+    let debugger = Arc::new(crate::debugger::ContextDebugger::new());
+    map.insert(composite.to_string(), Arc::clone(&debugger));
+    debugger
   }
 
   pub(crate) fn pages(&self) -> ContextPages {

@@ -1009,6 +1009,7 @@ mod context;
 mod launch;
 #[cfg(test)]
 mod tests;
+mod tls;
 
 pub use action::{
   BrowserCloseOptions, CheckOptions, ClickOptions, ContextCloseOptions, DblClickOptions, DispatchEventOptions,
@@ -1019,8 +1020,8 @@ pub use action::{
 };
 pub use context::{
   BrowserContextOptions, FrameSelector, Geolocation, HighlightStyle, HttpCredentials, HttpCredentialsSend,
-  IndexedDbDatabase, IndexedDbIndex, IndexedDbRecord, IndexedDbStore, NameValue, NetworkConditions, OpfsEntry,
-  OpfsEntryKind, OriginState, ProxyConfig, RecordHarContent, RecordHarMode, RecordHarOptions, ScreenSize,
+  IndexedDbDatabase, IndexedDbIndex, IndexedDbRecord, IndexedDbStore, NameValue, NetworkConditions, NewPageOptions,
+  OpfsEntry, OpfsEntryKind, OriginState, ProxyConfig, RecordHarContent, RecordHarMode, RecordHarOptions, ScreenSize,
   ServiceWorkerPolicy, StorageState, StorageStateInput, StorageStateOptions, ViewportOption, WebStorageKind,
   matching_http_credentials,
 };
@@ -1028,6 +1029,11 @@ pub use launch::{
   AutoConnectOptions, BrowserKind, BrowserSelection, BrowserTypeOptions, ChromiumTransport, ConnectOptions,
   ConnectOverCdpOptions, GotoOptions, IgnoreDefaultArgs, InstanceOverrides, LaunchOptions,
   LaunchPersistentContextOptions, LaunchPlan, RecordVideoOptions, VideoSize, construct_url_with_base,
+};
+pub use tls::{
+  ClientCertificate, LoadedClientCertificate, append_chromium_spki_flag, chromium_spki_flag, extract_pem_certificates,
+  matching_client_certificate, reqwest_root_certificates, resolve_ca_certs_der, spki_list_from_ca_certs,
+  spki_sha256_from_der, spki_sha256_from_pem,
 };
 
 #[cfg(test)]

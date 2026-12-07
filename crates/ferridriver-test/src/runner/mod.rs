@@ -497,11 +497,18 @@ impl TestRunner {
       .config
       .projects
       .iter()
-      .map(|project| ProjectRun {
-        name: project.name.clone(),
-        config: Arc::new(self.config.merge_project(project)),
-        project: Some(project.clone()),
-        plan: self.project_plans.get(&project.name),
+      .map(|project| {
+        let mut config = self.config.merge_project(project);
+        if let Some(headless) = self.overrides.headless_override {
+          config.browser.headless = headless;
+          config.browser.headless_override = Some(headless);
+        }
+        ProjectRun {
+          name: project.name.clone(),
+          config: Arc::new(config),
+          project: Some(project.clone()),
+          plan: self.project_plans.get(&project.name),
+        }
       })
       .collect()
   }
@@ -719,12 +726,27 @@ impl TestRunner {
     self.execute_with_summary(plan, event_bus).await.exit_code
   }
 
-  /// Narrow `plan` by what the command line and the config asked for
-  /// (test ids, locations, shard, grep, tag), with ids computed under
-  /// `project`. Applied by every `execute`, and by the multi-project
-  /// orchestrator when it counts the run — a total that ignored `--grep`
-  /// reported more tests than ever ran.
-  fn apply_run_filters(&self, plan: &mut TestPlan, project: &str) -> Result<(), String> {
+  pub(super) fn no_tests_found_summary(event_bus: &EventBus) -> ExecuteSummary {
+    eprintln!("Error: No tests found");
+    if event_bus.has_subscribers() {
+      event_bus.emit(ReporterEvent::RunError {
+        error: Box::new(crate::model::TestFailure::msg("No tests found")),
+        worker_info: None,
+      });
+    }
+    ExecuteSummary {
+      exit_code: exit::FAILED,
+      ..Default::default()
+    }
+  }
+
+  fn pass_with_no_tests(&self) -> bool {
+    self.config.pass_with_no_tests || self.overrides.pass_with_no_tests
+  }
+
+  /// Apply every filter except `--shard` (test ids, positional files,
+  /// locations, grep, tag, ignored).
+  fn apply_non_shard_filters(&self, plan: &mut TestPlan, project: &str) {
     if !self.overrides.test_ids.is_empty() {
       crate::discovery::filter_by_test_ids(plan, project, &self.overrides.test_ids);
     }
@@ -737,17 +759,6 @@ impl TestRunner {
     }
     if !self.overrides.locations.is_empty() {
       crate::discovery::filter_by_locations(plan, &self.overrides.locations);
-    }
-    if let Some(shard_arg) = &self.overrides.shard {
-      shard::filter_by_shard(
-        plan,
-        &crate::model::ShardInfo {
-          current: shard_arg.current,
-          total: shard_arg.total,
-        },
-        project,
-        self.overrides.shard_assignment.as_ref(),
-      )?;
     }
     // Apply grep: CLI overrides take precedence, then config-level grep.
     let grep = self.overrides.grep.as_ref().or(self.config.config_grep.as_ref());
@@ -768,22 +779,50 @@ impl TestRunner {
     if self.ignored_mode == IgnoredMode::OnlyIgnored {
       crate::discovery::filter_by_ignored(plan);
     }
+  }
+
+  fn apply_shard_filter(&self, plan: &mut TestPlan, project: &str) -> Result<(), String> {
+    if let Some(shard_arg) = &self.overrides.shard {
+      shard::filter_by_shard(
+        plan,
+        &crate::model::ShardInfo {
+          current: shard_arg.current,
+          total: shard_arg.total,
+        },
+        project,
+        self.overrides.shard_assignment.as_ref(),
+      )?;
+    }
     Ok(())
   }
 
+  /// Narrow `plan` by what the command line and the config asked for
+  /// (test ids, locations, grep, tag, then shard), with ids computed under
+  /// `project`. Returns the number of matched tests BEFORE sharding so a
+  /// sharded run can tell "0 tests matched across all shards" apart from
+  /// "this specific shard received 0 tests".
+  fn apply_run_filters(&self, plan: &mut TestPlan, project: &str) -> Result<usize, String> {
+    self.apply_non_shard_filters(plan, project);
+    let matched_before_shard = plan.total_tests;
+    self.apply_shard_filter(plan, project)?;
+    Ok(matched_before_shard)
+  }
+
   /// Everything that decides which tests of `plan` run, in the order
-  /// `execute` applies it: the run filters, `repeatEach`, `.only` and
-  /// `--last-failed`. `--list` goes through exactly this, so what it
-  /// prints is what a run with the same flags executes.
-  fn select_tests(&self, plan: &mut TestPlan, project: &str) -> Result<(), String> {
-    self.apply_run_filters(plan, project)?;
-    plan.expand_repetitions(self.config.repeat_each);
+  /// `execute` applies it: the non-shard run filters, `.only`,
+  /// `--last-failed`, then `--shard` and `repeatEach`. Returns the number
+  /// of matched tests before sharding.
+  fn select_tests(&self, plan: &mut TestPlan, project: &str) -> Result<usize, String> {
+    self.apply_non_shard_filters(plan, project);
     crate::discovery::filter_by_only(plan);
     if self.overrides.last_failed {
       let rerun_path = self.config.output_dir.join("@rerun.txt");
       crate::discovery::filter_by_rerun(plan, &rerun_path);
     }
-    Ok(())
+    let matched_before_shard = plan.total_tests;
+    self.apply_shard_filter(plan, project)?;
+    plan.expand_repetitions(self.config.repeat_each);
+    Ok(matched_before_shard)
   }
 
   /// Core execution engine, returning the full per-run tally. `execute()` is
@@ -792,18 +831,23 @@ impl TestRunner {
   #[tracing::instrument(skip_all, fields(workers = self.config.worker_count(), tests = plan.total_tests))]
   pub async fn execute_with_summary(&self, mut plan: TestPlan, event_bus: EventBus) -> ExecuteSummary {
     let project = self.config.name.clone().unwrap_or_default();
-    if let Err(summary) = self.prepare_plan(&mut plan, &project) {
-      return summary;
-    }
+    let matched_before_shard = match self.prepare_plan(&mut plan, &project) {
+      Ok(matched) => matched,
+      Err(summary) => return summary,
+    };
 
     let total_tests = plan.total_tests;
     tracing::debug!(
       target: "ferridriver::runner",
       total_tests,
+      matched_before_shard,
       suites = plan.suites.len(),
       "test plan after filtering",
     );
     if total_tests == 0 {
+      if matched_before_shard == 0 && !self.pass_with_no_tests() && !self.suppress_run_boundary {
+        return Self::no_tests_found_summary(&event_bus);
+      }
       tracing::info!(target: "ferridriver::runner", "no tests found");
       return ExecuteSummary::default();
     }
@@ -1023,7 +1067,7 @@ impl TestRunner {
   ///
   /// Returns the summary of a run that cannot start: a filter that does
   /// not apply, or an `.only` that `--forbid-only` refuses.
-  fn prepare_plan(&self, plan: &mut TestPlan, project: &str) -> Result<(), ExecuteSummary> {
+  fn prepare_plan(&self, plan: &mut TestPlan, project: &str) -> Result<usize, ExecuteSummary> {
     let refused = |exit_code| ExecuteSummary {
       exit_code,
       ..Default::default()
@@ -1041,10 +1085,13 @@ impl TestRunner {
       }
     }
 
-    if let Err(message) = self.select_tests(plan, project) {
-      eprintln!("Error: {message}");
-      return Err(refused(exit::USAGE));
-    }
+    let matched_before_shard = match self.select_tests(plan, project) {
+      Ok(matched) => matched,
+      Err(message) => {
+        eprintln!("Error: {message}");
+        return Err(refused(exit::USAGE));
+      },
+    };
 
     // ── preserve_output: "never" — wipe output_dir at run start ──
     if self.config.preserve_output == "never" && !self.suppress_run_boundary {
@@ -1059,7 +1106,7 @@ impl TestRunner {
     if !self.suppress_run_boundary {
       crate::artifacts::sweep(&self.config.output_dir);
     }
-    Ok(())
+    Ok(matched_before_shard)
   }
 
   /// Validate the fixture graph the run's tests will resolve against.
@@ -1097,6 +1144,7 @@ impl TestRunner {
       // no output at all, the reason only reachable through RUST_LOG.
       event_bus.emit(ReporterEvent::RunError {
         error: Box::new(crate::model::TestFailure::msg(format!("Invalid fixtures: {e}"))),
+        worker_info: None,
       });
       return Err(ExecuteSummary {
         exit_code: exit::FAILED,
@@ -1139,6 +1187,7 @@ impl TestRunner {
         // and a report with no tests and this error beats a silent one.
         event_bus.emit(ReporterEvent::RunError {
           error: Box::new(crate::model::TestFailure::msg(format!("webServer start failed: {e}"))),
+          worker_info: None,
         });
         Err(ExecuteSummary {
           exit_code: exit::INFRASTRUCTURE,
@@ -1214,6 +1263,7 @@ impl TestRunner {
       failed = true;
       event_bus.emit(ReporterEvent::RunError {
         error: Box::new(err.context("global teardown failed")),
+        worker_info: None,
       });
     }
     if let Err(err) = global_pool.teardown_all().await {
@@ -1223,6 +1273,7 @@ impl TestRunner {
         error: Box::new(crate::model::TestFailure::msg(format!(
           "global fixture teardown failed: {err}"
         ))),
+        worker_info: None,
       });
     }
     failed
@@ -1267,6 +1318,7 @@ impl TestRunner {
         screenshot: None,
         error_context: None,
       }),
+      worker_info: None,
     });
     event_bus.emit(ReporterEvent::RunFinished {
       total: total_tests,
@@ -1460,7 +1512,7 @@ impl TestRunner {
     &self,
     cx: ResultCollection<'_>,
     mut result_rx: mpsc::Receiver<WorkerTestResult>,
-    worker_handles: &mut Vec<tokio::task::JoinHandle<ferridriver::Result<()>>>,
+    worker_handles: &mut Vec<tokio::task::JoinHandle<Result<(), WorkerExitError>>>,
   ) -> AttemptHistory {
     let ResultCollection {
       dispatcher,
@@ -1657,25 +1709,43 @@ fn record_attempt(
   }
 }
 
+/// Worker exit failure carrying the originating worker's [`api::WorkerInfo`]
+/// so `Reporter.onError(error, workerInfo)` receives it.
+struct WorkerExitError {
+  worker_info: crate::reporter::api::WorkerInfo,
+  error: ferridriver::FerriError,
+}
+
 /// Wait for every worker to finish. Returns whether any failed to clean
-/// up, each failure reported on `event_bus` as a run error.
+/// up, each failure reported on `event_bus` as a run error with the
+/// originating worker's `WorkerInfo` when available.
 async fn join_workers(
-  worker_handles: Vec<tokio::task::JoinHandle<ferridriver::Result<()>>>,
+  worker_handles: Vec<tokio::task::JoinHandle<Result<(), WorkerExitError>>>,
   event_bus: &EventBus,
 ) -> bool {
   let mut infrastructure_failed = false;
   for handle in worker_handles {
-    let outcome = handle
-      .await
-      .map_err(|error| error.to_string())
-      .and_then(|result| result.map_err(|error| error.to_string()));
-    if let Err(error) = outcome {
-      infrastructure_failed = true;
-      event_bus.emit(ReporterEvent::RunError {
-        error: Box::new(crate::model::TestFailure::msg(format!(
-          "worker cleanup failed: {error}"
-        ))),
-      });
+    match handle.await {
+      Ok(Ok(())) => {},
+      Ok(Err(worker_err)) => {
+        infrastructure_failed = true;
+        event_bus.emit(ReporterEvent::RunError {
+          error: Box::new(crate::model::TestFailure::msg(format!(
+            "worker cleanup failed: {}",
+            worker_err.error
+          ))),
+          worker_info: Some(Box::new(worker_err.worker_info)),
+        });
+      },
+      Err(join_err) => {
+        infrastructure_failed = true;
+        event_bus.emit(ReporterEvent::RunError {
+          error: Box::new(crate::model::TestFailure::msg(format!(
+            "worker cleanup failed: {join_err}"
+          ))),
+          worker_info: None,
+        });
+      },
     }
   }
   infrastructure_failed
@@ -1823,7 +1893,7 @@ struct WorkerSpawner {
 }
 
 impl WorkerSpawner {
-  fn spawn(&self, place: crate::dispatcher::RosterPlace) -> tokio::task::JoinHandle<ferridriver::Result<()>> {
+  fn spawn(&self, place: crate::dispatcher::RosterPlace) -> tokio::task::JoinHandle<Result<(), WorkerExitError>> {
     let config = Arc::clone(&self.config);
     let event_bus = self.event_bus.clone();
     let live_traces = self.live_traces;
@@ -1886,13 +1956,17 @@ impl WorkerSpawner {
           Arc::clone(&stop_flag),
           pending,
         ))
-        .await?;
+        .await
+        .map_err(|error| WorkerExitError {
+          worker_info: crate::reporter::api::worker_info(id, lease.index(), &config),
+          error,
+        })?;
         pending = exit.pending;
         if (pending.is_none() && !exit.restart) || stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
           break;
         }
       }
-      Ok::<(), ferridriver::FerriError>(())
+      Ok::<(), WorkerExitError>(())
     })
   }
 }

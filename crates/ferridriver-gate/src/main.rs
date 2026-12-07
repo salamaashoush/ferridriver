@@ -373,6 +373,8 @@ fn suite_jobs(plan: &GatePlan<'_>) -> Vec<Job> {
         "target/debug/ferridriver",
         "bdd",
         "tests/features/",
+        "--project",
+        "chromium",
         "--headless",
         "--workers",
         &worker_count,

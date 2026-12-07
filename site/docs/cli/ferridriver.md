@@ -1,6 +1,6 @@
 ---
 title: ferridriver CLI
-description: Complete command-line reference for all 17 ferridriver subcommands, global flags, shared runner and browser options, exit codes, and environment variables.
+description: Complete command-line reference for all 19 ferridriver subcommands, global flags, shared runner and browser options, exit codes, and environment variables.
 ---
 
 # `ferridriver`
@@ -32,6 +32,7 @@ ferridriver [GLOBAL FLAGS] <SUBCOMMAND> [ARGS]
 | `ferridriver merge-reports` | — | Merge sharded `blob` zips or `stream` `.jsonl` files into one combined report |
 | `ferridriver upgrade` | — | Upgrade or switch channels (`--stable`, `--canary`, `--tag`) on the `ferridriver` binary |
 | `ferridriver completions` | — | Generate shell completion scripts (`bash`, `zsh`, `fish`, `powershell`, `elvish`) |
+| `ferridriver worker` | — | Run a long-lived worker daemon with a warm browser pool and QuickJS bytecode cache |
 
 ## Global flags
 
@@ -48,7 +49,7 @@ These flags are accepted before or after any subcommand:
 
 ### Configuration flags (per-command)
 
-The **11 config-reading commands** (`mcp`, `test`, `bdd`, `rust-test`, `run`, `session`, `config`, `doctor`, `ext`, `trace`, and `merge-reports`) also accept:
+The config-reading commands (`mcp`, `test`, `bdd`, `rust-test`, `run`, `session`, `config`, `doctor`, `ext`, `trace`, `audit`, `merge-reports`, and `worker`) also accept:
 
 ```text
 -c, --config PATH          Explicit config file (TOML/YAML/JSON/TS) layered on top of discovered config
@@ -97,8 +98,8 @@ Shared by `test` and `bdd`:
                            `ctrf`, `perfetto`, `allure`, `rerun`, `cucumber-json`, `messages`, `stream`;
                            optional target `junit=results.xml`, repeatable)
 --add-reporter SPEC        Append a reporter to configured reporters (repeatable)
---watch                    Re-run on file changes (interactive TUI on a TTY)
---ui [--ui-port N]         Launch the embedded Playwright UI-mode web app
+--watch                    Re-run on file changes (interactive split-pane Ratatui TUI on a TTY)
+--ui [--ui-port N]         Launch the interactive Web UI workbench (Inspector, Speedboard, Timeline, traces)
 --debug [start|fail]       Pause execution and publish the live browser as a scriptable session
                            (bare `--debug` defaults to `start`; forces 1 worker)
 ```
@@ -106,7 +107,8 @@ Shared by `test` and `bdd`:
 ## `ferridriver init`
 
 ```text
-ferridriver init [DIR] [--rust | [--ts] [--bdd]] [--config-format toml|yaml|json] [--force]
+ferridriver init [DIR] [--rust | [--ts] [--bdd]] [--agents [claude|cursor|codex|all]]
+                 [--config-format toml|yaml|json] [--force]
 ```
 
 Scaffolds a ready-to-run project in `DIR` (defaults to the current directory):
@@ -114,6 +116,7 @@ Scaffolds a ready-to-run project in `DIR` (defaults to the current directory):
 - **`--rust`**: writes `tests/e2e.rs` (`#[ferritest]` + `ferridriver_test::main!()`) and `ferridriver.toml`, and prints the `Cargo.toml` snippet. Auto-selected when `Cargo.toml` is present unless `--ts` or `--bdd` is passed; conflicts with `--ts` and `--bdd`.
 - **`--ts`** (alias `--js`): writes `ferridriver.toml`, `tests/example.spec.ts`, `tests/tsconfig.json`, and bundled `@ferridriver/*` `.d.ts` declarations (default when no `Cargo.toml` is present). Can be combined with `--bdd`.
 - **`--bdd`**: scaffolds `tests/features/example.feature` and `tests/steps/example.ts` for `ferridriver bdd`, along with `ferridriver.toml`, `tests/example.spec.ts`, `tests/tsconfig.json`, and bundled `@ferridriver/*` types. Can be combined with `--ts`.
+- **`--agents [TARGETS]`**: scaffolds Planner, Generator, and Healer agent definitions wired to Ferridriver's MCP workflow (`snapshot(interactive_only=true)`, `run_script(code_language="ts")`, offline `diagnostics(type="trace_inspect")`, and `ferridriver test`). Accepts `claude` (`.claude/agents/ferridriver-{planner,generator,healer}.md`), `cursor` (`.cursor/rules/ferridriver-agents.mdc`), `codex` (`AGENTS.ferridriver.md`), `all`, or a comma-separated list (for example `--agents claude,cursor`). Passing bare `--agents` defaults to `all`. Existing files are never overwritten unless `--force` is passed.
 - **`--force`**: overwrite existing files instead of skipping them.
 
 ## `ferridriver mcp`
@@ -175,7 +178,7 @@ Runs Rust `#[ferritest]` harness binaries and standard Cargo tests via `cargo ne
 
 - `--debug [start|fail]` pauses a `#[ferritest]` harness binary and publishes its live browser as a session (requires linking `ferridriver-script` in dev-dependencies).
 - `--watch` re-runs on `.rs`, `ferridriver.toml`, or `Cargo.toml` edits.
-- `--ui` launches the embedded Playwright UI-mode app streaming live results from `cargo test` over a Unix socket.
+- `--ui` launches the interactive [Web UI workbench](/test-runner/ui-mode) (Inspector, Speedboard, Timeline, visual diffing, and embedded traces) streaming live results from `cargo test` over a Unix socket.
 
 ## `ferridriver run`
 
@@ -331,6 +334,21 @@ ferridriver completions bash >> ~/.bashrc
 ferridriver completions fish > ~/.config/fish/completions/ferridriver.fish
 ```
 
+## `ferridriver worker`
+
+```text
+ferridriver worker [--stdio | --listen ADDR] [--token SECRET]
+                   [--max-browsers N] [--max-runs N] [--max-rss-mb MB]
+                   [--idle-timeout SECS] [--exit-with-stdin]
+                   [CONFIG FLAGS]
+```
+
+Runs a long-lived worker daemon that keeps pre-warmed browser processes keyed by launch fingerprint alongside a content-addressed QuickJS bytecode cache. Each job executes in a fresh ephemeral `BrowserContext` that is unconditionally closed on completion (recycling the parent browser on close timeout, crash, run-count cap, RSS ceiling, or idle TTL).
+
+Speaks UTF-8 JSON frames delimited by a single NUL (`\x00`) byte (up to 64 MiB per frame) over `--stdio` (default) or `--listen <host:port | unix:///path>`. Binding a non-loopback `--listen` address requires `--token` (or `FERRIDRIVER_WORKER_TOKEN`), presented via an initial `worker.auth` command.
+
+Supported verbs: `worker.ping`, `worker.stats`, `worker.run_script`, `worker.audit`, `worker.heap_check`, `worker.recycle`, and `worker.shutdown`.
+
 ## Exit status of `test` and `bdd`
 
 | Status | Meaning |
@@ -358,6 +376,7 @@ See [Reporters](/test-runner/reporters) for the full reporter catalog and config
 | `FERRIDRIVER_BROWSER_TOKEN` | Bearer token for `ferridriver browser serve`. |
 | `FERRIDRIVER_BROWSER_PROXY` | Upstream proxy URL (with optional credentials) for `ferridriver browser serve`. |
 | `FERRIDRIVER_SESSION_TOKEN` | Bearer token for TCP `ferridriver session open --host ...`. |
+| `FERRIDRIVER_WORKER_TOKEN` | Shared secret for `ferridriver worker --listen ...`. |
 | `LADYBIRD_PATH` | Path to the Ladybird executable (its `WebDriver` binary must sit beside it). |
 | `LIGHTPANDA_PATH` | Path to the Lightpanda executable. |
 | `FERRIDRIVER_INSTALL_DIR` | Target directory for `install.sh`. |

@@ -142,8 +142,76 @@ The active policy follows the running handler: nested tool calls and concurrent 
 ### What `allow.net` does not cover
 
 :::warning Scope of `allow.net`
-`allow.net` governs runner-side HTTP via `ctx.request` and `ctx.fetch` only. Browser navigation via `page` and `context` is deliberately ungated so automation tools can navigate freely. Handler contexts do expose `ctx.fs`, and there is no per-tool `allow.fs` capability because filesystem permissions are configured realm-wide via `[scripting.permissions]` in `ferridriver.toml`.
+`allow.net` governs runner-side HTTP via `ctx.request` and `ctx.fetch` only. To restrict browser navigations, configure `[browser.policy]` below. Handler contexts do expose `ctx.fs`, and there is no per-tool `allow.fs` capability because filesystem permissions are configured realm-wide via `[scripting.permissions]` in `ferridriver.toml`.
 :::
+
+## Browser navigation egress policy (`[browser.policy]`)
+
+Configure `[browser.policy]` (or `[mcp.browser.policy]` for MCP-only overrides) in `ferridriver.toml` to restrict which URLs the browser may navigate to via MCP `navigate` and `page(action = "new")`:
+
+```toml title="ferridriver.toml"
+[browser.policy]
+allowNavigate = ["example.com", "*.example.com", "api.partner.io:8443"]
+denyNavigate = ["admin.example.com"]
+blockPrivateNetworks = true
+allowSchemes = ["http", "https"]
+```
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `allowNavigate` | `[]` | Exact hosts, subdomain wildcards (`*.example.com`), `host:port`, or URL/path globs. Empty allows all non-denied hosts. |
+| `denyNavigate` | `[]` | Patterns that are always rejected. Takes precedence over `allowNavigate`. |
+| `blockPrivateNetworks` | `false` | Blocks loopback (`127.0.0.0/8`, `::1`), RFC 1918, CGNAT (`100.64.0.0/10`), link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), IPv6 ULA (`fc00::/7`), IPv4-mapped IPv6 (`::ffff:0:0/96`), NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`), and `localhost` / `*.localhost`. Performs async DNS resolution to defend against DNS rebinding. |
+| `allowSchemes` | `["http", "https"]` | Permitted URL schemes (`about:blank` is always allowed for initial blank tab creation). |
+
+## Origin-scoped blind secret injection (`[secrets.scoped]` and `secrets.fill`)
+
+To fill credentials into web pages without exposing plaintext values to scripts or LLM context, declare origin-scoped secrets under `[secrets.scoped.<NAME>]`:
+
+```toml title="ferridriver.toml"
+[secrets.scoped.APP_PASSWORD]
+env = "APP_PASSWORD"
+origins = ["https://app.example.com", "https://*.example.com"]
+```
+
+Inside `run_script`, the `secrets` global exposes two safe methods:
+
+- **`await secrets.fill(selector, name)`** — verifies that `page.url()` matches one of the secret's `origins`, confirms the target element is not inside a cross-origin iframe (checking the element's owning frame origin as well), and fills the element without returning plaintext.
+- **`secrets.list()`** — returns `{ name, origins }[]` metadata only (never secret values).
+
+Every resolved scoped secret value is automatically registered with the output redactor so console logs, errors, and MCP responses never leak plaintext.
+
+## RFC 9421 Web Bot Auth signing (`[webBotAuth]`)
+
+To authenticate automated traffic cryptographically with Ed25519 HTTP Message Signatures (RFC 9421 / Web Bot Auth) without relying on static IP allowlists or shared bypass secrets, configure `[webBotAuth]` in `ferridriver.toml`:
+
+```toml title="ferridriver.toml"
+[webBotAuth]
+enabled = true
+signatureAgent = "https://agent.example.com/.well-known/http-message-signatures-directory"
+privateKeyEnv = "WEB_BOT_AUTH_PRIVATE_KEY"
+label = "sig1"
+tag = "web-bot-auth"
+validitySecs = 300
+origins = ["https://app.example.com", "https://*.example.com"]
+```
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `enabled` | `false` | Enables RFC 9421 signing for matching outbound requests. |
+| `signatureAgent` | required | HTTPS URL of the agent's public key directory (`/.well-known/http-message-signatures-directory`), emitted as an RFC 8941 quoted string in `Signature-Agent`. |
+| `keyId` | derived | Optional `keyid` override. Defaults to the RFC 7638 SHA-256 JWK thumbprint of the Ed25519 public key. |
+| `privateKeyEnv` | — | Environment variable holding a PKCS#8 PEM private key or raw 32-byte base64url Ed25519 seed (mutually exclusive with `privateKeyPath` and `privateKeyPem`). |
+| `privateKeyPath` | — | Path to a PKCS#8 PEM private key file. |
+| `privateKeyPem` | — | Inline PKCS#8 PEM private key (intended for ephemeral/local tests; redacted from debug output). |
+| `label` | `"sig1"` | RFC 9421 signature dictionary label. |
+| `tag` | `"web-bot-auth"` | RFC 9421 `tag` parameter. |
+| `validitySecs` | `300` | Signature lifetime in seconds (`expires = created + validitySecs`, maximum `3600`). |
+| `includeMethod` | `false` | Also cover `"@method"` in the signature base alongside `"@authority"` and `"signature-agent"`. |
+| `includePath` | `false` | Also cover `"@path"` in the signature base. |
+| `origins` | `[]` | Allowlisted RFC 6454 origin patterns. Empty signs nothing (fail-closed). |
+
+Outbound `HttpClient` requests receive fresh `Signature-Agent`, `Signature-Input`, and `Signature` headers only when the request origin matches `origins`. Non-allowlisted third-party origins never receive signatures, and cross-origin redirects off the allowlist strip all signature headers before following the redirect.
 
 ## Auditing loaded capabilities
 

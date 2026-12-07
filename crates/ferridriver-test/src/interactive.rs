@@ -14,15 +14,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Watch mode command from keyboard input.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchCommand {
   /// Run all tests ('a').
   RunAll,
   /// Run only previously failed tests ('f').
   RunFailed,
-  /// Re-run with current filter (Enter).
+  /// Re-run with current filter ('r' or Enter when no test is selected).
   Rerun,
-  /// Enter filter mode, then apply pattern ('p' -> type -> Enter).
+  /// Run a single selected test by execution key or name (Enter).
+  RunTest(String),
+  /// Enter filter mode, then apply pattern ('/' or 'p' -> type -> Enter).
   FilterByName(String),
   /// Quit watch mode ('q').
   Quit,

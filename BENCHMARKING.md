@@ -192,6 +192,29 @@ Absent those, the honest summary is: faster on most synchronous
 content/locator/evaluate operations (~2-3x in local runs), at parity on
 screenshots, and slower on network navigation. Ship that, not a round number.
 
+## Whole-suite A/B/C, 2026-12-07 (macOS arm64, Playwright 1.65.2 Node vs Bun)
+
+`PW_RUNTIME=both scripts/bench-vs-playwright.sh`, ferridriver `1aa1e2a9`
+`release-fast` on cdp-pipe vs Playwright 1.65.2 running under both Node.js
+v24.22.3 and Bun 1.4.5 (`bun --bun`), all three driving Playwright's
+`chromium_headless_shell-1255`, workers=4, `fullyParallel` on every runner,
+n=5 interleaved runs after one discarded warmup, `contextPrewarm` at its
+default (0).
+
+| workload | ferridriver | Playwright 1.65 (Bun) | Playwright 1.65 (Node) | vs Bun (median) | vs Node (median) |
+|---|---|---|---|---|---|
+| F. 96 tests, no fixtures | 26ms | 313ms | 630ms | **12.04x** | **24.23x** |
+| E. 96 tests, `{ page }`, empty body | 884ms | 1183ms | 1527ms | **1.34x** | **1.73x** |
+| D. 96 hermetic DOM tests | 1337ms | 1861ms | 2214ms | **1.39x** | **1.66x** |
+
+Every sample sat within 1% of its median (`dom`: `[1338, 1338, 1337, 1337, 1337]`).
+Bun cuts Playwright's runner startup in half (`630ms -> 313ms` on workload F,
+and `~345ms` off browser workloads E and D), but ferridriver remains
+**12.0x faster** on pure runner dispatch, **1.34x faster** on empty
+context+page creation, and **1.39x faster** on hermetic DOM suites (**1.50x**
+on isolated `D - E` DOM/protocol work: `453ms` vs `678ms` on Bun and `687ms` on
+Node, after cutting total CDP commands on `dom` by 39.5% from `3,650` to `2,210`).
+
 ## Whole-suite A/B, 2026-10-17 (macOS 27, M5 Max 18-core, 48GB)
 
 `scripts/bench-vs-playwright.sh`, ferridriver `2c813d61` `release-fast` on

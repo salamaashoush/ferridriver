@@ -87,7 +87,14 @@ impl BidiPage {
       cookie_obj["sameSite"] = json!(ss.as_str().to_lowercase());
     }
 
-    let params = json!({"cookie": cookie_obj, "partition": self.cookie_partition()});
+    let mut partition = self.cookie_partition();
+    if let Some(ref pk) = cookie.partition_key
+      && let Some(obj) = partition.as_object_mut()
+    {
+      obj.insert("sourceOrigin".to_string(), json!(pk));
+    }
+
+    let params = json!({"cookie": cookie_obj, "partition": partition});
     if self.session.try_command("storage.setCookie", params).await?.is_none() {
       return self.session.classic_page(&self.context_id)?.set_cookie(cookie).await;
     }
@@ -192,7 +199,9 @@ impl BidiPage {
     self.store_network_options(opts);
 
     let mut tasks: Vec<(&'static str, BoxFuture<'_, Result<()>>)> = Vec::with_capacity(13);
-    if let Some(vp) = opts.resolved_viewport() {
+    if opts.viewport.is_maximized() {
+      tasks.push(("viewport", Box::pin(async move { self.maximize_window().await })));
+    } else if let Some(vp) = opts.resolved_viewport() {
       tasks.push(("viewport", Box::pin(async move { self.emulate_viewport(&vp).await })));
     }
     // Playwright drives the same pair from `doUpdateDefaultViewport`
@@ -432,6 +441,55 @@ impl BidiPage {
       network.proxy = proxy;
     }
     std::future::ready(Ok(()))
+  }
+
+  /// Clear fixed viewport override and maximize this browsing context's client
+  /// window via `browser.setClientWindowState` (`viewport: "maximized"`, #43363).
+  async fn maximize_window(&self) -> Result<()> {
+    let _ = self
+      .cmd(
+        "browsingContext.setViewport",
+        json!({ "context": &*self.context_id, "viewport": null }),
+      )
+      .await;
+    if let Ok(mut slot) = self.emulated_viewport.lock() {
+      *slot = None;
+    }
+    let client_window = self
+      .cmd(
+        "browsingContext.getTree",
+        json!({ "root": &*self.context_id, "maxDepth": 0 }),
+      )
+      .await
+      .ok()
+      .and_then(|v| {
+        v.pointer("/contexts/0/clientWindow")
+          .and_then(serde_json::Value::as_str)
+          .map(str::to_owned)
+      });
+    let client_window = match client_window {
+      Some(id) => Some(id),
+      None => self
+        .cmd("browser.getClientWindows", json!({}))
+        .await
+        .ok()
+        .and_then(|v| {
+          v.pointer("/clientWindows/0/clientWindow")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+        }),
+    };
+    if let Some(window_id) = client_window
+      && let Err(e) = self
+        .cmd(
+          "browser.setClientWindowState",
+          json!({ "clientWindow": window_id, "state": "maximized" }),
+        )
+        .await
+    {
+      tracing::debug!("could not maximize BiDi client window for viewport='maximized': {e}");
+    }
+    Ok(())
   }
 
   /// # Errors

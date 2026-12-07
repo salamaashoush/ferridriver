@@ -674,10 +674,10 @@ pub async fn run_ts_tests_with(mut config: TestConfig, overrides: CliOverrides) 
     Ok(Some(built)) => built,
     Ok(None) => {
       eprintln!(
-        "no test files found (testMatch: {:?}, scriptMatch: {:?})",
+        "Error: No tests found (testMatch: {:?}, scriptMatch: {:?})",
         config.test_match, config.script_match
       );
-      return i32::from(!overrides.pass_with_no_tests);
+      return i32::from(!(overrides.pass_with_no_tests || config.pass_with_no_tests));
     },
     Err(e) => {
       eprintln!("{e}");

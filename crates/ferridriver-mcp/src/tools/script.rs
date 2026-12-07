@@ -36,21 +36,23 @@ pub struct RunScriptParams {
     `fs` (Node's `node:fs`: readFileSync/writeFileSync/readdirSync/existsSync plus `promises`), \
     `artifacts` (write/writeBytes/read/readBytes/list/exists/remove — dedicated output dir for \
     screenshots, PDFs, traces; scoped to the configured artifacts_root), \
+    `secrets` (fill(selector, name) for origin-scoped blind secret injection and list() for \
+    configured secret metadata without values), \
     `page` / `context` / `request` (live browser bindings). \
     Do NOT interpolate caller-controlled data into this string; pass it via `args` instead."
   )]
   pub source: Option<String>,
 
   #[schemars(
-    description = "Path to a script file, relative to the configured script_root. Accepts \
-    `.js`/`.mjs` and `.ts`/`.tsx`/`.mts`/`.cts`. Mutually exclusive with `source`. Lets the LLM \
-    iterate on a saved script by editing the file and re-invoking `run_script` without re-sending \
-    the full source. A TypeScript file, or any file with top-level `import`/`export`, is bundled \
-    + transpiled and run as an ES module: top-level `await` works and the result is the module's \
-    `default` export (use `export default <value>`); a plain `.js` file keeps the `return <value>` \
-    convention. Imports are resolved off disk. The path itself resolves against script_root: \
-    absolute paths, `..` components, and symlinks escaping the root are rejected. Error line \
-    numbers are remapped to the original source."
+    description = "Path to a script file, relative to the configured script_root (or an absolute \
+    path in `standard` sandbox mode). Accepts `.js`/`.mjs` and `.ts`/`.tsx`/`.mts`/`.cts`. \
+    Mutually exclusive with `source`. Lets the LLM iterate on a saved script by editing the file \
+    and re-invoking `run_script` without re-sending the full source. A TypeScript file, or any \
+    file with top-level `import`/`export`, is bundled + transpiled and run as an ES module: \
+    top-level `await` works and the result is the module's `default` export (use `export default \
+    <value>`); a plain `.js` file keeps the `return <value>` convention. Imports are resolved off \
+    disk. Under `--sandbox strict`, paths outside `script_root`, `..` components, and symlinks \
+    escaping `script_root` are rejected. Error line numbers are remapped to the original source."
   )]
   pub path: Option<String>,
 
@@ -220,6 +222,7 @@ impl McpServer {
     `fs` (Node's `node:fs`, including `fs.promises`), \
     `artifacts` (write/writeBytes/read/readBytes/list/exists/remove, dedicated output dir for \
     screenshots / PDFs / traces; pair with `page.screenshot()` or `page.pdf()` to save bytes), \
+    `secrets` (blind origin-scoped `secrets.fill(selector, name)` and metadata-only `secrets.list()`), \
     `page` / `context` / `request` (live browser bindings). \
     The session VM persists between calls (same `globalThis` + `vars`), but `page.on(...)` \
     listeners only execute while a script is actively running — events arriving between calls \
@@ -285,25 +288,9 @@ impl McpServer {
       // `return` yields the result); only file paths are bundled.
       (Some(src), None) => (src.to_string(), None),
       (None, Some(rel)) => {
-        // Resolved the way `fs` resolves: relative to the script root,
-        // absolute as written.
-        let joined = if std::path::Path::new(rel).is_absolute() {
-          std::path::PathBuf::from(rel)
-        } else {
-          script_root.join(rel)
-        };
-        let resolved = std::fs::canonicalize(&joined)
-          .map_err(|e| McpServer::err(format!("run_script path {}: {e}", joined.display())))?;
-        match resolved.extension().and_then(|e| e.to_str()) {
-          Some("js" | "mjs" | "ts" | "tsx" | "mts" | "cts") => {},
-          _ => {
-            return Err(McpServer::err(
-              "run_script `path` must point at a .js/.mjs/.ts/.tsx/.mts/.cts file",
-            ));
-          },
-        }
-        let src = std::fs::read_to_string(&resolved)
-          .map_err(|e| McpServer::err(format!("run_script read {}: {e}", resolved.display())))?;
+        let resolved = resolve_script_path(&script_root, rel, self.config.strict_sandbox())?;
+        let src =
+          std::fs::read_to_string(&resolved).map_err(|e| McpServer::err(format!("run_script read '{rel}': {e}")))?;
         let entry = (ferridriver_script::is_typescript_path(&resolved)
           || ferridriver_script::source_is_es_module(&src))
         .then_some(resolved);
@@ -410,7 +397,7 @@ impl McpServer {
     let mut value = serde_json::to_value(&output).map_err(|e| McpServer::err(format!("serialize result: {e}")))?;
     // The engine already redacted the console, the value and the error; this
     // covers what the tool added around them (the page URL and title).
-    self.secrets.redact_json(&mut value);
+    self.redact_json(&mut value);
     let json = serde_json::to_string_pretty(&value).map_err(|e| McpServer::err(format!("serialize result: {e}")))?;
 
     // Build the return: one JSON text block is the mechanical payload the
@@ -420,13 +407,13 @@ impl McpServer {
     // Ahead of it, the same run as titled sections — the shape an agent reads
     // without parsing. Cheap to skip past, and it is what carries the page
     // the session is now on into a skimmed reading.
-    let sections = self.run_script_sections(
+    let sections = self.redact_str(&self.run_script_sections(
       result,
       &code,
       p.code_language.as_deref(),
       tabs.as_deref(),
       page_state.as_ref(),
-    );
+    ));
     if !sections.is_empty() {
       contents.insert(0, ContentBlock::text(sections));
     }
@@ -454,5 +441,172 @@ impl McpServer {
     };
     out.structured_content = Some(value);
     Ok(out)
+  }
+}
+
+/// Resolve and validate a `run_script` `path` argument.
+///
+/// In `standard` mode (`strict == false`), relative paths resolve against
+/// `script_root` and absolute paths are accepted as written.
+///
+/// In `strict` mode (`strict == true`), the target must remain strictly inside
+/// `script_root`:
+/// - `..` (`Component::ParentDir`) components are rejected before touching disk.
+/// - Absolute paths outside `script_root` are rejected before touching disk
+///   (preventing file-existence probing outside the jail).
+/// - After canonicalization, any symlink target escaping canonical `script_root`
+///   is rejected.
+pub(crate) fn resolve_script_path(
+  script_root: &std::path::Path,
+  raw: &str,
+  strict: bool,
+) -> Result<std::path::PathBuf, ErrorData> {
+  if raw.trim().is_empty() {
+    return Err(McpServer::err("run_script `path` must not be empty"));
+  }
+  let raw_path = std::path::Path::new(raw);
+
+  let joined = if strict {
+    if raw_path
+      .components()
+      .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+      return Err(McpServer::err(format!(
+        "run_script path '{raw}' rejected in strict sandbox: parent directory ('..') traversal is not allowed"
+      )));
+    }
+    let canonical_root = std::fs::canonicalize(script_root)
+      .map_err(|e| McpServer::err(format!("run_script script_root unavailable: {e}")))?;
+    if raw_path.is_absolute() {
+      if !raw_path.starts_with(script_root) && !raw_path.starts_with(&canonical_root) {
+        return Err(McpServer::err(format!(
+          "run_script path '{raw}' rejected in strict sandbox: absolute paths outside script_root are not allowed"
+        )));
+      }
+      raw_path.to_path_buf()
+    } else {
+      canonical_root.join(raw_path)
+    }
+  } else if raw_path.is_absolute() {
+    raw_path.to_path_buf()
+  } else {
+    script_root.join(raw_path)
+  };
+
+  let resolved = std::fs::canonicalize(&joined).map_err(|e| McpServer::err(format!("run_script path '{raw}': {e}")))?;
+
+  if strict {
+    let canonical_root = std::fs::canonicalize(script_root)
+      .map_err(|e| McpServer::err(format!("run_script script_root unavailable: {e}")))?;
+    if !resolved.starts_with(&canonical_root) {
+      return Err(McpServer::err(format!(
+        "run_script path '{raw}' rejected in strict sandbox: resolved path escapes script_root"
+      )));
+    }
+  }
+
+  match resolved.extension().and_then(|e| e.to_str()) {
+    Some("js" | "mjs" | "ts" | "tsx" | "mts" | "cts") => Ok(resolved),
+    _ => Err(McpServer::err(
+      "run_script `path` must point at a .js/.mjs/.ts/.tsx/.mts/.cts file",
+    )),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::path::PathBuf;
+
+  fn unique_temp_dir(label: &str) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+      "ferridriver-script-path-{label}-{}-{stamp}",
+      std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+  }
+
+  #[test]
+  fn strict_path_jail_accepts_contained_and_rejects_escapes() {
+    let base = unique_temp_dir("jail");
+    let root = base.join("scripts");
+    let nested = root.join("sub");
+    std::fs::create_dir_all(&nested).expect("create nested");
+
+    let inside = nested.join("ok.ts");
+    std::fs::write(&inside, "export default 1;").expect("write inside");
+    let outside = base.join("outside.js");
+    std::fs::write(&outside, "return 2;").expect("write outside");
+
+    // Relative path inside script_root succeeds in strict mode.
+    let resolved = resolve_script_path(&root, "sub/ok.ts", true).expect("contained relative path");
+    assert_eq!(resolved, std::fs::canonicalize(&inside).expect("canon inside"));
+
+    // Absolute path inside script_root succeeds in strict mode.
+    let abs_inside = inside.to_string_lossy().into_owned();
+    let resolved_abs = resolve_script_path(&root, &abs_inside, true).expect("contained absolute path");
+    assert_eq!(resolved_abs, std::fs::canonicalize(&inside).expect("canon inside"));
+
+    // Absolute path outside script_root is rejected in strict mode (both existing and nonexistent).
+    let abs_outside = outside.to_string_lossy().into_owned();
+    let err = resolve_script_path(&root, &abs_outside, true).expect_err("must reject outside abs path");
+    assert!(err.message.contains("strict sandbox"), "{}", err.message);
+
+    let nonexistent_outside = base.join("does-not-exist.js").to_string_lossy().into_owned();
+    let err_nonexist =
+      resolve_script_path(&root, &nonexistent_outside, true).expect_err("must reject nonexistent outside abs path");
+    assert!(
+      err_nonexist.message.contains("strict sandbox"),
+      "must reject before existence probe: {}",
+      err_nonexist.message
+    );
+
+    // Parent directory traversal (`..`) is rejected in strict mode.
+    let err_dotdot = resolve_script_path(&root, "../outside.js", true).expect_err("must reject ..");
+    assert!(err_dotdot.message.contains("'..'"), "{}", err_dotdot.message);
+
+    let err_nested_dotdot = resolve_script_path(&root, "sub/../sub/ok.ts", true).expect_err("must reject nested ..");
+    assert!(
+      err_nested_dotdot.message.contains("'..'"),
+      "{}",
+      err_nested_dotdot.message
+    );
+
+    // Standard mode preserves backward compatibility for absolute paths outside script_root.
+    let std_resolved = resolve_script_path(&root, &abs_outside, false).expect("standard mode allows abs path");
+    assert_eq!(std_resolved, std::fs::canonicalize(&outside).expect("canon outside"));
+
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn strict_path_jail_rejects_symlink_escape() {
+    let base = unique_temp_dir("symlink");
+    let root = base.join("scripts");
+    std::fs::create_dir_all(&root).expect("create root");
+
+    let outside = base.join("secret.js");
+    std::fs::write(&outside, "return 'escaped';").expect("write outside");
+
+    let link = root.join("escape.js");
+    std::os::unix::fs::symlink(&outside, &link).expect("create symlink");
+
+    let err = resolve_script_path(&root, "escape.js", true).expect_err("must reject symlink escape");
+    assert!(
+      err.message.contains("escapes script_root"),
+      "expected escape message, got: {}",
+      err.message
+    );
+
+    // Standard mode still resolves symlinks.
+    let std_resolved = resolve_script_path(&root, "escape.js", false).expect("standard resolves symlink");
+    assert_eq!(std_resolved, std::fs::canonicalize(&outside).expect("canon outside"));
+
+    let _ = std::fs::remove_dir_all(&base);
   }
 }

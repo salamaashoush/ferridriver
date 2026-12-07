@@ -40,7 +40,10 @@ pub mod command_spec;
 pub mod extension_manifest;
 pub mod layer;
 pub mod mcp;
+pub mod navigation;
+pub mod secrets;
 pub mod test;
+pub mod web_bot_auth;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -104,6 +107,8 @@ pub struct FerridriverConfig {
   pub artifacts_max_bytes: Option<u64>,
   /// Values that must never reach a caller verbatim.
   pub secrets: SecretsConfig,
+  /// RFC 9421 Web Bot Auth request signing configuration (`[webBotAuth]`).
+  pub web_bot_auth: WebBotAuthFileConfig,
   /// Scripting-engine limits (per-call timeout, memory ceiling, console
   /// caps, session-VM pool).
   pub engine: EngineConfig,
@@ -129,86 +134,6 @@ pub struct FerridriverConfig {
   /// whichever repository the process happens to run in.
   #[serde(skip)]
   pub extension_bases: BTreeMap<String, PathBuf>,
-}
-
-/// Where the secret values come from.
-///
-/// Names, not values, live in the config document — a credential committed
-/// next to the code it authenticates is the failure this is meant to reduce.
-/// Both sources produce the same `name -> value` map; the responses that
-/// carry them are redacted by name.
-///
-/// ```toml
-/// [secrets]
-/// file = ".env.secrets"
-/// env = ["APP_PASSWORD", "API_TOKEN"]
-/// ```
-#[derive(Debug, Default, Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(default, rename_all = "camelCase")]
-pub struct SecretsConfig {
-  /// A dotenv file (`NAME=value` per line) read at startup. Relative to
-  /// the config file that declared it. A missing file is an error, not a
-  /// silent empty map: an operator who names a secrets file and gets no
-  /// redaction has to be told.
-  pub file: Option<String>,
-  /// Environment variable names whose values are secret. A name that is
-  /// not set in the environment contributes nothing.
-  pub env: Vec<String>,
-}
-
-impl SecretsConfig {
-  /// Resolve to the `name -> value` pairs, reading the dotenv file and the
-  /// named environment variables.
-  ///
-  /// # Errors
-  ///
-  /// Returns an error if a configured [`Self::file`] cannot be read or
-  /// parsed.
-  pub fn resolve(&self) -> anyhow::Result<Vec<(String, String)>> {
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    if let Some(file) = self.file.as_deref() {
-      let path = PathBuf::from(shellexpand::tilde(file).into_owned());
-      let text =
-        std::fs::read_to_string(&path).map_err(|e| anyhow::anyhow!("[secrets] reading {}: {e}", path.display()))?;
-      pairs.extend(parse_dotenv(&text));
-    }
-    for name in &self.env {
-      if let Ok(value) = std::env::var(name) {
-        pairs.push((name.clone(), value));
-      }
-    }
-    Ok(pairs)
-  }
-}
-
-/// Parse the dotenv subset a secrets file needs: `NAME=value` per line,
-/// `#` comments, an optional `export ` prefix, and single- or
-/// double-quoted values (quotes stripped, no escape processing — a
-/// credential is a literal).
-fn parse_dotenv(text: &str) -> Vec<(String, String)> {
-  let mut out = Vec::new();
-  for line in text.lines() {
-    let line = line.trim();
-    if line.is_empty() || line.starts_with('#') {
-      continue;
-    }
-    let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
-    let Some((name, value)) = line.split_once('=') else {
-      continue;
-    };
-    let name = name.trim();
-    if name.is_empty() {
-      continue;
-    }
-    let value = value.trim();
-    let value = value
-      .strip_prefix('"')
-      .and_then(|v| v.strip_suffix('"'))
-      .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-      .unwrap_or(value);
-    out.push((name.to_string(), value.to_string()));
-  }
-  out
 }
 
 /// Scripting-engine limits. Every field is optional so the engine's own
@@ -567,6 +492,9 @@ pub struct ScriptingAllow {
 
 pub use command_spec::{CommandOutput, CommandRun, CommandSpec, ResolvedCommand, ResolvedExec};
 pub use extension_manifest::{ExtensionManifest, ExtensionProvides, ExtensionRequires};
+pub use navigation::NavigationPolicyConfig;
+pub use secrets::{ScopedSecretConfig, SecretsConfig};
+pub use web_bot_auth::WebBotAuthFileConfig;
 
 impl FerridriverConfig {
   /// Load the unified configuration by resolving the whole layer
@@ -746,6 +674,7 @@ impl FerridriverConfig {
           .map_err(|e| anyhow::anyhow!("[test] project '{}': {e}", project.name))?;
       }
     }
+    self.web_bot_auth.validate()?;
     Ok(())
   }
 }
@@ -775,6 +704,7 @@ impl FerridriverConfig {
       && self.browser.default_instance.is_none()
       && self.browser.instance_args_command.is_none()
       && self.browser.instance_discover_command.is_none()
+      && self.browser.policy.is_none()
     {
       return;
     }
@@ -881,7 +811,7 @@ mod tests {
 
   #[test]
   fn dotenv_parsing_covers_the_shapes_a_secrets_file_uses() {
-    let pairs = parse_dotenv(
+    let pairs = secrets::parse_dotenv(
       "# a comment\n\
        \n\
        APP_PASSWORD=hunter2\n\
@@ -930,11 +860,68 @@ mod tests {
     let missing = SecretsConfig {
       file: Some(dir.path().join("absent.env").to_string_lossy().into_owned()),
       env: Vec::new(),
+      ..Default::default()
     };
     let err = missing
       .resolve()
       .expect_err("a named-but-missing secrets file is reported");
     assert!(err.to_string().contains("[secrets] reading"), "{err}");
+  }
+
+  #[test]
+  fn unified_toml_loads_navigation_policy_scoped_secrets_and_confirm_consequential() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("ferridriver.toml");
+    std::fs::write(
+      &path,
+      r#"
+[browser.policy]
+allowNavigate = ["example.com", "*.example.com"]
+denyNavigate = ["admin.example.com"]
+blockPrivateNetworks = true
+
+[secrets.scoped.APP_TOKEN]
+value = "tok-super-secret"
+origins = ["https://app.example.com"]
+
+[mcp]
+sandbox = "strict"
+"#,
+    )
+    .expect("write config");
+
+    let cfg = FerridriverConfig::load_from(&path).expect("load config");
+    assert!(cfg.mcp.strict_sandbox());
+    assert!(cfg.mcp.confirm_consequential());
+
+    let policy = cfg.mcp.navigation_policy().expect("propagated [browser.policy]");
+    assert!(policy.block_private_networks);
+    assert!(policy.check_url("https://app.example.com").is_ok());
+    assert!(policy.check_url("https://admin.example.com").is_err());
+    assert!(policy.check_url("http://127.0.0.1").is_err());
+
+    let store = cfg.secrets.resolve_scoped().expect("scoped store");
+    assert!(store.check_origin("APP_TOKEN", "https://app.example.com/login").is_ok());
+    assert!(
+      store
+        .check_origin("APP_TOKEN", "https://evil.example.com/login")
+        .is_err()
+    );
+
+    // Independent opt-in without strict sandbox.
+    let path2 = dir.path().join("standard.toml");
+    std::fs::write(
+      &path2,
+      r#"
+[mcp]
+sandbox = "standard"
+confirmConsequential = true
+"#,
+    )
+    .expect("write standard config");
+    let cfg2 = FerridriverConfig::load_from(&path2).expect("load standard config");
+    assert!(!cfg2.mcp.strict_sandbox());
+    assert!(cfg2.mcp.confirm_consequential());
   }
 
   #[test]

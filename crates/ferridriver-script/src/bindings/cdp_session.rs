@@ -20,7 +20,12 @@ use crate::bindings::page::{PageCallbacks, with_page_callbacks};
 /// pump.
 const CDP_PUMP_CAPACITY: usize = 1024;
 
-type CdpPumpMsg = (u64, serde_json::Value);
+enum CdpPumpPayload {
+  Json(serde_json::Value),
+  Close(ferridriver::CdpSession),
+}
+
+type CdpPumpMsg = (u64, bool, CdpPumpPayload);
 
 #[derive(JsLifetime)]
 struct CdpEventPumpUd(tokio::sync::mpsc::Sender<CdpPumpMsg>);
@@ -36,12 +41,24 @@ fn ensure_cdp_pump(ctx: &Ctx<'_>) -> tokio::sync::mpsc::Sender<CdpPumpMsg> {
   let (tx, mut rx) = tokio::sync::mpsc::channel::<CdpPumpMsg>(CDP_PUMP_CAPACITY);
   let pump_ctx = ctx.clone();
   ctx.spawn(async move {
-    while let Some((id, payload)) = rx.recv().await {
-      let Ok(Some(saved)) = with_page_callbacks(&pump_ctx, |r| r.get_cdp_listener(id)) else {
+    while let Some((id, remove_after, payload)) = rx.recv().await {
+      let Ok(Some(saved)) = with_page_callbacks(&pump_ctx, |r| {
+        let cb = r.get_cdp_listener(id);
+        if remove_after {
+          r.remove_cdp_listener(id);
+        }
+        cb
+      }) else {
         continue;
       };
       let Ok(f) = saved.restore(&pump_ctx) else { continue };
-      let Ok(arg) = json_to_js(&pump_ctx, &payload) else {
+      let Ok(arg) = (match payload {
+        CdpPumpPayload::Json(value) => json_to_js(&pump_ctx, &value),
+        CdpPumpPayload::Close(session) => {
+          rquickjs::class::Class::instance(pump_ctx.clone(), CdpSessionJs::new(session))
+            .and_then(|instance| rquickjs::IntoJs::into_js(instance, &pump_ctx))
+        },
+      }) else {
         continue;
       };
       // A throwing listener is swallowed so one bad handler can't kill
@@ -82,27 +99,57 @@ impl CdpSessionJs {
   }
 }
 
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct JsCdpSendOptions {
+  timeout: Option<f64>,
+}
+
 #[rquickjs::methods]
 impl CdpSessionJs {
-  /// Playwright: `cdpSession.send(method, params?)`.
+  /// Playwright: `cdpSession.send(method, params?, options?: { timeout?, signal? })`.
   ///
   /// # Errors
   ///
-  /// Rejects with a `TypeError` for `params` that do not convert to JSON, or the core error when the
-  /// session is detached or the protocol answers with an error.
+  /// Rejects with a `TypeError` for `params` or `options` that do not convert,
+  /// or the core error when the session is detached, aborted, timed out, or the
+  /// protocol answers with an error.
   #[qjs(rename = "send")]
   pub async fn send<'js>(
     &self,
+    call_site: crate::bindings::CallSite,
     ctx: Ctx<'js>,
     method: String,
     params: Opt<Value<'js>>,
+    options: Opt<Value<'js>>,
   ) -> rquickjs::Result<Value<'js>> {
     let params_json = match params.0 {
       Some(v) if !v.is_undefined() && !v.is_null() => serde_from_js(&ctx, v)?,
       _ => serde_json::Value::Object(serde_json::Map::new()),
     };
-    let result = self.inner.send(&method, params_json).await.into_js_with(&ctx)?;
-    json_to_js(&ctx, &result)
+    let timeout = match options.0 {
+      Some(v) if !v.is_undefined() && !v.is_null() => {
+        let parsed: JsCdpSendOptions = serde_from_js(&ctx, v)?;
+        parsed
+          .timeout
+          .map(|ms| std::time::Duration::from_millis(crate::bindings::convert::f64_to_u64(ms)))
+      },
+      _ => None,
+    };
+    call_site
+      .scope(async move {
+        let send_opts = ferridriver::CdpSendOptions {
+          timeout,
+          signal: ferridriver::abort::current(),
+        };
+        let result = self
+          .inner
+          .send_with_options(&method, params_json, send_opts)
+          .await
+          .into_js_with(&ctx)?;
+        json_to_js(&ctx, &result)
+      })
+      .await
   }
 
   /// Playwright: `cdpSession.detach()`.
@@ -220,16 +267,42 @@ impl CdpSessionJs {
     let saved = crate::bindings::page::SavedCallback::save(ctx, handler);
     with_page_callbacks(ctx, |r| r.insert_cdp_listener(id, event.to_string(), saved))?;
     let pump = ensure_cdp_pump(ctx);
-    let callback: ferridriver::cdp_session::CdpEventCallback = std::sync::Arc::new(move |payload| {
-      // Backend thread — never touch the VM here; buffer through the
-      // pump (dropped beyond capacity, same as the page-event pump).
-      let _ = pump.try_send((id, payload));
-    });
-    let core_id = match (event, once) {
-      ("event", false) => self.inner.on_any(callback),
-      ("event", true) => self.inner.once_any(callback),
-      (_, false) => self.inner.on(event, callback),
-      (_, true) => self.inner.once(event, callback),
+    let core_id = match event {
+      "close" => {
+        let session = self.inner.clone();
+        let cb: ferridriver::cdp_session::CdpCloseCallback = std::sync::Arc::new(move || {
+          // Close fires at most once, so always release the saved callback.
+          let _ = pump.try_send((id, true, CdpPumpPayload::Close(session.clone())));
+        });
+        if once {
+          self.inner.once_close(cb)
+        } else {
+          self.inner.on_close(cb)
+        }
+      },
+      "event" => {
+        let cb: ferridriver::cdp_session::CdpWildcardCallback = std::sync::Arc::new(move |method, params| {
+          let payload = serde_json::json!({ "method": method, "params": params });
+          let _ = pump.try_send((id, once, CdpPumpPayload::Json(payload)));
+        });
+        if once {
+          self.inner.once_event(cb)
+        } else {
+          self.inner.on_event(cb)
+        }
+      },
+      _ => {
+        let cb: ferridriver::cdp_session::CdpEventCallback = std::sync::Arc::new(move |payload| {
+          // Backend thread — never touch the VM here; buffer through the
+          // pump (dropped beyond capacity, same as the page-event pump).
+          let _ = pump.try_send((id, once, CdpPumpPayload::Json(payload)));
+        });
+        if once {
+          self.inner.once(event, cb)
+        } else {
+          self.inner.on(event, cb)
+        }
+      },
     };
     self.core_ids.borrow_mut().push((id, core_id));
     Ok(())

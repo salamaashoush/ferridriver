@@ -6,8 +6,9 @@ mod options;
 use events::build_context_event_callback;
 pub(crate) use events::{BindingSourceJs, ContextEventArg};
 pub(crate) use options::{
-  NapiBrowserContextOptions, NapiHttpCredentialsInput, NapiProxyConfig, NapiStorageState, NapiStorageStateOptions,
-  NapiViewportSize, RecordVideoOptionsJs, cookie_urls, http_credentials_list, resolve_storage_state_input,
+  NapiBrowserContextOptions, NapiHttpCredentialsInput, NapiNewPageOptions, NapiProxyConfig, NapiStorageState,
+  NapiStorageStateOptions, NapiViewportSize, RecordVideoOptionsJs, cookie_urls, http_credentials_list,
+  resolve_storage_state_input,
 };
 
 use crate::error::IntoNapi;
@@ -84,13 +85,19 @@ impl BrowserContext {
   /// Playwright: `browserContext.tracing` — the Tracing controller.
   #[napi(getter)]
   pub fn tracing(&self) -> crate::tracing::Tracing {
-    crate::tracing::Tracing::wrap(self.inner.clone())
+    crate::tracing::Tracing::wrap(&self.inner)
   }
 
   /// Playwright: `browserContext.clock` — the fake-time controller.
   #[napi(getter)]
   pub fn clock(&self) -> crate::clock::Clock {
     crate::clock::Clock::wrap(self.inner.clone())
+  }
+
+  /// Playwright: `browserContext.debugger` — programmatic stepping debugger (1.59).
+  #[napi(getter)]
+  pub fn debugger(&self) -> crate::debugger::ContextDebugger {
+    crate::debugger::ContextDebugger::wrap(self.inner.debugger())
   }
 
   /// Playwright: `browserContext.credentials` — the virtual WebAuthn
@@ -132,9 +139,16 @@ impl BrowserContext {
   }
 
   /// Create a new page in this context.
-  #[napi(ts_return_type = "Promise<Page>")]
-  pub async fn new_page(&self) -> Result<crate::identity::PageObject> {
-    let page = Box::pin(self.inner.new_page()).await.into_napi()?;
+  /// Playwright: `browserContext.newPage(options?: { background?: boolean }): Promise<Page>`.
+  #[napi(
+    ts_args_type = "options?: { background?: boolean }",
+    ts_return_type = "Promise<Page>"
+  )]
+  pub async fn new_page(&self, options: Option<NapiNewPageOptions>) -> Result<crate::identity::PageObject> {
+    let opts = ferridriver::options::NewPageOptions {
+      background: options.and_then(|o| o.background).unwrap_or(false),
+    };
+    let page = Box::pin(self.inner.new_page_with_options(opts)).await.into_napi()?;
     Ok(crate::identity::PageObject(page))
   }
 
@@ -484,7 +498,7 @@ impl BrowserContext {
   /// call `context.setRecordVideo({ dir, size })` after
   /// `browser.newContext()` and BEFORE `context.newPage()` — pages
   /// already open do not retroactively record.
-  #[napi(ts_args_type = "options: { dir: string, size?: { width: number, height: number } }")]
+  #[napi(ts_args_type = "options: { dir: string, size?: { width: number, height: number }, fps?: number }")]
   pub async fn set_record_video(&self, options: RecordVideoOptionsJs) -> Result<()> {
     let opts = ferridriver::options::RecordVideoOptions {
       dir: std::path::PathBuf::from(options.dir),
@@ -492,6 +506,7 @@ impl BrowserContext {
         width: crate::types::f64_to_u32(s.width),
         height: crate::types::f64_to_u32(s.height),
       }),
+      fps: options.fps,
     };
     self.inner.set_record_video(opts).await.into_napi()
   }

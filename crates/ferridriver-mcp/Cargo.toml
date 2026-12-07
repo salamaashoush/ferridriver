@@ -21,6 +21,7 @@ ferridriver-script = { workspace = true }
 ferridriver-config = { workspace = true, features = ["yaml"] }
 ferridriver-bdd = { workspace = true }
 ferridriver-test = { workspace = true }
+ferridriver-trace = { workspace = true }
 rmcp = { workspace = true }
 schemars = { workspace = true }
 jsonschema = { workspace = true }
@@ -38,6 +39,7 @@ axum = { workspace = true }
 tokio-util = { workspace = true }
 tower-service = "0.3"
 sha2 = { workspace = true }
+ring = { workspace = true }
 tracing = { workspace = true }
 dashmap = { workspace = true }
 arc-swap = { workspace = true }

@@ -29,15 +29,54 @@ import type { PageQualityReport } from '@ferridriver/test';
 // about:blank, which arrived with no response for them to read.
 const DOM_AUDIT_IDS = [
   'doctype',
+  'charset',
+  'viewport',
+  'document-title',
   'meta-description',
   'canonical',
+  'hreflang',
   'crawlable-anchors',
   'link-text',
+  'image-alt',
   'image-aspect-ratio',
   'image-size-responsive',
   'paste-preventing-inputs',
+  'is-on-https',
+  'errors-in-console',
+  'structured-data',
+  'robots-txt',
+  'csp-xss',
+  'has-hsts',
+  'origin-isolation',
+  'clickjacking-mitigation',
+  'trusted-types-xss',
 ];
-const AUDIT_IDS = [...DOM_AUDIT_IDS, 'http-status-code', 'is-crawlable'];
+const AUDIT_IDS = [
+  'doctype',
+  'charset',
+  'viewport',
+  'document-title',
+  'meta-description',
+  'canonical',
+  'hreflang',
+  'crawlable-anchors',
+  'link-text',
+  'image-alt',
+  'image-aspect-ratio',
+  'image-size-responsive',
+  'paste-preventing-inputs',
+  'is-on-https',
+  'errors-in-console',
+  'structured-data',
+  'http-status-code',
+  'is-crawlable',
+  'robots-txt',
+  'csp-xss',
+  'has-hsts',
+  'origin-isolation',
+  'clickjacking-mitigation',
+  'trusted-types-xss',
+];
 
 const failing = (report: PageQualityReport) => report.audits.filter((a) => !a.passed).map((a) => a.id);
 const audit = (report: PageQualityReport, id: string) => report.audits.find((a) => a.id === id)!;
@@ -45,7 +84,8 @@ const audit = (report: PageQualityReport, id: string) => report.audits.find((a) 
 describe('page.checkPageQuality', () => {
   test('reports every DOM audit, with a category and a title on each', async ({ page }) => {
     await page.setContent(
-      "<!doctype html><html lang='en'><head><title>t</title>" +
+      "<!doctype html><html lang='en'><head><meta charset='utf-8'>" +
+        "<meta name='viewport' content='width=device-width, initial-scale=1'><title>t</title>" +
         "<meta name='description' content='A page with a description'></head>" +
         "<body><main><p><a href='https://example.com/pricing'>See our pricing</a></p></main></body></html>",
     );

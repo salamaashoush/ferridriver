@@ -103,10 +103,10 @@ describe("request.newContext", () => {
   });
 
   it("refuses what it cannot honour", async () => {
-    const refused = await request
+    const withEmptyCerts = await request
       .newContext({ clientCertificates: [] })
       .then(() => "made", (e: Error) => e.message);
-    expect(refused).toContain("not supported");
+    expect(withEmptyCerts).toBe("made");
     const misnamed = await request
       .newContext({ proxy: { server: "ftp://proxy.example.com" } })
       .then(() => "made", (e: Error) => e.message);

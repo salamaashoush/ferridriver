@@ -6,13 +6,44 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(windows)]
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::transport::{CdpDispatcher, CdpTransport};
 use crate::error::{FerriError, Result};
 
-type BoxReader = Box<dyn AsyncRead + Send + Unpin>;
-type BoxWriter = Box<dyn AsyncWrite + Send + Unpin>;
+#[cfg(unix)]
+type PipeReader = tokio::net::unix::OwnedReadHalf;
+#[cfg(unix)]
+type PipeWriter = tokio::net::unix::OwnedWriteHalf;
+#[cfg(windows)]
+type PipeReader = Box<dyn AsyncRead + Send + Unpin>;
+#[cfg(windows)]
+type PipeWriter = Box<dyn AsyncWrite + Send + Unpin>;
+
+/// Drain every NUL-terminated CDP message in `rx` without per-frame atomic
+/// refcount operations or allocations, compacting only any trailing partial
+/// frame after all complete messages have been dispatched.
+fn drain_nul_frames(rx: &mut Vec<u8>, scan_from: usize, mut on_frame: impl FnMut(&[u8])) {
+  let mut pos = 0usize;
+  let mut search_from = scan_from;
+  while let Some(rel) = memchr::memchr(0, &rx[search_from..]) {
+    let nul_pos = search_from + rel;
+    if nul_pos > pos {
+      on_frame(&rx[pos..nul_pos]);
+    }
+    pos = nul_pos + 1;
+    search_from = pos;
+  }
+  if pos == rx.len() {
+    rx.clear();
+  } else if pos > 0 {
+    let remaining = rx.len() - pos;
+    rx.copy_within(pos.., 0);
+    rx.truncate(remaining);
+  }
+}
 
 /// Pipe transport launcher for CDP (`--remote-debugging-pipe` over fd 3/4).
 pub struct PipeTransport;
@@ -60,7 +91,7 @@ impl PipeTransport {
     let (write_tx, mut write_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
     let (shutdown, mut stopping) = tokio::sync::watch::channel(false);
     let writer_task = tokio::spawn(async move {
-      let mut writer: BoxWriter = writer;
+      let mut writer: PipeWriter = writer;
       let mut buf = Vec::with_capacity(8192);
       tokio::select! {
         biased;
@@ -87,25 +118,18 @@ impl PipeTransport {
 
     // Reader task: reads NUL-delimited messages, dispatches via CdpDispatcher.
     //
-    // Uses `BytesMut` + `memchr::memchr` instead of `Vec<u8>` + linear
-    // `iter().position()` + `drain`. Two wins:
-    //   1. `memchr` uses NEON on aarch64-darwin — 5–10x faster NUL scan
-    //      vs the byte-by-byte loop on long buffers (the prior code
-    //      scanned the whole 64KB ring on every iteration).
-    //   2. `BytesMut::split_to(nul_pos + 1)` advances the read cursor
-    //      without memmove. Prior `Vec::drain(..=nul_pos)` shifted
-    //      remaining bytes — O(N²) for back-to-back small frames.
-    //
-    // Reads append straight into `rx` through `read_buf`. We
-    // only memchr-scan the bytes we just appended (`scan_from`) so
-    // each message frame's NUL costs O(message-length) lookup, not
-    // O(buffer-length) — keeps the per-message dispatch cost flat
-    // across read sizes.
+    // Uses a reusable `Vec<u8>` + `memchr::memchr` slice scanning:
+    //   1. `memchr` uses SIMD (NEON/SSE2) for NUL scanning, starting from
+    //      `scan_from` so partial frames are never rescanned.
+    //   2. Dispatching borrowed `&rx[pos..nul_pos]` slices avoids per-frame
+    //      `BytesMut::split_to` atomic refcount updates and reallocations.
+    //   3. When all complete frames are consumed, `rx.clear()` resets in O(1);
+    //      only a trailing partial frame is compacted via `copy_within`.
     let dispatcher2 = Arc::clone(&dispatcher);
     let reader_ended = shutdown.clone();
     let reader_task = tokio::spawn(async move {
-      let mut reader: BoxReader = reader;
-      let mut rx = bytes::BytesMut::with_capacity(64 * 1024);
+      let mut reader: PipeReader = reader;
+      let mut rx = Vec::with_capacity(64 * 1024);
 
       loop {
         let scan_from = rx.len();
@@ -125,20 +149,7 @@ impl PipeTransport {
           Ok(_) => {},
         }
 
-        // Drain every complete (NUL-terminated) message currently in `rx`.
-        let mut search_from = scan_from;
-        while let Some(rel) = memchr::memchr(0, &rx[search_from..]) {
-          let nul_pos = search_from + rel;
-          if nul_pos > 0 {
-            // Drop the NUL terminator before dispatching.
-            let frame = rx.split_to(nul_pos + 1);
-            dispatcher2.dispatch_message(&frame[..nul_pos]);
-          } else {
-            // Leading NUL (empty frame) — discard the byte.
-            let _ = rx.split_to(1);
-          }
-          search_from = 0; // After split_to, indices reset.
-        }
+        drain_nul_frames(&mut rx, scan_from, |frame| dispatcher2.dispatch_message(frame));
       }
     });
 
@@ -199,7 +210,7 @@ fn hand_pipe_to_child(command: &mut tokio::process::Command, child_fd: std::os::
 fn spawn_with_pipes(
   command: &mut tokio::process::Command,
   _chromium_path: &str,
-) -> Result<(tokio::process::Child, BoxReader, BoxWriter)> {
+) -> Result<(tokio::process::Child, PipeReader, PipeWriter)> {
   use std::os::unix::io::AsRawFd;
 
   // The socket pair is made under the same exclusion as the spawn: another
@@ -230,15 +241,17 @@ fn spawn_with_pipes(
     .map_err(|e| FerriError::Backend(format!("set_nonblocking: {e}")))?;
   let stream =
     tokio::net::UnixStream::from_std(parent_sock).map_err(|e| FerriError::Backend(format!("tokio stream: {e}")))?;
-  let (reader, writer) = tokio::io::split(stream);
-  Ok((child, Box::new(reader) as BoxReader, Box::new(writer) as BoxWriter))
+  // `into_split` avoids the `BiLock` mutex contention of `tokio::io::split`
+  // so CDP reads and writes progress concurrently with static dispatch.
+  let (reader, writer) = stream.into_split();
+  Ok((child, reader, writer))
 }
 
 #[cfg(windows)]
 fn spawn_with_pipes(
   command: &mut tokio::process::Command,
   _chromium_path: &str,
-) -> Result<(tokio::process::Child, BoxReader, BoxWriter)> {
+) -> Result<(tokio::process::Child, PipeReader, PipeWriter)> {
   use crate::backend::windows_spawn::{inheritable, pipe_pair};
   use std::os::windows::io::AsRawHandle as _;
 
@@ -266,14 +279,41 @@ fn spawn_with_pipes(
   } = pair;
   Ok((
     child,
-    Box::new(ours_read) as BoxReader,
-    Box::new(ours_write) as BoxWriter,
+    Box::new(ours_read) as PipeReader,
+    Box::new(ours_write) as PipeWriter,
   ))
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn drain_nul_frames_handles_single_batch_partial_and_empty_frames() {
+    let mut rx = Vec::with_capacity(64);
+    let initial_cap = rx.capacity();
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+
+    // Burst with leading/consecutive NULs + trailing partial frame.
+    rx.extend_from_slice(b"\0{\"id\":1}\0\0{\"id\":2}\0{\"id\":");
+    drain_nul_frames(&mut rx, 0, |frame| seen.push(frame.to_vec()));
+    assert_eq!(seen, vec![b"{\"id\":1}".to_vec(), b"{\"id\":2}".to_vec()]);
+    assert_eq!(rx, b"{\"id\":");
+
+    // Second read completes the partial frame; scan starts at previous len.
+    let scan_from = rx.len();
+    rx.extend_from_slice(b"3}\0");
+    drain_nul_frames(&mut rx, scan_from, |frame| seen.push(frame.to_vec()));
+    assert_eq!(seen.last().map(Vec::as_slice), Some(b"{\"id\":3}".as_slice()));
+    assert_eq!(rx, b"");
+    assert_eq!(rx.capacity(), initial_cap);
+
+    // Chunk with no NUL at all preserves bytes for next read.
+    rx.extend_from_slice(b"partial");
+    drain_nul_frames(&mut rx, 0, |frame| seen.push(frame.to_vec()));
+    assert_eq!(rx, b"partial");
+    assert_eq!(seen.len(), 3);
+  }
 
   #[tokio::test(start_paused = true)]
   async fn operation_budgets_cover_replies_queueing_and_cancellation() {
@@ -298,6 +338,7 @@ mod tests {
       isolated_contexts: true,
       flavor: super::super::CdpFlavor::Chromium,
       headful: false,
+      default_overrides: super::super::DefaultOverrides::Apply,
       front_tab: Arc::default(),
       popup_taps: Arc::default(),
       create_ledger: Arc::default(),
@@ -305,6 +346,7 @@ mod tests {
       user_data_dir: None,
       flushes_on_close: false,
       connections: None,
+      network_registry: Arc::default(),
       downloads_dir: crate::backend::cdp::new_downloads_dir().unwrap(),
       attach_tasks: Arc::new(AttachTasks(Vec::new())),
       webdriver: None,

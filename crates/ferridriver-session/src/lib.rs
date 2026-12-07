@@ -26,7 +26,11 @@ pub mod browser_dispatch;
 pub mod client;
 pub mod dispatch;
 mod drive;
+mod emulation;
+mod evidence;
 mod lifecycle;
+pub mod pacer;
+mod picker;
 pub mod protocol;
 pub mod registry;
 pub mod server;
@@ -40,12 +44,22 @@ pub use browser_dispatch::{
 };
 pub use client::SessionClient;
 pub use dispatch::{ActionDetail, Dispatcher, EventSink, PageCounts, ReleaseFuture, ScriptHost};
+pub use pacer::{
+  ACK_PACING_TIMEOUT, CONGESTION_DROP_STREAK, CONGESTION_RECOVER_STREAK, FramePacer, MAX_SETTLE_PNG_BYTES,
+  ProducedFrame, QUALITY_SWITCH_COOLDOWN, RESIZE_DEBOUNCE, SCREENCAST_QUALITY_LOW, SCREENCAST_QUALITY_NORMAL,
+  SETTLE_DELAY, ScreencastView,
+};
 pub use protocol::{
-  AUTH_VERB, ActionPhase, CLOSE_VERB, Command, Event, EventPayload, INPUT_VERB, InputEvent, InputRequest,
-  PAGE_SELECT_VERB, PageAssertion, PageEntry, PageSelectRequest, RECORDER_ASSERT_VERB, RECORDER_MODE_VERB,
-  RECORDER_NAVIGATE_VERB, RECORDER_SECRET_VERB, RECORDER_START_VERB, RECORDER_STOP_VERB, RUN_VERB,
+  AUTH_VERB, ActionPhase, CHROME_VERB, CLOSE_VERB, ChromeAction, ChromeResult, Command, EMULATION_SET_VERB,
+  EVIDENCE_SUBSCRIBE_VERB, EmulationPatch, EmulationResult, Event, EventPayload, EvidenceEntry,
+  EvidenceSubscribeRequest, FrameFormat, GeolocationPatch, INPUT_VERB, InputEvent, InputRequest, NativePicker,
+  NativePickerOption, PAGE_SELECT_VERB, PICKER_HIT_TEST_VERB, PICKER_SELECT_VERB, PageAssertion, PageEntry,
+  PageSelectRequest, PickerHitTestRequest, PickerSelectRequest, PickerSelectResult, QualityTier, RECORDER_ASSERT_VERB,
+  RECORDER_MODE_VERB, RECORDER_NAVIGATE_VERB, RECORDER_SECRET_VERB, RECORDER_START_VERB, RECORDER_STOP_VERB, RUN_VERB,
   RecorderAssertRequest, RecorderModeRequest, RecorderNavigateRequest, RecorderSecretRequest, RecorderStartRequest,
-  RecordingResult, Response, SCREENCAST_VERB, ScreencastRequest, ScriptKind, ScriptRequest, ServerFrame,
+  RecordingResult, Response, SCREENCAST_ACK_VERB, SCREENCAST_RESIZE_VERB, SCREENCAST_VERB, ScreenPatch,
+  ScreencastAckRequest, ScreencastRequest, ScreencastResizeRequest, ScriptKind, ScriptRequest, ServerFrame,
+  ViewportSize,
 };
 pub use registry::{Registry, SessionDescriptor};
 pub use server::{Endpoint, SessionServer, endpoint_token};

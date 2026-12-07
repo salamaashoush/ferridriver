@@ -1032,6 +1032,16 @@ function getTextAlternativeInternal(element: Element, options: AccessibleNameOpt
       return compositeString(title, element, options.collectElements);
     }
 
+    // https://w3c.github.io/html-aam/#option-element-accessible-name-computation
+    // https://w3c.github.io/html-aam/#optgroup-element-accessible-name-computation
+    if (tagName === 'OPTION' || tagName === 'OPTGROUP') {
+      const label = element.getAttribute('label') || '';
+      if (trimFlatString(label)) {
+        options.visitedElements.add(element);
+        return compositeString(label, element, options.collectElements);
+      }
+    }
+
     // https://www.w3.org/TR/svg-aam-1.0/#mapping_additional_nd
     if (tagName === 'SVG' || (element as SVGElement).ownerSVGElement) {
       options.visitedElements.add(element);

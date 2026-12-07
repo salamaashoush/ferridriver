@@ -1,4 +1,7 @@
-use super::{EffectiveContextConfig, after_hooks_step, artifact_dir_name, build_context_options, config_viewport};
+use super::{
+  EffectiveContextConfig, after_hooks_step, artifact_dir_name, build_context_options, config_viewport,
+  failure_attachments,
+};
 use crate::config::{ContextConfig, ViewportConfig, expand_device_keys};
 
 #[test]
@@ -181,4 +184,106 @@ fn default_and_disabled_viewports_do_not_share_pooled_contexts() {
     build_context_options(&default, std::path::Path::new("."), backend).viewport,
     ferridriver::options::ViewportOption::Default
   );
+}
+
+#[test]
+fn passing_and_failing_screenshots_use_distinct_names_and_paths() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let mut info = crate::model::TestInfo::new_anonymous();
+  info.output_dir = dir.path().to_path_buf();
+  let png = b"\x89PNG\r\n\x1a\n";
+
+  let passed = failure_attachments(&info, 1, false, Some(png), None);
+  assert_eq!(passed.len(), 1);
+  assert_eq!(passed[0].name, "screenshot");
+  assert_eq!(passed[0].content_type, "image/png");
+  match &passed[0].body {
+    crate::model::AttachmentBody::Path(path) => {
+      assert_eq!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("test-passed-attempt1.png")
+      );
+      assert_eq!(std::fs::read(path).expect("read passed png"), png);
+    },
+    other @ crate::model::AttachmentBody::Bytes(_) => panic!("expected Path attachment, got {other:?}"),
+  }
+
+  let failed = failure_attachments(&info, 2, true, Some(png), None);
+  assert_eq!(failed.len(), 1);
+  assert_eq!(failed[0].name, "screenshot-on-failure");
+  match &failed[0].body {
+    crate::model::AttachmentBody::Path(path) => {
+      assert_eq!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("test-failed-attempt2.png")
+      );
+      assert_eq!(std::fs::read(path).expect("read failed png"), png);
+    },
+    other @ crate::model::AttachmentBody::Bytes(_) => panic!("expected Path attachment, got {other:?}"),
+  }
+}
+
+#[tokio::test]
+async fn info_bridge_tracks_flattened_errors_attachments_status_and_test_id() {
+  use std::sync::Arc;
+  use std::time::Duration;
+
+  use crate::host::{DeadlineControl, InfoBridge, SourceMap, TestHostBridge};
+  use crate::model::{TestInfo, TestModifiers};
+
+  struct NoopDeadline;
+  impl DeadlineControl for NoopDeadline {
+    fn arm(&self, _: Duration) {}
+    fn disarm(&self) {}
+  }
+
+  struct NoopMap;
+  impl SourceMap for NoopMap {
+    fn remap(&self, _: u32, _: u32) -> Option<(String, u32, u32)> {
+      None
+    }
+    fn remap_file(&self, _: &str, _: u32, _: u32) -> Option<(String, u32, u32)> {
+      None
+    }
+  }
+
+  let mut info = TestInfo::new_anonymous();
+  info.test_id.file = "tests/agg.spec.ts".into();
+  info.test_id.name = "flattens".into();
+  let expected_id = info.test_id.stable_id("");
+  let info = Arc::new(info);
+  let modifiers = Arc::new(TestModifiers::default());
+  let bridge = InfoBridge::new(
+    Arc::clone(&info),
+    Arc::clone(&modifiers),
+    Arc::new(NoopDeadline),
+    Arc::new(NoopMap),
+    Arc::from(std::path::Path::new(".")),
+    Duration::from_secs(30),
+    Vec::new(),
+  );
+
+  assert_eq!(bridge.test_id().as_deref(), Some(expected_id.as_str()));
+  assert!(bridge.status().is_none());
+
+  bridge
+    .attach("log".into(), "text/plain".into(), b"hello".to_vec(), None)
+    .await;
+  assert_eq!(bridge.attachment_count(), 1);
+  let atts = bridge.attachments();
+  assert_eq!(atts.len(), 1);
+  assert_eq!(atts[0].name, "log");
+  assert_eq!(atts[0].body.as_deref(), Some(b"hello".as_slice()));
+
+  bridge.record_error("first leaf".into(), None, None, None);
+  bridge.record_error("second leaf".into(), None, None, None);
+  bridge.record_soft_error("soft leaf".into(), None, None);
+
+  assert_eq!(bridge.errors(), vec!["first leaf", "second leaf", "soft leaf"]);
+  assert_eq!(bridge.status().as_deref(), Some("failed"));
+
+  let drained = info.drain_errors();
+  assert_eq!(drained.len(), 2);
+  assert_eq!(drained[0].message, "first leaf");
+  assert_eq!(drained[1].message, "second leaf");
 }

@@ -226,13 +226,18 @@ impl PageRegistries {
         .await?;
     }
     let routes = {
-      let mut guard = self.routes.write().await;
-      match guard.get_mut(composite) {
-        Some(entries) => {
-          entries.retain(crate::route::RegisteredRoute::live);
-          entries.clone()
-        },
-        None => Vec::new(),
+      let has_routes = self.routes.read().await.contains_key(composite);
+      if has_routes {
+        let mut guard = self.routes.write().await;
+        match guard.get_mut(composite) {
+          Some(entries) => {
+            entries.retain(crate::route::RegisteredRoute::live);
+            entries.clone()
+          },
+          None => Vec::new(),
+        }
+      } else {
+        Vec::new()
       }
     };
     for registration in routes {
@@ -270,7 +275,7 @@ pub(super) fn effective_viewport(
     return plan_viewport;
   };
   match opts.viewport {
-    crate::options::ViewportOption::Null => None,
+    crate::options::ViewportOption::Null | crate::options::ViewportOption::Maximized => None,
     crate::options::ViewportOption::Size { .. } => opts.resolved_viewport(),
     crate::options::ViewportOption::Default => plan_viewport,
   }
@@ -328,16 +333,18 @@ pub(super) fn start_video_recording(page: &Arc<Page>, opts: &crate::options::Rec
   }
 
   let page_for_task = Arc::clone(page);
+  let fps = opts.fps;
   tokio::spawn(async move {
     // Default CDP screencast quality matches Playwright's
     // `DEFAULT_SCREENCAST_OPTIONS.quality` (90).
-    let handle = match crate::video::start_recording(&page_for_task, output_path.clone(), width, height, 90).await {
-      Ok(h) => h,
-      Err(e) => {
-        sink.finish_err(crate::FerriError::backend(format!("start_recording: {e}")));
-        return;
-      },
-    };
+    let handle =
+      match crate::video::start_recording_with_fps(&page_for_task, output_path.clone(), width, height, 90, fps).await {
+        Ok(h) => h,
+        Err(e) => {
+          sink.finish_err(crate::FerriError::backend(format!("start_recording: {e}")));
+          return;
+        },
+      };
     // Wait for the page to close before stopping the recording.
     // Polls at 50ms — matches the cadence of the frame-cache
     // listener task and keeps the observable delay inside the

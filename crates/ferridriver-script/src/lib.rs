@@ -23,6 +23,7 @@
 
 pub mod bindings;
 pub mod bundle;
+pub mod bytecode_cache;
 pub mod command_spec;
 pub mod config_module;
 pub mod debug_session;
@@ -64,6 +65,9 @@ pub use bundle::{
   HostRegistrations, SourceMapper, bundle_and_compile, bundle_and_compile_named, bundle_source,
   compile_and_extract_extensions, compile_bundled_source, eval_bundle, is_typescript_path, resolve_source,
   source_is_es_module,
+};
+pub use bytecode_cache::{
+  BytecodeCacheConfig, BytecodeCacheStats, CachedPayload, ScriptBytecodeCache, ScriptCacheKey, default_runtime_tag,
 };
 pub use command_spec::{CommandOutput, CommandRun, CommandSpec, ResolvedCommand, ResolvedExec};
 pub use discover::{ResolvedExtension, SOURCE_EXTENSIONS, is_source_file, walk_source_files};

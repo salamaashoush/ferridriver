@@ -4,8 +4,9 @@ use crate::backend::{SharedPageState, empty_params};
 
 use super::{
   AnyPage, Arc, AttachCtx, AttachTasks, AttachedTargets, CdpBrowser, CdpFlavor, CdpPage, CdpPageInner, CdpTransport,
-  CreateLedger, DownloadsDir, DragManagerState, FxHashMap, InjectedScriptManager, LifecycleState, ParkedTarget, Result,
-  default_emulated_media_params, paused, recording, recycle,
+  ContextNetworkRegistry, CreateLedger, DownloadsDir, DragManagerState, FxHashMap, InjectedScriptManager,
+  LifecycleState, ParkedTarget, Result, apply_worker_network_conditions, default_emulated_media_params, paused,
+  recording, recycle,
 };
 
 impl CdpBrowser {
@@ -32,6 +33,7 @@ impl CdpBrowser {
   pub(super) fn spawn_attach_listener(
     transport: &Arc<CdpTransport>,
     downloads_dir: &Arc<DownloadsDir>,
+    network_registry: &Arc<ContextNetworkRegistry>,
     attached: &AttachedTargets,
     spares: &Arc<recycle::Spares>,
     headful: Arc<std::sync::atomic::AtomicBool>,
@@ -58,6 +60,7 @@ impl CdpBrowser {
       transport: Arc::clone(transport),
       taps: Arc::clone(&popup_taps),
       downloads_dir: Arc::clone(downloads_dir),
+      network_registry: Arc::clone(network_registry),
       ledger: Arc::clone(&ledger),
       attached: Arc::clone(attached),
       spares: Arc::clone(spares),
@@ -69,6 +72,7 @@ impl CdpBrowser {
     // access) signals the listener side to claim leftovers.
     let mut flush_rx = ledger.take_flush_rx();
     let flush_downloads = Arc::clone(downloads_dir);
+    let flush_network = Arc::clone(network_registry);
     let flush_transport = Arc::clone(transport);
     let flush_taps = Arc::clone(&popup_taps);
     let flush_ledger = Arc::clone(&ledger);
@@ -81,6 +85,7 @@ impl CdpBrowser {
             &flush_transport,
             &flush_taps,
             &flush_downloads,
+            &flush_network,
             parked,
             is_headful,
             flavor,
@@ -131,6 +136,9 @@ impl CdpBrowser {
     // A target that went away must leave the session cache, or the
     // map grows by one dead entry for every page ever opened.
     if event.get("method").and_then(|m| m.as_str()) != Some("Target.attachedToTarget") {
+      if let Some(session_id) = params.get("sessionId").and_then(|v| v.as_str()) {
+        claim_ctx.network_registry.remove_session(session_id);
+      }
       if let Some(target_id) = params.get("targetId").and_then(|v| v.as_str()) {
         claim_ctx
           .attached
@@ -161,7 +169,24 @@ impl CdpBrowser {
       Self::maybe_claim_popup(claim_ctx, claimed_popups, params, waiting, session_id);
       return;
     }
-    if target_type == "iframe" || !waiting {
+    if target_type == "iframe" {
+      return;
+    }
+    // Track dedicated workers and emulate offline/network conditions before
+    // resuming them so a worker created while offline fails its very first
+    // network request (Playwright #44516).
+    let worker_conditions = if target_type == "worker" {
+      let browser_ctx_id = params.pointer("/targetInfo/browserContextId").and_then(|v| v.as_str());
+      let parent_sid = event.get("sessionId").and_then(|v| v.as_str());
+      let ctx_key = claim_ctx
+        .network_registry
+        .resolve_context_key(browser_ctx_id, parent_sid);
+      claim_ctx.network_registry.register_worker(session_id, &ctx_key);
+      claim_ctx.network_registry.conditions_for(&ctx_key)
+    } else {
+      None
+    };
+    if !waiting && worker_conditions.is_none() {
       return;
     }
     // Fire-and-forget (Playwright's `_sendMayFail`): a worker can
@@ -172,12 +197,17 @@ impl CdpBrowser {
     let session_id = session_id.to_string();
     let transport = Arc::clone(resume_transport);
     tokio::spawn(async move {
-      let _ = transport
-        .send(
-          Some(&session_id),
-          &ferridriver_cdp_proto::runtime::RunIfWaitingForDebugger {},
-        )
-        .await;
+      if let Some((offline, conditions)) = worker_conditions {
+        apply_worker_network_conditions(&transport, &session_id, offline, conditions).await;
+      }
+      if waiting {
+        let _ = transport
+          .send(
+            Some(&session_id),
+            &ferridriver_cdp_proto::runtime::RunIfWaitingForDebugger {},
+          )
+          .await;
+      }
     });
   }
 
@@ -231,6 +261,7 @@ impl CdpBrowser {
       &ctx.transport,
       &ctx.taps,
       &ctx.downloads_dir,
+      &ctx.network_registry,
       parked,
       ctx.headful.load(std::sync::atomic::Ordering::Acquire),
       ctx.flavor,
@@ -244,6 +275,7 @@ impl CdpBrowser {
     transport: &Arc<CdpTransport>,
     taps: &crate::backend::PopupTaps,
     downloads_dir: &Arc<DownloadsDir>,
+    network_registry: &Arc<ContextNetworkRegistry>,
     parked: ParkedTarget,
     headful: bool,
     flavor: CdpFlavor,
@@ -251,6 +283,7 @@ impl CdpBrowser {
     let transport = Arc::clone(transport);
     let taps = Arc::clone(taps);
     let downloads_dir = Arc::clone(downloads_dir);
+    let network_registry = Arc::clone(network_registry);
     tokio::spawn(async move {
       let ParkedTarget {
         target: target_id,
@@ -262,6 +295,7 @@ impl CdpBrowser {
       let claimed_page = Self::claim_popup(
         &transport,
         &downloads_dir,
+        &network_registry,
         &session_id,
         &target_id,
         browser_context_id.as_deref(),
@@ -306,12 +340,14 @@ impl CdpBrowser {
   async fn claim_popup(
     transport: &Arc<CdpTransport>,
     downloads_dir: &Arc<DownloadsDir>,
+    network_registry: &Arc<ContextNetworkRegistry>,
     session_id: &str,
     target_id: &str,
     browser_context_id: Option<&str>,
     headful: bool,
     flavor: CdpFlavor,
   ) -> Result<CdpPage> {
+    network_registry.register_page_session(session_id, browser_context_id);
     let inject_src = crate::selectors::lazy_inject_js();
     let injected_script = Arc::new(InjectedScriptManager::new());
     injected_script
@@ -338,6 +374,7 @@ impl CdpBrowser {
       last_metrics_params: Arc::new(std::sync::Mutex::new(None)),
       last_media_params: Arc::new(std::sync::Mutex::new(Some(default_emulated_media_params()))),
       headful,
+      no_defaults: false,
       flavor,
       window_id: Arc::new(tokio::sync::OnceCell::new()),
       context_screen: Arc::new(std::sync::Mutex::new(None)),
@@ -357,6 +394,7 @@ impl CdpBrowser {
       listener_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
       drag_manager: DragManagerState::new(),
       touch_emulation_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+      network_registry: Arc::clone(network_registry),
     }));
     page.transport.register_lifecycle_tracker(
       page.session_id.as_deref().unwrap_or(""),
@@ -377,6 +415,7 @@ impl CdpBrowser {
           false,
           Some(&inject_src),
           flavor,
+          false,
         ))
         .await?;
         if frames.is_some() {

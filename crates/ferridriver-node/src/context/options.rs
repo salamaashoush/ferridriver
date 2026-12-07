@@ -11,6 +11,7 @@ use napi_derive::napi;
 pub struct RecordVideoOptionsJs {
   pub dir: String,
   pub size: Option<VideoSizeJs>,
+  pub fps: Option<u32>,
 }
 
 /// NAPI shape for Playwright's `recordHar` context option. The archive
@@ -49,6 +50,7 @@ pub struct VideoSizeJs {
 /// `null` too, which is not the same as leaving them out: `null` turns
 /// the emulation off.
 #[napi(object)]
+#[derive(Default)]
 pub struct NapiBrowserContextOptions {
   pub accept_downloads: Option<bool>,
   // napi's camelCase mangles these acronyms (`baseUrl`, `bypassCsp`,
@@ -60,6 +62,13 @@ pub struct NapiBrowserContextOptions {
   pub base_url: Option<String>,
   #[napi(js_name = "bypassCSP")]
   pub bypass_csp: Option<bool>,
+  /// Per-origin client TLS certificates for mutual TLS.
+  #[napi(
+    ts_type = "Array<{ origin: string; certPath?: string; cert?: Buffer | string; keyPath?: string; key?: Buffer | string; pfxPath?: string; pfx?: Buffer | string; passphrase?: string }>"
+  )]
+  pub client_certificates: Option<serde_json::Value>,
+  /// Extra PEM root CA certificates (inline PEM text or file paths) to trust.
+  pub ca_certs: Option<Vec<String>>,
   #[napi(ts_type = "null | 'light' | 'dark' | 'no-preference'")]
   pub color_scheme: Option<napi::Either<String, napi::bindgen_prelude::Null>>,
   #[napi(ts_type = "null | 'no-preference' | 'more'")]
@@ -104,13 +113,13 @@ pub struct NapiBrowserContextOptions {
   pub timezone_id: Option<String>,
   pub user_agent: Option<String>,
   /// Playwright allows `viewport: null` to opt out of viewport
-  /// emulation. NAPI inbound deserialisation treats `null` and
-  /// `undefined` identically, so we expose an explicit boolean
+  /// emulation and `viewport: 'maximized'` to maximize the window without
+  /// a fixed metrics override (#43363). NAPI inbound deserialisation treats
+  /// `null` and `undefined` identically, so we expose an explicit boolean
   /// `disable_viewport` for the `null` case alongside `viewport` for
-  /// a concrete size. Callers pass `{ width, height }` to set, or
-  /// `{ disableViewport: true }` to opt out. Absent fields =
-  /// `undefined` = "browser default".
-  pub viewport: Option<NapiViewportSize>,
+  /// a concrete size or `'maximized'`.
+  #[napi(ts_type = "NapiViewportSize | 'maximized'")]
+  pub viewport: Option<napi::Either<String, NapiViewportSize>>,
   pub disable_viewport: Option<bool>,
 }
 
@@ -174,6 +183,12 @@ pub struct NapiProxyConfig {
 pub struct NapiScreenSize {
   pub width: f64,
   pub height: f64,
+}
+
+#[napi(object)]
+#[derive(Debug, Clone, Default)]
+pub struct NapiNewPageOptions {
+  pub background: Option<bool>,
 }
 
 #[napi(object)]
@@ -301,6 +316,27 @@ impl RecordHarOptionsJs {
   }
 }
 
+fn lower_viewport(
+  viewport: Option<napi::Either<String, NapiViewportSize>>,
+  disable_viewport: Option<bool>,
+) -> Result<ferridriver::options::ViewportOption> {
+  use ferridriver::options::ViewportOption;
+  if disable_viewport == Some(true) {
+    return Ok(ViewportOption::Null);
+  }
+  match viewport {
+    Some(napi::Either::A(s)) if s == "maximized" => Ok(ViewportOption::Maximized),
+    Some(napi::Either::A(other)) => Err(napi::Error::from_reason(format!(
+      "viewport: expected {{ width, height }} or 'maximized', got {other:?}"
+    ))),
+    Some(napi::Either::B(vp)) => Ok(ViewportOption::Size {
+      width: crate::types::f64_to_i64(vp.width),
+      height: crate::types::f64_to_i64(vp.height),
+    }),
+    None => Ok(ViewportOption::Default),
+  }
+}
+
 impl NapiBrowserContextOptions {
   /// Lower into the core [`ferridriver::options::BrowserContextOptions`]
   /// bag. Unknown string values for enum-typed fields fall back to
@@ -322,16 +358,7 @@ impl NapiBrowserContextOptions {
     let contrast = crate::types::lower_override(self.contrast);
     let forced_colors = crate::types::lower_override(self.forced_colors);
     let reduced_motion = crate::types::lower_override(self.reduced_motion);
-    let viewport = if self.disable_viewport == Some(true) {
-      fo::ViewportOption::Null
-    } else if let Some(vp) = self.viewport {
-      fo::ViewportOption::Size {
-        width: crate::types::f64_to_i64(vp.width),
-        height: crate::types::f64_to_i64(vp.height),
-      }
-    } else {
-      fo::ViewportOption::Default
-    };
+    let viewport = lower_viewport(self.viewport, self.disable_viewport)?;
     let http_credentials = self.http_credentials.and_then(http_credentials_list);
     let proxy = self.proxy.map(|p| fo::ProxyConfig {
       server: p.server,
@@ -345,6 +372,7 @@ impl NapiBrowserContextOptions {
         width: crate::types::f64_to_u32(s.width),
         height: crate::types::f64_to_u32(s.height),
       }),
+      fps: rv.fps,
     });
     let screen = self.screen.map(|s| fo::ScreenSize {
       width: crate::types::f64_to_i64(s.width),
@@ -360,6 +388,12 @@ impl NapiBrowserContextOptions {
       serde_json::Value::Null => None,
       inline => Some(fo::StorageStateInput::Inline(inline)),
     });
+    let client_certificates = self
+      .client_certificates
+      .map(serde_json::from_value::<Vec<fo::ClientCertificate>>)
+      .transpose()
+      .map_err(|e| napi::Error::from_reason(format!("clientCertificates: {e}")))?;
+    let ca_certs = self.ca_certs.unwrap_or_default();
     Ok(fo::BrowserContextOptions {
       // Not a public `newContext` option in Playwright either: the
       // attribute is set by `selectors.setTestIdAttribute` or the test
@@ -368,6 +402,8 @@ impl NapiBrowserContextOptions {
       accept_downloads: self.accept_downloads,
       base_url: self.base_url,
       bypass_csp: self.bypass_csp,
+      client_certificates,
+      ca_certs,
       color_scheme,
       contrast,
       device_scale_factor: self.device_scale_factor,
@@ -400,6 +436,7 @@ impl NapiBrowserContextOptions {
       timezone_id: self.timezone_id,
       user_agent: self.user_agent,
       viewport,
+      web_bot_auth: None,
     })
   }
 }
@@ -423,5 +460,47 @@ pub(crate) fn cookie_urls(urls: Option<napi::Either<String, Vec<String>>>) -> Ve
     None => Vec::new(),
     Some(napi::Either::A(one)) => vec![one],
     Some(napi::Either::B(many)) => many,
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use ferridriver::options::ViewportOption;
+
+  #[test]
+  fn napi_context_options_lowers_maximized_and_sized_viewports() {
+    let max_opts = NapiBrowserContextOptions {
+      viewport: Some(napi::Either::A("maximized".into())),
+      ..Default::default()
+    };
+    assert_eq!(max_opts.into_core().unwrap().viewport, ViewportOption::Maximized);
+
+    let sized_opts = NapiBrowserContextOptions {
+      viewport: Some(napi::Either::B(NapiViewportSize {
+        width: 1024.0,
+        height: 768.0,
+      })),
+      ..Default::default()
+    };
+    assert_eq!(
+      sized_opts.into_core().unwrap().viewport,
+      ViewportOption::Size {
+        width: 1024,
+        height: 768
+      }
+    );
+
+    let disabled_opts = NapiBrowserContextOptions {
+      disable_viewport: Some(true),
+      ..Default::default()
+    };
+    assert_eq!(disabled_opts.into_core().unwrap().viewport, ViewportOption::Null);
+
+    let bad_opts = NapiBrowserContextOptions {
+      viewport: Some(napi::Either::A("fullscreen".into())),
+      ..Default::default()
+    };
+    assert!(bad_opts.into_core().is_err());
   }
 }

@@ -44,7 +44,7 @@ ferridriver-transport = { workspace = true }
 ferridriver-adb = { workspace = true }
 libc = { workspace = true }
 tracing = { workspace = true }
-tokio-tungstenite = "0.30"
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 rustc-hash = "2"
 arc-swap = { workspace = true }
 sha2 = { workspace = true }
@@ -65,6 +65,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 webp = { version = "0.3", default-features = false }
 dirs = "7"
 tempfile = "3"
+url = "2"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process", "system"] }

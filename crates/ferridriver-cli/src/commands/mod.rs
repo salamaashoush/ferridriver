@@ -13,6 +13,7 @@ pub(crate) mod completions;
 pub(crate) mod config;
 pub(crate) mod ext;
 pub(crate) mod init;
+pub(crate) mod init_agents;
 pub(crate) mod install;
 pub(crate) mod instance;
 pub(crate) mod lifetime;
@@ -22,10 +23,12 @@ pub(crate) mod run;
 pub(crate) mod rust_test;
 pub(crate) mod script_setup;
 pub(crate) mod session;
+pub(crate) mod show_report;
 pub(crate) mod suite;
 pub(crate) mod test;
 pub(crate) mod trace;
 pub(crate) mod upgrade;
+pub(crate) mod worker;
 
 use ferridriver_config::FerridriverConfig;
 
@@ -76,7 +79,9 @@ pub(crate) async fn dispatch(
     cli::Command::Trace(trace_args) => Box::pin(trace::run(&config, trace_args)).await,
     cli::Command::Audit(audit_args) => Box::pin(audit::run(config, audit_args)).await,
     cli::Command::MergeReports(merge_args) => Box::pin(merge::run(config, merge_args)).await,
+    cli::Command::ShowReport(report_args) => Box::pin(show_report::run(&config, report_args)).await,
     cli::Command::Upgrade(upgrade_args) => Box::pin(upgrade::run(upgrade_args)).await,
     cli::Command::Completions(completions_args) => completions::run(&completions_args),
+    cli::Command::Worker(worker_args) => Box::pin(worker::run(config, worker_args)).await,
   }
 }

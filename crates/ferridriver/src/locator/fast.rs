@@ -64,6 +64,145 @@ struct FinalizeCheckReply {
   changed: Option<bool>,
 }
 
+/// Fast-path parser for `window.__fd.resolveAndFill` JSON replies.
+///
+/// The common hot-path replies (`done`, `needsinput`, `error:notfound`) match
+/// statically without invoking `serde_json::from_str`.
+fn parse_fill_reply(raw: &str) -> FillReply {
+  match raw {
+    r#"{"result":"needsinput"}"# => FillReply {
+      result: Some("needsinput".to_owned()),
+      ..FillReply::default()
+    },
+    r#"{"result":"done"}"# => FillReply {
+      result: Some("done".to_owned()),
+      ..FillReply::default()
+    },
+    r#"{"result":"error:notfound"}"# => FillReply {
+      result: Some("error:notfound".to_owned()),
+      ..FillReply::default()
+    },
+    _ => serde_json::from_str(raw).unwrap_or_default(),
+  }
+}
+
+/// Return the plain CSS selector body when `parsed` is a single standard CSS
+/// selector part without Playwright-only pseudo-classes or shadow combinators.
+fn plain_css_selector(parsed: &selectors::Selector) -> Option<&str> {
+  let [part] = parsed.parts.as_slice() else {
+    return None;
+  };
+  if part.engine != selectors::Engine::Css || part.capture {
+    return None;
+  }
+  let css = part.body.as_str();
+  if css.contains(":has-text(")
+    || css.contains(":text(")
+    || css.contains(":text-is(")
+    || css.contains(":text-matches(")
+    || css.contains(":visible")
+    || css.contains(":nth-match(")
+    || css.contains(":light")
+    || css.contains(":above(")
+    || css.contains(":below(")
+    || css.contains(":near(")
+    || css.contains(":left-of(")
+    || css.contains(":right-of(")
+    || css.contains(">>>")
+  {
+    return None;
+  }
+  Some(css)
+}
+
+/// Build the single-eval utility-world `fill` expression.
+///
+/// Always prefers `window.__fd.resolveAndFill` when the selector engine is
+/// already present in `UTILITY_WORLD`. When the engine has not been injected
+/// into the utility world yet (e.g. a fresh `about:blank` + `setContent`
+/// document where `addScriptToEvaluateOnNewDocument` for `UTILITY_WORLD` has
+/// not fired) and `plain_css_lit` is a standard CSS selector, runs a compact
+/// conservative inline DOM check + selection directly inside `UTILITY_WORLD` —
+/// avoiding the 113 KB engine compilation and extra round trip. Any edge case
+/// (missing element, shadow DOM, non-text input, label, contenteditable,
+/// disabled/readonly/inert/modal/hidden element, explicit ARIA role, or large
+/// DOM) returns `{"result":"inject"}` and falls back to the full engine.
+fn build_utility_fill_expr(
+  parts: &str,
+  plain_css_lit: Option<&str>,
+  strict: bool,
+  value_lit: &str,
+  force: bool,
+) -> String {
+  if let Some(css_lit) = plain_css_lit {
+    format!(
+      "(() => {{ \
+        var fd = window.__fd; \
+        if (fd instanceof Object) return fd.resolveAndFill({parts}, {strict}, {value_lit}, {force}); \
+        try {{ \
+          var all = document.getElementsByTagName('*'); \
+          if (all.length > 256) return '{{\"result\":\"inject\"}}'; \
+          for (var i = 0; i < all.length; i++) if (all[i].shadowRoot) return '{{\"result\":\"inject\"}}'; \
+          var list = document.querySelectorAll({css_lit}); \
+          if (list.length === 0) return '{{\"result\":\"inject\"}}'; \
+          if ({strict} && list.length > 1) return JSON.stringify({{ strict: list.length }}); \
+          var el = list[0], tag = el.tagName; \
+          if (tag !== 'INPUT' && tag !== 'TEXTAREA') return '{{\"result\":\"inject\"}}'; \
+          if (tag === 'INPUT') {{ \
+            var t = (el.type || 'text').toLowerCase(); \
+            if (t !== '' && t !== 'text' && t !== 'search' && t !== 'url' && t !== 'tel' && t !== 'email' && t !== 'password') \
+              return '{{\"result\":\"inject\"}}'; \
+          }} \
+          if (!{force}) {{ \
+            if (!el.isConnected) return '{{\"result\":\"error:notconnected\"}}'; \
+            if (el.hasAttribute('role') || el.disabled || el.readOnly) return '{{\"result\":\"inject\"}}'; \
+            if (el.closest('[inert],[aria-disabled],[aria-readonly],fieldset:disabled') || document.querySelector('dialog:modal')) \
+              return '{{\"result\":\"inject\"}}'; \
+            var st = getComputedStyle(el); \
+            if (st.display === 'contents' || st.visibility !== 'visible') return '{{\"result\":\"inject\"}}'; \
+            if (typeof el.checkVisibility === 'function' && !el.checkVisibility()) return '{{\"result\":\"inject\"}}'; \
+            var r = el.getBoundingClientRect(); \
+            if (!(r.width > 0 && r.height > 0)) return '{{\"result\":\"inject\"}}'; \
+          }} \
+          if (tag === 'INPUT') {{ el.select(); el.focus(); }} \
+          else {{ el.selectionStart = 0; el.selectionEnd = el.value.length; el.focus(); }} \
+          return '{{\"result\":\"needsinput\"}}'; \
+        }} catch (_) {{ return '{{\"result\":\"inject\"}}'; }} \
+      }})()"
+    )
+  } else {
+    format!(
+      "(() => {{ var fd = window.__fd; if (!(fd instanceof Object)) return '{{\"result\":\"inject\"}}'; return fd.resolveAndFill({parts}, {strict}, {value_lit}, {force}); }})()"
+    )
+  }
+}
+
+struct CachedSelector {
+  raw: String,
+  parts: String,
+  plain_css_lit: Option<String>,
+}
+
+/// Cache parsed selector parts (and optional JSON-quoted plain CSS selector)
+/// across retry iterations when `rsel` is unchanged.
+fn cached_selector<'a>(cache: &'a mut Option<CachedSelector>, rsel: &str) -> Result<(&'a str, Option<&'a str>)> {
+  let needs_rebuild = cache.as_ref().is_none_or(|prev| prev.raw != rsel);
+  if needs_rebuild {
+    let parsed = selectors::parse(rsel)?;
+    let parts = selectors::build_parts_json(&parsed);
+    let plain_css_lit = plain_css_selector(&parsed).and_then(|css| serde_json::to_string(css).ok());
+    *cache = Some(CachedSelector {
+      raw: rsel.to_owned(),
+      parts,
+      plain_css_lit,
+    });
+  }
+  Ok(match cache.as_ref() {
+    Some(entry) => (entry.parts.as_str(), entry.plain_css_lit.as_deref()),
+    None => ("[]", None),
+  })
+}
+
 /// Cache parsed selector parts across retry iterations when `rsel` is unchanged.
 fn cached_parts_json<'a>(cache: &'a mut Option<(String, String)>, rsel: &str) -> Result<&'a str> {
   let needs_rebuild = cache.as_ref().is_none_or(|(prev, _)| prev != rsel);
@@ -91,17 +230,45 @@ impl Locator {
   /// Single-eval `locator.fill()` directly inside `UTILITY_WORLD` on CDP:
   /// 1 `Runtime.evaluate(contextId = utility)` + 1 `Input.insertText` (2 RTTs),
   /// skipping main-world `RemoteObjectId`, `DOM.describeNode`, `DOM.resolveNode`,
-  /// and `Runtime.releaseObject`. Returns `None` when tracing is active or the
-  /// backend has no direct utility-world eval (caller falls back to `retry_resolve!`).
+  /// and `Runtime.releaseObject`.
+  ///
+  /// Returns `None` only when a trace recorder is attached to this context
+  /// (which needs a live `AnyElement` handle for DOM target highlights and
+  /// `input@` snapshots) or the backend has no direct utility-world eval.
+  /// Action observers (`ferridriver-test` `pw:api` steps, `run --trace`),
+  /// debugger action gates, and pending-call tracking are satisfied directly
+  /// via `begin_locator_trace` + `within_action`.
   pub(super) async fn fill_fast(&self, value: &str, opts: &crate::options::FillOptions) -> Option<Result<()>> {
-    if self.is_tracing_active() {
-      return None;
-    }
     let page_arc = self.frame.page_arc();
     if !matches!(page_arc.inner(), crate::backend::AnyPage::Cdp(_)) {
       return None;
     }
-    let res = Box::pin(self.fill_fast_inner(value, opts)).await;
+    if page_arc
+      .context()
+      .and_then(|c| crate::trace::recorder_for(&c.composite()))
+      .is_some()
+    {
+      return None;
+    }
+    let trace_span = if crate::trace::call_origins_wanted() {
+      Box::pin(super::begin_locator_trace(
+        page_arc,
+        &self.selector,
+        "fill",
+        serde_json::json!({ "value": value }),
+      ))
+      .await
+    } else {
+      None
+    };
+    let res = if trace_span.is_some() {
+      crate::trace::within_action(Box::pin(self.fill_fast_inner(value, opts, trace_span.as_ref()))).await
+    } else {
+      Box::pin(self.fill_fast_inner(value, opts, None)).await
+    };
+    if let Some(span) = trace_span {
+      span.finish(res.as_ref().err());
+    }
     page_arc.slow_mo_pause("Locator", "fill").await;
     Some(res)
   }
@@ -124,22 +291,21 @@ impl Locator {
     }
   }
 
-  /// Evaluate `resolveAndFill` once in `UTILITY_WORLD`, lazily injecting the
-  /// engine into the utility world on first encounter.
+  /// Evaluate `resolveAndFill` once in `UTILITY_WORLD`, using the compact
+  /// inline CSS fast path when the engine is not yet present in the utility
+  /// world, and lazily injecting the full engine only on fallback.
   async fn eval_fill_once(
     &self,
     rframe: &crate::frame::Frame,
     parts: &str,
+    plain_css_lit: Option<&str>,
     value_lit: &str,
     force: bool,
   ) -> Option<Result<String>> {
     let frame_id = (!rframe.is_main_frame()).then(|| rframe.id());
     let frame_id_str = frame_id.map(std::ops::Deref::deref);
     let inner = rframe.page_arc().inner();
-    let expr = format!(
-      "(() => {{ var fd = window.__fd; if (!(fd instanceof Object)) return '{{\"result\":\"inject\"}}'; return fd.resolveAndFill({parts}, {}, {value_lit}, {force}); }})()",
-      self.strict
-    );
+    let expr = build_utility_fill_expr(parts, plain_css_lit, self.strict, value_lit, force);
     let raw = match inner.evaluate_in_utility(frame_id_str, &expr).await? {
       Ok(v) => v.and_then(|val| val.as_str().map(str::to_owned)).unwrap_or_default(),
       Err(e) => return Some(Err(e)),
@@ -160,13 +326,21 @@ impl Locator {
     }
   }
 
-  async fn fill_fast_inner(&self, value: &str, opts: &crate::options::FillOptions) -> Result<()> {
+  async fn fill_fast_inner(
+    &self,
+    value: &str,
+    opts: &crate::options::FillOptions,
+    trace_span: Option<&crate::trace::ActionSpan>,
+  ) -> Result<()> {
     let timeout = opts.timeout.unwrap_or_else(|| self.frame.page_arc().default_timeout());
     let deadline = (timeout != 0).then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout));
     let expired = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
     let value_lit = serde_json::to_string(value)?;
     let force = opts.is_force();
     let mut call_log = LazyCallLog::new(&self.selector, "fill");
+    if let Some(span) = trace_span {
+      span.log(call_log.waiting_line().to_owned());
+    }
     let budget = crate::operation_budget::OperationBudget::operation(timeout)?;
     budget
       .scope(async {
@@ -190,13 +364,16 @@ impl Locator {
               Err(e @ crate::error::FerriError::InvalidSelector { .. }) => return Err(e),
               Err(_) => continue,
             };
-            let parts = cached_parts_json(&mut cached_parts, &rsel)?;
-            let raw = match self.eval_fill_once(&rframe, parts, &value_lit, force).await {
+            let (parts, plain_css_lit) = cached_selector(&mut cached_parts, &rsel)?;
+            let raw = match self
+              .eval_fill_once(&rframe, parts, plain_css_lit, &value_lit, force)
+              .await
+            {
               Some(Ok(r)) => r,
               Some(Err(e)) if !expired() && !retries(&e) => return Err(e),
               _ => continue,
             };
-            let answer: FillReply = serde_json::from_str(&raw).unwrap_or_default();
+            let answer = parse_fill_reply(&raw);
             if let Some(count) = answer.strict {
               return Err(crate::error::FerriError::strict(
                 self.selector.clone(),
@@ -213,7 +390,12 @@ impl Locator {
               Some("needsinput") => return inner.insert_text(value).await,
               Some("error:notfound") | None => {},
               Some(state) => {
-                call_log.record_retry(&action_log_line(state));
+                let line = action_log_line(state);
+                if call_log.record_retry(&line)
+                  && let Some(span) = trace_span
+                {
+                  span.log(line);
+                }
               },
             }
           }
@@ -363,11 +545,11 @@ impl Locator {
     };
     let prep_js = match target_checked {
       Some(checked) => format!(
-        "window.__fd.resolveAndCheckPrep({parts}, {}, {checked}, {pos_lit}, ['visible','enabled','{stable}'], {scroll_lit}, {hit_lit}, {force}, {trial})",
+        "window.__fd.resolveAndCheckPrep({parts}, {}, {checked}, {pos_lit}, ['visible','enabled','non-inert','{stable}'], {scroll_lit}, {hit_lit}, {force}, {trial})",
         self.strict
       ),
       None => format!(
-        "window.__fd.resolveAndClickPrep({parts}, {}, {pos_lit}, ['visible','enabled','{stable}'], {scroll_lit}, {hit_lit}, {force}, {trial})",
+        "window.__fd.resolveAndClickPrep({parts}, {}, {pos_lit}, ['visible','enabled','non-inert','{stable}'], {scroll_lit}, {hit_lit}, {force}, {trial})",
         self.strict
       ),
     };
@@ -504,5 +686,73 @@ impl Locator {
         }
       })
       .await
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn parse_fill_reply_fast_paths_and_fallback() {
+    assert_eq!(
+      parse_fill_reply(r#"{"result":"needsinput"}"#).result.as_deref(),
+      Some("needsinput")
+    );
+    assert_eq!(parse_fill_reply(r#"{"result":"done"}"#).result.as_deref(), Some("done"));
+    assert_eq!(
+      parse_fill_reply(r#"{"result":"error:notfound"}"#).result.as_deref(),
+      Some("error:notfound")
+    );
+    let strict = parse_fill_reply(r#"{"strict":3}"#);
+    assert_eq!(strict.strict, Some(3));
+    let err = parse_fill_reply(r#"{"error":"Element is not an <input>"}"#);
+    assert_eq!(err.error.as_deref(), Some("Element is not an <input>"));
+    let retry = parse_fill_reply(r#"{"result":"error:notnon-inert"}"#);
+    assert_eq!(retry.result.as_deref(), Some("error:notnon-inert"));
+  }
+
+  #[test]
+  fn plain_css_selector_filters_playwright_extensions() {
+    for valid in ["#i", "input", "input[name=\"email\"]", "form > input.primary"] {
+      let parsed = selectors::parse(valid).expect("valid selector");
+      assert_eq!(plain_css_selector(&parsed), Some(valid), "expected plain CSS: {valid}");
+    }
+    for non_plain in [
+      "text=hello",
+      "role=textbox",
+      "div >> input",
+      "input:visible",
+      "input:has-text(\"a\")",
+      "div >>> input",
+    ] {
+      let parsed = selectors::parse(non_plain).expect("valid selector");
+      assert_eq!(
+        plain_css_selector(&parsed),
+        None,
+        "expected non-plain fallback: {non_plain}"
+      );
+    }
+  }
+
+  #[test]
+  fn build_utility_fill_expr_uses_inline_guard_only_for_plain_css() {
+    let inline = build_utility_fill_expr(
+      r##"[{"engine":"css","body":"#i"}]"##,
+      Some("\"#i\""),
+      true,
+      "\"hi\"",
+      false,
+    );
+    assert!(inline.contains("fd.resolveAndFill("));
+    assert!(inline.contains("document.querySelectorAll(\"#i\")"));
+    assert!(inline.contains("shadowRoot"));
+    assert!(inline.contains("dialog:modal"));
+    assert!(inline.contains("[inert]"));
+    assert!(inline.contains("checkVisibility"));
+
+    let generic = build_utility_fill_expr(r#"[{"engine":"text","body":"hi"}]"#, None, true, "\"v\"", false);
+    assert!(!generic.contains("document.querySelectorAll"));
+    assert!(generic.contains("fd.resolveAndFill("));
   }
 }

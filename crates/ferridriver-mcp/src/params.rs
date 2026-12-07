@@ -162,6 +162,17 @@ pub struct EvaluateParams {
   pub session: SessionParam,
 }
 
+/// Output format for the `snapshot` tool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SnapshotFormat {
+  /// Compact accessibility tree with `[ref=eN]` handles (default).
+  #[default]
+  Aria,
+  /// Readable Markdown extraction of the page content.
+  Markdown,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SnapshotParams {
   #[serde(flatten)]
@@ -172,6 +183,27 @@ pub struct SnapshotParams {
     description = "Track key for incremental snapshots. When set, subsequent calls with the same key return only changed/new nodes."
   )]
   pub track: Option<String>,
+  #[schemars(
+    description = "CSS selector or landmark to scope the snapshot to (e.g. 'main', '#checkout-form', 'nav'). \
+    Captures only the matching subtree and returns a helpful error if the selector does not match."
+  )]
+  pub selector: Option<String>,
+  #[schemars(
+    description = "When true, filter the accessibility snapshot to keep only interactive elements \
+    (buttons, links, inputs, tabs, menus, dialogs, etc.) plus the headings and landmarks that \
+    contain them. Reduces token usage on content-heavy pages. Default: false."
+  )]
+  pub interactive_only: Option<bool>,
+  #[schemars(
+    description = "Maximum characters to return before truncating safely at a UTF-8 char boundary \
+    with a footer reporting omitted characters."
+  )]
+  pub max_chars: Option<usize>,
+  #[schemars(
+    description = "Output format: 'aria' (default, compact accessibility tree) or 'markdown' \
+    (readable Markdown extraction of page content)."
+  )]
+  pub format: Option<SnapshotFormat>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -260,6 +292,8 @@ pub enum DiagnosticsKind {
   TraceStop,
   /// Drill into one insight key (or `"waterfall"`) from the last cached trace.
   TraceInsight,
+  /// Inspect a recorded Playwright/ferridriver `.zip` trace archive offline without launching a browser.
+  TraceInspect,
   /// Unified Lighthouse-style audit across Performance, Accessibility, Best Practices, SEO, and Security.
   Audit,
   /// Axe-core accessibility audit with Lighthouse 0-100 Accessibility score and worst-first violations.
@@ -373,8 +407,8 @@ where
 pub struct DiagnosticsParams {
   #[schemars(
     description = "REQUIRED. One of: console, console_detail, network, network_detail, trace_start, trace_stop, \
-                   trace_insight, audit, accessibility, page_quality, heap_summary, heap_baseline, heap_diff, \
-                   heap_query, coverage_start, coverage_stop."
+                   trace_insight, trace_inspect, audit, accessibility, page_quality, heap_summary, heap_baseline, \
+                   heap_diff, heap_query, coverage_start, coverage_stop."
   )]
   pub r#type: DiagnosticsKind,
   #[schemars(description = "Filter level for console: log, warn, error, info, debug, all (default).")]
@@ -457,6 +491,18 @@ pub struct DiagnosticsParams {
   )]
   #[serde(default)]
   pub insight: Option<String>,
+  #[schemars(
+    description = "For trace_inspect: path to a recorded trace.zip archive (or loose trace directory) to inspect \
+                   offline without launching a browser. Under strict sandbox mode, confined to artifacts_root and script_root."
+  )]
+  #[serde(default)]
+  pub trace_path: Option<String>,
+  #[schemars(
+    description = "For trace_inspect: when true, list only failed actions alongside errors, failed network requests, \
+                   console errors, and deterministic heal candidates. Default: false."
+  )]
+  #[serde(default)]
+  pub errors_only: Option<bool>,
   #[schemars(description = "For accessibility: CSS selectors to restrict the axe-core audit to.")]
   #[serde(default)]
   pub include: Option<Vec<String>>,
@@ -577,6 +623,12 @@ pub struct WebMcpCallParams {
     description = "Milliseconds before the call is canceled in the page. Default: the page's default timeout; 0 waits without limit."
   )]
   pub timeout: Option<u64>,
+  #[schemars(
+    description = "Single-use confirmation token returned by a prior `confirmation_required` challenge \
+    when calling a WebMCP tool annotated `consequential: true`."
+  )]
+  #[serde(default)]
+  pub confirmation_token: Option<String>,
   #[serde(flatten)]
   pub session: SessionParam,
 }

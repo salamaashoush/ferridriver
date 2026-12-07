@@ -375,24 +375,143 @@ pub(crate) async fn teardown_test_fixtures(ctx: &Ctx<'_>) -> Result<(), ScriptEr
 
 /// A failure caught from test code, with the `matcherResult.ariaSnapshot`
 /// an `expect` failure carries, which the host needs alongside the
-/// message to write `error-context.md`.
+/// message to write `error-context.md`, plus any additional flattened
+/// sub-errors when an `AggregateError` (an Error with an `errors` array)
+/// was thrown (Playwright 1.61).
 struct Thrown {
   error: ScriptError,
+  extra_errors: Vec<ScriptError>,
   aria_snapshot: Option<String>,
 }
 
+/// Convert one JS value inside an `AggregateError.errors` array into a
+/// [`ScriptError`], matching [`caught_to_script_error`]'s formatting.
+fn value_to_script_error<'js>(ctx: &Ctx<'js>, value: &Value<'js>, source: &str) -> ScriptError {
+  if let Some(ex) = value.clone().into_exception() {
+    return caught_to_script_error(rquickjs::CaughtError::Exception(ex), source);
+  }
+  if let Some(obj) = value.as_object() {
+    let name = obj.get::<_, String>("name").ok().filter(|n| !n.is_empty());
+    let stack = obj.get::<_, String>("stack").ok().filter(|s| !s.is_empty());
+    if let Ok(message) = obj.get::<_, String>("message") {
+      return ScriptError {
+        kind: crate::error::ScriptErrorKind::Runtime,
+        name,
+        message,
+        stack,
+        line: None,
+        column: None,
+        source_snippet: None,
+      };
+    }
+  }
+  if let Some(s) = value.as_string()
+    && let Ok(text) = s.to_string()
+  {
+    return ScriptError::internal(text);
+  }
+  let text = ctx
+    .globals()
+    .get::<_, Function<'js>>("String")
+    .and_then(|f| f.call::<_, String>((value.clone(),)))
+    .unwrap_or_else(|_| format!("{value:?}"));
+  ScriptError::internal(text)
+}
+
+/// Detect an `AggregateError` (or any `Error` carrying an `errors` array)
+/// per Playwright 1.61's flattening rule.
+fn aggregate_error_items<'js>(value: &Value<'js>) -> Option<(Object<'js>, rquickjs::Array<'js>)> {
+  let obj = value.as_object()?;
+  let is_err = value.is_error() || obj.get::<_, String>("name").is_ok_and(|n| n == "AggregateError");
+  if !is_err {
+    return None;
+  }
+  let errors_val: Value<'js> = obj.get("errors").ok()?;
+  let arr = errors_val.into_array()?;
+  Some((obj.clone(), arr))
+}
+
+/// Recursively flatten an `AggregateError`'s `errors` array into separate
+/// [`ScriptError`] entries, with JS object-identity cycle protection so
+/// self-referential or mutually cyclic error graphs terminate cleanly.
+fn flatten_js_error<'js>(
+  ctx: &Ctx<'js>,
+  value: &Value<'js>,
+  source: &str,
+  seen: &mut Vec<Object<'js>>,
+  out: &mut Vec<ScriptError>,
+) {
+  if let Some((obj, arr)) = aggregate_error_items(value) {
+    if seen.contains(&obj) {
+      return;
+    }
+    seen.push(obj);
+    let before = out.len();
+    for item in arr.iter::<Value<'js>>().flatten() {
+      flatten_js_error(ctx, &item, source, seen, out);
+    }
+    if out.len() > before {
+      return;
+    }
+  }
+  out.push(value_to_script_error(ctx, value, source));
+}
+
+fn update_body_status(bridge: &Arc<dyn TestHostBridge>, first_err: Option<&Thrown>) {
+  let body_status = match first_err {
+    Some(e) if e.error.message.starts_with(TEST_SKIP_SENTINEL) => "skipped",
+    Some(_) => "failed",
+    None if !bridge.errors().is_empty() => "failed",
+    None => "passed",
+  };
+  bridge.set_status(body_status.to_string());
+}
+
+fn record_thrown_errors(bridge: &Arc<dyn TestHostBridge>, thrown: &Thrown) {
+  if thrown.error.message.starts_with(TEST_SKIP_SENTINEL) {
+    return;
+  }
+  bridge.record_error(
+    thrown.error.message.clone(),
+    thrown.error.stack.clone(),
+    None,
+    thrown.aria_snapshot.clone(),
+  );
+  for extra in &thrown.extra_errors {
+    bridge.record_error(extra.message.clone(), extra.stack.clone(), None, None);
+  }
+}
+
 impl Thrown {
-  fn caught(caught: rquickjs::CaughtError<'_>, source: &str) -> Self {
-    let thrown = match &caught {
-      rquickjs::CaughtError::Exception(e) => Some(e.as_object()),
-      rquickjs::CaughtError::Value(v) => v.as_object(),
+  fn caught<'js>(ctx: &Ctx<'js>, caught: rquickjs::CaughtError<'js>, source: &str) -> Self {
+    let thrown_val = match &caught {
+      rquickjs::CaughtError::Exception(e) => Some(e.as_object().as_value().clone()),
+      rquickjs::CaughtError::Value(v) => Some(v.clone()),
       rquickjs::CaughtError::Error(_) => None,
     };
-    let aria_snapshot = thrown
+    let aria_snapshot = thrown_val
+      .as_ref()
+      .and_then(Value::as_object)
       .and_then(|e| e.get::<_, Object<'_>>("matcherResult").ok())
       .and_then(|r| r.get::<_, Option<String>>("ariaSnapshot").ok().flatten());
+    if let Some(val) = &thrown_val
+      && aggregate_error_items(val).is_some()
+    {
+      let mut seen = Vec::new();
+      let mut flattened = Vec::new();
+      flatten_js_error(ctx, val, source, &mut seen, &mut flattened);
+      let mut iter = flattened.into_iter();
+      if let Some(first) = iter.next() {
+        return Self {
+          error: first,
+          extra_errors: iter.collect(),
+          aria_snapshot,
+        };
+      }
+    }
     Self {
       error: caught_to_script_error(caught, source),
+      extra_errors: Vec::new(),
       aria_snapshot,
     }
   }
@@ -402,6 +521,7 @@ impl From<ScriptError> for Thrown {
   fn from(error: ScriptError) -> Self {
     Self {
       error,
+      extra_errors: Vec::new(),
       aria_snapshot: None,
     }
   }
@@ -571,6 +691,7 @@ pub async fn run_script_test(
     let _ = clear_current_test(&ctx);
     match (result, teardown) {
       (Err(thrown), _) => {
+        record_thrown_errors(&bridge, &thrown);
         bridge.set_failure_context(thrown.aria_snapshot);
         Err(thrown.error)
       },
@@ -590,15 +711,20 @@ async fn drive_script(
     .ok_or_else(|| ScriptError::internal("no current test".to_string()))?
     .restore(ctx)
     .map_err(se)?;
+  let mut abort_rx = current_abort_rx(ctx)?;
   let requested: Vec<String> = SCRIPT_FIXTURES.iter().map(|name| (*name).to_string()).collect();
-  resolve_custom_fixtures(
-    ctx,
-    &world_obj,
-    BASE_FIXTURE_SET,
-    &requested,
-    &world.use_options,
-    &script.module_name,
-  )
+  race_abort(&mut abort_rx, async {
+    resolve_custom_fixtures(
+      ctx,
+      &world_obj,
+      BASE_FIXTURE_SET,
+      &requested,
+      &world.use_options,
+      &script.module_name,
+    )
+    .await
+    .map_err(Thrown::from)
+  })
   .await?;
   let globals = ctx.globals();
   for name in SCRIPT_FIXTURES {
@@ -622,16 +748,19 @@ async fn drive_script(
   #[expect(unsafe_code, reason = "rquickjs declares loading module bytecode unsafe")]
   let declared = unsafe { rquickjs::Module::load(ctx.clone(), &script.bytecode) }
     .catch(ctx)
-    .map_err(|e| Thrown::caught(e, &script.module_name))?;
+    .map_err(|e| Thrown::caught(ctx, e, &script.module_name))?;
   let (_, promise) = declared
     .eval()
     .catch(ctx)
-    .map_err(|e| Thrown::caught(e, &script.module_name))?;
-  promise
-    .into_future::<()>()
-    .await
-    .catch(ctx)
-    .map_err(|e| Thrown::caught(e, &script.module_name))
+    .map_err(|e| Thrown::caught(ctx, e, &script.module_name))?;
+  race_abort(&mut abort_rx, async {
+    promise
+      .into_future::<()>()
+      .await
+      .catch(ctx)
+      .map_err(|e| Thrown::caught(ctx, e, &script.module_name))
+  })
+  .await
 }
 
 /// A later test in the same VM must not find this run's page.
@@ -642,49 +771,151 @@ fn clear_script_globals(ctx: &Ctx<'_>) {
   }
 }
 
-async fn drive_current_test(ctx: &Ctx<'_>, spec: &RunTestSpec, world: &TestWorldData) -> Result<(), ScriptError> {
-  let (world_obj, info_obj, bridge, fixture_set, each_arg, func, per_function, custom, has_custom_fixtures) =
-    with_test_registry(ctx, |r| {
-      let current = r
-        .current
-        .as_ref()
-        .ok_or_else(|| ScriptError::internal("no current test".to_string()))?;
-      let t = &r.tests[spec.test_idx];
-      let has_custom = r.fixture_sets.get(t.fixture_set).is_some_and(|s| !s.is_empty());
-      let per_fn = requested_per_function(r, spec);
-      let req = if has_custom {
-        requested_names(r, spec)
-      } else {
-        Vec::new()
-      };
-      Ok::<_, ScriptError>((
-        current.world.clone(),
-        current.test_info.clone(),
-        Arc::clone(&current.bridge),
-        t.fixture_set,
-        t.each_arg.clone(),
-        t.func.clone(),
-        per_fn,
-        req,
-        has_custom,
-      ))
-    })??;
-  let world_obj = world_obj.restore(ctx).map_err(se)?;
-  let info_obj = info_obj.restore(ctx).map_err(se)?;
+/// Subscribe to the current test's `test.abort()` channel.
+fn current_abort_rx(ctx: &Ctx<'_>) -> Result<tokio::sync::watch::Receiver<Option<String>>, ScriptError> {
+  with_test_registry(ctx, |r| {
+    r.current
+      .as_ref()
+      .map(|c| c.abort_tx.subscribe())
+      .ok_or_else(|| ScriptError::internal("no current test".to_string()))
+  })?
+}
 
-  if !per_function.is_empty() {
-    validate_requested_names(ctx, &world_obj, fixture_set, &per_function)?;
+fn abort_message(rx: &tokio::sync::watch::Receiver<Option<String>>) -> Option<String> {
+  rx.borrow().clone()
+}
+
+async fn wait_for_abort(rx: &mut tokio::sync::watch::Receiver<Option<String>>) -> String {
+  if let Some(msg) = abort_message(rx) {
+    return msg;
   }
-  if has_custom_fixtures {
-    resolve_custom_fixtures(
-      ctx,
-      &world_obj,
-      fixture_set,
-      &custom,
-      &world.use_options,
-      &spec.source_label,
-    )
-    .await?;
+  while rx.changed().await.is_ok() {
+    if let Some(msg) = abort_message(rx) {
+      return msg;
+    }
+  }
+  std::future::pending::<String>().await
+}
+
+/// Race an async test phase against `test.abort(message?)`. When `fut` itself
+/// threw (e.g. a direct synchronous `test.abort()`), its `Thrown` error is
+/// preserved with the JS stack trace; when `test.abort()` was triggered from
+/// an unrelated callback (route handler, listener, timer) or swallowed by a
+/// `try/catch`, the abort message still immediately fails the phase.
+async fn race_abort<T>(
+  rx: &mut tokio::sync::watch::Receiver<Option<String>>,
+  fut: impl Future<Output = Result<T, Thrown>>,
+) -> Result<T, Thrown> {
+  if let Some(msg) = abort_message(rx) {
+    return Err(Thrown::from(ScriptError::internal(msg)));
+  }
+  tokio::select! {
+    biased;
+    msg = wait_for_abort(rx) => Err(Thrown::from(ScriptError::internal(msg))),
+    res = fut => match res {
+      Err(err) => Err(err),
+      Ok(val) => match abort_message(rx) {
+        Some(msg) => Err(Thrown::from(ScriptError::internal(msg))),
+        None => Ok(val),
+      },
+    }
+  }
+}
+
+async fn invoke_test_body<'js>(
+  ctx: &Ctx<'js>,
+  func: Persistent<Function<'static>>,
+  each_arg: Option<&serde_json::Value>,
+  world_obj: &Object<'js>,
+  info_obj: &Object<'js>,
+  source_label: &str,
+  abort_rx: &mut tokio::sync::watch::Receiver<Option<String>>,
+) -> Result<(), Thrown> {
+  let func = func.restore(ctx).map_err(se)?;
+  let second: Value<'_> = match each_arg {
+    Some(row) => crate::bindings::convert::json_to_js(ctx, row).map_err(se)?,
+    None => info_obj.clone().into_value(),
+  };
+  let called: rquickjs::Result<MaybePromise<'_>> = func.call((world_obj.clone(), second));
+  let mp = called.catch(ctx).map_err(|e| Thrown::caught(ctx, e, source_label))?;
+  race_abort(abort_rx, async {
+    mp.into_future::<Value<'_>>()
+      .await
+      .catch(ctx)
+      .map(|_| ())
+      .map_err(|e| Thrown::caught(ctx, e, source_label))
+  })
+  .await
+}
+
+struct PreparedTestRun {
+  world: Persistent<Object<'static>>,
+  test_info: Persistent<Object<'static>>,
+  bridge: Arc<dyn TestHostBridge>,
+  fixture_set: usize,
+  each_arg: Option<serde_json::Value>,
+  func: Persistent<Function<'static>>,
+  per_function: Vec<(String, Vec<String>)>,
+  custom: Vec<String>,
+  has_custom_fixtures: bool,
+  abort_rx: tokio::sync::watch::Receiver<Option<String>>,
+}
+
+fn prepare_current_test(ctx: &Ctx<'_>, spec: &RunTestSpec) -> Result<PreparedTestRun, ScriptError> {
+  with_test_registry(ctx, |r| {
+    let current = r
+      .current
+      .as_ref()
+      .ok_or_else(|| ScriptError::internal("no current test".to_string()))?;
+    let t = &r.tests[spec.test_idx];
+    let has_custom_fixtures = r.fixture_sets.get(t.fixture_set).is_some_and(|s| !s.is_empty());
+    let per_function = requested_per_function(r, spec);
+    let custom = if has_custom_fixtures {
+      requested_names(r, spec)
+    } else {
+      Vec::new()
+    };
+    Ok(PreparedTestRun {
+      world: current.world.clone(),
+      test_info: current.test_info.clone(),
+      bridge: Arc::clone(&current.bridge),
+      fixture_set: t.fixture_set,
+      each_arg: t.each_arg.clone(),
+      func: t.func.clone(),
+      per_function,
+      custom,
+      has_custom_fixtures,
+      abort_rx: current.abort_tx.subscribe(),
+    })
+  })?
+}
+
+async fn drive_current_test(ctx: &Ctx<'_>, spec: &RunTestSpec, world: &TestWorldData) -> Result<(), ScriptError> {
+  let mut run = prepare_current_test(ctx, spec)?;
+  let world_obj = run.world.restore(ctx).map_err(se)?;
+  let info_obj = run.test_info.restore(ctx).map_err(se)?;
+  if let Ok(fn_val) = run.func.clone().restore(ctx) {
+    info_obj.set("fn", fn_val).map_err(se)?;
+  }
+
+  if !run.per_function.is_empty() {
+    validate_requested_names(ctx, &world_obj, run.fixture_set, &run.per_function)?;
+  }
+  if run.has_custom_fixtures {
+    race_abort(&mut run.abort_rx, async {
+      resolve_custom_fixtures(
+        ctx,
+        &world_obj,
+        run.fixture_set,
+        &run.custom,
+        &world.use_options,
+        &spec.source_label,
+      )
+      .await
+      .map_err(Thrown::from)
+    })
+    .await
+    .map_err(|t| t.error)?;
   }
 
   let mut first_err: Option<Thrown> = None;
@@ -694,49 +925,74 @@ async fn drive_current_test(ctx: &Ctx<'_>, spec: &RunTestSpec, world: &TestWorld
   // before its beforeEach hooks run, but afterEach still runs, so the
   // failure travels the same road a hook failure does.
   for &m in &spec.modifiers {
-    match apply_suite_modifier(ctx, m, &world_obj, &info_obj, &spec.source_label).await {
-      Ok(()) => {},
-      Err(e) => {
-        first_err = Some(e.into());
-        break;
-      },
-    }
-  }
-
-  for &h in &spec.hooks_before {
-    if let Err(e) = invoke_hook_fn(ctx, h, &world_obj, &info_obj, &spec.source_label).await {
+    if let Err(e) = race_abort(&mut run.abort_rx, async {
+      apply_suite_modifier(ctx, m, &world_obj, &info_obj, &spec.source_label)
+        .await
+        .map_err(Thrown::from)
+    })
+    .await
+    {
       first_err = Some(e);
       break;
     }
   }
 
   if first_err.is_none() {
-    let func = func.restore(ctx).map_err(se)?;
-    let second: Value<'_> = match &each_arg {
-      Some(row) => crate::bindings::convert::json_to_js(ctx, row).map_err(se)?,
-      None => info_obj.clone().into_value(),
-    };
-    let called: rquickjs::Result<MaybePromise<'_>> = func.call((world_obj.clone(), second));
-    match called.catch(ctx) {
-      Ok(mp) => {
-        if let Err(e) = mp.into_future::<Value<'_>>().await.catch(ctx) {
-          first_err = Some(Thrown::caught(e, &spec.source_label));
-        }
-      },
-      Err(e) => first_err = Some(Thrown::caught(e, &spec.source_label)),
+    for &h in &spec.hooks_before {
+      if let Err(e) = race_abort(
+        &mut run.abort_rx,
+        invoke_hook_fn(ctx, h, &world_obj, &info_obj, &spec.source_label),
+      )
+      .await
+      {
+        record_thrown_errors(&run.bridge, &e);
+        first_err = Some(e);
+        break;
+      }
     }
   }
 
+  if first_err.is_none()
+    && let Err(e) = invoke_test_body(
+      ctx,
+      run.func,
+      run.each_arg.as_ref(),
+      &world_obj,
+      &info_obj,
+      &spec.source_label,
+      &mut run.abort_rx,
+    )
+    .await
+  {
+    record_thrown_errors(&run.bridge, &e);
+    first_err = Some(e);
+  }
+
+  update_body_status(&run.bridge, first_err.as_ref());
+
   // afterEach hooks always run (Playwright); the first error wins.
   for &h in &spec.hooks_after {
-    if let Err(e) = invoke_hook_fn(ctx, h, &world_obj, &info_obj, &spec.source_label).await {
+    let hook_res = if first_err.is_none() {
+      race_abort(
+        &mut run.abort_rx,
+        invoke_hook_fn(ctx, h, &world_obj, &info_obj, &spec.source_label),
+      )
+      .await
+    } else {
+      invoke_hook_fn(ctx, h, &world_obj, &info_obj, &spec.source_label).await
+    };
+    if let Err(e) = hook_res {
+      record_thrown_errors(&run.bridge, &e);
+      if !e.error.message.starts_with(TEST_SKIP_SENTINEL) {
+        run.bridge.set_status("failed".to_string());
+      }
       first_err.get_or_insert(e);
     }
   }
 
   match first_err {
     Some(thrown) => {
-      bridge.set_failure_context(thrown.aria_snapshot);
+      run.bridge.set_failure_context(thrown.aria_snapshot);
       Err(thrown.error)
     },
     None => Ok(()),
@@ -813,12 +1069,12 @@ async fn invoke_hook_fn<'js>(
   })??;
   let func = func.restore(ctx).map_err(se)?;
   let called: rquickjs::Result<MaybePromise<'_>> = func.call((world_obj.clone(), info_obj.clone()));
-  let mp = called.catch(ctx).map_err(|e| Thrown::caught(e, source_label))?;
+  let mp = called.catch(ctx).map_err(|e| Thrown::caught(ctx, e, source_label))?;
   mp.into_future::<Value<'_>>()
     .await
     .catch(ctx)
     .map(|_| ())
-    .map_err(|e| Thrown::caught(e, source_label))
+    .map_err(|e| Thrown::caught(ctx, e, source_label))
 }
 
 /// Execute one `beforeAll`/`afterAll` hook with its own fixtures
@@ -865,16 +1121,19 @@ pub async fn run_standalone_hook(
       fixture_set,
       &[(format!("{kind} hook"), requested.clone())],
     )?;
-    let result = async {
-      resolve_custom_fixtures(&ctx, &world_obj, fixture_set, &requested, &world.use_options, &source_label).await?;
-      invoke_hook_fn(&ctx, hook_idx, &world_obj, &info_obj, &source_label)
+    let mut abort_rx = current_abort_rx(&ctx)?;
+    let result = race_abort(&mut abort_rx, async {
+      resolve_custom_fixtures(&ctx, &world_obj, fixture_set, &requested, &world.use_options, &source_label)
         .await
-        .map_err(|thrown| {
-          bridge.set_failure_context(thrown.aria_snapshot);
-          thrown.error
-        })
-    }
-    .await;
+        .map_err(Thrown::from)?;
+      invoke_hook_fn(&ctx, hook_idx, &world_obj, &info_obj, &source_label).await
+    })
+    .await
+    .map_err(|thrown| {
+      record_thrown_errors(&bridge, &thrown);
+      bridge.set_failure_context(thrown.aria_snapshot);
+      thrown.error
+    });
 
     fold_pushed_annotations(&ctx);
     let teardown = teardown_test_fixtures(&ctx).await;

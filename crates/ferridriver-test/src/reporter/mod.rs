@@ -8,6 +8,7 @@ pub mod blob;
 pub mod ctrf;
 pub mod dot;
 pub mod empty;
+pub mod failures;
 pub mod github;
 pub mod html;
 pub mod json;
@@ -159,9 +160,12 @@ pub enum ReporterEvent {
   /// subscriber and every reporter within one.
   TestFinished { outcome: Arc<TestOutcome> },
   /// An error that belongs to no single test — a config failure, a
-  /// worker that died, a global-setup throw. Mirrors Playwright's
-  /// `Reporter.onError`.
-  RunError { error: Box<crate::model::TestFailure> },
+  /// worker that died, a global-setup throw, or a worker fixture teardown
+  /// failure. Mirrors Playwright 1.60's `Reporter.onError(error, workerInfo?)`.
+  RunError {
+    error: Box<crate::model::TestFailure>,
+    worker_info: Option<Box<api::WorkerInfo>>,
+  },
   /// A worker has shut down.
   WorkerFinished { worker_id: u32 },
   /// The entire run completed.
@@ -199,6 +203,12 @@ pub struct TestRunEdits {
 pub trait Reporter: Send + Sync {
   /// Called for every event.
   async fn on_event(&mut self, event: &ReporterEvent);
+
+  /// Called on run-level or worker-level errors, with the originating
+  /// [`api::WorkerInfo`] when the error came from a worker (Playwright 1.60's
+  /// `Reporter.onError(error, workerInfo?)`). Default impl is a no-op so
+  /// existing reporters remain source-compatible.
+  async fn on_error(&mut self, _error: &crate::model::TestFailure, _worker_info: Option<&api::WorkerInfo>) {}
 
   /// Called after the run to finalize output (write files, close streams).
   async fn finalize(&mut self) -> ferridriver::error::Result<()> {
@@ -267,6 +277,9 @@ impl ReporterSet {
   pub async fn emit(&mut self, event: &ReporterEvent) {
     for reporter in &mut self.reporters {
       reporter.on_event(event).await;
+      if let ReporterEvent::RunError { error, worker_info } = event {
+        reporter.on_error(error, worker_info.as_deref()).await;
+      }
     }
   }
 
@@ -527,6 +540,7 @@ pub const REPORTER_NAMES: &[&str] = &[
   "list",
   "line",
   "dot",
+  "failures",
   "json",
   "junit",
   "html",
@@ -578,6 +592,7 @@ fn console_reporter(
   let slow = || report_slow_tests.cloned();
   Some(match entry.name.as_str() {
     "dot" => Box::new(dot::DotReporter::new().with_slow_tests_config(slow())),
+    "failures" => Box::new(failures::FailuresReporter::new().with_slow_tests_config(slow())),
     "null" | "empty" => Box::new(empty::EmptyReporter),
     "github" => {
       // Wraps the terminal reporter so users see human-readable
@@ -612,13 +627,18 @@ fn document_reporter(
   let opts = &entry.options;
   let out = |default_name: &str| base::resolve_output_file(&entry.name, opts, output_dir, default_name);
   Some(match entry.name.as_str() {
-    "json" => Box::new(json::JsonReporter::new(out("results.json")).with_config(config)),
+    "json" => Box::new(
+      json::JsonReporter::new(out("results.json"))
+        .with_config(config)
+        .with_only_failures(base::bool_option(opts, "json", "onlyFailures")),
+    ),
     "junit" => Box::new(
       junit::JUnitReporter::new(out("junit.xml"))
         .with_include_project_in_test_name(base::bool_option(opts, "junit", "includeProjectInTestName"))
         .with_include_retries(base::bool_option(opts, "junit", "includeRetries"))
         .with_strip_ansi(base::bool_option(opts, "junit", "stripANSIControlSequences"))
         .with_omit_tags(base::bool_option(opts, "junit", "omitTags"))
+        .with_only_failures(base::bool_option(opts, "junit", "onlyFailures"))
         .with_suite_id(base::str_option(opts, "suiteId").unwrap_or_default())
         .with_suite_name(base::str_option(opts, "suiteName").unwrap_or_default()),
     ),
@@ -632,8 +652,11 @@ fn document_reporter(
         || "report.zip".to_string(),
         |(current, _)| format!("report-{current}.zip"),
       );
+      let explicit_file = base::str_option(opts, "path").is_some()
+        || base::str_option(opts, "outputFile").is_some()
+        || base::str_option(opts, "output_file").is_some();
       let path = base::str_option(opts, "path").map_or_else(|| out(&default_name), std::path::PathBuf::from);
-      let mut reporter = blob::BlobReporter::new(path);
+      let mut reporter = blob::BlobReporter::new(path).with_clean_output_dir(!explicit_file && shard.is_none());
       if let Some((current, total)) = shard {
         reporter = reporter.with_shard(current, total);
       }
@@ -653,8 +676,10 @@ fn document_reporter(
       Box::new(reporter)
     },
     "html" => {
-      let mut reporter =
-        html::HtmlReporter::new(out("report.html")).with_merge_files(base::bool_option(opts, "html", "mergeFiles"));
+      let mut reporter = html::HtmlReporter::new(out("report.html"))
+        .with_merge_files(base::bool_option(opts, "html", "mergeFiles"))
+        .with_only_failures(base::bool_option(opts, "html", "onlyFailures"))
+        .with_no_copy_prompt(base::bool_option(opts, "html", "noCopyPrompt"));
       if let Some(open) = base::str_option(opts, "open") {
         reporter = reporter.with_open_mode(html::OpenMode::parse(&open));
       }
@@ -771,7 +796,18 @@ fn build_reporters(
     .filter(|name| {
       matches!(
         *name,
-        "terminal" | "list" | "bdd" | "default" | "" | "line" | "dot" | "progress" | "github" | "tap" | "tap-flat"
+        "terminal"
+          | "list"
+          | "bdd"
+          | "default"
+          | ""
+          | "line"
+          | "dot"
+          | "failures"
+          | "progress"
+          | "github"
+          | "tap"
+          | "tap-flat"
       )
     })
     .collect();
@@ -789,4 +825,122 @@ fn build_reporters(
   }
 
   ReporterSet::new(reporters)
+}
+
+#[cfg(test)]
+mod tests {
+  use std::collections::BTreeMap;
+  use std::sync::Arc;
+
+  use super::*;
+  use crate::config::{ReporterConfig, TestConfig};
+  use crate::model::{TestId, TestOutcome, TestStatus};
+
+  #[test]
+  fn failures_reporter_is_registered_and_writes_to_stdio() {
+    assert!(REPORTER_NAMES.contains(&"failures"));
+    let cfg = TestConfig::default();
+    let entry = ReporterConfig {
+      name: "failures".into(),
+      options: BTreeMap::new(),
+    };
+    let set = create_reporters_pub(&[entry], &cfg);
+    assert!(set.prints_to_stdio());
+  }
+
+  #[tokio::test]
+  async fn document_reporters_parse_camel_and_snake_only_failures() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = TestConfig {
+      output_dir: dir.path().to_path_buf(),
+      ..TestConfig::default()
+    };
+
+    let mut json_opts = BTreeMap::new();
+    json_opts.insert("onlyFailures".into(), serde_json::json!(true));
+    let mut junit_opts = BTreeMap::new();
+    junit_opts.insert("only_failures".into(), serde_json::json!(true));
+    let mut html_opts = BTreeMap::new();
+    html_opts.insert("onlyFailures".into(), serde_json::json!(true));
+
+    let mut set = create_reporters_mode(
+      &[
+        ReporterConfig {
+          name: "json".into(),
+          options: json_opts,
+        },
+        ReporterConfig {
+          name: "junit".into(),
+          options: junit_opts,
+        },
+        ReporterConfig {
+          name: "html".into(),
+          options: html_opts,
+        },
+      ],
+      &cfg,
+      ReporterMode::Merge,
+    );
+
+    let pass = Arc::new(TestOutcome {
+      test_id: TestId {
+        file: "a.spec.ts".into(),
+        name: "passing test".into(),
+        ..Default::default()
+      },
+      status: TestStatus::Passed,
+      ..Default::default()
+    });
+    let fail = Arc::new(TestOutcome {
+      test_id: TestId {
+        file: "a.spec.ts".into(),
+        name: "failing test".into(),
+        ..Default::default()
+      },
+      status: TestStatus::Failed,
+      ..Default::default()
+    });
+    set.emit(&ReporterEvent::TestFinished { outcome: pass }).await;
+    set.emit(&ReporterEvent::TestFinished { outcome: fail }).await;
+    set.finalize().await;
+
+    let json_text = std::fs::read_to_string(dir.path().join("results.json")).expect("json");
+    assert!(!json_text.contains("passing test"), "{json_text}");
+    assert!(json_text.contains("failing test"), "{json_text}");
+
+    let junit_text = std::fs::read_to_string(dir.path().join("junit.xml")).expect("junit");
+    assert!(!junit_text.contains("passing test"), "{junit_text}");
+    assert!(junit_text.contains("failing test"), "{junit_text}");
+
+    let html_text = std::fs::read_to_string(dir.path().join("report.html")).expect("html");
+    assert!(!html_text.contains("passing test"), "{html_text}");
+    assert!(html_text.contains("failing test"), "{html_text}");
+  }
+
+  #[tokio::test]
+  async fn html_reporter_parses_camel_and_snake_no_copy_prompt() {
+    for key in ["noCopyPrompt", "no_copy_prompt"] {
+      let dir = tempfile::tempdir().expect("tempdir");
+      let cfg = TestConfig {
+        output_dir: dir.path().to_path_buf(),
+        ..TestConfig::default()
+      };
+      let mut opts = BTreeMap::new();
+      opts.insert(key.into(), serde_json::json!(true));
+      let mut set = create_reporters_mode(
+        &[ReporterConfig {
+          name: "html".into(),
+          options: opts,
+        }],
+        &cfg,
+        ReporterMode::Merge,
+      );
+      set.finalize().await;
+      let html_text = std::fs::read_to_string(dir.path().join("report.html")).expect("html");
+      assert!(
+        html_text.contains("\"no_copy_prompt\":true"),
+        "option `{key}` should serialize no_copy_prompt:true"
+      );
+    }
+  }
 }

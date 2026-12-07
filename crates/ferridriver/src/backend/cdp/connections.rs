@@ -87,15 +87,21 @@ impl ContextConnections {
 
   /// Open a page in a context on a connection of its own; `None` for a
   /// context that is not one of these.
-  pub(crate) fn new_page<'a>(
+  pub(crate) fn new_page_with_options<'a>(
     &'a self,
     browser_context_id: &str,
     url: &'a str,
     viewport: Option<&'a crate::options::ViewportConfig>,
+    options: crate::options::NewPageOptions,
   ) -> Option<Erased<'a, crate::backend::AnyPage>> {
     let routed = self.route(browser_context_id)?;
     Some(Box::pin(async move {
-      Box::pin(routed.browser.new_page(url, Some(&routed.raw), viewport)).await
+      Box::pin(
+        routed
+          .browser
+          .new_page_with_options(url, Some(&routed.raw), viewport, options),
+      )
+      .await
     }))
   }
 

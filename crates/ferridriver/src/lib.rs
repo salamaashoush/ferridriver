@@ -45,6 +45,7 @@ pub mod console_message;
 pub mod context;
 pub mod coverage;
 pub mod credentials;
+pub mod debugger;
 pub use ferridriver_types::devices;
 pub mod dialog;
 pub use ferridriver_driver::disposable;
@@ -63,6 +64,7 @@ pub mod locator;
 pub mod locator_builder;
 pub use ferridriver_trace::locator_generator;
 pub mod locator_handler;
+pub mod navigation_policy;
 pub mod network;
 pub(crate) mod network_idle;
 pub mod observed;
@@ -70,13 +72,18 @@ pub(crate) use ferridriver_driver::operation_budget;
 pub mod options;
 pub mod page;
 pub mod page_tools;
+pub mod pool;
 pub use ferridriver_driver::pause;
 pub(crate) use ferridriver_driver::permissions;
+pub mod picker;
 pub mod protocol;
 pub mod response;
+pub mod screencast;
+pub mod secret_fill;
 pub(crate) mod snapshotter;
 pub use ferridriver_driver::totp;
 pub use ferridriver_driver::url_matcher;
+pub mod web_bot_auth;
 pub mod web_error;
 pub mod web_mcp;
 
@@ -84,7 +91,7 @@ pub use action::Action;
 pub use browser::Browser;
 pub use browser_resources::BrowserResources;
 pub use browser_type::{BrowserType, chromium, firefox, ladybird, lightpanda, safari, webkit};
-pub use cdp_session::CdpSession;
+pub use cdp_session::{CdpSendOptions, CdpSession};
 pub use clock::Clock;
 pub use context::{BrowserContext, ContextRef};
 pub use disposable::Disposable;
@@ -112,7 +119,8 @@ pub mod prelude {
   pub use crate::http_client::{HttpClient, HttpResponse};
   pub use crate::locator::Locator;
   pub use crate::options::{
-    FilePayload, LoadState, MediaOverride, MouseButton, SelectOptionValue, StorageStateInput, ViewportOption,
+    FilePayload, LoadState, MediaOverride, MouseButton, NewPageOptions, SelectOptionValue, StorageStateInput,
+    ViewportOption,
   };
   pub use crate::page::Page;
   pub use crate::route::{ContinueOverrides, FulfillResponse, Route};

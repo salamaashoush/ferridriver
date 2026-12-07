@@ -589,6 +589,10 @@ declare global {
 
   interface McpConfigDefaults {
     browser?: unknown;
+    confirmConsequential?: unknown;
+    frameUntrusted?: unknown;
+    remoteArtifacts?: unknown;
+    sandbox?: unknown;
     server?: unknown;
   }
 

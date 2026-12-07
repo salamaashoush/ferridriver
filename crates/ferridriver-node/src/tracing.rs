@@ -27,14 +27,18 @@ pub struct StartHarOptionsJs {
   pub resources_dir: Option<String>,
 }
 
-/// `context.tracing` — Playwright's `Tracing`.
+/// `context.tracing` / `apiRequestContext.tracing` — Playwright's `Tracing`.
 #[napi]
 pub struct Tracing {
-  inner: ferridriver::ContextRef,
+  inner: ferridriver::tracing::Tracing,
 }
 
 impl Tracing {
-  pub(crate) fn wrap(inner: ferridriver::ContextRef) -> Self {
+  pub(crate) fn wrap(inner: &ferridriver::ContextRef) -> Self {
+    Self { inner: inner.tracing() }
+  }
+
+  pub(crate) fn from_core(inner: ferridriver::tracing::Tracing) -> Self {
     Self { inner }
   }
 }
@@ -50,13 +54,13 @@ impl Tracing {
   )]
   pub async fn start_har(&self, path: String, options: Option<StartHarOptionsJs>) -> Result<()> {
     let opts = build_start_har_options(options.as_ref())?;
-    self.inner.tracing().start_har(path, opts).await.into_napi()
+    self.inner.start_har(path, opts).await.into_napi()
   }
 
   /// Playwright: `tracing.stopHar()`. Writes the recorded HAR to disk.
   #[napi]
   pub async fn stop_har(&self) -> Result<()> {
-    self.inner.tracing().stop_har().await.into_napi()
+    self.inner.stop_har().await.into_napi()
   }
 
   /// Playwright: `tracing.start(options?: { name?, title?, screenshots?,
@@ -68,14 +72,14 @@ impl Tracing {
   )]
   pub async fn start(&self, options: Option<TracingStartOptionsJs>) -> Result<()> {
     let opts = options.map(Into::into);
-    self.inner.tracing().start().maybe_options(opts).await.into_napi()
+    self.inner.start().maybe_options(opts).await.into_napi()
   }
 
   /// Playwright: `tracing.startChunk(options?: { name?, title? })`.
   #[napi(ts_args_type = "options?: { name?: string, title?: string }")]
   pub async fn start_chunk(&self, options: Option<TracingChunkOptionsJs>) -> Result<()> {
     let opts = options.map(Into::into);
-    self.inner.tracing().start_chunk().maybe_options(opts).await.into_napi()
+    self.inner.start_chunk().maybe_options(opts).await.into_napi()
   }
 
   /// Playwright: `tracing.group(name, options?: { location? })`. Nests
@@ -89,27 +93,27 @@ impl Tracing {
         line: location.line.unwrap_or(0),
         column: location.column.unwrap_or(0),
       });
-    self.inner.tracing().group(name, location).into_napi()
+    self.inner.group(name, location).into_napi()
   }
 
   /// Playwright: `tracing.groupEnd()`.
   #[napi]
   pub fn group_end(&self) -> Result<()> {
-    self.inner.tracing().group_end().into_napi()
+    self.inner.group_end().into_napi()
   }
 
   /// Playwright: `tracing.stopChunk(options?: { path? })`.
   #[napi(ts_args_type = "options?: { path?: string }")]
   pub async fn stop_chunk(&self, options: Option<TracingStopOptionsJs>) -> Result<()> {
     let opts = options.map(Into::into);
-    self.inner.tracing().stop_chunk().maybe_options(opts).await.into_napi()
+    self.inner.stop_chunk().maybe_options(opts).await.into_napi()
   }
 
   /// Playwright: `tracing.stop(options?: { path? })`.
   #[napi(ts_args_type = "options?: { path?: string }")]
   pub async fn stop(&self, options: Option<TracingStopOptionsJs>) -> Result<()> {
     let opts = options.map(Into::into);
-    self.inner.tracing().stop().maybe_options(opts).await.into_napi()
+    self.inner.stop().maybe_options(opts).await.into_napi()
   }
 }
 

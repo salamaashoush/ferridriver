@@ -33,6 +33,14 @@
 
 pub mod devserver;
 pub mod server;
+pub mod stories;
+
+pub use stories::{
+  DEFAULT_STORY_ROOT_SELECTOR, GalleryConfig, INJECTED_STORY_GALLERY_JS, MountedStory, StoryMountOptions,
+  StoryMountRequest, StoryUnmountRequest, StoryUpdateRequest, build_story_mount_script, build_story_unmount_script,
+  build_story_update_script, build_story_url, ct_gallery_url, gallery_document_url, mount_story,
+  mount_story_with_options,
+};
 
 use rustc_hash::FxHashMap;
 

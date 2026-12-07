@@ -787,13 +787,19 @@ const REFUSED_DEFAULT_SECTIONS: &[(&str, &str)] = &[
   ),
 ];
 
-/// The one key inside a permitted section that is refused for the same
-/// reason: the module-alias table is read by the first bundle, which is
-/// the extraction that produced this contribution.
-const REFUSED_DEFAULT_KEYS: &[(&str, &str)] = &[(
-  "test.moduleAliases",
-  "the alias table is sealed by the first bundle, which is the one that read this package",
-)];
+/// Keys inside permitted sections that an extension may not contribute
+/// defaults for: either sealed before the extension ran, or operator-only
+/// security posture.
+const REFUSED_DEFAULT_KEYS: &[(&str, &str)] = &[
+  (
+    "test.moduleAliases",
+    "the alias table is sealed by the first bundle, which is the one that read this package",
+  ),
+  (
+    "mcp.sandbox",
+    "the MCP sandbox profile is the operator's to set, never an extension's",
+  ),
+];
 
 /// Check one `defineDefaults` payload before it is merged.
 ///

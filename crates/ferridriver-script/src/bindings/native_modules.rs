@@ -596,6 +596,7 @@ const FERRIDRIVER_EXPORTS: &[&str] = &[
   "vars",
   "sidecars",
   "artifacts",
+  "secrets",
   "totp",
   "analyzeTrace",
   "HeapSnapshot",
@@ -634,6 +635,7 @@ fn ferridriver_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
     "vars",
     "sidecars",
     "artifacts",
+    "secrets",
     "totp",
     "analyzeTrace",
   ] {

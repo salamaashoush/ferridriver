@@ -318,6 +318,17 @@ impl TestRecord {
     !matches!(self.outcome_kind(), TestOutcomeKind::Unexpected)
   }
 
+  /// Whether this record is kept when a reporter's `onlyFailures` option
+  /// is enabled: unexpected failures (failed/timedOut), flaky tests, and
+  /// interrupted tests (excluding clean passes and skipped tests).
+  #[must_use]
+  pub fn is_failure_or_flaky(&self) -> bool {
+    matches!(
+      self.outcome_kind(),
+      TestOutcomeKind::Unexpected | TestOutcomeKind::Flaky
+    ) || self.attempts.iter().any(|a| a.status == TestStatus::Interrupted)
+  }
+
   /// Wall time across every attempt.
   #[must_use]
   pub fn total_duration(&self) -> Duration {
@@ -415,7 +426,7 @@ impl ResultCollector {
         self.run.start_time = *start_time;
         None
       },
-      ReporterEvent::RunError { error } => {
+      ReporterEvent::RunError { error, .. } => {
         self.errors.push((**error).clone());
         None
       },
@@ -728,6 +739,43 @@ pub fn format_failure(screen: Screen, record: &TestRecord, index: Option<usize>)
     // A flaky test whose failing attempt carried no error still belongs
     // in the list — print the header alone.
     lines.push(screen.red(&format_test_header(screen, record, "  ", index, true)));
+  }
+  lines.push(String::new());
+  lines.join("\n")
+}
+
+/// The failure body for a single attempt, as printed live by the
+/// `failures` reporter the moment an attempt fails.
+#[must_use]
+pub fn format_attempt_failure(screen: Screen, outcome: &TestOutcome, index: Option<usize>) -> String {
+  let title = format_test_title(outcome);
+  let numbered = match index {
+    Some(i) => format!("  {i}) {title}"),
+    None => format!("  {title}"),
+  };
+  let steps = failing_step_path(&outcome.steps);
+  let mut header = if steps.is_empty() {
+    numbered
+  } else {
+    format!("{numbered} › {}", steps.join(" › "))
+  };
+  if outcome.attempt > 1 {
+    use std::fmt::Write as _;
+    let _ = write!(header, " (retry #{})", outcome.attempt - 1);
+  }
+  let mut lines = vec![screen.red(&screen.separator(&header))];
+  for error in attempt_errors(outcome) {
+    lines.push(String::new());
+    lines.push(indent(&format_error(screen, error), "    "));
+  }
+  lines.extend(attachment_lines(screen, &outcome.attachments));
+  for (label, text) in [("stdout", &outcome.stdout), ("stderr", &outcome.stderr)] {
+    if text.trim().is_empty() {
+      continue;
+    }
+    lines.push(String::new());
+    lines.push(screen.dim(&screen.separator(&format!("    {label}"))));
+    lines.push(indent(text.trim_end(), "    "));
   }
   lines.push(String::new());
   lines.join("\n")

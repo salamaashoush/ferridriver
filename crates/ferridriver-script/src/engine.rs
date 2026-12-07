@@ -90,6 +90,10 @@ pub struct ScriptEngineConfig {
   /// the returned value, and the failure. Redacting at the runtime means
   /// a host cannot forget to do it on one of the three paths.
   pub secrets: ferridriver::response::Secrets,
+  /// Origin-scoped secrets available for blind injection via `secrets.fill`
+  /// and metadata inspection via `secrets.list`. Every secret in this store
+  /// is also automatically registered with the runtime redactor.
+  pub scoped_secrets: Arc<ferridriver::secret_fill::ScopedSecretStore>,
   /// Ceiling on the artifacts root, enforced by whichever host owns the
   /// output directory. Carried here so a session published by
   /// `browser.bind()` inherits the ceiling of the VM that bound it.
@@ -127,6 +131,7 @@ impl Default for ScriptEngineConfig {
       sidecar_pool: None,
       console_sink: None,
       secrets: ferridriver::response::Secrets::default(),
+      scoped_secrets: Arc::new(ferridriver::secret_fill::ScopedSecretStore::default()),
       artifacts_budget: None,
       test_debug: None,
       script_id: None,
@@ -157,17 +162,28 @@ impl ScriptEngineConfig {
   }
 }
 
-/// The operator's declared secrets as the runtime's redactor.
+/// The operator's declared secrets (plus any origin-scoped secrets) as the
+/// runtime's redactor.
 #[derive(Debug)]
-struct SecretsRedactor(ferridriver::response::Secrets);
+struct SecretsRedactor {
+  primary: ferridriver::response::Secrets,
+  scoped: ferridriver::response::Secrets,
+}
 
 impl ferrijs::Redactor for SecretsRedactor {
   fn redact<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
-    self.0.redact(text)
+    let first = self.primary.redact(text);
+    if self.scoped.is_empty() {
+      return first;
+    }
+    match first {
+      std::borrow::Cow::Borrowed(s) => self.scoped.redact(s),
+      std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(self.scoped.redact(&s).into_owned()),
+    }
   }
 
   fn is_empty(&self) -> bool {
-    self.0.is_empty()
+    self.primary.is_empty() && self.scoped.is_empty()
   }
 }
 
@@ -817,8 +833,12 @@ impl Session {
         .fs_global(true)
         .fetch(Arc::clone(&fetch) as Arc<dyn ferrijs::fetch::FetchBackend>)
         .extension(extension);
-      if !config.secrets.is_empty() {
-        builder = builder.redactor(Arc::new(SecretsRedactor(config.secrets.clone())));
+      let scoped_redactor = config.scoped_secrets.to_redactor();
+      if !config.secrets.is_empty() || !scoped_redactor.is_empty() {
+        builder = builder.redactor(Arc::new(SecretsRedactor {
+          primary: config.secrets.clone(),
+          scoped: scoped_redactor,
+        }));
       }
       let rt = builder.build().await?;
       Ok(Self {
@@ -926,6 +946,7 @@ impl Session {
       request: context.request.clone(),
       default_request: Arc::clone(&self.default_request),
       browser: context.browser.clone(),
+      scoped_secrets: Arc::clone(&self.config.scoped_secrets),
       vm: self.rt.handle(),
       fetch: Arc::clone(&self.fetch),
     }
@@ -1162,6 +1183,7 @@ struct GlobalsInstall {
   request: Option<Arc<ferridriver::http_client::HttpClient>>,
   default_request: Arc<ferridriver::http_client::HttpClient>,
   browser: Option<Arc<ferridriver::Browser>>,
+  scoped_secrets: Arc<ferridriver::secret_fill::ScopedSecretStore>,
   /// VM-loop handle -- passed to `install_page` so `page.route`
   /// callbacks can dispatch back into JS from a separate tokio task.
   vm: ferrijs::VmHandle,
@@ -1176,9 +1198,11 @@ struct GlobalsInstall {
 /// `args` and `console` are the runtime's, refreshed by the run bracket.
 fn install_call_globals(ctx: &Ctx<'_>, inst: GlobalsInstall) -> Result<(), ScriptError> {
   let fail = |e: rquickjs::Error| ScriptError::internal(format!("failed to install globals: {e}"));
+  let secrets_page = inst.page.clone();
   if let Some(page) = inst.page {
     crate::bindings::install_page(ctx, page, inst.vm.clone()).map_err(fail)?;
   }
+  crate::bindings::install_secrets(ctx, inst.scoped_secrets, secrets_page).map_err(fail)?;
   if let Some(bcx) = inst.browser_context {
     crate::bindings::install_browser_context(ctx, bcx).map_err(fail)?;
   }

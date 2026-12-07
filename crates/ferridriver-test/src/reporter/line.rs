@@ -155,7 +155,7 @@ impl Reporter for LineReporter {
         self.out.write_raw(&block);
       },
 
-      ReporterEvent::RunError { error } => {
+      ReporterEvent::RunError { error, .. } => {
         let erase = self.erase().to_string();
         self
           .out

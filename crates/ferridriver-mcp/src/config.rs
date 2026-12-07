@@ -6,7 +6,7 @@
 
 pub use ferridriver_config::browser::InstanceConfig;
 pub use ferridriver_config::mcp::{
-  BrowserConfig, DEFAULT_CACHE_TTL, DEFAULT_SERVER_NAME, DISCOVER_TCP_TIMEOUT, McpConfig, ServerConfig,
+  BrowserConfig, DEFAULT_CACHE_TTL, DEFAULT_SERVER_NAME, DISCOVER_TCP_TIMEOUT, McpConfig, SandboxProfile, ServerConfig,
 };
 
 /// Backwards-compatible alias. Prefer `McpConfig`.
@@ -71,6 +71,26 @@ impl McpServerConfig for McpConfig {
   fn server_instructions(&self) -> &str {
     McpConfig::server_instructions(self, DEFAULT_INSTRUCTIONS)
   }
+
+  fn strict_sandbox(&self) -> bool {
+    McpConfig::strict_sandbox(self)
+  }
+
+  fn remote_artifacts(&self) -> bool {
+    McpConfig::remote_artifacts(self)
+  }
+
+  fn frame_untrusted(&self) -> bool {
+    McpConfig::frame_untrusted(self)
+  }
+
+  fn navigation_policy(&self) -> Option<ferridriver::navigation_policy::NavigationPolicy> {
+    McpConfig::navigation_policy(self)
+  }
+
+  fn confirm_consequential(&self) -> bool {
+    McpConfig::confirm_consequential(self)
+  }
 }
 
 /// The whole config document as the server's configuration.
@@ -116,9 +136,20 @@ impl McpServerConfig for ferridriver_config::FerridriverConfig {
     }
   }
 
+  fn scoped_secrets(&self) -> std::sync::Arc<ferridriver::secret_fill::ScopedSecretStore> {
+    match self.secrets.resolve_scoped() {
+      Ok(store) => std::sync::Arc::new(store),
+      Err(e) => {
+        tracing::error!(error = %e, "scoped secrets unavailable; secrets.fill store will be empty");
+        std::sync::Arc::new(ferridriver::secret_fill::ScopedSecretStore::default())
+      },
+    }
+  }
+
   fn script_engine_config(&self) -> ferridriver_script::ScriptEngineConfig {
     let mut cfg = ferridriver_script::ScriptEngineConfig {
       secrets: McpServerConfig::secrets(self),
+      scoped_secrets: McpServerConfig::scoped_secrets(self),
       artifacts_budget: self.artifacts_max_bytes.map(ferridriver::response::OutputBudget::new),
       ..Default::default()
     };
@@ -184,5 +215,31 @@ impl McpServerConfig for ferridriver_config::FerridriverConfig {
 
   fn server_instructions(&self) -> &str {
     self.mcp.server_instructions(DEFAULT_INSTRUCTIONS)
+  }
+
+  fn strict_sandbox(&self) -> bool {
+    self.mcp.strict_sandbox()
+  }
+
+  fn remote_artifacts(&self) -> bool {
+    self.mcp.remote_artifacts()
+  }
+
+  fn frame_untrusted(&self) -> bool {
+    self.mcp.frame_untrusted()
+  }
+
+  fn navigation_policy(&self) -> Option<ferridriver::navigation_policy::NavigationPolicy> {
+    self
+      .mcp
+      .browser
+      .policy
+      .as_ref()
+      .or(self.browser.policy.as_ref())
+      .map(ferridriver_config::NavigationPolicyConfig::to_policy)
+  }
+
+  fn confirm_consequential(&self) -> bool {
+    self.mcp.confirm_consequential()
   }
 }

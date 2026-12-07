@@ -29,17 +29,30 @@ export interface TestProject {
   name: string;
 }
 
+export interface TestInfoError {
+  message?: string;
+  stack?: string;
+  value?: string;
+  cause?: TestInfoError;
+  errorContext?: string;
+  location?: Location;
+}
+
 export interface TestInfo {
+  readonly testId: string;
   readonly title: string;
   readonly titlePath: string[];
   readonly file: string;
   readonly line: number;
   readonly column: number;
+  readonly fn: Function;
   readonly retry: number;
   readonly workerIndex: number;
   readonly parallelIndex: number;
   readonly repeatEachIndex: number;
   readonly timeout: number;
+  readonly duration: number;
+  readonly status?: 'passed' | 'failed' | 'timedOut' | 'skipped' | 'interrupted';
   readonly expectedStatus: 'passed' | 'failed' | 'timedOut' | 'skipped';
   readonly tags: string[];
   readonly outputDir: string;
@@ -50,8 +63,10 @@ export interface TestInfo {
   readonly config: Record<string, unknown>;
   /** What the test declared and recorded; pushing onto it records the annotation, as in Playwright. */
   annotations: TestDetailsAnnotation[];
+  readonly attachments: ReporterAttachment[];
   readonly attachmentCount: number;
-  readonly errors: string[];
+  readonly error?: TestInfoError;
+  readonly errors: Array<TestInfoError | string>;
   attach(
     name: string,
     contentType: string,
@@ -189,6 +204,7 @@ export interface FixtureOptions {
 /// What a worker-scoped fixture is given as its third argument: the part
 /// of `TestInfo` every test in the worker shares.
 export interface WorkerInfo {
+  readonly config: ReporterFullConfig;
   readonly workerIndex: number;
   readonly parallelIndex: number;
   readonly project: TestProject;
@@ -277,6 +293,7 @@ export interface TestType<TFixtures = TestFixtures, TWorkerFixtures = object> {
   use(options: Record<string, unknown>): void;
   setTimeout(timeout: number): void;
   info(): TestInfo;
+  abort(message?: string): never;
   step: StepFunction;
   extend<T extends object, W extends object = object>(fixtures: {
     [K in keyof (T & W)]: FixtureValue<(T & W)[K], TFixtures & TWorkerFixtures & T & W>;
@@ -361,6 +378,7 @@ export interface FerridriverConfig {
   secrets?: unknown;
   sidecars?: unknown;
   test?: FerridriverTestConfig;
+  webBotAuth?: unknown;
 }
 
 /**
@@ -386,7 +404,7 @@ export interface FerridriverTestConfig {
   expect?: unknown;
   expectTimeout?: unknown;
   failFast?: unknown;
-  failOnFlakyTests?: unknown;
+  failOnFlakyTests?: boolean;
   features?: unknown;
   forbidOnly?: unknown;
   fullyParallel?: unknown;
@@ -412,7 +430,7 @@ export interface FerridriverTestConfig {
   reportSlowTests?: unknown;
   reporter?: unknown;
   retries?: unknown;
-  retryStrategy?: unknown;
+  retryStrategy?: 'immediate' | 'isolated';
   screenshot?: unknown;
   screenshotOnFailure?: unknown;
   scriptMatch?: unknown;
@@ -887,6 +905,7 @@ export interface GenericMatchers {
   toMatchObject(subset: object): void;
   toBeInstanceOf(ctor: Function): void;
   toThrow(matcher?: string | RegExp | Function | { message?: string | RegExp; name?: string }): void | Promise<void>;
+  toThrowError(matcher?: string | RegExp | Function | { message?: string | RegExp; name?: string }): void | Promise<void>;
   toMatchSnapshot(name: string | ReadonlyArray<string>, options?: SnapshotComparisonOptions): void;
   toMatchSnapshot(options?: SnapshotComparisonOptions & { name?: string | ReadonlyArray<string> }): void;
 }
@@ -2591,8 +2610,9 @@ export interface ConsoleMessage {
   type(): string;
   text(): string;
   args(): JSHandle[];
-  location(): { url: string; lineNumber: number; columnNumber: number };
+  location(): { url: string; line: number; column: number; lineNumber: number; columnNumber: number };
   page(): Page | null;
+  worker(): Worker | null;
 }
 
 export interface Dialog {
@@ -2612,6 +2632,7 @@ export interface Download {
   failure(): Promise<string | null>;
   cancel(): Promise<void>;
   delete(): Promise<void>;
+  createReadStream(): Promise<unknown>;
   page(): Page | null;
 }
 
@@ -2660,10 +2681,18 @@ export interface Coverage {
 }
 
 export interface CDPSession {
-  send(method: string, params?: Record<string, unknown>): Promise<unknown>;
-  on(event: string, handler: (params: unknown) => void): void;
-  once(event: string, handler: (params: unknown) => void): void;
-  off(event: string, handler: (params: unknown) => void): void;
+  send(
+    method: string,
+    params?: Record<string, unknown>,
+    options?: { timeout?: number; signal?: AbortSignal }
+  ): Promise<unknown>;
+  on(event: 'close', handler: (session: CDPSession) => void): this;
+  on(event: 'event', handler: (payload: { method: string; params: unknown }) => void): this;
+  on(event: string, handler: (params: unknown) => void): this;
+  once(event: 'close', handler: (session: CDPSession) => void): this;
+  once(event: 'event', handler: (payload: { method: string; params: unknown }) => void): this;
+  once(event: string, handler: (params: unknown) => void): this;
+  off(event: string, handler?: (params: unknown) => void): this;
   detach(): Promise<void>;
 }
 
@@ -2673,12 +2702,18 @@ export interface Worker {
   /** Runs in the worker's global scope; `arg` crosses by value. */
   evaluate<R, Arg>(pageFunction: PageFunction<Arg, R>, arg: Arg): Promise<NoInfer<R>>;
   evaluate<R>(pageFunction: PageFunction<void, R>, arg?: undefined): Promise<NoInfer<R>>;
+  evaluateHandle<R, Arg>(pageFunction: PageFunction<Arg, R>, arg: Arg): Promise<JSHandle<R>>;
+  evaluateHandle<R>(pageFunction: PageFunction<void, R>, arg?: undefined): Promise<JSHandle<R>>;
   waitForEvent(event: 'close', optionsOrTimeout?: number | { timeout?: number }): Promise<Worker>;
+  waitForEvent(event: 'console', optionsOrTimeout?: number | { timeout?: number }): Promise<ConsoleMessage>;
   on(event: 'close', listener: (worker: Worker) => void): this;
+  on(event: 'console', listener: (message: ConsoleMessage) => void): this;
   addListener(event: 'close', listener: (worker: Worker) => void): this;
+  addListener(event: 'console', listener: (message: ConsoleMessage) => void): this;
   once(event: 'close', listener: (worker: Worker) => void): this;
-  off(event: 'close', listener?: (worker: Worker) => void): this;
-  removeListener(event: 'close', listener?: (worker: Worker) => void): this;
+  once(event: 'console', listener: (message: ConsoleMessage) => void): this;
+  off(event: 'close' | 'console', listener?: (arg: any) => void): this;
+  removeListener(event: 'close' | 'console', listener?: (arg: any) => void): this;
 }
 
 /** What each page event hands its listeners and `waitForEvent`. */
@@ -2992,6 +3027,7 @@ export interface Page {
   context(): BrowserContext;
   opener(): Promise<Page | null>;
   video(): Video | null;
+  readonly screencast: Screencast;
   // ferridriver extensions: driver-side WebStorage accessors and a
   // page-to-markdown snapshot.
   readonly localStorage: WebStorage;
@@ -3005,6 +3041,48 @@ export interface Touchscreen {
 
 export interface Disposable {
   dispose(): Promise<void>;
+  [Symbol.asyncDispose]?(): Promise<void>;
+}
+
+export interface ScreencastFrame {
+  data: Buffer;
+  timestamp: number;
+  viewportWidth: number;
+  viewportHeight: number;
+}
+
+export interface ScreencastStartOptions {
+  path?: string;
+  size?: { width: number; height: number };
+  fps?: number;
+  quality?: number;
+  onFrame?: (frame: ScreencastFrame) => void | Promise<void>;
+}
+
+export interface ScreencastActionStyle {
+  point?: string | Record<string, string>;
+  highlight?: string | Record<string, string>;
+  title?: string | Record<string, string>;
+}
+
+export interface ScreencastShowActionsOptions {
+  position?: 'top-left' | 'top' | 'top-right' | 'bottom-left' | 'bottom' | 'bottom-right';
+  duration?: number;
+  fontSize?: number;
+  cursor?: boolean;
+  style?: ScreencastActionStyle;
+}
+
+export interface Screencast {
+  start(options?: ScreencastStartOptions): Promise<Disposable>;
+  stop(): Promise<void>;
+  showActions(options?: ScreencastShowActionsOptions): Promise<Disposable>;
+  hideActions(): Promise<void>;
+  showOverlay(html: string, options?: { duration?: number }): Promise<Disposable>;
+  hideOverlay(id?: string): Promise<void>;
+  showOverlays(): Promise<void>;
+  hideOverlays(): Promise<void>;
+  showChapter(title: string, options?: { description?: string; duration?: number }): Promise<void>;
 }
 
 /** What an `exposeBinding` callback is called with first: where the call came from. */
@@ -3024,6 +3102,7 @@ export interface Cookie {
   httpOnly?: boolean;
   secure?: boolean;
   sameSite?: 'Strict' | 'Lax' | 'None';
+  partitionKey?: string;
 }
 
 /** One IndexedDB database of an origin, as Playwright's `storageState` writes it. */
@@ -3078,11 +3157,38 @@ export interface Credentials {
   install(): Promise<void>;
 }
 
+export interface DebuggerLocation {
+  file: string;
+  line?: number;
+  column?: number;
+}
+
+export interface DebuggerPausedDetails {
+  location: DebuggerLocation;
+  title: string;
+}
+
+export interface Debugger {
+  on(event: 'pausedstatechanged', listener: () => void): this;
+  once(event: 'pausedstatechanged', listener: () => void): this;
+  addListener(event: 'pausedstatechanged', listener: () => void): this;
+  removeListener(event: 'pausedstatechanged', listener: () => void): this;
+  off(event: 'pausedstatechanged', listener?: () => void): this;
+  prependListener(event: 'pausedstatechanged', listener: () => void): this;
+  requestPause(): Promise<void>;
+  resume(): Promise<void>;
+  next(): Promise<void>;
+  runTo(location: DebuggerLocation): Promise<void>;
+  pausedDetails(): DebuggerPausedDetails | null;
+}
+
 export interface BrowserContext {
-  newPage(): Promise<Page>;
+  newPage(options?: { background?: boolean }): Promise<Page>;
   // Playwright's pages() is synchronous; ferridriver resolves the list
   // from the Rust browser state, so it is a promise here.
   pages(): Page[];
+  serviceWorkers(): Worker[];
+  readonly debugger: Debugger;
   // pages() after asking the browser which windows it has: a classic
   // WebDriver session is not told of one opened behind its back.
   discoverPages(): Promise<Page[]>;
@@ -3198,7 +3304,17 @@ export interface BrowserType {
   executablePath(): string | null;
   launch(options?: LaunchOptions): Promise<Browser>;
   connect(wsEndpoint: string, options?: ConnectOptions): Promise<Browser>;
-  connectOverCDP(endpointURL: string, options?: { headers?: Record<string, string>; slowMo?: number; timeout?: number }): Promise<Browser>;
+  connectOverCDP(
+    endpointURL: string,
+    options?: {
+      headers?: Record<string, string>;
+      slowMo?: number;
+      timeout?: number;
+      artifactsDir?: string;
+      noDefaults?: boolean;
+      isLocal?: boolean;
+    }
+  ): Promise<Browser>;
   launchPersistentContext(userDataDir: string, options?: BrowserContextOptions & LaunchOptions): Promise<BrowserContext>;
   /**
    * Launch the browser and serve its own protocol to other processes: the
@@ -3247,8 +3363,20 @@ export interface NetworkConditions {
   uploadThroughput?: number;
 }
 
+/** Per-origin client TLS certificate for mutual TLS (mTLS). */
+export interface ClientCertificate {
+  origin: string;
+  cert?: Buffer | Uint8Array | string;
+  certPath?: string;
+  key?: Buffer | Uint8Array | string;
+  keyPath?: string;
+  pfx?: Buffer | Uint8Array | string;
+  pfxPath?: string;
+  passphrase?: string;
+}
+
 export interface BrowserContextOptions {
-  viewport?: { width: number; height: number } | null;
+  viewport?: { width: number; height: number } | 'maximized' | null;
   userAgent?: string;
   locale?: string;
   timezoneId?: string;
@@ -3266,14 +3394,18 @@ export interface BrowserContextOptions {
   reducedMotion?: 'reduce' | 'no-preference' | null;
   forcedColors?: 'active' | 'none' | null;
   contrast?: 'more' | 'no-preference' | null;
-  /** Record a video of every page into `dir`, scaled to `size`. */
-  recordVideo?: { dir: string; size?: { width: number; height: number } };
+  /** Record a video of every page into `dir`, scaled to `size` at `fps`. */
+  recordVideo?: { dir: string; size?: { width: number; height: number }; fps?: number };
   isMobile?: boolean;
   hasTouch?: boolean;
   deviceScaleFactor?: number;
   javaScriptEnabled?: boolean;
   bypassCSP?: boolean;
   ignoreHTTPSErrors?: boolean;
+  /** Custom root CA certificates (inline PEM strings or paths to PEM files). */
+  caCerts?: string[];
+  /** Per-origin client TLS certificates for mTLS authentication. */
+  clientCertificates?: ClientCertificate[];
   acceptDownloads?: boolean;
   baseURL?: string;
   storageState?: string | StorageState;
@@ -3319,6 +3451,8 @@ export interface Browser {
   isConnected(): boolean;
   close(): Promise<void>;
   newBrowserCDPSession(): Promise<CDPSession>;
+  startTracing(page?: Page, options?: { path?: string; screenshots?: boolean; categories?: string[] }): Promise<void>;
+  stopTracing(): Promise<Buffer>;
   waitForEvent(event: 'context' | 'disconnected', optionsOrPredicate?: number | ((event: unknown) => boolean) | { predicate?: (event: unknown) => boolean; timeout?: number; signal?: AbortSignal }): Promise<unknown>;
   on(event: 'context' | 'disconnected', handler: (arg: unknown) => void): this;
   addListener(event: 'context' | 'disconnected', handler: (arg: unknown) => void): this;
@@ -3395,7 +3529,7 @@ export interface APIRequestOptions {
     string,
     string | number | boolean | { name: string; mimeType?: string; buffer: Uint8Array | Buffer | string }
   >;
-  params?: Record<string, string | number | boolean>;
+  params?: Record<string, string | number | boolean> | URLSearchParams | string;
   timeout?: number;
   failOnStatusCode?: boolean;
   ignoreHTTPSErrors?: boolean;
@@ -3409,6 +3543,10 @@ export interface APIRequestNewContextOptions {
   extraHTTPHeaders?: Record<string, string>;
   httpCredentials?: HttpCredentials | HttpCredentials[];
   ignoreHTTPSErrors?: boolean;
+  /** Custom root CA certificates (inline PEM strings or paths to PEM files). */
+  caCerts?: string[];
+  /** Per-origin client TLS certificates for mTLS authentication. */
+  clientCertificates?: ClientCertificate[];
   timeout?: number;
   userAgent?: string;
   failOnStatusCode?: boolean;
@@ -3423,6 +3561,7 @@ export interface APIRequestNewContextOptions {
 }
 
 export interface APIRequestContext {
+  readonly tracing: Tracing;
   /**
    * Playwright's `request.newContext(options?)`: a standalone context
    * with its own cookies, under the same network policy as this one.
@@ -3483,6 +3622,7 @@ export interface ReporterFullProject {
   timeout: number;
   retries: number;
   repeatEach: number;
+  workers?: number;
   metadata: Record<string, unknown>;
 }
 
@@ -3591,6 +3731,7 @@ export interface ReporterTestRun {
   fixme(target: ReporterTestCase | ReporterSuite, reason?: string): void;
   fail(target: ReporterTestCase | ReporterSuite, reason?: string): void;
   skipSharding(): void;
+  mode(suite: ReporterSuite): 'default' | 'parallel' | 'serial';
 }
 
 export interface ReporterPreprocessParams {
@@ -3610,7 +3751,7 @@ export interface Reporter {
   onTestEnd?(test: ReporterTestCase, result: ReporterTestResult): void;
   onStepBegin?(test: ReporterTestCase, result: ReporterTestResult, step: ReporterTestStep): void;
   onStepEnd?(test: ReporterTestCase, result: ReporterTestResult, step: ReporterTestStep): void;
-  onError?(error: ReporterTestError): void;
+  onError?(error: ReporterTestError, workerInfo?: WorkerInfo): void;
   onEnd?(result: ReporterFullResult): void | Promise<{ status?: ReporterFullResult['status'] } | undefined | void>;
   onExit?(): void | Promise<void>;
   printsToStdio?(): boolean;
@@ -3629,7 +3770,7 @@ export interface ReporterV2 {
   onTestEnd?(test: ReporterTestCase, result: ReporterTestResult): void;
   onStepBegin?(test: ReporterTestCase, result: ReporterTestResult, step: ReporterTestStep): void;
   onStepEnd?(test: ReporterTestCase, result: ReporterTestResult, step: ReporterTestStep): void;
-  onError?(error: ReporterTestError): void;
+  onError?(error: ReporterTestError, workerInfo?: WorkerInfo): void;
   onEnd?(result: ReporterFullResult): void | Promise<{ status?: ReporterFullResult['status'] } | undefined | void>;
   onExit?(): void | Promise<void>;
   printsToStdio?(): boolean;

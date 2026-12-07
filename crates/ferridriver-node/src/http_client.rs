@@ -3,9 +3,133 @@
 
 use crate::error::IntoNapi;
 use napi::Result;
-use napi::bindgen_prelude::PromiseRaw;
+use napi::bindgen_prelude::{
+  Buffer, FromNapiValue, Function, JsObjectValue as _, JsValue as _, Object, PromiseRaw, TypeName, Uint8Array, Unknown,
+  ValidateNapiValue,
+};
 use napi_derive::napi;
 use rustc_hash::FxHashMap;
+
+/// Playwright 1.65 `params` union (`string | URLSearchParams | Record<string, string | number | boolean>`)
+/// lowered at the NAPI boundary.
+#[derive(Debug, Clone)]
+pub enum JsParamsInput {
+  Query(String),
+  UrlSearchParams(String),
+  Record(FxHashMap<String, serde_json::Value>),
+}
+
+impl TypeName for JsParamsInput {
+  fn type_name() -> &'static str {
+    "Record<string, string | number | boolean> | URLSearchParams | string"
+  }
+
+  fn value_type() -> napi::ValueType {
+    napi::ValueType::Unknown
+  }
+}
+
+impl ValidateNapiValue for JsParamsInput {}
+
+#[expect(unsafe_code, reason = "napi-rs declares FromNapiValue::from_napi_value unsafe")]
+impl FromNapiValue for JsParamsInput {
+  unsafe fn from_napi_value(env: napi::sys::napi_env, napi_val: napi::sys::napi_value) -> napi::Result<Self> {
+    let mut kind = 0;
+    // SAFETY: `env` and `napi_val` are live handles passed by napi-rs;
+    // `kind` is a writable out-parameter.
+    let status = unsafe { napi::sys::napi_typeof(env, napi_val, &raw mut kind) };
+    napi::check_status!(status)?;
+    if kind == napi::sys::ValueType::napi_string {
+      // SAFETY: `napi_val` was just verified to be a JS string in `env`.
+      let query = unsafe { String::from_napi_value(env, napi_val)? };
+      return Ok(Self::Query(query));
+    }
+    if kind != napi::sys::ValueType::napi_object {
+      return Err(napi::Error::new(
+        napi::Status::InvalidArg,
+        "params must be a string, URLSearchParams, or plain object".to_owned(),
+      ));
+    }
+
+    let env_wrap = napi::Env::from_raw(env);
+    let global = env_wrap.get_global()?;
+    let ctor: Unknown<'_> = global.get_named_property("URLSearchParams")?;
+    let mut ctor_kind = 0;
+    // SAFETY: `ctor.raw()` is a live handle in `env`'s scope; `ctor_kind` is a
+    // writable out-parameter.
+    let status = unsafe { napi::sys::napi_typeof(env, ctor.raw(), &raw mut ctor_kind) };
+    napi::check_status!(status)?;
+    if ctor_kind == napi::sys::ValueType::napi_function {
+      let mut is_usp = false;
+      // SAFETY: `napi_val` and `ctor.raw()` are live handles in `env`'s scope;
+      // `is_usp` is a writable out-parameter.
+      let status = unsafe { napi::sys::napi_instanceof(env, napi_val, ctor.raw(), &raw mut is_usp) };
+      napi::check_status!(status)?;
+      if is_usp {
+        // SAFETY: `env` and `napi_val` are live handles passed by napi-rs.
+        let obj = unsafe { Object::from_napi_value(env, napi_val)? };
+        let to_string: Function<'_, (), String> = obj.get_named_property("toString")?;
+        let query = to_string.apply(obj, ())?;
+        return Ok(Self::UrlSearchParams(query));
+      }
+    }
+
+    // SAFETY: `napi_val` is a live JS object in `env`.
+    let map = unsafe { FxHashMap::<String, serde_json::Value>::from_napi_value(env, napi_val)? };
+    Ok(Self::Record(map))
+  }
+}
+
+/// Request `data` input distinguishing binary `Buffer`/`Uint8Array` from
+/// strings and structured JSON values so raw byte payloads are never
+/// JSON-encoded under `application/json*` headers.
+#[derive(Debug, Clone)]
+pub enum JsFetchData {
+  Binary(Vec<u8>),
+  Json(serde_json::Value),
+}
+
+impl TypeName for JsFetchData {
+  fn type_name() -> &'static str {
+    "string | Buffer | any"
+  }
+
+  fn value_type() -> napi::ValueType {
+    napi::ValueType::Unknown
+  }
+}
+
+impl ValidateNapiValue for JsFetchData {}
+
+#[expect(unsafe_code, reason = "napi-rs declares FromNapiValue::from_napi_value unsafe")]
+impl FromNapiValue for JsFetchData {
+  unsafe fn from_napi_value(env: napi::sys::napi_env, napi_val: napi::sys::napi_value) -> napi::Result<Self> {
+    let mut is_buffer = false;
+    // SAFETY: `env` and `napi_val` are live handles passed by napi-rs;
+    // `is_buffer` is a writable out-parameter.
+    let status = unsafe { napi::sys::napi_is_buffer(env, napi_val, &raw mut is_buffer) };
+    napi::check_status!(status)?;
+    if is_buffer {
+      // SAFETY: `napi_val` was just verified to be a Node Buffer.
+      let buf = unsafe { Buffer::from_napi_value(env, napi_val)? };
+      return Ok(Self::Binary(buf.to_vec()));
+    }
+    let mut is_typed_array = false;
+    // SAFETY: `env` and `napi_val` are live handles passed by napi-rs;
+    // `is_typed_array` is a writable out-parameter.
+    let status = unsafe { napi::sys::napi_is_typedarray(env, napi_val, &raw mut is_typed_array) };
+    napi::check_status!(status)?;
+    if is_typed_array {
+      // SAFETY: `napi_val` is a typed array; `Uint8Array::from_napi_value` validates element type.
+      if let Ok(arr) = unsafe { Uint8Array::from_napi_value(env, napi_val) } {
+        return Ok(Self::Binary(arr.to_vec()));
+      }
+    }
+    // SAFETY: `env` and `napi_val` are live handles passed by napi-rs.
+    let val = unsafe { serde_json::Value::from_napi_value(env, napi_val)? };
+    Ok(Self::Json(val))
+  }
+}
 
 /// Playwright's `request.newContext(options?)` bag.
 #[napi(object, js_name = "NewContextOptions")]
@@ -42,31 +166,38 @@ pub struct HttpClientOptions {
   /// An HTTP(S) or SOCKS proxy every request goes through, credentials
   /// included.
   pub proxy: Option<crate::context::NapiProxyConfig>,
-  /// Not supported yet for API contexts; refused rather than ignored.
-  #[napi(ts_type = "Array<Record<string, unknown>>")]
+  /// Per-origin client TLS certificates for mutual TLS.
+  #[napi(
+    ts_type = "Array<{ origin: string; certPath?: string; cert?: Buffer | string; keyPath?: string; key?: Buffer | string; pfxPath?: string; pfx?: Buffer | string; passphrase?: string }>"
+  )]
   pub client_certificates: Option<serde_json::Value>,
+  /// Extra PEM root CA certificates (inline PEM text or file paths) to trust.
+  pub ca_certs: Option<Vec<String>>,
 }
 
 /// Per-request options. Mirrors Playwright's `APIRequestContext`
 /// option bag (`packages/playwright-core/types/types.d.ts`): `headers`
-/// a plain object, `params`/`form` plain objects with
-/// string/number/boolean values, `timeout` in milliseconds.
-#[napi(object)]
+/// a plain object, `form` a plain object with string/number/boolean values,
+/// `params` a query string, `URLSearchParams`, or scalar record, `timeout`
+/// in milliseconds.
+#[napi(object, object_to_js = false)]
 #[derive(Debug, Clone, Default)]
 pub struct FetchOptions {
   /// HTTP method override (`fetch` only; the verb helpers set it).
   pub method: Option<String>,
   /// Extra headers for this request.
   pub headers: Option<crate::types::HashMap<String, String>>,
-  /// Request body: a string is sent raw, any other serializable value
-  /// is sent as JSON (Playwright's `data` routing).
-  pub data: Option<serde_json::Value>,
+  /// Request body: a `Buffer` is sent raw, a string is sent raw (or JSON-encoded
+  /// when `Content-Type` is `application/json*` and the string is not valid JSON),
+  /// and any other serializable value is sent as JSON.
+  #[napi(ts_type = "string | Buffer | any")]
+  pub data: Option<JsFetchData>,
   /// URL-encoded form data.
   #[napi(ts_type = "Record<string, string | number | boolean>")]
   pub form: Option<FxHashMap<String, serde_json::Value>>,
   /// Query string parameters.
-  #[napi(ts_type = "Record<string, string | number | boolean>")]
-  pub params: Option<FxHashMap<String, serde_json::Value>>,
+  #[napi(ts_type = "Record<string, string | number | boolean> | URLSearchParams | string")]
+  pub params: Option<JsParamsInput>,
   /// Timeout in milliseconds.
   pub timeout: Option<f64>,
   /// Fail with error on 4xx/5xx.
@@ -95,16 +226,33 @@ fn scalar_map_to_pairs(field: &str, map: FxHashMap<String, serde_json::Value>) -
   ferridriver::http_client::RequestOptions::scalar_map_to_pairs(field, map).map_err(napi::Error::from_reason)
 }
 
+fn lower_params(params: JsParamsInput) -> Result<Vec<(String, String)>> {
+  match params {
+    JsParamsInput::Query(query) | JsParamsInput::UrlSearchParams(query) => {
+      Ok(ferridriver::http_client::RequestOptions::parse_params_string(&query))
+    },
+    JsParamsInput::Record(map) => scalar_map_to_pairs("params", map),
+  }
+}
+
 impl FetchOptions {
   fn into_core(self) -> Result<ferridriver::http_client::RequestOptions> {
-    let (data, json_data) = ferridriver::http_client::RequestOptions::split_data(self.data, None);
+    let split = match self.data {
+      Some(JsFetchData::Binary(bytes)) => ferridriver::http_client::SplitData {
+        data: Some(bytes),
+        ..Default::default()
+      },
+      Some(JsFetchData::Json(val)) => ferridriver::http_client::RequestOptions::split_data(Some(val), None),
+      None => ferridriver::http_client::SplitData::default(),
+    };
     Ok(ferridriver::http_client::RequestOptions {
       method: self.method.map(|m| m.to_ascii_uppercase()),
       headers: self.headers.map(|h| h.into_iter().collect()),
-      json_data,
-      data,
+      json_data: split.json_data,
+      data: split.data,
+      text_data: split.text_data,
       form: self.form.map(|f| scalar_map_to_pairs("form", f)).transpose()?,
-      params: self.params.map(|p| scalar_map_to_pairs("params", p)).transpose()?,
+      params: self.params.map(lower_params).transpose()?,
       timeout: self
         .timeout
         .map(|t| std::time::Duration::from_millis(crate::types::f64_to_u64(t))),
@@ -306,11 +454,13 @@ pub fn new_context(env: &napi::Env, options: Option<HttpClientOptions>) -> Resul
 
 fn build_context(options: Option<HttpClientOptions>) -> Result<HttpClient> {
   let opts = options.unwrap_or_default();
-  if opts.client_certificates.is_some() {
-    return Err(crate::error::to_napi(ferridriver::error::FerriError::unsupported(
-      "clientCertificates is not supported for request.newContext yet",
-    )));
-  }
+  let client_certificates = opts
+    .client_certificates
+    .map(serde_json::from_value::<Vec<ferridriver::options::ClientCertificate>>)
+    .transpose()
+    .map_err(|e| napi::Error::from_reason(format!("clientCertificates: {e}")))?
+    .unwrap_or_default();
+  let ca_certs = opts.ca_certs.unwrap_or_default();
   let proxy = opts.proxy.map(|p| ferridriver::options::ProxyConfig {
     server: p.server,
     bypass: p.bypass,
@@ -340,6 +490,9 @@ fn build_context(options: Option<HttpClientOptions>) -> Result<HttpClient> {
     fail_on_status_code: opts.fail_on_status_code,
     max_redirects: opts.max_redirects,
     proxy,
+    client_certificates,
+    ca_certs,
+    web_bot_auth: None,
   };
   let client = ferridriver::http_client::HttpClient::try_new(core_opts, storage).into_napi()?;
   Ok(HttpClient::wrap(client))
@@ -467,6 +620,14 @@ impl HttpClient {
       .await
       .into_napi()
   }
+
+  /// Playwright: `apiRequestContext.tracing` — returns a `Tracing` controller
+  /// recording HTTP requests made through this `APIRequestContext`.
+  #[napi(getter)]
+  #[must_use]
+  pub fn tracing(&self) -> crate::tracing::Tracing {
+    crate::tracing::Tracing::from_core(self.inner.tracing())
+  }
 }
 
 #[cfg(test)]
@@ -474,13 +635,23 @@ mod tests {
   use super::*;
 
   #[tokio::test]
-  async fn options_it_cannot_honour_are_refused() {
-    let certificates = HttpClientOptions {
+  async fn client_certificates_are_validated_at_context_creation() {
+    let empty = HttpClientOptions {
       client_certificates: Some(serde_json::json!([])),
       ..HttpClientOptions::default()
     };
-    let refused = build_context(Some(certificates)).err().map(|e| e.reason);
-    assert!(refused.is_some_and(|reason| reason.contains("clientCertificates is not supported")));
+    assert!(build_context(Some(empty)).is_ok());
+
+    let bad_origin = HttpClientOptions {
+      client_certificates: Some(serde_json::json!([{
+        "origin": "http://insecure.example.com",
+        "cert": "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----",
+        "key": "-----BEGIN PRIVATE KEY-----\nAA==\n-----END PRIVATE KEY-----"
+      }])),
+      ..HttpClientOptions::default()
+    };
+    let refused = build_context(Some(bad_origin)).err().map(|e| e.reason);
+    assert!(refused.is_some_and(|reason| reason.contains("https")));
     assert!(build_context(None).is_ok());
   }
 
@@ -500,5 +671,73 @@ mod tests {
       .map(|e| e.reason);
     assert!(refused.is_some_and(|reason| reason.contains("proxy")));
     assert!(build_context(Some(proxy("http://proxy.example.com:3128"))).is_ok());
+  }
+
+  #[test]
+  fn fetch_options_lowers_params_string_url_search_params_and_record() {
+    let from_str = FetchOptions {
+      params: Some(JsParamsInput::Query("?a=1&b=two&a=3".into())),
+      ..FetchOptions::default()
+    }
+    .into_core()
+    .expect("string params");
+    assert_eq!(
+      from_str.params,
+      Some(vec![
+        ("a".into(), "1".into()),
+        ("b".into(), "two".into()),
+        ("a".into(), "3".into()),
+      ])
+    );
+
+    let from_usp = FetchOptions {
+      params: Some(JsParamsInput::UrlSearchParams("x=hello+world&y=1".into())),
+      ..FetchOptions::default()
+    }
+    .into_core()
+    .expect("URLSearchParams params");
+    assert_eq!(
+      from_usp.params,
+      Some(vec![("x".into(), "hello world".into()), ("y".into(), "1".into()),])
+    );
+
+    let mut map = FxHashMap::default();
+    map.insert("flag".into(), serde_json::json!(true));
+    map.insert("count".into(), serde_json::json!(42));
+    let from_map = FetchOptions {
+      params: Some(JsParamsInput::Record(map)),
+      ..FetchOptions::default()
+    }
+    .into_core()
+    .expect("record params");
+    let mut pairs = from_map.params.expect("pairs");
+    pairs.sort();
+    assert_eq!(
+      pairs,
+      vec![("count".into(), "42".into()), ("flag".into(), "true".into())]
+    );
+  }
+
+  #[test]
+  fn fetch_options_keeps_buffer_distinct_from_string_data() {
+    let raw = FetchOptions {
+      data: Some(JsFetchData::Binary(b"raw-bytes".to_vec())),
+      ..FetchOptions::default()
+    }
+    .into_core()
+    .expect("buffer data");
+    assert_eq!(raw.data.as_deref(), Some(&b"raw-bytes"[..]));
+    assert!(raw.text_data.is_none());
+    assert!(raw.json_data.is_none());
+
+    let text = FetchOptions {
+      data: Some(JsFetchData::Json(serde_json::json!("hello"))),
+      ..FetchOptions::default()
+    }
+    .into_core()
+    .expect("string data");
+    assert!(text.data.is_none());
+    assert_eq!(text.text_data.as_deref(), Some("hello"));
+    assert!(text.json_data.is_none());
   }
 }

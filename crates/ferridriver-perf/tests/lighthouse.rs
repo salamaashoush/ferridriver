@@ -60,6 +60,22 @@ use std::thread;
 use ferridriver::audits::AUDIT_IDS;
 use serde::Deserialize;
 
+/// The ten page-quality audits the checked-in Lighthouse 13.4.1 recordings
+/// were constructed and calibrated against (excluding navigation-only
+/// `/favicon.ico` console noise and axe-sourced `document-title` counts).
+const RECORDED_PAGE_QUALITY_AUDIT_IDS: &[&str] = &[
+  "doctype",
+  "meta-description",
+  "canonical",
+  "crawlable-anchors",
+  "link-text",
+  "image-aspect-ratio",
+  "image-size-responsive",
+  "paste-preventing-inputs",
+  "http-status-code",
+  "is-crawlable",
+];
+
 /// What `scripts/perf-diff/lighthouse.mjs` recorded.
 #[derive(Deserialize)]
 struct Recording {
@@ -373,7 +389,11 @@ fn compare_page_quality(name: &str, expected_failures: usize) -> Result<(), Stri
 
   let mut differences = Vec::new();
   let (mut compared, mut failures) = (0usize, 0usize);
-  for id in AUDIT_IDS {
+  for &id in RECORDED_PAGE_QUALITY_AUDIT_IDS {
+    assert!(
+      AUDIT_IDS.contains(&id),
+      "recorded audit {id:?} missing from ferridriver::audits::AUDIT_IDS"
+    );
     // Lighthouse reports `notApplicable` when the page had nothing for
     // an audit to look at, and the recorder drops those: not a verdict,
     // so nothing to compare.

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::comparator::{ImageComparatorOptions, ImageComparison, ImageFormat, measure_images};
+use crate::comparator::{ImageComparatorOptions, ImageComparison, ImageFormat, measure_images, measure_images_no_diff};
 use crate::model::TestFailure;
 use crate::snapshot_record::{SnapshotComparisonKind, SnapshotStatus};
 
@@ -108,7 +108,7 @@ impl ScreenshotFiles {
     Self {
       expected: beside("-expected"),
       actual: beside("-actual"),
-      diff: beside("-diff"),
+      diff: beside("-diff").with_extension("png"),
       previous: beside("-previous"),
       baseline,
       name,
@@ -119,14 +119,20 @@ impl ScreenshotFiles {
   /// no output directory to write into.
   #[must_use]
   pub fn beside(snapshot_dir: &Path, name: &str) -> Self {
-    Self {
-      baseline: snapshot_dir.join(format!("{name}.png")),
-      expected: snapshot_dir.join(format!("{name}-expected.png")),
-      actual: snapshot_dir.join(format!("{name}-actual.png")),
-      diff: snapshot_dir.join(format!("{name}-diff.png")),
-      previous: snapshot_dir.join(format!("{name}-previous.png")),
-      name: format!("{name}.png"),
-    }
+    Self::beside_with_extension(snapshot_dir, name, ".png")
+  }
+
+  /// Like [`Self::beside`], appending `default_ext` (e.g. `".webp"`) when
+  /// `name` carries no extension of its own.
+  #[must_use]
+  pub fn beside_with_extension(snapshot_dir: &Path, name: &str, default_ext: &str) -> Self {
+    let file_name = if Path::new(name).extension().is_some() {
+      name.to_string()
+    } else {
+      format!("{name}{default_ext}")
+    };
+    let baseline = snapshot_dir.join(&file_name);
+    Self::new(baseline.clone(), &baseline, file_name)
   }
 }
 
@@ -146,25 +152,72 @@ struct ScreenshotOutcome {
   diff: Option<Vec<u8>>,
   /// The last comparison against the baseline itself, diff image left out.
   measure: Option<ImageComparison>,
+  /// Whether `measure` (and `diff` on mismatch) already reflect comparing
+  /// `actual` against the baseline so callers can reuse them without
+  /// re-comparing.
+  compared_actual_with_baseline: bool,
+}
+
+/// Parameters shared across the screenshot stability loop and finalization.
+struct ExpectScreenshotParams<'a> {
+  format: ImageFormat,
+  expected: Option<&'a [u8]>,
+  is_not: bool,
+  options: &'a ImageComparatorOptions,
+  timeout: std::time::Duration,
 }
 
 /// The outcome of a screenshot expectation that ran out of time: the last
-/// mismatch, or no stable pair of shots, or no capture at all.
+/// mismatch, or no stable pair of shots, or no capture at all. Computes the
+/// PNG diff lazily here (at most once) instead of on every retry iteration.
 fn timed_out_screenshot(
-  intermediate: Option<(String, Vec<u8>, Option<Vec<u8>>)>,
+  params: &ExpectScreenshotParams<'_>,
+  intermediate: Option<(String, Option<Vec<u8>>)>,
   actual: Option<Vec<u8>>,
-  measure: Option<ImageComparison>,
-  timeout: std::time::Duration,
+  mut measure: Option<ImageComparison>,
 ) -> ScreenshotOutcome {
-  let unstable = intermediate.as_ref().is_some_and(|(_, _, previous)| previous.is_some());
+  let unstable = intermediate.as_ref().is_some_and(|(_, previous)| previous.is_some());
+  let mut compared_actual_with_baseline = false;
   let (error, diff, previous) = match intermediate {
-    Some((_, diff, previous)) if unstable => (
-      "Failed to take two consecutive stable screenshots.".to_string(),
-      Some(diff),
-      previous,
+    Some((_, previous)) if unstable => {
+      let diff = if !params.is_not
+        && let (Some(act), Some(prev)) = (actual.as_deref(), previous.as_deref())
+      {
+        measure_images(params.format, act, prev, params.options)
+          .ok()
+          .and_then(|c| c.mismatch.map(|m| m.diff))
+      } else {
+        None
+      };
+      (
+        "Failed to take two consecutive stable screenshots.".to_string(),
+        diff,
+        previous,
+      )
+    },
+    Some((message, previous)) => {
+      let diff = if !params.is_not
+        && let (Some(act), Some(exp)) = (actual.as_deref(), params.expected)
+      {
+        match measure_images(params.format, act, exp, params.options) {
+          Ok(mut comp) => {
+            let d = comp.mismatch.take().map(|m| m.diff);
+            measure = Some(comp);
+            compared_actual_with_baseline = true;
+            d
+          },
+          Err(_) => None,
+        }
+      } else {
+        None
+      };
+      (message, diff, previous)
+    },
+    None => (
+      format!("Timeout {}ms exceeded.", params.timeout.as_millis()),
+      None,
+      None,
     ),
-    Some((message, diff, previous)) => (message, Some(diff), previous),
-    None => (format!("Timeout {}ms exceeded.", timeout.as_millis()), None, None),
   };
   ScreenshotOutcome {
     actual,
@@ -172,6 +225,7 @@ fn timed_out_screenshot(
     error: Some(error),
     diff,
     measure,
+    compared_actual_with_baseline,
   }
 }
 
@@ -180,6 +234,10 @@ fn timed_out_screenshot(
 /// agree and that stable one is judged; without, two shots in a row have
 /// to agree and the stable one is the result. `is_not` inverts the
 /// judgement.
+///
+/// Intermediate attempts compare pixels without allocating or PNG-encoding a
+/// diff image (`measure_images_no_diff`), and the baseline comparison result
+/// is cached so a diff PNG is encoded at most once upon final failure.
 async fn expect_screenshot<F, Fut>(
   format: crate::comparator::ImageFormat,
   expected: Option<&[u8]>,
@@ -192,38 +250,26 @@ where
   F: FnMut() -> Fut,
   Fut: std::future::Future<Output = Result<Vec<u8>, TestFailure>>,
 {
+  let params = ExpectScreenshotParams {
+    format,
+    expected,
+    is_not,
+    options,
+    timeout,
+  };
   let deadline = std::time::Instant::now() + timeout;
   let mut intervals = [0u64, 100, 250, 500].into_iter();
-  let mut intermediate: Option<(String, Vec<u8>, Option<Vec<u8>>)> = None;
+  let mut intermediate: Option<(String, Option<Vec<u8>>)> = None;
   let mut measure: Option<ImageComparison> = None;
-  let mut equal = |actual: &[u8],
-                   expectation: Option<&[u8]>,
-                   previous: Option<&Vec<u8>>,
-                   against_baseline: bool|
-   -> Result<bool, TestFailure> {
-    let Some(expectation) = expectation else {
-      return Ok(false);
-    };
-    let mut comparison = measure_images(format, actual, expectation, options).map_err(snapshot_failure)?;
-    let mismatch = comparison.mismatch.take();
-    if against_baseline {
-      measure = Some(comparison);
-    }
-    if mismatch.is_some() == is_not {
-      return Ok(true);
-    }
-    if let Some(m) = mismatch {
-      intermediate = Some((m.message, m.diff, previous.cloned()));
-    }
-    Ok(false)
-  };
+  let mut first_baseline_actual: Option<Vec<u8>> = None;
+  let mut first_baseline_msg: Option<String> = None;
   let mut actual: Option<Vec<u8>> = None;
   let mut first = true;
   loop {
     let wait = intervals.next().unwrap_or(1000);
     let now = std::time::Instant::now();
     if now >= deadline || (wait > 0 && now + std::time::Duration::from_millis(wait) >= deadline) {
-      return Ok(timed_out_screenshot(intermediate, actual, measure, timeout));
+      return Ok(timed_out_screenshot(&params, intermediate, actual, measure));
     }
     if wait > 0 {
       tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
@@ -236,7 +282,7 @@ where
     let captured = if !first && expected.is_some() {
       let remaining = deadline.saturating_duration_since(std::time::Instant::now());
       let Ok(result) = tokio::time::timeout(remaining, capture()).await else {
-        return Ok(timed_out_screenshot(intermediate, previous, measure, timeout));
+        return Ok(timed_out_screenshot(&params, intermediate, previous, measure));
       };
       result
     } else {
@@ -261,8 +307,20 @@ where
     } else {
       previous.as_deref()
     };
-    if equal(current, expectation, previous.as_ref(), against_baseline)? {
-      break;
+    if let Some(expectation) = expectation {
+      let mut comparison = measure_images_no_diff(format, current, expectation, options).map_err(snapshot_failure)?;
+      let mismatch = comparison.mismatch.take();
+      if against_baseline {
+        measure = Some(comparison);
+        first_baseline_actual = Some(current.to_vec());
+        first_baseline_msg = mismatch.as_ref().map(|m| m.message.clone());
+      }
+      if mismatch.is_some() == is_not {
+        break;
+      }
+      if let Some(m) = mismatch {
+        intermediate = Some((m.message, previous.clone()));
+      }
     }
     first = false;
   }
@@ -273,25 +331,75 @@ where
       error: None,
       diff: None,
       measure,
+      compared_actual_with_baseline: expected.is_some(),
     });
   }
+  finalize_stabilized_screenshot(
+    &params,
+    actual,
+    measure,
+    first_baseline_actual.as_deref(),
+    first_baseline_msg,
+  )
+}
+
+fn finalize_stabilized_screenshot(
+  params: &ExpectScreenshotParams<'_>,
+  actual: Option<Vec<u8>>,
+  mut measure: Option<ImageComparison>,
+  first_baseline_actual: Option<&[u8]>,
+  mut first_baseline_msg: Option<String>,
+) -> Result<ScreenshotOutcome, TestFailure> {
+  let expected_bytes = params.expected.unwrap_or_default();
   let current = actual.clone().unwrap_or_default();
-  if equal(&current, expected, None, true)? {
+  // Reuse attempt 1's baseline comparison when the stabilized capture is
+  // byte-identical to attempt 1 (the common static-page failure case).
+  let already_failed_baseline = first_baseline_actual == Some(current.as_slice());
+  if !already_failed_baseline {
+    let mut comparison =
+      measure_images_no_diff(params.format, &current, expected_bytes, params.options).map_err(snapshot_failure)?;
+    let mismatch = comparison.mismatch.take();
+    measure = Some(comparison);
+    if mismatch.is_some() == params.is_not {
+      return Ok(ScreenshotOutcome {
+        actual: None,
+        previous: None,
+        error: None,
+        diff: None,
+        measure,
+        compared_actual_with_baseline: true,
+      });
+    }
+    if let Some(m) = mismatch {
+      first_baseline_msg = Some(m.message);
+    }
+  }
+  // Final failure: encode the PNG diff once (not needed for `.not`).
+  if params.is_not {
     return Ok(ScreenshotOutcome {
-      actual: None,
+      actual,
       previous: None,
-      error: None,
+      error: Some(String::new()),
       diff: None,
       measure,
+      compared_actual_with_baseline: true,
     });
   }
-  let (error, diff, previous) = intermediate.map_or((String::new(), None, None), |(m, d, p)| (m, Some(d), p));
+  let mut final_comp =
+    measure_images(params.format, &current, expected_bytes, params.options).map_err(snapshot_failure)?;
+  let final_mismatch = final_comp.mismatch.take();
+  measure = Some(final_comp);
+  let (error, diff) = match final_mismatch {
+    Some(m) => (m.message, Some(m.diff)),
+    None => (first_baseline_msg.unwrap_or_default(), None),
+  };
   Ok(ScreenshotOutcome {
     actual,
-    previous,
+    previous: None,
     error: Some(error),
     diff,
     measure,
+    compared_actual_with_baseline: true,
   })
 }
 
@@ -494,16 +602,30 @@ where
       Ok(Ok(None))
     },
     (Some(_), Some(actual)) if rewrites => {
-      let mut measure = measure_images(format, &actual, &expected, comparator).map_err(snapshot_failure)?;
-      let diff = measure.mismatch.take().map(|m| m.diff).or(outcome.diff);
-      rewrite(report, &expected, &actual, diff.as_deref(), Some(&measure))?;
+      if outcome.compared_actual_with_baseline {
+        rewrite(
+          report,
+          &expected,
+          &actual,
+          outcome.diff.as_deref(),
+          outcome.measure.as_ref(),
+        )?;
+      } else {
+        let mut measure = measure_images(format, &actual, &expected, comparator).map_err(snapshot_failure)?;
+        let diff = measure.mismatch.take().map(|m| m.diff).or(outcome.diff);
+        rewrite(report, &expected, &actual, diff.as_deref(), Some(&measure))?;
+      }
       Ok(Ok(None))
     },
     (Some(error), actual) => {
       report.status(SnapshotStatus::Changed, true, Some(error.clone()));
-      let measured = actual
-        .as_deref()
-        .and_then(|actual| measure_images(format, actual, &expected, comparator).ok());
+      let measured = if outcome.compared_actual_with_baseline {
+        None
+      } else {
+        actual
+          .as_deref()
+          .and_then(|actual| measure_images_no_diff(format, actual, &expected, comparator).ok())
+      };
       report.measured(measured.as_ref().or(outcome.measure.as_ref()));
       let images = Images {
         expected: Some(&expected),

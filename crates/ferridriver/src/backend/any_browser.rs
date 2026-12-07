@@ -196,6 +196,24 @@ impl AnyBrowser {
   /// Forwards the error of the active backend's context creation, and returns
   /// `FerriError::Unsupported` on Classic `WebDriver`, whose session has one context.
   pub async fn new_context(&self, options: Option<&crate::options::BrowserContextOptions>) -> Result<String> {
+    if let Some(certs) = options.and_then(|o| o.client_certificates.as_deref())
+      && !certs.is_empty()
+    {
+      for cert in certs {
+        cert.validate()?;
+      }
+      let protocol = match self {
+        Self::Cdp(_) => "CDP",
+        Self::WebKit(_) => "WebKit",
+        Self::Bidi(_) => "WebDriver BiDi",
+        Self::WebDriver(_) => "Classic WebDriver",
+      };
+      return Err(FerriError::unsupported(format!(
+        "clientCertificates is not natively supported on {protocol} browser contexts \
+         (the browser protocol cannot apply per-context mTLS client certificates); \
+         use HttpClient / request.newContext() for mTLS requests"
+      )));
+    }
     let proxy = options.and_then(|o| o.proxy.as_ref());
     match self {
       Self::Cdp(b) => b.new_context(proxy).await,
@@ -259,10 +277,32 @@ impl AnyBrowser {
     browser_context_id: Option<&str>,
     viewport: Option<&crate::options::ViewportConfig>,
   ) -> Result<AnyPage> {
+    self
+      .new_page_with_options(
+        url,
+        browser_context_id,
+        viewport,
+        crate::options::NewPageOptions::default(),
+      )
+      .await
+  }
+
+  /// Open a new page with explicit [`crate::options::NewPageOptions`].
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the backend fails to create a new target or navigate to the URL.
+  pub async fn new_page_with_options(
+    &self,
+    url: &str,
+    browser_context_id: Option<&str>,
+    viewport: Option<&crate::options::ViewportConfig>,
+    options: crate::options::NewPageOptions,
+  ) -> Result<AnyPage> {
     match self {
-      Self::Cdp(b) => Box::pin(b.new_page(url, browser_context_id, viewport)).await,
+      Self::Cdp(b) => Box::pin(b.new_page_with_options(url, browser_context_id, viewport, options)).await,
       Self::WebKit(b) => Box::pin(b.new_page(url, browser_context_id, viewport)).await,
-      Self::Bidi(b) => Box::pin(b.new_page(url, browser_context_id, viewport)).await,
+      Self::Bidi(b) => Box::pin(b.new_page_with_options(url, browser_context_id, viewport, options)).await,
       Self::WebDriver(b) => {
         if browser_context_id.is_some() {
           return Err(FerriError::unsupported(

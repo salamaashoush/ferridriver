@@ -538,6 +538,9 @@ pub(super) fn build_request_def(
   base_url: Option<String>,
   http_credentials: Vec<ferridriver::options::HttpCredentials>,
   proxy: Option<ferridriver::options::ProxyConfig>,
+  ignore_https_errors: bool,
+  client_certificates: Vec<ferridriver::options::ClientCertificate>,
+  ca_certs: Vec<String>,
 ) -> FixtureDef {
   FixtureDef {
     name: "request".into(),
@@ -547,16 +550,23 @@ pub(super) fn build_request_def(
       let base_url = base_url.clone();
       let http_credentials = http_credentials.clone();
       let proxy = proxy.clone();
+      let client_certificates = client_certificates.clone();
+      let ca_certs = ca_certs.clone();
       Box::pin(async move {
         let resolved_base_url = resolve_base_url_fixture(&pool).await?.or(base_url);
-        Ok(Arc::new(ferridriver::http_client::HttpClient::new(
+        let client = ferridriver::http_client::HttpClient::try_new(
           ferridriver::http_client::HttpClientOptions {
             base_url: resolved_base_url,
             http_credentials,
             proxy,
+            ignore_https_errors,
+            client_certificates,
+            ca_certs,
             ..Default::default()
           },
-        )) as Arc<dyn std::any::Any + Send + Sync>)
+          None,
+        )?;
+        Ok(Arc::new(client) as Arc<dyn std::any::Any + Send + Sync>)
       })
     }),
     teardown: None,
