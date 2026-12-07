@@ -692,6 +692,7 @@ const HTML_TEMPLATE: &str = r###"<!DOCTYPE html>
   }
 
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  [hidden] { display: none !important; }
   html { min-height: 100%; }
   body {
     background: var(--bg);
@@ -1684,6 +1685,12 @@ const HTML_TEMPLATE: &str = r###"<!DOCTYPE html>
   .timeline-bar.failed { background: var(--red); }
   .timeline-bar.flaky { background: var(--orange); }
   .timeline-bar.skipped { background: var(--gray); }
+  :root[data-theme="dark"] .timeline-bar.passed,
+  :root[data-theme="dark"] .timeline-bar.flaky { color: #11131a; }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .timeline-bar.passed,
+    :root:not([data-theme="light"]) .timeline-bar.flaky { color: #11131a; }
+  }
 
   .timeline-tooltip {
     position: fixed;
@@ -1776,8 +1783,8 @@ const HTML_TEMPLATE: &str = r###"<!DOCTYPE html>
     -webkit-user-drag: none;
   }
   .lb-canvas.pixelated img {
-    image-rendering: pixelated;
     image-rendering: crisp-edges;
+    image-rendering: pixelated;
   }
   .lb-canvas .lb-overlay-img {
     position: absolute;
@@ -1896,7 +1903,7 @@ const HTML_TEMPLATE: &str = r###"<!DOCTYPE html>
     <div class="toolbar-right">
       <div class="search-wrap">
         <svg class="search-ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M10.5 10.5L14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-        <input id="search" type="search" placeholder="Filter tests, files, tags, errors..." autocomplete="off" spellcheck="false" aria-label="Filter tests">
+        <input id="search" type="search" placeholder="Filter tests, files, @tags..." autocomplete="off" spellcheck="false" aria-label="Filter tests">
         <kbd class="hint">/</kbd>
       </div>
       <select id="project" aria-label="Filter by project"></select>
@@ -3470,10 +3477,18 @@ $("lb-blend-range").oninput = (e) => {
   }
 };
 
+const LB_ZOOM_STOPS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 8];
+function lbStepZoom(dir) {
+  if (dir > 0) return LB_ZOOM_STOPS.find((s) => s > lb.zoom + 0.01) || 8;
+  for (let i = LB_ZOOM_STOPS.length - 1; i >= 0; i--) {
+    if (LB_ZOOM_STOPS[i] < lb.zoom - 0.01) return LB_ZOOM_STOPS[i];
+  }
+  return 0.1;
+}
 $("lb-fit").onclick = () => lbSetFit();
 $("lb-1to1").onclick = () => lbSet1to1();
-$("lb-in").onclick = () => lbZoomTo(lb.zoom * 1.25);
-$("lb-out").onclick = () => lbZoomTo(lb.zoom / 1.25);
+$("lb-in").onclick = () => lbZoomTo(lbStepZoom(1));
+$("lb-out").onclick = () => lbZoomTo(lbStepZoom(-1));
 $("lb-close").onclick = () => closeLightbox();
 
 const lbStage = $("lb-stage");
@@ -3584,8 +3599,8 @@ function jumpFailure(dir) {
 document.addEventListener("keydown", (e) => {
   if (lb.open) {
     if (e.key === "Escape") { e.preventDefault(); closeLightbox(); }
-    else if (e.key === "+" || e.key === "=") { e.preventDefault(); lbZoomTo(lb.zoom * 1.25); }
-    else if (e.key === "-" || e.key === "_") { e.preventDefault(); lbZoomTo(lb.zoom / 1.25); }
+    else if (e.key === "+" || e.key === "=") { e.preventDefault(); lbZoomTo(lbStepZoom(1)); }
+    else if (e.key === "-" || e.key === "_") { e.preventDefault(); lbZoomTo(lbStepZoom(-1)); }
     else if (e.key === "0") { e.preventDefault(); lbSetFit(); }
     else if (e.key === "1") { e.preventDefault(); lbSet1to1(); }
     return;

@@ -362,7 +362,7 @@
 
   /* ── Sidebar Toolbar ── */
   .toolbar { display: flex; flex-direction: column; gap: 7px; padding: 10px; border-bottom: 1px solid var(--border); flex: none; }
-  .toolbar-row { display: flex; gap: 5px; align-items: center; flex-wrap: nowrap; }
+  .toolbar-row { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
   #run-status { margin-left: auto; font-size: 11px; color: var(--amber); white-space: nowrap; font-variant-numeric: tabular-nums; font-weight: 600; }
 
   .search-wrap { position: relative; flex: 1; min-width: 0; }
@@ -468,8 +468,8 @@
   .suite-bar .sb-fail { background: var(--red); height: 100%; }
   .suite-bar .sb-skip { background: var(--gray); height: 100%; }
   .suite-head .suite-counts { font-size: 11px; color: var(--fg-dim); font-variant-numeric: tabular-nums; flex: none; }
-  .suite-head .run-one { visibility: hidden; }
-  .suite-head:hover .run-one { visibility: visible; }
+  .suite-head .run-one { display: none; }
+  .suite-head:hover .run-one { display: inline-flex; }
   .suite.collapsed .suite-body { display: none; }
 
   .test-row {
@@ -483,7 +483,7 @@
   }
   .test-row:hover { background: var(--bg-hover); }
   .test-row.selected { background: var(--bg-active); border-left-color: var(--accent); }
-  .test-row .title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 12.5px; }
+  .test-row .title { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 12.5px; }
   .test-row .row-badges { display: inline-flex; align-items: center; gap: 3px; flex: none; }
   .mini-pill {
     font-size: 10px;
@@ -500,8 +500,19 @@
   .mini-pill.retry { color: var(--orange); border-color: var(--orange-soft); background: var(--orange-soft); font-weight: 600; }
   .test-row .dur { color: var(--fg-dim); font-size: 11px; font-variant-numeric: tabular-nums; flex: none; }
   .run-one { padding: 1px 7px; font-size: 11px; border-radius: 4px; }
-  .test-row .run-one { visibility: hidden; }
-  .test-row:hover .run-one { visibility: visible; }
+  .test-row .run-one { display: none; }
+  .test-row:hover .run-one { display: inline-flex; }
+  .test-row:hover .row-badges { display: none; }
+
+  @media (max-width: 980px) {
+    header { gap: 8px; padding: 0 10px; }
+    .brand .mode, #run-duration, .view-pill .vkey { display: none; }
+    .counts { gap: 7px; font-size: 11px; overflow: visible; }
+    .counts .stat.skipped, .counts .stat:last-of-type { display: none; }
+    #sidebar { width: 268px; min-width: 220px; }
+    .toolbar-row button { padding: 4px 7px; font-size: 11.5px; }
+    .test-row .row-badges { display: none; }
+  }
 
   /* ── Detail pane ── */
   #detail { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--bg); }
@@ -1028,7 +1039,7 @@
   .speed-bar-fill { height: 100%; border-radius: 4px; min-width: 3px; background: var(--green); }
   .speed-bar-fill.failed { background: var(--red); }
   .speed-bar-fill.flaky { background: var(--orange); }
-  .speed-bar-fill.skipped { background: var(--gray); }
+  .speed-bar-fill.skipped, .speed-bar-fill.idle { background: var(--gray); }
   .speed-dur { text-align: right; font-family: var(--mono); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
 
   /* ── Timeline View (Gantt) ── */
@@ -1097,6 +1108,12 @@
   .tl-bar.flaky { background: var(--orange); }
   .tl-bar.skipped { background: var(--gray); }
   .tl-bar.idle { background: var(--accent); }
+  :root[data-theme="dark"] .tl-bar.passed,
+  :root[data-theme="dark"] .tl-bar.flaky { color: #11131a; }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .tl-bar.passed,
+    :root:not([data-theme="light"]) .tl-bar.flaky { color: #11131a; }
+  }
 
   #tl-tooltip {
     position: fixed;
@@ -1886,6 +1903,7 @@ function onMessage(msg) {
         else test.attempts.push(outcome);
       }
       test.outcome = outcome;
+      test.status = outcome.status || "idle";
       test.status = effectiveTestStatus(test);
       state.selectedAttempt.set(msg.id, test.attempts.length - 1);
 
@@ -2303,26 +2321,7 @@ function renderTree() {
 
       const badges = document.createElement("span");
       badges.className = "row-badges";
-      if (multiProject && test.project) {
-        const p = document.createElement("span");
-        p.className = "mini-pill proj";
-        p.textContent = test.project;
-        badges.appendChild(p);
-      }
       const tags = test.tags || [];
-      for (const tag of tags.slice(0, 2)) {
-        const tg = document.createElement("span");
-        tg.className = "mini-pill tag";
-        tg.textContent = tag;
-        badges.appendChild(tg);
-      }
-      if (tags.length > 2) {
-        const more = document.createElement("span");
-        more.className = "mini-pill tag";
-        more.textContent = "+" + (tags.length - 2);
-        more.title = tags.join(" ");
-        badges.appendChild(more);
-      }
       const attemptCount = Math.max(test.attempts ? test.attempts.length : 0, (test.outcome && test.outcome.attempt) || 0);
       if (attemptCount > 1 || st === "flaky") {
         const r = document.createElement("span");
@@ -2330,6 +2329,19 @@ function renderTree() {
         r.textContent = attemptCount > 1 ? "\u00D7" + attemptCount : "flaky";
         r.title = attemptCount > 1 ? attemptCount + " attempts" : "Flaky test";
         badges.appendChild(r);
+      }
+      if (multiProject && test.project) {
+        const p = document.createElement("span");
+        p.className = "mini-pill proj";
+        p.textContent = test.project;
+        if (tags.length) p.title = [test.project].concat(tags).join(" ");
+        badges.appendChild(p);
+      } else if (tags.length > 0) {
+        const tg = document.createElement("span");
+        tg.className = "mini-pill tag";
+        tg.textContent = tags[0];
+        if (tags.length > 1) tg.title = tags.join(" ");
+        badges.appendChild(tg);
       }
 
       const dur = document.createElement("span");
@@ -3600,10 +3612,12 @@ function renderTimeline() {
 
     for (const e of workersMap.get(wId)) {
       const bar = document.createElement("div");
-      bar.className = "tl-bar " + statusKey(e.status);
+      const barStatus = (e.test.status === "flaky" && e.attemptIdx === e.test.attempts.length - 1) ? "flaky" : e.status;
+      const widthPct = Math.max(0.5, (e.durationMs / totalSpan) * 100);
+      bar.className = "tl-bar " + statusKey(barStatus);
       bar.style.left = ((e._start / totalSpan) * 100) + "%";
-      bar.style.width = Math.max(0.5, (e.durationMs / totalSpan) * 100) + "%";
-      bar.textContent = e.test.title;
+      bar.style.width = widthPct + "%";
+      if (widthPct > 4) bar.textContent = e.test.title;
       bar.onclick = () => {
         tooltip.classList.remove("visible");
         jumpToTest(e.test.id, e.attemptIdx);
@@ -3856,8 +3870,16 @@ function buildLightboxContent(resetView) {
 
 $("lb-fit").onclick = () => lightboxFit();
 $("lb-one").onclick = () => lightboxOneToOne();
-$("lb-in").onclick = () => setLightboxZoom(lb.zoom * 1.25);
-$("lb-out").onclick = () => setLightboxZoom(lb.zoom / 1.25);
+const LB_ZOOM_STOPS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 8];
+function nextLightboxZoom(cur, dir) {
+  if (dir > 0) return LB_ZOOM_STOPS.find((s) => s > cur + 0.01) || 8;
+  for (let i = LB_ZOOM_STOPS.length - 1; i >= 0; i--) {
+    if (LB_ZOOM_STOPS[i] < cur - 0.01) return LB_ZOOM_STOPS[i];
+  }
+  return 0.1;
+}
+$("lb-in").onclick = () => setLightboxZoom(nextLightboxZoom(lb.zoom, 1));
+$("lb-out").onclick = () => setLightboxZoom(nextLightboxZoom(lb.zoom, -1));
 $("lb-close").onclick = () => showLightbox(false);
 
 for (const btn of document.querySelectorAll(".lb-mode-btn")) {
@@ -4155,8 +4177,8 @@ document.addEventListener("keydown", (event) => {
   /* Lightbox keyboard controls take top priority when open */
   if (lb.open) {
     if (event.key === "Escape") { event.preventDefault(); showLightbox(false); return; }
-    if (event.key === "+" || event.key === "=") { event.preventDefault(); setLightboxZoom(lb.zoom * 1.25); return; }
-    if (event.key === "-" || event.key === "_") { event.preventDefault(); setLightboxZoom(lb.zoom / 1.25); return; }
+    if (event.key === "+" || event.key === "=") { event.preventDefault(); setLightboxZoom(nextLightboxZoom(lb.zoom, 1)); return; }
+    if (event.key === "-" || event.key === "_") { event.preventDefault(); setLightboxZoom(nextLightboxZoom(lb.zoom, -1)); return; }
     if (event.key === "0") { event.preventDefault(); lightboxFit(); return; }
     if (event.key === "1") { event.preventDefault(); lightboxOneToOne(); return; }
     return;
