@@ -692,7 +692,6 @@ const HTML_TEMPLATE: &str = r###"<!DOCTYPE html>
   }
 
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  [hidden] { display: none !important; }
   html { min-height: 100%; }
   body {
     background: var(--bg);
@@ -1008,6 +1007,8 @@ const HTML_TEMPLATE: &str = r###"<!DOCTYPE html>
     border-radius: 8px;
     background: var(--bg-panel);
     overflow: hidden;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 180px;
   }
   .group-head {
     display: flex;
@@ -1068,6 +1069,8 @@ const HTML_TEMPLATE: &str = r###"<!DOCTYPE html>
   .test {
     border-bottom: 1px solid var(--border);
     background: var(--bg);
+    content-visibility: auto;
+    contain-intrinsic-size: auto 42px;
   }
   .test:last-child { border-bottom: none; }
   .test-header {
@@ -1569,6 +1572,8 @@ const HTML_TEMPLATE: &str = r###"<!DOCTYPE html>
     border-bottom: 1px solid var(--border);
     cursor: pointer;
     transition: background 0.1s;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 42px;
   }
   .speed-row:last-child { border-bottom: none; }
   .speed-row:hover { background: var(--bg-hover); }
@@ -1754,6 +1759,28 @@ const HTML_TEMPLATE: &str = r###"<!DOCTYPE html>
     color: var(--fg);
     font-variant-numeric: tabular-nums;
   }
+  .lb-pixel {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--bg-inset);
+    border: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--fg-mid);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .lb-swatch {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    border: 1px solid var(--border-strong);
+    flex: none;
+    background: transparent;
+  }
   .lb-controls button.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
 
   .lb-stage {
@@ -1802,6 +1829,14 @@ const HTML_TEMPLATE: &str = r###"<!DOCTYPE html>
     background: var(--accent);
     box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.4);
     pointer-events: none;
+  }
+  .lb-pixel-grid {
+    position: absolute;
+    pointer-events: none;
+    background-image:
+      linear-gradient(to right, rgba(128, 128, 128, 0.38) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(128, 128, 128, 0.38) 1px, transparent 1px);
+    z-index: 2;
   }
   .lb-foot {
     flex: none;
@@ -1873,6 +1908,8 @@ const HTML_TEMPLATE: &str = r###"<!DOCTYPE html>
   ::-webkit-scrollbar { width: 10px; height: 10px; }
   ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 5px; border: 2px solid var(--bg); }
   ::-webkit-scrollbar-track { background: transparent; }
+
+  [hidden] { display: none !important; }
 </style>
 </head>
 <body>
@@ -1936,8 +1973,10 @@ const HTML_TEMPLATE: &str = r###"<!DOCTYPE html>
       <span id="lb-blend-val">50%</span>
     </div>
     <div class="lb-controls">
+      <span class="lb-pixel" id="lb-pixel" hidden><span class="lb-swatch" id="lb-swatch"></span><span id="lb-pixel-text"></span></span>
       <button type="button" id="lb-fit" class="sm" title="Fit to viewport (0)" aria-label="Fit to viewport">Fit</button>
       <button type="button" id="lb-1to1" class="sm" title="True 1:1 native pixels (1)" aria-label="Zoom 1:1 native pixels">1:1</button>
+      <button type="button" id="lb-grid-toggle" class="sm" title="Toggle pixel grid (g)" aria-label="Toggle pixel grid" aria-pressed="false">Grid</button>
       <button type="button" id="lb-out" class="sm" title="Zoom out (-)" aria-label="Zoom out">-</button>
       <span class="lb-zoom-readout" id="lb-zoom-pct">100%</span>
       <button type="button" id="lb-in" class="sm" title="Zoom in (+)" aria-label="Zoom in">+</button>
@@ -1948,10 +1987,11 @@ const HTML_TEMPLATE: &str = r###"<!DOCTYPE html>
   </div>
   <div class="lb-stage" id="lb-stage">
     <div class="lb-canvas" id="lb-canvas"></div>
+    <div class="lb-pixel-grid" id="lb-pixel-grid" hidden></div>
   </div>
   <div class="lb-foot">
-    <span>Wheel to zoom · Drag to pan · Double-click toggles Fit / 1:1 · Pixelated rendering enabled at &ge; 200%</span>
-    <span><kbd>+</kbd> <kbd>-</kbd> zoom · <kbd>0</kbd> fit · <kbd>1</kbd> 1:1 · <kbd>Esc</kbd> close</span>
+    <span>Wheel to zoom · Drag to pan · Double-click toggles Fit / 1:1 · Pixelated at &ge; 200% · Pixel grid auto at &ge; 400%</span>
+    <span><kbd>+</kbd> <kbd>-</kbd> zoom · <kbd>0</kbd> fit · <kbd>1</kbd> 1:1 · <kbd>g</kbd> grid · <kbd>Esc</kbd> close</span>
   </div>
 </div>
 
@@ -1978,6 +2018,8 @@ const HTML_TEMPLATE: &str = r###"<!DOCTYPE html>
         <div class="help-row"><span>Tests / Speedboard / Timeline</span><span class="help-keys"><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd></span></div>
         <div class="help-row"><span>Lightbox: Fit / 1:1</span><span class="help-keys"><kbd>0</kbd><kbd>1</kbd></span></div>
         <div class="help-row"><span>Lightbox: Zoom in / out</span><span class="help-keys"><kbd>+</kbd><kbd>-</kbd></span></div>
+        <div class="help-row"><span>Lightbox: Toggle pixel grid</span><span class="help-keys"><kbd>g</kbd></span></div>
+        <div class="help-row"><span>Lightbox: Close</span><span class="help-keys"><kbd>Esc</kbd></span></div>
         <div class="help-row"><span>Toggle this help</span><span class="help-keys"><kbd>?</kbd></span></div>
       </div>
     </div>
@@ -1989,7 +2031,35 @@ const HTML_TEMPLATE: &str = r###"<!DOCTYPE html>
 "use strict";
 
 const R = JSON.parse(document.getElementById("report-data").textContent);
-(R.tests || []).forEach((t, i) => { t._idx = i; });
+(R.tests || []).forEach((t, i) => {
+  t._idx = i;
+  const attempts = t.attempts || [];
+  const parts = [
+    t.name,
+    t.file,
+    t.group,
+    t.suite || "",
+    t.location || "",
+  ];
+  if (t.tags && t.tags.length) parts.push(...t.tags);
+  if (t.annotations && t.annotations.length) {
+    for (const a of t.annotations) {
+      if (a.type) parts.push(a.type);
+      if (a.description) parts.push(a.description);
+    }
+  }
+  const workers = new Set();
+  if (attempts.length) {
+    for (const a of attempts) {
+      workers.add(a.worker ?? 0);
+      if (a.error) parts.push(a.error);
+    }
+  } else {
+    workers.add(0);
+  }
+  t._search = parts.filter(Boolean).join(" ").toLowerCase();
+  t._workerSet = workers;
+});
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? "" : s)
@@ -2167,27 +2237,11 @@ function renderHeaderSummary() {
     seg("skipped", skipped, "skipped");
 }
 
-function testMatchesBaseFilters(t) {
+function testMatchesBaseFilters(t, needle) {
   if (state.project !== "all" && (t.project || "") !== state.project) return false;
   if (state.tag && !(t.tags || []).includes(state.tag)) return false;
-  if (state.worker !== null) {
-    const hasWorker = (t.attempts || []).some((a) => (a.worker ?? 0) === state.worker);
-    if (!hasWorker) return false;
-  }
-  if (state.search) {
-    const needle = state.search.toLowerCase();
-    const hay = [
-      t.name,
-      t.file,
-      t.group,
-      t.suite || "",
-      t.location || "",
-      ...(t.tags || []),
-      ...(t.annotations || []).map((a) => a.type + " " + (a.description || "")),
-      ...(t.attempts || []).map((a) => a.error || ""),
-    ].join(" ").toLowerCase();
-    if (!hay.includes(needle)) return false;
-  }
+  if (state.worker !== null && !t._workerSet.has(state.worker)) return false;
+  if (needle && !t._search.includes(needle)) return false;
   return true;
 }
 
@@ -2197,34 +2251,121 @@ function testMatchesStatus(t, status) {
   return t.status === status;
 }
 
-function visibleTests() {
-  let list = (R.tests || []).filter((t) => testMatchesBaseFilters(t) && testMatchesStatus(t, state.status));
+function sortTests(list) {
   if (state.sort === "slowest") {
-    list = list.slice().sort((a, b) => b.duration_ms - a.duration_ms);
-  } else if (state.sort === "failed") {
+    return list.slice().sort((a, b) => b.duration_ms - a.duration_ms);
+  }
+  if (state.sort === "failed") {
     const rank = (s) => isFailedStatus(s) ? 0 : s === "flaky" ? 1 : s === "passed" ? 2 : 3;
-    list = list.slice().sort((a, b) => rank(a.status) - rank(b.status) || b.duration_ms - a.duration_ms);
-  } else if (state.sort === "name") {
-    list = list.slice().sort((a, b) => a.name.localeCompare(b.name));
+    return list.slice().sort((a, b) => rank(a.status) - rank(b.status) || b.duration_ms - a.duration_ms);
+  }
+  if (state.sort === "name") {
+    return list.slice().sort((a, b) => a.name.localeCompare(b.name));
   }
   return list;
 }
 
-function renderStatusChips() {
-  const base = (R.tests || []).filter(testMatchesBaseFilters);
-  const counts = { all: base.length, passed: 0, failed: 0, flaky: 0, skipped: 0 };
-  for (const t of base) {
+function computeFiltered(tests) {
+  const src = tests || R.tests || [];
+  const needle = state.search ? state.search.toLowerCase() : "";
+  const status = state.status;
+  const base = [];
+  const visibleRaw = [];
+  const counts = { all: 0, passed: 0, failed: 0, flaky: 0, skipped: 0 };
+
+  for (let i = 0; i < src.length; i++) {
+    const t = src[i];
+    if (!testMatchesBaseFilters(t, needle)) continue;
+    base.push(t);
+    counts.all += 1;
     if (t.status === "passed") counts.passed += 1;
     else if (isFailedStatus(t.status)) counts.failed += 1;
     else if (t.status === "flaky") counts.flaky += 1;
     else if (t.status === "skipped") counts.skipped += 1;
+
+    if (testMatchesStatus(t, status)) visibleRaw.push(t);
   }
+
+  return { base, counts, visible: sortTests(visibleRaw) };
+}
+
+function visibleTests() {
+  return computeFiltered(R.tests).visible;
+}
+
+let lastVisible = [];
+let searchRaf = 0;
+function cancelPendingSearchRender() {
+  if (searchRaf) {
+    cancelAnimationFrame(searchRaf);
+    searchRaf = 0;
+  }
+}
+function scheduleSearchRender() {
+  if ((R.tests || []).length <= 200) {
+    render();
+    return;
+  }
+  if (searchRaf) return;
+  searchRaf = requestAnimationFrame(() => {
+    searchRaf = 0;
+    render();
+  });
+}
+
+/* ── URL hash state sync ── */
+let lastSyncedHash = (() => {
+  try { return location.hash || ""; } catch (_) { return ""; }
+})();
+
+function restoreHash() {
+  try {
+    const raw = (location.hash || "").replace(/^#/, "");
+    if (!raw) return;
+    const params = new URLSearchParams(raw);
+    const v = params.get("view");
+    if (v === "tests" || v === "speedboard" || v === "timeline") state.view = v;
+    const st = params.get("status");
+    if (st === "all" || st === "passed" || st === "failed" || st === "flaky" || st === "skipped") {
+      state.status = st;
+    }
+    const pr = params.get("project");
+    if (pr && Array.isArray(R.projects) && R.projects.includes(pr)) state.project = pr;
+    const tg = params.get("tag");
+    if (tg && allTags.includes(tg)) state.tag = tg;
+    const q = params.get("search");
+    if (q) {
+      state.search = q;
+      $("search").value = q;
+    }
+  } catch (_) { /* invalid hash or restricted origin */ }
+}
+
+function syncHash() {
+  try {
+    const params = new URLSearchParams();
+    if (state.view !== "tests") params.set("view", state.view);
+    if (state.status !== "all") params.set("status", state.status);
+    if (state.project !== "all") params.set("project", state.project);
+    if (state.tag) params.set("tag", state.tag);
+    if (state.search) params.set("search", state.search);
+    const qs = params.toString();
+    const nextHash = qs ? "#" + qs : "";
+    if (nextHash === lastSyncedHash) return;
+    lastSyncedHash = nextHash;
+    const baseUrl = location.href.split("#")[0];
+    history.replaceState(null, "", nextHash ? baseUrl + nextHash : baseUrl);
+  } catch (_) { /* file:// or opaque origin */ }
+}
+
+function renderStatusChips(counts) {
+  const c = counts || computeFiltered(R.tests).counts;
   const defs = [
-    ["all", "All", null, counts.all],
-    ["passed", "Passed", "passed", counts.passed],
-    ["failed", "Failed", "failed", counts.failed],
-    ["flaky", "Flaky", "flaky", counts.flaky],
-    ["skipped", "Skipped", "skipped", counts.skipped],
+    ["all", "All", null, c.all],
+    ["passed", "Passed", "passed", c.passed],
+    ["failed", "Failed", "failed", c.failed],
+    ["flaky", "Flaky", "flaky", c.flaky],
+    ["skipped", "Skipped", "skipped", c.skipped],
   ];
   const el = $("status-chips");
   el.innerHTML = defs.map(([key, label, icon, count]) => {
@@ -2294,19 +2435,19 @@ function resetFilters() {
   render();
 }
 
-function updateViewControls() {
+function updateViewControls(visible, groups) {
   for (const btn of document.querySelectorAll(".view-btn")) {
     btn.classList.toggle("active", btn.dataset.view === state.view);
   }
   $("sort").style.display = state.view === "tests" ? "" : "none";
   $("toggle-all-btn").style.display = state.view === "tests" ? "" : "none";
   if (state.view === "tests") {
+    const tests = visible || lastVisible;
     if (state.sort === "order") {
-      const groups = groupTests(visibleTests());
-      const allCollapsed = groups.length > 0 && groups.every((g) => state.collapsedGroups.has(g.key));
+      const gs = groups || groupTests(tests);
+      const allCollapsed = gs.length > 0 && gs.every((g) => state.collapsedGroups.has(g.key));
       $("toggle-all-btn").textContent = allCollapsed ? "Expand all" : "Collapse all";
     } else {
-      const tests = visibleTests();
       const allOpen = tests.length > 0 && tests.every((t) => state.openTests.has(t._idx));
       $("toggle-all-btn").textContent = allOpen ? "Collapse all" : "Expand all";
     }
@@ -2331,16 +2472,21 @@ function groupTests(tests) {
 
 /* ── Main Render Dispatcher ── */
 function render() {
+  cancelPendingSearchRender();
   lbPayloads.clear();
   lbPayloadSeq = 0;
-  renderStatusChips();
+  const { counts, visible } = computeFiltered(R.tests);
+  lastVisible = visible;
+  const groups = state.view === "tests" && state.sort === "order" ? groupTests(visible) : null;
+  renderStatusChips(counts);
   renderSubfilters();
-  updateViewControls();
+  updateViewControls(visible, groups);
+  syncHash();
   hideTimelineTooltip();
 
-  if (state.view === "tests") renderTestsView();
-  else if (state.view === "speedboard") renderSpeedboardView();
-  else renderTimelineView();
+  if (state.view === "tests") renderTestsView(visible, groups);
+  else if (state.view === "speedboard") renderSpeedboardView(visible);
+  else renderTimelineView(visible);
 }
 
 /* ── Run-level errors ── */
@@ -2351,9 +2497,9 @@ function runErrorsHtml() {
 }
 
 /* ── View 1: Tests ── */
-function renderTestsView() {
+function renderTestsView(visible, precomputedGroups) {
   const content = $("content");
-  const tests = visibleTests();
+  const tests = visible || visibleTests();
   const errors = runErrorsHtml();
   if (!tests.length) {
     content.innerHTML = errors + '<div class="empty">No tests match the current filters.</div>';
@@ -2363,7 +2509,7 @@ function renderTestsView() {
 
   let html = errors;
   if (state.sort === "order") {
-    const groups = groupTests(tests);
+    const groups = precomputedGroups || groupTests(tests);
     for (const g of groups) {
       const collapsed = state.collapsedGroups.has(g.key) ? " collapsed" : "";
       let gp = 0, gf = 0, gfl = 0, gs = 0, gdur = 0;
@@ -3058,9 +3204,9 @@ function percentile(sorted, p) {
   return sorted[idx];
 }
 
-function renderSpeedboardView() {
+function renderSpeedboardView(visible) {
   const content = $("content");
-  const tests = visibleTests().slice().sort((a, b) => b.duration_ms - a.duration_ms);
+  const tests = (visible || visibleTests()).slice().sort((a, b) => b.duration_ms - a.duration_ms);
   if (!tests.length) {
     content.innerHTML = '<div class="empty">No tests match the current filters.</div>';
     return;
@@ -3104,9 +3250,9 @@ function renderSpeedboardView() {
 }
 
 /* ── View 3: Timeline Gantt (Playwright 1.58) ── */
-function renderTimelineView() {
+function renderTimelineView(visible) {
   const content = $("content");
-  const tests = visibleTests();
+  const tests = visible || visibleTests();
   const entries = [];
   let hasRealTimestamps = false;
 
@@ -3286,6 +3432,9 @@ const lb = {
   natW: 0,
   natH: 0,
   blend: 50,
+  gridPref: "auto",
+  baseSampler: null,
+  overSampler: null,
   dragging: false,
   dragStartX: 0,
   dragStartY: 0,
@@ -3293,12 +3442,105 @@ const lb = {
   panStartY: 0,
 };
 
+function hex2(v) {
+  return v.toString(16).padStart(2, "0");
+}
+
+function createPixelSampler(img) {
+  try {
+    const w = img.naturalWidth || img.width;
+    const h = img.naturalHeight || img.height;
+    if (!w || !h) return null;
+    const c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.drawImage(img, 0, 0, w, h);
+    ctx.getImageData(0, 0, 1, 1);
+    return { ctx, w, h };
+  } catch (_) {
+    return null;
+  }
+}
+
+function sampleSamplerPixel(sampler, px, py) {
+  if (!sampler || lb.natW <= 0 || lb.natH <= 0) return null;
+  try {
+    const sx = sampler.w === lb.natW ? px : Math.min(sampler.w - 1, Math.floor((px / lb.natW) * sampler.w));
+    const sy = sampler.h === lb.natH ? py : Math.min(sampler.h - 1, Math.floor((py / lb.natH) * sampler.h));
+    if (sx < 0 || sy < 0 || sx >= sampler.w || sy >= sampler.h) return null;
+    const d = sampler.ctx.getImageData(sx, sy, 1, 1).data;
+    return [d[0], d[1], d[2], d[3]];
+  } catch (_) {
+    return null;
+  }
+}
+
+function hideLbPixel() {
+  const pill = $("lb-pixel");
+  if (pill) pill.hidden = true;
+}
+
+function updateLbPixel(clientX, clientY) {
+  const pill = $("lb-pixel");
+  if (!pill || !lb.open || lb.natW <= 0 || lb.natH <= 0) {
+    hideLbPixel();
+    return;
+  }
+  const rect = lbStage.getBoundingClientRect();
+  const px = Math.floor((clientX - rect.left - lb.panX) / lb.zoom);
+  const py = Math.floor((clientY - rect.top - lb.panY) / lb.zoom);
+  if (px < 0 || py < 0 || px >= lb.natW || py >= lb.natH) {
+    pill.hidden = true;
+    return;
+  }
+  let sampler = lb.baseSampler;
+  if (lb.mode === "slider" && lb.overSampler && (px / lb.natW) * 100 <= lb.blend) {
+    sampler = lb.overSampler;
+  }
+  const rgba = sampleSamplerPixel(sampler, px, py);
+  const swatch = $("lb-swatch");
+  const textEl = $("lb-pixel-text");
+  if (rgba) {
+    const [r, g, b, a] = rgba;
+    const hex = "#" + hex2(r) + hex2(g) + hex2(b) + (a < 255 ? hex2(a) : "");
+    swatch.style.background = `rgba(${r}, ${g}, ${b}, ${(a / 255).toFixed(3)})`;
+    swatch.hidden = false;
+    textEl.textContent = `${px}, ${py} · ${hex}`;
+  } else {
+    swatch.hidden = true;
+    textEl.textContent = `${px}, ${py}`;
+  }
+  pill.hidden = false;
+}
+
+function isLbGridVisible() {
+  return lb.natW > 0 && lb.natH > 0 && (
+    (lb.gridPref === "auto" && lb.zoom >= 4) ||
+    (lb.gridPref === "on" && lb.zoom >= 3)
+  );
+}
+
+function toggleLbGrid() {
+  if (isLbGridVisible() || lb.gridPref === "on") {
+    lb.gridPref = "off";
+  } else {
+    lb.gridPref = "on";
+  }
+  applyLightboxTransform();
+}
+
 function openLightbox(payload, requestedMode) {
   lb.open = true;
   lb.payload = payload;
   lb.blend = 50;
+  lb.gridPref = "auto";
   lb.natW = 0;
   lb.natH = 0;
+  lb.baseSampler = null;
+  lb.overSampler = null;
+  hideLbPixel();
 
   if (payload.kind === "snapshot") {
     const valid = availableSnapshotModes(payload);
@@ -3319,6 +3561,11 @@ function closeLightbox() {
   if (!lb.open) return;
   lb.open = false;
   lb.dragging = false;
+  lb.baseSampler = null;
+  lb.overSampler = null;
+  hideLbPixel();
+  const gridEl = $("lb-pixel-grid");
+  if (gridEl) gridEl.hidden = true;
   $("lightbox").classList.remove("open");
   $("lb-canvas").innerHTML = "";
   document.body.style.overflow = "";
@@ -3387,12 +3634,16 @@ function renderLightboxCanvas(resetView) {
       `<img id="lb-over-img" class="lb-overlay-img" src="${p.actual}" alt="${esc("Actual " + p.name)}" style="opacity:${lb.blend / 100}">`;
   }
 
+  lb.baseSampler = null;
+  lb.overSampler = null;
+  hideLbPixel();
   canvas.innerHTML = html;
   const img = $("lb-base-img");
   if (!img) return;
   const onReady = () => {
     lb.natW = img.naturalWidth || img.width || 1;
     lb.natH = img.naturalHeight || img.height || 1;
+    lb.baseSampler = createPixelSampler(img);
     canvas.style.width = lb.natW + "px";
     canvas.style.height = lb.natH + "px";
     img.style.width = lb.natW + "px";
@@ -3407,6 +3658,13 @@ function renderLightboxCanvas(resetView) {
   };
   if (img.complete && img.naturalWidth > 0) onReady();
   else img.onload = onReady;
+
+  const overImg = $("lb-over-img");
+  if (overImg) {
+    const onOverReady = () => { lb.overSampler = createPixelSampler(overImg); };
+    if (overImg.complete && overImg.naturalWidth > 0) onOverReady();
+    else overImg.onload = onOverReady;
+  }
 }
 
 function computeFitZoom() {
@@ -3461,6 +3719,42 @@ function applyLightboxTransform() {
   $("lb-zoom-pct").textContent = pct + "%";
   $("lb-1to1").classList.toggle("active", Math.abs(lb.zoom - 1) < 0.015);
   $("lb-fit").classList.toggle("active", Math.abs(lb.zoom - lb.fitZoom) < 0.015 && Math.abs(lb.zoom - 1) >= 0.015);
+
+  const showGrid = isLbGridVisible();
+  const gridEl = $("lb-pixel-grid");
+  if (gridEl) {
+    if (showGrid) {
+      const stage = $("lb-stage");
+      const x0 = Math.max(0, lb.panX);
+      const y0 = Math.max(0, lb.panY);
+      const x1 = Math.min(stage.clientWidth, lb.panX + lb.natW * lb.zoom);
+      const y1 = Math.min(stage.clientHeight, lb.panY + lb.natH * lb.zoom);
+      if (x1 > x0 && y1 > y0) {
+        gridEl.hidden = false;
+        gridEl.style.left = x0 + "px";
+        gridEl.style.top = y0 + "px";
+        gridEl.style.width = (x1 - x0) + "px";
+        gridEl.style.height = (y1 - y0) + "px";
+        gridEl.style.backgroundSize = `${lb.zoom}px ${lb.zoom}px`;
+        gridEl.style.backgroundPosition = `${lb.panX - x0}px ${lb.panY - y0}px`;
+      } else {
+        gridEl.hidden = true;
+      }
+    } else {
+      gridEl.hidden = true;
+    }
+  }
+  const gridBtn = $("lb-grid-toggle");
+  if (gridBtn) {
+    const active = showGrid || lb.gridPref === "on";
+    gridBtn.classList.toggle("active", active);
+    gridBtn.setAttribute("aria-pressed", active ? "true" : "false");
+    gridBtn.title = lb.gridPref === "auto"
+      ? "Toggle pixel grid (g) · auto at ≥ 400%"
+      : lb.gridPref === "on"
+        ? "Pixel grid: on (visible at ≥ 300%) (g)"
+        : "Pixel grid: off (g)";
+  }
 }
 
 $("lb-blend-range").oninput = (e) => {
@@ -3487,6 +3781,7 @@ function lbStepZoom(dir) {
 }
 $("lb-fit").onclick = () => lbSetFit();
 $("lb-1to1").onclick = () => lbSet1to1();
+$("lb-grid-toggle").onclick = () => toggleLbGrid();
 $("lb-in").onclick = () => lbZoomTo(lbStepZoom(1));
 $("lb-out").onclick = () => lbZoomTo(lbStepZoom(-1));
 $("lb-close").onclick = () => closeLightbox();
@@ -3497,6 +3792,7 @@ lbStage.addEventListener("wheel", (e) => {
   e.preventDefault();
   const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
   lbZoomTo(lb.zoom * factor, e.clientX, e.clientY);
+  updateLbPixel(e.clientX, e.clientY);
 }, { passive: false });
 
 lbStage.addEventListener("pointerdown", (e) => {
@@ -3515,11 +3811,15 @@ lbStage.addEventListener("pointerdown", (e) => {
 });
 
 lbStage.addEventListener("pointermove", (e) => {
-  if (!lb.dragging) return;
-  lb.panX = lb.panStartX + (e.clientX - lb.dragStartX);
-  lb.panY = lb.panStartY + (e.clientY - lb.dragStartY);
-  applyLightboxTransform();
+  if (!lb.open) return;
+  if (lb.dragging) {
+    lb.panX = lb.panStartX + (e.clientX - lb.dragStartX);
+    lb.panY = lb.panStartY + (e.clientY - lb.dragStartY);
+    applyLightboxTransform();
+  }
+  updateLbPixel(e.clientX, e.clientY);
 });
+lbStage.addEventListener("pointerleave", hideLbPixel);
 
 const stopDrag = () => {
   if (!lb.dragging) return;
@@ -3536,7 +3836,10 @@ lbStage.addEventListener("dblclick", (e) => {
 });
 
 window.addEventListener("resize", () => {
-  if (lb.open && lb.natW > 0) computeFitZoom();
+  if (lb.open && lb.natW > 0) {
+    computeFitZoom();
+    applyLightboxTransform();
+  }
 });
 
 /* ── Shortcuts Modal ── */
@@ -3556,10 +3859,10 @@ for (const btn of document.querySelectorAll(".view-btn")) {
     render();
   };
 }
-$("search").oninput = (e) => { state.search = e.target.value; render(); };
+$("search").oninput = (e) => { state.search = e.target.value; scheduleSearchRender(); };
 $("sort").onchange = (e) => { state.sort = e.target.value; render(); };
 $("toggle-all-btn").onclick = () => {
-  const tests = visibleTests();
+  const tests = lastVisible;
   if (state.sort === "order") {
     const groups = groupTests(tests);
     const allCollapsed = groups.length > 0 && groups.every((g) => state.collapsedGroups.has(g.key));
@@ -3582,7 +3885,7 @@ $("toggle-all-btn").onclick = () => {
 /* ── Keyboard Navigation ── */
 function visibleRowIndices() {
   return Array.from($("content").querySelectorAll(".test[data-test-idx]"))
-    .filter((el) => el.offsetParent !== null)
+    .filter((el) => !el.closest(".group.collapsed"))
     .map((el) => Number(el.dataset.testIdx));
 }
 
@@ -3603,6 +3906,7 @@ document.addEventListener("keydown", (e) => {
     else if (e.key === "-" || e.key === "_") { e.preventDefault(); lbZoomTo(lbStepZoom(-1)); }
     else if (e.key === "0") { e.preventDefault(); lbSetFit(); }
     else if (e.key === "1") { e.preventDefault(); lbSet1to1(); }
+    else if (e.key === "g" || e.key === "G") { e.preventDefault(); toggleLbGrid(); }
     return;
   }
 
@@ -3667,6 +3971,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 /* ── Boot ── */
+restoreHash();
 renderHeaderSummary();
 renderProjects();
 render();
@@ -4007,6 +4312,28 @@ mod tests {
     assert!(HTML_TEMPLATE.contains("Copy AI prompt"));
     assert!(HTML_TEMPLATE.contains("Zoom / 1:1"));
     assert!(HTML_TEMPLATE.contains("image-rendering: pixelated"));
+    assert!(HTML_TEMPLATE.contains("content-visibility: auto"));
+    assert!(HTML_TEMPLATE.contains("contain-intrinsic-size: auto 42px"));
+    assert!(HTML_TEMPLATE.contains("contain-intrinsic-size: auto 180px"));
+    assert!(HTML_TEMPLATE.contains("computeFiltered"));
+    assert!(HTML_TEMPLATE.contains("lb-pixel"));
+    assert!(HTML_TEMPLATE.contains("lb-pixel-grid"));
+    assert!(HTML_TEMPLATE.contains("lb-grid-toggle"));
+    assert!(HTML_TEMPLATE.contains("restoreHash"));
+    assert!(HTML_TEMPLATE.contains("syncHash"));
+    // Keep [hidden] override at the end of the stylesheet and pixelated after crisp-edges.
+    let style_end = HTML_TEMPLATE.find("</style>").expect("style end");
+    let style = HTML_TEMPLATE.get(..style_end).expect("style slice");
+    let hidden_pos = style
+      .rfind("[hidden] { display: none !important; }")
+      .expect("hidden rule");
+    assert_eq!(
+      style.get(hidden_pos..).expect("hidden slice").trim(),
+      "[hidden] { display: none !important; }"
+    );
+    let crisp_pos = style.find("image-rendering: crisp-edges;").expect("crisp-edges");
+    let pix_pos = style.find("image-rendering: pixelated;").expect("pixelated");
+    assert!(pix_pos > crisp_pos);
   }
 
   #[tokio::test]

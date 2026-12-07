@@ -133,6 +133,7 @@
   }
 
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  [hidden] { display: none !important; }
   html, body { height: 100%; }
   body {
     background: var(--bg);
@@ -480,6 +481,8 @@
     cursor: pointer;
     white-space: nowrap;
     border-left: 2px solid transparent;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 30px;
   }
   .test-row:hover { background: var(--bg-hover); }
   .test-row.selected { background: var(--bg-active); border-left-color: var(--accent); }
@@ -1027,6 +1030,8 @@
     border-bottom: 1px solid var(--border);
     cursor: pointer;
     transition: background 0.1s;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 44px;
   }
   .speed-row:last-child { border-bottom: none; }
   .speed-row:hover { background: var(--bg-hover); }
@@ -1166,6 +1171,34 @@
   }
   .lb-title { font-weight: 650; font-size: 13px; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 28vw; }
   .lb-dims { font-family: var(--mono); font-size: 11.5px; color: var(--fg-dim); background: var(--bg-inset); padding: 2px 7px; border-radius: 5px; border: 1px solid var(--border); font-variant-numeric: tabular-nums; }
+  .lb-pixel {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--fg);
+    background: var(--bg-inset);
+    padding: 2px 8px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .lb-swatch {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    border: 1px solid var(--border-strong);
+    flex: none;
+    background: transparent;
+  }
+  #lb-grid.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-color: var(--accent);
+    font-weight: 600;
+  }
   .lb-modes { display: inline-flex; background: var(--bg-inset); border: 1px solid var(--border); border-radius: 6px; padding: 2px; gap: 2px; }
   .lb-modes[hidden] { display: none; }
   .lb-mode-btn {
@@ -1204,7 +1237,6 @@
     left: 0;
     top: 0;
     transform-origin: 0 0;
-    will-change: transform;
     background-image: linear-gradient(45deg, var(--checker-a) 25%, transparent 25%),
       linear-gradient(-45deg, var(--checker-a) 25%, transparent 25%),
       linear-gradient(45deg, transparent 75%, var(--checker-a) 75%),
@@ -1214,8 +1246,16 @@
     background-color: var(--checker-b);
     box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.15), var(--shadow-lg);
   }
-  .lb-canvas.pixelated img { image-rendering: pixelated; }
+  .lb-canvas.pixelated img { image-rendering: crisp-edges; image-rendering: pixelated; }
   .lb-canvas img { display: block; pointer-events: none; user-select: none; max-width: none; max-height: none; }
+  .lb-pixel-grid {
+    position: absolute;
+    pointer-events: none;
+    z-index: 3;
+    background-image:
+      repeating-linear-gradient(to right, rgba(128, 128, 128, 0.38) 0 1px, transparent 1px 100%),
+      repeating-linear-gradient(to bottom, rgba(128, 128, 128, 0.38) 0 1px, transparent 1px 100%);
+  }
   .lb-slider-over {
     position: absolute;
     top: 0; left: 0; bottom: 0;
@@ -1381,6 +1421,7 @@
   <div class="lb-bar">
     <span class="lb-title" id="lb-title">Image</span>
     <span class="lb-dims" id="lb-dims" hidden></span>
+    <span class="lb-pixel" id="lb-pixel" hidden><span class="lb-swatch" id="lb-pixel-swatch"></span><span id="lb-pixel-text"></span></span>
     <div class="lb-modes" id="lb-modes" role="tablist" aria-label="Snapshot view mode" hidden>
       <button class="lb-mode-btn" type="button" data-lb-mode="expected" title="Show expected baseline">Expected</button>
       <button class="lb-mode-btn" type="button" data-lb-mode="actual" title="Show actual capture">Actual</button>
@@ -1389,6 +1430,7 @@
       <button class="lb-mode-btn" type="button" data-lb-mode="onion" title="Onion skin overlay comparison">Onion</button>
     </div>
     <div class="lb-zoom-controls">
+      <button id="lb-grid" type="button" title="Toggle 1px pixel grid overlay (g)" aria-label="Toggle pixel grid" aria-pressed="false">Grid</button>
       <button id="lb-fit" type="button" title="Fit to viewport (0)" aria-label="Fit image to viewport">Fit</button>
       <button id="lb-one" type="button" title="True 1:1 native pixels (1)" aria-label="Zoom to 1:1 native pixels">1:1</button>
       <button id="lb-out" type="button" class="icon-btn" title="Zoom out (-)" aria-label="Zoom out">&minus;</button>
@@ -1399,6 +1441,7 @@
   </div>
   <div class="lb-stage" id="lb-stage">
     <div class="lb-canvas" id="lb-canvas"></div>
+    <div class="lb-pixel-grid" id="lb-pixel-grid" aria-hidden="true" hidden></div>
   </div>
   <div class="lb-footer">
     <div class="lb-compare-bar" id="lb-slider-bar" hidden>
@@ -1414,7 +1457,7 @@
       <button type="button" class="subtle lb-opacity-preset" data-op="50">50%</button>
       <button type="button" class="subtle lb-opacity-preset" data-op="100">100%</button>
     </div>
-    <span class="lb-hint">Wheel to zoom &middot; Drag to pan &middot; Double-click Fit / 1:1 &middot; <kbd>+</kbd><kbd>-</kbd><kbd>0</kbd><kbd>1</kbd><kbd>Esc</kbd></span>
+    <span class="lb-hint">Wheel to zoom &middot; Drag to pan &middot; Double-click Fit / 1:1 &middot; <kbd>+</kbd><kbd>-</kbd><kbd>0</kbd><kbd>1</kbd><kbd>g</kbd><kbd>Esc</kbd></span>
   </div>
 </div>
 
@@ -1449,6 +1492,8 @@
       <span class="sc-keys"><kbd>+</kbd> / <kbd>-</kbd></span>
       <span class="sc-desc">Fit image / 1:1 native pixels</span>
       <span class="sc-keys"><kbd>0</kbd> / <kbd>1</kbd></span>
+      <span class="sc-desc">Toggle 1px pixel grid in lightbox</span>
+      <span class="sc-keys"><kbd>g</kbd></span>
       <span class="sc-desc">Toggle this shortcuts overlay</span>
       <span class="sc-keys"><kbd>?</kbd></span>
       <span class="sc-desc">Close overlay or clear filter</span>
@@ -1469,6 +1514,7 @@ const state = {
   selectedAttempt: new Map(),
   view: "inspector",
   filter: "",
+  _filterLower: "",
   statusChip: "all",
   projectFilter: "",
   tagFilter: new Set(),
@@ -1479,6 +1525,7 @@ const state = {
   // runStarted..runFinished/runCancelled. Either means "busy".
   running: false,
   runActive: false,
+  runStartedAtMs: null,
   connected: false,
   lastTotals: null,
   progress: { total: 0, done: 0, passed: 0, failed: 0, flaky: 0, skipped: 0 },
@@ -1489,6 +1536,143 @@ const state = {
   tabPref: new Map(),
 };
 let ws = null;
+const rowElById = new Map();
+const suiteHeadByFile = new Map();
+const suiteByTestId = new Map();
+const suiteByFile = new Map();
+let lastFacetsKey = "";
+
+/* ── rAF Dirty-Flag Coalescing Scheduler ── */
+const dirty = {
+  counts: false,
+  progress: false,
+  facets: false,
+  tree: false,
+  detail: false,
+  view: false,
+  selectScroll: false,
+  rows: new Set(),
+};
+let flushRafId = null;
+
+function hasPendingDirty() {
+  return dirty.counts || dirty.progress || dirty.facets || dirty.tree
+    || dirty.detail || dirty.view || dirty.selectScroll || dirty.rows.size > 0;
+}
+
+function clearDirty() {
+  dirty.counts = false;
+  dirty.progress = false;
+  dirty.facets = false;
+  dirty.tree = false;
+  dirty.detail = false;
+  dirty.view = false;
+  dirty.selectScroll = false;
+  dirty.rows.clear();
+}
+
+function cancelScheduledFlush() {
+  if (flushRafId !== null) {
+    cancelAnimationFrame(flushRafId);
+    flushRafId = null;
+  }
+}
+
+function scheduleFlush() {
+  if (flushRafId !== null) return;
+  flushRafId = requestAnimationFrame(() => {
+    flushRafId = null;
+    flushDirty();
+  });
+}
+
+function flushPendingNow() {
+  cancelScheduledFlush();
+  if (hasPendingDirty()) flushDirty();
+}
+
+function syncSelectedRowHighlight(scrollIntoView) {
+  document.querySelectorAll(".test-row.selected").forEach((el) => el.classList.remove("selected"));
+  if (!state.selected) return;
+  const cached = rowElById.get(state.selected);
+  const row = (cached && cached.isConnected)
+    ? cached
+    : document.querySelector('.test-row[data-id="' + CSS.escape(state.selected) + '"]');
+  if (row) {
+    row.classList.add("selected");
+    if (scrollIntoView) row.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function flushDirty() {
+  const doFacets = dirty.facets;
+  const doTree = dirty.tree;
+  const doCounts = dirty.counts;
+  const doProgress = dirty.progress;
+  const doDetail = dirty.detail;
+  const doView = dirty.view;
+  const doSelectScroll = dirty.selectScroll;
+  const rowIds = doTree ? [] : Array.from(dirty.rows);
+  clearDirty();
+
+  if (doFacets) renderFilterFacets();
+  if (doTree) {
+    renderTree();
+  } else if (rowIds.length > 0) {
+    updateRowsBatch(rowIds);
+  }
+  if (doSelectScroll) syncSelectedRowHighlight(true);
+  if (doCounts) renderCounts();
+  if (doProgress) renderProgress();
+  if (doDetail) renderDetail();
+  if (doView) {
+    if (state.view === "speedboard") renderSpeedboard();
+    else if (state.view === "timeline") renderTimeline();
+  }
+}
+
+/* ── Live Run Elapsed Timer ── */
+let runTimerId = null;
+
+function formatElapsedLive(ms) {
+  const sec = Math.max(0, ms) / 1000;
+  if (sec < 60) return sec.toFixed(1) + "s";
+  const m = Math.floor(sec / 60);
+  const rem = (sec % 60).toFixed(1);
+  return m + "m " + rem + "s";
+}
+
+function renderRunDuration() {
+  const el = $("run-duration");
+  if (!el) return;
+  if (state.runActive && state.runStartedAtMs != null) {
+    el.textContent = "running " + formatElapsedLive(Date.now() - state.runStartedAtMs);
+  } else {
+    el.textContent = state.lastTotals ? "last run " + formatMs(state.lastTotals.durationMs) : "";
+  }
+}
+
+function startRunTimer() {
+  stopRunTimer();
+  state.runStartedAtMs = Date.now();
+  renderRunDuration();
+  runTimerId = setInterval(() => {
+    if (!state.runActive) {
+      stopRunTimer();
+      renderRunDuration();
+      return;
+    }
+    renderRunDuration();
+  }, 100);
+}
+
+function stopRunTimer() {
+  if (runTimerId !== null) {
+    clearInterval(runTimerId);
+    runTimerId = null;
+  }
+  state.runStartedAtMs = null;
+}
 
 /* ── Helpers ── */
 const $ = (id) => document.getElementById(id);
@@ -1527,6 +1711,32 @@ function normalizeTag(tag) {
   return tag.startsWith("@") ? tag : "@" + tag;
 }
 
+function rebuildSearchIndex(test) {
+  if (!test) return "";
+  const parts = [
+    test.title,
+    test.suite,
+    test.file,
+    test.project || (test.outcome && test.outcome.project),
+    test.id,
+  ];
+  if (Array.isArray(test.tags)) {
+    for (const tag of test.tags) parts.push(tag);
+  }
+  const anns = (test.outcome && Array.isArray(test.outcome.annotations) && test.outcome.annotations.length)
+    ? test.outcome.annotations
+    : (Array.isArray(test.annotations) ? test.annotations : []);
+  for (const ann of anns) {
+    if (ann) {
+      if (ann.type) parts.push(ann.type);
+      if (ann.description) parts.push(ann.description);
+    }
+  }
+  test._search = parts.filter(Boolean).join(" ").toLowerCase();
+  test._tagSet = new Set((test.tags || []).map(normalizeTag));
+  return test._search;
+}
+
 function ensureTest(id) {
   let test = state.tests.get(id);
   if (!test) {
@@ -1543,7 +1753,10 @@ function ensureTest(id) {
       outcome: null,
       attempts: [],
       liveTraceUrl: null,
+      _search: "",
+      _tagSet: new Set(),
     };
+    rebuildSearchIndex(test);
     state.tests.set(id, test);
   }
   return test;
@@ -1686,6 +1899,7 @@ function makeStatusIcon(status) {
 
 /* ── Top-level Views ── */
 function setView(viewName) {
+  flushPendingNow();
   state.view = viewName;
   for (const pill of document.querySelectorAll(".view-pill")) {
     const active = pill.dataset.view === viewName;
@@ -1730,8 +1944,14 @@ function collectTags() {
   return Array.from(set).sort();
 }
 
-function renderFilterFacets() {
+function renderFilterFacets(force) {
   const projects = collectProjects();
+  const tags = collectTags();
+  const activeTags = Array.from(state.tagFilter).sort();
+  const key = projects.join("\x1f") + "|" + state.projectFilter + "|" + tags.join("\x1f") + "|" + activeTags.join("\x1f");
+  if (!force && key === lastFacetsKey) return;
+  lastFacetsKey = key;
+
   const sel = $("project-filter");
   if (projects.length <= 1) {
     sel.hidden = true;
@@ -1754,7 +1974,6 @@ function renderFilterFacets() {
     state.projectFilter = sel.value;
   }
 
-  const tags = collectTags();
   const tagBar = $("tag-bar");
   tagBar.textContent = "";
   if (!tags.length) {
@@ -1771,9 +1990,10 @@ function renderFilterFacets() {
       pill.textContent = tag;
       pill.title = "Filter by " + tag;
       pill.onclick = () => {
+        flushPendingNow();
         if (state.tagFilter.has(tag)) state.tagFilter.delete(tag);
         else state.tagFilter.add(tag);
-        renderFilterFacets();
+        renderFilterFacets(true);
         renderTree();
         if (state.selected) renderDetail();
       };
@@ -1784,25 +2004,35 @@ function renderFilterFacets() {
 
 /* ── Message handling ── */
 function onTestList(msg) {
+  cancelScheduledFlush();
+  clearDirty();
   const seen = new Set();
+  suiteByTestId.clear();
+  suiteByFile.clear();
   state.projects = Array.isArray(msg.projects) ? msg.projects.slice() : [];
-  state.suites = (msg.suites || []).map((suite) => ({
-    title: suite.title,
-    file: suite.file,
-    testIds: (suite.tests || []).map((entry) => {
-      seen.add(entry.id);
-      const test = ensureTest(entry.id);
-      test.title = entry.title;
-      test.file = entry.file;
-      test.suite = entry.suite || suite.title || "";
-      if (entry.project) test.project = entry.project;
-      if (entry.line != null) test.line = entry.line;
-      if (Array.isArray(entry.tags)) test.tags = entry.tags.map(normalizeTag);
-      if (Array.isArray(entry.annotations)) test.annotations = entry.annotations;
-      test.status = entry.status;
-      return entry.id;
-    }),
-  }));
+  state.suites = (msg.suites || []).map((suite) => {
+    const mapped = {
+      title: suite.title,
+      file: suite.file,
+      testIds: (suite.tests || []).map((entry) => {
+        seen.add(entry.id);
+        const test = ensureTest(entry.id);
+        test.title = entry.title;
+        test.file = entry.file;
+        test.suite = entry.suite || suite.title || "";
+        if (entry.project) test.project = entry.project;
+        if (entry.line != null) test.line = entry.line;
+        if (Array.isArray(entry.tags)) test.tags = entry.tags.map(normalizeTag);
+        if (Array.isArray(entry.annotations)) test.annotations = entry.annotations;
+        test.status = entry.status;
+        rebuildSearchIndex(test);
+        return entry.id;
+      }),
+    };
+    suiteByFile.set(mapped.file, mapped);
+    for (const id of mapped.testIds) suiteByTestId.set(id, mapped);
+    return mapped;
+  });
   for (const id of Array.from(state.tests.keys())) {
     if (!seen.has(id)) {
       state.tests.delete(id);
@@ -1811,10 +2041,15 @@ function onTestList(msg) {
     }
   }
   if (state.selected && !state.tests.has(state.selected)) state.selected = null;
+  lastFacetsKey = "";
   renderAll();
 }
 
 function onResultsCleared() {
+  cancelScheduledFlush();
+  clearDirty();
+  state.runActive = false;
+  stopRunTimer();
   state.lastTotals = null;
   state.progress = { total: 0, done: 0, passed: 0, failed: 0, flaky: 0, skipped: 0 };
   state.selectedAttempt.clear();
@@ -1823,9 +2058,11 @@ function onResultsCleared() {
     test.outcome = null;
     test.attempts = [];
     test.liveTraceUrl = null;
+    rebuildSearchIndex(test);
   }
   $("run-error-banner").classList.remove("visible");
   resetProgressBar();
+  lastFacetsKey = "";
   renderAll();
   if (state.view === "speedboard") renderSpeedboard();
   else if (state.view === "timeline") renderTimeline();
@@ -1849,24 +2086,35 @@ function onMessage(msg) {
       state.running = msg.status === "running";
       if (!state.running) {
         state.runActive = false;
+        stopRunTimer();
         for (const test of state.tests.values()) {
-          if (test.status === "running") { test.status = "idle"; updateRow(test.id); }
+          if (test.status === "running") {
+            test.status = "idle";
+            dirty.rows.add(test.id);
+          }
         }
         finishProgress();
-        if (state.selected) renderDetail();
+        dirty.counts = true;
+        if (state.selected) dirty.detail = true;
+        renderConn();
+        renderRunControls();
+        flushPendingNow();
+      } else {
+        renderConn();
+        renderCounts();
+        renderRunControls();
       }
-      renderConn();
-      renderCounts();
-      renderRunControls();
       break;
     }
     case "runStarted":
       state.progress = { total: msg.totalTests || 0, done: 0, passed: 0, failed: 0, flaky: 0, skipped: 0 };
       state.runActive = true;
+      startRunTimer();
       state.userPinned = false;
       state.autoRevealedId = null;
       $("run-error-banner").classList.remove("visible");
       renderProgress();
+      renderConn();
       renderRunControls();
       break;
     case "testStarted": {
@@ -1878,9 +2126,10 @@ function onMessage(msg) {
       test.status = "running";
       test.outcome = null;
       test.liveTraceUrl = msg.liveTraceUrl || null;
-      updateRow(msg.id);
-      renderCounts();
-      if (state.selected === msg.id) renderDetail();
+      dirty.rows.add(msg.id);
+      dirty.counts = true;
+      if (state.selected === msg.id) dirty.detail = true;
+      scheduleFlush();
       break;
     }
     case "testFinished": {
@@ -1905,6 +2154,7 @@ function onMessage(msg) {
       test.outcome = outcome;
       test.status = outcome.status || "idle";
       test.status = effectiveTestStatus(test);
+      rebuildSearchIndex(test);
       state.selectedAttempt.set(msg.id, test.attempts.length - 1);
 
       // Replayed outcomes on reconnect arrive outside a run — they must
@@ -1915,13 +2165,12 @@ function onMessage(msg) {
         else if (test.status === "flaky") state.progress.flaky += 1;
         else if (test.status === "skipped") state.progress.skipped += 1;
         else if (isFailedStatus(test.status)) state.progress.failed += 1;
-        renderProgress();
+        dirty.progress = true;
       }
-      renderFilterFacets();
-      updateRow(msg.id);
-      renderCounts();
-      if (state.view === "speedboard") renderSpeedboard();
-      else if (state.view === "timeline") renderTimeline();
+      dirty.facets = true;
+      dirty.rows.add(msg.id);
+      dirty.counts = true;
+      if (state.view === "speedboard" || state.view === "timeline") dirty.view = true;
 
       if (state.runActive && !state.userPinned && isFailedStatus(test.status)) {
         const order = treeOrderIds();
@@ -1930,34 +2179,45 @@ function onMessage(msg) {
               && order.indexOf(msg.id) < order.indexOf(state.autoRevealedId));
         if (reveal) {
           state.autoRevealedId = msg.id;
-          selectTest(msg.id, false);
+          state.selected = msg.id;
+          dirty.selectScroll = true;
+          dirty.detail = true;
         } else if (state.selected === msg.id) {
-          renderDetail();
+          dirty.detail = true;
         }
       } else if (state.selected === msg.id) {
-        renderDetail();
+        dirty.detail = true;
       }
+      scheduleFlush();
       break;
     }
     case "runFinished":
       state.runActive = false;
+      stopRunTimer();
       state.lastTotals = msg.totals;
       finishProgress();
-      renderCounts();
+      dirty.counts = true;
+      if (state.view === "speedboard" || state.view === "timeline") dirty.view = true;
+      renderConn();
       renderRunControls();
-      if (state.view === "speedboard") renderSpeedboard();
-      else if (state.view === "timeline") renderTimeline();
+      flushPendingNow();
       break;
     case "runCancelled":
       state.runActive = false;
+      stopRunTimer();
       state.progress = { total: 0, done: 0, passed: 0, failed: 0, flaky: 0, skipped: 0 };
       for (const test of state.tests.values()) {
-        if (test.status === "running") { test.status = "idle"; updateRow(test.id); }
+        if (test.status === "running") {
+          test.status = "idle";
+          dirty.rows.add(test.id);
+        }
       }
       resetProgressBar();
-      renderCounts();
+      dirty.counts = true;
+      if (state.selected) dirty.detail = true;
+      renderConn();
       renderRunControls();
-      if (state.selected) renderDetail();
+      flushPendingNow();
       break;
     case "runError":
       $("run-error-msg").textContent = (msg.error || "Run error") + (msg.stack ? "\n" + msg.stack : "");
@@ -1986,9 +2246,11 @@ function connect() {
     state.connected = false;
     state.running = false;
     state.runActive = false;
+    stopRunTimer();
     $("banner").classList.add("visible");
     renderConn();
     renderRunControls();
+    renderRunDuration();
     setTimeout(connect, 1000);
   };
   ws.onerror = () => ws.close();
@@ -2049,7 +2311,7 @@ function renderCounts() {
   $("count-flaky").textContent = counts.flaky;
   $("count-skipped").textContent = counts.skipped;
   $("count-total").textContent = counts.all;
-  $("run-duration").textContent = state.lastTotals ? "last run " + formatMs(state.lastTotals.durationMs) : "";
+  renderRunDuration();
   $("chip-all-n").textContent = counts.all || "";
   $("chip-failed-n").textContent = counts.failed || "";
   $("chip-passed-n").textContent = counts.passed || "";
@@ -2114,30 +2376,24 @@ function chipMatches(test) {
   }
 }
 
-function matchesFilter(test) {
+function testMatchesFilters(test) {
   if (!chipMatches(test)) return false;
   if (state.projectFilter) {
     const proj = test.project || (test.outcome && test.outcome.project) || "";
     if (proj !== state.projectFilter) return false;
   }
   if (state.tagFilter.size > 0) {
-    const testTags = new Set((test.tags || []).map(normalizeTag));
+    const testTags = test._tagSet || new Set((test.tags || []).map(normalizeTag));
     for (const needed of state.tagFilter) {
       if (!testTags.has(needed)) return false;
     }
   }
   if (!state.filter) return true;
-  const q = state.filter.toLowerCase();
-  const haystack = [
-    test.title,
-    test.id,
-    test.file,
-    test.suite,
-    test.project,
-    ...(test.tags || []),
-  ].filter(Boolean).join(" ").toLowerCase();
-  return haystack.includes(q);
+  const needle = state._filterLower != null ? state._filterLower : state.filter.toLowerCase();
+  const hay = test._search != null ? test._search : rebuildSearchIndex(test);
+  return hay.includes(needle);
 }
+const matchesFilter = testMatchesFilters;
 
 function sortRank(status) {
   if (isFailedStatus(status)) return 0;
@@ -2209,7 +2465,7 @@ function visibleTestIds() {
 }
 
 function suiteOfTest(id) {
-  return state.suites.find((suite) => suite.testIds.includes(id)) || null;
+  return suiteByTestId.get(id) || state.suites.find((suite) => suite.testIds.includes(id)) || null;
 }
 
 function suiteRollupStatus(tests) {
@@ -2259,12 +2515,43 @@ function updateExpandToggleLabel() {
   btn.textContent = allCollapsed ? "Expand all" : "Collapse all";
 }
 
+function makeRowBadges(test, st, multiProject) {
+  const badges = document.createElement("span");
+  badges.className = "row-badges";
+  const tags = test.tags || [];
+  const attemptCount = Math.max(test.attempts ? test.attempts.length : 0, (test.outcome && test.outcome.attempt) || 0);
+  if (attemptCount > 1 || st === "flaky") {
+    const r = document.createElement("span");
+    r.className = "mini-pill retry";
+    r.textContent = attemptCount > 1 ? "\u00D7" + attemptCount : "flaky";
+    r.title = attemptCount > 1 ? attemptCount + " attempts" : "Flaky test";
+    badges.appendChild(r);
+  }
+  if (multiProject && test.project) {
+    const p = document.createElement("span");
+    p.className = "mini-pill proj";
+    p.textContent = test.project;
+    if (tags.length) p.title = [test.project].concat(tags).join(" ");
+    badges.appendChild(p);
+  } else if (tags.length > 0) {
+    const tg = document.createElement("span");
+    tg.className = "mini-pill tag";
+    tg.textContent = tags[0];
+    if (tags.length > 1) tg.title = tags.join(" ");
+    badges.appendChild(tg);
+  }
+  return badges;
+}
+
 function renderTree() {
   const tree = $("tree");
   tree.textContent = "";
+  rowElById.clear();
+  suiteHeadByFile.clear();
   const blocked = !state.connected || isBusy();
   const multiProject = collectProjects().length > 1;
   const groups = sortedSuitesWithVisible();
+  const frag = document.createDocumentFragment();
 
   for (const { suite, visible } of groups) {
     const suiteEl = document.createElement("div");
@@ -2300,10 +2587,12 @@ function renderTree() {
     };
     head.append(chev, icon, name, file, bar, counts, run);
     head.onclick = () => {
+      flushPendingNow();
       if (state.collapsed.has(suite.file)) state.collapsed.delete(suite.file);
       else state.collapsed.add(suite.file);
       renderTree();
     };
+    suiteHeadByFile.set(suite.file, head);
     suiteEl.appendChild(head);
 
     const body = document.createElement("div");
@@ -2319,30 +2608,7 @@ function renderTree() {
       label.textContent = test.title;
       label.title = test.id;
 
-      const badges = document.createElement("span");
-      badges.className = "row-badges";
-      const tags = test.tags || [];
-      const attemptCount = Math.max(test.attempts ? test.attempts.length : 0, (test.outcome && test.outcome.attempt) || 0);
-      if (attemptCount > 1 || st === "flaky") {
-        const r = document.createElement("span");
-        r.className = "mini-pill retry";
-        r.textContent = attemptCount > 1 ? "\u00D7" + attemptCount : "flaky";
-        r.title = attemptCount > 1 ? attemptCount + " attempts" : "Flaky test";
-        badges.appendChild(r);
-      }
-      if (multiProject && test.project) {
-        const p = document.createElement("span");
-        p.className = "mini-pill proj";
-        p.textContent = test.project;
-        if (tags.length) p.title = [test.project].concat(tags).join(" ");
-        badges.appendChild(p);
-      } else if (tags.length > 0) {
-        const tg = document.createElement("span");
-        tg.className = "mini-pill tag";
-        tg.textContent = tags[0];
-        if (tags.length > 1) tg.title = tags.join(" ");
-        badges.appendChild(tg);
-      }
+      const badges = makeRowBadges(test, st, multiProject);
 
       const dur = document.createElement("span");
       dur.className = "dur";
@@ -2359,10 +2625,11 @@ function renderTree() {
       };
       row.append(dot, label, badges, dur, runOne);
       row.onclick = () => selectTest(test.id);
+      rowElById.set(test.id, row);
       body.appendChild(row);
     }
     suiteEl.appendChild(body);
-    tree.appendChild(suiteEl);
+    frag.appendChild(suiteEl);
   }
 
   if (!groups.length) {
@@ -2371,16 +2638,20 @@ function renderTree() {
     empty.textContent = state.tests.size
       ? "No tests match the current filters."
       : "No tests discovered yet. Save a test file to refresh.";
-    tree.appendChild(empty);
+    frag.appendChild(empty);
   }
+  tree.appendChild(frag);
   updateExpandToggleLabel();
 }
 
 function updateSuiteHead(file) {
-  const head = document.querySelector('.suite-head[data-file="' + CSS.escape(file) + '"]');
-  const suite = state.suites.find((s) => s.file === file);
+  const cached = suiteHeadByFile.get(file);
+  const head = (cached && cached.isConnected)
+    ? cached
+    : document.querySelector('.suite-head[data-file="' + CSS.escape(file) + '"]');
+  const suite = suiteByFile.get(file) || state.suites.find((s) => s.file === file);
   if (!head || !suite) return;
-  const visible = suite.testIds.map((id) => state.tests.get(id)).filter((t) => t && matchesFilter(t));
+  const visible = suite.testIds.map((id) => state.tests.get(id)).filter((t) => t && testMatchesFilters(t));
   const icon = head.querySelector(".sicon");
   if (icon) icon.replaceWith(makeStatusIcon(suiteRollupStatus(visible)));
   const bar = head.querySelector(".suite-bar");
@@ -2389,37 +2660,52 @@ function updateSuiteHead(file) {
   if (counts) counts.textContent = suiteCountsText(visible);
 }
 
+function updateRowsBatch(ids) {
+  if (!ids || !ids.length) return;
+  if (state.sortBy !== "tree" || ids.length > 80) {
+    renderTree();
+    return;
+  }
+  const multiProject = collectProjects().length > 1;
+  const dirtySuites = new Set();
+  for (const id of ids) {
+    const test = state.tests.get(id);
+    if (!test) continue;
+    const cached = rowElById.get(id);
+    const row = (cached && cached.isConnected)
+      ? cached
+      : document.querySelector('.test-row[data-id="' + CSS.escape(id) + '"]');
+    const matches = testMatchesFilters(test);
+    if (!row && !matches) continue;
+    if (!row || !matches) {
+      renderTree();
+      return;
+    }
+    const st = effectiveTestStatus(test);
+    const icon = row.querySelector(".sicon");
+    if (icon) icon.replaceWith(makeStatusIcon(st));
+    const badges = row.querySelector(".row-badges");
+    if (badges) badges.replaceWith(makeRowBadges(test, st, multiProject));
+    const dur = row.querySelector(".dur");
+    if (dur) dur.textContent = test.outcome ? formatMs(test.outcome.durationMs) : "";
+    const suite = suiteOfTest(id);
+    if (suite) dirtySuites.add(suite.file);
+  }
+  for (const file of dirtySuites) updateSuiteHead(file);
+}
+
 function updateRow(id) {
-  const test = state.tests.get(id);
-  if (!test) return;
-  if (state.sortBy !== "tree") {
-    renderTree();
-    return;
-  }
-  const row = document.querySelector('.test-row[data-id="' + CSS.escape(id) + '"]');
-  if (!row || !matchesFilter(test)) {
-    renderTree();
-    return;
-  }
-  const st = effectiveTestStatus(test);
-  row.querySelector(".sicon").replaceWith(makeStatusIcon(st));
-  row.querySelector(".dur").textContent = test.outcome ? formatMs(test.outcome.durationMs) : "";
-  const suite = suiteOfTest(id);
-  if (suite) updateSuiteHead(suite.file);
+  updateRowsBatch([id]);
 }
 
 /* Select a test and show its detail/trace. `byUser` is true for an
    explicit pick (row click, arrow nav) — during a run that pins the
    selection so the failure auto-follow stops fighting the user. */
 function selectTest(id, byUser = true) {
+  flushPendingNow();
   if (byUser && isBusy()) state.userPinned = true;
   state.selected = id;
-  document.querySelectorAll(".test-row.selected").forEach((el) => el.classList.remove("selected"));
-  const row = document.querySelector('.test-row[data-id="' + CSS.escape(id) + '"]');
-  if (row) {
-    row.classList.add("selected");
-    row.scrollIntoView({ block: "nearest" });
-  }
+  syncSelectedRowHighlight(true);
   renderDetail();
 }
 
@@ -3674,6 +3960,10 @@ const lb = {
   natH: 0,
   sliderPct: 50,
   onionPct: 50,
+  gridOverride: null, // null = auto (>= 400%), true = forced on, false = forced off
+  imgs: {},
+  lastPointerX: null,
+  lastPointerY: null,
   dragging: false,
   dragStartX: 0,
   dragStartY: 0,
@@ -3683,6 +3973,163 @@ const lb = {
 
 const LB_MIN_ZOOM = 0.1;
 const LB_MAX_ZOOM = 8.0;
+const lbPixelCache = new Map(); // url -> { w, h, data } | null
+
+function cacheLightboxImagePixels(url, img) {
+  if (!url || !img || !img.naturalWidth || !img.naturalHeight) return null;
+  if (lbPixelCache.has(url)) return lbPixelCache.get(url);
+  try {
+    const c = document.createElement("canvas");
+    c.width = img.naturalWidth;
+    c.height = img.naturalHeight;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    if (!ctx) { lbPixelCache.set(url, null); return null; }
+    ctx.drawImage(img, 0, 0);
+    const imgData = ctx.getImageData(0, 0, c.width, c.height);
+    const entry = { w: c.width, h: c.height, data: imgData.data };
+    if (lbPixelCache.size >= 24) {
+      const oldest = lbPixelCache.keys().next().value;
+      lbPixelCache.delete(oldest);
+    }
+    lbPixelCache.set(url, entry);
+    return entry;
+  } catch (_) {
+    lbPixelCache.set(url, null);
+    return null;
+  }
+}
+
+function getLightboxPixelBuffer(url, fallbackImg) {
+  if (!url) return null;
+  if (lbPixelCache.has(url)) return lbPixelCache.get(url);
+  if (fallbackImg && fallbackImg.complete && fallbackImg.naturalWidth > 0) {
+    return cacheLightboxImagePixels(url, fallbackImg);
+  }
+  return null;
+}
+
+function readBufferPixel(buf, px, py) {
+  if (!buf || px < 0 || py < 0 || px >= buf.w || py >= buf.h) return null;
+  const off = (py * buf.w + px) * 4;
+  return [buf.data[off], buf.data[off + 1], buf.data[off + 2], buf.data[off + 3]];
+}
+
+function sampleLightboxPixel(px, py) {
+  if (!lb.snapshot) {
+    return readBufferPixel(getLightboxPixelBuffer(lb.singleUrl, lb.imgs.single), px, py);
+  }
+  if (lb.mode === "expected" || lb.mode === "actual" || lb.mode === "diff") {
+    return readBufferPixel(getLightboxPixelBuffer(lb.urls[lb.mode], lb.imgs[lb.mode]), px, py);
+  }
+  if (lb.mode === "slider") {
+    const useActual = ((px / lb.natW) * 100) <= lb.sliderPct;
+    const url = useActual ? lb.urls.actual : lb.urls.expected;
+    const img = useActual ? lb.imgs.actual : lb.imgs.expected;
+    return readBufferPixel(getLightboxPixelBuffer(url, img), px, py);
+  }
+  if (lb.mode === "onion") {
+    const expPx = readBufferPixel(getLightboxPixelBuffer(lb.urls.expected, lb.imgs.expected), px, py);
+    const actPx = readBufferPixel(getLightboxPixelBuffer(lb.urls.actual, lb.imgs.actual), px, py);
+    if (expPx && actPx) {
+      const a = lb.onionPct / 100;
+      const inv = 1 - a;
+      return [
+        Math.round(expPx[0] * inv + actPx[0] * a),
+        Math.round(expPx[1] * inv + actPx[1] * a),
+        Math.round(expPx[2] * inv + actPx[2] * a),
+        Math.round(expPx[3] * inv + actPx[3] * a),
+      ];
+    }
+    return actPx || expPx;
+  }
+  return null;
+}
+
+function hideLightboxPixelLoupe() {
+  lb.lastPointerX = null;
+  lb.lastPointerY = null;
+  const pill = $("lb-pixel");
+  if (pill) pill.hidden = true;
+}
+
+function updateLightboxPixelLoupe(clientX, clientY) {
+  const pill = $("lb-pixel");
+  if (!pill) return;
+  if (!lb.open || !lb.natW || !lb.natH || clientX == null || clientY == null) {
+    pill.hidden = true;
+    return;
+  }
+  const rect = $("lb-stage").getBoundingClientRect();
+  const sx = clientX - rect.left;
+  const sy = clientY - rect.top;
+  const px = Math.floor((sx - lb.panX) / lb.zoom);
+  const py = Math.floor((sy - lb.panY) / lb.zoom);
+  if (px < 0 || py < 0 || px >= lb.natW || py >= lb.natH) {
+    pill.hidden = true;
+    return;
+  }
+  const rgba = sampleLightboxPixel(px, py);
+  const swatchEl = $("lb-pixel-swatch");
+  const textEl = $("lb-pixel-text");
+  if (rgba) {
+    const [r, g, b, a] = rgba;
+    const hex = "#"
+      + r.toString(16).padStart(2, "0")
+      + g.toString(16).padStart(2, "0")
+      + b.toString(16).padStart(2, "0")
+      + (a < 255 ? a.toString(16).padStart(2, "0") : "");
+    swatchEl.style.backgroundColor = "rgba(" + r + ", " + g + ", " + b + ", " + (a / 255).toFixed(3) + ")";
+    swatchEl.hidden = false;
+    textEl.textContent = px + ", " + py + " \u00B7 " + hex;
+  } else {
+    swatchEl.hidden = true;
+    textEl.textContent = px + ", " + py;
+  }
+  pill.hidden = false;
+}
+
+function isLightboxGridEnabled() {
+  return lb.gridOverride !== null ? lb.gridOverride : (lb.zoom >= 4.0);
+}
+
+function updateLightboxPixelGrid() {
+  const grid = $("lb-pixel-grid");
+  const btn = $("lb-grid");
+  const enabled = isLightboxGridEnabled();
+  if (btn) {
+    btn.classList.toggle("active", enabled);
+    btn.setAttribute("aria-pressed", enabled ? "true" : "false");
+  }
+  if (!grid) return;
+  if (!lb.open || !enabled || !lb.natW || !lb.natH) {
+    grid.hidden = true;
+    return;
+  }
+  const stage = $("lb-stage");
+  const sw = stage.clientWidth;
+  const sh = stage.clientHeight;
+  const visLeft = Math.max(0, lb.panX);
+  const visTop = Math.max(0, lb.panY);
+  const visRight = Math.min(sw, lb.panX + lb.natW * lb.zoom);
+  const visBottom = Math.min(sh, lb.panY + lb.natH * lb.zoom);
+  if (visRight <= visLeft || visBottom <= visTop) {
+    grid.hidden = true;
+    return;
+  }
+  grid.style.left = visLeft + "px";
+  grid.style.top = visTop + "px";
+  grid.style.width = (visRight - visLeft) + "px";
+  grid.style.height = (visBottom - visTop) + "px";
+  grid.style.backgroundSize = lb.zoom + "px " + lb.zoom + "px";
+  grid.style.backgroundPosition = (lb.panX - visLeft) + "px " + (lb.panY - visTop) + "px";
+  grid.style.opacity = lb.zoom < 2.0 ? "0.25" : "1";
+  grid.hidden = false;
+}
+
+function toggleLightboxGrid() {
+  lb.gridOverride = !isLightboxGridEnabled();
+  updateLightboxPixelGrid();
+}
 
 function openImageLightbox(title, url) {
   lb.open = true;
@@ -3691,8 +4138,10 @@ function openImageLightbox(title, url) {
   lb.singleUrl = url;
   lb.urls = { expected: null, actual: null, diff: null };
   lb.mode = "single";
+  lb.gridOverride = null;
   lb.natW = 0;
   lb.natH = 0;
+  hideLightboxPixelLoupe();
   showLightbox(true);
   buildLightboxContent(true);
 }
@@ -3706,8 +4155,10 @@ function openSnapshotLightbox(title, urls, initialMode) {
   lb.mode = initialMode || (urls.diff ? "diff" : urls.actual ? "actual" : "expected");
   lb.sliderPct = 50;
   lb.onionPct = 50;
+  lb.gridOverride = null;
   lb.natW = 0;
   lb.natH = 0;
+  hideLightboxPixelLoupe();
   showLightbox(true);
   buildLightboxContent(true);
 }
@@ -3715,7 +4166,12 @@ function openSnapshotLightbox(title, urls, initialMode) {
 function showLightbox(visible) {
   $("lightbox").hidden = !visible;
   lb.open = visible;
-  if (!visible) lb.dragging = false;
+  if (!visible) {
+    lb.dragging = false;
+    hideLightboxPixelLoupe();
+    const grid = $("lb-pixel-grid");
+    if (grid) grid.hidden = true;
+  }
 }
 
 function updateLightboxModeControls() {
@@ -3753,6 +4209,10 @@ function applyLightboxTransform() {
   canvas.classList.toggle("pixelated", lb.zoom >= 2.0);
   $("lb-zoom-pct").textContent = Math.round(lb.zoom * 100) + "%";
   $("lb-one").classList.toggle("primary", Math.abs(lb.zoom - 1.0) < 0.01);
+  updateLightboxPixelGrid();
+  if (lb.lastPointerX != null && lb.lastPointerY != null) {
+    updateLightboxPixelLoupe(lb.lastPointerX, lb.lastPointerY);
+  }
 }
 
 function lightboxFit() {
@@ -3799,6 +4259,9 @@ function updateLightboxCompareVisuals() {
   if (sliderOver) sliderOver.style.width = lb.sliderPct + "%";
   const onionOver = $("lb-canvas").querySelector(".lb-onion-over");
   if (onionOver) onionOver.style.opacity = String(lb.onionPct / 100);
+  if (lb.lastPointerX != null && lb.lastPointerY != null) {
+    updateLightboxPixelLoupe(lb.lastPointerX, lb.lastPointerY);
+  }
 }
 
 function buildLightboxContent(resetView) {
@@ -3806,8 +4269,10 @@ function buildLightboxContent(resetView) {
   updateLightboxModeControls();
   const canvas = $("lb-canvas");
   canvas.textContent = "";
+  lb.imgs = {};
 
-  const onImgLoaded = (img) => {
+  const onImgLoaded = (img, url) => {
+    if (url) cacheLightboxImagePixels(url, img);
     const w = img.naturalWidth || img.width;
     const h = img.naturalHeight || img.height;
     if (!w || !h) return;
@@ -3825,49 +4290,61 @@ function buildLightboxContent(resetView) {
   if (!lb.snapshot) {
     const img = document.createElement("img");
     img.alt = lb.title;
-    img.onload = () => onImgLoaded(img);
+    lb.imgs.single = img;
+    img.onload = () => onImgLoaded(img, lb.singleUrl);
     img.src = lb.singleUrl;
     canvas.appendChild(img);
-    if (img.complete && img.naturalWidth) onImgLoaded(img);
+    if (img.complete && img.naturalWidth) onImgLoaded(img, lb.singleUrl);
     return;
   }
 
   if (lb.mode === "expected" || lb.mode === "actual" || lb.mode === "diff") {
+    const url = lb.urls[lb.mode];
     const img = document.createElement("img");
     img.alt = lb.mode + " " + lb.title;
-    img.onload = () => onImgLoaded(img);
-    img.src = lb.urls[lb.mode];
+    lb.imgs[lb.mode] = img;
+    img.onload = () => onImgLoaded(img, url);
+    img.src = url;
     canvas.appendChild(img);
-    if (img.complete && img.naturalWidth) onImgLoaded(img);
+    if (img.complete && img.naturalWidth) onImgLoaded(img, url);
   } else if (lb.mode === "slider") {
     const base = document.createElement("img");
     base.alt = "Expected " + lb.title;
-    base.onload = () => onImgLoaded(base);
+    lb.imgs.expected = base;
+    base.onload = () => onImgLoaded(base, lb.urls.expected);
     base.src = lb.urls.expected;
     const over = document.createElement("div");
     over.className = "lb-slider-over";
     over.style.width = lb.sliderPct + "%";
     const actual = document.createElement("img");
     actual.alt = "Actual " + lb.title;
+    lb.imgs.actual = actual;
+    actual.onload = () => cacheLightboxImagePixels(lb.urls.actual, actual);
     actual.src = lb.urls.actual;
+    if (actual.complete && actual.naturalWidth) cacheLightboxImagePixels(lb.urls.actual, actual);
     over.appendChild(actual);
     canvas.append(base, over);
-    if (base.complete && base.naturalWidth) onImgLoaded(base);
+    if (base.complete && base.naturalWidth) onImgLoaded(base, lb.urls.expected);
   } else if (lb.mode === "onion") {
     const base = document.createElement("img");
     base.alt = "Expected " + lb.title;
-    base.onload = () => onImgLoaded(base);
+    lb.imgs.expected = base;
+    base.onload = () => onImgLoaded(base, lb.urls.expected);
     base.src = lb.urls.expected;
     const actual = document.createElement("img");
     actual.className = "lb-onion-over";
     actual.alt = "Actual " + lb.title;
     actual.style.opacity = String(lb.onionPct / 100);
+    lb.imgs.actual = actual;
+    actual.onload = () => cacheLightboxImagePixels(lb.urls.actual, actual);
     actual.src = lb.urls.actual;
+    if (actual.complete && actual.naturalWidth) cacheLightboxImagePixels(lb.urls.actual, actual);
     canvas.append(base, actual);
-    if (base.complete && base.naturalWidth) onImgLoaded(base);
+    if (base.complete && base.naturalWidth) onImgLoaded(base, lb.urls.expected);
   }
 }
 
+$("lb-grid").onclick = () => toggleLightboxGrid();
 $("lb-fit").onclick = () => lightboxFit();
 $("lb-one").onclick = () => lightboxOneToOne();
 const LB_ZOOM_STOPS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 8];
@@ -3917,6 +4394,16 @@ for (const pbtn of document.querySelectorAll(".lb-opacity-preset")) {
     setLightboxZoom(lb.zoom * factor, event.clientX, event.clientY);
   }, { passive: false });
 
+  stage.addEventListener("pointermove", (event) => {
+    if (!lb.open) return;
+    lb.lastPointerX = event.clientX;
+    lb.lastPointerY = event.clientY;
+    updateLightboxPixelLoupe(event.clientX, event.clientY);
+  });
+  stage.addEventListener("pointerleave", () => {
+    hideLightboxPixelLoupe();
+  });
+
   stage.addEventListener("mousedown", (event) => {
     if (!lb.open || event.button !== 0) return;
     lb.dragging = true;
@@ -3937,6 +4424,9 @@ for (const pbtn of document.querySelectorAll(".lb-opacity-preset")) {
     if (!lb.dragging) return;
     lb.dragging = false;
     stage.classList.remove("dragging");
+  });
+  window.addEventListener("resize", () => {
+    if (lb.open) updateLightboxPixelGrid();
   });
   stage.addEventListener("dblclick", (event) => {
     if (!lb.open) return;
@@ -4066,7 +4556,9 @@ function runFiltered() {
 }
 
 function setFilterValue(val) {
+  flushPendingNow();
   state.filter = val.trim();
+  state._filterLower = state.filter.toLowerCase();
   $("search-wrap").classList.toggle("has-value", val.length > 0);
   renderTree();
   if (state.selected) renderDetail();
@@ -4089,6 +4581,7 @@ $("filter").onkeydown = (event) => {
 
 for (const chip of document.querySelectorAll(".chip")) {
   chip.onclick = () => {
+    flushPendingNow();
     state.statusChip = chip.dataset.chip;
     document.querySelectorAll(".chip").forEach((c) => c.classList.toggle("on", c === chip));
     renderTree();
@@ -4097,17 +4590,20 @@ for (const chip of document.querySelectorAll(".chip")) {
 }
 
 $("project-filter").onchange = (event) => {
+  flushPendingNow();
   state.projectFilter = event.target.value;
   renderTree();
   if (state.selected) renderDetail();
 };
 
 $("sort-select").onchange = (event) => {
+  flushPendingNow();
   state.sortBy = event.target.value;
   renderTree();
 };
 
 $("toggle-expand").onclick = () => {
+  flushPendingNow();
   const allCollapsed = state.suites.length > 0 && state.suites.every((s) => state.collapsed.has(s.file));
   if (allCollapsed) state.collapsed.clear();
   else for (const s of state.suites) state.collapsed.add(s.file);
@@ -4181,6 +4677,7 @@ document.addEventListener("keydown", (event) => {
     if (event.key === "-" || event.key === "_") { event.preventDefault(); setLightboxZoom(nextLightboxZoom(lb.zoom, -1)); return; }
     if (event.key === "0") { event.preventDefault(); lightboxFit(); return; }
     if (event.key === "1") { event.preventDefault(); lightboxOneToOne(); return; }
+    if (event.key === "g" || event.key === "G") { event.preventDefault(); toggleLightboxGrid(); return; }
     return;
   }
 

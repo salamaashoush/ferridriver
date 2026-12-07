@@ -5,6 +5,8 @@
 //! live status filtering & sorting, a tabbed test inspector (Steps, Error & Diff,
 //! Output, Attachments), and a keyboard shortcuts overlay.
 
+use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 use std::io::{self, Stdout};
 use std::time::{Duration, Instant};
 
@@ -20,6 +22,7 @@ use ratatui::widgets::{
   Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
 };
 use ratatui::{Frame, Terminal};
+use rustc_hash::FxHashMap;
 use tokio::sync::mpsc;
 
 use crate::interactive::WatchCommand;
@@ -327,9 +330,19 @@ enum TabSelectionMode {
   Manual(InspectorTab),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct ViewCacheKey {
+  entries_len: usize,
+  total_tests: usize,
+  status_filter: StatusFilter,
+  sort_order: SortOrder,
+  status_done_counts: Option<(usize, usize, usize, usize)>,
+}
+
 // ── Design Tokens (Tokyo Night-aligned, dark & light terminal safe) ────
 
 const WIDE_BREAKPOINT: u16 = 100;
+const MAX_DRAIN_BATCH: usize = 256;
 
 const CLR_ACCENT: Color = Color::Rgb(122, 162, 247); // #7aa2f7
 const CLR_BRAND_BG: Color = Color::Rgb(122, 162, 247);
@@ -387,6 +400,14 @@ pub struct TuiState {
   last_inspector_height: usize,
   follow_mode: FollowMode,
   tab_mode: TabSelectionMode,
+  entry_by_key: FxHashMap<(String, Option<String>), usize>,
+  entry_by_id: FxHashMap<String, usize>,
+  indexed_entries_len: usize,
+  cache_dirty: Cell<bool>,
+  cache_key: Cell<ViewCacheKey>,
+  visible_cache: RefCell<Vec<usize>>,
+  counts_cache: Cell<StatusCounts>,
+  pending_follow_id: Option<String>,
 }
 
 impl Default for TuiState {
@@ -424,6 +445,14 @@ impl TuiState {
       last_inspector_height: 20,
       follow_mode: FollowMode::Auto,
       tab_mode: TabSelectionMode::Auto,
+      entry_by_key: FxHashMap::default(),
+      entry_by_id: FxHashMap::default(),
+      indexed_entries_len: 0,
+      cache_dirty: Cell::new(true),
+      cache_key: Cell::new(ViewCacheKey::default()),
+      visible_cache: RefCell::new(Vec::new()),
+      counts_cache: Cell::new(StatusCounts::default()),
+      pending_follow_id: None,
     }
   }
 
@@ -440,6 +469,7 @@ impl TuiState {
       return;
     }
     self.status = status;
+    self.invalidate_cache();
   }
 
   /// Update the active grep filter displayed in the header pill.
@@ -453,23 +483,51 @@ impl TuiState {
     SPINNER_FRAMES[self.spinner_tick % SPINNER_FRAMES.len()]
   }
 
-  /// Compute live status counts across all entries.
-  #[must_use]
-  pub fn counts(&self) -> StatusCounts {
+  fn current_cache_key(&self) -> ViewCacheKey {
+    let status_done_counts = match self.status {
+      WatchStatus::Done {
+        passed,
+        failed,
+        skipped,
+        flaky,
+        ..
+      } => Some((passed, failed, skipped, flaky)),
+      WatchStatus::Idle | WatchStatus::Running { .. } => None,
+    };
+    ViewCacheKey {
+      entries_len: self.entries.len(),
+      total_tests: self.total_tests,
+      status_filter: self.status_filter,
+      sort_order: self.sort_order,
+      status_done_counts,
+    }
+  }
+
+  fn invalidate_cache(&self) {
+    self.cache_dirty.set(true);
+  }
+
+  fn ensure_cache(&self) {
+    let key = self.current_cache_key();
+    if !self.cache_dirty.get() && self.cache_key.get() == key {
+      return;
+    }
+
     let mut counts = StatusCounts {
       total: self.total_tests.max(self.entries.len()),
       ..StatusCounts::default()
     };
-    for entry in &self.entries {
-      match entry.status {
-        EntryStatus::Passed => counts.passed += 1,
-        EntryStatus::Failed => counts.failed += 1,
-        EntryStatus::Flaky => counts.flaky += 1,
-        EntryStatus::Skipped => counts.skipped += 1,
-        EntryStatus::Running => counts.running += 1,
-        EntryStatus::Pending => counts.pending += 1,
+
+    let mut visible = self.visible_cache.borrow_mut();
+    visible.clear();
+
+    for (idx, entry) in self.entries.iter().enumerate() {
+      adjust_status_count(&mut counts, entry.status, true);
+      if self.status_filter.matches(entry.status) {
+        visible.push(idx);
       }
     }
+
     if let WatchStatus::Done {
       passed,
       failed,
@@ -485,55 +543,94 @@ impl TuiState {
       counts.flaky = flaky;
       counts.total = counts.total.max(passed + failed + skipped + flaky);
     }
-    counts
-  }
-
-  /// Indices into `self.entries` matching the active status filter and sort order.
-  #[must_use]
-  pub fn visible_indices(&self) -> Vec<usize> {
-    let mut indices: Vec<usize> = self
-      .entries
-      .iter()
-      .enumerate()
-      .filter(|(_, entry)| self.status_filter.matches(entry.status))
-      .map(|(idx, _)| idx)
-      .collect();
 
     match self.sort_order {
       SortOrder::RunOrder => {},
       SortOrder::Slowest => {
-        indices.sort_by(|&a, &b| {
+        visible.sort_by(|&a, &b| {
           let da = self.entries[a].duration.unwrap_or(Duration::ZERO);
           let db = self.entries[b].duration.unwrap_or(Duration::ZERO);
           db.cmp(&da).then_with(|| a.cmp(&b))
         });
       },
       SortOrder::FailedFirst => {
-        indices.sort_by(|&a, &b| {
+        visible.sort_by(|&a, &b| {
           status_rank(self.entries[a].status)
             .cmp(&status_rank(self.entries[b].status))
             .then_with(|| a.cmp(&b))
         });
       },
       SortOrder::Name => {
-        indices.sort_by(|&a, &b| {
-          self.entries[a]
-            .name
-            .to_lowercase()
-            .cmp(&self.entries[b].name.to_lowercase())
-            .then_with(|| a.cmp(&b))
-        });
+        visible.sort_by(|&a, &b| cmp_ascii_ci(&self.entries[a].name, &self.entries[b].name).then_with(|| a.cmp(&b)));
       },
     }
 
-    indices
+    self.counts_cache.set(counts);
+    self.cache_key.set(key);
+    self.cache_dirty.set(false);
+  }
+
+  fn try_incremental_status_change(
+    &mut self,
+    prev_len: usize,
+    old_status: Option<EntryStatus>,
+    new_status: EntryStatus,
+    pushed_idx: Option<usize>,
+  ) {
+    if self.cache_dirty.get() {
+      return;
+    }
+    let cached_key = self.cache_key.get();
+    let can_update = self.status_filter == StatusFilter::All
+      && self.sort_order == SortOrder::RunOrder
+      && cached_key.status_filter == StatusFilter::All
+      && cached_key.sort_order == SortOrder::RunOrder
+      && cached_key.entries_len == prev_len
+      && cached_key.status_done_counts.is_none()
+      && self.visible_cache.get_mut().len() == prev_len;
+
+    if !can_update {
+      self.invalidate_cache();
+      return;
+    }
+
+    let mut counts = self.counts_cache.get();
+    if let Some(old) = old_status {
+      adjust_status_count(&mut counts, old, false);
+    }
+    adjust_status_count(&mut counts, new_status, true);
+    counts.total = self.total_tests.max(self.entries.len());
+    self.counts_cache.set(counts);
+
+    if let Some(idx) = pushed_idx {
+      self.visible_cache.get_mut().push(idx);
+    }
+    self.cache_key.set(self.current_cache_key());
+  }
+
+  /// Compute live status counts across all entries.
+  #[must_use]
+  pub fn counts(&self) -> StatusCounts {
+    self.ensure_cache();
+    self.counts_cache.get()
+  }
+
+  /// Indices into `self.entries` matching the active status filter and sort order.
+  #[must_use]
+  pub fn visible_indices(&self) -> Vec<usize> {
+    self.ensure_cache();
+    self.visible_cache.borrow().clone()
+  }
+
+  fn selected_entry_idx(&self) -> Option<usize> {
+    self.ensure_cache();
+    self.visible_cache.borrow().get(self.selected_index).copied()
   }
 
   /// Currently selected test entry (in the filtered & sorted view), if any.
   #[must_use]
   pub fn selected_entry(&self) -> Option<&TestEntry> {
-    let visible = self.visible_indices();
-    let idx = *visible.get(self.selected_index)?;
+    let idx = self.selected_entry_idx()?;
     self.entries.get(idx)
   }
 
@@ -557,6 +654,24 @@ impl TuiState {
 
   /// Apply an incoming `TuiMessage` from the reporter.
   pub fn handle_message(&mut self, msg: TuiMessage) {
+    self.handle_message_inner(msg, true);
+  }
+
+  /// Apply an incoming `TuiMessage` as part of a drained batch, deferring
+  /// selection synchronization until `finish_message_batch()`.
+  fn handle_message_deferred(&mut self, msg: TuiMessage) {
+    self.handle_message_inner(msg, false);
+  }
+
+  fn finish_message_batch(&mut self) {
+    if let Some(id) = self.pending_follow_id.take() {
+      self.select_by_id(&id);
+    } else {
+      self.sync_selection();
+    }
+  }
+
+  fn handle_message_inner(&mut self, msg: TuiMessage, sync_now: bool) {
     match msg {
       TuiMessage::RunStarted { total, workers, names } => {
         self.handle_run_started(total, workers, names);
@@ -590,7 +705,10 @@ impl TuiState {
           flaky,
           duration,
         };
-        self.sync_selection();
+        self.invalidate_cache();
+        if sync_now {
+          self.sync_selection();
+        }
       },
       TuiMessage::TestStarted {
         id,
@@ -601,15 +719,18 @@ impl TuiState {
         project,
         attempt,
       } => {
-        self.handle_test_started(StartedPayload {
-          id,
-          name,
-          file,
-          line,
-          suite,
-          project,
-          attempt,
-        });
+        self.handle_test_started(
+          StartedPayload {
+            id,
+            name,
+            file,
+            line,
+            suite,
+            project,
+            attempt,
+          },
+          sync_now,
+        );
       },
       TuiMessage::StepUpdate {
         test_id,
@@ -635,12 +756,12 @@ impl TuiState {
         });
       },
       msg @ TuiMessage::TestFinished { .. } => {
-        self.handle_finished_message(msg);
+        self.handle_finished_message(msg, sync_now);
       },
     }
   }
 
-  fn handle_finished_message(&mut self, msg: TuiMessage) {
+  fn handle_finished_message(&mut self, msg: TuiMessage, sync_now: bool) {
     if let TuiMessage::TestFinished {
       id,
       name,
@@ -661,25 +782,28 @@ impl TuiState {
       attachments,
     } = msg
     {
-      self.handle_test_finished(FinishedPayload {
-        id,
-        name,
-        file,
-        line,
-        suite,
-        project,
-        tags,
-        attempt,
-        status,
-        duration,
-        steps,
-        error,
-        stack,
-        diff,
-        stdout,
-        stderr,
-        attachments,
-      });
+      self.handle_test_finished(
+        FinishedPayload {
+          id,
+          name,
+          file,
+          line,
+          suite,
+          project,
+          tags,
+          attempt,
+          status,
+          duration,
+          steps,
+          error,
+          stack,
+          diff,
+          stdout,
+          stderr,
+          attachments,
+        },
+        sync_now,
+      );
     }
   }
 
@@ -689,9 +813,11 @@ impl TuiState {
     self.completed = 0;
     self.run_start = Instant::now();
     self.entries = names;
+    self.rebuild_entry_indices();
     self.is_running = true;
     self.selected_index = 0;
     self.selected_id = self.entries.first().map(|e| e.id.clone());
+    self.pending_follow_id = None;
     self.list_scroll = 0;
     self.inspector_scroll = 0;
     self.follow_mode = FollowMode::Auto;
@@ -700,9 +826,10 @@ impl TuiState {
       total,
       start: self.run_start,
     };
+    self.invalidate_cache();
   }
 
-  fn handle_test_started(&mut self, payload: StartedPayload) {
+  fn handle_test_started(&mut self, payload: StartedPayload, sync_now: bool) {
     let StartedPayload {
       id,
       name,
@@ -713,8 +840,24 @@ impl TuiState {
       attempt,
     } = payload;
     let id_for_select = id.clone();
+    let prev_len = self.entries.len();
 
-    if let Some(entry) = self.find_entry_mut(&id, project.as_deref()) {
+    if let Some(idx) = self.find_entry_idx(&id, project.as_deref()) {
+      let old_status = self.entries[idx].status;
+      let project_changed = self.entries[idx].project != project;
+      let name_changed = self.entries[idx].name != name;
+      let old_project = if project_changed {
+        self.entries[idx].project.clone()
+      } else {
+        None
+      };
+      let old_name = if name_changed {
+        Some(self.entries[idx].name.clone())
+      } else {
+        None
+      };
+
+      let entry = &mut self.entries[idx];
       entry.name = name;
       entry.file = file;
       entry.line = line;
@@ -730,7 +873,14 @@ impl TuiState {
       entry.stdout.clear();
       entry.stderr.clear();
       entry.attachments.clear();
+
+      if project_changed || name_changed {
+        self.update_entry_index_on_change(idx, old_project, project_changed, old_name.as_deref());
+      }
+      self.try_incremental_status_change(prev_len, Some(old_status), EntryStatus::Running, None);
     } else {
+      let idx = self.entries.len();
+      self.index_entry(idx, &id, &name, project.as_deref());
       self.entries.push(TestEntry {
         id,
         name,
@@ -750,11 +900,17 @@ impl TuiState {
         stderr: String::new(),
         attachments: Vec::new(),
       });
+      self.indexed_entries_len = self.entries.len();
+      self.try_incremental_status_change(prev_len, None, EntryStatus::Running, Some(idx));
     }
 
     if self.follow_mode == FollowMode::Auto {
-      self.select_by_id(&id_for_select);
-    } else {
+      if sync_now {
+        self.select_by_id(&id_for_select);
+      } else {
+        self.pending_follow_id = Some(id_for_select);
+      }
+    } else if sync_now {
       self.sync_selection();
     }
   }
@@ -811,30 +967,13 @@ impl TuiState {
     }
   }
 
-  fn handle_test_finished(&mut self, payload: FinishedPayload) {
-    let FinishedPayload {
-      id,
-      name,
-      file,
-      line,
-      suite,
-      project,
-      tags,
-      attempt,
-      status,
-      duration,
-      steps,
-      error,
-      stack,
-      diff,
-      stdout,
-      stderr,
-      attachments,
-    } = payload;
-
-    let was_terminal = self.find_entry_mut(&id, project.as_deref()).is_some_and(|e| {
+  fn handle_test_finished(&mut self, payload: FinishedPayload, sync_now: bool) {
+    let prev_len = self.entries.len();
+    let existing_idx = self.find_entry_idx(&payload.id, payload.project.as_deref());
+    let old_status = existing_idx.map(|idx| self.entries[idx].status);
+    let was_terminal = old_status.is_some_and(|st| {
       matches!(
-        e.status,
+        st,
         EntryStatus::Passed | EntryStatus::Failed | EntryStatus::Skipped | EntryStatus::Flaky
       )
     });
@@ -842,74 +981,204 @@ impl TuiState {
       self.completed += 1;
     }
 
-    if let Some(entry) = self.find_entry_mut(&id, project.as_deref()) {
-      entry.name = name;
-      entry.file = file;
-      entry.line = line;
-      entry.suite = suite;
-      entry.project = project;
-      entry.tags = tags;
-      entry.attempt = attempt.max(1);
-      entry.status = status;
-      entry.duration = Some(duration);
-      if !steps.is_empty() {
-        entry.steps = steps;
-      }
-      entry.error = error;
-      entry.stack = stack;
-      entry.diff = diff;
-      if !stdout.is_empty() {
-        entry.stdout = stdout;
-      }
-      if !stderr.is_empty() {
-        entry.stderr = stderr;
-      }
-      entry.attachments = attachments;
+    let status = payload.status;
+    let pushed_idx = if let Some(idx) = existing_idx {
+      self.update_existing_finished_entry(idx, payload);
+      None
     } else {
-      self.entries.push(TestEntry {
-        id: id.clone(),
-        name,
-        file,
-        line,
-        suite,
-        project,
-        tags,
-        attempt: attempt.max(1),
-        status,
-        duration: Some(duration),
-        steps,
-        error,
-        stack,
-        diff,
-        stdout,
-        stderr,
-        attachments,
-      });
-    }
+      Some(self.push_finished_entry(payload))
+    };
 
     self.status = WatchStatus::Running {
       completed: self.completed,
       total: self.total_tests.max(self.entries.len()),
       start: self.run_start,
     };
-    self.sync_selection();
+    self.try_incremental_status_change(prev_len, old_status, status, pushed_idx);
+    if sync_now {
+      self.sync_selection();
+    }
+  }
+
+  fn update_existing_finished_entry(&mut self, idx: usize, payload: FinishedPayload) {
+    let project_changed = self.entries[idx].project != payload.project;
+    let name_changed = self.entries[idx].name != payload.name;
+    let old_project = if project_changed {
+      self.entries[idx].project.clone()
+    } else {
+      None
+    };
+    let old_name = if name_changed {
+      Some(self.entries[idx].name.clone())
+    } else {
+      None
+    };
+
+    let entry = &mut self.entries[idx];
+    entry.name = payload.name;
+    entry.file = payload.file;
+    entry.line = payload.line;
+    entry.suite = payload.suite;
+    entry.project = payload.project;
+    entry.tags = payload.tags;
+    entry.attempt = payload.attempt.max(1);
+    entry.status = payload.status;
+    entry.duration = Some(payload.duration);
+    if !payload.steps.is_empty() {
+      entry.steps = payload.steps;
+    }
+    entry.error = payload.error;
+    entry.stack = payload.stack;
+    entry.diff = payload.diff;
+    if !payload.stdout.is_empty() {
+      entry.stdout = payload.stdout;
+    }
+    if !payload.stderr.is_empty() {
+      entry.stderr = payload.stderr;
+    }
+    entry.attachments = payload.attachments;
+
+    if project_changed || name_changed {
+      self.update_entry_index_on_change(idx, old_project, project_changed, old_name.as_deref());
+    }
+  }
+
+  fn push_finished_entry(&mut self, payload: FinishedPayload) -> usize {
+    let idx = self.entries.len();
+    self.index_entry(idx, &payload.id, &payload.name, payload.project.as_deref());
+    self.entries.push(TestEntry {
+      id: payload.id,
+      name: payload.name,
+      file: payload.file,
+      line: payload.line,
+      suite: payload.suite,
+      project: payload.project,
+      tags: payload.tags,
+      attempt: payload.attempt.max(1),
+      status: payload.status,
+      duration: Some(payload.duration),
+      steps: payload.steps,
+      error: payload.error,
+      stack: payload.stack,
+      diff: payload.diff,
+      stdout: payload.stdout,
+      stderr: payload.stderr,
+      attachments: payload.attachments,
+    });
+    self.indexed_entries_len = self.entries.len();
+    idx
+  }
+
+  fn rebuild_entry_indices(&mut self) {
+    self.entry_by_key.clear();
+    self.entry_by_id.clear();
+    self.entry_by_key.reserve(self.entries.len());
+    self.entry_by_id.reserve(self.entries.len());
+    for (idx, entry) in self.entries.iter().enumerate() {
+      self
+        .entry_by_key
+        .entry((entry.id.clone(), entry.project.clone()))
+        .or_insert(idx);
+      self.entry_by_id.entry(entry.id.clone()).or_insert(idx);
+      if entry.name != entry.id {
+        self.entry_by_id.entry(entry.name.clone()).or_insert(idx);
+      }
+    }
+    self.indexed_entries_len = self.entries.len();
+  }
+
+  fn index_entry(&mut self, idx: usize, id: &str, name: &str, project: Option<&str>) {
+    self
+      .entry_by_key
+      .entry((id.to_owned(), project.map(str::to_owned)))
+      .or_insert(idx);
+    self.entry_by_id.entry(id.to_owned()).or_insert(idx);
+    if name != id {
+      self.entry_by_id.entry(name.to_owned()).or_insert(idx);
+    }
+  }
+
+  fn update_entry_index_on_change(
+    &mut self,
+    idx: usize,
+    old_project: Option<String>,
+    project_changed: bool,
+    old_name: Option<&str>,
+  ) {
+    let entry_id = self.entries[idx].id.clone();
+    if project_changed {
+      let old_key = (entry_id.clone(), old_project);
+      if self.entry_by_key.get(&old_key).copied() == Some(idx) {
+        self.entry_by_key.remove(&old_key);
+      }
+      let new_project = self.entries[idx].project.clone();
+      self.entry_by_key.entry((entry_id.clone(), new_project)).or_insert(idx);
+    }
+    if let Some(prev_name) = old_name {
+      if prev_name != entry_id && self.entry_by_id.get(prev_name).copied() == Some(idx) {
+        self.entry_by_id.remove(prev_name);
+      }
+      let new_name = &self.entries[idx].name;
+      if *new_name != entry_id {
+        self.entry_by_id.entry(new_name.clone()).or_insert(idx);
+      }
+    }
+  }
+
+  fn ensure_entry_indices(&mut self) {
+    if self.indexed_entries_len != self.entries.len() {
+      self.rebuild_entry_indices();
+    }
+  }
+
+  fn find_entry_idx(&mut self, id: &str, project: Option<&str>) -> Option<usize> {
+    self.ensure_entry_indices();
+    let id_match = self.entry_by_id.get(id).copied();
+    if let Some(proj) = project {
+      if let Some(idx) = id_match
+        && let Some(entry) = self.entries.get(idx)
+        && entry.id == id
+        && entry.project.as_deref() == Some(proj)
+      {
+        return Some(idx);
+      }
+      if let Some(&idx) = self.entry_by_key.get(&(id.to_owned(), Some(proj.to_owned())))
+        && let Some(entry) = self.entries.get(idx)
+        && entry.id == id
+        && entry.project.as_deref() == Some(proj)
+      {
+        return Some(idx);
+      }
+    }
+    id_match.filter(|&idx| {
+      self
+        .entries
+        .get(idx)
+        .is_some_and(|entry| entry.id == id || entry.name == id)
+    })
   }
 
   fn find_entry_mut(&mut self, id: &str, project: Option<&str>) -> Option<&mut TestEntry> {
-    if let Some(proj) = project
-      && let Some(pos) = self
-        .entries
-        .iter()
-        .position(|e| e.id == id && e.project.as_deref() == Some(proj))
+    let idx = self.find_entry_idx(id, project)?;
+    self.entries.get_mut(idx)
+  }
+
+  fn find_visible_pos_by_id(&mut self, id: &str) -> Option<usize> {
+    self.ensure_cache();
+    if self.status_filter == StatusFilter::All
+      && self.sort_order == SortOrder::RunOrder
+      && let Some(idx) = self.find_entry_idx(id, None)
+      && self.entries.get(idx).is_some_and(|entry| entry.id == id)
+      && self.visible_cache.get_mut().get(idx) == Some(&idx)
     {
-      return self.entries.get_mut(pos);
+      return Some(idx);
     }
-    self.entries.iter_mut().find(|e| e.id == id || e.name == id)
+    let visible = self.visible_cache.get_mut();
+    visible.iter().position(|&idx| self.entries[idx].id == id)
   }
 
   fn select_by_id(&mut self, id: &str) {
-    let visible = self.visible_indices();
-    if let Some(pos) = visible.iter().position(|&idx| self.entries[idx].id == id) {
+    if let Some(pos) = self.find_visible_pos_by_id(id) {
       self.selected_index = pos;
       self.selected_id = Some(id.to_string());
       self.ensure_selected_visible();
@@ -919,21 +1188,24 @@ impl TuiState {
   }
 
   fn sync_selection(&mut self) {
-    let visible = self.visible_indices();
-    if visible.is_empty() {
+    self.ensure_cache();
+    let visible_len = self.visible_cache.get_mut().len();
+    if visible_len == 0 {
       self.selected_index = 0;
       self.selected_id = None;
       self.list_scroll = 0;
       return;
     }
-    if let Some(ref wanted_id) = self.selected_id
-      && let Some(pos) = visible.iter().position(|&idx| &self.entries[idx].id == wanted_id)
-    {
+    let matched_pos = self
+      .selected_id
+      .clone()
+      .and_then(|wanted_id| self.find_visible_pos_by_id(&wanted_id));
+    if let Some(pos) = matched_pos {
       self.selected_index = pos;
-    } else if self.selected_index >= visible.len() {
-      self.selected_index = visible.len().saturating_sub(1);
+    } else if self.selected_index >= visible_len {
+      self.selected_index = visible_len.saturating_sub(1);
     }
-    if let Some(&entry_idx) = visible.get(self.selected_index) {
+    if let Some(&entry_idx) = self.visible_cache.get_mut().get(self.selected_index) {
       self.selected_id = Some(self.entries[entry_idx].id.clone());
     }
     self.ensure_selected_visible();
@@ -949,8 +1221,9 @@ impl TuiState {
   }
 
   fn move_selection(&mut self, delta: isize) {
-    let visible = self.visible_indices();
-    if visible.is_empty() {
+    self.ensure_cache();
+    let visible_len = self.visible_cache.get_mut().len();
+    if visible_len == 0 {
       return;
     }
     self.follow_mode = FollowMode::Manual;
@@ -958,51 +1231,63 @@ impl TuiState {
     let next = if delta < 0 {
       self.selected_index.saturating_sub(delta.unsigned_abs())
     } else {
-      (self.selected_index + delta.unsigned_abs()).min(visible.len().saturating_sub(1))
+      (self.selected_index + delta.unsigned_abs()).min(visible_len.saturating_sub(1))
     };
     if next != self.selected_index {
       self.selected_index = next;
       self.inspector_scroll = 0;
     }
-    if let Some(&entry_idx) = visible.get(self.selected_index) {
+    if let Some(&entry_idx) = self.visible_cache.get_mut().get(self.selected_index) {
       self.selected_id = Some(self.entries[entry_idx].id.clone());
     }
     self.ensure_selected_visible();
   }
 
   fn jump_failed(&mut self, forward: bool) {
-    let has_any_failed = self.entries.iter().any(|e| e.status == EntryStatus::Failed);
-    if !has_any_failed {
+    if self.counts().failed == 0 {
       return;
     }
     if !self.status_filter.matches(EntryStatus::Failed) {
       self.status_filter = StatusFilter::All;
+      self.invalidate_cache();
       self.sync_selection();
     }
-    let visible = self.visible_indices();
-    let failed_positions: Vec<usize> = visible
-      .iter()
-      .enumerate()
-      .filter(|(_, idx)| self.entries[**idx].status == EntryStatus::Failed)
-      .map(|(pos, _)| pos)
-      .collect();
-    if failed_positions.is_empty() {
-      return;
-    }
-
+    self.ensure_cache();
+    let visible = self.visible_cache.get_mut();
     let target = if forward {
-      failed_positions
+      visible
         .iter()
-        .copied()
-        .find(|&pos| pos > self.selected_index)
-        .unwrap_or(failed_positions[0])
+        .enumerate()
+        .skip(self.selected_index.saturating_add(1))
+        .find(|(_, idx)| self.entries[**idx].status == EntryStatus::Failed)
+        .or_else(|| {
+          visible
+            .iter()
+            .enumerate()
+            .take(self.selected_index.saturating_add(1))
+            .find(|(_, idx)| self.entries[**idx].status == EntryStatus::Failed)
+        })
+        .map(|(pos, _)| pos)
     } else {
-      failed_positions
+      visible
         .iter()
+        .enumerate()
+        .take(self.selected_index)
         .rev()
-        .copied()
-        .find(|&pos| pos < self.selected_index)
-        .unwrap_or_else(|| *failed_positions.last().unwrap_or(&0))
+        .find(|(_, idx)| self.entries[**idx].status == EntryStatus::Failed)
+        .or_else(|| {
+          visible
+            .iter()
+            .enumerate()
+            .skip(self.selected_index)
+            .rev()
+            .find(|(_, idx)| self.entries[**idx].status == EntryStatus::Failed)
+        })
+        .map(|(pos, _)| pos)
+    };
+
+    let Some(target) = target else {
+      return;
     };
 
     self.follow_mode = FollowMode::Manual;
@@ -1312,11 +1597,12 @@ impl TuiState {
   }
 
   fn draw_tests_pane(&mut self, frame: &mut Frame<'_>, area: Rect, focused: bool) {
-    let visible = self.visible_indices();
+    self.ensure_cache();
+    let visible_len = self.visible_cache.get_mut().len();
     let border_color = if focused { CLR_BORDER_ACTIVE } else { CLR_BORDER };
     let title = format!(
       " Tests ({}/{}) \u{00b7} Sort: {} ",
-      visible.len(),
+      visible_len,
       self.entries.len(),
       self.sort_order.label()
     );
@@ -1362,8 +1648,10 @@ impl TuiState {
 
     self.last_list_height = list_area.height as usize;
     self.sync_selection();
+    self.ensure_cache();
 
-    let visible = self.visible_indices();
+    let spinner = self.spinner_glyph();
+    let visible = self.visible_cache.get_mut().as_slice();
     if visible.is_empty() {
       let empty_msg = if self.entries.is_empty() {
         " Watching for changes... Press 'a' to run all tests."
@@ -1383,7 +1671,6 @@ impl TuiState {
     } else {
       list_area.width as usize
     };
-    let spinner = self.spinner_glyph();
 
     let lines: Vec<Line<'static>> = visible
       .iter()
@@ -1424,7 +1711,7 @@ impl TuiState {
       return;
     }
 
-    let Some(entry) = self.selected_entry().cloned() else {
+    let Some(entry_idx) = self.selected_entry_idx().filter(|&idx| idx < self.entries.len()) else {
       frame.render_widget(
         Paragraph::new(Line::styled(
           " Select a test to inspect steps, errors, output, and attachments.",
@@ -1438,9 +1725,10 @@ impl TuiState {
     };
 
     let active_tab = self.effective_inspector_tab();
+    let spinner = self.spinner_glyph();
 
     if inner.height < 5 {
-      let header = build_inspector_title_line(&entry, inner.width as usize, self.spinner_glyph());
+      let header = build_inspector_title_line(&self.entries[entry_idx], inner.width as usize, spinner);
       frame.render_widget(Paragraph::new(header), inner);
       self.inspector_max_scroll = 0;
       return;
@@ -1454,11 +1742,22 @@ impl TuiState {
     ])
     .areas(inner);
 
-    let title_line = build_inspector_title_line(&entry, meta_area.width as usize, self.spinner_glyph());
-    let meta_line = build_inspector_meta_line(&entry, meta_area.width as usize);
-    frame.render_widget(Paragraph::new(vec![title_line, meta_line]), meta_area);
+    let (title_line, meta_line, tab_line, content_lines) = {
+      let entry = &self.entries[entry_idx];
+      let title_line = build_inspector_title_line(entry, meta_area.width as usize, spinner);
+      let meta_line = build_inspector_meta_line(entry, meta_area.width as usize);
+      let tab_line = build_inspector_tabs(entry, active_tab, tab_area.width as usize);
+      let content_width = (content_area.width as usize).saturating_sub(1).max(1);
+      let content_lines = match active_tab {
+        InspectorTab::Steps => build_steps_lines(entry, spinner, content_width),
+        InspectorTab::ErrorDiff => build_error_diff_lines(entry),
+        InspectorTab::Output => build_output_lines(entry),
+        InspectorTab::Attachments => build_attachments_lines(entry),
+      };
+      (title_line, meta_line, tab_line, content_lines)
+    };
 
-    let tab_line = build_inspector_tabs(&entry, active_tab, tab_area.width as usize);
+    frame.render_widget(Paragraph::new(vec![title_line, meta_line]), meta_area);
     frame.render_widget(Paragraph::new(tab_line), tab_area);
 
     frame.render_widget(
@@ -1468,14 +1767,6 @@ impl TuiState {
       )),
       sep_area,
     );
-
-    let content_width = (content_area.width as usize).saturating_sub(1).max(1);
-    let content_lines = match active_tab {
-      InspectorTab::Steps => build_steps_lines(&entry, self.spinner_glyph(), content_width),
-      InspectorTab::ErrorDiff => build_error_diff_lines(&entry),
-      InspectorTab::Output => build_output_lines(&entry),
-      InspectorTab::Attachments => build_attachments_lines(&entry),
-    };
 
     let viewport_h = content_area.height as usize;
     self.last_inspector_height = viewport_h;
@@ -1620,10 +1911,11 @@ impl WatchTui {
   pub fn flush(&mut self) {
     let mut changed = false;
     while let Ok(msg) = self.msg_rx.try_recv() {
-      self.state.handle_message(msg);
+      self.state.handle_message_deferred(msg);
       changed = true;
     }
     if changed {
+      self.state.finish_message_batch();
       self.render();
     }
   }
@@ -1643,8 +1935,24 @@ impl WatchTui {
         msg = self.msg_rx.recv() => {
           match msg {
             Some(msg) => {
-              let is_done = matches!(&msg, TuiMessage::RunFinished { .. });
-              self.state.handle_message(msg);
+              let mut is_done = matches!(&msg, TuiMessage::RunFinished { .. });
+              self.state.handle_message_deferred(msg);
+              if !is_done {
+                for _ in 0..MAX_DRAIN_BATCH {
+                  match self.msg_rx.try_recv() {
+                    Ok(next) => {
+                      let next_done = matches!(&next, TuiMessage::RunFinished { .. });
+                      self.state.handle_message_deferred(next);
+                      if next_done {
+                        is_done = true;
+                        break;
+                      }
+                    },
+                    Err(_) => break,
+                  }
+                }
+              }
+              self.state.finish_message_batch();
               self.render();
               if is_done {
                 return DrainResult::Completed;
@@ -1674,7 +1982,15 @@ impl WatchTui {
     loop {
       tokio::select! {
         msg = self.msg_rx.recv() => {
-          self.state.handle_message(msg?);
+          let msg = msg?;
+          self.state.handle_message_deferred(msg);
+          for _ in 0..MAX_DRAIN_BATCH {
+            match self.msg_rx.try_recv() {
+              Ok(next) => self.state.handle_message_deferred(next),
+              Err(_) => break,
+            }
+          }
+          self.state.finish_message_batch();
           self.render();
         }
         event = self.event_stream.next() => {
@@ -1711,6 +2027,41 @@ impl Drop for WatchTui {
 }
 
 // ── Rendering Helpers ──────────────────────────────────────────────────
+
+fn adjust_status_count(counts: &mut StatusCounts, status: EntryStatus, inc: bool) {
+  let slot = match status {
+    EntryStatus::Passed => &mut counts.passed,
+    EntryStatus::Failed => &mut counts.failed,
+    EntryStatus::Flaky => &mut counts.flaky,
+    EntryStatus::Skipped => &mut counts.skipped,
+    EntryStatus::Running => &mut counts.running,
+    EntryStatus::Pending => &mut counts.pending,
+  };
+  if inc {
+    *slot += 1;
+  } else {
+    *slot = slot.saturating_sub(1);
+  }
+}
+
+fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
+  a.bytes()
+    .map(|byte| byte.to_ascii_lowercase())
+    .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
+}
+
+fn pass_rate_percent(counts: StatusCounts) -> Option<u8> {
+  let executed = counts.passed + counts.failed + counts.flaky;
+  if executed == 0 {
+    return None;
+  }
+  let passing = counts.passed + counts.flaky;
+  let mut rounded = (passing * 100 + executed / 2) / executed;
+  if counts.failed > 0 && rounded == 100 {
+    rounded = 99;
+  }
+  u8::try_from(rounded.min(100)).ok()
+}
 
 const fn status_rank(status: EntryStatus) -> u8 {
   match status {
@@ -1837,6 +2188,23 @@ fn build_header_line(
     format!(" ({})", counts.total),
     Style::default().fg(CLR_DIM),
   ));
+
+  if width >= 56
+    && let Some(rate) = pass_rate_percent(counts)
+  {
+    let (fg, bg) = if counts.failed == 0 && counts.flaky == 0 {
+      (CLR_BADGE_FG, CLR_PASS)
+    } else if counts.failed == 0 || rate >= 80 {
+      (CLR_BADGE_FG, CLR_FLAKY)
+    } else {
+      (Color::White, CLR_FAIL)
+    };
+    left.push(Span::raw(" "));
+    left.push(Span::styled(
+      format!(" {rate}% "),
+      Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
+    ));
+  }
 
   if workers > 0 && width >= 88 {
     left.push(Span::styled(format!("  {workers}w"), Style::default().fg(CLR_DIM)));
@@ -3064,5 +3432,254 @@ mod tests {
     // Even ultra-tiny terminal sizes never panic.
     let _ = render_to_string(&mut state, 20, 8);
     let _ = render_to_string(&mut state, 8, 4);
+  }
+
+  #[test]
+  fn pass_rate_and_ascii_ci_helpers_handle_edge_cases() {
+    assert_eq!(pass_rate_percent(StatusCounts::default()), None);
+    assert_eq!(
+      pass_rate_percent(StatusCounts {
+        total: 5,
+        skipped: 5,
+        ..StatusCounts::default()
+      }),
+      None
+    );
+    assert_eq!(
+      pass_rate_percent(StatusCounts {
+        total: 1000,
+        passed: 850,
+        failed: 150,
+        ..StatusCounts::default()
+      }),
+      Some(85)
+    );
+    assert_eq!(
+      pass_rate_percent(StatusCounts {
+        total: 1000,
+        passed: 999,
+        failed: 1,
+        ..StatusCounts::default()
+      }),
+      Some(99)
+    );
+    assert_eq!(
+      pass_rate_percent(StatusCounts {
+        total: 10,
+        passed: 10,
+        ..StatusCounts::default()
+      }),
+      Some(100)
+    );
+
+    assert_eq!(cmp_ascii_ci("Alpha", "alpha"), Ordering::Equal);
+    assert_eq!(cmp_ascii_ci("alpha", "Beta"), Ordering::Less);
+    assert_eq!(cmp_ascii_ci("Zebra", "beta"), Ordering::Greater);
+
+    // Multi-project O(1) lookup disambiguates identical ids by project.
+    let mut state = TuiState::new();
+    let mut chromium_entry = sample_passed_entry();
+    chromium_entry.status = EntryStatus::Pending;
+    chromium_entry.stdout.clear();
+    let mut firefox_entry = chromium_entry.clone();
+    firefox_entry.project = Some("firefox".into());
+    state.handle_message(TuiMessage::RunStarted {
+      total: 2,
+      workers: 2,
+      names: vec![chromium_entry, firefox_entry],
+    });
+    state.handle_message(TuiMessage::TestOutput {
+      id: "tests/auth.spec.ts > auth > logs in successfully".into(),
+      project: Some("firefox".into()),
+      stderr: false,
+      text: "firefox-only output\n".into(),
+    });
+    assert_eq!(state.entries[0].stdout, "");
+    assert_eq!(state.entries[1].stdout, "firefox-only output\n");
+  }
+
+  fn feed_scale_test_lifecycle(state: &mut TuiState, i: usize, failed: bool) {
+    let id = format!("spec_{:04}.ts > test_{:04}", i / 10, i);
+    let project = Some(if i.is_multiple_of(2) { "chromium" } else { "firefox" }.to_string());
+    let prefix = if i.is_multiple_of(3) { "SuiteA" } else { "suiteb" };
+    let name = format!("{prefix} > test_{i:04}");
+    let file = format!("spec_{:04}.ts", i / 10);
+    let line = Some(u32::try_from(i + 1).expect("line fits u32"));
+    let status = if failed {
+      EntryStatus::Failed
+    } else {
+      EntryStatus::Passed
+    };
+    let dur_ms = u64::try_from(i + 1).expect("duration fits u64");
+
+    state.handle_message_deferred(TuiMessage::TestStarted {
+      id: id.clone(),
+      name: name.clone(),
+      file: file.clone(),
+      line,
+      suite: Some(prefix.into()),
+      project: project.clone(),
+      attempt: 1,
+    });
+    state.handle_message_deferred(TuiMessage::StepUpdate {
+      test_id: id.clone(),
+      project: project.clone(),
+      step_id: Some("root".into()),
+      parent_step_id: None,
+      step_title: "Navigate".into(),
+      subtitle: Some("/home".into()),
+      status: EntryStatus::Running,
+      duration_ms: None,
+      error: None,
+    });
+    state.handle_message_deferred(TuiMessage::StepUpdate {
+      test_id: id.clone(),
+      project: project.clone(),
+      step_id: Some("root".into()),
+      parent_step_id: None,
+      step_title: "Navigate".into(),
+      subtitle: Some("/home".into()),
+      status,
+      duration_ms: Some(dur_ms),
+      error: failed.then(|| format!("boom #{i}")),
+    });
+    // Exercise id-only fallback lookup (project: None) on TestOutput.
+    state.handle_message_deferred(TuiMessage::TestOutput {
+      id: id.clone(),
+      project: None,
+      stderr: failed,
+      text: format!("log line {i}\n"),
+    });
+    state.handle_message_deferred(TuiMessage::TestFinished {
+      id,
+      name,
+      file,
+      line,
+      suite: Some(prefix.into()),
+      project,
+      tags: vec!["scale".into()],
+      attempt: 1,
+      status,
+      duration: Duration::from_millis(dur_ms),
+      steps: Vec::new(),
+      error: failed.then(|| format!("assertion failed #{i}")),
+      stack: None,
+      diff: None,
+      stdout: String::new(),
+      stderr: String::new(),
+      attachments: Vec::new(),
+    });
+  }
+
+  fn build_scale_state(total: usize, failed_count: usize) -> TuiState {
+    let mut state = TuiState::new();
+    let initial_entries: Vec<TestEntry> = (0..total)
+      .map(|i| {
+        let project = if i.is_multiple_of(2) { "chromium" } else { "firefox" };
+        // Mix case so SortOrder::Name exercises zero-allocation ASCII case-insensitive comparison.
+        let prefix = if i.is_multiple_of(3) { "SuiteA" } else { "suiteb" };
+        TestEntry {
+          id: format!("spec_{:04}.ts > test_{:04}", i / 10, i),
+          name: format!("{prefix} > test_{i:04}"),
+          file: format!("spec_{:04}.ts", i / 10),
+          line: Some(u32::try_from(i + 1).expect("line fits u32")),
+          suite: Some(prefix.into()),
+          project: Some(project.into()),
+          tags: vec!["scale".into()],
+          attempt: 1,
+          status: EntryStatus::Pending,
+          duration: None,
+          steps: Vec::new(),
+          error: None,
+          stack: None,
+          diff: None,
+          stdout: String::new(),
+          stderr: String::new(),
+          attachments: Vec::new(),
+        }
+      })
+      .collect();
+
+    state.handle_message(TuiMessage::RunStarted {
+      total,
+      workers: 8,
+      names: initial_entries,
+    });
+    for i in 0..total {
+      feed_scale_test_lifecycle(&mut state, i, i < failed_count);
+    }
+    state.handle_message_deferred(TuiMessage::RunFinished {
+      passed: total - failed_count,
+      failed: failed_count,
+      skipped: 0,
+      flaky: 0,
+      duration: Duration::from_millis(4_200),
+    });
+    state.finish_message_batch();
+    state
+  }
+
+  #[test]
+  fn scale_1000_tests_updates_sorting_and_rendering_work() {
+    const TOTAL: usize = 1_000;
+    const FAILED_COUNT: usize = 150;
+
+    let mut state = build_scale_state(TOTAL, FAILED_COUNT);
+
+    let counts = state.counts();
+    assert_eq!(counts.total, TOTAL);
+    assert_eq!(counts.passed, TOTAL - FAILED_COUNT);
+    assert_eq!(counts.failed, FAILED_COUNT);
+    assert_eq!(state.entries[0].steps.len(), 1);
+    assert_eq!(state.entries[0].stderr, "log line 0\n");
+    assert_eq!(state.entries[TOTAL - 1].stdout, format!("log line {}\n", TOTAL - 1));
+
+    // Default render shows 85% pass-rate badge and full 1000/1000 completion.
+    let screen = render_to_string(&mut state, 140, 40);
+    assert!(screen.contains("85%"));
+    assert!(screen.contains("Tests (1000/1000)"));
+    assert!(screen.contains("100% (1000/1000)"));
+
+    // SortOrder::Slowest puts highest duration (test_0999 = 1000ms) first.
+    state.handle_key(key(KeyCode::Char('s')));
+    assert_eq!(state.sort_order, SortOrder::Slowest);
+    let slowest = state.visible_indices();
+    assert_eq!(slowest.len(), TOTAL);
+    assert_eq!(slowest[0], TOTAL - 1);
+    assert_eq!(slowest[TOTAL - 1], 0);
+    let _ = render_to_string(&mut state, 140, 40);
+
+    // SortOrder::FailedFirst puts all 150 failed entries first.
+    state.handle_key(key(KeyCode::Char('s')));
+    assert_eq!(state.sort_order, SortOrder::FailedFirst);
+    let failed_first = state.visible_indices();
+    assert_eq!(failed_first.len(), TOTAL);
+    assert!(
+      failed_first[..FAILED_COUNT]
+        .iter()
+        .all(|&idx| state.entries[idx].status == EntryStatus::Failed)
+    );
+    assert!(
+      failed_first[FAILED_COUNT..]
+        .iter()
+        .all(|&idx| state.entries[idx].status == EntryStatus::Passed)
+    );
+    let _ = render_to_string(&mut state, 140, 40);
+
+    // SortOrder::Name uses ASCII case-insensitive order ("SuiteA > test_0000" before "suiteb > test_0001").
+    state.handle_key(key(KeyCode::Char('s')));
+    assert_eq!(state.sort_order, SortOrder::Name);
+    let by_name = state.visible_indices();
+    assert_eq!(by_name.len(), TOTAL);
+    assert_eq!(state.entries[by_name[0]].name, "SuiteA > test_0000");
+    assert_eq!(state.entries[by_name[TOTAL - 1]].name, "suiteb > test_0998");
+    let _ = render_to_string(&mut state, 140, 40);
+
+    // StatusFilter::Failed shows only the 150 failed tests.
+    state.handle_key(key(KeyCode::Char('v')));
+    assert_eq!(state.status_filter, StatusFilter::Failed);
+    assert_eq!(state.visible_indices().len(), FAILED_COUNT);
+    let filtered_screen = render_to_string(&mut state, 140, 40);
+    assert!(filtered_screen.contains("Tests (150/1000)"));
   }
 }
