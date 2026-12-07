@@ -2528,11 +2528,11 @@ function renderTestsView(visible, precomputedGroups) {
       if (gs) countBits.push(`<span class="gc-skip">${gs} skipped</span>`);
       countBits.push(`<span>${dur(gdur)}</span>`);
       const monoCls = R.merge_files ? "" : " mono";
-      html += `<section class="group${collapsed}" data-group="${esc(g.key)}">
+      html += `<section class="group file${collapsed}" data-group="${esc(g.key)}">
         <div class="group-head">
           <span class="chev">${ICON_SVG.chev}</span>
           ${statusIconHtml(rollup)}
-          <span class="group-name${monoCls}">${esc(g.key)}</span>
+          <span class="group-name file-name${monoCls}">${esc(g.key)}</span>
           <span class="group-counts">${countBits.join("")}</span>
         </div>
         <div class="group-body">${g.tests.map((t) => renderTestCard(t, false)).join("")}</div>

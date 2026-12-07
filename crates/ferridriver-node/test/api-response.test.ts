@@ -128,7 +128,7 @@ describe("request context cookies", () => {
       expect(await names()).toEqual(["sid", "token"]);
       expect((await client.cookies()).find((c) => c.name === "token")).toMatchObject({
         domain: "127.0.0.1",
-        path: "/app/",
+        path: "/app",
         expires: -1,
         sameSite: "Lax",
       });

@@ -378,6 +378,7 @@ export interface FerridriverConfig {
   secrets?: unknown;
   sidecars?: unknown;
   test?: FerridriverTestConfig;
+  webBotAuth?: unknown;
 }
 
 /**

@@ -652,8 +652,11 @@ fn document_reporter(
         || "report.zip".to_string(),
         |(current, _)| format!("report-{current}.zip"),
       );
+      let explicit_file = base::str_option(opts, "path").is_some()
+        || base::str_option(opts, "outputFile").is_some()
+        || base::str_option(opts, "output_file").is_some();
       let path = base::str_option(opts, "path").map_or_else(|| out(&default_name), std::path::PathBuf::from);
-      let mut reporter = blob::BlobReporter::new(path);
+      let mut reporter = blob::BlobReporter::new(path).with_clean_output_dir(!explicit_file && shard.is_none());
       if let Some((current, total)) = shard {
         reporter = reporter.with_shard(current, total);
       }

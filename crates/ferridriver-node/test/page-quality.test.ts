@@ -14,7 +14,8 @@ import { launchForBackend } from "./_helpers.js";
 const BACKENDS: string[] = process.env.FERRIDRIVER_BACKEND ? [process.env.FERRIDRIVER_BACKEND] : ["cdp-pipe"];
 
 const SOUND =
-  "<!doctype html><html lang='en'><head><title>t</title>" +
+  "<!doctype html><html lang='en'><head><meta charset='utf-8'>" +
+  "<meta name='viewport' content='width=device-width, initial-scale=1'><title>t</title>" +
   "<meta name='description' content='A page with a description'></head>" +
   "<body><main><p><a href='https://example.com/pricing'>See our pricing</a></p></main></body></html>";
 
@@ -65,13 +66,27 @@ for (const backend of BACKENDS) {
 
       expect(report.audits.map((a) => a.id)).toEqual([
         "doctype",
+        "charset",
+        "viewport",
+        "document-title",
         "meta-description",
         "canonical",
+        "hreflang",
         "crawlable-anchors",
         "link-text",
+        "image-alt",
         "image-aspect-ratio",
         "image-size-responsive",
         "paste-preventing-inputs",
+        "is-on-https",
+        "errors-in-console",
+        "structured-data",
+        "robots-txt",
+        "csp-xss",
+        "has-hsts",
+        "origin-isolation",
+        "clickjacking-mitigation",
+        "trusted-types-xss",
       ]);
       expect(report.audits.every((a) => a.passed)).toBe(true);
       expect(report.audits.find((a) => a.id === "meta-description")!.category).toBe("seo");

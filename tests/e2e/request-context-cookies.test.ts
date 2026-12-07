@@ -20,7 +20,7 @@ describe('standalone request cookies', () => {
     await request.clearCookies();
     await request.addCookies([{ name: 'token', value: 'abc', url: `${ORIGIN}/fx/landed` }]);
     expect(await request.cookies()).toEqual([
-      { name: 'token', value: 'abc', domain: '127.0.0.1', path: '/fx/', secure: false, httpOnly: false, expires: -1, sameSite: 'Lax' },
+      { name: 'token', value: 'abc', domain: '127.0.0.1', path: '/fx', secure: false, httpOnly: false, expires: -1, sameSite: 'Lax' },
     ]);
     expect(await sent(request, `${ORIGIN}/fx/echo-headers`)).toBe('token=abc');
     // Another origin's requests do not carry it.
@@ -82,7 +82,7 @@ describe('context request cookies', () => {
     expect(String(await page.evaluate('document.cookie'))).toContain('viaRequest=yes');
     // The url stands for its host and the directory of its path.
     const stored = (await context.cookies()).find(c => c.name === 'viaRequest')!;
-    expect([stored.domain, stored.path, stored.secure]).toEqual(['127.0.0.1', '/fx/', false]);
+    expect([stored.domain, stored.path, stored.secure]).toEqual(['127.0.0.1', '/fx', false]);
 
     // WebKit stores a script's cookie asynchronously; reading document.cookie
     // back waits for that write, as a page would see it.
@@ -103,7 +103,7 @@ describe('context request cookies', () => {
       { name: 'root', value: '1', url: ORIGIN },
     ]);
     const stored = Object.fromEntries((await context.cookies()).map(c => [c.name, [c.domain, c.path]]));
-    expect(stored).toEqual({ dir: ['127.0.0.1', '/fx/only/'], root: ['127.0.0.1', '/'] });
+    expect(stored).toEqual({ dir: ['127.0.0.1', '/fx/only'], root: ['127.0.0.1', '/'] });
     expect(String(await page.evaluate('document.cookie'))).toBe('root=1');
 
     const message = (work: Promise<unknown>) => work.then(() => 'accepted', (e: Error) => e.message);

@@ -1283,7 +1283,12 @@ pub(super) fn filter_plan_for_project(plan: &mut TestPlan, config: &TestConfig, 
   let test_ignore = crate::discovery::FileMatcher::new(&config.test_ignore);
   if !test_match.is_empty() || !test_ignore.is_empty() {
     crate::discovery::filter_by_file(plan, |file| {
-      (test_match.is_empty() || test_match.matches(file) || script_match.matches(file)) && !test_ignore.matches(file)
+      let matched = if config.has_bdd && file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("feature")) {
+        true
+      } else {
+        test_match.is_empty() || test_match.matches(file) || script_match.matches(file)
+      };
+      matched && !test_ignore.matches(file)
     });
   }
 

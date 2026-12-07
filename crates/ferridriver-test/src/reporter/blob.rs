@@ -785,6 +785,7 @@ pub struct BlobReporter {
   buffer: Vec<u8>,
   shard_index: Option<u32>,
   shard_total: Option<u32>,
+  clean_output_dir: bool,
   /// Opened on the first event so an unused reporter leaves no file.
   writer: Option<ResourceWriter>,
 }
@@ -877,14 +878,25 @@ impl BlobReporter {
       buffer: Vec::new(),
       shard_index: None,
       shard_total: None,
+      clean_output_dir: true,
       writer: None,
     }
+  }
+
+  /// Control whether existing entries in the output directory are removed
+  /// before creating the blob archive. Disabled for sharded runs and
+  /// explicit output file paths so sibling shard archives are preserved.
+  #[must_use]
+  pub fn with_clean_output_dir(mut self, clean: bool) -> Self {
+    self.clean_output_dir = clean;
+    self
   }
 
   #[must_use]
   pub fn with_shard(mut self, current: u32, total: u32) -> Self {
     self.shard_index = Some(current);
     self.shard_total = Some(total);
+    self.clean_output_dir = false;
     self
   }
 
@@ -899,7 +911,9 @@ impl BlobReporter {
       if let Some(parent) = self.out_path.parent()
         && !parent.as_os_str().is_empty()
       {
-        clean_blob_output_dir(parent);
+        if self.clean_output_dir {
+          clean_blob_output_dir(parent);
+        }
         if let Err(e) = std::fs::create_dir_all(parent) {
           tracing::warn!("blob: could not create {}: {e}", parent.display());
           return None;
