@@ -5,8 +5,6 @@
 //! (`start` / `stop` / `startChunk` / `stopChunk`) surfaces the core's
 //! typed Unsupported error.
 
-use std::sync::Arc;
-
 use ferridriver::ContextRef;
 use ferridriver::tracing::{HarContentPolicy, HarMode, StartHarOptions};
 use rquickjs::function::Opt;
@@ -18,13 +16,18 @@ use crate::bindings::convert::FerriResultCtxExt;
 #[rquickjs::class(rename = "Tracing")]
 pub struct TracingJs {
   #[qjs(skip_trace)]
-  ctx: Arc<ContextRef>,
+  inner: ferridriver::tracing::Tracing,
 }
 
 impl TracingJs {
   #[must_use]
-  pub fn new(ctx: Arc<ContextRef>) -> Self {
-    Self { ctx }
+  pub fn new(ctx: &ContextRef) -> Self {
+    Self { inner: ctx.tracing() }
+  }
+
+  #[must_use]
+  pub fn from_tracing(inner: ferridriver::tracing::Tracing) -> Self {
+    Self { inner }
   }
 }
 
@@ -46,7 +49,7 @@ impl TracingJs {
     if let Some(dir) = &opts.resources_dir {
       crate::bindings::convert::writable(&ctx, dir)?;
     }
-    self.ctx.tracing().start_har(path, opts).await.into_js_with(&ctx)
+    self.inner.start_har(path, opts).await.into_js_with(&ctx)
   }
 
   /// Playwright: `tracing.stopHar()`.
@@ -56,7 +59,7 @@ impl TracingJs {
   /// Rejects with the core error when no HAR recording is running or the HAR cannot be written.
   #[qjs(rename = "stopHar")]
   pub async fn stop_har(&self, ctx: Ctx<'_>) -> rquickjs::Result<()> {
-    self.ctx.tracing().stop_har().await.into_js_with(&ctx)
+    self.inner.stop_har().await.into_js_with(&ctx)
   }
 
   /// Playwright: `tracing.start(options?: { name?, title?, screenshots?,
@@ -70,7 +73,7 @@ impl TracingJs {
   #[qjs(rename = "start")]
   pub async fn start<'js>(&self, ctx: Ctx<'js>, options: Opt<Value<'js>>) -> rquickjs::Result<()> {
     let opts = parse_tracing_start_options(&options)?;
-    self.ctx.tracing().start().options(opts).await.into_js_with(&ctx)
+    self.inner.start().options(opts).await.into_js_with(&ctx)
   }
 
   /// Playwright: `tracing.startChunk(options?: { name?, title? })`.
@@ -82,7 +85,7 @@ impl TracingJs {
   #[qjs(rename = "startChunk")]
   pub async fn start_chunk<'js>(&self, ctx: Ctx<'js>, options: Opt<Value<'js>>) -> rquickjs::Result<()> {
     let opts = parse_tracing_chunk_options(&options)?;
-    self.ctx.tracing().start_chunk().options(opts).await.into_js_with(&ctx)
+    self.inner.start_chunk().options(opts).await.into_js_with(&ctx)
   }
 
   /// Playwright: `tracing.group(name, options?: { location? })`. Nests
@@ -108,7 +111,7 @@ impl TracingJs {
     options: Opt<Value<'js>>,
   ) -> rquickjs::Result<()> {
     let location = parse_group_location(&options)?;
-    self.ctx.tracing().group(name, location).into_js_with(&ctx)
+    self.inner.group(name, location).into_js_with(&ctx)
   }
 
   /// Playwright: `tracing.groupEnd()`.
@@ -125,7 +128,7 @@ impl TracingJs {
     )]
     ctx: Ctx<'_>,
   ) -> rquickjs::Result<()> {
-    self.ctx.tracing().group_end().into_js_with(&ctx)
+    self.inner.group_end().into_js_with(&ctx)
   }
 
   /// Playwright: `tracing.stopChunk(options?: { path? })`.
@@ -137,7 +140,7 @@ impl TracingJs {
   #[qjs(rename = "stopChunk")]
   pub async fn stop_chunk<'js>(&self, ctx: Ctx<'js>, options: Opt<Value<'js>>) -> rquickjs::Result<()> {
     let opts = parse_tracing_stop_options(&ctx, &options)?;
-    self.ctx.tracing().stop_chunk().options(opts).await.into_js_with(&ctx)
+    self.inner.stop_chunk().options(opts).await.into_js_with(&ctx)
   }
 
   /// Playwright: `tracing.stop(options?: { path? })`.
@@ -149,7 +152,7 @@ impl TracingJs {
   #[qjs(rename = "stop")]
   pub async fn stop<'js>(&self, ctx: Ctx<'js>, options: Opt<Value<'js>>) -> rquickjs::Result<()> {
     let opts = parse_tracing_stop_options(&ctx, &options)?;
-    self.ctx.tracing().stop().options(opts).await.into_js_with(&ctx)
+    self.inner.stop().options(opts).await.into_js_with(&ctx)
   }
 }
 

@@ -554,6 +554,7 @@ mod storage_state_tests {
         expires: None,
         same_site: None,
         url: None,
+        partition_key: None,
       }],
       origins: vec![OriginState {
         origin: "https://example.com".into(),

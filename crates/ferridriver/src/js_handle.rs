@@ -26,7 +26,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::backend::AnyPage;
 use crate::element_handle::ElementHandle;
 use crate::error::{FerriError, Result};
 use crate::page::Page;
@@ -185,9 +184,17 @@ impl JSHandleBacking {
   }
 }
 
-/// Handle to a JavaScript value living in a page, or a primitive held
+/// Owning execution realm for a [`JSHandle`]: either a page (supports DOM
+/// elements and function exposure) or a dedicated web worker.
+#[derive(Clone)]
+enum JSHandleOwner {
+  Page(Arc<Page>),
+  Worker(crate::worker::Worker),
+}
+
+/// Handle to a JavaScript value living in a page or worker, or a primitive held
 /// inline. Mirrors Playwright's dual `JSHandle` shape — remote-backed
-/// when the value has page-side identity (objects, arrays, DOM nodes)
+/// when the value has remote identity (objects, arrays, DOM nodes)
 /// and value-backed when the result is a primitive.
 ///
 /// Cheaply cloneable — every clone shares the same `disposed` flag so
@@ -195,7 +202,7 @@ impl JSHandleBacking {
 /// dispose; value-backed handles treat dispose as a no-op.
 #[derive(Clone)]
 pub struct JSHandle {
-  page: Arc<Page>,
+  owner: JSHandleOwner,
   backing: JSHandleBacking,
   disposed: Arc<AtomicBool>,
   /// Backend-decoded node-ness, captured at creation so
@@ -217,17 +224,40 @@ impl JSHandle {
   /// the backend-decoded node-ness for that result.
   pub(crate) fn from_backing(page: Arc<Page>, backing: JSHandleBacking, is_node: bool) -> Self {
     Self {
-      page,
+      owner: JSHandleOwner::Page(page),
       backing,
       disposed: Arc::new(AtomicBool::new(false)),
       is_node,
     }
   }
 
-  /// The owning page.
+  /// Construct a handle bound to a dedicated web [`crate::worker::Worker`].
+  /// Workers have no DOM, so `is_node` is always `false`.
+  pub(crate) fn from_worker_backing(worker: crate::worker::Worker, backing: JSHandleBacking) -> Self {
+    Self {
+      owner: JSHandleOwner::Worker(worker),
+      backing,
+      disposed: Arc::new(AtomicBool::new(false)),
+      is_node: false,
+    }
+  }
+
+  /// The owning page, or `None` for handles minted in a web worker.
   #[must_use]
-  pub fn page(&self) -> &Arc<Page> {
-    &self.page
+  pub fn page(&self) -> Option<&Arc<Page>> {
+    match &self.owner {
+      JSHandleOwner::Page(page) => Some(page),
+      JSHandleOwner::Worker(_) => None,
+    }
+  }
+
+  /// The owning web worker, or `None` for page-owned handles.
+  #[must_use]
+  pub fn worker(&self) -> Option<&crate::worker::Worker> {
+    match &self.owner {
+      JSHandleOwner::Worker(worker) => Some(worker),
+      JSHandleOwner::Page(_) => None,
+    }
   }
 
   /// Raw backend reference — `Some(..)` for remote-backed handles,
@@ -261,12 +291,6 @@ impl JSHandle {
   #[must_use]
   pub fn is_disposed(&self) -> bool {
     self.disposed.load(Ordering::SeqCst)
-  }
-
-  /// Borrow the `AnyPage` for backend dispatch. `pub(crate)` because the
-  /// public Page API doesn't expose `AnyPage`.
-  pub(crate) fn any_page(&self) -> &AnyPage {
-    self.page.inner()
   }
 
   /// Claim the disposed flag. Returns `true` on the first call per handle
@@ -306,7 +330,10 @@ impl JSHandle {
       // disposed flag is latched so subsequent calls short-circuit.
       return Ok(());
     };
-    let result = self.any_page().release_handle(remote).await;
+    let result = match &self.owner {
+      JSHandleOwner::Page(page) => page.inner().release_handle(remote).await,
+      JSHandleOwner::Worker(worker) => worker.release_handle(remote).await,
+    };
     if result.is_err() {
       // Roll back the flag so the caller can retry the failed release.
       // Idempotence is preserved on success because the flag stays
@@ -337,12 +364,28 @@ impl JSHandle {
     if self.is_disposed() {
       return Err(disposed_error());
     }
-    self.page.expose_arg_functions(&user_arg.functions).await?;
-    let (args, handles) = build_handle_evaluate_args(&self.backing, user_arg);
-    let result = self
-      .any_page()
-      .call_utility_evaluate(fn_source, &args, &handles, None, is_function, true)
-      .await?;
+    let result = match &self.owner {
+      JSHandleOwner::Page(page) => {
+        page.expose_arg_functions(&user_arg.functions).await?;
+        let (args, handles) = build_handle_evaluate_args(&self.backing, user_arg);
+        page
+          .inner()
+          .call_utility_evaluate(fn_source, &args, &handles, None, is_function, true)
+          .await?
+      },
+      JSHandleOwner::Worker(worker) => {
+        if !user_arg.functions.is_empty() {
+          return Err(FerriError::invalid_argument(
+            "arg",
+            "functions cannot be passed to a worker",
+          ));
+        }
+        let (args, handles) = build_handle_evaluate_args(&self.backing, user_arg);
+        worker
+          .call_utility_evaluate(fn_source, &args, &handles, is_function, true)
+          .await?
+      },
+    };
     match result {
       EvaluateResult::Value(v) => Ok(v),
       EvaluateResult::Handle(..) => Err(crate::error::FerriError::Evaluation(
@@ -368,14 +411,33 @@ impl JSHandle {
     if self.is_disposed() {
       return Err(disposed_error());
     }
-    self.page.expose_arg_functions(&user_arg.functions).await?;
-    let (args, handles) = build_handle_evaluate_args(&self.backing, user_arg);
-    let result = self
-      .any_page()
-      .call_utility_evaluate(fn_source, &args, &handles, None, is_function, false)
-      .await?;
+    let result = match &self.owner {
+      JSHandleOwner::Page(page) => {
+        page.expose_arg_functions(&user_arg.functions).await?;
+        let (args, handles) = build_handle_evaluate_args(&self.backing, user_arg);
+        page
+          .inner()
+          .call_utility_evaluate(fn_source, &args, &handles, None, is_function, false)
+          .await?
+      },
+      JSHandleOwner::Worker(worker) => {
+        if !user_arg.functions.is_empty() {
+          return Err(FerriError::invalid_argument(
+            "arg",
+            "functions cannot be passed to a worker",
+          ));
+        }
+        let (args, handles) = build_handle_evaluate_args(&self.backing, user_arg);
+        worker
+          .call_utility_evaluate(fn_source, &args, &handles, is_function, false)
+          .await?
+      },
+    };
     match result {
-      EvaluateResult::Handle(backing, is_node) => Ok(JSHandle::from_backing(Arc::clone(&self.page), backing, is_node)),
+      EvaluateResult::Handle(backing, is_node) => Ok(match &self.owner {
+        JSHandleOwner::Page(page) => JSHandle::from_backing(Arc::clone(page), backing, is_node),
+        JSHandleOwner::Worker(worker) => JSHandle::from_worker_backing(worker.clone(), backing),
+      }),
       EvaluateResult::Value(_) => Err(crate::error::FerriError::Evaluation(
         "JSHandle::evaluate_handle: backend returned value in returnByValue=false mode".into(),
       )),
@@ -478,9 +540,11 @@ impl JSHandle {
     if self.is_disposed() || !self.is_node {
       return None;
     }
+    let page = self.page()?;
     let remote = self.remote()?;
-    let any_element = crate::backend::element_from_remote(self.any_page(), remote).ok()?;
+    let any_element = crate::backend::element_from_remote(page.inner(), remote).ok()?;
     Some(ElementHandle::from_js_handle_and_element(
+      Arc::clone(page),
       self.clone(),
       remote.clone(),
       any_element,

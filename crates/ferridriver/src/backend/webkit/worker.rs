@@ -106,33 +106,69 @@ impl WebKitWorker {
       .map_err(|_| FerriError::target_closed(Some("Worker was closed".into())))?
   }
 
+  async fn ensure_global(&self) -> Result<String> {
+    let mut global = self.inbox.global.lock().await;
+    if global.is_none() {
+      let reply = self
+        .command(
+          "Runtime.evaluate",
+          json!({ "expression": crate::worker::worker_bootstrap_expression() }),
+        )
+        .await?;
+      *global = reply
+        .pointer("/result/objectId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    }
+    global
+      .clone()
+      .ok_or_else(|| FerriError::protocol("Runtime.evaluate", "worker global has no object id"))
+  }
+
   /// `WebKit`'s `Runtime.evaluate` cannot await a promise, so the
   /// expression runs through `Runtime.callFunctionOn` on the worker's
   /// global object, which can.
-  async fn evaluate_expression(&self, expression: &str) -> Result<Value> {
-    let global = {
-      let mut global = self.inbox.global.lock().await;
-      if global.is_none() {
-        let reply = self
-          .command("Runtime.evaluate", json!({ "expression": "globalThis" }))
-          .await?;
-        *global = reply
-          .pointer("/result/objectId")
-          .and_then(Value::as_str)
-          .map(str::to_string);
+  async fn call_utility_evaluate_impl(
+    &self,
+    fn_source: &str,
+    args: &[crate::protocol::SerializedValue],
+    handles: &[crate::protocol::HandleId],
+    is_function: Option<bool>,
+    return_by_value: bool,
+  ) -> Result<crate::js_handle::EvaluateResult> {
+    let global = self.ensure_global().await?;
+    let normalized = crate::js_handle::normalize_evaluation_expression(fn_source, is_function);
+    let serialized_args = serde_json::to_string(args)?;
+
+    let mut call_args = Vec::with_capacity(5 + handles.len());
+    call_args.push(json!({ "value": is_function }));
+    call_args.push(json!({ "value": return_by_value }));
+    call_args.push(json!({ "value": normalized }));
+    call_args.push(json!({ "value": args.len() }));
+    call_args.push(json!({ "value": serialized_args }));
+    for handle in handles {
+      match handle {
+        crate::protocol::HandleId::WebKit(obj_id) => {
+          call_args.push(json!({ "objectId": obj_id }));
+        },
+        _ => {
+          return Err(FerriError::invalid_argument(
+            "arg",
+            "a handle belongs to its own realm and cannot be passed to a worker",
+          ));
+        },
       }
-      global
-        .clone()
-        .ok_or_else(|| FerriError::protocol("Runtime.evaluate", "worker global has no object id"))?
-    };
+    }
+
     let reply = self
       .command(
         "Runtime.callFunctionOn",
         json!({
           "objectId": global,
-          "functionDeclaration": format!("function() {{ return ({expression}); }}"),
+          "functionDeclaration": crate::worker::WORKER_UTILITY_EVAL_WRAPPER,
+          "arguments": call_args,
           "awaitPromise": true,
-          "returnByValue": true,
+          "returnByValue": return_by_value,
           "emulateUserGesture": true,
         }),
       )
@@ -144,13 +180,65 @@ impl WebKitWorker {
         .unwrap_or("worker evaluation threw");
       return Err(FerriError::evaluation(message));
     }
-    Ok(reply.pointer("/result/value").cloned().unwrap_or(Value::Null))
+    let result_obj = reply.get("result").cloned().unwrap_or(Value::Null);
+    if return_by_value {
+      let raw = result_obj.get("value").cloned().unwrap_or(Value::Null);
+      Ok(crate::js_handle::EvaluateResult::Value(
+        crate::worker::decode_evaluation(raw)?,
+      ))
+    } else if let Some(obj_id) = result_obj.get("objectId").and_then(Value::as_str) {
+      Ok(crate::js_handle::EvaluateResult::Handle(
+        crate::js_handle::JSHandleBacking::Remote(crate::js_handle::HandleRemote::WebKit(Arc::from(obj_id))),
+        false,
+      ))
+    } else {
+      let value = result_obj.get("value").cloned().unwrap_or(Value::Null);
+      let ty = result_obj.get("type").and_then(Value::as_str).unwrap_or("");
+      let serialized = if value.is_null() {
+        if ty == "undefined" {
+          crate::protocol::SerializedValue::Special(crate::protocol::SpecialValue::Undefined)
+        } else {
+          crate::protocol::SerializedValue::Special(crate::protocol::SpecialValue::Null)
+        }
+      } else {
+        let mut ctx = crate::protocol::SerializationContext::default();
+        crate::protocol::SerializedValue::from_json(&value, &mut ctx)
+      };
+      Ok(crate::js_handle::EvaluateResult::Handle(
+        crate::js_handle::JSHandleBacking::Value(serialized),
+        false,
+      ))
+    }
+  }
+
+  async fn release_handle_impl(&self, remote: &crate::js_handle::HandleRemote) -> Result<()> {
+    let crate::js_handle::HandleRemote::WebKit(obj_id) = remote else {
+      return Ok(());
+    };
+    let _ = self
+      .command("Runtime.releaseObject", json!({ "objectId": &**obj_id }))
+      .await;
+    Ok(())
   }
 }
 
 impl crate::worker::WorkerSession for WebKitWorker {
-  fn evaluate<'a>(&'a self, expression: &'a str) -> futures::future::BoxFuture<'a, Result<Value>> {
-    Box::pin(self.evaluate_expression(expression))
+  fn call_utility_evaluate<'a>(
+    &'a self,
+    fn_source: &'a str,
+    args: &'a [crate::protocol::SerializedValue],
+    handles: &'a [crate::protocol::HandleId],
+    is_function: Option<bool>,
+    return_by_value: bool,
+  ) -> futures::future::BoxFuture<'a, Result<crate::js_handle::EvaluateResult>> {
+    Box::pin(self.call_utility_evaluate_impl(fn_source, args, handles, is_function, return_by_value))
+  }
+
+  fn release_handle<'a>(
+    &'a self,
+    remote: &'a crate::js_handle::HandleRemote,
+  ) -> futures::future::BoxFuture<'a, Result<()>> {
+    Box::pin(self.release_handle_impl(remote))
   }
 }
 

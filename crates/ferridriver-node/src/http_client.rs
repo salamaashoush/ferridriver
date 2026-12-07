@@ -620,6 +620,14 @@ impl HttpClient {
       .await
       .into_napi()
   }
+
+  /// Playwright: `apiRequestContext.tracing` — returns a `Tracing` controller
+  /// recording HTTP requests made through this `APIRequestContext`.
+  #[napi(getter)]
+  #[must_use]
+  pub fn tracing(&self) -> crate::tracing::Tracing {
+    crate::tracing::Tracing::from_core(self.inner.tracing())
+  }
 }
 
 #[cfg(test)]

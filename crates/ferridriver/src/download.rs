@@ -196,6 +196,34 @@ impl Download {
     }
   }
 
+  /// Test-only helper: construct an already-resolved [`Download`] without a live page.
+  #[doc(hidden)]
+  #[must_use]
+  pub fn new_resolved_for_test(path: PathBuf, error: Option<String>) -> Self {
+    let status = match error {
+      None => DownloadStatus::Finished { path: path.clone() },
+      Some(err) => DownloadStatus::Failed { error: err },
+    };
+    let (tx, _) = watch::channel(status);
+    let downloads_dir = path.parent().map_or_else(|| PathBuf::from("/tmp"), Path::to_path_buf);
+    let filename = path
+      .file_name()
+      .map_or_else(|| "download.bin".into(), |n| n.to_string_lossy().into_owned());
+    Self {
+      inner: Arc::new(DownloadState {
+        page: crate::backend::ErasedWeakPage::default(),
+        guid: "test-guid".into(),
+        url: "https://example.test/download".into(),
+        suggested_filename: std::sync::Mutex::new(filename),
+        downloads_dir,
+        local_path: std::sync::Mutex::new(path),
+        canceler: Arc::new(|| Box::pin(async { Ok(()) })),
+        state_tx: tx,
+        deleted: AtomicBool::new(false),
+      }),
+    }
+  }
+
   /// Originating URL. Playwright: `download.url(): string`.
   #[must_use]
   pub fn url(&self) -> &str {

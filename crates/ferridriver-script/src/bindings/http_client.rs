@@ -609,6 +609,14 @@ impl HttpClientJs {
       .await
       .into_js_with(&ctx)
   }
+
+  /// Playwright: `apiRequestContext.tracing` — returns a `Tracing` controller
+  /// recording HTTP requests made through this `APIRequestContext`.
+  #[qjs(get, rename = "tracing")]
+  #[must_use]
+  pub fn tracing(&self) -> crate::bindings::tracing::TracingJs {
+    crate::bindings::tracing::TracingJs::from_tracing(self.inner.tracing())
+  }
 }
 
 // ── HttpResponseJs ────────────────────────────────────────────────────────────

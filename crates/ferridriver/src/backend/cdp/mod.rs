@@ -68,6 +68,10 @@ pub(crate) const UTILITY_WORLD: &str = "__ferridriver_utility";
 pub struct CdpWorker {
   transport: Arc<CdpTransport>,
   session_id: Arc<str>,
+  /// Cached `Runtime.RemoteObjectId` of `globalThis` (with `globalThis.__fd`
+  /// bootstrapped) so subsequent evaluations run via `Runtime.callFunctionOn`
+  /// without re-shipping the utility script.
+  global_object_id: Arc<tokio::sync::OnceCell<String>>,
 }
 
 impl Clone for CdpWorker {
@@ -75,35 +79,149 @@ impl Clone for CdpWorker {
     Self {
       transport: Arc::clone(&self.transport),
       session_id: Arc::clone(&self.session_id),
+      global_object_id: Arc::clone(&self.global_object_id),
     }
   }
 }
 
 impl crate::worker::WorkerSession for CdpWorker {
-  fn evaluate<'a>(&'a self, expression: &'a str) -> futures::future::BoxFuture<'a, Result<serde_json::Value>> {
-    Box::pin(self.evaluate_expression(expression))
+  fn call_utility_evaluate<'a>(
+    &'a self,
+    fn_source: &'a str,
+    args: &'a [crate::protocol::SerializedValue],
+    handles: &'a [crate::protocol::HandleId],
+    is_function: Option<bool>,
+    return_by_value: bool,
+  ) -> futures::future::BoxFuture<'a, Result<crate::js_handle::EvaluateResult>> {
+    Box::pin(self.call_utility_evaluate_impl(fn_source, args, handles, is_function, return_by_value))
+  }
+
+  fn release_handle<'a>(
+    &'a self,
+    remote: &'a crate::js_handle::HandleRemote,
+  ) -> futures::future::BoxFuture<'a, Result<()>> {
+    Box::pin(self.release_handle_impl(remote))
   }
 }
 
 impl CdpWorker {
-  async fn evaluate_expression(&self, expression: &str) -> Result<serde_json::Value> {
+  pub(super) fn new(transport: Arc<CdpTransport>, session_id: Arc<str>) -> Self {
+    Self {
+      transport,
+      session_id,
+      global_object_id: Arc::new(tokio::sync::OnceCell::new()),
+    }
+  }
+
+  async fn ensure_global_object(&self) -> Result<&str> {
+    let id = self
+      .global_object_id
+      .get_or_try_init(|| async {
+        let expression = crate::worker::worker_bootstrap_expression();
+        let response = self
+          .transport
+          .send_command(
+            Some(&self.session_id),
+            "Runtime.evaluate",
+            &serde_json::json!({
+              "expression": expression,
+              "returnByValue": false,
+            }),
+          )
+          .await?;
+        if let Some(exception) = response.get("exceptionDetails") {
+          return Err(FerriError::evaluation(cdp_get_exception_message(exception)));
+        }
+        response
+          .pointer("/result/objectId")
+          .and_then(serde_json::Value::as_str)
+          .map(str::to_string)
+          .ok_or_else(|| FerriError::protocol("Runtime.evaluate", "worker global has no objectId"))
+      })
+      .await?;
+    Ok(id.as_str())
+  }
+
+  async fn call_utility_evaluate_impl(
+    &self,
+    fn_source: &str,
+    args: &[crate::protocol::SerializedValue],
+    handles: &[crate::protocol::HandleId],
+    is_function: Option<bool>,
+    return_by_value: bool,
+  ) -> Result<crate::js_handle::EvaluateResult> {
+    let global_id = self.ensure_global_object().await?;
+    let normalized = crate::js_handle::normalize_evaluation_expression(fn_source, is_function);
+    let serialized_args = serde_json::to_string(args)?;
+
+    let mut call_args = Vec::with_capacity(5 + handles.len());
+    call_args.push(serde_json::json!({ "value": is_function }));
+    call_args.push(serde_json::json!({ "value": return_by_value }));
+    call_args.push(serde_json::json!({ "value": normalized }));
+    call_args.push(serde_json::json!({ "value": args.len() }));
+    call_args.push(serde_json::json!({ "value": serialized_args }));
+    for handle in handles {
+      match handle {
+        crate::protocol::HandleId::Cdp { object_id, session_id }
+          if session_id.as_deref() == Some(&*self.session_id) =>
+        {
+          call_args.push(serde_json::json!({ "objectId": object_id }));
+        },
+        _ => {
+          return Err(FerriError::invalid_argument(
+            "arg",
+            "a handle belongs to its own realm and cannot be passed to a worker",
+          ));
+        },
+      }
+    }
+
     let response = self
       .transport
       .send_command(
         Some(&self.session_id),
-        "Runtime.evaluate",
-        &serde_json::json!({ "expression": expression, "awaitPromise": true, "returnByValue": true }),
+        "Runtime.callFunctionOn",
+        &serde_json::json!({
+          "objectId": global_id,
+          "functionDeclaration": crate::worker::WORKER_UTILITY_EVAL_WRAPPER,
+          "arguments": call_args,
+          "awaitPromise": true,
+          "returnByValue": return_by_value,
+        }),
       )
       .await?;
     if let Some(exception) = response.get("exceptionDetails") {
       return Err(FerriError::evaluation(cdp_get_exception_message(exception)));
     }
-    Ok(
-      response
-        .pointer("/result/value")
-        .cloned()
-        .unwrap_or(serde_json::Value::Null),
-    )
+    let result_obj = response.get("result").cloned().unwrap_or(serde_json::Value::Null);
+    if return_by_value {
+      let raw = result_obj.get("value").cloned().unwrap_or(serde_json::Value::Null);
+      Ok(crate::js_handle::EvaluateResult::Value(
+        crate::worker::decode_evaluation(raw)?,
+      ))
+    } else {
+      let backing = cdp_remote_object_to_backing(&result_obj, Some(Arc::clone(&self.session_id)));
+      Ok(crate::js_handle::EvaluateResult::Handle(backing, false))
+    }
+  }
+
+  async fn release_handle_impl(&self, remote: &crate::js_handle::HandleRemote) -> Result<()> {
+    let crate::js_handle::HandleRemote::Cdp { object_id, .. } = remote else {
+      return Ok(());
+    };
+    match self
+      .transport
+      .send_command(
+        Some(&self.session_id),
+        "Runtime.releaseObject",
+        &serde_json::json!({ "objectId": &**object_id }),
+      )
+      .await
+    {
+      Ok(_) => Ok(()),
+      Err(err) if err.is_target_closed_error() => Ok(()),
+      Err(err) => Err(err),
+    }
   }
 }
 
@@ -242,6 +360,7 @@ impl Drop for AttachTasks {
   }
 }
 
+pub(crate) use browser::DevToolsTracingHandle;
 use browser::{
   AUTOATTACH_PARAMS_RAW, AttachedTargets, CreateLedger, EMPTY_PARAMS_RAW, ENABLED_TRUE_RAW, FRONT_TAB_ATTEMPTS,
   FRONT_TAB_DRAWN, default_emulated_media_params, default_emulated_media_raw, glob_to_cdp_url_pattern,

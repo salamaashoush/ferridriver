@@ -370,7 +370,15 @@ impl BidiPage {
               .duration_since(std::time::UNIX_EPOCH)
               .unwrap_or_default()
               .as_secs_f64();
-            if tx.send((jpeg_bytes, ts)).is_err() {
+            if tx
+              .send(crate::backend::screencast::RawScreencastFrame {
+                data: jpeg_bytes,
+                timestamp: ts,
+                device_width: None,
+                device_height: None,
+              })
+              .is_err()
+            {
               break;
             }
           }

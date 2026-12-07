@@ -514,6 +514,7 @@ mod tests {
       expires: None,
       same_site: None,
       url: None,
+      partition_key: None,
     };
     // The server panics on a cookie request, so a refusal that came after
     // sending one would fail here.

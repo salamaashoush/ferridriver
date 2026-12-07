@@ -237,6 +237,29 @@ impl WorkerJs {
     crate::bindings::convert::serialized_value_to_quickjs(&ctx, &result)
   }
 
+  /// Playwright: `worker.evaluateHandle(pageFunction, arg?): Promise<JSHandle>`.
+  ///
+  /// # Errors
+  ///
+  /// Rejects with a `TypeError` for an `arg` that cannot be serialized, or the
+  /// core error when the evaluation throws or the worker is gone.
+  #[qjs(rename = "evaluateHandle")]
+  pub async fn evaluate_handle<'js>(
+    &self,
+    ctx: Ctx<'js>,
+    page_function: Value<'js>,
+    arg: Opt<Value<'js>>,
+  ) -> rquickjs::Result<crate::bindings::js_handle::JSHandleJs> {
+    let (source, is_function) = crate::bindings::convert::extract_page_function(&ctx, page_function)?;
+    let serialized = crate::bindings::convert::quickjs_arg_to_serialized(&ctx, arg.0)?;
+    let handle = self
+      .inner
+      .evaluate_handle(&source, serialized, is_function)
+      .await
+      .into_js_with(&ctx)?;
+    Ok(crate::bindings::js_handle::JSHandleJs::new(handle))
+  }
+
   /// Playwright: `worker.waitForEvent('close', optionsOrPredicate?)`. The
   /// second argument is a timeout in ms or a `{ timeout? }` bag.
   ///

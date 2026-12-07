@@ -142,6 +142,35 @@ impl Browser {
     Ok(crate::cdp_session::CDPSession::wrap(session))
   }
 
+  /// Playwright: `browser.startTracing(page?, { path?, screenshots?, categories? }): Promise<void>`.
+  /// Chromium-only.
+  #[napi(ts_args_type = "page?: Page, options?: { path?: string; screenshots?: boolean; categories?: string[] }")]
+  pub async fn start_tracing(
+    &self,
+    page: Option<&crate::page::Page>,
+    options: Option<NapiBrowserTracingOptions>,
+  ) -> Result<()> {
+    let opts = options.unwrap_or_default();
+    let core_opts = ferridriver::browser::BrowserTracingOptions {
+      path: opts.path.map(std::path::PathBuf::from),
+      screenshots: opts.screenshots.unwrap_or(false),
+      categories: opts.categories,
+    };
+    let page_arc = page.map(crate::page::Page::inner_arc);
+    self
+      .inner
+      .start_tracing(page_arc.as_deref(), core_opts)
+      .await
+      .into_napi()
+  }
+
+  /// Playwright: `browser.stopTracing(): Promise<Buffer>`. Chromium-only.
+  #[napi]
+  pub async fn stop_tracing(&self) -> Result<napi::bindgen_prelude::Buffer> {
+    let bytes = self.inner.stop_tracing().await.into_napi()?;
+    Ok(napi::bindgen_prelude::Buffer::from(bytes))
+  }
+
   /// Create a new page and navigate to URL.
   #[napi(ts_return_type = "Promise<Page>")]
   pub async fn new_page_with_url(&self, url: String) -> Result<crate::identity::PageObject> {
@@ -323,6 +352,15 @@ impl Browser {
   pub async fn unbind(&self) -> Result<()> {
     ferridriver_session::unbind_browser(&self.inner).map_err(|e| napi::Error::from_reason(e.to_string()))
   }
+}
+
+/// Options for [`Browser::start_tracing`].
+#[napi(object)]
+#[derive(Default)]
+pub struct NapiBrowserTracingOptions {
+  pub path: Option<String>,
+  pub screenshots: Option<bool>,
+  pub categories: Option<Vec<String>>,
 }
 
 /// Options for [`Browser::bind`]. Field names mirror Playwright's option bag,

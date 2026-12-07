@@ -30,15 +30,40 @@ use crate::error::{FerriError, Result};
 use crate::network::Request;
 use crate::url_matcher::UrlMatcher;
 
-/// `context.tracing` handle. Cheap to construct (wraps a [`ContextRef`]).
+#[derive(Clone)]
+enum TracingBackend {
+  Context(ContextRef),
+  HttpClient(crate::http_client::HttpClientTracing),
+}
+
+/// `context.tracing` / `apiRequestContext.tracing` handle. Cheap to clone.
+#[derive(Clone)]
 pub struct Tracing {
-  ctx: ContextRef,
+  backend: TracingBackend,
 }
 
 impl Tracing {
   #[must_use]
   pub(crate) fn new(ctx: ContextRef) -> Self {
-    Self { ctx }
+    Self {
+      backend: TracingBackend::Context(ctx),
+    }
+  }
+
+  #[must_use]
+  pub(crate) fn for_http_client(http: crate::http_client::HttpClientTracing) -> Self {
+    Self {
+      backend: TracingBackend::HttpClient(http),
+    }
+  }
+
+  fn context(&self) -> Result<&ContextRef> {
+    match &self.backend {
+      TracingBackend::Context(ctx) => Ok(ctx),
+      TracingBackend::HttpClient(_) => Err(FerriError::unsupported(
+        "startHar/stopHar is only supported on BrowserContext.tracing",
+      )),
+    }
   }
 
   /// Begin recording network into a HAR file. Playwright:
@@ -53,6 +78,7 @@ impl Tracing {
   /// Errors if a HAR recording is already active, `resourcesDir` is
   /// combined with a `.zip` path, or the context is missing.
   pub async fn start_har(&self, path: impl Into<PathBuf>, options: StartHarOptions) -> Result<()> {
+    let ctx = self.context()?;
     let path = path.into();
     let is_zip = is_zip_path(&path);
     if is_zip && options.resources_dir.is_some() {
@@ -65,8 +91,8 @@ impl Tracing {
     } else {
       HarContentPolicy::Embed
     };
-    let composite = self.ctx.composite();
-    let start_len = self.network_log_len().await;
+    let composite = ctx.composite();
+    let start_len = self.network_log_len(ctx).await;
     let recorder = HarRecorder {
       path,
       content: options.content.unwrap_or(default_content),
@@ -76,7 +102,7 @@ impl Tracing {
       start_len,
       page_filter: None,
     };
-    let recorders = self.ctx.har_recorders().await;
+    let recorders = ctx.har_recorders().await;
     let mut guard = recorders.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if guard.contains_key(&composite) {
       return Err(FerriError::backend(
@@ -94,9 +120,10 @@ impl Tracing {
   ///
   /// Errors if no recording is active or the file cannot be written.
   pub async fn stop_har(&self) -> Result<()> {
-    let composite = self.ctx.composite();
+    let ctx = self.context()?;
+    let composite = ctx.composite();
     let recorder = {
-      let recorders = self.ctx.har_recorders().await;
+      let recorders = ctx.har_recorders().await;
       let mut guard = recorders.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
       guard.remove(&composite)
     };
@@ -104,20 +131,20 @@ impl Tracing {
       return Err(FerriError::backend("HAR recording has not been started".to_string()));
     };
 
-    let requests = self.network_log_slice(recorder.start_len).await;
-    let titles = collect_page_titles(&self.context_pages().await).await;
+    let requests = self.network_log_slice(ctx, recorder.start_len).await;
+    let titles = collect_page_titles(&self.context_pages(ctx).await).await;
     flush_recorder(&recorder, &requests, &titles).await
   }
 
-  async fn network_log_len(&self) -> usize {
-    match self.ctx.network_log_handle().await {
+  async fn network_log_len(&self, ctx: &ContextRef) -> usize {
+    match ctx.network_log_handle().await {
       Some(log) => log.read().await.len(),
       None => 0,
     }
   }
 
-  async fn network_log_slice(&self, start: usize) -> Vec<Request> {
-    match self.ctx.network_log_handle().await {
+  async fn network_log_slice(&self, ctx: &ContextRef, start: usize) -> Vec<Request> {
+    match ctx.network_log_handle().await {
       Some(log) => {
         let reqs = log.read().await;
         reqs.iter().skip(start).cloned().collect()
@@ -141,9 +168,13 @@ impl Tracing {
   }
 
   async fn start_impl(&self, options: crate::trace::TracingStartOptions) -> Result<()> {
-    let composite = self.ctx.composite();
+    let ctx = match &self.backend {
+      TracingBackend::HttpClient(http) => return http.start(&options),
+      TracingBackend::Context(ctx) => ctx,
+    };
+    let composite = ctx.composite();
     let (browser_name, context_options, traces_dir) = {
-      let state = self.ctx.state().read().await;
+      let state = ctx.state().read().await;
       let browser_name = state.engine_name();
       let mut context_options = serde_json::Map::new();
       if let Some(viewport) = state.default_viewport.as_ref() {
@@ -162,7 +193,7 @@ impl Tracing {
         state.traces_dir_for(&composite),
       )
     };
-    let network_len = self.network_log_len().await;
+    let network_len = self.network_log_len(ctx).await;
     // `browserType.launch({ tracesDir })` decides where the loose files
     // live; without one they go to a temp directory this recorder owns
     // and removes. A named recording under a caller's tracesDir is what
@@ -187,14 +218,14 @@ impl Tracing {
     // Without this, the viewer has actions whose `pageId` was never
     // opened, and every action a pre-existing page performs lands
     // outside any page tab.
-    for page in self.context_pages().await {
+    for page in self.context_pages(ctx).await {
       crate::trace::record_page_open(&recorder, &crate::trace::trace_page_id(&page));
     }
     if recorder.screenshots {
-      self.start_screencast_pumps(&recorder).await;
+      self.start_screencast_pumps(ctx, &recorder).await;
     }
     if recorder.snapshots {
-      self.install_snapshot_streamer().await;
+      self.install_snapshot_streamer(ctx).await;
     }
     Ok(())
   }
@@ -208,13 +239,13 @@ impl Tracing {
   /// capture expression's epoch check self-resets it on the next
   /// capture ([`crate::snapshotter`]), with no boundary-time evaluate
   /// into every frame (which would stall on dead frames).
-  async fn install_snapshot_streamer(&self) {
+  async fn install_snapshot_streamer(&self, ctx: &ContextRef) {
     let source = crate::snapshotter::install_source();
-    if let Err(e) = self.ctx.add_init_script_source(source.clone()).await {
+    if let Err(e) = ctx.add_init_script_source(source.clone()).await {
       tracing::warn!(target: "ferridriver::trace", "snapshot streamer init-script failed: {e}");
       return;
     }
-    let pages = self.context_pages().await;
+    let pages = self.context_pages(ctx).await;
     for page in &pages {
       if let Err(e) = page.evaluate(&source).await {
         tracing::debug!(target: "ferridriver::trace", "snapshot streamer eval skipped: {e}");
@@ -222,9 +253,9 @@ impl Tracing {
     }
   }
 
-  async fn context_pages(&self) -> Vec<crate::backend::AnyPage> {
-    let state = self.ctx.state().read().await;
-    state.context(self.ctx.name()).map_or_default(|c| c.pages.clone())
+  async fn context_pages(&self, ctx: &ContextRef) -> Vec<crate::backend::AnyPage> {
+    let state = ctx.state().read().await;
+    state.context(ctx.name()).map_or_default(|c| c.pages.clone())
   }
 
   /// Playwright: `tracing.startChunk(options?: { name?, title? })`.
@@ -241,9 +272,13 @@ impl Tracing {
   }
 
   async fn start_chunk_impl(&self, options: crate::trace::TracingChunkOptions) -> Result<()> {
-    let recorder = crate::trace::recorder_for(&self.ctx.composite())
+    let ctx = match &self.backend {
+      TracingBackend::HttpClient(http) => return http.start_chunk(options),
+      TracingBackend::Context(ctx) => ctx,
+    };
+    let recorder = crate::trace::recorder_for(&ctx.composite())
       .ok_or_else(|| FerriError::backend("Must start tracing before starting a new chunk".to_string()))?;
-    recorder.start_chunk(self.network_log_len().await, options.name, options.title);
+    recorder.start_chunk(self.network_log_len(ctx).await, options.name, options.title);
     Ok(())
   }
 
@@ -255,7 +290,11 @@ impl Tracing {
   ///
   /// Errors if tracing was not started.
   pub fn group(&self, name: String, location: Option<crate::trace::StackFrame>) -> Result<()> {
-    let recorder = crate::trace::recorder_for(&self.ctx.composite())
+    let ctx = match &self.backend {
+      TracingBackend::HttpClient(http) => return http.group(name, location),
+      TracingBackend::Context(ctx) => ctx,
+    };
+    let recorder = crate::trace::recorder_for(&ctx.composite())
       .ok_or_else(|| FerriError::backend("Must start tracing before creating a group".to_string()))?;
     recorder.begin_group(name, location.into_iter().collect());
     Ok(())
@@ -268,7 +307,11 @@ impl Tracing {
   ///
   /// Errors if tracing was not started.
   pub fn group_end(&self) -> Result<()> {
-    let recorder = crate::trace::recorder_for(&self.ctx.composite())
+    let ctx = match &self.backend {
+      TracingBackend::HttpClient(http) => return http.group_end(),
+      TracingBackend::Context(ctx) => ctx,
+    };
+    let recorder = crate::trace::recorder_for(&ctx.composite())
       .ok_or_else(|| FerriError::backend("Must start tracing before ending a group".to_string()))?;
     recorder.end_group();
     Ok(())
@@ -287,13 +330,17 @@ impl Tracing {
   }
 
   async fn stop_chunk_impl(&self, options: crate::trace::TracingStopOptions) -> Result<()> {
-    let recorder = crate::trace::recorder_for(&self.ctx.composite())
+    let ctx = match &self.backend {
+      TracingBackend::HttpClient(http) => return http.stop_chunk(options).await,
+      TracingBackend::Context(ctx) => ctx,
+    };
+    let recorder = crate::trace::recorder_for(&ctx.composite())
       .ok_or_else(|| FerriError::backend("Must start tracing before stopping".to_string()))?;
     if let Some(path) = options.path {
-      let network = self.trace_network_entries(&recorder).await;
+      let network = self.trace_network_entries(ctx, &recorder).await;
       export_blocking(std::sync::Arc::clone(&recorder), path, network).await?;
     }
-    recorder.start_chunk(self.network_log_len().await, None, None);
+    recorder.start_chunk(self.network_log_len(ctx).await, None, None);
     Ok(())
   }
 
@@ -309,12 +356,16 @@ impl Tracing {
   }
 
   async fn stop_impl(&self, options: crate::trace::TracingStopOptions) -> Result<()> {
-    let composite = self.ctx.composite();
+    let ctx = match &self.backend {
+      TracingBackend::HttpClient(http) => return http.stop(options).await,
+      TracingBackend::Context(ctx) => ctx,
+    };
+    let composite = ctx.composite();
     let recorder = crate::trace::take_recorder(&composite)
       .ok_or_else(|| FerriError::backend("Must start tracing before stopping".to_string()))?;
     recorder.stop_screencasts().await;
     if let Some(path) = options.path {
-      let network = self.trace_network_entries(&recorder).await;
+      let network = self.trace_network_entries(ctx, &recorder).await;
       export_blocking(recorder, path, network).await?;
     }
     Ok(())
@@ -323,9 +374,13 @@ impl Tracing {
   /// Serialize the context's network log (from the recorder's chunk
   /// start) into HAR entry values for `trace.network`, stamping the
   /// `_monotonicTime` the viewer sorts and correlates by.
-  async fn trace_network_entries(&self, recorder: &crate::trace::TraceRecorder) -> Vec<serde_json::Value> {
+  async fn trace_network_entries(
+    &self,
+    ctx: &ContextRef,
+    recorder: &crate::trace::TraceRecorder,
+  ) -> Vec<serde_json::Value> {
     let start = usize::try_from(recorder.network_start_len.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(0);
-    let requests = self.network_log_slice(start).await;
+    let requests = self.network_log_slice(ctx, start).await;
     // Attach bodies as sha1-named resources so snapshot subresources
     // (stylesheets, images) resolve in the viewer — its snapshot server
     // reads `response.content._sha1` (`snapshotServer.ts`).
@@ -344,8 +399,8 @@ impl Tracing {
     // (`snapshotRenderer.ts::resourceByUrl`).
     let mut frame_to_page: rustc_hash::FxHashMap<String, String> = rustc_hash::FxHashMap::default();
     {
-      let state = self.ctx.state().read().await;
-      let pages = state.context(self.ctx.name()).map_or_default(|c| c.pages.clone());
+      let state = ctx.state().read().await;
+      let pages = state.context(ctx.name()).map_or_default(|c| c.pages.clone());
       drop(state);
       for page in pages {
         let page_ref = crate::trace::trace_page_id(&page);
@@ -407,10 +462,10 @@ impl Tracing {
 
   /// Start a screencast pump on every open page, feeding JPEG frames
   /// into the trace (Playwright film strip).
-  async fn start_screencast_pumps(&self, recorder: &std::sync::Arc<crate::trace::TraceRecorder>) {
+  async fn start_screencast_pumps(&self, ctx: &ContextRef, recorder: &std::sync::Arc<crate::trace::TraceRecorder>) {
     let pages = {
-      let state = self.ctx.state().read().await;
-      state.context(self.ctx.name()).map_or_default(|c| c.pages.clone())
+      let state = ctx.state().read().await;
+      state.context(ctx.name()).map_or_default(|c| c.pages.clone())
     };
     for page in pages {
       crate::trace::spawn_screencast_pump(recorder, &page).await;

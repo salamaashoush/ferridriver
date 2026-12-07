@@ -83,6 +83,12 @@ impl PageJs {
     }
   }
 
+  /// Shared core [`Page`] handle.
+  #[must_use]
+  pub(crate) fn inner_arc(&self) -> Arc<Page> {
+    Arc::clone(&self.inner)
+  }
+
   /// This page's route-registry owner key.
   fn route_owner(&self) -> RouteOwner {
     RouteOwner::Page(self.inner.backend_page_id())

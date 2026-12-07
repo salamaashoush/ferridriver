@@ -6,11 +6,12 @@ use std::sync::Arc;
 
 use ferridriver::options::VideoSize;
 use ferridriver::screencast::{
-  OverlayHandle, Screencast, ScreencastStartOptions, ShowActionsOptions, ShowChapterOptions, ShowOverlayOptions,
+  OverlayHandle, Screencast, ScreencastFrame, ScreencastStartOptions, ShowActionsOptions, ShowChapterOptions,
+  ShowOverlayOptions,
 };
 use rquickjs::class::{Class, Trace};
 use rquickjs::function::Opt;
-use rquickjs::{Ctx, IntoJs, JsLifetime, Object, TypedArray, Value};
+use rquickjs::{Ctx, IntoJs, JsLifetime, Object, Value};
 
 use crate::bindings::convert::{FerriResultCtxExt, f64_to_u32, serde_from_js, type_error, writable};
 use crate::bindings::page::callbacks::SavedCallback;
@@ -202,9 +203,9 @@ impl ScreencastJs {
 
     let mut frame_rx = None;
     if frame_callback.is_some() {
-      let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, f64)>();
-      start_opts.on_frame = Some(Arc::new(move |data, ts| {
-        let _ = tx.send((data, ts));
+      let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ScreencastFrame>();
+      start_opts.on_frame = Some(Arc::new(move |frame| {
+        let _ = tx.send(frame);
       }));
       frame_rx = Some(rx);
     }
@@ -215,13 +216,16 @@ impl ScreencastJs {
       if let (Some(saved), Some(mut rx)) = (frame_callback, frame_rx) {
         let pump_ctx = ctx.clone();
         ctx.spawn(async move {
-          while let Some((bytes, ts)) = rx.recv().await {
+          while let Some(frame) = rx.recv().await {
             let Ok(func) = saved.restore(&pump_ctx) else { break };
             let deliver = || -> rquickjs::Result<()> {
               let payload = Object::new(pump_ctx.clone())?;
-              let buf = TypedArray::<u8>::new(pump_ctx.clone(), bytes)?;
+              let ab = rquickjs::ArrayBuffer::new(pump_ctx.clone(), frame.data)?;
+              let buf = crate::bindings::convert::node_buffer(&pump_ctx, ab)?;
               payload.set("data", buf)?;
-              payload.set("timestamp", ts)?;
+              payload.set("timestamp", frame.timestamp)?;
+              payload.set("viewportWidth", frame.viewport_width)?;
+              payload.set("viewportHeight", frame.viewport_height)?;
               let _: Value<'_> = func.call((payload,))?;
               Ok(())
             };

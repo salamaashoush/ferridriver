@@ -85,7 +85,7 @@ impl BrowserContext {
   /// Playwright: `browserContext.tracing` — the Tracing controller.
   #[napi(getter)]
   pub fn tracing(&self) -> crate::tracing::Tracing {
-    crate::tracing::Tracing::wrap(self.inner.clone())
+    crate::tracing::Tracing::wrap(&self.inner)
   }
 
   /// Playwright: `browserContext.clock` — the fake-time controller.

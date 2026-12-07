@@ -332,14 +332,29 @@ impl WebKitPage {
     max_width: u32,
     max_height: u32,
   ) -> Result<crate::backend::screencast::RawScreencast> {
-    fn frame_of(env: &Envelope) -> Option<(Vec<u8>, f64)> {
+    fn frame_of(env: &Envelope) -> Option<crate::backend::screencast::RawScreencastFrame> {
       if env.method.as_deref() != Some("Screencast.screencastFrame") {
         return None;
       }
       let data = env.params.get("data").and_then(Value::as_str).unwrap_or("");
       let ts = env.params.get("timestamp").and_then(Value::as_f64).unwrap_or(0.0);
+      let device_width = env
+        .params
+        .get("deviceWidth")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+      let device_height = env
+        .params
+        .get("deviceHeight")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
       let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
-      Some((bytes, ts))
+      Some(crate::backend::screencast::RawScreencastFrame {
+        data: bytes,
+        timestamp: ts,
+        device_width,
+        device_height,
+      })
     }
     // Subscribe BEFORE startScreencast so we don't drop frames that
     // fire between the call returning and the listener spawning.
@@ -378,7 +393,7 @@ impl WebKitPage {
         }
       });
     };
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, f64)>();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<crate::backend::screencast::RawScreencastFrame>();
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
       loop {

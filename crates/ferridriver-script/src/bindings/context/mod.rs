@@ -53,7 +53,7 @@ crate::bindings::macros::qjs_impl! {
   #[qjs(get, rename = "tracing")]
   #[must_use]
   pub fn tracing(&self) -> crate::bindings::tracing::TracingJs {
-    crate::bindings::tracing::TracingJs::new(Arc::clone(&self.inner))
+    crate::bindings::tracing::TracingJs::new(&self.inner)
   }
 
   /// `context.clock` — Playwright's fake-time controller. Exposed as a
