@@ -95,26 +95,27 @@ const attached = await chromium().connect(
 
 #### Browser WebSocket endpoints
 
-Pass the complete browser WebSocket URL to `connectOverCDP`. For a local Chrome,
-`/json/version` exposes it as `webSocketDebuggerUrl`. A hosted provider can issue
-its own URL, such as a [Cloudbrowser CDP link](https://cloudbrowser.tv/docs/connections).
-Keep provider-issued URLs in a secret store when they include credentials. A
-browser WebSocket can open its own context and page for a smoke check.
+`connectOverCDP` accepts either an HTTP/HTTPS debugging endpoint (ferridriver
+queries `/json/version` for `webSocketDebuggerUrl`) or a direct browser
+WebSocket URL (`ws://` or `wss://`). Remote and hosted providers typically issue
+a `wss://` endpoint directly; ferridriver speaks TLS over `rustls` using your
+OS root certificates and `webpki-roots`.
 
-With the ferridriver 0.8.1 macOS arm64 release binary, a local `ws://` endpoint
-works, but a hosted `wss://` endpoint fails with `TLS support not compiled in`.
-That error comes from the client's WebSocket transport before the handshake.
-Use a client build with WebSocket TLS support for `wss://` endpoints, and keep
-the provider's original secure URL.
+Keep credentialed provider URLs or tokens out of scripts and command-line
+arguments — store them in a secret store or environment variable and pass
+custom handshake headers via `{ headers: { ... } }` (or `connectOptions.headers`
+in `ferridriver.toml`).
 
-For a local check, make `FERRIDRIVER_CDP_URL` available to `ferridriver run` with
-`[scripting] allowEnv = ["FERRIDRIVER_CDP_URL"]` in your config.
+Because `ferridriver run` defaults `process.env` to `{}` in its sandbox, expose
+`FERRIDRIVER_CDP_URL` explicitly in `ferridriver.toml` with
+`[scripting] allowEnv = ["FERRIDRIVER_CDP_URL"]`, then run an isolated smoke
+check in its own browser context:
 
 ```ts title="cdp-smoke.ts"
 const endpoint = process.env.FERRIDRIVER_CDP_URL;
 if (!endpoint) throw new Error('Set FERRIDRIVER_CDP_URL');
 
-const browser = await chromium().connectOverCDP(endpoint, { timeout: 12000 });
+const browser = await chromium().connectOverCDP(endpoint, { timeout: 12_000 });
 let title: string;
 try {
   const context = await browser.newContext();
@@ -132,8 +133,9 @@ try {
 export default title;
 ```
 
-Run `ferridriver run cdp-smoke.ts`. On the tested local Chrome, closing the
-client released the connection and left the original browser and its tabs open.
+Run `ferridriver run cdp-smoke.ts`. Closing `context` disposes only the
+isolated smoke-check tab, and `browser.close()` detaches the CDP client while
+leaving the remote browser and its existing tabs open.
 
 ## `webkit` — Cross-platform WebKit (Linux, macOS, Windows)
 
