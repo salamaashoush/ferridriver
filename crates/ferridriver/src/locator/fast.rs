@@ -363,11 +363,11 @@ impl Locator {
     };
     let prep_js = match target_checked {
       Some(checked) => format!(
-        "window.__fd.resolveAndCheckPrep({parts}, {}, {checked}, {pos_lit}, ['visible','enabled','{stable}'], {scroll_lit}, {hit_lit}, {force}, {trial})",
+        "window.__fd.resolveAndCheckPrep({parts}, {}, {checked}, {pos_lit}, ['visible','enabled','non-inert','{stable}'], {scroll_lit}, {hit_lit}, {force}, {trial})",
         self.strict
       ),
       None => format!(
-        "window.__fd.resolveAndClickPrep({parts}, {}, {pos_lit}, ['visible','enabled','{stable}'], {scroll_lit}, {hit_lit}, {force}, {trial})",
+        "window.__fd.resolveAndClickPrep({parts}, {}, {pos_lit}, ['visible','enabled','non-inert','{stable}'], {scroll_lit}, {hit_lit}, {force}, {trial})",
         self.strict
       ),
     };

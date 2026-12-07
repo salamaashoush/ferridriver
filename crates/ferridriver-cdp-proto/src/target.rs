@@ -50,6 +50,8 @@ pub struct CreateTarget<'a> {
   pub width: Option<u32>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub height: Option<u32>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub background: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -237,4 +239,33 @@ pub struct TargetCreatedEvent {
 #[serde(rename_all = "camelCase")]
 pub struct TargetDestroyedEvent {
   pub target_id: String,
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn create_target_serializes_background_only_when_set() {
+    let default = serde_json::to_value(CreateTarget {
+      url: "about:blank",
+      browser_context_id: None,
+      width: None,
+      height: None,
+      background: None,
+    })
+    .unwrap();
+    assert!(default.get("background").is_none());
+
+    let bg = serde_json::to_value(CreateTarget {
+      url: "about:blank",
+      browser_context_id: Some("ctx-1"),
+      width: None,
+      height: None,
+      background: Some(true),
+    })
+    .unwrap();
+    assert_eq!(bg.get("background"), Some(&serde_json::Value::Bool(true)));
+    assert_eq!(bg.get("browserContextId"), Some(&serde_json::json!("ctx-1")));
+  }
 }

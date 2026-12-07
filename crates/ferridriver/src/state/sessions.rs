@@ -251,6 +251,8 @@ impl BrowserState {
           self.backend_kind,
           self.connection_headers.as_ref(),
           &[],
+          self.downloads_path.as_deref(),
+          self.context_defaults_policy == super::ContextDefaultsPolicy::Skip,
         ))
         .await?;
         Box::pin(self.install_instance(instance_name, browser, true, true)).await?;
@@ -335,6 +337,7 @@ impl BrowserState {
       browser: inst.browser.clone(),
       viewport: self.default_viewport.clone(),
       browser_context_id,
+      no_defaults: self.context_defaults_policy == super::ContextDefaultsPolicy::Skip && &*key.context == "default",
     })
   }
 

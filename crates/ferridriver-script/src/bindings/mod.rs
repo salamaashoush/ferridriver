@@ -161,6 +161,7 @@ pub fn define_classes(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   Class::<browser_type::BrowserServerJs>::define(&g)?;
   Class::<FrameLocatorJs>::define(&g)?;
   Class::<HeapSnapshotJs>::define(&g)?;
+  Class::<cdp_session::CdpSessionJs>::define(&g)?;
   Class::<crate::bindings::page::TouchscreenJs>::define(&g)?;
   // `Headers` / `Request` / `Response`, `DOMException`, `Event` /
   // `EventTarget`, `AbortController` / `AbortSignal`, the Streams

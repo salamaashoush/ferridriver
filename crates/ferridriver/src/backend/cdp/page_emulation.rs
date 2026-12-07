@@ -70,9 +70,20 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Storage.getCookies` or `Network.deleteCookies`, the target has
   /// closed, or the command outlives its time budget.
   pub async fn clear_cookies(&self) -> Result<()> {
-    // Use Network.getCookies + Network.deleteCookies (session-scoped)
-    // instead of Storage.clearCookies (browser-scoped) to correctly
-    // clear cookies for this page's context.
+    // Use Storage.clearCookies scoped to browserContextId for isolated contexts
+    // (1 RTT instead of 1 + N sequential Network.deleteCookies RTTs).
+    if let Some(ref ctx_id) = self.browser_context_id {
+      self
+        .transport
+        .send(
+          None,
+          &ferridriver_cdp_proto::storage::ClearCookies {
+            browser_context_id: Some(ctx_id.as_ref()),
+          },
+        )
+        .await?;
+      return Ok(());
+    }
     let cookies = self.get_cookies().await?;
     for c in &cookies {
       self
@@ -161,7 +172,22 @@ impl CdpPage {
     // `Page::set_viewport_size` also calls, so it keeps a dedicated
     // method. Media is layered with the page's own overrides by
     // `AnyPage::apply_context_options`.
-    if let Some(vp) = opts.resolved_viewport() {
+    if opts.viewport.is_maximized() {
+      pending.push((
+        "viewport",
+        Box::pin(async move {
+          let _ = self
+            .configure("Emulation.clearDeviceMetricsOverride", serde_json::json!({}))
+            .await;
+          *self
+            .last_metrics_params
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+          self.maximize_window().await;
+          Ok(())
+        }),
+      ));
+    } else if let Some(vp) = opts.resolved_viewport() {
       pending.push(("viewport", Box::pin(async move { self.emulate_viewport(&vp).await })));
     }
 
@@ -327,21 +353,30 @@ impl CdpPage {
           Box::pin(async { Err(FerriError::unsupported("network conditions emulation needs Chromium")) }),
         ));
       } else {
+        let offline = opts.offline.unwrap_or(false);
         pending.push((
           "offline/networkConditions",
           Box::pin(async move {
-            self
-              .configure(
-                "Network.emulateNetworkConditions",
-                serde_json::json!({
-                  "offline": opts.offline.unwrap_or(false),
-                  "latency": conditions.latency,
-                  "downloadThroughput": conditions.download_throughput.unwrap_or(-1.0),
-                  "uploadThroughput": conditions.upload_throughput.unwrap_or(-1.0),
-                }),
-              )
+            let worker_sessions =
+              self
+                .network_registry
+                .set_context_conditions(self.browser_context_id.as_deref(), offline, conditions);
+            let params = network_conditions_params(offline, conditions);
+            let page_res = self
+              .configure("Network.emulateNetworkConditions", params)
               .await
-              .map_err(|e| map_cdp_unsupported(e, "offline emulation is not supported by this browser"))
+              .map_err(|e| map_cdp_unsupported(e, "offline emulation is not supported by this browser"));
+            // Propagate offline / throttling changes to all attached dedicated
+            // workers in this context (Playwright #44516).
+            if !worker_sessions.is_empty() {
+              futures::future::join_all(
+                worker_sessions
+                  .iter()
+                  .map(|sid| apply_worker_network_conditions(&self.transport, sid, offline, conditions)),
+              )
+              .await;
+            }
+            page_res
           }),
         ));
       }
@@ -375,6 +410,24 @@ impl CdpPage {
     let id = resp.get("windowId").and_then(serde_json::Value::as_i64)?;
     let _ = self.window_id.set(id);
     Some(id)
+  }
+
+  /// Maximize the browser window containing this page's target
+  /// (`viewport: "maximized"`, Playwright #43363).
+  async fn maximize_window(&self) {
+    if self.flavor.is_lightpanda() {
+      return;
+    }
+    let Some(window_id) = self.window_id().await else {
+      return;
+    };
+    let bounds = serde_json::json!({
+      "windowId": window_id,
+      "bounds": { "windowState": "maximized" },
+    });
+    if let Err(e) = self.cmd("Browser.setWindowBounds", bounds).await {
+      tracing::debug!("could not maximize the window for viewport='maximized': {e}");
+    }
   }
 
   /// Size the browser window so its content area is exactly `config`.
@@ -461,7 +514,11 @@ impl CdpPage {
       *last = Some(params);
     }
 
-    if config.has_touch {
+    if config.has_touch
+      && !self
+        .touch_emulation_enabled
+        .swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
       // Pass `maxTouchPoints` explicitly so `navigator.maxTouchPoints`
       // reports a non-zero value (Chrome leaves it at 0 when the
       // param is omitted on some channels). Mirrors Playwright's

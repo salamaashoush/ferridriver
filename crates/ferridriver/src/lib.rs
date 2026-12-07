@@ -90,7 +90,7 @@ pub use action::Action;
 pub use browser::Browser;
 pub use browser_resources::BrowserResources;
 pub use browser_type::{BrowserType, chromium, firefox, ladybird, lightpanda, safari, webkit};
-pub use cdp_session::CdpSession;
+pub use cdp_session::{CdpSendOptions, CdpSession};
 pub use clock::Clock;
 pub use context::{BrowserContext, ContextRef};
 pub use disposable::Disposable;
@@ -118,7 +118,8 @@ pub mod prelude {
   pub use crate::http_client::{HttpClient, HttpResponse};
   pub use crate::locator::Locator;
   pub use crate::options::{
-    FilePayload, LoadState, MediaOverride, MouseButton, SelectOptionValue, StorageStateInput, ViewportOption,
+    FilePayload, LoadState, MediaOverride, MouseButton, NewPageOptions, SelectOptionValue, StorageStateInput,
+    ViewportOption,
   };
   pub use crate::page::Page;
   pub use crate::route::{ContinueOverrides, FulfillResponse, Route};

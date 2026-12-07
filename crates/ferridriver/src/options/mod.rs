@@ -1020,8 +1020,8 @@ pub use action::{
 };
 pub use context::{
   BrowserContextOptions, FrameSelector, Geolocation, HighlightStyle, HttpCredentials, HttpCredentialsSend,
-  IndexedDbDatabase, IndexedDbIndex, IndexedDbRecord, IndexedDbStore, NameValue, NetworkConditions, OpfsEntry,
-  OpfsEntryKind, OriginState, ProxyConfig, RecordHarContent, RecordHarMode, RecordHarOptions, ScreenSize,
+  IndexedDbDatabase, IndexedDbIndex, IndexedDbRecord, IndexedDbStore, NameValue, NetworkConditions, NewPageOptions,
+  OpfsEntry, OpfsEntryKind, OriginState, ProxyConfig, RecordHarContent, RecordHarMode, RecordHarOptions, ScreenSize,
   ServiceWorkerPolicy, StorageState, StorageStateInput, StorageStateOptions, ViewportOption, WebStorageKind,
   matching_http_credentials,
 };

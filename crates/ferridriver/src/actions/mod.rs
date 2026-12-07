@@ -284,7 +284,7 @@ pub async fn click_prep(
     element,
     page,
     position,
-    &["visible", "enabled"],
+    &["visible", "enabled", "non-inert"],
     scroll_align,
     hit_action,
   )
@@ -443,7 +443,7 @@ pub async fn fill(element: &AnyElement, page: &AnyPage, value: &str, force: bool
   let check = if force {
     String::new()
   } else {
-    "var state = fd.checkElementStates(this, ['visible', 'enabled', 'editable']); \
+    "var state = fd.checkElementStates(this, ['visible', 'enabled', 'editable', 'non-inert']); \
      if (state !== 'done') return JSON.stringify({ result: state }); "
       .to_string()
   };

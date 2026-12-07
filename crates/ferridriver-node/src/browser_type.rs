@@ -119,7 +119,7 @@ impl BrowserType {
     strictSelectors?: boolean;
     timezoneId?: string;
     userAgent?: string;
-    viewport?: { width: number; height: number };
+    viewport?: { width: number; height: number } | 'maximized';
     disableViewport?: boolean;
   }")]
   pub async fn launch_persistent_context(
@@ -325,6 +325,8 @@ fn lower_connect_over_cdp_options(opts: ConnectOverCdpOptions) -> core_opts::Con
     headers: opts.headers.map(|h| h.into_iter().collect()),
     slow_mo: opts.slow_mo.map(u64::from),
     timeout: opts.timeout.map(u64::from),
+    artifacts_dir: opts.artifacts_dir.map(std::path::PathBuf::from),
+    no_defaults: opts.no_defaults.unwrap_or(false),
   }
 }
 
@@ -380,4 +382,31 @@ pub fn ladybird() -> BrowserType {
 #[must_use]
 pub fn lightpanda() -> BrowserType {
   BrowserType::wrap(ferridriver::BrowserType::lightpanda())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn lower_connect_over_cdp_options_wires_artifacts_dir_and_no_defaults() {
+    let default = lower_connect_over_cdp_options(ConnectOverCdpOptions::default());
+    assert!(default.artifacts_dir.is_none());
+    assert!(!default.no_defaults);
+
+    let custom = lower_connect_over_cdp_options(ConnectOverCdpOptions {
+      headers: None,
+      slow_mo: Some(25),
+      timeout: Some(5000),
+      artifacts_dir: Some("/tmp/pw-artifacts".into()),
+      no_defaults: Some(true),
+    });
+    assert_eq!(custom.slow_mo, Some(25));
+    assert_eq!(custom.timeout, Some(5000));
+    assert_eq!(
+      custom.artifacts_dir,
+      Some(std::path::PathBuf::from("/tmp/pw-artifacts"))
+    );
+    assert!(custom.no_defaults);
+  }
 }

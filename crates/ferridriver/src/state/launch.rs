@@ -38,6 +38,9 @@ impl BrowserState {
       proxy: self.proxy.clone(),
       launched_proxies: Arc::clone(&self.launched_proxies),
       default_viewport: self.default_viewport.clone(),
+      maximized_viewport: self.window_mode == super::WindowMode::Maximized,
+      downloads_path: self.downloads_path.clone(),
+      no_defaults: self.context_defaults_policy == super::ContextDefaultsPolicy::Skip,
       overrides_fn: self.instance_overrides_fn.clone(),
       resolver_fn: self.instance_resolver_fn.clone(),
     }
@@ -279,6 +282,7 @@ impl BrowserState {
       };
       let index = self.pending_instance_index(generation)?;
       let context_pages = self.context_pages.clone();
+      let no_defaults = self.context_defaults_policy == super::ContextDefaultsPolicy::Skip;
       let instance = self.pending_cleanup[index]
         .1
         .instance_mut()
@@ -288,6 +292,7 @@ impl BrowserState {
         instance,
         viewport.as_ref(),
         defaults.as_ref(),
+        no_defaults,
         &context_pages,
       )
       .await
@@ -329,6 +334,7 @@ impl BrowserState {
     inst: &mut BrowserInstance,
     viewport: Option<&crate::options::ViewportConfig>,
     defaults: Option<&crate::options::BrowserContextOptions>,
+    no_defaults: bool,
     context_pages: &ContextPages,
   ) -> Result<()> {
     // Adopt existing pages into the "default" context of this instance.
@@ -391,9 +397,10 @@ impl BrowserState {
             "could not emulate the configured viewport on an adopted page",
           );
         }
-        if let Err(e) = page
-          .emulate_context_media(crate::options::EmulateMediaOptions::default())
-          .await
+        if !no_defaults
+          && let Err(e) = page
+            .emulate_context_media(crate::options::EmulateMediaOptions::default())
+            .await
         {
           tracing::warn!(
             target: "ferridriver::state",
@@ -504,6 +511,9 @@ pub(super) struct LaunchSpec {
   proxy: Option<crate::options::ProxyConfig>,
   launched_proxies: LaunchedProxies,
   default_viewport: Option<crate::options::ViewportConfig>,
+  maximized_viewport: bool,
+  pub(super) downloads_path: Option<std::path::PathBuf>,
+  pub(super) no_defaults: bool,
   overrides_fn: Option<InstanceOverridesFn>,
   resolver_fn: Option<InstanceResolverFn>,
 }
@@ -611,7 +621,7 @@ impl LaunchSpec {
     args.extend(overrides.args);
 
     // Match the browser window to the viewport unless the caller
-    // already pinned a size.
+    // already pinned a size or asked for a maximized window.
     if !matches!(&mode, ConnectMode::Device { .. })
       && !matches!(
         browser_kind,
@@ -620,10 +630,16 @@ impl LaunchSpec {
           | crate::options::BrowserKind::Lightpanda
       )
       && selection.backend != BackendKind::WebKit
-      && !args.iter().any(|a| a.starts_with("--window-size"))
-      && let Some(ref vp) = self.default_viewport
     {
-      args.push(format!("--window-size={},{}", vp.width, vp.height));
+      if self.maximized_viewport {
+        if browser_kind == crate::options::BrowserKind::Chromium && !args.iter().any(|a| a == "--start-maximized") {
+          args.push("--start-maximized".to_string());
+        }
+      } else if !args.iter().any(|a| a.starts_with("--window-size"))
+        && let Some(ref vp) = self.default_viewport
+      {
+        args.push(format!("--window-size={},{}", vp.width, vp.height));
+      }
     }
 
     let mut env = self.launch_env.clone();
@@ -968,6 +984,8 @@ pub(super) async fn connect_browser(
   backend_kind: BackendKind,
   headers: Option<&rustc_hash::FxHashMap<String, String>>,
   args: &[String],
+  downloads_path: Option<&std::path::Path>,
+  no_defaults: bool,
 ) -> Result<AnyBrowser> {
   use crate::backend::cdp::CdpBrowser;
 
@@ -1050,13 +1068,15 @@ pub(super) async fn connect_browser(
     ConnectMode::Launch => return Err(FerriError::backend("connect_browser called with Launch mode")),
   };
   Ok(AnyBrowser::Cdp(
-    Box::pin(CdpBrowser::connect_with_headers(
+    Box::pin(CdpBrowser::connect_with_options(
       &ws_url,
       &headers
         .into_iter()
         .flatten()
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect(),
+      downloads_path,
+      no_defaults,
     ))
     .await?,
   ))

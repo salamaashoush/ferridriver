@@ -307,6 +307,8 @@ impl BrowserType {
       headers: options.headers,
       slow_mo: options.slow_mo,
       timeout: options.timeout,
+      artifacts_dir: None,
+      no_defaults: false,
     };
     self
       .connect_over_cdp_with_resources(ws_endpoint, cdp_opts, resources)
@@ -343,6 +345,9 @@ impl BrowserType {
       connection_headers: options.headers,
       timeout: options.timeout,
       slow_mo: options.slow_mo,
+      downloads_path: options.artifacts_dir.clone(),
+      traces_dir: options.artifacts_dir,
+      no_defaults: options.no_defaults,
       default_viewport: None,
       ..LaunchPlan::default()
     };
@@ -433,6 +438,10 @@ impl BrowserType {
       )));
     }
     let mut plan = LaunchPlan::from_public(self.kind, self.transport, launch);
+    if context.viewport.is_maximized() {
+      plan.default_viewport = None;
+      plan.maximized_viewport = true;
+    }
     plan.apply_ca_certs(&context.ca_certs)?;
     plan.backend =
       crate::options::BrowserSelection::resolve(Some(self.kind), self.backend.or(Some(plan.backend)))?.backend;

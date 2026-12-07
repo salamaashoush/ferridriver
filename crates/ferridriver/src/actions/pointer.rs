@@ -394,7 +394,16 @@ pub async fn hover_with_opts(element: &AnyElement, page: &AnyPage, opts: &crate:
     (x, y, None)
   } else {
     let hit_action = (!opts.is_trial()).then_some("hover");
-    match click_prep_with_states(element, page, opts.position, &["visible"], scroll_align, hit_action).await? {
+    match click_prep_with_states(
+      element,
+      page,
+      opts.position,
+      &["visible", "non-inert"],
+      scroll_align,
+      hit_action,
+    )
+    .await?
+    {
       ClickPrep::Ready { x, y, armed } => (x, y, armed),
       ClickPrep::NotActionable { reason } => return Err(FerriError::Backend(reason)),
     }
@@ -491,7 +500,16 @@ pub(crate) async fn drag_step(
     (x, y, None)
   } else {
     let hit_action = (!trial).then_some(interceptor);
-    match click_prep_with_states(element, page, position, &["visible"], scroll_align, hit_action).await? {
+    match click_prep_with_states(
+      element,
+      page,
+      position,
+      &["visible", "non-inert"],
+      scroll_align,
+      hit_action,
+    )
+    .await?
+    {
       ClickPrep::Ready { x, y, armed } => (x, y, armed),
       ClickPrep::NotActionable { reason } => return Err(FerriError::Backend(reason)),
     }
@@ -580,7 +598,7 @@ pub async fn tap_with_opts(element: &AnyElement, page: &AnyPage, opts: &crate::o
       element,
       page,
       opts.position,
-      &["visible", "enabled"],
+      &["visible", "enabled", "non-inert"],
       scroll_align,
       hit_action,
     )

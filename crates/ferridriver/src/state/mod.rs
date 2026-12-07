@@ -232,6 +232,8 @@ pub struct PageOpenPlan {
   pub browser: AnyBrowser,
   pub viewport: Option<crate::options::ViewportConfig>,
   pub browser_context_id: Option<String>,
+  /// True for the default context of a browser attached with `noDefaults: true`.
+  pub no_defaults: bool,
 }
 
 impl BrowserInstance {
@@ -349,6 +351,22 @@ pub(crate) enum Listing {
   Popup,
 }
 
+/// Initial window sizing policy for browser launches (`viewport: "maximized"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindowMode {
+  #[default]
+  Normal,
+  Maximized,
+}
+
+/// Default-context overrides policy (`connectOverCDP({ noDefaults })`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContextDefaultsPolicy {
+  #[default]
+  Apply,
+  Skip,
+}
+
 /// All browser state -- manages multiple Chrome instances, each with contexts and pages.
 pub struct BrowserState {
   instances: HashMap<String, BrowserInstance>,
@@ -417,12 +435,19 @@ pub struct BrowserState {
   pub user_data_dir: Option<String>,
   /// Default viewport for new pages.
   pub default_viewport: Option<crate::options::ViewportConfig>,
+  /// Whether launch should maximize the browser window (`--start-maximized`).
+  pub window_mode: WindowMode,
   /// Where a recording writes its loose trace files (Playwright's
   /// `browserType.launch({ tracesDir })`). Unset means a temporary
   /// directory that is discarded once the trace has been exported; a
   /// runner that wants its live traces readable while a test runs points
   /// this at a directory it serves.
   pub traces_dir: Option<std::path::PathBuf>,
+  /// Base directory for downloads on launched or attached browsers.
+  pub downloads_path: Option<std::path::PathBuf>,
+  /// Skip intrusive default overrides on existing default contexts
+  /// (`connectOverCDP({ noDefaults: true })`).
+  pub context_defaults_policy: ContextDefaultsPolicy,
   /// Per-context override of [`Self::traces_dir`], keyed by composite
   /// session key.
   ///
@@ -659,7 +684,18 @@ impl BrowserState {
       headless: plan.headless,
       user_data_dir: plan.user_data_dir,
       default_viewport: plan.default_viewport,
+      window_mode: if plan.maximized_viewport {
+        WindowMode::Maximized
+      } else {
+        WindowMode::Normal
+      },
       traces_dir: plan.traces_dir,
+      downloads_path: plan.downloads_path,
+      context_defaults_policy: if plan.no_defaults {
+        ContextDefaultsPolicy::Skip
+      } else {
+        ContextDefaultsPolicy::Apply
+      },
       context_traces_dir: Arc::new(std::sync::Mutex::new(HashMap::default())),
       close_reason: None,
       context_events: Arc::new(std::sync::Mutex::new(HashMap::default())),

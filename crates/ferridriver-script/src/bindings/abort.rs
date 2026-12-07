@@ -154,5 +154,6 @@ pub fn install(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   wrap::<crate::bindings::RouteJs>(ctx, &patch)?;
   wrap::<crate::bindings::WebSocketJs>(ctx, &patch)?;
   wrap::<crate::bindings::DownloadJs>(ctx, &patch)?;
+  wrap::<crate::bindings::cdp_session::CdpSessionJs>(ctx, &patch)?;
   Ok(())
 }

@@ -277,10 +277,32 @@ impl AnyBrowser {
     browser_context_id: Option<&str>,
     viewport: Option<&crate::options::ViewportConfig>,
   ) -> Result<AnyPage> {
+    self
+      .new_page_with_options(
+        url,
+        browser_context_id,
+        viewport,
+        crate::options::NewPageOptions::default(),
+      )
+      .await
+  }
+
+  /// Open a new page with explicit [`crate::options::NewPageOptions`].
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the backend fails to create a new target or navigate to the URL.
+  pub async fn new_page_with_options(
+    &self,
+    url: &str,
+    browser_context_id: Option<&str>,
+    viewport: Option<&crate::options::ViewportConfig>,
+    options: crate::options::NewPageOptions,
+  ) -> Result<AnyPage> {
     match self {
-      Self::Cdp(b) => Box::pin(b.new_page(url, browser_context_id, viewport)).await,
+      Self::Cdp(b) => Box::pin(b.new_page_with_options(url, browser_context_id, viewport, options)).await,
       Self::WebKit(b) => Box::pin(b.new_page(url, browser_context_id, viewport)).await,
-      Self::Bidi(b) => Box::pin(b.new_page(url, browser_context_id, viewport)).await,
+      Self::Bidi(b) => Box::pin(b.new_page_with_options(url, browser_context_id, viewport, options)).await,
       Self::WebDriver(b) => {
         if browser_context_id.is_some() {
           return Err(FerriError::unsupported(

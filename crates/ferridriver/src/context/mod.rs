@@ -549,6 +549,19 @@ impl ContextRef {
   ///
   /// Returns an error if page creation fails.
   pub async fn new_page(&self) -> Result<Arc<Page>> {
+    self
+      .new_page_with_options(crate::options::NewPageOptions::default())
+      .await
+  }
+
+  /// Create a new page in this context with explicit [`crate::options::NewPageOptions`].
+  ///
+  /// Playwright: `browserContext.newPage({ background?: boolean })` (#44146).
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if page creation fails.
+  pub async fn new_page_with_options(&self, options: crate::options::NewPageOptions) -> Result<Arc<Page>> {
     // The launch runs off the state lock: holding the write guard
     // across a browser spawn stalls every other session in the process,
     // including ones on a different instance.
@@ -569,21 +582,23 @@ impl ContextRef {
 
     let (any_page, browser_context_id) = if &*self.key.context == "default" {
       (
-        Box::pin(plan.browser.new_page(
+        Box::pin(plan.browser.new_page_with_options(
           "about:blank",
           plan.browser_context_id.as_deref(),
           effective_viewport.as_ref(),
+          options,
         ))
         .await?,
         None,
       )
     } else if let Some(existing_ctx_id) = plan.browser_context_id.clone() {
       (
-        Box::pin(
-          plan
-            .browser
-            .new_page("about:blank", Some(&existing_ctx_id), effective_viewport.as_ref()),
-        )
+        Box::pin(plan.browser.new_page_with_options(
+          "about:blank",
+          Some(&existing_ctx_id),
+          effective_viewport.as_ref(),
+          options,
+        ))
         .await?,
         Some(existing_ctx_id),
       )
@@ -598,11 +613,12 @@ impl ContextRef {
       //     overrides applied in `attach()` before the about:blank document
       //     becomes scriptable.
       let ctx_id = Box::pin(self.create_backend_context(&plan.browser, ctx_opts.as_ref())).await?;
-      let page = Box::pin(
-        plan
-          .browser
-          .new_page("about:blank", Some(&ctx_id), effective_viewport.as_ref()),
-      )
+      let page = Box::pin(plan.browser.new_page_with_options(
+        "about:blank",
+        Some(&ctx_id),
+        effective_viewport.as_ref(),
+        options,
+      ))
       .await?;
       (page, Some(ctx_id))
     };
@@ -630,7 +646,9 @@ impl ContextRef {
       Box::pin(page.inner().set_proxy(proxy)).await?;
     }
 
-    apply_context_options_or_defaults(&page, ctx_opts.as_ref()).await?;
+    if !(plan.no_defaults && ctx_opts.is_none()) {
+      apply_context_options_or_defaults(&page, ctx_opts.as_ref()).await?;
+    }
     if let Some(opts) = ctx_opts.as_ref() {
       self.install_record_har(opts).await;
       Box::pin(self.hydrate_storage_state(opts)).await?;

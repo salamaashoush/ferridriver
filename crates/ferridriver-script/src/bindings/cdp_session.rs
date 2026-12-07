@@ -82,27 +82,57 @@ impl CdpSessionJs {
   }
 }
 
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct JsCdpSendOptions {
+  timeout: Option<f64>,
+}
+
 #[rquickjs::methods]
 impl CdpSessionJs {
-  /// Playwright: `cdpSession.send(method, params?)`.
+  /// Playwright: `cdpSession.send(method, params?, options?: { timeout?, signal? })`.
   ///
   /// # Errors
   ///
-  /// Rejects with a `TypeError` for `params` that do not convert to JSON, or the core error when the
-  /// session is detached or the protocol answers with an error.
+  /// Rejects with a `TypeError` for `params` or `options` that do not convert,
+  /// or the core error when the session is detached, aborted, timed out, or the
+  /// protocol answers with an error.
   #[qjs(rename = "send")]
   pub async fn send<'js>(
     &self,
+    call_site: crate::bindings::CallSite,
     ctx: Ctx<'js>,
     method: String,
     params: Opt<Value<'js>>,
+    options: Opt<Value<'js>>,
   ) -> rquickjs::Result<Value<'js>> {
     let params_json = match params.0 {
       Some(v) if !v.is_undefined() && !v.is_null() => serde_from_js(&ctx, v)?,
       _ => serde_json::Value::Object(serde_json::Map::new()),
     };
-    let result = self.inner.send(&method, params_json).await.into_js_with(&ctx)?;
-    json_to_js(&ctx, &result)
+    let timeout = match options.0 {
+      Some(v) if !v.is_undefined() && !v.is_null() => {
+        let parsed: JsCdpSendOptions = serde_from_js(&ctx, v)?;
+        parsed
+          .timeout
+          .map(|ms| std::time::Duration::from_millis(crate::bindings::convert::f64_to_u64(ms)))
+      },
+      _ => None,
+    };
+    call_site
+      .scope(async move {
+        let send_opts = ferridriver::CdpSendOptions {
+          timeout,
+          signal: ferridriver::abort::current(),
+        };
+        let result = self
+          .inner
+          .send_with_options(&method, params_json, send_opts)
+          .await
+          .into_js_with(&ctx)?;
+        json_to_js(&ctx, &result)
+      })
+      .await
   }
 
   /// Playwright: `cdpSession.detach()`.

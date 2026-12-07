@@ -294,12 +294,97 @@ impl ViewportOverride {
   }
 }
 
+/// Wire helper for deserializing `viewport: null | "maximized" | { width, height }`.
+#[derive(Debug, Clone)]
+pub(crate) enum WrittenViewport {
+  Size(ViewportConfig),
+  Disabled,
+  Maximized,
+}
+
+impl WrittenViewport {
+  pub(crate) fn into_parts(self) -> (ViewportOverride, bool) {
+    match self {
+      Self::Size(v) => (ViewportOverride::Size(v), false),
+      Self::Disabled => (ViewportOverride::Disabled, false),
+      Self::Maximized => (ViewportOverride::Disabled, true),
+    }
+  }
+
+  pub(crate) fn from_parts(viewport: Option<&ViewportOverride>, maximized: bool) -> Option<Self> {
+    if maximized {
+      return Some(Self::Maximized);
+    }
+    viewport.map(|v| match v {
+      ViewportOverride::Size(s) => Self::Size(s.clone()),
+      ViewportOverride::Disabled => Self::Disabled,
+    })
+  }
+}
+
+impl<'de> Deserialize<'de> for WrittenViewport {
+  fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+      type Value = WrittenViewport;
+
+      fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a viewport { width, height }, null, or \"maximized\"")
+      }
+
+      fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(WrittenViewport::Disabled)
+      }
+
+      fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(WrittenViewport::Disabled)
+      }
+
+      fn visit_some<D: serde::Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        de.deserialize_any(self)
+      }
+
+      fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        if v == "maximized" {
+          Ok(WrittenViewport::Maximized)
+        } else {
+          Err(E::custom(format!(
+            "invalid viewport {v:?}; expected {{ width, height }}, null, or \"maximized\""
+          )))
+        }
+      }
+
+      fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        ViewportConfig::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(WrittenViewport::Size)
+      }
+    }
+    de.deserialize_option(Visitor)
+  }
+}
+
+impl Serialize for WrittenViewport {
+  fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+    match self {
+      Self::Size(v) => v.serialize(ser),
+      Self::Disabled => ser.serialize_none(),
+      Self::Maximized => ser.serialize_str("maximized"),
+    }
+  }
+}
+
+pub(crate) fn written_viewport_ext<'de, D>(de: D) -> Result<Option<WrittenViewport>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  WrittenViewport::deserialize(de).map(Some)
+}
+
 // Hand-written rather than `#[serde(untagged)]`: an untagged enum
 // collapses every field error into "did not match any variant", so a
 // viewport missing `height` would stop naming `height`.
 impl<'de> Deserialize<'de> for ViewportOverride {
   fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-    Ok(Option::<ViewportConfig>::deserialize(de)?.map_or(Self::Disabled, Self::Size))
+    Ok(WrittenViewport::deserialize(de)?.into_parts().0)
   }
 }
 
