@@ -383,11 +383,11 @@ fn filter_interactive_tree(lines: &[&str]) -> String {
       continue;
     }
     let mut cur = parents[idx];
-    while let Some(anc) = cur {
-      if is_context_role(nodes[anc].role) {
-        keep[anc] = true;
+    while let Some(ancestor) = cur {
+      if is_context_role(nodes[ancestor].role) {
+        keep[ancestor] = true;
       }
-      cur = parents[anc];
+      cur = parents[ancestor];
     }
   }
 
@@ -398,11 +398,11 @@ fn filter_interactive_tree(lines: &[&str]) -> String {
     }
     let mut depth = 0usize;
     let mut cur = parents[idx];
-    while let Some(anc) = cur {
-      if keep[anc] {
+    while let Some(ancestor) = cur {
+      if keep[ancestor] {
         depth += 1;
       }
-      cur = parents[anc];
+      cur = parents[ancestor];
     }
     let _ = writeln!(out, "{}{}", "  ".repeat(depth), node.trimmed);
   }
