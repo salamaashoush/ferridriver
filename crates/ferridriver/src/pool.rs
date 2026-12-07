@@ -342,7 +342,7 @@ fn browser_type_for(kind: BrowserKind) -> BrowserType {
 fn sample_descendant_rss_mb() -> Option<u64> {
   #[cfg(target_os = "linux")]
   {
-    Some(linux_descendant_rss_mb(std::process::id()))
+    linux_descendant_rss_mb(std::process::id())
   }
   #[cfg(target_os = "macos")]
   {
@@ -355,7 +355,9 @@ fn sample_descendant_rss_mb() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_descendant_rss_mb(root_pid: u32) -> u64 {
+fn linux_descendant_rss_mb(root_pid: u32) -> Option<u64> {
+  // Return None if procfs is not accessible for the current process.
+  let _ = std::fs::read_dir(format!("/proc/{root_pid}/task")).ok()?;
   let mut queue = vec![root_pid];
   let mut descendants = Vec::new();
   let mut visited = rustc_hash::FxHashSet::default();
@@ -383,7 +385,7 @@ fn linux_descendant_rss_mb(root_pid: u32) -> u64 {
   }
 
   if descendants.is_empty() {
-    return 0;
+    return Some(0);
   }
 
   let mut total_kib = 0u64;
@@ -401,7 +403,7 @@ fn linux_descendant_rss_mb(root_pid: u32) -> u64 {
       }
     }
   }
-  total_kib / 1024
+  Some(total_kib / 1024)
 }
 
 #[cfg(target_os = "macos")]
