@@ -111,6 +111,8 @@ pub struct Page {
   locator_handlers: crate::locator_handler::LocatorHandlerRegistry,
   /// `page.coverage`'s runs, one of each kind at a time.
   coverage_state: AsyncMutex<crate::coverage::CoverageState>,
+  /// `page.screencast`'s active recording, frame stream, action decorations, and overlays.
+  screencast_state: AsyncMutex<crate::screencast::ScreencastState>,
 }
 
 fn aria_snapshot_params(opts: &crate::options::AriaSnapshotOptions) -> serde_json::Value {
@@ -150,6 +152,7 @@ impl Page {
       video: Mutex::new(None),
       locator_handlers: crate::locator_handler::LocatorHandlerRegistry::default(),
       coverage_state: AsyncMutex::new(crate::coverage::CoverageState::default()),
+      screencast_state: AsyncMutex::new(crate::screencast::ScreencastState::default()),
     });
     // Wire the backend's weak back-reference before the frame cache
     // starts seeding — the file-chooser listener (spawned in
@@ -182,6 +185,7 @@ impl Page {
       video: Mutex::new(None),
       locator_handlers: crate::locator_handler::LocatorHandlerRegistry::default(),
       coverage_state: AsyncMutex::new(crate::coverage::CoverageState::default()),
+      screencast_state: AsyncMutex::new(crate::screencast::ScreencastState::default()),
     });
     page.inner.set_page_backref(Arc::downgrade(&page));
     page.seed_frame_cache();
@@ -777,6 +781,17 @@ impl Page {
   }
 
   // ── Screencast (video recording) ──
+
+  /// Playwright 1.64 `page.screencast` controller for video recording, live
+  /// frame streaming, action decorations, and page overlays.
+  #[must_use]
+  pub fn screencast(self: &Arc<Self>) -> crate::screencast::Screencast {
+    crate::screencast::Screencast::new(Arc::clone(self))
+  }
+
+  pub(crate) fn screencast_state(&self) -> &AsyncMutex<crate::screencast::ScreencastState> {
+    &self.screencast_state
+  }
 
   /// Start streaming screencast frames. Returns a channel of
   /// `(jpeg_bytes, timestamp_secs)` pairs; the timestamp is the

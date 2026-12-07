@@ -45,7 +45,37 @@ use crate::backend::screencast::{ScreencastFrame, ScreencastParams, ScreencastSu
 use crate::error::FerriError;
 use crate::ffmpeg::EncoderInput;
 
-const FPS: u32 = 25;
+/// Default video recording frame rate (frames per second).
+pub const DEFAULT_FPS: u32 = 25;
+
+/// Minimum allowed video recording frame rate (frames per second).
+pub const MIN_FPS: u32 = 1;
+
+/// Maximum allowed video recording frame rate (frames per second).
+pub const MAX_FPS: u32 = 120;
+
+/// Normalize an optional video frame rate into the supported `1..=120` range,
+/// defaulting to [`DEFAULT_FPS`] (`25`).
+#[must_use]
+pub fn normalize_fps(fps: Option<u32>) -> u32 {
+  fps.unwrap_or(DEFAULT_FPS).clamp(MIN_FPS, MAX_FPS)
+}
+
+/// Validate an explicit frame rate, returning [`FerriError::InvalidArgument`]
+/// when outside `1..=120`.
+///
+/// # Errors
+///
+/// Returns [`FerriError::InvalidArgument`] if `fps` is `0` or greater than [`MAX_FPS`].
+pub fn validate_fps(fps: u32) -> crate::error::Result<u32> {
+  if !(MIN_FPS..=MAX_FPS).contains(&fps) {
+    return Err(FerriError::invalid_argument(
+      "fps",
+      format!("fps must be between {MIN_FPS} and {MAX_FPS}, got {fps}"),
+    ));
+  }
+  Ok(fps)
+}
 
 pub use crate::ffmpeg::{video_content_type, video_extension};
 
@@ -75,11 +105,11 @@ struct Native {
 }
 
 impl Native {
-  async fn start(page: &Page, width: u32, height: u32) -> Option<Self> {
+  async fn start(page: &Page, width: u32, height: u32, fps: u32) -> Option<Self> {
     let params = crate::backend::cdp::recording::RecordingParams {
       max_width: width,
       max_height: height,
-      frame_rate: FPS,
+      frame_rate: fps,
     };
     let recorded = page.inner().start_screen_recording(params).await?;
     Some(Self {
@@ -107,6 +137,13 @@ impl Native {
   async fn save(self, output_path: &Path) -> crate::error::Result<PathBuf> {
     let mp4 = self.finish().await?;
     let path = output_path.with_extension(NATIVE_EXTENSION);
+    if let Some(parent) = path.parent()
+      && !parent.as_os_str().is_empty()
+    {
+      tokio::fs::create_dir_all(parent)
+        .await
+        .map_err(|e| FerriError::backend(format!("creating {}: {e}", parent.display())))?;
+    }
     tokio::fs::write(&path, mp4.as_slice())
       .await
       .map_err(|e| FerriError::backend(format!("writing {}: {e}", path.display())))?;
@@ -136,9 +173,9 @@ enum Eager {
   },
 }
 
-/// Start recording: with the browser's own recorder where it has one,
-/// into an `.mp4` beside `output_path`, otherwise from the screencast,
-/// encoded concurrently on a blocking thread.
+/// Start recording at [`DEFAULT_FPS`]: with the browser's own recorder where
+/// it has one, into an `.mp4` beside `output_path`, otherwise from the
+/// screencast, encoded concurrently on a blocking thread.
 ///
 /// # Errors
 ///
@@ -150,9 +187,28 @@ pub async fn start_recording(
   height: u32,
   quality: u8,
 ) -> crate::error::Result<VideoRecordingHandle> {
-  let w = width & !1;
-  let h = height & !1;
-  if let Some(native) = Native::start(page, w, h).await {
+  start_recording_with_fps(page, output_path, width, height, quality, None).await
+}
+
+/// Start recording with an optional configurable `fps` (clamped to `1..=120`,
+/// defaulting to [`DEFAULT_FPS`]). Passes `fps` to both Chromium's native
+/// `Page.startScreenRecording` and the `ffmpeg` encoder.
+///
+/// # Errors
+///
+/// Returns an error if the page's screencast cannot be started.
+pub async fn start_recording_with_fps(
+  page: &Page,
+  output_path: PathBuf,
+  width: u32,
+  height: u32,
+  quality: u8,
+  fps: Option<u32>,
+) -> crate::error::Result<VideoRecordingHandle> {
+  let w = (width & !1).max(2);
+  let h = (height & !1).max(2);
+  let fps = normalize_fps(fps);
+  if let Some(native) = Native::start(page, w, h, fps).await {
     return Ok(VideoRecordingHandle {
       engine: Eager::Native(Box::new(native)),
       output_path,
@@ -179,7 +235,7 @@ pub async fn start_recording(
   });
 
   let path = output_path.clone();
-  let encoder_task = tokio::task::spawn_blocking(move || crate::ffmpeg::encode_stream(frame_rx, &path, w, h, FPS));
+  let encoder_task = tokio::task::spawn_blocking(move || crate::ffmpeg::encode_stream(frame_rx, &path, w, h, fps));
 
   Ok(VideoRecordingHandle {
     engine: Eager::Screencast {
@@ -244,11 +300,13 @@ enum Buffered {
     pump_task: tokio::task::JoinHandle<FrameBuffer>,
     width: u32,
     height: u32,
+    fps: u32,
   },
 }
 
-/// Start buffered recording: the browser's own recorder where it has one,
-/// otherwise screencast frames buffered in memory, encoded only if asked.
+/// Start buffered recording at [`DEFAULT_FPS`]: the browser's own recorder
+/// where it has one, otherwise screencast frames buffered in memory, encoded
+/// only if asked.
 ///
 /// # Errors
 ///
@@ -259,9 +317,26 @@ pub async fn start_buffered_recording(
   height: u32,
   quality: u8,
 ) -> crate::error::Result<BufferedRecordingHandle> {
-  let w = width & !1;
-  let h = height & !1;
-  if let Some(native) = Native::start(page, w, h).await {
+  start_buffered_recording_with_fps(page, width, height, quality, None).await
+}
+
+/// Start buffered recording with an optional configurable `fps` (clamped to
+/// `1..=120`, defaulting to [`DEFAULT_FPS`]).
+///
+/// # Errors
+///
+/// Returns an error if the page's screencast cannot be started.
+pub async fn start_buffered_recording_with_fps(
+  page: &Page,
+  width: u32,
+  height: u32,
+  quality: u8,
+  fps: Option<u32>,
+) -> crate::error::Result<BufferedRecordingHandle> {
+  let w = (width & !1).max(2);
+  let h = (height & !1).max(2);
+  let fps = normalize_fps(fps);
+  if let Some(native) = Native::start(page, w, h, fps).await {
     return Ok(BufferedRecordingHandle {
       engine: Buffered::Native(Box::new(native)),
     });
@@ -285,6 +360,7 @@ pub async fn start_buffered_recording(
       pump_task,
       width: w,
       height: h,
+      fps,
     },
   })
 }
@@ -298,7 +374,7 @@ impl BufferedRecordingHandle {
   ///
   /// Returns an error if no frames were captured, encoding fails, or the join handle panics.
   pub async fn encode(self, output_path: PathBuf) -> crate::error::Result<PathBuf> {
-    let (subscription, started, pump_task, w, h) = match self.engine {
+    let (subscription, started, pump_task, w, h, fps) = match self.engine {
       Buffered::Native(native) => return native.save(&output_path).await,
       Buffered::Screencast {
         subscription,
@@ -306,7 +382,8 @@ impl BufferedRecordingHandle {
         pump_task,
         width,
         height,
-      } => (subscription, started, pump_task, width, height),
+        fps,
+      } => (subscription, started, pump_task, width, height, fps),
     };
     let end = started.elapsed().as_secs_f64();
     subscription.stop().await;
@@ -318,7 +395,7 @@ impl BufferedRecordingHandle {
     }
 
     let path = output_path.clone();
-    tokio::task::spawn_blocking(move || crate::ffmpeg::encode_frames(frames, end, &path, w, h, FPS))
+    tokio::task::spawn_blocking(move || crate::ffmpeg::encode_frames(frames, end, &path, w, h, fps))
       .await
       .map_err(|e| FerriError::backend(format!("encode join: {e}")))??;
 
@@ -511,5 +588,49 @@ impl VideoSink {
   /// a [`Video`], but its accessors all resolve with a reason string.
   pub fn finish_err(self, error: FerriError) {
     let _ = self.tx.send_replace(Some(Err(error)));
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn normalize_fps_defaults_and_clamps_to_valid_range() {
+    assert_eq!(normalize_fps(None), DEFAULT_FPS);
+    assert_eq!(normalize_fps(Some(0)), MIN_FPS);
+    assert_eq!(normalize_fps(Some(1)), 1);
+    assert_eq!(normalize_fps(Some(25)), 25);
+    assert_eq!(normalize_fps(Some(60)), 60);
+    assert_eq!(normalize_fps(Some(120)), MAX_FPS);
+    assert_eq!(normalize_fps(Some(240)), MAX_FPS);
+  }
+
+  #[test]
+  fn validate_fps_accepts_bounds_and_rejects_out_of_range() {
+    assert_eq!(validate_fps(1).ok(), Some(1));
+    assert_eq!(validate_fps(30).ok(), Some(30));
+    assert_eq!(validate_fps(120).ok(), Some(120));
+    assert!(validate_fps(0).is_err());
+    assert!(validate_fps(121).is_err());
+  }
+
+  #[test]
+  fn video_content_type_matches_extension() {
+    assert_eq!(video_content_type_of(Path::new("clip.mp4")), "video/mp4");
+    assert_eq!(video_content_type_of(Path::new("clip.webm")), "video/webm");
+  }
+
+  #[tokio::test]
+  async fn video_handle_resolves_path_and_propagates_errors() {
+    let (video, sink) = Video::new();
+    let expected = PathBuf::from("/tmp/example-video.mp4");
+    sink.finish_ok(expected.clone());
+    assert_eq!(video.path().await.ok(), Some(expected));
+
+    let (failed_video, failed_sink) = Video::new();
+    failed_sink.finish_err(FerriError::unsupported("no encoder"));
+    assert!(failed_video.path().await.is_err());
+    assert!(failed_video.delete().await.is_ok());
   }
 }

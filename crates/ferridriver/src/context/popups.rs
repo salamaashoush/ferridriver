@@ -328,16 +328,18 @@ pub(super) fn start_video_recording(page: &Arc<Page>, opts: &crate::options::Rec
   }
 
   let page_for_task = Arc::clone(page);
+  let fps = opts.fps;
   tokio::spawn(async move {
     // Default CDP screencast quality matches Playwright's
     // `DEFAULT_SCREENCAST_OPTIONS.quality` (90).
-    let handle = match crate::video::start_recording(&page_for_task, output_path.clone(), width, height, 90).await {
-      Ok(h) => h,
-      Err(e) => {
-        sink.finish_err(crate::FerriError::backend(format!("start_recording: {e}")));
-        return;
-      },
-    };
+    let handle =
+      match crate::video::start_recording_with_fps(&page_for_task, output_path.clone(), width, height, 90, fps).await {
+        Ok(h) => h,
+        Err(e) => {
+          sink.finish_err(crate::FerriError::backend(format!("start_recording: {e}")));
+          return;
+        },
+      };
     // Wait for the page to close before stopping the recording.
     // Polls at 50ms — matches the cadence of the frame-cache
     // listener task and keeps the observable delay inside the

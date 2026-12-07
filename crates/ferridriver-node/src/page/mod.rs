@@ -3,6 +3,7 @@
 mod events;
 mod input;
 mod network;
+mod screencast;
 
 pub(crate) use events::JsUrl;
 pub(crate) use events::{MatcherSpec, PredReturn, PredRoute, UrlArg, resolve_pred, url_condition};
@@ -88,6 +89,12 @@ impl Page {
   #[napi(getter)]
   pub fn coverage(&self) -> crate::coverage::Coverage {
     crate::coverage::Coverage::wrap(self.inner.coverage())
+  }
+
+  /// Playwright 1.64: `page.screencast`.
+  #[napi(getter)]
+  pub fn screencast(&self) -> screencast::Screencast {
+    screencast::Screencast::wrap(self.inner.screencast())
   }
 
   #[napi(getter)]

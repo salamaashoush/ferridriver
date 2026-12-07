@@ -10,6 +10,7 @@ mod events;
 pub(crate) mod options;
 mod profiler;
 pub(crate) mod routing;
+mod screencast;
 mod waits;
 
 pub(crate) use callbacks::*;
@@ -624,6 +625,13 @@ crate::bindings::macros::qjs_impl! {
   #[must_use]
   pub fn coverage(&self) -> crate::bindings::coverage::CoverageJs {
     crate::bindings::coverage::CoverageJs::new(self.inner.coverage())
+  }
+
+  /// Playwright 1.64: `page.screencast`.
+  #[qjs(get, rename = "screencast")]
+  #[must_use]
+  pub fn screencast(&self) -> screencast::ScreencastJs {
+    screencast::ScreencastJs::new(self.inner.screencast())
   }
 
   /// `page.clock` — the owning context's fake-time controller

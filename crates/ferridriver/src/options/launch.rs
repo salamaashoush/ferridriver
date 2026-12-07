@@ -492,11 +492,14 @@ pub struct RecordVideoOptions {
   /// pixels so `libx264` accepts them without `yuv420p`-conversion
   /// warnings.
   pub size: Option<VideoSize>,
+  /// Optional recording frame rate in frames per second (`1..=120`,
+  /// default `25`). Matches Playwright's `recordVideo.fps`.
+  pub fps: Option<u32>,
 }
 
 /// Video frame dimensions for [`RecordVideoOptions::size`]. Matches
 /// `recordVideo.size: { width, height }` shape.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoSize {
   pub width: u32,
   pub height: u32,

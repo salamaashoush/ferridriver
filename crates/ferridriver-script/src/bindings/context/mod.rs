@@ -891,6 +891,7 @@ crate::bindings::macros::qjs_impl! {
     struct JsRecordVideoOptions {
       dir: String,
       size: Option<JsVideoSize>,
+      fps: Option<f64>,
     }
     #[derive(serde::Deserialize)]
     struct JsVideoSize {
@@ -905,6 +906,7 @@ crate::bindings::macros::qjs_impl! {
         width: crate::bindings::convert::f64_to_u32(s.width),
         height: crate::bindings::convert::f64_to_u32(s.height),
       }),
+      fps: parsed.fps.map(crate::bindings::convert::f64_to_u32),
     };
     self.inner.set_record_video(opts).await.into_js_with(&ctx)
   }

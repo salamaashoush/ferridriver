@@ -11,6 +11,7 @@ use napi_derive::napi;
 pub struct RecordVideoOptionsJs {
   pub dir: String,
   pub size: Option<VideoSizeJs>,
+  pub fps: Option<u32>,
 }
 
 /// NAPI shape for Playwright's `recordHar` context option. The archive
@@ -352,6 +353,7 @@ impl NapiBrowserContextOptions {
         width: crate::types::f64_to_u32(s.width),
         height: crate::types::f64_to_u32(s.height),
       }),
+      fps: rv.fps,
     });
     let screen = self.screen.map(|s| fo::ScreenSize {
       width: crate::types::f64_to_i64(s.width),

@@ -77,6 +77,7 @@ pub(crate) use ferridriver_driver::permissions;
 pub mod picker;
 pub mod protocol;
 pub mod response;
+pub mod screencast;
 pub mod secret_fill;
 pub(crate) mod snapshotter;
 pub use ferridriver_driver::totp;
