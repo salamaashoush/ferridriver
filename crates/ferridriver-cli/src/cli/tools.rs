@@ -225,6 +225,30 @@ pub(crate) struct MergeReportsArgs {
   pub output_dir: Option<PathBuf>,
 }
 
+#[derive(Args)]
+pub(crate) struct ShowReportArgs {
+  #[command(flatten)]
+  pub config: super::ConfigSource,
+
+  /// Path to an HTML report directory (`playwright-report` /
+  /// `ferridriver-report`) or a `.zip` report archive.
+  #[arg(value_name = "REPORT")]
+  pub report: Option<PathBuf>,
+
+  /// Host address to bind the report server on.
+  #[arg(long, default_value = "127.0.0.1", value_name = "HOST", help_heading = "Server")]
+  pub host: String,
+
+  /// Port to bind the report server on (`0` picks a free port; defaults to
+  /// 9323 with fallback to an ephemeral port when omitted).
+  #[arg(long, value_name = "PORT", help_heading = "Server")]
+  pub port: Option<u16>,
+
+  /// Print the URL and keep serving without opening a browser window.
+  #[arg(long, help_heading = "Server")]
+  pub no_open: bool,
+}
+
 // Independent flags with no relationship to each other: grouping them into
 // an enum would model a state machine that does not exist and would change
 // the CLI surface to satisfy a lint about the struct behind it.
