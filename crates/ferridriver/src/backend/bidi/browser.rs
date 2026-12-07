@@ -722,7 +722,7 @@ impl BidiBrowser {
       }
       Err("BiDi event stream closed while waiting for browsingContext.contextCreated".to_string())
     };
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), wait_for_created).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), wait_for_created).await;
 
     debug!("BiDi new page: context={context_id}");
     let page = BidiPage::create(

@@ -312,7 +312,7 @@ impl BidiPage {
   /// `method` with `params` scoped to this page's browsing context.
   async fn context_command(&self, method: &'static str, mut params: serde_json::Value) -> Result<()> {
     params["contexts"] = json!([&*self.context_id]);
-    self.cmd(method, params).await.map(|_| ())
+    self.cmd_retry_context(method, params).await.map(|_| ())
   }
 
   /// Record and re-assert: `attach_listeners` sends the same command
@@ -513,7 +513,7 @@ impl BidiPage {
     if config.device_scale_factor > 0.0 {
       params["devicePixelRatio"] = json!(config.device_scale_factor);
     }
-    self.cmd("browsingContext.setViewport", params).await?;
+    self.cmd_retry_context("browsingContext.setViewport", params).await?;
     if let Ok(mut slot) = self.emulated_viewport.lock() {
       *slot = Some(config.clone());
     }

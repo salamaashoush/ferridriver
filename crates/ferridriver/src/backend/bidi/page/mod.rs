@@ -733,33 +733,43 @@ impl BidiPage {
       || err.contains("BiDi error 'no such window'")
   }
 
-  /// # Errors
-  ///
-  /// Returns the error of the `script.evaluate` probe of `document.readyState`. A discarded or
-  /// missing browsing context is retried for up to 2 seconds before its error is returned.
-  pub async fn wait_until_ready(&self) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-
+  /// Send a `BiDi` command, retrying transient browsing-context swap errors
+  /// (`DiscardedBrowsingContextError` / `no such frame`) for up to 5 seconds
+  /// while the page is still open.
+  pub(super) async fn cmd_retry_context(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-      match self
-        .cmd(
-          "script.evaluate",
-          json!({
-            "expression": "document.readyState",
-            "target": {"context": &*self.context_id},
-            "awaitPromise": true,
-            "resultOwnership": "none"
-          }),
-        )
-        .await
-      {
-        Ok(_) => return Ok(()),
-        Err(err) if Self::is_retryable_context_error(&err.to_string()) && tokio::time::Instant::now() < deadline => {
+      match self.cmd(method, params.clone()).await {
+        Ok(value) => return Ok(value),
+        Err(err)
+          if !self.is_closed()
+            && Self::is_retryable_context_error(&err.to_string())
+            && tokio::time::Instant::now() < deadline =>
+        {
           tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         },
         Err(err) => return Err(err),
       }
     }
+  }
+
+  /// # Errors
+  ///
+  /// Returns the error of the `script.evaluate` probe of `document.readyState`. A discarded or
+  /// missing browsing context is retried for up to 5 seconds before its error is returned.
+  pub async fn wait_until_ready(&self) -> Result<()> {
+    self
+      .cmd_retry_context(
+        "script.evaluate",
+        json!({
+          "expression": "document.readyState",
+          "target": {"context": &*self.context_id},
+          "awaitPromise": true,
+          "resultOwnership": "none"
+        }),
+      )
+      .await
+      .map(|_| ())
   }
 
   /// Map `NavLifecycle` to `BiDi` readiness state.
