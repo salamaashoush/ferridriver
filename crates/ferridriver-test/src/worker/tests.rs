@@ -222,3 +222,68 @@ fn passing_and_failing_screenshots_use_distinct_names_and_paths() {
     other @ crate::model::AttachmentBody::Bytes(_) => panic!("expected Path attachment, got {other:?}"),
   }
 }
+
+#[tokio::test]
+async fn info_bridge_tracks_flattened_errors_attachments_status_and_test_id() {
+  use std::sync::Arc;
+  use std::time::Duration;
+
+  use crate::host::{DeadlineControl, InfoBridge, SourceMap, TestHostBridge};
+  use crate::model::{TestInfo, TestModifiers};
+
+  struct NoopDeadline;
+  impl DeadlineControl for NoopDeadline {
+    fn arm(&self, _: Duration) {}
+    fn disarm(&self) {}
+  }
+
+  struct NoopMap;
+  impl SourceMap for NoopMap {
+    fn remap(&self, _: u32, _: u32) -> Option<(String, u32, u32)> {
+      None
+    }
+    fn remap_file(&self, _: &str, _: u32, _: u32) -> Option<(String, u32, u32)> {
+      None
+    }
+  }
+
+  let mut info = TestInfo::new_anonymous();
+  info.test_id.file = "tests/agg.spec.ts".into();
+  info.test_id.name = "flattens".into();
+  let expected_id = info.test_id.stable_id("");
+  let info = Arc::new(info);
+  let modifiers = Arc::new(TestModifiers::default());
+  let bridge = InfoBridge::new(
+    Arc::clone(&info),
+    Arc::clone(&modifiers),
+    Arc::new(NoopDeadline),
+    Arc::new(NoopMap),
+    Arc::from(std::path::Path::new(".")),
+    Duration::from_secs(30),
+    Vec::new(),
+  );
+
+  assert_eq!(bridge.test_id().as_deref(), Some(expected_id.as_str()));
+  assert!(bridge.status().is_none());
+
+  bridge
+    .attach("log".into(), "text/plain".into(), b"hello".to_vec(), None)
+    .await;
+  assert_eq!(bridge.attachment_count(), 1);
+  let atts = bridge.attachments();
+  assert_eq!(atts.len(), 1);
+  assert_eq!(atts[0].name, "log");
+  assert_eq!(atts[0].body.as_deref(), Some(b"hello".as_slice()));
+
+  bridge.record_error("first leaf".into(), None, None, None);
+  bridge.record_error("second leaf".into(), None, None, None);
+  bridge.record_soft_error("soft leaf".into(), None, None);
+
+  assert_eq!(bridge.errors(), vec!["first leaf", "second leaf", "soft leaf"]);
+  assert_eq!(bridge.status().as_deref(), Some("failed"));
+
+  let drained = info.drain_errors();
+  assert_eq!(drained.len(), 2);
+  assert_eq!(drained[0].message, "first leaf");
+  assert_eq!(drained[1].message, "second leaf");
+}

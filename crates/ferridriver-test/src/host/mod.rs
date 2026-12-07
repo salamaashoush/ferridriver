@@ -68,6 +68,38 @@ pub trait TestHostBridge: crate::step::StepDriver {
   ///
   /// Returns the message the host throws when `kind` is not one of those.
   fn snapshot_path(&self, name: &[String], kind: &str) -> Result<String, String>;
+  /// Record a hard error thrown during test or hook execution (including
+  /// each flattened sub-error of an `AggregateError`).
+  fn record_error(
+    &self,
+    _message: String,
+    _stack: Option<String>,
+    _diff: Option<String>,
+    _error_context: Option<String>,
+  ) {
+  }
+  /// Attachments recorded on this test so far, for `testInfo.attachments`.
+  fn attachments(&self) -> Vec<crate::reporter::api::Attachment> {
+    Vec::new()
+  }
+  /// Elapsed time since this attempt started in whole milliseconds, for
+  /// `testInfo.duration`.
+  fn duration_ms(&self) -> u64 {
+    0
+  }
+  /// Current status of this attempt (`"passed" | "failed" | "timedOut" |
+  /// "skipped" | "interrupted"`), or `None` while still running with no
+  /// outcome yet, for `testInfo.status`.
+  fn status(&self) -> Option<String> {
+    None
+  }
+  /// Record the current attempt status once the body settles (before
+  /// `afterEach` hooks observe `testInfo.status`).
+  fn set_status(&self, _status: String) {}
+  /// Stable test ID (`TestId::stable_id`), for `testInfo.testId`.
+  fn test_id(&self) -> Option<String> {
+    None
+  }
   fn errors(&self) -> Vec<String>;
   /// The identity the test's calls are filed under, so a timeout can name
   /// the call it interrupted ([`crate::model::TestInfo::call_owner`]).

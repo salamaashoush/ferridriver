@@ -278,51 +278,7 @@ pub(super) fn test_info_proto<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>, Script
     return saved.restore(ctx).map_err(se);
   }
   let proto = Object::new(ctx.clone()).map_err(se)?;
-
-  install_bridge_getter(
-    ctx,
-    &proto,
-    "annotations",
-    |ctx: &Ctx<'js>| -> rquickjs::Result<Value<'js>> {
-      let bridge = current_bridge(ctx, "testInfo.annotations")?;
-      let existing = with_test_registry(ctx, |r| r.current.as_ref().and_then(|c| c.annotations.clone()))
-        .map_err(|e| throw_script_error(ctx, &e))?;
-      let mirror = if let Some(m) = existing {
-        m
-      } else {
-        let created = AnnotationsMirror::new(ctx)?;
-        with_test_registry(ctx, |r| {
-          if let Some(c) = r.current.as_mut() {
-            c.annotations = Some(created.clone());
-          }
-        })
-        .map_err(|e| throw_script_error(ctx, &e))?;
-        created
-      };
-      Ok(mirror.sync(ctx, bridge.as_ref())?.into_value())
-    },
-  )
-  .map_err(se)?;
-  install_bridge_getter(
-    ctx,
-    &proto,
-    "attachmentCount",
-    |ctx: &Ctx<'js>| -> rquickjs::Result<Value<'js>> {
-      let bridge = current_bridge(ctx, "testInfo.attachmentCount")?;
-      rquickjs::IntoJs::into_js(u32::try_from(bridge.attachment_count()).unwrap_or(u32::MAX), ctx)
-    },
-  )
-  .map_err(se)?;
-  install_bridge_getter(
-    ctx,
-    &proto,
-    "errors",
-    |ctx: &Ctx<'js>| -> rquickjs::Result<Value<'js>> {
-      let bridge = current_bridge(ctx, "testInfo.errors")?;
-      rquickjs::IntoJs::into_js(bridge.errors(), ctx)
-    },
-  )
-  .map_err(se)?;
+  install_test_info_getters(ctx, &proto)?;
 
   proto.set("attach", make_attach_fn(ctx)?).map_err(se)?;
 
@@ -365,6 +321,103 @@ pub(super) fn test_info_proto<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>, Script
     r.test_info_proto = Some(saved);
   })?;
   Ok(proto)
+}
+
+fn install_test_info_getters<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) -> Result<(), ScriptError> {
+  install_bridge_getter(
+    ctx,
+    proto,
+    "annotations",
+    |ctx: &Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+      let bridge = current_bridge(ctx, "testInfo.annotations")?;
+      let existing = with_test_registry(ctx, |r| r.current.as_ref().and_then(|c| c.annotations.clone()))
+        .map_err(|e| throw_script_error(ctx, &e))?;
+      let mirror = if let Some(m) = existing {
+        m
+      } else {
+        let created = AnnotationsMirror::new(ctx)?;
+        with_test_registry(ctx, |r| {
+          if let Some(c) = r.current.as_mut() {
+            c.annotations = Some(created.clone());
+          }
+        })
+        .map_err(|e| throw_script_error(ctx, &e))?;
+        created
+      };
+      Ok(mirror.sync(ctx, bridge.as_ref())?.into_value())
+    },
+  )
+  .map_err(se)?;
+  install_bridge_getter(
+    ctx,
+    proto,
+    "attachments",
+    |ctx: &Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+      let bridge = current_bridge(ctx, "testInfo.attachments")?;
+      let list = rquickjs::Array::new(ctx.clone())?;
+      for (idx, att) in bridge.attachments().into_iter().enumerate() {
+        let entry = Object::new(ctx.clone())?;
+        entry.set("name", att.name)?;
+        entry.set("contentType", att.content_type)?;
+        if let Some(path) = att.path {
+          entry.set("path", path)?;
+        }
+        if let Some(body) = att.body {
+          let buf = rquickjs::ArrayBuffer::new(ctx.clone(), body)?;
+          entry.set("body", crate::bindings::convert::node_buffer(ctx, buf)?)?;
+        }
+        list.set(idx, entry)?;
+      }
+      Ok(list.into_value())
+    },
+  )
+  .map_err(se)?;
+  install_bridge_getter(
+    ctx,
+    proto,
+    "attachmentCount",
+    |ctx: &Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+      let bridge = current_bridge(ctx, "testInfo.attachmentCount")?;
+      rquickjs::IntoJs::into_js(u32::try_from(bridge.attachment_count()).unwrap_or(u32::MAX), ctx)
+    },
+  )
+  .map_err(se)?;
+  install_bridge_getter(
+    ctx,
+    proto,
+    "duration",
+    |ctx: &Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+      let bridge = current_bridge(ctx, "testInfo.duration")?;
+      rquickjs::IntoJs::into_js(bridge.duration_ms(), ctx)
+    },
+  )
+  .map_err(se)?;
+  install_bridge_getter(ctx, proto, "error", |ctx: &Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+    let bridge = current_bridge(ctx, "testInfo.error")?;
+    match bridge.errors().into_iter().next() {
+      Some(first) => rquickjs::IntoJs::into_js(first, ctx),
+      None => Ok(Value::new_undefined(ctx.clone())),
+    }
+  })
+  .map_err(se)?;
+  install_bridge_getter(ctx, proto, "errors", |ctx: &Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+    let bridge = current_bridge(ctx, "testInfo.errors")?;
+    rquickjs::IntoJs::into_js(bridge.errors(), ctx)
+  })
+  .map_err(se)?;
+  install_bridge_getter(ctx, proto, "status", |ctx: &Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+    let bridge = current_bridge(ctx, "testInfo.status")?;
+    match bridge.status() {
+      Some(status) => rquickjs::IntoJs::into_js(status, ctx),
+      None => Ok(Value::new_undefined(ctx.clone())),
+    }
+  })
+  .map_err(se)?;
+  install_bridge_getter(ctx, proto, "testId", |ctx: &Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+    let bridge = current_bridge(ctx, "testInfo.testId")?;
+    rquickjs::IntoJs::into_js(bridge.test_id().unwrap_or_default(), ctx)
+  })
+  .map_err(se)
 }
 
 pub(super) fn build_test_info<'js>(ctx: &Ctx<'js>, info: &TestInfoData) -> Result<Object<'js>, ScriptError> {
@@ -411,14 +464,34 @@ pub(super) fn set_test_info_fields<'js>(
     })?;
     val
   };
+  obj.set("fn", Value::new_undefined(ctx.clone())).map_err(se)?;
   obj.set("config", config_val).map_err(se)?;
   // A config without projects runs Playwright's one unnamed project, so
-  // `testInfo.project` is always there, its name empty.
-  let project = Object::new(ctx.clone()).map_err(se)?;
-  project
-    .set("name", info.project_name.as_deref().unwrap_or(""))
+  // `testInfo.project` is always there, its name empty. When `info.config`
+  // carries the resolved `FullProject` entry, expose it in full so both
+  // `testInfo.project` and `workerInfo.project` see `outputDir`, `timeout`,
+  // `retries`, etc.
+  let project_name = info.project_name.as_deref().unwrap_or("");
+  let project_val = info
+    .config
+    .get("projects")
+    .and_then(serde_json::Value::as_array)
+    .and_then(|projects| {
+      projects
+        .iter()
+        .find(|p| p.get("name").and_then(serde_json::Value::as_str) == Some(project_name))
+        .or_else(|| project_name.is_empty().then(|| projects.first()).flatten())
+    })
+    .map(|p| crate::bindings::convert::json_to_js(ctx, p))
+    .transpose()
     .map_err(se)?;
-  obj.set("project", project).map_err(se)?;
+  if let Some(project_val) = project_val {
+    obj.set("project", project_val).map_err(se)?;
+  } else {
+    let project = Object::new(ctx.clone()).map_err(se)?;
+    project.set("name", project_name).map_err(se)?;
+    obj.set("project", project).map_err(se)?;
+  }
   Ok(())
 }
 

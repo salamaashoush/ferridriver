@@ -184,6 +184,11 @@ mod tests {
     expected_failure: Mutex<bool>,
     slow: Mutex<bool>,
     annotations: Mutex<Vec<(String, Option<String>)>>,
+    errors: Mutex<Vec<String>>,
+    attachments: Mutex<Vec<ferridriver_test::reporter::api::Attachment>>,
+    status: Mutex<Option<String>>,
+    test_id: Mutex<Option<String>>,
+    duration_ms: Mutex<u64>,
   }
 
   impl StepDriver for MiniBridge {
@@ -203,11 +208,36 @@ mod tests {
   }
 
   impl TestHostBridge for MiniBridge {
-    fn attach(&self, _: String, _: String, _: Vec<u8>, _: Option<String>) -> BridgeFuture<()> {
+    fn attach(&self, name: String, content_type: String, body: Vec<u8>, _: Option<String>) -> BridgeFuture<()> {
+      self
+        .attachments
+        .lock()
+        .expect("lock")
+        .push(ferridriver_test::reporter::api::Attachment {
+          name,
+          content_type,
+          path: None,
+          body: Some(body),
+        });
       Box::pin(async {})
     }
     fn attachment_count(&self) -> usize {
-      0
+      self.attachments.lock().expect("lock").len()
+    }
+    fn attachments(&self) -> Vec<ferridriver_test::reporter::api::Attachment> {
+      self.attachments.lock().expect("lock").clone()
+    }
+    fn duration_ms(&self) -> u64 {
+      *self.duration_ms.lock().expect("lock")
+    }
+    fn status(&self) -> Option<String> {
+      self.status.lock().expect("lock").clone()
+    }
+    fn set_status(&self, status: String) {
+      *self.status.lock().expect("lock") = Some(status);
+    }
+    fn test_id(&self) -> Option<String> {
+      self.test_id.lock().expect("lock").clone()
     }
     fn annotate(&self, kind: String, description: Option<String>) {
       self.annotations.lock().expect("lock").push((kind, description));
@@ -215,7 +245,12 @@ mod tests {
     fn annotations(&self) -> Vec<(String, Option<String>)> {
       self.annotations.lock().expect("lock").clone()
     }
-    fn record_soft_error(&self, _: String, _: Option<String>, _: Option<String>) {}
+    fn record_soft_error(&self, msg: String, _: Option<String>, _: Option<String>) {
+      self.errors.lock().expect("lock").push(msg);
+    }
+    fn record_error(&self, msg: String, _: Option<String>, _: Option<String>, _: Option<String>) {
+      self.errors.lock().expect("lock").push(msg);
+    }
     fn set_failure_context(&self, _: Option<String>) {}
     fn set_skip(&self, reason: Option<String>) {
       *self.skipped.lock().expect("lock") = true;
@@ -235,7 +270,7 @@ mod tests {
       Ok(name.join("/"))
     }
     fn errors(&self) -> Vec<String> {
-      Vec::new()
+      self.errors.lock().expect("lock").clone()
     }
     fn match_value_snapshot(
       &self,
@@ -518,5 +553,246 @@ test.describe('hook abort', () => {
     assert_eq!(collected.hooks.len(), 1);
     let err = run_one(5, vec![0]).await.expect_err("hook abort");
     assert!(err.message.contains("aborted in beforeEach"), "{}", err.message);
+  }
+
+  #[tokio::test]
+  async fn aggregate_error_flattens_recursively_with_cycle_protection() {
+    let (_dir, session, collected) = load_spec(
+      r"
+import { test } from '@ferridriver/test';
+
+const observed: Array<{ errors: string[]; error: string | undefined; status: string | undefined }> = [];
+(globalThis as any).__observed = observed;
+
+test.afterEach(async ({}, testInfo) => {
+  observed.push({
+    errors: [...testInfo.errors],
+    error: (testInfo as any).error,
+    status: (testInfo as any).status,
+  });
+});
+
+test('simple aggregate', async () => {
+  throw new AggregateError([new Error('first leaf'), new Error('second leaf')], 'wrapper');
+});
+
+test('nested aggregate', async () => {
+  const inner = new AggregateError([new Error('b'), new Error('c')], 'inner');
+  throw new AggregateError([new Error('a'), inner, new Error('d')], 'outer');
+});
+
+test('cyclic aggregate', async () => {
+  const cyclic: any = new AggregateError([], 'cyclic-root');
+  cyclic.errors.push(new Error('reachable'), cyclic);
+  throw cyclic;
+});
+
+test('pure self-cycle aggregate', async () => {
+  const selfCycle: any = new AggregateError([], 'only-self');
+  selfCycle.errors.push(selfCycle);
+  throw selfCycle;
+});
+
+test('empty aggregate', async () => {
+  throw new AggregateError([], 'empty-wrapper');
+});
+
+test('custom error with errors array', async () => {
+  const custom: any = new Error('outer custom');
+  custom.errors = [new Error('sub-1'), new Error('sub-2')];
+  throw custom;
+});
+",
+    )
+    .await;
+
+    assert_eq!(collected.hooks.len(), 1);
+    let vm = session.vm_handle();
+    let run_case = |idx: usize| {
+      let vm = vm.clone();
+      async move {
+        let bridge = Arc::new(MiniBridge::default());
+        let res = run_test(
+          &vm,
+          RunTestSpec {
+            test_idx: idx,
+            hooks_before: Vec::new(),
+            hooks_after: vec![0],
+            modifiers: Vec::new(),
+            source_label: "case.spec.ts".into(),
+          },
+          TestWorldData::default(),
+          Arc::clone(&bridge) as _,
+        )
+        .await;
+        (res, bridge.errors.lock().expect("lock").clone())
+      }
+    };
+
+    // 0: simple AggregateError -> flattened into 2 separate errors
+    let (res, errs) = run_case(0).await;
+    assert_eq!(res.expect_err("should fail").message, "first leaf");
+    assert_eq!(errs, vec!["first leaf", "second leaf"]);
+
+    // 1: nested AggregateError -> recursively flattened into 4 errors
+    let (res, errs) = run_case(1).await;
+    assert_eq!(res.expect_err("should fail").message, "a");
+    assert_eq!(errs, vec!["a", "b", "c", "d"]);
+
+    // 2: cyclic AggregateError with a reachable leaf -> terminates cleanly with leaf
+    let (res, errs) = run_case(2).await;
+    assert_eq!(res.expect_err("should fail").message, "reachable");
+    assert_eq!(errs, vec!["reachable"]);
+
+    // 3: pure self-cycle -> terminates cleanly and keeps the AggregateError itself
+    let (res, errs) = run_case(3).await;
+    assert_eq!(res.expect_err("should fail").message, "only-self");
+    assert_eq!(errs, vec!["only-self"]);
+
+    // 4: empty errors array -> keeps the AggregateError itself
+    let (res, errs) = run_case(4).await;
+    assert_eq!(res.expect_err("should fail").message, "empty-wrapper");
+    assert_eq!(errs, vec!["empty-wrapper"]);
+
+    // 5: plain Error carrying `.errors` array -> flattened
+    let (res, errs) = run_case(5).await;
+    assert_eq!(res.expect_err("should fail").message, "sub-1");
+    assert_eq!(errs, vec!["sub-1", "sub-2"]);
+
+    // Verify `afterEach` observed the flattened `testInfo.errors`, `testInfo.error`, and `testInfo.status`
+    let observed_json: String = crate::vm_with!(vm => |ctx| {
+      ctx.eval::<String, _>("JSON.stringify(globalThis.__observed)").expect("read observed")
+    })
+    .await
+    .expect("vm");
+    let observed: serde_json::Value = serde_json::from_str(&observed_json).expect("json");
+    assert_eq!(observed[0]["errors"], serde_json::json!(["first leaf", "second leaf"]));
+    assert_eq!(observed[0]["error"], "first leaf");
+    assert_eq!(observed[0]["status"], "failed");
+    assert_eq!(observed[1]["errors"], serde_json::json!(["a", "b", "c", "d"]));
+    assert_eq!(observed[5]["errors"], serde_json::json!(["sub-1", "sub-2"]));
+  }
+
+  fn parity_world() -> TestWorldData {
+    let mut world = TestWorldData::default();
+    world.info.worker_index = 2;
+    world.info.parallel_index = 1;
+    world.info.project_name = Some("chromium".into());
+    world.info.config = serde_json::json!({
+      "rootDir": "/repo/tests",
+      "workers": 4,
+      "projects": [{
+        "id": "chromium",
+        "name": "chromium",
+        "timeout": 45000,
+        "retries": 2
+      }]
+    });
+    world
+  }
+
+  #[tokio::test]
+  async fn test_info_and_worker_info_expose_full_parity_properties() {
+    let (_dir, session, collected) = load_spec(
+      r"
+import { test as base } from '@ferridriver/test';
+
+const captured: Record<string, any> = {};
+(globalThis as any).__captured = captured;
+
+const test = base.extend<{}, { workerCtx: string }>({
+  workerCtx: [async ({}, use, workerInfo) => {
+    captured.workerInfo = {
+      workerIndex: workerInfo.workerIndex,
+      parallelIndex: workerInfo.parallelIndex,
+      projectName: workerInfo.project.name,
+      projectTimeout: (workerInfo.project as any).timeout,
+      hasConfig: typeof (workerInfo as any).config === 'object' && (workerInfo as any).config !== null,
+      configWorkers: (workerInfo as any).config?.workers,
+      configRootDir: (workerInfo as any).config?.rootDir,
+    };
+    await use('ready');
+  }, { scope: 'worker' }],
+});
+
+test.afterEach(async ({}, testInfo) => {
+  captured.afterStatus = (testInfo as any).status;
+  captured.afterError = (testInfo as any).error;
+});
+
+function myTestBody({ workerCtx }: any, testInfo: any) {
+  return (async () => {
+    await testInfo.attach('note', { body: 'hello-att', contentType: 'text/plain' });
+    captured.body = {
+      workerCtx,
+      fnMatches: testInfo.fn === myTestBody,
+      testId: testInfo.testId,
+      duration: testInfo.duration,
+      bodyStatus: testInfo.status,
+      bodyError: testInfo.error,
+      attachmentCount: testInfo.attachments.length,
+      firstAttachmentName: testInfo.attachments[0]?.name,
+      firstAttachmentContentType: testInfo.attachments[0]?.contentType,
+      firstAttachmentText: testInfo.attachments[0]?.body?.toString('utf8'),
+      projectTimeout: testInfo.project.timeout,
+    };
+  })();
+}
+
+test('full info parity', myTestBody);
+",
+    )
+    .await;
+
+    assert_eq!(collected.tests.len(), 1);
+    assert_eq!(collected.hooks.len(), 1);
+
+    let bridge = Arc::new(MiniBridge::default());
+    *bridge.test_id.lock().expect("lock") = Some("stable-test-id-42".into());
+    *bridge.duration_ms.lock().expect("lock") = 123;
+
+    let vm = session.vm_handle();
+    run_test(
+      &vm,
+      RunTestSpec {
+        test_idx: 0,
+        hooks_before: Vec::new(),
+        hooks_after: vec![0],
+        modifiers: Vec::new(),
+        source_label: "case.spec.ts".into(),
+      },
+      parity_world(),
+      Arc::clone(&bridge) as _,
+    )
+    .await
+    .expect("test succeeds");
+
+    let captured_json: String = crate::vm_with!(vm => |ctx| {
+      ctx.eval::<String, _>("JSON.stringify(globalThis.__captured)").expect("read captured")
+    })
+    .await
+    .expect("vm");
+    let captured: serde_json::Value = serde_json::from_str(&captured_json).expect("json");
+
+    assert_eq!(captured["body"]["workerCtx"], "ready");
+    assert_eq!(captured["body"]["fnMatches"], true);
+    assert_eq!(captured["body"]["testId"], "stable-test-id-42");
+    assert_eq!(captured["body"]["duration"], 123);
+    assert!(captured["body"]["bodyStatus"].is_null());
+    assert!(captured["body"]["bodyError"].is_null());
+    assert_eq!(captured["body"]["attachmentCount"], 1);
+    assert_eq!(captured["body"]["firstAttachmentName"], "note");
+    assert_eq!(captured["body"]["firstAttachmentContentType"], "text/plain");
+    assert_eq!(captured["body"]["firstAttachmentText"], "hello-att");
+    assert_eq!(captured["body"]["projectTimeout"], 45000);
+    assert_eq!(captured["afterStatus"], "passed");
+    assert!(captured["afterError"].is_null());
+    assert_eq!(captured["workerInfo"]["workerIndex"], 2);
+    assert_eq!(captured["workerInfo"]["parallelIndex"], 1);
+    assert_eq!(captured["workerInfo"]["projectName"], "chromium");
+    assert_eq!(captured["workerInfo"]["projectTimeout"], 45000);
+    assert_eq!(captured["workerInfo"]["hasConfig"], true);
+    assert_eq!(captured["workerInfo"]["configWorkers"], 4);
+    assert_eq!(captured["workerInfo"]["configRootDir"], "/repo/tests");
   }
 }
