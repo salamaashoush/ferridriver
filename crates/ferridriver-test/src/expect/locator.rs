@@ -227,6 +227,22 @@ async fn match_snapshot_impl(locator: &Locator, meta: SnapshotMeta<'_>, name: &s
   finish_snapshot_result(settled, &meta)
 }
 
+pub(crate) fn screenshot_format_extension(format: ferridriver::options::ScreenshotFormat) -> &'static str {
+  match format {
+    ferridriver::options::ScreenshotFormat::Png => ".png",
+    ferridriver::options::ScreenshotFormat::Jpeg => ".jpeg",
+    ferridriver::options::ScreenshotFormat::Webp => ".webp",
+  }
+}
+
+pub(crate) fn screenshot_format_from_path(path: &std::path::Path) -> Option<ferridriver::options::ScreenshotFormat> {
+  match crate::comparator::ImageFormat::from_path(path)? {
+    crate::comparator::ImageFormat::Png => Some(ferridriver::options::ScreenshotFormat::Png),
+    crate::comparator::ImageFormat::Jpeg => Some(ferridriver::options::ScreenshotFormat::Jpeg),
+    crate::comparator::ImageFormat::Webp => Some(ferridriver::options::ScreenshotFormat::Webp),
+  }
+}
+
 pub(super) async fn run_screenshot_matcher<F, Fut>(
   meta: SnapshotMeta<'_>,
   name: &str,
@@ -241,11 +257,21 @@ where
     let mut options = options.with_config_defaults(&info.expect.to_have_screenshot);
     options.ignore |= info.ignore_snapshots;
     let timeout = options.timeout.unwrap_or(meta.timeout);
-    let resolved = info.resolve_snapshot_paths(
+    let default_ext = options.r#type.map(screenshot_format_extension);
+    let snapshot_name = if name.is_empty() {
+      crate::snapshot_path::SnapshotName::Anonymous
+    } else {
+      crate::snapshot_path::SnapshotName::One(name.to_string())
+    };
+    let resolved = info.resolve_snapshot_paths_with_extension(
       crate::snapshot_path::SnapshotKind::Screenshot,
-      &crate::snapshot_path::SnapshotName::One(name.to_string()),
+      &snapshot_name,
       true,
+      default_ext,
     );
+    if options.r#type.is_none() {
+      options.r#type = screenshot_format_from_path(&resolved.absolute_snapshot_path);
+    }
     let paths = crate::snapshot::ScreenshotFiles::new(
       resolved.absolute_snapshot_path,
       &info.output_dir.join(&resolved.relative_output_path),
@@ -259,11 +285,15 @@ where
     settle_on_test_info(&info, judged)
   } else {
     // What the call did not set comes from `expect.toHaveScreenshot`.
-    let options = options.with_config_defaults(&crate::expect::current_expect_config().to_have_screenshot);
+    let mut options = options.with_config_defaults(&crate::expect::current_expect_config().to_have_screenshot);
     let timeout = options.timeout.unwrap_or(meta.timeout);
     let snap_dir = std::env::var("SNAPSHOT_DIR")
       .map_or_else(|_| std::path::PathBuf::from("__snapshots__"), std::path::PathBuf::from);
-    let paths = crate::snapshot::ScreenshotFiles::beside(&snap_dir, name);
+    let ext = options.r#type.map_or(".png", screenshot_format_extension);
+    let paths = crate::snapshot::ScreenshotFiles::beside_with_extension(&snap_dir, name, ext);
+    if options.r#type.is_none() {
+      options.r#type = screenshot_format_from_path(&paths.baseline);
+    }
     crate::snapshot::settle_outside_host(
       crate::snapshot::to_have_screenshot(
         &paths,
@@ -438,10 +468,12 @@ async fn capture_target(
     options.mask.iter().map(|sel| page_arc.locator(sel)).collect()
   };
   let style = (!style.is_empty()).then_some(style);
+  let format = options.r#type.unwrap_or_default();
   let shot = if let Some(locator) = locator {
     let opts = ferridriver::options::ElementScreenshotOptions {
       animations,
       caret,
+      format: options.r#type,
       mask,
       mask_color: options.mask_color.clone(),
       omit_background: options.omit_background,
@@ -460,6 +492,7 @@ async fn capture_target(
         width: c.width,
         height: c.height,
       }),
+      format: options.r#type,
       full_page: options.full_page,
       mask,
       mask_color: options.mask_color.clone(),
@@ -470,7 +503,7 @@ async fn capture_target(
     };
     page.screenshot().options(opts).await
   };
-  let png = shot.map_err(|e| TestFailure {
+  let bytes = shot.map_err(|e| TestFailure {
     message: format!("screenshot failed: {e}"),
     stack: None,
     diff: None,
@@ -479,22 +512,33 @@ async fn capture_target(
   })?;
 
   match (locator, options.clip) {
-    (Some(_), Some(clip)) => crop_png_to_clip(&png, &clip),
-    _ => Ok(png),
+    (Some(_), Some(clip)) => crop_image_to_clip(&bytes, &clip, format),
+    _ => Ok(bytes),
   }
 }
 
-fn crop_png_to_clip(png: &[u8], clip: &super::ScreenshotClip) -> Result<Vec<u8>, TestFailure> {
+fn crop_image_to_clip(
+  bytes: &[u8],
+  clip: &super::ScreenshotClip,
+  format: ferridriver::options::ScreenshotFormat,
+) -> Result<Vec<u8>, TestFailure> {
   use image::GenericImageView;
   use num_traits::ToPrimitive as _;
 
-  let img = image::load_from_memory_with_format(png, image::ImageFormat::Png).map_err(|e| TestFailure {
-    message: format!("toHaveScreenshot clip: failed to decode capture: {e}"),
-    stack: None,
-    diff: None,
-    screenshot: None,
-    error_context: None,
-  })?;
+  let image_format = match format {
+    ferridriver::options::ScreenshotFormat::Png => image::ImageFormat::Png,
+    ferridriver::options::ScreenshotFormat::Jpeg => image::ImageFormat::Jpeg,
+    ferridriver::options::ScreenshotFormat::Webp => image::ImageFormat::WebP,
+  };
+  let img = image::load_from_memory_with_format(bytes, image_format)
+    .or_else(|_| image::load_from_memory(bytes))
+    .map_err(|e| TestFailure {
+      message: format!("toHaveScreenshot clip: failed to decode capture: {e}"),
+      stack: None,
+      diff: None,
+      screenshot: None,
+      error_context: None,
+    })?;
   let (img_w, img_h) = img.dimensions();
   let clamp = |value: f64, limit: u32| value.max(0.0).min(f64::from(limit)).to_u32().unwrap_or(0);
   let x = clamp(clip.x, img_w);
@@ -514,15 +558,19 @@ fn crop_png_to_clip(png: &[u8], clip: &super::ScreenshotClip) -> Result<Vec<u8>,
   }
   let cropped = img.crop_imm(x, y, w, h);
   let mut out = Vec::new();
-  cropped
-    .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-    .map_err(|e| TestFailure {
-      message: format!("toHaveScreenshot clip: re-encode failed: {e}"),
-      stack: None,
-      diff: None,
-      screenshot: None,
-      error_context: None,
-    })?;
+  let encoded = match image_format {
+    image::ImageFormat::Jpeg => cropped
+      .to_rgb8()
+      .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Jpeg),
+    other => cropped.write_to(&mut std::io::Cursor::new(&mut out), other),
+  };
+  encoded.map_err(|e| TestFailure {
+    message: format!("toHaveScreenshot clip: re-encode failed: {e}"),
+    stack: None,
+    diff: None,
+    screenshot: None,
+    error_context: None,
+  })?;
   Ok(out)
 }
 
@@ -618,5 +666,109 @@ mod snapshot_info_tests {
     })
     .await
     .expect("ignore_snapshots should short-circuit before capture");
+  }
+
+  #[tokio::test]
+  async fn unnamed_screenshot_defaults_to_webp_when_type_is_webp() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let snap_dir = dir.path().join("snaps");
+    let out_dir = dir.path().join("out");
+
+    let mut info = crate::model::TestInfo::new_anonymous();
+    info.test_id.file = "example.rs".into();
+    info.test_id.name = "webp_hero".into();
+    info.title_path = vec!["webp_hero".into()];
+    info.snapshot_dir = snap_dir.clone();
+    info.output_dir = out_dir;
+    info.update_snapshots = crate::config::UpdateSnapshotsMode::All;
+    let info = Arc::new(info);
+
+    let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([20, 40, 60, 255]));
+    let mut webp = Vec::new();
+    img
+      .write_to(&mut std::io::Cursor::new(&mut webp), image::ImageFormat::WebP)
+      .expect("encode webp");
+
+    let capture_webp = webp.clone();
+    let seen_format = Arc::new(std::sync::Mutex::new(None));
+    let seen_format_clone = Arc::clone(&seen_format);
+    crate::with_current_test_info(Arc::clone(&info), async move {
+      run_screenshot_matcher(
+        test_meta(),
+        "",
+        ScreenshotMatcherOptions {
+          r#type: Some(ferridriver::options::ScreenshotFormat::Webp),
+          ..ScreenshotMatcherOptions::default()
+        },
+        move |opts| {
+          *seen_format_clone.lock().expect("lock") = opts.r#type;
+          let bytes = capture_webp.clone();
+          async move { Ok(bytes) }
+        },
+      )
+      .await
+    })
+    .await
+    .expect("webp write succeeds");
+
+    assert_eq!(
+      *seen_format.lock().expect("lock"),
+      Some(ferridriver::options::ScreenshotFormat::Webp)
+    );
+    let recorded = info.snapshots.lock().expect("snapshots lock");
+    assert_eq!(recorded.len(), 1);
+    assert!(
+      std::path::Path::new(&recorded[0].snapshot_path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("webp")),
+      "expected .webp baseline path, got {}",
+      recorded[0].snapshot_path
+    );
+  }
+
+  #[test]
+  fn crop_image_to_clip_reencodes_in_requested_format() {
+    let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([10, 200, 30, 255]));
+    let clip = super::super::ScreenshotClip {
+      x: 1.0,
+      y: 1.0,
+      width: 4.0,
+      height: 3.0,
+    };
+
+    for (fmt, img_fmt, magic) in [
+      (
+        ferridriver::options::ScreenshotFormat::Png,
+        image::ImageFormat::Png,
+        &[137u8, 80, 78, 71][..],
+      ),
+      (
+        ferridriver::options::ScreenshotFormat::Jpeg,
+        image::ImageFormat::Jpeg,
+        &[255u8, 216][..],
+      ),
+      (
+        ferridriver::options::ScreenshotFormat::Webp,
+        image::ImageFormat::WebP,
+        b"RIFF",
+      ),
+    ] {
+      let mut encoded = Vec::new();
+      if img_fmt == image::ImageFormat::Jpeg {
+        image::DynamicImage::ImageRgba8(img.clone())
+          .to_rgb8()
+          .write_to(&mut std::io::Cursor::new(&mut encoded), img_fmt)
+          .expect("encode");
+      } else {
+        img
+          .write_to(&mut std::io::Cursor::new(&mut encoded), img_fmt)
+          .expect("encode");
+      }
+      let cropped = crop_image_to_clip(&encoded, &clip, fmt).expect("crop");
+      assert!(cropped.starts_with(magic), "format {fmt:?} magic mismatch");
+      let decoded = image::load_from_memory_with_format(&cropped, img_fmt).expect("decode cropped");
+      assert_eq!(decoded.width(), 4);
+      assert_eq!(decoded.height(), 3);
+    }
   }
 }

@@ -333,3 +333,147 @@ async fn stalled_retry_capture_is_bounded_by_timeout() {
     started.elapsed()
   );
 }
+
+fn webp(width: u32, height: u32, paint: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+  let image = image::RgbaImage::from_fn(width, height, |x, y| image::Rgba(paint(x, y)));
+  let mut bytes = Vec::new();
+  image
+    .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::WebP)
+    .unwrap();
+  bytes
+}
+
+#[test]
+fn measure_images_no_diff_matches_counts_without_encoding_png() {
+  let base = solid(RED);
+  let quarter = png(10, 10, |x, y| if x < 5 && y < 5 { BLUE } else { RED });
+  let opts = ImageComparatorOptions::default();
+
+  let full = measure_images(ImageFormat::Png, &quarter, &base, &opts).unwrap();
+  let fast = crate::comparator::measure_images_no_diff(ImageFormat::Png, &quarter, &base, &opts).unwrap();
+
+  assert_eq!(fast.diff_pixels, full.diff_pixels);
+  assert_eq!(fast.total_pixels, full.total_pixels);
+  assert_eq!(fast.width, full.width);
+  assert_eq!(fast.height, full.height);
+  let full_m = full.mismatch.unwrap();
+  let fast_m = fast.mismatch.unwrap();
+  assert_eq!(fast_m.message, full_m.message);
+  assert!(!full_m.diff.is_empty(), "full measure_images encodes PNG diff");
+  assert!(fast_m.diff.is_empty(), "measure_images_no_diff skips PNG encoding");
+}
+
+#[tokio::test]
+async fn webp_baseline_match_and_mismatch_with_png_diff_attachment() {
+  let dir = scratch("webp");
+  let files = ScreenshotFiles::new(
+    dir.join("base/hero.webp"),
+    &dir.join("out/hero.webp"),
+    "hero.webp".into(),
+  );
+  let red_webp = webp(10, 10, |_, _| RED);
+  let blue_webp = webp(10, 10, |_, _| BLUE);
+  write_baseline(&files.baseline, &red_webp).unwrap();
+
+  let opts = ScreenshotMatcherOptions {
+    r#type: Some(ferridriver::options::ScreenshotFormat::Webp),
+    ..ScreenshotMatcherOptions::default()
+  };
+
+  let passed = judge_screenshot(
+    &files,
+    &opts,
+    UpdateSnapshotsMode::Missing,
+    false,
+    Duration::from_secs(5),
+    || {
+      let bytes = red_webp.clone();
+      async move { Ok(bytes) }
+    },
+  )
+  .await;
+  assert!(matches!(passed.result, Ok(None)));
+
+  let failed = judge_screenshot(
+    &files,
+    &opts,
+    UpdateSnapshotsMode::Missing,
+    false,
+    Duration::from_secs(5),
+    || {
+      let bytes = blue_webp.clone();
+      async move { Ok(bytes) }
+    },
+  )
+  .await;
+  assert!(failed.result.is_err());
+  assert_eq!(
+    names(&failed),
+    ["hero-expected.webp", "hero-actual.webp", "hero-diff.png"]
+  );
+  assert_eq!(failed.attachments[0].content_type, "image/webp");
+  assert_eq!(failed.attachments[1].content_type, "image/webp");
+  assert_eq!(failed.attachments[2].content_type, "image/png");
+  let diff_bytes = attached_bytes(&failed, "hero-diff.png");
+  assert!(
+    diff_bytes.starts_with(&[137, 80, 78, 71]),
+    "diff image must be valid PNG"
+  );
+}
+
+#[tokio::test]
+async fn retry_stabilization_defers_diff_until_final_failure_and_passes_cleanly_when_matched() {
+  let dir = scratch("stabilize");
+  let files = files(&dir);
+  let green: [u8; 4] = [0, 255, 0, 255];
+  write_baseline(&files.baseline, &solid(RED)).unwrap();
+
+  // First capture differs (BLUE), then stabilizes on RED -> passes cleanly!
+  let step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  let step_c = std::sync::Arc::clone(&step);
+  let passed = judge_screenshot(
+    &files,
+    &ScreenshotMatcherOptions::default(),
+    UpdateSnapshotsMode::None,
+    false,
+    Duration::from_secs(5),
+    move || {
+      let n = step_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+      async move { Ok(if n == 0 { solid(BLUE) } else { solid(RED) }) }
+    },
+  )
+  .await;
+  assert!(matches!(passed.result, Ok(None)));
+  assert_eq!(passed.comparison.as_ref().unwrap().diff_pixels, Some(0));
+
+  // Unstable sequence (alternating BLUE / GREEN) times out and produces final PNG diff.
+  let unstable_counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  let unstable_counter_ref = std::sync::Arc::clone(&unstable_counter);
+  let unstable = judge_screenshot(
+    &files,
+    &ScreenshotMatcherOptions::default(),
+    UpdateSnapshotsMode::None,
+    false,
+    Duration::from_millis(220),
+    move || {
+      let n = unstable_counter_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+      async move { Ok(if n.is_multiple_of(2) { solid(BLUE) } else { solid(green) }) }
+    },
+  )
+  .await;
+  let err = unstable.result.as_ref().unwrap_err();
+  assert!(
+    err
+      .message
+      .contains("Failed to take two consecutive stable screenshots."),
+    "{}",
+    err.message
+  );
+  assert!(
+    err
+      .screenshot
+      .as_deref()
+      .is_some_and(|b| b.starts_with(&[137, 80, 78, 71])),
+    "final timeout failure should still include a PNG diff"
+  );
+}

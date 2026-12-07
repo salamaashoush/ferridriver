@@ -223,36 +223,22 @@ impl TestRunner {
       },
     };
     let total_tests = planning.total_tests;
+    if total_tests == 0 && planning.matched_before_shard == 0 && !self.pass_with_no_tests() {
+      if let Some(mgr) = web_server_manager {
+        mgr.stop().await;
+      }
+      return Self::no_tests_found_summary(&bus);
+    }
 
     // ── Single aggregate run boundary ──
     let reporting_enabled = bus.has_subscribers();
-
-    // `workers` is the global concurrency budget; never launch more workers
-    // than tests across all projects in flight.
     let num_workers = self
       .config
       .worker_count()
       .min(u32::try_from(total_tests).unwrap_or(u32::MAX))
       .max(1);
     if reporting_enabled {
-      let project_plans: Vec<crate::reporter::api::ProjectPlan<'_>> = scheduled
-        .iter()
-        .filter_map(|idx| {
-          Some(crate::reporter::api::ProjectPlan {
-            name: projects[*idx].name.as_str(),
-            config: planning.merged.get(idx)?.as_ref(),
-            project: Some(&projects[*idx]),
-            plan: plans.get(idx)?,
-          })
-        })
-        .collect();
-      bus.emit(ReporterEvent::RunStarted {
-        total_tests,
-        num_workers,
-        metadata: with_shuffle_seed(self.config.metadata.clone(), self.overrides.shuffle.as_deref()),
-        start_time: std::time::SystemTime::now(),
-        preamble: Arc::new(crate::reporter::api::RunPreamble::build(&self.config, &project_plans)),
-      });
+      self.emit_projects_started(&bus, &projects, &scheduled, &planning, &plans, num_workers);
     }
     let run_start = Instant::now();
 
@@ -300,6 +286,35 @@ impl TestRunner {
     }
     agg.total = total_tests;
     agg
+  }
+
+  fn emit_projects_started(
+    &self,
+    bus: &EventBus,
+    projects: &[ProjectConfig],
+    scheduled: &[usize],
+    planning: &ProjectPlanning,
+    plans: &FxHashMap<usize, TestPlan>,
+    num_workers: u32,
+  ) {
+    let project_plans: Vec<crate::reporter::api::ProjectPlan<'_>> = scheduled
+      .iter()
+      .filter_map(|idx| {
+        Some(crate::reporter::api::ProjectPlan {
+          name: projects[*idx].name.as_str(),
+          config: planning.merged.get(idx)?.as_ref(),
+          project: Some(&projects[*idx]),
+          plan: plans.get(idx)?,
+        })
+      })
+      .collect();
+    bus.emit(ReporterEvent::RunStarted {
+      total_tests: planning.total_tests,
+      num_workers,
+      metadata: with_shuffle_seed(self.config.metadata.clone(), self.overrides.shuffle.as_deref()),
+      start_time: std::time::SystemTime::now(),
+      preamble: Arc::new(crate::reporter::api::RunPreamble::build(&self.config, &project_plans)),
+    });
   }
 
   /// The ready-set scheduler: spawn every dependency-ready project up to
@@ -534,6 +549,7 @@ impl TestRunner {
     let mut merged: FxHashMap<usize, Arc<TestConfig>> = FxHashMap::default();
     let mut plans: FxHashMap<usize, TestPlan> = FxHashMap::default();
     let mut total_tests = 0usize;
+    let mut matched_before_shard = 0usize;
     // A project others depend on runs whole, and only when one of them
     // has tests (see `dependents_of`); dependents are planned first.
     let dependents = dependents_of(projects, scheduled);
@@ -559,7 +575,7 @@ impl TestRunner {
         exempt.insert(idx);
         &exempt_runner
       };
-      filters.apply_run_filters(&mut p, &projects[idx].name)?;
+      let before_shard = filters.apply_run_filters(&mut p, &projects[idx].name)?;
       if !needed_by.is_empty()
         && needed_by
           .iter()
@@ -567,6 +583,8 @@ impl TestRunner {
       {
         p.suites.clear();
         p.total_tests = 0;
+      } else {
+        matched_before_shard += before_shard;
       }
       p.expand_repetitions(mc.repeat_each);
       if let Some(narrow) = hooks.narrow {
@@ -589,6 +607,7 @@ impl TestRunner {
       ProjectPlanning {
         merged,
         total_tests,
+        matched_before_shard,
         exempt,
         exempt_overrides,
       },
@@ -898,6 +917,9 @@ pub(super) fn wildcard_matches(pattern: &str, text: &str) -> bool {
 struct ProjectPlanning {
   merged: FxHashMap<usize, Arc<TestConfig>>,
   total_tests: usize,
+  /// Tests matching all non-shard filters across all scheduled projects,
+  /// before `--shard` slices them.
+  matched_before_shard: usize,
   /// Projects others depend on, which run whole: no file filters.
   exempt: rustc_hash::FxHashSet<usize>,
   exempt_overrides: CliOverrides,

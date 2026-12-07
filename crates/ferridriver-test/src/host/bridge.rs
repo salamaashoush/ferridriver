@@ -299,14 +299,23 @@ impl TestHostBridge for InfoBridge {
       // (`matchers/toMatchSnapshot.ts:121-127`), so a suite that sets a
       // threshold once in config gets it on every call that did not
       // name its own.
-      let opts = screenshot_options_from_json(&options, info.ignore_snapshots)?
+      let mut opts = screenshot_options_from_json(&options, info.ignore_snapshots)?
         .with_config_defaults(&info.expect.to_have_screenshot);
       // `timeout` on the call, else `expect.toHaveScreenshot.timeout`,
       // else the expect default — the window the capture retries in.
       let timeout = opts
         .timeout
         .unwrap_or_else(|| Duration::from_millis(info.expect.timeout_ms()));
-      let resolved = info.resolve_snapshot_paths(crate::snapshot_path::SnapshotKind::Screenshot, &name, true);
+      let default_ext = opts.r#type.map(crate::expect::locator::screenshot_format_extension);
+      let resolved = info.resolve_snapshot_paths_with_extension(
+        crate::snapshot_path::SnapshotKind::Screenshot,
+        &name,
+        true,
+        default_ext,
+      );
+      if opts.r#type.is_none() {
+        opts.r#type = crate::expect::locator::screenshot_format_from_path(&resolved.absolute_snapshot_path);
+      }
       let paths = crate::snapshot::ScreenshotFiles::new(
         resolved.absolute_snapshot_path,
         &info.output_dir.join(&resolved.relative_output_path),
@@ -407,6 +416,16 @@ fn screenshot_options_from_json(
     .map(|name| name.parse())
     .transpose()?
     .unwrap_or_default();
+  let r#type = s("type")
+    .map(|name| match name.as_str() {
+      "png" => Ok(ferridriver::options::ScreenshotFormat::Png),
+      "jpeg" => Ok(ferridriver::options::ScreenshotFormat::Jpeg),
+      "webp" => Ok(ferridriver::options::ScreenshotFormat::Webp),
+      other => Err(format!(
+        "Invalid screenshot type \"{other}\": expected \"png\", \"jpeg\", or \"webp\""
+      )),
+    })
+    .transpose()?;
   Ok(crate::expect::ScreenshotMatcherOptions {
     threshold: f("threshold"),
     max_diff_pixels: v.get("maxDiffPixels").and_then(serde_json::Value::as_u64),
@@ -416,6 +435,7 @@ fn screenshot_options_from_json(
     animations: s("animations"),
     caret: s("caret"),
     scale: s("scale"),
+    r#type,
     style_path: match v.get("stylePath") {
       Some(serde_json::Value::String(one)) => vec![std::path::PathBuf::from(one)],
       Some(serde_json::Value::Array(many)) => many

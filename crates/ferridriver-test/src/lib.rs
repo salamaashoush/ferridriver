@@ -48,6 +48,7 @@ pub mod identity;
 #[cfg(feature = "watch-ui")]
 pub mod interactive;
 pub mod listing;
+pub mod locks;
 pub mod logging;
 pub mod model;
 pub mod reporter;
@@ -82,7 +83,7 @@ pub mod watch;
 pub mod worker;
 
 // -- Shared core modules re-exported from ferrijs-test --
-pub use ferrijs_test::{artifacts, exit, fixture_graph, git_info, locks, retry, snapshot_path, snapshot_record};
+pub use ferrijs_test::{artifacts, exit, fixture_graph, git_info, retry, snapshot_path, snapshot_record};
 
 // -- Re-exports --
 pub use app::{AppServer, Harness, ShutdownSignal};

@@ -726,12 +726,26 @@ impl TestRunner {
     self.execute_with_summary(plan, event_bus).await.exit_code
   }
 
-  /// Narrow `plan` by what the command line and the config asked for
-  /// (test ids, locations, shard, grep, tag), with ids computed under
-  /// `project`. Applied by every `execute`, and by the multi-project
-  /// orchestrator when it counts the run — a total that ignored `--grep`
-  /// reported more tests than ever ran.
-  fn apply_run_filters(&self, plan: &mut TestPlan, project: &str) -> Result<(), String> {
+  pub(super) fn no_tests_found_summary(event_bus: &EventBus) -> ExecuteSummary {
+    eprintln!("Error: No tests found");
+    if event_bus.has_subscribers() {
+      event_bus.emit(ReporterEvent::RunError {
+        error: Box::new(crate::model::TestFailure::msg("No tests found")),
+      });
+    }
+    ExecuteSummary {
+      exit_code: exit::FAILED,
+      ..Default::default()
+    }
+  }
+
+  fn pass_with_no_tests(&self) -> bool {
+    self.config.pass_with_no_tests || self.overrides.pass_with_no_tests
+  }
+
+  /// Apply every filter except `--shard` (test ids, positional files,
+  /// locations, grep, tag, ignored).
+  fn apply_non_shard_filters(&self, plan: &mut TestPlan, project: &str) {
     if !self.overrides.test_ids.is_empty() {
       crate::discovery::filter_by_test_ids(plan, project, &self.overrides.test_ids);
     }
@@ -744,17 +758,6 @@ impl TestRunner {
     }
     if !self.overrides.locations.is_empty() {
       crate::discovery::filter_by_locations(plan, &self.overrides.locations);
-    }
-    if let Some(shard_arg) = &self.overrides.shard {
-      shard::filter_by_shard(
-        plan,
-        &crate::model::ShardInfo {
-          current: shard_arg.current,
-          total: shard_arg.total,
-        },
-        project,
-        self.overrides.shard_assignment.as_ref(),
-      )?;
     }
     // Apply grep: CLI overrides take precedence, then config-level grep.
     let grep = self.overrides.grep.as_ref().or(self.config.config_grep.as_ref());
@@ -775,22 +778,50 @@ impl TestRunner {
     if self.ignored_mode == IgnoredMode::OnlyIgnored {
       crate::discovery::filter_by_ignored(plan);
     }
+  }
+
+  fn apply_shard_filter(&self, plan: &mut TestPlan, project: &str) -> Result<(), String> {
+    if let Some(shard_arg) = &self.overrides.shard {
+      shard::filter_by_shard(
+        plan,
+        &crate::model::ShardInfo {
+          current: shard_arg.current,
+          total: shard_arg.total,
+        },
+        project,
+        self.overrides.shard_assignment.as_ref(),
+      )?;
+    }
     Ok(())
   }
 
+  /// Narrow `plan` by what the command line and the config asked for
+  /// (test ids, locations, grep, tag, then shard), with ids computed under
+  /// `project`. Returns the number of matched tests BEFORE sharding so a
+  /// sharded run can tell "0 tests matched across all shards" apart from
+  /// "this specific shard received 0 tests".
+  fn apply_run_filters(&self, plan: &mut TestPlan, project: &str) -> Result<usize, String> {
+    self.apply_non_shard_filters(plan, project);
+    let matched_before_shard = plan.total_tests;
+    self.apply_shard_filter(plan, project)?;
+    Ok(matched_before_shard)
+  }
+
   /// Everything that decides which tests of `plan` run, in the order
-  /// `execute` applies it: the run filters, `repeatEach`, `.only` and
-  /// `--last-failed`. `--list` goes through exactly this, so what it
-  /// prints is what a run with the same flags executes.
-  fn select_tests(&self, plan: &mut TestPlan, project: &str) -> Result<(), String> {
-    self.apply_run_filters(plan, project)?;
-    plan.expand_repetitions(self.config.repeat_each);
+  /// `execute` applies it: the non-shard run filters, `.only`,
+  /// `--last-failed`, then `--shard` and `repeatEach`. Returns the number
+  /// of matched tests before sharding.
+  fn select_tests(&self, plan: &mut TestPlan, project: &str) -> Result<usize, String> {
+    self.apply_non_shard_filters(plan, project);
     crate::discovery::filter_by_only(plan);
     if self.overrides.last_failed {
       let rerun_path = self.config.output_dir.join("@rerun.txt");
       crate::discovery::filter_by_rerun(plan, &rerun_path);
     }
-    Ok(())
+    let matched_before_shard = plan.total_tests;
+    self.apply_shard_filter(plan, project)?;
+    plan.expand_repetitions(self.config.repeat_each);
+    Ok(matched_before_shard)
   }
 
   /// Core execution engine, returning the full per-run tally. `execute()` is
@@ -799,18 +830,23 @@ impl TestRunner {
   #[tracing::instrument(skip_all, fields(workers = self.config.worker_count(), tests = plan.total_tests))]
   pub async fn execute_with_summary(&self, mut plan: TestPlan, event_bus: EventBus) -> ExecuteSummary {
     let project = self.config.name.clone().unwrap_or_default();
-    if let Err(summary) = self.prepare_plan(&mut plan, &project) {
-      return summary;
-    }
+    let matched_before_shard = match self.prepare_plan(&mut plan, &project) {
+      Ok(matched) => matched,
+      Err(summary) => return summary,
+    };
 
     let total_tests = plan.total_tests;
     tracing::debug!(
       target: "ferridriver::runner",
       total_tests,
+      matched_before_shard,
       suites = plan.suites.len(),
       "test plan after filtering",
     );
     if total_tests == 0 {
+      if matched_before_shard == 0 && !self.pass_with_no_tests() && !self.suppress_run_boundary {
+        return Self::no_tests_found_summary(&event_bus);
+      }
       tracing::info!(target: "ferridriver::runner", "no tests found");
       return ExecuteSummary::default();
     }
@@ -1030,7 +1066,7 @@ impl TestRunner {
   ///
   /// Returns the summary of a run that cannot start: a filter that does
   /// not apply, or an `.only` that `--forbid-only` refuses.
-  fn prepare_plan(&self, plan: &mut TestPlan, project: &str) -> Result<(), ExecuteSummary> {
+  fn prepare_plan(&self, plan: &mut TestPlan, project: &str) -> Result<usize, ExecuteSummary> {
     let refused = |exit_code| ExecuteSummary {
       exit_code,
       ..Default::default()
@@ -1048,10 +1084,13 @@ impl TestRunner {
       }
     }
 
-    if let Err(message) = self.select_tests(plan, project) {
-      eprintln!("Error: {message}");
-      return Err(refused(exit::USAGE));
-    }
+    let matched_before_shard = match self.select_tests(plan, project) {
+      Ok(matched) => matched,
+      Err(message) => {
+        eprintln!("Error: {message}");
+        return Err(refused(exit::USAGE));
+      },
+    };
 
     // ── preserve_output: "never" — wipe output_dir at run start ──
     if self.config.preserve_output == "never" && !self.suppress_run_boundary {
@@ -1066,7 +1105,7 @@ impl TestRunner {
     if !self.suppress_run_boundary {
       crate::artifacts::sweep(&self.config.output_dir);
     }
-    Ok(())
+    Ok(matched_before_shard)
   }
 
   /// Validate the fixture graph the run's tests will resolve against.

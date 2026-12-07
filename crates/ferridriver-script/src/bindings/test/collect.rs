@@ -153,6 +153,7 @@ fn mode_str(mode: Option<CollectedSuiteMode>) -> Option<String> {
     match m {
       CollectedSuiteMode::Serial => "serial",
       CollectedSuiteMode::Parallel => "parallel",
+      CollectedSuiteMode::Default => "default",
     }
     .to_string()
   })

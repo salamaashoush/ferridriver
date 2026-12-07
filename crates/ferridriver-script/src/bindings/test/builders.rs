@@ -70,6 +70,8 @@ pub(super) fn make_test_object<'js>(ctx: &Ctx<'js>, fixture_set: usize) -> rquic
 
   obj.set("info", make_info_fn(ctx)?)?;
 
+  obj.set("abort", make_abort_fn(ctx)?)?;
+
   obj.set("step", make_step_fn(ctx)?)?;
 
   obj.set("extend", make_extend_fn(ctx, set)?)?;
@@ -193,6 +195,58 @@ pub(super) fn make_info_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js
       .restore(&ctx)
       .map_err(|e| throw_script_error(&ctx, &ScriptError::internal(e.to_string())))
   })
+}
+
+/// `test.abort(message?)`: immediately aborts the currently running test from
+/// a test body, fixture, hook, or async callback (such as a route handler)
+/// with an explicit error message.
+pub(super) fn make_abort_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+  Function::new(
+    ctx.clone(),
+    |ctx: Ctx<'js>, message: rquickjs::function::Opt<Value<'js>>| -> rquickjs::Result<()> {
+      let msg = match message.0 {
+        None => "Test aborted".to_string(),
+        Some(v) if v.is_undefined() || v.is_null() => "Test aborted".to_string(),
+        Some(v) => {
+          let text = if let Some(s) = v.as_string() {
+            s.to_string()?
+          } else {
+            ctx
+              .globals()
+              .get::<_, Function<'js>>("String")?
+              .call::<_, String>((v,))?
+          };
+          if text.is_empty() {
+            "Test aborted".to_string()
+          } else {
+            text
+          }
+        },
+      };
+      let aborted = with_test_registry(&ctx, |r| {
+        let Some(current) = r.current.as_ref() else {
+          return false;
+        };
+        current.abort_tx.send_if_modified(|slot| {
+          if slot.is_none() {
+            *slot = Some(msg.clone());
+            true
+          } else {
+            false
+          }
+        });
+        true
+      })
+      .map_err(|e| throw_script_error(&ctx, &e))?;
+      if !aborted {
+        return Err(throw_script_error(
+          &ctx,
+          &ScriptError::internal("test.abort() can only be called while a test is running".to_string()),
+        ));
+      }
+      Err(crate::bindings::convert::throw_named(&ctx, "Error", msg))
+    },
+  )
 }
 
 /// `test.extend(fixtures)`: a new test object over a widened fixture set.
@@ -411,7 +465,7 @@ pub(super) fn make_describe_configure_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Resul
         Ok(m) => Some(match m.as_str() {
           "serial" => CollectedSuiteMode::Serial,
           "parallel" => CollectedSuiteMode::Parallel,
-          "default" => return Ok(()),
+          "default" => CollectedSuiteMode::Default,
           other => {
             return Err(throw_script_error(
               &ctx,

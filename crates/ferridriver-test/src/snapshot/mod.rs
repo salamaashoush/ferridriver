@@ -149,7 +149,16 @@ impl<'a> Report<'a> {
       tracing::warn!(target: "ferridriver::snapshot", "could not write {}: {e}", path.display());
       return;
     }
-    let name = crate::snapshot_path::add_suffix_to_file_path(&self.files.name, suffix);
+    let name = match evidence {
+      Evidence::Diff => {
+        let with_suffix = crate::snapshot_path::add_suffix_to_file_path(&self.files.name, suffix);
+        Path::new(&with_suffix)
+          .with_extension("png")
+          .to_string_lossy()
+          .into_owned()
+      },
+      _ => crate::snapshot_path::add_suffix_to_file_path(&self.files.name, suffix),
+    };
     let slot = match evidence {
       Evidence::Expected => &mut self.record.expected,
       Evidence::Previous => &mut self.record.previous,
@@ -157,9 +166,13 @@ impl<'a> Report<'a> {
       Evidence::Diff => &mut self.record.diff,
     };
     *slot = Some(name.clone());
+    let content_type = match evidence {
+      Evidence::Diff => "image/png",
+      _ => mime_type(&self.files.baseline),
+    };
     self.attachments.push(Attachment {
       name,
-      content_type: mime_type(&self.files.baseline).to_string(),
+      content_type: content_type.to_string(),
       body: AttachmentBody::Path(path.clone()),
       step_id: None,
     });

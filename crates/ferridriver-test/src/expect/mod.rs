@@ -74,6 +74,8 @@ pub struct ScreenshotMatcherOptions {
   pub animations: Option<String>,
   pub caret: Option<String>,
   pub scale: Option<String>,
+  /// Image format for captured screenshots (`"png" | "jpeg" | "webp"`).
+  pub r#type: Option<ferridriver::options::ScreenshotFormat>,
   /// Playwright spells it `string | string[]`; empty means unset.
   pub style_path: Vec<std::path::PathBuf>,
   pub clip: Option<ScreenshotClip>,
@@ -116,6 +118,13 @@ impl ScreenshotMatcherOptions {
     }
     if self.scale.is_none() {
       self.scale.clone_from(&cfg.scale);
+    }
+    if self.r#type.is_none() {
+      self.r#type = cfg.r#type.map(|t| match t {
+        ferridriver_config::test::ScreenshotFormat::Png => ferridriver::options::ScreenshotFormat::Png,
+        ferridriver_config::test::ScreenshotFormat::Jpeg => ferridriver::options::ScreenshotFormat::Jpeg,
+        ferridriver_config::test::ScreenshotFormat::Webp => ferridriver::options::ScreenshotFormat::Webp,
+      });
     }
     if self.style_path.is_empty()
       && let Some(style) = &cfg.style_path
