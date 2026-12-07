@@ -659,9 +659,7 @@ async fn three_projects_with_use_browser_name_resolve_and_execute_distinctly() {
 
   // 3. Executing the multi-project plan schedules and runs all 3 projects, not just the first.
   let bus = EventBusBuilder::new().build();
-  let summary = runner
-    .execute_projects_with_summary(plan, bus, super::ProjectHooks::default())
-    .await;
+  let summary = Box::pin(runner.execute_projects_with_summary(plan, bus, super::ProjectHooks::default())).await;
   assert_eq!(summary.exit_code, 0);
   assert_eq!(summary.total, 3);
   assert_eq!(summary.passed, 3);
@@ -824,24 +822,22 @@ async fn multi_project_sharded_run_fails_only_when_zero_tests_match_before_shard
     ..CliOverrides::default()
   };
   let runner = TestRunner::new(mp_cfg.clone(), mp_ov.clone());
-  let summary = runner
-    .execute_projects_with_summary(
-      two_tests.clone(),
-      EventBusBuilder::new().build(),
-      super::ProjectHooks::default(),
-    )
-    .await;
+  let summary = Box::pin(runner.execute_projects_with_summary(
+    two_tests.clone(),
+    EventBusBuilder::new().build(),
+    super::ProjectHooks::default(),
+  ))
+  .await;
   assert_eq!(summary.exit_code, 1);
 
   mp_ov.pass_with_no_tests = true;
   let runner = TestRunner::new(mp_cfg.clone(), mp_ov);
-  let summary = runner
-    .execute_projects_with_summary(
-      two_tests.clone(),
-      EventBusBuilder::new().build(),
-      super::ProjectHooks::default(),
-    )
-    .await;
+  let summary = Box::pin(runner.execute_projects_with_summary(
+    two_tests.clone(),
+    EventBusBuilder::new().build(),
+    super::ProjectHooks::default(),
+  ))
+  .await;
   assert_eq!(summary.exit_code, 0);
 
   let mut mp_empty_shards = 0usize;
@@ -851,13 +847,12 @@ async fn multi_project_sharded_run_fails_only_when_zero_tests_match_before_shard
       ..CliOverrides::default()
     };
     let runner = TestRunner::new(mp_cfg.clone(), ov);
-    let summary = runner
-      .execute_projects_with_summary(
-        two_tests.clone(),
-        EventBusBuilder::new().build(),
-        super::ProjectHooks::default(),
-      )
-      .await;
+    let summary = Box::pin(runner.execute_projects_with_summary(
+      two_tests.clone(),
+      EventBusBuilder::new().build(),
+      super::ProjectHooks::default(),
+    ))
+    .await;
     assert_eq!(summary.exit_code, 0, "multi-project shard {current}/4 should exit 0");
     if summary.total == 0 {
       mp_empty_shards += 1;

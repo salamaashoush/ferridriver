@@ -342,7 +342,7 @@ fn browser_type_for(kind: BrowserKind) -> BrowserType {
 fn sample_descendant_rss_mb() -> Option<u64> {
   #[cfg(target_os = "linux")]
   {
-    linux_descendant_rss_mb(std::process::id())
+    Some(linux_descendant_rss_mb(std::process::id()))
   }
   #[cfg(target_os = "macos")]
   {
@@ -355,7 +355,7 @@ fn sample_descendant_rss_mb() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_descendant_rss_mb(root_pid: u32) -> Option<u64> {
+fn linux_descendant_rss_mb(root_pid: u32) -> u64 {
   let mut queue = vec![root_pid];
   let mut descendants = Vec::new();
   let mut visited = rustc_hash::FxHashSet::default();
@@ -383,7 +383,7 @@ fn linux_descendant_rss_mb(root_pid: u32) -> Option<u64> {
   }
 
   if descendants.is_empty() {
-    return Some(0);
+    return 0;
   }
 
   let mut total_kib = 0u64;
@@ -401,7 +401,7 @@ fn linux_descendant_rss_mb(root_pid: u32) -> Option<u64> {
       }
     }
   }
-  Some(total_kib / 1024)
+  total_kib / 1024
 }
 
 #[cfg(target_os = "macos")]
