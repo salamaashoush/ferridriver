@@ -437,3 +437,14 @@ html.dark .fd-diagram-canvas {
     transparent 1px
   );
 }
+
+/* Embedded UI & TUI screenshots in docs */
+.rp-doc img[src*="/screenshots/"] {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 10px;
+  border: 1px solid var(--fd-border-strong);
+  box-shadow: var(--fd-shadow-md);
+  margin: 14px 0;
+}

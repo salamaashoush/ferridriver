@@ -484,10 +484,14 @@ key list.
 
 ## UI mode
 
-`ferridriver rust-test --ui` serves the same localhost web app as
-`ferridriver test --ui` and `ferridriver bdd --ui`: a live test tree, streamed
-results, and the embedded Playwright trace viewer as the detail pane (traces
-are forced on, so every finished test gets one).
+`ferridriver rust-test --ui` serves the same localhost test workbench as
+`ferridriver test --ui` and `ferridriver bdd --ui`: a live test tree with
+filtering and sorting, `Inspector` (`Trace`, `Steps` waterfall, `Errors` with
+unified diff, ARIA `errorContext`, and `Copy AI Prompt`, `Snapshots` with
+Side-by-side / Slider / Diff / Onion skin and a 1:1 pixel zoom + loupe
+lightbox, `Attachments`, `Output`), `Speedboard`, `Timeline`, Dark/Light
+themes, and the embedded trace viewer (traces are forced on, so every finished
+test gets one).
 
 ```sh
 ferridriver rust-test --ui -p my-e2e-package --test e2e --headless

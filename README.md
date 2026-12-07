@@ -426,6 +426,40 @@ error, `3` interrupted by SIGINT or SIGTERM (tests in flight finish and
 report first), `4` infrastructure failure (a browser that did not launch,
 a worker that crashed, a web server that did not start).
 
+### Interactive UI mode, watch TUI & HTML report
+
+Ferridriver bundles three unified, offline-ready test inspection interfaces
+straight inside the CLI binary — sharing Dark / Light themes, `Speedboard`,
+parallel worker `Timeline`, visual snapshot comparisons (`Side by side`,
+`Slider`, `Diff`, `Onion skin`), a **1:1 pixel zoom & pan lightbox** (with
+nearest-neighbor pixelation, 1px pixel grid, and live `(x, y)` + `#hex`
+pixel loupe), and one-click **Copy AI Prompt**:
+
+```bash
+ferridriver test --ui              # Localhost Web UI workbench (Inspector, Speedboard, Timeline, Traces)
+ferridriver rust-test --ui         # Same Web UI workbench streaming live from cargo test
+ferridriver test --watch           # Split-pane Ratatui Watch TUI workbench
+ferridriver test --reporter html   # Self-contained report.html with 1:1 zoom, Speedboard & Timeline
+```
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./site/docs/public/screenshots/webui-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="./site/docs/public/screenshots/webui-light.png" />
+  <img alt="Ferridriver Web UI Mode — Inspector, Errors, Diff, and ARIA Snapshot" src="./site/docs/public/screenshots/webui-dark.png" />
+</picture>
+
+<picture>
+  <img alt="1:1 Pixel Zoom Lightbox at 400% with 1px Pixel Grid and Live Pixel Loupe" src="./site/docs/public/screenshots/lightbox-pixel-grid.png" />
+</picture>
+
+<picture>
+  <img alt="Ferridriver Watch TUI — Split-Pane Terminal Workbench" src="./site/docs/public/screenshots/watch-tui.png" />
+</picture>
+
+See [UI mode & watch TUI](https://salamaashoush.github.io/ferridriver/test-runner/ui-mode)
+and [Reporters](https://salamaashoush.github.io/ferridriver/test-runner/reporters#html)
+for keyboard shortcuts, Speedboard, Timeline, and configuration options.
+
 ## MCP server
 
 Scripting-focused MCP server for AI agent browser automation. Works with

@@ -1,0 +1,127 @@
+---
+title: UI mode & watch TUI
+description: Interactive localhost Web UI workbench (--ui) and split-pane terminal watch TUI (--watch) with Speedboard, worker Timeline, visual diffing, 1:1 pixel zoom loupe, and embedded traces.
+---
+
+import { Tab, Tabs } from '@rspress/core/theme';
+
+# UI mode & watch TUI
+
+Ferridriver ships two interactive test workbenches compiled straight into the CLI binary — with zero external server dependencies and offline operation:
+
+- **Web UI mode (`--ui`)** — a localhost web workbench with live WebSocket streaming, `Inspector`, `Speedboard`, and `Timeline` views, embedded trace viewer, visual snapshot diffing with a **1:1 pixel zoom & loupe lightbox**, and Dark / Light / Auto themes.
+- **Watch TUI (`--watch`)** — a responsive split-pane Ratatui terminal workbench with live step progress, syntax-colored diffs, single-test re-runs, and status filtering when attached to a TTY.
+
+Both work identically across TypeScript specs (`ferridriver test`), Rust `#[ferritest]` harnesses (`ferridriver rust-test`), and Gherkin suites (`ferridriver bdd`).
+
+## Launching UI mode
+
+```bash
+# TypeScript / JS specs
+ferridriver test --ui
+
+# Pin a specific localhost port
+ferridriver test --ui --ui-port 9323
+
+# Rust #[ferritest] integration tests (streams over a local Unix socket)
+ferridriver rust-test --test e2e --ui
+
+# Gherkin / BDD feature files
+ferridriver bdd --ui
+```
+
+<Tabs groupId="ui-theme">
+  <Tab label="Dark theme">
+
+![Ferridriver Web UI Mode — Dark Theme Inspector](/screenshots/webui-dark.png)
+
+  </Tab>
+  <Tab label="Light theme">
+
+![Ferridriver Web UI Mode — Light Theme Inspector](/screenshots/webui-light.png)
+
+  </Tab>
+</Tabs>
+
+## Web UI workbench views
+
+Switch between the three top-level views from the header or with keys `1`, `2`, and `3`:
+
+### 1. Inspector (`1`)
+
+The sidebar displays your discovered file suites with rollup status mini-bars, live pass/fail/flaky/skipped counts, segmented run progress, live elapsed timer, search (`/`), status chips, project selector, sort order (`Tree order`, `Slowest`, `Failed first`, `Name`), `@tag` pills, expand/collapse all, and one-click `Run all`, `Run failed`, `Stop`, and `Clear` controls.
+
+Selecting any test opens a 6-tab detail inspector:
+
+- **Trace / Trace (live):** Persistent embedded trace viewer (`trace.zip`) showing DOM snapshots, actions, network requests, console logs, and timeline filmstrip.
+- **Steps:** Nested step tree with proportional duration waterfall bars, paperclip attachment badges, and live step search.
+- **Errors:** Syntax-colored unified diffs, stack traces, collapsible ARIA `errorContext` page snapshots, and one-click **Copy AI Prompt** (copies structured Markdown error + diff + ARIA context for coding agents).
+- **Snapshots:** Interactive **Visual comparisons** (`Side by side`, `Slider`, `Diff`, and `Onion skin`) with pixel diff ratios and `Zoom / 1:1` triggers.
+- **Attachments:** Image thumbnails (with 1:1 lightbox zoom), inline video playback, and downloadable artifacts.
+- **Output:** Streamed `stdout` and `stderr` with one-click copy.
+
+![Web UI Mode — Visual Snapshots Comparison Tab](/screenshots/webui-snapshots.png)
+
+### 2. Speedboard (`2`)
+
+Ranks every executed test slowest-first alongside run totals, median (`P50`), `P95`, and slowest-test summary cards. Click any row to jump directly to that test in the Inspector.
+
+![Web UI Mode — Speedboard View](/screenshots/webui-speedboard.png)
+
+### 3. Timeline (`3`)
+
+Visualizes parallel execution across worker Gantt lanes (`Worker 0..N`), including retries and flaky attempts, with hover tooltips and click-to-jump back to the exact attempt.
+
+![Web UI Mode — Parallel Worker Timeline](/screenshots/webui-timeline.png)
+
+## 1:1 pixel zoom, pixel grid & live loupe
+
+Click **Zoom / 1:1** on any visual comparison or image attachment (in either **Web UI mode** or the **[HTML report](/test-runner/reporters#html)**) to open the full-screen pixel-inspection lightbox:
+
+- **True 1:1 native pixels** (`1` key or `1:1` button) plus **Fit to screen** (`0` key or double-click) and smooth wheel-to-cursor zoom from `25%` to `800%`.
+- **Nearest-neighbor pixelation** (`image-rendering: pixelated`) automatically engages at `>= 200%` zoom so individual pixels stay razor-sharp.
+- **1px Pixel Grid** auto-enables at `>= 400%` zoom (toggle anytime with `g` or the **Grid** button), aligned to exact image pixel boundaries.
+- **Live Pixel Loupe** tracks cursor coordinates `(x, y)` and displays a color swatch with `#rrggbb` hex readout — sampling the active side of the `Slider` split or the blended color in `Onion` mode.
+- Switch cleanly between **Expected**, **Actual**, **Diff**, **Slider**, and **Onion** without losing your zoom or pan position.
+
+![1:1 Pixel Zoom Lightbox at 400% with 1px Pixel Grid and Live Pixel Loupe](/screenshots/lightbox-pixel-grid.png)
+
+## Keyboard shortcuts (Web UI & HTML report)
+
+Press `?` anywhere inside Web UI mode or an HTML report to open the shortcuts overlay:
+
+| Key | Action |
+|---|---|
+| `1` / `2` / `3` | Switch top-level view (`Inspector` or `Tests` / `Speedboard` / `Timeline`) |
+| `/` | Focus search input (`Esc` clears and blurs) |
+| `j` / `k` or `↓` / `↑` | Navigate tests |
+| `n` / `N` | Jump to next / previous failure |
+| `+` / `-` | Zoom in / out (when Lightbox is open) |
+| `0` / `1` | Fit to viewport / 1:1 native pixels (Lightbox) |
+| `g` | Toggle 1px pixel grid overlay (Lightbox) |
+| `?` | Toggle keyboard shortcuts modal |
+| `Esc` | Close Lightbox or modal / clear search |
+
+## Watch mode TUI (`--watch`)
+
+When you prefer staying in the terminal, `--watch` launches a responsive split-pane Ratatui workbench (`45%` Tests List / `55%` Test Inspector at `width >= 100`, collapsing cleanly into a toggleable single-pane view on narrow terminals):
+
+```bash
+ferridriver test --watch
+ferridriver rust-test --test e2e --watch
+ferridriver bdd --watch
+```
+
+![Ferridriver Watch TUI — Split-Pane Terminal Workbench](/screenshots/watch-tui.png)
+
+- **Live telemetry header:** Animated braille spinner, elapsed run timer, color-coded pass-rate badge, status counts, active sort/filter chips, and a segmented multi-color progress bar.
+- **Tabbed Test Inspector:** `[1] Steps` (with inline duration bars), `[2] Error & Diff` (syntax-colored unified diff + stack trace), `[3] Output` (`stdout`/`stderr`), and `[4] Attachments` (with `ferridriver trace view` command hints). Automatically opens `Error & Diff` when a failing test is selected.
+- **Interactive keys:** `Enter` runs the selected test, `a` runs all, `f` runs failed, `j`/`k` navigates, `n`/`N` jumps between failures, `v` cycles status filter chips, `s` cycles sort order, `/` sets a grep filter, `1`–`4` switches inspector tabs, `Tab` toggles pane focus, `?` opens help, and `q` quits.
+
+## Built for large suites
+
+All three surfaces are engineered to stay responsive on 1,000+ test runs:
+
+- **Web UI mode** coalesces live WebSocket event bursts via `requestAnimationFrame` dirty flags, maintains `O(1)` row/suite DOM lookup caches, pre-indexes lowercased search haystacks, and uses CSS `content-visibility: auto` on test and Speedboard rows.
+- **HTML report** uses single-pass filtering and chip counting, pre-indexed search/worker metadata, lazy-mounted test card bodies, `content-visibility: auto`, and shareable URL hash state (`#view=speedboard&status=failed`).
+- **Watch TUI** indexes tests in `O(1)` via `FxHashMap`, caches filtered/sorted indices with zero-allocation ASCII sorting, and batch-drains queued worker messages before redrawing.
