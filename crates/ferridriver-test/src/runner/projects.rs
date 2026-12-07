@@ -511,6 +511,7 @@ impl TestRunner {
         tracing::error!(target: "ferridriver::runner", "webServer start failed: {e}");
         bus.emit(ReporterEvent::RunError {
           error: Box::new(crate::model::TestFailure::msg(format!("webServer start failed: {e}"))),
+          worker_info: None,
         });
         bus.emit(ReporterEvent::RunFinished {
           total: 0,

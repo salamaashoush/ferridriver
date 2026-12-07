@@ -84,7 +84,7 @@ impl Reporter for FailuresReporter {
           self.out.write(&format!("{msg}\n"));
         }
       },
-      ReporterEvent::RunError { error } => {
+      ReporterEvent::RunError { error, .. } => {
         self
           .out
           .write(&format!("\n{}\n", screen.red(&base::format_error(screen, error))));

@@ -178,7 +178,7 @@ impl Reporter for TerminalReporter {
         ));
       },
 
-      ReporterEvent::RunError { error } => {
+      ReporterEvent::RunError { error, .. } => {
         let mut out = String::new();
         let _ = writeln!(out, "\n{}", screen.red(&base::format_error(screen, error)));
         self.out.write(&out);
@@ -481,6 +481,7 @@ mod tests {
         screenshot: None,
         error_context: None,
       }),
+      worker_info: None,
     }])
     .await;
     assert!(text.contains("global setup failed: boom"), "{text}");

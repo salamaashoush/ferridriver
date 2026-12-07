@@ -771,7 +771,7 @@ async fn sharded_run_fails_when_zero_tests_match_across_all_shards_unless_pass_w
   assert_eq!(summary.exit_code, 1);
   let mut saw_no_tests = false;
   while let Some(ev) = sub.rx.recv().await {
-    if let crate::reporter::ReporterEvent::RunError { error } = ev
+    if let crate::reporter::ReporterEvent::RunError { error, .. } = ev
       && error.message.contains("No tests found")
     {
       saw_no_tests = true;
@@ -864,4 +864,82 @@ async fn multi_project_sharded_run_fails_only_when_zero_tests_match_before_shard
     }
   }
   assert!(mp_empty_shards >= 2);
+}
+
+#[tokio::test]
+async fn worker_teardown_error_emits_worker_info_to_reporter_on_error() {
+  use std::sync::{Arc, Mutex};
+
+  use crate::reporter::{Reporter, ReporterEvent, ReporterSet, api};
+
+  type CapturedErrors = Arc<Mutex<Vec<(String, Option<api::WorkerInfo>)>>>;
+
+  #[derive(Default)]
+  struct CapturingReporter {
+    errors: CapturedErrors,
+  }
+
+  #[async_trait::async_trait]
+  impl Reporter for CapturingReporter {
+    async fn on_event(&mut self, _event: &ReporterEvent) {}
+    async fn on_error(&mut self, error: &crate::model::TestFailure, worker_info: Option<&api::WorkerInfo>) {
+      self
+        .errors
+        .lock()
+        .expect("lock")
+        .push((error.message.clone(), worker_info.cloned()));
+    }
+  }
+
+  let mut plan = two_test_shard_plan();
+  plan.suites[0].tests.truncate(1);
+  plan.suites[0]
+    .hooks
+    .before_all
+    .push(Arc::new(|_pool| Box::pin(async { Ok(()) })));
+  plan.suites[0].hooks.after_all.push(Arc::new(|_pool| {
+    Box::pin(async { Err(crate::model::TestFailure::msg("teardown exploded")) })
+  }));
+
+  let cfg = TestConfig {
+    name: Some("chromium".into()),
+    workers: Some(1),
+    ..TestConfig::default()
+  };
+  let runner = TestRunner::new(cfg, CliOverrides::default());
+
+  let mut builder = EventBusBuilder::new();
+  let mut sub = builder.subscribe();
+  let bus = builder.build();
+
+  let captured = Arc::new(Mutex::new(Vec::new()));
+  let mut set = ReporterSet::new(vec![Box::new(CapturingReporter {
+    errors: Arc::clone(&captured),
+  })]);
+
+  let pump = tokio::spawn(async move {
+    while let Some(ev) = sub.rx.recv().await {
+      set.emit(&ev).await;
+    }
+  });
+
+  let summary = runner.execute_with_summary(plan, bus.clone()).await;
+  bus.close();
+  pump.await.expect("pump");
+
+  assert_ne!(summary.exit_code, 0);
+  let seen = captured.lock().expect("lock");
+  assert_eq!(seen.len(), 1, "expected 1 worker teardown error: {seen:?}");
+  assert!(seen[0].0.contains("teardown exploded"), "{}", seen[0].0);
+  let wi = seen[0]
+    .1
+    .as_ref()
+    .expect("expected WorkerInfo on worker teardown error");
+  assert_eq!(wi.worker_index, 0);
+  assert_eq!(wi.parallel_index, 0);
+  assert_eq!(
+    wi.project.as_ref().and_then(|p| p.get("name")).and_then(|v| v.as_str()),
+    Some("chromium")
+  );
+  assert!(wi.config.is_some());
 }

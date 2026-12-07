@@ -163,7 +163,7 @@ impl Reporter for TapReporter {
     self.collector.observe(event);
     // A bail-out has to reach the consumer immediately: a run that dies
     // never reaches `finalize`.
-    if let ReporterEvent::RunError { error } = event {
+    if let ReporterEvent::RunError { error, .. } = event {
       self.out.write(&format!("Bail out! {}", one_line(&error.message)));
     }
   }

@@ -475,7 +475,7 @@ fn millis(duration: Duration) -> u64 {
 #[async_trait::async_trait]
 impl Reporter for PerfettoReporter {
   async fn on_event(&mut self, event: &ReporterEvent) {
-    if let ReporterEvent::RunError { error } = event {
+    if let ReporterEvent::RunError { error, .. } = event {
       self.global_errors.push((
         micros(SystemTime::now()),
         format_error(&error.message, error.stack.as_deref()),
@@ -595,6 +595,7 @@ mod tests {
             screenshot: None,
             error_context: None,
           }),
+          worker_info: None,
         })
         .await;
     }

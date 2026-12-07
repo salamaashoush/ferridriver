@@ -86,7 +86,7 @@ impl Reporter for DotReporter {
           base::starting_message(screen, *total_tests, *num_workers, metadata)
         ));
       },
-      ReporterEvent::RunError { error } => {
+      ReporterEvent::RunError { error, .. } => {
         self
           .out
           .write(&format!("\n{}", screen.red(&base::format_error(screen, error))));
