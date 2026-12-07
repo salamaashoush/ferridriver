@@ -277,6 +277,7 @@ export interface TestType<TFixtures = TestFixtures, TWorkerFixtures = object> {
   use(options: Record<string, unknown>): void;
   setTimeout(timeout: number): void;
   info(): TestInfo;
+  abort(message?: string): never;
   step: StepFunction;
   extend<T extends object, W extends object = object>(fixtures: {
     [K in keyof (T & W)]: FixtureValue<(T & W)[K], TFixtures & TWorkerFixtures & T & W>;
@@ -386,7 +387,7 @@ export interface FerridriverTestConfig {
   expect?: unknown;
   expectTimeout?: unknown;
   failFast?: unknown;
-  failOnFlakyTests?: unknown;
+  failOnFlakyTests?: boolean;
   features?: unknown;
   forbidOnly?: unknown;
   fullyParallel?: unknown;
@@ -412,7 +413,7 @@ export interface FerridriverTestConfig {
   reportSlowTests?: unknown;
   reporter?: unknown;
   retries?: unknown;
-  retryStrategy?: unknown;
+  retryStrategy?: 'immediate' | 'isolated';
   screenshot?: unknown;
   screenshotOnFailure?: unknown;
   scriptMatch?: unknown;
@@ -2660,7 +2661,11 @@ export interface Coverage {
 }
 
 export interface CDPSession {
-  send(method: string, params?: Record<string, unknown>): Promise<unknown>;
+  send(
+    method: string,
+    params?: Record<string, unknown>,
+    options?: { timeout?: number; signal?: AbortSignal }
+  ): Promise<unknown>;
   on(event: string, handler: (params: unknown) => void): void;
   once(event: string, handler: (params: unknown) => void): void;
   off(event: string, handler: (params: unknown) => void): void;
@@ -2992,6 +2997,7 @@ export interface Page {
   context(): BrowserContext;
   opener(): Promise<Page | null>;
   video(): Video | null;
+  readonly screencast: Screencast;
   // ferridriver extensions: driver-side WebStorage accessors and a
   // page-to-markdown snapshot.
   readonly localStorage: WebStorage;
@@ -3005,6 +3011,46 @@ export interface Touchscreen {
 
 export interface Disposable {
   dispose(): Promise<void>;
+  [Symbol.asyncDispose]?(): Promise<void>;
+}
+
+export interface ScreencastFrame {
+  buffer: Buffer;
+  timestamp: number;
+}
+
+export interface ScreencastStartOptions {
+  path?: string;
+  size?: { width: number; height: number };
+  fps?: number;
+  quality?: number;
+  onFrame?: (frame: ScreencastFrame) => void | Promise<void>;
+}
+
+export interface ScreencastActionStyle {
+  point?: string | Record<string, string>;
+  highlight?: string | Record<string, string>;
+  title?: string | Record<string, string>;
+}
+
+export interface ScreencastShowActionsOptions {
+  position?: 'top-left' | 'top' | 'top-right' | 'bottom-left' | 'bottom' | 'bottom-right';
+  duration?: number;
+  fontSize?: number;
+  cursor?: boolean;
+  style?: ScreencastActionStyle;
+}
+
+export interface Screencast {
+  start(options?: ScreencastStartOptions): Promise<Disposable>;
+  stop(): Promise<void>;
+  showActions(options?: ScreencastShowActionsOptions): Promise<Disposable>;
+  hideActions(): Promise<void>;
+  showOverlay(html: string, options?: { duration?: number }): Promise<Disposable>;
+  hideOverlay(id?: string): Promise<void>;
+  showOverlays(): Promise<void>;
+  hideOverlays(): Promise<void>;
+  showChapter(title: string, options?: { description?: string; duration?: number }): Promise<void>;
 }
 
 /** What an `exposeBinding` callback is called with first: where the call came from. */
@@ -3079,7 +3125,7 @@ export interface Credentials {
 }
 
 export interface BrowserContext {
-  newPage(): Promise<Page>;
+  newPage(options?: { background?: boolean }): Promise<Page>;
   // Playwright's pages() is synchronous; ferridriver resolves the list
   // from the Rust browser state, so it is a promise here.
   pages(): Page[];
@@ -3198,7 +3244,16 @@ export interface BrowserType {
   executablePath(): string | null;
   launch(options?: LaunchOptions): Promise<Browser>;
   connect(wsEndpoint: string, options?: ConnectOptions): Promise<Browser>;
-  connectOverCDP(endpointURL: string, options?: { headers?: Record<string, string>; slowMo?: number; timeout?: number }): Promise<Browser>;
+  connectOverCDP(
+    endpointURL: string,
+    options?: {
+      headers?: Record<string, string>;
+      slowMo?: number;
+      timeout?: number;
+      artifactsDir?: string;
+      noDefaults?: boolean;
+    }
+  ): Promise<Browser>;
   launchPersistentContext(userDataDir: string, options?: BrowserContextOptions & LaunchOptions): Promise<BrowserContext>;
   /**
    * Launch the browser and serve its own protocol to other processes: the
@@ -3260,7 +3315,7 @@ export interface ClientCertificate {
 }
 
 export interface BrowserContextOptions {
-  viewport?: { width: number; height: number } | null;
+  viewport?: { width: number; height: number } | 'maximized' | null;
   userAgent?: string;
   locale?: string;
   timezoneId?: string;
@@ -3278,8 +3333,8 @@ export interface BrowserContextOptions {
   reducedMotion?: 'reduce' | 'no-preference' | null;
   forcedColors?: 'active' | 'none' | null;
   contrast?: 'more' | 'no-preference' | null;
-  /** Record a video of every page into `dir`, scaled to `size`. */
-  recordVideo?: { dir: string; size?: { width: number; height: number } };
+  /** Record a video of every page into `dir`, scaled to `size` at `fps`. */
+  recordVideo?: { dir: string; size?: { width: number; height: number }; fps?: number };
   isMobile?: boolean;
   hasTouch?: boolean;
   deviceScaleFactor?: number;
@@ -3411,7 +3466,7 @@ export interface APIRequestOptions {
     string,
     string | number | boolean | { name: string; mimeType?: string; buffer: Uint8Array | Buffer | string }
   >;
-  params?: Record<string, string | number | boolean>;
+  params?: Record<string, string | number | boolean> | URLSearchParams | string;
   timeout?: number;
   failOnStatusCode?: boolean;
   ignoreHTTPSErrors?: boolean;
@@ -3503,6 +3558,7 @@ export interface ReporterFullProject {
   timeout: number;
   retries: number;
   repeatEach: number;
+  workers?: number;
   metadata: Record<string, unknown>;
 }
 
@@ -3611,6 +3667,7 @@ export interface ReporterTestRun {
   fixme(target: ReporterTestCase | ReporterSuite, reason?: string): void;
   fail(target: ReporterTestCase | ReporterSuite, reason?: string): void;
   skipSharding(): void;
+  mode(suite: ReporterSuite): 'default' | 'parallel' | 'serial';
 }
 
 export interface ReporterPreprocessParams {
