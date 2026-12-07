@@ -486,6 +486,7 @@ struct JsRecordHarOptions {
 struct JsRecordVideoOptions {
   dir: String,
   size: Option<JsVideoSize>,
+  fps: Option<f64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -547,6 +548,7 @@ impl JsBrowserContextOptions {
         width: crate::bindings::convert::f64_to_u32(s.width),
         height: crate::bindings::convert::f64_to_u32(s.height),
       }),
+      fps: rv.fps.map(crate::bindings::convert::f64_to_u32),
     });
     let screen = self.screen.map(|s| fo::ScreenSize {
       width: s.width,

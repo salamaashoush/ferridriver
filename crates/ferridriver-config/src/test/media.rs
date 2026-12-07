@@ -154,9 +154,75 @@ impl VideoMode {
   }
 }
 
+/// CSS style declaration accepted in `video.show.actions.style`: either a raw
+/// CSS declaration string (`"background: red; opacity: 0.8"`) or an object of
+/// CSS property-value pairs (`{ backgroundColor: "red", borderRadius: "50%" }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum VideoStyleDeclaration {
+  CssText(String),
+  Properties(std::collections::BTreeMap<String, serde_json::Value>),
+}
+
+/// Per-decoration CSS overrides for `video.show.actions.style`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VideoActionStyle {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub point: Option<VideoStyleDeclaration>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub highlight: Option<VideoStyleDeclaration>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub title: Option<VideoStyleDeclaration>,
+}
+
+/// Title banner position for `video.show.actions.position`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VideoActionPosition {
+  TopLeft,
+  Top,
+  TopRight,
+  BottomLeft,
+  Bottom,
+  BottomRight,
+}
+
+/// Action-decoration configuration for `video.show.actions`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VideoShowActionsOptions {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub position: Option<VideoActionPosition>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub duration: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub font_size: Option<u32>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub style: Option<VideoActionStyle>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub cursor: Option<bool>,
+}
+
+/// `video.show.actions`: either a boolean toggle or a detailed options object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum VideoShowActions {
+  Enabled(bool),
+  Options(VideoShowActionsOptions),
+}
+
+/// `video.show`: overlays and action decorations recorded into the video.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VideoShowOptions {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub actions: Option<VideoShowActions>,
+}
+
 /// Video recording configuration: a mode (`video = "on"`), or a mode with
-/// the frame size. Without a size a video takes the page's viewport, scaled
-/// down to fit 800x800.
+/// the frame size, optional `fps`, and `show` decoration options. Without a
+/// size a video takes the page's viewport, scaled down to fit 800x800.
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoConfig {
@@ -165,6 +231,10 @@ pub struct VideoConfig {
   pub width: Option<u32>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub height: Option<u32>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub fps: Option<u32>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub show: Option<VideoShowOptions>,
 }
 
 impl VideoConfig {
@@ -238,14 +308,18 @@ pub struct ScreenshotOption {
   pub omit_background: Option<bool>,
 }
 
-/// `use: { video }` — a mode, or a mode with a recording size
-/// (`VideoMode | { mode, size? }`).
+/// `use: { video }` — a mode, or a mode with recording size, `fps`, and `show`
+/// decoration options (`VideoMode | { mode, size?, fps?, show? }`).
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoOption {
   pub mode: VideoMode,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub size: Option<ViewportConfig>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub fps: Option<u32>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub show: Option<VideoShowOptions>,
 }
 
 /// `use: { trace }` — a mode, or a mode with what to record
@@ -313,6 +387,8 @@ struct VideoFields {
   #[serde(default)]
   mode: VideoMode,
   size: Option<ViewportConfig>,
+  fps: Option<u32>,
+  show: Option<VideoShowOptions>,
 }
 
 impl From<VideoFields> for VideoOption {
@@ -320,6 +396,8 @@ impl From<VideoFields> for VideoOption {
     Self {
       mode: f.mode,
       size: f.size,
+      fps: f.fps,
+      show: f.show,
     }
   }
 }
@@ -357,6 +435,8 @@ struct VideoConfigFields {
   mode: VideoMode,
   width: Option<u32>,
   height: Option<u32>,
+  fps: Option<u32>,
+  show: Option<VideoShowOptions>,
 }
 
 impl From<VideoConfigFields> for VideoConfig {
@@ -365,8 +445,121 @@ impl From<VideoConfigFields> for VideoConfig {
       mode: f.mode,
       width: f.width,
       height: f.height,
+      fps: f.fps,
+      show: f.show,
     }
   }
 }
 
 mode_or_object!(VideoConfig, VideoConfigFields, VideoMode);
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn video_config_parses_fps_and_show_actions_from_toml() {
+    let raw = r##"
+      mode = "on"
+      width = 1280
+      height = 720
+      fps = 60
+
+      [show.actions]
+      position = "bottom-right"
+      duration = 750
+      fontSize = 20
+      cursor = true
+
+      [show.actions.style]
+      point = "background: rgba(255, 0, 0, 0.8);"
+      title = "font-weight: 600;"
+
+      [show.actions.style.highlight]
+      borderColor = "#ff0000"
+      borderWidth = "2px"
+    "##;
+    let cfg: VideoConfig = toml::from_str(raw).expect("valid video config toml");
+    assert_eq!(cfg.mode, VideoMode::On);
+    assert_eq!(cfg.width, Some(1280));
+    assert_eq!(cfg.height, Some(720));
+    assert_eq!(cfg.fps, Some(60));
+    let show = cfg.show.expect("show options");
+    let VideoShowActions::Options(actions) = show.actions.expect("actions") else {
+      panic!("expected detailed show.actions options");
+    };
+    assert_eq!(actions.position, Some(VideoActionPosition::BottomRight));
+    assert_eq!(actions.duration, Some(750));
+    assert_eq!(actions.font_size, Some(20));
+    assert_eq!(actions.cursor, Some(true));
+    let style = actions.style.expect("style");
+    assert_eq!(
+      style.point,
+      Some(VideoStyleDeclaration::CssText(
+        "background: rgba(255, 0, 0, 0.8);".to_string()
+      ))
+    );
+    assert_eq!(
+      style.title,
+      Some(VideoStyleDeclaration::CssText("font-weight: 600;".to_string()))
+    );
+    assert!(matches!(style.highlight, Some(VideoStyleDeclaration::Properties(_))));
+  }
+
+  #[test]
+  fn video_option_parses_fps_and_show_actions_from_json() {
+    let json = serde_json::json!({
+      "mode": "retain-on-failure",
+      "size": { "width": 800, "height": 450 },
+      "fps": 30,
+      "show": {
+        "actions": {
+          "position": "top-left",
+          "duration": 400,
+          "cursor": false,
+          "style": {
+            "point": { "backgroundColor": "blue", "width": "12px" },
+            "highlight": "outline: 2px solid blue;",
+            "title": { "color": "#fff" }
+          }
+        }
+      }
+    });
+    let opt: VideoOption = serde_json::from_value(json).expect("valid video option json");
+    assert_eq!(opt.mode, VideoMode::RetainOnFailure);
+    assert_eq!(opt.fps, Some(30));
+    let size = opt.size.expect("size");
+    assert_eq!((size.width, size.height), (800, 450));
+    let VideoShowActions::Options(actions) = opt.show.expect("show").actions.expect("actions") else {
+      panic!("expected VideoShowActions::Options");
+    };
+    assert_eq!(actions.position, Some(VideoActionPosition::TopLeft));
+    assert_eq!(actions.duration, Some(400));
+    assert_eq!(actions.cursor, Some(false));
+    let style = actions.style.expect("style");
+    assert!(matches!(style.point, Some(VideoStyleDeclaration::Properties(_))));
+    assert_eq!(
+      style.highlight,
+      Some(VideoStyleDeclaration::CssText("outline: 2px solid blue;".to_string()))
+    );
+    assert!(matches!(style.title, Some(VideoStyleDeclaration::Properties(_))));
+  }
+
+  #[test]
+  fn video_option_parses_boolean_show_actions_and_string_shorthand() {
+    let bool_form: VideoOption = serde_json::from_value(serde_json::json!({
+      "mode": "on",
+      "show": { "actions": true }
+    }))
+    .expect("boolean actions");
+    assert_eq!(
+      bool_form.show.and_then(|s| s.actions),
+      Some(VideoShowActions::Enabled(true))
+    );
+
+    let shorthand: VideoOption = serde_json::from_value(serde_json::json!("on")).expect("shorthand");
+    assert_eq!(shorthand.mode, VideoMode::On);
+    assert_eq!(shorthand.fps, None);
+    assert_eq!(shorthand.show, None);
+  }
+}

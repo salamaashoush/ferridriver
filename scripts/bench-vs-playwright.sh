@@ -12,8 +12,16 @@
 #
 # Usage: bench-vs-playwright.sh <spec-dir> [runs] [workers]
 #
-# The spec dir is any directory of Playwright-authored specs; both
-# runners get it verbatim. Generated configs land in target/bench/.
+# Environment variables:
+#   PW_RUNTIME=node|bun|both  Which Playwright runtime(s) to compare against
+#                             (default: node). `both` interleaves ferridriver,
+#                             Playwright on Node, and `bun --bun playwright` in
+#                             one A/B/C run against the same Chromium binary.
+#   PW_CHROMIUM=<path>        Override the shared chrome-headless-shell binary.
+#   FERRIDRIVER_BIN=<path>    Override the ferridriver binary.
+#
+# The spec dir is any directory of Playwright-authored specs; all runners
+# get it verbatim. Generated configs land in target/bench/.
 
 set -euo pipefail
 
@@ -21,6 +29,20 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SPEC_DIR="$(cd "${1:?usage: bench-vs-playwright.sh <spec-dir> [runs] [workers]}" && pwd)"
 RUNS="${2:-5}"
 WORKERS="${3:-4}"
+PW_RUNTIME="${PW_RUNTIME:-node}"
+case "$PW_RUNTIME" in
+  node|bun|both) ;;
+  *)
+    echo "invalid PW_RUNTIME='$PW_RUNTIME' (expected: node, bun, or both)" >&2
+    exit 2
+    ;;
+esac
+if [ "$PW_RUNTIME" = bun ] || [ "$PW_RUNTIME" = both ]; then
+  command -v bun >/dev/null 2>&1 || { echo "bun not found on PATH (required for PW_RUNTIME=$PW_RUNTIME)" >&2; exit 2; }
+fi
+if [ "$PW_RUNTIME" = node ] || [ "$PW_RUNTIME" = both ]; then
+  command -v npx >/dev/null 2>&1 || { echo "npx not found on PATH (required for PW_RUNTIME=$PW_RUNTIME)" >&2; exit 2; }
+fi
 # A bare `tests/` leaf says nothing; name the run after its parent.
 NAME="$(basename "$SPEC_DIR")"
 if [ "$NAME" = tests ] || [ "$NAME" = e2e ]; then
@@ -98,37 +120,78 @@ fi
 
 echo "workload   $NAME ($(find "$WORK/pw/tests" -name '*.spec.*' -o -name '*.test.*' | wc -l | tr -d ' ') spec files)"
 echo "chromium   $CHROMIUM"
-echo "workers    $WORKERS (fullyParallel on both)"
+echo "workers    $WORKERS (fullyParallel on all runners)"
+echo "runtime    $PW_RUNTIME"
 echo "ferridriver $("$FD_BIN" --version)"
-echo "playwright  $(cd "$WORK/pw" && npx playwright --version)"
+if [ "$PW_RUNTIME" = node ] || [ "$PW_RUNTIME" = both ]; then
+  echo "pw (node)   $(cd "$WORK/pw" && npx playwright --version) (node $(node --version))"
+fi
+if [ "$PW_RUNTIME" = bun ] || [ "$PW_RUNTIME" = both ]; then
+  echo "pw (bun)    $(cd "$WORK/pw" && bun --bun playwright --version) (bun $(bun --version))"
+fi
 echo
 
 ms() { python3 -c 'import time;print(int(time.time()*1000))'; }
 
+run_pw_node() { (cd "$WORK/pw" && npx playwright test >/dev/null 2>&1); }
+run_pw_bun()  { (cd "$WORK/pw" && bun --bun playwright test >/dev/null 2>&1); }
+
 # --no-inherit: the workspace sits under the repo, whose own
 # ferridriver.toml would otherwise layer in its four backend projects and
 # run every spec once per project.
-# One discarded warmup per side: bytecode cache, npm resolution, DNS.
+# One discarded warmup per runner: bytecode cache, module resolution, DNS.
 "$FD_BIN" test --no-inherit -c "$WORK/ferridriver.toml" >/dev/null 2>&1 || { echo "ferridriver warmup failed" >&2; exit 1; }
-(cd "$WORK/pw" && npx playwright test >/dev/null 2>&1) || { echo "playwright warmup failed" >&2; exit 1; }
+if [ "$PW_RUNTIME" = node ] || [ "$PW_RUNTIME" = both ]; then
+  run_pw_node || { echo "playwright (node) warmup failed" >&2; exit 1; }
+fi
+if [ "$PW_RUNTIME" = bun ] || [ "$PW_RUNTIME" = both ]; then
+  run_pw_bun || { echo "playwright (bun) warmup failed" >&2; exit 1; }
+fi
 
-fd_times=(); pw_times=()
+fd_times=()
+pw_node_times=()
+pw_bun_times=()
 for _ in $(seq 1 "$RUNS"); do
   t0=$(ms); "$FD_BIN" test --no-inherit -c "$WORK/ferridriver.toml" >/dev/null 2>&1 || { echo "ferridriver run failed" >&2; exit 1; }; t1=$(ms)
   fd_times+=($((t1 - t0)))
-  t0=$(ms); (cd "$WORK/pw" && npx playwright test >/dev/null 2>&1) || { echo "playwright run failed" >&2; exit 1; }; t1=$(ms)
-  pw_times+=($((t1 - t0)))
+  if [ "$PW_RUNTIME" = node ] || [ "$PW_RUNTIME" = both ]; then
+    t0=$(ms); run_pw_node || { echo "playwright (node) run failed" >&2; exit 1; }; t1=$(ms)
+    pw_node_times+=($((t1 - t0)))
+  fi
+  if [ "$PW_RUNTIME" = bun ] || [ "$PW_RUNTIME" = both ]; then
+    t0=$(ms); run_pw_bun || { echo "playwright (bun) run failed" >&2; exit 1; }; t1=$(ms)
+    pw_bun_times+=($((t1 - t0)))
+  fi
 done
 
-python3 - "${fd_times[*]}" "${pw_times[*]}" <<'PY'
+python3 - "${fd_times[*]}" "${pw_node_times[*]:-}" "${pw_bun_times[*]:-}" <<'PY'
 import statistics, sys
-fd = [int(x) for x in sys.argv[1].split()]
-pw = [int(x) for x in sys.argv[2].split()]
+
+fd = [int(x) for x in sys.argv[1].split() if x]
+pw_node = [int(x) for x in sys.argv[2].split() if x]
+pw_bun = [int(x) for x in sys.argv[3].split() if x]
+
 def row(name, xs):
-    return f"  {name:<12} median {statistics.median(xs):>7.0f}ms   mean {statistics.mean(xs):>7.0f}ms   min {min(xs):>6}ms   max {max(xs):>6}ms   n={len(xs)}"
+    return f"  {name:<16} median {statistics.median(xs):>7.0f}ms   mean {statistics.mean(xs):>7.0f}ms   min {min(xs):>6}ms   max {max(xs):>6}ms   n={len(xs)}"
+
+def ratio_row(label, num, den):
+    return f"  {label:<16} median {statistics.median(num)/statistics.median(den):.2f}x   mean {statistics.mean(num)/statistics.mean(den):.2f}x"
+
 print(row("ferridriver", fd))
-print(row("playwright", pw))
-print(f"  ratio        median {statistics.median(pw)/statistics.median(fd):.2f}x   mean {statistics.mean(pw)/statistics.mean(fd):.2f}x")
+if pw_node:
+    print(row("pw (node)", pw_node))
+if pw_bun:
+    print(row("pw (bun)", pw_bun))
+if pw_node:
+    print(ratio_row("ratio vs node", pw_node, fd))
+if pw_bun:
+    print(ratio_row("ratio vs bun", pw_bun, fd))
+if pw_node and pw_bun:
+    print(ratio_row("node vs bun", pw_node, pw_bun))
+
 print(f"  raw ferridriver {fd}")
-print(f"  raw playwright  {pw}")
+if pw_node:
+    print(f"  raw pw (node)   {pw_node}")
+if pw_bun:
+    print(f"  raw pw (bun)    {pw_bun}")
 PY

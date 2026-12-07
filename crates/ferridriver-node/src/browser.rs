@@ -187,7 +187,7 @@ impl Browser {
     cpuThrottling?: number;
     permissions?: string[];
     proxy?: { server: string; bypass?: string; username?: string; password?: string };
-    recordVideo?: { dir: string; size?: { width: number; height: number } };
+    recordVideo?: { dir: string; size?: { width: number; height: number }; fps?: number };
     reducedMotion?: 'reduce' | 'no-preference' | null;
     screen?: { width: number; height: number };
     serviceWorkers?: 'allow' | 'block';

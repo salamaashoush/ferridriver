@@ -484,7 +484,7 @@ impl BrowserContext {
   /// call `context.setRecordVideo({ dir, size })` after
   /// `browser.newContext()` and BEFORE `context.newPage()` — pages
   /// already open do not retroactively record.
-  #[napi(ts_args_type = "options: { dir: string, size?: { width: number, height: number } }")]
+  #[napi(ts_args_type = "options: { dir: string, size?: { width: number, height: number }, fps?: number }")]
   pub async fn set_record_video(&self, options: RecordVideoOptionsJs) -> Result<()> {
     let opts = ferridriver::options::RecordVideoOptions {
       dir: std::path::PathBuf::from(options.dir),
@@ -492,6 +492,7 @@ impl BrowserContext {
         width: crate::types::f64_to_u32(s.width),
         height: crate::types::f64_to_u32(s.height),
       }),
+      fps: options.fps,
     };
     self.inner.set_record_video(opts).await.into_napi()
   }
