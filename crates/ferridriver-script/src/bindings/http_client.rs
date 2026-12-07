@@ -19,8 +19,11 @@ use crate::bindings::convert::type_error;
 /// Shape of per-request options accepted from JS. Playwright's
 /// option-bag shapes (`packages/playwright-core/src/client/fetch.ts`,
 /// types `APIRequestContext.get(url, options)`): camelCase keys,
-/// `headers` a plain object, `params`/`form` plain objects with
-/// string/number/boolean values, `timeout` in milliseconds. `json` is a
+/// `headers` a plain object, `form` a plain object with
+/// string/number/boolean values, `params` a string, `URLSearchParams`, or
+/// plain object (parsed separately in [`parse_params_js`]), `data` a string,
+/// `Uint8Array`/`Buffer`/`ArrayBuffer`, or serializable JSON value (parsed
+/// separately in [`parse_data_js`]), `timeout` in milliseconds. `json` is a
 /// ferridriver extension (explicit JSON body; Playwright routes
 /// serializable bodies through `data`).
 #[derive(Debug, Default, Deserialize)]
@@ -28,10 +31,8 @@ use crate::bindings::convert::type_error;
 struct JsRequestOptions {
   method: Option<String>,
   headers: Option<FxHashMap<String, String>>,
-  data: Option<serde_json::Value>,
   json: Option<serde_json::Value>,
   form: Option<FxHashMap<String, serde_json::Value>>,
-  params: Option<FxHashMap<String, serde_json::Value>>,
   timeout: Option<u64>,
   fail_on_status_code: Option<bool>,
   max_redirects: Option<u32>,
@@ -46,21 +47,22 @@ struct JsRequestOptions {
 }
 
 impl JsRequestOptions {
-  fn into_core(self) -> Result<RequestOptions, String> {
-    let (data, json_data) = RequestOptions::split_data(self.data, self.json);
+  fn into_core(
+    self,
+    split: ferridriver::http_client::SplitData,
+    params: Option<Vec<(String, String)>>,
+  ) -> Result<RequestOptions, String> {
     Ok(RequestOptions {
       method: self.method.map(|m| m.to_ascii_uppercase()),
       headers: self.headers.map(|h| h.into_iter().collect()),
-      data,
-      json_data,
+      data: split.data,
+      text_data: split.text_data,
+      json_data: split.json_data,
       form: self
         .form
         .map(|f| RequestOptions::scalar_map_to_pairs("form", f))
         .transpose()?,
-      params: self
-        .params
-        .map(|p| RequestOptions::scalar_map_to_pairs("params", p))
-        .transpose()?,
+      params,
       timeout: self.timeout.map(Duration::from_millis),
       fail_on_status_code: self.fail_on_status_code,
       max_redirects: self.max_redirects,
@@ -83,12 +85,99 @@ impl JsRequestOptions {
   }
 }
 
+/// Extract Playwright's `params` option: a query string (with optional leading
+/// `'?'`), a `URLSearchParams` instance, or a plain scalar record.
+fn parse_params_js<'js>(
+  ctx: &Ctx<'js>,
+  obj: &rquickjs::Object<'js>,
+) -> rquickjs::Result<Option<Vec<(String, String)>>> {
+  let val: Value<'js> = obj.get("params")?;
+  if val.is_undefined() || val.is_null() {
+    return Ok(None);
+  }
+  if let Some(s) = val.as_string() {
+    let text = s.to_string()?;
+    return Ok(Some(RequestOptions::parse_params_string(&text)));
+  }
+  if let Some(param_obj) = val.as_object() {
+    let is_usp = ctx
+      .globals()
+      .get::<_, Option<rquickjs::Object<'js>>>("URLSearchParams")?
+      .is_some_and(|ctor| param_obj.is_instance_of(&ctor));
+    if is_usp {
+      let to_string: rquickjs::Function<'js> = param_obj.get("toString")?;
+      let query: String = to_string.call((rquickjs::function::This(param_obj.clone()),))?;
+      return Ok(Some(RequestOptions::parse_params_string(&query)));
+    }
+    let map: FxHashMap<String, serde_json::Value> = serde_from_js(ctx, val)?;
+    let pairs = RequestOptions::scalar_map_to_pairs("params", map)
+      .map_err(|m| type_error(ctx, format!("request options: {m}")))?;
+    return Ok(Some(pairs));
+  }
+  Err(type_error(
+    ctx,
+    "request options: params must be a string, URLSearchParams, or plain object".to_string(),
+  ))
+}
+
+/// Extract Playwright's `data` (and ferridriver's `json`) option, keeping
+/// binary `Buffer`/`Uint8Array`/`ArrayBuffer` separate from string `data`
+/// so `build_request` never JSON-encodes raw byte payloads.
+fn parse_data_js<'js>(
+  ctx: &Ctx<'js>,
+  obj: &rquickjs::Object<'js>,
+  explicit_json: Option<serde_json::Value>,
+) -> rquickjs::Result<ferridriver::http_client::SplitData> {
+  if let Some(json) = explicit_json {
+    return Ok(ferridriver::http_client::SplitData {
+      json_data: Some(json),
+      ..Default::default()
+    });
+  }
+  let val: Value<'js> = obj.get("data")?;
+  if val.is_undefined() || val.is_null() {
+    return Ok(ferridriver::http_client::SplitData::default());
+  }
+  if let Some(s) = val.as_string() {
+    return Ok(ferridriver::http_client::SplitData {
+      text_data: Some(s.to_string()?),
+      ..Default::default()
+    });
+  }
+  if let Some(data_obj) = val.as_object() {
+    if let Some(buf) = rquickjs::ArrayBuffer::from_object(data_obj.clone())
+      && let Some(bytes) = crate::bindings::convert::array_buffer_bytes(&buf, 0, usize::MAX)
+    {
+      return Ok(ferridriver::http_client::SplitData {
+        data: Some(bytes),
+        ..Default::default()
+      });
+    }
+    if let Ok(ta) = rquickjs::TypedArray::<u8>::from_object(data_obj.clone())
+      && let Some(bytes) = crate::bindings::convert::typed_array_bytes(&ta)
+    {
+      return Ok(ferridriver::http_client::SplitData {
+        data: Some(bytes),
+        ..Default::default()
+      });
+    }
+  }
+  let json_val: serde_json::Value = serde_from_js(ctx, val)?;
+  Ok(RequestOptions::split_data(Some(json_val), None))
+}
+
 fn parse_options<'js>(ctx: &Ctx<'js>, value: Opt<Value<'js>>) -> rquickjs::Result<Option<RequestOptions>> {
   match value.0 {
     Some(v) if !v.is_undefined() && !v.is_null() => {
+      let obj = v
+        .as_object()
+        .cloned()
+        .ok_or_else(|| type_error(ctx, "request options must be an object".to_string()))?;
+      let params = parse_params_js(ctx, &obj)?;
       let parsed: JsRequestOptions = serde_from_js(ctx, v)?;
+      let split = parse_data_js(ctx, &obj, parsed.json.clone())?;
       let core = parsed
-        .into_core()
+        .into_core(split, params)
         .map_err(|m| type_error(ctx, format!("request options: {m}")))?;
       Ok(Some(core))
     },
@@ -756,5 +845,82 @@ impl HttpResponseJs {
   #[qjs(rename = "header")]
   pub fn header(&self, name: String) -> crate::bindings::convert::Null<String> {
     crate::bindings::convert::Null(self.inner.header(&name))
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn parse_options_supports_params_string_url_search_params_and_record() {
+    let rt = rquickjs::Runtime::new().expect("runtime");
+    let ctx = rquickjs::Context::full(&rt).expect("context");
+    ctx.with(|ctx| {
+      // Install a minimal URLSearchParams class matching the WHATWG contract.
+      ctx
+        .eval::<(), _>(
+          r"
+          globalThis.URLSearchParams = class URLSearchParams {
+            constructor(init) { this._str = init; }
+            toString() { return this._str; }
+          };
+        ",
+        )
+        .expect("define URLSearchParams");
+
+      let val: Value<'_> = ctx.eval(r#"({ params: "?a=1&b=two&a=3" })"#).expect("eval");
+      let opts = parse_options(&ctx, Opt(Some(val))).expect("parse").expect("some");
+      assert_eq!(
+        opts.params,
+        Some(vec![
+          ("a".into(), "1".into()),
+          ("b".into(), "two".into()),
+          ("a".into(), "3".into()),
+        ])
+      );
+
+      let val: Value<'_> = ctx
+        .eval(r#"({ params: new URLSearchParams("k=hello+world&k=2") })"#)
+        .expect("eval");
+      let opts = parse_options(&ctx, Opt(Some(val))).expect("parse").expect("some");
+      assert_eq!(
+        opts.params,
+        Some(vec![("k".into(), "hello world".into()), ("k".into(), "2".into()),])
+      );
+
+      let val: Value<'_> = ctx.eval(r"({ params: { n: 7, ok: true } })").expect("eval");
+      let opts = parse_options(&ctx, Opt(Some(val))).expect("parse").expect("some");
+      let mut pairs = opts.params.expect("pairs");
+      pairs.sort();
+      assert_eq!(pairs, vec![("n".into(), "7".into()), ("ok".into(), "true".into())]);
+    });
+  }
+
+  #[test]
+  fn parse_options_keeps_binary_typed_array_distinct_from_string_data() {
+    let rt = rquickjs::Runtime::new().expect("runtime");
+    let ctx = rquickjs::Context::full(&rt).expect("context");
+    ctx.with(|ctx| {
+      let val: Value<'_> = ctx.eval(r#"({ data: "hello" })"#).expect("eval");
+      let opts = parse_options(&ctx, Opt(Some(val))).expect("parse").expect("some");
+      assert_eq!(opts.text_data.as_deref(), Some("hello"));
+      assert!(opts.data.is_none());
+      assert!(opts.json_data.is_none());
+
+      let val: Value<'_> = ctx
+        .eval(r"({ data: new Uint8Array([104, 105]).subarray(0, 2) })")
+        .expect("eval");
+      let opts = parse_options(&ctx, Opt(Some(val))).expect("parse").expect("some");
+      assert_eq!(opts.data.as_deref(), Some(&b"hi"[..]));
+      assert!(opts.text_data.is_none());
+      assert!(opts.json_data.is_none());
+
+      let val: Value<'_> = ctx.eval(r"({ data: { a: 1 } })").expect("eval");
+      let opts = parse_options(&ctx, Opt(Some(val))).expect("parse").expect("some");
+      assert_eq!(opts.json_data, Some(serde_json::json!({ "a": 1 })));
+      assert!(opts.data.is_none());
+      assert!(opts.text_data.is_none());
+    });
   }
 }
