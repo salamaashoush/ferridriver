@@ -236,6 +236,122 @@ impl Page {
     Ok(())
   }
 
+  /// Install an internal [`crate::navigation_policy::NavigationPolicy`] guard
+  /// onto this page's WebSocket router so `ws://`/`wss://` connections obey the
+  /// context's navigation policy before any user route or passthrough runs.
+  ///
+  /// When `pre_doc_only` is `true` (used for paused popups before resume), the
+  /// binding is exposed via `expose_binding_pre_doc` and live-document
+  /// evaluation is skipped to avoid deadlocking the paused target.
+  pub(crate) async fn install_ws_navigation_policy(
+    &self,
+    policy: crate::navigation_policy::NavigationPolicy,
+    pre_doc_only: bool,
+  ) -> Result<()> {
+    use crate::web_socket_route as wsr;
+    let router = wsr::router_for_page(self.backend_page_id(), self.inner.clone());
+    let first = router.add_internal_policy(policy);
+    if first {
+      if pre_doc_only {
+        self
+          .inner
+          .expose_binding_pre_doc(wsr::WS_BINDING_NAME, wsr::binding_callback(router))
+          .await?;
+      } else {
+        self
+          .inner
+          .expose_binding(wsr::WS_BINDING_NAME, wsr::binding_callback(router))
+          .await?;
+      }
+      let source = crate::options::evaluation_script(wsr::mock_init_script(), None)?;
+      self.inner.add_init_script(&source).await?;
+      if !pre_doc_only {
+        self.evaluate_in_all_frames(&source).await;
+      }
+    }
+    Ok(())
+  }
+
+  /// Install internal context-boundary routes (`navigation_policy` HTTP + WS,
+  /// `action_gate`, `web_bot_auth` using the context-cached signer, and
+  /// `scoped_secrets` header bindings + tracker scrubbing) on this page.
+  ///
+  /// Idempotent via `shared().internal_routes_installed` so calling both
+  /// [`Self::apply_context_options`] and `install_context_internal_routes`
+  /// never registers duplicate handlers.
+  pub(crate) async fn install_internal_routes_from_options(
+    &self,
+    opts: &crate::options::BrowserContextOptions,
+    pre_doc_only: bool,
+  ) -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    if opts.scoped_secrets.is_some() {
+      self.inner.shared().set_scoped_secrets(opts.scoped_secrets.clone());
+    }
+
+    let has_secret_headers = opts
+      .scoped_secrets
+      .as_ref()
+      .is_some_and(|s| !s.header_bindings().is_empty());
+    let has_any_route = opts.navigation_policy.is_some()
+      || opts.action_gate.is_some()
+      || opts.web_bot_auth.is_some()
+      || has_secret_headers;
+    if !has_any_route {
+      return Ok(());
+    }
+
+    if self
+      .inner
+      .shared()
+      .internal_routes_installed
+      .swap(true, Ordering::AcqRel)
+    {
+      return Ok(());
+    }
+
+    let install_res: Result<()> = async {
+      if let Some(policy) = opts.navigation_policy.as_ref() {
+        let [guard, egress] = crate::navigation_policy::build_navigation_policy_routes(policy.clone());
+        self.inner.route(guard).await?;
+        self.inner.route(egress).await?;
+        self.install_ws_navigation_policy(policy.clone(), pre_doc_only).await?;
+      }
+      if let Some(gate) = opts.action_gate.as_ref() {
+        let route = crate::action_gate::build_action_gate_route(Arc::clone(gate));
+        self.inner.route(route).await?;
+      }
+      if let Some(wba_cfg) = opts.web_bot_auth.as_deref() {
+        let signer = if let Some(ctx) = self.context_ref.as_ref() {
+          let composite = ctx.key.to_composite();
+          let state = ctx.state.read().await;
+          state.get_or_build_web_bot_auth_signer(&composite, wba_cfg)?
+        } else {
+          Arc::new(crate::web_bot_auth::WebBotAuthSigner::from_config(wba_cfg)?)
+        };
+        let route = crate::web_bot_auth::build_web_bot_auth_route(signer);
+        self.inner.route(route).await?;
+      }
+      if let Some(store) = opts.scoped_secrets.as_ref()
+        && let Some(route) = crate::secret_fill::build_secret_headers_route(Arc::clone(store))
+      {
+        self.inner.route(route).await?;
+      }
+      Ok(())
+    }
+    .await;
+
+    if install_res.is_err() {
+      self
+        .inner
+        .shared()
+        .internal_routes_installed
+        .store(false, Ordering::Release);
+    }
+    install_res
+  }
+
   // ── Exposed Functions ───────────────────────────────────────────────────
 
   /// Expose a Rust function to the page as `window.<name>(...)`.

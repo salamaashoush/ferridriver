@@ -111,6 +111,9 @@ impl Frame {
       ));
     }
     let resolved = self.page.resolve_with_base_url(url).await;
+    if let Some(policy) = self.page.navigation_policy().await {
+      policy.check_url_async(&resolved).await?;
+    }
     let target = serde_json::to_string(&resolved)?;
     // Listening starts before the assignment, which can commit a
     // same-document navigation before it returns.

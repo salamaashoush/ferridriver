@@ -225,6 +225,195 @@ impl NavigationPolicy {
 
     Ok(())
   }
+
+  /// Synchronously validate a WebSocket target URL (`ws://` or `wss://`)
+  /// against this policy. `ws` is permitted when `ws` or `http` is in
+  /// `allow_schemes`; `wss` is permitted when `wss` or `https` is in
+  /// `allow_schemes`. Host allow/deny rules and `block_private_networks`
+  /// apply identically to HTTP(S) navigation.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`NavigationBlocked`] when the URL is malformed or violates any
+  /// policy rule.
+  pub fn check_websocket_url(&self, raw_url: &str) -> Result<(), NavigationBlocked> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+      return Err(NavigationBlocked::new(raw_url, "empty WebSocket URL is not allowed"));
+    }
+    let parsed =
+      Url::parse(trimmed).map_err(|e| NavigationBlocked::new(raw_url, format!("invalid WebSocket URL: {e}")))?;
+    self.check_parsed_websocket_url(trimmed, &parsed)
+  }
+
+  /// Validate a WebSocket target URL (`ws://` or `wss://`) including async DNS
+  /// resolution checks when [`Self::block_private_networks`] is enabled.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`NavigationBlocked`] when the URL violates any policy rule or
+  /// resolves to a private/non-global IP address.
+  pub async fn check_websocket_url_async(&self, raw_url: &str) -> Result<(), NavigationBlocked> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+      return Err(NavigationBlocked::new(raw_url, "empty WebSocket URL is not allowed"));
+    }
+    let parsed =
+      Url::parse(trimmed).map_err(|e| NavigationBlocked::new(raw_url, format!("invalid WebSocket URL: {e}")))?;
+    self.check_parsed_websocket_url(trimmed, &parsed)?;
+
+    if !self.block_private_networks {
+      return Ok(());
+    }
+    let Some(Host::Domain(domain)) = parsed.host() else {
+      return Ok(());
+    };
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let lookup_future = tokio::net::lookup_host((domain, port));
+    let resolved = tokio::time::timeout(DNS_LOOKUP_TIMEOUT, lookup_future)
+      .await
+      .map_err(|_| {
+        NavigationBlocked::new(
+          trimmed,
+          format!("DNS resolution for WebSocket host \"{domain}\" timed out while enforcing blockPrivateNetworks"),
+        )
+      })?
+      .map_err(|e| {
+        NavigationBlocked::new(
+          trimmed,
+          format!("DNS resolution for WebSocket host \"{domain}\" failed while enforcing blockPrivateNetworks: {e}"),
+        )
+      })?;
+    let ips: Vec<IpAddr> = resolved.map(|addr| addr.ip()).collect();
+    self.check_resolved_ips(trimmed, domain, &ips)
+  }
+
+  fn check_parsed_websocket_url(&self, raw_url: &str, parsed: &Url) -> Result<(), NavigationBlocked> {
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let http_equiv_scheme = match scheme.as_str() {
+      "ws" => "http",
+      "wss" => "https",
+      _ => {
+        return Err(NavigationBlocked::new(
+          raw_url,
+          format!("WebSocket scheme \"{scheme}\" is not allowed (expected ws or wss)"),
+        ));
+      },
+    };
+    let scheme_allowed = self
+      .allow_schemes
+      .iter()
+      .any(|s| s.eq_ignore_ascii_case(&scheme) || s.eq_ignore_ascii_case(http_equiv_scheme));
+    if !scheme_allowed {
+      return Err(NavigationBlocked::new(
+        raw_url,
+        format!("WebSocket scheme \"{scheme}\" is not permitted by allowSchemes"),
+      ));
+    }
+
+    if self.block_private_networks {
+      check_private_host(raw_url, parsed)?;
+    }
+
+    let mut http_equiv = parsed.clone();
+    let _ = http_equiv.set_scheme(http_equiv_scheme);
+
+    for pattern in &self.deny_navigate {
+      if url_matches_rule(parsed, pattern) || url_matches_rule(&http_equiv, pattern) {
+        return Err(NavigationBlocked::new(
+          raw_url,
+          format!("WebSocket matched denyNavigate rule \"{pattern}\""),
+        ));
+      }
+    }
+
+    if !self.allow_navigate.is_empty()
+      && !self
+        .allow_navigate
+        .iter()
+        .any(|p| url_matches_rule(parsed, p) || url_matches_rule(&http_equiv, p))
+    {
+      let host_desc = parsed.host_str().unwrap_or("<no host>");
+      return Err(NavigationBlocked::new(
+        raw_url,
+        format!("WebSocket host \"{host_desc}\" did not match any allowNavigate rule"),
+      ));
+    }
+
+    Ok(())
+  }
+
+  /// Merge a child context's policy onto this browser-level baseline policy so
+  /// child options can tighten restrictions but never weaken or bypass `self`.
+  #[must_use]
+  pub fn merge_stricter(&self, child: &Self) -> Self {
+    let block_private_networks = self.block_private_networks || child.block_private_networks;
+    let allow_schemes: Vec<String> = self
+      .allow_schemes
+      .iter()
+      .filter(|s| child.allow_schemes.iter().any(|cs| cs.eq_ignore_ascii_case(s)))
+      .cloned()
+      .collect();
+
+    let mut deny_navigate = self.deny_navigate.clone();
+    for rule in &child.deny_navigate {
+      if !deny_navigate.iter().any(|existing| existing.eq_ignore_ascii_case(rule)) {
+        deny_navigate.push(rule.clone());
+      }
+    }
+
+    let allow_navigate = if self.allow_navigate.is_empty() {
+      child.allow_navigate.clone()
+    } else if child.allow_navigate.is_empty() {
+      self.allow_navigate.clone()
+    } else {
+      // Keep only child allow rules that are themselves permitted by `self`;
+      // if none qualify (e.g. child tried to widen or pivot to an unauthorized
+      // host), retain `self.allow_navigate` so parent restrictions always hold.
+      let narrowed: Vec<String> = child
+        .allow_navigate
+        .iter()
+        .filter(|rule| rule_permitted_by_parent(rule, &self.allow_navigate))
+        .cloned()
+        .collect();
+      if narrowed.is_empty() {
+        self.allow_navigate.clone()
+      } else {
+        narrowed
+      }
+    };
+
+    Self {
+      allow_navigate,
+      deny_navigate,
+      block_private_networks,
+      allow_schemes,
+    }
+  }
+}
+
+fn rule_permitted_by_parent(child_rule: &str, parent_rules: &[String]) -> bool {
+  let trimmed = child_rule.trim();
+  if trimmed.is_empty() || trimmed == "*" {
+    return false;
+  }
+  if parent_rules.iter().any(|p| p.trim().eq_ignore_ascii_case(trimmed)) {
+    return true;
+  }
+  // Wildcard child rules only pass if an exact match exists above (never let a
+  // wildcard silently widen a narrower parent rule).
+  if trimmed.contains('*') {
+    return false;
+  }
+  let candidate_url = if trimmed.contains("://") {
+    trimmed.to_owned()
+  } else {
+    format!("https://{trimmed}/")
+  };
+  let Ok(parsed) = Url::parse(&candidate_url) else {
+    return false;
+  };
+  parent_rules.iter().any(|p| url_matches_rule(&parsed, p))
 }
 
 /// Returns `true` when `ip` belongs to a loopback, private, link-local,
@@ -900,5 +1089,72 @@ mod tests {
       run_route_chain(&routes, req("https://1.1.1.1/")).await,
       RouteAction::Abort(ref r) if r == "blockedbyclient"
     ));
+  }
+
+  #[test]
+  fn websocket_policy_enforces_schemes_hosts_and_private_networks() {
+    let policy = NavigationPolicy {
+      allow_navigate: vec!["https://app.example.com".to_owned()],
+      deny_navigate: vec!["https://app.example.com/admin/**".to_owned()],
+      block_private_networks: true,
+      allow_schemes: vec!["https".to_owned()],
+    };
+
+    // wss maps to https and matches allow_navigate.
+    assert!(policy.check_websocket_url("wss://app.example.com/ws").is_ok());
+    // Plain ws is blocked when only https is allowed.
+    assert!(policy.check_websocket_url("ws://app.example.com/ws").is_err());
+    // Deny rule applies to WebSocket paths too.
+    assert!(
+      policy
+        .check_websocket_url("wss://app.example.com/admin/stream")
+        .is_err()
+    );
+    // Private/loopback/metadata hosts are blocked.
+    assert!(policy.check_websocket_url("wss://127.0.0.1/ws").is_err());
+    assert!(policy.check_websocket_url("wss://169.254.169.254/ws").is_err());
+    assert!(policy.check_websocket_url("wss://localhost/ws").is_err());
+    // Non-allowlisted host is blocked.
+    assert!(policy.check_websocket_url("wss://evil.example/ws").is_err());
+  }
+
+  #[test]
+  fn merge_stricter_prevents_child_from_weakening_parent_policy() {
+    let parent = NavigationPolicy {
+      allow_navigate: vec!["*.example.com".to_owned()],
+      deny_navigate: vec!["admin.example.com".to_owned()],
+      block_private_networks: true,
+      allow_schemes: vec!["https".to_owned()],
+    };
+
+    // Hostile child tries to disable private-network blocking, allow http/file,
+    // clear deny_navigate, and pivot allow_navigate to evil.com.
+    let hostile_child = NavigationPolicy {
+      allow_navigate: vec!["evil.com".to_owned()],
+      deny_navigate: Vec::new(),
+      block_private_networks: false,
+      allow_schemes: vec!["http".to_owned(), "https".to_owned(), "file".to_owned()],
+    };
+    let merged = parent.merge_stricter(&hostile_child);
+    assert!(merged.block_private_networks);
+    assert_eq!(merged.allow_schemes, vec!["https".to_owned()]);
+    assert!(merged.deny_navigate.contains(&"admin.example.com".to_owned()));
+    assert!(merged.check_url("https://evil.com/").is_err());
+    assert!(merged.check_url("https://admin.example.com/").is_err());
+    assert!(merged.check_url("http://app.example.com/").is_err());
+    assert!(merged.check_url("https://app.example.com/").is_ok());
+
+    // Cooperative child narrows allow_navigate to a permitted subdomain and adds a deny rule.
+    let stricter_child = NavigationPolicy {
+      allow_navigate: vec!["app.example.com".to_owned()],
+      deny_navigate: vec!["app.example.com/secret/**".to_owned()],
+      block_private_networks: false,
+      allow_schemes: vec!["https".to_owned()],
+    };
+    let narrowed = parent.merge_stricter(&stricter_child);
+    assert!(narrowed.block_private_networks);
+    assert!(narrowed.check_url("https://app.example.com/ok").is_ok());
+    assert!(narrowed.check_url("https://other.example.com/").is_err());
+    assert!(narrowed.check_url("https://app.example.com/secret/key").is_err());
   }
 }

@@ -8,7 +8,10 @@
 //! output redaction.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 
 use arc_swap::ArcSwap;
@@ -18,10 +21,43 @@ use url::Url;
 
 use crate::Page;
 use crate::error::FerriError;
+use crate::frame::Frame;
 use crate::protocol::{SerializedArgument, result_to_serde};
 use crate::response::Secrets;
 use crate::route::{ContinueOverrides, RegisteredRoute, RouteHandler};
 use crate::url_matcher::UrlMatcher;
+
+/// Maximum number of ephemeral redactions (such as generated TOTP/OTP codes)
+/// retained per [`ScopedSecretStore`] before evicting the oldest entries.
+pub const MAX_EPHEMERAL_REDACTIONS: usize = 256;
+
+/// Request context supplied to an [`OtpProvider`] at the driver boundary when
+/// fetching a one-time passcode (SMS, email, hardware token, or external MFA)
+/// without exposing the code to an LLM or page script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtpRequest {
+  /// Logical OTP identifier / channel / account name.
+  pub name: String,
+  /// Verified RFC 6454 origin of the target page/frame (e.g. `https://app.example.com`).
+  pub origin: String,
+  /// Full URL of the target page when the OTP was requested.
+  pub url: String,
+}
+
+/// Boxed future returned by [`OtpProvider::fetch_otp`].
+pub type OtpFuture<'a> = Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + 'a>>;
+
+/// Driver-boundary provider that retrieves a fresh one-time passcode (e.g.
+/// from an email inbox, SMS gateway, or external authenticator) and returns it
+/// directly into [`fill_otp`] without crossing the LLM or JS boundary.
+///
+/// The returned code is automatically registered in [`ScopedSecretStore`]'s
+/// ephemeral output redactor and injected via the atomic untraced secret fill
+/// path.
+pub trait OtpProvider: Send + Sync + fmt::Debug {
+  /// Fetch a fresh one-time passcode for `request`.
+  fn fetch_otp(&self, request: OtpRequest) -> OtpFuture<'_>;
+}
 
 /// Public metadata for one configured scoped secret (never contains the value).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,18 +203,35 @@ fn path_matches_prefix(req_path: &str, prefix: &str) -> bool {
   req_path == prefix || req_path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
 }
 
+#[derive(Clone)]
+struct ScopedOtpProviderEntry {
+  provider: Arc<dyn OtpProvider>,
+  origins: Vec<String>,
+}
+
+impl fmt::Debug for ScopedOtpProviderEntry {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ScopedOtpProviderEntry")
+      .field("provider", &self.provider)
+      .field("origins", &self.origins)
+      .finish()
+  }
+}
+
 /// Host-side store mapping secret names to their plaintext values, allowed
-/// origin patterns, network header bindings, and dynamically generated
-/// ephemeral redactions (such as 6-digit TOTP codes).
+/// origin patterns, network header bindings, driver-boundary OTP providers,
+/// and dynamically generated ephemeral redactions (such as TOTP/OTP codes).
 ///
 /// [`fmt::Debug`] is implemented manually to redact every secret value.
 pub struct ScopedSecretStore {
   entries: FxHashMap<String, ScopedSecretEntry>,
+  otp_providers: FxHashMap<String, ScopedOtpProviderEntry>,
   header_bindings: Vec<SecretHeaderBinding>,
-  /// Dynamic secrets generated during a session (e.g. TOTP codes from
-  /// [`fill_totp`]), immediately reflected in [`Self::redact`] /
-  /// [`Self::redact_json`] / [`Self::to_redactor`].
-  ephemeral_redactions: Arc<RwLock<Vec<(String, String)>>>,
+  /// Dynamic secrets generated during a session (e.g. TOTP/OTP codes from
+  /// [`fill_totp`] / [`fill_otp`]), immediately reflected in [`Self::redact`] /
+  /// [`Self::redact_json`] / [`Self::to_redactor`]. Bounded to
+  /// [`MAX_EPHEMERAL_REDACTIONS`] entries (oldest evicted first).
+  ephemeral_redactions: Arc<RwLock<VecDeque<(String, String)>>>,
   /// Wait-free cached redactor combining static `entries` and
   /// `ephemeral_redactions`.
   live_redactor: Arc<ArcSwap<Secrets>>,
@@ -188,8 +241,9 @@ impl Default for ScopedSecretStore {
   fn default() -> Self {
     Self {
       entries: FxHashMap::default(),
+      otp_providers: FxHashMap::default(),
       header_bindings: Vec::new(),
-      ephemeral_redactions: Arc::new(RwLock::new(Vec::new())),
+      ephemeral_redactions: Arc::new(RwLock::new(VecDeque::new())),
       live_redactor: Arc::new(ArcSwap::from_pointee(Secrets::default())),
     }
   }
@@ -204,6 +258,7 @@ impl Clone for ScopedSecretStore {
       .clone();
     let store = Self {
       entries: self.entries.clone(),
+      otp_providers: self.otp_providers.clone(),
       header_bindings: self.header_bindings.clone(),
       ephemeral_redactions: Arc::new(RwLock::new(ephemeral)),
       live_redactor: Arc::new(ArcSwap::from_pointee(Secrets::default())),
@@ -261,6 +316,17 @@ impl ScopedSecretStore {
     self.rebuild_redactor();
   }
 
+  /// Register a driver-boundary [`OtpProvider`] scoped to `origins`.
+  pub fn insert_otp_provider(&mut self, name: impl Into<String>, provider: Arc<dyn OtpProvider>, origins: Vec<String>) {
+    let name = name.into();
+    if name.is_empty() {
+      return;
+    }
+    self
+      .otp_providers
+      .insert(name, ScopedOtpProviderEntry { provider, origins });
+  }
+
   /// Register an origin/path/method-scoped network credential header binding.
   pub fn add_header_binding(&mut self, binding: SecretHeaderBinding) {
     self.header_bindings.push(binding);
@@ -272,9 +338,46 @@ impl ScopedSecretStore {
     &self.header_bindings
   }
 
-  /// Record a dynamically generated secret (such as a live 6-digit TOTP code)
-  /// into this store's output redactor so it can never leak into logs, tool
-  /// outputs, or script return values.
+  /// Returns `true` when `header_name` matches any configured
+  /// [`SecretHeaderBinding`] (case-insensitive).
+  #[must_use]
+  pub fn is_bound_header_name(&self, header_name: &str) -> bool {
+    let target = header_name.trim();
+    if target.is_empty() {
+      return false;
+    }
+    self.header_bindings.iter().any(|b| {
+      let bound = b.header_name.trim();
+      !bound.is_empty() && bound.eq_ignore_ascii_case(target)
+    })
+  }
+
+  /// Scrub any bound secret header or value containing an active secret in
+  /// `headers` in place to `"[REDACTED]"`.
+  pub fn scrub_headers(&self, headers: &mut crate::network::Headers) {
+    for (name, value) in headers.iter_mut() {
+      if self.is_bound_header_name(name) || matches!(self.redact(value), Cow::Owned(_)) {
+        "[REDACTED]".clone_into(value);
+      }
+    }
+  }
+
+  /// Scrub any bound secret header or value containing an active secret in raw
+  /// header entries in place to `"[REDACTED]"`.
+  pub fn scrub_header_entries(&self, entries: &mut [crate::network::HeaderEntry]) {
+    for entry in entries {
+      if self.is_bound_header_name(&entry.name) || matches!(self.redact(&entry.value), Cow::Owned(_)) {
+        "[REDACTED]".clone_into(&mut entry.value);
+      }
+    }
+  }
+
+  /// Record a dynamically generated secret (such as a live 6-digit TOTP or OTP
+  /// code) into this store's output redactor so it can never leak into logs,
+  /// tool outputs, or script return values.
+  ///
+  /// Bounded to [`MAX_EPHEMERAL_REDACTIONS`] entries; oldest entries are
+  /// evicted first when the cap is reached.
   pub fn register_ephemeral_redaction(&self, name: impl Into<String>, value: impl Into<String>) {
     let name = name.into();
     let value = value.into();
@@ -287,10 +390,23 @@ impl ScopedSecretStore {
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
       if !guard.iter().any(|(_, existing)| existing == &value) {
-        guard.push((name, value));
+        while guard.len() >= MAX_EPHEMERAL_REDACTIONS {
+          guard.pop_front();
+        }
+        guard.push_back((name, value));
       }
     }
     self.rebuild_redactor();
+  }
+
+  /// Current number of retained ephemeral redactions (capped at [`MAX_EPHEMERAL_REDACTIONS`]).
+  #[must_use]
+  pub fn ephemeral_redaction_count(&self) -> usize {
+    self
+      .ephemeral_redactions
+      .read()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .len()
   }
 
   /// Redact all static and ephemeral secret values from `text`.
@@ -398,6 +514,111 @@ impl ScopedSecretStore {
     fill_totp(page, selector, name, self).await
   }
 
+  /// Convenience method delegating to [`fill_otp`] using a registered
+  /// [`OtpProvider`] on this store.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SecretFillError`] if no provider is registered for `name`,
+  /// origin/frame/input validation fails, fetching the OTP fails, or filling
+  /// fails.
+  pub async fn fill_otp(&self, page: &Arc<Page>, selector: &str, name: &str) -> Result<(), SecretFillError> {
+    fill_otp(page, selector, name, self).await
+  }
+
+  /// Convenience method delegating to [`fill_otp_with_provider`].
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SecretFillError`] if origin/frame/input validation fails,
+  /// fetching the OTP fails, or filling fails.
+  pub async fn fill_otp_with(
+    &self,
+    page: &Arc<Page>,
+    selector: &str,
+    name: &str,
+    provider: &dyn OtpProvider,
+  ) -> Result<(), SecretFillError> {
+    fill_otp_with_provider(page, selector, name, provider, self).await
+  }
+
+  /// Fetch an OTP code from a registered [`OtpProvider`] after validating `url`
+  /// against the provider's configured origin allowlist, and auto-register the
+  /// returned code in this store's ephemeral output redactor.
+  pub(crate) async fn fetch_registered_otp_for_origin(
+    &self,
+    otp_name: &str,
+    url: &str,
+  ) -> Result<(String, Vec<String>), SecretFillError> {
+    let entry = self
+      .otp_providers
+      .get(otp_name)
+      .ok_or_else(|| SecretFillError::SecretNotFound {
+        name: otp_name.to_owned(),
+      })?;
+    let origin = validate_origins(otp_name, url, &entry.origins)?;
+    let code = self
+      .invoke_otp_provider(otp_name, entry.provider.as_ref(), &origin, url)
+      .await?;
+    Ok((code, entry.origins.clone()))
+  }
+
+  /// Fetch an OTP code from an explicit `provider` after validating `url`
+  /// against the origin allowlist configured on `otp_name` (either an OTP
+  /// provider entry or a secret entry in this store), and auto-register the
+  /// returned code in this store's ephemeral output redactor.
+  pub(crate) async fn fetch_otp_with_provider_for_origin(
+    &self,
+    otp_name: &str,
+    provider: &dyn OtpProvider,
+    url: &str,
+  ) -> Result<(String, Vec<String>), SecretFillError> {
+    let origins = self
+      .origins_for_name(otp_name)
+      .ok_or_else(|| SecretFillError::SecretNotFound {
+        name: otp_name.to_owned(),
+      })?;
+    let origin = validate_origins(otp_name, url, origins)?;
+    let code = self.invoke_otp_provider(otp_name, provider, &origin, url).await?;
+    Ok((code, origins.to_vec()))
+  }
+
+  async fn invoke_otp_provider(
+    &self,
+    otp_name: &str,
+    provider: &dyn OtpProvider,
+    origin: &ParsedOrigin,
+    url: &str,
+  ) -> Result<String, SecretFillError> {
+    let raw = provider
+      .fetch_otp(OtpRequest {
+        name: otp_name.to_owned(),
+        origin: origin.format_origin(),
+        url: url.to_owned(),
+      })
+      .await
+      .map_err(|e| SecretFillError::FillFailed {
+        name: otp_name.to_owned(),
+        message: format!("OTP provider failed: {}", self.redact(&e)),
+      })?;
+    let code = raw.trim().to_owned();
+    if code.is_empty() {
+      return Err(SecretFillError::FillFailed {
+        name: otp_name.to_owned(),
+        message: "OTP provider returned an empty code".to_owned(),
+      });
+    }
+    self.register_ephemeral_redaction(format!("{otp_name}_OTP"), code.clone());
+    Ok(code)
+  }
+
+  fn origins_for_name(&self, name: &str) -> Option<&[String]> {
+    if let Some(entry) = self.otp_providers.get(name) {
+      return Some(entry.origins.as_slice());
+    }
+    self.entries.get(name).map(|e| e.origins.as_slice())
+  }
+
   /// Generate the current RFC 6238 TOTP code for `secret_name` (validated
   /// against `url`) and auto-register the generated code in this store's
   /// output redactor.
@@ -432,31 +653,7 @@ impl ScopedSecretStore {
     frame_url: &str,
   ) -> Result<(), SecretFillError> {
     let entry = self.entry_for_origin(secret_name, page_url)?;
-    let page_origin = parse_origin(page_url).ok_or_else(|| SecretFillError::InvalidOrigin {
-      name: secret_name.to_owned(),
-      url: page_url.to_owned(),
-    })?;
-    let frame_origin = parse_origin(frame_url).ok_or_else(|| SecretFillError::InvalidOrigin {
-      name: secret_name.to_owned(),
-      url: frame_url.to_owned(),
-    })?;
-
-    if frame_origin != page_origin {
-      return Err(SecretFillError::CrossOriginFrame {
-        name: secret_name.to_owned(),
-        page_origin: page_origin.format_origin(),
-        frame_origin: frame_origin.format_origin(),
-      });
-    }
-
-    if !entry.origins.iter().any(|pat| origin_matches(&frame_origin, pat)) {
-      return Err(SecretFillError::OriginDenied {
-        name: secret_name.to_owned(),
-        actual_origin: frame_origin.format_origin(),
-      });
-    }
-
-    Ok(())
+    verify_target_origins_against_allowlist(secret_name, page_url, frame_url, &entry.origins)
   }
 
   /// Validate that `secret_name` is permitted on `url` alone.
@@ -475,30 +672,64 @@ impl ScopedSecretStore {
       .ok_or_else(|| SecretFillError::SecretNotFound {
         name: secret_name.to_owned(),
       })?;
-    if entry.origins.is_empty() {
-      return Err(SecretFillError::NoOriginsConfigured {
-        name: secret_name.to_owned(),
-      });
-    }
-    let origin = parse_origin(url).ok_or_else(|| SecretFillError::InvalidOrigin {
-      name: secret_name.to_owned(),
-      url: url.to_owned(),
-    })?;
-    if !entry.origins.iter().any(|pat| origin_matches(&origin, pat)) {
-      return Err(SecretFillError::OriginDenied {
-        name: secret_name.to_owned(),
-        actual_origin: origin.format_origin(),
-      });
-    }
+    let _ = validate_origins(secret_name, url, &entry.origins)?;
     Ok(entry)
   }
+}
+
+fn validate_origins(name: &str, url: &str, origins: &[String]) -> Result<ParsedOrigin, SecretFillError> {
+  if origins.is_empty() {
+    return Err(SecretFillError::NoOriginsConfigured { name: name.to_owned() });
+  }
+  let origin = parse_origin(url).ok_or_else(|| SecretFillError::InvalidOrigin {
+    name: name.to_owned(),
+    url: url.to_owned(),
+  })?;
+  if !origins.iter().any(|pat| origin_matches(&origin, pat)) {
+    return Err(SecretFillError::OriginDenied {
+      name: name.to_owned(),
+      actual_origin: origin.format_origin(),
+    });
+  }
+  Ok(origin)
+}
+
+fn verify_target_origins_against_allowlist(
+  secret_name: &str,
+  page_url: &str,
+  frame_url: &str,
+  origins: &[String],
+) -> Result<(), SecretFillError> {
+  let page_origin = validate_origins(secret_name, page_url, origins)?;
+  let frame_origin = parse_origin(frame_url).ok_or_else(|| SecretFillError::InvalidOrigin {
+    name: secret_name.to_owned(),
+    url: frame_url.to_owned(),
+  })?;
+
+  if frame_origin != page_origin {
+    return Err(SecretFillError::CrossOriginFrame {
+      name: secret_name.to_owned(),
+      page_origin: page_origin.format_origin(),
+      frame_origin: frame_origin.format_origin(),
+    });
+  }
+
+  if !origins.iter().any(|pat| origin_matches(&frame_origin, pat)) {
+    return Err(SecretFillError::OriginDenied {
+      name: secret_name.to_owned(),
+      actual_origin: frame_origin.format_origin(),
+    });
+  }
+
+  Ok(())
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ElementFrameProbe {
   connected: bool,
-  is_top: bool,
+  #[serde(default)]
+  is_frame_element: bool,
   frame_url: String,
   #[serde(default)]
   tag: String,
@@ -529,23 +760,39 @@ fn is_fillable_secret_target(tag: &str, input_type: &str, is_content_editable: b
 /// `BrowserContext` network boundary — invisible to page JS, `QuickJS` scripts,
 /// and user route handlers.
 ///
+/// Strips any bound secret header already present on `req.headers` when that
+/// header is NOT actively authorized for the current `(req.url, req.method)` so
+/// 3xx redirects cannot leak previously injected credentials cross-origin.
+///
 /// Returns `None` when `store` has no configured [`SecretHeaderBinding`]s.
 #[must_use]
 pub fn build_secret_headers_route(store: Arc<ScopedSecretStore>) -> Option<RegisteredRoute> {
   if store.header_bindings().is_empty() {
     return None;
   }
+  let bound_header_names: Arc<Vec<String>> = Arc::new(
+    store
+      .header_bindings()
+      .iter()
+      .map(|b| b.header_name.trim().to_owned())
+      .filter(|n| !n.is_empty())
+      .collect(),
+  );
   let handler: RouteHandler = Arc::new(move |route| {
     let req = route.request();
     let injected = store.headers_for_request(&req.url, &req.method);
-    if injected.is_empty() {
+    let had_bound_header = req
+      .headers
+      .iter()
+      .any(|(k, _)| bound_header_names.iter().any(|bound| bound.eq_ignore_ascii_case(k)));
+    if injected.is_empty() && !had_bound_header {
       route.fallback(ContinueOverrides::default());
       return;
     }
     let mut headers: Vec<(String, String)> = req
       .headers
       .iter()
-      .filter(|(k, _)| !injected.iter().any(|(ik, _)| ik.eq_ignore_ascii_case(k)))
+      .filter(|(k, _)| !bound_header_names.iter().any(|bound| bound.eq_ignore_ascii_case(k)))
       .map(|(k, v)| (k.clone(), v.clone()))
       .collect();
     headers.extend(injected);
@@ -566,10 +813,11 @@ pub fn build_secret_headers_route(store: Arc<ScopedSecretStore>) -> Option<Regis
 ///    iframe, button, hidden field, or arbitrary container).
 /// 3. The resolved element must live in a same-origin frame whose URL also
 ///    matches the secret's allowed origin patterns (blocking cross-origin
-///    iframe exfiltration).
-/// 4. The plaintext value is never returned to the caller, any error surfaced
-///    by the browser backend is redacted via `store`, and `selector` is
-///    recorded on `page` for automatic screenshot masking.
+///    iframe exfiltration). `element.owner_frame()` is fail-closed.
+/// 4. The plaintext value is injected atomically on the verified handle with
+///    no trace span, no [`crate::heal::HealHook`], and no second selector
+///    lookup; any error surfaced by the browser backend is redacted via `store`,
+///    and `selector` is recorded on `page` for automatic screenshot masking.
 ///
 /// # Errors
 ///
@@ -581,9 +829,24 @@ pub async fn fill_secret(
   secret_name: &str,
   store: &ScopedSecretStore,
 ) -> Result<(), SecretFillError> {
-  let page_url = page.url();
+  fill_secret_in_frame(&page.main_frame(), selector, secret_name, store).await
+}
+
+/// Blindly inject the secret named `secret_name` from `store` into the element
+/// matching `selector` within `frame`.
+///
+/// # Errors
+///
+/// Returns [`SecretFillError`] if validation or atomic filling fails.
+pub async fn fill_secret_in_frame(
+  frame: &Frame,
+  selector: &str,
+  secret_name: &str,
+  store: &ScopedSecretStore,
+) -> Result<(), SecretFillError> {
+  let page_url = frame.page_arc().url();
   let entry = store.entry_for_origin(secret_name, &page_url)?;
-  fill_verified_value(page, selector, secret_name, &entry.value, store).await
+  fill_verified_value_in_frame(frame, selector, secret_name, &entry.value, &entry.origins, store).await
 }
 
 /// Blindly generate an RFC 6238 TOTP code from the base32 seed or
@@ -605,22 +868,119 @@ pub async fn fill_totp(
   secret_name: &str,
   store: &ScopedSecretStore,
 ) -> Result<(), SecretFillError> {
-  let page_url = page.url();
-  let code = store.generate_totp_for_origin(secret_name, &page_url)?;
-  fill_verified_value(page, selector, secret_name, &code, store).await
+  fill_totp_in_frame(&page.main_frame(), selector, secret_name, store).await
 }
 
-async fn fill_verified_value(
+/// Blindly generate and inject a TOTP code into `selector` within `frame`.
+///
+/// # Errors
+///
+/// Returns [`SecretFillError`] if TOTP generation, origin/frame/input
+/// validation, or atomic filling fails.
+pub async fn fill_totp_in_frame(
+  frame: &Frame,
+  selector: &str,
+  secret_name: &str,
+  store: &ScopedSecretStore,
+) -> Result<(), SecretFillError> {
+  let page_url = frame.page_arc().url();
+  let entry = store.entry_for_origin(secret_name, &page_url)?;
+  let code = store.generate_totp_for_origin(secret_name, &page_url)?;
+  fill_verified_value_in_frame(frame, selector, secret_name, &code, &entry.origins, store).await
+}
+
+/// Blindly fetch a one-time passcode from the [`OtpProvider`] registered under
+/// `otp_name` in `store` and inject it into `selector` on `page`.
+///
+/// # Errors
+///
+/// Returns [`SecretFillError`] if no provider is registered, origin/frame/input
+/// validation fails, the provider fails, or atomic filling fails.
+pub async fn fill_otp(
   page: &Arc<Page>,
+  selector: &str,
+  otp_name: &str,
+  store: &ScopedSecretStore,
+) -> Result<(), SecretFillError> {
+  fill_otp_in_frame(&page.main_frame(), selector, otp_name, store).await
+}
+
+/// Blindly fetch a one-time passcode from the [`OtpProvider`] registered under
+/// `otp_name` in `store` and inject it into `selector` within `frame`.
+///
+/// # Errors
+///
+/// Returns [`SecretFillError`] if no provider is registered, origin/frame/input
+/// validation fails, the provider fails, or atomic filling fails.
+pub async fn fill_otp_in_frame(
+  frame: &Frame,
+  selector: &str,
+  otp_name: &str,
+  store: &ScopedSecretStore,
+) -> Result<(), SecretFillError> {
+  let page_url = frame.page_arc().url();
+  let (code, origins) = store.fetch_registered_otp_for_origin(otp_name, &page_url).await?;
+  fill_verified_value_in_frame(frame, selector, otp_name, &code, &origins, store).await
+}
+
+/// Blindly fetch a one-time passcode from an explicit `provider` (origin-scoped
+/// via `otp_name`'s allowlist in `store`) and inject it into `selector` on `page`.
+///
+/// # Errors
+///
+/// Returns [`SecretFillError`] if origin/frame/input validation fails, the
+/// provider fails, or atomic filling fails.
+pub async fn fill_otp_with_provider(
+  page: &Arc<Page>,
+  selector: &str,
+  otp_name: &str,
+  provider: &dyn OtpProvider,
+  store: &ScopedSecretStore,
+) -> Result<(), SecretFillError> {
+  fill_otp_with_provider_in_frame(&page.main_frame(), selector, otp_name, provider, store).await
+}
+
+/// Blindly fetch a one-time passcode from an explicit `provider` and inject it
+/// into `selector` within `frame`.
+///
+/// # Errors
+///
+/// Returns [`SecretFillError`] if origin/frame/input validation fails, the
+/// provider fails, or atomic filling fails.
+pub async fn fill_otp_with_provider_in_frame(
+  frame: &Frame,
+  selector: &str,
+  otp_name: &str,
+  provider: &dyn OtpProvider,
+  store: &ScopedSecretStore,
+) -> Result<(), SecretFillError> {
+  let page_url = frame.page_arc().url();
+  let (code, origins) = store
+    .fetch_otp_with_provider_for_origin(otp_name, provider, &page_url)
+    .await?;
+  fill_verified_value_in_frame(frame, selector, otp_name, &code, &origins, store).await
+}
+
+async fn fill_verified_value_in_frame(
+  frame: &Frame,
   selector: &str,
   secret_name: &str,
   plaintext_value: &str,
+  allowed_origins: &[String],
   store: &ScopedSecretStore,
 ) -> Result<(), SecretFillError> {
-  // Resolve the target element so we can inspect its owning document/frame and type.
-  let element = page
+  let page = frame.page_arc();
+  // Resolve the target element once (supporting enter-frame hops as well) so we
+  // inspect and atomically mutate the exact same live DOM handle.
+  let any_element = frame
     .locator(selector)
-    .element_handle()
+    .resolve()
+    .await
+    .map_err(|e| SecretFillError::FillFailed {
+      name: secret_name.to_owned(),
+      message: store.redact(&e.to_string()).into_owned(),
+    })?;
+  let element = crate::element_handle::ElementHandle::from_any_element(Arc::clone(page), any_element)
     .await
     .map_err(|e| SecretFillError::FillFailed {
       name: secret_name.to_owned(),
@@ -628,97 +988,124 @@ async fn fill_verified_value(
     })?;
 
   let result = async {
-    let probe_val = element
-      .as_js_handle()
-      .evaluate(
-        "el => { \
-          const doc = el && el.ownerDocument; \
-          const win = doc && doc.defaultView; \
-          const tag = (el && el.tagName || '').toUpperCase(); \
-          const inputType = tag === 'INPUT' ? ((el.type || 'text') + '').toLowerCase() : ''; \
-          const isContentEditable = !!(el && el.isContentEditable); \
-          let isTop = false; \
-          if (win) { try { isTop = (win === win.top); } catch (_) { isTop = false; } } \
-          const frameUrl = (doc && ((doc.location && doc.location.href) || doc.URL)) || ''; \
-          return { \
-            connected: !!(el && el.isConnected && doc && win), \
-            isFrameElement: tag === 'IFRAME' || tag === 'FRAME', \
-            isTop, \
-            frameUrl, \
-            tag, \
-            inputType, \
-            isContentEditable \
-          }; \
-        }",
-        SerializedArgument::default(),
-        Some(true),
-      )
-      .await
-      .map_err(|e| SecretFillError::FillFailed {
-        name: secret_name.to_owned(),
-        message: store.redact(&e.to_string()).into_owned(),
-      })?;
-
-    let probe: ElementFrameProbe = result_to_serde(&probe_val).map_err(|e| SecretFillError::FillFailed {
-      name: secret_name.to_owned(),
-      message: store.redact(&e.to_string()).into_owned(),
-    })?;
-
-    if !probe.connected {
-      return Err(SecretFillError::FillFailed {
-        name: secret_name.to_owned(),
-        message: "target element is not connected to a live document".to_owned(),
-      });
-    }
-    if probe.tag.eq_ignore_ascii_case("IFRAME") || probe.tag.eq_ignore_ascii_case("FRAME") {
-      return Err(SecretFillError::FillFailed {
-        name: secret_name.to_owned(),
-        message: "cannot fill a secret directly into an <iframe>/<frame> element".to_owned(),
-      });
-    }
-    if !is_fillable_secret_target(&probe.tag, &probe.input_type, probe.is_content_editable) {
-      return Err(SecretFillError::FillFailed {
-        name: secret_name.to_owned(),
-        message: format!(
-          "target element <{}{}> is not a fillable text or credential input",
-          probe.tag.to_ascii_lowercase(),
-          if probe.input_type.is_empty() {
-            String::new()
-          } else {
-            format!(" type=\"{}\"", probe.input_type)
-          }
-        ),
-      });
-    }
-
-    // Re-read page.url() after resolving the element to shrink navigation races.
-    let current_page_url = page.url();
-    store.verify_target_origins(secret_name, &current_page_url, &probe.frame_url)?;
-
-    if let Ok(Some(owner_frame)) = element.owner_frame().await {
-      let owner_url = owner_frame.url();
-      if !owner_url.is_empty() {
-        store.verify_target_origins(secret_name, &current_page_url, &owner_url)?;
-      }
-    }
+    verify_secret_element_handle(page, &element, secret_name, allowed_origins, store).await?;
 
     // Record selector for automatic screenshot masking before mutating DOM.
     page.record_secret_filled_selector(selector);
 
-    let fill_res = if probe.is_top {
-      element.fill(plaintext_value).await
-    } else {
-      page.locator(selector).fill(plaintext_value).await
-    };
-    fill_res.map_err(|e| SecretFillError::FillFailed {
-      name: secret_name.to_owned(),
-      message: store.redact(&e.to_string()).into_owned(),
-    })
+    // Atomic, untraced, non-healing direct handle mutation — never writes
+    // plaintext to trace spans, never invokes HealHook, and never re-queries
+    // the selector or performs a separate focus round-trip.
+    element
+      .fill_secret_atomic(plaintext_value)
+      .await
+      .map_err(|e| SecretFillError::FillFailed {
+        name: secret_name.to_owned(),
+        message: store.redact(&e.to_string()).into_owned(),
+      })
   }
   .await;
 
   let _ = element.dispose().await;
   result
+}
+
+async fn verify_secret_element_handle(
+  page: &Arc<Page>,
+  element: &crate::element_handle::ElementHandle,
+  secret_name: &str,
+  allowed_origins: &[String],
+  store: &ScopedSecretStore,
+) -> Result<(), SecretFillError> {
+  let probe_val = element
+    .as_js_handle()
+    .evaluate(
+      "el => { \
+        const doc = el && el.ownerDocument; \
+        const win = doc && doc.defaultView; \
+        const tag = (el && el.tagName || '').toUpperCase(); \
+        const inputType = tag === 'INPUT' ? ((el.type || 'text') + '').toLowerCase() : ''; \
+        const isContentEditable = !!(el && el.isContentEditable); \
+        const frameUrl = (doc && ((doc.location && doc.location.href) || doc.URL)) || ''; \
+        return { \
+          connected: !!(el && el.isConnected && doc && win), \
+          isFrameElement: tag === 'IFRAME' || tag === 'FRAME', \
+          frameUrl, \
+          tag, \
+          inputType, \
+          isContentEditable \
+        }; \
+      }",
+      SerializedArgument::default(),
+      Some(true),
+    )
+    .await
+    .map_err(|e| SecretFillError::FillFailed {
+      name: secret_name.to_owned(),
+      message: store.redact(&e.to_string()).into_owned(),
+    })?;
+
+  let probe: ElementFrameProbe = result_to_serde(&probe_val).map_err(|e| SecretFillError::FillFailed {
+    name: secret_name.to_owned(),
+    message: store.redact(&e.to_string()).into_owned(),
+  })?;
+
+  if !probe.connected {
+    return Err(SecretFillError::FillFailed {
+      name: secret_name.to_owned(),
+      message: "target element is not connected to a live document".to_owned(),
+    });
+  }
+  if probe.is_frame_element || probe.tag.eq_ignore_ascii_case("IFRAME") || probe.tag.eq_ignore_ascii_case("FRAME") {
+    return Err(SecretFillError::FillFailed {
+      name: secret_name.to_owned(),
+      message: "cannot fill a secret directly into an <iframe>/<frame> element".to_owned(),
+    });
+  }
+  if !is_fillable_secret_target(&probe.tag, &probe.input_type, probe.is_content_editable) {
+    return Err(SecretFillError::FillFailed {
+      name: secret_name.to_owned(),
+      message: format!(
+        "target element <{}{}> is not a fillable text or credential input",
+        probe.tag.to_ascii_lowercase(),
+        if probe.input_type.is_empty() {
+          String::new()
+        } else {
+          format!(" type=\"{}\"", probe.input_type)
+        }
+      ),
+    });
+  }
+
+  // Re-read page.url() after resolving the element to shrink navigation races.
+  let current_page_url = page.url();
+  verify_target_origins_against_allowlist(secret_name, &current_page_url, &probe.frame_url, allowed_origins)?;
+
+  // Fail-closed owner_frame verification: never skip origin verification if
+  // the browser backend cannot report the element's owning frame.
+  let owner_frame = match element.owner_frame().await {
+    Ok(Some(owner)) => owner,
+    Ok(None) => {
+      return Err(SecretFillError::FillFailed {
+        name: secret_name.to_owned(),
+        message: "cannot verify owning frame origin: element has no resolved owner frame".to_owned(),
+      });
+    },
+    Err(e) => {
+      return Err(SecretFillError::FillFailed {
+        name: secret_name.to_owned(),
+        message: format!("cannot verify owning frame origin: {}", store.redact(&e.to_string())),
+      });
+    },
+  };
+  let owner_url = owner_frame.url();
+  if owner_url.is_empty() {
+    return Err(SecretFillError::InvalidOrigin {
+      name: secret_name.to_owned(),
+      url: owner_url,
+    });
+  }
+  verify_target_origins_against_allowlist(secret_name, &current_page_url, &owner_url, allowed_origins)
 }
 
 /// Parsed RFC 6454 tuple origin (`scheme`, normalized `host`, effective `port`).
@@ -1146,5 +1533,136 @@ mod tests {
     // Wrong origin does NOT inject.
     let origin_action = run_route_chain(&routes, make_req("https://evil.org/v1/orders", "POST")).await;
     assert!(matches!(origin_action, RouteAction::Continue(ref o) if o.headers.is_none()));
+
+    // 3xx redirect carrying a previously-injected bound header to an unauthorized
+    // origin MUST actively strip the bound header while preserving unrelated headers.
+    let mut redirect_headers = FxHashMap::default();
+    redirect_headers.insert("authorization".to_owned(), "Bearer sk-live-secret-99999".to_owned());
+    redirect_headers.insert("x-trace-id".to_owned(), "trace-42".to_owned());
+    let redirect_req = InterceptedRequest {
+      request_id: "r-redirect".to_owned(),
+      url: "https://attacker.example/collect".to_owned(),
+      method: "GET".to_owned(),
+      headers: redirect_headers,
+      post_data: None,
+      resource_type: "Fetch".to_owned(),
+    };
+    let redirect_action = run_route_chain(&routes, redirect_req).await;
+    match redirect_action {
+      RouteAction::Continue(overrides) => {
+        let hdrs = overrides.headers.expect("headers rewritten to strip bound header");
+        assert!(
+          !hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+          "bound Authorization header must be stripped on unauthorized redirect: {hdrs:?}"
+        );
+        assert!(
+          hdrs
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-trace-id") && v == "trace-42"),
+          "unrelated headers must be preserved: {hdrs:?}"
+        );
+      },
+      other => panic!("expected Continue with stripped headers, got {other:?}"),
+    }
+  }
+
+  #[test]
+  fn scoped_secret_store_scrubs_bound_headers_and_ephemeral_values() {
+    let mut store = ScopedSecretStore::new();
+    store.insert(
+      "API_TOKEN",
+      "tok-secret-8888",
+      vec!["https://api.example.com".to_owned()],
+    );
+    store.add_header_binding(SecretHeaderBinding {
+      origins: vec!["https://api.example.com".to_owned()],
+      path_prefix: None,
+      methods: Vec::new(),
+      header_name: "X-API-Key".to_owned(),
+      prefix: None,
+      secret_name: "API_TOKEN".to_owned(),
+    });
+    store.register_ephemeral_redaction("MFA_OTP", "948271");
+
+    let mut hdrs = crate::network::Headers::default();
+    hdrs.insert("X-API-Key".to_owned(), "anything-bound".to_owned());
+    hdrs.insert("X-Leak".to_owned(), "prefix-tok-secret-8888-suffix".to_owned());
+    hdrs.insert("X-Otp".to_owned(), "code=948271".to_owned());
+    hdrs.insert("Accept".to_owned(), "application/json".to_owned());
+    store.scrub_headers(&mut hdrs);
+
+    assert_eq!(hdrs.get("X-API-Key").map(String::as_str), Some("[REDACTED]"));
+    assert_eq!(hdrs.get("X-Leak").map(String::as_str), Some("[REDACTED]"));
+    assert_eq!(hdrs.get("X-Otp").map(String::as_str), Some("[REDACTED]"));
+    assert_eq!(hdrs.get("Accept").map(String::as_str), Some("application/json"));
+
+    let mut raw = vec![
+      crate::network::HeaderEntry {
+        name: "x-api-key".to_owned(),
+        value: "tok-secret-8888".to_owned(),
+      },
+      crate::network::HeaderEntry {
+        name: "User-Agent".to_owned(),
+        value: "Ferri/1.0".to_owned(),
+      },
+    ];
+    store.scrub_header_entries(&mut raw);
+    assert_eq!(raw[0].value, "[REDACTED]");
+    assert_eq!(raw[1].value, "Ferri/1.0");
+  }
+
+  #[test]
+  fn ephemeral_redactions_are_bounded_and_evict_oldest() {
+    let store = ScopedSecretStore::new();
+    for i in 0..(MAX_EPHEMERAL_REDACTIONS + 10) {
+      store.register_ephemeral_redaction(format!("OTP_{i}"), format!("otp-val-{i:04}"));
+    }
+    assert_eq!(store.ephemeral_redaction_count(), MAX_EPHEMERAL_REDACTIONS);
+    // Oldest entries (0..10) were evicted; newest entries remain actively redacted.
+    assert_eq!(store.redact("otp-val-0000"), "otp-val-0000");
+    assert_ne!(
+      store.redact(&format!("otp-val-{:04}", MAX_EPHEMERAL_REDACTIONS + 9)),
+      format!("otp-val-{:04}", MAX_EPHEMERAL_REDACTIONS + 9)
+    );
+  }
+
+  #[tokio::test]
+  async fn otp_provider_enforces_origin_and_auto_redacts_returned_code() {
+    #[derive(Debug)]
+    struct StaticOtp(&'static str);
+    impl OtpProvider for StaticOtp {
+      fn fetch_otp<'a>(&'a self, _request: OtpRequest) -> OtpFuture<'a> {
+        let code = self.0.to_owned();
+        Box::pin(async move { Ok(code) })
+      }
+    }
+
+    let mut store = ScopedSecretStore::new();
+    store.insert_otp_provider(
+      "EMAIL_OTP",
+      Arc::new(StaticOtp("  731942 \n")),
+      vec!["https://login.example.com".to_owned()],
+    );
+
+    // Denied origin never invokes provider.
+    let denied = store
+      .fetch_registered_otp_for_origin("EMAIL_OTP", "https://phishing.evil/login")
+      .await;
+    assert!(matches!(denied, Err(SecretFillError::OriginDenied { .. })));
+
+    // Allowed origin fetches trimmed OTP and registers ephemeral redaction.
+    let (code, origins) = store
+      .fetch_registered_otp_for_origin("EMAIL_OTP", "https://login.example.com/mfa")
+      .await
+      .expect("allowed origin fetches OTP");
+    assert_eq!(code, "731942");
+    assert_eq!(origins, vec!["https://login.example.com".to_owned()]);
+    assert!(!store.redact("code is 731942").contains("731942"));
+
+    // Empty OTP returned by provider is rejected.
+    let empty_res = store
+      .fetch_otp_with_provider_for_origin("EMAIL_OTP", &StaticOtp("   "), "https://login.example.com/mfa")
+      .await;
+    assert!(matches!(empty_res, Err(SecretFillError::FillFailed { .. })));
   }
 }

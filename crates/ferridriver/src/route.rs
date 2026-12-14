@@ -358,16 +358,19 @@ impl InterceptedRequest {
 /// A paused network request. The handler must call exactly one of
 /// `fulfill()`, `continue_route()`, or `abort()` to resume the request.
 ///
-/// If dropped without calling any method, the request is continued
-/// with no modifications (fail-open).
+/// For user routes (`fail_closed == false`), dropping without calling any method
+/// continues the request unmodified (fail-open). For internal security/egress
+/// routes (`fail_closed == true`), dropping without a decision (including on
+/// handler panic) aborts the request with `"blockedbyclient"` (fail-closed).
 pub struct Route {
   request: InterceptedRequest,
   action_tx: Option<tokio::sync::oneshot::Sender<RouteAction>>,
   client: Option<crate::http_client::HttpClient>,
+  fail_closed: bool,
 }
 
 impl Route {
-  /// Create a new Route with its response channel.
+  /// Create a new Route with its response channel (fail-open on drop).
   #[must_use]
   pub fn new(mut request: InterceptedRequest, action_tx: tokio::sync::oneshot::Sender<RouteAction>) -> Self {
     request.headers = crate::network::lowercase_names(&request.headers);
@@ -375,7 +378,31 @@ impl Route {
       request,
       action_tx: Some(action_tx),
       client: None,
+      fail_closed: false,
     }
+  }
+
+  /// Create a new Route that fails closed (`RouteAction::Abort("blockedbyclient")`)
+  /// if dropped without an explicit decision (used for internal security/egress routes).
+  #[must_use]
+  pub fn new_fail_closed(
+    mut request: InterceptedRequest,
+    action_tx: tokio::sync::oneshot::Sender<RouteAction>,
+  ) -> Self {
+    request.headers = crate::network::lowercase_names(&request.headers);
+    Self {
+      request,
+      action_tx: Some(action_tx),
+      client: None,
+      fail_closed: true,
+    }
+  }
+
+  /// Whether dropping this `Route` without resolving it aborts the request
+  /// (`true`) instead of continuing unmodified (`false`).
+  #[must_use]
+  pub const fn is_fail_closed(&self) -> bool {
+    self.fail_closed
   }
 
   /// Playwright: `route.fetch(options?): Promise<APIResponse>`. Sends the
@@ -510,10 +537,13 @@ impl Route {
 
 impl Drop for Route {
   fn drop(&mut self) {
-    // Fail-open: if the handler didn't call fulfill/continue/abort,
-    // continue the request with no modifications.
     if let Some(tx) = self.action_tx.take() {
-      let _ = tx.send(RouteAction::Continue(ContinueOverrides::default()));
+      let action = if self.fail_closed {
+        RouteAction::Abort("blockedbyclient".to_owned())
+      } else {
+        RouteAction::Continue(ContinueOverrides::default())
+      };
+      let _ = tx.send(action);
     }
   }
 }
@@ -851,7 +881,7 @@ pub async fn run_route_chain(
     };
     tried_guards.push(picked.id);
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let mut route = Route::new(request.clone(), tx);
+    let mut route = Route::new_fail_closed(request.clone(), tx);
     route.client = picked.client.clone();
     (picked.handler)(route);
     let action = rx
@@ -926,7 +956,7 @@ pub async fn run_route_chain(
     };
     tried_egress.push(picked.id);
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let mut route = Route::new(request.clone(), tx);
+    let mut route = Route::new_fail_closed(request.clone(), tx);
     route.client = picked.client.clone();
     (picked.handler)(route);
     let action = rx
@@ -1479,5 +1509,36 @@ mod tests {
     other_req.url = "https://example.com/other".to_owned();
     let fallback_action = run_route_chain(&routes, other_req).await;
     assert!(matches!(fallback_action, RouteAction::Continue(_)));
+  }
+
+  #[tokio::test]
+  async fn fail_closed_route_aborts_on_drop_and_internal_phases_fail_closed() {
+    // Direct drop: fail-open continues, fail-closed aborts with blockedbyclient.
+    let (tx_open, rx_open) = tokio::sync::oneshot::channel();
+    drop(Route::new(sample_request(), tx_open));
+    assert!(matches!(rx_open.await, Ok(RouteAction::Continue(_))));
+
+    let (tx_closed, rx_closed) = tokio::sync::oneshot::channel();
+    let closed_route = Route::new_fail_closed(sample_request(), tx_closed);
+    assert!(closed_route.is_fail_closed());
+    drop(closed_route);
+    assert!(matches!(rx_closed.await, Ok(RouteAction::Abort(ref r)) if r == "blockedbyclient"));
+
+    // Dropping a Route inside an InternalGuard handler aborts fail-closed.
+    let dropping_guard: RouteHandler = std::sync::Arc::new(|route: Route| {
+      drop(route);
+    });
+    let guard_routes = tokio::sync::RwLock::new(vec![RegisteredRoute::internal_guard(any_matcher(), dropping_guard)]);
+    let guard_action = run_route_chain(&guard_routes, sample_request()).await;
+    assert!(matches!(guard_action, RouteAction::Abort(ref r) if r == "blockedbyclient"));
+
+    // Dropping a Route inside an InternalEgress handler also aborts fail-closed.
+    let dropping_egress: RouteHandler = std::sync::Arc::new(|route: Route| {
+      drop(route);
+    });
+    let egress_routes =
+      tokio::sync::RwLock::new(vec![RegisteredRoute::internal_egress(any_matcher(), dropping_egress)]);
+    let egress_action = run_route_chain(&egress_routes, sample_request()).await;
+    assert!(matches!(egress_action, RouteAction::Abort(ref r) if r == "blockedbyclient"));
   }
 }

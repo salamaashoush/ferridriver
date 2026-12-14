@@ -63,6 +63,7 @@ impl BidiPage {
       self.nav_request_slot.clone(),
       Arc::clone(&self.http_credentials),
       Arc::clone(&self.network),
+      Arc::clone(&self.shared.scoped_secrets),
     ));
     let (binding_tx, mut binding_rx) =
       tokio::sync::mpsc::unbounded_channel::<futures::future::BoxFuture<'static, ()>>();

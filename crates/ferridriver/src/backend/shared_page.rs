@@ -88,6 +88,14 @@ pub struct SharedPageState {
   pub(crate) keyboard: Arc<KeyboardState>,
   /// Whether this page has been closed.
   pub(crate) closed: Arc<AtomicBool>,
+  /// Active [`crate::secret_fill::ScopedSecretStore`] attached to this page's
+  /// context, consulted lock-free by backend network trackers to scrub bound
+  /// credential headers and secret values before recording requests.
+  pub(crate) scoped_secrets: Arc<arc_swap::ArcSwapOption<crate::secret_fill::ScopedSecretStore>>,
+  /// Tracks whether context-boundary internal routes have already been
+  /// installed on this backend page so `apply_context_options` and
+  /// `install_context_internal_routes` do not install duplicate handlers.
+  pub(crate) internal_routes_installed: Arc<AtomicBool>,
 }
 
 impl SharedPageState {
@@ -112,7 +120,15 @@ impl SharedPageState {
       frame_listener_started: Arc::new(AtomicBool::new(false)),
       keyboard: Arc::default(),
       closed: Arc::new(AtomicBool::new(false)),
+      scoped_secrets: Arc::new(arc_swap::ArcSwapOption::empty()),
+      internal_routes_installed: Arc::new(AtomicBool::new(false)),
     }
+  }
+
+  /// Attach or replace the active [`crate::secret_fill::ScopedSecretStore`] on
+  /// this page so backend network trackers scrub bound secret headers.
+  pub(crate) fn set_scoped_secrets(&self, store: Option<Arc<crate::secret_fill::ScopedSecretStore>>) {
+    self.scoped_secrets.store(store);
   }
 
   /// Whether this page has been marked closed.

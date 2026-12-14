@@ -96,6 +96,35 @@ pub trait ActionGate: Send + Sync + fmt::Debug {
   fn evaluate(&self, request: ActionGateRequest) -> ActionGateFuture<'_>;
 }
 
+/// Composes two [`ActionGate`]s in strict conjunction: an action is allowed
+/// only if BOTH `first` (e.g. browser-level policy) AND `second` (e.g.
+/// child-context policy) return [`ActionGateDecision::Allow`].
+#[derive(Debug)]
+pub struct CompositeActionGate {
+  first: Arc<dyn ActionGate>,
+  second: Arc<dyn ActionGate>,
+}
+
+impl CompositeActionGate {
+  /// Combine `first` and `second` so neither gate can be bypassed by the other.
+  #[must_use]
+  pub fn new(first: Arc<dyn ActionGate>, second: Arc<dyn ActionGate>) -> Self {
+    Self { first, second }
+  }
+}
+
+impl ActionGate for CompositeActionGate {
+  fn evaluate(&self, request: ActionGateRequest) -> ActionGateFuture<'_> {
+    Box::pin(async move {
+      let first_decision = self.first.evaluate(request.clone()).await;
+      if !first_decision.is_allowed() {
+        return first_decision;
+      }
+      self.second.evaluate(request).await
+    })
+  }
+}
+
 /// Returns `true` when `method` is a state-mutating HTTP method (anything
 /// outside the RFC 9110 safe methods `GET`, `HEAD`, `OPTIONS`, `TRACE`).
 #[must_use]
@@ -353,5 +382,42 @@ mod tests {
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].kind, ActionKind::HttpMutation);
     assert_eq!(seen[0].method.as_deref(), Some("DELETE"));
+  }
+
+  #[tokio::test]
+  async fn composite_action_gate_requires_both_gates_to_allow() {
+    let req = ActionGateRequest {
+      kind: ActionKind::WebMcpCall,
+      origin: "https://shop.example.com".to_owned(),
+      url: "https://shop.example.com/cart".to_owned(),
+      method: Some("checkout".to_owned()),
+      selector: None,
+      summary: "checkout".to_owned(),
+      input_hash: None,
+    };
+
+    let parent_deny = Arc::new(RecordingGate::new(ActionGateDecision::Deny("parent denied".to_owned())));
+    let child_allow = Arc::new(RecordingGate::new(ActionGateDecision::Allow));
+    let composite = CompositeActionGate::new(
+      Arc::clone(&parent_deny) as Arc<dyn ActionGate>,
+      Arc::clone(&child_allow) as Arc<dyn ActionGate>,
+    );
+    assert_eq!(
+      composite.evaluate(req.clone()).await,
+      ActionGateDecision::Deny("parent denied".to_owned())
+    );
+    assert_eq!(parent_deny.take_seen().len(), 1);
+    assert!(child_allow.take_seen().is_empty(), "short-circuit on parent deny");
+
+    let parent_allow = Arc::new(RecordingGate::new(ActionGateDecision::Allow));
+    let child_oob = Arc::new(RecordingGate::new(ActionGateDecision::RequireOutOfBandApproval {
+      approval_id: "apr_child".to_owned(),
+      reason: "child requires approval".to_owned(),
+    }));
+    let composite2 = CompositeActionGate::new(parent_allow, child_oob);
+    assert!(matches!(
+      composite2.evaluate(req).await,
+      ActionGateDecision::RequireOutOfBandApproval { ref approval_id, .. } if approval_id == "apr_child"
+    ));
   }
 }

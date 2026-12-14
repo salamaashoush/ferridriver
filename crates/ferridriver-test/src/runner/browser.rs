@@ -249,6 +249,23 @@ impl BrowserHandle {
     self
   }
 
+  /// Create a fresh, unlaunched [`BrowserHandle`] sharing this handle's launch
+  /// plan, connection mode, failure flag, and context-reuse policy.
+  #[must_use]
+  pub fn fresh(&self) -> Self {
+    Self {
+      plan: self.plan.clone(),
+      connection: self.connection.clone(),
+      cell: Arc::new(tokio::sync::OnceCell::new()),
+      launch: Arc::new(tokio::sync::Mutex::default()),
+      shared: false,
+      worker_scope: None,
+      scoped_cell: std::sync::OnceLock::new(),
+      launch_failed: self.launch_failed.clone(),
+      recycle_contexts: self.recycle_contexts,
+    }
+  }
+
   /// Wrap a pre-launched browser (watch-mode shared) — `close()` is a
   /// no-op so the shared browser survives across runs.
   #[must_use]

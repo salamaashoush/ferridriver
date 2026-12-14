@@ -508,4 +508,92 @@ impl ElementHandle {
     self.temp_untag().await;
     result
   }
+
+  /// Atomically inject a secret/credential string directly into this verified
+  /// DOM element handle without emitting trace spans, invoking [`crate::heal::HealHook`],
+  /// performing a second selector lookup, or issuing a separate focus round-trip
+  /// (preventing focus-jacking TOCTOU and plaintext leakage).
+  ///
+  /// Uses native `HTMLInputElement.prototype.value` / `HTMLTextAreaElement.prototype.value`
+  /// setters (so controlled React/Vue/Angular inputs observe the update) and
+  /// dispatches `input` (with `data: null`) and `change` events.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the handle is disposed, disconnected, disabled,
+  /// read-only, or not a fillable text/credential input.
+  pub(crate) async fn fill_secret_atomic(&self, value: &str) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct AtomicFillOutcome {
+      ok: bool,
+      #[serde(default)]
+      error: Option<String>,
+    }
+
+    self.ensure_live()?;
+    let arg = crate::protocol::argument_from_serde(&value)?;
+    let raw = self
+      .js_handle
+      .evaluate(
+        "(el, value) => { \
+          if (!el || !el.isConnected) { \
+            return { ok: false, error: 'element is not connected to a live document' }; \
+          } \
+          const tag = (el.tagName || '').toUpperCase(); \
+          const win = el.ownerDocument && el.ownerDocument.defaultView; \
+          if (el.disabled) { \
+            return { ok: false, error: 'element is disabled' }; \
+          } \
+          if (el.readOnly && (tag === 'INPUT' || tag === 'TEXTAREA')) { \
+            return { ok: false, error: 'element is readonly' }; \
+          } \
+          if (el.isContentEditable) { \
+            el.textContent = value; \
+          } else if (tag === 'TEXTAREA') { \
+            const proto = win && win.HTMLTextAreaElement ? win.HTMLTextAreaElement.prototype : HTMLTextAreaElement.prototype; \
+            const desc = Object.getOwnPropertyDescriptor(proto, 'value'); \
+            if (desc && typeof desc.set === 'function') { \
+              desc.set.call(el, value); \
+            } else { \
+              el.value = value; \
+            } \
+          } else if (tag === 'INPUT') { \
+            const proto = win && win.HTMLInputElement ? win.HTMLInputElement.prototype : HTMLInputElement.prototype; \
+            const desc = Object.getOwnPropertyDescriptor(proto, 'value'); \
+            if (desc && typeof desc.set === 'function') { \
+              desc.set.call(el, value); \
+            } else { \
+              el.value = value; \
+            } \
+          } else { \
+            return { ok: false, error: 'element is not a fillable text or credential input' }; \
+          } \
+          try { \
+            const InputEv = (win && typeof win.InputEvent === 'function') ? win.InputEvent : (typeof InputEvent === 'function' ? InputEvent : null); \
+            const Ev = (win && typeof win.Event === 'function') ? win.Event : Event; \
+            const inputEv = InputEv \
+              ? new InputEv('input', { bubbles: true, composed: true, data: null, inputType: 'insertReplacementText' }) \
+              : new Ev('input', { bubbles: true, composed: true }); \
+            el.dispatchEvent(inputEv); \
+            el.dispatchEvent(new Ev('change', { bubbles: true })); \
+          } catch (_) { \
+            el.dispatchEvent(new Event('input', { bubbles: true, composed: true })); \
+            el.dispatchEvent(new Event('change', { bubbles: true })); \
+          } \
+          return { ok: true }; \
+        }",
+        arg,
+        Some(true),
+      )
+      .await?;
+
+    let outcome: AtomicFillOutcome = crate::protocol::result_to_serde(&raw)?;
+    if outcome.ok {
+      Ok(())
+    } else {
+      Err(FerriError::evaluation(outcome.error.unwrap_or_else(|| {
+        "atomic secret fill rejected by target element".to_owned()
+      })))
+    }
+  }
 }

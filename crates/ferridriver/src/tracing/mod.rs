@@ -133,7 +133,8 @@ impl Tracing {
 
     let requests = self.network_log_slice(ctx, recorder.start_len).await;
     let titles = collect_page_titles(&self.context_pages(ctx).await).await;
-    flush_recorder(&recorder, &requests, &titles).await
+    let scoped_secrets = ctx.scoped_secrets().await;
+    flush_recorder(&recorder, &requests, &titles, scoped_secrets.as_deref()).await
   }
 
   async fn network_log_len(&self, ctx: &ContextRef) -> usize {
@@ -417,10 +418,11 @@ impl Tracing {
       }
     }
 
+    let scoped_secrets = ctx.scoped_secrets().await;
     let mut attachments = Vec::new();
     let mut entries = Vec::new();
     for req in &requests {
-      let entry = build_entry(req, &ephemeral, &mut attachments).await;
+      let entry = build_entry(req, &ephemeral, scoped_secrets.as_deref(), &mut attachments).await;
       if let Ok(mut value) = serde_json::to_value(&entry) {
         if let Some(content) = value.pointer_mut("/response/content").and_then(|c| c.as_object_mut())
           && let Some(file) = content.remove("_file")

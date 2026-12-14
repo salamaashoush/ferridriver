@@ -444,6 +444,13 @@ impl ContextRef {
           })
         }
       }))
+      .with_live_navigation_policy(std::sync::Arc::new({
+        let context = self.clone();
+        move || {
+          let context = context.clone();
+          Box::pin(async move { context.navigation_policy().await })
+        }
+      }))
   }
 
   /// Playwright: `context.clearCookies(options?: { name?, domain?, path?

@@ -205,6 +205,7 @@ pub fn attach_listeners(
     global_object_id: page.global_object_id_slot(),
     exposed_fns: Arc::clone(&page.exposed_fns),
     page_proxy_id: Arc::from(page.page_proxy_id()),
+    scoped_secrets: Arc::clone(&page.shared.scoped_secrets),
   };
   let dialog_log = Arc::clone(&page.dialog_log);
   // Provisional-target slot. Populated on `Target.targetCreated` with
@@ -465,6 +466,7 @@ struct TargetListenerCtx {
   /// Owning page's proxy id — stamped on every captured `Request` as
   /// its `page_guid` for context-level page attribution.
   page_proxy_id: Arc<str>,
+  scoped_secrets: Arc<arc_swap::ArcSwapOption<crate::secret_fill::ScopedSecretStore>>,
 }
 
 impl TargetListenerCtx {
@@ -632,6 +634,7 @@ async fn dispatch_target_event(ctx: &TargetListenerCtx, env: super::protocol::En
         &log,
         &ctx.emitter,
         &ctx.page_proxy_id,
+        &ctx.scoped_secrets,
       )
       .await;
     },

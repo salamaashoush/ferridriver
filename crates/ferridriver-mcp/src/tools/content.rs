@@ -4,7 +4,7 @@ use crate::params::{
 use crate::server::McpServer;
 use base64::Engine;
 use ferridriver::options::{AriaSnapshotMode, AriaSnapshotOptions, EvaluateOptions, ScreenshotOptions};
-use ferridriver::page::ExtractStructuredOptions;
+use ferridriver::page::{ExtractStructuredOptions, SCOPED_MARKDOWN_JS};
 use rmcp::{
   ErrorData,
   handler::server::wrapper::Parameters,
@@ -14,31 +14,6 @@ use rmcp::{
 
 /// Timeout for scoped element snapshots (seconds -> ms).
 const SCOPED_SNAPSHOT_TIMEOUT_MS: u64 = 5_000;
-
-/// DOM-to-Markdown walker applied to a single matched element when `snapshot`
-/// is called with `format: "markdown"` and `selector`.
-const SCOPED_MARKDOWN_JS: &str = r"function(el) {
-  const clone = el.cloneNode(true);
-  clone.querySelectorAll('script,style,noscript,svg,iframe').forEach(n => n.remove());
-  function walk(node) {
-    if (node.nodeType === 3) return (node.textContent || '').replace(/\s+/g, ' ');
-    if (node.nodeType !== 1) return '';
-    const tag = node.tagName.toLowerCase();
-    const children = [...node.childNodes].map(walk).join('');
-    if (/^h[1-6]$/.test(tag)) return '\n' + '#'.repeat(parseInt(tag[1], 10)) + ' ' + children.trim() + '\n';
-    if (tag === 'p' || tag === 'div') return '\n' + children.trim() + '\n';
-    if (tag === 'br') return '\n';
-    if (tag === 'li') return '- ' + children.trim() + '\n';
-    if (tag === 'a') return '[' + children.trim() + '](' + (node.getAttribute('href') || '') + ')';
-    if (tag === 'strong' || tag === 'b') return '**' + children.trim() + '**';
-    if (tag === 'em' || tag === 'i') return '*' + children.trim() + '*';
-    if (tag === 'code') return '`' + children.trim() + '`';
-    if (tag === 'pre') return '\n```\n' + children.trim() + '\n```\n';
-    if (tag === 'img') return '![' + (node.getAttribute('alt') || '') + '](' + (node.getAttribute('src') || '') + ')';
-    return children;
-  }
-  return walk(clone).replace(/\n{3,}/g, '\n\n').trim();
-}";
 
 #[tool_router(router = content_router, vis = "pub")]
 impl McpServer {

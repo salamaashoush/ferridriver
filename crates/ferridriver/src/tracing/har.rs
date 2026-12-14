@@ -126,9 +126,10 @@ pub(crate) async fn flush_recorder(
   recorder: &HarRecorder,
   requests: &[Request],
   page_titles: &rustc_hash::FxHashMap<String, String>,
+  scoped_secrets: Option<&crate::secret_fill::ScopedSecretStore>,
 ) -> Result<()> {
   let mut attachments: Vec<(String, Vec<u8>)> = Vec::new();
-  let archive = build_har(requests, recorder, page_titles, &mut attachments).await;
+  let archive = build_har(requests, recorder, page_titles, scoped_secrets, &mut attachments).await;
   let json = serde_json::to_string_pretty(&archive).map_err(|e| FerriError::backend(format!("serialize HAR: {e}")))?;
 
   if is_zip_path(&recorder.path) {
@@ -184,6 +185,7 @@ async fn build_har(
   requests: &[Request],
   recorder: &HarRecorder,
   page_titles: &rustc_hash::FxHashMap<String, String>,
+  scoped_secrets: Option<&crate::secret_fill::ScopedSecretStore>,
   attachments: &mut Vec<(String, Vec<u8>)>,
 ) -> HarArchive {
   let mut entries = Vec::new();
@@ -197,7 +199,7 @@ async fn build_har(
     if !recorder.url_filter.matches(req.url()) {
       continue;
     }
-    let entry = build_entry(req, recorder, attachments).await;
+    let entry = build_entry(req, recorder, scoped_secrets, attachments).await;
     if let Some(guid) = req.page_guid() {
       let pageref = format!("page@{guid}");
       if !page_index.contains_key(guid) {
@@ -400,12 +402,16 @@ fn build_timings(mode: HarMode, timing: &crate::network::RequestTiming) -> (HarT
 pub(super) async fn build_entry(
   req: &Request,
   recorder: &HarRecorder,
+  scoped_secrets: Option<&crate::secret_fill::ScopedSecretStore>,
   attachments: &mut Vec<(String, Vec<u8>)>,
 ) -> HarEntryOut {
   // Raw (extra-info) request headers when available — Playwright's
   // `internalRawRequestHeaders`; the `Cookie` header only rides here on
   // backends that strip it from the provisional set.
-  let raw_request_headers = req.headers_array().await;
+  let mut raw_request_headers = req.headers_array().await;
+  if let Some(store) = scoped_secrets {
+    store.scrub_header_entries(&mut raw_request_headers);
+  }
   let request_headers: Vec<HarHeaderOut> = raw_request_headers
     .iter()
     .map(|h| HarHeaderOut {
@@ -421,7 +427,10 @@ pub(super) async fn build_entry(
   };
   let post_data = req.post_data().map(|text| HarPostData {
     mime_type: find_header("content-type").unwrap_or_else(|| "application/octet-stream".to_string()),
-    text,
+    text: match scoped_secrets {
+      Some(store) => store.redact(&text).into_owned(),
+      None => text,
+    },
   });
 
   // Request cookies come from the `Cookie:` header (harTracer.ts:304):

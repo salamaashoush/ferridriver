@@ -374,29 +374,31 @@ impl TestRunner {
   }
 
   /// Create a standby [`crate::worker::WarmWorker`] configured with this
-  /// runner's `TestConfig`, `HealHook`, seeded global fixtures, and a lazy
-  /// [`BrowserHandle`] ready for repeated single-test hot dispatch via
+  /// runner's `TestConfig`, `HealHook`, seeded global fixtures, explicit
+  /// parallel `slot` (`parallelIndex`), and a lazy [`BrowserHandle`] ready for
+  /// repeated single-test hot dispatch via
   /// [`crate::worker::WarmWorker::run_test`].
+  ///
+  /// The returned worker owns its dedicated global fixture pool and tears it
+  /// down cleanly on [`crate::worker::WarmWorker::shutdown`].
   ///
   /// # Errors
   ///
   /// Returns an error if the browser launch plan cannot be resolved.
   pub fn spawn_warm_worker(
     &self,
+    slot: usize,
     custom_fixtures: FxHashMap<String, crate::fixture::FixtureDef>,
     event_bus: Option<EventBus>,
   ) -> ferridriver::Result<crate::worker::WarmWorker> {
     let browser_handle = self.build_browser_handle()?;
     let id = self.worker_ids.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let worker = Worker::new(id, 0, Arc::clone(&self.config), event_bus, self.live_traces)
+    let slot_u32 = u32::try_from(slot).unwrap_or(u32::MAX);
+    let worker = Worker::new(id, slot_u32, Arc::clone(&self.config), event_bus, self.live_traces)
       .with_run_ignored(self.ignored_mode != IgnoredMode::Normal)
       .with_heal_hook(self.heal_hook.clone());
     let global_pool = self.build_global_pool(custom_fixtures);
-    Ok(crate::worker::WarmWorker::new(
-      worker,
-      browser_handle,
-      (*global_pool).clone(),
-    ))
+    Ok(crate::worker::WarmWorker::new(worker, browser_handle, (*global_pool).clone()).with_owned_global_pool(true))
   }
 
   /// Hot-dispatch a single [`crate::model::TestCase`] against an existing warm

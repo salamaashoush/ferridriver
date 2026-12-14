@@ -34,6 +34,7 @@ pub(super) struct BidiNetworkTracker {
   /// cancel instead of looping (Playwright's
   /// `_attemptedAuthentications`). Cleared on request completion.
   attempted_auth: std::sync::Mutex<rustc_hash::FxHashSet<String>>,
+  scoped_secrets: Arc<arc_swap::ArcSwapOption<crate::secret_fill::ScopedSecretStore>>,
 }
 
 impl BidiNetworkTracker {
@@ -43,6 +44,7 @@ impl BidiNetworkTracker {
     nav_request_slot: crate::network::NavRequestSlot,
     credentials: Arc<std::sync::Mutex<Option<Vec<crate::options::HttpCredentials>>>>,
     network: Arc<std::sync::Mutex<NetworkSettings>>,
+    scoped_secrets: Arc<arc_swap::ArcSwapOption<crate::secret_fill::ScopedSecretStore>>,
   ) -> Self {
     Self {
       session,
@@ -53,6 +55,7 @@ impl BidiNetworkTracker {
       credentials,
       network,
       attempted_auth: std::sync::Mutex::new(rustc_hash::FxHashSet::default()),
+      scoped_secrets,
     }
   }
 
@@ -71,7 +74,10 @@ impl BidiNetworkTracker {
     }
     let url = req.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("GET").to_string();
-    let header_entries = req.get("headers").map_or_default(parse_bidi_header_entries);
+    let mut header_entries = req.get("headers").map_or_default(parse_bidi_header_entries);
+    if let Some(store) = self.scoped_secrets.load_full() {
+      store.scrub_header_entries(&mut header_entries);
+    }
     let headers = crate::network::headers_array_to_map(&header_entries);
     let raw_headers_fn = crate::network::known_raw_headers(header_entries);
     let resource_type = resource_type_from_bidi(req, params).to_string();

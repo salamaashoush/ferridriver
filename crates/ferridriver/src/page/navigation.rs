@@ -187,6 +187,9 @@ impl Page {
         crate::operation_budget::scoped(timeout, || "going back".into(), self.inner.go_back(lifecycle, timeout)).await,
       )
       .await;
+    if result.is_ok() {
+      self.clear_secret_filled_selectors();
+    }
     if let Some(span) = trace_span {
       self.snapshot_after_and_finish(span, result.as_ref().err()).await;
     }
@@ -221,6 +224,9 @@ impl Page {
         .await,
       )
       .await;
+    if result.is_ok() {
+      self.clear_secret_filled_selectors();
+    }
     if let Some(span) = trace_span {
       self.snapshot_after_and_finish(span, result.as_ref().err()).await;
     }
@@ -258,6 +264,7 @@ impl Page {
     // observed since-navigation window even when the listener's
     // `FrameNavigated` mark was dropped (lagged broadcast receiver).
     if navigation_succeeded {
+      self.clear_secret_filled_selectors();
       self.raise_observed_nav_marks(pre_nav);
     }
     result

@@ -505,3 +505,167 @@ async fn warm_worker_preserves_suite_state_until_shutdown() {
   warm.shutdown().await.expect("warm worker shutdown");
   assert_eq!(counters.after_all.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn warm_worker_finish_suite_eviction_teardown_errors_global_cleanup_and_slots() {
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicU32, Ordering};
+
+  use crate::config::{CliOverrides, TestConfig};
+  use crate::dispatcher::TestAssignment;
+  use crate::fixture::{FixtureDef, FixturePool, FixtureScope};
+  use crate::model::{Hooks, SuiteMode, TestFailure, TestStatus};
+  use crate::runner::{BrowserHandle, TestRunner};
+  use crate::worker::{WarmWorker, Worker};
+
+  // 1. Failing afterAll in Worker::run_single_test surfaces in SingleTestRun::teardown_error.
+  let failing_hooks = Arc::new(Hooks {
+    before_all: vec![Arc::new(|_pool| Box::pin(async { Ok(()) }))],
+    after_all: vec![Arc::new(|_pool| {
+      Box::pin(async { Err(TestFailure::msg("afterAll boom")) })
+    })],
+    before_each: Vec::new(),
+    after_each: Vec::new(),
+  });
+  let body_calls = Arc::new(AtomicU32::new(0));
+  let config = Arc::new(TestConfig::default());
+  let browser_handle = Arc::new(BrowserHandle::new(ferridriver::options::LaunchPlan::default()));
+  let global_pool = FixturePool::new(rustc_hash::FxHashMap::default(), FixtureScope::Global);
+  global_pool.inject("seed_tag", Arc::new("warm-v1".to_owned()));
+
+  let worker = Worker::new(10, 0, Arc::clone(&config), None, false);
+  let single = worker
+    .run_single_test(
+      &browser_handle,
+      &global_pool,
+      TestAssignment {
+        test: hot_dispatch_case("teardown-surface", false, &body_calls),
+        attempt: 1,
+        suite_key: "suite-fail-teardown".to_owned(),
+        hooks: Arc::clone(&failing_hooks),
+        suite_mode: SuiteMode::Parallel,
+      },
+    )
+    .await;
+  assert_eq!(single.result.outcome.status, TestStatus::Passed);
+  assert!(
+    single
+      .teardown_error
+      .as_deref()
+      .is_some_and(|e| e.contains("afterAll boom")),
+    "expected afterAll error in teardown_error, got {:?}",
+    single.teardown_error
+  );
+
+  // 2. WarmWorker::finish_suite, bounded active_suites eviction, recycle_browser,
+  //    and owned FixtureScope::Global teardown on shutdown.
+  let global_torn_down = Arc::new(AtomicU32::new(0));
+  let td_flag = Arc::clone(&global_torn_down);
+  let mut global_defs = rustc_hash::FxHashMap::default();
+  global_defs.insert(
+    "owned_global".to_owned(),
+    FixtureDef {
+      name: "owned_global".to_owned(),
+      scope: FixtureScope::Global,
+      auto: false,
+      dependencies: Vec::new(),
+      timeout: std::time::Duration::from_secs(5),
+      setup: Arc::new(|_pool| {
+        Box::pin(async move { Ok(Arc::new("global-val".to_owned()) as Arc<dyn std::any::Any + Send + Sync>) })
+      }),
+      teardown: Some(Arc::new(move |_val| {
+        let td = Arc::clone(&td_flag);
+        Box::pin(async move {
+          td.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        })
+      })),
+    },
+  );
+  let owned_global_pool = FixturePool::new(global_defs, FixtureScope::Global);
+  owned_global_pool.inject("seed_tag", Arc::new("warm-v1".to_owned()));
+  let _ = owned_global_pool
+    .get::<String>("owned_global")
+    .await
+    .expect("instantiate global fixture");
+
+  let (hooks_ok, counters_ok) = counting_hooks();
+  let mut warm = WarmWorker::new(
+    Worker::new(11, 3, Arc::clone(&config), None, false),
+    Arc::new(BrowserHandle::new(ferridriver::options::LaunchPlan::default())),
+    owned_global_pool,
+  )
+  .with_owned_global_pool(true)
+  .with_max_active_suites(2);
+
+  // Run suite-a (with failing afterAll) and suite-b (with ok hooks) -> 2 active suites.
+  let r_a = warm
+    .run_test(TestAssignment {
+      test: hot_dispatch_case("s-a", false, &body_calls),
+      attempt: 1,
+      suite_key: "suite-a".to_owned(),
+      hooks: Arc::clone(&failing_hooks),
+      suite_mode: SuiteMode::Parallel,
+    })
+    .await;
+  assert!(r_a.teardown_error.is_none());
+  assert_eq!(warm.active_suite_count(), 1);
+
+  let _ = warm
+    .run_test(TestAssignment {
+      test: hot_dispatch_case("s-b", false, &body_calls),
+      attempt: 1,
+      suite_key: "suite-b".to_owned(),
+      hooks: Arc::clone(&hooks_ok),
+      suite_mode: SuiteMode::Parallel,
+    })
+    .await;
+  assert_eq!(warm.active_suite_count(), 2);
+
+  // Running suite-c exceeds cap (2) -> evicts oldest (suite-a) and surfaces its afterAll error!
+  let r_c = warm
+    .run_test(TestAssignment {
+      test: hot_dispatch_case("s-c", false, &body_calls),
+      attempt: 1,
+      suite_key: "suite-c".to_owned(),
+      hooks: Arc::clone(&hooks_ok),
+      suite_mode: SuiteMode::Parallel,
+    })
+    .await;
+  assert_eq!(warm.active_suite_count(), 2);
+  assert!(
+    r_c
+      .teardown_error
+      .as_deref()
+      .is_some_and(|e| e.contains("afterAll boom")),
+    "evicted suite afterAll error must surface: {:?}",
+    r_c.teardown_error
+  );
+
+  // Explicit finish_suite tears down suite-b immediately.
+  warm.finish_suite("suite-b").await.expect("finish suite-b");
+  assert_eq!(warm.active_suite_count(), 1);
+  assert_eq!(counters_ok.after_all.load(Ordering::SeqCst), 1);
+
+  // recycle_browser tears down remaining suite-c and installs a fresh browser handle.
+  warm.recycle_browser().await.expect("recycle browser");
+  assert_eq!(warm.active_suite_count(), 0);
+  assert_eq!(counters_ok.after_all.load(Ordering::SeqCst), 2);
+
+  // Shutdown tears down owned global fixture.
+  warm.shutdown().await.expect("shutdown owned warm worker");
+  assert_eq!(global_torn_down.load(Ordering::SeqCst), 1);
+
+  // 3. TestRunner::spawn_warm_worker assigns distinct parallelIndex slots.
+  let runner = TestRunner::new(TestConfig::default(), CliOverrides::default());
+  let w0 = runner
+    .spawn_warm_worker(0, rustc_hash::FxHashMap::default(), None)
+    .expect("spawn slot 0");
+  let w2 = runner
+    .spawn_warm_worker(2, rustc_hash::FxHashMap::default(), None)
+    .expect("spawn slot 2");
+  assert_eq!(w0.worker().slot, 0);
+  assert_eq!(w2.worker().slot, 2);
+  w0.shutdown().await.expect("shutdown w0");
+  w2.shutdown().await.expect("shutdown w2");
+}

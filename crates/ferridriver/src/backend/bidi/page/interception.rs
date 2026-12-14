@@ -284,6 +284,9 @@ impl BidiPage {
     scope: crate::route::RouteScope,
     handler_id: Option<usize>,
   ) -> Result<()> {
+    if scope.is_internal() {
+      return Ok(());
+    }
     let keep = |r: &crate::route::RegisteredRoute| {
       r.scope != scope || !r.matcher.equivalent(matcher) || handler_id.is_some_and(|id| r.handler_id() != id)
     };
@@ -323,6 +326,9 @@ impl BidiPage {
     _behavior: crate::options::UnrouteBehavior,
     scope: Option<crate::route::RouteScope>,
   ) -> Result<()> {
+    if scope.is_some_and(crate::route::RouteScope::is_internal) {
+      return Ok(());
+    }
     if scope == Some(crate::route::RouteScope::Context) {
       self
         .session

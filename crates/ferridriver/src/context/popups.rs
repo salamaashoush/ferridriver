@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use tokio::sync::RwLock;
 
-use super::{ContextRef, apply_context_options_or_defaults, bind_source, install_context_internal_routes};
+use super::{
+  ContextRef, apply_context_options_or_defaults_pre_doc, bind_source, install_context_internal_routes_pre_doc,
+};
 use crate::error::Result;
 use crate::page::Page;
 use crate::state::BrowserState;
@@ -33,12 +35,54 @@ pub(crate) fn spawn_popup_pump(
         let backend_page = popup.page.clone();
         if let Err(e) = Box::pin(register_popup(state, &instance, popup)).await {
           tracing::debug!("popup registration failed: {e}");
-          // Never leave a CDP popup parked on waitForDebuggerOnStart.
-          let _ = backend_page.resume_popup().await;
+          // Only resume a CDP popup if registration did not fail-closed by
+          // closing/aborting the target (for example on internal-route failure).
+          if !backend_page.is_closed() {
+            let _ = backend_page.resume_popup().await;
+          }
         }
       });
     }
   });
+}
+
+async fn configure_popup_pre_doc(
+  page: &Arc<Page>,
+  ctx_ref: &ContextRef,
+  ctx_opts: Option<&crate::options::BrowserContextOptions>,
+  proxy: Option<crate::options::ProxyConfig>,
+) -> Result<()> {
+  if proxy.is_some()
+    && let Err(e) = Box::pin(page.inner().set_proxy(proxy)).await
+  {
+    tracing::debug!("popup proxy: {e}");
+  }
+  if let Err(e) = apply_context_options_or_defaults_pre_doc(page, ctx_opts).await {
+    tracing::debug!("popup context options: {e}");
+  }
+  if let Err(e) = ctx_ref.apply_context_callbacks_pre_doc(page.inner()).await {
+    tracing::debug!("popup init-script callbacks: {e}");
+  }
+  if let Err(e) = ctx_ref.apply_context_init_scripts(page).await {
+    tracing::debug!("popup init scripts: {e}");
+  }
+  if let Some(opts) = ctx_opts
+    && let Err(e) = install_context_internal_routes_pre_doc(page, opts).await
+  {
+    tracing::error!(error = %e, "popup internal security routes failed to install; closing popup fail-closed");
+    let _ = page
+      .inner()
+      .close_page(crate::options::PageCloseOptions::default())
+      .await;
+    return Err(e);
+  }
+  if let Err(e) = ctx_ref.apply_context_routes(page).await {
+    tracing::debug!("popup routes: {e}");
+  }
+  if let Err(e) = ctx_ref.apply_context_bindings_pre_doc(page.inner()).await {
+    tracing::debug!("popup bindings: {e}");
+  }
+  Ok(())
 }
 
 async fn register_popup(
@@ -88,31 +132,7 @@ async fn register_popup(
     let s = state.read().await;
     (s.get_context_options(&composite), s.effective_proxy(&composite))
   };
-  if proxy.is_some()
-    && let Err(e) = Box::pin(page.inner().set_proxy(proxy)).await
-  {
-    tracing::debug!("popup proxy: {e}");
-  }
-  if let Err(e) = apply_context_options_or_defaults(&page, ctx_opts.as_ref()).await {
-    tracing::debug!("popup context options: {e}");
-  }
-  if let Err(e) = ctx_ref.apply_context_callbacks_pre_doc(page.inner()).await {
-    tracing::debug!("popup init-script callbacks: {e}");
-  }
-  if let Err(e) = ctx_ref.apply_context_init_scripts(&page).await {
-    tracing::debug!("popup init scripts: {e}");
-  }
-  if let Some(opts) = ctx_opts.as_ref()
-    && let Err(e) = install_context_internal_routes(&page, opts).await
-  {
-    tracing::debug!("popup internal routes: {e}");
-  }
-  if let Err(e) = ctx_ref.apply_context_routes(&page).await {
-    tracing::debug!("popup routes: {e}");
-  }
-  if let Err(e) = ctx_ref.apply_context_bindings_pre_doc(page.inner()).await {
-    tracing::debug!("popup bindings: {e}");
-  }
+  configure_popup_pre_doc(&page, &ctx_ref, ctx_opts.as_ref(), proxy).await?;
   let opener = if let Some(opener_id) = popup.opener_target_id.as_deref() {
     let opener = {
       let s = state.read().await;

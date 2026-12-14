@@ -32,6 +32,7 @@ impl CdpPage {
       network_log,
       self.events.clone(),
       self.nav_request_slot.clone(),
+      Arc::clone(&self.shared.scoped_secrets),
     ));
     tasks.push(Self::spawn_dialog_listener(
       Arc::clone(&self.transport),
@@ -422,6 +423,7 @@ impl CdpPage {
     network_log: Arc<RwLock<Vec<NetworkRequest>>>,
     emitter: crate::events::EventEmitter,
     nav_request_slot: crate::network::NavRequestSlot,
+    scoped_secrets: Arc<arc_swap::ArcSwapOption<crate::secret_fill::ScopedSecretStore>>,
   ) -> tokio::task::AbortHandle {
     // `Page` rides the same tap so a document's commit is seen in wire
     // order after its request: that is what lets a navigation waiter
@@ -434,6 +436,7 @@ impl CdpPage {
       session_id.clone(),
       target_id,
       nav_request_slot,
+      scoped_secrets,
     ));
     tokio::spawn(async move {
       while let Some(event) = rx.recv().await {

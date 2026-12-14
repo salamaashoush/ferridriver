@@ -61,6 +61,30 @@ pub struct HealResolution {
   pub deterministic: bool,
 }
 
+/// Structured audit record captured on [`crate::Page::heal_events`] whenever a
+/// runtime [`HealHook`] proposes a replacement selector for a failed locator
+/// interaction (suitable for downstream test-repair diffing).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealEvent {
+  /// Interaction action name (e.g. `"click"`, `"fill"`).
+  pub action: String,
+  /// Original failing selector (including any frame-locator prefix).
+  pub original_selector: String,
+  /// Replacement selector attempted (preserving any frame-locator prefix).
+  pub healed_selector: String,
+  /// Page URL at the time healing occurred.
+  pub page_url: String,
+  /// Confidence score in `[0.0, 1.0]` reported by the hook.
+  pub confidence: f64,
+  /// Human-readable rationale from the hook.
+  pub reason: String,
+  /// `true` when produced deterministically; `false` for AI/LLM hooks.
+  pub deterministic: bool,
+  /// `true` if the healed retry succeeded; `false` if it also failed.
+  pub succeeded: bool,
+}
+
 /// Boxed future returned by [`HealHook::on_locator_failed`].
 pub type HealFuture<'a> = BoxFuture<'a, Option<HealResolution>>;
 
@@ -141,10 +165,14 @@ impl DeterministicHealHook {
   }
 
   /// Override the minimum confidence score in `[0.0, 1.0]` required to emit a
-  /// [`HealResolution`].
+  /// [`HealResolution`]. `NaN` falls back to [`DEFAULT_MIN_CONFIDENCE`].
   #[must_use]
   pub fn with_min_confidence(mut self, min_confidence: f64) -> Self {
-    self.min_confidence = min_confidence.clamp(0.0, 1.0);
+    self.min_confidence = if min_confidence.is_nan() {
+      DEFAULT_MIN_CONFIDENCE
+    } else {
+      min_confidence.clamp(0.0, 1.0)
+    };
     self
   }
 
@@ -310,8 +338,24 @@ fn infer_bundle_from_selector(selector: &str) -> Option<LocatorBundle> {
 
 fn extract_attr_literal(input: &str, attr_name: &str) -> Option<String> {
   let needle = format!("{attr_name}=");
-  let (_, after) = input.split_once(&needle)?;
-  unquote_internal_literal(after.trim_start())
+  let mut search_from = 0usize;
+  while let Some(rel) = input.get(search_from..)?.find(&needle) {
+    let start = search_from + rel;
+    let boundary_ok = if start == 0 {
+      true
+    } else {
+      input
+        .get(..start)
+        .and_then(|s| s.chars().next_back())
+        .is_some_and(|ch| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_')
+    };
+    let after_start = start + needle.len();
+    if boundary_ok && let Some(val) = unquote_internal_literal(input.get(after_start..)?.trim_start()) {
+      return Some(val);
+    }
+    search_from = after_start;
+  }
+  None
 }
 
 fn unquote_internal_literal(input: &str) -> Option<String> {
@@ -508,6 +552,8 @@ const COLLECT_FINGERPRINTS_JS: &str = r#"(() => {
     if (out.length >= MAX) break;
     const rect = el.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) continue;
+    const style = window.getComputedStyle(el);
+    if (style && (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || parseFloat(style.opacity) === 0)) continue;
     const attributes = {};
     for (const attr of ATTR_NAMES) {
       const v = el.getAttribute(attr);
@@ -727,5 +773,48 @@ mod tests {
       playwright_locator_to_selector("getByText('Continue')", "data-testid").as_deref(),
       Some(r#"internal:text="Continue"i"#)
     );
+  }
+
+  #[test]
+  fn with_min_confidence_handles_nan_and_attr_boundaries_and_assertions_excluded() {
+    let hook = DeterministicHealHook::new().with_min_confidence(f64::NAN);
+    assert!((hook.min_confidence - DEFAULT_MIN_CONFIDENCE).abs() < f64::EPSILON);
+
+    // Attribute boundary: `name=` must NOT match `class-name=` or `username=`.
+    assert_eq!(extract_attr_literal(r#"[class-name="foo"]"#, "name"), None);
+    assert_eq!(extract_attr_literal(r#"[username="alice"]"#, "name"), None);
+    assert_eq!(
+      extract_attr_literal(r#"[class-name="foo"][name="Save"]"#, "name").as_deref(),
+      Some("Save")
+    );
+
+    // All healable interaction actions are eligible; assertions are strictly excluded.
+    for action in [
+      "click",
+      "dblclick",
+      "right_click",
+      "tap",
+      "fill",
+      "type",
+      "press",
+      "hover",
+      "focus",
+      "clear",
+      "check",
+      "uncheck",
+      "set_checked",
+      "select_option",
+      "drag_to",
+      "set_input_files",
+    ] {
+      assert!(is_healable_action(action), "expected {action} to be healable");
+    }
+    for assertion in ["toBeVisible", "toHaveText", "toContainText", "expect", "isVisible"] {
+      assert!(!is_healable_action(assertion), "assertion {assertion} must never heal");
+    }
+
+    // COLLECT_FINGERPRINTS_JS filters hidden visibility and zero opacity elements.
+    assert!(COLLECT_FINGERPRINTS_JS.contains("visibility === 'hidden'"));
+    assert!(COLLECT_FINGERPRINTS_JS.contains("parseFloat(style.opacity) === 0"));
   }
 }

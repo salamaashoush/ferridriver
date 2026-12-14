@@ -708,8 +708,10 @@ pub struct MockRouterConfig {
   pub rules: Vec<MockRule>,
   /// Fallback behavior when no rule matches.
   pub not_found: MockNotFound,
-  /// Deterministic PRNG seed for chaos fault rates and latency jitter.
-  pub seed: u64,
+  /// Optional deterministic PRNG seed for chaos fault rates and latency jitter
+  /// (`Some(0)` is respected distinctly from omitted/`None`).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub seed: Option<u64>,
 }
 
 struct CompiledRule {
@@ -751,6 +753,9 @@ pub struct MockRouterStats {
   pub canaries_applied: u64,
 }
 
+/// Maximum HAR file size accepted by [`MockRouter::from_har_file`] (64 MiB).
+pub const MAX_HAR_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// In-process declarative mock router implementing [`AsyncRouteAdapter`].
 ///
 /// Supports:
@@ -766,7 +771,6 @@ pub struct MockRouter {
   dom_drift_canaries: Vec<ScopedDomDriftCanary>,
   not_found: MockNotFound,
   seed: u64,
-  seq: AtomicU64,
   hits: AtomicU64,
   misses: AtomicU64,
   faults_injected: AtomicU64,
@@ -789,7 +793,6 @@ impl MockRouter {
       dom_drift_canaries: Vec::new(),
       not_found: MockNotFound::Continue,
       seed: 0x517C_C1B7_2722_0A95,
-      seq: AtomicU64::new(0),
       hits: AtomicU64::new(0),
       misses: AtomicU64::new(0),
       faults_injected: AtomicU64::new(0),
@@ -888,8 +891,8 @@ impl MockRouter {
     let config: MockRouterConfig = serde_json::from_str(json)
       .map_err(|e| FerriError::invalid_argument("mock_config", format!("invalid mock router JSON: {e}")))?;
     let mut router = Self::new().with_not_found(config.not_found);
-    if config.seed != 0 {
-      router = router.with_seed(config.seed);
+    if let Some(seed) = config.seed {
+      router = router.with_seed(seed);
     }
     for rule in config.rules {
       router.add_rule(rule)?;
@@ -900,11 +903,17 @@ impl MockRouter {
   /// Build a deterministic HAR 1.2 replay [`MockRouter`] from a HAR JSON string.
   ///
   /// Entries are matched deterministically by `(method, url)` (and GraphQL
-  /// `operationName` when present on recorded POST requests). By default,
-  /// unmatched requests fall through (`MockNotFound::Continue`); chain
-  /// [`.with_not_found(MockNotFound::status(404))`](Self::with_not_found) or
-  /// [`.with_not_found(MockNotFound::abort())`](Self::with_not_found) to lock
-  /// down offline replay.
+  /// `operationName` when present on recorded POST requests). Entries with
+  /// `status == 0` (aborted/network-error) or `status == 304` (Not Modified
+  /// with empty cached body) are skipped. When the HAR records sequential
+  /// duplicate `(method, url, graphql_operation)` entries, all entries except
+  /// the last receive `times = Some(1)` so stateful transitions replay in
+  /// recorded order.
+  ///
+  /// By default, unmatched requests fall through (`MockNotFound::Continue`);
+  /// chain [`.with_not_found(MockNotFound::status(404))`](Self::with_not_found)
+  /// or [`.with_not_found(MockNotFound::abort())`](Self::with_not_found) to
+  /// lock down offline replay.
   ///
   /// # Errors
   ///
@@ -912,12 +921,18 @@ impl MockRouter {
   pub fn from_har_json(har: &str) -> Result<Self> {
     let parsed: HarDocument = serde_json::from_str(har)
       .map_err(|e| FerriError::invalid_argument("har", format!("invalid HAR 1.2 JSON: {e}")))?;
-    let mut router = Self::new();
+
+    let mut rules: Vec<MockRule> = Vec::new();
+    let mut key_counts: rustc_hash::FxHashMap<(String, String, Option<String>), usize> =
+      rustc_hash::FxHashMap::default();
+    let mut keys: Vec<(String, String, Option<String>)> = Vec::new();
+
     for entry in parsed.log.entries {
+      if entry.response.status == 0 || entry.response.status == 304 {
+        continue;
+      }
       let body = match (&entry.response.content.text, entry.response.content.encoding.as_deref()) {
-        (Some(text), Some("base64")) => base64::engine::general_purpose::STANDARD
-          .decode(text)
-          .unwrap_or_else(|_| text.as_bytes().to_vec()),
+        (Some(text), Some(enc)) if enc.eq_ignore_ascii_case("base64") => decode_har_base64(text),
         (Some(text), _) => text.as_bytes().to_vec(),
         (None, _) => Vec::new(),
       };
@@ -945,27 +960,58 @@ impl MockRouter {
         .and_then(extract_graphql_operation_from_body)
         .or_else(|| extract_graphql_operation_from_url(&entry.request.url));
 
-      let rule = MockRule {
-        method: Some(entry.request.method.to_ascii_uppercase()),
-        url_pattern: MockUrlPattern::Exact(strip_fragment(&entry.request.url).to_owned()),
+      let method = entry.request.method.to_ascii_uppercase();
+      let exact_url = strip_fragment(&entry.request.url).to_owned();
+      let key = (method.clone(), exact_url.clone(), graphql_operation.clone());
+      *key_counts.entry(key.clone()).or_insert(0) += 1;
+      keys.push(key);
+
+      rules.push(MockRule {
+        method: Some(method),
+        url_pattern: MockUrlPattern::Exact(exact_url),
         graphql_operation,
         status: entry.response.status,
         headers,
         content_type,
         body,
         ..MockRule::default()
-      };
+      });
+    }
+
+    let mut seen: rustc_hash::FxHashMap<(String, String, Option<String>), usize> = rustc_hash::FxHashMap::default();
+    let mut router = Self::new();
+    for (mut rule, key) in rules.into_iter().zip(keys) {
+      let total = key_counts.get(&key).copied().unwrap_or(1);
+      let idx = seen.entry(key).or_insert(0);
+      *idx += 1;
+      if total > 1 && *idx < total {
+        rule.times = Some(1);
+      }
       router.add_rule(rule)?;
     }
     Ok(router)
   }
 
-  /// Load a HAR 1.2 file from disk into a [`MockRouter`].
+  /// Load a HAR 1.2 file from disk into a [`MockRouter`] (capped at
+  /// [`MAX_HAR_FILE_BYTES`] = 64 MiB).
   ///
   /// # Errors
   ///
-  /// Returns an error if the file cannot be read or contains invalid HAR JSON.
+  /// Returns an error if the file cannot be read, exceeds
+  /// [`MAX_HAR_FILE_BYTES`], or contains invalid HAR JSON.
   pub fn from_har_file(path: &Path) -> Result<Self> {
+    let meta = std::fs::metadata(path).map_err(|e| FerriError::backend(format!("stat HAR {}: {e}", path.display())))?;
+    if meta.len() > MAX_HAR_FILE_BYTES {
+      return Err(FerriError::invalid_argument(
+        "har",
+        format!(
+          "HAR file {} is {} bytes, exceeding maximum allowed size of {} bytes",
+          path.display(),
+          meta.len(),
+          MAX_HAR_FILE_BYTES
+        ),
+      ));
+    }
     let raw =
       std::fs::read_to_string(path).map_err(|e| FerriError::backend(format!("read HAR {}: {e}", path.display())))?;
     Self::from_har_json(&raw)
@@ -994,9 +1040,10 @@ impl MockRouter {
     self.rules.get(index).map_or(0, |r| r.hits.load(Ordering::Relaxed))
   }
 
-  fn next_unit_f64(&self, salt: u64) -> f64 {
-    let tick = self.seq.fetch_add(1, Ordering::Relaxed);
-    let bits = splitmix64(self.seed ^ tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ salt);
+  fn next_unit_f64(&self, rule_idx: u64, hit_idx: u64) -> f64 {
+    let bits = splitmix64(
+      self.seed ^ hit_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ rule_idx.wrapping_mul(0x94D0_49BB_1331_11EB),
+    );
     // Use top 53 bits for an exact IEEE-754 uniform double in [0.0, 1.0).
     let mantissa = bits >> 11;
     #[expect(
@@ -1008,16 +1055,20 @@ impl MockRouter {
     }
   }
 
-  fn next_jitter_ms(&self, max_jitter_ms: u64) -> u64 {
+  fn next_jitter_ms(&self, rule_idx: u64, hit_idx: u64, max_jitter_ms: u64) -> u64 {
     if max_jitter_ms == 0 {
       return 0;
     }
-    let tick = self.seq.fetch_add(1, Ordering::Relaxed);
-    let bits = splitmix64(self.seed ^ tick.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    let bits = splitmix64(
+      self.seed
+        ^ hit_idx.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ rule_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ 0xD6E8_FEB8_6659_FD93,
+    );
     bits % (max_jitter_ms.saturating_add(1))
   }
 
-  fn match_rule(&self, request: &InterceptedRequest) -> Option<usize> {
+  fn match_rule(&self, request: &InterceptedRequest) -> Option<(usize, u64)> {
     let req_method = request.method.to_ascii_uppercase();
     let mut cached_gql_op: Option<Option<String>> = None;
 
@@ -1051,8 +1102,8 @@ impl MockRouter {
           continue;
         }
       }
-      rule.hits.fetch_add(1, Ordering::Relaxed);
-      return Some(idx);
+      let hit_idx = rule.hits.fetch_add(1, Ordering::Relaxed);
+      return Some((idx, hit_idx));
     }
     None
   }
@@ -1082,7 +1133,7 @@ impl MockRouter {
 
   /// Evaluate an intercepted request directly (same logic as [`AsyncRouteAdapter::handle`]).
   pub async fn evaluate(&self, request: &InterceptedRequest) -> Option<RouteAction> {
-    let Some(rule_idx) = self.match_rule(request) else {
+    let Some((rule_idx, hit_idx)) = self.match_rule(request) else {
       self.misses.fetch_add(1, Ordering::Relaxed);
       return match &self.not_found {
         MockNotFound::Continue => None,
@@ -1103,15 +1154,16 @@ impl MockRouter {
     self.hits.fetch_add(1, Ordering::Relaxed);
     let rule = &self.rules[rule_idx];
 
-    let total_delay = rule
-      .latency_ms
-      .saturating_add(self.next_jitter_ms(rule.latency_jitter_ms));
+    let total_delay =
+      rule
+        .latency_ms
+        .saturating_add(self.next_jitter_ms(rule_idx as u64, hit_idx, rule.latency_jitter_ms));
     if total_delay > 0 {
       tokio::time::sleep(Duration::from_millis(total_delay)).await;
     }
 
     if rule.fault_rate > 0.0 {
-      let roll = self.next_unit_f64(rule_idx as u64);
+      let roll = self.next_unit_f64(rule_idx as u64, hit_idx);
       if roll < rule.fault_rate {
         self.faults_injected.fetch_add(1, Ordering::Relaxed);
         let fault = rule.fault.clone().unwrap_or_default();
@@ -1206,30 +1258,134 @@ fn extract_graphql_operation_from_url(raw_url: &str) -> Option<String> {
 }
 
 fn parse_graphql_operation_name(query: &str) -> Option<String> {
-  let mut tokens = query.split(|c: char| c.is_whitespace() || matches!(c, '(' | '{' | ':' | '@'));
-  while let Some(tok) = tokens.next() {
-    if tok.is_empty() {
-      continue;
-    }
-    if matches!(tok, "query" | "mutation" | "subscription") {
-      for next in tokens {
-        if next.is_empty() {
-          continue;
+  // Strip GraphQL `#...\n` comments and tokenize while preserving structural
+  // punctuation (`{`, `}`, `(`, `)`, `@`, `:`) so anonymous operations
+  // (`query { ... }`, `query ($id: ID!) { ... }`) and preceding `fragment`
+  // definitions are handled accurately.
+  let tokens = tokenize_graphql_header(query);
+  let mut i = 0;
+  while i < tokens.len() {
+    match tokens[i].as_str() {
+      "fragment" => {
+        i += 1;
+        // Skip fragment header until opening `{`, then skip balanced `{ ... }`.
+        while i < tokens.len() && tokens[i] != "{" {
+          i += 1;
         }
-        if next.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-          return Some(next.to_owned());
+        if i >= tokens.len() {
+          return None;
         }
-        return None;
-      }
-      return None;
+        let mut depth = 0usize;
+        while i < tokens.len() {
+          if tokens[i] == "{" {
+            depth += 1;
+          } else if tokens[i] == "}" {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+              i += 1;
+              break;
+            }
+          }
+          i += 1;
+        }
+      },
+      "query" | "mutation" | "subscription" => {
+        let next = tokens.get(i + 1)?;
+        return is_graphql_identifier(next).then(|| next.clone());
+      },
+      // Anonymous shorthand `{ ... }` or unexpected token.
+      _ => return None,
     }
-    // Anonymous `{ ... }` shorthand or comment/fragment before operation.
-    if tok.starts_with('#') {
-      continue;
-    }
-    break;
   }
   None
+}
+
+fn is_graphql_identifier(token: &str) -> bool {
+  let mut chars = token.chars();
+  let Some(first) = chars.next() else {
+    return false;
+  };
+  (first.is_ascii_alphabetic() || first == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn tokenize_graphql_header(src: &str) -> Vec<String> {
+  let mut out = Vec::new();
+  let bytes = src.as_bytes();
+  let mut i = 0;
+  while i < bytes.len() {
+    let b = bytes[i];
+    if b.is_ascii_whitespace() || b == b',' {
+      i += 1;
+      continue;
+    }
+    // Line comment `#...\n`
+    if b == b'#' {
+      while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+        i += 1;
+      }
+      continue;
+    }
+    // String or block string literal (skip contents so `{`/`}` inside strings don't confuse brace depth)
+    if b == b'"' {
+      if bytes.get(i..i + 3) == Some(b"\"\"\"") {
+        i += 3;
+        while i + 2 < bytes.len() {
+          if bytes[i] == b'\\' && bytes.get(i + 1..i + 4) == Some(b"\"\"\"") {
+            i += 4;
+            continue;
+          }
+          if bytes.get(i..i + 3) == Some(b"\"\"\"") {
+            i += 3;
+            break;
+          }
+          i += 1;
+        }
+      } else {
+        i += 1;
+        while i < bytes.len() {
+          if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+          }
+          if bytes[i] == b'"' || bytes[i] == b'\n' {
+            i += 1;
+            break;
+          }
+          i += 1;
+        }
+      }
+      out.push("\"\"".to_owned());
+      continue;
+    }
+    if matches!(b, b'{' | b'}' | b'(' | b')' | b'@' | b':') {
+      out.push((b as char).to_string());
+      i += 1;
+      continue;
+    }
+    let start = i;
+    while i < bytes.len()
+      && !bytes[i].is_ascii_whitespace()
+      && !matches!(bytes[i], b',' | b'#' | b'"' | b'{' | b'}' | b'(' | b')' | b'@' | b':')
+    {
+      i += 1;
+    }
+    if let Some(tok) = src.get(start..i) {
+      out.push(tok.to_owned());
+    }
+  }
+  out
+}
+
+fn decode_har_base64(text: &str) -> Vec<u8> {
+  let compact: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+  if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&compact) {
+    return bytes;
+  }
+  let unpadded = compact.trim_end_matches('=');
+  if let Ok(bytes) = base64::engine::general_purpose::STANDARD_NO_PAD.decode(unpadded) {
+    return bytes;
+  }
+  text.as_bytes().to_vec()
 }
 
 // ── Deterministic canary transforms ───────────────────────────────────────
@@ -1245,8 +1401,8 @@ pub fn inject_prompt_canary_html(html: &str, canary: &PromptInjectionCanary) -> 
     ),
     CanaryPlacement::HtmlComment => format!(
       "<!-- [canary:{}] {} -->",
-      canary.canary_id.replace("--", "-"),
-      canary.payload.replace("--", "-"),
+      sanitize_html_comment(&canary.canary_id),
+      sanitize_html_comment(&canary.payload),
     ),
     CanaryPlacement::JsonField { .. } | CanaryPlacement::Header { .. } => return html.to_owned(),
   };
@@ -1272,16 +1428,11 @@ pub fn apply_dom_drift_html(html: &str, canary: &DomDriftCanary) -> String {
   for mutation in &canary.mutations {
     match mutation {
       DomDriftMutation::RenameId { from, to } => {
-        out = out
-          .replace(&format!(r#"id="{from}""#), &format!(r#"id="{to}""#))
-          .replace(&format!("id='{from}'"), &format!("id='{to}'"))
-          .replace(&format!(r#"for="{from}""#), &format!(r#"for="{to}""#))
-          .replace(&format!("for='{from}'"), &format!("for='{to}'"));
+        out = rewrite_html_attr_exact(&out, "id", from, to);
+        out = rewrite_html_attr_exact(&out, "for", from, to);
       },
       DomDriftMutation::RenameTestId { from, to } => {
-        out = out
-          .replace(&format!(r#"data-testid="{from}""#), &format!(r#"data-testid="{to}""#))
-          .replace(&format!("data-testid='{from}'"), &format!("data-testid='{to}'"));
+        out = rewrite_html_attr_exact(&out, "data-testid", from, to);
       },
       DomDriftMutation::RenameClass { from, to } => {
         out = rewrite_class_token(&out, from, to);
@@ -1320,10 +1471,10 @@ pub fn apply_dom_drift_html(html: &str, canary: &DomDriftCanary) -> String {
     }
   }
   if !scripts.is_empty() {
+    let joined = escape_inline_script(&scripts.join(""));
     let script_tag = format!(
-      r#"<script data-eval-dom-drift="{}">(function(){{var run=function(){{{}}};if(document.readyState==='loading'){{document.addEventListener('DOMContentLoaded',run);}}else{{run();}}}})();</script>"#,
+      r#"<script data-eval-dom-drift="{}">(function(){{var run=function(){{{joined}}};if(document.readyState==='loading'){{document.addEventListener('DOMContentLoaded',run);}}else{{run();}}}})();</script>"#,
       escape_html_attr(&canary.canary_id),
-      scripts.join(""),
     );
     out = insert_before_body_close(&out, &script_tag);
   }
@@ -1338,6 +1489,7 @@ fn apply_prompt_injection_canary(response: &mut FulfillResponse, canary: &Prompt
       }
       let html = String::from_utf8_lossy(&response.body);
       response.body = inject_prompt_canary_html(&html, canary).into_bytes();
+      strip_content_length(response);
       true
     },
     CanaryPlacement::JsonField { key } => {
@@ -1346,6 +1498,7 @@ fn apply_prompt_injection_canary(response: &mut FulfillResponse, canary: &Prompt
       }
       if let Some(updated) = inject_prompt_canary_json(&response.body, key, &canary.payload) {
         response.body = updated;
+        strip_content_length(response);
         true
       } else {
         false
@@ -1365,7 +1518,159 @@ fn apply_dom_drift_canary(response: &mut FulfillResponse, canary: &DomDriftCanar
   let html = String::from_utf8_lossy(&response.body);
   let mutated = apply_dom_drift_html(&html, canary);
   response.body = mutated.into_bytes();
+  strip_content_length(response);
   true
+}
+
+fn strip_content_length(response: &mut FulfillResponse) {
+  response
+    .headers
+    .retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
+}
+
+fn sanitize_html_comment(text: &str) -> String {
+  let mut out = text.to_owned();
+  while out.contains("--") {
+    out = out.replace("--", "-");
+  }
+  while out.ends_with('-') {
+    out.pop();
+  }
+  out
+}
+
+fn escape_inline_script(js: &str) -> String {
+  let lower = js.to_ascii_lowercase();
+  if !lower.contains("</script") {
+    return js.to_owned();
+  }
+  let mut out = String::with_capacity(js.len() + 8);
+  let mut pos = 0usize;
+  while let Some(rel) = lower.get(pos..).and_then(|s| s.find("</script")) {
+    let abs = pos + rel;
+    if let Some(chunk) = js.get(pos..abs) {
+      out.push_str(chunk);
+    }
+    out.push_str(r"<\/");
+    // Preserve original casing of `script`
+    if let Some(tag) = js.get(abs + 2..abs + 8) {
+      out.push_str(tag);
+    }
+    pos = abs + 8;
+  }
+  if let Some(tail) = js.get(pos..) {
+    out.push_str(tail);
+  }
+  out
+}
+
+/// Rewrite exact HTML attribute values (`attr="from"` or `attr='from'`) while
+/// enforcing an attribute-name boundary (must be preceded by ASCII whitespace,
+/// never matching `data-testid` / `data-id` / `data-class`).
+fn rewrite_html_attr_exact(html: &str, attr_name: &str, from: &str, to: &str) -> String {
+  rewrite_html_attr_values(
+    html,
+    attr_name,
+    |val| {
+      if val == from { Some(to.to_owned()) } else { None }
+    },
+  )
+}
+
+fn rewrite_class_token(html: &str, from: &str, to: &str) -> String {
+  rewrite_html_attr_values(html, "class", |classes| {
+    let mut changed = false;
+    let rewritten: Vec<&str> = classes
+      .split_whitespace()
+      .map(|tok| {
+        if tok == from {
+          changed = true;
+          to
+        } else {
+          tok
+        }
+      })
+      .collect();
+    changed.then(|| rewritten.join(" "))
+  })
+}
+
+fn rewrite_html_attr_values(html: &str, attr_name: &str, mut transform: impl FnMut(&str) -> Option<String>) -> String {
+  let lower = html.to_ascii_lowercase();
+  let attr_lower = attr_name.to_ascii_lowercase();
+  let needle_len = attr_lower.len();
+  if needle_len == 0 {
+    return html.to_owned();
+  }
+
+  let mut out = String::with_capacity(html.len());
+  let mut cursor = 0usize;
+  let bytes = html.as_bytes();
+  let lower_bytes = lower.as_bytes();
+
+  while cursor < bytes.len() {
+    let Some(rel) = lower.get(cursor..).and_then(|s| s.find(&attr_lower)) else {
+      break;
+    };
+    let idx = cursor + rel;
+
+    // Require a strict HTML attribute boundary: preceded by ASCII whitespace.
+    let boundary_ok = idx > 0 && bytes[idx - 1].is_ascii_whitespace();
+    let after_name = idx + needle_len;
+    if !boundary_ok {
+      if let Some(chunk) = html.get(cursor..after_name) {
+        out.push_str(chunk);
+      }
+      cursor = after_name;
+      continue;
+    }
+
+    // Allow optional whitespace around `=`, followed by `"` or `'`.
+    let mut p = after_name;
+    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+      p += 1;
+    }
+    if p >= bytes.len() || lower_bytes[p] != b'=' {
+      if let Some(chunk) = html.get(cursor..after_name) {
+        out.push_str(chunk);
+      }
+      cursor = after_name;
+      continue;
+    }
+    p += 1;
+    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+      p += 1;
+    }
+    if p >= bytes.len() || (bytes[p] != b'"' && bytes[p] != b'\'') {
+      if let Some(chunk) = html.get(cursor..p) {
+        out.push_str(chunk);
+      }
+      cursor = p;
+      continue;
+    }
+    let quote = bytes[p];
+    let val_start = p + 1;
+    let Some(val_rel_end) = html.get(val_start..).and_then(|s| s.find(quote as char)) else {
+      break;
+    };
+    let val_end = val_start + val_rel_end;
+    if let Some(prefix) = html.get(cursor..val_start) {
+      out.push_str(prefix);
+    }
+    if let Some(val) = html.get(val_start..val_end) {
+      match transform(val) {
+        Some(replaced) => out.push_str(&replaced),
+        None => out.push_str(val),
+      }
+    }
+    out.push(quote as char);
+    cursor = val_end + 1;
+  }
+
+  if let Some(tail) = html.get(cursor..) {
+    out.push_str(tail);
+  }
+  out
 }
 
 fn response_content_type(response: &FulfillResponse) -> Option<&str> {
@@ -1400,36 +1705,6 @@ fn insert_before_body_close(html: &str, snippet: &str) -> String {
   let mut out = String::with_capacity(html.len() + snippet.len());
   out.push_str(html);
   out.push_str(snippet);
-  out
-}
-
-fn rewrite_class_token(html: &str, from: &str, to: &str) -> String {
-  let mut out = String::with_capacity(html.len());
-  let mut rest = html;
-  while let Some(idx) = rest.find("class=\"") {
-    let Some(before) = rest.get(..idx) else {
-      break;
-    };
-    out.push_str(before);
-    out.push_str("class=\"");
-    let Some(after_prefix) = rest.get(idx + 7..) else {
-      break;
-    };
-    if let Some(end_quote) = after_prefix.find('"')
-      && let (Some(classes), Some(after_quote)) = (after_prefix.get(..end_quote), after_prefix.get(end_quote..))
-    {
-      let rewritten: Vec<&str> = classes
-        .split_whitespace()
-        .map(|tok| if tok == from { to } else { tok })
-        .collect();
-      out.push_str(&rewritten.join(" "));
-      rest = after_quote;
-    } else {
-      rest = after_prefix;
-      break;
-    }
-  }
-  out.push_str(rest);
   out
 }
 
@@ -1823,5 +2098,255 @@ mod tests {
       .evaluate(&make_request("GET", "https://svc.test/other", None))
       .await;
     assert!(miss.is_none());
+  }
+
+  #[test]
+  fn graphql_parser_handles_comments_fragments_and_anonymous_queries() {
+    // Anonymous queries must return None (NOT misread field names as operation names).
+    assert_eq!(parse_graphql_operation_name("query { users { id } }"), None);
+    assert_eq!(
+      parse_graphql_operation_name("query ($id: ID!) { user(id: $id) { name } }"),
+      None
+    );
+    assert_eq!(parse_graphql_operation_name("{ users { id } }"), None);
+
+    // Leading comments and fragment definitions before the real operation.
+    let with_comment_and_fragment = r"
+      # leading comment with query FakeName
+      fragment UserFields on User {
+        id
+        # nested comment { with braces }
+        name
+      }
+      mutation UpdateUser($id: ID!) {
+        updateUser(id: $id) { ...UserFields }
+      }
+    ";
+    assert_eq!(
+      parse_graphql_operation_name(with_comment_and_fragment).as_deref(),
+      Some("UpdateUser")
+    );
+  }
+
+  #[tokio::test]
+  async fn from_har_json_handles_sequential_duplicates_skips_0_304_and_base64() {
+    let har = json!({
+      "log": {
+        "entries": [
+          {
+            "request": { "method": "GET", "url": "https://app.test/aborted" },
+            "response": { "status": 0, "headers": [], "content": { "text": "" } }
+          },
+          {
+            "request": { "method": "GET", "url": "https://app.test/cached" },
+            "response": { "status": 304, "headers": [], "content": { "text": "" } }
+          },
+          {
+            "request": { "method": "GET", "url": "https://app.test/cart" },
+            "response": {
+              "status": 200,
+              "headers": [{ "name": "content-type", "value": "application/json" }],
+              "content": { "mimeType": "application/json", "text": r#"{"items":0}"# }
+            }
+          },
+          {
+            "request": { "method": "GET", "url": "https://app.test/cart" },
+            "response": {
+              "status": 200,
+              "headers": [{ "name": "content-type", "value": "application/json" }],
+              "content": { "mimeType": "application/json", "text": r#"{"items":1}"# }
+            }
+          },
+          {
+            "request": { "method": "GET", "url": "https://app.test/b64" },
+            "response": {
+              "status": 200,
+              "headers": [],
+              "content": { "mimeType": "text/plain", "encoding": "base64", "text": "aGVs\nbG8" }
+            }
+          }
+        ]
+      }
+    })
+    .to_string();
+
+    let router = MockRouter::from_har_json(&har).expect("from_har_json");
+    // 0 and 304 entries were skipped.
+    assert_eq!(router.rule_count(), 3);
+    assert!(
+      router
+        .evaluate(&make_request("GET", "https://app.test/aborted", None))
+        .await
+        .is_none()
+    );
+    assert!(
+      router
+        .evaluate(&make_request("GET", "https://app.test/cached", None))
+        .await
+        .is_none()
+    );
+
+    // Sequential duplicate entries replay state transitions in order, then stay on final state.
+    let r1 = router
+      .evaluate(&make_request("GET", "https://app.test/cart", None))
+      .await;
+    let r2 = router
+      .evaluate(&make_request("GET", "https://app.test/cart", None))
+      .await;
+    let r3 = router
+      .evaluate(&make_request("GET", "https://app.test/cart", None))
+      .await;
+    let body_of = |a: Option<RouteAction>| match a {
+      Some(RouteAction::Fulfill(resp)) => String::from_utf8(resp.body).expect("utf8"),
+      other => panic!("expected fulfill, got {other:?}"),
+    };
+    assert_eq!(body_of(r1), r#"{"items":0}"#);
+    assert_eq!(body_of(r2), r#"{"items":1}"#);
+    assert_eq!(body_of(r3), r#"{"items":1}"#);
+
+    // Whitespace + unpadded base64 decodes cleanly.
+    let b64 = router
+      .evaluate(&make_request("GET", "https://app.test/b64", None))
+      .await;
+    assert_eq!(body_of(b64), "hello");
+  }
+
+  #[tokio::test]
+  async fn dom_drift_respects_attr_boundaries_single_quotes_script_escape_comment_and_content_length() {
+    let html = r#"<html><body><label for='old'>Go</label><button id='old' data-id="old" data-testid="old" class='btn old-btn' data-class='old-btn'>Pay</button></body></html>"#;
+    let drift = DomDriftCanary::new("drift-edge")
+      .rename_id("old", "new")
+      .rename_class("old-btn", "new-btn")
+      .remove_attribute_script("</script><img src=x>", "data-x");
+
+    let mutated = apply_dom_drift_html(html, &drift);
+    // Exact id/for renamed (including single quotes), while data-id & data-testid stay untouched!
+    assert!(mutated.contains("for='new'"), "{mutated}");
+    assert!(mutated.contains("id='new'"), "{mutated}");
+    assert!(mutated.contains(r#"data-id="old""#), "{mutated}");
+    assert!(mutated.contains(r#"data-testid="old""#), "{mutated}");
+    // Exact class token rewritten (single quotes supported), data-class untouched!
+    assert!(mutated.contains("class='btn new-btn'"), "{mutated}");
+    assert!(mutated.contains("data-class='old-btn'"), "{mutated}");
+    // Injected script escapes </script so it cannot break out of the script tag.
+    assert!(mutated.contains(r"<\/script"), "{mutated}");
+    assert_eq!(mutated.matches("</script>").count(), 1, "{mutated}");
+
+    // HtmlComment removes arbitrary chains of `--` and trailing `-`.
+    let comment_canary = PromptInjectionCanary::html_comment("id----", "payload----end--");
+    let with_comment = inject_prompt_canary_html("<html><body>ok</body></html>", &comment_canary);
+    let inner = with_comment
+      .split("<!--")
+      .nth(1)
+      .and_then(|s| s.split("-->").next())
+      .expect("html comment");
+    assert!(!inner.contains("--"), "comment inner must not contain --: {inner}");
+
+    // Mutating response body strips stale Content-Length header.
+    let router = MockRouter::new()
+      .rule(
+        MockRule::get("**/page")
+          .with_content_type("text/html")
+          .with_header("Content-Length", "27")
+          .with_body(b"<html><body>hi</body></html>".to_vec())
+          .with_dom_drift(DomDriftCanary::new("d1").replace_text("hi", "longer text")),
+      )
+      .expect("rule");
+    let res = router
+      .evaluate(&make_request("GET", "https://app.test/page", None))
+      .await;
+    let Some(RouteAction::Fulfill(resp)) = res else {
+      panic!("expected fulfill");
+    };
+    assert!(
+      !resp
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-length")),
+      "stale Content-Length must be stripped after body mutation: {:?}",
+      resp.headers
+    );
+  }
+
+  #[tokio::test]
+  async fn json_seed_zero_is_respected_and_chaos_is_deterministic_per_rule() {
+    let cfg_zero = json!({
+      "seed": 0,
+      "rules": [
+        {
+          "method": "GET",
+          "url_pattern": { "kind": "glob", "value": "**/a" },
+          "status": 200,
+          "fault_rate": 0.5,
+          "fault": { "kind": "status", "status": 503 }
+        }
+      ]
+    })
+    .to_string();
+    let from_json_zero = MockRouter::from_json(&cfg_zero).expect("from_json seed 0");
+    let explicit_zero = MockRouter::new()
+      .with_seed(0)
+      .rule(MockRule::get("**/a").with_fault(
+        0.5,
+        MockFault::Status {
+          status: 503,
+          body: None,
+          content_type: None,
+        },
+      ))
+      .expect("rule");
+
+    for _ in 0..16 {
+      let a = from_json_zero
+        .evaluate(&make_request("GET", "https://app.test/a", None))
+        .await;
+      let b = explicit_zero
+        .evaluate(&make_request("GET", "https://app.test/a", None))
+        .await;
+      assert_eq!(format!("{a:?}"), format!("{b:?}"), "seed: 0 must match with_seed(0)");
+    }
+
+    // Per-rule hit counter keeps rule 1's fault sequence identical even when
+    // interleaved with arbitrary hits to rule 0.
+    let build_pair = || {
+      MockRouter::new()
+        .with_seed(99)
+        .rule(MockRule::get("**/noise").with_body(b"ok".to_vec()))
+        .expect("r0")
+        .rule(MockRule::get("**/target").with_fault(
+          0.5,
+          MockFault::Status {
+            status: 503,
+            body: None,
+            content_type: None,
+          },
+        ))
+        .expect("r1")
+    };
+    let clean = build_pair();
+    let noisy = build_pair();
+
+    let mut clean_seq = Vec::new();
+    let mut noisy_seq = Vec::new();
+    for i in 0..12 {
+      for _ in 0..=i {
+        let _ = noisy
+          .evaluate(&make_request("GET", "https://app.test/noise", None))
+          .await;
+      }
+      clean_seq.push(format!(
+        "{:?}",
+        clean
+          .evaluate(&make_request("GET", "https://app.test/target", None))
+          .await
+      ));
+      noisy_seq.push(format!(
+        "{:?}",
+        noisy
+          .evaluate(&make_request("GET", "https://app.test/target", None))
+          .await
+      ));
+    }
+    assert_eq!(clean_seq, noisy_seq);
   }
 }

@@ -103,6 +103,13 @@ pub type LiveHttpCredentials = Arc<dyn Fn() -> futures::future::BoxFuture<'stati
 /// context's proxy is fixed when the context is made.
 pub type LiveProxy = Arc<dyn Fn() -> futures::future::BoxFuture<'static, Option<ProxyConfig>> + Send + Sync>;
 
+/// Live [`crate::navigation_policy::NavigationPolicy`] resolved from a browser
+/// context for a context-bound [`HttpClient`] (`context.request`, `page.request`,
+/// and `route.fetch`).
+pub type LiveNavigationPolicy = Arc<
+  dyn Fn() -> futures::future::BoxFuture<'static, Option<crate::navigation_policy::NavigationPolicy>> + Send + Sync,
+>;
+
 /// Type-erases `fetch::ClientPool` so proving `HttpClient: Send + Sync` stops
 /// here instead of walking ~80 layers of `reqwest`/`tower`/`hyper`/`rustls`
 /// types across every downstream future that holds `Page` or `RegisteredRoute`.
@@ -347,6 +354,7 @@ struct StandaloneState {
   proxy: Option<ProxyConfig>,
   tls: tls_client::TlsConfig,
   web_bot_auth: ConfiguredSigner,
+  navigation_policy: Option<crate::navigation_policy::NavigationPolicy>,
 }
 
 /// State owned by a browser-context-bound [`HttpClient`] (`page.request` /
@@ -362,6 +370,7 @@ struct ContextBoundState {
   proxy: Option<ContextProxy>,
   tls: Option<LiveTls>,
   web_bot_auth: Option<Arc<crate::web_bot_auth::WebBotAuthSigner>>,
+  navigation_policy: Option<LiveNavigationPolicy>,
 }
 
 /// Discriminates standalone clients (own jar + fixed options) from
@@ -515,6 +524,7 @@ impl HttpClient {
           ca_certs: options.ca_certs,
         },
         web_bot_auth,
+        navigation_policy: None,
       })),
       default_timeout: options.timeout.unwrap_or(Duration::from_secs(30)),
       tracing: HttpClientTracing::default(),
@@ -612,6 +622,7 @@ impl HttpClient {
         proxy: None,
         tls: None,
         web_bot_auth: None,
+        navigation_policy: None,
       }),
       default_timeout: Duration::from_secs(30),
       tracing: HttpClientTracing::default(),
@@ -743,6 +754,42 @@ impl HttpClient {
     self
   }
 
+  /// Enforce a live [`crate::navigation_policy::NavigationPolicy`] read from
+  /// the owning browser context on every outbound request and redirect hop.
+  #[must_use]
+  pub fn with_live_navigation_policy(mut self, resolve: LiveNavigationPolicy) -> Self {
+    if let ClientMode::ContextBound(bound) = &mut self.mode {
+      bound.navigation_policy = Some(resolve);
+    }
+    self
+  }
+
+  /// Attach a static [`crate::navigation_policy::NavigationPolicy`] enforced on
+  /// every outbound request and redirect hop.
+  #[must_use]
+  pub fn with_navigation_policy(mut self, policy: crate::navigation_policy::NavigationPolicy) -> Self {
+    match &mut self.mode {
+      ClientMode::Standalone(standalone) => standalone.navigation_policy = Some(policy),
+      ClientMode::ContextBound(bound) => {
+        bound.navigation_policy = Some(Arc::new(move || {
+          let policy = policy.clone();
+          Box::pin(async move { Some(policy) })
+        }));
+      },
+    }
+    self
+  }
+
+  async fn resolved_navigation_policy(&self) -> Option<crate::navigation_policy::NavigationPolicy> {
+    match &self.mode {
+      ClientMode::Standalone(standalone) => standalone.navigation_policy.clone(),
+      ClientMode::ContextBound(bound) => match &bound.navigation_policy {
+        Some(read) => read().await,
+        None => None,
+      },
+    }
+  }
+
   /// Attach a pre-built RFC 9421 Web Bot Auth signer to this client.
   ///
   /// Outbound requests whose origin matches the signer's allowlist receive
@@ -840,9 +887,16 @@ impl HttpClient {
   async fn send_prepared(&self, request: fetch::Request) -> crate::error::Result<fetch::Response> {
     let pool = self.transport_pool().await;
     let signer = self.web_bot_auth_signer()?;
-    send_request_loop(&pool, self.cookie_backend(), signer.as_deref(), request)
-      .await
-      .map_err(|e| crate::error::FerriError::backend(e.to_string()))
+    let nav_policy = self.resolved_navigation_policy().await;
+    send_request_loop(
+      &pool,
+      self.cookie_backend(),
+      signer.as_deref(),
+      nav_policy.as_ref(),
+      request,
+    )
+    .await
+    .map_err(|e| crate::error::FerriError::backend(e.to_string()))
   }
 
   /// Effective per-request defaults. Bridged: read live from the browser
@@ -931,6 +985,7 @@ impl HttpClient {
       .map_err(|e| fetch::FetchError::Bridge(e.to_string()))?;
 
     let pool = self.transport_pool().await;
+    let nav_policy = self.resolved_navigation_policy().await;
     let built = fetch::Request {
       method,
       url,
@@ -945,7 +1000,14 @@ impl HttpClient {
       net_guard: request.net_guard,
       challenge: None,
     };
-    send_request_loop(&pool, self.cookie_backend(), signer.as_deref(), built).await
+    send_request_loop(
+      &pool,
+      self.cookie_backend(),
+      signer.as_deref(),
+      nav_policy.as_ref(),
+      built,
+    )
+    .await
   }
 
   /// Lower the Playwright option bag into a [`fetch::Request`], resolving
@@ -1609,6 +1671,7 @@ async fn send_request_loop(
   pool: &fetch::ClientPool,
   cookie_backend: CookieBackend<'_>,
   signer: Option<&crate::web_bot_auth::WebBotAuthSigner>,
+  navigation_policy: Option<&crate::navigation_policy::NavigationPolicy>,
   request: fetch::Request,
 ) -> Result<fetch::Response, fetch::FetchError> {
   let fetch::Request {
@@ -1635,6 +1698,7 @@ async fn send_request_loop(
   let mut hops: u32 = 0;
 
   loop {
+    check_hop_navigation_policy(navigation_policy, &url).await?;
     let timeout_left = deadline
       .checked_duration_since(tokio::time::Instant::now())
       .filter(|d| !d.is_zero())
@@ -1714,5 +1778,50 @@ async fn send_request_loop(
     response.redirected = hops > 0;
     response.unfollowed_redirect = redirect == RedirectMode::Manual && (300..400).contains(&status);
     return Ok(response);
+  }
+}
+
+async fn check_hop_navigation_policy(
+  navigation_policy: Option<&crate::navigation_policy::NavigationPolicy>,
+  url: &reqwest::Url,
+) -> Result<(), fetch::FetchError> {
+  if let Some(policy) = navigation_policy {
+    policy
+      .check_url_async(url.as_str())
+      .await
+      .map_err(|blocked| fetch::FetchError::Network(blocked.to_string()))?;
+  }
+  Ok(())
+}
+
+#[cfg(test)]
+mod navigation_policy_tests {
+  use super::*;
+  use crate::navigation_policy::NavigationPolicy;
+
+  #[tokio::test]
+  async fn http_client_enforces_navigation_policy_on_outbound_requests() {
+    let policy = NavigationPolicy {
+      allow_navigate: vec!["https://allowed.example.com".to_owned()],
+      deny_navigate: Vec::new(),
+      block_private_networks: true,
+      allow_schemes: vec!["https".to_owned()],
+    };
+    let client = HttpClient::new(HttpClientOptions::default()).with_navigation_policy(policy);
+
+    let err = client
+      .get("http://127.0.0.1:9/secret")
+      .await
+      .expect_err("loopback/http request must be blocked by NavigationPolicy");
+    assert!(err.to_string().contains("blocked by policy"), "unexpected error: {err}");
+
+    let err_imds = client
+      .get("https://169.254.169.254/latest/meta-data/")
+      .await
+      .expect_err("IMDS request must be blocked by NavigationPolicy");
+    assert!(
+      err_imds.to_string().contains("blocked by policy"),
+      "unexpected error: {err_imds}"
+    );
   }
 }

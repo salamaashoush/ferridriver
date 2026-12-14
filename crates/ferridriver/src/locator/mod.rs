@@ -307,10 +307,16 @@ impl Locator {
   /// Invoke the active runtime [`crate::heal::HealHook`] when a user
   /// interaction misses its target element.
   ///
-  /// Zero-overhead fast path: returns `None` immediately after a single relaxed
+  /// Zero-overhead fast path: returns `None` immediately after a single acquire
   /// atomic load when no hook is attached. Strictly refuses assertions, reads,
   /// and non-miss errors.
-  pub(crate) async fn try_heal_action(&self, action: &str, err: &crate::error::FerriError) -> Option<Self> {
+  ///
+  /// For `FrameLocator` selectors (`... >> internal:control=enter-frame >> leaf`),
+  /// resolves the target child frame before collecting DOM fingerprints and
+  /// preserves the frame-hop prefix on the returned healed locator.
+  pub(crate) async fn try_heal_action(&self, action: &str, err: &crate::error::FerriError) -> Option<HealAttempt> {
+    const ENTER_FRAME_MARK: &str = ">> internal:control=enter-frame >>";
+
     let page = self.frame.page_arc();
     if !page.has_heal_hook() || !crate::heal::is_healable_action(action) {
       return None;
@@ -322,35 +328,75 @@ impl Locator {
       return None;
     }
     let hook = page.heal_hook()?;
-    let page_elements = crate::heal::collect_frame_fingerprints(&self.frame).await;
+
+    let (target_frame, frame_prefix, leaf_selector) = if let Some(pos) = self.selector.rfind(ENTER_FRAME_MARK) {
+      let prefix_end = pos + ENTER_FRAME_MARK.len();
+      let prefix = self.selector.get(..prefix_end)?.trim().to_owned();
+      match self.resolved().await {
+        Ok((frame, leaf)) => (frame, Some(prefix), leaf),
+        Err(_) => return None,
+      }
+    } else if any_frame_rest(&self.selector).ok().flatten().is_some() {
+      match self.resolved().await {
+        Ok((frame, leaf)) => (frame, Some(format!("{ANY_FRAME} >>")), leaf),
+        Err(_) => return None,
+      }
+    } else {
+      (self.frame.clone(), None, self.selector.clone())
+    };
+
+    let page_elements = crate::heal::collect_frame_fingerprints(&target_frame).await;
+    let page_url = page.url();
     let ctx = crate::heal::LocatorFailureContext {
-      selector: self.selector.clone(),
+      selector: leaf_selector,
       action: action.to_owned(),
-      page_url: page.url(),
+      page_url: page_url.clone(),
       error_message: err.to_string(),
       locator_bundle: None,
       dom_fingerprint: None,
       page_elements,
     };
     let resolved = hook.on_locator_failed(ctx).await?;
-    let next_selector = resolved.selector.trim();
-    if next_selector.is_empty() || next_selector == self.selector {
+    let next_leaf = resolved.selector.trim();
+    if next_leaf.is_empty() {
+      return None;
+    }
+    let healed_selector = match frame_prefix {
+      Some(prefix) if !next_leaf.contains("internal:control=enter-frame") => {
+        format!("{prefix} {next_leaf}")
+      },
+      _ => next_leaf.to_owned(),
+    };
+    if healed_selector == self.selector {
       return None;
     }
     tracing::info!(
       target: "ferridriver::heal",
       action,
       original_selector = %self.selector,
-      healed_selector = %next_selector,
+      healed_selector = %healed_selector,
       confidence = resolved.confidence,
       deterministic = resolved.deterministic,
       reason = %resolved.reason,
       "retrying failed locator interaction with healed selector"
     );
-    Some(Self {
-      frame: self.frame.clone(),
-      selector: next_selector.to_owned(),
-      strict: self.strict,
+    let event = crate::heal::HealEvent {
+      action: action.to_owned(),
+      original_selector: self.selector.clone(),
+      healed_selector: healed_selector.clone(),
+      page_url,
+      confidence: resolved.confidence,
+      reason: resolved.reason,
+      deterministic: resolved.deterministic,
+      succeeded: false,
+    };
+    Some(HealAttempt {
+      locator: Self {
+        frame: self.frame.clone(),
+        selector: healed_selector,
+        strict: self.strict,
+      },
+      event,
     })
   }
 
@@ -1120,6 +1166,41 @@ impl Locator {
       inner.evaluate_in_frame(&js, rframe.id()).await
     }?;
     selectors::decode_read_result(raw, &rsel)
+  }
+}
+
+/// Maximum timeout budget (in milliseconds) for a single self-healed retry attempt.
+pub(crate) const HEAL_RETRY_TIMEOUT_MS: u64 = 5_000;
+
+/// Cap the timeout for a self-healed retry attempt so a mistargeted heal never
+/// doubles a long 30s action timeout.
+#[must_use]
+pub(crate) fn cap_heal_timeout(original: Option<u64>) -> u64 {
+  match original {
+    Some(ms) if ms > 0 => ms.min(HEAL_RETRY_TIMEOUT_MS),
+    _ => HEAL_RETRY_TIMEOUT_MS,
+  }
+}
+
+/// Prepared self-healing retry carrying the healed [`Locator`] and structured
+/// [`crate::heal::HealEvent`] to record on [`crate::Page::heal_events`] once
+/// the retry settles.
+pub(crate) struct HealAttempt {
+  pub(crate) locator: Locator,
+  event: crate::heal::HealEvent,
+}
+
+impl HealAttempt {
+  /// Record the outcome on the owning page and preserve `original_err` when the
+  /// healed retry also fails.
+  pub(crate) fn finish<T>(mut self, retry_res: Result<T>, original_err: crate::error::FerriError) -> Result<T> {
+    let page = self.locator.frame.page_arc();
+    self.event.succeeded = retry_res.is_ok();
+    page.record_heal_event(self.event);
+    match retry_res {
+      Ok(val) => Ok(val),
+      Err(_) => Err(original_err),
+    }
   }
 }
 

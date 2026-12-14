@@ -7,8 +7,8 @@ use crate::error::Result;
 use crate::options::WaitOptions;
 use crate::selectors;
 
-use super::Locator;
 use super::frame_locator::{DISPATCH_EVENT_BODY, DROP_BODY, SET_INPUT_FILES_BODY, lower_drop_files};
+use super::{Locator, cap_heal_timeout};
 
 impl Locator {
   // ── Actions ───────────────────────────────────────────────────────────────
@@ -43,8 +43,11 @@ impl Locator {
     match self.click_once(&opts, "click").await {
       Ok(()) => Ok(()),
       Err(err) => {
-        if let Some(healed) = self.try_heal_action("click", &err).await {
-          return Box::pin(healed.click_once(&opts, "click")).await;
+        if let Some(attempt) = self.try_heal_action("click", &err).await {
+          let mut heal_opts = opts.clone();
+          heal_opts.timeout = Some(cap_heal_timeout(opts.timeout));
+          let res = Box::pin(attempt.locator.click_once(&heal_opts, "click")).await;
+          return attempt.finish(res, err);
         }
         Err(err)
       },
@@ -81,8 +84,11 @@ impl Locator {
     match self.click_once(&click_opts, "dblclick").await {
       Ok(()) => Ok(()),
       Err(err) => {
-        if let Some(healed) = self.try_heal_action("dblclick", &err).await {
-          return Box::pin(healed.click_once(&click_opts, "dblclick")).await;
+        if let Some(attempt) = self.try_heal_action("dblclick", &err).await {
+          let mut heal_opts = click_opts.clone();
+          heal_opts.timeout = Some(cap_heal_timeout(click_opts.timeout));
+          let res = Box::pin(attempt.locator.click_once(&heal_opts, "dblclick")).await;
+          return attempt.finish(res, err);
         }
         Err(err)
       },
@@ -96,22 +102,32 @@ impl Locator {
   /// Returns an error if the element cannot be found, its bounding box
   /// cannot be computed, or the right-click dispatch fails.
   pub async fn right_click(&self) -> Result<()> {
-    retry_resolve!(
-      self,
-      ::std::option::Option::<u64>::None,
-      "right_click",
-      |el, page| async move {
-        let center = el.call_js_fn_value(
-        "function() { this.scrollIntoViewIfNeeded ? this.scrollIntoViewIfNeeded() : this.scrollIntoView({block: 'center', inline: 'center'}); var r = this.getBoundingClientRect(); return {x: r.x + r.width/2, y: r.y + r.height/2}; }"
-      ).await?;
-        if let Some(c) = center {
-          let x = c.get("x").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
-          let y = c.get("y").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
-          page.click_at_opts(x, y, "right", 1).await?;
+    match self.right_click_once(None).await {
+      Ok(()) => Ok(()),
+      Err(err) => {
+        if let Some(attempt) = self.try_heal_action("right_click", &err).await {
+          let res = Box::pin(attempt.locator.right_click_once(Some(cap_heal_timeout(None)))).await;
+          return attempt.finish(res, err);
         }
-        Ok::<(), crate::error::FerriError>(())
+        Err(err)
+      },
+    }
+  }
+
+  async fn right_click_once(&self, timeout: Option<u64>) -> Result<()> {
+    retry_resolve!(self, timeout, "right_click", |el, page| async move {
+      let center = el
+        .call_js_fn_value(
+          "function() { this.scrollIntoViewIfNeeded ? this.scrollIntoViewIfNeeded() : this.scrollIntoView({block: 'center', inline: 'center'}); var r = this.getBoundingClientRect(); return {x: r.x + r.width/2, y: r.y + r.height/2}; }",
+        )
+        .await?;
+      if let Some(c) = center {
+        let x = c.get("x").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+        let y = c.get("y").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+        page.click_at_opts(x, y, "right", 1).await?;
       }
-    )
+      Ok::<(), crate::error::FerriError>(())
+    })
   }
 
   /// Fill an input or textarea element with the given value.
@@ -131,8 +147,11 @@ impl Locator {
     match self.fill_once(value, &opts).await {
       Ok(()) => Ok(()),
       Err(err) => {
-        if let Some(healed) = self.try_heal_action("fill", &err).await {
-          return Box::pin(healed.fill_once(value, &opts)).await;
+        if let Some(attempt) = self.try_heal_action("fill", &err).await {
+          let mut heal_opts = opts.clone();
+          heal_opts.timeout = Some(cap_heal_timeout(opts.timeout));
+          let res = Box::pin(attempt.locator.fill_once(value, &heal_opts)).await;
+          return attempt.finish(res, err);
         }
         Err(err)
       },
@@ -159,21 +178,29 @@ impl Locator {
   ///
   /// Returns an error if the element cannot be found.
   pub async fn clear(&self) -> Result<()> {
-    retry_resolve!(
-      self,
-      ::std::option::Option::<u64>::None,
-      "clear",
-      |el, _page| async move {
-        el.call_js_fn(
-          "function() { \
+    match self.clear_once(None).await {
+      Ok(()) => Ok(()),
+      Err(err) => {
+        if let Some(attempt) = self.try_heal_action("clear", &err).await {
+          let res = Box::pin(attempt.locator.clear_once(Some(cap_heal_timeout(None)))).await;
+          return attempt.finish(res, err);
+        }
+        Err(err)
+      },
+    }
+  }
+
+  async fn clear_once(&self, timeout: Option<u64>) -> Result<()> {
+    retry_resolve!(self, timeout, "clear", |el, _page| async move {
+      el.call_js_fn(
+        "function() { \
         if (window.__fd) window.__fd.clearAndDispatch(this); \
         else { this.value = ''; } \
       }",
-        )
-        .await?;
-        Ok::<(), crate::error::FerriError>(())
-      }
-    )
+      )
+      .await?;
+      Ok::<(), crate::error::FerriError>(())
+    })
   }
 
   /// Show the element-highlight overlay for this locator's selector.
@@ -238,6 +265,21 @@ impl Locator {
 
   pub(crate) async fn type_impl(&self, text: &str, opts: Option<crate::options::TypeOptions>) -> Result<()> {
     let opts = opts.unwrap_or_default();
+    match self.type_once(text, &opts).await {
+      Ok(()) => Ok(()),
+      Err(err) => {
+        if let Some(attempt) = self.try_heal_action("type", &err).await {
+          let mut heal_opts = opts.clone();
+          heal_opts.timeout = Some(cap_heal_timeout(opts.timeout));
+          let res = Box::pin(attempt.locator.type_once(text, &heal_opts)).await;
+          return attempt.finish(res, err);
+        }
+        Err(err)
+      },
+    }
+  }
+
+  async fn type_once(&self, text: &str, opts: &crate::options::TypeOptions) -> Result<()> {
     let delay_ms = opts.resolved_delay_ms();
     let timeout_ms = opts.timeout;
     retry_resolve!(
@@ -276,6 +318,21 @@ impl Locator {
 
   pub(crate) async fn press_impl(&self, key: &str, opts: Option<crate::options::PressOptions>) -> Result<()> {
     let opts = opts.unwrap_or_default();
+    match self.press_once(key, &opts).await {
+      Ok(()) => Ok(()),
+      Err(err) => {
+        if let Some(attempt) = self.try_heal_action("press", &err).await {
+          let mut heal_opts = opts.clone();
+          heal_opts.timeout = Some(cap_heal_timeout(opts.timeout));
+          let res = Box::pin(attempt.locator.press_once(key, &heal_opts)).await;
+          return attempt.finish(res, err);
+        }
+        Err(err)
+      },
+    }
+  }
+
+  async fn press_once(&self, key: &str, opts: &crate::options::PressOptions) -> Result<()> {
     let delay_ms = opts.resolved_delay_ms();
     let timeout_ms = opts.timeout;
     retry_resolve!(
@@ -312,8 +369,11 @@ impl Locator {
     match self.hover_once(&opts).await {
       Ok(()) => Ok(()),
       Err(err) => {
-        if let Some(healed) = self.try_heal_action("hover", &err).await {
-          return Box::pin(healed.hover_once(&opts)).await;
+        if let Some(attempt) = self.try_heal_action("hover", &err).await {
+          let mut heal_opts = opts.clone();
+          heal_opts.timeout = Some(cap_heal_timeout(opts.timeout));
+          let res = Box::pin(attempt.locator.hover_once(&heal_opts)).await;
+          return attempt.finish(res, err);
         }
         Err(err)
       },
@@ -332,15 +392,23 @@ impl Locator {
   ///
   /// Returns an error if the element cannot be found.
   pub async fn focus(&self) -> Result<()> {
-    retry_resolve!(
-      self,
-      ::std::option::Option::<u64>::None,
-      "focus",
-      |el, _page| async move {
-        el.call_js_fn("function() { this.focus(); }").await?;
-        Ok::<(), crate::error::FerriError>(())
-      }
-    )
+    match self.focus_once(None).await {
+      Ok(()) => Ok(()),
+      Err(err) => {
+        if let Some(attempt) = self.try_heal_action("focus", &err).await {
+          let res = Box::pin(attempt.locator.focus_once(Some(cap_heal_timeout(None)))).await;
+          return attempt.finish(res, err);
+        }
+        Err(err)
+      },
+    }
+  }
+
+  async fn focus_once(&self, timeout: Option<u64>) -> Result<()> {
+    retry_resolve!(self, timeout, "focus", |el, _page| async move {
+      el.call_js_fn("function() { this.focus(); }").await?;
+      Ok::<(), crate::error::FerriError>(())
+    })
   }
 
   /// Check a checkbox or radio button if it is not already checked.
@@ -395,8 +463,11 @@ impl Locator {
     match self.set_checked_once(checked, &opts).await {
       Ok(()) => Ok(()),
       Err(err) => {
-        if let Some(healed) = self.try_heal_action("set_checked", &err).await {
-          return Box::pin(healed.set_checked_once(checked, &opts)).await;
+        if let Some(attempt) = self.try_heal_action("set_checked", &err).await {
+          let mut heal_opts = opts.clone();
+          heal_opts.timeout = Some(cap_heal_timeout(opts.timeout));
+          let res = Box::pin(attempt.locator.set_checked_once(checked, &heal_opts)).await;
+          return attempt.finish(res, err);
         }
         Err(err)
       },
@@ -496,9 +567,23 @@ impl Locator {
 
   pub(crate) async fn tap_impl(&self, opts: Option<crate::options::TapOptions>) -> Result<()> {
     let opts = opts.unwrap_or_default();
-    let opts_ref = &opts;
-    retry_resolve!(self, opts_ref.timeout, "tap", |el, page| async move {
-      actions::tap_with_opts(&el, page, opts_ref).await
+    match self.tap_once(&opts).await {
+      Ok(()) => Ok(()),
+      Err(err) => {
+        if let Some(attempt) = self.try_heal_action("tap", &err).await {
+          let mut heal_opts = opts.clone();
+          heal_opts.timeout = Some(cap_heal_timeout(opts.timeout));
+          let res = Box::pin(attempt.locator.tap_once(&heal_opts)).await;
+          return attempt.finish(res, err);
+        }
+        Err(err)
+      },
+    }
+  }
+
+  async fn tap_once(&self, opts: &crate::options::TapOptions) -> Result<()> {
+    retry_resolve!(self, opts.timeout, "tap", |el, page| async move {
+      actions::tap_with_opts(&el, page, opts).await
     })
   }
 
@@ -542,9 +627,27 @@ impl Locator {
     opts: Option<crate::options::SelectOptionOptions>,
   ) -> Result<Vec<String>> {
     let opts = opts.unwrap_or_default();
+    match self.select_option_once(&values, &opts).await {
+      Ok(selected) => Ok(selected),
+      Err(err) => {
+        if let Some(attempt) = self.try_heal_action("select_option", &err).await {
+          let mut heal_opts = opts.clone();
+          heal_opts.timeout = Some(cap_heal_timeout(opts.timeout));
+          let res = Box::pin(attempt.locator.select_option_once(&values, &heal_opts)).await;
+          return attempt.finish(res, err);
+        }
+        Err(err)
+      },
+    }
+  }
+
+  async fn select_option_once(
+    &self,
+    values: &[crate::options::SelectOptionValue],
+    opts: &crate::options::SelectOptionOptions,
+  ) -> Result<Vec<String>> {
     let timeout_ms = opts.timeout;
     let force = opts.force.unwrap_or(false);
-    let values_ref = &values;
     // Mirrors Playwright's `server/dom.ts::_selectOption`: when not
     // `force`, gate the dispatch on `checkElementStates(['visible',
     // 'enabled'])` so a hidden or disabled `<select>` returns the
@@ -555,7 +658,7 @@ impl Locator {
       self,
       timeout_ms,
       "selectOption",
-      ::serde_json::json!({ "values": values_ref }),
+      ::serde_json::json!({ "values": values }),
       |el, page| async move {
         if !force {
           let fd = page.injected_script().await?;
@@ -570,7 +673,7 @@ impl Locator {
             return Err(crate::error::FerriError::backend(state_raw));
           }
         }
-        actions::select_options(&el, page, values_ref).await
+        actions::select_options(&el, page, values).await
       }
     )
   }
@@ -598,8 +701,27 @@ impl Locator {
     opts: Option<crate::options::SetInputFilesOptions>,
   ) -> Result<()> {
     let timeout_ms = opts
+      .as_ref()
       .and_then(|o| o.timeout)
       .unwrap_or_else(|| self.frame.page_arc().default_timeout());
+    match self.set_input_files_once(&files, Some(timeout_ms)).await {
+      Ok(()) => Ok(()),
+      Err(err) => {
+        if let Some(attempt) = self.try_heal_action("set_input_files", &err).await {
+          let res = Box::pin(
+            attempt
+              .locator
+              .set_input_files_once(&files, Some(cap_heal_timeout(Some(timeout_ms)))),
+          )
+          .await;
+          return attempt.finish(res, err);
+        }
+        Err(err)
+      },
+    }
+  }
+
+  async fn set_input_files_once(&self, files: &crate::options::InputFiles, timeout_ms: Option<u64>) -> Result<()> {
     // Playwright's `dom.ts::_setInputFiles`: payloads become `File`
     // objects in the page and never touch a disk, and only paths go to
     // the browser as paths. An empty list is no paths, so it clears the
@@ -607,9 +729,9 @@ impl Locator {
     // A browser on a device cannot open a path of this machine, so there
     // the files are read here and sent as payloads too.
     let paths = match files {
-      crate::options::InputFiles::Paths(paths) if !paths.is_empty() && self.shares_host_files().await => paths,
+      crate::options::InputFiles::Paths(paths) if !paths.is_empty() && self.shares_host_files().await => paths.clone(),
       files => {
-        let payloads = serde_json::Value::Array(lower_drop_files(Some(files))?);
+        let payloads = serde_json::Value::Array(lower_drop_files(Some(files.clone()))?);
         let names: Vec<&str> = payloads
           .as_array()
           .into_iter()
@@ -620,7 +742,7 @@ impl Locator {
         let js_ref = js.as_str();
         return retry_resolve!(
           self,
-          Some(timeout_ms),
+          timeout_ms,
           "setInputFiles",
           ::serde_json::json!({ "files": names }),
           |el, _page| async move { el.call_js_fn(js_ref).await }
@@ -640,7 +762,7 @@ impl Locator {
     let paths_ref = &paths;
     retry_resolve!(
       self,
-      Some(timeout_ms),
+      timeout_ms,
       "setInputFiles",
       ::serde_json::json!({ "files": paths_ref }),
       |el, page| async move { page.set_input_files_element(&el, paths_ref).await }
@@ -974,20 +1096,55 @@ impl Locator {
   ) -> Result<()> {
     let opts = options.unwrap_or_default();
     let steps = opts.steps.unwrap_or(1);
-    let opts_ref = &opts;
     // Press on the source, then release on the target, each its own
     // pointer action with its own retries as in Playwright's
     // `dragAndDrop`: the target is found, revealed and checked only once
     // the drag has started, when the page may have moved it.
-    let from = retry_resolve!(
+    let from = match self.drag_press_once(target, &opts).await {
+      Ok(point) => point,
+      Err(err) => {
+        if let Some(attempt) = self.try_heal_action("drag_to", &err).await {
+          let mut heal_opts = opts.clone();
+          heal_opts.timeout = Some(cap_heal_timeout(opts.timeout));
+          let res = Box::pin(attempt.locator.drag_press_once(target, &heal_opts)).await;
+          attempt.finish(res, err)?
+        } else {
+          return Err(err);
+        }
+      },
+    };
+    match target.drag_release_once(from, steps, &opts).await {
+      Ok(()) => Ok(()),
+      Err(err) => {
+        if let Some(attempt) = target.try_heal_action("drag_to", &err).await {
+          let mut heal_opts = opts.clone();
+          heal_opts.timeout = Some(cap_heal_timeout(opts.timeout));
+          let res = Box::pin(attempt.locator.drag_release_once(from, steps, &heal_opts)).await;
+          return attempt.finish(res, err);
+        }
+        Err(err)
+      },
+    }
+  }
+
+  async fn drag_press_once(&self, target: &Locator, opts: &crate::options::DragAndDropOptions) -> Result<(f64, f64)> {
+    retry_resolve!(
       self,
-      opts_ref.timeout,
+      opts.timeout,
       "dragTo",
       ::serde_json::json!({ "target": target.selector }),
-      |el, page| async move { actions::drag_step(&el, page, opts_ref, actions::DragStep::Press).await }
-    )?;
-    retry_resolve!(target, opts_ref.timeout, "dragTo", |el, page| async move {
-      actions::drag_step(&el, page, opts_ref, actions::DragStep::Release { from, steps }).await
+      |el, page| async move { actions::drag_step(&el, page, opts, actions::DragStep::Press).await }
+    )
+  }
+
+  async fn drag_release_once(
+    &self,
+    from: (f64, f64),
+    steps: u32,
+    opts: &crate::options::DragAndDropOptions,
+  ) -> Result<()> {
+    retry_resolve!(self, opts.timeout, "dragTo", |el, page| async move {
+      actions::drag_step(&el, page, opts, actions::DragStep::Release { from, steps }).await
     })?;
     Ok(())
   }

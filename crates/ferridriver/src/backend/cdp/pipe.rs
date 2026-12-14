@@ -536,6 +536,7 @@ mod tests {
       Arc::clone(&log),
       crate::events::EventEmitter::new(),
       navigation.clone(),
+      Arc::new(arc_swap::ArcSwapOption::empty()),
     );
     for event in [
       serde_json::json!({

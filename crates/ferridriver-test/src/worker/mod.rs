@@ -100,6 +100,10 @@ pub struct SingleTestRun {
   /// the test timed out, or failed on a single-context backend). Standby
   /// runners should recycle the browser handle before dispatching further work.
   pub needs_fresh_browser: bool,
+  /// Optional joined error string from `afterAll` hooks or suite/worker fixture
+  /// teardown that ran at the end of this single-test dispatch (or during
+  /// bounded suite eviction in [`WarmWorker`]).
+  pub teardown_error: Option<String>,
 }
 
 /// Per-suite state tracked on this worker.
@@ -474,10 +478,9 @@ impl Worker {
     let worker_pool = custom_fixture_pool.child_with_defs(worker_defs, FixtureScope::Worker);
     let mut active_suites: FxHashMap<String, SuiteState> = FxHashMap::default();
 
-    // Keep context prewarming eligible for follow-up hot dispatches when enabled.
-    self
-      .pool
-      .set_remaining_work(usize::from(self.config.context_prewarm > 0));
+    // One-shot dispatch: do not prewarm extra contexts for follow-up tests,
+    // and drain any pooled context before returning so nothing leaks.
+    self.pool.set_remaining_work(0);
 
     let result = ferridriver_expect::with_expect_config(
       self.expect_config(),
@@ -486,22 +489,27 @@ impl Worker {
     .await;
     let needs_fresh_browser = needs_fresh_browser(result.outcome.status, browser_handle);
 
-    let after_all_errors = Box::pin(self.run_after_all(&active_suites)).await;
-    for err in after_all_errors {
+    let mut teardown_errors = Box::pin(self.run_after_all(&active_suites)).await;
+    for err in &teardown_errors {
       tracing::warn!(target: "ferridriver::worker", "single-test afterAll error: {err}");
     }
     for state in active_suites.values() {
       if let Err(error) = state.fixture_pool.teardown_all().await {
         tracing::warn!(target: "ferridriver::worker", "single-test suite fixture teardown error: {error}");
+        teardown_errors.push(error.to_string());
       }
     }
     if let Err(error) = worker_pool.teardown_all().await {
       tracing::warn!(target: "ferridriver::worker", "single-test worker fixture teardown error: {error}");
+      teardown_errors.push(error.to_string());
     }
+    self.pool.drain().await;
 
+    let teardown_error = (!teardown_errors.is_empty()).then(|| teardown_errors.join("; "));
     SingleTestRun {
       result,
       needs_fresh_browser,
+      teardown_error,
     }
   }
 
@@ -2038,12 +2046,19 @@ fn expected_status_for(test: &crate::model::TestCase, browser_config: &crate::co
 /// pool of browser workers and dispatch individual test specifications via
 /// [`Self::run_test`] with sub-100ms context-creation overhead, tearing down
 /// the worker and browser only when [`Self::shutdown`] is called.
+/// Default maximum number of concurrently retained active suites on a
+/// [`WarmWorker`] before evicting and tearing down the oldest suite.
+pub const MAX_WARM_ACTIVE_SUITES: usize = 64;
+
 pub struct WarmWorker {
   worker: Worker,
   browser_handle: Arc<crate::runner::BrowserHandle>,
   root_fixture_pool: FixturePool,
   worker_fixture_pool: FixturePool,
   active_suites: FxHashMap<String, SuiteState>,
+  suite_order: std::collections::VecDeque<String>,
+  max_active_suites: usize,
+  owns_global_pool: bool,
   dispatched: u64,
 }
 
@@ -2070,8 +2085,35 @@ impl WarmWorker {
       root_fixture_pool,
       worker_fixture_pool,
       active_suites: FxHashMap::default(),
+      suite_order: std::collections::VecDeque::new(),
+      max_active_suites: MAX_WARM_ACTIVE_SUITES,
+      owns_global_pool: false,
       dispatched: 0,
     }
+  }
+
+  /// Mark whether this [`WarmWorker`] owns its `root_fixture_pool` (including
+  /// `FixtureScope::Global` fixtures) and should tear it down on
+  /// [`Self::shutdown`].
+  #[must_use]
+  pub const fn with_owned_global_pool(mut self, owns_global_pool: bool) -> Self {
+    self.owns_global_pool = owns_global_pool;
+    self
+  }
+
+  /// Override the maximum number of active suites retained before evicting and
+  /// tearing down the oldest suite (minimum 1; default [`MAX_WARM_ACTIVE_SUITES`]).
+  #[must_use]
+  pub fn with_max_active_suites(mut self, max_active_suites: usize) -> Self {
+    self.max_active_suites = max_active_suites.max(1);
+    self
+  }
+
+  /// Number of currently active (not yet finished/evicted) suites retained on
+  /// this warm worker.
+  #[must_use]
+  pub fn active_suite_count(&self) -> usize {
+    self.active_suites.len()
   }
 
   /// Borrow the underlying [`Worker`].
@@ -2102,6 +2144,73 @@ impl WarmWorker {
     self.browser_handle.get().await
   }
 
+  /// Finish a single suite immediately: run its `afterAll` hooks (when
+  /// `beforeAll` ran), tear down its suite fixture pool, and remove it from
+  /// `active_suites`. No-op (`Ok(())`) if `suite_key` is not active.
+  ///
+  /// # Errors
+  ///
+  /// Returns any `afterAll` or suite fixture teardown errors joined.
+  pub async fn finish_suite(&mut self, suite_key: &str) -> ferridriver::Result<()> {
+    self.suite_order.retain(|k| k != suite_key);
+    let Some(state) = self.active_suites.remove(suite_key) else {
+      return Ok(());
+    };
+    let mut single = FxHashMap::default();
+    single.insert(suite_key.to_owned(), state);
+    let mut errors = Box::pin(self.worker.run_after_all(&single)).await;
+    for st in single.values() {
+      if let Err(error) = st.fixture_pool.teardown_all().await {
+        errors.push(error.to_string());
+      }
+    }
+    if errors.is_empty() {
+      Ok(())
+    } else {
+      Err(ferridriver::FerriError::backend(errors.join("; ")))
+    }
+  }
+
+  /// Recycle the underlying browser process in place: run `afterAll` for all
+  /// active suites, tear down suite and worker fixtures, drain pre-warmed
+  /// browser contexts, close the old browser handle, and install a fresh lazy
+  /// [`crate::runner::BrowserHandle`] with a fresh worker fixture pool.
+  ///
+  /// # Errors
+  ///
+  /// Returns any hook, fixture teardown, or browser close errors joined.
+  pub async fn recycle_browser(&mut self) -> ferridriver::Result<()> {
+    let suites = std::mem::take(&mut self.active_suites);
+    self.suite_order.clear();
+
+    let mut cleanup_errors = Box::pin(self.worker.run_after_all(&suites)).await;
+    for state in suites.values() {
+      if let Err(error) = state.fixture_pool.teardown_all().await {
+        cleanup_errors.push(error.to_string());
+      }
+    }
+    if let Err(error) = self.worker_fixture_pool.teardown_all().await {
+      cleanup_errors.push(error.to_string());
+    }
+    self.worker.pool.drain().await;
+    if let Err(error) = self.browser_handle.close().await {
+      cleanup_errors.push(error.to_string());
+    }
+
+    let fresh_handle = Arc::new(self.browser_handle.fresh());
+    let worker_defs = self.worker.worker_fixture_defs(&fresh_handle);
+    self.worker_fixture_pool = self
+      .root_fixture_pool
+      .child_with_defs(worker_defs, FixtureScope::Worker);
+    self.browser_handle = fresh_handle;
+
+    if cleanup_errors.is_empty() {
+      Ok(())
+    } else {
+      Err(ferridriver::FerriError::backend(cleanup_errors.join("; ")))
+    }
+  }
+
   /// Hot-dispatch one [`TestAssignment`] on this warm worker without closing
   /// the browser or tearing down worker/suite fixtures afterward.
   #[tracing::instrument(skip_all, fields(worker_id = self.worker.id, test = %assignment.test.id.full_name()))]
@@ -2110,6 +2219,8 @@ impl WarmWorker {
       .map(str::to_string)
       .collect();
     let _held = crate::locks::acquire(locks.iter().map(String::as_str)).await;
+
+    let suite_key = assignment.suite_key.clone();
 
     // Keep context prewarming eligible for the next hot dispatch.
     self
@@ -2130,9 +2241,29 @@ impl WarmWorker {
     self.dispatched = self.dispatched.saturating_add(1);
     let needs_fresh_browser = needs_fresh_browser(result.outcome.status, &self.browser_handle);
 
+    if self.active_suites.contains_key(&suite_key) && !self.suite_order.iter().any(|k| k == &suite_key) {
+      self.suite_order.push_back(suite_key.clone());
+    }
+
+    let mut teardown_errors = Vec::new();
+    while self.active_suites.len() > self.max_active_suites {
+      let evict_key = self
+        .suite_order
+        .iter()
+        .find(|k| k.as_str() != suite_key.as_str())
+        .cloned()
+        .or_else(|| self.suite_order.front().cloned());
+      let Some(key) = evict_key else { break };
+      if let Err(err) = self.finish_suite(&key).await {
+        teardown_errors.push(err.to_string());
+      }
+    }
+
+    let teardown_error = (!teardown_errors.is_empty()).then(|| teardown_errors.join("; "));
     SingleTestRun {
       result,
       needs_fresh_browser,
+      teardown_error,
     }
   }
 
@@ -2155,8 +2286,9 @@ impl WarmWorker {
     self.run_test(assignment).await
   }
 
-  /// Run `afterAll` for every activated suite, tear down fixture pools, drain
-  /// pre-warmed browser contexts, and close the browser handle cleanly.
+  /// Run `afterAll` for every activated suite, tear down fixture pools
+  /// (including owned `FixtureScope::Global` fixtures), drain pre-warmed
+  /// browser contexts, and close the browser handle cleanly.
   ///
   /// # Errors
   ///
@@ -2172,7 +2304,7 @@ impl WarmWorker {
     if let Err(error) = self.worker_fixture_pool.teardown_all().await {
       cleanup_errors.push(error.to_string());
     }
-    if self.root_fixture_pool.scope() != FixtureScope::Global
+    if (self.owns_global_pool || self.root_fixture_pool.scope() != FixtureScope::Global)
       && let Err(error) = self.root_fixture_pool.teardown_all().await
     {
       cleanup_errors.push(error.to_string());

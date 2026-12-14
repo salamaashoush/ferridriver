@@ -1324,6 +1324,7 @@ impl ContextRef {
       state.context(&self.name).map_or_default(|c| c.pages.clone())
     };
     let titles = crate::tracing::collect_page_titles(&pages).await;
+    let scoped_secrets = self.scoped_secrets().await;
     for recorder in recorders {
       let slice = requests.get(recorder.start_len..).unwrap_or(&[]);
       match recorder.page_filter.as_deref() {
@@ -1333,9 +1334,9 @@ impl ContextRef {
             .filter(|r| r.page_guid() == Some(page_guid))
             .cloned()
             .collect();
-          crate::tracing::flush_recorder(&recorder, &filtered, &titles).await?;
+          crate::tracing::flush_recorder(&recorder, &filtered, &titles, scoped_secrets.as_deref()).await?;
         },
-        None => crate::tracing::flush_recorder(&recorder, slice, &titles).await?,
+        None => crate::tracing::flush_recorder(&recorder, slice, &titles, scoped_secrets.as_deref()).await?,
       }
     }
     Ok(())
@@ -1400,6 +1401,15 @@ impl ContextRef {
       .and_then(|opts| opts.heal_hook)
   }
 
+  /// Optional [`crate::secret_fill::ScopedSecretStore`] configured on this
+  /// context, if any.
+  pub async fn scoped_secrets(&self) -> Option<Arc<crate::secret_fill::ScopedSecretStore>> {
+    let state = self.state.read().await;
+    state
+      .get_context_options(&self.key.to_composite())
+      .and_then(|opts| opts.scoped_secrets)
+  }
+
   /// Write this context's recordings into `dir` rather than the
   /// browser's `tracesDir`.
   ///
@@ -1459,35 +1469,27 @@ async fn apply_context_options(page: &Arc<Page>, opts: &crate::options::BrowserC
   Box::pin(page.apply_context_options(opts)).await
 }
 
-/// Install internal context-boundary network routes (`navigation_policy`,
-/// `action_gate`, `web_bot_auth`, and blind `scoped_secrets` header bindings)
-/// onto a freshly opened page or popup.
+/// Install internal context-boundary network routes (`navigation_policy` HTTP +
+/// WebSocket, `action_gate`, `web_bot_auth` with cached signer, and blind
+/// `scoped_secrets` header bindings + network-tracker scrubbing) onto a freshly
+/// opened page or popup.
 ///
-/// Zero-overhead when none of those options are configured.
+/// Zero-overhead when none of those options are configured, and idempotent when
+/// already installed by [`Page::apply_context_options`].
 pub(super) async fn install_context_internal_routes(
   page: &Arc<Page>,
   opts: &crate::options::BrowserContextOptions,
 ) -> Result<()> {
-  if let Some(policy) = opts.navigation_policy.as_ref() {
-    let [guard, egress] = crate::navigation_policy::build_navigation_policy_routes(policy.clone());
-    page.inner().route(guard).await?;
-    page.inner().route(egress).await?;
-  }
-  if let Some(gate) = opts.action_gate.as_ref() {
-    let route = crate::action_gate::build_action_gate_route(Arc::clone(gate));
-    page.inner().route(route).await?;
-  }
-  if let Some(wba_cfg) = opts.web_bot_auth.as_deref() {
-    let signer = Arc::new(crate::web_bot_auth::WebBotAuthSigner::from_config(wba_cfg)?);
-    let route = crate::web_bot_auth::build_web_bot_auth_route(signer);
-    page.inner().route(route).await?;
-  }
-  if let Some(store) = opts.scoped_secrets.as_ref()
-    && let Some(route) = crate::secret_fill::build_secret_headers_route(Arc::clone(store))
-  {
-    page.inner().route(route).await?;
-  }
-  Ok(())
+  page.install_internal_routes_from_options(opts, false).await
+}
+
+/// Pre-document-safe variant of [`install_context_internal_routes`] for paused
+/// popups before `resume_popup()`.
+pub(super) async fn install_context_internal_routes_pre_doc(
+  page: &Arc<Page>,
+  opts: &crate::options::BrowserContextOptions,
+) -> Result<()> {
+  page.install_internal_routes_from_options(opts, true).await
 }
 
 /// [`apply_context_options`], or for a context without options the
@@ -1498,6 +1500,23 @@ pub(super) async fn apply_context_options_or_defaults(
 ) -> Result<()> {
   match opts {
     Some(opts) => apply_context_options(page, opts).await,
+    None => {
+      page
+        .inner()
+        .emulate_context_media(crate::options::EmulateMediaOptions::default())
+        .await
+    },
+  }
+}
+
+/// Pre-document-safe variant of [`apply_context_options_or_defaults`] for
+/// paused popups before `resume_popup()`.
+pub(super) async fn apply_context_options_or_defaults_pre_doc(
+  page: &Arc<Page>,
+  opts: Option<&crate::options::BrowserContextOptions>,
+) -> Result<()> {
+  match opts {
+    Some(opts) => Box::pin(page.apply_context_options_pre_doc(opts)).await,
     None => {
       page
         .inner()

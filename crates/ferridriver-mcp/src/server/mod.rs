@@ -133,22 +133,25 @@ pub fn browser_state_for(
   headless: bool,
   config: &Arc<dyn McpServerConfig>,
 ) -> BrowserState {
+  browser_state_for_with_secrets(mode, backend, headless, config, config.scoped_secrets())
+}
+
+/// Build [`BrowserState`] using a pre-constructed [`ScopedSecretStore`] so the
+/// exact same `Arc` can be shared across `BrowserContextOptions`, [`McpServer`],
+/// and [`ferridriver_script::ScriptEngine`].
+#[must_use]
+pub fn browser_state_for_with_secrets(
+  mode: ConnectMode,
+  backend: BackendKind,
+  headless: bool,
+  config: &Arc<dyn McpServerConfig>,
+  scoped_secrets: Arc<ferridriver::secret_fill::ScopedSecretStore>,
+) -> BrowserState {
   let kind = match backend {
     BackendKind::Bidi => ferridriver::options::BrowserKind::Firefox,
     BackendKind::WebKit => ferridriver::options::BrowserKind::WebKit,
     _ => ferridriver::options::BrowserKind::Chromium,
   };
-  // The base plan carries every launch setting the config expresses.
-  // `executable_path` and `viewport` were config keys the server never
-  // read, so both were silently inert.
-  //
-  // `args` stays EMPTY: `instance_overrides` returns the complete arg
-  // set for an instance (section `chromeArgs` + proxy flags + the
-  // instance's own + whatever the args command adds), and the launch
-  // path concatenates the plan's args with the callback's. Passing
-  // `chrome_args()` here too put every base flag in the command line
-  // twice — invisible for last-wins switches, wrong for repeatable ones
-  // like `--host-resolver-rules`.
   let base = config.base_overrides();
   let kind = base.kind.unwrap_or(kind);
   let backend = base.backend.unwrap_or(backend);
@@ -173,7 +176,6 @@ pub fn browser_state_for(
       bag.navigation_policy = Some(policy);
     }
   }
-  let scoped_secrets = config.scoped_secrets();
   if !scoped_secrets.is_empty() || !scoped_secrets.header_bindings().is_empty() {
     let bag = default_ctx_opts.get_or_insert_with(Default::default);
     if bag.scoped_secrets.is_none() {
@@ -220,18 +222,29 @@ impl McpServer {
     headless: bool,
     config: Arc<dyn McpServerConfig>,
   ) -> Self {
-    let browser_state = browser_state_for(mode, backend, headless, &config);
+    // Construct the `Arc<ScopedSecretStore>` ONCE and share that exact `Arc`
+    // across `BrowserContextOptions`, `McpServer`, and `ScriptEngine` so
+    // ephemeral redactions (e.g. TOTP/OTP codes) and header bindings stay in
+    // sync everywhere.
+    let mut engine_cfg = config.script_engine_config();
+    let cfg_scoped_secrets = config.scoped_secrets();
+    let has_cfg_secrets = !cfg_scoped_secrets.is_empty() || !cfg_scoped_secrets.header_bindings().is_empty();
+    let has_engine_secrets =
+      !engine_cfg.scoped_secrets.is_empty() || !engine_cfg.scoped_secrets.header_bindings().is_empty();
+    let active_scoped_secrets = if has_cfg_secrets || !has_engine_secrets {
+      cfg_scoped_secrets
+    } else {
+      Arc::clone(&engine_cfg.scoped_secrets)
+    };
+    engine_cfg.scoped_secrets = Arc::clone(&active_scoped_secrets);
+
+    let browser_state =
+      browser_state_for_with_secrets(mode, backend, headless, &config, Arc::clone(&active_scoped_secrets));
     let state = SharedState::new(browser_state);
 
     // Scripting engine + artifacts. The artifacts needs an existing canonical
     // directory; we create the configured root up front and log (not panic)
     // if initialisation fails so the rest of the server still works.
-    let mut engine_cfg = config.script_engine_config();
-    let scoped_secrets = config.scoped_secrets();
-    if engine_cfg.scoped_secrets.is_empty() && !scoped_secrets.is_empty() {
-      engine_cfg.scoped_secrets = Arc::clone(&scoped_secrets);
-    }
-    let active_scoped_secrets = Arc::clone(&engine_cfg.scoped_secrets);
     let script_engine = Arc::new(ferridriver_script::ScriptEngine::new(engine_cfg));
     let sessions = Arc::new(ferridriver_script::SessionTable::new(
       script_engine.config().max_session_vms,
@@ -394,5 +407,60 @@ impl McpServer {
   /// protocol errors, denied the model the chance to recover.
   pub(crate) fn tool_failure(error: &ErrorData) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(error.message.to_string())])
+  }
+}
+
+#[cfg(test)]
+mod scoped_secrets_sharing_tests {
+  use super::*;
+  use ferridriver::secret_fill::{ScopedSecretStore, SecretHeaderBinding};
+
+  struct HeaderOnlySecretsConfig;
+
+  impl McpServerConfig for HeaderOnlySecretsConfig {
+    fn scoped_secrets(&self) -> Arc<ScopedSecretStore> {
+      let mut store = ScopedSecretStore::new();
+      store.add_header_binding(SecretHeaderBinding {
+        origins: vec!["https://api.example.com".to_owned()],
+        path_prefix: None,
+        methods: Vec::new(),
+        header_name: "Authorization".to_owned(),
+        prefix: Some("Bearer ".to_owned()),
+        secret_name: "API_TOKEN".to_owned(),
+      });
+      Arc::new(store)
+    }
+  }
+
+  #[tokio::test]
+  async fn mcp_server_shares_single_scoped_secret_store_arc_across_all_subsystems() {
+    let config: Arc<dyn McpServerConfig> = Arc::new(HeaderOnlySecretsConfig);
+    let server = McpServer::with_options(ConnectMode::Launch, BackendKind::CdpPipe, true, config);
+
+    let ctx_defaults = server
+      .state
+      .read()
+      .await
+      .get_context_options("default")
+      .expect("header-bindings-only store must wire default context options");
+    let ctx_store = ctx_defaults
+      .scoped_secrets
+      .expect("BrowserContextOptions must carry scoped_secrets");
+    let engine_store = Arc::clone(&server.script_engine.config().scoped_secrets);
+
+    assert!(
+      Arc::ptr_eq(&server.scoped_secrets, &engine_store),
+      "McpServer and ScriptEngine must share the exact same Arc<ScopedSecretStore>"
+    );
+    assert!(
+      Arc::ptr_eq(&server.scoped_secrets, &ctx_store),
+      "McpServer and BrowserContextOptions must share the exact same Arc<ScopedSecretStore>"
+    );
+
+    // Ephemeral TOTP/OTP redaction registered via ScriptEngine immediately
+    // redacts across McpServer and BrowserContextOptions.
+    engine_store.register_ephemeral_redaction("TOTP", "482910");
+    assert!(!server.scoped_secrets.redact("code=482910").contains("482910"));
+    assert!(!ctx_store.redact("code=482910").contains("482910"));
   }
 }

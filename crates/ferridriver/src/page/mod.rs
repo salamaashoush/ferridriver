@@ -15,7 +15,7 @@ mod routing;
 
 pub use extract::{
   DEFAULT_MAX_TABLE_ROWS, DEFAULT_MAX_TABLES, DEFAULT_MAX_TEXT_CHARS, ExtractStructuredOptions, ExtractedTable,
-  StructuredExtraction,
+  SCOPED_MARKDOWN_JS, StructuredExtraction,
 };
 pub use input_devices::{
   Keyboard, KeyboardPressOptions, KeyboardTypeOptions, Mouse, MouseClickOptions, MouseDownOptions, MouseMoveOptions,
@@ -128,9 +128,11 @@ pub struct Page {
   /// Optional runtime self-healing hook (invoked strictly on locator
   /// interaction misses, never on assertions).
   heal_hook: Mutex<Option<Arc<dyn crate::heal::HealHook>>>,
-  /// Relaxed fast-path flag so locator actions pay zero overhead when no
-  /// [`crate::heal::HealHook`] is attached.
+  /// Release/Acquire fast-path flag so locator actions pay zero lock overhead
+  /// when no [`crate::heal::HealHook`] is attached.
   has_heal_hook: std::sync::atomic::AtomicBool,
+  /// Structured record of self-healing events observed on this page.
+  heal_events: Mutex<Vec<crate::heal::HealEvent>>,
 }
 
 fn aria_snapshot_params(opts: &crate::options::AriaSnapshotOptions) -> serde_json::Value {
@@ -175,6 +177,7 @@ impl Page {
       auto_mask_secrets: std::sync::atomic::AtomicU8::new(0),
       heal_hook: Mutex::new(None),
       has_heal_hook: std::sync::atomic::AtomicBool::new(false),
+      heal_events: Mutex::new(Vec::new()),
     });
     // Wire the backend's weak back-reference before the frame cache
     // starts seeding — the file-chooser listener (spawned in
@@ -212,6 +215,7 @@ impl Page {
       auto_mask_secrets: std::sync::atomic::AtomicU8::new(0),
       heal_hook: Mutex::new(None),
       has_heal_hook: std::sync::atomic::AtomicBool::new(false),
+      heal_events: Mutex::new(Vec::new()),
     });
     page.inner.set_page_backref(Arc::downgrade(&page));
     page.seed_frame_cache();
@@ -746,15 +750,16 @@ impl Page {
     }
   }
 
-  /// Compute the automatic secret mask selectors (`input[type="password"]` plus
-  /// all [`Self::secret_filled_selectors`]) for a screenshot capture.
+  /// Compute the automatic secret mask selectors (`input[type="password"]`,
+  /// `[data-pii]`, plus all [`Self::secret_filled_selectors`]) for a
+  /// screenshot capture.
   #[must_use]
   pub fn effective_secret_mask_selectors(&self, override_flag: Option<bool>) -> Vec<String> {
     let enabled = override_flag.unwrap_or_else(|| self.auto_mask_secrets());
     if !enabled {
       return Vec::new();
     }
-    let mut selectors = vec!["input[type=\"password\"]".to_owned()];
+    let mut selectors = vec!["input[type=\"password\"]".to_owned(), "[data-pii]".to_owned()];
     for sel in self.secret_filled_selectors() {
       if !selectors.iter().any(|existing| existing == &sel) {
         selectors.push(sel);
@@ -767,13 +772,13 @@ impl Page {
   pub fn set_heal_hook(&self, hook: Option<Arc<dyn crate::heal::HealHook>>) {
     let has_hook = hook.is_some();
     *self.heal_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
-    self.has_heal_hook.store(has_hook, Ordering::Relaxed);
+    self.has_heal_hook.store(has_hook, Ordering::Release);
   }
 
   /// Lock-free check for whether a runtime [`crate::heal::HealHook`] is active.
   #[must_use]
   pub fn has_heal_hook(&self) -> bool {
-    self.has_heal_hook.load(Ordering::Relaxed)
+    self.has_heal_hook.load(Ordering::Acquire)
   }
 
   /// Retrieve the active runtime [`crate::heal::HealHook`], if any.
@@ -787,6 +792,40 @@ impl Page {
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
       .clone()
+  }
+
+  /// Record a structured [`crate::heal::HealEvent`] on this page (capped at 256
+  /// entries to avoid unbounded memory growth on long sessions).
+  pub(crate) fn record_heal_event(&self, event: crate::heal::HealEvent) {
+    const MAX_HEAL_EVENTS: usize = 256;
+    let mut guard = self
+      .heal_events
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= MAX_HEAL_EVENTS {
+      guard.remove(0);
+    }
+    guard.push(event);
+  }
+
+  /// Snapshot of structured [`crate::heal::HealEvent`]s recorded on this page
+  /// for downstream test-repair diffing.
+  #[must_use]
+  pub fn heal_events(&self) -> Vec<crate::heal::HealEvent> {
+    self
+      .heal_events
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .clone()
+  }
+
+  /// Clear recorded [`crate::heal::HealEvent`]s on this page.
+  pub fn clear_heal_events(&self) {
+    self
+      .heal_events
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .clear();
   }
 
   /// Retrieve the owning context's [`crate::action_gate::ActionGate`], if any.

@@ -153,7 +153,6 @@ impl McpServerConfig for ferridriver_config::FerridriverConfig {
   fn script_engine_config(&self) -> ferridriver_script::ScriptEngineConfig {
     let mut cfg = ferridriver_script::ScriptEngineConfig {
       secrets: McpServerConfig::secrets(self),
-      scoped_secrets: McpServerConfig::scoped_secrets(self),
       artifacts_budget: self.artifacts_max_bytes.map(ferridriver::response::OutputBudget::new),
       ..Default::default()
     };

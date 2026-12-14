@@ -898,6 +898,9 @@ impl CdpPage {
     scope: crate::route::RouteScope,
     handler_id: Option<usize>,
   ) -> Result<()> {
+    if scope.is_internal() {
+      return Ok(());
+    }
     let now_empty = {
       let mut routes = self.routes.write().await;
       routes.retain(|r| {
@@ -921,6 +924,9 @@ impl CdpPage {
     _behavior: crate::options::UnrouteBehavior,
     scope: Option<crate::route::RouteScope>,
   ) -> Result<()> {
+    if scope.is_some_and(crate::route::RouteScope::is_internal) {
+      return Ok(());
+    }
     let now_empty = {
       let mut routes = self.routes.write().await;
       match scope {
@@ -968,5 +974,117 @@ impl CdpPage {
       .send_typed(&ferridriver_cdp_proto::runtime::ReleaseObject { object_id })
       .await
       .map(|_| ())
+  }
+}
+
+#[cfg(test)]
+mod interception_guard_tests {
+  use super::*;
+  use crate::backend::cdp::transport::{CdpDispatcher, CdpTransport};
+  use crate::route::{RegisteredRoute, RouteScope};
+  use crate::url_matcher::UrlMatcher;
+
+  fn dummy_cdp_page() -> CdpPage {
+    let dispatcher = Arc::new(CdpDispatcher::new());
+    let transport = Arc::new(CdpTransport::from_test_dispatcher(dispatcher));
+    let shared = crate::backend::SharedPageState::new("target-1");
+    CdpPage(Arc::new(CdpPageInner {
+      shared,
+      transport,
+      session_id: Some(Arc::from("sid-1")),
+      setup: Arc::default(),
+      target_id: Arc::from("target-1"),
+      browser_context_id: None,
+      frame_contexts: Arc::new(std::sync::RwLock::new(FxHashMap::default())),
+      utility_contexts: Arc::default(),
+      frame_contexts_notify: Arc::new(tokio::sync::Notify::new()),
+      renderers: Arc::default(),
+      exposed_fns: Arc::new(tokio::sync::RwLock::new(FxHashMap::default())),
+      binding_initialized: Arc::new(tokio::sync::Mutex::new(false)),
+      routes: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+      fetch: Arc::default(),
+      http_credentials: Arc::new(tokio::sync::RwLock::new(None)),
+      proxy_credentials: Arc::new(tokio::sync::RwLock::new(None)),
+      main_frame_id: Arc::new(tokio::sync::OnceCell::new()),
+      last_metrics_params: Arc::new(std::sync::Mutex::new(None)),
+      last_media_params: Arc::new(std::sync::Mutex::new(None)),
+      headful: false,
+      no_defaults: false,
+      flavor: CdpFlavor::Chromium,
+      window_id: Arc::new(tokio::sync::OnceCell::new()),
+      context_screen: Arc::new(std::sync::Mutex::new(None)),
+      seeded_frame_tree: Arc::new(std::sync::Mutex::new(None)),
+      last_cursor_pos: Arc::new(std::sync::Mutex::new(None)),
+      lifecycle: Arc::new(std::sync::Mutex::new(LifecycleState::new())),
+      lifecycle_notify: Arc::new(tokio::sync::Notify::new()),
+      injected_script: Arc::new(InjectedScriptManager::new()),
+      nav_request_slot: crate::network::NavRequestSlot::new(),
+      file_chooser_intercept_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+      screencast_hub: crate::backend::screencast::ScreencastHub::default(),
+      screen_recorder: recording::ScreenRecorder::default(),
+      download_behavior_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+      accept_downloads: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+      downloads_dir: new_downloads_dir().expect("temp downloads dir"),
+      network_idle: Arc::default(),
+      listener_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
+      drag_manager: DragManagerState::new(),
+      touch_emulation_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+      network_registry: Arc::new(ContextNetworkRegistry::default()),
+    }))
+  }
+
+  #[tokio::test]
+  async fn unroute_and_unroute_all_cannot_remove_internal_routes() {
+    let page = dummy_cdp_page();
+    let noop: crate::route::RouteHandler = Arc::new(|r| r.continue_default());
+    {
+      let mut routes = page.routes.write().await;
+      routes.push(RegisteredRoute::internal_guard(UrlMatcher::any(), Arc::clone(&noop)));
+      routes.push(RegisteredRoute::internal_egress(UrlMatcher::any(), Arc::clone(&noop)));
+      routes.push(RegisteredRoute::new(UrlMatcher::any(), Arc::clone(&noop), None));
+    }
+
+    // Attempt to unroute InternalGuard and InternalEgress explicitly — must be no-op.
+    page
+      .unroute(&UrlMatcher::any(), RouteScope::InternalGuard, None)
+      .await
+      .expect("unroute guard");
+    page
+      .unroute(&UrlMatcher::any(), RouteScope::InternalEgress, None)
+      .await
+      .expect("unroute egress");
+    page
+      .unroute_all(
+        crate::options::UnrouteBehavior::Default,
+        Some(RouteScope::InternalGuard),
+      )
+      .await
+      .expect("unroute_all guard");
+    page
+      .unroute_all(
+        crate::options::UnrouteBehavior::Default,
+        Some(RouteScope::InternalEgress),
+      )
+      .await
+      .expect("unroute_all egress");
+    assert_eq!(page.routes.read().await.len(), 3);
+
+    // Unrouting all user routes removes only the Page route and keeps both internal routes.
+    page
+      .unroute_all(crate::options::UnrouteBehavior::Default, None)
+      .await
+      .expect("unroute_all user");
+    let remaining = page.routes.read().await;
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining.iter().all(|r| r.scope.is_internal()));
+  }
+
+  #[tokio::test]
+  async fn effective_secret_mask_selectors_includes_data_pii() {
+    let cdp = dummy_cdp_page();
+    let page = crate::Page::new(crate::backend::AnyPage::Cdp(cdp));
+    let selectors = page.effective_secret_mask_selectors(Some(true));
+    assert!(selectors.iter().any(|s| s == r#"input[type="password"]"#));
+    assert!(selectors.iter().any(|s| s == "[data-pii]"));
   }
 }

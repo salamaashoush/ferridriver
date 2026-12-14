@@ -24,6 +24,7 @@ pub(super) struct NetworkTracker {
   pending_request_extra: std::sync::Mutex<FxHashMap<String, Vec<HeaderEntry>>>,
   pending_response_extra: std::sync::Mutex<FxHashMap<String, Vec<HeaderEntry>>>,
   nav_request_slot: crate::network::NavRequestSlot,
+  scoped_secrets: Arc<arc_swap::ArcSwapOption<crate::secret_fill::ScopedSecretStore>>,
 }
 
 fn lock_map<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -48,6 +49,7 @@ impl NetworkTracker {
     session_id: Option<Arc<str>>,
     target_id: Arc<str>,
     nav_request_slot: crate::network::NavRequestSlot,
+    scoped_secrets: Arc<arc_swap::ArcSwapOption<crate::secret_fill::ScopedSecretStore>>,
   ) -> Self {
     Self {
       transport,
@@ -59,6 +61,7 @@ impl NetworkTracker {
       pending_request_extra: std::sync::Mutex::new(FxHashMap::default()),
       pending_response_extra: std::sync::Mutex::new(FxHashMap::default()),
       nav_request_slot,
+      scoped_secrets,
     }
   }
 
@@ -88,7 +91,7 @@ impl NetworkTracker {
       .unwrap_or("GET")
       .to_string();
     let resource_type = params.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let headers = req
+    let mut headers = req
       .and_then(|r| r.get("headers"))
       .and_then(|h| h.as_object())
       .map_or_default(|obj| {
@@ -97,6 +100,9 @@ impl NetworkTracker {
           .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
           .collect::<Headers>()
       });
+    if let Some(store) = self.scoped_secrets.load_full() {
+      store.scrub_headers(&mut headers);
+    }
     let post_data = req
       .and_then(|r| r.get("postData"))
       .and_then(|v| v.as_str())
@@ -190,7 +196,10 @@ impl NetworkTracker {
     let Some(request_id) = params.get("requestId").and_then(|v| v.as_str()) else {
       return;
     };
-    let raw = parse_raw_headers(params.get("headers"));
+    let mut raw = parse_raw_headers(params.get("headers"));
+    if let Some(store) = self.scoped_secrets.load_full() {
+      store.scrub_header_entries(&mut raw);
+    }
     let req = lock_map(&self.requests).get(request_id).cloned();
     if let Some(req) = req {
       req.set_raw_headers(raw).await;
@@ -594,6 +603,7 @@ mod tests {
       Some(Arc::from("sid-1")),
       Arc::from("target-1"),
       crate::network::NavRequestSlot::new(),
+      Arc::new(arc_swap::ArcSwapOption::empty()),
     ));
     let weak = Arc::downgrade(&tracker);
     let network_log = Arc::new(RwLock::new(Vec::new()));
@@ -703,5 +713,97 @@ mod tests {
     }));
     assert_eq!(plain.partition_key, None);
     assert!(cookie_to_cdp(&plain).get("partitionKey").is_none());
+  }
+
+  #[tokio::test]
+  async fn tracker_scrubs_bound_secret_headers_from_network_log_events_and_extra_info() {
+    use crate::secret_fill::{ScopedSecretStore, SecretHeaderBinding};
+
+    let mut store = ScopedSecretStore::new();
+    store.insert(
+      "API_KEY",
+      "sk-super-secret-7777",
+      vec!["https://api.example.test".to_owned()],
+    );
+    store.add_header_binding(SecretHeaderBinding {
+      origins: vec!["https://api.example.test".to_owned()],
+      path_prefix: None,
+      methods: Vec::new(),
+      header_name: "Authorization".to_owned(),
+      prefix: Some("Bearer ".to_owned()),
+      secret_name: "API_KEY".to_owned(),
+    });
+    let secrets_slot = Arc::new(arc_swap::ArcSwapOption::from(Some(Arc::new(store))));
+
+    let dispatcher = Arc::new(CdpDispatcher::new());
+    let transport = Arc::new(CdpTransport::from_test_dispatcher(dispatcher));
+    let tracker = Arc::new(NetworkTracker::new(
+      transport,
+      Some(Arc::from("sid-sec")),
+      Arc::from("target-sec"),
+      crate::network::NavRequestSlot::new(),
+      secrets_slot,
+    ));
+    let network_log = Arc::new(RwLock::new(Vec::new()));
+    let emitter = crate::events::EventEmitter::new();
+    let mut sub = emitter.subscribe();
+
+    tracker
+      .on_request_will_be_sent(
+        &serde_json::json!({
+          "requestId": "req-sec-1",
+          "request": {
+            "url": "https://api.example.test/v1/orders",
+            "method": "POST",
+            "headers": {
+              "Authorization": "Bearer sk-super-secret-7777",
+              "X-Custom": "contains sk-super-secret-7777",
+              "Accept": "application/json"
+            }
+          },
+          "type": "Fetch"
+        }),
+        &network_log,
+        &emitter,
+      )
+      .await;
+    tracker
+      .on_request_extra_info(&serde_json::json!({
+        "requestId": "req-sec-1",
+        "headers": {
+          "Authorization": "Bearer sk-super-secret-7777",
+          "Accept": "application/json"
+        }
+      }))
+      .await;
+
+    let logged = network_log.read().await;
+    assert_eq!(logged.len(), 1);
+    let req = &logged[0];
+    assert_eq!(
+      req.headers().get("authorization").map(String::as_str),
+      Some("[REDACTED]")
+    );
+    assert_eq!(req.headers().get("x-custom").map(String::as_str), Some("[REDACTED]"));
+    assert_eq!(
+      req.headers().get("accept").map(String::as_str),
+      Some("application/json")
+    );
+
+    let all_hdrs = req.all_headers().await.expect("all_headers");
+    assert_eq!(all_hdrs.get("authorization").map(String::as_str), Some("[REDACTED]"));
+    assert_eq!(all_hdrs.get("accept").map(String::as_str), Some("application/json"));
+
+    // PageEvent::Request must also carry scrubbed headers only.
+    let ev = sub.recv().await.expect("PageEvent::Request");
+    match ev {
+      crate::events::PageEvent::Request(ev_req) => {
+        assert_eq!(
+          ev_req.headers().get("authorization").map(String::as_str),
+          Some("[REDACTED]")
+        );
+      },
+      other => panic!("expected PageEvent::Request, got {other:?}"),
+    }
   }
 }

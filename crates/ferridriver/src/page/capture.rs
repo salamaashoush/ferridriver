@@ -430,14 +430,36 @@ impl Page {
   /// Returns an aggregated error when one or more fields fail to
   /// apply. The aggregated message lists each failing field by name.
   pub async fn apply_context_options(&self, opts: &crate::options::BrowserContextOptions) -> Result<()> {
+    self.apply_context_options_inner(opts, false).await
+  }
+
+  /// Apply context options for a still-paused popup (using pre-document-safe
+  /// installation for WebSocket policy guards).
+  pub(crate) async fn apply_context_options_pre_doc(&self, opts: &crate::options::BrowserContextOptions) -> Result<()> {
+    self.apply_context_options_inner(opts, true).await
+  }
+
+  async fn apply_context_options_inner(
+    &self,
+    opts: &crate::options::BrowserContextOptions,
+    pre_doc_only: bool,
+  ) -> Result<()> {
     Box::pin(self.inner.apply_context_options(opts)).await?;
     // Purely host-side: no protocol command carries it, the selector
     // methods just read it when they build their locator.
     if let Some(strict) = opts.strict_selectors {
       self.set_strict_selectors(strict);
     }
-    if opts.auto_mask_secrets.is_some() || opts.scoped_secrets.as_ref().is_some_and(|s| !s.is_empty()) {
+    if opts.auto_mask_secrets.is_some()
+      || opts
+        .scoped_secrets
+        .as_ref()
+        .is_some_and(|s| !s.is_empty() || !s.header_bindings().is_empty())
+    {
       self.set_auto_mask_secrets(opts.effective_auto_mask_secrets());
+    }
+    if opts.scoped_secrets.is_some() {
+      self.inner.shared().set_scoped_secrets(opts.scoped_secrets.clone());
     }
     if let Some(ref hook) = opts.heal_hook {
       self.set_heal_hook(Some(Arc::clone(hook)));
@@ -497,6 +519,9 @@ impl Page {
       }
       state.set_context_options(&composite, bag);
     }
+    // Install internal security/egress routes when context policies are applied
+    // directly via `Page::apply_context_options` as well as on `new_page`.
+    Box::pin(self.install_internal_routes_from_options(opts, pre_doc_only)).await?;
     Ok(())
   }
 

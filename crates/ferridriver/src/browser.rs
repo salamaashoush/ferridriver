@@ -678,10 +678,11 @@ impl Browser {
   /// Record the options a context starts with, where its pages read
   /// them as they open.
   fn seed_context_options(&self, ctx: &ContextRef, mut opts: crate::options::BrowserContextOptions) {
-    // Inherit security/policy boundaries from browser-level context defaults so
-    // an inner `browser.newContext()` inside a policy-governed host (e.g. MCP
-    // `run_script`) can never escape the operator's navigation policy, action
-    // gate, or scoped secrets store.
+    // Inherit and enforce browser-level security/policy boundaries so an inner
+    // `browser.newContext(...)` inside a policy-governed host (e.g. MCP
+    // `run_script`) can never escape, replace, or weaken the operator's
+    // navigation policy, action gate, scoped secrets store, auto-masking, or
+    // Web Bot Auth configuration.
     if let Some(defaults) = self
       .inner
       .context_defaults
@@ -689,17 +690,30 @@ impl Browser {
       .unwrap_or_else(std::sync::PoisonError::into_inner)
       .as_ref()
     {
-      if opts.navigation_policy.is_none() {
-        opts.navigation_policy.clone_from(&defaults.navigation_policy);
+      if let Some(parent_policy) = defaults.navigation_policy.as_ref() {
+        opts.navigation_policy = Some(match opts.navigation_policy.as_ref() {
+          Some(child_policy) => parent_policy.merge_stricter(child_policy),
+          None => parent_policy.clone(),
+        });
       }
-      if opts.action_gate.is_none() {
-        opts.action_gate.clone_from(&defaults.action_gate);
+      if let Some(parent_gate) = defaults.action_gate.as_ref() {
+        opts.action_gate = Some(match opts.action_gate.take() {
+          Some(child_gate) if !Arc::ptr_eq(parent_gate, &child_gate) => Arc::new(
+            crate::action_gate::CompositeActionGate::new(Arc::clone(parent_gate), child_gate),
+          ),
+          _ => Arc::clone(parent_gate),
+        });
       }
-      if opts.scoped_secrets.is_none() {
-        opts.scoped_secrets.clone_from(&defaults.scoped_secrets);
+      if let Some(parent_secrets) = defaults.scoped_secrets.as_ref() {
+        opts.scoped_secrets = Some(Arc::clone(parent_secrets));
       }
-      if opts.auto_mask_secrets.is_none() {
+      if defaults.auto_mask_secrets == Some(true) {
+        opts.auto_mask_secrets = Some(true);
+      } else if opts.auto_mask_secrets.is_none() {
         opts.auto_mask_secrets = defaults.auto_mask_secrets;
+      }
+      if opts.web_bot_auth.is_none() {
+        opts.web_bot_auth.clone_from(&defaults.web_bot_auth);
       }
       if opts.heal_hook.is_none() {
         opts.heal_hook.clone_from(&defaults.heal_hook);
@@ -720,6 +734,13 @@ impl Browser {
         Err(poisoned) => poisoned.into_inner(),
       };
       rv_map.insert(composite.clone(), rv.clone());
+    }
+    // Pre-construct and cache the WebBotAuthSigner once on context setup when
+    // state is immediately accessible so new_page / popups avoid per-page fs I/O.
+    if let Some(ref wba_cfg) = opts.web_bot_auth
+      && let Ok(state) = self.inner.state.try_read()
+    {
+      let _ = state.get_or_build_web_bot_auth_signer(&composite, wba_cfg);
     }
     let mut map = match self.inner.context_options.lock() {
       Ok(g) => g,

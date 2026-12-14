@@ -119,7 +119,54 @@ impl WebMcp {
         "callTool",
         serde_json::json!({"name":name}),
         self.within(options, async {
-          let (frame, _) = self.resolve(name, options.all_frames).await?;
+          let (frame, tool) = self.resolve(name, options.all_frames).await?;
+          if let Some(gate) = self.frame.page().action_gate().await {
+            let page_url = self.frame.page().url();
+            let target_url = if tool.frame.url.is_empty() {
+              page_url.as_str()
+            } else {
+              tool.frame.url.as_str()
+            };
+            let origin = tool
+              .origin
+              .as_deref()
+              .filter(|o| !o.trim().is_empty())
+              .map_or_else(|| crate::action_gate::origin_from_url(target_url), str::to_owned);
+            let consequential_hint = match tool.annotations.as_ref().and_then(|a| a.consequential) {
+              Some(true) => "true",
+              Some(false) => "false",
+              None => "unspecified",
+            };
+            let input_bytes = input
+              .value
+              .to_json_like()
+              .and_then(|v| serde_json::to_vec(&v).ok())
+              .unwrap_or_else(|| format!("{:?}", input.value).into_bytes());
+            let gate_req = crate::action_gate::ActionGateRequest {
+              kind: crate::action_gate::ActionKind::WebMcpCall,
+              origin,
+              url: target_url.to_owned(),
+              method: Some(name.to_owned()),
+              selector: None,
+              summary: format!("WebMCP tool call \"{name}\" (consequential={consequential_hint})"),
+              input_hash: Some(crate::action_gate::sha256_hex(&input_bytes)),
+            };
+            match gate.evaluate(gate_req).await {
+              crate::action_gate::ActionGateDecision::Allow => {},
+              crate::action_gate::ActionGateDecision::Deny(reason) => {
+                return Err(FerriError::invalid_argument(
+                  "actionGate",
+                  format!("WebMCP tool \"{name}\" denied by ActionGate: {reason}"),
+                ));
+              },
+              crate::action_gate::ActionGateDecision::RequireOutOfBandApproval { approval_id, reason } => {
+                return Err(FerriError::invalid_argument(
+                  "actionGate",
+                  format!("WebMCP tool \"{name}\" requires out-of-band approval (approvalId={approval_id}): {reason}"),
+                ));
+              },
+            }
+          }
           if let Some(result) = Box::pin(native_call(&frame, name, &input)).await? {
             return Ok(result);
           }

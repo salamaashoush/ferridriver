@@ -378,6 +378,7 @@ pub enum WsRouteScope {
 /// the owning page and the exposed-binding dispatcher closure.
 pub struct PageWsRouter {
   page: AnyPage,
+  internal_policies: Mutex<Vec<crate::navigation_policy::NavigationPolicy>>,
   page_routes: Mutex<Vec<(UrlMatcher, WsHandler)>>,
   context_routes: Mutex<Vec<(UrlMatcher, WsHandler)>>,
   active: Mutex<rustc_hash::FxHashMap<String, WebSocketRoute>>,
@@ -389,6 +390,7 @@ impl PageWsRouter {
   pub fn new(page: AnyPage) -> Arc<Self> {
     let router = Arc::new(Self {
       page,
+      internal_policies: Mutex::new(Vec::new()),
       page_routes: Mutex::new(Vec::new()),
       context_routes: Mutex::new(Vec::new()),
       active: Mutex::new(rustc_hash::FxHashMap::default()),
@@ -452,6 +454,20 @@ impl PageWsRouter {
     for route in gone {
       route.execution_context_gone();
     }
+  }
+
+  /// Register an internal [`crate::navigation_policy::NavigationPolicy`] guard
+  /// evaluated BEFORE any page- or context-scoped user WebSocket route. Returns
+  /// `true` the first time any route or policy is installed on this router.
+  pub fn add_internal_policy(&self, policy: crate::navigation_policy::NavigationPolicy) -> bool {
+    let mut policies = self
+      .internal_policies
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !policies.iter().any(|existing| existing == &policy) {
+      policies.push(policy);
+    }
+    !self.installed.swap(true, Ordering::SeqCst)
   }
 
   /// Register a new route in `scope`. Newest routes are matched first
@@ -522,6 +538,34 @@ impl PageWsRouter {
       .get("protocols")
       .and_then(Value::as_array)
       .map_or_default(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect());
+
+    // Enforce internal NavigationPolicy guards BEFORE any user route or passthrough.
+    let policies = self
+      .internal_policies
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .clone();
+    for policy in &policies {
+      if let Err(blocked) = policy.check_websocket_url_async(&url).await {
+        tracing::warn!(url = %url, reason = %blocked.reason, "WebSocket blocked by NavigationPolicy");
+        let req = json!({
+          "id": id,
+          "type": "closePage",
+          "code": 1008u32,
+          "reason": "Blocked by navigation policy",
+          "wasClean": false,
+        });
+        let fn_source = format!(
+          "() => {{ globalThis.__pwWebSocketDispatch && globalThis.__pwWebSocketDispatch({}); }}",
+          serde_json::to_string(&req).unwrap_or_else(|_| "null".to_string())
+        );
+        let _ = self
+          .page
+          .call_utility_evaluate(&fn_source, &[], &[], source_frame, Some(true), true)
+          .await;
+        return;
+      }
+    }
 
     // Page-scope routes win over context-scope routes; within a scope
     // the newest registration wins — mirrors Playwright's

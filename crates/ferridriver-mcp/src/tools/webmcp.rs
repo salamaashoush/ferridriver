@@ -100,6 +100,8 @@ impl Default for ConfirmationGate {
   }
 }
 
+const MAX_CONFIRMATION_ENTRIES: usize = 1024;
+
 impl ConfirmationGate {
   /// Create a confirmation gate with a freshly generated 256-bit random HMAC
   /// key and [`DEFAULT_CONFIRMATION_TTL`].
@@ -160,6 +162,15 @@ impl ConfirmationGate {
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
     pending.retain(|_, (_, exp)| *exp >= now);
+    while pending.len() >= MAX_CONFIRMATION_ENTRIES {
+      let oldest_key = pending.iter().min_by_key(|(_, (_, exp))| *exp).map(|(k, _)| k.clone());
+      match oldest_key {
+        Some(key) => {
+          pending.remove(&key);
+        },
+        None => break,
+      }
+    }
     pending.insert(approval_id.clone(), (token.clone(), expires_at));
     (approval_id, token)
   }
@@ -251,6 +262,15 @@ impl ConfirmationGate {
     spent.retain(|_, exp| *exp >= now_secs);
     if spent.contains_key(nonce_hex) {
       return Err(ConfirmationError::AlreadyUsed);
+    }
+    while spent.len() >= MAX_CONFIRMATION_ENTRIES {
+      let oldest_key = spent.iter().min_by_key(|(_, exp)| *exp).map(|(k, _)| k.clone());
+      match oldest_key {
+        Some(key) => {
+          spent.remove(&key);
+        },
+        None => break,
+      }
     }
     spent.insert(nonce_hex.to_owned(), expires_at);
     Ok(())
@@ -467,28 +487,43 @@ impl McpServer {
         let input_map = p.input.unwrap_or_default();
         let input_value = serde_json::Value::Object(input_map.clone());
         let confirm_consequential = self.config.confirm_consequential();
+        let has_action_gate = page.action_gate().await.is_some();
 
         if source == ToolSource::DevTools3p {
-          if confirm_consequential
-            && let Ok(groups) = page.developer_tools().await
-            && let Some(tool) = groups.iter().flat_map(|g| &g.tools).find(|t| t.name == p.name)
-            && tool
-              .annotations
-              .as_ref()
-              .and_then(|a| a.get("consequential"))
-              .and_then(serde_json::Value::as_bool)
-              == Some(true)
-            && let Some(challenge) = self
-              .check_consequential_action(
-                &page,
-                &s,
-                &p.name,
-                &page.url(),
-                Some(&tool.description),
-                &input_value,
-                p.confirmation_token.as_deref(),
-              )
+          let discovered_tool = if confirm_consequential || has_action_gate {
+            page
+              .developer_tools()
+              .await
+              .ok()
+              .and_then(|groups| groups.into_iter().flat_map(|g| g.tools).find(|t| t.name == p.name))
+          } else {
+            None
+          };
+          let consequential_hint = discovered_tool
+            .as_ref()
+            .and_then(|t| t.annotations.as_ref())
+            .and_then(|a| a.get("consequential"))
+            .and_then(serde_json::Value::as_bool);
+          let description = discovered_tool.as_ref().map(|t| t.description.as_str());
+          let page_url = page.url();
+
+          if has_action_gate {
+            if let Some(challenge) = self
+              .evaluate_page_action_gate(&page, &p.name, &page_url, description, consequential_hint, &input_value)
               .await?
+            {
+              return Ok(challenge);
+            }
+          } else if confirm_consequential
+            && consequential_hint == Some(true)
+            && let Some(challenge) = self.check_consequential_confirmation(
+              &s,
+              &p.name,
+              &page_url,
+              description,
+              &input_value,
+              p.confirmation_token.as_deref(),
+            )?
           {
             return Ok(challenge);
           }
@@ -513,38 +548,53 @@ impl McpServer {
           None => (page.webmcp(), true),
         };
 
-        if confirm_consequential
-          && let Ok(discovered) = webmcp
+        if confirm_consequential || has_action_gate {
+          let discovered_tool = webmcp
             .tools(WebMcpOptions {
               timeout: p.timeout,
               all_frames,
             })
             .await
-          && let Some(tool) = discovered.iter().find(|t| t.name == p.name)
-          && tool.annotations.as_ref().and_then(|a| a.consequential) == Some(true)
-        {
-          let page_url = page.url();
-          let origin = origin_label(
-            tool.origin.as_deref(),
-            if tool.frame.url.is_empty() {
-              &page_url
-            } else {
-              &tool.frame.url
-            },
-          );
-          if let Some(challenge) = self
-            .check_consequential_action(
-              &page,
-              &s,
-              &p.name,
-              &origin,
-              Some(&tool.description),
-              &input_value,
-              p.confirmation_token.as_deref(),
-            )
-            .await?
-          {
-            return Ok(challenge);
+            .ok()
+            .and_then(|tools| tools.into_iter().find(|t| t.name == p.name));
+          if let Some(tool) = discovered_tool {
+            let page_url = page.url();
+            let origin = origin_label(
+              tool.origin.as_deref(),
+              if tool.frame.url.is_empty() {
+                &page_url
+              } else {
+                &tool.frame.url
+              },
+            );
+            let consequential_hint = tool.annotations.as_ref().and_then(|a| a.consequential);
+            if has_action_gate {
+              if let Some(challenge) = self
+                .evaluate_page_action_gate(
+                  &page,
+                  &p.name,
+                  &origin,
+                  Some(&tool.description),
+                  consequential_hint,
+                  &input_value,
+                )
+                .await?
+              {
+                return Ok(challenge);
+              }
+            } else if confirm_consequential
+              && consequential_hint == Some(true)
+              && let Some(challenge) = self.check_consequential_confirmation(
+                &s,
+                &p.name,
+                &origin,
+                Some(&tool.description),
+                &input_value,
+                p.confirmation_token.as_deref(),
+              )?
+            {
+              return Ok(challenge);
+            }
           }
         }
 
@@ -572,24 +622,36 @@ impl McpServer {
             if let Ok(groups) = page.developer_tools().await
               && let Some(tool) = groups.iter().flat_map(|g| &g.tools).find(|t| t.name == p.name)
             {
-              if confirm_consequential
-                && tool
-                  .annotations
-                  .as_ref()
-                  .and_then(|a| a.get("consequential"))
-                  .and_then(serde_json::Value::as_bool)
-                  == Some(true)
-                && let Some(challenge) = self
-                  .check_consequential_action(
+              let consequential_hint = tool
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get("consequential"))
+                .and_then(serde_json::Value::as_bool);
+              let page_url = page.url();
+              if has_action_gate {
+                if let Some(challenge) = self
+                  .evaluate_page_action_gate(
                     &page,
-                    &s,
                     &p.name,
-                    &page.url(),
+                    &page_url,
                     Some(&tool.description),
+                    consequential_hint,
                     &input_value,
-                    p.confirmation_token.as_deref(),
                   )
                   .await?
+                {
+                  return Ok(challenge);
+                }
+              } else if confirm_consequential
+                && consequential_hint == Some(true)
+                && let Some(challenge) = self.check_consequential_confirmation(
+                  &s,
+                  &p.name,
+                  &page_url,
+                  Some(&tool.description),
+                  &input_value,
+                  p.confirmation_token.as_deref(),
+                )?
               {
                 return Ok(challenge);
               }
@@ -611,58 +673,61 @@ impl McpServer {
 
 impl McpServer {
   /// Consult any attached context [`ferridriver::action_gate::ActionGate`]
-  /// first, then fall through to the server's [`ConfirmationGate`].
-  async fn check_consequential_action(
+  /// directly — always invoked whenever an `ActionGate` is attached to the
+  /// context, even when `confirm_consequential == false` or the tool omitted
+  /// `consequential: true`.
+  async fn evaluate_page_action_gate(
     &self,
     page: &Arc<Page>,
-    session: &str,
     tool_name: &str,
     frame_origin: &str,
     description: Option<&str>,
+    consequential_hint: Option<bool>,
     input: &serde_json::Value,
-    supplied_token: Option<&str>,
   ) -> Result<Option<CallToolResult>, ErrorData> {
-    if let Some(gate) = page.action_gate().await {
-      let req = ferridriver::action_gate::ActionGateRequest {
-        kind: ferridriver::action_gate::ActionKind::WebMcpCall,
-        origin: ferridriver::action_gate::origin_from_url(frame_origin),
-        url: page.url(),
-        method: Some(tool_name.to_owned()),
-        selector: None,
-        summary: format!("WebMCP consequential tool call \"{tool_name}\""),
-        input_hash: Some(canonical_input_hash(input)),
-      };
-      match gate.evaluate(req).await {
-        ferridriver::action_gate::ActionGateDecision::Allow => return Ok(None),
-        ferridriver::action_gate::ActionGateDecision::Deny(reason) => {
-          return Err(Self::err(format!(
-            "WebMCP tool \"{tool_name}\" denied by ActionGate: {reason}"
-          )));
-        },
-        ferridriver::action_gate::ActionGateDecision::RequireOutOfBandApproval { approval_id, reason } => {
-          let payload = ConfirmationRequiredPayload {
-            status: "confirmation_required".to_owned(),
-            tool: tool_name.to_owned(),
-            frame_origin: frame_origin.to_owned(),
-            description: description.filter(|d| !d.is_empty()).map(str::to_owned),
-            reason,
-            input: input.clone(),
-            confirmation_token: None,
-            approval_id: Some(approval_id),
-            expires_in_seconds: self.confirmation_gate.ttl_secs(),
-          };
-          let mut value =
-            serde_json::to_value(&payload).map_err(|e| Self::err(format!("serialize confirmation payload: {e}")))?;
-          self.redact_json(&mut value);
-          let rendered = format_json_value(&value);
-          let mut result = CallToolResult::success(vec![ContentBlock::text(rendered)]);
-          result.structured_content = Some(value);
-          return Ok(Some(result));
-        },
-      }
+    let Some(gate) = page.action_gate().await else {
+      return Ok(None);
+    };
+    let hint_label = match consequential_hint {
+      Some(true) => "true",
+      Some(false) => "false",
+      None => "unspecified",
+    };
+    let req = ferridriver::action_gate::ActionGateRequest {
+      kind: ferridriver::action_gate::ActionKind::WebMcpCall,
+      origin: ferridriver::action_gate::origin_from_url(frame_origin),
+      url: page.url(),
+      method: Some(tool_name.to_owned()),
+      selector: None,
+      summary: format!("WebMCP tool call \"{tool_name}\" (consequential={hint_label})"),
+      input_hash: Some(canonical_input_hash(input)),
+    };
+    match gate.evaluate(req).await {
+      ferridriver::action_gate::ActionGateDecision::Allow => Ok(None),
+      ferridriver::action_gate::ActionGateDecision::Deny(reason) => Err(Self::err(format!(
+        "WebMCP tool \"{tool_name}\" denied by ActionGate: {reason}"
+      ))),
+      ferridriver::action_gate::ActionGateDecision::RequireOutOfBandApproval { approval_id, reason } => {
+        let payload = ConfirmationRequiredPayload {
+          status: "confirmation_required".to_owned(),
+          tool: tool_name.to_owned(),
+          frame_origin: frame_origin.to_owned(),
+          description: description.filter(|d| !d.is_empty()).map(str::to_owned),
+          reason,
+          input: input.clone(),
+          confirmation_token: None,
+          approval_id: Some(approval_id),
+          expires_in_seconds: self.confirmation_gate.ttl_secs(),
+        };
+        let mut value =
+          serde_json::to_value(&payload).map_err(|e| Self::err(format!("serialize confirmation payload: {e}")))?;
+        self.redact_json(&mut value);
+        let rendered = format_json_value(&value);
+        let mut result = CallToolResult::success(vec![ContentBlock::text(rendered)]);
+        result.structured_content = Some(value);
+        Ok(Some(result))
+      },
     }
-
-    self.check_consequential_confirmation(session, tool_name, frame_origin, description, input, supplied_token)
   }
 
   /// Check or mint a single-use consequential confirmation challenge.
@@ -1038,5 +1103,43 @@ mod tests {
     explicit_off.sandbox = Some(SandboxProfile::Strict);
     explicit_off.confirm_consequential = Some(false);
     assert!(!McpServerConfig::confirm_consequential(&explicit_off));
+  }
+
+  #[test]
+  fn confirmation_gate_caps_pending_oob_and_spent_maps() {
+    let gate = ConfirmationGate::with_ttl(Duration::from_secs(300));
+    let input = json!({ "n": 1 });
+
+    // Exceed MAX_CONFIRMATION_ENTRIES in pending_oob.
+    for _ in 0..(MAX_CONFIRMATION_ENTRIES + 32) {
+      let _ = gate.mint_out_of_band("default:default", "checkout", &input);
+    }
+    let pending_len = gate
+      .pending_oob
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .len();
+    assert!(
+      pending_len <= MAX_CONFIRMATION_ENTRIES,
+      "pending_oob must stay capped at {MAX_CONFIRMATION_ENTRIES}, got {pending_len}"
+    );
+
+    // Exceed MAX_CONFIRMATION_ENTRIES in spent.
+    for i in 0..(MAX_CONFIRMATION_ENTRIES + 32) {
+      let now = 10_000 + i as u64;
+      let tok = gate.mint_at("default:default", "checkout", &input, now);
+      gate
+        .verify_and_consume_at(&tok, "default:default", "checkout", &input, now)
+        .expect("fresh token consumes");
+    }
+    let spent_len = gate
+      .spent
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .len();
+    assert!(
+      spent_len <= MAX_CONFIRMATION_ENTRIES,
+      "spent must stay capped at {MAX_CONFIRMATION_ENTRIES}, got {spent_len}"
+    );
   }
 }

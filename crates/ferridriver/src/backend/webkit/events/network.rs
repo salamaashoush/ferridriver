@@ -21,6 +21,7 @@ pub(super) async fn handle_request_will_be_sent(
   network_log: &Arc<RwLock<Vec<NetworkRequest>>>,
   emitter: &crate::events::EventEmitter,
   page_proxy_id: &str,
+  scoped_secrets: &arc_swap::ArcSwapOption<crate::secret_fill::ScopedSecretStore>,
 ) {
   let Some(request_payload) = params.get("request") else {
     return;
@@ -64,7 +65,7 @@ pub(super) async fn handle_request_will_be_sent(
     .and_then(Value::as_str)
     .unwrap_or("GET")
     .to_string();
-  let headers = request_payload
+  let mut headers = request_payload
     .get("headers")
     .and_then(Value::as_object)
     .map_or_else(Headers::default, |map| {
@@ -76,6 +77,9 @@ pub(super) async fn handle_request_will_be_sent(
       }
       headers
     });
+  if let Some(store) = scoped_secrets.load_full() {
+    store.scrub_headers(&mut headers);
+  }
   let resource_type = params
     .get("type")
     .and_then(Value::as_str)

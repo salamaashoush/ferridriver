@@ -17,6 +17,19 @@ use rustc_hash::FxHashMap as HashMap;
 
 pub(crate) mod allocation;
 
+/// Cached per-context `(config, signer)` pairs for RFC 9421 Web Bot Auth.
+pub type WebBotAuthSignerCache = Arc<
+  std::sync::Mutex<
+    HashMap<
+      String,
+      (
+        crate::web_bot_auth::WebBotAuthConfig,
+        Arc<crate::web_bot_auth::WebBotAuthSigner>,
+      ),
+    >,
+  >,
+>;
+
 /// Playwright's default viewport, applied unless a caller asks for a
 /// size of its own or opts out with `viewport: null`
 /// (`server/browserContext.ts::validateBrowserContextOptions`).
@@ -506,6 +519,11 @@ pub struct BrowserState {
   /// every fresh page. Sync mutex so non-async construction paths
   /// can write without owning a tokio guard.
   pub context_options: Arc<std::sync::Mutex<HashMap<String, crate::options::BrowserContextOptions>>>,
+  /// Pre-constructed per-context [`crate::web_bot_auth::WebBotAuthSigner`] cache
+  /// keyed by composite session key so private key files are loaded once per
+  /// context rather than via blocking `std::fs::read_to_string` on every page
+  /// or popup.
+  pub web_bot_auth_signers: WebBotAuthSignerCache,
   /// The options a context gets when nobody gave it any: the device and
   /// context options an MCP server or session host is configured with,
   /// for the contexts it opens pages in. A context made with
@@ -710,6 +728,7 @@ impl BrowserState {
       context_debuggers: Arc::new(std::sync::Mutex::new(HashMap::default())),
       record_video: Arc::new(std::sync::Mutex::new(HashMap::default())),
       context_options: Arc::new(std::sync::Mutex::new(HashMap::default())),
+      web_bot_auth_signers: Arc::new(std::sync::Mutex::new(HashMap::default())),
       context_defaults: Arc::default(),
       har_recorders: Arc::new(std::sync::Mutex::new(HashMap::default())),
       context_har_updates: Arc::new(std::sync::Mutex::new(HashMap::default())),
@@ -909,11 +928,53 @@ impl BrowserState {
     if let Some(ref rv) = opts.record_video {
       self.set_record_video(composite_key, rv.clone());
     }
+    if let Some(ref wba_cfg) = opts.web_bot_auth {
+      // Best-effort eager pre-construction so subsequent `new_page` and popup
+      // setup reuse the cached `Arc<WebBotAuthSigner>` without blocking fs I/O.
+      let _ = self.get_or_build_web_bot_auth_signer(composite_key, wba_cfg);
+    } else {
+      self
+        .web_bot_auth_signers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(composite_key);
+    }
     let mut map = match self.context_options.lock() {
       Ok(g) => g,
       Err(p) => p.into_inner(),
     };
     map.insert(composite_key.to_string(), opts);
+  }
+
+  /// Return the cached [`crate::web_bot_auth::WebBotAuthSigner`] for
+  /// `composite_key` when it matches `cfg`, or construct and cache it once.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if `cfg` cannot be loaded or validated into a signer.
+  pub fn get_or_build_web_bot_auth_signer(
+    &self,
+    composite_key: &str,
+    cfg: &crate::web_bot_auth::WebBotAuthConfig,
+  ) -> Result<Arc<crate::web_bot_auth::WebBotAuthSigner>> {
+    {
+      let guard = self
+        .web_bot_auth_signers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      if let Some((cached_cfg, signer)) = guard.get(composite_key)
+        && cached_cfg == cfg
+      {
+        return Ok(Arc::clone(signer));
+      }
+    }
+    let signer = Arc::new(crate::web_bot_auth::WebBotAuthSigner::from_config(cfg)?);
+    self
+      .web_bot_auth_signers
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .insert(composite_key.to_owned(), (cfg.clone(), Arc::clone(&signer)));
+    Ok(signer)
   }
 
   /// Fetch a clone of the options bag for a composite key: its own, else

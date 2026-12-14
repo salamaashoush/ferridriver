@@ -757,4 +757,72 @@ impl Page {
       None
     })
   }
+
+  /// Blindly inject the secret named `secret_name` from `store` into `selector`
+  /// on this page via the atomic untraced secret fill path.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`crate::secret_fill::SecretFillError`] if origin, frame, or
+  /// element validation fails or atomic filling fails.
+  pub async fn fill_secret(
+    self: &Arc<Self>,
+    selector: &str,
+    secret_name: &str,
+    store: &crate::secret_fill::ScopedSecretStore,
+  ) -> std::result::Result<(), crate::secret_fill::SecretFillError> {
+    crate::secret_fill::fill_secret(self, selector, secret_name, store).await
+  }
+
+  /// Blindly generate an RFC 6238 TOTP code from `secret_name` in `store` and
+  /// inject it into `selector` on this page via the atomic untraced path.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`crate::secret_fill::SecretFillError`] if TOTP generation,
+  /// validation, or atomic filling fails.
+  pub async fn fill_totp(
+    self: &Arc<Self>,
+    selector: &str,
+    secret_name: &str,
+    store: &crate::secret_fill::ScopedSecretStore,
+  ) -> std::result::Result<(), crate::secret_fill::SecretFillError> {
+    crate::secret_fill::fill_totp(self, selector, secret_name, store).await
+  }
+
+  /// Blindly fetch a one-time passcode from the [`crate::secret_fill::OtpProvider`]
+  /// registered under `otp_name` in `store` and inject it into `selector` on
+  /// this page via the atomic untraced path.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`crate::secret_fill::SecretFillError`] if no provider is
+  /// registered, validation fails, fetching fails, or atomic filling fails.
+  pub async fn fill_otp(
+    self: &Arc<Self>,
+    selector: &str,
+    otp_name: &str,
+    store: &crate::secret_fill::ScopedSecretStore,
+  ) -> std::result::Result<(), crate::secret_fill::SecretFillError> {
+    crate::secret_fill::fill_otp(self, selector, otp_name, store).await
+  }
+
+  /// Blindly fetch a one-time passcode from an explicit
+  /// [`crate::secret_fill::OtpProvider`] (origin-scoped by `otp_name` in
+  /// `store`) and inject it into `selector` on this page via the atomic
+  /// untraced path.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`crate::secret_fill::SecretFillError`] if validation, fetching,
+  /// or atomic filling fails.
+  pub async fn fill_otp_with(
+    self: &Arc<Self>,
+    selector: &str,
+    otp_name: &str,
+    provider: &dyn crate::secret_fill::OtpProvider,
+    store: &crate::secret_fill::ScopedSecretStore,
+  ) -> std::result::Result<(), crate::secret_fill::SecretFillError> {
+    crate::secret_fill::fill_otp_with_provider(self, selector, otp_name, provider, store).await
+  }
 }

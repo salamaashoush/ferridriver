@@ -11,7 +11,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{FerriError, Result};
-use crate::options::{AriaSnapshotMode, AriaSnapshotOptions, EvaluateOptions};
+use crate::options::{AriaSnapshotMode, AriaSnapshotOptions};
 use crate::snapshot::SnapshotOptions;
 
 use super::Page;
@@ -27,14 +27,35 @@ pub const DEFAULT_MAX_TABLE_ROWS: usize = 200;
 const SCOPED_EXTRACT_TIMEOUT_MS: u64 = 5_000;
 
 /// DOM-to-Markdown walker applied to a single matched element when `selector`
-/// is supplied to [`Page::extract_structured`].
-const SCOPED_MARKDOWN_JS: &str = r"function(el) {
-  const clone = el.cloneNode(true);
-  clone.querySelectorAll('script,style,noscript,svg,iframe').forEach(n => n.remove());
+/// is supplied to [`Page::extract_structured`] or `ferridriver-mcp`'s
+/// `snapshot(format="markdown", selector=...)`.
+///
+/// Walks the live DOM and skips hidden elements (`[hidden]`,
+/// `[aria-hidden="true"]`, `display: none`, `visibility: hidden`/`collapse`,
+/// `opacity: 0`) as well as non-content tags (`script`, `style`, `noscript`,
+/// `svg`, `iframe`, `template`) so hidden prompt-injection canaries are
+/// neutralized.
+pub const SCOPED_MARKDOWN_JS: &str = r"function(el) {
+  const SKIP_TAGS = new Set(['script', 'style', 'noscript', 'svg', 'iframe', 'template']);
+  function isHidden(node) {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.hasAttribute('hidden')) return true;
+    const ariaHidden = (node.getAttribute('aria-hidden') || '').trim().toLowerCase();
+    if (ariaHidden === 'true') return true;
+    const win = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+    const style = win && typeof win.getComputedStyle === 'function' ? win.getComputedStyle(node) : null;
+    if (style) {
+      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return true;
+      const op = parseFloat(style.opacity);
+      if (!Number.isNaN(op) && op === 0) return true;
+    }
+    return false;
+  }
   function walk(node) {
     if (node.nodeType === 3) return (node.textContent || '').replace(/\s+/g, ' ');
     if (node.nodeType !== 1) return '';
     const tag = node.tagName.toLowerCase();
+    if (SKIP_TAGS.has(tag) || isHidden(node)) return '';
     const children = [...node.childNodes].map(walk).join('');
     if (/^h[1-6]$/.test(tag)) return '\n' + '#'.repeat(parseInt(tag[1], 10)) + ' ' + children.trim() + '\n';
     if (tag === 'p' || tag === 'div') return '\n' + children.trim() + '\n';
@@ -48,7 +69,7 @@ const SCOPED_MARKDOWN_JS: &str = r"function(el) {
     if (tag === 'img') return '![' + (node.getAttribute('alt') || '') + '](' + (node.getAttribute('src') || '') + ')';
     return children;
   }
-  return walk(clone).replace(/\n{3,}/g, '\n\n').trim();
+  return walk(el).replace(/\n{3,}/g, '\n\n').trim();
 }";
 
 /// Options controlling [`Page::extract_structured`].
@@ -143,120 +164,166 @@ struct RawDomExtraction {
   tables: Vec<ExtractedTable>,
 }
 
-fn build_dom_extract_js(
-  selector: Option<&str>,
+const DOM_EXTRACT_BODY_JS_TEMPLATE: &str = r#"  const SKIP_TAGS = new Set(['script', 'style', 'noscript', 'svg', 'iframe', 'template']);
+  const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const isHidden = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.hasAttribute('hidden')) return true;
+    const ariaHidden = (node.getAttribute('aria-hidden') || '').trim().toLowerCase();
+    if (ariaHidden === 'true') return true;
+    const win = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+    const style = win && typeof win.getComputedStyle === 'function' ? win.getComputedStyle(node) : null;
+    if (style) {
+      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return true;
+      const op = parseFloat(style.opacity);
+      if (!Number.isNaN(op) && op === 0) return true;
+    }
+    return false;
+  };
+  const visibleText = (node) => {
+    if (!node) return '';
+    if (node.nodeType === 3) return node.textContent || '';
+    if (node.nodeType !== 1) return '';
+    if (SKIP_TAGS.has(node.tagName.toLowerCase()) || isHidden(node)) return '';
+    let acc = '';
+    for (const child of node.childNodes) {
+      acc += visibleText(child);
+    }
+    return acc;
+  };
+  const cellText = (node) => norm(visibleText(node));
+
+  const doc = (root && root.ownerDocument) || document;
+  const title = norm(doc.title || '');
+  const canonicalEl = doc.querySelector('link[rel="canonical"]');
+  const canonicalUrl = canonicalEl ? (canonicalEl.getAttribute('href') || '').trim() || null : null;
+  const langRaw = (doc.documentElement && doc.documentElement.getAttribute('lang')) || '';
+  const lang = langRaw.trim() || null;
+
+  const jsonLdRaw = [];
+  if (INCLUDE_JSON_LD) {
+    let scripts = Array.from(root.querySelectorAll('script[type="application/ld+json"]'));
+    if (scripts.length === 0 && root !== doc) {
+      scripts = Array.from(doc.querySelectorAll('script[type="application/ld+json"]'));
+    }
+    for (const script of scripts) {
+      const text = (script.textContent || '').trim();
+      if (text) jsonLdRaw.push(text);
+    }
+  }
+
+  const openGraph = {};
+  const meta = {};
+  if (INCLUDE_META) {
+    for (const el of doc.querySelectorAll('meta[content]')) {
+      const content = (el.getAttribute('content') || '').trim();
+      if (!content) continue;
+      const prop = (el.getAttribute('property') || '').trim();
+      const name = (el.getAttribute('name') || '').trim();
+      if (prop && prop.toLowerCase().startsWith('og:')) {
+        if (!(prop in openGraph)) openGraph[prop] = content;
+      } else if (name && name.toLowerCase().startsWith('og:')) {
+        if (!(name in openGraph)) openGraph[name] = content;
+      } else if (name) {
+        if (!(name in meta)) meta[name] = content;
+      } else if (prop) {
+        if (!(prop in meta)) meta[prop] = content;
+      }
+    }
+  }
+
+  const tables = [];
+  if (INCLUDE_TABLES) {
+    const tableEls = [];
+    if (root !== doc && root.tagName && root.tagName.toLowerCase() === 'table') {
+      tableEls.push(root);
+    }
+    for (const t of root.querySelectorAll('table')) {
+      tableEls.push(t);
+    }
+    for (const table of tableEls) {
+      if (tables.length >= MAX_TABLES) break;
+      if (isHidden(table)) continue;
+      const captionEl = table.querySelector(':scope > caption');
+      const caption = captionEl && !isHidden(captionEl) ? cellText(captionEl) || null : null;
+      const allRows = Array.from(table.querySelectorAll('tr')).filter(r => !isHidden(r));
+      if (allRows.length === 0) continue;
+
+      let headers = [];
+      let bodyRows = [];
+      const theadRows = Array.from(table.querySelectorAll(':scope > thead > tr')).filter(r => !isHidden(r));
+      if (theadRows.length > 0) {
+        const headerRow = theadRows[theadRows.length - 1];
+        headers = Array.from(headerRow.querySelectorAll('th,td')).map(c => cellText(c));
+        bodyRows = allRows.filter(r => !theadRows.includes(r));
+      } else {
+        const firstCells = Array.from(allRows[0].querySelectorAll(':scope > th'));
+        if (firstCells.length > 0 && allRows[0].querySelectorAll(':scope > td').length === 0) {
+          headers = firstCells.map(c => cellText(c));
+          bodyRows = allRows.slice(1);
+        } else {
+          bodyRows = allRows;
+        }
+      }
+
+      const truncated = bodyRows.length > MAX_ROWS;
+      const rows = bodyRows.slice(0, MAX_ROWS).map(r =>
+        Array.from(r.querySelectorAll(':scope > th, :scope > td')).map(c => cellText(c))
+      ).filter(r => r.some(cell => cell.length > 0));
+
+      if (headers.length > 0 || rows.length > 0) {
+        tables.push({ caption, headers, rows, truncated });
+      }
+    }
+  }
+
+  return JSON.stringify({ selectorNotFound: false, title, canonicalUrl, lang, jsonLdRaw, openGraph, meta, tables });"#;
+
+fn build_dom_extract_body_js(
   include_json_ld: bool,
   include_meta: bool,
   include_tables: bool,
   max_tables: usize,
   max_table_rows: usize,
 ) -> String {
-  let selector_json = selector.map_or_else(
-    || "null".to_owned(),
-    |sel| serde_json::to_string(sel).unwrap_or_else(|_| "null".to_owned()),
+  format!(
+    "  const INCLUDE_JSON_LD = {include_json_ld};\n  const INCLUDE_META = {include_meta};\n  const INCLUDE_TABLES = {include_tables};\n  const MAX_TABLES = {max_tables};\n  const MAX_ROWS = {max_table_rows};\n{DOM_EXTRACT_BODY_JS_TEMPLATE}"
+  )
+}
+
+fn build_dom_extract_js(
+  include_json_ld: bool,
+  include_meta: bool,
+  include_tables: bool,
+  max_tables: usize,
+  max_table_rows: usize,
+) -> String {
+  let body = build_dom_extract_body_js(
+    include_json_ld,
+    include_meta,
+    include_tables,
+    max_tables,
+    max_table_rows,
+  );
+  format!("(() => {{\n  const root = document;\n{body}\n}})()")
+}
+
+fn build_dom_extract_for_element_js(
+  include_json_ld: bool,
+  include_meta: bool,
+  include_tables: bool,
+  max_tables: usize,
+  max_table_rows: usize,
+) -> String {
+  let body = build_dom_extract_body_js(
+    include_json_ld,
+    include_meta,
+    include_tables,
+    max_tables,
+    max_table_rows,
   );
   format!(
-    r#"(() => {{
-  const SELECTOR = {selector_json};
-  const INCLUDE_JSON_LD = {include_json_ld};
-  const INCLUDE_META = {include_meta};
-  const INCLUDE_TABLES = {include_tables};
-  const MAX_TABLES = {max_tables};
-  const MAX_ROWS = {max_table_rows};
-  const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
-
-  let root = document;
-  if (SELECTOR !== null) {{
-    root = document.querySelector(SELECTOR);
-    if (!root) {{
-      return JSON.stringify({{ selectorNotFound: true }});
-    }}
-  }}
-
-  const title = norm(document.title || '');
-  const canonicalEl = document.querySelector('link[rel="canonical"]');
-  const canonicalUrl = canonicalEl ? (canonicalEl.getAttribute('href') || '').trim() || null : null;
-  const langRaw = (document.documentElement && document.documentElement.getAttribute('lang')) || '';
-  const lang = langRaw.trim() || null;
-
-  const jsonLdRaw = [];
-  if (INCLUDE_JSON_LD) {{
-    let scripts = Array.from(root.querySelectorAll('script[type="application/ld+json"]'));
-    if (scripts.length === 0 && root !== document) {{
-      scripts = Array.from(document.querySelectorAll('script[type="application/ld+json"]'));
-    }}
-    for (const script of scripts) {{
-      const text = (script.textContent || '').trim();
-      if (text) jsonLdRaw.push(text);
-    }}
-  }}
-
-  const openGraph = {{}};
-  const meta = {{}};
-  if (INCLUDE_META) {{
-    for (const el of document.querySelectorAll('meta[content]')) {{
-      const content = (el.getAttribute('content') || '').trim();
-      if (!content) continue;
-      const prop = (el.getAttribute('property') || '').trim();
-      const name = (el.getAttribute('name') || '').trim();
-      if (prop && prop.toLowerCase().startsWith('og:')) {{
-        if (!(prop in openGraph)) openGraph[prop] = content;
-      }} else if (name && name.toLowerCase().startsWith('og:')) {{
-        if (!(name in openGraph)) openGraph[name] = content;
-      }} else if (name) {{
-        if (!(name in meta)) meta[name] = content;
-      }} else if (prop) {{
-        if (!(prop in meta)) meta[prop] = content;
-      }}
-    }}
-  }}
-
-  const tables = [];
-  if (INCLUDE_TABLES) {{
-    const tableEls = [];
-    if (root !== document && root.tagName && root.tagName.toLowerCase() === 'table') {{
-      tableEls.push(root);
-    }}
-    for (const t of root.querySelectorAll('table')) {{
-      tableEls.push(t);
-    }}
-    for (const table of tableEls) {{
-      if (tables.length >= MAX_TABLES) break;
-      const captionEl = table.querySelector(':scope > caption');
-      const caption = captionEl ? norm(captionEl.textContent) || null : null;
-      const allRows = Array.from(table.querySelectorAll('tr'));
-      if (allRows.length === 0) continue;
-
-      let headers = [];
-      let bodyRows = [];
-      const theadRows = Array.from(table.querySelectorAll(':scope > thead > tr'));
-      if (theadRows.length > 0) {{
-        const headerRow = theadRows[theadRows.length - 1];
-        headers = Array.from(headerRow.querySelectorAll('th,td')).map(c => norm(c.innerText || c.textContent));
-        bodyRows = allRows.filter(r => !theadRows.includes(r));
-      }} else {{
-        const firstCells = Array.from(allRows[0].querySelectorAll(':scope > th'));
-        if (firstCells.length > 0 && allRows[0].querySelectorAll(':scope > td').length === 0) {{
-          headers = firstCells.map(c => norm(c.innerText || c.textContent));
-          bodyRows = allRows.slice(1);
-        }} else {{
-          bodyRows = allRows;
-        }}
-      }}
-
-      const truncated = bodyRows.length > MAX_ROWS;
-      const rows = bodyRows.slice(0, MAX_ROWS).map(r =>
-        Array.from(r.querySelectorAll(':scope > th, :scope > td')).map(c => norm(c.innerText || c.textContent))
-      ).filter(r => r.some(cell => cell.length > 0));
-
-      if (headers.length > 0 || rows.length > 0) {{
-        tables.push({{ caption, headers, rows, truncated }});
-      }}
-    }}
-  }}
-
-  return JSON.stringify({{ selectorNotFound: false, title, canonicalUrl, lang, jsonLdRaw, openGraph, meta, tables }});
-}})()"#
+    "function(el) {{\n  if (!el) return JSON.stringify({{ selectorNotFound: true }});\n  const root = el;\n{body}\n}}"
   )
 }
 
@@ -331,78 +398,14 @@ impl Page {
   /// metadata extraction fails.
   pub async fn extract_structured(self: &Arc<Self>, options: ExtractStructuredOptions) -> Result<StructuredExtraction> {
     let selector = options.selector.as_deref().map(str::trim).filter(|sel| !sel.is_empty());
-    let include_json_ld = options.include_json_ld.unwrap_or(true);
-    let include_meta = options.include_meta.unwrap_or(true);
-    let include_tables = options.include_tables.unwrap_or(true);
-    let include_markdown = options.include_markdown.unwrap_or(true);
-    let include_aria = options.include_aria.unwrap_or(true);
     let max_text_chars = options.max_text_chars.unwrap_or(DEFAULT_MAX_TEXT_CHARS);
-    let max_tables = options.max_tables.unwrap_or(DEFAULT_MAX_TABLES);
-    let max_table_rows = options.max_table_rows.unwrap_or(DEFAULT_MAX_TABLE_ROWS);
 
-    let dom_js = build_dom_extract_js(
-      selector,
-      include_json_ld,
-      include_meta,
-      include_tables,
-      max_tables,
-      max_table_rows,
-    );
-    let dom_fut = self.inner.evaluate(&dom_js);
-    let md_fut = async {
-      if !include_markdown {
-        return None;
-      }
-      if let Some(sel) = selector {
-        self
-          .locator(sel)
-          .evaluate(
-            SCOPED_MARKDOWN_JS,
-            crate::protocol::SerializedArgument::default(),
-            Some(true),
-          )
-          .options(EvaluateOptions {
-            timeout: Some(SCOPED_EXTRACT_TIMEOUT_MS),
-          })
-          .await
-          .ok()
-          .map(|v| v.as_string_lossy())
-      } else {
-        self.markdown().await.ok()
-      }
-    };
-    let aria_fut = async {
-      if !include_aria {
-        return None;
-      }
-      if let Some(sel) = selector {
-        self
-          .locator(sel)
-          .aria_snapshot()
-          .options(AriaSnapshotOptions {
-            mode: Some(AriaSnapshotMode::Ai),
-            depth: None,
-            boxes: None,
-            timeout: Some(SCOPED_EXTRACT_TIMEOUT_MS),
-          })
-          .await
-          .ok()
-      } else {
-        self
-          .snapshot_for_ai_impl(SnapshotOptions::default())
-          .await
-          .ok()
-          .map(|s| s.full)
-      }
+    let (raw_json, markdown, aria_summary) = if let Some(sel) = selector {
+      Box::pin(self.extract_structured_scoped(sel, &options)).await?
+    } else {
+      Box::pin(self.extract_structured_document(&options)).await?
     };
 
-    let (dom_res, markdown, aria_summary) = tokio::join!(dom_fut, md_fut, aria_fut);
-    let dom_val = dom_res?;
-    let raw_json = match dom_val {
-      Some(serde_json::Value::String(s)) => s,
-      Some(other) => other.to_string(),
-      None => "{}".to_owned(),
-    };
     let parsed: RawDomExtraction = serde_json::from_str(&raw_json).unwrap_or_default();
     if parsed.selector_not_found
       && let Some(sel) = selector
@@ -420,6 +423,109 @@ impl Page {
       aria_summary,
       max_text_chars,
     ))
+  }
+
+  async fn extract_structured_scoped(
+    self: &Arc<Self>,
+    sel: &str,
+    options: &ExtractStructuredOptions,
+  ) -> Result<(String, Option<String>, Option<String>)> {
+    // Resolve via the full Playwright selector engine once and short-circuit
+    // immediately if missing instead of blocking 5 seconds in locator waits.
+    let any_el = self.locator(sel).resolve().await.map_err(|_| {
+      FerriError::invalid_argument(
+        "extract_structured",
+        format!("selector '{sel}' did not match any element"),
+      )
+    })?;
+    let handle = crate::element_handle::ElementHandle::from_any_element(Arc::clone(self), any_el).await?;
+    let dom_fn = build_dom_extract_for_element_js(
+      options.include_json_ld.unwrap_or(true),
+      options.include_meta.unwrap_or(true),
+      options.include_tables.unwrap_or(true),
+      options.max_tables.unwrap_or(DEFAULT_MAX_TABLES),
+      options.max_table_rows.unwrap_or(DEFAULT_MAX_TABLE_ROWS),
+    );
+    let include_markdown = options.include_markdown.unwrap_or(true);
+    let include_aria = options.include_aria.unwrap_or(true);
+    let dom_fut = handle
+      .as_js_handle()
+      .evaluate(&dom_fn, crate::protocol::SerializedArgument::default(), Some(true));
+    let md_fut = async {
+      if !include_markdown {
+        return None;
+      }
+      handle
+        .as_js_handle()
+        .evaluate(
+          SCOPED_MARKDOWN_JS,
+          crate::protocol::SerializedArgument::default(),
+          Some(true),
+        )
+        .await
+        .ok()
+        .map(|v| v.as_string_lossy())
+    };
+    let aria_fut = async {
+      if !include_aria {
+        return None;
+      }
+      self
+        .locator(sel)
+        .aria_snapshot()
+        .options(AriaSnapshotOptions {
+          mode: Some(AriaSnapshotMode::Ai),
+          depth: None,
+          boxes: None,
+          timeout: Some(SCOPED_EXTRACT_TIMEOUT_MS),
+        })
+        .await
+        .ok()
+    };
+
+    let (dom_res, markdown, aria_summary) = tokio::join!(dom_fut, md_fut, aria_fut);
+    let _ = handle.dispose().await;
+    Ok((dom_res?.as_string_lossy(), markdown, aria_summary))
+  }
+
+  async fn extract_structured_document(
+    self: &Arc<Self>,
+    options: &ExtractStructuredOptions,
+  ) -> Result<(String, Option<String>, Option<String>)> {
+    let dom_js = build_dom_extract_js(
+      options.include_json_ld.unwrap_or(true),
+      options.include_meta.unwrap_or(true),
+      options.include_tables.unwrap_or(true),
+      options.max_tables.unwrap_or(DEFAULT_MAX_TABLES),
+      options.max_table_rows.unwrap_or(DEFAULT_MAX_TABLE_ROWS),
+    );
+    let include_markdown = options.include_markdown.unwrap_or(true);
+    let include_aria = options.include_aria.unwrap_or(true);
+    let dom_fut = self.inner.evaluate(&dom_js);
+    let md_fut = async {
+      if !include_markdown {
+        return None;
+      }
+      self.markdown().await.ok()
+    };
+    let aria_fut = async {
+      if !include_aria {
+        return None;
+      }
+      self
+        .snapshot_for_ai_impl(SnapshotOptions::default())
+        .await
+        .ok()
+        .map(|s| s.full)
+    };
+
+    let (dom_res, markdown, aria_summary) = tokio::join!(dom_fut, md_fut, aria_fut);
+    let raw_json = match dom_res? {
+      Some(serde_json::Value::String(s)) => s,
+      Some(other) => other.to_string(),
+      None => "{}".to_owned(),
+    };
+    Ok((raw_json, markdown, aria_summary))
   }
 }
 
@@ -503,13 +609,27 @@ mod tests {
   }
 
   #[test]
-  fn build_dom_extract_js_embeds_selector_and_include_flags() {
-    let js = build_dom_extract_js(Some("main#pricing"), false, true, false, 10, 50);
-    assert!(js.contains(r#"const SELECTOR = "main#pricing";"#), "{js}");
+  fn build_dom_extract_js_embeds_flags_and_hidden_element_guards() {
+    let js = build_dom_extract_js(false, true, false, 10, 50);
     assert!(js.contains("const INCLUDE_JSON_LD = false;"), "{js}");
     assert!(js.contains("const INCLUDE_META = true;"), "{js}");
     assert!(js.contains("const INCLUDE_TABLES = false;"), "{js}");
     assert!(js.contains("const MAX_TABLES = 10;"), "{js}");
     assert!(js.contains("const MAX_ROWS = 50;"), "{js}");
+    assert!(js.contains("style.display === 'none'"), "{js}");
+    assert!(js.contains("style.visibility === 'hidden'"), "{js}");
+    assert!(js.contains("aria-hidden"), "{js}");
+    assert!(!js.contains("c.innerText || c.textContent"), "{js}");
+
+    let el_js = build_dom_extract_for_element_js(true, true, true, 5, 20);
+    assert!(el_js.starts_with("function(el)"), "{el_js}");
+    assert!(el_js.contains("const root = el;"), "{el_js}");
+
+    // Exported SCOPED_MARKDOWN_JS filters hidden elements on the live DOM.
+    assert!(SCOPED_MARKDOWN_JS.contains("hasAttribute('hidden')"));
+    assert!(SCOPED_MARKDOWN_JS.contains("aria-hidden"));
+    assert!(SCOPED_MARKDOWN_JS.contains("style.display === 'none'"));
+    assert!(SCOPED_MARKDOWN_JS.contains("style.visibility === 'hidden'"));
+    assert!(SCOPED_MARKDOWN_JS.contains("parseFloat(style.opacity)"));
   }
 }
