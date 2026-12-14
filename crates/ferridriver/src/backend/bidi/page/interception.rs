@@ -41,7 +41,7 @@ impl BidiPage {
   /// this page or, for a context route, for the session. A failed `network.setCacheBehavior` is
   /// ignored.
   pub async fn route(&self, route: crate::route::RegisteredRoute) -> Result<()> {
-    if route.scope == crate::route::RouteScope::Context {
+    if route.scope == crate::route::RouteScope::Context || route.scope.is_internal() {
       self
         .session
         .scopes
@@ -327,13 +327,13 @@ impl BidiPage {
       self
         .session
         .scopes
-        .retain_routes(&self.session, &self.user_context, |_| false)
+        .retain_routes(&self.session, &self.user_context, |r| r.scope.is_internal())
         .await;
     }
     let mut routes = self.routes.write().await;
     match scope {
       Some(scope) => routes.retain(|r| r.scope != scope),
-      None => routes.clear(),
+      None => routes.retain(|r| r.scope.is_internal()),
     }
     if routes.is_empty() {
       let mut ids = self.intercept_ids.write().await;

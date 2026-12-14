@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
-use ferridriver::secret_fill::ScopedSecretStore;
+use ferridriver::secret_fill::{ScopedSecretStore, SecretHeaderBinding};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -66,9 +66,12 @@ pub struct SecretsConfig {
   /// not set in the environment contributes nothing.
   pub env: Vec<String>,
   /// Optional origin-scoped secrets eligible for blind injection via
-  /// `secrets.fill(selector, name)`. Every resolved scoped secret is also
-  /// registered with the output redactor.
+  /// `secrets.fill(selector, name)` and `secrets.fillTotp(selector, name)`.
+  /// Every resolved scoped secret is also registered with the output redactor.
   pub scoped: BTreeMap<String, ScopedSecretConfig>,
+  /// Optional origin/path/method-scoped network credential header bindings
+  /// injected strictly at the `BrowserContext` egress boundary (`[[secrets.headers]]`).
+  pub headers: Vec<SecretHeaderBinding>,
 }
 
 impl SecretsConfig {
@@ -109,7 +112,7 @@ impl SecretsConfig {
   /// Returns an error if a configured [`Self::file`] cannot be read.
   pub fn resolve_scoped(&self) -> anyhow::Result<ScopedSecretStore> {
     let mut store = ScopedSecretStore::new();
-    if self.scoped.is_empty() {
+    if self.scoped.is_empty() && self.headers.is_empty() {
       return Ok(store);
     }
     let file_pairs = self.read_file_pairs()?;
@@ -118,6 +121,9 @@ impl SecretsConfig {
       if let Some(value) = resolve_scoped_value(name, cfg, &file_map) {
         store.insert(name.clone(), value, cfg.origins.clone());
       }
+    }
+    for binding in &self.headers {
+      store.add_header_binding(binding.clone());
     }
     Ok(store)
   }
@@ -215,5 +221,37 @@ origins = ["https://app.example.com", "https://*.example.com"]
     );
     assert!(store.check_origin("APP_PASSWORD", "https://evil.org/login").is_err());
     assert!(!format!("{store:?}").contains("hunter2-scoped"));
+  }
+
+  #[test]
+  fn secret_header_bindings_parse_from_toml_into_scoped_store() {
+    let cfg: SecretsConfig = toml::from_str(
+      r#"
+[scoped.API_TOKEN]
+value = "tok-secret-12345"
+origins = ["https://api.example.com"]
+
+[[headers]]
+origins = ["https://api.example.com"]
+pathPrefix = "/v1"
+methods = ["POST"]
+headerName = "Authorization"
+prefix = "Bearer "
+secretName = "API_TOKEN"
+"#,
+    )
+    .expect("parse secrets with header bindings");
+
+    let store = cfg.resolve_scoped().expect("resolve scoped store");
+    assert_eq!(store.header_bindings().len(), 1);
+    let injected = store.headers_for_request("https://api.example.com/v1/items", "POST");
+    assert_eq!(
+      injected,
+      vec![("Authorization".to_owned(), "Bearer tok-secret-12345".to_owned())]
+    );
+    assert_eq!(
+      store.headers_for_request("https://api.example.com/v1/items", "GET"),
+      Vec::<(String, String)>::new()
+    );
   }
 }

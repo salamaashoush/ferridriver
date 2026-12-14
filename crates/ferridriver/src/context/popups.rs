@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use tokio::sync::RwLock;
 
-use super::{ContextRef, apply_context_options_or_defaults, bind_source};
+use super::{ContextRef, apply_context_options_or_defaults, bind_source, install_context_internal_routes};
 use crate::error::Result;
 use crate::page::Page;
 use crate::state::BrowserState;
@@ -101,6 +101,11 @@ async fn register_popup(
   }
   if let Err(e) = ctx_ref.apply_context_init_scripts(&page).await {
     tracing::debug!("popup init scripts: {e}");
+  }
+  if let Some(opts) = ctx_opts.as_ref()
+    && let Err(e) = install_context_internal_routes(&page, opts).await
+  {
+    tracing::debug!("popup internal routes: {e}");
   }
   if let Err(e) = ctx_ref.apply_context_routes(&page).await {
     tracing::debug!("popup routes: {e}");

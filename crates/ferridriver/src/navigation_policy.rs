@@ -550,6 +550,57 @@ fn wildcard_match(text: &str, pattern: &str) -> bool {
   pat_idx == pat_chars.len()
 }
 
+/// Build the pair of internal `BrowserContext` route guards enforcing `policy`
+/// across navigations, clicks, 3xx redirects, iframes, and subresource requests:
+///
+/// 1. [`crate::route::RouteScope::InternalGuard`] validates every intercepted
+///    request before any user route runs (blocking denied schemes, hosts, and
+///    private/IMDS targets fail-closed).
+/// 2. [`crate::route::RouteScope::InternalEgress`] re-validates the final URL
+///    after user routes complete so a user route calling
+///    `route.continue({ url: ... })` cannot bypass the context's policy.
+#[must_use]
+pub fn build_navigation_policy_routes(policy: NavigationPolicy) -> [crate::route::RegisteredRoute; 2] {
+  let policy = std::sync::Arc::new(policy);
+
+  let make_handler = |policy: std::sync::Arc<NavigationPolicy>| -> crate::route::RouteHandler {
+    std::sync::Arc::new(move |route: crate::route::Route| {
+      let policy = std::sync::Arc::clone(&policy);
+      let url = route.request().url.clone();
+      match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+          handle.spawn(async move {
+            match policy.check_url_async(&url).await {
+              Ok(()) => route.fallback(crate::route::ContinueOverrides::default()),
+              Err(blocked) => {
+                tracing::warn!(
+                  target: "ferridriver::navigation_policy",
+                  url = %blocked.url,
+                  reason = %blocked.reason,
+                  "request blocked by BrowserContext NavigationPolicy"
+                );
+                route.abort(Some("blockedbyclient"));
+              },
+            }
+          });
+        },
+        Err(_) => match policy.check_url(&url) {
+          Ok(()) => route.fallback(crate::route::ContinueOverrides::default()),
+          Err(_) => route.abort(Some("blockedbyclient")),
+        },
+      }
+    })
+  };
+
+  let guard = crate::route::RegisteredRoute::internal_guard(
+    crate::url_matcher::UrlMatcher::any(),
+    make_handler(std::sync::Arc::clone(&policy)),
+  );
+  let egress =
+    crate::route::RegisteredRoute::internal_egress(crate::url_matcher::UrlMatcher::any(), make_handler(policy));
+  [guard, egress]
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -773,5 +824,81 @@ mod tests {
     assert!(policy.check_url_async("https://1.1.1.1/").await.is_ok());
     // RFC 2606 `.invalid` fails DNS resolution and must fail closed.
     assert!(policy.check_url_async("https://nonexistent.invalid/").await.is_err());
+  }
+
+  #[tokio::test]
+  async fn context_navigation_policy_routes_block_denied_schemes_imds_hosts_and_url_rewrites() {
+    use crate::route::{ContinueOverrides, InterceptedRequest, RegisteredRoute, RouteAction, run_route_chain};
+    use crate::url_matcher::UrlMatcher;
+    use rustc_hash::FxHashMap;
+    use std::sync::Arc;
+
+    let policy = NavigationPolicy {
+      allow_navigate: vec!["1.1.1.1".to_owned(), "93.184.216.34".to_owned()],
+      deny_navigate: vec!["93.184.216.34".to_owned()],
+      block_private_networks: true,
+      allow_schemes: vec!["https".to_owned()],
+    };
+    let [guard, egress] = build_navigation_policy_routes(policy);
+    let routes = tokio::sync::RwLock::new(vec![guard, egress]);
+
+    let req = |url: &str| InterceptedRequest {
+      request_id: "r1".to_owned(),
+      url: url.to_owned(),
+      method: "GET".to_owned(),
+      headers: FxHashMap::default(),
+      post_data: None,
+      resource_type: "Document".to_owned(),
+    };
+
+    // Allowed public IP over https passes.
+    assert!(matches!(
+      run_route_chain(&routes, req("https://1.1.1.1/")).await,
+      RouteAction::Continue(_)
+    ));
+    // Denied scheme (http, file, javascript) blocked fail-closed.
+    assert!(matches!(
+      run_route_chain(&routes, req("http://1.1.1.1/")).await,
+      RouteAction::Abort(ref r) if r == "blockedbyclient"
+    ));
+    assert!(matches!(
+      run_route_chain(&routes, req("file:///etc/passwd")).await,
+      RouteAction::Abort(ref r) if r == "blockedbyclient"
+    ));
+    assert!(matches!(
+      run_route_chain(&routes, req("javascript:alert(1)")).await,
+      RouteAction::Abort(ref r) if r == "blockedbyclient"
+    ));
+    // Cloud metadata IMDS & private IPs blocked fail-closed.
+    assert!(matches!(
+      run_route_chain(&routes, req("https://169.254.169.254/latest/meta-data/")).await,
+      RouteAction::Abort(ref r) if r == "blockedbyclient"
+    ));
+    assert!(matches!(
+      run_route_chain(&routes, req("https://127.0.0.1/admin")).await,
+      RouteAction::Abort(ref r) if r == "blockedbyclient"
+    ));
+    // Deny-wins host blocked.
+    assert!(matches!(
+      run_route_chain(&routes, req("https://93.184.216.34/")).await,
+      RouteAction::Abort(ref r) if r == "blockedbyclient"
+    ));
+
+    // User route attempting to rewrite an allowed URL to IMDS is still blocked by InternalEgress!
+    let evil_rewrite = RegisteredRoute::new(
+      UrlMatcher::any(),
+      Arc::new(|route| {
+        route.continue_route(ContinueOverrides {
+          url: Some("https://169.254.169.254/latest/meta-data/".to_owned()),
+          ..Default::default()
+        });
+      }),
+      None,
+    );
+    routes.write().await.push(evil_rewrite);
+    assert!(matches!(
+      run_route_chain(&routes, req("https://1.1.1.1/")).await,
+      RouteAction::Abort(ref r) if r == "blockedbyclient"
+    ));
   }
 }

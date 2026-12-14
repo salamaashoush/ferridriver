@@ -304,6 +304,56 @@ impl Locator {
     }
   }
 
+  /// Invoke the active runtime [`crate::heal::HealHook`] when a user
+  /// interaction misses its target element.
+  ///
+  /// Zero-overhead fast path: returns `None` immediately after a single relaxed
+  /// atomic load when no hook is attached. Strictly refuses assertions, reads,
+  /// and non-miss errors.
+  pub(crate) async fn try_heal_action(&self, action: &str, err: &crate::error::FerriError) -> Option<Self> {
+    let page = self.frame.page_arc();
+    if !page.has_heal_hook() || !crate::heal::is_healable_action(action) {
+      return None;
+    }
+    if !matches!(
+      err,
+      crate::error::FerriError::Timeout { .. } | crate::error::FerriError::ElementNotFound { .. }
+    ) {
+      return None;
+    }
+    let hook = page.heal_hook()?;
+    let page_elements = crate::heal::collect_frame_fingerprints(&self.frame).await;
+    let ctx = crate::heal::LocatorFailureContext {
+      selector: self.selector.clone(),
+      action: action.to_owned(),
+      page_url: page.url(),
+      error_message: err.to_string(),
+      locator_bundle: None,
+      dom_fingerprint: None,
+      page_elements,
+    };
+    let resolved = hook.on_locator_failed(ctx).await?;
+    let next_selector = resolved.selector.trim();
+    if next_selector.is_empty() || next_selector == self.selector {
+      return None;
+    }
+    tracing::info!(
+      target: "ferridriver::heal",
+      action,
+      original_selector = %self.selector,
+      healed_selector = %next_selector,
+      confidence = resolved.confidence,
+      deterministic = resolved.deterministic,
+      reason = %resolved.reason,
+      "retrying failed locator interaction with healed selector"
+    );
+    Some(Self {
+      frame: self.frame.clone(),
+      selector: next_selector.to_owned(),
+      strict: self.strict,
+    })
+  }
+
   /// Resolve any `internal:control=enter-frame` hops embedded in
   /// `self.selector` into the actual child [`Frame`], returning the
   /// deepest frame plus the trailing selector to run inside it. A

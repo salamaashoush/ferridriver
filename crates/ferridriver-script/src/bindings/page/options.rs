@@ -616,6 +616,7 @@ pub(crate) fn parse_screenshot_options<'js>(
         scale: js.scale.as_deref().map(ferridriver::options::ScreenshotScale::from),
         style: js.style,
         timeout: js.timeout,
+        auto_mask_secrets: None,
       })
     },
     _ => Ok(ferridriver::options::ScreenshotOptions::default()),
@@ -642,6 +643,7 @@ pub(crate) fn parse_element_screenshot_options<'js>(
     scale: page.scale,
     style: page.style,
     timeout: page.timeout,
+    auto_mask_secrets: page.auto_mask_secrets,
   })
 }
 

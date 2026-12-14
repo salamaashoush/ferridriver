@@ -167,7 +167,7 @@ impl ScriptEngineConfig {
 #[derive(Debug)]
 struct SecretsRedactor {
   primary: ferridriver::response::Secrets,
-  scoped: ferridriver::response::Secrets,
+  scoped: Arc<ferridriver::secret_fill::ScopedSecretStore>,
 }
 
 impl ferrijs::Redactor for SecretsRedactor {
@@ -833,11 +833,10 @@ impl Session {
         .fs_global(true)
         .fetch(Arc::clone(&fetch) as Arc<dyn ferrijs::fetch::FetchBackend>)
         .extension(extension);
-      let scoped_redactor = config.scoped_secrets.to_redactor();
-      if !config.secrets.is_empty() || !scoped_redactor.is_empty() {
+      if !config.secrets.is_empty() || !config.scoped_secrets.is_empty() {
         builder = builder.redactor(Arc::new(SecretsRedactor {
           primary: config.secrets.clone(),
-          scoped: scoped_redactor,
+          scoped: Arc::clone(&config.scoped_secrets),
         }));
       }
       let rt = builder.build().await?;

@@ -625,7 +625,7 @@ impl AndroidDevice {
     }
 
     let port = server.forward(serial, &format!("localabstract:{socket}")).await?;
-    let connected = async {
+    let connected = Box::pin(async {
       let endpoint = format!("http://127.0.0.1:{port}");
       Self::wait_for_devtools(&endpoint).await?;
       let mut context = options.context;
@@ -639,7 +639,7 @@ impl AndroidDevice {
         Some(super::super::remote_downloads(server, serial)),
       )
       .await
-    }
+    })
     .await;
     let removed = server.shell(serial, &format!("rm -f {COMMAND_LINE_FILE}")).await;
     match connected {

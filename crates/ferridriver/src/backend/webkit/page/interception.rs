@@ -88,7 +88,7 @@ impl WebKitPage {
     let mut routes = self.routes.write().await;
     match scope {
       Some(scope) => routes.retain(|r| r.scope != scope),
-      None => routes.clear(),
+      None => routes.retain(|r| r.scope.is_internal()),
     }
     Ok(())
   }

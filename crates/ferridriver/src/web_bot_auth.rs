@@ -645,6 +645,57 @@ impl WebBotAuthSigner {
   }
 }
 
+fn is_web_bot_auth_header(name: &str) -> bool {
+  name.eq_ignore_ascii_case("signature-agent")
+    || name.eq_ignore_ascii_case("signature-input")
+    || name.eq_ignore_ascii_case("signature")
+}
+
+/// Build an internal egress route ([`crate::route::RouteScope::InternalEgress`])
+/// that automatically signs outbound browser requests to allowlisted origins
+/// using `signer`.
+///
+/// Behavior is fail-closed:
+/// - Matching allowlisted origins receive fresh `Signature-Agent`,
+///   `Signature-Input`, and `Signature` headers (replacing any existing values).
+/// - Non-allowlisted origins are never signed; if a redirect carried over prior
+///   signature headers, they are stripped before continuing.
+#[must_use]
+pub fn build_web_bot_auth_route(signer: std::sync::Arc<WebBotAuthSigner>) -> crate::route::RegisteredRoute {
+  let handler: crate::route::RouteHandler = std::sync::Arc::new(move |route: crate::route::Route| {
+    let req = route.request();
+    if let Some(signed) = signer.sign_request(&req.url, &req.method) {
+      let mut headers: Vec<(String, String)> = req
+        .headers
+        .iter()
+        .filter(|(k, _)| !is_web_bot_auth_header(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+      for (name, value) in signed.as_pairs() {
+        headers.push((name.to_owned(), value.to_owned()));
+      }
+      route.fallback(crate::route::ContinueOverrides {
+        headers: Some(headers),
+        ..Default::default()
+      });
+    } else if req.headers.keys().any(|k| is_web_bot_auth_header(k)) {
+      let stripped: Vec<(String, String)> = req
+        .headers
+        .iter()
+        .filter(|(k, _)| !is_web_bot_auth_header(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+      route.fallback(crate::route::ContinueOverrides {
+        headers: Some(stripped),
+        ..Default::default()
+      });
+    } else {
+      route.fallback(crate::route::ContinueOverrides::default());
+    }
+  });
+  crate::route::RegisteredRoute::internal_egress(crate::url_matcher::UrlMatcher::any(), handler)
+}
+
 /// Compute the RFC 7638 SHA-256 JWK thumbprint (base64url, no padding) for a
 /// raw 32-byte Ed25519 public key.
 ///
@@ -1490,5 +1541,62 @@ mod tests {
     };
     let signer = WebBotAuthSigner::from_config(&cfg).expect("load from path");
     assert_eq!(signer.public_jwk(), &kp.public_jwk);
+  }
+
+  #[tokio::test]
+  async fn browser_context_web_bot_auth_route_signs_allowlisted_and_fails_closed_elsewhere() {
+    use crate::route::{InterceptedRequest, RouteAction, run_route_chain};
+    use rustc_hash::FxHashMap;
+    use std::sync::Arc;
+
+    let kp = WebBotAuthSigner::generate_keypair().expect("kp");
+    let cfg = test_config(kp.private_key_pkcs8_pem, vec!["https://app.example.com"]);
+    let signer = Arc::new(WebBotAuthSigner::from_config(&cfg).expect("signer"));
+    let routes = tokio::sync::RwLock::new(vec![build_web_bot_auth_route(Arc::clone(&signer))]);
+
+    // 1. Allowlisted origin receives verifiable RFC 9421 headers.
+    let mut initial_headers = FxHashMap::default();
+    initial_headers.insert("accept".to_owned(), "application/json".to_owned());
+    let allowed_req = InterceptedRequest {
+      request_id: "r1".to_owned(),
+      url: "https://app.example.com/api/items".to_owned(),
+      method: "GET".to_owned(),
+      headers: initial_headers,
+      post_data: None,
+      resource_type: "Fetch".to_owned(),
+    };
+    let action = run_route_chain(&routes, allowed_req).await;
+    let headers = match action {
+      RouteAction::Continue(overrides) => overrides.headers.expect("signed headers"),
+      other => panic!("expected Continue, got {other:?}"),
+    };
+    assert!(headers.iter().any(|(k, v)| k == "accept" && v == "application/json"));
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("now").as_secs();
+    verify_request("app.example.com", &headers, signer.public_jwk(), now).expect("RFC 9421 signature must verify");
+
+    // 2. Non-allowlisted origin is NOT signed, and stale signature headers are stripped (fail-closed).
+    let mut stale_headers = FxHashMap::default();
+    stale_headers.insert("signature".to_owned(), "sig1=:stale:".to_owned());
+    stale_headers.insert("signature-input".to_owned(), "sig1=()".to_owned());
+    stale_headers.insert("signature-agent".to_owned(), "\"https://stale.example\"".to_owned());
+    stale_headers.insert("x-keep".to_owned(), "yes".to_owned());
+    let denied_req = InterceptedRequest {
+      request_id: "r2".to_owned(),
+      url: "https://thirdparty.org/tracker".to_owned(),
+      method: "GET".to_owned(),
+      headers: stale_headers,
+      post_data: None,
+      resource_type: "Fetch".to_owned(),
+    };
+    let denied_action = run_route_chain(&routes, denied_req).await;
+    let denied_headers = match denied_action {
+      RouteAction::Continue(overrides) => overrides.headers.expect("stripped headers"),
+      other => panic!("expected Continue, got {other:?}"),
+    };
+    assert!(denied_headers.iter().any(|(k, v)| k == "x-keep" && v == "yes"));
+    assert!(
+      !denied_headers.iter().any(|(k, _)| is_web_bot_auth_header(k)),
+      "non-allowlisted origin must never carry signature headers: {denied_headers:?}"
+    );
   }
 }

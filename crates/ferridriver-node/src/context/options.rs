@@ -437,6 +437,11 @@ impl NapiBrowserContextOptions {
       user_agent: self.user_agent,
       viewport,
       web_bot_auth: None,
+      navigation_policy: None,
+      scoped_secrets: None,
+      auto_mask_secrets: None,
+      action_gate: None,
+      heal_hook: None,
     })
   }
 }

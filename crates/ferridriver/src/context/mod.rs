@@ -557,9 +557,7 @@ impl ContextRef {
   ///
   /// Returns an error if page creation fails.
   pub async fn new_page(&self) -> Result<Arc<Page>> {
-    self
-      .new_page_with_options(crate::options::NewPageOptions::default())
-      .await
+    Box::pin(self.new_page_with_options(crate::options::NewPageOptions::default())).await
   }
 
   /// Create a new page in this context with explicit [`crate::options::NewPageOptions`].
@@ -664,6 +662,7 @@ impl ContextRef {
       apply_context_options_or_defaults(&page, ctx_opts.as_ref()).await?;
     }
     if let Some(opts) = ctx_opts.as_ref() {
+      Box::pin(install_context_internal_routes(&page, opts)).await?;
       self.install_record_har(opts).await;
       Box::pin(self.hydrate_storage_state(opts)).await?;
     }
@@ -1374,6 +1373,33 @@ impl ContextRef {
     Ok(())
   }
 
+  /// Optional [`crate::navigation_policy::NavigationPolicy`] configured on this
+  /// context, if any.
+  pub async fn navigation_policy(&self) -> Option<crate::navigation_policy::NavigationPolicy> {
+    let state = self.state.read().await;
+    state
+      .get_context_options(&self.key.to_composite())
+      .and_then(|opts| opts.navigation_policy)
+  }
+
+  /// Optional out-of-band [`crate::action_gate::ActionGate`] configured on this
+  /// context, if any.
+  pub async fn action_gate(&self) -> Option<Arc<dyn crate::action_gate::ActionGate>> {
+    let state = self.state.read().await;
+    state
+      .get_context_options(&self.key.to_composite())
+      .and_then(|opts| opts.action_gate)
+  }
+
+  /// Optional runtime [`crate::heal::HealHook`] configured on this context, if
+  /// any.
+  pub async fn heal_hook(&self) -> Option<Arc<dyn crate::heal::HealHook>> {
+    let state = self.state.read().await;
+    state
+      .get_context_options(&self.key.to_composite())
+      .and_then(|opts| opts.heal_hook)
+  }
+
   /// Write this context's recordings into `dir` rather than the
   /// browser's `tracesDir`.
   ///
@@ -1431,6 +1457,37 @@ pub(super) fn bind_source(
 /// "apply the whole bag or don't".
 async fn apply_context_options(page: &Arc<Page>, opts: &crate::options::BrowserContextOptions) -> Result<()> {
   Box::pin(page.apply_context_options(opts)).await
+}
+
+/// Install internal context-boundary network routes (`navigation_policy`,
+/// `action_gate`, `web_bot_auth`, and blind `scoped_secrets` header bindings)
+/// onto a freshly opened page or popup.
+///
+/// Zero-overhead when none of those options are configured.
+pub(super) async fn install_context_internal_routes(
+  page: &Arc<Page>,
+  opts: &crate::options::BrowserContextOptions,
+) -> Result<()> {
+  if let Some(policy) = opts.navigation_policy.as_ref() {
+    let [guard, egress] = crate::navigation_policy::build_navigation_policy_routes(policy.clone());
+    page.inner().route(guard).await?;
+    page.inner().route(egress).await?;
+  }
+  if let Some(gate) = opts.action_gate.as_ref() {
+    let route = crate::action_gate::build_action_gate_route(Arc::clone(gate));
+    page.inner().route(route).await?;
+  }
+  if let Some(wba_cfg) = opts.web_bot_auth.as_deref() {
+    let signer = Arc::new(crate::web_bot_auth::WebBotAuthSigner::from_config(wba_cfg)?);
+    let route = crate::web_bot_auth::build_web_bot_auth_route(signer);
+    page.inner().route(route).await?;
+  }
+  if let Some(store) = opts.scoped_secrets.as_ref()
+    && let Some(route) = crate::secret_fill::build_secret_headers_route(Arc::clone(store))
+  {
+    page.inner().route(route).await?;
+  }
+  Ok(())
 }
 
 /// [`apply_context_options`], or for a context without options the
@@ -1570,6 +1627,52 @@ mod tests {
     let shared_remote = remote_cdp.into_shared();
     let ctx_remote = ContextRef::new_async(shared_remote, "default".to_string()).await;
     assert!(!ctx_remote.shares_host_files().await);
+  }
+
+  #[tokio::test]
+  async fn browser_context_navigation_policy_inherits_and_rejects_denied_urls() {
+    use crate::navigation_policy::NavigationPolicy;
+    use crate::options::BrowserContextOptions;
+    use crate::secret_fill::ScopedSecretStore;
+
+    let policy = NavigationPolicy {
+      allow_navigate: vec!["example.com".to_owned(), "*.example.com".to_owned()],
+      deny_navigate: vec!["admin.example.com".to_owned()],
+      block_private_networks: true,
+      allow_schemes: vec!["https".to_owned()],
+    };
+
+    let mut store = ScopedSecretStore::new();
+    store.insert("PW", "super-secret-value", vec!["https://example.com".to_owned()]);
+    let store = Arc::new(store);
+
+    let defaults = BrowserContextOptions {
+      navigation_policy: Some(policy.clone()),
+      scoped_secrets: Some(Arc::clone(&store)),
+      ..BrowserContextOptions::default()
+    };
+    assert!(
+      defaults.effective_auto_mask_secrets(),
+      "auto_mask_secrets must default to true when ScopedSecretStore is active"
+    );
+
+    let state =
+      BrowserState::with_plan(crate::state::ConnectMode::Launch, crate::options::LaunchPlan::default()).into_shared();
+    state.read().await.set_context_defaults(Some(defaults));
+
+    let browser = crate::Browser::from_shared_state(Arc::clone(&state));
+    // Child context created with empty options MUST inherit the security policy from context_defaults.
+    let child_ctx = browser.new_context().await.expect("new_context");
+    let inherited = child_ctx
+      .navigation_policy()
+      .await
+      .expect("child context must inherit navigation_policy");
+    assert_eq!(inherited, policy);
+
+    assert!(inherited.check_url("https://app.example.com/").is_ok());
+    assert!(inherited.check_url("file:///etc/passwd").is_err());
+    assert!(inherited.check_url("http://169.254.169.254/latest/meta-data/").is_err());
+    assert!(inherited.check_url("https://admin.example.com/").is_err());
   }
 }
 

@@ -66,7 +66,16 @@ pub struct ConfirmationRequiredPayload {
   pub description: Option<String>,
   pub reason: String,
   pub input: serde_json::Value,
-  pub confirmation_token: String,
+  /// Single-use confirmation token. Omitted (`None`) when
+  /// [`ConfirmationGate::is_out_of_band_only`] is enabled so tokens are never
+  /// echoed back into the LLM's tool output.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub confirmation_token: Option<String>,
+  /// Opaque out-of-band approval request identifier emitted when
+  /// `out_of_band_only` mode (or a context [`ferridriver::action_gate::ActionGate`])
+  /// requires external approval.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub approval_id: Option<String>,
   pub expires_in_seconds: u64,
 }
 
@@ -77,6 +86,12 @@ pub struct ConfirmationGate {
   rng: SystemRandom,
   ttl: Duration,
   spent: std::sync::Mutex<FxHashMap<String, u64>>,
+  /// When `true`, `confirmation_token` is never echoed back in the LLM's
+  /// `CallToolResult`; instead an opaque `approval_id` is returned and the
+  /// host retrieves the minted token out-of-band via [`Self::take_pending_token`].
+  out_of_band_only: bool,
+  /// Pending out-of-band approvals: `approval_id -> (token, expires_at_unix)`.
+  pending_oob: std::sync::Mutex<FxHashMap<String, (String, u64)>>,
 }
 
 impl Default for ConfirmationGate {
@@ -106,7 +121,60 @@ impl ConfirmationGate {
       rng,
       ttl,
       spent: std::sync::Mutex::new(FxHashMap::default()),
+      out_of_band_only: false,
+      pending_oob: std::sync::Mutex::new(FxHashMap::default()),
     }
+  }
+
+  /// Enable or disable `out_of_band_only` mode. When `true`, minted
+  /// confirmation tokens are withheld from `CallToolResult` payloads and must
+  /// be delivered out-of-band by the host platform.
+  #[must_use]
+  pub fn with_out_of_band_only(mut self, enabled: bool) -> Self {
+    self.out_of_band_only = enabled;
+    self
+  }
+
+  /// Returns `true` when `out_of_band_only` mode is active.
+  #[must_use]
+  pub fn is_out_of_band_only(&self) -> bool {
+    self.out_of_band_only
+  }
+
+  /// Mint an out-of-band approval challenge, storing the single-use
+  /// confirmation token host-side under an opaque `approval_id` (`oob_<hex>`).
+  /// Returns `(approval_id, confirmation_token)`.
+  #[must_use]
+  pub fn mint_out_of_band(&self, session: &str, tool_name: &str, input: &serde_json::Value) -> (String, String) {
+    let now = unix_now_secs();
+    let expires_at = now.saturating_add(self.ttl.as_secs());
+    let token = self.mint_at(session, tool_name, input, now);
+    let mut id_bytes = [0u8; 12];
+    if self.rng.fill(&mut id_bytes).is_err() {
+      let ent = fallback_entropy_32();
+      id_bytes.copy_from_slice(&ent[..12]);
+    }
+    let approval_id = format!("oob_{}", encode_hex(&id_bytes));
+    let mut pending = self
+      .pending_oob
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pending.retain(|_, (_, exp)| *exp >= now);
+    pending.insert(approval_id.clone(), (token.clone(), expires_at));
+    (approval_id, token)
+  }
+
+  /// Retrieve and remove the pending single-use confirmation token associated
+  /// with `approval_id` (host-side out-of-band approval delivery).
+  #[must_use]
+  pub fn take_pending_token(&self, approval_id: &str) -> Option<String> {
+    let now = unix_now_secs();
+    let mut pending = self
+      .pending_oob
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pending.retain(|_, (_, exp)| *exp >= now);
+    pending.remove(approval_id).map(|(tok, _)| tok)
   }
 
   /// Mint a single-use short-lived HMAC-SHA256 confirmation token bound to
@@ -410,14 +478,17 @@ impl McpServer {
               .and_then(|a| a.get("consequential"))
               .and_then(serde_json::Value::as_bool)
               == Some(true)
-            && let Some(challenge) = self.check_consequential_confirmation(
-              &s,
-              &p.name,
-              &page.url(),
-              Some(&tool.description),
-              &input_value,
-              p.confirmation_token.as_deref(),
-            )?
+            && let Some(challenge) = self
+              .check_consequential_action(
+                &page,
+                &s,
+                &p.name,
+                &page.url(),
+                Some(&tool.description),
+                &input_value,
+                p.confirmation_token.as_deref(),
+              )
+              .await?
           {
             return Ok(challenge);
           }
@@ -461,14 +532,18 @@ impl McpServer {
               &tool.frame.url
             },
           );
-          if let Some(challenge) = self.check_consequential_confirmation(
-            &s,
-            &p.name,
-            &origin,
-            Some(&tool.description),
-            &input_value,
-            p.confirmation_token.as_deref(),
-          )? {
+          if let Some(challenge) = self
+            .check_consequential_action(
+              &page,
+              &s,
+              &p.name,
+              &origin,
+              Some(&tool.description),
+              &input_value,
+              p.confirmation_token.as_deref(),
+            )
+            .await?
+          {
             return Ok(challenge);
           }
         }
@@ -504,14 +579,17 @@ impl McpServer {
                   .and_then(|a| a.get("consequential"))
                   .and_then(serde_json::Value::as_bool)
                   == Some(true)
-                && let Some(challenge) = self.check_consequential_confirmation(
-                  &s,
-                  &p.name,
-                  &page.url(),
-                  Some(&tool.description),
-                  &input_value,
-                  p.confirmation_token.as_deref(),
-                )?
+                && let Some(challenge) = self
+                  .check_consequential_action(
+                    &page,
+                    &s,
+                    &p.name,
+                    &page.url(),
+                    Some(&tool.description),
+                    &input_value,
+                    p.confirmation_token.as_deref(),
+                  )
+                  .await?
               {
                 return Ok(challenge);
               }
@@ -532,6 +610,61 @@ impl McpServer {
 }
 
 impl McpServer {
+  /// Consult any attached context [`ferridriver::action_gate::ActionGate`]
+  /// first, then fall through to the server's [`ConfirmationGate`].
+  async fn check_consequential_action(
+    &self,
+    page: &Arc<Page>,
+    session: &str,
+    tool_name: &str,
+    frame_origin: &str,
+    description: Option<&str>,
+    input: &serde_json::Value,
+    supplied_token: Option<&str>,
+  ) -> Result<Option<CallToolResult>, ErrorData> {
+    if let Some(gate) = page.action_gate().await {
+      let req = ferridriver::action_gate::ActionGateRequest {
+        kind: ferridriver::action_gate::ActionKind::WebMcpCall,
+        origin: ferridriver::action_gate::origin_from_url(frame_origin),
+        url: page.url(),
+        method: Some(tool_name.to_owned()),
+        selector: None,
+        summary: format!("WebMCP consequential tool call \"{tool_name}\""),
+        input_hash: Some(canonical_input_hash(input)),
+      };
+      match gate.evaluate(req).await {
+        ferridriver::action_gate::ActionGateDecision::Allow => return Ok(None),
+        ferridriver::action_gate::ActionGateDecision::Deny(reason) => {
+          return Err(Self::err(format!(
+            "WebMCP tool \"{tool_name}\" denied by ActionGate: {reason}"
+          )));
+        },
+        ferridriver::action_gate::ActionGateDecision::RequireOutOfBandApproval { approval_id, reason } => {
+          let payload = ConfirmationRequiredPayload {
+            status: "confirmation_required".to_owned(),
+            tool: tool_name.to_owned(),
+            frame_origin: frame_origin.to_owned(),
+            description: description.filter(|d| !d.is_empty()).map(str::to_owned),
+            reason,
+            input: input.clone(),
+            confirmation_token: None,
+            approval_id: Some(approval_id),
+            expires_in_seconds: self.confirmation_gate.ttl_secs(),
+          };
+          let mut value =
+            serde_json::to_value(&payload).map_err(|e| Self::err(format!("serialize confirmation payload: {e}")))?;
+          self.redact_json(&mut value);
+          let rendered = format_json_value(&value);
+          let mut result = CallToolResult::success(vec![ContentBlock::text(rendered)]);
+          result.structured_content = Some(value);
+          return Ok(Some(result));
+        },
+      }
+    }
+
+    self.check_consequential_confirmation(session, tool_name, frame_origin, description, input, supplied_token)
+  }
+
   /// Check or mint a single-use consequential confirmation challenge.
   ///
   /// Returns:
@@ -557,19 +690,38 @@ impl McpServer {
       return Ok(None);
     }
 
-    let token = self.confirmation_gate.mint(session, tool_name, input);
+    let (confirmation_token, approval_id, reason) = if self.confirmation_gate.is_out_of_band_only() {
+      let (approval_id, _token) = self.confirmation_gate.mint_out_of_band(session, tool_name, input);
+      (
+        None,
+        Some(approval_id.clone()),
+        format!(
+          "WebMCP tool \"{tool_name}\" is annotated consequential=true and requires out-of-band approval \
+           (approvalId={approval_id}) before execution. The confirmation token is withheld from tool output \
+           and must be supplied out-of-band after approval."
+        ),
+      )
+    } else {
+      let token = self.confirmation_gate.mint(session, tool_name, input);
+      (
+        Some(token),
+        None,
+        format!(
+          "WebMCP tool \"{tool_name}\" is annotated consequential=true and requires explicit confirmation \
+           before execution. Re-invoke webmcp_call with this exact tool name, input, and confirmation_token \
+           once approved."
+        ),
+      )
+    };
     let payload = ConfirmationRequiredPayload {
       status: "confirmation_required".to_owned(),
       tool: tool_name.to_owned(),
       frame_origin: frame_origin.to_owned(),
       description: description.filter(|d| !d.is_empty()).map(str::to_owned),
-      reason: format!(
-        "WebMCP tool \"{tool_name}\" is annotated consequential=true and requires explicit confirmation \
-         before execution. Re-invoke webmcp_call with this exact tool name, input, and confirmation_token \
-         once approved."
-      ),
+      reason,
       input: input.clone(),
-      confirmation_token: token,
+      confirmation_token,
+      approval_id,
       expires_in_seconds: self.confirmation_gate.ttl_secs(),
     };
     let mut value =
@@ -781,6 +933,11 @@ mod tests {
     assert_eq!(payload.frame_origin, "https://shop.example.com");
     assert_eq!(payload.input, input);
 
+    let token = payload
+      .confirmation_token
+      .as_deref()
+      .expect("in-band mode echoes confirmation_token");
+
     // Re-calling with the minted token consumes it and authorizes execution (`Ok(None)`).
     let approved = server
       .check_consequential_confirmation(
@@ -789,7 +946,7 @@ mod tests {
         "https://shop.example.com",
         Some("Permanently delete an order"),
         &input,
-        Some(&payload.confirmation_token),
+        Some(token),
       )
       .expect("valid token succeeds");
     assert!(approved.is_none());
@@ -802,10 +959,62 @@ mod tests {
         "https://shop.example.com",
         Some("Permanently delete an order"),
         &input,
-        Some(&payload.confirmation_token),
+        Some(token),
       )
       .expect_err("replay must fail");
     assert!(replay.message.contains("already been used"), "{}", replay.message);
+  }
+
+  #[test]
+  fn out_of_band_only_confirmation_gate_never_echoes_token_to_llm() {
+    let gate = Arc::new(ConfirmationGate::new().with_out_of_band_only(true));
+    let server = McpServer::new(ConnectMode::Launch, BackendKind::CdpPipe).with_confirmation_gate(Arc::clone(&gate));
+    let input = json!({ "transferAmount": 50000 });
+
+    let challenge = server
+      .check_consequential_confirmation(
+        "default:default",
+        "wire_transfer",
+        "https://bank.example.com",
+        Some("Initiate wire transfer"),
+        &input,
+        None,
+      )
+      .expect("mint oob challenge")
+      .expect("challenge returned");
+
+    // Verify token is absent from structured_content AND raw text blocks.
+    let structured = challenge.structured_content.clone().expect("structured_content");
+    assert!(
+      structured.get("confirmationToken").is_none(),
+      "out_of_band_only must NOT include confirmationToken in structured_content: {structured}"
+    );
+    let payload: ConfirmationRequiredPayload = serde_json::from_value(structured).expect("parse payload");
+    assert!(payload.confirmation_token.is_none());
+    let approval_id = payload.approval_id.as_deref().expect("approval_id must be present");
+    assert!(approval_id.starts_with("oob_"), "{approval_id}");
+
+    // Host retrieves token out-of-band and verifies it was NOT present in CallToolResult text.
+    let oob_token = gate.take_pending_token(approval_id).expect("pending oob token");
+    assert!(oob_token.starts_with("wmc_"), "{oob_token}");
+    let rendered_all = format!("{:?}", challenge.content);
+    assert!(
+      !rendered_all.contains(&oob_token) && !rendered_all.contains("wmc_"),
+      "CallToolResult must NEVER leak confirmation token to LLM: {rendered_all}"
+    );
+
+    // Supplying the out-of-band token authorizes execution cleanly.
+    let approved = server
+      .check_consequential_confirmation(
+        "default:default",
+        "wire_transfer",
+        "https://bank.example.com",
+        Some("Initiate wire transfer"),
+        &input,
+        Some(&oob_token),
+      )
+      .expect("oob token succeeds");
+    assert!(approved.is_none());
   }
 
   #[test]

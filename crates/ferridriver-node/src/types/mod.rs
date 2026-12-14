@@ -396,6 +396,7 @@ impl ElementScreenshotOptions {
       scale: self.scale.as_deref().map(ferridriver::options::ScreenshotScale::from),
       style: self.style,
       timeout: self.timeout.map(f64_to_u64),
+      auto_mask_secrets: None,
     }
   }
 }
@@ -552,6 +553,7 @@ impl From<ScreenshotOptions> for ferridriver::options::ScreenshotOptions {
       scale: o.scale.as_deref().map(ferridriver::options::ScreenshotScale::from),
       style: o.style,
       timeout: o.timeout.map(f64_to_u64),
+      auto_mask_secrets: None,
     }
   }
 }

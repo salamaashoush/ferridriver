@@ -40,14 +40,25 @@ impl Locator {
 
   pub(crate) async fn click_impl(&self, opts: Option<crate::options::ClickOptions>) -> Result<()> {
     let opts = opts.unwrap_or_default();
-    if !self.is_tracing_active() {
-      return self.click_fast(&opts, "click").await;
+    match self.click_once(&opts, "click").await {
+      Ok(()) => Ok(()),
+      Err(err) => {
+        if let Some(healed) = self.try_heal_action("click", &err).await {
+          return Box::pin(healed.click_once(&opts, "click")).await;
+        }
+        Err(err)
+      },
     }
-    let opts_ref = &opts;
-    retry_resolve!(self, opts_ref.timeout, "click", |el, page| async move {
+  }
+
+  async fn click_once(&self, opts: &crate::options::ClickOptions, op: &'static str) -> Result<()> {
+    if !self.is_tracing_active() {
+      return self.click_fast(opts, op).await;
+    }
+    retry_resolve!(self, opts.timeout, op, |el, page| async move {
       let snap = page.nav_snapshot();
-      actions::click_with_opts(&el, page, opts_ref).await?;
-      if !opts_ref.is_trial() {
+      actions::click_with_opts(&el, page, opts).await?;
+      if !opts.is_trial() {
         page.settle_navigation(snap, 2_000).await;
       }
       Ok::<(), crate::error::FerriError>(())
@@ -67,18 +78,15 @@ impl Locator {
 
   pub(crate) async fn dblclick_impl(&self, opts: Option<crate::options::DblClickOptions>) -> Result<()> {
     let click_opts = opts.unwrap_or_default().into_click_options();
-    if !self.is_tracing_active() {
-      return self.click_fast(&click_opts, "dblclick").await;
+    match self.click_once(&click_opts, "dblclick").await {
+      Ok(()) => Ok(()),
+      Err(err) => {
+        if let Some(healed) = self.try_heal_action("dblclick", &err).await {
+          return Box::pin(healed.click_once(&click_opts, "dblclick")).await;
+        }
+        Err(err)
+      },
     }
-    let click_opts_ref = &click_opts;
-    retry_resolve!(self, click_opts_ref.timeout, "dblclick", |el, page| async move {
-      let snap = page.nav_snapshot();
-      actions::click_with_opts(&el, page, click_opts_ref).await?;
-      if !click_opts_ref.is_trial() {
-        page.settle_navigation(snap, 2_000).await;
-      }
-      Ok::<(), crate::error::FerriError>(())
-    })
   }
 
   /// Right-click (context menu click) on the element.
@@ -120,14 +128,25 @@ impl Locator {
 
   pub(crate) async fn fill_impl(&self, value: &str, opts: Option<crate::options::FillOptions>) -> Result<()> {
     let opts = opts.unwrap_or_default();
-    if let Some(res) = self.fill_fast(value, &opts).await {
+    match self.fill_once(value, &opts).await {
+      Ok(()) => Ok(()),
+      Err(err) => {
+        if let Some(healed) = self.try_heal_action("fill", &err).await {
+          return Box::pin(healed.fill_once(value, &opts)).await;
+        }
+        Err(err)
+      },
+    }
+  }
+
+  async fn fill_once(&self, value: &str, opts: &crate::options::FillOptions) -> Result<()> {
+    if let Some(res) = self.fill_fast(value, opts).await {
       return res;
     }
     let force = opts.is_force();
-    let opts_ref = &opts;
     retry_resolve!(
       self,
-      opts_ref.timeout,
+      opts.timeout,
       "fill",
       ::serde_json::json!({ "value": value }),
       |el, page| async move { actions::fill(&el, page, value, force).await }
@@ -290,9 +309,20 @@ impl Locator {
 
   pub(crate) async fn hover_impl(&self, opts: Option<crate::options::HoverOptions>) -> Result<()> {
     let opts = opts.unwrap_or_default();
-    let opts_ref = &opts;
-    retry_resolve!(self, opts_ref.timeout, "hover", |el, page| async move {
-      actions::hover_with_opts(&el, page, opts_ref).await
+    match self.hover_once(&opts).await {
+      Ok(()) => Ok(()),
+      Err(err) => {
+        if let Some(healed) = self.try_heal_action("hover", &err).await {
+          return Box::pin(healed.hover_once(&opts)).await;
+        }
+        Err(err)
+      },
+    }
+  }
+
+  async fn hover_once(&self, opts: &crate::options::HoverOptions) -> Result<()> {
+    retry_resolve!(self, opts.timeout, "hover", |el, page| async move {
+      actions::hover_with_opts(&el, page, opts).await
     })
   }
 
@@ -362,13 +392,25 @@ impl Locator {
 
   pub(crate) async fn set_checked_impl(&self, checked: bool, opts: Option<crate::options::CheckOptions>) -> Result<()> {
     let opts = opts.unwrap_or_default();
+    match self.set_checked_once(checked, &opts).await {
+      Ok(()) => Ok(()),
+      Err(err) => {
+        if let Some(healed) = self.try_heal_action("set_checked", &err).await {
+          return Box::pin(healed.set_checked_once(checked, &opts)).await;
+        }
+        Err(err)
+      },
+    }
+  }
+
+  async fn set_checked_once(&self, checked: bool, opts: &crate::options::CheckOptions) -> Result<()> {
     if !self.is_tracing_active() {
-      return self.set_checked_fast(checked, &opts).await;
+      return self.set_checked_fast(checked, opts).await;
     }
     let trial = opts.is_trial();
     // Lower to ClickOptions for the shared click dispatch path so
     // `force` / `trial` / `position` / `timeout` all flow through.
-    let click_opts = opts.into_click_options();
+    let click_opts = opts.clone().into_click_options();
     let click_opts_ref = &click_opts;
     retry_resolve!(self, click_opts_ref.timeout, "check", |el, page| async move {
       // setChecked flow:

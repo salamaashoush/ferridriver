@@ -6,12 +6,17 @@
 mod capture;
 mod eval;
 mod events;
+mod extract;
 mod input_devices;
 mod inspector;
 mod interaction;
 mod navigation;
 mod routing;
 
+pub use extract::{
+  DEFAULT_MAX_TABLE_ROWS, DEFAULT_MAX_TABLES, DEFAULT_MAX_TEXT_CHARS, ExtractStructuredOptions, ExtractedTable,
+  StructuredExtraction,
+};
 pub use input_devices::{
   Keyboard, KeyboardPressOptions, KeyboardTypeOptions, Mouse, MouseClickOptions, MouseDownOptions, MouseMoveOptions,
   MouseUpOptions, Touchscreen,
@@ -113,6 +118,19 @@ pub struct Page {
   coverage_state: AsyncMutex<crate::coverage::CoverageState>,
   /// `page.screencast`'s active recording, frame stream, action decorations, and overlays.
   screencast_state: AsyncMutex<crate::screencast::ScreencastState>,
+  /// Selectors that received blind secret or TOTP fills on this document;
+  /// automatically masked during `page.screenshot(...)` when `auto_mask_secrets`
+  /// is enabled.
+  secret_filled_selectors: Mutex<Vec<String>>,
+  /// Auto-mask mode for screenshots: `0 = Auto` (enabled when secrets were
+  /// filled), `1 = Enabled`, `2 = Disabled`.
+  auto_mask_secrets: std::sync::atomic::AtomicU8,
+  /// Optional runtime self-healing hook (invoked strictly on locator
+  /// interaction misses, never on assertions).
+  heal_hook: Mutex<Option<Arc<dyn crate::heal::HealHook>>>,
+  /// Relaxed fast-path flag so locator actions pay zero overhead when no
+  /// [`crate::heal::HealHook`] is attached.
+  has_heal_hook: std::sync::atomic::AtomicBool,
 }
 
 fn aria_snapshot_params(opts: &crate::options::AriaSnapshotOptions) -> serde_json::Value {
@@ -153,6 +171,10 @@ impl Page {
       locator_handlers: crate::locator_handler::LocatorHandlerRegistry::default(),
       coverage_state: AsyncMutex::new(crate::coverage::CoverageState::default()),
       screencast_state: AsyncMutex::new(crate::screencast::ScreencastState::default()),
+      secret_filled_selectors: Mutex::new(Vec::new()),
+      auto_mask_secrets: std::sync::atomic::AtomicU8::new(0),
+      heal_hook: Mutex::new(None),
+      has_heal_hook: std::sync::atomic::AtomicBool::new(false),
     });
     // Wire the backend's weak back-reference before the frame cache
     // starts seeding — the file-chooser listener (spawned in
@@ -186,6 +208,10 @@ impl Page {
       locator_handlers: crate::locator_handler::LocatorHandlerRegistry::default(),
       coverage_state: AsyncMutex::new(crate::coverage::CoverageState::default()),
       screencast_state: AsyncMutex::new(crate::screencast::ScreencastState::default()),
+      secret_filled_selectors: Mutex::new(Vec::new()),
+      auto_mask_secrets: std::sync::atomic::AtomicU8::new(0),
+      heal_hook: Mutex::new(None),
+      has_heal_hook: std::sync::atomic::AtomicBool::new(false),
     });
     page.inner.set_page_backref(Arc::downgrade(&page));
     page.seed_frame_cache();
@@ -655,6 +681,128 @@ impl Page {
     self
       .strict_selectors
       .store(strict, std::sync::atomic::Ordering::Relaxed);
+  }
+
+  // ── Secret masking, ActionGate & HealHook state ─────────────────────────
+
+  /// Record a selector that received a blind secret or TOTP fill on this page
+  /// so subsequent screenshots automatically mask it.
+  pub fn record_secret_filled_selector(&self, selector: &str) {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+      return;
+    }
+    let mut guard = self
+      .secret_filled_selectors
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !guard.iter().any(|existing| existing == trimmed) {
+      guard.push(trimmed.to_owned());
+    }
+  }
+
+  /// Snapshot of selectors that received blind secret or TOTP fills on the
+  /// current document.
+  #[must_use]
+  pub fn secret_filled_selectors(&self) -> Vec<String> {
+    self
+      .secret_filled_selectors
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .clone()
+  }
+
+  /// Clear tracked secret-filled selectors (called automatically on
+  /// cross-document navigation).
+  pub fn clear_secret_filled_selectors(&self) {
+    self
+      .secret_filled_selectors
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .clear();
+  }
+
+  /// Enable or disable automatic masking of `<input type="password">` and
+  /// secret-filled selectors during `page.screenshot(...)`.
+  pub fn set_auto_mask_secrets(&self, enabled: bool) {
+    self
+      .auto_mask_secrets
+      .store(if enabled { 1 } else { 2 }, Ordering::Relaxed);
+  }
+
+  /// Whether automatic secret screenshot masking is currently active on this
+  /// page (`true` when explicitly enabled, when `ScopedSecretStore` is active
+  /// on the context, or after any secret/TOTP fill unless explicitly disabled).
+  #[must_use]
+  pub fn auto_mask_secrets(&self) -> bool {
+    match self.auto_mask_secrets.load(Ordering::Relaxed) {
+      1 => true,
+      2 => false,
+      _ => !self
+        .secret_filled_selectors
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_empty(),
+    }
+  }
+
+  /// Compute the automatic secret mask selectors (`input[type="password"]` plus
+  /// all [`Self::secret_filled_selectors`]) for a screenshot capture.
+  #[must_use]
+  pub fn effective_secret_mask_selectors(&self, override_flag: Option<bool>) -> Vec<String> {
+    let enabled = override_flag.unwrap_or_else(|| self.auto_mask_secrets());
+    if !enabled {
+      return Vec::new();
+    }
+    let mut selectors = vec!["input[type=\"password\"]".to_owned()];
+    for sel in self.secret_filled_selectors() {
+      if !selectors.iter().any(|existing| existing == &sel) {
+        selectors.push(sel);
+      }
+    }
+    selectors
+  }
+
+  /// Attach or clear a runtime [`crate::heal::HealHook`] on this page.
+  pub fn set_heal_hook(&self, hook: Option<Arc<dyn crate::heal::HealHook>>) {
+    let has_hook = hook.is_some();
+    *self.heal_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    self.has_heal_hook.store(has_hook, Ordering::Relaxed);
+  }
+
+  /// Lock-free check for whether a runtime [`crate::heal::HealHook`] is active.
+  #[must_use]
+  pub fn has_heal_hook(&self) -> bool {
+    self.has_heal_hook.load(Ordering::Relaxed)
+  }
+
+  /// Retrieve the active runtime [`crate::heal::HealHook`], if any.
+  #[must_use]
+  pub fn heal_hook(&self) -> Option<Arc<dyn crate::heal::HealHook>> {
+    if !self.has_heal_hook() {
+      return None;
+    }
+    self
+      .heal_hook
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .clone()
+  }
+
+  /// Retrieve the owning context's [`crate::action_gate::ActionGate`], if any.
+  pub async fn action_gate(&self) -> Option<Arc<dyn crate::action_gate::ActionGate>> {
+    match self.context_ref.as_ref() {
+      Some(ctx) => ctx.action_gate().await,
+      None => None,
+    }
+  }
+
+  /// Retrieve the owning context's [`crate::navigation_policy::NavigationPolicy`], if any.
+  pub async fn navigation_policy(&self) -> Option<crate::navigation_policy::NavigationPolicy> {
+    match self.context_ref.as_ref() {
+      Some(ctx) => ctx.navigation_policy().await,
+      None => None,
+    }
   }
 
   // ── Lifecycle ───────────────────────────────────────────────────────────

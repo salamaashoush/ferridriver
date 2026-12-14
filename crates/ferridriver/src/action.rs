@@ -465,6 +465,7 @@ action_options!(crate::options::ScreenshotOptions {
   opt scale: crate::options::ScreenshotScale,
   opt style: String,
   ms timeout: u64,
+  opt auto_mask_secrets: bool,
 });
 
 action_options!(crate::options::PdfOptions {
@@ -592,6 +593,11 @@ action_options!(crate::options::BrowserContextOptions {
   opt timezone_id: String,
   opt user_agent: String,
   raw viewport: crate::options::ViewportOption,
+  opt navigation_policy: crate::navigation_policy::NavigationPolicy,
+  opt scoped_secrets: std::sync::Arc<crate::secret_fill::ScopedSecretStore>,
+  opt auto_mask_secrets: bool,
+  opt action_gate: std::sync::Arc<dyn crate::action_gate::ActionGate>,
+  opt heal_hook: std::sync::Arc<dyn crate::heal::HealHook>,
 });
 
 /// Playwright's `APIRequestContext` per-request options as setters.

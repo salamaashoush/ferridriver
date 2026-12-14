@@ -49,6 +49,14 @@ impl Page {
     } else {
       resolved
     };
+    // Enforce context-level NavigationPolicy fail-closed BEFORE the browser
+    // touches the URL (covers `page.goto` directly, `run_script`, and MCP).
+    if let Some(policy) = self.navigation_policy().await {
+      policy
+        .check_url_async(&resolved)
+        .await
+        .map_err(crate::error::FerriError::from)?;
+    }
     let parsed_url = reqwest::Url::parse(&resolved)
       .map_err(|error| crate::error::FerriError::invalid_argument("url", error.to_string()))?;
     // A URL carrying embedded credentials (`https://user:pass@host`) populates
@@ -87,6 +95,7 @@ impl Page {
     // navigations (fragment-only, `Response` = None) keep their window.
     if matches!(result, Ok(Some(_))) {
       self.raise_observed_nav_marks(pre_nav);
+      self.clear_secret_filled_selectors();
     }
     // BiDi subframe seeding: WebDriver BiDi's `browsingContext.contextCreated`
     // fires asynchronously for child iframes after `browsingContext.navigate`

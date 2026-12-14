@@ -122,6 +122,8 @@ pub struct Worker {
   /// Contexts pre-created for this worker's upcoming tests. Shared by
   /// every test the worker runs; drained when the worker exits.
   pool: Arc<crate::context_pool::ContextPool>,
+  /// Optional runtime self-healing hook propagated onto test browser contexts.
+  heal_hook: Option<Arc<dyn ferridriver::heal::HealHook>>,
 }
 
 impl Worker {
@@ -136,7 +138,16 @@ impl Worker {
       live_traces,
       run_ignored: false,
       pool,
+      heal_hook: None,
     }
+  }
+
+  /// Attach an optional runtime [`ferridriver::heal::HealHook`] to contexts
+  /// opened by this worker.
+  #[must_use]
+  pub(crate) fn with_heal_hook(mut self, hook: Option<Arc<dyn ferridriver::heal::HealHook>>) -> Self {
+    self.heal_hook = hook;
+    self
   }
 
   /// Run tests marked `skip` / `fixme` rather than skipping them
@@ -643,6 +654,7 @@ impl Worker {
         None,
         Arc::clone(&self.pool),
         false,
+        self.heal_hook.clone(),
       ));
       // Use `child_overlay` so suite-specific browser/context/page stay local
       // to the suite while custom worker fixtures delegate to `custom_pool`
@@ -847,6 +859,7 @@ impl Worker {
       trace_spec,
       Arc::clone(&self.pool),
       test.fixture_requests.iter().any(|f| f == "page"),
+      self.heal_hook.clone(),
     ));
     let test_pool = custom_pool.child_with_defs(build_test_fixture_defs(&resources), FixtureScope::Test);
     test_pool.inject("test_info", Arc::clone(&test_info));

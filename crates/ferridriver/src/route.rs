@@ -148,6 +148,22 @@ impl FulfillResponse {
     self
   }
 
+  /// Construct a response from explicit status, headers, and body bytes.
+  /// Useful for HTTP mock adapters (such as `ferrimock`).
+  #[must_use]
+  pub fn from_parts(status: i32, headers: Vec<(String, String)>, body: Vec<u8>) -> Self {
+    let content_type = headers
+      .iter()
+      .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+      .map(|(_, v)| v.clone());
+    Self {
+      status,
+      headers,
+      body,
+      content_type,
+    }
+  }
+
   /// Effective response headers, appending `content-type` when `content_type`
   /// is set and no `content-type` header (case-insensitive) is already present.
   #[must_use]
@@ -273,6 +289,27 @@ pub struct RouteFetchOptions {
 }
 
 impl InterceptedRequest {
+  /// Look up a request header value case-insensitively.
+  #[must_use]
+  pub fn header(&self, name: &str) -> Option<&str> {
+    if let Some(v) = self.headers.get(name) {
+      return Some(v.as_str());
+    }
+    self
+      .headers
+      .iter()
+      .find(|(k, _)| k.eq_ignore_ascii_case(name))
+      .map(|(_, v)| v.as_str())
+  }
+
+  /// Extract the RFC 6454 origin of [`Self::url`], if parseable and non-opaque.
+  #[must_use]
+  pub fn origin(&self) -> Option<String> {
+    let parsed = url::Url::parse(self.url.trim()).ok()?;
+    let origin = parsed.origin().ascii_serialization();
+    (origin != "null" && !origin.is_empty()).then_some(origin)
+  }
+
   /// Send this request, with `options` layered over it, through
   /// `client`, which for a route is its context's request client: its
   /// cookies and defaults apply, as Playwright's `_innerFetch` applies
@@ -486,12 +523,55 @@ impl Drop for Route {
 /// Must be Send + Sync since it's called from async tasks.
 pub type RouteHandler = std::sync::Arc<dyn Fn(Route) + Send + Sync>;
 
+/// Async request adapter trait for external HTTP mock / proxy engines (such as
+/// `ferrimock`) that want to plug directly into `page.route` / `context.route`.
+///
+/// Returning `Some(action)` resolves the intercepted request with that
+/// [`RouteAction`]; returning `None` falls back to the next matching route
+/// handler (or continues unmodified).
+pub trait AsyncRouteAdapter: Send + Sync {
+  fn handle<'a>(&'a self, request: &'a InterceptedRequest) -> futures::future::BoxFuture<'a, Option<RouteAction>>;
+}
+
+/// Adapt an [`AsyncRouteAdapter`] into a [`RouteHandler`] suitable for
+/// [`crate::Page::route`] or [`crate::ContextRef::route`].
+#[must_use]
+pub fn route_handler_from_adapter(adapter: std::sync::Arc<dyn AsyncRouteAdapter>) -> RouteHandler {
+  std::sync::Arc::new(move |route: Route| {
+    let adapter = std::sync::Arc::clone(&adapter);
+    match tokio::runtime::Handle::try_current() {
+      Ok(handle) => {
+        handle.spawn(async move {
+          let req = route.request().clone();
+          match adapter.handle(&req).await {
+            Some(RouteAction::Fulfill(resp)) => route.fulfill(resp),
+            Some(RouteAction::Continue(overrides)) => route.continue_route(overrides),
+            Some(RouteAction::Abort(reason)) => route.abort(Some(&reason)),
+            Some(RouteAction::Fallback(overrides)) => route.fallback(overrides),
+            Some(RouteAction::PredicateRejected) => route.reject_as_unmatched(),
+            None => route.fallback(ContinueOverrides::default()),
+          }
+        });
+      },
+      Err(_) => {
+        route.fallback(ContinueOverrides::default());
+      },
+    }
+  })
+}
+
 /// Which registration surface a route came from. Playwright keeps page
 /// routes (`page._routes`) and context routes (`context._routes`) in
 /// separate lists — page routes are consulted first, and
 /// `page.unrouteAll` / `context.unrouteAll` each clear only their own
 /// scope. ferridriver stores both in the page's single route list, so
 /// the scope tag preserves those semantics.
+///
+/// Internal security/egress routes ([`Self::InternalGuard`] and
+/// [`Self::InternalEgress`]) are attached automatically by
+/// `BrowserContextOptions` (`navigation_policy`, `action_gate`,
+/// `web_bot_auth`, `scoped_secrets` header bindings) and are immune to user
+/// `unroute` / `unrouteAll` calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteScope {
   /// Registered via `page.route` / `page.routeFromHAR`.
@@ -499,6 +579,22 @@ pub enum RouteScope {
   /// Registered via `context.route` / `context.routeFromHAR` and fanned
   /// out to every page of the context.
   Context,
+  /// Pre-route security guard (navigation policy, out-of-band `ActionGate`)
+  /// executed before any user route handler.
+  InternalGuard,
+  /// Post-route egress transformer (RFC 9421 Web Bot Auth signing, blind
+  /// secret header injection, post-rewrite policy verification) executed only
+  /// on requests continuing to the network, never exposed to user routes.
+  InternalEgress,
+}
+
+impl RouteScope {
+  /// Whether this scope belongs to internal `BrowserContext` enforcement and
+  /// must never be cleared by user `unroute` / `unrouteAll` calls.
+  #[must_use]
+  pub const fn is_internal(self) -> bool {
+    matches!(self, Self::InternalGuard | Self::InternalEgress)
+  }
 }
 
 /// A registered route: URL matcher + handler.
@@ -550,6 +646,20 @@ impl RegisteredRoute {
   #[must_use]
   pub fn context_scoped(matcher: crate::url_matcher::UrlMatcher, handler: RouteHandler, times: Option<u32>) -> Self {
     Self::scoped(matcher, handler, times, RouteScope::Context)
+  }
+
+  /// Build an internal pre-route guard registration (unlimited lifetime,
+  /// immune to user `unroute` / `unrouteAll`).
+  #[must_use]
+  pub fn internal_guard(matcher: crate::url_matcher::UrlMatcher, handler: RouteHandler) -> Self {
+    Self::scoped(matcher, handler, None, RouteScope::InternalGuard)
+  }
+
+  /// Build an internal post-route egress transformer registration (runs only
+  /// when continuing to the network, immune to user `unroute` / `unrouteAll`).
+  #[must_use]
+  pub fn internal_egress(matcher: crate::url_matcher::UrlMatcher, handler: RouteHandler) -> Self {
+    Self::scoped(matcher, handler, None, RouteScope::InternalEgress)
   }
 
   fn scoped(
@@ -686,40 +796,86 @@ fn apply_overrides(request: &mut InterceptedRequest, overrides: &ContinueOverrid
   }
 }
 
+fn take_next_internal_handler(
+  routes: &[RegisteredRoute],
+  scope: RouteScope,
+  url: &str,
+  tried: &[usize],
+) -> Option<PickedRoute> {
+  let (idx, route) = routes
+    .iter()
+    .enumerate()
+    .find(|(_, r)| r.scope == scope && r.live() && !tried.contains(&r.handler_id()) && r.matcher.matches(url))?;
+  Some(PickedRoute {
+    handler: std::sync::Arc::clone(&route.handler),
+    client: route.client.clone(),
+    id: route.handler_id(),
+    index: idx,
+    budget: None,
+    removed: None,
+  })
+}
+
 /// Drive the full handler chain for one intercepted request and return
 /// the terminal action to execute against the wire. Mirrors Playwright's
-/// `Page._onRoute` → `BrowserContext._onRoute` walk:
+/// `Page._onRoute` → `BrowserContext._onRoute` walk, bracketed by internal
+/// context-level security/egress hooks:
 ///
-/// * handlers run in precedence order (page scope before context scope,
-///   newest first within each);
-/// * a handler's `times` budget is consumed when it is invoked, even if
-///   it falls back — but NOT when its JS URL predicate reports the
-///   request as unmatched ([`Route::reject_as_unmatched`]), which
-///   refunds the unit like Playwright's match-before-`willExpire`;
-/// * `route.fallback(overrides)` mutates the request the next handler
-///   observes (including re-matching against an overridden URL) and
-///   accumulates into the final continue;
-/// * when no handler claims the request, it continues with all
-///   accumulated fallback overrides applied;
-/// * a terminal `continue` merges its own overrides over the accumulated
-///   fallback overrides.
-///
-/// Shared by every backend's interception loop so precedence, `times`,
-/// and fallback semantics are identical everywhere.
+/// 1. [`RouteScope::InternalGuard`] handlers run first in registration order
+///    (navigation policy, out-of-band `ActionGate`). An `Abort` or `Fulfill`
+///    terminates immediately before any user route sees the request.
+/// 2. User handlers run in Playwright precedence order (`Page` before
+///    `Context`, newest first within each), with full `times` and `fallback`
+///    semantics.
+/// 3. [`RouteScope::InternalEgress`] handlers run in registration order **only**
+///    when the user phase yields `RouteAction::Continue` — operating against the
+///    final effective `(url, method, headers)` so RFC 9421 signing, blind secret
+///    headers, and post-rewrite navigation checks never leak to user route
+///    handlers or mocked fulfillments.
 pub async fn run_route_chain(
   routes: &tokio::sync::RwLock<Vec<RegisteredRoute>>,
   mut request: InterceptedRequest,
 ) -> RouteAction {
   request.url = crate::network::without_fragment(request.url);
   let mut accumulated = ContinueOverrides::default();
-  let mut tried: Vec<usize> = Vec::new();
+
+  // Phase 1: internal pre-route security guards (registration order).
+  let mut tried_guards: Vec<usize> = Vec::new();
   loop {
+    let picked = {
+      let guard = routes.read().await;
+      take_next_internal_handler(&guard, RouteScope::InternalGuard, &request.url, &tried_guards)
+    };
+    let Some(picked) = picked else {
+      break;
+    };
+    tried_guards.push(picked.id);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut route = Route::new(request.clone(), tx);
+    route.client = picked.client.clone();
+    (picked.handler)(route);
+    let action = rx
+      .await
+      .unwrap_or_else(|_| RouteAction::Abort("blockedbyclient".to_owned()));
+    match action {
+      RouteAction::Fallback(overrides) | RouteAction::Continue(overrides) => {
+        apply_overrides(&mut request, &overrides);
+        accumulated = merge_overrides(&accumulated, overrides);
+      },
+      RouteAction::PredicateRejected => {},
+      terminal @ (RouteAction::Abort(_) | RouteAction::Fulfill(_)) => return terminal,
+    }
+  }
+
+  // Phase 2: user page-scoped and context-scoped handlers.
+  let mut tried: Vec<usize> = Vec::new();
+  let final_continue = loop {
     let picked = {
       let mut guard = routes.write().await;
       take_next_handler(&mut guard, &request.url, &tried)
     };
     let Some(picked) = picked else {
-      return RouteAction::Continue(accumulated);
+      break accumulated;
     };
     tried.push(picked.id);
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -749,9 +905,40 @@ pub async fn run_route_chain(
         }
       },
       RouteAction::Continue(overrides) => {
-        return RouteAction::Continue(merge_overrides(&accumulated, overrides));
+        apply_overrides(&mut request, &overrides);
+        break merge_overrides(&accumulated, overrides);
       },
       terminal => return terminal,
+    }
+  };
+
+  // Phase 3: internal egress transformers (signing, blind credential headers,
+  // post-rewrite policy verification) — only on requests continuing to the wire.
+  let mut egress_overrides = final_continue;
+  let mut tried_egress: Vec<usize> = Vec::new();
+  loop {
+    let picked = {
+      let guard = routes.read().await;
+      take_next_internal_handler(&guard, RouteScope::InternalEgress, &request.url, &tried_egress)
+    };
+    let Some(picked) = picked else {
+      return RouteAction::Continue(egress_overrides);
+    };
+    tried_egress.push(picked.id);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut route = Route::new(request.clone(), tx);
+    route.client = picked.client.clone();
+    (picked.handler)(route);
+    let action = rx
+      .await
+      .unwrap_or_else(|_| RouteAction::Abort("blockedbyclient".to_owned()));
+    match action {
+      RouteAction::Fallback(overrides) | RouteAction::Continue(overrides) => {
+        apply_overrides(&mut request, &overrides);
+        egress_overrides = merge_overrides(&egress_overrides, overrides);
+      },
+      RouteAction::PredicateRejected => {},
+      terminal @ (RouteAction::Abort(_) | RouteAction::Fulfill(_)) => return terminal,
     }
   }
 }
@@ -1202,5 +1389,95 @@ mod tests {
       RouteAction::Abort(reason) => assert_eq!(reason, "failed"),
       other => panic!("expected Abort, got {other:?}"),
     }
+  }
+
+  #[tokio::test]
+  async fn internal_guard_runs_before_user_routes_and_egress_runs_only_on_continue() {
+    let user_saw_secret = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let user_saw_secret_clone = std::sync::Arc::clone(&user_saw_secret);
+
+    let egress: RouteHandler = std::sync::Arc::new(|route: Route| {
+      let mut hdrs: Vec<(String, String)> = route
+        .request()
+        .headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+      hdrs.push(("authorization".to_owned(), "Bearer blind-secret".to_owned()));
+      route.fallback(ContinueOverrides {
+        headers: Some(hdrs),
+        ..Default::default()
+      });
+    });
+
+    let user: RouteHandler = std::sync::Arc::new(move |route: Route| {
+      if route.request().header("authorization").is_some() {
+        user_saw_secret_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+      }
+      route.continue_default();
+    });
+
+    let routes = tokio::sync::RwLock::new(vec![
+      RegisteredRoute::new(any_matcher(), user, None),
+      RegisteredRoute::internal_egress(any_matcher(), egress),
+    ]);
+
+    let action = run_route_chain(&routes, sample_request()).await;
+    assert!(
+      !user_saw_secret.load(std::sync::atomic::Ordering::SeqCst),
+      "user route must NEVER observe internal egress secret headers"
+    );
+    match action {
+      RouteAction::Continue(overrides) => {
+        let hdrs = overrides.headers.expect("egress injected headers");
+        assert!(
+          hdrs
+            .iter()
+            .any(|(k, v)| k == "authorization" && v == "Bearer blind-secret")
+        );
+      },
+      other => panic!("expected Continue, got {other:?}"),
+    }
+
+    // InternalGuard abort takes precedence over user fulfill.
+    let guard_abort: RouteHandler = std::sync::Arc::new(|route: Route| {
+      route.abort(Some("blockedbyclient"));
+    });
+    let blocked_routes = tokio::sync::RwLock::new(vec![
+      RegisteredRoute::new(any_matcher(), fulfill_with_body("bypassed"), None),
+      RegisteredRoute::internal_guard(any_matcher(), guard_abort),
+    ]);
+    let blocked = run_route_chain(&blocked_routes, sample_request()).await;
+    assert!(matches!(blocked, RouteAction::Abort(ref r) if r == "blockedbyclient"));
+  }
+
+  #[tokio::test]
+  async fn async_route_adapter_bridges_mock_responses_and_fallbacks() {
+    struct MockAdapter;
+    impl AsyncRouteAdapter for MockAdapter {
+      fn handle<'a>(&'a self, request: &'a InterceptedRequest) -> futures::future::BoxFuture<'a, Option<RouteAction>> {
+        Box::pin(async move {
+          if request.url.ends_with("/api") {
+            Some(RouteAction::Fulfill(FulfillResponse::from_parts(
+              200,
+              vec![("content-type".to_owned(), "application/json".to_owned())],
+              br#"{"mocked":true}"#.to_vec(),
+            )))
+          } else {
+            None
+          }
+        })
+      }
+    }
+
+    let handler = route_handler_from_adapter(std::sync::Arc::new(MockAdapter));
+    let routes = tokio::sync::RwLock::new(vec![RegisteredRoute::new(any_matcher(), handler, None)]);
+    let action = run_route_chain(&routes, sample_request()).await;
+    assert_eq!(fulfilled_body(&action), r#"{"mocked":true}"#);
+
+    let mut other_req = sample_request();
+    other_req.url = "https://example.com/other".to_owned();
+    let fallback_action = run_route_chain(&routes, other_req).await;
+    assert!(matches!(fallback_action, RouteAction::Continue(_)));
   }
 }

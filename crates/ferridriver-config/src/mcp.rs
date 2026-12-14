@@ -88,6 +88,11 @@ pub struct McpConfig {
   /// under `sandbox = "strict"`, `false` otherwise.
   #[serde(alias = "confirm_consequential")]
   pub confirm_consequential: Option<bool>,
+  /// When `true`, consequential confirmation challenges never echo
+  /// `confirmationToken` back into the LLM's `CallToolResult` (approvals must
+  /// be delivered out-of-band). Defaults to `false`.
+  #[serde(alias = "confirm_out_of_band_only")]
+  pub confirm_out_of_band_only: Option<bool>,
 
   // -- runtime fields (not deserialized) --
   /// Cached command outputs (populated at runtime).
@@ -247,11 +252,13 @@ impl McpConfig {
       })?),
       None => None,
     };
+    let navigation_policy = self.navigation_policy();
     if device.is_none()
       && section.device_scale_factor.is_none()
       && section.is_mobile.is_none()
       && section.has_touch.is_none()
       && section.user_agent.is_none()
+      && navigation_policy.is_none()
     {
       return Ok(None);
     }
@@ -279,6 +286,7 @@ impl McpConfig {
         .user_agent
         .clone()
         .or_else(|| device.map(|device| device.user_agent.to_string())),
+      navigation_policy,
       ..Default::default()
     }))
   }
@@ -543,6 +551,13 @@ impl McpConfig {
   #[must_use]
   pub fn confirm_consequential(&self) -> bool {
     self.confirm_consequential.unwrap_or_else(|| self.strict_sandbox())
+  }
+
+  /// Whether consequential confirmation challenges omit `confirmationToken`
+  /// from tool results so approvals must occur out-of-band.
+  #[must_use]
+  pub fn confirm_out_of_band_only(&self) -> bool {
+    self.confirm_out_of_band_only.unwrap_or(false)
   }
 
   /// Effective browser navigation egress policy (`[mcp.browser.policy]`

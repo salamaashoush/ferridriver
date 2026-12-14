@@ -677,7 +677,34 @@ impl Browser {
 
   /// Record the options a context starts with, where its pages read
   /// them as they open.
-  fn seed_context_options(&self, ctx: &ContextRef, opts: crate::options::BrowserContextOptions) {
+  fn seed_context_options(&self, ctx: &ContextRef, mut opts: crate::options::BrowserContextOptions) {
+    // Inherit security/policy boundaries from browser-level context defaults so
+    // an inner `browser.newContext()` inside a policy-governed host (e.g. MCP
+    // `run_script`) can never escape the operator's navigation policy, action
+    // gate, or scoped secrets store.
+    if let Some(defaults) = self
+      .inner
+      .context_defaults
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .as_ref()
+    {
+      if opts.navigation_policy.is_none() {
+        opts.navigation_policy.clone_from(&defaults.navigation_policy);
+      }
+      if opts.action_gate.is_none() {
+        opts.action_gate.clone_from(&defaults.action_gate);
+      }
+      if opts.scoped_secrets.is_none() {
+        opts.scoped_secrets.clone_from(&defaults.scoped_secrets);
+      }
+      if opts.auto_mask_secrets.is_none() {
+        opts.auto_mask_secrets = defaults.auto_mask_secrets;
+      }
+      if opts.heal_hook.is_none() {
+        opts.heal_hook.clone_from(&defaults.heal_hook);
+      }
+    }
     let composite = ctx.key.to_composite();
     if let Some(ref attr) = opts.test_id_attribute {
       ctx.set_test_id_attribute(attr.clone());

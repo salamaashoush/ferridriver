@@ -891,9 +891,34 @@ pub struct BrowserContextOptions {
   /// Optional RFC 9421 Web Bot Auth configuration for signing outbound
   /// requests to allowlisted origins.
   pub web_bot_auth: Option<Box<crate::web_bot_auth::WebBotAuthConfig>>,
+  /// Optional egress navigation policy enforced at the `BrowserContext`
+  /// boundary (`Page::goto`, redirects, clicks, iframes, and subresources).
+  pub navigation_policy: Option<crate::navigation_policy::NavigationPolicy>,
+  /// Optional host-side origin-scoped secret store (enables blind secret/TOTP
+  /// fill, egress network credential header bindings, and auto-masked
+  /// screenshots by default).
+  pub scoped_secrets: Option<std::sync::Arc<crate::secret_fill::ScopedSecretStore>>,
+  /// Automatically mask `<input type="password">` and secret-filled selectors
+  /// during `page.screenshot(...)`. `None` defaults to `true` when
+  /// [`Self::scoped_secrets`] is active and non-empty, `false` otherwise.
+  pub auto_mask_secrets: Option<bool>,
+  /// Optional out-of-band consequential action gate intercepting mutating HTTP
+  /// requests, form submissions, and consequential `WebMCP` calls.
+  pub action_gate: Option<std::sync::Arc<dyn crate::action_gate::ActionGate>>,
+  /// Optional runtime self-healing hook invoked strictly on locator
+  /// interaction misses (never on assertions).
+  pub heal_hook: Option<std::sync::Arc<dyn crate::heal::HealHook>>,
 }
 
 impl BrowserContextOptions {
+  /// Effective `auto_mask_secrets` setting: explicit override when set, else
+  /// `true` whenever a non-empty [`Self::scoped_secrets`] store is attached.
+  #[must_use]
+  pub fn effective_auto_mask_secrets(&self) -> bool {
+    self
+      .auto_mask_secrets
+      .unwrap_or_else(|| self.scoped_secrets.as_ref().is_some_and(|s| !s.is_empty()))
+  }
   /// Resolve [`Self::viewport`] to the [`ViewportConfig`] a freshly
   /// opened page should be emulated with. Returns `None` when the
   /// caller passed `viewport: null` — the page inherits the backend's
@@ -988,6 +1013,14 @@ impl BrowserContextOptions {
         ref own => own.clone(),
       },
       web_bot_auth: self.web_bot_auth.clone().or_else(|| base.web_bot_auth.clone()),
+      navigation_policy: self
+        .navigation_policy
+        .clone()
+        .or_else(|| base.navigation_policy.clone()),
+      scoped_secrets: self.scoped_secrets.clone().or_else(|| base.scoped_secrets.clone()),
+      auto_mask_secrets: self.auto_mask_secrets.or(base.auto_mask_secrets),
+      action_gate: self.action_gate.clone().or_else(|| base.action_gate.clone()),
+      heal_hook: self.heal_hook.clone().or_else(|| base.heal_hook.clone()),
     }
   }
 

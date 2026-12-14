@@ -43,6 +43,7 @@ pub(super) struct TestBrowserResources {
   /// with either way. A test that wants only `context` must not be handed
   /// a page it never opened, so it takes the un-pooled path.
   wants_page: bool,
+  heal_hook: Option<Arc<dyn ferridriver::heal::HealHook>>,
 }
 
 /// Per-test trace recording request: tracing starts the moment the
@@ -112,6 +113,7 @@ impl TestBrowserResources {
     trace: Option<TraceSpec>,
     pool: Arc<crate::context_pool::ContextPool>,
     wants_page: bool,
+    heal_hook: Option<Arc<dyn ferridriver::heal::HealHook>>,
   ) -> Self {
     Self {
       handle,
@@ -122,7 +124,20 @@ impl TestBrowserResources {
       trace,
       pool,
       wants_page,
+      heal_hook,
     }
+  }
+
+  fn context_options(
+    &self,
+    effective: &EffectiveContextConfig,
+    backend: ferridriver::backend::BackendKind,
+  ) -> ferridriver::options::BrowserContextOptions {
+    let mut opts = build_context_options(effective, &self.output_dir, backend);
+    if opts.heal_hook.is_none() {
+      opts.heal_hook.clone_from(&self.heal_hook);
+    }
+    opts
   }
 
   pub(super) fn set_base_url_override(&self, url: String) {
@@ -160,7 +175,7 @@ impl TestBrowserResources {
     }
     let backend = browser.backend_kind();
     let effective = self.effective_config();
-    let opts = build_context_options(&effective, &self.output_dir, backend);
+    let opts = self.context_options(&effective, backend);
     let key = effective.pool_key(backend);
     Some(Box::pin(self.pool.acquire(browser, &key, &opts, backend)).await)
   }
@@ -171,7 +186,7 @@ impl TestBrowserResources {
   pub(super) async fn browser(&self) -> ferridriver::error::Result<Arc<ferridriver::Browser>> {
     let browser = self.handle.get().await?;
     let effective = self.effective_config();
-    let opts = build_context_options(&effective, &self.output_dir, browser.backend_kind());
+    let opts = self.context_options(&effective, browser.backend_kind());
     Ok(Arc::new(browser.inheriting_context_options(opts)))
   }
 
@@ -265,7 +280,7 @@ impl TestBrowserResources {
           return Ok(ctx);
         }
         let effective = self.effective_config();
-        let opts = build_context_options(&effective, &self.output_dir, browser.backend_kind());
+        let opts = self.context_options(&effective, browser.backend_kind());
         let (ctx, page) = new_test_context(&browser, opts).await?;
         let ctx = Arc::new(ctx);
         self.adopt_context(&ctx).await;
@@ -311,7 +326,7 @@ impl TestBrowserResources {
           return Ok(page);
         }
         let effective = self.effective_config();
-        let opts = build_context_options(&effective, &self.output_dir, backend);
+        let opts = self.context_options(&effective, backend);
         let (ctx, page) = new_test_context(&browser, opts.clone()).await?;
         let ctx = Arc::new(ctx);
         self.adopt_context(&ctx).await;

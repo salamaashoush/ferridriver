@@ -694,7 +694,7 @@ impl JsBrowserContextOptions {
       timezone_id: self.timezone_id,
       user_agent: self.user_agent,
       viewport,
-      web_bot_auth: None,
+      ..fo::BrowserContextOptions::default()
     }
   }
 }

@@ -7,9 +7,11 @@
 //! in [`std::fmt::Debug`] output, and always registered with [`Secrets`] for
 //! output redaction.
 
+use std::borrow::Cow;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
+use arc_swap::ArcSwap;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -18,6 +20,8 @@ use crate::Page;
 use crate::error::FerriError;
 use crate::protocol::{SerializedArgument, result_to_serde};
 use crate::response::Secrets;
+use crate::route::{ContinueOverrides, RegisteredRoute, RouteHandler};
+use crate::url_matcher::UrlMatcher;
 
 /// Public metadata for one configured scoped secret (never contains the value).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,13 +95,122 @@ impl fmt::Debug for ScopedSecretEntry {
   }
 }
 
-/// Host-side store mapping secret names to their plaintext values and allowed
-/// origin patterns.
+/// Origin-scoped network credential header binding injected strictly at the
+/// `BrowserContext` egress route boundary ([`crate::route::RouteScope::InternalEgress`]).
+///
+/// Never visible to page JavaScript, `QuickJS` scripts, or user route handlers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SecretHeaderBinding {
+  /// Allowed RFC 6454 origin patterns (e.g. `"https://api.example.com"`,
+  /// `"https://*.example.com"`). Empty matches nothing (fail-closed).
+  pub origins: Vec<String>,
+  /// Optional URL path prefix (e.g. `"/api/v1"`). When `Some`, request path
+  /// must match on a path-segment boundary.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub path_prefix: Option<String>,
+  /// Optional HTTP method allowlist (case-insensitive, e.g. `["GET", "POST"]`).
+  /// Empty allows all methods.
+  #[serde(default)]
+  pub methods: Vec<String>,
+  /// HTTP header name to inject (e.g. `"Authorization"`, `"X-API-Key"`).
+  pub header_name: String,
+  /// Optional literal prefix prepended to the secret value (e.g. `"Bearer "`).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub prefix: Option<String>,
+  /// Name of the secret inside [`ScopedSecretStore`] whose plaintext value is
+  /// injected into [`Self::header_name`].
+  pub secret_name: String,
+}
+
+impl SecretHeaderBinding {
+  /// Returns `true` when `url` and `method` satisfy this binding's origin,
+  /// optional path-prefix, and optional HTTP method rules.
+  #[must_use]
+  pub fn matches(&self, url: &str, method: &str) -> bool {
+    let header = self.header_name.trim();
+    if header.is_empty() || header.contains(['\r', '\n', '\0']) {
+      return false;
+    }
+    if self.origins.is_empty() {
+      return false;
+    }
+    let Some(origin) = parse_origin(url) else {
+      return false;
+    };
+    if !self.origins.iter().any(|pat| origin_matches(&origin, pat)) {
+      return false;
+    }
+    if !self.methods.is_empty() && !self.methods.iter().any(|m| m.eq_ignore_ascii_case(method.trim())) {
+      return false;
+    }
+    if let Some(prefix) = self.path_prefix.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+      let Ok(parsed) = Url::parse(url.trim()) else {
+        return false;
+      };
+      let req_path = if parsed.path().is_empty() { "/" } else { parsed.path() };
+      if !path_matches_prefix(req_path, prefix) {
+        return false;
+      }
+    }
+    true
+  }
+}
+
+fn path_matches_prefix(req_path: &str, prefix: &str) -> bool {
+  if prefix == "/" {
+    return true;
+  }
+  if prefix.ends_with('/') {
+    return req_path.starts_with(prefix);
+  }
+  req_path == prefix || req_path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Host-side store mapping secret names to their plaintext values, allowed
+/// origin patterns, network header bindings, and dynamically generated
+/// ephemeral redactions (such as 6-digit TOTP codes).
 ///
 /// [`fmt::Debug`] is implemented manually to redact every secret value.
-#[derive(Clone, Default)]
 pub struct ScopedSecretStore {
   entries: FxHashMap<String, ScopedSecretEntry>,
+  header_bindings: Vec<SecretHeaderBinding>,
+  /// Dynamic secrets generated during a session (e.g. TOTP codes from
+  /// [`fill_totp`]), immediately reflected in [`Self::redact`] /
+  /// [`Self::redact_json`] / [`Self::to_redactor`].
+  ephemeral_redactions: Arc<RwLock<Vec<(String, String)>>>,
+  /// Wait-free cached redactor combining static `entries` and
+  /// `ephemeral_redactions`.
+  live_redactor: Arc<ArcSwap<Secrets>>,
+}
+
+impl Default for ScopedSecretStore {
+  fn default() -> Self {
+    Self {
+      entries: FxHashMap::default(),
+      header_bindings: Vec::new(),
+      ephemeral_redactions: Arc::new(RwLock::new(Vec::new())),
+      live_redactor: Arc::new(ArcSwap::from_pointee(Secrets::default())),
+    }
+  }
+}
+
+impl Clone for ScopedSecretStore {
+  fn clone(&self) -> Self {
+    let ephemeral = self
+      .ephemeral_redactions
+      .read()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .clone();
+    let store = Self {
+      entries: self.entries.clone(),
+      header_bindings: self.header_bindings.clone(),
+      ephemeral_redactions: Arc::new(RwLock::new(ephemeral)),
+      live_redactor: Arc::new(ArcSwap::from_pointee(Secrets::default())),
+    };
+    store.rebuild_redactor();
+    store
+  }
 }
 
 impl fmt::Debug for ScopedSecretStore {
@@ -121,6 +234,19 @@ impl ScopedSecretStore {
     Self::default()
   }
 
+  fn rebuild_redactor(&self) {
+    let ephemeral = self
+      .ephemeral_redactions
+      .read()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pairs = self
+      .entries
+      .iter()
+      .map(|(name, entry)| (name.clone(), entry.value.clone()))
+      .chain(ephemeral.iter().cloned());
+    self.live_redactor.store(Arc::new(Secrets::new(pairs)));
+  }
+
   /// Register a secret and the origin patterns permitted to receive it.
   ///
   /// Empty secret values are ignored so an unset environment variable cannot
@@ -132,6 +258,84 @@ impl ScopedSecretStore {
       return;
     }
     self.entries.insert(name, ScopedSecretEntry { value, origins });
+    self.rebuild_redactor();
+  }
+
+  /// Register an origin/path/method-scoped network credential header binding.
+  pub fn add_header_binding(&mut self, binding: SecretHeaderBinding) {
+    self.header_bindings.push(binding);
+  }
+
+  /// Configured network credential header bindings.
+  #[must_use]
+  pub fn header_bindings(&self) -> &[SecretHeaderBinding] {
+    &self.header_bindings
+  }
+
+  /// Record a dynamically generated secret (such as a live 6-digit TOTP code)
+  /// into this store's output redactor so it can never leak into logs, tool
+  /// outputs, or script return values.
+  pub fn register_ephemeral_redaction(&self, name: impl Into<String>, value: impl Into<String>) {
+    let name = name.into();
+    let value = value.into();
+    if name.is_empty() || value.is_empty() {
+      return;
+    }
+    {
+      let mut guard = self
+        .ephemeral_redactions
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      if !guard.iter().any(|(_, existing)| existing == &value) {
+        guard.push((name, value));
+      }
+    }
+    self.rebuild_redactor();
+  }
+
+  /// Redact all static and ephemeral secret values from `text`.
+  #[must_use]
+  pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
+    let redactor = self.live_redactor.load();
+    if redactor.is_empty() {
+      return Cow::Borrowed(text);
+    }
+    match redactor.redact(text) {
+      Cow::Borrowed(_) => Cow::Borrowed(text),
+      Cow::Owned(redacted) => Cow::Owned(redacted),
+    }
+  }
+
+  /// Redact all static and ephemeral secret values in a JSON document.
+  pub fn redact_json(&self, value: &mut serde_json::Value) {
+    let redactor = self.live_redactor.load();
+    if !redactor.is_empty() {
+      redactor.redact_json(value);
+    }
+  }
+
+  /// Resolve the blind credential `(header_name, header_value)` pairs that
+  /// should be injected for an outbound request to `(url, method)`.
+  ///
+  /// Both the binding's origin allowlist AND the referenced secret's own
+  /// origin allowlist must permit `url` (fail-closed).
+  #[must_use]
+  pub fn headers_for_request(&self, url: &str, method: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for binding in &self.header_bindings {
+      if !binding.matches(url, method) {
+        continue;
+      }
+      let Ok(entry) = self.entry_for_origin(&binding.secret_name, url) else {
+        continue;
+      };
+      let value = match binding.prefix.as_deref() {
+        Some(prefix) => format!("{prefix}{}", entry.value),
+        None => entry.value.clone(),
+      };
+      out.push((binding.header_name.trim().to_owned(), value));
+    }
+    out
   }
 
   /// Whether the store holds no secrets.
@@ -168,15 +372,49 @@ impl ScopedSecretStore {
     out
   }
 
-  /// Build a [`Secrets`] redactor covering every secret held in this store.
+  /// Build a [`Secrets`] redactor snapshot covering every static and ephemeral
+  /// secret currently held in this store.
   #[must_use]
   pub fn to_redactor(&self) -> Secrets {
-    Secrets::new(
-      self
-        .entries
-        .iter()
-        .map(|(name, entry)| (name.clone(), entry.value.clone())),
-    )
+    (**self.live_redactor.load()).clone()
+  }
+
+  /// Convenience method delegating to [`fill_secret`].
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SecretFillError`] if validation or filling fails.
+  pub async fn fill_secret(&self, page: &Arc<Page>, selector: &str, name: &str) -> Result<(), SecretFillError> {
+    fill_secret(page, selector, name, self).await
+  }
+
+  /// Convenience method delegating to [`fill_totp`].
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SecretFillError`] if TOTP parsing, origin/frame/input validation,
+  /// or filling fails.
+  pub async fn fill_totp(&self, page: &Arc<Page>, selector: &str, name: &str) -> Result<(), SecretFillError> {
+    fill_totp(page, selector, name, self).await
+  }
+
+  /// Generate the current RFC 6238 TOTP code for `secret_name` (validated
+  /// against `url`) and auto-register the generated code in this store's
+  /// output redactor.
+  ///
+  /// Kept crate-internal so plaintext codes never cross public API boundaries.
+  pub(crate) fn generate_totp_for_origin(&self, secret_name: &str, url: &str) -> Result<String, SecretFillError> {
+    let entry = self.entry_for_origin(secret_name, url)?;
+    let totp = crate::totp::Totp::parse(&entry.value).map_err(|e| SecretFillError::FillFailed {
+      name: secret_name.to_owned(),
+      message: format!("invalid TOTP secret: {}", self.redact(&e.to_string())),
+    })?;
+    let code = totp.code().map_err(|e| SecretFillError::FillFailed {
+      name: secret_name.to_owned(),
+      message: format!("failed to generate TOTP code: {}", self.redact(&e.to_string())),
+    })?;
+    self.register_ephemeral_redaction(format!("{secret_name}_TOTP"), code.clone());
+    Ok(code)
   }
 
   /// Validate that `secret_name` exists and is permitted on both `page_url`
@@ -260,49 +498,136 @@ impl ScopedSecretStore {
 #[serde(rename_all = "camelCase")]
 struct ElementFrameProbe {
   connected: bool,
-  is_frame_element: bool,
   is_top: bool,
   frame_url: String,
+  #[serde(default)]
+  tag: String,
+  #[serde(default)]
+  input_type: String,
+  #[serde(default)]
+  is_content_editable: bool,
+}
+
+/// Returns `true` when the probed DOM element is a valid text/credential input
+/// target (`<input>` with a text-like type, `<textarea>`, or contenteditable).
+fn is_fillable_secret_target(tag: &str, input_type: &str, is_content_editable: bool) -> bool {
+  if is_content_editable {
+    return true;
+  }
+  match tag.to_ascii_uppercase().as_str() {
+    "TEXTAREA" => true,
+    "INPUT" => matches!(
+      input_type.trim().to_ascii_lowercase().as_str(),
+      "" | "text" | "password" | "email" | "tel" | "number" | "search" | "url" | "one-time-code"
+    ),
+    _ => false,
+  }
+}
+
+/// Build an internal egress route ([`crate::route::RouteScope::InternalEgress`])
+/// that injects origin/path/method-scoped secret headers from `store` at the
+/// `BrowserContext` network boundary — invisible to page JS, `QuickJS` scripts,
+/// and user route handlers.
+///
+/// Returns `None` when `store` has no configured [`SecretHeaderBinding`]s.
+#[must_use]
+pub fn build_secret_headers_route(store: Arc<ScopedSecretStore>) -> Option<RegisteredRoute> {
+  if store.header_bindings().is_empty() {
+    return None;
+  }
+  let handler: RouteHandler = Arc::new(move |route| {
+    let req = route.request();
+    let injected = store.headers_for_request(&req.url, &req.method);
+    if injected.is_empty() {
+      route.fallback(ContinueOverrides::default());
+      return;
+    }
+    let mut headers: Vec<(String, String)> = req
+      .headers
+      .iter()
+      .filter(|(k, _)| !injected.iter().any(|(ik, _)| ik.eq_ignore_ascii_case(k)))
+      .map(|(k, v)| (k.clone(), v.clone()))
+      .collect();
+    headers.extend(injected);
+    route.fallback(ContinueOverrides {
+      headers: Some(headers),
+      ..Default::default()
+    });
+  });
+  Some(RegisteredRoute::internal_egress(UrlMatcher::any(), handler))
 }
 
 /// Blindly inject the secret named `secret_name` from `store` into the element
 /// matching `selector` on `page`.
 ///
-/// Enforces three guards before touching the element:
+/// Enforces four guards before touching the element:
 /// 1. `page.url()` must match one of the secret's allowed origin patterns.
-/// 2. The resolved element must live in a same-origin frame whose URL also
+/// 2. The resolved element must be a fillable text/credential input (not an
+///    iframe, button, hidden field, or arbitrary container).
+/// 3. The resolved element must live in a same-origin frame whose URL also
 ///    matches the secret's allowed origin patterns (blocking cross-origin
 ///    iframe exfiltration).
-/// 3. The plaintext value is never returned to the caller and any error
-///    surfaced by the browser backend is redacted via `store.to_redactor()`.
+/// 4. The plaintext value is never returned to the caller, any error surfaced
+///    by the browser backend is redacted via `store`, and `selector` is
+///    recorded on `page` for automatic screenshot masking.
 ///
 /// # Errors
 ///
-/// Returns [`SecretFillError`] if the secret is missing, the origin or frame
-/// check fails, or filling the element fails.
+/// Returns [`SecretFillError`] if the secret is missing, the origin, frame, or
+/// input-type check fails, or filling the element fails.
 pub async fn fill_secret(
   page: &Arc<Page>,
   selector: &str,
   secret_name: &str,
   store: &ScopedSecretStore,
 ) -> Result<(), SecretFillError> {
-  // (a) Verify top-level page origin before touching any DOM element.
   let page_url = page.url();
   let entry = store.entry_for_origin(secret_name, &page_url)?;
-  let redactor = store.to_redactor();
+  fill_verified_value(page, selector, secret_name, &entry.value, store).await
+}
 
-  // Resolve the target element so we can inspect its owning document/frame.
+/// Blindly generate an RFC 6238 TOTP code from the base32 seed or
+/// `otpauth://totp/...` URI stored under `secret_name` and inject it into
+/// `selector` on `page`.
+///
+/// Enforces the exact same origin, cross-origin-iframe, and input-type guards
+/// as [`fill_secret`], auto-registers the generated 6-digit code in `store`'s
+/// output redactor, and records `selector` on `page` for automatic screenshot
+/// masking.
+///
+/// # Errors
+///
+/// Returns [`SecretFillError`] if the secret is missing or invalid TOTP
+/// material, the origin/frame/input-type check fails, or filling fails.
+pub async fn fill_totp(
+  page: &Arc<Page>,
+  selector: &str,
+  secret_name: &str,
+  store: &ScopedSecretStore,
+) -> Result<(), SecretFillError> {
+  let page_url = page.url();
+  let code = store.generate_totp_for_origin(secret_name, &page_url)?;
+  fill_verified_value(page, selector, secret_name, &code, store).await
+}
+
+async fn fill_verified_value(
+  page: &Arc<Page>,
+  selector: &str,
+  secret_name: &str,
+  plaintext_value: &str,
+  store: &ScopedSecretStore,
+) -> Result<(), SecretFillError> {
+  // Resolve the target element so we can inspect its owning document/frame and type.
   let element = page
     .locator(selector)
     .element_handle()
     .await
     .map_err(|e| SecretFillError::FillFailed {
       name: secret_name.to_owned(),
-      message: redactor.redact(&e.to_string()).into_owned(),
+      message: store.redact(&e.to_string()).into_owned(),
     })?;
 
   let result = async {
-    // (b) Inspect the element's owning document URL and top-window identity.
     let probe_val = element
       .as_js_handle()
       .evaluate(
@@ -310,6 +635,8 @@ pub async fn fill_secret(
           const doc = el && el.ownerDocument; \
           const win = doc && doc.defaultView; \
           const tag = (el && el.tagName || '').toUpperCase(); \
+          const inputType = tag === 'INPUT' ? ((el.type || 'text') + '').toLowerCase() : ''; \
+          const isContentEditable = !!(el && el.isContentEditable); \
           let isTop = false; \
           if (win) { try { isTop = (win === win.top); } catch (_) { isTop = false; } } \
           const frameUrl = (doc && ((doc.location && doc.location.href) || doc.URL)) || ''; \
@@ -317,7 +644,10 @@ pub async fn fill_secret(
             connected: !!(el && el.isConnected && doc && win), \
             isFrameElement: tag === 'IFRAME' || tag === 'FRAME', \
             isTop, \
-            frameUrl \
+            frameUrl, \
+            tag, \
+            inputType, \
+            isContentEditable \
           }; \
         }",
         SerializedArgument::default(),
@@ -326,12 +656,12 @@ pub async fn fill_secret(
       .await
       .map_err(|e| SecretFillError::FillFailed {
         name: secret_name.to_owned(),
-        message: redactor.redact(&e.to_string()).into_owned(),
+        message: store.redact(&e.to_string()).into_owned(),
       })?;
 
     let probe: ElementFrameProbe = result_to_serde(&probe_val).map_err(|e| SecretFillError::FillFailed {
       name: secret_name.to_owned(),
-      message: redactor.redact(&e.to_string()).into_owned(),
+      message: store.redact(&e.to_string()).into_owned(),
     })?;
 
     if !probe.connected {
@@ -340,10 +670,24 @@ pub async fn fill_secret(
         message: "target element is not connected to a live document".to_owned(),
       });
     }
-    if probe.is_frame_element {
+    if probe.tag.eq_ignore_ascii_case("IFRAME") || probe.tag.eq_ignore_ascii_case("FRAME") {
       return Err(SecretFillError::FillFailed {
         name: secret_name.to_owned(),
         message: "cannot fill a secret directly into an <iframe>/<frame> element".to_owned(),
+      });
+    }
+    if !is_fillable_secret_target(&probe.tag, &probe.input_type, probe.is_content_editable) {
+      return Err(SecretFillError::FillFailed {
+        name: secret_name.to_owned(),
+        message: format!(
+          "target element <{}{}> is not a fillable text or credential input",
+          probe.tag.to_ascii_lowercase(),
+          if probe.input_type.is_empty() {
+            String::new()
+          } else {
+            format!(" type=\"{}\"", probe.input_type)
+          }
+        ),
       });
     }
 
@@ -358,15 +702,17 @@ pub async fn fill_secret(
       }
     }
 
-    // (c) Fill the validated element without returning plaintext.
+    // Record selector for automatic screenshot masking before mutating DOM.
+    page.record_secret_filled_selector(selector);
+
     let fill_res = if probe.is_top {
-      element.fill(&entry.value).await
+      element.fill(plaintext_value).await
     } else {
-      page.locator(selector).fill(&entry.value).await
+      page.locator(selector).fill(plaintext_value).await
     };
     fill_res.map_err(|e| SecretFillError::FillFailed {
       name: secret_name.to_owned(),
-      message: redactor.redact(&e.to_string()).into_owned(),
+      message: store.redact(&e.to_string()).into_owned(),
     })
   }
   .await;
@@ -674,5 +1020,131 @@ mod tests {
       .verify_target_origins("UNKNOWN", "https://login.example.com", "https://login.example.com")
       .expect_err("unknown secret must fail");
     assert!(matches!(missing_err, SecretFillError::SecretNotFound { .. }));
+  }
+
+  #[test]
+  fn totp_generation_enforces_origin_and_auto_registers_code_in_redactor() {
+    let mut store = ScopedSecretStore::new();
+    store.insert(
+      "MFA_SEED",
+      "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+      vec!["https://auth.example.com".to_owned()],
+    );
+
+    // Denied origin is rejected before generating TOTP.
+    assert!(matches!(
+      store.generate_totp_for_origin("MFA_SEED", "https://evil.org/mfa"),
+      Err(SecretFillError::OriginDenied { .. })
+    ));
+
+    // Permitted origin generates a 6-digit code and immediately registers it in the redactor.
+    let code = store
+      .generate_totp_for_origin("MFA_SEED", "https://auth.example.com/mfa")
+      .expect("generate TOTP");
+    assert_eq!(code.len(), 6);
+    assert!(code.chars().all(|c| c.is_ascii_digit()));
+
+    let line = format!("submitted OTP {code} to server");
+    let redacted = store.redact(&line);
+    assert!(
+      !redacted.contains(&code),
+      "generated TOTP code must be redacted immediately: {redacted}"
+    );
+    assert!(redacted.contains("<secret>MFA_SEED_TOTP</secret>"), "{redacted}");
+
+    let snapshot_redactor = store.to_redactor();
+    assert!(!snapshot_redactor.redact(&code).contains(&code));
+  }
+
+  #[test]
+  fn fillable_secret_target_rejects_non_text_and_hidden_inputs() {
+    assert!(is_fillable_secret_target("INPUT", "password", false));
+    assert!(is_fillable_secret_target("INPUT", "text", false));
+    assert!(is_fillable_secret_target("INPUT", "one-time-code", false));
+    assert!(is_fillable_secret_target("TEXTAREA", "", false));
+    assert!(is_fillable_secret_target("DIV", "", true));
+
+    assert!(!is_fillable_secret_target("INPUT", "hidden", false));
+    assert!(!is_fillable_secret_target("INPUT", "submit", false));
+    assert!(!is_fillable_secret_target("INPUT", "checkbox", false));
+    assert!(!is_fillable_secret_target("BUTTON", "", false));
+    assert!(!is_fillable_secret_target("DIV", "", false));
+    assert!(!is_fillable_secret_target("IFRAME", "", false));
+  }
+
+  #[tokio::test]
+  async fn secret_header_bindings_inject_only_on_matching_origin_path_and_method_at_egress() {
+    use crate::route::{InterceptedRequest, RegisteredRoute, RouteAction, run_route_chain};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut store = ScopedSecretStore::new();
+    store.insert(
+      "API_KEY",
+      "sk-live-secret-99999",
+      vec!["https://api.example.com".to_owned()],
+    );
+    store.add_header_binding(SecretHeaderBinding {
+      origins: vec!["https://api.example.com".to_owned()],
+      path_prefix: Some("/v1/orders".to_owned()),
+      methods: vec!["POST".to_owned(), "PUT".to_owned()],
+      header_name: "Authorization".to_owned(),
+      prefix: Some("Bearer ".to_owned()),
+      secret_name: "API_KEY".to_owned(),
+    });
+    let store = Arc::new(store);
+    let egress = build_secret_headers_route(Arc::clone(&store)).expect("egress route");
+
+    let user_saw_secret = Arc::new(AtomicBool::new(false));
+    let seen_flag = Arc::clone(&user_saw_secret);
+    let user_route = RegisteredRoute::new(
+      UrlMatcher::any(),
+      Arc::new(move |route| {
+        if route.request().header("authorization").is_some() {
+          seen_flag.store(true, Ordering::SeqCst);
+        }
+        route.continue_default();
+      }),
+      None,
+    );
+    let routes = tokio::sync::RwLock::new(vec![user_route, egress]);
+
+    let make_req = |url: &str, method: &str| InterceptedRequest {
+      request_id: "r1".to_owned(),
+      url: url.to_owned(),
+      method: method.to_owned(),
+      headers: FxHashMap::default(),
+      post_data: None,
+      resource_type: "Fetch".to_owned(),
+    };
+
+    // Matching origin + path + method injects header ONLY after user route finishes.
+    let action = run_route_chain(&routes, make_req("https://api.example.com/v1/orders/create", "POST")).await;
+    assert!(
+      !user_saw_secret.load(Ordering::SeqCst),
+      "user route must never see secret"
+    );
+    match action {
+      RouteAction::Continue(overrides) => {
+        let hdrs = overrides.headers.expect("injected headers");
+        assert!(
+          hdrs
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer sk-live-secret-99999")
+        );
+      },
+      other => panic!("expected Continue, got {other:?}"),
+    }
+
+    // Wrong method (GET) does NOT inject.
+    let get_action = run_route_chain(&routes, make_req("https://api.example.com/v1/orders/create", "GET")).await;
+    assert!(matches!(get_action, RouteAction::Continue(ref o) if o.headers.is_none()));
+
+    // Path prefix boundary (/v1/orders-evil) does NOT inject.
+    let path_action = run_route_chain(&routes, make_req("https://api.example.com/v1/orders-evil", "POST")).await;
+    assert!(matches!(path_action, RouteAction::Continue(ref o) if o.headers.is_none()));
+
+    // Wrong origin does NOT inject.
+    let origin_action = run_route_chain(&routes, make_req("https://evil.org/v1/orders", "POST")).await;
+    assert!(matches!(origin_action, RouteAction::Continue(ref o) if o.headers.is_none()));
   }
 }

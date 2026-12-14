@@ -204,6 +204,9 @@ pub struct TestRunner {
   list_format: crate::config::ListFormat,
   /// Libtest `--ignored` / `--include-ignored` handling.
   ignored_mode: IgnoredMode,
+  /// Optional runtime self-healing hook attached to every test browser context
+  /// (strictly invoked on locator interaction misses, never on assertions).
+  heal_hook: Option<Arc<dyn ferridriver::heal::HealHook>>,
 }
 
 /// Drop and annotate what a reporter's `preprocess` asked for, under
@@ -328,7 +331,26 @@ impl TestRunner {
       seeded_global_fixtures: Arc::new(FxHashMap::default()),
       list_format,
       ignored_mode: IgnoredMode::Normal,
+      heal_hook: None,
     }
+  }
+
+  /// Attach a runtime [`ferridriver::heal::HealHook`] (e.g.
+  /// [`ferridriver::heal::DeterministicHealHook`] or
+  /// [`ferridriver::heal::ChainedHealHook`]) to every test browser context.
+  ///
+  /// The hook is invoked strictly on user-interaction locator misses and never
+  /// on assertions.
+  #[must_use]
+  pub fn with_heal_hook(mut self, hook: Arc<dyn ferridriver::heal::HealHook>) -> Self {
+    self.heal_hook = Some(hook);
+    self
+  }
+
+  /// Access the configured runtime [`ferridriver::heal::HealHook`], if any.
+  #[must_use]
+  pub fn heal_hook(&self) -> Option<&Arc<dyn ferridriver::heal::HealHook>> {
+    self.heal_hook.as_ref()
   }
 
   /// Seed pre-constructed values into the run's shared [`FixtureScope::Global`]
@@ -478,6 +500,7 @@ impl TestRunner {
       seeded_global_fixtures: Arc::clone(&self.seeded_global_fixtures),
       list_format: self.list_format,
       ignored_mode: self.ignored_mode,
+      heal_hook: self.heal_hook.clone(),
     }
   }
 
@@ -1022,6 +1045,7 @@ impl TestRunner {
       launch_failed,
       slots,
       roster: Arc::clone(&roster),
+      heal_hook: self.heal_hook.clone(),
     };
     let mut worker_handles: Vec<_> = roster
       .enlist(&dispatcher.receiver())
@@ -1890,6 +1914,7 @@ struct WorkerSpawner {
   launch_failed: Arc<std::sync::atomic::AtomicBool>,
   slots: Arc<crate::dispatcher::RunSlots>,
   roster: Arc<crate::dispatcher::WorkerRoster>,
+  heal_hook: Option<Arc<dyn ferridriver::heal::HealHook>>,
 }
 
 impl WorkerSpawner {
@@ -1912,6 +1937,7 @@ impl WorkerSpawner {
     let launch_failed = Arc::clone(&self.launch_failed);
     let slots = Arc::clone(&self.slots);
     let roster = Arc::clone(&self.roster);
+    let heal_hook = self.heal_hook.clone();
 
     tokio::spawn(async move {
       // Held until the browser has closed: giving the slot back at the
@@ -1932,7 +1958,8 @@ impl WorkerSpawner {
       loop {
         let id = worker_ids.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let worker = Worker::new(id, lease.index(), Arc::clone(&config), event_bus.clone(), live_traces)
-          .with_run_ignored(run_ignored);
+          .with_run_ignored(run_ignored)
+          .with_heal_hook(heal_hook.clone());
         let custom_pool = (*global_pool).clone();
         let browser_handle = if let Some(b) = &shared {
           Arc::new(BrowserHandle::from_shared(Arc::clone(b)))

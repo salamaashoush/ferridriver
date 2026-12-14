@@ -327,5 +327,40 @@ mod tests {
 
     // `about:blank` stays permitted for initial tab creation.
     assert!(server.check_navigation_policy("about:blank").await.is_ok());
+
+    // Policy MUST ALSO be wired into BrowserState's context defaults so
+    // `run_script`, clicks, redirects, iframes, and subresources obey it.
+    let ctx_opts = server
+      .state
+      .read()
+      .await
+      .get_context_options("default:default")
+      .expect("context defaults populated with navigation_policy");
+    let attached = ctx_opts
+      .navigation_policy
+      .expect("navigation_policy attached to BrowserContextOptions");
+    assert!(attached.block_private_networks);
+    assert!(attached.check_url("https://admin.example.com/").is_err());
+    assert!(attached.check_url("http://169.254.169.254/latest/meta-data/").is_err());
+    assert!(attached.check_url("https://app.example.com/").is_ok());
+  }
+
+  #[test]
+  fn mcp_config_browser_policy_populates_context_options() {
+    let mut cfg = ferridriver_config::mcp::McpConfig::default();
+    cfg.browser.policy = Some(ferridriver_config::NavigationPolicyConfig {
+      allow_navigate: vec!["example.com".to_owned()],
+      deny_navigate: Vec::new(),
+      block_private_networks: true,
+      allow_schemes: vec!["http".to_owned(), "https".to_owned()],
+    });
+    let opts = cfg
+      .context_options()
+      .expect("context_options ok")
+      .expect("BrowserContextOptions populated when [mcp.browser.policy] is set");
+    let policy = opts.navigation_policy.expect("navigation_policy set");
+    assert!(policy.block_private_networks);
+    assert!(policy.check_url("https://example.com/").is_ok());
+    assert!(policy.check_url("http://127.0.0.1/").is_err());
   }
 }

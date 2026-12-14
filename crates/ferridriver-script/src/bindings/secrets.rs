@@ -1,12 +1,13 @@
 //! `SecretsJs`: blind origin-scoped secret injection global (`secrets`).
 //!
-//! Exposes `secrets.fill(selector, name)` and `secrets.list()` inside scripts.
-//! Plaintext secret values never enter the JavaScript realm.
+//! Exposes `secrets.fill(selector, name)`, `secrets.fillTotp(selector, name)`,
+//! and `secrets.list()` inside scripts. Plaintext secret values and generated
+//! TOTP codes never enter the JavaScript realm.
 
 use std::sync::Arc;
 
 use ferridriver::Page;
-use ferridriver::secret_fill::{ScopedSecretStore, fill_secret};
+use ferridriver::secret_fill::{ScopedSecretStore, fill_secret, fill_totp};
 use rquickjs::class::Trace;
 use rquickjs::{Array, Ctx, JsLifetime, Object};
 
@@ -48,6 +49,31 @@ impl SecretsJs {
       ));
     };
     fill_secret(page, &selector, &name, &self.store)
+      .await
+      .map_err(|err| throw_named(&ctx, "Error", err.to_string()))
+  }
+
+  /// Blindly generate an RFC 6238 TOTP code from the secret named `name` and
+  /// inject it into the element matched by `selector` on the active page,
+  /// enforcing the exact same origin, same-origin frame, and input-type guards
+  /// as `secrets.fill`, and auto-registering the generated code in the output
+  /// redactor. Never returns the generated code to JavaScript.
+  ///
+  /// # Errors
+  ///
+  /// Throws a JS `Error` when no page is bound, the secret is missing or not a
+  /// valid TOTP seed/`otpauth://totp/` URI, the origin/frame/input check fails,
+  /// or filling fails.
+  #[qjs(rename = "fillTotp")]
+  pub async fn fill_totp(&self, ctx: Ctx<'_>, selector: String, name: String) -> rquickjs::Result<()> {
+    let Some(page) = self.page.as_ref() else {
+      return Err(throw_named(
+        &ctx,
+        "Error",
+        "secrets.fillTotp requires an active page in the current session",
+      ));
+    };
+    fill_totp(page, &selector, &name, &self.store)
       .await
       .map_err(|err| throw_named(&ctx, "Error", err.to_string()))
   }
@@ -156,6 +182,79 @@ mod tests {
     assert!(
       console_text.contains("<secret>APP_PASSWORD</secret>"),
       "expected redaction marker in console: {console_text}"
+    );
+  }
+
+  #[tokio::test]
+  async fn script_secrets_exposes_fill_totp_and_redacts_ephemeral_totp_codes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut store = ScopedSecretStore::new();
+    store.insert(
+      "MFA_SEED",
+      "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+      vec!["https://auth.example.com".to_owned()],
+    );
+    let store = Arc::new(store);
+    let cfg = ScriptEngineConfig {
+      scoped_secrets: Arc::clone(&store),
+      ..ScriptEngineConfig::default()
+    };
+    let engine = ScriptEngine::new(cfg);
+    let ctx = RunContext {
+      vars: Arc::new(InMemoryVars::new()),
+      script_root: tmp.path().to_path_buf(),
+      artifacts: None,
+      page: None,
+      browser_context: None,
+      request: None,
+      browser: None,
+      extensions: Vec::new(),
+      host: ExtensionHost::Mcp,
+      caps: ScriptCaps::default(),
+      session: Some("default:default".to_owned()),
+    };
+
+    // Simulate runtime TOTP code registration after engine creation.
+    store.register_ephemeral_redaction("MFA_SEED_TOTP", "482910");
+
+    let res = engine
+      .run(
+        r"
+          const hasFillTotp = typeof secrets.fillTotp === 'function';
+          let noPageErr = '';
+          try {
+            await secrets.fillTotp('#otp', 'MFA_SEED');
+          } catch (e) {
+            noPageErr = String(e.message || e);
+          }
+          console.log('leaked 482910');
+          return { hasFillTotp, noPageErr };
+        ",
+        &[],
+        RunOptions::default(),
+        ctx,
+      )
+      .await;
+
+    let Outcome::Ok { success } = res.outcome else {
+      panic!("expected Ok outcome, got: {:?}", res.outcome);
+    };
+    assert_eq!(success.value["hasFillTotp"], json!(true));
+    assert!(
+      success.value["noPageErr"]
+        .as_str()
+        .is_some_and(|m| m.contains("active page")),
+      "got: {:?}",
+      success.value["noPageErr"]
+    );
+    let console_text: String = res.console.iter().map(|c| c.message.as_str()).collect();
+    assert!(
+      !console_text.contains("482910"),
+      "ephemeral TOTP code must be dynamically redacted: {console_text}"
+    );
+    assert!(
+      console_text.contains("<secret>MFA_SEED_TOTP</secret>"),
+      "{console_text}"
     );
   }
 }

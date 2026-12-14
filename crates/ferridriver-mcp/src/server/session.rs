@@ -178,7 +178,17 @@ impl McpServer {
       ));
     };
     let (page, ctx_ref) = Box::pin(self.page_and_context(session)).await?;
-    let browser = Arc::new(ferridriver::Browser::from_shared_state(self.state.state_arc()));
+    let mut browser = ferridriver::Browser::from_shared_state(self.state.state_arc());
+    let inherited_policy = self.config.navigation_policy();
+    let has_scoped = !self.scoped_secrets.is_empty() || !self.scoped_secrets.header_bindings().is_empty();
+    if inherited_policy.is_some() || has_scoped {
+      browser = browser.inheriting_context_options(ferridriver::options::BrowserContextOptions {
+        navigation_policy: inherited_policy,
+        scoped_secrets: has_scoped.then(|| Arc::clone(&self.scoped_secrets)),
+        ..Default::default()
+      });
+    }
+    let browser = Arc::new(browser);
     Ok(ferridriver_script::RunContext {
       vars: Arc::new(ferridriver_script::InMemoryVars::new()),
       script_root,
@@ -693,20 +703,20 @@ impl McpServer {
     f(context).await
   }
 
-  /// Redact all declared and scoped secret values from a string.
+  /// Redact all declared and scoped secret values (including dynamic TOTP codes) from a string.
   pub(crate) fn redact_str(&self, input: &str) -> String {
     let first = self.secrets.redact(input);
-    if self.scoped_secrets_redactor.is_empty() {
+    if self.scoped_secrets.is_empty() {
       first.into_owned()
     } else {
-      self.scoped_secrets_redactor.redact(&first).into_owned()
+      self.scoped_secrets.redact(&first).into_owned()
     }
   }
 
-  /// Redact all declared and scoped secret values in a JSON document.
+  /// Redact all declared and scoped secret values (including dynamic TOTP codes) in a JSON document.
   pub(crate) fn redact_json(&self, value: &mut serde_json::Value) {
     self.secrets.redact_json(value);
-    self.scoped_secrets_redactor.redact_json(value);
+    self.scoped_secrets.redact_json(value);
   }
 
   /// A text content block with declared secrets redacted.

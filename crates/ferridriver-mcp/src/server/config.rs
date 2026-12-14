@@ -241,6 +241,15 @@ pub trait McpServerConfig: Send + Sync + 'static {
   fn confirm_consequential(&self) -> bool {
     self.strict_sandbox()
   }
+
+  /// When `true`, consequential confirmation challenges never echo
+  /// `confirmation_token` back into the LLM's `CallToolResult` (approvals must
+  /// be delivered out-of-band).
+  ///
+  /// Default: `false`.
+  fn confirm_out_of_band_only(&self) -> bool {
+    false
+  }
 }
 
 /// Long enough for the fetch a click kicked off to land, short enough

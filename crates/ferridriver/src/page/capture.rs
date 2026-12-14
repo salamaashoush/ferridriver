@@ -77,8 +77,10 @@ impl Page {
 
   /// Implementation of [`Self::screenshot`].
   pub(crate) async fn screenshot_impl(&self, opts: ScreenshotOptions) -> Result<Vec<u8>> {
-    // Masks resolve through the injected selector engine.
-    if !opts.mask.is_empty() {
+    // Masks (user-supplied or auto-masked secret selectors) resolve through
+    // the injected selector engine.
+    let has_auto_masks = !self.effective_secret_mask_selectors(opts.auto_mask_secrets).is_empty();
+    if !opts.mask.is_empty() || has_auto_masks {
       self.inner.ensure_engine_injected().await?;
     }
     let timeout = opts.timeout.unwrap_or_else(|| self.default_timeout());
@@ -434,6 +436,12 @@ impl Page {
     if let Some(strict) = opts.strict_selectors {
       self.set_strict_selectors(strict);
     }
+    if opts.auto_mask_secrets.is_some() || opts.scoped_secrets.as_ref().is_some_and(|s| !s.is_empty()) {
+      self.set_auto_mask_secrets(opts.effective_auto_mask_secrets());
+    }
+    if let Some(ref hook) = opts.heal_hook {
+      self.set_heal_hook(Some(Arc::clone(hook)));
+    }
     // Track the emulated viewport for the sync `viewport_size` accessor
     // (`viewport: null` opts out — the accessor then reports None).
     *self.viewport.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -468,6 +476,24 @@ impl Page {
       }
       if opts.timezone_id.is_some() {
         bag.timezone_id.clone_from(&opts.timezone_id);
+      }
+      if opts.navigation_policy.is_some() {
+        bag.navigation_policy.clone_from(&opts.navigation_policy);
+      }
+      if opts.scoped_secrets.is_some() {
+        bag.scoped_secrets.clone_from(&opts.scoped_secrets);
+      }
+      if opts.auto_mask_secrets.is_some() {
+        bag.auto_mask_secrets = opts.auto_mask_secrets;
+      }
+      if opts.action_gate.is_some() {
+        bag.action_gate.clone_from(&opts.action_gate);
+      }
+      if opts.heal_hook.is_some() {
+        bag.heal_hook.clone_from(&opts.heal_hook);
+      }
+      if opts.web_bot_auth.is_some() {
+        bag.web_bot_auth.clone_from(&opts.web_bot_auth);
       }
       state.set_context_options(&composite, bag);
     }

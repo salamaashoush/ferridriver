@@ -629,6 +629,9 @@ pub struct ScreenshotOptions {
   pub scale: Option<ScreenshotScale>,
   pub style: Option<String>,
   pub timeout: Option<u64>,
+  /// Automatically mask `<input type="password">` and secret-filled selectors.
+  /// `None` defers to the page/context setting.
+  pub auto_mask_secrets: Option<bool>,
 }
 
 /// Screenshot image format — Playwright's `type?: 'png' | 'jpeg' | 'webp'`.
@@ -761,6 +764,9 @@ pub struct ElementScreenshotOptions {
   pub scale: Option<ScreenshotScale>,
   pub style: Option<String>,
   pub timeout: Option<u64>,
+  /// Automatically mask `<input type="password">` and secret-filled selectors.
+  /// `None` defers to the page/context setting.
+  pub auto_mask_secrets: Option<bool>,
 }
 
 /// Pixel-rectangle clip for [`ScreenshotOptions::clip`]. All values are in

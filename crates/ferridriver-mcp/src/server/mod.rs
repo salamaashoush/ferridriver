@@ -59,10 +59,9 @@ pub struct McpServer {
   /// Resolved once at construction: reading a dotenv file per tool call
   /// would put a filesystem read on every response's hot path.
   pub(crate) secrets: ferridriver::response::Secrets,
-  /// Redactor built from `config.scoped_secrets()` so blind-injected scoped
-  /// secrets are always redacted even when a custom `McpServerConfig` only
-  /// overrides `scoped_secrets()`.
-  pub(crate) scoped_secrets_redactor: ferridriver::response::Secrets,
+  /// Live origin-scoped secret store so blind-injected secrets and ephemeral
+  /// TOTP codes are always redacted across tool outputs.
+  pub(crate) scoped_secrets: Arc<ferridriver::secret_fill::ScopedSecretStore>,
   /// Single-use HMAC-SHA256 confirmation token gate for consequential `WebMCP`
   /// tools.
   pub(crate) confirmation_gate: Arc<crate::tools::webmcp::ConfirmationGate>,
@@ -167,7 +166,21 @@ pub fn browser_state_for(
     },
   );
 
-  browser_state.set_context_defaults(config.default_context_options());
+  let mut default_ctx_opts = config.default_context_options();
+  if let Some(policy) = config.navigation_policy() {
+    let bag = default_ctx_opts.get_or_insert_with(Default::default);
+    if bag.navigation_policy.is_none() {
+      bag.navigation_policy = Some(policy);
+    }
+  }
+  let scoped_secrets = config.scoped_secrets();
+  if !scoped_secrets.is_empty() || !scoped_secrets.header_bindings().is_empty() {
+    let bag = default_ctx_opts.get_or_insert_with(Default::default);
+    if bag.scoped_secrets.is_none() {
+      bag.scoped_secrets = Some(scoped_secrets);
+    }
+  }
+  browser_state.set_context_defaults(default_ctx_opts);
 
   // A bare session key that names a configured instance must select
   // that instance rather than a context on `default`.
@@ -218,7 +231,7 @@ impl McpServer {
     if engine_cfg.scoped_secrets.is_empty() && !scoped_secrets.is_empty() {
       engine_cfg.scoped_secrets = Arc::clone(&scoped_secrets);
     }
-    let scoped_secrets_redactor = engine_cfg.scoped_secrets.to_redactor();
+    let active_scoped_secrets = Arc::clone(&engine_cfg.scoped_secrets);
     let script_engine = Arc::new(ferridriver_script::ScriptEngine::new(engine_cfg));
     let sessions = Arc::new(ferridriver_script::SessionTable::new(
       script_engine.config().max_session_vms,
@@ -265,6 +278,9 @@ impl McpServer {
       .map(ferridriver::response::OutputBudget::new);
     let secrets = config.secrets();
 
+    let confirmation_gate =
+      Arc::new(crate::tools::webmcp::ConfirmationGate::new().with_out_of_band_only(config.confirm_out_of_band_only()));
+
     Self {
       state,
       page_wrappers: Arc::new(std::sync::Mutex::new(rustc_hash::FxHashMap::default())),
@@ -276,8 +292,8 @@ impl McpServer {
       artifacts_dir,
       artifacts_budget,
       secrets,
-      scoped_secrets_redactor,
-      confirmation_gate: Arc::new(crate::tools::webmcp::ConfirmationGate::new()),
+      scoped_secrets: active_scoped_secrets,
+      confirmation_gate,
       sessions,
       script_caps: ferridriver_script::ScriptCaps::default(),
       extension_registry: Arc::new(arc_swap::ArcSwap::from_pointee(LoadedExtensions::default())),
@@ -287,6 +303,20 @@ impl McpServer {
       bdd_engine: Arc::new(Mutex::new(crate::bdd_engine::BddEngine::new())),
       builtin_steps: Arc::new(std::sync::OnceLock::new()),
     }
+  }
+
+  /// Replace the consequential `WebMCP` confirmation gate (for example to
+  /// enable `out_of_band_only` mode or share a host-managed approval gate).
+  #[must_use]
+  pub fn with_confirmation_gate(mut self, gate: Arc<crate::tools::webmcp::ConfirmationGate>) -> Self {
+    self.confirmation_gate = gate;
+    self
+  }
+
+  /// Access the server's consequential `WebMCP` confirmation gate.
+  #[must_use]
+  pub fn confirmation_gate(&self) -> &Arc<crate::tools::webmcp::ConfirmationGate> {
+    &self.confirmation_gate
   }
 
   /// Add extra tool routers (merges with built-in browser tools).

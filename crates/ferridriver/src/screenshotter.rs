@@ -182,6 +182,7 @@ pub(crate) struct Request<'a> {
   mask_color: Option<&'a str>,
   scale: Option<crate::options::ScreenshotScale>,
   style: Option<&'a str>,
+  auto_mask_secrets: Option<bool>,
 }
 
 impl<'a> From<&'a ScreenshotOptions> for Request<'a> {
@@ -196,6 +197,7 @@ impl<'a> From<&'a ScreenshotOptions> for Request<'a> {
       mask_color: o.mask_color.as_deref(),
       scale: o.scale,
       style: o.style.as_deref(),
+      auto_mask_secrets: o.auto_mask_secrets,
     }
   }
 }
@@ -212,6 +214,7 @@ impl<'a> From<&'a ElementScreenshotOptions> for Request<'a> {
       mask_color: o.mask_color.as_deref(),
       scale: o.scale,
       style: o.style.as_deref(),
+      auto_mask_secrets: o.auto_mask_secrets,
     }
   }
 }
@@ -404,9 +407,12 @@ async fn capture(
   result
 }
 
-/// `_maskElements`: paint each mask locator's matches in its own frame.
+/// `_maskElements`: paint each mask locator's matches (plus automatic secret
+/// masks for `<input type="password">` and secret-filled selectors when
+/// enabled) in every frame.
 async fn mask_elements(page: &Page, request: &Request<'_>) -> Result<bool> {
-  if request.mask.is_empty() {
+  let auto_selectors = page.effective_secret_mask_selectors(request.auto_mask_secrets);
+  if request.mask.is_empty() && auto_selectors.is_empty() {
     return Ok(false);
   }
   page.evaluate_in_all_frames(HIDE_HIGHLIGHTS_JS).await;
@@ -424,6 +430,35 @@ async fn mask_elements(page: &Page, request: &Request<'_>) -> Result<bool> {
     if let Err(e) = applied {
       page.evaluate_in_all_frames(HIDE_HIGHLIGHTS_JS).await;
       return Err(e);
+    }
+  }
+  if !auto_selectors.is_empty() {
+    let color_lit = serde_json::to_string(color).unwrap_or_else(|_| "\"#000\"".to_owned());
+    for sel in &auto_selectors {
+      let expr = if let Ok(parsed) = crate::selectors::parse(sel) {
+        let parts = crate::selectors::build_parts_json(&parsed);
+        format!(
+          "(() => {{ \
+            try {{ \
+              if (!window.__fd || !window.__fd._injected) return; \
+              const els = window.__fd.selAll({parts}); \
+              if (els && els.length) window.__fd._injected.addMaskedElements(els, {color_lit}); \
+            }} catch (_) {{}} \
+          }})()"
+        )
+      } else {
+        let sel_lit = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".to_owned());
+        format!(
+          "(() => {{ \
+            try {{ \
+              if (!window.__fd || !window.__fd._injected) return; \
+              const els = Array.from(document.querySelectorAll({sel_lit})); \
+              if (els.length) window.__fd._injected.addMaskedElements(els, {color_lit}); \
+            }} catch (_) {{}} \
+          }})()"
+        )
+      };
+      page.evaluate_in_all_frames(&expr).await;
     }
   }
   Ok(true)

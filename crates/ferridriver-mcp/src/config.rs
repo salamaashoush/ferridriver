@@ -91,6 +91,10 @@ impl McpServerConfig for McpConfig {
   fn confirm_consequential(&self) -> bool {
     McpConfig::confirm_consequential(self)
   }
+
+  fn confirm_out_of_band_only(&self) -> bool {
+    McpConfig::confirm_out_of_band_only(self)
+  }
 }
 
 /// The whole config document as the server's configuration.
@@ -198,7 +202,14 @@ impl McpServerConfig for ferridriver_config::FerridriverConfig {
   }
 
   fn default_context_options(&self) -> Option<ferridriver::options::BrowserContextOptions> {
-    McpServerConfig::default_context_options(&*self.mcp)
+    let mut opts = McpServerConfig::default_context_options(&*self.mcp);
+    if let Some(policy) = McpServerConfig::navigation_policy(self) {
+      let bag = opts.get_or_insert_with(Default::default);
+      if bag.navigation_policy.is_none() {
+        bag.navigation_policy = Some(policy);
+      }
+    }
+    opts
   }
 
   fn resolve_instance(&self, instance: &str) -> Option<ConnectMode> {
@@ -241,5 +252,9 @@ impl McpServerConfig for ferridriver_config::FerridriverConfig {
 
   fn confirm_consequential(&self) -> bool {
     self.mcp.confirm_consequential()
+  }
+
+  fn confirm_out_of_band_only(&self) -> bool {
+    self.mcp.confirm_out_of_band_only()
   }
 }
