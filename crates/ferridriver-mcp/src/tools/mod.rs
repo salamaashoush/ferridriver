@@ -7,7 +7,7 @@
 //!
 //! - **navigation** — session bootstrap: `connect`, `navigate`, `page`
 //! - **content** — observation + light JS: `snapshot`, `screenshot`,
-//!   `evaluate`, `search_page`
+//!   `evaluate`, `search_page`, `extract_structured`
 //! - **network** — session diagnostics: `diagnostics`
 //! - **script** — imperative scripting: `run_script` (the action path)
 //! - **bdd** — `run_bdd`: Gherkin features (inline or files) through the

@@ -224,6 +224,34 @@ pub struct SearchPageParams {
   pub session: SessionParam,
 }
 
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct ExtractStructuredParams {
+  #[schemars(description = "Optional CSS selector to scope table, markdown, and ARIA extraction \
+    (e.g. 'main', 'article', '#pricing').")]
+  #[serde(default)]
+  pub selector: Option<String>,
+  #[schemars(description = "Include parsed `<script type=\"application/ld+json\">` blocks. Default: true.")]
+  #[serde(default)]
+  pub include_json_ld: Option<bool>,
+  #[schemars(description = "Include `<meta>` and OpenGraph (`og:*`) metadata. Default: true.")]
+  #[serde(default)]
+  pub include_meta: Option<bool>,
+  #[schemars(description = "Include extracted HTML `<table>` structures. Default: true.")]
+  #[serde(default)]
+  pub include_tables: Option<bool>,
+  #[schemars(description = "Include clean Markdown body extraction. Default: true.")]
+  #[serde(default)]
+  pub include_markdown: Option<bool>,
+  #[schemars(
+    description = "Maximum characters retained in `markdown` (and `ariaSummary` when enabled) \
+    before UTF-8-safe truncation. Default: 32768."
+  )]
+  #[serde(default)]
+  pub max_chars: Option<usize>,
+  #[serde(flatten)]
+  pub session: SessionParam,
+}
+
 // ── Consolidated param types ─────────────────────────────────────────────────
 
 /// What `page` should do to the session's tabs, context, or browser.

@@ -549,6 +549,26 @@ impl ContextRef {
       .await
   }
 
+  /// Mount an in-process [`crate::mock::MockRouter`] across every page
+  /// (current and future) in this context via
+  /// [`crate::route::route_handler_from_adapter`].
+  ///
+  /// Returns a [`crate::disposable::Disposable`] that unregisters the mock
+  /// route when disposed.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if route interception cannot be installed on the context.
+  pub async fn route_mock(&self, router: Arc<crate::mock::MockRouter>) -> Result<crate::disposable::Disposable> {
+    self
+      .route(
+        crate::url_matcher::UrlMatcher::any(),
+        crate::route::route_handler_from_adapter(router),
+        None,
+      )
+      .await
+  }
+
   /// Register a context-scoped route: push into the per-context registry
   /// and fan a clone (sharing the `times` budget) onto every open page.
   async fn install_context_route(&self, registration: crate::route::RegisteredRoute) -> Result<()> {

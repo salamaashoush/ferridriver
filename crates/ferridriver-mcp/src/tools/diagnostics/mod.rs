@@ -136,16 +136,17 @@ mod tests {
   use crate::server::DEFAULT_INSTRUCTIONS;
 
   #[test]
-  fn tool_count_remains_exactly_thirteen() {
+  fn tool_count_remains_exactly_fourteen() {
     let tools = crate::list_browser_tools();
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert_eq!(
       tools.len(),
-      13,
-      "Expected exact 13-tool footprint, got {}: {names:?}",
+      14,
+      "Expected exact 14-tool footprint, got {}: {names:?}",
       tools.len()
     );
     assert!(names.contains(&"diagnostics"));
+    assert!(names.contains(&"extract_structured"));
     assert!(names.contains(&"webmcp_tools"));
     assert!(names.contains(&"webmcp_call"));
   }

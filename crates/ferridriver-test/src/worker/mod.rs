@@ -91,6 +91,17 @@ pub struct WorkerTestResult {
   pub serial_tail: Vec<TestAssignment>,
 }
 
+/// Outcome of a single-test hot dispatch against a warm [`Worker`] or
+/// [`WarmWorker`] without tearing down the worker process.
+pub struct SingleTestRun {
+  /// Full test execution result (outcome, retry hint, case metadata).
+  pub result: WorkerTestResult,
+  /// `true` when this test left the worker's browser unfit for reuse (e.g.
+  /// the test timed out, or failed on a single-context backend). Standby
+  /// runners should recycle the browser handle before dispatching further work.
+  pub needs_fresh_browser: bool,
+}
+
 /// Per-suite state tracked on this worker.
 struct SuiteState {
   repeat_each_index: u32,
@@ -145,7 +156,7 @@ impl Worker {
   /// Attach an optional runtime [`ferridriver::heal::HealHook`] to contexts
   /// opened by this worker.
   #[must_use]
-  pub(crate) fn with_heal_hook(mut self, hook: Option<Arc<dyn ferridriver::heal::HealHook>>) -> Self {
+  pub fn with_heal_hook(mut self, hook: Option<Arc<dyn ferridriver::heal::HealHook>>) -> Self {
     self.heal_hook = hook;
     self
   }
@@ -153,7 +164,7 @@ impl Worker {
   /// Run tests marked `skip` / `fixme` rather than skipping them
   /// (`--ignored` / `--include-ignored`).
   #[must_use]
-  pub(crate) fn with_run_ignored(mut self, run_ignored: bool) -> Self {
+  pub fn with_run_ignored(mut self, run_ignored: bool) -> Self {
     self.run_ignored = run_ignored;
     self
   }
@@ -430,6 +441,67 @@ impl Worker {
       Ok(WorkerExit { pending, restart })
     } else {
       Err(ferridriver::FerriError::backend(cleanup_errors.join("; ")))
+    }
+  }
+
+  /// Execute a single [`TestAssignment`] against a warm
+  /// [`crate::runner::BrowserHandle`] without closing the browser or tearing
+  /// down this worker.
+  ///
+  /// Designed for standby worker pools that keep
+  /// a browser process warm and dispatch individual tests on demand with
+  /// minimal overhead. Per-test fixtures, `beforeEach`/`afterEach` hooks, and
+  /// the test's isolated browser context are created and torn down cleanly for
+  /// this assignment while the browser handle and `custom_fixture_pool` stay
+  /// alive for subsequent dispatches.
+  ///
+  /// To preserve worker-scoped suite state (`beforeAll` / worker fixtures)
+  /// across multiple sequential single-test dispatches, wrap this worker in a
+  /// [`WarmWorker`] and call [`WarmWorker::run_test`].
+  #[tracing::instrument(skip_all, fields(worker_id = self.id, test = %assignment.test.id.full_name()))]
+  pub async fn run_single_test(
+    &self,
+    browser_handle: &Arc<crate::runner::BrowserHandle>,
+    custom_fixture_pool: &FixturePool,
+    assignment: TestAssignment,
+  ) -> SingleTestRun {
+    let locks: Vec<String> = crate::locks::names(&assignment.test.annotations)
+      .map(str::to_string)
+      .collect();
+    let _held = crate::locks::acquire(locks.iter().map(String::as_str)).await;
+
+    let worker_defs = self.worker_fixture_defs(browser_handle);
+    let worker_pool = custom_fixture_pool.child_with_defs(worker_defs, FixtureScope::Worker);
+    let mut active_suites: FxHashMap<String, SuiteState> = FxHashMap::default();
+
+    // Keep context prewarming eligible for follow-up hot dispatches when enabled.
+    self
+      .pool
+      .set_remaining_work(usize::from(self.config.context_prewarm > 0));
+
+    let result = ferridriver_expect::with_expect_config(
+      self.expect_config(),
+      Box::pin(self.run_single(browser_handle, &worker_pool, &mut active_suites, assignment)),
+    )
+    .await;
+    let needs_fresh_browser = needs_fresh_browser(result.outcome.status, browser_handle);
+
+    let after_all_errors = Box::pin(self.run_after_all(&active_suites)).await;
+    for err in after_all_errors {
+      tracing::warn!(target: "ferridriver::worker", "single-test afterAll error: {err}");
+    }
+    for state in active_suites.values() {
+      if let Err(error) = state.fixture_pool.teardown_all().await {
+        tracing::warn!(target: "ferridriver::worker", "single-test suite fixture teardown error: {error}");
+      }
+    }
+    if let Err(error) = worker_pool.teardown_all().await {
+      tracing::warn!(target: "ferridriver::worker", "single-test worker fixture teardown error: {error}");
+    }
+
+    SingleTestRun {
+      result,
+      needs_fresh_browser,
     }
   }
 
@@ -1955,5 +2027,172 @@ fn expected_status_for(test: &crate::model::TestCase, browser_config: &crate::co
     ExpectedStatus::Fail
   } else {
     test.expected_status
+  }
+}
+
+/// Long-lived standby worker holding a warm [`crate::runner::BrowserHandle`],
+/// worker-scoped [`FixturePool`], and persistent suite state (`beforeAll`)
+/// across individual hot-dispatched tests.
+///
+/// Designed for orchestrators that pre-boot a
+/// pool of browser workers and dispatch individual test specifications via
+/// [`Self::run_test`] with sub-100ms context-creation overhead, tearing down
+/// the worker and browser only when [`Self::shutdown`] is called.
+pub struct WarmWorker {
+  worker: Worker,
+  browser_handle: Arc<crate::runner::BrowserHandle>,
+  root_fixture_pool: FixturePool,
+  worker_fixture_pool: FixturePool,
+  active_suites: FxHashMap<String, SuiteState>,
+  dispatched: u64,
+}
+
+impl WarmWorker {
+  /// Construct a new standby [`WarmWorker`] backed by `worker`,
+  /// `browser_handle`, and `root_fixture_pool`.
+  ///
+  /// The browser is launched lazily on first test access unless
+  /// [`Self::warm_browser`] is awaited ahead of time.
+  #[must_use]
+  pub fn new(
+    worker: Worker,
+    browser_handle: Arc<crate::runner::BrowserHandle>,
+    root_fixture_pool: FixturePool,
+  ) -> Self {
+    if let Some(event_bus) = &worker.event_bus {
+      event_bus.emit(ReporterEvent::WorkerStarted { worker_id: worker.id });
+    }
+    let worker_defs = worker.worker_fixture_defs(&browser_handle);
+    let worker_fixture_pool = root_fixture_pool.child_with_defs(worker_defs, FixtureScope::Worker);
+    Self {
+      worker,
+      browser_handle,
+      root_fixture_pool,
+      worker_fixture_pool,
+      active_suites: FxHashMap::default(),
+      dispatched: 0,
+    }
+  }
+
+  /// Borrow the underlying [`Worker`].
+  #[must_use]
+  pub fn worker(&self) -> &Worker {
+    &self.worker
+  }
+
+  /// Borrow the underlying warm [`crate::runner::BrowserHandle`].
+  #[must_use]
+  pub fn browser_handle(&self) -> &Arc<crate::runner::BrowserHandle> {
+    &self.browser_handle
+  }
+
+  /// Number of individual tests dispatched through this warm worker so far.
+  #[must_use]
+  pub const fn dispatched_count(&self) -> u64 {
+    self.dispatched
+  }
+
+  /// Eagerly launch (or return the already-running) browser process so the
+  /// first [`Self::run_test`] call pays zero launch latency.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the browser cannot be launched or connected.
+  pub async fn warm_browser(&self) -> ferridriver::Result<Arc<ferridriver::Browser>> {
+    self.browser_handle.get().await
+  }
+
+  /// Hot-dispatch one [`TestAssignment`] on this warm worker without closing
+  /// the browser or tearing down worker/suite fixtures afterward.
+  #[tracing::instrument(skip_all, fields(worker_id = self.worker.id, test = %assignment.test.id.full_name()))]
+  pub async fn run_test(&mut self, assignment: TestAssignment) -> SingleTestRun {
+    let locks: Vec<String> = crate::locks::names(&assignment.test.annotations)
+      .map(str::to_string)
+      .collect();
+    let _held = crate::locks::acquire(locks.iter().map(String::as_str)).await;
+
+    // Keep context prewarming eligible for the next hot dispatch.
+    self
+      .worker
+      .pool
+      .set_remaining_work(usize::from(self.worker.config.context_prewarm > 0));
+
+    let result = ferridriver_expect::with_expect_config(
+      self.worker.expect_config(),
+      Box::pin(self.worker.run_single(
+        &self.browser_handle,
+        &self.worker_fixture_pool,
+        &mut self.active_suites,
+        assignment,
+      )),
+    )
+    .await;
+    self.dispatched = self.dispatched.saturating_add(1);
+    let needs_fresh_browser = needs_fresh_browser(result.outcome.status, &self.browser_handle);
+
+    SingleTestRun {
+      result,
+      needs_fresh_browser,
+    }
+  }
+
+  /// Convenience wrapper around [`Self::run_test`] for a standalone
+  /// [`crate::model::TestCase`] with no suite hooks (`attempt: 1`,
+  /// `SuiteMode::Parallel`).
+  pub async fn run_test_case(&mut self, test: crate::model::TestCase) -> SingleTestRun {
+    let suite_key = test
+      .id
+      .suite
+      .as_ref()
+      .map_or_else(|| test.id.file.clone(), |s| format!("{}::{s}", test.id.file));
+    let assignment = TestAssignment {
+      test,
+      attempt: 1,
+      suite_key,
+      hooks: Arc::new(Hooks::default()),
+      suite_mode: crate::model::SuiteMode::Parallel,
+    };
+    self.run_test(assignment).await
+  }
+
+  /// Run `afterAll` for every activated suite, tear down fixture pools, drain
+  /// pre-warmed browser contexts, and close the browser handle cleanly.
+  ///
+  /// # Errors
+  ///
+  /// Returns every hook, fixture teardown, and browser close failure, joined.
+  pub async fn shutdown(self) -> ferridriver::Result<()> {
+    let mut cleanup_errors = Box::pin(self.worker.run_after_all(&self.active_suites)).await;
+
+    for state in self.active_suites.values() {
+      if let Err(error) = state.fixture_pool.teardown_all().await {
+        cleanup_errors.push(error.to_string());
+      }
+    }
+    if let Err(error) = self.worker_fixture_pool.teardown_all().await {
+      cleanup_errors.push(error.to_string());
+    }
+    if self.root_fixture_pool.scope() != FixtureScope::Global
+      && let Err(error) = self.root_fixture_pool.teardown_all().await
+    {
+      cleanup_errors.push(error.to_string());
+    }
+
+    self.worker.pool.drain().await;
+    let cleanup = self.browser_handle.close().await;
+
+    if let Some(event_bus) = &self.worker.event_bus {
+      event_bus.emit(ReporterEvent::WorkerFinished {
+        worker_id: self.worker.id,
+      });
+    }
+    if let Err(error) = cleanup {
+      cleanup_errors.push(error.to_string());
+    }
+    if cleanup_errors.is_empty() {
+      Ok(())
+    } else {
+      Err(ferridriver::FerriError::backend(cleanup_errors.join("; ")))
+    }
   }
 }

@@ -102,6 +102,7 @@ pub use model::{
 };
 pub use reporter::{EventBus, EventBusBuilder, Reporter, ReporterDriver, ReporterEvent, ReporterSet, Subscription};
 pub use runner::TestRunner;
+pub use worker::{SingleTestRun, WarmWorker, Worker};
 
 // Re-export proc macros.
 pub use ferridriver_test_macros::{

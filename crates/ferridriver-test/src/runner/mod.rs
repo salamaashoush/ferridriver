@@ -353,6 +353,79 @@ impl TestRunner {
     self.heal_hook.as_ref()
   }
 
+  /// Build a lazy [`BrowserHandle`] configured from this runner's browser
+  /// settings (connection mode, launch plan, and `context_reuse`).
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the configured browser launch plan or connection mode
+  /// cannot be resolved.
+  pub fn build_browser_handle(&self) -> ferridriver::Result<Arc<BrowserHandle>> {
+    let plan = build_launch_plan(&self.config.browser).map_err(ferridriver::FerriError::backend)?;
+    let connection = self
+      .config
+      .browser
+      .resolve_instance()
+      .map_err(|e| ferridriver::FerriError::backend(e.to_string()))?
+      .unwrap_or(ConnectMode::Launch);
+    Ok(Arc::new(
+      BrowserHandle::with_connection(plan, connection).recycling_contexts(self.config.context_reuse),
+    ))
+  }
+
+  /// Create a standby [`crate::worker::WarmWorker`] configured with this
+  /// runner's `TestConfig`, `HealHook`, seeded global fixtures, and a lazy
+  /// [`BrowserHandle`] ready for repeated single-test hot dispatch via
+  /// [`crate::worker::WarmWorker::run_test`].
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the browser launch plan cannot be resolved.
+  pub fn spawn_warm_worker(
+    &self,
+    custom_fixtures: FxHashMap<String, crate::fixture::FixtureDef>,
+    event_bus: Option<EventBus>,
+  ) -> ferridriver::Result<crate::worker::WarmWorker> {
+    let browser_handle = self.build_browser_handle()?;
+    let id = self.worker_ids.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let worker = Worker::new(id, 0, Arc::clone(&self.config), event_bus, self.live_traces)
+      .with_run_ignored(self.ignored_mode != IgnoredMode::Normal)
+      .with_heal_hook(self.heal_hook.clone());
+    let global_pool = self.build_global_pool(custom_fixtures);
+    Ok(crate::worker::WarmWorker::new(
+      worker,
+      browser_handle,
+      (*global_pool).clone(),
+    ))
+  }
+
+  /// Hot-dispatch a single [`crate::model::TestCase`] against an existing warm
+  /// [`BrowserHandle`] without tearing down the browser afterward.
+  pub async fn run_single_test(
+    &self,
+    browser_handle: &Arc<BrowserHandle>,
+    test: crate::model::TestCase,
+  ) -> crate::worker::SingleTestRun {
+    let id = self.worker_ids.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let worker = Worker::new(id, 0, Arc::clone(&self.config), None, self.live_traces)
+      .with_run_ignored(self.ignored_mode != IgnoredMode::Normal)
+      .with_heal_hook(self.heal_hook.clone());
+    let global_pool = self.build_global_pool(FxHashMap::default());
+    let suite_key = test
+      .id
+      .suite
+      .as_ref()
+      .map_or_else(|| test.id.file.clone(), |s| format!("{}::{s}", test.id.file));
+    let assignment = crate::dispatcher::TestAssignment {
+      test,
+      attempt: 1,
+      suite_key,
+      hooks: Arc::new(Hooks::default()),
+      suite_mode: crate::model::SuiteMode::Parallel,
+    };
+    worker.run_single_test(browser_handle, &global_pool, assignment).await
+  }
+
   /// Seed pre-constructed values into the run's shared [`FixtureScope::Global`]
   /// fixture pool so every worker and test can inject them by name.
   #[must_use]

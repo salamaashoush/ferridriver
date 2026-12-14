@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::Result;
+use crate::error::{FerriError, Result};
+use crate::options::{AriaSnapshotMode, AriaSnapshotOptions, EvaluateOptions};
 use crate::snapshot::SnapshotOptions;
 
 use super::Page;
@@ -22,10 +23,47 @@ pub const DEFAULT_MAX_TABLES: usize = 25;
 /// Default maximum number of data rows extracted per HTML table.
 pub const DEFAULT_MAX_TABLE_ROWS: usize = 200;
 
+/// Timeout for scoped element extraction (milliseconds).
+const SCOPED_EXTRACT_TIMEOUT_MS: u64 = 5_000;
+
+/// DOM-to-Markdown walker applied to a single matched element when `selector`
+/// is supplied to [`Page::extract_structured`].
+const SCOPED_MARKDOWN_JS: &str = r"function(el) {
+  const clone = el.cloneNode(true);
+  clone.querySelectorAll('script,style,noscript,svg,iframe').forEach(n => n.remove());
+  function walk(node) {
+    if (node.nodeType === 3) return (node.textContent || '').replace(/\s+/g, ' ');
+    if (node.nodeType !== 1) return '';
+    const tag = node.tagName.toLowerCase();
+    const children = [...node.childNodes].map(walk).join('');
+    if (/^h[1-6]$/.test(tag)) return '\n' + '#'.repeat(parseInt(tag[1], 10)) + ' ' + children.trim() + '\n';
+    if (tag === 'p' || tag === 'div') return '\n' + children.trim() + '\n';
+    if (tag === 'br') return '\n';
+    if (tag === 'li') return '- ' + children.trim() + '\n';
+    if (tag === 'a') return '[' + children.trim() + '](' + (node.getAttribute('href') || '') + ')';
+    if (tag === 'strong' || tag === 'b') return '**' + children.trim() + '**';
+    if (tag === 'em' || tag === 'i') return '*' + children.trim() + '*';
+    if (tag === 'code') return '`' + children.trim() + '`';
+    if (tag === 'pre') return '\n```\n' + children.trim() + '\n```\n';
+    if (tag === 'img') return '![' + (node.getAttribute('alt') || '') + '](' + (node.getAttribute('src') || '') + ')';
+    return children;
+  }
+  return walk(clone).replace(/\n{3,}/g, '\n\n').trim();
+}";
+
 /// Options controlling [`Page::extract_structured`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ExtractStructuredOptions {
+  /// Optional CSS selector to scope table, markdown, and ARIA extraction
+  /// (e.g. `"main"`, `"article"`, `"#pricing"`).
+  pub selector: Option<String>,
+  /// Include `<script type="application/ld+json">` blocks (default `true`).
+  pub include_json_ld: Option<bool>,
+  /// Include `<meta>` and `OpenGraph` (`og:*`) metadata (default `true`).
+  pub include_meta: Option<bool>,
+  /// Include extracted HTML `<table>` structures (default `true`).
+  pub include_tables: Option<bool>,
   /// Include clean Markdown body extraction (default `true`).
   pub include_markdown: Option<bool>,
   /// Include compact ARIA accessibility summary (default `true`).
@@ -95,6 +133,7 @@ pub struct StructuredExtraction {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct RawDomExtraction {
+  selector_not_found: bool,
   title: String,
   canonical_url: Option<String>,
   lang: Option<String>,
@@ -104,12 +143,35 @@ struct RawDomExtraction {
   tables: Vec<ExtractedTable>,
 }
 
-fn build_dom_extract_js(max_tables: usize, max_table_rows: usize) -> String {
+fn build_dom_extract_js(
+  selector: Option<&str>,
+  include_json_ld: bool,
+  include_meta: bool,
+  include_tables: bool,
+  max_tables: usize,
+  max_table_rows: usize,
+) -> String {
+  let selector_json = selector.map_or_else(
+    || "null".to_owned(),
+    |sel| serde_json::to_string(sel).unwrap_or_else(|_| "null".to_owned()),
+  );
   format!(
     r#"(() => {{
+  const SELECTOR = {selector_json};
+  const INCLUDE_JSON_LD = {include_json_ld};
+  const INCLUDE_META = {include_meta};
+  const INCLUDE_TABLES = {include_tables};
   const MAX_TABLES = {max_tables};
   const MAX_ROWS = {max_table_rows};
   const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
+
+  let root = document;
+  if (SELECTOR !== null) {{
+    root = document.querySelector(SELECTOR);
+    if (!root) {{
+      return JSON.stringify({{ selectorNotFound: true }});
+    }}
+  }}
 
   const title = norm(document.title || '');
   const canonicalEl = document.querySelector('link[rel="canonical"]');
@@ -118,71 +180,89 @@ fn build_dom_extract_js(max_tables: usize, max_table_rows: usize) -> String {
   const lang = langRaw.trim() || null;
 
   const jsonLdRaw = [];
-  for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {{
-    const text = (script.textContent || '').trim();
-    if (text) jsonLdRaw.push(text);
+  if (INCLUDE_JSON_LD) {{
+    let scripts = Array.from(root.querySelectorAll('script[type="application/ld+json"]'));
+    if (scripts.length === 0 && root !== document) {{
+      scripts = Array.from(document.querySelectorAll('script[type="application/ld+json"]'));
+    }}
+    for (const script of scripts) {{
+      const text = (script.textContent || '').trim();
+      if (text) jsonLdRaw.push(text);
+    }}
   }}
 
   const openGraph = {{}};
   const meta = {{}};
-  for (const el of document.querySelectorAll('meta[content]')) {{
-    const content = (el.getAttribute('content') || '').trim();
-    if (!content) continue;
-    const prop = (el.getAttribute('property') || '').trim();
-    const name = (el.getAttribute('name') || '').trim();
-    if (prop && prop.toLowerCase().startsWith('og:')) {{
-      if (!(prop in openGraph)) openGraph[prop] = content;
-    }} else if (name && name.toLowerCase().startsWith('og:')) {{
-      if (!(name in openGraph)) openGraph[name] = content;
-    }} else if (name) {{
-      if (!(name in meta)) meta[name] = content;
-    }} else if (prop) {{
-      if (!(prop in meta)) meta[prop] = content;
+  if (INCLUDE_META) {{
+    for (const el of document.querySelectorAll('meta[content]')) {{
+      const content = (el.getAttribute('content') || '').trim();
+      if (!content) continue;
+      const prop = (el.getAttribute('property') || '').trim();
+      const name = (el.getAttribute('name') || '').trim();
+      if (prop && prop.toLowerCase().startsWith('og:')) {{
+        if (!(prop in openGraph)) openGraph[prop] = content;
+      }} else if (name && name.toLowerCase().startsWith('og:')) {{
+        if (!(name in openGraph)) openGraph[name] = content;
+      }} else if (name) {{
+        if (!(name in meta)) meta[name] = content;
+      }} else if (prop) {{
+        if (!(prop in meta)) meta[prop] = content;
+      }}
     }}
   }}
 
   const tables = [];
-  for (const table of document.querySelectorAll('table')) {{
-    if (tables.length >= MAX_TABLES) break;
-    const captionEl = table.querySelector(':scope > caption');
-    const caption = captionEl ? norm(captionEl.textContent) || null : null;
-    const allRows = Array.from(table.querySelectorAll('tr'));
-    if (allRows.length === 0) continue;
-
-    let headers = [];
-    let bodyRows = [];
-    const theadRows = Array.from(table.querySelectorAll(':scope > thead > tr'));
-    if (theadRows.length > 0) {{
-      const headerRow = theadRows[theadRows.length - 1];
-      headers = Array.from(headerRow.querySelectorAll('th,td')).map(c => norm(c.innerText || c.textContent));
-      bodyRows = allRows.filter(r => !theadRows.includes(r));
-    }} else {{
-      const firstCells = Array.from(allRows[0].querySelectorAll(':scope > th'));
-      if (firstCells.length > 0 && allRows[0].querySelectorAll(':scope > td').length === 0) {{
-        headers = firstCells.map(c => norm(c.innerText || c.textContent));
-        bodyRows = allRows.slice(1);
-      }} else {{
-        bodyRows = allRows;
-      }}
+  if (INCLUDE_TABLES) {{
+    const tableEls = [];
+    if (root !== document && root.tagName && root.tagName.toLowerCase() === 'table') {{
+      tableEls.push(root);
     }}
+    for (const t of root.querySelectorAll('table')) {{
+      tableEls.push(t);
+    }}
+    for (const table of tableEls) {{
+      if (tables.length >= MAX_TABLES) break;
+      const captionEl = table.querySelector(':scope > caption');
+      const caption = captionEl ? norm(captionEl.textContent) || null : null;
+      const allRows = Array.from(table.querySelectorAll('tr'));
+      if (allRows.length === 0) continue;
 
-    const truncated = bodyRows.length > MAX_ROWS;
-    const rows = bodyRows.slice(0, MAX_ROWS).map(r =>
-      Array.from(r.querySelectorAll(':scope > th, :scope > td')).map(c => norm(c.innerText || c.textContent))
-    ).filter(r => r.some(cell => cell.length > 0));
+      let headers = [];
+      let bodyRows = [];
+      const theadRows = Array.from(table.querySelectorAll(':scope > thead > tr'));
+      if (theadRows.length > 0) {{
+        const headerRow = theadRows[theadRows.length - 1];
+        headers = Array.from(headerRow.querySelectorAll('th,td')).map(c => norm(c.innerText || c.textContent));
+        bodyRows = allRows.filter(r => !theadRows.includes(r));
+      }} else {{
+        const firstCells = Array.from(allRows[0].querySelectorAll(':scope > th'));
+        if (firstCells.length > 0 && allRows[0].querySelectorAll(':scope > td').length === 0) {{
+          headers = firstCells.map(c => norm(c.innerText || c.textContent));
+          bodyRows = allRows.slice(1);
+        }} else {{
+          bodyRows = allRows;
+        }}
+      }}
 
-    if (headers.length > 0 || rows.length > 0) {{
-      tables.push({{ caption, headers, rows, truncated }});
+      const truncated = bodyRows.length > MAX_ROWS;
+      const rows = bodyRows.slice(0, MAX_ROWS).map(r =>
+        Array.from(r.querySelectorAll(':scope > th, :scope > td')).map(c => norm(c.innerText || c.textContent))
+      ).filter(r => r.some(cell => cell.length > 0));
+
+      if (headers.length > 0 || rows.length > 0) {{
+        tables.push({{ caption, headers, rows, truncated }});
+      }}
     }}
   }}
 
-  return JSON.stringify({{ title, canonicalUrl, lang, jsonLdRaw, openGraph, meta, tables }});
+  return JSON.stringify({{ selectorNotFound: false, title, canonicalUrl, lang, jsonLdRaw, openGraph, meta, tables }});
 }})()"#
   )
 }
 
 /// Parse the raw JSON string produced by the DOM extraction snippet into a
 /// [`StructuredExtraction`] (pure helper for unit testing and reuse).
+#[cfg(test)]
 pub(crate) fn parse_structured_dom_payload(
   url: String,
   raw_json: &str,
@@ -191,6 +271,16 @@ pub(crate) fn parse_structured_dom_payload(
   max_text_chars: usize,
 ) -> StructuredExtraction {
   let parsed: RawDomExtraction = serde_json::from_str(raw_json).unwrap_or_default();
+  parse_raw_dom_extraction(url, parsed, markdown, aria_summary, max_text_chars)
+}
+
+fn parse_raw_dom_extraction(
+  url: String,
+  parsed: RawDomExtraction,
+  markdown: Option<String>,
+  aria_summary: Option<String>,
+  max_text_chars: usize,
+) -> StructuredExtraction {
   let mut json_ld = Vec::new();
   for block in parsed.json_ld_raw {
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&block) {
@@ -237,32 +327,72 @@ impl Page {
   ///
   /// # Errors
   ///
-  /// Returns an error if the core DOM metadata extraction fails.
+  /// Returns an error if `options.selector` matches no element or the core DOM
+  /// metadata extraction fails.
   pub async fn extract_structured(self: &Arc<Self>, options: ExtractStructuredOptions) -> Result<StructuredExtraction> {
+    let selector = options.selector.as_deref().map(str::trim).filter(|sel| !sel.is_empty());
+    let include_json_ld = options.include_json_ld.unwrap_or(true);
+    let include_meta = options.include_meta.unwrap_or(true);
+    let include_tables = options.include_tables.unwrap_or(true);
     let include_markdown = options.include_markdown.unwrap_or(true);
     let include_aria = options.include_aria.unwrap_or(true);
     let max_text_chars = options.max_text_chars.unwrap_or(DEFAULT_MAX_TEXT_CHARS);
     let max_tables = options.max_tables.unwrap_or(DEFAULT_MAX_TABLES);
     let max_table_rows = options.max_table_rows.unwrap_or(DEFAULT_MAX_TABLE_ROWS);
 
-    let dom_js = build_dom_extract_js(max_tables, max_table_rows);
+    let dom_js = build_dom_extract_js(
+      selector,
+      include_json_ld,
+      include_meta,
+      include_tables,
+      max_tables,
+      max_table_rows,
+    );
     let dom_fut = self.inner.evaluate(&dom_js);
     let md_fut = async {
-      if include_markdown {
-        self.markdown().await.ok()
+      if !include_markdown {
+        return None;
+      }
+      if let Some(sel) = selector {
+        self
+          .locator(sel)
+          .evaluate(
+            SCOPED_MARKDOWN_JS,
+            crate::protocol::SerializedArgument::default(),
+            Some(true),
+          )
+          .options(EvaluateOptions {
+            timeout: Some(SCOPED_EXTRACT_TIMEOUT_MS),
+          })
+          .await
+          .ok()
+          .map(|v| v.as_string_lossy())
       } else {
-        None
+        self.markdown().await.ok()
       }
     };
     let aria_fut = async {
-      if include_aria {
+      if !include_aria {
+        return None;
+      }
+      if let Some(sel) = selector {
+        self
+          .locator(sel)
+          .aria_snapshot()
+          .options(AriaSnapshotOptions {
+            mode: Some(AriaSnapshotMode::Ai),
+            depth: None,
+            boxes: None,
+            timeout: Some(SCOPED_EXTRACT_TIMEOUT_MS),
+          })
+          .await
+          .ok()
+      } else {
         self
           .snapshot_for_ai_impl(SnapshotOptions::default())
           .await
           .ok()
           .map(|s| s.full)
-      } else {
-        None
       }
     };
 
@@ -273,10 +403,19 @@ impl Page {
       Some(other) => other.to_string(),
       None => "{}".to_owned(),
     };
+    let parsed: RawDomExtraction = serde_json::from_str(&raw_json).unwrap_or_default();
+    if parsed.selector_not_found
+      && let Some(sel) = selector
+    {
+      return Err(FerriError::invalid_argument(
+        "extract_structured",
+        format!("selector '{sel}' did not match any element"),
+      ));
+    }
 
-    Ok(parse_structured_dom_payload(
+    Ok(parse_raw_dom_extraction(
       self.url(),
-      &raw_json,
+      parsed,
       markdown,
       aria_summary,
       max_text_chars,
@@ -361,5 +500,16 @@ mod tests {
     let text = "hello 🌍 world".to_owned();
     let truncated = truncate_chars(text, 7);
     assert_eq!(truncated, "hello 🌍\n...[truncated]");
+  }
+
+  #[test]
+  fn build_dom_extract_js_embeds_selector_and_include_flags() {
+    let js = build_dom_extract_js(Some("main#pricing"), false, true, false, 10, 50);
+    assert!(js.contains(r#"const SELECTOR = "main#pricing";"#), "{js}");
+    assert!(js.contains("const INCLUDE_JSON_LD = false;"), "{js}");
+    assert!(js.contains("const INCLUDE_META = true;"), "{js}");
+    assert!(js.contains("const INCLUDE_TABLES = false;"), "{js}");
+    assert!(js.contains("const MAX_TABLES = 10;"), "{js}");
+    assert!(js.contains("const MAX_ROWS = 50;"), "{js}");
   }
 }

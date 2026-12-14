@@ -1,7 +1,10 @@
-use crate::params::{EvaluateParams, ScreenshotParams_, SearchPageParams, SnapshotFormat, SnapshotParams};
+use crate::params::{
+  EvaluateParams, ExtractStructuredParams, ScreenshotParams_, SearchPageParams, SnapshotFormat, SnapshotParams,
+};
 use crate::server::McpServer;
 use base64::Engine;
 use ferridriver::options::{AriaSnapshotMode, AriaSnapshotOptions, EvaluateOptions, ScreenshotOptions};
+use ferridriver::page::ExtractStructuredOptions;
 use rmcp::{
   ErrorData,
   handler::server::wrapper::Parameters,
@@ -262,6 +265,47 @@ impl McpServer {
         Ok(self.ok_text(self.maybe_wrap_untrusted(&page.url(), formatted)))
       })
       .await
+  }
+
+  #[tool(
+    name = "extract_structured",
+    title = "Extract Structured Page Data",
+    description = "Extract structured machine-readable data from the current page as JSON: \
+    JSON-LD (`<script type=\"application/ld+json\">`), OpenGraph (`og:*`) and standard `<meta>` \
+    tags, parsed HTML `<table>` headers/rows, and optional clean Markdown. Supports `selector` \
+    scoping, per-section toggles (`include_json_ld`, `include_meta`, `include_tables`, \
+    `include_markdown`), and `max_chars` UTF-8-safe truncation.",
+    annotations(read_only_hint = true, open_world_hint = false)
+  )]
+  async fn extract_structured(
+    &self,
+    Parameters(p): Parameters<ExtractStructuredParams>,
+  ) -> Result<CallToolResult, ErrorData> {
+    self
+      .on_page(p.session.as_opt(), async |page, _s| {
+        let opts = build_extract_structured_options(&p);
+        let extracted = page.extract_structured(opts).await.map_err(Self::err)?;
+        let url = extracted.url.clone();
+        let json = serde_json::to_string_pretty(&extracted).map_err(Self::err)?;
+        Ok(self.ok_text(self.maybe_wrap_untrusted(&url, json)))
+      })
+      .await
+  }
+}
+
+/// Translate MCP [`ExtractStructuredParams`] into core [`ExtractStructuredOptions`].
+#[must_use]
+pub(crate) fn build_extract_structured_options(p: &ExtractStructuredParams) -> ExtractStructuredOptions {
+  ExtractStructuredOptions {
+    selector: p.selector.clone(),
+    include_json_ld: p.include_json_ld,
+    include_meta: p.include_meta,
+    include_tables: p.include_tables,
+    include_markdown: p.include_markdown,
+    include_aria: Some(false),
+    max_text_chars: p.max_chars,
+    max_tables: None,
+    max_table_rows: None,
   }
 }
 
@@ -582,5 +626,64 @@ mod tests {
     // Zero budget also works cleanly without panic.
     let zero = truncate_snapshot_output("abcdef", 0);
     assert!(zero.contains("6 chars omitted (limit: 0)"));
+  }
+
+  #[test]
+  fn extract_structured_params_deserialize_and_map_options() -> Result<(), serde_json::Error> {
+    let empty: ExtractStructuredParams = serde_json::from_value(json!({}))?;
+    let default_opts = build_extract_structured_options(&empty);
+    assert!(default_opts.selector.is_none());
+    assert!(default_opts.include_json_ld.is_none());
+    assert!(default_opts.include_meta.is_none());
+    assert!(default_opts.include_tables.is_none());
+    assert!(default_opts.include_markdown.is_none());
+    assert_eq!(default_opts.include_aria, Some(false));
+    assert!(default_opts.max_text_chars.is_none());
+
+    let full: ExtractStructuredParams = serde_json::from_value(json!({
+      "selector": "main#product",
+      "include_json_ld": true,
+      "include_meta": false,
+      "include_tables": true,
+      "include_markdown": false,
+      "max_chars": 4096,
+      "session": "staging:buyer"
+    }))?;
+    assert_eq!(full.session.session.as_deref(), Some("staging:buyer"));
+    let opts = build_extract_structured_options(&full);
+    assert_eq!(opts.selector.as_deref(), Some("main#product"));
+    assert_eq!(opts.include_json_ld, Some(true));
+    assert_eq!(opts.include_meta, Some(false));
+    assert_eq!(opts.include_tables, Some(true));
+    assert_eq!(opts.include_markdown, Some(false));
+    assert_eq!(opts.include_aria, Some(false));
+    assert_eq!(opts.max_text_chars, Some(4096));
+    Ok(())
+  }
+
+  #[test]
+  fn tool_router_exposes_extract_structured_with_expected_schema() {
+    let router = McpServer::tool_router();
+    let tool = router
+      .get("extract_structured")
+      .expect("extract_structured tool registered");
+    assert_eq!(tool.name.as_ref(), "extract_structured");
+    assert_eq!(tool.annotations.as_ref().and_then(|a| a.read_only_hint), Some(true));
+    let props = tool
+      .input_schema
+      .get("properties")
+      .and_then(serde_json::Value::as_object)
+      .expect("input schema properties");
+    for field in [
+      "selector",
+      "include_json_ld",
+      "include_meta",
+      "include_tables",
+      "include_markdown",
+      "max_chars",
+      "session",
+    ] {
+      assert!(props.contains_key(field), "missing schema property '{field}'");
+    }
   }
 }

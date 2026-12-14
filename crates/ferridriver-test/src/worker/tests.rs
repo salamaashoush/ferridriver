@@ -287,3 +287,221 @@ async fn info_bridge_tracks_flattened_errors_attachments_status_and_test_id() {
   assert_eq!(drained[0].message, "first leaf");
   assert_eq!(drained[1].message, "second leaf");
 }
+
+struct HookCounters {
+  before_all: std::sync::Arc<std::sync::atomic::AtomicU32>,
+  after_all: std::sync::Arc<std::sync::atomic::AtomicU32>,
+  before_each: std::sync::Arc<std::sync::atomic::AtomicU32>,
+  after_each: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+fn counting_hooks() -> (std::sync::Arc<crate::model::Hooks>, HookCounters) {
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicU32, Ordering};
+
+  let counters = HookCounters {
+    before_all: Arc::new(AtomicU32::new(0)),
+    after_all: Arc::new(AtomicU32::new(0)),
+    before_each: Arc::new(AtomicU32::new(0)),
+    after_each: Arc::new(AtomicU32::new(0)),
+  };
+  let hooks = Arc::new(crate::model::Hooks {
+    before_all: vec![Arc::new({
+      let c = Arc::clone(&counters.before_all);
+      move |_pool| {
+        let c = Arc::clone(&c);
+        Box::pin(async move {
+          c.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        })
+      }
+    })],
+    after_all: vec![Arc::new({
+      let c = Arc::clone(&counters.after_all);
+      move |_pool| {
+        let c = Arc::clone(&c);
+        Box::pin(async move {
+          c.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        })
+      }
+    })],
+    before_each: vec![Arc::new({
+      let c = Arc::clone(&counters.before_each);
+      move |_pool, _info| {
+        let c = Arc::clone(&c);
+        Box::pin(async move {
+          c.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        })
+      }
+    })],
+    after_each: vec![Arc::new({
+      let c = Arc::clone(&counters.after_each);
+      move |_pool, _info| {
+        let c = Arc::clone(&c);
+        Box::pin(async move {
+          c.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        })
+      }
+    })],
+  });
+  (hooks, counters)
+}
+
+fn hot_dispatch_case(
+  name: &str,
+  fail: bool,
+  body_calls: &std::sync::Arc<std::sync::atomic::AtomicU32>,
+) -> crate::model::TestCase {
+  use std::sync::Arc;
+  use std::sync::atomic::Ordering;
+
+  let calls = Arc::clone(body_calls);
+  crate::model::TestCase {
+    id: crate::model::TestId {
+      root_path: None,
+      repeat_each_index: 0,
+      file: "hot_dispatch.spec.rs".to_owned(),
+      suite: Some("standby".to_owned()),
+      name: name.to_owned(),
+      line: None,
+      column: None,
+    },
+    test_fn: Arc::new(move |pool| {
+      let calls = Arc::clone(&calls);
+      Box::pin(async move {
+        calls.fetch_add(1, Ordering::SeqCst);
+        let tag = pool.get::<String>("seed_tag").await?;
+        if tag.as_str() != "warm-v1" {
+          return Err(crate::model::TestFailure::msg(format!("unexpected seed_tag: {tag}")));
+        }
+        if fail {
+          Err(crate::model::TestFailure::msg("intentional failure"))
+        } else {
+          Ok(())
+        }
+      })
+    }),
+    fixture_requests: Vec::new(),
+    annotations: Vec::new(),
+    timeout: None,
+    retries: None,
+    expected_status: crate::model::ExpectedStatus::Pass,
+    use_options: None,
+    metadata: None,
+  }
+}
+
+#[tokio::test]
+async fn worker_run_single_test_and_runner_hot_dispatch() {
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicU32, Ordering};
+
+  use crate::config::{CliOverrides, TestConfig};
+  use crate::dispatcher::TestAssignment;
+  use crate::fixture::{FixturePool, FixtureScope};
+  use crate::model::{SuiteMode, TestStatus};
+  use crate::runner::{BrowserHandle, TestRunner};
+  use crate::worker::Worker;
+
+  let (hooks, counters) = counting_hooks();
+  let body_calls = Arc::new(AtomicU32::new(0));
+  let config = Arc::new(TestConfig::default());
+  let browser_handle = Arc::new(BrowserHandle::new(ferridriver::options::LaunchPlan::default()));
+  let global_pool = FixturePool::new(rustc_hash::FxHashMap::default(), FixtureScope::Global);
+  global_pool.inject("seed_tag", Arc::new("warm-v1".to_owned()));
+
+  let worker = Worker::new(1, 0, config, None, false);
+  let r1 = worker
+    .run_single_test(
+      &browser_handle,
+      &global_pool,
+      TestAssignment {
+        test: hot_dispatch_case("direct-1", false, &body_calls),
+        attempt: 1,
+        suite_key: "hot_dispatch.spec.rs::standby".to_owned(),
+        hooks: Arc::clone(&hooks),
+        suite_mode: SuiteMode::Parallel,
+      },
+    )
+    .await;
+  assert_eq!(r1.result.outcome.status, TestStatus::Passed);
+  assert!(!r1.needs_fresh_browser);
+  assert_eq!(counters.before_all.load(Ordering::SeqCst), 1);
+  assert_eq!(counters.after_all.load(Ordering::SeqCst), 1);
+  assert_eq!(body_calls.load(Ordering::SeqCst), 1);
+
+  let mut seeded: rustc_hash::FxHashMap<String, Arc<dyn std::any::Any + Send + Sync>> =
+    rustc_hash::FxHashMap::default();
+  seeded.insert("seed_tag".to_owned(), Arc::new("warm-v1".to_owned()));
+  let runner = TestRunner::new(TestConfig::default(), CliOverrides::default()).with_global_fixtures(seeded);
+  let fresh_handle = runner.build_browser_handle().expect("build browser handle");
+  let single = runner
+    .run_single_test(&fresh_handle, hot_dispatch_case("runner-single", false, &body_calls))
+    .await;
+  assert_eq!(single.result.outcome.status, TestStatus::Passed);
+  assert!(!single.needs_fresh_browser);
+  assert!(fresh_handle.try_get().is_none());
+}
+
+#[tokio::test]
+async fn warm_worker_preserves_suite_state_until_shutdown() {
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicU32, Ordering};
+  use std::time::Instant;
+
+  use crate::config::TestConfig;
+  use crate::dispatcher::TestAssignment;
+  use crate::fixture::{FixturePool, FixtureScope};
+  use crate::model::{SuiteMode, TestStatus};
+  use crate::runner::BrowserHandle;
+  use crate::worker::{WarmWorker, Worker};
+
+  let (hooks, counters) = counting_hooks();
+  let body_calls = Arc::new(AtomicU32::new(0));
+  let config = Arc::new(TestConfig::default());
+  let browser_handle = Arc::new(BrowserHandle::new(ferridriver::options::LaunchPlan::default()));
+  let global_pool = FixturePool::new(rustc_hash::FxHashMap::default(), FixtureScope::Global);
+  global_pool.inject("seed_tag", Arc::new("warm-v1".to_owned()));
+
+  let mut warm = WarmWorker::new(Worker::new(2, 0, config, None, false), browser_handle, global_pool);
+  let t0 = Instant::now();
+  let w1 = warm
+    .run_test(TestAssignment {
+      test: hot_dispatch_case("warm-1", false, &body_calls),
+      attempt: 1,
+      suite_key: "hot_dispatch.spec.rs::standby".to_owned(),
+      hooks: Arc::clone(&hooks),
+      suite_mode: SuiteMode::Parallel,
+    })
+    .await;
+  let w2 = warm
+    .run_test(TestAssignment {
+      test: hot_dispatch_case("warm-2", true, &body_calls),
+      attempt: 1,
+      suite_key: "hot_dispatch.spec.rs::standby".to_owned(),
+      hooks: Arc::clone(&hooks),
+      suite_mode: SuiteMode::Parallel,
+    })
+    .await;
+  let elapsed = t0.elapsed();
+
+  assert_eq!(w1.result.outcome.status, TestStatus::Passed);
+  assert_eq!(w2.result.outcome.status, TestStatus::Failed);
+  assert_eq!(warm.dispatched_count(), 2);
+  assert_eq!(counters.before_all.load(Ordering::SeqCst), 1);
+  assert_eq!(counters.after_all.load(Ordering::SeqCst), 0);
+  assert_eq!(counters.before_each.load(Ordering::SeqCst), 2);
+  assert_eq!(counters.after_each.load(Ordering::SeqCst), 2);
+  assert_eq!(body_calls.load(Ordering::SeqCst), 2);
+  assert!(
+    elapsed.as_millis() < 500,
+    "expected sub-100ms hot-dispatch overhead, took {}ms",
+    elapsed.as_millis()
+  );
+
+  warm.shutdown().await.expect("warm worker shutdown");
+  assert_eq!(counters.after_all.load(Ordering::SeqCst), 1);
+}

@@ -59,6 +59,25 @@ impl Page {
     }))
   }
 
+  /// Mount an in-process [`crate::mock::MockRouter`] on this page via
+  /// [`crate::route::route_handler_from_adapter`].
+  ///
+  /// Returns a [`crate::disposable::Disposable`] that unregisters the mock
+  /// route when disposed.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if route interception cannot be installed on this page.
+  pub async fn route_mock(&self, router: Arc<crate::mock::MockRouter>) -> Result<crate::disposable::Disposable> {
+    self
+      .route(
+        crate::url_matcher::UrlMatcher::any(),
+        crate::route::route_handler_from_adapter(router),
+        None,
+      )
+      .await
+  }
+
   /// Playwright: `page.routeFromHAR(har, options?)`. Replay recorded
   /// responses from a HAR file (plain `.har` or `.zip` archive) for
   /// matching requests, or with `update: true` record this page's
