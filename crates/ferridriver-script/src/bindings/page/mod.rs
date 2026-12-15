@@ -1668,6 +1668,28 @@ crate::bindings::macros::qjs_impl! {
       .await
   }
 
+  /// ferridriver-specific: structured page extraction (`JSON-LD`, `OpenGraph`,
+  /// `<meta>`, HTML `<table>`s, optional Markdown/ARIA summary, and optional
+  /// lightweight JSON Schema validation returning `schemaValid` and
+  /// `schemaErrors`).
+  ///
+  /// # Errors
+  ///
+  /// Rejects with a `TypeError` when `options` is malformed, or with a
+  /// `FerriError` if `options.selector` does not match an element or DOM
+  /// extraction fails.
+  #[qjs(rename = "extractStructured")]
+  pub async fn extract_structured<'js>(
+    &self,
+    call_site: crate::bindings::CallSite,
+    ctx: rquickjs::Ctx<'js>,
+    options: rquickjs::function::Opt<rquickjs::Value<'js>>,
+  ) -> rquickjs::Result<rquickjs::Value<'js>> {
+    call_site
+      .scope(async move { self.extract_structured_impl(&ctx, options).await })
+      .await
+  }
+
   /// Playwright `page.ariaSnapshot(options?): Promise<string>`.
   ///
   /// # Errors

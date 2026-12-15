@@ -231,11 +231,14 @@ impl PageJs {
         struct JsSnap {
           depth: Option<i32>,
           track: Option<String>,
+          #[serde(alias = "strip_hidden_text")]
+          strip_hidden_text: bool,
         }
         let parsed: JsSnap = serde_from_js(ctx, v)?;
         ferridriver::snapshot::SnapshotOptions {
           depth: parsed.depth,
           track: parsed.track,
+          strip_hidden_text: parsed.strip_hidden_text,
         }
       },
     };
@@ -256,6 +259,16 @@ impl PageJs {
     }
     obj.set("refMap", ref_map)?;
     obj.into_js(ctx)
+  }
+
+  pub(super) async fn extract_structured_impl<'js>(
+    &self,
+    ctx: &Ctx<'js>,
+    options: Opt<Value<'js>>,
+  ) -> rquickjs::Result<Value<'js>> {
+    let core_opts = parse_extract_structured_options(ctx, options)?;
+    let extracted = self.inner.extract_structured(core_opts).await.into_js_with(ctx)?;
+    serde_to_js(ctx, &extracted)
   }
 
   pub(super) async fn aria_snapshot_impl<'js>(
@@ -280,5 +293,63 @@ impl PageJs {
       .await
       .into_js_with(ctx)?;
     json_to_js(ctx, &serde_json::Value::Array(json))
+  }
+}
+
+pub(crate) fn parse_extract_structured_options<'js>(
+  ctx: &Ctx<'js>,
+  options: Opt<Value<'js>>,
+) -> rquickjs::Result<ferridriver::page::ExtractStructuredOptions> {
+  match options.into_inner() {
+    None => Ok(ferridriver::page::ExtractStructuredOptions::default()),
+    Some(v) if v.is_undefined() || v.is_null() => Ok(ferridriver::page::ExtractStructuredOptions::default()),
+    Some(v) => serde_from_js::<ferridriver::page::ExtractStructuredOptions>(ctx, v),
+  }
+}
+
+#[cfg(test)]
+mod extract_structured_binding_tests {
+  use super::parse_extract_structured_options;
+  use rquickjs::function::Opt;
+
+  #[test]
+  fn parse_extract_structured_options_accepts_js_object_with_schema() {
+    let runtime = rquickjs::Runtime::new().expect("rquickjs runtime");
+    let context = rquickjs::Context::full(&runtime).expect("rquickjs context");
+    context.with(|ctx| {
+      let empty = parse_extract_structured_options(&ctx, Opt(None)).expect("default opts");
+      assert!(empty.selector.is_none());
+      assert!(empty.schema.is_none());
+
+      let val: rquickjs::Value<'_> = ctx
+        .eval(
+          r#"({
+            selector: "main#content",
+            includeJsonLd: true,
+            includeMeta: false,
+            includeTables: true,
+            includeMarkdown: false,
+            includeAria: false,
+            maxTextChars: 2048,
+            schema: {
+              type: "object",
+              required: ["title", "tables"],
+              properties: { title: { type: "string" }, tables: { type: "array" } }
+            }
+          })"#,
+        )
+        .expect("eval options");
+      let parsed = parse_extract_structured_options(&ctx, Opt(Some(val))).expect("parsed opts");
+      assert_eq!(parsed.selector.as_deref(), Some("main#content"));
+      assert_eq!(parsed.include_json_ld, Some(true));
+      assert_eq!(parsed.include_meta, Some(false));
+      assert_eq!(parsed.include_tables, Some(true));
+      assert_eq!(parsed.include_markdown, Some(false));
+      assert_eq!(parsed.include_aria, Some(false));
+      assert_eq!(parsed.max_text_chars, Some(2048));
+      let schema = parsed.schema.expect("schema parsed");
+      assert_eq!(schema["type"], "object");
+      assert_eq!(schema["required"][0], "title");
+    });
   }
 }

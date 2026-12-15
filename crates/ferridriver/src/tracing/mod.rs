@@ -205,6 +205,10 @@ impl Tracing {
       },
       None => crate::trace::TraceLocation::temporary(),
     };
+    let mut options = options;
+    if options.scoped_secrets.is_none() {
+      options.scoped_secrets = ctx.scoped_secrets().await;
+    }
     let recorder = std::sync::Arc::new(crate::trace::TraceRecorder::new(
       &options,
       browser_name.to_string(),

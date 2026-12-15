@@ -72,6 +72,9 @@ pub const SCOPED_MARKDOWN_JS: &str = r"function(el) {
   return walk(el).replace(/\n{3,}/g, '\n\n').trim();
 }";
 
+/// Alias for [`ExtractStructuredOptions`].
+pub type ExtractOptions = ExtractStructuredOptions;
+
 /// Options controlling [`Page::extract_structured`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -80,22 +83,35 @@ pub struct ExtractStructuredOptions {
   /// (e.g. `"main"`, `"article"`, `"#pricing"`).
   pub selector: Option<String>,
   /// Include `<script type="application/ld+json">` blocks (default `true`).
+  #[serde(alias = "include_json_ld")]
   pub include_json_ld: Option<bool>,
   /// Include `<meta>` and `OpenGraph` (`og:*`) metadata (default `true`).
+  #[serde(alias = "include_meta")]
   pub include_meta: Option<bool>,
   /// Include extracted HTML `<table>` structures (default `true`).
+  #[serde(alias = "include_tables")]
   pub include_tables: Option<bool>,
   /// Include clean Markdown body extraction (default `true`).
+  #[serde(alias = "include_markdown")]
   pub include_markdown: Option<bool>,
   /// Include compact ARIA accessibility summary (default `true`).
+  #[serde(alias = "include_aria")]
   pub include_aria: Option<bool>,
   /// Maximum character count for `markdown` and `aria_summary`
   /// (default [`DEFAULT_MAX_TEXT_CHARS`]).
+  #[serde(alias = "maxChars", alias = "max_chars", alias = "max_text_chars")]
   pub max_text_chars: Option<usize>,
   /// Maximum number of HTML tables to extract (default [`DEFAULT_MAX_TABLES`]).
+  #[serde(alias = "max_tables")]
   pub max_tables: Option<usize>,
   /// Maximum number of rows per extracted table (default [`DEFAULT_MAX_TABLE_ROWS`]).
+  #[serde(alias = "max_table_rows")]
   pub max_table_rows: Option<usize>,
+  /// Optional lightweight JSON Schema used to structurally validate the
+  /// extracted output (`required`, `properties`, `items`, `type` supporting
+  /// `string | number | integer | boolean | array | object`).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub schema: Option<serde_json::Value>,
 }
 
 /// One extracted HTML `<table>`.
@@ -116,8 +132,12 @@ pub struct ExtractedTable {
   pub truncated: bool,
 }
 
+const fn default_schema_valid() -> bool {
+  true
+}
+
 /// Structured page representation returned by [`Page::extract_structured`].
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StructuredExtraction {
   /// Current page URL.
@@ -149,6 +169,209 @@ pub struct StructuredExtraction {
   /// Compact ARIA accessibility snapshot summary.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub aria_summary: Option<String>,
+  /// Whether the extracted payload satisfies `options.schema` (`true` when no
+  /// schema was supplied or all constraints passed).
+  #[serde(default = "default_schema_valid")]
+  pub schema_valid: bool,
+  /// Structural schema validation errors (empty when [`Self::schema_valid`] is `true`).
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub schema_errors: Vec<String>,
+}
+
+impl Default for StructuredExtraction {
+  fn default() -> Self {
+    Self {
+      url: String::new(),
+      title: String::new(),
+      canonical_url: None,
+      lang: None,
+      json_ld: Vec::new(),
+      open_graph: BTreeMap::new(),
+      meta: BTreeMap::new(),
+      tables: Vec::new(),
+      markdown: None,
+      aria_summary: None,
+      schema_valid: true,
+      schema_errors: Vec::new(),
+    }
+  }
+}
+
+/// Validate a JSON `value` against a lightweight structural JSON Schema.
+///
+/// Supports:
+/// - `type`: `"string"`, `"number"`, `"integer"`, `"boolean"`, `"array"`,
+///   `"object"`, `"null"`, or an array of allowed type names
+/// - `required`: required property keys on JSON objects
+/// - `properties`: recursive schema validation for present object properties
+/// - `items`: recursive schema validation for JSON array elements
+/// - `enum`: allowed literal values
+/// - `minLength` / `maxLength`, `minItems` / `maxItems`, `minimum` / `maximum`
+///
+/// Returns a list of human-readable error strings (empty when valid).
+#[must_use]
+pub fn validate_json_schema(value: &serde_json::Value, schema: &serde_json::Value) -> Vec<String> {
+  let mut errors = Vec::new();
+  validate_node(value, schema, "$", &mut errors);
+  errors
+}
+
+fn json_value_matches_type(value: &serde_json::Value, expected: &str) -> bool {
+  match expected {
+    "string" => value.is_string(),
+    "number" => value.is_number(),
+    "integer" => {
+      value.as_i64().is_some()
+        || value.as_u64().is_some()
+        || value.as_f64().is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+    },
+    "boolean" => value.is_boolean(),
+    "array" => value.is_array(),
+    "object" => value.is_object(),
+    "null" => value.is_null(),
+    _ => true,
+  }
+}
+
+fn json_type_name(value: &serde_json::Value) -> &'static str {
+  match value {
+    serde_json::Value::Null => "null",
+    serde_json::Value::Bool(_) => "boolean",
+    serde_json::Value::Number(n) => {
+      if n.is_i64() || n.is_u64() {
+        "integer"
+      } else {
+        "number"
+      }
+    },
+    serde_json::Value::String(_) => "string",
+    serde_json::Value::Array(_) => "array",
+    serde_json::Value::Object(_) => "object",
+  }
+}
+
+fn validate_node(value: &serde_json::Value, schema: &serde_json::Value, path: &str, errors: &mut Vec<String>) {
+  let Some(schema_obj) = schema.as_object() else {
+    return;
+  };
+
+  if let Some(type_spec) = schema_obj.get("type") {
+    let type_ok = match type_spec {
+      serde_json::Value::String(expected) => json_value_matches_type(value, expected),
+      serde_json::Value::Array(allowed) => allowed
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .any(|expected| json_value_matches_type(value, expected)),
+      _ => true,
+    };
+    if !type_ok {
+      errors.push(format!(
+        "{path}: expected type {type_spec}, got {}",
+        json_type_name(value)
+      ));
+      return;
+    }
+  }
+
+  if let Some(allowed) = schema_obj.get("enum").and_then(serde_json::Value::as_array)
+    && !allowed.iter().any(|candidate| candidate == value)
+  {
+    errors.push(format!("{path}: value is not one of the allowed enum values"));
+  }
+
+  match value {
+    serde_json::Value::String(s) => {
+      let char_len = s.chars().count();
+      if let Some(min_len) = schema_obj.get("minLength").and_then(serde_json::Value::as_u64)
+        && (char_len as u64) < min_len
+      {
+        errors.push(format!(
+          "{path}: string length {char_len} is less than minLength {min_len}"
+        ));
+      }
+      if let Some(max_len) = schema_obj.get("maxLength").and_then(serde_json::Value::as_u64)
+        && (char_len as u64) > max_len
+      {
+        errors.push(format!("{path}: string length {char_len} exceeds maxLength {max_len}"));
+      }
+    },
+    serde_json::Value::Number(n) => {
+      if let Some(num) = n.as_f64() {
+        if let Some(min) = schema_obj.get("minimum").and_then(serde_json::Value::as_f64)
+          && num < min
+        {
+          errors.push(format!("{path}: number {num} is less than minimum {min}"));
+        }
+        if let Some(max) = schema_obj.get("maximum").and_then(serde_json::Value::as_f64)
+          && num > max
+        {
+          errors.push(format!("{path}: number {num} exceeds maximum {max}"));
+        }
+      }
+    },
+    serde_json::Value::Array(items) => {
+      if let Some(min_items) = schema_obj.get("minItems").and_then(serde_json::Value::as_u64)
+        && (items.len() as u64) < min_items
+      {
+        errors.push(format!(
+          "{path}: array length {} is less than minItems {min_items}",
+          items.len()
+        ));
+      }
+      if let Some(max_items) = schema_obj.get("maxItems").and_then(serde_json::Value::as_u64)
+        && (items.len() as u64) > max_items
+      {
+        errors.push(format!(
+          "{path}: array length {} exceeds maxItems {max_items}",
+          items.len()
+        ));
+      }
+      if let Some(item_schema) = schema_obj.get("items") {
+        for (idx, item) in items.iter().enumerate() {
+          let item_path = format!("{path}[{idx}]");
+          validate_node(item, item_schema, &item_path, errors);
+        }
+      }
+    },
+    serde_json::Value::Object(map) => {
+      if let Some(required) = schema_obj.get("required").and_then(serde_json::Value::as_array) {
+        for key in required.iter().filter_map(serde_json::Value::as_str) {
+          if !map.contains_key(key) {
+            errors.push(format!("{path}: missing required property '{key}'"));
+          }
+        }
+      }
+      if let Some(properties) = schema_obj.get("properties").and_then(serde_json::Value::as_object) {
+        for (prop_name, prop_schema) in properties {
+          if let Some(prop_val) = map.get(prop_name) {
+            let prop_path = format!("{path}.{prop_name}");
+            validate_node(prop_val, prop_schema, &prop_path, errors);
+          }
+        }
+      }
+    },
+    _ => {},
+  }
+}
+
+impl StructuredExtraction {
+  /// Validate this extraction against `schema` and record `schema_valid` and
+  /// `schema_errors` in place.
+  pub fn apply_schema(&mut self, schema: Option<&serde_json::Value>) {
+    let Some(schema) = schema else {
+      self.schema_valid = true;
+      self.schema_errors.clear();
+      return;
+    };
+    let errors = match serde_json::to_value(&*self) {
+      Ok(val) => validate_json_schema(&val, schema),
+      Err(err) => vec![format!(
+        "$: failed to serialize extraction for schema validation: {err}"
+      )],
+    };
+    self.schema_valid = errors.is_empty();
+    self.schema_errors = errors;
+  }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -368,6 +591,8 @@ fn parse_raw_dom_extraction(
     tables: parsed.tables,
     markdown: markdown.map(|m| truncate_chars(m, max_text_chars)),
     aria_summary: aria_summary.map(|a| truncate_chars(a, max_text_chars)),
+    schema_valid: true,
+    schema_errors: Vec::new(),
   }
 }
 
@@ -416,13 +641,9 @@ impl Page {
       ));
     }
 
-    Ok(parse_raw_dom_extraction(
-      self.url(),
-      parsed,
-      markdown,
-      aria_summary,
-      max_text_chars,
-    ))
+    let mut extracted = parse_raw_dom_extraction(self.url(), parsed, markdown, aria_summary, max_text_chars);
+    extracted.apply_schema(options.schema.as_ref());
+    Ok(extracted)
   }
 
   async fn extract_structured_scoped(
@@ -631,5 +852,107 @@ mod tests {
     assert!(SCOPED_MARKDOWN_JS.contains("style.display === 'none'"));
     assert!(SCOPED_MARKDOWN_JS.contains("style.visibility === 'hidden'"));
     assert!(SCOPED_MARKDOWN_JS.contains("parseFloat(style.opacity)"));
+  }
+
+  #[test]
+  fn validate_json_schema_checks_required_keys_and_all_primitive_and_composite_types() {
+    let schema = json!({
+      "type": "object",
+      "required": ["name", "price", "stock", "active", "tags", "meta"],
+      "properties": {
+        "name": { "type": "string", "minLength": 2 },
+        "price": { "type": "number", "minimum": 0 },
+        "stock": { "type": "integer", "minimum": 0 },
+        "active": { "type": "boolean" },
+        "tags": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "meta": {
+          "type": "object",
+          "required": ["sku"],
+          "properties": { "sku": { "type": "string" } }
+        }
+      }
+    });
+
+    let valid = json!({
+      "name": "Widget",
+      "price": 19.99,
+      "stock": 5,
+      "active": true,
+      "tags": ["sale"],
+      "meta": { "sku": "W-01" }
+    });
+    assert!(validate_json_schema(&valid, &schema).is_empty());
+
+    let invalid = json!({
+      "name": "A",
+      "price": "not-a-number",
+      "stock": 3.5,
+      "active": "yes",
+      "tags": [123],
+      "meta": {}
+    });
+    let errors = validate_json_schema(&invalid, &schema);
+    assert!(errors.iter().any(|e| e.contains("$.name")), "{errors:?}");
+    assert!(errors.iter().any(|e| e.contains("$.price")), "{errors:?}");
+    assert!(errors.iter().any(|e| e.contains("$.stock")), "{errors:?}");
+    assert!(errors.iter().any(|e| e.contains("$.active")), "{errors:?}");
+    assert!(errors.iter().any(|e| e.contains("$.tags[0]")), "{errors:?}");
+    assert!(
+      errors.iter().any(|e| e.contains("missing required property 'sku'")),
+      "{errors:?}"
+    );
+  }
+
+  #[test]
+  fn structured_extraction_apply_schema_sets_schema_valid_and_errors() {
+    let mut extracted = StructuredExtraction {
+      url: "https://example.com/product".into(),
+      title: "Acme Widget".into(),
+      tables: vec![ExtractedTable {
+        caption: Some("Specs".into()),
+        headers: vec!["Key".into(), "Val".into()],
+        rows: vec![vec!["Weight".into(), "100g".into()]],
+        truncated: false,
+      }],
+      ..StructuredExtraction::default()
+    };
+
+    // Valid schema passes.
+    let ok_schema = json!({
+      "type": "object",
+      "required": ["url", "title", "tables"],
+      "properties": {
+        "url": { "type": "string" },
+        "title": { "type": "string", "minLength": 1 },
+        "tables": { "type": "array", "minItems": 1 }
+      }
+    });
+    extracted.apply_schema(Some(&ok_schema));
+    assert!(extracted.schema_valid);
+    assert!(extracted.schema_errors.is_empty());
+
+    // Failing schema marks schema_valid = false and populates errors.
+    let failing_schema = json!({
+      "type": "object",
+      "required": ["title", "canonicalUrl"],
+      "properties": {
+        "title": { "type": "integer" }
+      }
+    });
+    extracted.apply_schema(Some(&failing_schema));
+    assert!(!extracted.schema_valid);
+    assert!(
+      extracted
+        .schema_errors
+        .iter()
+        .any(|e| e.contains("missing required property 'canonicalUrl'")),
+      "{:?}",
+      extracted.schema_errors
+    );
+    assert!(
+      extracted.schema_errors.iter().any(|e| e.contains("$.title")),
+      "{:?}",
+      extracted.schema_errors
+    );
   }
 }

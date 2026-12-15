@@ -35,6 +35,12 @@ pub struct TracingStartOptions {
   /// Whether the recording can be read while it is still being made
   /// (Playwright's `live` option).
   pub streaming: TraceStreaming,
+  /// Optional origin-scoped secret store whose static and ephemeral (TOTP/OTP)
+  /// secrets are redacted inline before trace lines and text resources hit disk.
+  pub scoped_secrets: Option<std::sync::Arc<crate::secret_fill::ScopedSecretStore>>,
+  /// Optional static secret redactor applied inline before trace lines and text
+  /// resources hit disk.
+  pub secrets: Option<crate::response::Secrets>,
 }
 
 impl Default for TracingStartOptions {
@@ -47,6 +53,8 @@ impl Default for TracingStartOptions {
       sources: false,
       attachments: true,
       streaming: TraceStreaming::default(),
+      scoped_secrets: None,
+      secrets: None,
     }
   }
 }

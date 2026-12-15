@@ -559,7 +559,10 @@ impl McpServer {
   /// Uses a 5-second timeout to avoid hanging on unresponsive pages.
   /// Stores the `ref_map` via wait-free `ArcSwap` — never drops updates.
   pub async fn snap(&self, page: &Page, context: &str) -> String {
-    let snap_fut = page.snapshot_for_ai();
+    let snap_fut = page.snapshot_for_ai().options(ferridriver::snapshot::SnapshotOptions {
+      strip_hidden_text: true,
+      ..ferridriver::snapshot::SnapshotOptions::default()
+    });
     match tokio::time::timeout(std::time::Duration::from_secs(5), snap_fut).await {
       Ok(Ok(result)) => {
         // Wait-free store via cached ArcSwap handle

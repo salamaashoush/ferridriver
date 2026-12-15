@@ -926,6 +926,7 @@ impl From<SnapshotForAiOptions> for ferridriver::snapshot::SnapshotOptions {
     Self {
       depth: o.depth,
       track: o.track,
+      ..Self::default()
     }
   }
 }

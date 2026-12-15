@@ -495,4 +495,95 @@ mod trace_tests {
     assert_eq!(parsed["message"].as_str(), Some("expect(received).toBe(expected)"));
     assert_eq!(parsed["stack"][0]["file"].as_str(), Some("/spec.ts"));
   }
+
+  #[test]
+  fn trace_recorder_redacts_static_and_ephemeral_secrets_before_flushing_to_disk() {
+    use std::sync::Arc;
+
+    let mut store = crate::secret_fill::ScopedSecretStore::new();
+    store.insert(
+      "API_KEY",
+      "sk_live_supersecret_999",
+      vec!["https://app.example.com".into()],
+    );
+    let store = Arc::new(store);
+    let extra_secrets = crate::response::Secrets::new([("DB_PASS".to_string(), "pg_hunter2_pass".to_string())]);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let recorder = TraceRecorder::new(
+      &TracingStartOptions {
+        title: Some("login with sk_live_supersecret_999".into()),
+        streaming: TraceStreaming::Live,
+        scoped_secrets: Some(Arc::clone(&store)),
+        secrets: Some(extra_secrets),
+        ..TracingStartOptions::default()
+      },
+      "chromium".into(),
+      serde_json::json!({}),
+      0,
+      TraceLocation::in_dir(dir.path().to_path_buf(), "redacted".to_string()),
+    )
+    .expect("spool");
+
+    // Register a dynamic ephemeral TOTP code AFTER the recorder started.
+    store.register_ephemeral_redaction("MFA_TOTP", "739204");
+
+    recorder.push_event(&TraceEvent::Before(BeforeActionEvent {
+      call_id: "call@1".into(),
+      start_time: 1.0,
+      class: "Page".into(),
+      method: "fill".into(),
+      title: "fill sk_live_supersecret_999 and 739204".into(),
+      params: serde_json::json!({ "value": "pg_hunter2_pass", "otp": "739204" }),
+      page_id: Some("page@1".into()),
+      parent_id: None,
+      step_id: Some("call@1".into()),
+      before_snapshot: None,
+      stack: Vec::new(),
+    }));
+    recorder.push_event(&TraceEvent::Console(ConsoleEvent {
+      time: 2.0,
+      message_type: "log".into(),
+      text: "token=sk_live_supersecret_999 otp=739204 db=pg_hunter2_pass".into(),
+      page_id: Some("page@1".into()),
+      url: "https://app.example.com".into(),
+      line_number: 1,
+      column_number: 1,
+      args: Vec::new(),
+    }));
+    recorder.push_resource(&TraceResource {
+      name: "body.json".into(),
+      bytes: br#"{"token":"sk_live_supersecret_999","otp":"739204","db":"pg_hunter2_pass"}"#.to_vec(),
+    });
+
+    let zip_path = dir.path().join("out.zip");
+    recorder
+      .export(
+        &zip_path,
+        &[serde_json::json!({
+          "request": { "url": "https://app.example.com/api?otp=739204&k=sk_live_supersecret_999" }
+        })],
+      )
+      .expect("export");
+
+    // Verify loose spool files on disk never contained plaintext secrets.
+    let trace_disk = std::fs::read_to_string(dir.path().join("redacted.trace")).expect("trace");
+    let net_disk = std::fs::read_to_string(dir.path().join("redacted.network")).expect("network");
+    let res_disk = std::fs::read_to_string(dir.path().join("resources/body.json")).expect("resource");
+
+    for (label, content) in [("trace", &trace_disk), ("network", &net_disk), ("resource", &res_disk)] {
+      assert!(
+        !content.contains("sk_live_supersecret_999"),
+        "{label} leaked API_KEY: {content}"
+      );
+      assert!(!content.contains("739204"), "{label} leaked ephemeral TOTP: {content}");
+      assert!(
+        !content.contains("pg_hunter2_pass"),
+        "{label} leaked static secret: {content}"
+      );
+    }
+    assert!(trace_disk.contains("<secret>API_KEY</secret>"), "{trace_disk}");
+    assert!(trace_disk.contains("<secret>MFA_TOTP</secret>"), "{trace_disk}");
+    assert!(trace_disk.contains("<secret>DB_PASS</secret>"), "{trace_disk}");
+  }
 }

@@ -1,15 +1,107 @@
 //! Disk-spooled [`TraceRecorder`] and Playwright v8 trace zip exporter.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use crate::error::{FerriError, Result};
+use crate::response::Secrets;
+use crate::secret_fill::ScopedSecretStore;
 
 use super::SCREENCAST_BURST_MS;
 use super::events::{
   AfterActionEvent, BeforeActionEvent, StackFrame, TraceEvent, TraceLocation, TraceResource, TraceStreaming,
   TracingStartOptions, context_options_line, now_epoch_ms, serialize_event,
 };
+
+/// Inline pre-flush secret redactor combining a live [`ScopedSecretStore`]
+/// (including dynamically registered ephemeral TOTP/OTP codes) and an optional
+/// static [`Secrets`] redactor.
+#[derive(Clone, Default)]
+pub struct TraceRedactor {
+  scoped: Option<Arc<ScopedSecretStore>>,
+  secrets: Option<Secrets>,
+}
+
+impl TraceRedactor {
+  /// Build a redactor from optional live scoped and static secret stores.
+  #[must_use]
+  pub fn new(scoped: Option<Arc<ScopedSecretStore>>, secrets: Option<Secrets>) -> Self {
+    Self { scoped, secrets }
+  }
+
+  /// Whether either secret source is attached.
+  #[must_use]
+  pub fn is_configured(&self) -> bool {
+    self.scoped.is_some() || self.secrets.as_ref().is_some_and(|s| !s.is_empty())
+  }
+
+  /// Redact all active static and ephemeral secrets from `text`.
+  #[must_use]
+  pub fn redact_str<'a>(&self, text: &'a str) -> Cow<'a, str> {
+    let first = match self.scoped.as_deref() {
+      Some(store) => store.redact(text),
+      None => Cow::Borrowed(text),
+    };
+    let Some(secrets) = self.secrets.as_ref().filter(|s| !s.is_empty()) else {
+      return first;
+    };
+    match first {
+      Cow::Borrowed(s) => secrets.redact(s),
+      Cow::Owned(owned) => match secrets.redact(&owned) {
+        Cow::Borrowed(_) => Cow::Owned(owned),
+        Cow::Owned(redacted) => Cow::Owned(redacted),
+      },
+    }
+  }
+
+  /// Redact text-based trace resources (`.json`, `.txt`, `.html`, `.js`, etc.)
+  /// before flushing them to disk, leaving binary media/archives untouched.
+  #[must_use]
+  pub fn redact_resource_bytes<'a>(&self, name: &str, bytes: &'a [u8]) -> Cow<'a, [u8]> {
+    if !self.is_configured() || bytes.is_empty() || resource_is_binary(name) {
+      return Cow::Borrowed(bytes);
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+      return Cow::Borrowed(bytes);
+    };
+    match self.redact_str(text) {
+      Cow::Borrowed(_) => Cow::Borrowed(bytes),
+      Cow::Owned(redacted) => Cow::Owned(redacted.into_bytes()),
+    }
+  }
+}
+
+fn resource_is_binary(name: &str) -> bool {
+  std::path::Path::new(name)
+    .extension()
+    .and_then(|e| e.to_str())
+    .is_some_and(|ext| {
+      matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "jpeg"
+          | "jpg"
+          | "png"
+          | "webp"
+          | "gif"
+          | "ico"
+          | "avif"
+          | "zip"
+          | "webm"
+          | "mp4"
+          | "mp3"
+          | "wav"
+          | "ogg"
+          | "woff"
+          | "woff2"
+          | "ttf"
+          | "otf"
+          | "wasm"
+          | "pdf"
+      )
+    })
+}
 
 /// On-disk spool for an in-flight recording: events append to a
 /// `<name>.trace` JSONL file, resources land under `resources/` as they
@@ -138,6 +230,9 @@ pub struct TraceRecorder {
   /// that outlived a previous recording (or chunk) can never reuse its
   /// node-dedup cache against the new file.
   snapshot_epoch: AtomicU64,
+  /// Inline pre-flush secret redactor applied to every JSONL trace line,
+  /// network entry, and text resource BEFORE bytes hit disk.
+  redactor: RwLock<TraceRedactor>,
 }
 
 /// Process-global source for [`TraceRecorder::snapshot_epoch`] values.
@@ -158,6 +253,7 @@ impl TraceRecorder {
   ) -> Result<Self> {
     let origin = Instant::now();
     let wall_origin = now_epoch_ms();
+    let redactor = TraceRedactor::new(options.scoped_secrets.clone(), options.secrets.clone());
     let first_line = context_options_line(
       &browser_name,
       wall_origin,
@@ -165,6 +261,7 @@ impl TraceRecorder {
       options.title.as_deref(),
       &context_options,
     );
+    let first_line = redactor.redact_str(&first_line);
     Ok(Self {
       origin,
       wall_origin,
@@ -186,7 +283,30 @@ impl TraceRecorder {
       context_options,
       spool_version: AtomicU64::new(0),
       snapshot_epoch: AtomicU64::new(NEXT_SNAPSHOT_EPOCH.fetch_add(1, Ordering::Relaxed)),
+      redactor: RwLock::new(redactor),
     })
+  }
+
+  /// Attach or replace the live [`ScopedSecretStore`] used for pre-flush
+  /// redaction (including dynamically registered ephemeral TOTP/OTP codes).
+  pub fn set_scoped_secrets(&self, store: Arc<ScopedSecretStore>) {
+    let mut guard = self.redactor.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.scoped = Some(store);
+  }
+
+  /// Attach or replace the static [`Secrets`] redactor used for pre-flush
+  /// trace redaction.
+  pub fn set_secrets(&self, secrets: Secrets) {
+    let mut guard = self.redactor.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.secrets = Some(secrets);
+  }
+
+  fn current_redactor(&self) -> TraceRedactor {
+    self
+      .redactor
+      .read()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .clone()
   }
 
   /// Title of the current chunk, as the viewer shows it.
@@ -362,20 +482,31 @@ impl TraceRecorder {
 
   pub fn push_event(&self, event: &TraceEvent) {
     let line = serialize_event(event);
+    let redactor = self.current_redactor();
+    let redacted = redactor.redact_str(&line);
     self
       .spool
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .write_line(&line);
+      .write_line(&redacted);
     self.spool_version.fetch_add(1, Ordering::Relaxed);
   }
 
   pub fn push_resource(&self, resource: &TraceResource) {
-    self
-      .spool
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .write_resource(resource);
+    let redactor = self.current_redactor();
+    let redacted_bytes = redactor.redact_resource_bytes(&resource.name, &resource.bytes);
+    let mut spool = self.spool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match redacted_bytes {
+      Cow::Borrowed(_) => spool.write_resource(resource),
+      Cow::Owned(bytes) => {
+        let scrubbed = TraceResource {
+          name: resource.name.clone(),
+          bytes,
+        };
+        spool.write_resource(&scrubbed);
+      },
+    }
+    drop(spool);
     self.spool_version.fetch_add(1, Ordering::Relaxed);
   }
 
@@ -418,6 +549,8 @@ impl TraceRecorder {
       self.title().as_deref(),
       &self.context_options,
     );
+    let redactor = self.current_redactor();
+    let first_line = redactor.redact_str(&first_line);
     let current_location = self.location();
     let mut location = if current_location.owned {
       let mut fresh = TraceLocation::temporary();
@@ -491,24 +624,24 @@ impl TraceRecorder {
     // Written beside the trace first: a recording left on disk (a live
     // directory, a run that is inspected before its zip is opened) is
     // then a complete trace on its own, network tab included.
-    self.persist_network(network_entries);
+    let redactor = self.current_redactor();
+    self.persist_network(network_entries, &redactor);
     let snapshot = self.snapshot_spool()?;
     let file = std::fs::File::create(path)
       .map_err(|e| FerriError::backend(format!("create trace zip {}: {e}", path.display())))?;
-    write_trace_zip(&snapshot, file, network_entries)
+    write_trace_zip(&snapshot, file, network_entries, &redactor)
   }
 
-  /// Write the chunk's network stream to `<name>.network`.
-  fn persist_network(&self, entries: &[serde_json::Value]) {
+  /// Write the chunk's network stream to `<name>.network`, redacting secrets
+  /// inline before bytes reach disk.
+  fn persist_network(&self, entries: &[serde_json::Value], redactor: &TraceRedactor) {
     let path = self.location().network_file();
     let mut body = String::new();
     for entry in entries {
-      use std::fmt::Write as _;
-      let _ = writeln!(
-        body,
-        "{}",
-        serde_json::json!({ "type": "resource-snapshot", "snapshot": entry })
-      );
+      let line = serde_json::json!({ "type": "resource-snapshot", "snapshot": entry }).to_string();
+      let redacted = redactor.redact_str(&line);
+      body.push_str(&redacted);
+      body.push('\n');
     }
     let _ = std::fs::write(path, body);
   }
@@ -521,9 +654,10 @@ impl TraceRecorder {
   ///
   /// Errors if serialization or the zip write fails.
   pub fn export_to_vec(&self, network_entries: &[serde_json::Value]) -> Result<Vec<u8>> {
+    let redactor = self.current_redactor();
     let snapshot = self.snapshot_spool()?;
     let mut cursor = std::io::Cursor::new(Vec::new());
-    write_trace_zip(&snapshot, &mut cursor, network_entries)?;
+    write_trace_zip(&snapshot, &mut cursor, network_entries, &redactor)?;
     Ok(cursor.into_inner())
   }
 }
@@ -552,6 +686,7 @@ fn write_trace_zip<W: std::io::Write + std::io::Seek>(
   snapshot: &SpoolSnapshot,
   writer: W,
   network_entries: &[serde_json::Value],
+  redactor: &TraceRedactor,
 ) -> Result<()> {
   use std::io::Write;
 
@@ -578,8 +713,9 @@ fn write_trace_zip<W: std::io::Write + std::io::Seek>(
     std::io::copy(&mut network, &mut writer).map_err(io_err)?;
   } else {
     for entry in network_entries {
-      let wrapped = serde_json::json!({ "type": "resource-snapshot", "snapshot": entry });
-      writer.write_all(wrapped.to_string().as_bytes()).map_err(io_err)?;
+      let wrapped = serde_json::json!({ "type": "resource-snapshot", "snapshot": entry }).to_string();
+      let redacted = redactor.redact_str(&wrapped);
+      writer.write_all(redacted.as_bytes()).map_err(io_err)?;
       writer.write_all(b"\n").map_err(io_err)?;
     }
   }

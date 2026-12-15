@@ -130,7 +130,7 @@ pub(crate) async fn flush_recorder(
 ) -> Result<()> {
   let mut attachments: Vec<(String, Vec<u8>)> = Vec::new();
   let archive = build_har(requests, recorder, page_titles, scoped_secrets, &mut attachments).await;
-  let json = serde_json::to_string_pretty(&archive).map_err(|e| FerriError::backend(format!("serialize HAR: {e}")))?;
+  let json = serialize_har_redacted(&archive, scoped_secrets, None)?;
 
   if is_zip_path(&recorder.path) {
     use std::io::Write;
@@ -235,6 +235,69 @@ async fn build_har(
   }
 }
 
+/// Serialize `archive` to pretty JSON and redact any active static/ephemeral
+/// secrets BEFORE bytes reach disk.
+fn serialize_har_redacted(
+  archive: &HarArchive,
+  scoped_secrets: Option<&crate::secret_fill::ScopedSecretStore>,
+  extra_secrets: Option<&crate::response::Secrets>,
+) -> Result<String> {
+  let raw = serde_json::to_string_pretty(archive).map_err(|e| FerriError::backend(format!("serialize HAR: {e}")))?;
+  Ok(redact_har_text(&raw, scoped_secrets, extra_secrets))
+}
+
+/// Apply `scoped_secrets` (including ephemeral TOTP/OTP codes) and optional
+/// `Secrets` to a HAR text string before flushing.
+fn redact_har_text(
+  text: &str,
+  scoped_secrets: Option<&crate::secret_fill::ScopedSecretStore>,
+  extra_secrets: Option<&crate::response::Secrets>,
+) -> String {
+  let after_scoped = match scoped_secrets {
+    Some(store) => store.redact(text),
+    None => std::borrow::Cow::Borrowed(text),
+  };
+  match extra_secrets.filter(|s| !s.is_empty()) {
+    Some(secrets) => secrets.redact(&after_scoped).into_owned(),
+    None => after_scoped.into_owned(),
+  }
+}
+
+/// Returns `true` when `mime_type` represents text-like content safe to
+/// UTF-8-redact before writing to disk.
+fn is_text_mime(mime_type: &str) -> bool {
+  let essence = mime_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+  essence.starts_with("text/")
+    || essence.contains("json")
+    || essence.contains("xml")
+    || essence.contains("javascript")
+    || essence.contains("ecmascript")
+    || essence.contains("x-www-form-urlencoded")
+    || essence.contains("graphql")
+}
+
+/// Redact response bytes in place when they are UTF-8 text and a secret store
+/// is active.
+fn redact_body_bytes(
+  bytes: Vec<u8>,
+  mime_type: &str,
+  scoped_secrets: Option<&crate::secret_fill::ScopedSecretStore>,
+) -> Vec<u8> {
+  let Some(store) = scoped_secrets else {
+    return bytes;
+  };
+  if bytes.is_empty() || !is_text_mime(mime_type) {
+    return bytes;
+  }
+  match std::str::from_utf8(&bytes) {
+    Ok(text) => match store.redact(text) {
+      std::borrow::Cow::Borrowed(_) => bytes,
+      std::borrow::Cow::Owned(redacted) => redacted.into_bytes(),
+    },
+    Err(_) => bytes,
+  }
+}
+
 /// Peer/TLS metadata that harTracer stores on the entry (not the
 /// response object): serverIPAddress, `_serverPort`, `_securityDetails`.
 #[derive(Default)]
@@ -250,6 +313,7 @@ struct ServerMeta {
 async fn build_response(
   req: &Request,
   recorder: &HarRecorder,
+  scoped_secrets: Option<&crate::secret_fill::ScopedSecretStore>,
   attachments: &mut Vec<(String, Vec<u8>)>,
 ) -> (HarResponseOut, ServerMeta) {
   // A request still waiting for its response, or a response still
@@ -264,7 +328,10 @@ async fn build_response(
   // Prefer the raw (extra-info) headers: CDP strips `Set-Cookie` from the
   // `responseReceived` headers, so response cookies live only here.
   // Playwright reads these via `internalRawResponseHeaders`.
-  let resp_headers = resp.headers_array().await;
+  let mut resp_headers = resp.headers_array().await;
+  if let Some(store) = scoped_secrets {
+    store.scrub_header_entries(&mut resp_headers);
+  }
   let headers: Vec<HarHeaderOut> = resp_headers
     .iter()
     .map(|h| HarHeaderOut {
@@ -277,7 +344,7 @@ async fn build_response(
     .find(|h| h.name.eq_ignore_ascii_case("content-type"))
     .map_or_else(|| "x-unknown".to_string(), |h| h.value.clone());
   let content = if finished {
-    build_content(&resp, &mime_type, recorder.content, attachments).await
+    build_content(&resp, &mime_type, recorder.content, scoped_secrets, attachments).await
   } else {
     HarContentOut {
       size: -1,
@@ -438,7 +505,7 @@ pub(super) async fn build_entry(
   let request_cookies =
     find_header("cookie").map_or_default(|value| value.split(';').filter_map(har_parse_cookie).collect());
 
-  let (response_out, server_meta) = build_response(req, recorder, attachments).await;
+  let (response_out, server_meta) = build_response(req, recorder, scoped_secrets, attachments).await;
   let ServerMeta {
     server_ip_address,
     server_port,
@@ -454,17 +521,29 @@ pub(super) async fn build_entry(
     _ => now_iso8601(),
   };
 
+  let redacted_url = match scoped_secrets {
+    Some(store) => store.redact(req.url()).into_owned(),
+    None => req.url().to_string(),
+  };
+  let mut qs = query_pairs(req.url());
+  if let Some(store) = scoped_secrets {
+    for pair in &mut qs {
+      pair.name = store.redact(&pair.name).into_owned();
+      pair.value = store.redact(&pair.value).into_owned();
+    }
+  }
+
   HarEntryOut {
     started_date_time,
     time: total_time,
     pageref: None,
     request: HarRequestOut {
       method: req.method().to_string(),
-      url: req.url().to_string(),
+      url: redacted_url,
       http_version: "HTTP/1.1".to_string(),
       cookies: request_cookies,
       headers: request_headers,
-      query_string: query_pairs(req.url()),
+      query_string: qs,
       post_data,
       headers_size: -1,
       body_size: -1,
@@ -537,6 +616,7 @@ async fn build_content(
   resp: &crate::network::Response,
   mime_type: &str,
   policy: HarContentPolicy,
+  scoped_secrets: Option<&crate::secret_fill::ScopedSecretStore>,
   attachments: &mut Vec<(String, Vec<u8>)>,
 ) -> HarContentOut {
   if policy == HarContentPolicy::Omit {
@@ -549,7 +629,8 @@ async fn build_content(
     };
   }
   match resp.body().await {
-    Ok(bytes) => {
+    Ok(raw_bytes) => {
+      let bytes = redact_body_bytes(raw_bytes, mime_type, scoped_secrets);
       let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
       if policy == HarContentPolicy::Attach {
         // `<sha1hex>.<ext>` naming mirrors `harTracer.ts:563` —
@@ -565,10 +646,14 @@ async fn build_content(
         };
       }
       if let Ok(text) = std::str::from_utf8(&bytes) {
+        let safe_text = match scoped_secrets {
+          Some(store) => store.redact(text).into_owned(),
+          None => text.to_string(),
+        };
         HarContentOut {
-          size,
+          size: i64::try_from(safe_text.len()).unwrap_or(i64::MAX),
           mime_type: mime_type.to_string(),
-          text: Some(text.to_string()),
+          text: Some(safe_text),
           encoding: None,
           file: None,
         }
@@ -983,5 +1068,107 @@ mod har_cookie_tests {
   #[test]
   fn blank_segment_is_none() {
     assert!(har_parse_cookie("   ").is_none());
+  }
+
+  #[test]
+  fn pre_flush_har_redaction_scrubs_static_secrets_and_ephemeral_otp_codes() {
+    use super::{
+      HarArchive, HarCache, HarContentOut, HarCreator, HarEntryOut, HarHeaderOut, HarLogOut, HarPostData,
+      HarRequestOut, HarResponseOut, HarTimings, redact_body_bytes, serialize_har_redacted,
+    };
+
+    let mut store = crate::secret_fill::ScopedSecretStore::new();
+    store.insert("AUTH_KEY", "bearer_secret_xyz", vec!["https://api.example.com".into()]);
+    store.register_ephemeral_redaction("LOGIN_OTP", "618429");
+    let extra = crate::response::Secrets::new([("EXTRA_TOK".to_string(), "tok_extra_777".to_string())]);
+
+    let body = redact_body_bytes(
+      br#"{"token":"bearer_secret_xyz","otp":"618429"}"#.to_vec(),
+      "application/json; charset=utf-8",
+      Some(&store),
+    );
+    let body_text = String::from_utf8(body).expect("utf8");
+    assert!(!body_text.contains("bearer_secret_xyz"), "{body_text}");
+    assert!(!body_text.contains("618429"), "{body_text}");
+
+    // Binary payloads (e.g. PNG) are left untouched.
+    let png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a];
+    assert_eq!(redact_body_bytes(png.clone(), "image/png", Some(&store)), png);
+
+    let archive = HarArchive {
+      log: HarLogOut {
+        version: "1.2",
+        creator: HarCreator {
+          name: "ferridriver",
+          version: "0.0.0",
+        },
+        pages: None,
+        entries: vec![HarEntryOut {
+          started_date_time: "2026-01-01T00:00:00.000Z".into(),
+          time: 10.0,
+          pageref: None,
+          request: HarRequestOut {
+            method: "POST".into(),
+            url: "https://api.example.com/verify?code=618429".into(),
+            http_version: "HTTP/1.1".into(),
+            cookies: Vec::new(),
+            headers: vec![HarHeaderOut {
+              name: "Authorization".into(),
+              value: "Bearer bearer_secret_xyz".into(),
+            }],
+            query_string: vec![HarHeaderOut {
+              name: "code".into(),
+              value: "618429".into(),
+            }],
+            post_data: Some(HarPostData {
+              mime_type: "application/json".into(),
+              text: r#"{"otp":"618429","extra":"tok_extra_777"}"#.into(),
+            }),
+            headers_size: -1,
+            body_size: -1,
+          },
+          response: HarResponseOut {
+            status: 200,
+            status_text: "OK".into(),
+            http_version: "HTTP/1.1".into(),
+            cookies: Vec::new(),
+            headers: vec![HarHeaderOut {
+              name: "X-Echo".into(),
+              value: "tok_extra_777".into(),
+            }],
+            content: HarContentOut {
+              size: i64::try_from(body_text.len()).unwrap_or(0),
+              mime_type: "application/json".into(),
+              text: Some(body_text),
+              encoding: None,
+              file: None,
+            },
+            redirect_url: String::new(),
+            headers_size: -1,
+            body_size: -1,
+          },
+          cache: HarCache {},
+          timings: HarTimings {
+            dns: None,
+            connect: None,
+            ssl: None,
+            send: 0.0,
+            wait: 10.0,
+            receive: 0.0,
+          },
+          server_ip_address: None,
+          server_port: None,
+          security_details: None,
+        }],
+      },
+    };
+
+    let json = serialize_har_redacted(&archive, Some(&store), Some(&extra)).expect("serialize");
+    assert!(!json.contains("bearer_secret_xyz"), "{json}");
+    assert!(!json.contains("618429"), "{json}");
+    assert!(!json.contains("tok_extra_777"), "{json}");
+    assert!(json.contains("<secret>AUTH_KEY</secret>"), "{json}");
+    assert!(json.contains("<secret>LOGIN_OTP</secret>"), "{json}");
+    assert!(json.contains("<secret>EXTRA_TOK</secret>"), "{json}");
   }
 }

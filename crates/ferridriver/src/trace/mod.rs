@@ -44,7 +44,7 @@ pub use events::{
   ScreencastFrameEvent, StackFrame, StdioEvent, TraceAttachment, TraceErrorEvent, TraceEvent, TraceLocation,
   TraceResource, TraceStreaming, TracingChunkOptions, TracingStartOptions, TracingStopOptions,
 };
-pub use recorder::{TraceRecorder, sweep_stale_spools};
+pub use recorder::{TraceRecorder, TraceRedactor, sweep_stale_spools};
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

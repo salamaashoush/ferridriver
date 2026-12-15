@@ -204,6 +204,13 @@ pub struct SnapshotParams {
     (readable Markdown extraction of page content)."
   )]
   pub format: Option<SnapshotFormat>,
+  #[schemars(
+    description = "Strip visually hidden CSS prompt-injection nodes (display:none, visibility:hidden, \
+    opacity:0, font-size:0, zero-area clip/clip-path, extreme negative offsets). Defaults to true \
+    (always enforced under strict sandbox mode)."
+  )]
+  #[serde(default)]
+  pub strip_hidden_text: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -248,6 +255,46 @@ pub struct ExtractStructuredParams {
   )]
   #[serde(default)]
   pub max_chars: Option<usize>,
+  #[schemars(
+    description = "Optional lightweight JSON Schema (`type`, `required`, `properties`, `items`) \
+    to structurally validate the extracted payload, returning `schemaValid` and `schemaErrors`."
+  )]
+  #[serde(default)]
+  pub schema: Option<serde_json::Value>,
+  #[serde(flatten)]
+  pub session: SessionParam,
+}
+
+/// Output format for the `capture_api` tool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureApiFormat {
+  /// Structured JSON `ApiManifest` (default).
+  #[default]
+  Json,
+  /// Deterministic TypeScript Ferridriver `request` replay script.
+  Ts,
+  /// JSON object containing both `manifest` and `typescript`.
+  Both,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct CaptureApiParams {
+  #[schemars(description = "Primary first-party origin URL (e.g. 'https://app.example.com'). \
+    Defaults to the active page's current origin.")]
+  #[serde(default)]
+  pub origin: Option<String>,
+  #[schemars(description = "Include subdomains sharing the same site as first-party. Default: true.")]
+  #[serde(default)]
+  pub include_subdomains: Option<bool>,
+  #[schemars(description = "Include third-party API hosts (analytics/telemetry remain filtered). Default: false.")]
+  #[serde(default)]
+  pub allow_third_party: Option<bool>,
+  #[schemars(
+    description = "Output format: 'json' (default, structured ApiManifest), 'ts' (TypeScript replay script), or 'both'."
+  )]
+  #[serde(default)]
+  pub format: Option<CaptureApiFormat>,
   #[serde(flatten)]
   pub session: SessionParam,
 }

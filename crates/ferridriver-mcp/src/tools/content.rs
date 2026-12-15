@@ -89,6 +89,7 @@ impl McpServer {
               let opts = ferridriver::snapshot::SnapshotOptions {
                 depth: p.depth,
                 track: p.track,
+                strip_hidden_text: self.config.strict_sandbox() || p.strip_hidden_text.unwrap_or(true),
               };
               let (snap_res, tabs) = tokio::join!(page.snapshot_for_ai().options(opts), self.tabs_section(&s));
               match snap_res {
@@ -281,6 +282,7 @@ pub(crate) fn build_extract_structured_options(p: &ExtractStructuredParams) -> E
     max_text_chars: p.max_chars,
     max_tables: None,
     max_table_rows: None,
+    schema: p.schema.clone(),
   }
 }
 
@@ -656,9 +658,21 @@ mod tests {
       "include_tables",
       "include_markdown",
       "max_chars",
+      "schema",
       "session",
     ] {
       assert!(props.contains_key(field), "missing schema property '{field}'");
     }
+
+    let snap_tool = router.get("snapshot").expect("snapshot tool registered");
+    let snap_props = snap_tool
+      .input_schema
+      .get("properties")
+      .and_then(serde_json::Value::as_object)
+      .expect("snapshot schema properties");
+    assert!(
+      snap_props.contains_key("strip_hidden_text"),
+      "missing snapshot schema property 'strip_hidden_text'"
+    );
   }
 }

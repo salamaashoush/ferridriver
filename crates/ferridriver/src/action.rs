@@ -449,6 +449,7 @@ action_options!(crate::options::AriaSnapshotOptions {
 action_options!(crate::snapshot::SnapshotOptions {
   opt depth: i32,
   opt track: String,
+  raw strip_hidden_text: bool,
 });
 
 action_options!(crate::options::ScreenshotOptions {

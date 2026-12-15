@@ -144,6 +144,7 @@ impl From<TracingStartOptionsJs> for ferridriver::trace::TracingStartOptions {
       sources: o.sources.unwrap_or(false),
       attachments: o.attachments.unwrap_or(true),
       streaming: ferridriver::trace::TraceStreaming::from_live(o.live.unwrap_or(false)),
+      ..Self::default()
     }
   }
 }

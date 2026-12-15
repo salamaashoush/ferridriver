@@ -16,6 +16,7 @@
 mod audit;
 mod bdd;
 mod browser;
+mod capture_api;
 mod config;
 mod ext;
 mod run;
@@ -32,6 +33,7 @@ pub(crate) use audit::AuditPreset;
 pub(crate) use audit::{AuditArgs, AuditFormat, AuditHeapArgs, AuditSubcommand, AuditTraceArgs, OfflineAuditFormat};
 pub(crate) use bdd::BddArgs;
 pub(crate) use browser::{BrowserArgs, EffectiveBrowser, Transport, effective_browser};
+pub(crate) use capture_api::{CaptureApiArgs, CaptureApiOutputFormat};
 pub(crate) use config::{ConfigArgs, DoctorArgs};
 pub(crate) use ext::{ExtArgs, ExtCheckArgs, ExtCommand, ExtTypesArgs};
 pub(crate) use run::RunArgs;
@@ -209,6 +211,7 @@ impl Cli {
       Command::Init(_)
       | Command::Install(_)
       | Command::Codegen(_)
+      | Command::CaptureApi(_)
       | Command::Browser(_)
       | Command::Upgrade(_)
       | Command::Completions(_) => ConfigSource::default(),
@@ -229,6 +232,7 @@ impl Cli {
       Command::Init(_)
       | Command::Install(_)
       | Command::Codegen(_)
+      | Command::CaptureApi(_)
       | Command::Browser(_)
       | Command::Upgrade(_)
       | Command::Completions(_) => false,
@@ -258,6 +262,7 @@ impl Cli {
       Command::Init(_)
       | Command::Mcp(_)
       | Command::Install(_)
+      | Command::CaptureApi(_)
       | Command::Config(_)
       | Command::Ext(_)
       | Command::Trace(_)
@@ -495,4 +500,15 @@ pub(crate) enum Command {
     ferridriver worker --stdio --max-browsers 4 --max-runs 100 --exit-with-stdin\n  \
     ferridriver worker --listen 127.0.0.1:9400 --token \"$FERRIDRIVER_WORKER_TOKEN\"")]
   Worker(WorkerArgs),
+
+  /// Crystallize first-party XHR/fetch/GraphQL API endpoints from a recorded
+  /// HAR 1.2 archive into a JSON manifest or deterministic TypeScript replay script.
+  #[command(
+    name = "capture-api",
+    after_help = "Examples:\n  \
+      ferridriver capture-api traffic.har\n  \
+      ferridriver capture-api traffic.har --origin https://app.example.com --format ts --out replay.ts\n  \
+      ferridriver capture-api recording.zip --format json --out api-manifest.json"
+  )]
+  CaptureApi(CaptureApiArgs),
 }

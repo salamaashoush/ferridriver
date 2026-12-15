@@ -49,6 +49,8 @@ pub(crate) const VERB_AUTH: &str = "worker.auth";
 pub(crate) const VERB_PING: &str = "worker.ping";
 pub(crate) const VERB_STATS: &str = "worker.stats";
 pub(crate) const VERB_RUN_SCRIPT: &str = "worker.run_script";
+pub(crate) const VERB_RUN_TEST: &str = "worker.run_test";
+pub(crate) const VERB_FINISH_SUITE: &str = "worker.finish_suite";
 pub(crate) const VERB_AUDIT: &str = "worker.audit";
 pub(crate) const VERB_HEAP_CHECK: &str = "worker.heap_check";
 pub(crate) const VERB_RECYCLE: &str = "worker.recycle";
@@ -325,6 +327,91 @@ const fn default_iterations() -> usize {
   1
 }
 
+const fn default_attempt() -> u32 {
+  1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RunTestJobArgs {
+  /// Path to the TypeScript/JavaScript test spec file.
+  #[serde(alias = "spec_path", alias = "file")]
+  pub spec_path: PathBuf,
+  /// Optional test title (exact or substring match against test name / full title).
+  #[serde(default, alias = "testTitle", alias = "test_title", alias = "name")]
+  pub title: Option<String>,
+  /// Optional stable test ID (`TestId::stable_id`).
+  #[serde(default, alias = "test_id")]
+  pub test_id: Option<String>,
+  /// Optional explicit suite key override for `beforeAll` / `worker.finish_suite` tracking.
+  #[serde(default, alias = "suite_key")]
+  pub suite_key: Option<String>,
+  /// Attempt number (1-indexed; defaults to 1).
+  #[serde(default = "default_attempt")]
+  pub attempt: u32,
+  /// Persistent warm worker slot index (defaults to 0).
+  #[serde(default)]
+  pub slot: usize,
+  /// Optional working directory for resolving spec imports.
+  #[serde(default, alias = "work_dir")]
+  pub work_dir: Option<PathBuf>,
+  /// Optional project name used when matching `testId`.
+  #[serde(default)]
+  pub project: Option<String>,
+  /// Optional browser kind override.
+  #[serde(default)]
+  pub browser: Option<BrowserKind>,
+  /// Optional headless override.
+  #[serde(default)]
+  pub headless: Option<bool>,
+  /// Optional per-test timeout override in milliseconds.
+  #[serde(default, alias = "timeout_ms")]
+  pub timeout_ms: Option<u64>,
+  /// Optional extra environment variables applied for this test run.
+  #[serde(default)]
+  pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FinishSuiteArgs {
+  /// Suite key whose `beforeAll` state and suite fixtures should be evicted.
+  #[serde(alias = "suite_key")]
+  pub suite_key: String,
+  /// Optional worker slot index; when omitted, finishes `suite_key` across all warm workers.
+  #[serde(default)]
+  pub slot: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RunTestResultPayload {
+  pub test_id: String,
+  pub title: String,
+  pub file: String,
+  pub suite_key: String,
+  pub status: String,
+  pub passed: bool,
+  pub duration_ms: u64,
+  pub attempt: u32,
+  pub should_retry: bool,
+  pub needs_fresh_browser: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub teardown_error: Option<String>,
+  pub dispatched_count: u64,
+  pub active_suites: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FinishSuiteResultPayload {
+  pub suite_key: String,
+  pub workers_checked: usize,
+  pub active_suites: usize,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct RunScriptJobArgs {
   #[serde(default)]
@@ -437,9 +524,25 @@ struct HeapCheckJobArgs {
 
 // ── Worker runtime state ────────────────────────────────────────────────────
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct WarmWorkerKey {
+  slot: usize,
+  browser: &'static str,
+  headless: bool,
+}
+
+struct CachedSpecPlan {
+  modified: Option<std::time::SystemTime>,
+  plan: ferridriver_test::model::TestPlan,
+  session_pool: Arc<ferridriver_testjs::SessionPool>,
+}
+
 struct WorkerState {
   config: FerridriverConfig,
   pool: WarmBrowserPool,
+  warm_workers:
+    tokio::sync::Mutex<FxHashMap<WarmWorkerKey, Arc<tokio::sync::Mutex<ferridriver_test::worker::WarmWorker>>>>,
+  spec_plans: tokio::sync::Mutex<FxHashMap<PathBuf, CachedSpecPlan>>,
   bytecode_cache: ScriptBytecodeCache,
   runtime_tag: String,
   started_at: Instant,
@@ -454,6 +557,8 @@ impl WorkerState {
     Arc::new(Self {
       config,
       pool: WarmBrowserPool::new(pool_config),
+      warm_workers: tokio::sync::Mutex::new(FxHashMap::default()),
+      spec_plans: tokio::sync::Mutex::new(FxHashMap::default()),
       bytecode_cache: ScriptBytecodeCache::new(BytecodeCacheConfig::default()),
       runtime_tag: default_runtime_tag(),
       started_at: Instant::now(),
@@ -462,6 +567,37 @@ impl WorkerState {
       drained: Notify::new(),
       shutdown: Notify::new(),
     })
+  }
+
+  async fn shutdown_warm_workers(&self) {
+    let workers: Vec<Arc<tokio::sync::Mutex<ferridriver_test::worker::WarmWorker>>> = {
+      let mut guard = self.warm_workers.lock().await;
+      guard.drain().map(|(_, w)| w).collect()
+    };
+    for worker_lock in workers {
+      match Arc::try_unwrap(worker_lock) {
+        Ok(mutex) => {
+          let warm = mutex.into_inner();
+          if let Err(err) = warm.shutdown().await {
+            tracing::warn!(target: "ferridriver::worker", error = %err, "warm test worker shutdown error");
+          }
+        },
+        Err(worker_lock) => {
+          let mut warm = worker_lock.lock().await;
+          if let Err(err) = warm.recycle_browser().await {
+            tracing::warn!(target: "ferridriver::worker", error = %err, "warm test worker recycle error during shutdown");
+          }
+        },
+      }
+    }
+
+    let pools: Vec<Arc<ferridriver_testjs::SessionPool>> = {
+      let mut guard = self.spec_plans.lock().await;
+      guard.drain().map(|(_, cached)| cached.session_pool).collect()
+    };
+    for session_pool in pools {
+      session_pool.teardown().await;
+    }
   }
 
   fn uptime_ms(&self) -> u64 {
@@ -705,16 +841,30 @@ async fn dispatch_command(
           Err(err) => return WorkerResponse::err(cmd.id, WorkerErrorCode::InvalidArgs, err.to_string()),
         }
       };
-      let recycled = if parsed.idle_only {
+      let mut recycled = if parsed.idle_only {
         state.pool.recycle_idle().await
       } else {
         state.pool.recycle_all().await
       };
+      if !parsed.idle_only {
+        let workers: Vec<Arc<tokio::sync::Mutex<ferridriver_test::worker::WarmWorker>>> = {
+          let guard = state.warm_workers.lock().await;
+          guard.values().cloned().collect()
+        };
+        for worker_lock in workers {
+          let mut warm = worker_lock.lock().await;
+          if let Err(err) = warm.recycle_browser().await {
+            tracing::warn!(target: "ferridriver::worker", error = %err, "warm test worker recycle error");
+          }
+          recycled += 1;
+        }
+      }
       WorkerResponse::ok(cmd.id, serde_json::json!({ "recycled": recycled }))
     },
     VERB_SHUTDOWN => {
       state.begin_shutdown();
       state.wait_for_drain().await;
+      state.shutdown_warm_workers().await;
       if let Err(err) = state.pool.shutdown().await {
         tracing::warn!(target: "ferridriver::worker", error = %err, "pool shutdown reported error");
       }
@@ -726,6 +876,20 @@ async fn dispatch_command(
       }
       let _guard = InFlightGuard::acquire(&state);
       Box::pin(handle_run_script(state, cmd.id, cmd.args, tx)).await
+    },
+    VERB_RUN_TEST => {
+      if state.is_draining() {
+        return WorkerResponse::err(cmd.id, WorkerErrorCode::Draining, "worker is draining");
+      }
+      let _guard = InFlightGuard::acquire(&state);
+      Box::pin(handle_run_test(state, cmd.id, cmd.args)).await
+    },
+    VERB_FINISH_SUITE => {
+      if state.is_draining() {
+        return WorkerResponse::err(cmd.id, WorkerErrorCode::Draining, "worker is draining");
+      }
+      let _guard = InFlightGuard::acquire(&state);
+      Box::pin(handle_finish_suite(state, cmd.id, cmd.args)).await
     },
     VERB_AUDIT => {
       if state.is_draining() {
@@ -1036,6 +1200,362 @@ async fn compile_worker_module(
     .await
     .map_err(|e| ferridriver_script::ScriptError::internal(format!("write temp script: {e}")))?;
   ferridriver_script::bundle_and_compile(std::slice::from_ref(&entry), script_root).await
+}
+
+fn default_suite_key(test: &ferridriver_test::model::TestCase) -> String {
+  test
+    .id
+    .suite
+    .as_ref()
+    .map_or_else(|| test.id.file.clone(), |s| format!("{}::{s}", test.id.file))
+}
+
+fn test_status_label(status: ferridriver_test::model::TestStatus) -> &'static str {
+  match status {
+    ferridriver_test::model::TestStatus::Passed => "passed",
+    ferridriver_test::model::TestStatus::Failed => "failed",
+    ferridriver_test::model::TestStatus::TimedOut => "timedOut",
+    ferridriver_test::model::TestStatus::Skipped => "skipped",
+    ferridriver_test::model::TestStatus::Interrupted => "interrupted",
+    ferridriver_test::model::TestStatus::Flaky => "flaky",
+  }
+}
+
+fn select_test_assignment(
+  plan: &ferridriver_test::model::TestPlan,
+  job: &RunTestJobArgs,
+) -> Result<ferridriver_test::dispatcher::TestAssignment, (WorkerErrorCode, String)> {
+  let project = job.project.as_deref().unwrap_or_default();
+  let mut candidates: Vec<(&ferridriver_test::model::TestSuite, &ferridriver_test::model::TestCase)> = Vec::new();
+  for suite in &plan.suites {
+    for test in &suite.tests {
+      candidates.push((suite, test));
+    }
+  }
+
+  if candidates.is_empty() {
+    return Err((
+      WorkerErrorCode::InvalidArgs,
+      format!("spec '{}' registered no tests", job.spec_path.display()),
+    ));
+  }
+
+  let selected = if let Some(target_id) = job.test_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    candidates
+      .into_iter()
+      .find(|(_, tc)| tc.id.stable_id(project) == target_id || tc.id.full_name() == target_id)
+      .ok_or_else(|| {
+        (
+          WorkerErrorCode::InvalidArgs,
+          format!("testId '{target_id}' not found in spec '{}'", job.spec_path.display()),
+        )
+      })?
+  } else if let Some(target_title) = job.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    candidates
+      .iter()
+      .copied()
+      .find(|(_, tc)| tc.id.name == target_title || tc.id.full_name() == target_title)
+      .or_else(|| {
+        let needle = target_title.to_ascii_lowercase();
+        candidates
+          .into_iter()
+          .find(|(_, tc)| tc.id.full_name().to_ascii_lowercase().contains(&needle))
+      })
+      .ok_or_else(|| {
+        (
+          WorkerErrorCode::InvalidArgs,
+          format!(
+            "test title '{target_title}' not found in spec '{}'",
+            job.spec_path.display()
+          ),
+        )
+      })?
+  } else if candidates.len() == 1 {
+    candidates[0]
+  } else {
+    return Err((
+      WorkerErrorCode::InvalidArgs,
+      format!(
+        "spec '{}' contains {} tests; pass `title` or `testId` to select one",
+        job.spec_path.display(),
+        candidates.len()
+      ),
+    ));
+  };
+
+  let (suite, raw_test) = selected;
+  let mut test = raw_test.clone();
+  if let Some(timeout_ms) = job.timeout_ms {
+    test.timeout = Some(Duration::from_millis(timeout_ms));
+  }
+  let suite_key = job
+    .suite_key
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map_or_else(|| default_suite_key(&test), str::to_owned);
+
+  Ok(ferridriver_test::dispatcher::TestAssignment {
+    test,
+    attempt: job.attempt.max(1),
+    suite_key,
+    hooks: Arc::new(suite.hooks.clone()),
+    suite_mode: suite.mode,
+  })
+}
+
+fn build_worker_test_config(
+  state: &WorkerState,
+  spec_path: &Path,
+  browser_kind: BrowserKind,
+  headless: bool,
+  timeout_ms: Option<u64>,
+) -> Result<ferridriver_test::config::TestConfig, (WorkerErrorCode, String)> {
+  let overrides = ferridriver_test::config::CliOverrides {
+    browser: Some(browser_kind.name().to_owned()),
+    headless_override: Some(headless),
+    timeout: timeout_ms,
+    ..ferridriver_test::config::CliOverrides::default()
+  };
+  let mut test_config = ferridriver_test::config::resolve_config_from(*state.config.test.clone(), &overrides)
+    .map_err(|e| (WorkerErrorCode::InvalidArgs, format!("test config error: {e}")))?;
+  test_config.test_match = vec![spec_path.to_string_lossy().into_owned()];
+  test_config.script_match.clear();
+  test_config.projects.clear();
+  test_config.browser.headless = headless;
+  test_config.browser.headless_override = Some(headless);
+  if let Some(ms) = timeout_ms {
+    test_config.timeout = ms;
+  }
+  Ok(test_config)
+}
+
+async fn load_or_get_spec_plan(
+  state: &WorkerState,
+  canonical_spec: &Path,
+  work_dir: &Path,
+  test_config: &ferridriver_test::config::TestConfig,
+) -> Result<ferridriver_test::model::TestPlan, (WorkerErrorCode, String)> {
+  let modified = tokio::fs::metadata(canonical_spec)
+    .await
+    .ok()
+    .and_then(|m| m.modified().ok());
+
+  {
+    let cache = state.spec_plans.lock().await;
+    if let Some(entry) = cache.get(canonical_spec)
+      && entry.modified == modified
+    {
+      return Ok(entry.plan.clone());
+    }
+  }
+
+  let built = ferridriver_testjs::build_ts_plan(test_config, work_dir)
+    .await
+    .map_err(|e| (WorkerErrorCode::CompileError, format!("compiling spec: {e}")))?;
+  let Some((plan, session_pool)) = built else {
+    return Err((
+      WorkerErrorCode::InvalidArgs,
+      format!("no tests discovered in '{}'", canonical_spec.display()),
+    ));
+  };
+
+  let evicted_pool = {
+    let mut cache = state.spec_plans.lock().await;
+    cache
+      .insert(
+        canonical_spec.to_path_buf(),
+        CachedSpecPlan {
+          modified,
+          plan: plan.clone(),
+          session_pool,
+        },
+      )
+      .map(|old| old.session_pool)
+  };
+  if let Some(old_pool) = evicted_pool {
+    old_pool.teardown().await;
+  }
+  Ok(plan)
+}
+
+async fn get_or_spawn_warm_worker(
+  state: &WorkerState,
+  key: WarmWorkerKey,
+  test_config: ferridriver_test::config::TestConfig,
+) -> Result<Arc<tokio::sync::Mutex<ferridriver_test::worker::WarmWorker>>, (WorkerErrorCode, String)> {
+  let mut guard = state.warm_workers.lock().await;
+  if let Some(existing) = guard.get(&key) {
+    return Ok(Arc::clone(existing));
+  }
+  let runner =
+    ferridriver_test::runner::TestRunner::new(test_config, ferridriver_test::config::CliOverrides::default());
+  let warm = runner
+    .spawn_warm_worker(key.slot, FxHashMap::default(), None)
+    .map_err(|e| (WorkerErrorCode::BrowserUnavailable, format!("spawn warm worker: {e}")))?;
+  let wrapped = Arc::new(tokio::sync::Mutex::new(warm));
+  guard.insert(key, Arc::clone(&wrapped));
+  Ok(wrapped)
+}
+
+async fn handle_run_test(state: Arc<WorkerState>, job_id: u64, raw_args: serde_json::Value) -> WorkerResponse {
+  let job: RunTestJobArgs = match serde_json::from_value(raw_args) {
+    Ok(args) => args,
+    Err(err) => return WorkerResponse::err(job_id, WorkerErrorCode::InvalidArgs, err.to_string()),
+  };
+
+  let canonical_spec = match tokio::fs::canonicalize(&job.spec_path).await {
+    Ok(path) => path,
+    Err(err) => {
+      return WorkerResponse::err(
+        job_id,
+        WorkerErrorCode::InvalidArgs,
+        format!("spec file '{}' not found: {err}", job.spec_path.display()),
+      );
+    },
+  };
+
+  let (configured_browser, _) = state.config.mcp.browser_choices();
+  let browser_kind = job.browser.or(configured_browser).unwrap_or(BrowserKind::Chromium);
+  let is_headless = job.headless.unwrap_or_else(|| state.config.mcp.headless());
+  let work_dir = job
+    .work_dir
+    .clone()
+    .or_else(|| canonical_spec.parent().map(Path::to_path_buf))
+    .or_else(|| std::env::current_dir().ok())
+    .unwrap_or_else(|| PathBuf::from("."));
+
+  let mut test_config =
+    match build_worker_test_config(&state, &canonical_spec, browser_kind, is_headless, job.timeout_ms) {
+      Ok(cfg) => cfg,
+      Err((code, msg)) => return WorkerResponse::err(job_id, code, msg),
+    };
+  if let Some(base_url) = job
+    .env
+    .get("FERRIDRIVER_BASE_URL")
+    .or_else(|| job.env.get("BASE_URL"))
+    .filter(|u| !u.is_empty())
+  {
+    test_config.base_url = Some(base_url.clone());
+  }
+
+  let plan = match load_or_get_spec_plan(&state, &canonical_spec, &work_dir, &test_config).await {
+    Ok(plan) => plan,
+    Err((code, msg)) => return WorkerResponse::err(job_id, code, msg),
+  };
+
+  let assignment = match select_test_assignment(&plan, &job) {
+    Ok(a) => a,
+    Err((code, msg)) => return WorkerResponse::err(job_id, code, msg),
+  };
+
+  let key = WarmWorkerKey {
+    slot: job.slot,
+    browser: browser_kind.name(),
+    headless: is_headless,
+  };
+  let warm_lock = match Box::pin(get_or_spawn_warm_worker(&state, key, test_config)).await {
+    Ok(worker) => worker,
+    Err((code, msg)) => return WorkerResponse::err(job_id, code, msg),
+  };
+
+  let project = job.project.as_deref().unwrap_or_default().to_owned();
+  let suite_key = assignment.suite_key.clone();
+  let mut warm = warm_lock.lock().await;
+  let single = warm.run_test(assignment).await;
+
+  let mut teardown_error = single.teardown_error;
+  if single.needs_fresh_browser
+    && let Err(recycle_err) = warm.recycle_browser().await
+  {
+    let msg = format!("browser recycle failed: {recycle_err}");
+    teardown_error = Some(match teardown_error {
+      Some(prev) => format!("{prev}; {msg}"),
+      None => msg,
+    });
+  }
+
+  let dispatched_count = warm.dispatched_count();
+  let active_suites = warm.active_suite_count();
+  drop(warm);
+
+  let outcome = &single.result.outcome;
+  let status = test_status_label(outcome.status).to_owned();
+  let passed = matches!(
+    outcome.status,
+    ferridriver_test::model::TestStatus::Passed
+      | ferridriver_test::model::TestStatus::Skipped
+      | ferridriver_test::model::TestStatus::Flaky
+  );
+  let payload = RunTestResultPayload {
+    test_id: outcome.test_id.stable_id(&project),
+    title: outcome.test_id.full_name(),
+    file: outcome.test_id.file.clone(),
+    suite_key,
+    status,
+    passed,
+    duration_ms: u64::try_from(outcome.duration.as_millis()).unwrap_or(u64::MAX),
+    attempt: outcome.attempt,
+    should_retry: single.result.should_retry,
+    needs_fresh_browser: single.needs_fresh_browser,
+    error: outcome.error.as_ref().map(|e| e.message.clone()),
+    teardown_error,
+    dispatched_count,
+    active_suites,
+  };
+
+  match serde_json::to_value(payload) {
+    Ok(val) => WorkerResponse::ok(job_id, val),
+    Err(err) => WorkerResponse::err(job_id, WorkerErrorCode::Internal, err.to_string()),
+  }
+}
+
+async fn handle_finish_suite(state: Arc<WorkerState>, job_id: u64, raw_args: serde_json::Value) -> WorkerResponse {
+  let args: FinishSuiteArgs = match serde_json::from_value(raw_args) {
+    Ok(parsed) => parsed,
+    Err(err) => return WorkerResponse::err(job_id, WorkerErrorCode::InvalidArgs, err.to_string()),
+  };
+  let suite_key = args.suite_key.trim();
+  if suite_key.is_empty() {
+    return WorkerResponse::err(
+      job_id,
+      WorkerErrorCode::InvalidArgs,
+      "worker.finish_suite requires a non-empty `suiteKey`",
+    );
+  }
+
+  let matching_workers: Vec<Arc<tokio::sync::Mutex<ferridriver_test::worker::WarmWorker>>> = {
+    let guard = state.warm_workers.lock().await;
+    guard
+      .iter()
+      .filter(|(key, _)| args.slot.is_none_or(|s| key.slot == s))
+      .map(|(_, worker)| Arc::clone(worker))
+      .collect()
+  };
+
+  let mut errors = Vec::new();
+  let mut active_suites = 0usize;
+  for worker_lock in &matching_workers {
+    let mut warm = worker_lock.lock().await;
+    if let Err(err) = warm.finish_suite(suite_key).await {
+      errors.push(err.to_string());
+    }
+    active_suites += warm.active_suite_count();
+  }
+
+  if !errors.is_empty() {
+    return WorkerResponse::err(job_id, WorkerErrorCode::ExecutionError, errors.join("; "));
+  }
+
+  let payload = FinishSuiteResultPayload {
+    suite_key: suite_key.to_owned(),
+    workers_checked: matching_workers.len(),
+    active_suites,
+  };
+  match serde_json::to_value(payload) {
+    Ok(val) => WorkerResponse::ok(job_id, val),
+    Err(err) => WorkerResponse::err(job_id, WorkerErrorCode::Internal, err.to_string()),
+  }
 }
 
 async fn handle_audit(state: Arc<WorkerState>, job_id: u64, raw_args: serde_json::Value) -> WorkerResponse {
@@ -1481,6 +2001,7 @@ pub(crate) async fn run(config: FerridriverConfig, args: cli::WorkerArgs) -> any
   state.begin_shutdown();
   reaper.abort();
   state.wait_for_drain().await;
+  state.shutdown_warm_workers().await;
   if let Err(err) = state.pool.shutdown().await {
     tracing::warn!(target: "ferridriver::worker", error = %err, "worker browser pool shutdown error");
   }
@@ -1912,5 +2433,362 @@ mod tests {
       },
       _ => panic!("expected Worker command"),
     }
+  }
+
+  #[test]
+  fn run_test_and_finish_suite_json_rpc_round_trip() {
+    let run_cmd = WorkerCommand {
+      id: 101,
+      verb: VERB_RUN_TEST.to_string(),
+      args: serde_json::json!({
+        "specPath": "tests/login.spec.ts",
+        "title": "signs in cleanly",
+        "suiteKey": "tests/login.spec.ts::Auth",
+        "attempt": 2,
+        "slot": 1,
+        "timeoutMs": 15000,
+        "headless": true
+      }),
+    };
+    let raw = serde_json::to_vec(&run_cmd).unwrap();
+    let decoded: WorkerCommand = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(decoded, run_cmd);
+
+    let parsed_run: RunTestJobArgs = serde_json::from_value(decoded.args).unwrap();
+    assert_eq!(parsed_run.spec_path, PathBuf::from("tests/login.spec.ts"));
+    assert_eq!(parsed_run.title.as_deref(), Some("signs in cleanly"));
+    assert_eq!(parsed_run.suite_key.as_deref(), Some("tests/login.spec.ts::Auth"));
+    assert_eq!(parsed_run.attempt, 2);
+    assert_eq!(parsed_run.slot, 1);
+    assert_eq!(parsed_run.timeout_ms, Some(15_000));
+    assert_eq!(parsed_run.headless, Some(true));
+
+    // Snake-case aliases also deserialize cleanly.
+    let snake_run: RunTestJobArgs = serde_json::from_value(serde_json::json!({
+      "spec_path": "tests/cart.spec.ts",
+      "test_id": "abc123",
+      "suite_key": "cart",
+      "work_dir": "/tmp/work",
+      "timeout_ms": 5000
+    }))
+    .unwrap();
+    assert_eq!(snake_run.spec_path, PathBuf::from("tests/cart.spec.ts"));
+    assert_eq!(snake_run.test_id.as_deref(), Some("abc123"));
+    assert_eq!(snake_run.suite_key.as_deref(), Some("cart"));
+    assert_eq!(snake_run.attempt, 1);
+
+    let finish_cmd = WorkerCommand {
+      id: 102,
+      verb: VERB_FINISH_SUITE.to_string(),
+      args: serde_json::json!({ "suiteKey": "tests/login.spec.ts::Auth", "slot": 1 }),
+    };
+    let finish_raw = serde_json::to_vec(&finish_cmd).unwrap();
+    let finish_decoded: WorkerCommand = serde_json::from_slice(&finish_raw).unwrap();
+    assert_eq!(finish_decoded, finish_cmd);
+
+    let parsed_finish: FinishSuiteArgs = serde_json::from_value(finish_decoded.args).unwrap();
+    assert_eq!(parsed_finish.suite_key, "tests/login.spec.ts::Auth");
+    assert_eq!(parsed_finish.slot, Some(1));
+
+    let res = RunTestResultPayload {
+      test_id: "id-1".into(),
+      title: "Auth > signs in cleanly".into(),
+      file: "tests/login.spec.ts".into(),
+      suite_key: "tests/login.spec.ts::Auth".into(),
+      status: "passed".into(),
+      passed: true,
+      duration_ms: 42,
+      attempt: 1,
+      should_retry: false,
+      needs_fresh_browser: false,
+      error: None,
+      teardown_error: None,
+      dispatched_count: 3,
+      active_suites: 1,
+    };
+    let res_val = serde_json::to_value(&res).unwrap();
+    let res_back: RunTestResultPayload = serde_json::from_value(res_val).unwrap();
+    assert_eq!(res_back, res);
+  }
+
+  #[test]
+  fn select_test_assignment_matches_by_title_id_and_rejects_ambiguous() {
+    use ferridriver_test::model::{ExpectedStatus, Hooks, SuiteMode, TestCase, TestId, TestPlan, TestSuite};
+
+    let mk_case = |name: &str| TestCase {
+      id: TestId {
+        root_path: None,
+        repeat_each_index: 0,
+        file: "tests/demo.spec.ts".into(),
+        suite: Some("Demo".into()),
+        name: name.into(),
+        line: None,
+        column: None,
+      },
+      test_fn: Arc::new(|_| Box::pin(async { Ok(()) })),
+      fixture_requests: Vec::new(),
+      annotations: Vec::new(),
+      timeout: None,
+      retries: None,
+      expected_status: ExpectedStatus::Pass,
+      use_options: None,
+      metadata: None,
+    };
+
+    let t1 = mk_case("alpha");
+    let t1_id = t1.id.stable_id("");
+    let t2 = mk_case("beta login");
+
+    let plan = TestPlan {
+      repetitions_expanded: false,
+      suites: vec![TestSuite {
+        name: "Demo".into(),
+        file: "tests/demo.spec.ts".into(),
+        tests: vec![t1, t2],
+        hooks: Hooks::default(),
+        annotations: Vec::new(),
+        mode: SuiteMode::Parallel,
+        serial_scope: None,
+      }],
+      total_tests: 2,
+      shard: None,
+    };
+
+    let base_job = RunTestJobArgs {
+      spec_path: PathBuf::from("tests/demo.spec.ts"),
+      title: None,
+      test_id: None,
+      suite_key: None,
+      attempt: 1,
+      slot: 0,
+      work_dir: None,
+      project: None,
+      browser: None,
+      headless: None,
+      timeout_ms: Some(4000),
+      env: BTreeMap::new(),
+    };
+
+    // Ambiguous without title/testId.
+    let err = select_test_assignment(&plan, &base_job).err().unwrap();
+    assert_eq!(err.0, WorkerErrorCode::InvalidArgs);
+
+    // Match by stable testId.
+    let by_id = select_test_assignment(
+      &plan,
+      &RunTestJobArgs {
+        test_id: Some(t1_id),
+        ..base_job.clone()
+      },
+    )
+    .expect("matched by testId");
+    assert_eq!(by_id.test.id.name, "alpha");
+    assert_eq!(by_id.test.timeout, Some(Duration::from_millis(4000)));
+    assert_eq!(by_id.suite_key, "tests/demo.spec.ts::Demo");
+
+    // Match by substring title.
+    let by_title = select_test_assignment(
+      &plan,
+      &RunTestJobArgs {
+        title: Some("LOGIN".into()),
+        suite_key: Some("custom-suite".into()),
+        ..base_job
+      },
+    )
+    .expect("matched by title");
+    assert_eq!(by_title.test.id.name, "beta login");
+    assert_eq!(by_title.suite_key, "custom-suite");
+  }
+
+  #[tokio::test]
+  async fn dispatch_run_test_and_finish_suite_routing_and_before_all_eviction() {
+    use ferridriver_test::model::{ExpectedStatus, Hooks, SuiteMode, TestCase, TestId};
+
+    let state = WorkerState::new(FerridriverConfig::default(), BrowserPoolConfig::default());
+    let (tx, _rx) = mpsc::channel(16);
+
+    // Invalid args on run_test -> InvalidArgs.
+    let bad_run = dispatch_command(
+      Arc::clone(&state),
+      WorkerCommand {
+        id: 20,
+        verb: VERB_RUN_TEST.to_string(),
+        args: serde_json::json!({}),
+      },
+      tx.clone(),
+    )
+    .await;
+    assert!(!bad_run.ok);
+    assert_eq!(bad_run.error.unwrap().code, WorkerErrorCode::InvalidArgs);
+
+    // Missing spec file on run_test -> InvalidArgs.
+    let missing_spec = dispatch_command(
+      Arc::clone(&state),
+      WorkerCommand {
+        id: 21,
+        verb: VERB_RUN_TEST.to_string(),
+        args: serde_json::json!({ "specPath": "/nonexistent/missing.spec.ts" }),
+      },
+      tx.clone(),
+    )
+    .await;
+    assert!(!missing_spec.ok);
+    assert_eq!(missing_spec.error.unwrap().code, WorkerErrorCode::InvalidArgs);
+
+    // Blank suiteKey on finish_suite -> InvalidArgs.
+    let blank_suite = dispatch_command(
+      Arc::clone(&state),
+      WorkerCommand {
+        id: 22,
+        verb: VERB_FINISH_SUITE.to_string(),
+        args: serde_json::json!({ "suiteKey": "   " }),
+      },
+      tx.clone(),
+    )
+    .await;
+    assert!(!blank_suite.ok);
+    assert_eq!(blank_suite.error.unwrap().code, WorkerErrorCode::InvalidArgs);
+
+    // Pre-register a persistent WarmWorker in slot 0 and run two tests in the
+    // same suite (no browser needed because neither test uses the page fixture),
+    // then evict the suite via `worker.finish_suite` and assert beforeAll ran
+    // once and afterAll ran on eviction!
+    let before_all_calls = Arc::new(AtomicUsize::new(0));
+    let after_all_calls = Arc::new(AtomicUsize::new(0));
+    let hooks = Arc::new(Hooks {
+      before_all: vec![{
+        let counter = Arc::clone(&before_all_calls);
+        Arc::new(move |_| {
+          let counter = Arc::clone(&counter);
+          Box::pin(async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          })
+        })
+      }],
+      after_all: vec![{
+        let counter = Arc::clone(&after_all_calls);
+        Arc::new(move |_| {
+          let counter = Arc::clone(&counter);
+          Box::pin(async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          })
+        })
+      }],
+      before_each: Vec::new(),
+      after_each: Vec::new(),
+    });
+
+    let key = WarmWorkerKey {
+      slot: 0,
+      browser: BrowserKind::Chromium.name(),
+      headless: true,
+    };
+    let warm_lock = get_or_spawn_warm_worker(&state, key, ferridriver_test::config::TestConfig::default())
+      .await
+      .expect("spawn warm worker");
+
+    for name in ["test-a", "test-b"] {
+      let assignment = ferridriver_test::dispatcher::TestAssignment {
+        test: TestCase {
+          id: TestId {
+            root_path: None,
+            repeat_each_index: 0,
+            file: "tests/suite.spec.ts".into(),
+            suite: Some("SuiteA".into()),
+            name: name.into(),
+            line: None,
+            column: None,
+          },
+          test_fn: Arc::new(|_| Box::pin(async { Ok(()) })),
+          fixture_requests: Vec::new(),
+          annotations: Vec::new(),
+          timeout: None,
+          retries: None,
+          expected_status: ExpectedStatus::Pass,
+          use_options: None,
+          metadata: None,
+        },
+        attempt: 1,
+        suite_key: "tests/suite.spec.ts::SuiteA".into(),
+        hooks: Arc::clone(&hooks),
+        suite_mode: SuiteMode::Parallel,
+      };
+      let mut warm = warm_lock.lock().await;
+      let run = warm.run_test(assignment).await;
+      assert_eq!(run.result.outcome.status, ferridriver_test::model::TestStatus::Passed);
+    }
+
+    assert_eq!(
+      before_all_calls.load(Ordering::SeqCst),
+      1,
+      "beforeAll must run once across warm dispatches"
+    );
+    assert_eq!(
+      after_all_calls.load(Ordering::SeqCst),
+      0,
+      "afterAll must not run before finish_suite"
+    );
+    assert_eq!(warm_lock.lock().await.active_suite_count(), 1);
+
+    // Dispatch `worker.finish_suite` through the JSON-RPC router!
+    let finished = dispatch_command(
+      Arc::clone(&state),
+      WorkerCommand {
+        id: 23,
+        verb: VERB_FINISH_SUITE.to_string(),
+        args: serde_json::json!({ "suiteKey": "tests/suite.spec.ts::SuiteA", "slot": 0 }),
+      },
+      tx.clone(),
+    )
+    .await;
+    assert!(finished.ok, "finish_suite failed: {:?}", finished.error);
+    let payload: FinishSuiteResultPayload = serde_json::from_value(finished.result.unwrap()).unwrap();
+    assert_eq!(payload.suite_key, "tests/suite.spec.ts::SuiteA");
+    assert_eq!(payload.workers_checked, 1);
+    assert_eq!(payload.active_suites, 0);
+    assert_eq!(
+      after_all_calls.load(Ordering::SeqCst),
+      1,
+      "finish_suite must run afterAll"
+    );
+
+    // Shut down and verify both verbs return Draining afterward.
+    let shutdown = dispatch_command(
+      Arc::clone(&state),
+      WorkerCommand {
+        id: 24,
+        verb: VERB_SHUTDOWN.to_string(),
+        args: serde_json::Value::Null,
+      },
+      tx.clone(),
+    )
+    .await;
+    assert!(shutdown.ok);
+
+    let run_draining = dispatch_command(
+      Arc::clone(&state),
+      WorkerCommand {
+        id: 25,
+        verb: VERB_RUN_TEST.to_string(),
+        args: serde_json::json!({ "specPath": "tests/suite.spec.ts" }),
+      },
+      tx.clone(),
+    )
+    .await;
+    assert_eq!(run_draining.error.unwrap().code, WorkerErrorCode::Draining);
+
+    let finish_draining = dispatch_command(
+      Arc::clone(&state),
+      WorkerCommand {
+        id: 26,
+        verb: VERB_FINISH_SUITE.to_string(),
+        args: serde_json::json!({ "suiteKey": "tests/suite.spec.ts::SuiteA" }),
+      },
+      tx,
+    )
+    .await;
+    assert_eq!(finish_draining.error.unwrap().code, WorkerErrorCode::Draining);
   }
 }

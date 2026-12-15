@@ -221,6 +221,7 @@ impl TestBrowserResources {
       sources: spec.capture.sources.unwrap_or(true),
       attachments: spec.capture.attachments.unwrap_or(true),
       streaming: ferridriver::trace::TraceStreaming::from_live(spec.live),
+      ..ferridriver::trace::TracingStartOptions::default()
     };
     ctx.set_traces_dir(spec.traces_dir.clone()).await;
     match ctx.tracing().start().options(options).await {

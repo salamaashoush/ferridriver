@@ -8,6 +8,7 @@ pub(crate) mod audit;
 pub(crate) mod bdd;
 pub(crate) mod bootstrap;
 pub(crate) mod browser;
+pub(crate) mod capture_api;
 pub(crate) mod codegen;
 pub(crate) mod completions;
 pub(crate) mod config;
@@ -83,5 +84,6 @@ pub(crate) async fn dispatch(
     cli::Command::Upgrade(upgrade_args) => Box::pin(upgrade::run(upgrade_args)).await,
     cli::Command::Completions(completions_args) => completions::run(&completions_args),
     cli::Command::Worker(worker_args) => Box::pin(worker::run(config, worker_args)).await,
+    cli::Command::CaptureApi(capture_args) => capture_api::run(&capture_args),
   }
 }
