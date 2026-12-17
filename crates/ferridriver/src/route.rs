@@ -366,6 +366,7 @@ pub struct Route {
   request: InterceptedRequest,
   action_tx: Option<tokio::sync::oneshot::Sender<RouteAction>>,
   client: Option<crate::http_client::HttpClient>,
+  net_guard: Option<crate::http_client::NetGuard>,
   fail_closed: bool,
 }
 
@@ -378,6 +379,7 @@ impl Route {
       request,
       action_tx: Some(action_tx),
       client: None,
+      net_guard: None,
       fail_closed: false,
     }
   }
@@ -394,8 +396,15 @@ impl Route {
       request,
       action_tx: Some(action_tx),
       client: None,
+      net_guard: None,
       fail_closed: true,
     }
+  }
+
+  /// Context-level [`crate::http_client::NetGuard`] attached to this route, if any.
+  #[must_use]
+  pub const fn net_guard(&self) -> Option<&crate::http_client::NetGuard> {
+    self.net_guard.as_ref()
   }
 
   /// Whether dropping this `Route` without resolving it aborts the request
@@ -652,6 +661,8 @@ pub struct RegisteredRoute {
   /// The request client of the registering page's context, which
   /// `route.fetch()` sends through.
   pub client: Option<crate::http_client::HttpClient>,
+  /// Optional context-level network guard enforced on `route.fetch()`.
+  pub net_guard: Option<crate::http_client::NetGuard>,
 }
 
 /// Stable identity of a route handler closure. `route`'s caller keeps
@@ -704,6 +715,7 @@ impl RegisteredRoute {
       remaining: times.map(|t| std::sync::Arc::new(std::sync::atomic::AtomicU32::new(t))),
       scope,
       client: None,
+      net_guard: None,
     }
   }
 
@@ -712,6 +724,14 @@ impl RegisteredRoute {
   #[must_use]
   pub fn with_client(mut self, client: Option<crate::http_client::HttpClient>) -> Self {
     self.client = client;
+    self
+  }
+
+  /// Context-level [`crate::http_client::NetGuard`] attached to routes fired by
+  /// this registration.
+  #[must_use]
+  pub fn with_net_guard(mut self, net_guard: Option<crate::http_client::NetGuard>) -> Self {
+    self.net_guard = net_guard;
     self
   }
 
@@ -761,6 +781,7 @@ fn take_next_handler(routes: &mut Vec<RegisteredRoute>, url: &str, tried: &[usiz
   let idx = pick(RouteScope::Page, routes).or_else(|| pick(RouteScope::Context, routes))?;
   let handler = std::sync::Arc::clone(&routes[idx].handler);
   let client = routes[idx].client.clone();
+  let net_guard = routes[idx].net_guard.clone();
   let id = routes[idx].handler_id();
   let budget = routes[idx].remaining.clone();
   let exhausted = routes[idx].remaining.as_ref().is_some_and(|c| {
@@ -775,6 +796,7 @@ fn take_next_handler(routes: &mut Vec<RegisteredRoute>, url: &str, tried: &[usiz
   Some(PickedRoute {
     handler,
     client,
+    net_guard,
     id,
     index: idx,
     budget,
@@ -788,6 +810,7 @@ fn take_next_handler(routes: &mut Vec<RegisteredRoute>, url: &str, tried: &[usiz
 struct PickedRoute {
   handler: RouteHandler,
   client: Option<crate::http_client::HttpClient>,
+  net_guard: Option<crate::http_client::NetGuard>,
   id: usize,
   /// Original position in the route list, for reinstating a route that
   /// was pruned on (what turned out to be a phantom) exhaustion.
@@ -839,6 +862,7 @@ fn take_next_internal_handler(
   Some(PickedRoute {
     handler: std::sync::Arc::clone(&route.handler),
     client: route.client.clone(),
+    net_guard: route.net_guard.clone(),
     id: route.handler_id(),
     index: idx,
     budget: None,
@@ -883,6 +907,7 @@ pub async fn run_route_chain(
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut route = Route::new_fail_closed(request.clone(), tx);
     route.client = picked.client.clone();
+    route.net_guard = picked.net_guard.clone();
     (picked.handler)(route);
     let action = rx
       .await
@@ -911,6 +936,7 @@ pub async fn run_route_chain(
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut route = Route::new(request.clone(), tx);
     route.client = picked.client.clone();
+    route.net_guard = picked.net_guard.clone();
     (picked.handler)(route);
     let action = rx
       .await
@@ -958,6 +984,7 @@ pub async fn run_route_chain(
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut route = Route::new_fail_closed(request.clone(), tx);
     route.client = picked.client.clone();
+    route.net_guard = picked.net_guard.clone();
     (picked.handler)(route);
     let action = rx
       .await

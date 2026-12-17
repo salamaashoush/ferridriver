@@ -23,6 +23,7 @@ pub mod bdd;
 pub mod content;
 mod diagnostics;
 pub mod extensions;
+pub mod mock;
 pub mod navigation;
 pub mod network;
 pub mod script;
@@ -42,6 +43,7 @@ impl McpServer {
     Self::navigation_router()
       + Self::content_router()
       + Self::network_router()
+      + Self::mock_router()
       + Self::script_router()
       + Self::bdd_router()
       + Self::extensions_router()

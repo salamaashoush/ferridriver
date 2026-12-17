@@ -40,6 +40,7 @@ pub mod browser;
 pub mod browser_resources;
 pub mod browser_server;
 pub mod browser_type;
+pub mod canaries;
 pub mod capture_api;
 pub mod cdp_session;
 pub mod clock;

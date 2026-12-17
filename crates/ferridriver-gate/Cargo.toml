@@ -6,6 +6,10 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+ferridriver.workspace = true
+ferrimock = { workspace = true, features = ["spec"] }
+ferrimock-verify.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 

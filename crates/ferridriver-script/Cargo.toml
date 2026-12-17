@@ -36,6 +36,7 @@ ferrijs-fetch = { workspace = true }
 ferrijs-bundle = { workspace = true }
 ferrijs-permissions = { workspace = true }
 ferrijs-testjs = { workspace = true }
+ferrimock = { workspace = true, features = ["scripting"] }
 ferridriver-session = { workspace = true }
 
 tokio = { workspace = true }

@@ -707,3 +707,99 @@ pub struct WebMcpCallParams {
   #[serde(flatten)]
   pub session: SessionParam,
 }
+
+/// Action performed by the `mock` MCP tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MockToolAction {
+  /// Load declarative `ferrimock` YAML mocks (REST, GraphQL, AI/LLM, MCP, SSE) onto the session context.
+  LoadYaml,
+  /// Load declarative `ferrimock` JSON mocks onto the session context.
+  LoadJson,
+  /// Load host-scoped HAR 1.2 replay mocks onto the session context.
+  LoadHar,
+  /// Clear and unmount the active mock router on the session context.
+  Clear,
+  /// Return hit/miss/error/patch/canary statistics for the session mock router.
+  Stats,
+  /// Return per-mock hit coverage from `ferrimock`.
+  Coverage,
+  /// Return unmatched requests recorded when `track_unmatched: true`.
+  Unmatched,
+  /// Assert that `mock_id` matched the expected number of times.
+  Verify,
+}
+
+/// Fallback behavior when no mock matches a browser request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MockNotFoundMode {
+  /// Fall through to the real network / next route handler (default).
+  Continue,
+  /// Abort unmatched requests with a network error.
+  Abort,
+  /// Fulfill unmatched requests with an HTTP status code (see `not_found_status`).
+  Status,
+}
+
+/// Assertion mode for `mock(action='verify')`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MockVerifyMode {
+  /// Matched exactly `count` times.
+  Exactly,
+  /// Matched at least `count` times.
+  AtLeast,
+  /// Matched at most `count` times.
+  AtMost,
+  /// Never matched (0 times).
+  Never,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct MockParams {
+  #[schemars(
+    description = "Mock action: 'load_yaml', 'load_json', 'load_har', 'clear', 'stats', 'coverage', 'unmatched', or 'verify'."
+  )]
+  pub action: MockToolAction,
+  #[schemars(description = "For load_yaml: declarative ferrimock YAML string (REST, GraphQL, ai:, mcp:, sse:).")]
+  #[serde(default)]
+  pub yaml: Option<String>,
+  #[schemars(description = "For load_json: declarative ferrimock JSON string.")]
+  #[serde(default)]
+  pub json: Option<String>,
+  #[schemars(description = "For load_har: HAR 1.2 JSON string replayed with host-scoped matching.")]
+  #[serde(default)]
+  pub har: Option<String>,
+  #[schemars(
+    description = "Fallback when no mock matches: 'continue' (default), 'abort', or 'status'."
+  )]
+  #[serde(default)]
+  pub not_found: Option<MockNotFoundMode>,
+  #[schemars(description = "HTTP status code used when not_found='status' (default: 404).")]
+  #[serde(default)]
+  pub not_found_status: Option<i32>,
+  #[schemars(description = "Optional plain-text response body used when not_found='status'.")]
+  #[serde(default)]
+  pub not_found_body: Option<String>,
+  #[schemars(description = "Optional CDP abort error reason used when not_found='abort' (default: 'failed').")]
+  #[serde(default)]
+  pub not_found_reason: Option<String>,
+  #[schemars(description = "Enable or disable recording unmatched requests for `action='unmatched'`.")]
+  #[serde(default)]
+  pub track_unmatched: Option<bool>,
+  #[schemars(description = "For load_*: when true, replace any existing mocks on this session instead of appending.")]
+  #[serde(default)]
+  pub replace: Option<bool>,
+  #[schemars(description = "For verify: mock ID to assert hit count on.")]
+  #[serde(default)]
+  pub mock_id: Option<String>,
+  #[schemars(description = "For verify: assertion mode ('exactly', 'at_least', 'at_most', 'never').")]
+  #[serde(default)]
+  pub expected: Option<MockVerifyMode>,
+  #[schemars(description = "For verify: expected hit count for 'exactly', 'at_least', or 'at_most'.")]
+  #[serde(default)]
+  pub count: Option<u64>,
+  #[serde(flatten)]
+  pub session: SessionParam,
+}

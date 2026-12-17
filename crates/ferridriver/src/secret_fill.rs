@@ -1631,7 +1631,7 @@ mod tests {
     #[derive(Debug)]
     struct StaticOtp(&'static str);
     impl OtpProvider for StaticOtp {
-      fn fetch_otp<'a>(&'a self, _request: OtpRequest) -> OtpFuture<'a> {
+      fn fetch_otp(&self, _request: OtpRequest) -> OtpFuture<'_> {
         let code = self.0.to_owned();
         Box::pin(async move { Ok(code) })
       }

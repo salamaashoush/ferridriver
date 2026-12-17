@@ -19,6 +19,7 @@ mod browser;
 mod capture_api;
 mod config;
 mod ext;
+mod mock;
 mod run;
 mod runner;
 mod serve;
@@ -36,6 +37,7 @@ pub(crate) use browser::{BrowserArgs, EffectiveBrowser, Transport, effective_bro
 pub(crate) use capture_api::{CaptureApiArgs, CaptureApiOutputFormat};
 pub(crate) use config::{ConfigArgs, DoctorArgs};
 pub(crate) use ext::{ExtArgs, ExtCheckArgs, ExtCommand, ExtTypesArgs};
+pub(crate) use mock::{MockArgs, MockCheckArgs, MockCheckOutputFormat, MockCommand};
 pub(crate) use run::RunArgs;
 pub(crate) use runner::RunnerArgs;
 pub(crate) use serve::{BrowserCommand, BrowserCommandArgs, BrowserServeArgs};
@@ -212,6 +214,7 @@ impl Cli {
       | Command::Install(_)
       | Command::Codegen(_)
       | Command::CaptureApi(_)
+      | Command::Mock(_)
       | Command::Browser(_)
       | Command::Upgrade(_)
       | Command::Completions(_) => ConfigSource::default(),
@@ -233,6 +236,7 @@ impl Cli {
       | Command::Install(_)
       | Command::Codegen(_)
       | Command::CaptureApi(_)
+      | Command::Mock(_)
       | Command::Browser(_)
       | Command::Upgrade(_)
       | Command::Completions(_) => false,
@@ -263,6 +267,7 @@ impl Cli {
       | Command::Mcp(_)
       | Command::Install(_)
       | Command::CaptureApi(_)
+      | Command::Mock(_)
       | Command::Config(_)
       | Command::Ext(_)
       | Command::Trace(_)
@@ -511,4 +516,13 @@ pub(crate) enum Command {
       ferridriver capture-api recording.zip --format json --out api-manifest.json"
   )]
   CaptureApi(CaptureApiArgs),
+
+  /// Formally verify in-process `ferrimock` mock suites and recorded browser
+  /// HAR traces via `ferrimock-verify`.
+  #[command(after_help = "Examples:\n  \
+    ferridriver mock check mocks/\n  \
+    ferridriver mock check mocks/api.yaml --openapi openapi.yaml\n  \
+    ferridriver mock check --trace session.har\n  \
+    ferridriver mock check mocks/ --trace session.har --format sarif -o report.sarif")]
+  Mock(MockArgs),
 }

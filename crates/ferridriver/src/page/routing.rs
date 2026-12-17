@@ -49,18 +49,28 @@ impl Page {
     times: Option<u32>,
   ) -> Result<crate::disposable::Disposable> {
     let matcher = matcher.into();
-    self
-      .inner
-      .route(crate::route::RegisteredRoute::new(matcher.clone(), handler, times).with_client(self.http_client()))
-      .await?;
+    let block_private = self.navigation_policy().await.is_some_and(|p| p.block_private_networks);
+    let net_guard = crate::http_client::NetGuard {
+      policy: None,
+      block_metadata: true,
+      block_private,
+    };
+    let registration = crate::route::RegisteredRoute::new(matcher.clone(), handler, times)
+      .with_client(self.http_client())
+      .with_net_guard(Some(net_guard));
+    let handler_id = registration.handler_id();
+    self.inner.route(registration).await?;
     let inner = self.inner.clone();
     Ok(crate::disposable::Disposable::new(move || async move {
-      inner.unroute(&matcher, crate::route::RouteScope::Page, None).await
+      inner
+        .unroute(&matcher, crate::route::RouteScope::Page, Some(handler_id))
+        .await
     }))
   }
 
-  /// Mount an in-process [`crate::mock::MockRouter`] on this page via
-  /// [`crate::route::route_handler_from_adapter`].
+  /// Mount an in-process `ferrimock`-backed [`crate::mock::MockRouter`] on this
+  /// page (supporting fast sync matching, `PatchUpstream` via `route.fetch()`,
+  /// and optional [`crate::canaries::CanaryOverlay`]).
   ///
   /// Returns a [`crate::disposable::Disposable`] that unregisters the mock
   /// route when disposed.
@@ -72,7 +82,7 @@ impl Page {
     self
       .route(
         crate::url_matcher::UrlMatcher::any(),
-        crate::route::route_handler_from_adapter(router),
+        router.into_route_handler(),
         None,
       )
       .await

@@ -881,7 +881,7 @@ mod tests {
       "tags": ["sale"],
       "meta": { "sku": "W-01" }
     });
-    assert!(validate_json_schema(&valid, &schema).is_empty());
+    assert_eq!(validate_json_schema(&valid, &schema), [] as [String; 0]);
 
     let invalid = json!({
       "name": "A",
@@ -929,7 +929,7 @@ mod tests {
     });
     extracted.apply_schema(Some(&ok_schema));
     assert!(extracted.schema_valid);
-    assert!(extracted.schema_errors.is_empty());
+    assert_eq!(extracted.schema_errors, [] as [String; 0]);
 
     // Failing schema marks schema_valid = false and populates errors.
     let failing_schema = json!({

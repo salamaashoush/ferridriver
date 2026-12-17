@@ -1036,7 +1036,7 @@ mod interception_guard_tests {
   #[tokio::test]
   async fn unroute_and_unroute_all_cannot_remove_internal_routes() {
     let page = dummy_cdp_page();
-    let noop: crate::route::RouteHandler = Arc::new(|r| r.continue_default());
+    let noop: crate::route::RouteHandler = Arc::new(crate::route::Route::continue_default);
     {
       let mut routes = page.routes.write().await;
       routes.push(RegisteredRoute::internal_guard(UrlMatcher::any(), Arc::clone(&noop)));

@@ -20,6 +20,7 @@ pub(crate) mod instance;
 pub(crate) mod lifetime;
 pub(crate) mod mcp;
 pub(crate) mod merge;
+pub(crate) mod mock;
 pub(crate) mod run;
 pub(crate) mod rust_test;
 pub(crate) mod script_setup;
@@ -85,5 +86,6 @@ pub(crate) async fn dispatch(
     cli::Command::Completions(completions_args) => completions::run(&completions_args),
     cli::Command::Worker(worker_args) => Box::pin(worker::run(config, worker_args)).await,
     cli::Command::CaptureApi(capture_args) => capture_api::run(&capture_args),
+    cli::Command::Mock(mock_args) => Box::pin(mock::run(mock_args)).await,
   }
 }

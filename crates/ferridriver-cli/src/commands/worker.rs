@@ -2601,6 +2601,7 @@ mod tests {
   }
 
   #[tokio::test]
+  #[expect(clippy::too_many_lines, reason = "end-to-end worker dispatch lifecycle test")]
   async fn dispatch_run_test_and_finish_suite_routing_and_before_all_eviction() {
     use ferridriver_test::model::{ExpectedStatus, Hooks, SuiteMode, TestCase, TestId};
 
@@ -2685,9 +2686,13 @@ mod tests {
       browser: BrowserKind::Chromium.name(),
       headless: true,
     };
-    let warm_lock = get_or_spawn_warm_worker(&state, key, ferridriver_test::config::TestConfig::default())
-      .await
-      .expect("spawn warm worker");
+    let warm_lock = Box::pin(get_or_spawn_warm_worker(
+      &state,
+      key,
+      ferridriver_test::config::TestConfig::default(),
+    ))
+    .await
+    .expect("spawn warm worker");
 
     for name in ["test-a", "test-b"] {
       let assignment = ferridriver_test::dispatcher::TestAssignment {

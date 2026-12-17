@@ -632,6 +632,7 @@ impl ferrijs::Extension for FerridriverExtension {
     let procs = Arc::clone(&self.resources.procs);
     Box::pin(async move {
       let _ = ctx.store_userdata(crate::bindings::browser_type::BrowserResourcesUd(browser_resources));
+      crate::bindings::mock::install_embedded_response_bridge(&ctx)?;
       if let Some(id) = &script_id {
         crate::bindings::call_site::set_script_id(&ctx, id);
       }
@@ -832,6 +833,7 @@ impl Session {
         .pause_clock(Arc::new(PauseClock))
         .fs_global(true)
         .fetch(Arc::clone(&fetch) as Arc<dyn ferrijs::fetch::FetchBackend>)
+        .extension(ferrimock::scripting::FerrimockExtension)
         .extension(extension);
       if !config.secrets.is_empty() || !config.scoped_secrets.is_empty() {
         builder = builder.redactor(Arc::new(SecretsRedactor {
@@ -1237,5 +1239,58 @@ mod tests {
     let listed = ScriptCaps::resolve(&["PATH".to_owned()]);
     assert_eq!(listed.env.len(), 1);
     assert_eq!(listed.realm_permissions().env.entries(), ["PATH".to_owned()]);
+  }
+
+  #[tokio::test]
+  async fn ferrimock_extension_coexists_with_fetch_globals_in_script_vm() {
+    use super::{ExtensionHost, RunContext, RunOptions, ScriptCaps, ScriptEngine, ScriptEngineConfig};
+    use crate::result::Outcome;
+    use crate::vars::InMemoryVars;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ctx = RunContext {
+      vars: Arc::new(InMemoryVars::new()),
+      script_root: tmp.path().to_path_buf(),
+      artifacts: None,
+      page: None,
+      browser_context: None,
+      request: None,
+      browser: None,
+      extensions: Vec::new(),
+      host: ExtensionHost::Script,
+      caps: ScriptCaps::default(),
+      session: Some("default:default".to_owned()),
+    };
+
+    let engine = ScriptEngine::new(ScriptEngineConfig::default());
+    let out = engine
+      .run(
+        r"
+          const { http, HttpResponse, fake } = await import('ferrimock');
+          const email = fake.email();
+          const req = new Request('https://example.test/ping', { headers: new Headers({ 'x-test': '1' }) });
+          return {
+            hasHttpGet: typeof http.get === 'function',
+            hasHttpResponseJson: typeof HttpResponse.json === 'function',
+            emailHasAt: typeof email === 'string' && email.includes('@'),
+            reqUrl: req.url,
+            headerVal: req.headers.get('x-test'),
+          };
+        ",
+        &[],
+        RunOptions::default(),
+        ctx,
+      )
+      .await;
+    let Outcome::Ok { success } = out.outcome else {
+      panic!("expected Outcome::Ok, got {:?}", out.outcome);
+    };
+    let val = success.value;
+    assert_eq!(val["hasHttpGet"], true);
+    assert_eq!(val["hasHttpResponseJson"], true);
+    assert_eq!(val["emailHasAt"], true);
+    assert_eq!(val["reqUrl"], "https://example.test/ping");
+    assert_eq!(val["headerVal"], "1");
   }
 }

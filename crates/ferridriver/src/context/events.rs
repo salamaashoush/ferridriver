@@ -538,20 +538,29 @@ impl ContextRef {
     let params = serde_json::json!({ "url": matcher.describe() });
     self
       .traced("route", params, async {
+        let block_private = self.navigation_policy().await.is_some_and(|p| p.block_private_networks);
+        let net_guard = crate::http_client::NetGuard {
+          policy: None,
+          block_metadata: true,
+          block_private,
+        };
         let registration = crate::route::RegisteredRoute::context_scoped(matcher.clone(), handler, times)
-          .with_client(Some(self.http_client()));
+          .with_client(Some(self.http_client()))
+          .with_net_guard(Some(net_guard));
+        let handler_id = registration.handler_id();
         Box::pin(self.install_context_route(registration)).await?;
         let ctx = self.clone();
         Ok(crate::disposable::Disposable::new(move || async move {
-          ctx.unroute(&matcher, None).await
+          ctx.unroute(&matcher, Some(handler_id)).await
         }))
       })
       .await
   }
 
-  /// Mount an in-process [`crate::mock::MockRouter`] across every page
-  /// (current and future) in this context via
-  /// [`crate::route::route_handler_from_adapter`].
+  /// Mount an in-process `ferrimock`-backed [`crate::mock::MockRouter`] across
+  /// every page (current and future) in this context (supporting fast sync
+  /// matching, `PatchUpstream` via `route.fetch()`, and optional
+  /// [`crate::canaries::CanaryOverlay`]).
   ///
   /// Returns a [`crate::disposable::Disposable`] that unregisters the mock
   /// route when disposed.
@@ -563,7 +572,7 @@ impl ContextRef {
     self
       .route(
         crate::url_matcher::UrlMatcher::any(),
-        crate::route::route_handler_from_adapter(router),
+        router.into_route_handler(),
         None,
       )
       .await

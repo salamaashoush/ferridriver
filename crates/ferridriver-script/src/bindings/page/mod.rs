@@ -1277,6 +1277,44 @@ crate::bindings::macros::qjs_impl! {
     }))
   }
 
+  /// Mount an in-process `ferrimock`-backed mock router on this page.
+  ///
+  /// Automatically drains any `http.*` / `graphql.*` / `mcp.*` / `ai.*`
+  /// handlers registered via `import { http, graphql, mcp, ai, ... } from 'ferrimock'`
+  /// in the shared `QuickJS` VM (unless `drainRegistered: false`), and
+  /// additionally loads optional declarative `yaml`, `json`, or `har` strings.
+  /// Accepts either `page.routeMock(options?)` or
+  /// `page.routeMock(handlersArray, options?)`.
+  ///
+  /// Returns a [`crate::bindings::MockRouteHandleJs`] with `dispose()`,
+  /// `stats()`, `coverage()`, `unmatched()`, and `verify(id, expected?)`.
+  ///
+  /// # Errors
+  ///
+  /// Throws a `TypeError` when `options` is malformed, or rejects when loading
+  /// declarative mocks or installing interception fails.
+  #[qjs(rename = "routeMock")]
+  pub fn route_mock<'js>(
+    &self,
+    ctx: rquickjs::Ctx<'js>,
+    options: Opt<rquickjs::Value<'js>>,
+    extra_options: Opt<rquickjs::Value<'js>>,
+  ) -> rquickjs::Result<
+    rquickjs::promise::Promised<impl std::future::Future<Output = rquickjs::Result<rquickjs::Value<'js>>> + 'js>,
+  > {
+    let prepared = crate::bindings::mock::prepare_route_mock(&ctx, self.vm.clone(), &options, &extra_options)?;
+    let inner = Arc::clone(&self.inner);
+    Ok(rquickjs::promise::Promised::from(async move {
+      let router = prepared.finalize().await.into_js_with(&ctx)?;
+      let disposable = inner.route_mock(Arc::clone(&router)).await.into_js_with(&ctx)?;
+      let handle = rquickjs::class::Class::instance(
+        ctx.clone(),
+        crate::bindings::mock::MockRouteHandleJs::new(router, disposable),
+      )?;
+      rquickjs::IntoJs::into_js(handle, &ctx)
+    }))
+  }
+
   /// Playwright: `page.routeWebSocket(url, handler)`. Intercepts
   /// WebSocket connections matching `url` (glob string or `RegExp`); the
   /// handler receives a live `WebSocketRoute`. Cross-task dispatch mirrors

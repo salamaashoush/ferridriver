@@ -633,6 +633,40 @@ crate::bindings::macros::qjs_impl! {
       .into_js_with(&ctx)
   }
 
+  /// Mount an in-process `ferrimock`-backed mock router across every page
+  /// (current and future) in this context.
+  ///
+  /// Drains `http.*` / `graphql.*` handlers registered via `ferrimock` in the
+  /// shared `QuickJS` VM (unless `drainRegistered: false`) and loads optional
+  /// declarative `yaml`, `json`, or `har` strings. Returns a
+  /// [`crate::bindings::MockRouteHandleJs`].
+  ///
+  /// # Errors
+  ///
+  /// Throws a `TypeError` when `options` is malformed, or rejects when loading
+  /// mocks or installing context interception fails.
+  #[qjs(rename = "routeMock")]
+  pub fn route_mock<'js>(
+    &self,
+    ctx: Ctx<'js>,
+    options: Opt<Value<'js>>,
+    extra_options: Opt<Value<'js>>,
+  ) -> rquickjs::Result<
+    rquickjs::promise::Promised<impl std::future::Future<Output = rquickjs::Result<Value<'js>>> + 'js>,
+  > {
+    let prepared = crate::bindings::mock::prepare_route_mock(&ctx, None, &options, &extra_options)?;
+    let inner = Arc::clone(&self.inner);
+    Ok(rquickjs::promise::Promised::from(async move {
+      let router = prepared.finalize().await.into_js_with(&ctx)?;
+      let disposable = inner.route_mock(Arc::clone(&router)).await.into_js_with(&ctx)?;
+      let handle = rquickjs::class::Class::instance(
+        ctx.clone(),
+        crate::bindings::mock::MockRouteHandleJs::new(router, disposable),
+      )?;
+      rquickjs::IntoJs::into_js(handle, &ctx)
+    }))
+  }
+
   /// Playwright: `browserContext.unroute(url, handler?)` —
   /// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts:411`.
   /// A predicate is matched by `===` against the function passed to `route`.

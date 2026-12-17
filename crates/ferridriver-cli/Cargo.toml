@@ -35,6 +35,8 @@ ferridriver-viewer = { workspace = true }
 ferridriver-types = { workspace = true }
 ferridriver-codegen = { workspace = true }
 ferridriver = { workspace = true }
+ferrimock = { workspace = true, features = ["spec"] }
+ferrimock-verify = { workspace = true }
 axum = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true }

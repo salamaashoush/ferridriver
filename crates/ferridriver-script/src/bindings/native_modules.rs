@@ -41,6 +41,8 @@ const FERRIDRIVER_MODULE_NAMES: &[&str] = &[
   "cucumber",
   // Drop-in `playwright-bdd` v7/v8 runtime surface.
   "playwright-bdd",
+  // Embedded in-process HTTP/GraphQL/AI/MCP mocking runtime surface.
+  "ferrimock",
 ];
 
 /// Specifiers ferridriver serves that are ONE module under several
@@ -320,6 +322,7 @@ pub fn register(registry: &mut ModuleRegistry) -> Result<(), String> {
 pub fn registry() -> Result<Arc<ModuleRegistry>, String> {
   let mut registry = ModuleRegistry::with_std();
   register(&mut registry)?;
+  ferrijs::Extension::modules(&ferrimock::scripting::FerrimockExtension, &mut registry)?;
   Ok(Arc::new(registry))
 }
 
