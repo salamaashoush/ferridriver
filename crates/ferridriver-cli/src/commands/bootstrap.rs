@@ -109,7 +109,6 @@ pub(crate) fn extension_host_of(command: &cli::Command) -> Option<ferridriver_sc
     | cli::Command::Upgrade(_)
     | cli::Command::Completions(_)
     | cli::Command::CaptureApi(_)
-    | cli::Command::Mock(_)
     | cli::Command::Worker(_) => None,
   }
 }

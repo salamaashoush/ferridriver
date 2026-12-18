@@ -1983,8 +1983,6 @@ dependencies = [
  "ferridriver-testjs",
  "ferridriver-types",
  "ferridriver-viewer",
- "ferrimock",
- "ferrimock-verify",
  "flate2",
  "futures",
  "json-strip-comments",
