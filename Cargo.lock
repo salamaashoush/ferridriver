@@ -1605,7 +1605,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2716,7 +2716,9 @@ dependencies = [
 
 [[package]]
 name = "ferrimock"
-version = "0.11.0"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1827a012a50024a1752cedbe5eb44871f517cfc8d09f9d7c6c6667b88f41782f"
 dependencies = [
  "arc-swap",
  "async-graphql",
@@ -2764,7 +2766,9 @@ dependencies = [
 
 [[package]]
 name = "ferrimock-verify"
-version = "0.11.0"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7892f50cc05d3a8824b5d5a09dbdcc2ca8ea72cd61d75f5e83e74a7bb1f4d756"
 dependencies = [
  "async-graphql-parser",
  "bytes",

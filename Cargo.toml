@@ -172,9 +172,9 @@ ferrijs-expect = "0.12.1"
 ferrijs-test = "0.12.1"
 ferrijs-testjs = "0.12.1"
 # Lean in-process declarative HTTP/GraphQL/MCP/AI/SSE mocking engine (zero image/PDF/server deps).
-ferrimock = { path = "../ferrimock/crates/ferrimock", default-features = false, features = ["engine", "mcp", "graphql"] }
-# Pure-Rust formal verification, symbolic automata, and HAR trace RV for ferrimock (used by gate/CLI, never core runtime).
-ferrimock-verify = { path = "../ferrimock/crates/ferrimock-verify" }
+ferrimock = { version = "0.12.0", default-features = false, features = ["engine", "mcp", "graphql"] }
+# Pure-Rust formal verification, symbolic automata, and HAR trace RV for ferrimock (used by gate, never core runtime).
+ferrimock-verify = "0.12.0"
 http = "1"
 
 tokio = { version = "1", features = ["full"] }
