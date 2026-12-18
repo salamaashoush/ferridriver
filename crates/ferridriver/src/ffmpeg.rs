@@ -5,8 +5,9 @@
 //! dependency: the binary is `FERRIDRIVER_FFMPEG`, the one `ferridriver
 //! install ffmpeg` fetched, Playwright's, or `ffmpeg` on PATH.
 //!
-//! VP9 into `WebM` with Playwright's encoder settings, falling back to
-//! libx264 into MP4 for an ffmpeg without a VP9 encoder.
+//! Encodes to `WebM` using `libvpx-vp9` (VP9) or `libvpx` (VP8) with
+//! Playwright's realtime settings, falling back to `libx264` into MP4 when
+//! neither VPX encoder is available.
 
 mod ebml;
 
@@ -25,88 +26,187 @@ fn f64_to_i64(v: f64) -> i64 {
   format!("{v:.0}").parse::<i64>().unwrap_or(0)
 }
 
-/// Detect which encoder ffmpeg supports. Cached after first call.
-fn detect_encoder() -> &'static str {
-  static ENCODER: OnceLock<&'static str> = OnceLock::new();
-  ENCODER.get_or_init(|| {
-    // Playwright's own ffmpeg carries libvpx-vp9 and no VP8.
-    let Ok(ffmpeg) = find_ffmpeg() else { return "h264" };
-    let has_vpx = Command::new(ffmpeg)
-      .args(["-hide_banner", "-encoders"])
-      .stdout(Stdio::piped())
-      .stderr(Stdio::null())
-      .output()
-      .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("libvpx-vp9"));
-    if has_vpx { "vpx" } else { "h264" }
-  })
+/// Supported video encoders in preference order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoEncoder {
+  Vp9,
+  Vp8,
+  H264,
+}
+
+impl VideoEncoder {
+  /// Parse the preferred supported encoder from `ffmpeg -hide_banner -encoders`
+  /// stdout. Preference order: `libvpx-vp9` (VP9) > `libvpx` (VP8) > `libx264`
+  /// (H.264). Matches exact video encoder tokens so `libvpx-vp9` is not
+  /// confused with `libvpx` and descriptions are ignored.
+  fn parse_encoder_from_list(stdout: &str) -> Option<Self> {
+    let mut has_vp9 = false;
+    let mut has_vp8 = false;
+    let mut has_h264 = false;
+
+    for line in stdout.lines() {
+      let mut parts = line.split_whitespace();
+      let Some(flags) = parts.next() else { continue };
+      let Some(name) = parts.next() else { continue };
+      if !flags.starts_with('V') {
+        continue;
+      }
+      match name {
+        "libvpx-vp9" => has_vp9 = true,
+        "libvpx" => has_vp8 = true,
+        "libx264" => has_h264 = true,
+        _ => {},
+      }
+    }
+
+    if has_vp9 {
+      Some(Self::Vp9)
+    } else if has_vp8 {
+      Some(Self::Vp8)
+    } else if has_h264 {
+      Some(Self::H264)
+    } else {
+      None
+    }
+  }
+
+  const fn extension(self) -> &'static str {
+    match self {
+      Self::Vp9 | Self::Vp8 => "webm",
+      Self::H264 => "mp4",
+    }
+  }
+
+  const fn content_type(self) -> &'static str {
+    match self {
+      Self::Vp9 | Self::Vp8 => "video/webm",
+      Self::H264 => "video/mp4",
+    }
+  }
+}
+
+enum ProbeResult {
+  Supported(VideoEncoder),
+  NoSupportedEncoder,
+  Unusable,
+}
+
+fn probe_ffmpeg(binary: &Path) -> ProbeResult {
+  let Ok(output) = Command::new(binary)
+    .args(["-hide_banner", "-encoders"])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .output()
+  else {
+    return ProbeResult::Unusable;
+  };
+  if !output.status.success() {
+    return ProbeResult::Unusable;
+  }
+  match VideoEncoder::parse_encoder_from_list(&String::from_utf8_lossy(&output.stdout)) {
+    Some(encoder) => ProbeResult::Supported(encoder),
+    None => ProbeResult::NoSupportedEncoder,
+  }
+}
+
+fn ffmpeg_candidates() -> Vec<PathBuf> {
+  let mut candidates = Vec::new();
+  let mut push_unique = |path: PathBuf| {
+    if !candidates.contains(&path) {
+      candidates.push(path);
+    }
+  };
+  if let Some(env_path) = std::env::var_os("FERRIDRIVER_FFMPEG")
+    .map(PathBuf::from)
+    .filter(|path| path.is_file())
+  {
+    push_unique(env_path);
+  }
+  if let Some(installed) = crate::install::BrowserInstaller::new()
+    .find_installed_ffmpeg()
+    .map(PathBuf::from)
+  {
+    push_unique(installed);
+  }
+  if let Some(playwright) = crate::install::find_playwright_browser(crate::install::CachedBrowser::Ffmpeg) {
+    push_unique(playwright);
+  }
+  push_unique(PathBuf::from("ffmpeg"));
+  candidates
+}
+
+fn resolve_from_candidates(
+  candidates: &[PathBuf],
+  mut probe: impl FnMut(&Path) -> ProbeResult,
+) -> Result<(PathBuf, VideoEncoder)> {
+  let mut without_encoder = Vec::new();
+  for candidate in candidates {
+    match probe(candidate) {
+      ProbeResult::Supported(encoder) => return Ok((candidate.clone(), encoder)),
+      ProbeResult::NoSupportedEncoder => without_encoder.push(candidate.display().to_string()),
+      ProbeResult::Unusable => {},
+    }
+  }
+  if without_encoder.is_empty() {
+    Err(FerriError::Unsupported(
+      "ffmpeg not found (checked FERRIDRIVER_FFMPEG, ferridriver cache, Playwright cache, and PATH). \
+       Install it to record video: ferridriver install ffmpeg (or put ffmpeg on PATH)"
+        .into(),
+    ))
+  } else {
+    Err(FerriError::Unsupported(format!(
+      "no ffmpeg binary with a supported video encoder (libvpx-vp9, libvpx, or libx264) found; \
+       checked: {}. Install one with `ferridriver install ffmpeg` or set FERRIDRIVER_FFMPEG",
+      without_encoder.join(", ")
+    )))
+  }
+}
+
+/// Resolve the ffmpeg binary and its preferred supported encoder in priority
+/// order (`FERRIDRIVER_FFMPEG`, ferridriver's cache, Playwright's cache, then
+/// `ffmpeg` on PATH), skipping candidates that cannot run or lack a supported
+/// video encoder. Cached after the first call.
+///
+/// # Errors
+///
+/// Returns an error if no candidate ffmpeg binary has a supported encoder.
+fn resolve_ffmpeg() -> Result<(&'static Path, VideoEncoder)> {
+  static FFMPEG: OnceLock<Result<(PathBuf, VideoEncoder)>> = OnceLock::new();
+  FFMPEG
+    .get_or_init(|| resolve_from_candidates(&ffmpeg_candidates(), probe_ffmpeg))
+    .as_ref()
+    .map(|(path, encoder)| (path.as_path(), *encoder))
+    .map_err(Clone::clone)
 }
 
 /// Return the correct file extension based on available encoder.
 #[must_use]
 pub fn video_extension() -> &'static str {
-  if detect_encoder() == "vpx" { "webm" } else { "mp4" }
+  resolve_ffmpeg().map_or("webm", |(_, encoder)| encoder.extension())
 }
 
 /// Return the correct MIME type based on available encoder.
 #[must_use]
 pub fn video_content_type() -> &'static str {
-  if detect_encoder() == "vpx" {
-    "video/webm"
-  } else {
-    "video/mp4"
-  }
+  resolve_ffmpeg().map_or("video/webm", |(_, encoder)| encoder.content_type())
 }
 
-/// The ffmpeg that records video, in the order `WebKit`'s launcher looks
-/// for its browser: `FERRIDRIVER_FFMPEG`, ferridriver's cache, Playwright's
-/// cache, then `ffmpeg` on PATH.
-///
-/// # Errors
-///
-/// Returns an error if none of them runs.
-fn find_ffmpeg() -> Result<&'static Path> {
-  static FFMPEG: OnceLock<Result<PathBuf>> = OnceLock::new();
-  FFMPEG
-    .get_or_init(|| {
-      std::env::var_os("FERRIDRIVER_FFMPEG")
-        .map(PathBuf::from)
-        .filter(|path| path.is_file())
-        .or_else(|| {
-          crate::install::BrowserInstaller::new()
-            .find_installed_ffmpeg()
-            .map(PathBuf::from)
-        })
-        .or_else(|| crate::install::find_playwright_browser(crate::install::CachedBrowser::Ffmpeg))
-        .or_else(|| {
-          let on_path = PathBuf::from("ffmpeg");
-          Command::new(&on_path)
-            .arg("-version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-            .then_some(on_path)
-        })
-        .ok_or_else(|| {
-          FerriError::Unsupported(
-            "ffmpeg not found. Install it to record video: ferridriver install ffmpeg (or put ffmpeg on PATH)".into(),
-          )
-        })
-    })
-    .as_ref()
-    .map(PathBuf::as_path)
-    .map_err(Clone::clone)
-}
-
-/// Playwright's VP9 settings (`videoRecorder.ts`): realtime encoding with
-/// no lookahead, and a bitrate and thread count that grow with the pixel
-/// rate over the 800x450 at 25 fps its 1 Mbit/s budget was tuned for, so a
-/// large or fast recording stays sharp and keeps up.
-fn vp9_args(width: u32, height: u32, fps: u32) -> Vec<String> {
+/// Compute bitrate (kbps) and thread count scaled from Playwright's
+/// 800x450 at 25 fps (1 Mbit/s) baseline so a large or fast recording
+/// stays sharp and keeps up in realtime.
+fn vpx_rate_budget(width: u32, height: u32, fps: u32) -> (i64, i64) {
   let pixel_rate = f64::from(width) * f64::from(height) * f64::from(fps);
   let scale = (pixel_rate / (800.0 * 450.0 * 25.0)).max(1.0);
   let bitrate = f64_to_i64(scale * 1000.0);
   let threads = f64_to_i64((scale / 4.0).ceil()).clamp(1, 8);
+  (bitrate, threads)
+}
+
+/// Playwright's VP9 settings (`videoRecorder.ts`): realtime encoding with
+/// no lookahead, and a bitrate and thread count that grow with the pixel
+/// rate over the 800x450 at 25 fps its 1 Mbit/s budget was tuned for.
+fn vp9_args(width: u32, height: u32, fps: u32) -> Vec<String> {
+  let (bitrate, threads) = vpx_rate_budget(width, height, fps);
   let tile_columns = match threads {
     1 => 0,
     2 => 1,
@@ -144,10 +244,42 @@ fn vp9_args(width: u32, height: u32, fps: u32) -> Vec<String> {
   .collect()
 }
 
+/// Playwright's realtime `WebM` VP8 settings for `libvpx`-only builds (such as
+/// Playwright's cached ffmpeg). Omits VP9-only flags (`-tile-columns`,
+/// `-row-mt`).
+fn vp8_args(width: u32, height: u32, fps: u32) -> Vec<String> {
+  let (bitrate, threads) = vpx_rate_budget(width, height, fps);
+  [
+    "-c:v",
+    "libvpx",
+    "-qmin",
+    "0",
+    "-qmax",
+    "50",
+    "-crf",
+    "8",
+    "-deadline",
+    "realtime",
+    "-cpu-used",
+    "8",
+    "-lag-in-frames",
+    "0",
+  ]
+  .into_iter()
+  .map(String::from)
+  .chain([
+    "-b:v".to_string(),
+    format!("{bitrate}k"),
+    "-threads".to_string(),
+    threads.to_string(),
+  ])
+  .collect()
+}
+
 /// Spawn an ffmpeg process that reads JPEG frames from stdin and writes video.
 /// Uses the same codec settings as Playwright.
 fn spawn_ffmpeg(output_path: &Path, width: u32, height: u32, fps: u32) -> Result<Child> {
-  let ffmpeg = find_ffmpeg()?;
+  let (ffmpeg, encoder) = resolve_ffmpeg()?;
   let w = width & !1;
   let h = height & !1;
 
@@ -180,10 +312,10 @@ fn spawn_ffmpeg(output_path: &Path, width: u32, height: u32, fps: u32) -> Result
   ];
 
   // Codec-specific settings (matching Playwright)
-  if detect_encoder() == "vpx" {
-    args.extend(vp9_args(w, h, fps));
-  } else {
-    args.extend(
+  match encoder {
+    VideoEncoder::Vp9 => args.extend(vp9_args(w, h, fps)),
+    VideoEncoder::Vp8 => args.extend(vp8_args(w, h, fps)),
+    VideoEncoder::H264 => args.extend(
       [
         "-c:v",
         "libx264",
@@ -197,7 +329,7 @@ fn spawn_ffmpeg(output_path: &Path, width: u32, height: u32, fps: u32) -> Result
         "1",
       ]
       .map(String::from),
-    );
+    ),
   }
 
   // A screencast shared with another consumer can run larger than this
@@ -383,7 +515,119 @@ pub(crate) fn encode_frames(
 
 #[cfg(test)]
 mod tests {
-  use super::{FrameWriter, ebml};
+  use std::path::PathBuf;
+
+  use super::{FrameWriter, ProbeResult, VideoEncoder, ebml, resolve_from_candidates, vp8_args, vp9_args};
+
+  #[test]
+  fn parse_encoder_vp8_only_playwright_output() {
+    let stdout = "\
+Encoders:
+ V..... = Video
+ A..... = Audio
+ S..... = Subtitle
+ .F.... = Frame-level multithreading
+ ..S... = Slice-level multithreading
+ ...X.. = Codec is experimental
+ ....B. = Supports draw_horiz_band
+ .....D = Supports direct rendering method 1
+ ------
+ V..... libvpx               libvpx VP8 (codec vp8)
+";
+    assert_eq!(VideoEncoder::parse_encoder_from_list(stdout), Some(VideoEncoder::Vp8));
+  }
+
+  #[test]
+  fn parse_encoder_prefers_vp9_over_vp8_and_h264() {
+    let stdout = "\
+Encoders:
+ ------
+ V..... libvpx               libvpx VP8 (codec vp8)
+ V..... libvpx-vp9           libvpx VP9 (codec vp9)
+ V....D libx264              libx264 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 (codec h264)
+";
+    assert_eq!(VideoEncoder::parse_encoder_from_list(stdout), Some(VideoEncoder::Vp9));
+  }
+
+  #[test]
+  fn parse_encoder_h264_only() {
+    let stdout = "\
+Encoders:
+ ------
+ V..... mjpeg                MJPEG (Motion JPEG)
+ V....D libx264              libx264 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 (codec h264)
+";
+    assert_eq!(VideoEncoder::parse_encoder_from_list(stdout), Some(VideoEncoder::H264));
+  }
+
+  #[test]
+  fn parse_encoder_none_when_no_supported_encoder_present() {
+    let stdout = "\
+Encoders:
+ V..... = Video
+ ------
+ V..... mjpeg                MJPEG (Motion JPEG)
+ V..... libx264rgb           libx264 H.264 RGB
+ A..... libopus              libopus Opus
+";
+    assert_eq!(VideoEncoder::parse_encoder_from_list(stdout), None);
+    assert_eq!(VideoEncoder::parse_encoder_from_list(""), None);
+  }
+
+  #[test]
+  fn vp8_args_uses_libvpx_without_vp9_or_x264_flags() {
+    let args = vp8_args(1280, 720, 25);
+    assert!(args.windows(2).any(|pair| pair == ["-c:v", "libvpx"]));
+    assert!(!args.iter().any(|arg| arg == "-preset"));
+    assert!(!args.iter().any(|arg| arg == "-tile-columns"));
+    assert!(!args.iter().any(|arg| arg == "-row-mt"));
+  }
+
+  #[test]
+  fn vp9_args_uses_libvpx_vp9() {
+    let args = vp9_args(1280, 720, 25);
+    assert!(args.windows(2).any(|pair| pair == ["-c:v", "libvpx-vp9"]));
+    assert!(args.iter().any(|arg| arg == "-tile-columns"));
+    assert!(args.iter().any(|arg| arg == "-row-mt"));
+  }
+
+  #[test]
+  fn encoder_extension_and_content_type() {
+    assert_eq!(VideoEncoder::Vp9.extension(), "webm");
+    assert_eq!(VideoEncoder::Vp9.content_type(), "video/webm");
+    assert_eq!(VideoEncoder::Vp8.extension(), "webm");
+    assert_eq!(VideoEncoder::Vp8.content_type(), "video/webm");
+    assert_eq!(VideoEncoder::H264.extension(), "mp4");
+    assert_eq!(VideoEncoder::H264.content_type(), "video/mp4");
+  }
+
+  #[test]
+  fn resolve_from_candidates_skips_builds_without_supported_encoder() {
+    let stripped = PathBuf::from("/cache/playwright/ffmpeg");
+    let system = PathBuf::from("ffmpeg");
+    let candidates = vec![stripped.clone(), system.clone()];
+
+    let (chosen, encoder) = resolve_from_candidates(&candidates, |path| {
+      if path == stripped {
+        ProbeResult::NoSupportedEncoder
+      } else {
+        ProbeResult::Supported(VideoEncoder::H264)
+      }
+    })
+    .unwrap();
+
+    assert_eq!(chosen, system);
+    assert_eq!(encoder, VideoEncoder::H264);
+  }
+
+  #[test]
+  fn resolve_from_candidates_reports_checked_binaries_when_none_supported() {
+    let stripped = PathBuf::from("/cache/playwright/ffmpeg");
+    let err = resolve_from_candidates(&[stripped], |_| ProbeResult::NoSupportedEncoder).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("/cache/playwright/ffmpeg"), "unexpected error: {msg}");
+    assert!(msg.contains("libvpx-vp9"), "unexpected error: {msg}");
+  }
 
   /// The `(timestamp ms, frame)` clusters a writer produced, read back.
   fn clusters(stream: &[u8]) -> Vec<(u64, Vec<u8>)> {
