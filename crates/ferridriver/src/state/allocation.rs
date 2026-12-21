@@ -18,6 +18,7 @@ pub(super) struct Allocation {
   browser: Mutex<Option<AnyBrowser>>,
   done: watch::Sender<bool>,
   closing: AtomicBool,
+  headless: AtomicBool,
   connection_budget: std::sync::OnceLock<crate::operation_budget::OperationBudget>,
   partial: Arc<ResourceList>,
 }
@@ -104,11 +105,16 @@ impl Allocation {
       browser: Mutex::new(None),
       done: watch::channel(false).0,
       closing: AtomicBool::new(false),
+      headless: AtomicBool::new(false),
       connection_budget: std::sync::OnceLock::new(),
       partial: ResourceList::new(),
     });
     let completion = Completion(Arc::clone(&owner));
     (owner, completion)
+  }
+
+  pub(super) fn is_headless(&self) -> bool {
+    self.headless.load(Ordering::Acquire)
   }
 
   pub(super) fn connection_budget(&self) -> Option<crate::operation_budget::OperationBudget> {
@@ -143,6 +149,15 @@ impl Allocation {
       return Err(Self::closed_error());
     }
     let (mode, mut effective) = Box::pin(spec.resolve_off_lock(instance)).await?;
+    let is_headless = match &mode {
+      ConnectMode::Launch => effective.headless,
+      ConnectMode::Device { headless, .. } => *headless,
+      ConnectMode::ConnectUrl(_)
+      | ConnectMode::ConnectUrlWith { .. }
+      | ConnectMode::AutoConnect { .. }
+      | ConnectMode::WebDriver { .. } => false,
+    };
+    self.headless.store(is_headless, Ordering::Release);
     if self.is_closing() {
       return Err(Self::closed_error());
     }

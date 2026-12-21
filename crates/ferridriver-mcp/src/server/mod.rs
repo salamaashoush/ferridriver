@@ -107,6 +107,8 @@ pub struct McpServer {
   /// `inventory` + compiles cucumber expressions, so rebuilding it per
   /// call is pure waste.
   pub(crate) builtin_steps: Arc<std::sync::OnceLock<Arc<ferridriver_bdd::registry::StepRegistry>>>,
+  /// Whether the opt-in interactive `annotate` MCP tool is advertised and routable.
+  pub(crate) annotate_enabled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for McpServer {
@@ -293,6 +295,7 @@ impl McpServer {
 
     let confirmation_gate =
       Arc::new(crate::tools::webmcp::ConfirmationGate::new().with_out_of_band_only(config.confirm_out_of_band_only()));
+    let annotate_enabled = Arc::new(std::sync::atomic::AtomicBool::new(config.annotate()));
 
     Self {
       state,
@@ -315,7 +318,34 @@ impl McpServer {
       extension_specs: Vec::new(),
       bdd_engine: Arc::new(Mutex::new(crate::bdd_engine::BddEngine::new())),
       builtin_steps: Arc::new(std::sync::OnceLock::new()),
+      annotate_enabled,
     }
+  }
+
+  /// Enable or disable the opt-in interactive `annotate` MCP tool.
+  #[must_use]
+  pub fn with_annotate(self, enabled: bool) -> Self {
+    self
+      .annotate_enabled
+      .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    self
+  }
+
+  /// Whether the opt-in interactive `annotate` MCP tool is currently enabled.
+  #[must_use]
+  pub fn annotate_enabled(&self) -> bool {
+    self.annotate_enabled.load(std::sync::atomic::Ordering::Relaxed)
+  }
+
+  /// Return (or lazily create) the per-session live visual annotation store.
+  #[must_use]
+  pub fn annotation_store(&self, session: &str) -> Arc<ferridriver::annotate::AnnotationStore> {
+    self.state.annotation_store(session)
+  }
+
+  /// Publish a resource update notification for `uri` to all subscribed peers.
+  pub fn publish_resource_updated(&self, uri: &str) {
+    self.state.publish_resource_updated(uri);
   }
 
   /// Replace the consequential `WebMCP` confirmation gate (for example to

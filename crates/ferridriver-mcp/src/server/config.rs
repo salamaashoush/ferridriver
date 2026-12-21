@@ -250,6 +250,14 @@ pub trait McpServerConfig: Send + Sync + 'static {
   fn confirm_out_of_band_only(&self) -> bool {
     false
   }
+
+  /// Whether the opt-in interactive `annotate` MCP tool is enabled (`--annotate`
+  /// or `[mcp] annotate = true`).
+  ///
+  /// Default: `false` so headless MCP sessions retain the lean 14-tool schema.
+  fn annotate(&self) -> bool {
+    false
+  }
 }
 
 /// Long enough for the fetch a click kicked off to land, short enough

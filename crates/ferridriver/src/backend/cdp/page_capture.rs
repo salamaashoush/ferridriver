@@ -51,6 +51,15 @@ impl CdpPage {
   /// Also fails when there is no rectangle to capture, the paint wait throws, or the answer carries no valid
   /// base64 image.
   pub async fn take_screenshot(&self, capture: ScreenshotCapture) -> Result<Vec<u8>> {
+    let hid_annotate = self.hide_annotate_hud_for_capture().await;
+    let result = self.take_screenshot_inner(capture).await;
+    if hid_annotate {
+      self.restore_annotate_hud_after_capture().await;
+    }
+    result
+  }
+
+  async fn take_screenshot_inner(&self, capture: ScreenshotCapture) -> Result<Vec<u8>> {
     let metrics = self.cmd("Page.getLayoutMetrics", super::super::empty_params()).await?;
     let metric = |object: &str, key: &str| {
       metrics
@@ -414,37 +423,133 @@ impl CdpPage {
       })
       .await?;
 
-    Ok(
-      result
-        .nodes
-        .into_iter()
-        .map(|node| {
-          let ax_str = |v: Option<ferridriver_cdp_proto::accessibility::AxValue>| -> Option<String> {
-            v.and_then(|av| av.value)
-              .and_then(|val| val.as_str().map(std::string::ToString::to_string))
-          };
-          let properties = node
-            .properties
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| AxProperty {
-              name: p.name.to_lowercase(),
-              value: p.value.value,
-            })
-            .collect();
+    let nodes: Vec<AxNodeData> = result
+      .nodes
+      .into_iter()
+      .map(|node| {
+        let ax_str = |v: Option<ferridriver_cdp_proto::accessibility::AxValue>| -> Option<String> {
+          v.and_then(|av| av.value)
+            .and_then(|val| val.as_str().map(std::string::ToString::to_string))
+        };
+        let properties = node
+          .properties
+          .unwrap_or_default()
+          .into_iter()
+          .map(|p| AxProperty {
+            name: p.name.to_lowercase(),
+            value: p.value.value,
+          })
+          .collect();
 
-          AxNodeData {
-            node_id: node.node_id,
-            parent_id: node.parent_id,
-            backend_dom_node_id: node.backend_dom_node_id,
-            ignored: node.ignored,
-            role: ax_str(node.role),
-            name: ax_str(node.name),
-            description: ax_str(node.description),
-            properties,
-          }
-        })
-        .collect(),
-    )
+        AxNodeData {
+          node_id: node.node_id,
+          parent_id: node.parent_id,
+          backend_dom_node_id: node.backend_dom_node_id,
+          ignored: node.ignored,
+          role: ax_str(node.role),
+          name: ax_str(node.name),
+          description: ax_str(node.description),
+          properties,
+        }
+      })
+      .collect();
+
+    let hidden_ids = {
+      let guard = self
+        .annotate_hidden_backend_ids
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      if guard.is_empty() { None } else { Some(guard.clone()) }
+    };
+    if let Some(hidden) = hidden_ids {
+      return Ok(filter_hidden_ax_nodes(nodes, &hidden));
+    }
+
+    Ok(nodes)
+  }
+}
+
+/// Unconditionally strip every `AXNode` whose `backend_dom_node_id` is in
+/// `hidden_backend_ids` AND all of its descendants (via `parent_id` edges).
+fn filter_hidden_ax_nodes(nodes: Vec<AxNodeData>, hidden_backend_ids: &rustc_hash::FxHashSet<i64>) -> Vec<AxNodeData> {
+  if hidden_backend_ids.is_empty() || nodes.is_empty() {
+    return nodes;
+  }
+
+  let mut children_by_parent: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
+  let mut excluded: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
+  let mut queue: Vec<&str> = Vec::new();
+
+  for node in &nodes {
+    if let Some(ref parent) = node.parent_id {
+      children_by_parent
+        .entry(parent.as_str())
+        .or_default()
+        .push(node.node_id.as_str());
+    }
+    if node
+      .backend_dom_node_id
+      .is_some_and(|bid| hidden_backend_ids.contains(&bid))
+      && excluded.insert(node.node_id.as_str())
+    {
+      queue.push(node.node_id.as_str());
+    }
+  }
+
+  if queue.is_empty() {
+    return nodes;
+  }
+
+  while let Some(current) = queue.pop() {
+    if let Some(children) = children_by_parent.get(current) {
+      for &child in children {
+        if excluded.insert(child) {
+          queue.push(child);
+        }
+      }
+    }
+  }
+
+  let excluded_owned: rustc_hash::FxHashSet<String> = excluded.into_iter().map(str::to_owned).collect();
+  nodes
+    .into_iter()
+    .filter(|node| !excluded_owned.contains(&node.node_id))
+    .collect()
+}
+
+#[cfg(test)]
+mod ax_filter_tests {
+  use super::*;
+
+  fn ax(id: &str, parent: Option<&str>, backend: Option<i64>, role: &str) -> AxNodeData {
+    AxNodeData {
+      node_id: id.to_string(),
+      parent_id: parent.map(str::to_string),
+      backend_dom_node_id: backend,
+      ignored: false,
+      role: Some(role.to_string()),
+      name: None,
+      description: None,
+      properties: Vec::new(),
+    }
+  }
+
+  #[test]
+  fn strips_hidden_hud_host_and_all_descendants_including_focused_textbox() {
+    let nodes = vec![
+      ax("root", None, Some(1), "RootWebArea"),
+      ax("page_btn", Some("root"), Some(2), "button"),
+      // Deliberately place grandchild before child to prove order independence.
+      ax("hud_textarea", Some("hud_popover"), Some(99), "textbox"),
+      ax("hud_host", Some("root"), Some(42), "generic"),
+      ax("hud_popover", Some("hud_host"), Some(43), "dialog"),
+      ax("page_link", Some("root"), Some(3), "link"),
+    ];
+    let mut hidden = rustc_hash::FxHashSet::default();
+    hidden.insert(42);
+
+    let filtered = filter_hidden_ax_nodes(nodes, &hidden);
+    let ids: Vec<&str> = filtered.iter().map(|n| n.node_id.as_str()).collect();
+    assert_eq!(ids, vec!["root", "page_btn", "page_link"]);
   }
 }

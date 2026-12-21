@@ -118,6 +118,76 @@ pub(crate) struct McpArgs {
   /// tags. Enabled automatically under `--sandbox strict`.
   #[arg(long, help_heading = "Security")]
   pub frame_untrusted: bool,
+
+  /// Enable the opt-in interactive 'annotate' MCP tool for live visual UI annotation.
+  #[arg(long, help_heading = "Interactive")]
+  pub annotate: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct AnnotateArgs {
+  #[command(flatten)]
+  pub config: super::ConfigSource,
+
+  /// Optional starting URL to open in the headed annotation browser (e.g. `http://localhost:3000`).
+  pub url: Option<String>,
+
+  /// Attach to an already-running Chrome/Chromium via `DevToolsActivePort`.
+  #[arg(
+    long,
+    conflicts_with_all = ["attach", "ws_endpoint"],
+    help_heading = "Connection"
+  )]
+  pub auto_connect: bool,
+
+  /// Attach to an existing named `ferridriver session` (must expose a Chromium CDP WebSocket).
+  #[arg(
+    long,
+    value_name = "SESSION",
+    conflicts_with_all = ["auto_connect", "ws_endpoint"],
+    help_heading = "Connection"
+  )]
+  pub attach: Option<String>,
+
+  /// Attach directly to an existing CDP WebSocket (or HTTP `/json/version`) endpoint.
+  #[arg(
+    long,
+    alias = "connect",
+    value_name = "URL",
+    conflicts_with_all = ["auto_connect", "attach"],
+    help_heading = "Connection"
+  )]
+  pub ws_endpoint: Option<String>,
+
+  /// Browser channel for `--auto-connect` or launch (e.g. `chrome`, `beta`, `dev`, `canary`, `chromium`).
+  #[arg(
+    long = "browser-channel",
+    alias = "channel",
+    value_name = "CHANNEL",
+    help_heading = "Browser"
+  )]
+  pub browser_channel: Option<String>,
+
+  /// Path to a Chrome/Chromium binary to launch.
+  #[arg(long, value_name = "PATH", help_heading = "Browser")]
+  pub executable_path: Option<String>,
+
+  /// User data directory for `--auto-connect` discovery or persistent profile launch.
+  #[arg(long, value_name = "PATH", help_heading = "Browser")]
+  pub user_data_dir: Option<String>,
+
+  /// Co-host a Streamable HTTP `ferridriver mcp --annotate` server on `127.0.0.1:<PORT>`
+  /// attached to this exact headed browser.
+  #[arg(long, value_name = "PORT", help_heading = "MCP")]
+  pub mcp_port: Option<u16>,
+
+  /// Directory where clean and annotated PNG artifacts are written (defaults to `.ferridriver/artifacts`).
+  #[arg(long, value_name = "PATH", help_heading = "Annotations")]
+  pub output_dir: Option<PathBuf>,
+
+  /// Initial banner prompt displayed inside the annotation HUD pill.
+  #[arg(long, value_name = "TEXT", help_heading = "Annotations")]
+  pub prompt: Option<String>,
 }
 
 #[derive(Args)]

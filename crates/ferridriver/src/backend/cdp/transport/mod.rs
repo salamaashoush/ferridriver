@@ -368,6 +368,12 @@ impl CdpTransport {
     self.dispatcher.mark_pointer_dirty(session_id);
   }
 
+  /// Mark `session_id`'s session state dirty so context recycling detaches and
+  /// replaces the session instead of reusing it.
+  pub(crate) fn mark_session_state_dirty(&self, session_id: &str) {
+    self.dispatcher.mark_session_state_dirty(session_id);
+  }
+
   /// Whether `Browser.grantPermissions` was called for `browser_context_id`,
   /// clearing the flag.
   #[must_use]

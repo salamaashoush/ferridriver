@@ -4,6 +4,7 @@
 //! small delegation that converts `FerriError` into `rquickjs::Error` at the
 //! boundary via [`super::convert::FerriResultCtxExt`].
 
+mod annotate;
 pub(crate) mod callbacks;
 pub(crate) mod capture;
 mod events;
@@ -1525,6 +1526,113 @@ crate::bindings::macros::qjs_impl! {
   ) -> rquickjs::Result<()> {
     call_site
       .scope(async move { self.inner.hide_highlight().await.into_js_with(&ctx) })
+      .await
+  }
+
+  // ── Live visual UI annotations (Modes A, B, and C) ───────────────────────
+
+  /// `page.annotateSupport(): "full" | "unsupported"` — synchronous capability
+  /// probe for live visual UI annotations on this page's backend.
+  #[qjs(rename = "annotateSupport")]
+  #[must_use]
+  pub fn annotate_support(&self) -> &'static str {
+    self.annotate_support_impl()
+  }
+
+  /// `page.annotate(options?): Promise<AnnotationBatch>` — Mode A interactive
+  /// annotation session: mounts the isolated-world HUD, waits for the human to
+  /// drop pins and submit, resolves 3-tier provenance, and returns the
+  /// finalized `AnnotationBatch`.
+  ///
+  /// # Errors
+  ///
+  /// Rejects with a `TypeError` when `options` is malformed, a
+  /// `PermissionDeniedError` when `workspaceRoot` or `artifactDir` exceeds the
+  /// realm's filesystem permissions, or the core failure (`UnsupportedError`,
+  /// `TimeoutError`, `TargetClosedError`, or `FerriError`).
+  #[qjs(rename = "annotate")]
+  pub async fn annotate<'js>(
+    &self,
+    call_site: crate::bindings::CallSite,
+    ctx: rquickjs::Ctx<'js>,
+    options: Opt<rquickjs::Value<'js>>,
+  ) -> rquickjs::Result<rquickjs::Value<'js>> {
+    call_site
+      .scope(async move { self.annotate_impl(&ctx, options).await })
+      .await
+  }
+
+  /// `page.enableAnnotations(options?): Promise<void>` — Mode B always-on
+  /// floating annotation HUD (`Alt+Shift+A` toggle) that queues submitted
+  /// batches into this page's annotation store.
+  ///
+  /// # Errors
+  ///
+  /// Rejects with a `TypeError` when `options` is malformed, a
+  /// `PermissionDeniedError` when `workspaceRoot` or `artifactDir` exceeds the
+  /// realm's filesystem permissions, or the core failure (`UnsupportedError`,
+  /// `TargetClosedError`, or `FerriError`).
+  #[qjs(rename = "enableAnnotations")]
+  pub async fn enable_annotations<'js>(
+    &self,
+    call_site: crate::bindings::CallSite,
+    ctx: rquickjs::Ctx<'js>,
+    options: Opt<rquickjs::Value<'js>>,
+  ) -> rquickjs::Result<()> {
+    call_site
+      .scope(async move { self.enable_annotations_impl(&ctx, options).await })
+      .await
+  }
+
+  /// `page.disableAnnotations(): Promise<void>` — disable an active Mode B
+  /// annotation HUD on this page.
+  #[qjs(rename = "disableAnnotations")]
+  pub async fn disable_annotations(&self, call_site: crate::bindings::CallSite) {
+    call_site
+      .scope(async move {
+        self.disable_annotations_impl().await;
+      })
+      .await;
+  }
+
+  /// `page.annotations(): Promise<AnnotationBatch[]>` — list all batches
+  /// currently retained in this page's annotation store.
+  ///
+  /// # Errors
+  ///
+  /// Rejects if serializing the retained batches into JS fails.
+  #[qjs(rename = "annotations")]
+  pub async fn annotations<'js>(
+    &self,
+    call_site: crate::bindings::CallSite,
+    ctx: rquickjs::Ctx<'js>,
+  ) -> rquickjs::Result<rquickjs::Value<'js>> {
+    call_site
+      .scope(async move { self.annotations_impl(&ctx).await })
+      .await
+  }
+
+  /// `page.verifyAnnotations(batchOrId, options?): Promise<VerifyReport>` —
+  /// Mode C closed-loop visual verification on either a batch id string looked
+  /// up in the page store or an `AnnotationBatch` object.
+  ///
+  /// # Errors
+  ///
+  /// Rejects with a `TypeError` when `batchOrId` or `options` is malformed, a
+  /// `PermissionDeniedError` when `options.artifactDir` or a JS-supplied
+  /// `beforeCleanPath` exceeds the realm's filesystem permissions, an `Error`
+  /// when a batch id is not found, or the core failure (`TimeoutError`,
+  /// `TargetClosedError`, or `FerriError`).
+  #[qjs(rename = "verifyAnnotations")]
+  pub async fn verify_annotations<'js>(
+    &self,
+    call_site: crate::bindings::CallSite,
+    ctx: rquickjs::Ctx<'js>,
+    batch_or_id: rquickjs::Value<'js>,
+    options: Opt<rquickjs::Value<'js>>,
+  ) -> rquickjs::Result<rquickjs::Value<'js>> {
+    call_site
+      .scope(async move { self.verify_annotations_impl(&ctx, batch_or_id, options).await })
       .await
   }
 

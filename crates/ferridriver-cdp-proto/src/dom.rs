@@ -238,3 +238,33 @@ impl Command for ScrollIntoViewIfNeeded<'_> {
   const METHOD: &'static str = "DOM.scrollIntoViewIfNeeded";
   type Response = EmptyResponse;
 }
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetNodeForLocation {
+  pub x: i64,
+  pub y: i64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub include_user_agent_shadow_dom: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub ignore_pointer_events_none: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[expect(
+  clippy::struct_field_names,
+  reason = "matches CDP DOM.getNodeForLocation response schema"
+)]
+pub struct GetNodeForLocationResponse {
+  pub backend_node_id: i64,
+  #[serde(default)]
+  pub frame_id: String,
+  #[serde(default)]
+  pub node_id: Option<i64>,
+}
+
+impl Command for GetNodeForLocation {
+  const METHOD: &'static str = "DOM.getNodeForLocation";
+  type Response = GetNodeForLocationResponse;
+}

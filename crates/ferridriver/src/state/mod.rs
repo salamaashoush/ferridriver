@@ -164,6 +164,9 @@ struct BrowserInstance {
   generation: u64,
   /// What every context of this instance does when its active page closes.
   refocus: crate::context::Refocus,
+  /// Whether this browser instance was launched in headless mode (`false` for
+  /// connected/auto-connected user browsers).
+  pub(crate) headless: bool,
 }
 
 enum PendingOwner {
@@ -1242,6 +1245,12 @@ impl BrowserState {
   #[must_use]
   pub fn session_key(&self, raw: &str) -> SessionKey {
     SessionKey::parse_with(raw, &self.known_instances)
+  }
+
+  /// Whether `instance` was launched headless (`None` if no such instance exists).
+  #[must_use]
+  pub fn instance_is_headless(&self, instance: &str) -> Option<bool> {
+    self.instances.get(instance).map(|inst| inst.headless)
   }
 }
 

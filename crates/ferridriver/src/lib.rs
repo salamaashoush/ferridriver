@@ -29,6 +29,7 @@ pub mod abort;
 pub mod accessibility;
 pub mod action;
 pub mod action_gate;
+pub mod annotate;
 #[cfg(feature = "audit")]
 pub mod audit;
 pub use ferridriver_audits;

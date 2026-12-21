@@ -3,6 +3,7 @@
 //! All interaction methods auto-wait for element actionability.
 //! Locator methods are lazy (don't query DOM until action).
 
+mod annotate;
 mod capture;
 mod eval;
 mod events;
@@ -118,6 +119,8 @@ pub struct Page {
   coverage_state: AsyncMutex<crate::coverage::CoverageState>,
   /// `page.screencast`'s active recording, frame stream, action decorations, and overlays.
   screencast_state: AsyncMutex<crate::screencast::ScreencastState>,
+  /// Live visual UI annotation HUD controller and attached batch store.
+  pub(crate) annotate_state: AsyncMutex<crate::annotate::AnnotatePageState>,
   /// Selectors that received blind secret or TOTP fills on this document;
   /// automatically masked during `page.screenshot(...)` when `auto_mask_secrets`
   /// is enabled.
@@ -173,6 +176,7 @@ impl Page {
       locator_handlers: crate::locator_handler::LocatorHandlerRegistry::default(),
       coverage_state: AsyncMutex::new(crate::coverage::CoverageState::default()),
       screencast_state: AsyncMutex::new(crate::screencast::ScreencastState::default()),
+      annotate_state: AsyncMutex::new(crate::annotate::AnnotatePageState::default()),
       secret_filled_selectors: Mutex::new(Vec::new()),
       auto_mask_secrets: std::sync::atomic::AtomicU8::new(0),
       heal_hook: Mutex::new(None),
@@ -211,6 +215,7 @@ impl Page {
       locator_handlers: crate::locator_handler::LocatorHandlerRegistry::default(),
       coverage_state: AsyncMutex::new(crate::coverage::CoverageState::default()),
       screencast_state: AsyncMutex::new(crate::screencast::ScreencastState::default()),
+      annotate_state: AsyncMutex::new(crate::annotate::AnnotatePageState::default()),
       secret_filled_selectors: Mutex::new(Vec::new()),
       auto_mask_secrets: std::sync::atomic::AtomicU8::new(0),
       heal_hook: Mutex::new(None),

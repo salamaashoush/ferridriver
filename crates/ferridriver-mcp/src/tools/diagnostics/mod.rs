@@ -1,10 +1,13 @@
 //! Diagnostic implementations backing the `inspect` and `audit` MCP tools.
 
+mod annotations;
 mod audit;
 mod coverage;
 mod heap;
 mod logs;
 mod trace;
+
+pub(crate) use annotations::format_annotation_batch_for_mcp;
 
 use crate::server::McpServer;
 use rmcp::{
@@ -151,6 +154,7 @@ mod tests {
       ("capture_api", InspectKind::CaptureApi),
       ("trace_insight", InspectKind::TraceInsight),
       ("trace_inspect", InspectKind::TraceInspect),
+      ("annotations", InspectKind::Annotations),
     ];
     for (wire, expected) in inspect_kinds {
       let parsed: InspectParams = serde_json::from_value(json!({ "type": wire }))?;

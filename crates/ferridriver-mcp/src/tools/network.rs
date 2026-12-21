@@ -10,8 +10,9 @@ impl McpServer {
     title = "Inspect Logs, Network & Traces",
     description = "Read-only session inspection: console/pageerror logs (`console`, `console_detail`), \
     HTTP traffic (`network`, `network_detail`), Tier-0 API manifest & replay script synthesis (`capture_api`), \
-    cached trace drill-down (`trace_insight` by insight key or `'waterfall'`), and offline `.zip` trace \
-    archive inspection (`trace_inspect` via `trace_path`, no browser launched).",
+    cached trace drill-down (`trace_insight` by insight key or `'waterfall'`), offline `.zip` trace \
+    archive inspection (`trace_inspect` via `trace_path`, no browser launched), and queued visual \
+    annotations (`annotations`, no browser launched).",
     annotations(read_only_hint = true, open_world_hint = false)
   )]
   async fn inspect(&self, Parameters(p): Parameters<InspectParams>) -> Result<CallToolResult, ErrorData> {
@@ -23,6 +24,7 @@ impl McpServer {
       InspectKind::CaptureApi => Box::pin(self.diag_capture_api(p)).await,
       InspectKind::TraceInsight => Box::pin(self.diag_trace_insight(p)).await,
       InspectKind::TraceInspect => Box::pin(self.diag_trace_inspect(p)).await,
+      InspectKind::Annotations => self.diag_annotations(&p),
     }
   }
 

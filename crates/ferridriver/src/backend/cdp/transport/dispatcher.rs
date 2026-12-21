@@ -78,6 +78,10 @@ impl CdpDispatcher {
     self.mark_session_dirty(session_id, true, false, false);
   }
 
+  pub(crate) fn mark_session_state_dirty(&self, session_id: &str) {
+    self.mark_session_dirty(session_id, false, false, true);
+  }
+
   pub(crate) fn take_permissions_dirty(&self, browser_context_id: &str) -> bool {
     let ctx_dirty = lock_or_recover(&self.permissions_dirty_contexts).remove(browser_context_id);
     ctx_dirty || self.permissions_dirty_global.load(Ordering::Acquire)

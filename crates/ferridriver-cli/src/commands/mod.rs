@@ -4,6 +4,7 @@
 //! so adding a command means adding a file and one arm rather than growing a
 //! single function past the point anyone can read it.
 
+pub(crate) mod annotate;
 pub(crate) mod audit;
 pub(crate) mod bdd;
 pub(crate) mod bootstrap;
@@ -63,6 +64,7 @@ pub(crate) async fn dispatch(
     cli::Command::Run(run_args) => Box::pin(run::run(config, run_args)).await,
     cli::Command::Install(install_args) => Box::pin(install::run(install_args)).await,
     cli::Command::Codegen(codegen_args) => Box::pin(codegen::run(codegen_args)).await,
+    cli::Command::Annotate(annotate_args) => Box::pin(annotate::run(config, annotate_args)).await,
     cli::Command::Browser(browser_args) => Box::pin(browser::run(browser_args)).await,
     cli::Command::Session(session_args) => {
       // The detached host has to resolve the same layers this process did,

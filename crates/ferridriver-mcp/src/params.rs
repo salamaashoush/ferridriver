@@ -227,6 +227,7 @@ pub enum InspectKind {
   CaptureApi,
   TraceInsight,
   TraceInspect,
+  Annotations,
 }
 
 // Active auditing, profiling, heap, and coverage modes for `audit`.

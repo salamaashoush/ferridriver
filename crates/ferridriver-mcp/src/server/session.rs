@@ -165,6 +165,29 @@ impl McpServer {
     }
   }
 
+  /// Always wrap page-derived text in `<untrusted-page-content origin="...">`
+  /// (used where trusted human input and untrusted page metadata sit side-by-side,
+  /// such as visual annotation responses).
+  #[must_use]
+  pub(crate) fn frame_untrusted_text(&self, page_url: &str, body: &str) -> String {
+    let _ = self;
+    wrap_untrusted_content(page_url, body)
+  }
+
+  /// Single-line non-intrusive hint appended to snapshot output when the
+  /// session has pending visual annotation batches waiting in the queue.
+  #[must_use]
+  pub(crate) fn pending_annotations_hint(&self, context: &str) -> String {
+    let pending = self.state.pending_annotations_count(context);
+    if pending == 0 {
+      String::new()
+    } else {
+      format!(
+        "\n[Pending visual annotations: {pending} batch(es) — inspect(type: \"annotations\") or browser://session/{context}/annotations]"
+      )
+    }
+  }
+
   /// Build a [`ferridriver::Browser`] handle backed by this server's shared
   /// state, propagating operator security/policy options (`navigation_policy`,
   /// `action_gate`, `scoped_secrets`, `auto_mask_secrets`, `web_bot_auth`,
@@ -673,7 +696,8 @@ impl McpServer {
       self.snap(page, context),
       self.webmcp_section(page),
     );
-    Ok(self.ok_text(format!("{msg}\n\n{tabs}{snap}{tools}")))
+    let hint = self.pending_annotations_hint(context);
+    Ok(self.ok_text(format!("{msg}\n\n{tabs}{snap}{tools}{hint}")))
   }
 
   /// The open tabs of `context`, unless there is exactly one (returns `None`

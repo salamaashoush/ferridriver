@@ -166,7 +166,9 @@ impl McpServer {
         body = truncate_snapshot_output(&body, max_chars);
 
         let full = format!("{tabs}{body}");
-        Ok(self.ok_text(self.maybe_wrap_untrusted(&url, full)))
+        let wrapped = self.maybe_wrap_untrusted(&url, full);
+        let hint = self.pending_annotations_hint(&s);
+        Ok(self.ok_text(format!("{wrapped}{hint}")))
       })
       .await
   }

@@ -78,3 +78,4 @@ await build('./ariaSupport.ts', './dist/aria-support.min.js', output => output);
 await build('./storageEntry.ts', './dist/storage.min.js', output => `(function(){var __fdStorageScript;${output};return __fdStorageScript})()`);
 
 await build('./utilityScriptEntry.ts', './dist/utility-script.min.js', output => output);
+await build('./annotateHudEntry.ts', './dist/annotate-hud.min.js', output => output);

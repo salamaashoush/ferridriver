@@ -93,6 +93,10 @@ pub struct McpConfig {
   /// be delivered out-of-band). Defaults to `false`.
   #[serde(alias = "confirm_out_of_band_only")]
   pub confirm_out_of_band_only: Option<bool>,
+  /// Enable the opt-in interactive `annotate` MCP tool for live visual UI
+  /// annotation (`collect`, `enable`, `disable`, `verify`, `clear`). Defaults
+  /// to `false` so headless MCP sessions keep the lean 14-tool schema.
+  pub annotate: Option<bool>,
 
   // -- runtime fields (not deserialized) --
   /// Cached command outputs (populated at runtime).

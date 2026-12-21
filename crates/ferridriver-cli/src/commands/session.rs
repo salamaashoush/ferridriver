@@ -343,10 +343,20 @@ async fn host(mut config: FerridriverConfig, args: SessionHostArgs) -> anyhow::R
       },
     ));
     let registry = Registry::open()?;
+    let cdp_ws_endpoint = {
+      let default_ctx = browser.default_context();
+      let state = browser.state().read().await;
+      let key = state.session_key(default_ctx.name());
+      state
+        .page_open_plan(&key)
+        .ok()
+        .and_then(|plan| plan.browser.cdp_ws_endpoint().map(str::to_owned))
+    };
     let options = BindOptions {
       host: args.host.clone(),
       port: args.port,
       token: std::env::var(SESSION_TOKEN_ENV).ok().filter(|token| !token.is_empty()),
+      metadata: cdp_ws_endpoint.map(|ws| serde_json::json!({ "cdpWsEndpoint": ws })),
       ..BindOptions::default()
     };
     let mut session = bind_in(&registry, &browser, &args.id, options, Some(script_host))

@@ -28,6 +28,7 @@ const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 struct ConformanceConfig {
   root: PathBuf,
   strict_sandbox: bool,
+  annotate: bool,
   secrets: Secrets,
 }
 
@@ -36,12 +37,18 @@ impl ConformanceConfig {
     Self {
       root,
       strict_sandbox: false,
+      annotate: false,
       secrets: Secrets::default(),
     }
   }
 
   fn with_strict_sandbox(mut self, strict: bool) -> Self {
     self.strict_sandbox = strict;
+    self
+  }
+
+  fn with_annotate(mut self, annotate: bool) -> Self {
+    self.annotate = annotate;
     self
   }
 
@@ -68,6 +75,10 @@ impl McpServerConfig for ConformanceConfig {
     self.strict_sandbox
   }
 
+  fn annotate(&self) -> bool {
+    self.annotate
+  }
+
   fn instance_health(&self, _instance: &str) -> Result<(), String> {
     Err("browser disabled in conformance test".to_string())
   }
@@ -76,6 +87,7 @@ impl McpServerConfig for ConformanceConfig {
 struct LiveHttpServer {
   addr: SocketAddr,
   url: String,
+  server: McpServer,
   shutdown: CancellationToken,
   handle: JoinHandle<anyhow::Result<Served>>,
   _tmp: tempfile::TempDir,
@@ -83,11 +95,22 @@ struct LiveHttpServer {
 
 impl LiveHttpServer {
   async fn spawn(token: Option<String>, strict_sandbox: bool, secrets: Secrets) -> anyhow::Result<Self> {
+    Self::spawn_with_annotate(token, strict_sandbox, false, secrets).await
+  }
+
+  async fn spawn_with_annotate(
+    token: Option<String>,
+    strict_sandbox: bool,
+    annotate: bool,
+    secrets: Secrets,
+  ) -> anyhow::Result<Self> {
     let tmp = tempfile::tempdir().context("create temp dir")?;
     let cfg = ConformanceConfig::new(tmp.path().to_path_buf())
       .with_strict_sandbox(strict_sandbox)
+      .with_annotate(annotate)
       .with_secrets(secrets);
     let server = McpServer::with_options(ConnectMode::Launch, BackendKind::CdpPipe, true, Arc::new(cfg));
+    let server_handle = server.clone();
     let listener = TcpListener::bind((LOOPBACK, 0)).await.context("bind ephemeral port")?;
     let addr = listener.local_addr().context("listener local_addr")?;
     let options = HttpOptions::default();
@@ -98,6 +121,7 @@ impl LiveHttpServer {
     Ok(Self {
       addr,
       url,
+      server: server_handle,
       shutdown,
       handle,
       _tmp: tmp,
@@ -504,11 +528,12 @@ async fn streamable_http_security_auth_origin_host_and_resources_end_to_end() ->
     "expected 3 resource templates (browser://, artifact://, ferridriver://docs/{{topic}}), got {template_uris:?}"
   );
 
-  // 7. resources/read on all 3 ferridriver://docs/* topics succeeds without Chrome
+  // 7. resources/read on all 4 ferridriver://docs/* topics succeeds without Chrome
   for (topic, expected_snippet) in [
     ("ferrimock", "routeMock"),
     ("scripting", "run_script"),
     ("bdd-steps", "run_bdd"),
+    ("annotate", "browser://session/"),
   ] {
     let uri = format!("ferridriver://docs/{topic}");
     let read_res = client.call_result("resources/read", json!({ "uri": uri })).await?;
@@ -789,5 +814,267 @@ async fn run_script_inline_esm_ferrimock_inline_ts_artifacts_and_redaction_end_t
   );
 
   live.stop().await?;
+  Ok(())
+}
+
+// ============================================================================
+// Test 5: Live visual annotation MCP loop — browserless resource reads,
+//         MCP-06 inspect idempotency, subscriptions, and opt-in annotate tool
+// ============================================================================
+
+#[tokio::test]
+#[expect(
+  clippy::too_many_lines,
+  reason = "end-to-end verification of annotation resources, MCP-06 idempotency, subscriptions, and opt-in annotate tool"
+)]
+async fn visual_annotations_resources_idempotency_subscriptions_and_opt_in_tool() -> anyhow::Result<()> {
+  use ferridriver::annotate::{
+    Annotation, AnnotationBatch, AnnotationBatchState, AnnotationIntent, AnnotationKind, PinTarget, ViewportRect,
+  };
+
+  let secret_val = "ann-secret-token-778899";
+  let secrets = Secrets::new([("ANN_SECRET".to_string(), secret_val.to_string())]);
+  let live = LiveHttpServer::spawn_with_annotate(None, false, false, secrets).await?;
+  let mut client = TestMcpClient::new(live.url.clone(), None)?;
+  let init_rpc = client.initialize().await?;
+
+  // 1. Server advertises resources.subscribe = true while keeping default tools strictly at 14.
+  let sub_cap = init_rpc
+    .get("result")
+    .and_then(|r| r.get("capabilities"))
+    .and_then(|c| c.get("resources"))
+    .and_then(|r| r.get("subscribe"))
+    .and_then(Value::as_bool);
+  ensure!(
+    sub_cap == Some(true),
+    "expected capabilities.resources.subscribe == true, got {init_rpc}"
+  );
+
+  // 2. browser://session/default/annotations reads empty JSON with ZERO Chrome launch (MCP-07).
+  let empty_read = client
+    .call_result(
+      "resources/read",
+      json!({ "uri": "browser://session/default/annotations" }),
+    )
+    .await?;
+  let empty_text = empty_read
+    .get("contents")
+    .and_then(Value::as_array)
+    .and_then(|a| a.first())
+    .and_then(|c| c.get("text"))
+    .and_then(Value::as_str)
+    .context("annotations resource missing text")?;
+  let empty_json: Value = serde_json::from_str(empty_text).context("parse annotations resource JSON")?;
+  ensure!(empty_json.get("session").and_then(Value::as_str) == Some("default"));
+  ensure!(empty_json.get("pendingCount").and_then(Value::as_u64) == Some(0));
+  ensure!(
+    empty_json
+      .get("batches")
+      .and_then(Value::as_array)
+      .is_some_and(Vec::is_empty)
+  );
+
+  // 3. ferridriver://docs/annotate reads cleanly with ZERO Chrome launch.
+  let doc_read = client
+    .call_result("resources/read", json!({ "uri": "ferridriver://docs/annotate" }))
+    .await?;
+  let doc_text = doc_read
+    .get("contents")
+    .and_then(Value::as_array)
+    .and_then(|a| a.first())
+    .and_then(|c| c.get("text"))
+    .and_then(Value::as_str)
+    .context("ferridriver://docs/annotate missing text")?;
+  ensure!(
+    doc_text.contains("annotate") && doc_text.contains("inspect(type='annotations'"),
+    "unexpected annotate docs text: {doc_text}"
+  );
+
+  // 4. Push a synthetic Pending batch into the server's AnnotationStore and verify
+  //    inspect(type: "annotations") is 100% pure & idempotent (MCP-06), redacts secrets,
+  //    and separates <human-annotation-note> from <untrusted-page-content>.
+  let store = live.server.annotation_store("default");
+  let batch_id = store.next_batch_id();
+  store.push_batch(AnnotationBatch {
+    id: batch_id.clone(),
+    state: AnnotationBatchState::Pending,
+    url: format!("http://localhost:3000/checkout?token={secret_val}"),
+    title: "Checkout".to_string(),
+    viewport_width: 1280.0,
+    viewport_height: 720.0,
+    device_pixel_ratio: 2.0,
+    prompt: None,
+    pins: vec![Annotation {
+      id: "pin_1".to_string(),
+      number: 1,
+      kind: AnnotationKind::Element,
+      intent: AnnotationIntent::Layout,
+      note: "Align CTA button with price label".to_string(),
+      trusted_human_input: true,
+      target: PinTarget {
+        interactive_locator: Some("page.getByRole('button', { name: 'Pay now' })".to_string()),
+        exact_selector: Some("#pay-now".to_string()),
+        tag: "button".to_string(),
+        inner_text: Some(format!("Pay now ({secret_val})")),
+        rect: ViewportRect {
+          x: 100.0,
+          y: 200.0,
+          width: 120.0,
+          height: 40.0,
+        },
+        ..Default::default()
+      },
+      source: None,
+      css: None,
+      causal: None,
+      setup_steps: Vec::new(),
+      drop_crop_artifact: None,
+      created_at_ms: 1_700_000_000_000,
+    }],
+    before_clean_path: None,
+    annotated_image_path: None,
+    before_clean_uri: None,
+    annotated_image_uri: None,
+    tampered: false,
+    created_at_ms: 1_700_000_000_000,
+    console_error_baseline: 0,
+    page_error_baseline: 0,
+    last_verification: None,
+  });
+
+  let call1 = client
+    .call_result(
+      "tools/call",
+      json!({ "name": "inspect", "arguments": { "type": "annotations" } }),
+    )
+    .await?;
+  let call2 = client
+    .call_result(
+      "tools/call",
+      json!({ "name": "inspect", "arguments": { "type": "annotations" } }),
+    )
+    .await?;
+  ensure!(
+    call1 == call2,
+    "inspect(type='annotations') must be strictly idempotent"
+  );
+  ensure!(
+    store.pending_count() == 1,
+    "inspect(type='annotations') must NEVER mutate pending -> acknowledged"
+  );
+  ensure!(
+    store.get(&batch_id).map(|b| b.state) == Some(AnnotationBatchState::Pending),
+    "batch state must remain Pending after inspect"
+  );
+  let inspect_text = call1
+    .get("content")
+    .and_then(Value::as_array)
+    .and_then(|a| a.first())
+    .and_then(|c| c.get("text"))
+    .and_then(Value::as_str)
+    .context("inspect(annotations) missing text")?;
+  ensure!(
+    !inspect_text.contains(secret_val),
+    "secret leaked in inspect(annotations): {inspect_text}"
+  );
+  ensure!(
+    inspect_text.contains("<human-annotation-note>Align CTA button with price label</human-annotation-note>"),
+    "missing trusted human note boundary: {inspect_text}"
+  );
+  ensure!(
+    inspect_text.contains("<untrusted-page-content origin=\"http://localhost:3000\">"),
+    "missing untrusted page metadata boundary: {inspect_text}"
+  );
+
+  // 5. resources/subscribe succeeds for valid URIs and returns -32002 for invalid URIs.
+  let _ = client
+    .call_result(
+      "resources/subscribe",
+      json!({ "uri": "browser://session/default/annotations" }),
+    )
+    .await?;
+  let _ = client
+    .call_result(
+      "resources/unsubscribe",
+      json!({ "uri": "browser://session/default/annotations" }),
+    )
+    .await?;
+  let bad_sub = client
+    .call_raw(
+      "resources/subscribe",
+      json!({ "uri": "browser://session/default/nonexistent" }),
+    )
+    .await?;
+  let bad_code = bad_sub.get("error").and_then(|e| e.get("code")).and_then(Value::as_i64);
+  ensure!(
+    bad_code == Some(-32002),
+    "invalid resources/subscribe expected JSON-RPC -32002, got {bad_sub}"
+  );
+
+  live.stop().await?;
+
+  // 6. Opt-in `annotate = true` exposes 15 tools including `annotate` with `read_only_hint = false`
+  //    and passes MCP-08 static security lint.
+  let opt_in = LiveHttpServer::spawn_with_annotate(None, false, true, Secrets::default()).await?;
+  let mut opt_client = TestMcpClient::new(opt_in.url.clone(), None)?;
+  let opt_init = opt_client.initialize().await?;
+
+  let tools_res = opt_client.call_result("tools/list", json!({})).await?;
+  let resources_res = opt_client.call_result("resources/list", json!({})).await?;
+  let templates_res = opt_client.call_result("resources/templates/list", json!({})).await?;
+  let prompts_res = opt_client.call_result("prompts/list", json!({})).await?;
+
+  let tools = tools_res
+    .get("tools")
+    .and_then(Value::as_array)
+    .context("opt-in tools/list missing tools")?;
+  ensure!(
+    tools.len() == 15,
+    "expected 15 tools when annotate = true, got {}",
+    tools.len()
+  );
+  let annotate_tool = tools
+    .iter()
+    .find(|t| t.get("name").and_then(Value::as_str) == Some("annotate"))
+    .context("annotate tool missing when annotate = true")?;
+  ensure!(
+    annotate_tool
+      .get("annotations")
+      .and_then(|a| a.get("readOnlyHint"))
+      .and_then(Value::as_bool)
+      == Some(false),
+    "annotate tool must advertise readOnlyHint = false: {annotate_tool}"
+  );
+
+  let manifest_json = json!({
+    "serverInfo": opt_init.get("result").and_then(|r| r.get("serverInfo")).cloned().unwrap_or_else(|| json!({})),
+    "protocolVersion": opt_init.get("result").and_then(|r| r.get("protocolVersion")).cloned().unwrap_or_else(|| json!("2025-11-25")),
+    "instructions": opt_init.get("result").and_then(|r| r.get("instructions")).cloned(),
+    "tools": tools_res.get("tools").cloned().unwrap_or_else(|| json!([])),
+    "resources": resources_res.get("resources").cloned().unwrap_or_else(|| json!([])),
+    "resourceTemplates": templates_res.get("resourceTemplates").cloned().unwrap_or_else(|| json!([])),
+    "prompts": prompts_res.get("prompts").cloned().unwrap_or_else(|| json!([])),
+  });
+  let manifest =
+    McpManifest::from_value(&manifest_json).map_err(|e| anyhow::anyhow!("parse opt-in McpManifest failed: {e}"))?;
+  let sec_findings = lint_mcp_manifest_security(&manifest);
+  ensure!(
+    sec_findings.is_empty(),
+    "MCP-08 security lint failed with annotate enabled: {sec_findings:#?}"
+  );
+
+  // Calling annotate(action: "clear") succeeds browserlessly.
+  let clear_res = opt_client
+    .call_result(
+      "tools/call",
+      json!({ "name": "annotate", "arguments": { "action": "clear" } }),
+    )
+    .await?;
+  ensure!(
+    clear_res.get("isError").and_then(Value::as_bool) != Some(true),
+    "annotate(clear) failed: {clear_res}"
+  );
+
+  opt_in.stop().await?;
   Ok(())
 }

@@ -209,6 +209,7 @@ impl BrowserState {
       contexts: HashMap::default(),
       generation,
       refocus: crate::context::Refocus::default(),
+      headless: allocation.is_headless(),
     }
     .into();
     let install = Box::pin(self.finish_install_instance(
@@ -245,6 +246,7 @@ impl BrowserState {
         contexts: HashMap::default(),
         generation,
         refocus: crate::context::Refocus::default(),
+        headless: false,
       }
       .into(),
     ));

@@ -1030,6 +1030,10 @@ mod interception_guard_tests {
       drag_manager: DragManagerState::new(),
       touch_emulation_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
       network_registry: Arc::new(ContextNetworkRegistry::default()),
+      annotate_hidden_backend_ids: Arc::default(),
+      annotate_worlds: Arc::default(),
+      annotate_active: Arc::default(),
+      annotate_capture_hide_depth: Arc::default(),
     }))
   }
 

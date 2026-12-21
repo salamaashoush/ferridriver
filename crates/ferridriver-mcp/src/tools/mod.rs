@@ -19,6 +19,7 @@
 //! Browser interaction and declarative mocking flow through `run_script`,
 //! which exposes `page`, `context`, and `request` globals over the ferridriver core.
 
+pub mod annotate;
 pub mod bdd;
 pub mod content;
 mod diagnostics;

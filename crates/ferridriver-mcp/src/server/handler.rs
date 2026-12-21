@@ -7,8 +7,9 @@ use rmcp::{
     CallToolResponse, CompleteRequestParams, CompleteResult, GetPromptRequestParams, GetPromptResponse,
     ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
     ReadResourceRequestParams, ReadResourceResponse, Resource, ServerCapabilities, ServerConfig,
+    SubscribeRequestParams, SubscriptionFilter, UnsubscribeRequestParams,
   },
-  service::RequestContext,
+  service::{RequestContext, SubscriptionContext},
   tool_handler,
 };
 use tracing::Instrument;
@@ -74,6 +75,7 @@ impl ServerHandler for McpServer {
         // keep calling a tool that no longer exists.
         .enable_tool_list_changed()
         .enable_resources()
+        .enable_resources_subscribe()
         .enable_prompts()
         .enable_completions()
         .build(),
@@ -111,6 +113,30 @@ impl ServerHandler for McpServer {
 
     if ct.is_cancelled() {
       return Ok(self.tool_failure(&Self::err("request cancelled")).into());
+    }
+
+    // Opt-in interactive `annotate` tool lives outside the static 14-tool router
+    // so default headless MCP sessions preserve the exact 14-tool footprint.
+    if request.name.as_ref() == crate::tools::annotate::ANNOTATE_TOOL_NAME && self.annotate_enabled() {
+      let args = serde_json::Value::Object(request.arguments.unwrap_or_default());
+      let params: crate::tools::annotate::AnnotateToolParams = serde_json::from_value(args)
+        .map_err(|e| ErrorData::invalid_params(format!("invalid parameters for 'annotate': {e}"), None))?;
+      let peer = context.peer.clone();
+      let progress_token = context.meta.get_progress_token();
+      let call = Box::pin(
+        self
+          .call_annotate_tool(params, peer, progress_token, ct.clone())
+          .instrument(span),
+      );
+      return tokio::select! {
+        biased;
+        () = ct.cancelled() => Ok(self.tool_failure(&Self::err("request cancelled")).into()),
+        res = call => match res {
+          Ok(result) => Ok(result.into()),
+          Err(e) if e.code == rmcp::model::ErrorCode::INTERNAL_ERROR => Ok(self.tool_failure(&e).into()),
+          Err(e) => Err(e),
+        },
+      };
     }
 
     // Promoted extension tools live outside the static router (their set
@@ -153,6 +179,9 @@ impl ServerHandler for McpServer {
     context: RequestContext<RoleServer>,
   ) -> impl std::future::Future<Output = Result<rmcp::model::ListToolsResult, ErrorData>> + Send {
     let mut tools = self.tool_router.list_all();
+    if self.annotate_enabled() {
+      tools.push(crate::tools::annotate::annotate_tool_definition());
+    }
     tools.extend(self.extensions().promoted.iter().cloned());
     let result = rmcp::model::ListToolsResult::with_all_items(tools);
     // The listing is worth caching — the built-ins are compiled in and an
@@ -168,9 +197,12 @@ impl ServerHandler for McpServer {
     }))
   }
 
-  /// Same reason as [`Self::list_tools`]: a promoted extension tool must
-  /// be discoverable by name, not just in the list.
+  /// Same reason as [`Self::list_tools`]: a promoted extension tool (or the
+  /// opt-in `annotate` tool) must be discoverable by name, not just in the list.
   fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
+    if name == crate::tools::annotate::ANNOTATE_TOOL_NAME && self.annotate_enabled() {
+      return Some(crate::tools::annotate::annotate_tool_definition());
+    }
     self
       .tool_router
       .get(name)
@@ -235,6 +267,12 @@ impl ServerHandler for McpServer {
         &format!("Cookies in session '{s}'"),
         "application/json",
       ));
+      resources.push(res(
+        &format!("browser://session/{s}/annotations"),
+        &format!("[{s}] Annotations"),
+        &format!("Queued visual annotations in session '{s}'"),
+        "application/json",
+      ));
     }
 
     // Files written under artifacts_root (screenshots, PDFs, traces) are
@@ -272,6 +310,75 @@ impl ServerHandler for McpServer {
     _context: RequestContext<RoleServer>,
   ) -> Result<ReadResourceResponse, ErrorData> {
     Box::pin(self.read_resource_contents(request)).await.map(Into::into)
+  }
+
+  fn subscribe(
+    &self,
+    request: SubscribeRequestParams,
+    context: RequestContext<RoleServer>,
+  ) -> impl std::future::Future<Output = Result<(), ErrorData>> + Send {
+    let uri = request.uri;
+    let res = if self.is_valid_subscription_uri(&uri) {
+      self.state.add_legacy_subscriber(&uri, context.peer);
+      Ok(())
+    } else {
+      Err(ErrorData::resource_not_found(
+        format!("Unknown resource URI: {uri}"),
+        None,
+      ))
+    };
+    std::future::ready(res)
+  }
+
+  fn unsubscribe(
+    &self,
+    request: UnsubscribeRequestParams,
+    context: RequestContext<RoleServer>,
+  ) -> impl std::future::Future<Output = Result<(), ErrorData>> + Send {
+    self.state.remove_legacy_subscriber(&request.uri, &context.peer);
+    std::future::ready(Ok(()))
+  }
+
+  fn accepted_subscription_filter(&self, requested: &SubscriptionFilter) -> Option<SubscriptionFilter> {
+    let mut builder = SubscriptionFilter::builder();
+    if requested.tools_list_changed == Some(true) {
+      builder = builder.tools_list_changed();
+    }
+    if let Some(uris) = requested.resource_subscriptions.as_ref() {
+      let valid: Vec<String> = uris
+        .iter()
+        .filter(|uri| self.is_valid_subscription_uri(uri))
+        .cloned()
+        .collect();
+      if !valid.is_empty() {
+        builder = builder.resource_subscriptions(valid);
+      }
+    }
+    Some(builder.build())
+  }
+
+  async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
+    let mut rx = self.state.subscribe_resource_updates();
+    loop {
+      tokio::select! {
+        () = context.cancelled() => break,
+        recv = rx.recv() => match recv {
+          Ok(uri) => {
+            let accepted = context
+              .accepted()
+              .resource_subscriptions
+              .as_ref()
+              .is_some_and(|uris| uris.iter().any(|u| u == &uri));
+            if accepted && context.sink().notify_resource_updated(uri).await.is_err() {
+              break;
+            }
+          },
+          Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
+          Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        },
+      }
+    }
+    Ok(())
   }
 
   fn list_prompts(

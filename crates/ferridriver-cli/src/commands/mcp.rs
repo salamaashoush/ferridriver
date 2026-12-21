@@ -19,6 +19,9 @@ fn apply_security_flags(mcp: &mut ferridriver_config::mcp::McpConfig, args: &cli
   if args.frame_untrusted {
     mcp.frame_untrusted = Some(true);
   }
+  if args.annotate {
+    mcp.annotate = Some(true);
+  }
 }
 
 fn resolve_http_tokens(cli_tokens: &[String]) -> Vec<Option<String>> {
@@ -134,5 +137,38 @@ pub(crate) async fn run(mut config: FerridriverConfig, args: cli::McpArgs) -> an
       };
       Err(crate::error::ExitNow(code).into())
     },
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use clap::Parser as _;
+
+  #[test]
+  fn cli_parses_mcp_annotate_flag_and_sets_config() {
+    let parsed = cli::Cli::try_parse_from(["ferridriver", "mcp", "--annotate"]).expect("parse mcp --annotate");
+    let cli::Command::Mcp(args) = parsed.command else {
+      panic!("expected Command::Mcp");
+    };
+    assert!(args.annotate);
+
+    let mut mcp_cfg = ferridriver_config::mcp::McpConfig::default();
+    assert_eq!(mcp_cfg.annotate, None);
+    apply_security_flags(&mut mcp_cfg, &args);
+    assert_eq!(mcp_cfg.annotate, Some(true));
+  }
+
+  #[test]
+  fn mcp_without_annotate_preserves_config_default() {
+    let parsed = cli::Cli::try_parse_from(["ferridriver", "mcp"]).expect("parse mcp");
+    let cli::Command::Mcp(args) = parsed.command else {
+      panic!("expected Command::Mcp");
+    };
+    assert!(!args.annotate);
+
+    let mut mcp_cfg = ferridriver_config::mcp::McpConfig::default();
+    apply_security_flags(&mut mcp_cfg, &args);
+    assert_eq!(mcp_cfg.annotate, None);
   }
 }

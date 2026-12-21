@@ -89,6 +89,7 @@ pub(crate) fn extension_host_of(command: &cli::Command) -> Option<ferridriver_sc
   use ferridriver_script::ExtensionHost;
   match command {
     cli::Command::Mcp(_) => Some(ExtensionHost::Mcp),
+    cli::Command::Annotate(a) => a.mcp_port.map(|_| ExtensionHost::Mcp),
     cli::Command::Bdd(_) => Some(ExtensionHost::Bdd),
     cli::Command::Test(_) | cli::Command::RustTest(_) => Some(ExtensionHost::Test),
     // `config` and `doctor` run nothing, but they exist to explain what

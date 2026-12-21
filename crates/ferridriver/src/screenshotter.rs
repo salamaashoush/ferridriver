@@ -278,7 +278,7 @@ pub(crate) async fn screenshot_page(page: &Page, options: &ScreenshotOptions) ->
   let format = request.validate(options.clip)?;
   let _turn = page.screenshot_turn().await?;
   let viewport = original_viewport_size(page).await?;
-  prepare(page, &request).await;
+  let hid_annotate = prepare(page, &request).await;
   let result = async {
     if options.full_page.unwrap_or(false) {
       // Firefox reports the scrolling box before the reflow that adds a
@@ -304,7 +304,7 @@ pub(crate) async fn screenshot_page(page: &Page, options: &ScreenshotOptions) ->
     }
   }
   .await;
-  restore(page).await;
+  restore(page, hid_annotate).await;
   result
 }
 
@@ -320,7 +320,7 @@ pub(crate) async fn screenshot_resolved_element(
   request: &Request<'_>,
 ) -> Result<Vec<u8>> {
   let viewport = original_viewport_size(page).await?;
-  prepare(page, request).await;
+  let hid_annotate = prepare(page, request).await;
   let result = async {
     let scrolled = element.call_js_fn_value(SCROLL_INTO_VIEW_IF_VISIBLE_FN).await?;
     if scrolled.as_ref().and_then(serde_json::Value::as_str) == Some("error:notvisible") {
@@ -348,7 +348,7 @@ pub(crate) async fn screenshot_resolved_element(
     capture(page, format, Some(document_rect), None, fits_viewport, request).await
   }
   .await;
-  restore(page).await;
+  restore(page, hid_annotate).await;
   result
 }
 
@@ -465,8 +465,13 @@ async fn mask_elements(page: &Page, request: &Request<'_>) -> Result<bool> {
 }
 
 /// `_preparePageForScreenshot`: every frame, errors ignored, then wait
-/// for fonts.
-async fn prepare(page: &Page, request: &Request<'_>) {
+/// for fonts. Also transiently hides any active isolated-world annotation HUD.
+async fn prepare(page: &Page, request: &Request<'_>) -> bool {
+  let hid_annotate = if let AnyPage::Cdp(cdp) = &page.inner {
+    cdp.hide_annotate_hud_for_capture().await
+  } else {
+    false
+  };
   let style = serde_json::to_string(&request.style).unwrap_or_else(|_| "null".into());
   let hide_caret = request.caret != Some(CaretMode::Initial);
   let disable_animations = request.animations == Some(AnimationsMode::Disabled);
@@ -476,11 +481,16 @@ async fn prepare(page: &Page, request: &Request<'_>) {
   page
     .evaluate_in_all_frames("document.fonts.ready.then(() => true)")
     .await;
+  hid_annotate
 }
 
-/// `_restorePageAfterScreenshot`.
-async fn restore(page: &Page) {
+/// `_restorePageAfterScreenshot`. Always restores the isolated-world annotation
+/// HUD when [`prepare`] hid it.
+async fn restore(page: &Page, hid_annotate: bool) {
   page.evaluate_in_all_frames(RESTORE_JS).await;
+  if hid_annotate && let AnyPage::Cdp(cdp) = &page.inner {
+    cdp.restore_annotate_hud_after_capture().await;
+  }
 }
 
 /// `_originalViewportSize`: the emulated viewport, else the window's.

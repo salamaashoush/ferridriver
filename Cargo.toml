@@ -209,6 +209,7 @@ mimalloc = { version = "0.1", default-features = false }
 shellexpand = "3"
 dirs = "7"
 which = "8"
+sourcemap = "9"
 
 [profile.release]
 opt-level = 3

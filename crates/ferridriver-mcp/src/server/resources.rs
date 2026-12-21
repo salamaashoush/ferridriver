@@ -20,12 +20,20 @@ const MAX_ARTIFACT_READ_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_COMPLETION_VALUES: usize = 25;
 
 /// Valid resource kinds under `browser://session/{session}/{kind}` and `browser://{kind}`.
-const BROWSER_RESOURCE_KINDS: [&str; 6] = ["page-info", "console", "network", "snapshot", "screenshot", "cookies"];
+const BROWSER_RESOURCE_KINDS: [&str; 7] = [
+  "page-info",
+  "console",
+  "network",
+  "snapshot",
+  "screenshot",
+  "cookies",
+  "annotations",
+];
 
 /// Static progressive-discovery documentation topics served at
 /// `ferridriver://docs/{topic}` with zero browser launch and zero upfront
 /// tool-schema token overhead.
-const DOC_TOPICS: [(&str, &str, &str, &str); 3] = [
+const DOC_TOPICS: [(&str, &str, &str, &str); 4] = [
   (
     "scripting",
     "Ferridriver Scripting Guide",
@@ -43,6 +51,12 @@ const DOC_TOPICS: [(&str, &str, &str, &str); 3] = [
     "Ferridriver BDD Step Reference",
     "Guide to `run_bdd` and concise catalog of built-in Gherkin step patterns.",
     DOC_BDD_STEPS,
+  ),
+  (
+    "annotate",
+    "Ferridriver Live Visual Annotation Guide",
+    "Live visual UI annotation workflow: opt-in `annotate` tool, `inspect(type='annotations')`, `browser://session/{session}/annotations` subscriptions, and closed-loop verification.",
+    DOC_ANNOTATE,
   ),
 ];
 
@@ -209,6 +223,25 @@ const DOC_BDD_STEPS: &str = "\
 - `When I take a screenshot` / `take a full page screenshot` / `take a snapshot`
 ";
 
+const DOC_ANNOTATE: &str = "\
+# Ferridriver Live Visual Annotation Guide
+
+Live visual UI annotation lets a human click elements or drag regions on a headed Chromium page, leave notes, and send 3-tier component/CSS/handler provenance plus numbered screenshots directly to an MCP client.
+
+## Enabling the Opt-In `annotate` Tool
+- Start the MCP server with `--annotate` (or set `annotate = true` under `[mcp]` in `ferridriver.toml`) to advertise the `annotate` tool alongside the 14 default tools.
+- Headless sessions can auto-bridge to a headed browser opened with `ferridriver annotate <url>` (loopback discovery descriptor) when not in strict sandbox mode, or start MCP with `--headed --annotate`.
+
+## Workflow Modes
+1. **Collect (`annotate(action='collect')`)**: opens the isolated-world HUD, waits without holding the session lock while emitting progress heartbeats, and returns numbered pins, component/CSS provenance, inline `annotated.png`, and `artifact://` links.
+2. **Always-On Queue (`annotate(action='enable')` / `'disable'`)**: keeps a toggleable floating HUD (`Alt+Shift+A`) active; each submitted batch is queued per session, notifies subscribers of `browser://session/{session}/annotations`, and surfaces a one-line pending hint on `snapshot`.
+3. **Closed-Loop Verification (`annotate(action='verify')`)**: settles the page after code edits, re-locates pins strictly, checks layout/contrast/console guardrails, returns a side-by-side `Before | After` PNG, and optionally graduates runnable `ferridriver-script` + Gherkin checks (`graduate: true`).
+
+## Reading Queued Annotations (Zero Browser Launch)
+- **Resource**: read or subscribe to `browser://session/{session}/annotations` (JSON payload with `pendingCount` and `batches`, secret-redacted, no browser launch).
+- **Read-only tool**: call `inspect(type='annotations', id?, limit?, offset?, format?, session?)` to inspect queued batches without mutating state or launching Chrome.
+";
+
 impl McpServer {
   /// Static progressive-discovery documentation resources (`ferridriver://docs/*`).
   pub(super) fn doc_resources() -> Vec<Resource> {
@@ -229,7 +262,7 @@ impl McpServer {
       ResourceTemplate::new("browser://session/{session}/{kind}", "browser-session-resource")
         .with_title("Browser Session Resource")
         .with_description(
-          "Inspect live browser session state (kind: page-info, console, network, snapshot, screenshot, cookies)",
+          "Inspect live browser session state (kind: page-info, console, network, snapshot, screenshot, cookies, annotations)",
         )
         .with_mime_type("application/json"),
       ResourceTemplate::new("artifact://{path}", "artifact-file")
@@ -240,9 +273,53 @@ impl McpServer {
         .with_mime_type("application/octet-stream"),
       ResourceTemplate::new("ferridriver://docs/{topic}", "ferridriver-docs")
         .with_title("Ferridriver Documentation")
-        .with_description("On-demand reference guides for scripting, ferrimock, and bdd-steps (zero browser launch)")
+        .with_description(
+          "On-demand reference guides for scripting, ferrimock, bdd-steps, and annotate (zero browser launch)",
+        )
         .with_mime_type("text/markdown"),
     ]
+  }
+
+  /// Validate whether `uri` is a known subscribable resource URI without
+  /// launching a browser.
+  pub(super) fn is_valid_subscription_uri(&self, uri: &str) -> bool {
+    let _ = self;
+    if let Some(topic) = uri.strip_prefix("ferridriver://docs/") {
+      return DOC_TOPICS.iter().any(|(name, _, _, _)| *name == topic);
+    }
+    if let Some(rel) = uri.strip_prefix("artifact://") {
+      return !rel.is_empty()
+        && !rel.starts_with('/')
+        && !rel.contains('\\')
+        && !rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..");
+    }
+    if let Some(rest) = uri.strip_prefix("browser://session/") {
+      let mut parts = rest.splitn(2, '/');
+      let session = parts.next().unwrap_or("");
+      let kind = parts.next().unwrap_or("");
+      return !session.is_empty() && BROWSER_RESOURCE_KINDS.contains(&kind);
+    }
+    if let Some(kind) = uri.strip_prefix("browser://") {
+      return BROWSER_RESOURCE_KINDS.contains(&kind);
+    }
+    false
+  }
+
+  /// Read `browser://session/{session}/annotations` directly from the in-memory
+  /// per-session [`ferridriver::annotate::AnnotationStore`] with zero browser launch.
+  fn read_annotations_resource(&self, context_name: &str, uri: &str) -> ReadResourceResult {
+    let store = self.annotation_store(context_name);
+    let batches = store.list();
+    let mut payload = serde_json::json!({
+      "session": context_name,
+      "pendingCount": store.pending_count(),
+      "batches": batches,
+    });
+    self.redact_json(&mut payload);
+    let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
+    ReadResourceResult::new(vec![
+      ResourceContents::text(text, uri.to_string()).with_mime_type("application/json"),
+    ])
   }
 
   /// Read one of the static `ferridriver://docs/{topic}` guides without
@@ -534,6 +611,11 @@ impl McpServer {
     // Chrome.
     if context_name.is_empty() || !BROWSER_RESOURCE_KINDS.contains(&resource.as_str()) {
       return Err(ErrorData::resource_not_found(format!("Unknown resource: {uri}"), None));
+    }
+
+    // Serve `annotations` directly from the in-memory store with ZERO browser launch (MCP-07).
+    if resource == "annotations" {
+      return Ok(self.read_annotations_resource(&context_name, uri));
     }
 
     let page = Box::pin(self.page(&context_name)).await?;
@@ -846,12 +928,13 @@ mod resource_conformance_tests {
     let (server, dir) = test_server("docs", ferridriver::response::Secrets::default());
 
     let listed = McpServer::doc_resources();
-    assert_eq!(listed.len(), 3);
+    assert_eq!(listed.len(), 4);
 
     for (topic, needle) in [
       ("scripting", "secrets.fillTotp"),
       ("ferrimock", "context.routeMock"),
       ("bdd-steps", "Given I navigate to"),
+      ("annotate", "browser://session/"),
     ] {
       let uri = format!("ferridriver://docs/{topic}");
       let result = server

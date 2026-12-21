@@ -95,6 +95,10 @@ impl McpServerConfig for McpConfig {
   fn confirm_out_of_band_only(&self) -> bool {
     McpConfig::confirm_out_of_band_only(self)
   }
+
+  fn annotate(&self) -> bool {
+    self.annotate.unwrap_or(false)
+  }
 }
 
 /// The whole config document as the server's configuration.
@@ -255,5 +259,9 @@ impl McpServerConfig for ferridriver_config::FerridriverConfig {
 
   fn confirm_out_of_band_only(&self) -> bool {
     self.mcp.confirm_out_of_band_only()
+  }
+
+  fn annotate(&self) -> bool {
+    self.mcp.annotate.unwrap_or(false)
   }
 }

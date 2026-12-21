@@ -2,10 +2,12 @@
 
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
+use ferridriver::annotate::AnnotationStore;
 use ferridriver::state::{BrowserState, ContextLogHandles};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::{Mutex, RwLock, broadcast};
 
 /// Per-session cached diagnostics artifacts (performance trace report and compact V8 heap snapshots).
 ///
@@ -37,19 +39,41 @@ pub struct SharedState {
   pub(super) context_locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
   /// Per-session cached trace reports and compact heap snapshots.
   diagnostics: Arc<DashMap<String, SessionDiagnostics>>,
+  /// Per-session live visual UI annotation stores.
+  annotations: Arc<DashMap<String, Arc<AnnotationStore>>>,
+  /// Broadcast channel carrying updated MCP resource URIs for 2026-07-28 `subscriptions/listen`.
+  resource_updates_tx: broadcast::Sender<String>,
+  /// Multi-peer legacy MCP 2025-11-25 `resources/subscribe` registry (`uri -> [(sub_id, peer)]`).
+  legacy_subscribers: LegacySubscribers,
+  /// Monotonic subscriber ID allocator for pruning dead legacy peers.
+  next_sub_id: Arc<AtomicU64>,
 }
 
 /// Type alias for the `ArcSwap`-wrapped ref map used for wait-free reads.
 type RefMapHandle = Arc<ArcSwap<FxHashMap<String, i64>>>;
 
+/// One legacy `resources/subscribe` peer entry tagged with a monotonic subscriber ID.
+type LegacySubscriberEntry = (u64, rmcp::Peer<rmcp::RoleServer>);
+
+/// Shared map from resource URI to subscribed legacy peers.
+type LegacySubscribers = Arc<DashMap<String, Vec<LegacySubscriberEntry>>>;
+
+/// Capacity of the `resource_updates_tx` broadcast channel.
+const RESOURCE_UPDATES_CAPACITY: usize = 64;
+
 impl SharedState {
   pub(super) fn new(browser_state: BrowserState) -> Self {
+    let (resource_updates_tx, _) = broadcast::channel(RESOURCE_UPDATES_CAPACITY);
     Self {
       inner: browser_state.into_shared(),
       ref_maps: Arc::new(DashMap::new()),
       log_handles: Arc::new(DashMap::new()),
       context_locks: Arc::new(DashMap::new()),
       diagnostics: Arc::new(DashMap::new()),
+      annotations: Arc::new(DashMap::new()),
+      resource_updates_tx,
+      legacy_subscribers: Arc::new(DashMap::new()),
+      next_sub_id: Arc::new(AtomicU64::new(1)),
     }
   }
 
@@ -146,6 +170,132 @@ impl SharedState {
   /// Drop cached trace reports and heap snapshots for `context`.
   pub(crate) fn clear_diagnostics(&self, context: &str) {
     self.diagnostics.remove(context);
+  }
+
+  /// Return (or lazily create) the per-session [`AnnotationStore`].
+  pub(crate) fn annotation_store(&self, session: &str) -> Arc<AnnotationStore> {
+    if let Some(entry) = self.annotations.get(session) {
+      return Arc::clone(entry.value());
+    }
+    let entry = self
+      .annotations
+      .entry(session.to_string())
+      .or_insert_with(|| Arc::new(AnnotationStore::new()));
+    Arc::clone(entry.value())
+  }
+
+  /// Return the number of pending annotation batches for `session` without
+  /// allocating an [`AnnotationStore`] when none exists yet.
+  pub(crate) fn pending_annotations_count(&self, session: &str) -> usize {
+    let Some(entry) = self.annotations.get(session) else {
+      return 0;
+    };
+    entry.value().pending_count()
+  }
+
+  /// Subscribe to the resource-update URI broadcast stream (used by MCP 2026-07-28 `subscriptions/listen`).
+  pub(crate) fn subscribe_resource_updates(&self) -> broadcast::Receiver<String> {
+    self.resource_updates_tx.subscribe()
+  }
+
+  /// Register a legacy MCP 2025-11-25 `resources/subscribe` peer for `uri`.
+  pub(crate) fn add_legacy_subscriber(&self, uri: &str, peer: rmcp::Peer<rmcp::RoleServer>) -> u64 {
+    let sub_id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
+    let peer_info = peer.peer_info();
+    let mut list = self.legacy_subscribers.entry(uri.to_string()).or_default();
+    // Prune closed peers and deduplicate repeated subscriptions from the same session peer.
+    list.retain(|(_, existing)| {
+      if existing.is_transport_closed() {
+        return false;
+      }
+      if let (Some(a), Some(b)) = (peer_info.as_ref(), existing.peer_info().as_ref()) {
+        return !Arc::ptr_eq(a, b);
+      }
+      true
+    });
+    list.push((sub_id, peer));
+    sub_id
+  }
+
+  /// Unregister a legacy MCP 2025-11-25 `resources/subscribe` peer for `uri`.
+  pub(crate) fn remove_legacy_subscriber(&self, uri: &str, peer: &rmcp::Peer<rmcp::RoleServer>) {
+    let peer_info = peer.peer_info();
+    let mut remove_key = false;
+    if let Some(mut list) = self.legacy_subscribers.get_mut(uri) {
+      list.retain(|(_, existing)| {
+        if existing.is_transport_closed() {
+          return false;
+        }
+        match (peer_info.as_ref(), existing.peer_info().as_ref()) {
+          (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+          (None, None) => false,
+          _ => true,
+        }
+      });
+      remove_key = list.is_empty();
+    }
+    if remove_key {
+      self.legacy_subscribers.remove(uri);
+    }
+  }
+
+  /// Publish a resource update notification for `uri` to all modern (`subscriptions/listen`)
+  /// and legacy (`resources/subscribe`) subscribers, pruning dead peers automatically.
+  pub(crate) fn publish_resource_updated(&self, uri: &str) {
+    let _ = self.resource_updates_tx.send(uri.to_string());
+
+    let peers: Vec<(u64, rmcp::Peer<rmcp::RoleServer>)> = match self.legacy_subscribers.get(uri) {
+      Some(entry) => entry.value().clone(),
+      None => return,
+    };
+    if peers.is_empty() {
+      return;
+    }
+
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+      return;
+    };
+    let registry = Arc::clone(&self.legacy_subscribers);
+    let uri_owned = uri.to_string();
+    handle.spawn(async move {
+      let mut dead_ids: Vec<u64> = Vec::new();
+      for (sub_id, peer) in peers {
+        if peer.is_transport_closed() {
+          dead_ids.push(sub_id);
+          continue;
+        }
+        let param = rmcp::model::ResourceUpdatedNotificationParam::new(uri_owned.clone());
+        if peer.notify_resource_updated(param).await.is_err() {
+          dead_ids.push(sub_id);
+        }
+      }
+      if !dead_ids.is_empty() {
+        let mut remove_key = false;
+        if let Some(mut list) = registry.get_mut(&uri_owned) {
+          list.retain(|(id, _)| !dead_ids.contains(id));
+          remove_key = list.is_empty();
+        }
+        if remove_key {
+          registry.remove(&uri_owned);
+        }
+      }
+    });
+  }
+
+  /// Whether a live browser `instance` was launched headless (`None` if not yet launched).
+  pub(crate) async fn instance_is_headless(&self, instance: &str) -> Option<bool> {
+    self.inner.read().await.instance_is_headless(instance)
+  }
+
+  /// Default headless setting on the underlying [`BrowserState`].
+  pub(crate) async fn default_is_headless(&self) -> bool {
+    self.inner.read().await.headless
+  }
+
+  /// Connect `instance` to an existing Chrome CDP WebSocket/HTTP URL.
+  pub(crate) async fn connect_to_url(&self, instance: &str, url: &str) -> ferridriver::Result<usize> {
+    let mut state = self.inner.write().await;
+    Box::pin(state.connect_to_url(instance, url)).await
   }
 
   /// Remove the per-context serialization lock for `session` once its

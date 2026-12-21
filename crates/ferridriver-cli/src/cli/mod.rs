@@ -44,8 +44,8 @@ pub(crate) use session::{
 };
 pub(crate) use test::{RustTestArgs, TestRunArgs, TestRunner};
 pub(crate) use tools::{
-  AgentTarget, CodegenArgs, CompletionsArgs, InitArgs, InstallArgs, McpArgs, MergeReportsArgs, ShowReportArgs,
-  UpgradeArgs,
+  AgentTarget, AnnotateArgs, CodegenArgs, CompletionsArgs, InitArgs, InstallArgs, McpArgs, MergeReportsArgs,
+  ShowReportArgs, UpgradeArgs,
 };
 pub(crate) use trace::{TraceArgs, TraceCommand, TraceLsArgs, TraceSection, TraceShowArgs, TraceViewArgs};
 pub(crate) use worker::WorkerArgs;
@@ -195,6 +195,7 @@ impl Cli {
   pub(crate) fn config_source(&self) -> ConfigSource {
     match &self.command {
       Command::Mcp(a) => a.config.clone(),
+      Command::Annotate(a) => a.config.clone(),
       Command::Bdd(a) => a.config.clone(),
       Command::Test(a) => a.config.clone(),
       Command::RustTest(a) => a.config.clone(),
@@ -229,6 +230,7 @@ impl Cli {
   pub(crate) fn reads_config(&self) -> bool {
     match &self.command {
       Command::Audit(a) => a.subcommand.is_none() && a.session.is_none(),
+      Command::Annotate(a) => !a.auto_connect && a.attach.is_none() && a.ws_endpoint.is_none(),
       Command::Init(_)
       | Command::Install(_)
       | Command::Codegen(_)
@@ -258,6 +260,7 @@ impl Cli {
       | Command::Worker(_)
       | Command::Doctor(_) => true,
       Command::Audit(a) => a.subcommand.is_none() && a.session.is_none(),
+      Command::Annotate(a) => !a.auto_connect && a.attach.is_none() && a.ws_endpoint.is_none(),
       Command::Session(a) => matches!(a.command, SessionCommand::Open(_) | SessionCommand::Host(_)),
       Command::Init(_)
       | Command::Mcp(_)
@@ -386,6 +389,15 @@ pub(crate) enum Command {
     ferridriver codegen https://example.com --target test -o login.spec.ts\n  \
     ferridriver codegen --attach dev --target test -o login.spec.ts")]
   Codegen(CodegenArgs),
+
+  /// Launch or attach to a headed browser with the live visual UI annotation HUD enabled.
+  #[command(after_help = "Examples:\n  \
+    ferridriver annotate http://localhost:3000\n  \
+    ferridriver annotate http://localhost:3000 --mcp-port 8080\n  \
+    ferridriver annotate --auto-connect\n  \
+    ferridriver annotate --attach dev\n  \
+    ferridriver annotate --ws-endpoint ws://127.0.0.1:9222/devtools/browser/...")]
+  Annotate(AnnotateArgs),
 
   /// Manage and drive named browser sessions (open / attach / list / close).
   #[command(
