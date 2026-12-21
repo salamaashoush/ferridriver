@@ -1,5 +1,6 @@
 //! Reporter, project, web server, shard, location, and CLI override types.
 
+use super::MocksConfig;
 use super::browser_opts::{BrowserConfig, ContextConfig, optional_patterns};
 use super::expect::{ExpectConfig, deserialize_optional_workers};
 use serde::{Deserialize, Serialize};
@@ -234,6 +235,9 @@ pub struct ProjectConfig {
   /// feature set is what this exists for.
   #[serde(default)]
   pub tags: Option<String>,
+  /// Project-level declarative `ferrimock` mocks overriding `[test.mocks]`.
+  #[serde(default)]
+  pub mocks: Option<MocksConfig>,
 }
 
 impl Default for ProjectConfig {
@@ -263,6 +267,7 @@ impl Default for ProjectConfig {
       features: None,
       steps: None,
       tags: None,
+      mocks: None,
     }
   }
 }

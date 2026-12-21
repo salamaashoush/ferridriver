@@ -1282,8 +1282,9 @@ crate::bindings::macros::qjs_impl! {
   /// Automatically drains any `http.*` / `graphql.*` / `mcp.*` / `ai.*`
   /// handlers registered via `import { http, graphql, mcp, ai, ... } from 'ferrimock'`
   /// in the shared `QuickJS` VM (unless `drainRegistered: false`), and
-  /// additionally loads optional declarative `yaml`, `json`, or `har` strings.
-  /// Accepts either `page.routeMock(options?)` or
+  /// additionally loads optional declarative `dir`, `file`, `files`, `path`,
+  /// `yaml`, `json`, or `har` mock sources with optional `url` pre-filtering
+  /// and `harOptions`. Accepts either `page.routeMock(options?)` or
   /// `page.routeMock(handlersArray, options?)`.
   ///
   /// Returns a [`crate::bindings::MockRouteHandleJs`] with `dispose()`,

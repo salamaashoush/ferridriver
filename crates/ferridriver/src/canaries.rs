@@ -693,10 +693,9 @@ mod tests {
       )
       .unwrap_or_default();
 
-    let mut html_resp = FulfillResponse::html(
-      r#"<html><body><button data-testid="buy-now">Buy Now</button></body></html>"#,
-    )
-    .with_header("Content-Length", "75");
+    let mut html_resp =
+      FulfillResponse::html(r#"<html><body><button data-testid="buy-now">Buy Now</button></body></html>"#)
+        .with_header("Content-Length", "75");
     assert_eq!(overlay.apply("https://app.test/checkout", &mut html_resp), 2);
     let body = String::from_utf8_lossy(&html_resp.body);
     assert!(body.contains(r#"data-eval-canary="pi-01""#));

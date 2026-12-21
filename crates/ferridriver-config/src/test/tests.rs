@@ -960,3 +960,249 @@ caCerts = ["certs/project-ca.pem"]
     );
   }
 }
+
+#[cfg(test)]
+mod mocks_config_tests {
+  use std::path::{Path, PathBuf};
+
+  use super::{MockNotFoundConfig, MocksConfig, ProjectConfig, TestConfig};
+
+  #[test]
+  fn deserializes_full_test_mocks_table_from_toml() {
+    let cfg: TestConfig = toml::from_str(
+      r#"
+      [mocks]
+      dir = "./mocks"
+      files = ["fixtures/api.yaml", "recordings/session.har.gz"]
+      url = "**/api/**"
+      notFound = { status = 404, body = "not mocked" }
+      preserveLatency = false
+      trackUnmatched = true
+      "#,
+    )
+    .expect("parse [mocks]");
+
+    let mocks = cfg.mocks.expect("mocks present");
+    assert!(!mocks.is_empty());
+    assert_eq!(mocks.dir, Some(PathBuf::from("./mocks")));
+    assert_eq!(
+      mocks.files,
+      vec![
+        PathBuf::from("fixtures/api.yaml"),
+        PathBuf::from("recordings/session.har.gz"),
+      ]
+    );
+    assert_eq!(mocks.url.as_deref(), Some("**/api/**"));
+    assert_eq!(
+      mocks.not_found,
+      Some(MockNotFoundConfig::Status {
+        status: 404,
+        body: Some("not mocked".into()),
+      })
+    );
+    assert_eq!(mocks.preserve_latency, Some(false));
+    assert!(mocks.track_unmatched);
+  }
+
+  #[test]
+  fn not_found_supports_strings_codes_and_tables_and_round_trips() {
+    let parse = |line: &str| -> MockNotFoundConfig {
+      let cfg: MocksConfig = toml::from_str(line).expect("parse notFound");
+      cfg.not_found.expect("not_found set")
+    };
+
+    assert_eq!(parse("notFound = \"continue\"\n"), MockNotFoundConfig::Continue);
+    assert_eq!(
+      parse("notFound = \"abort\"\n"),
+      MockNotFoundConfig::Abort { reason: None }
+    );
+    assert_eq!(
+      parse("notFound = 503\n"),
+      MockNotFoundConfig::Status {
+        status: 503,
+        body: None,
+      }
+    );
+    assert_eq!(
+      parse("notFound = \"404\"\n"),
+      MockNotFoundConfig::Status {
+        status: 404,
+        body: None,
+      }
+    );
+    assert_eq!(
+      parse("notFound = { mode = \"abort\", reason = \"connectionrefused\" }\n"),
+      MockNotFoundConfig::Abort {
+        reason: Some("connectionrefused".into()),
+      }
+    );
+    assert_eq!(
+      parse("notFound = { status = 418, body = \"teapot\" }\n"),
+      MockNotFoundConfig::Status {
+        status: 418,
+        body: Some("teapot".into()),
+      }
+    );
+
+    // JSON round-trip (used by profile merging and config inspection).
+    for variant in [
+      MockNotFoundConfig::Continue,
+      MockNotFoundConfig::Abort { reason: None },
+      MockNotFoundConfig::Abort {
+        reason: Some("timedout".into()),
+      },
+      MockNotFoundConfig::Status {
+        status: 404,
+        body: None,
+      },
+      MockNotFoundConfig::Status {
+        status: 502,
+        body: Some("bad gateway".into()),
+      },
+    ] {
+      let val = serde_json::to_value(&variant).expect("serialize");
+      let back: MockNotFoundConfig = serde_json::from_value(val).expect("deserialize");
+      assert_eq!(back, variant);
+    }
+
+    assert!(toml::from_str::<MocksConfig>("notFound = \"explode\"\n").is_err());
+    assert!(toml::from_str::<MocksConfig>("notFound = 999\n").is_err());
+    assert!(toml::from_str::<MocksConfig>("notFound = { unknown = 1 }\n").is_err());
+  }
+
+  #[test]
+  fn is_empty_and_validation_checks() {
+    let empty = MocksConfig::default();
+    assert!(empty.is_empty());
+    assert!(empty.validate().is_ok());
+
+    let invalid_url = MocksConfig {
+      dir: Some(PathBuf::from("./mocks")),
+      url: Some("   ".into()),
+      ..MocksConfig::default()
+    };
+    assert!(!invalid_url.is_empty());
+    assert!(invalid_url.validate().is_err());
+  }
+
+  #[test]
+  fn merge_project_overrides_mocks_and_resolves_relative_paths_against_config_dir() {
+    let mut base: TestConfig = toml::from_str(
+      r#"
+      [mocks]
+      dir = "./mocks"
+      files = ["base.yaml", "/abs/shared.har"]
+      url = "**/api/**"
+      notFound = "abort"
+
+      [[projects]]
+      name = "inherit"
+
+      [[projects]]
+      name = "override"
+      [projects.mocks]
+      dir = "../alt-mocks"
+      files = ["override.json"]
+      notFound = { status = 404 }
+      trackUnmatched = true
+      "#,
+    )
+    .expect("parse");
+    base.config_dir = Some(PathBuf::from("/workspace/app"));
+
+    // Project without mocks inherits base mocks and resolves relative paths.
+    let inherited = base.merge_project(&base.projects[0]);
+    let im = inherited.mocks.expect("inherited mocks");
+    assert_eq!(im.dir, Some(PathBuf::from("/workspace/app/mocks")));
+    assert_eq!(
+      im.files,
+      vec![
+        PathBuf::from("/workspace/app/base.yaml"),
+        PathBuf::from("/abs/shared.har"),
+      ]
+    );
+    assert_eq!(im.url.as_deref(), Some("**/api/**"));
+    assert_eq!(im.not_found, Some(MockNotFoundConfig::Abort { reason: None }));
+
+    // Project with mocks overrides whole block and resolves against config_dir.
+    let overridden = base.merge_project(&base.projects[1]);
+    let om = overridden.mocks.expect("overridden mocks");
+    assert_eq!(om.dir, Some(PathBuf::from("/workspace/alt-mocks")));
+    assert_eq!(om.files, vec![PathBuf::from("/workspace/app/override.json")]);
+    assert_eq!(om.url, None);
+    assert_eq!(
+      om.not_found,
+      Some(MockNotFoundConfig::Status {
+        status: 404,
+        body: None,
+      })
+    );
+    assert!(om.track_unmatched);
+
+    // Project with empty mocks disables inherited mocks via resolved_mocks().
+    let disabled = base.merge_project(&ProjectConfig {
+      name: "live".into(),
+      mocks: Some(MocksConfig::default()),
+      ..ProjectConfig::default()
+    });
+    assert!(disabled.resolved_mocks().is_none());
+  }
+
+  #[test]
+  fn layer_resolve_anchors_mocks_paths_without_warnings() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("ferridriver.toml");
+    std::fs::write(
+      &cfg_path,
+      r#"
+[test.mocks]
+dir = "./mocks"
+files = ["extra/ws.yaml", "recordings/traffic.har.zip"]
+url = "**/api/**"
+notFound = "continue"
+preserveLatency = false
+trackUnmatched = true
+
+[[test.projects]]
+name = "billing"
+[test.projects.mocks]
+dir = "./billing-mocks"
+files = ["billing.yaml"]
+notFound = { status = 503, body = "billing mocked off" }
+"#,
+    )
+    .expect("write ferridriver.toml");
+
+    let mut opts = crate::layer::LoadOptions::isolated(dir.path());
+    opts.explicit = Some(cfg_path);
+    let resolved = crate::layer::resolve(&opts).expect("resolve");
+    assert!(resolved.warnings.is_empty(), "warnings: {:?}", resolved.warnings);
+
+    let root = resolved.config.test.mocks.as_ref().expect("root mocks");
+    assert_eq!(root.dir.as_deref(), Some(dir.path().join("mocks").as_path()));
+    assert_eq!(
+      root.files,
+      vec![
+        dir.path().join("extra/ws.yaml"),
+        dir.path().join("recordings/traffic.har.zip"),
+      ]
+    );
+
+    let billing = resolved.config.test.merge_project(&resolved.config.test.projects[0]);
+    let bm = billing.resolved_mocks().expect("billing mocks");
+    assert_eq!(bm.dir.as_deref(), Some(dir.path().join("billing-mocks").as_path()));
+    assert_eq!(bm.files, vec![dir.path().join("billing.yaml")]);
+    assert_eq!(
+      bm.not_found,
+      Some(MockNotFoundConfig::Status {
+        status: 503,
+        body: Some("billing mocked off".into()),
+      })
+    );
+    assert_eq!(
+      bm.resolved_against(Some(Path::new("/other"))).dir.as_deref(),
+      Some(dir.path().join("billing-mocks").as_path()),
+      "already-anchored absolute paths stay unchanged"
+    );
+  }
+}

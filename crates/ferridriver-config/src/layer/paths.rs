@@ -121,6 +121,9 @@ pub(super) fn anchor_paths(value: &mut Value, dir: &Path) {
           // `file` is too common a leaf name to anchor globally, so the
           // secrets table anchors its own member.
           "secrets" => anchor_member(child, "file", dir),
+          // `[test.mocks]` / `[[test.projects]]` `mocks` hold `dir` and `files`,
+          // which are too generic to anchor globally.
+          "mocks" => anchor_mocks(child, dir),
           // `caCerts` holds either inline PEM strings or filesystem paths.
           // Only anchor entries that are paths, leaving inline PEM untouched.
           "caCerts" => anchor_ca_certs(child, dir),
@@ -156,6 +159,19 @@ pub(super) fn anchor_paths(value: &mut Value, dir: &Path) {
 fn anchor_member(value: &mut Value, member: &str, dir: &Path) {
   if let Some(child) = value.as_object_mut().and_then(|map| map.get_mut(member)) {
     anchor_in_place(child, dir);
+  }
+}
+
+/// Anchor `dir` and `files` inside a `[test.mocks]` / project `mocks` table.
+fn anchor_mocks(value: &mut Value, dir: &Path) {
+  let Some(map) = value.as_object_mut() else {
+    return;
+  };
+  if let Some(mock_dir) = map.get_mut("dir") {
+    anchor_in_place(mock_dir, dir);
+  }
+  if let Some(files) = map.get_mut("files") {
+    anchor_array(files, dir);
   }
 }
 

@@ -507,6 +507,10 @@ async fn warm_worker_preserves_suite_state_until_shutdown() {
 }
 
 #[tokio::test]
+#[expect(
+  clippy::too_many_lines,
+  reason = "exercises finish-suite eviction, teardown errors, global cleanup, and slots end-to-end"
+)]
 async fn warm_worker_finish_suite_eviction_teardown_errors_global_cleanup_and_slots() {
   use std::sync::Arc;
   use std::sync::atomic::{AtomicU32, Ordering};
@@ -668,4 +672,110 @@ async fn warm_worker_finish_suite_eviction_teardown_errors_global_cleanup_and_sl
   assert_eq!(w2.worker().slot, 2);
   w0.shutdown().await.expect("shutdown w0");
   w2.shutdown().await.expect("shutdown w2");
+}
+
+#[tokio::test]
+async fn adopt_context_mounts_declarative_mocks_and_close_disposes_without_leaking() {
+  use std::path::PathBuf;
+  use std::sync::Arc;
+
+  use ferridriver::route::{InterceptedRequest, RouteAction, run_route_chain};
+  use rustc_hash::FxHashMap;
+
+  let tmp = tempfile::tempdir().expect("tempdir");
+  let yaml_path = tmp.path().join("api.yaml");
+  std::fs::write(
+    &yaml_path,
+    r#"
+mocks:
+  - id: hello
+    match:
+      method: GET
+      url: /api/hello
+    response:
+      status: 200
+      headers:
+        content-type: application/json
+      body: '{"greeting":"hi"}'
+"#,
+  )
+  .expect("write api.yaml");
+
+  let mut config = crate::config::TestConfig::default();
+  config.config_dir = Some(tmp.path().to_path_buf());
+  config.mocks = Some(crate::config::MocksConfig {
+    dir: None,
+    files: vec![PathBuf::from("api.yaml")],
+    url: Some("**/api/**".into()),
+    not_found: Some(crate::config::MockNotFoundConfig::Abort { reason: None }),
+    preserve_latency: None,
+    track_unmatched: false,
+  });
+
+  let resources = super::TestBrowserResources::new(
+    Arc::new(crate::runner::BrowserHandle::new(
+      ferridriver::options::LaunchPlan::default(),
+    )),
+    super::build_suite_effective_context_config(&config),
+    tmp.path().to_path_buf(),
+    None,
+    crate::context_pool::ContextPool::new(0),
+    false,
+    None,
+    config.resolved_mocks(),
+  );
+
+  let state = ferridriver::state::BrowserState::with_plan(
+    ferridriver::state::ConnectMode::Launch,
+    ferridriver::options::LaunchPlan::default(),
+  )
+  .into_shared();
+  let ctx = ferridriver::context::ContextRef::new_async(Arc::clone(&state), "default".to_owned()).await;
+
+  resources.adopt_context(&ctx).await.expect("adopt_context mounts mocks");
+
+  let entries = {
+    let reg = state.read().await.context_routes_handle();
+    let guard = reg.read().await;
+    guard.get("default:default").expect("mounted mock route").clone()
+  };
+  assert_eq!(entries.len(), 1);
+
+  let chain = tokio::sync::RwLock::new(entries);
+  let req = |url: &str| InterceptedRequest {
+    request_id: "req-1".to_owned(),
+    url: url.to_owned(),
+    method: "GET".to_owned(),
+    headers: FxHashMap::default(),
+    post_data: None,
+    resource_type: "Fetch".to_owned(),
+  };
+
+  let hit = run_route_chain(&chain, req("https://app.test/api/hello")).await;
+  let RouteAction::Fulfill(resp) = hit else {
+    panic!("expected Fulfill, got {hit:?}");
+  };
+  assert_eq!(resp.status, 200);
+  assert_eq!(resp.body, br#"{"greeting":"hi"}"#);
+
+  let miss = run_route_chain(&chain, req("https://app.test/api/missing")).await;
+  assert!(
+    matches!(miss, RouteAction::Abort(_)),
+    "expected Abort for unmatched /api/*, got {miss:?}"
+  );
+
+  let static_req = run_route_chain(&chain, req("https://app.test/index.html")).await;
+  assert!(
+    matches!(static_req, RouteAction::Continue(_)),
+    "expected Continue outside url filter, got {static_req:?}"
+  );
+
+  // Closing TestBrowserResources disposes the mounted route cleanly so pooled/reused contexts never leak.
+  resources.close().await;
+  let reg = state.read().await.context_routes_handle();
+  let guard = reg.read().await;
+  assert!(
+    guard.get("default:default").is_none_or(Vec::is_empty),
+    "close() must dispose mounted mock routes"
+  );
 }

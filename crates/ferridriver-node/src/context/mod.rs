@@ -352,6 +352,29 @@ impl BrowserContext {
       .map_err(crate::error::to_napi)
   }
 
+  /// Mount an in-process `ferrimock`-backed mock router across every page
+  /// (current and future) in this context.
+  ///
+  /// Reuses the exact same declarative mock files and directories as
+  /// `ferrimock mock serve` and `ferrimock proxy` (YAML, JSON, HAR, GraphQL
+  /// schemas, worlds, state machines, AI/MCP/SSE/WebSocket mocks) with zero
+  /// per-request FFI overhead.
+  #[napi(ts_return_type = "Promise<MockRouteHandle>")]
+  pub fn route_mock(
+    &self,
+    env: napi::Env,
+    options: Option<crate::mock::RouteMockOptions>,
+  ) -> Result<napi::bindgen_prelude::AsyncBlock<crate::mock::MockRouteHandle>> {
+    let parsed = crate::mock::parse_route_mock_options(options)?;
+    let inner = self.inner.clone();
+    napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
+      let router = crate::mock::build_mock_router(parsed).await?;
+      let disposable = inner.route_mock(std::sync::Arc::clone(&router)).await.into_napi()?;
+      Ok(crate::mock::MockRouteHandle::new(router, disposable))
+    })
+    .build(&env)
+  }
+
   // ── Context-level routing ──
 
   /// Playwright: `browserContext.route(url, handler)`. Routes every page

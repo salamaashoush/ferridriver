@@ -7,9 +7,9 @@
 //! scenarios/machines, response/request upstream patching, and coverage
 //! reporting are provided directly by [`ferrimock`]. Formal verification
 //! (dead-mock proofs, UNSAT matchers, contract soundness, and HAR trace RV) is
-//! provided by `ferrimock-verify` in `ferridriver-gate` and `ferridriver-cli`
-//! so this core browser runtime stays lean. Browser-only eval canaries live in
-//! [`crate::canaries`] and compose cleanly via
+//! provided by `ferrimock-verify` in `ferridriver-gate` (and standalone via
+//! `ferrimock check`) so this core browser runtime stays lean. Browser-only
+//! eval canaries live in [`crate::canaries`] and compose cleanly via
 //! [`MockRouter::with_canary_overlay`].
 //!
 //! # Example
@@ -153,6 +153,7 @@ pub struct MockRouterStats {
 pub struct MockRouter {
   registry: MockRegistry,
   matcher: MockMatcher,
+  url_filter: Option<UrlMatcher>,
   not_found: MockNotFound,
   canaries: CanaryOverlay,
   net_guard: Option<crate::http_client::NetGuard>,
@@ -183,6 +184,7 @@ impl MockRouter {
     Self {
       registry,
       matcher,
+      url_filter: None,
       not_found: MockNotFound::Continue,
       canaries: CanaryOverlay::new(),
       net_guard: None,
@@ -230,32 +232,61 @@ impl MockRouter {
     Ok(router)
   }
 
-  /// Build a host-scoped HAR 1.2 replay [`MockRouter`] from a file on disk
-  /// (capped at [`MAX_HAR_FILE_BYTES`] = 64 MiB).
+  /// Build a host-scoped HAR replay [`MockRouter`] from a file on disk
+  /// (supports `.har`, `.har.gz`, and Playwright `.har.zip` archives with
+  /// sidecar entries, capped at [`MAX_HAR_FILE_BYTES`] = 64 MiB).
   ///
   /// # Errors
   ///
   /// Returns an error if the file cannot be read, exceeds
-  /// [`MAX_HAR_FILE_BYTES`], or contains invalid HAR JSON.
+  /// [`MAX_HAR_FILE_BYTES`], or contains an invalid HAR archive.
   pub async fn from_har_file(path: &Path) -> Result<Self> {
-    let meta = tokio::fs::metadata(path)
-      .await
-      .map_err(|e| FerriError::backend(format!("stat HAR {}: {e}", path.display())))?;
-    if meta.len() > MAX_HAR_FILE_BYTES {
-      return Err(FerriError::invalid_argument(
-        "har",
-        format!(
-          "HAR file {} is {} bytes, exceeding maximum allowed size of {} bytes",
-          path.display(),
-          meta.len(),
-          MAX_HAR_FILE_BYTES
-        ),
-      ));
-    }
-    let raw = tokio::fs::read_to_string(path)
-      .await
-      .map_err(|e| FerriError::backend(format!("read HAR {}: {e}", path.display())))?;
-    Self::from_har_str(&raw).await
+    Self::from_har_file_with_options(path, default_browser_har_options()).await
+  }
+
+  /// Build a HAR replay [`MockRouter`] from a `.har`, `.har.gz`, or `.har.zip`
+  /// file on disk with explicit [`HarLoadOptions`].
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the file cannot be read, exceeds
+  /// [`MAX_HAR_FILE_BYTES`], or contains an invalid HAR archive.
+  pub async fn from_har_file_with_options(path: &Path, options: HarLoadOptions) -> Result<Self> {
+    let router = Self::new();
+    router.load_har_file_with_options(path, options).await?;
+    Ok(router)
+  }
+
+  /// Build a [`MockRouter`] from a single declarative `ferrimock` file on disk.
+  ///
+  /// Accepts the exact same files used by `ferrimock mock serve` and
+  /// `ferrimock proxy`: `.yaml`/`.yml`/`.json` mock collections (including
+  /// `world:`, `machines:`, `mocks:`, `chaos:`, HTTP, GraphQL, MCP, AI, SSE,
+  /// and WebSocket rules), `.har`/`.har.gz`/`.har.zip` archives, and
+  /// `.graphql`/`.gql` schema files.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the file cannot be read or parsed.
+  pub async fn from_file(path: &Path) -> Result<Self> {
+    let router = Self::new();
+    router.load_file(path).await?;
+    Ok(router)
+  }
+
+  /// Build a [`MockRouter`] from a file **or** directory on disk.
+  ///
+  /// Directories are loaded via `ferrimock`'s directory loader (YAML, JSON,
+  /// HAR, OpenAPI/GraphQL/MCP schemas, worlds, and state machines); single
+  /// files delegate to [`Self::from_file`].
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the path cannot be accessed or any file fails to load.
+  pub async fn from_path(path: &Path) -> Result<Self> {
+    let router = Self::new();
+    router.load_path(path).await?;
+    Ok(router)
   }
 
   /// Build a [`MockRouter`] from a portable [`MockPack`].
@@ -266,17 +297,81 @@ impl MockRouter {
     router
   }
 
-  /// Build a [`MockRouter`] from a `ferrimock` directory of YAML/JSON/HAR files.
+  /// Build a [`MockRouter`] from a `ferrimock` directory of YAML/JSON/HAR/schema files.
   ///
   /// # Errors
   ///
   /// Returns an error if loading any mock file fails.
   pub async fn from_directory(dir: &Path) -> Result<Self> {
     let router = Self::new();
-    Box::pin(router.registry.load_from_directory(dir))
-      .await
-      .map_err(|e| FerriError::backend(format!("ferrimock load_from_directory: {e}")))?;
+    router.load_directory(dir).await?;
     Ok(router)
+  }
+
+  /// Load additional mocks from a `ferrimock` directory into this router.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if loading any mock file fails.
+  pub async fn load_directory(&self, dir: &Path) -> Result<usize> {
+    Box::pin(self.registry.load_from_directory(dir))
+      .await
+      .map_err(|e| FerriError::backend(format!("ferrimock load_from_directory {}: {e}", dir.display())))
+  }
+
+  /// Load additional mocks from a single file (`.yaml`, `.yml`, `.json`,
+  /// `.har`, `.har.gz`, `.har.zip`, `.graphql`, `.gql`).
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the file cannot be read or parsed.
+  pub async fn load_file(&self, path: &Path) -> Result<usize> {
+    self
+      .load_file_with_har_options(path, default_browser_har_options())
+      .await
+  }
+
+  /// Load a single file using explicit [`HarLoadOptions`] when `path` is a HAR
+  /// archive (`.har`, `.har.gz`, or `.har.zip`).
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the file cannot be read or parsed.
+  pub async fn load_file_with_har_options(&self, path: &Path, har_options: HarLoadOptions) -> Result<usize> {
+    if is_har_archive_path(path) {
+      return self.load_har_file_with_options(path, har_options).await;
+    }
+    Box::pin(self.registry.load_collection_file(path))
+      .await
+      .map_err(|e| FerriError::invalid_argument("file", format!("invalid ferrimock file {}: {e}", path.display())))
+  }
+
+  /// Load a file or directory into this router (auto-detecting directory vs file).
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the path cannot be accessed or fails to load.
+  pub async fn load_path(&self, path: &Path) -> Result<usize> {
+    self
+      .load_path_with_har_options(path, default_browser_har_options())
+      .await
+  }
+
+  /// Load a file or directory into this router using explicit [`HarLoadOptions`]
+  /// for HAR files.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the path cannot be accessed or fails to load.
+  pub async fn load_path_with_har_options(&self, path: &Path, har_options: HarLoadOptions) -> Result<usize> {
+    let meta = tokio::fs::metadata(path)
+      .await
+      .map_err(|e| FerriError::backend(format!("stat mock path {}: {e}", path.display())))?;
+    if meta.is_dir() {
+      self.load_directory(path).await
+    } else {
+      self.load_file_with_har_options(path, har_options).await
+    }
   }
 
   /// Load additional mocks from an in-memory YAML string into this router.
@@ -307,13 +402,91 @@ impl MockRouter {
   ///
   /// Returns an error if `har` is not valid HAR 1.2 JSON.
   pub async fn load_har_str(&self, har: &str) -> Result<usize> {
-    let options = HarLoadOptions {
-      url_matching: Some(UrlMatchingMode::HostScoped),
-      ..HarLoadOptions::default()
-    };
+    self.load_har_str_with_options(har, default_browser_har_options()).await
+  }
+
+  /// Load additional HAR 1.2 mocks from a JSON string with explicit
+  /// [`HarLoadOptions`].
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if `har` is not valid HAR 1.2 JSON.
+  pub async fn load_har_str_with_options(&self, har: &str, options: HarLoadOptions) -> Result<usize> {
+    let options = normalize_browser_har_options(options);
     Box::pin(self.registry.load_har_str(har, options))
       .await
       .map_err(|e| FerriError::invalid_argument("har", format!("invalid HAR 1.2 JSON: {e}")))
+  }
+
+  /// Load a `.har`, `.har.gz`, or Playwright `.har.zip` file into this router
+  /// using [`UrlMatchingMode::HostScoped`].
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the file cannot be read, exceeds
+  /// [`MAX_HAR_FILE_BYTES`], or contains an invalid HAR archive.
+  pub async fn load_har_file(&self, path: &Path) -> Result<usize> {
+    self
+      .load_har_file_with_options(path, default_browser_har_options())
+      .await
+  }
+
+  /// Load a `.har`, `.har.gz`, or Playwright `.har.zip` file into this router
+  /// with explicit [`HarLoadOptions`].
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the file cannot be read, exceeds
+  /// [`MAX_HAR_FILE_BYTES`], or contains an invalid HAR archive.
+  pub async fn load_har_file_with_options(&self, path: &Path, options: HarLoadOptions) -> Result<usize> {
+    let meta = tokio::fs::metadata(path)
+      .await
+      .map_err(|e| FerriError::backend(format!("stat HAR {}: {e}", path.display())))?;
+    if meta.len() > MAX_HAR_FILE_BYTES {
+      return Err(FerriError::invalid_argument(
+        "har",
+        format!(
+          "HAR file {} is {} bytes, exceeding maximum allowed size of {} bytes",
+          path.display(),
+          meta.len(),
+          MAX_HAR_FILE_BYTES
+        ),
+      ));
+    }
+    let options = normalize_browser_har_options(options);
+    Box::pin(self.registry.load_har_file_with_options(path, options))
+      .await
+      .map_err(|e| FerriError::invalid_argument("har", format!("invalid HAR {}: {e}", path.display())))
+  }
+
+  /// Restrict browser-level interception to URLs matching `matcher`
+  /// (e.g. `UrlMatcher::glob("**/api/**")?`).
+  ///
+  /// Non-matching requests (images, fonts, CSS, JS bundles) bypass CDP/BiDi/WebKit
+  /// interception completely instead of pausing in the browser first.
+  #[must_use]
+  pub fn with_url_filter(mut self, matcher: UrlMatcher) -> Self {
+    self.url_filter = Some(matcher);
+    self
+  }
+
+  /// Optional browser-level URL pre-filter configured on this router.
+  #[must_use]
+  pub const fn url_filter(&self) -> Option<&UrlMatcher> {
+    self.url_filter.as_ref()
+  }
+
+  /// Whether this router currently contains any enabled declarative WebSocket
+  /// mocks (`ws:` rules in `ferrimock` YAML/JSON).
+  #[must_use]
+  pub fn has_ws_mocks(&self) -> bool {
+    self.registry.get_all_mocks().iter().any(|mock| {
+      mock.enabled
+        && mock
+          .streaming
+          .as_ref()
+          .is_some_and(ferrimock::types::StreamingResponse::is_ws)
+    })
   }
 
   /// Register a single [`MockDefinition`] programmatically.
@@ -443,6 +616,104 @@ impl MockRouter {
         },
       }
     })
+  }
+
+  /// Convert this router into a [`crate::web_socket_route::WsHandler`] for
+  /// declarative `ferrimock` WebSocket mocks (`ws:` rules in YAML/JSON).
+  ///
+  /// When `active` is flipped to `false` (on `Disposable::dispose()`), or when
+  /// no `ferrimock` WebSocket mock matches the socket URL, the connection
+  /// transparently passes through to the real upstream server.
+  #[must_use]
+  pub fn into_ws_handler(self: Arc<Self>, active: Arc<AtomicBool>) -> crate::web_socket_route::WsHandler {
+    Arc::new(move |ws: crate::web_socket_route::WebSocketRoute| {
+      let router = Arc::clone(&self);
+      let active = Arc::clone(&active);
+      Box::pin(async move {
+        if !active.load(Ordering::Acquire) {
+          let _ = ws.connect_to_server();
+          return;
+        }
+        router.handle_ws_route(&ws);
+      })
+    })
+  }
+
+  fn handle_ws_route(self: &Arc<Self>, ws: &crate::web_socket_route::WebSocketRoute) {
+    let url_str = ws.url().to_owned();
+    let (scheme, host_header, path, query) = parse_ws_url_parts(&url_str);
+    let headers = build_ws_handshake_headers(host_header.as_deref());
+    let matches = self
+      .matcher
+      .find_ws_matches(&path, query.as_deref(), &headers, scheme.as_deref());
+    let Some(first) = matches.into_iter().next() else {
+      let _ = ws.connect_to_server();
+      return;
+    };
+    let Some(ferrimock::types::StreamingResponse::Ws(script)) = first.mock.streaming.as_ref() else {
+      let _ = ws.connect_to_server();
+      return;
+    };
+
+    self.hits.fetch_add(1, Ordering::Relaxed);
+    let script = Arc::clone(script);
+    let mut req_ctx = ferrimock::types::RequestContext::from_request("GET", &path, query.as_deref(), &headers, None);
+    for (k, v) in first.captures {
+      req_ctx.captures.insert(k, v);
+    }
+    let req_ctx = Arc::new(req_ctx);
+
+    let needs_upstream = script.upstream.is_some()
+      || script.on_message.iter().any(|rule| {
+        rule
+          .actions
+          .iter()
+          .any(|a| matches!(a, ferrimock::types::WsAction::Forward))
+      });
+    let upstream_server = if needs_upstream {
+      Some(ws.connect_to_server())
+    } else {
+      None
+    };
+
+    // Spawn `on_connect` actions so the socket opens before frames are sent.
+    if !script.on_connect.is_empty()
+      && let Ok(handle) = tokio::runtime::Handle::try_current()
+    {
+      let ws_connect = ws.clone();
+      let connect_actions = script.on_connect.clone();
+      let connect_ctx = Arc::clone(&req_ctx);
+      let connect_server = upstream_server.clone();
+      handle.spawn(async move {
+        // Yield once so `WebSocketRoute::after_handle` dispatches `ensureOpened`/`connect`.
+        tokio::task::yield_now().await;
+        execute_ws_actions(
+          &ws_connect,
+          connect_server.as_ref(),
+          &connect_actions,
+          &connect_ctx,
+          None,
+        )
+        .await;
+      });
+    }
+
+    let ws_msg = ws.clone();
+    let msg_script = script;
+    let msg_ctx = Arc::clone(&req_ctx);
+    ws.on_message(Arc::new(move |incoming: crate::web_socket_route::WsMessage| {
+      let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+      };
+      let ws_inner = ws_msg.clone();
+      let server_inner = upstream_server.clone();
+      let script_inner = Arc::clone(&msg_script);
+      let ctx_inner = Arc::clone(&msg_ctx);
+      handle.spawn(async move {
+        let actions = select_ws_message_actions(&script_inner, &incoming);
+        execute_ws_actions(&ws_inner, server_inner.as_ref(), &actions, &ctx_inner, Some(&incoming)).await;
+      });
+    }));
   }
 
   /// Fast selective host check: when `not_found == Continue`, no canaries
@@ -714,13 +985,8 @@ impl MockRouter {
       },
     };
 
-    let req_ctx = ferrimock::types::RequestContext::from_request(
-      &req.method,
-      &req.url,
-      orig_query,
-      &hdrs,
-      orig_body.as_deref(),
-    );
+    let req_ctx =
+      ferrimock::types::RequestContext::from_request(&req.method, &req.url, orig_query, &hdrs, orig_body.as_deref());
 
     let patched_http = match plan.apply_response(upstream_http, Some(req_ctx)) {
       Ok(resp) => resp,
@@ -789,10 +1055,7 @@ impl MockRouter {
           .split('#')
           .next()
           .and_then(|u| u.split_once('?').map(|(_, q)| q));
-        let orig_body = request
-          .post_data
-          .as_ref()
-          .map(|s| Bytes::copy_from_slice(s.as_bytes()));
+        let orig_body = request.post_data.as_ref().map(|s| Bytes::copy_from_slice(s.as_bytes()));
         let patcher = ferrimock::engine::RequestPatcher::new(request_patches);
         let (new_hdrs, new_body, new_query) = patcher.apply(hdrs, orig_body, orig_query).ok()?;
         hdrs = new_hdrs;
@@ -839,10 +1102,7 @@ fn extract_url_host(url: &str) -> Option<&str> {
 fn build_header_map(headers: &rustc_hash::FxHashMap<String, String>) -> HeaderMap {
   let mut map = HeaderMap::with_capacity(headers.len());
   for (name, value) in headers {
-    if let (Ok(k), Ok(v)) = (
-      HeaderName::from_bytes(name.as_bytes()),
-      HeaderValue::from_str(value),
-    ) {
+    if let (Ok(k), Ok(v)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
       map.append(k, v);
     }
   }
@@ -874,10 +1134,7 @@ fn build_upstream_http_response(upstream: &crate::http_client::HttpResponse) -> 
   let body = upstream.body_shared()?;
   let mut builder = Response::builder().status(status);
   for (name, value) in upstream.headers_object() {
-    if let (Ok(k), Ok(v)) = (
-      HeaderName::from_bytes(name.as_bytes()),
-      HeaderValue::from_str(&value),
-    ) {
+    if let (Ok(k), Ok(v)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(&value)) {
       builder = builder.header(k, v);
     }
   }
@@ -940,7 +1197,10 @@ async fn resolve_dynamic_stream(
         return RouteAction::Abort("failed".to_owned());
       };
       let mut out_headers = compile_mock_headers(mock);
-      out_headers.insert(http::header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+      out_headers.insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+      );
       out_headers.insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
       for (k, v) in extra_headers {
         if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
@@ -1013,7 +1273,10 @@ async fn resolve_sse_script(
     }
   }
   let mut out_headers = compile_mock_headers(mock);
-  out_headers.insert(http::header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+  out_headers.insert(
+    http::header::CONTENT_TYPE,
+    HeaderValue::from_static("text/event-stream"),
+  );
   out_headers.insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
   let mut response = Response::new(Bytes::from(out));
   *response.status_mut() = mock.response.status;
@@ -1043,7 +1306,10 @@ async fn resolve_sse_handler(
     return RouteAction::Abort("failed".to_owned());
   };
   let mut out_headers = compile_mock_headers(mock);
-  out_headers.insert(http::header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+  out_headers.insert(
+    http::header::CONTENT_TYPE,
+    HeaderValue::from_static("text/event-stream"),
+  );
   out_headers.insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
   let mut response = Response::new(Bytes::from(sse_body));
   *response.status_mut() = mock.response.status;
@@ -1102,7 +1368,9 @@ fn encode_sse_frame(msg: &ferrimock::types::SseMessage) -> Vec<u8> {
   out.into_bytes()
 }
 
-async fn collect_sse_sink(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ferrimock::types::SseSinkMsg>) -> Option<Vec<u8>> {
+async fn collect_sse_sink(
+  rx: &mut tokio::sync::mpsc::UnboundedReceiver<ferrimock::types::SseSinkMsg>,
+) -> Option<Vec<u8>> {
   use ferrimock::types::SseSinkMsg;
   let mut out = Vec::new();
   let mut events = 0usize;
@@ -1124,8 +1392,9 @@ async fn collect_sse_sink(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ferrimoc
 
 fn request_patches_touch_cookie(patches: &[ferrimock::types::RequestPatch]) -> bool {
   patches.iter().any(|patch| match patch {
-    ferrimock::types::RequestPatch::HeaderAdd { name, .. }
-    | ferrimock::types::RequestPatch::HeaderRemove { name } => name.eq_ignore_ascii_case("cookie"),
+    ferrimock::types::RequestPatch::HeaderAdd { name, .. } | ferrimock::types::RequestPatch::HeaderRemove { name } => {
+      name.eq_ignore_ascii_case("cookie")
+    },
     _ => false,
   })
 }
@@ -1180,6 +1449,167 @@ fn rebuild_target_url(
   }
   parsed.set_query(query);
   parsed.to_string()
+}
+
+fn default_browser_har_options() -> HarLoadOptions {
+  HarLoadOptions {
+    url_matching: Some(UrlMatchingMode::HostScoped),
+    ..HarLoadOptions::default()
+  }
+}
+
+fn normalize_browser_har_options(mut options: HarLoadOptions) -> HarLoadOptions {
+  if options.url_matching.is_none() {
+    options.url_matching = Some(UrlMatchingMode::HostScoped);
+  }
+  options
+}
+
+fn is_har_archive_path(path: &Path) -> bool {
+  if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("har")) {
+    return true;
+  }
+  let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+    return false;
+  };
+  let lower = name.to_ascii_lowercase();
+  lower.ends_with(".har.gz") || lower.ends_with(".har.zip")
+}
+
+fn build_ws_handshake_headers(host: Option<&str>) -> HeaderMap {
+  let mut headers = HeaderMap::new();
+  headers.insert(http::header::UPGRADE, HeaderValue::from_static("websocket"));
+  headers.insert(http::header::CONNECTION, HeaderValue::from_static("Upgrade"));
+  if let Some(host) = host
+    && let Ok(hv) = HeaderValue::from_str(host)
+  {
+    headers.insert(http::header::HOST, hv);
+  }
+  headers
+}
+
+fn parse_ws_url_parts(raw: &str) -> (Option<String>, Option<String>, String, Option<String>) {
+  if let Ok(parsed) = url::Url::parse(raw) {
+    let scheme = Some(parsed.scheme().to_owned());
+    let host = parsed.host_str().map(|h| {
+      if let Some(port) = parsed.port() {
+        format!("{h}:{port}")
+      } else {
+        h.to_owned()
+      }
+    });
+    let path = parsed.path().to_owned();
+    let query = parsed.query().map(str::to_owned);
+    return (scheme, host, path, query);
+  }
+  let (path, query) = raw
+    .split_once('?')
+    .map_or_else(|| (raw.to_owned(), None), |(p, q)| (p.to_owned(), Some(q.to_owned())));
+  (None, None, path, query)
+}
+
+fn ws_rule_matches(matcher: &ferrimock::types::WsMessageMatch, incoming: &crate::web_socket_route::WsMessage) -> bool {
+  let text = match incoming {
+    crate::web_socket_route::WsMessage::Text(t) => Some(t.as_str()),
+    crate::web_socket_route::WsMessage::Binary(_) => None,
+  };
+  match matcher {
+    ferrimock::types::WsMessageMatch::Any => true,
+    ferrimock::types::WsMessageMatch::Exact(expected) => text == Some(expected.as_str()),
+    ferrimock::types::WsMessageMatch::Regex(re) => text.is_some_and(|t| re.is_match(t)),
+    ferrimock::types::WsMessageMatch::JsonPath { path, equals } => text
+      .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+      .and_then(|json| {
+        ferrimock::types::json_path_lookup(&json, path).map(|found| equals.as_ref().is_none_or(|want| found == want))
+      })
+      .unwrap_or(false),
+    ferrimock::types::WsMessageMatch::Binary { bytes, prefix } => match incoming {
+      crate::web_socket_route::WsMessage::Binary(data) => {
+        if *prefix {
+          data.starts_with(bytes)
+        } else {
+          data.as_slice() == bytes.as_ref()
+        }
+      },
+      crate::web_socket_route::WsMessage::Text(_) => false,
+    },
+  }
+}
+
+fn select_ws_message_actions(
+  script: &ferrimock::types::WsScript,
+  incoming: &crate::web_socket_route::WsMessage,
+) -> Vec<ferrimock::types::WsAction> {
+  if let Some(rule) = script.on_message.iter().find(|r| ws_rule_matches(&r.matcher, incoming)) {
+    return rule.actions.clone();
+  }
+  if script.echo {
+    return vec![ferrimock::types::WsAction::Echo];
+  }
+  if script.upstream.is_some() {
+    return vec![ferrimock::types::WsAction::Forward];
+  }
+  Vec::new()
+}
+
+fn render_ws_payload(
+  payload: &ferrimock::types::WsPayload,
+  ctx: &ferrimock::types::RequestContext,
+  incoming: Option<&crate::web_socket_route::WsMessage>,
+) -> Option<crate::web_socket_route::WsMessage> {
+  match payload {
+    ferrimock::types::WsPayload::Text(t) => Some(crate::web_socket_route::WsMessage::Text(t.clone())),
+    ferrimock::types::WsPayload::Binary(b) => Some(crate::web_socket_route::WsMessage::Binary(b.to_vec())),
+    ferrimock::types::WsPayload::Template { source, hash } => {
+      let mut render_ctx = ctx.clone();
+      if let Some(crate::web_socket_route::WsMessage::Text(msg)) = incoming {
+        render_ctx.body = Some(msg.clone());
+        render_ctx.body_json = serde_json::from_str(msg).ok();
+      }
+      match ferrimock::template::render_template_with_hash(source, *hash, &render_ctx, None) {
+        Ok(rendered) => Some(crate::web_socket_route::WsMessage::Text(rendered)),
+        Err(err) => {
+          tracing::warn!(error = %err, "ferrimock WS payload template render failed");
+          None
+        },
+      }
+    },
+  }
+}
+
+async fn execute_ws_actions(
+  ws: &crate::web_socket_route::WebSocketRoute,
+  upstream: Option<&crate::web_socket_route::WebSocketRouteServer>,
+  actions: &[ferrimock::types::WsAction],
+  ctx: &ferrimock::types::RequestContext,
+  incoming: Option<&crate::web_socket_route::WsMessage>,
+) {
+  for action in actions {
+    match action {
+      ferrimock::types::WsAction::Send(payload) => {
+        if let Some(msg) = render_ws_payload(payload, ctx, incoming) {
+          ws.send(msg).await;
+        }
+      },
+      ferrimock::types::WsAction::Echo => {
+        if let Some(msg) = incoming {
+          ws.send(msg.clone()).await;
+        }
+      },
+      ferrimock::types::WsAction::Delay(duration) => {
+        tokio::time::sleep(*duration).await;
+      },
+      ferrimock::types::WsAction::Forward => {
+        if let (Some(server), Some(msg)) = (upstream, incoming) {
+          server.send(msg.clone()).await;
+        }
+      },
+      ferrimock::types::WsAction::Close { code, reason } => {
+        ws.close(code.map(u32::from), reason.clone()).await;
+        break;
+      },
+    }
+  }
 }
 
 #[cfg(test)]
@@ -1415,11 +1845,9 @@ mocks:
     assert_eq!(resp.body, b"user-fallback");
 
     // Verify ContextRef Disposable isolation: disposing mock 1 NEVER wipes an unrelated UrlMatcher::any() route.
-    let state = crate::state::BrowserState::with_plan(
-      crate::state::ConnectMode::Launch,
-      crate::options::LaunchPlan::default(),
-    )
-    .into_shared();
+    let state =
+      crate::state::BrowserState::with_plan(crate::state::ConnectMode::Launch, crate::options::LaunchPlan::default())
+        .into_shared();
     let ctx = crate::context::ContextRef::new_async(Arc::clone(&state), "default".to_owned()).await;
     let user_handler: RouteHandler = Arc::new(|route: Route| {
       route.fulfill(FulfillResponse::text("still-here"));
@@ -1428,10 +1856,7 @@ mocks:
       .route(UrlMatcher::any(), user_handler, None)
       .await
       .expect("register user route");
-    let mock_disp = ctx
-      .route_mock(Arc::clone(&router))
-      .await
-      .expect("register mock route");
+    let mock_disp = ctx.route_mock(Arc::clone(&router)).await.expect("register mock route");
 
     {
       let reg = state.read().await.context_routes_handle();
@@ -1546,7 +1971,11 @@ mocks:
       value: "sid=patched".to_owned(),
     }];
     let preserved = build_patch_fetch_headers(&hdrs, &cookie_patch);
-    assert!(preserved.iter().any(|(k, v)| k == "cookie" && v == "sid=browser-cookie"));
+    assert!(
+      preserved
+        .iter()
+        .any(|(k, v)| k == "cookie" && v == "sid=browser-cookie")
+    );
   }
 
   #[tokio::test]
@@ -1668,7 +2097,10 @@ mocks:
     };
     assert_eq!(ai_buf.status, 200);
     let ai_json: serde_json::Value = serde_json::from_slice(&ai_buf.body).expect("ai json");
-    assert_eq!(ai_json["choices"][0]["message"]["content"], "Hello from in-process AI mock");
+    assert_eq!(
+      ai_json["choices"][0]["message"]["content"],
+      "Hello from in-process AI mock"
+    );
 
     // 2. OpenAI SSE streaming (`stream: true`)
     let stream_req = make_request(
@@ -1860,11 +2292,8 @@ mocks:
       crate::route::RegisteredRoute::new(UrlMatcher::any(), Arc::clone(&router).into_route_handler(), None)
         .with_client(Some(client)),
     ]);
-    let ok = crate::route::run_route_chain(
-      &open_chain,
-      make_request("GET", "https://app.prod.test/account", None),
-    )
-    .await;
+    let ok =
+      crate::route::run_route_chain(&open_chain, make_request("GET", "https://app.prod.test/account", None)).await;
     let RouteAction::Fulfill(resp) = ok else {
       panic!("expected Fulfill from PatchUpstream, got {ok:?}");
     };
@@ -1877,5 +2306,233 @@ mocks:
       "expected forward_to base path preserved, saw: {}",
       *seen_path.lock().await
     );
+  }
+
+  #[tokio::test]
+  async fn from_path_reuses_same_yaml_directory_and_har_zip_files_as_ferrimock() {
+    use std::io::Write;
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let yaml_path = tmp.path().join("users.yaml");
+    std::fs::write(
+      &yaml_path,
+      r#"
+mocks:
+  - id: dir-user
+    match:
+      method: GET
+      url: /api/users/:id
+    response:
+      status: 200
+      headers:
+        content-type: application/json
+      template: '{"id":"{{captures.id}}","source":"yaml-file"}'
+"#,
+    )
+    .expect("write yaml");
+
+    // 1. Single YAML file via `from_path`
+    let single = MockRouter::from_path(&yaml_path).await.expect("load yaml file");
+    let action = single
+      .evaluate(&make_request("GET", "https://app.test/api/users/42", None))
+      .await;
+    let RouteAction::Fulfill(resp) = action.expect("matched") else {
+      panic!("expected Fulfill");
+    };
+    let parsed: serde_json::Value = serde_json::from_slice(&resp.body).expect("json");
+    assert_eq!(parsed, json!({ "id": "42", "source": "yaml-file" }));
+
+    // 2. Directory via `from_path`
+    let dir_router = MockRouter::from_path(tmp.path()).await.expect("load dir");
+    assert_eq!(dir_router.mock_count(), 1);
+
+    // 3. Playwright `.har.zip` archive via `from_file` / `from_har_file`
+    let har_json = serde_json::json!({
+      "log": {
+        "version": "1.2",
+        "creator": { "name": "test", "version": "1.0" },
+        "entries": [{
+          "startedDateTime": "2026-01-01T00:00:00.000Z",
+          "time": 12,
+          "request": {
+            "method": "GET",
+            "url": "https://api.archive.test/v1/orders",
+            "httpVersion": "HTTP/1.1",
+            "headers": [],
+            "queryString": [],
+            "cookies": [],
+            "headersSize": -1,
+            "bodySize": 0
+          },
+          "response": {
+            "status": 200,
+            "statusText": "OK",
+            "httpVersion": "HTTP/1.1",
+            "headers": [{ "name": "content-type", "value": "application/json" }],
+            "cookies": [],
+            "content": {
+              "size": 19,
+              "mimeType": "application/json",
+              "text": "{\"orders\":[\"ord-1\"]}"
+            },
+            "redirectURL": "",
+            "headersSize": -1,
+            "bodySize": 19
+          },
+          "cache": {},
+          "timings": { "send": 0, "wait": 12, "receive": 0 }
+        }]
+      }
+    });
+    let har_zip_path = tmp.path().join("session.har.zip");
+    {
+      let file = std::fs::File::create(&har_zip_path).expect("create har.zip");
+      let mut zip = ZipWriter::new(file);
+      zip
+        .start_file("har.har", SimpleFileOptions::default())
+        .expect("start_file");
+      zip.write_all(har_json.to_string().as_bytes()).expect("write har.har");
+      zip.finish().expect("finish zip");
+    }
+
+    let har_router = MockRouter::from_file(&har_zip_path).await.expect("load har.zip");
+    let har_hit = har_router
+      .evaluate(&make_request("GET", "https://api.archive.test/v1/orders", None))
+      .await;
+    let RouteAction::Fulfill(har_resp) = har_hit.expect("har hit") else {
+      panic!("expected Fulfill from har.zip");
+    };
+    let har_body: serde_json::Value = serde_json::from_slice(&har_resp.body).expect("har json");
+    assert_eq!(har_body, json!({ "orders": ["ord-1"] }));
+  }
+
+  #[tokio::test]
+  async fn route_mock_url_filter_skips_non_matching_static_assets() {
+    let router = Arc::new(
+      MockRouter::from_yaml_str(
+        r"
+mocks:
+  - id: api-ping
+    match:
+      method: GET
+      url: /api/ping
+    response:
+      status: 200
+      json: { ok: true }
+",
+      )
+      .await
+      .expect("yaml")
+      .with_url_filter(UrlMatcher::glob("**/api/**").expect("glob"))
+      .with_not_found(MockNotFound::status(404)),
+    );
+
+    let state =
+      crate::state::BrowserState::with_plan(crate::state::ConnectMode::Launch, crate::options::LaunchPlan::default())
+        .into_shared();
+    let ctx = crate::context::ContextRef::new_async(Arc::clone(&state), "default".to_owned()).await;
+    let disp = ctx.route_mock(Arc::clone(&router)).await.expect("mount");
+
+    let entries = {
+      let reg = state.read().await.context_routes_handle();
+      let guard = reg.read().await;
+      guard.get("default:default").expect("context routes").clone()
+    };
+    let chain = tokio::sync::RwLock::new(entries);
+
+    // Static asset outside `**/api/**` is never intercepted by the route even with not_found=404!
+    let asset =
+      crate::route::run_route_chain(&chain, make_request("GET", "https://app.test/assets/logo.png", None)).await;
+    assert!(
+      matches!(asset, RouteAction::Continue(_)),
+      "static asset outside url_filter must bypass interception, got {asset:?}"
+    );
+    assert_eq!(router.stats().hits, 0);
+    assert_eq!(router.stats().misses, 0);
+
+    // Matching `/api/ping` hits MockRouter!
+    let api = crate::route::run_route_chain(&chain, make_request("GET", "https://app.test/api/ping", None)).await;
+    let RouteAction::Fulfill(resp) = api else {
+      panic!("expected Fulfill for /api/ping, got {api:?}");
+    };
+    assert_eq!(resp.status, 200);
+    assert_eq!(router.stats().hits, 1);
+
+    disp.dispose().await.expect("dispose");
+  }
+
+  #[tokio::test]
+  async fn declarative_ws_yaml_detected_and_rules_evaluated() {
+    let router = MockRouter::from_yaml_str(
+      r#"
+mocks:
+  - id: ws-chat
+    match:
+      url: /ws/chat
+    ws:
+      echo: true
+      on_connect:
+        - send: '{"event":"welcome"}'
+      on_message:
+        - match:
+            exact: "ping"
+          actions:
+            - send: "pong"
+        - match:
+            json_path: "$.type"
+            equals: "greet"
+          actions:
+            - send_template: "hello {{body_json.name}}"
+        - match:
+            exact: "bye"
+          actions:
+            - close:
+                code: 1000
+                reason: "goodbye"
+"#,
+    )
+    .await
+    .expect("ws yaml");
+
+    assert!(router.has_ws_mocks(), "expected ws mock to be detected");
+    let (scheme, host, path, query) = parse_ws_url_parts("wss://chat.test/ws/chat?room=1");
+    let headers = build_ws_handshake_headers(host.as_deref());
+    let matches = router
+      .matcher()
+      .find_ws_matches(&path, query.as_deref(), &headers, scheme.as_deref());
+    assert_eq!(matches.len(), 1);
+    let Some(ferrimock::types::StreamingResponse::Ws(script)) = matches[0].mock.streaming.as_ref() else {
+      panic!("expected WebSocket script");
+    };
+    let req_ctx = ferrimock::types::RequestContext::from_request("GET", &path, query.as_deref(), &headers, None);
+
+    // Exact match -> "pong"
+    let ping_msg = crate::web_socket_route::WsMessage::Text("ping".to_owned());
+    let ping_actions = select_ws_message_actions(script, &ping_msg);
+    assert_eq!(ping_actions.len(), 1);
+    let ferrimock::types::WsAction::Send(payload) = &ping_actions[0] else {
+      panic!("expected Send");
+    };
+    let rendered = render_ws_payload(payload, &req_ctx, Some(&ping_msg)).expect("payload");
+    assert!(matches!(rendered, crate::web_socket_route::WsMessage::Text(ref t) if t == "pong"));
+
+    // JsonPath + Tera template match -> "hello Ada"
+    let greet_msg = crate::web_socket_route::WsMessage::Text(r#"{"type":"greet","name":"Ada"}"#.to_owned());
+    let greet_actions = select_ws_message_actions(script, &greet_msg);
+    let ferrimock::types::WsAction::Send(tpl) = &greet_actions[0] else {
+      panic!("expected Send template");
+    };
+    let rendered_greet = render_ws_payload(tpl, &req_ctx, Some(&greet_msg)).expect("tpl payload");
+    assert!(matches!(
+      rendered_greet,
+      crate::web_socket_route::WsMessage::Text(ref t) if t == "hello Ada"
+    ));
+
+    // Unmatched message -> echo fallback
+    let other_msg = crate::web_socket_route::WsMessage::Text("unmatched".to_owned());
+    let other_actions = select_ws_message_actions(script, &other_msg);
+    assert!(matches!(other_actions.as_slice(), [ferrimock::types::WsAction::Echo]));
   }
 }

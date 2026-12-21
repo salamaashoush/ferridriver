@@ -44,6 +44,11 @@ pub(super) struct TestBrowserResources {
   /// a page it never opened, so it takes the un-pooled path.
   wants_page: bool,
   heal_hook: Option<Arc<dyn ferridriver::heal::HealHook>>,
+  /// Resolved declarative `[test.mocks]` config mounted onto each test context.
+  mocks: Option<crate::config::MocksConfig>,
+  /// Route disposable returned by `ContextRef::route_mock`, disposed when this
+  /// test context closes/resets so routes never leak across pooled or reused contexts.
+  mock_disposable: Mutex<Option<ferridriver::disposable::Disposable>>,
 }
 
 /// Per-test trace recording request: tracing starts the moment the
@@ -114,6 +119,7 @@ impl TestBrowserResources {
     pool: Arc<crate::context_pool::ContextPool>,
     wants_page: bool,
     heal_hook: Option<Arc<dyn ferridriver::heal::HealHook>>,
+    mocks: Option<crate::config::MocksConfig>,
   ) -> Self {
     Self {
       handle,
@@ -125,6 +131,8 @@ impl TestBrowserResources {
       pool,
       wants_page,
       heal_hook,
+      mocks,
+      mock_disposable: Mutex::new(None),
     }
   }
 
@@ -195,7 +203,7 @@ impl TestBrowserResources {
   /// One seam for every path that produces a context — pooled, fresh, or
   /// reused — so a per-context setting cannot be applied on some of them
   /// and not the others.
-  pub(super) async fn adopt_context(&self, ctx: &ferridriver::ContextRef) {
+  pub(super) async fn adopt_context(&self, ctx: &ferridriver::ContextRef) -> ferridriver::error::Result<()> {
     // Playwright applies `use: { actionTimeout, navigationTimeout }` to
     // the context after creating it; neither is a `newContext` option
     // there or here.
@@ -205,7 +213,42 @@ impl TestBrowserResources {
     if let Some(ms) = self.effective.context.navigation_timeout {
       ctx.set_default_navigation_timeout(ms);
     }
+    if let Some(mocks) = &self.mocks {
+      self.mount_mocks(ctx, mocks).await?;
+    }
     self.start_tracing(ctx).await;
+    Ok(())
+  }
+
+  /// Build a fresh per-context [`ferridriver::mock::MockRouter`] from `[test.mocks]`
+  /// and mount it via [`ferridriver::ContextRef::route_mock`].
+  ///
+  /// Boxed to keep `adopt_context`'s future type shallow (prevents `Send` trait-solver
+  /// recursion overflow in `tokio::spawn` inside `runner`).
+  fn mount_mocks<'a>(
+    &'a self,
+    ctx: &'a ferridriver::ContextRef,
+    mocks: &'a crate::config::MocksConfig,
+  ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ferridriver::error::Result<()>> + Send + 'a>> {
+    Box::pin(async move {
+      let Some(router) = crate::mocks::build_mock_router(mocks, None).await? else {
+        return Ok(());
+      };
+      let disposable = ctx.route_mock(Arc::clone(&router)).await?;
+      let prev = self.mock_disposable.lock().await.replace(disposable);
+      if let Some(prev) = prev {
+        let _ = prev.dispose().await;
+      }
+      Ok(())
+    })
+  }
+
+  /// Unregister any declarative `[test.mocks]` route mounted on this context.
+  pub(super) async fn dispose_mocks(&self) {
+    let disp = self.mock_disposable.lock().await.take();
+    if let Some(disp) = disp {
+      let _ = disp.dispose().await;
+    }
   }
 
   /// Start the per-test trace on a freshly created context.
@@ -273,7 +316,11 @@ impl TestBrowserResources {
           && let Some(pooled) = Box::pin(self.acquire_pooled(&browser)).await
         {
           let (ctx, page) = pooled?;
-          self.adopt_context(&ctx).await;
+          if let Err(err) = self.adopt_context(&ctx).await {
+            close_test_context(&ctx).await;
+            *state = TestBrowserState::Failed(err.clone());
+            return Err(err);
+          }
           *state = TestBrowserState::Page {
             ctx: Arc::clone(&ctx),
             page,
@@ -284,7 +331,11 @@ impl TestBrowserResources {
         let opts = self.context_options(&effective, browser.backend_kind());
         let (ctx, page) = new_test_context(&browser, opts).await?;
         let ctx = Arc::new(ctx);
-        self.adopt_context(&ctx).await;
+        if let Err(err) = self.adopt_context(&ctx).await {
+          close_test_context(&ctx).await;
+          *state = TestBrowserState::Failed(err.clone());
+          return Err(err);
+        }
         *state = match page {
           Some(page) => TestBrowserState::Page {
             ctx: Arc::clone(&ctx),
@@ -319,7 +370,11 @@ impl TestBrowserResources {
         let backend = browser.backend_kind();
         if let Some(pooled) = Box::pin(self.acquire_pooled(&browser)).await {
           let (ctx, page) = pooled?;
-          self.adopt_context(&ctx).await;
+          if let Err(err) = self.adopt_context(&ctx).await {
+            close_test_context(&ctx).await;
+            *state = TestBrowserState::Failed(err.clone());
+            return Err(err);
+          }
           *state = TestBrowserState::Page {
             ctx,
             page: Arc::clone(&page),
@@ -330,7 +385,11 @@ impl TestBrowserResources {
         let opts = self.context_options(&effective, backend);
         let (ctx, page) = new_test_context(&browser, opts.clone()).await?;
         let ctx = Arc::new(ctx);
-        self.adopt_context(&ctx).await;
+        if let Err(err) = self.adopt_context(&ctx).await {
+          close_test_context(&ctx).await;
+          *state = TestBrowserState::Failed(err.clone());
+          return Err(err);
+        }
         let page = match page {
           Some(page) => Ok(page),
           None => create_ready_page(&ctx, backend).await,
@@ -345,11 +404,16 @@ impl TestBrowserResources {
           },
           Err(err) => {
             if is_retryable_bidi_page_error(&err) {
+              self.dispose_mocks().await;
               self.discard_tracing(&ctx).await;
               let _ = ctx.close().await;
               let (ctx, page) = new_test_context(&browser, opts).await?;
               let ctx = Arc::new(ctx);
-              self.adopt_context(&ctx).await;
+              if let Err(adopt_err) = self.adopt_context(&ctx).await {
+                close_test_context(&ctx).await;
+                *state = TestBrowserState::Failed(adopt_err.clone());
+                return Err(adopt_err);
+              }
               let page = match page {
                 Some(page) => page,
                 None => create_ready_page(&ctx, backend).await?,
@@ -360,6 +424,9 @@ impl TestBrowserResources {
               };
               return Ok(page);
             }
+            self.dispose_mocks().await;
+            self.discard_tracing(&ctx).await;
+            close_test_context(&ctx).await;
             *state = TestBrowserState::Failed(err.clone());
             Err(err)
           },
@@ -370,6 +437,7 @@ impl TestBrowserResources {
 
   pub(super) async fn close(&self) {
     let mut state = self.state.lock().await;
+    self.dispose_mocks().await;
     match std::mem::replace(&mut *state, TestBrowserState::Empty) {
       TestBrowserState::Context(ctx) => {
         self.discard_tracing(&ctx).await;

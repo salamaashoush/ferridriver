@@ -712,12 +712,14 @@ pub struct WebMcpCallParams {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MockToolAction {
-  /// Load declarative `ferrimock` YAML mocks (REST, GraphQL, AI/LLM, MCP, SSE) onto the session context.
+  /// Load declarative `ferrimock` YAML mocks (REST, GraphQL, WebSocket, AI/LLM, MCP, SSE) onto the session context.
   LoadYaml,
   /// Load declarative `ferrimock` JSON mocks onto the session context.
   LoadJson,
   /// Load host-scoped HAR 1.2 replay mocks onto the session context.
   LoadHar,
+  /// Load declarative `ferrimock` mocks from a directory or single file (`.yaml`, `.yml`, `.json`, `.har`, `.har.gz`, `.har.zip`, `.graphql`, `.gql`).
+  LoadPath,
   /// Clear and unmount the active mock router on the session context.
   Clear,
   /// Return hit/miss/error/patch/canary statistics for the session mock router.
@@ -759,10 +761,15 @@ pub enum MockVerifyMode {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct MockParams {
   #[schemars(
-    description = "Mock action: 'load_yaml', 'load_json', 'load_har', 'clear', 'stats', 'coverage', 'unmatched', or 'verify'."
+    description = "Mock action: 'load_path', 'load_yaml', 'load_json', 'load_har', 'clear', 'stats', 'coverage', 'unmatched', or 'verify'."
   )]
   pub action: MockToolAction,
-  #[schemars(description = "For load_yaml: declarative ferrimock YAML string (REST, GraphQL, ai:, mcp:, sse:).")]
+  #[schemars(
+    description = "For load_path: path to a ferrimock directory (e.g. './mocks') or single file (.yaml, .yml, .json, .har, .har.gz, .har.zip, .graphql, .gql)."
+  )]
+  #[serde(default)]
+  pub path: Option<String>,
+  #[schemars(description = "For load_yaml: declarative ferrimock YAML string (REST, GraphQL, ws:, ai:, mcp:, sse:).")]
   #[serde(default)]
   pub yaml: Option<String>,
   #[schemars(description = "For load_json: declarative ferrimock JSON string.")]
@@ -772,8 +779,16 @@ pub struct MockParams {
   #[serde(default)]
   pub har: Option<String>,
   #[schemars(
-    description = "Fallback when no mock matches: 'continue' (default), 'abort', or 'status'."
+    description = "For load_*: optional URL glob pre-filter (e.g. '**/api/**') applied at the browser interception layer so non-matching traffic bypasses interception."
   )]
+  #[serde(default)]
+  pub url: Option<String>,
+  #[schemars(
+    description = "For load_har / load_path (HAR files): replay recorded HAR entry latencies as delays (default: true)."
+  )]
+  #[serde(default)]
+  pub preserve_latency: Option<bool>,
+  #[schemars(description = "Fallback when no mock matches: 'continue' (default), 'abort', or 'status'.")]
   #[serde(default)]
   pub not_found: Option<MockNotFoundMode>,
   #[schemars(description = "HTTP status code used when not_found='status' (default: 404).")]

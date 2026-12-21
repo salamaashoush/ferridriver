@@ -144,6 +144,31 @@ impl Page {
       .map_err(crate::error::to_napi)
   }
 
+  /// Mount an in-process `ferrimock`-backed mock router on this page.
+  ///
+  /// Reuses the exact same declarative mock files and directories as
+  /// `ferrimock mock serve` and `ferrimock proxy` (YAML, JSON, HAR, GraphQL
+  /// schemas, worlds, state machines, AI/MCP/SSE/WebSocket mocks) with zero
+  /// per-request FFI overhead.
+  #[napi(ts_return_type = "Promise<MockRouteHandle>")]
+  pub fn route_mock(
+    &self,
+    env: napi::Env,
+    options: Option<crate::mock::RouteMockOptions>,
+  ) -> Result<napi::bindgen_prelude::AsyncBlock<crate::mock::MockRouteHandle>> {
+    let parsed = crate::mock::parse_route_mock_options(options)?;
+    let inner = Arc::clone(&self.inner);
+    napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
+      let router = crate::mock::build_mock_router(parsed).await?;
+      let disposable = inner
+        .route_mock(Arc::clone(&router))
+        .await
+        .map_err(crate::error::to_napi)?;
+      Ok(crate::mock::MockRouteHandle::new(router, disposable))
+    })
+    .build(&env)
+  }
+
   /// `page.addLocatorHandler(locator, handler, options?: { times?, noWaitAfter? })`.
   /// Registers `handler` to run whenever `locator` becomes visible during an
   /// actionability wait, dismissing overlays/modals that block actions.

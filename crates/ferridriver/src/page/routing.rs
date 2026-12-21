@@ -69,23 +69,42 @@ impl Page {
   }
 
   /// Mount an in-process `ferrimock`-backed [`crate::mock::MockRouter`] on this
-  /// page (supporting fast sync matching, `PatchUpstream` via `route.fetch()`,
-  /// and optional [`crate::canaries::CanaryOverlay`]).
+  /// page (supporting fast sync matching, browser-level `url_filter`,
+  /// `PatchUpstream` via `route.fetch()`, declarative WebSocket mocks when
+  /// present, and optional [`crate::canaries::CanaryOverlay`]).
   ///
   /// Returns a [`crate::disposable::Disposable`] that unregisters the mock
-  /// route when disposed.
+  /// route (and deactivates any mounted WebSocket mock handler) when disposed.
   ///
   /// # Errors
   ///
   /// Returns an error if route interception cannot be installed on this page.
-  pub async fn route_mock(&self, router: Arc<crate::mock::MockRouter>) -> Result<crate::disposable::Disposable> {
-    self
-      .route(
-        crate::url_matcher::UrlMatcher::any(),
-        router.into_route_handler(),
-        None,
-      )
+  pub async fn route_mock(
+    self: &Arc<Self>,
+    router: Arc<crate::mock::MockRouter>,
+  ) -> Result<crate::disposable::Disposable> {
+    let matcher = router
+      .url_filter()
+      .cloned()
+      .unwrap_or_else(crate::url_matcher::UrlMatcher::any);
+    let http_disp = self
+      .route(matcher.clone(), Arc::clone(&router).into_route_handler(), None)
+      .await?;
+    if !router.has_ws_mocks() {
+      return Ok(http_disp);
+    }
+    let ws_active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    if let Err(err) = self
+      .route_web_socket(matcher, router.into_ws_handler(Arc::clone(&ws_active)))
       .await
+    {
+      let _ = http_disp.dispose().await;
+      return Err(err);
+    }
+    Ok(crate::disposable::Disposable::new(move || async move {
+      ws_active.store(false, std::sync::atomic::Ordering::Release);
+      http_disp.dispose().await
+    }))
   }
 
   /// Playwright: `page.routeFromHAR(har, options?)`. Replay recorded

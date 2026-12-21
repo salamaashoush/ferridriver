@@ -494,6 +494,7 @@ pub use command_spec::{CommandOutput, CommandRun, CommandSpec, ResolvedCommand, 
 pub use extension_manifest::{ExtensionManifest, ExtensionProvides, ExtensionRequires};
 pub use navigation::NavigationPolicyConfig;
 pub use secrets::{ScopedSecretConfig, SecretsConfig};
+pub use test::{MockNotFoundConfig, MocksConfig};
 pub use web_bot_auth::WebBotAuthFileConfig;
 
 impl FerridriverConfig {
@@ -667,11 +668,19 @@ impl FerridriverConfig {
       .browser
       .validate()
       .map_err(|e| anyhow::anyhow!("[test.browser]: {e}"))?;
+    if let Some(mocks) = &self.test.mocks {
+      mocks.validate().map_err(|e| anyhow::anyhow!("[test.mocks]: {e}"))?;
+    }
     for project in &self.test.projects {
       if let Some(browser) = &project.browser {
         browser
           .validate()
           .map_err(|e| anyhow::anyhow!("[test] project '{}': {e}", project.name))?;
+      }
+      if let Some(mocks) = &project.mocks {
+        mocks
+          .validate()
+          .map_err(|e| anyhow::anyhow!("[test] project '{}' mocks: {e}", project.name))?;
       }
     }
     self.web_bot_auth.validate()?;

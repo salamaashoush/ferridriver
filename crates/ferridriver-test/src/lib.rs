@@ -24,6 +24,10 @@
 //! }
 //! ```
 
+// Deep async worker/runner futures exceed rustc's default 128-step `Send`
+// trait-solver recursion limit under `#[cfg(test)]`.
+#![recursion_limit = "256"]
+
 /// Result type for `#[fixture]` bodies and other test helpers: a
 /// `std::result::Result` whose error is [`TestFailure`].
 pub type Result<T> = std::result::Result<T, model::TestFailure>;
@@ -50,6 +54,7 @@ pub mod interactive;
 pub mod listing;
 pub mod locks;
 pub mod logging;
+pub mod mocks;
 pub mod model;
 pub mod reporter;
 pub mod runner;

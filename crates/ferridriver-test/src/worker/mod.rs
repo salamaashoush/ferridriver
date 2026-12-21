@@ -735,6 +735,7 @@ impl Worker {
         Arc::clone(&self.pool),
         false,
         self.heal_hook.clone(),
+        self.config.resolved_mocks(),
       ));
       // Use `child_overlay` so suite-specific browser/context/page stay local
       // to the suite while custom worker fixtures delegate to `custom_pool`
@@ -940,6 +941,7 @@ impl Worker {
       Arc::clone(&self.pool),
       test.fixture_requests.iter().any(|f| f == "page"),
       self.heal_hook.clone(),
+      self.config.resolved_mocks(),
     ));
     let test_pool = custom_pool.child_with_defs(build_test_fixture_defs(&resources), FixtureScope::Test);
     test_pool.inject("test_info", Arc::clone(&test_info));

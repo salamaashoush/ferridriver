@@ -25,7 +25,238 @@ pub use project::*;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+// ── Declarative mocks config ────────────────────────────────────────────────
+
+/// Action taken by declarative `[test.mocks]` when no `ferrimock` rule matches
+/// an intercepted request.
+///
+/// Accepts:
+/// - String shorthands: `"continue"`, `"abort"`, or an HTTP status string (`"404"`)
+/// - Integer HTTP status code: `404`
+/// - Table form: `{ status = 404, body = "not found" }`,
+///   `{ mode = "abort", reason = "connectionrefused" }`, or `{ mode = "continue" }`
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum MockNotFoundConfig {
+  /// Fall back to the next route handler or live network (default).
+  #[default]
+  Continue,
+  /// Abort the unmatched request with an optional CDP error reason.
+  Abort { reason: Option<String> },
+  /// Fulfill the unmatched request with an HTTP status code and optional body.
+  Status { status: i32, body: Option<String> },
+}
+
+impl MockNotFoundConfig {
+  /// Convert into the runtime [`ferridriver::mock::MockNotFound`] policy.
+  #[must_use]
+  pub fn to_mock_not_found(&self) -> ferridriver::mock::MockNotFound {
+    match self {
+      Self::Continue => ferridriver::mock::MockNotFound::Continue,
+      Self::Abort { reason } => ferridriver::mock::MockNotFound::Abort { reason: reason.clone() },
+      Self::Status { status, body } => ferridriver::mock::MockNotFound::Status {
+        status: *status,
+        body: body.clone(),
+      },
+    }
+  }
+}
+
+impl Serialize for MockNotFoundConfig {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap as _;
+    match self {
+      Self::Continue => serializer.serialize_str("continue"),
+      Self::Abort { reason: None } => serializer.serialize_str("abort"),
+      Self::Abort { reason: Some(reason) } => {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("mode", "abort")?;
+        map.serialize_entry("reason", reason)?;
+        map.end()
+      },
+      Self::Status { status, body } => {
+        let len = if body.is_some() { 2 } else { 1 };
+        let mut map = serializer.serialize_map(Some(len))?;
+        map.serialize_entry("status", status)?;
+        if let Some(body) = body {
+          map.serialize_entry("body", body)?;
+        }
+        map.end()
+      },
+    }
+  }
+}
+
+impl<'de> Deserialize<'de> for MockNotFoundConfig {
+  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    use serde::de::Error as _;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct TableRepr {
+      mode: Option<String>,
+      reason: Option<String>,
+      status: Option<i32>,
+      body: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+      Str(String),
+      Code(i32),
+      Table(TableRepr),
+    }
+
+    match Repr::deserialize(deserializer)? {
+      Repr::Str(s) => match s.trim() {
+        "continue" => Ok(Self::Continue),
+        "abort" => Ok(Self::Abort { reason: None }),
+        other => match other.parse::<i32>() {
+          Ok(status) if (100..=599).contains(&status) => Ok(Self::Status { status, body: None }),
+          _ => Err(D::Error::custom(format!(
+            "invalid notFound value '{other}': expected \"continue\", \"abort\", an HTTP status code, or {{ status, body? }}"
+          ))),
+        },
+      },
+      Repr::Code(status) => {
+        if (100..=599).contains(&status) {
+          Ok(Self::Status { status, body: None })
+        } else {
+          Err(D::Error::custom(format!(
+            "invalid notFound HTTP status code {status}: expected 100..=599"
+          )))
+        }
+      },
+      Repr::Table(t) => match t.mode.as_deref() {
+        Some("continue") => {
+          if t.reason.is_some() || t.status.is_some() || t.body.is_some() {
+            return Err(D::Error::custom(
+              "notFound with mode = \"continue\" does not accept reason, status, or body",
+            ));
+          }
+          Ok(Self::Continue)
+        },
+        Some("abort") => {
+          if t.status.is_some() || t.body.is_some() {
+            return Err(D::Error::custom(
+              "notFound with mode = \"abort\" does not accept status or body",
+            ));
+          }
+          Ok(Self::Abort { reason: t.reason })
+        },
+        Some("status") | None => {
+          let Some(status) = t.status else {
+            return Err(D::Error::custom(
+              "notFound table must specify `status` (or `mode = \"continue\" | \"abort\"`)",
+            ));
+          };
+          if t.reason.is_some() {
+            return Err(D::Error::custom("notFound with `status` does not accept `reason`"));
+          }
+          if !(100..=599).contains(&status) {
+            return Err(D::Error::custom(format!(
+              "invalid notFound HTTP status code {status}: expected 100..=599"
+            )));
+          }
+          Ok(Self::Status { status, body: t.body })
+        },
+        Some(other) => Err(D::Error::custom(format!(
+          "invalid notFound mode '{other}': expected \"continue\", \"abort\", or \"status\""
+        ))),
+      },
+    }
+  }
+}
+
+/// Declarative in-process `ferrimock` configuration (`[test.mocks]` or
+/// per-project `[[test.projects]]` overrides).
+///
+/// Reuses `ferrimock` directories and files (`.yaml`, `.yml`, `.json`, `.har`,
+/// `.har.gz`, `.har.zip`, including `world:`, `machines:`, `ws:`, `mcp:`,
+/// `ai:`) mounted onto every test's browser context with zero per-test
+/// boilerplate.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MocksConfig {
+  /// Path to a `ferrimock` directory of declarative mock/HAR/schema files (e.g. `./mocks`).
+  pub dir: Option<PathBuf>,
+  /// List of declarative mock files or HAR archives (`.yaml`, `.yml`, `.json`,
+  /// `.har`, `.har.gz`, `.har.zip`).
+  pub files: Vec<PathBuf>,
+  /// Optional glob URL pre-filter (e.g. `"**/api/**"`). Non-matching requests
+  /// bypass browser interception completely.
+  pub url: Option<String>,
+  /// Action taken when no mock matches an intercepted request. Defaults to
+  /// `"continue"` (fall through to the next route handler or real network).
+  pub not_found: Option<MockNotFoundConfig>,
+  /// Optional HAR recorded latency replay toggle. `None` uses `ferrimock`'s default.
+  pub preserve_latency: Option<bool>,
+  /// Record unmatched requests for diagnostics (`false` by default).
+  pub track_unmatched: bool,
+}
+
+impl MocksConfig {
+  /// Returns `true` when neither `dir` nor any `files` are configured.
+  #[must_use]
+  pub fn is_empty(&self) -> bool {
+    self.dir.is_none() && self.files.is_empty()
+  }
+
+  /// Validate fields whose constraints cannot be expressed solely by types.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if `url` is empty or not a valid glob, or if `not_found`
+  /// carries an HTTP status code outside `100..=599`.
+  pub fn validate(&self) -> Result<(), String> {
+    if let Some(raw_url) = self.url.as_deref() {
+      let glob = raw_url.trim();
+      if glob.is_empty() {
+        return Err("`url` glob filter must not be empty".to_string());
+      }
+      ferridriver::UrlMatcher::glob(glob).map_err(|e| format!("invalid `url` glob '{glob}': {e}"))?;
+    }
+    if let Some(MockNotFoundConfig::Status { status, .. }) = &self.not_found
+      && !(100..=599).contains(status)
+    {
+      return Err(format!(
+        "invalid `notFound` HTTP status code {status}: expected 100..=599"
+      ));
+    }
+    Ok(())
+  }
+
+  /// Return a copy with relative `dir` and `files` resolved against `base_dir`
+  /// when present. Already-absolute paths are preserved unchanged.
+  #[must_use]
+  pub fn resolved_against(&self, base_dir: Option<&Path>) -> Self {
+    let mut resolved = self.clone();
+    if let Some(base) = base_dir {
+      resolved.dir = resolved.dir.map(|p| resolve_mock_path(base, &p));
+      resolved.files = resolved
+        .files
+        .into_iter()
+        .map(|p| resolve_mock_path(base, &p))
+        .collect();
+    }
+    resolved
+  }
+}
+
+fn resolve_mock_path(base: &Path, path: &Path) -> PathBuf {
+  if let Some(raw) = path.to_str()
+    && raw.starts_with('~')
+  {
+    return PathBuf::from(shellexpand::tilde(raw).into_owned());
+  }
+  if path.as_os_str().is_empty() || path.is_absolute() || path.has_root() {
+    path.to_path_buf()
+  } else {
+    crate::layer::normalize_path(&base.join(path))
+  }
+}
 
 // ── Test config ─────────────────────────────────────────────────────────────
 
@@ -243,6 +474,9 @@ pub struct TestConfig {
   /// element moved from a timer that fires less often than every 8ms.
   #[serde(default)]
   pub stable_check: StableCheck,
+  /// Declarative in-process `ferrimock` mocks mounted onto every test context.
+  #[serde(default)]
+  pub mocks: Option<MocksConfig>,
   /// `[secrets]`, resolved to `(name, value)` pairs by the CLI. Each value
   /// is replaced by `<secret>NAME</secret>` in the traces, the JSON report
   /// and the error context the run writes. Never read from or written to
@@ -326,6 +560,7 @@ impl Default for TestConfig {
       context_prewarm: 0,
       stable_check: StableCheck::default(),
       context_reuse: false,
+      mocks: None,
       secrets: Vec::new(),
     }
   }
@@ -386,6 +621,20 @@ impl TestConfig {
       expect.timeout = Some(self.expect_timeout);
     }
     expect
+  }
+
+  /// Effective declarative mock configuration with relative `dir`/`files`
+  /// paths resolved against [`Self::config_dir`] when present.
+  ///
+  /// Returns `None` when no mocks are configured or when `mocks` has neither
+  /// `dir` nor any `files`.
+  #[must_use]
+  pub fn resolved_mocks(&self) -> Option<MocksConfig> {
+    self
+      .mocks
+      .as_ref()
+      .filter(|mocks| !mocks.is_empty())
+      .map(|mocks| mocks.resolved_against(self.config_dir.as_deref()))
   }
 
   /// Resolve the `use` keys Playwright spells there and ferridriver
@@ -512,6 +761,12 @@ impl TestConfig {
     }
     if let Some(ref project_use) = project.use_options {
       merge_context(&mut merged.browser.use_options, project_use);
+    }
+    if let Some(ref mocks) = project.mocks {
+      merged.mocks = Some(mocks.clone());
+    }
+    if let Some(ref mocks) = merged.mocks {
+      merged.mocks = Some(mocks.resolved_against(merged.config_dir.as_deref()));
     }
 
     merged.browser.apply_use_engine();

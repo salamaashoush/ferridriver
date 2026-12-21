@@ -44,6 +44,7 @@ mod install;
 mod js_handle;
 mod locator;
 mod macros;
+mod mock;
 mod network;
 mod page;
 mod route;

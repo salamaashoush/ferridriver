@@ -5,14 +5,15 @@
 //! are drained directly from the shared session `QuickJS` VM via
 //! [`ferrimock::scripting::drain_registered_mocks`] — zero second `QuickJS` VM!
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use ferridriver::mock::{Expected, MockNotFound, MockRouter};
+use ferridriver::mock::{Expected, HarLoadOptions, MockNotFound, MockRouter, UrlMatchingMode};
 use rquickjs::class::Trace;
 use rquickjs::function::Opt;
 use rquickjs::{Ctx, JsLifetime, Value};
 
-use crate::bindings::convert::{FerriResultCtxExt, json_to_js, throw_named};
+use crate::bindings::convert::{FerriResultCtxExt, json_to_js, readable, throw_named};
 
 /// Live handle returned by `page.routeMock(options?)` and
 /// `context.routeMock(options?)`.
@@ -130,18 +131,38 @@ impl MockRouteHandleJs {
   }
 }
 
-/// Synchronously prepared mock router plus declarative payloads to load
-/// asynchronously before mounting onto `Page` or `ContextRef`.
+/// Synchronously prepared mock router plus declarative payloads and on-disk
+/// mock sources to load asynchronously before mounting onto `Page` or
+/// `ContextRef`.
 pub(crate) struct PreparedMockRoute {
   router: MockRouter,
+  dir: Option<PathBuf>,
+  file: Option<PathBuf>,
+  files: Vec<PathBuf>,
+  path: Option<PathBuf>,
   yaml: Option<String>,
   json: Option<String>,
   har: Option<String>,
+  har_options: Option<HarLoadOptions>,
 }
 
 impl PreparedMockRoute {
-  /// Load any declarative `yaml`/`json`/`har` payloads into the router.
+  /// Load any declarative on-disk (`dir`/`path`/`file`/`files`) and inline
+  /// (`yaml`/`json`/`har`) mock sources into the router.
   pub(crate) async fn finalize(self) -> ferridriver::Result<Arc<MockRouter>> {
+    let har_opts = self.har_options.unwrap_or_default();
+    if let Some(dir) = self.dir {
+      self.router.load_directory(&dir).await?;
+    }
+    if let Some(path) = self.path {
+      self.router.load_path_with_har_options(&path, har_opts.clone()).await?;
+    }
+    if let Some(file) = self.file {
+      self.router.load_file_with_har_options(&file, har_opts.clone()).await?;
+    }
+    for entry in self.files {
+      self.router.load_path_with_har_options(&entry, har_opts.clone()).await?;
+    }
     if let Some(yaml) = self.yaml {
       self.router.load_yaml_str(&yaml).await?;
     }
@@ -149,7 +170,7 @@ impl PreparedMockRoute {
       self.router.load_json_str(&json).await?;
     }
     if let Some(har) = self.har {
-      self.router.load_har_str(&har).await?;
+      self.router.load_har_str_with_options(&har, har_opts).await?;
     }
     Ok(Arc::new(self.router))
   }
@@ -203,9 +224,15 @@ pub(crate) fn prepare_route_mock<'js>(
   first: &Opt<Value<'js>>,
   second: &Opt<Value<'js>>,
 ) -> rquickjs::Result<PreparedMockRoute> {
+  let mut dir: Option<PathBuf> = None;
+  let mut file: Option<PathBuf> = None;
+  let mut files: Vec<PathBuf> = Vec::new();
+  let mut path: Option<PathBuf> = None;
   let mut yaml: Option<String> = None;
   let mut json: Option<String> = None;
   let mut har: Option<String> = None;
+  let mut har_options: Option<HarLoadOptions> = None;
+  let mut url_filter: Option<ferridriver::url_matcher::UrlMatcher> = None;
   let mut not_found = MockNotFound::Continue;
   let mut track_unmatched = false;
   let mut drain_registered = true;
@@ -225,15 +252,26 @@ pub(crate) fn prepare_route_mock<'js>(
       ));
     }
     let Some(obj) = raw.as_object() else {
-      return Err(throw_named(
-        ctx,
-        "TypeError",
-        "routeMock options must be an object",
-      ));
+      return Err(throw_named(ctx, "TypeError", "routeMock options must be an object"));
     };
+    dir = parse_opt_readable_path(ctx, obj, "dir")?;
+    file = parse_opt_readable_path(ctx, obj, "file")?;
+    path = parse_opt_readable_path(ctx, obj, "path")?;
+    files = parse_opt_readable_paths(ctx, obj, "files")?;
     yaml = obj.get::<_, Option<String>>("yaml")?;
     json = obj.get::<_, Option<String>>("json")?;
     har = obj.get::<_, Option<String>>("har")?;
+
+    let url_val: Value<'js> = obj.get("url")?;
+    if !url_val.is_undefined() && !url_val.is_null() {
+      url_filter = Some(crate::bindings::page::url_value_to_matcher(ctx, &url_val)?);
+    }
+
+    let har_opts_val: Value<'js> = obj.get("harOptions")?;
+    if !har_opts_val.is_undefined() && !har_opts_val.is_null() {
+      har_options = Some(parse_har_load_options(ctx, &har_opts_val)?);
+    }
+
     if let Some(track) = obj.get::<_, Option<bool>>("trackUnmatched")? {
       track_unmatched = track;
     }
@@ -247,19 +285,141 @@ pub(crate) fn prepare_route_mock<'js>(
   }
 
   let guard = crate::bindings::net_policy::guard(crate::bindings::net_policy::realm_policy(ctx));
-  let router = MockRouter::new()
+  let mut router = MockRouter::new()
     .with_not_found(not_found)
     .with_unmatched_tracking(track_unmatched)
     .with_net_guard(guard);
+  if let Some(matcher) = url_filter {
+    router = router.with_url_filter(matcher);
+  }
 
-  if drain_registered
-    && let Some(vm_handle) = vm.or_else(|| ferrijs::vm_handle(ctx))
-  {
+  if drain_registered && let Some(vm_handle) = vm.or_else(|| ferrijs::vm_handle(ctx)) {
     ferrimock::scripting::drain_registered_mocks(ctx, vm_handle, router.registry())
       .map_err(|e| throw_named(ctx, "Error", format!("failed to drain ferrimock handlers: {e}")))?;
   }
 
-  Ok(PreparedMockRoute { router, yaml, json, har })
+  Ok(PreparedMockRoute {
+    router,
+    dir,
+    file,
+    files,
+    path,
+    yaml,
+    json,
+    har,
+    har_options,
+  })
+}
+
+fn parse_opt_readable_path<'js>(
+  ctx: &Ctx<'js>,
+  obj: &rquickjs::Object<'js>,
+  key: &str,
+) -> rquickjs::Result<Option<PathBuf>> {
+  let val: Value<'js> = obj.get(key)?;
+  if val.is_undefined() || val.is_null() {
+    return Ok(None);
+  }
+  let Some(s) = val.as_string() else {
+    return Err(throw_named(
+      ctx,
+      "TypeError",
+      format!("routeMock options.{key} must be a string"),
+    ));
+  };
+  let path = PathBuf::from(s.to_string()?);
+  readable(ctx, &path)?;
+  Ok(Some(path))
+}
+
+fn parse_opt_readable_paths<'js>(
+  ctx: &Ctx<'js>,
+  obj: &rquickjs::Object<'js>,
+  key: &str,
+) -> rquickjs::Result<Vec<PathBuf>> {
+  let val: Value<'js> = obj.get(key)?;
+  if val.is_undefined() || val.is_null() {
+    return Ok(Vec::new());
+  }
+  let Some(arr) = val.as_array() else {
+    return Err(throw_named(
+      ctx,
+      "TypeError",
+      format!("routeMock options.{key} must be an array of strings"),
+    ));
+  };
+  let mut paths = Vec::with_capacity(arr.len());
+  for item in arr.iter::<Value<'js>>() {
+    let item = item?;
+    let Some(s) = item.as_string() else {
+      return Err(throw_named(
+        ctx,
+        "TypeError",
+        format!("routeMock options.{key} entries must be strings"),
+      ));
+    };
+    let path = PathBuf::from(s.to_string()?);
+    readable(ctx, &path)?;
+    paths.push(path);
+  }
+  Ok(paths)
+}
+
+fn parse_har_load_options<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> rquickjs::Result<HarLoadOptions> {
+  if value.is_array() {
+    return Err(throw_named(
+      ctx,
+      "TypeError",
+      "routeMock options.harOptions must be a plain object",
+    ));
+  }
+  let Some(obj) = value.as_object() else {
+    return Err(throw_named(
+      ctx,
+      "TypeError",
+      "routeMock options.harOptions must be an object",
+    ));
+  };
+
+  let mut opts = HarLoadOptions::default();
+
+  let latency_val: Value<'js> = obj.get("preserveLatency")?;
+  if !latency_val.is_undefined() && !latency_val.is_null() {
+    let Some(preserve) = latency_val.as_bool() else {
+      return Err(throw_named(
+        ctx,
+        "TypeError",
+        "harOptions.preserveLatency must be a boolean",
+      ));
+    };
+    opts.preserve_latency = preserve;
+  }
+
+  let matching_val: Value<'js> = obj.get("urlMatching")?;
+  if !matching_val.is_undefined() && !matching_val.is_null() {
+    let Some(s) = matching_val.as_string() else {
+      return Err(throw_named(
+        ctx,
+        "TypeError",
+        "harOptions.urlMatching must be 'exact', 'hostScoped', or 'pathOnly'",
+      ));
+    };
+    let mode = s.to_string()?;
+    opts.url_matching = Some(match mode.as_str() {
+      "exact" | "fullOrigin" | "full_origin" => UrlMatchingMode::FullOrigin,
+      "hostScoped" | "host_scoped" => UrlMatchingMode::HostScoped,
+      "pathOnly" | "path_only" => UrlMatchingMode::PathOnly,
+      other => {
+        return Err(throw_named(
+          ctx,
+          "TypeError",
+          format!("invalid harOptions.urlMatching '{other}': expected 'exact', 'hostScoped', or 'pathOnly'"),
+        ));
+      },
+    });
+  }
+
+  Ok(opts)
 }
 
 fn parse_not_found<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> rquickjs::Result<MockNotFound> {
@@ -425,9 +585,7 @@ export default { registered: true };
     let bundle = crate::bundle::bundle_and_compile(std::slice::from_ref(&entry), tmp.path())
       .await
       .expect("bundle module importing ferrimock");
-    let run = session
-      .execute_module(&bundle, &[], RunOptions::default(), &ctx)
-      .await;
+    let run = session.execute_module(&bundle, &[], RunOptions::default(), &ctx).await;
     let Outcome::Ok { success } = run.result.outcome else {
       panic!("expected Ok outcome, got: {:?}", run.result.outcome);
     };
@@ -514,8 +672,14 @@ export default { registered: true };
     let mcp_json: serde_json::Value = serde_json::from_slice(&mcp_resp.body).expect("mcp json");
     assert_eq!(mcp_json["jsonrpc"], "2.0", "{mcp_json}");
     assert_eq!(mcp_json["id"], 7, "{mcp_json}");
-    assert_eq!(mcp_json["result"]["structuredContent"]["orderId"], "ORD-42", "{mcp_json}");
-    assert_eq!(mcp_json["result"]["structuredContent"]["status"], "shipped", "{mcp_json}");
+    assert_eq!(
+      mcp_json["result"]["structuredContent"]["orderId"], "ORD-42",
+      "{mcp_json}"
+    );
+    assert_eq!(
+      mcp_json["result"]["structuredContent"]["status"], "shipped",
+      "{mcp_json}"
+    );
 
     // 3. AI streaming mock (OpenAI SSE)
     let mut ai_headers = FxHashMap::default();
@@ -629,9 +793,7 @@ export default { surface, mockCount: handle.mockCount() };
     let bundle = crate::bundle::bundle_and_compile(std::slice::from_ref(&entry), tmp.path())
       .await
       .expect("bundle module");
-    let run = session
-      .execute_module(&bundle, &[], RunOptions::default(), &ctx)
-      .await;
+    let run = session.execute_module(&bundle, &[], RunOptions::default(), &ctx).await;
     let Outcome::Ok { success } = run.result.outcome else {
       panic!("expected Ok outcome, got: {:?}", run.result.outcome);
     };
@@ -695,6 +857,334 @@ export default { surface, mockCount: handle.mockCount() };
       guard.get("default:default").map_or(0, Vec::len)
     };
     assert_eq!(remaining, 0, "handle.dispose() must unregister the context route");
+
+    session.close().await.expect("close session");
+  }
+
+  fn sample_har_json(url: &str, body_text: &str, wait_ms: u64) -> String {
+    json!({
+      "log": {
+        "version": "1.2",
+        "creator": { "name": "ferridriver-test", "version": "1.0" },
+        "entries": [{
+          "startedDateTime": "2026-01-01T00:00:00.000Z",
+          "time": wait_ms,
+          "request": {
+            "method": "GET",
+            "url": url,
+            "httpVersion": "HTTP/1.1",
+            "cookies": [],
+            "headers": [],
+            "queryString": [],
+            "headersSize": -1,
+            "bodySize": 0
+          },
+          "response": {
+            "status": 200,
+            "statusText": "OK",
+            "httpVersion": "HTTP/1.1",
+            "cookies": [],
+            "headers": [{ "name": "content-type", "value": "application/json" }],
+            "content": {
+              "size": body_text.len(),
+              "mimeType": "application/json",
+              "text": body_text
+            },
+            "redirectURL": "",
+            "headersSize": -1,
+            "bodySize": body_text.len()
+          },
+          "cache": {},
+          "timings": { "send": 0, "wait": wait_ms, "receive": 0 }
+        }]
+      }
+    })
+    .to_string()
+  }
+
+  fn make_get_request(id: &str, url: &str) -> InterceptedRequest {
+    InterceptedRequest {
+      request_id: id.to_owned(),
+      url: url.to_owned(),
+      method: "GET".to_owned(),
+      headers: FxHashMap::default(),
+      post_data: None,
+      resource_type: "Fetch".to_owned(),
+    }
+  }
+
+  type SharedState = Arc<tokio::sync::RwLock<ferridriver::state::BrowserState>>;
+
+  async fn test_context_session(root: &std::path::Path) -> (SharedState, RunContext, Session) {
+    let state = ferridriver::state::BrowserState::with_plan(
+      ferridriver::state::ConnectMode::Launch,
+      ferridriver::options::LaunchPlan::default(),
+    )
+    .into_shared();
+    let browser_ctx =
+      Arc::new(ferridriver::context::ContextRef::new_async(Arc::clone(&state), "default".to_owned()).await);
+    let ctx = RunContext {
+      vars: Arc::new(InMemoryVars::new()),
+      script_root: root.to_path_buf(),
+      artifacts: None,
+      page: None,
+      browser_context: Some(browser_ctx),
+      request: None,
+      browser: None,
+      extensions: Vec::new(),
+      host: ExtensionHost::Script,
+      caps: ScriptCaps::default(),
+      session: Some("default:default".to_owned()),
+    };
+    let session = Session::create(ScriptEngineConfig::default(), &ctx)
+      .await
+      .expect("create session");
+    (state, ctx, session)
+  }
+
+  async fn mounted_route_chain(state: &SharedState) -> tokio::sync::RwLock<Vec<ferridriver::route::RegisteredRoute>> {
+    let reg = state.read().await.context_routes_handle();
+    let guard = reg.read().await;
+    tokio::sync::RwLock::new(guard.get("default:default").cloned().expect("mounted route"))
+  }
+
+  #[tokio::test]
+  async fn context_route_mock_loads_dir_and_files_with_url_prefilter() {
+    use ferridriver::route::run_route_chain;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mocks_dir = tmp.path().join("mocks");
+    tokio::fs::create_dir_all(&mocks_dir).await.expect("create mocks dir");
+    tokio::fs::write(
+      mocks_dir.join("users.yaml"),
+      r#"
+mocks:
+  - id: dir-users
+    match:
+      method: GET
+      url: /api/users
+    response:
+      status: 200
+      json: { source: "dir" }
+"#,
+    )
+    .await
+    .expect("write dir yaml");
+
+    let extra_json = tmp.path().join("orders.json");
+    tokio::fs::write(
+      &extra_json,
+      json!({
+        "mocks": [{
+          "id": "file-orders",
+          "match": { "method": "GET", "url": "/api/orders" },
+          "response": { "status": 200, "json": { "source": "files-json" } }
+        }]
+      })
+      .to_string(),
+    )
+    .await
+    .expect("write extra json");
+
+    let extra_har = tmp.path().join("profile.har");
+    tokio::fs::write(
+      &extra_har,
+      sample_har_json("https://api.test/api/profile", r#"{"source":"files-har"}"#, 0),
+    )
+    .await
+    .expect("write extra har");
+
+    let (state, ctx, session) = test_context_session(tmp.path()).await;
+    let args = [json!({
+      "dir": mocks_dir.to_string_lossy(),
+      "extraJson": extra_json.to_string_lossy(),
+      "extraHar": extra_har.to_string_lossy(),
+    })];
+    let mount = session
+      .execute(
+        r"
+          const [{ dir, extraJson, extraHar }] = args;
+          const handle = await context.routeMock({
+            dir,
+            files: [extraJson, extraHar],
+            url: '**/api/**',
+            notFound: { status: 404, body: 'missing' },
+          });
+          globalThis.__h = handle;
+          return { mockCount: handle.mockCount() };
+        ",
+        &args,
+        RunOptions::default(),
+        &ctx,
+      )
+      .await;
+    let Outcome::Ok { success } = mount.result.outcome else {
+      panic!("expected Ok mount outcome, got: {:?}", mount.result.outcome);
+    };
+    assert_eq!(success.value["mockCount"], 3);
+
+    let chain = mounted_route_chain(&state).await;
+
+    // Non-matching static asset bypasses interception completely (not turned into 404).
+    let asset = run_route_chain(
+      &chain,
+      make_get_request("req-asset", "https://app.test/assets/logo.png"),
+    )
+    .await;
+    assert!(
+      matches!(asset, RouteAction::Continue(_)),
+      "non-matching URL should bypass routeMock url filter, got {asset:?}"
+    );
+
+    // Matching URLs hit mocks loaded from `dir` and `files`.
+    for (id, url, expected_source) in [
+      ("req-dir", "https://app.test/api/users", "dir"),
+      ("req-json", "https://app.test/api/orders", "files-json"),
+      ("req-har", "https://api.test/api/profile", "files-har"),
+    ] {
+      let action = run_route_chain(&chain, make_get_request(id, url)).await;
+      let RouteAction::Fulfill(resp) = action else {
+        panic!("expected Fulfill for {url}, got {action:?}");
+      };
+      assert_eq!(resp.status, 200);
+      let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("json body");
+      assert_eq!(body["source"], expected_source, "url={url}");
+    }
+
+    // Matching `/api/` URL with no mock triggers `notFound: { status: 404 }`.
+    let miss = run_route_chain(&chain, make_get_request("req-miss", "https://app.test/api/unknown")).await;
+    let RouteAction::Fulfill(miss_resp) = miss else {
+      panic!("expected 404 Fulfill for unmatched /api/ URL, got {miss:?}");
+    };
+    assert_eq!(miss_resp.status, 404);
+
+    let inspect = session
+      .execute(
+        "const stats = globalThis.__h.stats(); await globalThis.__h.dispose(); return stats;",
+        &[],
+        RunOptions::default(),
+        &ctx,
+      )
+      .await;
+    let Outcome::Ok { success: stats_ok } = inspect.result.outcome else {
+      panic!("expected Ok stats outcome, got: {:?}", inspect.result.outcome);
+    };
+    assert_eq!(stats_ok.value["hits"], 3);
+    assert_eq!(stats_ok.value["misses"], 1);
+
+    session.close().await.expect("close session");
+  }
+
+  #[tokio::test]
+  async fn context_route_mock_har_options_and_regexp_url_prefilter() {
+    use ferridriver::route::run_route_chain;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let har_path = tmp.path().join("slow.har");
+    tokio::fs::write(
+      &har_path,
+      sample_har_json("https://origin-a.test/v1/items", r#"{"items":["a"]}"#, 3_000),
+    )
+    .await
+    .expect("write har");
+
+    let (state, ctx, session) = test_context_session(tmp.path()).await;
+    let args = [json!(har_path.to_string_lossy())];
+
+    // 1. `file` + RegExp `url` pre-filter + `harOptions: { preserveLatency: false, urlMatching: 'pathOnly' }`
+    let mount_path_only = session
+      .execute(
+        r"
+          globalThis.__h1 = await context.routeMock({
+            file: args[0],
+            url: /\/v1\//,
+            harOptions: { preserveLatency: false, urlMatching: 'pathOnly' },
+            notFound: { status: 404 },
+          });
+          return globalThis.__h1.mockCount();
+        ",
+        &args,
+        RunOptions::default(),
+        &ctx,
+      )
+      .await;
+    assert!(matches!(mount_path_only.result.outcome, Outcome::Ok { ref success } if success.value == json!(1)));
+
+    let chain_1 = mounted_route_chain(&state).await;
+    let skipped = run_route_chain(
+      &chain_1,
+      make_get_request("req-skip", "https://origin-b.test/static/app.js"),
+    )
+    .await;
+    assert!(matches!(skipped, RouteAction::Continue(_)));
+
+    let started = std::time::Instant::now();
+    let hit = run_route_chain(&chain_1, make_get_request("req-hit", "https://origin-b.test/v1/items")).await;
+    let elapsed = started.elapsed();
+    let RouteAction::Fulfill(resp) = hit else {
+      panic!("expected Fulfill under pathOnly, got {hit:?}");
+    };
+    assert_eq!(resp.status, 200);
+    assert!(
+      elapsed < std::time::Duration::from_secs(1),
+      "preserveLatency: false should skip recorded 3s delay (took {elapsed:?})"
+    );
+    assert_eq!(
+      serde_json::from_slice::<serde_json::Value>(&resp.body).expect("json body"),
+      json!({ "items": ["a"] })
+    );
+
+    // 2. `path` + `harOptions: { preserveLatency: false, urlMatching: 'exact' }` enforces scheme + host.
+    let mount_exact = session
+      .execute(
+        r"
+          await globalThis.__h1.dispose();
+          globalThis.__h2 = await context.routeMock({
+            path: args[0],
+            harOptions: { preserveLatency: false, urlMatching: 'exact' },
+            notFound: { status: 404 },
+          });
+          return globalThis.__h2.mockCount();
+        ",
+        &args,
+        RunOptions::default(),
+        &ctx,
+      )
+      .await;
+    assert!(matches!(mount_exact.result.outcome, Outcome::Ok { ref success } if success.value == json!(1)));
+
+    let chain_2 = mounted_route_chain(&state).await;
+    let exact_hit = run_route_chain(
+      &chain_2,
+      make_get_request("req-exact", "https://origin-a.test/v1/items"),
+    )
+    .await;
+    assert!(matches!(exact_hit, RouteAction::Fulfill(ref r) if r.status == 200));
+
+    let wrong_scheme = run_route_chain(&chain_2, make_get_request("req-http", "http://origin-a.test/v1/items")).await;
+    assert!(matches!(wrong_scheme, RouteAction::Fulfill(ref r) if r.status == 404));
+
+    // 3. Invalid `harOptions.urlMatching` rejects with TypeError.
+    let invalid = session
+      .execute(
+        r"
+          await globalThis.__h2.dispose();
+          try {
+            await context.routeMock({ harOptions: { urlMatching: 'bogus' } });
+            return { threw: false };
+          } catch (e) {
+            return { threw: true, name: e.name };
+          }
+        ",
+        &[],
+        RunOptions::default(),
+        &ctx,
+      )
+      .await;
+    assert!(matches!(
+      invalid.result.outcome,
+      Outcome::Ok { ref success } if success.value == json!({ "threw": true, "name": "TypeError" })
+    ));
 
     session.close().await.expect("close session");
   }

@@ -636,10 +636,11 @@ crate::bindings::macros::qjs_impl! {
   /// Mount an in-process `ferrimock`-backed mock router across every page
   /// (current and future) in this context.
   ///
-  /// Drains `http.*` / `graphql.*` handlers registered via `ferrimock` in the
-  /// shared `QuickJS` VM (unless `drainRegistered: false`) and loads optional
-  /// declarative `yaml`, `json`, or `har` strings. Returns a
-  /// [`crate::bindings::MockRouteHandleJs`].
+  /// Drains `http.*` / `graphql.*` / `mcp.*` / `ai.*` handlers registered via
+  /// `ferrimock` in the shared `QuickJS` VM (unless `drainRegistered: false`)
+  /// and loads optional declarative `dir`, `file`, `files`, `path`, `yaml`,
+  /// `json`, or `har` mock sources with optional `url` pre-filtering and
+  /// `harOptions`. Returns a [`crate::bindings::MockRouteHandleJs`].
   ///
   /// # Errors
   ///

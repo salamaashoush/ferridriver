@@ -1,8 +1,10 @@
 //! In-process `ferrimock` management MCP tool (`mock`), scoped per browser session/context.
 
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use ferridriver::mock::{Expected, MockNotFound, MockRouter};
+use ferridriver::mock::{Expected, HarLoadOptions, MockNotFound, MockRouter, UrlMatchingMode};
+use ferridriver::url_matcher::UrlMatcher;
 use rmcp::{ErrorData, handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_router};
 
 use crate::params::{MockNotFoundMode, MockParams, MockToolAction, MockVerifyMode};
@@ -12,14 +14,16 @@ use crate::server::McpServer;
 impl McpServer {
   #[tool(
     name = "mock",
-    title = "In-Process HTTP / AI / MCP Mock Router",
+    title = "In-Process HTTP / WS / AI / MCP Mock Router",
     description = "Manage in-process `ferrimock` mocks mounted directly on the active browser context (zero external server). \
-    Supports declarative REST, GraphQL, OpenAI/Anthropic/Gemini `ai:`, Streamable HTTP `mcp:`, `sse:`, and host-scoped HAR 1.2 replay. \
+    Supports declarative REST, GraphQL, WebSocket (`ws:`), OpenAI/Anthropic/Gemini `ai:`, Streamable HTTP `mcp:`, `sse:`, and host-scoped HAR 1.2 (`.har`/`.har.gz`/`.har.zip`) replay. \
     REQUIRED param `action`: \
+    `load_path` (pass `path` to a `ferrimock` directory or `.yaml`/`.yml`/`.json`/`.har`/`.har.gz`/`.har.zip`/`.graphql`/`.gql` file), \
     `load_yaml` (pass `yaml`), `load_json` (pass `json`), `load_har` (pass `har`), \
     `clear` (unmount and discard active mocks), `stats` (hit/miss/error/patch/canary counters), \
     `coverage` (per-mock hit coverage), `unmatched` (unmatched request log when `track_unmatched: true`), \
     `verify` (assert `mock_id` hit count with `expected` and `count`). \
+    Optional `url` glob pre-filter (e.g. `**/api/**`) skips non-matching browser traffic; optional `preserve_latency` toggles HAR delay replay. \
     Mocks loaded before `navigate` automatically intercept the first page load.",
     annotations(read_only_hint = false, open_world_hint = false)
   )]
@@ -49,6 +53,16 @@ impl McpServer {
             .filter(|text| !text.trim().is_empty())
             .ok_or_else(|| Self::err("mock(action='load_har') requires a non-empty `har` parameter"))?;
           self.mock_load(&s, &p, MockPayload::Har(har)).await
+        },
+        MockToolAction::LoadPath => {
+          let raw_path = p
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| Self::err("mock(action='load_path') requires a non-empty `path` parameter"))?;
+          let resolved = self.resolve_mock_path(raw_path)?;
+          self.mock_load(&s, &p, MockPayload::Path(&resolved)).await
         },
         MockToolAction::Clear => {
           let cleared = if let Some(prev) = self.state.take_mock_state(&s) {
@@ -150,6 +164,7 @@ enum MockPayload<'a> {
   Yaml(&'a str),
   Json(&'a str),
   Har(&'a str),
+  Path(&'a Path),
 }
 
 impl MockPayload<'_> {
@@ -158,6 +173,7 @@ impl MockPayload<'_> {
       Self::Yaml(_) => "load_yaml",
       Self::Json(_) => "load_json",
       Self::Har(_) => "load_har",
+      Self::Path(_) => "load_path",
     }
   }
 }
@@ -168,39 +184,136 @@ impl McpServer {
     Ok(self.ok_text(text))
   }
 
-  async fn mock_load(&self, session: &str, p: &MockParams, payload: MockPayload<'_>) -> Result<CallToolResult, ErrorData> {
+  fn mock_sandbox_roots(&self) -> Vec<PathBuf> {
+    let mut roots = Vec::with_capacity(2);
+    if let Some(dir) = self.artifacts_dir.as_ref() {
+      roots.push(dir.root().to_path_buf());
+    } else {
+      roots.push(self.config.artifacts_root());
+    }
+    if let Some(root) = self.script_root.as_ref() {
+      roots.push(root.clone());
+    } else {
+      roots.push(self.config.script_root());
+    }
+    roots
+  }
+
+  fn resolve_mock_path(&self, raw: &str) -> Result<PathBuf, ErrorData> {
+    let raw_path = Path::new(raw);
+    if !self.config.strict_sandbox() {
+      return Ok(raw_path.to_path_buf());
+    }
+    if raw_path.components().any(|c| matches!(c, Component::ParentDir)) {
+      return Err(Self::err(format!(
+        "mock(action='load_path') path '{raw}' rejected in strict sandbox: parent directory ('..') traversal is not allowed"
+      )));
+    }
+    let canonical_roots: Vec<(PathBuf, PathBuf)> = self
+      .mock_sandbox_roots()
+      .into_iter()
+      .filter_map(|root| std::fs::canonicalize(&root).ok().map(|canon| (root, canon)))
+      .collect();
+    if canonical_roots.is_empty() {
+      return Err(Self::err(
+        "mock(action='load_path') rejected in strict sandbox: no readable artifacts_root or script_root is available",
+      ));
+    }
+    let candidate = if raw_path.is_absolute() {
+      let within_declared = canonical_roots
+        .iter()
+        .any(|(orig, canon)| raw_path.starts_with(orig) || raw_path.starts_with(canon));
+      if !within_declared {
+        return Err(Self::err(format!(
+          "mock(action='load_path') path '{raw}' rejected in strict sandbox: absolute paths outside artifacts_root/script_root are not allowed"
+        )));
+      }
+      raw_path.to_path_buf()
+    } else {
+      canonical_roots
+        .iter()
+        .map(|(_, canon)| canon.join(raw_path))
+        .find(|p| p.exists())
+        .ok_or_else(|| {
+          Self::err(format!(
+            "mock(action='load_path') path '{raw}' not found inside artifacts_root or script_root"
+          ))
+        })?
+    };
+    let resolved = std::fs::canonicalize(&candidate)
+      .map_err(|e| Self::err(format!("mock(action='load_path') path '{raw}': {e}")))?;
+    if !canonical_roots.iter().any(|(_, canon)| resolved.starts_with(canon)) {
+      return Err(Self::err(format!(
+        "mock(action='load_path') path '{raw}' rejected in strict sandbox: resolved path escapes artifacts_root/script_root"
+      )));
+    }
+    Ok(resolved)
+  }
+
+  async fn mock_load(
+    &self,
+    session: &str,
+    p: &MockParams,
+    payload: MockPayload<'_>,
+  ) -> Result<CallToolResult, ErrorData> {
+    let url_filter = match p.url.as_deref() {
+      Some(raw) => {
+        let glob = raw.trim();
+        if glob.is_empty() {
+          return Err(Self::err("`url` filter must not be empty"));
+        }
+        Some(UrlMatcher::glob(glob).map_err(|e| Self::err(format!("invalid `url` glob '{glob}': {e}")))?)
+      },
+      None => None,
+    };
+
     let replace = p.replace.unwrap_or(false);
     let existing = (!replace).then(|| self.state.mock_router(session)).flatten();
 
-    // Reuse the mounted router in place when not replacing and `not_found` was not changed.
-    let (router, needs_mount) = match (existing, p.not_found) {
-      (Some(router), None) => {
+    // Reuse the mounted router in place when not replacing and neither `not_found` nor `url` changed.
+    let (router, needs_mount) = match (existing, p.not_found, url_filter) {
+      (Some(router), None, None) => {
         if let Some(track) = p.track_unmatched {
           router.set_track_unmatched(track);
         }
         (router, false)
       },
-      (Some(router), Some(_)) => {
-        let mut rebuilt = MockRouter::from_registry(router.registry().clone())
-          .with_not_found(build_not_found(p));
+      (Some(router), _, new_filter) => {
+        let mut rebuilt = MockRouter::from_registry(router.registry().clone()).with_not_found(build_not_found(p));
         let track = p.track_unmatched.unwrap_or_else(|| router.matcher().tracks_unmatched());
         rebuilt = rebuilt.with_unmatched_tracking(track);
+        if let Some(matcher) = new_filter.or_else(|| router.url_filter().cloned()) {
+          rebuilt = rebuilt.with_url_filter(matcher);
+        }
         (Arc::new(rebuilt), true)
       },
-      (None, _) => {
-        let router = MockRouter::new()
+      (None, _, new_filter) => {
+        let mut router = MockRouter::new()
           .with_not_found(build_not_found(p))
           .with_unmatched_tracking(p.track_unmatched.unwrap_or(false));
+        if let Some(matcher) = new_filter {
+          router = router.with_url_filter(matcher);
+        }
         (Arc::new(router), true)
       },
     };
 
+    let had_ws_before = router.has_ws_mocks();
+    let har_options = build_har_options(p);
     let loaded = match payload {
       MockPayload::Yaml(yaml) => router.load_yaml_str(yaml).await.map_err(Self::err)?,
       MockPayload::Json(json) => router.load_json_str(json).await.map_err(Self::err)?,
-      MockPayload::Har(har) => router.load_har_str(har).await.map_err(Self::err)?,
+      MockPayload::Har(har) => router
+        .load_har_str_with_options(har, har_options)
+        .await
+        .map_err(Self::err)?,
+      MockPayload::Path(path) => router
+        .load_path_with_har_options(path, har_options)
+        .await
+        .map_err(Self::err)?,
     };
 
+    let needs_mount = needs_mount || (!had_ws_before && router.has_ws_mocks());
     if needs_mount {
       let ctx_ref = ferridriver::context::ContextRef::new_async(self.state.state_arc(), session.to_owned()).await;
       let disposable = ctx_ref.route_mock(Arc::clone(&router)).await.map_err(Self::err)?;
@@ -209,15 +322,32 @@ impl McpServer {
       }
     }
 
-    let out = serde_json::json!({
+    let mut out = serde_json::json!({
       "ok": true,
       "action": payload.action_name(),
       "session": session,
       "loaded": loaded,
       "total_mocks": router.mock_count(),
     });
+    if let Some(url) = p.url.as_deref().map(str::trim) {
+      out["url_filter"] = serde_json::Value::String(url.to_owned());
+    }
+    if router.has_ws_mocks() {
+      out["has_ws_mocks"] = serde_json::Value::Bool(true);
+    }
     self.ok_json(&out)
   }
+}
+
+fn build_har_options(p: &MockParams) -> HarLoadOptions {
+  let mut options = HarLoadOptions {
+    url_matching: Some(UrlMatchingMode::HostScoped),
+    ..HarLoadOptions::default()
+  };
+  if let Some(preserve_latency) = p.preserve_latency {
+    options.preserve_latency = preserve_latency;
+  }
+  options
 }
 
 fn build_not_found(p: &MockParams) -> MockNotFound {
@@ -287,9 +417,12 @@ mod tests {
       .expect("mock schema properties");
     for field in [
       "action",
+      "path",
       "yaml",
       "json",
       "har",
+      "url",
+      "preserve_latency",
       "not_found",
       "track_unmatched",
       "replace",
@@ -399,7 +532,12 @@ mocks:
       "expected": "never",
     }))
     .expect("verify never params");
-    let verify_never_json = parse_result_json(&server.mock(Parameters(verify_never_params)).await.expect("verify never ok"));
+    let verify_never_json = parse_result_json(
+      &server
+        .mock(Parameters(verify_never_params))
+        .await
+        .expect("verify never ok"),
+    );
     assert_eq!(verify_never_json["matched"], 0);
 
     let verify_fail_params: MockParams = serde_json::from_value(json!({
@@ -430,5 +568,153 @@ mocks:
     let stats_after: MockParams = serde_json::from_value(json!({ "action": "stats" })).expect("stats after");
     let stats_after_json = parse_result_json(&server.mock(Parameters(stats_after)).await.expect("stats after ok"));
     assert_eq!(stats_after_json["active"], false);
+  }
+
+  struct TempDirGuard(PathBuf);
+
+  impl TempDirGuard {
+    fn new(label: &str) -> Self {
+      use std::sync::atomic::{AtomicU64, Ordering};
+      static SEQ: AtomicU64 = AtomicU64::new(0);
+      let id = SEQ.fetch_add(1, Ordering::Relaxed);
+      let dir = std::env::temp_dir().join(format!("ferridriver-mcp-mock-{label}-{}-{id}", std::process::id()));
+      std::fs::create_dir_all(&dir).expect("create temp mock dir");
+      Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+      &self.0
+    }
+  }
+
+  impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_dir_all(&self.0);
+    }
+  }
+
+  #[tokio::test]
+  async fn mock_tool_load_path_file_and_directory_with_url_pre_filter() {
+    let tmp = TempDirGuard::new("load-path");
+    let yaml_file = tmp.path().join("api.yaml");
+    std::fs::write(
+      &yaml_file,
+      r#"
+mocks:
+  - id: api-users
+    match:
+      method: GET
+      url: /api/users
+    response:
+      status: 200
+      headers:
+        content-type: application/json
+      body: '{"users":["ada"]}'
+"#,
+    )
+    .expect("write api.yaml");
+
+    let server = McpServer::new(ConnectMode::Launch, BackendKind::CdpPipe);
+
+    // 1. Load single YAML file with browser-level `**/api/**` URL pre-filter and 404 fallback.
+    let file_params: MockParams = serde_json::from_value(json!({
+      "action": "load_path",
+      "path": yaml_file.to_string_lossy(),
+      "url": "**/api/**",
+      "not_found": "status",
+      "not_found_status": 404,
+      "preserve_latency": false,
+    }))
+    .expect("deserialize load_path file");
+    let file_res = server.mock(Parameters(file_params)).await.expect("load_path file ok");
+    let file_json = parse_result_json(&file_res);
+    assert_eq!(file_json["ok"], true);
+    assert_eq!(file_json["action"], "load_path");
+    assert_eq!(file_json["loaded"], 1);
+    assert_eq!(file_json["total_mocks"], 1);
+    assert_eq!(file_json["url_filter"], "**/api/**");
+
+    let entries = {
+      let state = server.state.read().await;
+      let reg = state.context_routes_handle();
+      let guard = reg.read().await;
+      guard.get("default:default").cloned().expect("mounted context route")
+    };
+    assert_eq!(entries.len(), 1);
+    let routes = tokio::sync::RwLock::new(entries);
+
+    // Non-matching static asset bypasses interception completely (Continue, not 404, and 0 misses).
+    let asset = run_route_chain(&routes, sample_request("GET", "https://app.demo.test/assets/app.js")).await;
+    assert!(
+      matches!(asset, RouteAction::Continue(_)),
+      "static asset outside url filter must bypass interception, got {asset:?}"
+    );
+    let stats_mid: MockParams = serde_json::from_value(json!({ "action": "stats" })).expect("stats");
+    let stats_mid_json = parse_result_json(&server.mock(Parameters(stats_mid)).await.expect("stats ok"));
+    assert_eq!(stats_mid_json["stats"]["hits"], 0);
+    assert_eq!(stats_mid_json["stats"]["misses"], 0);
+
+    // Matching `/api/users` is fulfilled by the loaded file mock.
+    let api_hit = run_route_chain(&routes, sample_request("GET", "https://app.demo.test/api/users")).await;
+    let RouteAction::Fulfill(resp) = api_hit else {
+      panic!("expected Fulfill for /api/users, got {api_hit:?}");
+    };
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, br#"{"users":["ada"]}"#);
+
+    // Matching `/api/missing` hits the mock router and returns the configured 404 fallback.
+    let api_miss = run_route_chain(&routes, sample_request("GET", "https://app.demo.test/api/missing")).await;
+    let RouteAction::Fulfill(miss_resp) = api_miss else {
+      panic!("expected 404 Fulfill for /api/missing, got {api_miss:?}");
+    };
+    assert_eq!(miss_resp.status, 404);
+
+    // 2. Add a second mock file and load the entire directory with `replace: true` and `url: "**/api/**"`.
+    std::fs::write(
+      tmp.path().join("orders.yaml"),
+      r#"
+mocks:
+  - id: api-orders
+    match:
+      method: GET
+      url: /api/orders
+    response:
+      status: 200
+      body: '{"orders":[1]}'
+"#,
+    )
+    .expect("write orders.yaml");
+
+    let dir_params: MockParams = serde_json::from_value(json!({
+      "action": "load_path",
+      "path": tmp.path().to_string_lossy(),
+      "url": "**/api/**",
+      "replace": true,
+    }))
+    .expect("deserialize load_path dir");
+    let dir_res = server.mock(Parameters(dir_params)).await.expect("load_path dir ok");
+    let dir_json = parse_result_json(&dir_res);
+    assert_eq!(dir_json["ok"], true);
+    assert_eq!(dir_json["action"], "load_path");
+    assert_eq!(dir_json["loaded"], 2);
+    assert_eq!(dir_json["total_mocks"], 2);
+
+    let dir_entries = {
+      let state = server.state.read().await;
+      let reg = state.context_routes_handle();
+      let guard = reg.read().await;
+      guard.get("default:default").cloned().expect("mounted context route")
+    };
+    assert_eq!(dir_entries.len(), 1);
+    let dir_routes = tokio::sync::RwLock::new(dir_entries);
+
+    let orders_hit = run_route_chain(&dir_routes, sample_request("GET", "https://app.demo.test/api/orders")).await;
+    let RouteAction::Fulfill(orders_resp) = orders_hit else {
+      panic!("expected Fulfill for /api/orders from directory load, got {orders_hit:?}");
+    };
+    assert_eq!(orders_resp.body, br#"{"orders":[1]}"#);
+
+    let static_skip = run_route_chain(&dir_routes, sample_request("GET", "https://app.demo.test/logo.png")).await;
+    assert!(matches!(static_skip, RouteAction::Continue(_)));
   }
 }
