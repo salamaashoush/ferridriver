@@ -234,8 +234,19 @@ impl TabState {
   /// The open pages of `context`, in the order `page(select)` indexes them.
   /// Empty when the context does not exist.
   pub async fn capture(state: &tokio::sync::RwLock<crate::state::BrowserState>, context: &str) -> Vec<Self> {
-    let Ok((pages, active)) = state.write().await.open_pages(context) else {
-      return Vec::new();
+    let (pages, active) = {
+      let state_r = state.read().await;
+      match state_r.open_pages_if_clean(context) {
+        Ok(Some(pair)) => pair,
+        Err(_) => return Vec::new(),
+        Ok(None) => {
+          drop(state_r);
+          let Ok(pair) = state.write().await.open_pages(context) else {
+            return Vec::new();
+          };
+          pair
+        },
+      }
     };
     capture_tab_states(pages, active).await
   }
@@ -245,11 +256,28 @@ impl TabState {
   ///
   /// [`Response::tabs`] omits `### Open tabs` for single-tab contexts, so
   /// callers that only render that section skip two browser RPCs per tool
-  /// call in the common single-tab case.
+  /// call in the common single-tab case, and avoid taking a global write lock
+  /// on `BrowserState` whenever no closed pages need pruning.
   pub async fn capture_if_not_single(
     state: &tokio::sync::RwLock<crate::state::BrowserState>,
     context: &str,
   ) -> Option<Vec<Self>> {
+    {
+      let state_r = state.read().await;
+      if state_r.is_single_open_page(context) {
+        return None;
+      }
+      match state_r.open_pages_if_clean(context) {
+        Ok(Some((pages, active))) => {
+          drop(state_r);
+          return Some(capture_tab_states(pages, active).await);
+        },
+        Err(_) => return Some(Vec::new()),
+        Ok(None) => {
+          // Closed pages exist and must be pruned under the write lock below.
+        },
+      }
+    }
     let Ok((pages, active)) = state.write().await.open_pages(context) else {
       return Some(Vec::new());
     };

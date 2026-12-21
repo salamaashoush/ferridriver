@@ -62,9 +62,9 @@ pub use bindings::{
 };
 pub use bundle::{
   BundleSourceMap, BundledSource, CompiledBundle, CompiledBundleExt, CompiledExtension, ExtensionSnapshot,
-  HostRegistrations, SourceMapper, bundle_and_compile, bundle_and_compile_named, bundle_source,
-  compile_and_extract_extensions, compile_bundled_source, eval_bundle, is_typescript_path, resolve_source,
-  source_is_es_module,
+  HostRegistrations, SourceMapper, bundle_and_compile, bundle_and_compile_confined, bundle_and_compile_named,
+  bundle_and_compile_named_confined, bundle_inline_source, bundle_source, compile_and_extract_extensions,
+  compile_bundled_source, eval_bundle, is_typescript_path, resolve_source, source_is_es_module,
 };
 pub use bytecode_cache::{
   BytecodeCacheConfig, BytecodeCacheStats, CachedPayload, ScriptBytecodeCache, ScriptCacheKey, default_runtime_tag,

@@ -1,25 +1,14 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use ferridriver::accessibility::{AccessibilityImpact, AccessibilityOptions};
+use ferridriver::accessibility::AccessibilityOptions;
 use ferridriver::audit::{AuditCategorySelection, AuditOptions};
 use ferridriver::audits::{AuditCategory, PageQualityOptions};
 use rmcp::{ErrorData, model::CallToolResult};
 
-use super::{OutputFormat, artifact_rel_path, json_pretty, ok_with_artifact, parse_preset};
-use crate::params::DiagnosticsParams;
+use super::{artifact_rel_path, json_pretty, ok_with_artifact};
+use crate::params::{AuditParams, DiagFormat};
 use crate::server::McpServer;
-
-fn parse_min_impact(raw: Option<&str>) -> Result<Option<AccessibilityImpact>, ErrorData> {
-  let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-    return Ok(None);
-  };
-  AccessibilityImpact::from_str_lossy(s).map(Some).ok_or_else(|| {
-    McpServer::err(format!(
-      "Invalid min_impact '{s}'. Expected one of: minor, moderate, serious, critical."
-    ))
-  })
-}
 
 fn parse_audit_categories(raw: Option<&[String]>) -> Result<Vec<AuditCategorySelection>, ErrorData> {
   let Some(items) = raw else {
@@ -70,13 +59,14 @@ fn parse_quality_categories(raw: Option<&[String]>) -> Result<Vec<AuditCategory>
 }
 
 impl McpServer {
-  /// `diagnostics(type: "audit")`: unified Lighthouse-style audit across
+  /// `audit(type: "audit")`: unified Lighthouse-style audit across
   /// Performance, Accessibility, Best Practices, SEO, and Security headers.
-  pub(crate) async fn diag_audit(&self, p: DiagnosticsParams) -> Result<CallToolResult, ErrorData> {
-    let format = OutputFormat::parse(p.format.as_deref())?;
-    let preset = parse_preset(p.preset.as_deref())?;
+  pub(crate) async fn diag_audit(&self, p: AuditParams) -> Result<CallToolResult, ErrorData> {
+    let format = p.format.unwrap_or_default();
+    let preset = p.preset.unwrap_or_default().into();
     let categories = parse_audit_categories(p.categories.as_deref())?;
-    let min_impact = parse_min_impact(p.min_impact.as_deref())?;
+    let min_impact = p.min_impact.map(Into::into);
+    let save = p.save.unwrap_or(false);
     let a11y_only = categories.len() == 1 && categories[0] == AuditCategorySelection::Accessibility;
 
     let opts = AuditOptions {
@@ -119,23 +109,38 @@ impl McpServer {
           self.state.set_last_trace(&s, Arc::new(perf.clone()));
         }
 
-        let json_payload = json_pretty(&report)?;
-        let rel = artifact_rel_path("audits", &s, "json");
-        let artifact = self
-          .persist_artifact(&rel, json_payload.as_bytes(), "application/json")
-          .await;
+        // Only serialize pretty JSON when actually needed (`format == Json` or `save == true`),
+        // and never serialize twice.
+        let json_payload = if format == DiagFormat::Json || save {
+          Some(json_pretty(&report)?)
+        } else {
+          None
+        };
+        let (save_rel, artifact) = if save {
+          let rel = artifact_rel_path("audits", &s, "json");
+          let bytes = json_payload.as_deref().unwrap_or("").as_bytes();
+          let link = self.persist_artifact(&rel, bytes, "application/json").await;
+          (Some(rel), link)
+        } else {
+          (None, None)
+        };
 
         match format {
-          OutputFormat::Json => Ok(ok_with_artifact(self, json_payload, artifact)),
-          OutputFormat::Markdown => {
+          DiagFormat::Json => {
+            let body = json_payload.unwrap_or_default();
+            Ok(ok_with_artifact(self, body, artifact))
+          },
+          DiagFormat::Markdown => {
             let mut body = report.to_markdown();
-            if artifact.is_some() {
+            if let Some(ref rel) = save_rel
+              && artifact.is_some()
+            {
               let _ = writeln!(body, "\nFull audit JSON: `artifact://{rel}`");
             }
             if report.performance.is_some() {
               let _ = writeln!(
                 body,
-                "Tip: Call `diagnostics(type=\"trace_insight\", insight=\"<Key>\")` (or `insight=\"waterfall\"`) to inspect full performance items."
+                "Tip: Call `inspect(type=\"trace_insight\", insight=\"<Key>\")` (or `insight=\"waterfall\"`) to inspect full performance items."
               );
             }
             Ok(ok_with_artifact(self, body, artifact))
@@ -145,10 +150,10 @@ impl McpServer {
       .await
   }
 
-  /// `diagnostics(type: "accessibility")`: axe-core audit with Lighthouse 0–100 score.
-  pub(crate) async fn diag_accessibility(&self, p: DiagnosticsParams) -> Result<CallToolResult, ErrorData> {
-    let format = OutputFormat::parse(p.format.as_deref())?;
-    let min_impact = parse_min_impact(p.min_impact.as_deref())?;
+  /// `audit(type: "accessibility")`: axe-core audit with Lighthouse 0–100 score.
+  pub(crate) async fn diag_accessibility(&self, p: AuditParams) -> Result<CallToolResult, ErrorData> {
+    let format = p.format.unwrap_or_default();
+    let min_impact = p.min_impact.map(Into::into);
     let max_nodes = p.limit.unwrap_or(5);
     let save = p.save.unwrap_or(false);
 
@@ -164,28 +169,31 @@ impl McpServer {
       .on_page(p.session.as_opt(), async |page, s| {
         let report = page.check_accessibility().options(opts).await.map_err(Self::err)?;
 
+        let json_payload = if format == DiagFormat::Json || save {
+          Some(json_pretty(&report)?)
+        } else {
+          None
+        };
         let artifact = if save {
-          let json_str = json_pretty(&report)?;
           let rel = artifact_rel_path("audits", &s, "a11y.json");
-          self
-            .persist_artifact(&rel, json_str.as_bytes(), "application/json")
-            .await
+          let bytes = json_payload.as_deref().unwrap_or("").as_bytes();
+          self.persist_artifact(&rel, bytes, "application/json").await
         } else {
           None
         };
 
         let body = match format {
-          OutputFormat::Json => json_pretty(&report)?,
-          OutputFormat::Markdown => report.to_markdown(max_nodes),
+          DiagFormat::Json => json_payload.unwrap_or_default(),
+          DiagFormat::Markdown => report.to_markdown(max_nodes),
         };
         Ok(ok_with_artifact(self, body, artifact))
       })
       .await
   }
 
-  /// `diagnostics(type: "page_quality")`: SEO, Best Practices, and Security header checks.
-  pub(crate) async fn diag_page_quality(&self, p: DiagnosticsParams) -> Result<CallToolResult, ErrorData> {
-    let format = OutputFormat::parse(p.format.as_deref())?;
+  /// `audit(type: "page_quality")`: SEO, Best Practices, and Security header checks.
+  pub(crate) async fn diag_page_quality(&self, p: AuditParams) -> Result<CallToolResult, ErrorData> {
+    let format = p.format.unwrap_or_default();
     let categories = parse_quality_categories(p.categories.as_deref())?;
     let max_items = p.limit.unwrap_or(5);
     let save = p.save.unwrap_or(false);
@@ -201,19 +209,22 @@ impl McpServer {
       .on_page(p.session.as_opt(), async |page, s| {
         let report = page.check_page_quality().options(opts).await.map_err(Self::err)?;
 
+        let json_payload = if format == DiagFormat::Json || save {
+          Some(json_pretty(&report)?)
+        } else {
+          None
+        };
         let artifact = if save {
-          let json_str = json_pretty(&report)?;
           let rel = artifact_rel_path("audits", &s, "quality.json");
-          self
-            .persist_artifact(&rel, json_str.as_bytes(), "application/json")
-            .await
+          let bytes = json_payload.as_deref().unwrap_or("").as_bytes();
+          self.persist_artifact(&rel, bytes, "application/json").await
         } else {
           None
         };
 
         let body = match format {
-          OutputFormat::Json => json_pretty(&report)?,
-          OutputFormat::Markdown => report.to_markdown(max_items),
+          DiagFormat::Json => json_payload.unwrap_or_default(),
+          DiagFormat::Markdown => report.to_markdown(max_items),
         };
         Ok(ok_with_artifact(self, body, artifact))
       })

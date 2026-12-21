@@ -454,10 +454,16 @@ impl ScopedSecretStore {
     out
   }
 
-  /// Whether the store holds no secrets.
+  /// Whether the store holds no static secrets.
   #[must_use]
   pub fn is_empty(&self) -> bool {
     self.entries.is_empty()
+  }
+
+  /// Whether the store currently has any active redactions (static or ephemeral).
+  #[must_use]
+  pub fn has_redactions(&self) -> bool {
+    !self.live_redactor.load().is_empty()
   }
 
   /// Number of configured secrets in the store.

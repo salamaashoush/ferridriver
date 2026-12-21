@@ -202,13 +202,13 @@ impl ScriptHost for SessionScriptHost {
     // read itself happens once the script is done.
     let left_on = run_context.page.clone();
     let context_ref = run_context.browser_context.clone();
-    // The output directory outlives this run, so its record has to be
-    // diffed to tell this run's outputs from every earlier run's.
-    let artifacts_before = self
+    // The output directory outlives this run, so record the monotonic cursor
+    // to tell this run's outputs from earlier runs in O(1) without cloning.
+    let artifacts_cursor = self
       .config
       .artifacts
       .as_ref()
-      .map_or_default(|artifacts| artifacts.written());
+      .map_or(0, |artifacts| artifacts.written_cursor());
 
     // `epoch` stays `None`: a session host owns exactly one browser for its
     // whole life, so the browser-swap rebuild the MCP server needs cannot
@@ -227,13 +227,10 @@ impl ScriptHost for SessionScriptHost {
     };
 
     if let (Some(budget), Some(artifacts)) = (self.config.engine.artifacts_budget, self.config.artifacts.as_ref()) {
-      let mine: std::collections::BTreeSet<_> = artifacts
-        .written()
-        .into_iter()
-        .filter(|path| !artifacts_before.contains(path))
-        .collect();
+      let (mine, _) = artifacts.written_since(artifacts_cursor);
       let evicted = budget.enforce(artifacts.root(), &mine).await;
       if evicted.files > 0 {
+        let _ = artifacts.prune_missing();
         tracing::info!(
           files = evicted.files,
           bytes = evicted.bytes,

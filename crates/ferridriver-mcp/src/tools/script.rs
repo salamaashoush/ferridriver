@@ -1,9 +1,9 @@
-//! Scripting tool — run `QuickJS` against the live session.
+//! Scripting tool — run `QuickJS` (JS/TS/ESM) against the live session.
 //!
-//! Each invocation gets a fresh `rquickjs` context (no state bleeds between
-//! calls). `vars` persists per session so scripts can share computed values
-//! across invocations. `fs` is Node's, and a relative `path` resolves
-//! against the configured `script_root`.
+//! Each session keeps a persistent `QuickJS` VM (`globalThis` and durable
+//! `vars` survive across calls; browser relaunch or timeout/OOM poison
+//! rebuilds the VM while preserving `vars`). `fs` is Node's, and a relative
+//! `path` resolves against the configured `script_root`.
 //!
 //! Args are passed as a positional array bound to the `args` global; they
 //! are never interpolated into the source string, which prevents prompt-
@@ -15,105 +15,105 @@ use ferridriver_script::RunOptions;
 use rmcp::{
   ErrorData,
   handler::server::wrapper::Parameters,
-  model::{CallToolResult, ContentBlock},
+  model::{CallToolResult, ContentBlock, Resource},
   tool, tool_router,
 };
 use serde::Deserialize;
 
+use crate::params::SessionParam;
 use crate::server::{McpServer, sess};
 
-// ── Parameter type ──────────────────────────────────────────────────────────
+// ── Parameter types ─────────────────────────────────────────────────────────
+
+/// Output language for echoing performed browser actions as reproducible test code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum CodeLanguage {
+  #[serde(alias = "typescript")]
+  Ts,
+  Rust,
+  Gherkin,
+}
+
+impl CodeLanguage {
+  #[must_use]
+  fn as_output_language(self) -> ferridriver_codegen::OutputLanguage {
+    match self {
+      Self::Ts => ferridriver_codegen::OutputLanguage::TypeScript,
+      Self::Rust => ferridriver_codegen::OutputLanguage::Rust,
+      Self::Gherkin => ferridriver_codegen::OutputLanguage::Gherkin,
+    }
+  }
+}
+
+/// Source language for inline `source`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ScriptLang {
+  #[serde(alias = "javascript")]
+  Js,
+  #[serde(alias = "typescript")]
+  Ts,
+}
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RunScriptParams {
   #[schemars(
-    description = "Inline JavaScript source to execute. Mutually exclusive with `path`. \
-    Runs inside an async IIFE so top-level `await` works; use `return <value>` to return a result. \
-    The script has access to these globals: \
-    `args` (array of bound parameters), \
-    `vars` (session-level string store: get/set/has/delete/keys), \
-    `console` (log/info/warn/error/debug — captured and returned), \
-    `fs` (Node's `node:fs`: readFileSync/writeFileSync/readdirSync/existsSync plus `promises`), \
-    `artifacts` (write/writeBytes/read/readBytes/list/exists/remove — dedicated output dir for \
-    screenshots, PDFs, traces; scoped to the configured artifacts_root), \
-    `secrets` (fill(selector, name) for origin-scoped blind secret injection and list() for \
-    configured secret metadata without values), \
-    `page` / `context` / `request` (live browser bindings). \
-    Do NOT interpolate caller-controlled data into this string; pass it via `args` instead."
+    description = "Inline JS/TS source (mutually exclusive with `path`). Plain JS runs in an async \
+    IIFE (`return <val>`); ES modules (`import`/`export`) or `lang: 'ts'` run as bundled modules \
+    (`export default <val>`). Pass caller-controlled data via `args`, never interpolated here."
   )]
   pub source: Option<String>,
 
+  #[schemars(description = "Language for inline `source`: 'js' (default) or 'ts' (TypeScript). Ignored for `path`.")]
+  #[serde(default)]
+  pub lang: Option<ScriptLang>,
+
   #[schemars(
-    description = "Path to a script file, relative to the configured script_root (or an absolute \
-    path in `standard` sandbox mode). Accepts `.js`/`.mjs` and `.ts`/`.tsx`/`.mts`/`.cts`. \
-    Mutually exclusive with `source`. Lets the LLM iterate on a saved script by editing the file \
-    and re-invoking `run_script` without re-sending the full source. A TypeScript file, or any \
-    file with top-level `import`/`export`, is bundled + transpiled and run as an ES module: \
-    top-level `await` works and the result is the module's `default` export (use `export default \
-    <value>`); a plain `.js` file keeps the `return <value>` convention. Imports are resolved off \
-    disk. Under `--sandbox strict`, paths outside `script_root`, `..` components, and symlinks \
-    escaping `script_root` are rejected. Error line numbers are remapped to the original source."
+    description = "Path to a `.js`/`.mjs`/`.ts`/`.tsx`/`.mts`/`.cts` file relative to `script_root` \
+    (or absolute in `standard` mode). Mutually exclusive with `source`. TS or ESM files bundle and \
+    return `export default <val>`; plain `.js` keeps `return <val>`. Strict sandbox confines paths \
+    and imports to `script_root`."
   )]
   pub path: Option<String>,
 
   #[schemars(
-    description = "Positional arguments made available inside the script as the `args` array. \
-    Values are bound, never interpolated into `source` — safe to contain arbitrary strings, \
-    objects, or arrays. Access with `args[0]`, `args[1]`, etc. Default: empty array."
+    description = "Positional JSON arguments bound to `args[0]`, `args[1]`, ... (never interpolated). Default: []."
   )]
   pub args: Option<Vec<serde_json::Value>>,
 
-  #[schemars(description = "Override the per-script wall-clock timeout, in milliseconds. \
-    Default is set by the server config (5 minutes). Cannot exceed the configured maximum.")]
+  #[schemars(description = "Per-script wall-clock timeout in ms (clamped to server configured max).")]
   pub timeout_ms: Option<u64>,
 
-  #[schemars(description = "Override the per-script memory quota, in megabytes. \
-    Default is set by the server config (256 MiB).")]
+  #[schemars(description = "Per-script memory quota in MiB (clamped to server configured max).")]
   pub memory_limit_mb: Option<u64>,
 
-  #[schemars(
-    description = "Session identifier (same format as other tools: 'instance:context'). \
-    Session-scoped `vars` persist across `run_script` calls with the same session. \
-    Default: 'default'."
-  )]
-  pub session: Option<String>,
+  #[serde(flatten)]
+  pub session: SessionParam,
 
-  #[schemars(
-    description = "Also return the source that reproduces every browser action this script \
-    performed, in `ts` (Playwright-shaped TypeScript), `rust` (a #[ferritest] body), or \
-    `gherkin` (feature steps). Use it to turn an exploratory run into a test: drive the app \
-    with run_script, keep the `code` array it returns. Omit to skip the work entirely."
-  )]
-  pub code_language: Option<String>,
+  #[schemars(description = "Echo performed browser actions as test code: 'ts', 'rust', or 'gherkin'. Omit to skip.")]
+  pub code_language: Option<CodeLanguage>,
 }
 
-/// `run_script`'s reply: the engine's result, plus the generated source when
-/// the caller asked for it.
-///
-/// A dedicated type (rather than adding a field to `ScriptResult`) keeps the
-/// engine's own result shape untouched while still letting the tool declare an
-/// accurate `outputSchema`.
+// `run_script`'s reply: the engine's result, plus optional generated code,
+// post-run page state, and open tabs. Kept distinct from `ScriptResult` so the
+// engine shape stays untouched while the tool declares an accurate outputSchema.
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct RunScriptOutput {
   #[serde(flatten)]
   pub result: ferridriver_script::ScriptResult,
-  /// One line per browser action, in call order. Empty unless
-  /// `code_language` was set.
+  // One line per browser action, in call order. Empty unless `code_language` was set.
   #[serde(skip_serializing_if = "Vec::is_empty")]
   pub code: Vec<String>,
-  /// The page the session is left on: its URL, title, and how many console
-  /// errors / warnings / uncaught exceptions the current document produced.
-  /// Absent only if the page could not be read.
+  // Page the session is left on (URL, title, console/page error counts). Absent on pure-compute runs.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub page: Option<PageStateOut>,
-  /// The session's open tabs, the current one marked; `page(select)` with a
-  /// tab's `index` switches to it. Absent when there is exactly one, the
-  /// page above.
+  // Session's open tabs when more than one is open; `page(select)` switches by `index`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub tabs: Option<Vec<TabOut>>,
 }
 
-/// One open tab of the session.
+// One open tab of the session.
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct TabOut {
   pub index: usize,
@@ -133,8 +133,7 @@ impl From<(usize, ferridriver::response::TabState)> for TabOut {
   }
 }
 
-/// [`ferridriver::response::PageState`] with a schema, so the tool's declared
-/// `outputSchema` describes the page section instead of an opaque object.
+// Schema-bearing mirror of `ferridriver::response::PageState`.
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PageStateOut {
@@ -157,19 +156,35 @@ impl From<ferridriver::response::PageState> for PageStateOut {
   }
 }
 
+enum PreparedScript {
+  Script(String),
+  Module {
+    source: String,
+    bundle: ferridriver_script::CompiledBundle,
+  },
+}
+
+impl PreparedScript {
+  fn source(&self) -> &str {
+    match self {
+      Self::Script(src) | Self::Module { source: src, .. } => src,
+    }
+  }
+}
+
 // ── Response sections ───────────────────────────────────────────────────────
 
 impl McpServer {
   /// Render a finished `run_script` as the titled sections an agent reads.
   ///
-  /// The JSON payload stays the machine contract; this is the same run said
-  /// once, briefly, in the order the reader needs it — what failed, what came
-  /// back, what reproduces it, where the browser now is.
+  /// The JSON payload travels via `structuredContent`; this is the compact
+  /// markdown summary in `content[0]` — what failed, what came back, what
+  /// reproduces it, and where the browser now is.
   fn run_script_sections(
     &self,
     result: &ferridriver_script::ScriptResult,
     code: &[String],
-    code_language: Option<&str>,
+    code_language: Option<CodeLanguage>,
     tabs: Option<&[ferridriver::response::TabState]>,
     page: Option<&ferridriver::response::PageState>,
   ) -> String {
@@ -192,7 +207,7 @@ impl McpServer {
       },
     }
     if let Some(language) = code_language {
-      response.code(code.to_vec(), ferridriver_codegen::OutputLanguage::parse_cli(language));
+      response.code(code.to_vec(), language.as_output_language());
     }
     if let Some(tabs) = tabs {
       response.tabs(tabs);
@@ -212,30 +227,20 @@ impl McpServer {
     name = "run_script",
     title = "Run Browser Script",
     annotations(read_only_hint = false, open_world_hint = true),
-    description = "Execute JavaScript in a QuickJS runtime against the current session. \
-    Provide `source` (inline JS) or `path` (a .js/.mjs file) — exactly one. \
-    Use `path` to iterate on a saved script: edit the file, re-invoke, no need to resend the body. \
-    Use this for imperative browser-automation logic that needs loops, conditionals, try/catch, \
-    or computed values. \
-    Globals available: `args` (bound parameters, never interpolated into source — prompt-injection safe), \
-    `vars` (session-level get/set/has/delete), `console.*` (captured with limits), \
-    `fs` (Node's `node:fs`, including `fs.promises`), \
-    `artifacts` (write/writeBytes/read/readBytes/list/exists/remove, dedicated output dir for \
-    screenshots / PDFs / traces; pair with `page.screenshot()` or `page.pdf()` to save bytes), \
-    `secrets` (blind origin-scoped `secrets.fill(selector, name)` and metadata-only `secrets.list()`), \
-    `page` / `context` / `request` (live browser bindings). \
-    The session VM persists between calls (same `globalThis` + `vars`), but `page.on(...)` \
-    listeners only execute while a script is actively running — events arriving between calls \
-    buffer (bounded; oldest kept) and deliver at the start of the next call. For reliable \
-    cross-call observation poll `page.consoleMessages()` / `page.pageErrors()` (retained \
-    history) or use `page.waitForEvent(event, { predicate })` inside one script. \
-    Returns structured JSON: { status: 'ok'|'error', value?, error?, duration_ms, console[], code[]?, page?, tabs? }. \
-    `page` is the page the session is on; a tab the script opened is listed in `tabs` and stays \
-    unselected, so the next call still acts on `page` until `page(action='select')` switches. \
-    On `error`, the payload includes message, stack, line, column, and a source snippet around the failure. \
-    Set `code_language` to also get back the source reproducing every action the script performed \
-    (TypeScript, Rust, or Gherkin) — that is how an exploratory run becomes a committed test. \
-    Pair with snapshot/screenshot tools when the LLM needs to ground selectors before acting.",
+    description = "Execute JS or TypeScript in a persistent session QuickJS VM. \
+    Provide exactly one of `source` (inline JS/TS/ESM; `return <val>` for plain JS, or \
+    `export default <val>` when using `import`/`export` or `lang: 'ts'`) or `path` \
+    (`.js`/`.mjs`/`.ts`/`.tsx`/`.mts`/`.cts` file). \
+    Globals: `page`, `context`, `browser`, `request`, `args` (bound, prompt-injection safe), \
+    `vars` (durable session KV), `artifacts` (output dir; written files return `artifact://` \
+    resource links), `fs` (`node:fs`), `console.*`, `secrets` (`fill`, `fillTotp`, `list`), \
+    and `tools.<ext>` (loaded extension tools). \
+    In-process mocking: `import { http, graphql, mcp, ai, HttpResponse, McpResponse, AiResponse, \
+    fake } from 'ferrimock'`, mount via `page.routeMock(...)` / `context.routeMock(...)`, and \
+    manage via `context.activeMocks()` / `await context.clearMocks()`. \
+    Set `code_language` (`ts`|`rust`|`gherkin`) to echo performed actions as test code. \
+    Pure-compute scripts (no browser globals and no open page) skip launching Chrome. \
+    Full API guides (MCP Resources): `ferridriver://docs/scripting` and `ferridriver://docs/ferrimock`.",
     output_schema = rmcp::handler::server::tool::schema_for_output::<RunScriptOutput>()
   )]
   async fn run_script(
@@ -244,12 +249,8 @@ impl McpServer {
     meta: rmcp::model::RequestMetaObject,
     peer: rmcp::service::Peer<rmcp::RoleServer>,
   ) -> Result<CallToolResult, ErrorData> {
-    let session = sess(p.session.as_ref()).to_string();
+    let session = sess(p.session.as_opt()).to_string();
     let token = meta.get_progress_token();
-    // Serialize per-session: a concurrent run_script / extension / navigation
-    // call on the same session must not interleave browser state.
-    let guard = self.session_guard(&session).await;
-    McpServer::emit_progress(&peer, token.as_ref(), 0.0, Some(1.0), "executing script").await;
 
     let Some(script_root) = self.script_root.clone() else {
       return Err(McpServer::err(
@@ -258,64 +259,98 @@ impl McpServer {
       ));
     };
 
-    let options = RunOptions {
-      timeout: p.timeout_ms.map(Duration::from_millis),
-      memory: p.memory_limit_mb.and_then(|mb| usize::try_from(mb * 1024 * 1024).ok()),
-      ..RunOptions::default()
-    };
-
-    let args = p.args.unwrap_or_default();
-
-    // Which artifacts already existed, so the sweep below can tell this
-    // call's outputs from every earlier call's. The sandbox outlives the
-    // call, so its whole record is not "what this call wrote".
-    let artifacts_before = self.artifacts_dir.as_ref().map_or_default(|sandbox| sandbox.written());
-
-    // Resolve the script source from either `source` (inline) or `path`
-    // (file under script_root). Exactly one must be provided. A file
-    // entry is also remembered so an ES-module source (TypeScript, or
-    // `import`/`export`) can be bundled and run as a module.
-    let (source, module_entry): (String, Option<std::path::PathBuf>) = match (p.source.as_deref(), p.path.as_deref()) {
+    // Resolve, read, and bundle BEFORE acquiring the per-session lock so disk
+    // I/O and rolldown transpilation never stall concurrent session work.
+    let confine_root = self.config.strict_sandbox().then_some(script_root.as_path());
+    let prepared = match (p.source.as_deref(), p.path.as_deref()) {
       (Some(_), Some(_)) => {
         return Err(McpServer::err("run_script accepts `source` OR `path`, not both"));
       },
       (None, None) => {
         return Err(McpServer::err(
-          "run_script requires either `source` (inline JS) or `path` (a JS/TS file)",
+          "run_script requires either `source` (inline JS/TS) or `path` (a JS/TS file)",
         ));
       },
-      // Inline source stays on the raw wrap-and-eval path (top-level
-      // `return` yields the result); only file paths are bundled.
-      (Some(src), None) => (src.to_string(), None),
+      (Some(src), None) => {
+        let is_ts = p.lang == Some(ScriptLang::Ts);
+        let is_esm = ferridriver_script::source_is_es_module(src);
+        if is_ts || is_esm {
+          // Non-ESM inline TypeScript (e.g. `const x: number = 1; return x;`)
+          // uses classic function-body semantics (`return`, top-level `await`),
+          // so wrap it in an async IIFE default export before oxc transpilation.
+          let inline_module = if is_ts && !is_esm {
+            format!("export default await (async () => {{\n{src}\n}})();\n")
+          } else {
+            src.to_string()
+          };
+          let bundle = ferridriver_script::bundle_inline_source(&inline_module, &script_root, is_ts, confine_root)
+            .await
+            .map_err(|e| McpServer::err(format!("run_script bundle inline: {}", e.message)))?;
+          PreparedScript::Module {
+            source: src.to_string(),
+            bundle,
+          }
+        } else {
+          PreparedScript::Script(src.to_string())
+        }
+      },
       (None, Some(rel)) => {
         let resolved = resolve_script_path(&script_root, rel, self.config.strict_sandbox())?;
-        let src =
-          std::fs::read_to_string(&resolved).map_err(|e| McpServer::err(format!("run_script read '{rel}': {e}")))?;
-        let entry = (ferridriver_script::is_typescript_path(&resolved)
-          || ferridriver_script::source_is_es_module(&src))
-        .then_some(resolved);
-        (src, entry)
+        let src = tokio::fs::read_to_string(&resolved)
+          .await
+          .map_err(|e| McpServer::err(format!("run_script read '{rel}': {e}")))?;
+        if ferridriver_script::is_typescript_path(&resolved) || ferridriver_script::source_is_es_module(&src) {
+          let bundle_cwd = resolved
+            .parent()
+            .map_or_else(|| script_root.clone(), std::path::Path::to_path_buf);
+          let bundle =
+            ferridriver_script::bundle_and_compile_confined(std::slice::from_ref(&resolved), &bundle_cwd, confine_root)
+              .await
+              .map_err(|e| McpServer::err(format!("run_script bundle {}: {}", resolved.display(), e.message)))?;
+          PreparedScript::Module { source: src, bundle }
+        } else {
+          PreparedScript::Script(src)
+        }
       },
     };
 
-    // Live page/context/request/browser handles + sandboxes + extensions.
-    // `mcp_run_context` launches/attaches the session's browser eagerly
-    // (pure-compute scripts still work; they just pay the one-time cost).
-    let context = self.mcp_run_context(&session).await?;
+    let options = clamp_run_options(self.script_engine.config(), p.timeout_ms, p.memory_limit_mb);
+    let args = p.args.unwrap_or_default();
+
+    // Serialize per-session: a concurrent run_script / extension / navigation
+    // call on the same session must not interleave browser state.
+    let guard = self.session_guard(&session).await;
+    McpServer::emit_progress(&peer, token.as_ref(), 0.0, Some(1.0), "executing script").await;
+
+    // Monotonic cursor into OutputDir so this call's newly written artifacts
+    // are tracked in O(1) without cloning the full historical set.
+    let artifacts_cursor = self
+      .artifacts_dir
+      .as_ref()
+      .map_or(0, |sandbox| sandbox.written_cursor());
+
+    // Skip cold-starting Chrome for pure-compute scripts that do not touch
+    // browser globals when no page is open yet in this session.
+    let has_open_page = self.existing_page(&session).await.is_some();
+    let use_browser = has_open_page || script_needs_browser(prepared.source());
+    let context = if use_browser {
+      self.mcp_run_context(&session).await?
+    } else {
+      self.mcp_compute_run_context(&session).await?
+    };
 
     // Code echo, scoped to this session's composite key — the one every
     // action carries — so concurrent sessions never collect each other's
     // lines. Nothing is installed unless the caller asked.
     let collected_code = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let echo_guard = match p.code_language.as_deref() {
+    let echo_guard = match p.code_language {
       None => None,
       Some(language) => {
-        let language = ferridriver_codegen::OutputLanguage::parse_cli(language);
         let sink = std::sync::Arc::clone(&collected_code);
         Some(ferridriver::trace::observe_session_actions(
           &self.state.session_key(&session).await.to_composite(),
           std::sync::Arc::new(
-            ferridriver_codegen::echo::CodeEcho::new(language, move |line| {
+            ferridriver_codegen::echo::CodeEcho::new(language.as_output_language(), move |line| {
               if let Ok(mut lines) = sink.lock() {
                 lines.push(line);
               }
@@ -326,18 +361,13 @@ impl McpServer {
       },
     };
 
-    let result = if let Some(entry) = module_entry {
-      // ES-module file: rolldown-bundle (TypeScript + imports, disk-cached)
-      // and run as a module — the result is its `default` export.
-      let bundle_cwd = entry
-        .parent()
-        .map_or_else(|| script_root.clone(), std::path::Path::to_path_buf);
-      let bundle = ferridriver_script::bundle_and_compile(std::slice::from_ref(&entry), &bundle_cwd)
-        .await
-        .map_err(|e| McpServer::err(format!("run_script bundle {}: {}", entry.display(), e.message)))?;
-      Box::pin(self.run_module_on_session_vm(&session, &guard, &bundle, &args, options, context)).await
-    } else {
-      Box::pin(self.run_on_session_vm(&session, &guard, &source, &args, options, context)).await
+    let result = match &prepared {
+      PreparedScript::Module { bundle, .. } => {
+        Box::pin(self.run_module_on_session_vm(&session, &guard, bundle, &args, options, context)).await
+      },
+      PreparedScript::Script(source) => {
+        Box::pin(self.run_on_session_vm(&session, &guard, source, &args, options, context)).await
+      },
     };
 
     // Dropping the guard here (rather than at end of scope) unregisters the
@@ -345,40 +375,58 @@ impl McpServer {
     // vector that has already been read.
     drop(echo_guard);
 
-    // Bring the artifacts root back under its ceiling, keeping whatever this
-    // call produced — a script that writes a report and then has it deleted
-    // on the way out has done nothing.
-    if let (Some(budget), Some(sandbox)) = (self.artifacts_budget, self.artifacts_dir.as_ref()) {
-      let mine: std::collections::BTreeSet<_> = sandbox
-        .written()
-        .into_iter()
-        .filter(|path| !artifacts_before.contains(path))
-        .collect();
-      let evicted = budget.enforce(sandbox.root(), &mine).await;
-      if evicted.files > 0 {
-        tracing::info!(
-          files = evicted.files,
-          bytes = evicted.bytes,
-          "artifacts budget: evicted least-recently-modified outputs"
-        );
+    // Track this call's newly written artifacts, enforce any configured byte
+    // ceiling (keeping this call's files), prune evicted paths, and emit
+    // `artifact://` ResourceLinks for outputs that still exist on disk.
+    let mut artifact_links: Vec<ContentBlock> = Vec::new();
+    if let Some(sandbox) = self.artifacts_dir.as_ref() {
+      let (mine, _) = sandbox.written_since(artifacts_cursor);
+      if let Some(budget) = self.artifacts_budget {
+        let evicted = budget.enforce(sandbox.root(), &mine).await;
+        if evicted.files > 0 {
+          let _ = sandbox.prune_missing();
+          tracing::info!(
+            files = evicted.files,
+            bytes = evicted.bytes,
+            "artifacts budget: evicted least-recently-modified outputs"
+          );
+        }
+      }
+      for path in &mine {
+        let Ok(meta) = tokio::fs::metadata(path).await else {
+          continue;
+        };
+        if !meta.is_file() {
+          continue;
+        }
+        let Ok(rel) = path.strip_prefix(sandbox.root()) else {
+          continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let uri = format!("artifact://{rel_str}");
+        let link = Resource::new(uri, rel_str.clone())
+          .with_mime_type(artifact_mime_type(&rel_str))
+          .with_size(meta.len());
+        artifact_links.push(ContentBlock::ResourceLink(link));
       }
     }
 
-    // Where the script left the session. Captured after the run and before
-    // the guard is released, so it describes the page the caller's NEXT call
-    // will act on. Reading it opens no action span, so it never appears in
-    // the code the run just echoed. A tab the script opened is waited for,
-    // so the tab list names it; it stays a tab the caller selects.
-    self.opened_tabs_settled(&session).await;
-    let (tabs, page_state) = tokio::join!(self.open_tabs_if_not_single(&session), async {
-      match Box::pin(self.page(&session)).await {
-        Ok(page) => Some(ferridriver::response::PageState::capture(&page).await),
-        Err(e) => {
-          tracing::debug!(error = ?e, "page state unavailable for the response");
-          None
-        },
-      }
-    });
+    // Where the script left the session. Skipped entirely on pure-compute runs
+    // with no open browser page to avoid unnecessary CDP RPCs or browser launch.
+    let (tabs, page_state) = if use_browser || self.existing_page(&session).await.is_some() {
+      self.opened_tabs_settled(&session).await;
+      tokio::join!(self.open_tabs_if_not_single(&session), async {
+        match Box::pin(self.page(&session)).await {
+          Ok(page) => Some(ferridriver::response::PageState::capture(&page).await),
+          Err(e) => {
+            tracing::debug!(error = ?e, "page state unavailable for the response");
+            None
+          },
+        }
+      })
+    } else {
+      (None, None)
+    };
 
     let code = collected_code
       .lock()
@@ -395,45 +443,37 @@ impl McpServer {
     let result = &output.result;
 
     let mut value = serde_json::to_value(&output).map_err(|e| McpServer::err(format!("serialize result: {e}")))?;
-    // The engine already redacted the console, the value and the error; this
-    // covers what the tool added around them (the page URL and title).
+    // The engine already redacted console, value, and error; this covers what
+    // the tool added around them (page URL, title, tabs, ephemeral TOTP).
     self.redact_json(&mut value);
-    let json = serde_json::to_string_pretty(&value).map_err(|e| McpServer::err(format!("serialize result: {e}")))?;
 
-    // Build the return: one JSON text block is the mechanical payload the
-    // caller (often an LLM) parses. Well-formed per RunScriptOutput's schema.
-    let mut contents = vec![ContentBlock::text(json)];
-
-    // Ahead of it, the same run as titled sections — the shape an agent reads
-    // without parsing. Cheap to skip past, and it is what carries the page
-    // the session is now on into a skimmed reading.
-    let sections = self.redact_str(&self.run_script_sections(
-      result,
-      &code,
-      p.code_language.as_deref(),
-      tabs.as_deref(),
-      page_state.as_ref(),
-    ));
-    if !sections.is_empty() {
-      contents.insert(0, ContentBlock::text(sections));
-    }
-
-    // On error, also surface a short human-readable summary so LLMs that skim
-    // tool output see the failure reason without parsing JSON.
+    // Compact markdown summary in `content[0]`; structured JSON travels ONLY in
+    // `structuredContent` (no duplicate pretty-printed JSON text block).
+    let sections =
+      self.redact_str(&self.run_script_sections(result, &code, p.code_language, tabs.as_deref(), page_state.as_ref()));
     let failed = matches!(result.outcome, ferridriver_script::Outcome::Error { .. });
-    if let ferridriver_script::Outcome::Error { ref error } = result.outcome {
-      let summary = format!("[{}] {} ({}ms)", error.kind, error.message, result.duration_ms);
-      contents.insert(0, ContentBlock::text(summary));
-    }
+    let primary_text = if let ferridriver_script::Outcome::Error { ref error } = result.outcome {
+      let summary = self.redact_str(&format!(
+        "[{}] {} ({}ms)",
+        error.kind, error.message, result.duration_ms
+      ));
+      if sections.is_empty() {
+        summary
+      } else {
+        format!("{summary}\n\n{sections}")
+      }
+    } else if !sections.is_empty() {
+      sections
+    } else {
+      format!("Script completed ({}ms).", result.duration_ms)
+    };
+
+    let mut contents = Vec::with_capacity(1 + artifact_links.len());
+    contents.push(ContentBlock::text(primary_text));
+    contents.extend(artifact_links);
 
     McpServer::emit_progress(&peer, token.as_ref(), 1.0, Some(1.0), "done").await;
 
-    // A script that threw is a tool execution error: `isError` is what a
-    // client checks to know the call failed. The payload is unchanged —
-    // `status` still carries the same detail — so callers that parse it
-    // keep working and callers that only check `isError` start working.
-    // Either way it also travels as structured content, which a client
-    // validates against the tool's declared `outputSchema`.
     let mut out = if failed {
       CallToolResult::error(contents)
     } else {
@@ -442,6 +482,86 @@ impl McpServer {
     out.structured_content = Some(value);
     Ok(out)
   }
+}
+
+/// Build [`RunOptions`] clamping caller-supplied `timeout_ms` and
+/// `memory_limit_mb` against the engine's configured ceilings without overflow.
+fn clamp_run_options(
+  cfg: &ferridriver_script::ScriptEngineConfig,
+  timeout_ms: Option<u64>,
+  memory_limit_mb: Option<u64>,
+) -> RunOptions {
+  let timeout = timeout_ms.map(|ms| Duration::from_millis(ms).min(cfg.default_timeout));
+  let memory = memory_limit_mb.map(|mb| {
+    let requested_bytes = mb.saturating_mul(1024 * 1024);
+    usize::try_from(requested_bytes)
+      .unwrap_or(usize::MAX)
+      .min(cfg.default_memory_limit)
+  });
+  RunOptions {
+    timeout,
+    memory,
+    ..RunOptions::default()
+  }
+}
+
+/// Fast conservative identifier scan checking whether `src` references any
+/// browser-backed global (`page`, `context`, `browser`, `secrets`, or `tools`).
+///
+/// False positives (e.g. an identifier inside a string/comment) simply launch
+/// the browser eagerly; false negatives cannot happen for direct global access.
+#[must_use]
+pub(crate) fn script_needs_browser(src: &str) -> bool {
+  let bytes = src.as_bytes();
+  let mut i = 0;
+  while i < bytes.len() {
+    if is_ident_start(bytes[i]) {
+      let start = i;
+      i += 1;
+      while i < bytes.len() && is_ident_continue(bytes[i]) {
+        i += 1;
+      }
+      if let Some(ident) = src.get(start..i)
+        && matches!(ident, "page" | "context" | "browser" | "secrets" | "tools")
+      {
+        return true;
+      }
+    } else {
+      i += 1;
+    }
+  }
+  false
+}
+
+fn is_ident_start(b: u8) -> bool {
+  b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+
+fn is_ident_continue(b: u8) -> bool {
+  b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn artifact_mime_type(path: &str) -> String {
+  let ext = std::path::Path::new(path)
+    .extension()
+    .and_then(|e| e.to_str())
+    .unwrap_or("")
+    .to_ascii_lowercase();
+  match ext.as_str() {
+    "png" => "image/png",
+    "jpg" | "jpeg" => "image/jpeg",
+    "webp" => "image/webp",
+    "gif" => "image/gif",
+    "svg" => "image/svg+xml",
+    "pdf" => "application/pdf",
+    "json" | "trace" => "application/json",
+    "txt" | "log" => "text/plain",
+    "html" | "htm" => "text/html",
+    "csv" => "text/csv",
+    "zip" => "application/zip",
+    _ => "application/octet-stream",
+  }
+  .to_string()
 }
 
 /// Resolve and validate a `run_script` `path` argument.
@@ -608,5 +728,49 @@ mod tests {
     assert_eq!(std_resolved, std::fs::canonicalize(&outside).expect("canon outside"));
 
     let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn script_needs_browser_detects_globals_conservatively() {
+    assert!(!script_needs_browser("return 1 + 2;"));
+    assert!(!script_needs_browser("const homepage = 'ok'; return vars.get('k');"));
+    assert!(!script_needs_browser(
+      "import { fake } from 'ferrimock'; export default fake.uuid();"
+    ));
+    assert!(script_needs_browser("await page.goto('https://example.com')"));
+    assert!(script_needs_browser("await context.routeMock({ dir: './mocks' })"));
+    assert!(script_needs_browser("return browser.version()"));
+    assert!(script_needs_browser("await secrets.fillTotp('#otp', 'MFA')"));
+    assert!(script_needs_browser("return await tools.customOp({})"));
+  }
+
+  #[test]
+  fn clamp_run_options_caps_timeout_and_memory_without_overflow() {
+    let cfg = ferridriver_script::ScriptEngineConfig {
+      default_timeout: Duration::from_secs(30),
+      default_memory_limit: 128 * 1024 * 1024,
+      ..Default::default()
+    };
+    let opts = clamp_run_options(&cfg, Some(999_999), Some(u64::MAX));
+    assert_eq!(opts.timeout, Some(Duration::from_secs(30)));
+    assert_eq!(opts.memory, Some(128 * 1024 * 1024));
+
+    let small = clamp_run_options(&cfg, Some(5_000), Some(16));
+    assert_eq!(small.timeout, Some(Duration::from_secs(5)));
+    assert_eq!(small.memory, Some(16 * 1024 * 1024));
+  }
+
+  #[test]
+  fn params_deserialize_typed_enums_and_flattened_session() -> Result<(), serde_json::Error> {
+    let p: RunScriptParams = serde_json::from_value(serde_json::json!({
+      "source": "export default 1;",
+      "lang": "ts",
+      "code_language": "typescript",
+      "session": "staging:admin"
+    }))?;
+    assert_eq!(p.lang, Some(ScriptLang::Ts));
+    assert_eq!(p.code_language, Some(CodeLanguage::Ts));
+    assert_eq!(p.session.as_opt().map(String::as_str), Some("staging:admin"));
+    Ok(())
   }
 }

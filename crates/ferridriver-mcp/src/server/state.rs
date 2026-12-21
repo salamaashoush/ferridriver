@@ -18,12 +18,6 @@ pub(crate) struct SessionDiagnostics {
   pub(crate) heap_latest: Option<Arc<ferridriver::heap::HeapSnapshot>>,
 }
 
-/// Per-session active in-process `ferrimock` router and its context-route disposable.
-pub(crate) struct SessionMockState {
-  pub(crate) router: Arc<ferridriver::mock::MockRouter>,
-  pub(crate) disposable: Arc<ferridriver::Disposable>,
-}
-
 /// Shared state for the MCP server.
 ///
 /// Hot paths (`ref_map` reads, log reads) use extracted `Arc` handles cached in
@@ -43,8 +37,6 @@ pub struct SharedState {
   pub(super) context_locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
   /// Per-session cached trace reports and compact heap snapshots.
   diagnostics: Arc<DashMap<String, SessionDiagnostics>>,
-  /// Per-session active `ferrimock` routers mounted on the session's `ContextRef`.
-  mocks: Arc<DashMap<String, SessionMockState>>,
 }
 
 /// Type alias for the `ArcSwap`-wrapped ref map used for wait-free reads.
@@ -58,7 +50,6 @@ impl SharedState {
       log_handles: Arc::new(DashMap::new()),
       context_locks: Arc::new(DashMap::new()),
       diagnostics: Arc::new(DashMap::new()),
-      mocks: Arc::new(DashMap::new()),
     }
   }
 
@@ -157,35 +148,12 @@ impl SharedState {
     self.diagnostics.remove(context);
   }
 
-  /// Retrieve the active in-process `MockRouter` for `context`, if any.
-  pub(crate) fn mock_router(&self, context: &str) -> Option<Arc<ferridriver::mock::MockRouter>> {
-    self.mocks.get(context).map(|entry| Arc::clone(&entry.router))
-  }
-
-  /// Install or replace the active `MockRouter` + `Disposable` for `context`,
-  /// returning any replaced `Disposable` so the caller can dispose it cleanly
-  /// outside the `DashMap` guard.
-  pub(crate) fn set_mock_state(
-    &self,
-    context: &str,
-    router: Arc<ferridriver::mock::MockRouter>,
-    disposable: ferridriver::Disposable,
-  ) -> Option<Arc<ferridriver::Disposable>> {
-    self
-      .mocks
-      .insert(
-        context.to_string(),
-        SessionMockState {
-          router,
-          disposable: Arc::new(disposable),
-        },
-      )
-      .map(|prev| prev.disposable)
-  }
-
-  /// Remove and return the active `SessionMockState` for `context`.
-  pub(crate) fn take_mock_state(&self, context: &str) -> Option<SessionMockState> {
-    self.mocks.remove(context).map(|(_, state)| state)
+  /// Remove the per-context serialization lock for `session` once its
+  /// browser-side context and script session have been released, so
+  /// long-lived servers with dynamic session names do not accumulate
+  /// unbounded entries in `context_locks`.
+  pub fn remove_context_lock(&self, session: &str) {
+    self.context_locks.remove(session);
   }
 
   /// Invalidate caches for a context (after `close_page`, new page, etc.).
@@ -206,7 +174,7 @@ impl SharedState {
     self.ref_maps.clear();
     self.log_handles.clear();
     self.diagnostics.clear();
-    self.mocks.clear();
+    self.context_locks.clear();
   }
 
   /// Get a clone of the inner `Arc<RwLock<BrowserState>>` for constructing `ContextRef`.

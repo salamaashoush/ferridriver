@@ -45,3 +45,9 @@ dashmap = { workspace = true }
 arc-swap = { workspace = true }
 shellexpand = { workspace = true }
 dirs = { workspace = true }
+
+[dev-dependencies]
+ferrimock = { workspace = true }
+ferrimock-verify = { workspace = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+tempfile = "3"

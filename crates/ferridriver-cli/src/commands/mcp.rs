@@ -91,6 +91,8 @@ pub(crate) async fn run(mut config: FerridriverConfig, args: cli::McpArgs) -> an
       let options = ferridriver_mcp::mcp::HttpOptions {
         host: args.transport.host,
         port: args.transport.port,
+        allowed_origins: args.transport.allowed_origins,
+        allowed_hosts: args.transport.allowed_hosts,
         ..Default::default()
       };
       if args.transport.exit_with_stdin {

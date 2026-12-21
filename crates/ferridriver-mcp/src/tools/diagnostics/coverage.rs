@@ -6,8 +6,8 @@ use ferridriver::options::LoadState;
 use rmcp::{ErrorData, model::CallToolResult};
 use serde::Serialize;
 
-use super::{OutputFormat, format_bytes_u64, json_pretty, sanitize_cell, usize_to_f64};
-use crate::params::DiagnosticsParams;
+use super::{format_bytes_u64, json_pretty, sanitize_cell, usize_to_f64};
+use crate::params::{AuditParams, DiagFormat};
 use crate::server::McpServer;
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,7 +130,7 @@ fn render_coverage_markdown(totals: &CoverageTotals, assets: &[AssetCoverage], t
 
   if assets.is_empty() {
     out.push_str(
-      "_No coverage entries captured. Call `diagnostics(type=\"coverage_start\")` before navigating or interacting._\n",
+      "_No coverage entries captured. Call `audit(type=\"coverage_start\")` before navigating or interacting._\n",
     );
     return out;
   }
@@ -152,8 +152,8 @@ fn render_coverage_markdown(totals: &CoverageTotals, assets: &[AssetCoverage], t
 }
 
 impl McpServer {
-  /// `diagnostics(type: "coverage_start")`: start JS + CSS coverage tracking.
-  pub(crate) async fn diag_coverage_start(&self, p: DiagnosticsParams) -> Result<CallToolResult, ErrorData> {
+  /// `audit(type: "coverage_start")`: start JS + CSS coverage tracking.
+  pub(crate) async fn diag_coverage_start(&self, p: AuditParams) -> Result<CallToolResult, ErrorData> {
     let should_reload = p.reload.unwrap_or(false);
 
     self
@@ -172,20 +172,18 @@ impl McpServer {
         if should_reload {
           page.reload().wait_until(LoadState::Load).await.map_err(Self::err)?;
           Ok(self.ok_text(
-            "JS and CSS coverage started and page reloaded. Interact if needed, then call diagnostics(type='coverage_stop').",
+            "JS and CSS coverage started and page reloaded. Interact if needed, then call audit(type='coverage_stop').",
           ))
         } else {
-          Ok(self.ok_text(
-            "JS and CSS coverage started. Navigate or interact, then call diagnostics(type='coverage_stop').",
-          ))
+          Ok(self.ok_text("JS and CSS coverage started. Navigate or interact, then call audit(type='coverage_stop')."))
         }
       })
       .await
   }
 
-  /// `diagnostics(type: "coverage_stop")`: stop JS + CSS coverage and return top unused assets.
-  pub(crate) async fn diag_coverage_stop(&self, p: DiagnosticsParams) -> Result<CallToolResult, ErrorData> {
-    let format = OutputFormat::parse(p.format.as_deref())?;
+  /// `audit(type: "coverage_stop")`: stop JS + CSS coverage and return top unused assets.
+  pub(crate) async fn diag_coverage_stop(&self, p: AuditParams) -> Result<CallToolResult, ErrorData> {
+    let format = p.format.unwrap_or_default();
     let limit = p.limit.unwrap_or(20);
 
     self
@@ -198,7 +196,7 @@ impl McpServer {
         assets.truncate(limit);
 
         let body = match format {
-          OutputFormat::Json => json_pretty(&serde_json::json!({
+          DiagFormat::Json => json_pretty(&serde_json::json!({
             "totalJsBytes": totals.js_total,
             "unusedJsBytes": totals.js_unused,
             "totalCssBytes": totals.css_total,
@@ -206,7 +204,7 @@ impl McpServer {
             "totalAssets": total_assets,
             "items": assets,
           }))?,
-          OutputFormat::Markdown => render_coverage_markdown(&totals, &assets, total_assets),
+          DiagFormat::Markdown => render_coverage_markdown(&totals, &assets, total_assets),
         };
         Ok(self.ok_text(body))
       })

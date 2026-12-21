@@ -8,10 +8,22 @@ impl McpServer {
   #[tool(
     name = "connect",
     title = "Connect to Browser",
-    description = "Connect to a running Chrome browser. Provide a WebSocket/HTTP URL, or use auto_discover to find a running instance by reading DevToolsActivePort.",
-    annotations(read_only_hint = false, idempotent_hint = true, open_world_hint = true)
+    description = "Attach to a running Chrome instance via debugger `url` or `auto_discover` (DevToolsActivePort).",
+    annotations(read_only_hint = false, open_world_hint = true)
   )]
   async fn connect(&self, Parameters(p): Parameters<ConnectParams>) -> Result<CallToolResult, ErrorData> {
+    if self.config.strict_sandbox() {
+      if p.url.is_some() {
+        return Err(Self::err(
+          "connect(url=...) is disabled under strict sandbox mode to prevent SSRF and arbitrary debugger attachment.",
+        ));
+      }
+      if p.user_data_dir.is_some() {
+        return Err(Self::err(
+          "connect(user_data_dir=...) is disabled under strict sandbox mode to prevent arbitrary filesystem reads.",
+        ));
+      }
+    }
     let s = sess(p.session.as_opt());
     // Same serialization every other tool takes: without it a connect
     // racing a navigate on the same session has both sides cold-start
@@ -64,7 +76,7 @@ impl McpServer {
   #[tool(
     name = "navigate",
     title = "Navigate",
-    description = "Navigate the browser to a URL and wait for the page to load. Returns an accessibility snapshot of the loaded page. After navigation, all previous element refs are invalidated -- use the new snapshot's refs.",
+    description = "Navigate to `url`, wait for `wait_until`, and return a fresh accessibility snapshot. Invalidates prior refs.",
     annotations(read_only_hint = false, open_world_hint = true)
   )]
   async fn navigate(
@@ -75,12 +87,13 @@ impl McpServer {
   ) -> Result<CallToolResult, ErrorData> {
     self.check_navigation_policy(&p.url).await?;
     let token = meta.get_progress_token();
+    let redacted_url = self.redact_str(&p.url);
     McpServer::emit_progress(
       &peer,
       token.as_ref(),
       0.0,
       Some(2.0),
-      &format!("navigating to {}", p.url),
+      &format!("navigating to {redacted_url}"),
     )
     .await;
     let out = self
@@ -102,7 +115,7 @@ impl McpServer {
   #[tool(
     name = "page",
     title = "Manage Tabs",
-    description = "Manage pages (tabs) and sessions. Actions: list (show all tabs with URLs), select (switch to tab by index -- invalidates old refs), new (open tab), close (close tab by index), back, forward, reload, close_context (close one session's context: its tabs, cookies and storage, leaving the browser up), close_instance (close one browser process and its contexts, leaving other instances alone -- also how you pick up changed per-instance chrome flags), close_browser (close every browser this server launched). Use 'list' to find tabs, then 'select' to switch. A tab a page opens is listed and never becomes current until selected.",
+    description = "Manage tabs, history, contexts, and browser instances. Popups stay unfocused until selected via `list` + `select` (invalidates old refs). Teardown scopes: `close_context` (one session), `close_instance` (one browser), `close_browser` (all).",
     annotations(read_only_hint = false, destructive_hint = true, open_world_hint = false)
   )]
   async fn page_manage(&self, Parameters(p): Parameters<PageParams>) -> Result<CallToolResult, ErrorData> {
@@ -273,8 +286,53 @@ mod tests {
   use ferridriver::state::ConnectMode;
   use rmcp::handler::server::wrapper::Parameters;
 
-  use crate::params::{PageAction, PageParams, SessionParam};
+  use crate::params::{ConnectParams, PageAction, PageParams, SessionParam};
   use crate::server::{McpServer, McpServerConfig};
+
+  struct StrictSandboxConfig;
+
+  impl McpServerConfig for StrictSandboxConfig {
+    fn strict_sandbox(&self) -> bool {
+      true
+    }
+  }
+
+  #[tokio::test]
+  async fn connect_rejects_arbitrary_url_and_user_data_dir_under_strict_sandbox() {
+    let server = McpServer::with_config(ConnectMode::Launch, BackendKind::CdpPipe, Arc::new(StrictSandboxConfig));
+
+    let err_url = server
+      .connect(Parameters(ConnectParams {
+        url: Some("http://127.0.0.1:9222".to_owned()),
+        auto_discover: None,
+        channel: None,
+        user_data_dir: None,
+        session: SessionParam::default(),
+      }))
+      .await
+      .expect_err("connect(url) must fail under strict sandbox");
+    assert!(err_url.message.contains("strict sandbox"), "{}", err_url.message);
+
+    let err_dir = server
+      .connect(Parameters(ConnectParams {
+        url: None,
+        auto_discover: Some(true),
+        channel: None,
+        user_data_dir: Some("/etc".to_owned()),
+        session: SessionParam::default(),
+      }))
+      .await
+      .expect_err("connect(user_data_dir) must fail under strict sandbox");
+    assert!(err_dir.message.contains("strict sandbox"), "{}", err_dir.message);
+
+    let router = McpServer::tool_router();
+    let connect_tool = router.get("connect").expect("connect tool registered");
+    assert_eq!(
+      connect_tool.annotations.as_ref().and_then(|a| a.idempotent_hint),
+      None,
+      "connect must not claim idempotent_hint"
+    );
+  }
 
   struct PolicyConfig {
     policy: NavigationPolicy,

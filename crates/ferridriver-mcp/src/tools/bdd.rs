@@ -1,5 +1,5 @@
 //! BDD tool -- run Gherkin features (inline text or files) on the SAME
-//! live MCP session as `run_script` / `snapshot` / `click`.
+//! live MCP session as `run_script` / `snapshot` / `navigate`.
 //!
 //! This is NOT the test runner. The core `TestRunner` exists to isolate
 //! each scenario in its own browser/context with parallel workers,
@@ -17,6 +17,7 @@
 //! `js::JsBddSession`. Both drive a single `BrowserWorld` built from the
 //! session's live page/context/request/browser, scenario after scenario.
 
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,12 +27,13 @@ use serde::{Deserialize, Serialize};
 use ferridriver_bdd::executor::ScenarioExecutor;
 use ferridriver_bdd::feature::FeatureSet;
 use ferridriver_bdd::filter::TagExpression;
-use ferridriver_bdd::js::{JsScenarioResult, JsStepStatus, set_bdd_script_caps, set_bdd_sidecars};
+use ferridriver_bdd::js::{JsScenarioResult, JsStepStatus, discover_step_files, set_bdd_script_caps, set_bdd_sidecars};
 use ferridriver_bdd::scenario::{ScenarioExecution, ScenarioResult, ScenarioStatus, expand_feature};
 use ferridriver_bdd::world::BrowserWorld;
 use ferridriver_test::model::{TestFixtures, TestInfo, TestModifiers};
 
 use crate::bdd_engine::logical_key;
+use crate::params::SessionParam;
 use crate::server::{McpServer, sess};
 
 // ── Parameter type ────────────────────────────────────────────────────────
@@ -39,32 +41,25 @@ use crate::server::{McpServer, sess};
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RunBddParams {
   #[schemars(
-    description = "Inline Gherkin feature text to run. Mutually exclusive with `features`. \
-    Example: 'Feature: Login\\n  Scenario: Valid login\\n    Given I navigate to \"https://example.com\"\\n    \
-    Then \"h1\" should contain text \"Example\"'. Parsed as a single feature."
+    description = "Inline Gherkin feature text (mutually exclusive with `features`). Parsed as a single feature."
   )]
   pub gherkin: Option<String>,
 
   #[schemars(
-    description = "Feature file globs or paths, e.g. ['tests/features/**/*.feature']. A directory \
-    expands to '<dir>/**/*.feature'. Mutually exclusive with `gherkin`. When both are omitted, the configured \
-    [test].features globs are used. Globs resolve against the MCP server's working directory."
+    description = "Feature file globs or paths (e.g. ['tests/features/**/*.feature']). Directories expand \
+    to '<dir>/**/*.feature'. Mutually exclusive with `gherkin`; defaults to [test].features. Under strict \
+    sandbox, confined to `script_root`."
   )]
   pub features: Option<Vec<String>>,
 
   #[schemars(
-    description = "JavaScript/TypeScript step-definition file globs (cucumber-js style), e.g. \
-    ['steps/**/*.ts']. Overrides [test].steps. These are ADDED ON TOP of the always-available built-in Rust \
-    steps, so a scenario can mix both. Resolved against the server's working directory."
+    description = "JS/TS step-definition file globs (cucumber-js style) layered on top of the built-in Rust \
+    steps. Overrides [test].steps. Under strict sandbox, confined to `script_root`."
   )]
   pub steps: Option<Vec<String>>,
 
-  #[schemars(
-    description = "Session identifier (same as other tools, e.g. 'default' or 'instance:context'). \
-    The scenario runs on this session's CURRENT live page, with its existing cookies, storage and navigation \
-    state -- the same session `run_script` / `snapshot` / `click` use. Default: 'default'."
-  )]
-  pub session: Option<String>,
+  #[serde(flatten)]
+  pub session: SessionParam,
 
   #[schemars(description = "Tag filter expression, e.g. '@smoke and not @wip'. Omit to run all scenarios.")]
   pub tags: Option<String>,
@@ -85,13 +80,13 @@ pub struct RunBddParams {
   pub step_timeout: Option<u64>,
 
   #[schemars(
-    description = "Gherkin keyword language for parsing feature FILES (e.g. 'en', 'de', 'fr'). \
-    Inline gherkin uses a '# language: xx' directive instead."
+    description = "Gherkin keyword language for parsing feature files (e.g. 'en', 'de', 'fr'). \
+    Inline gherkin uses `# language: xx`."
   )]
   pub language: Option<String>,
 
   #[schemars(
-    description = "Cucumber world parameters as a JSON object, exposed to JS steps as `this.parameters`. \
+    description = "Cucumber world parameters JSON object exposed to JS steps as `this.parameters`. \
     Overrides [test].worldParameters."
   )]
   pub world_parameters: Option<serde_json::Value>,
@@ -99,17 +94,13 @@ pub struct RunBddParams {
 
 // ── Unified result shape (Rust + JS paths map into this) ────────────────────
 
-/// How a single step ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 enum StepOutcome {
   Passed,
   Failed,
-  /// Not run, because an earlier step in the scenario failed.
   Skipped,
-  /// Matched a step definition that is not implemented yet.
   Pending,
-  /// No step definition matched.
   Undefined,
 }
 
@@ -126,7 +117,6 @@ impl From<ferridriver_bdd::scenario::StepStatus> for StepOutcome {
   }
 }
 
-/// How a whole scenario ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 enum ScenarioOutcome {
@@ -136,7 +126,6 @@ enum ScenarioOutcome {
   Undefined,
 }
 
-/// Whether the run as a whole passed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 enum RunOutcome {
@@ -165,8 +154,6 @@ struct ScenarioJson {
   error: Option<String>,
 }
 
-/// The `run_bdd` payload, published as the tool's `outputSchema` and returned
-/// as structured content alongside the human summary.
 #[derive(Serialize, schemars::JsonSchema)]
 struct BddRunResult {
   status: RunOutcome,
@@ -179,8 +166,6 @@ struct BddRunResult {
 }
 
 impl BddRunResult {
-  /// A run that matched nothing. Nothing failed, so it reports `passed` with
-  /// zero scenarios — the prose block says why the set was empty.
   fn empty() -> Self {
     Self {
       status: RunOutcome::Passed,
@@ -275,20 +260,12 @@ impl McpServer {
     name = "run_bdd",
     title = "Run BDD Tests",
     annotations(read_only_hint = false, open_world_hint = true),
-    description = "Run BDD/Gherkin features on the CURRENT live browser session (the same session as \
-    run_script / snapshot / click) -- not in an isolated test-runner browser. The scenario executes against \
-    the session's existing page, cookies and navigation state, so you can navigate/log in first and then run \
-    a scenario against that page, then snapshot the result. \
-    Provide `gherkin` (inline feature text) OR `features` (file globs); omit both to use the configured \
-    [test].features. The 109 built-in Rust steps (navigation, clicks, fills, assertions, cookies, network, ...) \
-    are ALWAYS available; JS/TS step files passed via `steps` (rolldown -> QuickJS, cucumber-js style, \
-    disk-cached) are added on top, so a single scenario can freely mix built-in and custom JS/TS steps. With no \
-    steps or extensions, only the built-in library is used. Uses the same step engine, cucumber expression \
-    matching and hooks as the `ferridriver bdd` CLI. \
-    Supports tags, grep (scenario-name filter), dry_run, fail_fast, strict, step_timeout, language, and \
-    world_parameters. Scenarios run sequentially on the shared page (state is reset between scenarios). \
-    Returns { status, total, passed, failed, skipped, duration_ms, scenarios[] } with per-step results; a \
-    short human summary is prepended.",
+    description = "Run Gherkin scenarios on the CURRENT live browser session (same page, cookies, \
+    and state as `run_script` / `snapshot` / `navigate`). Provide `gherkin` (inline) OR `features` \
+    (file globs; defaults to `[test].features`). Built-in Rust steps are always available; optional \
+    JS/TS `steps` (cucumber-js style) layer on top. Supports `tags`, `grep`, `dry_run`, `fail_fast`, \
+    `strict`, `step_timeout`, `language`, and `world_parameters`. \
+    Full step catalog (MCP Resource): `ferridriver://docs/bdd-steps`.",
     output_schema = rmcp::handler::server::tool::schema_for_output::<BddRunResult>()
   )]
   async fn run_bdd(
@@ -298,10 +275,23 @@ impl McpServer {
     peer: rmcp::service::Peer<rmcp::RoleServer>,
   ) -> Result<CallToolResult, ErrorData> {
     let progress = meta.get_progress_token();
-    let session = sess(p.session.as_ref()).to_string();
+    let session = sess(p.session.as_opt()).to_string();
     // Serialize with run_script / navigation on the same session so the
     // scenario doesn't interleave with another mutation of the live page.
     let _guard = self.session_guard(&session).await;
+
+    let strict_roots: Option<(PathBuf, PathBuf)> = if self.config.strict_sandbox() {
+      let Some(root) = self.script_root.as_ref() else {
+        return Err(McpServer::err(
+          "run_bdd rejected in strict sandbox: script_root is unavailable",
+        ));
+      };
+      let canonical =
+        std::fs::canonicalize(root).map_err(|e| McpServer::err(format!("run_bdd script_root unavailable: {e}")))?;
+      Some((root.clone(), canonical))
+    } else {
+      None
+    };
 
     // ── 1. Parse features (inline text OR file globs). ──
     let feature_set = if let Some(text) = p.gherkin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -310,17 +300,25 @@ impl McpServer {
       }
       FeatureSet::parse_text(text).map_err(|e| McpServer::err(format!("invalid Gherkin: {e}")))?
     } else {
-      let globs = match p.features {
+      let raw_globs = match p.features {
         Some(f) if !f.is_empty() => f,
         _ => self.test_config.features.clone(),
       };
-      if globs.is_empty() {
+      if raw_globs.is_empty() {
         return Err(McpServer::err(
           "run_bdd needs `gherkin`, `features`, or a configured [test].features list",
         ));
       }
+      let globs = if let Some((ref root, ref canonical_root)) = strict_roots {
+        confine_bdd_patterns(&raw_globs, root, canonical_root, "features")?
+      } else {
+        raw_globs
+      };
       let files = FeatureSet::discover(&globs, &self.test_config.test_ignore)
         .map_err(|e| McpServer::err(format!("feature discovery: {e}")))?;
+      if let Some((_, ref canonical_root)) = strict_roots {
+        verify_paths_confined(&files, canonical_root, "features")?;
+      }
       if files.is_empty() {
         return Ok(finish(
           self,
@@ -395,7 +393,7 @@ impl McpServer {
     let request = Arc::new(ferridriver::http_client::HttpClient::new(
       ferridriver::http_client::HttpClientOptions::default(),
     ));
-    let browser = Arc::new(ferridriver::Browser::from_shared_state(self.state.state_arc()));
+    let browser = self.inherited_browser(&ctx_ref).await;
     let fixtures = TestFixtures {
       browser,
       page,
@@ -418,9 +416,18 @@ impl McpServer {
       .unwrap_or_else(|| self.test_config.world_parameters.clone());
 
     // ── 5. Choose the step engine: JS/TS bundle, or built-in Rust steps. ──
-    let js_globs = match p.steps {
+    let raw_js_globs = match p.steps {
       Some(s) if !s.is_empty() => s,
       _ => self.test_config.steps.clone(),
+    };
+    let js_globs = if let Some((ref root, ref canonical_root)) = strict_roots {
+      if raw_js_globs.is_empty() {
+        raw_js_globs
+      } else {
+        confine_bdd_patterns(&raw_js_globs, root, canonical_root, "steps")?
+      }
+    } else {
+      raw_js_globs
     };
     let extensions = self.extension_specs.clone();
     let use_js = !js_globs.is_empty() || !extensions.is_empty();
@@ -437,11 +444,19 @@ impl McpServer {
     .await;
 
     if use_js {
-      // Thread scripting caps + declared sidecars into the BDD step VM
-      // (idempotent OnceLock; identical values every call).
-      set_bdd_script_caps(self.script_caps.clone());
+      // Thread effective (sandbox-attenuated) scripting caps + declared
+      // sidecars into the BDD step VM.
+      set_bdd_script_caps(self.effective_script_caps());
       set_bdd_sidecars(self.script_engine.config().sidecars.clone());
-      let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+      let cwd = if let Some((_, ref canonical_root)) = strict_roots {
+        if !js_globs.is_empty() {
+          let discovered = discover_step_files(&js_globs, canonical_root);
+          verify_paths_confined(&discovered, canonical_root, "steps")?;
+        }
+        canonical_root.clone()
+      } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+      };
 
       // Lock the single cached engine. The lock is the build+run guard: a
       // single VM (one global world binding) can't run scenarios
@@ -527,6 +542,65 @@ impl McpServer {
   }
 }
 
+/// Validate and confine `run_bdd` `features`/`steps` paths or globs to
+/// `script_root` when `--sandbox strict` is active.
+///
+/// Rejects `..` traversal components and absolute patterns outside
+/// `script_root` before touching disk, and anchors relative patterns against
+/// `canonical_root` so discovery never searches process `cwd`.
+fn confine_bdd_patterns(
+  patterns: &[String],
+  script_root: &Path,
+  canonical_root: &Path,
+  kind: &str,
+) -> Result<Vec<String>, ErrorData> {
+  let mut confined = Vec::with_capacity(patterns.len());
+  for raw in patterns {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+      return Err(McpServer::err(format!("run_bdd `{kind}` pattern must not be empty")));
+    }
+    let path = Path::new(trimmed);
+    let has_parent_dir =
+      path.components().any(|c| matches!(c, Component::ParentDir)) || trimmed.split(['/', '\\']).any(|seg| seg == "..");
+    if has_parent_dir {
+      return Err(McpServer::err(format!(
+        "run_bdd {kind} pattern '{raw}' rejected in strict sandbox: parent directory ('..') traversal is not allowed"
+      )));
+    }
+    if path.is_absolute() {
+      if let Ok(rel) = path.strip_prefix(canonical_root) {
+        confined.push(canonical_root.join(rel).to_string_lossy().into_owned());
+      } else if let Ok(rel) = path.strip_prefix(script_root) {
+        confined.push(canonical_root.join(rel).to_string_lossy().into_owned());
+      } else {
+        return Err(McpServer::err(format!(
+          "run_bdd {kind} pattern '{raw}' rejected in strict sandbox: absolute paths outside script_root are not allowed"
+        )));
+      }
+    } else {
+      confined.push(canonical_root.join(trimmed).to_string_lossy().into_owned());
+    }
+  }
+  Ok(confined)
+}
+
+/// Verify that every discovered file path resolves strictly inside
+/// `canonical_root` (blocking symlink escapes).
+fn verify_paths_confined(files: &[PathBuf], canonical_root: &Path, kind: &str) -> Result<(), ErrorData> {
+  for file in files {
+    let resolved = std::fs::canonicalize(file)
+      .map_err(|e| McpServer::err(format!("run_bdd {kind} path '{}': {e}", file.display())))?;
+    if !resolved.starts_with(canonical_root) {
+      return Err(McpServer::err(format!(
+        "run_bdd {kind} path '{}' rejected in strict sandbox: resolved path escapes script_root",
+        file.display()
+      )));
+    }
+  }
+  Ok(())
+}
+
 /// Widen a scenario count to the `f64` the MCP progress field wants. Counts
 /// are always small; the saturating conversion just keeps the precision-loss
 /// lint honest.
@@ -534,14 +608,18 @@ fn as_progress(n: usize) -> f64 {
   f64::from(u32::try_from(n).unwrap_or(u32::MAX))
 }
 
-/// Build the tool result: human summary block, the same payload as a JSON text
-/// block for clients that only read `content`, and as `structuredContent` for
-/// those that validate it against the tool's `outputSchema`.
+/// Build the tool result: redacted markdown summary in `content[0]` and
+/// redacted structured JSON in `structuredContent` (no duplicated JSON text
+/// block). Sets `isError: true` when any scenario failed.
 fn finish(server: &McpServer, summary: String, result: &BddRunResult) -> CallToolResult {
-  let value =
+  let mut value =
     serde_json::to_value(result).unwrap_or_else(|e| serde_json::json!({ "error": format!("serialize: {e}") }));
-  let json = serde_json::to_string_pretty(&value).unwrap_or_else(|e| format!("{{\"error\":\"serialize: {e}\"}}"));
-  let mut out = CallToolResult::success(vec![server.text(summary), server.text(json)]);
+  server.redact_json(&mut value);
+  let mut out = if result.failed > 0 {
+    CallToolResult::error(vec![server.text(summary)])
+  } else {
+    CallToolResult::success(vec![server.text(summary)])
+  };
   out.structured_content = Some(value);
   out
 }
@@ -564,4 +642,131 @@ fn bdd_summary(r: &BddRunResult) -> String {
     }
   }
   out
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use ferridriver::backend::BackendKind;
+  use ferridriver::state::ConnectMode;
+
+  fn unique_temp_dir(label: &str) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("ferridriver-bdd-{label}-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+  }
+
+  #[test]
+  fn confine_bdd_patterns_blocks_escapes_and_anchors_relative() {
+    let base = unique_temp_dir("patterns");
+    let root = base.join("scripts");
+    std::fs::create_dir_all(root.join("features")).expect("create features");
+    let canon = std::fs::canonicalize(&root).expect("canonicalize root");
+
+    let rel = confine_bdd_patterns(&["features/**/*.feature".to_string()], &root, &canon, "features")
+      .expect("contained relative glob");
+    assert_eq!(
+      rel,
+      vec![canon.join("features/**/*.feature").to_string_lossy().into_owned()]
+    );
+
+    let abs_inside = root.join("features/*.feature").to_string_lossy().into_owned();
+    let abs_ok = confine_bdd_patterns(&[abs_inside], &root, &canon, "features").expect("contained abs glob");
+    assert_eq!(
+      abs_ok,
+      vec![canon.join("features/*.feature").to_string_lossy().into_owned()]
+    );
+
+    let err_dotdot =
+      confine_bdd_patterns(&["../outside/*.feature".to_string()], &root, &canon, "features").expect_err("reject ..");
+    assert!(err_dotdot.message.contains("strict sandbox"), "{}", err_dotdot.message);
+
+    let err_outside = confine_bdd_patterns(
+      &[base.join("outside.feature").to_string_lossy().into_owned()],
+      &root,
+      &canon,
+      "steps",
+    )
+    .expect_err("reject outside absolute");
+    assert!(
+      err_outside.message.contains("strict sandbox"),
+      "{}",
+      err_outside.message
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn verify_paths_confined_rejects_symlink_escape() {
+    let base = unique_temp_dir("symlink");
+    let root = base.join("scripts");
+    std::fs::create_dir_all(&root).expect("create root");
+    let canon = std::fs::canonicalize(&root).expect("canon root");
+
+    let outside = base.join("outside.feature");
+    std::fs::write(&outside, "Feature: X\n").expect("write outside");
+    let link = root.join("escape.feature");
+    std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+
+    let err = verify_paths_confined(&[link], &canon, "features").expect_err("reject symlink escape");
+    assert!(err.message.contains("escapes script_root"), "{}", err.message);
+
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn finish_redacts_structured_content_dedups_and_sets_is_error() {
+    let server = McpServer::new_headless(ConnectMode::Launch, BackendKind::CdpPipe, true);
+    server.scoped_secrets.register_ephemeral_redaction("TOTP", "998877");
+
+    let failed = BddRunResult {
+      status: RunOutcome::Failed,
+      total: 1,
+      passed: 0,
+      failed: 1,
+      skipped: 0,
+      duration_ms: 12,
+      scenarios: vec![ScenarioJson {
+        name: "Login with 998877".to_string(),
+        status: ScenarioOutcome::Failed,
+        duration_ms: 12,
+        tags: Vec::new(),
+        steps: Vec::new(),
+        error: Some("unexpected code 998877".to_string()),
+      }],
+    };
+    let summary = bdd_summary(&failed);
+    let reply = finish(&server, summary, &failed);
+
+    assert_eq!(reply.is_error, Some(true));
+    assert_eq!(reply.content.len(), 1, "must not duplicate JSON into content[1]");
+    let rendered_text = format!("{:?}", reply.content);
+    assert!(
+      !rendered_text.contains("998877"),
+      "secret leaked in content: {rendered_text}"
+    );
+    let structured = reply
+      .structured_content
+      .expect("structured_content present")
+      .to_string();
+    assert!(
+      !structured.contains("998877"),
+      "secret leaked in structured_content: {structured}"
+    );
+  }
+
+  #[test]
+  fn run_bdd_params_flattens_session_param() -> Result<(), serde_json::Error> {
+    let p: RunBddParams = serde_json::from_value(serde_json::json!({
+      "gherkin": "Feature: T\n  Scenario: S\n    Given I wait 1 millisecond",
+      "session": "dev:tester"
+    }))?;
+    assert_eq!(p.session.as_opt().map(String::as_str), Some("dev:tester"));
+    Ok(())
+  }
 }

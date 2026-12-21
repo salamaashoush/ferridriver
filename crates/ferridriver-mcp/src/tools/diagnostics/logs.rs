@@ -3,10 +3,22 @@ use ferridriver::web_error::WebError;
 use rmcp::{ErrorData, model::CallToolResult};
 
 use super::{json_pretty, paginate};
-use crate::params::DiagnosticsParams;
+use crate::params::InspectParams;
 use crate::server::McpServer;
 
 const NETWORK_DETAIL_MAX_BODY_BYTES: usize = 16 * 1024;
+const CONSOLE_MAX_MESSAGE_CHARS: usize = 2_000;
+
+fn cap_console_text(text: &str, max_chars: usize) -> String {
+  let total_chars = text.chars().count();
+  if total_chars <= max_chars {
+    return text.to_owned();
+  }
+  let cut_byte = text.char_indices().nth(max_chars).map_or(text.len(), |(idx, _)| idx);
+  let prefix = text.get(..cut_byte).unwrap_or("");
+  let omitted = total_chars - max_chars;
+  format!("{prefix}… [truncated {omitted} chars]")
+}
 
 fn format_page_error_text(err: &WebError) -> String {
   let details = err.error();
@@ -31,9 +43,14 @@ fn resolve_lookup_id(id: Option<&str>, index: Option<usize>) -> Result<String, E
   ))
 }
 
+enum ConsoleEntryRef {
+  Console(usize),
+  PageError(usize),
+}
+
 impl McpServer {
-  /// `diagnostics(type: "console")`: paginated console messages merged with uncaught `pageerror`s.
-  pub(crate) async fn diag_console(&self, p: DiagnosticsParams) -> Result<CallToolResult, ErrorData> {
+  /// `inspect(type: "console")`: paginated console messages merged with uncaught `pageerror`s.
+  pub(crate) async fn diag_console(&self, p: InspectParams) -> Result<CallToolResult, ErrorData> {
     self
       .on_session(p.session.as_opt(), async |s| {
         let handles = self
@@ -45,52 +62,70 @@ impl McpServer {
         let level = p.level.unwrap_or_default();
         let needle = p.filter.as_deref().map(str::to_lowercase);
 
-        let console_msgs = {
-          let log = handles.console.read().await;
-          log.clone()
-        };
         let page_errors = match self.existing_page(&s).await {
           Some(page) => page.page_errors(ObservedFilter::All),
           None => Vec::new(),
         };
 
-        let mut matching = Vec::new();
-        for (idx, msg) in console_msgs.iter().enumerate() {
-          if !level.accepts(msg.type_str()) {
-            continue;
+        // Filter and paginate directly against the read-locked console log without
+        // cloning the entire `Vec<ConsoleMessage>` up front.
+        let (total, offset, items) = {
+          let log = handles.console.read().await;
+          let error_base = log.len();
+          let mut matched = Vec::new();
+          for (idx, msg) in log.iter().enumerate() {
+            if !level.accepts(msg.type_str()) {
+              continue;
+            }
+            if needle
+              .as_deref()
+              .is_some_and(|n| !msg.text().to_lowercase().contains(n))
+            {
+              continue;
+            }
+            matched.push(ConsoleEntryRef::Console(idx));
           }
-          let text = msg.text();
-          if needle.as_deref().is_some_and(|n| !text.to_lowercase().contains(n)) {
-            continue;
+          if level.accepts("pageerror") {
+            for (err_idx, err) in page_errors.iter().enumerate() {
+              if needle
+                .as_deref()
+                .is_some_and(|n| !format_page_error_text(err).to_lowercase().contains(n))
+              {
+                continue;
+              }
+              matched.push(ConsoleEntryRef::PageError(err_idx));
+            }
           }
-          matching.push(serde_json::json!({
-            "id": idx,
-            "type": msg.type_str(),
-            "text": text,
-            "location": msg.location(),
-            "timestamp": msg.timestamp(),
-          }));
-        }
 
-        let error_base = console_msgs.len();
-        for (err_idx, err) in page_errors.iter().enumerate() {
-          if !level.accepts("pageerror") {
-            continue;
+          let (total, offset, page_refs) = paginate(matched, p.offset, limit);
+          let mut items = Vec::with_capacity(page_refs.len());
+          for entry in page_refs {
+            match entry {
+              ConsoleEntryRef::Console(idx) => {
+                let msg = &log[idx];
+                items.push(serde_json::json!({
+                  "id": idx,
+                  "type": msg.type_str(),
+                  "text": cap_console_text(msg.text(), CONSOLE_MAX_MESSAGE_CHARS),
+                  "location": msg.location(),
+                  "timestamp": msg.timestamp(),
+                }));
+              },
+              ConsoleEntryRef::PageError(err_idx) => {
+                let err = &page_errors[err_idx];
+                items.push(serde_json::json!({
+                  "id": error_base + err_idx,
+                  "type": "pageerror",
+                  "text": cap_console_text(&format_page_error_text(err), CONSOLE_MAX_MESSAGE_CHARS),
+                  "location": err.location(),
+                  "timestamp": 0_u64,
+                }));
+              },
+            }
           }
-          let text = format_page_error_text(err);
-          if needle.as_deref().is_some_and(|n| !text.to_lowercase().contains(n)) {
-            continue;
-          }
-          matching.push(serde_json::json!({
-            "id": error_base + err_idx,
-            "type": "pageerror",
-            "text": text,
-            "location": err.location(),
-            "timestamp": 0_u64,
-          }));
-        }
+          (total, offset, items)
+        };
 
-        let (total, offset, items) = paginate(matching, p.offset, limit);
         let payload = serde_json::json!({
           "total": total,
           "offset": offset,
@@ -102,9 +137,9 @@ impl McpServer {
       .await
   }
 
-  /// `diagnostics(type: "console_detail")`: full detail (including CDP `stackTrace` frames)
+  /// `inspect(type: "console_detail")`: full detail (including CDP `stackTrace` frames)
   /// for one console or pageerror entry by numeric `id`.
-  pub(crate) async fn diag_console_detail(&self, p: DiagnosticsParams) -> Result<CallToolResult, ErrorData> {
+  pub(crate) async fn diag_console_detail(&self, p: InspectParams) -> Result<CallToolResult, ErrorData> {
     let raw_id = resolve_lookup_id(p.id.as_deref(), p.index)?;
     let idx: usize = raw_id.parse().map_err(|_| {
       Self::err(format!(
@@ -160,8 +195,8 @@ impl McpServer {
       .await
   }
 
-  /// `diagnostics(type: "network")`: paginated HTTP requests with `resource_type`, `filter`, and `summary`.
-  pub(crate) async fn diag_network(&self, p: DiagnosticsParams) -> Result<CallToolResult, ErrorData> {
+  /// `inspect(type: "network")`: paginated HTTP requests with `resource_type`, `filter`, and `summary`.
+  pub(crate) async fn diag_network(&self, p: InspectParams) -> Result<CallToolResult, ErrorData> {
     self
       .on_session(p.session.as_opt(), async |s| {
         let handles = self
@@ -173,19 +208,23 @@ impl McpServer {
         let needle = p.filter.as_deref().map(str::to_lowercase);
         let rt_filter = p.resource_type.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-        let matched: Vec<_> = {
+        // Filter & paginate indices first, cloning only the `<= limit` requests on this page.
+        let (total, offset, page) = {
           let log = handles.network.read().await;
-          log
+          let matched_indices: Vec<usize> = log
             .iter()
-            .filter(|req| {
+            .enumerate()
+            .filter(|(_, req)| {
               rt_filter.is_none_or(|rt| req.resource_type().eq_ignore_ascii_case(rt))
                 && needle.as_deref().is_none_or(|n| req.url().to_lowercase().contains(n))
             })
-            .cloned()
-            .collect()
+            .map(|(i, _)| i)
+            .collect();
+          let (total, offset, page_indices) = paginate(matched_indices, p.offset, limit);
+          let page: Vec<_> = page_indices.into_iter().map(|i| log[i].clone()).collect();
+          (total, offset, page)
         };
 
-        let (total, offset, page) = paginate(matched, p.offset, limit);
         let summary = p.summary.unwrap_or(false);
         let mut items = Vec::with_capacity(page.len());
         for req in &page {
@@ -207,9 +246,9 @@ impl McpServer {
       .await
   }
 
-  /// `diagnostics(type: "network_detail")`: full request/response headers, timing, security
+  /// `inspect(type: "network_detail")`: full request/response headers, timing, security
   /// details, and bounded response body (16 KiB) for one request by `id` or numeric `index`.
-  pub(crate) async fn diag_network_detail(&self, p: DiagnosticsParams) -> Result<CallToolResult, ErrorData> {
+  pub(crate) async fn diag_network_detail(&self, p: InspectParams) -> Result<CallToolResult, ErrorData> {
     let lookup = resolve_lookup_id(p.id.as_deref(), p.index)?;
 
     self
@@ -233,7 +272,7 @@ impl McpServer {
         let Some(req) = req else {
           return Err(Self::err(format!(
             "Network request '{lookup}' not found (total logged requests: {total}). \
-             Pass a request 'id' from diagnostics(type='network', summary=true)."
+             Pass a request 'id' from inspect(type='network', summary=true)."
           )));
         };
 
@@ -241,5 +280,18 @@ impl McpServer {
         Ok(self.ok_text(json_pretty(&detail)?))
       })
       .await
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn cap_console_text_leaves_short_messages_untouched_and_truncates_utf8_safely() {
+    assert_eq!(cap_console_text("hello", 10), "hello");
+    assert_eq!(cap_console_text("αβγδε", 5), "αβγδε");
+    let capped = cap_console_text("αβγ—🚀日本語", 5);
+    assert!(capped.starts_with("αβγ—🚀… [truncated 3 chars]"), "{capped}");
   }
 }

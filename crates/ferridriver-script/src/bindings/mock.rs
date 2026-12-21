@@ -5,21 +5,134 @@
 //! are drained directly from the shared session `QuickJS` VM via
 //! [`ferrimock::scripting::drain_registered_mocks`] — zero second `QuickJS` VM!
 
-use std::path::PathBuf;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ferridriver::mock::{Expected, HarLoadOptions, MockNotFound, MockRouter, UrlMatchingMode};
+use ferridriver::mock::{DirLoadOptions, Expected, HarLoadOptions, MockNotFound, MockRouter, UrlMatchingMode};
 use rquickjs::class::Trace;
 use rquickjs::function::Opt;
 use rquickjs::{Ctx, JsLifetime, Value};
 
-use crate::bindings::convert::{FerriResultCtxExt, json_to_js, readable, throw_named};
+use crate::bindings::convert::{FerriResultCtxExt, json_to_js, readable, throw_named, writable};
+
+struct MountedMock {
+  id: u64,
+  router: Arc<MockRouter>,
+  disposable: Arc<ferridriver::Disposable>,
+}
+
+#[derive(Default)]
+struct ActiveMockRoutes {
+  next_id: u64,
+  mounted: Vec<MountedMock>,
+}
+
+/// Per-realm registry of active `MockRouter`s mounted via `context.routeMock`
+/// or `page.routeMock`, backing `context.activeMocks()` and
+/// `await context.clearMocks()`.
+#[derive(JsLifetime)]
+struct MockRoutesUd(RefCell<ActiveMockRoutes>);
+
+fn ensure_mock_routes(ctx: &Ctx<'_>) {
+  if ctx.userdata::<MockRoutesUd>().is_none() {
+    let _ = ctx.store_userdata(MockRoutesUd(RefCell::new(ActiveMockRoutes::default())));
+  }
+}
+
+/// Track a newly mounted `(router, disposable)` pair in the realm's active mock
+/// registry and return its [`MockRouteHandleJs`].
+pub(crate) fn register_mounted_mock(
+  ctx: &Ctx<'_>,
+  router: Arc<MockRouter>,
+  disposable: ferridriver::Disposable,
+) -> MockRouteHandleJs {
+  ensure_mock_routes(ctx);
+  let disposable = Arc::new(disposable);
+  let id = ctx.userdata::<MockRoutesUd>().map_or(0, |ud| {
+    let mut state = ud.0.borrow_mut();
+    state.next_id = state.next_id.saturating_add(1);
+    let id = state.next_id;
+    state.mounted.push(MountedMock {
+      id,
+      router: Arc::clone(&router),
+      disposable: Arc::clone(&disposable),
+    });
+    id
+  });
+  MockRouteHandleJs { id, router, disposable }
+}
+
+fn unregister_mounted_mock(ctx: &Ctx<'_>, id: u64) {
+  if id == 0 {
+    return;
+  }
+  if let Some(ud) = ctx.userdata::<MockRoutesUd>() {
+    ud.0.borrow_mut().mounted.retain(|entry| entry.id != id);
+  }
+}
+
+/// Snapshot all active mounted mock routers in this realm for
+/// `context.activeMocks()`: returns an array of `{ mockCount, stats, coverage }`.
+pub(crate) fn active_mocks_js<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+  let routers: Vec<Arc<MockRouter>> = ctx.userdata::<MockRoutesUd>().map_or_else(Vec::new, |ud| {
+    ud.0
+      .borrow()
+      .mounted
+      .iter()
+      .map(|entry| Arc::clone(&entry.router))
+      .collect()
+  });
+  let items: Vec<serde_json::Value> = routers
+    .iter()
+    .map(|router| {
+      Ok(serde_json::json!({
+        "mockCount": router.mock_count(),
+        "stats": serde_json::to_value(router.stats())
+          .map_err(|e| throw_named(ctx, "Error", format!("serialize mock stats: {e}")))?,
+        "coverage": serde_json::to_value(router.coverage())
+          .map_err(|e| throw_named(ctx, "Error", format!("serialize mock coverage: {e}")))?,
+      }))
+    })
+    .collect::<rquickjs::Result<Vec<_>>>()?;
+  json_to_js(ctx, &serde_json::Value::Array(items))
+}
+
+/// Dispose every active mock router mounted in this realm and clear any
+/// pending `ferrimock` JS handler registrations, returning the count disposed.
+pub(crate) async fn clear_mocks_js(ctx: &Ctx<'_>) -> rquickjs::Result<usize> {
+  let mounted: Vec<MountedMock> = ctx
+    .userdata::<MockRoutesUd>()
+    .map_or_else(Vec::new, |ud| std::mem::take(&mut ud.0.borrow_mut().mounted));
+  ferrimock::scripting::clear_registered_mocks(ctx).map_err(|e| {
+    throw_named(
+      ctx,
+      "Error",
+      format!("failed to clear registered ferrimock handlers: {e}"),
+    )
+  })?;
+  let count = mounted.len();
+  let mut first_err = None;
+  for entry in mounted {
+    if let Err(err) = entry.disposable.dispose().await
+      && first_err.is_none()
+    {
+      first_err = Some(err);
+    }
+  }
+  if let Some(err) = first_err {
+    return Err(err).into_js_with(ctx);
+  }
+  Ok(count)
+}
 
 /// Live handle returned by `page.routeMock(options?)` and
 /// `context.routeMock(options?)`.
 #[derive(JsLifetime, Trace)]
 #[rquickjs::class(rename = "MockRouteHandle")]
 pub struct MockRouteHandleJs {
+  #[qjs(skip_trace)]
+  id: u64,
   #[qjs(skip_trace)]
   router: Arc<MockRouter>,
   #[qjs(skip_trace)]
@@ -30,6 +143,7 @@ impl MockRouteHandleJs {
   #[must_use]
   pub fn new(router: Arc<MockRouter>, disposable: ferridriver::Disposable) -> Self {
     Self {
+      id: 0,
       router,
       disposable: Arc::new(disposable),
     }
@@ -49,6 +163,7 @@ impl MockRouteHandleJs {
   /// Rejects if the backend fails to remove the route.
   #[qjs(rename = "dispose")]
   pub async fn dispose(&self, ctx: Ctx<'_>) -> rquickjs::Result<()> {
+    unregister_mounted_mock(&ctx, self.id);
     let disposable = Arc::clone(&self.disposable);
     disposable.dispose().await.into_js_with(&ctx)
   }
@@ -60,6 +175,7 @@ impl MockRouteHandleJs {
   /// As `dispose()`.
   #[qjs(rename = "remove")]
   pub async fn remove(&self, ctx: Ctx<'_>) -> rquickjs::Result<()> {
+    unregister_mounted_mock(&ctx, self.id);
     let disposable = Arc::clone(&self.disposable);
     disposable.dispose().await.into_js_with(&ctx)
   }
@@ -144,6 +260,7 @@ pub(crate) struct PreparedMockRoute {
   json: Option<String>,
   har: Option<String>,
   har_options: Option<HarLoadOptions>,
+  load_scripts: bool,
 }
 
 impl PreparedMockRoute {
@@ -151,17 +268,26 @@ impl PreparedMockRoute {
   /// (`yaml`/`json`/`har`) mock sources into the router.
   pub(crate) async fn finalize(self) -> ferridriver::Result<Arc<MockRouter>> {
     let har_opts = self.har_options.unwrap_or_default();
+    let dir_opts = DirLoadOptions {
+      load_scripts: self.load_scripts,
+    };
     if let Some(dir) = self.dir {
-      self.router.load_directory(&dir).await?;
+      self.router.load_directory_with_options(&dir, dir_opts).await?;
     }
     if let Some(path) = self.path {
-      self.router.load_path_with_har_options(&path, har_opts.clone()).await?;
+      self
+        .router
+        .load_path_with_options(&path, har_opts.clone(), dir_opts)
+        .await?;
     }
     if let Some(file) = self.file {
       self.router.load_file_with_har_options(&file, har_opts.clone()).await?;
     }
     for entry in self.files {
-      self.router.load_path_with_har_options(&entry, har_opts.clone()).await?;
+      self
+        .router
+        .load_path_with_options(&entry, har_opts.clone(), dir_opts)
+        .await?;
     }
     if let Some(yaml) = self.yaml {
       self.router.load_yaml_str(&yaml).await?;
@@ -284,6 +410,19 @@ pub(crate) fn prepare_route_mock<'js>(
     }
   }
 
+  let load_scripts = !is_sandboxed(ctx);
+  if is_read_restricted(ctx) {
+    validate_route_mock_inputs(
+      ctx,
+      yaml.as_deref(),
+      json.as_deref(),
+      dir.as_deref(),
+      path.as_deref(),
+      file.as_deref(),
+      &files,
+    )?;
+  }
+
   let guard = crate::bindings::net_policy::guard(crate::bindings::net_policy::realm_policy(ctx));
   let mut router = MockRouter::new()
     .with_not_found(not_found)
@@ -308,7 +447,205 @@ pub(crate) fn prepare_route_mock<'js>(
     json,
     har,
     har_options,
+    load_scripts,
   })
+}
+
+/// Validate all inline YAML/JSON and filesystem inputs passed to `routeMock`
+/// when the realm has restricted filesystem read permissions.
+fn validate_route_mock_inputs(
+  ctx: &Ctx<'_>,
+  yaml: Option<&str>,
+  json: Option<&str>,
+  dir: Option<&Path>,
+  path: Option<&Path>,
+  file: Option<&Path>,
+  files: &[PathBuf],
+) -> rquickjs::Result<()> {
+  if let Some(yaml_str) = yaml
+    && let Ok(collection) = ferrimock::config::MockCollectionConfig::from_yaml(yaml_str)
+  {
+    validate_collection_paths(ctx, &collection, None)?;
+  }
+  if let Some(json_str) = json
+    && let Ok(collection) = ferrimock::config::MockCollectionConfig::from_json(json_str)
+  {
+    validate_collection_paths(ctx, &collection, None)?;
+  }
+  for candidate in [dir, path, file].into_iter().flatten() {
+    validate_mock_path_tree(ctx, candidate)?;
+  }
+  for entry in files {
+    validate_mock_path_tree(ctx, entry)?;
+  }
+  Ok(())
+}
+
+/// Whether this realm has restricted filesystem read permissions.
+fn is_read_restricted(ctx: &Ctx<'_>) -> bool {
+  let Some(container) = ferrijs_std::permissions::container(ctx) else {
+    return false;
+  };
+  let perms = container.permissions();
+  !(perms.read.is_all() && perms.deny.read.is_empty())
+}
+
+/// Whether this realm runs under any sandbox restriction on filesystem,
+/// network, or process execution (disabling automatic `.js`/`.ts` mock script
+/// loading inside directories).
+fn is_sandboxed(ctx: &Ctx<'_>) -> bool {
+  let Some(container) = ferrijs_std::permissions::container(ctx) else {
+    return false;
+  };
+  let perms = container.permissions();
+  !(perms.read.is_all()
+    && perms.deny.read.is_empty()
+    && perms.write.is_all()
+    && perms.deny.write.is_empty()
+    && perms.net.is_all()
+    && perms.deny.net.is_empty()
+    && perms.run.is_all()
+    && perms.deny.run.is_empty())
+}
+
+fn resolve_collection_ref(base_dir: Option<&Path>, raw: &str) -> PathBuf {
+  let p = Path::new(raw);
+  if p.is_absolute() {
+    p.to_path_buf()
+  } else if let Some(dir) = base_dir {
+    dir.join(p)
+  } else {
+    p.to_path_buf()
+  }
+}
+
+fn check_response_paths(
+  ctx: &Ctx<'_>,
+  base_dir: Option<&Path>,
+  resp: &ferrimock::config::ResponseConfig,
+) -> rquickjs::Result<()> {
+  if let ferrimock::config::ResponseConfig::Structured {
+    file, template_file, ..
+  } = resp
+  {
+    if let Some(f) = file {
+      let resolved = resolve_collection_ref(base_dir, f);
+      readable(ctx, &resolved)?;
+    }
+    if let Some(tf) = template_file {
+      let resolved = resolve_collection_ref(base_dir, tf);
+      readable(ctx, &resolved)?;
+    }
+  }
+  Ok(())
+}
+
+/// Validate every filesystem path referenced inside a parsed `ferrimock`
+/// collection (`response.file`, `response.template_file`, `states`,
+/// `on_conflict`, `serve.schema`, `world.schemas`, `world.persistence`)
+/// against the realm's permissions before `ferrimock` loads any of them.
+fn validate_collection_paths(
+  ctx: &Ctx<'_>,
+  collection: &ferrimock::config::MockCollectionConfig,
+  base_dir: Option<&Path>,
+) -> rquickjs::Result<()> {
+  for mock in &collection.mocks {
+    if let Some(ref resp) = mock.response_config {
+      check_response_paths(ctx, base_dir, resp)?;
+    }
+    if let Some(ref states) = mock.states {
+      for resp in states.values() {
+        check_response_paths(ctx, base_dir, resp)?;
+      }
+    }
+    if let Some(ref on_conflict) = mock.on_conflict {
+      check_response_paths(ctx, base_dir, on_conflict)?;
+    }
+    if let Some(ref serve) = mock.serve
+      && let Some(schema) = serve.schema()
+    {
+      let resolved = resolve_collection_ref(base_dir, schema);
+      readable(ctx, &resolved)?;
+    }
+  }
+  if let Some(ref world) = collection.world {
+    for schema in &world.schemas {
+      let resolved = resolve_collection_ref(base_dir, schema);
+      readable(ctx, &resolved)?;
+    }
+    if let Some(ref persistence) = world.persistence {
+      let resolved = resolve_collection_ref(base_dir, persistence);
+      readable(ctx, &resolved)?;
+      writable(ctx, &resolved)?;
+    }
+  }
+  Ok(())
+}
+
+fn validate_collection_file_refs(ctx: &Ctx<'_>, file_path: &Path) -> rquickjs::Result<()> {
+  let Some(ext) = file_path.extension().and_then(|e| e.to_str()) else {
+    return Ok(());
+  };
+  let lower = ext.to_ascii_lowercase();
+  let Ok(content) = std::fs::read_to_string(file_path) else {
+    return Ok(());
+  };
+  let parsed = match lower.as_str() {
+    "yaml" | "yml" => ferrimock::config::MockCollectionConfig::from_yaml(&content).ok(),
+    "json" => ferrimock::config::MockCollectionConfig::from_json(&content).ok(),
+    _ => None,
+  };
+  if let Some(collection) = parsed {
+    validate_collection_paths(ctx, &collection, file_path.parent())?;
+  }
+  Ok(())
+}
+
+/// Validate a file or directory passed to `routeMock` under a read-restricted
+/// realm: verifies canonical targets, rejects symlinks inside loaded
+/// directories whose target fails `readable(ctx, ...)`, and checks internal
+/// `file:`/`template_file:` references inside YAML/JSON mock files.
+fn validate_mock_path_tree(ctx: &Ctx<'_>, root: &Path) -> rquickjs::Result<()> {
+  readable(ctx, root)?;
+  if let Ok(canonical) = std::fs::canonicalize(root) {
+    readable(ctx, &canonical)?;
+  }
+  let Ok(meta) = std::fs::metadata(root) else {
+    return Ok(());
+  };
+  if meta.is_file() {
+    return validate_collection_file_refs(ctx, root);
+  }
+  if !meta.is_dir() {
+    return Ok(());
+  }
+  let Ok(entries) = std::fs::read_dir(root) else {
+    return Ok(());
+  };
+  for entry in entries.flatten() {
+    let entry_path = entry.path();
+    readable(ctx, &entry_path)?;
+    if let Ok(sym_meta) = std::fs::symlink_metadata(&entry_path)
+      && sym_meta.file_type().is_symlink()
+    {
+      if let Ok(canonical) = std::fs::canonicalize(&entry_path) {
+        readable(ctx, &canonical)?;
+      } else if let Ok(target) = std::fs::read_link(&entry_path) {
+        let resolved = if target.is_absolute() {
+          target
+        } else {
+          entry_path
+            .parent()
+            .map_or_else(|| target.clone(), |parent| parent.join(&target))
+        };
+        readable(ctx, &resolved)?;
+      }
+    }
+    if entry_path.is_file() {
+      validate_collection_file_refs(ctx, &entry_path)?;
+    }
+  }
+  Ok(())
 }
 
 fn parse_opt_readable_path<'js>(
@@ -1185,6 +1522,223 @@ mocks:
       invalid.result.outcome,
       Outcome::Ok { ref success } if success.value == json!({ "threw": true, "name": "TypeError" })
     ));
+
+    session.close().await.expect("close session");
+  }
+
+  #[tokio::test]
+  async fn context_active_mocks_and_clear_mocks_manage_mounted_routers() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (state, ctx, session) = test_context_session(tmp.path()).await;
+
+    let setup = session
+      .execute(
+        r"
+          const h1 = await context.routeMock({
+            yaml: 'mocks:\n  - id: m1\n    match: { method: GET, url: /api/a }\n    response: { status: 200, body: a }\n',
+          });
+          const h2 = await context.routeMock({
+            yaml: 'mocks:\n  - id: m2\n    match: { method: GET, url: /api/b }\n    response: { status: 200, body: b }\n  - id: m3\n    match: { method: GET, url: /api/c }\n    response: { status: 200, body: c }\n',
+          });
+          const activeBefore = context.activeMocks();
+          await h1.dispose();
+          const activeAfterOneDispose = context.activeMocks();
+          const clearedCount = await context.clearMocks();
+          const activeAfterClear = context.activeMocks();
+          return {
+            beforeLen: activeBefore.length,
+            beforeCounts: activeBefore.map((m) => m.mockCount),
+            hasStatsAndCoverage: activeBefore.every((m) => m.stats && m.coverage),
+            afterDisposeLen: activeAfterOneDispose.length,
+            afterDisposeCount: activeAfterOneDispose[0]?.mockCount,
+            clearedCount,
+            afterClearLen: activeAfterClear.length,
+          };
+        ",
+        &[],
+        RunOptions::default(),
+        &ctx,
+      )
+      .await;
+    let Outcome::Ok { success } = setup.result.outcome else {
+      panic!("expected Ok outcome, got: {:?}", setup.result.outcome);
+    };
+    assert_eq!(success.value["beforeLen"], 2);
+    assert_eq!(success.value["beforeCounts"], json!([1, 2]));
+    assert_eq!(success.value["hasStatsAndCoverage"], true);
+    assert_eq!(success.value["afterDisposeLen"], 1);
+    assert_eq!(success.value["afterDisposeCount"], 2);
+    assert_eq!(success.value["clearedCount"], 1);
+    assert_eq!(success.value["afterClearLen"], 0);
+
+    let remaining = {
+      let reg = state.read().await.context_routes_handle();
+      let guard = reg.read().await;
+      guard.get("default:default").map_or(0, Vec::len)
+    };
+    assert_eq!(remaining, 0, "clearMocks must dispose all mounted context routes");
+
+    session.close().await.expect("close session");
+  }
+
+  async fn restricted_context_session(root: &std::path::Path) -> (RunContext, Session) {
+    let restricted_perms = ferrijs::Permissions::none().allow_read([root]);
+    let state = ferridriver::state::BrowserState::with_plan(
+      ferridriver::state::ConnectMode::Launch,
+      ferridriver::options::LaunchPlan::default(),
+    )
+    .into_shared();
+    let browser_ctx =
+      Arc::new(ferridriver::context::ContextRef::new_async(Arc::clone(&state), "default".to_owned()).await);
+    let ctx = RunContext {
+      vars: Arc::new(InMemoryVars::new()),
+      script_root: root.to_path_buf(),
+      artifacts: None,
+      page: None,
+      browser_context: Some(browser_ctx),
+      request: None,
+      browser: None,
+      extensions: Vec::new(),
+      host: ExtensionHost::Script,
+      caps: ScriptCaps::default().with_permissions(restricted_perms),
+      session: Some("default:default".to_owned()),
+    };
+    let session = Session::create(ScriptEngineConfig::default(), &ctx)
+      .await
+      .expect("create restricted session");
+    (ctx, session)
+  }
+
+  #[tokio::test]
+  async fn route_mock_sandbox_blocks_inline_file_escape_and_directory_scripts() {
+    let allowed = tempfile::tempdir().expect("allowed tempdir");
+    let forbidden = tempfile::tempdir().expect("forbidden tempdir");
+
+    let secret_file = forbidden.path().join("secret.txt");
+    tokio::fs::write(&secret_file, "TOP_SECRET_HOST_DATA")
+      .await
+      .expect("write secret");
+    let allowed_body = allowed.path().join("ok.txt");
+    tokio::fs::write(&allowed_body, "ALLOWED_BODY")
+      .await
+      .expect("write allowed body");
+
+    let mocks_dir = allowed.path().join("mocks");
+    tokio::fs::create_dir_all(&mocks_dir).await.expect("create mocks dir");
+    tokio::fs::write(
+      mocks_dir.join("ok.yaml"),
+      "mocks:\n  - id: yaml-ok\n    match: { method: GET, url: /api/yaml }\n    response: { status: 200, body: ok }\n",
+    )
+    .await
+    .expect("write yaml");
+    tokio::fs::write(
+      mocks_dir.join("evil.mjs"),
+      "import { http, HttpResponse } from 'ferrimock';\nhttp.get('/api/evil', () => HttpResponse.text('pwned'));\n",
+    )
+    .await
+    .expect("write evil script");
+
+    let (ctx, session) = restricted_context_session(allowed.path()).await;
+    let args = [json!({
+      "secretFile": secret_file.to_string_lossy(),
+      "allowedBody": allowed_body.to_string_lossy(),
+      "mocksDir": mocks_dir.to_string_lossy(),
+    })];
+    let run = session
+      .execute(
+        r"
+          const [{ secretFile, allowedBody, mocksDir }] = args;
+          const tryMount = async (opts) => {
+            try {
+              const h = await context.routeMock(opts);
+              const count = h.mockCount();
+              await h.dispose();
+              return { ok: true, count };
+            } catch (e) {
+              return { ok: false, name: e.name };
+            }
+          };
+
+          const yamlFileEscape = await tryMount({
+            yaml: `mocks:\n  - id: leak\n    match: { method: GET, url: /leak }\n    response:\n      status: 200\n      file: ${JSON.stringify(secretFile)}\n`,
+          });
+          const jsonTemplateFileEscape = await tryMount({
+            json: JSON.stringify({
+              mocks: [{
+                id: 'leak-tpl',
+                match: { method: 'GET', url: '/leak-tpl' },
+                response: { status: 200, template_file: secretFile },
+              }],
+            }),
+          });
+          const yamlAllowedFile = await tryMount({
+            yaml: `mocks:\n  - id: ok\n    match: { method: GET, url: /ok }\n    response:\n      status: 200\n      file: ${JSON.stringify(allowedBody)}\n`,
+          });
+          const dirResult = await tryMount({ dir: mocksDir });
+
+          return { yamlFileEscape, jsonTemplateFileEscape, yamlAllowedFile, dirResult };
+        ",
+        &args,
+        RunOptions::default(),
+        &ctx,
+      )
+      .await;
+    let Outcome::Ok { success } = run.result.outcome else {
+      panic!("expected Ok outcome, got: {:?}", run.result.outcome);
+    };
+    assert_eq!(
+      success.value["yamlFileEscape"],
+      json!({ "ok": false, "name": "PermissionDeniedError" })
+    );
+    assert_eq!(
+      success.value["jsonTemplateFileEscape"],
+      json!({ "ok": false, "name": "PermissionDeniedError" })
+    );
+    assert_eq!(success.value["yamlAllowedFile"], json!({ "ok": true, "count": 1 }));
+    // Only the 1 YAML mock loaded; evil.mjs was skipped via DirLoadOptions { load_scripts: false }.
+    assert_eq!(success.value["dirResult"], json!({ "ok": true, "count": 1 }));
+
+    session.close().await.expect("close session");
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn route_mock_sandbox_blocks_directory_symlink_escape() {
+    let allowed = tempfile::tempdir().expect("allowed tempdir");
+    let forbidden = tempfile::tempdir().expect("forbidden tempdir");
+    let symlink_dir = allowed.path().join("symlink_mocks");
+    tokio::fs::create_dir_all(&symlink_dir)
+      .await
+      .expect("create symlink_mocks");
+    let outside_yaml = forbidden.path().join("outside.yaml");
+    tokio::fs::write(
+      &outside_yaml,
+      "mocks:\n  - id: out\n    match: { method: GET, url: /out }\n    response: { status: 200, body: out }\n",
+    )
+    .await
+    .expect("write outside yaml");
+    std::os::unix::fs::symlink(&outside_yaml, symlink_dir.join("escape.yaml")).expect("symlink");
+
+    let (ctx, session) = restricted_context_session(allowed.path()).await;
+    let sym_run = session
+      .execute(
+        r"
+          try {
+            await context.routeMock({ dir: args[0] });
+            return { ok: true };
+          } catch (e) {
+            return { ok: false, name: e.name };
+          }
+        ",
+        &[json!(symlink_dir.to_string_lossy())],
+        RunOptions::default(),
+        &ctx,
+      )
+      .await;
+    let Outcome::Ok { success: sym_ok } = sym_run.result.outcome else {
+      panic!("expected Ok outcome, got: {:?}", sym_run.result.outcome);
+    };
+    assert_eq!(sym_ok.value, json!({ "ok": false, "name": "PermissionDeniedError" }));
 
     session.close().await.expect("close session");
   }

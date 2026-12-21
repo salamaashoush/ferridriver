@@ -3,27 +3,26 @@
 //! Each submodule defines tools in a separate `#[tool_router]` impl block.
 //! Routers are combined via `+` in `McpServer::tool_router()`.
 //!
-//! # Surface by category
+//! # Surface by category (14 tools)
 //!
 //! - **navigation** — session bootstrap: `connect`, `navigate`, `page`
 //! - **content** — observation + light JS: `snapshot`, `screenshot`,
-//!   `evaluate`, `search_page`, `extract_structured`
-//! - **network** — session diagnostics: `diagnostics`
-//! - **script** — imperative scripting: `run_script` (the action path)
+//!   `search_page`, `evaluate`
+//! - **network** — read-only observation & active auditing: `inspect`, `audit`
+//! - **script** — imperative scripting & mocking: `run_script`
 //! - **bdd** — `run_bdd`: Gherkin features (inline or files) through the
 //!   same engine as the `ferridriver bdd` CLI (JS/TS steps included)
-//! - **extensions** — `ferridriver_extensions`: introspect loaded extensions
+//! - **extensions** — `ferridriver_extensions`: introspect or reload extensions
 //! - **webmcp** — `webmcp_tools`, `webmcp_call`: the tools a page registers
-//!   for agents through `WebMCP`
+//!   for agents through `WebMCP` and 3P `DevTools`
 //!
-//! Browser interaction flows through `run_script`, which exposes `page`,
-//! `context`, and `request` globals over the ferridriver core.
+//! Browser interaction and declarative mocking flow through `run_script`,
+//! which exposes `page`, `context`, and `request` globals over the ferridriver core.
 
 pub mod bdd;
 pub mod content;
 mod diagnostics;
 pub mod extensions;
-pub mod mock;
 pub mod navigation;
 pub mod network;
 pub mod script;
@@ -43,7 +42,6 @@ impl McpServer {
     Self::navigation_router()
       + Self::content_router()
       + Self::network_router()
-      + Self::mock_router()
       + Self::script_router()
       + Self::bdd_router()
       + Self::extensions_router()

@@ -4,9 +4,9 @@ use super::McpServer;
 use rmcp::{
   ErrorData, RoleServer, ServerHandler,
   model::{
-    CallToolResponse, GetPromptRequestParams, GetPromptResponse, ListPromptsResult, ListResourcesResult,
-    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, Resource, ServerCapabilities,
-    ServerConfig,
+    CallToolResponse, CompleteRequestParams, CompleteResult, GetPromptRequestParams, GetPromptResponse,
+    ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResponse, Resource, ServerCapabilities, ServerConfig,
   },
   service::RequestContext,
   tool_handler,
@@ -75,12 +75,13 @@ impl ServerHandler for McpServer {
         .enable_tool_list_changed()
         .enable_resources()
         .enable_prompts()
+        .enable_completions()
         .build(),
     )
-    .with_server_info(rmcp::model::Implementation::new(
-      self.config.server_name(),
-      env!("CARGO_PKG_VERSION"),
-    ))
+    .with_server_info(
+      rmcp::model::Implementation::new(self.config.server_name(), env!("CARGO_PKG_VERSION"))
+        .with_title("Ferridriver Browser Automation"),
+    )
     .with_instructions(self.instructions_with_paths())
   }
 
@@ -106,6 +107,11 @@ impl ServerHandler for McpServer {
     // dispatch (so the progress token isn't lost), leaving `request.meta`
     // empty — read the trace context from the context, not the request.
     let span = tool_call_span(request.name.as_ref(), Some(&context.meta));
+    let ct = context.ct.clone();
+
+    if ct.is_cancelled() {
+      return Ok(self.tool_failure(&Self::err("request cancelled")).into());
+    }
 
     // Promoted extension tools live outside the static router (their set
     // changes on reload), so dispatch them here. Built-ins win: a
@@ -113,18 +119,28 @@ impl ServerHandler for McpServer {
     if !self.tool_router.has_route(request.name.as_ref()) && self.has_promoted_extension_tool(request.name.as_ref()) {
       let name = request.name.to_string();
       let args = serde_json::Value::Object(request.arguments.unwrap_or_default());
-      return match Box::pin(self.invoke_extension_tool(&name, args).instrument(span)).await {
-        Ok(result) => Ok(result.into()),
-        Err(e) if e.code == rmcp::model::ErrorCode::INTERNAL_ERROR => Ok(Self::tool_failure(&e).into()),
-        Err(e) => Err(e),
+      let call = Box::pin(self.invoke_extension_tool(&name, args).instrument(span));
+      return tokio::select! {
+        biased;
+        () = ct.cancelled() => Ok(self.tool_failure(&Self::err("request cancelled")).into()),
+        res = call => match res {
+          Ok(result) => Ok(result.into()),
+          Err(e) if e.code == rmcp::model::ErrorCode::INTERNAL_ERROR => Ok(self.tool_failure(&e).into()),
+          Err(e) => Err(e),
+        },
       };
     }
 
     let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-    match self.tool_router.call(tcc).instrument(span).await {
-      Ok(result) => Ok(result),
-      Err(e) if e.code == rmcp::model::ErrorCode::INTERNAL_ERROR => Ok(Self::tool_failure(&e).into()),
-      Err(e) => Err(e),
+    let call = self.tool_router.call(tcc).instrument(span);
+    tokio::select! {
+      biased;
+      () = ct.cancelled() => Ok(self.tool_failure(&Self::err("request cancelled")).into()),
+      res = call => match res {
+        Ok(result) => Ok(result),
+        Err(e) if e.code == rmcp::model::ErrorCode::INTERNAL_ERROR => Ok(self.tool_failure(&e).into()),
+        Err(e) => Err(e),
+      },
     }
   }
 
@@ -171,15 +187,18 @@ impl ServerHandler for McpServer {
     let contexts = state.list_contexts().await;
     drop(state);
 
-    let mut resources = Vec::new();
+    // Static progressive-discovery documentation resources come first so
+    // callers (and conformance smoke checks) can read them with zero browser
+    // launch.
+    let mut resources = Self::doc_resources();
     let res = |uri: &str, name: &str, desc: &str, mime: &str| -> Resource {
       Resource::new(uri, name).with_description(desc).with_mime_type(mime)
     };
 
     for c in &contexts {
       let s = &c.name;
-      let url = c.pages.iter().find(|p| p.active).map_or("", |p| p.url.as_str());
-      let title = c.pages.iter().find(|p| p.active).map_or("", |p| p.title.as_str());
+      let url = self.redact_str(c.pages.iter().find(|p| p.active).map_or("", |p| p.url.as_str()));
+      let title = self.redact_str(c.pages.iter().find(|p| p.active).map_or("", |p| p.title.as_str()));
       resources.push(res(
         &format!("browser://session/{s}/page-info"),
         &format!("[{s}] Page Info"),
@@ -229,6 +248,24 @@ impl ServerHandler for McpServer {
     Ok(result)
   }
 
+  fn list_resource_templates(
+    &self,
+    _request: Option<PaginatedRequestParams>,
+    _context: RequestContext<RoleServer>,
+  ) -> impl std::future::Future<Output = Result<ListResourceTemplatesResult, ErrorData>> + Send {
+    std::future::ready(Ok(ListResourceTemplatesResult::with_all_items(
+      Self::resource_templates(),
+    )))
+  }
+
+  async fn complete(
+    &self,
+    request: CompleteRequestParams,
+    _context: RequestContext<RoleServer>,
+  ) -> Result<CompleteResult, ErrorData> {
+    Ok(self.complete_argument(&request).await)
+  }
+
   async fn read_resource(
     &self,
     request: ReadResourceRequestParams,
@@ -251,5 +288,26 @@ impl ServerHandler for McpServer {
     _context: RequestContext<RoleServer>,
   ) -> impl std::future::Future<Output = Result<GetPromptResponse, ErrorData>> + Send {
     std::future::ready(Self::prompt_messages(&request).map(Into::into))
+  }
+}
+
+#[cfg(test)]
+mod handler_info_tests {
+  use super::*;
+  use ferridriver::backend::BackendKind;
+  use ferridriver::state::ConnectMode;
+
+  #[test]
+  fn server_info_advertises_title_and_completions_capability() {
+    let server = McpServer::new_headless(ConnectMode::Launch, BackendKind::CdpPipe, true);
+    let info = server.get_info();
+    assert_eq!(
+      info.server_info.title.as_deref(),
+      Some("Ferridriver Browser Automation")
+    );
+    assert!(info.capabilities.completions.is_some());
+    assert!(info.capabilities.resources.is_some());
+    assert!(info.capabilities.prompts.is_some());
+    assert!(info.capabilities.tools.is_some());
   }
 }

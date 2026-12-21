@@ -747,6 +747,33 @@ impl BrowserState {
     Ok(())
   }
 
+  /// Read-only fast-path check for single-tab contexts: returns `true` iff
+  /// `context` exists and has exactly one non-closed page. Allows callers to
+  /// avoid acquiring a write lock on `BrowserState` in the common single-tab case.
+  #[must_use]
+  pub fn is_single_open_page(&self, context: &str) -> bool {
+    self
+      .context(context)
+      .is_ok_and(|ctx| ctx.pages.len() == 1 && !ctx.pages[0].is_closed())
+  }
+
+  /// Read-only counterpart to [`Self::open_pages`]: returns `Ok(Some((pages, active)))`
+  /// when `context` exists and has no closed pages needing pruning, or `Ok(None)` when
+  /// closed pages are present and the caller should fall back to [`Self::open_pages`]
+  /// under a write lock.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the context does not exist.
+  pub fn open_pages_if_clean(&self, context: &str) -> Result<Option<(Vec<AnyPage>, Option<usize>)>> {
+    let ctx = self.context(context)?;
+    if ctx.pages.iter().any(AnyPage::is_closed) {
+      return Ok(None);
+    }
+    let active = (!ctx.pages.is_empty()).then(|| ctx.active_page_idx.min(ctx.pages.len() - 1));
+    Ok(Some((ctx.pages.clone(), active)))
+  }
+
   /// The open pages of `context` in the order they were listed, which is
   /// the order [`Self::select_page`] indexes, and which of them is active.
   /// `None` for the index once nothing is open.

@@ -173,7 +173,7 @@ struct SecretsRedactor {
 impl ferrijs::Redactor for SecretsRedactor {
   fn redact<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
     let first = self.primary.redact(text);
-    if self.scoped.is_empty() {
+    if !self.scoped.has_redactions() {
       return first;
     }
     match first {
@@ -183,7 +183,7 @@ impl ferrijs::Redactor for SecretsRedactor {
   }
 
   fn is_empty(&self) -> bool {
-    self.primary.is_empty() && self.scoped.is_empty()
+    self.primary.is_empty() && !self.scoped.has_redactions()
   }
 }
 
@@ -819,7 +819,7 @@ impl Session {
       };
       resources.procs.publish_env(&config.env);
       let script_root = context.script_root.clone();
-      let mut builder = Runtime::builder()
+      let builder = Runtime::builder()
         .limits(config.limits())
         .console(config.console())
         .modules(ModulePolicy::new(&script_root))
@@ -834,13 +834,11 @@ impl Session {
         .fs_global(true)
         .fetch(Arc::clone(&fetch) as Arc<dyn ferrijs::fetch::FetchBackend>)
         .extension(ferrimock::scripting::FerrimockExtension)
-        .extension(extension);
-      if !config.secrets.is_empty() || !config.scoped_secrets.is_empty() {
-        builder = builder.redactor(Arc::new(SecretsRedactor {
+        .extension(extension)
+        .redactor(Arc::new(SecretsRedactor {
           primary: config.secrets.clone(),
           scoped: Arc::clone(&config.scoped_secrets),
         }));
-      }
       let rt = builder.build().await?;
       Ok(Self {
         resources,
@@ -1292,5 +1290,69 @@ mod tests {
     assert_eq!(val["emailHasAt"], true);
     assert_eq!(val["reqUrl"], "https://example.test/ping");
     assert_eq!(val["headerVal"], "1");
+  }
+
+  #[tokio::test]
+  async fn ephemeral_only_secrets_are_redacted_even_without_static_secrets() {
+    use super::{ExtensionHost, RunContext, RunOptions, ScriptCaps, ScriptEngineConfig, Session};
+    use crate::result::Outcome;
+    use crate::vars::InMemoryVars;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scoped = Arc::new(ferridriver::secret_fill::ScopedSecretStore::new());
+    let config = ScriptEngineConfig {
+      scoped_secrets: Arc::clone(&scoped),
+      ..ScriptEngineConfig::default()
+    };
+    let ctx = RunContext {
+      vars: Arc::new(InMemoryVars::new()),
+      script_root: tmp.path().to_path_buf(),
+      artifacts: None,
+      page: None,
+      browser_context: None,
+      request: None,
+      browser: None,
+      extensions: Vec::new(),
+      host: ExtensionHost::Script,
+      caps: ScriptCaps::default(),
+      session: Some("default:default".to_owned()),
+    };
+
+    // Session starts with ZERO static secrets and ZERO ephemeral redactions.
+    let session = Session::create(config, &ctx).await.expect("create session");
+
+    // Register an ephemeral TOTP code AFTER session creation.
+    scoped.register_ephemeral_redaction("login_totp", "938471");
+
+    let run = session
+      .execute(
+        r"
+          console.log('totp=' + '938471');
+          return { leaked: 'code is 938471' };
+        ",
+        &[],
+        RunOptions::default(),
+        &ctx,
+      )
+      .await;
+    let Outcome::Ok { success } = run.result.outcome else {
+      panic!("expected Outcome::Ok, got {:?}", run.result.outcome);
+    };
+    assert_eq!(
+      success.value["leaked"].as_str(),
+      Some("code is <secret>login_totp</secret>")
+    );
+    assert!(
+      run
+        .result
+        .console
+        .iter()
+        .any(|e| e.message.contains("<secret>login_totp</secret>") && !e.message.contains("938471")),
+      "console entries must redact ephemeral secret: {:?}",
+      run.result.console
+    );
+
+    session.close().await.expect("close session");
   }
 }

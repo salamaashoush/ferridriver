@@ -9,18 +9,33 @@
 //! size ceiling has to know which files the CURRENT run produced, or the
 //! sweep would delete the screenshot a caller is being handed the path to.
 
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::error::ScriptError;
 
-/// A directory scripts write into, plus every path handed out for writing.
+/// Maximum number of recent write entries retained in [`OutputDir`].
+/// Bounds memory in long-lived servers while keeping recent write history
+/// available for per-run budget sweeps and [`OutputDir::written`].
+pub const MAX_WRITTEN_ENTRIES: usize = 4096;
+
+#[derive(Debug, Default)]
+struct WrittenLog {
+  /// Monotonic counter incremented on every [`OutputDir::resolve_write`] call.
+  seq: usize,
+  /// Bounded `(seq, path)` ring buffer of recent writes (newest at back).
+  entries: VecDeque<(usize, PathBuf)>,
+}
+
+/// A directory scripts write into, plus a bounded record of recent paths
+/// handed out for writing.
 ///
 /// Cheap to clone — the canonicalised root and a shared handle to the
 /// write record. A clone is the same directory, so it is the same record.
 #[derive(Debug, Clone)]
 pub struct OutputDir {
   root: PathBuf,
-  written: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<PathBuf>>>,
+  written: std::sync::Arc<std::sync::Mutex<WrittenLog>>,
 }
 
 impl OutputDir {
@@ -41,7 +56,7 @@ impl OutputDir {
     }
     Ok(Self {
       root: canonical,
-      written: std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new())),
+      written: std::sync::Arc::new(std::sync::Mutex::new(WrittenLog::default())),
     })
   }
 
@@ -51,14 +66,81 @@ impl OutputDir {
     &self.root
   }
 
-  /// Every path [`Self::resolve_write`] has handed out.
+  /// Every path [`Self::resolve_write`] has handed out (bounded to the most
+  /// recent [`MAX_WRITTEN_ENTRIES`] writes).
   #[must_use]
-  pub fn written(&self) -> std::collections::BTreeSet<PathBuf> {
+  pub fn written(&self) -> BTreeSet<PathBuf> {
     self
       .written
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .clone()
+      .entries
+      .iter()
+      .map(|(_, path)| path.clone())
+      .collect()
+  }
+
+  /// O(1) monotonic cursor representing the write log position right now.
+  /// Pass this value to [`Self::written_since`] or [`Self::drain_written_since`]
+  /// after a run to collect only the paths written during that run without
+  /// cloning the entire write set before and after.
+  #[must_use]
+  pub fn written_cursor(&self) -> usize {
+    self
+      .written
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .seq
+  }
+
+  /// Non-destructively collect every path written at or after cursor `since`,
+  /// returning `(paths, current_cursor)`. Safe when concurrent runs share the
+  /// same [`OutputDir`].
+  #[must_use]
+  pub fn written_since(&self, since: usize) -> (BTreeSet<PathBuf>, usize) {
+    let log = self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let paths = log
+      .entries
+      .iter()
+      .filter(|(seq, _)| *seq >= since)
+      .map(|(_, path)| path.clone())
+      .collect();
+    (paths, log.seq)
+  }
+
+  /// Return paths written at or after cursor `since` (in write order) and
+  /// remove those drained entries from the log, returning `(paths, current_cursor)`.
+  #[must_use]
+  pub fn drain_written_since(&self, since: usize) -> (Vec<PathBuf>, usize) {
+    let mut log = self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut out = Vec::new();
+    let mut kept = VecDeque::with_capacity(log.entries.len());
+    while let Some((seq, path)) = log.entries.pop_front() {
+      if seq >= since {
+        out.push(path);
+      } else {
+        kept.push_back((seq, path));
+      }
+    }
+    log.entries = kept;
+    (out, log.seq)
+  }
+
+  /// Drain and return every currently recorded written path.
+  #[must_use]
+  pub fn take_written(&self) -> BTreeSet<PathBuf> {
+    let mut log = self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    log.entries.drain(..).map(|(_, path)| path).collect()
+  }
+
+  /// Drop recorded entries whose files no longer exist on disk (e.g. after an
+  /// output-budget eviction sweep), returning how many entries were pruned.
+  #[must_use]
+  pub fn prune_missing(&self) -> usize {
+    let mut log = self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = log.entries.len();
+    log.entries.retain(|(_, path)| path.exists());
+    before.saturating_sub(log.entries.len())
   }
 
   /// Where `name` points, without touching the filesystem.
@@ -103,8 +185,13 @@ impl OutputDir {
       std::fs::create_dir_all(parent)
         .map_err(|e| ScriptError::internal(format!("cannot create parent directory: {e}")))?;
     }
-    if let Ok(mut written) = self.written.lock() {
-      written.insert(full.clone());
+    if let Ok(mut log) = self.written.lock() {
+      let id = log.seq;
+      log.seq = log.seq.saturating_add(1);
+      if log.entries.len() >= MAX_WRITTEN_ENTRIES {
+        log.entries.pop_front();
+      }
+      log.entries.push_back((id, full.clone()));
     }
     Ok(full)
   }
@@ -153,5 +240,35 @@ mod tests {
   fn an_empty_name_is_still_a_mistake() {
     let (_tmp, dir) = tmp_dir();
     assert!(dir.resolve("").is_err());
+  }
+
+  #[test]
+  fn cursor_and_drain_helpers_track_incremental_writes_and_bound_growth() {
+    let (_tmp, dir) = tmp_dir();
+    let p1 = dir.resolve_write("a.txt").expect("a");
+    let cursor = dir.written_cursor();
+    let p2 = dir.resolve_write("b.txt").expect("b");
+    let p3 = dir.resolve_write("c.txt").expect("c");
+
+    let (since, next) = dir.written_since(cursor);
+    assert_eq!(next, 3);
+    assert!(!since.contains(&p1));
+    assert!(since.contains(&p2));
+    assert!(since.contains(&p3));
+
+    let (drained, after_drain) = dir.drain_written_since(cursor);
+    assert_eq!(drained, vec![p2, p3]);
+    assert_eq!(after_drain, 3);
+    assert_eq!(dir.written(), BTreeSet::from([p1.clone()]));
+
+    let taken = dir.take_written();
+    assert_eq!(taken, BTreeSet::from([p1]));
+    assert!(dir.written().is_empty());
+
+    // Bound growth beyond MAX_WRITTEN_ENTRIES.
+    for i in 0..(MAX_WRITTEN_ENTRIES + 50) {
+      let _ = dir.resolve_write(&format!("item-{i}.txt")).expect("write");
+    }
+    assert!(dir.written().len() <= MAX_WRITTEN_ENTRIES);
   }
 }

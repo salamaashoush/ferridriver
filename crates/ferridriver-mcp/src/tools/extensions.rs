@@ -21,25 +21,19 @@ use crate::server::McpServer;
 #[derive(Debug, Default, Clone, Copy, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ExtensionsAction {
-  /// Report the live registry (default).
+  // Report the live registry (default).
   #[default]
   List,
-  /// Re-resolve, re-bundle and re-install every configured extension,
-  /// then report the new registry.
+  // Re-resolve, re-bundle and re-install every configured extension, then report the new registry.
   Reload,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ExtensionsParams {
-  #[schemars(
-    description = "`list` (default) reports the loaded extensions; `reload` re-reads every \
-    configured extension from disk first, then reports the result. Use `reload` after editing an \
-    extension: it replaces the tools without restarting the server or losing browser sessions."
-  )]
+  #[schemars(description = "Action: 'list' (default) or 'reload' from disk without losing browser sessions.")]
   pub action: Option<ExtensionsAction>,
 
-  #[schemars(description = "Include each tool's full JSON inputSchema in the output. \
-    Default false (schemas can be large; names + capabilities are usually enough).")]
+  #[schemars(description = "Include full JSON inputSchema/outputSchema per tool (default: false).")]
   pub include_schema: Option<bool>,
 }
 
@@ -48,17 +42,10 @@ impl McpServer {
   #[tool(
     name = "ferridriver_extensions",
     title = "List or Reload Extensions",
-    description = "List the loaded extensions, or reload them from disk. \
-    For each source file: the tools it declares with their description, whether they are exposed as \
-    first-class MCP tools, the per-tool timeout, and the declared capability allow-lists (exec command \
-    names, net host patterns) — plus every file/spec that FAILED to load with its error (including an \
-    extension package whose declared `ferridriver.requires` are unmet), and every operator-policy \
-    conflict warning. Pass `action: \"reload\"` to re-read every configured extension after editing \
-    one: tools are replaced in place (a tools/list_changed notification follows) and live browser \
-    sessions keep their state, dropping only their script VM so the next call runs the new code. \
-    Use to discover available tools, audit what authority each one was granted, debug an extension \
-    that did not come up, and iterate on an extension without a restart.",
-    annotations(read_only_hint = false, idempotent_hint = true, open_world_hint = false)
+    description = "List loaded extensions (tools, capability allow-lists, load errors, policy warnings) \
+    or reload them from disk (`action: 'reload'`) in place without restarting the server or losing \
+    browser sessions.",
+    annotations(read_only_hint = false, open_world_hint = false)
   )]
   async fn ferridriver_extensions(
     &self,

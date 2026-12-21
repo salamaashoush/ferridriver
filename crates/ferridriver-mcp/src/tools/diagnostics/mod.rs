@@ -1,4 +1,4 @@
-//! Page diagnostics implementations backing the `diagnostics` MCP tool.
+//! Diagnostic implementations backing the `inspect` and `audit` MCP tools.
 
 mod audit;
 mod coverage;
@@ -7,43 +7,10 @@ mod logs;
 mod trace;
 
 use crate::server::McpServer;
-use ferridriver_perf::ScoringPreset;
 use rmcp::{
   ErrorData,
   model::{CallToolResult, ContentBlock},
 };
-
-/// Output format for rich diagnostic reports (`markdown` default, or `json`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OutputFormat {
-  Markdown,
-  Json,
-}
-
-impl OutputFormat {
-  pub(crate) fn parse(raw: Option<&str>) -> Result<Self, ErrorData> {
-    match raw.map(str::trim).filter(|s| !s.is_empty()) {
-      None => Ok(Self::Markdown),
-      Some(s) if s.eq_ignore_ascii_case("markdown") || s.eq_ignore_ascii_case("md") => Ok(Self::Markdown),
-      Some(s) if s.eq_ignore_ascii_case("json") => Ok(Self::Json),
-      Some(other) => Err(McpServer::err(format!(
-        "Invalid format '{other}'. Expected 'markdown' or 'json'."
-      ))),
-    }
-  }
-}
-
-/// Parse Lighthouse scoring preset (`"mobile"` default, or `"desktop"`).
-pub(crate) fn parse_preset(raw: Option<&str>) -> Result<ScoringPreset, ErrorData> {
-  match raw.map(str::trim).filter(|s| !s.is_empty()) {
-    None => Ok(ScoringPreset::Mobile),
-    Some(s) if s.eq_ignore_ascii_case("mobile") => Ok(ScoringPreset::Mobile),
-    Some(s) if s.eq_ignore_ascii_case("desktop") => Ok(ScoringPreset::Desktop),
-    Some(other) => Err(McpServer::err(format!(
-      "Invalid preset '{other}'. Expected 'mobile' or 'desktop'."
-    ))),
-  }
-}
 
 /// Build a safe, unique relative path under `artifacts_root`.
 pub(crate) fn artifact_rel_path(subdir: &str, session: &str, ext: &str) -> String {
@@ -132,73 +99,117 @@ mod tests {
   use serde_json::json;
 
   use super::*;
-  use crate::params::{ConsoleLevel, DiagnosticsKind, DiagnosticsParams, WebMcpCallParams};
+  use crate::params::{
+    AuditKind, AuditParams, AuditPreset, ConsoleLevel, DiagFormat, HeapQueryMode, InspectKind, InspectParams,
+    MinImpact, WebMcpCallParams, WebMcpSource,
+  };
   use crate::server::DEFAULT_INSTRUCTIONS;
 
   #[test]
-  fn tool_count_remains_exactly_sixteen() {
+  fn tool_count_remains_exactly_fourteen() {
     let tools = crate::list_browser_tools();
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert_eq!(
       tools.len(),
-      16,
-      "Expected exact 16-tool footprint, got {}: {names:?}",
+      14,
+      "Expected exact 14-tool footprint, got {}: {names:?}",
       tools.len()
     );
-    assert!(names.contains(&"diagnostics"));
-    assert!(names.contains(&"capture_api"));
-    assert!(names.contains(&"extract_structured"));
-    assert!(names.contains(&"mock"));
-    assert!(names.contains(&"webmcp_tools"));
-    assert!(names.contains(&"webmcp_call"));
+    for expected in [
+      "connect",
+      "navigate",
+      "page",
+      "snapshot",
+      "screenshot",
+      "search_page",
+      "evaluate",
+      "inspect",
+      "audit",
+      "run_script",
+      "run_bdd",
+      "ferridriver_extensions",
+      "webmcp_tools",
+      "webmcp_call",
+    ] {
+      assert!(
+        names.contains(&expected),
+        "missing expected tool '{expected}' in {names:?}"
+      );
+    }
+    for removed in ["diagnostics", "capture_api", "extract_structured", "mock"] {
+      assert!(!names.contains(&removed), "removed tool '{removed}' still registered");
+    }
   }
 
   #[test]
-  fn diagnostics_params_deserialize_all_kinds_and_flexible_ids() -> Result<(), serde_json::Error> {
-    let kinds = [
-      ("console", DiagnosticsKind::Console),
-      ("console_detail", DiagnosticsKind::ConsoleDetail),
-      ("network", DiagnosticsKind::Network),
-      ("network_detail", DiagnosticsKind::NetworkDetail),
-      ("trace_start", DiagnosticsKind::TraceStart),
-      ("trace_stop", DiagnosticsKind::TraceStop),
-      ("trace_insight", DiagnosticsKind::TraceInsight),
-      ("trace_inspect", DiagnosticsKind::TraceInspect),
-      ("audit", DiagnosticsKind::Audit),
-      ("accessibility", DiagnosticsKind::Accessibility),
-      ("page_quality", DiagnosticsKind::PageQuality),
-      ("heap_summary", DiagnosticsKind::HeapSummary),
-      ("heap_baseline", DiagnosticsKind::HeapBaseline),
-      ("heap_diff", DiagnosticsKind::HeapDiff),
-      ("heap_query", DiagnosticsKind::HeapQuery),
-      ("coverage_start", DiagnosticsKind::CoverageStart),
-      ("coverage_stop", DiagnosticsKind::CoverageStop),
+  fn inspect_and_audit_params_deserialize_all_kinds_and_typed_enums() -> Result<(), serde_json::Error> {
+    let inspect_kinds = [
+      ("console", InspectKind::Console),
+      ("console_detail", InspectKind::ConsoleDetail),
+      ("network", InspectKind::Network),
+      ("network_detail", InspectKind::NetworkDetail),
+      ("capture_api", InspectKind::CaptureApi),
+      ("trace_insight", InspectKind::TraceInsight),
+      ("trace_inspect", InspectKind::TraceInspect),
     ];
-    for (wire, expected) in kinds {
-      let parsed: DiagnosticsParams = serde_json::from_value(json!({ "type": wire }))?;
-      assert_eq!(parsed.r#type, expected);
+    for (wire, expected) in inspect_kinds {
+      let parsed: InspectParams = serde_json::from_value(json!({ "type": wire }))?;
+      assert_eq!(parsed.kind, expected);
+    }
+
+    let audit_kinds = [
+      ("audit", AuditKind::Audit),
+      ("accessibility", AuditKind::Accessibility),
+      ("page_quality", AuditKind::PageQuality),
+      ("trace_start", AuditKind::TraceStart),
+      ("trace_stop", AuditKind::TraceStop),
+      ("heap_summary", AuditKind::HeapSummary),
+      ("heap_baseline", AuditKind::HeapBaseline),
+      ("heap_diff", AuditKind::HeapDiff),
+      ("heap_query", AuditKind::HeapQuery),
+      ("coverage_start", AuditKind::CoverageStart),
+      ("coverage_stop", AuditKind::CoverageStop),
+    ];
+    for (wire, expected) in audit_kinds {
+      let parsed: AuditParams = serde_json::from_value(json!({ "type": wire }))?;
+      assert_eq!(parsed.kind, expected);
     }
 
     // Numeric id, string id, and index alias all work.
-    let num_id: DiagnosticsParams = serde_json::from_value(json!({ "type": "console_detail", "id": 7 }))?;
+    let num_id: InspectParams = serde_json::from_value(json!({ "type": "console_detail", "id": 7 }))?;
     assert_eq!(num_id.id.as_deref(), Some("7"));
 
-    let str_id: DiagnosticsParams = serde_json::from_value(json!({ "type": "network_detail", "id": "1234.5" }))?;
+    let str_id: InspectParams = serde_json::from_value(json!({ "type": "network_detail", "id": "1234.5" }))?;
     assert_eq!(str_id.id.as_deref(), Some("1234.5"));
 
-    let idx_only: DiagnosticsParams = serde_json::from_value(json!({ "type": "console_detail", "index": 3 }))?;
+    let idx_only: InspectParams = serde_json::from_value(json!({ "type": "console_detail", "index": 3 }))?;
     assert_eq!(idx_only.index, Some(3));
 
-    let trace_inspect: DiagnosticsParams = serde_json::from_value(json!({
+    let trace_inspect: InspectParams = serde_json::from_value(json!({
       "type": "trace_inspect",
       "trace_path": "test-results/trace.zip",
       "errors_only": true,
-      "limit": 10
+      "limit": 10,
+      "format": "json"
     }))?;
-    assert_eq!(trace_inspect.r#type, DiagnosticsKind::TraceInspect);
+    assert_eq!(trace_inspect.kind, InspectKind::TraceInspect);
     assert_eq!(trace_inspect.trace_path.as_deref(), Some("test-results/trace.zip"));
     assert_eq!(trace_inspect.errors_only, Some(true));
     assert_eq!(trace_inspect.limit, Some(10));
+    assert_eq!(trace_inspect.format, Some(DiagFormat::Json));
+
+    // Typed audit enums preserve lowercase/snake_case wire values and aliases.
+    let audit_full: AuditParams = serde_json::from_value(json!({
+      "type": "audit",
+      "preset": "desktop",
+      "min_impact": "serious",
+      "query_mode": "retaining_paths",
+      "format": "md"
+    }))?;
+    assert_eq!(audit_full.preset, Some(AuditPreset::Desktop));
+    assert_eq!(audit_full.min_impact, Some(MinImpact::Serious));
+    assert_eq!(audit_full.query_mode, Some(HeapQueryMode::RetainingPaths));
+    assert_eq!(audit_full.format, Some(DiagFormat::Markdown));
 
     // ConsoleLevel accepts pageerror under Error and All.
     assert!(ConsoleLevel::Error.accepts("pageerror"));
@@ -206,16 +217,26 @@ mod tests {
     assert!(ConsoleLevel::All.accepts("pageerror"));
     assert!(!ConsoleLevel::Warn.accepts("pageerror"));
 
-    // WebMcpCallParams remains backwards compatible without `source`, and accepts `source`.
+    // WebMcpCallParams remains backwards compatible without `source`, and accepts typed `source`.
     let legacy_call: WebMcpCallParams = serde_json::from_value(json!({ "name": "search" }))?;
     assert!(legacy_call.source.is_none());
     let sourced_call: WebMcpCallParams =
       serde_json::from_value(json!({ "name": "add_to_cart", "source": "devtools_3p" }))?;
-    assert_eq!(sourced_call.source.as_deref(), Some("devtools_3p"));
+    assert_eq!(sourced_call.source, Some(WebMcpSource::DevTools3p));
+    let webmcp_call: WebMcpCallParams = serde_json::from_value(json!({ "name": "search", "source": "webmcp" }))?;
+    assert_eq!(webmcp_call.source, Some(WebMcpSource::WebMcp));
 
-    // Schema generation succeeds cleanly.
-    let schema = serde_json::to_value(schemars::schema_for!(DiagnosticsParams))?;
-    assert!(schema.get("properties").is_some());
+    // Schema generation succeeds cleanly and does not leak internal maintainer comments.
+    let inspect_schema = serde_json::to_value(schemars::schema_for!(InspectParams))?;
+    assert!(inspect_schema.get("properties").is_some());
+    let audit_schema = serde_json::to_value(schemars::schema_for!(AuditParams))?;
+    assert!(audit_schema.get("properties").is_some());
+
+    let tools_json = serde_json::to_string(&crate::list_browser_tools())?;
+    assert!(
+      !tools_json.contains("Closed set rather than a free"),
+      "internal maintainer doc comment leaked into tools/list schema"
+    );
     Ok(())
   }
 
@@ -274,7 +295,7 @@ mod tests {
     assert!(server.state.heap_latest("default").is_some());
 
     // Query cached heap via heap_query action.
-    let q_params: DiagnosticsParams = serde_json::from_value(json!({
+    let q_params: AuditParams = serde_json::from_value(json!({
       "type": "heap_query",
       "query_mode": "object",
       "node_id": 3
@@ -291,20 +312,18 @@ mod tests {
   }
 
   #[test]
-  fn default_instructions_and_a11y_prompt_reference_new_diagnostics() -> Result<(), Box<dyn std::error::Error>> {
-    assert!(DEFAULT_INSTRUCTIONS.contains("diagnostics(type='audit')"));
-    assert!(DEFAULT_INSTRUCTIONS.contains("diagnostics(type='accessibility')"));
-    assert!(DEFAULT_INSTRUCTIONS.contains("diagnostics(type='page_quality')"));
-    assert!(DEFAULT_INSTRUCTIONS.contains("heap_diff"));
-    assert!(DEFAULT_INSTRUCTIONS.contains("trace_insight"));
+  fn default_instructions_and_a11y_prompt_reference_diagnostics() -> Result<(), Box<dyn std::error::Error>> {
+    assert!(DEFAULT_INSTRUCTIONS.contains("`inspect`"));
+    assert!(DEFAULT_INSTRUCTIONS.contains("`audit`"));
+    assert!(DEFAULT_INSTRUCTIONS.contains("accessibility"));
 
     let mut args = serde_json::Map::new();
     args.insert("url".into(), json!("https://example.com"));
     let req = GetPromptRequestParams::new("audit-accessibility").with_arguments(args);
     let result = McpServer::prompt_messages(&req)?;
     let rendered = format!("{result:?}");
-    assert!(rendered.contains("diagnostics(type='accessibility')"), "{rendered}");
-    assert!(rendered.contains("diagnostics(type='page_quality')"), "{rendered}");
+    assert!(rendered.contains("accessibility"), "{rendered}");
+    assert!(rendered.contains("page_quality"), "{rendered}");
     Ok(())
   }
 }

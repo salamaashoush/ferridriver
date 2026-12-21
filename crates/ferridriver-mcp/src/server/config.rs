@@ -264,83 +264,32 @@ pub const DEFAULT_SERVER_NAME: &str = "ferridriver";
 pub const DEFAULT_INSTRUCTIONS: &str = "\
 Browser automation via Chrome DevTools Protocol.\n\
 \n\
-== RECOMMENDED WORKFLOW ==\n\
-1. `navigate` or `connect` to bring up a session.\n\
-2. `snapshot` to see the page as an accessibility tree (ref=eN handles, text, roles) \
-BEFORE deciding on selectors. Cheap, fast, low token cost — always your first action.\n\
-3. Act via one of:\n\
-   a. `run_script` — sandboxed JS with full `page`, `context`, `request` globals for \
-imperative logic (loops, conditionals, try/catch, computed values, HTTP calls). \
-Pair with `args` to avoid string interpolation. This is the primary action tool.\n\
-   b. `evaluate` — single-line JS executed IN the page (DOM context). Use for \
-quick reads; use `run_script` for anything multi-step.\n\
-4. `snapshot` again to verify.\n\
+== WORKFLOW ==\n\
+1. `navigate` or `connect` to open or attach to a browser session.\n\
+2. `snapshot` for a compact accessibility tree (`[ref=eN]` handles, roles, text; use `selector`, \
+`depth`, or `interactive_only=true` on large pages), or `search_page` / `screenshot` to inspect.\n\
+3. Act with `run_script` (QuickJS JS/TS with `page`, `context`, `browser`, `request`, `args`, \
+`vars`, `artifacts`, `secrets`, `tools.*`, and built-in `ferrimock`) for multi-step interactions, \
+API calls, mocking, and structured extraction; use `evaluate` for quick in-page DOM reads; use \
+`run_bdd` for Gherkin scenarios on the live session.\n\
+4. Inspect or audit with `inspect` (read-only console, network, API capture, trace insights/inspection) and \
+`audit` (Lighthouse performance, accessibility, page quality, trace recording, V8 heap, and coverage). Discover site \
+and extension tools via `webmcp_tools` / `webmcp_call` and `ferridriver_extensions`.\n\
 \n\
-Browser interaction flows through `run_script` bindings:\n\
-- Clicks, fills, hovers → `await page.click(sel)`, `await page.fill(sel, val)`, \
-`await page.locator(sel).hover()`.\n\
-- Locator chains → `page.getByRole('button', ...).first().click()`.\n\
-- Cookies, storage, geolocation → `await context.addCookies([...])`, \
-`await context.setGeolocation(...)`.\n\
-- Waits → `await page.waitForSelector(sel, { state, timeout })`.\n\
-- API calls → `await request.get(url)`, `await request.post(url, { json: {...} })`.\n\
-- Saving outputs (screenshots, PDFs, traces) → `await artifacts.writeBytes('page.png', \
-await page.screenshot())`. The `artifacts` global is rooted at the server's configured \
-artifacts_root (default `.ferridriver/artifacts/`) — separate from script source so outputs \
-don't pollute your tree.\n\
+== SESSION KEYS & TABS ==\n\
+Every tool accepts `session` (`'instance:context'`, default `'default'`). Instance selects the \
+browser process/env; context isolates cookies/storage. `vars` persist per session across \
+`run_script` calls.\n\
+Refs (`eN`) expire on DOM mutation or navigation — prefer locators (`page.getByRole`, \
+`page.locator`) in scripts. Manage tabs, contexts, and browsers with `page` (`list`, `select`, \
+`new`, `close`, `back`, `forward`, `reload`, `close_context`, `close_instance`, `close_browser`). \
+Newly opened tabs appear under `### Open tabs` and stay unfocused until selected.\n\
 \n\
-== SESSION KEYS ==\n\
-All tools accept an optional 'session' parameter. Format: 'instance:context'.\n\
-- Instance (before ':') selects which browser process. Each instance can have its own \
-Chrome flags, DNS rules, and profile. Examples: 'staging', 'dev', 'prod'.\n\
-- Context (after ':') isolates cookies/storage within that browser. Use for multi-user \
-testing. Examples: 'admin', 'user1', 'tester'.\n\
-- Combined: 'staging:admin' = staging browser, admin context.\n\
-- Plain name without ':' uses the default instance: 'mytest' = 'default:mytest'.\n\
-- Omitted entirely: uses 'default:default'.\n\
-- `run_script` `vars` persist per session: values set via `vars.set(...)` in one call \
-are visible to the next `run_script` with the same session. The `vars` global is a \
-plain string key/value store (use JSON.stringify for complex values).\n\
-\n\
-== SNAPSHOTS AND REFS ==\n\
-`snapshot` returns an accessibility tree with [ref=eN] identifiers. Refs are tied to \
-that specific snapshot — after `navigate`, `page(select)`, or any DOM mutation, old \
-refs are invalid. Re-snapshot before acting. When scripting, prefer Playwright-style \
-locators (`page.getByRole`, `page.getByText`, `page.locator(selector)`) over refs \
-— they survive re-snapshots.\n\
-\n\
-== TAB MANAGEMENT ==\n\
-`page(action='list')` lists tabs, `page(action='select', page_index=N)` switches. A tab \
-a page opens (a popup, a target=_blank link) is listed under `### Open tabs` in the \
-next response and never takes focus by itself: the page you were on stays current until \
-you select another. Do not use `evaluate` or `run_script` to enumerate tabs — CDP \
-page-target mapping is only exposed via the `page` tool.\n\
-\n\
-== DIAGNOSTICS & AUDITING ==\n\
-Use `diagnostics` (one tool, 16 modes) for Lighthouse auditing, performance profiling, \
-accessibility, heap leak analysis, coverage, and log inspection:\n\
-- `diagnostics(type='audit')` — unified Lighthouse-style report (Performance, Accessibility, \
-Best Practices, SEO, Security) with `preset` ('mobile'|'desktop'), `categories`, \
-`include_coverage`, and `include_selector_stats`.\n\
-- `diagnostics(type='accessibility')` — axe-core audit with Lighthouse 0-100 Accessibility score.\n\
-- `diagnostics(type='page_quality')` — SEO, Best Practices, and Security header scores.\n\
-- `diagnostics(type='trace_start', auto_stop=true)` (1-call trace + Core Web Vitals + Lantern \
-projections), or manual `trace_start` -> `trace_stop`, then `diagnostics(type='trace_insight', \
-insight='<Key>' | 'waterfall')` for full item drill-down.\n\
-- `diagnostics(type='heap_summary' | 'heap_baseline' | 'heap_diff' | 'heap_query')` — compact \
-V8 heap stats, 1-call leak detection (growing classes + dominators + retaining paths + detached DOM), \
-and retaining-path / duplicate-string / detached-DOM queries.\n\
-- `diagnostics(type='console' | 'console_detail' | 'network' | 'network_detail')` — paginated \
-console/pageerror and network logs with full CDP stack traces, headers, timing, and bounded bodies.\n\
-- `diagnostics(type='coverage_start' | 'coverage_stop')` — JS & CSS unused code coverage.\n\
-\n\
-== SCRIPTING SAFETY ==\n\
-`run_script` runs in an embedded QuickJS runtime (`ferrijs`) with curated Node/web APIs \
-(`fs`, `process` with closed-by-default `env`, `fetch`, `artifacts`, `page`, `context`, `request`). \
-Filesystem, subprocess (`child_process`), and environment permissions are governed by the active \
-sandbox profile (`standard` vs `--sandbox strict`) and `[scripting]` config. Caller-controlled \
-data MUST be passed via the `args` array, never interpolated into the `source` string — the engine \
-does not protect against source-level injection.";
+== SAFETY & DOCS ==\n\
+Pass caller-controlled data via `run_script` `args`, never interpolated into `source`. Filesystem, \
+subprocess, and env access follow the active sandbox profile.\n\
+On-demand reference guides (MCP Resources, zero browser launch): `ferridriver://docs/scripting`, \
+`ferridriver://docs/ferrimock`, and `ferridriver://docs/bdd-steps`.";
 
 /// Default config for standalone ferridriver (no customization).
 pub struct DefaultConfig;

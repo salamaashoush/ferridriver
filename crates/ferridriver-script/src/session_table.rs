@@ -20,7 +20,17 @@
 //! passed in, so every policy here is unit-testable without a browser.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// Upper bound on automatic idle-reap scan cadence inside
+/// [`SessionTable::acquire`]. Short TTLs (`< 15s`) scale down to `ttl` so
+/// short-lived tables still reap promptly.
+const MAX_REAP_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Sentinel stored in [`SessionTable::last_reap_ms`] before any non-empty
+/// reap scan has run.
+const NEVER_REAPED: u64 = u64::MAX;
 
 use dashmap::DashMap;
 use tokio::sync::Mutex as AsyncMutex;
@@ -255,6 +265,11 @@ pub struct SessionTable {
   /// Upper bound on concurrently-warm VMs (not session records).
   max_vms: usize,
   idle_ttl: Option<Duration>,
+  /// Monotonic origin used to throttle automatic [`Self::reap_idle`] scans.
+  created_at: Instant,
+  /// Monotonic milliseconds since `created_at` of the last automatic reap scan
+  /// (or [`NEVER_REAPED`] before the first scan on a non-empty table).
+  last_reap_ms: AtomicU64,
 }
 
 impl SessionTable {
@@ -266,6 +281,8 @@ impl SessionTable {
       cleanup: AsyncMutex::new(()),
       max_vms: max_vms.max(1),
       idle_ttl,
+      created_at: Instant::now(),
+      last_reap_ms: AtomicU64::new(NEVER_REAPED),
     }
   }
 
@@ -296,7 +313,7 @@ impl SessionTable {
       }
       Arc::clone(&admission.generation)
     };
-    self.reap_idle().await?;
+    self.maybe_reap_idle().await?;
     let admission = self.admission.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if admission.closing || !Arc::ptr_eq(&generation, &admission.generation) {
       return Err(ScriptError::named(
@@ -345,7 +362,39 @@ impl SessionTable {
     Ok(Arc::clone(&entry.value().session))
   }
 
-  async fn reap_idle(&self) -> Result<(), ScriptError> {
+  /// Throttled automatic reap called from [`Self::acquire`]: scans the
+  /// `DashMap` at most once per `min(idle_ttl, 15s)` so hot-path acquires
+  /// pay only an atomic load.
+  async fn maybe_reap_idle(&self) -> Result<(), ScriptError> {
+    let Some(ttl) = self.idle_ttl else { return Ok(()) };
+    if self.map.is_empty() {
+      return Ok(());
+    }
+    let interval_ms = u64::try_from(ttl.min(MAX_REAP_INTERVAL).as_millis()).unwrap_or(u64::MAX - 1);
+    let now_ms = u64::try_from(self.created_at.elapsed().as_millis())
+      .unwrap_or(u64::MAX - 1)
+      .min(u64::MAX - 1);
+    let last = self.last_reap_ms.load(Ordering::Acquire);
+    if last != NEVER_REAPED && now_ms.saturating_sub(last) < interval_ms {
+      return Ok(());
+    }
+    if self
+      .last_reap_ms
+      .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+      .is_err()
+    {
+      return Ok(());
+    }
+    self.reap_idle().await
+  }
+
+  /// Unconditionally scan and close every unlocked session whose `last_used`
+  /// exceeds `idle_ttl`.
+  ///
+  /// # Errors
+  ///
+  /// When closing any reaped session fails.
+  pub async fn reap_idle(&self) -> Result<(), ScriptError> {
     let Some(ttl) = self.idle_ttl else { return Ok(()) };
     let now = Instant::now();
     let mut errors = Vec::new();
@@ -1308,5 +1357,25 @@ mod tests {
     );
     table.close().await.unwrap();
     assert!(resources.procs.status("sashoush").is_err());
+  }
+
+  #[tokio::test(flavor = "multi_thread")]
+  async fn acquire_throttles_idle_reap_scans_while_explicit_reap_idle_runs_immediately() {
+    let table = SessionTable::new(64, Some(Duration::from_secs(60)));
+    let a = table.acquire("a").await.unwrap();
+    // Second acquire sees non-empty map and claims the 15s throttle window.
+    let _b = table.acquire("b").await.unwrap();
+    // Backdate "a" past TTL; the next acquire within 15s should skip scanning.
+    a.lock().await.last_used = Instant::now().checked_sub(Duration::from_secs(120)).unwrap();
+    let _c = table.acquire("c").await.unwrap();
+    assert!(
+      table.contains("a"),
+      "automatic reap should be throttled within the 15s window"
+    );
+    // Explicit reap_idle() scans immediately regardless of throttle window.
+    table.reap_idle().await.unwrap();
+    assert!(!table.contains("a"), "explicit reap_idle() must reap expired session");
+    assert!(table.contains("b"));
+    assert!(table.contains("c"));
   }
 }

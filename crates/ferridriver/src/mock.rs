@@ -49,6 +49,7 @@ use serde::{Deserialize, Serialize};
 
 pub use ferrimock;
 pub use ferrimock::config::{HarLoadOptions, UrlMatchingMode};
+pub use ferrimock::engine::registry::DirLoadOptions;
 pub use ferrimock::engine::{
   CoverageReport, Expected, MockAction, MockMatcher, MockPack, MockRegistry, PatchPlan, SyncMatchResult,
   UnmatchedReport, VerifyError,
@@ -314,7 +315,18 @@ impl MockRouter {
   ///
   /// Returns an error if loading any mock file fails.
   pub async fn load_directory(&self, dir: &Path) -> Result<usize> {
-    Box::pin(self.registry.load_from_directory(dir))
+    self.load_directory_with_options(dir, DirLoadOptions::default()).await
+  }
+
+  /// Load additional mocks from a `ferrimock` directory with explicit
+  /// [`DirLoadOptions`] (e.g. `DirLoadOptions { load_scripts: false }` for
+  /// sandboxed realms).
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if loading any mock file fails.
+  pub async fn load_directory_with_options(&self, dir: &Path, options: DirLoadOptions) -> Result<usize> {
+    Box::pin(self.registry.load_from_directory_with(dir, options))
       .await
       .map_err(|e| FerriError::backend(format!("ferrimock load_from_directory {}: {e}", dir.display())))
   }
@@ -364,11 +376,28 @@ impl MockRouter {
   ///
   /// Returns an error if the path cannot be accessed or fails to load.
   pub async fn load_path_with_har_options(&self, path: &Path, har_options: HarLoadOptions) -> Result<usize> {
+    self
+      .load_path_with_options(path, har_options, DirLoadOptions::default())
+      .await
+  }
+
+  /// Load a file or directory into this router using explicit [`HarLoadOptions`]
+  /// for HAR files and [`DirLoadOptions`] for directories.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the path cannot be accessed or fails to load.
+  pub async fn load_path_with_options(
+    &self,
+    path: &Path,
+    har_options: HarLoadOptions,
+    dir_options: DirLoadOptions,
+  ) -> Result<usize> {
     let meta = tokio::fs::metadata(path)
       .await
       .map_err(|e| FerriError::backend(format!("stat mock path {}: {e}", path.display())))?;
     if meta.is_dir() {
-      self.load_directory(path).await
+      self.load_directory_with_options(path, dir_options).await
     } else {
       self.load_file_with_har_options(path, har_options).await
     }
@@ -734,13 +763,24 @@ impl MockRouter {
   }
 
   /// Combine router-level and route/context-level `NetGuard`s conservatively,
-  /// always blocking cloud metadata endpoints by default.
+  /// always intersecting both policies when both are present and blocking cloud
+  /// metadata endpoints by default.
   fn effective_net_guard(&self, route_guard: Option<&crate::http_client::NetGuard>) -> crate::http_client::NetGuard {
     match (&self.net_guard, route_guard) {
-      (Some(a), Some(b)) => crate::http_client::NetGuard {
-        policy: a.policy.clone().or_else(|| b.policy.clone()),
-        block_metadata: a.block_metadata || b.block_metadata,
-        block_private: a.block_private || b.block_private,
+      (Some(a), Some(b)) => {
+        let policy = match (&a.policy, &b.policy) {
+          (Some(pa), Some(pb)) => Some(Arc::new(IntersectNetPolicy {
+            first: Arc::clone(pa),
+            second: Arc::clone(pb),
+          }) as Arc<dyn crate::http_client::NetPolicy>),
+          (Some(p), None) | (None, Some(p)) => Some(Arc::clone(p)),
+          (None, None) => None,
+        };
+        crate::http_client::NetGuard {
+          policy,
+          block_metadata: a.block_metadata || b.block_metadata,
+          block_private: a.block_private || b.block_private,
+        }
       },
       (Some(g), None) | (None, Some(g)) => g.clone(),
       (None, None) => crate::http_client::NetGuard {
@@ -1088,6 +1128,21 @@ impl MockRouter {
 impl AsyncRouteAdapter for MockRouter {
   fn handle<'a>(&'a self, request: &'a InterceptedRequest) -> BoxFuture<'a, Option<RouteAction>> {
     Box::pin(self.evaluate(request))
+  }
+}
+
+/// Conservative intersection of two [`crate::http_client::NetPolicy`] checks:
+/// a `(host, port)` is permitted only when BOTH policies permit it.
+#[derive(Debug)]
+struct IntersectNetPolicy {
+  first: Arc<dyn crate::http_client::NetPolicy>,
+  second: Arc<dyn crate::http_client::NetPolicy>,
+}
+
+impl crate::http_client::NetPolicy for IntersectNetPolicy {
+  fn check(&self, host: &str, port: Option<u16>) -> std::result::Result<(), ferrijs_permissions::Denied> {
+    self.first.check(host, port)?;
+    self.second.check(host, port)
   }
 }
 
@@ -2534,5 +2589,48 @@ mocks:
     let other_msg = crate::web_socket_route::WsMessage::Text("unmatched".to_owned());
     let other_actions = select_ws_message_actions(script, &other_msg);
     assert!(matches!(other_actions.as_slice(), [ferrimock::types::WsAction::Echo]));
+  }
+
+  #[test]
+  fn effective_net_guard_intersects_router_and_route_policies() {
+    use crate::http_client::{NetGuard, NetPolicy};
+    use ferrijs_permissions::Permissions;
+
+    let mock_policy: Arc<dyn NetPolicy> = Arc::new(
+      Permissions::none()
+        .allow_net(["shared.example", "router-only.example"])
+        .expect("router net rules"),
+    );
+    let context_policy: Arc<dyn NetPolicy> = Arc::new(
+      Permissions::none()
+        .allow_net(["shared.example", "route-only.example"])
+        .expect("route net rules"),
+    );
+
+    let router = MockRouter::new().with_net_guard(NetGuard {
+      policy: Some(mock_policy),
+      block_metadata: true,
+      block_private: false,
+    });
+    let route_guard = NetGuard {
+      policy: Some(context_policy),
+      block_metadata: false,
+      block_private: true,
+    };
+
+    let combined = router.effective_net_guard(Some(&route_guard));
+    assert!(combined.block_metadata);
+    assert!(combined.block_private);
+    let policy = combined.policy.expect("combined policy");
+    assert!(policy.check("shared.example", Some(443)).is_ok());
+    assert!(
+      policy.check("router-only.example", Some(443)).is_err(),
+      "route policy must not be silently dropped"
+    );
+    assert!(
+      policy.check("route-only.example", Some(443)).is_err(),
+      "router policy must still apply"
+    );
+    assert!(policy.check("other.example", Some(443)).is_err());
   }
 }

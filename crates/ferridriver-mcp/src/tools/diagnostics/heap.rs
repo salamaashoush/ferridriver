@@ -7,8 +7,8 @@ use ferridriver::heap::{
 };
 use rmcp::{ErrorData, model::CallToolResult};
 
-use super::{OutputFormat, format_bytes_u64, json_pretty, sanitize_cell};
-use crate::params::DiagnosticsParams;
+use super::{format_bytes_u64, json_pretty, sanitize_cell};
+use crate::params::{AuditParams, DiagFormat, HeapQueryMode};
 use crate::server::McpServer;
 
 fn collect_retaining_lines(roots: &[RetainingEdge], target_label: &str, max_paths: usize) -> Vec<String> {
@@ -215,22 +215,18 @@ fn render_detached_dom_markdown(summary: &DetachedDomSummary) -> String {
   out
 }
 
-fn query_object_or_class(
-  snap: &HeapSnapshot,
-  p: &DiagnosticsParams,
-  format: OutputFormat,
-) -> Result<String, ErrorData> {
+fn query_object_or_class(snap: &HeapSnapshot, p: &AuditParams, format: DiagFormat) -> Result<String, ErrorData> {
   if let Some(node_id) = p.node_id {
     let info = snap.object(node_id).map_err(McpServer::err)?;
     let mut edges = snap.edges(node_id).map_err(McpServer::err)?;
     edges.sort_by_key(|e| std::cmp::Reverse(e.node.retained_size));
     edges.truncate(p.limit.unwrap_or(20));
     match format {
-      OutputFormat::Json => json_pretty(&serde_json::json!({
+      DiagFormat::Json => json_pretty(&serde_json::json!({
         "object": info,
         "edges": edges,
       })),
-      OutputFormat::Markdown => Ok(render_object_markdown(&info, &edges)),
+      DiagFormat::Markdown => Ok(render_object_markdown(&info, &edges)),
     }
   } else if let Some(ref class_name) = p.class_name {
     let query = ObjectQuery {
@@ -242,8 +238,8 @@ fn query_object_or_class(
     let total = nodes.len();
     nodes.truncate(p.limit.unwrap_or(25));
     match format {
-      OutputFormat::Json => json_pretty(&nodes),
-      OutputFormat::Markdown => Ok(render_nodes_markdown(
+      DiagFormat::Json => json_pretty(&nodes),
+      DiagFormat::Markdown => Ok(render_nodes_markdown(
         &format!("Objects matching `{class_name}`"),
         &nodes,
         total,
@@ -256,12 +252,12 @@ fn query_object_or_class(
   }
 }
 
-fn query_detached_dom(snap: &HeapSnapshot, p: &DiagnosticsParams, format: OutputFormat) -> Result<String, ErrorData> {
+fn query_detached_dom(snap: &HeapSnapshot, p: &AuditParams, format: DiagFormat) -> Result<String, ErrorData> {
   if p.class_name.is_none() && p.limit.is_none() {
     let summary = snap.summary_report(0).detached_dom;
     return match format {
-      OutputFormat::Json => json_pretty(&summary),
-      OutputFormat::Markdown => Ok(render_detached_dom_markdown(&summary)),
+      DiagFormat::Json => json_pretty(&summary),
+      DiagFormat::Markdown => Ok(render_detached_dom_markdown(&summary)),
     };
   }
   let query = ObjectQuery {
@@ -274,21 +270,15 @@ fn query_detached_dom(snap: &HeapSnapshot, p: &DiagnosticsParams, format: Output
   let total = nodes.len();
   nodes.truncate(p.limit.unwrap_or(25));
   match format {
-    OutputFormat::Json => json_pretty(&nodes),
-    OutputFormat::Markdown => Ok(render_nodes_markdown("Detached DOM Nodes", &nodes, total)),
+    DiagFormat::Json => json_pretty(&nodes),
+    DiagFormat::Markdown => Ok(render_nodes_markdown("Detached DOM Nodes", &nodes, total)),
   }
 }
 
-fn run_heap_query(snap: &HeapSnapshot, p: &DiagnosticsParams, format: OutputFormat) -> Result<String, ErrorData> {
-  let mode = p
-    .query_mode
-    .as_deref()
-    .map(|s| s.trim().to_ascii_lowercase().replace('-', "_"))
-    .filter(|s| !s.is_empty());
-
-  let effective_mode = match mode.as_deref() {
+fn run_heap_query(snap: &HeapSnapshot, p: &AuditParams, format: DiagFormat) -> Result<String, ErrorData> {
+  let effective_mode = match p.query_mode {
     Some(m) => m,
-    None if p.class_name.is_some() => "object",
+    None if p.class_name.is_some() => HeapQueryMode::Object,
     None => {
       return Err(McpServer::err(
         "Missing 'query_mode' for heap_query. Expected one of: retaining_paths, dominators, retainers, \
@@ -298,27 +288,27 @@ fn run_heap_query(snap: &HeapSnapshot, p: &DiagnosticsParams, format: OutputForm
   };
 
   match effective_mode {
-    "retaining_paths" => {
+    HeapQueryMode::RetainingPaths => {
       let node_id = p
         .node_id
         .ok_or_else(|| McpServer::err("'node_id' is required for query_mode='retaining_paths'."))?;
       let paths = snap.retaining_paths(node_id, None).map_err(McpServer::err)?;
       match format {
-        OutputFormat::Json => json_pretty(&paths),
-        OutputFormat::Markdown => Ok(render_retaining_paths_markdown(node_id, &paths, p.limit.unwrap_or(10))),
+        DiagFormat::Json => json_pretty(&paths),
+        DiagFormat::Markdown => Ok(render_retaining_paths_markdown(node_id, &paths, p.limit.unwrap_or(10))),
       }
     },
-    "dominators" => {
+    HeapQueryMode::Dominators => {
       let node_id = p
         .node_id
         .ok_or_else(|| McpServer::err("'node_id' is required for query_mode='dominators'."))?;
       let chain = snap.dominators(node_id).map_err(McpServer::err)?;
       match format {
-        OutputFormat::Json => json_pretty(&chain),
-        OutputFormat::Markdown => Ok(render_dominators_markdown(node_id, &chain)),
+        DiagFormat::Json => json_pretty(&chain),
+        DiagFormat::Markdown => Ok(render_dominators_markdown(node_id, &chain)),
       }
     },
-    "retainers" => {
+    HeapQueryMode::Retainers => {
       let node_id = p
         .node_id
         .ok_or_else(|| McpServer::err("'node_id' is required for query_mode='retainers'."))?;
@@ -327,37 +317,33 @@ fn run_heap_query(snap: &HeapSnapshot, p: &DiagnosticsParams, format: OutputForm
       retainers.sort_by_key(|e| std::cmp::Reverse(e.node.retained_size));
       retainers.truncate(p.limit.unwrap_or(30));
       match format {
-        OutputFormat::Json => json_pretty(&retainers),
-        OutputFormat::Markdown => Ok(render_edges_markdown(
+        DiagFormat::Json => json_pretty(&retainers),
+        DiagFormat::Markdown => Ok(render_edges_markdown(
           &format!("Retainers of @{node_id}"),
           &retainers,
           total,
         )),
       }
     },
-    "object" => query_object_or_class(snap, p, format),
-    "duplicate_strings" => {
+    HeapQueryMode::Object => query_object_or_class(snap, p, format),
+    HeapQueryMode::DuplicateStrings => {
       let mut groups = snap.duplicate_strings();
       let total = groups.len();
       groups.truncate(p.limit.unwrap_or(20));
       match format {
-        OutputFormat::Json => json_pretty(&groups),
-        OutputFormat::Markdown => Ok(render_duplicate_strings_markdown(&groups, total)),
+        DiagFormat::Json => json_pretty(&groups),
+        DiagFormat::Markdown => Ok(render_duplicate_strings_markdown(&groups, total)),
       }
     },
-    "detached_dom" => query_detached_dom(snap, p, format),
-    other => Err(McpServer::err(format!(
-      "Unknown heap query_mode '{other}'. Expected: retaining_paths, dominators, retainers, \
-       object, duplicate_strings, detached_dom."
-    ))),
+    HeapQueryMode::DetachedDom => query_detached_dom(snap, p, format),
   }
 }
 
 impl McpServer {
-  /// `diagnostics(type: "heap_summary")`: capture a compact V8 heap snapshot,
+  /// `audit(type: "heap_summary")`: capture a compact V8 heap snapshot,
   /// cache it as `heap_latest`, and return the structured summary report.
-  pub(crate) async fn diag_heap_summary(&self, p: DiagnosticsParams) -> Result<CallToolResult, ErrorData> {
-    let format = OutputFormat::parse(p.format.as_deref())?;
+  pub(crate) async fn diag_heap_summary(&self, p: AuditParams) -> Result<CallToolResult, ErrorData> {
+    let format = p.format.unwrap_or_default();
     let top_classes = p.limit.unwrap_or(10);
 
     self
@@ -366,17 +352,17 @@ impl McpServer {
         self.state.set_heap_latest(&s, Arc::clone(&snap));
         let report = snap.summary_report(top_classes);
         let body = match format {
-          OutputFormat::Json => json_pretty(&report)?,
-          OutputFormat::Markdown => report.to_markdown(),
+          DiagFormat::Json => json_pretty(&report)?,
+          DiagFormat::Markdown => report.to_markdown(),
         };
         Ok(self.ok_text(body))
       })
       .await
   }
 
-  /// `diagnostics(type: "heap_baseline")`: capture and cache a compact V8 heap baseline.
-  pub(crate) async fn diag_heap_baseline(&self, p: DiagnosticsParams) -> Result<CallToolResult, ErrorData> {
-    let format = OutputFormat::parse(p.format.as_deref())?;
+  /// `audit(type: "heap_baseline")`: capture and cache a compact V8 heap baseline.
+  pub(crate) async fn diag_heap_baseline(&self, p: AuditParams) -> Result<CallToolResult, ErrorData> {
+    let format = p.format.unwrap_or_default();
 
     self
       .on_page(p.session.as_opt(), async |page, s| {
@@ -387,7 +373,7 @@ impl McpServer {
         let detached = snap.summary_report(0).detached_dom;
 
         let body = match format {
-          OutputFormat::Json => json_pretty(&serde_json::json!({
+          DiagFormat::Json => json_pretty(&serde_json::json!({
             "v8_heap_size": stats.v8heap.total,
             "native_size": stats.native.total,
             "total_size": stats.total,
@@ -395,14 +381,14 @@ impl McpServer {
             "detached_dom_count": detached.count,
             "detached_dom_bytes": detached.retained_bytes,
           }))?,
-          OutputFormat::Markdown => format!(
+          DiagFormat::Markdown => format!(
             "# Heap Baseline Captured\n\n\
              - **V8 Heap:** {}\n\
              - **Native:** {}\n\
              - **Total:** {}\n\
              - **Nodes:** {node_count}\n\
              - **Detached DOM:** {} node(s) ({})\n\n\
-             Perform the suspected leaking action, then call `diagnostics(type=\"heap_diff\")`.",
+             Perform the suspected leaking action, then call `audit(type=\"heap_diff\")`.",
             format_bytes_u64(stats.v8heap.total),
             format_bytes_u64(stats.native.total),
             format_bytes_u64(stats.total),
@@ -415,10 +401,10 @@ impl McpServer {
       .await
   }
 
-  /// `diagnostics(type: "heap_diff")`: capture a new compact snapshot, diff against
+  /// `audit(type: "heap_diff")`: capture a new compact snapshot, diff against
   /// `heap_baseline` (or previous `heap_latest`), update `heap_latest`, and return leak report.
-  pub(crate) async fn diag_heap_diff(&self, p: DiagnosticsParams) -> Result<CallToolResult, ErrorData> {
-    let format = OutputFormat::parse(p.format.as_deref())?;
+  pub(crate) async fn diag_heap_diff(&self, p: AuditParams) -> Result<CallToolResult, ErrorData> {
+    let format = p.format.unwrap_or_default();
     let top_classes = p.limit;
 
     self
@@ -429,8 +415,8 @@ impl McpServer {
           .or_else(|| self.state.heap_latest(&s))
           .ok_or_else(|| {
             Self::err(
-              "No baseline heap snapshot cached for this session. Call diagnostics(type='heap_baseline') \
-               or diagnostics(type='heap_summary') first.",
+              "No baseline heap snapshot cached for this session. Call audit(type='heap_baseline') \
+               or audit(type='heap_summary') first.",
             )
           })?;
 
@@ -443,17 +429,17 @@ impl McpServer {
         }
         let report = snap.detect_leaks(&base, &opts);
         let body = match format {
-          OutputFormat::Json => json_pretty(&report)?,
-          OutputFormat::Markdown => report.to_markdown(),
+          DiagFormat::Json => json_pretty(&report)?,
+          DiagFormat::Markdown => report.to_markdown(),
         };
         Ok(self.ok_text(body))
       })
       .await
   }
 
-  /// `diagnostics(type: "heap_query")`: inspect the cached `heap_latest` snapshot.
-  pub(crate) async fn diag_heap_query(&self, p: DiagnosticsParams) -> Result<CallToolResult, ErrorData> {
-    let format = OutputFormat::parse(p.format.as_deref())?;
+  /// `audit(type: "heap_query")`: inspect the cached `heap_latest` snapshot.
+  pub(crate) async fn diag_heap_query(&self, p: AuditParams) -> Result<CallToolResult, ErrorData> {
+    let format = p.format.unwrap_or_default();
 
     self
       .on_session(p.session.as_opt(), async |s| {
@@ -463,7 +449,7 @@ impl McpServer {
           .or_else(|| self.state.heap_baseline(&s))
           .ok_or_else(|| {
             Self::err(
-              "No heap snapshot cached for this session. Call diagnostics(type='heap_summary'), \
+              "No heap snapshot cached for this session. Call audit(type='heap_summary'), \
                'heap_baseline', or 'heap_diff' first.",
             )
           })?;

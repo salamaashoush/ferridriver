@@ -155,6 +155,19 @@ pub(crate) struct TransportArgs {
   #[arg(long = "token", help_heading = "Transport")]
   pub tokens: Vec<String>,
 
+  /// Allowed browser `Origin` header for the HTTP transport (repeatable, e.g.
+  /// `--allowed-origin http://localhost:3000`). When omitted, requests
+  /// carrying an `Origin` header are rejected with `403 Forbidden` while
+  /// non-browser MCP clients without `Origin` remain allowed.
+  #[arg(long = "allowed-origin", value_name = "ORIGIN", help_heading = "Transport")]
+  pub allowed_origins: Vec<String>,
+
+  /// Extra allowed `Host` header for the HTTP transport (repeatable, e.g.
+  /// `--allowed-host mcp.example.com`). Added alongside `localhost`,
+  /// `127.0.0.1`, `::1`, and any specific bind IP.
+  #[arg(long = "allowed-host", value_name = "HOST", help_heading = "Transport")]
+  pub allowed_hosts: Vec<String>,
+
   /// Stop the HTTP transport, closing its browsers, when standard input
   /// ends, so a supervisor holding the other end of a pipe takes the server
   /// down with it however it exits. The stdio transport always ends with

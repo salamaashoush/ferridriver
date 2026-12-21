@@ -4,59 +4,50 @@
 [![docs.rs](https://img.shields.io/docsrs/ferridriver-mcp?logo=docs.rs&color=c97b4a)](https://docs.rs/ferridriver-mcp)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-c97b4a.svg)](https://github.com/salamaashoush/ferridriver)
 
-MCP (Model Context Protocol) server library for ferridriver. Implements
-13 tools focused on scripted browser automation; `run_script` is the
-primary action path, the other tools are cheap observation and bootstrap.
+MCP (`2025-11-25` / `2026-07-28`) server library for ferridriver. Implements a
+lean **14-tool Code-Mode** surface where `run_script` (persistent per-session
+QuickJS JS/TS VM with built-in `ferrimock`) is the primary action path, paired
+with cheap read-only observation tools and progressive-discovery MCP Resources.
 
-This crate is the **library** behind `ferridriver mcp`. The binary that
-ships it is `ferridriver-cli`. Depend on `ferridriver-mcp` directly only
-when embedding the server in another Rust process.
+This crate is the **library** behind `ferridriver mcp`. The binary that ships
+it is `ferridriver-cli`. Depend on `ferridriver-mcp` directly only when
+embedding the server in another Rust process.
 
-## Tools
+## Tools (14)
 
-| Tool                    | Category    | Purpose |
-|-------------------------|-------------|---------|
-| `connect`               | Bootstrap   | Attach to a running Chrome (debugger URL or auto-discovery) |
-| `navigate`              | Bootstrap   | Go to a URL; returns a fresh accessibility snapshot |
-| `page`                  | Bootstrap   | Manage pages: `back`, `forward`, `reload`, `new`, `close`, `select`, `list`, `close_browser` |
-| `snapshot`              | Observation | Accessibility tree with `[ref=eN]` handles. Primary grounding tool |
-| `screenshot`            | Observation | PNG / JPEG / WebP base64. Heavier than `snapshot` — use sparingly |
-| `evaluate`              | Observation | Single JavaScript expression in page; returns JSON value |
-| `search_page`           | Observation | Grep page text (literal or regex) with context |
-| `diagnostics`           | Observation | Console messages, network requests, performance metrics |
-| `run_script`            | Action      | Sandboxed QuickJS runtime with `page` / `context` / `request` / `browser` |
-| `ferridriver_extensions`| Introspection | List loaded extension files and their tools |
+| Tool | Category | `readOnly` | Purpose |
+|---|---|---:|---|
+| `connect` | Bootstrap | `false` | Launch or attach to a browser (`cdp-pipe`, `cdp-ws`, `bidi`, `webkit`) |
+| `navigate` | Bootstrap | `false` | Navigate to a URL (with `NavigationPolicy` & bounded accessibility snapshot) |
+| `page` | Bootstrap | `false` | Tab, context, and browser lifecycle (`list`, `select`, `new`, `close`, `back`, `forward`, `reload`, `close_context`, `close_instance`, `close_browser`) |
+| `snapshot` | Observation | `true` | ARIA tree (`[ref=eN]`), Markdown, or `format: "structured"` extraction with `track` diffs and hidden-text stripping |
+| `screenshot` | Observation | `true` | PNG / JPEG / WebP image capture + `artifact://` `ResourceLink` |
+| `search_page` | Observation | `true` | Fast literal/regex grep over page content without pulling a full snapshot |
+| `evaluate` | Observation | `false` | Lightweight in-page DOM/window JS expression |
+| `inspect` | Inspection | `true` | Pure read-only inspection (`console`, `console_detail`, `network`, `network_detail`, `capture_api`, `trace_insight`, `trace_inspect`) |
+| `audit` | Profiling | `false` | Active profiling & audits (`audit`, `accessibility`, `page_quality`, `trace_start`, `trace_stop`, `heap_*`, `coverage_*`) |
+| `run_script` | Action | `false` | Persistent QuickJS JS/TS runtime (`page`, `context`, `browser`, `request`, `ferrimock`, `secrets`, `artifacts`, `vars`, `args`, `tools.*`) |
+| `run_bdd` | Testing | `false` | Execute Gherkin features/scenarios on the live session |
+| `ferridriver_extensions` | Extensions | `false` | List and hot-reload custom JS/TS extensions (`tools/list_changed`) |
+| `webmcp_tools` | WebMCP | `true` | Discover page-registered WebMCP & DevTools 3P tools |
+| `webmcp_call` | WebMCP | `false` | Invoke a page-registered tool (with `ActionGate` & HMAC confirmation gate) |
 
-All tools accept an optional `session` parameter (default `"default"`).
-Format: `instance:context` — `instance` selects the browser process,
-`context` selects the BrowserContext within it. Sessions have isolated
-cookies, localStorage, and network state.
+All tools accept `session` (`"<instance>:<context>"`, default `"default"`).
 
-## Transports
+## Progressive-Discovery Resources
+
+Zero upfront schema cost; agents read on demand via `resources/read`:
+
+- `ferridriver://docs/scripting` — complete `run_script` globals, inline ESM/TS & `artifacts` guide
+- `ferridriver://docs/ferrimock` — in-process `ferrimock` DSL (`http`, `graphql`, `mcp`, `ai`, `ws`, `fake`) & `context.routeMock` / `page.routeMock`
+- `ferridriver://docs/bdd-steps` — built-in Gherkin step reference
+- `browser://session/{session}/{kind}` — live `page-info`, `snapshot`, `screenshot`, `console`, `network`, `cookies`
+- `artifact://{path}` — screenshots, traces, audits, and script artifacts
+
+## Transports & Security
 
 - **stdio** (default) — Claude Desktop, Cursor, Claude Code.
-- **HTTP** — listens on `0.0.0.0:<port>/mcp` with stateful sessions.
-
-No authentication is built in. Deploy behind a firewall / reverse proxy.
-
-## `run_script` bindings
-
-| Global     | Notes |
-|------------|-------|
-| `page`     | Playwright-shaped Page API over ferridriver core |
-| `context`  | BrowserContext — cookies, permissions, init scripts, headers, geolocation |
-| `request`  | `HttpClient` for runner-side HTTP (`get`, `post`, `put`, `delete`, `patch`, `head`, `fetch`) |
-| `browser`  | Browser handle for multi-page operations |
-| `args`     | Positional arguments. Bound, never interpolated into the source — prompt-injection safe |
-| `vars`     | Session-scoped `get` / `set` / `has` / `delete` / `keys`. Persists across `run_script` calls in the same session |
-| `console`  | Captured `log` / `info` / `warn` / `error` / `debug` (1000 entries / 1 MiB / 8 KiB per entry, ANSI-stripped) |
-| `fs`       | Scoped to `script_root`: `readFile`, `writeFile`, `readdir`, `exists`. Absolute paths, `..`, and symlink escapes are rejected |
-| `artifacts`| Dedicated output dir for screenshots, PDFs, traces |
-| `fetch`, `Headers`, `Request`, `Response`, `AbortController`, `Blob`, `FormData`, `ReadableStream` | Standard web APIs |
-| `process`  | Sandbox-safe subset: `platform`, `arch`, `version`, `versions`, `argv`, `pid`, `cwd`, `stdout`, `stderr`. `process.env` is `{}` by default; opt-in keys via `[scripting] allowEnv` |
-
-ES module `import './foo.js'` resolves inside `script_root` with the same
-sandbox rules. Bare specifiers (`import 'lodash'`) are rejected.
+- **Streamable HTTP** (`/mcp`) — enforces `Origin` validation (`403` on cross-origin browser tabs), `Host` allowlisting, optional multi-tenant `Authorization: Bearer` tokens (constant-time SHA-256 verification), `4 MiB` body cap, JSON-RPC `-32700`/`-32600` validation, and `CancellationToken` graceful shutdown.
 
 ## Embedding
 
@@ -68,49 +59,13 @@ use ferridriver::state::ConnectMode;
 // stdio transport (mode, backend, headless)
 serve_stdio(ConnectMode::Launch, BackendKind::CdpPipe, /* headless */ true).await?;
 
-// or HTTP (mode, backend, port, headless) — serves on 0.0.0.0:<port>/mcp
+// or Streamable HTTP on loopback 127.0.0.1:<port>/mcp
 serve_http(ConnectMode::Launch, BackendKind::CdpPipe, 8080, /* headless */ true).await?;
 ```
 
-To customize the server (config, extensions, extra tools), build an
-`McpServer` and serve it via `serve_stdio_with(server)` /
-`serve_http_with(server, port)`.
-
-Implement `McpServerConfig` to override `script_root`, `artifacts_root`,
-script engine config, base Chrome args, per-instance args, instance
-resolution, server name, and instructions.
-
-## Configuration
-
-In `ferridriver.toml`:
-
-```toml
-[mcp.server]
-name = "ferridriver"
-# extra_instructions = "..."
-
-[mcp.browser]
-backend = "cdp-pipe"
-headless = false
-# executable_path = "/path/to/chrome"
-chrome_args = ["--no-default-browser-check"]
-command_cache_ttl = 300
-
-[mcp.browser.viewport]
-width = 1280
-height = 720
-
-[mcp.browser.instances.staging]
-chrome_args = ["--proxy-server=staging-proxy:8080"]
-connect_url = "ws://staging-host:9222"
-```
-
-## Extensions
-
-JavaScript / TypeScript extension files declare additional MCP tools via
-`tool` and / or BDD steps via `Given` / `When` / `Then`. They run on
-the same QuickJS engine as `run_script` and BDD step bodies. See
-[`docs/extensions.md`](../../docs/extensions.md) for the contract.
+To customize the server (config, extensions, bearer tenants, `allowed_origins`,
+`allowed_hosts`, or a pre-bound `TcpListener`), use `serve_http_with`,
+`serve_http_clients`, or `serve_http_on_listener`.
 
 ## License
 

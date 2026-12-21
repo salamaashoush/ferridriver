@@ -93,7 +93,8 @@ impl McpServer {
       .iter()
       .map(|s| s.name.clone())
       .collect();
-    let env = ferridriver_script::RequirementEnv::from_caps(&self.script_caps, &sidecar_names);
+    let effective_caps = self.effective_script_caps();
+    let env = ferridriver_script::RequirementEnv::from_caps(&effective_caps, &sidecar_names);
     let gated = ferridriver_script::gate(&specs, &env, ferridriver_script::ExtensionHost::Mcp);
     for (spec, e) in &gated.resolve_errors {
       tracing::warn!(extension = %spec, error = %e.message, "extension discovery failed; skipping path");
@@ -113,7 +114,7 @@ impl McpServer {
     let (loaded, errors) = if files.is_empty() {
       (Vec::new(), Vec::new())
     } else {
-      crate::extension::load_all(&files, &self.script_caps.extension_policy).await
+      crate::extension::load_all(&files, &effective_caps.extension_policy).await
     };
     for e in errors {
       tracing::warn!(error = %e, "extension load failed; skipping");
@@ -157,7 +158,8 @@ impl McpServer {
   /// through `ferridriver_extensions` instead of only at first dispatch.
   fn policy_conflicts(&self, loaded: &[crate::extension::LoadedExtension]) -> Vec<(String, String)> {
     use ferridriver_config::ExtensionCommandsCeiling as Ceiling;
-    let policy = &self.script_caps.extension_policy;
+    let effective_caps = self.effective_script_caps();
+    let policy = &effective_caps.extension_policy;
     let mut warnings = Vec::new();
     for lp in loaded {
       let source = lp.path.display().to_string();
@@ -383,14 +385,11 @@ impl McpServer {
   /// Shape a finished extension run into the MCP tool reply.
   ///
   /// A handler failure surfaces as an MCP error result (`is_error`) so
-  /// the model can distinguish it from success, not a "success"
-  /// carrying an error blob (this deliberately differs from
-  /// `run_script`, whose contract is "always succeed, inspect
-  /// `status`"). On success, a declared `outputSchema` is the symmetric
-  /// half of the schema contract: the handler's return value must
-  /// conform (a violation is the AUTHOR's bug, surfaced as a tool
-  /// error) and ships as MCP `structuredContent` alongside the text
-  /// payload.
+  /// the model can distinguish it from success, matching `run_script`.
+  /// On success, a declared `outputSchema` is the symmetric half of the
+  /// schema contract: the handler's return value must conform (a violation
+  /// is the AUTHOR's bug, surfaced as a tool error) and ships as redacted
+  /// MCP `structuredContent` alongside the text payload.
   fn extension_tool_result(
     &self,
     tool_name: &str,
@@ -421,7 +420,9 @@ impl McpServer {
                (the extension author's bug):\n- {messages}"
             ))]));
           }
-          out.structured_content = Some(success.value.clone());
+          let mut val = success.value.clone();
+          self.redact_json(&mut val);
+          out.structured_content = Some(val);
         },
       }
     }

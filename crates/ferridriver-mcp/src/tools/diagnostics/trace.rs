@@ -13,13 +13,11 @@ use rmcp::{
 };
 use serde::Serialize;
 
-use super::{
-  OutputFormat, artifact_rel_path, format_bytes_u64, json_pretty, ok_with_artifact, parse_preset, sanitize_cell,
-};
-use crate::params::DiagnosticsParams;
+use super::{artifact_rel_path, format_bytes_u64, json_pretty, ok_with_artifact, sanitize_cell};
+use crate::params::{AuditParams, DiagFormat, InspectParams};
 use crate::server::McpServer;
 
-const INSIGHT_HINT: &str = "\nCall `diagnostics(type=\"trace_insight\", insight=\"<Key>\")` to inspect full items (or `insight=\"waterfall\"` for the network waterfall).";
+const INSIGHT_HINT: &str = "\nCall `inspect(type=\"trace_insight\", insight=\"<Key>\")` to inspect full items (or `insight=\"waterfall\"` for the network waterfall).";
 const TRACE_INSPECT_DEFAULT_LIMIT: usize = 30;
 const TRACE_INSPECT_MAX_ITEMS_PER_SECTION: usize = 15;
 const TRACE_INSPECT_MAX_BYTES: usize = 8192;
@@ -119,11 +117,11 @@ fn render_waterfall_markdown(requests: &[&RequestSummary], total_matching: usize
 }
 
 impl McpServer {
-  /// `diagnostics(type: "trace_start")`: start manual tracing, or run a single-call
+  /// `audit(type: "trace_start")`: start manual tracing, or run a single-call
   /// `page.analyze_performance()` capture when `auto_stop: true`.
-  pub(crate) async fn diag_trace_start(&self, p: DiagnosticsParams) -> Result<CallToolResult, ErrorData> {
-    let format = OutputFormat::parse(p.format.as_deref())?;
-    let preset = parse_preset(p.preset.as_deref())?;
+  pub(crate) async fn diag_trace_start(&self, p: AuditParams) -> Result<CallToolResult, ErrorData> {
+    let format = p.format.unwrap_or_default();
+    let preset = p.preset.unwrap_or_default().into();
     let auto_stop = p.auto_stop.unwrap_or(false);
     let max_items = p.limit.unwrap_or(5);
 
@@ -167,8 +165,8 @@ impl McpServer {
           };
 
           let body = match format {
-            OutputFormat::Json => json_pretty(report.as_ref())?,
-            OutputFormat::Markdown => {
+            DiagFormat::Json => json_pretty(report.as_ref())?,
+            DiagFormat::Markdown => {
               let mut md = report.to_markdown(max_items);
               if let Some(ref rel) = save_rel
                 && artifact.is_some()
@@ -192,23 +190,19 @@ impl McpServer {
         page.start_tracing(categories.as_deref()).await.map_err(Self::err)?;
         if should_reload {
           page.reload().wait_until(LoadState::Load).await.map_err(Self::err)?;
-          Ok(
-            self.ok_text(
-              "Trace started and page reloaded. Interact if needed, then call diagnostics(type='trace_stop').",
-            ),
-          )
+          Ok(self.ok_text("Trace started and page reloaded. Interact if needed, then call audit(type='trace_stop')."))
         } else {
-          Ok(self.ok_text("Trace started. Navigate or interact, then call diagnostics(type='trace_stop')."))
+          Ok(self.ok_text("Trace started. Navigate or interact, then call audit(type='trace_stop')."))
         }
       })
       .await
   }
 
-  /// `diagnostics(type: "trace_stop")`: wait 2 rAFs, stop tracing directly into raw UTF-8
+  /// `audit(type: "trace_stop")`: wait 2 rAFs, stop tracing directly into raw UTF-8
   /// bytes, analyze with `ferridriver-perf`, cache the report, and render Markdown/JSON.
-  pub(crate) async fn diag_trace_stop(&self, p: DiagnosticsParams) -> Result<CallToolResult, ErrorData> {
-    let format = OutputFormat::parse(p.format.as_deref())?;
-    let preset = parse_preset(p.preset.as_deref())?;
+  pub(crate) async fn diag_trace_stop(&self, p: AuditParams) -> Result<CallToolResult, ErrorData> {
+    let format = p.format.unwrap_or_default();
+    let preset = p.preset.unwrap_or_default().into();
     let max_items = p.limit.unwrap_or(5);
     let save = p.save.unwrap_or(false);
 
@@ -246,8 +240,8 @@ impl McpServer {
         self.state.set_last_trace(&s, Arc::clone(&report));
 
         let body = match format {
-          OutputFormat::Json => json_pretty(report.as_ref())?,
-          OutputFormat::Markdown => {
+          DiagFormat::Json => json_pretty(report.as_ref())?,
+          DiagFormat::Markdown => {
             let mut md = report.to_markdown(max_items);
             if let Some(ref rel) = save_rel
               && artifact.is_some()
@@ -263,17 +257,17 @@ impl McpServer {
       .await
   }
 
-  /// `diagnostics(type: "trace_insight")`: drill down into a single insight key
+  /// `inspect(type: "trace_insight")`: drill down into a single insight key
   /// (full items list) or `"waterfall"` from the session's last cached trace.
-  pub(crate) async fn diag_trace_insight(&self, p: DiagnosticsParams) -> Result<CallToolResult, ErrorData> {
-    let format = OutputFormat::parse(p.format.as_deref())?;
+  pub(crate) async fn diag_trace_insight(&self, p: InspectParams) -> Result<CallToolResult, ErrorData> {
+    let format = p.format.unwrap_or_default();
 
     self
       .on_session(p.session.as_opt(), async |s| {
         let report = self.state.last_trace(&s).ok_or_else(|| {
           Self::err(
-            "No cached performance trace for this session. Run diagnostics(type='trace_start', auto_stop=true), \
-             diagnostics(type='trace_stop'), or diagnostics(type='audit') first.",
+            "No cached performance trace for this session. Run audit(type='trace_start', auto_stop=true), \
+             audit(type='trace_stop'), or audit(type='audit') first.",
           )
         })?;
 
@@ -295,13 +289,13 @@ impl McpServer {
           let slice: Vec<&RequestSummary> = matching.into_iter().skip(actual_offset).take(limit).collect();
 
           let body = match format {
-            OutputFormat::Json => json_pretty(&serde_json::json!({
+            DiagFormat::Json => json_pretty(&serde_json::json!({
               "total": total_matching,
               "offset": actual_offset,
               "limit": limit,
               "items": slice,
             }))?,
-            OutputFormat::Markdown => render_waterfall_markdown(&slice, total_matching, actual_offset),
+            DiagFormat::Markdown => render_waterfall_markdown(&slice, total_matching, actual_offset),
           };
           return Ok(self.ok_text(body));
         }
@@ -312,19 +306,19 @@ impl McpServer {
         };
 
         let body = match format {
-          OutputFormat::Json => json_pretty(insight)?,
-          OutputFormat::Markdown => insight.to_markdown(None),
+          DiagFormat::Json => json_pretty(insight)?,
+          DiagFormat::Markdown => insight.to_markdown(None),
         };
         Ok(self.ok_text(body))
       })
       .await
   }
 
-  /// `diagnostics(type: "trace_inspect")`: inspect a recorded Playwright /
+  /// `inspect(type: "trace_inspect")`: inspect a recorded Playwright /
   /// ferridriver `.zip` trace archive (or loose trace directory) completely
   /// offline without launching a browser.
-  pub(crate) async fn diag_trace_inspect(&self, p: DiagnosticsParams) -> Result<CallToolResult, ErrorData> {
-    let format = OutputFormat::parse(p.format.as_deref())?;
+  pub(crate) async fn diag_trace_inspect(&self, p: InspectParams) -> Result<CallToolResult, ErrorData> {
+    let format = p.format.unwrap_or_default();
     let raw_path = p
       .trace_path
       .as_deref()
@@ -355,8 +349,8 @@ impl McpServer {
 
     let report = build_trace_inspect_report(&model, errors_only, limit, filter.as_deref());
     let body = match format {
-      OutputFormat::Markdown => render_trace_inspect_markdown(&report),
-      OutputFormat::Json => render_trace_inspect_json(report)?,
+      DiagFormat::Markdown => render_trace_inspect_markdown(&report),
+      DiagFormat::Json => render_trace_inspect_json(report)?,
     };
     Ok(self.ok_text(body))
   }
@@ -947,7 +941,7 @@ mod tests {
   use serde_json::json;
 
   use super::*;
-  use crate::params::DiagnosticsParams;
+  use crate::params::InspectParams;
 
   #[tokio::test]
   async fn trace_insight_handles_waterfall_case_insensitive_lookup_and_unknown_key()
@@ -973,7 +967,7 @@ mod tests {
     server.state.set_last_trace("default", report);
 
     // Waterfall returns network table.
-    let wf: DiagnosticsParams = serde_json::from_value(json!({
+    let wf: InspectParams = serde_json::from_value(json!({
       "type": "trace_insight",
       "insight": "waterfall"
     }))?;
@@ -983,7 +977,7 @@ mod tests {
     assert!(wf_text.contains("https://site.example/"), "{wf_text}");
 
     // Normalized snake_case lookup finds DocumentLatency.
-    let ins: DiagnosticsParams = serde_json::from_value(json!({
+    let ins: InspectParams = serde_json::from_value(json!({
       "type": "trace_insight",
       "insight": "document_latency"
     }))?;
@@ -991,7 +985,7 @@ mod tests {
     assert_eq!(ins_res.is_error, Some(false));
 
     // Unknown insight returns error listing available keys.
-    let bad: DiagnosticsParams = serde_json::from_value(json!({
+    let bad: InspectParams = serde_json::from_value(json!({
       "type": "trace_insight",
       "insight": "NonExistentInsight"
     }))?;
@@ -1169,7 +1163,7 @@ mod tests {
     let server = McpServer::new(ConnectMode::Launch, BackendKind::CdpPipe);
 
     // Markdown output with errors_only=true skips passing `page.goto`.
-    let md_params: DiagnosticsParams = serde_json::from_value(json!({
+    let md_params: InspectParams = serde_json::from_value(json!({
       "type": "trace_inspect",
       "trace_path": zip_path.to_string_lossy(),
       "errors_only": true
@@ -1185,7 +1179,7 @@ mod tests {
     assert!(!md.contains("page.goto"), "errors_only should omit passing goto:\n{md}");
 
     // JSON output includes structured healCandidates for call@2 ONLY (never call@3 assertion).
-    let json_params: DiagnosticsParams = serde_json::from_value(json!({
+    let json_params: InspectParams = serde_json::from_value(json!({
       "type": "trace_inspect",
       "trace_path": zip_path.to_string_lossy(),
       "format": "json"
@@ -1233,7 +1227,7 @@ mod tests {
     let server = McpServer::with_config(ConnectMode::Launch, BackendKind::CdpPipe, cfg);
 
     // Contained relative path inside artifacts_root succeeds.
-    let ok_params: DiagnosticsParams = serde_json::from_value(json!({
+    let ok_params: InspectParams = serde_json::from_value(json!({
       "type": "trace_inspect",
       "trace_path": "ok.zip"
     }))?;
@@ -1241,7 +1235,7 @@ mod tests {
     assert_eq!(ok_res.is_error, Some(false));
 
     // Parent traversal `..` is rejected in strict sandbox.
-    let dotdot: DiagnosticsParams = serde_json::from_value(json!({
+    let dotdot: InspectParams = serde_json::from_value(json!({
       "type": "trace_inspect",
       "trace_path": "../secret.zip"
     }))?;
@@ -1251,7 +1245,7 @@ mod tests {
     assert!(err.message.contains("strict sandbox"), "{}", err.message);
 
     // Absolute path outside allowed roots is rejected in strict sandbox.
-    let abs_outside: DiagnosticsParams = serde_json::from_value(json!({
+    let abs_outside: InspectParams = serde_json::from_value(json!({
       "type": "trace_inspect",
       "trace_path": outside_zip.to_string_lossy()
     }))?;
@@ -1265,7 +1259,7 @@ mod tests {
     {
       let link = artifacts.join("escape.zip");
       std::os::unix::fs::symlink(&outside_zip, &link)?;
-      let sym_params: DiagnosticsParams = serde_json::from_value(json!({
+      let sym_params: InspectParams = serde_json::from_value(json!({
         "type": "trace_inspect",
         "trace_path": "escape.zip"
       }))?;
@@ -1303,7 +1297,7 @@ mod tests {
 
     let server = McpServer::new(ConnectMode::Launch, BackendKind::CdpPipe);
 
-    let md_params: DiagnosticsParams = serde_json::from_value(json!({
+    let md_params: InspectParams = serde_json::from_value(json!({
       "type": "trace_inspect",
       "trace_path": zip_path.to_string_lossy(),
       "limit": 150
@@ -1312,7 +1306,7 @@ mod tests {
     assert!(md.len() <= TRACE_INSPECT_MAX_BYTES, "md len={}", md.len());
     assert!(md.contains("Output truncated to 8 KiB budget"), "{md}");
 
-    let json_params: DiagnosticsParams = serde_json::from_value(json!({
+    let json_params: InspectParams = serde_json::from_value(json!({
       "type": "trace_inspect",
       "trace_path": zip_path.to_string_lossy(),
       "limit": 150,

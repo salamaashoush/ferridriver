@@ -405,8 +405,18 @@ impl McpServer {
   /// pick another selector). Sending it as JSON-RPC `-32603` told the
   /// host the server malfunctioned and, in hosts that abort a turn on
   /// protocol errors, denied the model the chance to recover.
-  pub(crate) fn tool_failure(error: &ErrorData) -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text(error.message.to_string())])
+  ///
+  /// Redacts declared and origin-scoped secrets from `error.message` so
+  /// secret values embedded in navigation/selector/script failures never leak
+  /// back to the caller.
+  pub(crate) fn tool_failure(&self, error: &ErrorData) -> CallToolResult {
+    let redacted = self.redact_str(&error.message);
+    let redacted = if self.scoped_secrets.has_redactions() {
+      self.scoped_secrets.redact(&redacted).into_owned()
+    } else {
+      redacted
+    };
+    CallToolResult::error(vec![ContentBlock::text(redacted)])
   }
 }
 
@@ -462,5 +472,46 @@ mod scoped_secrets_sharing_tests {
     engine_store.register_ephemeral_redaction("TOTP", "482910");
     assert!(!server.scoped_secrets.redact("code=482910").contains("482910"));
     assert!(!ctx_store.redact("code=482910").contains("482910"));
+  }
+
+  #[test]
+  fn tool_failure_redacts_declared_and_scoped_secrets() {
+    struct RedactionConfig;
+
+    impl McpServerConfig for RedactionConfig {
+      fn secrets(&self) -> ferridriver::response::Secrets {
+        ferridriver::response::Secrets::new([("API_KEY".to_owned(), "super-secret-api-key-999".to_owned())])
+      }
+
+      fn scoped_secrets(&self) -> Arc<ScopedSecretStore> {
+        let mut store = ScopedSecretStore::new();
+        store.insert(
+          "SCOPED_PASS",
+          "scoped-secret-pass-456",
+          vec!["https://app.example.com".to_owned()],
+        );
+        store.register_ephemeral_redaction("OTP", "731945");
+        Arc::new(store)
+      }
+    }
+
+    let config: Arc<dyn McpServerConfig> = Arc::new(RedactionConfig);
+    let server = McpServer::with_options(ConnectMode::Launch, BackendKind::CdpPipe, true, config);
+    let err = McpServer::err("login failed for key=super-secret-api-key-999 pass=scoped-secret-pass-456 otp=731945");
+    let result = server.tool_failure(&err);
+    assert_eq!(result.is_error, Some(true));
+    let rendered = format!("{result:?}");
+    assert!(
+      !rendered.contains("super-secret-api-key-999"),
+      "declared secret leaked in tool_failure: {rendered}"
+    );
+    assert!(
+      !rendered.contains("scoped-secret-pass-456"),
+      "scoped secret leaked in tool_failure: {rendered}"
+    );
+    assert!(
+      !rendered.contains("731945"),
+      "ephemeral scoped secret leaked in tool_failure: {rendered}"
+    );
   }
 }

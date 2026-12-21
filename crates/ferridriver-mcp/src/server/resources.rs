@@ -5,12 +5,260 @@ use base64::Engine;
 use rmcp::{
   ErrorData,
   model::{
-    ContentBlock, GetPromptRequestParams, GetPromptResult, Prompt, PromptArgument, PromptMessage,
-    ReadResourceRequestParams, ReadResourceResult, Resource, ResourceContents, Role,
+    CompleteRequestParams, CompleteResult, CompletionInfo, ContentBlock, GetPromptRequestParams, GetPromptResult,
+    Prompt, PromptArgument, PromptMessage, ReadResourceRequestParams, ReadResourceResult, Reference, Resource,
+    ResourceContents, ResourceTemplate, Role,
   },
 };
+use tokio::io::AsyncReadExt as _;
+
+/// Maximum size (4 MiB) served by `artifact://` resource reads so a huge
+/// trace or recording cannot exhaust server memory.
+const MAX_ARTIFACT_READ_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum number of suggestions returned by `completion/complete`.
+const MAX_COMPLETION_VALUES: usize = 25;
+
+/// Valid resource kinds under `browser://session/{session}/{kind}` and `browser://{kind}`.
+const BROWSER_RESOURCE_KINDS: [&str; 6] = ["page-info", "console", "network", "snapshot", "screenshot", "cookies"];
+
+/// Static progressive-discovery documentation topics served at
+/// `ferridriver://docs/{topic}` with zero browser launch and zero upfront
+/// tool-schema token overhead.
+const DOC_TOPICS: [(&str, &str, &str, &str); 3] = [
+  (
+    "scripting",
+    "Ferridriver Scripting Guide",
+    "Complete `run_script` reference: page/context/request/browser globals, args, vars, artifacts, blind secrets, extension tools, structured extraction, ESM/TS, and ferrimock.",
+    DOC_SCRIPTING,
+  ),
+  (
+    "ferrimock",
+    "Ferridriver Ferrimock Guide",
+    "In-process HTTP, GraphQL, MCP, AI, and WebSocket mocking via `ferrimock` globals, `context.routeMock` / `page.routeMock`, shared `./mocks` directories, and HAR archives.",
+    DOC_FERRIMOCK,
+  ),
+  (
+    "bdd-steps",
+    "Ferridriver BDD Step Reference",
+    "Guide to `run_bdd` and concise catalog of built-in Gherkin step patterns.",
+    DOC_BDD_STEPS,
+  ),
+];
+
+const DOC_SCRIPTING: &str = "\
+# Ferridriver Scripting Guide (`run_script`)
+
+`run_script` executes JavaScript or TypeScript inside an embedded QuickJS (`ferrijs`) VM bound to the active MCP browser session.
+
+## Invocation Modes
+- **Inline (`source`)**: runs inside an async IIFE — top-level `await` works; use `return <value>` to return structured JSON.
+- **File (`path`)**: resolves relative to `script_root` (default `.ferridriver/scripts`). Edit on disk and re-run without resending source.
+  - Plain `.js` keeps `return <value>`.
+  - `.ts`/`.tsx`/`.mts`/`.cts` or files with top-level `import`/`export` are bundled/transpiled as ES modules — use `export default <value>`.
+- **Session persistence**: `globalThis` persists on the session's VM between calls; `vars` persists across VM rebuilds and browser relaunches.
+- **Codegen (`code_language`)**: pass `'ts'`, `'rust'`, or `'gherkin'` to return reproducible test code for every browser action performed.
+
+## Built-in Globals
+- `page`: live Playwright-shaped Page API (`goto`, `click`, `fill`, `locator`, `getByRole`, `getByText`, `waitForSelector`, `waitForEvent`, `screenshot`, `pdf`, `evaluate`, `consoleMessages`, `pageErrors`, `route`, `routeMock`, `extractStructured`).
+- `context`: live BrowserContext (`cookies`, `addCookies`, `clearCookies`, `storageState`, `setGeolocation`, `grantPermissions`, `route`, `unroute`, `unrouteAll`, `routeMock`, `activeMocks`, `clearMocks`).
+- `request`: session-scoped HTTP client (`get`, `post`, `put`, `patch`, `delete`, `fetch`) sharing a persistent cookie jar.
+- `browser`: handle to the backing Browser instance (`newContext`, `contexts`, `version`).
+- `args`: positional array bound from the `args` tool parameter (`args[0]`, `args[1]`, ...). Never interpolate untrusted strings into `source`.
+- `vars`: durable session key/value string store (`get(k)`, `set(k, v)`, `has(k)`, `delete(k)`, `keys()`).
+- `artifacts`: dedicated output directory rooted at `artifacts_root` (`write`, `writeBytes`, `read`, `readBytes`, `list`, `exists`, `remove`). Outputs are readable via `artifact://<path>`.
+- `fs`: Node-compatible `node:fs` (`readFileSync`, `writeFileSync`, `readdirSync`, `existsSync`, plus `fs.promises`), governed by the active sandbox profile.
+- `console`: `log`/`info`/`warn`/`error`/`debug` captured into the tool response.
+- `secrets`: blind origin-scoped credential injection without revealing values to the script:
+  - `await secrets.fill(selector, name)` — fills an input on an allowed origin with the configured secret.
+  - `await secrets.fillTotp(selector, name)` — computes and fills the current TOTP code and registers it for redaction.
+  - `secrets.list()` — lists configured secret names/origins (never values).
+- `tools.<extension>`: invokes tools registered by loaded Ferridriver extensions directly from script code.
+- `ferrimock` globals & module (`import { http, graphql, mcp, ai, ws, HttpResponse, McpResponse, AiResponse, fake, delay, passthrough } from 'ferrimock'`): see `ferridriver://docs/ferrimock`.
+
+## Structured Extraction
+Use `await page.extractStructured(schema, options?)` to extract typed JSON from the live DOM against a JSON Schema without brittle ad-hoc scraping scripts.
+
+## Example
+```ts
+const target = args[0] ?? 'https://example.com';
+await page.goto(target);
+const heading = await page.locator('h1').textContent();
+await artifacts.writeBytes('page.png', await page.screenshot());
+vars.set('lastHeading', heading ?? '');
+return { url: page.url(), heading };
+```
+";
+
+const DOC_FERRIMOCK: &str = "\
+# Ferridriver Ferrimock Guide
+
+Ferridriver embeds `ferrimock` directly in the session QuickJS VM so scripts can stub HTTP, GraphQL, MCP, AI/SSE, and WebSocket traffic in-process with zero external proxy.
+
+## Imports & Globals
+Available both as globals and via `import { ... } from 'ferrimock'`:
+- **Handlers**: `http` (`http.get`, `http.post`, `http.put`, `http.patch`, `http.delete`, `http.all`), `graphql` (`graphql.query`, `graphql.mutation`), `mcp` (`mcp.tool`, `mcp.resource`, `mcp.prompt`), `ai` (OpenAI/Anthropic/Gemini SSE & JSON streams), `ws` (WebSocket mock handlers).
+- **Responses**: `HttpResponse` (`json`, `text`, `html`, `xml`, `arrayBuffer`, `error`, `redirect`), `McpResponse` (`text`, `json`, `error`), `AiResponse` (`text`, `stream`, `toolCall`).
+- **Utilities**: `fake` (deterministic synthetic data), `delay(ms)`, `passthrough()`.
+
+## Mounting Mocks (`context.routeMock` / `page.routeMock`)
+Mount handlers across every tab in the session (`context.routeMock`) or a single page (`page.routeMock`):
+
+```ts
+import { http, HttpResponse, delay } from 'ferrimock';
+
+http.get('https://api.example.com/users/:id', async ({ params }) => {
+  await delay(20);
+  return HttpResponse.json({ id: params.id, role: 'admin' });
+});
+
+const handle = await context.routeMock({
+  url: '**/api/**',
+  notFound: 'passthrough', // or 'error'
+});
+```
+
+You can also pass handlers explicitly: `await context.routeMock([handler1, handler2], options?)`.
+
+## Declarative Files, Shared `./mocks` Directories & HAR Archives
+Reuse existing declarative YAML/JSON mock suites or recorded `.har` / `.har.zip` archives without duplicating definitions:
+
+```ts
+// Load a shared mocks directory or explicit files:
+const dirHandle = await context.routeMock({
+  dir: './mocks',
+  // or files: ['./mocks/auth.yaml', './mocks/catalog.json']
+  url: '**/api/**',
+  notFound: 'passthrough',
+});
+
+// Replay a recorded HAR or HAR.zip archive:
+const harHandle = await page.routeMock({
+  har: './fixtures/checkout.har.zip',
+  harOptions: {
+    urlMatching: 'path', // 'exact' | 'path' | 'pattern'
+  },
+  notFound: 'passthrough',
+});
+```
+
+### Supported `routeMock` Options
+- `dir`: directory of `.yaml`/`.yml`/`.json` mock files.
+- `files` / `file` / `path` / `yaml` / `json` / `har`: explicit declarative or HAR mock inputs.
+- `url`: glob/regex pre-filter controlling which browser requests enter the mock router.
+- `harOptions`: HAR matching options (`urlMatching`, header/query matching, etc.).
+- `notFound`: `'passthrough'` (forward unmatched requests to the network) or `'error'`.
+- `drainRegistered`: set `false` to skip draining ambient `http.*`/`graphql.*` registrations.
+- `trackUnmatched`: record unmatched requests for `handle.unmatched()`.
+
+## Inspecting & Cleaning Up Mocks
+- Handle methods: `handle.mockCount()`, `handle.stats()`, `handle.coverage()`, `handle.unmatched()`, `handle.assertMatched(id, expected)`, `await handle.dispose()` (alias `remove()`).
+- Context lifecycle: `context.activeMocks()` inspects active mock routes; `await context.clearMocks()` (or `await handle.dispose()`) tears them down cleanly.
+";
+
+const DOC_BDD_STEPS: &str = "\
+# Ferridriver BDD Step Reference (`run_bdd`)
+
+`run_bdd` runs Gherkin scenarios directly against the live MCP browser session (keeping cookies, storage, and current navigation state).
+
+## Tool Parameters
+- `gherkin` (inline feature text) **or** `features` (file/dir globs, defaults to `[test].features`).
+- `steps`: optional JS/TS cucumber-js step-definition globs layered on top of the built-in Rust steps.
+- `session`: target session key (default `'default'`).
+- `tags`: tag filter expression (e.g. `'@smoke and not @wip'`).
+- `grep`: case-insensitive scenario name substring filter.
+- `dry_run`, `fail_fast`, `strict`, `step_timeout`, `language`, `world_parameters`.
+
+## Built-in Step Patterns
+
+### Navigation
+- `Given I navigate to \"{url}\"`
+- `Given I go back` / `Given I go forward` / `When I reload the page`
+- `Then the URL should be \"{url}\"` / `should contain \"{text}\"` / `should not be \"{url}\"` / `should not contain \"{text}\"`
+
+### Interaction
+- `When I click \"{sel}\"` / `double click \"{sel}\"` / `right click \"{sel}\"` / `tap \"{sel}\"`
+- `When I click the \"{name}\" button` / `click the \"{name}\" link`
+- `When I click the first \"{sel}\"` / `last \"{sel}\"` / `{n}th \"{sel}\"`
+- `When I fill \"{sel}\" with \"{val}\"` / `fill the \"{label}\" field with \"{val}\"`
+- `When I type \"{text}\" into \"{sel}\"` / `clear \"{sel}\"`
+- `When I select \"{option}\" from \"{sel}\"` / `check \"{sel}\"` / `uncheck \"{sel}\"`
+- `When I hover over \"{sel}\"` / `focus on \"{sel}\"` / `blur \"{sel}\"`
+- `When I scroll down` / `scroll up` / `scroll to \"{sel}\"` / `drag \"{src}\" to \"{dst}\"`
+
+### Assertions
+- `Then I should see \"{text}\"` / `I should not see \"{text}\"`
+- `Then \"{sel}\" should be visible` / `hidden` / `enabled` / `disabled` / `checked` / `focused` / `empty` / `editable` / `in viewport` / `attached` (and `should not be ...` variants)
+- `Then \"{sel}\" should contain text \"{text}\"` / `should have text \"{text}\"` / `should have value \"{val}\"`
+- `Then \"{sel}\" should have attribute \"{attr}\" with value \"{val}\"` / `should have CSS \"{prop}\" with value \"{val}\"`
+- `Then \"{sel}\" should have role \"{role}\"` / `accessible name \"{name}\"` / `id \"{id}\"`
+
+### Waits
+- `When I wait {n} millisecond(s)` / `I wait {n} second(s)`
+- `When I wait for \"{sel}\"` / `to be visible` / `to be hidden` / `to contain \"{text}\"`
+- `When I wait for the page to load` / `wait for load state \"{state}\"` / `wait for URL to contain \"{text}\"`
+- `within {n} seconds, <any step>`
+
+### Cookies, Storage, Emulation, Dialogs, Network & Screenshots
+- `When I set cookie \"{name}\" to \"{val}\"` / `delete cookie \"{name}\"` / `clear all cookies`
+- `Then cookie \"{name}\" should exist` / `should have value \"{val}\"`
+- `When I set local storage \"{k}\" to \"{v}\"` / `clear local storage` / `save the storage state to \"{path}\"`
+- `Given I set viewport to {w}x{h}` / `emulate color scheme \"{scheme}\"` / `set timezone to \"{tz}\"` / `set locale to \"{loc}\"`
+- `Given I accept the dialog` / `dismiss the dialog` / `type \"{text}\" in the dialog`
+- `Given I mock requests to \"{pattern}\" with status {code} and body \"{body}\"` / `with JSON \"{json}\"` / `block requests to \"{pattern}\"`
+- `When I take a screenshot` / `take a full page screenshot` / `take a snapshot`
+";
 
 impl McpServer {
+  /// Static progressive-discovery documentation resources (`ferridriver://docs/*`).
+  pub(super) fn doc_resources() -> Vec<Resource> {
+    DOC_TOPICS
+      .iter()
+      .map(|(topic, title, desc, _)| {
+        Resource::new(format!("ferridriver://docs/{topic}"), format!("docs/{topic}"))
+          .with_title(*title)
+          .with_description(*desc)
+          .with_mime_type("text/markdown")
+      })
+      .collect()
+  }
+
+  /// Resource URI templates advertised via `resources/templates/list`.
+  pub(super) fn resource_templates() -> Vec<ResourceTemplate> {
+    vec![
+      ResourceTemplate::new("browser://session/{session}/{kind}", "browser-session-resource")
+        .with_title("Browser Session Resource")
+        .with_description(
+          "Inspect live browser session state (kind: page-info, console, network, snapshot, screenshot, cookies)",
+        )
+        .with_mime_type("application/json"),
+      ResourceTemplate::new("artifact://{path}", "artifact-file")
+        .with_title("Persisted Artifact File")
+        .with_description(
+          "Read a file persisted under the server's artifacts_root (screenshots, PDFs, traces, script outputs)",
+        )
+        .with_mime_type("application/octet-stream"),
+      ResourceTemplate::new("ferridriver://docs/{topic}", "ferridriver-docs")
+        .with_title("Ferridriver Documentation")
+        .with_description("On-demand reference guides for scripting, ferrimock, and bdd-steps (zero browser launch)")
+        .with_mime_type("text/markdown"),
+    ]
+  }
+
+  /// Read one of the static `ferridriver://docs/{topic}` guides without
+  /// touching any browser state.
+  fn read_doc_resource(topic: &str, uri: &str) -> Result<ReadResourceResult, ErrorData> {
+    let Some((_, _, _, body)) = DOC_TOPICS.iter().find(|(name, _, _, _)| *name == topic) else {
+      return Err(ErrorData::resource_not_found(
+        format!("Unknown documentation resource: {uri}"),
+        None,
+      ));
+    };
+    Ok(ReadResourceResult::new(vec![
+      ResourceContents::text((*body).to_string(), uri.to_string()).with_mime_type("text/markdown"),
+    ]))
+  }
+
   /// Build the JSON snapshot returned by the `network` MCP resource.
   /// Extracted from `read_resource` because async lock + per-request
   /// snapshotting pushed that handler over the line-count threshold.
@@ -19,7 +267,7 @@ impl McpServer {
       .state
       .log_handles_for(context_name)
       .await
-      .ok_or_else(|| Self::err(format!("Context '{context_name}' not found")))?;
+      .ok_or_else(|| ErrorData::resource_not_found(format!("Context '{context_name}' not found"), None))?;
     let reqs = handles.network.read().await;
     let last: Vec<_> = reqs
       .iter()
@@ -35,7 +283,8 @@ impl McpServer {
     for r in &last {
       snapshots.push(r.to_diagnostic_json().await);
     }
-    let text = serde_json::to_string_pretty(&snapshots).unwrap_or_default();
+    let raw = serde_json::to_string_pretty(&snapshots).unwrap_or_default();
+    let text = self.redact_str(&raw);
     Ok(ReadResourceResult::new(vec![
       ResourceContents::text(text, uri.to_string()).with_mime_type("application/json"),
     ]))
@@ -44,25 +293,66 @@ impl McpServer {
   /// Serve an `artifact://<relpath>` resource: raw bytes of a file the
   /// scripting layer wrote under `artifacts_root`. Binary payloads
   /// (screenshots, PDFs, traces) ship as base64 blobs; UTF-8 text ships as
-  /// text. The artifacts rejects traversal / symlink escapes.
+  /// redacted text. Rejects traversal/symlink escapes and enforces
+  /// [`MAX_ARTIFACT_READ_BYTES`].
   async fn read_artifact_resource(&self, rel: &str, uri: &str) -> Result<ReadResourceResult, ErrorData> {
-    let artifacts = self
-      .artifacts_dir
-      .as_ref()
-      .ok_or_else(|| Self::err("artifacts are disabled: artifacts_root could not be prepared at startup"))?;
+    let artifacts = self.artifacts_dir.as_ref().ok_or_else(|| {
+      ErrorData::resource_not_found(
+        "artifacts are disabled: artifacts_root could not be prepared at startup",
+        None,
+      )
+    })?;
     let resolved = artifacts
       .resolve_read(rel)
-      .map_err(|e| Self::err(format!("artifact path: {}", e.message)))?;
+      .map_err(|e| ErrorData::resource_not_found(format!("artifact path: {}", e.message), None))?;
     if !resolved.starts_with(artifacts.root()) {
-      return Err(Self::err("artifact path escapes the artifacts directory"));
+      return Err(ErrorData::resource_not_found(
+        "artifact path escapes the artifacts directory",
+        None,
+      ));
     }
-    let bytes = tokio::fs::read(&resolved)
+    let file = tokio::fs::File::open(&resolved).await.map_err(|e| {
+      if e.kind() == std::io::ErrorKind::NotFound {
+        ErrorData::resource_not_found(format!("artifact not found: {rel}"), None)
+      } else {
+        Self::err(format!("read artifact {rel}: {e}"))
+      }
+    })?;
+    let meta = file
+      .metadata()
+      .await
+      .map_err(|e| Self::err(format!("stat artifact {rel}: {e}")))?;
+    if !meta.is_file() {
+      return Err(ErrorData::resource_not_found(
+        format!("artifact '{rel}' is not a regular file"),
+        None,
+      ));
+    }
+    if meta.len() > MAX_ARTIFACT_READ_BYTES {
+      return Err(ErrorData::invalid_params(
+        format!(
+          "artifact '{rel}' exceeds maximum readable size of {MAX_ARTIFACT_READ_BYTES} bytes ({} bytes)",
+          meta.len()
+        ),
+        None,
+      ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file
+      .take(MAX_ARTIFACT_READ_BYTES + 1)
+      .read_to_end(&mut bytes)
       .await
       .map_err(|e| Self::err(format!("read artifact {rel}: {e}")))?;
+    if (bytes.len() as u64) > MAX_ARTIFACT_READ_BYTES {
+      return Err(ErrorData::invalid_params(
+        format!("artifact '{rel}' exceeds maximum readable size of {MAX_ARTIFACT_READ_BYTES} bytes"),
+        None,
+      ));
+    }
     let mime = mime_for_path(rel);
     let contents = match String::from_utf8(bytes) {
       Ok(text) if mime.starts_with("text/") || mime == "application/json" => {
-        ResourceContents::text(text, uri.to_string()).with_mime_type(mime)
+        ResourceContents::text(self.redact_str(&text), uri.to_string()).with_mime_type(mime)
       },
       Ok(text) => {
         let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
@@ -156,6 +446,60 @@ impl McpServer {
     out.extend(found.into_iter().take(MAX).map(|(_, r)| r));
   }
 
+  /// Recent relative artifact paths (newest-first) for `completion/complete`.
+  async fn list_artifact_paths(&self) -> Vec<String> {
+    let mut resources = Vec::new();
+    self.list_artifact_resources(&mut resources).await;
+    resources.into_iter().map(|r| r.name).collect()
+  }
+
+  /// Autocomplete resource template variables and prompt arguments for
+  /// `completion/complete` (prefix-filtered, capped at [`MAX_COMPLETION_VALUES`]).
+  pub(crate) async fn complete_argument(&self, request: &CompleteRequestParams) -> CompleteResult {
+    let prefix = request.argument.value.as_str();
+    let arg_name = request.argument.name.as_str();
+    let candidates: Vec<String> = match &request.r#ref {
+      Reference::Resource(r) => match (r.uri.as_str(), arg_name) {
+        ("ferridriver://docs/{topic}", "topic") => {
+          DOC_TOPICS.iter().map(|(topic, _, _, _)| (*topic).to_string()).collect()
+        },
+        ("browser://session/{session}/{kind}", "session") => {
+          let state = self.state.read().await;
+          let contexts = state.list_contexts().await;
+          drop(state);
+          contexts.into_iter().map(|c| c.name).collect()
+        },
+        ("browser://session/{session}/{kind}", "kind") => {
+          BROWSER_RESOURCE_KINDS.iter().map(|kind| (*kind).to_string()).collect()
+        },
+        ("artifact://{path}", "path") => self.list_artifact_paths().await,
+        _ => Vec::new(),
+      },
+      Reference::Prompt(p) => match (p.name.as_str(), arg_name) {
+        ("compare-sessions", "session_a" | "session_b") => {
+          let state = self.state.read().await;
+          let contexts = state.list_contexts().await;
+          drop(state);
+          contexts.into_iter().map(|c| c.name).collect()
+        },
+        _ => Vec::new(),
+      },
+      _ => Vec::new(),
+    };
+
+    let mut matching: Vec<String> = candidates
+      .into_iter()
+      .filter(|value| value.starts_with(prefix))
+      .collect();
+    let total = matching.len();
+    let has_more = total > MAX_COMPLETION_VALUES;
+    matching.truncate(MAX_COMPLETION_VALUES);
+
+    let info = CompletionInfo::with_pagination(matching, Some(u32::try_from(total).unwrap_or(u32::MAX)), has_more)
+      .unwrap_or_default();
+    CompleteResult::new(info)
+  }
+
   /// The body of `ServerHandler::read_resource`, kept as an inherent method
   /// so every arm can build a plain [`ReadResourceResult`]; the trait boundary
   /// widens it to the MRTR response enum once.
@@ -164,20 +508,33 @@ impl McpServer {
     request: ReadResourceRequestParams,
   ) -> Result<ReadResourceResult, ErrorData> {
     let uri = &request.uri;
+    if let Some(topic) = uri.strip_prefix("ferridriver://docs/") {
+      return Self::read_doc_resource(topic, uri);
+    }
     if let Some(rel) = uri.strip_prefix("artifact://") {
       return self.read_artifact_resource(rel, uri).await;
     }
     let (context_name, resource) = if let Some(rest) = uri.strip_prefix("browser://session/") {
       let mut parts = rest.splitn(2, '/');
       (
-        parts.next().unwrap_or("default").to_string(),
+        parts.next().unwrap_or("").to_string(),
         parts.next().unwrap_or("").to_string(),
       )
     } else if let Some(stripped) = uri.strip_prefix("browser://") {
       ("default".to_string(), stripped.to_string())
     } else {
-      return Err(Self::err(format!("Unknown resource URI: {uri}")));
+      return Err(ErrorData::resource_not_found(
+        format!("Unknown resource URI: {uri}"),
+        None,
+      ));
     };
+
+    // Validate the resource kind (and non-empty session name) BEFORE calling
+    // `self.page(&context_name)` so probing an unknown URI never cold-starts
+    // Chrome.
+    if context_name.is_empty() || !BROWSER_RESOURCE_KINDS.contains(&resource.as_str()) {
+      return Err(ErrorData::resource_not_found(format!("Unknown resource: {uri}"), None));
+    }
 
     let page = Box::pin(self.page(&context_name)).await?;
 
@@ -185,9 +542,10 @@ impl McpServer {
       "page-info" => {
         let url = page.url();
         let title = page.title().await.unwrap_or_default();
-        let json =
+        let raw =
           serde_json::to_string_pretty(&serde_json::json!({"url": url, "title": title, "session": context_name}))
             .unwrap_or_default();
+        let json = self.redact_str(&raw);
         Ok(ReadResourceResult::new(vec![
           ResourceContents::text(json, uri).with_mime_type("application/json"),
         ]))
@@ -197,7 +555,7 @@ impl McpServer {
           .state
           .log_handles_for(&context_name)
           .await
-          .ok_or_else(|| Self::err(format!("Context '{context_name}' not found")))?;
+          .ok_or_else(|| ErrorData::resource_not_found(format!("Context '{context_name}' not found"), None))?;
         let msgs = handles.console.read().await;
         let last: Vec<serde_json::Value> = msgs
           .iter()
@@ -214,7 +572,8 @@ impl McpServer {
           .rev()
           .collect();
         drop(msgs);
-        let text = serde_json::to_string_pretty(&last).unwrap_or_default();
+        let raw = serde_json::to_string_pretty(&last).unwrap_or_default();
+        let text = self.redact_str(&raw);
         Ok(ReadResourceResult::new(vec![
           ResourceContents::text(text, uri).with_mime_type("application/json"),
         ]))
@@ -222,8 +581,9 @@ impl McpServer {
       "network" => self.read_network_resource(&context_name, uri).await,
       "snapshot" => {
         let snap = self.snap(&page, &context_name).await;
+        let text = self.redact_str(&snap);
         Ok(ReadResourceResult::new(vec![
-          ResourceContents::text(snap, uri).with_mime_type("text/plain"),
+          ResourceContents::text(text, uri).with_mime_type("text/plain"),
         ]))
       },
       "screenshot" => {
@@ -239,12 +599,13 @@ impl McpServer {
           .iter()
           .map(|c| serde_json::json!({"name": c.name, "value": c.value, "domain": c.domain}))
           .collect();
-        let text = serde_json::to_string_pretty(&list).unwrap_or_default();
+        let raw = serde_json::to_string_pretty(&list).unwrap_or_default();
+        let text = self.redact_str(&raw);
         Ok(ReadResourceResult::new(vec![
           ResourceContents::text(text, uri).with_mime_type("application/json"),
         ]))
       },
-      _ => Err(Self::err(format!("Unknown resource: {uri}"))),
+      _ => Err(ErrorData::resource_not_found(format!("Unknown resource: {uri}"), None)),
     }
   }
 
@@ -305,10 +666,21 @@ impl McpServer {
   pub(crate) fn prompt_messages(request: &GetPromptRequestParams) -> Result<GetPromptResult, ErrorData> {
     let args = request.arguments.clone().unwrap_or_default();
     let get_arg = |key: &str| -> String { args.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string() };
-    let url = get_arg("url");
+    let require_arg = |key: &str| -> Result<String, ErrorData> {
+      let value = get_arg(key);
+      if value.trim().is_empty() {
+        Err(ErrorData::invalid_params(
+          format!("Missing required prompt argument: '{key}'"),
+          None,
+        ))
+      } else {
+        Ok(value)
+      }
+    };
 
     match request.name.as_str() {
       "debug-page" => {
+        let url = get_arg("url");
         let nav = if url.is_empty() {
           String::new()
         } else {
@@ -317,11 +689,12 @@ impl McpServer {
         Ok(GetPromptResult::new(vec![PromptMessage::new_text(
           Role::User,
           format!(
-            "{nav}Debug the current page:\n1. Take a snapshot to understand the page structure\n2. Call diagnostics(type='console', level='error') to inspect console errors and uncaught pageerrors (use console_detail for stack traces)\n3. Call diagnostics(type='network', summary=true) to find failed requests (4xx/5xx) and inspect them with network_detail\n4. Report all issues found with suggested fixes"
+            "{nav}Debug the current page:\n1. Take a snapshot to understand the page structure\n2. Call inspect(type='console', level='error') to inspect console errors and uncaught pageerrors (use console_detail for stack traces)\n3. Call inspect(type='network', summary=true) to find failed requests (4xx/5xx) and inspect them with network_detail\n4. Report all issues found with suggested fixes"
           ),
         )]))
       },
       "test-form" => {
+        let url = require_arg("url")?;
         let submit = {
           let s = get_arg("submit_selector");
           if s.is_empty() { "the submit button".into() } else { s }
@@ -333,21 +706,19 @@ impl McpServer {
           ),
         )]))
       },
-      "audit-accessibility" => Ok(GetPromptResult::new(vec![PromptMessage::new_text(
-        Role::User,
-        format!(
-          "Audit the accessibility and page quality of {url}:\n1. Navigate to {url}\n2. Call diagnostics(type='accessibility') to run axe-core and get the Lighthouse 0-100 Accessibility score and worst-first violations\n3. Call diagnostics(type='page_quality') to check SEO, Best Practices, and Security header scores\n4. Report the scores, every violation/failure with its selector and impact, and concrete fixes"
-        ),
-      )])),
+      "audit-accessibility" => {
+        let url = require_arg("url")?;
+        Ok(GetPromptResult::new(vec![PromptMessage::new_text(
+          Role::User,
+          format!(
+            "Audit the accessibility and page quality of {url}:\n1. Navigate to {url}\n2. Call audit(type='accessibility') to run axe-core and get the Lighthouse 0-100 Accessibility score and worst-first violations\n3. Call audit(type='page_quality') to check SEO, Best Practices, and Security header scores\n4. Report the scores, every violation/failure with its selector and impact, and concrete fixes"
+          ),
+        )]))
+      },
       "compare-sessions" => {
-        let sa = {
-          let s = get_arg("session_a");
-          if s.is_empty() { "userA".into() } else { s }
-        };
-        let sb = {
-          let s = get_arg("session_b");
-          if s.is_empty() { "userB".into() } else { s }
-        };
+        let url = require_arg("url")?;
+        let sa = require_arg("session_a")?;
+        let sb = require_arg("session_b")?;
         Ok(GetPromptResult::new(vec![PromptMessage::new_text(
           Role::User,
           format!(
@@ -355,7 +726,10 @@ impl McpServer {
           ),
         )]))
       },
-      _ => Err(Self::err(format!("Unknown prompt: {}", request.name))),
+      _ => Err(ErrorData::invalid_params(
+        format!("Unknown prompt: {}", request.name),
+        None,
+      )),
     }
   }
 }
@@ -384,4 +758,241 @@ fn mime_for_path(path: &str) -> String {
     _ => "application/octet-stream",
   }
   .to_string()
+}
+
+#[cfg(test)]
+mod resource_conformance_tests {
+  use super::*;
+  use crate::server::McpServerConfig;
+  use ferridriver::backend::BackendKind;
+  use ferridriver::state::ConnectMode;
+  use rmcp::model::{ArgumentInfo, ErrorCode};
+  use std::path::PathBuf;
+  use std::sync::Arc;
+
+  struct TempArtifactsConfig {
+    root: PathBuf,
+    secrets: ferridriver::response::Secrets,
+  }
+
+  impl McpServerConfig for TempArtifactsConfig {
+    fn script_root(&self) -> PathBuf {
+      self.root.join("scripts")
+    }
+
+    fn artifacts_root(&self) -> PathBuf {
+      self.root.join("artifacts")
+    }
+
+    fn secrets(&self) -> ferridriver::response::Secrets {
+      self.secrets.clone()
+    }
+
+    fn instance_health(&self, _instance: &str) -> Result<(), String> {
+      Err("browser launch must not be triggered during static/invalid resource tests".to_string())
+    }
+  }
+
+  fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .unwrap_or_default()
+      .as_nanos();
+    let dir = std::env::temp_dir().join(format!("ferridriver-mcp-{label}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+  }
+
+  fn test_server(label: &str, secrets: ferridriver::response::Secrets) -> (McpServer, PathBuf) {
+    let dir = unique_temp_dir(label);
+    let config: Arc<dyn McpServerConfig> = Arc::new(TempArtifactsConfig {
+      root: dir.clone(),
+      secrets,
+    });
+    let server = McpServer::with_options(ConnectMode::Launch, BackendKind::CdpPipe, true, config);
+    (server, dir)
+  }
+
+  #[tokio::test]
+  async fn unknown_resources_return_resource_not_found_without_launching_browser() {
+    let (server, dir) = test_server("unknown-res", ferridriver::response::Secrets::default());
+
+    for uri in [
+      "ferrimock://nonexistent/resource",
+      "browser://session/default/nonexistent",
+      "browser://session//page-info",
+      "browser://not-a-kind",
+      "ferridriver://docs/nonexistent",
+      "artifact://does-not-exist.txt",
+    ] {
+      let err = server
+        .read_resource_contents(ReadResourceRequestParams::new(uri))
+        .await
+        .expect_err(&format!("expected error for {uri}"));
+      assert_eq!(
+        err.code,
+        ErrorCode::RESOURCE_NOT_FOUND,
+        "URI `{uri}` returned wrong code {:?}: {}",
+        err.code,
+        err.message
+      );
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+  }
+
+  #[tokio::test]
+  async fn static_doc_resources_read_cleanly_without_launching_browser() {
+    let (server, dir) = test_server("docs", ferridriver::response::Secrets::default());
+
+    let listed = McpServer::doc_resources();
+    assert_eq!(listed.len(), 3);
+
+    for (topic, needle) in [
+      ("scripting", "secrets.fillTotp"),
+      ("ferrimock", "context.routeMock"),
+      ("bdd-steps", "Given I navigate to"),
+    ] {
+      let uri = format!("ferridriver://docs/{topic}");
+      let result = server
+        .read_resource_contents(ReadResourceRequestParams::new(uri.clone()))
+        .await
+        .unwrap();
+      assert_eq!(result.contents.len(), 1);
+      match &result.contents[0] {
+        ResourceContents::TextResourceContents { text, mime_type, .. } => {
+          assert_eq!(mime_type.as_deref(), Some("text/markdown"));
+          assert!(text.contains(needle), "{uri} missing expected content `{needle}`");
+        },
+        other => panic!("expected text contents for {uri}, got {other:?}"),
+      }
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+  }
+
+  #[tokio::test]
+  async fn artifact_resource_redacts_text_and_enforces_size_cap() {
+    let secrets = ferridriver::response::Secrets::new([("DB_PASS".to_owned(), "hunter2-secret-value".to_owned())]);
+    let (server, dir) = test_server("artifact-sec", secrets);
+
+    let _ = server
+      .persist_artifact("report.txt", b"token=hunter2-secret-value", "text/plain")
+      .await
+      .expect("persist small artifact");
+
+    let read = server
+      .read_resource_contents(ReadResourceRequestParams::new("artifact://report.txt"))
+      .await
+      .unwrap();
+    match &read.contents[0] {
+      ResourceContents::TextResourceContents { text, .. } => {
+        assert!(!text.contains("hunter2-secret-value"), "secret leaked: {text}");
+        assert!(
+          text.contains("<secret>DB_PASS</secret>"),
+          "missing redaction marker: {text}"
+        );
+      },
+      other => panic!("expected text contents, got {other:?}"),
+    }
+
+    let oversized_path = dir.join("artifacts").join("huge.bin");
+    let oversized_len = usize::try_from(MAX_ARTIFACT_READ_BYTES).unwrap() + 1;
+    std::fs::write(&oversized_path, vec![0u8; oversized_len]).unwrap();
+    let err = server
+      .read_resource_contents(ReadResourceRequestParams::new("artifact://huge.bin"))
+      .await
+      .expect_err("oversized artifact must be rejected");
+    assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+
+    let _ = std::fs::remove_dir_all(dir);
+  }
+
+  #[test]
+  fn prompt_validation_returns_invalid_params_for_unknown_and_missing_required_args() {
+    let unknown =
+      McpServer::prompt_messages(&GetPromptRequestParams::new("__unknown__")).expect_err("unknown prompt must fail");
+    assert_eq!(unknown.code, ErrorCode::INVALID_PARAMS);
+
+    let missing_url =
+      McpServer::prompt_messages(&GetPromptRequestParams::new("test-form")).expect_err("test-form requires url");
+    assert_eq!(missing_url.code, ErrorCode::INVALID_PARAMS);
+
+    let mut empty_args = serde_json::Map::new();
+    empty_args.insert("url".into(), serde_json::json!("   "));
+    let blank_url =
+      McpServer::prompt_messages(&GetPromptRequestParams::new("audit-accessibility").with_arguments(empty_args))
+        .expect_err("audit-accessibility requires non-empty url");
+    assert_eq!(blank_url.code, ErrorCode::INVALID_PARAMS);
+
+    let mut partial_compare = serde_json::Map::new();
+    partial_compare.insert("url".into(), serde_json::json!("https://example.com"));
+    partial_compare.insert("session_a".into(), serde_json::json!("admin"));
+    let missing_sb =
+      McpServer::prompt_messages(&GetPromptRequestParams::new("compare-sessions").with_arguments(partial_compare))
+        .expect_err("compare-sessions requires session_b");
+    assert_eq!(missing_sb.code, ErrorCode::INVALID_PARAMS);
+
+    // Optional arg on debug-page remains valid when omitted.
+    let ok = McpServer::prompt_messages(&GetPromptRequestParams::new("debug-page")).unwrap();
+    assert_eq!(ok.messages.len(), 1);
+  }
+
+  #[tokio::test]
+  async fn resource_templates_and_completions_cover_docs_artifacts_and_sessions() {
+    let (server, dir) = test_server("completions", ferridriver::response::Secrets::default());
+
+    let templates = McpServer::resource_templates();
+    let uris: Vec<&str> = templates.iter().map(|t| t.uri_template.as_str()).collect();
+    assert_eq!(
+      uris,
+      vec![
+        "browser://session/{session}/{kind}",
+        "artifact://{path}",
+        "ferridriver://docs/{topic}",
+      ]
+    );
+    assert!(
+      templates
+        .iter()
+        .all(|t| t.title.is_some() && t.description.is_some() && t.mime_type.is_some())
+    );
+
+    // Topic completion (prefix filtered).
+    let topic_res = server
+      .complete_argument(&CompleteRequestParams::new(
+        Reference::for_resource("ferridriver://docs/{topic}"),
+        ArgumentInfo::new("topic", "ferri"),
+      ))
+      .await;
+    assert_eq!(topic_res.completion.values, vec!["ferrimock"]);
+    assert_eq!(topic_res.completion.has_more, Some(false));
+
+    // Artifact path completion with cap at 25 values.
+    for i in 0..30 {
+      let _ = server
+        .persist_artifact(&format!("shot-{i:02}.png"), b"png", "image/png")
+        .await;
+    }
+    let path_res = server
+      .complete_argument(&CompleteRequestParams::new(
+        Reference::for_resource("artifact://{path}"),
+        ArgumentInfo::new("path", "shot-"),
+      ))
+      .await;
+    assert_eq!(path_res.completion.values.len(), 25);
+    assert_eq!(path_res.completion.total, Some(30));
+    assert_eq!(path_res.completion.has_more, Some(true));
+
+    // Session completion for resource template and compare-sessions prompt.
+    let sess_res = server
+      .complete_argument(&CompleteRequestParams::new(
+        Reference::for_prompt("compare-sessions"),
+        ArgumentInfo::new("session_a", ""),
+      ))
+      .await;
+    assert_eq!(sess_res.completion.values, Vec::<String>::new());
+
+    let _ = std::fs::remove_dir_all(dir);
+  }
 }
