@@ -97,7 +97,7 @@ impl McpServerConfig for McpConfig {
   }
 
   fn annotate(&self) -> bool {
-    self.annotate.unwrap_or(false)
+    self.annotate.unwrap_or_else(|| !self.strict_sandbox())
   }
 }
 
@@ -262,6 +262,6 @@ impl McpServerConfig for ferridriver_config::FerridriverConfig {
   }
 
   fn annotate(&self) -> bool {
-    self.mcp.annotate.unwrap_or(false)
+    self.mcp.annotate.unwrap_or_else(|| !self.strict_sandbox())
   }
 }

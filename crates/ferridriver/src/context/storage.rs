@@ -242,7 +242,7 @@ impl ContextRef {
   /// storage from a document of that origin. With `reset`, every origin
   /// the context visited is emptied too, so what `state` holds is all
   /// that remains.
-  pub(super) async fn restore_storage_state(&self, state: &serde_json::Value, reset: bool) -> Result<()> {
+  pub(crate) async fn restore_storage_state(&self, state: &serde_json::Value, reset: bool) -> Result<()> {
     let composite = self.key.to_composite();
     let cookies = parse_storage_cookies(state);
     let entries: Vec<(&str, &serde_json::Value)> = state

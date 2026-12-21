@@ -197,6 +197,7 @@ pub enum PageAction {
   Close,
   Select,
   List,
+  Instances,
   CloseContext,
   CloseInstance,
   CloseBrowser,
@@ -541,16 +542,66 @@ impl ChromeChannel {
   }
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+// Browser engine choice for runtime launch/switch via `connect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum BrowserChoice {
+  Chromium,
+  Firefox,
+  Webkit,
+  Lightpanda,
+}
+
+impl From<BrowserChoice> for ferridriver::options::BrowserKind {
+  fn from(value: BrowserChoice) -> Self {
+    match value {
+      BrowserChoice::Chromium => Self::Chromium,
+      BrowserChoice::Firefox => Self::Firefox,
+      BrowserChoice::Webkit => Self::WebKit,
+      BrowserChoice::Lightpanda => Self::Lightpanda,
+    }
+  }
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct ConnectParams {
-  #[schemars(description = "WebSocket (ws://) or HTTP debugger URL. Omit for auto-discovery.")]
+  #[schemars(
+    description = "External Chrome DevTools debugger URL (ws:// or http://host:port/json/version). Use `open_url` for web pages."
+  )]
+  #[serde(default)]
   pub url: Option<String>,
   #[schemars(description = "Auto-discover a running Chrome via DevToolsActivePort (ignored if url is set).")]
+  #[serde(default)]
   pub auto_discover: Option<bool>,
   #[schemars(description = "Chrome channel for auto-discovery (default: stable).")]
+  #[serde(default)]
   pub channel: Option<ChromeChannel>,
   #[schemars(description = "Custom Chrome user data directory for auto-discovery.")]
+  #[serde(default)]
   pub user_data_dir: Option<String>,
+  #[schemars(description = "Browser engine to launch or switch to (default: keep current engine, or chromium).")]
+  #[serde(default)]
+  pub browser: Option<BrowserChoice>,
+  #[schemars(
+    description = "Launch headless (true) or visible headed window (false). Omit to keep current mode (or false when annotate: true)."
+  )]
+  #[serde(default)]
+  pub headless: Option<bool>,
+  #[schemars(
+    description = "Web page URL (http/https) to open after launching/switching/attaching. Do not pass a CDP debugger URL."
+  )]
+  #[serde(default)]
+  pub open_url: Option<String>,
+  #[schemars(
+    description = "Carry cookies, localStorage, and current URL across a browser/mode switch (default: true)."
+  )]
+  #[serde(default)]
+  pub preserve_state: Option<bool>,
+  #[schemars(
+    description = "Enable the toggleable visual annotation HUD (Alt+Shift+A) on headed Chromium (default: false)."
+  )]
+  #[serde(default)]
+  pub annotate: Option<bool>,
   #[serde(flatten)]
   pub session: SessionParam,
 }

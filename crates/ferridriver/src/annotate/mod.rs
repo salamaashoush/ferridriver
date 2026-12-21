@@ -88,6 +88,17 @@ impl AnnotatePageState {
     Arc::clone(&self.store)
   }
 
+  /// Replace the current page-attached [`AnnotationStore`].
+  pub(crate) fn set_store(&mut self, store: Arc<AnnotationStore>) {
+    self.store = store;
+  }
+
+  /// Whether Mode B (always-on floating HUD) is currently active on this page.
+  #[must_use]
+  pub(crate) fn is_mode_b_active(&self) -> bool {
+    self.mode_b_handle.is_some()
+  }
+
   /// Shut down any active Mode B HUD controller and background worker.
   pub(crate) fn disable_mode_b(&mut self) {
     if let Some(handle) = self.mode_b_handle.take() {

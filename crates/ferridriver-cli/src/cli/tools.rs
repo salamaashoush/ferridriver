@@ -89,6 +89,10 @@ impl From<SandboxProfileArg> for ferridriver_config::mcp::SandboxProfile {
   }
 }
 
+#[expect(
+  clippy::struct_excessive_bools,
+  reason = "clap derives one independent `--flag` per bool; folding them into enums would change the command line"
+)]
 #[derive(Args)]
 pub(crate) struct McpArgs {
   #[command(flatten)]
@@ -119,9 +123,13 @@ pub(crate) struct McpArgs {
   #[arg(long, help_heading = "Security")]
   pub frame_untrusted: bool,
 
-  /// Enable the opt-in interactive 'annotate' MCP tool for live visual UI annotation.
+  /// Force-enable the interactive 'annotate' MCP tool (enabled by default in standard mode, disabled in strict sandbox).
   #[arg(long, help_heading = "Interactive")]
   pub annotate: bool,
+
+  /// Disable the interactive 'annotate' MCP tool to keep the minimal 14-tool schema.
+  #[arg(long = "no-annotate", conflicts_with = "annotate", help_heading = "Interactive")]
+  pub no_annotate: bool,
 }
 
 #[derive(Args)]

@@ -219,6 +219,8 @@ pub struct InstanceOverrides {
   pub user_data_dir: Option<String>,
   /// Browser binary for this instance.
   pub executable_path: Option<String>,
+  /// Browser distribution channel override (e.g. `"chrome"`, `"chromium"`, `"msedge"`).
+  pub channel: Option<String>,
   /// Headless override.
   pub headless: Option<bool>,
   /// Backend override: instances may run different engines in one

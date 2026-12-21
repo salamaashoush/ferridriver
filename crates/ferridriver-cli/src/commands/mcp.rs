@@ -21,6 +21,8 @@ fn apply_security_flags(mcp: &mut ferridriver_config::mcp::McpConfig, args: &cli
   }
   if args.annotate {
     mcp.annotate = Some(true);
+  } else if args.no_annotate {
+    mcp.annotate = Some(false);
   }
 }
 
@@ -152,11 +154,35 @@ mod tests {
       panic!("expected Command::Mcp");
     };
     assert!(args.annotate);
+    assert!(!args.no_annotate);
 
     let mut mcp_cfg = ferridriver_config::mcp::McpConfig::default();
     assert_eq!(mcp_cfg.annotate, None);
     apply_security_flags(&mut mcp_cfg, &args);
     assert_eq!(mcp_cfg.annotate, Some(true));
+  }
+
+  #[test]
+  fn cli_parses_mcp_no_annotate_flag_and_sets_config() {
+    let parsed = cli::Cli::try_parse_from(["ferridriver", "mcp", "--no-annotate"]).expect("parse mcp --no-annotate");
+    let cli::Command::Mcp(args) = parsed.command else {
+      panic!("expected Command::Mcp");
+    };
+    assert!(!args.annotate);
+    assert!(args.no_annotate);
+
+    let mut mcp_cfg = ferridriver_config::mcp::McpConfig::default();
+    assert_eq!(mcp_cfg.annotate, None);
+    apply_security_flags(&mut mcp_cfg, &args);
+    assert_eq!(mcp_cfg.annotate, Some(false));
+  }
+
+  #[test]
+  fn cli_rejects_conflicting_annotate_and_no_annotate() {
+    let Err(err) = cli::Cli::try_parse_from(["ferridriver", "mcp", "--annotate", "--no-annotate"]) else {
+      panic!("expected --annotate and --no-annotate to conflict");
+    };
+    assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
   }
 
   #[test]
@@ -166,6 +192,7 @@ mod tests {
       panic!("expected Command::Mcp");
     };
     assert!(!args.annotate);
+    assert!(!args.no_annotate);
 
     let mut mcp_cfg = ferridriver_config::mcp::McpConfig::default();
     apply_security_flags(&mut mcp_cfg, &args);

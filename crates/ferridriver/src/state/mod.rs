@@ -167,6 +167,83 @@ struct BrowserInstance {
   /// Whether this browser instance was launched in headless mode (`false` for
   /// connected/auto-connected user browsers).
   pub(crate) headless: bool,
+  /// Browser product backing this instance.
+  pub(crate) browser_kind: crate::options::BrowserKind,
+  /// Wire protocol backend backing this instance.
+  pub(crate) backend_kind: BackendKind,
+  /// Browser distribution channel used to launch or auto-connect, if any.
+  pub(crate) channel: Option<String>,
+  /// `true` if ferridriver spawned this browser process, `false` if attached to an external browser.
+  pub(crate) launched: bool,
+}
+
+impl BrowserInstance {
+  fn info(&self, instance: &str) -> InstanceInfo {
+    InstanceInfo {
+      instance: instance.to_owned(),
+      browser_kind: self.browser_kind,
+      backend_kind: self.backend_kind,
+      headless: self.headless,
+      channel: self.channel.clone(),
+      generation: self.generation,
+      launched: self.launched,
+      alive: self.browser.is_alive(),
+    }
+  }
+}
+
+/// Per-instance runtime launch overrides layered above both the state's base
+/// [`crate::options::LaunchPlan`] and any configured [`InstanceOverridesFn`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RuntimeLaunchOverrides {
+  pub browser_kind: Option<crate::options::BrowserKind>,
+  pub backend_kind: Option<BackendKind>,
+  pub headless: Option<bool>,
+  pub channel: Option<String>,
+  pub executable_path: Option<String>,
+  pub user_data_dir: Option<String>,
+  pub args: Vec<String>,
+  pub force_launch: bool,
+}
+
+/// Live metadata snapshot for a browser instance managed by [`BrowserState`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct InstanceInfo {
+  pub instance: String,
+  pub browser_kind: crate::options::BrowserKind,
+  pub backend_kind: BackendKind,
+  pub headless: bool,
+  pub channel: Option<String>,
+  pub generation: u64,
+  pub launched: bool,
+  pub alive: bool,
+}
+
+/// Request parameters for [`BrowserState::launch_instance`] and
+/// [`BrowserState::relaunch_instance_preserving_state`].
+#[derive(Debug, Clone, Default)]
+pub struct LaunchInstanceRequest {
+  pub browser_kind: Option<crate::options::BrowserKind>,
+  pub backend_kind: Option<BackendKind>,
+  pub headless: Option<bool>,
+  pub channel: Option<String>,
+  pub executable_path: Option<String>,
+  pub user_data_dir: Option<String>,
+  pub args: Vec<String>,
+  pub force_relaunch: bool,
+  pub require_launched: bool,
+  pub preserve_state: bool,
+  pub restore_wait_until: Option<crate::options::LoadState>,
+}
+
+/// Result of [`BrowserState::launch_instance`] / [`BrowserState::relaunch_instance_preserving_state`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LaunchInstanceOutcome {
+  pub info: InstanceInfo,
+  pub relaunched: bool,
+  pub storage_restored: bool,
+  pub restored_url: Option<String>,
+  pub warnings: Vec<String>,
 }
 
 enum PendingOwner {
@@ -407,6 +484,9 @@ pub struct BrowserState {
   /// session swap under a reused instance name.
   instance_generation_counter: u64,
   chromium_path: String,
+  explicit_executable_path: Option<String>,
+  base_channel: Option<String>,
+  runtime_overrides: HashMap<String, RuntimeLaunchOverrides>,
   connect_mode: ConnectMode,
   backend_kind: BackendKind,
   browser_kind: crate::options::BrowserKind,
@@ -680,9 +760,11 @@ impl BrowserState {
   /// plan from public options.
   #[must_use]
   pub fn with_plan(connect_mode: ConnectMode, plan: crate::options::LaunchPlan) -> Self {
-    let chromium_path = plan
-      .executable_path
-      .unwrap_or_else(|| browser_executable(plan.kind, plan.headless, plan.channel.as_deref()));
+    let explicit_executable_path = plan.executable_path;
+    let base_channel = plan.channel;
+    let chromium_path = explicit_executable_path
+      .clone()
+      .unwrap_or_else(|| browser_executable(plan.kind, plan.headless, base_channel.as_deref()));
     Self {
       instances: HashMap::default(),
       pending_cleanup: Vec::new(),
@@ -690,6 +772,9 @@ impl BrowserState {
       disposed: false,
       instance_generation_counter: 0,
       chromium_path,
+      explicit_executable_path,
+      base_channel,
+      runtime_overrides: HashMap::default(),
       connect_mode,
       backend_kind: plan.backend,
       browser_kind: plan.kind,
@@ -980,11 +1065,18 @@ impl BrowserState {
     Ok(signer)
   }
 
+  /// Fetch a clone of the options bag explicitly stored for `composite_key`
+  /// without falling back to [`Self::context_defaults`].
+  #[must_use]
+  pub(crate) fn own_context_options(&self, composite_key: &str) -> Option<crate::options::BrowserContextOptions> {
+    self.context_options.lock().ok()?.get(composite_key).cloned()
+  }
+
   /// Fetch a clone of the options bag for a composite key: its own, else
   /// [`Self::context_defaults`].
   #[must_use]
   pub fn get_context_options(&self, composite_key: &str) -> Option<crate::options::BrowserContextOptions> {
-    let own = self.context_options.lock().ok()?.get(composite_key).cloned();
+    let own = self.own_context_options(composite_key);
     own.or_else(|| {
       self
         .context_defaults
@@ -1251,6 +1343,48 @@ impl BrowserState {
   #[must_use]
   pub fn instance_is_headless(&self, instance: &str) -> Option<bool> {
     self.instances.get(instance).map(|inst| inst.headless)
+  }
+
+  /// Live metadata for `instance`, or `None` if no instance with that name is currently installed.
+  #[must_use]
+  pub fn instance_info(&self, instance: &str) -> Option<InstanceInfo> {
+    self.instances.get(instance).map(|inst| inst.info(instance))
+  }
+
+  /// Browser product backing `instance`, or `None` if no such instance exists.
+  #[must_use]
+  pub fn instance_browser_kind(&self, instance: &str) -> Option<crate::options::BrowserKind> {
+    self.instances.get(instance).map(|inst| inst.browser_kind)
+  }
+
+  /// Default browser product configured on this state's base launch plan.
+  #[must_use]
+  pub fn default_browser_kind(&self) -> crate::options::BrowserKind {
+    self.browser_kind
+  }
+
+  /// Whether this state's base launch plan defaults to headless mode.
+  #[must_use]
+  pub fn default_is_headless(&self) -> bool {
+    self.headless
+  }
+
+  /// Live metadata snapshots for all currently installed instances, sorted by instance name.
+  #[must_use]
+  pub fn list_instances(&self) -> Vec<InstanceInfo> {
+    let mut infos: Vec<InstanceInfo> = self.instances.iter().map(|(name, inst)| inst.info(name)).collect();
+    infos.sort_by(|a, b| a.instance.cmp(&b.instance));
+    infos
+  }
+
+  /// Install runtime launch overrides for `instance`.
+  pub fn set_runtime_overrides(&mut self, instance: impl Into<String>, overrides: RuntimeLaunchOverrides) {
+    self.runtime_overrides.insert(instance.into(), overrides);
+  }
+
+  /// Remove and return any runtime launch overrides registered for `instance`.
+  pub fn clear_runtime_overrides(&mut self, instance: &str) -> Option<RuntimeLaunchOverrides> {
+    self.runtime_overrides.remove(instance)
   }
 }
 

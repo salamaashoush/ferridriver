@@ -28,7 +28,7 @@ const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 struct ConformanceConfig {
   root: PathBuf,
   strict_sandbox: bool,
-  annotate: bool,
+  annotate: Option<bool>,
   secrets: Secrets,
 }
 
@@ -37,7 +37,7 @@ impl ConformanceConfig {
     Self {
       root,
       strict_sandbox: false,
-      annotate: false,
+      annotate: None,
       secrets: Secrets::default(),
     }
   }
@@ -47,7 +47,7 @@ impl ConformanceConfig {
     self
   }
 
-  fn with_annotate(mut self, annotate: bool) -> Self {
+  fn with_annotate(mut self, annotate: Option<bool>) -> Self {
     self.annotate = annotate;
     self
   }
@@ -76,7 +76,7 @@ impl McpServerConfig for ConformanceConfig {
   }
 
   fn annotate(&self) -> bool {
-    self.annotate
+    self.annotate.unwrap_or(!self.strict_sandbox)
   }
 
   fn instance_health(&self, _instance: &str) -> Result<(), String> {
@@ -95,13 +95,13 @@ struct LiveHttpServer {
 
 impl LiveHttpServer {
   async fn spawn(token: Option<String>, strict_sandbox: bool, secrets: Secrets) -> anyhow::Result<Self> {
-    Self::spawn_with_annotate(token, strict_sandbox, false, secrets).await
+    Self::spawn_with_annotate(token, strict_sandbox, None, secrets).await
   }
 
   async fn spawn_with_annotate(
     token: Option<String>,
     strict_sandbox: bool,
-    annotate: bool,
+    annotate: Option<bool>,
     secrets: Secrets,
   ) -> anyhow::Result<Self> {
     let tmp = tempfile::tempdir().context("create temp dir")?;
@@ -325,14 +325,19 @@ async fn mcp_2025_11_25_conformance_passes_ferrimock_verify_mcp_01_through_09() 
 
   live.stop().await?;
 
-  let errors: Vec<_> = report
+  let violated: Vec<_> = report
     .findings
     .iter()
-    .filter(|f| f.verdict == FindingVerdict::Violated && f.severity == DiagnosticSeverity::Error)
+    .filter(|f| f.verdict == FindingVerdict::Violated)
+    .collect();
+  let errors: Vec<_> = violated
+    .iter()
+    .filter(|f| f.severity == DiagnosticSeverity::Error)
     .collect();
   ensure!(
-    errors.is_empty(),
-    "ferrimock-verify MCP-01..09 reported {} error finding(s):\n{}",
+    errors.is_empty() && violated.is_empty(),
+    "ferrimock-verify MCP-01..09 reported {} violated ({} error) finding(s):\n{}",
+    violated.len(),
     errors.len(),
     report.render_text()
   );
@@ -350,63 +355,71 @@ async fn mcp_2025_11_25_conformance_passes_ferrimock_verify_mcp_01_through_09() 
 
 #[tokio::test]
 async fn mcp_tool_catalog_passes_mcp_08_security_lint_and_token_budget() -> anyhow::Result<()> {
-  let live = LiveHttpServer::spawn(None, false, Secrets::default()).await?;
-  let mut client = TestMcpClient::new(live.url.clone(), None)?;
-  let init_rpc = client.initialize().await?;
+  // Standard mode defaults to 15 tools (`annotate` enabled).
+  // Strict sandbox and `--no-annotate` default to 14 tools (`annotate` disabled).
+  for (label, strict_sandbox, annotate_override, expected_count) in [
+    ("standard", false, None, 15_usize),
+    ("strict", true, None, 14_usize),
+    ("no-annotate", false, Some(false), 14_usize),
+  ] {
+    let live = LiveHttpServer::spawn_with_annotate(None, strict_sandbox, annotate_override, Secrets::default()).await?;
+    let mut client = TestMcpClient::new(live.url.clone(), None)?;
+    let init_rpc = client.initialize().await?;
 
-  let tools_result = client.call_result("tools/list", json!({})).await?;
-  let resources_result = client.call_result("resources/list", json!({})).await?;
-  let templates_result = client.call_result("resources/templates/list", json!({})).await?;
-  let prompts_result = client.call_result("prompts/list", json!({})).await?;
+    let tools_result = client.call_result("tools/list", json!({})).await?;
+    let resources_result = client.call_result("resources/list", json!({})).await?;
+    let templates_result = client.call_result("resources/templates/list", json!({})).await?;
+    let prompts_result = client.call_result("prompts/list", json!({})).await?;
 
-  let tools = tools_result
-    .get("tools")
-    .and_then(Value::as_array)
-    .context("tools/list result missing `tools` array")?;
-  let tool_names: Vec<&str> = tools
-    .iter()
-    .filter_map(|t| t.get("name").and_then(Value::as_str))
-    .collect();
+    let tools = tools_result
+      .get("tools")
+      .and_then(Value::as_array)
+      .context("tools/list result missing `tools` array")?;
+    let tool_names: Vec<&str> = tools
+      .iter()
+      .filter_map(|t| t.get("name").and_then(Value::as_str))
+      .collect();
 
-  let wire_bytes = serde_json::to_vec(&tools_result)
-    .context("serialize tools/list result")?
-    .len();
-  eprintln!(
-    "tools/list count={} wire_bytes={} (down from 59,395 B) tools={tool_names:?}",
-    tools.len(),
-    wire_bytes
-  );
+    let wire_bytes = serde_json::to_vec(&tools_result)
+      .context("serialize tools/list result")?
+      .len();
+    eprintln!(
+      "[{label}] tools/list count={} wire_bytes={} tools={tool_names:?}",
+      tools.len(),
+      wire_bytes
+    );
 
-  ensure!(
-    tools.len() == 14,
-    "expected exactly 14 tools, got {}: {tool_names:?}",
-    tools.len()
-  );
-  ensure!(
-    wire_bytes < 36_000,
-    "tools/list wire bytes {wire_bytes} exceeded 36,000 B token budget"
-  );
+    ensure!(
+      tools.len() == expected_count,
+      "[{label}] expected exactly {expected_count} tools, got {}: {tool_names:?}",
+      tools.len()
+    );
+    ensure!(
+      wire_bytes < 36_000,
+      "[{label}] tools/list wire bytes {wire_bytes} exceeded 36,000 B token budget"
+    );
 
-  // Build full McpManifest from live server metadata and run MCP-08 static security lint.
-  let manifest_json = json!({
-    "serverInfo": init_rpc.get("result").and_then(|r| r.get("serverInfo")).cloned().unwrap_or_else(|| json!({})),
-    "protocolVersion": init_rpc.get("result").and_then(|r| r.get("protocolVersion")).cloned().unwrap_or_else(|| json!("2025-11-25")),
-    "instructions": init_rpc.get("result").and_then(|r| r.get("instructions")).cloned(),
-    "tools": tools_result.get("tools").cloned().unwrap_or_else(|| json!([])),
-    "resources": resources_result.get("resources").cloned().unwrap_or_else(|| json!([])),
-    "resourceTemplates": templates_result.get("resourceTemplates").cloned().unwrap_or_else(|| json!([])),
-    "prompts": prompts_result.get("prompts").cloned().unwrap_or_else(|| json!([])),
-  });
-  let manifest =
-    McpManifest::from_value(&manifest_json).map_err(|e| anyhow::anyhow!("parse live McpManifest failed: {e}"))?;
-  let sec_findings = lint_mcp_manifest_security(&manifest);
-  ensure!(
-    sec_findings.is_empty(),
-    "MCP-08 manifest security lint found {} issue(s): {sec_findings:#?}",
-    sec_findings.len()
-  );
+    // Build full McpManifest from live server metadata and run MCP-08 static security lint.
+    let manifest_json = json!({
+      "serverInfo": init_rpc.get("result").and_then(|r| r.get("serverInfo")).cloned().unwrap_or_else(|| json!({})),
+      "protocolVersion": init_rpc.get("result").and_then(|r| r.get("protocolVersion")).cloned().unwrap_or_else(|| json!("2025-11-25")),
+      "instructions": init_rpc.get("result").and_then(|r| r.get("instructions")).cloned(),
+      "tools": tools_result.get("tools").cloned().unwrap_or_else(|| json!([])),
+      "resources": resources_result.get("resources").cloned().unwrap_or_else(|| json!([])),
+      "resourceTemplates": templates_result.get("resourceTemplates").cloned().unwrap_or_else(|| json!([])),
+      "prompts": prompts_result.get("prompts").cloned().unwrap_or_else(|| json!([])),
+    });
+    let manifest =
+      McpManifest::from_value(&manifest_json).map_err(|e| anyhow::anyhow!("parse live McpManifest failed: {e}"))?;
+    let sec_findings = lint_mcp_manifest_security(&manifest);
+    ensure!(
+      sec_findings.is_empty(),
+      "[{label}] MCP-08 manifest security lint found {} issue(s): {sec_findings:#?}",
+      sec_findings.len()
+    );
 
-  live.stop().await?;
+    live.stop().await?;
+  }
   Ok(())
 }
 
@@ -508,7 +521,11 @@ async fn streamable_http_security_auth_origin_host_and_resources_end_to_end() ->
     .get("tools")
     .and_then(Value::as_array)
     .context("tools/list missing tools")?;
-  ensure!(tools.len() == 14, "expected 14 tools, got {}", tools.len());
+  ensure!(
+    tools.len() == 15,
+    "expected 15 tools in standard mode, got {}",
+    tools.len()
+  );
 
   // 6. resources/templates/list returns all 3 templates
   let tmpl_res = client.call_result("resources/templates/list", json!({})).await?;
@@ -761,31 +778,32 @@ async fn run_script_inline_esm_ferrimock_inline_ts_artifacts_and_redaction_end_t
     "expected redacted placeholder <secret>TOP_SECRET</secret>, got: {read_text}"
   );
 
-  // 4. Strict sandbox blocks `connect({ url: 'http://127.0.0.1:9222' })` cleanly
-  let connect_res = client
-    .call_result(
-      "tools/call",
-      json!({
-        "name": "connect",
-        "arguments": { "url": "http://127.0.0.1:9222" }
-      }),
-    )
-    .await?;
-  ensure!(
-    connect_res.get("isError").and_then(Value::as_bool) == Some(true),
-    "strict sandbox must reject connect(url) with isError=true, got: {connect_res}"
-  );
-  let connect_text = connect_res
-    .get("content")
-    .and_then(Value::as_array)
-    .and_then(|a| a.first())
-    .and_then(|b| b.get("text"))
-    .and_then(Value::as_str)
-    .unwrap_or("");
-  ensure!(
-    connect_text.contains("strict sandbox"),
-    "expected strict sandbox rejection message for connect(url), got: {connect_text}"
-  );
+  // 4. Strict sandbox blocks disallowed `connect(...)` options cleanly
+  for (label, args) in [
+    ("url", json!({ "url": "http://127.0.0.1:9222" })),
+    ("auto_discover", json!({ "auto_discover": true })),
+    ("headless=false", json!({ "headless": false })),
+    ("annotate=true", json!({ "annotate": true })),
+  ] {
+    let connect_res = client
+      .call_result("tools/call", json!({ "name": "connect", "arguments": args }))
+      .await?;
+    ensure!(
+      connect_res.get("isError").and_then(Value::as_bool) == Some(true),
+      "strict sandbox must reject connect({label}) with isError=true, got: {connect_res}"
+    );
+    let connect_text = connect_res
+      .get("content")
+      .and_then(Value::as_array)
+      .and_then(|a| a.first())
+      .and_then(|b| b.get("text"))
+      .and_then(Value::as_str)
+      .unwrap_or("");
+    ensure!(
+      connect_text.contains("strict sandbox"),
+      "expected strict sandbox rejection message for connect({label}), got: {connect_text}"
+    );
+  }
 
   // 5. Strict sandbox blocks `run_bdd` path traversal cleanly
   let bdd_res = client
@@ -834,7 +852,7 @@ async fn visual_annotations_resources_idempotency_subscriptions_and_opt_in_tool(
 
   let secret_val = "ann-secret-token-778899";
   let secrets = Secrets::new([("ANN_SECRET".to_string(), secret_val.to_string())]);
-  let live = LiveHttpServer::spawn_with_annotate(None, false, false, secrets).await?;
+  let live = LiveHttpServer::spawn_with_annotate(None, false, Some(false), secrets).await?;
   let mut client = TestMcpClient::new(live.url.clone(), None)?;
   let init_rpc = client.initialize().await?;
 
@@ -1013,9 +1031,10 @@ async fn visual_annotations_resources_idempotency_subscriptions_and_opt_in_tool(
 
   live.stop().await?;
 
-  // 6. Opt-in `annotate = true` exposes 15 tools including `annotate` with `read_only_hint = false`
-  //    and passes MCP-08 static security lint.
-  let opt_in = LiveHttpServer::spawn_with_annotate(None, false, true, Secrets::default()).await?;
+  // 6. Standard mode (`annotate` default enabled) exposes 15 tools including `annotate`
+  //    with `read_only_hint = false`, passes MCP-08 static security lint, and runs
+  //    `page(action: "instances")` and `annotate(action: "clear")` browserlessly.
+  let opt_in = LiveHttpServer::spawn_with_annotate(None, false, None, Secrets::default()).await?;
   let mut opt_client = TestMcpClient::new(opt_in.url.clone(), None)?;
   let opt_init = opt_client.initialize().await?;
 
@@ -1063,7 +1082,7 @@ async fn visual_annotations_resources_idempotency_subscriptions_and_opt_in_tool(
     "MCP-08 security lint failed with annotate enabled: {sec_findings:#?}"
   );
 
-  // Calling annotate(action: "clear") succeeds browserlessly.
+  // Calling annotate(action: "clear") and page(action: "instances") succeed browserlessly.
   let clear_res = opt_client
     .call_result(
       "tools/call",
@@ -1073,6 +1092,51 @@ async fn visual_annotations_resources_idempotency_subscriptions_and_opt_in_tool(
   ensure!(
     clear_res.get("isError").and_then(Value::as_bool) != Some(true),
     "annotate(clear) failed: {clear_res}"
+  );
+
+  let instances_res = opt_client
+    .call_result(
+      "tools/call",
+      json!({ "name": "page", "arguments": { "action": "instances" } }),
+    )
+    .await?;
+  ensure!(
+    instances_res.get("isError").and_then(Value::as_bool) != Some(true),
+    "page(instances) failed: {instances_res}"
+  );
+  let instances_text = instances_res
+    .get("content")
+    .and_then(Value::as_array)
+    .and_then(|a| a.first())
+    .and_then(|c| c.get("text"))
+    .and_then(Value::as_str)
+    .unwrap_or("");
+  ensure!(
+    instances_text.contains("Browser Instances") && instances_text.contains("chromium"),
+    "unexpected page(instances) output: {instances_text}"
+  );
+
+  // Calling annotate(action: "collect") fails fast via instance_health without launching/bridging Chrome.
+  let collect_res = opt_client
+    .call_result(
+      "tools/call",
+      json!({ "name": "annotate", "arguments": { "action": "collect" } }),
+    )
+    .await?;
+  ensure!(
+    collect_res.get("isError").and_then(Value::as_bool) == Some(true),
+    "annotate(collect) must fail cleanly via instance_health: {collect_res}"
+  );
+  let collect_text = collect_res
+    .get("content")
+    .and_then(Value::as_array)
+    .and_then(|a| a.first())
+    .and_then(|c| c.get("text"))
+    .and_then(Value::as_str)
+    .unwrap_or("");
+  ensure!(
+    collect_text.contains("browser disabled in conformance test"),
+    "annotate(collect) must check instance_health before discovery/launch, got: {collect_text}"
   );
 
   opt_in.stop().await?;

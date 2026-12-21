@@ -107,7 +107,8 @@ pub struct McpServer {
   /// `inventory` + compiles cucumber expressions, so rebuilding it per
   /// call is pure waste.
   pub(crate) builtin_steps: Arc<std::sync::OnceLock<Arc<ferridriver_bdd::registry::StepRegistry>>>,
-  /// Whether the opt-in interactive `annotate` MCP tool is advertised and routable.
+  /// Whether the interactive `annotate` MCP tool is advertised and routable
+  /// (static per server startup; defaults to `!strict_sandbox()`).
   pub(crate) annotate_enabled: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -322,7 +323,8 @@ impl McpServer {
     }
   }
 
-  /// Enable or disable the opt-in interactive `annotate` MCP tool.
+  /// Enable or disable the interactive `annotate` MCP tool at startup
+  /// (default: `!config.strict_sandbox()`).
   #[must_use]
   pub fn with_annotate(self, enabled: bool) -> Self {
     self
@@ -331,7 +333,7 @@ impl McpServer {
     self
   }
 
-  /// Whether the opt-in interactive `annotate` MCP tool is currently enabled.
+  /// Whether the interactive `annotate` MCP tool is enabled for this server.
   #[must_use]
   pub fn annotate_enabled(&self) -> bool {
     self.annotate_enabled.load(std::sync::atomic::Ordering::Relaxed)

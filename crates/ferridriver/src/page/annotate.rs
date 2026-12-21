@@ -90,10 +90,24 @@ impl Page {
     annotate::disable_mode_b(self).await;
   }
 
+  /// Return whether live visual annotation (Mode A or Mode B HUD) is currently active on this page.
+  pub async fn is_annotating(&self) -> bool {
+    if matches!(&self.inner, crate::backend::AnyPage::Cdp(cdp) if cdp.is_annotate_active()) {
+      return true;
+    }
+    self.annotate_state.lock().await.is_mode_b_active()
+  }
+
   /// Return the [`AnnotationStore`] currently attached to this page.
   pub async fn annotation_store(&self) -> Arc<AnnotationStore> {
     let state = self.annotate_state.lock().await;
     state.store()
+  }
+
+  /// Replace the [`AnnotationStore`] attached to this page.
+  pub async fn set_annotation_store(&self, store: Arc<AnnotationStore>) {
+    let mut state = self.annotate_state.lock().await;
+    state.set_store(store);
   }
 
   /// Return all batches currently retained in this page's attached [`AnnotationStore`].

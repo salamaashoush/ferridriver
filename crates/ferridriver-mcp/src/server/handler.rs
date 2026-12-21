@@ -115,8 +115,9 @@ impl ServerHandler for McpServer {
       return Ok(self.tool_failure(&Self::err("request cancelled")).into());
     }
 
-    // Opt-in interactive `annotate` tool lives outside the static 14-tool router
-    // so default headless MCP sessions preserve the exact 14-tool footprint.
+    // The interactive `annotate` tool lives outside the static 14-tool router so
+    // strict sandbox / `--no-annotate` sessions keep a 14-tool schema while
+    // standard mode advertises 15 tools (static per startup, never mutated mid-session).
     if request.name.as_ref() == crate::tools::annotate::ANNOTATE_TOOL_NAME && self.annotate_enabled() {
       let args = serde_json::Value::Object(request.arguments.unwrap_or_default());
       let params: crate::tools::annotate::AnnotateToolParams = serde_json::from_value(args)

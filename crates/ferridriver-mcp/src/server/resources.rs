@@ -55,7 +55,7 @@ const DOC_TOPICS: [(&str, &str, &str, &str); 4] = [
   (
     "annotate",
     "Ferridriver Live Visual Annotation Guide",
-    "Live visual UI annotation workflow: opt-in `annotate` tool, `inspect(type='annotations')`, `browser://session/{session}/annotations` subscriptions, and closed-loop verification.",
+    "Live visual UI annotation workflow: `annotate` tool, `connect` headed/browser switching, `page(action='instances')`, `inspect(type='annotations')`, and `browser://session/{session}/annotations` subscriptions.",
     DOC_ANNOTATE,
   ),
 ];
@@ -228,14 +228,17 @@ const DOC_ANNOTATE: &str = "\
 
 Live visual UI annotation lets a human click elements or drag regions on a headed Chromium page, leave notes, and send 3-tier component/CSS/handler provenance plus numbered screenshots directly to an MCP client.
 
-## Enabling the Opt-In `annotate` Tool
-- Start the MCP server with `--annotate` (or set `annotate = true` under `[mcp]` in `ferridriver.toml`) to advertise the `annotate` tool alongside the 14 default tools.
-- Headless sessions can auto-bridge to a headed browser opened with `ferridriver annotate <url>` (loopback discovery descriptor) when not in strict sandbox mode, or start MCP with `--headed --annotate`.
+## Availability & Auto-Headed Launch
+- In **standard mode**, `annotate` is enabled by default (15 tools). Under **strict sandbox** (`--sandbox strict`) or `--no-annotate` / `[mcp] annotate = false`, `annotate` is disabled (14 tools).
+- You can open a headed Chromium window with the HUD active in one call:
+  `connect({ headless: false, open_url: \"http://localhost:3000\", annotate: true })`
+- Calling `annotate({ action: \"collect\" | \"enable\", url: \"http://localhost:3000\" })` automatically launches or promotes the session to headed Chromium (preserving cookies, localStorage, and current URL) unless `launch_headed: false` is passed, or attaches to a loopback window opened via `ferridriver annotate <url>`.
+- Inspect live browser instances, engine/headed mode, active HUD state, and pending annotation counts without launching a browser via `page({ action: \"instances\" })`.
 
 ## Workflow Modes
-1. **Collect (`annotate(action='collect')`)**: opens the isolated-world HUD, waits without holding the session lock while emitting progress heartbeats, and returns numbered pins, component/CSS provenance, inline `annotated.png`, and `artifact://` links.
-2. **Always-On Queue (`annotate(action='enable')` / `'disable'`)**: keeps a toggleable floating HUD (`Alt+Shift+A`) active; each submitted batch is queued per session, notifies subscribers of `browser://session/{session}/annotations`, and surfaces a one-line pending hint on `snapshot`.
-3. **Closed-Loop Verification (`annotate(action='verify')`)**: settles the page after code edits, re-locates pins strictly, checks layout/contrast/console guardrails, returns a side-by-side `Before | After` PNG, and optionally graduates runnable `ferridriver-script` + Gherkin checks (`graduate: true`).
+1. **Collect (`annotate({ action: \"collect\", url?: \"...\", prompt?: \"...\" })`)**: opens the isolated-world HUD, waits without holding the session lock while emitting progress heartbeats, and returns numbered pins, component/CSS provenance, inline `annotated.png`, and `artifact://` links.
+2. **Toggleable Queue (`annotate({ action: \"enable\" | \"disable\", url?: \"...\" })`)**: keeps a floating HUD (`Alt+Shift+A`) active; each submitted batch is queued per session, notifies subscribers of `browser://session/{session}/annotations`, and surfaces a one-line pending hint on `snapshot`.
+3. **Closed-Loop Verification (`annotate({ action: \"verify\", batch_id?: \"...\", graduate?: true })`)**: settles the page after code edits, re-locates pins, checks layout/contrast/console guardrails, returns a side-by-side `Before | After` PNG, and optionally graduates runnable `ferridriver-script` + Gherkin checks.
 
 ## Reading Queued Annotations (Zero Browser Launch)
 - **Resource**: read or subscribe to `browser://session/{session}/annotations` (JSON payload with `pendingCount` and `batches`, secret-redacted, no browser launch).

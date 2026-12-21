@@ -433,6 +433,151 @@ impl McpServer {
       .remove(context);
   }
 
+  /// Drop cached `page_wrappers`, `ref_maps`, `log_handles`, and `diagnostics`
+  /// for every context belonging to `instance` while keeping per-session
+  /// `AnnotationStore` batches intact across browser/mode switches.
+  pub(crate) async fn invalidate_instance(&self, instance: &str) {
+    let known = self.state.known_instances().await;
+    self.state.invalidate_instance_contexts(instance).await;
+    let mut cache = self
+      .page_wrappers
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.retain(|k, _| ferridriver::state::SessionKey::parse_with(k, &known).instance.as_ref() != instance);
+  }
+
+  /// Validate that `instance` is permitted to launch, running the operator's
+  /// `instance_health` hook off the async reactor.
+  pub(crate) async fn check_instance_health(&self, instance: &str) -> Result<(), ErrorData> {
+    let config = Arc::clone(&self.config);
+    let instance_owned = instance.to_string();
+    tokio::task::spawn_blocking(move || config.instance_health(&instance_owned))
+      .await
+      .map_err(|e| Self::err(format!("instance health check failed: {e}")))?
+      .map_err(Self::err)
+  }
+
+  /// Launch or switch the browser instance backing `session` via
+  /// [`ferridriver::state::BrowserState::launch_instance`], enforcing
+  /// `instance_health` off-thread first and invalidating stale instance caches
+  /// (while preserving `AnnotationStore`) whenever a relaunch occurs.
+  pub(crate) async fn launch_or_switch_browser(
+    &self,
+    session: &str,
+    req: ferridriver::state::LaunchInstanceRequest,
+  ) -> Result<ferridriver::state::LaunchInstanceOutcome, ErrorData> {
+    let key = self.state.session_key(session).await;
+    let instance = key.instance.to_string();
+    self.check_instance_health(&instance).await?;
+    let state_arc = self.state.raw_state();
+    let outcome = Box::pin(ferridriver::state::BrowserState::launch_instance(
+      &state_arc, session, req,
+    ))
+    .await
+    .map_err(Self::err)?;
+    if outcome.relaunched {
+      self.invalidate_instance(&instance).await;
+    }
+    Ok(outcome)
+  }
+
+  /// Build [`ferridriver::annotate::AnnotateOptions`] respecting sandbox posture
+  /// and resolved `artifacts_root`.
+  pub(crate) fn build_annotate_options(
+    &self,
+    prompt: Option<String>,
+    timeout_ms: u64,
+  ) -> ferridriver::annotate::AnnotateOptions {
+    let workspace_root = if self.config.strict_sandbox() {
+      None
+    } else {
+      std::env::current_dir().ok()
+    };
+    let artifact_dir = self.artifacts_dir.as_ref().map(|d| d.root().to_path_buf());
+    ferridriver::annotate::AnnotateOptions {
+      prompt,
+      timeout_ms,
+      workspace_root,
+      artifact_dir,
+      resolve_sources: true,
+      include_causal_context: true,
+    }
+  }
+
+  /// Enable the Mode B always-on toggleable visual annotation HUD (`Alt+Shift+A`)
+  /// on `page`, wired to `session`'s shared [`ferridriver::annotate::AnnotationStore`]
+  /// and MCP resource update notifications (`browser://session/{session}/annotations`).
+  pub(crate) async fn enable_annotate_mode_b(
+    &self,
+    page: &Arc<Page>,
+    session: &str,
+    prompt: Option<String>,
+  ) -> Result<(), ErrorData> {
+    const DEFAULT_MODE_B_TIMEOUT_MS: u64 = 120_000;
+    let opts = self.build_annotate_options(prompt, DEFAULT_MODE_B_TIMEOUT_MS);
+    let store = self.annotation_store(session);
+    let state = self.state.clone();
+    let uri = format!("browser://session/{session}/annotations");
+    let on_batch: ferridriver::annotate::BatchNotifyFn = Arc::new(move |_batch| {
+      state.publish_resource_updated(&uri);
+    });
+    page
+      .enable_annotations(opts, Some(store), Some(on_batch))
+      .await
+      .map_err(Self::err)
+  }
+
+  /// Check whether any cached `Page` wrapper belonging to `instance` currently
+  /// has an active visual annotation HUD, without launching a browser.
+  pub(crate) async fn is_instance_annotating(&self, instance: &str) -> bool {
+    let known = self.state.known_instances().await;
+    let pages: Vec<Arc<Page>> = {
+      let cache = self
+        .page_wrappers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      cache
+        .iter()
+        .filter(|(k, _)| ferridriver::state::SessionKey::parse_with(k, &known).instance.as_ref() == instance)
+        .map(|(_, p)| Arc::clone(p))
+        .collect()
+    };
+    for page in pages {
+      if page.is_annotating().await {
+        return true;
+      }
+    }
+    false
+  }
+
+  /// Check whether a cached `Page` wrapper for `context` currently has an active
+  /// visual annotation HUD, without launching a browser.
+  pub(crate) async fn is_context_annotating(&self, name: &str, instance: &str, ctx_name: &str) -> bool {
+    let composite = format!("{instance}:{ctx_name}");
+    let pages: Vec<Arc<Page>> = {
+      let cache = self
+        .page_wrappers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut out = Vec::new();
+      if let Some(p) = cache.get(name) {
+        out.push(Arc::clone(p));
+      }
+      if composite != name
+        && let Some(p) = cache.get(&composite)
+      {
+        out.push(Arc::clone(p));
+      }
+      out
+    };
+    for page in pages {
+      if page.is_annotating().await {
+        return true;
+      }
+    }
+    false
+  }
+
   /// Drop every per-context cache, including page wrappers. Used after
   /// a change that can invalidate more contexts than the caller can
   /// name (closing a whole instance, shutting the server down).
@@ -528,15 +673,7 @@ impl McpServer {
     // key that names a configured instance selects that instance, and a
     // hand-rolled split silently sent every bare key to `default`.
     let key = self.state.session_key(context).await;
-    // `instance_health` may run the operator's args command, which shells
-    // out under its own timeout; off the reactor so a cold start does not
-    // stall every other session's tasks on this worker.
-    let config = Arc::clone(&self.config);
-    let instance = key.instance.to_string();
-    tokio::task::spawn_blocking(move || config.instance_health(&instance))
-      .await
-      .map_err(|e| Self::err(format!("instance health check failed: {e}")))?
-      .map_err(Self::err)?;
+    self.check_instance_health(key.instance.as_ref()).await?;
     let ctx_ref = ferridriver::context::ContextRef::new_async(self.state.state_arc(), context.to_string()).await;
     let page = Box::pin(ctx_ref.active_or_new_page()).await.map_err(Self::err)?;
     self.invalidate_context(context);
@@ -587,6 +724,8 @@ impl McpServer {
       }
     }
     let ctx_ref = ferridriver::context::ContextRef::new_async(self.state.state_arc(), context.to_string()).await;
+    let page = Page::with_context(any_page.clone(), ctx_ref);
+    page.set_annotation_store(self.annotation_store(context)).await;
     let mut cache = self
       .page_wrappers
       .lock()
@@ -596,7 +735,6 @@ impl McpServer {
     {
       return Arc::clone(cached);
     }
-    let page = Page::with_context(any_page, ctx_ref);
     cache.insert(context.to_string(), Arc::clone(&page));
     page
   }

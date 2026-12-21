@@ -11,16 +11,87 @@ use super::discover::{
   resolve_chromium_for_channel,
 };
 use super::{
-  BrowserInstance, BrowserState, ConnectMode, ContextPages, InstanceOverridesFn, InstanceResolverFn, PendingOwner,
-  allocation,
+  BrowserInstance, BrowserState, ConnectMode, ContextPages, InstanceInfo, InstanceOverridesFn, InstanceResolverFn,
+  LaunchInstanceOutcome, LaunchInstanceRequest, PendingOwner, RuntimeLaunchOverrides, allocation,
 };
+
+/// Metadata supplied to [`BrowserState::install_instance_with_meta`].
+pub(super) struct InstanceMeta {
+  pub browser_kind: crate::options::BrowserKind,
+  pub headless: bool,
+  pub channel: Option<String>,
+  pub launched: bool,
+}
+
+/// Whether `url` is safe and meaningful to navigate back to after a browser relaunch.
+///
+/// Permits `http:`, `https:`, and `file:` URLs; rejects transient or browser-internal
+/// schemes such as `about:blank`, `chrome://`, `data:`, `javascript:`, and `blob:`.
+#[must_use]
+pub(crate) fn is_restorable_url(url: &str) -> bool {
+  let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+    return false;
+  };
+  matches!(parsed.scheme(), "http" | "https" | "file")
+}
+
+/// Pre-flight validation of an [`EffectiveLaunch`] before evicting a live browser
+/// or spawning a child process.
+pub(super) fn validate_effective_launch(eff: &EffectiveLaunch) -> Result<()> {
+  match eff.browser_kind {
+    crate::options::BrowserKind::Safari if eff.headless => {
+      return Err(FerriError::unsupported("Safari does not support headless mode"));
+    },
+    crate::options::BrowserKind::Lightpanda if !eff.headless => {
+      return Err(FerriError::unsupported("Lightpanda is headless only"));
+    },
+    _ => {},
+  }
+  if eff.browser_kind == crate::options::BrowserKind::Chromium && eff.backend_kind == BackendKind::WebDriver {
+    return Err(FerriError::unsupported(
+      "Local Classic WebDriver launching currently requires Safari; use a WebDriver endpoint for other installed drivers",
+    ));
+  }
+  if eff.ignore_default_args.is_some()
+    && (eff.browser_kind != crate::options::BrowserKind::Chromium
+      || !matches!(eff.backend_kind, BackendKind::CdpPipe | BackendKind::CdpWs))
+  {
+    let backend = match eff.browser_kind {
+      crate::options::BrowserKind::Safari => "safari",
+      crate::options::BrowserKind::Ladybird => "ladybird",
+      crate::options::BrowserKind::Lightpanda => "lightpanda",
+      _ => eff.backend_kind.name(),
+    };
+    eff.reject_ignore_default_args(backend)?;
+  }
+  #[cfg(all(unix, not(target_os = "macos")))]
+  if !eff.headless {
+    let has_display = |var: &str| {
+      eff.env.get(var).is_some_and(|v| !v.is_empty()) || std::env::var_os(var).is_some_and(|v| !v.is_empty())
+    };
+    if !has_display("DISPLAY") && !has_display("WAYLAND_DISPLAY") {
+      return Err(FerriError::unsupported(
+        "Headed browser launch requires a graphical display (neither DISPLAY nor WAYLAND_DISPLAY is set); \
+         run under Xvfb/Wayland or use headless mode",
+      ));
+    }
+  }
+  Ok(())
+}
 
 impl BrowserState {
   // ── Instance management ─────────────────────────────────────────────────
 
   /// Everything a launch needs from the state, snapshotted so the
   /// launch itself can run without holding the lock.
+  #[cfg(test)]
   pub(super) fn launch_spec(&self) -> LaunchSpec {
+    self.launch_spec_for("default")
+  }
+
+  /// Snapshot launch-relevant state for `instance`, including any runtime
+  /// launch overrides registered for it.
+  pub(super) fn launch_spec_for(&self, instance: &str) -> LaunchSpec {
     LaunchSpec {
       backend_kind: self.backend_kind,
       browser_kind: self.browser_kind,
@@ -31,6 +102,8 @@ impl BrowserState {
       chromium_sandbox: self.chromium_sandbox,
       headless: self.headless,
       chromium_path: self.chromium_path.clone(),
+      explicit_executable_path: self.explicit_executable_path.clone(),
+      base_channel: self.base_channel.clone(),
       user_data_dir: self.user_data_dir.clone(),
       connect_mode: self.connect_mode.clone(),
       base_args: self.extra_args.clone(),
@@ -43,6 +116,7 @@ impl BrowserState {
       no_defaults: self.context_defaults_policy == super::ContextDefaultsPolicy::Skip,
       overrides_fn: self.instance_overrides_fn.clone(),
       resolver_fn: self.instance_resolver_fn.clone(),
+      runtime_override: self.runtime_overrides.get(instance).cloned(),
     }
   }
 
@@ -89,11 +163,22 @@ impl BrowserState {
       guard.launch_permit(instance)
     };
     let held = Arc::clone(&permit).lock_owned().await;
+    Self::ensure_instance_with_permit(state, instance, &permit, held).await
+  }
+
+  /// Complete instance startup while the caller already holds `instance`'s
+  /// launch permit, preventing double-locking in callers such as [`Self::launch_instance`].
+  async fn ensure_instance_with_permit(
+    state: &Arc<tokio::sync::RwLock<Self>>,
+    instance: &str,
+    permit: &Arc<tokio::sync::Mutex<()>>,
+    held: tokio::sync::OwnedMutexGuard<()>,
+  ) -> Result<()> {
     let runtime = tokio::runtime::Handle::try_current().map_err(|error| FerriError::backend(error.to_string()))?;
     let allocation = {
       let mut guard = state.write().await;
       guard.ensure_not_disposed()?;
-      if !Arc::ptr_eq(&permit, &guard.launch_permit(instance)) {
+      if !Arc::ptr_eq(permit, &guard.launch_permit(instance)) {
         return Err(allocation::Allocation::closed_error());
       }
       if guard.instance_is_live(instance) {
@@ -115,10 +200,174 @@ impl BrowserState {
       .map_err(|error| FerriError::backend(format!("Browser initialization task stopped: {error}")))?
   }
 
+  /// Launch or switch the browser instance backing `session` according to `request`.
+  ///
+  /// Pre-flight resolves and validates the target launch configuration before
+  /// touching any live browser. When `request.preserve_state` is `true` and the
+  /// instance is currently live, exports cookies, `localStorage`, context options,
+  /// and active URL before evicting the old browser and restores them afterward.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the requested browser/backend/headless combination is
+  /// unsupported, the instance has unfinished cleanup, or launching fails.
+  pub async fn launch_instance(
+    state: &Arc<tokio::sync::RwLock<Self>>,
+    session: &str,
+    request: LaunchInstanceRequest,
+  ) -> Result<LaunchInstanceOutcome> {
+    Box::pin(Self::launch_instance_inner(state, session, request)).await
+  }
+
+  async fn launch_instance_inner(
+    state: &Arc<tokio::sync::RwLock<Self>>,
+    session: &str,
+    request: LaunchInstanceRequest,
+  ) -> Result<LaunchInstanceOutcome> {
+    let (key, permit) = {
+      let guard = state.read().await;
+      guard.ensure_not_disposed()?;
+      let key = guard.session_key(session);
+      let permit = guard.launch_permit(&key.instance);
+      (key, permit)
+    };
+    let instance = key.instance.to_string();
+    let composite = key.to_composite();
+    let held = Arc::clone(&permit).lock_owned().await;
+
+    let new_override = RuntimeLaunchOverrides {
+      browser_kind: request.browser_kind,
+      backend_kind: request.backend_kind,
+      headless: request.headless,
+      channel: request.channel.clone(),
+      executable_path: request.executable_path.clone(),
+      user_data_dir: request.user_data_dir.clone(),
+      args: request.args.clone(),
+      force_launch: request.require_launched
+        || request.executable_path.is_some()
+        || request.user_data_dir.is_some()
+        || !request.args.is_empty(),
+    };
+
+    let (preflight_spec, live_info) = {
+      let guard = state.read().await;
+      guard.ensure_not_disposed()?;
+      if !Arc::ptr_eq(&permit, &guard.launch_permit(&instance)) {
+        return Err(allocation::Allocation::closed_error());
+      }
+      let mut spec = guard.launch_spec_for(&instance);
+      spec.runtime_override = Some(new_override.clone());
+      let live_info = guard.instance_info(&instance).filter(|info| info.alive);
+      (spec, live_info)
+    };
+
+    let (resolved_mode, effective) = Box::pin(preflight_spec.resolve_off_lock(&instance)).await?;
+    if matches!(resolved_mode, ConnectMode::Launch) {
+      validate_effective_launch(&effective)?;
+    }
+
+    if let Some(live) = live_info.as_ref()
+      && matches_live_instance(live, &request, &resolved_mode, &effective)
+    {
+      return Ok(LaunchInstanceOutcome {
+        info: live.clone(),
+        relaunched: false,
+        storage_restored: false,
+        restored_url: None,
+        warnings: Vec::new(),
+      });
+    }
+
+    let mut warnings = Vec::new();
+    let snapshot = if request.preserve_state && live_info.is_some() {
+      Box::pin(snapshot_session_state(state, &key, &composite, &mut warnings)).await
+    } else {
+      PreservedSessionState::default()
+    };
+
+    Box::pin(Self::evict_and_relaunch(state, &instance, &permit, held, new_override)).await?;
+
+    let (storage_restored, restored_url) = if request.preserve_state {
+      Box::pin(restore_session_state(
+        state,
+        &composite,
+        snapshot,
+        request.restore_wait_until,
+        &mut warnings,
+      ))
+      .await?
+    } else {
+      (false, None)
+    };
+
+    let info = {
+      let guard = state.read().await;
+      guard
+        .instance_info(&instance)
+        .ok_or_else(|| FerriError::backend(format!("instance '{instance}' disappeared after launch")))?
+    };
+
+    Ok(LaunchInstanceOutcome {
+      info,
+      relaunched: true,
+      storage_restored,
+      restored_url,
+      warnings,
+    })
+  }
+
+  async fn evict_and_relaunch(
+    state: &Arc<tokio::sync::RwLock<Self>>,
+    instance: &str,
+    permit: &Arc<tokio::sync::Mutex<()>>,
+    held: tokio::sync::OwnedMutexGuard<()>,
+    new_override: RuntimeLaunchOverrides,
+  ) -> Result<()> {
+    let prev_override = {
+      let mut guard = state.write().await;
+      guard.ensure_not_disposed()?;
+      if !Arc::ptr_eq(permit, &guard.launch_permit(instance)) {
+        return Err(allocation::Allocation::closed_error());
+      }
+      guard.evict_instance(instance).await?;
+      guard.check_cleanup_pending(instance)?;
+      guard.runtime_overrides.insert(instance.to_owned(), new_override)
+    };
+
+    if let Err(err) = Box::pin(Self::ensure_instance_with_permit(state, instance, permit, held)).await {
+      let mut guard = state.write().await;
+      match prev_override {
+        Some(prev) => {
+          guard.runtime_overrides.insert(instance.to_owned(), prev);
+        },
+        None => {
+          guard.runtime_overrides.remove(instance);
+        },
+      }
+      return Err(err);
+    }
+    Ok(())
+  }
+
+  /// Convenience wrapper around [`Self::launch_instance`] that forces
+  /// `request.preserve_state = true`.
+  ///
+  /// # Errors
+  ///
+  /// Propagates any error from [`Self::launch_instance`].
+  pub async fn relaunch_instance_preserving_state(
+    state: &Arc<tokio::sync::RwLock<Self>>,
+    session: &str,
+    mut request: LaunchInstanceRequest,
+  ) -> Result<LaunchInstanceOutcome> {
+    request.preserve_state = true;
+    Box::pin(Self::launch_instance(state, session, request)).await
+  }
+
   fn prepare_allocation(&mut self, instance: &str) -> allocation::Start {
     let (generation, owner, completion) = self.begin_allocation(instance);
     allocation::Start {
-      spec: self.launch_spec(),
+      spec: self.launch_spec_for(instance),
       shutdown_generation: self.shutdown_generation,
       generation,
       owner,
@@ -178,7 +427,7 @@ impl BrowserState {
     shutdown_generation: u64,
     generation: u64,
     allocation: &allocation::Allocation,
-    created: Result<ConnectMode>,
+    created: Result<allocation::ProducedInstance>,
   ) -> Result<()> {
     let mut guard = state.write().await;
     if guard.shutdown_generation != shutdown_generation || allocation.is_closing() {
@@ -192,11 +441,11 @@ impl BrowserState {
     instance: &str,
     generation: u64,
     allocation: &allocation::Allocation,
-    created: Result<ConnectMode>,
+    created: Result<allocation::ProducedInstance>,
   ) -> Result<()> {
     let index = self.pending_instance_index(generation)?;
-    let mode = match created {
-      Ok(mode) => mode,
+    let produced = match created {
+      Ok(produced) => produced,
       Err(error) => {
         if !allocation.has_partial_resources() {
           self.pending_cleanup.swap_remove(index);
@@ -204,20 +453,25 @@ impl BrowserState {
         return Err(error);
       },
     };
+    let launched = matches!(produced.mode, ConnectMode::Launch);
+    let adopt_pages = !launched;
+    let preserve_viewport = matches!(
+      produced.mode,
+      ConnectMode::WebDriver { .. } | ConnectMode::Device { .. }
+    );
     self.pending_cleanup[index].1 = BrowserInstance {
       browser: allocation.take_browser().await?,
       contexts: HashMap::default(),
       generation,
       refocus: crate::context::Refocus::default(),
       headless: allocation.is_headless(),
+      browser_kind: produced.browser_kind,
+      backend_kind: produced.backend_kind,
+      channel: produced.channel,
+      launched,
     }
     .into();
-    let install = Box::pin(self.finish_install_instance(
-      instance,
-      generation,
-      !matches!(mode, ConnectMode::Launch),
-      matches!(mode, ConnectMode::WebDriver { .. } | ConnectMode::Device { .. }),
-    ));
+    let install = Box::pin(self.finish_install_instance(instance, generation, adopt_pages, preserve_viewport));
     if let Some(budget) = allocation.connection_budget() {
       budget
         .scope(budget.wait(install))
@@ -229,15 +483,17 @@ impl BrowserState {
   }
 
   /// Evict a dead entry, adopt existing pages when connecting, and
-  /// register `browser` as `instance_name`.
-  pub(super) fn install_instance(
+  /// register `browser` as `instance_name` with explicit metadata.
+  pub(super) fn install_instance_with_meta(
     &mut self,
     instance_name: &str,
     browser: AnyBrowser,
+    meta: InstanceMeta,
     adopt_pages: bool,
     preserve_viewport: bool,
   ) -> impl std::future::Future<Output = Result<()>> {
     let generation = self.next_instance_generation();
+    let backend_kind = browser.kind();
     // Registration must survive even when the returned future is never polled.
     self.pending_cleanup.push((
       instance_name.to_owned(),
@@ -246,11 +502,33 @@ impl BrowserState {
         contexts: HashMap::default(),
         generation,
         refocus: crate::context::Refocus::default(),
-        headless: false,
+        headless: meta.headless,
+        browser_kind: meta.browser_kind,
+        backend_kind,
+        channel: meta.channel,
+        launched: meta.launched,
       }
       .into(),
     ));
     self.finish_install_instance(instance_name, generation, adopt_pages, preserve_viewport)
+  }
+
+  /// Evict a dead entry, adopt existing pages when connecting, and
+  /// register `browser` as `instance_name`.
+  pub(super) fn install_instance(
+    &mut self,
+    instance_name: &str,
+    browser: AnyBrowser,
+    adopt_pages: bool,
+    preserve_viewport: bool,
+  ) -> impl std::future::Future<Output = Result<()>> {
+    let meta = InstanceMeta {
+      browser_kind: self.browser_kind,
+      headless: false,
+      channel: None,
+      launched: false,
+    };
+    self.install_instance_with_meta(instance_name, browser, meta, adopt_pages, preserve_viewport)
   }
 
   async fn finish_install_instance(
@@ -494,6 +772,154 @@ pub(super) struct LaunchedProxy {
   _relay: Option<Arc<crate::socks_relay::SocksRelay>>,
 }
 
+#[derive(Default)]
+struct PreservedSessionState {
+  own_opts: Option<crate::options::BrowserContextOptions>,
+  url: Option<String>,
+  storage: Option<serde_json::Value>,
+}
+
+fn matches_live_instance(
+  live: &InstanceInfo,
+  request: &LaunchInstanceRequest,
+  resolved_mode: &ConnectMode,
+  effective: &EffectiveLaunch,
+) -> bool {
+  if request.force_relaunch
+    || request.executable_path.is_some()
+    || !request.args.is_empty()
+    || request.user_data_dir.is_some()
+  {
+    return false;
+  }
+  if request.require_launched && !live.launched {
+    return false;
+  }
+  if live.browser_kind != effective.browser_kind {
+    return false;
+  }
+  let backend_matches = live.backend_kind == effective.backend_kind
+    || (!live.launched
+      && request.backend_kind.is_none()
+      && live.browser_kind == crate::options::BrowserKind::Chromium
+      && matches!(live.backend_kind, BackendKind::CdpPipe | BackendKind::CdpWs));
+  if !backend_matches {
+    return false;
+  }
+  let target_headless = match resolved_mode {
+    ConnectMode::Launch => effective.headless,
+    ConnectMode::Device { headless, .. } => *headless,
+    ConnectMode::ConnectUrl(_)
+    | ConnectMode::ConnectUrlWith { .. }
+    | ConnectMode::AutoConnect { .. }
+    | ConnectMode::WebDriver { .. } => false,
+  };
+  if live.headless != target_headless {
+    return false;
+  }
+  let target_channel = match resolved_mode {
+    ConnectMode::Launch => effective.channel.as_deref(),
+    ConnectMode::AutoConnect { channel, .. } => Some(channel.as_str()),
+    _ => None,
+  };
+  live.channel.as_deref() == target_channel || (!live.launched && request.channel.is_none())
+}
+
+async fn snapshot_session_state(
+  state: &Arc<tokio::sync::RwLock<BrowserState>>,
+  key: &super::SessionKey,
+  composite: &str,
+  warnings: &mut Vec<String>,
+) -> PreservedSessionState {
+  let (own_opts, active_page, has_context) = {
+    let guard = state.read().await;
+    let own_opts = guard.own_context_options(composite);
+    let ctx = guard
+      .instances
+      .get(&*key.instance)
+      .and_then(|inst| inst.contexts.get(&*key.context));
+    (own_opts, ctx.and_then(|c| c.active_page().cloned()), ctx.is_some())
+  };
+
+  let mut url = None;
+  if let Some(page) = active_page {
+    match page.url().await {
+      Ok(found) => url = found,
+      Err(err) => warnings.push(format!("failed to read active page URL before relaunch: {err}")),
+    }
+  }
+
+  let mut storage = None;
+  if has_context {
+    let ctx_ref = crate::context::ContextRef::new_async(Arc::clone(state), composite.to_owned()).await;
+    match ctx_ref.storage_state().await {
+      Ok(exported) => match serde_json::to_value(&exported) {
+        Ok(val) => storage = Some(val),
+        Err(err) => warnings.push(format!("failed to serialize storage state before relaunch: {err}")),
+      },
+      Err(err) => warnings.push(format!("failed to export storage state before relaunch: {err}")),
+    }
+  }
+
+  PreservedSessionState { own_opts, url, storage }
+}
+
+async fn restore_session_state(
+  state: &Arc<tokio::sync::RwLock<BrowserState>>,
+  composite: &str,
+  snapshot: PreservedSessionState,
+  restore_wait_until: Option<crate::options::LoadState>,
+  warnings: &mut Vec<String>,
+) -> Result<(bool, Option<String>)> {
+  if let Some(mut opts) = snapshot.own_opts {
+    // Drop any static `storageState` input so opening the first page does not
+    // clobber the live cookies/localStorage we captured right before relaunch.
+    opts.storage_state = None;
+    state.read().await.set_context_options(composite, opts);
+  }
+
+  let target_url = snapshot.url.filter(|url| is_restorable_url(url));
+  let has_storage = snapshot.storage.as_ref().is_some_and(|val| {
+    let has_cookies = val
+      .get("cookies")
+      .and_then(serde_json::Value::as_array)
+      .is_some_and(|a| !a.is_empty());
+    let has_origins = val
+      .get("origins")
+      .and_then(serde_json::Value::as_array)
+      .is_some_and(|a| !a.is_empty());
+    has_cookies || has_origins
+  });
+
+  if !has_storage && target_url.is_none() {
+    return Ok((false, None));
+  }
+
+  let ctx_ref = crate::context::ContextRef::new_async(Arc::clone(state), composite.to_owned()).await;
+  // Open a tab FIRST so the browser stays at >= 1 tab while
+  // `restore_storage_state` opens and closes its throwaway storage page.
+  let page = Box::pin(ctx_ref.new_page()).await?;
+
+  let mut storage_restored = false;
+  if has_storage && let Some(ref val) = snapshot.storage {
+    match Box::pin(ctx_ref.restore_storage_state(val, false)).await {
+      Ok(()) => storage_restored = true,
+      Err(err) => warnings.push(format!("failed to restore storage state after relaunch: {err}")),
+    }
+  }
+
+  let mut restored_url = None;
+  if let Some(url) = target_url {
+    let wait_until = restore_wait_until.unwrap_or(crate::options::LoadState::DomContentLoaded);
+    match page.goto(&url).wait_until(wait_until).await {
+      Ok(_) => restored_url = Some(url),
+      Err(err) => warnings.push(format!("failed to restore URL '{url}' after relaunch: {err}")),
+    }
+  }
+
+  Ok((storage_restored, restored_url))
+}
+
 /// Immutable snapshot of the launch-relevant state, taken under a read
 /// guard so the launch runs unlocked.
 pub(super) struct LaunchSpec {
@@ -506,6 +932,8 @@ pub(super) struct LaunchSpec {
   chromium_sandbox: Option<bool>,
   headless: bool,
   chromium_path: String,
+  explicit_executable_path: Option<String>,
+  base_channel: Option<String>,
   user_data_dir: Option<String>,
   connect_mode: ConnectMode,
   base_args: Vec<String>,
@@ -518,6 +946,7 @@ pub(super) struct LaunchSpec {
   pub(super) no_defaults: bool,
   overrides_fn: Option<InstanceOverridesFn>,
   resolver_fn: Option<InstanceResolverFn>,
+  pub(super) runtime_override: Option<RuntimeLaunchOverrides>,
 }
 
 /// One instance's launch inputs after per-instance overrides are applied
@@ -528,6 +957,7 @@ pub(super) struct EffectiveLaunch {
   pub(super) chromium_sandbox: Option<bool>,
   pub(super) backend_kind: BackendKind,
   pub(super) browser_kind: crate::options::BrowserKind,
+  pub(super) channel: Option<String>,
   pub(super) launch_timeout: Option<u64>,
   pub(super) headless: bool,
   pub(super) chromium_path: String,
@@ -582,56 +1012,165 @@ impl LaunchSpec {
   /// Propagates an overrides-callback error, which aborts the launch
   /// instead of silently starting an unconfigured browser.
   pub(super) async fn resolve_off_lock(&self, instance: &str) -> Result<(ConnectMode, EffectiveLaunch)> {
-    let overrides_fn = self.overrides_fn.clone();
-    let resolver_fn = self.resolver_fn.clone();
-    let name = instance.to_string();
-
-    // With no callbacks configured (the test runner, plain `launch()`)
-    // there is nothing to run off-thread; skip the blocking-pool hop.
-    let (overrides, mode) = if overrides_fn.is_none() && resolver_fn.is_none() {
-      (crate::options::InstanceOverrides::default(), None)
+    let runtime = self.runtime_override.as_ref();
+    let force_launch = runtime.is_some_and(|r| r.force_launch);
+    let (overrides, mode) = self.run_callbacks(instance, force_launch).await?;
+    let mode = if force_launch {
+      ConnectMode::Launch
     } else {
-      let joined = tokio::task::spawn_blocking(move || {
-        let overrides = overrides_fn.map_or_else(|| Ok(crate::options::InstanceOverrides::default()), |f| f(&name));
-        let mode = resolver_fn.and_then(|f| f(&name));
-        (overrides, mode)
-      })
-      .await;
-      match joined {
-        Ok((Ok(overrides), mode)) => (overrides, mode),
-        Ok((Err(message), _)) => return Err(FerriError::backend(message)),
-        Err(e) => {
-          return Err(FerriError::backend(format!(
-            "instance overrides/resolver task failed for '{instance}': {e}"
-          )));
-        },
-      }
+      mode.unwrap_or_else(|| self.connect_mode.clone())
     };
 
-    let mode = mode.unwrap_or_else(|| self.connect_mode.clone());
-    let selection = crate::options::BrowserSelection::resolve(
-      overrides
-        .kind
-        .or_else(|| overrides.backend.is_none().then_some(self.browser_kind)),
-      overrides
-        .backend
-        .or_else(|| overrides.kind.is_none().then_some(self.backend_kind)),
-    )?;
+    let selection = self.resolve_browser_selection(&overrides, runtime)?;
     let browser_kind = selection.browser;
-    let headless = overrides.headless.unwrap_or(self.headless);
-    let mut args = self.base_args.clone();
-    args.extend(overrides.args);
+    let switched_from_base = browser_kind != self.browser_kind;
+    let runtime_switched_from_overrides = runtime
+      .and_then(|r| r.browser_kind)
+      .is_some_and(|kind| kind != overrides.kind.unwrap_or(self.browser_kind));
 
+    let explicit_headless = runtime.and_then(|r| r.headless).or(overrides.headless);
+    let headless = self.resolve_headless(browser_kind, switched_from_base, explicit_headless)?;
+
+    let mut args = if switched_from_base {
+      Vec::new()
+    } else {
+      self.base_args.clone()
+    };
+    if !runtime_switched_from_overrides {
+      args.extend(overrides.args);
+    }
+    if let Some(rt) = runtime {
+      args.extend(rt.args.iter().cloned());
+    }
+    self.apply_window_size_flags(&mode, browser_kind, selection.backend, &mut args);
+
+    let channel_override = runtime.and_then(|r| r.channel.clone()).or_else(|| {
+      (!runtime_switched_from_overrides)
+        .then(|| overrides.channel.clone())
+        .flatten()
+    });
+    let effective_channel = channel_override
+      .clone()
+      .or_else(|| (!switched_from_base).then(|| self.base_channel.clone()).flatten());
+
+    let chromium_path = self.resolve_executable_path(
+      browser_kind,
+      headless,
+      switched_from_base,
+      runtime_switched_from_overrides,
+      overrides.executable_path.as_deref(),
+      runtime.and_then(|r| r.executable_path.as_deref()),
+      channel_override.as_deref(),
+      effective_channel.as_deref(),
+    );
+
+    let user_data_dir = runtime
+      .and_then(|r| r.user_data_dir.clone())
+      .or_else(|| {
+        (!runtime_switched_from_overrides)
+          .then(|| overrides.user_data_dir.clone())
+          .flatten()
+      })
+      .or_else(|| (!switched_from_base).then(|| self.user_data_dir.clone()).flatten());
+
+    let ignore_default_args = (!runtime_switched_from_overrides)
+      .then(|| overrides.ignore_default_args.clone())
+      .flatten()
+      .or_else(|| {
+        (!switched_from_base)
+          .then(|| self.base_ignore_default_args.clone())
+          .flatten()
+      });
+
+    let mut env = self.launch_env.clone();
+    env.extend(overrides.env);
+    let effective = EffectiveLaunch {
+      firefox_user_prefs: self.firefox_user_prefs.clone(),
+      chromium_sandbox: self.chromium_sandbox,
+      backend_kind: selection.backend,
+      browser_kind,
+      channel: effective_channel,
+      launch_timeout: self.launch_timeout,
+      headless,
+      chromium_path,
+      user_data_dir,
+      args,
+      env,
+      ignore_default_args,
+      proxy: self.proxy.clone(),
+      launched_proxy: overrides.launched_proxy.or_else(|| self.proxy.clone()),
+    };
+    Ok((mode, effective))
+  }
+
+  async fn run_callbacks(
+    &self,
+    instance: &str,
+    force_launch: bool,
+  ) -> Result<(crate::options::InstanceOverrides, Option<ConnectMode>)> {
+    let overrides_fn = self.overrides_fn.clone();
+    let resolver_fn = if force_launch { None } else { self.resolver_fn.clone() };
+    if overrides_fn.is_none() && resolver_fn.is_none() {
+      return Ok((crate::options::InstanceOverrides::default(), None));
+    }
+    let name = instance.to_string();
+    let joined = tokio::task::spawn_blocking(move || {
+      let overrides = overrides_fn.map_or_else(|| Ok(crate::options::InstanceOverrides::default()), |f| f(&name));
+      let mode = resolver_fn.and_then(|f| f(&name));
+      (overrides, mode)
+    })
+    .await;
+    match joined {
+      Ok((Ok(overrides), mode)) => Ok((overrides, mode)),
+      Ok((Err(message), _)) => Err(FerriError::backend(message)),
+      Err(e) => Err(FerriError::backend(format!(
+        "instance overrides/resolver task failed for '{instance}': {e}"
+      ))),
+    }
+  }
+
+  fn resolve_headless(
+    &self,
+    browser_kind: crate::options::BrowserKind,
+    switched_from_base: bool,
+    explicit_headless: Option<bool>,
+  ) -> Result<bool> {
+    match browser_kind {
+      crate::options::BrowserKind::Safari => {
+        let requested = explicit_headless.or_else(|| (!switched_from_base).then_some(self.headless));
+        if requested == Some(true) {
+          return Err(FerriError::unsupported("Safari does not support headless mode"));
+        }
+        Ok(false)
+      },
+      crate::options::BrowserKind::Lightpanda => {
+        let requested = explicit_headless.or_else(|| (!switched_from_base).then_some(self.headless));
+        if requested == Some(false) {
+          return Err(FerriError::unsupported("Lightpanda is headless only"));
+        }
+        Ok(true)
+      },
+      _ => Ok(explicit_headless.unwrap_or(self.headless)),
+    }
+  }
+
+  fn apply_window_size_flags(
+    &self,
+    mode: &ConnectMode,
+    browser_kind: crate::options::BrowserKind,
+    backend_kind: BackendKind,
+    args: &mut Vec<String>,
+  ) {
     // Match the browser window to the viewport unless the caller
     // already pinned a size or asked for a maximized window.
-    if !matches!(&mode, ConnectMode::Device { .. })
+    if !matches!(mode, ConnectMode::Device { .. })
       && !matches!(
         browser_kind,
         crate::options::BrowserKind::Safari
           | crate::options::BrowserKind::Ladybird
           | crate::options::BrowserKind::Lightpanda
       )
-      && selection.backend != BackendKind::WebKit
+      && backend_kind != BackendKind::WebKit
     {
       if self.maximized_viewport {
         if browser_kind == crate::options::BrowserKind::Chromium && !args.iter().any(|a| a == "--start-maximized") {
@@ -643,33 +1182,81 @@ impl LaunchSpec {
         args.push(format!("--window-size={},{}", vp.width, vp.height));
       }
     }
+  }
 
-    let mut env = self.launch_env.clone();
-    env.extend(overrides.env);
-    let effective = EffectiveLaunch {
-      firefox_user_prefs: self.firefox_user_prefs.clone(),
-      chromium_sandbox: self.chromium_sandbox,
-      backend_kind: selection.backend,
-      browser_kind,
-      launch_timeout: self.launch_timeout,
-      headless,
-      chromium_path: overrides.executable_path.unwrap_or_else(|| {
-        if browser_kind == self.browser_kind {
+  #[expect(
+    clippy::too_many_arguments,
+    reason = "layers runtime, instance-fn, explicit base, cached base, and channel resolution cleanly"
+  )]
+  fn resolve_executable_path(
+    &self,
+    browser_kind: crate::options::BrowserKind,
+    headless: bool,
+    switched_from_base: bool,
+    runtime_switched_from_overrides: bool,
+    override_executable_path: Option<&str>,
+    runtime_executable_path: Option<&str>,
+    channel_override: Option<&str>,
+    effective_channel: Option<&str>,
+  ) -> String {
+    runtime_executable_path
+      .map(str::to_owned)
+      .or_else(|| {
+        (!runtime_switched_from_overrides)
+          .then(|| override_executable_path.map(str::to_owned))
+          .flatten()
+      })
+      .unwrap_or_else(|| {
+        if !switched_from_base
+          && channel_override.is_none()
+          && let Some(ref explicit) = self.explicit_executable_path
+        {
+          explicit.clone()
+        } else if !switched_from_base && headless == self.headless && effective_channel == self.base_channel.as_deref()
+        {
           self.chromium_path.clone()
         } else {
-          browser_executable(browser_kind, headless, None)
+          browser_executable(browser_kind, headless, effective_channel)
         }
-      }),
-      user_data_dir: overrides.user_data_dir.or_else(|| self.user_data_dir.clone()),
-      args,
-      env,
-      ignore_default_args: overrides
-        .ignore_default_args
-        .or_else(|| self.base_ignore_default_args.clone()),
-      proxy: self.proxy.clone(),
-      launched_proxy: overrides.launched_proxy.or_else(|| self.proxy.clone()),
+      })
+  }
+
+  fn resolve_browser_selection(
+    &self,
+    overrides: &crate::options::InstanceOverrides,
+    runtime: Option<&RuntimeLaunchOverrides>,
+  ) -> Result<crate::options::BrowserSelection> {
+    let rt_kind = runtime.and_then(|r| r.browser_kind);
+    let rt_backend = runtime.and_then(|r| r.backend_kind);
+    let (sel_browser, sel_backend) = if let Some(kind) = rt_kind {
+      let backend = rt_backend.or_else(|| {
+        if overrides.kind == Some(kind) {
+          overrides.backend
+        } else if overrides.kind.is_none() && kind == self.browser_kind {
+          overrides.backend.or(Some(self.backend_kind))
+        } else {
+          None
+        }
+      });
+      (Some(kind), backend)
+    } else if let Some(backend) = rt_backend {
+      let browser = overrides.kind.or_else(|| {
+        crate::options::BrowserSelection::resolve(Some(self.browser_kind), Some(backend))
+          .ok()
+          .map(|s| s.browser)
+      });
+      (browser, Some(backend))
+    } else {
+      (
+        overrides
+          .kind
+          .or_else(|| overrides.backend.is_none().then_some(self.browser_kind)),
+        overrides
+          .backend
+          .or_else(|| overrides.kind.is_none().then_some(self.backend_kind)),
+      )
     };
-    Ok((mode, effective))
+    crate::options::BrowserSelection::resolve(sel_browser, sel_backend)
   }
 
   pub(super) fn record_launched_proxy(

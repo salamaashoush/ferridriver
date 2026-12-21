@@ -109,14 +109,14 @@ mod tests {
   use crate::server::DEFAULT_INSTRUCTIONS;
 
   #[test]
-  fn tool_count_remains_exactly_fourteen() {
-    let tools = crate::list_browser_tools();
-    let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+  fn tool_count_defaults_to_fifteen_in_standard_mode_and_fourteen_in_strict_or_no_annotate() {
+    let base_tools = crate::list_browser_tools();
+    let names: Vec<&str> = base_tools.iter().map(|t| t.name.as_ref()).collect();
     assert_eq!(
-      tools.len(),
+      base_tools.len(),
       14,
-      "Expected exact 14-tool footprint, got {}: {names:?}",
-      tools.len()
+      "Expected 14 static router tools, got {}: {names:?}",
+      base_tools.len()
     );
     for expected in [
       "connect",
@@ -142,6 +142,32 @@ mod tests {
     for removed in ["diagnostics", "capture_api", "extract_structured", "mock"] {
       assert!(!names.contains(&removed), "removed tool '{removed}' still registered");
     }
+
+    // Standard mode enables `annotate` by default -> 15 tools.
+    let standard = McpServer::new_headless(ConnectMode::Launch, BackendKind::CdpPipe, true);
+    assert!(standard.annotate_enabled());
+
+    // Explicit `--no-annotate` / `with_annotate(false)` -> 14 tools.
+    let opted_out = McpServer::new_headless(ConnectMode::Launch, BackendKind::CdpPipe, true).with_annotate(false);
+    assert!(!opted_out.annotate_enabled());
+
+    // `McpConfig` & `FerridriverConfig` default `annotate` to `!strict_sandbox()`,
+    // while honouring explicit `annotate = Some(false)` / `Some(true)`.
+    let mut mcp_cfg = crate::config::McpConfig::default();
+    assert!(crate::server::McpServerConfig::annotate(&mcp_cfg));
+    mcp_cfg.sandbox = Some(crate::config::SandboxProfile::Strict);
+    assert!(!crate::server::McpServerConfig::annotate(&mcp_cfg));
+    mcp_cfg.sandbox = Some(crate::config::SandboxProfile::Standard);
+    mcp_cfg.annotate = Some(false);
+    assert!(!crate::server::McpServerConfig::annotate(&mcp_cfg));
+
+    let mut full_cfg = ferridriver_config::FerridriverConfig::default();
+    assert!(crate::server::McpServerConfig::annotate(&full_cfg));
+    full_cfg.mcp.sandbox = Some(crate::config::SandboxProfile::Strict);
+    assert!(!crate::server::McpServerConfig::annotate(&full_cfg));
+    full_cfg.mcp.sandbox = Some(crate::config::SandboxProfile::Standard);
+    full_cfg.mcp.annotate = Some(false);
+    assert!(!crate::server::McpServerConfig::annotate(&full_cfg));
   }
 
   #[test]

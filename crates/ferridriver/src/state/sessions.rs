@@ -138,7 +138,7 @@ impl BrowserState {
     }
 
     let runtime = tokio::runtime::Handle::try_current().map_err(|error| FerriError::backend(error.to_string()))?;
-    let spec = self.launch_spec();
+    let spec = self.launch_spec_for(instance_name);
     let (generation, allocation, completion) = self.begin_allocation(instance_name);
     let owner = Arc::clone(&allocation);
     let name = instance_name.to_owned();
@@ -174,6 +174,7 @@ impl BrowserState {
   pub async fn connect_to_url(&mut self, instance_name: &str, url: &str) -> Result<usize> {
     use crate::backend::cdp::CdpBrowser;
     self.ensure_not_disposed()?;
+    self.runtime_overrides.remove(instance_name);
 
     // Drop existing instance if any. A bare `remove` would orphan a browser this
     // server launched, leaving the process alive with no handle to close it.
@@ -188,7 +189,19 @@ impl BrowserState {
     let browser = AnyBrowser::Cdp(Box::pin(CdpBrowser::connect(&ws_url)).await?);
     // Skip viewport override for existing pages — connect_to_url attaches to a
     // user-managed browser whose window size should not be touched.
-    Box::pin(self.install_instance(instance_name, browser, true, true)).await?;
+    Box::pin(self.install_instance_with_meta(
+      instance_name,
+      browser,
+      super::launch::InstanceMeta {
+        browser_kind: crate::options::BrowserKind::Chromium,
+        headless: false,
+        channel: None,
+        launched: false,
+      },
+      true,
+      true,
+    ))
+    .await?;
     Ok(self.instance(instance_name)?.context("default")?.pages.len())
   }
 
@@ -213,12 +226,17 @@ impl BrowserState {
     channel: &str,
     user_data_dir: Option<&str>,
   ) -> Result<usize> {
+    self.runtime_overrides.remove(instance_name);
     if let Some(resolved) = self.resolve_via_instance_fn_off_thread(instance_name).await {
       return self.connect_with_resolved_mode(instance_name, resolved).await;
     }
 
     let ws_url = discover_chrome_ws(channel, user_data_dir)?;
-    Box::pin(self.connect_to_url(instance_name, &ws_url)).await
+    let count = Box::pin(self.connect_to_url(instance_name, &ws_url)).await?;
+    if let Some(inst) = self.instances.get_mut(instance_name) {
+      inst.channel = Some(channel.to_owned());
+    }
+    Ok(count)
   }
 
   /// [`Self::resolve_via_instance_fn`] on the blocking pool.
@@ -245,6 +263,7 @@ impl BrowserState {
       ConnectMode::ConnectUrl(url) => Box::pin(self.connect_to_url(instance_name, &url)).await,
       mode @ ConnectMode::ConnectUrlWith { .. } => {
         self.ensure_not_disposed()?;
+        self.runtime_overrides.remove(instance_name);
         self.evict_instance(instance_name).await?;
         let browser = Box::pin(connect_browser(
           &mode,
@@ -1021,6 +1040,7 @@ impl BrowserState {
       .pending_cleanup
       .extend(self.instances.drain().map(|(name, instance)| (name, instance.into())));
     self.popup_pumps.clear();
+    self.runtime_overrides.clear();
     self.cleanup_instances(None).await
   }
 
@@ -1046,6 +1066,7 @@ impl BrowserState {
       .remove(instance);
     let exists = self.instances.contains_key(instance) || self.pending_cleanup.iter().any(|(name, _)| name == instance);
     self.popup_pumps.remove(instance);
+    self.runtime_overrides.remove(instance);
     let result = self.evict_instance(instance).await;
     if self.instances.is_empty() {
       self.connected.store(false, std::sync::atomic::Ordering::Relaxed);

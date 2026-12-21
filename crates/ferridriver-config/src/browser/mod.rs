@@ -237,6 +237,7 @@ pub fn instance_overrides_from(
       .as_ref()
       .and_then(IgnoreDefaultArgsConfig::lower),
     launched_proxy: cfg.proxy.as_ref().map(ProxyConfig::to_engine),
+    channel: None,
   })
 }
 

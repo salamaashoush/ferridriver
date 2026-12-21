@@ -6,6 +6,16 @@ use tokio::sync::{Mutex, watch};
 
 use super::{AnyBrowser, ConnectMode, FerriError, LaunchSpec, Result, connect_browser};
 
+/// Metadata produced alongside a browser handle by [`Allocation::produce`].
+#[derive(Clone, Debug)]
+pub(super) struct ProducedInstance {
+  pub mode: ConnectMode,
+  pub headless: bool,
+  pub browser_kind: crate::options::BrowserKind,
+  pub backend_kind: crate::backend::BackendKind,
+  pub channel: Option<String>,
+}
+
 pub(crate) fn retain_resource<R: AllocationResource + 'static>(resource: &Arc<R>) {
   allocation_resource::retain(resource);
 }
@@ -18,7 +28,7 @@ pub(super) struct Allocation {
   browser: Mutex<Option<AnyBrowser>>,
   done: watch::Sender<bool>,
   closing: AtomicBool,
-  headless: AtomicBool,
+  produced: std::sync::OnceLock<ProducedInstance>,
   connection_budget: std::sync::OnceLock<crate::operation_budget::OperationBudget>,
   partial: Arc<ResourceList>,
 }
@@ -105,7 +115,7 @@ impl Allocation {
       browser: Mutex::new(None),
       done: watch::channel(false).0,
       closing: AtomicBool::new(false),
-      headless: AtomicBool::new(false),
+      produced: std::sync::OnceLock::new(),
       connection_budget: std::sync::OnceLock::new(),
       partial: ResourceList::new(),
     });
@@ -113,8 +123,12 @@ impl Allocation {
     (owner, completion)
   }
 
+  pub(super) fn produced_meta(&self) -> Option<&ProducedInstance> {
+    self.produced.get()
+  }
+
   pub(super) fn is_headless(&self) -> bool {
-    self.headless.load(Ordering::Acquire)
+    self.produced_meta().is_some_and(|meta| meta.headless)
   }
 
   pub(super) fn connection_budget(&self) -> Option<crate::operation_budget::OperationBudget> {
@@ -133,7 +147,7 @@ impl Allocation {
     !self.partial.is_empty()
   }
 
-  pub(super) async fn produce(self: &Arc<Self>, spec: LaunchSpec, instance: &str) -> Result<ConnectMode> {
+  pub(super) async fn produce(self: &Arc<Self>, spec: LaunchSpec, instance: &str) -> Result<ProducedInstance> {
     let result =
       allocation_resource::scope(Arc::clone(&self.partial), Box::pin(self.produce_inner(spec, instance))).await;
     if result.is_ok() {
@@ -144,7 +158,7 @@ impl Allocation {
     result
   }
 
-  async fn produce_inner(&self, spec: LaunchSpec, instance: &str) -> Result<ConnectMode> {
+  async fn produce_inner(&self, spec: LaunchSpec, instance: &str) -> Result<ProducedInstance> {
     if self.is_closing() {
       return Err(Self::closed_error());
     }
@@ -157,12 +171,12 @@ impl Allocation {
       | ConnectMode::AutoConnect { .. }
       | ConnectMode::WebDriver { .. } => false,
     };
-    self.headless.store(is_headless, Ordering::Release);
     if self.is_closing() {
       return Err(Self::closed_error());
     }
     let browser = match &mode {
       ConnectMode::Launch => {
+        super::launch::validate_effective_launch(&effective)?;
         let relay = spec.relay_launch_proxy(&mut effective).await?;
         let browser = spec.launch_browser(&effective).await?;
         spec.record_launched_proxy(instance, effective.launched_proxy.as_ref(), relay);
@@ -198,8 +212,22 @@ impl Allocation {
         }
       },
     };
+    let backend_kind = browser.kind();
+    let channel = match &mode {
+      ConnectMode::Launch => effective.channel.clone(),
+      ConnectMode::AutoConnect { channel, .. } => Some(channel.clone()),
+      _ => None,
+    };
+    let produced = ProducedInstance {
+      mode,
+      headless: is_headless,
+      browser_kind: effective.browser_kind,
+      backend_kind,
+      channel,
+    };
+    let _ = self.produced.set(produced.clone());
     *self.browser.lock().await = Some(browser);
-    Ok(mode)
+    Ok(produced)
   }
 
   pub(super) async fn take_browser(&self) -> Result<AnyBrowser> {

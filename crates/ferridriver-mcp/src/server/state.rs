@@ -282,6 +282,26 @@ impl SharedState {
     });
   }
 
+  /// Live metadata for `instance`, or `None` if no instance with that name is currently live.
+  pub(crate) async fn instance_info(&self, instance: &str) -> Option<ferridriver::state::InstanceInfo> {
+    self.inner.read().await.instance_info(instance)
+  }
+
+  /// Browser product backing `instance`, or `None` if no such instance exists.
+  pub(crate) async fn instance_browser_kind(&self, instance: &str) -> Option<ferridriver::options::BrowserKind> {
+    self.inner.read().await.instance_browser_kind(instance)
+  }
+
+  /// Default browser product configured on the underlying [`BrowserState`].
+  pub(crate) async fn default_browser_kind(&self) -> ferridriver::options::BrowserKind {
+    self.inner.read().await.default_browser_kind()
+  }
+
+  /// Live metadata snapshots for all currently installed instances, sorted by instance name.
+  pub(crate) async fn list_instances(&self) -> Vec<ferridriver::state::InstanceInfo> {
+    self.inner.read().await.list_instances()
+  }
+
   /// Whether a live browser `instance` was launched headless (`None` if not yet launched).
   pub(crate) async fn instance_is_headless(&self, instance: &str) -> Option<bool> {
     self.inner.read().await.instance_is_headless(instance)
@@ -289,7 +309,7 @@ impl SharedState {
 
   /// Default headless setting on the underlying [`BrowserState`].
   pub(crate) async fn default_is_headless(&self) -> bool {
-    self.inner.read().await.headless
+    self.inner.read().await.default_is_headless()
   }
 
   /// Connect `instance` to an existing Chrome CDP WebSocket/HTTP URL.
@@ -319,12 +339,32 @@ impl SharedState {
     self.log_handles.remove(context);
   }
 
+  /// Invalidate `ref_maps`, `log_handles`, and `diagnostics` for every context
+  /// belonging to `instance`, while keeping per-session `annotations` intact.
+  pub(crate) async fn invalidate_instance_contexts(&self, instance: &str) {
+    let known = self.known_instances().await;
+    self
+      .ref_maps
+      .retain(|k, _| ferridriver::state::SessionKey::parse_with(k, &known).instance.as_ref() != instance);
+    self
+      .log_handles
+      .retain(|k, _| ferridriver::state::SessionKey::parse_with(k, &known).instance.as_ref() != instance);
+    self
+      .diagnostics
+      .retain(|k, _| ferridriver::state::SessionKey::parse_with(k, &known).instance.as_ref() != instance);
+  }
+
   /// Invalidate all caches (after shutdown).
   pub(crate) fn invalidate_all(&self) {
     self.ref_maps.clear();
     self.log_handles.clear();
     self.diagnostics.clear();
     self.context_locks.clear();
+  }
+
+  /// Get a clone of the inner `Arc<RwLock<BrowserState>>` for `BrowserState::launch_instance`.
+  pub(crate) fn raw_state(&self) -> Arc<RwLock<BrowserState>> {
+    Arc::clone(&self.inner)
   }
 
   /// Get a clone of the inner `Arc<RwLock<BrowserState>>` for constructing `ContextRef`.

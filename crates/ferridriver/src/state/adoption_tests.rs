@@ -397,6 +397,10 @@ async fn cancellation_during_eviction_retains_both_owners() {
     generation: state.next_instance_generation(),
     refocus: crate::context::Refocus::default(),
     headless: false,
+    browser_kind: crate::options::BrowserKind::Safari,
+    backend_kind: BackendKind::WebDriver,
+    channel: None,
+    launched: false,
   };
   state.instances.insert("default".into(), old);
   state.connected.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -496,6 +500,10 @@ async fn successful_adoption_promotes_the_right_owner_after_cleanup_moves_entrie
       generation: state.next_instance_generation(),
       refocus: crate::context::Refocus::default(),
       headless: false,
+      browser_kind: crate::options::BrowserKind::Safari,
+      backend_kind: BackendKind::WebDriver,
+      channel: None,
+      launched: false,
     };
     state.pending_cleanup.push((name.into(), instance.into()));
   }

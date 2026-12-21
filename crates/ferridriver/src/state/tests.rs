@@ -418,6 +418,7 @@ mod state_tests {
         args: vec!["--instance-flag".into()],
         user_data_dir: Some(format!("/profiles/{instance}")),
         executable_path: Some("/bin/other-chrome".into()),
+        channel: None,
         headless: Some(true),
         backend: Some(BackendKind::CdpWs),
         kind: None,
@@ -773,5 +774,524 @@ mod visited_origin_tests {
     visited.forget("a");
     assert_eq!(visited.of("a"), Vec::<String>::new());
     assert_eq!(visited.of("b"), ["https://acme.test"]);
+  }
+}
+
+#[cfg(test)]
+mod runtime_launch_override_tests {
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  use super::launch::{InstanceMeta, is_restorable_url};
+  use super::*;
+  use crate::backend::BackendKind;
+  use crate::backend::webdriver::browser::WebDriverBrowser;
+  use crate::backend::webdriver::session::{CreatedSession, WebDriverSession, tests::request};
+  use crate::options::{BrowserKind, IgnoreDefaultArgs, InstanceOverrides, LaunchPlan};
+  use tokio::io::AsyncWriteExt as _;
+
+  #[test]
+  fn restorable_url_permits_http_https_file_and_rejects_transient_schemes() {
+    for allowed in [
+      "http://example.com",
+      "http://127.0.0.1:8080/dashboard?tab=1",
+      "https://example.com/app#section",
+      "HTTPS://EXAMPLE.COM/UPPER",
+      "file:///tmp/demo/index.html",
+    ] {
+      assert!(is_restorable_url(allowed), "expected restorable: {allowed}");
+    }
+
+    for rejected in [
+      "",
+      "   ",
+      "not-a-url",
+      "about:blank",
+      "about:srcdoc",
+      "chrome://settings",
+      "chrome-extension://abcdef/popup.html",
+      "data:text/html,<h1>hi</h1>",
+      "javascript:alert(1)",
+      "blob:https://example.com/550e8400-e29b-41d4-a716-446655440000",
+    ] {
+      assert!(!is_restorable_url(rejected), "expected non-restorable: {rejected}");
+    }
+  }
+
+  #[tokio::test]
+  async fn flipping_headless_to_headed_on_chromium_does_not_reuse_headless_shell() {
+    let mut state = BrowserState::with_plan(
+      ConnectMode::Launch,
+      LaunchPlan {
+        kind: BrowserKind::Chromium,
+        backend: BackendKind::CdpPipe,
+        headless: true,
+        ..Default::default()
+      },
+    );
+    // Simulate a cached headless-shell binary chosen during `with_plan`.
+    state.chromium_path = "/fake/cache/chrome-headless-shell".to_owned();
+    assert!(state.explicit_executable_path.is_none());
+
+    // Without runtime overrides, cached path is reused.
+    let (_, headless_eff) = state
+      .launch_spec_for("default")
+      .resolve_off_lock("default")
+      .await
+      .unwrap();
+    assert!(headless_eff.headless);
+    assert_eq!(headless_eff.chromium_path, "/fake/cache/chrome-headless-shell");
+
+    // Flipping headless -> false MUST NOT reuse chrome-headless-shell.
+    state.set_runtime_overrides(
+      "default",
+      RuntimeLaunchOverrides {
+        headless: Some(false),
+        ..Default::default()
+      },
+    );
+    let (_, headed_eff) = state
+      .launch_spec_for("default")
+      .resolve_off_lock("default")
+      .await
+      .unwrap();
+    assert!(!headed_eff.headless);
+    assert_ne!(headed_eff.chromium_path, "/fake/cache/chrome-headless-shell");
+    assert!(
+      !headed_eff.chromium_path.contains("headless-shell"),
+      "headed Chromium must resolve full browser, got: {}",
+      headed_eff.chromium_path
+    );
+
+    // Clearing runtime overrides reverts to the base plan.
+    assert!(state.clear_runtime_overrides("default").is_some());
+    let (_, reverted_eff) = state
+      .launch_spec_for("default")
+      .resolve_off_lock("default")
+      .await
+      .unwrap();
+    assert!(reverted_eff.headless);
+    assert_eq!(reverted_eff.chromium_path, "/fake/cache/chrome-headless-shell");
+  }
+
+  #[tokio::test]
+  async fn explicit_executable_path_is_kept_across_headless_toggle_unless_channel_or_browser_changes() {
+    let mut state = BrowserState::with_plan(
+      ConnectMode::Launch,
+      LaunchPlan {
+        kind: BrowserKind::Chromium,
+        backend: BackendKind::CdpPipe,
+        headless: true,
+        executable_path: Some("/custom/my-chrome".to_owned()),
+        ..Default::default()
+      },
+    );
+    state.set_runtime_overrides(
+      "default",
+      RuntimeLaunchOverrides {
+        headless: Some(false),
+        ..Default::default()
+      },
+    );
+    let (_, eff) = state
+      .launch_spec_for("default")
+      .resolve_off_lock("default")
+      .await
+      .unwrap();
+    assert!(!eff.headless);
+    assert_eq!(eff.chromium_path, "/custom/my-chrome");
+
+    // Adding a channel override bypasses the base explicit executable path.
+    state.set_runtime_overrides(
+      "default",
+      RuntimeLaunchOverrides {
+        headless: Some(false),
+        channel: Some("chromium".to_owned()),
+        ..Default::default()
+      },
+    );
+    let (_, channel_eff) = state
+      .launch_spec_for("default")
+      .resolve_off_lock("default")
+      .await
+      .unwrap();
+    assert_eq!(channel_eff.channel.as_deref(), Some("chromium"));
+    assert_ne!(channel_eff.chromium_path, "/custom/my-chrome");
+  }
+
+  #[tokio::test]
+  async fn force_launch_overrides_connect_url_and_skips_resolver() {
+    let resolver_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&resolver_calls);
+
+    let mut state = BrowserState::with_plan(
+      ConnectMode::ConnectUrl("ws://127.0.0.1:9222/devtools/browser/external".to_owned()),
+      LaunchPlan::default(),
+    );
+    state.set_instance_resolver_fn(Arc::new(move |_| {
+      calls.fetch_add(1, Ordering::Relaxed);
+      Some(ConnectMode::ConnectUrl(
+        "ws://127.0.0.1:9333/devtools/browser/resolved".to_owned(),
+      ))
+    }));
+
+    // Without force_launch, resolver wins over base ConnectUrl.
+    let (mode, _) = state
+      .launch_spec_for("default")
+      .resolve_off_lock("default")
+      .await
+      .unwrap();
+    assert!(matches!(mode, ConnectMode::ConnectUrl(ref u) if u.contains("9333")));
+    assert_eq!(resolver_calls.load(Ordering::Relaxed), 1);
+
+    // With force_launch = true, resolver is skipped and ConnectMode::Launch is forced.
+    state.set_runtime_overrides(
+      "default",
+      RuntimeLaunchOverrides {
+        force_launch: true,
+        headless: Some(false),
+        ..Default::default()
+      },
+    );
+    let (forced_mode, eff) = state
+      .launch_spec_for("default")
+      .resolve_off_lock("default")
+      .await
+      .unwrap();
+    assert_eq!(forced_mode, ConnectMode::Launch);
+    assert!(!eff.headless);
+    assert_eq!(
+      resolver_calls.load(Ordering::Relaxed),
+      1,
+      "resolver_fn must not be called when force_launch is true"
+    );
+  }
+
+  #[tokio::test]
+  async fn switching_chromium_to_firefox_selects_bidi_and_drops_chromium_only_settings() {
+    let mut state = BrowserState::with_plan(
+      ConnectMode::Launch,
+      LaunchPlan {
+        kind: BrowserKind::Chromium,
+        backend: BackendKind::CdpPipe,
+        headless: true,
+        args: vec!["--disable-blink-features=AutomationControlled".to_owned()],
+        ignore_default_args: Some(IgnoreDefaultArgs::All),
+        ..Default::default()
+      },
+    );
+    state.set_instance_overrides_fn(Arc::new(|_| {
+      Ok(InstanceOverrides {
+        backend: Some(BackendKind::CdpWs),
+        args: vec!["--chromium-instance-arg".to_owned()],
+        ignore_default_args: Some(IgnoreDefaultArgs::Some(vec!["--no-sandbox".to_owned()])),
+        ..Default::default()
+      })
+    }));
+    state.set_runtime_overrides(
+      "default",
+      RuntimeLaunchOverrides {
+        browser_kind: Some(BrowserKind::Firefox),
+        args: vec!["--firefox-only-arg".to_owned()],
+        ..Default::default()
+      },
+    );
+
+    let (_, eff) = state
+      .launch_spec_for("default")
+      .resolve_off_lock("default")
+      .await
+      .unwrap();
+    assert_eq!(eff.browser_kind, BrowserKind::Firefox);
+    assert_eq!(eff.backend_kind, BackendKind::Bidi);
+    assert!(
+      eff.ignore_default_args.is_none(),
+      "Chromium-only ignore_default_args must be dropped when switching to Firefox"
+    );
+    assert!(!eff.args.iter().any(|a| a.contains("AutomationControlled")));
+    assert!(!eff.args.iter().any(|a| a == "--chromium-instance-arg"));
+    assert!(eff.args.iter().any(|a| a == "--firefox-only-arg"));
+  }
+
+  #[tokio::test]
+  async fn lightpanda_and_safari_enforce_headless_constraints() {
+    let mut state = BrowserState::with_plan(
+      ConnectMode::Launch,
+      LaunchPlan {
+        kind: BrowserKind::Chromium,
+        backend: BackendKind::CdpPipe,
+        headless: false,
+        ..Default::default()
+      },
+    );
+
+    // Lightpanda + headless: None defaults to headless: true even when base is headed.
+    state.set_runtime_overrides(
+      "default",
+      RuntimeLaunchOverrides {
+        browser_kind: Some(BrowserKind::Lightpanda),
+        ..Default::default()
+      },
+    );
+    let (_, lp_default) = state
+      .launch_spec_for("default")
+      .resolve_off_lock("default")
+      .await
+      .unwrap();
+    assert_eq!(lp_default.browser_kind, BrowserKind::Lightpanda);
+    assert_eq!(lp_default.backend_kind, BackendKind::CdpWs);
+    assert!(lp_default.headless);
+
+    // Lightpanda + headless: false is rejected.
+    state.set_runtime_overrides(
+      "default",
+      RuntimeLaunchOverrides {
+        browser_kind: Some(BrowserKind::Lightpanda),
+        headless: Some(false),
+        ..Default::default()
+      },
+    );
+    let err = state
+      .launch_spec_for("default")
+      .resolve_off_lock("default")
+      .await
+      .unwrap_err();
+    assert!(matches!(err, FerriError::Unsupported { .. }), "got: {err}");
+
+    // Safari + headless: None defaults to headless: false even when base is headless.
+    state.headless = true;
+    state.set_runtime_overrides(
+      "default",
+      RuntimeLaunchOverrides {
+        browser_kind: Some(BrowserKind::Safari),
+        ..Default::default()
+      },
+    );
+    let (_, safari_default) = state
+      .launch_spec_for("default")
+      .resolve_off_lock("default")
+      .await
+      .unwrap();
+    assert_eq!(safari_default.browser_kind, BrowserKind::Safari);
+    assert_eq!(safari_default.backend_kind, BackendKind::WebDriver);
+    assert!(!safari_default.headless);
+
+    // Safari + headless: true is rejected.
+    state.set_runtime_overrides(
+      "default",
+      RuntimeLaunchOverrides {
+        browser_kind: Some(BrowserKind::Safari),
+        headless: Some(true),
+        ..Default::default()
+      },
+    );
+    let err = state
+      .launch_spec_for("default")
+      .resolve_off_lock("default")
+      .await
+      .unwrap_err();
+    assert!(matches!(err, FerriError::Unsupported { .. }), "got: {err}");
+  }
+
+  async fn spawn_delete_ok_server(expected_deletes: usize) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+      for _ in 0..expected_deletes {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _ = request(&mut socket).await;
+        let body = serde_json::json!({"value": serde_json::Value::Null}).to_string();
+        socket
+          .write_all(
+            format!(
+              "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+              body.len()
+            )
+            .as_bytes(),
+          )
+          .await
+          .unwrap();
+      }
+    });
+    (endpoint, server)
+  }
+
+  async fn mock_webdriver_browser(endpoint: &str, id: &str) -> AnyBrowser {
+    let session = WebDriverSession::new(
+      reqwest::Client::new(),
+      format!("{endpoint}/session").parse().unwrap(),
+      id,
+    )
+    .unwrap();
+    AnyBrowser::WebDriver(
+      WebDriverBrowser::from_created(
+        CreatedSession {
+          session: Arc::new(session),
+          id: id.to_owned(),
+          capabilities: serde_json::json!({"browserName": "safari", "browserVersion": "26.2"}),
+        },
+        tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+        1000,
+      )
+      .await
+      .unwrap(),
+    )
+  }
+
+  #[tokio::test]
+  async fn instance_info_and_list_instances_report_sorted_metadata() {
+    let (endpoint, server) = spawn_delete_ok_server(2).await;
+
+    let mut state = BrowserState::with_plan(
+      ConnectMode::Launch,
+      LaunchPlan {
+        kind: BrowserKind::Chromium,
+        backend: BackendKind::CdpPipe,
+        headless: true,
+        ..Default::default()
+      },
+    );
+    assert_eq!(state.default_browser_kind(), BrowserKind::Chromium);
+    assert!(state.default_is_headless());
+    assert_eq!(state.list_instances(), [] as [InstanceInfo; 0]);
+    assert!(state.instance_info("alpha").is_none());
+    assert!(state.instance_browser_kind("alpha").is_none());
+
+    // `own_context_options` must ignore `context_defaults`.
+    state.set_context_defaults(Some(crate::options::BrowserContextOptions {
+      user_agent: Some("default-ua".to_owned()),
+      ..Default::default()
+    }));
+    assert!(state.own_context_options("default:default").is_none());
+    assert_eq!(
+      state
+        .get_context_options("default:default")
+        .and_then(|o| o.user_agent)
+        .as_deref(),
+      Some("default-ua")
+    );
+
+    let beta_browser = mock_webdriver_browser(&endpoint, "beta-id").await;
+    state
+      .install_instance_with_meta(
+        "beta",
+        beta_browser,
+        InstanceMeta {
+          browser_kind: BrowserKind::Safari,
+          headless: false,
+          channel: None,
+          launched: true,
+        },
+        false,
+        true,
+      )
+      .await
+      .unwrap();
+
+    let alpha_browser = mock_webdriver_browser(&endpoint, "alpha-id").await;
+    state
+      .install_instance_with_meta(
+        "alpha",
+        alpha_browser,
+        InstanceMeta {
+          browser_kind: BrowserKind::Chromium,
+          headless: false,
+          channel: Some("chrome".to_owned()),
+          launched: false,
+        },
+        false,
+        true,
+      )
+      .await
+      .unwrap();
+
+    let list = state.list_instances();
+    assert_eq!(
+      list,
+      vec![
+        InstanceInfo {
+          instance: "alpha".to_owned(),
+          browser_kind: BrowserKind::Chromium,
+          backend_kind: BackendKind::WebDriver,
+          headless: false,
+          channel: Some("chrome".to_owned()),
+          generation: 2,
+          launched: false,
+          alive: true,
+        },
+        InstanceInfo {
+          instance: "beta".to_owned(),
+          browser_kind: BrowserKind::Safari,
+          backend_kind: BackendKind::WebDriver,
+          headless: false,
+          channel: None,
+          generation: 1,
+          launched: true,
+          alive: true,
+        },
+      ]
+    );
+    assert_eq!(state.instance_browser_kind("beta"), Some(BrowserKind::Safari));
+    assert_eq!(state.instance_info("beta"), Some(list[1].clone()));
+
+    state.shutdown().await.unwrap();
+    server.await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn launch_instance_noop_and_preflight_protect_live_instance() {
+    let (endpoint, server) = spawn_delete_ok_server(1).await;
+    let mut state = BrowserState::with_plan(ConnectMode::Launch, LaunchPlan::default());
+    let beta_browser = mock_webdriver_browser(&endpoint, "beta-id").await;
+    state
+      .install_instance_with_meta(
+        "beta",
+        beta_browser,
+        InstanceMeta {
+          browser_kind: BrowserKind::Safari,
+          headless: false,
+          channel: None,
+          launched: true,
+        },
+        false,
+        true,
+      )
+      .await
+      .unwrap();
+
+    let shared = state.into_shared();
+    let noop = BrowserState::launch_instance(
+      &shared,
+      "beta:default",
+      LaunchInstanceRequest {
+        browser_kind: Some(BrowserKind::Safari),
+        headless: Some(false),
+        ..Default::default()
+      },
+    )
+    .await
+    .unwrap();
+    assert!(!noop.relaunched);
+    assert_eq!(noop.info.generation, 1);
+
+    let rejected = BrowserState::launch_instance(
+      &shared,
+      "beta:default",
+      LaunchInstanceRequest {
+        browser_kind: Some(BrowserKind::Safari),
+        headless: Some(true),
+        ..Default::default()
+      },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(rejected, FerriError::Unsupported { .. }), "got: {rejected}");
+    assert!(
+      shared.read().await.instance_is_live("beta"),
+      "pre-flight rejection must not evict live browser"
+    );
+
+    shared.write().await.shutdown().await.unwrap();
+    server.await.unwrap();
   }
 }

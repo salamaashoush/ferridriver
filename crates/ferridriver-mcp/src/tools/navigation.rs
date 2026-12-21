@@ -1,29 +1,22 @@
 use crate::params::{ConnectParams, NavigateParams, PageAction, PageParams};
 use crate::server::{McpServer, sess};
+use ferridriver::options::BrowserKind;
+use ferridriver::state::LaunchInstanceRequest;
 use rmcp::{ErrorData, handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_router};
+use rustc_hash::FxHashMap;
 use std::fmt::Write;
+use std::sync::Arc;
 
 #[tool_router(router = navigation_router, vis = "pub")]
 impl McpServer {
   #[tool(
     name = "connect",
     title = "Connect to Browser",
-    description = "Attach to a running Chrome instance via debugger `url` or `auto_discover` (DevToolsActivePort).",
+    description = "Attach to a running Chrome via debugger `url`/`auto_discover`, OR launch/switch any session's browser (`chromium`/`firefox`/`webkit`/`lightpanda`) and `headless` mode, optionally preserving state, opening `open_url`, and enabling live `annotate` HUD.",
     annotations(read_only_hint = false, open_world_hint = true)
   )]
   async fn connect(&self, Parameters(p): Parameters<ConnectParams>) -> Result<CallToolResult, ErrorData> {
-    if self.config.strict_sandbox() {
-      if p.url.is_some() {
-        return Err(Self::err(
-          "connect(url=...) is disabled under strict sandbox mode to prevent SSRF and arbitrary debugger attachment.",
-        ));
-      }
-      if p.user_data_dir.is_some() {
-        return Err(Self::err(
-          "connect(user_data_dir=...) is disabled under strict sandbox mode to prevent arbitrary filesystem reads.",
-        ));
-      }
-    }
+    self.validate_connect_params(&p).await?;
     let s = sess(p.session.as_opt());
     // Same serialization every other tool takes: without it a connect
     // racing a navigate on the same session has both sides cold-start
@@ -33,43 +26,12 @@ impl McpServer {
     // "staging:admin" -> instance="staging", context="admin"
     // The connect operation targets the browser instance, not the context.
     let key = self.state.session_key(s).await;
-    let instance = &*key.instance;
+    let instance = key.instance.to_string();
 
-    if let Some(url) = &p.url {
-      let page_count = {
-        let mut state = self.state.write().await;
-        let count = Box::pin(state.connect_to_url(instance, url)).await.map_err(Self::err)?;
-        drop(state);
-        self.invalidate_context(s);
-        self.state.clear_diagnostics(s);
-        count
-      };
-      let page = Box::pin(self.page(s)).await?;
-      let (tabs, snap) = tokio::join!(self.tabs_section(s), self.snap(&page, s));
-      Ok(self.ok_text(format!(
-        "Connected to browser at {url}. Found {page_count} existing page(s) in session '{s}'.\n\n{tabs}{snap}"
-      )))
-    } else if p.auto_discover.unwrap_or(false) {
-      let channel = p.channel.unwrap_or_default().as_str();
-      let page_count = {
-        let mut state = self.state.write().await;
-        let count = Box::pin(state.connect_auto(instance, channel, p.user_data_dir.as_deref()))
-          .await
-          .map_err(Self::err)?;
-        drop(state);
-        self.invalidate_context(s);
-        self.state.clear_diagnostics(s);
-        count
-      };
-      let page = Box::pin(self.page(s)).await?;
-      let (tabs, snap) = tokio::join!(self.tabs_section(s), self.snap(&page, s));
-      Ok(self.ok_text(format!(
-        "Auto-connected to the {channel} browser. Found {page_count} existing page(s) in session '{s}'.\n\n{tabs}{snap}"
-      )))
+    if p.url.is_some() || p.auto_discover == Some(true) {
+      Box::pin(self.connect_attach(&p, s, &instance)).await
     } else {
-      Err(Self::err(
-        "Provide 'url' (WebSocket/HTTP debugger URL) or set 'auto_discover: true' to find a running Chrome.",
-      ))
+      Box::pin(self.connect_launch_or_switch(&p, s, &instance)).await
     }
   }
 
@@ -201,12 +163,24 @@ impl McpServer {
           .await
       },
       PageAction::List => {
-        let state = self.state.read().await;
-        let contexts = state.list_contexts().await;
-        drop(state);
+        let instances = self.state.list_instances().await;
+        let contexts = {
+          let state = self.state.read().await;
+          state.list_contexts().await
+        };
+        let inst_map: FxHashMap<&str, &ferridriver::state::InstanceInfo> =
+          instances.iter().map(|info| (info.instance.as_str(), info)).collect();
         let mut out = String::from("### Sessions\n");
         for c in &contexts {
-          let _ = writeln!(out, "**{}**", c.name);
+          let annotating = self.is_context_annotating(&c.name, &c.instance, &c.context).await;
+          let meta = if let Some(inst) = inst_map.get(c.instance.as_str()) {
+            let mode = if inst.headless { "headless" } else { "headed" };
+            let ann = if annotating { ", annotating" } else { "" };
+            format!(" [{}, {mode}{ann}]", inst.browser_kind.name())
+          } else {
+            String::new()
+          };
+          let _ = writeln!(out, "**{}**{meta}", c.name);
           for pg in &c.pages {
             let marker = if pg.active { " (active)" } else { "" };
             let _ = writeln!(out, "  Page {}{}: {} - {}", pg.index, marker, pg.url, pg.title);
@@ -214,6 +188,7 @@ impl McpServer {
         }
         Ok(self.ok_text(out))
       },
+      PageAction::Instances => Ok(self.ok_text(self.render_instances_inventory().await)),
       PageAction::CloseContext => {
         self
           .on_session(p.session.as_opt(), async |s| {
@@ -269,11 +244,281 @@ impl McpServer {
 }
 
 impl McpServer {
-  async fn check_navigation_policy(&self, url: &str) -> Result<(), ErrorData> {
+  pub(crate) async fn check_navigation_policy(&self, url: &str) -> Result<(), ErrorData> {
     if let Some(policy) = self.config.navigation_policy() {
       policy.check_url_async(url).await.map_err(Self::err)?;
     }
     Ok(())
+  }
+
+  async fn validate_connect_params(&self, p: &ConnectParams) -> Result<(), ErrorData> {
+    if self.config.strict_sandbox() {
+      if p.url.is_some() {
+        return Err(Self::err(
+          "connect(url=...) is disabled under strict sandbox mode to prevent SSRF and arbitrary debugger attachment.",
+        ));
+      }
+      if p.user_data_dir.is_some() {
+        return Err(Self::err(
+          "connect(user_data_dir=...) is disabled under strict sandbox mode to prevent arbitrary filesystem reads.",
+        ));
+      }
+      if p.auto_discover == Some(true) {
+        return Err(Self::err(
+          "connect(auto_discover=true) is disabled under strict sandbox mode to prevent attaching to host browsers.",
+        ));
+      }
+      if p.headless == Some(false) {
+        return Err(Self::err(
+          "connect(headless=false) is disabled under strict sandbox mode; headed browser windows are not allowed.",
+        ));
+      }
+      if p.annotate == Some(true) {
+        return Err(Self::err(
+          "connect(annotate=true) is disabled under strict sandbox mode.",
+        ));
+      }
+    }
+
+    if let Some(ref open_url) = p.open_url {
+      self.check_navigation_policy(open_url).await?;
+    }
+
+    if p.url.is_some() && (p.browser.is_some() || p.headless.is_some()) {
+      return Err(Self::err(
+        "`url` is for attaching to an external Chrome DevTools debugger and cannot be combined with `browser` or `headless`. \
+         Use `open_url` to launch or switch a browser and open a web page.",
+      ));
+    }
+
+    if p.headless == Some(true) && p.annotate == Some(true) {
+      return Err(Self::err("annotate: true requires a headed browser (headless: false)."));
+    }
+
+    Ok(())
+  }
+
+  async fn apply_connect_post_actions(
+    &self,
+    page: &Arc<ferridriver::Page>,
+    session: &str,
+    open_url: Option<&str>,
+    annotate: Option<bool>,
+  ) -> Result<Option<&'static str>, ErrorData> {
+    if let Some(target_url) = open_url {
+      page.goto(target_url).await.map_err(Self::err)?;
+    }
+    match annotate {
+      Some(true) => {
+        self.enable_annotate_mode_b(page, session, None).await?;
+        Ok(Some("Annotation HUD enabled (Alt+Shift+A)."))
+      },
+      Some(false) => {
+        page.disable_annotations().await;
+        Ok(Some("Annotation HUD disabled."))
+      },
+      None => Ok(None),
+    }
+  }
+
+  async fn connect_attach(
+    &self,
+    p: &ConnectParams,
+    session: &str,
+    instance: &str,
+  ) -> Result<CallToolResult, ErrorData> {
+    let header = if let Some(url) = p.url.as_deref() {
+      let page_count = {
+        let mut state = self.state.write().await;
+        let count = Box::pin(state.connect_to_url(instance, url)).await.map_err(|err| {
+          let lower = url.trim().to_ascii_lowercase();
+          if lower.starts_with("http://") || lower.starts_with("https://") {
+            Self::err(format!(
+              "{err}. Hint: `connect(url=...)` expects a Chrome DevTools debugger URL \
+               (ws://... or http://host:port/json/version). To open a web page, use \
+               `connect(open_url=...)` or `navigate(url=...)`."
+            ))
+          } else {
+            Self::err(err)
+          }
+        })?;
+        drop(state);
+        count
+      };
+      self.invalidate_instance(instance).await;
+      format!("Connected to browser at {url}. Found {page_count} existing page(s) in session '{session}'.")
+    } else {
+      let channel = p.channel.unwrap_or_default().as_str();
+      let page_count = {
+        let mut state = self.state.write().await;
+        let count = Box::pin(state.connect_auto(instance, channel, p.user_data_dir.as_deref()))
+          .await
+          .map_err(Self::err)?;
+        drop(state);
+        count
+      };
+      self.invalidate_instance(instance).await;
+      format!("Auto-connected to the {channel} browser. Found {page_count} existing page(s) in session '{session}'.")
+    };
+
+    let page = Box::pin(self.page(session)).await?;
+    let hud_note = self
+      .apply_connect_post_actions(&page, session, p.open_url.as_deref(), p.annotate)
+      .await?;
+    let (tabs, snap) = tokio::join!(self.tabs_section(session), self.snap(&page, session));
+    let hint = self.pending_annotations_hint(session);
+    let mut summary = header;
+    if let Some(note) = hud_note {
+      let _ = write!(summary, " {note}");
+    }
+    Ok(self.ok_text(format!("{summary}\n\n{tabs}{snap}{hint}")))
+  }
+
+  async fn connect_launch_or_switch(
+    &self,
+    p: &ConnectParams,
+    session: &str,
+    instance: &str,
+  ) -> Result<CallToolResult, ErrorData> {
+    if p.browser.is_none() && p.headless.is_none() && p.open_url.is_none() && p.annotate.is_none() {
+      return Err(Self::err(
+        "Provide debugger `url` or `auto_discover: true` to attach, or at least one of \
+         `browser`, `headless`, `open_url`, or `annotate` to launch or switch a browser session.",
+      ));
+    }
+
+    let live_headless = self.state.instance_is_headless(instance).await;
+    let live_kind = self.state.instance_browser_kind(instance).await;
+    let config_overrides = self.config.instance_overrides(instance).ok();
+
+    let headless = if let Some(explicit) = p.headless {
+      explicit
+    } else if p.annotate == Some(true) {
+      false
+    } else if let Some(h) = live_headless {
+      h
+    } else {
+      let default_headless = self.state.default_is_headless().await;
+      config_overrides
+        .as_ref()
+        .and_then(|ov| ov.headless)
+        .unwrap_or(default_headless)
+    };
+
+    let browser_kind = if let Some(choice) = p.browser {
+      BrowserKind::from(choice)
+    } else if let Some(kind) = live_kind {
+      kind
+    } else {
+      let default_kind = self.state.default_browser_kind().await;
+      config_overrides.as_ref().and_then(|ov| ov.kind).unwrap_or(default_kind)
+    };
+
+    if browser_kind == BrowserKind::Lightpanda && !headless {
+      return Err(Self::err("Lightpanda only supports headless mode (headless: true)."));
+    }
+    if p.annotate == Some(true) && browser_kind != BrowserKind::Chromium {
+      return Err(Self::err(format!(
+        "annotate: true requires headed Chromium, not {}.",
+        browser_kind.name()
+      )));
+    }
+    if p.annotate == Some(true) && headless {
+      return Err(Self::err("annotate: true requires a headed browser (headless: false)."));
+    }
+
+    let had_live = live_headless.is_some();
+    let req = LaunchInstanceRequest {
+      browser_kind: Some(browser_kind),
+      headless: Some(headless),
+      channel: p.channel.map(|c| c.as_str().to_string()),
+      user_data_dir: p.user_data_dir.clone(),
+      preserve_state: p.preserve_state.unwrap_or(true),
+      ..Default::default()
+    };
+    let outcome = self.launch_or_switch_browser(session, req).await?;
+
+    let page = Box::pin(self.page(session)).await?;
+    let hud_note = self
+      .apply_connect_post_actions(&page, session, p.open_url.as_deref(), p.annotate)
+      .await?;
+
+    let verb = if outcome.relaunched {
+      if had_live { "Switched" } else { "Launched" }
+    } else {
+      "Reused"
+    };
+    let mode = if outcome.info.headless { "headless" } else { "headed" };
+    let mut summary = format!(
+      "{verb} {} ({}, {mode}, gen={}) for session '{session}'.",
+      outcome.info.browser_kind.name(),
+      outcome.info.backend_kind.name(),
+      outcome.info.generation,
+    );
+    if outcome.storage_restored {
+      summary.push_str(" Storage state restored.");
+    }
+    if let Some(ref restored) = outcome.restored_url {
+      let _ = write!(summary, " Restored URL: {restored}.");
+    }
+    if let Some(note) = hud_note {
+      let _ = write!(summary, " {note}");
+    }
+    for warning in &outcome.warnings {
+      let _ = write!(summary, "\nWarning: {warning}");
+    }
+
+    let (tabs, snap) = tokio::join!(self.tabs_section(session), self.snap(&page, session));
+    let hint = self.pending_annotations_hint(session);
+    Ok(self.ok_text(format!("{summary}\n\n{tabs}{snap}{hint}")))
+  }
+
+  /// Zero-browser-launch inventory of all live browser instances, their engines,
+  /// headed/headless modes, active contexts/tabs, annotation HUD state, and
+  /// pending annotation counts.
+  async fn render_instances_inventory(&self) -> String {
+    let instances = self.state.list_instances().await;
+    let default_kind = self.state.default_browser_kind().await;
+    let default_headless = self.state.default_is_headless().await;
+    let contexts = {
+      let state = self.state.read().await;
+      state.list_contexts().await
+    };
+
+    let mut out = String::from("### Browser Instances\n");
+    if instances.is_empty() {
+      let mode = if default_headless { "headless" } else { "headed" };
+      let _ = writeln!(out, "No live browser instances.");
+      let _ = writeln!(out, "Default launch config: {} ({mode})", default_kind.name());
+      return out;
+    }
+
+    for inst in &instances {
+      let mode = if inst.headless { "headless" } else { "headed" };
+      let annotating = self.is_instance_annotating(&inst.instance).await;
+      let matching_contexts: Vec<_> = contexts.iter().filter(|c| c.instance == inst.instance).collect();
+      let pending_annotations: usize = matching_contexts
+        .iter()
+        .map(|c| self.state.pending_annotations_count(&c.name))
+        .sum();
+      let _ = writeln!(
+        out,
+        "- **{}** [browser={}, backend={}, mode={mode}, gen={}, alive={}, annotating={annotating}, pending_annotations={pending_annotations}]",
+        inst.instance,
+        inst.browser_kind.name(),
+        inst.backend_kind.name(),
+        inst.generation,
+        inst.alive,
+      );
+      for ctx in matching_contexts {
+        let _ = writeln!(out, "  - Context `{}` ({} tab(s)):", ctx.name, ctx.pages.len());
+        for pg in &ctx.pages {
+          let marker = if pg.active { " (active)" } else { "" };
+          let _ = writeln!(out, "    - Page {}{}: {} - {}", pg.index, marker, pg.url, pg.title);
+        }
+      }
+    }
+    out
   }
 }
 
@@ -286,7 +531,7 @@ mod tests {
   use ferridriver::state::ConnectMode;
   use rmcp::handler::server::wrapper::Parameters;
 
-  use crate::params::{ConnectParams, PageAction, PageParams, SessionParam};
+  use crate::params::{BrowserChoice, ConnectParams, PageAction, PageParams, SessionParam};
   use crate::server::{McpServer, McpServerConfig};
 
   struct StrictSandboxConfig;
@@ -298,16 +543,13 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn connect_rejects_arbitrary_url_and_user_data_dir_under_strict_sandbox() {
+  async fn connect_rejects_disallowed_options_under_strict_sandbox() {
     let server = McpServer::with_config(ConnectMode::Launch, BackendKind::CdpPipe, Arc::new(StrictSandboxConfig));
 
     let err_url = server
       .connect(Parameters(ConnectParams {
         url: Some("http://127.0.0.1:9222".to_owned()),
-        auto_discover: None,
-        channel: None,
-        user_data_dir: None,
-        session: SessionParam::default(),
+        ..Default::default()
       }))
       .await
       .expect_err("connect(url) must fail under strict sandbox");
@@ -315,15 +557,48 @@ mod tests {
 
     let err_dir = server
       .connect(Parameters(ConnectParams {
-        url: None,
         auto_discover: Some(true),
-        channel: None,
         user_data_dir: Some("/etc".to_owned()),
-        session: SessionParam::default(),
+        ..Default::default()
       }))
       .await
       .expect_err("connect(user_data_dir) must fail under strict sandbox");
     assert!(err_dir.message.contains("strict sandbox"), "{}", err_dir.message);
+
+    let err_discover = server
+      .connect(Parameters(ConnectParams {
+        auto_discover: Some(true),
+        ..Default::default()
+      }))
+      .await
+      .expect_err("connect(auto_discover=true) must fail under strict sandbox");
+    assert!(
+      err_discover.message.contains("strict sandbox"),
+      "{}",
+      err_discover.message
+    );
+
+    let err_headed = server
+      .connect(Parameters(ConnectParams {
+        headless: Some(false),
+        ..Default::default()
+      }))
+      .await
+      .expect_err("connect(headless=false) must fail under strict sandbox");
+    assert!(err_headed.message.contains("strict sandbox"), "{}", err_headed.message);
+
+    let err_annotate = server
+      .connect(Parameters(ConnectParams {
+        annotate: Some(true),
+        ..Default::default()
+      }))
+      .await
+      .expect_err("connect(annotate=true) must fail under strict sandbox");
+    assert!(
+      err_annotate.message.contains("strict sandbox"),
+      "{}",
+      err_annotate.message
+    );
 
     let router = McpServer::tool_router();
     let connect_tool = router.get("connect").expect("connect tool registered");
@@ -332,6 +607,120 @@ mod tests {
       None,
       "connect must not claim idempotent_hint"
     );
+  }
+
+  #[tokio::test]
+  async fn connect_rejects_ambiguous_and_contradictory_combinations_fast() {
+    let server = McpServer::new_headless(ConnectMode::Launch, BackendKind::CdpPipe, true);
+
+    let err_disambig = server
+      .connect(Parameters(ConnectParams {
+        url: Some("ws://127.0.0.1:9222/devtools/browser/abc".to_owned()),
+        headless: Some(false),
+        ..Default::default()
+      }))
+      .await
+      .expect_err("connect(url + headless) must fail with disambiguation error");
+    assert!(
+      err_disambig.message.contains("open_url"),
+      "expected open_url hint in disambiguation error: {}",
+      err_disambig.message
+    );
+
+    let err_headless_annotate = server
+      .connect(Parameters(ConnectParams {
+        headless: Some(true),
+        annotate: Some(true),
+        ..Default::default()
+      }))
+      .await
+      .expect_err("connect(headless=true, annotate=true) must fail fast");
+    assert!(
+      err_headless_annotate.message.contains("headed"),
+      "{}",
+      err_headless_annotate.message
+    );
+
+    let err_lightpanda_headed = server
+      .connect(Parameters(ConnectParams {
+        browser: Some(BrowserChoice::Lightpanda),
+        headless: Some(false),
+        ..Default::default()
+      }))
+      .await
+      .expect_err("connect(lightpanda, headless=false) must fail fast");
+    assert!(
+      err_lightpanda_headed.message.contains("Lightpanda"),
+      "{}",
+      err_lightpanda_headed.message
+    );
+
+    let err_firefox_annotate = server
+      .connect(Parameters(ConnectParams {
+        browser: Some(BrowserChoice::Firefox),
+        annotate: Some(true),
+        ..Default::default()
+      }))
+      .await
+      .expect_err("connect(firefox, annotate=true) must fail fast");
+    assert!(
+      err_firefox_annotate.message.contains("Chromium"),
+      "{}",
+      err_firefox_annotate.message
+    );
+
+    let err_empty = server
+      .connect(Parameters(ConnectParams::default()))
+      .await
+      .expect_err("connect with no fields must fail with usage error");
+    assert!(err_empty.message.contains("open_url"), "{}", err_empty.message);
+  }
+
+  #[tokio::test]
+  async fn page_instances_succeeds_browserlessly_with_default_launch_config() {
+    let server = McpServer::new_headless(ConnectMode::Launch, BackendKind::CdpPipe, true);
+    let res = server
+      .page_manage(Parameters(PageParams {
+        action: PageAction::Instances,
+        url: None,
+        page_index: None,
+        session: SessionParam::default(),
+      }))
+      .await
+      .expect("page(instances) must succeed without launching Chrome");
+    assert_eq!(res.is_error, Some(false));
+    let rendered = format!("{res:?}");
+    assert!(rendered.contains("No live browser instances"), "{rendered}");
+    assert!(rendered.contains("chromium (headless)"), "{rendered}");
+  }
+
+  #[test]
+  fn connect_params_deserialize_legacy_and_runtime_switch_fields() -> Result<(), serde_json::Error> {
+    let legacy: ConnectParams = serde_json::from_value(serde_json::json!({
+      "url": "ws://127.0.0.1:9222/devtools/browser/1"
+    }))?;
+    assert_eq!(legacy.url.as_deref(), Some("ws://127.0.0.1:9222/devtools/browser/1"));
+    assert!(legacy.browser.is_none());
+    assert!(legacy.headless.is_none());
+    assert!(legacy.open_url.is_none());
+    assert!(legacy.preserve_state.is_none());
+    assert!(legacy.annotate.is_none());
+
+    let switch: ConnectParams = serde_json::from_value(serde_json::json!({
+      "browser": "firefox",
+      "headless": false,
+      "open_url": "https://example.com",
+      "preserve_state": false,
+      "annotate": true,
+      "session": "staging:admin"
+    }))?;
+    assert_eq!(switch.browser, Some(BrowserChoice::Firefox));
+    assert_eq!(switch.headless, Some(false));
+    assert_eq!(switch.open_url.as_deref(), Some("https://example.com"));
+    assert_eq!(switch.preserve_state, Some(false));
+    assert_eq!(switch.annotate, Some(true));
+    assert_eq!(switch.session.session.as_deref(), Some("staging:admin"));
+    Ok(())
   }
 
   struct PolicyConfig {
@@ -369,6 +758,19 @@ mod tests {
       err_private.message.contains("blocked by policy"),
       "{}",
       err_private.message
+    );
+
+    let err_connect_open_url = server
+      .connect(Parameters(ConnectParams {
+        open_url: Some("http://169.254.169.254/latest/meta-data/".to_owned()),
+        ..Default::default()
+      }))
+      .await
+      .expect_err("connect(open_url) blocked by navigation_policy must fail before browser launch");
+    assert!(
+      err_connect_open_url.message.contains("blocked by policy"),
+      "{}",
+      err_connect_open_url.message
     );
 
     let err_denied = server

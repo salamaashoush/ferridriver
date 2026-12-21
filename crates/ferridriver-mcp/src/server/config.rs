@@ -251,12 +251,13 @@ pub trait McpServerConfig: Send + Sync + 'static {
     false
   }
 
-  /// Whether the opt-in interactive `annotate` MCP tool is enabled (`--annotate`
-  /// or `[mcp] annotate = true`).
+  /// Whether the interactive `annotate` MCP tool is enabled (`--annotate` /
+  /// `--no-annotate` or `[mcp] annotate = true|false`).
   ///
-  /// Default: `false` so headless MCP sessions retain the lean 14-tool schema.
+  /// Default: `!self.strict_sandbox()` (enabled in standard mode = 15 tools;
+  /// disabled in strict sandbox = 14 tools).
   fn annotate(&self) -> bool {
-    false
+    !self.strict_sandbox()
   }
 }
 
@@ -289,15 +290,17 @@ Every tool accepts `session` (`'instance:context'`, default `'default'`). Instan
 browser process/env; context isolates cookies/storage. `vars` persist per session across \
 `run_script` calls.\n\
 Refs (`eN`) expire on DOM mutation or navigation — prefer locators (`page.getByRole`, \
-`page.locator`) in scripts. Manage tabs, contexts, and browsers with `page` (`list`, `select`, \
+`page.locator`) in scripts. Manage tabs, contexts, and browsers with `page` (`list`, `instances`, `select`, \
 `new`, `close`, `back`, `forward`, `reload`, `close_context`, `close_instance`, `close_browser`). \
+Switch browsers or headed/headless mode at runtime via `connect`, inspect live instances with \
+`page(action='instances')`, and use `annotate` for live visual feedback (see `ferridriver://docs/annotate`). \
 Newly opened tabs appear under `### Open tabs` and stay unfocused until selected.\n\
 \n\
 == SAFETY & DOCS ==\n\
 Pass caller-controlled data via `run_script` `args`, never interpolated into `source`. Filesystem, \
 subprocess, and env access follow the active sandbox profile.\n\
 On-demand reference guides (MCP Resources, zero browser launch): `ferridriver://docs/scripting`, \
-`ferridriver://docs/ferrimock`, and `ferridriver://docs/bdd-steps`.";
+`ferridriver://docs/ferrimock`, `ferridriver://docs/bdd-steps`, and `ferridriver://docs/annotate`.";
 
 /// Default config for standalone ferridriver (no customization).
 pub struct DefaultConfig;

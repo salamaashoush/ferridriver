@@ -1,18 +1,18 @@
-//! Opt-in `annotate` MCP tool for live visual UI annotation (`collect`, `enable`,
-//! `disable`, `verify`, `clear`).
+//! Interactive `annotate` MCP tool for live visual UI annotation (`collect`,
+//! `enable`, `disable`, `verify`, `clear`).
 //!
-//! Deliberately NOT part of `McpServer::tool_router()` or `list_browser_tools()`
-//! so default headless MCP sessions keep the exact 14-tool schema under 36,000 B.
-//! Advertised and routed dynamically by `server/handler.rs` only when
-//! `server.annotate_enabled()` is `true` (`--annotate` or `[mcp] annotate = true`).
+//! Deliberately kept outside the static 14-tool `McpServer::tool_router()` so
+//! strict sandbox / `--no-annotate` sessions keep a 14-tool schema while
+//! standard mode advertises 15 tools (static per startup, never mutated mid-session).
 
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
-use ferridriver::annotate::{AnnotateOptions, PinVerifyStatus, VerifyOptions, VerifyReport};
+use ferridriver::annotate::{PinVerifyStatus, VerifyOptions, VerifyReport};
+use ferridriver::options::BrowserKind;
+use ferridriver::state::LaunchInstanceRequest;
 use rmcp::{
   ErrorData, RoleServer,
   model::{CallToolResult, ContentBlock, ProgressToken, Resource, Tool, ToolAnnotations},
@@ -25,7 +25,7 @@ use crate::params::SessionParam;
 use crate::server::{McpServer, sess};
 use crate::tools::diagnostics::format_annotation_batch_for_mcp;
 
-/// Wire name of the opt-in interactive annotation tool.
+/// Wire name of the interactive annotation tool.
 pub const ANNOTATE_TOOL_NAME: &str = "annotate";
 
 const DEFAULT_COLLECT_TIMEOUT_MS: u64 = 120_000;
@@ -33,27 +33,33 @@ const MIN_COLLECT_TIMEOUT_MS: u64 = 5_000;
 const MAX_COLLECT_TIMEOUT_MS: u64 = 300_000;
 const HEARTBEAT_INTERVAL_SECS: u64 = 5;
 
-/// Workflow actions supported by the opt-in `annotate` tool.
+// Workflow actions supported by the `annotate` tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AnnotateAction {
-  /// Open the HUD and wait for the human to place pins and submit a batch.
+  // Open the HUD and wait for the human to place pins and submit a batch.
   Collect,
-  /// Enable the always-on toggleable floating HUD (`Alt+Shift+A`) on the active page.
+  // Enable the always-on toggleable floating HUD (`Alt+Shift+A`) on the active page.
   Enable,
-  /// Disable the always-on floating HUD on the active page.
+  // Disable the always-on floating HUD on the active page.
   Disable,
-  /// Run closed-loop verification against a queued batch after code edits.
+  // Run closed-loop verification against a queued batch after code edits.
   Verify,
-  /// Dismiss one batch (`batch_id`) or clear all queued batches for the session.
+  // Dismiss one batch (`batch_id`) or clear all queued batches for the session.
   Clear,
 }
 
-/// Input parameters for the opt-in `annotate` MCP tool.
+// Input parameters for the interactive `annotate` MCP tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct AnnotateToolParams {
   #[schemars(description = "Annotation workflow action.")]
   pub action: AnnotateAction,
+  #[schemars(description = "Optional web page URL (http/https) to open before collecting/enabling annotations.")]
+  #[serde(default)]
+  pub url: Option<String>,
+  #[schemars(description = "Auto-launch or promote this session to headed Chromium when headless (default: true).")]
+  #[serde(default)]
+  pub launch_headed: Option<bool>,
   #[schemars(description = "Optional banner prompt shown in the HUD during collect/enable.")]
   #[serde(default)]
   pub prompt: Option<String>,
@@ -198,37 +204,52 @@ fn format_verify_report_markdown(report: &VerifyReport) -> String {
 }
 
 impl McpServer {
-  /// Ensure the session targets a headed browser window for interactive visual
-  /// annotation. If headless (or not yet launched with a headless default),
-  /// automatically bridge to a live loopback discovery descriptor written by
-  /// `ferridriver annotate <url>` when not under strict sandbox mode.
-  async fn ensure_headed_for_annotate(&self, session: &str) -> Result<(), ErrorData> {
+  /// Ensure the session targets a headed Chromium window for interactive visual
+  /// annotation:
+  /// 1. Under `strict_sandbox()`, reject headed launch & skip discovery descriptor.
+  /// 2. If `url` is provided, enforce `navigation_policy` before any launch/attach.
+  /// 3. Run `instance_health` off-thread FIRST (`MCP-06`: never attach to a local
+  ///    `annotate-active.json` window when the target instance is blocked/unmapped).
+  /// 4. If already live, alive, headed, and Chromium: reuse it.
+  /// 5. Else if not yet live and a loopback `annotate-active.json` exists: auto-attach.
+  /// 6. Else if `launch_headed` (default `true`): auto-launch or promote to headed
+  ///    Chromium while preserving cookies, localStorage, and current URL.
+  /// 7. Else fail fast with actionable instructions.
+  async fn ensure_headed_for_annotate(
+    &self,
+    session: &str,
+    url: Option<&str>,
+    launch_headed: bool,
+  ) -> Result<(), ErrorData> {
+    if self.config.strict_sandbox() {
+      return Err(Self::err(
+        "Interactive visual annotation requires a headed browser and is disabled under strict sandbox mode.",
+      ));
+    }
+
+    if let Some(target_url) = url {
+      self.check_navigation_policy(target_url).await?;
+    }
+
     let key = self.state.session_key(session).await;
     let instance_name = key.instance.to_string();
+    self.check_instance_health(&instance_name).await?;
 
-    let is_headless = if let Some(headless) = self.state.instance_is_headless(&instance_name).await {
-      headless
-    } else {
-      let default_headless = self.state.default_is_headless().await;
-      self
-        .config
-        .instance_overrides(&instance_name)
-        .ok()
-        .and_then(|ov| ov.headless)
-        .unwrap_or(default_headless)
-    };
-
-    if !is_headless {
+    let live_info = self.state.instance_info(&instance_name).await;
+    if let Some(ref info) = live_info
+      && info.alive
+      && !info.headless
+      && info.browser_kind == BrowserKind::Chromium
+    {
       return Ok(());
     }
 
-    if !self.config.strict_sandbox()
+    if live_info.is_none()
       && let Some(desc) = ferridriver::annotate::read_live_discovery_descriptor()
     {
       match self.state.connect_to_url(&instance_name, &desc.ws_endpoint).await {
         Ok(_) => {
-          self.invalidate_context(session);
-          self.state.clear_diagnostics(session);
+          self.invalidate_instance(&instance_name).await;
           tracing::info!(
             session = %session,
             instance = %instance_name,
@@ -240,38 +261,33 @@ impl McpServer {
         Err(err) => {
           return Err(Self::err(format!(
             "Failed to auto-bridge to discovered headed browser at {}: {err}. \
-             Run `ferridriver annotate <url>` to launch a fresh headed window, or start MCP with `--headed --annotate`.",
+             Run `ferridriver annotate <url>` to launch a fresh headed window, or call \
+             `connect(browser: \"chromium\", headless: false, annotate: true)`.",
             desc.ws_endpoint
           )));
         },
       }
     }
 
+    if launch_headed {
+      let req = LaunchInstanceRequest {
+        browser_kind: Some(BrowserKind::Chromium),
+        headless: Some(false),
+        preserve_state: true,
+        ..Default::default()
+      };
+      let _outcome = self.launch_or_switch_browser(session, req).await?;
+      return Ok(());
+    }
+
     Err(Self::err(
-      "Visual annotation requires a headed Chromium window, but this session is headless. \
-       Run `ferridriver annotate <url>` in a terminal (auto-discovered by MCP in standard mode), \
-       or start the MCP server with `--headed --annotate`.",
+      "Visual annotation requires a headed Chromium window, but this session is headless (or non-Chromium) \
+       and `launch_headed` is false. Omit `launch_headed` (defaults to true), call \
+       `connect(browser: \"chromium\", headless: false)`, or run `ferridriver annotate <url>`.",
     ))
   }
 
-  fn build_annotate_options(&self, prompt: Option<String>, timeout_ms: u64) -> AnnotateOptions {
-    let workspace_root = if self.config.strict_sandbox() {
-      None
-    } else {
-      std::env::current_dir().ok()
-    };
-    let artifact_dir = self.artifacts_dir.as_ref().map(|d| d.root().to_path_buf());
-    AnnotateOptions {
-      prompt,
-      timeout_ms,
-      workspace_root,
-      artifact_dir,
-      resolve_sources: true,
-      include_causal_context: true,
-    }
-  }
-
-  /// Dispatch the opt-in `annotate` tool.
+  /// Dispatch the interactive `annotate` tool.
   pub(crate) async fn call_annotate_tool(
     &self,
     p: AnnotateToolParams,
@@ -303,11 +319,16 @@ impl McpServer {
       .unwrap_or(DEFAULT_COLLECT_TIMEOUT_MS)
       .clamp(MIN_COLLECT_TIMEOUT_MS, MAX_COLLECT_TIMEOUT_MS);
 
-    // Phase 1 (briefly holds session_guard): ensure headed/bridge, resolve page, activate HUD.
+    // Phase 1 (briefly holds session_guard): ensure headed/bridge, resolve page, optionally navigate, activate HUD.
     let (page, collect_session) = {
       let _guard = self.session_guard(&s).await;
-      self.ensure_headed_for_annotate(&s).await?;
+      self
+        .ensure_headed_for_annotate(&s, p.url.as_deref(), p.launch_headed.unwrap_or(true))
+        .await?;
       let page = Box::pin(self.page(&s)).await?;
+      if let Some(ref target_url) = p.url {
+        page.goto(target_url).await.map_err(Self::err)?;
+      }
       let opts = self.build_annotate_options(p.prompt.clone(), timeout_ms);
       let collect_session = page.begin_annotate_collect(opts).await.map_err(Self::err)?;
       (page, collect_session)
@@ -397,19 +418,14 @@ impl McpServer {
   async fn annotate_enable(&self, p: AnnotateToolParams) -> Result<CallToolResult, ErrorData> {
     let s = sess(p.session.as_opt()).to_string();
     let _guard = self.session_guard(&s).await;
-    self.ensure_headed_for_annotate(&s).await?;
+    self
+      .ensure_headed_for_annotate(&s, p.url.as_deref(), p.launch_headed.unwrap_or(true))
+      .await?;
     let page = Box::pin(self.page(&s)).await?;
-    let opts = self.build_annotate_options(p.prompt, DEFAULT_COLLECT_TIMEOUT_MS);
-    let store = self.annotation_store(&s);
-    let state = self.state.clone();
-    let resource_uri = format!("browser://session/{s}/annotations");
-    let on_batch: ferridriver::annotate::BatchNotifyFn = Arc::new(move |_batch| {
-      state.publish_resource_updated(&resource_uri);
-    });
-    page
-      .enable_annotations(opts, Some(store), Some(on_batch))
-      .await
-      .map_err(Self::err)?;
+    if let Some(ref target_url) = p.url {
+      page.goto(target_url).await.map_err(Self::err)?;
+    }
+    self.enable_annotate_mode_b(&page, &s, p.prompt).await?;
 
     Ok(self.ok_text(format!(
       "Always-on visual annotation HUD enabled for session '{s}'. Toggle with Alt+Shift+A; \
@@ -491,8 +507,15 @@ impl McpServer {
 
 #[cfg(test)]
 mod tests {
-  use super::*;
+  use std::sync::Arc;
+
+  use ferridriver::backend::BackendKind;
+  use ferridriver::navigation_policy::NavigationPolicy;
+  use ferridriver::state::ConnectMode;
   use serde_json::json;
+
+  use super::*;
+  use crate::server::McpServerConfig;
 
   #[test]
   fn annotate_tool_definition_has_expected_annotations_and_concise_schema() {
@@ -510,6 +533,8 @@ mod tests {
       .expect("annotate schema properties");
     for field in [
       "action",
+      "url",
+      "launch_headed",
       "prompt",
       "batch_id",
       "timeout_ms",
@@ -521,7 +546,7 @@ mod tests {
     }
 
     let wire = serde_json::to_string(&tool).expect("serialize annotate tool");
-    assert!(wire.len() < 2_400, "annotate tool schema too large: {} B", wire.len());
+    assert!(wire.len() < 2_600, "annotate tool schema too large: {} B", wire.len());
   }
 
   #[test]
@@ -535,7 +560,86 @@ mod tests {
     ] {
       let parsed: AnnotateToolParams = serde_json::from_value(json!({ "action": wire }))?;
       assert_eq!(parsed.action, expected);
+      assert!(parsed.url.is_none());
+      assert!(parsed.launch_headed.is_none());
     }
+
+    let with_opts: AnnotateToolParams = serde_json::from_value(json!({
+      "action": "collect",
+      "url": "http://localhost:3000/dashboard",
+      "launch_headed": false
+    }))?;
+    assert_eq!(with_opts.url.as_deref(), Some("http://localhost:3000/dashboard"));
+    assert_eq!(with_opts.launch_headed, Some(false));
     Ok(())
+  }
+
+  struct StrictAnnotateConfig;
+  impl McpServerConfig for StrictAnnotateConfig {
+    fn strict_sandbox(&self) -> bool {
+      true
+    }
+  }
+
+  struct HealthBlockedAnnotateConfig {
+    policy: Option<NavigationPolicy>,
+  }
+  impl McpServerConfig for HealthBlockedAnnotateConfig {
+    fn navigation_policy(&self) -> Option<NavigationPolicy> {
+      self.policy.clone()
+    }
+
+    fn instance_health(&self, instance: &str) -> Result<(), String> {
+      Err(format!("instance '{instance}' blocked by test health check"))
+    }
+  }
+
+  #[tokio::test]
+  async fn ensure_headed_for_annotate_enforces_sandbox_policy_and_health_first() {
+    let strict_server = McpServer::with_options(
+      ConnectMode::Launch,
+      BackendKind::CdpPipe,
+      true,
+      Arc::new(StrictAnnotateConfig),
+    );
+    let strict_err = strict_server
+      .ensure_headed_for_annotate("default", None, true)
+      .await
+      .expect_err("strict sandbox must reject headed annotate");
+    assert!(strict_err.message.contains("strict sandbox"), "{}", strict_err.message);
+
+    let policy_server = McpServer::with_options(
+      ConnectMode::Launch,
+      BackendKind::CdpPipe,
+      true,
+      Arc::new(HealthBlockedAnnotateConfig {
+        policy: Some(NavigationPolicy {
+          allow_navigate: vec!["example.com".to_owned()],
+          deny_navigate: Vec::new(),
+          block_private_networks: true,
+          allow_schemes: vec!["http".to_owned(), "https".to_owned()],
+        }),
+      }),
+    );
+
+    let policy_err = policy_server
+      .ensure_headed_for_annotate("default", Some("http://169.254.169.254/meta"), true)
+      .await
+      .expect_err("blocked URL must fail before health/launch/discovery");
+    assert!(
+      policy_err.message.contains("blocked by policy"),
+      "{}",
+      policy_err.message
+    );
+
+    let health_err = policy_server
+      .ensure_headed_for_annotate("default", Some("https://example.com"), true)
+      .await
+      .expect_err("instance_health must run before discovery descriptor or launch");
+    assert!(
+      health_err.message.contains("blocked by test health check"),
+      "{}",
+      health_err.message
+    );
   }
 }
