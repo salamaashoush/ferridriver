@@ -211,21 +211,24 @@ async fn start_server(config: &crate::config::WebServerConfig) -> ferridriver::e
       "webServer config must have either 'command' or 'staticDir'",
     )
   })?;
-  let url = config.url.as_deref().ok_or_else(|| {
-    ferridriver::FerriError::invalid_argument(
-      "webServer.url",
-      format!("webServer command requires 'url' to wait for: {command}"),
-    )
-  })?;
+  let ready = Readiness::of(config, command)?;
+  let url = &ready.url;
   let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(config.timeout);
   let client = build_probe_client(config.ignore_https_errors);
-  if config.reuse_existing_server
-    && tokio::time::timeout_at(deadline, http_probe_with_client(&client, url))
-      .await
-      .map_err(|_| readiness_timeout(url, config.timeout, &name))?
+  if tokio::time::timeout_at(deadline, ready.probe(&client))
+    .await
+    .map_err(|_| readiness_timeout(url, config.timeout, &name))?
   {
+    if !config.reuse_existing_server {
+      return Err(ferridriver::FerriError::invalid_argument(
+        "webServer",
+        format!(
+          "{url} is already used, make sure that nothing is running on the port/url or set reuseExistingServer: true"
+        ),
+      ));
+    }
     tracing::info!(name = %name, "[{name}] Reusing existing server at {url}");
-    return Ok(RunningServer::Reused { url: url.to_string() });
+    return Ok(RunningServer::Reused { url: url.clone() });
   }
   let output = OutputPolicy {
     name: name.clone(),
@@ -233,7 +236,7 @@ async fn start_server(config: &crate::config::WebServerConfig) -> ferridriver::e
     stderr: config.stderr.as_deref() != Some("ignore"),
   };
   let (mut child, tail) = spawn_command(command, config.cwd.as_deref().unwrap_or("."), &config.env, &output)?;
-  let ready = tokio::select! {
+  let outcome = tokio::select! {
     biased;
     status = child.wait() => {
       let status = status?;
@@ -243,16 +246,16 @@ async fn start_server(config: &crate::config::WebServerConfig) -> ferridriver::e
       let _ = tokio::time::timeout(std::time::Duration::from_secs(1), tail.finished()).await;
       Err(ferridriver::FerriError::backend(exit_message(&name, status, &tail.lines())))
     },
-    result = wait_for_url(&client, url, deadline, config.timeout, &name) => result,
+    result = wait_until_ready(&client, &ready, deadline, config.timeout, &name) => result,
   };
-  if let Err(error) = ready {
+  if let Err(error) = outcome {
     stop_child(&mut child, &name, config.graceful_shutdown.as_ref()).await;
     return Err(error);
   }
   tracing::info!(name = %name, "[{name}] Dev server ready at {url} (command: {command})");
   Ok(RunningServer::Command(Box::new(CommandEntry {
     child,
-    url: url.to_string(),
+    url: url.clone(),
     name,
     graceful: config.graceful_shutdown.clone(),
   })))
@@ -632,10 +635,51 @@ async fn tcp_http_probe(parsed: &url::Url) -> Option<u16> {
   line.split_ascii_whitespace().nth(1)?.parse::<u16>().ok()
 }
 
-/// Wait for a URL to become reachable with logarithmic backoff (matching Playwright).
-async fn wait_for_url(
+/// What tells that a server is up.
+struct Readiness {
+  url: String,
+  /// Only `port` was given: anything listening on it will do, whatever it speaks.
+  port: Option<u16>,
+}
+
+impl Readiness {
+  fn of(config: &crate::config::WebServerConfig, command: &str) -> ferridriver::error::Result<Self> {
+    match (&config.url, config.port) {
+      (Some(_), 1..) => Err(ferridriver::FerriError::invalid_argument(
+        "webServer",
+        "either 'port' or 'url' should be specified, not both",
+      )),
+      (Some(url), 0) => Ok(Self {
+        url: url.clone(),
+        port: None,
+      }),
+      (None, 0) => Err(ferridriver::FerriError::invalid_argument(
+        "webServer",
+        format!("a command needs a 'url' or a 'port' to wait for: {command}"),
+      )),
+      (None, port) => Ok(Self {
+        url: format!("http://localhost:{port}"),
+        port: Some(port),
+      }),
+    }
+  }
+
+  async fn probe(&self, client: &ProbeClient) -> bool {
+    let Some(port) = self.port else {
+      return http_probe_with_client(client, &self.url).await;
+    };
+    let (v4, v6) = tokio::join!(
+      tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)),
+      tokio::net::TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)),
+    );
+    v4.is_ok() || v6.is_ok()
+  }
+}
+
+/// Wait for a server to become reachable with logarithmic backoff (matching Playwright).
+async fn wait_until_ready(
   client: &ProbeClient,
-  url: &str,
+  ready: &Readiness,
   deadline: tokio::time::Instant,
   timeout_ms: u64,
   name: &str,
@@ -644,7 +688,7 @@ async fn wait_for_url(
     // Logarithmic backoff: 100ms, 250ms, 500ms, then 1000ms thereafter.
     let mut delays = [100u64, 250, 500].iter().copied();
     loop {
-      if http_probe_with_client(client, url).await {
+      if ready.probe(client).await {
         return;
       }
       let delay = delays.next().unwrap_or(1000);
@@ -652,7 +696,7 @@ async fn wait_for_url(
     }
   })
   .await
-  .map_err(|_| readiness_timeout(url, timeout_ms, name))
+  .map_err(|_| readiness_timeout(&ready.url, timeout_ms, name))
 }
 
 fn readiness_timeout(url: &str, timeout_ms: u64, name: &str) -> ferridriver::FerriError {

@@ -1035,14 +1035,26 @@ impl Out {
 
   /// Write without a trailing newline (progress glyphs, status lines).
   pub fn write_raw(&self, text: &str) {
+    self.write_to(false, text);
+  }
+
+  /// Pass on what a test printed, on the stream it printed it to.
+  pub fn write_test_output(&self, output: &super::TestOutputEvent) {
+    if output.text.ends_with('\n') {
+      self.write_to(output.stderr, &output.text);
+    } else {
+      self.write_to(output.stderr, &format!("{}\n", output.text));
+    }
+  }
+
+  fn write_to(&self, stderr: bool, text: &str) {
+    fn send(mut stream: impl std::io::Write, text: &str) {
+      let _ = stream.write_all(text.as_bytes());
+      let _ = stream.flush();
+    }
     match self {
-      Self::Stdout => {
-        use std::io::Write;
-        let stdout = std::io::stdout();
-        let mut lock = stdout.lock();
-        let _ = lock.write_all(text.as_bytes());
-        let _ = lock.flush();
-      },
+      Self::Stdout if stderr => send(std::io::stderr().lock(), text),
+      Self::Stdout => send(std::io::stdout().lock(), text),
       Self::Buffer(held) => {
         if let Ok(mut held) = held.lock() {
           held.push_str(text);

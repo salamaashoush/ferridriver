@@ -1,9 +1,9 @@
 //! Pointer action primitives: click, hover, drag step, tap, and hit-target interception.
 
 use super::{
-  ClickPrep, click_prep, click_prep_with_states, cross_origin_frame_offset, pause_for_change, pointer_retry,
-  scroll_alignment,
+  ClickPrep, click_prep, click_prep_with_states, input_offset, pause_for_change, pointer_retry, scroll_alignment,
 };
+use crate::backend::SCROLL_INTO_VIEW_IF_NEEDED;
 use crate::backend::{AnyElement, AnyPage};
 use crate::error::{FerriError, Result};
 
@@ -34,22 +34,14 @@ pub async fn resolve_click_point(
     None => "null".to_string(),
   };
   let alignment_js = alignment.unwrap_or("null");
-  // Prefer the non-standard Chromium/WebKit `scrollIntoViewIfNeeded` —
-  // a single native call that measures viewport + scroll in one step.
-  // Fall back to the W3C `scrollIntoView({block:'center'})` on Firefox
-  // (BiDi), which lacks the non-standard variant. Both paths are
-  // genuine implementations; this is feature detection for the
-  // best-available primitive, not a workaround.
   let js = format!(
     "function() {{ \
       var align = {alignment_js}; \
       if (!{scroll}) {{ \
       }} else if (align) {{ \
         this.scrollIntoView(Object.assign({{ behavior: 'instant' }}, align)); \
-      }} else if (typeof this.scrollIntoViewIfNeeded === 'function') {{ \
-        this.scrollIntoViewIfNeeded(); \
       }} else {{ \
-        this.scrollIntoView({{ block: 'center', inline: 'center' }}); \
+        ({SCROLL_INTO_VIEW_IF_NEEDED})(this); \
       }} \
       var r = this.getBoundingClientRect(); \
       var pos = {position_js}; \
@@ -249,7 +241,7 @@ pub async fn click_with_opts(element: &AnyElement, page: &AnyPage, opts: &crate:
     let dispatch = if opts.is_trial() {
       Ok(())
     } else {
-      let (dx, dy) = cross_origin_frame_offset().await?;
+      let (dx, dy) = input_offset(page).await?;
       page.click_at_with(x + dx, y + dy, &args).await
     };
     let dispatch = dispatch.and(restore_modifiers(page, restore).await);
@@ -435,7 +427,7 @@ pub async fn hover_with_opts(element: &AnyElement, page: &AnyPage, opts: &crate:
   let result: Result<()> = if opts.is_trial() {
     Ok(())
   } else {
-    match cross_origin_frame_offset().await {
+    match input_offset(page).await {
       Ok((dx, dy)) => {
         page
           .hover_at_with(x + dx, y + dy, &crate::backend::BackendHoverArgs { steps: 1 })
@@ -535,7 +527,7 @@ pub(crate) async fn drag_step(
   if trial {
     return Ok((x, y));
   }
-  let (dx, dy) = cross_origin_frame_offset().await?;
+  let (dx, dy) = input_offset(page).await?;
   let (px, py) = (x + dx, y + dy);
   let result = match step {
     DragStep::Press => match page.move_mouse(px, py).await {
@@ -635,7 +627,7 @@ pub async fn tap_with_opts(element: &AnyElement, page: &AnyPage, opts: &crate::o
   let result: Result<()> = if opts.is_trial() {
     Ok(())
   } else {
-    match cross_origin_frame_offset().await {
+    match input_offset(page).await {
       Ok((dx, dy)) => page.tap_at_with(x + dx, y + dy).await,
       Err(error) => Err(error),
     }

@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
-ferridriver.workspace = true
+ferridriver = { workspace = true, features = ["mock"] }
 ferrimock = { workspace = true, features = ["spec"] }
 ferrimock-verify.workspace = true
 serde.workspace = true

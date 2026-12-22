@@ -16,6 +16,7 @@ mod binding;
 pub mod cdp;
 mod media;
 mod popups;
+mod scroll;
 pub(crate) mod shared_page;
 mod types;
 pub mod w3c_input;
@@ -45,6 +46,7 @@ pub(crate) use binding::{PageBinding, binding_settle_js};
 pub(crate) use media::{DEFAULT_COLOR_SCHEME, SharedMediaEmulation};
 pub use popups::PopupInfo;
 pub(crate) use popups::{BarrierPasses, CreateLedger, PopupClaim, PopupTaps, PopupWatch, PopupsInFlight, push_popup};
+pub(crate) use scroll::SCROLL_INTO_VIEW_IF_NEEDED;
 #[cfg(test)]
 pub(crate) use types::EMPTY_PARAMS;
 pub use types::{
@@ -52,4 +54,4 @@ pub use types::{
   CompiledCookieFilter, CookieData, FrameInfo, ImageFormat, MetricData, NavLifecycle, PageBackref, Protocol, SameSite,
   ScreenshotCapture, ScreenshotScale, SetCookieParams,
 };
-pub(crate) use types::{deadline_for, empty_params, encode_webp_from_png, ensure_user_data_dir};
+pub(crate) use types::{deadline_for, empty_params, ensure_user_data_dir};

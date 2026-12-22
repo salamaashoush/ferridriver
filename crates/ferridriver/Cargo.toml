@@ -14,6 +14,18 @@ categories.workspace = true
 [lints]
 workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["images"]
+# Screenshots a browser cannot encode, crop, or scale itself: JPEG, WebP, and CSS-pixel captures
+# outside Chromium.
+images = ["dep:image", "dep:webp"]
+# `Page::route_mock` and `BrowserContext::route_mock`: declarative HTTP, GraphQL, and WebSocket
+# mocks served in process by `ferrimock`.
+mock = ["dep:ferrimock"]
+
 [dependencies]
 tokio = { workspace = true }
 pin-project-lite = "0.2"
@@ -41,13 +53,12 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "
 rustc-hash = "2"
 arc-swap = { workspace = true }
 sha2 = { workspace = true }
-ring = { workspace = true }
+aws-lc-rs = { workspace = true }
 ferrijs-fetch = { workspace = true }
 ferrijs-permissions = { workspace = true }
 ferrijs-expect = { workspace = true }
-ferrimock = { workspace = true }
+ferrimock = { workspace = true, optional = true }
 http = { workspace = true }
-x509-parser = { version = "0.18", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "cookies", "rustls", "stream", "query", "form", "gzip", "brotli", "deflate", "zstd"] }
 httpdate = "1"
 serde_urlencoded = "0.7"
@@ -57,8 +68,8 @@ memchr = "2"
 thiserror = { workspace = true }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 sha1 = "0.11"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-webp = { version = "0.3", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"], optional = true }
+webp = { version = "0.3", default-features = false, optional = true }
 dirs = "7"
 tempfile = "3"
 url = "2"

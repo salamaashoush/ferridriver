@@ -533,6 +533,24 @@ impl CdpPage {
     Ok(())
   }
 
+  pub(crate) async fn visual_viewport_offset(&self) -> Result<(f64, f64)> {
+    let mobile = self
+      .last_metrics_params
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .as_ref()
+      .is_some_and(|metrics| metrics["mobile"] == true);
+    if !mobile {
+      return Ok((0.0, 0.0));
+    }
+    let offset = self
+      .evaluate("[visualViewport.offsetLeft, visualViewport.offsetTop]")
+      .await?
+      .unwrap_or_default();
+    let of = |axis: usize| offset[axis].as_f64().unwrap_or(0.0);
+    Ok((of(0), of(1)))
+  }
+
   /// Show the page at `width` x `height` CSS pixels, keeping its scale factor, until
   /// [`Self::restore_viewport_override`]. The page's own emulation stays on record throughout.
   ///

@@ -569,6 +569,7 @@ impl ContextRef {
   /// # Errors
   ///
   /// Returns an error if route interception cannot be installed on the context.
+  #[cfg(feature = "mock")]
   pub async fn route_mock(&self, router: Arc<crate::mock::MockRouter>) -> Result<crate::disposable::Disposable> {
     let matcher = router
       .url_filter()

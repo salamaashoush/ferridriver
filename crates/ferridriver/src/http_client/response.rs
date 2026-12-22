@@ -59,25 +59,18 @@ pub(super) fn resource_timing(timing: &fetch::Timing, ended: std::time::SystemTi
 /// the subject and of the issuer, and the validity window in seconds.
 /// The transport does not report the negotiated protocol version.
 fn security_details(certificate: &[u8]) -> Option<crate::network::SecurityDetails> {
-  let (_, certificate) = x509_parser::parse_x509_certificate(certificate).ok()?;
-  let common_name = |name: &x509_parser::x509::X509Name<'_>| {
-    name
-      .iter_common_name()
-      .next()
-      .and_then(|cn| cn.as_str().ok())
-      .map(ToString::to_string)
-  };
+  let certificate = crate::x509::Certificate::parse(certificate)?;
   #[expect(
     clippy::cast_precision_loss,
     reason = "X.509 times are whole seconds before year 10000, far inside the 2^53 an f64 holds exactly"
   )]
-  let seconds = |time: x509_parser::time::ASN1Time| time.timestamp() as f64;
+  let seconds = |time: i64| time as f64;
   Some(crate::network::SecurityDetails {
     protocol: None,
-    subject_name: common_name(certificate.subject()),
-    issuer: common_name(certificate.issuer()),
-    valid_from: Some(seconds(certificate.validity().not_before)),
-    valid_to: Some(seconds(certificate.validity().not_after)),
+    subject_name: certificate.subject,
+    issuer: certificate.issuer,
+    valid_from: Some(seconds(certificate.not_before)),
+    valid_to: Some(seconds(certificate.not_after)),
   })
 }
 

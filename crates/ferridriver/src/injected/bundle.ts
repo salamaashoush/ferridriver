@@ -21,6 +21,8 @@ const inlineCssPlugin: BunPlugin = {
   },
 };
 
+// The entry points sit beside the script that names them, wherever it is run from.
+process.chdir(dirname(Bun.main));
 mkdirSync('./dist', { recursive: true });
 
 export async function build(entrypoint: string, outfile: string, wrap: (source: string) => string) {

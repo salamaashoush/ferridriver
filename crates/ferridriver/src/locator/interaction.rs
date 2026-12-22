@@ -118,7 +118,10 @@ impl Locator {
     retry_resolve!(self, timeout, "right_click", |el, page| async move {
       let center = el
         .call_js_fn_value(
-          "function() { this.scrollIntoViewIfNeeded ? this.scrollIntoViewIfNeeded() : this.scrollIntoView({block: 'center', inline: 'center'}); var r = this.getBoundingClientRect(); return {x: r.x + r.width/2, y: r.y + r.height/2}; }",
+          &format!(
+            "function() {{ ({})(this); const r = this.getBoundingClientRect(); return {{x: r.x + r.width/2, y: r.y + r.height/2}}; }}",
+            crate::backend::SCROLL_INTO_VIEW_IF_NEEDED
+          ),
         )
         .await?;
       if let Some(c) = center {
@@ -729,16 +732,11 @@ impl Locator {
     // A browser on a device cannot open a path of this machine, so there
     // the files are read here and sent as payloads too.
     let paths = match files {
-      crate::options::InputFiles::Paths(paths) if !paths.is_empty() && self.shares_host_files().await => paths.clone(),
+      crate::options::InputFiles::Paths(paths) if !paths.is_empty() && self.shares_host_files().await => {
+        existing_paths(paths)?
+      },
       files => {
-        let payloads = serde_json::Value::Array(lower_drop_files(Some(files.clone()))?);
-        let names: Vec<&str> = payloads
-          .as_array()
-          .into_iter()
-          .flatten()
-          .filter_map(|file| file.get("name").and_then(serde_json::Value::as_str))
-          .collect();
-        let js = format!("function() {{ const payloads = {payloads};{SET_INPUT_FILES_BODY} }}");
+        let (names, js) = set_files_script(files)?;
         let js_ref = js.as_str();
         return retry_resolve!(
           self,
@@ -749,7 +747,6 @@ impl Locator {
         );
       },
     };
-    let paths: Vec<String> = paths.into_iter().map(|p| p.display().to_string()).collect();
 
     // Resolve the element through the standard action retry funnel and
     // address it directly (mirrors Playwright's
@@ -773,10 +770,7 @@ impl Locator {
   /// behind this locator. A page that belongs to no context is a local
   /// one.
   async fn shares_host_files(&self) -> bool {
-    match self.frame.page_arc().context() {
-      Some(context) => context.shares_host_files().await,
-      None => true,
-    }
+    shares_host_files(self.frame.page_arc()).await
   }
 
   /// Scroll the element into the visible area of the viewport.
@@ -1250,5 +1244,60 @@ impl Locator {
         "drop did not return a recognised status".into(),
       )),
     }
+  }
+}
+
+/// Give `element` its files, as `Locator::set_input_files` does once it has found one. An
+/// element a page holds without having attached it can be reached no other way.
+pub(crate) async fn set_files_on(
+  element: &crate::backend::AnyElement,
+  page: &crate::page::Page,
+  files: &crate::options::InputFiles,
+) -> Result<()> {
+  match files {
+    crate::options::InputFiles::Paths(paths) if !paths.is_empty() && shares_host_files(page).await => {
+      page
+        .inner()
+        .set_input_files_element(element, &existing_paths(paths)?)
+        .await
+    },
+    files => element.call_js_fn(&set_files_script(files)?.1).await,
+  }
+}
+
+/// The paths a browser can open: it has a working directory of its own, and says nothing of a
+/// file that is not there until the page reads it.
+fn existing_paths(paths: &[std::path::PathBuf]) -> Result<Vec<String>> {
+  paths
+    .iter()
+    .map(|path| {
+      let absolute = std::path::absolute(path)
+        .and_then(|path| std::fs::metadata(&path).map(|_| path))
+        .map_err(|error| crate::error::FerriError::invalid_argument("files", format!("{}: {error}", path.display())))?;
+      Ok(absolute.display().to_string())
+    })
+    .collect()
+}
+
+/// The files' names, and the function that puts the files into an input it is called on.
+fn set_files_script(files: &crate::options::InputFiles) -> Result<(Vec<String>, String)> {
+  let payloads = lower_drop_files(Some(files.clone()))?;
+  let names = payloads
+    .iter()
+    .filter_map(|file| file["name"].as_str().map(str::to_owned))
+    .collect();
+  let payloads = serde_json::Value::Array(payloads);
+  Ok((
+    names,
+    format!("function() {{ const payloads = {payloads};{SET_INPUT_FILES_BODY} }}"),
+  ))
+}
+
+/// Whether a path on this machine names the same file to `page`'s browser. A page that belongs
+/// to no context is a local one.
+async fn shares_host_files(page: &crate::page::Page) -> bool {
+  match page.context() {
+    Some(context) => context.shares_host_files().await,
+    None => true,
   }
 }

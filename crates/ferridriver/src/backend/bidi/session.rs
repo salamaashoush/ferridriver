@@ -44,6 +44,10 @@ pub(crate) struct BidiSession {
   pub user_contexts: bool,
   /// Commands the browser answered `unknown command`.
   unknown_commands: Arc<std::sync::Mutex<rustc_hash::FxHashSet<String>>>,
+  /// The browsing context of the browser's own window, once asked for.
+  browser_window: Arc<tokio::sync::Mutex<Option<String>>>,
+  /// Whether scripts may run in that window: only in a Firefox launched here.
+  system_access: bool,
   /// Whether scripts can run in a sandbox realm; cleared once the browser
   /// shows it has none.
   sandboxes: Arc<std::sync::atomic::AtomicBool>,
@@ -238,6 +242,8 @@ impl BidiSession {
       capabilities: kept_capabilities,
       user_contexts,
       unknown_commands: Arc::default(),
+      browser_window: Arc::default(),
+      system_access: false,
       sandboxes: Arc::new(std::sync::atomic::AtomicBool::new(true)),
       request_data_collector,
       scopes: Arc::default(),
@@ -326,6 +332,41 @@ impl BidiSession {
   ///
   /// # Errors
   /// Returns every other error `method` fails with.
+  pub(crate) fn has_system_access(&self) -> bool {
+    self.system_access
+  }
+
+  /// The browsing context of a window of the browser itself, where scripts run with its rights.
+  pub(crate) async fn browser_window(&self) -> Result<String> {
+    if !self.has_system_access() {
+      return Err(FerriError::unsupported(
+        "this needs the Firefox that ferridriver launches: one it connects to gives no access to its own window",
+      ));
+    }
+    let mut window = self.browser_window.lock().await;
+    let tree = match &*window {
+      Some(known) => return Ok(known.clone()),
+      None => {
+        self
+          .transport
+          .send_command(
+            "browsingContext.getTree",
+            serde_json::json!({ "moz:scope": "chrome", "maxDepth": 0 }),
+          )
+          .await?
+      },
+    };
+    let found = tree["contexts"][0]["context"]
+      .as_str()
+      .ok_or_else(|| FerriError::protocol("browsingContext.getTree", "Firefox shows no window"))?;
+    Ok(window.insert(found.to_owned()).clone())
+  }
+
+  /// Ask for the window again next time: the one known is gone.
+  pub(crate) async fn forget_browser_window(&self) {
+    *self.browser_window.lock().await = None;
+  }
+
   pub(crate) async fn try_command(&self, method: &str, params: serde_json::Value) -> Result<Option<serde_json::Value>> {
     if self.lacks(method) {
       return Ok(None);
@@ -492,6 +533,10 @@ impl BidiSession {
     }
 
     command.env("MOZ_CRASHREPORTER_DISABLE", "1");
+    // Lets the session run scripts in the browser's own window, for what
+    // BiDi has no command for. Older versions took it as a flag.
+    command.env("MOZ_REMOTE_ALLOW_SYSTEM_ACCESS", "1");
+    command.arg("--remote-allow-system-access");
     // Release Firefox honours the remote-settings server pref below only
     // with this set. Without it Firefox fetches Mozilla's at startup,
     // through a launch proxy too, before the BiDi session exists to answer
@@ -531,7 +576,8 @@ impl BidiSession {
     let ws_url = discover_bidi_ws_url(stderr, &mut group).await?;
     debug!("Firefox BiDi endpoint: {ws_url}");
 
-    let session = Box::pin(Self::connect_with_proxy(&ws_url, proxy)).await?;
+    let mut session = Box::pin(Self::connect_with_proxy(&ws_url, proxy)).await?;
+    session.system_access = true;
 
     Ok((session, group, profile_dir))
   }

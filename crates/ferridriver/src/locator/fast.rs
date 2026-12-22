@@ -453,7 +453,7 @@ impl Locator {
         let dispatch = if trial {
           Ok(())
         } else {
-          let (dx, dy) = actions::cross_origin_frame_offset().await?;
+          let (dx, dy) = actions::input_offset(inner).await?;
           inner.click_at_with(x + dx, y + dy, args).await
         };
         let dispatch = dispatch.and(actions::restore_modifiers(inner, restore).await);

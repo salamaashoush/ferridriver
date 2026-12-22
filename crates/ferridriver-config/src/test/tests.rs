@@ -125,9 +125,9 @@ mod reporter_config_tests {
     assert_eq!(config.test_ignore, ["e2e/console/**"]);
     assert_eq!(
       config.projects[0].test_match.as_deref(),
-      Some(&["console/*.spec.ts".to_string()][..])
+      Some(&["console/*.spec.ts".into()][..])
     );
-    assert_eq!(config.projects[0].test_ignore.as_deref().map(<[String]>::len), Some(2));
+    assert_eq!(config.projects[0].test_ignore.as_ref().map(Vec::len), Some(2));
   }
 
   #[test]
@@ -1204,5 +1204,28 @@ notFound = { status = 503, body = "billing mocked off" }
       Some(dir.path().join("billing-mocks").as_path()),
       "already-anchored absolute paths stay unchanged"
     );
+  }
+
+  #[test]
+  fn file_and_title_patterns_take_regular_expressions() {
+    let config: TestConfig = serde_json::from_value(serde_json::json!({
+      "testMatch": [{ "regExp": "log\\.spec\\.ts", "flags": "i" }, "e2e/*.ts"],
+      "testIgnore": { "regExp": "slow" },
+      "grep": { "regExp": "@smoke", "flags": "gi" },
+      "projects": [{ "name": "a", "grepInvert": [{ "regExp": "a" }, "b"] }],
+    }))
+    .expect("config");
+    assert_eq!(config.test_match[0].to_string(), r"/log\.spec\.ts/i");
+    assert_eq!(config.test_match[1], "e2e/*.ts");
+    assert_eq!(config.test_ignore[0].to_string(), "/slow/");
+    assert_eq!(config.config_grep.as_deref(), Some("(?i:@smoke)"));
+    assert_eq!(config.projects[0].grep_invert.as_deref(), Some("(?:a)|(?:b)"));
+    let two: TestConfig =
+      serde_json::from_value(serde_json::json!({ "testMatch": ["a", "b"], "grep": ["a", "b"] })).expect("lists");
+    assert_eq!(two.test_match, ["a", "b"]);
+    assert_eq!(two.config_grep.as_deref(), Some("(?:a)|(?:b)"));
+    let error = serde_json::from_value::<TestConfig>(serde_json::json!({ "testMatch": 1 })).err();
+    let error = error.expect("a number is no pattern").to_string();
+    assert!(error.contains("a glob, a regular expression"), "{error}");
   }
 }

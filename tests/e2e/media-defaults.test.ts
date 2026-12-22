@@ -1,8 +1,6 @@
 // A page is emulated with no reduced motion, no forced colours and no
 // contrast preference unless its context or `emulateMedia` names one, the
-// way it is emulated light. Firefox overrides none of these per page:
-// its profile pins reduced motion off, the other two stay the browser's
-// own, and only a value asked for outright is refused.
+// way it is emulated light.
 
 import { test, describe, expect } from '@ferridriver/test';
 import type { Browser, BrowserContextOptions, Page } from '@ferridriver/test';
@@ -40,17 +38,6 @@ describe('media feature defaults', () => {
       await page.emulateMedia(NULLS);
       await features(page);
     });
-  });
-
-  test('Firefox refuses only a value asked for outright', async ({ browser, browserName }) => {
-    test.skip(browserName !== 'firefox', 'the other engines emulate these');
-    for (const options of [{ reducedMotion: 'reduce' }, { forcedColors: 'active' }, { contrast: 'more' }] as const) {
-      let message = 'no-throw';
-      await inContext(browser, {}, page => page.emulateMedia(options)).catch(e => {
-        message = String((e as Error).message ?? e);
-      });
-      expect([options, message.includes('does not support')]).toEqual([options, true]);
-    }
   });
 
   test("a host that prefers them gets the defaults, and null hands them back", async () => {

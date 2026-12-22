@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use ferridriver::FerriError;
 use ferridriver::error::Result;
+use ferridriver_test::config::FilePattern;
+use ferridriver_test::discovery::FileMatcher;
 
 /// A parsed `.feature` file.
 pub struct ParsedFeature {
@@ -213,18 +215,9 @@ impl FeatureSet {
   /// # Errors
   ///
   /// When a pattern is not a valid glob.
-  pub fn discover(patterns: &[String], ignore: &[String]) -> Result<Vec<PathBuf>> {
-    let compiled_ignore: Vec<glob::Pattern> = ignore
-      .iter()
-      .filter_map(|ig| match glob::Pattern::new(ig) {
-        Ok(p) => Some(p),
-        Err(e) => {
-          tracing::warn!("invalid ignore glob pattern \"{ig}\": {e}");
-          None
-        },
-      })
-      .collect();
-
+  pub fn discover(patterns: &[String], ignore: &[FilePattern]) -> Result<Vec<PathBuf>> {
+    let ignore = FileMatcher::new(ignore);
+    let absolute = |path: &PathBuf| std::path::absolute(path).unwrap_or_else(|_| path.clone());
     let mut files = Vec::new();
 
     for raw_pattern in patterns {
@@ -242,11 +235,8 @@ impl FeatureSet {
       for entry in entries {
         match entry {
           Ok(path) => {
-            if path.extension().and_then(|e| e.to_str()) == Some("feature") {
-              let should_ignore = compiled_ignore.iter().any(|p| p.matches_path(&path));
-              if !should_ignore {
-                files.push(path);
-              }
+            if path.extension().and_then(|e| e.to_str()) == Some("feature") && !ignore.matches(&absolute(&path)) {
+              files.push(path);
             }
           },
           Err(e) => {
@@ -357,7 +347,7 @@ impl FeatureSet {
   /// # Errors
   ///
   /// As [`Self::discover`] and [`Self::parse`].
-  pub fn discover_and_parse(patterns: &[String], ignore: &[String]) -> Result<Self> {
+  pub fn discover_and_parse(patterns: &[String], ignore: &[FilePattern]) -> Result<Self> {
     Self::discover_and_parse_with_language(patterns, ignore, None)
   }
 
@@ -368,7 +358,7 @@ impl FeatureSet {
   /// As [`Self::discover`] and [`Self::parse_with_language`].
   pub fn discover_and_parse_with_language(
     patterns: &[String],
-    ignore: &[String],
+    ignore: &[FilePattern],
     language: Option<&str>,
   ) -> Result<Self> {
     let files = Self::discover(patterns, ignore)?;
@@ -475,7 +465,7 @@ mod tests {
     std::fs::write(dir.path().join("skip.feature"), "Feature: Skip\n").unwrap();
 
     let patterns = vec![dir.path().to_string_lossy().into_owned()];
-    let ignore = vec!["**/skip.feature".to_string()];
+    let ignore = [FilePattern::from("**/skip.feature")];
     let found = FeatureSet::discover(&patterns, &ignore).unwrap();
     assert_eq!(found.len(), 1);
     assert!(found[0].ends_with("keep.feature"));

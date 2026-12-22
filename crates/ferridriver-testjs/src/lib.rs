@@ -23,7 +23,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use dashmap::DashMap;
 use ferridriver_script::{CollectedTests, CompiledBundle, bundle_and_compile_named, collect_tests, eval_bundle};
-use ferridriver_test::config::{CliOverrides, TestConfig};
+use ferridriver_test::config::{CliOverrides, FilePattern, TestConfig};
+use ferridriver_test::discovery::FileMatcher;
 use ferridriver_test::model::TestPlan;
 use tokio::sync::OnceCell;
 
@@ -120,7 +121,7 @@ pub fn discover_test_files(config: &TestConfig, cwd: &Path) -> Vec<PathBuf> {
 /// default ones, unless it names only scripts.
 fn with_default_match(mut config: TestConfig) -> TestConfig {
   if config.test_match.is_empty() && config.script_match.is_empty() {
-    config.test_match = DEFAULT_TEST_MATCH.iter().map(|s| (*s).to_string()).collect();
+    config.test_match = DEFAULT_TEST_MATCH.iter().map(|s| (*s).into()).collect();
   }
   config
 }
@@ -131,45 +132,57 @@ pub fn discover_script_files(config: &TestConfig, cwd: &Path) -> Vec<PathBuf> {
   discover_sources(config, cwd, &config.script_match)
 }
 
-fn discover_sources(config: &TestConfig, cwd: &Path, patterns: &[String]) -> Vec<PathBuf> {
+fn discover_sources<P: Clone + Into<FilePattern>>(config: &TestConfig, cwd: &Path, patterns: &[P]) -> Vec<PathBuf> {
   let base = match &config.test_dir {
-    Some(dir) => {
-      let p = Path::new(dir);
-      if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) }
-    },
+    Some(dir) => cwd.join(dir),
     None => cwd.to_path_buf(),
   };
-  let ignore: Vec<glob::Pattern> = config
-    .test_ignore
+  let ignore = FileMatcher::new(&config.test_ignore);
+  // A path that leads out of the test directory names files on its own.
+  let (elsewhere, within): (Vec<FilePattern>, Vec<FilePattern>) = patterns
     .iter()
-    .filter_map(|p| glob::Pattern::new(p).ok())
+    .map(|pattern| pattern.clone().into())
+    .partition(|pattern| match pattern {
+      FilePattern::Glob(glob) => Path::new(glob).is_absolute() || glob.starts_with(".."),
+      FilePattern::RegExp(_) => false,
+    });
+  let mut files: Vec<PathBuf> = elsewhere
+    .iter()
+    .filter_map(|pattern| glob::glob(&base.join(pattern.to_string()).to_string_lossy()).ok())
+    .flat_map(Iterator::flatten)
     .collect();
-  let mut files = Vec::new();
-  for pat in patterns {
-    if pat.ends_with(".feature") || pat.contains(".feature") {
-      continue;
-    }
-    let full = if Path::new(pat).is_absolute() {
-      pat.clone()
-    } else {
-      base.join(pat).to_string_lossy().into_owned()
-    };
-    if let Ok(entries) = glob::glob(&full) {
-      for entry in entries.flatten() {
-        if !ferridriver_script::is_source_file(&entry) {
-          continue;
-        }
-        let rel = entry.strip_prefix(cwd).unwrap_or(&entry);
-        if ignore.iter().any(|ig| ig.matches_path(rel) || ig.matches_path(&entry)) {
-          continue;
-        }
-        files.push(entry);
+  let within = FileMatcher::new(&within);
+  if !within.is_empty() {
+    collect_files(&base, &ignore, &mut |file| {
+      if within.matches(&file) {
+        files.push(file);
       }
-    }
+    });
   }
+  files.retain(|file| ferridriver_script::is_source_file(file) && !ignore.matches(file));
   files.sort();
   files.dedup();
   files
+}
+
+/// Every file under `directory`, leaving out what Playwright's `collectFiles` does and what
+/// `ignore` covers whole.
+fn collect_files(directory: &Path, ignore: &FileMatcher, found: &mut impl FnMut(PathBuf)) {
+  let Ok(entries) = std::fs::read_dir(directory) else {
+    return;
+  };
+  for entry in entries.flatten() {
+    let path = entry.path();
+    // Not through a linked directory, which may lead back here.
+    if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+      let name = entry.file_name();
+      if name != "node_modules" && name != ".git" && !ignore.covers(&path) {
+        collect_files(&path, ignore, found);
+      }
+    } else if path.is_file() {
+      found(path);
+    }
+  }
 }
 
 /// A loaded per-worker test session: one `QuickJS` VM with the bundled
@@ -675,7 +688,8 @@ pub async fn run_ts_tests_with(mut config: TestConfig, overrides: CliOverrides) 
     Ok(None) => {
       eprintln!(
         "Error: No tests found (testMatch: {:?}, scriptMatch: {:?})",
-        config.test_match, config.script_match
+        config.test_match.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        config.script_match
       );
       return i32::from(!(overrides.pass_with_no_tests || config.pass_with_no_tests));
     },

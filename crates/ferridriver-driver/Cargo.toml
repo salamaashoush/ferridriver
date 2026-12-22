@@ -21,7 +21,7 @@ futures = { workspace = true }
 memchr = "2"
 pin-project-lite = "0.2"
 regex = { workspace = true }
-ring = { workspace = true }
+aws-lc-rs = { workspace = true }
 rustc-hash = "2"
 serde = { workspace = true }
 serde_json = { workspace = true }

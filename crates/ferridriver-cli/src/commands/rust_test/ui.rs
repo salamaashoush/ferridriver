@@ -539,7 +539,7 @@ pub(crate) async fn run(config: FerridriverConfig, args: cli::RustTestArgs) -> a
   // edit can affect any test in the crate graph, so changes refresh the
   // sidebar via a list cycle (which recompiles); re-running is left to an
   // explicit UI command, matching Playwright's default (watch off).
-  let globs = super::watch_globs(&args);
+  let globs: Vec<_> = super::watch_globs(&args).into_iter().map(Into::into).collect();
   let watcher = ferridriver_test::watch::FileWatcher::new(&cwd, &globs, &test_config.test_ignore)
     .map_err(|e| anyhow::anyhow!("start file watcher: {e}"))?;
 

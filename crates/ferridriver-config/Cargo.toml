@@ -22,9 +22,10 @@ ferridriver = { workspace = true }
 ferrijs-permissions = { workspace = true, features = ["serde"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_path_to_error = "0.1"
 rustc-hash = "2"
 toml = "1.2"
-serde-saphyr = { version = "2", optional = true }
+serde-saphyr = { version = "3", optional = true }
 anyhow = { workspace = true }
 dirs = { workspace = true }
 tracing = { workspace = true }
@@ -33,7 +34,6 @@ serde_ignored = "0.1"
 # Names the exact field path in a deserialization error. serde alone
 # reports `invalid type: string, expected a sequence` with no clue which
 # key it means, which is useless in an extension author's package.json.
-serde_path_to_error = "0.1"
 
 [dev-dependencies]
 ferridriver-config = { path = ".", features = ["yaml"] }

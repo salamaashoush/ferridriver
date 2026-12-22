@@ -119,11 +119,7 @@ describe('context options', () => {
     }
   });
 
-  test('context_options_reduced_motion', async ({ browser, browserName }) => {
-    if (browserName === 'firefox') {
-      await expectOptionUnsupportedOnFirefox(browser, { reducedMotion: 'reduce' }, 'reducedMotion');
-      return;
-    }
+  test('context_options_reduced_motion', async ({ browser }) => {
     const ctx = await browser.newContext({ reducedMotion: 'reduce' });
     try {
       const p = await ctx.newPage();
@@ -133,11 +129,7 @@ describe('context options', () => {
     }
   });
 
-  test('context_options_forced_colors', async ({ browser, browserName }) => {
-    if (browserName === 'firefox') {
-      await expectOptionUnsupportedOnFirefox(browser, { forcedColors: 'active' }, 'forcedColors');
-      return;
-    }
+  test('context_options_forced_colors', async ({ browser }) => {
     const ctx = await browser.newContext({ forcedColors: 'active' });
     try {
       const p = await ctx.newPage();
@@ -262,18 +254,7 @@ describe('context options', () => {
     }
   });
 
-  test('context_options_has_touch', async ({ browser, browserName }) => {
-    if (browserName === 'firefox') {
-      // browsingContext.setViewport has no touch field and Firefox
-      // exposes no other command for it — typed rejection, not a
-      // silent drop.
-      await expectOptionUnsupportedOnFirefox(
-        browser,
-        { viewport: { width: 800, height: 600 }, hasTouch: true },
-        'hasTouch',
-      );
-      return;
-    }
+  test('context_options_has_touch', async ({ browser }) => {
     const ctx = await browser.newContext({ viewport: { width: 800, height: 600 }, hasTouch: true });
     try {
       const p = await ctx.newPage();

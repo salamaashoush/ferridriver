@@ -10,9 +10,9 @@
 
 use std::sync::{Arc, Mutex};
 
+use aws_lc_rs::rand::SecureRandom as _;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
 use base64::Engine as _;
-use ring::rand::SecureRandom as _;
-use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
 use sha2::Digest as _;
 
 use crate::error::{FerriError, Result};
@@ -375,7 +375,7 @@ fn b64url(bytes: &[u8]) -> String {
 
 fn random_bytes(len: usize) -> Result<Vec<u8>> {
   let mut bytes = vec![0; len];
-  ring::rand::SystemRandom::new()
+  aws_lc_rs::rand::SystemRandom::new()
     .fill(&mut bytes)
     .map_err(|_| FerriError::backend("WebAuthn: no system randomness"))?;
   Ok(bytes)
@@ -383,10 +383,10 @@ fn random_bytes(len: usize) -> Result<Vec<u8>> {
 
 /// A fresh P-256 key: its PKCS#8 document and its uncompressed point.
 fn generate_key() -> Result<(Vec<u8>, Vec<u8>)> {
-  let rng = ring::rand::SystemRandom::new();
+  let rng = aws_lc_rs::rand::SystemRandom::new();
   let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
     .map_err(|_| FerriError::backend("WebAuthn: cannot generate a P-256 key"))?;
-  let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+  let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref())
     .map_err(|_| FerriError::backend("WebAuthn: cannot read the generated key"))?;
   Ok((pkcs8.as_ref().to_vec(), pair.public_key().as_ref().to_vec()))
 }
@@ -401,8 +401,8 @@ fn sign(private_key: &str, message: &[u8]) -> Result<Vec<u8>> {
   let der = base64::engine::general_purpose::URL_SAFE_NO_PAD
     .decode(private_key.trim_end_matches('='))
     .map_err(|e| FerriError::invalid_argument("privateKey", format!("not base64url: {e}")))?;
-  let rng = ring::rand::SystemRandom::new();
-  let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &der, &rng)
+  let rng = aws_lc_rs::rand::SystemRandom::new();
+  let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &der)
     .map_err(|e| FerriError::invalid_argument("privateKey", format!("not a P-256 PKCS#8 key: {e}")))?;
   let signature = pair
     .sign(&rng, message)
@@ -482,7 +482,7 @@ mod tests {
     assert_eq!(point.len(), 65);
     assert_eq!(spki(&point).len(), 91);
     let signature = sign(&b64url(&pkcs8), b"message").unwrap();
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, &point)
+    aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1, &point)
       .verify(b"message", &signature)
       .unwrap();
   }

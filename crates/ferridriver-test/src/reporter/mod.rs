@@ -591,7 +591,7 @@ fn console_reporter(
 ) -> Option<Box<dyn Reporter>> {
   let slow = || report_slow_tests.cloned();
   Some(match entry.name.as_str() {
-    "dot" => Box::new(dot::DotReporter::new().with_slow_tests_config(slow())),
+    "dot" => Box::new(dot::DotReporter::new().with_quiet(quiet).with_slow_tests_config(slow())),
     "failures" => Box::new(failures::FailuresReporter::new().with_slow_tests_config(slow())),
     "null" | "empty" => Box::new(empty::EmptyReporter),
     "github" => {
@@ -772,7 +772,7 @@ fn build_reporters(
   }
 
   if reporters.is_empty() {
-    reporters.push(Box::new(terminal::TerminalReporter::new()));
+    reporters.push(Box::new(terminal::TerminalReporter::new().with_quiet(quiet)));
   } else if mode == ReporterMode::Test && !quiet && !reporters.iter().any(|r| r.prints_to_stdio()) {
     // Playwright `runner/reporters.ts::createReporters`: nothing in the
     // set writes to the terminal, so a run would be silent. Line off

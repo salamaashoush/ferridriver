@@ -94,21 +94,21 @@ impl BidiPage {
   /// Returns an error when the `input.performActions` command fails.
   pub async fn move_mouse(&self, x: f64, y: f64) -> Result<()> {
     self
-      .cmd("input.performActions", input::pointer_move(&self.context_id, x, y))
-      .await?;
-    Ok(())
+      .mouse_action(input::pointer_move(&self.context_id, x, y), "mousemove", (x, y), 0)
+      .await
   }
 
   /// # Errors
   ///
   /// Returns an error when the `input.performActions` command fails.
   pub async fn move_mouse_smooth(&self, from_x: f64, from_y: f64, to_x: f64, to_y: f64, steps: u32) -> Result<()> {
-    self
-      .cmd(
-        "input.performActions",
-        input::pointer_move_smooth(&self.context_id, from_x, from_y, to_x, to_y, steps),
-      )
-      .await?;
+    let steps = steps.max(1);
+    for step in 1..=steps {
+      let part = f64::from(step) / f64::from(steps);
+      self
+        .move_mouse(from_x + (to_x - from_x) * part, from_y + (to_y - from_y) * part)
+        .await?;
+    }
     Ok(())
   }
 
@@ -137,9 +137,8 @@ impl BidiPage {
   pub async fn mouse_down(&self, x: f64, y: f64, button: &str, _click_count: u32) -> Result<()> {
     let btn = input::button_name_to_id(button);
     self
-      .cmd("input.performActions", input::mouse_down(&self.context_id, x, y, btn))
-      .await?;
-    Ok(())
+      .mouse_action(input::mouse_down(&self.context_id, x, y, btn), "mousedown", (x, y), btn)
+      .await
   }
 
   /// # Errors
@@ -148,9 +147,8 @@ impl BidiPage {
   pub async fn mouse_up(&self, x: f64, y: f64, button: &str, _click_count: u32) -> Result<()> {
     let btn = input::button_name_to_id(button);
     self
-      .cmd("input.performActions", input::mouse_up(&self.context_id, x, y, btn))
-      .await?;
-    Ok(())
+      .mouse_action(input::mouse_up(&self.context_id, x, y, btn), "mouseup", (x, y), btn)
+      .await
   }
 
   /// Insert `text` at the focus from a page script, as one `input` event
@@ -198,14 +196,20 @@ impl BidiPage {
 
   /// `BiDi` presses the key by name; the browser keeps the held keys on
   /// the shared key source and applies them itself.
-  pub(crate) async fn dispatch_key_down(&self, name: &str, _stroke: &KeyStroke) -> Result<()> {
+  pub(crate) async fn dispatch_key_down(&self, name: &str, stroke: &KeyStroke) -> Result<()> {
+    if Self::is_unshifted(stroke) && self.session.has_system_access() && self.focus_is_near().await? {
+      return self.system_key_down(stroke).await;
+    }
     self
       .cmd("input.performActions", input::key_down(&self.context_id, name))
       .await?;
     Ok(())
   }
 
-  pub(crate) async fn dispatch_key_up(&self, name: &str, _stroke: &KeyStroke) -> Result<()> {
+  pub(crate) async fn dispatch_key_up(&self, name: &str, stroke: &KeyStroke) -> Result<()> {
+    if self.system_key_up(stroke).await? {
+      return Ok(());
+    }
     self
       .cmd("input.performActions", input::key_up(&self.context_id, name))
       .await?;

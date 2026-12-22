@@ -30,7 +30,7 @@ pub async fn build_mock_router(
   let not_found = resolved
     .not_found
     .as_ref()
-    .map_or(MockNotFound::Continue, MockNotFoundConfig::to_mock_not_found);
+    .map_or(MockNotFound::Continue, not_found_policy);
 
   let mut router = MockRouter::new()
     .with_not_found(not_found)
@@ -66,6 +66,17 @@ pub async fn build_mock_router(
   }
 
   Ok(Some(Arc::new(router)))
+}
+
+fn not_found_policy(config: &MockNotFoundConfig) -> MockNotFound {
+  match config {
+    MockNotFoundConfig::Continue => MockNotFound::Continue,
+    MockNotFoundConfig::Abort { reason } => MockNotFound::Abort { reason: reason.clone() },
+    MockNotFoundConfig::Status { status, body } => MockNotFound::Status {
+      status: *status,
+      body: body.clone(),
+    },
+  }
 }
 
 #[cfg(test)]

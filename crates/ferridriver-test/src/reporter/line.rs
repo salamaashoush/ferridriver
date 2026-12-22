@@ -148,11 +148,8 @@ impl Reporter for LineReporter {
           let _ = writeln!(block, "{}", screen.dim(&name));
           self.last_output_test = Some(name);
         }
-        block.push_str(&output.text);
-        if !block.ends_with('\n') {
-          block.push('\n');
-        }
         self.out.write_raw(&block);
+        self.out.write_test_output(output);
       },
 
       ReporterEvent::RunError { error, .. } => {

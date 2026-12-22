@@ -118,46 +118,36 @@ impl WebDriverPage {
       ));
     }
     let bytes = self.screenshot_png().await?;
-    let mut image = image::load_from_memory(&bytes).map_err(|error| FerriError::backend(error.to_string()))?;
+    let (image_width, image_height) =
+      crate::imaging::dimensions(&bytes).ok_or_else(|| FerriError::protocol("screenshot", "not a PNG"))?;
     let viewport_width = Some(number("width"))
       .filter(|width| *width > 0.0)
       .ok_or_else(|| FerriError::protocol("screenshot", "invalid viewport width"))?;
-    let ratio = f64::from(image.width()) / viewport_width;
+    let ratio = f64::from(image_width) / viewport_width;
     let x = pixels((rect.x * ratio).floor())?;
     let y = pixels((rect.y * ratio).floor())?;
-    let width = pixels((rect.width * ratio).ceil())?.min(image.width().saturating_sub(x));
-    let height = pixels((rect.height * ratio).ceil())?.min(image.height().saturating_sub(y));
+    let width = pixels((rect.width * ratio).ceil())?.min(image_width.saturating_sub(x));
+    let height = pixels((rect.height * ratio).ceil())?.min(image_height.saturating_sub(y));
     if width == 0 || height == 0 {
       return Err(FerriError::invalid_argument(
         "clip",
         "Clipped area is either empty or outside the resulting image",
       ));
     }
-    image = image.crop_imm(x, y, width, height);
-    if capture.scale == ScreenshotScale::Css && (ratio - 1.0).abs() > f64::EPSILON {
-      image = image.resize_exact(
-        pixels((f64::from(image.width()) / ratio).round())?,
-        pixels((f64::from(image.height()) / ratio).round())?,
-        image::imageops::FilterType::Lanczos3,
-      );
+    let size = if capture.scale == ScreenshotScale::Css && (ratio - 1.0).abs() > f64::EPSILON {
+      Some((
+        pixels((f64::from(width) / ratio).round())?,
+        pixels((f64::from(height) / ratio).round())?,
+      ))
+    } else {
+      None
+    };
+    let whole = (width, height) == (image_width, image_height);
+    if whole && size.is_none() && capture.format == ImageFormat::Png {
+      return Ok(bytes);
     }
-    let mut output = std::io::Cursor::new(Vec::new());
-    match capture.format {
-      ImageFormat::Jpeg => {
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, capture.quality.unwrap_or(80))
-          .encode_image(&image.to_rgb8())
-          .map_err(|error| FerriError::backend(error.to_string()))?;
-      },
-      ImageFormat::Png | ImageFormat::Webp => {
-        image
-          .write_to(&mut output, image::ImageFormat::Png)
-          .map_err(|error| FerriError::backend(error.to_string()))?;
-      },
-    }
-    if capture.format == ImageFormat::Webp {
-      return crate::backend::encode_webp_from_png(output.get_ref(), capture.quality);
-    }
-    Ok(output.into_inner())
+    let crop = crate::imaging::Region { x, y, width, height };
+    crate::imaging::convert(&bytes, Some(crop), size, capture.format, capture.quality)
   }
 
   /// # Errors

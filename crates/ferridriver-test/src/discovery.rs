@@ -4,7 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::config::TestConfig;
+use crate::config::{FilePattern, RegExpPattern, TestConfig};
 use crate::fixture::FixturePool;
 use std::fmt;
 use std::path::Path;
@@ -750,48 +750,106 @@ const PATH_GLOB: glob::MatchOptions = glob::MatchOptions {
   require_literal_leading_dot: false,
 };
 
-/// Playwright's `createFileMatcher` over string patterns
-/// (`/tmp/playwright/packages/playwright/src/util.ts`): a pattern not
-/// already starting with `**/` is given one, so `console/**/*.spec.ts`
-/// matches wherever `console` sits, and each is matched against the
-/// file's absolute path, ignoring case, with dotfiles included.
+/// Playwright's `createFileMatcher` (`packages/playwright/src/util.ts`): a glob not already
+/// starting with `**/` is given one, so `console/**/*.spec.ts` matches wherever `console` sits,
+/// and is matched ignoring case, with dotfiles included. A regular expression is searched for.
+/// Either way it is the file's absolute path that is matched.
 #[derive(Debug, Clone, Default)]
 pub struct FileMatcher {
-  patterns: Vec<glob::Pattern>,
+  globs: Vec<glob::Pattern>,
+  expressions: Vec<regex::Regex>,
 }
 
 impl FileMatcher {
+  /// Drops a pattern that does not parse, with a warning naming it.
   #[must_use]
-  pub fn new(patterns: &[String]) -> Self {
-    let patterns = patterns
-      .iter()
-      .filter_map(|pattern| {
-        let pattern = pattern.replace('\\', "/");
-        let anchored = if pattern.starts_with("**/") || pattern.starts_with('/') {
-          pattern
-        } else {
-          format!("**/{pattern}")
-        };
-        glob::Pattern::new(&anchored).ok()
-      })
-      .collect();
-    Self { patterns }
+  pub fn new<P: Clone + Into<FilePattern>>(patterns: &[P]) -> Self {
+    let mut matcher = Self::default();
+    for pattern in patterns {
+      match pattern.clone().into() {
+        FilePattern::Glob(glob) => matcher.add_glob(&glob),
+        FilePattern::RegExp(RegExpPattern { source, flags }) => {
+          // Where a search resumes says nothing about whether it matches.
+          match ferridriver::url_matcher::compile_js_regex(&source, &flags.replace(['d', 'v', 'y'], "")) {
+            Ok(expression) => matcher.expressions.push(expression),
+            Err(error) => tracing::warn!("ignoring the file pattern /{source}/{flags}: {error}"),
+          }
+        },
+      }
+    }
+    matcher
+  }
+
+  fn add_glob(&mut self, glob: &str) {
+    for glob in expand_braces(&glob.replace('\\', "/")) {
+      let anchored = if glob.starts_with("**/") || Path::new(&glob).is_absolute() {
+        glob
+      } else {
+        format!("**/{}", glob.trim_start_matches('/'))
+      };
+      match glob::Pattern::new(&anchored) {
+        Ok(pattern) => self.globs.push(pattern),
+        Err(error) => tracing::warn!("ignoring the file pattern {anchored}: {error}"),
+      }
+    }
   }
 
   #[must_use]
   pub fn is_empty(&self) -> bool {
-    self.patterns.is_empty()
+    self.globs.is_empty() && self.expressions.is_empty()
+  }
+
+  /// Whether a glob names everything under `directory`, which then need not be read.
+  #[must_use]
+  pub fn covers(&self, directory: &Path) -> bool {
+    let inside = directory.join("file").to_string_lossy().replace('\\', "/");
+    self
+      .globs
+      .iter()
+      .any(|glob| glob.as_str().ends_with("/**") && glob.matches_with(&inside, PATH_GLOB))
   }
 
   /// Whether `file`, an absolute path, matches any pattern.
   #[must_use]
   pub fn matches(&self, file: &Path) -> bool {
-    let path = file.to_string_lossy().replace('\\', "/");
-    self
-      .patterns
-      .iter()
-      .any(|pattern| pattern.matches_with(&path, PATH_GLOB))
+    let native = file.to_string_lossy();
+    let path = native.replace('\\', "/");
+    self.globs.iter().any(|pattern| pattern.matches_with(&path, PATH_GLOB))
+      || self
+        .expressions
+        .iter()
+        .any(|expression| expression.is_match(&native) || expression.is_match(&path))
   }
+}
+
+/// Every glob a `{a,b}` in `glob` stands for. Braces without a comma are literal, as in
+/// minimatch.
+fn expand_braces(glob: &str) -> Vec<String> {
+  let part = |from: usize, to: usize| glob.get(from..to).unwrap_or_default();
+  for (open, _) in glob.match_indices('{') {
+    let mut depth = 0;
+    let mut cuts = vec![open];
+    for (at, c) in glob.char_indices().skip_while(|(at, _)| *at < open) {
+      match c {
+        '{' => depth += 1,
+        '}' => depth -= 1,
+        ',' if depth == 1 => cuts.push(at),
+        _ => {},
+      }
+      if depth == 0 {
+        cuts.push(at);
+        break;
+      }
+    }
+    if depth == 0 && cuts.len() > 2 {
+      let (before, after) = (part(0, open), part(cuts[cuts.len() - 1] + 1, glob.len()));
+      return cuts
+        .windows(2)
+        .flat_map(|ends| expand_braces(&format!("{before}{}{after}", part(ends[0] + 1, ends[1]))))
+        .collect();
+    }
+  }
+  vec![glob.to_owned()]
 }
 
 /// The positional file arguments of `ferridriver test a.spec.ts dir/`.
@@ -868,7 +926,7 @@ pub fn filter_by_file(plan: &mut TestPlan, keep: impl Fn(&Path) -> bool) {
 
 #[cfg(test)]
 mod file_selection_tests {
-  use super::{FileFilter, FileMatcher};
+  use super::{FileFilter, FileMatcher, FilePattern, RegExpPattern, expand_braces};
   use std::path::Path;
 
   #[test]
@@ -879,6 +937,18 @@ mod file_selection_tests {
     assert!(!console.matches(Path::new("/repo/e2e/learning.spec.ts")));
     let ignore = FileMatcher::new(&["console/**".to_owned()]);
     assert!(ignore.matches(Path::new("/repo/e2e/console/owner.setup.ts")));
+    let braces = FileMatcher::new(&["{a,b/**}/*.{spec,test}.{ts,js}"]);
+    for file in ["/w/a/x.spec.ts", "/w/b/c/x.test.js", "/w/b/x.spec.js"] {
+      assert!(braces.matches(Path::new(file)), "{file}");
+    }
+    assert!(!braces.matches(Path::new("/w/c/x.spec.ts")));
+    assert_eq!(expand_braces("a{b}c{d"), ["a{b}c{d"]);
+    let expression = FileMatcher::new(&[FilePattern::RegExp(RegExpPattern {
+      source: r"[/\\]LOG\.spec\.ts$".into(),
+      flags: "gi".into(),
+    })]);
+    assert!(expression.matches(Path::new("/w/log.spec.ts")));
+    assert!(!expression.matches(Path::new("/w/catalog.spec.ts")));
     let star = FileMatcher::new(&["*.spec.ts".to_owned()]);
     assert!(star.matches(Path::new("/repo/e2e/a.spec.ts")));
     let dotted = FileMatcher::new(&["**/*.ts".to_owned()]);

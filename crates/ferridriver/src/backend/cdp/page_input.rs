@@ -60,9 +60,11 @@ impl CdpPage {
   pub async fn click_at_opts(&self, x: f64, y: f64, button: &str, click_count: u32) -> Result<()> {
     let mods = self.keyboard.modifiers();
     let btn = Some(mouse_button(button));
-    let press_cmd = mouse_event(MouseEventType::Pressed, x, y, mods, btn, None, Some(click_count));
-    let release_cmd = mouse_event(MouseEventType::Released, x, y, mods, btn, None, Some(click_count));
-    let _ = tokio::try_join!(self.send_typed(&press_cmd), self.send_typed(&release_cmd))?;
+    let events: Vec<_> = (1..=click_count)
+      .flat_map(|n| [(MouseEventType::Pressed, n), (MouseEventType::Released, n)])
+      .map(|(kind, n)| mouse_event(kind, x, y, mods, btn, None, Some(n)))
+      .collect();
+    futures::future::try_join_all(events.iter().map(|event| self.send_typed(event))).await?;
     if let Ok(mut guard) = self.last_cursor_pos.lock() {
       *guard = Some((x, y));
     }
@@ -198,6 +200,9 @@ impl CdpPage {
           }),
         )
         .await?;
+      if args.delay_ms > 0 && n < args.click_count {
+        tokio::time::sleep(std::time::Duration::from_millis(args.delay_ms)).await;
+      }
     }
     // Record final cursor position for the next click's
     // skip-redundant-mouseMoved short-circuit.

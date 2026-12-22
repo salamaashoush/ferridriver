@@ -190,20 +190,20 @@ impl<'a> Mouse<'a> {
   }
 
   async fn click_untraced(&self, x: f64, y: f64, opts: Option<MouseClickOptions>) -> Result<()> {
-    let button = opts.as_ref().and_then(|o| o.button).unwrap_or_default().as_cdp();
-    let count = opts.as_ref().and_then(|o| o.click_count).unwrap_or(1);
-    match opts.as_ref().and_then(|o| o.delay) {
-      Some(ms) => {
-        self.page.move_mouse(x, y).await?;
-        for click in 1..=count {
-          self.page.mouse_down(x, y, button, click).await?;
-          tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-          self.page.mouse_up(x, y, button, click).await?;
-        }
-        Ok(())
-      },
-      None => self.page.click_at_opts(x, y, button, count).await,
-    }
+    let opts = opts.unwrap_or_default();
+    self
+      .page
+      .click_at_with(
+        x,
+        y,
+        &crate::backend::BackendClickArgs {
+          button: opts.button.unwrap_or_default(),
+          click_count: opts.click_count.unwrap_or(1),
+          delay_ms: opts.delay.unwrap_or(0),
+          steps: 1,
+        },
+      )
+      .await
   }
 
   /// Move mouse to coordinates.
@@ -269,17 +269,13 @@ impl<'a> Mouse<'a> {
       .await
   }
 
+  /// Playwright's `dblclick` is a `click` of two, whatever was clicked just before.
   async fn dblclick_untraced(&self, x: f64, y: f64, opts: Option<MouseClickOptions>) -> Result<()> {
-    let button = opts.as_ref().and_then(|o| o.button).unwrap_or_default().as_cdp();
-    self.page.move_mouse(x, y).await?;
-    self.page.mouse_down(x, y, button, 1).await?;
-    self.page.mouse_up(x, y, button, 1).await?;
-    if let Some(ms) = opts.as_ref().and_then(|o| o.delay) {
-      tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-    }
-    self.page.mouse_down(x, y, button, 2).await?;
-    self.page.mouse_up(x, y, button, 2).await?;
-    Ok(())
+    let opts = MouseClickOptions {
+      click_count: Some(2),
+      ..opts.unwrap_or_default()
+    };
+    self.click_untraced(x, y, Some(opts)).await
   }
 
   /// Press mouse button down at the current cursor position.

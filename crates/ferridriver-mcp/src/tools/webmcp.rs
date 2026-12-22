@@ -5,11 +5,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::params::{WebMcpCallParams, WebMcpSource, WebMcpToolsParams};
 use crate::server::McpServer;
+use aws_lc_rs::hmac;
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use ferridriver::Page;
 use ferridriver::page_tools::PageToolGroup;
 use ferridriver::web_mcp::{WebMcpOptions, WebMcpTool};
-use ring::hmac;
-use ring::rand::{SecureRandom, SystemRandom};
 use rmcp::{
   ErrorData,
   handler::server::wrapper::Parameters,

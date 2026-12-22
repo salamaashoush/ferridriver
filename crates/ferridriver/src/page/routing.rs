@@ -79,6 +79,7 @@ impl Page {
   /// # Errors
   ///
   /// Returns an error if route interception cannot be installed on this page.
+  #[cfg(feature = "mock")]
   pub async fn route_mock(
     self: &Arc<Self>,
     router: Arc<crate::mock::MockRouter>,

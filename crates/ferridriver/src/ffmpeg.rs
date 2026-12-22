@@ -364,11 +364,7 @@ fn spawn_ffmpeg(output_path: &Path, width: u32, height: u32, fps: u32) -> Result
 /// `createWhiteImage`, a white JPEG at quality 80, at the stop time, so
 /// the file still exists at the right size.
 fn encode_blank(output_path: &Path, width: u32, height: u32, fps: u32, stop: f64) -> Result<()> {
-  let white = image::RgbImage::from_pixel(width.max(1), height.max(1), image::Rgb([255, 255, 255]));
-  let mut jpeg = Vec::new();
-  image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
-    .encode_image(&white)
-    .map_err(|e| FerriError::backend(format!("white frame: {e}")))?;
+  let jpeg = crate::imaging::blank_jpeg(width, height)?;
   encode_frames(vec![(jpeg, stop)], stop, output_path, width, height, fps)
 }
 

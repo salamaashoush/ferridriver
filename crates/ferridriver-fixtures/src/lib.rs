@@ -899,12 +899,9 @@ async fn run_tls(listener: tokio::net::TcpListener) {
   let certs = vec![cert.der().clone()];
   let key = tokio_rustls::rustls::pki_types::PrivateKeyDer::try_from(signing_key.serialize_der());
   let Ok(key) = key else { return };
-  // Name the crypto provider rather than taking the process default:
-  // cargo unifies rustls features across the workspace build, so both
-  // `ring` (here) and `aws-lc-rs` (reqwest's) end up enabled and the
-  // automatic choice panics with "Could not automatically determine the
-  // process-level CryptoProvider".
-  let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+  // Named rather than left to the process default, which panics as soon as a dependency turns
+  // on a second rustls provider.
+  let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
   let Ok(builder) =
     tokio_rustls::rustls::ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions()
   else {

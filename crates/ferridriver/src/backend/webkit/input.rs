@@ -162,6 +162,9 @@ pub async fn click(page: &WebKitPage, x: f64, y: f64, args: &BackendClickArgs) -
       },
     )
     .await?;
+    if args.delay_ms > 0 && n < count {
+      tokio::time::sleep(std::time::Duration::from_millis(args.delay_ms)).await;
+    }
   }
   Ok(())
 }

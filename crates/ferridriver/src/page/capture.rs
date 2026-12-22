@@ -286,6 +286,15 @@ impl Page {
     Ok(())
   }
 
+  pub(crate) async fn click_at_with(&self, x: f64, y: f64, args: &crate::backend::BackendClickArgs) -> Result<()> {
+    self.inner.click_at_with(x, y, args).await?;
+    *self
+      .mouse_position
+      .lock()
+      .map_err(|e| crate::error::FerriError::backend(format!("mouse position lock poisoned: {e}")))? = (x, y);
+    Ok(())
+  }
+
   /// Click at specific coordinates with button and click count options.
   ///
   /// # Errors

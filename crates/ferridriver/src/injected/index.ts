@@ -508,10 +508,8 @@ async function clickPrep(
     // Leave the page where it is.
   } else if (scrollAlign) {
     el.scrollIntoView(scrollAlign);
-  } else if (typeof (el as any).scrollIntoViewIfNeeded === 'function') {
-    (el as any).scrollIntoViewIfNeeded();
   } else {
-    el.scrollIntoView({ block: 'center', inline: 'center' });
+    scrollIntoViewIfNeeded(el);
   }
   let x: number;
   let y: number;
@@ -819,6 +817,34 @@ function checkedOf(node: Node): boolean | 'error' {
   return el ? getCheckedWithoutMixed(el) : 'error';
 }
 
+/** `backend/scroll.rs`, for the actions that run here. */
+function scrollIntoViewIfNeeded(element: Element): void {
+  if (typeof (element as any).scrollIntoViewIfNeeded === 'function') return void (element as any).scrollIntoViewIfNeeded();
+  const hidden = (el: Element) => {
+    const win = el.ownerDocument.defaultView!;
+    const box = el.getBoundingClientRect();
+    let [left, right, top, bottom] = [0, win.innerWidth, 0, win.innerHeight];
+    for (let at: any = el.parentNode; at && at.nodeType !== 9; at = at.parentNode || at.host) {
+      if (at.nodeType !== 1 || at === el.ownerDocument.body || at === el.ownerDocument.documentElement) continue;
+      const { overflowX, overflowY } = win.getComputedStyle(at);
+      const outer = at.getBoundingClientRect();
+      const [x, y] = [outer.left + at.clientLeft, outer.top + at.clientTop];
+      if (overflowX !== 'visible') [left, right] = [Math.max(left, x), Math.min(right, x + at.clientWidth)];
+      if (overflowY !== 'visible') [top, bottom] = [Math.max(top, y), Math.min(bottom, y + at.clientHeight)];
+    }
+    return { x: box.right <= left || box.left >= right, y: box.bottom <= top || box.top >= bottom };
+  };
+  let { x, y } = hidden(element);
+  try {
+    // An element its own frame shows may be out of sight with the frame.
+    for (let at = element.ownerDocument.defaultView!.frameElement; at; at = at.ownerDocument.defaultView!.frameElement) {
+      const frame = hidden(at);
+      [x, y] = [x || frame.x, y || frame.y];
+    }
+  } catch {}
+  element.scrollIntoView({ block: y ? 'center' : 'nearest', inline: x ? 'center' : 'nearest', behavior: 'instant' });
+}
+
 async function prepElementForPointer(
   el: Element,
   position: { x: number; y: number } | null,
@@ -838,10 +864,8 @@ async function prepElementForPointer(
       // Leave the page where it is.
     } else if (scrollAlign) {
       el.scrollIntoView(scrollAlign);
-    } else if (typeof (el as any).scrollIntoViewIfNeeded === 'function') {
-      (el as any).scrollIntoViewIfNeeded();
     } else {
-      el.scrollIntoView({ block: 'center', inline: 'center' });
+      scrollIntoViewIfNeeded(el);
     }
     const r = el.getBoundingClientRect();
     let x = position ? r.x + position.x : r.x + r.width / 2;

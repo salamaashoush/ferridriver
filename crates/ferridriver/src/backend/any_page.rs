@@ -237,6 +237,7 @@ impl AnyPage {
   fn emulated_media_features(&self) -> MediaFeatures {
     match self {
       AnyPage::Cdp(_) | AnyPage::WebKit(_) => MediaFeatures::ALL,
+      AnyPage::Bidi(page) if page.session.has_system_access() => MediaFeatures::ALL,
       AnyPage::Bidi(_) => MediaFeatures(&[MediaFeature::ColorScheme]),
       AnyPage::WebDriver(_) => MediaFeatures::NONE,
     }
@@ -749,6 +750,16 @@ impl AnyPage {
   /// Forwards the error of the active backend's `tap_at_with`.
   pub async fn tap_at_with(&self, x: f64, y: f64) -> Result<()> {
     page_dispatch!(self, tap_at_with(x, y))
+  }
+
+  /// Where the part of the page a phone's screen shows starts within the layout viewport, which
+  /// `getBoundingClientRect` counts from. Chromium's input counts from the former, `WebKit`'s
+  /// from the latter, and only these two emulate phones.
+  pub(crate) async fn visual_viewport_offset(&self) -> Result<(f64, f64)> {
+    match self {
+      Self::Cdp(page) => page.visual_viewport_offset().await,
+      _ => Ok((0.0, 0.0)),
+    }
   }
 
   pub(crate) fn keyboard(&self) -> &keyboard::KeyboardState {

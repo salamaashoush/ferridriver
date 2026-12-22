@@ -32,6 +32,7 @@ pub(crate) async fn run(config: FerridriverConfig, args: cli::TestRunArgs) -> an
     retries: args.retries,
     timeout: args.timeout,
     last_failed: args.last_failed,
+    quiet: crate::ui::quiet(),
     only_changed: args.only_changed,
     fail_fast: args.runner.fail_fast,
     max_failures: args.max_failures,

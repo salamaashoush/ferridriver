@@ -1015,7 +1015,7 @@ mod context;
 mod launch;
 #[cfg(test)]
 mod tests;
-mod tls;
+pub(crate) mod tls;
 
 pub use action::{
   BrowserCloseOptions, CheckOptions, ClickOptions, ContextCloseOptions, DblClickOptions, DispatchEventOptions,

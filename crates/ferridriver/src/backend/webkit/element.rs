@@ -68,7 +68,7 @@ impl WebKitElement {
   async fn center(&self) -> Result<(f64, f64)> {
     let v = self
       .call_fn_value(
-        "function(){this.scrollIntoView({block:'center',inline:'center'});\
+        "function(){this.scrollIntoViewIfNeeded();\
          const r=this.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};}",
       )
       .await?
@@ -201,14 +201,9 @@ impl WebKitElement {
   /// # Errors
   ///
   /// Returns an error when the `Runtime.callFunctionOn` call fails, or `FerriError::Evaluation`
-  /// when `scrollIntoView` throws.
+  /// when `scrollIntoViewIfNeeded` throws.
   pub async fn scroll_into_view(&self) -> Result<()> {
-    self
-      .call_fn(
-        "function(){this.scrollIntoView({block:'center',inline:'center'});}",
-        true,
-      )
-      .await?;
+    self.call_fn("function(){this.scrollIntoViewIfNeeded();}", true).await?;
     Ok(())
   }
 

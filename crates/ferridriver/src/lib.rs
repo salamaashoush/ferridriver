@@ -56,11 +56,13 @@ pub mod frame;
 pub(crate) use ferridriver_driver::frame_cache;
 pub mod har;
 pub mod heal;
+mod imaging;
 pub mod js_handle;
 pub mod locator;
 pub mod locator_builder;
 pub use ferridriver_trace::locator_generator;
 pub mod locator_handler;
+#[cfg(feature = "mock")]
 pub mod mock;
 pub mod navigation_policy;
 pub mod network;
@@ -153,3 +155,4 @@ pub mod video;
 // ── Backend sessions & workers ──
 pub mod webkit_session;
 pub mod worker;
+mod x509;

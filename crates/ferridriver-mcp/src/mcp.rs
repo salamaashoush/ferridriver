@@ -567,11 +567,7 @@ impl TenantRoutes {
     // position.
     let mut matched = None;
     for (digest, index) in &self.by_token {
-      #[expect(
-        deprecated,
-        reason = "ring 0.17 deprecated constant_time::verify_slices_are_equal without a direct slice-comparison replacement"
-      )]
-      let eq = ring::constant_time::verify_slices_are_equal(digest, &presented).is_ok();
+      let eq = aws_lc_rs::constant_time::verify_slices_are_equal(digest, &presented).is_ok();
       if eq {
         matched = Some(*index);
       }

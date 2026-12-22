@@ -1320,7 +1320,7 @@ fn build_worker_test_config(
   };
   let mut test_config = ferridriver_test::config::resolve_config_from(*state.config.test.clone(), &overrides)
     .map_err(|e| (WorkerErrorCode::InvalidArgs, format!("test config error: {e}")))?;
-  test_config.test_match = vec![spec_path.to_string_lossy().into_owned()];
+  test_config.test_match = vec![spec_path.to_string_lossy().into_owned().into()];
   test_config.script_match.clear();
   test_config.projects.clear();
   test_config.browser.headless = headless;

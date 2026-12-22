@@ -11,16 +11,19 @@
 mod browser_opts;
 mod expect;
 mod media;
+mod pattern;
 mod project;
 #[cfg(test)]
 mod tests;
 
 pub use crate::browser::{ViewportConfig, ViewportOverride};
 pub use browser_opts::*;
-use browser_opts::{one_or_many_patterns, one_or_many_reporters};
+use browser_opts::{one_or_many_patterns, one_or_many_reporters, one_or_many_servers};
 use expect::deserialize_optional_workers;
 pub use expect::*;
 pub use media::*;
+pub use pattern::{FilePattern, RegExpPattern};
+use pattern::{file_patterns, title_pattern};
 pub use project::*;
 
 use serde::{Deserialize, Serialize};
@@ -46,21 +49,6 @@ pub enum MockNotFoundConfig {
   Abort { reason: Option<String> },
   /// Fulfill the unmatched request with an HTTP status code and optional body.
   Status { status: i32, body: Option<String> },
-}
-
-impl MockNotFoundConfig {
-  /// Convert into the runtime [`ferridriver::mock::MockNotFound`] policy.
-  #[must_use]
-  pub fn to_mock_not_found(&self) -> ferridriver::mock::MockNotFound {
-    match self {
-      Self::Continue => ferridriver::mock::MockNotFound::Continue,
-      Self::Abort { reason } => ferridriver::mock::MockNotFound::Abort { reason: reason.clone() },
-      Self::Status { status, body } => ferridriver::mock::MockNotFound::Status {
-        status: *status,
-        body: body.clone(),
-      },
-    }
-  }
 }
 
 impl Serialize for MockNotFoundConfig {
@@ -293,15 +281,15 @@ pub enum BddIsolation {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TestConfig {
-  #[serde(deserialize_with = "one_or_many_patterns")]
-  pub test_match: Vec<String>,
+  #[serde(deserialize_with = "file_patterns")]
+  pub test_match: Vec<FilePattern>,
   /// Files that run as plain scripts rather than test files: each is one
   /// test whose body is the file's own top-level code, with `page`,
   /// `context`, `browser`, `request`, `expect` and `test` in scope.
   pub script_match: Vec<String>,
   pub test_dir: Option<String>,
-  #[serde(deserialize_with = "one_or_many_patterns")]
-  pub test_ignore: Vec<String>,
+  #[serde(deserialize_with = "file_patterns")]
+  pub test_ignore: Vec<FilePattern>,
   pub timeout: u64,
   /// ferridriver's flat spelling of `expect.timeout`, kept because it
   /// shipped first. `[test.expect] timeout` wins where both are set;
@@ -367,7 +355,7 @@ pub struct TestConfig {
   pub trace: TraceMode,
   #[serde(default)]
   pub storage_state: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "one_or_many_servers")]
   pub web_server: Vec<WebServerConfig>,
   pub max_failures: u32,
   pub global_timeout: u64,
@@ -385,7 +373,15 @@ pub struct TestConfig {
   #[serde(default)]
   pub report_slow_tests: Option<ReportSlowTestsConfig>,
   pub quiet: bool,
+  /// Playwright's `grep`. `configGrep` is the name this shipped under first.
+  #[serde(rename = "grep", alias = "configGrep", deserialize_with = "title_pattern")]
   pub config_grep: Option<String>,
+  /// Playwright's `grepInvert`.
+  #[serde(
+    rename = "grepInvert",
+    alias = "configGrepInvert",
+    deserialize_with = "title_pattern"
+  )]
   pub config_grep_invert: Option<String>,
   #[serde(default)]
   pub metadata: serde_json::Value,

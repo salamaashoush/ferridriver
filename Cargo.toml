@@ -198,11 +198,21 @@ clap = { version = "4", features = ["derive", "wrap_help"] }
 clap_complete = "4"
 flate2 = "1"
 sha2 = "0.11"
-ring = "0.17"
+# The one cryptography library: the one rustls and the script runtime use.
+aws-lc-rs = "1.20"
 semver = "1"
-rmcp = { version = "3.16", features = ["server", "transport-io", "transport-streamable-http-server", "tower"] }
+# Without its default `chrono`, which is unmaintained and typed only what this server never sends.
+rmcp = { version = "3.17", default-features = false, features = [
+  "base64",
+  "macros",
+  "server",
+  "skill-digest",
+  "tower",
+  "transport-io",
+  "transport-streamable-http-server",
+] }
 schemars = "1"
-jsonschema = { version = "0.60", default-features = false }
+jsonschema = { version = "0.67", default-features = false }
 axum = "0.8"
 tokio-util = "0.7"
 dashmap = "6"

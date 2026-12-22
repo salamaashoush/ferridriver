@@ -72,7 +72,7 @@ impl WebKitPage {
       .decode(encoded)
       .map_err(|e| FerriError::backend(format!("screenshot base64: {e}")))?;
     if recode_png_to_webp {
-      return crate::backend::encode_webp_from_png(&bytes, capture.quality);
+      return crate::imaging::convert(&bytes, None, None, ImageFormat::Webp, capture.quality);
     }
     Ok(bytes)
   }

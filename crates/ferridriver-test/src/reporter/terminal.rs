@@ -23,6 +23,7 @@ pub struct TerminalReporter {
   screen: Screen,
   collector: ResultCollector,
   slow_tests_config: Option<ReportSlowTestsConfig>,
+  quiet: bool,
   /// Current BDD feature/suite — used to print Feature headers when suite changes.
   current_suite: Option<String>,
 }
@@ -34,9 +35,17 @@ impl TerminalReporter {
       screen: Screen::detect(),
       collector: ResultCollector::new(),
       slow_tests_config: Some(ReportSlowTestsConfig::default()),
+      quiet: false,
       out: Out::default(),
       current_suite: None,
     }
+  }
+
+  /// Playwright's `quiet`: leave out what tests print.
+  #[must_use]
+  pub fn with_quiet(mut self, quiet: bool) -> Self {
+    self.quiet = quiet;
+    self
   }
 
   #[must_use]
@@ -183,6 +192,8 @@ impl Reporter for TerminalReporter {
         let _ = writeln!(out, "\n{}", screen.red(&base::format_error(screen, error)));
         self.out.write(&out);
       },
+
+      ReporterEvent::TestOutput(output) if !self.quiet => self.out.write_test_output(output),
 
       ReporterEvent::TestFinished { outcome } => {
         let test_id = &outcome.test_id;
@@ -492,21 +503,20 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn live_output_does_not_disturb_the_per_test_lines() {
-    // `list` buffers output onto the outcome rather than streaming it;
-    // the live event must not produce a second copy.
+  async fn output_is_printed_once_before_the_line_of_its_test() {
     let text = run(vec![
       ReporterEvent::TestOutput(Arc::new(TestOutputEvent {
         project: String::new(),
         test_id: id("adds an item"),
         stderr: false,
-        text: "chatter\n".into(),
+        text: "chatter".into(),
       })),
       ReporterEvent::TestFinished {
         outcome: outcome("adds an item", TestStatus::Passed),
       },
     ])
     .await;
-    assert!(!text.contains("chatter"), "list does not stream output: {text}");
+    assert_eq!(text.matches("chatter\n").count(), 1, "{text}");
+    assert!(text.find("chatter") < text.find("adds an item"), "{text}");
   }
 }

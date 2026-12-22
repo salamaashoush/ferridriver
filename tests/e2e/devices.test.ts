@@ -79,19 +79,6 @@ describe('device descriptors', () => {
     const device = devices['iPhone 15'];
     const ctx = await browser.newContext({ ...device });
     try {
-      if (browserName === 'firefox') {
-        // `hasTouch` has no BiDi wire and Playwright's own BiDi backend
-        // does not emulate it either — the typed refusal naming the
-        // option IS the behaviour here.
-        let msg = '';
-        try {
-          await ctx.newPage();
-        } catch (e) {
-          msg = String((e as Error).message ?? e);
-        }
-        expect(msg.includes('hasTouch')).toBe(true);
-        return;
-      }
       const page = await ctx.newPage();
       // A mobile context lays a page with no viewport meta out at the
       // 980px fallback width, so the descriptor's viewport is only

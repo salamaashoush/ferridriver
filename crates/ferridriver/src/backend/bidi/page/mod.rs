@@ -35,6 +35,7 @@ mod eval;
 mod interception;
 mod listeners;
 mod navigation;
+mod system;
 
 pub(crate) use listeners::NetworkSettings;
 use listeners::{
@@ -203,30 +204,16 @@ fn build_bidi_stack(text: &str, stack: Option<&serde_json::Value>) -> String {
 
 /// Resample a device-pixel capture of `rect` to its CSS size.
 fn to_css_pixels(bytes: Vec<u8>, rect: &crate::options::ClipRect, capture: &ScreenshotCapture) -> Result<Vec<u8>> {
-  let image = image::load_from_memory(&bytes).map_err(|error| FerriError::backend(error.to_string()))?;
   let size = |value: f64| {
     u32::try_from(f64_to_u64_saturating(value.round()))
       .unwrap_or(u32::MAX)
       .max(1)
   };
-  let (width, height) = (size(rect.width), size(rect.height));
-  if image.width() == width && image.height() == height {
+  let size = (size(rect.width), size(rect.height));
+  if crate::imaging::dimensions(&bytes) == Some(size) {
     return Ok(bytes);
   }
-  let image = image.resize_exact(width, height, image::imageops::FilterType::Lanczos3);
-  let mut output = std::io::Cursor::new(Vec::new());
-  match capture.format {
-    ImageFormat::Jpeg => image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, capture.quality.unwrap_or(80))
-      .encode_image(&image.to_rgb8())
-      .map_err(|error| FerriError::backend(error.to_string()))?,
-    ImageFormat::Png | ImageFormat::Webp => image
-      .write_to(&mut output, image::ImageFormat::Png)
-      .map_err(|error| FerriError::backend(error.to_string()))?,
-  }
-  if capture.format == ImageFormat::Webp {
-    return crate::backend::encode_webp_from_png(output.get_ref(), capture.quality);
-  }
-  Ok(output.into_inner())
+  crate::imaging::convert(&bytes, None, Some(size), capture.format, capture.quality)
 }
 
 /// Every field `apply_context_options` failed to apply, then every one
@@ -255,20 +242,11 @@ fn context_option_errors(
 /// Playwright's Rule-4 "typed Unsupported for real protocol gaps".
 ///
 /// Each is refused only when it asks for the behaviour the backend
-/// cannot produce. `hasTouch: false` asks for the default, which is
-/// what Firefox already does — and it is what a spread of a desktop
-/// device descriptor carries, so refusing it made `{ ...devices
-/// ['Desktop Firefox'] }` fail on Firefox.
+/// cannot produce.
 fn unsupported_context_options(opts: &crate::options::BrowserContextOptions) -> impl Iterator<Item = String> {
-  [
-    ("bypassCSP", opts.bypass_csp == Some(true)),
-    // browsingContext.setViewport has no touch-emulation field and
-    // Firefox exposes no other command for it.
-    ("hasTouch", opts.has_touch == Some(true)),
-  ]
-  .into_iter()
-  .filter(|(_, asked)| *asked)
-  .map(|(label, _)| format!("{label}: BiDi/Firefox backend does not yet support this context option"))
+  (opts.bypass_csp == Some(true))
+    .then(|| "bypassCSP: BiDi/Firefox backend does not yet support this context option".to_owned())
+    .into_iter()
 }
 
 /// Insert text where the document's focus is, or answer the window of the
@@ -399,6 +377,7 @@ pub struct BidiPageInner {
   /// `BidiBrowser::new_page`) skips the redundant round trip.
   emulated_viewport: Arc<std::sync::Mutex<Option<crate::options::ViewportConfig>>>,
   pub(crate) network_idle: Arc<crate::network_idle::NetworkIdle>,
+  system_input: tokio::sync::Mutex<system::SystemInput>,
   /// Idempotent latch for the route (`network.beforeRequestSent`) listener.
   /// Spawned once per page: it reads the shared `routes` map live, so a
   /// `route`/`unroute` cycle (which drains `intercept_ids`) must NOT
@@ -566,6 +545,7 @@ impl BidiPage {
     let shared = crate::backend::SharedPageState::new(&context_id);
     Self(Arc::new(BidiPageInner {
       shared,
+      system_input: tokio::sync::Mutex::default(),
       downloads_subdir: Arc::from(downloads_subdir),
       accept_downloads: Arc::new(std::sync::atomic::AtomicBool::new(true)),
       session,

@@ -532,9 +532,9 @@ fn digest(token: &str) -> [u8; 32] {
 /// 32 random bytes, hex: the default `wsPath`, and a token a caller can mint.
 #[must_use]
 pub fn random_secret() -> String {
-  use ring::rand::SecureRandom as _;
+  use aws_lc_rs::rand::SecureRandom as _;
   let mut bytes = [0u8; 32];
-  if ring::rand::SystemRandom::new().fill(&mut bytes).is_err() {
+  if aws_lc_rs::rand::SystemRandom::new().fill(&mut bytes).is_err() {
     // The system source failing is not a reason to serve a guessable path;
     // a process-unique fallback from the clock and address space keeps it
     // unguessable to anyone not on this machine.

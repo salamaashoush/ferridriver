@@ -183,11 +183,7 @@ fn verify_bearer(headers: &HeaderMap, expected_digest: &[u8; 32]) -> bool {
     return false;
   };
   let presented_digest = token_digest(presented);
-  #[expect(
-    deprecated,
-    reason = "ring 0.17 deprecated constant_time::verify_slices_are_equal without a direct slice-comparison replacement"
-  )]
-  ring::constant_time::verify_slices_are_equal(expected_digest, &presented_digest).is_ok()
+  aws_lc_rs::constant_time::verify_slices_are_equal(expected_digest, &presented_digest).is_ok()
 }
 
 /// Extract host without optional `:port` from an HTTP `Host` header value,

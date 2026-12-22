@@ -191,7 +191,7 @@ impl BidiPage {
   /// # Errors
   ///
   /// Returns `FerriError::Backend` listing, per field, each override whose `BiDi` command failed
-  /// and each option this backend cannot honour (`bypassCSP` or `hasTouch` set to true). The
+  /// and each option this backend cannot honour (`bypassCSP` set to true). The
   /// remaining fields are still applied.
   pub async fn apply_context_options(&self, opts: &crate::options::BrowserContextOptions) -> Result<()> {
     use futures::future::BoxFuture;
@@ -240,6 +240,9 @@ impl BidiPage {
         "javaScriptEnabled",
         Box::pin(self.emulate("emulation.setScriptingEnabled", json!({"enabled": v}))),
       ));
+    }
+    if opts.has_touch == Some(true) {
+      tasks.push(("hasTouch", Box::pin(self.emulate_touch())));
     }
     if let Some(accept) = opts.accept_downloads {
       tasks.push(("acceptDownloads", Box::pin(self.apply_accept_downloads(accept))));
@@ -522,38 +525,27 @@ impl BidiPage {
 
   /// # Errors
   ///
-  /// Returns `FerriError::Unsupported` when `media`, `reducedMotion`, `forcedColors` or `contrast`
-  /// is specified or `colorScheme` is neither light nor dark, and an error when
-  /// `emulation.setMediaFeaturesOverride` fails.
+  /// Returns `FerriError::Unsupported` when `colorScheme` is neither light nor dark, or when another
+  /// feature is specified and this Firefox was not launched by ferridriver; and an error when the
+  /// browser refuses an override.
   pub async fn emulate_media(&self, opts: &crate::options::EmulateMediaOptions) -> Result<()> {
     tokio::task::yield_now().await;
-    // `emulation.setMediaFeaturesOverride` is the only media command
-    // Firefox has, and of the features it lists it overrides
-    // `prefers-color-scheme` alone: the others are refused as an
-    // unsupported operation, and the media type has no command at all.
-    // Each is refused here before anything is sent, so a bag that cannot
-    // be honoured whole changes nothing.
-    if opts.media.is_specified() {
-      return Err(FerriError::unsupported(
-        "BiDi/Firefox does not support `media` emulation — no BiDi protocol command exists for it",
-      ));
+    let scheme = color_scheme_feature(&opts.color_scheme)?;
+    // BiDi overrides the colour scheme alone, and Firefox refuses it the rest.
+    let overrides: serde_json::Map<String, serde_json::Value> = [
+      ("mediumOverride", &opts.media, ""),
+      ("prefersReducedMotionOverride", &opts.reduced_motion, "none"),
+      ("forcedColorsOverride", &opts.forced_colors, "none"),
+      ("prefersContrastOverride", &opts.contrast, "none"),
+    ]
+    .into_iter()
+    .filter(|(_, value, _)| value.is_specified())
+    .map(|(field, value, unset)| (field.to_owned(), json!(value.as_value().unwrap_or(unset))))
+    .collect();
+    if !overrides.is_empty() {
+      self.set_overrides(overrides.into()).await?;
     }
-    if opts.reduced_motion.is_specified() {
-      return Err(FerriError::unsupported(
-        "BiDi/Firefox does not support `reducedMotion` emulation — Firefox refuses the prefers-reduced-motion media feature override",
-      ));
-    }
-    if opts.forced_colors.is_specified() {
-      return Err(FerriError::unsupported(
-        "BiDi/Firefox does not support `forcedColors` emulation — Firefox refuses the forced-colors media feature override",
-      ));
-    }
-    if opts.contrast.is_specified() {
-      return Err(FerriError::unsupported(
-        "BiDi/Firefox does not support `contrast` emulation — Firefox refuses the prefers-contrast media feature override",
-      ));
-    }
-    let Some(value) = color_scheme_feature(&opts.color_scheme)? else {
+    let Some(value) = scheme else {
       return Ok(());
     };
     self

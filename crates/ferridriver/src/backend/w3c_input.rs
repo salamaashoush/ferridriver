@@ -6,13 +6,21 @@
 
 use serde_json::json;
 
-/// Convert f64 pixel coordinate to a JSON integer for the `BiDi` protocol.
-/// Rounds to nearest integer and produces a `serde_json::Value::Number` without
-/// any `as` cast between float and integer types.
+/// The pixel a point falls in. The protocol takes whole pixels, and rounding a half up would
+/// name the next one.
 fn coord(v: f64) -> serde_json::Value {
-  let rounded = v.round();
-  if rounded.is_finite() {
-    serde_json::from_str(&format!("{rounded:.0}")).unwrap_or_else(|_| serde_json::Value::from(0))
+  integer(v.floor())
+}
+
+/// A distance to scroll.
+fn delta(v: f64) -> serde_json::Value {
+  integer(v.round())
+}
+
+/// A float without a fraction as a JSON integer, with no `as` cast between the two.
+fn integer(v: f64) -> serde_json::Value {
+  if v.is_finite() {
+    serde_json::from_str(&format!("{v:.0}")).unwrap_or_else(|_| serde_json::Value::from(0))
   } else {
     serde_json::Value::from(0)
   }
@@ -164,15 +172,12 @@ pub fn click_with_args(context: &str, x: f64, y: f64, args: &crate::backend::Bac
   let button = u32::from(args.button.as_bidi());
   let steps = args.steps.max(1);
   let mut actions: Vec<serde_json::Value> = Vec::new();
-  // BiDi pointer moves use `duration` in ms. Even with steps=1 we emit
-  // a final move at the destination (duration=0) so the browser's
-  // pointer state is positioned before `pointerDown`.
+  // A move that takes time gets more moves in between from Firefox, one a frame.
   for i in 1..=steps {
     let t = f64::from(i) / f64::from(steps);
     let sx = if i == steps { x } else { x * t };
     let sy = if i == steps { y } else { y * t };
-    let duration: u64 = if steps > 1 { 100 / u64::from(steps) } else { 0 };
-    actions.push(json!({"type": "pointerMove", "x": coord(sx), "y": coord(sy), "duration": duration}));
+    actions.push(json!({"type": "pointerMove", "x": coord(sx), "y": coord(sy), "duration": 0}));
   }
   for n in 1..=args.click_count {
     actions.push(json!({"type": "pointerDown", "button": button}));
@@ -180,10 +185,9 @@ pub fn click_with_args(context: &str, x: f64, y: f64, args: &crate::backend::Bac
       actions.push(json!({"type": "pause", "duration": args.delay_ms}));
     }
     actions.push(json!({"type": "pointerUp", "button": button}));
-    // Second click in a dblclick sequence — BiDi's W3C spec expects a
-    // short pause so the click_count matches. `n` used for symmetry
-    // with CDP but has no additional wire effect here.
-    let _ = n;
+    if args.delay_ms > 0 && n < args.click_count {
+      actions.push(json!({"type": "pause", "duration": args.delay_ms}));
+    }
   }
   json!({
     "context": context,
@@ -208,8 +212,7 @@ pub fn hover_with_args(context: &str, x: f64, y: f64, args: crate::backend::Back
     let t = f64::from(i) / f64::from(steps);
     let sx = if i == steps { x } else { x * t };
     let sy = if i == steps { y } else { y * t };
-    let duration: u64 = if steps > 1 { 100 / u64::from(steps) } else { 0 };
-    actions.push(json!({"type": "pointerMove", "x": coord(sx), "y": coord(sy), "duration": duration}));
+    actions.push(json!({"type": "pointerMove", "x": coord(sx), "y": coord(sy), "duration": 0}));
   }
   json!({
     "context": context,
@@ -278,8 +281,7 @@ pub fn pointer_move_smooth(
     let t = f64::from(i) / f64::from(steps);
     let x = from_x + (to_x - from_x) * t;
     let y = from_y + (to_y - from_y) * t;
-    let duration = if steps > 1 { 100 / steps } else { 0 };
-    actions.push(json!({"type": "pointerMove", "x": coord(x), "y": coord(y), "duration": duration}));
+    actions.push(json!({"type": "pointerMove", "x": coord(x), "y": coord(y), "duration": 0}));
   }
   json!({
     "context": context,
@@ -335,7 +337,7 @@ pub fn wheel_scroll(context: &str, x: f64, y: f64, delta_x: f64, delta_y: f64) -
       "type": "wheel",
       "id": "wheel",
       "actions": [
-        {"type": "scroll", "x": coord(x), "y": coord(y), "deltaX": coord(delta_x), "deltaY": coord(delta_y), "duration": 0}
+        {"type": "scroll", "x": coord(x), "y": coord(y), "deltaX": delta(delta_x), "deltaY": delta(delta_y), "duration": 0}
       ]
     }]
   })

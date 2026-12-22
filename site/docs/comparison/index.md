@@ -59,7 +59,7 @@ An honest comparison between Ferridriver and the four browser-automation framewo
 
 - **Pre-1.0 stability:** Minor releases (`0.8` → `0.9`) may still include breaking API changes until `1.0.0`.
 - **Language bindings:** Rust and TypeScript/JavaScript (`@ferridriver/test`, `@ferridriver/node`) are first-class; Python, Java, and .NET SDKs are not planned.
-- **Classic WebDriver & BiDi protocol limits:** `route`, `unroute`, `routeFromHAR`, and `recordHar` all work across CDP (`pipe` / `ws`), WebKit, and BiDi, while Classic `webdriver` does not expose network interception. On BiDi, `Download.cancel()`, engine tracing / `metrics()`, certain `emulateMedia` overrides (`media`, `reducedMotion`, `forcedColors`, `contrast`), keyboard-modifier mouse actions, background color override, and WebSocket frame observation return `Unsupported`.
+- **Classic WebDriver & BiDi protocol limits:** `route`, `unroute`, `routeFromHAR`, and `recordHar` all work across CDP (`pipe` / `ws`), WebKit, and BiDi, while Classic `webdriver` does not expose network interception. On BiDi, `Download.cancel()`, engine tracing / `metrics()`, keyboard-modifier taps, background color override, and WebSocket frame observation return `Unsupported`. A Firefox that ferridriver connects to rather than launches also refuses `hasTouch`, `emulateMedia` other than `colorScheme`, and moving the mouse out of the window.
 - **Playwright CLI skills bundle:** Ferridriver exposes coding agents through its 13-tool MCP server, named sessions (`ferridriver session`), and `ferridriver run --report`, rather than a separate `@playwright/cli`-style skills pack.
 
 :::info Features that shipped since earlier releases

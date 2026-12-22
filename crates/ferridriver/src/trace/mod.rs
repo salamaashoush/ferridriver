@@ -199,7 +199,7 @@ pub(crate) async fn spawn_screencast_pump(recorder: &Arc<TraceRecorder>, page: &
         continue;
       }
       last_ts = timestamp;
-      let (width, height) = jpeg_dimensions(&jpeg).unwrap_or((800, 600));
+      let (width, height) = crate::imaging::dimensions(&jpeg).unwrap_or((800, 600));
       let name = format!("{page_id}-{:.0}.jpeg", recorder.wall_ms().floor());
       recorder.push_resource(&TraceResource {
         name: name.clone(),
@@ -215,14 +215,6 @@ pub(crate) async fn spawn_screencast_pump(recorder: &Arc<TraceRecorder>, page: &
       }));
     }
   });
-}
-
-fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-  image::ImageReader::new(std::io::Cursor::new(bytes))
-    .with_guessed_format()
-    .ok()?
-    .into_dimensions()
-    .ok()
 }
 
 // ── Page-event recording ───────────────────────────────────────────────

@@ -72,6 +72,8 @@ pub async fn evaluate(path: &Path, cwd: &Path, caps: ScriptCaps) -> Result<serde
          `export default defineConfig({{ … }})`"
       )));
     }
+    let exported = spell_out_regular_expressions(ctx, exported)
+      .map_err(|e| ScriptError::internal(format!("config '{label}': reading its default export: {e}")))?;
     let mut document: serde_json::Value = crate::bindings::convert::serde_from_js(ctx, exported)
       .map_err(|e| ScriptError::internal(format!("config '{label}': reading its default export: {e}")))?;
     if !document.is_object() {
@@ -88,6 +90,21 @@ pub async fn evaluate(path: &Path, cwd: &Path, caps: ScriptCaps) -> Result<serde
 
   rx.try_recv()
     .map_err(|_| ScriptError::internal(format!("config '{}': produced no document", path.display())))
+}
+
+/// `testMatch: /log\.spec/i` and its like, as the data a document can hold.
+fn spell_out_regular_expressions<'js>(ctx: &rquickjs::Ctx<'js>, value: Value<'js>) -> rquickjs::Result<Value<'js>> {
+  let copy: rquickjs::Function<'js> = ctx.eval(
+    "(function copy(value) {
+      if (value instanceof RegExp) return { regExp: value.source, flags: value.flags };
+      if (Array.isArray(value)) return value.map(copy);
+      if (value === null || typeof value !== 'object') return value;
+      const prototype = Object.getPrototypeOf(value);
+      if (prototype !== null && prototype !== Object.prototype) return value;
+      return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, copy(item)]));
+    })",
+  )?;
+  copy.call((value,))
 }
 
 const FERRIDRIVER_TOP_LEVEL_KEYS: &[&str] = &[

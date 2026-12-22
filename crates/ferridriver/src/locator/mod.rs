@@ -1227,6 +1227,7 @@ mod fast;
 mod frame_locator;
 mod frame_resolve;
 mod interaction;
+pub(crate) use interaction::set_files_on;
 mod retry;
 
 pub use frame_locator::{FrameLocator, guess_mime_type};

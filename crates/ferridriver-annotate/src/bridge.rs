@@ -4,6 +4,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use ferridriver_cdp_proto::dom::DescribeNode;
 use ferridriver_cdp_proto::page::{
   AddScriptToEvaluateOnNewDocument, CreateIsolatedWorld, RemoveScriptToEvaluateOnNewDocument,
@@ -12,7 +13,6 @@ use ferridriver_cdp_proto::runtime::{
   AddBinding, BindingCalledEvent, Evaluate, ExecutionContextCreatedEvent, ExecutionContextDestroyedEvent,
   ReleaseObject, RemoveBinding,
 };
-use ring::rand::{SecureRandom as _, SystemRandom};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;

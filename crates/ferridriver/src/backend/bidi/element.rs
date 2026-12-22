@@ -233,9 +233,7 @@ impl BidiElement {
   /// Never fails; a `script.callFunction` error is ignored, and the `Result` matches the other
   /// backends' signature.
   pub async fn scroll_into_view(&self) -> Result<()> {
-    let _ = self
-      .call_fn("(el) => el.scrollIntoView({block: 'center', inline: 'center'})")
-      .await;
+    let _ = self.call_fn(crate::backend::SCROLL_INTO_VIEW_IF_NEEDED).await;
     Ok(())
   }
 }

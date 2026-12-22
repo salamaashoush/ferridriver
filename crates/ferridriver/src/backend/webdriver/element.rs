@@ -121,9 +121,7 @@ impl WebDriverElement {
   /// Forwards the error from `call_js_fn` when the `WebDriver` `POST /session/{id}/execute/sync`
   /// command that scrolls the element fails.
   pub async fn scroll_into_view(&self) -> Result<()> {
-    self
-      .call_js_fn("el => el.scrollIntoView({block:'center',inline:'center'})")
-      .await
+    self.call_js_fn(crate::backend::SCROLL_INTO_VIEW_IF_NEEDED).await
   }
 
   async fn center(&self) -> Result<(f64, f64)> {

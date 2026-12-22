@@ -23,7 +23,7 @@ workspace = true
 js-dump-leaks = ["rquickjs/dump-leaks"]
 
 [dependencies]
-ferridriver = { workspace = true }
+ferridriver = { workspace = true, features = ["mock"] }
 ferridriver-annotate = { workspace = true }
 ferridriver-audits = { workspace = true }
 ferridriver-perf = { workspace = true }

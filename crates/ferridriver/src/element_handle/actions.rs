@@ -477,9 +477,7 @@ impl ElementHandle {
 
   /// Playwright: `elementHandle.setInputFiles(files, options?)`
   /// (`/tmp/playwright/packages/playwright-core/src/client/elementHandle.ts:147`).
-  /// Delegates to [`crate::locator::Locator::set_input_files`] through
-  /// the temp-tag bridge so path / payload handling is shared with the
-  /// locator action path.
+  /// The input need not be in the document: pages make one, click it, and never attach it.
   ///
   /// # Errors
   ///
@@ -502,11 +500,17 @@ impl ElementHandle {
     opts: Option<crate::options::SetInputFilesOptions>,
   ) -> Result<()> {
     self.ensure_live()?;
-    let nonce = self.temp_tag().await?;
-    let locator = self.page().locator(&Self::temp_selector(&nonce));
-    let result = locator.set_input_files_impl(files, opts).await;
-    self.temp_untag().await;
-    result
+    let page = self.page();
+    let timeout = opts
+      .and_then(|opts| opts.timeout)
+      .unwrap_or_else(|| page.default_timeout());
+    let set = crate::locator::set_files_on(self.any_element(), page, &files);
+    if timeout == 0 {
+      return set.await;
+    }
+    tokio::time::timeout(std::time::Duration::from_millis(timeout), set)
+      .await
+      .map_err(|_| FerriError::timeout("setInputFiles", timeout))?
   }
 
   /// Atomically inject a secret/credential string directly into this verified

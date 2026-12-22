@@ -26,7 +26,7 @@ pub trait PageAudits {
   ///
   /// # Errors
   ///
-  /// Returns [`FerriError::Unsupported`] on non-Chromium backends, or a
+  /// Returns [`ferridriver::FerriError::Unsupported`] on non-Chromium backends, or a
   /// navigation/protocol/I/O error if tracing, coverage, or trace analysis
   /// fails.
   #[track_caller]

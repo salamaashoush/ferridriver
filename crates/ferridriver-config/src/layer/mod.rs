@@ -856,8 +856,12 @@ fn check_contributed_defaults(package: &str, value: &Value) -> anyhow::Result<()
 /// Deserialize the merged document, collecting keys no field claims.
 fn deserialize_document(document: &Value, warnings: &mut Vec<ConfigWarning>) -> anyhow::Result<FerridriverConfig> {
   let mut ignored = Vec::new();
-  let config: FerridriverConfig = serde_ignored::deserialize(document, |path| ignored.push(path.to_string()))
-    .map_err(|e| anyhow::anyhow!("invalid config: {e}"))?;
+  let mut at = serde_path_to_error::Track::new();
+  let tracked = serde_path_to_error::Deserializer::new(document, &mut at);
+  let config: FerridriverConfig = match serde_ignored::deserialize(tracked, |path| ignored.push(path.to_string())) {
+    Ok(config) => config,
+    Err(error) => anyhow::bail!("invalid config: {}: {error}", at.path()),
+  };
 
   for key in ignored {
     warnings.push(ConfigWarning {

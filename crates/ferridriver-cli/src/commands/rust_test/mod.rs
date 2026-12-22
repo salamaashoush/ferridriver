@@ -322,7 +322,7 @@ pub(crate) async fn run_watch(config: FerridriverConfig, args: cli::RustTestArgs
   let test_config = ferridriver_test::config::resolve_config_from(*config.test, &overrides)
     .map_err(|e| anyhow::anyhow!("config error: {e}"))?;
   let cwd = std::env::current_dir()?;
-  let globs = watch_globs(&args);
+  let globs: Vec<_> = watch_globs(&args).into_iter().map(Into::into).collect();
   let watcher = ferridriver_test::watch::FileWatcher::new(&cwd, &globs, &test_config.test_ignore)
     .map_err(|e| anyhow::anyhow!("start file watcher: {e}"))?;
   let mut sigterm = crate::commands::lifetime::Termination::new()?;

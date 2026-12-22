@@ -306,9 +306,9 @@ pub fn extract_pem_certificates(pem: &str) -> Result<Vec<Vec<u8>>> {
 /// Returns [`FerriError::InvalidArgument`] when `der` is not a valid X.509
 /// certificate.
 pub fn spki_sha256_from_der(der: &[u8]) -> Result<String> {
-  let (_, cert) = x509_parser::parse_x509_certificate(der)
-    .map_err(|error| FerriError::invalid_argument("caCerts", format!("invalid X.509 certificate DER: {error}")))?;
-  let digest = sha2::Sha256::digest(cert.public_key().raw);
+  let certificate = crate::x509::Certificate::parse(der)
+    .ok_or_else(|| FerriError::invalid_argument("caCerts", "invalid X.509 certificate DER"))?;
+  let digest = sha2::Sha256::digest(certificate.public_key_info);
   Ok(base64::engine::general_purpose::STANDARD.encode(digest))
 }
 
@@ -503,12 +503,12 @@ mod opt_pem_or_bytes {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
   use super::*;
   use crate::options::{BrowserKind, LaunchPlan};
 
   /// Self-signed ECDSA P-256 test certificate generated with OpenSSL.
-  const TEST_CERT_PEM: &str = "\
+  pub(crate) const TEST_CERT_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
 MIIBdjCCARygAwIBAgIUJIbm+KNi3H63GFV7nxLgGAuHamIwCgYIKoZIzj0EAwIw
 ITEfMB0GA1UEAwwWZmVycmlkcml2ZXItdGVzdC5sb2NhbDAeFw0yNjEyMDYyMDU1

@@ -2,23 +2,6 @@
 
 use super::*;
 
-fn transcode_png(png: &[u8], format: ImageFormat, quality: Option<u8>) -> Result<Vec<u8>> {
-  match format {
-    ImageFormat::Png => Ok(png.to_vec()),
-    ImageFormat::Jpeg => {
-      let image = image::load_from_memory_with_format(png, image::ImageFormat::Png)
-        .map_err(|e| FerriError::backend(format!("screenshot png decode: {e}")))?
-        .to_rgb8();
-      let mut out = Vec::new();
-      image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.unwrap_or(80))
-        .encode_image(&image)
-        .map_err(|e| FerriError::backend(format!("screenshot jpeg encode: {e}")))?;
-      Ok(out)
-    },
-    ImageFormat::Webp => crate::backend::encode_webp_from_png(png, quality),
-  }
-}
-
 impl CdpPage {
   // ---- Screenshots ----
 
@@ -137,8 +120,8 @@ impl CdpPage {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let bytes = screenshot::capture(&self.transport, self.session_id.as_deref(), params).await?;
-    let bytes = if transcode_from_png {
-      transcode_png(&bytes, capture.format, capture.quality)?
+    let bytes = if transcode_from_png && capture.format != ImageFormat::Png {
+      crate::imaging::convert(&bytes, None, None, capture.format, capture.quality)?
     } else {
       bytes
     };

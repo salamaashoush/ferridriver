@@ -42,7 +42,7 @@ axum = { workspace = true }
 tokio-util = { workspace = true }
 tower-service = "0.3"
 sha2 = { workspace = true }
-ring = { workspace = true }
+aws-lc-rs = { workspace = true }
 tracing = { workspace = true }
 dashmap = { workspace = true }
 arc-swap = { workspace = true }

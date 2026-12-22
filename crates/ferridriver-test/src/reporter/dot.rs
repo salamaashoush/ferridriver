@@ -21,6 +21,7 @@ pub struct DotReporter {
   screen: Screen,
   collector: ResultCollector,
   slow_tests_config: Option<ReportSlowTestsConfig>,
+  quiet: bool,
   counter: usize,
 }
 
@@ -31,9 +32,17 @@ impl DotReporter {
       screen: Screen::detect(),
       collector: ResultCollector::new(),
       slow_tests_config: Some(ReportSlowTestsConfig::default()),
+      quiet: false,
       out: Out::default(),
       counter: 0,
     }
+  }
+
+  /// Playwright's `quiet`: leave out what tests print.
+  #[must_use]
+  pub fn with_quiet(mut self, quiet: bool) -> Self {
+    self.quiet = quiet;
+    self
   }
 
   #[must_use]
@@ -92,6 +101,8 @@ impl Reporter for DotReporter {
           .write(&format!("\n{}", screen.red(&base::format_error(screen, error))));
         self.counter = 0;
       },
+      ReporterEvent::TestOutput(output) if !self.quiet => self.out.write_test_output(output),
+
       ReporterEvent::TestFinished { outcome } => {
         // The glyph describes the test, not the attempt: a retry that
         // eventually passes is one `±`, not an `F` and a `·`.

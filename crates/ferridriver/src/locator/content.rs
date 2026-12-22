@@ -437,9 +437,10 @@ impl Locator {
   pub async fn bounding_box(&self) -> Result<Option<BoundingBox>> {
     let body = format!("return ({}).call(el);", crate::screenshotter::MAIN_FRAME_BOX_FN);
     let val = self.read("boundingBox", &body, None).await?;
+    let (left, top) = self.frame.page_arc().inner().visual_viewport_offset().await?;
     Ok(crate::screenshotter::parse_rect(&val).map(|r| BoundingBox {
-      x: r.x,
-      y: r.y,
+      x: r.x - left,
+      y: r.y - top,
       width: r.width,
       height: r.height,
     }))

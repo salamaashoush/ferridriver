@@ -446,6 +446,9 @@ impl ElementHandle {
             }
           }
         }
+        let (left, top) = self.page().inner().visual_viewport_offset().await?;
+        bbox.x -= left;
+        bbox.y -= top;
         Ok(Some(bbox))
       },
       other => Err(FerriError::Evaluation(format!(

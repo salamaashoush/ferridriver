@@ -588,7 +588,7 @@ fn one_or_many_credentials<'de, D: serde::Deserializer<'de>>(
   })
 }
 
-/// Playwright's `testMatch` / `testIgnore`: one glob, or a list of them.
+/// One glob, or a list of them.
 pub(super) fn one_or_many_patterns<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
   Ok(optional_patterns(deserializer)?.unwrap_or_default())
 }
@@ -608,6 +608,34 @@ pub(super) fn optional_patterns<'de, D: serde::Deserializer<'de>>(
       OneOrMany::Many(patterns) => patterns,
     }),
   )
+}
+
+/// Playwright's `webServer`: one server, or a list of them.
+pub(super) fn one_or_many_servers<'de, D: serde::Deserializer<'de>>(
+  deserializer: D,
+) -> Result<Vec<super::WebServerConfig>, D::Error> {
+  // By hand rather than untagged, which would hide which field of a server is wrong.
+  struct Servers;
+  impl<'de> serde::de::Visitor<'de> for Servers {
+    type Value = Vec<super::WebServerConfig>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str("a web server or a list of them")
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+      Ok(Vec::new())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, list: A) -> Result<Self::Value, A::Error> {
+      Deserialize::deserialize(serde::de::value::SeqAccessDeserializer::new(list))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, server: A) -> Result<Self::Value, A::Error> {
+      Deserialize::deserialize(serde::de::value::MapAccessDeserializer::new(server)).map(|server| vec![server])
+    }
+  }
+  deserializer.deserialize_any(Servers)
 }
 
 /// Playwright's `reporter`: one reporter's name, or a list of entries.

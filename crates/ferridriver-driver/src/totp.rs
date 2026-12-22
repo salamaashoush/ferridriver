@@ -29,11 +29,11 @@ impl Algorithm {
     }
   }
 
-  fn ring(self) -> ring::hmac::Algorithm {
+  fn hmac(self) -> aws_lc_rs::hmac::Algorithm {
     match self {
-      Self::Sha1 => ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
-      Self::Sha256 => ring::hmac::HMAC_SHA256,
-      Self::Sha512 => ring::hmac::HMAC_SHA512,
+      Self::Sha1 => aws_lc_rs::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+      Self::Sha256 => aws_lc_rs::hmac::HMAC_SHA256,
+      Self::Sha512 => aws_lc_rs::hmac::HMAC_SHA512,
     }
   }
 }
@@ -114,9 +114,9 @@ impl Totp {
         "the period is at least one second",
       ));
     }
-    let key = ring::hmac::Key::new(self.algorithm.ring(), &self.secret);
+    let key = aws_lc_rs::hmac::Key::new(self.algorithm.hmac(), &self.secret);
     let counter = unix_seconds / self.period;
-    let mac = ring::hmac::sign(&key, &counter.to_be_bytes());
+    let mac = aws_lc_rs::hmac::sign(&key, &counter.to_be_bytes());
     let mac = mac.as_ref();
     // RFC 4226 dynamic truncation: the low nibble of the last byte picks
     // where the 31-bit number starts.

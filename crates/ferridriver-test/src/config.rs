@@ -8,11 +8,11 @@
 
 pub use ferridriver_config::test::{
   BddIsolation, BrowserConfig, CliOverrides, ColorSchemeSetting, ContextConfig, DEFAULT_EXPECT_TIMEOUT_MS,
-  ExpectConfig, GeolocationConfig, GracefulShutdown, HttpCredentialsConfig, MockNotFoundConfig, MocksConfig,
-  ProjectConfig, ProxyConfig, ReportSlowTestsConfig, ReporterConfig, RetryStrategy, ScreenshotMode, ScreenshotOption,
-  ShardArg, StringOrList, TestConfig, TestLocation, ToHaveScreenshotConfig, ToMatchAriaSnapshotConfig,
-  ToMatchSnapshotConfig, ToPassConfig, TraceMode, TraceOption, UpdateSnapshotsMode, VideoConfig, VideoMode,
-  VideoOption, ViewportConfig, ViewportOverride, WebServerConfig, expand_device_keys,
+  ExpectConfig, FilePattern, GeolocationConfig, GracefulShutdown, HttpCredentialsConfig, MockNotFoundConfig,
+  MocksConfig, ProjectConfig, ProxyConfig, RegExpPattern, ReportSlowTestsConfig, ReporterConfig, RetryStrategy,
+  ScreenshotMode, ScreenshotOption, ShardArg, StringOrList, TestConfig, TestLocation, ToHaveScreenshotConfig,
+  ToMatchAriaSnapshotConfig, ToMatchSnapshotConfig, ToPassConfig, TraceMode, TraceOption, UpdateSnapshotsMode,
+  VideoConfig, VideoMode, VideoOption, ViewportConfig, ViewportOverride, WebServerConfig, expand_device_keys,
 };
 
 use std::path::Path;
@@ -918,6 +918,7 @@ fn apply_run_overrides(config: &mut TestConfig, overrides: &CliOverrides) -> fer
   if let Some(dir) = &overrides.output_dir {
     config.output_dir = PathBuf::from(dir);
   }
+  config.quiet |= overrides.quiet;
   if let Some(ref patterns) = overrides.test_match {
     config.test_match.clone_from(patterns);
   }

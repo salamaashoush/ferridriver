@@ -815,7 +815,7 @@ mod tests {
   fn default_root_is_empty() {
     let root = FerridriverConfig::default();
     assert_eq!(root.mcp.server_name(), "ferridriver");
-    assert_eq!(root.test.test_match, [] as [String; 0]);
+    assert_eq!(root.test.test_match, Vec::<test::FilePattern>::new());
   }
 
   #[test]

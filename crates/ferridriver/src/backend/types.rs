@@ -325,21 +325,6 @@ pub enum ScreenshotScale {
   Device,
 }
 
-/// Re-encode a PNG capture as WebP the way Playwright's `encodeWebp`
-/// does for engines without a WebP encoder: lossless when `quality` is
-/// absent or 100, lossy at that quality otherwise.
-pub(crate) fn encode_webp_from_png(png: &[u8], quality: Option<u8>) -> Result<Vec<u8>> {
-  let image = image::load_from_memory_with_format(png, image::ImageFormat::Png)
-    .map_err(|e| FerriError::backend(format!("screenshot png decode: {e}")))?
-    .to_rgba8();
-  let webp = webp::Encoder::from_rgba(image.as_raw(), image.width(), image.height());
-  let bytes = match quality {
-    Some(q) if q < 100 => webp.encode(f32::from(q)),
-    _ => webp.encode_lossless(),
-  };
-  Ok(bytes.to_vec())
-}
-
 /// Image format for screenshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageFormat {

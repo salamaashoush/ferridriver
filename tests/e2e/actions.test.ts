@@ -283,29 +283,6 @@ describe('actions', () => {
 
   test('script_emulate_media_all_fields', async ({ page, browserName }) => {
     await page.goto(dataUrl("<div id='x'></div>"));
-    if (browserName === 'firefox') {
-      // Firefox overrides prefers-color-scheme and refuses every other
-      // media feature, and has no command for the media type. Each of
-      // those surfaces a typed Unsupported instead of silently
-      // pretending the override worked.
-      for (const bag of [
-        { media: 'print' as const },
-        { reducedMotion: 'reduce' as const },
-        { forcedColors: 'active' as const },
-        { contrast: 'more' as const },
-      ]) {
-        let msg = 'no-throw';
-        try {
-          await page.emulateMedia(bag);
-        } catch (e) {
-          msg = String((e as Error).message ?? e);
-        }
-        expect(msg.toLowerCase().includes('does not support')).toBe(true);
-      }
-      await page.emulateMedia({ colorScheme: 'dark' });
-      expect(await page.evaluate(() => matchMedia('(prefers-color-scheme: dark)').matches)).toBe(true);
-      return;
-    }
     await page.emulateMedia({
       media: 'print',
       colorScheme: 'dark',
@@ -327,8 +304,8 @@ describe('actions', () => {
     // differs by host and platform: Linux runs have reported both, and
     // macOS reports dark on CI and on an Intel Mac. Playwright's own
     // emulateMedia spec never asserts print with dark, so only the
-    // engine that defines it is held to it.
-    if (browserName !== 'webkit') {
+    // engine that defines it is held to it. Firefox prints in light.
+    if (browserName === 'chromium') {
       expect(result.dark).toBe(true);
     }
     expect(result.reduced).toBe(true);
@@ -352,16 +329,13 @@ describe('actions', () => {
     }
     await page.goto(dataUrl('<html><body>init</body></html>'));
     const override = ownDark ? ('light' as const) : ('dark' as const);
-    // Firefox emulates no other media feature, so it has no sibling to keep.
-    const sibling = browserName === 'firefox' ? {} : { reducedMotion: 'reduce' as const };
+    const sibling = { reducedMotion: 'reduce' as const };
     await page.emulateMedia({ colorScheme: override, ...sibling });
     expect(await page.evaluate("matchMedia('(prefers-color-scheme: dark)').matches")).toBe(!ownDark);
     await page.emulateMedia({ colorScheme: null });
     expect(await page.evaluate("matchMedia('(prefers-color-scheme: dark)').matches")).toBe(ownDark);
-    if (browserName !== 'firefox') {
-      // A sibling reset must not disturb the surviving override.
-      expect(await page.evaluate("matchMedia('(prefers-reduced-motion: reduce)').matches")).toBe(true);
-    }
+    // A sibling reset must not disturb the surviving override.
+    expect(await page.evaluate("matchMedia('(prefers-reduced-motion: reduce)').matches")).toBe(true);
   });
 
   test('script_drag_and_drop_trial', async ({ page }) => {
@@ -917,29 +891,13 @@ describe('actions', () => {
   });
 
   test('tap lands on its target when mobile emulation scales the page', async ({ browser, browserName }) => {
+    test.skip(browserName === 'firefox', 'Firefox lays out no page as a phone does');
     // A mobile context lays a page with no viewport meta out at 980px
     // and shrinks it to fit 390px, so CSS pixels and the engine's view
     // coordinates differ by the page scale. Both the locator tap and a
     // touchscreen tap at CSS coordinates must reach the button, not the
     // <body> under the unscaled point.
     const options = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true };
-    if (browserName === 'firefox') {
-      // `hasTouch` has no BiDi wire; the typed refusal naming the option
-      // is the behaviour (see devices.test.ts).
-      const ctx = await browser.newContext(options);
-      try {
-        let msg = '';
-        try {
-          await ctx.newPage();
-        } catch (e) {
-          msg = String((e as Error).message ?? e);
-        }
-        expect(msg.includes('hasTouch')).toBe(true);
-      } finally {
-        await ctx.close();
-      }
-      return;
-    }
     const ctx = await browser.newContext(options);
     try {
       const page = await ctx.newPage();

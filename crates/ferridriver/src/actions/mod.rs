@@ -52,14 +52,16 @@ pub(super) fn pointer_retry() -> usize {
   POINTER.try_with(|context| context.retry).unwrap_or(0)
 }
 
-/// How far the viewport of the action's frame sits from the top page's,
+/// How far a point of the action's frame, as the injected script reports it, is from the one
+/// the browser's input takes. On a phone that is the part of the page the screen shows; and
+/// everywhere it is how far the viewport of the action's frame sits from the top page's,
 /// beyond what the injected script's `frameElement` walk adds to a click
 /// point: that walk stops at the first cross-origin frame, whose
 /// `frameElement` it cannot read. Each such boundary adds its `<iframe>`'s
 /// content box, measured in the parent frame, as Playwright's
 /// `crPage._framePosition` does. Same-origin boundaries add nothing here,
 /// the walk having counted them already.
-pub(crate) async fn cross_origin_frame_offset() -> Result<(f64, f64)> {
+pub(crate) async fn input_offset(page: &AnyPage) -> Result<(f64, f64)> {
   /// Run on the owner `<iframe>`: `null` across a same-origin boundary,
   /// otherwise its content box's position in the top-most document its
   /// own same-origin ancestors reach.
@@ -73,10 +75,11 @@ pub(crate) async fn cross_origin_frame_offset() -> Result<(f64, f64)> {
       var fr = win.frameElement.getBoundingClientRect(); x += fr.x; y += fr.y; win = win.parent; \
     } \
     return { x: x, y: y }; }";
+  let (left, top) = page.visual_viewport_offset().await?;
+  let (mut dx, mut dy) = (-left, -top);
   let Some(mut frame) = POINTER.try_with(|context| context.frame.clone()).ok().flatten() else {
-    return Ok((0.0, 0.0));
+    return Ok((dx, dy));
   };
-  let (mut dx, mut dy) = (0.0, 0.0);
   while let Some(parent) = frame.parent_frame() {
     let owner = frame.frame_element().await?;
     if let Some(position) = owner.any_element().call_js_fn_value(OWNER_POSITION).await?

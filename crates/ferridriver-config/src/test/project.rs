@@ -3,6 +3,7 @@
 use super::MocksConfig;
 use super::browser_opts::{BrowserConfig, ContextConfig, optional_patterns};
 use super::expect::{ExpectConfig, deserialize_optional_workers};
+use super::pattern::{FilePattern, optional_file_patterns, title_pattern};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -175,10 +176,10 @@ impl Default for ReportSlowTestsConfig {
 #[serde(default, rename_all = "camelCase")]
 pub struct ProjectConfig {
   pub name: String,
-  #[serde(deserialize_with = "optional_patterns")]
-  pub test_match: Option<Vec<String>>,
-  #[serde(deserialize_with = "optional_patterns")]
-  pub test_ignore: Option<Vec<String>>,
+  #[serde(deserialize_with = "optional_file_patterns")]
+  pub test_match: Option<Vec<FilePattern>>,
+  #[serde(deserialize_with = "optional_file_patterns")]
+  pub test_ignore: Option<Vec<FilePattern>>,
   pub test_dir: Option<String>,
   pub browser: Option<BrowserConfig>,
   /// Playwright's project-level `use` block — where a
@@ -198,7 +199,9 @@ pub struct ProjectConfig {
   pub timeout: Option<u64>,
   pub repeat_each: Option<u32>,
   pub fully_parallel: Option<bool>,
+  #[serde(deserialize_with = "title_pattern")]
   pub grep: Option<String>,
+  #[serde(deserialize_with = "title_pattern")]
   pub grep_invert: Option<String>,
   pub dependencies: Vec<String>,
   pub teardown: Option<String>,
@@ -431,7 +434,7 @@ pub struct CliOverrides {
   pub config_path: Option<String>,
   pub output_dir: Option<String>,
   pub test_files: Vec<String>,
-  pub test_match: Option<Vec<String>>,
+  pub test_match: Option<Vec<FilePattern>>,
   pub list_only: bool,
   /// Watch mode: re-run on file changes with the interactive TUI
   /// (falls back to non-interactive re-runs without a TTY).
@@ -446,6 +449,8 @@ pub struct CliOverrides {
   pub profile: Option<String>,
   pub forbid_only: bool,
   pub last_failed: bool,
+  /// `--quiet`: leave out what tests print.
+  pub quiet: bool,
   pub video: Option<String>,
   pub trace: Option<String>,
   pub storage_state: Option<String>,
