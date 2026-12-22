@@ -450,6 +450,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   let resizeObserver: ResizeObserver | null = null;
   let mountWaitObserver: MutationObserver | null = null;
   let rafId: number | null = null;
+  let lastTamperEmitAt = 0;
 
   function emit(type: string, data: Record<string, unknown> = {}): void {
     const fn = globalThis.__fd_annotate_emit__;
@@ -473,6 +474,10 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     try {
       fn();
     } finally {
+      // Drain MutationRecords synchronously BEFORE returning so our own DOM/style
+      // updates never schedule an asynchronous tamper callback microtask.
+      docObserver?.takeRecords();
+      hostObserver?.takeRecords();
       internalMutating = false;
     }
   }
@@ -1813,8 +1818,24 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
     hostObserver = new MutationObserver(() => {
       if (internalMutating || destroyed || !host) return;
+      const attrsTampered =
+        host.getAttribute('popover') !== 'manual' ||
+        host.getAttribute('aria-hidden') !== 'true' ||
+        host.getAttribute('data-fd-internal') !== '1' ||
+        host.hasAttribute('hidden');
+      const expectedHidden = captureHidden || !isHudActive();
+      const styleTampered = expectedHidden
+        ? host.style.getPropertyValue('display') !== 'none'
+        : host.style.getPropertyValue('display') === 'none' ||
+          host.style.getPropertyValue('visibility') === 'hidden';
+      if (!attrsTampered && !styleTampered) return;
+
+      const now = Date.now();
       tampered = true;
-      emit('tamper_detected', { reason: 'host_attr_mutated' });
+      if (now - lastTamperEmitAt >= 2000) {
+        lastTamperEmitAt = now;
+        emit('tamper_detected', { reason: 'host_attr_mutated' });
+      }
       applyHostStyles(host);
       promotePopover();
     });
