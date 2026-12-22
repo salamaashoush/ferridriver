@@ -556,7 +556,8 @@ impl PageEventLoop {
     else {
       return;
     };
-    let Some(navigation) = payload.navigation else {
+    // A blob is saved without a navigation.
+    let Some(id) = payload.download.or(payload.navigation) else {
       return;
     };
     let url = payload.url;
@@ -576,7 +577,7 @@ impl PageEventLoop {
     crate::backend::shared_page::dispatch_download_started(
       &self.page.page_backref,
       &self.page.download_manager,
-      navigation,
+      id,
       url,
       suggested,
       self.page.downloads_subdir.to_path_buf(),
@@ -590,7 +591,7 @@ impl PageEventLoop {
     else {
       return;
     };
-    let Some(navigation) = payload.navigation.as_deref() else {
+    let Some(id) = payload.download.or(payload.navigation) else {
       return;
     };
     let status = if payload.status.is_empty() {
@@ -599,7 +600,7 @@ impl PageEventLoop {
       payload.status.as_str()
     };
     let download_manager = &self.page.download_manager;
-    if let Some(d) = download_manager.take_for_guid(navigation) {
+    if let Some(d) = download_manager.take_for_guid(&id) {
       if status == "canceled" {
         download_manager.report_canceled(&d, "canceled");
       } else {

@@ -289,6 +289,9 @@ pub struct DownloadWillBeginEvent {
   pub context: String,
   #[serde(default)]
   pub navigation: Option<String>,
+  /// Names the download. Browsers from before it was in the protocol name it by navigation.
+  #[serde(default)]
+  pub download: Option<String>,
   #[serde(default)]
   pub url: String,
   #[serde(default)]
@@ -303,6 +306,9 @@ pub struct DownloadEndEvent {
   pub context: String,
   #[serde(default)]
   pub navigation: Option<String>,
+  /// Names the download. Browsers from before it was in the protocol name it by navigation.
+  #[serde(default)]
+  pub download: Option<String>,
   #[serde(default)]
   pub status: String,
   #[serde(default)]
