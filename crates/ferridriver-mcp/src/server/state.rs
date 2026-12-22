@@ -1,12 +1,13 @@
 //! Shared browser state and per-context lock-free caches for [`crate::server::McpServer`].
 
+use super::event_bridge::EventBridgeHandle;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use ferridriver::annotate::AnnotationStore;
 use ferridriver::state::{BrowserState, ContextLogHandles};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{Mutex, RwLock, broadcast};
 
 /// Per-session cached diagnostics artifacts (performance trace report and compact V8 heap snapshots).
@@ -18,6 +19,42 @@ pub(crate) struct SessionDiagnostics {
   pub(crate) last_trace: Option<Arc<ferridriver_perf::Report>>,
   pub(crate) heap_baseline: Option<Arc<ferridriver::heap::HeapSnapshot>>,
   pub(crate) heap_latest: Option<Arc<ferridriver::heap::HeapSnapshot>>,
+}
+
+/// Metadata and handle for an initialized MCP client peer.
+#[derive(Clone)]
+pub(crate) struct ConnectedPeer {
+  pub(crate) peer: rmcp::Peer<rmcp::RoleServer>,
+  pub(crate) client_name: String,
+  #[expect(dead_code, reason = "retained for peer diagnostics alongside client_name")]
+  pub(crate) client_version: String,
+  pub(crate) is_claude_code: bool,
+}
+
+/// Whether the initialized MCP client supports Claude Code channel push notifications.
+pub(crate) fn is_claude_channel_client(info: &rmcp::model::InitializeRequestParams) -> bool {
+  info.client_info.name.to_ascii_lowercase().contains("claude")
+    || info
+      .capabilities
+      .experimental
+      .as_ref()
+      .is_some_and(|exp| exp.contains_key("claude/channel"))
+}
+
+/// RAII cleanup guard attached to [`SharedState`] so when the last server
+/// handle drops after starting at least one event bridge, all event descriptors
+/// owned by this PID are guaranteed to be cleaned up.
+struct EventBridgeCleanupGuard {
+  pid: u32,
+  had_bridges: AtomicBool,
+}
+
+impl Drop for EventBridgeCleanupGuard {
+  fn drop(&mut self) {
+    if self.had_bridges.load(Ordering::Relaxed) {
+      ferridriver::annotate::remove_all_event_descriptors_for_pid(self.pid);
+    }
+  }
 }
 
 /// Shared state for the MCP server.
@@ -47,6 +84,16 @@ pub struct SharedState {
   legacy_subscribers: LegacySubscribers,
   /// Monotonic subscriber ID allocator for pruning dead legacy peers.
   next_sub_id: Arc<AtomicU64>,
+  /// Registry of initialized MCP client peers (`peer_id -> ConnectedPeer`).
+  connected_peers: Arc<DashMap<u64, ConnectedPeer>>,
+  /// Monotonic peer ID allocator for [`Self::connected_peers`].
+  next_peer_id: Arc<AtomicU64>,
+  /// Per-session loopback annotation event bridges (`session -> EventBridgeHandle`).
+  event_bridges: Arc<DashMap<String, Arc<EventBridgeHandle>>>,
+  /// Serializes lazy per-session event bridge startup to avoid descriptor races.
+  event_bridge_init_lock: Arc<Mutex<()>>,
+  /// Process-wide PID descriptor cleanup guard invoked when the last clone drops.
+  event_bridge_guard: Arc<EventBridgeCleanupGuard>,
 }
 
 /// Type alias for the `ArcSwap`-wrapped ref map used for wait-free reads.
@@ -74,6 +121,14 @@ impl SharedState {
       resource_updates_tx,
       legacy_subscribers: Arc::new(DashMap::new()),
       next_sub_id: Arc::new(AtomicU64::new(1)),
+      connected_peers: Arc::new(DashMap::new()),
+      next_peer_id: Arc::new(AtomicU64::new(1)),
+      event_bridges: Arc::new(DashMap::new()),
+      event_bridge_init_lock: Arc::new(Mutex::new(())),
+      event_bridge_guard: Arc::new(EventBridgeCleanupGuard {
+        pid: std::process::id(),
+        had_bridges: AtomicBool::new(false),
+      }),
     }
   }
 
@@ -196,6 +251,140 @@ impl SharedState {
   /// Subscribe to the resource-update URI broadcast stream (used by MCP 2026-07-28 `subscriptions/listen`).
   pub(crate) fn subscribe_resource_updates(&self) -> broadcast::Receiver<String> {
     self.resource_updates_tx.subscribe()
+  }
+
+  /// Register an initialized MCP peer so server-initiated notifications
+  /// (such as `notifications/claude/channel`) and host-aware guidance can inspect
+  /// and target live clients.
+  pub(crate) fn register_connected_peer(&self, peer: rmcp::Peer<rmcp::RoleServer>) -> u64 {
+    let peer_id = self.next_peer_id.fetch_add(1, Ordering::Relaxed);
+    let peer_info = peer.peer_info();
+    let (client_name, client_version, is_claude_code) = match peer_info.as_deref() {
+      Some(info) => (
+        info.client_info.name.clone(),
+        info.client_info.version.clone(),
+        is_claude_channel_client(info),
+      ),
+      None => (String::new(), String::new(), false),
+    };
+
+    self.connected_peers.retain(|_, existing| {
+      if existing.peer.is_transport_closed() {
+        return false;
+      }
+      if let (Some(a), Some(b)) = (peer_info.as_ref(), existing.peer.peer_info().as_ref()) {
+        return !Arc::ptr_eq(a, b);
+      }
+      true
+    });
+
+    self.connected_peers.insert(
+      peer_id,
+      ConnectedPeer {
+        peer,
+        client_name,
+        client_version,
+        is_claude_code,
+      },
+    );
+    peer_id
+  }
+
+  /// Remove disconnected peers by their assigned registry IDs.
+  pub(crate) fn remove_connected_peers(&self, ids: &[u64]) {
+    for id in ids {
+      self.connected_peers.remove(id);
+    }
+  }
+
+  /// Whether at least one active MCP resource subscriber (legacy `resources/subscribe`
+  /// for `uri` or modern `subscriptions/listen`) is listening.
+  pub(crate) fn has_active_resource_subscriber(&self, uri: &str) -> bool {
+    if self.resource_updates_tx.receiver_count() > 0 {
+      return true;
+    }
+    self
+      .legacy_subscribers
+      .get(uri)
+      .is_some_and(|list| list.value().iter().any(|(_, peer)| !peer.is_transport_closed()))
+  }
+
+  /// Whether at least one live Claude Code / `claude/channel`-capable peer is connected.
+  pub(crate) fn has_claude_channel_peer(&self) -> bool {
+    self
+      .connected_peers
+      .iter()
+      .any(|entry| entry.value().is_claude_code && !entry.value().peer.is_transport_closed())
+  }
+
+  /// Return a connected live peer's client name, if known.
+  pub(crate) fn connected_client_name(&self) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    for entry in self.connected_peers.iter() {
+      let info = entry.value();
+      if info.peer.is_transport_closed() || info.client_name.trim().is_empty() {
+        continue;
+      }
+      if info.is_claude_code {
+        return Some(info.client_name.clone());
+      }
+      if fallback.is_none() {
+        fallback = Some(info.client_name.clone());
+      }
+    }
+    fallback
+  }
+
+  /// Snapshot all live Claude Code / `claude/channel`-capable connected peers.
+  pub(crate) fn claude_channel_peers(&self) -> Vec<(u64, rmcp::Peer<rmcp::RoleServer>)> {
+    self
+      .connected_peers
+      .iter()
+      .filter(|entry| entry.value().is_claude_code && !entry.value().peer.is_transport_closed())
+      .map(|entry| (*entry.key(), entry.value().peer.clone()))
+      .collect()
+  }
+
+  /// Lazily start (or return the active) loopback [`EventBridgeHandle`] for `session`.
+  pub(crate) async fn ensure_event_bridge(&self, session: &str) -> Option<Arc<EventBridgeHandle>> {
+    if let Some(existing) = self.event_bridges.get(session) {
+      return Some(Arc::clone(existing.value()));
+    }
+    let _init_guard = self.event_bridge_init_lock.lock().await;
+    if let Some(existing) = self.event_bridges.get(session) {
+      return Some(Arc::clone(existing.value()));
+    }
+    match EventBridgeHandle::start(session.to_string()).await {
+      Ok(handle) => {
+        self.event_bridge_guard.had_bridges.store(true, Ordering::Relaxed);
+        let arc = Arc::new(handle);
+        self.event_bridges.insert(session.to_string(), Arc::clone(&arc));
+        Some(arc)
+      },
+      Err(err) => {
+        tracing::warn!(session = %session, %err, "failed to start annotation event bridge");
+        None
+      },
+    }
+  }
+
+  /// Borrow the active loopback [`EventBridgeHandle`] for `session`, if one has been started.
+  pub(crate) fn get_event_bridge(&self, session: &str) -> Option<Arc<EventBridgeHandle>> {
+    self.event_bridges.get(session).map(|entry| Arc::clone(entry.value()))
+  }
+
+  /// Drop the active event bridge for `session`, stopping its listener and removing its descriptor.
+  pub(crate) fn remove_event_bridge(&self, session: &str) {
+    self.event_bridges.remove(session);
+  }
+
+  /// Stop all active event bridges and remove any remaining descriptors owned by this PID.
+  pub(crate) fn shutdown_event_bridges(&self) {
+    let had = !self.event_bridges.is_empty() || self.event_bridge_guard.had_bridges.load(Ordering::Relaxed);
+    self.event_bridges.clear();
+    if had {
+      ferridriver::annotate::remove_all_event_descriptors_for_pid(std::process::id());
+    }
   }
 
   /// Register a legacy MCP 2025-11-25 `resources/subscribe` peer for `uri`.

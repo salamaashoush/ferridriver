@@ -418,6 +418,25 @@ async fn mcp_tool_catalog_passes_mcp_08_security_lint_and_token_budget() -> anyh
       sec_findings.len()
     );
 
+    // Verify `capabilities.experimental["claude/channel"]` is advertised ONLY
+    // in standard mode with annotate enabled, and omitted in strict sandbox or `--no-annotate`.
+    let claude_channel_cap = init_rpc
+      .get("result")
+      .and_then(|r| r.get("capabilities"))
+      .and_then(|c| c.get("experimental"))
+      .and_then(|e| e.get("claude/channel"));
+    if label == "standard" {
+      ensure!(
+        claude_channel_cap.is_some_and(Value::is_object),
+        "[{label}] expected capabilities.experimental[\"claude/channel\"] object, got: {init_rpc}"
+      );
+    } else {
+      ensure!(
+        claude_channel_cap.is_none(),
+        "[{label}] expected capabilities.experimental[\"claude/channel\"] to be omitted, got: {init_rpc}"
+      );
+    }
+
     live.stop().await?;
   }
   Ok(())
@@ -1140,5 +1159,179 @@ async fn visual_annotations_resources_idempotency_subscriptions_and_opt_in_tool(
   );
 
   opt_in.stop().await?;
+  Ok(())
+}
+
+// ============================================================================
+// Test 6: End-to-end Claude Code channel push (`notifications/claude/channel`)
+//         and loopback event bridge fan-out with secret redaction
+// ============================================================================
+
+#[tokio::test]
+#[expect(
+  clippy::too_many_lines,
+  reason = "end-to-end verification of Claude Code channel push over Streamable HTTP SSE with secret redaction"
+)]
+async fn claude_code_channel_notification_pushes_redacted_framed_batch_over_sse() -> anyhow::Result<()> {
+  use ferridriver::annotate::{
+    Annotation, AnnotationBatch, AnnotationBatchState, AnnotationIntent, AnnotationKind, PinTarget, ViewportRect,
+  };
+
+  let secret_val = "claude-chan-secret-556677";
+  let secrets = Secrets::new([("CHAN_SECRET".to_string(), secret_val.to_string())]);
+  let live = LiveHttpServer::spawn(None, false, secrets).await?;
+
+  // Initialize as Claude Code (`clientInfo.name = "claude-code"`).
+  let mut client = TestMcpClient::new(live.url.clone(), None)?;
+  let init_req = json!({
+    "jsonrpc": "2.0",
+    "id": client.next_rpc_id(),
+    "method": "initialize",
+    "params": {
+      "protocolVersion": "2025-11-25",
+      "capabilities": { "experimental": { "claude/channel": {} } },
+      "clientInfo": { "name": "claude-code", "version": "2.0.0" }
+    }
+  });
+  let (status, headers, payload) = client.post_rpc(&init_req).await?;
+  ensure!(status == 200, "claude initialize expected 200, got {status}");
+  let init_rpc = payload.context("claude initialize missing payload")?;
+  ensure!(
+    init_rpc
+      .get("result")
+      .and_then(|r| r.get("capabilities"))
+      .and_then(|c| c.get("experimental"))
+      .and_then(|e| e.get("claude/channel"))
+      .is_some_and(Value::is_object),
+    "server must advertise capabilities.experimental[\"claude/channel\"]: {init_rpc}"
+  );
+  let session_id = headers
+    .get("mcp-session-id")
+    .and_then(|v| v.to_str().ok())
+    .context("missing mcp-session-id header")?
+    .to_string();
+  client.session_id = Some(session_id.clone());
+  client.protocol_version = Some("2025-11-25".to_string());
+
+  let notif = json!({
+    "jsonrpc": "2.0",
+    "method": "notifications/initialized",
+    "params": {}
+  });
+  let (notif_status, _, _) = client.post_rpc(&notif).await?;
+  ensure!(
+    notif_status == 202,
+    "notifications/initialized expected 202, got {notif_status}"
+  );
+
+  // Open standalone Streamable HTTP GET SSE stream so server-initiated notifications arrive.
+  let mut sse_stream = tokio::net::TcpStream::connect(live.addr)
+    .await
+    .context("connect SSE stream")?;
+  let sse_req = format!(
+    "GET /mcp HTTP/1.1\r\n\
+     Host: 127.0.0.1:{port}\r\n\
+     Accept: text/event-stream\r\n\
+     mcp-session-id: {session_id}\r\n\
+     mcp-protocol-version: 2025-11-25\r\n\r\n",
+    port = live.addr.port(),
+  );
+  sse_stream
+    .write_all(sse_req.as_bytes())
+    .await
+    .context("write SSE GET")?;
+
+  // Give the server a brief moment to register the SSE receiver + on_initialized peer.
+  tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+  let batch = AnnotationBatch {
+    id: "ann_chan_01".to_string(),
+    state: AnnotationBatchState::Pending,
+    url: format!("http://localhost:3000/billing?key={secret_val}"),
+    title: "Billing".to_string(),
+    viewport_width: 1280.0,
+    viewport_height: 720.0,
+    device_pixel_ratio: 2.0,
+    prompt: None,
+    pins: vec![Annotation {
+      id: "pin_1".to_string(),
+      number: 1,
+      kind: AnnotationKind::Element,
+      intent: AnnotationIntent::Fix,
+      note: "Increase spacing above invoice table".to_string(),
+      trusted_human_input: true,
+      target: PinTarget {
+        interactive_locator: Some("page.getByRole('table')".to_string()),
+        exact_selector: Some("#invoice-table".to_string()),
+        tag: "table".to_string(),
+        inner_text: Some(format!("Invoice {secret_val}")),
+        rect: ViewportRect {
+          x: 20.0,
+          y: 80.0,
+          width: 600.0,
+          height: 300.0,
+        },
+        ..Default::default()
+      },
+      source: None,
+      css: None,
+      causal: None,
+      setup_steps: Vec::new(),
+      drop_crop_artifact: None,
+      created_at_ms: 1_700_000_000_000,
+    }],
+    before_clean_path: None,
+    annotated_image_path: None,
+    before_clean_uri: None,
+    annotated_image_uri: None,
+    tampered: false,
+    created_at_ms: 1_700_000_000_000,
+    console_error_baseline: 0,
+    page_error_baseline: 0,
+    last_verification: None,
+  };
+
+  live.server.publish_annotation_batch("live:ui", &batch);
+
+  let mut received = String::new();
+  let mut buf = [0_u8; 8192];
+  let read_res = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    while !received.contains("notifications/claude/channel") {
+      let n = sse_stream.read(&mut buf).await?;
+      if n == 0 {
+        break;
+      }
+      received.push_str(&String::from_utf8_lossy(buf.get(..n).unwrap_or(&[])));
+    }
+    Ok::<(), std::io::Error>(())
+  })
+  .await;
+  ensure!(
+    read_res.is_ok(),
+    "timed out waiting for notifications/claude/channel over SSE; got: {received}"
+  );
+  ensure!(
+    received.contains("notifications/claude/channel"),
+    "missing notifications/claude/channel method: {received}"
+  );
+  ensure!(
+    !received.contains(secret_val),
+    "secret leaked in notifications/claude/channel payload: {received}"
+  );
+  ensure!(
+    received.contains("<secret>CHAN_SECRET</secret>"),
+    "expected redacted placeholder in channel notification: {received}"
+  );
+  ensure!(
+    received.contains("<human-annotation-note>Increase spacing above invoice table</human-annotation-note>"),
+    "missing trusted human note boundary in channel notification: {received}"
+  );
+  ensure!(
+    received.contains("annotation_batch") && received.contains("ann_chan_01") && received.contains("live_ui"),
+    "missing sanitized meta fields in channel notification: {received}"
+  );
+
+  drop(sse_stream);
+  live.stop().await?;
   Ok(())
 }

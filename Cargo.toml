@@ -198,7 +198,7 @@ flate2 = "1"
 sha2 = "0.11"
 ring = "0.17"
 semver = "1"
-rmcp = { version = "3.9", features = ["server", "transport-io", "transport-streamable-http-server", "tower"] }
+rmcp = { version = "3.16", features = ["server", "transport-io", "transport-streamable-http-server", "tower"] }
 schemars = "1"
 jsonschema = { version = "0.60", default-features = false }
 axum = "0.8"

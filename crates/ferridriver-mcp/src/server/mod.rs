@@ -1,6 +1,7 @@
 //! `McpServer` struct, constructors, builders, and shared submodule re-exports.
 
 mod config;
+mod event_bridge;
 mod extensions;
 mod handler;
 mod resources;
@@ -10,6 +11,7 @@ mod state;
 pub use config::{
   DEFAULT_INSTRUCTIONS, DEFAULT_SERVER_NAME, DEFAULT_SETTLE_TIMEOUT_MS, DefaultConfig, McpServerConfig,
 };
+pub use event_bridge::{EventBridgeHandle, EventEnvelope};
 pub(crate) use extensions::LoadedExtensions;
 pub use state::{SharedState, State, ctx, sess};
 

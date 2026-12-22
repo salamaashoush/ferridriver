@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use clap::Args;
+use clap::{Args, Subcommand};
 
 use super::browser::{BrowserArgs, TransportArgs};
 
@@ -137,6 +137,9 @@ pub(crate) struct AnnotateArgs {
   #[command(flatten)]
   pub config: super::ConfigSource,
 
+  #[command(subcommand)]
+  pub subcommand: Option<AnnotateSubcommand>,
+
   /// Optional starting URL to open in the headed annotation browser (e.g. `http://localhost:3000`).
   pub url: Option<String>,
 
@@ -196,6 +199,32 @@ pub(crate) struct AnnotateArgs {
   /// Initial banner prompt displayed inside the annotation HUD pill.
   #[arg(long, value_name = "TEXT", help_heading = "Annotations")]
   pub prompt: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum AnnotateSubcommand {
+  /// Block at 0% CPU until the next visual annotation batch is submitted, print it, and exit 0.
+  #[command(after_help = "Examples:\n  \
+    ferridriver annotate wait\n  \
+    ferridriver annotate wait --session default --json\n  \
+    ferridriver annotate wait --after 2 --timeout 300")]
+  Wait(AnnotateWaitArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct AnnotateWaitArgs {
+  /// MCP session name to watch (defaults to the most recent active annotation session).
+  #[arg(long)]
+  pub session: Option<String>,
+  /// Only return batches with sequence number strictly greater than this value (default: 0).
+  #[arg(long, default_value_t = 0)]
+  pub after: u64,
+  /// Maximum seconds to wait before timing out (default: 600).
+  #[arg(long, default_value_t = 600)]
+  pub timeout: u64,
+  /// Emit raw JSON payload instead of formatted Markdown brief.
+  #[arg(long)]
+  pub json: bool,
 }
 
 #[derive(Args)]

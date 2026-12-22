@@ -504,9 +504,136 @@ impl McpServer {
     }
   }
 
+  /// Lazily start (or return) the per-session loopback annotation event bridge.
+  /// Always returns `None` under strict sandbox mode.
+  pub(crate) async fn ensure_event_bridge(&self, session: &str) -> Option<Arc<super::EventBridgeHandle>> {
+    if self.config.strict_sandbox() {
+      return None;
+    }
+    self.state.ensure_event_bridge(session).await
+  }
+
+  /// Publish a finalized visual annotation batch across all active notification
+  /// channels for `session`:
+  /// 1. MCP `notifications/resources/updated` (`browser://session/{session}/annotations`)
+  /// 2. Claude Code `notifications/claude/channel` custom notification (to live channel peers)
+  /// 3. Loopback HTTP/SSE [`super::EventBridgeHandle`] (if active for `session`)
+  pub fn publish_annotation_batch(&self, session: &str, batch: &ferridriver::annotate::AnnotationBatch) {
+    let uri = format!("browser://session/{session}/annotations");
+    self.publish_resource_updated(&uri);
+
+    let raw_md = crate::tools::diagnostics::format_annotation_batch_for_mcp(self, batch);
+    let framed_md = self.redact_str(&raw_md);
+    let mut redacted_json = serde_json::to_value(batch).unwrap_or(serde_json::Value::Null);
+    self.redact_json(&mut redacted_json);
+
+    let claude_peers = self.state.claude_channel_peers();
+    if !claude_peers.is_empty()
+      && let Ok(handle) = tokio::runtime::Handle::try_current()
+    {
+      let notification = rmcp::model::ServerNotification::CustomNotification(rmcp::model::CustomNotification::new(
+        "notifications/claude/channel",
+        Some(serde_json::json!({
+          "content": framed_md,
+          "meta": {
+            "session": safe_ident(session),
+            "batch_id": safe_ident(&batch.id),
+            "pins": batch.pins.len().to_string(),
+            "event": "annotation_batch",
+          }
+        })),
+      ));
+      let state = self.state.clone();
+      handle.spawn(async move {
+        let mut dead_ids = Vec::new();
+        for (peer_id, peer) in claude_peers {
+          if peer.is_transport_closed() {
+            dead_ids.push(peer_id);
+            continue;
+          }
+          if peer.send_notification(notification.clone()).await.is_err() {
+            dead_ids.push(peer_id);
+          }
+        }
+        if !dead_ids.is_empty() {
+          state.remove_connected_peers(&dead_ids);
+        }
+      });
+    }
+
+    if let Some(bridge) = self.state.get_event_bridge(session) {
+      let _ = bridge.publish(batch.id.clone(), framed_md, redacted_json);
+    }
+  }
+
+  /// Build host-aware notification delivery guidance for `connect(annotate=true)`
+  /// and `annotate(action='enable')`, tailored to the caller's client capabilities
+  /// and active subscriptions.
+  #[must_use]
+  pub(crate) fn notification_guidance(
+    &self,
+    session: &str,
+    peer: Option<&rmcp::service::Peer<rmcp::RoleServer>>,
+  ) -> String {
+    let info = peer.and_then(rmcp::service::Peer::peer_info);
+    self.notification_guidance_for_info(session, info.as_deref())
+  }
+
+  /// Pure helper for [`Self::notification_guidance`] accepting an explicit
+  /// [`rmcp::model::InitializeRequestParams`] (also used by unit tests).
+  #[must_use]
+  pub(crate) fn notification_guidance_for_info(
+    &self,
+    session: &str,
+    peer_info: Option<&rmcp::model::InitializeRequestParams>,
+  ) -> String {
+    let uri = format!("browser://session/{session}/annotations");
+    let (is_claude_channel, client_name) = if let Some(info) = peer_info {
+      let is_claude =
+        !self.config.strict_sandbox() && self.annotate_enabled() && super::state::is_claude_channel_client(info);
+      let name = (!info.client_info.name.trim().is_empty()).then(|| info.client_info.name.clone());
+      (is_claude, name)
+    } else {
+      let is_claude = !self.config.strict_sandbox() && self.annotate_enabled() && self.state.has_claude_channel_peer();
+      (is_claude, self.state.connected_client_name())
+    };
+
+    if is_claude_channel {
+      return format!(
+        "Notification delivery: Push active via Claude Code channel (notifications/claude/channel) \
+         and resource subscription ({uri}). New batches wake you automatically when submitted — \
+         no watcher or blocking wait needed. After editing code, call annotate(action='verify')."
+      );
+    }
+
+    if self.state.has_active_resource_subscriber(&uri) {
+      return format!(
+        "Notification delivery: MCP resource subscription active on {uri}. \
+         New batches push automatically when submitted."
+      );
+    }
+
+    let client = client_name.as_deref().unwrap_or("unknown");
+    if self.config.strict_sandbox() {
+      format!(
+        "Notification delivery: Client '{client}' has no active MCP push wakeup. \
+         Read queued batches anytime via `inspect(type='annotations', session='{session}')` \
+         or `{uri}`."
+      )
+    } else {
+      format!(
+        "Notification delivery: Client '{client}' has no active MCP push wakeup. Choose the best watcher your host supports:\n\
+         - Background shell watcher (recommended when your host supports async background commands — 0% CPU, wakes you immediately on Submit/Queue): run `ferridriver annotate wait --session {session}` in the background.\n\
+         - Blocking MCP watch (for MCP-only hosts without background shell, e.g. Zed): call `annotate(action='collect', session='{session}')` — attaches to this live HUD without resetting pins and unblocks on submit.\n\
+         - Manual pull anytime: call `inspect(type='annotations', session='{session}')` or read `{uri}`."
+      )
+    }
+  }
+
   /// Enable the Mode B always-on toggleable visual annotation HUD (`Alt+Shift+A`)
-  /// on `page`, wired to `session`'s shared [`ferridriver::annotate::AnnotationStore`]
-  /// and MCP resource update notifications (`browser://session/{session}/annotations`).
+  /// on `page`, wired to `session`'s shared [`ferridriver::annotate::AnnotationStore`],
+  /// loopback event bridge, Claude Code channel push, and MCP resource update
+  /// notifications (`browser://session/{session}/annotations`).
   pub(crate) async fn enable_annotate_mode_b(
     &self,
     page: &Arc<Page>,
@@ -516,10 +643,11 @@ impl McpServer {
     const DEFAULT_MODE_B_TIMEOUT_MS: u64 = 120_000;
     let opts = self.build_annotate_options(prompt, DEFAULT_MODE_B_TIMEOUT_MS);
     let store = self.annotation_store(session);
-    let state = self.state.clone();
-    let uri = format!("browser://session/{session}/annotations");
-    let on_batch: ferridriver::annotate::BatchNotifyFn = Arc::new(move |_batch| {
-      state.publish_resource_updated(&uri);
+    let _ = self.ensure_event_bridge(session).await;
+    let server = self.clone();
+    let session_owned = session.to_string();
+    let on_batch: ferridriver::annotate::BatchNotifyFn = Arc::new(move |batch| {
+      server.publish_annotation_batch(&session_owned, batch);
     });
     page
       .enable_annotations(opts, Some(store), Some(on_batch))
@@ -598,6 +726,7 @@ impl McpServer {
   pub(crate) async fn release_context(&self, context: &str) -> Result<(), String> {
     self.invalidate_context(context);
     self.state.clear_diagnostics(context);
+    self.state.remove_event_bridge(context);
     let result = self.sessions.remove(context).await.map_err(|error| error.message);
     self.state.remove_context_lock(context);
     result
@@ -637,6 +766,7 @@ impl McpServer {
       self.sessions.clear_after(browsers).await
     };
     self.invalidate_all_caches();
+    self.state.shutdown_event_bridges();
     result.map_err(|error| error.message)
   }
 
@@ -1000,6 +1130,21 @@ impl McpServer {
 
 const UNTRUSTED_CLOSE_PREFIX: &str = "</untrusted-page-content";
 
+/// Sanitize a metadata identifier (`session`, `batch_id`) to `[a-zA-Z0-9_-]`
+/// capped at 64 characters for safe inclusion in Claude Code channel `meta` attributes.
+#[must_use]
+fn safe_ident(raw: &str) -> String {
+  let mut out = String::with_capacity(raw.len().min(64));
+  for ch in raw.chars().take(64) {
+    if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
+      out.push(ch);
+    } else {
+      out.push('_');
+    }
+  }
+  if out.is_empty() { "default".to_string() } else { out }
+}
+
 /// Truncate an auto-snapshot cleanly at a UTF-8 char boundary, appending a
 /// concise footer directing the caller to `snapshot(selector=..., interactive_only=true)`.
 #[must_use]
@@ -1303,5 +1448,83 @@ mod tests {
     }
     server.release_context("ephemeral:ctx").await.expect("release context");
     assert!(!server.state.context_locks.contains_key("ephemeral:ctx"));
+  }
+
+  #[test]
+  fn notification_guidance_adapts_to_claude_subscribed_generic_and_strict_hosts() {
+    use rmcp::model::{ClientCapabilities, Implementation, InitializeRequestParams, JsonObject};
+
+    let server = McpServer::new_headless(ConnectMode::Launch, BackendKind::CdpPipe, true);
+
+    // Case 1a: Claude Code identified by client name.
+    let claude_by_name = InitializeRequestParams::new(
+      ClientCapabilities::default(),
+      Implementation::new("claude-code", "1.0.0"),
+    );
+    let g_claude = server.notification_guidance_for_info("default", Some(&claude_by_name));
+    assert!(g_claude.contains("notifications/claude/channel"), "{g_claude}");
+    assert!(g_claude.contains("annotate(action='verify')"), "{g_claude}");
+    assert!(!g_claude.contains("ferridriver annotate wait"), "{g_claude}");
+
+    // Case 1b: Custom client advertising experimental `claude/channel`.
+    let mut exp_caps = ClientCapabilities::default();
+    exp_caps
+      .experimental
+      .get_or_insert_with(Default::default)
+      .insert("claude/channel".to_string(), JsonObject::new());
+    let claude_by_cap = InitializeRequestParams::new(exp_caps, Implementation::new("custom-agent", "0.2.0"));
+    let g_cap = server.notification_guidance_for_info("work:ui", Some(&claude_by_cap));
+    assert!(g_cap.contains("notifications/claude/channel"), "{g_cap}");
+    assert!(g_cap.contains("browser://session/work:ui/annotations"), "{g_cap}");
+
+    // Case 3: Generic hosts (Cursor, Zed, Antigravity) without active subscriber.
+    for client_name in ["cursor", "Zed", "Antigravity"] {
+      let generic =
+        InitializeRequestParams::new(ClientCapabilities::default(), Implementation::new(client_name, "1.0.0"));
+      let g_generic = server.notification_guidance_for_info("dev", Some(&generic));
+      assert!(g_generic.contains(client_name), "{g_generic}");
+      assert!(
+        g_generic.contains("ferridriver annotate wait --session dev"),
+        "{g_generic}"
+      );
+      assert!(
+        g_generic.contains("annotate(action='collect', session='dev')"),
+        "{g_generic}"
+      );
+      assert!(
+        g_generic.contains("inspect(type='annotations', session='dev')"),
+        "{g_generic}"
+      );
+    }
+
+    // Case 2: Active MCP resource subscriber takes precedence over generic host fallback.
+    let rx = server.state.subscribe_resource_updates();
+    let cursor = InitializeRequestParams::new(ClientCapabilities::default(), Implementation::new("cursor", "1.0.0"));
+    let g_sub = server.notification_guidance_for_info("dev", Some(&cursor));
+    assert!(
+      g_sub.contains("MCP resource subscription active on browser://session/dev/annotations"),
+      "{g_sub}"
+    );
+    assert!(!g_sub.contains("ferridriver annotate wait"), "{g_sub}");
+    drop(rx);
+
+    // Case 3 (strict sandbox): omits shell watcher command hint.
+    let base = unique_temp_dir("guidance-strict");
+    let strict_cfg = Arc::new(TestSecurityConfig {
+      script_root: base.join("scripts"),
+      artifacts_root: base.join("artifacts"),
+      strict: true,
+      remote: false,
+      frame: None,
+    });
+    let strict_server = McpServer::with_options(ConnectMode::Launch, BackendKind::CdpPipe, true, strict_cfg);
+    let g_strict = strict_server.notification_guidance_for_info("dev", Some(&cursor));
+    assert!(!g_strict.contains("ferridriver annotate wait"), "{g_strict}");
+    assert!(
+      g_strict.contains("inspect(type='annotations', session='dev')"),
+      "{g_strict}"
+    );
+    assert!(g_strict.contains("browser://session/dev/annotations"), "{g_strict}");
+    let _ = std::fs::remove_dir_all(&base);
   }
 }

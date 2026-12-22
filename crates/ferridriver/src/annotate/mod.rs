@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustc_hash::FxHashMap;
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot};
 
 use crate::backend::AnyPage;
 use crate::error::{FerriError, Result};
@@ -39,20 +39,25 @@ use crate::page::Page;
 use bridge::{AnnotateController, AnnotateHudHandle, CollectDropGuard, HudEvent, HudMode, RawBatchSubmit, RawPinEvent};
 use resolver::{ProvenanceResolver, collect_causal_context};
 pub use store::{
-  AnnotationStore, MAX_BATCHES, discovery_descriptor_path, is_loopback_ws_endpoint, read_live_discovery_descriptor,
-  remove_discovery_descriptor, write_discovery_descriptor,
+  AnnotationStore, MAX_BATCHES, discovery_descriptor_path, event_descriptor_dir, event_descriptor_path,
+  is_loopback_ws_endpoint, read_live_discovery_descriptor, read_live_event_descriptor,
+  remove_all_event_descriptors_for_pid, remove_discovery_descriptor, remove_event_descriptor,
+  write_discovery_descriptor, write_event_descriptor,
 };
 pub use types::{
-  AnnotateDiscoveryDescriptor, AnnotateOptions, AnnotateSupport, Annotation, AnnotationBatch, AnnotationBatchState,
-  AnnotationIntent, AnnotationKind, BoxModelSummary, CausalConsoleError, CausalContext, CausalNetworkFailure,
-  CssProvenance, CssRuleMatch, DesignTokenMatch, GeometryDelta, GraduatedCheck, GuardrailReport, HandlerProvenance,
-  OwnerFrame, PinTarget, PinVerifyResult, PinVerifyStatus, SetupStep, SiblingAlignment, SourceProvenance, StyleDelta,
-  VerifyOptions, VerifyReport, ViewportRect,
+  AnnotateDiscoveryDescriptor, AnnotateEventDescriptor, AnnotateOptions, AnnotateSupport, Annotation, AnnotationBatch,
+  AnnotationBatchState, AnnotationIntent, AnnotationKind, BoxModelSummary, CausalConsoleError, CausalContext,
+  CausalNetworkFailure, CssProvenance, CssRuleMatch, DesignTokenMatch, GeometryDelta, GraduatedCheck, GuardrailReport,
+  HandlerProvenance, OwnerFrame, PinTarget, PinVerifyResult, PinVerifyStatus, SetupStep, SiblingAlignment,
+  SourceProvenance, StyleDelta, VerifyOptions, VerifyReport, ViewportRect,
 };
 pub use verify::verify_batch;
 
 /// Callback invoked whenever a Mode B annotation batch is finalized and pushed into a store.
 pub type BatchNotifyFn = Arc<dyn Fn(&AnnotationBatch) + Send + Sync>;
+
+/// Broadcast channel capacity for finalized Mode B annotation batches.
+const MODE_B_BROADCAST_CAPACITY: usize = 16;
 
 /// Per-page annotation controller state stored on [`Page`].
 pub(crate) struct AnnotatePageState {
@@ -60,6 +65,10 @@ pub(crate) struct AnnotatePageState {
   mode_b_handle: Option<AnnotateHudHandle>,
   /// Background worker processing Mode B capture-on-drop and batch queue events.
   mode_b_task: Option<tokio::task::JoinHandle<()>>,
+  /// Broadcast sender for finalized Mode B [`AnnotationBatch`]es.
+  mode_b_batch_tx: Option<broadcast::Sender<AnnotationBatch>>,
+  /// Live count of pins currently staged on the active Mode B HUD.
+  mode_b_pin_count: Arc<AtomicUsize>,
   /// Attached annotation store (defaults to a page-local store; MCP attaches its session store).
   store: Arc<AnnotationStore>,
 }
@@ -69,6 +78,8 @@ impl Default for AnnotatePageState {
     Self {
       mode_b_handle: None,
       mode_b_task: None,
+      mode_b_batch_tx: None,
+      mode_b_pin_count: Arc::new(AtomicUsize::new(0)),
       store: Arc::new(AnnotationStore::new()),
     }
   }
@@ -99,6 +110,15 @@ impl AnnotatePageState {
     self.mode_b_handle.is_some()
   }
 
+  /// Subscribe to finalized Mode B batches and live staged pin count when Mode B is active.
+  #[must_use]
+  pub(crate) fn subscribe_mode_b(&self) -> Option<(broadcast::Receiver<AnnotationBatch>, Arc<AtomicUsize>)> {
+    self
+      .mode_b_batch_tx
+      .as_ref()
+      .map(|tx| (tx.subscribe(), Arc::clone(&self.mode_b_pin_count)))
+  }
+
   /// Shut down any active Mode B HUD controller and background worker.
   pub(crate) fn disable_mode_b(&mut self) {
     if let Some(handle) = self.mode_b_handle.take() {
@@ -107,6 +127,8 @@ impl AnnotatePageState {
     if let Some(task) = self.mode_b_task.take() {
       task.abort();
     }
+    self.mode_b_batch_tx = None;
+    self.mode_b_pin_count.store(0, Ordering::Relaxed);
   }
 }
 
@@ -343,24 +365,34 @@ pub async fn enable_mode_b(
   state.store = Arc::clone(&store);
 
   let (handle, event_rx) = AnnotateController::start(cdp, HudMode::Enable, options.prompt.clone()).await?;
+  let (batch_tx, _initial_rx) = broadcast::channel(MODE_B_BROADCAST_CAPACITY);
+  let pin_count = Arc::new(AtomicUsize::new(0));
 
   let worker_page = Arc::clone(page);
   let worker_handle = handle.clone();
   let worker_store = Arc::clone(&store);
+  let worker_batch_tx = batch_tx.clone();
+  let worker_pin_count = Arc::clone(&pin_count);
   let task = tokio::spawn(async move {
     Box::pin(run_mode_b_worker(
       worker_page,
       worker_handle,
       event_rx,
       options,
-      worker_store,
-      on_batch,
+      ModeBWorkerSink {
+        store: worker_store,
+        on_batch,
+        batch_tx: worker_batch_tx,
+        pin_count: worker_pin_count,
+      },
     ))
     .await;
   });
 
   state.mode_b_handle = Some(handle);
   state.mode_b_task = Some(task);
+  state.mode_b_batch_tx = Some(batch_tx);
+  state.mode_b_pin_count = pin_count;
   Ok(())
 }
 
@@ -431,13 +463,19 @@ async fn run_collect_event_worker(
   }
 }
 
+struct ModeBWorkerSink {
+  store: Arc<AnnotationStore>,
+  on_batch: Option<BatchNotifyFn>,
+  batch_tx: broadcast::Sender<AnnotationBatch>,
+  pin_count: Arc<AtomicUsize>,
+}
+
 async fn run_mode_b_worker(
   page: Arc<Page>,
   handle: AnnotateHudHandle,
   mut event_rx: mpsc::UnboundedReceiver<HudEvent>,
   options: AnnotateOptions,
-  store: Arc<AnnotationStore>,
-  on_batch: Option<BatchNotifyFn>,
+  sink: ModeBWorkerSink,
 ) {
   let mut resolver: Option<ProvenanceResolver> = None;
   let mut captured: FxHashMap<String, CapturedPinState> = FxHashMap::default();
@@ -446,6 +484,7 @@ async fn run_mode_b_worker(
   while let Some(event) = event_rx.recv().await {
     match event {
       HudEvent::PinDropped(raw_pin) => {
+        sink.pin_count.fetch_add(1, Ordering::Relaxed);
         let state = Box::pin(capture_pin_on_drop(&page, &handle, &mut resolver, &raw_pin, &options)).await;
         if let Some(label) = build_preview_label(&state.annotation) {
           handle.update_pin_preview(raw_pin.pin_id.clone(), label, raw_pin.session_id.clone());
@@ -458,9 +497,14 @@ async fn run_mode_b_worker(
         }
       },
       HudEvent::PinDeleted { pin_id, .. } => {
-        captured.remove(&pin_id);
+        if captured.remove(&pin_id).is_some() {
+          let _ = sink
+            .pin_count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| Some(c.saturating_sub(1)));
+        }
       },
       HudEvent::BatchSubmitted(submit) => {
+        sink.pin_count.store(0, Ordering::Relaxed);
         let taken = std::mem::take(&mut captured);
         let started_at_ms = now_ms();
         match Box::pin(build_final_batch(
@@ -469,7 +513,7 @@ async fn run_mode_b_worker(
           submit,
           taken,
           &options,
-          Some(&store),
+          Some(&sink.store),
           AnnotationBatchState::Pending,
           console_baseline,
           page_error_baseline,
@@ -479,9 +523,10 @@ async fn run_mode_b_worker(
         {
           Ok(batch) => {
             handle.show_toast(format!("Queued {} ({} pin(s))", batch.id, batch.pins.len()));
-            if let Some(ref notify) = on_batch {
+            if let Some(ref notify) = sink.on_batch {
               notify(&batch);
             }
+            let _ = sink.batch_tx.send(batch);
           },
           Err(err) => {
             tracing::warn!(%err, "failed to finalize Mode B annotation batch");
@@ -494,6 +539,7 @@ async fn run_mode_b_worker(
         }
       },
       HudEvent::BatchCancelled { .. } => {
+        sink.pin_count.store(0, Ordering::Relaxed);
         captured.clear();
         if let Some(ref mut res) = resolver {
           res.disable_debugger().await;
@@ -1039,4 +1085,57 @@ const fn intent_label(intent: AnnotationIntent) -> &'static str {
 fn now_ms() -> u64 {
   let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
   u64::try_from(dur.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn sample_batch(id: &str) -> AnnotationBatch {
+    AnnotationBatch {
+      id: id.to_string(),
+      state: AnnotationBatchState::Pending,
+      url: "http://localhost:3000/".to_string(),
+      title: "App".to_string(),
+      viewport_width: 1280.0,
+      viewport_height: 720.0,
+      device_pixel_ratio: 1.0,
+      prompt: None,
+      pins: Vec::new(),
+      before_clean_path: None,
+      annotated_image_path: None,
+      before_clean_uri: None,
+      annotated_image_uri: None,
+      tampered: false,
+      created_at_ms: 1_700_000_000_000,
+      console_error_baseline: 0,
+      page_error_baseline: 0,
+      last_verification: None,
+    }
+  }
+
+  #[test]
+  fn annotate_page_state_mode_b_subscribe_broadcast_and_disable() {
+    let mut state = AnnotatePageState::default();
+    assert!(state.subscribe_mode_b().is_none());
+
+    let (tx, _rx) = broadcast::channel(MODE_B_BROADCAST_CAPACITY);
+    state.mode_b_batch_tx = Some(tx.clone());
+    state.mode_b_pin_count.store(2, Ordering::Relaxed);
+
+    let sub = state.subscribe_mode_b();
+    assert!(sub.is_some());
+    if let Some((mut rx, pin_count)) = sub {
+      assert_eq!(pin_count.load(Ordering::Relaxed), 2);
+      let batch = sample_batch("ann_01");
+      let _ = tx.send(batch.clone());
+      assert_eq!(rx.try_recv().ok(), Some(batch));
+
+      drop(tx);
+      state.disable_mode_b();
+      assert_eq!(pin_count.load(Ordering::Relaxed), 0);
+      assert!(matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Closed)));
+    }
+    assert!(state.subscribe_mode_b().is_none());
+  }
 }

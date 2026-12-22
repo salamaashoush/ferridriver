@@ -15,24 +15,12 @@ impl McpServer {
     description = "Attach to a running Chrome via debugger `url`/`auto_discover`, OR launch/switch any session's browser (`chromium`/`firefox`/`webkit`/`lightpanda`) and `headless` mode, optionally preserving state, opening `open_url`, and enabling live `annotate` HUD.",
     annotations(read_only_hint = false, open_world_hint = true)
   )]
-  async fn connect(&self, Parameters(p): Parameters<ConnectParams>) -> Result<CallToolResult, ErrorData> {
-    self.validate_connect_params(&p).await?;
-    let s = sess(p.session.as_opt());
-    // Same serialization every other tool takes: without it a connect
-    // racing a navigate on the same session has both sides cold-start
-    // the context and open a page apiece.
-    let _guard = self.session_guard(s).await;
-    // Parse the composite session key to get the instance name.
-    // "staging:admin" -> instance="staging", context="admin"
-    // The connect operation targets the browser instance, not the context.
-    let key = self.state.session_key(s).await;
-    let instance = key.instance.to_string();
-
-    if p.url.is_some() || p.auto_discover == Some(true) {
-      Box::pin(self.connect_attach(&p, s, &instance)).await
-    } else {
-      Box::pin(self.connect_launch_or_switch(&p, s, &instance)).await
-    }
+  async fn connect(
+    &self,
+    Parameters(p): Parameters<ConnectParams>,
+    peer: rmcp::service::Peer<rmcp::RoleServer>,
+  ) -> Result<CallToolResult, ErrorData> {
+    Box::pin(self.connect_impl(p, Some(&peer))).await
   }
 
   #[tool(
@@ -244,6 +232,30 @@ impl McpServer {
 }
 
 impl McpServer {
+  async fn connect_impl(
+    &self,
+    p: ConnectParams,
+    peer: Option<&rmcp::service::Peer<rmcp::RoleServer>>,
+  ) -> Result<CallToolResult, ErrorData> {
+    self.validate_connect_params(&p).await?;
+    let s = sess(p.session.as_opt());
+    // Same serialization every other tool takes: without it a connect
+    // racing a navigate on the same session has both sides cold-start
+    // the context and open a page apiece.
+    let _guard = self.session_guard(s).await;
+    // Parse the composite session key to get the instance name.
+    // "staging:admin" -> instance="staging", context="admin"
+    // The connect operation targets the browser instance, not the context.
+    let key = self.state.session_key(s).await;
+    let instance = key.instance.to_string();
+
+    if p.url.is_some() || p.auto_discover == Some(true) {
+      Box::pin(self.connect_attach(&p, s, &instance, peer)).await
+    } else {
+      Box::pin(self.connect_launch_or_switch(&p, s, &instance, peer)).await
+    }
+  }
+
   pub(crate) async fn check_navigation_policy(&self, url: &str) -> Result<(), ErrorData> {
     if let Some(policy) = self.config.navigation_policy() {
       policy.check_url_async(url).await.map_err(Self::err)?;
@@ -304,18 +316,20 @@ impl McpServer {
     session: &str,
     open_url: Option<&str>,
     annotate: Option<bool>,
-  ) -> Result<Option<&'static str>, ErrorData> {
+    peer: Option<&rmcp::service::Peer<rmcp::RoleServer>>,
+  ) -> Result<Option<String>, ErrorData> {
     if let Some(target_url) = open_url {
       page.goto(target_url).await.map_err(Self::err)?;
     }
     match annotate {
       Some(true) => {
         self.enable_annotate_mode_b(page, session, None).await?;
-        Ok(Some("Annotation HUD enabled (Alt+Shift+A)."))
+        let guidance = self.notification_guidance(session, peer);
+        Ok(Some(format!("Annotation HUD enabled (Alt+Shift+A).\n{guidance}")))
       },
       Some(false) => {
         page.disable_annotations().await;
-        Ok(Some("Annotation HUD disabled."))
+        Ok(Some("Annotation HUD disabled.".to_string()))
       },
       None => Ok(None),
     }
@@ -326,6 +340,7 @@ impl McpServer {
     p: &ConnectParams,
     session: &str,
     instance: &str,
+    peer: Option<&rmcp::service::Peer<rmcp::RoleServer>>,
   ) -> Result<CallToolResult, ErrorData> {
     let header = if let Some(url) = p.url.as_deref() {
       let page_count = {
@@ -363,7 +378,7 @@ impl McpServer {
 
     let page = Box::pin(self.page(session)).await?;
     let hud_note = self
-      .apply_connect_post_actions(&page, session, p.open_url.as_deref(), p.annotate)
+      .apply_connect_post_actions(&page, session, p.open_url.as_deref(), p.annotate, peer)
       .await?;
     let (tabs, snap) = tokio::join!(self.tabs_section(session), self.snap(&page, session));
     let hint = self.pending_annotations_hint(session);
@@ -379,6 +394,7 @@ impl McpServer {
     p: &ConnectParams,
     session: &str,
     instance: &str,
+    peer: Option<&rmcp::service::Peer<rmcp::RoleServer>>,
   ) -> Result<CallToolResult, ErrorData> {
     if p.browser.is_none() && p.headless.is_none() && p.open_url.is_none() && p.annotate.is_none() {
       return Err(Self::err(
@@ -440,7 +456,7 @@ impl McpServer {
 
     let page = Box::pin(self.page(session)).await?;
     let hud_note = self
-      .apply_connect_post_actions(&page, session, p.open_url.as_deref(), p.annotate)
+      .apply_connect_post_actions(&page, session, p.open_url.as_deref(), p.annotate, peer)
       .await?;
 
     let verb = if outcome.relaunched {
@@ -547,29 +563,38 @@ mod tests {
     let server = McpServer::with_config(ConnectMode::Launch, BackendKind::CdpPipe, Arc::new(StrictSandboxConfig));
 
     let err_url = server
-      .connect(Parameters(ConnectParams {
-        url: Some("http://127.0.0.1:9222".to_owned()),
-        ..Default::default()
-      }))
+      .connect_impl(
+        ConnectParams {
+          url: Some("http://127.0.0.1:9222".to_owned()),
+          ..Default::default()
+        },
+        None,
+      )
       .await
       .expect_err("connect(url) must fail under strict sandbox");
     assert!(err_url.message.contains("strict sandbox"), "{}", err_url.message);
 
     let err_dir = server
-      .connect(Parameters(ConnectParams {
-        auto_discover: Some(true),
-        user_data_dir: Some("/etc".to_owned()),
-        ..Default::default()
-      }))
+      .connect_impl(
+        ConnectParams {
+          auto_discover: Some(true),
+          user_data_dir: Some("/etc".to_owned()),
+          ..Default::default()
+        },
+        None,
+      )
       .await
       .expect_err("connect(user_data_dir) must fail under strict sandbox");
     assert!(err_dir.message.contains("strict sandbox"), "{}", err_dir.message);
 
     let err_discover = server
-      .connect(Parameters(ConnectParams {
-        auto_discover: Some(true),
-        ..Default::default()
-      }))
+      .connect_impl(
+        ConnectParams {
+          auto_discover: Some(true),
+          ..Default::default()
+        },
+        None,
+      )
       .await
       .expect_err("connect(auto_discover=true) must fail under strict sandbox");
     assert!(
@@ -579,19 +604,25 @@ mod tests {
     );
 
     let err_headed = server
-      .connect(Parameters(ConnectParams {
-        headless: Some(false),
-        ..Default::default()
-      }))
+      .connect_impl(
+        ConnectParams {
+          headless: Some(false),
+          ..Default::default()
+        },
+        None,
+      )
       .await
       .expect_err("connect(headless=false) must fail under strict sandbox");
     assert!(err_headed.message.contains("strict sandbox"), "{}", err_headed.message);
 
     let err_annotate = server
-      .connect(Parameters(ConnectParams {
-        annotate: Some(true),
-        ..Default::default()
-      }))
+      .connect_impl(
+        ConnectParams {
+          annotate: Some(true),
+          ..Default::default()
+        },
+        None,
+      )
       .await
       .expect_err("connect(annotate=true) must fail under strict sandbox");
     assert!(
@@ -614,11 +645,14 @@ mod tests {
     let server = McpServer::new_headless(ConnectMode::Launch, BackendKind::CdpPipe, true);
 
     let err_disambig = server
-      .connect(Parameters(ConnectParams {
-        url: Some("ws://127.0.0.1:9222/devtools/browser/abc".to_owned()),
-        headless: Some(false),
-        ..Default::default()
-      }))
+      .connect_impl(
+        ConnectParams {
+          url: Some("ws://127.0.0.1:9222/devtools/browser/abc".to_owned()),
+          headless: Some(false),
+          ..Default::default()
+        },
+        None,
+      )
       .await
       .expect_err("connect(url + headless) must fail with disambiguation error");
     assert!(
@@ -628,11 +662,14 @@ mod tests {
     );
 
     let err_headless_annotate = server
-      .connect(Parameters(ConnectParams {
-        headless: Some(true),
-        annotate: Some(true),
-        ..Default::default()
-      }))
+      .connect_impl(
+        ConnectParams {
+          headless: Some(true),
+          annotate: Some(true),
+          ..Default::default()
+        },
+        None,
+      )
       .await
       .expect_err("connect(headless=true, annotate=true) must fail fast");
     assert!(
@@ -642,11 +679,14 @@ mod tests {
     );
 
     let err_lightpanda_headed = server
-      .connect(Parameters(ConnectParams {
-        browser: Some(BrowserChoice::Lightpanda),
-        headless: Some(false),
-        ..Default::default()
-      }))
+      .connect_impl(
+        ConnectParams {
+          browser: Some(BrowserChoice::Lightpanda),
+          headless: Some(false),
+          ..Default::default()
+        },
+        None,
+      )
       .await
       .expect_err("connect(lightpanda, headless=false) must fail fast");
     assert!(
@@ -656,11 +696,14 @@ mod tests {
     );
 
     let err_firefox_annotate = server
-      .connect(Parameters(ConnectParams {
-        browser: Some(BrowserChoice::Firefox),
-        annotate: Some(true),
-        ..Default::default()
-      }))
+      .connect_impl(
+        ConnectParams {
+          browser: Some(BrowserChoice::Firefox),
+          annotate: Some(true),
+          ..Default::default()
+        },
+        None,
+      )
       .await
       .expect_err("connect(firefox, annotate=true) must fail fast");
     assert!(
@@ -670,7 +713,7 @@ mod tests {
     );
 
     let err_empty = server
-      .connect(Parameters(ConnectParams::default()))
+      .connect_impl(ConnectParams::default(), None)
       .await
       .expect_err("connect with no fields must fail with usage error");
     assert!(err_empty.message.contains("open_url"), "{}", err_empty.message);
@@ -761,10 +804,13 @@ mod tests {
     );
 
     let err_connect_open_url = server
-      .connect(Parameters(ConnectParams {
-        open_url: Some("http://169.254.169.254/latest/meta-data/".to_owned()),
-        ..Default::default()
-      }))
+      .connect_impl(
+        ConnectParams {
+          open_url: Some("http://169.254.169.254/latest/meta-data/".to_owned()),
+          ..Default::default()
+        },
+        None,
+      )
       .await
       .expect_err("connect(open_url) blocked by navigation_policy must fail before browser launch");
     assert!(

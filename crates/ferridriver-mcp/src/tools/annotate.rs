@@ -7,10 +7,14 @@
 
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
-use ferridriver::annotate::{PinVerifyStatus, VerifyOptions, VerifyReport};
+use ferridriver::annotate::{
+  AnnotationBatch, AnnotationBatchState, CollectSession, PinVerifyStatus, VerifyOptions, VerifyReport,
+};
 use ferridriver::options::BrowserKind;
 use ferridriver::state::LaunchInstanceRequest;
 use rmcp::{
@@ -203,6 +207,18 @@ fn format_verify_report_markdown(report: &VerifyReport) -> String {
   out
 }
 
+enum CollectPhase1 {
+  ImmediateBatch(Box<AnnotationBatch>),
+  AttachModeB {
+    rx: tokio::sync::broadcast::Receiver<AnnotationBatch>,
+    pin_count: Arc<AtomicUsize>,
+  },
+  StartModeA {
+    page: Arc<ferridriver::Page>,
+    collect_session: Box<CollectSession>,
+  },
+}
+
 impl McpServer {
   /// Ensure the session targets a headed Chromium window for interactive visual
   /// annotation:
@@ -297,15 +313,118 @@ impl McpServer {
   ) -> Result<CallToolResult, ErrorData> {
     match p.action {
       AnnotateAction::Collect => Box::pin(self.annotate_collect(p, peer, progress_token, ct)).await,
-      AnnotateAction::Enable => Box::pin(self.annotate_enable(p)).await,
+      AnnotateAction::Enable => Box::pin(self.annotate_enable(p, &peer)).await,
       AnnotateAction::Disable => Box::pin(self.annotate_disable(p)).await,
       AnnotateAction::Verify => Box::pin(self.annotate_verify(p)).await,
       AnnotateAction::Clear => Ok(self.annotate_clear(&p)?),
     }
   }
 
-  /// Mode A: 3-phase lock-free collection so waiting for human input NEVER
-  /// blocks other MCP tools or holds `session_guard`.
+  async fn render_annotation_batch_result(&self, batch: &AnnotationBatch) -> CallToolResult {
+    let formatted = format_annotation_batch_for_mcp(self, batch);
+    let mut blocks = vec![self.text(formatted)];
+
+    let image_path = batch
+      .annotated_image_path
+      .as_deref()
+      .or(batch.before_clean_path.as_deref());
+    if let Some(path) = image_path
+      && let Some((img_block, _)) = read_image_block(path).await
+    {
+      blocks.push(img_block);
+    }
+    if let Some(ref uri) = batch.annotated_image_uri {
+      blocks.push(resource_link_for_artifact(uri, batch.annotated_image_path.as_deref()).await);
+    }
+    if let Some(ref uri) = batch.before_clean_uri {
+      blocks.push(resource_link_for_artifact(uri, batch.before_clean_path.as_deref()).await);
+    }
+
+    CallToolResult::success(blocks)
+  }
+
+  /// Wait for the next submitted batch from an already-active Mode B HUD with
+  /// zero session locks held, keeping the Mode B HUD alive on submit, timeout,
+  /// or cancellation.
+  async fn wait_mode_b_collect(
+    &self,
+    session: &str,
+    mut rx: tokio::sync::broadcast::Receiver<AnnotationBatch>,
+    pin_count: Arc<AtomicUsize>,
+    timeout_ms: u64,
+    peer: &Peer<RoleServer>,
+    progress_token: Option<&ProgressToken>,
+    ct: &CancellationToken,
+  ) -> Result<CallToolResult, ErrorData> {
+    let initial_pins = pin_count.load(Ordering::Relaxed);
+    Self::emit_progress(
+      peer,
+      progress_token,
+      f64::from(u32::try_from(initial_pins).unwrap_or(u32::MAX)),
+      None,
+      "Attached to live annotation HUD — waiting for human pins and Queue/Submit",
+    )
+    .await;
+
+    let mut deadline = std::pin::pin!(tokio::time::sleep(Duration::from_millis(timeout_ms)));
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    heartbeat.reset();
+    let mut ticks: u64 = 0;
+
+    let mut batch = loop {
+      tokio::select! {
+        biased;
+        () = ct.cancelled() => {
+          return Err(Self::err("annotation collect cancelled"));
+        },
+        () = &mut deadline => {
+          return Err(Self::err(format!(
+            "timed out after {timeout_ms}ms waiting for visual annotations"
+          )));
+        },
+        recv = rx.recv() => match recv {
+          Ok(batch) => break batch,
+          Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+            if let Some(pending_batch) = self.annotation_store(session).latest_pending() {
+              break pending_batch;
+            }
+          },
+          Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+            return Err(Self::err("annotation HUD closed before a batch was submitted"));
+          },
+        },
+        _ = heartbeat.tick() => {
+          ticks = ticks.saturating_add(1);
+          let staged = pin_count.load(Ordering::Relaxed);
+          let elapsed_secs = ticks.saturating_mul(HEARTBEAT_INTERVAL_SECS);
+          let msg = format!("Waiting for visual annotations ({staged} pin(s) staged, {elapsed_secs}s elapsed)...");
+          Self::emit_progress(
+            peer,
+            progress_token,
+            f64::from(u32::try_from(staged).unwrap_or(u32::MAX)),
+            None,
+            &msg,
+          )
+          .await;
+        },
+      }
+    };
+
+    let store = self.annotation_store(session);
+    store.mark_acknowledged(&batch.id);
+    batch.state = AnnotationBatchState::Acknowledged;
+    self.publish_resource_updated(&format!("browser://session/{session}/annotations"));
+
+    Ok(self.render_annotation_batch_result(&batch).await)
+  }
+
+  /// Mode A (and seamless Mode B attach): 3-phase lock-free collection so
+  /// waiting for human input NEVER blocks other MCP tools or holds `session_guard`.
+  ///
+  /// When Mode B is already active on the page, attaches to the live HUD without
+  /// resetting staged pins: returns any already-pending batch immediately (0ms),
+  /// or awaits the next submission while keeping Mode B alive on submit or cancel.
   async fn annotate_collect(
     &self,
     p: AnnotateToolParams,
@@ -319,8 +438,9 @@ impl McpServer {
       .unwrap_or(DEFAULT_COLLECT_TIMEOUT_MS)
       .clamp(MIN_COLLECT_TIMEOUT_MS, MAX_COLLECT_TIMEOUT_MS);
 
-    // Phase 1 (briefly holds session_guard): ensure headed/bridge, resolve page, optionally navigate, activate HUD.
-    let (page, collect_session) = {
+    // Phase 1 (briefly holds session_guard): ensure headed/bridge, resolve page,
+    // optionally navigate, then either attach to live Mode B or start Mode A.
+    let phase1 = {
       let _guard = self.session_guard(&s).await;
       self
         .ensure_headed_for_annotate(&s, p.url.as_deref(), p.launch_headed.unwrap_or(true))
@@ -329,17 +449,52 @@ impl McpServer {
       if let Some(ref target_url) = p.url {
         page.goto(target_url).await.map_err(Self::err)?;
       }
-      let opts = self.build_annotate_options(p.prompt.clone(), timeout_ms);
-      let collect_session = page.begin_annotate_collect(opts).await.map_err(Self::err)?;
-      (page, collect_session)
+      if let Some((rx, pin_count)) = page.subscribe_annotation_batches().await {
+        let store = self.annotation_store(&s);
+        if let Some(mut batch) = store.latest_pending() {
+          store.mark_acknowledged(&batch.id);
+          batch.state = AnnotationBatchState::Acknowledged;
+          self.publish_resource_updated(&format!("browser://session/{s}/annotations"));
+          CollectPhase1::ImmediateBatch(Box::new(batch))
+        } else {
+          CollectPhase1::AttachModeB { rx, pin_count }
+        }
+      } else {
+        let opts = self.build_annotate_options(p.prompt.clone(), timeout_ms);
+        let collect_session = page.begin_annotate_collect(opts).await.map_err(Self::err)?;
+        CollectPhase1::StartModeA {
+          page,
+          collect_session: Box::new(collect_session),
+        }
+      }
     };
     // `session_guard` is dropped here before Phase 2!
 
-    // Phase 2 (ZERO locks held): await human submit with 5s progress heartbeats.
+    match phase1 {
+      CollectPhase1::ImmediateBatch(batch) => Ok(self.render_annotation_batch_result(&batch).await),
+      CollectPhase1::AttachModeB { rx, pin_count } => {
+        Box::pin(self.wait_mode_b_collect(&s, rx, pin_count, timeout_ms, &peer, progress_token.as_ref(), &ct)).await
+      },
+      CollectPhase1::StartModeA { page, collect_session } => {
+        Box::pin(self.wait_mode_a_collect(&s, page, *collect_session, &peer, progress_token.as_ref(), &ct)).await
+      },
+    }
+  }
+
+  /// Phase 2 (ZERO locks held) + Phase 3 (finalize) for one-shot Mode A collection.
+  async fn wait_mode_a_collect(
+    &self,
+    session: &str,
+    page: Arc<ferridriver::Page>,
+    collect_session: CollectSession,
+    peer: &Peer<RoleServer>,
+    progress_token: Option<&ProgressToken>,
+    ct: &CancellationToken,
+  ) -> Result<CallToolResult, ErrorData> {
     let initial_pins = collect_session.pin_count();
     Self::emit_progress(
-      &peer,
-      progress_token.as_ref(),
+      peer,
+      progress_token,
       f64::from(u32::try_from(initial_pins).unwrap_or(u32::MAX)),
       None,
       "Annotation HUD active — waiting for human pins and Send to Agent",
@@ -368,8 +523,8 @@ impl McpServer {
           let elapsed_secs = ticks.saturating_mul(HEARTBEAT_INTERVAL_SECS);
           let msg = format!("Waiting for visual annotations ({elapsed_secs}s elapsed)...");
           Self::emit_progress(
-            &peer,
-            progress_token.as_ref(),
+            peer,
+            progress_token,
             f64::from(u32::try_from(ticks).unwrap_or(u32::MAX)),
             None,
             &msg,
@@ -381,41 +536,22 @@ impl McpServer {
 
     // Phase 3 (briefly re-acquires session_guard): composite 1-RTT annotated PNG, store, notify.
     let batch = {
-      let _guard = self.session_guard(&s).await;
-      let store = self.annotation_store(&s);
+      let _guard = self.session_guard(session).await;
+      let store = self.annotation_store(session);
       page
         .finalize_annotate_collect(pending, Some(&store))
         .await
         .map_err(Self::err)?
     };
 
-    let resource_uri = format!("browser://session/{s}/annotations");
+    let resource_uri = format!("browser://session/{session}/annotations");
     self.publish_resource_updated(&resource_uri);
 
-    let formatted = format_annotation_batch_for_mcp(self, &batch);
-    let mut blocks = vec![self.text(formatted)];
-
-    let image_path = batch
-      .annotated_image_path
-      .as_deref()
-      .or(batch.before_clean_path.as_deref());
-    if let Some(path) = image_path
-      && let Some((img_block, _)) = read_image_block(path).await
-    {
-      blocks.push(img_block);
-    }
-    if let Some(ref uri) = batch.annotated_image_uri {
-      blocks.push(resource_link_for_artifact(uri, batch.annotated_image_path.as_deref()).await);
-    }
-    if let Some(ref uri) = batch.before_clean_uri {
-      blocks.push(resource_link_for_artifact(uri, batch.before_clean_path.as_deref()).await);
-    }
-
-    Ok(CallToolResult::success(blocks))
+    Ok(self.render_annotation_batch_result(&batch).await)
   }
 
   /// Mode B: enable always-on toggleable HUD (`Alt+Shift+A`) wired to session store + update notifications.
-  async fn annotate_enable(&self, p: AnnotateToolParams) -> Result<CallToolResult, ErrorData> {
+  async fn annotate_enable(&self, p: AnnotateToolParams, peer: &Peer<RoleServer>) -> Result<CallToolResult, ErrorData> {
     let s = sess(p.session.as_opt()).to_string();
     let _guard = self.session_guard(&s).await;
     self
@@ -426,11 +562,12 @@ impl McpServer {
       page.goto(target_url).await.map_err(Self::err)?;
     }
     self.enable_annotate_mode_b(&page, &s, p.prompt).await?;
+    let guidance = self.notification_guidance(&s, Some(peer));
 
     Ok(self.ok_text(format!(
       "Always-on visual annotation HUD enabled for session '{s}'. Toggle with Alt+Shift+A; \
        queued batches publish updates to `browser://session/{s}/annotations` and are readable \
-       via `inspect(type: \"annotations\")`."
+       via `inspect(type: \"annotations\")`.\n\n{guidance}"
     )))
   }
 

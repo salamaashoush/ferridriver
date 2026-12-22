@@ -22,7 +22,7 @@
 pub mod annotate;
 pub mod bdd;
 pub mod content;
-mod diagnostics;
+pub(crate) mod diagnostics;
 pub mod extensions;
 pub mod navigation;
 pub mod network;

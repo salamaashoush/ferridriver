@@ -656,3 +656,14 @@ pub struct AnnotateDiscoveryDescriptor {
   pub url: String,
   pub started_at_ms: u64,
 }
+
+/// Runtime descriptor for a local loopback annotation event bridge (`0600`, `127.0.0.1` only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotateEventDescriptor {
+  pub pid: u32,
+  pub session: String,
+  pub port: u16,
+  pub token: String,
+  pub started_at_ms: u64,
+}

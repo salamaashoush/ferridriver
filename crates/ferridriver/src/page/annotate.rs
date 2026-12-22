@@ -2,6 +2,7 @@
 //! (Modes A, B, and C).
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use crate::annotate::{
   self, AnnotateOptions, AnnotateSupport, AnnotationBatch, AnnotationStore, BatchNotifyFn, CollectSession,
@@ -96,6 +97,15 @@ impl Page {
       return true;
     }
     self.annotate_state.lock().await.is_mode_b_active()
+  }
+
+  /// Subscribe to finalized batches and live staged pin count from an active
+  /// Mode B annotation HUD on this page, or `None` when Mode B is not enabled.
+  pub async fn subscribe_annotation_batches(
+    &self,
+  ) -> Option<(tokio::sync::broadcast::Receiver<AnnotationBatch>, Arc<AtomicUsize>)> {
+    let state = self.annotate_state.lock().await;
+    state.subscribe_mode_b()
   }
 
   /// Return the [`AnnotationStore`] currently attached to this page.

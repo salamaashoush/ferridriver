@@ -9,7 +9,7 @@ use rmcp::{
     ReadResourceRequestParams, ReadResourceResponse, Resource, ServerCapabilities, ServerConfig,
     SubscribeRequestParams, SubscriptionFilter, UnsubscribeRequestParams,
   },
-  service::{RequestContext, SubscriptionContext},
+  service::{NotificationContext, RequestContext, SubscriptionContext},
   tool_handler,
 };
 use tracing::Instrument;
@@ -64,27 +64,37 @@ fn supports_cache_hints(context: &RequestContext<RoleServer>) -> bool {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for McpServer {
   fn get_info(&self) -> ServerConfig {
-    ServerConfig::new(
-      // Logging capability dropped: deprecated by MCP SEP-2577 (rmcp
-      // deprecates `enable_logging` and will remove it); the server
-      // never emitted `notifications/message` anyway.
-      ServerCapabilities::builder()
-        .enable_tools()
-        // Extensions reload without a restart, so the advertised tool set
-        // can change mid-session; a client that does not know that would
-        // keep calling a tool that no longer exists.
-        .enable_tool_list_changed()
-        .enable_resources()
-        .enable_resources_subscribe()
-        .enable_prompts()
-        .enable_completions()
-        .build(),
-    )
-    .with_server_info(
-      rmcp::model::Implementation::new(self.config.server_name(), env!("CARGO_PKG_VERSION"))
-        .with_title("Ferridriver Browser Automation"),
-    )
-    .with_instructions(self.instructions_with_paths())
+    // Logging capability dropped: deprecated by MCP SEP-2577 (rmcp
+    // deprecates `enable_logging` and will remove it); the server
+    // never emitted `notifications/message` anyway.
+    let mut capabilities = ServerCapabilities::builder()
+      .enable_tools()
+      // Extensions reload without a restart, so the advertised tool set
+      // can change mid-session; a client that does not know that would
+      // keep calling a tool that no longer exists.
+      .enable_tool_list_changed()
+      .enable_resources()
+      .enable_resources_subscribe()
+      .enable_prompts()
+      .enable_completions()
+      .build();
+    if self.annotate_enabled() && !self.config.strict_sandbox() {
+      capabilities
+        .experimental
+        .get_or_insert_with(Default::default)
+        .insert("claude/channel".to_string(), rmcp::model::JsonObject::new());
+    }
+    ServerConfig::new(capabilities)
+      .with_server_info(
+        rmcp::model::Implementation::new(self.config.server_name(), env!("CARGO_PKG_VERSION"))
+          .with_title("Ferridriver Browser Automation"),
+      )
+      .with_instructions(self.instructions_with_paths())
+  }
+
+  fn on_initialized(&self, context: NotificationContext<RoleServer>) -> impl std::future::Future<Output = ()> + Send {
+    self.state.register_connected_peer(context.peer);
+    std::future::ready(())
   }
 
   /// Manual `call_tool` (replaces the one `#[tool_handler]` would generate)
@@ -417,5 +427,40 @@ mod handler_info_tests {
     assert!(info.capabilities.resources.is_some());
     assert!(info.capabilities.prompts.is_some());
     assert!(info.capabilities.tools.is_some());
+    assert!(
+      info
+        .capabilities
+        .experimental
+        .as_ref()
+        .is_some_and(|exp| exp.contains_key("claude/channel")),
+      "standard mode with annotate enabled must advertise experimental claude/channel capability"
+    );
+  }
+
+  #[test]
+  fn claude_channel_capability_omitted_in_strict_sandbox_and_no_annotate() {
+    struct StrictConfig;
+    impl crate::server::McpServerConfig for StrictConfig {
+      fn strict_sandbox(&self) -> bool {
+        true
+      }
+    }
+
+    let strict = McpServer::with_options(
+      ConnectMode::Launch,
+      BackendKind::CdpPipe,
+      true,
+      std::sync::Arc::new(StrictConfig),
+    );
+    assert!(
+      strict.get_info().capabilities.experimental.is_none(),
+      "strict sandbox must omit claude/channel experimental capability"
+    );
+
+    let no_annotate = McpServer::new_headless(ConnectMode::Launch, BackendKind::CdpPipe, true).with_annotate(false);
+    assert!(
+      no_annotate.get_info().capabilities.experimental.is_none(),
+      "--no-annotate must omit claude/channel experimental capability"
+    );
   }
 }

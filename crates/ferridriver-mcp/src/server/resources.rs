@@ -236,13 +236,15 @@ Live visual UI annotation lets a human click elements or drag regions on a heade
 - Inspect live browser instances, engine/headed mode, active HUD state, and pending annotation counts without launching a browser via `page({ action: \"instances\" })`.
 
 ## Workflow Modes
-1. **Collect (`annotate({ action: \"collect\", url?: \"...\", prompt?: \"...\" })`)**: opens the isolated-world HUD, waits without holding the session lock while emitting progress heartbeats, and returns numbered pins, component/CSS provenance, inline `annotated.png`, and `artifact://` links.
-2. **Toggleable Queue (`annotate({ action: \"enable\" | \"disable\", url?: \"...\" })`)**: keeps a floating HUD (`Alt+Shift+A`) active; each submitted batch is queued per session, notifies subscribers of `browser://session/{session}/annotations`, and surfaces a one-line pending hint on `snapshot`.
+1. **Collect (`annotate({ action: \"collect\", url?: \"...\", prompt?: \"...\" })`)**: opens the isolated-world HUD (or attaches seamlessly to an already-active Mode B HUD without resetting pins, returning any already-pending batch immediately), waits without holding the session lock while emitting progress heartbeats, and returns numbered pins, component/CSS provenance, inline `annotated.png`, and `artifact://` links.
+2. **Toggleable Queue (`annotate({ action: \"enable\" | \"disable\", url?: \"...\" })`)**: keeps a floating HUD (`Alt+Shift+A`) active; each submitted batch is queued per session, pushes to Claude Code (`notifications/claude/channel`) and MCP resource subscribers (`browser://session/{session}/annotations`), publishes to the local loopback event bridge for `ferridriver annotate wait --session <session>`, and surfaces a one-line pending hint on `snapshot`.
 3. **Closed-Loop Verification (`annotate({ action: \"verify\", batch_id?: \"...\", graduate?: true })`)**: settles the page after code edits, re-locates pins, checks layout/contrast/console guardrails, returns a side-by-side `Before | After` PNG, and optionally graduates runnable `ferridriver-script` + Gherkin checks.
 
-## Reading Queued Annotations (Zero Browser Launch)
-- **Resource**: read or subscribe to `browser://session/{session}/annotations` (JSON payload with `pendingCount` and `batches`, secret-redacted, no browser launch).
-- **Read-only tool**: call `inspect(type='annotations', id?, limit?, offset?, format?, session?)` to inspect queued batches without mutating state or launching Chrome.
+## Reading & Watching Queued Annotations (Multi-Host)
+- **Claude Code**: push wakeups arrive automatically via `notifications/claude/channel` and `browser://session/{session}/annotations`.
+- **Background shell hosts (Cursor, Antigravity, Codex, Gemini CLI)**: run `ferridriver annotate wait --session <session>` in the background (0% CPU loopback waiter).
+- **MCP-only hosts (e.g. Zed)**: call `annotate({ action: \"collect\", session })` to attach to the live Mode B HUD and unblock on submit without tearing down the HUD.
+- **Zero-browser-launch pull**: read `browser://session/{session}/annotations` or call `inspect(type='annotations', id?, limit?, offset?, format?, session?)` without mutating state or launching Chrome.
 ";
 
 impl McpServer {

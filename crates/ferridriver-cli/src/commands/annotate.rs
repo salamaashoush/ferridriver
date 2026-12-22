@@ -2,15 +2,17 @@
 //! with the live visual UI annotation HUD (Mode B) enabled and optional
 //! loopback discovery + co-hosted Streamable HTTP MCP server.
 
+use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context as _;
 use ferridriver::annotate::{
-  AnnotateDiscoveryDescriptor, AnnotateOptions, AnnotationBatch, AnnotationStore, BatchNotifyFn,
-  is_loopback_ws_endpoint, remove_discovery_descriptor, write_discovery_descriptor,
+  AnnotateDiscoveryDescriptor, AnnotateEventDescriptor, AnnotateOptions, AnnotationBatch, AnnotationStore,
+  BatchNotifyFn, is_loopback_ws_endpoint, read_live_event_descriptor, remove_discovery_descriptor,
+  write_discovery_descriptor,
 };
 use ferridriver::backend::BackendKind;
 use ferridriver::options::{BrowserKind, ConnectOverCdpOptions, LaunchPlan};
@@ -26,6 +28,10 @@ use crate::commands::script_setup;
 use crate::ui;
 
 const DEFAULT_ARTIFACT_DIR: &str = ".ferridriver/artifacts";
+const WAIT_DESCRIPTOR_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+const WAIT_DESCRIPTOR_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const WAIT_MAX_CHUNK_MS: u64 = 60_000;
+const WAIT_REQUEST_TIMEOUT_GRACE: Duration = Duration::from_secs(10);
 
 /// RAII guard that removes our PID-owned runtime discovery descriptor on exit,
 /// error, or drop.
@@ -88,6 +94,10 @@ impl CoHostedMcp {
 }
 
 pub(crate) async fn run(config: FerridriverConfig, args: cli::AnnotateArgs) -> anyhow::Result<()> {
+  if let Some(cli::AnnotateSubcommand::Wait(wait_args)) = args.subcommand {
+    return run_wait(wait_args).await;
+  }
+
   let acquired = Box::pin(acquire_browser(&config, &args)).await?;
   let output_dir = args
     .output_dir
@@ -492,6 +502,175 @@ fn print_startup_banner(url: &str, output_dir: &Path, discovery_registered: bool
   ui::stderrln!();
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NextEventPayload {
+  seq: u64,
+  session: String,
+  batch_id: String,
+  markdown: String,
+  batch: serde_json::Value,
+}
+
+#[derive(Debug, Clone)]
+struct FetchedEvent {
+  raw_json: String,
+  payload: NextEventPayload,
+}
+
+#[derive(Debug)]
+enum FetchNextOutcome {
+  Event(FetchedEvent),
+  NoContent,
+}
+
+fn build_loopback_http_client() -> anyhow::Result<reqwest::Client> {
+  reqwest::Client::builder()
+    .no_proxy()
+    .redirect(reqwest::redirect::Policy::none())
+    .build()
+    .context("building loopback HTTP client for annotation wait")
+}
+
+async fn wait_for_event_descriptor(
+  session: Option<&str>,
+  signal: &mut std::pin::Pin<&mut impl std::future::Future<Output = &'static str>>,
+) -> anyhow::Result<AnnotateEventDescriptor> {
+  let lookup_deadline = tokio::time::Instant::now() + WAIT_DESCRIPTOR_LOOKUP_TIMEOUT;
+  loop {
+    if let Some(desc) = read_live_event_descriptor(session) {
+      return Ok(desc);
+    }
+    let remaining = lookup_deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+      return Err(anyhow::anyhow!(
+        "No live annotation event bridge found (enable annotations via 'ferridriver mcp' connect/annotate first)."
+      ));
+    }
+    let sleep_for = remaining.min(WAIT_DESCRIPTOR_POLL_INTERVAL);
+    tokio::select! {
+      reason = signal.as_mut() => {
+        return Err(anyhow::anyhow!("Interrupted while waiting for annotation event bridge ({reason})"));
+      }
+      () = tokio::time::sleep(sleep_for) => {},
+    }
+  }
+}
+
+async fn fetch_next_event(
+  client: &reqwest::Client,
+  port: u16,
+  token: &str,
+  after: u64,
+  timeout_ms: u64,
+) -> anyhow::Result<FetchNextOutcome> {
+  let url = format!("http://127.0.0.1:{port}/next?after={after}&timeout_ms={timeout_ms}");
+  let request_timeout = Duration::from_millis(timeout_ms).saturating_add(WAIT_REQUEST_TIMEOUT_GRACE);
+  let response = client
+    .get(&url)
+    .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+    .timeout(request_timeout)
+    .send()
+    .await
+    .map_err(|err| {
+      if err.is_connect() {
+        anyhow::anyhow!("Annotation event bridge on 127.0.0.1:{port} is unreachable (connection refused): {err}")
+      } else {
+        anyhow::anyhow!("Failed to query annotation event bridge on 127.0.0.1:{port}: {err}")
+      }
+    })?;
+
+  match response.status() {
+    reqwest::StatusCode::OK => {
+      let raw_json = response
+        .text()
+        .await
+        .context("reading annotation event response body")?;
+      let payload: NextEventPayload =
+        serde_json::from_str(&raw_json).context("parsing annotation event JSON payload")?;
+      Ok(FetchNextOutcome::Event(FetchedEvent { raw_json, payload }))
+    },
+    reqwest::StatusCode::NO_CONTENT => Ok(FetchNextOutcome::NoContent),
+    reqwest::StatusCode::UNAUTHORIZED => Err(anyhow::anyhow!(
+      "Annotation event bridge rejected authorization token (401 Unauthorized)"
+    )),
+    status => {
+      let body = response.text().await.unwrap_or_default();
+      let detail = body.trim();
+      if detail.is_empty() {
+        Err(anyhow::anyhow!(
+          "Annotation event bridge returned unexpected status {status}"
+        ))
+      } else {
+        Err(anyhow::anyhow!(
+          "Annotation event bridge returned unexpected status {status}: {detail}"
+        ))
+      }
+    },
+  }
+}
+
+fn format_wait_output(event: &FetchedEvent, emit_json: bool) -> String {
+  let body = if emit_json {
+    event.raw_json.trim_end_matches(['\r', '\n'])
+  } else {
+    event.payload.markdown.trim_end_matches(['\r', '\n'])
+  };
+  format!("{body}\n")
+}
+
+async fn run_wait(args: cli::AnnotateWaitArgs) -> anyhow::Result<()> {
+  let signal = shutdown_signal();
+  tokio::pin!(signal);
+
+  let desc = wait_for_event_descriptor(args.session.as_deref(), &mut signal).await?;
+  let client = build_loopback_http_client()?;
+  let timeout_secs = args.timeout.max(1);
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+  let emit_json = args.json || ui::json();
+
+  loop {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+      return Err(anyhow::anyhow!(
+        "Timed out waiting for annotation batch after {timeout_secs}s"
+      ));
+    }
+    let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+    let chunk_ms = remaining_ms.clamp(1, WAIT_MAX_CHUNK_MS);
+
+    let outcome = tokio::select! {
+      reason = signal.as_mut() => {
+        return Err(anyhow::anyhow!("Interrupted while waiting for annotation batch ({reason})"));
+      }
+      res = fetch_next_event(&client, desc.port, &desc.token, args.after, chunk_ms) => res?,
+    };
+
+    if let FetchNextOutcome::Event(event) = outcome {
+      let pin_count = event
+        .payload
+        .batch
+        .get("pins")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+      tracing::debug!(
+        seq = event.payload.seq,
+        session = %event.payload.session,
+        batch_id = %event.payload.batch_id,
+        pin_count,
+        "received visual annotation event"
+      );
+      let output = format_wait_output(&event, emit_json);
+      let mut stdout = std::io::stdout().lock();
+      stdout
+        .write_all(output.as_bytes())
+        .context("writing annotation event to stdout")?;
+      stdout.flush().context("flushing stdout")?;
+      return Ok(());
+    }
+  }
+}
+
 fn now_ms() -> u64 {
   let millis = SystemTime::now()
     .duration_since(UNIX_EPOCH)
@@ -682,5 +861,156 @@ mod tests {
       format_batch_queued_line(&single_pin),
       "Queued ann_01 (1 pin) — ready for your agent via 'ferridriver mcp'"
     );
+  }
+
+  #[test]
+  fn cli_parses_annotate_wait_args() {
+    let parsed = cli::Cli::try_parse_from([
+      "ferridriver",
+      "annotate",
+      "wait",
+      "--session",
+      "default",
+      "--after",
+      "2",
+      "--timeout",
+      "30",
+      "--json",
+    ])
+    .expect("parse annotate wait");
+    assert!(!parsed.reads_config());
+    assert!(!parsed.sweeps_stale_browsers());
+    let cli::Command::Annotate(args) = parsed.command else {
+      panic!("expected Command::Annotate");
+    };
+    assert!(args.url.is_none());
+    let Some(cli::AnnotateSubcommand::Wait(wait_args)) = args.subcommand else {
+      panic!("expected AnnotateSubcommand::Wait");
+    };
+    assert_eq!(wait_args.session.as_deref(), Some("default"));
+    assert_eq!(wait_args.after, 2);
+    assert_eq!(wait_args.timeout, 30);
+    assert!(wait_args.json);
+  }
+
+  #[test]
+  fn cli_parses_annotate_wait_defaults_and_url_without_conflict() {
+    let bare_wait = cli::Cli::try_parse_from(["ferridriver", "annotate", "wait"]).expect("parse bare annotate wait");
+    let cli::Command::Annotate(wait_parent) = bare_wait.command else {
+      panic!("expected Command::Annotate");
+    };
+    let Some(cli::AnnotateSubcommand::Wait(wait_args)) = wait_parent.subcommand else {
+      panic!("expected AnnotateSubcommand::Wait");
+    };
+    assert!(wait_args.session.is_none());
+    assert_eq!(wait_args.after, 0);
+    assert_eq!(wait_args.timeout, 600);
+    assert!(!wait_args.json);
+
+    let url_cmd =
+      cli::Cli::try_parse_from(["ferridriver", "annotate", "http://localhost:3000"]).expect("parse annotate with url");
+    let cli::Command::Annotate(url_args) = url_cmd.command else {
+      panic!("expected Command::Annotate");
+    };
+    assert!(url_args.subcommand.is_none());
+    assert_eq!(url_args.url.as_deref(), Some("http://localhost:3000"));
+  }
+
+  async fn spawn_mock_event_server(expected_token: String, mode: &'static str) -> (u16, tokio::task::JoinHandle<()>) {
+    use axum::Router;
+    use axum::extract::Query;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::get;
+
+    #[derive(serde::Deserialize)]
+    struct NextQuery {
+      after: u64,
+      timeout_ms: u64,
+    }
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+      .await
+      .expect("bind loopback mock event server");
+    let port = listener.local_addr().expect("mock server local_addr").port();
+    let expected_header = format!("Bearer {expected_token}");
+
+    let app = Router::new().route(
+      "/next",
+      get(move |headers: HeaderMap, Query(query): Query<NextQuery>| {
+        let expected_header = expected_header.clone();
+        async move {
+          let auth = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+          if auth != Some(expected_header.as_str()) {
+            return (StatusCode::UNAUTHORIZED, String::new());
+          }
+          match mode {
+            "ok" => {
+              let body = serde_json::json!({
+                "seq": query.after + 1,
+                "session": "default",
+                "batchId": "ann_42",
+                "markdown": format!("# Visual Feedback\n\nafter={} timeout={}", query.after, query.timeout_ms),
+                "batch": {
+                  "id": "ann_42",
+                  "pins": [{ "number": 1 }]
+                }
+              })
+              .to_string();
+              (StatusCode::OK, body)
+            },
+            "no_content" => (StatusCode::NO_CONTENT, String::new()),
+            _ => (StatusCode::INTERNAL_SERVER_ERROR, "unexpected mode".to_string()),
+          }
+        }
+      }),
+    );
+
+    let handle = tokio::spawn(async move {
+      let _ = axum::serve(listener, app).await;
+    });
+    (port, handle)
+  }
+
+  #[tokio::test]
+  async fn fetch_next_event_handles_ok_no_content_and_unauthorized() {
+    let client = build_loopback_http_client().expect("build loopback http client");
+
+    // 200 OK — verifies Authorization: Bearer <token>, JSON & Markdown formatting.
+    let (ok_port, ok_handle) = spawn_mock_event_server("secret-tok".to_string(), "ok").await;
+    let outcome = fetch_next_event(&client, ok_port, "secret-tok", 2, 5_000)
+      .await
+      .expect("200 OK fetch");
+    let FetchNextOutcome::Event(event) = outcome else {
+      panic!("expected FetchNextOutcome::Event");
+    };
+    assert_eq!(event.payload.seq, 3);
+    assert_eq!(event.payload.session, "default");
+    assert_eq!(event.payload.batch_id, "ann_42");
+    assert_eq!(
+      format_wait_output(&event, false),
+      "# Visual Feedback\n\nafter=2 timeout=5000\n"
+    );
+    let json_out = format_wait_output(&event, true);
+    assert!(json_out.ends_with('\n'));
+    let parsed_json: serde_json::Value = serde_json::from_str(&json_out).expect("valid raw json");
+    assert_eq!(parsed_json["seq"], 3);
+    assert_eq!(parsed_json["batchId"], "ann_42");
+
+    // 401 Unauthorized — wrong token rejected cleanly.
+    let err = fetch_next_event(&client, ok_port, "wrong-tok", 0, 5_000)
+      .await
+      .expect_err("wrong token must fail with 401");
+    assert!(err.to_string().contains("401 Unauthorized"), "unexpected error: {err}");
+    ok_handle.abort();
+
+    // 204 No Content — returns FetchNextOutcome::NoContent.
+    let (nc_port, nc_handle) = spawn_mock_event_server("secret-tok".to_string(), "no_content").await;
+    let nc_outcome = fetch_next_event(&client, nc_port, "secret-tok", 0, 1_000)
+      .await
+      .expect("204 No Content fetch");
+    assert!(matches!(nc_outcome, FetchNextOutcome::NoContent));
+    nc_handle.abort();
   }
 }
