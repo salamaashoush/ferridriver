@@ -7,28 +7,35 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::annotate::source_map::{
-  SourceMapCache, canonicalize_workspace_source, is_already_symbolicated_source, is_data_url, normalize_asset_url,
+use crate::location::{DOM_LIB_JS, PROBE_LIB_JS, probe_exception};
+use crate::source_map::{
+  SourceMapCache, canonicalize_workspace_source, is_data_url, style_block_line, workspace_file_for_asset,
 };
-use crate::annotate::types::{
+use crate::types::{
   BoxModelSummary, CausalConsoleError, CausalContext, CausalNetworkFailure, CssProvenance, CssRuleMatch,
   DesignTokenMatch, HandlerProvenance, OwnerFrame, SiblingAlignment, SourceProvenance, ViewportRect,
 };
-use crate::cdp_session::{CdpListenerId, CdpSendOptions, CdpSession};
-use crate::error::{FerriError, Result};
-use crate::navigation_policy::NavigationPolicy;
-use crate::observed::ObservedFilter;
-use crate::page::Page;
+use ferridriver::cdp_session::{CdpListenerId, CdpSendOptions, CdpSession};
+use ferridriver::error::{FerriError, Result};
+use ferridriver::navigation_policy::NavigationPolicy;
+use ferridriver::observed::ObservedFilter;
+use ferridriver::page::Page;
 
 /// Maximum number of parsed scripts tracked in the ephemeral script index.
 const MAX_INDEXED_SCRIPTS: usize = 4_096;
+
+/// Versions of one script URL considered when mapping a stack frame.
+const MAX_SCRIPT_VERSIONS: usize = 8;
+
+/// Components listed above the pinned one.
+const MAX_OWNERS: usize = 6;
 
 /// CDP `Debugger.enable` script cache size cap (10 MB).
 const DEBUGGER_MAX_SCRIPTS_CACHE_SIZE: u64 = 10_000_000;
@@ -36,8 +43,8 @@ const DEBUGGER_MAX_SCRIPTS_CACHE_SIZE: u64 = 10_000_000;
 /// Inline `data:` source maps larger than this threshold are deferred until queried.
 const INLINE_MAP_DEFER_THRESHOLD: usize = 64 * 1024;
 
-/// In-V8 timeout for read-only Main-World probes (`Runtime.callFunctionOn`).
-const MAIN_WORLD_PROBE_TIMEOUT_MS: u64 = 250;
+/// Time one element may spend loading source maps, across all of its frames, rules and tokens.
+const SOURCE_MAP_BUDGET: Duration = Duration::from_secs(5);
 
 /// Outer Tokio timeout guarding every Main-World probe and CDP call.
 const OUTER_PROBE_TIMEOUT: Duration = Duration::from_millis(600);
@@ -51,11 +58,23 @@ const MAX_BOUND_UNWRAP_DEPTH: usize = 8;
 /// Maximum causal entries emitted per category.
 const MAX_CAUSAL_ITEMS: usize = 20;
 
+/// Inherited custom properties considered as token suggestions.
+const MAX_INHERITED_TOKENS: usize = 1_000;
+
 /// Maximum design tokens emitted per element.
 const MAX_DESIGN_TOKENS: usize = 16;
 
-/// Object group tag used to release harvested Main-World function handles in one call.
-const FN_HARVEST_OBJECT_GROUP: &str = "ferridriver-annotate-fns";
+/// Object group tag used to release harvested Main-World handles in one call.
+const HARVEST_OBJECT_GROUP: &str = "ferridriver-annotate-harvest";
+
+/// Longest console message or URL attached as causal context.
+const MAX_CAUSAL_TEXT_CHARS: usize = 2_000;
+
+/// Longest CSS value or class name passed on. `data:` URLs run to megabytes.
+const MAX_CSS_TEXT_CHARS: usize = 500;
+
+/// Longest page-supplied name (component, handler) passed on to an agent.
+const MAX_PAGE_NAME_CHARS: usize = 120;
 
 /// Inherited typography/color CSS properties preserved from `matched.inherited[]`.
 const INHERITED_TYPO_PROPS: &[&str] = &[
@@ -180,15 +199,26 @@ pub struct ResolvedElementProvenance {
 #[derive(Debug, Clone)]
 struct ScriptMeta {
   script_id: String,
+  /// Content hash plus URL. Unlike `script_id`, which each renderer process counts from scratch,
+  /// it cannot name two different scripts across navigations.
+  version_key: String,
   url: String,
   source_map_url: Option<String>,
   deferred_inline_map: bool,
 }
 
+impl ScriptMeta {
+  fn declares_map(&self) -> bool {
+    self.deferred_inline_map || self.source_map_url.is_some()
+  }
+}
+
 #[derive(Default)]
 struct ScriptIndex {
   by_id: FxHashMap<String, ScriptMeta>,
-  by_url: FxHashMap<String, String>,
+  /// Scripts per URL as served, oldest first. Hot updates evaluate a module again under the same
+  /// URL, while stacks captured earlier keep pointing into the version they ran in.
+  by_url: FxHashMap<String, Vec<String>>,
 }
 
 impl ScriptIndex {
@@ -196,9 +226,9 @@ impl ScriptIndex {
     if self.by_id.len() >= MAX_INDEXED_SCRIPTS && !self.by_id.contains_key(&meta.script_id) {
       return;
     }
-    let norm = normalize_asset_url(&meta.url);
-    if !norm.is_empty() {
-      self.by_url.insert(norm, meta.script_id.clone());
+    if !meta.url.is_empty() && !self.by_id.contains_key(&meta.script_id) {
+      let versions = self.by_url.entry(meta.url.clone()).or_default();
+      versions.push(meta.script_id.clone());
     }
     self.by_id.insert(meta.script_id.clone(), meta);
   }
@@ -207,10 +237,15 @@ impl ScriptIndex {
     self.by_id.get(script_id).cloned()
   }
 
-  fn get_by_url(&self, url: &str) -> Option<ScriptMeta> {
-    let norm = normalize_asset_url(url);
-    let id = self.by_url.get(&norm)?;
-    self.by_id.get(id).cloned()
+  /// The latest versions of the script served as `url`, newest first.
+  fn versions_of(&self, url: &str) -> Vec<ScriptMeta> {
+    let ids = self.by_url.get(url).map_or(&[][..], Vec::as_slice);
+    ids
+      .iter()
+      .rev()
+      .take(MAX_SCRIPT_VERSIONS)
+      .filter_map(|id| self.by_id.get(id).cloned())
+      .collect()
   }
 
   fn clear(&mut self) {
@@ -222,7 +257,11 @@ impl ScriptIndex {
 #[derive(Debug, Clone)]
 struct StyleSheetMeta {
   source_url: String,
+  /// First line of an inline `<style>` within its document.
+  start_line: u32,
   source_map_url: Option<String>,
+  /// Backend node id of the `<style>` element holding the sheet.
+  owner_node: Option<i64>,
 }
 
 /// 3-tier provenance resolver operating over an owning renderer [`CdpSession`].
@@ -234,6 +273,7 @@ pub struct ProvenanceResolver {
   session: CdpSession,
   workspace_root: Option<PathBuf>,
   source_maps: SourceMapCache,
+  source_map_deadline: Option<Instant>,
   dom_css_enabled: bool,
   debugger_enabled: bool,
   stylesheets: Arc<Mutex<FxHashMap<String, StyleSheetMeta>>>,
@@ -268,6 +308,7 @@ impl ProvenanceResolver {
       session,
       workspace_root,
       source_maps,
+      source_map_deadline: None,
       dom_css_enabled: false,
       debugger_enabled: false,
       stylesheets: Arc::new(Mutex::new(FxHashMap::default())),
@@ -315,12 +356,13 @@ impl ProvenanceResolver {
   /// Resolve all 3 tiers (Tier-1 source/handlers, Tier-2 CSS/tokens/box/layout, Tier-3 AX)
   /// for a DOM element identified by `backend_node_id`.
   pub async fn resolve_element(&mut self, backend_node_id: i64, resolve_sources: bool) -> ResolvedElementProvenance {
+    self.source_map_deadline = Some(Instant::now() + SOURCE_MAP_BUDGET);
     let source = if resolve_sources {
       Box::pin(self.resolve_source_provenance(backend_node_id)).await
     } else {
       None
     };
-    let (css, border_box) = self.resolve_css_provenance(backend_node_id, resolve_sources).await;
+    let (css, border_box) = Box::pin(self.resolve_css_provenance(backend_node_id, resolve_sources)).await;
     let ax = self.resolve_ax_info(backend_node_id).await;
     ResolvedElementProvenance {
       source,
@@ -361,12 +403,31 @@ impl ProvenanceResolver {
           id.to_owned(),
           StyleSheetMeta {
             source_url,
+            owner_node: header.get("ownerNode").and_then(Value::as_i64),
+            start_line: header
+              .get("startLine")
+              .and_then(Value::as_u64)
+              .and_then(|n| u32::try_from(n).ok())
+              .unwrap_or(0),
             source_map_url,
           },
         );
       }),
     );
     self.css_listeners.push(on_sheet);
+    let sheets = Arc::clone(&self.stylesheets);
+    let on_removed = self.session.on(
+      "CSS.styleSheetRemoved",
+      Arc::new(move |params: Value| {
+        if let Some(id) = params.get("styleSheetId").and_then(Value::as_str) {
+          sheets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id);
+        }
+      }),
+    );
+    self.css_listeners.push(on_removed);
 
     let _ = self.send_bounded("DOM.enable", json!({})).await?;
     let _ = self.send_bounded("DOM.getDocument", json!({ "depth": 0 })).await?;
@@ -428,8 +489,14 @@ impl ProvenanceResolver {
         };
 
         let mut guard = scripts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let version = params
+          .get("hash")
+          .and_then(Value::as_str)
+          .filter(|hash| !hash.is_empty())
+          .unwrap_or(script_id);
         guard.insert(ScriptMeta {
           script_id: script_id.to_owned(),
+          version_key: format!("{version} {url}"),
           url: url.to_owned(),
           source_map_url,
           deferred_inline_map,
@@ -557,23 +624,7 @@ impl ProvenanceResolver {
   }
 
   async fn resolve_source_for_object(&mut self, object_id: &str) -> Option<SourceProvenance> {
-    let probe_reply = self
-      .send_bounded(
-        "Runtime.callFunctionOn",
-        json!({
-          "objectId": object_id,
-          "functionDeclaration": TIER1_META_PROBE_JS,
-          "returnByValue": true,
-          "throwOnSideEffect": true,
-          "silent": true,
-          "timeout": MAIN_WORLD_PROBE_TIMEOUT_MS,
-        }),
-      )
-      .await
-      .ok()?;
-
-    let probe_val = probe_reply.get("result").and_then(|r| r.get("value"))?;
-    let probe: Tier1ProbeOutput = serde_json::from_value(probe_val.clone()).ok()?;
+    let probe = self.run_tier1_probe(object_id).await?;
 
     let mut provenance = SourceProvenance {
       framework: probe.framework.clone(),
@@ -583,7 +634,6 @@ impl ProvenanceResolver {
       handlers: Vec::new(),
     };
 
-    // Map primary component & owner stack frames (React 18/19/RSC, Vue 3, Svelte 4/5, Astro, Angular, Solid, WC).
     if let Some(comp) = probe.component.as_ref() {
       provenance.component = Some(self.build_owner_frame(comp).await);
     }
@@ -599,11 +649,14 @@ impl ProvenanceResolver {
       provenance.island = Some(self.build_owner_frame(island).await);
     }
 
+    if probe.has_angular_context && provenance.component.is_none() {
+      let mut components = self.resolve_angular_components(object_id).await.into_iter();
+      provenance.component = components.next();
+      provenance.owner_stack.extend(components);
+    }
+
     // Determine whether we need V8 [[FunctionLocation]] resolution for handlers or component fallback.
-    let component_missing_loc = provenance
-      .component
-      .as_ref()
-      .is_none_or(|c| c.workspace_file.is_none() && c.untrusted_source_url.is_none());
+    let component_missing_loc = provenance.component.as_ref().is_none_or(|c| c.line.is_none());
 
     if probe.has_handlers || (probe.has_component_fn && component_missing_loc) {
       self.resolve_harvested_functions(object_id, &mut provenance).await;
@@ -621,6 +674,112 @@ impl ProvenanceResolver {
     if is_empty { None } else { Some(provenance) }
   }
 
+  /// Run the Tier-1 probe. The page hands back its metadata as JSON plus the live `Error` objects
+  /// React 19 keeps creation stacks in: `Error.prototype.stack` is an accessor V8 counts as a side
+  /// effect, whereas the `description` of a remote `Error` is the same text with no page code run.
+  async fn run_tier1_probe(&self, object_id: &str) -> Option<Tier1ProbeOutput> {
+    let mut props = self
+      .harvest_object(object_id, "component", TIER1_META_PROBE_JS, true)
+      .await;
+    if props.is_err() {
+      // A proxy among the props ends the probe by running its trap. The component matters more.
+      let without_handlers = format!("handlersOf = () => [];{TIER1_META_PROBE_JS}");
+      props = self
+        .harvest_object(object_id, "component", &without_handlers, true)
+        .await;
+    }
+    if props.is_err() {
+      // Then it is the DOM calls this Chromium objects to, see `PROBE_LIB_JS`.
+      props = self
+        .harvest_object(object_id, "component", TIER1_META_PROBE_JS, false)
+        .await;
+    }
+    self.release_object_group(HARVEST_OBJECT_GROUP).await;
+    parse_tier1_probe(&props.ok()??)
+  }
+
+  /// Call a probe returning an object and list that object's own properties. `Err` when the probe
+  /// was cut short by an exception, such as V8 meeting a side effect under `read_only`.
+  async fn harvest_object(
+    &self,
+    object_id: &str,
+    label: &str,
+    body: &str,
+    read_only: bool,
+  ) -> std::result::Result<Option<Value>, String> {
+    let function = format!("function() {{{DOM_LIB_JS}{PROBE_LIB_JS}{FRAMEWORK_LIB_JS}{body}}}");
+    self.call_for_properties(object_id, label, &function, read_only).await
+  }
+
+  async fn call_for_properties(
+    &self,
+    object_id: &str,
+    label: &str,
+    function: &str,
+    read_only: bool,
+  ) -> std::result::Result<Option<Value>, String> {
+    let reply = self
+      .send_bounded(
+        "Runtime.callFunctionOn",
+        json!({
+          "objectId": object_id,
+          "functionDeclaration": function,
+          "returnByValue": false,
+          "throwOnSideEffect": read_only,
+          "silent": true,
+          "objectGroup": HARVEST_OBJECT_GROUP,
+        }),
+      )
+      .await
+      .map_err(|error| error.to_string())?;
+    if let Some(reason) = probe_exception(&reply) {
+      tracing::debug!(target: "ferridriver::annotate", probe = label, read_only, %reason, "page probe failed");
+      return Err(reason);
+    }
+    let Some(harvested) = reply.pointer("/result/objectId").and_then(Value::as_str) else {
+      return Ok(None);
+    };
+    self
+      .send_bounded(
+        "Runtime.getProperties",
+        json!({ "objectId": harvested, "ownProperties": true }),
+      )
+      .await
+      .map(Some)
+      .map_err(|error| error.to_string())
+  }
+
+  /// Ask Angular's own debug API for the component that owns the element and the ones above it. It
+  /// patches lookup caches onto the DOM as it goes, so it cannot run under `throwOnSideEffect`.
+  async fn resolve_angular_components(&mut self, object_id: &str) -> Vec<OwnerFrame> {
+    let mut frames = Vec::new();
+    if let Ok(Some(props)) = self
+      .call_for_properties(object_id, "angular", ANGULAR_COMPONENTS_JS, false)
+      .await
+      && self.ensure_debugger_enabled().await.is_ok()
+    {
+      let (names, constructors) = extract_harvested_entries(&props);
+      for index in 0..=MAX_OWNERS {
+        let Some(constructor) = constructors.get(&index) else {
+          break;
+        };
+        if let Some(loc) = self.resolve_function_location(constructor).await {
+          let name = names.get(&index).map(String::as_str).filter(|name| !name.is_empty());
+          frames.push(OwnerFrame {
+            component: page_name(name.or(loc.function_name.as_deref()).unwrap_or("AngularComponent")),
+            env: None,
+            workspace_file: loc.workspace_file,
+            untrusted_source_url: loc.untrusted_source_url,
+            line: loc.line,
+            column: loc.column,
+          });
+        }
+      }
+    }
+    self.release_object_group(HARVEST_OBJECT_GROUP).await;
+    frames
+  }
+
   async fn build_owner_frame(&mut self, raw: &RawOwnerMeta) -> OwnerFrame {
     // 1. Direct file/line/col (React <=18 `_debugSource`, Vue `__file`, Svelte `__svelte_meta`, Astro `data-astro-source-*`).
     if let Some(ref raw_file) = raw.file
@@ -628,21 +787,9 @@ impl ProvenanceResolver {
     {
       let line1 = raw.line.map(|l| l.max(1));
       let col1 = raw.column.map(|c| c.max(1));
-      if let (Some(l), Some(c)) = (line1, col1)
-        && let Some(mapped) = self.map_url_location_1based(raw_file, l, c).await
-      {
-        return OwnerFrame {
-          component: raw.name.clone(),
-          env: raw.env.clone(),
-          workspace_file: mapped.workspace_file,
-          untrusted_source_url: Some(mapped.untrusted_source_url),
-          line: Some(mapped.line),
-          column: Some(mapped.column),
-        };
-      }
       let (workspace_file, untrusted) = canonicalize_workspace_source(raw_file, self.workspace_root.as_deref());
       return OwnerFrame {
-        component: raw.name.clone(),
+        component: page_name(&raw.name),
         env: raw.env.clone(),
         workspace_file,
         untrusted_source_url: Some(untrusted),
@@ -670,29 +817,19 @@ impl ProvenanceResolver {
     }
 
     if let Some(top) = frames.first() {
-      if let Some(mapped) = self.map_url_location_1based(&top.url, top.line, top.column).await {
-        return OwnerFrame {
-          component: raw.name.clone(),
-          env: raw.env.clone(),
-          workspace_file: mapped.workspace_file,
-          untrusted_source_url: Some(mapped.untrusted_source_url),
-          line: Some(mapped.line),
-          column: Some(mapped.column),
-        };
-      }
-      let (workspace_file, untrusted) = canonicalize_workspace_source(&top.url, self.workspace_root.as_deref());
+      let loc = self.map_stack_frame(top).await;
       return OwnerFrame {
-        component: raw.name.clone(),
+        component: page_name(&raw.name),
         env: raw.env.clone(),
-        workspace_file,
-        untrusted_source_url: Some(untrusted),
-        line: Some(top.line),
-        column: Some(top.column),
+        workspace_file: loc.workspace_file,
+        untrusted_source_url: loc.untrusted_source_url,
+        line: loc.line,
+        column: loc.column,
       };
     }
 
     OwnerFrame {
-      component: raw.name.clone(),
+      component: page_name(&raw.name),
       env: raw.env.clone(),
       workspace_file: None,
       untrusted_source_url: None,
@@ -702,44 +839,15 @@ impl ProvenanceResolver {
   }
 
   async fn resolve_harvested_functions(&mut self, object_id: &str, provenance: &mut SourceProvenance) {
-    let Ok(harvest) = self
-      .send_bounded(
-        "Runtime.callFunctionOn",
-        json!({
-          "objectId": object_id,
-          "functionDeclaration": TIER1_FN_HARVEST_PROBE_JS,
-          "returnByValue": false,
-          "throwOnSideEffect": true,
-          "silent": true,
-          "timeout": MAIN_WORLD_PROBE_TIMEOUT_MS,
-          "objectGroup": FN_HARVEST_OBJECT_GROUP,
-        }),
-      )
-      .await
-    else {
-      return;
-    };
-
-    let Some(harvest_obj_id) = harvest
-      .get("result")
-      .and_then(|r| r.get("objectId"))
-      .and_then(Value::as_str)
-      .map(str::to_owned)
-    else {
-      return;
-    };
-
-    let props_res = self
-      .send_bounded(
-        "Runtime.getProperties",
-        json!({
-          "objectId": harvest_obj_id,
-          "ownProperties": true,
-        }),
-      )
+    let mut harvested = self
+      .harvest_object(object_id, "handlers", TIER1_FN_HARVEST_PROBE_JS, true)
       .await;
-
-    if let Ok(props) = props_res {
+    if harvested.is_err() {
+      harvested = self
+        .harvest_object(object_id, "handlers", TIER1_FN_HARVEST_PROBE_JS, false)
+        .await;
+    }
+    if let Ok(Some(props)) = harvested {
       let (meta_by_idx, fn_by_idx) = extract_harvested_entries(&props);
       if !fn_by_idx.is_empty() && self.ensure_debugger_enabled().await.is_ok() {
         let mut indices: Vec<usize> = fn_by_idx.keys().copied().collect();
@@ -754,7 +862,7 @@ impl ProvenanceResolver {
       }
     }
 
-    self.release_object_group(FN_HARVEST_OBJECT_GROUP).await;
+    self.release_object_group(HARVEST_OBJECT_GROUP).await;
   }
 
   async fn resolve_dom_event_listeners(&mut self, object_id: &str, provenance: &mut SourceProvenance) {
@@ -840,7 +948,7 @@ impl ProvenanceResolver {
           HandlerProvenance {
             event: event_type.to_owned(),
             source: "dom".to_owned(),
-            function_name: loc.function_name,
+            function_name: loc.function_name.as_deref().map(page_name),
             workspace_file: loc.workspace_file,
             untrusted_source_url: loc.untrusted_source_url,
             line: loc.line,
@@ -914,18 +1022,14 @@ impl ProvenanceResolver {
       guard.get_by_id(script_id)
     };
 
-    if let Some(ref script_meta) = meta {
-      self.ensure_script_sourcemap_loaded(script_meta).await;
-    }
+    let meta = meta?;
+    self.ensure_script_sourcemap_loaded(&meta).await;
 
-    let script_url = meta.as_ref().map_or_default(|m| m.url.as_str());
-    if let Some(mapped) = self.source_maps.lookup_0based(
-      Some(script_id),
-      (!script_url.is_empty()).then_some(script_url),
-      line0,
-      col0,
-      self.workspace_root.as_deref(),
-    ) {
+    if let Some(mapped) =
+      self
+        .source_maps
+        .lookup_function_0based(&meta.version_key, line0, col0, self.workspace_root.as_deref())
+    {
       return Some(ResolvedFnLocation {
         function_name: mapped.name.or(fallback_name),
         workspace_file: mapped.workspace_file,
@@ -935,69 +1039,138 @@ impl ProvenanceResolver {
       });
     }
 
-    if script_url.is_empty() {
+    if meta.url.is_empty() {
       return None;
     }
-    let (workspace_file, untrusted) = canonicalize_workspace_source(script_url, self.workspace_root.as_deref());
     Some(ResolvedFnLocation {
       function_name: fallback_name,
-      workspace_file,
-      untrusted_source_url: Some(untrusted),
-      line: Some(line0.saturating_add(1)),
-      column: Some(col0.saturating_add(1)),
+      ..self.served_location(
+        &meta.url,
+        meta.declares_map(),
+        line0.saturating_add(1),
+        col0.saturating_add(1),
+      )
     })
   }
 
-  async fn map_url_location_1based(
-    &mut self,
-    asset_url: &str,
-    line1: u32,
-    col1: u32,
-  ) -> Option<crate::annotate::source_map::ResolvedLocation> {
-    if is_already_symbolicated_source(asset_url) {
-      return None;
-    }
-
-    if let Some(hit) =
-      self
-        .source_maps
-        .lookup_1based(None, Some(asset_url), line1, col1, self.workspace_root.as_deref())
-    {
-      return Some(hit);
-    }
-
-    // If Debugger is already enabled and knows this script's sourceMapURL, load it on demand.
-    let meta = {
+  /// Map a stack frame to its original source. Stack positions are generated ones even under
+  /// `webpack-internal://`, whose URL already reads like a source path.
+  async fn map_stack_frame(&mut self, frame: &RawStackFrame) -> ResolvedFnLocation {
+    let on_disk = frame.url.starts_with('/') || is_file_url(&frame.url);
+    let versions = if on_disk || self.ensure_debugger_enabled().await.is_err() {
+      Vec::new()
+    } else {
       let guard = self.scripts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-      guard.get_by_url(asset_url)
+      guard.versions_of(&frame.url)
     };
-    if let Some(script_meta) = meta {
-      self.ensure_script_sourcemap_loaded(&script_meta).await;
-      return self.source_maps.lookup_1based(
-        Some(&script_meta.script_id),
-        Some(&script_meta.url),
-        line1,
-        col1,
-        self.workspace_root.as_deref(),
-      );
+    for script in &versions {
+      self.ensure_script_sourcemap_loaded(script).await;
     }
+    let version = self.version_of_frame(&versions, frame).await;
+    if let Some(script) = version
+      && let Some(mapped) = self.source_maps.lookup_1based(
+        Some(&script.version_key),
+        None,
+        frame.line,
+        frame.column,
+        self.workspace_root.as_deref(),
+      )
+    {
+      return ResolvedFnLocation {
+        function_name: None,
+        workspace_file: mapped.workspace_file,
+        untrusted_source_url: Some(mapped.untrusted_source_url),
+        line: Some(mapped.line),
+        column: Some(mapped.column),
+      };
+    }
+    let declares_map = version.is_some_and(ScriptMeta::declares_map);
+    self.served_location(&frame.url, declares_map, frame.line, frame.column)
+  }
 
-    None
+  /// The version of a script that `frame` was captured in: the newest one with a JSX call at that
+  /// position, as every frame here is one.
+  async fn version_of_frame<'a>(&self, versions: &'a [ScriptMeta], frame: &RawStackFrame) -> Option<&'a ScriptMeta> {
+    if versions.len() > 1 {
+      for script in versions {
+        let source = self
+          .send_bounded("Debugger.getScriptSource", json!({ "scriptId": script.script_id }))
+          .await
+          .ok();
+        if source
+          .as_ref()
+          .and_then(|reply| reply.get("scriptSource")?.as_str())
+          .is_some_and(|source| calls_jsx_at(source, frame.line, frame.column))
+        {
+          return Some(script);
+        }
+      }
+    }
+    versions.first()
+  }
+
+  async fn document_url(&self) -> Option<String> {
+    let reply = self
+      .send_bounded(
+        "Runtime.evaluate",
+        json!({
+          "expression": "document.URL",
+          "returnByValue": true,
+          "throwOnSideEffect": true,
+          "silent": true,
+        }),
+      )
+      .await
+      .ok()?;
+    Some(reply.pointer("/result/value")?.as_str()?.to_owned())
+  }
+
+  /// A position in a script as served. When the script declares a source map that did not cover
+  /// the position, its line belongs to the generated code, so the workspace file goes unnumbered.
+  fn served_location(&self, url: &str, declares_map: bool, line: u32, column: u32) -> ResolvedFnLocation {
+    let root = self.workspace_root.as_deref();
+    let (named, untrusted) = canonicalize_workspace_source(url, root);
+    let workspace_file = named.or_else(|| workspace_file_for_asset(url, root));
+    let numbered = !(declares_map && workspace_file.is_some());
+    ResolvedFnLocation {
+      function_name: None,
+      workspace_file,
+      untrusted_source_url: Some(untrusted),
+      line: numbered.then_some(line),
+      column: numbered.then_some(column),
+    }
+  }
+
+  /// Load a source map within what is left of the element's budget.
+  async fn load_source_map(&mut self, key: &str, asset_url: &str, map_url: &str) {
+    let budget = self
+      .source_map_deadline
+      .map_or(SOURCE_MAP_BUDGET, |at| at.saturating_duration_since(Instant::now()));
+    let load = self.source_maps.load_for_asset(Some(key), asset_url, map_url);
+    match tokio::time::timeout(budget, load).await {
+      Ok(Ok(())) => {},
+      Ok(Err(error)) => tracing::debug!(target: "ferridriver::annotate", asset_url, %error, "source map not loaded"),
+      Err(_) => {
+        tracing::debug!(target: "ferridriver::annotate", asset_url, "source map budget for this element is spent");
+      },
+    }
   }
 
   async fn ensure_script_sourcemap_loaded(&mut self, meta: &ScriptMeta) {
-    if self.source_maps.has_key(
-      Some(&meta.script_id),
-      (!meta.url.is_empty()).then_some(meta.url.as_str()),
-    ) {
+    if self.source_maps.has_key(Some(&meta.version_key), None) {
       return;
     }
 
     if let Some(ref map_url) = meta.source_map_url {
-      let _ = self
-        .source_maps
-        .load_for_asset(Some(&meta.script_id), &meta.url, map_url)
-        .await;
+      // React replays server component stacks through scripts under a made-up URL, whose maps the
+      // page's own dev server hands out.
+      let owner = if meta.url.starts_with("about://React/") || meta.url.starts_with("rsc://React/") {
+        self.document_url().await
+      } else {
+        None
+      };
+      let asset_url = owner.as_deref().unwrap_or(&meta.url);
+      self.load_source_map(&meta.version_key, asset_url, map_url).await;
       return;
     }
 
@@ -1008,10 +1181,8 @@ impl ProvenanceResolver {
       && let Some(src) = reply.get("scriptSource").and_then(Value::as_str)
       && let Ok(Some(sm_ref)) = sourcemap::locate_sourcemap_reference_slice(src.as_bytes())
     {
-      let url = sm_ref.get_url();
-      let _ = self
-        .source_maps
-        .load_for_asset(Some(&meta.script_id), &meta.url, url)
+      self
+        .load_source_map(&meta.version_key, &meta.url, sm_ref.get_url())
         .await;
     }
   }
@@ -1028,14 +1199,12 @@ impl ProvenanceResolver {
       return (None, None);
     }
 
-    let node_id = self
-      .send_bounded(
-        "DOM.pushNodesByBackendIdsToFrontend",
-        json!({ "backendNodeIds": [backend_node_id] }),
-      )
-      .await
-      .ok()
-      .and_then(|v| v.get("nodeIds")?.as_array()?.first()?.as_i64());
+    let mut node_id = self.push_node(backend_node_id).await;
+    if node_id.is_none() {
+      // A navigation discards the document this session had requested.
+      let _ = self.send_bounded("DOM.getDocument", json!({ "depth": 0 })).await;
+      node_id = self.push_node(backend_node_id).await;
+    }
 
     let box_model_json = self
       .send_bounded("DOM.getBoxModel", json!({ "backendNodeId": backend_node_id }))
@@ -1052,7 +1221,7 @@ impl ProvenanceResolver {
         quad_to_axis_aligned_rect(&coords)
       });
 
-    let Some(node_id) = node_id.filter(|&id| id > 0) else {
+    let Some(node_id) = node_id else {
       return (None, border_box);
     };
 
@@ -1093,7 +1262,7 @@ impl ProvenanceResolver {
       referenced_vars = extracted.referenced_vars;
     }
 
-    merge_root_probe_tokens(layout_probe.as_ref(), &mut token_catalog);
+    merge_computed_tokens(&computed_map, &mut token_catalog);
     let tokens = build_design_token_matches(&referenced_vars, &computed_map, &token_catalog);
 
     let effective_rect = border_box.or_else(|| layout_probe.as_ref().and_then(|p| p.el_rect));
@@ -1110,7 +1279,7 @@ impl ProvenanceResolver {
         .fg_color
         .as_deref()
         .or_else(|| computed_map.get("color").map(String::as_str))?;
-      compute_wcag_contrast_ratio(fg, &probe.bg_colors)
+      compute_wcag_contrast_ratio(fg, probe.bg_colors.as_deref()?)
     });
 
     let classes = layout_probe.map_or_default(|p| p.classes);
@@ -1128,6 +1297,21 @@ impl ProvenanceResolver {
     (Some(css), border_box)
   }
 
+  async fn push_node(&self, backend_node_id: i64) -> Option<i64> {
+    self
+      .send_bounded(
+        "DOM.pushNodesByBackendIdsToFrontend",
+        json!({ "backendNodeIds": [backend_node_id] }),
+      )
+      .await
+      .ok()?
+      .get("nodeIds")?
+      .as_array()?
+      .first()?
+      .as_i64()
+      .filter(|&id| id > 0)
+  }
+
   async fn apply_css_source_maps(&mut self, extracted: &mut ExtractedCssData) {
     for rule in &mut extracted.rules {
       if let Some(ref sheet_id) = rule.style_sheet_id
@@ -1137,7 +1321,7 @@ impl ProvenanceResolver {
         if let Some((ws, untrusted, mapped_line)) = self.resolve_stylesheet_location(sheet_id, line0, col0).await {
           rule.rule.workspace_file = ws;
           rule.rule.untrusted_source_url = Some(untrusted);
-          rule.rule.line = Some(mapped_line);
+          rule.rule.line = mapped_line;
         }
       }
     }
@@ -1148,7 +1332,7 @@ impl ProvenanceResolver {
       {
         tok.workspace_file = ws;
         tok.untrusted_source_url = Some(untrusted);
-        tok.line = Some(mapped_line);
+        tok.line = mapped_line;
       }
     }
   }
@@ -1158,7 +1342,7 @@ impl ProvenanceResolver {
     style_sheet_id: &str,
     line0: u32,
     col0: u32,
-  ) -> Option<(Option<String>, String, u32)> {
+  ) -> Option<(Option<String>, String, Option<u32>)> {
     let meta = {
       let guard = self
         .stylesheets
@@ -1168,32 +1352,68 @@ impl ProvenanceResolver {
     }?;
 
     if let Some(ref map_url) = meta.source_map_url
-      && !self.source_maps.has_key(
-        Some(style_sheet_id),
-        (!meta.source_url.is_empty()).then_some(meta.source_url.as_str()),
-      )
+      && !self.source_maps.has_key(Some(style_sheet_id), None)
     {
-      let _ = self
+      self.load_source_map(style_sheet_id, &meta.source_url, map_url).await;
+    }
+
+    if let Some(mapped) =
+      self
         .source_maps
-        .load_for_asset(Some(style_sheet_id), &meta.source_url, map_url)
-        .await;
+        .lookup_0based(Some(style_sheet_id), None, line0, col0, self.workspace_root.as_deref())
+    {
+      return Some((mapped.workspace_file, mapped.untrusted_source_url, Some(mapped.line)));
     }
 
-    if let Some(mapped) = self.source_maps.lookup_0based(
-      Some(style_sheet_id),
-      (!meta.source_url.is_empty()).then_some(meta.source_url.as_str()),
-      line0,
-      col0,
-      self.workspace_root.as_deref(),
-    ) {
-      return Some((mapped.workspace_file, mapped.untrusted_source_url, mapped.line));
+    if let Some(location) = self.vite_style_location(&meta, line0).await {
+      return Some(location);
     }
-
     if meta.source_url.is_empty() {
       return None;
     }
-    let (ws, untrusted) = canonicalize_workspace_source(&meta.source_url, self.workspace_root.as_deref());
-    Some((ws, untrusted, line0.saturating_add(1)))
+    let line = line0.saturating_add(meta.start_line).saturating_add(1);
+    let loc = self.served_location(&meta.source_url, meta.source_map_url.is_some(), line, 1);
+    Some((
+      loc.workspace_file,
+      loc.untrusted_source_url.unwrap_or_default(),
+      loc.line,
+    ))
+  }
+
+  /// Vite injects styles without a URL or, by default, a source map, but labels the element with the
+  /// file. Plain CSS keeps its lines on the way, preprocessed files do not.
+  async fn vite_style_location(
+    &self,
+    meta: &StyleSheetMeta,
+    line0: u32,
+  ) -> Option<(Option<String>, String, Option<u32>)> {
+    let reply = self
+      .send_bounded("DOM.describeNode", json!({ "backendNodeId": meta.owner_node? }))
+      .await
+      .ok()?;
+    let attributes = reply.pointer("/node/attributes")?.as_array()?;
+    let id = attributes
+      .chunks(2)
+      .find(|pair| pair.first().and_then(Value::as_str) == Some("data-vite-dev-id"))?
+      .get(1)?
+      .as_str()?;
+    let (file, url) = canonicalize_workspace_source(id, self.workspace_root.as_deref());
+    let line = match id.split_once('?') {
+      None => id
+        .to_ascii_lowercase()
+        .ends_with(".css")
+        .then(|| line0.saturating_add(1)),
+      Some((_, query)) if query.ends_with("lang.css") => {
+        let index = query
+          .split('&')
+          .find_map(|pair| pair.strip_prefix("index="))
+          .and_then(|index| index.parse().ok())
+          .unwrap_or(0);
+        style_block_line(self.workspace_root.as_deref()?, file.as_deref()?, index, line0)
+      },
+      Some(_) => None,
+    };
+    Some((Some(file?), url, line))
   }
 
   async fn run_tier2_layout_probe(&self, backend_node_id: i64) -> Option<Tier2LayoutProbeOutput> {
@@ -1207,25 +1427,33 @@ impl ProvenanceResolver {
       .and_then(Value::as_str)?
       .to_owned();
 
-    let reply = self
-      .send_bounded(
-        "Runtime.callFunctionOn",
-        json!({
-          "objectId": object_id,
-          "functionDeclaration": TIER2_LAYOUT_PROBE_JS,
-          "returnByValue": true,
-          "throwOnSideEffect": true,
-          "silent": true,
-          "timeout": MAIN_WORLD_PROBE_TIMEOUT_MS,
-        }),
-      )
-      .await
-      .ok();
+    let mut layout = None;
+    for read_only in [true, false] {
+      let reply = self
+        .send_bounded(
+          "Runtime.callFunctionOn",
+          json!({
+            "objectId": object_id,
+            "functionDeclaration": format!("function() {{{DOM_LIB_JS}{BACKDROP_LIB_JS}{TIER2_LAYOUT_PROBE_JS}}}"),
+            "returnByValue": true,
+            "throwOnSideEffect": read_only,
+            "silent": true,
+          }),
+        )
+        .await;
+      let Ok(reply) = reply else { break };
+      let Some(reason) = probe_exception(&reply) else {
+        layout = reply
+          .pointer("/result/value")
+          .cloned()
+          .and_then(|value| serde_json::from_value(value).ok());
+        break;
+      };
+      tracing::debug!(target: "ferridriver::annotate", probe = "layout", read_only, %reason, "page probe failed");
+    }
 
     self.release_object(&object_id).await;
-
-    let val = reply?.get("result")?.get("value")?.clone();
-    serde_json::from_value(val).ok()
+    layout
   }
 
   // ── Tier 3: Accessibility Tree ───────────────────────────────────────────
@@ -1269,8 +1497,9 @@ pub async fn collect_causal_context(page: &Page, window_ms: u64) -> CausalContex
   // 1. Recent failed API / XHR / fetch / GraphQL requests.
   let mut failed_requests = Vec::new();
   for req in page.requests() {
-    let start_ms = req.timing().start_time;
-    if start_ms > 0.0 && float_ms_to_u64(start_ms) < cutoff_ms {
+    let timing = req.timing();
+    let ended_ms = timing.start_time + timing.response_end.max(timing.response_start).max(0.0);
+    if timing.start_time > 0.0 && float_ms_to_u64(ended_ms) < cutoff_ms {
       continue;
     }
 
@@ -1293,7 +1522,7 @@ pub async fn collect_causal_context(page: &Page, window_ms: u64) -> CausalContex
 
     failed_requests.push(CausalNetworkFailure {
       method: req.method().to_ascii_uppercase(),
-      url: redact_url_secrets(raw_url),
+      url: clip(&redact_url_secrets(raw_url), MAX_CAUSAL_TEXT_CHARS).into_owned(),
       status: response_status.unwrap_or(0),
       resource_type: (!res_type.is_empty()).then(|| res_type.to_owned()),
       failure_text: failure_text.map(|t| redact_inline_secrets(&t)),
@@ -1317,11 +1546,11 @@ pub async fn collect_causal_context(page: &Page, window_ms: u64) -> CausalContex
       continue;
     }
     let loc = msg.location();
-    let url = (!loc.url.is_empty()).then(|| redact_url_secrets(&loc.url));
+    let url = (!loc.url.is_empty()).then(|| clip(&redact_url_secrets(&loc.url), MAX_CAUSAL_TEXT_CHARS).into_owned());
     let line = (loc.line_number > 0).then_some(loc.line_number);
     console_errors.push(CausalConsoleError {
       kind: format!("console.{kind}"),
-      text: redact_inline_secrets(msg.text()),
+      text: redact_inline_secrets(&clip(msg.text(), MAX_CAUSAL_TEXT_CHARS)),
       url,
       line,
     });
@@ -1337,11 +1566,11 @@ pub async fn collect_causal_context(page: &Page, window_ms: u64) -> CausalContex
       format!("{}: {}", details.name, details.message)
     };
     let loc = err.location();
-    let url = (!loc.url.is_empty()).then(|| redact_url_secrets(&loc.url));
+    let url = (!loc.url.is_empty()).then(|| clip(&redact_url_secrets(&loc.url), MAX_CAUSAL_TEXT_CHARS).into_owned());
     let line = (loc.line_number > 0).then_some(loc.line_number);
     console_errors.push(CausalConsoleError {
       kind: "pageerror".to_owned(),
-      text: redact_inline_secrets(&raw_text),
+      text: redact_inline_secrets(&clip(&raw_text, MAX_CAUSAL_TEXT_CHARS)),
       url,
       line,
     });
@@ -1369,6 +1598,35 @@ pub struct RawStackFrame {
   pub column: u32,
 }
 
+/// Whether the call at the 1-based position creates a React element. V8 gives the callee's position,
+/// or that of the arguments when the callee is parenthesised.
+fn calls_jsx_at(source: &str, line: u32, column: u32) -> bool {
+  let index = |n: u32| usize::try_from(n).ok().and_then(|n| n.checked_sub(1));
+  let Some((line, column)) = index(line).zip(index(column)) else {
+    return false;
+  };
+  let creates_element = |callee: &str| callee.contains("jsx") || callee.contains("createElement");
+  let text = source.lines().nth(line).unwrap_or_default();
+  let from_callee: String = text
+    .chars()
+    .skip(column)
+    .take_while(|c| *c != '"' && *c != '\'')
+    .take(200)
+    .collect();
+  if let Some((callee, _)) = from_callee.rsplit_once('(')
+    && creates_element(callee)
+  {
+    return true;
+  }
+  let before: String = text.chars().take(column).collect();
+  from_callee.starts_with('(')
+    && before
+      .trim_end_matches(')')
+      .rsplit(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
+      .next()
+      .is_some_and(creates_element)
+}
+
 /// Parse a React 19 `_debugStack.stack` string (V8 or Firefox/Safari format), filtering out
 /// React internals (`react-stack-top-frame`, `fakeJSXCallSite`, `jsxDEV`, `node_modules/react*`).
 #[must_use]
@@ -1376,6 +1634,10 @@ pub fn parse_react_debug_stack(stack: &str) -> Vec<RawStackFrame> {
   let mut frames = Vec::new();
   for raw_line in stack.lines() {
     let line = raw_line.trim();
+    // Below this marker React runs the component; nothing further down created the element.
+    if line.contains("react-stack-bottom-frame") || line.contains("react_stack_bottom_frame") {
+      break;
+    }
     if line.is_empty()
       || line.starts_with("Error:")
       || line.contains("react-stack-top-frame")
@@ -1514,7 +1776,8 @@ pub struct RgbaColor {
 }
 
 /// Parse common CSS color literals (`rgb(...)`, `rgba(...)`, space-separated Color 4 `rgb(r g b / a)`,
-/// `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `transparent`, `white`, `black`).
+/// `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `transparent`, `white`, `black`, `oklch(...)`,
+/// `oklab(...)`, `color(srgb ...)`). Colors outside sRGB are clipped to it.
 #[must_use]
 pub fn parse_css_color(raw: &str) -> Option<RgbaColor> {
   let trimmed = raw.trim();
@@ -1548,6 +1811,9 @@ pub fn parse_css_color(raw: &str) -> Option<RgbaColor> {
   }
 
   let lower = trimmed.to_ascii_lowercase();
+  if let Some(color) = parse_css_color4(&lower) {
+    return Some(color);
+  }
   let inner = lower
     .strip_prefix("rgba(")
     .or_else(|| lower.strip_prefix("rgb("))
@@ -1586,6 +1852,64 @@ pub fn parse_css_color(raw: &str) -> Option<RgbaColor> {
     None => 1.0,
   };
   Some(RgbaColor { r, g, b, a })
+}
+
+/// The CSS Color 4 notations Chromium keeps in computed values instead of converting to `rgb()`.
+fn parse_css_color4(lower: &str) -> Option<RgbaColor> {
+  let (function, rest) = lower.split_once('(')?;
+  let (components, alpha) = match rest.strip_suffix(')')?.split_once('/') {
+    Some((components, alpha)) => (components, parse_alpha(alpha.trim())?),
+    None => (rest.strip_suffix(')')?, 1.0),
+  };
+  let mut parts = components.split_whitespace();
+  if function == "color" && parts.next()? != "srgb" {
+    return None;
+  }
+  let mut component = |percent_scale: f64| -> Option<f64> {
+    let raw = parts.next()?;
+    if raw == "none" {
+      return Some(0.0);
+    }
+    match raw.strip_suffix('%') {
+      Some(pct) => pct.parse::<f64>().ok().map(|v| v / 100.0 * percent_scale),
+      None => raw.trim_end_matches("deg").parse().ok(),
+    }
+  };
+  let [r, g, b] = match function {
+    "color" => [component(1.0)?, component(1.0)?, component(1.0)?],
+    "oklab" => oklab_to_srgb(component(1.0)?, component(0.4)?, component(0.4)?),
+    "oklch" => {
+      let (lightness, chroma, hue) = (component(1.0)?, component(0.4)?, component(1.0)?.to_radians());
+      oklab_to_srgb(lightness, chroma * hue.cos(), chroma * hue.sin())
+    },
+    _ => return None,
+  };
+  let channel = |v: f64| (v * 255.0).clamp(0.0, 255.0);
+  Some(RgbaColor {
+    r: channel(r),
+    g: channel(g),
+    b: channel(b),
+    a: alpha,
+  })
+}
+
+/// Convert `OKLab` to gamma-encoded sRGB (CSS Color 4 sample matrices).
+fn oklab_to_srgb(lightness: f64, green_red: f64, blue_yellow: f64) -> [f64; 3] {
+  let long = (lightness + 0.396_337_777_4 * green_red + 0.215_803_757_3 * blue_yellow).powi(3);
+  let medium = (lightness - 0.105_561_345_8 * green_red - 0.063_854_172_8 * blue_yellow).powi(3);
+  let short = (lightness - 0.089_484_177_5 * green_red - 1.291_485_548_0 * blue_yellow).powi(3);
+  [
+    4.076_741_662_1 * long - 3.307_711_591_3 * medium + 0.230_969_929_2 * short,
+    -1.268_438_004_6 * long + 2.609_757_401_1 * medium - 0.341_319_396_5 * short,
+    -0.004_196_086_3 * long - 0.703_418_614_7 * medium + 1.707_614_700_9 * short,
+  ]
+  .map(|linear| {
+    if linear <= 0.003_130_8 {
+      linear * 12.92
+    } else {
+      1.055 * linear.powf(1.0 / 2.4) - 0.055
+    }
+  })
 }
 
 fn parse_hex_color(hex: &str) -> Option<RgbaColor> {
@@ -1666,6 +1990,9 @@ pub fn composite_over(fg: RgbaColor, bg: RgbaColor) -> RgbaColor {
 
 /// Compute WCAG 2.1 relative-luminance contrast ratio from foreground color and a stack of
 /// element-to-ancestor background colors (bottom-most defaults to opaque white).
+///
+/// `None` when any color is in a notation [`parse_css_color`] does not read: skipping a layer
+/// would report the contrast against whatever happens to lie beneath it.
 #[must_use]
 pub fn compute_wcag_contrast_ratio(fg_css: &str, bg_stack: &[String]) -> Option<f64> {
   let fg_raw = parse_css_color(fg_css)?;
@@ -1678,11 +2005,7 @@ pub fn compute_wcag_contrast_ratio(fg_css: &str, bg_stack: &[String]) -> Option<
     a: 1.0,
   };
   for layer_css in bg_stack.iter().rev() {
-    if let Some(layer) = parse_css_color(layer_css)
-      && layer.a > 0.0
-    {
-      background = composite_over(layer, background);
-    }
+    background = composite_over(parse_css_color(layer_css)?, background);
   }
 
   let foreground = composite_over(fg_raw, background);
@@ -1755,9 +2078,11 @@ fn build_design_token_matches(
       continue;
     }
     let cat = catalog.iter().find(|c| c.name == *var_name);
-    let value = cat
-      .map(|c| c.value.clone())
-      .or_else(|| computed_map.get(var_name).cloned())
+    let value = computed_map
+      .get(var_name)
+      .filter(|v| !v.is_empty())
+      .cloned()
+      .or_else(|| cat.map(|c| c.value.clone()))
       .unwrap_or_default();
     if value.is_empty() {
       continue;
@@ -2018,6 +2343,8 @@ fn extract_matched_rules_and_tokens(matched: &Value) -> ExtractedCssData {
   }
 
   // 2. Direct matched CSS rules (filter user-agent, filter `--tw-*`, compact `@layer utilities`).
+  //    CDP lists them weakest first, the catalog keeps the first definition it is given.
+  let mut direct_tokens: Vec<Vec<TokenCatalogEntry>> = Vec::new();
   for entry in matched
     .get("matchedCSSRules")
     .and_then(Value::as_array)
@@ -2030,21 +2357,27 @@ fn extract_matched_rules_and_tokens(matched: &Value) -> ExtractedCssData {
     if is_user_agent_rule(rule_obj) {
       continue;
     }
+    let mut tokens = Vec::new();
     if let Some(pending) = process_css_rule(
       rule_obj,
       None,
       false,
       None,
-      &mut catalog,
+      &mut tokens,
       &mut referenced_vars,
       &mut directly_declared_typo,
     ) {
       rules.push(pending);
     }
+    direct_tokens.push(tokens);
+  }
+  for tokens in direct_tokens.into_iter().rev() {
+    merge_tokens(&mut catalog, tokens);
   }
 
   // 3. `::before` and `::after` pseudo-elements.
-  extract_pseudo_rules(matched, &mut rules, &mut catalog, &mut referenced_vars);
+  let mut pseudo_tokens = Vec::new();
+  extract_pseudo_rules(matched, &mut rules, &mut pseudo_tokens, &mut referenced_vars);
 
   // 4. Inherited rules: walk closest ancestor outward for winning typography/color declarations
   //    AND harvest `:root`/`html` custom properties into the token catalog.
@@ -2055,11 +2388,20 @@ fn extract_matched_rules_and_tokens(matched: &Value) -> ExtractedCssData {
     &mut catalog,
     &mut referenced_vars,
   );
+  merge_tokens(&mut catalog, pseudo_tokens);
 
   ExtractedCssData {
     rules,
     catalog,
     referenced_vars,
+  }
+}
+
+fn merge_tokens(catalog: &mut Vec<TokenCatalogEntry>, tokens: Vec<TokenCatalogEntry>) {
+  for token in tokens {
+    if !catalog.iter().any(|c| c.name == token.name) {
+      catalog.push(token);
+    }
   }
 }
 
@@ -2313,7 +2655,7 @@ fn extract_clean_declarations(
       if !catalog.iter().any(|c| c.name == name) {
         catalog.push(TokenCatalogEntry {
           name: name.to_owned(),
-          value: val.to_owned(),
+          value: clip(val, MAX_CSS_TEXT_CHARS).into_owned(),
           workspace_file: None,
           untrusted_source_url: None,
           line: prop_line0.map(|l| l.saturating_add(1)),
@@ -2330,6 +2672,7 @@ fn extract_clean_declarations(
     }
 
     let important = prop.get("important").and_then(Value::as_bool) == Some(true);
+    let val = &*clip(val, MAX_CSS_TEXT_CHARS);
     let formatted_val = if important {
       format!("{val} !important")
     } else {
@@ -2357,6 +2700,8 @@ fn extract_rule_layers(rule_obj: &Value) -> Option<String> {
     .and_then(Value::as_array)
     .into_iter()
     .flatten()
+    // CDP lists the innermost layer first.
+    .rev()
     .filter_map(|l| l.get("text").and_then(Value::as_str))
     .map(str::trim)
     .filter(|s| !s.is_empty())
@@ -2410,7 +2755,203 @@ fn parse_computed_style_map(computed_json: Option<&Value>) -> FxHashMap<String, 
       map.insert(name.to_owned(), val.to_owned());
     }
   }
+  add_computed_shorthands(&mut map);
   map
+}
+
+/// CDP reports computed longhands only. Rebuild the shorthands read here, serialized the way
+/// `getComputedStyle(el).getPropertyValue(shorthand)` does so the two compare equal.
+fn add_computed_shorthands(map: &mut FxHashMap<String, String>) {
+  const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
+  const CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-right", "bottom-left"];
+  let four = |names: [String; 4]| -> Option<[String; 4]> {
+    let [a, b, c, d] = names.map(|name| map.get(&name).filter(|v| !v.is_empty()).cloned());
+    Some([a?, b?, c?, d?])
+  };
+
+  let mut shorthands: Vec<(&str, String)> = Vec::new();
+  for (shorthand, prefix, suffix) in [
+    ("padding", "padding-", ""),
+    ("margin", "margin-", ""),
+    ("border-width", "border-", "-width"),
+    ("border-color", "border-", "-color"),
+  ] {
+    if let Some(values) = four(SIDES.map(|side| format!("{prefix}{side}{suffix}"))) {
+      shorthands.push((shorthand, collapse_sides(&values)));
+    }
+  }
+  if let Some(corners) = four(CORNERS.map(|corner| format!("border-{corner}-radius"))) {
+    let radii = |axis: usize| {
+      corners.clone().map(|corner| {
+        let mut parts = corner.split(' ');
+        let horizontal = parts.next().unwrap_or_default().to_owned();
+        match parts.next() {
+          Some(vertical) if axis == 1 => vertical.to_owned(),
+          _ => horizontal,
+        }
+      })
+    };
+    let (horizontal, vertical) = (radii(0), radii(1));
+    shorthands.push((
+      "border-radius",
+      if horizontal == vertical {
+        collapse_sides(&horizontal)
+      } else {
+        format!("{} / {}", collapse_sides(&horizontal), collapse_sides(&vertical))
+      },
+    ));
+  }
+  if let (Some(row), Some(column)) = (map.get("row-gap"), map.get("column-gap")) {
+    shorthands.push((
+      "gap",
+      if row == column {
+        row.clone()
+      } else {
+        format!("{row} {column}")
+      },
+    ));
+  }
+  for (name, value) in shorthands {
+    map.entry(name.to_owned()).or_insert(value);
+  }
+}
+
+fn collapse_sides([top, right, bottom, left]: &[String; 4]) -> String {
+  if left != right {
+    format!("{top} {right} {bottom} {left}")
+  } else if bottom != top {
+    format!("{top} {right} {bottom}")
+  } else if right != top {
+    format!("{top} {right}")
+  } else {
+    top.clone()
+  }
+}
+
+/// Roles the role selector engine accepts (`validRoles` in `injected/roleUtils.ts`).
+const ARIA_ROLES: &[&str] = &[
+  "alert",
+  "alertdialog",
+  "application",
+  "article",
+  "banner",
+  "blockquote",
+  "button",
+  "caption",
+  "cell",
+  "checkbox",
+  "code",
+  "columnheader",
+  "combobox",
+  "complementary",
+  "contentinfo",
+  "definition",
+  "deletion",
+  "dialog",
+  "directory",
+  "document",
+  "emphasis",
+  "feed",
+  "figure",
+  "form",
+  "generic",
+  "grid",
+  "gridcell",
+  "group",
+  "heading",
+  "img",
+  "insertion",
+  "link",
+  "list",
+  "listbox",
+  "listitem",
+  "log",
+  "main",
+  "mark",
+  "marquee",
+  "math",
+  "meter",
+  "menu",
+  "menubar",
+  "menuitem",
+  "menuitemcheckbox",
+  "menuitemradio",
+  "navigation",
+  "none",
+  "note",
+  "option",
+  "paragraph",
+  "presentation",
+  "progressbar",
+  "radio",
+  "radiogroup",
+  "region",
+  "row",
+  "rowgroup",
+  "rowheader",
+  "scrollbar",
+  "search",
+  "searchbox",
+  "separator",
+  "slider",
+  "spinbutton",
+  "status",
+  "strong",
+  "subscript",
+  "superscript",
+  "switch",
+  "tab",
+  "table",
+  "tablist",
+  "tabpanel",
+  "term",
+  "textbox",
+  "time",
+  "timer",
+  "toolbar",
+  "tooltip",
+  "tree",
+  "treegrid",
+  "treeitem",
+];
+
+/// Translate a role from Chromium's accessibility tree to the ARIA role locators use. `None` for
+/// Chromium's internal roles (`StaticText`, `LabelText`), which no locator can match.
+pub(crate) fn aria_role(raw: &str) -> Option<&'static str> {
+  let raw = match raw.trim() {
+    "image" => "img",
+    other => other,
+  };
+  ARIA_ROLES.iter().copied().find(|role| *role == raw)
+}
+
+/// A page-supplied name made safe to print on one line of an agent's brief.
+fn page_name(raw: &str) -> String {
+  let flat: String = raw
+    .chars()
+    .map(|ch| {
+      if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+        ' '
+      } else {
+        ch
+      }
+    })
+    .filter(|ch| *ch != '`')
+    .take(MAX_PAGE_NAME_CHARS)
+    .collect();
+  flat.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Cut `raw` to at most `max` characters, marking the cut.
+fn clip(raw: &str, max: usize) -> std::borrow::Cow<'_, str> {
+  match raw.char_indices().nth(max) {
+    Some((end, _)) => format!("{}\u{2026}", raw.get(..end).unwrap_or_default()).into(),
+    None => raw.into(),
+  }
+}
+
+fn is_file_url(raw: &str) -> bool {
+  raw.get(..7).is_some_and(|head| head.eq_ignore_ascii_case("file://"))
 }
 
 // ── AX Tree Parsing ──────────────────────────────────────────────────────────
@@ -2437,8 +2978,8 @@ fn parse_partial_ax_tree(reply: &Value, target_backend_node_id: i64) -> AxNodeIn
     .get("role")
     .and_then(|r| r.get("value"))
     .and_then(Value::as_str)
-    .map(str::trim)
-    .filter(|r| !r.is_empty() && !matches!(*r, "none" | "generic" | "RootWebArea"))
+    .and_then(aria_role)
+    .filter(|r| !matches!(*r, "none" | "presentation" | "generic"))
     .map(str::to_owned);
 
   let accessible_name = node
@@ -2478,7 +3019,7 @@ fn parse_partial_ax_tree(reply: &Value, target_backend_node_id: i64) -> AxNodeIn
 
 // ── Secret Redaction & Static Noise Filtering for Causal Context ─────────────
 
-/// Redact URL userinfo (`user:pass@`), sensitive query parameters, and JWT-like query values.
+/// Redact URL userinfo (`user:pass@`), sensitive query and fragment parameters, and JWT-like values.
 #[must_use]
 pub fn redact_url_secrets(raw_url: &str) -> String {
   let trimmed = raw_url.trim();
@@ -2493,10 +3034,7 @@ pub fn redact_url_secrets(raw_url: &str) -> String {
     let pairs: Vec<(String, String)> = parsed
       .query_pairs()
       .map(|(k, v)| {
-        let key_lower = k.to_ascii_lowercase();
-        let sensitive_key = REDACTED_QUERY_KEYS
-          .iter()
-          .any(|s| key_lower == *s || key_lower.ends_with("_token") || key_lower.ends_with("_secret"));
+        let sensitive_key = is_sensitive_key(&k);
         let jwt_like = v.starts_with("eyJ") && v.matches('.').count() >= 2;
         if sensitive_key || jwt_like {
           (k.into_owned(), "[REDACTED]".to_owned())
@@ -2512,45 +3050,136 @@ pub fn redact_url_secrets(raw_url: &str) -> String {
     }
   }
 
+  if let Some(fragment) = parsed.fragment() {
+    let redacted = redact_inline_secrets(fragment);
+    parsed.set_fragment(Some(&redacted));
+  }
+
   parsed.into()
 }
 
-/// Redact common inline credential tokens (`Bearer ...`, `Basic ...`, `token=...`) in error text.
+/// Redact credentials in free text: `Bearer`/`Basic` tokens, JWTs, URL userinfo, and the values of
+/// sensitive keys written as `key=value`, `key: value`, or JSON. Runs of whitespace collapse to one
+/// space.
 #[must_use]
 pub fn redact_inline_secrets(text: &str) -> String {
-  let mut out = String::with_capacity(text.len());
-  let mut iter = text.split_whitespace();
-  let mut first = true;
-  while let Some(word) = iter.next() {
-    if !first {
-      out.push(' ');
-    }
-    first = false;
-
-    if word.eq_ignore_ascii_case("bearer") || word.eq_ignore_ascii_case("basic") {
-      out.push_str(word);
-      if iter.next().is_some() {
-        out.push_str(" [REDACTED]");
+  let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+  let mut out = String::with_capacity(flat.len());
+  let mut rest = flat.as_str();
+  while !rest.is_empty() {
+    if let Some(after_scheme) = rest.strip_prefix("://") {
+      out.push_str("://");
+      rest = after_scheme;
+      let authority_end = rest
+        .find(|c: char| matches!(c, '/' | '?' | '#' | '"' | '\'' | '`') || c.is_whitespace())
+        .unwrap_or(rest.len());
+      if let Some((authority, _)) = rest.split_at_checked(authority_end)
+        && let Some((userinfo, _)) = authority.rsplit_once('@')
+      {
+        rest = rest.get(userinfo.len() + 1..).unwrap_or_default();
       }
       continue;
     }
 
-    if let Some((lhs, _)) = word.split_once('=') {
-      let key_lower = lhs.trim_start_matches(['?', '&']).to_ascii_lowercase();
-      if REDACTED_QUERY_KEYS.iter().any(|s| key_lower == *s) {
-        out.push_str(lhs);
-        out.push_str("=[REDACTED]");
-        continue;
-      }
+    let word_len = rest.find(|c: char| !is_token_char(c)).unwrap_or(rest.len());
+    if word_len == 0 {
+      let Some(ch) = rest.chars().next() else { break };
+      out.push(ch);
+      rest = rest.get(ch.len_utf8()..).unwrap_or_default();
+      continue;
     }
+    let Some((word, after)) = rest.split_at_checked(word_len) else {
+      break;
+    };
+    rest = after;
 
     if word.starts_with("eyJ") && word.matches('.').count() >= 2 {
       out.push_str("[REDACTED_JWT]");
+    } else if is_auth_scheme(word)
+      && let Some(credential) = rest.strip_prefix(' ')
+    {
+      out.push_str(word);
+      out.push_str(" [REDACTED]");
+      rest = credential.trim_start_matches(|c: char| !is_value_end(c));
     } else {
       out.push_str(word);
+      if let Some((separator, value)) = split_sensitive_value(word, rest) {
+        out.push_str(separator);
+        out.push_str("[REDACTED]");
+        rest = skip_secret_value(value, separator);
+      }
     }
   }
   out
+}
+
+fn is_token_char(c: char) -> bool {
+  c.is_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
+fn is_value_end(c: char) -> bool {
+  c.is_whitespace()
+    || matches!(
+      c,
+      '&' | ',' | ';' | ')' | '}' | ']' | '"' | '\'' | '`' | '<' | '>' | '#'
+    )
+}
+
+fn is_auth_scheme(word: &str) -> bool {
+  word.eq_ignore_ascii_case("bearer") || word.eq_ignore_ascii_case("basic")
+}
+
+/// Compare ignoring case and separators, so `apiKey`, `api-key` and `api_key` are one key.
+fn is_sensitive_key(raw: &str) -> bool {
+  let key: String = raw
+    .chars()
+    .filter(char::is_ascii_alphanumeric)
+    .map(|c| c.to_ascii_lowercase())
+    .collect();
+  REDACTED_QUERY_KEYS
+    .iter()
+    .any(|known| known.bytes().filter(|b| *b != b'_').eq(key.bytes()))
+    || ["token", "secret", "password", "apikey"]
+      .iter()
+      .any(|suffix| key.ends_with(suffix))
+}
+
+/// When `word` is a sensitive key followed by `=` or `:`, split `rest` into that separator (with
+/// any quotes around it) and the value.
+fn split_sensitive_value<'a>(word: &str, rest: &'a str) -> Option<(&'a str, &'a str)> {
+  if !is_sensitive_key(word) {
+    return None;
+  }
+  let is_quote = |c: char| matches!(c, '"' | '\'' | '`' | '\\');
+  let after_key = rest.trim_start_matches(|c| is_quote(c) || c == ' ');
+  let after_separator = after_key.strip_prefix(['=', ':'])?;
+  // `code: 500` and `key: 3` are ordinary prose; the same words only name a secret in `k=v`.
+  if after_key.starts_with(':')
+    && matches!(
+      word.to_ascii_lowercase().as_str(),
+      "code" | "key" | "sid" | "sig" | "auth"
+    )
+  {
+    return None;
+  }
+  let value = after_separator.trim_start_matches(|c| is_quote(c) || c == ' ');
+  if value.is_empty() || value.starts_with(['{', '[', ',', '}']) {
+    return None;
+  }
+  let separator = rest.get(..rest.len() - value.len())?;
+  Some((separator, value))
+}
+
+fn skip_secret_value<'a>(value: &'a str, separator: &str) -> &'a str {
+  if let Some(quote) = separator.chars().last().filter(|c| matches!(c, '"' | '\'' | '`')) {
+    return value.find(quote).and_then(|end| value.get(end..)).unwrap_or_default();
+  }
+  let after = value.trim_start_matches(|c| !is_value_end(c));
+  let consumed = value.get(..value.len() - after.len()).unwrap_or_default();
+  match after.strip_prefix(' ') {
+    Some(credential) if is_auth_scheme(consumed) => credential.trim_start_matches(|c| !is_value_end(c)),
+    _ => after,
+  }
 }
 
 /// Returns `true` when a failed request URL/resource type is static asset or analytics noise.
@@ -2629,6 +3258,14 @@ fn apply_harvested_function_entry(meta_raw: &str, loc: ResolvedFnLocation, prove
   let fn_name_hint = parts.next().unwrap_or_default();
 
   if kind == "component" {
+    if let Some(ref mut known) = provenance.component
+      && known.line.is_none()
+      && known.workspace_file.is_some()
+      && known.workspace_file == loc.workspace_file
+    {
+      known.line = loc.line;
+      known.column = loc.column;
+    }
     let needs_fill = provenance
       .component
       .as_ref()
@@ -2644,7 +3281,7 @@ fn apply_harvested_function_entry(meta_raw: &str, loc: ResolvedFnLocation, prove
         .unwrap_or_else(|| "Anonymous".to_owned());
       let env = provenance.component.as_ref().and_then(|c| c.env.clone());
       provenance.component = Some(OwnerFrame {
-        component: comp_name,
+        component: page_name(&comp_name),
         env,
         workspace_file: loc.workspace_file,
         untrusted_source_url: loc.untrusted_source_url,
@@ -2658,7 +3295,8 @@ fn apply_harvested_function_entry(meta_raw: &str, loc: ResolvedFnLocation, prove
       source: source.to_owned(),
       function_name: loc
         .function_name
-        .or_else(|| (!fn_name_hint.is_empty()).then(|| fn_name_hint.to_owned())),
+        .or_else(|| (!fn_name_hint.is_empty()).then(|| fn_name_hint.to_owned()))
+        .map(|name| page_name(&name)),
       workspace_file: loc.workspace_file,
       untrusted_source_url: loc.untrusted_source_url,
       line: loc.line,
@@ -2732,22 +3370,26 @@ fn inspect_function_properties(props: &Value) -> InspectedFnProps {
   }
 }
 
-fn merge_root_probe_tokens(probe: Option<&Tier2LayoutProbeOutput>, catalog: &mut Vec<TokenCatalogEntry>) {
-  let Some(probe) = probe else {
-    return;
-  };
-  for tok in &probe.root_tokens {
-    if !catalog.iter().any(|c| c.name == tok.name) {
-      catalog.push(TokenCatalogEntry {
-        name: tok.name.clone(),
-        value: tok.value.clone(),
-        workspace_file: None,
-        untrusted_source_url: None,
-        line: None,
-        style_sheet_id: None,
-        start_line0: None,
-      });
-    }
+/// Add the custom properties the element inherits, which the rules matched for it do not all define.
+fn merge_computed_tokens(computed: &FxHashMap<String, String>, catalog: &mut Vec<TokenCatalogEntry>) {
+  let known: FxHashSet<String> = catalog.iter().map(|token| token.name.clone()).collect();
+  let mut inherited: Vec<_> = computed
+    .iter()
+    .filter(|(name, value)| {
+      name.starts_with("--") && !name.starts_with("--tw-") && !value.is_empty() && !known.contains(*name)
+    })
+    .collect();
+  inherited.sort_unstable();
+  for (name, value) in inherited.into_iter().take(MAX_INHERITED_TOKENS) {
+    catalog.push(TokenCatalogEntry {
+      name: name.clone(),
+      value: clip(value, MAX_CSS_TEXT_CHARS).into_owned(),
+      workspace_file: None,
+      untrusted_source_url: None,
+      line: None,
+      style_sheet_id: None,
+      start_line0: None,
+    });
   }
 }
 
@@ -2790,6 +3432,36 @@ struct Tier1ProbeOutput {
   has_handlers: bool,
   #[serde(default)]
   has_component_fn: bool,
+  #[serde(default)]
+  has_angular_context: bool,
+}
+
+/// Read the `{ json, e0, e1, ... }` object [`TIER1_META_PROBE_JS`] returns, putting the text of
+/// each harvested `Error` where the metadata refers to it.
+fn parse_tier1_probe(props: &Value) -> Option<Tier1ProbeOutput> {
+  let entries = props.get("result")?.as_array()?;
+  let value_of = |name: &str| {
+    entries
+      .iter()
+      .find(|prop| prop.get("name").and_then(Value::as_str) == Some(name))
+      .and_then(|prop| prop.get("value"))
+  };
+  let mut probe: Tier1ProbeOutput = match serde_json::from_str(value_of("json")?.get("value")?.as_str()?) {
+    Ok(probe) => probe,
+    Err(error) => {
+      tracing::debug!(target: "ferridriver::annotate", %error, "component probe answered in an unexpected shape");
+      return None;
+    },
+  };
+  for frame in probe.component.iter_mut().chain(&mut probe.owners) {
+    if let Some(index) = frame.stack_error {
+      frame.stack_str = value_of(&format!("e{index}"))
+        .and_then(|error| error.get("description"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    }
+  }
+  Some(probe)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2807,6 +3479,9 @@ struct RawOwnerMeta {
   column: Option<u32>,
   #[serde(default)]
   stack_str: Option<String>,
+  /// Index of the harvested `Error` holding the stack.
+  #[serde(default)]
+  stack_error: Option<usize>,
   #[serde(default)]
   stack_frames: Vec<RawStackTuple>,
 }
@@ -2853,17 +3528,9 @@ struct Tier2LayoutProbeOutput {
   sibling_rects: Vec<ViewportRect>,
   #[serde(default)]
   fg_color: Option<String>,
+  /// `None` when an image or gradient paints part of the backdrop.
   #[serde(default)]
-  bg_colors: Vec<String>,
-  #[serde(default)]
-  root_tokens: Vec<RawRootToken>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawRootToken {
-  name: String,
-  value: String,
+  bg_colors: Option<Vec<String>>,
 }
 
 fn push_unique_handler(handlers: &mut Vec<HandlerProvenance>, candidate: HandlerProvenance) {
@@ -2905,13 +3572,10 @@ fn round2(v: f64) -> f64 {
   (v * 100.0).round() / 100.0
 }
 
-// ── Read-Only Main-World JavaScript Probes (ZERO getters / ZERO JSON.stringify) ──
+// ── Read-Only Main-World JavaScript Probes ───────────────────────────────────
 
-/// Tier-1 read-only framework & handler-presence probe (`throwOnSideEffect: true`).
-const TIER1_META_PROBE_JS: &str = r"function() {
-  const el = this;
-  if (!el || typeof el !== 'object') return null;
-
+/// Helpers for reading framework internals off a DOM node without running a page getter.
+const FRAMEWORK_LIB_JS: &str = r"
   function ownData(obj, key) {
     if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return undefined;
     try {
@@ -2923,23 +3587,102 @@ const TIER1_META_PROBE_JS: &str = r"function() {
     if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return [];
     try { return Object.getOwnPropertyNames(obj); } catch { return []; }
   }
+  // Vue and Svelte key their handler records by a module-private Symbol.
+  function ownSymbolData(obj, label) {
+    for (const symbol of Object.getOwnPropertySymbols(obj)) {
+      if (String(symbol) === 'Symbol(' + label + ')') return ownData(obj, symbol);
+    }
+    return undefined;
+  }
+  // Framework-delegated handlers of one node as [source, event, function].
+  function handlersOf(node) {
+    const found = [];
+    const add = (source, event, fn) => { if (typeof fn === 'function') found.push([source, event, fn]); };
+    const addAll = (source, event, value) => {
+      if (Array.isArray(value)) for (const fn of value) add(source, event, fn);
+      else add(source, event, value);
+    };
+    for (const k of ownKeys(node)) {
+      if (k.startsWith('__reactProps$')) {
+        const props = ownData(node, k);
+        for (const pk of ownKeys(props)) {
+          if (/^on[A-Z]/.test(pk)) add('react', pk, ownData(props, pk));
+        }
+      } else if (/^__[a-z]+$/.test(k) && !k.startsWith('__vue') && !k.startsWith('__svelte') && !k.startsWith('__ng')) {
+        const v = ownData(node, k);
+        add('svelte', k.slice(2), Array.isArray(v) ? v[0] : v);
+      } else if (k.startsWith('$$') && !k.endsWith('Data')) {
+        add('solid', k.slice(2), ownData(node, k));
+      }
+    }
+    const invokers = ownData(node, '_vei') || ownSymbolData(node, '_vei');
+    for (const k of ownKeys(invokers)) addAll('vue', k, ownData(ownData(invokers, k), 'value'));
+    const delegated = ownSymbolData(node, 'events');
+    for (const k of ownKeys(delegated)) {
+      const v = ownData(delegated, k);
+      add('svelte', k, Array.isArray(v) ? v[0] : v);
+    }
+    return found;
+  }
+  function nearestFiber(el) {
+    for (let cur = el, depth = 0; cur && depth <= 4; cur = parentElementOf(cur), depth++) {
+      for (const k of ownKeys(cur)) {
+        if (k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')) return ownData(cur, k);
+      }
+    }
+    return null;
+  }
+  // The component whose JSX created this fiber: `_debugOwner` in development, otherwise the
+  // closest composite ancestor.
+  function reactOwner(fiber) {
+    const owner = ownData(fiber, '_debugOwner') || ownData(fiber, 'owner');
+    if (owner) return owner;
+    if (ownData(fiber, '_debugOwner') === null || typeof ownData(fiber, 'type') !== 'string') return null;
+    for (let cur = ownData(fiber, 'return'), depth = 0; cur && depth < 16; cur = ownData(cur, 'return'), depth++) {
+      if (reactComponentFn(cur)) return cur;
+    }
+    return null;
+  }
+  function reactComponentFn(fiber) {
+    let t = ownData(fiber, 'type') || ownData(fiber, 'elementType');
+    for (let i = 0; i < 4 && t && typeof t === 'object'; i++) {
+      t = ownData(t, 'type') || ownData(t, 'render') || ownData(ownData(t, '_payload'), '_result');
+    }
+    return typeof t === 'function' ? t : null;
+  }
+  // The instance whose template contains the node.
+  function vueInstance(el) {
+    for (let cur = el, depth = 0; cur && depth <= 4; cur = parentElementOf(cur), depth++) {
+      const instance = ownData(cur, '__vueParentComponent');
+      if (instance) return instance;
+    }
+    return null;
+  }
+  // Constructor of the custom element the node is, or lives in the shadow tree of.
+  function customElementOf(el) {
+    const host = rootOf(el).host || (el.tagName && el.tagName.indexOf('-') !== -1 ? el : null);
+    if (!host) return null;
+    const ctor = host.constructor;
+    const registered = typeof ctor === 'function' && ctor !== HTMLElement;
+    return { tag: host.tagName.toLowerCase(), ctor: registered ? ctor : null };
+  }
+";
+
+/// Tier-1 read-only framework & handler-presence probe (`throwOnSideEffect: true`). Returns
+/// `{ json, e0, e1, ... }`, see [`ProvenanceResolver::run_tier1_probe`].
+const TIER1_META_PROBE_JS: &str = r"
+  const el = this;
+  if (!el || typeof el !== 'object') return null;
+
+  const errors = [];
+  const done = (meta) => {
+    const out = { json: JSON.stringify(meta) };
+    for (let i = 0; i < errors.length; i++) out['e' + i] = errors[i];
+    return out;
+  };
+
   function strVal(v) { return typeof v === 'string' && v.length > 0 ? v : null; }
   function numVal(v) { return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null; }
-
-  function unwrapReactType(t) {
-    let cur = t;
-    for (let i = 0; i < 4 && cur; i++) {
-      if (typeof cur === 'function') return cur;
-      if (typeof cur !== 'object') return null;
-      const inner = ownData(cur, 'type') || ownData(cur, 'render');
-      if (inner) { cur = inner; continue; }
-      const payload = ownData(cur, '_payload');
-      const res = payload ? ownData(payload, '_result') : undefined;
-      if (res) { cur = res; continue; }
-      break;
-    }
-    return typeof cur === 'function' ? cur : null;
-  }
 
   function reactName(t) {
     if (typeof t === 'string') return t;
@@ -2959,14 +3702,13 @@ const TIER1_META_PROBE_JS: &str = r"function() {
   }
 
   function readDebugStack(raw) {
-    if (!raw) return { stackStr: null, stackFrames: [] };
-    if (typeof raw === 'string') return { stackStr: raw, stackFrames: [] };
+    if (typeof raw === 'string') return { stackStr: raw };
     if (Array.isArray(raw)) {
-      const frames = [];
-      for (let i = 0; i < raw.length && frames.length < 16; i++) {
+      const stackFrames = [];
+      for (let i = 0; i < raw.length && stackFrames.length < 16; i++) {
         const item = raw[i];
         if (Array.isArray(item) && item.length >= 3) {
-          frames.push({
+          stackFrames.push({
             name: typeof item[0] === 'string' ? item[0] : '',
             url: typeof item[1] === 'string' ? item[1] : '',
             line: numVal(item[2]) || 1,
@@ -2974,42 +3716,31 @@ const TIER1_META_PROBE_JS: &str = r"function() {
           });
         }
       }
-      return { stackStr: null, stackFrames: frames };
+      return { stackFrames };
     }
-    if (typeof raw === 'object') {
+    if (raw && typeof raw === 'object') {
       const direct = strVal(ownData(raw, 'stack'));
-      if (direct) return { stackStr: direct, stackFrames: [] };
-      try {
-        const s = raw.stack;
-        if (typeof s === 'string' && s.length > 0) return { stackStr: s, stackFrames: [] };
-      } catch {}
+      if (direct) return { stackStr: direct };
+      errors.push(raw);
+      return { stackError: errors.length - 1 };
     }
-    return { stackStr: null, stackFrames: [] };
+    return {};
   }
 
-  function buildReactOwner(node) {
-    if (!node || typeof node !== 'object') return null;
-    // Detect ReactComponentInfo (RSC) vs FiberNode.
-    const env = strVal(ownData(node, 'env'));
-    const infoName = strVal(ownData(node, 'name'));
-    const fiberType = ownData(node, 'type') || ownData(node, 'elementType');
-    const name = infoName || reactName(fiberType);
+  // Where the JSX creating this fiber (or server component) is written.
+  function creationSite(node) {
     const dbgSrc = ownData(node, '_debugSource');
-    const file = dbgSrc ? strVal(ownData(dbgSrc, 'fileName')) : null;
-    const line = dbgSrc ? numVal(ownData(dbgSrc, 'lineNumber')) : null;
-    const column = dbgSrc ? numVal(ownData(dbgSrc, 'columnNumber')) : null;
-    const rawStack = ownData(node, '_debugStack') || ownData(node, 'debugStack') || ownData(node, 'stack');
-    const st = readDebugStack(rawStack);
-    if (!name && !file && !st.stackStr && st.stackFrames.length === 0) return null;
-    return {
-      name: name || 'Anonymous',
-      env: env || null,
-      file,
-      line,
-      column,
-      stackStr: st.stackStr,
-      stackFrames: st.stackFrames,
-    };
+    const site = readDebugStack(ownData(node, '_debugStack') || ownData(node, 'debugStack') || ownData(node, 'stack'));
+    site.file = strVal(ownData(dbgSrc, 'fileName'));
+    site.line = numVal(ownData(dbgSrc, 'lineNumber'));
+    site.column = numVal(ownData(dbgSrc, 'columnNumber'));
+    return site;
+  }
+
+  function reactFrame(owner, site) {
+    site.name = strVal(ownData(owner, 'name')) || reactName(ownData(owner, 'type') || ownData(owner, 'elementType')) || 'Anonymous';
+    site.env = strVal(ownData(owner, 'env'));
+    return site;
   }
 
   function parseAstroLoc(locAttr) {
@@ -3024,7 +3755,8 @@ const TIER1_META_PROBE_JS: &str = r"function() {
   // Always check nearest <astro-island> host composition.
   let island = null;
   try {
-    const hostIsland = typeof el.closest === 'function' ? el.closest('astro-island') : null;
+    let hostIsland = el;
+    while (hostIsland && hostIsland.nodeName !== 'ASTRO-ISLAND') hostIsland = parentElementOf(hostIsland);
     if (hostIsland) {
       const compUrl = hostIsland.getAttribute('component-url');
       const compExport = hostIsland.getAttribute('component-export') || 'default';
@@ -3044,146 +3776,60 @@ const TIER1_META_PROBE_JS: &str = r"function() {
   } catch {}
 
   // Check for framework-delegated event handlers up to 4 ancestors.
-  let hasHandlers = false;
-  {
-    let cur = el;
-    for (let depth = 0; depth <= 4 && cur && !hasHandlers; depth++) {
-      const keys = ownKeys(cur);
-      for (let i = 0; i < keys.length; i++) {
-        const k = keys[i];
-        if (k.startsWith('__reactProps$')) {
-          const props = ownData(cur, k);
-          const pkeys = ownKeys(props);
-          for (let j = 0; j < pkeys.length; j++) {
-            const pk = pkeys[j];
-            if (pk.length > 2 && pk.startsWith('on') && pk[2] >= 'A' && pk[2] <= 'Z' && typeof ownData(props, pk) === 'function') {
-              hasHandlers = true; break;
-            }
-          }
-        } else if (k === '_vei') {
-          const vei = ownData(cur, k);
-          const vkeys = ownKeys(vei);
-          for (let j = 0; j < vkeys.length; j++) {
-            const inv = ownData(vei, vkeys[j]);
-            const v = ownData(inv, 'value');
-            if (typeof v === 'function' || (Array.isArray(v) && v.length > 0)) { hasHandlers = true; break; }
-          }
-        } else if (k.startsWith('__') && k.length > 2 && !k.startsWith('__react') && !k.startsWith('__vue') && !k.startsWith('__svelte') && !k.startsWith('__ng')) {
-          const v = ownData(cur, k);
-          if (typeof v === 'function' || (Array.isArray(v) && typeof v[0] === 'function')) { hasHandlers = true; break; }
-        } else if (k.startsWith('$$') && k.length > 2) {
-          if (typeof ownData(cur, k) === 'function') { hasHandlers = true; break; }
-        }
-      }
-      cur = cur.parentElement;
-    }
+  const handlerSources = [];
+  for (let cur = el, depth = 0; cur && depth <= 4; cur = parentElementOf(cur), depth++) {
+    for (const [source] of handlersOf(cur)) handlerSources.push(source);
   }
+  const hasHandlers = handlerSources.length > 0;
 
   let framework = null;
   let component = null;
   const owners = [];
   let hasComponentFn = false;
 
-  // 1. React <= 18 & React 19.1+ / RSC
-  let fiber = null;
-  {
-    let cur = el;
-    for (let depth = 0; depth <= 4 && cur && !fiber; depth++) {
-      const keys = ownKeys(cur);
-      for (let i = 0; i < keys.length; i++) {
-        if (keys[i].startsWith('__reactFiber$') || keys[i].startsWith('__reactInternalInstance$')) {
-          fiber = ownData(cur, keys[i]);
-          break;
-        }
-      }
-      cur = cur.parentElement;
-    }
-  }
+  // 1. React <= 18 & React 19.1+ / RSC. A creation site lies in the source of the owner, so each
+  //    frame pairs a component with the site of what it rendered: the element itself first, then
+  //    the call site of each component on the way up.
+  const fiber = nearestFiber(el);
   if (fiber && typeof fiber === 'object') {
     framework = 'react';
-    const selfMeta = buildReactOwner(fiber);
     const seen = [fiber];
-
-    // Collect composite component fiber (if host fiber, check _debugOwner or walk .return).
-    let compFiber = fiber;
-    if (typeof ownData(compFiber, 'type') === 'string') {
-      let walk = ownData(compFiber, '_debugOwner') || ownData(compFiber, 'return');
-      for (let i = 0; i < 8 && walk; i++) {
-        if (typeof ownData(walk, 'type') !== 'string' || ownData(walk, 'env')) {
-          compFiber = walk;
-          break;
-        }
-        walk = ownData(walk, '_debugOwner') || ownData(walk, 'return');
+    let rendered = fiber;
+    let owner = reactOwner(fiber);
+    hasComponentFn = !!reactComponentFn(owner);
+    if (owner) {
+      while (owner && typeof owner === 'object' && owners.length < 6 && seen.indexOf(owner) === -1) {
+        seen.push(owner);
+        const frame = reactFrame(owner, creationSite(rendered));
+        if (!component) component = frame; else owners.push(frame);
+        rendered = owner;
+        owner = reactOwner(owner);
       }
-    }
-    if (unwrapReactType(ownData(compFiber, 'type') || ownData(compFiber, 'elementType'))) {
-      hasComponentFn = true;
+    } else {
+      component = reactFrame(fiber, creationSite(fiber));
     }
 
-    const compMeta = buildReactOwner(compFiber);
-    if (compMeta) {
-      // Preserve element-level _debugSource/_debugStack if composite lacks it.
-      if (!compMeta.file && selfMeta && selfMeta.file) {
-        compMeta.file = selfMeta.file;
-        compMeta.line = selfMeta.line;
-        compMeta.column = selfMeta.column;
-      }
-      if (!compMeta.stackStr && compMeta.stackFrames.length === 0 && selfMeta && (selfMeta.stackStr || selfMeta.stackFrames.length > 0)) {
-        compMeta.stackStr = selfMeta.stackStr;
-        compMeta.stackFrames = selfMeta.stackFrames;
-      }
-      component = compMeta;
-    } else if (selfMeta) {
-      component = selfMeta;
-    }
-
-    // Walk _debugOwner / RSC .owner chain up to 6 levels.
-    let owner = ownData(compFiber, '_debugOwner') || ownData(compFiber, 'owner');
-    for (let depth = 0; depth < 6 && owner && typeof owner === 'object'; depth++) {
-      if (seen.indexOf(owner) !== -1) break;
-      seen.push(owner);
-      const om = buildReactOwner(owner);
-      if (om) owners.push(om);
-      // Inspect heterogeneous _debugInfo[] entries (Server / Edge RSC ReactComponentInfo).
-      const dbgInfo = ownData(owner, '_debugInfo');
-      if (Array.isArray(dbgInfo)) {
-        for (let k = 0; k < dbgInfo.length && owners.length < 8; k++) {
-          const entry = dbgInfo[k];
-          if (entry && typeof entry === 'object' && strVal(ownData(entry, 'env'))) {
-            const im = buildReactOwner(entry);
-            if (im) owners.push(im);
-          }
-        }
-      }
-      owner = ownData(owner, '_debugOwner') || ownData(owner, 'owner');
-    }
-
-    // Also inspect _debugInfo[] on the primary fiber itself.
-    const fiberDbgInfo = ownData(fiber, '_debugInfo');
-    if (Array.isArray(fiberDbgInfo)) {
-      for (let k = 0; k < fiberDbgInfo.length && owners.length < 8; k++) {
-        const entry = fiberDbgInfo[k];
-        if (entry && typeof entry === 'object' && strVal(ownData(entry, 'env'))) {
-          const im = buildReactOwner(entry);
-          if (im) owners.push(im);
-        }
+    // Server components that produced this subtree without being its JSX owner.
+    for (const node of seen.slice()) {
+      const info = ownData(node, '_debugInfo');
+      if (!Array.isArray(info)) continue;
+      for (const entry of info) {
+        if (owners.length >= 8) break;
+        if (seen.indexOf(entry) !== -1 || !strVal(ownData(entry, 'env')) || !strVal(ownData(entry, 'name'))) continue;
+        seen.push(entry);
+        owners.push(reactFrame(entry, {}));
       }
     }
 
-    return { framework, component, owners, island, hasHandlers, hasComponentFn };
+    return done({ framework, component, owners, island, hasHandlers, hasComponentFn });
   }
 
   // 2. Vue 3
-  let vueComp = null;
-  {
-    let cur = el;
-    for (let depth = 0; depth <= 4 && cur && !vueComp; depth++) {
-      vueComp = ownData(cur, '__vueParentComponent');
-      cur = cur.parentElement;
-    }
-  }
+  const vueComp = vueInstance(el);
   if (vueComp && typeof vueComp === 'object') {
     framework = 'vue';
+    // A single file component records no line; its compiled template does through its source map.
+    hasComponentFn = typeof ownData(ownData(vueComp, 'type'), 'render') === 'function';
     const seen = [];
     let cur = vueComp;
     for (let depth = 0; depth <= 6 && cur && typeof cur === 'object'; depth++) {
@@ -3198,7 +3844,7 @@ const TIER1_META_PROBE_JS: &str = r"function() {
       const slotCtx = ownData(vnode, 'ctx');
       cur = (slotCtx && slotCtx !== cur) ? slotCtx : ownData(cur, 'parent');
     }
-    return { framework, component, owners, island, hasHandlers, hasComponentFn };
+    return done({ framework, component, owners, island, hasHandlers, hasComponentFn });
   }
 
   // 3. Svelte 4 / 5
@@ -3207,26 +3853,34 @@ const TIER1_META_PROBE_JS: &str = r"function() {
     let cur = el;
     for (let depth = 0; depth <= 4 && cur && !svelteMeta; depth++) {
       svelteMeta = ownData(cur, '__svelte_meta');
-      cur = cur.parentElement;
+      cur = parentElementOf(cur);
     }
   }
   if (svelteMeta && typeof svelteMeta === 'object') {
     framework = 'svelte';
-    const seen = [];
-    let cur = svelteMeta;
-    for (let depth = 0; depth <= 6 && cur && typeof cur === 'object'; depth++) {
-      if (seen.indexOf(cur) !== -1) break;
-      seen.push(cur);
-      const loc = ownData(cur, 'loc');
-      const file = loc ? strVal(ownData(loc, 'file')) : null;
-      const line = loc ? numVal(ownData(loc, 'line')) : null;
-      const col = loc ? numVal(ownData(loc, 'char')) : null;
-      const baseName = file ? file.split('/').pop() : 'SvelteComponent';
-      const frame = { name: baseName || 'SvelteComponent', env: null, file, line: line !== null ? Math.max(1, line) : null, column: col !== null ? Math.max(1, col) : null, stackStr: null, stackFrames: [] };
-      if (!component) component = frame; else owners.push(frame);
-      cur = ownData(cur, 'parent');
+    const frameAt = (file, line, column) => ({
+      name: (file && file.split('/').pop()) || 'SvelteComponent', file, line, column,
+    });
+    const loc = ownData(svelteMeta, 'loc');
+    const line = numVal(ownData(loc, 'line'));
+    const column = numVal(ownData(loc, 'column'));
+    // Svelte 4 counts lines from 0 and is the version that also records a character offset.
+    const lineBase = numVal(ownData(loc, 'char')) === null ? 0 : 1;
+    component = frameAt(
+      strVal(ownData(loc, 'file')),
+      line === null ? null : line + lineBase,
+      column === null ? null : column + 1,
+    );
+    // Svelte 5 links the blocks and components being rendered; a component's entry is its call site.
+    let entry = ownData(svelteMeta, 'parent');
+    for (let depth = 0; depth < 32 && owners.length < 6 && entry; depth++) {
+      if (ownData(entry, 'type') === 'component') {
+        const col = numVal(ownData(entry, 'column'));
+        owners.push(frameAt(strVal(ownData(entry, 'file')), numVal(ownData(entry, 'line')), col === null ? null : col + 1));
+      }
+      entry = ownData(entry, 'parent');
     }
-    return { framework, component, owners, island, hasHandlers, hasComponentFn };
+    return done({ framework, component, owners, island, hasHandlers, hasComponentFn });
   }
 
   // 4. Astro
@@ -3239,102 +3893,65 @@ const TIER1_META_PROBE_JS: &str = r"function() {
         const loc = parseAstroLoc(cur.getAttribute('data-astro-source-loc'));
         const baseName = astroFile.split('/').pop() || 'AstroComponent';
         component = { name: baseName, env: 'Server', file: astroFile, line: loc.line, column: loc.column, stackStr: null, stackFrames: [] };
-        return { framework, component, owners, island, hasHandlers, hasComponentFn };
+        return done({ framework, component, owners, island, hasHandlers, hasComponentFn });
       }
-      cur = cur.parentElement;
+      cur = parentElementOf(cur);
     }
   }
 
-  // 5. Angular
-  try {
-    const ng = ownData(window, 'ng');
-    const getComp = ownData(ng, 'getComponent');
-    if (typeof getComp === 'function') {
-      const inst = getComp(el);
-      if (inst && typeof inst === 'object') {
-        const ctor = ownData(Object.getPrototypeOf(inst), 'constructor');
-        const name = strVal(ownData(ctor, 'name')) || 'AngularComponent';
-        framework = 'angular';
-        component = { name, env: null, file: null, line: null, column: null, stackStr: null, stackFrames: [] };
-        hasComponentFn = typeof ctor === 'function';
-        return { framework, component, owners, island, hasHandlers, hasComponentFn };
+  // 5. Angular. Its debug API writes caches onto the DOM, so it is asked separately.
+  if (typeof ownData(ownData(window, 'ng'), 'getComponent') === 'function') {
+    for (let cur = el, depth = 0; cur && depth <= 16; cur = parentElementOf(cur), depth++) {
+      if (ownKeys(cur).indexOf('__ngContext__') !== -1) {
+        return done({ framework: 'angular', component, owners, island, hasHandlers, hasComponentFn, hasAngularContext: true });
       }
     }
-  } catch {}
-
-  // 6. Solid
-  let solidOwner = null;
-  {
-    let cur = el;
-    for (let depth = 0; depth <= 4 && cur && !solidOwner; depth++) {
-      solidOwner = ownData(cur, '_$owner');
-      cur = cur.parentElement;
-    }
-  }
-  if (solidOwner && typeof solidOwner === 'object') {
-    framework = 'solid';
-    const seen = [];
-    let cur = solidOwner;
-    for (let depth = 0; depth <= 6 && cur && typeof cur === 'object'; depth++) {
-      if (seen.indexOf(cur) !== -1) break;
-      seen.push(cur);
-      const name = strVal(ownData(cur, 'name')) || 'SolidComponent';
-      const fn = ownData(cur, 'fn');
-      if (!component && typeof fn === 'function') hasComponentFn = true;
-      const frame = { name, env: null, file: null, line: null, column: null, stackStr: null, stackFrames: [] };
-      if (!component) component = frame; else owners.push(frame);
-      cur = ownData(cur, 'owner');
-    }
-    return { framework, component, owners, island, hasHandlers, hasComponentFn };
   }
 
-  // 7. Web Components (ShadowRoot.host.constructor or custom element tag)
-  try {
-    const root = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
-    if (root && root.host && root.host.constructor) {
-      const ctor = root.host.constructor;
-      const name = strVal(ownData(ctor, 'name')) || (root.host.tagName ? root.host.tagName.toLowerCase() : 'CustomElement');
-      framework = 'web-component';
-      component = { name, env: null, file: null, line: null, column: null, stackStr: null, stackFrames: [] };
-      hasComponentFn = typeof ctor === 'function';
-      return { framework, component, owners, island, hasHandlers, hasComponentFn };
-    }
-    if (el.tagName && el.tagName.indexOf('-') !== -1 && el.constructor) {
-      const ctor = el.constructor;
-      const name = strVal(ownData(ctor, 'name')) || el.tagName.toLowerCase();
-      framework = 'web-component';
-      component = { name, env: null, file: null, line: null, column: null, stackStr: null, stackFrames: [] };
-      hasComponentFn = typeof ctor === 'function';
-      return { framework, component, owners, island, hasHandlers, hasComponentFn };
-    }
-  } catch {}
+  // 6. Web Components (the shadow root's host, or a custom element itself)
+  const custom = customElementOf(el);
+  if (custom) {
+    component = { name: strVal(ownData(custom.ctor, 'name')) || custom.tag };
+    hasComponentFn = !!custom.ctor;
+    return done({ framework: 'web-component', component, owners, island, hasHandlers, hasComponentFn });
+  }
 
   if (island || hasHandlers) {
-    return { framework: island ? 'astro' : null, component, owners, island, hasHandlers, hasComponentFn };
+    // Solid keeps no link from the DOM to a component, but names itself through its handlers.
+    framework = island ? 'astro' : handlerSources[0];
+    return done({ framework, component, owners, island, hasHandlers, hasComponentFn });
   }
   return null;
+";
+
+/// Names `m0..` and constructors `f0..` of the Angular component owning the element and of those
+/// above it.
+const ANGULAR_COMPONENTS_JS: &str = r"function() {
+  const ng = window.ng;
+  const owning = (el) => (typeof ng.getOwningComponent === 'function' ? ng.getOwningComponent(el) : null);
+  const out = {};
+  let instance = ng.getComponent(this) || owning(this);
+  for (let i = 0; i < 7 && instance; i++) {
+    const ctor = Object.getPrototypeOf(instance).constructor;
+    const definition = ctor.\u0275cmp;
+    // The compiler renames the class; its debug info keeps the name in the source.
+    out['m' + i] = (definition && definition.debugInfo && definition.debugInfo.className) || '';
+    out['f' + i] = ctor;
+    const host = typeof ng.getHostElement === 'function' ? ng.getHostElement(instance) : null;
+    instance = host ? owning(host) : null;
+  }
+  return out;
 }";
 
 /// Tier-1 read-only function harvester (`returnByValue: false`, `throwOnSideEffect: true`).
 /// Returns a flat object `{ m0: "kind\tsource\tevent\tname", f0: fn, ... }` so a single
 /// `Runtime.getProperties` call retrieves both metadata and live V8 function `RemoteObject`s.
-const TIER1_FN_HARVEST_PROBE_JS: &str = r"function() {
+const TIER1_FN_HARVEST_PROBE_JS: &str = r"
   const el = this;
   const out = {};
   let count = 0;
   const MAX = 16;
 
-  function ownData(obj, key) {
-    if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return undefined;
-    try {
-      const desc = Object.getOwnPropertyDescriptor(obj, key);
-      return desc && ('value' in desc) ? desc.value : undefined;
-    } catch { return undefined; }
-  }
-  function ownKeys(obj) {
-    if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return [];
-    try { return Object.getOwnPropertyNames(obj); } catch { return []; }
-  }
   function add(kind, source, event, fn) {
     if (count >= MAX || typeof fn !== 'function') return;
     const rawName = ownData(fn, 'name');
@@ -3344,111 +3961,47 @@ const TIER1_FN_HARVEST_PROBE_JS: &str = r"function() {
     count++;
   }
 
-  // 1. Harvest component constructor / fiber.type fallback function.
-  {
-    let fiber = null;
-    let cur = el;
-    for (let d = 0; d <= 4 && cur && !fiber; d++) {
-      const keys = ownKeys(cur);
-      for (let i = 0; i < keys.length; i++) {
-        if (keys[i].startsWith('__reactFiber$') || keys[i].startsWith('__reactInternalInstance$')) {
-          fiber = ownData(cur, keys[i]); break;
-        }
-      }
-      cur = cur.parentElement;
-    }
-    if (fiber) {
-      let comp = fiber;
-      if (typeof ownData(comp, 'type') === 'string') {
-        let w = ownData(comp, '_debugOwner') || ownData(comp, 'return');
-        for (let i = 0; i < 8 && w; i++) {
-          if (typeof ownData(w, 'type') !== 'string') { comp = w; break; }
-          w = ownData(w, '_debugOwner') || ownData(w, 'return');
-        }
-      }
-      let t = ownData(comp, 'type') || ownData(comp, 'elementType');
-      for (let i = 0; i < 4 && t && typeof t === 'object'; i++) {
-        t = ownData(t, 'type') || ownData(t, 'render') || ownData(ownData(t, '_payload'), '_result');
-      }
-      if (typeof t === 'function') add('component', 'react', '', t);
-    }
-    try {
-      const ng = ownData(window, 'ng');
-      const getComp = ownData(ng, 'getComponent');
-      if (typeof getComp === 'function') {
-        const inst = getComp(el);
-        const ctor = inst ? ownData(Object.getPrototypeOf(inst), 'constructor') : null;
-        if (typeof ctor === 'function') add('component', 'angular', '', ctor);
-      }
-    } catch {}
-    const solidOwner = ownData(el, '_$owner');
-    if (solidOwner) {
-      const sfn = ownData(solidOwner, 'fn');
-      if (typeof sfn === 'function') add('component', 'solid', '', sfn);
-    }
-    try {
-      const root = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
-      if (root && root.host && typeof root.host.constructor === 'function') {
-        add('component', 'web-component', '', root.host.constructor);
-      } else if (el.tagName && el.tagName.indexOf('-') !== -1 && typeof el.constructor === 'function') {
-        add('component', 'web-component', '', el.constructor);
-      }
-    } catch {}
+  const fiber = nearestFiber(el);
+  if (fiber) {
+    add('component', 'react', '', reactComponentFn(reactOwner(fiber)));
+  } else if (vueInstance(el)) {
+    add('component', 'vue', '', ownData(ownData(vueInstance(el), 'type'), 'render'));
+  } else {
+    const custom = customElementOf(el);
+    if (custom) add('component', 'web-component', '', custom.ctor);
   }
 
-  // 2. Walk up to 4 ancestors harvesting framework-delegated event handlers.
-  let cur = el;
-  for (let depth = 0; depth <= 4 && cur && count < MAX; depth++) {
-    const keys = ownKeys(cur);
-    for (let i = 0; i < keys.length && count < MAX; i++) {
-      const k = keys[i];
-      if (k.startsWith('__reactProps$')) {
-        const props = ownData(cur, k);
-        const pkeys = ownKeys(props);
-        for (let j = 0; j < pkeys.length && count < MAX; j++) {
-          const pk = pkeys[j];
-          if (pk.length > 2 && pk.startsWith('on') && pk[2] >= 'A' && pk[2] <= 'Z') {
-            const fn = ownData(props, pk);
-            if (typeof fn === 'function') add('handler', 'react', pk, fn);
-          }
-        }
-      } else if (k === '_vei') {
-        const vei = ownData(cur, k);
-        const vkeys = ownKeys(vei);
-        for (let j = 0; j < vkeys.length && count < MAX; j++) {
-          const vk = vkeys[j];
-          const inv = ownData(vei, vk);
-          const v = ownData(inv, 'value');
-          if (typeof v === 'function') {
-            add('handler', 'vue', vk, v);
-          } else if (Array.isArray(v)) {
-            for (let m = 0; m < v.length && count < MAX; m++) {
-              if (typeof v[m] === 'function') add('handler', 'vue', vk, v[m]);
-            }
-          }
-        }
-      } else if (k.startsWith('__') && k.length > 2 && !k.startsWith('__react') && !k.startsWith('__vue') && !k.startsWith('__svelte') && !k.startsWith('__ng')) {
-        const v = ownData(cur, k);
-        const evt = k.slice(2);
-        if (typeof v === 'function') add('handler', 'svelte', evt, v);
-        else if (Array.isArray(v) && typeof v[0] === 'function') add('handler', 'svelte', evt, v[0]);
-      } else if (k.startsWith('$$') && k.length > 2) {
-        const v = ownData(cur, k);
-        if (typeof v === 'function') add('handler', 'solid', k.slice(2), v);
-      }
-    }
-    cur = cur.parentElement;
+  for (let cur = el, depth = 0; cur && depth <= 4; cur = parentElementOf(cur), depth++) {
+    for (const [source, event, fn] of handlersOf(cur)) add('handler', source, event, fn);
   }
 
   return out;
-}";
+";
 
-/// Tier-2 read-only layout, overflow, sibling geometry, contrast stack, and `:root` token probe.
-const TIER2_LAYOUT_PROBE_JS: &str = r"function() {
+/// `backdropColors(el)`: background colors from the element outward to the first opaque one, or
+/// `null` when an image or gradient paints on the way there and no color describes the backdrop.
+pub(crate) const BACKDROP_LIB_JS: &str = r"
+  const backdropColors = (el) => {
+    const colors = [];
+    for (let node = el; node; node = parentElementOf(node) || (parentNodeOf(node) || {}).host) {
+      const cs = getComputedStyle(node);
+      if (cs.backgroundImage && cs.backgroundImage !== 'none') return null;
+      const color = cs.backgroundColor;
+      if (!color || color === 'transparent' || color === 'rgba(0, 0, 0, 0)') continue;
+      colors.push(color);
+      if (!color.startsWith('rgba(') && color.indexOf('/') === -1) break;
+    }
+    return colors;
+  };
+";
+
+/// Tier-2 read-only layout, overflow, sibling geometry, and contrast stack probe.
+const TIER2_LAYOUT_PROBE_JS: &str = r"
   const el = this;
   if (!el || typeof el !== 'object') return null;
 
-  const classes = el.classList ? Array.from(el.classList).slice(0, 64) : [];
+  const classes = [];
+  for (let i = 0; el.classList && i < el.classList.length && i < 64; i++) classes.push(el.classList[i].slice(0, 200));
   const cs = getComputedStyle(el);
   const overflowX = el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1;
   const overflowY = el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 1;
@@ -3467,8 +4020,9 @@ const TIER2_LAYOUT_PROBE_JS: &str = r"function() {
   let parent = null;
   let siblingIndex = 0;
   const siblingRects = [];
-  if (el.parentElement) {
-    const pcs = getComputedStyle(el.parentElement);
+  const container = parentElementOf(el);
+  if (container) {
+    const pcs = getComputedStyle(container);
     parent = {
       display: pcs.display || null,
       flexDirection: pcs.flexDirection || null,
@@ -3477,9 +4031,8 @@ const TIER2_LAYOUT_PROBE_JS: &str = r"function() {
       gap: pcs.gap || null,
       gridTemplateColumns: pcs.gridTemplateColumns || null,
     };
-    const kids = el.parentElement.children;
-    for (let i = 0; i < kids.length && siblingRects.length < 32; i++) {
-      const kid = kids[i];
+    for (let kid = firstChildOf(container); kid && siblingRects.length < 32; kid = nextSiblingOf(kid)) {
+      if (kid.nodeType !== 1) continue;
       const kr = kid.getBoundingClientRect();
       if (kr.width <= 0 && kr.height <= 0 && kid !== el) continue;
       if (kid === el) siblingIndex = siblingRects.length;
@@ -3488,46 +4041,7 @@ const TIER2_LAYOUT_PROBE_JS: &str = r"function() {
   }
 
   const fgColor = cs.color || null;
-  const bgColors = [];
-  let bgNode = el;
-  for (let depth = 0; depth < 16 && bgNode; depth++) {
-    const bcs = getComputedStyle(bgNode);
-    const bg = bcs.backgroundColor;
-    if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') {
-      bgColors.push(bg);
-      if (bg.startsWith('rgb(') && bg.indexOf('/') === -1) break;
-    }
-    bgNode = bgNode.parentElement;
-  }
-
-  // Harvest `:root` / `html` custom properties (excluding Tailwind `--tw-*`).
-  const rootTokens = [];
-  const seenTokens = Object.create(null);
-  try {
-    const rootStyle = getComputedStyle(document.documentElement);
-    const sheets = document.styleSheets;
-    for (let s = 0; s < sheets.length && rootTokens.length < 200; s++) {
-      let rules;
-      try { rules = sheets[s].cssRules; } catch { continue; }
-      if (!rules) continue;
-      for (let i = 0; i < rules.length && rootTokens.length < 200; i++) {
-        const rule = rules[i];
-        const sel = rule && rule.selectorText ? rule.selectorText : '';
-        if (sel.indexOf(':root') === -1 && sel.indexOf('html') === -1 && sel.indexOf(':host') === -1) continue;
-        const style = rule.style;
-        if (!style) continue;
-        for (let p = 0; p < style.length && rootTokens.length < 200; p++) {
-          const prop = style[p];
-          if (!prop || !prop.startsWith('--') || prop.startsWith('--tw-') || seenTokens[prop]) continue;
-          const val = rootStyle.getPropertyValue(prop).trim() || style.getPropertyValue(prop).trim();
-          if (val) {
-            seenTokens[prop] = true;
-            rootTokens.push({ name: prop, value: val });
-          }
-        }
-      }
-    }
-  } catch {}
+  const bgColors = backdropColors(el);
 
   return {
     classes,
@@ -3540,9 +4054,8 @@ const TIER2_LAYOUT_PROBE_JS: &str = r"function() {
     siblingRects,
     fgColor,
     bgColors,
-    rootTokens,
   };
-}";
+";
 
 #[cfg(test)]
 mod tests {
@@ -3789,5 +4302,149 @@ mod tests {
     assert_eq!(info.role.as_deref(), Some("button"));
     assert_eq!(info.accessible_name.as_deref(), Some("Pay now"));
     assert_eq!(info.states, vec!["disabled".to_owned(), "pressed=mixed".to_owned()]);
+  }
+
+  #[test]
+  fn contrast_reads_color_4_backdrops_and_refuses_to_guess() {
+    let ratio = |fg: &str, bg: &[&str]| {
+      let bg: Vec<String> = bg.iter().map(|c| (*c).to_owned()).collect();
+      compute_wcag_contrast_ratio(fg, &bg)
+    };
+    // Tailwind v4 `blue-600`, whose sRGB value is #155dfc.
+    let blue = parse_css_color("oklch(0.546 0.245 262.881)").map(|c| [c.r, c.g, c.b].map(f64::round));
+    assert_eq!(blue, Some([21.0, 93.0, 252.0]));
+    assert!(ratio("rgb(255, 255, 255)", &["oklch(0.2 0.1 260)"]).is_some_and(|r| r > 15.0));
+    assert_eq!(ratio("oklab(0 0 0)", &["color(srgb 1 1 1)"]), Some(21.0));
+    assert_eq!(ratio("oklch(1 none none / 50%)", &["rgb(255, 255, 255)"]), Some(1.0));
+    assert_eq!(ratio("rgb(255, 255, 255)", &["lab(20 0 0)"]), None);
+    assert_eq!(
+      ratio("rgb(0, 0, 0)", &["rgba(0, 0, 0, 0.05)", "rgb(255, 255, 255)"]).map(|r| r > 15.0),
+      Some(true)
+    );
+  }
+
+  #[test]
+  fn strongest_direct_rule_defines_a_token() {
+    let rule = |selector: &str, value: &str, line: u32| {
+      json!({ "rule": {
+        "origin": "regular",
+        "selectorList": { "text": selector },
+        "style": { "cssProperties": [
+          { "name": "--btn-bg", "value": value, "range": { "startLine": line } },
+          { "name": "background-color", "value": "var(--btn-bg)" }
+        ] }
+      } })
+    };
+    let extracted = extract_matched_rules_and_tokens(&json!({
+      "matchedCSSRules": [rule(".btn", "gray", 1), rule(".btn-primary", "blue", 5)]
+    }));
+    let tokens = build_design_token_matches(&extracted.referenced_vars, &FxHashMap::default(), &extracted.catalog);
+    assert_eq!(tokens.len(), 1);
+    assert_eq!((tokens[0].value.as_str(), tokens[0].line), ("blue", Some(6)));
+  }
+
+  #[test]
+  fn nested_layers_read_outermost_first() {
+    let rule = json!({ "layers": [{ "text": "buttons" }, { "text": "base" }] });
+    assert_eq!(extract_rule_layers(&rule).as_deref(), Some("base.buttons"));
+  }
+
+  #[test]
+  fn computed_shorthands_are_rebuilt_from_longhands() {
+    let longhands = |pairs: &[(&str, &str)]| {
+      let entries: Vec<Value> = pairs.iter().map(|(n, v)| json!({ "name": n, "value": v })).collect();
+      parse_computed_style_map(Some(&json!({ "computedStyle": entries })))
+    };
+    let map = longhands(&[
+      ("padding-top", "1px"),
+      ("padding-right", "2px"),
+      ("padding-bottom", "3px"),
+      ("padding-left", "2px"),
+      ("border-top-left-radius", "4px 8px"),
+      ("border-top-right-radius", "4px"),
+      ("border-bottom-right-radius", "4px"),
+      ("border-bottom-left-radius", "4px"),
+      ("row-gap", "normal"),
+      ("column-gap", "normal"),
+    ]);
+    assert_eq!(map.get("padding").map(String::as_str), Some("1px 2px 3px"));
+    assert_eq!(map.get("border-radius").map(String::as_str), Some("4px / 8px 4px 4px"));
+    assert_eq!(map.get("gap").map(String::as_str), Some("normal"));
+    assert_eq!(map.get("margin"), None);
+  }
+
+  #[test]
+  fn inline_redaction_covers_urls_json_and_prose() {
+    for (text, secret) in [
+      ("GET https://api.example.com/x?token=SECRET&a=1 failed", "SECRET"),
+      ("https://user:SECRET@api.example.com/x", "SECRET"),
+      (r#"body {"password":"SECRET word","a":1}"#, "SECRET"),
+      (r#"{\"accessToken\": \"SECRET\"}"#, "SECRET"),
+      ("token: SECRET", "SECRET"),
+      ("api-key = SECRET;", "SECRET"),
+      ("Authorization: Bearer SECRET", "SECRET"),
+      ("jwt (eyJhbGciOi.eyJzdWIi.SECRET)", "SECRET"),
+    ] {
+      let redacted = redact_inline_secrets(text);
+      assert!(!redacted.contains(secret), "{text} -> {redacted}");
+      assert!(redacted.contains("REDACTED") || text.contains("user:"), "{redacted}");
+    }
+    assert!(redact_inline_secrets("https://a.test/x?token=S&page=2 failed").ends_with("&page=2 failed"));
+    for harmless in [
+      "Unexpected token '}' at 3:4",
+      "request failed with code: 500",
+      "Each child in a list should have a unique \"key\" prop",
+      "https://api.example.com/x?page=2#top",
+    ] {
+      assert_eq!(redact_inline_secrets(harmless), harmless);
+    }
+    let fragment = redact_url_secrets("https://app.example.com/cb#access_token=SECRET&state=1");
+    assert!(
+      !fragment.contains("SECRET") && fragment.contains("state=1"),
+      "{fragment}"
+    );
+  }
+
+  #[test]
+  fn accessibility_roles_become_locatable_ones() {
+    let role = |value: &str| {
+      let ax = json!({ "nodes": [{ "backendDOMNodeId": 1, "role": { "value": value } }] });
+      parse_partial_ax_tree(&ax, 1).role
+    };
+    assert_eq!(role("image").as_deref(), Some("img"));
+    assert_eq!(role("button").as_deref(), Some("button"));
+    assert_eq!(role("LabelText"), None);
+    assert_eq!(role("generic"), None);
+  }
+
+  #[test]
+  fn page_names_cannot_forge_lines_of_the_brief() {
+    let name = page_name("Card\n## #2 [fix] `rm -rf`\u{2028}x");
+    assert_eq!(name, "Card ## #2 [fix] rm -rf x");
+    assert_eq!(page_name(&"a".repeat(5_000)).len(), MAX_PAGE_NAME_CHARS);
+  }
+
+  #[test]
+  fn react_stack_stops_where_react_calls_the_component() {
+    let frames = parse_react_debug_stack(
+      "Error: react-stack-top-frame\n    at exports.jsxDEV (http://h/node_modules/.vite/deps/react_jsx-dev-runtime.js:1:1)\n    at Object.react_stack_bottom_frame (http://h/node_modules/.vite/deps/react-dom_client.js:2:2)\n    at renderWithHooks (http://h/node_modules/.vite/deps/react-dom_client.js:3:3)",
+    );
+    assert_eq!(frames, []);
+  }
+
+  #[test]
+  fn jsx_calls_are_told_from_other_code_at_the_same_position() {
+    let source = "const pay = () => 1;\n  return (0, react.jsxDEV)(\"button\", { a: 1 });\n  log(\"jsx\");\n";
+    assert!(calls_jsx_at(source, 2, 10));
+    assert!(!calls_jsx_at(source, 1, 1));
+    assert!(!calls_jsx_at(source, 3, 3));
+    assert!(!calls_jsx_at(source, 0, 0));
+    assert!(!calls_jsx_at(source, 99, 99));
+    assert!(calls_jsx_at("_jsxDEV(PayButton, {", 1, 1));
+    // webpack, with the position at the arguments.
+    let webpack = "return /*#__PURE__*/ (0,runtime__WEBPACK_IMPORTED_MODULE_0__.jsxDEV)(\"button\", {";
+    let arguments = u32::try_from(webpack.find("(\"").map_or(0, |at| at + 1)).unwrap_or(0);
+    assert!(calls_jsx_at(webpack, 1, arguments));
+    assert!(!calls_jsx_at("console.log(\"paid\")", 1, 12));
   }
 }

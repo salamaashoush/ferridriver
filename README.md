@@ -50,7 +50,7 @@ support: [BENCHMARKING.md](./BENCHMARKING.md). Reproduce with
 
 ## Project layout
 
-30 workspace crates plus two example crates.
+31 workspace crates plus two example crates.
 
 | Crate                          | Purpose |
 |--------------------------------|---------|
@@ -64,7 +64,8 @@ support: [BENCHMARKING.md](./BENCHMARKING.md). Reproduce with
 | `ferridriver-webdriver-proto`  | Strongly typed W3C Classic WebDriver HTTP commands and responses |
 | `ferridriver-transport`        | Protocol wire transports: WebDriver BiDi WebSocket and WebKit NUL-delimited pipe |
 | `ferridriver-adb`              | ADB wire protocol client and Android UI Automator driver |
-| `ferridriver-audits`           | Accessibility (axe-core), security, SEO, and link audits |
+| `ferridriver-audits`           | Audits of live pages: Lighthouse-style performance, SEO, best practices, security, and heap snapshots |
+| `ferridriver-annotate`         | Visual annotation: people pin elements on a live page, agents get their source and answer |
 | `ferridriver-install`          | Browser binary download, cache, and version management |
 | `ferridriver-codegen`          | Interactive browser recorder, Rust / TypeScript / Gherkin emitters, and script code echo |
 | `ferridriver-config`           | Unified config schema (`ferridriver.{toml,yaml,json}` — `[mcp]`, `[test]`, `[scripting]`, `[extensions]`) |

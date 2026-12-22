@@ -58,6 +58,7 @@ test('passes Lighthouse SEO and best-practices checks', async ({ page }) => {
 <Tab label="Rust">
 
 ```rust title="tests/page_quality.rs"
+use ferridriver_audits::prelude::*;
 use ferridriver_test::prelude::*;
 
 #[ferritest]
@@ -391,7 +392,8 @@ test('opening and closing the modal does not leak detached nodes', async ({ page
 <Tab label="Rust">
 
 ```rust title="tests/memory_leak.rs"
-use ferridriver::heap::{NodeFilter, ObjectQuery, PathLimits, QuerySort};
+use ferridriver_audits::PageAudits as _;
+use ferridriver_audits::heap::{NodeFilter, ObjectQuery, PathLimits, QuerySort};
 use ferridriver_test::prelude::*;
 
 #[ferritest]

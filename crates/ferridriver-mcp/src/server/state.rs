@@ -3,22 +3,23 @@
 use super::event_bridge::EventBridgeHandle;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
-use ferridriver::annotate::AnnotationStore;
 use ferridriver::state::{BrowserState, ContextLogHandles};
+use ferridriver_annotate::{AnnotationStore, Inbox, RedactFn, sanitize_session_filename};
 use rustc_hash::FxHashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{Mutex, RwLock, broadcast};
 
 /// Per-session cached diagnostics artifacts (performance trace report and compact V8 heap snapshots).
 ///
-/// Heap snapshots stored here must always be compacted via [`ferridriver::heap::HeapSnapshot::into_compact`]
+/// Heap snapshots stored here must always be compacted via [`ferridriver_audits::heap::HeapSnapshot::into_compact`]
 /// so raw `.heapsnapshot` JSON buffers are never retained in memory.
 #[derive(Debug, Default)]
 pub(crate) struct SessionDiagnostics {
   pub(crate) last_trace: Option<Arc<ferridriver_perf::Report>>,
-  pub(crate) heap_baseline: Option<Arc<ferridriver::heap::HeapSnapshot>>,
-  pub(crate) heap_latest: Option<Arc<ferridriver::heap::HeapSnapshot>>,
+  pub(crate) heap_baseline: Option<Arc<ferridriver_audits::heap::HeapSnapshot>>,
+  pub(crate) heap_latest: Option<Arc<ferridriver_audits::heap::HeapSnapshot>>,
 }
 
 /// Metadata and handle for an initialized MCP client peer.
@@ -52,7 +53,7 @@ struct EventBridgeCleanupGuard {
 impl Drop for EventBridgeCleanupGuard {
   fn drop(&mut self) {
     if self.had_bridges.load(Ordering::Relaxed) {
-      ferridriver::annotate::remove_all_event_descriptors_for_pid(self.pid);
+      ferridriver_annotate::remove_all_event_descriptors_for_pid(self.pid);
     }
   }
 }
@@ -78,6 +79,8 @@ pub struct SharedState {
   diagnostics: Arc<DashMap<String, SessionDiagnostics>>,
   /// Per-session live visual UI annotation stores.
   annotations: Arc<DashMap<String, Arc<AnnotationStore>>>,
+  /// Where annotation stores are saved and read from. Off until configured.
+  annotation_files: Arc<std::sync::RwLock<AnnotationFiles>>,
   /// Broadcast channel carrying updated MCP resource URIs for 2026-07-28 `subscriptions/listen`.
   resource_updates_tx: broadcast::Sender<String>,
   /// Multi-peer legacy MCP 2025-11-25 `resources/subscribe` registry (`uri -> [(sub_id, peer)]`).
@@ -105,6 +108,28 @@ type LegacySubscriberEntry = (u64, rmcp::Peer<rmcp::RoleServer>);
 /// Shared map from resource URI to subscribed legacy peers.
 type LegacySubscribers = Arc<DashMap<String, Vec<LegacySubscriberEntry>>>;
 
+/// Where annotation stores live on disk, and where other processes leave feedback.
+#[derive(Default)]
+struct AnnotationFiles {
+  dir: Option<PathBuf>,
+  redact: Option<RedactFn>,
+  inboxes: Vec<Inbox>,
+}
+
+impl AnnotationFiles {
+  fn saved_path(&self, session: &str) -> Option<PathBuf> {
+    // Different names may sanitize to one file name.
+    let mut hasher = rustc_hash::FxHasher::default();
+    std::hash::Hash::hash(session, &mut hasher);
+    let tag = std::hash::Hasher::finish(&hasher);
+    let name = sanitize_session_filename(session);
+    self
+      .dir
+      .as_ref()
+      .map(|dir| dir.join(format!("{name}-{:08x}.json", tag & 0xffff_ffff)))
+  }
+}
+
 /// Capacity of the `resource_updates_tx` broadcast channel.
 const RESOURCE_UPDATES_CAPACITY: usize = 64;
 
@@ -118,6 +143,7 @@ impl SharedState {
       context_locks: Arc::new(DashMap::new()),
       diagnostics: Arc::new(DashMap::new()),
       annotations: Arc::new(DashMap::new()),
+      annotation_files: Arc::default(),
       resource_updates_tx,
       legacy_subscribers: Arc::new(DashMap::new()),
       next_sub_id: Arc::new(AtomicU64::new(1)),
@@ -199,25 +225,25 @@ impl SharedState {
   }
 
   /// Store a compact heap snapshot as both the baseline and latest snapshot for `context`.
-  pub(crate) fn set_heap_baseline(&self, context: &str, snapshot: Arc<ferridriver::heap::HeapSnapshot>) {
+  pub(crate) fn set_heap_baseline(&self, context: &str, snapshot: Arc<ferridriver_audits::heap::HeapSnapshot>) {
     let mut entry = self.diagnostics.entry(context.to_string()).or_default();
     entry.heap_baseline = Some(Arc::clone(&snapshot));
     entry.heap_latest = Some(snapshot);
   }
 
   /// Store a compact heap snapshot as the latest snapshot for `context`.
-  pub(crate) fn set_heap_latest(&self, context: &str, snapshot: Arc<ferridriver::heap::HeapSnapshot>) {
+  pub(crate) fn set_heap_latest(&self, context: &str, snapshot: Arc<ferridriver_audits::heap::HeapSnapshot>) {
     self.diagnostics.entry(context.to_string()).or_default().heap_latest = Some(snapshot);
   }
 
   /// Retrieve the cached heap baseline snapshot for `context`.
-  pub(crate) fn heap_baseline(&self, context: &str) -> Option<Arc<ferridriver::heap::HeapSnapshot>> {
+  pub(crate) fn heap_baseline(&self, context: &str) -> Option<Arc<ferridriver_audits::heap::HeapSnapshot>> {
     let entry = self.diagnostics.get(context)?;
     entry.heap_baseline.as_ref().map(Arc::clone)
   }
 
   /// Retrieve the latest cached heap snapshot for `context`.
-  pub(crate) fn heap_latest(&self, context: &str) -> Option<Arc<ferridriver::heap::HeapSnapshot>> {
+  pub(crate) fn heap_latest(&self, context: &str) -> Option<Arc<ferridriver_audits::heap::HeapSnapshot>> {
     let entry = self.diagnostics.get(context)?;
     entry.heap_latest.as_ref().map(Arc::clone)
   }
@@ -235,17 +261,81 @@ impl SharedState {
     let entry = self
       .annotations
       .entry(session.to_string())
-      .or_insert_with(|| Arc::new(AnnotationStore::new()));
+      .or_insert_with(|| Arc::new(self.open_annotation_store(session)));
     Arc::clone(entry.value())
+  }
+
+  fn open_annotation_store(&self, session: &str) -> AnnotationStore {
+    let files = self
+      .annotation_files
+      .read()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let store = match files.saved_path(session) {
+      Some(path) => AnnotationStore::open(&path, files.redact.clone()),
+      None => AnnotationStore::new(),
+    };
+    for inbox in &files.inboxes {
+      store.read_inbox(inbox.clone());
+    }
+    store
+  }
+
+  /// Keep annotation stores opened from now on in `dir`, with secrets taken out by `redact`.
+  pub(crate) fn save_annotations_in(&self, dir: PathBuf, redact: RedactFn) {
+    let mut files = self
+      .annotation_files
+      .write()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    files.dir = Some(dir);
+    files.redact = Some(redact);
+  }
+
+  /// Take feedback a `ferridriver annotate` window leaves in `inbox`.
+  pub(crate) fn read_annotation_inbox(&self, inbox: &Inbox) {
+    {
+      let mut files = self
+        .annotation_files
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      if files.inboxes.contains(inbox) {
+        return;
+      }
+      files.inboxes.push(inbox.clone());
+    }
+    for entry in self.annotations.iter() {
+      entry.value().read_inbox(inbox.clone());
+    }
+  }
+
+  /// The store of `session`, without creating one that would be empty.
+  fn known_annotation_store(&self, session: &str) -> Option<Arc<AnnotationStore>> {
+    if let Some(entry) = self.annotations.get(session) {
+      return Some(Arc::clone(entry.value()));
+    }
+    let has_something = {
+      let files = self
+        .annotation_files
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      files.saved_path(session).is_some_and(|path| path.is_file()) || files.inboxes.iter().any(Inbox::has_items)
+    };
+    has_something.then(|| self.annotation_store(session))
   }
 
   /// Return the number of pending annotation batches for `session` without
   /// allocating an [`AnnotationStore`] when none exists yet.
   pub(crate) fn pending_annotations_count(&self, session: &str) -> usize {
-    let Some(entry) = self.annotations.get(session) else {
-      return 0;
-    };
-    entry.value().pending_count()
+    self.known_annotation_store(session).map_or(0, |store| {
+      store.collect_inbox();
+      store.pending_count()
+    })
+  }
+
+  /// Number of pins of `session` with a message from a person no agent has seen.
+  pub(crate) fn unread_annotation_replies(&self, session: &str) -> usize {
+    self
+      .known_annotation_store(session)
+      .map_or(0, |store| store.unread_replies())
   }
 
   /// Subscribe to the resource-update URI broadcast stream (used by MCP 2026-07-28 `subscriptions/listen`).
@@ -354,7 +444,7 @@ impl SharedState {
     if let Some(existing) = self.event_bridges.get(session) {
       return Some(Arc::clone(existing.value()));
     }
-    match EventBridgeHandle::start(session.to_string()).await {
+    match EventBridgeHandle::start(session.to_string(), Some(self.annotation_store(session))).await {
       Ok(handle) => {
         self.event_bridge_guard.had_bridges.store(true, Ordering::Relaxed);
         let arc = Arc::new(handle);
@@ -383,7 +473,7 @@ impl SharedState {
     let had = !self.event_bridges.is_empty() || self.event_bridge_guard.had_bridges.load(Ordering::Relaxed);
     self.event_bridges.clear();
     if had {
-      ferridriver::annotate::remove_all_event_descriptors_for_pid(std::process::id());
+      ferridriver_annotate::remove_all_event_descriptors_for_pid(std::process::id());
     }
   }
 

@@ -1,6 +1,6 @@
 //! A captured heap, and the questions worth asking it.
 //!
-//! [`crate::page::Page::take_heap_snapshot`] hands back one of these.
+//! [`PageAudits::take_heap_snapshot`](crate::PageAudits::take_heap_snapshot) hands back one of these.
 //! The analysis is `ferridriver-heap`, a port of `DevTools`' own heap
 //! engine checked against it node by node; what this adds is the shape
 //! a caller works in. Every method here is addressed by OBJECT ID,
@@ -15,6 +15,7 @@
 //!
 //! ```no_run
 //! # async fn example(page: &std::sync::Arc<ferridriver::page::Page>) -> ferridriver::error::Result<()> {
+//! use ferridriver_audits::PageAudits as _;
 //! let before = page.take_heap_snapshot().await?;
 //! // ... make the page do the thing ...
 //! let after = page.take_heap_snapshot().await?;
@@ -33,7 +34,7 @@ use std::path::Path;
 use ferridriver_heap::{Analysis, Snapshot};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{FerriError, Result};
+use ferridriver::error::{FerriError, Result};
 
 // The analysis types cross into the bindings unchanged, so they are
 // re-exported here rather than making every binding layer depend on

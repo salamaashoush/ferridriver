@@ -97,7 +97,7 @@ pub(crate) async fn run(mut config: FerridriverConfig, args: cli::McpArgs) -> an
     // stdio IS the protocol channel: nothing but frames may touch stdout,
     // so the startup line goes to stderr or nowhere at all.
     cli::Transport::Stdio => {
-      let mut server = build();
+      let mut server = build().with_saved_annotations();
       server.load_extensions(&extensions).await;
       ui::note(&format!(
         "serving MCP over stdio ({} backend, {})",
@@ -126,10 +126,14 @@ pub(crate) async fn run(mut config: FerridriverConfig, args: cli::McpArgs) -> an
       // One server, with its own browsers, per token: a client cannot reach
       // another's pages by guessing its session key.
       let tokens = resolve_http_tokens(&args.transport.tokens);
+      let only_client = tokens.len() == 1;
       let mut clients = Vec::with_capacity(tokens.len());
       for token in tokens {
         let mut server = build();
         server.load_extensions(&extensions).await;
+        if only_client {
+          server = server.with_saved_annotations();
+        }
         clients.push(ferridriver_mcp::mcp::HttpClient { token, server });
       }
       ui::note(&format!(

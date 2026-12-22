@@ -51,11 +51,9 @@ impl CdpPage {
   /// Also fails when there is no rectangle to capture, the paint wait throws, or the answer carries no valid
   /// base64 image.
   pub async fn take_screenshot(&self, capture: ScreenshotCapture) -> Result<Vec<u8>> {
-    let hid_annotate = self.hide_annotate_hud_for_capture().await;
+    let hidden = self.shared.extensions.hide_overlay().await;
     let result = self.take_screenshot_inner(capture).await;
-    if hid_annotate {
-      self.restore_annotate_hud_after_capture().await;
-    }
+    hidden.restore().await;
     result
   }
 
@@ -454,15 +452,8 @@ impl CdpPage {
       })
       .collect();
 
-    let hidden_ids = {
-      let guard = self
-        .annotate_hidden_backend_ids
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-      if guard.is_empty() { None } else { Some(guard.clone()) }
-    };
-    if let Some(hidden) = hidden_ids {
-      return Ok(filter_hidden_ax_nodes(nodes, &hidden));
+    if let Some(overlay) = self.shared.extensions.overlay() {
+      return Ok(filter_hidden_ax_nodes(nodes, &overlay.host_nodes()));
     }
 
     Ok(nodes)

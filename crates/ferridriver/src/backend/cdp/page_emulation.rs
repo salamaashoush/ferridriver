@@ -533,6 +533,45 @@ impl CdpPage {
     Ok(())
   }
 
+  /// Show the page at `width` x `height` CSS pixels, keeping its scale factor, until
+  /// [`Self::restore_viewport_override`]. The page's own emulation stays on record throughout.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if Chrome rejects `Emulation.setDeviceMetricsOverride`.
+  pub async fn override_viewport_briefly(&self, width: i64, height: i64) -> Result<()> {
+    let own = self
+      .last_metrics_params
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .clone();
+    let mut params = own.unwrap_or_else(|| serde_json::json!({ "deviceScaleFactor": 0, "mobile": false }));
+    params["width"] = width.into();
+    params["height"] = height.into();
+    self.configure("Emulation.setDeviceMetricsOverride", params).await
+  }
+
+  /// Undo [`Self::override_viewport_briefly`].
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if Chrome rejects the command restoring the page's emulation.
+  pub async fn restore_viewport_override(&self) -> Result<()> {
+    let own = self
+      .last_metrics_params
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .clone();
+    match own {
+      Some(params) => self.configure("Emulation.setDeviceMetricsOverride", params).await,
+      None => {
+        self
+          .configure("Emulation.clearDeviceMetricsOverride", serde_json::json!({}))
+          .await
+      },
+    }
+  }
+
   /// # Errors
   ///
   /// Returns an error if Chrome rejects `Emulation.setEmulatedMedia`, the target has closed, or the command

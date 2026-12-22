@@ -1,6 +1,6 @@
 [package]
 name = "ferridriver-audits"
-description = "Lighthouse-compatible SEO and best-practices page quality audits."
+description = "Audits of live pages for ferridriver: Lighthouse-compatible performance, page quality and security checks, and V8 heap snapshots."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,9 +15,16 @@ categories.workspace = true
 workspace = true
 
 [dependencies]
+ferridriver = { workspace = true }
 ferridriver-error = { workspace = true }
+ferridriver-heap = { workspace = true }
+ferridriver-perf = { workspace = true }
 ferridriver-types = { workspace = true }
 rustc-hash = "2"
 serde = { workspace = true }
 serde_json = { workspace = true }
+tokio = { workspace = true }
 url = "2"
+
+[dev-dependencies]
+tempfile = "3"

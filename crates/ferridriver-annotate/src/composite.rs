@@ -9,7 +9,7 @@ use std::io::Cursor;
 
 use image::{ImageFormat, Rgba, RgbaImage};
 
-use crate::error::{FerriError, Result};
+use ferridriver::error::{FerriError, Result};
 
 use super::types::{Annotation, AnnotationIntent, AnnotationKind, ViewportRect};
 
@@ -17,8 +17,19 @@ use super::types::{Annotation, AnnotationIntent, AnnotationKind, ViewportRect};
 /// visually changed (filters out subpixel antialiasing noise).
 const PIXEL_DIFF_CHANNEL_THRESHOLD: u8 = 12;
 
+/// Half the width of a freehand stroke, and how far its halo reaches past it.
+const STROKE_RADIUS_CSS_PX: f64 = 1.75;
+const STROKE_HALO_CSS_PX: f64 = 1.25;
+const STROKE_HALO_ALPHA: u8 = 170;
+
+/// Pixels of stroke drawn per pin. A pen covers a 4K screen dozens of times over within it.
+const MAX_STROKE_STEPS: u32 = 400_000;
+
+/// Outline opacity of the elements a pin is about besides its main one.
+const RELATED_OUTLINE_ALPHA: u8 = 150;
+
 /// CSS pixel padding around a target rect for cropped pixel-diff calculation.
-const DIFF_PADDING_CSS_PX: f64 = 24.0;
+pub(crate) const DIFF_PADDING_CSS_PX: f64 = 24.0;
 
 /// CSS pixel context padding around the union of target rects in the
 /// side-by-side `Before | After` composite.
@@ -94,14 +105,25 @@ pub fn composite_annotated_png(clean_png: &[u8], css_viewport: (f64, f64), pins:
   for pin in pins {
     let color = intent_color(pin.intent);
     let text_color = badge_text_color(pin.intent);
-    let box_rect = map_css_rect_to_pixels(pin.target.rect, scale_x, scale_y, img_w, img_h);
+    let label = format!("#{}", pin.number);
 
-    if box_rect.is_non_empty() {
+    for related in &pin.related {
+      let rect = map_css_rect_to_pixels(related.target.rect, scale_x, scale_y, img_w, img_h);
+      if rect.is_non_empty() {
+        fill_rect_blended(&mut img, rect, with_alpha(color, 14));
+        draw_rect_outline(&mut img, rect, stroke, with_alpha(color, RELATED_OUTLINE_ALPHA));
+        draw_callout_badge(&mut img, rect, &label, color, text_color);
+      }
+    }
+
+    let box_rect = map_css_rect_to_pixels(pin.target.rect, scale_x, scale_y, img_w, img_h);
+    let drawn = pin.kind == AnnotationKind::Region && draw_strokes(&mut img, &pin.strokes, (scale_x, scale_y), color);
+    if box_rect.is_non_empty() && !drawn {
       let tint_alpha = match pin.kind {
         AnnotationKind::TextSelection => 40,
         AnnotationKind::Element | AnnotationKind::Region => 28,
       };
-      fill_rect_blended(&mut img, box_rect, Rgba([color[0], color[1], color[2], tint_alpha]));
+      fill_rect_blended(&mut img, box_rect, with_alpha(color, tint_alpha));
 
       match pin.kind {
         AnnotationKind::Region => {
@@ -114,12 +136,161 @@ pub fn composite_annotated_png(clean_png: &[u8], css_viewport: (f64, f64), pins:
         },
       }
     }
+    if pin.kind != AnnotationKind::Region {
+      draw_strokes(&mut img, &pin.strokes, (scale_x, scale_y), color);
+    }
 
-    let label = format!("#{}", pin.number);
     draw_callout_badge(&mut img, box_rect, &label, color, text_color);
   }
 
   encode_png(&img)
+}
+
+const fn with_alpha(color: Rgba<u8>, alpha: u8) -> Rgba<u8> {
+  Rgba([color.0[0], color.0[1], color.0[2], alpha])
+}
+
+/// Draw freehand strokes, given as points in CSS pixels, over a light halo that keeps them legible
+/// on a page of their own color. Returns whether any of them touched the image.
+fn draw_strokes(img: &mut RgbaImage, strokes: &[Vec<(f64, f64)>], scale: (f64, f64), color: Rgba<u8>) -> bool {
+  let radius = STROKE_RADIUS_CSS_PX * scale.0.max(scale.1).max(1.0);
+  let halo = radius + STROKE_HALO_CSS_PX * scale.0.max(scale.1).max(1.0);
+  let (width, height) = img.dimensions();
+  let mut line = CoverageMask::new(width, height, radius);
+  let mut outline = CoverageMask::new(width, height, halo);
+  let mut budget = MAX_STROKE_STEPS;
+
+  for stroke in strokes {
+    let mut points = stroke
+      .iter()
+      .filter(|(x, y)| x.is_finite() && y.is_finite())
+      .map(|(x, y)| (x * scale.0, y * scale.1));
+    let Some(mut from) = points.next() else { continue };
+    line.stamp(from);
+    outline.stamp(from);
+    for to in points {
+      if budget == 0 {
+        break;
+      }
+      if let Some((start, end)) = clip_segment(from, to, (f64::from(width), f64::from(height)), halo + 1.0) {
+        let length = (end.0 - start.0).hypot(end.1 - start.1);
+        let steps = f64_to_u32_clamped(length.ceil(), budget).max(1);
+        budget = budget.saturating_sub(steps);
+        for step in 1..=steps {
+          let t = f64::from(step) / f64::from(steps);
+          let at = (start.0 + (end.0 - start.0) * t, start.1 + (end.1 - start.1) * t);
+          line.stamp(at);
+          outline.stamp(at);
+        }
+      }
+      from = to;
+    }
+  }
+
+  outline.blend_onto(img, Rgba([255, 255, 255, STROKE_HALO_ALPHA]));
+  line.blend_onto(img, color)
+}
+
+/// The part of a segment within `margin` of the image, so that no point far outside it is walked.
+fn clip_segment(from: (f64, f64), to: (f64, f64), size: (f64, f64), margin: f64) -> Option<((f64, f64), (f64, f64))> {
+  let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+  let (mut enter, mut leave) = (0.0_f64, 1.0_f64);
+  for (delta, start, limit) in [(dx, from.0, size.0), (dy, from.1, size.1)] {
+    let (low, high) = (-margin - start, limit + margin - start);
+    if delta == 0.0 {
+      if low > 0.0 || high < 0.0 {
+        return None;
+      }
+      continue;
+    }
+    let (near, far) = if delta > 0.0 {
+      (low / delta, high / delta)
+    } else {
+      (high / delta, low / delta)
+    };
+    enter = enter.max(near);
+    leave = leave.min(far);
+  }
+  let at = |t: f64| (from.0 + dx * t, from.1 + dy * t);
+  (enter <= leave).then(|| (at(enter), at(leave)))
+}
+
+/// How much of each pixel a line covers. Overlapping segments keep the larger coverage instead of
+/// adding up, so joints and crossings do not darken.
+struct CoverageMask {
+  width: u32,
+  height: u32,
+  radius: f64,
+  coverage: Vec<u8>,
+}
+
+impl CoverageMask {
+  fn new(width: u32, height: u32, radius: f64) -> Self {
+    Self {
+      width,
+      height,
+      radius,
+      coverage: Vec::new(),
+    }
+  }
+
+  /// Cover a disc around `center`.
+  fn stamp(&mut self, center: (f64, f64)) {
+    let reach = self.radius + 1.0;
+    let (x0, x1) = (
+      f64_to_u32_clamped(center.0 - reach, self.width),
+      f64_to_u32_clamped((center.0 + reach).ceil(), self.width),
+    );
+    let (y0, y1) = (
+      f64_to_u32_clamped(center.1 - reach, self.height),
+      f64_to_u32_clamped((center.1 + reach).ceil(), self.height),
+    );
+    if x0 >= x1 || y0 >= y1 {
+      return;
+    }
+    let row = usize::try_from(self.width).unwrap_or(0);
+    if self.coverage.is_empty() {
+      self.coverage = vec![0; row.saturating_mul(usize::try_from(self.height).unwrap_or(0))];
+    }
+    for y in y0..y1 {
+      for x in x0..x1 {
+        let distance = (f64::from(x) + 0.5 - center.0).hypot(f64::from(y) + 0.5 - center.1);
+        let covered = unit_to_u8(self.radius + 0.5 - distance);
+        let index = usize::try_from(y).unwrap_or(0) * row + usize::try_from(x).unwrap_or(0);
+        if let Some(value) = self.coverage.get_mut(index) {
+          *value = (*value).max(covered);
+        }
+      }
+    }
+  }
+
+  fn blend_onto(&self, img: &mut RgbaImage, color: Rgba<u8>) -> bool {
+    let mut touched = false;
+    for (pixel, covered) in img
+      .pixels_mut()
+      .zip(&self.coverage)
+      .filter(|(_, covered)| **covered > 0)
+    {
+      touched = true;
+      *pixel = blend_pixel(
+        *pixel,
+        with_alpha(
+          color,
+          unit_to_u8(f64::from(*covered) * f64::from(color.0[3]) / (255.0 * 255.0)),
+        ),
+      );
+    }
+    touched
+  }
+}
+
+#[expect(
+  clippy::cast_possible_truncation,
+  clippy::cast_sign_loss,
+  reason = "input is clamped to [0.0, 1.0] before scaling to the u8 range"
+)]
+fn unit_to_u8(value: f64) -> u8 {
+  (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 /// Compute the percentage (`0.0..=100.0`) of changed pixels between `before_png`
@@ -127,6 +298,9 @@ pub fn composite_annotated_png(clean_png: &[u8], css_viewport: (f64, f64), pins:
 ///
 /// A pixel counts as changed when any RGBA channel differs by strictly more than
 /// `12` (filtering out subpixel font-antialiasing jitter).
+///
+/// Returns `None` when there is nothing to compare: `rect` lies outside the viewport, or the
+/// screenshots differ in size, where glyphs rasterised at another scale would count as changes.
 ///
 /// # Errors
 ///
@@ -136,49 +310,78 @@ pub fn compute_region_pixel_diff(
   after_png: &[u8],
   css_viewport: (f64, f64),
   rect: ViewportRect,
-) -> Result<f64> {
-  let before = decode_png(before_png)?;
-  let after = decode_png(after_png)?;
+) -> Result<Option<f64>> {
+  let frames = FramePair::decode(before_png, after_png, css_viewport)?;
+  Ok(frames.and_then(|frames| frames.changed_percent(rect, DIFF_PADDING_CSS_PX)))
+}
 
-  let vw = sanitize_positive(css_viewport.0, f64::from(before.width().max(1)));
-  let vh = sanitize_positive(css_viewport.1, f64::from(before.height().max(1)));
-  let padded_css = pad_and_clamp_css_rect(rect, DIFF_PADDING_CSS_PX, vw, vh);
+/// Two screenshots of the same size, for comparing several regions of them.
+pub(crate) struct FramePair {
+  before: RgbaImage,
+  after: RgbaImage,
+  viewport: ViewportRect,
+}
 
-  let before_scale = compute_scales(before.width(), before.height(), (vw, vh));
-  let after_scale = compute_scales(after.width(), after.height(), (vw, vh));
-  let before_rect = map_css_rect_to_pixels(
-    padded_css,
-    before_scale.0,
-    before_scale.1,
-    before.width(),
-    before.height(),
-  );
-  let after_rect = map_css_rect_to_pixels(padded_css, after_scale.0, after_scale.1, after.width(), after.height());
-
-  let cmp_w = before_rect.width().min(after_rect.width());
-  let cmp_h = before_rect.height().min(after_rect.height());
-  let total = u64::from(cmp_w) * u64::from(cmp_h);
-  if total == 0 {
-    return Ok(0.0);
+impl FramePair {
+  /// `None` when the screenshots differ in size.
+  pub(crate) fn decode(before_png: &[u8], after_png: &[u8], css_viewport: (f64, f64)) -> Result<Option<Self>> {
+    let before = decode_png(before_png)?;
+    let after = decode_png(after_png)?;
+    if before.dimensions() != after.dimensions() {
+      return Ok(None);
+    }
+    let viewport = ViewportRect {
+      x: 0.0,
+      y: 0.0,
+      width: sanitize_positive(css_viewport.0, f64::from(before.width().max(1))),
+      height: sanitize_positive(css_viewport.1, f64::from(before.height().max(1))),
+    };
+    Ok(Some(Self {
+      before,
+      after,
+      viewport,
+    }))
   }
 
-  let mut changed: u64 = 0;
-  for dy in 0..cmp_h {
-    for dx in 0..cmp_w {
-      let bp = before.get_pixel(before_rect.x0 + dx, before_rect.y0 + dy);
-      let ap = after.get_pixel(after_rect.x0 + dx, after_rect.y0 + dy);
-      if pixel_exceeds_threshold(*bp, *ap, PIXEL_DIFF_CHANNEL_THRESHOLD) {
-        changed += 1;
+  /// Percentage of changed pixels within `padding` CSS pixels of `rect`, or `None` when `rect` lies
+  /// outside the viewport.
+  pub(crate) fn changed_percent(&self, rect: ViewportRect, padding: f64) -> Option<f64> {
+    rect.intersect(self.viewport)?;
+    let (width, height) = self.before.dimensions();
+    let (vw, vh) = (self.viewport.width, self.viewport.height);
+    let scale = compute_scales(width, height, (vw, vh));
+    let region = map_css_rect_to_pixels(
+      pad_and_clamp_css_rect(rect, padding, vw, vh),
+      scale.0,
+      scale.1,
+      width,
+      height,
+    );
+    let total = u64::from(region.width()) * u64::from(region.height());
+    if total == 0 {
+      return None;
+    }
+
+    let mut changed: u64 = 0;
+    for y in region.y0..region.y1 {
+      for x in region.x0..region.x1 {
+        if pixel_exceeds_threshold(
+          *self.before.get_pixel(x, y),
+          *self.after.get_pixel(x, y),
+          PIXEL_DIFF_CHANNEL_THRESHOLD,
+        ) {
+          changed += 1;
+        }
       }
     }
-  }
 
-  #[expect(
-    clippy::cast_precision_loss,
-    reason = "pixel counts for viewport screenshots fit cleanly within f64 mantissa precision"
-  )]
-  let pct = ((changed as f64) / (total as f64) * 100.0).clamp(0.0, 100.0);
-  Ok(pct)
+    #[expect(
+      clippy::cast_precision_loss,
+      reason = "pixel counts for viewport screenshots fit cleanly within f64 mantissa precision"
+    )]
+    let pct = ((changed as f64) / (total as f64) * 100.0).clamp(0.0, 100.0);
+    Some(pct)
+  }
 }
 
 /// Produce a single side-by-side `Before | After` comparison PNG cropped around
@@ -594,48 +797,27 @@ fn draw_rect_outline(img: &mut RgbaImage, rect: PixelRect, thickness: u32, color
     return;
   }
   let t = thickness.min(rect.width()).min(rect.height()).max(1);
-  // Top & bottom edges
-  fill_rect_solid(
-    img,
+  let inner_y0 = rect.y0.saturating_add(t).min(rect.y1);
+  let inner_y1 = rect.y1.saturating_sub(t).max(inner_y0);
+  // The four sides do not overlap, so a translucent color stays even at the corners.
+  for side in [
+    PixelRect { y1: inner_y0, ..rect },
+    PixelRect { y0: inner_y1, ..rect },
     PixelRect {
-      x0: rect.x0,
-      y0: rect.y0,
-      x1: rect.x1,
-      y1: rect.y0.saturating_add(t).min(rect.y1),
-    },
-    color,
-  );
-  fill_rect_solid(
-    img,
-    PixelRect {
-      x0: rect.x0,
-      y0: rect.y1.saturating_sub(t).max(rect.y0),
-      x1: rect.x1,
-      y1: rect.y1,
-    },
-    color,
-  );
-  // Left & right edges
-  fill_rect_solid(
-    img,
-    PixelRect {
-      x0: rect.x0,
-      y0: rect.y0,
+      y0: inner_y0,
+      y1: inner_y1,
       x1: rect.x0.saturating_add(t).min(rect.x1),
-      y1: rect.y1,
+      ..rect
     },
-    color,
-  );
-  fill_rect_solid(
-    img,
     PixelRect {
+      y0: inner_y0,
+      y1: inner_y1,
       x0: rect.x1.saturating_sub(t).max(rect.x0),
-      y0: rect.y0,
-      x1: rect.x1,
-      y1: rect.y1,
+      ..rect
     },
-    color,
-  );
+  ] {
+    fill_rect_blended(img, side, color);
+  }
 }
 
 fn draw_dashed_rect_outline(
@@ -946,7 +1128,7 @@ const fn glyph_5x7(ch: char) -> [u8; 7] {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::annotate::types::PinTarget;
+  use crate::types::PinTarget;
 
   fn make_solid_png(width: u32, height: u32, color: Rgba<u8>) -> Result<Vec<u8>> {
     let img = RgbaImage::from_pixel(width, height, color);
@@ -971,7 +1153,16 @@ mod tests {
       css: None,
       causal: None,
       setup_steps: Vec::new(),
+      page_url: None,
       drop_crop_artifact: None,
+      before_clean_path: None,
+      baseline: None,
+      related: Vec::new(),
+      edits: Vec::new(),
+      proposed_image_uri: None,
+      strokes: Vec::new(),
+      status: crate::types::PinStatus::Open,
+      thread: Vec::new(),
       created_at_ms: 1_700_000_000_000,
     }
   }
@@ -1041,7 +1232,7 @@ mod tests {
     };
 
     let identical = compute_region_pixel_diff(&before, &before, (400.0, 300.0), rect)?;
-    assert!((identical - 0.0).abs() < f64::EPSILON);
+    assert!(identical.is_some_and(|pct| (pct - 0.0).abs() < f64::EPSILON));
 
     // Mutate a 30x20 patch inside the target rect in `after`.
     let mut after_img = decode_png(&before)?;
@@ -1052,7 +1243,7 @@ mod tests {
     }
     let after = encode_png(&after_img)?;
 
-    let diff_pct = compute_region_pixel_diff(&before, &after, (400.0, 300.0), rect)?;
+    let diff_pct = compute_region_pixel_diff(&before, &after, (400.0, 300.0), rect)?.unwrap_or_default();
     assert!(diff_pct > 0.0, "expected positive pixel diff, got {diff_pct}");
     assert!(
       diff_pct <= 100.0,
@@ -1094,6 +1285,122 @@ mod tests {
     assert_eq!(*decoded.get_pixel(0, 0), COLOR_HEADER_BG);
     // Vertical divider pixel should be slate-700.
     assert_eq!(*decoded.get_pixel(expected_panel_w, 100), COLOR_DIVIDER);
+    Ok(())
+  }
+
+  #[test]
+  fn pixel_diff_is_absent_rather_than_zero_when_not_comparable() -> Result<()> {
+    let black = make_solid_png(400, 300, Rgba([0, 0, 0, 255]))?;
+    let white = make_solid_png(400, 300, Rgba([255, 255, 255, 255]))?;
+    let below_fold = ViewportRect {
+      x: 10.0,
+      y: 900.0,
+      width: 50.0,
+      height: 50.0,
+    };
+    assert_eq!(
+      compute_region_pixel_diff(&black, &white, (400.0, 300.0), below_fold)?,
+      None
+    );
+
+    let retina = make_solid_png(800, 600, Rgba([0, 0, 0, 255]))?;
+    let visible = ViewportRect { y: 20.0, ..below_fold };
+    assert_eq!(
+      compute_region_pixel_diff(&retina, &black, (400.0, 300.0), visible)?,
+      None
+    );
+    assert_eq!(
+      compute_region_pixel_diff(&black, &white, (400.0, 300.0), visible)?,
+      Some(100.0)
+    );
+    Ok(())
+  }
+
+  fn region_with_strokes(rect: ViewportRect, strokes: Vec<Vec<(f64, f64)>>) -> Annotation {
+    Annotation {
+      strokes,
+      ..sample_pin(3, AnnotationKind::Region, AnnotationIntent::Fix, rect)
+    }
+  }
+
+  #[test]
+  fn strokes_replace_the_region_box_at_any_density() -> Result<()> {
+    let rect = ViewportRect {
+      x: 40.0,
+      y: 60.0,
+      width: 120.0,
+      height: 80.0,
+    };
+    for density in [1_u32, 2] {
+      let base = make_solid_png(200 * density, 200 * density, Rgba([255, 255, 255, 255]))?;
+      let pin = region_with_strokes(rect, vec![vec![(40.0, 60.0), (160.0, 140.0), (900.0, 640.0)]]);
+      let img = decode_png(&composite_annotated_png(&base, (200.0, 200.0), &[pin])?)?;
+      let at = |x: u32, y: u32| *img.get_pixel(x * density, y * density);
+      assert_eq!(at(100, 100), COLOR_FIX, "on the line at {density}x");
+      assert_eq!(at(190, 160), COLOR_FIX, "clipped, not dropped");
+      assert_eq!(at(100, 60), Rgba([255; 4]), "no box edge");
+      assert_eq!(at(140, 80), Rgba([255; 4]), "no tint");
+      // Smoothed edges: some pixels lie between the stroke color and the white page.
+      let between = img
+        .pixels()
+        .filter(|p| p[0] > COLOR_FIX[0] && p[0] < 255 && p[2] >= COLOR_FIX[2])
+        .count();
+      assert!(between > 50, "{between} blended pixels at {density}x");
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn related_elements_carry_the_number_of_their_pin() -> Result<()> {
+    use crate::types::RelatedElement;
+    let rect = |x: f64| ViewportRect {
+      x,
+      y: 60.0,
+      width: 80.0,
+      height: 40.0,
+    };
+    let base = make_solid_png(400, 200, Rgba([255, 255, 255, 255]))?;
+    let mut pin = sample_pin(3, AnnotationKind::Element, AnnotationIntent::Fix, rect(20.0));
+    pin.related = vec![RelatedElement {
+      target: PinTarget {
+        rect: rect(220.0),
+        ..PinTarget::default()
+      },
+      source: None,
+      css: None,
+      baseline: None,
+    }];
+    let img = decode_png(&composite_annotated_png(&base, (400.0, 200.0), &[pin])?)?;
+    let (main, related) = (*img.get_pixel(20, 80), *img.get_pixel(220, 80));
+    assert_eq!(main, COLOR_FIX);
+    assert!(related[0] > main[0] && related[0] < 255, "lighter outline: {related:?}");
+    // Same badge above both boxes.
+    for (dx, dy) in (0..44).flat_map(|dx| (30..56).map(move |dy| (dx, dy))) {
+      assert_eq!(img.get_pixel(20 + dx, dy), img.get_pixel(220 + dx, dy));
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn absurd_strokes_are_drawn_in_bounded_time() -> Result<()> {
+    let base = make_solid_png(200, 200, Rgba([255, 255, 255, 255]))?;
+    let zigzag: Vec<(f64, f64)> = (0..100_000)
+      .map(|i| if i % 2 == 0 { (-1e300, -1e300) } else { (1e300, 1e300) })
+      .chain([(f64::NAN, 0.0), (f64::INFINITY, 5.0), (10.0, 10.0)])
+      .collect();
+    let rect = ViewportRect {
+      x: 0.0,
+      y: 0.0,
+      width: 10.0,
+      height: 10.0,
+    };
+    let started = std::time::Instant::now();
+    composite_annotated_png(
+      &base,
+      (200.0, 200.0),
+      &[region_with_strokes(rect, vec![zigzag, Vec::new()])],
+    )?;
+    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
     Ok(())
   }
 }

@@ -234,6 +234,24 @@ async fn a_popup_of_a_served_browser_is_a_page_of_the_session() -> anyhow::Resul
   Ok(())
 }
 
+/// Every command opens its own connection and page handle, so a pin staged by one has to
+/// be there for the next.
+async fn annotate_across_commands(endpoint: &str) -> anyhow::Result<()> {
+  let options = serde_json::json!({"resolveSources": false});
+  call(
+    endpoint,
+    "annotate.pin",
+    serde_json::json!({"pinId": "help", "note": "Rename this", "clientX": 40, "clientY": 20, "options": options}),
+  )
+  .await?;
+  let submitted = call(endpoint, "annotate.submit", serde_json::json!({"options": options})).await?;
+  let batch: serde_json::Value = serde_json::from_str(&submitted.text)?;
+  ensure!(batch["pins"][0]["note"] == "Rename this", "{batch}");
+  ensure!(batch["pins"][0]["target"]["tag"] == "a", "{batch}");
+  call(endpoint, "annotate.verify", serde_json::json!({"batchId": batch["id"]})).await?;
+  Ok(())
+}
+
 async fn drive(
   origin: &str,
   served: &Served,
@@ -264,6 +282,8 @@ async fn drive(
   while let Ok(Some(target)) = tokio::time::timeout(Duration::from_millis(500), targets.recv()).await {
     before.push(target);
   }
+
+  annotate_across_commands(&endpoint).await?;
 
   // The link opens a tab of its own; the watcher learns its target id.
   click(&endpoint, (40.0, 20.0), None).await?;

@@ -216,7 +216,7 @@ impl Page {
   /// `safeNonStallingEvaluateInAllFrames`: run `expression` in every
   /// frame's main world; a frame that cannot run it (it is navigating,
   /// or gone) is skipped.
-  pub(crate) async fn evaluate_in_all_frames(&self, expression: &str) {
+  pub async fn evaluate_in_all_frames(&self, expression: &str) {
     let main = self.with_frame_cache(crate::frame_cache::FrameCache::main_frame_id);
     let ids: Vec<Arc<str>> = self.with_frame_cache(|c| c.live_ids().collect());
     let inner = &self.inner;

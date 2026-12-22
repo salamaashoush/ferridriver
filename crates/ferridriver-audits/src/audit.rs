@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ferridriver_audits::{
+use crate::{
   AuditBudget, AuditCategory, AuditMetrics, AuditReport, AuditScores, BudgetViolation, PageQualityOptions,
   PageQualityReport, render_html_report, render_markdown_report, render_terminal_report,
 };
@@ -25,12 +25,13 @@ use ferridriver_perf::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::accessibility::{AccessibilityOptions, AccessibilityReport};
-use crate::action::Action;
-use crate::coverage::{CssCoverageEntry, JsCoverageEntry};
-use crate::error::{FerriError, Result};
-use crate::options::LoadState;
-use crate::page::Page;
+use ferridriver::accessibility::{AccessibilityOptions, AccessibilityReport};
+use ferridriver::coverage::{CssCoverageEntry, JsCoverageEntry};
+use ferridriver::error::{FerriError, Result};
+use ferridriver::options::LoadState;
+use ferridriver::page::Page;
+
+use crate::page::PageAudits as _;
 
 /// Chrome tracing category that enables Blink `SelectorStats` events for the
 /// `SlowCSSSelector` insight.
@@ -157,7 +158,7 @@ pub struct PerformanceOptions {
   #[serde(default = "default_settle_frames")]
   pub settle_frames: u32,
   /// Optional custom Chrome trace categories override. When `None`, uses
-  /// [`crate::trace_categories::DEFAULT`].
+  /// [`ferridriver::trace_categories::DEFAULT`].
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub categories: Option<Vec<String>>,
 }
@@ -279,7 +280,7 @@ impl UnifiedAuditReport {
     self.budget_violations.is_empty()
   }
 
-  /// Convert into a pure-Rust [`ferridriver_audits::AuditReport`] so all
+  /// Convert into a pure-Rust [`crate::AuditReport`] so all
   /// `ferridriver-audits` renderers work seamlessly.
   #[must_use]
   pub fn to_audit_report(&self) -> AuditReport {
@@ -339,7 +340,7 @@ fn resolve_trace_categories(custom: Option<Vec<String>>, include_selector_stats:
     },
     (Some(cats), false) => Some(cats),
     (None, true) => {
-      let mut cats: Vec<String> = crate::trace_categories::DEFAULT
+      let mut cats: Vec<String> = ferridriver::trace_categories::DEFAULT
         .iter()
         .map(|s| (*s).to_string())
         .collect();
@@ -493,247 +494,202 @@ fn build_unified_report(
   }
 }
 
-impl Page {
-  /// Record a Chrome performance trace and analyse it with `ferridriver-perf`.
-  ///
-  /// Captures Core Web Vitals (FCP, LCP, TBT, CLS, INP, TTFB), Lighthouse v12
-  /// Performance scoring, Lantern simulated projections, main-thread
-  /// diagnostics, and `DevTools` insights directly over raw UTF-8 trace bytes
-  /// from [`Page::stop_tracing_raw`].
-  ///
-  /// Options chain as setters: `.url("https://example.com")`, `.desktop()`,
-  /// `.include_coverage(true)`, `.save_trace_path("trace.json")`.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`FerriError::Unsupported`] on non-Chromium backends, or a
-  /// navigation/protocol/I/O error if tracing, coverage, or trace analysis
-  /// fails.
-  #[track_caller]
-  pub fn analyze_performance(self: &Arc<Self>) -> Action<'_, PerformanceOptions, PerformanceReport> {
-    Action::new(move |opts| Box::pin(async move { self.analyze_performance_impl(opts).await }))
+pub(crate) async fn analyze_performance_impl(page: &Arc<Page>, opts: PerformanceOptions) -> Result<PerformanceReport> {
+  let mut js_cov_started = false;
+  let mut css_cov_started = false;
+
+  if opts.include_coverage {
+    let coverage = page.coverage();
+    coverage.start_js_coverage().reset_on_navigation(true).await?;
+    js_cov_started = true;
+    if let Err(err) = coverage.start_css_coverage().reset_on_navigation(true).await {
+      let _ = coverage.stop_js_coverage().await;
+      return Err(err);
+    }
+    css_cov_started = true;
   }
 
-  async fn analyze_performance_impl(self: &Arc<Self>, opts: PerformanceOptions) -> Result<PerformanceReport> {
-    let mut js_cov_started = false;
-    let mut css_cov_started = false;
+  let categories = resolve_trace_categories(opts.categories, opts.include_selector_stats);
+  if let Err(err) = page.start_tracing(categories.as_deref()).await {
+    cleanup_coverage(page, js_cov_started, css_cov_started).await;
+    return Err(err);
+  }
 
-    if opts.include_coverage {
-      let coverage = self.coverage();
-      coverage.start_js_coverage().reset_on_navigation(true).await?;
-      js_cov_started = true;
-      if let Err(err) = coverage.start_css_coverage().reset_on_navigation(true).await {
-        let _ = coverage.stop_js_coverage().await;
-        return Err(err);
-      }
-      css_cov_started = true;
-    }
+  let nav_result = if let Some(ref url) = opts.url {
+    page.goto(url).wait_until(LoadState::Load).await.map(|_| ())
+  } else if opts.reload {
+    page.reload().wait_until(LoadState::Load).await.map(|_| ())
+  } else {
+    Ok(())
+  };
+  if let Err(err) = nav_result {
+    let _ = page.stop_tracing_raw().await;
+    cleanup_coverage(page, js_cov_started, css_cov_started).await;
+    return Err(err);
+  }
 
-    let categories = resolve_trace_categories(opts.categories, opts.include_selector_stats);
-    if let Err(err) = self.start_tracing(categories.as_deref()).await {
-      self.cleanup_coverage(js_cov_started, css_cov_started).await;
+  // Best-effort settle: wait for in-flight images and N animation frames so
+  // FCP/LCP paint markers commit before ending the trace. Never fail the
+  // audit if the page/frame closed mid-settle.
+  if let Ok(arg) = ferridriver::protocol::serializers::argument_from_serde(&opts.settle_frames) {
+    let _ = page.evaluate(SETTLE_FRAMES_JS, arg, Some(true)).await;
+  }
+
+  let raw_bytes = match page.stop_tracing_raw().await {
+    Ok(bytes) => bytes,
+    Err(err) => {
+      cleanup_coverage(page, js_cov_started, css_cov_started).await;
       return Err(err);
-    }
+    },
+  };
 
-    let nav_result = if let Some(ref url) = opts.url {
-      self.goto(url).wait_until(LoadState::Load).await.map(|_| ())
-    } else if opts.reload {
-      self.reload().wait_until(LoadState::Load).await.map(|_| ())
+  let coverage = if opts.include_coverage {
+    let cov = page.coverage();
+    let js_entries = if js_cov_started {
+      cov.stop_js_coverage().await?
     } else {
-      Ok(())
+      Vec::new()
     };
-    if let Err(err) = nav_result {
-      let _ = self.stop_tracing_raw().await;
-      self.cleanup_coverage(js_cov_started, css_cov_started).await;
-      return Err(err);
-    }
-
-    // Best-effort settle: wait for in-flight images and N animation frames so
-    // FCP/LCP paint markers commit before ending the trace. Never fail the
-    // audit if the page/frame closed mid-settle.
-    if let Ok(arg) = crate::protocol::serializers::argument_from_serde(&opts.settle_frames) {
-      let _ = self.evaluate(SETTLE_FRAMES_JS, arg, Some(true)).await;
-    }
-
-    let raw_bytes = match self.stop_tracing_raw().await {
-      Ok(bytes) => bytes,
-      Err(err) => {
-        self.cleanup_coverage(js_cov_started, css_cov_started).await;
-        return Err(err);
-      },
-    };
-
-    let coverage = if opts.include_coverage {
-      let cov = self.coverage();
-      let js_entries = if js_cov_started {
-        cov.stop_js_coverage().await?
-      } else {
-        Vec::new()
-      };
-      let css_entries = if css_cov_started {
-        cov.stop_css_coverage().await?
-      } else {
-        Vec::new()
-      };
-      Some(build_coverage_data(js_entries, css_entries))
+    let css_entries = if css_cov_started {
+      cov.stop_css_coverage().await?
     } else {
+      Vec::new()
+    };
+    Some(build_coverage_data(js_entries, css_entries))
+  } else {
+    None
+  };
+
+  if let Some(ref path) = opts.save_trace_path {
+    if let Some(parent) = path.parent()
+      && !parent.as_os_str().is_empty()
+    {
+      tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::write(path, &raw_bytes).await?;
+  }
+
+  let analyze_opts = AnalyzeOptions {
+    preset: opts.preset,
+    coverage: coverage.as_ref(),
+    ..AnalyzeOptions::default()
+  };
+  ferridriver_perf::analyze_json_with_options(&raw_bytes, &analyze_opts)
+    .map_err(|e| FerriError::backend(format!("failed to analyze performance trace: {e}")))
+}
+
+async fn cleanup_coverage(page: &Arc<Page>, js_started: bool, css_started: bool) {
+  if !js_started && !css_started {
+    return;
+  }
+  let cov = page.coverage();
+  if js_started {
+    let _ = cov.stop_js_coverage().await;
+  }
+  if css_started {
+    let _ = cov.stop_css_coverage().await;
+  }
+}
+
+pub(crate) async fn audit_impl(page: &Arc<Page>, opts: AuditOptions) -> Result<UnifiedAuditReport> {
+  let saved_viewport = if opts.emulate_viewport {
+    let current = page.viewport_size();
+    let (target_w, target_h) = preset_viewport(opts.preset);
+    let target = (i64::from(target_w), i64::from(target_h));
+    if current == Some(target) {
       None
-    };
-
-    if let Some(ref path) = opts.save_trace_path {
-      if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-      {
-        tokio::fs::create_dir_all(parent).await?;
-      }
-      tokio::fs::write(path, &raw_bytes).await?;
+    } else {
+      page.set_viewport_size(target.0, target.1).await?;
+      current
     }
+  } else {
+    None
+  };
 
-    let analyze_opts = AnalyzeOptions {
+  let outcome = Box::pin(run_audit_body(page, opts)).await;
+
+  if let Some((prev_w, prev_h)) = saved_viewport {
+    let _ = page.set_viewport_size(prev_w, prev_h).await;
+  }
+
+  outcome
+}
+
+async fn run_audit_body(page: &Arc<Page>, opts: AuditOptions) -> Result<UnifiedAuditReport> {
+  let selected = ResolvedCategories::from_selection(&opts.categories);
+
+  let performance = if selected.performance() {
+    let should_reload = opts.reload.unwrap_or_else(|| opts.url.is_none());
+    let perf_opts = PerformanceOptions {
+      url: opts.url.clone(),
+      reload: should_reload,
       preset: opts.preset,
-      coverage: coverage.as_ref(),
-      ..AnalyzeOptions::default()
+      include_coverage: opts.include_coverage,
+      include_selector_stats: opts.include_selector_stats,
+      save_trace_path: opts.save_trace_path.clone(),
+      ..PerformanceOptions::default()
     };
-    ferridriver_perf::analyze_json_with_options(&raw_bytes, &analyze_opts)
-      .map_err(|e| FerriError::backend(format!("failed to analyze performance trace: {e}")))
-  }
-
-  async fn cleanup_coverage(self: &Arc<Self>, js_started: bool, css_started: bool) {
-    if !js_started && !css_started {
-      return;
+    Some(analyze_performance_impl(page, perf_opts).await?)
+  } else {
+    let should_reload = opts.reload.unwrap_or(false);
+    if let Some(ref url) = opts.url {
+      page.goto(url).wait_until(LoadState::Load).await?;
+    } else if should_reload {
+      page.reload().wait_until(LoadState::Load).await?;
     }
-    let cov = self.coverage();
-    if js_started {
-      let _ = cov.stop_js_coverage().await;
-    }
-    if css_started {
-      let _ = cov.stop_css_coverage().await;
-    }
-  }
+    None
+  };
 
-  /// Run a unified Lighthouse-style audit across Performance, Accessibility,
-  /// Best Practices, SEO, and Security headers.
-  ///
-  /// When [`AuditOptions::categories`] is empty (the default), all four
-  /// categories run. If `axe-core` is not installed and other categories were
-  /// also requested, the actionable install message is recorded in
-  /// [`UnifiedAuditReport::accessibility_error`] rather than aborting the
-  /// entire audit.
-  ///
-  /// Options chain as setters: `.url("https://example.com")`, `.desktop()`,
-  /// `.categories([AuditCategorySelection::Performance, AuditCategorySelection::Seo])`,
-  /// `.budget(budget)`.
-  ///
-  /// # Errors
-  ///
-  /// Returns an error if navigation, tracing (when Performance is selected),
-  /// page-quality gathering, or accessibility auditing (when it is the only
-  /// selected category or fails for a non-missing-axe reason) fails.
-  #[track_caller]
-  pub fn audit(self: &Arc<Self>) -> Action<'_, AuditOptions, UnifiedAuditReport> {
-    Action::new(move |opts| Box::pin(async move { self.audit_impl(opts).await }))
-  }
-
-  async fn audit_impl(self: &Arc<Self>, opts: AuditOptions) -> Result<UnifiedAuditReport> {
-    let saved_viewport = if opts.emulate_viewport {
-      let current = self.viewport_size();
-      let (target_w, target_h) = preset_viewport(opts.preset);
-      let target = (i64::from(target_w), i64::from(target_h));
-      if current == Some(target) {
-        None
+  let page_quality = if selected.wants_page_quality() {
+    let mut pq_opts = opts.page_quality;
+    if pq_opts.categories.is_empty() && (selected.best_practices() != selected.seo()) {
+      pq_opts.categories = vec![if selected.best_practices() {
+        AuditCategory::BestPractices
       } else {
-        self.set_viewport_size(target.0, target.1).await?;
-        current
-      }
-    } else {
-      None
-    };
-
-    let outcome = Box::pin(self.run_audit_body(opts)).await;
-
-    if let Some((prev_w, prev_h)) = saved_viewport {
-      let _ = self.set_viewport_size(prev_w, prev_h).await;
+        AuditCategory::Seo
+      }];
     }
+    Some(page.check_page_quality().options(pq_opts).await?)
+  } else {
+    None
+  };
 
-    outcome
+  let mut accessibility = None;
+  let mut accessibility_error = None;
+  if selected.accessibility() {
+    match page.check_accessibility().options(opts.accessibility).await {
+      Ok(report) => {
+        accessibility = Some(report);
+      },
+      Err(err) if selected.has_non_accessibility() && err.is_unsupported() => {
+        accessibility_error = Some(err.to_string());
+      },
+      Err(err) => return Err(err),
+    }
   }
 
-  async fn run_audit_body(self: &Arc<Self>, opts: AuditOptions) -> Result<UnifiedAuditReport> {
-    let selected = ResolvedCategories::from_selection(&opts.categories);
+  let url = performance
+    .as_ref()
+    .map(|p| p.url.as_str())
+    .filter(|u| !u.is_empty())
+    .map_or_else(|| page.url(), str::to_string);
 
-    let performance = if selected.performance() {
-      let should_reload = opts.reload.unwrap_or_else(|| opts.url.is_none());
-      let perf_opts = PerformanceOptions {
-        url: opts.url.clone(),
-        reload: should_reload,
-        preset: opts.preset,
-        include_coverage: opts.include_coverage,
-        include_selector_stats: opts.include_selector_stats,
-        save_trace_path: opts.save_trace_path.clone(),
-        ..PerformanceOptions::default()
-      };
-      Some(self.analyze_performance_impl(perf_opts).await?)
-    } else {
-      let should_reload = opts.reload.unwrap_or(false);
-      if let Some(ref url) = opts.url {
-        self.goto(url).wait_until(LoadState::Load).await?;
-      } else if should_reload {
-        self.reload().wait_until(LoadState::Load).await?;
-      }
-      None
-    };
-
-    let page_quality = if selected.wants_page_quality() {
-      let mut pq_opts = opts.page_quality;
-      if pq_opts.categories.is_empty() && (selected.best_practices() != selected.seo()) {
-        pq_opts.categories = vec![if selected.best_practices() {
-          AuditCategory::BestPractices
-        } else {
-          AuditCategory::Seo
-        }];
-      }
-      Some(self.check_page_quality().options(pq_opts).await?)
-    } else {
-      None
-    };
-
-    let mut accessibility = None;
-    let mut accessibility_error = None;
-    if selected.accessibility() {
-      match self.check_accessibility().options(opts.accessibility).await {
-        Ok(report) => {
-          accessibility = Some(report);
-        },
-        Err(err) if selected.has_non_accessibility() && err.is_unsupported() => {
-          accessibility_error = Some(err.to_string());
-        },
-        Err(err) => return Err(err),
-      }
-    }
-
-    let url = performance
-      .as_ref()
-      .map(|p| p.url.as_str())
-      .filter(|u| !u.is_empty())
-      .map_or_else(|| self.url(), str::to_string);
-
-    Ok(build_unified_report(
-      url,
-      opts.preset,
-      performance,
-      accessibility,
-      accessibility_error,
-      page_quality,
-      opts.budget.as_ref(),
-    ))
-  }
+  Ok(build_unified_report(
+    url,
+    opts.preset,
+    performance,
+    accessibility,
+    accessibility_error,
+    page_quality,
+    opts.budget.as_ref(),
+  ))
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::accessibility::{AccessibilityNode, AccessibilityRule};
-  use crate::coverage::CoverageRange;
+  use ferridriver::accessibility::{AccessibilityNode, AccessibilityRule};
+  use ferridriver::coverage::CoverageRange;
   use serde_json::json;
 
   #[test]
@@ -757,7 +713,7 @@ mod tests {
       with_stats
         .as_ref()
         .is_some_and(|cats| cats.iter().any(|c| c == BLINK_SELECTOR_STATS_CATEGORY)
-          && cats.len() == crate::trace_categories::DEFAULT.len() + 1)
+          && cats.len() == ferridriver::trace_categories::DEFAULT.len() + 1)
     );
 
     // Custom categories with selector stats does not duplicate if already present.
@@ -835,8 +791,8 @@ mod tests {
 
   #[test]
   fn unified_audit_report_scores_budget_and_renderers() {
-    let quality = ferridriver_audits::run_with_options(
-      &ferridriver_audits::Artifacts {
+    let quality = crate::run_with_options(
+      &crate::Artifacts {
         url: "https://site.example/".into(),
         document_title: "Example".into(),
         ..Default::default()

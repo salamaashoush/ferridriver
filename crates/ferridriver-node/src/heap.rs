@@ -1,7 +1,7 @@
 //! `HeapSnapshot` — NAPI binding for a captured V8 heap.
 //!
 //! Returned by `page.takeHeapSnapshot()`. Every question is answered by
-//! [`ferridriver::heap::HeapSnapshot`]; this layer only lowers the
+//! [`ferridriver_audits::heap::HeapSnapshot`]; this layer only lowers the
 //! answers into `#[napi(object)]` shapes so the generated `.d.ts` names
 //! them, and lifts the option bags back.
 //!
@@ -52,8 +52,8 @@ pub struct HeapNode {
   pub detached_dom_tree_node: bool,
 }
 
-impl From<ferridriver::heap::NodeSummary> for HeapNode {
-  fn from(node: ferridriver::heap::NodeSummary) -> Self {
+impl From<ferridriver_audits::heap::NodeSummary> for HeapNode {
+  fn from(node: ferridriver_audits::heap::NodeSummary) -> Self {
     Self {
       id: js_int(node.id),
       name: node.name,
@@ -81,8 +81,8 @@ pub struct HeapEdge {
   pub edge_index: i64,
 }
 
-impl From<ferridriver::heap::EdgeSummary> for HeapEdge {
-  fn from(edge: ferridriver::heap::EdgeSummary) -> Self {
+impl From<ferridriver_audits::heap::EdgeSummary> for HeapEdge {
+  fn from(edge: ferridriver_audits::heap::EdgeSummary) -> Self {
     Self {
       name: edge.name,
       node: edge.node.into(),
@@ -111,8 +111,8 @@ pub struct HeapObject {
   pub retainer_count: i64,
 }
 
-impl From<ferridriver::heap::ObjectInfo> for HeapObject {
-  fn from(info: ferridriver::heap::ObjectInfo) -> Self {
+impl From<ferridriver_audits::heap::ObjectInfo> for HeapObject {
+  fn from(info: ferridriver_audits::heap::ObjectInfo) -> Self {
     Self {
       id: js_int(info.id),
       name: info.name,
@@ -139,8 +139,8 @@ pub struct HeapDominator {
   pub self_size: i64,
 }
 
-impl From<ferridriver::heap::DominatorStep> for HeapDominator {
-  fn from(step: ferridriver::heap::DominatorStep) -> Self {
+impl From<ferridriver_audits::heap::DominatorStep> for HeapDominator {
+  fn from(step: ferridriver_audits::heap::DominatorStep) -> Self {
     Self {
       node_id: js_int(step.node_id),
       node_index: js_int(step.node_index),
@@ -165,8 +165,8 @@ pub struct HeapRetainingEdge {
   pub children: Vec<HeapRetainingEdge>,
 }
 
-impl From<ferridriver::heap::RetainingEdge> for HeapRetainingEdge {
-  fn from(edge: ferridriver::heap::RetainingEdge) -> Self {
+impl From<ferridriver_audits::heap::RetainingEdge> for HeapRetainingEdge {
+  fn from(edge: ferridriver_audits::heap::RetainingEdge) -> Self {
     Self {
       edge_index: js_int(edge.edge_index),
       edge_name: edge.edge_name,
@@ -197,8 +197,8 @@ pub struct HeapRetainingPaths {
   pub limits_reached: HeapPathLimitsReached,
 }
 
-impl From<ferridriver::heap::RetainingPaths> for HeapRetainingPaths {
-  fn from(paths: ferridriver::heap::RetainingPaths) -> Self {
+impl From<ferridriver_audits::heap::RetainingPaths> for HeapRetainingPaths {
+  fn from(paths: ferridriver_audits::heap::RetainingPaths) -> Self {
     Self {
       paths: paths.paths.into_iter().map(Into::into).collect(),
       limits_reached: HeapPathLimitsReached {
@@ -223,7 +223,7 @@ pub struct HeapRetainingPathOptions {
   pub siblings: Option<u32>,
 }
 
-impl From<HeapRetainingPathOptions> for ferridriver::heap::PathLimits {
+impl From<HeapRetainingPathOptions> for ferridriver_audits::heap::PathLimits {
   fn from(options: HeapRetainingPathOptions) -> Self {
     let defaults = Self::default();
     Self {
@@ -251,10 +251,10 @@ pub struct HeapClassOptions {
 
 /// Through the core's own parser, so this and the `QuickJS` binding
 /// cannot disagree about what an unknown name means.
-fn node_filter(options: Option<HeapClassOptions>) -> Result<ferridriver::heap::NodeFilter> {
+fn node_filter(options: Option<HeapClassOptions>) -> Result<ferridriver_audits::heap::NodeFilter> {
   let options = options.unwrap_or_default();
   let object_id = options.object_id.map(|v| non_negative_u64(v, "objectId")).transpose()?;
-  ferridriver::heap::NodeFilter::parse(options.filter_name.as_deref(), object_id)
+  ferridriver_audits::heap::NodeFilter::parse(options.filter_name.as_deref(), object_id)
     .map_err(|e| napi::Error::new(napi::Status::InvalidArg, e.to_string()))
 }
 
@@ -282,8 +282,8 @@ pub struct HeapNativeContexts {
   pub no_attribution_size: i64,
 }
 
-impl From<ferridriver::heap::NativeContextSizes> for HeapNativeContexts {
-  fn from(sizes: ferridriver::heap::NativeContextSizes) -> Self {
+impl From<ferridriver_audits::heap::NativeContextSizes> for HeapNativeContexts {
+  fn from(sizes: ferridriver_audits::heap::NativeContextSizes) -> Self {
     Self {
       native_contexts: sizes
         .native_contexts
@@ -315,8 +315,8 @@ pub struct HeapContextSummary {
   pub total_size: i64,
 }
 
-impl From<ferridriver::heap::RetainedByContextSummary> for HeapContextSummary {
-  fn from(summary: ferridriver::heap::RetainedByContextSummary) -> Self {
+impl From<ferridriver_audits::heap::RetainedByContextSummary> for HeapContextSummary {
+  fn from(summary: ferridriver_audits::heap::RetainedByContextSummary) -> Self {
     Self {
       context_count: js_int(summary.context_count),
       retained_by_context_size: js_int(summary.retained_by_context_size),
@@ -346,8 +346,8 @@ pub struct HeapClass {
   pub max_retained_size: i64,
 }
 
-impl From<ferridriver::heap::HeapClass> for HeapClass {
-  fn from(class: ferridriver::heap::HeapClass) -> Self {
+impl From<ferridriver_audits::heap::HeapClass> for HeapClass {
+  fn from(class: ferridriver_audits::heap::HeapClass) -> Self {
     Self {
       class_key: class.class_key,
       name: class.name,
@@ -379,8 +379,8 @@ pub struct HeapClassDiff {
   pub deleted_self_sizes: Vec<i64>,
 }
 
-impl From<ferridriver::heap::HeapClassDiff> for HeapClassDiff {
-  fn from(diff: ferridriver::heap::HeapClassDiff) -> Self {
+impl From<ferridriver_audits::heap::HeapClassDiff> for HeapClassDiff {
+  fn from(diff: ferridriver_audits::heap::HeapClassDiff) -> Self {
     Self {
       class_key: diff.class_key,
       name: diff.name,
@@ -423,8 +423,8 @@ pub struct HeapDuplicateStringNode {
   pub distance: i64,
 }
 
-impl From<ferridriver::heap::DuplicateStringGroup> for HeapDuplicateString {
-  fn from(group: ferridriver::heap::DuplicateStringGroup) -> Self {
+impl From<ferridriver_audits::heap::DuplicateStringGroup> for HeapDuplicateString {
+  fn from(group: ferridriver_audits::heap::DuplicateStringGroup) -> Self {
     Self {
       value: group.value,
       count: js_int(group.count),
@@ -475,8 +475,8 @@ pub struct HeapV8Statistics {
   pub system: i64,
 }
 
-impl From<ferridriver::heap::Statistics> for HeapStatistics {
-  fn from(stats: ferridriver::heap::Statistics) -> Self {
+impl From<ferridriver_audits::heap::Statistics> for HeapStatistics {
+  fn from(stats: ferridriver_audits::heap::Statistics) -> Self {
     Self {
       total: js_int(stats.total),
       native: HeapNativeStatistics {
@@ -514,15 +514,15 @@ pub struct HeapQueryOptions {
   pub sort_by: Option<String>,
 }
 
-impl TryFrom<HeapQueryOptions> for ferridriver::heap::ObjectQuery {
+impl TryFrom<HeapQueryOptions> for ferridriver_audits::heap::ObjectQuery {
   type Error = napi::Error;
 
   fn try_from(options: HeapQueryOptions) -> Result<Self> {
     let sort_by = match options.sort_by.as_deref() {
       None => None,
-      Some("retainedSize") => Some(ferridriver::heap::QuerySort::RetainedSize),
-      Some("selfSize") => Some(ferridriver::heap::QuerySort::SelfSize),
-      Some("id") => Some(ferridriver::heap::QuerySort::Id),
+      Some("retainedSize") => Some(ferridriver_audits::heap::QuerySort::RetainedSize),
+      Some("selfSize") => Some(ferridriver_audits::heap::QuerySort::SelfSize),
+      Some("id") => Some(ferridriver_audits::heap::QuerySort::Id),
       Some(other) => {
         return Err(napi::Error::from_reason(format!(
           "sortBy must be 'retainedSize', 'selfSize' or 'id', got {other:?}"
@@ -558,11 +558,11 @@ impl TryFrom<HeapQueryOptions> for ferridriver::heap::ObjectQuery {
 /// A captured heap, with the queries on it.
 #[napi]
 pub struct HeapSnapshot {
-  inner: std::sync::Arc<ferridriver::heap::HeapSnapshot>,
+  inner: std::sync::Arc<ferridriver_audits::heap::HeapSnapshot>,
 }
 
 impl HeapSnapshot {
-  pub fn new(inner: ferridriver::heap::HeapSnapshot) -> Self {
+  pub fn new(inner: ferridriver_audits::heap::HeapSnapshot) -> Self {
     Self {
       inner: std::sync::Arc::new(inner),
     }
@@ -578,7 +578,7 @@ impl HeapSnapshot {
   /// Parse a `.heapsnapshot` JSON string directly offline.
   #[napi(factory)]
   pub fn parse(json: String) -> Result<Self> {
-    let snapshot = ferridriver::heap::HeapSnapshot::parse(json).into_napi()?;
+    let snapshot = ferridriver_audits::heap::HeapSnapshot::parse(json).into_napi()?;
     Ok(Self::new(snapshot))
   }
 
@@ -586,7 +586,9 @@ impl HeapSnapshot {
   /// compactly (releasing the raw JSON text once parsed).
   #[napi]
   pub async fn from_file(path: String) -> Result<Self> {
-    let snapshot = ferridriver::heap::HeapSnapshot::from_file(&path).await.into_napi()?;
+    let snapshot = ferridriver_audits::heap::HeapSnapshot::from_file(&path)
+      .await
+      .into_napi()?;
     Ok(Self::new(snapshot))
   }
 
@@ -733,7 +735,7 @@ impl HeapSnapshot {
   /// Find objects by what they look like.
   #[napi]
   pub fn query(&self, options: Option<HeapQueryOptions>) -> Result<Vec<HeapNode>> {
-    let query = ferridriver::heap::ObjectQuery::try_from(options.unwrap_or_default())?;
+    let query = ferridriver_audits::heap::ObjectQuery::try_from(options.unwrap_or_default())?;
     Ok(
       self
         .inner
@@ -758,10 +760,10 @@ impl HeapSnapshot {
   /// strings).
   #[napi]
   pub fn detect_leaks(&self, before: &HeapSnapshot, options: Option<serde_json::Value>) -> Result<serde_json::Value> {
-    let opts: ferridriver::heap::LeakOptions = match options {
+    let opts: ferridriver_audits::heap::LeakOptions = match options {
       Some(value) if !value.is_null() => serde_json::from_value(value)
         .map_err(|e| napi::Error::new(napi::Status::InvalidArg, format!("invalid detectLeaks options: {e}")))?,
-      _ => ferridriver::heap::LeakOptions::default(),
+      _ => ferridriver_audits::heap::LeakOptions::default(),
     };
     let report = self.inner.detect_leaks(&before.inner, &opts);
     serde_json::to_value(&report).map_err(|e| napi::Error::from_reason(format!("failed to serialize leak report: {e}")))
@@ -842,7 +844,7 @@ mod tests {
     .unwrap_err();
     assert_eq!(filter_err.status, napi::Status::InvalidArg);
 
-    let query_err = ferridriver::heap::ObjectQuery::try_from(HeapQueryOptions {
+    let query_err = ferridriver_audits::heap::ObjectQuery::try_from(HeapQueryOptions {
       min_retained_size: Some(-1),
       ..Default::default()
     })

@@ -1,22 +1,23 @@
 //! `ferridriver audit` — Lighthouse-style page auditing, CI quality budgets,
 //! and offline Chrome trace / V8 heap snapshot analysis.
 
+use ferridriver_audits::PageAudits as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use ferridriver::accessibility::AccessibilityReport;
-use ferridriver::audit::{
-  AuditCategorySelection, AuditOptions, BLINK_SELECTOR_STATS_CATEGORY, UnifiedAuditReport, preset_device_scale_factor,
-  preset_viewport,
-};
 use ferridriver::coverage::{CoverageRange, CssCoverageEntry, JsCoverageEntry};
-use ferridriver::ferridriver_audits::{AuditBudget, AuditMetrics, AuditScores, PageQualityReport};
-use ferridriver::ferridriver_perf::{self, AnalyzeOptions, CoverageData, CoverageEntrySummary, ScoringPreset};
-use ferridriver::heap::{HeapSnapshot, LeakOptions};
 use ferridriver::options::{
   BrowserContextOptions, BrowserKind, BrowserSelection, LaunchOptions, StorageStateInput, ViewportOption,
 };
+use ferridriver_audits::audit::{
+  AuditCategorySelection, AuditOptions, BLINK_SELECTOR_STATS_CATEGORY, UnifiedAuditReport, preset_device_scale_factor,
+  preset_viewport,
+};
+use ferridriver_audits::heap::{HeapSnapshot, LeakOptions};
+use ferridriver_audits::{AuditBudget, AuditMetrics, AuditScores, PageQualityReport};
 use ferridriver_config::FerridriverConfig;
+use ferridriver_perf::{self, AnalyzeOptions, CoverageData, CoverageEntrySummary, ScoringPreset};
 use ferridriver_session::{ScriptKind, ScriptRequest};
 use serde::Deserialize;
 
@@ -550,7 +551,7 @@ fn session_quality_only(want_best_practices: bool, want_seo: bool) -> Vec<&'stat
   if want_best_practices == want_seo {
     return Vec::new();
   }
-  ferridriver::ferridriver_audits::AUDIT_IDS
+  ferridriver_audits::AUDIT_IDS
     .iter()
     .copied()
     .filter(|id| {

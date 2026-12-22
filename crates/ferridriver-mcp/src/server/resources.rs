@@ -311,7 +311,7 @@ impl McpServer {
   }
 
   /// Read `browser://session/{session}/annotations` directly from the in-memory
-  /// per-session [`ferridriver::annotate::AnnotationStore`] with zero browser launch.
+  /// per-session [`ferridriver_annotate::AnnotationStore`] with zero browser launch.
   fn read_annotations_resource(&self, context_name: &str, uri: &str) -> ReadResourceResult {
     let store = self.annotation_store(context_name);
     let mut batches = store.list();

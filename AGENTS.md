@@ -17,6 +17,9 @@ a thin translator:
   `expect` polling and `TestAnnotation` live there.
 - `ferridriver-config` owns the config schema. Keys are camelCase on the wire,
   consumed Rust-side only.
+- `ferridriver-audits` and `ferridriver-annotate` are built on core and add their methods
+  to `Page` through a trait (`PageAudits`, `PageAnnotations`). Core never depends on
+  them; what they need from a page goes through `ferridriver::extension`.
 - The JS runtime (QuickJS event loop, Node and web standard library, sandbox,
   `fetch`, rolldown-to-bytecode) is the separate
   [ferrijs](https://github.com/salamaashoush/ferrijs) repository, consumed by
@@ -117,7 +120,8 @@ landed and what is still missing.
 Edit the source, then regenerate:
 
 - `crates/ferridriver/src/injected/dist/*.min.js` from `injected/*.ts`:
-  `bun crates/ferridriver/src/injected/build.ts`.
+  `bun crates/ferridriver/src/injected/build.ts`. The annotation HUD is built the same
+  way in `crates/ferridriver-annotate/src/injected/`.
 - `site/docs/contributing.md` and `site/docs/changelog.md` from the root
   `CONTRIBUTING.md` and `CHANGELOG.md`: `node site/scripts/sync-root-docs.mjs`.
 - `CHANGELOG.md` from Conventional Commits, by git-cliff at release.

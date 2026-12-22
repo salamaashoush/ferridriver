@@ -54,7 +54,7 @@ pub enum AnnotationBatchState {
   Pending,
   /// Read / claimed by an agent.
   Acknowledged,
-  /// Closed-loop verified after code edits.
+  /// Closed-loop verification passed. A failed run leaves the batch acknowledged.
   Verified,
   /// Dismissed / archived.
   Dismissed,
@@ -385,6 +385,69 @@ pub struct AnnotationAuthor {
   pub color: Option<String>,
 }
 
+/// An element a pin is about besides its main target.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelatedElement {
+  pub target: PinTarget,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub source: Option<SourceProvenance>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub css: Option<CssProvenance>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub baseline: Option<PinBaseline>,
+}
+
+/// One property the person changed on the live page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinEdit {
+  /// CSS property in kebab case, or `text` for the element's own text.
+  pub property: String,
+  /// Computed value before the change.
+  pub before: String,
+  /// Computed value with the change applied.
+  pub after: String,
+}
+
+/// Where a sent pin stands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinStatus {
+  /// Nobody has settled it.
+  #[default]
+  Open,
+  /// The agent asked something and waits for the person.
+  Question,
+  /// The agent says it is done.
+  Resolved,
+  /// The agent will not do it, and said why.
+  Dismissed,
+}
+
+/// Who wrote a [`PinMessage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageRole {
+  Human,
+  Agent,
+}
+
+/// One message about a sent pin.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinMessage {
+  pub role: MessageRole,
+  pub text: String,
+  /// Person who wrote it, on surfaces that know.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub author: Option<AnnotationAuthor>,
+  pub created_at_ms: u64,
+  /// Whether an agent has been handed this human message.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub delivered: bool,
+}
+
 /// A single human-placed visual annotation pin.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -413,9 +476,37 @@ pub struct Annotation {
   /// `Alt`-passthrough interactions performed immediately prior to dropping this pin.
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub setup_steps: Vec<SetupStep>,
-  /// Optional per-pin clean PNG crop captured immediately on drop (immune to popover dismiss).
+  /// Document URL at drop time. A batch may hold pins from several pages.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub page_url: Option<String>,
+  /// URI of the annotated screenshot showing this pin, set when the pin was dropped
+  /// on another page or scroll position than the batch's `annotated_image_uri`.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub drop_crop_artifact: Option<String>,
+  /// Clean PNG `target.rect` is relative to, set together with `drop_crop_artifact`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub before_clean_path: Option<PathBuf>,
+  /// State at drop time that verification compares against.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub baseline: Option<PinBaseline>,
+  /// Further elements the note is about, for "make these match" kinds of requests.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub related: Vec<RelatedElement>,
+  /// Changes the person tried on the live page and wants made.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub edits: Vec<PinEdit>,
+  /// Screenshot with `edits` applied.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub proposed_image_uri: Option<String>,
+  /// Freehand strokes, as points in the same viewport pixels as `target.rect`.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub strokes: Vec<Vec<(f64, f64)>>,
+  /// Where the pin stands between the person and the agent.
+  #[serde(default)]
+  pub status: PinStatus,
+  /// Messages exchanged about the pin after it was sent.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub thread: Vec<PinMessage>,
   /// Unix epoch milliseconds when the pin was dropped.
   pub created_at_ms: u64,
 }
@@ -544,14 +635,76 @@ impl Default for VerifyOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PinVerifyStatus {
-  /// Pin uniquely re-located and all invariant guardrails passed.
+  /// Pin uniquely re-located, changed since capture (unless it is a question), and no guardrail
+  /// regressed.
   Verified,
+  /// Pin uniquely re-located, but nothing about it changed since capture.
+  Unchanged,
+  /// Something about the pin changed, but not everything it asks for: a tried edit is not
+  /// made, or an element that should be gone is still there.
+  Incomplete,
   /// Pin uniquely re-located, but one or more guardrails regressed.
   Regressed,
   /// Target element is no longer in the DOM (e.g., intentionally removed).
   Removed,
-  /// Fallback re-locator matched more than 1 element; refused to guess.
+  /// The pinned element could not be told apart from others, or the pin could not be compared.
   Ambiguous,
+  /// The pin was dropped on another page than the one being verified, and was not judged.
+  OtherPage,
+}
+
+/// A guardrail that can already be tripped when a pin is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardrailKind {
+  HorizontalOverflow,
+  ElementClipped,
+  ZeroSize,
+  ContrastFailed,
+}
+
+/// What a pin looked like when it was dropped, for telling what the edit changed and which
+/// problems it did not cause.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinBaseline {
+  /// `performance.timeOrigin` of the document, which a reload changes.
+  pub document_origin_ms: f64,
+  pub scroll_x: f64,
+  pub scroll_y: f64,
+  pub viewport_width: f64,
+  pub viewport_height: f64,
+  pub horizontal_overflow: bool,
+  /// Hashes of the console and page error texts the document had already reported.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub known_errors: Vec<u32>,
+  /// `None` when no selector of the pin found it again right after the drop.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub element: Option<ElementBaseline>,
+}
+
+/// Fingerprint of a pinned element. Hashes keep page text out of the batch.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ElementBaseline {
+  /// Text and authored attributes (`href`, `src`, `alt`, `aria-label`, ...).
+  pub identity: u32,
+  /// Identities of the parent's children with the same tag, this element included.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub siblings: Vec<u32>,
+  /// Computed styles that do not depend on the viewport size.
+  pub style: u32,
+  /// Position within the parent, unaffected by scrolling.
+  pub offset_x: f64,
+  pub offset_y: f64,
+  pub width: f64,
+  pub height: f64,
+  /// Whether the pointer was over it, which `:hover` styles depend on.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub hovered: bool,
+  /// Guardrails the element already tripped.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub tripped: Vec<GuardrailKind>,
 }
 
 /// Factual bounding-box change between Before and After.
@@ -575,6 +728,25 @@ pub struct StyleDelta {
   pub after: String,
 }
 
+/// A change to try on the live page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditRequest {
+  /// CSS property in kebab case, or `text`.
+  pub property: String,
+  pub value: String,
+}
+
+/// Whether the page now has the value the person asked for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditCheck {
+  pub property: String,
+  pub wanted: String,
+  pub actual: String,
+  pub met: bool,
+}
+
 /// Invariant regression guardrails evaluated post-settle.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -593,6 +765,10 @@ pub struct GuardrailReport {
   pub post_settle_page_errors: usize,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub mobile_horizontal_overflow: Option<bool>,
+  /// Tripped guardrails that were already tripped at capture. They do not fail the check.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub preexisting: Vec<GuardrailKind>,
+  /// Problems that appeared since capture.
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub issues: Vec<String>,
 }
@@ -601,10 +777,11 @@ impl GuardrailReport {
   /// Returns `true` when zero guardrail regressions were detected.
   #[must_use]
   pub fn passed(&self) -> bool {
-    !self.horizontal_overflow
-      && !self.element_clipped
-      && !self.zero_size
-      && !self.contrast_failed
+    let regressed = |tripped: bool, kind: GuardrailKind| tripped && !self.preexisting.contains(&kind);
+    !regressed(self.horizontal_overflow, GuardrailKind::HorizontalOverflow)
+      && !regressed(self.element_clipped, GuardrailKind::ElementClipped)
+      && !regressed(self.zero_size, GuardrailKind::ZeroSize)
+      && !regressed(self.contrast_failed, GuardrailKind::ContrastFailed)
       && self.post_settle_console_errors == 0
       && self.post_settle_page_errors == 0
       && !self.mobile_horizontal_overflow.unwrap_or(false)
@@ -619,16 +796,35 @@ pub struct PinVerifyResult {
   pub pin_id: String,
   pub number: u32,
   pub status: PinVerifyStatus,
-  /// Strategy that uniquely matched (`"exact_selector"`, `"test_id"`, `"aria"`, `"interactive_locator"`).
+  /// Whether the pinned element (or region) was found again.
+  #[serde(default)]
+  pub relocated: bool,
+  /// Whether its geometry, styles, content or pixels differ from capture. `None` when there was
+  /// nothing to compare.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub changed: Option<bool>,
+  /// Whether no guardrail regressed.
+  #[serde(default)]
+  pub healthy: bool,
+  /// Strategy that uniquely matched (`"exact_selector"`, `"test_id"`, `"aria"`,
+  /// `"interactive_locator"`), `"sibling_content"` when the element moved among its siblings, or
+  /// `"region"`.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub matched_by: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub geometry_delta: Option<GeometryDelta>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub style_deltas: Vec<StyleDelta>,
-  /// Percentage of changed pixels inside the cropped target region (`0.0..=100.0`).
+  /// Percentage of changed pixels around the target, before and after (`0.0..=100.0`). `None` when
+  /// the two screenshots are not comparable.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub pixel_diff_percent: Option<f64>,
+  /// Whether each of the pin's `edits` was made, in the same order.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub edits: Vec<EditCheck>,
+  /// Verdict on each of the pin's `related` elements, in the same order.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub related: Vec<PinVerifyStatus>,
   pub guardrails: GuardrailReport,
 }
 
@@ -668,6 +864,9 @@ pub struct AnnotateDiscoveryDescriptor {
   pub pid: u32,
   pub url: String,
   pub started_at_ms: u64,
+  /// Where the window's process leaves feedback for a server.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub inbox: Option<PathBuf>,
 }
 
 /// Runtime descriptor for a local loopback annotation event bridge (`0600`, `127.0.0.1` only).
@@ -718,6 +917,12 @@ pub struct PinInput {
   /// fills any missing fields.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub target_hint: Option<PinTarget>,
+  /// Points of further elements the note is about.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub related_points: Vec<(f64, f64)>,
+  /// Freehand strokes in viewport CSS pixels, for a region pin.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub strokes: Vec<Vec<(f64, f64)>>,
   /// Optional CSS class hints from the calling surface.
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub classes: Vec<String>,
@@ -747,6 +952,8 @@ impl Default for PinInput {
       rect: None,
       selected_text: None,
       target_hint: None,
+      related_points: Vec::new(),
+      strokes: Vec::new(),
       classes: Vec::new(),
       setup_steps: Vec::new(),
       trusted_human_input: true,
@@ -826,7 +1033,76 @@ pub struct StagedPinView {
   pub preview_label: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub author: Option<AnnotationAuthor>,
+  /// Document URL at drop time.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub page_url: Option<String>,
+  /// Whether `rect` currently falls on the page's viewport. `false` once the target
+  /// is scrolled out, removed, or belongs to another document.
+  #[serde(default = "default_true")]
+  pub visible: bool,
+  /// Frame selector chain of a pin inside an iframe.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub frame_path: Vec<String>,
+  /// Where the further elements the note is about are now.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub related_rects: Vec<ViewportRect>,
+  /// Selectors of those elements, for finding them again in a new document.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub related_selectors: Vec<String>,
+  /// Freehand strokes in viewport pixels, moved along with `rect`.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub strokes: Vec<Vec<(f64, f64)>>,
+  /// Changes tried on the live page.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub edits: Vec<PinEdit>,
   pub created_at_ms: u64,
+}
+
+/// Surface-facing view of a sent batch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SentBatchView {
+  pub id: String,
+  pub state: AnnotationBatchState,
+  pub url: String,
+  pub created_at_ms: u64,
+  pub pins: Vec<SentPinView>,
+}
+
+/// Surface-facing view of a sent pin.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SentPinView {
+  pub pin_id: String,
+  pub number: u32,
+  pub kind: AnnotationKind,
+  pub intent: AnnotationIntent,
+  pub note: String,
+  pub tag: String,
+  /// Where the element is now, while a viewer watches the page. Else where it was.
+  pub rect: ViewportRect,
+  /// `false` once the element is scrolled out of view, gone, or on another page.
+  #[serde(default = "default_true")]
+  pub visible: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub exact_selector: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub frame_path: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub preview_label: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub author: Option<AnnotationAuthor>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub page_url: Option<String>,
+  pub status: PinStatus,
+  /// Outcome of the last verification.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub verified: Option<PinVerifyStatus>,
+  /// What the last verification measured or complained about.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub verified_detail: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub thread: Vec<PinMessage>,
 }
 
 /// Broadcast lifecycle and state-sync events emitted by [`super::hub::AnnotationHub`]
@@ -834,10 +1110,20 @@ pub struct StagedPinView {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AnnotationHubEvent {
+  /// Full state. Replaces whatever the surface held; may arrive at any time.
   Snapshot {
     active_prompt: Option<String>,
+    /// An agent is waiting for a batch, with or without a prompt.
+    #[serde(default)]
+    collecting: bool,
     staged: Vec<StagedPinView>,
     pending_batches: usize,
+    /// Sent batches with their pins' status and messages, newest first.
+    #[serde(default)]
+    sent: Vec<SentBatchView>,
+    /// Timers, animations, and media of the page are held still.
+    #[serde(default)]
+    frozen: bool,
   },
   CollectRequested {
     prompt: Option<String>,
@@ -860,6 +1146,9 @@ pub enum AnnotationHubEvent {
   BatchFinalized {
     batch_id: String,
     pin_count: usize,
+    /// Submitted pins. Staged pins missing here stay staged.
+    #[serde(default)]
+    pin_ids: Vec<String>,
     url: String,
   },
   BatchVerified {

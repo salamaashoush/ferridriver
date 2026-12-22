@@ -6,6 +6,7 @@
 //! SHA-256 comparison — NEVER accepts `FERRIDRIVER_MCP_TOKEN` or any tenant
 //! MCP bearer token.
 
+use ferridriver_annotate::PageAnnotations as _;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,8 +18,12 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
-use ferridriver::annotate::{AnnotationHubEvent, ExternalSurfaceGuard, PinInput, PinPatch};
 use ferridriver::error::FerriError;
+use ferridriver_annotate::{
+  AnnotationAuthor, AnnotationHubEvent, AnnotationStoreEvent, EditRequest, ExternalSurfaceGuard, MessageRole, PinInput,
+  PinPatch, PinReply,
+};
+use futures::future::BoxFuture;
 use serde::Deserialize;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -27,6 +32,12 @@ use crate::server::{McpServer, sess};
 
 /// SSE keepalive comment interval for `GET /annotate/events`.
 const SSE_KEEPALIVE_INTERVAL_SECS: u64 = 15;
+
+/// How long a tab the session does not know yet is waited for.
+const TAB_ADOPTION_GRACE: Duration = Duration::from_secs(2);
+
+/// How often an attached viewer's tab and staged pin positions are checked.
+const SURFACE_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Default timeout passed in `AnnotateOptions` for remote pin staging/submission.
 const REMOTE_ANNOTATE_TIMEOUT_MS: u64 = 120_000;
@@ -43,12 +54,15 @@ struct RemoteAnnotateState {
 #[derive(Debug, Default, Deserialize)]
 struct SessionQuery {
   session: Option<String>,
+  page: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct InspectBody {
   #[serde(default)]
   session: Option<String>,
+  #[serde(default)]
+  page: Option<String>,
   x: f64,
   y: f64,
 }
@@ -57,6 +71,8 @@ struct InspectBody {
 struct StagePinBody {
   #[serde(default)]
   session: Option<String>,
+  #[serde(default)]
+  page: Option<String>,
   pin: PinInput,
 }
 
@@ -64,13 +80,44 @@ struct StagePinBody {
 struct PatchPinBody {
   #[serde(default)]
   session: Option<String>,
+  #[serde(default)]
+  page: Option<String>,
   patch: PinPatch,
+}
+
+#[derive(Debug, Deserialize)]
+struct EditsBody {
+  #[serde(default)]
+  session: Option<String>,
+  #[serde(default)]
+  page: Option<String>,
+  edits: Vec<EditRequest>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReplyBody {
+  #[serde(default)]
+  session: Option<String>,
+  text: String,
+  #[serde(default)]
+  author: Option<AnnotationAuthor>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FreezeBody {
+  #[serde(default)]
+  session: Option<String>,
+  #[serde(default)]
+  page: Option<String>,
+  frozen: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct SubmitBody {
   #[serde(default)]
   session: Option<String>,
+  #[serde(default)]
+  page: Option<String>,
   #[serde(default)]
   pins: Option<Vec<PinInput>>,
 }
@@ -79,6 +126,8 @@ struct SubmitBody {
 struct ClearBody {
   #[serde(default)]
   session: Option<String>,
+  #[serde(default)]
+  page: Option<String>,
 }
 
 /// Build the `/annotate/*` sub-router to merge onto the MCP HTTP `axum::Router`.
@@ -104,6 +153,9 @@ pub(crate) fn router(
       "/annotate/pins/{pin_id}",
       patch(handle_patch_pin).delete(handle_delete_pin),
     )
+    .route("/annotate/pins/{pin_id}/edits", post(handle_edits))
+    .route("/annotate/batches/{batch_id}/pins/{pin_id}/reply", post(handle_reply))
+    .route("/annotate/freeze", post(handle_freeze))
     .route("/annotate/submit", post(handle_submit))
     .route("/annotate/clear", post(handle_clear))
     .route_layer(middleware::from_fn_with_state(state.clone(), require_annotate_auth))
@@ -212,61 +264,178 @@ fn map_ferri_error(server: &McpServer, err: &FerriError) -> Response {
   json_error(server, status, err)
 }
 
-async fn resolve_page_for_remote(server: &McpServer, session: &str) -> Result<Arc<ferridriver::Page>, Response> {
-  if let Some(page) = server.existing_page(session).await {
-    return Ok(page);
-  }
-  let _guard = server.session_guard(session).await;
-  Box::pin(server.page(session))
-    .await
-    .map_err(|err| json_error(server, StatusCode::SERVICE_UNAVAILABLE, err.message))
+/// The page a request acts on: the tab named by `target`, else the session's active one.
+///
+/// Boxed because opening a page is a deep future: every route would prove it `Send` anew,
+/// which overflows the compiler.
+fn resolve_page_for_remote<'a>(
+  server: &'a McpServer,
+  session: &'a str,
+  target: Option<&'a str>,
+) -> BoxFuture<'a, Result<Arc<ferridriver::Page>, Response>> {
+  Box::pin(async move {
+    if let Some(page) = open_page(server, session, target).await {
+      return Ok(page);
+    }
+    // A viewer may arrive before the agent's first tool call connects the browser.
+    let active = if let Some(page) = server.existing_page(session).await {
+      page
+    } else {
+      let _guard = server.session_guard(session).await;
+      Box::pin(server.page(session))
+        .await
+        .map_err(|err| json_error(server, StatusCode::SERVICE_UNAVAILABLE, err.message))?
+    };
+    let Some(target) = target else {
+      return Ok(active);
+    };
+    // The viewer watches the browser itself and learns of a tab before the session does.
+    let deadline = tokio::time::Instant::now() + TAB_ADOPTION_GRACE;
+    loop {
+      if let Some(page) = server.page_by_target(session, target).await {
+        return Ok(page);
+      }
+      if tokio::time::Instant::now() >= deadline {
+        return Err(json_error(
+          server,
+          StatusCode::NOT_FOUND,
+          format!("no open page with target id `{target}`"),
+        ));
+      }
+      tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+  })
 }
 
+/// Like [`resolve_page_for_remote`], but never opens a page.
+async fn open_page(server: &McpServer, session: &str, target: Option<&str>) -> Option<Arc<ferridriver::Page>> {
+  match target {
+    Some(target) => server.page_by_target(session, target).await,
+    None => server.existing_page(session).await,
+  }
+}
+
+/// One attached viewer. Without a pinned `target` it follows the session's active tab.
 struct SseStreamState {
+  server: McpServer,
+  session: String,
+  target: Option<String>,
+  page: Arc<ferridriver::Page>,
   _guard: ExternalSurfaceGuard,
   pending_snapshot: Option<AnnotationHubEvent>,
   rx: broadcast::Receiver<AnnotationHubEvent>,
+  store_rx: broadcast::Receiver<AnnotationStoreEvent>,
+  refresh: tokio::time::Interval,
   shutdown: CancellationToken,
+}
+
+impl SseStreamState {
+  async fn attach(
+    server: McpServer,
+    session: String,
+    target: Option<String>,
+    page: Arc<ferridriver::Page>,
+    shutdown: CancellationToken,
+  ) -> Self {
+    let store = server.annotation_store(&session);
+    page.set_annotation_store(Arc::clone(&store)).await;
+    let (guard, snapshot, rx) = page.attach_annotation_surface().await;
+    let mut refresh = tokio::time::interval(SURFACE_REFRESH_INTERVAL);
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    Self {
+      server,
+      session,
+      target,
+      page,
+      _guard: guard,
+      pending_snapshot: Some(snapshot),
+      rx,
+      store_rx: store.subscribe(),
+      refresh,
+      shutdown,
+    }
+  }
+
+  fn frame(&self, event: &AnnotationHubEvent) -> Event {
+    let mut value = serde_json::to_value(event).unwrap_or(serde_json::Value::Null);
+    self.server.redact_json(&mut value);
+    Event::default().data(value.to_string())
+  }
+
+  async fn snapshot(&self) -> AnnotationHubEvent {
+    self.page.annotation_hub().await.snapshot()
+  }
+
+  /// Follow the active tab and re-measure the pins.
+  async fn tick(&mut self) {
+    if self.target.is_none()
+      && let Some(active) = self.server.existing_page(&self.session).await
+      && !active.inner().same_backend_page(self.page.inner())
+    {
+      *self = Self::attach(
+        self.server.clone(),
+        self.session.clone(),
+        None,
+        active,
+        self.shutdown.clone(),
+      )
+      .await;
+      return;
+    }
+    let hub = self.page.annotation_hub().await;
+    hub.refresh_pins(&self.page).await;
+  }
+
+  async fn next(mut self) -> Option<(Result<Event, Infallible>, Self)> {
+    loop {
+      if let Some(snapshot) = self.pending_snapshot.take() {
+        return Some((Ok(self.frame(&snapshot)), self));
+      }
+      let event = tokio::select! {
+        biased;
+        () = self.shutdown.cancelled() => return None,
+        received = self.rx.recv() => match received {
+          Ok(event) => event,
+          // Skipped events cannot be replayed, but the state they led to can.
+          Err(broadcast::error::RecvError::Lagged(_)) => self.snapshot().await,
+          Err(broadcast::error::RecvError::Closed) => return None,
+        },
+        changed = self.store_rx.recv() => match changed {
+          Ok(AnnotationStoreEvent::Submitted(_)) => continue,
+          // The agent may be waiting on another tab than the one watched here.
+          Ok(
+            AnnotationStoreEvent::StateChanged { .. }
+            | AnnotationStoreEvent::ThreadChanged { .. }
+            | AnnotationStoreEvent::DraftsArrived
+            | AnnotationStoreEvent::CollectChanged,
+          )
+          | Err(broadcast::error::RecvError::Lagged(_)) => {
+            self.snapshot().await
+          },
+          Err(broadcast::error::RecvError::Closed) => return None,
+        },
+        _ = self.refresh.tick() => {
+          if self.target.is_some() && self.page.is_closed() {
+            return None;
+          }
+          self.tick().await;
+          continue;
+        },
+      };
+      return Some((Ok(self.frame(&event)), self));
+    }
+  }
 }
 
 async fn handle_events(State(state): State<RemoteAnnotateState>, Query(query): Query<SessionQuery>) -> Response {
   let session = sess(query.session.as_ref()).to_string();
-  let page = match resolve_page_for_remote(&state.server, &session).await {
+  let page = match resolve_page_for_remote(&state.server, &session, query.page.as_deref()).await {
     Ok(p) => p,
     Err(resp) => return resp,
   };
-  page.set_annotation_store(state.server.annotation_store(&session)).await;
+  let viewer = SseStreamState::attach(state.server, session, query.page, page, state.shutdown).await;
 
-  let (guard, snapshot, rx) = page.attach_annotation_surface().await;
-  let stream_state = SseStreamState {
-    _guard: guard,
-    pending_snapshot: Some(snapshot),
-    rx,
-    shutdown: state.shutdown.clone(),
-  };
-
-  let stream = futures::stream::unfold(stream_state, |mut st| async move {
-    if let Some(snap) = st.pending_snapshot.take() {
-      let data = serde_json::to_string(&snap).unwrap_or_default();
-      return Some((Ok::<Event, Infallible>(Event::default().data(data)), st));
-    }
-    loop {
-      tokio::select! {
-        biased;
-        () = st.shutdown.cancelled() => return None,
-        recv = st.rx.recv() => match recv {
-          Ok(ev) => {
-            let data = serde_json::to_string(&ev).unwrap_or_default();
-            return Some((Ok::<Event, Infallible>(Event::default().data(data)), st));
-          },
-          Err(broadcast::error::RecvError::Lagged(_)) => {},
-          Err(broadcast::error::RecvError::Closed) => return None,
-        },
-      }
-    }
-  });
-
-  Sse::new(stream)
+  Sse::new(futures::stream::unfold(viewer, SseStreamState::next))
     .keep_alive(
       KeepAlive::new()
         .interval(Duration::from_secs(SSE_KEEPALIVE_INTERVAL_SECS))
@@ -277,7 +446,7 @@ async fn handle_events(State(state): State<RemoteAnnotateState>, Query(query): Q
 
 async fn handle_inspect(State(state): State<RemoteAnnotateState>, Json(body): Json<InspectBody>) -> Response {
   let session = sess(body.session.as_ref()).to_string();
-  let page = match resolve_page_for_remote(&state.server, &session).await {
+  let page = match resolve_page_for_remote(&state.server, &session, body.page.as_deref()).await {
     Ok(p) => p,
     Err(resp) => return resp,
   };
@@ -294,14 +463,15 @@ async fn handle_inspect(State(state): State<RemoteAnnotateState>, Json(body): Js
 
 async fn handle_stage_pin(State(state): State<RemoteAnnotateState>, Json(mut body): Json<StagePinBody>) -> Response {
   let session = sess(body.session.as_ref()).to_string();
-  let page = match resolve_page_for_remote(&state.server, &session).await {
+  let page = match resolve_page_for_remote(&state.server, &session, body.page.as_deref()).await {
     Ok(p) => p,
     Err(resp) => return resp,
   };
 
   body.pin.trusted_human_input = true;
   let opts = state.server.build_annotate_options(None, REMOTE_ANNOTATE_TIMEOUT_MS);
-  match Box::pin(page.stage_annotation_pin(body.pin, &opts)).await {
+  let staging: BoxFuture<'_, _> = Box::pin(page.stage_annotation_pin(body.pin, &opts));
+  match staging.await {
     Ok(view) => {
       let mut val = serde_json::to_value(&view).unwrap_or(serde_json::Value::Null);
       state.server.redact_json(&mut val);
@@ -317,7 +487,7 @@ async fn handle_patch_pin(
   Json(body): Json<PatchPinBody>,
 ) -> Response {
   let session = sess(body.session.as_ref()).to_string();
-  let page = match resolve_page_for_remote(&state.server, &session).await {
+  let page = match resolve_page_for_remote(&state.server, &session, body.page.as_deref()).await {
     Ok(p) => p,
     Err(resp) => return resp,
   };
@@ -332,16 +502,75 @@ async fn handle_patch_pin(
   }
 }
 
+/// Answer with `result` as JSON, secrets taken out.
+fn json_result(server: &McpServer, result: Result<impl serde::Serialize, FerriError>) -> Response {
+  match result {
+    Ok(value) => {
+      let mut value = serde_json::to_value(&value).unwrap_or(serde_json::Value::Null);
+      server.redact_json(&mut value);
+      (StatusCode::OK, Json(value)).into_response()
+    },
+    Err(err) => map_ferri_error(server, &err),
+  }
+}
+
+async fn handle_edits(
+  State(state): State<RemoteAnnotateState>,
+  Path(pin_id): Path<String>,
+  Json(body): Json<EditsBody>,
+) -> Response {
+  let session = sess(body.session.as_ref()).to_string();
+  let page = match resolve_page_for_remote(&state.server, &session, body.page.as_deref()).await {
+    Ok(p) => p,
+    Err(resp) => return resp,
+  };
+  let trying: BoxFuture<'_, _> = Box::pin(page.try_annotation_edits(&pin_id, body.edits));
+  json_result(&state.server, trying.await)
+}
+
+async fn handle_reply(
+  State(state): State<RemoteAnnotateState>,
+  Path((batch_id, pin_id)): Path<(String, String)>,
+  Json(body): Json<ReplyBody>,
+) -> Response {
+  let session = sess(body.session.as_ref()).to_string();
+  let store = state.server.annotation_store(&session);
+  let posted = store.post_message(&batch_id, &pin_id, MessageRole::Human, &body.text, body.author, None);
+  if let Ok(ref pin) = posted {
+    let reply = PinReply {
+      batch_id,
+      pin: pin.clone(),
+    };
+    state.server.publish_annotation_reply(&session, &reply);
+  }
+  json_result(
+    &state.server,
+    posted.map(|pin| ferridriver_annotate::sent_pin_view(&pin, None)),
+  )
+}
+
+async fn handle_freeze(State(state): State<RemoteAnnotateState>, Json(body): Json<FreezeBody>) -> Response {
+  let session = sess(body.session.as_ref()).to_string();
+  let page = match resolve_page_for_remote(&state.server, &session, body.page.as_deref()).await {
+    Ok(p) => p,
+    Err(resp) => return resp,
+  };
+  let frozen = page.set_annotation_freeze(body.frozen).await;
+  json_result(
+    &state.server,
+    frozen.map(|()| serde_json::json!({ "frozen": body.frozen })),
+  )
+}
+
 async fn handle_delete_pin(
   State(state): State<RemoteAnnotateState>,
   Path(pin_id): Path<String>,
   Query(query): Query<SessionQuery>,
 ) -> Response {
   let session = sess(query.session.as_ref()).to_string();
-  let deleted = if let Some(page) = state.server.existing_page(&session).await {
-    page.delete_staged_annotation_pin(&pin_id).await
-  } else {
-    false
+  let deleted = match open_page(&state.server, &session, query.page.as_deref()).await {
+    Some(page) => page.delete_staged_annotation_pin(&pin_id).await,
+    None => false,
   };
 
   (StatusCode::OK, Json(serde_json::json!({ "deleted": deleted }))).into_response()
@@ -350,23 +579,23 @@ async fn handle_delete_pin(
 async fn handle_submit(State(state): State<RemoteAnnotateState>, body: Option<Json<SubmitBody>>) -> Response {
   let payload = body.map_or_default(|Json(b)| b);
   let session = sess(payload.session.as_ref()).to_string();
-  let page = match resolve_page_for_remote(&state.server, &session).await {
+  let page = match resolve_page_for_remote(&state.server, &session, payload.page.as_deref()).await {
     Ok(p) => p,
     Err(resp) => return resp,
   };
   page.set_annotation_store(state.server.annotation_store(&session)).await;
 
   let opts = state.server.build_annotate_options(None, REMOTE_ANNOTATE_TIMEOUT_MS);
-  let submit_res = if let Some(mut pins) = payload.pins {
+  let submitting: BoxFuture<'_, _> = if let Some(mut pins) = payload.pins {
     for pin in &mut pins {
       pin.trusted_human_input = true;
     }
-    Box::pin(page.submit_annotations(pins, &opts)).await
+    Box::pin(page.submit_annotations(pins, &opts))
   } else {
-    Box::pin(page.submit_staged_annotations(&opts)).await
+    Box::pin(page.submit_staged_annotations(&opts))
   };
 
-  match submit_res {
+  match submitting.await {
     Ok(mut batch) => {
       state.server.publish_annotation_batch(&session, &batch);
       if state.server.config.remote_artifacts() {
@@ -385,9 +614,10 @@ async fn handle_clear(
   Query(query): Query<SessionQuery>,
   body: Option<Json<ClearBody>>,
 ) -> Response {
-  let body_session = body.and_then(|Json(b)| b.session);
-  let session = sess(body_session.as_ref().or(query.session.as_ref())).to_string();
-  if let Some(page) = state.server.existing_page(&session).await {
+  let body = body.map_or_default(|Json(b)| b);
+  let session = sess(body.session.as_ref().or(query.session.as_ref())).to_string();
+  let target = body.page.or(query.page);
+  if let Some(page) = open_page(&state.server, &session, target.as_deref()).await {
     page.clear_staged_annotations().await;
   }
 

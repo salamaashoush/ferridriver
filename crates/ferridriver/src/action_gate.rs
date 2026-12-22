@@ -207,7 +207,7 @@ pub fn request_from_intercepted(request: &InterceptedRequest) -> ActionGateReque
   }
 }
 
-/// Build an internal pre-route guard ([`RouteScope::InternalGuard`]) that
+/// Build an internal pre-route guard ([`crate::route::RouteScope::InternalGuard`]) that
 /// enforces `gate` on every outbound mutating HTTP request / form submission.
 ///
 /// Safe HTTP methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`) pass through with zero

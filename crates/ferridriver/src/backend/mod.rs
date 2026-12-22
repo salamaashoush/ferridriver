@@ -16,7 +16,7 @@ mod binding;
 pub mod cdp;
 mod media;
 mod popups;
-mod shared_page;
+pub(crate) mod shared_page;
 mod types;
 pub mod w3c_input;
 pub mod webdriver;

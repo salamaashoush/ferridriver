@@ -8,6 +8,8 @@ export function ok(response) {
   return response;
 }
 export function payload(response) {
+  const structured = response.result?.structuredContent;
+  if (structured?.status !== undefined) return structured;
   for (const block of response.result?.content ?? []) {
     if (block.type !== 'text') continue;
     try {

@@ -30,11 +30,14 @@ ferridriver-config = { workspace = true, features = ["yaml"] }
 ferridriver-test = { workspace = true, features = ["full"] }
 ferridriver-bdd = { workspace = true }
 ferridriver-testjs = { workspace = true }
-ferridriver-session = { workspace = true }
+ferridriver-session = { workspace = true, features = ["annotate"] }
 ferridriver-viewer = { workspace = true }
 ferridriver-types = { workspace = true }
 ferridriver-codegen = { workspace = true }
 ferridriver = { workspace = true }
+ferridriver-annotate = { workspace = true }
+ferridriver-audits = { workspace = true }
+ferridriver-perf = { workspace = true }
 axum = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true }

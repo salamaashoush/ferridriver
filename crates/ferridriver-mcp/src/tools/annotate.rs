@@ -5,19 +5,20 @@
 //! strict sandbox / `--no-annotate` sessions keep a 14-tool schema while
 //! standard mode advertises 15 tools (static per startup, never mutated mid-session).
 
+use ferridriver_annotate::PageAnnotations as _;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use base64::Engine as _;
-use ferridriver::annotate::{
-  AnnotationBatch, AnnotationBatchState, CollectSession, PinVerifyStatus, RemoteCollectGuard, VerifyOptions,
-  VerifyReport,
-};
 use ferridriver::options::BrowserKind;
 use ferridriver::state::LaunchInstanceRequest;
+use ferridriver_annotate::{
+  Annotation, AnnotationBatch, AnnotationBatchState, AnnotationStore, CollectSession, Feedback, MessageRole, PinStatus,
+  PinVerifyStatus, VerifyOptions, VerifyReport,
+};
 use rmcp::{
   ErrorData, RoleServer,
   model::{CallToolResult, ContentBlock, ProgressToken, Resource, Tool, ToolAnnotations},
@@ -28,15 +29,19 @@ use tokio_util::sync::CancellationToken;
 
 use crate::params::SessionParam;
 use crate::server::{AnnotationMode, McpServer, sess};
-use crate::tools::diagnostics::format_annotation_batch_for_mcp;
+use crate::tools::diagnostics::{format_annotation_batch_for_mcp, format_annotation_reply};
 
 /// Wire name of the interactive annotation tool.
 pub const ANNOTATE_TOOL_NAME: &str = "annotate";
 
+/// Inline screenshots returned besides the batch's main one. The rest are links only.
+const MAX_EXTRA_IMAGES: usize = 3;
+
 const DEFAULT_COLLECT_TIMEOUT_MS: u64 = 120_000;
 const MIN_COLLECT_TIMEOUT_MS: u64 = 5_000;
 const MAX_COLLECT_TIMEOUT_MS: u64 = 300_000;
-const HEARTBEAT_INTERVAL_SECS: u64 = 5;
+const HEARTBEAT_INTERVAL_SECS_U32: u32 = 5;
+const HEARTBEAT_INTERVAL_SECS: u64 = HEARTBEAT_INTERVAL_SECS_U32 as u64;
 
 // Workflow actions supported by the `annotate` tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
@@ -52,6 +57,14 @@ pub enum AnnotateAction {
   Verify,
   // Dismiss one batch (`batch_id`) or clear all queued batches for the session.
   Clear,
+  // Tell the person something about a pin.
+  Reply,
+  // Ask the person about a pin and wait for the answer.
+  Ask,
+  // Mark a pin done, saying what was changed.
+  Resolve,
+  // Turn a pin down, saying why.
+  Decline,
 }
 
 // Input parameters for the interactive `annotate` MCP tool.
@@ -68,10 +81,16 @@ pub struct AnnotateToolParams {
   #[schemars(description = "Optional banner prompt shown in the HUD during collect/enable.")]
   #[serde(default)]
   pub prompt: Option<String>,
-  #[schemars(description = "Batch ID for verify (defaults to latest) or clear (omitting clears all).")]
+  #[schemars(description = "Pin number or ID for reply/ask/resolve/decline.")]
+  #[serde(default)]
+  pub pin: Option<String>,
+  #[schemars(description = "Text shown to the person on the pin, for reply/ask/resolve/decline.")]
+  #[serde(default)]
+  pub message: Option<String>,
+  #[schemars(description = "Batch ID (default: latest). Clear without one clears all.")]
   #[serde(default)]
   pub batch_id: Option<String>,
-  #[schemars(description = "Timeout in ms for collect (5000..=300000, default: 120000).")]
+  #[schemars(description = "Timeout in ms for collect/ask (5000..=300000, default: 120000).")]
   #[serde(default)]
   pub timeout_ms: Option<u64>,
   #[schemars(description = "For verify: also check 390x844 mobile horizontal overflow.")]
@@ -90,9 +109,9 @@ pub(crate) fn annotate_tool_definition() -> Tool {
   let schema = rmcp::handler::server::common::schema_for_type::<AnnotateToolParams>();
   Tool::new(
     ANNOTATE_TOOL_NAME,
-    "Interactive live visual UI annotation on Chromium (headed HUD or remote surface): collect human pins (`collect`), \
-     toggle floating HUD (`enable`/`disable`), verify edits with Before/After diffs (`verify`), \
-     or clear queued batches (`clear`).",
+    "Visual UI feedback from a person on a live Chromium page. `collect` waits for pins or replies; `enable`/`disable` \
+     toggle the HUD. For each pin: fix it, `verify`, then `resolve` with what changed; `ask` when unclear, \
+     `decline` with a reason. Then `collect` again until the person is done. `clear` drops batches.",
     schema,
   )
   .with_title("Live Visual UI Annotation")
@@ -127,18 +146,17 @@ fn pin_verify_status_label(status: PinVerifyStatus) -> &'static str {
   match status {
     PinVerifyStatus::Verified => "verified",
     PinVerifyStatus::Regressed => "regressed",
+    PinVerifyStatus::Incomplete => "incomplete",
     PinVerifyStatus::Removed => "removed",
     PinVerifyStatus::Ambiguous => "ambiguous",
+    PinVerifyStatus::Unchanged => "unchanged",
+    PinVerifyStatus::OtherPage => "other_page",
   }
 }
 
 fn format_verify_report_markdown(report: &VerifyReport) -> String {
   let mut out = String::with_capacity(1024);
-  let verdict = if report.passed {
-    "PASSED"
-  } else {
-    "REGRESSIONS DETECTED"
-  };
+  let verdict = if report.passed { "PASSED" } else { "NOT PASSED" };
   let _ = writeln!(out, "# Visual Verification `{}` — {verdict}", report.batch_id);
   if let Some(ref uri) = report.before_after_uri {
     let _ = writeln!(out, "- Before | After composite: `{uri}`");
@@ -185,6 +203,19 @@ fn format_verify_report_markdown(report: &VerifyReport) -> String {
     if let Some(pct) = pin.pixel_diff_percent {
       let _ = writeln!(out, "- Pixel diff: {pct:.2}%");
     }
+    for edit in &pin.edits {
+      let _ = writeln!(
+        out,
+        "- Requested `{}`: wanted `{}`, is `{}` ({})",
+        edit.property,
+        edit.wanted,
+        edit.actual,
+        if edit.met { "met" } else { "NOT met" }
+      );
+    }
+    for (index, status) in pin.related.iter().enumerate() {
+      let _ = writeln!(out, "- Element {}: {}", index + 2, pin_verify_status_label(*status));
+    }
     if !pin.style_deltas.is_empty() {
       let deltas: Vec<String> = pin
         .style_deltas
@@ -216,21 +247,13 @@ enum AnnotateSurfaceTarget {
   Local,
 }
 
-enum CollectPhase1 {
-  ImmediateBatch(Box<AnnotationBatch>),
-  RemoteWait {
-    rx: tokio::sync::broadcast::Receiver<AnnotationBatch>,
-    pin_count: Arc<AtomicUsize>,
-    collect_guard: RemoteCollectGuard,
-  },
-  AttachModeB {
-    rx: tokio::sync::broadcast::Receiver<AnnotationBatch>,
-    pin_count: Arc<AtomicUsize>,
-  },
-  StartModeA {
-    page: Arc<ferridriver::Page>,
-    collect_session: Box<CollectSession>,
-  },
+/// What a person already sent: new batches first, then messages about earlier ones.
+fn waiting_feedback(store: &AnnotationStore) -> Option<Feedback> {
+  store.collect_inbox();
+  if let Some(batch) = store.claim(None) {
+    return Some(Feedback::Batch(Box::new(batch)));
+  }
+  store.take_reply().map(|reply| Feedback::Reply(Box::new(reply)))
 }
 
 impl McpServer {
@@ -326,11 +349,16 @@ impl McpServer {
     }
 
     if live_info.is_none()
-      && let Some(desc) = ferridriver::annotate::read_live_discovery_descriptor()
+      && let Some(desc) = ferridriver_annotate::read_live_discovery_descriptor()
     {
       match self.state.connect_to_url(&instance_name, &desc.ws_endpoint).await {
         Ok(_) => {
           self.invalidate_instance(&instance_name).await;
+          if let Some(inbox) = desc.inbox.clone() {
+            self
+              .state
+              .read_annotation_inbox(&ferridriver_annotate::Inbox::at(inbox));
+          }
           tracing::info!(
             session = %session,
             instance = %instance_name,
@@ -382,6 +410,8 @@ impl McpServer {
       AnnotateAction::Disable => Box::pin(self.annotate_disable(p)).await,
       AnnotateAction::Verify => Box::pin(self.annotate_verify(p)).await,
       AnnotateAction::Clear => Ok(self.annotate_clear(&p)?),
+      AnnotateAction::Reply | AnnotateAction::Resolve | AnnotateAction::Decline => Ok(self.annotate_message(&p)?),
+      AnnotateAction::Ask => Box::pin(self.annotate_ask(p, peer, progress_token, ct)).await,
     }
   }
 
@@ -404,97 +434,46 @@ impl McpServer {
     if let Some(ref uri) = batch.before_clean_uri {
       blocks.push(resource_link_for_artifact(uri, batch.before_clean_path.as_deref()).await);
     }
+    let proposed = batch.pins.iter().find_map(|pin| pin.proposed_image_uri.as_deref());
+    if let Some(uri) = proposed {
+      let path = batch
+        .before_clean_path
+        .as_deref()
+        .map(|path| path.with_file_name("proposed.png"));
+      if let Some(ref path) = path
+        && let Some((img_block, _)) = read_image_block(path).await
+      {
+        blocks.push(img_block);
+      }
+      blocks.push(resource_link_for_artifact(uri, path.as_deref()).await);
+    }
+    // Pins dropped on another page or scroll position have a screenshot of their own.
+    let mut shown: Vec<&str> = Vec::new();
+    for pin in &batch.pins {
+      let Some(uri) = pin.drop_crop_artifact.as_deref().filter(|uri| !shown.contains(uri)) else {
+        continue;
+      };
+      shown.push(uri);
+      let path = uri
+        .rsplit('/')
+        .next()
+        .and_then(|name| Some(pin.before_clean_path.as_deref()?.with_file_name(name)));
+      if shown.len() <= MAX_EXTRA_IMAGES
+        && let Some(ref path) = path
+        && let Some((img_block, _)) = read_image_block(path).await
+      {
+        blocks.push(img_block);
+      }
+      blocks.push(resource_link_for_artifact(uri, path.as_deref()).await);
+    }
 
     CallToolResult::success(blocks)
   }
 
-  /// Wait for the next submitted batch from a hub broadcast receiver (either an
-  /// active Mode B HUD or a remote viewer surface) with zero session locks held.
+  /// Mode A: wait for the person's batch, in this page's HUD or on a remote surface.
   ///
-  /// When `_collect_guard` is `Some`, dropping this future on submit, timeout, or
-  /// cancellation synchronously emits [`ferridriver::annotate::AnnotationHubEvent::CollectEnded`].
-  #[expect(
-    clippy::too_many_arguments,
-    reason = "shares lock-free broadcast wait + progress heartbeat logic across Mode B and Remote collect"
-  )]
-  async fn wait_hub_batch_collect(
-    &self,
-    session: &str,
-    mut rx: tokio::sync::broadcast::Receiver<AnnotationBatch>,
-    pin_count: Arc<AtomicUsize>,
-    _collect_guard: Option<RemoteCollectGuard>,
-    initial_progress_msg: &str,
-    timeout_ms: u64,
-    peer: &Peer<RoleServer>,
-    progress_token: Option<&ProgressToken>,
-    ct: &CancellationToken,
-  ) -> Result<CallToolResult, ErrorData> {
-    let initial_pins = pin_count.load(Ordering::Relaxed);
-    Self::emit_progress(
-      peer,
-      progress_token,
-      f64::from(u32::try_from(initial_pins).unwrap_or(u32::MAX)),
-      None,
-      initial_progress_msg,
-    )
-    .await;
-
-    let mut deadline = std::pin::pin!(tokio::time::sleep(Duration::from_millis(timeout_ms)));
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
-    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    heartbeat.reset();
-    let mut ticks: u64 = 0;
-
-    let mut batch = loop {
-      tokio::select! {
-        biased;
-        () = ct.cancelled() => {
-          return Err(Self::err("annotation collect cancelled"));
-        },
-        () = &mut deadline => {
-          return Err(Self::err(format!(
-            "timed out after {timeout_ms}ms waiting for visual annotations"
-          )));
-        },
-        recv = rx.recv() => match recv {
-          Ok(batch) => break batch,
-          Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-            if let Some(pending_batch) = self.annotation_store(session).latest_pending() {
-              break pending_batch;
-            }
-          },
-          Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-            return Err(Self::err("annotation surface closed before a batch was submitted"));
-          },
-        },
-        _ = heartbeat.tick() => {
-          ticks = ticks.saturating_add(1);
-          let staged = pin_count.load(Ordering::Relaxed);
-          let elapsed_secs = ticks.saturating_mul(HEARTBEAT_INTERVAL_SECS);
-          let msg = format!("Waiting for visual annotations ({staged} pin(s) staged, {elapsed_secs}s elapsed)...");
-          Self::emit_progress(
-            peer,
-            progress_token,
-            f64::from(u32::try_from(staged).unwrap_or(u32::MAX)),
-            None,
-            &msg,
-          )
-          .await;
-        },
-      }
-    };
-
-    let store = self.annotation_store(session);
-    store.mark_acknowledged(&batch.id);
-    batch.state = AnnotationBatchState::Acknowledged;
-    self.publish_resource_updated(&format!("browser://session/{session}/annotations"));
-
-    Ok(self.render_annotation_batch_result(&batch).await)
-  }
-
-  /// Mode A, seamless Mode B attach, and Remote hub collect: 3-phase lock-free
-  /// collection so waiting for human input NEVER blocks other MCP tools or holds
-  /// `session_guard`.
+  /// `session_guard` is held only while the request is set up, so waiting for a person
+  /// never blocks other tools.
   async fn annotate_collect(
     &self,
     p: AnnotateToolParams,
@@ -507,10 +486,9 @@ impl McpServer {
       .timeout_ms
       .unwrap_or(DEFAULT_COLLECT_TIMEOUT_MS)
       .clamp(MIN_COLLECT_TIMEOUT_MS, MAX_COLLECT_TIMEOUT_MS);
+    let store = self.annotation_store(&s);
 
-    // Phase 1 (briefly holds session_guard): ensure session readiness, resolve page,
-    // optionally navigate, then choose Remote wait, Mode B attach, or Mode A HUD.
-    let phase1 = {
+    let (waiting, message) = {
       let _guard = self.session_guard(&s).await;
       let target = self
         .ensure_ready_for_annotate(&s, p.url.as_deref(), p.launch_headed.unwrap_or(true))
@@ -520,151 +498,209 @@ impl McpServer {
         page.goto(target_url).await.map_err(Self::err)?;
       }
       let hub = page.annotation_hub().await;
-      if target == AnnotateSurfaceTarget::Remote || hub.has_external_surface() {
-        let store = self.annotation_store(&s);
-        hub.set_store(Arc::clone(&store));
-        let (rx, pin_count) = hub.subscribe_batches();
-        if let Some(mut batch) = store.latest_pending() {
-          store.mark_acknowledged(&batch.id);
-          batch.state = AnnotationBatchState::Acknowledged;
-          self.publish_resource_updated(&format!("browser://session/{s}/annotations"));
-          CollectPhase1::ImmediateBatch(Box::new(batch))
-        } else {
-          let collect_guard = hub.begin_remote_collect(p.prompt.clone(), timeout_ms);
-          CollectPhase1::RemoteWait {
-            rx,
-            pin_count,
-            collect_guard,
-          }
-        }
-      } else if let Some((rx, pin_count)) = page.subscribe_annotation_batches().await {
-        let store = self.annotation_store(&s);
-        if let Some(mut batch) = store.latest_pending() {
-          store.mark_acknowledged(&batch.id);
-          batch.state = AnnotationBatchState::Acknowledged;
-          self.publish_resource_updated(&format!("browser://session/{s}/annotations"));
-          CollectPhase1::ImmediateBatch(Box::new(batch))
-        } else {
-          CollectPhase1::AttachModeB { rx, pin_count }
-        }
+      hub.set_store(Arc::clone(&store));
+      let remote = target == AnnotateSurfaceTarget::Remote || hub.has_external_surface();
+      if let Some(feedback) = waiting_feedback(&store) {
+        return Ok(self.deliver(&s, feedback).await);
+      }
+
+      let opts = self.build_annotate_options(p.prompt, timeout_ms);
+      if remote {
+        let waiting = page.begin_remote_annotate_collect(&opts).await.map_err(Self::err)?;
+        (waiting, "Waiting for remote annotations...")
       } else {
-        let opts = self.build_annotate_options(p.prompt.clone(), timeout_ms);
-        let collect_session = page.begin_annotate_collect(opts).await.map_err(Self::err)?;
-        CollectPhase1::StartModeA {
-          page,
-          collect_session: Box::new(collect_session),
-        }
+        let waiting = page
+          .begin_annotate_collect(opts, Some(self.batch_notifier(&s)))
+          .await
+          .map_err(Self::err)?;
+        (waiting, "Annotation HUD active: waiting for pins and Send to Agent")
       }
     };
-    // `session_guard` is dropped here before Phase 2!
 
-    match phase1 {
-      CollectPhase1::ImmediateBatch(batch) => Ok(self.render_annotation_batch_result(&batch).await),
-      CollectPhase1::RemoteWait {
-        rx,
-        pin_count,
-        collect_guard,
-      } => {
-        Box::pin(self.wait_hub_batch_collect(
-          &s,
-          rx,
-          pin_count,
-          Some(collect_guard),
-          "Waiting for remote annotations...",
-          timeout_ms,
-          &peer,
-          progress_token.as_ref(),
-          &ct,
-        ))
-        .await
-      },
-      CollectPhase1::AttachModeB { rx, pin_count } => {
-        Box::pin(self.wait_hub_batch_collect(
-          &s,
-          rx,
-          pin_count,
-          None,
-          "Attached to live annotation HUD — waiting for human pins and Queue/Submit",
-          timeout_ms,
-          &peer,
-          progress_token.as_ref(),
-          &ct,
-        ))
-        .await
-      },
-      CollectPhase1::StartModeA { page, collect_session } => {
-        Box::pin(self.wait_mode_a_collect(&s, page, *collect_session, &peer, progress_token.as_ref(), &ct)).await
+    let feedback = Box::pin(self.wait_for_feedback(waiting, message, &peer, progress_token.as_ref(), &ct)).await?;
+    Ok(self.deliver(&s, feedback).await)
+  }
+
+  async fn deliver(&self, session: &str, feedback: Feedback) -> CallToolResult {
+    match feedback {
+      Feedback::Batch(batch) => self.deliver_batch(session, *batch).await,
+      Feedback::Reply(reply) => {
+        self.publish_resource_updated(&format!("browser://session/{session}/annotations"));
+        match self.annotation_store(session).get(&reply.batch_id) {
+          Some(batch) => self.ok_text(format_annotation_reply(self, &batch, &reply.pin)),
+          None => self.ok_text(format!("Reply on `{}`, which was cleared meanwhile.", reply.batch_id)),
+        }
       },
     }
   }
 
-  /// Phase 2 (ZERO locks held) + Phase 3 (finalize) for one-shot Mode A collection.
-  async fn wait_mode_a_collect(
+  /// The batch an action is about: the one named, else the latest.
+  fn annotation_batch(&self, session: &str, batch_id: Option<&str>) -> Result<AnnotationBatch, ErrorData> {
+    let store = self.annotation_store(session);
+    match batch_id.map(str::trim).filter(|id| !id.is_empty()) {
+      Some(id) => store
+        .get(id)
+        .ok_or_else(|| Self::err(format!("Annotation batch '{id}' not found in session '{session}'."))),
+      None => store
+        .latest()
+        .ok_or_else(|| Self::err(format!("No annotation batches in session '{session}'."))),
+    }
+  }
+
+  /// Post the agent's message on a pin and return the batch as it is then.
+  fn post_agent_message(
     &self,
-    session: &str,
-    page: Arc<ferridriver::Page>,
-    collect_session: CollectSession,
+    p: &AnnotateToolParams,
+    status: Option<PinStatus>,
+  ) -> Result<(AnnotationBatch, Annotation), ErrorData> {
+    let s = sess(p.session.as_opt());
+    let batch = self.annotation_batch(s, p.batch_id.as_deref())?;
+    let pin = p
+      .pin
+      .as_deref()
+      .map(str::trim)
+      .filter(|pin| !pin.is_empty())
+      .ok_or_else(|| Self::err("`pin` is required: the pin's number or ID."))?;
+    let message = p
+      .message
+      .as_deref()
+      .map(str::trim)
+      .filter(|message| !message.is_empty())
+      .ok_or_else(|| Self::err("`message` is required: it is what the person reads on the pin."))?;
+    let store = self.annotation_store(s);
+    let pin = store
+      .post_message(
+        &batch.id,
+        pin,
+        MessageRole::Agent,
+        &self.redact_str(message),
+        None,
+        status,
+      )
+      .map_err(Self::err)?;
+    self.publish_resource_updated(&format!("browser://session/{s}/annotations"));
+    Ok((store.get(&batch.id).unwrap_or(batch), pin))
+  }
+
+  fn annotate_message(&self, p: &AnnotateToolParams) -> Result<CallToolResult, ErrorData> {
+    let (status, done) = match p.action {
+      AnnotateAction::Resolve => (Some(PinStatus::Resolved), "Resolved"),
+      AnnotateAction::Decline => (Some(PinStatus::Dismissed), "Declined"),
+      _ => (None, "Replied on"),
+    };
+    let (batch, pin) = self.post_agent_message(p, status)?;
+    let open: Vec<String> = batch
+      .pins
+      .iter()
+      .filter(|pin| matches!(pin.status, PinStatus::Open | PinStatus::Question))
+      .map(|pin| format!("#{}", pin.number))
+      .collect();
+    let rest = if open.is_empty() {
+      "No pins of this batch are open. Call annotate(action: \"collect\") for more feedback.".to_owned()
+    } else {
+      format!("Still open: {}.", open.join(", "))
+    };
+    Ok(self.ok_text(format!("{done} `{}` #{}. {rest}", batch.id, pin.number)))
+  }
+
+  /// Ask about a pin and wait for the person's answer.
+  async fn annotate_ask(
+    &self,
+    p: AnnotateToolParams,
+    peer: Peer<RoleServer>,
+    progress_token: Option<ProgressToken>,
+    ct: CancellationToken,
+  ) -> Result<CallToolResult, ErrorData> {
+    let s = sess(p.session.as_opt()).to_string();
+    let store = self.annotation_store(&s);
+    // Subscribed before asking, so that a quick answer is not missed.
+    let mut events = store.subscribe();
+    let (batch, pin) = self.post_agent_message(&p, Some(PinStatus::Question))?;
+    let timeout = p
+      .timeout_ms
+      .unwrap_or(DEFAULT_COLLECT_TIMEOUT_MS)
+      .clamp(MIN_COLLECT_TIMEOUT_MS, MAX_COLLECT_TIMEOUT_MS);
+    let deadline = tokio::time::sleep(Duration::from_millis(timeout));
+    tokio::pin!(deadline);
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
+    let mut elapsed: u32 = 0;
+    loop {
+      tokio::select! {
+        biased;
+        () = ct.cancelled() => return Err(Self::err("annotation question cancelled")),
+        event = events.recv() => {
+          if matches!(event, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+            return Err(Self::err("the annotation session ended"));
+          }
+          let answered = store
+            .get(&batch.id)
+            .and_then(|batch| batch.pins.into_iter().find(|candidate| candidate.id == pin.id))
+            .filter(|pin| pin.thread.last().is_some_and(|message| message.role == MessageRole::Human));
+          if let Some(answered) = answered {
+            store.mark_replies_delivered(&batch.id, &pin.id);
+            return Ok(self.ok_text(format_annotation_reply(self, &batch, &answered)));
+          }
+        },
+        () = &mut deadline => {
+          return Ok(self.ok_text(format!(
+            "Asked on `{}` #{}. No answer yet: go on with other pins. The answer arrives through \
+             annotate(action: \"collect\") or as a pending annotation hint.",
+            batch.id, pin.number
+          )));
+        },
+        _ = heartbeat.tick() => {
+          let message = format!("Waiting for an answer on #{} ({elapsed}s elapsed)...", pin.number);
+          Self::emit_progress(&peer, progress_token.as_ref(), f64::from(elapsed), None, &message).await;
+          elapsed = elapsed.saturating_add(HEARTBEAT_INTERVAL_SECS_U32);
+        },
+      }
+    }
+  }
+
+  async fn deliver_batch(&self, session: &str, mut batch: AnnotationBatch) -> CallToolResult {
+    self.annotation_store(session).mark_acknowledged(&batch.id);
+    batch.state = AnnotationBatchState::Acknowledged;
+    self.publish_resource_updated(&format!("browser://session/{session}/annotations"));
+    self.render_annotation_batch_result(&batch).await
+  }
+
+  async fn wait_for_feedback(
+    &self,
+    waiting: CollectSession,
+    message: &str,
     peer: &Peer<RoleServer>,
     progress_token: Option<&ProgressToken>,
     ct: &CancellationToken,
-  ) -> Result<CallToolResult, ErrorData> {
-    let initial_pins = collect_session.pin_count();
-    Self::emit_progress(
-      peer,
-      progress_token,
-      f64::from(u32::try_from(initial_pins).unwrap_or(u32::MAX)),
-      None,
-      "Annotation HUD active — waiting for human pins and Send to Agent",
-    )
-    .await;
+  ) -> Result<Feedback, ErrorData> {
+    let pin_count = waiting.pin_count();
+    Self::emit_progress(peer, progress_token, 0.0, None, message).await;
 
-    let mut wait_fut = std::pin::pin!(collect_session.wait_for_submit());
     let mut heartbeat = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.reset();
-    let mut ticks: u64 = 0;
-
-    let pending = loop {
+    let mut elapsed_secs: u32 = 0;
+    // Dropping this future withdraws the request.
+    let mut submitted = std::pin::pin!(waiting.wait_for_feedback());
+    loop {
       tokio::select! {
         biased;
-        () = ct.cancelled() => {
-          // Dropping `wait_fut` synchronously runs `CollectSession::drop` -> `CollectDropGuard`,
-          // which immediately disarms the HUD in Chrome.
-          return Err(Self::err("annotation collect cancelled"));
-        },
-        res = &mut wait_fut => {
-          break res.map_err(Self::err)?;
-        },
+        () = ct.cancelled() => return Err(Self::err("annotation collect cancelled")),
+        feedback = &mut submitted => return feedback.map_err(Self::err),
         _ = heartbeat.tick() => {
-          ticks = ticks.saturating_add(1);
-          let elapsed_secs = ticks.saturating_mul(HEARTBEAT_INTERVAL_SECS);
-          let msg = format!("Waiting for visual annotations ({elapsed_secs}s elapsed)...");
+          elapsed_secs = elapsed_secs.saturating_add(HEARTBEAT_INTERVAL_SECS_U32);
+          let staged = pin_count.load(Ordering::Relaxed);
+          // MCP requires progress to increase, which a pin count does not.
           Self::emit_progress(
             peer,
             progress_token,
-            f64::from(u32::try_from(ticks).unwrap_or(u32::MAX)),
+            f64::from(elapsed_secs),
             None,
-            &msg,
+            &format!("Waiting for visual annotations ({staged} pin(s) staged, {elapsed_secs}s elapsed)..."),
           )
           .await;
         },
       }
-    };
-
-    // Phase 3 (briefly re-acquires session_guard): composite 1-RTT annotated PNG, store, notify.
-    let batch = {
-      let _guard = self.session_guard(session).await;
-      let store = self.annotation_store(session);
-      page
-        .finalize_annotate_collect(pending, Some(&store))
-        .await
-        .map_err(Self::err)?
-    };
-
-    let resource_uri = format!("browser://session/{session}/annotations");
-    self.publish_resource_updated(&resource_uri);
-
-    Ok(self.render_annotation_batch_result(&batch).await)
+    }
   }
 
   /// Mode B: enable always-on toggleable HUD (`Alt+Shift+A`) in Local mode, or
@@ -715,15 +751,7 @@ impl McpServer {
     let s = sess(p.session.as_opt()).to_string();
     let _guard = self.session_guard(&s).await;
     let store = self.annotation_store(&s);
-    let batch = if let Some(id) = p.batch_id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
-      store
-        .get(id)
-        .ok_or_else(|| Self::err(format!("Annotation batch '{id}' not found in session '{s}'.")))?
-    } else {
-      store
-        .latest()
-        .ok_or_else(|| Self::err(format!("No annotation batches queued in session '{s}' to verify.")))?
-    };
+    let batch = self.annotation_batch(&s, p.batch_id.as_deref())?;
 
     let page = Box::pin(self.page(&s)).await?;
     let verify_opts = VerifyOptions {
@@ -803,6 +831,8 @@ mod tests {
       "launch_headed",
       "prompt",
       "batch_id",
+      "pin",
+      "message",
       "timeout_ms",
       "check_mobile_overflow",
       "graduate",
@@ -823,6 +853,10 @@ mod tests {
       ("disable", AnnotateAction::Disable),
       ("verify", AnnotateAction::Verify),
       ("clear", AnnotateAction::Clear),
+      ("reply", AnnotateAction::Reply),
+      ("ask", AnnotateAction::Ask),
+      ("resolve", AnnotateAction::Resolve),
+      ("decline", AnnotateAction::Decline),
     ] {
       let parsed: AnnotateToolParams = serde_json::from_value(json!({ "action": wire }))?;
       assert_eq!(parsed.action, expected);

@@ -14,13 +14,7 @@ categories.workspace = true
 [lints]
 workspace = true
 
-[features]
-default = ["audit"]
-audit = ["dep:ferridriver-perf"]
-
 [dependencies]
-ferridriver-heap = { workspace = true }
-ferridriver-perf = { workspace = true, optional = true }
 tokio = { workspace = true }
 pin-project-lite = "0.2"
 serde = { workspace = true }
@@ -34,7 +28,6 @@ ferridriver-types = { workspace = true }
 ferridriver-error = { workspace = true }
 ferridriver-process = { workspace = true }
 ferridriver-driver = { workspace = true }
-ferridriver-audits = { workspace = true }
 ferridriver-install = { workspace = true }
 ferridriver-cdp-proto = { workspace = true }
 ferridriver-bidi-proto = { workspace = true }
@@ -69,7 +62,6 @@ webp = { version = "0.3", default-features = false }
 dirs = "7"
 tempfile = "3"
 url = "2"
-sourcemap = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process", "system"] }

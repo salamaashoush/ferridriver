@@ -2,6 +2,8 @@
 //! with the live visual UI annotation HUD (Mode B) enabled and optional
 //! loopback discovery + co-hosted Streamable HTTP MCP server.
 
+use ferridriver_annotate::PageAnnotations as _;
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -9,15 +11,15 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context as _;
-use ferridriver::annotate::{
-  AnnotateDiscoveryDescriptor, AnnotateEventDescriptor, AnnotateOptions, AnnotationBatch, AnnotationStore,
-  BatchNotifyFn, is_loopback_ws_endpoint, read_live_event_descriptor, remove_discovery_descriptor,
-  write_discovery_descriptor,
-};
 use ferridriver::backend::BackendKind;
 use ferridriver::options::{BrowserKind, ConnectOverCdpOptions, LaunchPlan};
 use ferridriver::state::{BrowserState, ConnectMode};
 use ferridriver::{Browser, BrowserType};
+use ferridriver_annotate::{
+  AnnotateDiscoveryDescriptor, AnnotateEventDescriptor, AnnotateOptions, AnnotationBatch, AnnotationStore,
+  BatchNotifyFn, Feedback, Inbox, is_loopback_ws_endpoint, read_live_event_descriptor, remove_discovery_descriptor,
+  write_discovery_descriptor,
+};
 use ferridriver_config::FerridriverConfig;
 use ferridriver_mcp::McpServer;
 use ferridriver_mcp::mcp::{HttpClient, HttpOptions, Served, serve_http_on_listener};
@@ -120,10 +122,7 @@ pub(crate) async fn run(config: FerridriverConfig, args: cli::AnnotateArgs) -> a
     _ => args.url.clone().unwrap_or_else(|| "about:blank".to_string()),
   };
 
-  let store = Arc::new(AnnotationStore::new());
-  let on_batch: BatchNotifyFn = Arc::new(|batch| {
-    ui::note(&format_batch_queued_line(batch));
-  });
+  let (store, inbox, on_batch) = open_store(&output_dir);
   let annotate_options = AnnotateOptions {
     prompt: args.prompt.clone(),
     workspace_root: std::env::current_dir().ok(),
@@ -140,6 +139,7 @@ pub(crate) async fn run(config: FerridriverConfig, args: cli::AnnotateArgs) -> a
     pid: std::process::id(),
     url: effective_url.clone(),
     started_at_ms: now_ms(),
+    inbox: inbox.as_ref().map(|inbox| inbox.dir().to_path_buf()),
   };
 
   let mut discovery_guard = match DiscoveryGuard::register(&descriptor) {
@@ -203,6 +203,30 @@ pub(crate) async fn run(config: FerridriverConfig, args: cli::AnnotateArgs) -> a
     Some(err) => Err(err),
     None => Ok(()),
   }
+}
+
+/// Where feedback is kept, and where it is left for an MCP server of this project, which
+/// picks it up now or when it starts.
+fn open_store(output_dir: &Path) -> (Arc<AnnotationStore>, Option<Inbox>, BatchNotifyFn) {
+  let inbox = std::env::current_dir().ok().map(|dir| Inbox::of_workspace(&dir));
+  let store = Arc::new(AnnotationStore::open(
+    &output_dir.join("annotations").join("saved").join("window.json"),
+    None,
+  ));
+  if let Some(ref inbox) = inbox {
+    store.set_outbox(inbox.clone());
+  }
+  let left_in = inbox.clone();
+  let on_batch: BatchNotifyFn = Arc::new(move |feedback| match feedback {
+    Feedback::Batch(batch) => {
+      if let Some(Err(err)) = left_in.as_ref().map(|inbox| inbox.leave_batch(batch)) {
+        ui::note(&ui::warning(&format!("cannot leave {} for an agent: {err}", batch.id)));
+      }
+      ui::note(&format_batch_queued_line(batch));
+    },
+    Feedback::Reply(reply) => ui::note(&format!("Reply on {} #{}", reply.batch_id, reply.pin.number)),
+  });
+  (store, inbox, on_batch)
 }
 
 async fn acquire_browser(config: &FerridriverConfig, args: &cli::AnnotateArgs) -> anyhow::Result<AcquiredBrowser> {
@@ -990,10 +1014,13 @@ async fn fetch_next_event(
   client: &reqwest::Client,
   port: u16,
   token: &str,
-  after: u64,
+  after: Option<u64>,
   timeout_ms: u64,
 ) -> anyhow::Result<FetchNextOutcome> {
-  let url = format!("http://127.0.0.1:{port}/next?after={after}&timeout_ms={timeout_ms}");
+  let mut url = format!("http://127.0.0.1:{port}/next?timeout_ms={timeout_ms}");
+  if let Some(after) = after {
+    let _ = write!(url, "&after={after}");
+  }
   let request_timeout = Duration::from_millis(timeout_ms).saturating_add(WAIT_REQUEST_TIMEOUT_GRACE);
   let response = client
     .get(&url)
@@ -1116,7 +1143,7 @@ fn now_ms() -> u64 {
 mod tests {
   use super::*;
   use clap::Parser as _;
-  use ferridriver::annotate::{
+  use ferridriver_annotate::{
     Annotation, AnnotationBatchState, AnnotationIntent, AnnotationKind, PinTarget, ViewportRect,
   };
 
@@ -1256,7 +1283,16 @@ mod tests {
       css: None,
       causal: None,
       setup_steps: Vec::new(),
+      page_url: None,
       drop_crop_artifact: None,
+      before_clean_path: None,
+      baseline: None,
+      related: Vec::new(),
+      edits: Vec::new(),
+      proposed_image_uri: None,
+      strokes: Vec::new(),
+      status: ferridriver_annotate::PinStatus::default(),
+      thread: Vec::new(),
       created_at_ms: 1_700_000_000_000,
     };
 
@@ -1322,7 +1358,7 @@ mod tests {
       panic!("expected AnnotateSubcommand::Wait");
     };
     assert_eq!(wait_args.session.as_deref(), Some("default"));
-    assert_eq!(wait_args.after, 2);
+    assert_eq!(wait_args.after, Some(2));
     assert_eq!(wait_args.timeout, 30);
     assert!(wait_args.json);
   }
@@ -1337,7 +1373,7 @@ mod tests {
       panic!("expected AnnotateSubcommand::Wait");
     };
     assert!(wait_args.session.is_none());
-    assert_eq!(wait_args.after, 0);
+    assert_eq!(wait_args.after, None);
     assert_eq!(wait_args.timeout, 600);
     assert!(!wait_args.json);
 
@@ -1413,7 +1449,7 @@ mod tests {
 
     // 200 OK — verifies Authorization: Bearer <token>, JSON & Markdown formatting.
     let (ok_port, ok_handle) = spawn_mock_event_server("secret-tok".to_string(), "ok").await;
-    let outcome = fetch_next_event(&client, ok_port, "secret-tok", 2, 5_000)
+    let outcome = fetch_next_event(&client, ok_port, "secret-tok", Some(2), 5_000)
       .await
       .expect("200 OK fetch");
     let FetchNextOutcome::Event(event) = outcome else {
@@ -1433,7 +1469,7 @@ mod tests {
     assert_eq!(parsed_json["batchId"], "ann_42");
 
     // 401 Unauthorized — wrong token rejected cleanly.
-    let err = fetch_next_event(&client, ok_port, "wrong-tok", 0, 5_000)
+    let err = fetch_next_event(&client, ok_port, "wrong-tok", Some(0), 5_000)
       .await
       .expect_err("wrong token must fail with 401");
     assert!(err.to_string().contains("401 Unauthorized"), "unexpected error: {err}");
@@ -1441,7 +1477,7 @@ mod tests {
 
     // 204 No Content — returns FetchNextOutcome::NoContent.
     let (nc_port, nc_handle) = spawn_mock_event_server("secret-tok".to_string(), "no_content").await;
-    let nc_outcome = fetch_next_event(&client, nc_port, "secret-tok", 0, 1_000)
+    let nc_outcome = fetch_next_event(&client, nc_port, "secret-tok", Some(0), 1_000)
       .await
       .expect("204 No Content fetch");
     assert!(matches!(nc_outcome, FetchNextOutcome::NoContent));
@@ -1455,7 +1491,7 @@ mod tests {
       "annotate",
       "wait",
       "--mcp-url",
-      "https://app.example.com/sessions/abc/mcp",
+      "https://mcp.example.com/sessions/abc/mcp",
       "--token",
       "tok-secret-123",
       "--session",
@@ -1475,7 +1511,7 @@ mod tests {
     };
     assert_eq!(
       wait_args.mcp_url.as_deref(),
-      Some("https://app.example.com/sessions/abc/mcp")
+      Some("https://mcp.example.com/sessions/abc/mcp")
     );
     assert_eq!(wait_args.token.as_deref(), Some("tok-secret-123"));
     assert_eq!(wait_args.session.as_deref(), Some("staging"));

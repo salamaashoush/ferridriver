@@ -5,17 +5,18 @@
 //! `DOM.resolveNode`, and read-only `Runtime.callFunctionOn` with `throwOnSideEffect: true`)
 //! without activating `Debugger` or requiring an in-page HUD DOM.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ferridriver_cdp_proto::dom::{DescribeNode, GetBoxModel, GetNodeForLocation, ResolveNode};
+use ferridriver_cdp_proto::dom::{DescribeNode, GetBoxModel, GetFrameOwner, GetNodeForLocation, ResolveNode};
 use ferridriver_cdp_proto::runtime::ReleaseObject;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::backend::cdp::CdpPage;
-use crate::error::Result;
-use crate::page::Page;
+use ferridriver::backend::cdp::CdpPage;
+use ferridriver::error::Result;
+use ferridriver::page::Page;
 
 use super::require_cdp_page;
 use super::resolver::quad_to_axis_aligned_rect;
@@ -24,11 +25,8 @@ use super::types::{PinTarget, PointInspectResult, ViewportRect};
 /// Maximum nested iframe/OOPIF depth pierced during point hit-testing.
 const MAX_IFRAME_PIERCE_DEPTH: usize = 8;
 
-/// In-V8 timeout (ms) for lightweight read-only hover inspection (`inspect_point`).
-const INSPECT_PROBE_TIMEOUT_MS: u64 = 150;
-
-/// In-V8 timeout (ms) for read-only target harvesting (`harvest_pin_target`).
-const HARVEST_PROBE_TIMEOUT_MS: u64 = 250;
+/// In-V8 timeout (ms) for the region-children `Runtime.evaluate`.
+const REGION_PROBE_TIMEOUT_MS: u64 = 250;
 
 /// Outer Tokio timeout guarding every pure-CDP probe in this module.
 const OUTER_CDP_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -36,37 +34,143 @@ const OUTER_CDP_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Maximum intersecting semantic child summaries harvested for a region pin.
 const MAX_REGION_CHILDREN: usize = 5;
 
-/// Read-only Main-World probe for [`inspect_point`] (`throwOnSideEffect: true`, `timeout: 150`).
+/// Tree accessors that hold on a `<form>`, whose own properties are shadowed by controls named
+/// after them: with `<input name=parentNode>` inside, `form.parentNode` is that input, and a walk
+/// up the tree never ends.
+pub(crate) const DOM_LIB_JS: &str = r"
+  const treeGetter = (name) => {
+    const get = Object.getOwnPropertyDescriptor(Node.prototype, name).get;
+    return (node) => get.call(node);
+  };
+  const parentNodeOf = treeGetter('parentNode');
+  const parentElementOf = treeGetter('parentElement');
+  const firstChildOf = treeGetter('firstChild');
+  const nextSiblingOf = treeGetter('nextSibling');
+";
+
+/// Helpers shared by every read-only DOM probe, prepended to the probe body after [`DOM_LIB_JS`].
+///
+/// Much of the DOM is not on V8's side-effect-free list, and calling the rest under
+/// `throwOnSideEffect` terminates the whole probe, past any `try`/`catch`: `getRootNode()`,
+/// `CSS.escape()`, object spread, `Symbol.prototype.description`, and before Chromium 159 also
+/// `closest()`, `matches()`, `getElementById()` and `getPropertyValue()`.
+pub(crate) const PROBE_LIB_JS: &str = r#"
+  const rootOf = (node) => {
+    let cur = node;
+    for (let up = parentNodeOf(cur); up; up = parentNodeOf(cur)) cur = up;
+    return cur;
+  };
+  // Text of a node, from the first `limit` characters of a huge subtree rather than all of it.
+  const visibleText = (node, limit) => {
+    let out = '';
+    let cur = firstChildOf(node);
+    for (let seen = 0; cur && out.length < 20000 && seen < 20000; seen++) {
+      if (cur.nodeType === 3) out += cur.nodeValue.slice(0, 20000);
+      if (firstChildOf(cur) && cur.nodeName !== 'SCRIPT' && cur.nodeName !== 'STYLE') {
+        cur = firstChildOf(cur);
+        continue;
+      }
+      while (cur !== node && !nextSiblingOf(cur)) cur = parentNodeOf(cur);
+      cur = cur === node ? null : nextSiblingOf(cur);
+    }
+    const raw = out.length < 20000 ? node.innerText || out : out;
+    return raw.replace(/\s+/g, ' ').trim().slice(0, limit);
+  };
+  const escIdent = (raw) => {
+    const s = String(raw);
+    let out = '';
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      const digit = c >= 48 && c <= 57;
+      if (c === 0) out += '\uFFFD';
+      else if (c < 32 || c === 127 || (digit && (i === 0 || (i === 1 && s[0] === '-')))) out += '\\' + c.toString(16) + ' ';
+      else if (s.length === 1 && c === 45) out += '\\-';
+      else if (c >= 128 || digit || c === 45 || c === 95 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) out += s[i];
+      else out += '\\' + s[i];
+    }
+    return out;
+  };
+  const escAttr = (raw) => String(raw)
+    .replace(/["\\]/g, '\\$&')
+    .replace(/[\n\r\f]/g, (ch) => '\\' + ch.charCodeAt(0).toString(16) + ' ');
+  const TEST_ID_ATTRS = ['data-testid', 'data-test-id', 'data-test', 'data-cy', 'data-qa'];
+  const testIdOf = (node) => {
+    if (!node.getAttribute) return null;
+    for (const attr of TEST_ID_ATTRS) {
+      const v = node.getAttribute(attr);
+      if (v && v.trim().length > 0) return { attr, value: v };
+    }
+    return null;
+  };
+  const uniqueInRoot = (node, root) => {
+    const unique = (sel) => {
+      try { return root.querySelectorAll(sel).length === 1; } catch { return false; }
+    };
+    const usable = (value) => value && value.length <= 256;
+    const own = node.getAttribute ? node.getAttribute('id') : null;
+    if (usable(own) && unique('#' + escIdent(own))) return '#' + escIdent(own);
+    const tid = testIdOf(node);
+    if (tid && usable(tid.value)) {
+      const sel = '[' + tid.attr + '="' + escAttr(tid.value) + '"]';
+      if (unique(sel)) return sel;
+    }
+    const parts = [];
+    let cur = node;
+    while (cur && cur.nodeType === 1 && parts.length < 32) {
+      let seg = (cur.tagName || '').toLowerCase();
+      if (cur !== node) {
+        const id = cur.getAttribute('id');
+        if (usable(id) && unique('#' + escIdent(id))) {
+          parts.unshift('#' + escIdent(id));
+          return parts.join(' > ');
+        }
+      }
+      if (parentNodeOf(cur)) {
+        let index = 0;
+        let count = 0;
+        for (let sib = firstChildOf(parentNodeOf(cur)); sib; sib = nextSiblingOf(sib)) {
+          if (sib.tagName !== cur.tagName) continue;
+          count++;
+          if (sib === cur) index = count;
+        }
+        if (count > 1) seg += ':nth-of-type(' + index + ')';
+      }
+      parts.unshift(seg);
+      const candidate = parts.join(' > ');
+      if (unique(candidate)) return candidate;
+      cur = parentElementOf(cur);
+    }
+    return parts.join(' > ');
+  };
+  const uniqueSelector = (node) => {
+    const chain = [];
+    let cur = node;
+    while (cur && chain.length < 8) {
+      const root = rootOf(cur);
+      if (!root.querySelectorAll) break;
+      chain.unshift(uniqueInRoot(cur, root));
+      cur = root.host;
+    }
+    return chain.length > 0 ? chain.join(' >> ') : null;
+  };
+"#;
+
+/// Read-only Main-World probe for [`inspect_point`] (`throwOnSideEffect: true`).
 const INSPECT_POINT_PROBE_JS: &str = r"
-function() {
   let el = this;
   if (el && el.nodeType === 3) {
-    el = el.parentElement;
+    el = parentElementOf(el);
   }
   if (!el || el.nodeType !== 1) {
     return null;
   }
 
-  const esc = (s) => {
-    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
-      return CSS.escape(s);
-    }
-    return String(s).replace(/([^a-zA-Z0-9_-])/g, '\\$1');
-  };
-
   const tag = (el.tagName || '').toLowerCase();
   const rawId = typeof el.id === 'string' ? el.id.trim() : '';
   const id = rawId.length > 0 ? rawId : null;
 
-  const testIdAttrs = ['data-testid', 'data-test-id', 'data-test', 'data-cy', 'data-qa'];
-  let testId = null;
-  for (const attr of testIdAttrs) {
-    const v = el.getAttribute ? el.getAttribute(attr) : null;
-    if (v && v.trim().length > 0) {
-      testId = v.trim();
-      break;
-    }
-  }
+  const testIdHit = testIdOf(el);
+  const testId = testIdHit ? testIdHit.value.trim() : null;
 
   const explicitRole = el.getAttribute ? el.getAttribute('role') : null;
   let role = explicitRole && explicitRole.trim().length > 0 ? explicitRole.trim() : null;
@@ -102,13 +206,11 @@ function() {
   if (!accessibleName && el.getAttribute) {
     const labelledBy = el.getAttribute('aria-labelledby');
     if (labelledBy) {
-      const root = el.getRootNode ? el.getRootNode() : document;
+      const root = rootOf(el);
       const parts = [];
       for (const refId of labelledBy.trim().split(/\s+/)) {
-        const refEl = root && root.getElementById ? root.getElementById(refId) : document.getElementById(refId);
-        if (refEl && refEl.textContent) {
-          parts.push(refEl.textContent.trim());
-        }
+        const refEl = root.querySelectorAll('#' + escIdent(refId))[0];
+        if (refEl) parts.push(visibleText(refEl, 120));
       }
       accessibleName = clampText(parts.join(' '), 120);
     }
@@ -120,66 +222,10 @@ function() {
     );
   }
   if (!accessibleName) {
-    accessibleName = clampText(el.innerText || el.textContent, 120);
+    accessibleName = visibleText(el, 120) || null;
   }
 
-  const root = el.getRootNode ? el.getRootNode() : document;
-  const isUnique = (sel) => {
-    try {
-      return root && typeof root.querySelectorAll === 'function' && root.querySelectorAll(sel).length === 1;
-    } catch (_) {
-      return false;
-    }
-  };
-
-  let exactSelector = null;
-  if (id) {
-    const idSel = '#' + esc(id);
-    if (isUnique(idSel)) exactSelector = idSel;
-  }
-  if (!exactSelector && testId) {
-    const tidSel = '[data-testid=' + JSON.stringify(testId) + ']';
-    if (isUnique(tidSel)) exactSelector = tidSel;
-  }
-  if (!exactSelector) {
-    const parts = [];
-    let cur = el;
-    let hops = 0;
-    while (cur && cur.nodeType === 1 && hops < 5) {
-      const cTag = (cur.tagName || '').toLowerCase();
-      if (!cTag) break;
-      const cId = typeof cur.id === 'string' ? cur.id.trim() : '';
-      if (cId) {
-        parts.unshift('#' + esc(cId));
-        break;
-      }
-      let seg = cTag;
-      if (cur.parentElement) {
-        let idx = 1;
-        let sameTagCount = 0;
-        for (const sib of cur.parentElement.children) {
-          if (sib.tagName === cur.tagName) {
-            sameTagCount++;
-            if (sib === cur) idx = sameTagCount;
-          }
-        }
-        if (sameTagCount > 1) {
-          seg += ':nth-of-type(' + idx + ')';
-        }
-      }
-      parts.unshift(seg);
-      const candidate = parts.join(' > ');
-      if (isUnique(candidate)) {
-        exactSelector = candidate;
-        break;
-      }
-      cur = cur.parentElement;
-      hops++;
-    }
-    if (!exactSelector && parts.length > 0) {
-      exactSelector = parts.join(' > ');
-    }
-  }
+  const exactSelector = uniqueSelector(el);
 
   let isFixed = false;
   let anc = el;
@@ -194,7 +240,7 @@ function() {
     } catch (_) {
       break;
     }
-    anc = anc.parentElement;
+    anc = parentElementOf(anc);
     depth++;
   }
 
@@ -211,26 +257,17 @@ function() {
     isFixed,
     rect,
   };
-}
 ";
 
-/// Read-only Main-World probe for [`harvest_pin_target`] (`throwOnSideEffect: true`).
+/// Read-only Main-World probe for [`harvest_pin_target_with_classes`] (`throwOnSideEffect: true`).
 const HARVEST_PIN_TARGET_JS: &str = r"
-function() {
   let el = this;
   if (el && el.nodeType === 3) {
-    el = el.parentElement;
+    el = parentElementOf(el);
   }
   if (!el || el.nodeType !== 1) {
     return null;
   }
-
-  const esc = (s) => {
-    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
-      return CSS.escape(s);
-    }
-    return String(s).replace(/([^a-zA-Z0-9_-])/g, '\\$1');
-  };
 
   const clampText = (s, max) => {
     if (!s) return null;
@@ -243,15 +280,8 @@ function() {
   const rawId = typeof el.id === 'string' ? el.id.trim() : '';
   const id = rawId.length > 0 ? rawId : null;
 
-  const testIdAttrs = ['data-testid', 'data-test-id', 'data-test', 'data-cy', 'data-qa'];
-  let testId = null;
-  for (const attr of testIdAttrs) {
-    const v = el.getAttribute ? el.getAttribute(attr) : null;
-    if (v && v.trim().length > 0) {
-      testId = v.trim();
-      break;
-    }
-  }
+  const testIdHit = testIdOf(el);
+  const testId = testIdHit ? testIdHit.value.trim() : null;
 
   const explicitRole = el.getAttribute ? el.getAttribute('role') : null;
   const role = explicitRole && explicitRole.trim().length > 0 ? explicitRole.trim() : null;
@@ -260,63 +290,7 @@ function() {
     120
   );
 
-  const root = el.getRootNode ? el.getRootNode() : document;
-  const isUnique = (sel) => {
-    try {
-      return root && typeof root.querySelectorAll === 'function' && root.querySelectorAll(sel).length === 1;
-    } catch (_) {
-      return false;
-    }
-  };
-
-  let exactSelector = null;
-  if (id) {
-    const idSel = '#' + esc(id);
-    if (isUnique(idSel)) exactSelector = idSel;
-  }
-  if (!exactSelector && testId) {
-    const tidSel = '[data-testid=' + JSON.stringify(testId) + ']';
-    if (isUnique(tidSel)) exactSelector = tidSel;
-  }
-  if (!exactSelector) {
-    const parts = [];
-    let cur = el;
-    let hops = 0;
-    while (cur && cur.nodeType === 1 && hops < 5) {
-      const cTag = (cur.tagName || '').toLowerCase();
-      if (!cTag) break;
-      const cId = typeof cur.id === 'string' ? cur.id.trim() : '';
-      if (cId) {
-        parts.unshift('#' + esc(cId));
-        break;
-      }
-      let seg = cTag;
-      if (cur.parentElement) {
-        let idx = 1;
-        let sameTagCount = 0;
-        for (const sib of cur.parentElement.children) {
-          if (sib.tagName === cur.tagName) {
-            sameTagCount++;
-            if (sib === cur) idx = sameTagCount;
-          }
-        }
-        if (sameTagCount > 1) {
-          seg += ':nth-of-type(' + idx + ')';
-        }
-      }
-      parts.unshift(seg);
-      const candidate = parts.join(' > ');
-      if (isUnique(candidate)) {
-        exactSelector = candidate;
-        break;
-      }
-      cur = cur.parentElement;
-      hops++;
-    }
-    if (!exactSelector && parts.length > 0) {
-      exactSelector = parts.join(' > ');
-    }
-  }
+  const exactSelector = uniqueSelector(el);
 
   let isFixed = false;
   let anc = el;
@@ -331,7 +305,7 @@ function() {
     } catch (_) {
       break;
     }
-    anc = anc.parentElement;
+    anc = parentElementOf(anc);
     depth++;
   }
 
@@ -343,7 +317,7 @@ function() {
     }
   }
 
-  const innerText = clampText(el.innerText || el.textContent, 500);
+  const innerText = visibleText(el, 500) || null;
   let outerHTML = null;
   try {
     const rawHtml = typeof el.outerHTML === 'string' ? el.outerHTML : null;
@@ -368,7 +342,6 @@ function() {
     isFixed,
     classes,
   };
-}
 ";
 
 /// Resolved CDP target node for a dropped pin or hover point (supporting closed Shadow DOM and OOPIFs).
@@ -386,7 +359,8 @@ pub(crate) struct ResolvedPinNode {
   pub frame_id: Option<String>,
   /// Frame selector chain when piercing through nested iframes.
   pub frame_path: Vec<String>,
-  /// Accumulated CSS pixel offset `(dx, dy)` of `page` relative to the top-level viewport.
+  /// Offset of the `page` session's root viewport in the top-level viewport
+  /// ([`FrameChain::session_offset`]). Zero for a same-process iframe.
   pub frame_offset: (f64, f64),
 }
 
@@ -428,12 +402,12 @@ struct HarvestProbePayload {
 ///
 /// Pierces closed Shadow DOM and OOPIFs (up to 8 levels), skips any mounted local
 /// HUD host node, fetches transform-accurate `DOM.getBoxModel` geometry, and runs
-/// a read-only `Runtime.callFunctionOn(..., throwOnSideEffect: true, timeout: 150)`
+/// a read-only `Runtime.callFunctionOn(..., throwOnSideEffect: true)`
 /// probe — with zero `Debugger` activation and zero HUD DOM.
 ///
 /// # Errors
 ///
-/// Returns [`crate::FerriError::Unsupported`] on non-Chromium backends or a CDP error
+/// Returns [`ferridriver::FerriError::Unsupported`] on non-Chromium backends or a CDP error
 /// if hit-testing fails unexpectedly.
 pub async fn inspect_point(page: &Arc<Page>, x: f64, y: f64) -> Result<Option<PointInspectResult>> {
   if !x.is_finite() || !y.is_finite() {
@@ -446,7 +420,7 @@ pub async fn inspect_point(page: &Arc<Page>, x: f64, y: f64) -> Result<Option<Po
 
   let box_rect = fetch_border_box(&resolved).await;
   let probe: Option<InspectProbePayload> =
-    call_readonly_probe_on_node(&resolved, INSPECT_POINT_PROBE_JS, INSPECT_PROBE_TIMEOUT_MS).await;
+    call_readonly_probe_on_node(&resolved, "inspect", INSPECT_POINT_PROBE_JS).await;
 
   if let Some(p) = probe {
     let rect = box_rect
@@ -508,16 +482,13 @@ pub(crate) async fn resolve_via_location(start_page: &CdpPage, x: f64, y: f64) -
   let mut current_page = start_page.clone();
   let mut cur_x = x;
   let mut cur_y = y;
-  let mut frame_path: Vec<String> = Vec::new();
-  let mut frame_offset = (0.0_f64, 0.0_f64);
 
   for _depth in 0..MAX_IFRAME_PIERCE_DEPTH {
-    let xi = f64_to_i64_round(cur_x);
-    let yi = f64_to_i64_round(cur_y);
+    let (scroll_x, scroll_y) = document_scroll(&current_page).await;
     let Ok(hit) = current_page
       .send_cdp(&GetNodeForLocation {
-        x: xi,
-        y: yi,
+        x: f64_to_i64_round(cur_x + scroll_x),
+        y: f64_to_i64_round(cur_y + scroll_y),
         include_user_agent_shadow_dom: Some(true),
         ignore_pointer_events_none: Some(false),
       })
@@ -527,8 +498,11 @@ pub(crate) async fn resolve_via_location(start_page: &CdpPage, x: f64, y: f64) -
     };
 
     if hit.backend_node_id <= 0
-      || start_page.is_annotate_host_backend_id(hit.backend_node_id)
-      || current_page.is_annotate_host_backend_id(hit.backend_node_id)
+      || start_page
+        .shared
+        .extensions()
+        .overlay()
+        .is_some_and(|hud| hud.host_nodes().contains(&hit.backend_node_id))
     {
       return Ok(None);
     }
@@ -544,59 +518,206 @@ pub(crate) async fn resolve_via_location(start_page: &CdpPage, x: f64, y: f64) -
       && let Some(ref child_frame_id) = described.node.frame_id
       && let Ok(Some(renderer)) = current_page.renderer_for_frame(child_frame_id).await
     {
-      frame_path.push(iframe_descriptor_from_attrs(
-        described.node.attributes.as_deref(),
-        child_frame_id,
-      ));
-      if let Ok(box_model) = current_page
-        .send_cdp(&GetBoxModel {
-          backend_node: Some(hit.backend_node_id),
-          ..Default::default()
-        })
-        .await
-        && let (Some(&ox), Some(&oy)) = (box_model.model.content.first(), box_model.model.content.get(1))
-        && ox.is_finite()
-        && oy.is_finite()
-      {
+      if let Some((ox, oy)) = content_origin(&current_page, hit.backend_node_id).await {
         cur_x -= ox;
         cur_y -= oy;
-        frame_offset.0 += ox;
-        frame_offset.1 += oy;
       }
       current_page = *renderer;
       continue;
     }
 
     let frame_id = (!hit.frame_id.is_empty()).then_some(hit.frame_id);
+    let chain = match frame_id.as_deref() {
+      Some(id) => match frame_chain(start_page, id).await {
+        Some(chain) => chain,
+        None => return Ok(None),
+      },
+      None => FrameChain::default(),
+    };
     return Ok(Some(ResolvedPinNode {
       page: current_page,
       backend_node_id: hit.backend_node_id,
       frame_id,
-      frame_path,
-      frame_offset,
+      frame_path: chain.path,
+      frame_offset: chain.session_offset,
     }));
   }
 
   Ok(None)
 }
 
-/// Harvest a full [`PinTarget`] purely via CDP on the owning renderer session
-/// (`DOM.getBoxModel` + read-only `Runtime.callFunctionOn(..., throwOnSideEffect: true)`),
-/// used when a remote caller passes only `(x, y)` with no in-page HUD.
-#[expect(
-  dead_code,
-  reason = "exposed as a clean single-value wrapper alongside harvest_pin_target_with_classes"
-)]
-pub(crate) async fn harvest_pin_target(node: &ResolvedPinNode) -> PinTarget {
-  harvest_pin_target_with_classes(node).await.0
+/// Where a frame sits in the page.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct FrameChain {
+  /// Iframe selectors from the top document down to the frame. Empty for the main frame.
+  pub path: Vec<String>,
+  /// Top-left of the frame's own viewport in top-level viewport CSS pixels. Add it to
+  /// coordinates the frame's script reports, such as `getBoundingClientRect()`.
+  pub offset: (f64, f64),
+  /// Top-left of the renderer session hosting the frame. `DOM.getBoxModel` already answers
+  /// relative to the session, so this, not `offset`, is what [`ResolvedPinNode::frame_offset`]
+  /// holds. The two differ for a same-process iframe.
+  pub session_offset: (f64, f64),
 }
 
-/// Variant of [`harvest_pin_target`] that also returns the harvested element class list
-/// for merging into Tier-2 [`super::types::CssProvenance`].
+/// Locate `frame_id` within the page, across same-process and out-of-process iframes.
+/// `None` when the frame is gone.
+pub(crate) async fn frame_chain(main_page: &CdpPage, frame_id: &str) -> Option<FrameChain> {
+  let main_frame = main_page.main_frame_id_or_target().to_owned();
+  let mut chain = FrameChain::default();
+  if frame_id == main_frame {
+    return Some(chain);
+  }
+
+  let mut sessions = vec![main_page.clone()];
+  sessions.extend(main_page.active_renderer_pages());
+
+  let mut current = frame_id.to_owned();
+  let mut measured: Option<Option<String>> = None;
+  for _depth in 0..MAX_IFRAME_PIERCE_DEPTH {
+    let (host, owner) = frame_owner(&sessions, &current).await?;
+    chain.path.insert(0, iframe_selector(host, owner, &current).await?);
+
+    // A box model is relative to its session's root, so only the first iframe met in each
+    // session contributes to the offset.
+    let session = host.primary_session_id().map(str::to_owned);
+    if measured.as_ref() != Some(&session) {
+      let (x, y) = content_origin(host, owner).await.unwrap_or_default();
+      chain.offset.0 += x;
+      chain.offset.1 += y;
+      let same_process = !sessions.iter().any(|page| page.main_frame_id_or_target() == current);
+      if !(measured.is_none() && same_process) {
+        chain.session_offset.0 += x;
+        chain.session_offset.1 += y;
+      }
+      measured = Some(session);
+    }
+
+    let parent = parent_frame_id(&sessions, &current)
+      .await
+      .unwrap_or_else(|| host.main_frame_id_or_target().to_owned());
+    if parent == main_frame {
+      return Some(chain);
+    }
+    current = parent;
+  }
+  None
+}
+
+/// The iframe element embedding `frame_id`, with the session whose document holds it.
+async fn frame_owner<'a>(sessions: &'a [CdpPage], frame_id: &str) -> Option<(&'a CdpPage, i64)> {
+  for page in sessions {
+    if let Ok(owner) = page.send_cdp(&GetFrameOwner { frame_id }).await
+      && owner.backend_node_id > 0
+    {
+      return Some((page, owner.backend_node_id));
+    }
+  }
+  None
+}
+
+async fn parent_frame_id(sessions: &[CdpPage], frame_id: &str) -> Option<String> {
+  for page in sessions {
+    let Ok(tree) = page
+      .transport()
+      .send_command(page.primary_session_id(), "Page.getFrameTree", &json!({}))
+      .await
+    else {
+      continue;
+    };
+    if let Some(parent) = tree.get("frameTree").and_then(|root| parent_in_tree(root, frame_id)) {
+      return Some(parent);
+    }
+  }
+  None
+}
+
+fn parent_in_tree(tree: &Value, frame_id: &str) -> Option<String> {
+  let frame = tree.get("frame")?;
+  if frame.get("id").and_then(Value::as_str) == Some(frame_id) {
+    return frame.get("parentId").and_then(Value::as_str).map(str::to_owned);
+  }
+  tree
+    .get("childFrames")
+    .and_then(Value::as_array)?
+    .iter()
+    .find_map(|child| parent_in_tree(child, frame_id))
+}
+
+async fn iframe_selector(page: &CdpPage, backend_node_id: i64, frame_id: &str) -> Option<String> {
+  let node = ResolvedPinNode {
+    page: page.clone(),
+    backend_node_id,
+    frame_id: None,
+    frame_path: Vec::new(),
+    frame_offset: (0.0, 0.0),
+  };
+  if let Some(selector) =
+    call_readonly_probe_on_node::<String>(&node, "iframe selector", "return uniqueSelector(this);").await
+  {
+    return Some(selector);
+  }
+  let described = page
+    .send_cdp(&DescribeNode {
+      backend_node_id: Some(backend_node_id),
+      ..Default::default()
+    })
+    .await
+    .ok()?;
+  Some(iframe_descriptor_from_attrs(
+    described.node.attributes.as_deref(),
+    frame_id,
+  ))
+}
+
+async fn content_origin(page: &CdpPage, backend_node_id: i64) -> Option<(f64, f64)> {
+  let model = page
+    .send_cdp(&GetBoxModel {
+      backend_node: Some(backend_node_id),
+      ..Default::default()
+    })
+    .await
+    .ok()?
+    .model;
+  match (model.content.first(), model.content.get(1)) {
+    (Some(&x), Some(&y)) if x.is_finite() && y.is_finite() => Some((x, y)),
+    _ => None,
+  }
+}
+
+/// Scroll offset of the session's root document. `DOM.getNodeForLocation` takes document
+/// coordinates, while every caller here holds viewport ones.
+async fn document_scroll(page: &CdpPage) -> (f64, f64) {
+  let reply = page
+    .transport()
+    .send_command(
+      page.primary_session_id(),
+      "Runtime.evaluate",
+      &json!({
+        "expression": "[window.scrollX, window.scrollY]",
+        "returnByValue": true,
+        "throwOnSideEffect": true,
+        "silent": true,
+      }),
+    )
+    .await;
+  let read = |index: usize| {
+    reply
+      .as_ref()
+      .ok()
+      .and_then(|val| val.get("result")?.get("value")?.get(index)?.as_f64())
+      .filter(|v| v.is_finite())
+      .unwrap_or(0.0)
+  };
+  (read(0), read(1))
+}
+
+/// Harvest a full [`PinTarget`] purely via CDP on the owning renderer session, for callers that
+/// pass only `(x, y)` with no in-page HUD, plus the element's class list for merging into
+/// Tier-2 [`super::types::CssProvenance`].
 pub(crate) async fn harvest_pin_target_with_classes(node: &ResolvedPinNode) -> (PinTarget, Vec<String>) {
   let box_rect = fetch_border_box(node).await;
-  let probe: Option<HarvestProbePayload> =
-    call_readonly_probe_on_node(node, HARVEST_PIN_TARGET_JS, HARVEST_PROBE_TIMEOUT_MS).await;
+  let probe: Option<HarvestProbePayload> = call_readonly_probe_on_node(node, "harvest", HARVEST_PIN_TARGET_JS).await;
 
   if let Some(p) = probe {
     let rect = box_rect
@@ -724,7 +845,7 @@ pub(crate) async fn harvest_region_children(page: &Page, rect: ViewportRect) -> 
         "returnByValue": true,
         "throwOnSideEffect": true,
         "silent": true,
-        "timeout": HARVEST_PROBE_TIMEOUT_MS,
+        "timeout": REGION_PROBE_TIMEOUT_MS,
       }),
     ),
   )
@@ -761,7 +882,7 @@ pub(crate) fn page_for_pin_session(main_page: &CdpPage, session_id: Option<&str>
 /// Build a compact frame selector descriptor from `DOM.describeNode` flat key/value attributes.
 pub(crate) fn iframe_descriptor_from_attrs(attrs: Option<&[String]>, fallback_frame_id: &str) -> String {
   if let Some(id) = find_attr(attrs, "id") {
-    return format!("iframe#{id}");
+    return format!("iframe#{}", escape_css_ident(id));
   }
   if let Some(name) = find_attr(attrs, "name") {
     return format!("iframe[name={name:?}]");
@@ -770,6 +891,23 @@ pub(crate) fn iframe_descriptor_from_attrs(attrs: Option<&[String]>, fallback_fr
     return format!("iframe[src={src:?}]");
   }
   format!("iframe[data-frame-id={fallback_frame_id:?}]")
+}
+
+/// Serialize `raw` as a CSS identifier (CSSOM `CSS.escape`).
+fn escape_css_ident(raw: &str) -> String {
+  let mut out = String::with_capacity(raw.len());
+  for (i, ch) in raw.chars().enumerate() {
+    let leading_digit = ch.is_ascii_digit() && (i == 0 || (i == 1 && raw.starts_with('-')));
+    if ch.is_ascii_control() || leading_digit {
+      let _ = write!(out, "\\{:x} ", u32::from(ch));
+    } else if !ch.is_ascii() || ch.is_ascii_alphanumeric() || ch == '_' || (ch == '-' && raw.len() > 1) {
+      out.push(ch);
+    } else {
+      out.push('\\');
+      out.push(ch);
+    }
+  }
+  out
 }
 
 /// Offset a frame-local [`ViewportRect`] into top-level viewport coordinates.
@@ -783,7 +921,8 @@ pub(crate) fn offset_rect(rect: ViewportRect, offset: (f64, f64)) -> ViewportRec
   }
 }
 
-async fn fetch_border_box(node: &ResolvedPinNode) -> Option<ViewportRect> {
+/// Border box of `node` right now, in top-level viewport CSS pixels.
+pub(crate) async fn fetch_border_box(node: &ResolvedPinNode) -> Option<ViewportRect> {
   let box_model = tokio::time::timeout(
     OUTER_CDP_PROBE_TIMEOUT,
     node.page.send_cdp(&GetBoxModel {
@@ -802,8 +941,8 @@ async fn fetch_border_box(node: &ResolvedPinNode) -> Option<ViewportRect> {
 
 async fn call_readonly_probe_on_node<T: for<'de> Deserialize<'de>>(
   node: &ResolvedPinNode,
-  function_declaration: &str,
-  v8_timeout_ms: u64,
+  label: &str,
+  body: &str,
 ) -> Option<T> {
   let resolved = tokio::time::timeout(
     OUTER_CDP_PROBE_TIMEOUT,
@@ -820,34 +959,48 @@ async fn call_readonly_probe_on_node<T: for<'de> Deserialize<'de>>(
   let transport = node.page.transport();
   let sid = node.page.primary_session_id();
 
-  let call_result = tokio::time::timeout(
-    OUTER_CDP_PROBE_TIMEOUT,
-    transport.send_command(
-      sid,
-      "Runtime.callFunctionOn",
-      &json!({
-        "objectId": object_id,
-        "functionDeclaration": function_declaration,
-        "returnByValue": true,
-        "throwOnSideEffect": true,
-        "silent": true,
-        "timeout": v8_timeout_ms,
-      }),
-    ),
-  )
-  .await;
+  let mut value = None;
+  // Which DOM methods V8 takes for free of side effects differs between Chromium versions. The
+  // probes only read, so the guard is a safety net to do without rather than lose the answer.
+  for read_only in [true, false] {
+    let reply = tokio::time::timeout(
+      OUTER_CDP_PROBE_TIMEOUT,
+      transport.send_command(
+        sid,
+        "Runtime.callFunctionOn",
+        &json!({
+          "objectId": object_id,
+          "functionDeclaration": format!("function() {{{DOM_LIB_JS}{PROBE_LIB_JS}{body}}}"),
+          "returnByValue": true,
+          "throwOnSideEffect": read_only,
+          "silent": true,
+        }),
+      ),
+    )
+    .await;
+    let Ok(Ok(reply)) = reply else { break };
+    let Some(reason) = probe_exception(&reply) else {
+      value = reply.pointer("/result/value").cloned();
+      break;
+    };
+    tracing::debug!(target: "ferridriver::annotate", probe = label, read_only, %reason, "page probe failed");
+  }
 
   let _ = node.page.send_cdp(&ReleaseObject { object_id: &object_id }).await;
+  serde_json::from_value(value.filter(|value| !value.is_null())?).ok()
+}
 
-  let reply = call_result.ok()?.ok()?;
-  if reply.get("exceptionDetails").is_some() {
-    return None;
-  }
-  let value = reply.get("result")?.get("value")?;
-  if value.is_null() {
-    return None;
-  }
-  serde_json::from_value(value.clone()).ok()
+/// The exception a `Runtime.callFunctionOn` reply carries, if any.
+pub(crate) fn probe_exception(reply: &Value) -> Option<String> {
+  let details = reply.get("exceptionDetails")?;
+  Some(
+    details
+      .pointer("/exception/description")
+      .or_else(|| details.get("text"))
+      .and_then(Value::as_str)
+      .unwrap_or("unknown exception")
+      .to_owned(),
+  )
 }
 
 fn find_attr<'a>(attrs: Option<&'a [String]>, key: &str) -> Option<&'a str> {
@@ -921,5 +1074,18 @@ mod tests {
         height: 30.0,
       }
     );
+  }
+
+  #[test]
+  fn iframe_descriptor_escapes_ids_that_are_not_identifiers() {
+    for (id, selector) in [
+      ("1:low", "iframe#\\31 \\:low"),
+      (":r1:", "iframe#\\:r1\\:"),
+      ("-2", "iframe#-\\32 "),
+      ("caf\u{e9}_a-b", "iframe#caf\u{e9}_a-b"),
+    ] {
+      let attrs = ["id".to_owned(), id.to_owned()];
+      assert_eq!(iframe_descriptor_from_attrs(Some(&attrs), "f"), selector);
+    }
   }
 }

@@ -13,7 +13,11 @@ categories.workspace = true
 [lints]
 workspace = true
 
+[features]
+audit = ["dep:ferridriver-audits"]
+
 [dependencies]
+ferridriver-audits = { workspace = true, optional = true }
 ferridriver = { workspace = true }
 ferridriver-config = { workspace = true }
 ferrijs-expect = { workspace = true }

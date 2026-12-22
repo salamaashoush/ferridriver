@@ -64,12 +64,6 @@ pub(crate) const LC_LOAD: u8 = 0b100;
 /// the page's changes to the DOM objects must not reach them.
 pub(crate) const UTILITY_WORLD: &str = "__ferridriver_utility";
 
-/// The name of the isolated world hosting the live visual annotation HUD.
-pub(crate) const ANNOTATE_WORLD: &str = "ferridriver:annotate";
-
-/// Tracked `(session_id, frame_id) -> executionContextId` entries for [`ANNOTATE_WORLD`].
-type AnnotateWorldMap = FxHashMap<(Option<String>, String), i64>;
-
 /// A dedicated worker's own session, auto-attached under its page's.
 pub struct CdpWorker {
   transport: Arc<CdpTransport>,
@@ -1030,16 +1024,6 @@ pub struct CdpPageInner {
   touch_emulation_enabled: Arc<std::sync::atomic::AtomicBool>,
   /// Shared per-context offline/network state and dedicated worker registry.
   network_registry: Arc<ContextNetworkRegistry>,
-  /// `backendNodeId`s of isolated-world annotation HUD host elements that must
-  /// be stripped (along with all descendants) from `Accessibility.getFullAXTree`.
-  annotate_hidden_backend_ids: Arc<std::sync::RwLock<rustc_hash::FxHashSet<i64>>>,
-  /// Tracked isolated-world `"ferridriver:annotate"` execution contexts keyed
-  /// by `(session_id, frame_id)` for zero-extra-RTT capture hide/restore.
-  annotate_worlds: Arc<std::sync::RwLock<AnnotateWorldMap>>,
-  /// Whether the live visual annotation HUD is currently active on this page.
-  annotate_active: Arc<std::sync::atomic::AtomicBool>,
-  /// Re-entrant nesting depth for transient HUD hide during screenshot capture.
-  annotate_capture_hide_depth: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl std::ops::Deref for CdpPageInner {
@@ -1426,212 +1410,63 @@ impl CdpPage {
 
   /// Whether this page is driven by Lightpanda's CDP server.
   #[must_use]
-  pub(crate) fn is_lightpanda(&self) -> bool {
+  pub fn is_lightpanda(&self) -> bool {
     self.flavor.is_lightpanda()
   }
 
   /// Primary CDP session id attached to this page target, if flattened.
   #[must_use]
-  pub(crate) fn primary_session_id(&self) -> Option<&str> {
+  pub fn primary_session_id(&self) -> Option<&str> {
     self.session_id.as_deref()
   }
 
   /// Underlying CDP transport shared by this page and its child renderers.
   #[must_use]
-  pub(crate) fn transport(&self) -> &Arc<CdpTransport> {
+  pub fn transport(&self) -> &Arc<CdpTransport> {
     &self.transport
   }
 
   /// Top-level frame id if cached, otherwise the target id (identical for page targets).
   #[must_use]
-  pub(crate) fn main_frame_id_or_target(&self) -> &str {
+  pub fn main_frame_id_or_target(&self) -> &str {
     self.main_frame_id.get().map_or(&*self.target_id, String::as_str)
   }
 
   /// Active OOPIF child renderer pages attached under this page.
   #[must_use]
-  pub(crate) fn active_renderer_pages(&self) -> Vec<Self> {
+  pub fn active_renderer_pages(&self) -> Vec<Self> {
     self.renderer_pages()
   }
 
   /// Resolve the OOPIF renderer owning `frame_id`, if different from this page's session.
-  pub(crate) async fn renderer_for_frame(&self, frame_id: &str) -> Result<Option<Box<Self>>> {
+  ///
+  /// # Errors
+  ///
+  /// Returns an error when the renderer cannot be attached to.
+  pub async fn renderer_for_frame(&self, frame_id: &str) -> Result<Option<Box<Self>>> {
     self.page_for_frame(frame_id).await
   }
 
   /// Send a strongly typed CDP command to this page's session.
-  pub(crate) async fn send_cdp<C: ferridriver_cdp_proto::Command>(&self, command: &C) -> Result<C::Response> {
+  ///
+  /// # Errors
+  ///
+  /// Returns the protocol error the browser answered with, or that the target closed.
+  pub async fn send_cdp<C: ferridriver_cdp_proto::Command>(&self, command: &C) -> Result<C::Response> {
     self.send_typed(command).await
   }
 
-  /// Register an annotation HUD host element's `backendNodeId` so it (and all
-  /// descendants) are unconditionally stripped from `Accessibility.getFullAXTree`.
-  pub(crate) fn register_annotate_host_backend_id(&self, id: i64) {
-    if id <= 0 {
-      return;
-    }
-    self
-      .annotate_hidden_backend_ids
-      .write()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .insert(id);
-  }
-
-  /// Returns `true` when `id` belongs to a registered annotation HUD host.
-  #[must_use]
-  pub(crate) fn is_annotate_host_backend_id(&self, id: i64) -> bool {
-    self
-      .annotate_hidden_backend_ids
-      .read()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .contains(&id)
-  }
-
-  /// Remove all registered annotation HUD host `backendNodeId`s.
-  pub(crate) fn clear_annotate_host_backend_ids(&self) {
-    self
-      .annotate_hidden_backend_ids
-      .write()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .clear();
-  }
-
-  /// Record an isolated-world `"ferridriver:annotate"` execution context for
-  /// fast capture-hide/restore across main and OOPIF sessions.
-  pub(crate) fn register_annotate_world(&self, session_id: Option<&str>, frame_id: &str, context_id: i64) {
-    self
-      .annotate_worlds
-      .write()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .insert((session_id.map(str::to_owned), frame_id.to_owned()), context_id);
-  }
-
-  /// Drop a destroyed `"ferridriver:annotate"` execution context.
-  pub(crate) fn unregister_annotate_context(&self, session_id: Option<&str>, context_id: i64) {
-    self
-      .annotate_worlds
-      .write()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .retain(|(sid, _), &mut cid| !(sid.as_deref() == session_id && cid == context_id));
-  }
-
-  /// Clear all tracked `"ferridriver:annotate"` contexts for `session_id`.
-  pub(crate) fn clear_annotate_worlds_for_session(&self, session_id: Option<&str>) {
-    self
-      .annotate_worlds
-      .write()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .retain(|(sid, _), _| sid.as_deref() != session_id);
-  }
-
-  /// Clear all tracked `"ferridriver:annotate"` contexts across all sessions.
-  pub(crate) fn clear_annotate_worlds(&self) {
-    self
-      .annotate_worlds
-      .write()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .clear();
-  }
-
-  /// Toggle whether the live visual annotation HUD is active on this page.
-  pub(crate) fn set_annotate_active(&self, active: bool) {
-    self.annotate_active.store(active, std::sync::atomic::Ordering::Release);
-  }
-
-  /// Whether the live visual annotation HUD is currently active on this page.
-  #[must_use]
-  pub(crate) fn is_annotate_active(&self) -> bool {
-    self.annotate_active.load(std::sync::atomic::Ordering::Acquire)
-  }
-
-  /// Transiently hide the isolated-world annotation HUD before capturing a
-  /// screenshot. Returns `true` if the caller must later invoke
-  /// [`Self::restore_annotate_hud_after_capture`]. Re-entrant safe.
-  pub(crate) async fn hide_annotate_hud_for_capture(&self) -> bool {
-    if !self.is_annotate_active() {
-      return false;
-    }
-    let prev = self
-      .annotate_capture_hide_depth
-      .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    if prev == 0 {
-      self.set_annotate_capture_hidden(true).await;
-    }
-    true
-  }
-
-  /// Restore the isolated-world annotation HUD after screenshot capture.
-  /// Matches a prior `true` return from [`Self::hide_annotate_hud_for_capture`].
-  pub(crate) async fn restore_annotate_hud_after_capture(&self) {
-    let prev = self
-      .annotate_capture_hide_depth
-      .try_update(
-        std::sync::atomic::Ordering::AcqRel,
-        std::sync::atomic::Ordering::Acquire,
-        |depth| depth.checked_sub(1),
-      )
-      .unwrap_or(0);
-    if prev == 1 {
-      self.set_annotate_capture_hidden(false).await;
-    }
-  }
-
-  async fn set_annotate_capture_hidden(&self, hidden: bool) {
-    let expr = if hidden {
-      "globalThis.__fdAnnotateCtrl && globalThis.__fdAnnotateCtrl.setCaptureHidden(true)"
+  /// Stop `task` when this page closes, like the page's own listeners.
+  pub fn abort_task_on_close(&self, task: tokio::task::AbortHandle) {
+    let mut tasks = self
+      .listener_tasks
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if self.is_closed() {
+      task.abort();
     } else {
-      "globalThis.__fdAnnotateCtrl && globalThis.__fdAnnotateCtrl.setCaptureHidden(false)"
-    };
-    let targets: Vec<(Option<String>, i64)> = {
-      let guard = self
-        .annotate_worlds
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-      guard.iter().map(|((sid, _), &ctx_id)| (sid.clone(), ctx_id)).collect()
-    };
-    if targets.is_empty() {
-      // Fallback: resolve main frame's existing annotate isolated world.
-      let fid = self.main_frame_id_or_target();
-      if let Ok(world) = self
-        .send_typed(&ferridriver_cdp_proto::page::CreateIsolatedWorld {
-          frame_id: fid,
-          world_name: Some(ANNOTATE_WORLD),
-          grant_univeral_access: Some(true),
-        })
-        .await
-      {
-        let _ = self
-          .send_typed(&ferridriver_cdp_proto::runtime::Evaluate {
-            expression: expr,
-            context_id: Some(world.execution_context_id),
-            return_by_value: Some(true),
-            await_promise: Some(false),
-            user_gesture: None,
-            silent: Some(true),
-          })
-          .await;
-      }
-      return;
+      tasks.push(task);
     }
-    let futs = targets.into_iter().map(|(sid, ctx_id)| {
-      let transport = Arc::clone(&self.transport);
-      async move {
-        let _ = transport
-          .send(
-            sid.as_deref(),
-            &ferridriver_cdp_proto::runtime::Evaluate {
-              expression: expr,
-              context_id: Some(ctx_id),
-              return_by_value: Some(true),
-              await_promise: Some(false),
-              user_gesture: None,
-              silent: Some(true),
-            },
-          )
-          .await;
-      }
-    });
-    let _ = futures::future::join_all(futs).await;
   }
 
   /// Unpause a popup target parked by `Target.setAutoAttach`'s

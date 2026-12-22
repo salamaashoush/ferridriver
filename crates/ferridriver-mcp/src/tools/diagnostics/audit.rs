@@ -1,9 +1,10 @@
+use ferridriver_audits::PageAudits as _;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use ferridriver::accessibility::AccessibilityOptions;
-use ferridriver::audit::{AuditCategorySelection, AuditOptions};
-use ferridriver::audits::{AuditCategory, PageQualityOptions};
+use ferridriver_audits::audit::{AuditCategorySelection, AuditOptions};
+use ferridriver_audits::{AuditCategory, PageQualityOptions};
 use rmcp::{ErrorData, model::CallToolResult};
 
 use super::{artifact_rel_path, json_pretty, ok_with_artifact};

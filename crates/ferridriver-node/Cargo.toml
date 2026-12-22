@@ -11,6 +11,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 ferridriver = { workspace = true }
+ferridriver-audits = { workspace = true }
+ferridriver-perf = { workspace = true }
 ferridriver-codegen = { workspace = true }
 ferridriver-session = { workspace = true }
 

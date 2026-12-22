@@ -1595,6 +1595,48 @@ crate::bindings::macros::qjs_impl! {
       .await;
   }
 
+  /// `page.answerAnnotation(batchId, pin, message, options?)` — tell the person something
+  /// about a sent pin, optionally settling it.
+  ///
+  /// # Errors
+  ///
+  /// Rejects for an unknown batch or pin, an empty message, or an unknown `status`.
+  #[qjs(rename = "answerAnnotation")]
+  pub async fn answer_annotation<'js>(
+    &self,
+    call_site: crate::bindings::CallSite,
+    ctx: rquickjs::Ctx<'js>,
+    batch_id: String,
+    pin: rquickjs::Coerced<String>,
+    message: String,
+    options: Opt<rquickjs::Value<'js>>,
+  ) -> rquickjs::Result<rquickjs::Value<'js>> {
+    call_site
+      .scope(async move {
+        self
+          .answer_annotation_impl(&ctx, &batch_id, &pin.0, &message, options)
+          .await
+      })
+      .await
+  }
+
+  /// `page.annotationReplies()` — take the messages people wrote about sent pins that
+  /// nobody has taken yet.
+  ///
+  /// # Errors
+  ///
+  /// Rejects when the result cannot be converted.
+  #[qjs(rename = "annotationReplies")]
+  pub async fn annotation_replies<'js>(
+    &self,
+    call_site: crate::bindings::CallSite,
+    ctx: rquickjs::Ctx<'js>,
+  ) -> rquickjs::Result<rquickjs::Value<'js>> {
+    call_site
+      .scope(async move { self.annotation_replies_impl(&ctx).await })
+      .await
+  }
+
   /// `page.annotations(): Promise<AnnotationBatch[]>` — list all batches
   /// currently retained in this page's annotation store.
   ///

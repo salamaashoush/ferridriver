@@ -395,10 +395,6 @@ impl CdpBrowser {
       drag_manager: DragManagerState::new(),
       touch_emulation_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
       network_registry: Arc::clone(network_registry),
-      annotate_hidden_backend_ids: Arc::default(),
-      annotate_worlds: Arc::default(),
-      annotate_active: Arc::default(),
-      annotate_capture_hide_depth: Arc::default(),
     }));
     page.transport.register_lifecycle_tracker(
       page.session_id.as_deref().unwrap_or(""),

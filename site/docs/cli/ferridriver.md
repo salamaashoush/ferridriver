@@ -17,6 +17,7 @@ ferridriver [GLOBAL FLAGS] <SUBCOMMAND> [ARGS]
 |------------|-------|---------|
 | `ferridriver init` | — | Scaffold a new TypeScript, BDD, or Rust (`--rust`) test project |
 | `ferridriver mcp` | — | Run the MCP server (stdio or HTTP) for AI agents |
+| `ferridriver annotate` | — | Open a page for a person to pin elements on, or wait for the next batch (`annotate wait`) |
 | `ferridriver test` | `t` | Run TypeScript / JavaScript Playwright-style specs (`*.spec.ts`, `*.test.ts`) without Node |
 | `ferridriver bdd` | `b` | Run Gherkin features with Rust and / or JS / TS step definitions |
 | `ferridriver rust-test` | `rt` | Run Rust `#[ferritest]` harnesses and Cargo tests (`cargo test` / `cargo nextest`) |
@@ -125,11 +126,24 @@ Scaffolds a ready-to-run project in `DIR` (defaults to the current directory):
 ferridriver mcp [CONFIG FLAGS] [BROWSER FLAGS]
                 [--transport stdio|http] [--host ADDR] [--port N]
                 [--token TOKEN]... [--exit-with-stdin]
+                [--annotate | --no-annotate | --annotate-mode disabled|local|remote|hybrid]
+                [--annotate-token TOKEN]
 ```
 
 Starts the Model Context Protocol server with 13 tools for coding agents. Binding a non-loopback `--host` requires at least one `--token` (or comma-separated `FERRIDRIVER_MCP_TOKEN`); each distinct token receives its own isolated set of browsers. `--exit-with-stdin` tears down the HTTP server and its browsers when stdin closes.
 
 See [MCP overview](/mcp/overview) and [Client setup](/mcp/setup).
+
+## `ferridriver annotate`
+
+```text
+ferridriver annotate [URL] [--prompt TEXT] [--output-dir DIR] [--mcp-port N]
+                     [--auto-connect | --attach SESSION | --ws-endpoint URL]
+ferridriver annotate wait [--session NAME] [--after N] [--timeout SECONDS] [--json]
+                          [--mcp-url URL [--token TOKEN]]
+```
+
+Opens a headed Chromium window with the annotation dock. `annotate wait` blocks until the next batch, prints it, and exits; each run returns the next batch no earlier run has returned. See [Visual annotations](/mcp/annotations).
 
 ## `ferridriver test`
 
@@ -373,6 +387,7 @@ See [Reporters](/test-runner/reporters) for the full reporter catalog and config
 | `FERRIDRIVER_BROWSERS_PATH` | Override the browser binary cache directory. |
 | `FERRIDRIVER_WEBKIT` | Override the Playwright WebKit binary path. |
 | `FERRIDRIVER_MCP_TOKEN` | Comma-separated bearer tokens for `ferridriver mcp --transport http`. |
+| `FERRIDRIVER_ANNOTATE_TOKEN` | Bearer token for the `/annotate/*` endpoints of `ferridriver mcp --annotate-mode remote`. |
 | `FERRIDRIVER_BROWSER_TOKEN` | Bearer token for `ferridriver browser serve`. |
 | `FERRIDRIVER_BROWSER_PROXY` | Upstream proxy URL (with optional credentials) for `ferridriver browser serve`. |
 | `FERRIDRIVER_SESSION_TOKEN` | Bearer token for TCP `ferridriver session open --host ...`. |

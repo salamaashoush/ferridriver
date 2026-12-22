@@ -31,7 +31,8 @@ Ferridriver `v0.9.0` is organized into **29 publishable crates** on [crates.io](
 | [`ferridriver-adb`](https://crates.io/crates/ferridriver-adb) | [docs](https://docs.rs/ferridriver-adb/0.9.0) | ADB wire-protocol client and Android UI Automator driver |
 | [`ferridriver-perf`](https://crates.io/crates/ferridriver-perf) | [docs](https://docs.rs/ferridriver-perf/0.9.0) | Chrome performance trace parser and 19 DevTools-compatible insights in pure Rust |
 | [`ferridriver-heap`](https://crates.io/crates/ferridriver-heap) | [docs](https://docs.rs/ferridriver-heap/0.9.0) | V8 heap snapshot analysis: retained sizes, dominators, diffs, and retaining paths |
-| [`ferridriver-audits`](https://crates.io/crates/ferridriver-audits) | [docs](https://docs.rs/ferridriver-audits/0.9.0) | Lighthouse-compatible SEO and best-practices page quality audits |
+| [`ferridriver-audits`](https://crates.io/crates/ferridriver-audits) | [docs](https://docs.rs/ferridriver-audits/0.9.0) | Audits of live pages: performance, page quality, security, and heap snapshots |
+| [`ferridriver-annotate`](https://crates.io/crates/ferridriver-annotate) | [docs](https://docs.rs/ferridriver-annotate) | Visual annotation of live pages for people and coding agents |
 | [`ferridriver-trace`](https://crates.io/crates/ferridriver-trace) | [docs](https://docs.rs/ferridriver-trace/0.9.0) | Read, summarize, and redact Playwright v8 trace archives and format selectors as locators |
 | [`ferridriver-viewer`](https://crates.io/crates/ferridriver-viewer) | [docs](https://docs.rs/ferridriver-viewer/0.9.0) | Embedded Playwright-compatible trace viewer, UI mode, recorder, and HTML report web apps |
 | [`ferridriver-install`](https://crates.io/crates/ferridriver-install) | [docs](https://docs.rs/ferridriver-install/0.9.0) | Browser binary, driver, and runtime downloader and cache manager |

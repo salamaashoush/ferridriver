@@ -255,12 +255,49 @@ impl CdpPage {
       if let Some(id) = self.peek_frame_context(frame_id) {
         return Ok(id);
       }
-      if tokio::time::timeout_at(deadline, notified).await.is_err() {
+      let grace = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+      if tokio::time::timeout_at(grace.min(deadline), notified.as_mut())
+        .await
+        .is_ok()
+      {
+        continue;
+      }
+      if tokio::time::Instant::now() >= deadline {
         return Err(FerriError::Backend(format!(
           "No execution context found for frame '{frame_id}'. Frame may not be loaded yet."
         )));
       }
+      let _ = tokio::time::timeout_at(deadline, Box::pin(self.create_frame_context(frame_id))).await;
     }
+  }
+
+  /// Make Chrome create the main world of a child frame. It does so by itself only while
+  /// no debugger has detached from the page: after that, a frame without scripts has no
+  /// context, and has not run its init scripts, until something needs one.
+  async fn create_frame_context(&self, frame_id: &str) -> Result<()> {
+    use ferridriver_cdp_proto::dom::{DescribeNode, GetFrameOwner, ResolveNode};
+    let owner = self.send_typed(&GetFrameOwner { frame_id }).await?;
+    let described = self
+      .send_typed(&DescribeNode {
+        backend_node_id: Some(owner.backend_node_id),
+        ..Default::default()
+      })
+      .await?;
+    let Some(document) = described.node.content_document else {
+      return Ok(());
+    };
+    let resolved = self
+      .send_typed(&ResolveNode {
+        backend_node_id: Some(document.backend_node_id),
+        ..Default::default()
+      })
+      .await?;
+    if let Some(ref object_id) = resolved.object.object_id {
+      self
+        .send_typed(&ferridriver_cdp_proto::runtime::ReleaseObject { object_id })
+        .await?;
+    }
+    Ok(())
   }
 
   /// ferridriver's equivalent of Playwright's

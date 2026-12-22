@@ -28,7 +28,8 @@ flowchart TB
   subgraph Analysis [Diagnostics & Audits]
     PERF["ferridriver-perf<br/>(CWV · Lantern)"]
     HEAP["ferridriver-heap<br/>(V8 heap snapshots)"]
-    AUD["ferridriver-audits<br/>(axe · security · SEO)"]
+    AUD["ferridriver-audits<br/>(performance · SEO · security · heap)"]
+    ANN["ferridriver-annotate<br/>(visual annotation)"]
   end
 
   Core["ferridriver (core)<br/>Browser · BrowserContext · Page · Frame · Locator · ElementHandle"]
@@ -53,6 +54,14 @@ flowchart TB
   BDD --> TEST
   BDD --> SCR
   MCP --> Core
+  MCP --> ANN
+  MCP --> AUD
+  SCR --> ANN
+  SCR --> AUD
+  ANN --> Core
+  AUD --> Core
+  AUD --> PERF
+  AUD --> HEAP
   MCP --> SCR
   CG --> Core
   TEST --> Core

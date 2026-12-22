@@ -142,7 +142,7 @@ pub fn browser_state_for(
   browser_state_for_with_secrets(mode, backend, headless, config, config.scoped_secrets())
 }
 
-/// Build [`BrowserState`] using a pre-constructed [`ScopedSecretStore`] so the
+/// Build [`BrowserState`] using a pre-constructed [`ferridriver::secret_fill::ScopedSecretStore`] so the
 /// exact same `Arc` can be shared across `BrowserContextOptions`, [`McpServer`],
 /// and [`ferridriver_script::ScriptEngine`].
 #[must_use]
@@ -326,6 +326,33 @@ impl McpServer {
     }
   }
 
+  /// Keep what people annotate on disk under the artifacts root, so it outlives this
+  /// server, and take what a `ferridriver annotate` window of this project left.
+  ///
+  /// Off by default. Servers sharing one artifacts root for different clients must leave it
+  /// off: a restart could hand one client's feedback to another.
+  #[must_use]
+  pub fn with_saved_annotations(self) -> Self {
+    if let Some(ref artifacts) = self.artifacts_dir {
+      let (secrets, scoped) = (self.secrets.clone(), Arc::clone(&self.scoped_secrets));
+      self.state.save_annotations_in(
+        artifacts.root().join("annotations").join("saved"),
+        Arc::new(move |value| {
+          secrets.redact_json(value);
+          scoped.redact_json(value);
+        }),
+      );
+    }
+    if self.annotation_mode.allows_local_hud()
+      && let Ok(workspace) = std::env::current_dir()
+    {
+      self
+        .state
+        .read_annotation_inbox(&ferridriver_annotate::Inbox::of_workspace(&workspace));
+    }
+    self
+  }
+
   /// Enable or disable the interactive `annotate` MCP tool at startup
   /// (default: `!config.strict_sandbox()`).
   #[must_use]
@@ -365,7 +392,7 @@ impl McpServer {
 
   /// Return (or lazily create) the per-session live visual annotation store.
   #[must_use]
-  pub fn annotation_store(&self, session: &str) -> Arc<ferridriver::annotate::AnnotationStore> {
+  pub fn annotation_store(&self, session: &str) -> Arc<ferridriver_annotate::AnnotationStore> {
     self.state.annotation_store(session)
   }
 

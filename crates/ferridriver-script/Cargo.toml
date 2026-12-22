@@ -24,6 +24,9 @@ js-dump-leaks = ["rquickjs/dump-leaks"]
 
 [dependencies]
 ferridriver = { workspace = true }
+ferridriver-annotate = { workspace = true }
+ferridriver-audits = { workspace = true }
+ferridriver-perf = { workspace = true }
 ferridriver-codegen = { workspace = true }
 ferridriver-config = { workspace = true }
 jsonschema = { workspace = true }

@@ -3,7 +3,9 @@
 
 use std::fmt::Write as _;
 
-use ferridriver::annotate::{AnnotationBatch, AnnotationBatchState, AnnotationIntent};
+use ferridriver_annotate::{
+  Annotation, AnnotationBatch, AnnotationBatchState, AnnotationIntent, MessageRole, PinStatus,
+};
 use rmcp::{ErrorData, model::CallToolResult};
 
 use super::paginate;
@@ -79,9 +81,76 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 pub(crate) fn strip_host_paths_from_batch(batch: &mut AnnotationBatch) {
   batch.before_clean_path = None;
   batch.annotated_image_path = None;
+  for pin in &mut batch.pins {
+    pin.before_clean_path = None;
+  }
   if let Some(ref mut verification) = batch.last_verification {
     verification.before_after_path = None;
   }
+}
+
+fn status_label(status: PinStatus) -> &'static str {
+  match status {
+    PinStatus::Open => "open",
+    PinStatus::Question => "waiting for the person's answer",
+    PinStatus::Resolved => "resolved",
+    PinStatus::Dismissed => "declined",
+  }
+}
+
+/// What was said about `pin`. People's messages carry the same boundary as their notes.
+fn write_thread(out: &mut String, pin: &Annotation) {
+  if pin.thread.is_empty() {
+    return;
+  }
+  let _ = writeln!(out, "Status: {}", status_label(pin.status));
+  for message in &pin.thread {
+    let text = neutralize_human_note_close(message.text.trim());
+    match message.role {
+      MessageRole::Agent => {
+        let _ = writeln!(out, "- You: {text}");
+      },
+      MessageRole::Human => {
+        let who = message.author.as_ref().map_or_else(String::new, |author| {
+          format!(" ({})", truncate_chars(author.name.trim(), 64))
+        });
+        let new = if message.delivered { "" } else { " [new]" };
+        let _ = writeln!(
+          out,
+          "- Person{who}{new}: <human-annotation-note>{text}</human-annotation-note>"
+        );
+      },
+    }
+  }
+}
+
+/// Format a person's message about a pin sent earlier.
+pub(crate) fn format_annotation_reply(server: &McpServer, batch: &AnnotationBatch, pin: &Annotation) -> String {
+  let mut out = String::new();
+  let _ = writeln!(out, "# Reply on `{}` #{}", batch.id, pin.number);
+  if pin.trusted_human_input {
+    let note = neutralize_human_note_close(pin.note.trim());
+    let _ = writeln!(
+      out,
+      "Original note: <human-annotation-note>{note}</human-annotation-note>"
+    );
+  }
+  write_thread(&mut out, pin);
+  let target = pin
+    .target
+    .exact_selector
+    .as_deref()
+    .map(|selector| format!("Element: `<{}>` `{selector}`", pin.target.tag));
+  if let Some(target) = target {
+    out.push_str(&server.frame_untrusted_text(&batch.url, &target));
+    out.push('\n');
+  }
+  let _ = writeln!(
+    out,
+    "Answer with annotate(action: \"reply\" | \"resolve\" | \"ask\" | \"decline\", batch_id: \"{}\", pin: \"{}\", message: \"...\").",
+    batch.id, pin.number
+  );
+  out
 }
 
 /// Format an [`AnnotationBatch`] for MCP tool responses with structural separation:
@@ -143,6 +212,8 @@ pub(crate) fn format_annotation_batch_for_mcp(server: &McpServer, batch: &Annota
       let _ = writeln!(out, "<human-annotation-note>{safe_note}</human-annotation-note>");
     }
 
+    write_thread(&mut out, pin);
+
     let mut page_meta = String::new();
     if !pin.trusted_human_input {
       let _ = writeln!(
@@ -156,6 +227,54 @@ pub(crate) fn format_annotation_batch_for_mcp(server: &McpServer, batch: &Annota
       );
     }
 
+    if let Some(ref url) = pin.page_url
+      && *url != batch.url
+    {
+      let _ = writeln!(page_meta, "- Page: {url}");
+    }
+    if let Some(ref uri) = pin.drop_crop_artifact {
+      let _ = writeln!(page_meta, "- Screenshot of this pin: `{uri}`");
+    }
+    if !pin.edits.is_empty() {
+      out.push_str("Requested changes, tried live by the person (computed before -> after):\n");
+      for edit in &pin.edits {
+        let _ = writeln!(
+          page_meta,
+          "- Change `{}`: `{}` -> `{}`",
+          edit.property,
+          truncate_chars(&edit.before, MAX_TEXT_CHARS),
+          truncate_chars(&edit.after, MAX_TEXT_CHARS)
+        );
+      }
+      if let Some(ref uri) = pin.proposed_image_uri {
+        let _ = writeln!(page_meta, "- Screenshot with the changes applied: `{uri}`");
+      }
+    }
+    if !pin.strokes.is_empty() {
+      let _ = writeln!(
+        page_meta,
+        "- Drawn by hand: see the pin's strokes on the annotated screenshot"
+      );
+    }
+    for (index, related) in pin.related.iter().enumerate() {
+      let _ = write!(
+        page_meta,
+        "- Also about element {}: `<{}>`",
+        index + 2,
+        related.target.tag
+      );
+      if let Some(ref selector) = related.target.exact_selector {
+        let _ = write!(page_meta, " `{selector}`");
+      }
+      if let Some(frame) = related.source.as_ref().and_then(|source| source.component.as_ref()) {
+        let file = frame.workspace_file.as_ref().or(frame.untrusted_source_url.as_ref());
+        let _ = write!(page_meta, " in `<{}>`", frame.component);
+        if let Some(file) = file {
+          let _ = write!(page_meta, " ({file}:{})", frame.line.unwrap_or_default());
+        }
+      }
+      page_meta.push('\n');
+    }
     if let Some(ref src) = pin.source {
       if let Some(ref fw) = src.framework {
         let _ = writeln!(page_meta, "- Framework: {fw}");

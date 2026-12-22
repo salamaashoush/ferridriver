@@ -976,12 +976,12 @@ mod tests {
     let mut command = tokio::process::Command::new("sh");
     command
       .arg("-c")
-      .arg("(sleep 0.3; touch \"$1\") & wait")
+      .arg("(sleep 1; touch \"$1\") & wait")
       .arg("android-test")
       .arg(&marker);
     let result = tokio::time::timeout(Duration::from_millis(100), output(command, None, None)).await;
     assert!(result.is_err());
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     assert!(!marker.exists());
   }
 

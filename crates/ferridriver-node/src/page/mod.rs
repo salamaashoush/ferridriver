@@ -17,6 +17,7 @@ use crate::types::{
   AccessibilityAuditOptions, AccessibilityReport, GotoOptions, MetricData, PageQualityOptions, PageQualityReport,
   PageToolGroup, ScreenshotOptions, SnapshotForAiOptions,
 };
+use ferridriver_audits::PageAudits as _;
 use std::sync::{Arc, Mutex};
 
 use ferridriver::protocol::SerializedArgument;
@@ -454,10 +455,10 @@ impl Page {
     ts_return_type = "Promise<Record<string, unknown>>"
   )]
   pub async fn audit(&self, options: Option<serde_json::Value>) -> Result<serde_json::Value> {
-    let opts: ferridriver::audit::AuditOptions = match options {
+    let opts: ferridriver_audits::audit::AuditOptions = match options {
       Some(value) if !value.is_null() => serde_json::from_value(value)
         .map_err(|e| napi::Error::new(napi::Status::InvalidArg, format!("invalid audit options: {e}")))?,
-      _ => ferridriver::audit::AuditOptions::default(),
+      _ => ferridriver_audits::audit::AuditOptions::default(),
     };
     let report = self.inner.audit().options(opts).await.into_napi()?;
     let passed_budget = report.passed_budget();
@@ -479,14 +480,14 @@ impl Page {
     ts_return_type = "Promise<Record<string, unknown>>"
   )]
   pub async fn analyze_performance(&self, options: Option<serde_json::Value>) -> Result<serde_json::Value> {
-    let opts: ferridriver::audit::PerformanceOptions = match options {
+    let opts: ferridriver_audits::audit::PerformanceOptions = match options {
       Some(value) if !value.is_null() => serde_json::from_value(value).map_err(|e| {
         napi::Error::new(
           napi::Status::InvalidArg,
           format!("invalid analyzePerformance options: {e}"),
         )
       })?,
-      _ => ferridriver::audit::PerformanceOptions::default(),
+      _ => ferridriver_audits::audit::PerformanceOptions::default(),
     };
     let report = self.inner.analyze_performance().options(opts).await.into_napi()?;
     serde_json::to_value(&report)

@@ -101,3 +101,27 @@ test('an attached existing tab gets the media emulation a new page would', async
     await owner.close();
   }
 });
+
+test('frames without scripts stay usable after another client left the page', async () => {
+  runOnceAcrossProjects();
+  const server = await chromium().launchServer({ headless: true });
+  const stays = await chromium().connectOverCDP(server.wsEndpoint());
+  const leaves = await chromium().connectOverCDP(server.wsEndpoint());
+  try {
+    const page = await stays.contexts()[0].newPage();
+    await page.addInitScript(() => ((window as any).seeded = true));
+    await expect.poll(async () => (await leaves.contexts()[0].pages()).length).toBeGreaterThan(1);
+    await leaves.close();
+
+    const started = Date.now();
+    await page.setContent('<iframe name="quiet" srcdoc="<button>Inside</button>"></iframe>');
+    const frame = page.frame('quiet')!;
+    expect(await frame.evaluate(() => (window as any).seeded)).toBe(true);
+    await page.screenshot();
+    // Each frame used to cost two seconds, several times over.
+    expect(Date.now() - started).toBeLessThan(2000);
+  } finally {
+    await stays.close();
+    await server.close();
+  }
+});

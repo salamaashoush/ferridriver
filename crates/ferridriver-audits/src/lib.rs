@@ -41,15 +41,28 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+pub mod audit;
+pub mod heap;
+pub mod page;
 pub mod report;
 pub mod robots;
 pub mod security;
 
 mod artifacts;
 mod best_practices;
+mod quality;
 mod seo;
 #[cfg(test)]
 mod tests;
+
+pub use ferridriver_heap;
+pub use ferridriver_perf;
+pub use page::PageAudits;
+
+/// Everything needed to audit a page and set the options of an audit.
+pub mod prelude {
+  pub use crate::page::{AuditAction, PageAudits, PageQualityAction, PerformanceAction, PresetAction};
+}
 
 pub use artifacts::{
   Anchor, Artifacts, ConsoleErrorArtifact, Dimensions, Doctype, Image, Input, Link, MainDocument, Meta, Rect,

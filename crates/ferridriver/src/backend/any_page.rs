@@ -257,6 +257,11 @@ impl AnyPage {
     std::sync::Arc::ptr_eq(self.frame_cache(), other.frame_cache())
   }
 
+  /// Tell the page's overlay, if it has one, that input is coming.
+  pub(crate) async fn announce_input(&self) {
+    self.shared().extensions.before_input().await;
+  }
+
   /// Console / page-error retention backing `page.consoleMessages()` /
   /// `page.pageErrors()`. Pinned to the backend page for the same
   /// reason as [`Self::frame_cache`]: wrappers are minted per tool
@@ -321,7 +326,7 @@ impl AnyPage {
   }
 
   #[must_use]
-  pub(crate) fn is_lightpanda(&self) -> bool {
+  pub fn is_lightpanda(&self) -> bool {
     matches!(self, AnyPage::Cdp(p) if p.is_lightpanda())
   }
 

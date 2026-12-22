@@ -8,6 +8,7 @@
 //! `scripts/perf-diff/compare-page-quality.py` checks the result against
 //! Lighthouse's own verdicts for the same page.
 
+use ferridriver_audits::PageAudits as _;
 use std::io::Write as _;
 
 #[tokio::main]

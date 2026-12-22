@@ -23,7 +23,8 @@
 
 #![recursion_limit = "256"]
 
-mod annotate;
+#[cfg(feature = "annotate")]
+pub mod annotate;
 pub mod bind;
 pub mod browser_dispatch;
 pub mod client;
@@ -53,19 +54,15 @@ pub use pacer::{
   SETTLE_DELAY, ScreencastView,
 };
 pub use protocol::{
-  ANNOTATE_CLEAR_VERB, ANNOTATE_INSPECT_VERB, ANNOTATE_PIN_DELETE_VERB, ANNOTATE_PIN_UPDATE_VERB, ANNOTATE_PIN_VERB,
-  ANNOTATE_SUBMIT_VERB, ANNOTATE_VERIFY_VERB, AUTH_VERB, ActionPhase, AnnotateClearRequest, AnnotateClearResult,
-  AnnotateInspectRequest, AnnotateOptions, AnnotatePinDeleteRequest, AnnotatePinDeleteResult, AnnotatePinRequest,
-  AnnotatePinUpdateRequest, AnnotateSubmitRequest, AnnotateVerifyRequest, AnnotationBatch, CHROME_VERB, CLOSE_VERB,
-  ChromeAction, ChromeResult, Command, EMULATION_SET_VERB, EVIDENCE_SUBSCRIBE_VERB, EmulationPatch, EmulationResult,
-  Event, EventPayload, EvidenceEntry, EvidenceSubscribeRequest, FrameFormat, GeolocationPatch, INPUT_VERB, InputEvent,
-  InputRequest, NativePicker, NativePickerOption, PAGE_SELECT_VERB, PICKER_HIT_TEST_VERB, PICKER_SELECT_VERB,
-  PageAssertion, PageEntry, PageSelectRequest, PickerHitTestRequest, PickerSelectRequest, PickerSelectResult, PinInput,
-  PinPatch, PointInspectResult, QualityTier, RECORDER_ASSERT_VERB, RECORDER_MODE_VERB, RECORDER_NAVIGATE_VERB,
-  RECORDER_SECRET_VERB, RECORDER_START_VERB, RECORDER_STOP_VERB, RUN_VERB, RecorderAssertRequest, RecorderModeRequest,
-  RecorderNavigateRequest, RecorderSecretRequest, RecorderStartRequest, RecordingResult, Response, SCREENCAST_ACK_VERB,
-  SCREENCAST_RESIZE_VERB, SCREENCAST_VERB, ScreenPatch, ScreencastAckRequest, ScreencastRequest,
-  ScreencastResizeRequest, ScriptKind, ScriptRequest, ServerFrame, StagedPinView, VerifyOptions, VerifyReport,
+  AUTH_VERB, ActionPhase, CHROME_VERB, CLOSE_VERB, ChromeAction, ChromeResult, Command, EMULATION_SET_VERB,
+  EVIDENCE_SUBSCRIBE_VERB, EmulationPatch, EmulationResult, Event, EventPayload, EvidenceEntry,
+  EvidenceSubscribeRequest, FrameFormat, GeolocationPatch, INPUT_VERB, InputEvent, InputRequest, NativePicker,
+  NativePickerOption, PAGE_SELECT_VERB, PICKER_HIT_TEST_VERB, PICKER_SELECT_VERB, PageAssertion, PageEntry,
+  PageSelectRequest, PickerHitTestRequest, PickerSelectRequest, PickerSelectResult, QualityTier, RECORDER_ASSERT_VERB,
+  RECORDER_MODE_VERB, RECORDER_NAVIGATE_VERB, RECORDER_SECRET_VERB, RECORDER_START_VERB, RECORDER_STOP_VERB, RUN_VERB,
+  RecorderAssertRequest, RecorderModeRequest, RecorderNavigateRequest, RecorderSecretRequest, RecorderStartRequest,
+  RecordingResult, Response, SCREENCAST_ACK_VERB, SCREENCAST_RESIZE_VERB, SCREENCAST_VERB, ScreenPatch,
+  ScreencastAckRequest, ScreencastRequest, ScreencastResizeRequest, ScriptKind, ScriptRequest, ServerFrame,
   ViewportSize,
 };
 pub use registry::{Registry, SessionDescriptor};

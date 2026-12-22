@@ -13,8 +13,13 @@ categories.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Serve the `annotate.*` verbs.
+annotate = ["dep:ferridriver-annotate"]
+
 [dependencies]
 ferridriver = { workspace = true }
+ferridriver-annotate = { workspace = true, optional = true }
 ferridriver-codegen = { workspace = true }
 ferridriver-types = { workspace = true }
 tokio = { workspace = true }

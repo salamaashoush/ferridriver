@@ -99,6 +99,7 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Input.dispatchMouseEvent`, the target has closed, or the command
   /// outlives its time budget.
   pub async fn click_at_with(&self, x: f64, y: f64, args: &super::super::BackendClickArgs) -> Result<()> {
+    self.shared.extensions.before_input().await;
     let button = args.button.as_cdp();
     let mods = self.keyboard.modifiers();
     // Steps-1 intermediate mousemoves + one final at (x,y). Playwright
@@ -215,6 +216,7 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Input.dispatchMouseEvent`, the target has closed, or the command
   /// outlives its time budget.
   pub async fn hover_at_with(&self, x: f64, y: f64, args: &super::super::BackendHoverArgs) -> Result<()> {
+    self.shared.extensions.before_input().await;
     let mods = self.keyboard.modifiers();
     let steps = args.steps.max(1);
     let skip_move = steps == 1
@@ -269,6 +271,7 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Emulation.setTouchEmulationEnabled` or `Input.dispatchTouchEvent`,
   /// the target has closed, or the command outlives its time budget.
   pub async fn tap_at_with(&self, x: f64, y: f64) -> Result<()> {
+    self.shared.extensions.before_input().await;
     let mods = self.keyboard.modifiers();
     if !self.touch_emulation_enabled.load(std::sync::atomic::Ordering::Relaxed) {
       self
@@ -501,6 +504,7 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Input.dispatchMouseEvent` or `Input.dispatchDragEvent`, the target
   /// has closed, or the command outlives its time budget.
   pub async fn move_mouse(&self, x: f64, y: f64) -> Result<()> {
+    self.shared.extensions.before_input().await;
     // Route through the drag manager (Playwright `RawMouse.move` →
     // `DragManager.interceptDragCausedByMove`): while a native drag is
     // in flight the move is re-dispatched as `dragOver`; while the left
@@ -545,6 +549,7 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Input.dispatchMouseEvent` or `Input.dispatchDragEvent` for any step,
   /// the target has closed, or the command outlives its time budget.
   pub async fn move_mouse_smooth(&self, from_x: f64, from_y: f64, to_x: f64, to_y: f64, steps: u32) -> Result<()> {
+    self.shared.extensions.before_input().await;
     let steps = steps.max(1);
     for i in 1..=steps {
       let t = f64::from(i) / f64::from(steps);
@@ -563,6 +568,7 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Input.dispatchMouseEvent`, the target has closed, or the command
   /// outlives its time budget.
   pub async fn mouse_wheel(&self, x: f64, y: f64, delta_x: f64, delta_y: f64) -> Result<()> {
+    self.shared.extensions.before_input().await;
     self
       .cmd(
         "Input.dispatchMouseEvent",
@@ -584,6 +590,7 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Input.dispatchMouseEvent`, the target has closed, or the command
   /// outlives its time budget.
   pub async fn mouse_down(&self, x: f64, y: f64, button: &str, click_count: u32) -> Result<()> {
+    self.shared.extensions.before_input().await;
     let mask = self.drag_manager.update_buttons(|m| *m |= cdp_button_bit(button));
     // Playwright skips the protocol press while a native drag is in
     // flight (`crInput.ts::RawMouseImpl.down`) — the browser considers
@@ -615,6 +622,7 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Input.dispatchMouseEvent` or `Input.dispatchDragEvent`, the target
   /// has closed, or the command outlives its time budget.
   pub async fn mouse_up(&self, x: f64, y: f64, button: &str, click_count: u32) -> Result<()> {
+    self.shared.extensions.before_input().await;
     let mask = self.drag_manager.update_buttons(|m| *m &= !cdp_button_bit(button));
     // An in-flight intercepted drag ends in a `drop`, not a
     // `mouseReleased` (`crInput.ts::RawMouseImpl.up`).
@@ -652,11 +660,13 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Input.insertText`, the target has closed, or the command outlives
   /// its time budget.
   pub async fn insert_text(&self, text: &str) -> Result<()> {
+    self.shared.extensions.before_input().await;
     self.send_typed(&InsertText { text }).await?;
     Ok(())
   }
 
   pub(crate) async fn dispatch_key_down(&self, _name: &str, stroke: &KeyStroke) -> Result<()> {
+    self.shared.extensions.before_input().await;
     // Escape cancels an in-flight intercepted drag instead of reaching
     // the page.
     if stroke.description.code == "Escape" && self.cancel_drag().await? {
@@ -672,6 +682,7 @@ impl CdpPage {
   }
 
   pub(crate) async fn dispatch_key_up(&self, _name: &str, stroke: &KeyStroke) -> Result<()> {
+    self.shared.extensions.before_input().await;
     self.cmd("Input.dispatchKeyEvent", key_up_params(stroke)).await?;
     Ok(())
   }

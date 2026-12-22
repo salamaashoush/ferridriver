@@ -249,7 +249,7 @@ pub(crate) enum AnnotateSubcommand {
     ferridriver annotate wait\n  \
     ferridriver annotate wait --session default --json\n  \
     ferridriver annotate wait --after 2 --timeout 300\n  \
-    ferridriver annotate wait --mcp-url https://app.example.com/sessions/.../mcp --token \"$FERRIDRIVER_MCP_TOKEN\"")]
+    ferridriver annotate wait --mcp-url https://mcp.example.com/sessions/.../mcp --token \"$FERRIDRIVER_MCP_TOKEN\"")]
   Wait(AnnotateWaitArgs),
 }
 
@@ -258,16 +258,17 @@ pub(crate) struct AnnotateWaitArgs {
   /// MCP session name to watch (defaults to the most recent active annotation session).
   #[arg(long)]
   pub session: Option<String>,
-  /// Only return batches with sequence number strictly greater than this value (default: 0).
-  #[arg(long, default_value_t = 0)]
-  pub after: u64,
+  /// Return the first batch past this sequence number, even if an earlier wait already
+  /// returned it (default: the first batch no wait has returned yet).
+  #[arg(long)]
+  pub after: Option<u64>,
   /// Maximum seconds to wait before timing out (default: 600).
   #[arg(long, default_value_t = 600)]
   pub timeout: u64,
   /// Emit raw JSON payload instead of formatted Markdown brief.
   #[arg(long)]
   pub json: bool,
-  /// Optional remote Streamable HTTP MCP endpoint URL (e.g. `https://app.example.com/sessions/.../mcp`).
+  /// Optional remote Streamable HTTP MCP endpoint URL (e.g. `https://mcp.example.com/sessions/.../mcp`).
   /// Connects directly over Streamable HTTP instead of reading a local `0600` event descriptor file.
   #[arg(long = "mcp-url", value_name = "URL")]
   pub mcp_url: Option<String>,

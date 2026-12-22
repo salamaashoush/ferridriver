@@ -24,6 +24,7 @@ default-members = [
   "crates/ferridriver-process",
   "crates/ferridriver-driver",
   "crates/ferridriver-audits",
+  "crates/ferridriver-annotate",
   "crates/ferridriver-install",
   "crates/ferridriver-cdp-proto",
   "crates/ferridriver-bidi-proto",
@@ -149,6 +150,7 @@ ferridriver-error = { path = "crates/ferridriver-error", version = "0.9.0" }
 ferridriver-process = { path = "crates/ferridriver-process", version = "0.9.0" }
 ferridriver-driver = { path = "crates/ferridriver-driver", version = "0.9.0" }
 ferridriver-audits = { path = "crates/ferridriver-audits", version = "0.9.0" }
+ferridriver-annotate = { path = "crates/ferridriver-annotate", version = "0.9.0" }
 ferridriver-install = { path = "crates/ferridriver-install", version = "0.9.0" }
 ferridriver-cdp-proto = { path = "crates/ferridriver-cdp-proto", version = "0.9.0" }
 ferridriver-bidi-proto = { path = "crates/ferridriver-bidi-proto", version = "0.9.0" }

@@ -4,6 +4,7 @@ use super::{McpServer, sess};
 use ferridriver::Page;
 use ferridriver::actions;
 use ferridriver::backend::{AnyElement, AnyPage};
+use ferridriver_annotate::PageAnnotations as _;
 use rmcp::{
   ErrorData,
   model::{CallToolResult, ContentBlock},
@@ -174,18 +175,20 @@ impl McpServer {
     wrap_untrusted_content(page_url, body)
   }
 
-  /// Single-line non-intrusive hint appended to snapshot output when the
-  /// session has pending visual annotation batches waiting in the queue.
+  /// Single-line hint appended to snapshot output when a person is waiting for the agent.
   #[must_use]
   pub(crate) fn pending_annotations_hint(&self, context: &str) -> String {
     let pending = self.state.pending_annotations_count(context);
-    if pending == 0 {
-      String::new()
-    } else {
-      format!(
-        "\n[Pending visual annotations: {pending} batch(es) — inspect(type: \"annotations\") or browser://session/{context}/annotations]"
-      )
-    }
+    let replies = self.state.unread_annotation_replies(context);
+    let waiting = match (pending, replies) {
+      (0, 0) => return String::new(),
+      (batches, 0) => format!("{batches} batch(es)"),
+      (0, replies) => format!("{replies} repl(ies)"),
+      (batches, replies) => format!("{batches} batch(es), {replies} repl(ies)"),
+    };
+    format!(
+      "\n[Pending visual annotations: {waiting} — annotate(action: \"collect\"), inspect(type: \"annotations\") or browser://session/{context}/annotations]"
+    )
   }
 
   /// Build a [`ferridriver::Browser`] handle backed by this server's shared
@@ -481,20 +484,20 @@ impl McpServer {
     Ok(outcome)
   }
 
-  /// Build [`ferridriver::annotate::AnnotateOptions`] respecting sandbox posture
+  /// Build [`ferridriver_annotate::AnnotateOptions`] respecting sandbox posture
   /// and resolved `artifacts_root`.
   pub(crate) fn build_annotate_options(
     &self,
     prompt: Option<String>,
     timeout_ms: u64,
-  ) -> ferridriver::annotate::AnnotateOptions {
+  ) -> ferridriver_annotate::AnnotateOptions {
     let workspace_root = if self.config.strict_sandbox() {
       None
     } else {
       std::env::current_dir().ok()
     };
     let artifact_dir = self.artifacts_dir.as_ref().map(|d| d.root().to_path_buf());
-    ferridriver::annotate::AnnotateOptions {
+    ferridriver_annotate::AnnotateOptions {
       prompt,
       timeout_ms,
       workspace_root,
@@ -518,12 +521,36 @@ impl McpServer {
   /// 1. MCP `notifications/resources/updated` (`browser://session/{session}/annotations`)
   /// 2. Claude Code `notifications/claude/channel` custom notification (to live channel peers)
   /// 3. Loopback HTTP/SSE [`super::EventBridgeHandle`] (if active for `session`)
-  pub fn publish_annotation_batch(&self, session: &str, batch: &ferridriver::annotate::AnnotationBatch) {
+  pub fn publish_annotation_batch(&self, session: &str, batch: &ferridriver_annotate::AnnotationBatch) {
+    let markdown = crate::tools::diagnostics::format_annotation_batch_for_mcp(self, batch);
+    self.publish_feedback(session, batch, &markdown, None);
+  }
+
+  /// Publish a person's message about a sent pin on the same channels as a batch.
+  pub(crate) fn publish_annotation_reply(&self, session: &str, reply: &ferridriver_annotate::PinReply) {
+    let Some(batch) = self.annotation_store(session).get(&reply.batch_id) else {
+      return;
+    };
+    let markdown = crate::tools::diagnostics::format_annotation_reply(self, &batch, &reply.pin);
+    self.publish_feedback(session, &batch, &markdown, Some(&reply.pin));
+  }
+
+  fn publish_feedback(
+    &self,
+    session: &str,
+    batch: &ferridriver_annotate::AnnotationBatch,
+    markdown: &str,
+    reply: Option<&ferridriver_annotate::Annotation>,
+  ) {
     let uri = format!("browser://session/{session}/annotations");
     self.publish_resource_updated(&uri);
+    // An agent waiting in `collect` gets it as the answer; pushing it too would have it
+    // handled twice.
+    if self.annotation_store(session).is_collecting() {
+      return;
+    }
 
-    let raw_md = crate::tools::diagnostics::format_annotation_batch_for_mcp(self, batch);
-    let framed_md = self.redact_str(&raw_md);
+    let framed_md = self.redact_str(markdown);
     let mut redacted_json = if self.config.remote_artifacts() {
       let mut stripped = batch.clone();
       crate::tools::diagnostics::strip_host_paths_from_batch(&mut stripped);
@@ -545,7 +572,8 @@ impl McpServer {
             "session": safe_ident(session),
             "batch_id": safe_ident(&batch.id),
             "pins": batch.pins.len().to_string(),
-            "event": "annotation_batch",
+            "event": if reply.is_some() { "annotation_reply" } else { "annotation_batch" },
+            "pin": reply.map_or_else(String::new, |pin| pin.number.to_string()),
           }
         })),
       ));
@@ -568,7 +596,12 @@ impl McpServer {
     }
 
     if let Some(bridge) = self.state.get_event_bridge(session) {
-      let _ = bridge.publish(batch.id.clone(), framed_md, redacted_json);
+      let _ = bridge.publish(
+        batch.id.clone(),
+        reply.map(|pin| pin.id.clone()),
+        framed_md,
+        redacted_json,
+      );
     }
   }
 
@@ -643,8 +676,18 @@ impl McpServer {
     }
   }
 
+  /// Callback publishing batches a person sends while no `collect` call waits for them.
+  pub(crate) fn batch_notifier(&self, session: &str) -> ferridriver_annotate::BatchNotifyFn {
+    let server = self.clone();
+    let session = session.to_string();
+    Arc::new(move |feedback| match feedback {
+      ferridriver_annotate::Feedback::Batch(batch) => server.publish_annotation_batch(&session, batch),
+      ferridriver_annotate::Feedback::Reply(reply) => server.publish_annotation_reply(&session, reply),
+    })
+  }
+
   /// Enable the Mode B always-on toggleable visual annotation HUD (`Alt+Shift+A`)
-  /// on `page`, wired to `session`'s shared [`ferridriver::annotate::AnnotationStore`],
+  /// on `page`, wired to `session`'s shared [`ferridriver_annotate::AnnotationStore`],
   /// loopback event bridge, Claude Code channel push, and MCP resource update
   /// notifications (`browser://session/{session}/annotations`).
   pub(crate) async fn enable_annotate_mode_b(
@@ -657,15 +700,19 @@ impl McpServer {
     let opts = self.build_annotate_options(prompt, DEFAULT_MODE_B_TIMEOUT_MS);
     let store = self.annotation_store(session);
     let _ = self.ensure_event_bridge(session).await;
-    let server = self.clone();
-    let session_owned = session.to_string();
-    let on_batch: ferridriver::annotate::BatchNotifyFn = Arc::new(move |batch| {
-      server.publish_annotation_batch(&session_owned, batch);
-    });
     page
-      .enable_annotations(opts, Some(store), Some(on_batch))
+      .enable_annotations(opts, Some(store), Some(self.batch_notifier(session)))
       .await
       .map_err(Self::err)
+  }
+
+  /// Opens the store of `context` when called: a page nobody annotates must not cost one.
+  fn annotation_store_source(
+    &self,
+    context: &str,
+  ) -> Arc<dyn Fn() -> Arc<ferridriver_annotate::AnnotationStore> + Send + Sync> {
+    let (state, context) = (self.state.clone(), context.to_owned());
+    Arc::new(move || state.annotation_store(&context))
   }
 
   /// Check whether any cached `Page` wrapper belonging to `instance` currently
@@ -844,6 +891,23 @@ impl McpServer {
     Some(self.wrapper_for(context, any_page).await)
   }
 
+  /// The open page of `context` whose target id is `target_id`.
+  pub(crate) async fn page_by_target(&self, context: &str, target_id: &str) -> Option<Arc<Page>> {
+    let pages = {
+      let mut state = self.state.write().await;
+      state.open_pages(context).ok()?.0
+    };
+    let ctx_ref = ferridriver::context::ContextRef::new_async(self.state.state_arc(), context.to_string()).await;
+    let page = pages
+      .into_iter()
+      .map(|page| Page::with_context(page, ctx_ref.clone()))
+      .find(|page| &**page.main_frame().id() == target_id)?;
+    page
+      .set_annotation_store_source(self.annotation_store_source(context))
+      .await;
+    Some(page)
+  }
+
   /// Cached-or-fresh `Page` wrapper for `context` over `any_page`.
   ///
   /// Returns the cached wrapper when it still wraps the same underlying
@@ -868,7 +932,9 @@ impl McpServer {
     }
     let ctx_ref = ferridriver::context::ContextRef::new_async(self.state.state_arc(), context.to_string()).await;
     let page = Page::with_context(any_page.clone(), ctx_ref);
-    page.set_annotation_store(self.annotation_store(context)).await;
+    page
+      .set_annotation_store_source(self.annotation_store_source(context))
+      .await;
     let mut cache = self
       .page_wrappers
       .lock()

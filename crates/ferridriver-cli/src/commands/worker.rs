@@ -9,6 +9,7 @@
 //! In `--stdio` mode, stdout carries protocol frames exclusively via
 //! [`tokio::io::stdout`]; diagnostics go to stderr / tracing.
 
+use ferridriver_audits::PageAudits as _;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -16,17 +17,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use ferridriver::audit::{AuditCategorySelection, AuditOptions, preset_device_scale_factor, preset_viewport};
-use ferridriver::ferridriver_audits::AuditBudget;
-use ferridriver::ferridriver_perf::ScoringPreset;
-use ferridriver::heap::LeakOptions;
 use ferridriver::options::{
   BrowserContextOptions, BrowserKind, MediaOverride, ProxyConfig, StorageStateInput, ViewportOption,
 };
 use ferridriver::pool::{BrowserPoolConfig, BrowserSlotStats, LaunchFingerprint, WarmBrowserPool};
 use ferridriver::response::Secrets;
 use ferridriver::trace::{ActionInfo, ActionObserver};
+use ferridriver_audits::AuditBudget;
+use ferridriver_audits::audit::{AuditCategorySelection, AuditOptions, preset_device_scale_factor, preset_viewport};
+use ferridriver_audits::heap::LeakOptions;
 use ferridriver_config::FerridriverConfig;
+use ferridriver_perf::ScoringPreset;
 use ferridriver_script::{
   BytecodeCacheConfig, ConsoleEntry, ConsoleSink, Outcome, ScriptBytecodeCache, ScriptCacheKey, default_runtime_tag,
   is_typescript_path, source_is_es_module,

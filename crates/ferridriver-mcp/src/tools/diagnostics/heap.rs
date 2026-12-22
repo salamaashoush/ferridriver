@@ -1,7 +1,8 @@
+use ferridriver_audits::PageAudits as _;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use ferridriver::heap::{
+use ferridriver_audits::heap::{
   DetachedDomSummary, DominatorStep, DuplicateStringGroup, EdgeSummary, HeapSnapshot, LeakOptions, NodeSummary,
   ObjectInfo, ObjectQuery, QuerySort, RetainingEdge, RetainingPaths,
 };

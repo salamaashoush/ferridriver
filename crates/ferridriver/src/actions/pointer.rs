@@ -135,6 +135,7 @@ pub(crate) async fn restore_modifiers(page: &AnyPage, restore: Option<u32>) -> R
 /// not override the primary error.
 pub async fn click_with_opts(element: &AnyElement, page: &AnyPage, opts: &crate::options::ClickOptions) -> Result<()> {
   let args = crate::backend::BackendClickArgs::from_options(opts);
+  page.announce_input().await;
   // Retry the entire pointer action when the hit-target interceptor
   // reports another element captured the click — mirrors Playwright's
   // `_retryAction` loop in
@@ -378,6 +379,7 @@ async fn finalize_hit_interceptor(element: &AnyElement) -> Result<HitResult> {
 /// Returns an error from actionability, point resolution, or the
 /// per-backend mouse-move dispatch.
 pub async fn hover_with_opts(element: &AnyElement, page: &AnyPage, opts: &crate::options::HoverOptions) -> Result<()> {
+  page.announce_input().await;
   let scroll_align = if opts.scroll == Some(crate::options::ActionScroll::None) {
     Some("false")
   } else {
@@ -578,6 +580,7 @@ pub(crate) async fn drag_step(
 /// Returns an error from actionability, point resolution, or the
 /// backend's native `tap_at_with` dispatch.
 pub async fn tap_with_opts(element: &AnyElement, page: &AnyPage, opts: &crate::options::TapOptions) -> Result<()> {
+  page.announce_input().await;
   let scroll_align = if opts.scroll == Some(crate::options::ActionScroll::None) {
     Some("false")
   } else {

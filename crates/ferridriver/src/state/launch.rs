@@ -1029,7 +1029,12 @@ impl LaunchSpec {
       .is_some_and(|kind| kind != overrides.kind.unwrap_or(self.browser_kind));
 
     let explicit_headless = runtime.and_then(|r| r.headless).or(overrides.headless);
-    let headless = self.resolve_headless(browser_kind, switched_from_base, explicit_headless)?;
+    // What a browser cannot be launched as says nothing about one that is already running.
+    let headless = if matches!(mode, ConnectMode::Launch) {
+      self.resolve_headless(browser_kind, switched_from_base, explicit_headless)?
+    } else {
+      explicit_headless.unwrap_or(self.headless)
+    };
 
     let mut args = if switched_from_base {
       Vec::new()

@@ -217,6 +217,12 @@ Inspect loaded extensions or hot-reload them from disk without restarting the MC
 
 Passing `action: "reload"` replaces promoted tools in place, sends a `tools/list_changed` notification when the advertised tool set changes, and recycles live session script VMs so open sessions pick up your edited code on the next call while preserving their browser pages, cookies, `vars`, and persistent processes. The report also includes any load errors (such as unmet `ferridriver.requires`) and operator policy conflict warnings.
 
+## Visual annotation (1)
+
+### `annotate`
+
+Ask a person to pin elements on the page and return their notes with source, styles, and screenshots, or verify an edit against earlier pins. Off under `--sandbox strict` unless `--annotate-mode` allows it, and with `--no-annotate`. See [Visual annotations](/mcp/annotations).
+
 ## Accessibility snapshots
 
 `snapshot` returns a compact accessibility tree with element references:

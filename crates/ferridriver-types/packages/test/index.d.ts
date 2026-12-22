@@ -2800,6 +2800,120 @@ export type PageEvent =
   | 'websocket'
   | 'worker';
 
+export interface AnnotateOptions {
+  /** Shown to the person above the dock. */
+  prompt?: string;
+  /** How long `annotate()` waits, in milliseconds. Default 300000. */
+  timeoutMs?: number;
+  /** Source paths are reported relative to this directory. */
+  workspaceRoot?: string;
+  /** Where screenshots are saved. None are saved without it. */
+  artifactDir?: string;
+  /** Resolve component sources and styles. Default true. */
+  resolveSources?: boolean;
+  /** Attach recent failed requests and console errors. Default true. */
+  includeCausalContext?: boolean;
+}
+
+export interface VerifyAnnotationsOptions {
+  /** How long to wait for the page to settle and change. Default 3000. */
+  settleTimeoutMs?: number;
+  /** Also check for horizontal overflow at 390x844. */
+  checkMobileOverflow?: boolean;
+  /** Return a regression test for the pins. */
+  graduate?: boolean;
+  /** Where the before and after image is saved. */
+  artifactDir?: string;
+}
+
+export interface AnnotationRect { x: number; y: number; width: number; height: number }
+
+export interface AnnotationSourceFrame {
+  component: string;
+  env?: string;
+  workspaceFile?: string;
+  untrustedSourceUrl?: string;
+  line?: number;
+  column?: number;
+}
+
+export interface Annotation {
+  id: string;
+  number: number;
+  kind: 'element' | 'region' | 'text_selection';
+  intent: 'fix' | 'layout' | 'copy' | 'bug' | 'question';
+  note: string;
+  target: {
+    interactiveLocator?: string;
+    exactSelector?: string;
+    framePath?: string[];
+    tag: string;
+    id?: string;
+    testId?: string;
+    role?: string;
+    accessibleName?: string;
+    states?: string[];
+    innerText?: string;
+    selectedText?: string;
+    outerHtml?: string;
+    /** Viewport position when the pin was dropped. */
+    rect: AnnotationRect;
+    isFixed?: boolean;
+    regionChildren?: string[];
+  };
+  source?: { framework?: string; component?: AnnotationSourceFrame; ownerStack?: AnnotationSourceFrame[] };
+  css?: { classes?: string[]; computed?: [string, string][]; contrastRatio?: number };
+  /** Document the pin was dropped on. */
+  pageUrl?: string;
+  /** Further elements the note is about. */
+  related?: { target: Annotation['target']; source?: Annotation['source'] }[];
+  /** Changes tried on the live page, as computed values. `property` is a CSS property or `text`. */
+  edits?: { property: string; before: string; after: string }[];
+  /** Freehand strokes in viewport pixels. */
+  strokes?: [number, number][][];
+  status: 'open' | 'question' | 'resolved' | 'dismissed';
+  thread?: { role: 'human' | 'agent'; text: string; createdAtMs: number; delivered?: boolean }[];
+  createdAtMs: number;
+}
+
+export interface AnnotationBatch {
+  id: string;
+  state: 'pending' | 'acknowledged' | 'verified' | 'dismissed';
+  url: string;
+  title: string;
+  viewportWidth: number;
+  viewportHeight: number;
+  devicePixelRatio: number;
+  prompt?: string;
+  /** The page changed or removed the overlay while pins were being placed. */
+  tampered?: boolean;
+  pins: Annotation[];
+  beforeCleanPath?: string;
+  annotatedImagePath?: string;
+  createdAtMs: number;
+  lastVerification?: AnnotationVerifyReport;
+}
+
+export interface AnnotationVerifyReport {
+  batchId: string;
+  passed: boolean;
+  verifiedAtMs: number;
+  pins: {
+    pinId: string;
+    number: number;
+    status: 'verified' | 'unchanged' | 'incomplete' | 'regressed' | 'removed' | 'ambiguous' | 'other_page';
+    relocated: boolean;
+    changed?: boolean;
+    healthy: boolean;
+    pixelDiffPercent?: number;
+    edits?: { property: string; wanted: string; actual: string; met: boolean }[];
+    guardrails: { issues?: string[] };
+  }[];
+  guardrails: { issues?: string[] };
+  beforeAfterPath?: string;
+  graduated?: { script: string; bdd: string };
+}
+
 export interface Page {
   readonly webmcp: WebMCP;
   goto(url: string, options?: GotoOptions): Promise<Response | null>;
@@ -2989,6 +3103,24 @@ export interface Page {
   // pending call. `ferridriver codegen --pick-locator` is this from a
   // terminal.
   pickLocator(): Promise<Locator>;
+
+  // Visual annotation: a person pins elements in an overlay on the page and
+  // sends them as a batch. Chromium only; `annotateSupport()` tells.
+  annotateSupport(): 'full' | 'unsupported';
+  annotate(options?: AnnotateOptions): Promise<AnnotationBatch>;
+  enableAnnotations(options?: AnnotateOptions): Promise<void>;
+  disableAnnotations(): Promise<void>;
+  annotations(): Promise<AnnotationBatch[]>;
+  /** Tell the person something about a sent pin, named by id or number. */
+  answerAnnotation(
+    batchId: string,
+    pin: string | number,
+    message: string,
+    options?: { status?: 'question' | 'resolved' | 'dismissed' },
+  ): Promise<Annotation>;
+  /** Take the messages people wrote about sent pins that nobody has taken yet. */
+  annotationReplies(): Promise<{ batchId: string; pin: Annotation }[]>;
+  verifyAnnotations(batchOrId: string | AnnotationBatch, options?: VerifyAnnotationsOptions): Promise<AnnotationVerifyReport>;
   cancelPickLocator(): Promise<void>;
   hideHighlight(): Promise<void>;
 

@@ -21,7 +21,7 @@
 //! # Page quality
 //!
 //! The ten audits that score a live page, ported in
-//! `ferridriver::audits`. This is the comparison with no shared engine
+//! `ferridriver_audits`. This is the comparison with no shared engine
 //! underneath: both sides are separate implementations of the same
 //! arithmetic, so nothing agrees by construction. Verdicts and element
 //! counts are both compared, because an audit can reach the right
@@ -51,13 +51,14 @@
 //! Needs a Chromium and axe-core on disk:
 //! `ferridriver install chromium axe`.
 
+use ferridriver_audits::PageAudits as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::thread;
 
-use ferridriver::audits::AUDIT_IDS;
+use ferridriver_audits::AUDIT_IDS;
 use serde::Deserialize;
 
 /// The ten page-quality audits the checked-in Lighthouse 13.4.1 recordings
@@ -392,7 +393,7 @@ fn compare_page_quality(name: &str, expected_failures: usize) -> Result<(), Stri
   for &id in RECORDED_PAGE_QUALITY_AUDIT_IDS {
     assert!(
       AUDIT_IDS.contains(&id),
-      "recorded audit {id:?} missing from ferridriver::audits::AUDIT_IDS"
+      "recorded audit {id:?} missing from ferridriver_audits::AUDIT_IDS"
     );
     // Lighthouse reports `notApplicable` when the page had nothing for
     // an audit to look at, and the recorder drops those: not a verdict,

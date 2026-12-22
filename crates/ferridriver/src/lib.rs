@@ -29,14 +29,6 @@ pub mod abort;
 pub mod accessibility;
 pub mod action;
 pub mod action_gate;
-pub mod annotate;
-#[cfg(feature = "audit")]
-pub mod audit;
-pub use ferridriver_audits;
-pub use ferridriver_audits as audits;
-pub use ferridriver_heap;
-#[cfg(feature = "audit")]
-pub use ferridriver_perf;
 pub mod browser;
 pub mod browser_resources;
 pub mod browser_server;
@@ -58,12 +50,12 @@ pub mod element_handle;
 pub use ferridriver_error as error;
 pub mod events;
 pub mod expect;
+pub mod extension;
 pub mod file_chooser;
 pub mod frame;
 pub(crate) use ferridriver_driver::frame_cache;
 pub mod har;
 pub mod heal;
-pub mod heap;
 pub mod js_handle;
 pub mod locator;
 pub mod locator_builder;

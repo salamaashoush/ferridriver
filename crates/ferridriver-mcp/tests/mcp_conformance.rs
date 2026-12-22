@@ -920,7 +920,7 @@ async fn run_script_inline_esm_ferrimock_inline_ts_artifacts_and_redaction_end_t
   reason = "end-to-end verification of annotation resources, MCP-06 idempotency, subscriptions, and opt-in annotate tool"
 )]
 async fn visual_annotations_resources_idempotency_subscriptions_and_opt_in_tool() -> anyhow::Result<()> {
-  use ferridriver::annotate::{
+  use ferridriver_annotate::{
     Annotation, AnnotationBatch, AnnotationBatchState, AnnotationIntent, AnnotationKind, PinTarget, ViewportRect,
   };
 
@@ -1021,7 +1021,16 @@ async fn visual_annotations_resources_idempotency_subscriptions_and_opt_in_tool(
       css: None,
       causal: None,
       setup_steps: Vec::new(),
+      page_url: None,
       drop_crop_artifact: None,
+      before_clean_path: None,
+      baseline: None,
+      related: Vec::new(),
+      edits: Vec::new(),
+      proposed_image_uri: None,
+      strokes: Vec::new(),
+      status: ferridriver_annotate::PinStatus::default(),
+      thread: Vec::new(),
       created_at_ms: 1_700_000_000_000,
     }],
     before_clean_path: None,
@@ -1229,7 +1238,7 @@ async fn visual_annotations_resources_idempotency_subscriptions_and_opt_in_tool(
   reason = "end-to-end verification of Claude Code channel push over Streamable HTTP SSE with secret redaction"
 )]
 async fn claude_code_channel_notification_pushes_redacted_framed_batch_over_sse() -> anyhow::Result<()> {
-  use ferridriver::annotate::{
+  use ferridriver_annotate::{
     Annotation, AnnotationBatch, AnnotationBatchState, AnnotationIntent, AnnotationKind, PinTarget, ViewportRect,
   };
 
@@ -1334,7 +1343,16 @@ async fn claude_code_channel_notification_pushes_redacted_framed_batch_over_sse(
       css: None,
       causal: None,
       setup_steps: Vec::new(),
+      page_url: None,
       drop_crop_artifact: None,
+      before_clean_path: None,
+      baseline: None,
+      related: Vec::new(),
+      edits: Vec::new(),
+      proposed_image_uri: None,
+      strokes: Vec::new(),
+      status: ferridriver_annotate::PinStatus::default(),
+      thread: Vec::new(),
       created_at_ms: 1_700_000_000_000,
     }],
     before_clean_path: None,
@@ -1404,7 +1422,7 @@ async fn claude_code_channel_notification_pushes_redacted_framed_batch_over_sse(
   reason = "end-to-end verification of Remote AnnotationMode, strict sandbox, remote-artifacts stripping, provenance formatting, and /annotate/* bearer isolation"
 )]
 async fn remote_annotation_mode_strict_sandbox_remote_artifacts_and_bearer_isolation() -> anyhow::Result<()> {
-  use ferridriver::annotate::{
+  use ferridriver_annotate::{
     Annotation, AnnotationAuthor, AnnotationBatch, AnnotationBatchState, AnnotationIntent, AnnotationKind,
     GuardrailReport, OwnerFrame, PinTarget, SourceProvenance, VerifyReport, ViewportRect,
   };
@@ -1542,7 +1560,16 @@ async fn remote_annotation_mode_strict_sandbox_remote_artifacts_and_bearer_isola
       css: None,
       causal: None,
       setup_steps: Vec::new(),
+      page_url: None,
       drop_crop_artifact: None,
+      before_clean_path: None,
+      baseline: None,
+      related: Vec::new(),
+      edits: Vec::new(),
+      proposed_image_uri: None,
+      strokes: Vec::new(),
+      status: ferridriver_annotate::PinStatus::default(),
+      thread: Vec::new(),
       created_at_ms: 1_700_000_000_000,
     }],
     before_clean_path: Some(PathBuf::from("/var/lib/secret-host-path/before-clean.png")),

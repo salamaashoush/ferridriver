@@ -117,7 +117,7 @@ pub fn install_totp(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
 #[serde(rename_all = "camelCase", default)]
 struct JsAnalyzeTraceOptions {
   preset: Option<String>,
-  coverage: Option<ferridriver::ferridriver_perf::CoverageData>,
+  coverage: Option<ferridriver_perf::CoverageData>,
 }
 
 /// `analyzeTrace(trace, options?)`: analyse a Chrome performance trace
@@ -138,7 +138,7 @@ fn analyze_trace<'js>(
   };
   let preset =
     crate::bindings::page::options::parse_scoring_preset(&ctx, parsed_opts.preset.as_deref(), "analyzeTrace options")?;
-  let analyze_opts = ferridriver::ferridriver_perf::AnalyzeOptions {
+  let analyze_opts = ferridriver_perf::AnalyzeOptions {
     preset,
     coverage: parsed_opts.coverage.as_ref(),
     ..Default::default()
@@ -146,7 +146,7 @@ fn analyze_trace<'js>(
 
   let report = if let Some(text) = trace.as_string() {
     let raw = text.to_string()?;
-    ferridriver::ferridriver_perf::analyze_json_with_options(raw.as_bytes(), &analyze_opts).map_err(|e| {
+    ferridriver_perf::analyze_json_with_options(raw.as_bytes(), &analyze_opts).map_err(|e| {
       crate::bindings::convert::ferri_throw(
         &ctx,
         &ferridriver::FerriError::invalid_argument("trace", format!("failed to analyze performance trace: {e}")),
@@ -155,7 +155,7 @@ fn analyze_trace<'js>(
   } else if let Ok(typed) = rquickjs::TypedArray::<u8>::from_value(trace.clone()) {
     let bytes = crate::bindings::convert::typed_array_bytes(&typed)
       .ok_or_else(|| crate::bindings::convert::type_error(&ctx, "analyzeTrace: detached Uint8Array buffer"))?;
-    ferridriver::ferridriver_perf::analyze_json_with_options(&bytes, &analyze_opts).map_err(|e| {
+    ferridriver_perf::analyze_json_with_options(&bytes, &analyze_opts).map_err(|e| {
       crate::bindings::convert::ferri_throw(
         &ctx,
         &ferridriver::FerriError::invalid_argument("trace", format!("failed to analyze performance trace: {e}")),
@@ -164,7 +164,7 @@ fn analyze_trace<'js>(
   } else if let Some(buf) = rquickjs::ArrayBuffer::from_value(trace.clone()) {
     let bytes = crate::bindings::convert::array_buffer_bytes(&buf, 0, usize::MAX)
       .ok_or_else(|| crate::bindings::convert::type_error(&ctx, "analyzeTrace: detached ArrayBuffer"))?;
-    ferridriver::ferridriver_perf::analyze_json_with_options(&bytes, &analyze_opts).map_err(|e| {
+    ferridriver_perf::analyze_json_with_options(&bytes, &analyze_opts).map_err(|e| {
       crate::bindings::convert::ferri_throw(
         &ctx,
         &ferridriver::FerriError::invalid_argument("trace", format!("failed to analyze performance trace: {e}")),
@@ -173,12 +173,10 @@ fn analyze_trace<'js>(
   } else {
     let json_val: serde_json::Value = crate::bindings::convert::serde_from_js(&ctx, trace)?;
     match json_val {
-      serde_json::Value::Array(events) => {
-        ferridriver::ferridriver_perf::analyze_values_with_options(&events, &analyze_opts)
-      },
+      serde_json::Value::Array(events) => ferridriver_perf::analyze_values_with_options(&events, &analyze_opts),
       serde_json::Value::Object(mut map) => {
         if let Some(serde_json::Value::Array(events)) = map.remove("traceEvents") {
-          ferridriver::ferridriver_perf::analyze_values_with_options(&events, &analyze_opts)
+          ferridriver_perf::analyze_values_with_options(&events, &analyze_opts)
         } else {
           return Err(crate::bindings::convert::type_error(
             &ctx,

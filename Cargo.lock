@@ -1834,14 +1834,11 @@ dependencies = [
  "dashmap",
  "dirs 7.0.0",
  "ferridriver-adb",
- "ferridriver-audits",
  "ferridriver-bidi-proto",
  "ferridriver-cdp-proto",
  "ferridriver-driver",
  "ferridriver-error",
- "ferridriver-heap",
  "ferridriver-install",
- "ferridriver-perf",
  "ferridriver-process",
  "ferridriver-trace",
  "ferridriver-transport",
@@ -1869,7 +1866,6 @@ dependencies = [
  "serde_urlencoded",
  "sha1 0.11.0",
  "sha2",
- "sourcemap",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1897,14 +1893,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferridriver-annotate"
+version = "0.9.0"
+dependencies = [
+ "base64 0.23.1",
+ "dirs 7.0.0",
+ "ferridriver",
+ "ferridriver-cdp-proto",
+ "ferridriver-process",
+ "futures",
+ "image",
+ "reqwest",
+ "ring",
+ "rustc-hash",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sourcemap",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "ferridriver-audits"
 version = "0.9.0"
 dependencies = [
+ "ferridriver",
  "ferridriver-error",
+ "ferridriver-heap",
+ "ferridriver-perf",
  "ferridriver-types",
  "rustc-hash",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
  "url",
 ]
 
@@ -1974,10 +2000,13 @@ dependencies = [
  "console",
  "dirs 7.0.0",
  "ferridriver",
+ "ferridriver-annotate",
+ "ferridriver-audits",
  "ferridriver-bdd",
  "ferridriver-codegen",
  "ferridriver-config",
  "ferridriver-mcp",
+ "ferridriver-perf",
  "ferridriver-script",
  "ferridriver-session",
  "ferridriver-test",
@@ -2078,6 +2107,7 @@ name = "ferridriver-expect"
 version = "0.9.0"
 dependencies = [
  "ferridriver",
+ "ferridriver-audits",
  "ferridriver-config",
  "ferrijs-expect",
  "pretty_assertions",
@@ -2183,6 +2213,8 @@ dependencies = [
  "dashmap",
  "dirs 7.0.0",
  "ferridriver",
+ "ferridriver-annotate",
+ "ferridriver-audits",
  "ferridriver-bdd",
  "ferridriver-codegen",
  "ferridriver-config",
@@ -2217,7 +2249,9 @@ version = "0.9.0"
 dependencies = [
  "base64 0.23.1",
  "ferridriver",
+ "ferridriver-audits",
  "ferridriver-codegen",
+ "ferridriver-perf",
  "ferridriver-session",
  "mimalloc",
  "napi",
@@ -2234,6 +2268,7 @@ name = "ferridriver-perf"
 version = "0.9.0"
 dependencies = [
  "ferridriver",
+ "ferridriver-audits",
  "flate2",
  "regex",
  "rustc-hash",
@@ -2270,9 +2305,12 @@ dependencies = [
  "dashmap",
  "either",
  "ferridriver",
+ "ferridriver-annotate",
+ "ferridriver-audits",
  "ferridriver-codegen",
  "ferridriver-config",
  "ferridriver-expect",
+ "ferridriver-perf",
  "ferridriver-session",
  "ferridriver-test",
  "ferrijs",
@@ -2312,6 +2350,7 @@ dependencies = [
  "base64 0.23.1",
  "dirs 7.0.0",
  "ferridriver",
+ "ferridriver-annotate",
  "ferridriver-codegen",
  "ferridriver-types",
  "getrandom 0.4.3",

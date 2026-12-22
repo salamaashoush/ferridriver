@@ -24,6 +24,7 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 ferridriver = { path = "../ferridriver" }
+ferridriver-audits = { path = "../ferridriver-audits" }
 flate2 = { workspace = true }
 tokio = { workspace = true }
 

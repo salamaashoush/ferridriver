@@ -111,7 +111,12 @@ pub struct CdpSession {
 }
 
 impl CdpSession {
-  pub(crate) async fn attach_to_target(
+  /// Attach a session of its own to a target.
+  ///
+  /// # Errors
+  ///
+  /// Returns a protocol error when the target is gone.
+  pub async fn attach_to_target(
     transport: Arc<CdpTransport>,
     target_id: &str,
     event_session_override: Option<&str>,

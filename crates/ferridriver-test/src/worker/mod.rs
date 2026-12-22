@@ -452,8 +452,7 @@ impl Worker {
   /// [`crate::runner::BrowserHandle`] without closing the browser or tearing
   /// down this worker.
   ///
-  /// Designed for standby worker pools that keep
-  /// a browser process warm and dispatch individual tests on demand with
+  /// Designed for standby worker pools that keep a browser process warm and dispatch individual tests on demand with
   /// minimal overhead. Per-test fixtures, `beforeEach`/`afterEach` hooks, and
   /// the test's isolated browser context are created and torn down cleanly for
   /// this assignment while the browser handle and `custom_fixture_pool` stay
@@ -2040,6 +2039,10 @@ fn expected_status_for(test: &crate::model::TestCase, browser_config: &crate::co
   }
 }
 
+/// Default maximum number of concurrently retained active suites on a
+/// [`WarmWorker`] before evicting and tearing down the oldest suite.
+pub const MAX_WARM_ACTIVE_SUITES: usize = 64;
+
 /// Long-lived standby worker holding a warm [`crate::runner::BrowserHandle`],
 /// worker-scoped [`FixturePool`], and persistent suite state (`beforeAll`)
 /// across individual hot-dispatched tests.
@@ -2048,10 +2051,6 @@ fn expected_status_for(test: &crate::model::TestCase, browser_config: &crate::co
 /// pool of browser workers and dispatch individual test specifications via
 /// [`Self::run_test`] with sub-100ms context-creation overhead, tearing down
 /// the worker and browser only when [`Self::shutdown`] is called.
-/// Default maximum number of concurrently retained active suites on a
-/// [`WarmWorker`] before evicting and tearing down the oldest suite.
-pub const MAX_WARM_ACTIVE_SUITES: usize = 64;
-
 pub struct WarmWorker {
   worker: Worker,
   browser_handle: Arc<crate::runner::BrowserHandle>,

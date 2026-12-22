@@ -530,6 +530,7 @@ impl Locator {
     tries: usize,
   ) -> Result<PointerPrepVerdict> {
     rframe.page_arc().inner().ensure_engine_injected().await?;
+    rframe.page_arc().inner().announce_input().await;
     let pos_lit = match opts.position {
       Some(p) => format!("{{x:{},y:{}}}", p.x, p.y),
       None => "null".to_string(),

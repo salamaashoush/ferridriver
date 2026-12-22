@@ -7,6 +7,7 @@
 //! publishes an atomic `0600` [`AnnotateEventDescriptor`] that is automatically
 //! removed on [`Drop`].
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -20,7 +21,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use ferridriver::annotate::{AnnotateEventDescriptor, remove_event_descriptor, write_event_descriptor};
+use ferridriver_annotate::{AnnotateEventDescriptor, AnnotationStore, remove_event_descriptor, write_event_descriptor};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -49,22 +50,58 @@ pub struct EventEnvelope {
   pub seq: u64,
   pub session: String,
   pub batch_id: String,
+  /// The pin a person wrote about, when this is a message and not a new batch.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub reply_pin_id: Option<String>,
   pub markdown: String,
   pub batch: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
 struct NextQuery {
+  /// Return the first event past this one. Without it, the first not yet delivered.
   after: Option<u64>,
   timeout_ms: Option<u64>,
+}
+
+#[derive(Default)]
+struct EventLog {
+  events: VecDeque<EventEnvelope>,
+  delivered: u64,
+}
+
+impl EventLog {
+  fn next_after(&self, after: u64) -> Option<EventEnvelope> {
+    self.events.iter().find(|event| event.seq > after).cloned()
+  }
 }
 
 struct BridgeState {
   token: String,
   seq: AtomicU64,
-  latest: RwLock<Option<EventEnvelope>>,
+  /// Recent events and the sequence number last handed to a caller without `after`.
+  log: RwLock<EventLog>,
+  store: Option<Arc<AnnotationStore>>,
   tx: broadcast::Sender<EventEnvelope>,
   shutdown: CancellationToken,
+}
+
+impl BridgeState {
+  fn take_next(&self, after: Option<u64>) -> Option<EventEnvelope> {
+    let event = {
+      let mut log = self.log.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+      let event = log.next_after(after.unwrap_or(log.delivered))?;
+      log.delivered = log.delivered.max(event.seq);
+      event
+    };
+    if let Some(ref store) = self.store {
+      store.mark_acknowledged(&event.batch_id);
+      if let Some(ref pin_id) = event.reply_pin_id {
+        store.mark_replies_delivered(&event.batch_id, pin_id);
+      }
+    }
+    Some(event)
+  }
 }
 
 /// Live handle to a per-session loopback annotation event server.
@@ -109,7 +146,9 @@ impl EventBridgeHandle {
   ///
   /// Returns an I/O error if random token generation, loopback TCP binding,
   /// or atomic descriptor persistence fails.
-  pub async fn start(session: String) -> Result<Self, std::io::Error> {
+  ///
+  /// Batches handed out by `/next` are acknowledged in `store`.
+  pub async fn start(session: String, store: Option<Arc<AnnotationStore>>) -> Result<Self, std::io::Error> {
     let token = generate_bearer_token()?;
     let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
     let port = listener.local_addr()?.port();
@@ -130,7 +169,8 @@ impl EventBridgeHandle {
     let state = Arc::new(BridgeState {
       token: token.clone(),
       seq: AtomicU64::new(0),
-      latest: RwLock::new(None),
+      log: RwLock::new(EventLog::default()),
+      store,
       tx,
       shutdown: shutdown.clone(),
     });
@@ -163,10 +203,16 @@ impl EventBridgeHandle {
   /// Record and broadcast a finalized annotation batch, returning its new
   /// strictly monotonic sequence number (`1`, `2`, ...).
   #[must_use]
-  pub fn publish(&self, batch_id: String, markdown: String, batch_json: serde_json::Value) -> u64 {
+  pub fn publish(
+    &self,
+    batch_id: String,
+    reply_pin_id: Option<String>,
+    markdown: String,
+    batch_json: serde_json::Value,
+  ) -> u64 {
     let mut guard = self
       .state
-      .latest
+      .log
       .write()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
     let seq = self.state.seq.fetch_add(1, Ordering::Relaxed).saturating_add(1);
@@ -174,10 +220,14 @@ impl EventBridgeHandle {
       seq,
       session: self.session.clone(),
       batch_id,
+      reply_pin_id,
       markdown,
       batch: batch_json,
     };
-    *guard = Some(envelope.clone());
+    guard.events.push_back(envelope.clone());
+    if guard.events.len() > EVENT_CHANNEL_CAPACITY {
+      guard.events.pop_front();
+    }
     let _ = self.state.tx.send(envelope);
     drop(guard);
     seq
@@ -257,58 +307,25 @@ async fn handle_next(
     return unauthorized_response();
   }
 
-  let after = query.after.unwrap_or(0);
   let timeout_ms = query
     .timeout_ms
     .unwrap_or(DEFAULT_NEXT_TIMEOUT_MS)
     .clamp(MIN_NEXT_TIMEOUT_MS, MAX_NEXT_TIMEOUT_MS);
+  let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
+  tokio::pin!(deadline);
 
-  // Subscribe BEFORE reading `latest` so a concurrent `publish()` can never be missed.
+  // Subscribe BEFORE reading the log so a concurrent `publish()` can never be missed.
   let mut rx = state.tx.subscribe();
-
-  let current = state
-    .latest
-    .read()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .clone();
-  if let Some(ev) = current
-    && ev.seq > after
-  {
-    return (StatusCode::OK, Json(ev)).into_response();
-  }
-
-  let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
   loop {
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
-      return StatusCode::NO_CONTENT.into_response();
+    if let Some(event) = state.take_next(query.after) {
+      return (StatusCode::OK, Json(event)).into_response();
     }
     tokio::select! {
       biased;
-      () = state.shutdown.cancelled() => {
+      () = state.shutdown.cancelled() => return StatusCode::NO_CONTENT.into_response(),
+      () = &mut deadline => return StatusCode::NO_CONTENT.into_response(),
+      woken = rx.recv() => if matches!(woken, Err(broadcast::error::RecvError::Closed)) {
         return StatusCode::NO_CONTENT.into_response();
-      },
-      res = tokio::time::timeout(remaining, rx.recv()) => match res {
-        Ok(Ok(ev)) => {
-          if ev.seq > after {
-            return (StatusCode::OK, Json(ev)).into_response();
-          }
-        },
-        Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
-          let latest = state
-            .latest
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-          if let Some(ev) = latest
-            && ev.seq > after
-          {
-            return (StatusCode::OK, Json(ev)).into_response();
-          }
-        },
-        Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => {
-          return StatusCode::NO_CONTENT.into_response();
-        },
       },
     }
   }
@@ -351,7 +368,7 @@ async fn handle_events(State(state): State<Arc<BridgeState>>, headers: HeaderMap
 #[cfg(test)]
 mod tests {
   use super::*;
-  use ferridriver::annotate::{event_descriptor_path, read_live_event_descriptor};
+  use ferridriver_annotate::{event_descriptor_path, read_live_event_descriptor};
   use serde_json::json;
   use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
   use tokio::net::TcpStream;
@@ -363,7 +380,7 @@ mod tests {
   #[tokio::test]
   async fn rejects_missing_and_invalid_bearer_tokens_with_401() -> Result<(), Box<dyn std::error::Error>> {
     let session = unique_session("auth");
-    let bridge = EventBridgeHandle::start(session).await?;
+    let bridge = EventBridgeHandle::start(session, None).await?;
     let base = format!("http://127.0.0.1:{}", bridge.port());
     let http = reqwest::Client::new();
 
@@ -384,9 +401,10 @@ mod tests {
   #[tokio::test]
   async fn next_returns_200_immediately_when_batch_already_published() -> Result<(), Box<dyn std::error::Error>> {
     let session = unique_session("immediate");
-    let bridge = EventBridgeHandle::start(session.clone()).await?;
+    let bridge = EventBridgeHandle::start(session.clone(), None).await?;
     let seq = bridge.publish(
       "ann_01".to_string(),
+      None,
       "# Visual Annotations `ann_01`".to_string(),
       json!({ "id": "ann_01", "pins": [] }),
     );
@@ -411,7 +429,7 @@ mod tests {
   #[tokio::test]
   async fn next_wakes_up_asynchronously_when_batch_published() -> Result<(), Box<dyn std::error::Error>> {
     let session = unique_session("wakeup");
-    let bridge = Arc::new(EventBridgeHandle::start(session.clone()).await?);
+    let bridge = Arc::new(EventBridgeHandle::start(session.clone(), None).await?);
     let port = bridge.port();
     let token = bridge.token.clone();
 
@@ -427,6 +445,7 @@ mod tests {
     tokio::time::sleep(Duration::from_millis(60)).await;
     let seq = bridge.publish(
       "ann_02".to_string(),
+      None,
       "Updated layout pin".to_string(),
       json!({ "id": "ann_02" }),
     );
@@ -444,7 +463,7 @@ mod tests {
   #[tokio::test]
   async fn next_returns_204_on_timeout() -> Result<(), Box<dyn std::error::Error>> {
     let session = unique_session("timeout");
-    let bridge = EventBridgeHandle::start(session).await?;
+    let bridge = EventBridgeHandle::start(session, None).await?;
 
     let url = format!("http://127.0.0.1:{}/next?after=0&timeout_ms=1000", bridge.port());
     let resp = reqwest::Client::new()
@@ -459,7 +478,7 @@ mod tests {
   #[tokio::test]
   async fn sse_events_delivers_annotation_batch_event() -> Result<(), Box<dyn std::error::Error>> {
     let session = unique_session("sse");
-    let bridge = Arc::new(EventBridgeHandle::start(session.clone()).await?);
+    let bridge = Arc::new(EventBridgeHandle::start(session.clone(), None).await?);
     let port = bridge.port();
     let token = bridge.token.clone();
 
@@ -476,6 +495,7 @@ mod tests {
     tokio::time::sleep(Duration::from_millis(60)).await;
     let seq = bridge.publish(
       "ann_sse_01".to_string(),
+      None,
       "SSE payload".to_string(),
       json!({ "id": "ann_sse_01" }),
     );
@@ -515,7 +535,7 @@ mod tests {
     let path = event_descriptor_path(pid, &session);
 
     {
-      let bridge = EventBridgeHandle::start(session.clone()).await?;
+      let bridge = EventBridgeHandle::start(session.clone(), None).await?;
       assert!(path.exists(), "descriptor file must exist while bridge is alive");
       let live = read_live_event_descriptor(Some(&session)).expect("live event descriptor");
       assert_eq!(live.pid, pid);
@@ -527,6 +547,49 @@ mod tests {
 
     assert!(!path.exists(), "descriptor file must be removed when bridge drops");
     assert!(read_live_event_descriptor(Some(&session)).is_none());
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn waits_without_a_cursor_walk_every_batch_once() -> Result<(), std::io::Error> {
+    let store = Arc::new(AnnotationStore::new());
+    let bridge = EventBridgeHandle::start(unique_session("cursor"), Some(store)).await?;
+    for id in ["ann_01", "ann_02"] {
+      let _ = bridge.publish(id.to_owned(), None, String::new(), json!({}));
+    }
+    let next = |after| bridge.state.take_next(after).map(|event| event.batch_id);
+    assert_eq!(next(None).as_deref(), Some("ann_01"));
+    assert_eq!(next(None).as_deref(), Some("ann_02"));
+    assert_eq!(next(None), None);
+    assert_eq!(next(Some(0)).as_deref(), Some("ann_01"), "an explicit cursor replays");
+    assert_eq!(next(None), None, "replaying does not rewind the cursor");
+    Ok(())
+  }
+
+  /// Without this a reply read through `annotate wait` would come again from `collect`.
+  #[tokio::test]
+  async fn a_reply_taken_here_is_not_handed_out_again() -> Result<(), Box<dyn std::error::Error>> {
+    use ferridriver_annotate::{AnnotationBatch, MessageRole};
+    let store = Arc::new(AnnotationStore::new());
+    let batch: AnnotationBatch = serde_json::from_value(json!({
+      "id": "ann_01", "url": "http://localhost/", "title": "", "state": "pending",
+      "viewportWidth": 800.0, "viewportHeight": 600.0, "devicePixelRatio": 1.0,
+      "createdAtMs": now_ms(),
+      "pins": [{
+        "id": "p1", "number": 1, "kind": "element", "intent": "fix", "note": "n", "createdAtMs": now_ms(),
+        "target": { "tag": "a", "rect": { "x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0 } },
+      }],
+    }))?;
+    store.push_batch(batch);
+    store.mark_acknowledged("ann_01");
+    store.post_message("ann_01", "p1", MessageRole::Human, "Still wrong", None, None)?;
+    assert_eq!(store.unread_replies(), 1);
+
+    let bridge = EventBridgeHandle::start(unique_session("reply"), Some(Arc::clone(&store))).await?;
+    let _ = bridge.publish("ann_01".to_owned(), Some("p1".to_owned()), String::new(), json!({}));
+    let event = bridge.state.take_next(None).ok_or("an event")?;
+    assert_eq!(event.reply_pin_id.as_deref(), Some("p1"));
+    assert_eq!(store.unread_replies(), 0);
     Ok(())
   }
 }

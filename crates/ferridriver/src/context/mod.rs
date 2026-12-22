@@ -984,6 +984,14 @@ impl ContextRef {
     Arc::clone(&self.state.read().await.har_recorders)
   }
 
+  /// Every request this context has logged so far, oldest first.
+  pub async fn logged_requests(&self) -> Vec<Request> {
+    match self.network_log_handle().await {
+      Some(log) => log.read().await.clone(),
+      None => Vec::new(),
+    }
+  }
+
   /// Handle to this context's accumulated network-request log, if the
   /// context exists. Used by HAR recording to slice the requests seen
   /// during a `startHar`/`stopHar` window.

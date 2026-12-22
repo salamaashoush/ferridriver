@@ -352,15 +352,15 @@ pub(super) struct JsPageQualityOptions {
 pub(super) fn parse_page_quality_options_inner(
   ctx: &rquickjs::Ctx<'_>,
   parsed: JsPageQualityOptions,
-) -> rquickjs::Result<ferridriver::audits::PageQualityOptions> {
-  let defaults = ferridriver::audits::PageQualityOptions::default();
+) -> rquickjs::Result<ferridriver_audits::PageQualityOptions> {
+  let defaults = ferridriver_audits::PageQualityOptions::default();
   let mut categories = Vec::new();
   if let Some(raw_categories) = parsed.categories {
     categories.reserve(raw_categories.len());
     for category in raw_categories {
       match category.as_str() {
-        "seo" => categories.push(ferridriver::audits::AuditCategory::Seo),
-        "best-practices" | "bestPractices" => categories.push(ferridriver::audits::AuditCategory::BestPractices),
+        "seo" => categories.push(ferridriver_audits::AuditCategory::Seo),
+        "best-practices" | "bestPractices" => categories.push(ferridriver_audits::AuditCategory::BestPractices),
         other => {
           return Err(type_error(
             ctx,
@@ -370,7 +370,7 @@ pub(super) fn parse_page_quality_options_inner(
       }
     }
   }
-  Ok(ferridriver::audits::PageQualityOptions {
+  Ok(ferridriver_audits::PageQualityOptions {
     only: parsed.only.unwrap_or_default(),
     exclude: parsed.exclude.unwrap_or_default(),
     categories,
@@ -381,7 +381,7 @@ pub(super) fn parse_page_quality_options_inner(
 pub(super) fn parse_page_quality_options<'js>(
   ctx: &rquickjs::Ctx<'js>,
   options: Opt<rquickjs::Value<'js>>,
-) -> rquickjs::Result<ferridriver::audits::PageQualityOptions> {
+) -> rquickjs::Result<ferridriver_audits::PageQualityOptions> {
   let parsed: JsPageQualityOptions = match options.into_inner() {
     Some(value) if !value.is_undefined() && !value.is_null() => serde_from_js(ctx, value)?,
     _ => JsPageQualityOptions::default(),
@@ -393,10 +393,10 @@ pub(crate) fn parse_scoring_preset(
   ctx: &rquickjs::Ctx<'_>,
   preset: Option<&str>,
   caller: &str,
-) -> rquickjs::Result<ferridriver::ferridriver_perf::ScoringPreset> {
+) -> rquickjs::Result<ferridriver_perf::ScoringPreset> {
   match preset {
-    None | Some("mobile") => Ok(ferridriver::ferridriver_perf::ScoringPreset::Mobile),
-    Some("desktop") => Ok(ferridriver::ferridriver_perf::ScoringPreset::Desktop),
+    None | Some("mobile") => Ok(ferridriver_perf::ScoringPreset::Mobile),
+    Some("desktop") => Ok(ferridriver_perf::ScoringPreset::Desktop),
     Some(other) => Err(type_error(
       ctx,
       format!("{caller}: invalid preset {other:?} (expected 'mobile' or 'desktop')"),
@@ -420,8 +420,8 @@ struct JsPerformanceOptions {
 pub(super) fn parse_performance_options<'js>(
   ctx: &rquickjs::Ctx<'js>,
   options: Opt<rquickjs::Value<'js>>,
-) -> rquickjs::Result<ferridriver::audit::PerformanceOptions> {
-  let defaults = ferridriver::audit::PerformanceOptions::default();
+) -> rquickjs::Result<ferridriver_audits::audit::PerformanceOptions> {
+  let defaults = ferridriver_audits::audit::PerformanceOptions::default();
   let Some(value) = options.into_inner().filter(|v| !v.is_undefined() && !v.is_null()) else {
     return Ok(defaults);
   };
@@ -430,7 +430,7 @@ pub(super) fn parse_performance_options<'js>(
     crate::bindings::convert::writable(ctx, std::path::Path::new(path))?;
   }
   let preset = parse_scoring_preset(ctx, parsed.preset.as_deref(), "analyzePerformance options")?;
-  Ok(ferridriver::audit::PerformanceOptions {
+  Ok(ferridriver_audits::audit::PerformanceOptions {
     url: parsed.url,
     reload: parsed.reload.unwrap_or(defaults.reload),
     preset,
@@ -454,14 +454,14 @@ struct JsAuditOptions {
   save_trace_path: Option<String>,
   accessibility: Option<JsAccessibilityOptions>,
   page_quality: Option<JsPageQualityOptions>,
-  budget: Option<ferridriver::audits::AuditBudget>,
+  budget: Option<ferridriver_audits::AuditBudget>,
 }
 
 pub(super) fn parse_audit_options<'js>(
   ctx: &rquickjs::Ctx<'js>,
   options: Opt<rquickjs::Value<'js>>,
-) -> rquickjs::Result<ferridriver::audit::AuditOptions> {
-  let defaults = ferridriver::audit::AuditOptions::default();
+) -> rquickjs::Result<ferridriver_audits::audit::AuditOptions> {
+  let defaults = ferridriver_audits::audit::AuditOptions::default();
   let Some(value) = options.into_inner().filter(|v| !v.is_undefined() && !v.is_null()) else {
     return Ok(defaults);
   };
@@ -475,12 +475,12 @@ pub(super) fn parse_audit_options<'js>(
     categories.reserve(raw_categories.len());
     for category in raw_categories {
       match category.as_str() {
-        "performance" => categories.push(ferridriver::audit::AuditCategorySelection::Performance),
-        "accessibility" => categories.push(ferridriver::audit::AuditCategorySelection::Accessibility),
+        "performance" => categories.push(ferridriver_audits::audit::AuditCategorySelection::Performance),
+        "accessibility" => categories.push(ferridriver_audits::audit::AuditCategorySelection::Accessibility),
         "best-practices" | "bestPractices" => {
-          categories.push(ferridriver::audit::AuditCategorySelection::BestPractices);
+          categories.push(ferridriver_audits::audit::AuditCategorySelection::BestPractices);
         },
-        "seo" => categories.push(ferridriver::audit::AuditCategorySelection::Seo),
+        "seo" => categories.push(ferridriver_audits::audit::AuditCategorySelection::Seo),
         other => {
           return Err(type_error(
             ctx,
@@ -499,9 +499,9 @@ pub(super) fn parse_audit_options<'js>(
   };
   let page_quality = match parsed.page_quality {
     Some(pq) => parse_page_quality_options_inner(ctx, pq)?,
-    None => ferridriver::audits::PageQualityOptions::default(),
+    None => ferridriver_audits::PageQualityOptions::default(),
   };
-  Ok(ferridriver::audit::AuditOptions {
+  Ok(ferridriver_audits::audit::AuditOptions {
     url: parsed.url,
     reload: parsed.reload,
     preset,
@@ -808,9 +808,9 @@ pub(crate) fn parse_role_options<'js>(
 mod tests {
   use super::*;
   use ferridriver::accessibility::{AccessibilityImpact, AccessibilityReport, AccessibilityRule};
-  use ferridriver::audit::AuditCategorySelection;
-  use ferridriver::audits::AuditCategory;
-  use ferridriver::ferridriver_perf::ScoringPreset;
+  use ferridriver_audits::AuditCategory;
+  use ferridriver_audits::audit::AuditCategorySelection;
+  use ferridriver_perf::ScoringPreset;
 
   #[test]
   fn parse_accessibility_and_page_quality_options() {

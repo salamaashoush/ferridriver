@@ -2,6 +2,7 @@
 extend-exclude = [
   # Minified/bundled JS (ported from Playwright, not our code)
   "crates/ferridriver/src/injected/dist/",
+  "crates/ferridriver-annotate/src/injected/dist/",
   # Playwright-ported injected scripts (contain intentional non-standard identifiers)
   "crates/ferridriver/src/injected/injectedScript.ts",
   "crates/ferridriver/src/injected/webSocketMock.ts",

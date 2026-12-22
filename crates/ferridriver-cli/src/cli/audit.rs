@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand, ValueEnum};
-use ferridriver::ferridriver_perf::ScoringPreset;
+use ferridriver_perf::ScoringPreset;
 
 #[expect(
   clippy::struct_excessive_bools,

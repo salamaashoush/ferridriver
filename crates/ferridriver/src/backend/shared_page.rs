@@ -96,6 +96,8 @@ pub struct SharedPageState {
   /// installed on this backend page so `apply_context_options` and
   /// `install_context_internal_routes` do not install duplicate handlers.
   pub(crate) internal_routes_installed: Arc<AtomicBool>,
+  /// What crates built on this one attached to the page.
+  pub(crate) extensions: crate::extension::PageExtensions,
 }
 
 impl SharedPageState {
@@ -122,6 +124,7 @@ impl SharedPageState {
       closed: Arc::new(AtomicBool::new(false)),
       scoped_secrets: Arc::new(arc_swap::ArcSwapOption::empty()),
       internal_routes_installed: Arc::new(AtomicBool::new(false)),
+      extensions: crate::extension::PageExtensions::default(),
     }
   }
 
@@ -129,6 +132,18 @@ impl SharedPageState {
   /// this page so backend network trackers scrub bound secret headers.
   pub(crate) fn set_scoped_secrets(&self, store: Option<Arc<crate::secret_fill::ScopedSecretStore>>) {
     self.scoped_secrets.store(store);
+  }
+
+  /// What crates built on this one attached to the page.
+  #[must_use]
+  pub fn extensions(&self) -> &crate::extension::PageExtensions {
+    &self.extensions
+  }
+
+  /// Turns `true` when the page closes.
+  #[must_use]
+  pub fn closed_flag(&self) -> Arc<AtomicBool> {
+    Arc::clone(&self.closed)
   }
 
   /// Whether this page has been marked closed.

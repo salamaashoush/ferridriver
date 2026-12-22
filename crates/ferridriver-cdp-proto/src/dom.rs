@@ -39,6 +39,11 @@ pub struct Node {
   pub content_document: Option<Box<Node>>,
   #[serde(default)]
   pub attributes: Option<Vec<String>>,
+  #[serde(default)]
+  pub shadow_roots: Vec<Node>,
+  /// `user-agent`, `open`, or `closed`, on a shadow root.
+  #[serde(default)]
+  pub shadow_root_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

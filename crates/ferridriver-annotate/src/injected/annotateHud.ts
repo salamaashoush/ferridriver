@@ -1,4 +1,6 @@
 import hudCss from './annotateHud.css?inline';
+import { createEditPanel, LiveEdits, type EditPanel, type PinEdit } from './annotateEdits';
+import { createThread, type PinMessage, type PinStatus, type ThreadView } from './annotateThread';
 
 export type HudMode = 'collect' | 'enable' | 'idle';
 export type AnnotationKind = 'element' | 'region' | 'text_selection';
@@ -9,6 +11,10 @@ export interface AnnotateConfig {
   nonce: string;
   mode: HudMode;
   prompt?: string;
+  /** Explain the basics once. */
+  showHint?: boolean;
+  /** When this HUD was started, the same for every document it mounts in. */
+  since?: number;
 }
 
 export interface ViewportRect {
@@ -47,47 +53,94 @@ export interface PinPayload {
   isTopFrame: boolean;
   tampered: boolean;
   createdAtMs: number;
+  /** Scroll position when `rect` was measured. */
+  scrollX: number;
+  scrollY: number;
+  pageUrl?: string;
+  /** Elements the note is about besides the first. */
+  relatedCount: number;
+  /** Freehand strokes in viewport pixels. */
+  strokes: [number, number][][];
 }
 
-export type AgentLifecycleState =
-  | 'idle'
-  | 'sending'
-  | 'sent'
-  | 'working'
+export type PinVerifyState =
   | 'verified'
+  | 'unchanged'
+  | 'incomplete'
   | 'regressed'
-  | 'error';
-
-export type PinVerifyBadgeState = 'sent' | 'verified' | 'regressed' | 'removed' | 'ambiguous';
-
-export interface AgentPinStatus {
-  pinId: string;
-  number?: number;
-  intent?: AnnotationIntent;
-  note?: string;
-  label?: string;
-  status: PinVerifyBadgeState;
-  deltaSummary?: string;
-  issues?: string[];
-}
+  | 'removed'
+  | 'ambiguous'
+  | 'other_page';
 
 export interface AgentStatusPayload {
-  state: AgentLifecycleState;
-  batchId?: string;
-  passed?: boolean;
-  pinCount?: number;
+  state: 'sent' | 'verified' | 'regressed' | 'error';
   summary?: string;
-  pins?: AgentPinStatus[];
+}
+
+/** A sent pin as ferridriver describes it. */
+export interface SentPinView {
+  pinId: string;
+  number: number;
+  kind: AnnotationKind;
+  intent: AnnotationIntent;
+  note: string;
+  tag: string;
+  rect: ViewportRect;
+  exactSelector?: string;
+  framePath?: string[];
+  previewLabel?: string;
+  author?: { name: string };
+  pageUrl?: string;
+  status: PinStatus;
+  verified?: PinVerifyState;
+  verifiedDetail?: string;
+  thread?: PinMessage[];
+}
+
+export interface SentBatchView {
+  id: string;
+  state: 'pending' | 'acknowledged' | 'verified' | 'dismissed';
+  url: string;
+  createdAtMs: number;
+  pins: SentPinView[];
+}
+
+/** Everything ferridriver knows about the page's pins. */
+export interface HudState {
+  staged: StagedPin[];
+  sent: SentBatchView[];
+  frozen: boolean;
+}
+
+/** A pin staged on the page, from any frame, earlier document, or remote surface. */
+export interface StagedPin {
+  pinId: string;
+  number: number;
+  intent: AnnotationIntent;
+  note: string;
+  tag: string;
+  exactSelector?: string;
+  previewLabel?: string;
+  pageUrl?: string;
+  author?: { name: string };
+  kind: AnnotationKind;
+  rect: ViewportRect;
+  framePath?: string[];
+  relatedSelectors?: string[];
+  strokes?: [number, number][][];
+  edits?: PinEdit[];
 }
 
 export interface AnnotateControllerApi {
   reconfigure(config: Partial<AnnotateConfig>): void;
   setMode(mode: HudMode, prompt?: string): void;
   setCaptureHidden(hidden: boolean): void;
+  yieldInput(ms: number): void;
   showToast(message: string): void;
   setAgentStatus(status: AgentStatusPayload): void;
-  takePinTarget(pinId: string): Element | null;
-  updatePinPreview(pinId: string, label: string): void;
+  setTool(tool: ToolMode): void;
+  sync(state: HudState): void;
+  takePinTarget(pinId: string, index?: number): Element | null;
   getHostElement(): Element | null;
   destroy(): void;
 }
@@ -100,7 +153,7 @@ declare global {
   var __fdAnnotateCtrl: AnnotateControllerApi | undefined;
 }
 
-type ToolMode = 'element' | 'region' | 'interact';
+type ToolMode = 'element' | 'region' | 'draw' | 'interact';
 type ThemePref = 'auto' | 'dark' | 'light';
 type DrawerTab = 'drafts' | 'sent';
 
@@ -116,35 +169,37 @@ function makeWeakRef<T extends object>(value: T): WeakRefLike<T> {
   return { deref: () => value };
 }
 
-interface PinRecord {
+/** Where a pin is drawn. `payload.rect` stays what it was when the pin was dropped. */
+interface PinPlacement {
   payload: PinPayload;
   elRef?: WeakRefLike<Element>;
+  rect: ViewportRect;
+  /** Offset of a region or text pin from its anchor element. */
+  anchorOffset?: { x: number; y: number };
+  lookedUpAt: number;
+}
+
+interface PinRecord extends PinPlacement {
   badgeEl: HTMLButtonElement;
   highlightEl: HTMLDivElement;
   previewLabel?: string;
   nudgeStack: Element[];
   offscreen: boolean;
+  /** Seen in the page-wide staged list, so its absence there means it was removed. */
+  staged: boolean;
+  /** Further elements the note is about, each with its outline. */
+  related: { el: WeakRefLike<Element>; box: HTMLDivElement }[];
+  edits?: LiveEdits;
 }
 
-interface SentPinRecord {
-  payload: PinPayload;
-  elRef?: WeakRefLike<Element>;
+interface SentPinRecord extends PinPlacement {
   badgeEl?: HTMLButtonElement;
   highlightEl?: HTMLDivElement;
   previewLabel?: string;
-  verifyStatus: PinVerifyBadgeState;
-  deltaSummary?: string;
-  issues?: string[];
+  /** What ferridriver says about it. Missing until the batch arrived there. */
+  view?: SentPinView;
+  edits?: LiveEdits;
   offscreen: boolean;
-}
-
-interface SentBatchRecord {
-  clientBatchId: string;
-  batchId?: string;
-  status: AgentLifecycleState;
-  summary?: string;
-  createdAtMs: number;
-  pins: SentPinRecord[];
 }
 
 const INTENTS: readonly AnnotationIntent[] = ['fix', 'layout', 'copy', 'bug', 'question'];
@@ -156,14 +211,38 @@ const INTENT_LABELS: Record<AnnotationIntent, string> = {
   question: 'Question',
 };
 
-const MAX_PIN_TARGETS = 64;
+const VERDICTS: Record<PinVerifyState, string> = {
+  verified: 'Checked',
+  unchanged: 'Nothing changed',
+  incomplete: 'Only partly done',
+  regressed: 'Regressed',
+  removed: 'No longer on the page',
+  ambiguous: 'Cannot tell which element it is',
+  other_page: 'On another page, not checked',
+};
+
+/** Matches MAX_STAGED_PINS in hub.rs. */
+const MAX_PINS = 64;
+const RELOOKUP_INTERVAL_MS = 500;
+const OWN_TAG = /^x-fd-[0-9a-f]{12}$/i;
 const MAX_SETUP_STEPS = 3;
 const MAX_TEXT_LEN = 300;
 const MAX_OUTER_HTML_LEN = 800;
 const MAX_SELECTED_TEXT_LEN = 500;
 const MAX_REGION_CHILDREN = 12;
-const MAX_SENT_BATCHES = 10;
+const MAX_RELATED = 11;
+const MAX_STROKES = 40;
+const MAX_STROKE_POINTS = 400;
+/** A drawing is finished when no stroke follows for this long. */
+const DRAW_PAUSE_MS = 900;
 const MAX_REPAIRS_PER_SEC = 5;
+
+/** What the page must not hear about while it is frozen. */
+const FROZEN_EVENTS = [
+  'pointerover', 'pointerout', 'pointerenter', 'pointerleave', 'pointermove',
+  'mouseover', 'mouseout', 'mouseenter', 'mouseleave', 'mousemove',
+  'focusin', 'focusout', 'focus', 'blur',
+] as const;
 
 const IS_MAC = (() => {
   try {
@@ -215,6 +294,8 @@ type IconName =
   | 'chevronRight'
   | 'x'
   | 'copy'
+  | 'pencil'
+  | 'help'
   | 'theme'
   | 'quote';
 
@@ -309,6 +390,15 @@ const ICON_SPECS: Record<IconName, SvgNodeSpec[]> = {
     ['rect', { x: '9', y: '9', width: '13', height: '13', rx: '2' }],
     ['path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }],
   ],
+  pencil: [
+    ['path', { d: 'M17 3a2.8 2.8 0 1 1 4 4L7.5 20.500 2 22l1.500-5.500Z' }],
+    ['path', { d: 'm15 5 4 4' }],
+  ],
+  help: [
+    ['circle', { cx: '12', cy: '12', r: '9' }],
+    ['path', { d: 'M9.500 9a2.500 2.500 0 0 1 4.900.800c0 1.700-2.400 2.200-2.400 3.700' }],
+    ['circle', { cx: '12', cy: '17', r: '0.800', fill: 'currentColor', stroke: 'none' }],
+  ],
   theme: [
     ['circle', { cx: '12', cy: '12', r: '9' }],
     ['path', { d: 'M12 3v18' }],
@@ -355,11 +445,17 @@ function escapeCssAttr(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
+/** Replace lone surrogates: the receiving JSON parser rejects the whole message for one. */
+function wellFormed(text: string): string {
+  return text.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD');
+}
+
 function truncateText(text: string | null | undefined, max: number): string | undefined {
   if (!text) return undefined;
   const cleaned = text.replace(/\s+/g, ' ').trim();
   if (!cleaned) return undefined;
-  return cleaned.length > max ? cleaned.slice(0, max - 1) + '…' : cleaned;
+  if (cleaned.length <= max) return cleaned;
+  return wellFormed(cleaned.slice(0, max - 1)) + '…';
 }
 
 function getTestId(el: Element): string | undefined {
@@ -495,6 +591,27 @@ export function exactSelector(el: Element): string {
     hops++;
   }
   return parts.join(' >> ');
+}
+
+/** Find the element `exactSelector` described, if it still names exactly one. */
+function findBySelector(selector: string, tag?: string): Element | null {
+  let root: Document | ShadowRoot = document;
+  let found: Element | null = null;
+  for (const part of selector.split(' >> ')) {
+    if (found) {
+      if (!found.shadowRoot) return null;
+      root = found.shadowRoot;
+    }
+    let matches: NodeListOf<Element>;
+    try {
+      matches = root.querySelectorAll(part);
+    } catch {
+      return null;
+    }
+    if (matches.length !== 1) return null;
+    found = matches[0];
+  }
+  return found && (!tag || found.tagName.toLowerCase() === tag) ? found : null;
 }
 
 function crumbLabel(el: Element): string {
@@ -733,20 +850,28 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   let tool: ToolMode = 'element';
   let themePref: ThemePref = 'auto';
   let altHeld = false;
-  let animationsFrozen = false;
+  let frozen = false;
   let pinsVisible = true;
   let showSentPins = true;
   let captureHidden = false;
   let tampered = false;
   let destroyed = false;
   let internalMutating = false;
+  // Frames and successive documents number their pins independently, and all of them
+  // meet in one staging buffer.
+  const pinIdPrefix = `pin_${crypto.getRandomValues(new Uint32Array(1))[0].toString(36)}`;
   let nextPinSeq = 1;
-  let nextClientBatchSeq = 1;
+  let suspended = false;
+  /** Which of two HUDs on one page is the newer. */
+  const mountedAt = config.since ?? Date.now();
+  let swallowClick = false;
+  let yieldTimer: ReturnType<typeof setTimeout> | null = null;
+  let stagedPins: StagedPin[] = [];
 
   let drawerOpen = false;
   let drawerTab: DrawerTab = 'drafts';
   let menuOpen = false;
-  let agentStatus: AgentStatusPayload = { state: 'idle' };
+  let sendFailed = false;
 
   // Composer tracking for smart Escape & ghost-pin prevention
   let activePinId: string | null = null;
@@ -831,38 +956,52 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   let pillDragOffsetY = 0;
   let pillPos: { left: number; top: number } | null = null;
 
-  let freezeStyleEl: HTMLStyleElement | null = null;
-  const pausedAnimations = new Set<Animation>();
-
   const pins = new Map<string, PinRecord>();
   const pinOrder: string[] = [];
-  const sentBatches: SentBatchRecord[] = [];
+  /** Sent pins drawn or listed here, by id. */
+  const sentPins = new Map<string, SentPinRecord>();
+  let sentBatches: SentBatchView[] = [];
+  /** Pins of a batch on its way. */
+  let sending: SentPinRecord[] = [];
+  /** Pins that left the drafts here, before ferridriver caught up. */
+  const gone = new Set<string>();
+  let editPanel: EditPanel | null = null;
+  let relatedChip: HTMLButtonElement | null = null;
+  let drawLayer: SVGSVGElement | null = null;
+  let drawing: [number, number][][] = [];
+  let drawingStroke = false;
+  let drawTimer: ReturnType<typeof setTimeout> | null = null;
+  let hintEl: HTMLDivElement | null = null;
+  let liveRegion: HTMLDivElement | null = null;
+  let helpEl: HTMLDivElement | null = null;
+  let btnDraw: HTMLButtonElement | null = null;
   // Bounded FIFO map (max 64 entries) for Rust fallback DOM resolution.
-  const pinTargets = new Map<string, Element>();
+  const pinTargets = new Map<string, Element[]>();
   const pendingSetupSteps: SetupStep[] = [];
 
   let docObserver: MutationObserver | null = null;
   let hostObserver: MutationObserver | null = null;
+  let rivalObserver: MutationObserver | null = null;
+  let repositionTimer: ReturnType<typeof setInterval> | null = null;
   let resizeObserver: ResizeObserver | null = null;
   let mountWaitObserver: MutationObserver | null = null;
   let rafId: number | null = null;
   let lastTamperEmitAt = 0;
   const repairTimestamps: number[] = [];
 
-  function emit(type: string, data: Record<string, unknown> = {}): void {
+  function emit(type: string, data: Record<string, unknown> = {}): boolean {
     const fn = globalThis.__fd_annotate_emit__;
-    if (typeof fn !== 'function') return;
+    if (typeof fn !== 'function') return false;
     try {
       fn(
-        JSON.stringify({
-          nonce: config.nonce,
-          type,
-          tampered,
-          ...data,
-        }),
+        JSON.stringify({ nonce: config.nonce, type, tampered, ...data }, (_key, value) =>
+          typeof value === 'string' ? wellFormed(value) : value,
+        ),
       );
+      return true;
     } catch {
       // Binding channel unavailable during teardown/navigation.
+      return false;
     }
   }
 
@@ -913,7 +1052,16 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   }
 
   function isHudActive(): boolean {
-    return mode === 'collect' || mode === 'enable';
+    return !suspended && (mode === 'collect' || mode === 'enable');
+  }
+
+  /** Pins of the page this frame does not show itself. */
+  function otherStagedPins(): StagedPin[] {
+    return stagedPins.filter(p => !pins.has(p.pinId));
+  }
+
+  function draftCount(): number {
+    return pinOrder.length + otherStagedPins().length;
   }
 
   function applyTheme(): void {
@@ -930,10 +1078,16 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       el.setAttribute('popover', 'manual');
       el.setAttribute('aria-hidden', 'true');
       el.setAttribute('data-fd-internal', '1');
+      el.setAttribute('data-fd-since', String(mountedAt));
+      el.setAttribute('data-fd-state', isHudActive() || suspended ? 'active' : 'idle');
       el.style.cssText = HOST_STYLE_TEXT;
-      if (captureHidden || !isHudActive()) {
+      if (!isHudActive()) {
         el.style.setProperty('display', 'none', 'important');
         el.style.setProperty('visibility', 'hidden', 'important');
+      } else if (captureHidden) {
+        // Transparent, not hidden: hiding blurs the composer, and what the person types
+        // while a dropped pin is captured would go to the page.
+        el.style.setProperty('opacity', '0', 'important');
       }
     });
   }
@@ -951,9 +1105,32 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     });
   }
 
+  /** Let input through for a while: a script is driving the page, not the person. */
+  function yieldInput(ms: number): void {
+    if (yieldTimer !== null) clearTimeout(yieldTimer);
+    root?.classList.add('fd-yield');
+    hideHover();
+    yieldTimer = setTimeout(() => {
+      yieldTimer = null;
+      root?.classList.remove('fd-yield');
+    }, ms);
+  }
+
+  function takesInput(e: Event): boolean {
+    return e.isTrusted && isHudActive() && yieldTimer === null;
+  }
+
   function showToast(message: string): void {
     if (!toastEl || !isTopFrame) return;
     toastEl.textContent = message;
+    announce(message);
+    const dock = (drawerOpen ? drawerEl : pillWrap)?.getBoundingClientRect();
+    if (dock && dock.height > 0) {
+      const height = toastEl.offsetHeight;
+      const above = dock.top - height - 8;
+      toastEl.style.bottom = 'auto';
+      toastEl.style.top = `${above >= 8 ? above : dock.bottom + 8}px`;
+    }
     toastEl.classList.add('fd-toast-show');
     if (toastTimer !== null) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
@@ -962,15 +1139,14 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     }, 2400);
   }
 
-  function storePinTarget(pinId: string, el: Element | null): void {
+  function storePinTarget(pinId: string, el: Element | null, related: Element[] = []): void {
     if (!el) return;
-    if (pinTargets.has(pinId)) {
-      pinTargets.delete(pinId);
-    } else if (pinTargets.size >= MAX_PIN_TARGETS) {
+    pinTargets.delete(pinId);
+    if (pinTargets.size >= MAX_PINS) {
       const oldest = pinTargets.keys().next().value;
       if (oldest !== undefined) pinTargets.delete(oldest);
     }
-    pinTargets.set(pinId, el);
+    pinTargets.set(pinId, [el, ...related]);
   }
 
   function showHalo(el: Element | null): void {
@@ -1003,8 +1179,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     badgeEl: HTMLElement,
     payload: PinPayload,
     previewLabel?: string,
-    verifyStatus?: PinVerifyBadgeState,
-    deltaSummary?: string,
+    sent?: SentPinView,
   ): void {
     if (!pinTooltip || activePinId === payload.pinId) return;
     pinTooltip.textContent = '';
@@ -1036,12 +1211,11 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     }
     pinTooltip.appendChild(noteLine);
 
-    if (verifyStatus && verifyStatus !== 'sent') {
+    const verdict = sent && pinVerdict(sent);
+    if (verdict) {
       const statusLine = document.createElement('div');
-      statusLine.className = verifyStatus === 'regressed' ? 'fd-drawer-delta fd-delta-err' : 'fd-drawer-delta';
-      statusLine.textContent = deltaSummary
-        ? `${verifyStatus.toUpperCase()} · ${deltaSummary}`
-        : verifyStatus.toUpperCase();
+      statusLine.className = verdict.bad ? 'fd-drawer-delta fd-delta-err' : 'fd-drawer-delta';
+      statusLine.textContent = verdict.text;
       pinTooltip.appendChild(statusLine);
     }
 
@@ -1053,6 +1227,17 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     if (top < 8) top = Math.min(window.innerHeight - tr.height - 8, br.bottom + 8);
     pinTooltip.style.left = `${left}px`;
     pinTooltip.style.top = `${Math.max(8, top)}px`;
+  }
+
+  /** One line on where a sent pin stands. */
+  function pinVerdict(view: SentPinView): { text: string; bad: boolean } | null {
+    if (view.status === 'question') return { text: 'The agent has a question', bad: false };
+    if (view.status === 'dismissed') return { text: 'Declined by the agent', bad: true };
+    if (view.verified) {
+      const detail = view.verifiedDetail ? ` · ${view.verifiedDetail}` : '';
+      return { text: VERDICTS[view.verified] + detail, bad: view.verified !== 'verified' };
+    }
+    return view.status === 'resolved' ? { text: 'Done, says the agent', bad: false } : null;
   }
 
   function closeMenu(): void {
@@ -1074,7 +1259,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   function updateMenuUi(): void {
     if (!menuEl) return;
     if (menuCopyBtn) menuCopyBtn.disabled = pinOrder.length === 0;
-    if (menuClearBtn) menuClearBtn.disabled = pinOrder.length === 0;
+    if (menuClearBtn) menuClearBtn.disabled = draftCount() === 0;
     if (menuSentMeta) menuSentMeta.textContent = showSentPins ? 'Shown' : 'Hidden';
     if (menuThemeMeta) {
       menuThemeMeta.textContent = themePref === 'auto' ? 'Auto' : themePref === 'dark' ? 'Dark' : 'Light';
@@ -1109,8 +1294,8 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     for (const rec of pins.values()) {
       if (rec.offscreen) count++;
     }
-    if (showSentPins && sentBatches.length > 0) {
-      for (const sp of sentBatches[0].pins) {
+    if (showSentPins) {
+      for (const sp of sentPins.values()) {
         if (sp.badgeEl && sp.offscreen) count++;
       }
     }
@@ -1118,9 +1303,57 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   }
 
   function totalSentPinCount(): number {
-    let total = 0;
-    for (const b of sentBatches) total += b.pins.length;
-    return total;
+    return sentBatches.reduce((total, batch) => total + batch.pins.length, sending.length);
+  }
+
+  function questionCount(): number {
+    return sentBatches.reduce((n, batch) => n + batch.pins.filter(p => p.status === 'question').length, 0);
+  }
+
+  /** Row for a pin dropped in another frame, on an earlier document, or remotely. */
+  function renderOtherPinRow(pin: StagedPin): HTMLDivElement {
+    const row = document.createElement('div');
+    row.className = 'fd-drawer-item fd-drawer-item-other';
+
+    const badge = document.createElement('span');
+    badge.className = 'fd-drawer-badge';
+    badge.dataset.intent = pin.intent;
+    badge.textContent = `#${pin.number}`;
+
+    const main = document.createElement('div');
+    main.className = 'fd-drawer-main';
+    const target = document.createElement('span');
+    target.className = 'fd-drawer-target';
+    target.textContent = pin.previewLabel || pin.exactSelector || `<${pin.tag}>`;
+    main.appendChild(target);
+    if (pin.note.trim()) {
+      const note = document.createElement('span');
+      note.className = 'fd-drawer-note';
+      note.textContent = pin.note.trim();
+      main.appendChild(note);
+    }
+    const origin = document.createElement('span');
+    origin.className = 'fd-drawer-origin';
+    const here = location.href.split('#')[0];
+    if (pin.author?.name) origin.textContent = `by ${pin.author.name}`;
+    else if (pin.pageUrl && pin.pageUrl.split('#')[0] !== here) origin.textContent = `on ${pin.pageUrl}`;
+    else origin.textContent = 'in an iframe or before a reload';
+    main.appendChild(origin);
+
+    const trashBtn = document.createElement('button');
+    trashBtn.type = 'button';
+    trashBtn.className = 'fd-btn fd-btn-icon fd-btn-danger';
+    trashBtn.title = 'Delete pin';
+    trashBtn.setAttribute('aria-label', `Delete pin ${pin.number}`);
+    trashBtn.appendChild(makeIcon('trash', 13));
+    trashBtn.addEventListener('click', e => {
+      if (!e.isTrusted) return;
+      e.stopPropagation();
+      emit('pin_deleted', { pinId: pin.pinId });
+    });
+
+    row.append(badge, main, trashBtn);
+    return row;
   }
 
   function renderDrawer(): void {
@@ -1130,7 +1363,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     if (!drawerOpen || !isHudActive()) return;
 
     if (tabDraftsBtn) {
-      tabDraftsBtn.textContent = `Drafts (${pinOrder.length})`;
+      tabDraftsBtn.textContent = `Drafts (${draftCount()})`;
       tabDraftsBtn.classList.toggle('fd-tab-active', drawerTab === 'drafts');
     }
     if (tabSentBtn) {
@@ -1148,10 +1381,12 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       }
     }
 
+    const writing = [...threads.values()].find(thread => thread.isActive());
+    const scrolledTo = drawerBodyEl.scrollTop;
     drawerBodyEl.textContent = '';
 
     if (drawerTab === 'drafts') {
-      if (pinOrder.length === 0) {
+      if (draftCount() === 0) {
         const empty = document.createElement('div');
         empty.className = 'fd-drawer-empty';
         empty.textContent = 'Click any element on the page to drop a pin, or Shift+Drag to capture a region.';
@@ -1198,6 +1433,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
           trashBtn.type = 'button';
           trashBtn.className = 'fd-btn fd-btn-icon fd-btn-danger';
           trashBtn.title = 'Delete pin';
+          trashBtn.setAttribute('aria-label', `Delete pin ${rec.payload.number}`);
           trashBtn.appendChild(makeIcon('trash', 13));
           trashBtn.addEventListener('click', e => {
             if (!e.isTrusted) return;
@@ -1217,141 +1453,173 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
             hideHalo();
             focusPinFromDrawer(id);
           });
+          row.addEventListener('keydown', e => {
+            if (!e.isTrusted || e.target !== row || (e.key !== 'Enter' && e.key !== ' ')) return;
+            e.preventDefault();
+            e.stopPropagation();
+            focusPinFromDrawer(id);
+          });
 
           row.append(badge, main, trashBtn);
           drawerBodyEl.appendChild(row);
         }
+        for (const pin of otherStagedPins()) {
+          drawerBodyEl.appendChild(renderOtherPinRow(pin));
+        }
       }
 
       if (drawerFootEl) drawerFootEl.classList.remove('fd-hidden');
-      if (drawerClearBtn) drawerClearBtn.disabled = pinOrder.length === 0;
+      const total = draftCount();
+      if (drawerClearBtn) drawerClearBtn.disabled = total === 0;
       if (drawerCopyBtn) drawerCopyBtn.disabled = pinOrder.length === 0;
       if (drawerSendBtn) {
-        drawerSendBtn.disabled = pinOrder.length === 0;
+        drawerSendBtn.disabled = total === 0;
         drawerSendBtn.textContent = '';
-        if (pinOrder.length > 0) {
+        if (total > 0) {
           const kbd = document.createElement('span');
           kbd.className = 'fd-kbd';
           kbd.textContent = SEND_SHORTCUT;
-          drawerSendBtn.append(
-            makeIcon('send', 13),
-            document.createTextNode(`Send ${pinOrder.length} to Agent`),
-            kbd,
-          );
+          drawerSendBtn.append(makeIcon('send', 13), document.createTextNode(`Send ${total} to Agent`), kbd);
         } else {
           drawerSendBtn.textContent = 'Send to Agent';
         }
       }
     } else {
       if (drawerFootEl) drawerFootEl.classList.add('fd-hidden');
-      if (sentBatches.length === 0) {
-        const empty = document.createElement('div');
-        empty.className = 'fd-drawer-empty';
-        empty.textContent = 'Submitted batches and live verification results will appear here.';
-        drawerBodyEl.appendChild(empty);
-      } else {
-        for (const batch of sentBatches) {
-          const group = document.createElement('div');
-          group.className = 'fd-batch-group';
-
-          const head = document.createElement('div');
-          head.className = 'fd-batch-head';
-
-          const idSpan = document.createElement('span');
-          idSpan.className = 'fd-batch-id';
-          idSpan.textContent = batch.batchId || 'Sending batch…';
-
-          const pill = document.createElement('span');
-          pill.className = 'fd-batch-pill';
-          pill.dataset.state = batch.status;
-          if (batch.status === 'verified') {
-            pill.append(makeIcon('check', 11), document.createTextNode('Verified'));
-          } else if (batch.status === 'regressed') {
-            pill.append(makeIcon('alertCircle', 11), document.createTextNode('Regressed'));
-          } else if (batch.status === 'error') {
-            pill.append(makeIcon('alert', 11), document.createTextNode('Failed'));
-          } else if (batch.status === 'sending') {
-            pill.textContent = 'Sending…';
-          } else {
-            pill.textContent = 'Agent working…';
-          }
-
-          head.append(idSpan, pill);
-          group.appendChild(head);
-
-          const pinList = document.createElement('div');
-          pinList.className = 'fd-batch-pins';
-          for (const sp of batch.pins) {
-            const row = document.createElement('button');
-            row.type = 'button';
-            row.className = 'fd-drawer-item';
-
-            const badge = document.createElement('span');
-            badge.className = 'fd-drawer-badge';
-            badge.dataset.intent = sp.payload.intent;
-            if (sp.verifyStatus === 'verified') {
-              badge.classList.add('fd-badge-verified');
-              badge.append(makeIcon('check', 10), document.createTextNode(`${sp.payload.number}`));
-            } else if (sp.verifyStatus === 'regressed') {
-              badge.classList.add('fd-badge-regressed');
-              badge.append(makeIcon('alertCircle', 10), document.createTextNode(`${sp.payload.number}`));
-            } else if (sp.verifyStatus === 'removed' || sp.verifyStatus === 'ambiguous') {
-              badge.classList.add('fd-badge-muted');
-              badge.textContent = `#${sp.payload.number}`;
-            } else {
-              badge.textContent = `#${sp.payload.number}`;
-            }
-
-            const main = document.createElement('div');
-            main.className = 'fd-drawer-main';
-
-            const target = document.createElement('span');
-            target.className = 'fd-drawer-target';
-            target.textContent = pinTargetSummary(sp.payload, sp.previewLabel);
-            main.appendChild(target);
-
-            if (sp.payload.note.trim()) {
-              const note = document.createElement('span');
-              note.className = 'fd-drawer-note';
-              note.textContent = sp.payload.note.trim();
-              main.appendChild(note);
-            }
-
-            if (sp.deltaSummary || (sp.issues && sp.issues.length > 0)) {
-              const delta = document.createElement('span');
-              delta.className =
-                sp.verifyStatus === 'regressed' ? 'fd-drawer-delta fd-delta-err' : 'fd-drawer-delta';
-              delta.textContent = sp.deltaSummary || (sp.issues ? sp.issues.join(' · ') : '');
-              main.appendChild(delta);
-            }
-
-            row.addEventListener('pointerenter', () => showHalo(sp.elRef?.deref() ?? null));
-            row.addEventListener('pointerleave', () => hideHalo());
-            row.addEventListener('click', e => {
-              if (!e.isTrusted) return;
-              e.stopPropagation();
-              const el = sp.elRef?.deref();
-              if (el && el.isConnected) {
-                el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
-                setTimeout(() => {
-                  scheduleReposition();
-                  showHalo(el);
-                  setTimeout(hideHalo, 900);
-                }, 260);
-              }
-            });
-
-            row.append(badge, main);
-            pinList.appendChild(row);
-          }
-
-          group.appendChild(pinList);
-          drawerBodyEl.appendChild(group);
-        }
-      }
+      renderSentTab(drawerBodyEl);
     }
+    drawerBodyEl.scrollTop = scrolledTo;
+    writing?.focus();
 
     positionDrawer();
+  }
+
+  function renderSentTab(body: HTMLElement): void {
+    if (sentBatches.length === 0 && sending.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'fd-drawer-empty';
+      empty.textContent = 'What you send appears here, with the agent\u2019s answers and checks.';
+      body.appendChild(empty);
+      return;
+    }
+    if (sending.length > 0) {
+      const row = document.createElement('div');
+      row.className = 'fd-drawer-empty';
+      row.textContent = `Sending ${sending.length} pin${sending.length === 1 ? '' : 's'}…`;
+      body.appendChild(row);
+    }
+    for (const batch of sentBatches) {
+      const group = document.createElement('section');
+      group.className = 'fd-batch-group';
+      const head = document.createElement('div');
+      head.className = 'fd-batch-head';
+      const id = document.createElement('span');
+      id.className = 'fd-batch-id';
+      id.textContent = batch.id;
+      const pill = document.createElement('span');
+      pill.className = 'fd-batch-pill';
+      const open = batch.pins.filter(p => p.status === 'open' || p.status === 'question').length;
+      pill.dataset.state = batch.state === 'pending' ? 'sent' : open === 0 ? 'verified' : 'working';
+      pill.textContent =
+        batch.state === 'pending' ? 'Waiting for agent' : open === 0 ? 'All settled' : `${open} of ${batch.pins.length} open`;
+      head.append(id, pill);
+      const list = document.createElement('div');
+      list.className = 'fd-batch-pins';
+      for (const view of batch.pins) list.appendChild(renderSentRow(batch, view));
+      group.append(head, list);
+      body.appendChild(group);
+    }
+  }
+
+  function renderSentRow(batch: SentBatchView, view: SentPinView): HTMLElement {
+    const rec = sentPins.get(view.pinId);
+    const wrap = document.createElement('div');
+    wrap.className = 'fd-sent-pin';
+    wrap.dataset.status = view.status;
+
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'fd-drawer-item';
+    const badge = document.createElement('span');
+    badge.className = 'fd-drawer-badge';
+    badge.dataset.intent = view.intent;
+    paintSentBadge(badge, view);
+
+    const main = document.createElement('span');
+    main.className = 'fd-drawer-main';
+    const target = document.createElement('span');
+    target.className = 'fd-drawer-target';
+    target.textContent = view.previewLabel || view.exactSelector || (view.tag === 'region' ? 'region' : `<${view.tag}>`);
+    main.appendChild(target);
+    if (view.note.trim()) {
+      const note = document.createElement('span');
+      note.className = 'fd-drawer-note';
+      note.textContent = view.note.trim();
+      main.appendChild(note);
+    }
+    const verdict = pinVerdict(view);
+    if (verdict) {
+      const line = document.createElement('span');
+      line.className = verdict.bad ? 'fd-drawer-delta fd-delta-err' : 'fd-drawer-delta';
+      line.textContent = verdict.text;
+      main.appendChild(line);
+    }
+    row.append(badge, main);
+    row.addEventListener('pointerenter', () => showHalo(rec?.elRef?.deref() ?? null));
+    row.addEventListener('pointerleave', () => hideHalo());
+    row.addEventListener('click', e => {
+      if (!e.isTrusted) return;
+      e.stopPropagation();
+      revealElement(rec?.elRef?.deref() ?? null);
+    });
+    wrap.appendChild(row);
+
+    const thread = threadOf(batch.id, view);
+    thread.update(view.thread ?? [], view.status);
+    wrap.appendChild(thread.root);
+    return wrap;
+  }
+
+  const threads = new Map<string, ThreadView>();
+
+  function threadOf(batchId: string, view: SentPinView): ThreadView {
+    const key = `${batchId}/${view.pinId}`;
+    let thread = threads.get(key);
+    if (!thread) {
+      thread = createThread(`pin ${view.number}`, text => {
+        const sent = emit('reply', { batchId, pinId: view.pinId, text });
+        if (!sent) showToast('Lost connection to ferridriver. Message kept.');
+        return sent;
+      });
+      threads.set(key, thread);
+    }
+    return thread;
+  }
+
+  function revealElement(el: Element | null): void {
+    if (!el || !el.isConnected) {
+      showToast('This element is not on the page now');
+      return;
+    }
+    el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+    setTimeout(() => {
+      scheduleReposition();
+      showHalo(el);
+      setTimeout(hideHalo, 900);
+    }, 260);
+  }
+
+  function openSentPin(pinId: string): void {
+    drawerTab = 'sent';
+    drawerOpen = true;
+    renderDrawer();
+    for (const batch of sentBatches) {
+      const view = batch.pins.find(p => p.pinId === pinId);
+      if (!view) continue;
+      const thread = threadOf(batch.id, view);
+      thread.root.scrollIntoView({ block: 'nearest' });
+      thread.focus();
+    }
   }
 
   function focusPinFromDrawer(pinId: string): void {
@@ -1369,6 +1637,17 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     } else {
       openPopoverForPin(pinId, false);
     }
+  }
+
+  /** What the dock says while nothing is unsent. */
+  function overallStatus(): [state: string, text: string] {
+    const latest = sentBatches[0];
+    if (!latest) return ['ready', mode === 'collect' ? 'Agent waiting' : 'Ready'];
+    if (latest.state === 'pending') return ['working', 'Waiting for agent'];
+    if (latest.state === 'verified') return ['verified', 'All checked'];
+    if (latest.pins.every(p => p.status === 'resolved' || p.status === 'dismissed')) return ['verified', 'All settled'];
+    if (latest.pins.some(p => p.verified && p.verified !== 'verified')) return ['regressed', 'Check failed'];
+    return mode === 'collect' ? ['ready', 'Agent waiting'] : ['working', 'Agent working…'];
   }
 
   function updatePillUi(): void {
@@ -1392,36 +1671,32 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     }
 
     const interact = isEffectiveInteract();
-    const draftCount = pinOrder.length;
+    const drafts = draftCount();
 
     if (statusDotEl && statusTextEl) {
       statusTextEl.textContent = '';
-      let showChevron = draftCount > 0 || sentBatches.length > 0;
+      let showChevron = drafts > 0 || sentBatches.length > 0;
       if (interact) {
         statusDotEl.dataset.state = 'interact';
-        statusTextEl.textContent = draftCount > 0 ? `Interact · ${draftCount}` : 'Interact';
-      } else if (draftCount > 0) {
+        statusTextEl.textContent = drafts > 0 ? `Interact · ${drafts}` : 'Interact';
+      } else if (questionCount() > 0) {
+        const questions = questionCount();
+        statusDotEl.dataset.state = 'question';
+        statusTextEl.textContent = questions === 1 ? 'Agent asks' : `Agent asks · ${questions}`;
+      } else if (drafts > 0) {
         statusDotEl.dataset.state = 'drafts';
-        statusTextEl.textContent = `${draftCount} unsent`;
-      } else if (agentStatus.state === 'sending') {
+        statusTextEl.textContent = `${drafts} unsent`;
+      } else if (sending.length > 0) {
         statusDotEl.dataset.state = 'sending';
         statusTextEl.textContent = 'Sending…';
         showChevron = false;
-      } else if (agentStatus.state === 'sent' || agentStatus.state === 'working') {
-        statusDotEl.dataset.state = 'working';
-        statusTextEl.textContent = 'Agent working…';
-      } else if (agentStatus.state === 'verified') {
-        statusDotEl.dataset.state = 'verified';
-        statusTextEl.append(document.createTextNode('Verified '), makeIcon('check', 12));
-      } else if (agentStatus.state === 'regressed') {
-        statusDotEl.dataset.state = 'regressed';
-        statusTextEl.textContent = 'Regressions';
-      } else if (agentStatus.state === 'error') {
+      } else if (sendFailed) {
         statusDotEl.dataset.state = 'error';
         statusTextEl.textContent = 'Send failed';
       } else {
-        statusDotEl.dataset.state = 'ready';
-        statusTextEl.textContent = mode === 'collect' ? 'Agent waiting' : 'Ready';
+        const [state, text] = overallStatus();
+        statusDotEl.dataset.state = state;
+        statusTextEl.textContent = text;
       }
       if (statusChevEl) {
         statusChevEl.classList.toggle('fd-hidden', !showChevron);
@@ -1431,7 +1706,18 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     btnElem?.classList.toggle('fd-btn-active', !interact && tool === 'element');
     btnRegion?.classList.toggle('fd-btn-active', !interact && tool === 'region');
     btnInteract?.classList.toggle('fd-btn-active', interact);
-    btnFreeze?.classList.toggle('fd-btn-toggled', animationsFrozen);
+    btnDraw?.classList.toggle('fd-btn-active', !interact && tool === 'draw');
+    for (const [btn, on] of [
+      [btnElem, !interact && tool === 'element'],
+      [btnRegion, !interact && tool === 'region'],
+      [btnDraw, !interact && tool === 'draw'],
+      [btnInteract, interact],
+      [btnFreeze, frozen],
+    ] as const) {
+      btn?.setAttribute('aria-pressed', String(on));
+    }
+    btnFreeze?.classList.toggle('fd-btn-toggled', frozen);
+    if (btnFreeze) btnFreeze.title = frozen ? 'Let the page go on (F)' : 'Freeze timers, animations and open menus (F)';
 
     if (btnEye) {
       btnEye.textContent = '';
@@ -1442,7 +1728,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
     if (btnSubmit) {
       btnSubmit.textContent = '';
-      if (draftCount === 0) {
+      if (drafts === 0) {
         btnSubmit.disabled = true;
         const full = document.createElement('span');
         full.className = 'fd-cta-full';
@@ -1455,10 +1741,10 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
         btnSubmit.disabled = false;
         const full = document.createElement('span');
         full.className = 'fd-cta-full';
-        full.textContent = `Send ${draftCount} to Agent`;
+        full.textContent = `Send ${drafts} to Agent`;
         const short = document.createElement('span');
         short.className = 'fd-cta-short';
-        short.textContent = `Send ${draftCount}`;
+        short.textContent = `Send ${drafts}`;
         const kbd = document.createElement('span');
         kbd.className = 'fd-kbd';
         kbd.textContent = SEND_SHORTCUT;
@@ -1571,28 +1857,78 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     selectionChip.classList.remove('fd-hidden');
   }
 
-  function positionPinElements(rec: PinRecord): void {
-    let rect = rec.payload.rect;
-    let dimmed = false;
-    let offscreen = false;
-
-    if (rec.elRef) {
-      const el = rec.elRef.deref();
-      if (el && el.isConnected) {
-        const domRect = el.getBoundingClientRect();
-        rect = rectFromDom(domRect);
-        rec.payload.rect = rect;
-        offscreen = isCompletelyOffscreen(rect);
-        if (!offscreen) {
-          dimmed = isClippedByScrollAncestor(el, rect);
-        }
-      } else {
-        offscreen = true;
-      }
-    } else {
-      offscreen = isCompletelyOffscreen(rect);
+  /** Current rect of a pin, following its element across re-renders. */
+  function measurePin(pin: PinPlacement): { rect: ViewportRect; offscreen: boolean; dimmed: boolean } {
+    if (!pin.elRef) {
+      return { rect: pin.rect, offscreen: isCompletelyOffscreen(pin.rect), dimmed: false };
     }
+    let el = pin.elRef.deref();
+    if (!el || !el.isConnected) {
+      const now = Date.now();
+      el = undefined;
+      if (now - pin.lookedUpAt >= RELOOKUP_INTERVAL_MS && pin.payload.kind !== 'region' && pin.payload.exactSelector) {
+        pin.lookedUpAt = now;
+        el = findBySelector(pin.payload.exactSelector, pin.payload.tag) ?? undefined;
+        if (el) pin.elRef = makeWeakRef(el);
+      }
+      if (!el) return { rect: pin.rect, offscreen: true, dimmed: false };
+    }
+    let rect = rectFromDom(el.getBoundingClientRect());
+    if (pin.anchorOffset) {
+      rect = {
+        x: rect.x + pin.anchorOffset.x,
+        y: rect.y + pin.anchorOffset.y,
+        width: pin.payload.rect.width,
+        height: pin.payload.rect.height,
+      };
+    }
+    pin.rect = rect;
+    const offscreen = isCompletelyOffscreen(rect);
+    return { rect, offscreen, dimmed: !offscreen && isClippedByScrollAncestor(el, rect) };
+  }
 
+  function anchorOffset(kind: AnnotationKind, el: Element | null, rect: ViewportRect): PinPlacement['anchorOffset'] {
+    if (kind === 'element' || !el) return undefined;
+    const anchor = el.getBoundingClientRect();
+    return { x: rect.x - anchor.left, y: rect.y - anchor.top };
+  }
+
+  function positionRelated(rec: PinRecord): void {
+    for (const related of rec.related) {
+      const el = related.el.deref();
+      const rect = el?.isConnected ? rectFromDom(el.getBoundingClientRect()) : null;
+      related.box.classList.toggle('fd-pin-offscreen', !rect || !pinsVisible || isCompletelyOffscreen(rect));
+      if (!rect) continue;
+      related.box.style.left = `${rect.x}px`;
+      related.box.style.top = `${rect.y}px`;
+      related.box.style.width = `${rect.width}px`;
+      related.box.style.height = `${rect.height}px`;
+      related.box.dataset.intent = rec.payload.intent;
+    }
+  }
+
+  function positionStrokes(pin: PinRecord | SentPinRecord, rect: ViewportRect): void {
+    const svg = pin.highlightEl?.querySelector('svg');
+    if (!svg) return;
+    svg.setAttribute('viewBox', `0 0 ${Math.max(1, rect.width)} ${Math.max(1, rect.height)}`);
+  }
+
+  function strokesSvg(strokes: [number, number][][], origin: ViewportRect): SVGSVGElement {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('class', 'fd-strokes');
+    svg.setAttribute('aria-hidden', 'true');
+    for (const stroke of strokes) {
+      const line = document.createElementNS(SVG_NS, 'polyline');
+      line.setAttribute('points', stroke.map(([x, y]) => `${x - origin.x},${y - origin.y}`).join(' '));
+      svg.appendChild(line);
+    }
+    return svg;
+  }
+
+  function positionPinElements(rec: PinRecord): void {
+    const { rect, offscreen, dimmed } = measurePin(rec);
+    positionRelated(rec);
+    positionStrokes(rec, rect);
     rec.offscreen = offscreen;
     const hideCanvas = offscreen || !pinsVisible;
 
@@ -1616,24 +1952,8 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
   function positionSentPinElements(sp: SentPinRecord): void {
     if (!sp.badgeEl || !sp.highlightEl) return;
-    let rect = sp.payload.rect;
-    let offscreen = false;
-    let dimmed = false;
-
-    if (sp.elRef) {
-      const el = sp.elRef.deref();
-      if (el && el.isConnected) {
-        rect = rectFromDom(el.getBoundingClientRect());
-        sp.payload.rect = rect;
-        offscreen = isCompletelyOffscreen(rect);
-        if (!offscreen) dimmed = isClippedByScrollAncestor(el, rect);
-      } else {
-        offscreen = true;
-      }
-    } else {
-      offscreen = isCompletelyOffscreen(rect);
-    }
-
+    const { rect, offscreen, dimmed } = measurePin(sp);
+    positionStrokes(sp, rect);
     sp.offscreen = offscreen;
     const hideCanvas = offscreen || !pinsVisible || !showSentPins;
     sp.highlightEl.classList.toggle('fd-pin-offscreen', hideCanvas);
@@ -1660,17 +1980,13 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       for (const rec of pins.values()) {
         positionPinElements(rec);
       }
-      for (const batch of sentBatches) {
-        for (const sp of batch.pins) {
-          positionSentPinElements(sp);
-        }
-      }
+      for (const sp of sentPins.values()) positionSentPinElements(sp);
       if (hoveredEl && hoveredEl.isConnected && !activePinId && tool === 'element' && !isEffectiveInteract()) {
         renderHover(hoveredEl);
       }
       if (activePinId) {
         const rec = pins.get(activePinId);
-        if (rec) positionPopover(rec.payload.rect);
+        if (rec) positionPopover(rec.rect);
       }
       positionPill();
       if (drawerOpen) {
@@ -1694,35 +2010,42 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     rec.badgeEl.textContent = `#${rec.payload.number}`;
   }
 
+  function paintSentBadge(badge: HTMLElement, view: SentPinView): void {
+    badge.textContent = '';
+    const done = view.verified === 'verified' || (view.status === 'resolved' && !view.verified);
+    const failed = view.verified !== undefined && view.verified !== 'verified';
+    badge.classList.toggle('fd-badge-verified', done);
+    badge.classList.toggle('fd-badge-regressed', failed);
+    badge.classList.toggle('fd-badge-question', view.status === 'question');
+    badge.classList.toggle('fd-badge-muted', view.status === 'dismissed');
+    const icon = view.status === 'question' ? 'help' : failed ? 'alertCircle' : done ? 'check' : null;
+    if (icon) badge.append(makeIcon(icon, 11), document.createTextNode(`${view.number}`));
+    else badge.textContent = `#${view.number}`;
+    badge.setAttribute('aria-label', `Pin ${view.number}: ${pinVerdict(view)?.text ?? 'sent'}`);
+  }
+
   function renderSentPinBadgeContent(sp: SentPinRecord): void {
     if (!sp.badgeEl || !sp.highlightEl) return;
-    sp.badgeEl.dataset.intent = sp.payload.intent;
-    sp.highlightEl.dataset.intent = sp.payload.intent;
-
-    sp.badgeEl.classList.add('fd-pin-sent');
-    sp.highlightEl.classList.add('fd-pin-sent');
-    sp.badgeEl.classList.toggle('fd-pin-verified', sp.verifyStatus === 'verified');
-    sp.highlightEl.classList.toggle('fd-pin-verified', sp.verifyStatus === 'verified');
-    sp.badgeEl.classList.toggle('fd-pin-regressed', sp.verifyStatus === 'regressed');
-    sp.highlightEl.classList.toggle('fd-pin-regressed', sp.verifyStatus === 'regressed');
-
-    sp.badgeEl.textContent = '';
-    if (sp.verifyStatus === 'verified') {
-      sp.badgeEl.append(makeIcon('check', 11), document.createTextNode(`${sp.payload.number}`));
-    } else if (sp.verifyStatus === 'regressed') {
-      sp.badgeEl.append(makeIcon('alertCircle', 11), document.createTextNode(`${sp.payload.number}`));
-    } else {
-      sp.badgeEl.textContent = `#${sp.payload.number}`;
+    for (const el of [sp.badgeEl, sp.highlightEl]) {
+      el.dataset.intent = sp.payload.intent;
+      el.classList.add('fd-pin-sent');
+      el.classList.toggle('fd-pin-verified', sp.view?.verified === 'verified');
+      el.classList.toggle('fd-pin-regressed', !!sp.view?.verified && sp.view.verified !== 'verified');
+      el.classList.toggle('fd-pin-question', sp.view?.status === 'question');
     }
+    if (sp.view) paintSentBadge(sp.badgeEl, sp.view);
+    else sp.badgeEl.textContent = `#${sp.payload.number}`;
   }
 
   function renumberPins(): void {
-    pinOrder.forEach((id, idx) => {
+    const known = new Map(stagedPins.map(p => [p.pinId, p.number]));
+    let next = stagedPins.length;
+    for (const id of pinOrder) {
       const rec = pins.get(id);
-      if (!rec) return;
-      rec.payload.number = idx + 1;
+      if (!rec) continue;
+      rec.payload.number = known.get(id) ?? ++next;
       renderPinBadgeContent(rec);
-    });
+    }
     if (activePinId && popNumEl) {
       const rec = pins.get(activePinId);
       if (rec) popNumEl.textContent = `#${rec.payload.number}`;
@@ -1798,6 +2121,11 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     popoverEl.style.top = `${Math.round(bestTop)}px`;
   }
 
+  /** Show the picked element's own crumb. Only works while the composer is displayed. */
+  function scrollBreadcrumbsToEnd(): void {
+    if (popBreadcrumbsEl) popBreadcrumbsEl.scrollLeft = popBreadcrumbsEl.scrollWidth;
+  }
+
   function renderPopoverBreadcrumbs(rec: PinRecord): void {
     if (!popBreadcrumbsEl) return;
     popBreadcrumbsEl.textContent = '';
@@ -1838,7 +2166,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       });
       popBreadcrumbsEl!.appendChild(btn);
     });
-    popBreadcrumbsEl.scrollLeft = popBreadcrumbsEl.scrollWidth;
+    scrollBreadcrumbsToEnd();
   }
 
   function renderPopoverMetaAndStyle(rec: PinRecord): void {
@@ -1897,7 +2225,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       btnPopSave.append(document.createTextNode(activePinIsNew ? 'Add pin' : 'Done'), kbd);
     }
     if (btnPopSendNow) {
-      const count = Math.max(1, pinOrder.length);
+      const count = Math.max(1, draftCount());
       btnPopSendNow.textContent = '';
       const kbd = document.createElement('span');
       kbd.className = 'fd-kbd';
@@ -1925,11 +2253,14 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     syncPopoverIntent(rec.payload.intent);
     renderPopoverBreadcrumbs(rec);
     renderPopoverMetaAndStyle(rec);
+    bindEditPanel(rec);
+    renderRelatedChip(rec);
     popTextarea.value = rec.payload.note;
     updatePopoverFooterButtons();
 
     popoverEl.classList.remove('fd-hidden');
-    positionPopover(rec.payload.rect);
+    scrollBreadcrumbsToEnd();
+    positionPopover(rec.rect);
     scheduleReposition();
 
     // Defer focus by a microtask so capture-on-drop completes cleanly first.
@@ -1939,6 +2270,59 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
         popTextarea.setSelectionRange(popTextarea.value.length, popTextarea.value.length);
       }
     });
+  }
+
+  function bindEditPanel(rec: PinRecord): void {
+    const el = rec.elRef?.deref();
+    if (rec.payload.kind !== 'element' || !el || !('style' in el)) {
+      editPanel?.bind(null);
+      return;
+    }
+    rec.edits ??= new LiveEdits(el as Element & ElementCSSInlineStyle);
+    editPanel?.bind(rec.edits);
+  }
+
+  function renderRelatedChip(rec: PinRecord): void {
+    if (!relatedChip) return;
+    const count = rec.related.length;
+    relatedChip.classList.toggle('fd-hidden', count === 0);
+    relatedChip.textContent = `${count + 1} elements ✕`;
+    relatedChip.setAttribute('aria-label', `This note is about ${count + 1} elements. Keep only the first.`);
+  }
+
+  /** Add an element to the open pin's note, or take it out again. */
+  function toggleRelated(el: Element): void {
+    const rec = activePinId ? pins.get(activePinId) : undefined;
+    const first = rec?.elRef?.deref();
+    if (!rec || !root || rec.payload.kind !== 'element' || !first || el === first) return;
+    const known = rec.related.findIndex(related => related.el.deref() === el);
+    if (known !== -1) {
+      rec.related.splice(known, 1)[0].box.remove();
+    } else if (rec.related.length >= MAX_RELATED) {
+      showToast(`One note covers up to ${MAX_RELATED + 1} elements`);
+      return;
+    } else {
+      addRelated(rec, el);
+    }
+    relatedChanged(rec);
+  }
+
+  function addRelated(rec: PinRecord, el: Element): void {
+    const box = document.createElement('div');
+    box.className = 'fd-pin-highlight fd-pin-related';
+    root?.insertBefore(box, rec.badgeEl);
+    rec.related.push({ el: makeWeakRef(el), box });
+  }
+
+  function relatedChanged(rec: PinRecord): void {
+    activePinTouched = true;
+    const related = rec.related.map(r => r.el.deref()).filter((el): el is Element => !!el);
+    rec.payload.relatedCount = related.length;
+    storePinTarget(rec.payload.pinId, rec.elRef?.deref() ?? null, related);
+    positionRelated(rec);
+    renderRelatedChip(rec);
+    rec.payload.note = popTextarea?.value.trim() ?? rec.payload.note;
+    emit('pin_dropped', rec.payload as unknown as Record<string, unknown>);
   }
 
   function saveActivePopoverNote(closeAfter: boolean): void {
@@ -1966,7 +2350,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     }
     const id = activePinId;
     const trimmed = popTextarea.value.trim();
-    if (activePinIsNew && !activePinTouched && trimmed.length === 0) {
+    if (activePinIsNew && !activePinTouched && trimmed.length === 0 && !pins.get(id)?.edits?.size) {
       deletePin(id);
       return;
     }
@@ -1978,6 +2362,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     activePinIsNew = false;
     activePinTouched = false;
     hideHalo();
+    popTextarea?.blur();
     popoverEl?.classList.add('fd-hidden');
     scheduleReposition();
   }
@@ -1987,48 +2372,42 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       pinId: rec.payload.pinId,
       intent: rec.payload.intent,
       note: rec.payload.note,
-      rect: rec.payload.rect,
-      tag: rec.payload.tag,
-      id: rec.payload.id,
-      testId: rec.payload.testId,
-      classes: rec.payload.classes,
-      innerText: rec.payload.innerText,
-      outerHTML: rec.payload.outerHTML,
-      isFixed: rec.payload.isFixed,
-      exactSelector: rec.payload.exactSelector,
+      edits: rec.edits?.toJSON() ?? [],
     });
   }
 
-  function deletePin(pinId: string): void {
+  function removePin(pinId: string): void {
     const rec = pins.get(pinId);
     if (!rec) return;
     rec.badgeEl.remove();
     rec.highlightEl.remove();
+    for (const related of rec.related) related.box.remove();
+    rec.edits?.revert();
     pins.delete(pinId);
     pinTargets.delete(pinId);
     const idx = pinOrder.indexOf(pinId);
     if (idx !== -1) pinOrder.splice(idx, 1);
     if (activePinId === pinId) closePopover();
     hidePinTooltip();
+  }
+
+  function deletePin(pinId: string): void {
+    if (!pins.has(pinId)) return;
+    removePin(pinId);
+    gone.add(pinId);
+    stagedPins = stagedPins.filter(p => p.pinId !== pinId);
     renumberPins();
     emit('pin_deleted', { pinId });
   }
 
   function clearDraftPins(): void {
-    closePopover();
-    hidePinTooltip();
-    const ids = [...pinOrder];
+    const ids = new Set([...pinOrder, ...stagedPins.map(p => p.pinId)]);
+    stagedPins = [];
     for (const id of ids) {
-      const rec = pins.get(id);
-      if (rec) {
-        rec.badgeEl.remove();
-        rec.highlightEl.remove();
-      }
-      pins.delete(id);
-      pinTargets.delete(id);
+      removePin(id);
+      gone.add(id);
       emit('pin_deleted', { pinId: id });
     }
-    pinOrder.length = 0;
     updatePillUi();
   }
 
@@ -2047,7 +2426,19 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     activePinTouched = true;
     rec.elRef = makeWeakRef(next);
     rec.previewLabel = undefined;
-    storePinTarget(rec.payload.pinId, next);
+    rec.edits?.revert();
+    rec.edits = undefined;
+    rec.related = rec.related.filter(related => {
+      const keep = related.el.deref() !== next;
+      if (!keep) related.box.remove();
+      return keep;
+    });
+    rec.payload.relatedCount = rec.related.length;
+    storePinTarget(
+      rec.payload.pinId,
+      next,
+      rec.related.map(related => related.el.deref()).filter((el): el is Element => !!el),
+    );
     if (resizeObserver) {
       try {
         resizeObserver.observe(next);
@@ -2058,6 +2449,12 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
     const r = rectFromDom(next.getBoundingClientRect());
     rec.payload.rect = r;
+    rec.rect = r;
+    rec.payload.scrollX = window.scrollX;
+    rec.payload.scrollY = window.scrollY;
+    rec.payload.clientX = r.x + r.width / 2;
+    rec.payload.clientY = r.y + r.height / 2;
+    rec.payload.note = popTextarea?.value.trim() ?? rec.payload.note;
     rec.payload.tag = next.tagName.toLowerCase();
     rec.payload.id = next.getAttribute('id') || undefined;
     rec.payload.testId = getTestId(next);
@@ -2069,10 +2466,13 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
     renderPopoverBreadcrumbs(rec);
     renderPopoverMetaAndStyle(rec);
+    bindEditPanel(rec);
+    renderRelatedChip(rec);
     positionPinElements(rec);
     positionPopover(r);
     renderDrawer();
-    emitPinUpdated(rec);
+    // Source, styles, and accessibility data belong to the element: resolve them again.
+    emit('pin_dropped', rec.payload as unknown as Record<string, unknown>);
   }
 
   function nudgeActivePin(direction: 'up' | 'down'): void {
@@ -2103,10 +2503,15 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     rect: ViewportRect;
     selectedText?: string;
     regionChildren?: string[];
+    strokes?: [number, number][][];
   }): void {
     if (!root) return;
-    const pinId = `pin_${nextPinSeq++}`;
-    const number = pinOrder.length + 1;
+    if (draftCount() >= MAX_PINS) {
+      showToast(`Send or delete some pins first (limit ${MAX_PINS})`);
+      return;
+    }
+    const pinId = `${pinIdPrefix}_${nextPinSeq++}`;
+    const number = draftCount() + 1;
     const el = opts.el;
 
     const setupSteps = pendingSetupSteps.splice(0, pendingSetupSteps.length);
@@ -2133,16 +2538,34 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       isTopFrame,
       tampered,
       createdAtMs: Date.now(),
+      scrollX: window.scrollX,
+      scrollY: window.scrollY,
+      pageUrl: isTopFrame ? location.href : undefined,
+      relatedCount: 0,
+      strokes: opts.strokes ?? [],
     };
 
+    dismissHint();
     // Store Element reference in bounded map for fallback DOM.describeNode resolution.
     storePinTarget(pinId, el);
 
     // Capture-on-drop: emit BEFORE opening/focusing the note popover!
     emit('pin_dropped', payload as unknown as Record<string, unknown>);
 
+    addPinRecord(payload, el);
+    updatePillUi();
+    openPopoverForPin(pinId, true);
+  }
+
+  function addPinRecord(payload: PinPayload, el: Element | null, placement?: PinPlacement): void {
+    if (!root) return;
+    const pinId = payload.pinId;
     const highlightEl = document.createElement('div');
     highlightEl.className = 'fd-pin-highlight';
+    if (payload.strokes.length > 0) {
+      highlightEl.classList.add('fd-pin-drawn');
+      highlightEl.appendChild(strokesSvg(payload.strokes, payload.rect));
+    }
 
     const badgeEl = document.createElement('button');
     badgeEl.type = 'button';
@@ -2151,10 +2574,15 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     const rec: PinRecord = {
       payload,
       elRef: el ? makeWeakRef(el) : undefined,
+      rect: placement?.rect ?? payload.rect,
+      anchorOffset: placement ? placement.anchorOffset : anchorOffset(payload.kind, el, payload.rect),
+      lookedUpAt: 0,
       badgeEl,
       highlightEl,
       nudgeStack: [],
       offscreen: false,
+      staged: false,
+      related: [],
     };
 
     badgeEl.addEventListener('pointerenter', () => {
@@ -2185,162 +2613,287 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
     renderPinBadgeContent(rec);
     positionPinElements(rec);
-    updatePillUi();
-    openPopoverForPin(pinId, true);
   }
 
-  function retireOlderSentCanvasOverlays(): void {
-    // Keep canvas overlays for the newest submitted batch only; older batches stay in Sent drawer tab.
-    for (const batch of sentBatches) {
-      for (const sp of batch.pins) {
-        sp.badgeEl?.remove();
-        sp.highlightEl?.remove();
-        sp.badgeEl = undefined;
-        sp.highlightEl = undefined;
-      }
+  /** Turn drafts into sent pins, which stay on the page to show how they fared. */
+  function markSent(recs: PinRecord[]): void {
+    for (const rec of recs) {
+      const pinId = rec.payload.pinId;
+      const badgeEl = sentBadge(pinId);
+      rec.badgeEl.replaceWith(badgeEl);
+      for (const related of rec.related) related.box.remove();
+      const sp: SentPinRecord = {
+        payload: { ...rec.payload },
+        elRef: rec.elRef,
+        rect: rec.rect,
+        anchorOffset: rec.anchorOffset,
+        lookedUpAt: rec.lookedUpAt,
+        badgeEl,
+        highlightEl: rec.highlightEl,
+        previewLabel: rec.previewLabel,
+        edits: rec.edits,
+        offscreen: rec.offscreen,
+      };
+      sentPins.set(pinId, sp);
+      sending.push(sp);
+      gone.add(pinId);
+      renderSentPinBadgeContent(sp);
+      positionSentPinElements(sp);
+      const idx = pinOrder.indexOf(pinId);
+      if (idx !== -1) pinOrder.splice(idx, 1);
+      pins.delete(pinId);
     }
+  }
+
+  function sentBadge(pinId: string): HTMLButtonElement {
+    const badge = document.createElement('button');
+    badge.type = 'button';
+    badge.className = 'fd-pin-badge fd-pin-sent';
+    badge.addEventListener('pointerenter', () => {
+      const sp = sentPins.get(pinId);
+      if (sp) showPinTooltip(badge, sp.payload, sp.previewLabel, sp.view);
+    });
+    badge.addEventListener('pointerleave', () => hidePinTooltip());
+    badge.addEventListener('click', e => {
+      if (!e.isTrusted) return;
+      e.preventDefault();
+      e.stopPropagation();
+      hidePinTooltip();
+      if (isTopFrame) openSentPin(pinId);
+    });
+    return badge;
+  }
+
+  function dropSentRecord(pinId: string): void {
+    const sp = sentPins.get(pinId);
+    if (!sp) return;
+    sp.badgeEl?.remove();
+    sp.highlightEl?.remove();
+    sp.edits?.revert();
+    sentPins.delete(pinId);
+    pinTargets.delete(pinId);
   }
 
   function submitBatch(): void {
-    saveActivePopoverNote(true);
-    if (pinOrder.length === 0) return;
+    if (activePinId !== null) saveActivePopoverNote(true);
+    const count = draftCount();
+    if (count === 0) return;
+    const recs = pinOrder.map(id => pins.get(id)).filter((r): r is PinRecord => r !== undefined);
+    for (const rec of recs) {
+      // What is sent is the adjusted look, even while the original is being compared.
+      rec.edits?.show(true);
+      emitPinUpdated(rec);
+    }
+    if (!emit('batch_submit', { pins: recs.map(r => r.payload) })) {
+      showToast('Lost connection to ferridriver. Pins kept.');
+      return;
+    }
+    sendFailed = false;
+    markSent(recs);
+    for (const pin of stagedPins) gone.add(pin.pinId);
+    stagedPins = [];
+    drawerTab = 'sent';
+    updatePillUi();
+  }
 
-    const orderedRecs = pinOrder
-      .map(id => pins.get(id))
-      .filter((r): r is PinRecord => r !== undefined);
-    const orderedPins = orderedRecs.map(r => r.payload);
+  /** Put the pins of a batch that could not be sent back among the drafts. */
+  function restoreDrafts(): void {
+    const failed = sending;
+    sending = [];
+    for (const sp of failed) {
+      const pinId = sp.payload.pinId;
+      sp.badgeEl?.remove();
+      sp.highlightEl?.remove();
+      sentPins.delete(pinId);
+      gone.delete(pinId);
+      addPinRecord(sp.payload, sp.elRef?.deref() ?? null, sp);
+      const rec = pins.get(pinId);
+      if (rec) rec.edits = sp.edits;
+      emit('pin_dropped', sp.payload as unknown as Record<string, unknown>);
+      if (rec) emitPinUpdated(rec);
+    }
+    drawerTab = 'drafts';
+    renumberPins();
+  }
 
-    emit('batch_submit', {
-      mode,
-      pins: orderedPins,
-    });
+  function sync(state: HudState): void {
+    if (!state || !Array.isArray(state.staged) || !Array.isArray(state.sent)) return;
+    frozen = state.frozen;
+    syncSent(state.sent);
+    syncStaged(state.staged);
+  }
 
-    agentStatus = {
-      state: 'sending',
-      pinCount: orderedPins.length,
-      summary: `Sending ${orderedPins.length} pin${orderedPins.length === 1 ? '' : 's'}…`,
-    };
-
-    if (mode === 'enable') {
-      // Transition draft pins into muted persistent sent pins instead of deleting into a black hole.
-      retireOlderSentCanvasOverlays();
-
-      const sentPins: SentPinRecord[] = orderedRecs.map(rec => {
-        // Re-bind badge click/hover for sent state by cloning/replacing listeners cleanly via a fresh badge.
-        const oldBadge = rec.badgeEl;
-        const sentBadge = document.createElement('button');
-        sentBadge.type = 'button';
-        sentBadge.className = 'fd-pin-badge fd-pin-sent';
-        oldBadge.replaceWith(sentBadge);
-
-        const sp: SentPinRecord = {
-          payload: { ...rec.payload },
-          elRef: rec.elRef,
-          badgeEl: sentBadge,
-          highlightEl: rec.highlightEl,
-          previewLabel: rec.previewLabel,
-          verifyStatus: 'sent',
-          offscreen: rec.offscreen,
-        };
-
-        sentBadge.addEventListener('pointerenter', () => {
-          showPinTooltip(sentBadge, sp.payload, sp.previewLabel, sp.verifyStatus, sp.deltaSummary);
-        });
-        sentBadge.addEventListener('pointerleave', () => hidePinTooltip());
-        sentBadge.addEventListener('click', e => {
-          if (!e.isTrusted) return;
-          e.preventDefault();
-          e.stopPropagation();
-          hidePinTooltip();
-          drawerTab = 'sent';
-          drawerOpen = true;
-          renderDrawer();
-        });
-
-        renderSentPinBadgeContent(sp);
-        positionSentPinElements(sp);
-        return sp;
-      });
-
-      const batchRec: SentBatchRecord = {
-        clientBatchId: `client_${nextClientBatchSeq++}`,
-        status: 'sending',
-        summary: agentStatus.summary,
-        createdAtMs: Date.now(),
-        pins: sentPins,
-      };
-      sentBatches.unshift(batchRec);
-      if (sentBatches.length > MAX_SENT_BATCHES) {
-        const dropped = sentBatches.pop();
-        if (dropped) {
-          for (const sp of dropped.pins) {
-            sp.badgeEl?.remove();
-            sp.highlightEl?.remove();
-          }
+  function syncStaged(staged: StagedPin[]): void {
+    const present = new Map(staged.map(p => [p.pinId, p]));
+    for (const id of [...gone]) {
+      if (!present.has(id) && !sending.some(sp => sp.payload.pinId === id)) gone.delete(id);
+    }
+    stagedPins = staged.filter(p => !gone.has(p.pinId));
+    for (const id of [...pinOrder]) {
+      const rec = pins.get(id);
+      if (!rec) continue;
+      const pin = present.get(id);
+      if (!pin) {
+        if (rec.staged) removePin(id);
+        continue;
+      }
+      rec.staged = true;
+      const label = pin.previewLabel;
+      if (label !== rec.previewLabel) {
+        rec.previewLabel = label;
+        if (activePinId === id) {
+          renderPopoverMetaAndStyle(rec);
+          positionPopover(rec.rect);
         }
       }
-
-      pins.clear();
-      pinOrder.length = 0;
-      pinTargets.clear();
-      drawerTab = 'sent';
+      if (activePinId !== id && pin.note !== rec.payload.note) rec.payload.note = pin.note;
     }
+    adoptStaged();
+    renumberPins();
+  }
 
-    updatePillUi();
+  function onThisDocument(pageUrl: string | undefined): boolean {
+    return !!pageUrl && pageUrl.split('#')[0] === location.href.split('#')[0];
+  }
+
+  /** Take unsent pins of this document back onto the page after a reload or a restart. */
+  function adoptStaged(): void {
+    if (!isTopFrame) return;
+    for (const pin of stagedPins) {
+      if (pins.has(pin.pinId) || pin.kind === 'region' || pin.framePath?.length) continue;
+      if (!pin.exactSelector || !onThisDocument(pin.pageUrl)) continue;
+      const el = findBySelector(pin.exactSelector, pin.tag);
+      if (!el) continue;
+      addPinRecord(payloadOf(pin, el), el);
+      const rec = pins.get(pin.pinId);
+      if (!rec) continue;
+      rec.staged = true;
+      rec.previewLabel = pin.previewLabel;
+      const related = (pin.relatedSelectors ?? [])
+        .map(selector => findBySelector(selector))
+        .filter((found): found is Element => found !== null);
+      for (const other of related) addRelated(rec, other);
+      rec.payload.relatedCount = related.length;
+      storePinTarget(pin.pinId, el, related);
+      if (pin.edits?.length && 'style' in el) {
+        rec.edits = new LiveEdits(el as Element & ElementCSSInlineStyle);
+        for (const edit of pin.edits) rec.edits.set(edit.property, edit.after);
+      }
+      positionPinElements(rec);
+    }
+  }
+
+  function payloadOf(pin: StagedPin | SentPinView, el: Element): PinPayload {
+    return {
+      pinId: pin.pinId,
+      number: pin.number,
+      kind: pin.kind,
+      intent: pin.intent,
+      note: pin.note,
+      clientX: 0,
+      clientY: 0,
+      rect: pin.kind === 'element' ? rectFromDom(el.getBoundingClientRect()) : pin.rect,
+      tag: pin.tag,
+      id: el.getAttribute('id') || undefined,
+      testId: getTestId(el),
+      classes: getClassList(el),
+      innerText: truncateText((el as HTMLElement).innerText || el.textContent, MAX_TEXT_LEN),
+      outerHTML: truncateText(el.outerHTML, MAX_OUTER_HTML_LEN),
+      isFixed: isFixedOrSticky(el),
+      exactSelector: pin.exactSelector,
+      regionChildren: [],
+      setupSteps: [],
+      isTopFrame,
+      tampered,
+      createdAtMs: Date.now(),
+      scrollX: window.scrollX,
+      scrollY: window.scrollY,
+      pageUrl: location.href,
+      relatedCount: 0,
+      strokes: [],
+    };
+  }
+
+  function syncSent(batches: SentBatchView[]): void {
+    const questionsBefore = new Map(sentBatches.flatMap(b => b.pins).map(p => [p.pinId, p.status === 'question']));
+    sentBatches = batches;
+    const views = new Map(batches.flatMap(b => b.pins).map(p => [p.pinId, p]));
+    // Another frame may have sent this frame's drafts.
+    markSent(pinOrder.map(id => pins.get(id)).filter((rec): rec is PinRecord => !!rec && views.has(rec.payload.pinId)));
+    sending = sending.filter(sp => !views.has(sp.payload.pinId));
+    // Settled pins of older batches are only listed: the page would fill up with them.
+    const latest = new Set(batches[0]?.pins.map(p => p.pinId));
+    for (const [id, view] of views) {
+      const onPage = latest.has(id) || view.status === 'question' || view.status === 'open';
+      let sp = sentPins.get(id);
+      if (!onPage) {
+        dropSentRecord(id);
+        continue;
+      }
+      if (!sp && isTopFrame && view.kind !== 'region' && !view.framePath?.length && onThisDocument(view.pageUrl)) {
+        sp = adoptSent(view);
+      }
+      if (!sp) continue;
+      // The agent has the values now; the page shows its own work from here on.
+      sp.edits?.revert();
+      sp.edits = undefined;
+      sp.view = view;
+      sp.payload.number = view.number;
+      sp.previewLabel = view.previewLabel ?? sp.previewLabel;
+      renderSentPinBadgeContent(sp);
+      positionSentPinElements(sp);
+    }
+    for (const id of [...sentPins.keys()]) {
+      if (!views.has(id) && !sending.some(sp => sp.payload.pinId === id)) dropSentRecord(id);
+    }
+    for (const key of [...threads.keys()]) {
+      if (!views.has(key.slice(key.indexOf('/') + 1))) threads.delete(key);
+    }
+    const asked = [...views.values()].find(p => p.status === 'question' && questionsBefore.get(p.pinId) !== true);
+    if (asked) showToast(`Agent asks about #${asked.number}`);
+  }
+
+  function adoptSent(view: SentPinView): SentPinRecord | undefined {
+    const el = view.exactSelector ? findBySelector(view.exactSelector, view.tag) : null;
+    if (!el || !root) return undefined;
+    const payload = payloadOf(view, el);
+    const badgeEl = sentBadge(view.pinId);
+    const highlightEl = document.createElement('div');
+    highlightEl.className = 'fd-pin-highlight';
+    root.append(highlightEl, badgeEl);
+    const sp: SentPinRecord = {
+      payload,
+      elRef: makeWeakRef(el),
+      rect: payload.rect,
+      lookedUpAt: 0,
+      badgeEl,
+      highlightEl,
+      offscreen: false,
+    };
+    sentPins.set(view.pinId, sp);
+    return sp;
   }
 
   function setAgentStatus(status: AgentStatusPayload): void {
     if (!status || typeof status !== 'object') return;
-    agentStatus = { ...status };
-
-    // Locate target sent batch (match by batchId or latest sending/sent/working batch).
-    let targetBatch: SentBatchRecord | undefined;
-    if (status.batchId) {
-      targetBatch = sentBatches.find(b => b.batchId === status.batchId);
-    }
-    if (!targetBatch && sentBatches.length > 0) {
-      targetBatch =
-        sentBatches.find(b => !b.batchId && (b.status === 'sending' || b.status === 'sent' || b.status === 'working')) ||
-        sentBatches[0];
-    }
-
-    if (targetBatch) {
-      if (status.batchId) targetBatch.batchId = status.batchId;
-      targetBatch.status = status.state;
-      if (status.summary) targetBatch.summary = status.summary;
-
-      if (Array.isArray(status.pins) && status.pins.length > 0) {
-        for (const pStatus of status.pins) {
-          const sp =
-            targetBatch.pins.find(x => x.payload.pinId === pStatus.pinId) ||
-            (typeof pStatus.number === 'number'
-              ? targetBatch.pins.find(x => x.payload.number === pStatus.number)
-              : undefined);
-          if (!sp) continue;
-          sp.verifyStatus = pStatus.status;
-          if (pStatus.deltaSummary !== undefined) sp.deltaSummary = pStatus.deltaSummary;
-          if (pStatus.issues !== undefined) sp.issues = pStatus.issues;
-          if (pStatus.label && !sp.previewLabel) sp.previewLabel = pStatus.label;
-          renderSentPinBadgeContent(sp);
-          positionSentPinElements(sp);
-        }
-      } else if (status.state === 'verified') {
-        for (const sp of targetBatch.pins) {
-          sp.verifyStatus = 'verified';
-          renderSentPinBadgeContent(sp);
-        }
-      } else if (status.state === 'regressed') {
-        for (const sp of targetBatch.pins) {
-          sp.verifyStatus = 'regressed';
-          renderSentPinBadgeContent(sp);
-        }
-      }
-    }
-
-    if (status.summary) {
-      showToast(status.summary);
-    }
+    sendFailed = status.state === 'error';
+    if (sendFailed) restoreDrafts();
+    if (status.summary) showToast(status.summary);
     updatePillUi();
+  }
+
+  function setTool(next: ToolMode): void {
+    if (next !== 'element' && next !== 'region' && next !== 'draw' && next !== 'interact') return;
+    if (tool === 'draw' && next !== 'draw') finishDrawing();
+    tool = next;
+    hideHover();
+    updatePillUi();
+  }
+
+  /** Select a tool here and in every other frame of the page. */
+  function pickTool(next: ToolMode): void {
+    setTool(next);
+    emit('tool_changed', { tool: next });
   }
 
   function togglePinsVisibility(): void {
@@ -2349,50 +2902,88 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     for (const rec of pins.values()) {
       positionPinElements(rec);
     }
-    for (const batch of sentBatches) {
-      for (const sp of batch.pins) {
-        positionSentPinElements(sp);
-      }
-    }
+    for (const sp of sentPins.values()) positionSentPinElements(sp);
     updatePillUi();
     showToast(pinsVisible ? 'Pins visible' : 'Pins hidden');
   }
 
-  function toggleFreezeAnimations(): void {
-    animationsFrozen = !animationsFrozen;
-    if (animationsFrozen) {
-      if (!freezeStyleEl && document.documentElement) {
-        freezeStyleEl = document.createElement('style');
-        freezeStyleEl.setAttribute('data-fd-freeze', '1');
-        freezeStyleEl.textContent =
-          '*, *::before, *::after { animation-play-state: paused !important; transition-duration: 0s !important; }';
-        document.documentElement.appendChild(freezeStyleEl);
-      }
-      try {
-        for (const anim of document.getAnimations()) {
-          if (anim.playState === 'running') {
-            anim.pause();
-            pausedAnimations.add(anim);
-          }
-        }
-      } catch {
-        // Ignore if getAnimations unavailable.
-      }
-      showToast('Animations frozen');
-    } else {
-      freezeStyleEl?.remove();
-      freezeStyleEl = null;
-      for (const anim of pausedAnimations) {
-        try {
-          anim.play();
-        } catch {
-          // Ignore finished/detached animations.
-        }
-      }
-      pausedAnimations.clear();
-      showToast('Animations resumed');
-    }
+  /** ferridriver holds the page: its timers live in the page's own world. */
+  function toggleFreeze(): void {
+    frozen = !frozen;
+    if (!emit('freeze_toggle', { frozen })) frozen = false;
+    showToast(frozen ? 'Page frozen: timers, animations and menus hold still' : 'Page goes on');
     updatePillUi();
+  }
+
+  // ---- Freehand drawing ----
+
+  function drawStroke(stroke: [number, number][]): void {
+    const line = drawLayer?.lastElementChild;
+    line?.setAttribute('points', stroke.map(([x, y]) => `${x},${y}`).join(' '));
+  }
+
+  function beginStroke(x: number, y: number): void {
+    if (drawTimer !== null) clearTimeout(drawTimer);
+    drawTimer = null;
+    if (drawing.length >= MAX_STROKES) {
+      finishDrawing();
+      return;
+    }
+    drawingStroke = true;
+    drawing.push([[x, y]]);
+    drawLayer?.classList.remove('fd-hidden');
+    drawLayer?.appendChild(document.createElementNS(SVG_NS, 'polyline'));
+  }
+
+  function extendStroke(x: number, y: number): void {
+    const stroke = drawing[drawing.length - 1];
+    if (!drawingStroke || !stroke || stroke.length >= MAX_STROKE_POINTS) return;
+    const [lastX, lastY] = stroke[stroke.length - 1];
+    if (Math.hypot(x - lastX, y - lastY) < 3) return;
+    stroke.push([Math.round(x * 10) / 10, Math.round(y * 10) / 10]);
+    drawStroke(stroke);
+  }
+
+  function endStroke(): void {
+    if (!drawingStroke) return;
+    drawingStroke = false;
+    drawTimer = setTimeout(finishDrawing, DRAW_PAUSE_MS);
+  }
+
+  function clearDrawing(): void {
+    if (drawTimer !== null) clearTimeout(drawTimer);
+    drawTimer = null;
+    drawingStroke = false;
+    drawing = [];
+    if (drawLayer) {
+      drawLayer.textContent = '';
+      drawLayer.classList.add('fd-hidden');
+    }
+  }
+
+  /** Turn what was drawn into a pin on the area it covers. */
+  function finishDrawing(): void {
+    const strokes = drawing.filter(stroke => stroke.length > 1);
+    clearDrawing();
+    if (strokes.length === 0 || !host) return;
+    const xs = strokes.flat().map(([x]) => x);
+    const ys = strokes.flat().map(([, y]) => y);
+    const rect = {
+      x: Math.min(...xs),
+      y: Math.min(...ys),
+      width: Math.max(1, Math.max(...xs) - Math.min(...xs)),
+      height: Math.max(1, Math.max(...ys) - Math.min(...ys)),
+    };
+    const center = { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+    dropPin({
+      kind: 'region',
+      el: deepElementFromPoint(center.x, center.y),
+      clientX: center.x,
+      clientY: center.y,
+      rect,
+      regionChildren: collectRegionChildren(rect, host),
+      strokes,
+    });
   }
 
   async function copyMarkdown(): Promise<void> {
@@ -2442,6 +3033,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       draggingRegion = false;
       regionBox?.classList.add('fd-hidden');
     }
+    endStroke();
     if (altHeld) {
       altHeld = false;
       updatePillUi();
@@ -2454,6 +3046,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   function onDocumentToggle(e: Event): void {
     if (!host || !host.isConnected || captureHidden || !isHudActive()) return;
     if (e.target === host) return;
+    followModalDialog();
     if (shadowHasActiveElement()) return;
     withInternalMutation(() => {
       try {
@@ -2470,6 +3063,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     if (!host || !isOwnEvent(e)) return;
     if (e.type === 'pointerdown' && e instanceof PointerEvent && shadow) {
       const hit = shadow.elementFromPoint(e.clientX, e.clientY);
+      if (menuOpen && !hit?.closest('.fd-menu, .fd-menu-trigger')) closeMenu();
       if (hit && hit.closest('.fd-drag-handle')) {
         startPillDrag(e);
       }
@@ -2489,7 +3083,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   }
 
   function onPointerMove(e: PointerEvent): void {
-    if (!e.isTrusted || !isHudActive()) return;
+    if (!takesInput(e)) return;
 
     if (draggingPill) {
       pillPos = {
@@ -2497,6 +3091,11 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
         top: e.clientY - pillDragOffsetY,
       };
       positionPill();
+      return;
+    }
+
+    if (drawingStroke) {
+      for (const point of e.getCoalescedEvents?.() ?? [e]) extendStroke(point.clientX, point.clientY);
       return;
     }
 
@@ -2537,9 +3136,15 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     renderHover(target);
   }
 
+  /** Cmd+click on a Mac, where Ctrl+click is the context menu, and Ctrl+click elsewhere. */
+  function addsElement(e: MouseEvent): boolean {
+    return IS_MAC ? e.metaKey : e.ctrlKey;
+  }
+
   function onPointerDown(e: PointerEvent): void {
-    if (!e.isTrusted || !isHudActive()) return;
+    if (!takesInput(e)) return;
     if (e.button !== 0) return;
+    swallowClick = false;
 
     if (isOwnEvent(e)) {
       // Close overflow menu if clicking inside HUD outside the menu/trigger button
@@ -2554,10 +3159,20 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
     if (menuOpen) closeMenu();
 
+    if (activePinId !== null && addsElement(e) && tool === 'element') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      swallowClick = true;
+      const el = deepElementFromPoint(e.clientX, e.clientY);
+      if (el) toggleRelated(el);
+      return;
+    }
+
     if (activePinId !== null) {
       // Clicking outside the popover smart-closes (deletes untouched ghost pin or saves draft) without leaking click.
       e.preventDefault();
       e.stopImmediatePropagation();
+      swallowClick = true;
       dismissPopoverSmart();
       return;
     }
@@ -2568,6 +3183,14 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     }
 
     if (isEffectiveInteract()) {
+      return;
+    }
+
+    if (tool === 'draw') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      swallowClick = true;
+      beginStroke(e.clientX, e.clientY);
       return;
     }
 
@@ -2597,10 +3220,17 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   }
 
   function onPointerUp(e: PointerEvent): void {
-    if (!e.isTrusted) return;
+    if (!e.isTrusted || yieldTimer !== null) return;
 
     if (draggingPill) {
       draggingPill = false;
+      return;
+    }
+
+    if (drawingStroke) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      endStroke();
       return;
     }
 
@@ -2644,8 +3274,15 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   }
 
   function onClickCapture(e: MouseEvent): void {
-    if (!e.isTrusted || !isHudActive()) return;
+    if (!takesInput(e)) return;
     if (isOwnEvent(e)) return;
+
+    if (swallowClick) {
+      swallowClick = false;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
 
     if (isEffectiveInteract()) {
       // Non-blocking setupSteps recording during Alt passthrough / Interact mode!
@@ -2673,6 +3310,12 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       return;
     }
 
+    if (tool === 'draw') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
+
     if (tool === 'element' && !e.shiftKey) {
       e.preventDefault();
       e.stopImmediatePropagation();
@@ -2693,30 +3336,53 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   }
 
   function onMouseDownCapture(e: MouseEvent): void {
-    if (!e.isTrusted || !isHudActive()) return;
+    if (!takesInput(e)) return;
     if (isOwnEvent(e)) return;
     if (isEffectiveInteract()) return;
     e.preventDefault();
     e.stopImmediatePropagation();
   }
 
+  function typingInHud(): boolean {
+    const active = shadow?.activeElement;
+    return !!active && active.matches('textarea, input');
+  }
+
   function isTypingInAnyInput(e: KeyboardEvent): boolean {
-    if (shadow?.activeElement === popTextarea) return true;
-    const active = document.activeElement;
-    if (!active || active === host) return false;
-    const tag = active.tagName.toLowerCase();
-    if (tag === 'input' || tag === 'textarea' || tag === 'select') return true;
-    if ((active as HTMLElement).isContentEditable) return true;
-    const t = e.target;
-    if (t instanceof Element) {
-      const tTag = t.tagName.toLowerCase();
-      if (tTag === 'input' || tTag === 'textarea' || tTag === 'select') return true;
-    }
-    return false;
+    if (typingInHud()) return true;
+    // The path reaches into the page's own open shadow roots; `target` stops at the host.
+    const target = e.composedPath()[0];
+    if (!(target instanceof Element) || target === host) return false;
+    return target.matches('input, textarea, select') || (target as HTMLElement).isContentEditable === true;
+  }
+
+  function walkFrom(from: Element | null, key: string): Element | null {
+    const seen = (el: Element | null): el is Element => {
+      if (!el || el === host) return false;
+      const { width, height } = el.getBoundingClientRect();
+      return width > 0 && height > 0;
+    };
+    if (!from?.isConnected) return [...document.body.children].find(seen) ?? null;
+    const step = key === 'ArrowLeft' ? 'previousElementSibling' : 'nextElementSibling';
+    let el = from[step];
+    while (el && !seen(el)) el = el[step];
+    return el;
+  }
+
+  /** Tell people who listen instead of look. */
+  function announce(text: string): void {
+    if (liveRegion) liveRegion.textContent = text;
+  }
+
+  function toggleHelp(open?: boolean): void {
+    if (!helpEl) return;
+    const show = open ?? helpEl.classList.contains('fd-hidden');
+    helpEl.classList.toggle('fd-hidden', !show);
+    if (show) helpEl.querySelector('button')?.focus();
   }
 
   function onKeyDown(e: KeyboardEvent): void {
-    if (!e.isTrusted) return;
+    if (!e.isTrusted || yieldTimer !== null) return;
 
     // Alt+Shift+A toggles HUD in Mode B (enable <-> idle).
     if (e.altKey && e.shiftKey && e.code === 'KeyA' && (mode === 'enable' || mode === 'idle')) {
@@ -2739,19 +3405,20 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       return;
     }
 
-    // Cmd/Ctrl+Enter submits batch even when focused in textarea.
-    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+    const inTextarea = shadow?.activeElement === popTextarea;
+    const typingInPage = !typingInHud() && isTypingInAnyInput(e);
+
+    // Cmd/Ctrl+Enter submits the batch from the composer too, but a form keeps its own.
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !typingInPage) {
       e.preventDefault();
       e.stopImmediatePropagation();
       submitBatch();
       return;
     }
 
-    const inTextarea = shadow?.activeElement === popTextarea;
-
     // Cmd/Ctrl+Z undoes last pin when not actively editing non-empty note text.
-    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
-      if (!inTextarea || (popTextarea && popTextarea.value.length === 0)) {
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'z' && !typingInPage) {
+      if (!typingInHud() || (inTextarea && popTextarea && popTextarea.value.length === 0)) {
         e.preventDefault();
         e.stopImmediatePropagation();
         undoLastPin();
@@ -2760,6 +3427,18 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     }
 
     if (e.key === 'Escape') {
+      if (helpEl && !helpEl.classList.contains('fd-hidden')) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        toggleHelp(false);
+        return;
+      }
+      if (drawing.length > 0) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        clearDrawing();
+        return;
+      }
       if (menuOpen) {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -2791,27 +3470,55 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     // Single-key tool/utility shortcuts when not typing in any input
     if (!e.metaKey && !e.ctrlKey && !e.altKey && !isTypingInAnyInput(e) && activePinId === null) {
       const k = e.key.toLowerCase();
+      // While interacting, the page gets its own shortcuts; only the way back is ours.
+      if (tool === 'interact' && k !== 'i') return;
       if (k === 'e') {
         e.preventDefault();
         e.stopImmediatePropagation();
-        tool = 'element';
-        updatePillUi();
+        pickTool('element');
         return;
       }
       if (k === 'r') {
         e.preventDefault();
         e.stopImmediatePropagation();
-        tool = 'region';
-        hideHover();
-        updatePillUi();
+        pickTool('region');
         return;
       }
       if (k === 'i') {
         e.preventDefault();
         e.stopImmediatePropagation();
-        tool = tool === 'interact' ? 'element' : 'interact';
-        hideHover();
-        updatePillUi();
+        pickTool(tool === 'interact' ? 'element' : 'interact');
+        return;
+      }
+      if (k === 'd') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        pickTool('draw');
+        return;
+      }
+      if (e.key === '?') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        toggleHelp();
+        return;
+      }
+      if (e.key === 'Enter' && drawing.length > 0) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        finishDrawing();
+        return;
+      }
+      if (e.key === 'Enter' && tool === 'element' && hoveredEl?.isConnected && !shadowHasActiveElement()) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        const rect = rectFromDom(hoveredEl.getBoundingClientRect());
+        dropPin({
+          kind: 'element',
+          el: hoveredEl,
+          clientX: rect.x + rect.width / 2,
+          clientY: rect.y + rect.height / 2,
+          rect,
+        });
         return;
       }
       if (k === 'h') {
@@ -2823,7 +3530,32 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       if (k === 'f') {
         e.preventDefault();
         e.stopImmediatePropagation();
-        toggleFreezeAnimations();
+        toggleFreeze();
+        return;
+      }
+    }
+
+    // Pick with the keyboard: the arrows walk the document, Enter pins.
+    if (
+      activePinId === null &&
+      tool === 'element' &&
+      !isEffectiveInteract() &&
+      e.key.startsWith('Arrow') &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !isTypingInAnyInput(e) &&
+      !shadowHasActiveElement() &&
+      (!hoveredEl || e.key === 'ArrowLeft' || e.key === 'ArrowRight')
+    ) {
+      const next = walkFrom(hoveredEl, e.key);
+      if (next) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        hoveredEl = next;
+        hoverNudgeStack = [];
+        next.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        renderHover(next);
+        announce(`${crumbLabel(next)} ${truncateText(next.textContent, 60) ?? ''}`);
         return;
       }
     }
@@ -2860,11 +3592,18 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   }
 
   function onKeyUp(e: KeyboardEvent): void {
-    if (!e.isTrusted) return;
+    if (!e.isTrusted || yieldTimer !== null) return;
     if (e.key === 'Alt' && altHeld) {
       altHeld = false;
       updatePillUi();
     }
+  }
+
+  /** Open menus close when the pointer leaves them, which it does on its way to the dock. */
+  function guardFrozen(e: Event): void {
+    if (!frozen || !e.isTrusted || !isHudActive() || yieldTimer !== null || isOwnEvent(e)) return;
+    if (isEffectiveInteract()) return;
+    e.stopImmediatePropagation();
   }
 
   function onWindowBlur(): void {
@@ -2874,6 +3613,80 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   function onSelectionChange(): void {
     if (!isHudActive()) return;
     updateSelectionChip();
+  }
+
+  function buildHelp(): HTMLDivElement {
+    const mod = IS_MAC ? '⌘' : 'Ctrl';
+    const alt = IS_MAC ? '⌥' : 'Alt';
+    const shortcuts: [keys: string, what: string][] = [
+      ['Click', 'Pin an element'],
+      [`${mod}+Click`, 'Add an element to the open note'],
+      ['← → ↑ ↓, then ↵', 'Pick and pin with the keyboard'],
+      [`${alt}+↑ / ${alt}+↓`, 'Move the pin to the parent or child'],
+      ['R, or Shift+Drag', 'Pin an area'],
+      ['D', 'Draw'],
+      [`I, or hold ${alt}`, 'Use the page itself'],
+      ['F', 'Freeze the page'],
+      ['H', 'Hide or show pins'],
+      [SEND_SHORTCUT, 'Send everything'],
+      [`${mod}+Z`, 'Remove the last pin'],
+      [`${alt}+Shift+A`, 'Hide or show all of this'],
+      ['Esc', 'Close or cancel'],
+    ];
+    const help = document.createElement('div');
+    help.className = 'fd-help fd-hidden';
+    help.setAttribute('role', 'dialog');
+    help.setAttribute('aria-label', 'Keyboard shortcuts');
+    const head = document.createElement('div');
+    head.className = 'fd-help-head';
+    head.textContent = 'Keyboard shortcuts';
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'fd-btn fd-btn-icon';
+    close.title = 'Close (Esc)';
+    close.appendChild(makeIcon('x', 14));
+    close.addEventListener('click', e => {
+      if (!e.isTrusted) return;
+      e.stopPropagation();
+      toggleHelp(false);
+    });
+    head.appendChild(close);
+    const list = document.createElement('dl');
+    for (const [keys, what] of shortcuts) {
+      const term = document.createElement('dt');
+      term.textContent = keys;
+      const text = document.createElement('dd');
+      text.textContent = what;
+      list.append(term, text);
+    }
+    help.append(head, list);
+    return help;
+  }
+
+  function buildHint(): HTMLDivElement {
+    const hint = document.createElement('div');
+    hint.className = 'fd-hint';
+    const text = document.createElement('span');
+    text.textContent = 'Click anything on the page to leave your agent a note about it. Press ? for more.';
+    const ok = document.createElement('button');
+    ok.type = 'button';
+    ok.className = 'fd-btn fd-btn-secondary';
+    ok.textContent = 'Got it';
+    ok.addEventListener('click', e => {
+      if (!e.isTrusted) return;
+      e.stopPropagation();
+      dismissHint();
+    });
+    hint.append(text, ok);
+    return hint;
+  }
+
+  function dismissHint(): void {
+    if (!hintEl) return;
+    hintEl.remove();
+    hintEl = null;
+    config.showHint = false;
+    emit('hint_seen');
   }
 
   // ---- Build Closed-Shadow DOM ----
@@ -3048,11 +3861,14 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     popTextarea = document.createElement('textarea');
     popTextarea.className = 'fd-textarea';
     popTextarea.placeholder = 'Describe the change… (↵ save, ⇧↵ newline)';
+    popTextarea.setAttribute('aria-label', 'Note');
     popTextarea.addEventListener('input', () => {
       activePinTouched = true;
     });
     popTextarea.addEventListener('keydown', e => {
       if (!e.isTrusted) return;
+      // An input method confirms its suggestion with Enter.
+      if (e.isComposing) return;
       if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
         e.preventDefault();
         e.stopPropagation();
@@ -3101,9 +3917,37 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
     popBtns.append(btnPopSave, btnPopSendNow);
     popFoot.append(btnPopDelete, popBtns);
-    popoverEl.append(popHead, popMeta, popStylePeekEl, intentsRow, popTextarea, popFoot);
+    relatedChip = document.createElement('button');
+    relatedChip.type = 'button';
+    relatedChip.className = 'fd-related-chip fd-hidden';
+    relatedChip.addEventListener('click', e => {
+      if (!e.isTrusted) return;
+      e.stopPropagation();
+      const rec = activePinId ? pins.get(activePinId) : undefined;
+      if (!rec) return;
+      for (const related of rec.related.splice(0)) related.box.remove();
+      relatedChanged(rec);
+      popTextarea?.focus();
+    });
+    popMeta.appendChild(relatedChip);
+    editPanel = createEditPanel(() => {
+      const rec = activePinId ? pins.get(activePinId) : undefined;
+      if (!rec) return;
+      activePinTouched = true;
+      emitPinUpdated(rec);
+      scheduleReposition();
+    });
 
-    root.append(hoverBox, haloBox, hoverTip, pinTooltip, regionBox, selectionChip, popoverEl);
+    popoverEl.setAttribute('role', 'dialog');
+    popoverEl.setAttribute('aria-label', 'Note for the agent');
+    popoverEl.append(popHead, popMeta, popStylePeekEl, intentsRow, popTextarea, editPanel.root, popFoot);
+
+    drawLayer = document.createElementNS(SVG_NS, 'svg');
+    drawLayer.setAttribute('class', 'fd-draw-layer fd-hidden');
+    liveRegion = document.createElement('div');
+    liveRegion.className = 'fd-sr-only';
+    liveRegion.setAttribute('aria-live', 'polite');
+    root.append(drawLayer, liveRegion, hoverBox, haloBox, hoverTip, pinTooltip, regionBox, selectionChip, popoverEl);
 
     if (isTopFrame) {
       // ---- Floating Dock Pill ----
@@ -3186,31 +4030,22 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
         'Element',
         'E',
         'Select element (E) · Shift+Drag for region',
-        () => {
-          tool = 'element';
-          updatePillUi();
-        },
+        () => pickTool('element'),
       );
 
-      btnRegion = makeToolBtn('region', 'Region', 'R', 'Capture region (R)', () => {
-        tool = 'region';
-        hideHover();
-        updatePillUi();
-      });
+      btnRegion = makeToolBtn('region', 'Region', 'R', 'Capture region (R)', () => pickTool('region'));
 
       btnInteract = makeToolBtn(
         'hand',
         'Interact',
         'I',
         'Interact with page (I or hold Alt)',
-        () => {
-          tool = tool === 'interact' ? 'element' : 'interact';
-          hideHover();
-          updatePillUi();
-        },
+        () => pickTool(tool === 'interact' ? 'element' : 'interact'),
       );
 
-      seg.append(btnElem, btnRegion, btnInteract);
+      btnDraw = makeToolBtn('pencil', 'Draw', 'D', 'Draw on the page (D)', () => pickTool('draw'));
+
+      seg.append(btnElem, btnRegion, btnDraw, btnInteract);
 
       const sep2 = document.createElement('span');
       sep2.className = 'fd-sep';
@@ -3234,7 +4069,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       btnFreeze.addEventListener('click', e => {
         if (!e.isTrusted) return;
         e.stopPropagation();
-        toggleFreezeAnimations();
+        toggleFreeze();
       });
 
       btnMenu = document.createElement('button');
@@ -3326,9 +4161,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
         'Sent pins',
         () => {
           showSentPins = !showSentPins;
-          for (const batch of sentBatches) {
-            for (const sp of batch.pins) positionSentPinElements(sp);
-          }
+          for (const sp of sentPins.values()) positionSentPinElements(sp);
           updateMenuUi();
           renderDrawer();
         },
@@ -3350,6 +4183,11 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       menuThemeBtn = mTheme.btn;
       menuThemeMeta = mTheme.metaSpan ?? null;
 
+      const mHelp = makeMenuItem('help', 'Keyboard shortcuts', () => {
+        closeMenu();
+        toggleHelp(true);
+      });
+
       const menuSep = document.createElement('div');
       menuSep.className = 'fd-menu-sep';
 
@@ -3366,7 +4204,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       menuCloseBtn = mClose.btn;
       menuCloseLabel = mClose.labelSpan;
 
-      menuEl.append(menuCopyBtn, menuClearBtn, menuSentBtn, menuThemeBtn, menuSep, menuCloseBtn);
+      menuEl.append(menuCopyBtn, menuClearBtn, menuSentBtn, menuThemeBtn, mHelp.btn, menuSep, menuCloseBtn);
 
       // ---- Expandable Pins Review Drawer ----
       drawerEl = document.createElement('div');
@@ -3470,9 +4308,17 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       toastEl = document.createElement('div');
       toastEl.className = 'fd-toast';
 
-      root.append(pillWrap, menuEl, drawerEl, toastEl);
+      helpEl = buildHelp();
+      root.append(pillWrap, menuEl, drawerEl, helpEl, toastEl);
+      if (config.showHint) {
+        hintEl = buildHint();
+        pillWrap.prepend(hintEl);
+      }
     }
 
+    for (const btn of root.querySelectorAll('button[title]')) {
+      btn.setAttribute('aria-label', btn.getAttribute('title') ?? '');
+    }
     container.appendChild(root);
   }
 
@@ -3496,13 +4342,36 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     }
   }
 
+  /** Where the host has to be to work: everything outside a modal dialog is inert. */
+  function hostHome(): Element | null {
+    const modals = document.querySelectorAll('dialog:modal');
+    return modals[modals.length - 1] ?? document.documentElement;
+  }
+
+  /** Move into a modal dialog the page opened, and back out when it closes. */
+  function followModalDialog(): void {
+    const home = hostHome();
+    if (!host || !home || destroyed || (host.isConnected && host.parentNode === home)) return;
+    const focused = shadow?.activeElement;
+    withInternalMutation(() => home.appendChild(host!));
+    promotePopover();
+    startTamperObservers();
+    if (focused instanceof HTMLElement) focused.focus({ preventScroll: true });
+  }
+
   function startTamperObservers(): void {
     docObserver?.disconnect();
     hostObserver?.disconnect();
     if (!document.documentElement || !host) return;
 
+    const homeElement = host.parentElement;
     docObserver = new MutationObserver(() => {
       if (internalMutating || destroyed || !host) return;
+      if (!host.isConnected && homeElement !== document.documentElement) {
+        // It left with the dialog it was in.
+        followModalDialog();
+        return;
+      }
       if (!host.isConnected && document.documentElement) {
         tampered = true;
         const now = Date.now();
@@ -3518,8 +4387,12 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
         promotePopover();
         emit('hud_mounted', { tagName: config.tagName, isTopFrame });
       }
+      watchRivals();
     });
     docObserver.observe(document.documentElement, { childList: true });
+    if (homeElement && homeElement !== document.documentElement) {
+      docObserver.observe(homeElement, { childList: true });
+    }
 
     hostObserver = new MutationObserver(() => {
       if (internalMutating || destroyed || !host) return;
@@ -3528,11 +4401,12 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
         host.getAttribute('aria-hidden') !== 'true' ||
         host.getAttribute('data-fd-internal') !== '1' ||
         host.hasAttribute('hidden');
-      const expectedHidden = captureHidden || !isHudActive();
+      const expectedHidden = !isHudActive();
       const styleTampered = expectedHidden
         ? host.style.getPropertyValue('display') !== 'none'
         : host.style.getPropertyValue('display') === 'none' ||
-          host.style.getPropertyValue('visibility') === 'hidden';
+          host.style.getPropertyValue('visibility') === 'hidden' ||
+          (host.style.getPropertyValue('opacity') === '0') !== captureHidden;
       if (!attrsTampered && !styleTampered) return;
 
       const now = Date.now();
@@ -3579,7 +4453,20 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
     promotePopover();
     startTamperObservers();
+    watchRivals();
     updatePillUi();
+    // Hot reloads and client-side re-renders move pinned elements without a scroll.
+    repositionTimer ??= setInterval(() => {
+      if (isHudActive() && (pins.size > 0 || sentPins.size > 0)) scheduleReposition();
+      if (isHudActive()) {
+        followModalDialog();
+        if (stagedPins.some(p => !pins.has(p.pinId))) {
+          const before = pinOrder.length;
+          adoptStaged();
+          if (pinOrder.length !== before) renumberPins();
+        }
+      }
+    }, RELOOKUP_INTERVAL_MS);
 
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver?.disconnect();
@@ -3617,6 +4504,8 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('keyup', onKeyUp, true);
     window.addEventListener('blur', onWindowBlur, true);
+    // After the HUD's own listeners, before any of the page's.
+    for (const type of FROZEN_EVENTS) window.addEventListener(type, guardFrozen, true);
     window.addEventListener('scroll', scheduleReposition, { capture: true, passive: true });
     window.addEventListener('resize', scheduleReposition, { passive: true });
   }
@@ -3648,6 +4537,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     window.removeEventListener('keydown', onKeyDown, true);
     window.removeEventListener('keyup', onKeyUp, true);
     window.removeEventListener('blur', onWindowBlur, true);
+    for (const type of FROZEN_EVENTS) window.removeEventListener(type, guardFrozen, true);
     window.removeEventListener('scroll', scheduleReposition, true);
     window.removeEventListener('resize', scheduleReposition);
   }
@@ -3663,7 +4553,9 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       hideSelectionChip();
       closeMenu();
       drawerOpen = false;
-      closePopover();
+      if (activePinId !== null) dismissPopoverSmart();
+      if (frozen && isTopFrame) toggleFreeze();
+      clearDrawing();
     }
     if (host) {
       applyHostStyles(host);
@@ -3686,26 +4578,26 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     }
   }
 
-  function updatePinPreview(pinId: string, label: string): void {
-    const rec = pins.get(pinId);
-    if (rec) {
-      rec.previewLabel = label;
-      // Non-clobbering: keep dimensions intact and show provenance chip alongside!
-      if (activePinId === pinId) {
-        renderPopoverMetaAndStyle(rec);
-        positionPopover(rec.payload.rect);
-      }
-      if (drawerOpen) renderDrawer();
-      return;
+  /**
+   * Give way to a HUD mounted later. `ferridriver annotate` and an MCP server attached to
+   * the same browser each mount one, and both would react to every click.
+   */
+  function watchRivals(): void {
+    rivalObserver?.disconnect();
+    if (!host || !host.isConnected) return;
+    rivalObserver ??= new MutationObserver(watchRivals);
+    let yields = false;
+    for (const el of document.querySelectorAll('[data-fd-internal][data-fd-since]')) {
+      if (el === host || !OWN_TAG.test(el.tagName)) continue;
+      rivalObserver.observe(el, { attributes: true, attributeFilter: ['data-fd-state'] });
+      const since = Number(el.getAttribute('data-fd-since'));
+      const newer = since > mountedAt || (since === mountedAt && el.tagName > host.tagName);
+      yields ||= newer && el.getAttribute('data-fd-state') === 'active';
     }
-    for (const batch of sentBatches) {
-      const sp = batch.pins.find(p => p.payload.pinId === pinId);
-      if (sp) {
-        sp.previewLabel = label;
-        if (drawerOpen) renderDrawer();
-        return;
-      }
-    }
+    if (yields === suspended) return;
+    suspended = yields;
+    setMode(mode);
+    if (suspended && isTopFrame) emit('hud_suspended');
   }
 
   function destroy(): void {
@@ -3719,18 +4611,21 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       clearTimeout(toastTimer);
       toastTimer = null;
     }
-    if (animationsFrozen) {
-      toggleFreezeAnimations();
-    }
+    if (drawTimer !== null) clearTimeout(drawTimer);
+    for (const pin of [...pins.values(), ...sentPins.values()]) pin.edits?.revert();
     detachGlobalListeners();
     docObserver?.disconnect();
     hostObserver?.disconnect();
     resizeObserver?.disconnect();
     mountWaitObserver?.disconnect();
+    rivalObserver?.disconnect();
+    if (repositionTimer !== null) clearInterval(repositionTimer);
+    if (yieldTimer !== null) clearTimeout(yieldTimer);
     pinTargets.clear();
     pins.clear();
     pinOrder.length = 0;
-    sentBatches.length = 0;
+    sentBatches = [];
+    sentPins.clear();
     if (host) {
       withInternalMutation(() => {
         host!.remove();
@@ -3739,6 +4634,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     }
     shadow = null;
     root = null;
+    globalThis.__fdAnnotateCtrl = undefined;
   }
 
   attachGlobalListeners();
@@ -3772,12 +4668,14 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     },
     setMode,
     setCaptureHidden,
+    yieldInput,
     showToast,
     setAgentStatus,
-    takePinTarget(pinId: string): Element | null {
-      return pinTargets.get(pinId) ?? null;
+    takePinTarget(pinId: string, index = 0): Element | null {
+      return pinTargets.get(pinId)?.[index] ?? null;
     },
-    updatePinPreview,
+    setTool,
+    sync,
     getHostElement(): Element | null {
       return host;
     },

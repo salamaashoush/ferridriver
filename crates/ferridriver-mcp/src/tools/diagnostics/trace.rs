@@ -1,9 +1,10 @@
+use ferridriver_audits::PageAudits as _;
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use ferridriver::audit::{BLINK_SELECTOR_STATS_CATEGORY, PerformanceOptions};
 use ferridriver::options::LoadState;
+use ferridriver_audits::audit::{BLINK_SELECTOR_STATS_CATEGORY, PerformanceOptions};
 use ferridriver_perf::{AnalyzeOptions, Report, RequestSummary};
 use ferridriver_trace::heal::{HealCandidate, is_assertion_action, rank_heal_candidates};
 use ferridriver_trace::model::{Action, DomFingerprint, TraceModel, TraceSource};

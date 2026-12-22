@@ -6,15 +6,14 @@
 //! hardening and symlink-safe workspace path canonicalization.
 
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use rustc_hash::FxHashMap;
-use sourcemap::DecodedMap;
+use sourcemap::{DecodedMap, SourceMap};
 use url::Url;
 
-use crate::navigation_policy::NavigationPolicy;
+use ferridriver::navigation_policy::NavigationPolicy;
 
 /// Maximum raw length of an inline `data:` source-map URL checked BEFORE decoding (14 MiB).
 pub const MAX_INLINE_DATA_URL_BYTES: usize = 14 * 1024 * 1024;
@@ -30,6 +29,19 @@ pub const DEFAULT_MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// HTTP fetch timeout for same-origin external `.map` fetches.
 const HTTP_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a failed source-map load is remembered, so one missing map costs one request per
+/// element rather than one per CSS rule, while a restarted dev server is picked up again.
+const FAILED_LOAD_TTL: Duration = Duration::from_secs(30);
+
+/// Maximum remembered failed loads.
+const MAX_FAILED_LOADS: usize = 1_024;
+
+/// Largest workspace file read to follow a line through edits.
+const MAX_COMPARED_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Directories dev servers build into. A file in one is output, never the source to edit.
+const BUILD_DIRECTORIES: &[&str] = &[".next", ".nuxt", ".svelte-kit", ".angular", ".turbo"];
 
 /// Sensitive file or directory names that must never be exposed as verified workspace files.
 const SENSITIVE_COMPONENTS: &[&str] = &[".git", ".ssh", ".npmrc", ".aws", ".gnupg", ".netrc", ".pypirc"];
@@ -61,12 +73,15 @@ pub enum SourceMapError {
   /// The source URL is already symbolicated (e.g., RSC / Turbopack) and should not be fetched.
   #[error("source URL is already symbolicated: {0}")]
   AlreadySymbolicated(String),
+  /// The same load failed moments ago.
+  #[error("source map failed to load moments ago: {0}")]
+  RecentlyFailed(String),
 }
 
 /// Cache key identifying a loaded source map by CDP script/stylesheet ID or normalized URL.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SourceMapKey {
-  /// CDP `scriptId` or `styleSheetId` (resilient against Vite `?t=` HMR churn and virtual URLs).
+  /// Identity of one exact script or stylesheet version (resilient against virtual URLs).
   ScriptId(String),
   /// Normalized script/stylesheet asset URL.
   AssetUrl(String),
@@ -88,7 +103,9 @@ pub struct ResolvedLocation {
 }
 
 struct CacheSlot {
-  map: Arc<DecodedMap>,
+  map: DecodedMap,
+  /// URL the map's relative `sources` resolve against.
+  base_url: Option<String>,
   estimated_bytes: usize,
   last_used: u64,
   keys: Vec<SourceMapKey>,
@@ -97,6 +114,7 @@ struct CacheSlot {
 /// SSRF-hardened, memory-bounded LRU cache of parsed source maps.
 pub struct SourceMapCache {
   slots: FxHashMap<u64, CacheSlot>,
+  failed: FxHashMap<String, Instant>,
   index: FxHashMap<SourceMapKey, u64>,
   next_slot_id: u64,
   clock: u64,
@@ -148,6 +166,7 @@ impl SourceMapCache {
   pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
     Self {
       slots: FxHashMap::default(),
+      failed: FxHashMap::default(),
       index: FxHashMap::default(),
       next_slot_id: 1,
       clock: 0,
@@ -192,10 +211,13 @@ impl SourceMapCache {
   pub fn clear(&mut self) {
     self.slots.clear();
     self.index.clear();
+    self.failed.clear();
     self.total_bytes = 0;
   }
 
-  /// Returns `true` if a source map is already cached for either `script_id` or `asset_url`.
+  /// Returns `true` if a source map is already cached. A `script_id` names one exact version of
+  /// the asset, so when it is given the URL, which outlives HMR updates and is shared by every
+  /// inline `<style>` of a document, is not consulted.
   #[must_use]
   pub fn has_key(&self, script_id: Option<&str>, asset_url: Option<&str>) -> bool {
     self.find_slot_id(script_id, asset_url).is_some()
@@ -229,6 +251,16 @@ impl SourceMapCache {
     asset_url: Option<&str>,
     raw_bytes: &[u8],
   ) -> Result<(), SourceMapError> {
+    self.insert_bytes_with_base(script_id, asset_url, asset_url, raw_bytes)
+  }
+
+  fn insert_bytes_with_base(
+    &mut self,
+    script_id: Option<&str>,
+    asset_url: Option<&str>,
+    base_url: Option<&str>,
+    raw_bytes: &[u8],
+  ) -> Result<(), SourceMapError> {
     if raw_bytes.len() > MAX_DECODED_SOURCEMAP_BYTES {
       return Err(SourceMapError::TooLarge(format!(
         "decoded source map ({} bytes) exceeds limit ({MAX_DECODED_SOURCEMAP_BYTES} bytes)",
@@ -239,7 +271,13 @@ impl SourceMapCache {
     let decoded = sourcemap::decode_slice(raw_bytes).map_err(|e| SourceMapError::InvalidSourceMap(e.to_string()))?;
 
     let estimated_bytes = estimate_parsed_bytes(raw_bytes.len(), &decoded);
-    self.insert_decoded(script_id, asset_url, decoded, estimated_bytes);
+    if estimated_bytes > self.max_bytes {
+      return Err(SourceMapError::TooLarge(format!(
+        "parsed source map (~{estimated_bytes} bytes) exceeds cache budget ({} bytes)",
+        self.max_bytes
+      )));
+    }
+    self.insert_decoded(script_id, asset_url, base_url, decoded, estimated_bytes);
     Ok(())
   }
 
@@ -268,6 +306,35 @@ impl SourceMapCache {
       return Ok(());
     }
 
+    let failure_key = script_id
+      .map(str::trim)
+      .filter(|id| !id.is_empty())
+      .unwrap_or(parent_url)
+      .to_owned();
+    if self
+      .failed
+      .get(&failure_key)
+      .is_some_and(|at| at.elapsed() < FAILED_LOAD_TTL)
+    {
+      return Err(SourceMapError::RecentlyFailed(failure_key));
+    }
+
+    let result = self.load_uncached(script_id, parent_url, trimmed_map).await;
+    if result.is_err() {
+      if self.failed.len() >= MAX_FAILED_LOADS {
+        self.failed.clear();
+      }
+      self.failed.insert(failure_key, Instant::now());
+    }
+    result
+  }
+
+  async fn load_uncached(
+    &mut self,
+    script_id: Option<&str>,
+    parent_url: &str,
+    trimmed_map: &str,
+  ) -> Result<(), SourceMapError> {
     // Inline data: URLs are allowed regardless of parent scheme (e.g., webpack-internal:///).
     if is_data_url(trimmed_map) {
       return self.insert_inline_data_url(script_id, Some(parent_url), trimmed_map);
@@ -288,7 +355,7 @@ impl SourceMapCache {
     }
 
     let bytes = self.fetch_http_bounded(resolved_url.as_str()).await?;
-    self.insert_bytes(script_id, Some(parent_url), &bytes)
+    self.insert_bytes_with_base(script_id, Some(parent_url), Some(resolved_url.as_str()), &bytes)
   }
 
   /// Look up a 0-based `(line0, col0)` generated position (as reported by CDP `Debugger` / `CSS`)
@@ -305,21 +372,27 @@ impl SourceMapCache {
     let slot_id = self.find_slot_id(script_id, asset_url)?;
     self.clock = self.clock.saturating_add(1);
     let now = self.clock;
-    let map = {
-      let slot = self.slots.get_mut(&slot_id)?;
-      slot.last_used = now;
-      Arc::clone(&slot.map)
-    };
+    let slot = self.slots.get_mut(&slot_id)?;
+    slot.last_used = now;
 
-    let token = map.lookup_token(line0, col0)?;
-    let raw_source = token.get_source()?;
-    let (workspace_file, untrusted_source_url) = canonicalize_workspace_source(raw_source, workspace_root);
-    Some(ResolvedLocation {
-      workspace_file,
-      untrusted_source_url,
-      line: token.get_src_line().saturating_add(1),
-      column: token.get_src_col().saturating_add(1),
-      name: token.get_name().map(str::to_owned),
+    let token = find_token(&slot.map, line0, col0)?;
+    resolved_location(&token, slot.base_url.as_deref(), workspace_root)
+  }
+
+  /// Like [`Self::lookup_0based`] for where a function starts. Compilers often map its body but
+  /// not the line declaring it, so the first mapping just below will do.
+  #[must_use]
+  pub(crate) fn lookup_function_0based(
+    &mut self,
+    script_id: &str,
+    line0: u32,
+    col0: u32,
+    workspace_root: Option<&Path>,
+  ) -> Option<ResolvedLocation> {
+    let hit = self.lookup_0based(Some(script_id), None, line0, col0, workspace_root);
+    hit.or_else(|| {
+      (1..=2)
+        .find_map(|below| self.lookup_0based(Some(script_id), None, line0.saturating_add(below), 0, workspace_root))
     })
   }
 
@@ -347,6 +420,7 @@ impl SourceMapCache {
     &mut self,
     script_id: Option<&str>,
     asset_url: Option<&str>,
+    base_url: Option<&str>,
     decoded: DecodedMap,
     estimated_bytes: usize,
   ) {
@@ -357,7 +431,7 @@ impl SourceMapCache {
     if let Some(url) = asset_url.map(normalize_asset_url).filter(|s| !s.is_empty()) {
       keys.push(SourceMapKey::AssetUrl(url));
     }
-    if keys.is_empty() || self.max_entries == 0 || estimated_bytes > self.max_bytes {
+    if keys.is_empty() || self.max_entries == 0 {
       return;
     }
 
@@ -382,7 +456,8 @@ impl SourceMapCache {
     self.slots.insert(
       slot_id,
       CacheSlot {
-        map: Arc::new(decoded),
+        map: decoded,
+        base_url: base_url.map(str::to_owned),
         estimated_bytes,
         last_used: self.clock,
         keys,
@@ -422,10 +497,8 @@ impl SourceMapCache {
   }
 
   fn find_slot_id(&self, script_id: Option<&str>, asset_url: Option<&str>) -> Option<u64> {
-    if let Some(id) = script_id.map(str::trim).filter(|s| !s.is_empty())
-      && let Some(&slot_id) = self.index.get(&SourceMapKey::ScriptId(id.to_owned()))
-    {
-      return Some(slot_id);
+    if let Some(id) = script_id.map(str::trim).filter(|s| !s.is_empty()) {
+      return self.index.get(&SourceMapKey::ScriptId(id.to_owned())).copied();
     }
     if let Some(url) = asset_url.map(normalize_asset_url).filter(|s| !s.is_empty())
       && let Some(&slot_id) = self.index.get(&SourceMapKey::AssetUrl(url))
@@ -477,13 +550,192 @@ impl SourceMapCache {
   }
 }
 
+fn resolved_location(
+  token: &sourcemap::Token<'_>,
+  base_url: Option<&str>,
+  workspace_root: Option<&Path>,
+) -> Option<ResolvedLocation> {
+  let (workspace_file, untrusted_source_url) = resolve_map_source(token.get_source()?, base_url, workspace_root);
+  let mapped_line = token.get_src_line().saturating_add(1);
+  let line = workspace_root
+    .zip(workspace_file.as_deref())
+    .zip(token.get_source_view())
+    .and_then(|((root, file), compiled)| current_line(&root.join(file), compiled.source(), mapped_line))
+    .unwrap_or(mapped_line);
+  Some(ResolvedLocation {
+    workspace_file,
+    untrusted_source_url,
+    line,
+    column: token.get_src_col().saturating_add(1),
+    name: token.get_name().map(str::to_owned),
+  })
+}
+
+/// Where line `line1` of `compiled`, the source as it was when the page's code was built, is in the
+/// file now. A page keeps running code older than the file: after a hot update React elements still
+/// carry the stack of their first render, and an agent edits before the page follows.
+fn current_line(path: &Path, compiled: &str, line1: u32) -> Option<u32> {
+  if std::fs::metadata(path).ok()?.len() > MAX_COMPARED_SOURCE_BYTES {
+    return None;
+  }
+  realign_line(compiled, &std::fs::read_to_string(path).ok()?, line1)
+}
+
+fn realign_line(old: &str, new: &str, line1: u32) -> Option<u32> {
+  let (old, new): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+  let index = usize::try_from(line1).ok()?.checked_sub(1)?;
+  let wanted = old.get(index)?.trim();
+  let same_start = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+  if index < same_start {
+    return Some(line1);
+  }
+  let same_end = old
+    .iter()
+    .skip(same_start)
+    .rev()
+    .zip(new.iter().skip(same_start).rev())
+    .take_while(|(a, b)| a == b)
+    .count();
+  let moved = if index >= old.len() - same_end {
+    index + new.len() - old.len()
+  } else {
+    // Inside the edited part, the line that reads most like it.
+    let shared = |line: &str| {
+      let line = line.trim();
+      let ends = |a: &mut dyn Iterator<Item = char>, b: &mut dyn Iterator<Item = char>| {
+        a.zip(b).take_while(|(x, y)| x == y).count()
+      };
+      ends(&mut wanted.chars(), &mut line.chars()) + ends(&mut wanted.chars().rev(), &mut line.chars().rev())
+    };
+    let (best, _) = new
+      .iter()
+      .enumerate()
+      .take(new.len() - same_end)
+      .skip(same_start)
+      .map(|(at, line)| (at, shared(line)))
+      .filter(|(_, score)| *score > 0)
+      .max_by_key(|(at, score)| (*score, std::cmp::Reverse(at.abs_diff(index))))?;
+    best
+  };
+  u32::try_from(moved + 1).ok()
+}
+
+/// The mapping covering generated position `(line, col)`: the last one at or before `col` on that
+/// line, else the first one on it. A line with no mapping has no original position.
+///
+/// Used instead of [`DecodedMap::lookup_token`], which answers from an earlier line when the
+/// requested one has no mapping, and underflows doing so for a range mapping.
+fn find_token(map: &DecodedMap, line: u32, col: u32) -> Option<sourcemap::Token<'_>> {
+  match map {
+    DecodedMap::Regular(regular) => find_token_in(regular, line, col),
+    DecodedMap::Hermes(hermes) => find_token_in(hermes, line, col),
+    DecodedMap::Index(index) => {
+      let section = index
+        .sections()
+        .take_while(|section| section.get_offset() <= (line, col))
+        .last()?;
+      let (off_line, off_col) = section.get_offset();
+      let local_col = if line == off_line {
+        col.saturating_sub(off_col)
+      } else {
+        col
+      };
+      find_token(section.get_sourcemap()?, line.saturating_sub(off_line), local_col)
+    },
+  }
+}
+
+fn find_token_in(map: &SourceMap, line: u32, col: u32) -> Option<sourcemap::Token<'_>> {
+  let (mut low, mut high) = (0, usize::try_from(map.get_token_count()).ok()?);
+  while low < high {
+    let mid = low + (high - low) / 2;
+    if map.get_token(mid)?.get_dst() <= (line, col) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  let on_line = |index: Option<usize>| {
+    index
+      .and_then(|index| map.get_token(index))
+      .filter(|token| token.get_dst_line() == line)
+  };
+  on_line(low.checked_sub(1)).or_else(|| on_line(Some(low)))
+}
+
+/// Resolve one `sources` entry to `(workspace_file, url)`.
+///
+/// A relative entry is relative to the map, which dev servers rely on: Vite names `src/ui/Button.tsx`
+/// just `Button.tsx`. Bundlers that emit paths relative to the project instead are recognised by
+/// the file existing, and only for entries that carry a directory.
+fn resolve_map_source(raw: &str, base_url: Option<&str>, workspace_root: Option<&Path>) -> (Option<String>, String) {
+  let relative = !raw.starts_with('/') && !has_url_scheme(raw) && !raw.starts_with('\\');
+  if relative
+    && let Some(joined) = base_url
+      .and_then(|base| Url::parse(base).ok())
+      .filter(|base| matches!(base.scheme(), "http" | "https" | "file"))
+      .and_then(|base| base.join(raw).ok())
+  {
+    let file = served_path(&joined)
+      .and_then(|path| canonicalize_workspace_source(&path, workspace_root).0)
+      .or_else(|| {
+        raw
+          .contains('/')
+          .then(|| canonicalize_workspace_source(raw, workspace_root).0)
+          .flatten()
+      });
+    return (file, joined.into());
+  }
+  canonicalize_workspace_source(raw, workspace_root)
+}
+
+/// Line of the workspace `file` that line `line0` of its `index`th `<style>` block is on.
+pub(crate) fn style_block_line(root: &Path, file: &str, index: usize, line0: u32) -> Option<u32> {
+  let path = root.join(file);
+  if std::fs::metadata(&path).ok()?.len() > MAX_COMPARED_SOURCE_BYTES {
+    return None;
+  }
+  let source = std::fs::read_to_string(path).ok()?;
+  let (at, _) = source
+    .lines()
+    .enumerate()
+    .filter(|(_, line)| line.trim_start().starts_with("<style"))
+    .nth(index)?;
+  u32::try_from(at + 1).ok()?.checked_add(line0)
+}
+
+/// The workspace file a local dev server serves `asset_url` from, when there is one.
+///
+/// Limited to loopback hosts: a remote site that happens to serve `/src/App.tsx` is not this
+/// workspace.
+#[must_use]
+pub fn workspace_file_for_asset(asset_url: &str, workspace_root: Option<&Path>) -> Option<String> {
+  let url = Url::parse(asset_url.trim()).ok()?;
+  let loopback = match url.host()? {
+    url::Host::Domain(domain) => domain == "localhost" || domain.ends_with(".localhost"),
+    url::Host::Ipv4(ip) => ip.is_loopback(),
+    url::Host::Ipv6(ip) => ip.is_loopback(),
+  };
+  if !loopback || !matches!(url.scheme(), "http" | "https") {
+    return None;
+  }
+  canonicalize_workspace_source(&served_path(&url)?, workspace_root).0
+}
+
+fn served_path(url: &Url) -> Option<String> {
+  let path = percent_decode_bounded(url.path().as_bytes(), MAX_INLINE_DATA_URL_BYTES).ok()?;
+  String::from_utf8(path).ok()
+}
+
 /// Estimate the in-memory footprint of a parsed [`DecodedMap`].
 fn estimate_parsed_bytes(raw_len: usize, decoded: &DecodedMap) -> usize {
   let token_estimate = match decoded {
     DecodedMap::Regular(sm) => usize::try_from(sm.get_token_count()).unwrap_or(0).saturating_mul(24),
-    DecodedMap::Index(smi) => usize::try_from(smi.get_section_count())
-      .unwrap_or(0)
-      .saturating_mul(256),
+    DecodedMap::Index(smi) => smi
+      .sections()
+      .filter_map(sourcemap::SourceMapSection::get_sourcemap)
+      .map(|section| estimate_parsed_bytes(256, section))
+      .fold(0, usize::saturating_add),
     DecodedMap::Hermes(smh) => usize::try_from(smh.get_token_count()).unwrap_or(0).saturating_mul(24),
   };
   raw_len.saturating_add(token_estimate).max(256)
@@ -668,7 +920,8 @@ pub fn is_already_symbolicated_source(raw: &str) -> bool {
 ///
 /// Always returns `(workspace_file, untrusted_source_url)`. `workspace_file` is `Some` ONLY
 /// when `workspace_root` is provided and the normalized path passes strict traversal, NUL,
-/// UNC, sensitive-dotfile, and symlink canonicalization containment checks.
+/// UNC, sensitive-dotfile, and symlink canonicalization containment checks, and names an
+/// existing file.
 #[must_use]
 pub fn canonicalize_workspace_source(raw_source: &str, workspace_root: Option<&Path>) -> (Option<String>, String) {
   let untrusted = raw_source.trim().to_owned();
@@ -700,11 +953,12 @@ fn extract_candidate_path(raw: &str) -> Option<String> {
 
   // Strip layered prefixes in a bounded loop (e.g. `rsc://React/Server/webpack-internal:///(rsc)/./src/page.tsx`).
   for _ in 0..4 {
-    if let Some(rest) = strip_ascii_prefix(cur, "rsc://React/Server/") {
-      cur = rest;
-      continue;
-    }
-    if let Some(rest) = strip_ascii_prefix(cur, "about://React/Server/") {
+    // `rsc://React/Server/`, `about://React/Prerender/`: React names the environment.
+    if let Some((environment, rest)) = strip_ascii_prefix(cur, "rsc://React/")
+      .or_else(|| strip_ascii_prefix(cur, "about://React/"))
+      .and_then(|rest| rest.split_once('/'))
+      && !environment.contains(':')
+    {
       cur = rest;
       continue;
     }
@@ -823,31 +1077,15 @@ fn validate_and_relativize(candidate: &str, raw_root: &Path, canon_root: &Path) 
     canon_root.join(cand_path)
   };
 
-  // Verify symlink / filesystem containment.
-  let verified_relative: PathBuf = if std::fs::symlink_metadata(&full_path).is_ok() {
-    let canon_file = std::fs::canonicalize(&full_path).ok()?;
-    if !canon_file.starts_with(canon_root) || canon_file.as_path() == canon_root {
-      return None;
-    }
-    canon_file.strip_prefix(canon_root).ok()?.to_path_buf()
-  } else {
-    // Even if the file does not exist on disk yet, canonicalize the deepest existing ancestor
-    // directory so symlinked parent directories escaping `workspace_root` are blocked.
-    if !ancestor_stays_inside(&full_path, raw_root, canon_root) {
-      return None;
-    }
-    let rel = full_path
-      .strip_prefix(canon_root)
-      .or_else(|_| full_path.strip_prefix(raw_root))
-      .ok()?;
-    if rel.as_os_str().is_empty() {
-      return None;
-    }
-    rel.to_path_buf()
-  };
+  // A source that is not on disk is a bundler's virtual module or another project's file.
+  let canon_file = std::fs::canonicalize(&full_path).ok()?;
+  if !canon_file.is_file() {
+    return None;
+  }
+  let verified_relative = canon_file.strip_prefix(canon_root).ok()?.to_path_buf();
 
   // Enforce sensitive dotfile/directory blocklist on the final verified relative path.
-  if contains_sensitive_component(&verified_relative) {
+  if contains_sensitive_component(&verified_relative) || is_build_output(&verified_relative) {
     return None;
   }
 
@@ -872,22 +1110,14 @@ fn validate_and_relativize(candidate: &str, raw_root: &Path, canon_root: &Path) 
   Some(parts.join("/"))
 }
 
-fn ancestor_stays_inside(target: &Path, raw_root: &Path, canon_root: &Path) -> bool {
-  let mut cur = target.parent();
-  while let Some(dir) = cur {
-    if std::fs::symlink_metadata(dir).is_ok() {
-      return std::fs::canonicalize(dir).is_ok_and(|canon_dir| canon_dir.starts_with(canon_root));
-    }
-    if dir == canon_root || dir == raw_root {
-      return true;
-    }
-    cur = dir.parent();
-  }
-  false
-}
-
 fn has_parent_dir_component(path: &Path) -> bool {
   path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+fn is_build_output(path: &Path) -> bool {
+  path
+    .components()
+    .any(|c| matches!(c, Component::Normal(seg) if BUILD_DIRECTORIES.iter().any(|dir| seg == *dir)))
 }
 
 fn contains_sensitive_component(path: &Path) -> bool {
@@ -1324,5 +1554,200 @@ mod tests {
     assert!(byte_cache.estimated_bytes() <= 600);
     assert!(!byte_cache.has_key(Some("b1"), None));
     assert!(byte_cache.has_key(Some("b3"), None));
+  }
+
+  #[test]
+  fn hmr_update_does_not_reuse_the_previous_version_of_a_script() {
+    let map = br#"{"version":3,"sources":["old.ts"],"names":[],"mappings":"AAAA"}"#;
+    let mut cache = SourceMapCache::new();
+    assert!(
+      cache
+        .insert_bytes(Some("v1"), Some("http://localhost:5173/src/a.ts?t=1"), map)
+        .is_ok()
+    );
+    assert!(!cache.has_key(Some("v2"), Some("http://localhost:5173/src/a.ts?t=2")));
+    assert_eq!(
+      cache.lookup_0based(Some("v2"), Some("http://localhost:5173/src/a.ts?t=2"), 0, 0, None),
+      None
+    );
+  }
+
+  #[test]
+  fn relative_sources_resolve_against_the_served_script() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    std::fs::create_dir_all(tmp.path().join("src/ui kit"))?;
+    std::fs::write(tmp.path().join("src/ui kit/Button.tsx"), "")?;
+    std::fs::write(tmp.path().join("src/util.ts"), "")?;
+
+    let mut cache = SourceMapCache::new();
+    let mut resolve = |id: &str, base: &str, source: &str| {
+      let map = format!(r#"{{"version":3,"sources":["{source}"],"names":[],"mappings":"AAAA"}}"#);
+      assert!(cache.insert_bytes(Some(id), Some(base), map.as_bytes()).is_ok());
+      cache
+        .lookup_0based(Some(id), None, 0, 0, Some(tmp.path()))
+        .map(|hit| (hit.workspace_file, hit.untrusted_source_url))
+    };
+
+    // Vite names the source by its basename.
+    assert_eq!(
+      resolve("a", "http://localhost:5173/src/ui%20kit/Button.tsx", "Button.tsx"),
+      Some((
+        Some("src/ui kit/Button.tsx".to_owned()),
+        "http://localhost:5173/src/ui%20kit/Button.tsx".to_owned()
+      ))
+    );
+    // A bundle one level below the root climbs out of its own directory.
+    assert_eq!(
+      resolve("b", "http://localhost:5173/assets/app.js", "../src/util.ts").and_then(|hit| hit.0),
+      Some("src/util.ts".to_owned())
+    );
+    // Project-relative sources carry a directory.
+    assert_eq!(
+      resolve("c", "http://localhost:5173/assets/app.js", "src/util.ts").and_then(|hit| hit.0),
+      Some("src/util.ts".to_owned())
+    );
+    assert_eq!(
+      resolve("d", "http://localhost:5173/assets/app.js", "Ghost.tsx").and_then(|hit| hit.0),
+      None
+    );
+    Ok(())
+  }
+
+  #[test]
+  fn a_missing_file_is_never_a_workspace_file() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    std::fs::create_dir_all(tmp.path().join("src"))?;
+    for missing in ["src/Ghost.tsx", "webpack:///./src/Ghost.tsx", "src"] {
+      assert_eq!(
+        canonicalize_workspace_source(missing, Some(tmp.path())).0,
+        None,
+        "{missing}"
+      );
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn only_a_local_dev_server_url_names_a_workspace_file() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    std::fs::write(tmp.path().join("App.tsx"), "")?;
+    let file = |url: &str| workspace_file_for_asset(url, Some(tmp.path()));
+    assert_eq!(file("http://localhost:5173/App.tsx?t=1").as_deref(), Some("App.tsx"));
+    assert_eq!(file("http://127.0.0.1:5173/App.tsx").as_deref(), Some("App.tsx"));
+    assert_eq!(file("https://app.example.com/App.tsx"), None);
+    assert_eq!(file("http://localhost:5173/..%2f..%2fetc/hosts"), None);
+    Ok(())
+  }
+
+  #[test]
+  fn an_unmapped_line_has_no_original_position() {
+    let mut cache = SourceMapCache::new();
+    let map = br#"{"version":3,"sources":["a.ts"],"names":[],"mappings":"IAAA;;IACA"}"#;
+    assert!(cache.insert_bytes(Some("s"), None, map).is_ok());
+    let mut line = |line0, col0| {
+      cache
+        .lookup_0based(Some("s"), None, line0, col0, None)
+        .map(|hit| hit.line)
+    };
+    assert_eq!(line(0, 9), Some(1));
+    assert_eq!(line(1, 0), None);
+    // Before the first mapping of its own line, not the last of the previous one.
+    assert_eq!(line(2, 0), Some(2));
+    assert_eq!(line(500, 3), None);
+  }
+
+  #[test]
+  fn range_mappings_from_a_page_cannot_underflow_the_lookup() {
+    let mut cache = SourceMapCache::new();
+    let map = br#"{"version":3,"sources":["a.ts"],"names":[],"mappings":"UAAA;","rangeMappings":"B;"}"#;
+    assert!(cache.insert_bytes(Some("s"), None, map).is_ok());
+    assert_eq!(cache.lookup_0based(Some("s"), None, 1, 0, None), None);
+  }
+
+  #[test]
+  fn indexed_maps_look_up_within_the_owning_section() {
+    let mut cache = SourceMapCache::new();
+    let map = br#"{"version":3,"sections":[
+      {"offset":{"line":0,"column":0},"map":{"version":3,"sources":["a.ts"],"names":[],"mappings":"AAAA"}},
+      {"offset":{"line":2,"column":4},"map":{"version":3,"sources":["b.ts"],"names":[],"mappings":"AAEA"}}
+    ]}"#;
+    assert!(cache.insert_bytes(Some("s"), None, map).is_ok());
+    let mut hit = |line0, col0| {
+      cache
+        .lookup_0based(Some("s"), None, line0, col0, None)
+        .map(|hit| (hit.untrusted_source_url, hit.line))
+    };
+    assert_eq!(hit(0, 3), Some(("a.ts".to_owned(), 1)));
+    assert_eq!(hit(1, 0), None);
+    assert_eq!(hit(2, 6), Some(("b.ts".to_owned(), 3)));
+  }
+
+  #[tokio::test]
+  async fn a_failed_load_is_requested_once() -> std::io::Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&requests);
+    let server = tokio::spawn(async move {
+      while let Ok((mut socket, _)) = listener.accept().await {
+        seen.fetch_add(1, Ordering::SeqCst);
+        let mut buf = [0_u8; 1024];
+        let _ = socket.read(&mut buf).await;
+        let _ = socket
+          .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+          .await;
+      }
+    });
+
+    let mut cache = SourceMapCache::new();
+    let asset = format!("{base}/app.css");
+    let first = cache.load_for_asset(Some("sheet"), &asset, "app.css.map").await;
+    assert!(matches!(first, Err(SourceMapError::HttpFetch(_))), "{first:?}");
+    for _ in 0..5 {
+      let again = cache.load_for_asset(Some("sheet"), &asset, "app.css.map").await;
+      assert!(matches!(again, Err(SourceMapError::RecentlyFailed(_))), "{again:?}");
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    server.abort();
+    Ok(())
+  }
+
+  #[test]
+  fn lines_follow_edits_made_since_the_page_was_built() {
+    let old = "a\nb\n<button padding={8}>\nend\n";
+    let at = |new: &str, line| realign_line(old, new, line);
+    assert_eq!(at(old, 3), Some(3));
+    assert_eq!(at("new\na\nb\n<button padding={8}>\nend\n", 3), Some(4));
+    assert_eq!(at("a\nb\n// note\n// note\n<button padding={20}>\nend\n", 3), Some(5));
+    assert_eq!(at("a\nb\n<button padding={20}>\nend\nmore\n", 3), Some(3));
+    assert_eq!(at("a\nend\n", 4), Some(2));
+    assert_eq!(at("a\nb\nend\n", 3), None);
+    assert_eq!(at("", 3), None);
+    assert_eq!(at(old, 99), None);
+    assert_eq!(realign_line("", "", 0), None);
+  }
+
+  #[test]
+  fn react_environments_and_build_output() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    std::fs::create_dir_all(tmp.path().join("src"))?;
+    std::fs::create_dir_all(tmp.path().join(".next/server"))?;
+    std::fs::write(tmp.path().join("src/Footer.tsx"), "")?;
+    std::fs::write(tmp.path().join(".next/server/chunk.js"), "")?;
+    let file = |raw: &str| canonicalize_workspace_source(raw, Some(tmp.path())).0;
+    assert_eq!(
+      file("about://React/Prerender/webpack-internal:///(rsc)/./src/Footer.tsx?7").as_deref(),
+      Some("src/Footer.tsx")
+    );
+    assert_eq!(
+      file("rsc://React/Cache/src/Footer.tsx").as_deref(),
+      Some("src/Footer.tsx")
+    );
+    assert_eq!(file(".next/server/chunk.js"), None);
+    Ok(())
   }
 }

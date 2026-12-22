@@ -772,10 +772,6 @@ impl CdpBrowser {
       drag_manager: DragManagerState::new(),
       touch_emulation_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
       network_registry: Arc::clone(&self.network_registry),
-      annotate_hidden_backend_ids: Arc::default(),
-      annotate_worlds: Arc::default(),
-      annotate_active: Arc::default(),
-      annotate_capture_hide_depth: Arc::default(),
     }))
   }
 
@@ -1127,10 +1123,6 @@ impl CdpBrowser {
         viewport.is_some_and(|v| v.has_touch) && !self.flavor.is_lightpanda(),
       )),
       network_registry: Arc::clone(&self.network_registry),
-      annotate_hidden_backend_ids: Arc::default(),
-      annotate_worlds: Arc::default(),
-      annotate_active: Arc::default(),
-      annotate_capture_hide_depth: Arc::default(),
     }));
 
     // Register lifecycle tracker in the transport reader (synchronous update, zero overhead)

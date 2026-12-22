@@ -1,5 +1,6 @@
 //! Capture, audit, snapshot, tracing, and developer-tool helpers for `PageJs`.
 
+use ferridriver_audits::PageAudits as _;
 use rquickjs::class::Class;
 use rquickjs::function::Opt;
 use rquickjs::{Ctx, IntoJs, Object, Value};
@@ -37,7 +38,7 @@ impl<'a> From<&'a ferridriver::accessibility::AccessibilityReport> for JsAccessi
   }
 }
 
-/// CamelCase wire projection of [`ferridriver::ferridriver_perf::Report`] so JS/TS
+/// CamelCase wire projection of [`ferridriver_perf::Report`] so JS/TS
 /// callers always observe `durationMs`, `eventCount`, `longTasks`,
 /// `mainThreadBreakdown`, and `bootupTime`.
 #[derive(serde::Serialize)]
@@ -46,20 +47,20 @@ pub(crate) struct JsPerformanceReport<'a> {
   pub url: &'a str,
   pub duration_ms: f64,
   pub event_count: usize,
-  pub metrics: &'a ferridriver::ferridriver_perf::Metrics,
+  pub metrics: &'a ferridriver_perf::Metrics,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub score: Option<&'a ferridriver::ferridriver_perf::PerformanceScore>,
+  pub score: Option<&'a ferridriver_perf::PerformanceScore>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub simulated: Option<&'a ferridriver::ferridriver_perf::SimulatedMetrics>,
-  pub long_tasks: &'a [ferridriver::ferridriver_perf::LongTask],
-  pub main_thread_breakdown: &'a [ferridriver::ferridriver_perf::MainThreadCategory],
-  pub bootup_time: &'a [ferridriver::ferridriver_perf::ScriptBootup],
-  pub insights: &'a [ferridriver::ferridriver_perf::insights::Insight],
-  pub requests: &'a [ferridriver::ferridriver_perf::RequestSummary],
+  pub simulated: Option<&'a ferridriver_perf::SimulatedMetrics>,
+  pub long_tasks: &'a [ferridriver_perf::LongTask],
+  pub main_thread_breakdown: &'a [ferridriver_perf::MainThreadCategory],
+  pub bootup_time: &'a [ferridriver_perf::ScriptBootup],
+  pub insights: &'a [ferridriver_perf::insights::Insight],
+  pub requests: &'a [ferridriver_perf::RequestSummary],
 }
 
-impl<'a> From<&'a ferridriver::ferridriver_perf::Report> for JsPerformanceReport<'a> {
-  fn from(report: &'a ferridriver::ferridriver_perf::Report) -> Self {
+impl<'a> From<&'a ferridriver_perf::Report> for JsPerformanceReport<'a> {
+  fn from(report: &'a ferridriver_perf::Report) -> Self {
     Self {
       url: &report.url,
       duration_ms: report.duration_ms,
@@ -76,16 +77,16 @@ impl<'a> From<&'a ferridriver::ferridriver_perf::Report> for JsPerformanceReport
   }
 }
 
-/// CamelCase wire projection of [`ferridriver::audit::UnifiedAuditReport`]
+/// CamelCase wire projection of [`ferridriver_audits::audit::UnifiedAuditReport`]
 /// including the computed `passedBudget` boolean and camelCase nested reports.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JsUnifiedAuditReport<'a> {
   url: &'a str,
-  preset: ferridriver::ferridriver_perf::ScoringPreset,
-  scores: ferridriver::audits::AuditScores,
+  preset: ferridriver_perf::ScoringPreset,
+  scores: ferridriver_audits::AuditScores,
   #[serde(skip_serializing_if = "Option::is_none")]
-  metrics: Option<&'a ferridriver::audits::AuditMetrics>,
+  metrics: Option<&'a ferridriver_audits::AuditMetrics>,
   #[serde(skip_serializing_if = "Option::is_none")]
   performance: Option<JsPerformanceReport<'a>>,
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -93,13 +94,13 @@ struct JsUnifiedAuditReport<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
   accessibility_error: Option<&'a str>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  page_quality: Option<&'a ferridriver::audits::PageQualityReport>,
-  budget_violations: &'a [ferridriver::audits::BudgetViolation],
+  page_quality: Option<&'a ferridriver_audits::PageQualityReport>,
+  budget_violations: &'a [ferridriver_audits::BudgetViolation],
   passed_budget: bool,
 }
 
-impl<'a> From<&'a ferridriver::audit::UnifiedAuditReport> for JsUnifiedAuditReport<'a> {
-  fn from(report: &'a ferridriver::audit::UnifiedAuditReport) -> Self {
+impl<'a> From<&'a ferridriver_audits::audit::UnifiedAuditReport> for JsUnifiedAuditReport<'a> {
+  fn from(report: &'a ferridriver_audits::audit::UnifiedAuditReport) -> Self {
     Self {
       url: &report.url,
       preset: report.preset,

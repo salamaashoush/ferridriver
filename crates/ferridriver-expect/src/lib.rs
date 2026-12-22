@@ -11,6 +11,8 @@ pub mod api_response;
 pub mod builder;
 pub mod locator;
 pub mod page;
+#[cfg(feature = "audit")]
+mod page_audit;
 pub mod poll;
 mod web;
 

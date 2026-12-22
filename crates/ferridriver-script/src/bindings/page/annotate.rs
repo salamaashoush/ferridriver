@@ -6,9 +6,10 @@
 //! - `page.annotations(): Promise<AnnotationBatch[]>`
 //! - `page.verifyAnnotations(batchOrId, options?): Promise<VerifyReport>`
 
+use ferridriver_annotate::PageAnnotations as _;
 use std::path::{Path, PathBuf};
 
-use ferridriver::annotate::{AnnotateOptions, AnnotateSupport, AnnotationBatch, VerifyOptions};
+use ferridriver_annotate::{AnnotateOptions, AnnotateSupport, AnnotationBatch, MessageRole, PinStatus, VerifyOptions};
 use rquickjs::function::Opt;
 use rquickjs::{Ctx, Value};
 
@@ -166,7 +167,7 @@ impl PageJs {
     options: Opt<Value<'js>>,
   ) -> rquickjs::Result<Value<'js>> {
     let opts = parse_annotate_options(ctx, options)?;
-    let batch = self.inner.annotate(opts).await.into_js_with(ctx)?;
+    let batch = Box::pin(self.inner.annotate(opts)).await.into_js_with(ctx)?;
     serde_to_js(ctx, &batch)
   }
 
@@ -176,7 +177,9 @@ impl PageJs {
     options: Opt<Value<'js>>,
   ) -> rquickjs::Result<()> {
     let opts = parse_annotate_options(ctx, options)?;
-    self.inner.enable_annotations(opts, None, None).await.into_js_with(ctx)
+    Box::pin(self.inner.enable_annotations(opts, None, None))
+      .await
+      .into_js_with(ctx)
   }
 
   pub(super) async fn disable_annotations_impl(&self) {
@@ -186,6 +189,35 @@ impl PageJs {
   pub(super) async fn annotations_impl<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
     let batches = self.inner.annotations().await;
     serde_to_js(ctx, &batches)
+  }
+
+  pub(super) async fn answer_annotation_impl<'js>(
+    &self,
+    ctx: &Ctx<'js>,
+    batch_id: &str,
+    pin: &str,
+    message: &str,
+    options: Opt<Value<'js>>,
+  ) -> rquickjs::Result<Value<'js>> {
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+    struct AnswerOptions {
+      status: Option<PinStatus>,
+    }
+    let options = match options.into_inner() {
+      Some(v) if !v.is_undefined() && !v.is_null() => serde_from_js::<AnswerOptions>(ctx, v)?,
+      _ => AnswerOptions::default(),
+    };
+    let store = self.inner.annotation_store().await;
+    let pin = store
+      .post_message(batch_id, pin, MessageRole::Agent, message, None, options.status)
+      .into_js_with(ctx)?;
+    serde_to_js(ctx, &pin)
+  }
+
+  pub(super) async fn annotation_replies_impl<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    let replies = self.inner.annotation_store().await.take_replies();
+    serde_to_js(ctx, &replies)
   }
 
   pub(super) async fn verify_annotations_impl<'js>(
@@ -214,7 +246,7 @@ impl PageJs {
 mod tests {
   use std::path::PathBuf;
 
-  use ferridriver::annotate::{
+  use ferridriver_annotate::{
     AnnotateSupport, Annotation, AnnotationBatch, AnnotationBatchState, AnnotationIntent, AnnotationKind,
     GeometryDelta, GraduatedCheck, GuardrailReport, PinTarget, PinVerifyResult, PinVerifyStatus, StyleDelta,
     VerifyReport, ViewportRect,
@@ -272,7 +304,16 @@ mod tests {
         css: None,
         causal: None,
         setup_steps: Vec::new(),
+        page_url: None,
         drop_crop_artifact: None,
+        before_clean_path: None,
+        baseline: None,
+        related: Vec::new(),
+        edits: Vec::new(),
+        proposed_image_uri: None,
+        strokes: Vec::new(),
+        status: ferridriver_annotate::PinStatus::default(),
+        thread: Vec::new(),
         created_at_ms: 1_700_000_000_000,
       }],
       before_clean_path,
@@ -422,6 +463,9 @@ mod tests {
           pin_id: "pin_1".into(),
           number: 1,
           status: PinVerifyStatus::Verified,
+          relocated: true,
+          changed: Some(true),
+          healthy: true,
           matched_by: Some("exact_selector".into()),
           geometry_delta: Some(GeometryDelta {
             before: ViewportRect {
@@ -447,6 +491,8 @@ mod tests {
             after: "4px".into(),
           }],
           pixel_diff_percent: Some(3.25),
+          edits: Vec::new(),
+          related: Vec::new(),
           guardrails: GuardrailReport::default(),
         }],
         guardrails: GuardrailReport::default(),

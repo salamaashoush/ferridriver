@@ -1,4 +1,4 @@
-//! `ferridriver::audits::robots` against the package it is a port of.
+//! `ferridriver_audits::robots` against the package it is a port of.
 //!
 //! `is-crawlable` does not parse robots.txt itself. Lighthouse imports
 //! `robots-parser`, so agreeing with Lighthouse means agreeing with
@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use ferridriver::audits::robots::Robots;
+use ferridriver_audits::robots::Robots;
 use serde::Deserialize;
 
 #[derive(Deserialize)]

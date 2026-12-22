@@ -107,6 +107,9 @@ impl WsTransport {
     let mut command = tokio::process::Command::new(chromium_path);
     command.envs(env);
     command.arg(format!("--user-data-dir={}", user_data_dir.display()));
+    // A caller's own switch comes later on the command line and wins, so that is the
+    // profile Chrome writes its port into.
+    let profile = profile_switch(extra_flags).unwrap_or(user_data_dir);
     command.arg("--remote-debugging-port=0");
     for flag in extra_flags {
       command.arg(flag);
@@ -137,7 +140,7 @@ impl WsTransport {
     // Reading it below would then dial a dead endpoint and keep dialling it,
     // because the stale file never changes. Remove it before the launch so the
     // only file that can appear is the one this Chrome writes.
-    let port_file = user_data_dir.join("DevToolsActivePort");
+    let port_file = profile.join("DevToolsActivePort");
     let _ = std::fs::remove_file(&port_file);
 
     let mut child = crate::backend::process::spawn_exclusive(|| command.spawn())
@@ -150,6 +153,15 @@ impl WsTransport {
     let transport = Box::pin(Self::connect(&ws_url)).await?;
     Ok((transport, group))
   }
+}
+
+fn profile_switch(flags: &[String]) -> Option<&Path> {
+  flags
+    .iter()
+    .rev()
+    .find_map(|flag| flag.strip_prefix("--user-data-dir="))
+    .filter(|dir| !dir.is_empty())
+    .map(Path::new)
 }
 
 async fn discover_ws_url(

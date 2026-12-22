@@ -187,7 +187,7 @@ pub struct PageQualityOptions {
   pub include_not_applicable: Option<bool>,
 }
 
-impl TryFrom<PageQualityOptions> for ferridriver::audits::PageQualityOptions {
+impl TryFrom<PageQualityOptions> for ferridriver_audits::PageQualityOptions {
   type Error = Error;
 
   fn try_from(options: PageQualityOptions) -> Result<Self> {
@@ -196,8 +196,8 @@ impl TryFrom<PageQualityOptions> for ferridriver::audits::PageQualityOptions {
       .unwrap_or_default()
       .into_iter()
       .map(|raw| match raw.trim().to_ascii_lowercase().as_str() {
-        "seo" => Ok(ferridriver::audits::AuditCategory::Seo),
-        "best-practices" | "best_practices" | "bestpractices" => Ok(ferridriver::audits::AuditCategory::BestPractices),
+        "seo" => Ok(ferridriver_audits::AuditCategory::Seo),
+        "best-practices" | "best_practices" | "bestpractices" => Ok(ferridriver_audits::AuditCategory::BestPractices),
         _ => Err(Error::new(
           Status::InvalidArg,
           format!("categories entries must be 'seo' or 'best-practices', got {raw:?}"),
@@ -286,8 +286,8 @@ pub struct PageQualityReport {
   pub summary: PageQualitySummary,
 }
 
-impl From<ferridriver::audits::AuditItem> for PageAuditItem {
-  fn from(item: ferridriver::audits::AuditItem) -> Self {
+impl From<ferridriver_audits::AuditItem> for PageAuditItem {
+  fn from(item: ferridriver_audits::AuditItem) -> Self {
     Self {
       selector: item.selector,
       snippet: item.snippet,
@@ -296,13 +296,13 @@ impl From<ferridriver::audits::AuditItem> for PageAuditItem {
   }
 }
 
-impl From<ferridriver::audits::AuditResult> for PageAuditResult {
-  fn from(audit: ferridriver::audits::AuditResult) -> Self {
+impl From<ferridriver_audits::AuditResult> for PageAuditResult {
+  fn from(audit: ferridriver_audits::AuditResult) -> Self {
     Self {
       id: audit.id,
       category: match audit.category {
-        ferridriver::audits::AuditCategory::Seo => "seo".into(),
-        ferridriver::audits::AuditCategory::BestPractices => "best-practices".into(),
+        ferridriver_audits::AuditCategory::Seo => "seo".into(),
+        ferridriver_audits::AuditCategory::BestPractices => "best-practices".into(),
       },
       title: audit.title,
       passed: audit.passed,
@@ -310,9 +310,9 @@ impl From<ferridriver::audits::AuditResult> for PageAuditResult {
       items: audit.items.into_iter().map(Into::into).collect(),
       score: audit.score,
       score_display_mode: match audit.score_display_mode {
-        ferridriver::audits::ScoreDisplayMode::Binary => "binary".into(),
-        ferridriver::audits::ScoreDisplayMode::Informative => "informative".into(),
-        ferridriver::audits::ScoreDisplayMode::NotApplicable => "not-applicable".into(),
+        ferridriver_audits::ScoreDisplayMode::Binary => "binary".into(),
+        ferridriver_audits::ScoreDisplayMode::Informative => "informative".into(),
+        ferridriver_audits::ScoreDisplayMode::NotApplicable => "not-applicable".into(),
       },
       weight: audit.weight,
       help_url: audit.help_url,
@@ -321,7 +321,7 @@ impl From<ferridriver::audits::AuditResult> for PageAuditResult {
 }
 
 impl PageQualityReport {
-  pub(crate) fn from_core(report: ferridriver::audits::PageQualityReport, url: String) -> Self {
+  pub(crate) fn from_core(report: ferridriver_audits::PageQualityReport, url: String) -> Self {
     let to_u32 = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     Self {
       url,
@@ -341,8 +341,8 @@ impl PageQualityReport {
   }
 }
 
-impl From<ferridriver::audits::PageQualityReport> for PageQualityReport {
-  fn from(report: ferridriver::audits::PageQualityReport) -> Self {
+impl From<ferridriver_audits::PageQualityReport> for PageQualityReport {
+  fn from(report: ferridriver_audits::PageQualityReport) -> Self {
     Self::from_core(report, String::new())
   }
 }
@@ -359,11 +359,11 @@ impl From<ferridriver::audits::PageQualityReport> for PageQualityReport {
 #[napi]
 pub fn analyze_trace(json: String, preset: Option<String>) -> Result<serde_json::Value> {
   let scoring_preset = match preset {
-    None => ferridriver::ferridriver_perf::ScoringPreset::Mobile,
+    None => ferridriver_perf::ScoringPreset::Mobile,
     Some(raw) => match raw.trim() {
-      "" => ferridriver::ferridriver_perf::ScoringPreset::Mobile,
-      p if p.eq_ignore_ascii_case("mobile") => ferridriver::ferridriver_perf::ScoringPreset::Mobile,
-      p if p.eq_ignore_ascii_case("desktop") => ferridriver::ferridriver_perf::ScoringPreset::Desktop,
+      "" => ferridriver_perf::ScoringPreset::Mobile,
+      p if p.eq_ignore_ascii_case("mobile") => ferridriver_perf::ScoringPreset::Mobile,
+      p if p.eq_ignore_ascii_case("desktop") => ferridriver_perf::ScoringPreset::Desktop,
       other => {
         return Err(Error::new(
           Status::InvalidArg,
@@ -372,13 +372,13 @@ pub fn analyze_trace(json: String, preset: Option<String>) -> Result<serde_json:
       },
     },
   };
-  let opts = ferridriver::ferridriver_perf::AnalyzeOptions {
+  let opts = ferridriver_perf::AnalyzeOptions {
     preset: scoring_preset,
     coverage: None,
     ..Default::default()
   };
   let bytes = json.into_bytes();
-  let report = ferridriver::ferridriver_perf::analyze_json_with_options(&bytes, &opts)
+  let report = ferridriver_perf::analyze_json_with_options(&bytes, &opts)
     .map_err(|e| Error::new(Status::InvalidArg, format!("failed to analyze trace: {e}")))?;
   serde_json::to_value(&report).map_err(|e| Error::from_reason(format!("failed to serialize performance report: {e}")))
 }
@@ -422,14 +422,14 @@ mod tests {
       categories: Some(vec!["seo".into(), "best-practices".into()]),
       include_not_applicable: Some(false),
     };
-    let core: ferridriver::audits::PageQualityOptions = opts.try_into().unwrap();
+    let core: ferridriver_audits::PageQualityOptions = opts.try_into().unwrap();
     assert_eq!(core.only, vec!["document-title"]);
     assert_eq!(core.exclude, vec!["robots-txt"]);
     assert_eq!(
       core.categories,
       vec![
-        ferridriver::audits::AuditCategory::Seo,
-        ferridriver::audits::AuditCategory::BestPractices,
+        ferridriver_audits::AuditCategory::Seo,
+        ferridriver_audits::AuditCategory::BestPractices,
       ]
     );
     assert!(!core.include_not_applicable);
@@ -438,16 +438,16 @@ mod tests {
       categories: Some(vec!["unknown".into()]),
       ..Default::default()
     };
-    let err = ferridriver::audits::PageQualityOptions::try_from(bad).unwrap_err();
+    let err = ferridriver_audits::PageQualityOptions::try_from(bad).unwrap_err();
     assert_eq!(err.status, Status::InvalidArg);
 
-    let core_report = ferridriver::audits::run_with_options(
-      &ferridriver::audits::Artifacts {
+    let core_report = ferridriver_audits::run_with_options(
+      &ferridriver_audits::Artifacts {
         url: "https://example.com".into(),
         document_title: "Example".into(),
         ..Default::default()
       },
-      &ferridriver::audits::PageQualityOptions::default(),
+      &ferridriver_audits::PageQualityOptions::default(),
     );
     let napi_report = PageQualityReport::from_core(core_report, "https://example.com".into());
     assert_eq!(napi_report.url, "https://example.com");

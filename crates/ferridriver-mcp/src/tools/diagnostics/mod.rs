@@ -7,7 +7,7 @@ mod heap;
 mod logs;
 mod trace;
 
-pub(crate) use annotations::{format_annotation_batch_for_mcp, strip_host_paths_from_batch};
+pub(crate) use annotations::{format_annotation_batch_for_mcp, format_annotation_reply, strip_host_paths_from_batch};
 
 use crate::server::McpServer;
 use rmcp::{
@@ -96,8 +96,8 @@ mod tests {
   use std::sync::Arc;
 
   use ferridriver::backend::BackendKind;
-  use ferridriver::heap::HeapSnapshot;
   use ferridriver::state::ConnectMode;
+  use ferridriver_audits::heap::HeapSnapshot;
   use rmcp::model::GetPromptRequestParams;
   use serde_json::json;
 

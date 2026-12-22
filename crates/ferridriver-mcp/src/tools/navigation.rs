@@ -2,6 +2,7 @@ use crate::params::{ConnectParams, NavigateParams, PageAction, PageParams};
 use crate::server::{McpServer, sess};
 use ferridriver::options::BrowserKind;
 use ferridriver::state::LaunchInstanceRequest;
+use ferridriver_annotate::PageAnnotations as _;
 use rmcp::{ErrorData, handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_router};
 use rustc_hash::FxHashMap;
 use std::fmt::Write;

@@ -15,6 +15,7 @@ workspace = true
 
 [features]
 default = []
+audit = ["ferridriver-expect/audit"]
 watch-ui = ["dep:ratatui", "dep:crossterm", "dep:notify", "dep:notify-debouncer-mini"]
 ui-server = [
   "dep:ferridriver-viewer",

@@ -1,7 +1,7 @@
 //! `HeapSnapshotJs`: `QuickJS` binding for a captured V8 heap.
 //!
 //! Returned by `page.takeHeapSnapshot()`. A thin delegation to
-//! [`ferridriver::heap::HeapSnapshot`]; every question is answered in
+//! [`ferridriver_audits::heap::HeapSnapshot`]; every question is answered in
 //! Rust, and every result crosses as its serde shape rather than being
 //! rebuilt here.
 //!
@@ -21,22 +21,22 @@ const DEFAULT_SUMMARY_TOP_CLASSES: usize = 10;
 #[rquickjs::class(rename = "HeapSnapshot")]
 pub struct HeapSnapshotJs {
   #[qjs(skip_trace)]
-  inner: Arc<RwLock<ferridriver::heap::HeapSnapshot>>,
+  inner: Arc<RwLock<ferridriver_audits::heap::HeapSnapshot>>,
 }
 
 impl HeapSnapshotJs {
   #[must_use]
-  pub fn new(inner: ferridriver::heap::HeapSnapshot) -> Self {
+  pub fn new(inner: ferridriver_audits::heap::HeapSnapshot) -> Self {
     Self {
       inner: Arc::new(RwLock::new(inner)),
     }
   }
 
-  fn read(&self) -> RwLockReadGuard<'_, ferridriver::heap::HeapSnapshot> {
+  fn read(&self) -> RwLockReadGuard<'_, ferridriver_audits::heap::HeapSnapshot> {
     self.inner.read().unwrap_or_else(std::sync::PoisonError::into_inner)
   }
 
-  fn write(&self) -> RwLockWriteGuard<'_, ferridriver::heap::HeapSnapshot> {
+  fn write(&self) -> RwLockWriteGuard<'_, ferridriver_audits::heap::HeapSnapshot> {
     self.inner.write().unwrap_or_else(std::sync::PoisonError::into_inner)
   }
 }
@@ -94,9 +94,9 @@ impl HeapSnapshotJs {
       _ => JsHeapParseOptions::default(),
     };
     let snapshot = if parsed.compact.unwrap_or(false) {
-      ferridriver::heap::HeapSnapshot::parse_compact(&json)
+      ferridriver_audits::heap::HeapSnapshot::parse_compact(&json)
     } else {
-      ferridriver::heap::HeapSnapshot::parse(json)
+      ferridriver_audits::heap::HeapSnapshot::parse(json)
     }
     .into_js_with(&ctx)?;
     Ok(Self::new(snapshot))
@@ -112,7 +112,7 @@ impl HeapSnapshotJs {
   #[qjs(static, rename = "fromFile")]
   pub async fn from_file(ctx: Ctx<'_>, path: String) -> rquickjs::Result<Self> {
     crate::bindings::convert::readable(&ctx, std::path::Path::new(&path))?;
-    let snapshot = ferridriver::heap::HeapSnapshot::from_file(&path)
+    let snapshot = ferridriver_audits::heap::HeapSnapshot::from_file(&path)
       .await
       .into_js_with(&ctx)?;
     Ok(Self::new(snapshot))
@@ -411,9 +411,9 @@ impl HeapSnapshotJs {
     ctx: Ctx<'js>,
     options: Opt<Value<'js>>,
   ) -> rquickjs::Result<Value<'js>> {
-    let parsed: ferridriver::heap::ObjectQuery = match options.into_inner() {
+    let parsed: ferridriver_audits::heap::ObjectQuery = match options.into_inner() {
       Some(value) if !value.is_undefined() && !value.is_null() => serde_from_js(&ctx, value)?,
-      _ => ferridriver::heap::ObjectQuery::default(),
+      _ => ferridriver_audits::heap::ObjectQuery::default(),
     };
     let found = self.read().query(&parsed).into_js_with(&ctx)?;
     serde_to_js(&ctx, &found)
@@ -475,9 +475,9 @@ impl HeapSnapshotJs {
     before: rquickjs::class::Class<'js, Self>,
     options: Opt<Value<'js>>,
   ) -> rquickjs::Result<Value<'js>> {
-    let opts: ferridriver::heap::LeakOptions = match options.into_inner() {
+    let opts: ferridriver_audits::heap::LeakOptions = match options.into_inner() {
       Some(value) if !value.is_undefined() && !value.is_null() => serde_from_js(&ctx, value)?,
-      _ => ferridriver::heap::LeakOptions::default(),
+      _ => ferridriver_audits::heap::LeakOptions::default(),
     };
     let before_arc = Arc::clone(&before.borrow().inner);
     let report = if Arc::ptr_eq(&self.inner, &before_arc) {
@@ -522,14 +522,17 @@ impl HeapSnapshotJs {
 /// `{ filterName?, objectId? }` into the typed filter, through the
 /// core's own parser so this and the NAPI binding cannot disagree about
 /// an unknown name.
-fn parse_filter<'js>(ctx: &Ctx<'js>, options: Opt<Value<'js>>) -> rquickjs::Result<ferridriver::heap::NodeFilter> {
+fn parse_filter<'js>(
+  ctx: &Ctx<'js>,
+  options: Opt<Value<'js>>,
+) -> rquickjs::Result<ferridriver_audits::heap::NodeFilter> {
   let parsed: JsNodeFilter = match options.into_inner() {
     Some(value) if !value.is_undefined() && !value.is_null() => serde_from_js(ctx, value)?,
     _ => JsNodeFilter::default(),
   };
-  ferridriver::heap::NodeFilter::parse(parsed.filter_name.as_deref(), parsed.object_id.map(node_id_of)).map_err(|e| {
-    crate::bindings::convert::ferri_throw(ctx, &ferridriver::FerriError::invalid_argument("filter", e.to_string()))
-  })
+  ferridriver_audits::heap::NodeFilter::parse(parsed.filter_name.as_deref(), parsed.object_id.map(node_id_of)).map_err(
+    |e| crate::bindings::convert::ferri_throw(ctx, &ferridriver::FerriError::invalid_argument("filter", e.to_string())),
+  )
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -562,7 +565,7 @@ struct JsPathLimits {
   siblings: Option<u32>,
 }
 
-impl From<JsPathLimits> for ferridriver::heap::PathLimits {
+impl From<JsPathLimits> for ferridriver_audits::heap::PathLimits {
   fn from(limits: JsPathLimits) -> Self {
     let defaults = Self::default();
     Self {
