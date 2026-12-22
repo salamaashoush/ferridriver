@@ -42,12 +42,19 @@ pub const UTILITY_WORLD_NAME: &str = "__playwright_utility_world__";
 /// opens context-menu tracking that, with no active UI to dismiss it,
 /// stays pending and swallows every subsequent synthetic mouse event — so
 /// any action after a right-click silently does nothing. Cancelling the
-/// default in a capture-phase listener clears that state while still
-/// letting the page's own `contextmenu` handlers run (`preventDefault`
-/// does not stop propagation), matching the headless `Chromium` backend
-/// where a synthetic right-click never raises an OS menu.
-const CONTEXT_MENU_SUPPRESSOR: &str =
-  "window.addEventListener('contextmenu', function(e){ e.preventDefault(); }, true)";
+/// default clears that state. Only a trusted event opens the menu, and what
+/// the page reads of it stays the page's own doing: `defaultPrevented` says
+/// whether *it* cancelled the event.
+const CONTEXT_MENU_SUPPRESSOR: &str = "window.addEventListener('contextmenu', event => {
+  if (!event.isTrusted) return;
+  event.preventDefault();
+  let prevented = false;
+  Object.defineProperties(event, {
+    preventDefault: { value: () => { prevented = true; } },
+    defaultPrevented: { get: () => prevented },
+    returnValue: { get: () => !prevented, set: value => { prevented ||= !value; } },
+  });
+}, true)";
 
 /// Document-start shim for the API surface the Playwright `WebKit` build is
 /// missing next to Safari, mirroring `wkPage.ts::_calculateBootstrapScript`.
