@@ -375,6 +375,16 @@ pub struct PinTarget {
   pub region_children: Vec<String>,
 }
 
+/// Optional author attribution for collaborative or multi-user annotation surfaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotationAuthor {
+  pub id: String,
+  pub name: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub color: Option<String>,
+}
+
 /// A single human-placed visual annotation pin.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -390,6 +400,9 @@ pub struct Annotation {
   /// Whether the note was verified to originate from an isolated-world `isTrusted` input.
   #[serde(default)]
   pub trusted_human_input: bool,
+  /// Optional author attribution (e.g., remote collaborator identity).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub author: Option<AnnotationAuthor>,
   pub target: PinTarget,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub source: Option<SourceProvenance>,
@@ -666,4 +679,195 @@ pub struct AnnotateEventDescriptor {
   pub port: u16,
   pub token: String,
   pub started_at_ms: u64,
+}
+
+/// Surface-agnostic input payload for staging or one-shot submitting an annotation pin.
+///
+/// Remote viewers (canvas/WebRTC/Wayland) and SDK callers can pass just `(client_x, client_y)`
+/// or `rect` plus `note`; `ferridriver` resolves the target DOM element, bounding box, and
+/// 3-tier provenance purely over CDP.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinInput {
+  /// Optional caller-supplied pin ID (auto-generated when `None` or empty).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub pin_id: Option<String>,
+  /// Pin selection kind (`element`, `region`, or `text_selection`).
+  #[serde(default)]
+  pub kind: AnnotationKind,
+  /// Lightweight developer intent tag (`fix`, `layout`, `copy`, `bug`, `question`).
+  #[serde(default)]
+  pub intent: AnnotationIntent,
+  /// Human-typed annotation instruction / note.
+  #[serde(default)]
+  pub note: String,
+  /// Viewport CSS X coordinate for pure-CDP hit-testing.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub client_x: Option<f64>,
+  /// Viewport CSS Y coordinate for pure-CDP hit-testing.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub client_y: Option<f64>,
+  /// Explicit CSS viewport bounding rectangle (required for `AnnotationKind::Region`,
+  /// optional fallback for `Element`/`TextSelection`).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub rect: Option<ViewportRect>,
+  /// Highlighted text excerpt for `AnnotationKind::TextSelection`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub selected_text: Option<String>,
+  /// Optional pre-populated target hint (e.g., from an in-page HUD); pure-CDP resolution
+  /// fills any missing fields.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub target_hint: Option<PinTarget>,
+  /// Optional CSS class hints from the calling surface.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub classes: Vec<String>,
+  /// Optional `Alt`-passthrough setup steps recorded before dropping this pin.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub setup_steps: Vec<SetupStep>,
+  /// Whether this pin originated from trusted human input (defaults to `true`).
+  #[serde(default = "default_true")]
+  pub trusted_human_input: bool,
+  /// Optional author attribution.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub author: Option<AnnotationAuthor>,
+  /// Optional creation timestamp in Unix epoch milliseconds (defaults to current time).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub created_at_ms: Option<u64>,
+}
+
+impl Default for PinInput {
+  fn default() -> Self {
+    Self {
+      pin_id: None,
+      kind: AnnotationKind::default(),
+      intent: AnnotationIntent::default(),
+      note: String::new(),
+      client_x: None,
+      client_y: None,
+      rect: None,
+      selected_text: None,
+      target_hint: None,
+      classes: Vec::new(),
+      setup_steps: Vec::new(),
+      trusted_human_input: true,
+      author: None,
+      created_at_ms: None,
+    }
+  }
+}
+
+/// Incremental patch applied to an already-staged annotation pin.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinPatch {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub intent: Option<AnnotationIntent>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub note: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub rect: Option<ViewportRect>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub selected_text: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub tag: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub test_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub inner_text: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub outer_html: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub is_fixed: Option<bool>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub exact_selector: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub author: Option<AnnotationAuthor>,
+}
+
+/// Lightweight pure-CDP hover/point inspection result for remote or headless
+/// annotation surfaces (zero `Debugger` activation, zero HUD DOM).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PointInspectResult {
+  pub tag: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub test_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub exact_selector: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub role: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub accessible_name: Option<String>,
+  pub rect: ViewportRect,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub is_fixed: bool,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub frame_path: Vec<String>,
+}
+
+/// Surface-facing view of a currently staged (unsubmitted) annotation pin.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedPinView {
+  pub pin_id: String,
+  pub number: u32,
+  pub kind: AnnotationKind,
+  pub intent: AnnotationIntent,
+  pub note: String,
+  pub rect: ViewportRect,
+  pub tag: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub exact_selector: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub preview_label: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub author: Option<AnnotationAuthor>,
+  pub created_at_ms: u64,
+}
+
+/// Broadcast lifecycle and state-sync events emitted by [`super::hub::AnnotationHub`]
+/// to all attached annotation surfaces (local HUD, remote canvas/WebRTC/Wayland viewers, SDKs).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AnnotationHubEvent {
+  Snapshot {
+    active_prompt: Option<String>,
+    staged: Vec<StagedPinView>,
+    pending_batches: usize,
+  },
+  CollectRequested {
+    prompt: Option<String>,
+    timeout_ms: u64,
+  },
+  CollectEnded,
+  PinStaged {
+    pin: StagedPinView,
+  },
+  PinPreviewReady {
+    pin_id: String,
+    preview_label: String,
+  },
+  PinUpdated {
+    pin: StagedPinView,
+  },
+  PinDeleted {
+    pin_id: String,
+  },
+  BatchFinalized {
+    batch_id: String,
+    pin_count: usize,
+    url: String,
+  },
+  BatchVerified {
+    batch_id: String,
+    passed: bool,
+    summary: String,
+  },
+  Toast {
+    message: String,
+  },
 }

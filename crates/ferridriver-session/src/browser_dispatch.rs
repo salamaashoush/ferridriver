@@ -25,10 +25,11 @@ use crate::dispatch::{Dispatcher, EventSink, ScriptHost};
 use crate::drive::{Recordings, Selections};
 use crate::pacer::Screencasts;
 use crate::protocol::{
-  CHROME_VERB, Command, EMULATION_SET_VERB, EVIDENCE_SUBSCRIBE_VERB, INPUT_VERB, PAGE_SELECT_VERB,
-  PICKER_HIT_TEST_VERB, PICKER_SELECT_VERB, RECORDER_ASSERT_VERB, RECORDER_MODE_VERB, RECORDER_NAVIGATE_VERB,
-  RECORDER_SECRET_VERB, RECORDER_START_VERB, RECORDER_STOP_VERB, RUN_VERB, Response, SCREENCAST_ACK_VERB,
-  SCREENCAST_RESIZE_VERB, SCREENCAST_VERB, ScriptRequest,
+  ANNOTATE_CLEAR_VERB, ANNOTATE_INSPECT_VERB, ANNOTATE_PIN_DELETE_VERB, ANNOTATE_PIN_UPDATE_VERB, ANNOTATE_PIN_VERB,
+  ANNOTATE_SUBMIT_VERB, ANNOTATE_VERIFY_VERB, CHROME_VERB, Command, EMULATION_SET_VERB, EVIDENCE_SUBSCRIBE_VERB,
+  INPUT_VERB, PAGE_SELECT_VERB, PICKER_HIT_TEST_VERB, PICKER_SELECT_VERB, RECORDER_ASSERT_VERB, RECORDER_MODE_VERB,
+  RECORDER_NAVIGATE_VERB, RECORDER_SECRET_VERB, RECORDER_START_VERB, RECORDER_STOP_VERB, RUN_VERB, Response,
+  SCREENCAST_ACK_VERB, SCREENCAST_RESIZE_VERB, SCREENCAST_VERB, ScriptRequest,
 };
 
 /// Runs session commands against a live browser.
@@ -182,6 +183,45 @@ impl BrowserDispatcher {
         let result = self.recordings.navigate(&self.browser, context, args).await;
         json(result.and_then(|a| to_json(&a)))
       },
+      _ => return self.dispatch_annotate(id, context, verb, args).await,
+    };
+    Some(response)
+  }
+
+  async fn dispatch_annotate(&self, id: u64, context: &str, verb: &str, args: serde_json::Value) -> Option<Response> {
+    let json = |value: std::result::Result<serde_json::Value, String>| match value {
+      Ok(value) => Response::ok_json(id, &value),
+      Err(error) => Response::err(id, error),
+    };
+    let response = match verb {
+      ANNOTATE_INSPECT_VERB => {
+        let result = crate::annotate::inspect(&self.browser, context, args).await;
+        json(result.and_then(|r| to_json(&r)))
+      },
+      ANNOTATE_PIN_VERB => {
+        let result = Box::pin(crate::annotate::pin(&self.browser, context, args)).await;
+        json(result.and_then(|r| to_json(&r)))
+      },
+      ANNOTATE_PIN_UPDATE_VERB => {
+        let result = crate::annotate::pin_update(&self.browser, context, args).await;
+        json(result.and_then(|r| to_json(&r)))
+      },
+      ANNOTATE_PIN_DELETE_VERB => {
+        let result = crate::annotate::pin_delete(&self.browser, context, args).await;
+        json(result.and_then(|r| to_json(&r)))
+      },
+      ANNOTATE_CLEAR_VERB => {
+        let result = crate::annotate::clear(&self.browser, context, args).await;
+        json(result.and_then(|r| to_json(&r)))
+      },
+      ANNOTATE_SUBMIT_VERB => {
+        let result = Box::pin(crate::annotate::submit(&self.browser, context, args)).await;
+        json(result.and_then(|r| to_json(&r)))
+      },
+      ANNOTATE_VERIFY_VERB => {
+        let result = Box::pin(crate::annotate::verify(&self.browser, context, args)).await;
+        json(result.and_then(|r| to_json(&r)))
+      },
       _ => return None,
     };
     Some(response)
@@ -249,6 +289,13 @@ impl Dispatcher for BrowserDispatcher {
       RECORDER_ASSERT_VERB,
       RECORDER_SECRET_VERB,
       RECORDER_NAVIGATE_VERB,
+      ANNOTATE_INSPECT_VERB,
+      ANNOTATE_PIN_VERB,
+      ANNOTATE_PIN_UPDATE_VERB,
+      ANNOTATE_PIN_DELETE_VERB,
+      ANNOTATE_CLEAR_VERB,
+      ANNOTATE_SUBMIT_VERB,
+      ANNOTATE_VERIFY_VERB,
     ]
   }
 }

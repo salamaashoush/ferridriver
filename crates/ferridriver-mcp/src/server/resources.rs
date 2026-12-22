@@ -314,7 +314,12 @@ impl McpServer {
   /// per-session [`ferridriver::annotate::AnnotationStore`] with zero browser launch.
   fn read_annotations_resource(&self, context_name: &str, uri: &str) -> ReadResourceResult {
     let store = self.annotation_store(context_name);
-    let batches = store.list();
+    let mut batches = store.list();
+    if self.config.remote_artifacts() {
+      for batch in &mut batches {
+        crate::tools::diagnostics::strip_host_paths_from_batch(batch);
+      }
+    }
     let mut payload = serde_json::json!({
       "session": context_name,
       "pendingCount": store.pending_count(),

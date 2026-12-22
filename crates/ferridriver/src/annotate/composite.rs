@@ -961,6 +961,7 @@ mod tests {
       intent,
       note: "Adjust spacing".to_string(),
       trusted_human_input: true,
+      author: None,
       target: PinTarget {
         tag: "button".to_string(),
         rect,

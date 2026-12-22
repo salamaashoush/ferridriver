@@ -7,7 +7,7 @@ mod heap;
 mod logs;
 mod trace;
 
-pub(crate) use annotations::format_annotation_batch_for_mcp;
+pub(crate) use annotations::{format_annotation_batch_for_mcp, strip_host_paths_from_batch};
 
 use crate::server::McpServer;
 use rmcp::{
@@ -152,19 +152,49 @@ mod tests {
     assert!(!opted_out.annotate_enabled());
 
     // `McpConfig` & `FerridriverConfig` default `annotate` to `!strict_sandbox()`,
-    // while honouring explicit `annotate = Some(false)` / `Some(true)`.
+    // while honouring explicit `annotate = Some(false)` / `Some(true)` and `annotate_mode`.
     let mut mcp_cfg = crate::config::McpConfig::default();
     assert!(crate::server::McpServerConfig::annotate(&mcp_cfg));
+    assert_eq!(
+      crate::server::McpServerConfig::annotation_mode(&mcp_cfg),
+      crate::server::AnnotationMode::Local
+    );
     mcp_cfg.sandbox = Some(crate::config::SandboxProfile::Strict);
     assert!(!crate::server::McpServerConfig::annotate(&mcp_cfg));
+    assert_eq!(
+      crate::server::McpServerConfig::annotation_mode(&mcp_cfg),
+      crate::server::AnnotationMode::Disabled
+    );
+    mcp_cfg.annotate = Some(true);
+    assert_eq!(
+      crate::server::McpServerConfig::annotation_mode(&mcp_cfg),
+      crate::server::AnnotationMode::Remote
+    );
+    mcp_cfg.annotate_mode = Some(crate::server::AnnotationMode::Hybrid);
+    assert_eq!(
+      crate::server::McpServerConfig::annotation_mode(&mcp_cfg),
+      crate::server::AnnotationMode::Hybrid
+    );
+    mcp_cfg.annotate_mode = None;
     mcp_cfg.sandbox = Some(crate::config::SandboxProfile::Standard);
     mcp_cfg.annotate = Some(false);
     assert!(!crate::server::McpServerConfig::annotate(&mcp_cfg));
+    assert_eq!(
+      crate::server::McpServerConfig::annotation_mode(&mcp_cfg),
+      crate::server::AnnotationMode::Disabled
+    );
 
     let mut full_cfg = ferridriver_config::FerridriverConfig::default();
     assert!(crate::server::McpServerConfig::annotate(&full_cfg));
     full_cfg.mcp.sandbox = Some(crate::config::SandboxProfile::Strict);
     assert!(!crate::server::McpServerConfig::annotate(&full_cfg));
+    full_cfg.mcp.annotate_mode = Some(crate::server::AnnotationMode::Remote);
+    assert!(crate::server::McpServerConfig::annotate(&full_cfg));
+    assert_eq!(
+      crate::server::McpServerConfig::annotation_mode(&full_cfg),
+      crate::server::AnnotationMode::Remote
+    );
+    full_cfg.mcp.annotate_mode = None;
     full_cfg.mcp.sandbox = Some(crate::config::SandboxProfile::Standard);
     full_cfg.mcp.annotate = Some(false);
     assert!(!crate::server::McpServerConfig::annotate(&full_cfg));

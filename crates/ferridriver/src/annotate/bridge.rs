@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use ferridriver_cdp_proto::dom::{DescribeNode, GetBoxModel, GetNodeForLocation};
+use ferridriver_cdp_proto::dom::DescribeNode;
 use ferridriver_cdp_proto::page::{
   AddScriptToEvaluateOnNewDocument, CreateIsolatedWorld, RemoveScriptToEvaluateOnNewDocument,
 };
@@ -17,6 +17,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
+use super::location::{ResolvedPinNode, page_for_pin_session, resolve_via_location};
 use super::types::{AnnotateSupport, AnnotationIntent, AnnotationKind, SetupStep, ViewportRect};
 use crate::backend::AnyPage;
 use crate::backend::cdp::{ANNOTATE_WORLD, CdpPage};
@@ -27,8 +28,6 @@ pub(crate) const ANNOTATE_BINDING: &str = "__fd_annotate_emit__";
 
 /// Standalone minified isolated-world HUD bundle (`dist/annotate-hud.min.js`).
 pub(crate) const ANNOTATE_HUD_JS: &str = include_str!("../injected/dist/annotate-hud.min.js");
-
-const MAX_IFRAME_PIERCE_DEPTH: usize = 8;
 
 const WATCHED_EVENTS: &[&str] = &[
   "Runtime.bindingCalled",
@@ -54,7 +53,7 @@ impl AnnotateSupport {
 pub(crate) enum HudMode {
   /// Mode A: blocking human annotation collection ("Send to Agent").
   Collect,
-  /// Mode B: persistent background annotation queue ("Queue", `Alt+Shift+A`).
+  /// Mode B: persistent background annotation HUD ("Send to Agent", `Alt+Shift+A`).
   Enable,
   /// Minimized / inactive (no event interception).
   Idle,
@@ -165,7 +164,7 @@ pub(crate) struct RawPinUpdate {
   pub execution_context_id: i64,
 }
 
-/// Submitted batch payload emitted when the user clicks "Send to Agent" or "Queue".
+/// Submitted batch payload emitted when the user clicks "Send to Agent".
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RawBatchSubmit {
@@ -211,6 +210,7 @@ pub(crate) enum HudCmd {
   ShowToast {
     message: String,
   },
+  SetAgentStatus(serde_json::Value),
   UpdatePinPreview {
     pin_id: String,
     label: String,
@@ -218,23 +218,6 @@ pub(crate) enum HudCmd {
   },
   Deactivate,
   Shutdown,
-}
-
-/// Resolved CDP target node for a dropped pin (supporting closed Shadow DOM and OOPIFs).
-#[derive(Clone)]
-#[expect(
-  dead_code,
-  reason = "page and frame_id carry OOPIF renderer ownership metadata alongside backend_node_id"
-)]
-pub(crate) struct ResolvedPinNode {
-  /// The `CdpPage` (main page or OOPIF renderer page) owning this node.
-  pub page: CdpPage,
-  /// CDP `DOM.BackendNodeId` for Tier-1/Tier-2/Tier-3 provenance resolution.
-  pub backend_node_id: i64,
-  /// Frame ID reported by `DOM.getNodeForLocation` or `DOM.describeNode`.
-  pub frame_id: Option<String>,
-  /// Frame selector chain when piercing through nested iframes.
-  pub frame_path: Vec<String>,
 }
 
 /// Synchronous RAII guard that disarms the annotation HUD if a Mode A `collect`
@@ -331,6 +314,12 @@ impl AnnotateHudHandle {
     let _ = self.cmd_tx.send(HudCmd::ShowToast {
       message: message.into(),
     });
+  }
+
+  /// Push a two-way agent lifecycle status update (`sending`, `sent`, `working`,
+  /// `verified`, `regressed`, `error`) to the HUD controller.
+  pub(crate) fn set_agent_status(&self, payload: serde_json::Value) {
+    let _ = self.cmd_tx.send(HudCmd::SetAgentStatus(payload));
   }
 
   /// Update a pin badge's resolved preview label (e.g., `CheckoutButton.tsx:42`).
@@ -593,6 +582,15 @@ impl AnnotateController {
       HudCmd::ShowToast { message } => {
         if let Ok(lit) = serde_json::to_string(&message) {
           let expr = format!("globalThis.__fdAnnotateCtrl && globalThis.__fdAnnotateCtrl.showToast({lit})");
+          self.eval_in_all_worlds(&expr).await;
+        }
+        false
+      },
+      HudCmd::SetAgentStatus(payload) => {
+        if let Ok(lit) = serde_json::to_string(&payload) {
+          let expr = format!(
+            "globalThis.__fdAnnotateCtrl && globalThis.__fdAnnotateCtrl.setAgentStatus && globalThis.__fdAnnotateCtrl.setAgentStatus({lit})"
+          );
           self.eval_in_all_worlds(&expr).await;
         }
         false
@@ -942,73 +940,6 @@ pub(crate) async fn resolve_pin_backend_node_id(page: &CdpPage, pin: &RawPinEven
   resolve_via_pin_target(&start_page, pin).await
 }
 
-async fn resolve_via_location(start_page: &CdpPage, x: f64, y: f64) -> Result<Option<ResolvedPinNode>> {
-  let mut current_page = start_page.clone();
-  let mut cur_x = x;
-  let mut cur_y = y;
-  let mut frame_path: Vec<String> = Vec::new();
-
-  for _depth in 0..MAX_IFRAME_PIERCE_DEPTH {
-    let xi = f64_to_i64_round(cur_x);
-    let yi = f64_to_i64_round(cur_y);
-    let Ok(hit) = current_page
-      .send_cdp(&GetNodeForLocation {
-        x: xi,
-        y: yi,
-        include_user_agent_shadow_dom: Some(true),
-        ignore_pointer_events_none: Some(false),
-      })
-      .await
-    else {
-      return Ok(None);
-    };
-
-    if hit.backend_node_id <= 0 || start_page.is_annotate_host_backend_id(hit.backend_node_id) {
-      return Ok(None);
-    }
-
-    // Check whether hit landed on an OOPIF <iframe> that owns a separate renderer session.
-    if let Ok(described) = current_page
-      .send_cdp(&DescribeNode {
-        backend_node_id: Some(hit.backend_node_id),
-        ..Default::default()
-      })
-      .await
-      && described.node.name.eq_ignore_ascii_case("IFRAME")
-      && let Some(ref child_frame_id) = described.node.frame_id
-      && let Ok(Some(renderer)) = current_page.renderer_for_frame(child_frame_id).await
-    {
-      frame_path.push(iframe_descriptor_from_attrs(
-        described.node.attributes.as_deref(),
-        child_frame_id,
-      ));
-      if let Ok(box_model) = current_page
-        .send_cdp(&GetBoxModel {
-          backend_node: Some(hit.backend_node_id),
-          ..Default::default()
-        })
-        .await
-        && let (Some(&ox), Some(&oy)) = (box_model.model.content.first(), box_model.model.content.get(1))
-      {
-        cur_x -= ox;
-        cur_y -= oy;
-      }
-      current_page = *renderer;
-      continue;
-    }
-
-    let frame_id = (!hit.frame_id.is_empty()).then_some(hit.frame_id);
-    return Ok(Some(ResolvedPinNode {
-      page: current_page,
-      backend_node_id: hit.backend_node_id,
-      frame_id,
-      frame_path,
-    }));
-  }
-
-  Ok(None)
-}
-
 async fn resolve_via_pin_target(target_page: &CdpPage, pin: &RawPinEvent) -> Result<Option<ResolvedPinNode>> {
   if pin.execution_context_id == 0 {
     return Ok(None);
@@ -1047,41 +978,8 @@ async fn resolve_via_pin_target(target_page: &CdpPage, pin: &RawPinEvent) -> Res
     backend_node_id: resp.node.backend_node_id,
     frame_id: resp.node.frame_id,
     frame_path: Vec::new(),
+    frame_offset: (0.0, 0.0),
   }))
-}
-
-fn page_for_pin_session(main_page: &CdpPage, session_id: Option<&str>) -> CdpPage {
-  if session_id.is_none() || session_id == main_page.primary_session_id() {
-    return main_page.clone();
-  }
-  for renderer in main_page.active_renderer_pages() {
-    if renderer.primary_session_id() == session_id {
-      return renderer;
-    }
-  }
-  main_page.clone()
-}
-
-fn iframe_descriptor_from_attrs(attrs: Option<&[String]>, fallback_frame_id: &str) -> String {
-  if let Some(pairs) = attrs {
-    let find = |key: &str| {
-      pairs
-        .chunks(2)
-        .find(|pair| pair.first().map(String::as_str) == Some(key))
-        .and_then(|pair| pair.get(1).map(String::as_str))
-        .filter(|v| !v.is_empty())
-    };
-    if let Some(id) = find("id") {
-      return format!("iframe#{id}");
-    }
-    if let Some(name) = find("name") {
-      return format!("iframe[name={name:?}]");
-    }
-    if let Some(src) = find("src") {
-      return format!("iframe[src={src:?}]");
-    }
-  }
-  format!("iframe[data-frame-id={fallback_frame_id:?}]")
 }
 
 async fn collect_session_frame_ids(target_page: &CdpPage) -> Vec<String> {
@@ -1133,15 +1031,6 @@ pub(crate) fn generate_tag_name() -> Result<String> {
 /// Generate a 128-bit hex capability nonce (`<32-hex>`).
 pub(crate) fn generate_nonce() -> Result<String> {
   generate_random_hex(16)
-}
-
-#[expect(
-  clippy::cast_possible_truncation,
-  reason = "viewport CSS coordinates are clamped to i32 range before truncating to i64"
-)]
-fn f64_to_i64_round(v: f64) -> i64 {
-  let clamped = v.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX));
-  clamped as i64
 }
 
 #[cfg(test)]
@@ -1207,5 +1096,20 @@ mod tests {
     assert!(script.contains("\"mode\":\"collect\""));
     assert!(script.contains("Check spacing"));
     assert_ne!(ANNOTATE_HUD_JS, "");
+    assert!(ANNOTATE_HUD_JS.contains("setAgentStatus"));
+  }
+
+  #[test]
+  fn hud_cmd_set_agent_status_carries_payload() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let payload = serde_json::json!({
+      "state": "verified",
+      "batchId": "ann_01",
+      "passed": true,
+      "summary": "Verified ann_01 (1/1 passed)",
+    });
+    assert!(tx.send(HudCmd::SetAgentStatus(payload.clone())).is_ok());
+    let received = rx.try_recv().ok();
+    assert!(matches!(received, Some(HudCmd::SetAgentStatus(val)) if val == payload));
   }
 }

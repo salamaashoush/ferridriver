@@ -240,6 +240,10 @@ pub struct HttpOptions {
   /// Extra `Host` header entries allowed alongside `localhost`, `127.0.0.1`,
   /// `::1`, and any non-unspecified bind IP.
   pub allowed_hosts: Vec<String>,
+  /// Optional dedicated bearer token enabling the `/annotate/*` remote
+  /// annotation control surface on the same HTTP listener. Strictly isolated
+  /// from MCP client tokens (`FERRIDRIVER_MCP_TOKEN`).
+  pub annotate_control_token: Option<String>,
   /// Cancelling it stops the server as a terminating signal would: every
   /// client's browsers are closed before the serve call returns.
   pub shutdown: tokio_util::sync::CancellationToken,
@@ -252,6 +256,7 @@ impl Default for HttpOptions {
       port: 8080,
       allowed_origins: Vec::new(),
       allowed_hosts: Vec::new(),
+      annotate_control_token: None,
       shutdown: tokio_util::sync::CancellationToken::new(),
     }
   }
@@ -359,6 +364,7 @@ pub async fn serve_http_on_listener(
   let addr = listener.local_addr()?;
   let tokens: Vec<Option<&str>> = clients.iter().map(|client| client.token.as_deref()).collect();
   let routes = tenant_routes(&tokens, addr.ip())?;
+  let annotate_digest = validate_annotate_control_token(options.annotate_control_token.as_deref(), &tokens)?;
   reclaim_leaked_browsers().await;
 
   let ct = options.shutdown.child_token();
@@ -387,7 +393,19 @@ pub async fn serve_http_on_listener(
     async move { dispatch_mcp_http_request(request, &services, &routes).await }
   };
 
-  let app = axum::Router::new().route("/mcp", axum::routing::any(handler));
+  let mut app = axum::Router::new().route("/mcp", axum::routing::any(handler));
+  if let Some(digest) = annotate_digest
+    && let Some(primary_server) = owners.first()
+  {
+    let allowed_hosts = resolved_allowed_hosts(addr.ip(), options.host, &options.allowed_hosts);
+    app = app.merge(crate::server::remote_annotate::router(
+      primary_server.clone(),
+      digest,
+      options.allowed_origins.clone(),
+      allowed_hosts,
+      ct.child_token(),
+    ));
+  }
   let serve_ct = ct.clone();
   let mut serve_fut = std::pin::pin!(async move {
     axum::serve(listener, app)
@@ -526,6 +544,7 @@ pub async fn serve_http_clients(clients: Vec<HttpClient>, options: HttpOptions) 
   // configurations fail immediately without taking a port.
   let tokens: Vec<Option<&str>> = clients.iter().map(|client| client.token.as_deref()).collect();
   let _ = tenant_routes(&tokens, options.host)?;
+  let _ = validate_annotate_control_token(options.annotate_control_token.as_deref(), &tokens)?;
   let listener = tokio::net::TcpListener::bind((options.host, options.port)).await?;
   Box::pin(serve_http_on_listener(listener, clients, options)).await
 }
@@ -564,6 +583,26 @@ impl TenantRoutes {
 fn token_digest(token: &str) -> [u8; 32] {
   use sha2::Digest as _;
   sha2::Sha256::digest(token.as_bytes()).into()
+}
+
+fn validate_annotate_control_token(
+  annotate_token: Option<&str>,
+  mcp_tokens: &[Option<&str>],
+) -> anyhow::Result<Option<[u8; 32]>> {
+  let Some(token) = annotate_token.filter(|t| !t.is_empty()) else {
+    return Ok(None);
+  };
+  let digest = token_digest(token);
+  if mcp_tokens
+    .iter()
+    .flatten()
+    .any(|mcp_tok| !mcp_tok.is_empty() && token_digest(mcp_tok) == digest)
+  {
+    anyhow::bail!(
+      "annotate_control_token must be distinct from every MCP client bearer token so /annotate/* stays strictly isolated"
+    );
+  }
+  Ok(Some(digest))
 }
 
 fn tenant_routes(tokens: &[Option<&str>], host: std::net::IpAddr) -> anyhow::Result<TenantRoutes> {
@@ -629,6 +668,17 @@ mod tenant_tests {
     assert!(tenant_routes(&[None, Some("token-a")], LOOPBACK).is_err());
     assert!(tenant_routes(&[Some("same"), Some("same")], LOOPBACK).is_err());
     assert!(tenant_routes(&[Some("")], LOOPBACK).is_err());
+    assert!(super::validate_annotate_control_token(Some("same"), &[Some("same")]).is_err());
+    assert!(
+      super::validate_annotate_control_token(Some("ctrl-tok"), &[Some("mcp-tok")])
+        .unwrap()
+        .is_some()
+    );
+    assert!(
+      super::validate_annotate_control_token(Some(""), &[Some("mcp-tok")])
+        .unwrap()
+        .is_none()
+    );
   }
 
   #[test]

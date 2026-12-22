@@ -104,7 +104,19 @@ pub struct SourceMapCache {
   max_entries: usize,
   max_bytes: usize,
   navigation_policy: Option<NavigationPolicy>,
-  http_client: Option<reqwest::Client>,
+}
+
+fn shared_http_client() -> Option<&'static reqwest::Client> {
+  static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+  CLIENT
+    .get_or_init(|| {
+      reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(HTTP_FETCH_TIMEOUT)
+        .build()
+        .ok()
+    })
+    .as_ref()
 }
 
 impl Default for SourceMapCache {
@@ -134,11 +146,6 @@ impl SourceMapCache {
   /// Create a new [`SourceMapCache`] with custom LRU entry and byte-budget limits.
   #[must_use]
   pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
-    let http_client = reqwest::Client::builder()
-      .redirect(reqwest::redirect::Policy::none())
-      .timeout(HTTP_FETCH_TIMEOUT)
-      .build()
-      .ok();
     Self {
       slots: FxHashMap::default(),
       index: FxHashMap::default(),
@@ -148,7 +155,6 @@ impl SourceMapCache {
       max_entries,
       max_bytes,
       navigation_policy: None,
-      http_client,
     }
   }
 
@@ -430,10 +436,8 @@ impl SourceMapCache {
   }
 
   async fn fetch_http_bounded(&self, url: &str) -> Result<Vec<u8>, SourceMapError> {
-    let client = self
-      .http_client
-      .as_ref()
-      .ok_or_else(|| SourceMapError::HttpFetch("failed to initialize HTTP client".to_owned()))?;
+    let client =
+      shared_http_client().ok_or_else(|| SourceMapError::HttpFetch("failed to initialize HTTP client".to_owned()))?;
 
     let mut resp = client
       .get(url)

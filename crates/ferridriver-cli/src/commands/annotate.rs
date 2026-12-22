@@ -31,7 +31,10 @@ const DEFAULT_ARTIFACT_DIR: &str = ".ferridriver/artifacts";
 const WAIT_DESCRIPTOR_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 const WAIT_DESCRIPTOR_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const WAIT_MAX_CHUNK_MS: u64 = 60_000;
+const REMOTE_WAIT_MAX_CHUNK_MS: u64 = 300_000;
 const WAIT_REQUEST_TIMEOUT_GRACE: Duration = Duration::from_secs(10);
+const REMOTE_INIT_TIMEOUT: Duration = Duration::from_secs(30);
+const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 
 /// RAII guard that removes our PID-owned runtime discovery descriptor on exit,
 /// error, or drop.
@@ -532,6 +535,432 @@ fn build_loopback_http_client() -> anyhow::Result<reqwest::Client> {
     .context("building loopback HTTP client for annotation wait")
 }
 
+fn build_remote_http_client() -> anyhow::Result<reqwest::Client> {
+  reqwest::Client::builder()
+    .connect_timeout(Duration::from_secs(15))
+    .redirect(reqwest::redirect::Policy::none())
+    .build()
+    .context("building HTTP client for remote MCP annotation wait")
+}
+
+fn resolve_wait_mcp_token(cli_token: Option<&str>) -> Option<String> {
+  resolve_wait_mcp_token_with_env(cli_token, std::env::var("FERRIDRIVER_MCP_TOKEN").ok().as_deref())
+}
+
+fn resolve_wait_mcp_token_with_env(cli_token: Option<&str>, env_token: Option<&str>) -> Option<String> {
+  if let Some(tok) = cli_token.map(str::trim).filter(|t| !t.is_empty()) {
+    return Some(tok.to_string());
+  }
+  env_token
+    .and_then(|raw| raw.split(',').map(str::trim).find(|t| !t.is_empty()))
+    .map(str::to_string)
+}
+
+struct RemoteMcpClient {
+  client: reqwest::Client,
+  url: String,
+  token: Option<String>,
+  session_id: Option<String>,
+  protocol_version: Option<String>,
+  next_id: u64,
+}
+
+impl RemoteMcpClient {
+  fn new(client: reqwest::Client, url: String, token: Option<String>) -> Self {
+    Self {
+      client,
+      url,
+      token,
+      session_id: None,
+      protocol_version: None,
+      next_id: 1,
+    }
+  }
+
+  fn next_rpc_id(&mut self) -> u64 {
+    let id = self.next_id;
+    self.next_id = self.next_id.saturating_add(1);
+    id
+  }
+
+  fn build_post(&self, body: &serde_json::Value, timeout: Duration) -> reqwest::RequestBuilder {
+    let mut req = self
+      .client
+      .post(&self.url)
+      .header(reqwest::header::CONTENT_TYPE, "application/json")
+      .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+      .timeout(timeout);
+    if let Some(ref token) = self.token {
+      req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    if let Some(ref sid) = self.session_id {
+      req = req.header("mcp-session-id", sid);
+    }
+    if let Some(ref proto) = self.protocol_version {
+      req = req.header("mcp-protocol-version", proto);
+    }
+    req.body(body.to_string())
+  }
+
+  async fn initialize(&mut self) -> anyhow::Result<()> {
+    let id = self.next_rpc_id();
+    let init_req = serde_json::json!({
+      "jsonrpc": "2.0",
+      "id": id,
+      "method": "initialize",
+      "params": {
+        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "capabilities": {},
+        "clientInfo": {
+          "name": "ferridriver-cli",
+          "version": env!("CARGO_PKG_VERSION"),
+        }
+      }
+    });
+    let resp = self
+      .build_post(&init_req, REMOTE_INIT_TIMEOUT)
+      .send()
+      .await
+      .with_context(|| format!("connecting to remote MCP endpoint {}", self.url))?;
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+      return Err(anyhow::anyhow!(
+        "Remote MCP endpoint rejected authorization token (401 Unauthorized)"
+      ));
+    }
+    if !status.is_success() {
+      let body = resp.text().await.unwrap_or_default();
+      let detail = body.trim();
+      return if detail.is_empty() {
+        Err(anyhow::anyhow!("Remote MCP initialize failed with status {status}"))
+      } else {
+        Err(anyhow::anyhow!(
+          "Remote MCP initialize failed with status {status}: {detail}"
+        ))
+      };
+    }
+
+    if let Some(sid) = resp
+      .headers()
+      .get("mcp-session-id")
+      .and_then(|v| v.to_str().ok())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+    {
+      self.session_id = Some(sid.to_string());
+    }
+
+    let rpc = read_mcp_rpc_response(resp, id)
+      .await
+      .context("reading remote MCP initialize response")?;
+    if let Some(err) = rpc.get("error") {
+      return Err(anyhow::anyhow!("Remote MCP initialize returned error: {err}"));
+    }
+    if let Some(ver) = rpc
+      .get("result")
+      .and_then(|r| r.get("protocolVersion"))
+      .and_then(serde_json::Value::as_str)
+      .filter(|v| !v.is_empty())
+    {
+      self.protocol_version = Some(ver.to_string());
+    }
+
+    let initialized_notif = serde_json::json!({
+      "jsonrpc": "2.0",
+      "method": "notifications/initialized",
+      "params": {}
+    });
+    let notif_resp = self
+      .build_post(&initialized_notif, REMOTE_INIT_TIMEOUT)
+      .send()
+      .await
+      .context("sending MCP notifications/initialized")?;
+    let notif_status = notif_resp.status();
+    if !notif_status.is_success() {
+      let body = notif_resp.text().await.unwrap_or_default();
+      let detail = body.trim();
+      return if detail.is_empty() {
+        Err(anyhow::anyhow!(
+          "Remote MCP notifications/initialized failed with status {notif_status}"
+        ))
+      } else {
+        Err(anyhow::anyhow!(
+          "Remote MCP notifications/initialized failed with status {notif_status}: {detail}"
+        ))
+      };
+    }
+    Ok(())
+  }
+
+  async fn call_annotate_collect(
+    &mut self,
+    session: Option<&str>,
+    timeout_ms: u64,
+  ) -> anyhow::Result<serde_json::Value> {
+    let id = self.next_rpc_id();
+    let mut arguments = serde_json::Map::new();
+    arguments.insert("action".to_string(), serde_json::Value::String("collect".to_string()));
+    arguments.insert("timeout_ms".to_string(), serde_json::Value::from(timeout_ms));
+    if let Some(sess) = session.map(str::trim).filter(|s| !s.is_empty()) {
+      arguments.insert("session".to_string(), serde_json::Value::String(sess.to_string()));
+    }
+
+    let call_req = serde_json::json!({
+      "jsonrpc": "2.0",
+      "id": id,
+      "method": "tools/call",
+      "params": {
+        "name": "annotate",
+        "arguments": serde_json::Value::Object(arguments),
+        "_meta": {
+          "progressToken": format!("annotate-wait-{id}"),
+        }
+      }
+    });
+    let request_timeout = Duration::from_millis(timeout_ms).saturating_add(WAIT_REQUEST_TIMEOUT_GRACE);
+    let resp = self
+      .build_post(&call_req, request_timeout)
+      .send()
+      .await
+      .context("calling remote MCP annotate(action='collect')")?;
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+      return Err(anyhow::anyhow!(
+        "Remote MCP endpoint rejected authorization token (401 Unauthorized)"
+      ));
+    }
+    if !status.is_success() {
+      let body = resp.text().await.unwrap_or_default();
+      let detail = body.trim();
+      return if detail.is_empty() {
+        Err(anyhow::anyhow!(
+          "Remote MCP annotate(collect) failed with status {status}"
+        ))
+      } else {
+        Err(anyhow::anyhow!(
+          "Remote MCP annotate(collect) failed with status {status}: {detail}"
+        ))
+      };
+    }
+
+    let rpc = read_mcp_rpc_response(resp, id)
+      .await
+      .context("reading remote MCP annotate(collect) response")?;
+    if let Some(err) = rpc.get("error") {
+      return Err(anyhow::anyhow!(
+        "Remote MCP annotate(collect) returned JSON-RPC error: {err}"
+      ));
+    }
+    rpc
+      .get("result")
+      .cloned()
+      .ok_or_else(|| anyhow::anyhow!("Remote MCP annotate(collect) response missing `result`: {rpc}"))
+  }
+}
+
+fn rpc_matches_response(val: &serde_json::Value, expected_id: u64) -> bool {
+  let has_outcome = val.get("result").is_some() || val.get("error").is_some();
+  if !has_outcome {
+    return false;
+  }
+  match val.get("id").and_then(serde_json::Value::as_u64) {
+    Some(id) => id == expected_id,
+    None => true,
+  }
+}
+
+fn consume_sse_event(data_lines: &mut Vec<String>, expected_id: u64) -> Option<serde_json::Value> {
+  if data_lines.is_empty() {
+    return None;
+  }
+  let joined = data_lines.join("\n");
+  data_lines.clear();
+  let trimmed = joined.trim();
+  if trimmed.is_empty() {
+    return None;
+  }
+  let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+    tracing::debug!(event = %trimmed, "ignoring non-JSON SSE frame from remote MCP");
+    return None;
+  };
+  if rpc_matches_response(&val, expected_id) {
+    return Some(val);
+  }
+  if val.get("method").and_then(serde_json::Value::as_str) == Some("notifications/progress") {
+    tracing::debug!(?val, "received remote MCP annotate progress heartbeat");
+  }
+  None
+}
+
+async fn read_mcp_rpc_response(mut resp: reqwest::Response, expected_id: u64) -> anyhow::Result<serde_json::Value> {
+  let content_type = resp
+    .headers()
+    .get(reqwest::header::CONTENT_TYPE)
+    .and_then(|v| v.to_str().ok())
+    .unwrap_or("")
+    .to_ascii_lowercase();
+
+  if !content_type.contains("text/event-stream") {
+    let body = resp.text().await.context("reading JSON response body")?;
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+      return Err(anyhow::anyhow!("Remote MCP endpoint returned empty response body"));
+    }
+    return serde_json::from_str(trimmed).context("parsing JSON-RPC response from remote MCP");
+  }
+
+  let mut raw_buf: Vec<u8> = Vec::new();
+  let mut data_lines: Vec<String> = Vec::new();
+
+  while let Some(chunk) = resp.chunk().await.context("reading SSE stream chunk")? {
+    raw_buf.extend_from_slice(&chunk);
+    while let Some(newline_pos) = raw_buf.iter().position(|&b| b == b'\n') {
+      let mut line_bytes: Vec<u8> = raw_buf.drain(..=newline_pos).collect();
+      if line_bytes.last() == Some(&b'\n') {
+        line_bytes.pop();
+      }
+      if line_bytes.last() == Some(&b'\r') {
+        line_bytes.pop();
+      }
+      let line = String::from_utf8_lossy(&line_bytes);
+      if line.is_empty() {
+        if let Some(matched) = consume_sse_event(&mut data_lines, expected_id) {
+          return Ok(matched);
+        }
+      } else if let Some(rest) = line.strip_prefix("data:") {
+        data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+      }
+    }
+  }
+
+  if !raw_buf.is_empty() {
+    if raw_buf.last() == Some(&b'\r') {
+      raw_buf.pop();
+    }
+    let trailing = String::from_utf8_lossy(&raw_buf);
+    if let Some(rest) = trailing.strip_prefix("data:") {
+      data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+    }
+  }
+  if let Some(matched) = consume_sse_event(&mut data_lines, expected_id) {
+    return Ok(matched);
+  }
+
+  Err(anyhow::anyhow!(
+    "Remote MCP SSE stream ended before returning a JSON-RPC response"
+  ))
+}
+
+fn extract_tool_result_text(result: &serde_json::Value) -> String {
+  let Some(items) = result.get("content").and_then(serde_json::Value::as_array) else {
+    return String::new();
+  };
+  let mut parts: Vec<&str> = Vec::new();
+  for item in items {
+    if item.get("type").and_then(serde_json::Value::as_str) == Some("text")
+      && let Some(text) = item.get("text").and_then(serde_json::Value::as_str)
+    {
+      parts.push(text);
+    }
+  }
+  parts.join("\n\n")
+}
+
+fn format_remote_collect_output(result: &serde_json::Value, emit_json: bool) -> anyhow::Result<String> {
+  if result.get("isError").and_then(serde_json::Value::as_bool) == Some(true) {
+    let message = extract_tool_result_text(result);
+    let trimmed = message.trim();
+    return if trimmed.is_empty() {
+      Err(anyhow::anyhow!("Remote MCP annotate(collect) failed: {result}"))
+    } else {
+      Err(anyhow::anyhow!("{trimmed}"))
+    };
+  }
+  if emit_json {
+    let raw = serde_json::to_string(result).context("serializing remote MCP annotate result")?;
+    return Ok(format!("{raw}\n"));
+  }
+  let text = extract_tool_result_text(result);
+  let trimmed = text.trim_end_matches(['\r', '\n']);
+  if trimmed.is_empty() {
+    let raw = serde_json::to_string(result).context("serializing remote MCP annotate result")?;
+    return Ok(format!("{raw}\n"));
+  }
+  Ok(format!("{trimmed}\n"))
+}
+
+fn is_remote_collect_timeout_error(err: &anyhow::Error) -> bool {
+  err.to_string().to_ascii_lowercase().contains("timed out")
+}
+
+async fn run_wait_remote(
+  mcp_url: &str,
+  args: &cli::AnnotateWaitArgs,
+  signal: &mut std::pin::Pin<&mut impl std::future::Future<Output = &'static str>>,
+) -> anyhow::Result<()> {
+  let client = build_remote_http_client()?;
+  let token = resolve_wait_mcp_token(args.token.as_deref());
+  let mut mcp = RemoteMcpClient::new(client, mcp_url.to_string(), token);
+
+  tokio::select! {
+    reason = signal.as_mut() => {
+      return Err(anyhow::anyhow!("Interrupted while connecting to remote MCP endpoint ({reason})"));
+    }
+    res = mcp.initialize() => res?,
+  }
+
+  let timeout_secs = args.timeout.max(1);
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+  let emit_json = args.json || ui::json();
+
+  loop {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+      return Err(anyhow::anyhow!(
+        "Timed out waiting for remote annotation batch after {timeout_secs}s"
+      ));
+    }
+    let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+    let chunk_ms = remaining_ms.clamp(1, REMOTE_WAIT_MAX_CHUNK_MS);
+
+    let call_outcome = tokio::select! {
+      reason = signal.as_mut() => {
+        return Err(anyhow::anyhow!("Interrupted while waiting for remote annotation batch ({reason})"));
+      }
+      res = mcp.call_annotate_collect(args.session.as_deref(), chunk_ms) => res,
+    };
+
+    let result = match call_outcome {
+      Ok(val) => val,
+      Err(err) => {
+        if is_remote_collect_timeout_error(&err) && tokio::time::Instant::now() < deadline {
+          continue;
+        }
+        return Err(err);
+      },
+    };
+
+    match format_remote_collect_output(&result, emit_json) {
+      Ok(output) => {
+        let mut stdout = std::io::stdout().lock();
+        stdout
+          .write_all(output.as_bytes())
+          .context("writing remote annotation batch to stdout")?;
+        stdout.flush().context("flushing stdout")?;
+        return Ok(());
+      },
+      Err(err) => {
+        if is_remote_collect_timeout_error(&err) && tokio::time::Instant::now() < deadline {
+          continue;
+        }
+        return Err(err);
+      },
+    }
+  }
+}
+
 async fn wait_for_event_descriptor(
   session: Option<&str>,
   signal: &mut std::pin::Pin<&mut impl std::future::Future<Output = &'static str>>,
@@ -622,6 +1051,10 @@ fn format_wait_output(event: &FetchedEvent, emit_json: bool) -> String {
 async fn run_wait(args: cli::AnnotateWaitArgs) -> anyhow::Result<()> {
   let signal = shutdown_signal();
   tokio::pin!(signal);
+
+  if let Some(mcp_url) = args.mcp_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+    return run_wait_remote(mcp_url, &args, &mut signal).await;
+  }
 
   let desc = wait_for_event_descriptor(args.session.as_deref(), &mut signal).await?;
   let client = build_loopback_http_client()?;
@@ -808,6 +1241,7 @@ mod tests {
       intent: AnnotationIntent::Fix,
       note: "Fix alignment".to_string(),
       trusted_human_input: true,
+      author: None,
       target: PinTarget {
         tag: "button".to_string(),
         rect: ViewportRect {
@@ -1012,5 +1446,215 @@ mod tests {
       .expect("204 No Content fetch");
     assert!(matches!(nc_outcome, FetchNextOutcome::NoContent));
     nc_handle.abort();
+  }
+
+  #[test]
+  fn cli_parses_annotate_wait_remote_mcp_url_and_token() {
+    let parsed = cli::Cli::try_parse_from([
+      "ferridriver",
+      "annotate",
+      "wait",
+      "--mcp-url",
+      "https://app.example.com/sessions/abc/mcp",
+      "--token",
+      "tok-secret-123",
+      "--session",
+      "staging",
+      "--timeout",
+      "120",
+      "--json",
+    ])
+    .expect("parse annotate wait --mcp-url");
+    assert!(!parsed.reads_config());
+    assert!(!parsed.sweeps_stale_browsers());
+    let cli::Command::Annotate(args) = parsed.command else {
+      panic!("expected Command::Annotate");
+    };
+    let Some(cli::AnnotateSubcommand::Wait(wait_args)) = args.subcommand else {
+      panic!("expected AnnotateSubcommand::Wait");
+    };
+    assert_eq!(
+      wait_args.mcp_url.as_deref(),
+      Some("https://app.example.com/sessions/abc/mcp")
+    );
+    assert_eq!(wait_args.token.as_deref(), Some("tok-secret-123"));
+    assert_eq!(wait_args.session.as_deref(), Some("staging"));
+    assert_eq!(wait_args.timeout, 120);
+    assert!(wait_args.json);
+  }
+
+  #[test]
+  fn resolve_wait_mcp_token_prefers_cli_and_reads_env_fallback() {
+    assert_eq!(
+      resolve_wait_mcp_token_with_env(Some("cli-tok"), Some("env-tok")).as_deref(),
+      Some("cli-tok")
+    );
+    assert_eq!(
+      resolve_wait_mcp_token_with_env(None, Some("env-tok-1, env-tok-2")).as_deref(),
+      Some("env-tok-1")
+    );
+    assert_eq!(resolve_wait_mcp_token_with_env(Some("  "), Some("   ")), None);
+    assert_eq!(resolve_wait_mcp_token_with_env(None, None), None);
+  }
+
+  fn mock_remote_mcp_response(headers: &axum::http::HeaderMap, body: &str, use_sse: bool) -> axum::response::Response {
+    use axum::http::{HeaderValue, StatusCode, header};
+    use axum::response::{IntoResponse as _, Response};
+
+    let req: serde_json::Value = serde_json::from_str(body).expect("valid JSON-RPC request");
+    let method = req.get("method").and_then(serde_json::Value::as_str).unwrap_or("");
+    let id = req.get("id").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    match method {
+      "initialize" => {
+        let resp_json = serde_json::json!({
+          "jsonrpc": "2.0",
+          "id": id,
+          "result": {
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "serverInfo": { "name": "mock-mcp", "version": "0.1.0" }
+          }
+        });
+        let mut resp = Response::new(axum::body::Body::from(resp_json.to_string()));
+        *resp.status_mut() = StatusCode::OK;
+        resp
+          .headers_mut()
+          .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        resp.headers_mut().insert(
+          header::HeaderName::from_static("mcp-session-id"),
+          HeaderValue::from_static("sess-remote-1"),
+        );
+        resp
+      },
+      "notifications/initialized" => {
+        let sid = headers.get("mcp-session-id").and_then(|v| v.to_str().ok());
+        assert_eq!(sid, Some("sess-remote-1"));
+        StatusCode::ACCEPTED.into_response()
+      },
+      "tools/call" => {
+        let sid = headers.get("mcp-session-id").and_then(|v| v.to_str().ok());
+        assert_eq!(sid, Some("sess-remote-1"));
+        let params = &req["params"];
+        assert_eq!(params["name"], "annotate");
+        assert_eq!(params["arguments"]["action"], "collect");
+        let sess = params["arguments"]
+          .get("session")
+          .and_then(serde_json::Value::as_str)
+          .unwrap_or("default");
+        let timeout_ms = params["arguments"]["timeout_ms"].as_u64().unwrap_or(0);
+        let result_rpc = serde_json::json!({
+          "jsonrpc": "2.0",
+          "id": id,
+          "result": {
+            "content": [
+              {
+                "type": "text",
+                "text": format!("# Remote Visual Annotations\n\nsession={sess} timeout_ms={timeout_ms}")
+              }
+            ],
+            "isError": false
+          }
+        });
+        let (content_type, payload) = if use_sse {
+          let progress = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": { "progressToken": "annotate-wait-2", "progress": 1, "message": "waiting..." }
+          });
+          (
+            "text/event-stream",
+            format!("event: message\ndata: {progress}\n\nevent: message\ndata: {result_rpc}\n\n"),
+          )
+        } else {
+          ("application/json", result_rpc.to_string())
+        };
+        let mut resp = Response::new(axum::body::Body::from(payload));
+        *resp.status_mut() = StatusCode::OK;
+        resp
+          .headers_mut()
+          .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        resp
+      },
+      other => (StatusCode::BAD_REQUEST, format!("unexpected method {other}")).into_response(),
+    }
+  }
+
+  async fn spawn_mock_remote_mcp_server(
+    expected_token: Option<String>,
+    use_sse: bool,
+  ) -> (String, tokio::task::JoinHandle<()>) {
+    use axum::Router;
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::response::IntoResponse as _;
+    use axum::routing::post;
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+      .await
+      .expect("bind mock remote MCP server");
+    let addr = listener.local_addr().expect("mock remote MCP addr");
+    let expected_auth = expected_token.map(|t| format!("Bearer {t}"));
+
+    let app = Router::new().route(
+      "/mcp",
+      post(move |headers: HeaderMap, body: String| {
+        let expected_auth = expected_auth.clone();
+        async move {
+          if let Some(ref required) = expected_auth {
+            let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+            if auth != Some(required.as_str()) {
+              return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+            }
+          }
+          mock_remote_mcp_response(&headers, &body, use_sse)
+        }
+      }),
+    );
+
+    let handle = tokio::spawn(async move {
+      let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}/mcp"), handle)
+  }
+
+  #[tokio::test]
+  async fn remote_mcp_wait_handles_sse_json_and_unauthorized() {
+    // 1. Streaming SSE response with progress heartbeat + Bearer auth.
+    let (sse_url, sse_handle) = spawn_mock_remote_mcp_server(Some("remote-secret".to_string()), true).await;
+    let client = build_remote_http_client().expect("build remote http client");
+    let mut mcp = RemoteMcpClient::new(client.clone(), sse_url.clone(), Some("remote-secret".to_string()));
+    mcp.initialize().await.expect("SSE initialize");
+    assert_eq!(mcp.session_id.as_deref(), Some("sess-remote-1"));
+    assert_eq!(mcp.protocol_version.as_deref(), Some(MCP_PROTOCOL_VERSION));
+
+    let res = mcp
+      .call_annotate_collect(Some("staging"), 15_000)
+      .await
+      .expect("SSE annotate collect");
+    let md = format_remote_collect_output(&res, false).expect("format markdown");
+    assert_eq!(md, "# Remote Visual Annotations\n\nsession=staging timeout_ms=15000\n");
+    let json_str = format_remote_collect_output(&res, true).expect("format json");
+    let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid json output");
+    assert_eq!(parsed["isError"], false);
+
+    // Wrong token -> 401 Unauthorized.
+    let mut bad_mcp = RemoteMcpClient::new(client.clone(), sse_url, Some("wrong".to_string()));
+    let err = bad_mcp.initialize().await.expect_err("wrong token must fail");
+    assert!(err.to_string().contains("401 Unauthorized"), "unexpected error: {err}");
+    sse_handle.abort();
+
+    // 2. Plain application/json response without token.
+    let (json_url, json_handle) = spawn_mock_remote_mcp_server(None, false).await;
+    let mut plain_mcp = RemoteMcpClient::new(client, json_url, None);
+    plain_mcp.initialize().await.expect("JSON initialize");
+    let plain_res = plain_mcp
+      .call_annotate_collect(None, 5_000)
+      .await
+      .expect("JSON annotate collect");
+    let plain_md = format_remote_collect_output(&plain_res, false).expect("format markdown");
+    assert_eq!(
+      plain_md,
+      "# Remote Visual Annotations\n\nsession=default timeout_ms=5000\n"
+    );
+    json_handle.abort();
   }
 }

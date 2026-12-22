@@ -6,7 +6,8 @@
 
 pub use ferridriver_config::browser::InstanceConfig;
 pub use ferridriver_config::mcp::{
-  BrowserConfig, DEFAULT_CACHE_TTL, DEFAULT_SERVER_NAME, DISCOVER_TCP_TIMEOUT, McpConfig, SandboxProfile, ServerConfig,
+  AnnotationMode, BrowserConfig, DEFAULT_CACHE_TTL, DEFAULT_SERVER_NAME, DISCOVER_TCP_TIMEOUT, McpConfig,
+  SandboxProfile, ServerConfig,
 };
 
 /// Backwards-compatible alias. Prefer `McpConfig`.
@@ -97,7 +98,27 @@ impl McpServerConfig for McpConfig {
   }
 
   fn annotate(&self) -> bool {
-    self.annotate.unwrap_or_else(|| !self.strict_sandbox())
+    McpServerConfig::annotation_mode(self).is_enabled()
+  }
+
+  fn annotation_mode(&self) -> AnnotationMode {
+    self.annotate_mode.unwrap_or_else(|| match self.annotate {
+      Some(true) => {
+        if self.strict_sandbox() {
+          AnnotationMode::Remote
+        } else {
+          AnnotationMode::Local
+        }
+      },
+      Some(false) => AnnotationMode::Disabled,
+      None => {
+        if self.strict_sandbox() {
+          AnnotationMode::Disabled
+        } else {
+          AnnotationMode::Local
+        }
+      },
+    })
   }
 }
 
@@ -262,6 +283,10 @@ impl McpServerConfig for ferridriver_config::FerridriverConfig {
   }
 
   fn annotate(&self) -> bool {
-    self.mcp.annotate.unwrap_or_else(|| !self.strict_sandbox())
+    McpServerConfig::annotation_mode(self).is_enabled()
+  }
+
+  fn annotation_mode(&self) -> AnnotationMode {
+    McpServerConfig::annotation_mode(&*self.mcp)
   }
 }

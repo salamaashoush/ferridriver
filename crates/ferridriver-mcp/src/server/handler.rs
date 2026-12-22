@@ -78,7 +78,7 @@ impl ServerHandler for McpServer {
       .enable_prompts()
       .enable_completions()
       .build();
-    if self.annotate_enabled() && !self.config.strict_sandbox() {
+    if self.annotation_mode().is_enabled() {
       capabilities
         .experimental
         .get_or_insert_with(Default::default)
@@ -461,6 +461,23 @@ mod handler_info_tests {
     assert!(
       no_annotate.get_info().capabilities.experimental.is_none(),
       "--no-annotate must omit claude/channel experimental capability"
+    );
+
+    let remote_strict = McpServer::with_options(
+      ConnectMode::Launch,
+      BackendKind::CdpPipe,
+      true,
+      std::sync::Arc::new(StrictConfig),
+    )
+    .with_annotation_mode(crate::server::AnnotationMode::Remote);
+    assert!(
+      remote_strict
+        .get_info()
+        .capabilities
+        .experimental
+        .as_ref()
+        .is_some_and(|exp| exp.contains_key("claude/channel")),
+      "Remote annotation mode under strict sandbox must advertise claude/channel capability"
     );
   }
 }

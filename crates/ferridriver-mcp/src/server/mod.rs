@@ -4,12 +4,13 @@ mod config;
 mod event_bridge;
 mod extensions;
 mod handler;
+pub(crate) mod remote_annotate;
 mod resources;
 mod session;
 mod state;
 
 pub use config::{
-  DEFAULT_INSTRUCTIONS, DEFAULT_SERVER_NAME, DEFAULT_SETTLE_TIMEOUT_MS, DefaultConfig, McpServerConfig,
+  AnnotationMode, DEFAULT_INSTRUCTIONS, DEFAULT_SERVER_NAME, DEFAULT_SETTLE_TIMEOUT_MS, DefaultConfig, McpServerConfig,
 };
 pub use event_bridge::{EventBridgeHandle, EventEnvelope};
 pub(crate) use extensions::LoadedExtensions;
@@ -109,9 +110,9 @@ pub struct McpServer {
   /// `inventory` + compiles cucumber expressions, so rebuilding it per
   /// call is pure waste.
   pub(crate) builtin_steps: Arc<std::sync::OnceLock<Arc<ferridriver_bdd::registry::StepRegistry>>>,
-  /// Whether the interactive `annotate` MCP tool is advertised and routable
-  /// (static per server startup; defaults to `!strict_sandbox()`).
-  pub(crate) annotate_enabled: Arc<std::sync::atomic::AtomicBool>,
+  /// Active visual annotation surface mode (`Disabled`, `Local`, `Remote`, or `Hybrid`),
+  /// static per server startup.
+  pub(crate) annotation_mode: AnnotationMode,
 }
 
 impl std::fmt::Debug for McpServer {
@@ -298,7 +299,7 @@ impl McpServer {
 
     let confirmation_gate =
       Arc::new(crate::tools::webmcp::ConfirmationGate::new().with_out_of_band_only(config.confirm_out_of_band_only()));
-    let annotate_enabled = Arc::new(std::sync::atomic::AtomicBool::new(config.annotate()));
+    let annotation_mode = config.annotation_mode();
 
     Self {
       state,
@@ -321,24 +322,45 @@ impl McpServer {
       extension_specs: Vec::new(),
       bdd_engine: Arc::new(Mutex::new(crate::bdd_engine::BddEngine::new())),
       builtin_steps: Arc::new(std::sync::OnceLock::new()),
-      annotate_enabled,
+      annotation_mode,
     }
   }
 
   /// Enable or disable the interactive `annotate` MCP tool at startup
   /// (default: `!config.strict_sandbox()`).
   #[must_use]
-  pub fn with_annotate(self, enabled: bool) -> Self {
+  pub fn with_annotate(mut self, enabled: bool) -> Self {
+    self.annotation_mode = if enabled {
+      if self.annotation_mode.is_enabled() {
+        self.annotation_mode
+      } else if self.config.strict_sandbox() {
+        AnnotationMode::Remote
+      } else {
+        AnnotationMode::Local
+      }
+    } else {
+      AnnotationMode::Disabled
+    };
     self
-      .annotate_enabled
-      .store(enabled, std::sync::atomic::Ordering::Relaxed);
+  }
+
+  /// Set the explicit visual annotation surface mode (`Disabled`, `Local`, `Remote`, or `Hybrid`).
+  #[must_use]
+  pub fn with_annotation_mode(mut self, mode: AnnotationMode) -> Self {
+    self.annotation_mode = mode;
     self
+  }
+
+  /// Active visual annotation surface mode for this server.
+  #[must_use]
+  pub const fn annotation_mode(&self) -> AnnotationMode {
+    self.annotation_mode
   }
 
   /// Whether the interactive `annotate` MCP tool is enabled for this server.
   #[must_use]
-  pub fn annotate_enabled(&self) -> bool {
-    self.annotate_enabled.load(std::sync::atomic::Ordering::Relaxed)
+  pub const fn annotate_enabled(&self) -> bool {
+    self.annotation_mode.is_enabled()
   }
 
   /// Return (or lazily create) the per-session live visual annotation store.

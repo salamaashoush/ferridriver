@@ -245,6 +245,7 @@ mod tests {
         intent: AnnotationIntent::Layout,
         note: "Align CTA button with price".into(),
         trusted_human_input: true,
+        author: None,
         target: PinTarget {
           interactive_locator: Some("getByRole('button', { name: 'Pay now' })".into()),
           exact_selector: Some("button[data-testid='pay-now']".into()),

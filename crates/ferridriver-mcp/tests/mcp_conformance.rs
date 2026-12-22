@@ -12,7 +12,7 @@ use ferridriver::backend::BackendKind;
 use ferridriver::response::Secrets;
 use ferridriver::state::ConnectMode;
 use ferridriver_mcp::mcp::{HttpClient, HttpOptions, Served, serve_http_on_listener};
-use ferridriver_mcp::server::{McpServer, McpServerConfig};
+use ferridriver_mcp::server::{AnnotationMode, McpServer, McpServerConfig};
 use ferrimock::mcp::manifest::McpManifest;
 use ferrimock_verify::{
   DiagnosticSeverity, FindingVerdict, McpCheckConfig, check_mcp_server, lint_mcp_manifest_security,
@@ -28,7 +28,9 @@ const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 struct ConformanceConfig {
   root: PathBuf,
   strict_sandbox: bool,
+  remote_artifacts: bool,
   annotate: Option<bool>,
+  annotation_mode: Option<AnnotationMode>,
   secrets: Secrets,
 }
 
@@ -37,7 +39,9 @@ impl ConformanceConfig {
     Self {
       root,
       strict_sandbox: false,
+      remote_artifacts: false,
       annotate: None,
+      annotation_mode: None,
       secrets: Secrets::default(),
     }
   }
@@ -47,8 +51,18 @@ impl ConformanceConfig {
     self
   }
 
+  fn with_remote_artifacts(mut self, remote: bool) -> Self {
+    self.remote_artifacts = remote;
+    self
+  }
+
   fn with_annotate(mut self, annotate: Option<bool>) -> Self {
     self.annotate = annotate;
+    self
+  }
+
+  fn with_annotation_mode(mut self, mode: Option<AnnotationMode>) -> Self {
+    self.annotation_mode = mode;
     self
   }
 
@@ -75,8 +89,32 @@ impl McpServerConfig for ConformanceConfig {
     self.strict_sandbox
   }
 
+  fn remote_artifacts(&self) -> bool {
+    self.remote_artifacts
+  }
+
   fn annotate(&self) -> bool {
-    self.annotate.unwrap_or(!self.strict_sandbox)
+    self.annotation_mode().is_enabled()
+  }
+
+  fn annotation_mode(&self) -> AnnotationMode {
+    self.annotation_mode.unwrap_or(match self.annotate {
+      Some(true) => {
+        if self.strict_sandbox {
+          AnnotationMode::Remote
+        } else {
+          AnnotationMode::Local
+        }
+      },
+      Some(false) => AnnotationMode::Disabled,
+      None => {
+        if self.strict_sandbox {
+          AnnotationMode::Disabled
+        } else {
+          AnnotationMode::Local
+        }
+      },
+    })
   }
 
   fn instance_health(&self, _instance: &str) -> Result<(), String> {
@@ -104,16 +142,33 @@ impl LiveHttpServer {
     annotate: Option<bool>,
     secrets: Secrets,
   ) -> anyhow::Result<Self> {
+    Self::spawn_full(token, None, strict_sandbox, false, annotate, None, secrets).await
+  }
+
+  async fn spawn_full(
+    token: Option<String>,
+    annotate_control_token: Option<String>,
+    strict_sandbox: bool,
+    remote_artifacts: bool,
+    annotate: Option<bool>,
+    annotation_mode: Option<AnnotationMode>,
+    secrets: Secrets,
+  ) -> anyhow::Result<Self> {
     let tmp = tempfile::tempdir().context("create temp dir")?;
     let cfg = ConformanceConfig::new(tmp.path().to_path_buf())
       .with_strict_sandbox(strict_sandbox)
+      .with_remote_artifacts(remote_artifacts)
       .with_annotate(annotate)
+      .with_annotation_mode(annotation_mode)
       .with_secrets(secrets);
     let server = McpServer::with_options(ConnectMode::Launch, BackendKind::CdpPipe, true, Arc::new(cfg));
     let server_handle = server.clone();
     let listener = TcpListener::bind((LOOPBACK, 0)).await.context("bind ephemeral port")?;
     let addr = listener.local_addr().context("listener local_addr")?;
-    let options = HttpOptions::default();
+    let options = HttpOptions {
+      annotate_control_token,
+      ..HttpOptions::default()
+    };
     let shutdown = options.shutdown.clone();
     let handle =
       tokio::spawn(async move { serve_http_on_listener(listener, vec![HttpClient { token, server }], options).await });
@@ -948,6 +1003,7 @@ async fn visual_annotations_resources_idempotency_subscriptions_and_opt_in_tool(
       intent: AnnotationIntent::Layout,
       note: "Align CTA button with price label".to_string(),
       trusted_human_input: true,
+      author: None,
       target: PinTarget {
         interactive_locator: Some("page.getByRole('button', { name: 'Pay now' })".to_string()),
         exact_selector: Some("#pay-now".to_string()),
@@ -1260,6 +1316,7 @@ async fn claude_code_channel_notification_pushes_redacted_framed_batch_over_sse(
       intent: AnnotationIntent::Fix,
       note: "Increase spacing above invoice table".to_string(),
       trusted_human_input: true,
+      author: None,
       target: PinTarget {
         interactive_locator: Some("page.getByRole('table')".to_string()),
         exact_selector: Some("#invoice-table".to_string()),
@@ -1332,6 +1389,432 @@ async fn claude_code_channel_notification_pushes_redacted_framed_batch_over_sse(
   );
 
   drop(sse_stream);
+  live.stop().await?;
+  Ok(())
+}
+
+// ============================================================================
+// Test 7: Remote AnnotationMode + strict sandbox + remote-artifacts +
+//         bearer-isolated `/annotate/*` control surface
+// ============================================================================
+
+#[tokio::test]
+#[expect(
+  clippy::too_many_lines,
+  reason = "end-to-end verification of Remote AnnotationMode, strict sandbox, remote-artifacts stripping, provenance formatting, and /annotate/* bearer isolation"
+)]
+async fn remote_annotation_mode_strict_sandbox_remote_artifacts_and_bearer_isolation() -> anyhow::Result<()> {
+  use ferridriver::annotate::{
+    Annotation, AnnotationAuthor, AnnotationBatch, AnnotationBatchState, AnnotationIntent, AnnotationKind,
+    GuardrailReport, OwnerFrame, PinTarget, SourceProvenance, VerifyReport, ViewportRect,
+  };
+
+  let mcp_token = "mcp-client-token-strict-111";
+  let control_token = "annotate-control-token-isolated-222";
+  let live = LiveHttpServer::spawn_full(
+    Some(mcp_token.to_string()),
+    Some(control_token.to_string()),
+    true,
+    true,
+    None,
+    Some(AnnotationMode::Remote),
+    Secrets::default(),
+  )
+  .await?;
+
+  let mut client = TestMcpClient::new(live.url.clone(), Some(mcp_token.to_string()))?;
+  let init_rpc = client.initialize().await?;
+
+  // 1. Remote mode under --sandbox strict + --remote-artifacts advertises `claude/channel`
+  //    AND exposes 15 tools (< 36,000 B) passing MCP-08 static security lint!
+  let claude_channel_cap = init_rpc
+    .get("result")
+    .and_then(|r| r.get("capabilities"))
+    .and_then(|c| c.get("experimental"))
+    .and_then(|e| e.get("claude/channel"));
+  ensure!(
+    claude_channel_cap.is_some_and(Value::is_object),
+    "Remote mode under strict sandbox must advertise capabilities.experimental[\"claude/channel\"]: {init_rpc}"
+  );
+
+  let tools_result = client.call_result("tools/list", json!({})).await?;
+  let resources_result = client.call_result("resources/list", json!({})).await?;
+  let templates_result = client.call_result("resources/templates/list", json!({})).await?;
+  let prompts_result = client.call_result("prompts/list", json!({})).await?;
+
+  let tools = tools_result
+    .get("tools")
+    .and_then(Value::as_array)
+    .context("remote tools/list missing tools")?;
+  let wire_bytes = serde_json::to_vec(&tools_result)
+    .context("serialize remote tools/list")?
+    .len();
+  eprintln!(
+    "[remote-strict] tools/list count={} wire_bytes={wire_bytes}",
+    tools.len()
+  );
+  ensure!(
+    tools.len() == 15,
+    "expected 15 tools in Remote + strict sandbox mode, got {}",
+    tools.len()
+  );
+  ensure!(
+    wire_bytes < 36_000,
+    "remote tools/list wire bytes {wire_bytes} exceeded 36,000 B budget"
+  );
+
+  let manifest_json = json!({
+    "serverInfo": init_rpc.get("result").and_then(|r| r.get("serverInfo")).cloned().unwrap_or_else(|| json!({})),
+    "protocolVersion": init_rpc.get("result").and_then(|r| r.get("protocolVersion")).cloned().unwrap_or_else(|| json!("2025-11-25")),
+    "instructions": init_rpc.get("result").and_then(|r| r.get("instructions")).cloned(),
+    "tools": tools_result.get("tools").cloned().unwrap_or_else(|| json!([])),
+    "resources": resources_result.get("resources").cloned().unwrap_or_else(|| json!([])),
+    "resourceTemplates": templates_result.get("resourceTemplates").cloned().unwrap_or_else(|| json!([])),
+    "prompts": prompts_result.get("prompts").cloned().unwrap_or_else(|| json!([])),
+  });
+  let manifest =
+    McpManifest::from_value(&manifest_json).map_err(|e| anyhow::anyhow!("parse remote McpManifest failed: {e}"))?;
+  let sec_findings = lint_mcp_manifest_security(&manifest);
+  ensure!(
+    sec_findings.is_empty(),
+    "MCP-08 manifest security lint failed in Remote + strict mode: {sec_findings:#?}"
+  );
+
+  // 2. Push a batch with host paths, author attribution, and untrusted_source_url owner_stack;
+  //    verify remote-artifacts strips host *_path fields while preserving artifact:// URIs,
+  //    and Markdown renders [by Alice] + untrusted_source_url in owner_stack!
+  let store = live.server.annotation_store("default");
+  let batch_id = store.next_batch_id();
+  store.push_batch(AnnotationBatch {
+    id: batch_id.clone(),
+    state: AnnotationBatchState::Pending,
+    url: "https://app.example.com/checkout".to_string(),
+    title: "Checkout".to_string(),
+    viewport_width: 1280.0,
+    viewport_height: 720.0,
+    device_pixel_ratio: 2.0,
+    prompt: None,
+    pins: vec![Annotation {
+      id: "pin_1".to_string(),
+      number: 1,
+      kind: AnnotationKind::Element,
+      intent: AnnotationIntent::Layout,
+      note: "Tighten card padding".to_string(),
+      trusted_human_input: true,
+      author: Some(AnnotationAuthor {
+        id: "usr_alice".to_string(),
+        name: "Alice".to_string(),
+        color: Some("#ff4d4f".to_string()),
+      }),
+      target: PinTarget {
+        interactive_locator: Some("page.getByRole('button', { name: 'Submit' })".to_string()),
+        exact_selector: Some("#submit-btn".to_string()),
+        tag: "button".to_string(),
+        rect: ViewportRect {
+          x: 40.0,
+          y: 90.0,
+          width: 140.0,
+          height: 44.0,
+        },
+        ..Default::default()
+      },
+      source: Some(SourceProvenance {
+        framework: Some("react".to_string()),
+        component: Some(OwnerFrame {
+          component: "SubmitButton".to_string(),
+          env: Some("Client".to_string()),
+          workspace_file: None,
+          untrusted_source_url: Some("https://cdn.example.com/src/SubmitButton.tsx".to_string()),
+          line: Some(18),
+          column: Some(4),
+        }),
+        owner_stack: vec![OwnerFrame {
+          component: "CheckoutCard".to_string(),
+          env: Some("Client".to_string()),
+          workspace_file: None,
+          untrusted_source_url: Some("https://cdn.example.com/src/CheckoutCard.tsx".to_string()),
+          line: Some(42),
+          column: None,
+        }],
+        island: None,
+        handlers: Vec::new(),
+      }),
+      css: None,
+      causal: None,
+      setup_steps: Vec::new(),
+      drop_crop_artifact: None,
+      created_at_ms: 1_700_000_000_000,
+    }],
+    before_clean_path: Some(PathBuf::from("/var/lib/secret-host-path/before-clean.png")),
+    annotated_image_path: Some(PathBuf::from("/var/lib/secret-host-path/annotated.png")),
+    before_clean_uri: Some(format!("artifact://annotations/{batch_id}/before-clean.png")),
+    annotated_image_uri: Some(format!("artifact://annotations/{batch_id}/annotated.png")),
+    tampered: false,
+    created_at_ms: 1_700_000_000_000,
+    console_error_baseline: 0,
+    page_error_baseline: 0,
+    last_verification: Some(VerifyReport {
+      batch_id: batch_id.clone(),
+      passed: true,
+      verified_at_ms: 1_700_000_005_000,
+      pins: Vec::new(),
+      guardrails: GuardrailReport::default(),
+      before_after_path: Some(PathBuf::from("/var/lib/secret-host-path/verify.png")),
+      before_after_uri: Some(format!("artifact://annotations/{batch_id}/verify.png")),
+      graduated: None,
+    }),
+  });
+
+  // 2a. Resource JSON strips host paths and preserves artifact:// URIs.
+  let res_read = client
+    .call_result(
+      "resources/read",
+      json!({ "uri": "browser://session/default/annotations" }),
+    )
+    .await?;
+  let res_text = res_read
+    .get("contents")
+    .and_then(Value::as_array)
+    .and_then(|a| a.first())
+    .and_then(|c| c.get("text"))
+    .and_then(Value::as_str)
+    .context("remote annotations resource missing text")?;
+  ensure!(
+    !res_text.contains("secret-host-path"),
+    "host path leaked in browser://session/default/annotations JSON: {res_text}"
+  );
+  let res_json: Value = serde_json::from_str(res_text).context("parse remote annotations JSON")?;
+  let first_batch = res_json
+    .get("batches")
+    .and_then(Value::as_array)
+    .and_then(|a| a.first())
+    .context("missing first batch")?;
+  ensure!(first_batch.get("beforeCleanPath").is_none());
+  ensure!(first_batch.get("annotatedImagePath").is_none());
+  ensure!(
+    first_batch
+      .get("lastVerification")
+      .and_then(|v| v.get("beforeAfterPath"))
+      .is_none()
+  );
+  ensure!(
+    first_batch.get("beforeCleanUri").and_then(Value::as_str)
+      == Some(format!("artifact://annotations/{batch_id}/before-clean.png").as_str())
+  );
+  ensure!(
+    first_batch.get("annotatedImageUri").and_then(Value::as_str)
+      == Some(format!("artifact://annotations/{batch_id}/annotated.png").as_str())
+  );
+  ensure!(
+    first_batch
+      .get("lastVerification")
+      .and_then(|v| v.get("beforeAfterUri"))
+      .and_then(Value::as_str)
+      == Some(format!("artifact://annotations/{batch_id}/verify.png").as_str())
+  );
+
+  // 2b. inspect(type="annotations", format="json") also strips host paths.
+  let inspect_json_res = client
+    .call_result(
+      "tools/call",
+      json!({ "name": "inspect", "arguments": { "type": "annotations", "format": "json" } }),
+    )
+    .await?;
+  let inspect_json_text = inspect_json_res
+    .get("content")
+    .and_then(Value::as_array)
+    .and_then(|a| a.first())
+    .and_then(|c| c.get("text"))
+    .and_then(Value::as_str)
+    .context("inspect(annotations, json) missing text")?;
+  ensure!(
+    !inspect_json_text.contains("secret-host-path"),
+    "host path leaked in inspect(annotations, json): {inspect_json_text}"
+  );
+  ensure!(
+    inspect_json_text.contains("artifact://annotations/"),
+    "artifact:// URI missing in inspect(annotations, json): {inspect_json_text}"
+  );
+
+  // 2c. inspect(type="annotations") Markdown shows [by Alice] and untrusted_source_url in owner_stack.
+  let inspect_md_res = client
+    .call_result(
+      "tools/call",
+      json!({ "name": "inspect", "arguments": { "type": "annotations" } }),
+    )
+    .await?;
+  let inspect_md_text = inspect_md_res
+    .get("content")
+    .and_then(Value::as_array)
+    .and_then(|a| a.first())
+    .and_then(|c| c.get("text"))
+    .and_then(Value::as_str)
+    .context("inspect(annotations, md) missing text")?;
+  ensure!(
+    inspect_md_text.contains("## #1 [layout] [by Alice]"),
+    "missing [by Alice] author label in pin heading: {inspect_md_text}"
+  );
+  ensure!(
+    inspect_md_text.contains("Owner stack: CheckoutCard (https://cdn.example.com/src/CheckoutCard.tsx:42)"),
+    "missing untrusted_source_url fallback in owner_stack: {inspect_md_text}"
+  );
+
+  // 3. connect(headless: true, annotate: true) is permitted under strict_sandbox + Remote
+  //    (reaches instance_health rather than strict sandbox/headed rejection), while
+  //    connect(headless: false) is STILL rejected by strict sandbox.
+  let conn_remote = client
+    .call_result(
+      "tools/call",
+      json!({ "name": "connect", "arguments": { "headless": true, "annotate": true } }),
+    )
+    .await?;
+  let conn_remote_text = conn_remote
+    .get("content")
+    .and_then(Value::as_array)
+    .and_then(|a| a.first())
+    .and_then(|c| c.get("text"))
+    .and_then(Value::as_str)
+    .unwrap_or("");
+  ensure!(
+    conn_remote_text.contains("browser disabled in conformance test"),
+    "connect(headless=true, annotate=true) in Remote mode should pass validation and hit instance_health, got: {conn_remote_text}"
+  );
+
+  let conn_headed = client
+    .call_result(
+      "tools/call",
+      json!({ "name": "connect", "arguments": { "headless": false } }),
+    )
+    .await?;
+  let conn_headed_text = conn_headed
+    .get("content")
+    .and_then(Value::as_array)
+    .and_then(|a| a.first())
+    .and_then(|c| c.get("text"))
+    .and_then(Value::as_str)
+    .unwrap_or("");
+  ensure!(
+    conn_headed_text.contains("strict sandbox"),
+    "connect(headless=false) must remain blocked under strict sandbox, got: {conn_headed_text}"
+  );
+
+  // 4. Bearer token isolation on `/annotate/*` vs `/mcp`:
+  let http = reqwest::Client::new();
+  let base = format!("http://{}", live.addr);
+
+  // 4a. Missing token -> 401 on /annotate/events, /annotate/submit, /annotate/clear
+  for (method, path) in [
+    ("GET", "/annotate/events?session=default"),
+    ("POST", "/annotate/submit"),
+    ("POST", "/annotate/clear"),
+  ] {
+    let req = if method == "GET" {
+      http.get(format!("{base}{path}"))
+    } else {
+      http.post(format!("{base}{path}")).json(&json!({}))
+    };
+    let resp = req.send().await?;
+    ensure!(
+      resp.status().as_u16() == 401,
+      "{method} {path} without token expected 401, got {}",
+      resp.status()
+    );
+  }
+
+  // 4b. MCP token MUST get 401 on /annotate/events and /annotate/submit (strict bearer isolation!)
+  let mcp_on_events = http
+    .get(format!("{base}/annotate/events?session=default"))
+    .header(reqwest::header::AUTHORIZATION, format!("Bearer {mcp_token}"))
+    .send()
+    .await?;
+  ensure!(
+    mcp_on_events.status().as_u16() == 401,
+    "MCP token on /annotate/events must get 401, got {}",
+    mcp_on_events.status()
+  );
+
+  let mcp_on_submit = http
+    .post(format!("{base}/annotate/submit"))
+    .header(reqwest::header::AUTHORIZATION, format!("Bearer {mcp_token}"))
+    .json(&json!({}))
+    .send()
+    .await?;
+  ensure!(
+    mcp_on_submit.status().as_u16() == 401,
+    "MCP token on /annotate/submit must get 401, got {}",
+    mcp_on_submit.status()
+  );
+
+  // 4c. Control token MUST get 401 on /mcp (strict isolation in reverse too!)
+  let ctrl_on_mcp = http
+    .post(&live.url)
+    .header(reqwest::header::AUTHORIZATION, format!("Bearer {control_token}"))
+    .header(reqwest::header::CONTENT_TYPE, "application/json")
+    .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+    .body(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"bad","version":"0.1"}}}"#)
+    .send()
+    .await?;
+  ensure!(
+    ctrl_on_mcp.status().as_u16() == 401,
+    "annotate_control_token on /mcp must get 401, got {}",
+    ctrl_on_mcp.status()
+  );
+
+  // 4d. Disallowed browser Origin with valid control token -> 403 Forbidden
+  let bad_origin = http
+    .post(format!("{base}/annotate/clear"))
+    .header(reqwest::header::AUTHORIZATION, format!("Bearer {control_token}"))
+    .header(reqwest::header::ORIGIN, "https://evil.example")
+    .json(&json!({}))
+    .send()
+    .await?;
+  ensure!(
+    bad_origin.status().as_u16() == 403,
+    "disallowed Origin on /annotate/clear expected 403, got {}",
+    bad_origin.status()
+  );
+
+  // 4e. Valid annotate_control_token (no Origin, server-to-server) succeeds!
+  let clear_ok = http
+    .post(format!("{base}/annotate/clear"))
+    .header(reqwest::header::AUTHORIZATION, format!("Bearer {control_token}"))
+    .json(&json!({ "session": "default" }))
+    .send()
+    .await?;
+  ensure!(
+    clear_ok.status().as_u16() == 200,
+    "valid annotate_control_token on /annotate/clear expected 200, got {}",
+    clear_ok.status()
+  );
+  let clear_body: Value = clear_ok.json().await?;
+  ensure!(clear_body.get("cleared").and_then(Value::as_bool) == Some(true));
+
+  let del_ok = http
+    .delete(format!("{base}/annotate/pins/pin_999?session=default"))
+    .header(reqwest::header::AUTHORIZATION, format!("Bearer {control_token}"))
+    .send()
+    .await?;
+  ensure!(
+    del_ok.status().as_u16() == 200,
+    "valid annotate_control_token on DELETE /annotate/pins/{{pin_id}} expected 200, got {}",
+    del_ok.status()
+  );
+  let del_body: Value = del_ok.json().await?;
+  ensure!(del_body.get("deleted").and_then(Value::as_bool) == Some(false));
+
+  // 4f. Valid annotate_control_token on /annotate/events passes auth (reaches page resolution,
+  //     which returns 503 here only because ConformanceConfig disables browser launch).
+  let events_authed = http
+    .get(format!("{base}/annotate/events?session=default"))
+    .header(reqwest::header::AUTHORIZATION, format!("Bearer {control_token}"))
+    .send()
+    .await?;
+  ensure!(
+    events_authed.status().as_u16() == 503,
+    "valid annotate_control_token on /annotate/events should pass auth and return 503 in browserless conformance test, got {}",
+    events_authed.status()
+  );
+
   live.stop().await?;
   Ok(())
 }

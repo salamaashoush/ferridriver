@@ -1,6 +1,7 @@
 //! Configuration trait and defaults for [`crate::server::McpServer`].
 
 use ferridriver::state::ConnectMode;
+pub use ferridriver_config::mcp::AnnotationMode;
 
 /// Trait for customizing the MCP server behavior.
 ///
@@ -258,6 +259,18 @@ pub trait McpServerConfig: Send + Sync + 'static {
   /// disabled in strict sandbox = 14 tools).
   fn annotate(&self) -> bool {
     !self.strict_sandbox()
+  }
+
+  /// Active visual annotation surface mode (`Disabled`, `Local`, `Remote`, or `Hybrid`).
+  ///
+  /// Default: [`AnnotationMode::Local`] when [`Self::annotate`] is `true`,
+  /// otherwise [`AnnotationMode::Disabled`].
+  fn annotation_mode(&self) -> AnnotationMode {
+    if self.annotate() {
+      AnnotationMode::Local
+    } else {
+      AnnotationMode::Disabled
+    }
   }
 }
 

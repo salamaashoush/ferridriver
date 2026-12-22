@@ -16,6 +16,8 @@
 
 pub(crate) mod bridge;
 pub mod composite;
+pub mod hub;
+pub mod location;
 pub mod resolver;
 pub mod source_map;
 pub mod store;
@@ -37,7 +39,10 @@ use crate::observed::ObservedFilter;
 use crate::page::Page;
 
 use bridge::{AnnotateController, AnnotateHudHandle, CollectDropGuard, HudEvent, HudMode, RawBatchSubmit, RawPinEvent};
-use resolver::{ProvenanceResolver, collect_causal_context};
+use hub::ResolverPool;
+pub use hub::{AnnotationHub, ExternalSurfaceGuard, RemoteCollectGuard};
+pub use location::inspect_point;
+use resolver::collect_causal_context;
 pub use store::{
   AnnotationStore, MAX_BATCHES, discovery_descriptor_path, event_descriptor_dir, event_descriptor_path,
   is_loopback_ws_endpoint, read_live_discovery_descriptor, read_live_event_descriptor,
@@ -45,19 +50,17 @@ pub use store::{
   write_discovery_descriptor, write_event_descriptor,
 };
 pub use types::{
-  AnnotateDiscoveryDescriptor, AnnotateEventDescriptor, AnnotateOptions, AnnotateSupport, Annotation, AnnotationBatch,
-  AnnotationBatchState, AnnotationIntent, AnnotationKind, BoxModelSummary, CausalConsoleError, CausalContext,
-  CausalNetworkFailure, CssProvenance, CssRuleMatch, DesignTokenMatch, GeometryDelta, GraduatedCheck, GuardrailReport,
-  HandlerProvenance, OwnerFrame, PinTarget, PinVerifyResult, PinVerifyStatus, SetupStep, SiblingAlignment,
-  SourceProvenance, StyleDelta, VerifyOptions, VerifyReport, ViewportRect,
+  AnnotateDiscoveryDescriptor, AnnotateEventDescriptor, AnnotateOptions, AnnotateSupport, Annotation, AnnotationAuthor,
+  AnnotationBatch, AnnotationBatchState, AnnotationHubEvent, AnnotationIntent, AnnotationKind, BoxModelSummary,
+  CausalConsoleError, CausalContext, CausalNetworkFailure, CssProvenance, CssRuleMatch, DesignTokenMatch,
+  GeometryDelta, GraduatedCheck, GuardrailReport, HandlerProvenance, OwnerFrame, PinInput, PinPatch, PinTarget,
+  PinVerifyResult, PinVerifyStatus, PointInspectResult, SetupStep, SiblingAlignment, SourceProvenance, StagedPinView,
+  StyleDelta, VerifyOptions, VerifyReport, ViewportRect,
 };
 pub use verify::verify_batch;
 
-/// Callback invoked whenever a Mode B annotation batch is finalized and pushed into a store.
+/// Callback invoked whenever an annotation batch is finalized and pushed into a store.
 pub type BatchNotifyFn = Arc<dyn Fn(&AnnotationBatch) + Send + Sync>;
-
-/// Broadcast channel capacity for finalized Mode B annotation batches.
-const MODE_B_BROADCAST_CAPACITY: usize = 16;
 
 /// Per-page annotation controller state stored on [`Page`].
 pub(crate) struct AnnotatePageState {
@@ -65,12 +68,8 @@ pub(crate) struct AnnotatePageState {
   mode_b_handle: Option<AnnotateHudHandle>,
   /// Background worker processing Mode B capture-on-drop and batch queue events.
   mode_b_task: Option<tokio::task::JoinHandle<()>>,
-  /// Broadcast sender for finalized Mode B [`AnnotationBatch`]es.
-  mode_b_batch_tx: Option<broadcast::Sender<AnnotationBatch>>,
-  /// Live count of pins currently staged on the active Mode B HUD.
-  mode_b_pin_count: Arc<AtomicUsize>,
-  /// Attached annotation store (defaults to a page-local store; MCP attaches its session store).
-  store: Arc<AnnotationStore>,
+  /// Surface-agnostic annotation hub shared by local HUD, remote viewers, and SDK callers.
+  hub: Arc<AnnotationHub>,
 }
 
 impl Default for AnnotatePageState {
@@ -78,30 +77,73 @@ impl Default for AnnotatePageState {
     Self {
       mode_b_handle: None,
       mode_b_task: None,
-      mode_b_batch_tx: None,
-      mode_b_pin_count: Arc::new(AtomicUsize::new(0)),
-      store: Arc::new(AnnotationStore::new()),
+      hub: Arc::new(AnnotationHub::new(Arc::new(AnnotationStore::new()))),
     }
   }
 }
 
 impl AnnotatePageState {
-  /// Show a brief non-blocking toast on the active Mode B HUD, if present.
+  /// Return the page's surface-agnostic [`AnnotationHub`].
+  #[must_use]
+  pub(crate) fn hub(&self) -> Arc<AnnotationHub> {
+    Arc::clone(&self.hub)
+  }
+
+  /// Show a brief non-blocking toast on the active Mode B HUD (if mounted) and broadcast
+  /// to any attached external annotation surfaces.
+  ///
+  /// Verification outcome notifications are promoted into rich two-way `setAgentStatus`
+  /// updates on the HUD so badges, the dock status pill, and the Sent drawer update live
+  /// without emitting duplicate toasts.
   pub(crate) fn show_toast_if_active(&self, message: &str) {
     if let Some(ref handle) = self.mode_b_handle {
-      handle.show_toast(message);
+      if let Some(status) = self.build_verify_status_for_toast(message) {
+        handle.set_agent_status(status);
+      } else {
+        handle.show_toast(message);
+      }
     }
+    self.hub.notify_toast(message);
+  }
+
+  fn build_verify_status_for_toast(&self, message: &str) -> Option<serde_json::Value> {
+    let passed = if message.starts_with("Verified") {
+      true
+    } else if message.starts_with("Verification") {
+      false
+    } else {
+      return None;
+    };
+
+    let store = self.hub.store();
+    let batches = store.list();
+    let latest_report = batches
+      .iter()
+      .filter_map(|batch| batch.last_verification.as_ref())
+      .filter(|report| report.passed == passed)
+      .max_by_key(|report| report.verified_at_ms);
+
+    if let Some(report) = latest_report {
+      return Some(build_verified_agent_status(report));
+    }
+
+    Some(serde_json::json!({
+      "state": if passed { "verified" } else { "regressed" },
+      "passed": passed,
+      "summary": message,
+      "pins": [],
+    }))
   }
 
   /// Borrow the current page-attached [`AnnotationStore`].
   #[must_use]
   pub(crate) fn store(&self) -> Arc<AnnotationStore> {
-    Arc::clone(&self.store)
+    self.hub.store()
   }
 
   /// Replace the current page-attached [`AnnotationStore`].
-  pub(crate) fn set_store(&mut self, store: Arc<AnnotationStore>) {
-    self.store = store;
+  pub(crate) fn set_store(&self, store: Arc<AnnotationStore>) {
+    self.hub.set_store(store);
   }
 
   /// Whether Mode B (always-on floating HUD) is currently active on this page.
@@ -110,13 +152,15 @@ impl AnnotatePageState {
     self.mode_b_handle.is_some()
   }
 
-  /// Subscribe to finalized Mode B batches and live staged pin count when Mode B is active.
+  /// Subscribe to finalized batches and live staged pin count when Mode B or an external
+  /// annotation surface is active on this page.
   #[must_use]
   pub(crate) fn subscribe_mode_b(&self) -> Option<(broadcast::Receiver<AnnotationBatch>, Arc<AtomicUsize>)> {
-    self
-      .mode_b_batch_tx
-      .as_ref()
-      .map(|tx| (tx.subscribe(), Arc::clone(&self.mode_b_pin_count)))
+    if self.mode_b_handle.is_some() || self.hub.has_external_surface() {
+      Some(self.hub.subscribe_batches())
+    } else {
+      None
+    }
   }
 
   /// Shut down any active Mode B HUD controller and background worker.
@@ -127,8 +171,7 @@ impl AnnotatePageState {
     if let Some(task) = self.mode_b_task.take() {
       task.abort();
     }
-    self.mode_b_batch_tx = None;
-    self.mode_b_pin_count.store(0, Ordering::Relaxed);
+    self.hub.reset_staged_count_if_no_external_surface();
   }
 }
 
@@ -362,37 +405,27 @@ pub async fn enable_mode_b(
 
   let mut state = page.annotate_state.lock().await;
   state.disable_mode_b();
-  state.store = Arc::clone(&store);
+  state.set_store(store);
+  let hub = state.hub();
 
   let (handle, event_rx) = AnnotateController::start(cdp, HudMode::Enable, options.prompt.clone()).await?;
-  let (batch_tx, _initial_rx) = broadcast::channel(MODE_B_BROADCAST_CAPACITY);
-  let pin_count = Arc::new(AtomicUsize::new(0));
 
   let worker_page = Arc::clone(page);
   let worker_handle = handle.clone();
-  let worker_store = Arc::clone(&store);
-  let worker_batch_tx = batch_tx.clone();
-  let worker_pin_count = Arc::clone(&pin_count);
   let task = tokio::spawn(async move {
     Box::pin(run_mode_b_worker(
       worker_page,
       worker_handle,
       event_rx,
       options,
-      ModeBWorkerSink {
-        store: worker_store,
-        on_batch,
-        batch_tx: worker_batch_tx,
-        pin_count: worker_pin_count,
-      },
+      hub,
+      on_batch,
     ))
     .await;
   });
 
   state.mode_b_handle = Some(handle);
   state.mode_b_task = Some(task);
-  state.mode_b_batch_tx = Some(batch_tx);
-  state.mode_b_pin_count = pin_count;
   Ok(())
 }
 
@@ -411,14 +444,14 @@ async fn run_collect_event_worker(
   options: AnnotateOptions,
   submit_tx: oneshot::Sender<Result<RawBatchSubmit>>,
 ) {
-  let mut resolver: Option<ProvenanceResolver> = None;
+  let mut resolvers = ResolverPool::new(options.workspace_root.clone());
   let mut submit_tx = Some(submit_tx);
 
   while let Some(event) = event_rx.recv().await {
     match event {
       HudEvent::PinDropped(raw_pin) => {
         pin_count.fetch_add(1, Ordering::Relaxed);
-        let state = Box::pin(capture_pin_on_drop(&page, &handle, &mut resolver, &raw_pin, &options)).await;
+        let state = Box::pin(capture_pin_on_drop(&page, &handle, &mut resolvers, &raw_pin, &options)).await;
         if let Some(label) = build_preview_label(&state.annotation) {
           handle.update_pin_preview(raw_pin.pin_id.clone(), label, raw_pin.session_id.clone());
         }
@@ -458,16 +491,7 @@ async fn run_collect_event_worker(
     }
   }
 
-  if let Some(res) = resolver {
-    res.close().await;
-  }
-}
-
-struct ModeBWorkerSink {
-  store: Arc<AnnotationStore>,
-  on_batch: Option<BatchNotifyFn>,
-  batch_tx: broadcast::Sender<AnnotationBatch>,
-  pin_count: Arc<AtomicUsize>,
+  resolvers.close().await;
 }
 
 async fn run_mode_b_worker(
@@ -475,80 +499,42 @@ async fn run_mode_b_worker(
   handle: AnnotateHudHandle,
   mut event_rx: mpsc::UnboundedReceiver<HudEvent>,
   options: AnnotateOptions,
-  sink: ModeBWorkerSink,
+  hub: Arc<AnnotationHub>,
+  on_batch: Option<BatchNotifyFn>,
 ) {
-  let mut resolver: Option<ProvenanceResolver> = None;
-  let mut captured: FxHashMap<String, CapturedPinState> = FxHashMap::default();
-  let (mut console_baseline, mut page_error_baseline) = capture_error_baselines(&page);
-
   while let Some(event) = event_rx.recv().await {
     match event {
       HudEvent::PinDropped(raw_pin) => {
-        sink.pin_count.fetch_add(1, Ordering::Relaxed);
-        let state = Box::pin(capture_pin_on_drop(&page, &handle, &mut resolver, &raw_pin, &options)).await;
-        if let Some(label) = build_preview_label(&state.annotation) {
-          handle.update_pin_preview(raw_pin.pin_id.clone(), label, raw_pin.session_id.clone());
+        let view = Box::pin(hub.stage_hud_pin(&page, &handle, &raw_pin, &options)).await;
+        if let Some(label) = view.preview_label {
+          handle.update_pin_preview(raw_pin.pin_id, label, raw_pin.session_id);
         }
-        captured.insert(raw_pin.pin_id, state);
       },
       HudEvent::PinUpdated(update) => {
-        if let Some(existing) = captured.get_mut(&update.pin_id) {
-          apply_pin_update(&mut existing.annotation, &update);
-        }
+        let _ = hub.update_hud_pin(&update).await;
       },
       HudEvent::PinDeleted { pin_id, .. } => {
-        if captured.remove(&pin_id).is_some() {
-          let _ = sink
-            .pin_count
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| Some(c.saturating_sub(1)));
-        }
+        let _ = hub.delete_pin(&pin_id).await;
       },
       HudEvent::BatchSubmitted(submit) => {
-        sink.pin_count.store(0, Ordering::Relaxed);
-        let taken = std::mem::take(&mut captured);
-        let started_at_ms = now_ms();
-        match Box::pin(build_final_batch(
-          &page,
-          &handle,
-          submit,
-          taken,
-          &options,
-          Some(&sink.store),
-          AnnotationBatchState::Pending,
-          console_baseline,
-          page_error_baseline,
-          started_at_ms,
-        ))
-        .await
-        {
+        match Box::pin(hub.submit_hud_batch(&page, &handle, submit, &options, on_batch.as_ref())).await {
           Ok(batch) => {
-            handle.show_toast(format!("Queued {} ({} pin(s))", batch.id, batch.pins.len()));
-            if let Some(ref notify) = sink.on_batch {
-              notify(&batch);
-            }
-            let _ = sink.batch_tx.send(batch);
+            handle.set_agent_status(build_sent_agent_status(&batch));
           },
           Err(err) => {
             tracing::warn!(%err, "failed to finalize Mode B annotation batch");
-            handle.show_toast("Failed to queue annotations");
+            handle.set_agent_status(serde_json::json!({
+              "state": "error",
+              "summary": "Failed to send annotations",
+            }));
           },
-        }
-        (console_baseline, page_error_baseline) = capture_error_baselines(&page);
-        if let Some(ref mut res) = resolver {
-          res.disable_debugger().await;
         }
       },
       HudEvent::BatchCancelled { .. } => {
-        sink.pin_count.store(0, Ordering::Relaxed);
-        captured.clear();
-        if let Some(ref mut res) = resolver {
-          res.disable_debugger().await;
-        }
+        hub.clear_staged().await;
       },
       HudEvent::HudToggled { active: false, .. } => {
-        if let Some(ref mut res) = resolver {
-          res.disable_debugger().await;
-        }
+        hub.disable_debuggers().await;
       },
       HudEvent::HudToggled { active: true, .. } => {},
       HudEvent::TamperDetected { reason } => {
@@ -557,15 +543,13 @@ async fn run_mode_b_worker(
     }
   }
 
-  if let Some(res) = resolver {
-    res.close().await;
-  }
+  hub.close_resolvers().await;
 }
 
 async fn capture_pin_on_drop(
   page: &Arc<Page>,
   handle: &AnnotateHudHandle,
-  resolver: &mut Option<ProvenanceResolver>,
+  resolvers: &mut ResolverPool,
   raw: &RawPinEvent,
   options: &AnnotateOptions,
 ) -> CapturedPinState {
@@ -581,20 +565,13 @@ async fn capture_pin_on_drop(
     && let Ok(Some(resolved_node)) = handle.resolve_pin_backend_node_id(raw).await
   {
     if !resolved_node.frame_path.is_empty() {
-      target.frame_path = resolved_node.frame_path;
+      target.frame_path.clone_from(&resolved_node.frame_path);
     }
 
-    // Lazily create a ProvenanceResolver on the main page if not yet created.
-    if resolver.is_none()
-      && let Ok(r) = ProvenanceResolver::for_page(page, options.workspace_root.clone()).await
+    if let Some(prov) = resolvers
+      .resolve_for_node(page, &resolved_node, options.resolve_sources)
+      .await
     {
-      *resolver = Some(r);
-    }
-
-    if let Some(res) = resolver.as_mut() {
-      let prov = res
-        .resolve_element(resolved_node.backend_node_id, options.resolve_sources)
-        .await;
       source = prov.source;
       css = prov.css;
       if prov.ax.role.is_some() {
@@ -610,7 +587,7 @@ async fn capture_pin_on_drop(
         && box_rect.is_non_empty()
         && !target.rect.is_non_empty()
       {
-        target.rect = box_rect;
+        target.rect = location::offset_rect(box_rect, resolved_node.frame_offset);
       }
     }
   }
@@ -646,6 +623,7 @@ async fn capture_pin_on_drop(
     intent: raw.intent,
     note: raw.note.clone(),
     trusted_human_input: true,
+    author: None,
     target,
     source,
     css,
@@ -695,7 +673,7 @@ async fn build_final_batch(
   let mut pins = Vec::with_capacity(raw.pins.len());
 
   // Reconcile each submitted pin with its capture-on-drop provenance (or resolve lazily if missed).
-  let mut fallback_resolver: Option<ProvenanceResolver> = None;
+  let mut fallback_resolvers = ResolverPool::new(options.workspace_root.clone());
   for (idx, submitted) in raw.pins.into_iter().enumerate() {
     tampered |= submitted.tampered;
     let number = u32::try_from(idx + 1).unwrap_or(u32::MAX);
@@ -718,7 +696,7 @@ async fn build_final_batch(
       let cap = Box::pin(capture_pin_on_drop(
         page,
         handle,
-        &mut fallback_resolver,
+        &mut fallback_resolvers,
         &submitted,
         options,
       ))
@@ -739,9 +717,7 @@ async fn build_final_batch(
     pins.push(pin);
   }
 
-  if let Some(res) = fallback_resolver {
-    res.close().await;
-  }
+  fallback_resolvers.close().await;
 
   // Ensure we always have a clean baseline PNG (routed via screenshotter so HUD is hidden and secrets masked).
   let clean_png = match best_clean_png {
@@ -954,7 +930,7 @@ pub fn read_batch_image(path: Option<&Path>) -> Option<Vec<u8>> {
   std::fs::read(path?).ok()
 }
 
-fn require_cdp_page(page: &Page) -> Result<crate::backend::cdp::CdpPage> {
+pub(crate) fn require_cdp_page(page: &Page) -> Result<crate::backend::cdp::CdpPage> {
   match page.inner() {
     AnyPage::Cdp(cdp) if !cdp.is_lightpanda() => Ok(cdp.clone()),
     AnyPage::Cdp(_) => Err(FerriError::unsupported(
@@ -966,17 +942,19 @@ fn require_cdp_page(page: &Page) -> Result<crate::backend::cdp::CdpPage> {
   }
 }
 
-fn capture_error_baselines(page: &Page) -> (usize, usize) {
+pub(crate) fn capture_error_baselines(page: &Page) -> (usize, usize) {
   let console_errors = page
-    .console_messages(ObservedFilter::default())
+    .console_messages(ObservedFilter::All)
     .into_iter()
-    .filter(|m| m.type_str().eq_ignore_ascii_case("error"))
+    .filter(|m| {
+      m.type_str().eq_ignore_ascii_case("error") && !verify::is_ignorable_favicon_error(m.text(), &m.location().url)
+    })
     .count();
-  let page_errors = page.page_errors(ObservedFilter::default()).len();
+  let page_errors = page.page_errors(ObservedFilter::All).len();
   (console_errors, page_errors)
 }
 
-async fn query_viewport_metrics(page: &Page) -> ((f64, f64), f64) {
+pub(crate) async fn query_viewport_metrics(page: &Page) -> ((f64, f64), f64) {
   let js =
     "(() => ({ w: window.innerWidth || 1280, h: window.innerHeight || 720, dpr: window.devicePixelRatio || 1 }))()";
   if let Ok(Some(val)) = page.inner.evaluate(js).await {
@@ -988,7 +966,7 @@ async fn query_viewport_metrics(page: &Page) -> ((f64, f64), f64) {
   ((1280.0, 720.0), 1.0)
 }
 
-fn raw_pin_to_target(raw: &RawPinEvent) -> PinTarget {
+pub(crate) fn raw_pin_to_target(raw: &RawPinEvent) -> PinTarget {
   PinTarget {
     interactive_locator: None,
     exact_selector: raw.exact_selector.clone(),
@@ -1039,7 +1017,7 @@ fn apply_pin_update(ann: &mut Annotation, update: &bridge::RawPinUpdate) {
   }
 }
 
-fn build_preview_label(ann: &Annotation) -> Option<String> {
+pub(crate) fn build_preview_label(ann: &Annotation) -> Option<String> {
   if let Some(ref src) = ann.source {
     let preferred = src.owner_stack.first().or(src.component.as_ref());
     if let Some(frame) = preferred {
@@ -1056,7 +1034,7 @@ fn build_preview_label(ann: &Annotation) -> Option<String> {
   ann.target.exact_selector.clone()
 }
 
-fn synthesize_interactive_locator(target: &PinTarget) -> Option<String> {
+pub(crate) fn synthesize_interactive_locator(target: &PinTarget) -> Option<String> {
   if let Some(ref tid) = target.test_id
     && !tid.is_empty()
   {
@@ -1082,7 +1060,116 @@ const fn intent_label(intent: AnnotationIntent) -> &'static str {
   }
 }
 
-fn now_ms() -> u64 {
+const fn pin_verify_status_label(status: PinVerifyStatus) -> &'static str {
+  match status {
+    PinVerifyStatus::Verified => "verified",
+    PinVerifyStatus::Regressed => "regressed",
+    PinVerifyStatus::Removed => "removed",
+    PinVerifyStatus::Ambiguous => "ambiguous",
+  }
+}
+
+fn build_sent_agent_status(batch: &AnnotationBatch) -> serde_json::Value {
+  let pins: Vec<serde_json::Value> = batch
+    .pins
+    .iter()
+    .map(|pin| {
+      serde_json::json!({
+        "pinId": pin.id,
+        "number": pin.number,
+        "intent": intent_label(pin.intent),
+        "note": pin.note,
+        "label": build_preview_label(pin),
+        "status": "sent",
+      })
+    })
+    .collect();
+  let count = batch.pins.len();
+  let suffix = if count == 1 { "" } else { "s" };
+  serde_json::json!({
+    "state": "sent",
+    "batchId": batch.id,
+    "pinCount": count,
+    "summary": format!("Sent {} ({count} pin{suffix}) — Agent working…", batch.id),
+    "pins": pins,
+  })
+}
+
+fn format_pin_delta_summary(pin: &PinVerifyResult) -> String {
+  let mut parts: Vec<String> = Vec::new();
+  if let Some(ref geo) = pin.geometry_delta {
+    if geo.dx.abs() >= 1.0 || geo.dy.abs() >= 1.0 {
+      parts.push(format!("pos ({:+.0}, {:+.0})", geo.dx, geo.dy));
+    }
+    if geo.dw.abs() >= 1.0 || geo.dh.abs() >= 1.0 {
+      parts.push(format!("size ({:+.0}x{:+.0})", geo.dw, geo.dh));
+    }
+  }
+  for delta in pin.style_deltas.iter().take(2) {
+    parts.push(format!("{}: {} -> {}", delta.property, delta.before, delta.after));
+  }
+  if let Some(pct) = pin.pixel_diff_percent
+    && pct > 0.05
+  {
+    parts.push(format!("{pct:.1}% px"));
+  }
+  if parts.is_empty() && !pin.guardrails.issues.is_empty() {
+    return pin.guardrails.issues.join(" · ");
+  }
+  parts.join(" · ")
+}
+
+fn build_verified_agent_status(report: &VerifyReport) -> serde_json::Value {
+  let pins: Vec<serde_json::Value> = report
+    .pins
+    .iter()
+    .map(|pin| {
+      let delta_summary = format_pin_delta_summary(pin);
+      serde_json::json!({
+        "pinId": pin.pin_id,
+        "number": pin.number,
+        "status": pin_verify_status_label(pin.status),
+        "deltaSummary": delta_summary,
+        "issues": pin.guardrails.issues,
+      })
+    })
+    .collect();
+
+  let total = report.pins.len();
+  let verified = report
+    .pins
+    .iter()
+    .filter(|p| p.status == PinVerifyStatus::Verified)
+    .count();
+  let regressed = report
+    .pins
+    .iter()
+    .filter(|p| p.status == PinVerifyStatus::Regressed)
+    .count();
+
+  let summary = if report.passed {
+    if total > 0 {
+      format!("Verified {} ({verified}/{total} passed)", report.batch_id)
+    } else {
+      format!("Verified {}", report.batch_id)
+    }
+  } else if regressed > 0 {
+    let suffix = if regressed == 1 { "" } else { "s" };
+    format!("Regressions in {} ({regressed} pin{suffix} regressed)", report.batch_id)
+  } else {
+    format!("Verification found regressions in {}", report.batch_id)
+  };
+
+  serde_json::json!({
+    "state": if report.passed { "verified" } else { "regressed" },
+    "batchId": report.batch_id,
+    "passed": report.passed,
+    "summary": summary,
+    "pins": pins,
+  })
+}
+
+pub(crate) fn now_ms() -> u64 {
   let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
   u64::try_from(dur.as_millis()).unwrap_or(u64::MAX)
 }
@@ -1091,23 +1178,70 @@ fn now_ms() -> u64 {
 mod tests {
   use super::*;
 
+  #[test]
+  fn annotate_page_state_hub_subscribe_tracks_external_surface_and_disable() {
+    let mut state = AnnotatePageState::default();
+    assert!(state.subscribe_mode_b().is_none());
+
+    let hub = state.hub();
+    let (guard, _snap, _event_rx) = hub.attach_surface();
+    assert!(state.subscribe_mode_b().is_some());
+
+    if let Some((_rx, pin_count)) = state.subscribe_mode_b() {
+      pin_count.store(2, Ordering::Relaxed);
+      // Disabling local Mode B does not reset staged count while an external surface is attached.
+      state.disable_mode_b();
+      assert_eq!(pin_count.load(Ordering::Relaxed), 2);
+    }
+
+    drop(guard);
+    assert!(state.subscribe_mode_b().is_none());
+    state.disable_mode_b();
+    assert_eq!(hub.staged_count().load(Ordering::Relaxed), 0);
+  }
+
   fn sample_batch(id: &str) -> AnnotationBatch {
     AnnotationBatch {
-      id: id.to_string(),
+      id: id.to_owned(),
       state: AnnotationBatchState::Pending,
-      url: "http://localhost:3000/".to_string(),
-      title: "App".to_string(),
+      url: "https://example.com".to_owned(),
+      title: "Example".to_owned(),
       viewport_width: 1280.0,
       viewport_height: 720.0,
-      device_pixel_ratio: 1.0,
+      device_pixel_ratio: 2.0,
       prompt: None,
-      pins: Vec::new(),
+      pins: vec![Annotation {
+        id: "pin_1".to_owned(),
+        number: 1,
+        kind: AnnotationKind::Element,
+        intent: AnnotationIntent::Layout,
+        note: "Increase padding".to_owned(),
+        trusted_human_input: true,
+        author: None,
+        target: PinTarget {
+          tag: "button".to_owned(),
+          exact_selector: Some("#checkout-btn".to_owned()),
+          rect: ViewportRect {
+            x: 10.0,
+            y: 20.0,
+            width: 120.0,
+            height: 36.0,
+          },
+          ..PinTarget::default()
+        },
+        source: None,
+        css: None,
+        causal: None,
+        setup_steps: Vec::new(),
+        drop_crop_artifact: None,
+        created_at_ms: 1_000,
+      }],
       before_clean_path: None,
       annotated_image_path: None,
       before_clean_uri: None,
       annotated_image_uri: None,
       tampered: false,
-      created_at_ms: 1_700_000_000_000,
+      created_at_ms: 1_000,
       console_error_baseline: 0,
       page_error_baseline: 0,
       last_verification: None,
@@ -1115,27 +1249,94 @@ mod tests {
   }
 
   #[test]
-  fn annotate_page_state_mode_b_subscribe_broadcast_and_disable() {
-    let mut state = AnnotatePageState::default();
-    assert!(state.subscribe_mode_b().is_none());
+  fn build_sent_agent_status_emits_expected_two_way_payload() {
+    let batch = sample_batch("ann_07");
+    let val = build_sent_agent_status(&batch);
+    assert_eq!(val.get("state").and_then(serde_json::Value::as_str), Some("sent"));
+    assert_eq!(val.get("batchId").and_then(serde_json::Value::as_str), Some("ann_07"));
+    assert_eq!(val.get("pinCount").and_then(serde_json::Value::as_u64), Some(1));
+    assert!(
+      val
+        .get("summary")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| s.contains("ann_07") && s.contains("Agent working"))
+    );
+    let pins = val.get("pins").and_then(serde_json::Value::as_array);
+    assert_eq!(pins.map(Vec::len), Some(1));
+  }
 
-    let (tx, _rx) = broadcast::channel(MODE_B_BROADCAST_CAPACITY);
-    state.mode_b_batch_tx = Some(tx.clone());
-    state.mode_b_pin_count.store(2, Ordering::Relaxed);
+  #[test]
+  fn build_verified_agent_status_and_toast_promotion_handle_pass_and_regress() {
+    let state = AnnotatePageState::default();
+    let batch = sample_batch("ann_09");
+    state.store().push_batch(batch);
 
-    let sub = state.subscribe_mode_b();
-    assert!(sub.is_some());
-    if let Some((mut rx, pin_count)) = sub {
-      assert_eq!(pin_count.load(Ordering::Relaxed), 2);
-      let batch = sample_batch("ann_01");
-      let _ = tx.send(batch.clone());
-      assert_eq!(rx.try_recv().ok(), Some(batch));
+    let pass_report = VerifyReport {
+      batch_id: "ann_09".to_owned(),
+      passed: true,
+      verified_at_ms: 2_000,
+      pins: vec![PinVerifyResult {
+        pin_id: "pin_1".to_owned(),
+        number: 1,
+        status: PinVerifyStatus::Verified,
+        matched_by: Some("exact_selector".to_owned()),
+        geometry_delta: Some(GeometryDelta {
+          before: ViewportRect {
+            x: 10.0,
+            y: 20.0,
+            width: 120.0,
+            height: 36.0,
+          },
+          after: ViewportRect {
+            x: 10.0,
+            y: 20.0,
+            width: 132.0,
+            height: 44.0,
+          },
+          dx: 0.0,
+          dy: 0.0,
+          dw: 12.0,
+          dh: 8.0,
+        }),
+        style_deltas: vec![StyleDelta {
+          property: "padding".to_owned(),
+          before: "6px 12px".to_owned(),
+          after: "10px 16px".to_owned(),
+        }],
+        pixel_diff_percent: Some(14.5),
+        guardrails: GuardrailReport::default(),
+      }],
+      guardrails: GuardrailReport::default(),
+      before_after_path: None,
+      before_after_uri: None,
+      graduated: None,
+    };
+    state.store().mark_verified("ann_09", pass_report);
 
-      drop(tx);
-      state.disable_mode_b();
-      assert_eq!(pin_count.load(Ordering::Relaxed), 0);
-      assert!(matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Closed)));
+    let promoted = state.build_verify_status_for_toast("Verified ✓ — Click to annotate again");
+    assert!(promoted.is_some());
+    if let Some(val) = promoted {
+      assert_eq!(val.get("state").and_then(serde_json::Value::as_str), Some("verified"));
+      assert_eq!(val.get("passed").and_then(serde_json::Value::as_bool), Some(true));
+      assert_eq!(val.get("batchId").and_then(serde_json::Value::as_str), Some("ann_09"));
+      let delta = val
+        .pointer("/pins/0/deltaSummary")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+      assert!(delta.contains("size (+12x+8)"));
+      assert!(delta.contains("padding: 6px 12px -> 10px 16px"));
+      assert!(delta.contains("14.5% px"));
     }
-    assert!(state.subscribe_mode_b().is_none());
+
+    // Regressed toast falls back cleanly when no regressed report is in store yet.
+    let regressed_fallback = state.build_verify_status_for_toast("Verification found regressions");
+    assert!(regressed_fallback.is_some());
+    if let Some(val) = regressed_fallback {
+      assert_eq!(val.get("state").and_then(serde_json::Value::as_str), Some("regressed"));
+      assert_eq!(val.get("passed").and_then(serde_json::Value::as_bool), Some(false));
+    }
+
+    // Regular non-verification toast is NOT intercepted.
+    assert!(state.build_verify_status_for_toast("Copied Markdown").is_none());
   }
 }

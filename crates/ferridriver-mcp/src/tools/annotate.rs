@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use ferridriver::annotate::{
-  AnnotationBatch, AnnotationBatchState, CollectSession, PinVerifyStatus, VerifyOptions, VerifyReport,
+  AnnotationBatch, AnnotationBatchState, CollectSession, PinVerifyStatus, RemoteCollectGuard, VerifyOptions,
+  VerifyReport,
 };
 use ferridriver::options::BrowserKind;
 use ferridriver::state::LaunchInstanceRequest;
@@ -26,7 +27,7 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::params::SessionParam;
-use crate::server::{McpServer, sess};
+use crate::server::{AnnotationMode, McpServer, sess};
 use crate::tools::diagnostics::format_annotation_batch_for_mcp;
 
 /// Wire name of the interactive annotation tool.
@@ -89,8 +90,8 @@ pub(crate) fn annotate_tool_definition() -> Tool {
   let schema = rmcp::handler::server::common::schema_for_type::<AnnotateToolParams>();
   Tool::new(
     ANNOTATE_TOOL_NAME,
-    "Interactive live visual UI annotation on a headed Chromium page: collect human pins (`collect`), \
-     toggle always-on floating HUD (`enable`/`disable`), verify edits with Before/After diffs (`verify`), \
+    "Interactive live visual UI annotation on Chromium (headed HUD or remote surface): collect human pins (`collect`), \
+     toggle floating HUD (`enable`/`disable`), verify edits with Before/After diffs (`verify`), \
      or clear queued batches (`clear`).",
     schema,
   )
@@ -207,8 +208,21 @@ fn format_verify_report_markdown(report: &VerifyReport) -> String {
   out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnnotateSurfaceTarget {
+  /// External/remote viewer surface (headless + strict sandbox supported; zero HUD injection).
+  Remote,
+  /// Local headed Chromium in-page HUD + loopback discovery/event bridge.
+  Local,
+}
+
 enum CollectPhase1 {
   ImmediateBatch(Box<AnnotationBatch>),
+  RemoteWait {
+    rx: tokio::sync::broadcast::Receiver<AnnotationBatch>,
+    pin_count: Arc<AtomicUsize>,
+    collect_guard: RemoteCollectGuard,
+  },
   AttachModeB {
     rx: tokio::sync::broadcast::Receiver<AnnotationBatch>,
     pin_count: Arc<AtomicUsize>,
@@ -220,29 +234,45 @@ enum CollectPhase1 {
 }
 
 impl McpServer {
-  /// Ensure the session targets a headed Chromium window for interactive visual
-  /// annotation:
-  /// 1. Under `strict_sandbox()`, reject headed launch & skip discovery descriptor.
-  /// 2. If `url` is provided, enforce `navigation_policy` before any launch/attach.
-  /// 3. Run `instance_health` off-thread FIRST (`MCP-06`: never attach to a local
-  ///    `annotate-active.json` window when the target instance is blocked/unmapped).
-  /// 4. If already live, alive, headed, and Chromium: reuse it.
-  /// 5. Else if not yet live and a loopback `annotate-active.json` exists: auto-attach.
-  /// 6. Else if `launch_headed` (default `true`): auto-launch or promote to headed
-  ///    Chromium while preserving cookies, localStorage, and current URL.
-  /// 7. Else fail fast with actionable instructions.
-  async fn ensure_headed_for_annotate(
+  async fn resolve_effective_browser_kind(&self, instance_name: &str) -> BrowserKind {
+    if let Some(info) = self.state.instance_info(instance_name).await {
+      return info.browser_kind;
+    }
+    if let Ok(ov) = self.config.instance_overrides(instance_name)
+      && let Some(kind) = ov.kind
+    {
+      return kind;
+    }
+    self.state.default_browser_kind().await
+  }
+
+  async fn ensure_chromium_for_remote(&self, instance_name: &str) -> Result<(), ErrorData> {
+    let kind = self.resolve_effective_browser_kind(instance_name).await;
+    if kind != BrowserKind::Chromium {
+      return Err(Self::err(format!(
+        "Remote visual annotation requires Chromium, not {}.",
+        kind.name()
+      )));
+    }
+    Ok(())
+  }
+
+  /// Ensure the session is ready for visual annotation according to [`AnnotationMode`]:
+  /// 1. Always enforce `navigation_policy` (when `url` is provided) and `instance_health`
+  ///    off-thread FIRST (`MCP-06`).
+  /// 2. `Remote`: headless Chromium IS allowed (works under `--sandbox strict --remote-artifacts
+  ///    --frame-untrusted --headless`); never reads loopback discovery files or launches a local
+  ///    GUI window; rejects non-Chromium backends cleanly.
+  /// 3. `Hybrid`: uses `Remote` (zero HUD injection) when an external surface is already attached
+  ///    on the page; otherwise falls back to `Local` when `!strict_sandbox()`.
+  /// 4. `Local`: preserves local headed Chromium behavior (rejects `strict_sandbox()`, auto-bridges
+  ///    loopback `annotate-active.json`, or launches/promotes headed Chromium).
+  async fn ensure_ready_for_annotate(
     &self,
     session: &str,
     url: Option<&str>,
     launch_headed: bool,
-  ) -> Result<(), ErrorData> {
-    if self.config.strict_sandbox() {
-      return Err(Self::err(
-        "Interactive visual annotation requires a headed browser and is disabled under strict sandbox mode.",
-      ));
-    }
-
+  ) -> Result<AnnotateSurfaceTarget, ErrorData> {
     if let Some(target_url) = url {
       self.check_navigation_policy(target_url).await?;
     }
@@ -251,13 +281,48 @@ impl McpServer {
     let instance_name = key.instance.to_string();
     self.check_instance_health(&instance_name).await?;
 
+    match self.annotation_mode() {
+      AnnotationMode::Disabled => {
+        if self.config.strict_sandbox() {
+          return Err(Self::err(
+            "Interactive visual annotation requires a headed browser or remote annotation mode and is disabled under strict sandbox mode.",
+          ));
+        }
+        return Err(Self::err("Interactive visual annotation is disabled."));
+      },
+      AnnotationMode::Remote => {
+        self.ensure_chromium_for_remote(&instance_name).await?;
+        return Ok(AnnotateSurfaceTarget::Remote);
+      },
+      AnnotationMode::Hybrid => {
+        if let Some(page) = self.existing_page(session).await
+          && page.annotation_hub().await.has_external_surface()
+        {
+          self.ensure_chromium_for_remote(&instance_name).await?;
+          return Ok(AnnotateSurfaceTarget::Remote);
+        }
+        if self.config.strict_sandbox() {
+          return Err(Self::err(
+            "Local visual annotation HUD is disabled under strict sandbox mode and no remote annotation surface is attached.",
+          ));
+        }
+      },
+      AnnotationMode::Local => {
+        if self.config.strict_sandbox() {
+          return Err(Self::err(
+            "Interactive visual annotation requires a headed browser and is disabled under strict sandbox mode.",
+          ));
+        }
+      },
+    }
+
     let live_info = self.state.instance_info(&instance_name).await;
     if let Some(ref info) = live_info
       && info.alive
       && !info.headless
       && info.browser_kind == BrowserKind::Chromium
     {
-      return Ok(());
+      return Ok(AnnotateSurfaceTarget::Local);
     }
 
     if live_info.is_none()
@@ -272,7 +337,7 @@ impl McpServer {
             ws_endpoint = %desc.ws_endpoint,
             "auto-bridged annotate session to discovered headed Chromium window"
           );
-          return Ok(());
+          return Ok(AnnotateSurfaceTarget::Local);
         },
         Err(err) => {
           return Err(Self::err(format!(
@@ -293,7 +358,7 @@ impl McpServer {
         ..Default::default()
       };
       let _outcome = self.launch_or_switch_browser(session, req).await?;
-      return Ok(());
+      return Ok(AnnotateSurfaceTarget::Local);
     }
 
     Err(Self::err(
@@ -343,14 +408,22 @@ impl McpServer {
     CallToolResult::success(blocks)
   }
 
-  /// Wait for the next submitted batch from an already-active Mode B HUD with
-  /// zero session locks held, keeping the Mode B HUD alive on submit, timeout,
-  /// or cancellation.
-  async fn wait_mode_b_collect(
+  /// Wait for the next submitted batch from a hub broadcast receiver (either an
+  /// active Mode B HUD or a remote viewer surface) with zero session locks held.
+  ///
+  /// When `_collect_guard` is `Some`, dropping this future on submit, timeout, or
+  /// cancellation synchronously emits [`ferridriver::annotate::AnnotationHubEvent::CollectEnded`].
+  #[expect(
+    clippy::too_many_arguments,
+    reason = "shares lock-free broadcast wait + progress heartbeat logic across Mode B and Remote collect"
+  )]
+  async fn wait_hub_batch_collect(
     &self,
     session: &str,
     mut rx: tokio::sync::broadcast::Receiver<AnnotationBatch>,
     pin_count: Arc<AtomicUsize>,
+    _collect_guard: Option<RemoteCollectGuard>,
+    initial_progress_msg: &str,
     timeout_ms: u64,
     peer: &Peer<RoleServer>,
     progress_token: Option<&ProgressToken>,
@@ -362,7 +435,7 @@ impl McpServer {
       progress_token,
       f64::from(u32::try_from(initial_pins).unwrap_or(u32::MAX)),
       None,
-      "Attached to live annotation HUD — waiting for human pins and Queue/Submit",
+      initial_progress_msg,
     )
     .await;
 
@@ -391,7 +464,7 @@ impl McpServer {
             }
           },
           Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-            return Err(Self::err("annotation HUD closed before a batch was submitted"));
+            return Err(Self::err("annotation surface closed before a batch was submitted"));
           },
         },
         _ = heartbeat.tick() => {
@@ -419,12 +492,9 @@ impl McpServer {
     Ok(self.render_annotation_batch_result(&batch).await)
   }
 
-  /// Mode A (and seamless Mode B attach): 3-phase lock-free collection so
-  /// waiting for human input NEVER blocks other MCP tools or holds `session_guard`.
-  ///
-  /// When Mode B is already active on the page, attaches to the live HUD without
-  /// resetting staged pins: returns any already-pending batch immediately (0ms),
-  /// or awaits the next submission while keeping Mode B alive on submit or cancel.
+  /// Mode A, seamless Mode B attach, and Remote hub collect: 3-phase lock-free
+  /// collection so waiting for human input NEVER blocks other MCP tools or holds
+  /// `session_guard`.
   async fn annotate_collect(
     &self,
     p: AnnotateToolParams,
@@ -438,18 +508,36 @@ impl McpServer {
       .unwrap_or(DEFAULT_COLLECT_TIMEOUT_MS)
       .clamp(MIN_COLLECT_TIMEOUT_MS, MAX_COLLECT_TIMEOUT_MS);
 
-    // Phase 1 (briefly holds session_guard): ensure headed/bridge, resolve page,
-    // optionally navigate, then either attach to live Mode B or start Mode A.
+    // Phase 1 (briefly holds session_guard): ensure session readiness, resolve page,
+    // optionally navigate, then choose Remote wait, Mode B attach, or Mode A HUD.
     let phase1 = {
       let _guard = self.session_guard(&s).await;
-      self
-        .ensure_headed_for_annotate(&s, p.url.as_deref(), p.launch_headed.unwrap_or(true))
+      let target = self
+        .ensure_ready_for_annotate(&s, p.url.as_deref(), p.launch_headed.unwrap_or(true))
         .await?;
       let page = Box::pin(self.page(&s)).await?;
       if let Some(ref target_url) = p.url {
         page.goto(target_url).await.map_err(Self::err)?;
       }
-      if let Some((rx, pin_count)) = page.subscribe_annotation_batches().await {
+      let hub = page.annotation_hub().await;
+      if target == AnnotateSurfaceTarget::Remote || hub.has_external_surface() {
+        let store = self.annotation_store(&s);
+        hub.set_store(Arc::clone(&store));
+        let (rx, pin_count) = hub.subscribe_batches();
+        if let Some(mut batch) = store.latest_pending() {
+          store.mark_acknowledged(&batch.id);
+          batch.state = AnnotationBatchState::Acknowledged;
+          self.publish_resource_updated(&format!("browser://session/{s}/annotations"));
+          CollectPhase1::ImmediateBatch(Box::new(batch))
+        } else {
+          let collect_guard = hub.begin_remote_collect(p.prompt.clone(), timeout_ms);
+          CollectPhase1::RemoteWait {
+            rx,
+            pin_count,
+            collect_guard,
+          }
+        }
+      } else if let Some((rx, pin_count)) = page.subscribe_annotation_batches().await {
         let store = self.annotation_store(&s);
         if let Some(mut batch) = store.latest_pending() {
           store.mark_acknowledged(&batch.id);
@@ -472,8 +560,37 @@ impl McpServer {
 
     match phase1 {
       CollectPhase1::ImmediateBatch(batch) => Ok(self.render_annotation_batch_result(&batch).await),
+      CollectPhase1::RemoteWait {
+        rx,
+        pin_count,
+        collect_guard,
+      } => {
+        Box::pin(self.wait_hub_batch_collect(
+          &s,
+          rx,
+          pin_count,
+          Some(collect_guard),
+          "Waiting for remote annotations...",
+          timeout_ms,
+          &peer,
+          progress_token.as_ref(),
+          &ct,
+        ))
+        .await
+      },
       CollectPhase1::AttachModeB { rx, pin_count } => {
-        Box::pin(self.wait_mode_b_collect(&s, rx, pin_count, timeout_ms, &peer, progress_token.as_ref(), &ct)).await
+        Box::pin(self.wait_hub_batch_collect(
+          &s,
+          rx,
+          pin_count,
+          None,
+          "Attached to live annotation HUD — waiting for human pins and Queue/Submit",
+          timeout_ms,
+          &peer,
+          progress_token.as_ref(),
+          &ct,
+        ))
+        .await
       },
       CollectPhase1::StartModeA { page, collect_session } => {
         Box::pin(self.wait_mode_a_collect(&s, page, *collect_session, &peer, progress_token.as_ref(), &ct)).await
@@ -550,16 +667,28 @@ impl McpServer {
     Ok(self.render_annotation_batch_result(&batch).await)
   }
 
-  /// Mode B: enable always-on toggleable HUD (`Alt+Shift+A`) wired to session store + update notifications.
+  /// Mode B: enable always-on toggleable HUD (`Alt+Shift+A`) in Local mode, or
+  /// attach the session store to the page's [`AnnotationHub`] in Remote mode
+  /// without injecting a local HUD or spawning a loopback event bridge.
   async fn annotate_enable(&self, p: AnnotateToolParams, peer: &Peer<RoleServer>) -> Result<CallToolResult, ErrorData> {
     let s = sess(p.session.as_opt()).to_string();
     let _guard = self.session_guard(&s).await;
-    self
-      .ensure_headed_for_annotate(&s, p.url.as_deref(), p.launch_headed.unwrap_or(true))
+    let target = self
+      .ensure_ready_for_annotate(&s, p.url.as_deref(), p.launch_headed.unwrap_or(true))
       .await?;
     let page = Box::pin(self.page(&s)).await?;
     if let Some(ref target_url) = p.url {
       page.goto(target_url).await.map_err(Self::err)?;
+    }
+    if target == AnnotateSurfaceTarget::Remote {
+      let hub = page.annotation_hub().await;
+      hub.set_store(self.annotation_store(&s));
+      let guidance = self.notification_guidance(&s, Some(peer));
+      return Ok(self.ok_text(format!(
+        "Remote visual annotation enabled for session '{s}' (external viewer surface; no in-page HUD injected). \
+         Queued batches publish updates to `browser://session/{s}/annotations` and are readable \
+         via `inspect(type: \"annotations\")`.\n\n{guidance}"
+      )));
     }
     self.enable_annotate_mode_b(&page, &s, p.prompt).await?;
     let guidance = self.notification_guidance(&s, Some(peer));
@@ -731,8 +860,23 @@ mod tests {
     }
   }
 
+  struct StrictRemoteAnnotateConfig;
+  impl McpServerConfig for StrictRemoteAnnotateConfig {
+    fn strict_sandbox(&self) -> bool {
+      true
+    }
+
+    fn remote_artifacts(&self) -> bool {
+      true
+    }
+
+    fn annotation_mode(&self) -> AnnotationMode {
+      AnnotationMode::Remote
+    }
+  }
+
   #[tokio::test]
-  async fn ensure_headed_for_annotate_enforces_sandbox_policy_and_health_first() {
+  async fn ensure_ready_for_annotate_enforces_sandbox_policy_health_and_remote_mode() {
     let strict_server = McpServer::with_options(
       ConnectMode::Launch,
       BackendKind::CdpPipe,
@@ -740,10 +884,36 @@ mod tests {
       Arc::new(StrictAnnotateConfig),
     );
     let strict_err = strict_server
-      .ensure_headed_for_annotate("default", None, true)
+      .ensure_ready_for_annotate("default", None, true)
       .await
-      .expect_err("strict sandbox must reject headed annotate");
+      .expect_err("strict sandbox without Remote mode must reject annotate");
     assert!(strict_err.message.contains("strict sandbox"), "{}", strict_err.message);
+
+    // Remote mode under strict sandbox + headless + Chromium succeeds!
+    let remote_strict = McpServer::with_options(
+      ConnectMode::Launch,
+      BackendKind::CdpPipe,
+      true,
+      Arc::new(StrictRemoteAnnotateConfig),
+    );
+    let target = remote_strict
+      .ensure_ready_for_annotate("default", None, false)
+      .await
+      .expect("Remote mode must allow headless Chromium under strict sandbox");
+    assert_eq!(target, AnnotateSurfaceTarget::Remote);
+
+    // Remote mode rejects non-Chromium backends cleanly.
+    let remote_firefox = McpServer::with_options(
+      ConnectMode::Launch,
+      BackendKind::Bidi,
+      true,
+      Arc::new(StrictRemoteAnnotateConfig),
+    );
+    let ff_err = remote_firefox
+      .ensure_ready_for_annotate("default", None, false)
+      .await
+      .expect_err("Remote mode must reject non-Chromium backends");
+    assert!(ff_err.message.contains("Chromium"), "{}", ff_err.message);
 
     let policy_server = McpServer::with_options(
       ConnectMode::Launch,
@@ -760,7 +930,7 @@ mod tests {
     );
 
     let policy_err = policy_server
-      .ensure_headed_for_annotate("default", Some("http://169.254.169.254/meta"), true)
+      .ensure_ready_for_annotate("default", Some("http://169.254.169.254/meta"), true)
       .await
       .expect_err("blocked URL must fail before health/launch/discovery");
     assert!(
@@ -770,7 +940,7 @@ mod tests {
     );
 
     let health_err = policy_server
-      .ensure_headed_for_annotate("default", Some("https://example.com"), true)
+      .ensure_ready_for_annotate("default", Some("https://example.com"), true)
       .await
       .expect_err("instance_health must run before discovery descriptor or launch");
     assert!(

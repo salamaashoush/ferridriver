@@ -89,6 +89,30 @@ impl From<SandboxProfileArg> for ferridriver_config::mcp::SandboxProfile {
   }
 }
 
+/// CLI spelling of `[mcp] annotateMode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum AnnotateModeArg {
+  /// Disable the interactive `annotate` MCP tool (minimal 14-tool schema).
+  Disabled,
+  /// Local headed Chromium in-page HUD + loopback discovery/event bridge.
+  Local,
+  /// External/remote viewer surface (compatible with headless + `--sandbox strict`).
+  Remote,
+  /// Support both remote viewer surfaces (when attached) and local headed HUD.
+  Hybrid,
+}
+
+impl From<AnnotateModeArg> for ferridriver_config::mcp::AnnotationMode {
+  fn from(value: AnnotateModeArg) -> Self {
+    match value {
+      AnnotateModeArg::Disabled => Self::Disabled,
+      AnnotateModeArg::Local => Self::Local,
+      AnnotateModeArg::Remote => Self::Remote,
+      AnnotateModeArg::Hybrid => Self::Hybrid,
+    }
+  }
+}
+
 #[expect(
   clippy::struct_excessive_bools,
   reason = "clap derives one independent `--flag` per bool; folding them into enums would change the command line"
@@ -124,12 +148,29 @@ pub(crate) struct McpArgs {
   pub frame_untrusted: bool,
 
   /// Force-enable the interactive 'annotate' MCP tool (enabled by default in standard mode, disabled in strict sandbox).
-  #[arg(long, help_heading = "Interactive")]
+  #[arg(long, conflicts_with_all = ["no_annotate", "annotate_mode"], help_heading = "Interactive")]
   pub annotate: bool,
 
   /// Disable the interactive 'annotate' MCP tool to keep the minimal 14-tool schema.
-  #[arg(long = "no-annotate", conflicts_with = "annotate", help_heading = "Interactive")]
+  #[arg(long = "no-annotate", conflicts_with_all = ["annotate", "annotate_mode"], help_heading = "Interactive")]
   pub no_annotate: bool,
+
+  /// Annotation surface mode (`disabled`, `local`, `remote`, or `hybrid`).
+  /// Takes precedence over `--annotate`/`--no-annotate` and allows headless + `--sandbox strict`
+  /// cloud sessions to serve `remote` visual annotations.
+  #[arg(
+    long = "annotate-mode",
+    value_enum,
+    value_name = "MODE",
+    conflicts_with_all = ["annotate", "no_annotate"],
+    help_heading = "Interactive"
+  )]
+  pub annotate_mode: Option<AnnotateModeArg>,
+
+  /// Dedicated bearer token authenticating remote annotation control-plane endpoints.
+  /// Read from `FERRIDRIVER_ANNOTATE_TOKEN` when omitted.
+  #[arg(long = "annotate-token", value_name = "TOKEN", help_heading = "Interactive")]
+  pub annotate_token: Option<String>,
 }
 
 #[derive(Args)]
@@ -207,7 +248,8 @@ pub(crate) enum AnnotateSubcommand {
   #[command(after_help = "Examples:\n  \
     ferridriver annotate wait\n  \
     ferridriver annotate wait --session default --json\n  \
-    ferridriver annotate wait --after 2 --timeout 300")]
+    ferridriver annotate wait --after 2 --timeout 300\n  \
+    ferridriver annotate wait --mcp-url https://app.example.com/sessions/.../mcp --token \"$FERRIDRIVER_MCP_TOKEN\"")]
   Wait(AnnotateWaitArgs),
 }
 
@@ -225,6 +267,14 @@ pub(crate) struct AnnotateWaitArgs {
   /// Emit raw JSON payload instead of formatted Markdown brief.
   #[arg(long)]
   pub json: bool,
+  /// Optional remote Streamable HTTP MCP endpoint URL (e.g. `https://app.example.com/sessions/.../mcp`).
+  /// Connects directly over Streamable HTTP instead of reading a local `0600` event descriptor file.
+  #[arg(long = "mcp-url", value_name = "URL")]
+  pub mcp_url: Option<String>,
+  /// Bearer token for `--mcp-url` (`Authorization: Bearer <token>`).
+  /// Read from `FERRIDRIVER_MCP_TOKEN` when omitted.
+  #[arg(long, value_name = "TOKEN")]
+  pub token: Option<String>,
 }
 
 #[derive(Args)]

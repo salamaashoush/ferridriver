@@ -74,6 +74,16 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
   out
 }
 
+/// Strip host filesystem paths from an [`AnnotationBatch`] (preserving `artifact://`
+/// resource URIs) when `--remote-artifacts` mode is active.
+pub(crate) fn strip_host_paths_from_batch(batch: &mut AnnotationBatch) {
+  batch.before_clean_path = None;
+  batch.annotated_image_path = None;
+  if let Some(ref mut verification) = batch.last_verification {
+    verification.before_after_path = None;
+  }
+}
+
 /// Format an [`AnnotationBatch`] for MCP tool responses with structural separation:
 /// verified `trusted_human_input` notes live inside `<human-annotation-note>`,
 /// while all page-derived metadata lives inside `<untrusted-page-content origin="...">`.
@@ -110,7 +120,19 @@ pub(crate) fn format_annotation_batch_for_mcp(server: &McpServer, batch: &Annota
   out.push('\n');
 
   for pin in &batch.pins {
-    let _ = writeln!(out, "\n## #{} [{}]", pin.number, intent_label(pin.intent));
+    if let Some(ref author) = pin.author
+      && !author.name.trim().is_empty()
+    {
+      let _ = writeln!(
+        out,
+        "\n## #{} [{}] [by {}]",
+        pin.number,
+        intent_label(pin.intent),
+        truncate_chars(author.name.trim(), 64)
+      );
+    } else {
+      let _ = writeln!(out, "\n## #{} [{}]", pin.number, intent_label(pin.intent));
+    }
     let trimmed_note = pin.note.trim();
     if pin.trusted_human_input {
       let safe_note = if trimmed_note.is_empty() {
@@ -160,11 +182,15 @@ pub(crate) fn format_annotation_batch_for_mcp(server: &McpServer, batch: &Annota
           .owner_stack
           .iter()
           .take(5)
-          .map(|frame| match (&frame.workspace_file, frame.line) {
-            (Some(f), Some(l)) => format!("{} ({f}:{l})", frame.component),
-            (Some(f), None) => format!("{} ({f})", frame.component),
-            _ => frame.component.clone(),
-          })
+          .map(
+            |frame| match (&frame.workspace_file, &frame.untrusted_source_url, frame.line) {
+              (Some(f), _, Some(l)) => format!("{} ({f}:{l})", frame.component),
+              (Some(f), _, None) => format!("{} ({f})", frame.component),
+              (None, Some(u), Some(l)) => format!("{} ({u}:{l})", frame.component),
+              (None, Some(u), None) => format!("{} ({u})", frame.component),
+              _ => frame.component.clone(),
+            },
+          )
           .collect();
         let _ = writeln!(page_meta, "- Owner stack: {}", chain.join(" -> "));
       }
@@ -319,9 +345,14 @@ impl McpServer {
     };
 
     let limit = p.limit.unwrap_or(10);
-    let (total, offset, page) = paginate(batches, p.offset, limit);
+    let (total, offset, mut page) = paginate(batches, p.offset, limit);
 
     if p.format == Some(DiagFormat::Json) {
+      if self.config.remote_artifacts() {
+        for batch in &mut page {
+          strip_host_paths_from_batch(batch);
+        }
+      }
       let mut payload = serde_json::json!({
         "session": s,
         "pendingCount": pending_count,

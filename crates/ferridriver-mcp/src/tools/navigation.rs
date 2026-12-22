@@ -285,7 +285,7 @@ impl McpServer {
           "connect(headless=false) is disabled under strict sandbox mode; headed browser windows are not allowed.",
         ));
       }
-      if p.annotate == Some(true) {
+      if p.annotate == Some(true) && !self.annotation_mode().allows_remote() {
         return Err(Self::err(
           "connect(annotate=true) is disabled under strict sandbox mode.",
         ));
@@ -303,7 +303,7 @@ impl McpServer {
       ));
     }
 
-    if p.headless == Some(true) && p.annotate == Some(true) {
+    if p.headless == Some(true) && p.annotate == Some(true) && !self.annotation_mode().allows_remote() {
       return Err(Self::err("annotate: true requires a headed browser (headless: false)."));
     }
 
@@ -314,6 +314,7 @@ impl McpServer {
     &self,
     page: &Arc<ferridriver::Page>,
     session: &str,
+    instance: &str,
     open_url: Option<&str>,
     annotate: Option<bool>,
     peer: Option<&rmcp::service::Peer<rmcp::RoleServer>>,
@@ -323,9 +324,22 @@ impl McpServer {
     }
     match annotate {
       Some(true) => {
-        self.enable_annotate_mode_b(page, session, None).await?;
-        let guidance = self.notification_guidance(session, peer);
-        Ok(Some(format!("Annotation HUD enabled (Alt+Shift+A).\n{guidance}")))
+        let is_headless = self.state.instance_is_headless(instance).await.unwrap_or(false);
+        let use_remote = self.annotation_mode() == crate::server::AnnotationMode::Remote
+          || (self.annotation_mode().allows_remote()
+            && (self.config.strict_sandbox() || is_headless || page.annotation_hub().await.has_external_surface()));
+        if use_remote {
+          let hub = page.annotation_hub().await;
+          hub.set_store(self.annotation_store(session));
+          let guidance = self.notification_guidance(session, peer);
+          Ok(Some(format!(
+            "Remote visual annotation enabled (external viewer surface; no in-page HUD injected).\n{guidance}"
+          )))
+        } else {
+          self.enable_annotate_mode_b(page, session, None).await?;
+          let guidance = self.notification_guidance(session, peer);
+          Ok(Some(format!("Annotation HUD enabled (Alt+Shift+A).\n{guidance}")))
+        }
       },
       Some(false) => {
         page.disable_annotations().await;
@@ -378,7 +392,7 @@ impl McpServer {
 
     let page = Box::pin(self.page(session)).await?;
     let hud_note = self
-      .apply_connect_post_actions(&page, session, p.open_url.as_deref(), p.annotate, peer)
+      .apply_connect_post_actions(&page, session, instance, p.open_url.as_deref(), p.annotate, peer)
       .await?;
     let (tabs, snap) = tokio::join!(self.tabs_section(session), self.snap(&page, session));
     let hint = self.pending_annotations_hint(session);
@@ -409,7 +423,7 @@ impl McpServer {
 
     let headless = if let Some(explicit) = p.headless {
       explicit
-    } else if p.annotate == Some(true) {
+    } else if p.annotate == Some(true) && !self.annotation_mode().allows_remote() {
       false
     } else if let Some(h) = live_headless {
       h
@@ -435,11 +449,11 @@ impl McpServer {
     }
     if p.annotate == Some(true) && browser_kind != BrowserKind::Chromium {
       return Err(Self::err(format!(
-        "annotate: true requires headed Chromium, not {}.",
+        "annotate: true requires Chromium, not {}.",
         browser_kind.name()
       )));
     }
-    if p.annotate == Some(true) && headless {
+    if p.annotate == Some(true) && headless && !self.annotation_mode().allows_remote() {
       return Err(Self::err("annotate: true requires a headed browser (headless: false)."));
     }
 
@@ -456,7 +470,7 @@ impl McpServer {
 
     let page = Box::pin(self.page(session)).await?;
     let hud_note = self
-      .apply_connect_post_actions(&page, session, p.open_url.as_deref(), p.annotate, peer)
+      .apply_connect_post_actions(&page, session, instance, p.open_url.as_deref(), p.annotate, peer)
       .await?;
 
     let verb = if outcome.relaunched {

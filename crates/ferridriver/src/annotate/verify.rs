@@ -558,13 +558,29 @@ fn count_post_settle_errors(page: &Arc<Page>, batch: &AnnotationBatch) -> (usize
   let console_errors = page
     .console_messages(ObservedFilter::All)
     .iter()
-    .filter(|msg| msg.type_str() == "error")
+    .filter(|msg| {
+      msg.type_str().eq_ignore_ascii_case("error") && !is_ignorable_favicon_error(msg.text(), &msg.location().url)
+    })
     .count();
   let page_errors = page.page_errors(ObservedFilter::All).len();
   (
     console_errors.saturating_sub(batch.console_error_baseline),
     page_errors.saturating_sub(batch.page_error_baseline),
   )
+}
+
+/// Returns `true` for harmless browser `/favicon.ico` 404 console errors that should
+/// not fail Mode C post-settle verification guardrails.
+#[must_use]
+pub(crate) fn is_ignorable_favicon_error(text: &str, location_url: &str) -> bool {
+  let url_lower = location_url.to_ascii_lowercase();
+  let text_lower = text.to_ascii_lowercase();
+  let is_favicon =
+    url_lower.contains("/favicon.ico") || url_lower.ends_with("favicon.ico") || text_lower.contains("favicon.ico");
+  if !is_favicon {
+    return false;
+  }
+  text_lower.contains("404") || text_lower.contains("failed to load resource")
 }
 
 async fn check_doc_horizontal_overflow(page: &Arc<Page>) -> bool {
@@ -1054,6 +1070,7 @@ mod tests {
         intent: AnnotationIntent::Layout,
         note: "Increase button padding".to_string(),
         trusted_human_input: true,
+        author: None,
         target: PinTarget {
           interactive_locator: Some("button[data-testid=\"pay-now\"]".to_string()),
           exact_selector: Some("#checkout-footer > button.primary".to_string()),
@@ -1208,5 +1225,32 @@ mod tests {
         .bdd
         .contains("Then \"button[data-testid=\\\"pay-now\\\"]\" should be visible")
     );
+  }
+
+  #[test]
+  fn favicon_404_console_errors_are_ignored_while_real_errors_remain() {
+    assert!(is_ignorable_favicon_error(
+      "Failed to load resource: the server responded with a status of 404 (Not Found)",
+      "http://localhost:3000/favicon.ico",
+    ));
+    assert!(is_ignorable_favicon_error(
+      "Failed to load resource: net::ERR_ABORTED",
+      "https://example.com/favicon.ico?v=1",
+    ));
+    assert!(is_ignorable_favicon_error(
+      "GET http://localhost:3000/favicon.ico 404 (Not Found)",
+      "",
+    ));
+
+    // Real 404s on API or page assets must NOT be ignored.
+    assert!(!is_ignorable_favicon_error(
+      "Failed to load resource: the server responded with a status of 404 (Not Found)",
+      "http://localhost:3000/api/checkout",
+    ));
+    // Non-network JS errors mentioning unrelated scripts must NOT be ignored.
+    assert!(!is_ignorable_favicon_error(
+      "Uncaught TypeError: Cannot read properties of undefined",
+      "http://localhost:3000/app.js",
+    ));
   }
 }

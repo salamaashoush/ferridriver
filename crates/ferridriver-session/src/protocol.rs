@@ -30,6 +30,9 @@
 
 use std::collections::BTreeMap;
 
+pub use ferridriver::annotate::{
+  AnnotateOptions, AnnotationBatch, PinInput, PinPatch, PointInspectResult, StagedPinView, VerifyOptions, VerifyReport,
+};
 pub use ferridriver::picker::{NativePicker, NativePickerOption};
 use serde::{Deserialize, Serialize};
 
@@ -137,6 +140,29 @@ pub const RECORDER_SECRET_VERB: &str = "recorder.secret";
 /// Record an explicit navigation (e.g. from a live session's address bar);
 /// args are a [`RecorderNavigateRequest`], the response the recorded action.
 pub const RECORDER_NAVIGATE_VERB: &str = "recorder.navigate";
+/// Pure-CDP hover/point inspection for remote visual annotation at viewport
+/// coordinates `(x, y)`; args are an [`AnnotateInspectRequest`], response is a
+/// [`PointInspectResult`] or JSON `null`.
+pub const ANNOTATE_INSPECT_VERB: &str = "annotate.inspect";
+/// Stage an annotation pin on the target page via pure-CDP resolution and
+/// 3-tier provenance; args are an [`AnnotatePinRequest`] (or plain
+/// [`PinInput`]), response is a [`StagedPinView`].
+pub const ANNOTATE_PIN_VERB: &str = "annotate.pin";
+/// Apply an incremental [`PinPatch`] to a staged annotation pin; args are an
+/// [`AnnotatePinUpdateRequest`], response is the updated [`StagedPinView`].
+pub const ANNOTATE_PIN_UPDATE_VERB: &str = "annotate.pin_update";
+/// Delete a staged annotation pin by `pinId`; args are an
+/// [`AnnotatePinDeleteRequest`], response is an [`AnnotatePinDeleteResult`].
+pub const ANNOTATE_PIN_DELETE_VERB: &str = "annotate.pin_delete";
+/// Clear all staged annotation pins on the target page; args are an
+/// [`AnnotateClearRequest`] (or `{}`), response is an [`AnnotateClearResult`].
+pub const ANNOTATE_CLEAR_VERB: &str = "annotate.clear";
+/// Finalize staged annotation pins or submit a one-shot list of pins into an
+/// [`AnnotationBatch`]; args are an [`AnnotateSubmitRequest`].
+pub const ANNOTATE_SUBMIT_VERB: &str = "annotate.submit";
+/// Run Mode C closed-loop visual verification on a stored annotation batch;
+/// args are an [`AnnotateVerifyRequest`], response is a [`VerifyReport`].
+pub const ANNOTATE_VERIFY_VERB: &str = "annotate.verify";
 
 /// One input event for [`INPUT_VERB`]. Coordinates are CSS pixels in the
 /// page's viewport, the space a screencast frame depicts.
@@ -483,6 +509,131 @@ pub struct PickerSelectRequest {
 #[serde(rename_all = "camelCase")]
 pub struct PickerSelectResult {
   pub selected: bool,
+}
+
+/// [`ANNOTATE_INSPECT_VERB`]'s arguments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotateInspectRequest {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub page: Option<String>,
+  pub x: f64,
+  pub y: f64,
+}
+
+/// [`ANNOTATE_PIN_VERB`]'s arguments: a [`PinInput`] alongside optional `page`
+/// target id and [`AnnotateOptions`].
+#[derive(Debug, Clone)]
+pub struct AnnotatePinRequest {
+  pub input: PinInput,
+  pub page: Option<String>,
+  pub options: Option<AnnotateOptions>,
+}
+
+impl Serialize for AnnotatePinRequest {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    let mut value = serde_json::to_value(&self.input).map_err(serde::ser::Error::custom)?;
+    if let Some(fields) = value.as_object_mut() {
+      if let Some(ref page) = self.page {
+        fields.insert("page".into(), page.clone().into());
+      }
+      if let Some(ref options) = self.options {
+        fields.insert(
+          "options".into(),
+          serde_json::to_value(options).map_err(serde::ser::Error::custom)?,
+        );
+      }
+    }
+    value.serialize(serializer)
+  }
+}
+
+// By hand rather than `#[serde(flatten)]`: a flattened float does not decode
+// where `serde_json`'s `arbitrary_precision` is on, and `PinInput` carries
+// viewport coordinates and rectangles.
+impl<'de> Deserialize<'de> for AnnotatePinRequest {
+  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    use serde::de::Error as _;
+    let mut value = serde_json::Value::deserialize(deserializer)?;
+    let page = match value.as_object_mut().and_then(|fields| fields.remove("page")) {
+      None | Some(serde_json::Value::Null) => None,
+      Some(serde_json::Value::String(page)) => Some(page),
+      Some(other) => return Err(D::Error::custom(format!("`page` is a target id string, not {other}"))),
+    };
+    let options = match value.as_object_mut().and_then(|fields| fields.remove("options")) {
+      None | Some(serde_json::Value::Null) => None,
+      Some(raw) => Some(AnnotateOptions::deserialize(raw).map_err(D::Error::custom)?),
+    };
+    let input = PinInput::deserialize(value).map_err(D::Error::custom)?;
+    Ok(Self { input, page, options })
+  }
+}
+
+/// [`ANNOTATE_PIN_UPDATE_VERB`]'s arguments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotatePinUpdateRequest {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub page: Option<String>,
+  #[serde(alias = "pin_id")]
+  pub pin_id: String,
+  pub patch: PinPatch,
+}
+
+/// [`ANNOTATE_PIN_DELETE_VERB`]'s arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotatePinDeleteRequest {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub page: Option<String>,
+  #[serde(alias = "pin_id")]
+  pub pin_id: String,
+}
+
+/// Response for [`ANNOTATE_PIN_DELETE_VERB`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotatePinDeleteResult {
+  pub deleted: bool,
+}
+
+/// [`ANNOTATE_CLEAR_VERB`]'s arguments.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotateClearRequest {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub page: Option<String>,
+}
+
+/// Response for [`ANNOTATE_CLEAR_VERB`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotateClearResult {
+  pub cleared: bool,
+}
+
+/// [`ANNOTATE_SUBMIT_VERB`]'s arguments.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotateSubmitRequest {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub page: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub pins: Option<Vec<PinInput>>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub options: Option<AnnotateOptions>,
+}
+
+/// [`ANNOTATE_VERIFY_VERB`]'s arguments.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotateVerifyRequest {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub page: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none", alias = "batch_id")]
+  pub batch_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub options: Option<VerifyOptions>,
 }
 
 /// [`CHROME_VERB`]'s arguments: browser chrome navigation and tab actions.
@@ -1493,5 +1644,39 @@ mod tests {
         ..
       })
     ));
+  }
+
+  #[test]
+  fn annotate_wire_requests_and_results_roundtrip() {
+    let inspect: AnnotateInspectRequest = serde_json::from_value(serde_json::json!({ "x": 15.5, "y": 42.25 })).unwrap();
+    assert!((inspect.x - 15.5).abs() < f64::EPSILON);
+    assert!((inspect.y - 42.25).abs() < f64::EPSILON);
+    assert!(inspect.page.is_none());
+
+    let pin: AnnotatePinRequest = serde_json::from_value(serde_json::json!({
+      "clientX": 100.5,
+      "clientY": 200.25,
+      "note": "Fix padding",
+      "page": "T1",
+    }))
+    .unwrap();
+    assert_eq!(pin.page.as_deref(), Some("T1"));
+    assert_eq!(pin.input.note, "Fix padding");
+    let pin_wire = serde_json::to_value(&pin).unwrap();
+    assert_eq!(pin_wire["clientX"], 100.5);
+    assert_eq!(pin_wire["clientY"], 200.25);
+    assert_eq!(pin_wire["page"], "T1");
+
+    let del_res = AnnotatePinDeleteResult { deleted: true };
+    assert_eq!(
+      serde_json::to_value(del_res).unwrap(),
+      serde_json::json!({ "deleted": true })
+    );
+
+    let clear_res = AnnotateClearResult { cleared: true };
+    assert_eq!(
+      serde_json::to_value(clear_res).unwrap(),
+      serde_json::json!({ "cleared": true })
+    );
   }
 }

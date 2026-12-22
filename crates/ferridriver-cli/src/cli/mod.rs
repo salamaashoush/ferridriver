@@ -43,6 +43,8 @@ pub(crate) use session::{
   SessionArgs, SessionCommand, SessionHostArgs, SessionListArgs, SessionOpenArgs, SessionTargetArgs,
 };
 pub(crate) use test::{RustTestArgs, TestRunArgs, TestRunner};
+#[cfg(test)]
+pub(crate) use tools::AnnotateModeArg;
 pub(crate) use tools::{
   AgentTarget, AnnotateArgs, AnnotateSubcommand, AnnotateWaitArgs, CodegenArgs, CompletionsArgs, InitArgs, InstallArgs,
   McpArgs, MergeReportsArgs, ShowReportArgs, UpgradeArgs,

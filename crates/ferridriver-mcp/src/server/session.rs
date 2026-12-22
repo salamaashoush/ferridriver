@@ -505,9 +505,9 @@ impl McpServer {
   }
 
   /// Lazily start (or return) the per-session loopback annotation event bridge.
-  /// Always returns `None` under strict sandbox mode.
+  /// Always returns `None` under strict sandbox mode or when local HUD is disabled.
   pub(crate) async fn ensure_event_bridge(&self, session: &str) -> Option<Arc<super::EventBridgeHandle>> {
-    if self.config.strict_sandbox() {
+    if self.config.strict_sandbox() || !self.annotation_mode().allows_local_hud() {
       return None;
     }
     self.state.ensure_event_bridge(session).await
@@ -524,7 +524,13 @@ impl McpServer {
 
     let raw_md = crate::tools::diagnostics::format_annotation_batch_for_mcp(self, batch);
     let framed_md = self.redact_str(&raw_md);
-    let mut redacted_json = serde_json::to_value(batch).unwrap_or(serde_json::Value::Null);
+    let mut redacted_json = if self.config.remote_artifacts() {
+      let mut stripped = batch.clone();
+      crate::tools::diagnostics::strip_host_paths_from_batch(&mut stripped);
+      serde_json::to_value(&stripped).unwrap_or(serde_json::Value::Null)
+    } else {
+      serde_json::to_value(batch).unwrap_or(serde_json::Value::Null)
+    };
     self.redact_json(&mut redacted_json);
 
     let claude_peers = self.state.claude_channel_peers();
@@ -589,12 +595,11 @@ impl McpServer {
   ) -> String {
     let uri = format!("browser://session/{session}/annotations");
     let (is_claude_channel, client_name) = if let Some(info) = peer_info {
-      let is_claude =
-        !self.config.strict_sandbox() && self.annotate_enabled() && super::state::is_claude_channel_client(info);
+      let is_claude = self.annotation_mode().is_enabled() && super::state::is_claude_channel_client(info);
       let name = (!info.client_info.name.trim().is_empty()).then(|| info.client_info.name.clone());
       (is_claude, name)
     } else {
-      let is_claude = !self.config.strict_sandbox() && self.annotate_enabled() && self.state.has_claude_channel_peer();
+      let is_claude = self.annotation_mode().is_enabled() && self.state.has_claude_channel_peer();
       (is_claude, self.state.connected_client_name())
     };
 
@@ -614,7 +619,15 @@ impl McpServer {
     }
 
     let client = client_name.as_deref().unwrap_or("unknown");
-    if self.config.strict_sandbox() {
+    let remote_only = self.annotation_mode() == super::AnnotationMode::Remote || self.config.remote_artifacts();
+    if remote_only {
+      format!(
+        "Notification delivery: Client '{client}' has no active MCP push wakeup. Choose the best remote delivery method your host supports:\n\
+         - Native MCP push: enable `notifications/claude/channel`, `resources/subscribe` (`{uri}`), or `subscriptions/listen`.\n\
+         - Blocking MCP watch: call `annotate(action='collect', session='{session}')` — waits for remote viewer submissions with progress heartbeats.\n\
+         - Manual pull anytime: call `inspect(type='annotations', session='{session}')` or read `{uri}`."
+      )
+    } else if self.config.strict_sandbox() {
       format!(
         "Notification delivery: Client '{client}' has no active MCP push wakeup. \
          Read queued batches anytime via `inspect(type='annotations', session='{session}')` \
@@ -1525,6 +1538,81 @@ mod tests {
       "{g_strict}"
     );
     assert!(g_strict.contains("browser://session/dev/annotations"), "{g_strict}");
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn notification_guidance_omits_local_shell_watcher_in_remote_modes() {
+    use rmcp::model::{ClientCapabilities, Implementation, InitializeRequestParams};
+
+    let base = unique_temp_dir("guidance-remote");
+    let cursor = InitializeRequestParams::new(ClientCapabilities::default(), Implementation::new("cursor", "1.0.0"));
+    let claude_by_name = InitializeRequestParams::new(
+      ClientCapabilities::default(),
+      Implementation::new("claude-code", "1.0.0"),
+    );
+
+    // Remote mode + strict sandbox + remote_artifacts omits local shell watcher
+    // and advises native push / collect / inspect, while Claude Code still gets channel push.
+    let remote_strict = McpServer::with_options(
+      ConnectMode::Launch,
+      BackendKind::CdpPipe,
+      true,
+      Arc::new(TestSecurityConfig {
+        script_root: base.join("scripts"),
+        artifacts_root: base.join("artifacts"),
+        strict: true,
+        remote: true,
+        frame: Some(true),
+      }),
+    )
+    .with_annotation_mode(crate::server::AnnotationMode::Remote);
+
+    let g_remote_cursor = remote_strict.notification_guidance_for_info("dev", Some(&cursor));
+    assert!(
+      !g_remote_cursor.contains("ferridriver annotate wait"),
+      "Remote mode must never suggest local shell watcher: {g_remote_cursor}"
+    );
+    assert!(
+      g_remote_cursor.contains("notifications/claude/channel"),
+      "{g_remote_cursor}"
+    );
+    assert!(g_remote_cursor.contains("resources/subscribe"), "{g_remote_cursor}");
+    assert!(g_remote_cursor.contains("subscriptions/listen"), "{g_remote_cursor}");
+    assert!(
+      g_remote_cursor.contains("annotate(action='collect', session='dev')"),
+      "{g_remote_cursor}"
+    );
+    assert!(
+      g_remote_cursor.contains("inspect(type='annotations', session='dev')"),
+      "{g_remote_cursor}"
+    );
+
+    let g_remote_claude = remote_strict.notification_guidance_for_info("dev", Some(&claude_by_name));
+    assert!(
+      g_remote_claude.contains("Push active via Claude Code channel"),
+      "Remote + strict sandbox must still enable Claude Code channel push: {g_remote_claude}"
+    );
+
+    // Standard Local mode with remote_artifacts=true ALSO omits local shell watcher.
+    let remote_art_local = McpServer::with_options(
+      ConnectMode::Launch,
+      BackendKind::CdpPipe,
+      true,
+      Arc::new(TestSecurityConfig {
+        script_root: base.join("scripts"),
+        artifacts_root: base.join("artifacts"),
+        strict: false,
+        remote: true,
+        frame: Some(false),
+      }),
+    );
+    let g_remote_art = remote_art_local.notification_guidance_for_info("dev", Some(&cursor));
+    assert!(
+      !g_remote_art.contains("ferridriver annotate wait"),
+      "remote_artifacts=true must omit local shell watcher: {g_remote_art}"
+    );
+
     let _ = std::fs::remove_dir_all(&base);
   }
 }

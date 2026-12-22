@@ -94,9 +94,13 @@ pub struct McpConfig {
   #[serde(alias = "confirm_out_of_band_only")]
   pub confirm_out_of_band_only: Option<bool>,
   /// Enable the opt-in interactive `annotate` MCP tool for live visual UI
-  /// annotation (`collect`, `enable`, `disable`, `verify`, `clear`). Defaults
-  /// to `false` so headless MCP sessions keep the lean 14-tool schema.
+  /// annotation (`collect`, `enable`, `disable`, `verify`, `clear`).
   pub annotate: Option<bool>,
+  /// Explicit annotation surface mode (`disabled`, `local`, `remote`, `hybrid`).
+  /// When set, takes precedence over the boolean `annotate` flag and allows
+  /// headless + `strict` sandbox cloud sessions to use `remote` annotation.
+  #[serde(alias = "annotate_mode")]
+  pub annotate_mode: Option<AnnotationMode>,
 
   // -- runtime fields (not deserialized) --
   /// Cached command outputs (populated at runtime).
@@ -108,6 +112,42 @@ pub struct McpConfig {
 }
 
 pub use ferridriver::backend::BackendKind as BackendChoice;
+
+/// Surface mode for live visual UI annotation in `ferridriver-mcp`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AnnotationMode {
+  /// Disabled (minimal 14-tool MCP schema).
+  Disabled,
+  /// Local headed Chromium in-page HUD + loopback discovery/event bridge.
+  #[default]
+  Local,
+  /// External/remote viewer surface (compatible with headless + `--sandbox strict`
+  /// + `--remote-artifacts`; no local GUI launch or `0600` loopback files).
+  Remote,
+  /// Supports both remote viewer surfaces (when attached) and local headed HUD.
+  Hybrid,
+}
+
+impl AnnotationMode {
+  /// Returns `true` when the `annotate` MCP tool should be advertised.
+  #[must_use]
+  pub const fn is_enabled(self) -> bool {
+    !matches!(self, Self::Disabled)
+  }
+
+  /// Returns `true` when external/remote viewer surfaces are permitted.
+  #[must_use]
+  pub const fn allows_remote(self) -> bool {
+    matches!(self, Self::Remote | Self::Hybrid)
+  }
+
+  /// Returns `true` when local headed in-page HUD injection is permitted.
+  #[must_use]
+  pub const fn allows_local_hud(self) -> bool {
+    matches!(self, Self::Local | Self::Hybrid)
+  }
+}
 
 /// MCP server metadata configuration.
 #[derive(Debug, Default, Deserialize, Serialize)]
