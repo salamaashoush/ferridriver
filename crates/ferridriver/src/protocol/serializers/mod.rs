@@ -259,8 +259,13 @@ pub struct PropertyEntry {
   /// Property key. Always a string on the wire (Symbol keys are
   /// dropped by the JS serializer, matching `Object.keys`).
   pub k: String,
-  /// Property value.
+  /// Property value. The page sends none for a function, which Playwright reads as `undefined`.
+  #[serde(default = "undefined")]
   pub v: SerializedValue,
+}
+
+fn undefined() -> SerializedValue {
+  SerializedValue::Special(SpecialValue::Undefined)
 }
 
 // ── SerializedValue ─────────────────────────────────────────────────────────

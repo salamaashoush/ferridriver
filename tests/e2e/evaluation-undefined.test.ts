@@ -36,3 +36,21 @@ test('an exposed function returns undefined properties', async ({ page }) => {
   });
   expect(seen).toEqual({ gone: true, item: true });
 });
+
+test('a function in the result is undefined and the rest arrives', async ({ page }) => {
+  const seen = await page.evaluate(() => ({ before: 1, run: () => 1, nested: { run() {}, after: 2 }, after: 3 }));
+  expect(Object.keys(seen)).toEqual(['before', 'run', 'nested', 'after']);
+  expect(seen.run).toBeUndefined();
+  expect(seen.nested).toEqual({ run: undefined, after: 2 });
+  expect(seen.after).toBe(3);
+  expect(await page.evaluate(() => () => 1)).toBeUndefined();
+  expect(
+    await page.evaluate(() => {
+      class Holder {
+        size = 4;
+        resize = () => {};
+      }
+      return new Holder();
+    }),
+  ).toEqual({ size: 4, resize: undefined });
+});
