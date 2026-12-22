@@ -94,7 +94,7 @@ impl RequestJs {
   pub fn post_data_buffer<'js>(&self, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
     use rquickjs::IntoJs;
     match self.inner.post_data_buffer() {
-      Some(b) => rquickjs::TypedArray::new(ctx.clone(), b)?.into_js(&ctx),
+      Some(b) => ferrijs_std::buffer::Buffer(b).into_js(&ctx),
       None => Ok(Value::new_null(ctx)),
     }
   }
@@ -546,7 +546,7 @@ fn socket_event_to_js<'js>(
       let frame = rquickjs::Object::new(ctx.clone())?;
       match payload {
         WebSocketPayload::Text(text) => frame.set("payload", text)?,
-        WebSocketPayload::Binary(bytes) => frame.set("payload", rquickjs::TypedArray::new(ctx.clone(), bytes)?)?,
+        WebSocketPayload::Binary(bytes) => frame.set("payload", ferrijs_std::buffer::Buffer(bytes))?,
       }
       Ok(frame.into_value())
     },

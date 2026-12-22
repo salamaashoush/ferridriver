@@ -143,7 +143,7 @@ fn ws_message_from_js(value: &Value<'_>) -> WsMessage {
 fn ws_message_to_js<'js>(ctx: &Ctx<'js>, msg: WsMessage) -> rquickjs::Result<Value<'js>> {
   match msg {
     WsMessage::Text(s) => s.into_js(ctx),
-    WsMessage::Binary(b) => Ok(rquickjs::TypedArray::<u8>::new(ctx.clone(), b)?.into_value()),
+    WsMessage::Binary(b) => ferrijs_std::buffer::Buffer(b).into_js(ctx),
   }
 }
 

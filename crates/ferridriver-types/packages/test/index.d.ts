@@ -758,9 +758,9 @@ export interface AndroidSocket {
   write(data: Buffer | Uint8Array): Promise<void>;
   close(): Promise<void>;
   /** `data` is a chunk the device sent; `close` comes once, at the end. */
-  on(event: 'data', listener: (data: Uint8Array) => void): void;
+  on(event: 'data', listener: (data: Buffer) => void): void;
   on(event: 'close', listener: () => void): void;
-  once(event: 'data', listener: (data: Uint8Array) => void): void;
+  once(event: 'data', listener: (data: Buffer) => void): void;
   once(event: 'close', listener: () => void): void;
   off(event: 'data' | 'close', listener: (...args: any[]) => void): void;
 }
@@ -805,9 +805,9 @@ export interface AndroidDevice {
     optionsOrPredicate?: ((device: AndroidDevice) => boolean) | { predicate?: (device: AndroidDevice) => boolean; timeout?: number },
   ): Promise<AndroidDevice>;
   /** Everything `command` wrote in the device's shell. */
-  shell(command: string): Promise<Uint8Array>;
+  shell(command: string): Promise<Buffer>;
   /** The screen as a PNG, also written to `path` when one is given. */
-  screenshot(options?: { path?: string }): Promise<Uint8Array>;
+  screenshot(options?: { path?: string }): Promise<Buffer>;
   /** Write a file to the device. `mode` is `0o644` when absent. */
   push(file: string | Buffer | Uint8Array, path: string, options?: { mode?: number }): Promise<void>;
   /** Install an APK. `args` go to `cmd package install`, `-r -t -S` when absent. */
@@ -2224,7 +2224,7 @@ export interface ElementHandle<T = SVGElement | HTMLElement> extends JSHandle<T>
   isChecked(): Promise<boolean>;
   isEditable(): Promise<boolean>;
   boundingBox(): Promise<{ x: number; y: number; width: number; height: number } | null>;
-  screenshot(options?: LocatorScreenshotOptions): Promise<Uint8Array>;
+  screenshot(options?: LocatorScreenshotOptions): Promise<Buffer>;
   $(selector: string): Promise<ElementHandle | null>;
   $$(selector: string): Promise<ElementHandle[]>;
   $eval<K extends keyof HTMLElementTagNameMap, R, Arg>(selector: K, pageFunction: PageFunctionOn<HTMLElementTagNameMap[K], Arg, R>, arg?: Arg): Promise<NoInfer<R>>;
@@ -2290,7 +2290,7 @@ export interface Locator {
   count(): Promise<number>;
   all(): Promise<Locator[]>;
   boundingBox(options?: TimeoutOption): Promise<{ x: number; y: number; width: number; height: number } | null>;
-  screenshot(options?: LocatorScreenshotOptions): Promise<Uint8Array>;
+  screenshot(options?: LocatorScreenshotOptions): Promise<Buffer>;
   ariaSnapshot(
     options?: TimeoutOption & { mode?: 'ai' | 'default'; depth?: number; boxes?: boolean },
   ): Promise<string>;
@@ -2434,7 +2434,7 @@ export interface Request {
   headersArray(): Promise<Array<{ name: string; value: string }>>;
   postData(): string | null;
   postDataJSON(): unknown;
-  postDataBuffer(): Uint8Array | null;
+  postDataBuffer(): Buffer | null;
   headerValue(name: string): Promise<string | null>;
   resourceType(): string;
   isNavigationRequest(): boolean;
@@ -3045,8 +3045,8 @@ export interface Page {
   unrouteAll(options?: { behavior?: 'wait' | 'ignoreErrors' | 'default' }): Promise<void>;
   routeWebSocket(url: string | RegExp | ((url: URL) => boolean), handler: (ws: WebSocketRoute) => void | Promise<void>): Promise<void>;
 
-  screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
-  pdf(options?: Record<string, unknown>): Promise<Uint8Array>;
+  screenshot(options?: ScreenshotOptions): Promise<Buffer>;
+  pdf(options?: Record<string, unknown>): Promise<Buffer>;
   /** Chromium DevTools performance trace events. Chromium only. */
   startTracing(categories?: string[]): Promise<void>;
   stopTracing(): Promise<Array<Record<string, unknown>>>;

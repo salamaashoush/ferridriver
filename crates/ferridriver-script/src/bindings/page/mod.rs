@@ -984,7 +984,7 @@ crate::bindings::macros::qjs_impl! {
     call_site: crate::bindings::CallSite,
     ctx: rquickjs::Ctx<'js>,
     options: Opt<rquickjs::Value<'js>>,
-  ) -> rquickjs::Result<Vec<u8>> {
+  ) -> rquickjs::Result<ferrijs_std::buffer::Buffer> {
     call_site
       .scope(async move { self.screenshot_impl(&ctx, options).await })
       .await
@@ -1002,9 +1002,9 @@ crate::bindings::macros::qjs_impl! {
     call_site: crate::bindings::CallSite,
     ctx: rquickjs::Ctx<'_>,
     selector: String,
-  ) -> rquickjs::Result<Vec<u8>> {
+  ) -> rquickjs::Result<ferrijs_std::buffer::Buffer> {
     call_site
-      .scope(async move { self.inner.screenshot_element(&selector).await.into_js_with(&ctx) })
+      .scope(async move { self.inner.screenshot_element(&selector).await.into_js_with(&ctx).map(ferrijs_std::buffer::Buffer) })
       .await
   }
 
@@ -1022,7 +1022,7 @@ crate::bindings::macros::qjs_impl! {
     call_site: crate::bindings::CallSite,
     ctx: rquickjs::Ctx<'js>,
     options: Opt<rquickjs::Value<'js>>,
-  ) -> rquickjs::Result<Vec<u8>> {
+  ) -> rquickjs::Result<ferrijs_std::buffer::Buffer> {
     call_site.scope(async move { self.pdf_impl(&ctx, options).await }).await
   }
 

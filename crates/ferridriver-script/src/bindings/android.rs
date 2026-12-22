@@ -381,8 +381,13 @@ impl AndroidDeviceJs {
   ///
   /// Rejects with the core error when ADB cannot run the command.
   #[qjs(rename = "shell")]
-  pub async fn shell(&self, ctx: Ctx<'_>, command: String) -> rquickjs::Result<Vec<u8>> {
-    self.inner.shell(&command).await.into_js_with(&ctx)
+  pub async fn shell(&self, ctx: Ctx<'_>, command: String) -> rquickjs::Result<ferrijs_std::buffer::Buffer> {
+    self
+      .inner
+      .shell(&command)
+      .await
+      .into_js_with(&ctx)
+      .map(ferrijs_std::buffer::Buffer)
   }
 
   /// Playwright: `androidDevice.screenshot(options?: { path?: string }):
@@ -393,7 +398,11 @@ impl AndroidDeviceJs {
   /// Rejects with a `TypeError` for a malformed options bag, a `PermissionDeniedError` when the realm's
   /// write grant refuses `path`, or the core error when the capture or the write fails.
   #[qjs(rename = "screenshot")]
-  pub async fn screenshot<'js>(&self, ctx: Ctx<'js>, options: Opt<Value<'js>>) -> rquickjs::Result<Vec<u8>> {
+  pub async fn screenshot<'js>(
+    &self,
+    ctx: Ctx<'js>,
+    options: Opt<Value<'js>>,
+  ) -> rquickjs::Result<ferrijs_std::buffer::Buffer> {
     #[derive(serde::Deserialize, Default)]
     struct Options {
       path: Option<std::path::PathBuf>,
@@ -402,7 +411,12 @@ impl AndroidDeviceJs {
     if let Some(path) = &options.path {
       ferrijs_std::permissions::check_write(&ctx, path)?;
     }
-    self.inner.screenshot(options.path.as_deref()).await.into_js_with(&ctx)
+    self
+      .inner
+      .screenshot(options.path.as_deref())
+      .await
+      .into_js_with(&ctx)
+      .map(ferrijs_std::buffer::Buffer)
   }
 
   /// Playwright: `androidDevice.push(file: string | Buffer, path: string,

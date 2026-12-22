@@ -123,8 +123,8 @@ impl HeapSnapshotJs {
   /// to open it in the `DevTools` Memory panel.
   #[qjs(rename = "bytes")]
   #[must_use]
-  pub fn bytes(&self) -> Vec<u8> {
-    self.read().as_json().as_bytes().to_vec()
+  pub fn bytes(&self) -> ferrijs_std::buffer::Buffer {
+    ferrijs_std::buffer::Buffer(self.read().as_json().as_bytes().to_vec())
   }
 
   /// Release the retained raw `.heapsnapshot` JSON buffer while keeping the
@@ -634,6 +634,7 @@ mod tests {
     let rt = rquickjs::Runtime::new().expect("runtime");
     let ctx = rquickjs::Context::full(&rt).expect("context");
     ctx.with(|ctx| {
+      ferrijs_std::init(&ctx).expect("the standard library, whose Buffer `bytes` answers");
       Class::<HeapSnapshotJs>::define(&ctx.globals()).expect("define HeapSnapshot");
       ctx
         .globals()

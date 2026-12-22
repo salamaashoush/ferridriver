@@ -232,8 +232,7 @@ impl PageJs {
           let Ok(f) = saved.restore(&pump_ctx) else { break };
           let deliver = || -> rquickjs::Result<()> {
             let payload = rquickjs::Object::new(pump_ctx.clone())?;
-            let buf = rquickjs::TypedArray::<u8>::new(pump_ctx.clone(), bytes)?;
-            payload.set("frame", buf)?;
+            payload.set("frame", ferrijs_std::buffer::Buffer(bytes))?;
             payload.set("timestamp", ts)?;
             let _: Value<'_> = f.call((payload,))?;
             Ok(())

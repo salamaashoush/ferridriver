@@ -1687,7 +1687,7 @@ macro_rules! qjs_impl {
         call_site: $crate::bindings::CallSite,
         ctx: rquickjs::Ctx<'js>,
         options: rquickjs::function::Opt<rquickjs::Value<'js>>,
-      ) -> rquickjs::Result<Vec<u8>> {
+      ) -> rquickjs::Result<ferrijs_std::buffer::Buffer> {
         call_site
           .scope(async move {
             let opts = $crate::bindings::page::options::parse_element_screenshot_options(&ctx, options)?;
@@ -1695,6 +1695,7 @@ macro_rules! qjs_impl {
               self.inner.screenshot().options(opts).await,
               &ctx,
             )
+            .map(ferrijs_std::buffer::Buffer)
           })
           .await
       }

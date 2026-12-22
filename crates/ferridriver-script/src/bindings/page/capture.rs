@@ -1,6 +1,7 @@
 //! Capture, audit, snapshot, tracing, and developer-tool helpers for `PageJs`.
 
 use ferridriver_audits::PageAudits as _;
+use ferrijs_std::buffer::Buffer;
 use rquickjs::class::Class;
 use rquickjs::function::Opt;
 use rquickjs::{Ctx, IntoJs, Object, Value};
@@ -186,14 +187,20 @@ impl PageJs {
     &self,
     ctx: &Ctx<'js>,
     options: Opt<Value<'js>>,
-  ) -> rquickjs::Result<Vec<u8>> {
+  ) -> rquickjs::Result<Buffer> {
     let opts = parse_screenshot_options(ctx, options)?;
-    self.inner.screenshot().options(opts).await.into_js_with(ctx)
+    self
+      .inner
+      .screenshot()
+      .options(opts)
+      .await
+      .into_js_with(ctx)
+      .map(Buffer)
   }
 
-  pub(super) async fn pdf_impl<'js>(&self, ctx: &Ctx<'js>, options: Opt<Value<'js>>) -> rquickjs::Result<Vec<u8>> {
+  pub(super) async fn pdf_impl<'js>(&self, ctx: &Ctx<'js>, options: Opt<Value<'js>>) -> rquickjs::Result<Buffer> {
     let opts = parse_pdf_options(ctx, options)?;
-    self.inner.pdf().options(opts).await.into_js_with(ctx)
+    self.inner.pdf().options(opts).await.into_js_with(ctx).map(Buffer)
   }
 
   pub(super) async fn start_tracing_impl<'js>(

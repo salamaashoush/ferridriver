@@ -157,9 +157,9 @@ export interface Artifacts {
   /** Absolute path of the artifacts root. */
   readonly root: string;
   write(name: string, contents: string): Promise<void>;
-  writeBytes(name: string, bytes: Uint8Array | number[]): Promise<void>;
+  writeBytes(name: string, bytes: string | ArrayBuffer | ArrayBufferView | number[]): Promise<string>;
   read(name: string): Promise<string>;
-  readBytes(name: string): Promise<number[]>;
+  readBytes(name: string): Promise<Buffer>;
   list(): Promise<string[]>;
   readdir(subpath: string): Promise<string[]>;
   exists(name: string): Promise<boolean>;

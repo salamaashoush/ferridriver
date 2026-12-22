@@ -81,7 +81,13 @@ impl ArtifactsJs {
   ///
   /// Rejects with an `Error` when `name` escapes the artifacts root or the write fails.
   #[qjs(rename = "writeBytes")]
-  pub async fn write_bytes(&self, ctx: Ctx<'_>, name: String, bytes: Vec<u8>) -> rquickjs::Result<String> {
+  pub async fn write_bytes<'js>(
+    &self,
+    ctx: Ctx<'js>,
+    name: String,
+    bytes: rquickjs::Value<'js>,
+  ) -> rquickjs::Result<String> {
+    let bytes = ferrijs_std::node::bytes::value_to_bytes(&ctx, &bytes, None)?;
     let resolved = self
       .sandbox
       .resolve_write(&name)
@@ -106,16 +112,17 @@ impl ArtifactsJs {
       .map_err(|e| Self::io_err(&ctx, "read", &e))
   }
 
-  /// Read `name` as raw bytes (`Uint8Array` in JS).
+  /// Read `name` as raw bytes (a `Buffer` in JS).
   ///
   /// # Errors
   ///
   /// Rejects with an `Error` when `name` escapes the artifacts root or the file cannot be read.
   #[qjs(rename = "readBytes")]
-  pub async fn read_bytes(&self, ctx: Ctx<'_>, name: String) -> rquickjs::Result<Vec<u8>> {
+  pub async fn read_bytes(&self, ctx: Ctx<'_>, name: String) -> rquickjs::Result<ferrijs_std::buffer::Buffer> {
     let resolved = self.sandbox.resolve_read(&name).map_err(|e| Self::path_err(&ctx, &e))?;
     tokio::fs::read(&resolved)
       .await
+      .map(ferrijs_std::buffer::Buffer)
       .map_err(|e| Self::io_err(&ctx, "readBytes", &e))
   }
 
