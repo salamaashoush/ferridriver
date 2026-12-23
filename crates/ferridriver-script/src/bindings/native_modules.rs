@@ -692,9 +692,8 @@ impl ModuleDef for FerridriverModule {
 pub struct FerridriverTestModule;
 
 /// Mirrors `@playwright/test`'s own export list (`packages/playwright/
-/// test.mjs`), minus what ferridriver has not implemented yet:
-/// `errors`, `by` and the
-/// `_electron` / `_utilityTest` internals.
+/// test.mjs`), minus what ferridriver has not implemented yet: `by` and
+/// the `_electron` / `_utilityTest` internals.
 /// Exporting a name that resolves to `undefined` would be worse than not
 /// exporting it — the import succeeds and the call site fails somewhere
 /// else.
@@ -723,7 +722,34 @@ const TEST_EXPORTS: &[&str] = &[
   "lightpanda",
   "_android",
   "request",
+  "errors",
 ];
+
+/// Playwright's `errors`. A failure crosses into the realm as an `Error` with
+/// its class's name, which is what `instanceof` goes by here.
+const ERRORS: &str = "(() => {
+  class TimeoutError extends Error {
+    constructor(message) {
+      super(message);
+      this.name = 'TimeoutError';
+    }
+    static [Symbol.hasInstance](value) {
+      return value instanceof Error && value.name === 'TimeoutError';
+    }
+  }
+  return { TimeoutError };
+})()";
+
+/// Playwright's `request`: the host's own client where it has one, or one
+/// that is there to make others with `newContext`.
+fn api_request<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+  let held = global(ctx, "request")?;
+  if !(held.is_undefined() || held.is_null()) {
+    return Ok(held);
+  }
+  let client = ferridriver::http_client::HttpClient::new(ferridriver::http_client::HttpClientOptions::default());
+  Ok(rquickjs::Class::instance(ctx.clone(), super::HttpClientJs::new(std::sync::Arc::new(client)))?.into_value())
+}
 
 /// The module object IS the `test` function, carrying every named export
 /// as a property — Playwright's `module.exports = Object.assign(test,
@@ -750,7 +776,8 @@ fn test_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
     ("ladybird", global(ctx, "ladybird")?),
     ("lightpanda", global(ctx, "lightpanda")?),
     ("_android", global(ctx, "_android")?),
-    ("request", global(ctx, "request")?),
+    ("request", api_request(ctx)?),
+    ("errors", ctx.eval(ERRORS)?),
     ("totp", fd_prop(ctx, "totp")?),
     ("analyzeTrace", fd_prop(ctx, "analyzeTrace")?),
     ("HeapSnapshot", global(ctx, "HeapSnapshot")?),

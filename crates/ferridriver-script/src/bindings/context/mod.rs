@@ -930,6 +930,20 @@ crate::bindings::macros::qjs_impl! {
     page_array(&ctx, self.inner.pages())
   }
 
+  /// Playwright: `browserContext.backgroundPages(): Page[]`, which is
+  /// always empty: they went with Manifest V2 extensions.
+  ///
+  /// # Errors
+  ///
+  /// Throws when the engine cannot allocate the array.
+  #[qjs(rename = "backgroundPages")]
+  pub fn background_pages<'js>(
+    _this: rquickjs::function::This<Class<'js, Self>>,
+    ctx: Ctx<'js>,
+  ) -> rquickjs::Result<rquickjs::Array<'js>> {
+    rquickjs::Array::new(ctx)
+  }
+
   /// [`Self::pages`] after asking the browser which windows it has. A
   /// classic `WebDriver` session is not told of a window opened behind
   /// its back, or of one that closed; every other backend is, and this

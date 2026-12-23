@@ -33,6 +33,8 @@ export interface TestDetails {
 
 export interface TestProject {
   name: string;
+  /** Server(s) started after `globalSetup`, only when this project or one that depends on it runs. */
+  webServer?: unknown;
 }
 
 export interface TestInfoError {
@@ -61,6 +63,8 @@ export interface TestInfo {
   readonly status?: 'passed' | 'failed' | 'timedOut' | 'skipped' | 'interrupted';
   readonly expectedStatus: 'passed' | 'failed' | 'timedOut' | 'skipped';
   readonly tags: string[];
+  /** Named locks the test and the scopes around it declare, held or not. */
+  readonly locks: string[];
   readonly outputDir: string;
   readonly snapshotDir: string;
   readonly snapshotSuffix: string;
@@ -414,8 +418,13 @@ export interface FerridriverTestConfig {
   features?: unknown;
   forbidOnly?: unknown;
   fullyParallel?: unknown;
-  globalSetup?: unknown;
-  globalTeardown?: unknown;
+  /**
+   * Module(s) whose default export runs once before the first test, after `webServer`. It is called with the
+   * resolved config; a function it returns runs after the last test. Tests see what it sets on `process.env`.
+   */
+  globalSetup?: string | string[];
+  /** Module(s) whose default export runs once after the last test. */
+  globalTeardown?: string | string[];
   globalTimeout?: unknown;
   hasBdd?: unknown;
   ignoreSnapshots?: unknown;
@@ -550,15 +559,22 @@ export function analyzeTrace(
   options?: AnalyzeTraceOptions,
 ): PerformanceReport;
 
-/** Secondary browser factories, independent of the project's backend. */
-export const chromium: (options?: { transport?: 'pipe' | 'ws' }) => BrowserType;
-export const firefox: () => BrowserType;
-export const webkit: () => BrowserType;
-export const safari: () => BrowserType;
-export const ladybird: () => BrowserType;
-export const lightpanda: () => BrowserType;
+/** A browser type. Calling it makes another, with options of its own. */
+export interface CallableBrowserType<Options = never> extends BrowserType {
+  (options?: Options): BrowserType;
+}
+
+/** Browser types, independent of the project's backend: `chromium.launch()`. */
+export const chromium: CallableBrowserType<{ transport?: 'pipe' | 'ws' }>;
+export const firefox: CallableBrowserType;
+export const webkit: CallableBrowserType;
+export const safari: CallableBrowserType;
+export const ladybird: CallableBrowserType;
+export const lightpanda: CallableBrowserType;
 /** The session's HTTP client, the same object the `request` fixture holds. */
 export const request: APIRequestContext;
+/** Playwright's error classes, for `instanceof`. */
+export const errors: { TimeoutError: ErrorConstructor };
 
 /**
  * Playwright's `AndroidSelector`: every field that is set must hold for a view to match.
@@ -3405,6 +3421,8 @@ export interface BrowserContext {
   // Playwright's pages() is synchronous; ferridriver resolves the list
   // from the Rust browser state, so it is a promise here.
   pages(): Page[];
+  /** @deprecated Always empty: background pages went with Manifest V2 extensions. */
+  backgroundPages(): Page[];
   serviceWorkers(): Worker[];
   readonly debugger: Debugger;
   // pages() after asking the browser which windows it has: a classic
@@ -4020,15 +4038,15 @@ export interface CommandOutput {
 }
 
 declare global {
-  // BrowserType factories: secondary browsers independent of the
-  // project's own backend. chromium accepts a transport override
+  // Browser types, independent of the project's own backend. chromium()
+  // accepts a transport override
   // (pipe is the default CDP transport).
-  function chromium(options?: { transport?: 'pipe' | 'ws' }): BrowserType;
-  function firefox(): BrowserType;
-  function webkit(): BrowserType;
-  function safari(): BrowserType;
-  function ladybird(): BrowserType;
-  function lightpanda(): BrowserType;
+  const chromium: CallableBrowserType<{ transport?: 'pipe' | 'ws' }>;
+  const firefox: CallableBrowserType;
+  const webkit: CallableBrowserType;
+  const safari: CallableBrowserType;
+  const ladybird: CallableBrowserType;
+  const lightpanda: CallableBrowserType;
   function analyzeTrace(
     trace: string | Uint8Array | ArrayBuffer | Array<Record<string, unknown>> | { traceEvents: Array<Record<string, unknown>> },
     options?: AnalyzeTraceOptions,

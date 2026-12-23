@@ -20,6 +20,7 @@ import type {
   Browser,
   BrowserContext,
   BrowserType,
+  CallableBrowserType,
   FixtureValue,
   HeapSnapshotConstructor,
   Page,
@@ -664,9 +665,9 @@ declare global {
   var browser: Browser;
 
   /** Launch a browser of your own, independent of the host's. */
-  function chromium(options?: { transport?: 'pipe' | 'ws' }): BrowserType;
-  function firefox(): BrowserType;
-  function webkit(): BrowserType;
+  const chromium: CallableBrowserType<{ transport?: 'pipe' | 'ws' }>;
+  const firefox: CallableBrowserType;
+  const webkit: CallableBrowserType;
   /** Analyse a Chrome performance trace into Core Web Vitals, Lighthouse scoring, and DevTools insights. */
   function analyzeTrace(
     trace: string | Uint8Array | ArrayBuffer | Array<Record<string, unknown>> | { traceEvents: Array<Record<string, unknown>> },

@@ -40,6 +40,20 @@ describe('browser type', () => {
     }
   });
 
+  test('a browser type is used as written for Playwright, without a call', async () => {
+    runOnceAcrossProjects();
+    test.slow();
+    expect([chromium, firefox, webkit].map(type => type.name())).toEqual(['chromium', 'firefox', 'webkit']);
+    expect(chromium.executablePath()).toBe(chromium().executablePath());
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const page = await (await browser.newContext()).newPage();
+      expect(await page.evaluate('6 * 7')).toBe(42);
+    } finally {
+      await browser.close();
+    }
+  });
+
   test('browser_type_chromium_transport_ws', async () => {
     runOnceAcrossProjects();
     // The transport override actually selects the WebSocket backend.

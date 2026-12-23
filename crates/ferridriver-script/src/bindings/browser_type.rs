@@ -1,9 +1,9 @@
 //! `BrowserTypeJs`: JS wrapper around [`ferridriver::BrowserType`].
 //!
-//! Exposes `chromium()` / `firefox()` / `webkit()` as global factories
-//! mirroring Playwright's
-//! `import { chromium, firefox, webkit } from 'playwright'`. Each
-//! returns a `BrowserType` carrying `name()`, `executablePath()`,
+//! Exposes `chromium` / `firefox` / `webkit` as globals mirroring
+//! Playwright's `import { chromium, firefox, webkit } from 'playwright'`.
+//! Each is a browser type and a function that makes one with options,
+//! carrying `name()`, `executablePath()`,
 //! `launch()`, `connect()`, `connectOverCDP()`, and
 //! `launchPersistentContext()`.
 //!
@@ -465,6 +465,22 @@ fn webkit_factory(ctx: Ctx<'_>) -> rquickjs::Result<Class<'_, BrowserTypeJs>> {
   Class::instance(ctx, BrowserTypeJs::new(BrowserType::webkit()))
 }
 
+/// Give each factory the methods of the browser type it makes, so
+/// `chromium.launch()` works as it is written for Playwright and
+/// `chromium({ transport }).launch()` still does.
+const CALLABLE_BROWSER_TYPES: &str = "(prototype, factories) => {
+  const shared = Object.create(Function.prototype);
+  for (const name of Object.getOwnPropertyNames(prototype)) {
+    if (name === 'constructor') continue;
+    const value = function (...args) { return this()[name](...args); };
+    Object.defineProperty(shared, name, { value, configurable: true, writable: true });
+  }
+  for (const factory of factories) {
+    delete factory.name;
+    Object.setPrototypeOf(factory, shared);
+  }
+}";
+
 /// Install the top-level `chromium`, `firefox`, and `webkit` globals.
 /// Mirrors Playwright's `import { chromium, firefox, webkit }` exactly:
 /// `chromium()` is ALWAYS Chromium, `firefox()` ALWAYS Firefox,
@@ -479,30 +495,23 @@ pub fn install_browser_type(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   Class::<BrowserTypeJs>::define(&ctx.globals())?;
   Class::<BrowserServerJs>::define(&ctx.globals())?;
 
-  ctx
-    .globals()
-    .set("chromium", rquickjs::Function::new(ctx.clone(), chromium_factory)?)?;
-  ctx
-    .globals()
-    .set("firefox", rquickjs::Function::new(ctx.clone(), firefox_factory)?)?;
-  ctx
-    .globals()
-    .set("webkit", rquickjs::Function::new(ctx.clone(), webkit_factory)?)?;
-  crate::bindings::runtime::mirror_global(ctx, "chromium")?;
-  crate::bindings::runtime::mirror_global(ctx, "firefox")?;
-  crate::bindings::runtime::mirror_global(ctx, "webkit")?;
-  ctx
-    .globals()
-    .set("safari", rquickjs::Function::new(ctx.clone(), safari_factory)?)?;
-  crate::bindings::runtime::mirror_global(ctx, "safari")?;
-  ctx
-    .globals()
-    .set("ladybird", rquickjs::Function::new(ctx.clone(), ladybird_factory)?)?;
-  crate::bindings::runtime::mirror_global(ctx, "ladybird")?;
-  ctx
-    .globals()
-    .set("lightpanda", rquickjs::Function::new(ctx.clone(), lightpanda_factory)?)?;
-  crate::bindings::runtime::mirror_global(ctx, "lightpanda")?;
+  let factories = [
+    ("chromium", rquickjs::Function::new(ctx.clone(), chromium_factory)?),
+    ("firefox", rquickjs::Function::new(ctx.clone(), firefox_factory)?),
+    ("webkit", rquickjs::Function::new(ctx.clone(), webkit_factory)?),
+    ("safari", rquickjs::Function::new(ctx.clone(), safari_factory)?),
+    ("ladybird", rquickjs::Function::new(ctx.clone(), ladybird_factory)?),
+    ("lightpanda", rquickjs::Function::new(ctx.clone(), lightpanda_factory)?),
+  ];
+  let callable: rquickjs::Function<'_> = ctx.eval(CALLABLE_BROWSER_TYPES)?;
+  callable.call::<_, ()>((
+    Class::<BrowserTypeJs>::prototype(ctx)?,
+    factories.iter().map(|(_, factory)| factory.clone()).collect::<Vec<_>>(),
+  ))?;
+  for (name, factory) in factories {
+    ctx.globals().set(name, factory)?;
+    crate::bindings::runtime::mirror_global(ctx, name)?;
+  }
 
   Ok(())
 }
