@@ -76,6 +76,7 @@ pub mod pool;
 pub use ferridriver_driver::pause;
 pub(crate) use ferridriver_driver::permissions;
 pub mod picker;
+pub mod private_world;
 pub mod protocol;
 pub mod response;
 pub mod screencast;

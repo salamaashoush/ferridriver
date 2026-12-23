@@ -4,19 +4,9 @@
 //! Import [`PageAnnotations`] and call its methods on a [`Page`]. A page they are never
 //! called on is not touched: no script, no CDP command, no task.
 //!
-//! Provides zero-config, zero-repo-touch visual UI annotation over Chromium CDP:
-//! - Isolated-world closed-Shadow-DOM HUD (`"ferridriver:annotate"`) with per-session
-//!   randomized tag name, capability nonce, closed-Shadow-DOM piercing via
-//!   `DOM.getNodeForLocation`, and unconditional `Accessibility.getFullAXTree` filtering.
-//! - Capture-on-drop 3-tier provenance resolution (React 18/19 + RSC, Vue 3, Svelte 4/5,
-//!   Astro islands, Web Components, framework-delegated event handlers via
-//!   `[[FunctionLocation]]`, CSS rules + design tokens + sibling alignment + WCAG contrast,
-//!   and causal failed-network/console correlation).
-//! - Single-RTT pure-Rust numbered callout badge & side-by-side `Before | After` PNG
-//!   compositing (`image = "0.25"`).
-//! - Mode A (blocking `collect` with 3-phase lock-free MCP support & sync `CollectDropGuard`),
-//!   Mode B (always-on floating HUD queue), and Mode C (closed-loop visual verification +
-//!   test/BDD regression graduation).
+//! It works in every browser that draws, and through ferridriver alone: the HUD, the probes and
+//! the elements of pins live in the page's [private world](ferridriver::private_world). Chromium's
+//! protocol adds detail to a pin: where event handlers and CSS rules are written.
 
 #![recursion_limit = "256"]
 
@@ -48,11 +38,12 @@ use ferridriver::error::{FerriError, Result};
 use ferridriver::observed::ObservedFilter;
 use ferridriver::page::Page;
 
-use bridge::{AnnotateController, AnnotateHudHandle, HudEvent, HudMode, RawPinEvent};
+use bridge::{AnnotateHudHandle, HudEvent, HudMode, RawPinEvent, start_hud};
 use hub::ViewportMetrics;
 pub use hub::{AnnotationHub, ExternalSurfaceGuard, MAX_STAGED_PINS, RemoteCollectGuard, sent_pin_view};
 pub use inbox::Inbox;
 pub use location::inspect_point;
+pub use overlay::heed_other_huds;
 pub use page_ext::PageAnnotations;
 pub use persist::RedactFn;
 pub use store::{
@@ -194,8 +185,8 @@ impl AnnotatePageState {
   }
 
   async fn mount_hud(&mut self, page: &Arc<Page>, mode: HudMode, binding: HudBinding, follow_tabs: bool) -> Result<()> {
-    let cdp = require_cdp_page(page)?;
-    let (handle, event_rx) = AnnotateController::start(cdp.clone(), mode, binding.options.prompt.clone()).await?;
+    let prompt = binding.options.prompt.clone();
+    let (handle, event_rx) = start_hud(page, mode, prompt).await?;
     self.hub.prepare_freeze(page).await;
     self.hub.adopt_drafts(page).await;
     sync_hud(&handle, &self.hub);
@@ -210,7 +201,9 @@ impl AnnotatePageState {
       Arc::clone(&binding),
       Arc::clone(&self.hub),
     ));
-    cdp.abort_task_on_close(worker.abort_handle());
+    if let AnyPage::Cdp(cdp) = page.inner() {
+      cdp.abort_task_on_close(worker.abort_handle());
+    }
     self.hud = Some(HudSession {
       handle,
       worker,
@@ -493,7 +486,7 @@ pub async fn begin_collect(
   options: AnnotateOptions,
   on_batch: Option<BatchNotifyFn>,
 ) -> Result<CollectSession> {
-  require_cdp_page(page)?;
+  require_support(page)?;
   let state = page_state(page);
   let mut state = state.lock().await;
   let session = CollectSession::new(page, state.hub(), &options, true);
@@ -519,9 +512,9 @@ pub async fn begin_collect(
 ///
 /// # Errors
 ///
-/// Returns [`FerriError::Unsupported`] on non-Chromium backends.
+/// Returns [`FerriError::Unsupported`] for a browser that draws nothing.
 pub async fn begin_remote_collect(page: &Arc<Page>, options: &AnnotateOptions) -> Result<CollectSession> {
-  require_cdp_page(page)?;
+  require_support(page)?;
   let hub = page.annotation_hub().await;
   Ok(CollectSession::new(page, hub, options, false))
 }
@@ -533,14 +526,14 @@ pub async fn begin_remote_collect(page: &Arc<Page>, options: &AnnotateOptions) -
 ///
 /// # Errors
 ///
-/// Returns [`FerriError::Unsupported`] on non-Chromium backends or a CDP error if injection fails.
+/// Returns [`FerriError::Unsupported`] for a browser that draws nothing or the protocol error if the page takes no scripts.
 pub async fn enable_mode_b(
   page: &Arc<Page>,
   options: AnnotateOptions,
   store: Arc<AnnotationStore>,
   on_batch: Option<BatchNotifyFn>,
 ) -> Result<()> {
-  require_cdp_page(page)?;
+  require_support(page)?;
   let state = page_state(page);
   let mut state = state.lock().await;
   state.hub.set_store(store);
@@ -829,15 +822,13 @@ pub fn read_batch_image(path: Option<&Path>) -> Option<Vec<u8>> {
   std::fs::read(path?).ok()
 }
 
-pub(crate) fn require_cdp_page(page: &Page) -> Result<ferridriver::backend::cdp::CdpPage> {
-  match page.inner() {
-    AnyPage::Cdp(cdp) if !cdp.is_lightpanda() => Ok(cdp.clone()),
-    AnyPage::Cdp(_) => Err(FerriError::unsupported(
-      "live visual annotation requires Chromium CDP (unsupported on Lightpanda)",
+/// Refuse a page nobody could annotate.
+pub(crate) fn require_support(page: &Page) -> Result<()> {
+  match AnnotateSupport::for_page(page.inner()) {
+    AnnotateSupport::Unsupported => Err(FerriError::unsupported(
+      "this browser draws nothing, so its pages cannot be annotated",
     )),
-    _ => Err(FerriError::unsupported(
-      "live visual annotation requires Chromium CDP for isolated-world HUD and source-map resolution",
-    )),
+    AnnotateSupport::Full => Ok(()),
   }
 }
 

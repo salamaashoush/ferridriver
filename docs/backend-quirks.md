@@ -20,6 +20,9 @@ the layer you are about to change.
 
 ## CDP
 
+- **An element function gets the element as `this` only.**
+  `call_js_fn_value("el => ...")` sees `undefined` here, though the BiDi and
+  WebDriver backends pass it as an argument too.
 - **`Input.dispatchTouchEvent` needs `Emulation.setTouchEmulationEnabled`
   first**, or DOM touch listeners never fire. It surfaced only as a failure in
   the full suite that passed in isolation.
@@ -88,6 +91,13 @@ the layer you are about to change.
   without that event the page stays open to ferridriver, never emits
   `close`, and stays in `context.pages()`. Mirrors
   `wkBrowser._onPageProxyDestroyed`.
+- **User worlds have no start script and no binding.** `Page.createUserWorld`
+  gives every frame a context of that name, but `Page.setBootstrapScript` and
+  `Runtime.addBinding` reach the page's own world only. `PrivateWorld` starts
+  its scripts from `Runtime.executionContextCreated` and hears from them
+  through a call left waiting on a promise. A call into a document that went
+  away gets no answer, so whoever waits checks that the context is still the
+  frame's.
 - **`callFunctionOn` is synthesised through an inline `evaluate`.** Every handle
   is reachable from page-side JS through the page-side handle registry, so no
   extra protocol method is needed.
@@ -101,6 +111,12 @@ the layer you are about to change.
   cannot do (`packages/playwright-core/src/server/bidi/`). It drops some
   features (`referer` on `goto`) and works around others with
   `network.setExtraHeaders`; matching or beating it is the bar.
+
+## Classic WebDriver
+
+- **There is no private world.** Scripts run in the page's own, nothing runs
+  before a document's scripts, and nothing calls back. `PrivateWorld` asks the
+  page every 120ms, and only while a script is installed.
 
 ## QuickJS bindings
 

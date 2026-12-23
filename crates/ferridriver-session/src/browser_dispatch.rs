@@ -197,10 +197,8 @@ impl Dispatcher for BrowserDispatcher {
     let id = command.id;
     let context = Self::context_of(&command).to_owned();
     if command.verb != RUN_VERB {
-      if let Some(response) = self
-        .dispatch_drive(id, &context, command.verb.as_str(), command.args, &events)
-        .await
-      {
+      let drive = self.dispatch_drive(id, &context, command.verb.as_str(), command.args, &events);
+      if let Some(response) = Box::pin(drive).await {
         return response;
       }
       return Response::err(

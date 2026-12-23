@@ -145,10 +145,10 @@ interface Field {
 const FIELDS: readonly Field[] = [
   { property: 'text', label: 'Text', kind: 'text' },
   { property: 'color', label: 'Colour', kind: 'color' },
-  { property: 'background-color', label: 'Background', kind: 'color' },
+  { property: 'background-color', label: 'Fill', kind: 'color' },
   { property: 'font-size', label: 'Font size', kind: 'length', step: 1 },
   { property: 'font-weight', label: 'Weight', kind: 'number', step: 100 },
-  { property: 'line-height', label: 'Line height', kind: 'length', step: 1 },
+  { property: 'line-height', label: 'Line', kind: 'length', step: 1 },
   { property: 'padding', label: 'Padding', kind: 'length', step: 1 },
   { property: 'margin', label: 'Margin', kind: 'length', step: 1 },
   { property: 'gap', label: 'Gap', kind: 'length', step: 1 },
@@ -166,6 +166,13 @@ function hexOf(color: string): string | null {
     .join('')}`;
 }
 
+/** A computed value as people write it: not `rgb(28, 28, 28)` or `327.328px`. */
+function readable(value: string): string {
+  if (/^rgba\(.*,\s*0\)$/.test(value)) return 'transparent';
+  if (value.startsWith('rgb(')) return hexOf(value) ?? value;
+  return value.replace(/\d+\.\d{2,}(?=px)/g, size => String(Math.round(Number(size) * 10) / 10));
+}
+
 /** Move every number in a value like `8px 16px` by `delta`, never below zero for sizes. */
 function nudge(value: string, delta: number, allowNegative: boolean): string {
   return value.replace(/-?\d+(\.\d+)?/g, number => {
@@ -178,6 +185,8 @@ export interface EditPanel {
   root: HTMLElement;
   /** Show the panel for `edits`, or hide it where there is nothing to adjust. */
   bind(edits: LiveEdits | null): void;
+  /** Take a value still being typed, then let go of the element. */
+  release(): void;
 }
 
 /** Build the "Adjust" part of the note composer. `changed` runs after every change. */
@@ -202,11 +211,12 @@ export function createEditPanel(changed: () => void): EditPanel {
 
   const rows = FIELDS.map(field => {
     const row = document.createElement('div');
-    row.className = 'fd-adjust-row';
+    row.className = field.kind === 'text' ? 'fd-adjust-row fd-adjust-wide' : 'fd-adjust-row';
     const id = `fd-adjust-${field.property}`;
     const label = document.createElement('label');
     label.textContent = field.label;
     label.htmlFor = id;
+    label.title = field.property;
     const input = document.createElement('input');
     input.id = id;
     input.type = 'text';
@@ -224,9 +234,10 @@ export function createEditPanel(changed: () => void): EditPanel {
     reset.className = 'fd-adjust-reset';
     reset.textContent = '↺';
     reset.setAttribute('aria-label', `Reset ${field.label.toLowerCase()}`);
-    const before = document.createElement('span');
-    before.className = 'fd-adjust-before';
-    row.append(label, ...(swatch ? [swatch] : []), input, reset, before);
+    const box = document.createElement('div');
+    box.className = 'fd-adjust-field';
+    box.append(...(swatch ? [swatch] : []), input, reset);
+    row.append(label, box);
     grid.appendChild(row);
 
     const paint = (): void => {
@@ -237,10 +248,10 @@ export function createEditPanel(changed: () => void): EditPanel {
       row.classList.toggle('fd-adjust-changed', has);
       input.classList.remove('fd-adjust-invalid');
       input.removeAttribute('aria-invalid');
-      input.value = edits.value(field.property);
+      input.value = field.kind === 'text' ? edits.value(field.property) : readable(edits.value(field.property));
       if (swatch) swatch.value = hexOf(edits.value(field.property)) ?? hexOf(edits.original(field.property)) ?? '#000000';
       reset.disabled = !has;
-      before.textContent = has ? `was ${edits.original(field.property)}` : '';
+      reset.title = has ? `Back to ${readable(edits.original(field.property))}` : '';
     };
 
     const apply = (value: string): void => {
@@ -295,14 +306,21 @@ export function createEditPanel(changed: () => void): EditPanel {
   function paintAll(): void {
     for (const paint of rows) paint();
     const size = edits?.size ?? 0;
-    count.textContent = size > 0 ? `${size} changed` : '';
+    count.textContent = size > 0 ? `${size} changed` : 'Try text, colour and spacing on the page';
+    count.classList.toggle('fd-adjust-some', size > 0);
     flip.classList.toggle('fd-hidden', size === 0);
-    flip.textContent = edits?.shown ? 'Show original' : 'Show adjusted';
+    flip.textContent = edits?.shown ? 'See original' : 'See changes';
     flip.setAttribute('aria-pressed', String(!(edits?.shown ?? true)));
   }
 
   return {
     root,
+    release() {
+      const focused = (root.getRootNode() as ShadowRoot).activeElement;
+      if (focused instanceof HTMLElement && root.contains(focused)) focused.blur();
+      // A field may report its change only later, when the element is no longer to be touched.
+      edits = null;
+    },
     bind(next) {
       edits = next;
       root.classList.toggle('fd-hidden', !next);

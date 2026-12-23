@@ -2843,6 +2843,8 @@ export interface Annotation {
   kind: 'element' | 'region' | 'text_selection';
   intent: 'fix' | 'layout' | 'copy' | 'bug' | 'question';
   note: string;
+  /** Whether a person dropped the pin, rather than a script through the API. */
+  trustedHumanInput: boolean;
   target: {
     interactiveLocator?: string;
     exactSelector?: string;
@@ -2865,6 +2867,8 @@ export interface Annotation {
   css?: { classes?: string[]; computed?: [string, string][]; contrastRatio?: number };
   /** Document the pin was dropped on. */
   pageUrl?: string;
+  /** What the page and the element looked like at the drop, which a check compares against. */
+  baseline?: { documentOriginMs: number; scrollX: number; scrollY: number; viewportWidth: number; viewportHeight: number };
   /** Further elements the note is about. */
   related?: { target: Annotation['target']; source?: Annotation['source'] }[];
   /** Changes tried on the live page, as computed values. `property` is a CSS property or `text`. */
@@ -2874,6 +2878,23 @@ export interface Annotation {
   status: 'open' | 'question' | 'resolved' | 'dismissed';
   thread?: { role: 'human' | 'agent'; text: string; createdAtMs: number; delivered?: boolean }[];
   createdAtMs: number;
+}
+
+/** Problems of a page and its pinned elements. Only the ones not there at the drop fail a check. */
+export interface AnnotationGuardrails {
+  horizontalOverflow: boolean;
+  elementClipped: boolean;
+  /** Content is laid out past the element's box and over its neighbours. */
+  contentSpills: boolean;
+  zeroSize: boolean;
+  contrastRatio?: number;
+  contrastFailed: boolean;
+  postSettleConsoleErrors: number;
+  postSettlePageErrors: number;
+  mobileHorizontalOverflow?: boolean;
+  /** What was already wrong when the pin was dropped. */
+  preexisting?: string[];
+  issues?: string[];
 }
 
 export interface AnnotationBatch {
@@ -2907,9 +2928,9 @@ export interface AnnotationVerifyReport {
     healthy: boolean;
     pixelDiffPercent?: number;
     edits?: { property: string; wanted: string; actual: string; met: boolean }[];
-    guardrails: { issues?: string[] };
+    guardrails: AnnotationGuardrails;
   }[];
-  guardrails: { issues?: string[] };
+  guardrails: AnnotationGuardrails;
   beforeAfterPath?: string;
   graduated?: { script: string; bdd: string };
 }
@@ -3105,7 +3126,8 @@ export interface Page {
   pickLocator(): Promise<Locator>;
 
   // Visual annotation: a person pins elements in an overlay on the page and
-  // sends them as a batch. Chromium only; `annotateSupport()` tells.
+  // sends them as a batch. Works in every browser that draws; only Chromium also tells where
+  // event handlers and CSS rules are written, and sees into closed shadow roots.
   annotateSupport(): 'full' | 'unsupported';
   annotate(options?: AnnotateOptions): Promise<AnnotationBatch>;
   enableAnnotations(options?: AnnotateOptions): Promise<void>;

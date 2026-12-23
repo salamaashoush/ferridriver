@@ -35,6 +35,7 @@ mod eval;
 mod interception;
 mod listeners;
 mod navigation;
+mod private_world;
 mod system;
 
 pub(crate) use listeners::NetworkSettings;

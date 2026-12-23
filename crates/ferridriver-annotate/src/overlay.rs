@@ -1,11 +1,12 @@
 //! The mounted HUD as core sees it: something to get out of the way of input and captures.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 
-use ferridriver::backend::cdp::transport::CdpTransport;
+use ferridriver::backend::AnyPage;
 use ferridriver::extension::PageOverlay;
-use ferridriver_cdp_proto::runtime::Evaluate;
+use ferridriver::page::Page;
+use ferridriver::private_world::PrivateWorld;
 use futures::future::BoxFuture;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -16,14 +17,11 @@ const YIELD_MS: u64 = 900;
 /// Input that follows within this time needs no further notice.
 const YIELD_REFRESH_MS: u64 = 300;
 
-/// A HUD world: the CDP session and frame it is in.
-type World = (Option<String>, String);
-
 pub(crate) struct HudOverlay {
-  transport: Arc<CdpTransport>,
-  worlds: RwLock<FxHashMap<World, i64>>,
-  /// `backendNodeId`s of the HUD's host elements.
-  hosts: RwLock<FxHashSet<i64>>,
+  /// Weak: the page holds the overlay.
+  page: Weak<Page>,
+  /// `backendNodeId`s of the HUD's host elements, by frame.
+  hosts: RwLock<FxHashMap<String, i64>>,
   active: AtomicBool,
   hide_depth: AtomicUsize,
   /// When the HUD was last told to let input through, in Unix milliseconds.
@@ -31,10 +29,9 @@ pub(crate) struct HudOverlay {
 }
 
 impl HudOverlay {
-  pub(crate) fn new(transport: Arc<CdpTransport>) -> Self {
+  pub(crate) fn new(page: &Arc<Page>) -> Self {
     Self {
-      transport,
-      worlds: RwLock::default(),
+      page: Arc::downgrade(page),
       hosts: RwLock::default(),
       active: AtomicBool::new(false),
       hide_depth: AtomicUsize::new(0),
@@ -46,51 +43,30 @@ impl HudOverlay {
     self.active.store(active, Ordering::Release);
   }
 
-  pub(crate) fn register_host(&self, backend_node_id: i64) {
-    if backend_node_id > 0 {
-      write(&self.hosts).insert(backend_node_id);
+  /// Note the HUD of a frame, for snapshots that are not taken by a script to leave it out.
+  pub(crate) async fn host_mounted(&self, world: &PrivateWorld, frame: &str) {
+    let host = "globalThis.__fdAnnotateCtrl?.getHostElement()";
+    if let Ok(Some(host)) = world.hold(Some(frame), host).await
+      && let Ok(Some(id)) = world.backend_node_id(&host).await
+    {
+      let mut hosts = self.hosts.write().unwrap_or_else(PoisonError::into_inner);
+      hosts.insert(frame.to_owned(), id);
     }
   }
 
-  pub(crate) fn register_world(&self, session_id: Option<&str>, frame_id: &str, context_id: i64) {
-    write(&self.worlds).insert((session_id.map(str::to_owned), frame_id.to_owned()), context_id);
-  }
-
-  pub(crate) fn forget_context(&self, session_id: Option<&str>, context_id: i64) {
-    write(&self.worlds).retain(|(session, _), context| session.as_deref() != session_id || *context != context_id);
-  }
-
-  pub(crate) fn clear_worlds_of_session(&self, session_id: Option<&str>) {
-    write(&self.worlds).retain(|(session, _), _| session.as_deref() != session_id);
-  }
-
   async fn call(&self, method: &str) {
-    let expression = format!("globalThis.__fdAnnotateCtrl && globalThis.__fdAnnotateCtrl.{method}");
-    let worlds: Vec<(Option<String>, i64)> = read(&self.worlds)
-      .iter()
-      .map(|((session, _), context)| (session.clone(), *context))
-      .collect();
-    let calls = worlds.iter().map(|(session, context_id)| {
-      let evaluate = Evaluate {
-        expression: &expression,
-        context_id: Some(*context_id),
-        return_by_value: Some(true),
-        await_promise: Some(false),
-        user_gesture: None,
-        silent: Some(true),
-      };
-      async move {
-        // A document that went away took its HUD with it.
-        let _ = self.transport.send(session.as_deref(), &evaluate).await;
-      }
-    });
-    futures::future::join_all(calls).await;
+    if let Some(page) = self.page.upgrade()
+      && let Ok(world) = PrivateWorld::of(&page).await
+    {
+      let call = format!("globalThis.__fdAnnotateCtrl && globalThis.__fdAnnotateCtrl.{method}");
+      world.evaluate_everywhere(&call, None).await;
+    }
   }
 }
 
 impl PageOverlay for HudOverlay {
-  /// The HUD turns a person's clicks into pins. Input sent over CDP is a script's or an
-  /// agent's, arrives just as trusted, and is meant for the page.
+  /// The HUD turns a person's clicks into pins. Input ferridriver sends is a script's
+  /// or an agent's, arrives just as trusted, and is meant for the page.
   fn before_input(&self) -> BoxFuture<'_, ()> {
     Box::pin(async move {
       let now = now_ms();
@@ -121,14 +97,87 @@ impl PageOverlay for HudOverlay {
   }
 
   fn host_nodes(&self) -> FxHashSet<i64> {
-    read(&self.hosts).clone()
+    let hosts = self.hosts.read().unwrap_or_else(PoisonError::into_inner);
+    hosts.values().copied().collect()
   }
 }
 
-fn read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-  lock.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+/// Keep the HUD another process may have on `page` out of the way of this one's input and
+/// pictures, as `ferridriver annotate` has one on the window an MCP server attaches to. It costs a
+/// round trip per picture and per burst of input, so call it only for a browser this process did
+/// not launch. Calling it again costs nothing.
+pub fn heed_other_huds(page: &AnyPage) {
+  ForeignHud::heed(page);
 }
 
-fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
-  lock.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+/// The HUD another process may have on the page, as `ferridriver annotate` has on the window an
+/// MCP server attaches to. It is told through an attribute of the document what this process's
+/// own HUD is told directly.
+pub(crate) struct ForeignHud {
+  page: AnyPage,
+  hide_depth: AtomicUsize,
+  yielded_ms: AtomicU64,
+}
+
+impl ForeignHud {
+  /// Heed other processes' HUDs on `page`, unless this process has one there.
+  fn heed(page: &AnyPage) {
+    let extensions = page.shared().extensions();
+    if extensions.overlay().is_none() {
+      extensions.set_overlay(Arc::new(Self {
+        page: page.clone(),
+        hide_depth: AtomicUsize::new(0),
+        yielded_ms: AtomicU64::new(0),
+      }));
+    }
+  }
+
+  async fn tell(&self, statement: &str) {
+    let expression = format!(
+      "(() => {{
+        const tell = (doc) => {{
+          const root = doc.documentElement;
+          if (doc.querySelector('[data-fd-internal]')) {{ {statement} }}
+          for (const frame of doc.querySelectorAll('iframe')) if (frame.contentDocument) tell(frame.contentDocument);
+        }};
+        tell(document);
+      }})()"
+    );
+    let _ = self.page.evaluate(&expression).await;
+  }
+}
+
+impl PageOverlay for ForeignHud {
+  fn before_input(&self) -> BoxFuture<'_, ()> {
+    Box::pin(async move {
+      let now = now_ms();
+      if now.saturating_sub(self.yielded_ms.load(Ordering::Acquire)) < YIELD_REFRESH_MS {
+        return;
+      }
+      self
+        .tell(&format!("root.setAttribute('data-fd-yield', '{now}:{YIELD_MS}');"))
+        .await;
+      self.yielded_ms.store(now, Ordering::Release);
+    })
+  }
+
+  fn before_capture(&self) -> BoxFuture<'_, ()> {
+    Box::pin(async move {
+      if self.hide_depth.fetch_add(1, Ordering::AcqRel) == 0 {
+        self.tell("root.setAttribute('data-fd-capture', '');").await;
+      }
+    })
+  }
+
+  fn after_capture(&self) -> BoxFuture<'_, ()> {
+    Box::pin(async move {
+      if self.hide_depth.fetch_sub(1, Ordering::AcqRel) == 1 {
+        self.tell("root.removeAttribute('data-fd-capture');").await;
+      }
+    })
+  }
+
+  fn host_nodes(&self) -> FxHashSet<i64> {
+    FxHashSet::default()
+  }
 }

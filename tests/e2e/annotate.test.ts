@@ -95,6 +95,34 @@ class Person {
     await this.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...event });
   }
 
+  /** The box of the HUD's element with this class. */
+  private async box(name: string): Promise<{ x: number; y: number; width: number; height: number }> {
+    const { root } = await this.cdp.send('DOM.getDocument', { depth: -1, pierce: true });
+    const find = (node: any): any => {
+      const classes: string[] = node.attributes?.[node.attributes.indexOf('class') + 1]?.split(' ') ?? [];
+      if (classes.includes(name)) return node;
+      for (const child of [...(node.shadowRoots ?? []), ...(node.children ?? [])]) {
+        const found = find(child);
+        if (found) return found;
+      }
+      return undefined;
+    };
+    const { model } = await this.cdp.send('DOM.getBoxModel', { nodeId: find(root).nodeId });
+    return { x: model.border[0], y: model.border[1], width: model.width, height: model.height };
+  }
+
+  /** Where the note composer is on the screen. */
+  async composer(): Promise<Point> {
+    const { x, y } = await this.box('fd-popover');
+    return { x, y };
+  }
+
+  /** The box the note is typed in, and the corner it is resized by. */
+  async noteBox(): Promise<{ corner: Point; height: number }> {
+    const { x, y, width, height } = await this.box('fd-textarea');
+    return { corner: { x: x + width - 5, y: y + height - 5 }, height };
+  }
+
   async drop(at: Point, note: string): Promise<void> {
     await this.click(at);
     await this.type(note);
@@ -179,6 +207,67 @@ test.describe('annotation HUD', () => {
     expect(target.exactSelector).toBe('#card');
     expect(target.role).not.toBe('button');
     expect(target.interactiveLocator).toBe('#card');
+  });
+
+  test('the composer stays put while the page changes around it', async ({ page }) => {
+    const person = await open(page);
+    await person.click(CTA);
+    await page.waitForTimeout(300);
+    const opened = await person.composer();
+    await person.type('typing here');
+    await page.evaluate(() => {
+      const card = document.querySelector('#card') as HTMLElement;
+      card.style.left = '700px';
+      card.style.height = '420px';
+    });
+    await page.waitForTimeout(700);
+    expect(await person.composer()).toEqual(opened);
+    await page.evaluate(() => document.querySelector('#card')!.remove());
+    await page.waitForTimeout(700);
+    expect(await person.composer()).toEqual(opened);
+  });
+
+  test('the composer moves where it is dragged and keeps to it', async ({ page }) => {
+    const person = await open(page);
+    await person.click(CTA);
+    await page.waitForTimeout(300);
+    const { x, y } = await person.composer();
+    // Its number is part of the bar it is dragged by.
+    await person.drag([{ x: x + 25, y: y + 20 }, { x: x + 200, y: y + 90 }, { x: x + 325, y: y + 170 }]);
+    const moved = await person.composer();
+    expect([moved.x - x, moved.y - y]).toEqual([300, 150]);
+    await page.evaluate(() => scrollTo(0, 200));
+    await page.waitForTimeout(300);
+    expect(await person.composer()).toEqual(moved);
+  });
+
+  test('the note box can be made taller by its corner', async ({ page }) => {
+    const person = await open(page);
+    await person.click(CTA);
+    await page.waitForTimeout(300);
+    const { corner, height } = await person.noteBox();
+    await person.drag([corner, { x: corner.x, y: corner.y + 40 }, { x: corner.x, y: corner.y + 80 }]);
+    expect((await person.noteBox()).height).toBe(height + 80);
+    // It is still that tall for what is typed next.
+    await person.type('roomy');
+    expect((await person.noteBox()).height).toBe(height + 80);
+  });
+
+  test('pictures of the page show nothing of the HUD', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.setContent(DOCUMENT);
+    const before = await page.screenshot();
+    await page.enableAnnotations({ resolveSources: false });
+    const person = await Person.at(page);
+    await person.click(CTA);
+    await person.type('covered?');
+    // Off the button, which looks different under the pointer.
+    await person.mouse('mouseMoved', EMPTY);
+    await page.waitForTimeout(300);
+    expect(before.equals(await page.screenshot())).toBe(true);
+    // The person still has it, with what they typed.
+    await person.press('Enter');
+    expect((await person.send()).pins.map(pin => pin.note)).toEqual(['covered?']);
   });
 
   test('clicking outside closes the composer without a new pin', async ({ page }) => {
@@ -547,6 +636,29 @@ test.describe('annotation HUD', () => {
     await tab.evaluate(() => document.addEventListener('click', () => ((window as any).clicked = true)));
     await person.click({ x: 30, y: 30 });
     expect(await tab.evaluate(() => (window as any).clicked)).toBe(true);
+  });
+
+  test('a check fails when content spills over what is beside it', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.setContent(`<style>body { margin: 0 } #box { height: 100px; background: #eee }</style>
+      <div id="box"><div id="art" style="height: 60px; background: teal"></div></div><p id="name">Name</p>`);
+    await page.enableAnnotations({ resolveSources: false });
+    const person = await Person.at(page);
+    await person.drop({ x: 300, y: 85 }, 'taller picture');
+    const batch = await person.send();
+    const resize = (height: number) =>
+      page.evaluate(height => {
+        document.querySelector<HTMLElement>('#art')!.style.height = `${height}px`;
+        document.querySelector<HTMLElement>('#box')!.style.borderRadius = '8px';
+      }, height);
+    await resize(90);
+    const fitting = await page.verifyAnnotations(batch);
+    expect(fitting.guardrails.contentSpills).toBeFalsy();
+    expect(fitting.passed).toBe(true);
+    await resize(150);
+    const report = await page.verifyAnnotations(batch);
+    expect(report.guardrails.contentSpills).toBe(true);
+    expect(report.passed).toBe(false);
   });
 
   test('of two HUDs on one page only the newer takes input', async () => {

@@ -1540,7 +1540,7 @@ crate::bindings::macros::qjs_impl! {
   }
 
   /// `page.annotate(options?): Promise<AnnotationBatch>` — Mode A interactive
-  /// annotation session: mounts the isolated-world HUD, waits for the human to
+  /// annotation session: mounts the in-page HUD, waits for the human to
   /// drop pins and submit, resolves 3-tier provenance, and returns the
   /// finalized `AnnotationBatch`.
   ///

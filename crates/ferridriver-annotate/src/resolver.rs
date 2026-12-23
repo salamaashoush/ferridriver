@@ -5,7 +5,7 @@
 //! [`SourceMapCache`] lookups, Tailwind v4 noise filtering, sibling alignment math,
 //! WCAG contrast calculation, and secret-redacted causal error context.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::location::{DOM_LIB_JS, PROBE_LIB_JS, probe_exception};
+use crate::location::{DOM_LIB_JS, PROBE_LIB_JS, probe, probe_exception};
 use crate::source_map::{
   SourceMapCache, canonicalize_workspace_source, is_data_url, style_block_line, workspace_file_for_asset,
 };
@@ -23,10 +23,12 @@ use crate::types::{
   DesignTokenMatch, HandlerProvenance, OwnerFrame, SiblingAlignment, SourceProvenance, ViewportRect,
 };
 use ferridriver::cdp_session::{CdpListenerId, CdpSendOptions, CdpSession};
+use ferridriver::element_handle::ElementHandle;
 use ferridriver::error::{FerriError, Result};
 use ferridriver::navigation_policy::NavigationPolicy;
 use ferridriver::observed::ObservedFilter;
 use ferridriver::page::Page;
+use ferridriver::private_world::{PrivateNode, PrivateWorld};
 
 /// Maximum number of parsed scripts tracked in the ephemeral script index.
 const MAX_INDEXED_SCRIPTS: usize = 4_096;
@@ -103,6 +105,24 @@ const KEY_COMPUTED_STYLES: &[(&str, &str)] = &[
   ("z-index", "zIndex"),
   ("opacity", "opacity"),
   ("line-height", "lineHeight"),
+];
+
+/// What [`KEY_COMPUTED_STYLES`] and the box model are made of.
+const COMPUTED_BY_SCRIPT: &[&str] = &[
+  "display",
+  "font-size",
+  "font-weight",
+  "color",
+  "background-color",
+  "border-radius",
+  "border-width",
+  "padding",
+  "margin",
+  "gap",
+  "position",
+  "z-index",
+  "opacity",
+  "line-height",
 ];
 
 /// Properties evaluated for nearest `:root` / `@theme` design-token suggestions.
@@ -192,8 +212,6 @@ pub struct ResolvedElementProvenance {
   pub source: Option<SourceProvenance>,
   pub css: Option<CssProvenance>,
   pub ax: AxNodeInfo,
-  /// Axis-aligned bounding box computed from `DOM.getBoxModel` border quad (handles transforms).
-  pub border_box: Option<ViewportRect>,
 }
 
 #[derive(Debug, Clone)]
@@ -355,21 +373,21 @@ impl ProvenanceResolver {
 
   /// Resolve all 3 tiers (Tier-1 source/handlers, Tier-2 CSS/tokens/box/layout, Tier-3 AX)
   /// for a DOM element identified by `backend_node_id`.
-  pub async fn resolve_element(&mut self, backend_node_id: i64, resolve_sources: bool) -> ResolvedElementProvenance {
+  pub(crate) async fn resolve_element(
+    &mut self,
+    backend_node_id: i64,
+    layout: Option<LayoutFacts>,
+    resolve_sources: bool,
+  ) -> ResolvedElementProvenance {
     self.source_map_deadline = Some(Instant::now() + SOURCE_MAP_BUDGET);
     let source = if resolve_sources {
       Box::pin(self.resolve_source_provenance(backend_node_id)).await
     } else {
       None
     };
-    let (css, border_box) = Box::pin(self.resolve_css_provenance(backend_node_id, resolve_sources)).await;
+    let css = Box::pin(self.resolve_css_provenance(backend_node_id, layout, resolve_sources)).await;
     let ax = self.resolve_ax_info(backend_node_id).await;
-    ResolvedElementProvenance {
-      source,
-      css,
-      ax,
-      border_box,
-    }
+    ResolvedElementProvenance { source, css, ax }
   }
 
   /// Lazily enable `DOM` and `CSS` domains and index active stylesheet headers.
@@ -781,41 +799,10 @@ impl ProvenanceResolver {
   }
 
   async fn build_owner_frame(&mut self, raw: &RawOwnerMeta) -> OwnerFrame {
-    // 1. Direct file/line/col (React <=18 `_debugSource`, Vue `__file`, Svelte `__svelte_meta`, Astro `data-astro-source-*`).
-    if let Some(ref raw_file) = raw.file
-      && !raw_file.trim().is_empty()
-    {
-      let line1 = raw.line.map(|l| l.max(1));
-      let col1 = raw.column.map(|c| c.max(1));
-      let (workspace_file, untrusted) = canonicalize_workspace_source(raw_file, self.workspace_root.as_deref());
-      return OwnerFrame {
-        component: page_name(&raw.name),
-        env: raw.env.clone(),
-        workspace_file,
-        untrusted_source_url: Some(untrusted),
-        line: line1,
-        column: col1,
-      };
+    if let Some(frame) = raw.recorded_position(self.workspace_root.as_deref()) {
+      return frame;
     }
-
-    // 2. React 19 `_debugStack` / RSC `ReactComponentInfo.debugStack` or `.stack` array.
-    let mut frames = Vec::new();
-    for tuple in &raw.stack_frames {
-      if !tuple.url.trim().is_empty() && !is_react_internal_frame(&tuple.name, &tuple.url) {
-        frames.push(RawStackFrame {
-          function_name: (!tuple.name.is_empty()).then(|| tuple.name.clone()),
-          url: tuple.url.clone(),
-          line: tuple.line.max(1),
-          column: tuple.column.max(1),
-        });
-      }
-    }
-    if frames.is_empty()
-      && let Some(ref stack_str) = raw.stack_str
-    {
-      frames = parse_react_debug_stack(stack_str);
-    }
-
+    let frames = raw.creation_stack();
     if let Some(top) = frames.first() {
       let loc = self.map_stack_frame(top).await;
       return OwnerFrame {
@@ -1190,14 +1177,13 @@ impl ProvenanceResolver {
   // ── Tier 2: CSS, Design Tokens, Box Model & Sibling Alignment Math ───────
 
   /// Tier-2 CSS cascade, design tokens, box model, sibling alignment math, and WCAG contrast.
-  pub async fn resolve_css_provenance(
+  async fn resolve_css_provenance(
     &mut self,
     backend_node_id: i64,
+    layout: Option<LayoutFacts>,
     resolve_sources: bool,
-  ) -> (Option<CssProvenance>, Option<ViewportRect>) {
-    if self.ensure_dom_css_enabled().await.is_err() {
-      return (None, None);
-    }
+  ) -> Option<CssProvenance> {
+    self.ensure_dom_css_enabled().await.ok()?;
 
     let mut node_id = self.push_node(backend_node_id).await;
     if node_id.is_none() {
@@ -1206,24 +1192,7 @@ impl ProvenanceResolver {
       node_id = self.push_node(backend_node_id).await;
     }
 
-    let box_model_json = self
-      .send_bounded("DOM.getBoxModel", json!({ "backendNodeId": backend_node_id }))
-      .await
-      .ok();
-
-    let border_box = box_model_json
-      .as_ref()
-      .and_then(|v| v.get("model"))
-      .and_then(|m| m.get("border"))
-      .and_then(Value::as_array)
-      .and_then(|arr| {
-        let coords: Vec<f64> = arr.iter().filter_map(Value::as_f64).collect();
-        quad_to_axis_aligned_rect(&coords)
-      });
-
-    let Some(node_id) = node_id else {
-      return (None, border_box);
-    };
+    let node_id = node_id?;
 
     let matched_json = self
       .send_bounded("CSS.getMatchedStylesForNode", json!({ "nodeId": node_id }))
@@ -1235,19 +1204,7 @@ impl ProvenanceResolver {
       .await
       .ok();
 
-    let layout_probe = self.run_tier2_layout_probe(backend_node_id).await;
-
     let computed_map = parse_computed_style_map(computed_json.as_ref());
-    let computed_pairs: Vec<(String, String)> = KEY_COMPUTED_STYLES
-      .iter()
-      .filter_map(|&(css_name, camel_name)| {
-        computed_map
-          .get(css_name)
-          .filter(|v| !v.is_empty())
-          .map(|v| (camel_name.to_owned(), v.clone()))
-      })
-      .collect();
-
     let mut rules = Vec::new();
     let mut token_catalog = Vec::new();
     let mut referenced_vars: Vec<(String, String)> = Vec::new();
@@ -1265,36 +1222,7 @@ impl ProvenanceResolver {
     merge_computed_tokens(&computed_map, &mut token_catalog);
     let tokens = build_design_token_matches(&referenced_vars, &computed_map, &token_catalog);
 
-    let effective_rect = border_box.or_else(|| layout_probe.as_ref().and_then(|p| p.el_rect));
-    let box_model = effective_rect.map(|rect| build_box_model_summary(rect, layout_probe.as_ref(), &computed_map));
-
-    let layout = layout_probe.as_ref().and_then(|probe| {
-      let parent = probe.parent.as_ref()?;
-      (!probe.sibling_rects.is_empty())
-        .then(|| compute_sibling_alignment(parent, probe.sibling_index, &probe.sibling_rects))
-    });
-
-    let contrast_ratio = layout_probe.as_ref().and_then(|probe| {
-      let fg = probe
-        .fg_color
-        .as_deref()
-        .or_else(|| computed_map.get("color").map(String::as_str))?;
-      compute_wcag_contrast_ratio(fg, probe.bg_colors.as_deref()?)
-    });
-
-    let classes = layout_probe.map_or_default(|p| p.classes);
-
-    let css = CssProvenance {
-      classes,
-      computed: computed_pairs,
-      rules,
-      tokens,
-      box_model,
-      layout,
-      contrast_ratio,
-    };
-
-    (Some(css), border_box)
+    Some(describe_css(layout, &computed_map, rules, tokens))
   }
 
   async fn push_node(&self, backend_node_id: i64) -> Option<i64> {
@@ -1415,48 +1343,6 @@ impl ProvenanceResolver {
     };
     Some((Some(file?), url, line))
   }
-
-  async fn run_tier2_layout_probe(&self, backend_node_id: i64) -> Option<Tier2LayoutProbeOutput> {
-    let resolved = self
-      .send_bounded("DOM.resolveNode", json!({ "backendNodeId": backend_node_id }))
-      .await
-      .ok()?;
-    let object_id = resolved
-      .get("object")
-      .and_then(|o| o.get("objectId"))
-      .and_then(Value::as_str)?
-      .to_owned();
-
-    let mut layout = None;
-    for read_only in [true, false] {
-      let reply = self
-        .send_bounded(
-          "Runtime.callFunctionOn",
-          json!({
-            "objectId": object_id,
-            "functionDeclaration": format!("function() {{{DOM_LIB_JS}{BACKDROP_LIB_JS}{TIER2_LAYOUT_PROBE_JS}}}"),
-            "returnByValue": true,
-            "throwOnSideEffect": read_only,
-            "silent": true,
-          }),
-        )
-        .await;
-      let Ok(reply) = reply else { break };
-      let Some(reason) = probe_exception(&reply) else {
-        layout = reply
-          .pointer("/result/value")
-          .cloned()
-          .and_then(|value| serde_json::from_value(value).ok());
-        break;
-      };
-      tracing::debug!(target: "ferridriver::annotate", probe = "layout", read_only, %reason, "page probe failed");
-    }
-
-    self.release_object(&object_id).await;
-    layout
-  }
-
-  // ── Tier 3: Accessibility Tree ───────────────────────────────────────────
 
   /// Resolve ARIA `role`, `accessible_name`, and `states` via `Accessibility.getPartialAXTree`.
   pub async fn resolve_ax_info(&self, backend_node_id: i64) -> AxNodeInfo {
@@ -3395,7 +3281,7 @@ fn merge_computed_tokens(computed: &FxHashMap<String, String>, catalog: &mut Vec
 
 fn build_box_model_summary(
   rect: ViewportRect,
-  probe: Option<&Tier2LayoutProbeOutput>,
+  probe: Option<&LayoutFacts>,
   computed_map: &FxHashMap<String, String>,
 ) -> BoxModelSummary {
   let overflow_x = probe.is_some_and(|p| p.overflow_x);
@@ -3434,6 +3320,169 @@ struct Tier1ProbeOutput {
   has_component_fn: bool,
   #[serde(default)]
   has_angular_context: bool,
+}
+
+/// Put what [`TIER1_META_PROBE_JS`] found in the shape a debugger lists properties in. Stacks read
+/// `name@url:1:2` outside V8, which writes `at name (url:1:2)`, and that is what is parsed.
+const AS_V8_PROPERTIES_JS: &str = r"
+  if (!found) return null;
+  const frame = (_, name, at) => name ? '    at ' + name + ' (' + at + ')' : '    at ' + at;
+  const stack = value => String(value?.stack ?? value).split('\n')
+    .map(line => line.replace(/^\s*([^@\s]*)@(.+:\d+:\d+)$/, frame)).join('\n');
+  return { result: Object.keys(found).map(name => ({
+    name,
+    value: name === 'json' ? { value: found[name] } : { description: 'Error\n' + stack(found[name]) },
+  })) };
+";
+
+/// The source map a script declares on its last line.
+const DECLARED_MAP_JS: &str = r"(async url => {
+  const text = await (await fetch(url, { cache: 'force-cache' })).text();
+  return text.match(/\/\/[#@]\s*sourceMappingURL=(\S+)\s*$/)?.[1] ?? null;
+})";
+
+/// Where components are written, read through the page itself in browsers without a debugger to
+/// ask. Frameworks that record source positions, and stacks mapped through the page's source
+/// maps, answer as in Chromium. Where an event handler is written only a debugger knows.
+#[derive(Default)]
+pub(crate) struct PageSourceMaps {
+  maps: SourceMapCache,
+}
+
+impl PageSourceMaps {
+  pub(crate) fn set_policy(&mut self, policy: Option<NavigationPolicy>) {
+    self.maps.set_navigation_policy(policy);
+  }
+
+  /// Everything about an element that can be told without a debugger.
+  pub(crate) async fn resolve(
+    &mut self,
+    page: &Arc<Page>,
+    world: &PrivateWorld,
+    node: &PrivateNode,
+    root: Option<&Path>,
+    resolve_sources: bool,
+  ) -> Option<ResolvedElementProvenance> {
+    let element = world.element(node).await.ok()?;
+    let ax = read_ax_info(page, &element, node.frame()).await;
+    let source = if resolve_sources {
+      self.resolve_source(world, node, &element, root).await
+    } else {
+      None
+    };
+    let _ = element.dispose().await;
+    let read = format!(
+      "const style = getComputedStyle(this);
+       return Object.fromEntries({}.map(name => [name, style.getPropertyValue(name)]));",
+      json!(COMPUTED_BY_SCRIPT)
+    );
+    let computed: FxHashMap<String, String> = probe(world, node, "computed", &read).await.unwrap_or_default();
+    let css = describe_css(LayoutFacts::read(world, node).await, &computed, Vec::new(), Vec::new());
+    Some(ResolvedElementProvenance {
+      source,
+      css: Some(css),
+      ax,
+    })
+  }
+
+  async fn resolve_source(
+    &mut self,
+    world: &PrivateWorld,
+    node: &PrivateNode,
+    element: &ElementHandle,
+    root: Option<&Path>,
+  ) -> Option<SourceProvenance> {
+    let probe = format!(
+      "function() {{
+        {DOM_LIB_JS}{PROBE_LIB_JS}{FRAMEWORK_LIB_JS}
+        const found = (function() {{ {TIER1_META_PROBE_JS} }}).call(this);
+        {AS_V8_PROPERTIES_JS}
+      }}"
+    );
+    let found = element
+      .any_element()
+      .call_js_fn_value(&probe)
+      .await
+      .map_err(|error| tracing::debug!(target: "ferridriver::annotate", %error, "component probe failed"))
+      .ok()??;
+    let probe = parse_tier1_probe(&found)?;
+    let mut provenance = SourceProvenance {
+      framework: probe.framework.clone(),
+      component: None,
+      owner_stack: Vec::new(),
+      island: None,
+      handlers: Vec::new(),
+    };
+    if let Some(component) = probe.component.as_ref() {
+      provenance.component = Some(self.owner_frame(world, node, component, root).await);
+    }
+    for owner in &probe.owners {
+      let frame = self.owner_frame(world, node, owner, root).await;
+      if provenance.owner_stack.last() != Some(&frame) {
+        provenance.owner_stack.push(frame);
+      }
+    }
+    if let Some(island) = probe.island.as_ref() {
+      provenance.island = Some(self.owner_frame(world, node, island, root).await);
+    }
+    let known = provenance.framework.is_some() || provenance.component.is_some() || !provenance.owner_stack.is_empty();
+    known.then_some(provenance)
+  }
+
+  async fn owner_frame(
+    &mut self,
+    world: &PrivateWorld,
+    node: &PrivateNode,
+    raw: &RawOwnerMeta,
+    root: Option<&Path>,
+  ) -> OwnerFrame {
+    if let Some(frame) = raw.recorded_position(root) {
+      return frame;
+    }
+    let mut frame = OwnerFrame {
+      component: page_name(&raw.name),
+      env: raw.env.clone(),
+      workspace_file: None,
+      untrusted_source_url: None,
+      line: None,
+      column: None,
+    };
+    let Some(top) = raw.creation_stack().into_iter().next() else {
+      return frame;
+    };
+    self.load(world, node, &top.url).await;
+    if let Some(mapped) = self
+      .maps
+      .lookup_1based(None, Some(&top.url), top.line, top.column, root)
+    {
+      frame.workspace_file = mapped.workspace_file;
+      frame.untrusted_source_url = Some(mapped.untrusted_source_url);
+      frame.line = Some(mapped.line);
+      frame.column = Some(mapped.column);
+    } else {
+      let (named, untrusted) = canonicalize_workspace_source(&top.url, root);
+      frame.workspace_file = named.or_else(|| workspace_file_for_asset(&top.url, root));
+      frame.untrusted_source_url = Some(untrusted);
+      frame.line = Some(top.line);
+      frame.column = Some(top.column);
+    }
+    frame
+  }
+
+  /// Load the source map of a script the page runs, having the page read the script: it is the
+  /// one with the session to.
+  async fn load(&mut self, world: &PrivateWorld, node: &PrivateNode, url: &str) {
+    if self.maps.has_key(None, Some(url)) || !url.starts_with("http") {
+      return;
+    }
+    let read = format!("{DECLARED_MAP_JS}({})", json!(url));
+    let declared = tokio::time::timeout(SOURCE_MAP_BUDGET, world.evaluate(node.frame(), &read)).await;
+    if let Ok(Ok(Some(Value::String(map_url)))) = declared
+      && let Err(error) = self.maps.load_for_asset(None, url, &map_url).await
+    {
+      tracing::debug!(target: "ferridriver::annotate", url, %error, "source map not loaded");
+    }
+  }
 }
 
 /// Read the `{ json, e0, e1, ... }` object [`TIER1_META_PROBE_JS`] returns, putting the text of
@@ -3486,6 +3535,41 @@ struct RawOwnerMeta {
   stack_frames: Vec<RawStackTuple>,
 }
 
+impl RawOwnerMeta {
+  /// The position the framework itself recorded: React up to 18, Vue, Svelte, Astro.
+  fn recorded_position(&self, root: Option<&Path>) -> Option<OwnerFrame> {
+    let file = self.file.as_deref().filter(|file| !file.trim().is_empty())?;
+    let (workspace_file, untrusted) = canonicalize_workspace_source(file, root);
+    Some(OwnerFrame {
+      component: page_name(&self.name),
+      env: self.env.clone(),
+      workspace_file,
+      untrusted_source_url: Some(untrusted),
+      line: self.line.map(|line| line.max(1)),
+      column: self.column.map(|column| column.max(1)),
+    })
+  }
+
+  /// The stack React 19 keeps of where an element was created, without React's own frames.
+  fn creation_stack(&self) -> Vec<RawStackFrame> {
+    let frames: Vec<RawStackFrame> = self
+      .stack_frames
+      .iter()
+      .filter(|tuple| !tuple.url.trim().is_empty() && !is_react_internal_frame(&tuple.name, &tuple.url))
+      .map(|tuple| RawStackFrame {
+        function_name: (!tuple.name.is_empty()).then(|| tuple.name.clone()),
+        url: tuple.url.clone(),
+        line: tuple.line.max(1),
+        column: tuple.column.max(1),
+      })
+      .collect();
+    if frames.is_empty() {
+      return self.stack_str.as_deref().map_or_default(parse_react_debug_stack);
+    }
+    frames
+  }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawStackTuple {
@@ -3509,7 +3593,7 @@ struct ResolvedFnLocation {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Tier2LayoutProbeOutput {
+pub(crate) struct LayoutFacts {
   #[serde(default)]
   classes: Vec<String>,
   #[serde(default)]
@@ -3531,6 +3615,109 @@ struct Tier2LayoutProbeOutput {
   /// `None` when an image or gradient paints part of the backdrop.
   #[serde(default)]
   bg_colors: Option<Vec<String>>,
+}
+
+impl LayoutFacts {
+  pub(crate) async fn read(world: &PrivateWorld, node: &PrivateNode) -> Option<Self> {
+    probe(
+      world,
+      node,
+      "layout",
+      &format!("{BACKDROP_LIB_JS}{TIER2_LAYOUT_PROBE_JS}"),
+    )
+    .await
+  }
+}
+
+/// What a pin says of its element's styles, whoever read them.
+fn describe_css(
+  layout: Option<LayoutFacts>,
+  computed: &FxHashMap<String, String>,
+  rules: Vec<CssRuleMatch>,
+  tokens: Vec<DesignTokenMatch>,
+) -> CssProvenance {
+  let own = KEY_COMPUTED_STYLES.iter().filter_map(|&(css_name, camel_name)| {
+    let value = computed.get(css_name).filter(|value| !value.is_empty())?;
+    Some((camel_name.to_owned(), value.clone()))
+  });
+  let facts = layout.as_ref();
+  let alignment = facts.and_then(|facts| {
+    let parent = facts.parent.as_ref()?;
+    (!facts.sibling_rects.is_empty())
+      .then(|| compute_sibling_alignment(parent, facts.sibling_index, &facts.sibling_rects))
+  });
+  let contrast_ratio = facts.and_then(|facts| {
+    let fg = facts.fg_color.as_ref().or_else(|| computed.get("color"))?;
+    compute_wcag_contrast_ratio(fg, facts.bg_colors.as_deref()?)
+  });
+  CssProvenance {
+    computed: own.collect(),
+    rules,
+    tokens,
+    box_model: facts
+      .and_then(|facts| facts.el_rect)
+      .map(|rect| build_box_model_summary(rect, facts, computed)),
+    layout: alignment,
+    contrast_ratio,
+    classes: layout.map_or_default(|facts| facts.classes),
+  }
+}
+
+/// Role, accessible name and states by the engine locators use.
+async fn read_ax_info(page: &Arc<Page>, element: &ElementHandle, frame: Option<&str>) -> AxNodeInfo {
+  #[derive(Deserialize)]
+  struct Read {
+    role: Option<String>,
+    name: Option<String>,
+    states: Vec<String>,
+  }
+  const READ_JS: &str = "function() {
+    const states = [];
+    for (const name of ['expanded', 'selected', 'pressed', 'checked', 'current', 'invalid', 'busy']) {
+      const value = this.getAttribute('aria-' + name);
+      if (value === 'true') states.push(name);
+      else if (value && value !== 'false') states.push(name + '=' + value);
+    }
+    if (this.checked === true && !states.includes('checked')) states.push('checked');
+    if (window.__fd.getAriaDisabled(this)) states.push('disabled');
+    if (this.required === true) states.push('required');
+    if (this === document.activeElement) states.push('focused');
+    return { role: window.__fd.getAriaRole(this), name: window.__fd.getAccessibleName(this, false), states };
+  }";
+  let engine = match frame {
+    // Evaluating anything that names the engine puts it in the frame.
+    Some(frame) => page
+      .inner()
+      .evaluate_in_frame("typeof window.__fd", frame)
+      .await
+      .map(|_| ()),
+    None => page.inner().ensure_engine_injected().await,
+  };
+  let read = match engine {
+    Ok(()) => element.any_element().call_js_fn_value(READ_JS).await,
+    Err(error) => Err(error),
+  };
+  let read = read
+    .map_err(|error| tracing::debug!(target: "ferridriver::annotate", %error, "cannot read the element's role"))
+    .ok()
+    .flatten()
+    .and_then(|read| serde_json::from_value::<Read>(read).ok());
+  let Some(read) = read else {
+    return AxNodeInfo::default();
+  };
+  AxNodeInfo {
+    role: read
+      .role
+      .as_deref()
+      .and_then(aria_role)
+      .filter(|role| !matches!(*role, "none" | "presentation" | "generic"))
+      .map(str::to_owned),
+    accessible_name: read
+      .name
+      .map(|name| name.trim().to_owned())
+      .filter(|name| !name.is_empty()),
+    states: read.states,
+  }
 }
 
 fn push_unique_handler(handlers: &mut Vec<HandlerProvenance>, candidate: HandlerProvenance) {

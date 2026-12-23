@@ -20,12 +20,12 @@ pub trait PageAnnotations {
   /// Return the surface-agnostic [`AnnotationHub`] owned by this page.
   fn annotation_hub(&self) -> impl Future<Output = Arc<AnnotationHub>> + Send;
 
-  /// Pure-CDP hover/point inspection at viewport CSS coordinates `(x, y)` for remote
+  /// Hover inspection at viewport CSS coordinates `(x, y)` for remote
   /// or headless annotation surfaces (zero `Debugger` activation, zero HUD DOM).
   ///
   /// # Errors
   ///
-  /// Returns [`ferridriver::FerriError::Unsupported`] on non-Chromium backends or a CDP error.
+  /// Returns [`ferridriver::FerriError::Unsupported`] for a browser that draws nothing, or a protocol error.
   fn inspect_point_for_annotation(
     self: &Arc<Self>,
     x: f64,
@@ -33,11 +33,11 @@ pub trait PageAnnotations {
   ) -> impl Future<Output = Result<Option<PointInspectResult>>> + Send;
 
   /// Stage an annotation pin from any surface (remote viewer, SDK, or headless client)
-  /// using pure-CDP target resolution and 3-tier provenance.
+  /// with its element and where it comes from resolved.
   ///
   /// # Errors
   ///
-  /// Returns [`ferridriver::FerriError::Unsupported`] on non-Chromium backends or a CDP error.
+  /// Returns [`ferridriver::FerriError::Unsupported`] for a browser that draws nothing, or a protocol error.
   fn stage_annotation_pin(
     self: &Arc<Self>,
     input: PinInput,
@@ -71,7 +71,7 @@ pub trait PageAnnotations {
   ///
   /// # Errors
   ///
-  /// Returns [`ferridriver::FerriError::Unsupported`] on non-Chromium backends or a CDP error.
+  /// Returns [`ferridriver::FerriError::Unsupported`] for a browser that draws nothing, or a protocol error.
   fn set_annotation_freeze(self: &Arc<Self>, frozen: bool) -> impl Future<Output = Result<()>> + Send;
 
   /// Delete a staged annotation pin by `pin_id`.
@@ -98,7 +98,7 @@ pub trait PageAnnotations {
   /// # Errors
   ///
   /// Returns [`ferridriver::FerriError::InvalidArgument`] if `pins` is empty or
-  /// [`ferridriver::FerriError::Unsupported`] on non-Chromium backends.
+  /// [`ferridriver::FerriError::Unsupported`] for a browser that draws nothing.
   fn submit_annotations(
     self: &Arc<Self>,
     pins: Vec<PinInput>,
@@ -118,13 +118,13 @@ pub trait PageAnnotations {
     ),
   > + Send;
 
-  /// Mode A (all-in-one): activate the isolated-world annotation HUD, wait for the
+  /// Mode A (all-in-one): activate the annotation HUD, wait for the
   /// human to place pins and click **Send to Agent**, resolve 3-tier provenance, and
   /// return the finalized [`AnnotationBatch`].
   ///
   /// # Errors
   ///
-  /// Returns [`ferridriver::FerriError::Unsupported`] on non-Chromium backends, or a timeout /
+  /// Returns [`ferridriver::FerriError::Unsupported`] for a browser that draws nothing, or a timeout /
   /// cancellation error if the user cancels or does not submit in time.
   fn annotate(self: &Arc<Self>, options: AnnotateOptions) -> impl Future<Output = Result<AnnotationBatch>> + Send;
 
@@ -135,7 +135,7 @@ pub trait PageAnnotations {
   ///
   /// # Errors
   ///
-  /// Returns [`ferridriver::FerriError::Unsupported`] on non-Chromium backends or a CDP error.
+  /// Returns [`ferridriver::FerriError::Unsupported`] for a browser that draws nothing, or a protocol error.
   fn begin_annotate_collect(
     self: &Arc<Self>,
     options: AnnotateOptions,
@@ -146,7 +146,7 @@ pub trait PageAnnotations {
   ///
   /// # Errors
   ///
-  /// Returns [`ferridriver::FerriError::Unsupported`] on non-Chromium backends.
+  /// Returns [`ferridriver::FerriError::Unsupported`] for a browser that draws nothing.
   fn begin_remote_annotate_collect(
     self: &Arc<Self>,
     options: &AnnotateOptions,
@@ -159,7 +159,7 @@ pub trait PageAnnotations {
   ///
   /// # Errors
   ///
-  /// Returns [`ferridriver::FerriError::Unsupported`] on non-Chromium backends or a CDP error.
+  /// Returns [`ferridriver::FerriError::Unsupported`] for a browser that draws nothing, or a protocol error.
   fn enable_annotations(
     self: &Arc<Self>,
     options: AnnotateOptions,
@@ -274,7 +274,7 @@ impl PageAnnotations for Page {
     tokio::sync::broadcast::Receiver<AnnotationHubEvent>,
   ) {
     let hub = self.annotation_hub().await;
-    if self.annotate_support() == AnnotateSupport::Full {
+    if self.annotate_support() != AnnotateSupport::Unsupported {
       hub.prepare_freeze(self).await;
       hub.adopt_drafts(self).await;
     }

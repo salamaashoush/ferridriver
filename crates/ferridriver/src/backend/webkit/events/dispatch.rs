@@ -260,6 +260,7 @@ pub(super) async fn handle_frame_detached(params: &Value, ctx: &TargetListenerCt
   };
   ctx.frame_contexts.write().await.remove(frame_id);
   ctx.utility_contexts.write().await.remove(frame_id);
+  ctx.private_world.frame_detached(frame_id);
   ctx.emitter_frame.emit(crate::events::PageEvent::FrameDetached {
     frame_id: frame_id.to_string(),
   });

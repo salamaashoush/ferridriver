@@ -11,6 +11,7 @@ mod negotiation;
 #[cfg(test)]
 mod negotiation_tests;
 pub mod page;
+mod private_world;
 pub mod session;
 
 use crate::error::{FerriError, Result};

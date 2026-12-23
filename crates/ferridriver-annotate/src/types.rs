@@ -8,10 +8,9 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AnnotateSupport {
-  /// Full Chromium CDP support: isolated-world HUD, closed Shadow DOM piercing,
-  /// 3-tier source/CSS/handler provenance, and closed-loop verification.
+  /// Everything works. In Chromium pins also say where event handlers and CSS rules are written.
   Full,
-  /// Unsupported backend (Lightpanda, `WebDriver`, `BiDi`, `WebKit`).
+  /// Lightpanda, which draws nothing.
   Unsupported,
 }
 
@@ -460,7 +459,7 @@ pub struct Annotation {
   pub intent: AnnotationIntent,
   /// Trusted human-typed instruction captured from the isolated closed-shadow HUD.
   pub note: String,
-  /// Whether the note was verified to originate from an isolated-world `isTrusted` input.
+  /// Whether the note was verified to originate from an `isTrusted` input to the HUD.
   #[serde(default)]
   pub trusted_human_input: bool,
   /// Optional author attribution (e.g., remote collaborator identity).
@@ -538,7 +537,7 @@ pub struct AnnotationBatch {
   pub before_clean_uri: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub annotated_image_uri: Option<String>,
-  /// Set to `true` if the isolated-world `MutationObserver` detected Main-World tampering.
+  /// Set to `true` if the HUD noticed the page tampering with it.
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub tampered: bool,
   /// Unix epoch milliseconds when the batch was created.
@@ -659,6 +658,7 @@ pub enum PinVerifyStatus {
 pub enum GuardrailKind {
   HorizontalOverflow,
   ElementClipped,
+  ContentSpills,
   ZeroSize,
   ContrastFailed,
 }
@@ -757,6 +757,9 @@ pub struct EditCheck {
 pub struct GuardrailReport {
   pub horizontal_overflow: bool,
   pub element_clipped: bool,
+  /// Something in the element is laid out past its box and over its neighbours.
+  #[serde(default)]
+  pub content_spills: bool,
   pub zero_size: bool,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub contrast_ratio: Option<f64>,
@@ -780,6 +783,7 @@ impl GuardrailReport {
     let regressed = |tripped: bool, kind: GuardrailKind| tripped && !self.preexisting.contains(&kind);
     !regressed(self.horizontal_overflow, GuardrailKind::HorizontalOverflow)
       && !regressed(self.element_clipped, GuardrailKind::ElementClipped)
+      && !regressed(self.content_spills, GuardrailKind::ContentSpills)
       && !regressed(self.zero_size, GuardrailKind::ZeroSize)
       && !regressed(self.contrast_failed, GuardrailKind::ContrastFailed)
       && self.post_settle_console_errors == 0
@@ -900,10 +904,10 @@ pub struct PinInput {
   /// Human-typed annotation instruction / note.
   #[serde(default)]
   pub note: String,
-  /// Viewport CSS X coordinate for pure-CDP hit-testing.
+  /// Viewport CSS X coordinate for hit-testing.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub client_x: Option<f64>,
-  /// Viewport CSS Y coordinate for pure-CDP hit-testing.
+  /// Viewport CSS Y coordinate for hit-testing.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub client_y: Option<f64>,
   /// Explicit CSS viewport bounding rectangle (required for `AnnotationKind::Region`,
@@ -913,7 +917,7 @@ pub struct PinInput {
   /// Highlighted text excerpt for `AnnotationKind::TextSelection`.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub selected_text: Option<String>,
-  /// Optional pre-populated target hint (e.g., from an in-page HUD); pure-CDP resolution
+  /// Optional pre-populated target hint (e.g., from an in-page HUD); resolution
   /// fills any missing fields.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub target_hint: Option<PinTarget>,
@@ -993,7 +997,7 @@ pub struct PinPatch {
   pub author: Option<AnnotationAuthor>,
 }
 
-/// Lightweight pure-CDP hover/point inspection result for remote or headless
+/// Lightweight hover/point inspection result for remote or headless
 /// annotation surfaces (zero `Debugger` activation, zero HUD DOM).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

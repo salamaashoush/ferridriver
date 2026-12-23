@@ -7,15 +7,16 @@ description: Pin elements on a live page and hand them to a coding agent with th
 
 A person clicks what is wrong on the page, types a note, and sends the pins as a batch. The agent receives each note with the element's selector, component source location, styles, and an annotated screenshot. It can ask about a pin, say what it changed, and check whether its edit changed what was pinned. The person answers on the same pin.
 
-Annotation needs Chromium. Other browsers answer with an unsupported error.
+It works the same in Chromium, Firefox, WebKit, and Ladybird. Some details only Chromium's protocol tells: the source of event handlers and CSS rules, design tokens, and what is inside a closed shadow root. In other browsers a pin comes without them, and a menu open under the pointer closes when the page is frozen. Safari itself blocks clicks by hand while it is automated, so use `webkit` for its engine. Lightpanda draws nothing and cannot be annotated.
 
 ## Annotate a page
 
 ```sh
 ferridriver annotate http://localhost:3000
+ferridriver annotate --browser firefox http://localhost:3000
 ```
 
-This opens a browser window with the annotation dock and announces it, so a `ferridriver mcp` server on the same machine finds it. Tabs opened from the page get the dock too. Batches and screenshots are saved under `.ferridriver/artifacts` (`--output-dir` changes that).
+This opens a browser window with the annotation dock and announces it, so a `ferridriver mcp` server on the same machine finds it. Servers can attach only to a Chromium window; from another browser they get what was sent, but cannot drive it. Tabs opened from the page get the dock too. Batches and screenshots are saved under `.ferridriver/artifacts` (`--output-dir` changes that).
 
 A server started after the window, in the same directory, still gets what was sent, and takes over the pins that were not.
 

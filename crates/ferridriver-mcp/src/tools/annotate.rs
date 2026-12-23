@@ -75,7 +75,7 @@ pub struct AnnotateToolParams {
   #[schemars(description = "Optional web page URL (http/https) to open before collecting/enabling annotations.")]
   #[serde(default)]
   pub url: Option<String>,
-  #[schemars(description = "Auto-launch or promote this session to headed Chromium when headless (default: true).")]
+  #[schemars(description = "Auto-launch or promote this session to a headed browser when headless (default: true).")]
   #[serde(default)]
   pub launch_headed: Option<bool>,
   #[schemars(description = "Optional banner prompt shown in the HUD during collect/enable.")]
@@ -109,7 +109,7 @@ pub(crate) fn annotate_tool_definition() -> Tool {
   let schema = rmcp::handler::server::common::schema_for_type::<AnnotateToolParams>();
   Tool::new(
     ANNOTATE_TOOL_NAME,
-    "Visual UI feedback from a person on a live Chromium page. `collect` waits for pins or replies; `enable`/`disable` \
+    "Visual UI feedback from a person on a live page. `collect` waits for pins or replies; `enable`/`disable` \
      toggle the HUD. For each pin: fix it, `verify`, then `resolve` with what changed; `ask` when unclear, \
      `decline` with a reason. Then `collect` again until the person is done. `clear` drops batches.",
     schema,
@@ -165,9 +165,10 @@ fn format_verify_report_markdown(report: &VerifyReport) -> String {
   let g = &report.guardrails;
   let _ = writeln!(
     out,
-    "- Guardrails: horizontal_overflow={}, element_clipped={}, zero_size={}, contrast_failed={}, post_settle_console_errors={}, post_settle_page_errors={}",
+    "- Guardrails: horizontal_overflow={}, element_clipped={}, content_spills={}, zero_size={}, contrast_failed={}, post_settle_console_errors={}, post_settle_page_errors={}",
     g.horizontal_overflow,
     g.element_clipped,
+    g.content_spills,
     g.zero_size,
     g.contrast_failed,
     g.post_settle_console_errors,
@@ -243,7 +244,7 @@ fn format_verify_report_markdown(report: &VerifyReport) -> String {
 enum AnnotateSurfaceTarget {
   /// External/remote viewer surface (headless + strict sandbox supported; zero HUD injection).
   Remote,
-  /// Local headed Chromium in-page HUD + loopback discovery/event bridge.
+  /// In-page HUD of a local headed browser + loopback discovery/event bridge.
   Local,
 }
 
@@ -269,13 +270,12 @@ impl McpServer {
     self.state.default_browser_kind().await
   }
 
-  async fn ensure_chromium_for_remote(&self, instance_name: &str) -> Result<(), ErrorData> {
+  async fn ensure_drawing_browser(&self, instance_name: &str) -> Result<(), ErrorData> {
     let kind = self.resolve_effective_browser_kind(instance_name).await;
-    if kind != BrowserKind::Chromium {
-      return Err(Self::err(format!(
-        "Remote visual annotation requires Chromium, not {}.",
-        kind.name()
-      )));
+    if kind == BrowserKind::Lightpanda {
+      return Err(Self::err(
+        "Annotation needs a browser that draws pages, which Lightpanda does not.",
+      ));
     }
     Ok(())
   }
@@ -283,13 +283,13 @@ impl McpServer {
   /// Ensure the session is ready for visual annotation according to [`AnnotationMode`]:
   /// 1. Always enforce `navigation_policy` (when `url` is provided) and `instance_health`
   ///    off-thread FIRST (`MCP-06`).
-  /// 2. `Remote`: headless Chromium IS allowed (works under `--sandbox strict --remote-artifacts
+  /// 2. `Remote`: a headless browser IS allowed (works under `--sandbox strict --remote-artifacts
   ///    --frame-untrusted --headless`); never reads loopback discovery files or launches a local
-  ///    GUI window; rejects non-Chromium backends cleanly.
+  ///    GUI window; rejects a browser that draws nothing cleanly.
   /// 3. `Hybrid`: uses `Remote` (zero HUD injection) when an external surface is already attached
   ///    on the page; otherwise falls back to `Local` when `!strict_sandbox()`.
-  /// 4. `Local`: preserves local headed Chromium behavior (rejects `strict_sandbox()`, auto-bridges
-  ///    loopback `annotate-active.json`, or launches/promotes headed Chromium).
+  /// 4. `Local`: uses a local headed browser (rejects `strict_sandbox()`, auto-bridges
+  ///    loopback `annotate-active.json`, or launches one).
   async fn ensure_ready_for_annotate(
     &self,
     session: &str,
@@ -314,14 +314,14 @@ impl McpServer {
         return Err(Self::err("Interactive visual annotation is disabled."));
       },
       AnnotationMode::Remote => {
-        self.ensure_chromium_for_remote(&instance_name).await?;
+        self.ensure_drawing_browser(&instance_name).await?;
         return Ok(AnnotateSurfaceTarget::Remote);
       },
       AnnotationMode::Hybrid => {
         if let Some(page) = self.existing_page(session).await
           && page.annotation_hub().await.has_external_surface()
         {
-          self.ensure_chromium_for_remote(&instance_name).await?;
+          self.ensure_drawing_browser(&instance_name).await?;
           return Ok(AnnotateSurfaceTarget::Remote);
         }
         if self.config.strict_sandbox() {
@@ -343,7 +343,7 @@ impl McpServer {
     if let Some(ref info) = live_info
       && info.alive
       && !info.headless
-      && info.browser_kind == BrowserKind::Chromium
+      && info.browser_kind != BrowserKind::Lightpanda
     {
       return Ok(AnnotateSurfaceTarget::Local);
     }
@@ -371,7 +371,7 @@ impl McpServer {
           return Err(Self::err(format!(
             "Failed to auto-bridge to discovered headed browser at {}: {err}. \
              Run `ferridriver annotate <url>` to launch a fresh headed window, or call \
-             `connect(browser: \"chromium\", headless: false, annotate: true)`.",
+             `connect(headless: false, annotate: true)`.",
             desc.ws_endpoint
           )));
         },
@@ -379,8 +379,12 @@ impl McpServer {
     }
 
     if launch_headed {
+      let kind = match self.resolve_effective_browser_kind(&instance_name).await {
+        BrowserKind::Lightpanda => BrowserKind::Chromium,
+        kind => kind,
+      };
       let req = LaunchInstanceRequest {
-        browser_kind: Some(BrowserKind::Chromium),
+        browser_kind: Some(kind),
         headless: Some(false),
         preserve_state: true,
         ..Default::default()
@@ -390,9 +394,9 @@ impl McpServer {
     }
 
     Err(Self::err(
-      "Visual annotation requires a headed Chromium window, but this session is headless (or non-Chromium) \
+      "Visual annotation requires a headed browser, but this session is headless \
        and `launch_headed` is false. Omit `launch_headed` (defaults to true), call \
-       `connect(browser: \"chromium\", headless: false)`, or run `ferridriver annotate <url>`.",
+       `connect(headless: false)`, or run `ferridriver annotate <url>`.",
     ))
   }
 
@@ -936,18 +940,18 @@ mod tests {
       .expect("Remote mode must allow headless Chromium under strict sandbox");
     assert_eq!(target, AnnotateSurfaceTarget::Remote);
 
-    // Remote mode rejects non-Chromium backends cleanly.
+    // Every browser that draws can be annotated.
     let remote_firefox = McpServer::with_options(
       ConnectMode::Launch,
       BackendKind::Bidi,
       true,
       Arc::new(StrictRemoteAnnotateConfig),
     );
-    let ff_err = remote_firefox
+    let target = remote_firefox
       .ensure_ready_for_annotate("default", None, false)
       .await
-      .expect_err("Remote mode must reject non-Chromium backends");
-    assert!(ff_err.message.contains("Chromium"), "{}", ff_err.message);
+      .expect("Remote mode must allow Firefox");
+    assert_eq!(target, AnnotateSurfaceTarget::Remote);
 
     let policy_server = McpServer::with_options(
       ConnectMode::Launch,

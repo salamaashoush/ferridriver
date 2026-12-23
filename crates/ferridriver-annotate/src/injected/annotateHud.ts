@@ -148,7 +148,7 @@ export interface AnnotateControllerApi {
 declare global {
   // Isolated-world CDP binding injected via Runtime.addBinding.
   // Never exposed to Main World.
-  var __fd_annotate_emit__: ((payload: string) => void) | undefined;
+  var __fdTell: ((payload: string) => void) | undefined;
   var __fdAnnotateConfig: AnnotateConfig | undefined;
   var __fdAnnotateCtrl: AnnotateControllerApi | undefined;
 }
@@ -180,6 +180,8 @@ interface PinPlacement {
 }
 
 interface PinRecord extends PinPlacement {
+  /** The note last saved here, until ferridriver is seen to have it. */
+  awaitedNote?: string;
   badgeEl: HTMLButtonElement;
   highlightEl: HTMLDivElement;
   previewLabel?: string;
@@ -434,6 +436,27 @@ function makeIcon(name: IconName, size = 14, extraClass?: string): SVGSVGElement
 
 // ---- DOM & Selector Helpers ----
 
+/** Write text only when it differs, so that an update without news touches nothing. */
+function setText(el: Element | null, text: string): void {
+  if (el && el.textContent !== text) el.textContent = text;
+}
+
+const paintedKeys = new WeakMap<Element, string>();
+
+/** Rebuild the children of `el` only when `key` says they would come out different. */
+function repaint(el: Element | null, key: string, build: () => (Node | string)[]): void {
+  if (!el || paintedKeys.get(el) === key) return;
+  paintedKeys.set(el, key);
+  el.replaceChildren(...build());
+}
+
+function kbd(text: string): HTMLSpanElement {
+  const el = document.createElement('span');
+  el.className = 'fd-kbd';
+  el.textContent = text;
+  return el;
+}
+
 function escapeCssIdent(value: string): string {
   if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
     return CSS.escape(value);
@@ -675,9 +698,8 @@ function computeStylePeek(el: Element, rect: ViewportRect): { summary: string; s
     const cs = getComputedStyle(el);
     const parts: string[] = [];
     const disp = cs.display;
-    if (disp) parts.push(disp);
-
     if (disp === 'flex' || disp === 'inline-flex' || disp === 'grid' || disp === 'inline-grid') {
+      parts.push(disp);
       const gapVal = cs.gap;
       if (gapVal && gapVal !== 'normal' && gapVal !== '0px') {
         parts.push(`gap ${gapVal}`);
@@ -854,6 +876,10 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   let pinsVisible = true;
   let showSentPins = true;
   let captureHidden = false;
+  /** Another HUD on this page is being kept out of a picture, and so must this one be. */
+  let rivalCapturing = false;
+  /** The pin whose picture is about to be taken. What shows it waits, so as not to be in it. */
+  let awaitingPicture: { rect: ViewportRect; timer: ReturnType<typeof setTimeout> } | null = null;
   let tampered = false;
   let destroyed = false;
   let internalMutating = false;
@@ -893,6 +919,8 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   // Dock references
   let pillWrap: HTMLDivElement | null = null;
   let promptBanner: HTMLDivElement | null = null;
+  /** The agent's request the person has answered with a pin, and need not read again. */
+  let followedPrompt: string | undefined;
   let statusBtn: HTMLButtonElement | null = null;
   let statusDotEl: HTMLSpanElement | null = null;
   let statusTextEl: HTMLSpanElement | null = null;
@@ -929,11 +957,18 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
   // Popover composer references
   let popoverEl: HTMLDivElement | null = null;
+  let popoverSizes: ResizeObserver | null = null;
+  /** Where the composer belongs. It may be shown closer in, to stay on the screen. */
+  let popPlace: { left: number; top: number } | null = null;
+  let popTargetRect: ViewportRect | null = null;
+  let popDragOffset: { x: number; y: number } | null = null;
+  let popDragged = false;
+  let pageScrolled = false;
   let popNumEl: HTMLSpanElement | null = null;
   let popBreadcrumbsEl: HTMLDivElement | null = null;
   let popDimsEl: HTMLSpanElement | null = null;
   let popProvEl: HTMLSpanElement | null = null;
-  let popStylePeekEl: HTMLDivElement | null = null;
+  let popWarnEl: HTMLSpanElement | null = null;
   let popTextarea: HTMLTextAreaElement | null = null;
   let popIntentBtns: HTMLButtonElement[] = [];
   let btnPopSave: HTMLButtonElement | null = null;
@@ -990,7 +1025,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   const repairTimestamps: number[] = [];
 
   function emit(type: string, data: Record<string, unknown> = {}): boolean {
-    const fn = globalThis.__fd_annotate_emit__;
+    const fn = globalThis.__fdTell;
     if (typeof fn !== 'function') return false;
     try {
       fn(
@@ -1073,8 +1108,42 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     }
   }
 
+  /**
+   * What shows is decided on the root, inside the shadow tree: there `:host` resets everything
+   * with `!important`, which no style of the host's own can override.
+   */
+  function applyVisibility(): void {
+    if (!root) return;
+    const picture = captureHidden || rivalCapturing;
+    const inTheWay = !awaitingPicture || !dockIsClearOf(awaitingPicture.rect);
+    root.classList.toggle('fd-off', !isHudActive());
+    root.classList.toggle('fd-out-of-picture', picture && inTheWay);
+    root.classList.toggle('fd-awaiting-picture', awaitingPicture !== null);
+  }
+
+  function dockIsClearOf(rect: ViewportRect): boolean {
+    const dock = visibleDock();
+    return !dock || overlapArea(dock, rect) === 0;
+  }
+
+  function awaitPicture(rect: ViewportRect): void {
+    if (awaitingPicture) clearTimeout(awaitingPicture.timer);
+    // Nobody may be listening, or the page may be too busy to be pictured.
+    awaitingPicture = { rect, timer: setTimeout(pictureTaken, 400) };
+    applyVisibility();
+  }
+
+  function pictureTaken(): void {
+    if (!awaitingPicture) return;
+    clearTimeout(awaitingPicture.timer);
+    awaitingPicture = null;
+    applyVisibility();
+  }
+
   function applyHostStyles(el: HTMLElement): void {
+    applyVisibility();
     withInternalMutation(() => {
+      el.toggleAttribute('data-fd-capture', captureHidden);
       el.setAttribute('popover', 'manual');
       el.setAttribute('aria-hidden', 'true');
       el.setAttribute('data-fd-internal', '1');
@@ -1085,8 +1154,6 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
         el.style.setProperty('display', 'none', 'important');
         el.style.setProperty('visibility', 'hidden', 'important');
       } else if (captureHidden) {
-        // Transparent, not hidden: hiding blurs the composer, and what the person types
-        // while a dropped pin is captured would go to the page.
         el.style.setProperty('opacity', '0', 'important');
       }
     });
@@ -1120,17 +1187,21 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     return e.isTrusted && isHudActive() && yieldTimer === null;
   }
 
+  /** Above the dock and whatever is open over it. */
+  function placeToast(): void {
+    if (!toastEl) return;
+    const dock = (menuOpen ? menuEl : drawerOpen ? drawerEl : pillWrap)?.getBoundingClientRect();
+    if (!dock || dock.height === 0) return;
+    const above = dock.top - toastEl.offsetHeight - 8;
+    toastEl.style.bottom = 'auto';
+    toastEl.style.top = `${above >= 8 ? above : dock.bottom + 8}px`;
+  }
+
   function showToast(message: string): void {
     if (!toastEl || !isTopFrame) return;
     toastEl.textContent = message;
     announce(message);
-    const dock = (drawerOpen ? drawerEl : pillWrap)?.getBoundingClientRect();
-    if (dock && dock.height > 0) {
-      const height = toastEl.offsetHeight;
-      const above = dock.top - height - 8;
-      toastEl.style.bottom = 'auto';
-      toastEl.style.top = `${above >= 8 ? above : dock.bottom + 8}px`;
-    }
+    placeToast();
     toastEl.classList.add('fd-toast-show');
     if (toastTimer !== null) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
@@ -1287,6 +1358,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     }
     drawerEl.style.left = `${left}px`;
     drawerEl.style.top = `${Math.max(8, top)}px`;
+    if (toastTimer !== null) placeToast();
   }
 
   function countOffscreenPins(): number {
@@ -1356,6 +1428,8 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     return row;
   }
 
+  let shownDrawer = '';
+
   function renderDrawer(): void {
     if (!drawerEl || !drawerBodyEl || !isTopFrame) return;
     drawerEl.classList.toggle('fd-hidden', !drawerOpen || !isHudActive());
@@ -1380,6 +1454,23 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
         offscreenPillEl.classList.add('fd-hidden');
       }
     }
+
+    // Rebuilding an unchanged list would take the pointer's row, a selection, and focus with it.
+    const shown = JSON.stringify([
+      drawerTab,
+      pinOrder.map(id => {
+        const rec = pins.get(id);
+        return rec && [id, rec.payload.number, rec.payload.intent, rec.payload.note, rec.previewLabel];
+      }),
+      otherStagedPins(),
+      sending.length,
+      sentBatches,
+    ]);
+    if (shown === shownDrawer) {
+      positionDrawer();
+      return;
+    }
+    shownDrawer = shown;
 
     const writing = [...threads.values()].find(thread => thread.isActive());
     const scrolledTo = drawerBodyEl.scrollTop;
@@ -1474,15 +1565,9 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       if (drawerCopyBtn) drawerCopyBtn.disabled = pinOrder.length === 0;
       if (drawerSendBtn) {
         drawerSendBtn.disabled = total === 0;
-        drawerSendBtn.textContent = '';
-        if (total > 0) {
-          const kbd = document.createElement('span');
-          kbd.className = 'fd-kbd';
-          kbd.textContent = SEND_SHORTCUT;
-          drawerSendBtn.append(makeIcon('send', 13), document.createTextNode(`Send ${total} to Agent`), kbd);
-        } else {
-          drawerSendBtn.textContent = 'Send to Agent';
-        }
+        repaint(drawerSendBtn, String(total), () =>
+          total > 0 ? [makeIcon('send', 13), `Send ${total} to Agent`, kbd(SEND_SHORTCUT)] : ['Send to Agent'],
+        );
       }
     } else {
       if (drawerFootEl) drawerFootEl.classList.add('fd-hidden');
@@ -1662,8 +1747,8 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
     if (promptBanner) {
       const p = config.prompt?.trim();
-      if (p) {
-        promptBanner.textContent = p;
+      if (p && p !== followedPrompt) {
+        setText(promptBanner, p);
         promptBanner.classList.remove('fd-hidden');
       } else {
         promptBanner.classList.add('fd-hidden');
@@ -1674,29 +1759,28 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     const drafts = draftCount();
 
     if (statusDotEl && statusTextEl) {
-      statusTextEl.textContent = '';
       let showChevron = drafts > 0 || sentBatches.length > 0;
       if (interact) {
         statusDotEl.dataset.state = 'interact';
-        statusTextEl.textContent = drafts > 0 ? `Interact · ${drafts}` : 'Interact';
+        setText(statusTextEl, drafts > 0 ? `Interact · ${drafts}` : 'Interact');
       } else if (questionCount() > 0) {
         const questions = questionCount();
         statusDotEl.dataset.state = 'question';
-        statusTextEl.textContent = questions === 1 ? 'Agent asks' : `Agent asks · ${questions}`;
+        setText(statusTextEl, questions === 1 ? 'Agent asks' : `Agent asks · ${questions}`);
       } else if (drafts > 0) {
         statusDotEl.dataset.state = 'drafts';
-        statusTextEl.textContent = `${drafts} unsent`;
+        setText(statusTextEl, `${drafts} unsent`);
       } else if (sending.length > 0) {
         statusDotEl.dataset.state = 'sending';
-        statusTextEl.textContent = 'Sending…';
+        setText(statusTextEl, 'Sending…');
         showChevron = false;
       } else if (sendFailed) {
         statusDotEl.dataset.state = 'error';
-        statusTextEl.textContent = 'Send failed';
+        setText(statusTextEl, 'Send failed');
       } else {
         const [state, text] = overallStatus();
         statusDotEl.dataset.state = state;
-        statusTextEl.textContent = text;
+        setText(statusTextEl, text);
       }
       if (statusChevEl) {
         statusChevEl.classList.toggle('fd-hidden', !showChevron);
@@ -1720,36 +1804,22 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     if (btnFreeze) btnFreeze.title = frozen ? 'Let the page go on (F)' : 'Freeze timers, animations and open menus (F)';
 
     if (btnEye) {
-      btnEye.textContent = '';
-      btnEye.appendChild(makeIcon(pinsVisible ? 'eye' : 'eyeOff', 14));
+      repaint(btnEye, String(pinsVisible), () => [makeIcon(pinsVisible ? 'eye' : 'eyeOff', 14)]);
       btnEye.classList.toggle('fd-btn-toggled', !pinsVisible);
       btnEye.title = pinsVisible ? 'Hide pins (H)' : 'Show pins (H)';
     }
 
     if (btnSubmit) {
-      btnSubmit.textContent = '';
-      if (drafts === 0) {
-        btnSubmit.disabled = true;
+      btnSubmit.disabled = drafts === 0;
+      repaint(btnSubmit, String(drafts), () => {
         const full = document.createElement('span');
         full.className = 'fd-cta-full';
-        full.textContent = 'Click page to pin';
+        full.textContent = drafts === 0 ? 'Click page to pin' : `Send ${drafts} to Agent`;
         const short = document.createElement('span');
         short.className = 'fd-cta-short';
-        short.textContent = 'Pin';
-        btnSubmit.append(full, short);
-      } else {
-        btnSubmit.disabled = false;
-        const full = document.createElement('span');
-        full.className = 'fd-cta-full';
-        full.textContent = `Send ${drafts} to Agent`;
-        const short = document.createElement('span');
-        short.className = 'fd-cta-short';
-        short.textContent = `Send ${drafts}`;
-        const kbd = document.createElement('span');
-        kbd.className = 'fd-kbd';
-        kbd.textContent = SEND_SHORTCUT;
-        btnSubmit.append(makeIcon('send', 13), full, short, kbd);
-      }
+        short.textContent = drafts === 0 ? 'Pin' : `Send ${drafts}`;
+        return drafts === 0 ? [full, short] : [makeIcon('send', 13), full, short, kbd(SEND_SHORTCUT)];
+      });
     }
 
     updateMenuUi();
@@ -1760,6 +1830,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
   function positionPill(): void {
     if (!pillWrap || !isTopFrame) return;
+    if (toastTimer !== null) placeToast();
     if (!pillPos) {
       pillWrap.style.left = '50%';
       pillWrap.style.bottom = '16px';
@@ -1800,17 +1871,19 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     hoverBox.style.height = `${r.height}px`;
     hoverBox.classList.remove('fd-hidden');
 
-    hoverTip.textContent = '';
+    const dims = `${Math.round(r.width)}×${Math.round(r.height)}`;
+    repaint(hoverTip, `${shortTagLabel(el)} ${dims}`, () => {
     const tagSpan = document.createElement('span');
     tagSpan.className = 'fd-hover-tag';
     tagSpan.textContent = shortTagLabel(el);
     const dimsSpan = document.createElement('span');
     dimsSpan.className = 'fd-hover-dims';
-    dimsSpan.textContent = `${Math.round(r.width)}×${Math.round(r.height)}`;
+    dimsSpan.textContent = dims;
     const hintSpan = document.createElement('span');
     hintSpan.className = 'fd-hover-hint';
     hintSpan.textContent = 'Shift+Drag region · Alt interact';
-    hoverTip.append(tagSpan, dimsSpan, hintSpan);
+    return [tagSpan, dimsSpan, hintSpan];
+    });
     hoverTip.classList.remove('fd-hidden');
 
     const tipRect = hoverTip.getBoundingClientRect();
@@ -1986,7 +2059,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       }
       if (activePinId) {
         const rec = pins.get(activePinId);
-        if (rec) positionPopover(rec.rect);
+        if (rec) followPopover(rec.rect);
       }
       positionPill();
       if (drawerOpen) {
@@ -2007,11 +2080,10 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     rec.badgeEl.dataset.intent = rec.payload.intent;
     rec.highlightEl.dataset.intent = rec.payload.intent;
     rec.highlightEl.classList.toggle('fd-pin-region', rec.payload.kind === 'region');
-    rec.badgeEl.textContent = `#${rec.payload.number}`;
+    setText(rec.badgeEl, `#${rec.payload.number}`);
   }
 
   function paintSentBadge(badge: HTMLElement, view: SentPinView): void {
-    badge.textContent = '';
     const done = view.verified === 'verified' || (view.status === 'resolved' && !view.verified);
     const failed = view.verified !== undefined && view.verified !== 'verified';
     badge.classList.toggle('fd-badge-verified', done);
@@ -2019,8 +2091,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     badge.classList.toggle('fd-badge-question', view.status === 'question');
     badge.classList.toggle('fd-badge-muted', view.status === 'dismissed');
     const icon = view.status === 'question' ? 'help' : failed ? 'alertCircle' : done ? 'check' : null;
-    if (icon) badge.append(makeIcon(icon, 11), document.createTextNode(`${view.number}`));
-    else badge.textContent = `#${view.number}`;
+    repaint(badge, `${icon} ${view.number}`, () => (icon ? [makeIcon(icon, 11), `${view.number}`] : [`#${view.number}`]));
     badge.setAttribute('aria-label', `Pin ${view.number}: ${pinVerdict(view)?.text ?? 'sent'}`);
   }
 
@@ -2053,72 +2124,98 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     updatePillUi();
   }
 
-  // Real rendered rect 2D collision avoidance against BOTH viewport edges AND floating dock pill rect
-  function positionPopover(targetRect: ViewportRect): void {
+  /** Pick where the composer opens: beside the element, off the dock, near the pointer. */
+  function placePopover(rec: PinRecord, glide = false): void {
     if (!popoverEl) return;
-    const measured = popoverEl.getBoundingClientRect();
-    const popW = measured.width > 0 ? measured.width : Math.min(344, window.innerWidth - 16);
-    const popH = measured.height > 0 ? measured.height : 250;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const margin = 8;
+    const target = rec.rect;
+    const { offsetWidth: popW, offsetHeight: popH } = popoverEl;
     const gap = 12;
+    // Beside a tall element the top may be far from what the person looks at.
+    const dropped = activePinIsNew ? rec.payload.clientY - 48 : target.y;
+    const beside = target.height > popH ? Math.min(Math.max(target.y, dropped), target.y + target.height - popH) : target.y;
+    const centred = target.width > popW * 2 && activePinIsNew ? rec.payload.clientX : target.x + target.width / 2;
 
-    const dockRect: ViewportRect | null =
-      pillWrap && !pillWrap.classList.contains('fd-hidden')
-        ? rectFromDom(pillWrap.getBoundingClientRect())
-        : null;
-
-    const rawCandidates: Array<{ x: number; y: number }> = [
-      // Right of target
-      { x: targetRect.x + targetRect.width + gap, y: targetRect.y },
-      // Left of target
-      { x: targetRect.x - popW - gap, y: targetRect.y },
-      // Below target
-      { x: targetRect.x + targetRect.width / 2 - popW / 2, y: targetRect.y + targetRect.height + gap },
-      // Above target
-      { x: targetRect.x + targetRect.width / 2 - popW / 2, y: targetRect.y - popH - gap },
-    ];
-
-    let bestLeft = margin;
-    let bestTop = margin;
+    let best = { left: 8, top: 8 };
     let bestScore = Number.POSITIVE_INFINITY;
-
-    for (const raw of rawCandidates) {
-      const clampedX = Math.min(Math.max(margin, raw.x), Math.max(margin, vw - popW - margin));
-      const clampedY = Math.min(Math.max(margin, raw.y), Math.max(margin, vh - popH - margin));
-      const cand: ViewportRect = { x: clampedX, y: clampedY, width: popW, height: popH };
-
-      const shiftPenalty = (Math.abs(clampedX - raw.x) + Math.abs(clampedY - raw.y)) * 40;
-      const dockOverlap = dockRect ? overlapArea(cand, dockRect) * 12 : 0;
-      const targetOverlap = overlapArea(cand, targetRect) * 2;
-      const score = dockOverlap + targetOverlap + shiftPenalty;
-
+    for (const raw of [
+      { x: target.x + target.width + gap, y: beside },
+      { x: target.x - popW - gap, y: beside },
+      { x: centred - popW / 2, y: target.y + target.height + gap },
+      { x: centred - popW / 2, y: target.y - popH - gap },
+      { x: rec.payload.clientX + gap * 2, y: dropped },
+      { x: rec.payload.clientX - popW - gap * 2, y: dropped },
+    ]) {
+      const { left, top } = onScreen({ left: raw.x, top: raw.y });
+      // Sliding along the element is fine; covering it is what to avoid.
+      const covered = overlapArea({ x: left, y: top, width: popW, height: popH }, target);
+      const score = covered + Math.abs(left - raw.x) * 40 + Math.abs(top - raw.y);
       if (score < bestScore) {
         bestScore = score;
-        bestLeft = clampedX;
-        bestTop = clampedY;
+        best = { left, top };
       }
     }
+    popPlace = best;
+    popTargetRect = target;
+    popDragged = false;
+    pageScrolled = false;
+    settlePopover(glide);
+  }
 
-    // Final hard nudge above dock if still overlapping dock pill and space exists above dock
-    if (dockRect) {
-      const chosen: ViewportRect = { x: bestLeft, y: bestTop, width: popW, height: popH };
-      if (overlapArea(chosen, dockRect) > 0) {
-        const aboveDockY = dockRect.y - popH - 10;
-        if (aboveDockY >= margin) {
-          bestTop = aboveDockY;
-        } else {
-          const belowDockY = dockRect.y + dockRect.height + 10;
-          if (belowDockY + popH <= vh - margin) {
-            bestTop = belowDockY;
-          }
-        }
-      }
+  /**
+   * Keep an open composer where it is while the page changes around it. Only scrolling carries
+   * it along: a re-render, an edit being tried, or news from the agent must not move what a
+   * person is typing in or about to click.
+   */
+  function followPopover(rect: ViewportRect): void {
+    if (pageScrolled && popPlace && popTargetRect && !popDragged) {
+      popPlace.left += rect.x - popTargetRect.x;
+      popPlace.top += rect.y - popTargetRect.y;
     }
+    popTargetRect = rect;
+    const glide = !pageScrolled;
+    pageScrolled = false;
+    settlePopover(glide);
+  }
 
-    popoverEl.style.left = `${Math.round(bestLeft)}px`;
-    popoverEl.style.top = `${Math.round(bestTop)}px`;
+  /** `place`, or as near to it as the screen and the dock allow. */
+  function onScreen(place: { left: number; top: number }): { left: number; top: number } {
+    const width = popoverEl?.offsetWidth ?? 0;
+    const height = popoverEl?.offsetHeight ?? 0;
+    const margin = 8;
+    const left = Math.min(Math.max(margin, place.left), Math.max(margin, window.innerWidth - width - margin));
+    let lowest = window.innerHeight - height - margin;
+    const dock = visibleDock();
+    const besideDock = !dock || left + width <= dock.x || left >= dock.x + dock.width;
+    if (dock && !besideDock && dock.y > window.innerHeight / 2) lowest = Math.min(lowest, dock.y - height - margin);
+    return { left, top: Math.min(Math.max(margin, place.top), Math.max(margin, lowest)) };
+  }
+
+  function settlePopover(glide = false): void {
+    if (!popoverEl || !popPlace) return;
+    const { left, top } = onScreen(popPlace);
+    const [x, y] = [`${Math.round(left)}px`, `${Math.round(top)}px`];
+    if (popoverEl.style.left === x && popoverEl.style.top === y) return;
+    popoverEl.classList.toggle('fd-pop-glide', glide && popDragOffset === null);
+    popoverEl.style.left = x;
+    popoverEl.style.top = y;
+  }
+
+  /** Step off the element once its look is being adjusted, if it is in the way of seeing that. */
+  function uncoverTarget(): void {
+    const rec = activePinId ? pins.get(activePinId) : undefined;
+    if (!rec || !popoverEl || popDragged) return;
+    const { offsetLeft: x, offsetTop: y, offsetWidth: width, offsetHeight: height } = popoverEl;
+    const covered = overlapArea({ x, y, width, height }, rec.rect);
+    if (covered > (rec.rect.width * rec.rect.height) / 5) placePopover(rec, true);
+  }
+
+  function visibleDock(): ViewportRect | null {
+    return pillWrap && !pillWrap.classList.contains('fd-hidden') ? rectFromDom(pillWrap.getBoundingClientRect()) : null;
+  }
+
+  function onPageScroll(): void {
+    pageScrolled = true;
+    scheduleReposition();
   }
 
   /** Show the picked element's own crumb. Only works while the composer is displayed. */
@@ -2169,43 +2266,21 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     scrollBreadcrumbsToEnd();
   }
 
+  /** The line about the element. It has one height, whatever is known so far. */
   function renderPopoverMetaAndStyle(rec: PinRecord): void {
-    if (popDimsEl) {
-      popDimsEl.textContent = pinDimsText(rec.payload);
-    }
-    if (popProvEl) {
-      if (rec.previewLabel) {
-        popProvEl.textContent = rec.previewLabel;
-        popProvEl.title = rec.previewLabel;
-        popProvEl.classList.remove('fd-hidden');
-      } else {
-        popProvEl.textContent = '';
-        popProvEl.classList.add('fd-hidden');
-      }
-    }
-    if (popStylePeekEl) {
-      const el = rec.payload.kind === 'element' ? rec.elRef?.deref() : undefined;
-      const peek = el && el.isConnected ? computeStylePeek(el, rec.payload.rect) : null;
-      popStylePeekEl.textContent = '';
-      if (peek) {
-        if (peek.summary) {
-          const text = document.createElement('span');
-          text.className = 'fd-style-text';
-          text.textContent = peek.summary;
-          text.title = peek.summary;
-          popStylePeekEl.appendChild(text);
-        }
-        if (peek.smallTarget) {
-          const warn = document.createElement('span');
-          warn.className = 'fd-target-warn';
-          warn.append(makeIcon('alert', 10), document.createTextNode('<44px target'));
-          popStylePeekEl.appendChild(warn);
-        }
-        popStylePeekEl.classList.remove('fd-hidden');
-      } else {
-        popStylePeekEl.classList.add('fd-hidden');
-      }
-    }
+    const el = rec.payload.kind === 'element' ? rec.elRef?.deref() : undefined;
+    const peek = el?.isConnected ? computeStylePeek(el, rec.payload.rect) : null;
+    const { width, height } = rec.payload.rect;
+    const facts = [`${Math.round(width)} × ${Math.round(height)}`, peek?.summary].filter(Boolean).join(' · ');
+    setText(popDimsEl, facts);
+    if (popDimsEl) popDimsEl.title = facts;
+    popWarnEl?.classList.toggle('fd-hidden', !peek?.smallTarget);
+    const source = rec.previewLabel ?? '';
+    // The folders are in the title: here they would push the file out of sight.
+    const file = source.replace(/(?:[^\s·/]*\/)+/g, '');
+    setText(popProvEl, file.replace(/^(\S+) · (?=\1\.)/, ''));
+    if (popProvEl) popProvEl.title = source;
+    popProvEl?.classList.toggle('fd-shown', source !== '');
   }
 
   function syncPopoverIntent(intent: AnnotationIntent): void {
@@ -2217,25 +2292,11 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   }
 
   function updatePopoverFooterButtons(): void {
-    if (btnPopSave) {
-      btnPopSave.textContent = '';
-      const kbd = document.createElement('span');
-      kbd.className = 'fd-kbd';
-      kbd.textContent = '↵';
-      btnPopSave.append(document.createTextNode(activePinIsNew ? 'Add pin' : 'Done'), kbd);
-    }
-    if (btnPopSendNow) {
-      const count = Math.max(1, draftCount());
-      btnPopSendNow.textContent = '';
-      const kbd = document.createElement('span');
-      kbd.className = 'fd-kbd';
-      kbd.textContent = SEND_SHORTCUT;
-      btnPopSendNow.append(
-        makeIcon('send', 12),
-        document.createTextNode(count === 1 ? 'Send now' : `Send ${count} to Agent`),
-        kbd,
-      );
-    }
+    const save = activePinIsNew ? 'Add pin' : 'Done';
+    repaint(btnPopSave, save, () => [save, kbd('↵')]);
+    const count = Math.max(1, draftCount());
+    const send = count === 1 ? 'Send' : `Send all ${count}`;
+    repaint(btnPopSendNow, send, () => [makeIcon('send', 12), send, kbd(SEND_SHORTCUT)]);
   }
 
   function openPopoverForPin(pinId: string, isNew = false): void {
@@ -2258,9 +2319,9 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     popTextarea.value = rec.payload.note;
     updatePopoverFooterButtons();
 
-    popoverEl.classList.remove('fd-hidden');
+    popoverEl.classList.remove('fd-hidden', 'fd-pop-glide');
     scrollBreadcrumbsToEnd();
-    positionPopover(rec.rect);
+    placePopover(rec);
     scheduleReposition();
 
     // Defer focus by a microtask so capture-on-drop completes cleanly first.
@@ -2358,16 +2419,21 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   }
 
   function closePopover(): void {
+    editPanel?.release();
     activePinId = null;
     activePinIsNew = false;
     activePinTouched = false;
     hideHalo();
     popTextarea?.blur();
     popoverEl?.classList.add('fd-hidden');
+    popPlace = null;
+    popTargetRect = null;
+    popDragOffset = null;
     scheduleReposition();
   }
 
   function emitPinUpdated(rec: PinRecord): void {
+    rec.awaitedNote = rec.payload.note;
     emit('pin_updated', {
       pinId: rec.payload.pinId,
       intent: rec.payload.intent,
@@ -2382,6 +2448,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     rec.badgeEl.remove();
     rec.highlightEl.remove();
     for (const related of rec.related) related.box.remove();
+    if (activePinId === pinId) editPanel?.bind(null);
     rec.edits?.revert();
     pins.delete(pinId);
     pinTargets.delete(pinId);
@@ -2469,7 +2536,8 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     bindEditPanel(rec);
     renderRelatedChip(rec);
     positionPinElements(rec);
-    positionPopover(r);
+    popTargetRect = r;
+    settlePopover(true);
     renderDrawer();
     // Source, styles, and accessibility data belong to the element: resolve them again.
     emit('pin_dropped', rec.payload as unknown as Record<string, unknown>);
@@ -2546,12 +2614,14 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     };
 
     dismissHint();
+    followedPrompt = config.prompt?.trim();
     // Store Element reference in bounded map for fallback DOM.describeNode resolution.
     storePinTarget(pinId, el);
 
     // Capture-on-drop: emit BEFORE opening/focusing the note popover!
     emit('pin_dropped', payload as unknown as Record<string, unknown>);
 
+    awaitPicture(opts.rect);
     addPinRecord(payload, el);
     updatePillUi();
     openPopoverForPin(pinId, true);
@@ -2743,10 +2813,11 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
         rec.previewLabel = label;
         if (activePinId === id) {
           renderPopoverMetaAndStyle(rec);
-          positionPopover(rec.rect);
         }
       }
-      if (activePinId !== id && pin.note !== rec.payload.note) rec.payload.note = pin.note;
+      // Until the note saved here comes back, what arrives is from before it.
+      if (rec.awaitedNote === pin.note) rec.awaitedNote = undefined;
+      if (activePinId !== id && rec.awaitedNote === undefined) rec.payload.note = pin.note;
     }
     adoptStaged();
     renumberPins();
@@ -3026,6 +3097,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   }
 
   function cancelActiveDrags(): void {
+    endPopoverDrag();
     if (draggingPill) {
       draggingPill = false;
     }
@@ -3064,11 +3136,30 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     if (e.type === 'pointerdown' && e instanceof PointerEvent && shadow) {
       const hit = shadow.elementFromPoint(e.clientX, e.clientY);
       if (menuOpen && !hit?.closest('.fd-menu, .fd-menu-trigger')) closeMenu();
-      if (hit && hit.closest('.fd-drag-handle')) {
+      if (hit?.closest('.fd-drag-handle')) {
         startPillDrag(e);
+      } else if (hit?.closest('.fd-pop-head') && !hit.closest('button')) {
+        e.preventDefault();
+        startPopoverDrag(e);
       }
     }
     e.stopImmediatePropagation();
+  }
+
+  function startPopoverDrag(e: PointerEvent): void {
+    if (!popoverEl) return;
+    const r = popoverEl.getBoundingClientRect();
+    popDragOffset = { x: e.clientX - r.left, y: e.clientY - r.top };
+    popDragged = true;
+    popoverEl.classList.add('fd-pop-dragging');
+  }
+
+  function endPopoverDrag(): void {
+    if (!popDragOffset || !popoverEl) return;
+    popDragOffset = null;
+    popoverEl.classList.remove('fd-pop-dragging');
+    // It stays where it was let go, not where the pointer pulled it past the edge.
+    popPlace = { left: popoverEl.offsetLeft, top: popoverEl.offsetTop };
   }
 
   function startPillDrag(e: PointerEvent): void {
@@ -3084,6 +3175,12 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
   function onPointerMove(e: PointerEvent): void {
     if (!takesInput(e)) return;
+
+    if (popDragOffset) {
+      popPlace = { left: e.clientX - popDragOffset.x, top: e.clientY - popDragOffset.y };
+      settlePopover();
+      return;
+    }
 
     if (draggingPill) {
       pillPos = {
@@ -3222,6 +3319,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   function onPointerUp(e: PointerEvent): void {
     if (!e.isTrusted || yieldTimer !== null) return;
 
+    endPopoverDrag();
     if (draggingPill) {
       draggingPill = false;
       return;
@@ -3378,7 +3476,9 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     if (!helpEl) return;
     const show = open ?? helpEl.classList.contains('fd-hidden');
     helpEl.classList.toggle('fd-hidden', !show);
-    if (show) helpEl.querySelector('button')?.focus();
+    if (!show) return;
+    toastEl?.classList.remove('fd-toast-show');
+    helpEl.querySelector('button')?.focus();
   }
 
   function onKeyDown(e: KeyboardEvent): void {
@@ -3816,19 +3916,19 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
     popActions.append(btnNudgeUp, btnNudgeDown, btnPopClose);
     popHead.append(popHeadLeft, popActions);
+    popHead.title = 'Drag to move';
 
-    // Non-clobbering Live Provenance Sub-line
     const popMeta = document.createElement('div');
     popMeta.className = 'fd-pop-meta';
     popDimsEl = document.createElement('span');
     popDimsEl.className = 'fd-pop-dims';
+    popWarnEl = document.createElement('span');
+    popWarnEl.className = 'fd-target-warn fd-hidden';
+    popWarnEl.title = 'Smaller than 44px: hard to hit with a finger';
+    popWarnEl.append(makeIcon('alert', 10), 'small target');
     popProvEl = document.createElement('span');
-    popProvEl.className = 'fd-pop-prov fd-hidden';
-    popMeta.append(popDimsEl, popProvEl);
-
-    // 1-Line Computed Style Peek
-    popStylePeekEl = document.createElement('div');
-    popStylePeekEl.className = 'fd-style-peek fd-hidden';
+    popProvEl.className = 'fd-pop-prov';
+    popMeta.append(popDimsEl, popWarnEl, popProvEl);
 
     // Color-coded Intent Chips
     const intentsRow = document.createElement('div');
@@ -3860,7 +3960,8 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
     popTextarea = document.createElement('textarea');
     popTextarea.className = 'fd-textarea';
-    popTextarea.placeholder = 'Describe the change… (↵ save, ⇧↵ newline)';
+    popTextarea.placeholder = 'What should change?';
+    popTextarea.rows = 3;
     popTextarea.setAttribute('aria-label', 'Note');
     popTextarea.addEventListener('input', () => {
       activePinTouched = true;
@@ -3929,7 +4030,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       relatedChanged(rec);
       popTextarea?.focus();
     });
-    popMeta.appendChild(relatedChip);
+    popProvEl.before(relatedChip);
     editPanel = createEditPanel(() => {
       const rec = activePinId ? pins.get(activePinId) : undefined;
       if (!rec) return;
@@ -3940,7 +4041,12 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
     popoverEl.setAttribute('role', 'dialog');
     popoverEl.setAttribute('aria-label', 'Note for the agent');
-    popoverEl.append(popHead, popMeta, popStylePeekEl, intentsRow, popTextarea, editPanel.root, popFoot);
+    editPanel.root.addEventListener('toggle', () => {
+      if (editPanel?.root instanceof HTMLDetailsElement && editPanel.root.open) uncoverTarget();
+    });
+    popoverEl.append(popHead, popMeta, intentsRow, popTextarea, editPanel.root, popFoot);
+    popoverSizes = new ResizeObserver(() => settlePopover(true));
+    popoverSizes.observe(popoverEl);
 
     drawLayer = document.createElementNS(SVG_NS, 'svg');
     drawLayer.setAttribute('class', 'fd-draw-layer fd-hidden');
@@ -4052,7 +4158,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
       btnEye = document.createElement('button');
       btnEye.type = 'button';
-      btnEye.className = 'fd-btn fd-btn-icon';
+      btnEye.className = 'fd-btn fd-btn-icon fd-btn-eye';
       btnEye.title = 'Hide pins (H)';
       btnEye.appendChild(makeIcon('eye', 14));
       btnEye.addEventListener('click', e => {
@@ -4081,11 +4187,16 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
         if (!e.isTrusted) return;
         e.stopPropagation();
         menuOpen = !menuOpen;
+        if (menuOpen && drawerOpen) {
+          drawerOpen = false;
+          renderDrawer();
+        }
         if (menuEl) {
           menuEl.classList.toggle('fd-hidden', !menuOpen);
           if (menuOpen) {
             updateMenuUi();
             positionMenu();
+            if (toastTimer !== null) placeToast();
           }
         }
       });
@@ -4365,8 +4476,11 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     if (!document.documentElement || !host) return;
 
     const homeElement = host.parentElement;
-    docObserver = new MutationObserver(() => {
+    docObserver = new MutationObserver(records => {
       if (internalMutating || destroyed || !host) return;
+      if (records.some(record => record.attributeName === 'data-fd-yield')) {
+        yieldInput(Number(document.documentElement.getAttribute('data-fd-yield')?.split(':')[1]) || 0);
+      }
       if (!host.isConnected && homeElement !== document.documentElement) {
         // It left with the dialog it was in.
         followModalDialog();
@@ -4389,7 +4503,11 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       }
       watchRivals();
     });
-    docObserver.observe(document.documentElement, { childList: true });
+    docObserver.observe(document.documentElement, {
+      childList: true,
+      attributes: true,
+      attributeFilter: ['data-fd-capture', 'data-fd-yield'],
+    });
     if (homeElement && homeElement !== document.documentElement) {
       docObserver.observe(homeElement, { childList: true });
     }
@@ -4470,6 +4588,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver?.disconnect();
+    popoverSizes?.disconnect();
       resizeObserver = new ResizeObserver(() => scheduleReposition());
       resizeObserver.observe(document.documentElement);
     }
@@ -4506,7 +4625,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     window.addEventListener('blur', onWindowBlur, true);
     // After the HUD's own listeners, before any of the page's.
     for (const type of FROZEN_EVENTS) window.addEventListener(type, guardFrozen, true);
-    window.addEventListener('scroll', scheduleReposition, { capture: true, passive: true });
+    window.addEventListener('scroll', onPageScroll, { capture: true, passive: true });
     window.addEventListener('resize', scheduleReposition, { passive: true });
   }
 
@@ -4538,7 +4657,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     window.removeEventListener('keyup', onKeyUp, true);
     window.removeEventListener('blur', onWindowBlur, true);
     for (const type of FROZEN_EVENTS) window.removeEventListener(type, guardFrozen, true);
-    window.removeEventListener('scroll', scheduleReposition, true);
+    window.removeEventListener('scroll', onPageScroll, true);
     window.removeEventListener('resize', scheduleReposition);
   }
 
@@ -4573,6 +4692,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       if (!hidden && isHudActive()) {
         promotePopover();
       }
+      if (!hidden) pictureTaken();
       // Flush style synchronously so Chromium paints the clean frame before Page.captureScreenshot.
       void host.offsetWidth;
     }
@@ -4587,12 +4707,19 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     if (!host || !host.isConnected) return;
     rivalObserver ??= new MutationObserver(watchRivals);
     let yields = false;
+    // Another process's script may be taking a picture without having a HUD of its own here.
+    let capturing = document.documentElement.hasAttribute('data-fd-capture');
     for (const el of document.querySelectorAll('[data-fd-internal][data-fd-since]')) {
       if (el === host || !OWN_TAG.test(el.tagName)) continue;
-      rivalObserver.observe(el, { attributes: true, attributeFilter: ['data-fd-state'] });
+      rivalObserver.observe(el, { attributes: true, attributeFilter: ['data-fd-state', 'data-fd-capture'] });
+      capturing ||= el.hasAttribute('data-fd-capture');
       const since = Number(el.getAttribute('data-fd-since'));
       const newer = since > mountedAt || (since === mountedAt && el.tagName > host.tagName);
       yields ||= newer && el.getAttribute('data-fd-state') === 'active';
+    }
+    if (capturing !== rivalCapturing) {
+      rivalCapturing = capturing;
+      applyVisibility();
     }
     if (yields === suspended) return;
     suspended = yields;
@@ -4617,6 +4744,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     docObserver?.disconnect();
     hostObserver?.disconnect();
     resizeObserver?.disconnect();
+    popoverSizes?.disconnect();
     mountWaitObserver?.disconnect();
     rivalObserver?.disconnect();
     if (repositionTimer !== null) clearInterval(repositionTimer);

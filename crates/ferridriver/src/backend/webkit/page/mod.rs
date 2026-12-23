@@ -32,6 +32,7 @@ mod emulation;
 mod eval;
 mod interception;
 mod navigation;
+pub(crate) mod private_world;
 
 /// Name of the utility execution context — mirrors `UTILITY_WORLD_NAME`
 /// in `wkPage.ts`.
@@ -248,6 +249,7 @@ pub struct WebKitPageInner {
   /// ([`UTILITY_WORLD_NAME`]), where the page's changes to DOM objects do
   /// not reach.
   pub(crate) utility_contexts: Arc<tokio::sync::RwLock<rustc_hash::FxHashMap<String, i64>>>,
+  pub(crate) private_world: Arc<private_world::OpenWorld>,
   /// Per-execution-context cache of the global-object `objectId` keyed
   /// by `executionContextId`, plus a flag for whether the `window.__fd`
   /// selector engine has been injected into that context. The main
@@ -414,6 +416,7 @@ impl WebKitPage {
         applied_timezone: Arc::new(std::sync::Mutex::new(pre_timezone)),
         frame_contexts: Arc::new(tokio::sync::RwLock::new(rustc_hash::FxHashMap::default())),
         utility_contexts: Arc::new(tokio::sync::RwLock::new(rustc_hash::FxHashMap::default())),
+        private_world: Arc::default(),
         frame_engine_contexts: Arc::new(tokio::sync::RwLock::new(rustc_hash::FxHashMap::default())),
         main_frame_id_cache,
         websockets: Arc::new(std::sync::Mutex::new(rustc_hash::FxHashMap::default())),

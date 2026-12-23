@@ -1,35 +1,21 @@
-//! Pure-CDP viewport hit-testing, OOPIF piercing, and read-only target harvesting
-//! for surface-agnostic visual UI annotations.
-//!
-//! Operates strictly over Chromium CDP (`DOM.getNodeForLocation`, `DOM.getBoxModel`,
-//! `DOM.resolveNode`, and read-only `Runtime.callFunctionOn` with `throwOnSideEffect: true`)
-//! without activating `Debugger` or requiring an in-page HUD DOM.
+//! Which element is at a point or under a pin, and what it is, read from the page's private world.
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ferridriver_cdp_proto::dom::{DescribeNode, GetBoxModel, GetFrameOwner, GetNodeForLocation, ResolveNode};
-use ferridriver_cdp_proto::runtime::ReleaseObject;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
 
-use ferridriver::backend::cdp::CdpPage;
 use ferridriver::error::Result;
 use ferridriver::page::Page;
+use ferridriver::private_world::{PrivateNode, PrivateWorld};
 
-use super::require_cdp_page;
-use super::resolver::quad_to_axis_aligned_rect;
+use super::require_support;
 use super::types::{PinTarget, PointInspectResult, ViewportRect};
 
-/// Maximum nested iframe/OOPIF depth pierced during point hit-testing.
-const MAX_IFRAME_PIERCE_DEPTH: usize = 8;
-
-/// In-V8 timeout (ms) for the region-children `Runtime.evaluate`.
-const REGION_PROBE_TIMEOUT_MS: u64 = 250;
-
-/// Outer Tokio timeout guarding every pure-CDP probe in this module.
-const OUTER_CDP_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Longest a page may take to answer a probe.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Maximum intersecting semantic child summaries harvested for a region pin.
 const MAX_REGION_CHILDREN: usize = 5;
@@ -344,24 +330,62 @@ const HARVEST_PIN_TARGET_JS: &str = r"
   };
 ";
 
-/// Resolved CDP target node for a dropped pin or hover point (supporting closed Shadow DOM and OOPIFs).
-#[derive(Clone)]
-pub(crate) struct ResolvedPinNode {
-  /// The `CdpPage` (main page or OOPIF renderer page) owning this node.
-  pub page: CdpPage,
-  /// CDP `DOM.BackendNodeId` for Tier-1/Tier-2/Tier-3 provenance resolution.
-  pub backend_node_id: i64,
-  /// Frame ID reported by `DOM.getNodeForLocation` or `DOM.describeNode`.
-  #[expect(
-    dead_code,
-    reason = "frame_id preserves CDP frame ownership diagnostics for OOPIF node resolution"
-  )]
-  pub frame_id: Option<String>,
-  /// Frame selector chain when piercing through nested iframes.
+/// The element of a pin. Plain data: it does not keep the page alive.
+#[derive(Debug, Clone)]
+pub(crate) struct PinNode {
+  pub node: PrivateNode,
+  /// Selectors of the iframes it is in, from the page's document down.
   pub frame_path: Vec<String>,
-  /// Offset of the `page` session's root viewport in the top-level viewport
-  /// ([`FrameChain::session_offset`]). Zero for a same-process iframe.
+  /// Where the viewport of its frame starts in the page's.
   pub frame_offset: (f64, f64),
+}
+
+impl PinNode {
+  pub(crate) async fn new(world: &PrivateWorld, node: PrivateNode) -> Self {
+    let (frame_path, frame_offset) = match node.frame() {
+      Some(frame) => frame_place(world, frame).await,
+      None => Default::default(),
+    };
+    Self {
+      node,
+      frame_path,
+      frame_offset,
+    }
+  }
+
+  /// The same element with its frame scrolled along with the page by `scrolled`.
+  pub(crate) fn scrolled(&self, scrolled: (f64, f64)) -> Self {
+    let mut node = self.clone();
+    if node.node.frame().is_some() {
+      node.frame_offset.0 += scrolled.0;
+      node.frame_offset.1 += scrolled.1;
+    }
+    node
+  }
+}
+
+async fn frame_place(world: &PrivateWorld, frame: &str) -> (Vec<String>, (f64, f64)) {
+  let Some(place) = world.place_of(frame).await else {
+    return Default::default();
+  };
+  let select = format!("function() {{ {DOM_LIB_JS}{PROBE_LIB_JS} return uniqueSelector(this); }}");
+  let mut path = Vec::with_capacity(place.owners.len());
+  for owner in &place.owners {
+    let selector = owner.any_element().call_js_fn_value(&select).await.ok().flatten();
+    path.push(selector.as_ref().and_then(Value::as_str).unwrap_or("iframe").to_owned());
+    let _ = owner.dispose().await;
+  }
+  (path, place.origin)
+}
+
+/// The element at a point of the page's viewport.
+pub(crate) async fn resolve_point(page: &Arc<Page>, x: f64, y: f64) -> Result<Option<PinNode>> {
+  require_support(page)?;
+  let world = PrivateWorld::of(page).await?;
+  Ok(match world.node_at(x, y).await? {
+    Some(node) => Some(PinNode::new(&world, node).await),
+    None => None,
+  })
 }
 
 #[derive(Debug, Deserialize)]
@@ -397,379 +421,70 @@ struct HarvestProbePayload {
   classes: Vec<String>,
 }
 
-/// Pure-CDP point inspection at viewport CSS coordinates `(x, y)` for remote or
-/// headless annotation surfaces.
-///
-/// Pierces closed Shadow DOM and OOPIFs (up to 8 levels), skips any mounted local
-/// HUD host node, fetches transform-accurate `DOM.getBoxModel` geometry, and runs
-/// a read-only `Runtime.callFunctionOn(..., throwOnSideEffect: true)`
-/// probe — with zero `Debugger` activation and zero HUD DOM.
+/// Look at the element at a point of the page's viewport, for surfaces outside the page. Sees
+/// through iframes and shadow roots, and past an annotation HUD.
 ///
 /// # Errors
 ///
-/// Returns [`ferridriver::FerriError::Unsupported`] on non-Chromium backends or a CDP error
-/// if hit-testing fails unexpectedly.
+/// Returns [`ferridriver::FerriError::Unsupported`] for a browser that draws nothing, and the
+/// protocol error if the page is gone.
 pub async fn inspect_point(page: &Arc<Page>, x: f64, y: f64) -> Result<Option<PointInspectResult>> {
   if !x.is_finite() || !y.is_finite() {
     return Ok(None);
   }
-  let cdp = require_cdp_page(page)?;
-  let Some(resolved) = resolve_via_location(&cdp, x, y).await? else {
+  let Some(resolved) = resolve_point(page, x, y).await? else {
     return Ok(None);
   };
 
-  let box_rect = fetch_border_box(&resolved).await;
-  let probe: Option<InspectProbePayload> =
-    call_readonly_probe_on_node(&resolved, "inspect", INSPECT_POINT_PROBE_JS).await;
-
-  if let Some(p) = probe {
-    let rect = box_rect
-      .or_else(|| p.rect.map(|r| offset_rect(r, resolved.frame_offset)))
-      .unwrap_or_default();
-    return Ok(Some(PointInspectResult {
-      tag: p.tag,
-      id: p.id,
-      test_id: p.test_id,
-      exact_selector: p.exact_selector,
-      role: p.role,
-      accessible_name: p.accessible_name,
-      rect,
-      is_fixed: p.is_fixed,
-      frame_path: resolved.frame_path,
-    }));
-  }
-
-  // Fallback to DOM.describeNode tag name if Runtime.callFunctionOn could not inspect the node.
-  let described = resolved
-    .page
-    .send_cdp(&DescribeNode {
-      backend_node_id: Some(resolved.backend_node_id),
-      ..Default::default()
-    })
-    .await
-    .ok();
-
-  let Some(desc) = described else {
-    return Ok(None);
-  };
-  let tag = desc.node.name.to_ascii_lowercase();
-  if tag.is_empty() || tag.starts_with('#') {
-    return Ok(None);
-  }
-
-  Ok(Some(PointInspectResult {
-    tag,
-    id: find_attr(desc.node.attributes.as_deref(), "id").map(str::to_owned),
-    test_id: find_attr(desc.node.attributes.as_deref(), "data-testid").map(str::to_owned),
-    exact_selector: None,
-    role: find_attr(desc.node.attributes.as_deref(), "role").map(str::to_owned),
-    accessible_name: find_attr(desc.node.attributes.as_deref(), "aria-label").map(str::to_owned),
-    rect: box_rect.unwrap_or_default(),
-    is_fixed: false,
+  let world = PrivateWorld::of(page).await?;
+  let probe: Option<InspectProbePayload> = probe(&world, &resolved.node, "inspect", INSPECT_POINT_PROBE_JS).await;
+  Ok(probe.map(|p| PointInspectResult {
+    tag: p.tag,
+    id: p.id,
+    test_id: p.test_id,
+    exact_selector: p.exact_selector,
+    role: p.role,
+    accessible_name: p.accessible_name,
+    rect: p.rect.map_or_default(|rect| offset_rect(rect, resolved.frame_offset)),
+    is_fixed: p.is_fixed,
     frame_path: resolved.frame_path,
   }))
 }
 
-/// Resolve a viewport CSS coordinate `(x, y)` to its exact CDP `backendNodeId`,
-/// piercing closed Shadow DOM, UA Shadow DOM, and nested OOPIF iframes (up to 8 levels),
-/// while skipping any active local annotation HUD host element.
-///
-/// # Errors
-///
-/// Returns a CDP protocol error only for unexpected transport failures; normal misses
-/// return `Ok(None)`.
-pub(crate) async fn resolve_via_location(start_page: &CdpPage, x: f64, y: f64) -> Result<Option<ResolvedPinNode>> {
-  let mut current_page = start_page.clone();
-  let mut cur_x = x;
-  let mut cur_y = y;
-
-  for _depth in 0..MAX_IFRAME_PIERCE_DEPTH {
-    let (scroll_x, scroll_y) = document_scroll(&current_page).await;
-    let Ok(hit) = current_page
-      .send_cdp(&GetNodeForLocation {
-        x: f64_to_i64_round(cur_x + scroll_x),
-        y: f64_to_i64_round(cur_y + scroll_y),
-        include_user_agent_shadow_dom: Some(true),
-        ignore_pointer_events_none: Some(false),
-      })
-      .await
-    else {
-      return Ok(None);
-    };
-
-    if hit.backend_node_id <= 0
-      || start_page
-        .shared
-        .extensions()
-        .overlay()
-        .is_some_and(|hud| hud.host_nodes().contains(&hit.backend_node_id))
-    {
-      return Ok(None);
-    }
-
-    // Check whether hit landed on an OOPIF <iframe> that owns a separate renderer session.
-    if let Ok(described) = current_page
-      .send_cdp(&DescribeNode {
-        backend_node_id: Some(hit.backend_node_id),
-        ..Default::default()
-      })
-      .await
-      && described.node.name.eq_ignore_ascii_case("IFRAME")
-      && let Some(ref child_frame_id) = described.node.frame_id
-      && let Ok(Some(renderer)) = current_page.renderer_for_frame(child_frame_id).await
-    {
-      if let Some((ox, oy)) = content_origin(&current_page, hit.backend_node_id).await {
-        cur_x -= ox;
-        cur_y -= oy;
-      }
-      current_page = *renderer;
-      continue;
-    }
-
-    let frame_id = (!hit.frame_id.is_empty()).then_some(hit.frame_id);
-    let chain = match frame_id.as_deref() {
-      Some(id) => match frame_chain(start_page, id).await {
-        Some(chain) => chain,
-        None => return Ok(None),
-      },
-      None => FrameChain::default(),
-    };
-    return Ok(Some(ResolvedPinNode {
-      page: current_page,
-      backend_node_id: hit.backend_node_id,
-      frame_id,
-      frame_path: chain.path,
-      frame_offset: chain.session_offset,
-    }));
-  }
-
-  Ok(None)
-}
-
-/// Where a frame sits in the page.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct FrameChain {
-  /// Iframe selectors from the top document down to the frame. Empty for the main frame.
-  pub path: Vec<String>,
-  /// Top-left of the frame's own viewport in top-level viewport CSS pixels. Add it to
-  /// coordinates the frame's script reports, such as `getBoundingClientRect()`.
-  pub offset: (f64, f64),
-  /// Top-left of the renderer session hosting the frame. `DOM.getBoxModel` already answers
-  /// relative to the session, so this, not `offset`, is what [`ResolvedPinNode::frame_offset`]
-  /// holds. The two differ for a same-process iframe.
-  pub session_offset: (f64, f64),
-}
-
-/// Locate `frame_id` within the page, across same-process and out-of-process iframes.
-/// `None` when the frame is gone.
-pub(crate) async fn frame_chain(main_page: &CdpPage, frame_id: &str) -> Option<FrameChain> {
-  let main_frame = main_page.main_frame_id_or_target().to_owned();
-  let mut chain = FrameChain::default();
-  if frame_id == main_frame {
-    return Some(chain);
-  }
-
-  let mut sessions = vec![main_page.clone()];
-  sessions.extend(main_page.active_renderer_pages());
-
-  let mut current = frame_id.to_owned();
-  let mut measured: Option<Option<String>> = None;
-  for _depth in 0..MAX_IFRAME_PIERCE_DEPTH {
-    let (host, owner) = frame_owner(&sessions, &current).await?;
-    chain.path.insert(0, iframe_selector(host, owner, &current).await?);
-
-    // A box model is relative to its session's root, so only the first iframe met in each
-    // session contributes to the offset.
-    let session = host.primary_session_id().map(str::to_owned);
-    if measured.as_ref() != Some(&session) {
-      let (x, y) = content_origin(host, owner).await.unwrap_or_default();
-      chain.offset.0 += x;
-      chain.offset.1 += y;
-      let same_process = !sessions.iter().any(|page| page.main_frame_id_or_target() == current);
-      if !(measured.is_none() && same_process) {
-        chain.session_offset.0 += x;
-        chain.session_offset.1 += y;
-      }
-      measured = Some(session);
-    }
-
-    let parent = parent_frame_id(&sessions, &current)
-      .await
-      .unwrap_or_else(|| host.main_frame_id_or_target().to_owned());
-    if parent == main_frame {
-      return Some(chain);
-    }
-    current = parent;
-  }
-  None
-}
-
-/// The iframe element embedding `frame_id`, with the session whose document holds it.
-async fn frame_owner<'a>(sessions: &'a [CdpPage], frame_id: &str) -> Option<(&'a CdpPage, i64)> {
-  for page in sessions {
-    if let Ok(owner) = page.send_cdp(&GetFrameOwner { frame_id }).await
-      && owner.backend_node_id > 0
-    {
-      return Some((page, owner.backend_node_id));
-    }
-  }
-  None
-}
-
-async fn parent_frame_id(sessions: &[CdpPage], frame_id: &str) -> Option<String> {
-  for page in sessions {
-    let Ok(tree) = page
-      .transport()
-      .send_command(page.primary_session_id(), "Page.getFrameTree", &json!({}))
-      .await
-    else {
-      continue;
-    };
-    if let Some(parent) = tree.get("frameTree").and_then(|root| parent_in_tree(root, frame_id)) {
-      return Some(parent);
-    }
-  }
-  None
-}
-
-fn parent_in_tree(tree: &Value, frame_id: &str) -> Option<String> {
-  let frame = tree.get("frame")?;
-  if frame.get("id").and_then(Value::as_str) == Some(frame_id) {
-    return frame.get("parentId").and_then(Value::as_str).map(str::to_owned);
-  }
-  tree
-    .get("childFrames")
-    .and_then(Value::as_array)?
-    .iter()
-    .find_map(|child| parent_in_tree(child, frame_id))
-}
-
-async fn iframe_selector(page: &CdpPage, backend_node_id: i64, frame_id: &str) -> Option<String> {
-  let node = ResolvedPinNode {
-    page: page.clone(),
-    backend_node_id,
-    frame_id: None,
-    frame_path: Vec::new(),
-    frame_offset: (0.0, 0.0),
-  };
-  if let Some(selector) =
-    call_readonly_probe_on_node::<String>(&node, "iframe selector", "return uniqueSelector(this);").await
-  {
-    return Some(selector);
-  }
-  let described = page
-    .send_cdp(&DescribeNode {
-      backend_node_id: Some(backend_node_id),
-      ..Default::default()
-    })
-    .await
-    .ok()?;
-  Some(iframe_descriptor_from_attrs(
-    described.node.attributes.as_deref(),
-    frame_id,
-  ))
-}
-
-async fn content_origin(page: &CdpPage, backend_node_id: i64) -> Option<(f64, f64)> {
-  let model = page
-    .send_cdp(&GetBoxModel {
-      backend_node: Some(backend_node_id),
-      ..Default::default()
-    })
-    .await
-    .ok()?
-    .model;
-  match (model.content.first(), model.content.get(1)) {
-    (Some(&x), Some(&y)) if x.is_finite() && y.is_finite() => Some((x, y)),
-    _ => None,
-  }
-}
-
-/// Scroll offset of the session's root document. `DOM.getNodeForLocation` takes document
-/// coordinates, while every caller here holds viewport ones.
-async fn document_scroll(page: &CdpPage) -> (f64, f64) {
-  let reply = page
-    .transport()
-    .send_command(
-      page.primary_session_id(),
-      "Runtime.evaluate",
-      &json!({
-        "expression": "[window.scrollX, window.scrollY]",
-        "returnByValue": true,
-        "throwOnSideEffect": true,
-        "silent": true,
-      }),
-    )
-    .await;
-  let read = |index: usize| {
-    reply
-      .as_ref()
-      .ok()
-      .and_then(|val| val.get("result")?.get("value")?.get(index)?.as_f64())
-      .filter(|v| v.is_finite())
-      .unwrap_or(0.0)
-  };
-  (read(0), read(1))
-}
-
-/// Harvest a full [`PinTarget`] purely via CDP on the owning renderer session, for callers that
-/// pass only `(x, y)` with no in-page HUD, plus the element's class list for merging into
-/// Tier-2 [`super::types::CssProvenance`].
-pub(crate) async fn harvest_pin_target_with_classes(node: &ResolvedPinNode) -> (PinTarget, Vec<String>) {
-  let box_rect = fetch_border_box(node).await;
-  let probe: Option<HarvestProbePayload> = call_readonly_probe_on_node(node, "harvest", HARVEST_PIN_TARGET_JS).await;
-
-  if let Some(p) = probe {
-    let rect = box_rect
-      .or_else(|| p.rect.map(|r| offset_rect(r, node.frame_offset)))
-      .unwrap_or_default();
+/// Everything a [`PinTarget`] says about an element, and its classes, for callers that only know
+/// where it is.
+pub(crate) async fn harvest_pin_target_with_classes(world: &PrivateWorld, node: &PinNode) -> (PinTarget, Vec<String>) {
+  let probe: Option<HarvestProbePayload> = probe(world, &node.node, "harvest", HARVEST_PIN_TARGET_JS).await;
+  let Some(p) = probe else {
     let target = PinTarget {
-      interactive_locator: None,
-      exact_selector: p.exact_selector,
       frame_path: node.frame_path.clone(),
-      tag: p.tag,
-      id: p.id,
-      test_id: p.test_id,
-      role: p.role,
-      accessible_name: p.accessible_name,
-      states: Vec::new(),
-      inner_text: p.inner_text,
-      selected_text: None,
-      outer_html: p.outer_html,
-      rect,
-      is_fixed: p.is_fixed,
-      region_children: Vec::new(),
+      ..PinTarget::default()
     };
-    return (target, p.classes);
-  }
-
-  // Fallback via DOM.describeNode when JS probe is unavailable.
-  let mut target = PinTarget {
-    frame_path: node.frame_path.clone(),
-    rect: box_rect.unwrap_or_default(),
-    ..PinTarget::default()
+    return (target, Vec::new());
   };
-  if let Ok(desc) = node
-    .page
-    .send_cdp(&DescribeNode {
-      backend_node_id: Some(node.backend_node_id),
-      ..Default::default()
-    })
-    .await
-  {
-    target.tag = desc.node.name.to_ascii_lowercase();
-    let attrs = desc.node.attributes.as_deref();
-    target.id = find_attr(attrs, "id").map(str::to_owned);
-    target.test_id = find_attr(attrs, "data-testid").map(str::to_owned);
-    target.role = find_attr(attrs, "role").map(str::to_owned);
-    target.accessible_name = find_attr(attrs, "aria-label").map(str::to_owned);
-  }
-  (target, Vec::new())
+  let target = PinTarget {
+    interactive_locator: None,
+    exact_selector: p.exact_selector,
+    frame_path: node.frame_path.clone(),
+    tag: p.tag,
+    id: p.id,
+    test_id: p.test_id,
+    role: p.role,
+    accessible_name: p.accessible_name,
+    states: Vec::new(),
+    inner_text: p.inner_text,
+    selected_text: None,
+    outer_html: p.outer_html,
+    rect: p.rect.map_or_default(|rect| offset_rect(rect, node.frame_offset)),
+    is_fixed: p.is_fixed,
+    region_children: Vec::new(),
+  };
+  (target, p.classes)
 }
 
 /// Bounded read-only JS probe returning up to 5 top intersecting semantic child
 /// summaries inside `rect` for remote [`super::types::AnnotationKind::Region`] pins.
-pub(crate) async fn harvest_region_children(page: &Page, rect: ViewportRect) -> Vec<String> {
+pub(crate) async fn harvest_region_children(page: &Arc<Page>, rect: ViewportRect) -> Vec<String> {
   if !rect.is_non_empty()
     || !rect.x.is_finite()
     || !rect.y.is_finite()
@@ -778,7 +493,7 @@ pub(crate) async fn harvest_region_children(page: &Page, rect: ViewportRect) -> 
   {
     return Vec::new();
   }
-  let Ok(cdp) = require_cdp_page(page) else {
+  let Ok(world) = PrivateWorld::of(page).await else {
     return Vec::new();
   };
 
@@ -835,79 +550,11 @@ pub(crate) async fn harvest_region_children(page: &Page, rect: ViewportRect) -> 
     }})()"
   );
 
-  let reply = tokio::time::timeout(
-    OUTER_CDP_PROBE_TIMEOUT,
-    cdp.transport().send_command(
-      cdp.primary_session_id(),
-      "Runtime.evaluate",
-      &json!({
-        "expression": expression,
-        "returnByValue": true,
-        "throwOnSideEffect": true,
-        "silent": true,
-        "timeout": REGION_PROBE_TIMEOUT_MS,
-      }),
-    ),
-  )
-  .await;
-
-  let Ok(Ok(val)) = reply else {
-    return Vec::new();
-  };
-  let Some(items) = val.get("result").and_then(|r| r.get("value")).and_then(Value::as_array) else {
-    return Vec::new();
-  };
-
-  items
-    .iter()
-    .filter_map(Value::as_str)
-    .take(MAX_REGION_CHILDREN)
-    .map(str::to_owned)
-    .collect()
-}
-
-/// Resolve the [`CdpPage`] corresponding to `session_id` (main page or active OOPIF renderer).
-pub(crate) fn page_for_pin_session(main_page: &CdpPage, session_id: Option<&str>) -> CdpPage {
-  if session_id.is_none() || session_id == main_page.primary_session_id() {
-    return main_page.clone();
+  let answer = tokio::time::timeout(PROBE_TIMEOUT, world.evaluate(None, &expression)).await;
+  match answer {
+    Ok(Ok(Some(children))) => serde_json::from_value(children).unwrap_or_default(),
+    _ => Vec::new(),
   }
-  for renderer in main_page.active_renderer_pages() {
-    if renderer.primary_session_id() == session_id {
-      return renderer;
-    }
-  }
-  main_page.clone()
-}
-
-/// Build a compact frame selector descriptor from `DOM.describeNode` flat key/value attributes.
-pub(crate) fn iframe_descriptor_from_attrs(attrs: Option<&[String]>, fallback_frame_id: &str) -> String {
-  if let Some(id) = find_attr(attrs, "id") {
-    return format!("iframe#{}", escape_css_ident(id));
-  }
-  if let Some(name) = find_attr(attrs, "name") {
-    return format!("iframe[name={name:?}]");
-  }
-  if let Some(src) = find_attr(attrs, "src") {
-    return format!("iframe[src={src:?}]");
-  }
-  format!("iframe[data-frame-id={fallback_frame_id:?}]")
-}
-
-/// Serialize `raw` as a CSS identifier (CSSOM `CSS.escape`).
-fn escape_css_ident(raw: &str) -> String {
-  let mut out = String::with_capacity(raw.len());
-  for (i, ch) in raw.chars().enumerate() {
-    let leading_digit = ch.is_ascii_digit() && (i == 0 || (i == 1 && raw.starts_with('-')));
-    if ch.is_ascii_control() || leading_digit {
-      let _ = write!(out, "\\{:x} ", u32::from(ch));
-    } else if !ch.is_ascii() || ch.is_ascii_alphanumeric() || ch == '_' || (ch == '-' && raw.len() > 1) {
-      out.push(ch);
-    } else {
-      out.push('\\');
-      out.push(ch);
-    }
-  }
-  out
 }
 
 /// Offset a frame-local [`ViewportRect`] into top-level viewport coordinates.
@@ -921,73 +568,29 @@ pub(crate) fn offset_rect(rect: ViewportRect, offset: (f64, f64)) -> ViewportRec
   }
 }
 
-/// Border box of `node` right now, in top-level viewport CSS pixels.
-pub(crate) async fn fetch_border_box(node: &ResolvedPinNode) -> Option<ViewportRect> {
-  let box_model = tokio::time::timeout(
-    OUTER_CDP_PROBE_TIMEOUT,
-    node.page.send_cdp(&GetBoxModel {
-      backend_node: Some(node.backend_node_id),
-      ..Default::default()
-    }),
-  )
-  .await
-  .ok()?
-  .ok()?;
-
-  quad_to_axis_aligned_rect(&box_model.model.border)
-    .or_else(|| quad_to_axis_aligned_rect(&box_model.model.content))
-    .map(|r| offset_rect(r, node.frame_offset))
+/// Border box of the element right now, in the page's viewport.
+pub(crate) async fn fetch_border_box(world: &PrivateWorld, node: &PinNode) -> Option<ViewportRect> {
+  let body = "const r = this.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height };";
+  let rect = probe(world, &node.node, "box", body).await?;
+  Some(offset_rect(rect, node.frame_offset))
 }
 
-async fn call_readonly_probe_on_node<T: for<'de> Deserialize<'de>>(
-  node: &ResolvedPinNode,
+/// Run the body of a probe on an element, with the libraries probes are written against.
+pub(crate) async fn probe<T: DeserializeOwned>(
+  world: &PrivateWorld,
+  node: &PrivateNode,
   label: &str,
   body: &str,
 ) -> Option<T> {
-  let resolved = tokio::time::timeout(
-    OUTER_CDP_PROBE_TIMEOUT,
-    node.page.send_cdp(&ResolveNode {
-      backend_node_id: Some(node.backend_node_id),
-      ..Default::default()
-    }),
-  )
-  .await
-  .ok()?
-  .ok()?;
-
-  let object_id = resolved.object.object_id?;
-  let transport = node.page.transport();
-  let sid = node.page.primary_session_id();
-
-  let mut value = None;
-  // Which DOM methods V8 takes for free of side effects differs between Chromium versions. The
-  // probes only read, so the guard is a safety net to do without rather than lose the answer.
-  for read_only in [true, false] {
-    let reply = tokio::time::timeout(
-      OUTER_CDP_PROBE_TIMEOUT,
-      transport.send_command(
-        sid,
-        "Runtime.callFunctionOn",
-        &json!({
-          "objectId": object_id,
-          "functionDeclaration": format!("function() {{{DOM_LIB_JS}{PROBE_LIB_JS}{body}}}"),
-          "returnByValue": true,
-          "throwOnSideEffect": read_only,
-          "silent": true,
-        }),
-      ),
-    )
-    .await;
-    let Ok(Ok(reply)) = reply else { break };
-    let Some(reason) = probe_exception(&reply) else {
-      value = reply.pointer("/result/value").cloned();
-      break;
-    };
-    tracing::debug!(target: "ferridriver::annotate", probe = label, read_only, %reason, "page probe failed");
+  let function = format!("function() {{{DOM_LIB_JS}{PROBE_LIB_JS}{body}}}");
+  match tokio::time::timeout(PROBE_TIMEOUT, world.call(node, &function, &[])).await {
+    Ok(Ok(answer)) => serde_json::from_value(answer.filter(|value| !value.is_null())?).ok(),
+    Ok(Err(error)) => {
+      tracing::debug!(target: "ferridriver::annotate", probe = label, %error, "page probe failed");
+      None
+    },
+    Err(_) => None,
   }
-
-  let _ = node.page.send_cdp(&ReleaseObject { object_id: &object_id }).await;
-  serde_json::from_value(value.filter(|value| !value.is_null())?).ok()
 }
 
 /// The exception a `Runtime.callFunctionOn` reply carries, if any.
@@ -1003,58 +606,9 @@ pub(crate) fn probe_exception(reply: &Value) -> Option<String> {
   )
 }
 
-fn find_attr<'a>(attrs: Option<&'a [String]>, key: &str) -> Option<&'a str> {
-  let pairs = attrs?;
-  pairs
-    .chunks(2)
-    .find(|pair| pair.first().map(String::as_str) == Some(key))
-    .and_then(|pair| pair.get(1).map(String::as_str))
-    .filter(|v| !v.is_empty())
-}
-
-#[expect(
-  clippy::cast_possible_truncation,
-  reason = "viewport CSS coordinates are clamped to i32 range before truncating to i64"
-)]
-fn f64_to_i64_round(v: f64) -> i64 {
-  let clamped = v.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX));
-  clamped as i64
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
-
-  #[test]
-  fn iframe_descriptor_prefers_id_then_name_then_src_then_frame_id() {
-    let attrs_id = vec![
-      "src".to_owned(),
-      "https://embed.example/app".to_owned(),
-      "id".to_owned(),
-      "checkout-frame".to_owned(),
-    ];
-    assert_eq!(
-      iframe_descriptor_from_attrs(Some(&attrs_id), "frame-1"),
-      "iframe#checkout-frame"
-    );
-
-    let attrs_name = vec!["name".to_owned(), "payment".to_owned()];
-    assert_eq!(
-      iframe_descriptor_from_attrs(Some(&attrs_name), "frame-1"),
-      "iframe[name=\"payment\"]"
-    );
-
-    let attrs_src = vec!["src".to_owned(), "https://embed.example/app".to_owned()];
-    assert_eq!(
-      iframe_descriptor_from_attrs(Some(&attrs_src), "frame-1"),
-      "iframe[src=\"https://embed.example/app\"]"
-    );
-
-    assert_eq!(
-      iframe_descriptor_from_attrs(None, "frame-9"),
-      "iframe[data-frame-id=\"frame-9\"]"
-    );
-  }
 
   #[test]
   fn offset_rect_translates_frame_coordinates() {
@@ -1074,18 +628,5 @@ mod tests {
         height: 30.0,
       }
     );
-  }
-
-  #[test]
-  fn iframe_descriptor_escapes_ids_that_are_not_identifiers() {
-    for (id, selector) in [
-      ("1:low", "iframe#\\31 \\:low"),
-      (":r1:", "iframe#\\:r1\\:"),
-      ("-2", "iframe#-\\32 "),
-      ("caf\u{e9}_a-b", "iframe#caf\u{e9}_a-b"),
-    ] {
-      let attrs = ["id".to_owned(), id.to_owned()];
-      assert_eq!(iframe_descriptor_from_attrs(Some(&attrs), "f"), selector);
-    }
   }
 }

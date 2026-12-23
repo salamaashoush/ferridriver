@@ -1,66 +1,45 @@
-//! Isolated-world closed-shadow HUD bridge, capability authentication,
-//! OOPIF injection, DOM node resolution, and RAII session lifecycle.
+//! The in-page HUD: mounting it in the page's private world, and what it says.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::time::Duration;
 
 use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
-use ferridriver_cdp_proto::dom::DescribeNode;
-use ferridriver_cdp_proto::page::{
-  AddScriptToEvaluateOnNewDocument, CreateIsolatedWorld, RemoveScriptToEvaluateOnNewDocument,
-};
-use ferridriver_cdp_proto::runtime::{
-  AddBinding, BindingCalledEvent, Evaluate, ExecutionContextCreatedEvent, ExecutionContextDestroyedEvent,
-  ReleaseObject, RemoveBinding,
-};
-use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use super::location::{ResolvedPinNode, frame_chain, page_for_pin_session, resolve_via_location};
+use ferridriver::backend::AnyPage;
+use ferridriver::error::{FerriError, Result};
+use ferridriver::extension::PageOverlay;
+use ferridriver::page::Page;
+use ferridriver::private_world::{PrivateMessage, PrivateNode, PrivateWorld};
+
+use super::location::PinNode;
+use super::overlay::HudOverlay;
 use super::types::{
   AnnotateSupport, AnnotationIntent, AnnotationKind, PinEdit, SentBatchView, SetupStep, StagedPinView, ViewportRect,
 };
-use ferridriver::backend::AnyPage;
-use ferridriver::backend::cdp::CdpPage;
-use ferridriver::error::{FerriError, Result};
-use ferridriver::extension::PageOverlay;
 
-use super::overlay::HudOverlay;
-
-/// Isolated-world CDP binding name used by the HUD to emit authenticated events.
-pub(crate) const ANNOTATE_BINDING: &str = "__fd_annotate_emit__";
-
-/// Standalone minified isolated-world HUD bundle (`dist/annotate-hud.min.js`).
+/// Standalone minified in-page HUD bundle (`dist/annotate-hud.min.js`).
 pub(crate) const ANNOTATE_HUD_JS: &str = include_str!("injected/dist/annotate-hud.min.js");
 
-/// How often the controller looks for iframe renderers that appeared after it started.
-const RENDERER_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+/// How often the controller looks whether its page is still there.
+const LIVENESS: Duration = Duration::from_millis(500);
 
-/// Tool a freshly mounted HUD starts with.
-const DEFAULT_TOOL: &str = "element";
-
-const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-
-const WATCHED_EVENTS: &[&str] = &[
-  "Runtime.bindingCalled",
-  "Runtime.executionContextCreated",
-  "Runtime.executionContextDestroyed",
-  "Runtime.executionContextsCleared",
-];
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl AnnotateSupport {
-  /// Atomic pre-flight capability check for live visual annotation on `page`.
+  /// Whether `page` can be annotated.
   #[must_use]
   pub fn for_page(page: &AnyPage) -> Self {
     match page {
-      AnyPage::Cdp(cdp) if !cdp.is_lightpanda() => Self::Full,
-      _ => Self::Unsupported,
+      AnyPage::Cdp(cdp) if cdp.is_lightpanda() => Self::Unsupported,
+      _ => Self::Full,
     }
   }
 }
 
-/// Active mode of the isolated-world annotation HUD.
+/// Active mode of the annotation HUD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum HudMode {
@@ -88,7 +67,7 @@ impl HudMode {
   }
 }
 
-/// Raw capture-on-drop pin payload emitted by the isolated-world HUD.
+/// Raw capture-on-drop pin payload emitted by the in-page HUD.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RawPinEvent {
@@ -147,12 +126,6 @@ pub(crate) struct RawPinEvent {
   pub related_count: usize,
   #[serde(default)]
   pub strokes: Vec<Vec<(f64, f64)>>,
-  /// CDP session ID that originated this pin (for OOPIF resolution).
-  #[serde(skip)]
-  pub session_id: Option<String>,
-  /// Authenticated isolated-world execution context ID that originated this pin.
-  #[serde(skip)]
-  pub execution_context_id: i64,
   /// Frame whose HUD dropped this pin. Its coordinates are relative to that frame.
   #[serde(skip)]
   pub frame_id: Option<String>,
@@ -283,588 +256,184 @@ impl AnnotateHudHandle {
   }
 }
 
-/// Detached per-page controller managing isolated-world HUD injection,
-/// capability authentication, AX-tree host registration, and clean teardown.
-pub(crate) struct AnnotateController {
-  page: CdpPage,
-  tag_name: Arc<str>,
-  nonce: Arc<str>,
-  /// Isolated world of this HUD alone. Worlds are shared by name between all clients of a
-  /// browser, and a second process mounting a HUD must not take over the first one's.
-  world: String,
+/// Runs the HUD of one page: mounts it in every document, hears what the person does, and keeps
+/// the HUDs of all frames in the same state.
+struct Controller {
+  world: PrivateWorld,
+  page: Arc<Page>,
+  hud: HudBootstrap,
+  script: u64,
+  overlay: Arc<HudOverlay>,
   mode: HudMode,
   prompt: Option<String>,
-  /// Mode and prompt the init scripts carry.
-  bootstrapped: (HudMode, Option<String>),
-  /// When this HUD was started. The newer of two on one page takes the input.
-  since: u64,
   /// Tool selected in the dock, applied to every frame.
-  tool: String,
-  overlay: Arc<HudOverlay>,
+  tool: Option<String>,
   /// Last page state, replayed to a document that mounts later.
   state: Option<serde_json::Value>,
-  /// Authenticated `(session_id, execution_context_id) -> frame_id` map for
-  /// contexts belonging to `"ferridriver:annotate"` on this page or its OOPIFs.
-  trusted_contexts: FxHashMap<(Option<String>, i64), String>,
-  /// Registered `Page.addScriptToEvaluateOnNewDocument` identifiers per session.
-  installed_scripts: Vec<(Option<String>, String)>,
-  /// Sessions where `Runtime.addBinding` was installed.
-  installed_bindings: Vec<Option<String>>,
   event_tx: mpsc::UnboundedSender<HudEvent>,
-  cmd_rx: mpsc::UnboundedReceiver<HudCmd>,
-  cdp_rx: mpsc::UnboundedReceiver<Arc<serde_json::Value>>,
 }
 
-impl AnnotateController {
-  /// Launch and attach an isolated-world annotation HUD controller on `page`.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`FerriError::Unsupported`] on non-Chromium backends (Lightpanda,
-  /// `WebKit`, `BiDi`, Classic `WebDriver`), or a CDP error if initial
-  /// isolated-world injection fails.
-  pub(crate) async fn start(
-    page: CdpPage,
-    initial_mode: HudMode,
-    prompt: Option<String>,
-  ) -> Result<(AnnotateHudHandle, mpsc::UnboundedReceiver<HudEvent>)> {
-    if page.is_lightpanda() {
-      return Err(FerriError::unsupported(
-        "live visual annotation requires Chromium CDP (unsupported on Lightpanda)",
-      ));
-    }
-
-    let tag_name: Arc<str> = Arc::from(generate_tag_name()?);
-    let nonce: Arc<str> = Arc::from(generate_nonce()?);
-
-    // Mark primary session dirty so context recycling never reuses a session
-    // that had annotation bindings / init scripts installed.
-    if let Some(sid) = page.primary_session_id() {
-      page.transport().mark_session_state_dirty(sid);
-    }
-
-    // Tap CDP events BEFORE installing scripts/bindings so zero events are missed.
-    let cdp_rx = page.transport().tap_event_methods(WATCHED_EVENTS, None);
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (event_tx, event_rx) = mpsc::unbounded_channel();
-
-    let overlay = Arc::new(HudOverlay::new(Arc::clone(page.transport())));
-    let mut controller = Self {
-      page: page.clone(),
-      overlay: Arc::clone(&overlay),
-      tag_name: Arc::clone(&tag_name),
-      nonce: Arc::clone(&nonce),
-      world: format!("ferridriver:annotate:{tag_name}"),
-      mode: initial_mode,
-      bootstrapped: (initial_mode, prompt.clone()),
-      prompt,
-      since: super::now_ms(),
-      tool: DEFAULT_TOOL.to_owned(),
-      state: None,
-      trusted_contexts: FxHashMap::default(),
-      installed_scripts: Vec::new(),
-      installed_bindings: Vec::new(),
-      event_tx,
-      cmd_rx,
-      cdp_rx,
-    };
-
-    controller.install_all_targets().await?;
-    overlay.set_active(initial_mode.is_active());
-    page.shared.extensions().set_overlay(overlay);
-
-    let task = tokio::spawn(async move {
-      controller.run_loop().await;
-    });
-    page.abort_task_on_close(task.abort_handle());
-
-    Ok((AnnotateHudHandle { cmd_tx }, event_rx))
+/// Mount the HUD on `page`.
+///
+/// # Errors
+///
+/// Returns the error of a page that takes no scripts.
+pub(crate) async fn start_hud(
+  page: &Arc<Page>,
+  mode: HudMode,
+  prompt: Option<String>,
+) -> Result<(AnnotateHudHandle, mpsc::UnboundedReceiver<HudEvent>)> {
+  let world = PrivateWorld::of(page).await?;
+  let hud = HudBootstrap::new(mode, prompt.clone())?;
+  let messages = world.listen();
+  let script = world.install(&hud.script()?).await?;
+  let mounted = world.evaluate(None, "typeof globalThis.__fdAnnotateCtrl").await?;
+  if mounted.as_ref().and_then(serde_json::Value::as_str) != Some("object") {
+    return Err(FerriError::backend("the page did not take the annotation HUD"));
   }
+  let overlay = Arc::new(HudOverlay::new(page));
+  overlay.set_active(mode.is_active());
+  page
+    .extensions()
+    .set_overlay(Arc::clone(&overlay) as Arc<dyn PageOverlay>);
 
-  fn bootstrap(&self) -> Result<String> {
-    let (mode, ref prompt) = self.bootstrapped;
-    build_bootstrap_script(&BootstrapConfig {
-      tag_name: &self.tag_name,
-      nonce: &self.nonce,
-      mode: mode.as_str(),
-      prompt: prompt.as_deref(),
-      show_hint: !hint_marker().is_some_and(|path| path.exists()),
-      since: self.since,
-    })
-  }
+  let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+  let (event_tx, event_rx) = mpsc::unbounded_channel();
+  let controller = Controller {
+    world,
+    page: Arc::clone(page),
+    hud,
+    script,
+    overlay,
+    mode,
+    prompt,
+    tool: None,
+    state: None,
+    event_tx,
+  };
+  tokio::spawn(controller.run(cmd_rx, messages));
+  Ok((AnnotateHudHandle { cmd_tx }, event_rx))
+}
 
-  /// Install the HUD on out-of-process iframes that appeared since the last look.
-  async fn install_new_renderers(&mut self) {
-    for renderer in self.page.active_renderer_pages() {
-      let sid = renderer.primary_session_id().map(str::to_owned);
-      if self.installed_bindings.contains(&sid) {
-        continue;
-      }
-      let installed = match self.bootstrap() {
-        Ok(bootstrap) => self.install_on_page(&renderer, &bootstrap).await,
-        Err(err) => Err(err),
-      };
-      if let Err(err) = installed {
-        tracing::debug!(%err, "annotation HUD install on new iframe renderer failed");
-        // One attempt per renderer: a dying one must not be retried every tick.
-        if !self.installed_bindings.contains(&sid) {
-          self.installed_bindings.push(sid);
-        }
-      }
-    }
-  }
-
-  async fn install_all_targets(&mut self) -> Result<()> {
-    let bootstrap = self.bootstrap()?;
-
-    // Main page target (required).
-    let main_page = self.page.clone();
-    self.install_on_page(&main_page, &bootstrap).await?;
-
-    // Active OOPIF child renderer targets (best-effort per child).
-    for renderer in self.page.active_renderer_pages() {
-      if let Err(err) = self.install_on_page(&renderer, &bootstrap).await {
-        tracing::debug!(%err, "annotation HUD install on OOPIF renderer skipped");
-      }
-    }
-    Ok(())
-  }
-
-  async fn install_on_page(&mut self, target_page: &CdpPage, bootstrap: &str) -> Result<()> {
-    let sid = target_page.primary_session_id().map(str::to_owned);
-    if let Some(ref session_id) = sid {
-      target_page.transport().mark_session_state_dirty(session_id);
-    }
-
-    target_page
-      .send_cdp(&AddBinding {
-        name: ANNOTATE_BINDING,
-        execution_context_name: Some(&self.world),
-      })
-      .await?;
-    self.installed_bindings.push(sid.clone());
-
-    let added = target_page
-      .send_cdp(&AddScriptToEvaluateOnNewDocument {
-        source: bootstrap,
-        world_name: Some(&self.world),
-        include_command_line_api: None,
-        run_immediately: Some(false),
-      })
-      .await?;
-    self.installed_scripts.push((sid.clone(), added.identifier));
-
-    // Inject immediately into the current document's frame(s) on this session.
-    let frame_ids = collect_session_frame_ids(target_page).await;
-    for fid in frame_ids {
-      let world = match target_page
-        .send_cdp(&CreateIsolatedWorld {
-          frame_id: &fid,
-          world_name: Some(&self.world),
-          grant_univeral_access: Some(true),
-        })
-        .await
-      {
-        Ok(world) => world,
-        Err(err) => {
-          tracing::debug!(frame = %fid, %err, "createIsolatedWorld for annotate skipped");
-          continue;
-        },
-      };
-      let ctx_id = world.execution_context_id;
-      self.trusted_contexts.insert((sid.clone(), ctx_id), fid.clone());
-      self.overlay.register_world(sid.as_deref(), &fid, ctx_id);
-
-      let eval = target_page
-        .send_cdp(&Evaluate {
-          expression: bootstrap,
-          context_id: Some(ctx_id),
-          return_by_value: Some(true),
-          await_promise: Some(false),
-          user_gesture: None,
-          silent: Some(true),
-        })
-        .await;
-      if let Err(err) = eval {
-        tracing::debug!(frame = %fid, %err, "initial annotate HUD evaluation failed");
-        continue;
-      }
-
-      // Eagerly register host backendNodeId so AX snapshots are shielded immediately.
-      register_host_backend_node_id(&self.page, &self.overlay, sid.as_deref(), ctx_id).await;
-    }
-
-    Ok(())
-  }
-
-  async fn run_loop(mut self) {
-    let mut renderer_poll = tokio::time::interval(RENDERER_POLL);
-    renderer_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+impl Controller {
+  async fn run(
+    mut self,
+    mut commands: mpsc::UnboundedReceiver<HudCmd>,
+    mut messages: mpsc::UnboundedReceiver<PrivateMessage>,
+  ) {
+    let mut liveness = tokio::time::interval(LIVENESS);
+    liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
       tokio::select! {
-        _ = renderer_poll.tick() => self.install_new_renderers().await,
-        cmd = self.cmd_rx.recv() => {
-          let Some(cmd) = cmd else {
+        command = commands.recv() => match command {
+          None | Some(HudCmd::Shutdown) => {
             self.teardown().await;
             break;
-          };
-          if self.handle_cmd(cmd).await {
-            break;
-          }
-        }
-        ev = self.cdp_rx.recv() => {
-          let Some(event) = ev else {
-            self.overlay.set_active(false);
-            break;
-          };
-          self.handle_cdp_event(&event).await;
-        }
+          },
+          Some(command) => self.obey(command).await,
+        },
+        message = messages.recv() => match message {
+          Some(message) => self.hear(&message).await,
+          // A HUD mounted later took over.
+          None => break,
+        },
+        _ = liveness.tick() => if self.page.is_closed() {
+          break;
+        },
       }
     }
+    let overlay: Arc<dyn PageOverlay> = self.overlay;
+    self.page.extensions().remove_overlay(&overlay);
   }
 
-  async fn handle_cmd(&mut self, cmd: HudCmd) -> bool {
-    match cmd {
+  async fn call(&self, method: &str, args: &[serde_json::Value], except: Option<&str>) {
+    self.world.evaluate_everywhere(&ctrl_call(method, args), except).await;
+  }
+
+  async fn show_mode(&self, except: Option<&str>) {
+    self.call("setMode", &self.mode_args(), except).await;
+  }
+
+  fn mode_args(&self) -> [serde_json::Value; 2] {
+    [
+      self.mode.as_str().into(),
+      self.prompt.clone().unwrap_or_default().into(),
+    ]
+  }
+
+  async fn obey(&mut self, command: HudCmd) {
+    match command {
       HudCmd::SetMode { mode, prompt } => {
         self.mode = mode;
         self.prompt = prompt;
         self.overlay.set_active(mode.is_active());
-        self.eval_in_all_worlds(&self.set_mode_expr()).await;
+        self.show_mode(None).await;
       },
-      HudCmd::ShowToast { message } => {
-        self
-          .eval_in_all_worlds(&ctrl_call("showToast", &[message.into()]))
-          .await;
+      HudCmd::ShowToast { message } => self.call("showToast", &[message.into()], None).await,
+      HudCmd::SetAgentStatus(status) => self.call("setAgentStatus", &[status], None).await,
+      HudCmd::Sync(state) => {
+        self.call("sync", std::slice::from_ref(&state), None).await;
+        self.state = Some(state);
       },
-      HudCmd::SetAgentStatus(payload) => {
-        self
-          .eval_in_all_worlds(&ctrl_call("setAgentStatus", std::slice::from_ref(&payload)))
-          .await;
-      },
-      HudCmd::Sync(payload) => {
-        self
-          .eval_in_all_worlds(&ctrl_call("sync", std::slice::from_ref(&payload)))
-          .await;
-        self.state = Some(payload);
-      },
-      HudCmd::Shutdown => {
-        self.teardown().await;
-        return true;
-      },
+      HudCmd::Shutdown => {},
     }
-    false
   }
 
-  fn set_mode_expr(&self) -> String {
-    ctrl_call(
-      "setMode",
-      &[
-        self.mode.as_str().into(),
-        self.prompt.clone().unwrap_or_default().into(),
-      ],
-    )
+  async fn hear(&mut self, message: &PrivateMessage) {
+    let (event, dock) = match read_hud_event(&message.text, self.hud.nonce(), &message.frame) {
+      Ok(heard) => heard,
+      Err(reason) => {
+        tracing::debug!(reason, "rejected an annotation message");
+        return;
+      },
+    };
+    if let Some(event) = event {
+      let _ = self.event_tx.send(event);
+    }
+    let from = Some(message.frame.as_str());
+    match dock {
+      Some(DockEvent::Mounted) => self.restore(&message.frame).await,
+      Some(DockEvent::Toggled { active }) => {
+        self.mode = if active { HudMode::Enable } else { HudMode::Idle };
+        self.overlay.set_active(active);
+        self.show_mode(from).await;
+        let _ = self.event_tx.send(HudEvent::HudToggled { active });
+      },
+      Some(DockEvent::ToolChanged(tool)) => {
+        self.call("setTool", &[tool.as_str().into()], from).await;
+        self.tool = Some(tool);
+      },
+      Some(DockEvent::HintSeen) => remember_hint_seen(),
+      None => {},
+    }
   }
 
-  /// Bring a freshly mounted document to the state the rest of the page is in. Only
-  /// differences are sent: the person may be using the HUD before this arrives.
-  async fn restore_mounted(&self, session_id: Option<&str>, context_id: i64) {
+  /// Bring a freshly mounted document to the state the rest of the page is in. Only differences
+  /// are sent: the person may be using the HUD before this arrives.
+  async fn restore(&self, frame: &str) {
+    self.overlay.host_mounted(&self.world, frame).await;
     let mut calls = Vec::new();
-    if (self.mode, &self.prompt) != (self.bootstrapped.0, &self.bootstrapped.1) {
-      calls.push(self.set_mode_expr());
+    if (self.mode, self.prompt.as_deref()) != (self.hud.mode(), self.hud.prompt()) {
+      calls.push(ctrl_call("setMode", &self.mode_args()));
     }
-    if self.tool != DEFAULT_TOOL {
-      calls.push(ctrl_call("setTool", &[self.tool.as_str().into()]));
+    if let Some(ref tool) = self.tool {
+      calls.push(ctrl_call("setTool", &[tool.as_str().into()]));
     }
     if let Some(ref state) = self.state {
       calls.push(ctrl_call("sync", std::slice::from_ref(state)));
     }
-    if !calls.is_empty() {
-      self
-        .eval_in_contexts(vec![(session_id.map(str::to_owned), context_id)], &calls.join(";\n"))
-        .await;
+    if !calls.is_empty()
+      && let Err(error) = self.world.evaluate(Some(frame), &calls.join(";\n")).await
+    {
+      tracing::debug!(%error, "a new document did not take the annotation state");
     }
   }
 
-  fn contexts_except(&self, session_id: Option<&str>, context_id: i64) -> Vec<(Option<String>, i64)> {
-    self
-      .trusted_contexts
-      .keys()
-      .filter(|(sid, ctx)| !(sid.as_deref() == session_id && *ctx == context_id))
-      .cloned()
-      .collect()
-  }
-
-  async fn handle_cdp_event(&mut self, event: &serde_json::Value) {
-    let event_sid = event.get("sessionId").and_then(serde_json::Value::as_str);
-    if !self.owns_session(event_sid) {
-      return;
-    }
-    let method = event.get("method").and_then(serde_json::Value::as_str).unwrap_or("");
-    let Some(params) = event.get("params") else {
-      return;
-    };
-
-    match method {
-      "Runtime.executionContextCreated" => {
-        if let Ok(ev) = ExecutionContextCreatedEvent::deserialize(params)
-          && ev.context.name == self.world
-        {
-          let frame_id = ev.context.aux_data.and_then(|aux| aux.frame_id).unwrap_or_default();
-          self
-            .trusted_contexts
-            .insert((event_sid.map(str::to_owned), ev.context.id), frame_id.clone());
-          self.overlay.register_world(event_sid, &frame_id, ev.context.id);
-        }
-      },
-      "Runtime.executionContextDestroyed" => {
-        if let Ok(ev) = ExecutionContextDestroyedEvent::deserialize(params) {
-          self
-            .trusted_contexts
-            .remove(&(event_sid.map(str::to_owned), ev.execution_context_id));
-          self.overlay.forget_context(event_sid, ev.execution_context_id);
-        }
-      },
-      "Runtime.executionContextsCleared" => {
-        self.trusted_contexts.retain(|(sid, _), _| sid.as_deref() != event_sid);
-        self.overlay.clear_worlds_of_session(event_sid);
-      },
-      "Runtime.bindingCalled" => {
-        if let Ok(ev) = BindingCalledEvent::deserialize(params)
-          && ev.name == ANNOTATE_BINDING
-        {
-          self.handle_binding_called(event_sid, ev).await;
-        }
-      },
-      _ => {},
-    }
-  }
-
-  async fn handle_binding_called(&mut self, event_sid: Option<&str>, ev: BindingCalledEvent) {
-    let Ok(payload) = authenticate_binding_payload(
-      &self.trusted_contexts,
-      &self.nonce,
-      event_sid,
-      ev.execution_context_id,
-      &ev.payload,
-    ) else {
-      // Another client's HUD on this page calls a binding of the same name.
-      tracing::debug!(
-        session_id = ?event_sid,
-        ctx_id = ev.execution_context_id,
-        "rejected unauthenticated annotation binding call"
-      );
-      return;
-    };
-
-    let event_type = payload
-      .get("type")
-      .and_then(serde_json::Value::as_str)
-      .unwrap_or("")
-      .to_owned();
-    let ctx_id = ev.execution_context_id;
-    let frame_id = self
-      .trusted_contexts
-      .get(&(event_sid.map(str::to_owned), ctx_id))
-      .cloned()
-      .filter(|id| !id.is_empty());
-
-    match event_type.as_str() {
-      "hud_mounted" => {
-        register_host_backend_node_id(&self.page, &self.overlay, event_sid, ctx_id).await;
-        self.restore_mounted(event_sid, ctx_id).await;
-      },
-      "pin_dropped" => {
-        if let Some(mut pin) = decode_payload::<RawPinEvent>(&event_type, payload) {
-          pin.session_id = event_sid.map(str::to_owned);
-          pin.execution_context_id = ctx_id;
-          pin.frame_id = frame_id;
-          let _ = self.event_tx.send(HudEvent::PinDropped(Box::new(pin)));
-        }
-      },
-      "pin_updated" => {
-        if let Some(update) = decode_payload::<RawPinUpdate>(&event_type, payload) {
-          let _ = self.event_tx.send(HudEvent::PinUpdated(update));
-        }
-      },
-      "pin_deleted" => {
-        if let Some(pin_id) = payload.get("pinId").and_then(serde_json::Value::as_str) {
-          let _ = self.event_tx.send(HudEvent::PinDeleted {
-            pin_id: pin_id.to_owned(),
-          });
-        }
-      },
-      "batch_submit" => {
-        if let Some(mut batch) = decode_payload::<RawBatchSubmit>(&event_type, payload) {
-          for pin in &mut batch.pins {
-            pin.session_id = event_sid.map(str::to_owned);
-            pin.execution_context_id = ctx_id;
-            pin.frame_id.clone_from(&frame_id);
-          }
-          let _ = self.event_tx.send(HudEvent::BatchSubmitted(batch));
-        }
-      },
-      "batch_cancel" => {
-        let _ = self.event_tx.send(HudEvent::BatchCancelled);
-      },
-      _ => self.handle_dock_event(event_sid, ctx_id, &event_type, payload).await,
-    }
-  }
-
-  /// Events about the dock itself rather than an unsent pin.
-  async fn handle_dock_event(
-    &mut self,
-    event_sid: Option<&str>,
-    ctx_id: i64,
-    event_type: &str,
-    payload: serde_json::Value,
-  ) {
-    match event_type {
-      "hud_toggle" => {
-        let active = payload
-          .get("active")
-          .and_then(serde_json::Value::as_bool)
-          .unwrap_or(false);
-        self.mode = if active { HudMode::Enable } else { HudMode::Idle };
-        self.overlay.set_active(active);
-        self
-          .eval_in_contexts(self.contexts_except(event_sid, ctx_id), &self.set_mode_expr())
-          .await;
-        let _ = self.event_tx.send(HudEvent::HudToggled { active });
-      },
-      "hint_seen" => {
-        if let Some(marker) = hint_marker() {
-          let written = marker
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&marker, []));
-          if let Err(err) = written {
-            tracing::debug!(%err, "cannot remember that the annotation hint was seen");
-          }
-        }
-      },
-      "freeze_toggle" => {
-        let frozen = payload
-          .get("frozen")
-          .and_then(serde_json::Value::as_bool)
-          .unwrap_or(false);
-        let _ = self.event_tx.send(HudEvent::FreezeToggled { frozen });
-      },
-      "hud_suspended" => {
-        let _ = self.event_tx.send(HudEvent::Suspended);
-      },
-      "reply" => {
-        if let Some(reply) = decode_payload::<RawReply>(event_type, payload) {
-          let _ = self.event_tx.send(HudEvent::Replied(reply));
-        }
-      },
-      "tool_changed" => {
-        if let Some(tool) = payload.get("tool").and_then(serde_json::Value::as_str) {
-          tool.clone_into(&mut self.tool);
-          self
-            .eval_in_contexts(
-              self.contexts_except(event_sid, ctx_id),
-              &ctrl_call("setTool", &[tool.into()]),
-            )
-            .await;
-        }
-      },
-      "tamper_detected" => {
-        let reason = payload
-          .get("reason")
-          .and_then(serde_json::Value::as_str)
-          .unwrap_or("unknown")
-          .to_owned();
-        let _ = self.event_tx.send(HudEvent::TamperDetected { reason });
-      },
-      other => tracing::debug!(event = %other, "ignoring unknown annotation HUD event"),
-    }
-  }
-
-  fn owns_session(&self, sid: Option<&str>) -> bool {
-    if sid == self.page.primary_session_id() {
-      return true;
-    }
-    self
-      .page
-      .active_renderer_pages()
-      .iter()
-      .any(|r| r.primary_session_id() == sid)
-  }
-
-  async fn eval_in_all_worlds(&self, expression: &str) {
-    self
-      .eval_in_contexts(self.trusted_contexts.keys().cloned().collect(), expression)
-      .await;
-  }
-
-  async fn eval_in_contexts(&self, targets: Vec<(Option<String>, i64)>, expression: &str) {
-    let transport = self.page.transport();
-    let futs = targets.into_iter().map(|(sid, ctx_id)| async move {
-      let _ = transport
-        .send(
-          sid.as_deref(),
-          &Evaluate {
-            expression,
-            context_id: Some(ctx_id),
-            return_by_value: Some(true),
-            await_promise: Some(false),
-            user_gesture: None,
-            silent: Some(true),
-          },
-        )
-        .await;
-    });
-    futures::future::join_all(futs).await;
-  }
-
-  async fn teardown(&mut self) {
+  async fn teardown(&self) {
     self.overlay.set_active(false);
-    self
-      .eval_in_all_worlds("globalThis.__fdAnnotateCtrl && globalThis.__fdAnnotateCtrl.destroy()")
-      .await;
-    let overlay: Arc<dyn PageOverlay> = Arc::clone(&self.overlay) as Arc<dyn PageOverlay>;
-    self.page.shared.extensions().remove_overlay(&overlay);
-
-    let transport = self.page.transport();
-    for (sid, script_id) in self.installed_scripts.drain(..) {
-      let _ = transport
-        .send(
-          sid.as_deref(),
-          &RemoveScriptToEvaluateOnNewDocument { identifier: &script_id },
-        )
-        .await;
-    }
-    for sid in self.installed_bindings.drain(..) {
-      let _ = transport
-        .send(sid.as_deref(), &RemoveBinding { name: ANNOTATE_BINDING })
-        .await;
-    }
-    self.trusted_contexts.clear();
+    self.world.uninstall(self.script).await;
+    self.call("destroy", &[], None).await;
   }
-}
-
-/// Authenticate a `Runtime.bindingCalled` payload against BOTH our tracked
-/// isolated-world execution context map AND our per-session capability nonce.
-fn authenticate_binding_payload(
-  trusted_contexts: &FxHashMap<(Option<String>, i64), String>,
-  expected_nonce: &str,
-  event_sid: Option<&str>,
-  execution_context_id: i64,
-  raw_payload: &str,
-) -> std::result::Result<serde_json::Value, &'static str> {
-  let key = (event_sid.map(str::to_owned), execution_context_id);
-  if !trusted_contexts.contains_key(&key) {
-    return Err("untrusted execution context");
-  }
-  let parsed: serde_json::Value = serde_json::from_str(raw_payload).map_err(|_| "invalid json payload")?;
-  let got_nonce = parsed
-    .get("nonce")
-    .and_then(serde_json::Value::as_str)
-    .ok_or("missing nonce")?;
-  if !constant_time_eq(expected_nonce.as_bytes(), got_nonce.as_bytes()) {
-    return Err("nonce mismatch");
-  }
-  Ok(parsed)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -878,91 +447,31 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
   diff == 0
 }
 
-/// Look up the HUD host element in `(session_id, context_id)` and register its
-/// `backendNodeId` on `page` so AX tree snapshots unconditionally strip it.
-async fn register_host_backend_node_id(
-  page: &CdpPage,
-  overlay: &HudOverlay,
-  session_id: Option<&str>,
-  context_id: i64,
-) {
-  let transport = page.transport();
-  let eval = transport
-    .send(
-      session_id,
-      &Evaluate {
-        expression: "globalThis.__fdAnnotateCtrl ? globalThis.__fdAnnotateCtrl.getHostElement() : null",
-        context_id: Some(context_id),
-        return_by_value: Some(false),
-        await_promise: Some(false),
-        user_gesture: None,
-        silent: Some(true),
-      },
-    )
-    .await;
-  let Ok(eval) = eval else {
-    return;
+/// The element the person picked for a pin. The HUD holds a reference to it, which stays right
+/// after they walked to a parent, scrolled, or the note composer covered the point.
+pub(crate) async fn resolve_pin(page: &Arc<Page>, pin: &RawPinEvent) -> Result<Option<PinNode>> {
+  let world = PrivateWorld::of(page).await?;
+  let Some(node) = hold_picked(&world, pin, 0).await? else {
+    return Ok(None);
   };
-  let Some(object_id) = eval.result.object_id else {
-    return;
+  // The HUD cannot see past a closed shadow root.
+  let node = if pin.client_x.is_finite() && pin.client_y.is_finite() {
+    world.pierce(node, (pin.client_x, pin.client_y)).await?
+  } else {
+    node
   };
-
-  let described = transport
-    .send(
-      session_id,
-      &DescribeNode {
-        object_id: Some(&object_id),
-        ..Default::default()
-      },
-    )
-    .await;
-  let _ = transport
-    .send(session_id, &ReleaseObject { object_id: &object_id })
-    .await;
-
-  if let Ok(resp) = described
-    && resp.node.backend_node_id > 0
-  {
-    overlay.register_host(resp.node.backend_node_id);
-  }
+  Ok(Some(PinNode::new(&world, node).await))
 }
 
-/// Resolve a dropped pin to the element the human picked.
-///
-/// The HUD holds a reference to it, which stays right after the person walked to a
-/// parent, scrolled, or the note composer covered the point. Hit testing only refines
-/// that when the HUD could not see past a closed shadow root.
-pub(crate) async fn resolve_pin_backend_node_id(page: &CdpPage, pin: &RawPinEvent) -> Result<Option<PickedNode>> {
-  let start_page = page_for_pin_session(page, pin.session_id.as_deref());
-  let picked = resolve_via_pin_target(page, &start_page, pin, 0).await?;
-
-  let hit_test = match &picked {
-    None => true,
-    Some(PickedNode { closed_shadow, .. }) => *closed_shadow,
-  };
-  // Hit testing takes top-document coordinates; a child frame reports its own.
-  if hit_test
-    && pin.is_top_frame
-    && pin.client_x.is_finite()
-    && pin.client_y.is_finite()
-    && let Some(resolved) = resolve_via_location(&start_page, pin.client_x, pin.client_y).await?
-  {
-    return Ok(Some(PickedNode {
-      node: resolved,
-      closed_shadow: false,
-      rect_offset: (0.0, 0.0),
-    }));
-  }
-  Ok(picked)
-}
-
-/// Resolve the further elements a pin is about, in the order they were picked.
-pub(crate) async fn resolve_related_nodes(page: &CdpPage, pin: &RawPinEvent) -> Vec<ResolvedPinNode> {
-  let start_page = page_for_pin_session(page, pin.session_id.as_deref());
+/// The further elements a pin is about, in the order they were picked.
+pub(crate) async fn resolve_related(page: &Arc<Page>, pin: &RawPinEvent) -> Vec<PinNode> {
   let mut nodes = Vec::new();
+  let Ok(world) = PrivateWorld::of(page).await else {
+    return nodes;
+  };
   for index in 1..=pin.related_count.min(super::hub::MAX_RELATED) {
-    match resolve_via_pin_target(page, &start_page, pin, index).await {
-      Ok(Some(picked)) => nodes.push(picked.node),
+    match hold_picked(&world, pin, index).await {
+      Ok(Some(node)) => nodes.push(PinNode::new(&world, node).await),
       Ok(None) => {},
       Err(err) => tracing::debug!(%err, pin_id = %pin.pin_id, index, "related element did not resolve"),
     }
@@ -970,87 +479,13 @@ pub(crate) async fn resolve_related_nodes(page: &CdpPage, pin: &RawPinEvent) -> 
   nodes
 }
 
-pub(crate) struct PickedNode {
-  pub node: ResolvedPinNode,
-  closed_shadow: bool,
-  /// Position of the pin's frame in the page's viewport, which its rect is relative to.
-  pub rect_offset: (f64, f64),
-}
-
-async fn resolve_via_pin_target(
-  main_page: &CdpPage,
-  target_page: &CdpPage,
-  pin: &RawPinEvent,
-  index: usize,
-) -> Result<Option<PickedNode>> {
-  if pin.execution_context_id == 0 {
-    return Ok(None);
-  }
-  let expr = ctrl_call("takePinTarget", &[pin.pin_id.as_str().into(), index.into()]);
-  let eval = target_page
-    .send_cdp(&Evaluate {
-      expression: &expr,
-      context_id: Some(pin.execution_context_id),
-      return_by_value: Some(false),
-      await_promise: Some(false),
-      user_gesture: None,
-      silent: Some(true),
-    })
-    .await?;
-
-  let Some(object_id) = eval.result.object_id else {
-    return Ok(None);
-  };
-
-  let described = target_page
-    .send_cdp(&DescribeNode {
-      object_id: Some(&object_id),
-      ..Default::default()
-    })
-    .await;
-  let _ = target_page.send_cdp(&ReleaseObject { object_id: &object_id }).await;
-
-  let node = described?.node;
-  if node.backend_node_id <= 0 {
-    return Ok(None);
-  }
-  let chain = match pin.frame_id.as_deref() {
-    Some(frame_id) if !pin.is_top_frame => frame_chain(main_page, frame_id).await,
-    _ => None,
-  };
-  let (frame_path, rect_offset, frame_offset) = chain.map_or((Vec::new(), (0.0, 0.0), (0.0, 0.0)), |chain| {
-    (chain.path, chain.offset, chain.session_offset)
-  });
-  Ok(Some(PickedNode {
-    rect_offset,
-    closed_shadow: node
-      .shadow_roots
-      .iter()
-      .any(|root| root.shadow_root_type.as_deref() == Some("closed")),
-    node: ResolvedPinNode {
-      page: target_page.clone(),
-      backend_node_id: node.backend_node_id,
-      frame_id: pin.frame_id.clone(),
-      frame_path,
-      frame_offset,
-    },
-  }))
-}
-
-async fn collect_session_frame_ids(target_page: &CdpPage) -> Vec<String> {
-  let mut ids = vec![target_page.main_frame_id_or_target().to_owned()];
-  if let Ok(frames) = target_page.get_frame_tree().await {
-    for f in frames {
-      if !f.frame_id.is_empty() && !ids.contains(&f.frame_id) {
-        ids.push(f.frame_id);
-      }
-    }
-  }
-  ids
+async fn hold_picked(world: &PrivateWorld, pin: &RawPinEvent, index: usize) -> Result<Option<PrivateNode>> {
+  let picked = ctrl_call("takePinTarget", &[pin.pin_id.as_str().into(), index.into()]);
+  world.hold(pin.frame_id.as_deref(), &picked).await
 }
 
 /// Build a call on the frame's HUD controller, a no-op where none is mounted.
-fn ctrl_call(method: &str, args: &[serde_json::Value]) -> String {
+pub(crate) fn ctrl_call(method: &str, args: &[serde_json::Value]) -> String {
   let args = args.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
   format!("globalThis.__fdAnnotateCtrl ? globalThis.__fdAnnotateCtrl.{method}({args}) : null")
 }
@@ -1059,6 +494,142 @@ fn decode_payload<T: serde::de::DeserializeOwned>(event_type: &str, payload: ser
   serde_json::from_value(payload)
     .map_err(|err| tracing::warn!(%err, event = %event_type, "malformed annotation HUD event"))
     .ok()
+}
+
+/// What concerns the dock in every frame rather than a pin.
+pub(crate) enum DockEvent {
+  Mounted,
+  Toggled { active: bool },
+  ToolChanged(String),
+  HintSeen,
+}
+
+/// Read a message of the HUD of `frame`. The nonce tells it from one the page made up, where the
+/// browser has no world of our own to offer.
+pub(crate) fn read_hud_event(
+  message: &str,
+  nonce: &str,
+  frame: &str,
+) -> std::result::Result<(Option<HudEvent>, Option<DockEvent>), &'static str> {
+  let payload: serde_json::Value = serde_json::from_str(message).map_err(|_| "invalid json payload")?;
+  let said = payload
+    .get("nonce")
+    .and_then(serde_json::Value::as_str)
+    .ok_or("missing nonce")?;
+  if !constant_time_eq(nonce.as_bytes(), said.as_bytes()) {
+    return Err("nonce mismatch");
+  }
+  let event_type = payload
+    .get("type")
+    .and_then(serde_json::Value::as_str)
+    .unwrap_or_default()
+    .to_owned();
+  let payload = match pin_event(&event_type, payload, frame) {
+    Ok(event) => return Ok((event, None)),
+    Err(payload) => payload,
+  };
+  let dock = match event_type.as_str() {
+    "hud_mounted" => Some(DockEvent::Mounted),
+    "hud_toggle" => Some(DockEvent::Toggled {
+      active: payload["active"].as_bool().unwrap_or(false),
+    }),
+    "tool_changed" => payload["tool"]
+      .as_str()
+      .map(|tool| DockEvent::ToolChanged(tool.to_owned())),
+    "hint_seen" => Some(DockEvent::HintSeen),
+    _ => None,
+  };
+  Ok((None, dock))
+}
+
+/// What a HUD says that does not concern the dock, or the payload back when it does.
+fn pin_event(
+  event_type: &str,
+  payload: serde_json::Value,
+  frame: &str,
+) -> std::result::Result<Option<HudEvent>, serde_json::Value> {
+  let place = |pin: &mut RawPinEvent| {
+    pin.frame_id = Some(frame.to_owned());
+  };
+  let text = |key: &str| payload.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
+  Ok(match event_type {
+    "pin_dropped" => decode_payload::<RawPinEvent>(event_type, payload).map(|mut pin| {
+      place(&mut pin);
+      HudEvent::PinDropped(Box::new(pin))
+    }),
+    "pin_updated" => decode_payload(event_type, payload).map(HudEvent::PinUpdated),
+    "pin_deleted" => text("pinId").map(|pin_id| HudEvent::PinDeleted { pin_id }),
+    "batch_submit" => decode_payload::<RawBatchSubmit>(event_type, payload).map(|mut batch| {
+      batch.pins.iter_mut().for_each(place);
+      HudEvent::BatchSubmitted(batch)
+    }),
+    "batch_cancel" => Some(HudEvent::BatchCancelled),
+    "freeze_toggle" => Some(HudEvent::FreezeToggled {
+      frozen: payload["frozen"].as_bool().unwrap_or(false),
+    }),
+    "hud_suspended" => Some(HudEvent::Suspended),
+    "reply" => decode_payload(event_type, payload).map(HudEvent::Replied),
+    "tamper_detected" => Some(HudEvent::TamperDetected {
+      reason: text("reason").unwrap_or_else(|| "unknown".to_owned()),
+    }),
+    _ => return Err(payload),
+  })
+}
+
+pub(crate) fn remember_hint_seen() {
+  if let Some(marker) = hint_marker() {
+    let written = marker
+      .parent()
+      .map_or(Ok(()), std::fs::create_dir_all)
+      .and_then(|()| std::fs::write(&marker, []));
+    if let Err(err) = written {
+      tracing::debug!(%err, "cannot remember that the annotation hint was seen");
+    }
+  }
+}
+
+/// The HUD of one page, as its documents are to start it.
+pub(crate) struct HudBootstrap {
+  tag_name: String,
+  nonce: String,
+  mode: HudMode,
+  prompt: Option<String>,
+  since: u64,
+}
+
+impl HudBootstrap {
+  pub(crate) fn new(mode: HudMode, prompt: Option<String>) -> Result<Self> {
+    Ok(Self {
+      tag_name: generate_tag_name()?,
+      nonce: generate_nonce()?,
+      mode,
+      prompt,
+      since: super::now_ms(),
+    })
+  }
+
+  pub(crate) fn nonce(&self) -> &str {
+    &self.nonce
+  }
+
+  pub(crate) const fn mode(&self) -> HudMode {
+    self.mode
+  }
+
+  pub(crate) fn prompt(&self) -> Option<&str> {
+    self.prompt.as_deref()
+  }
+
+  pub(crate) fn script(&self) -> Result<String> {
+    build_bootstrap_script(&BootstrapConfig {
+      tag_name: &self.tag_name,
+      nonce: &self.nonce,
+      mode: self.mode.as_str(),
+      prompt: self.prompt.as_deref(),
+      show_hint: !hint_marker().is_some_and(|path| path.exists()),
+      since: self.since,
+    })
+  }
 }
 
 /// What a mounting HUD is told.
@@ -1132,22 +703,15 @@ mod tests {
   }
 
   #[test]
-  fn authenticate_binding_requires_both_trusted_context_and_nonce() {
-    let mut trusted = FxHashMap::default();
-    trusted.insert((Some("sid-1".to_owned()), 7), "frame-1".to_owned());
-
-    let valid_payload = r#"{"nonce":"abcd1234","type":"pin_dropped"}"#;
-    assert!(authenticate_binding_payload(&trusted, "abcd1234", Some("sid-1"), 7, valid_payload).is_ok());
-
-    // Wrong execution context ID (e.g., Main World spoof attempt).
-    assert!(authenticate_binding_payload(&trusted, "abcd1234", Some("sid-1"), 99, valid_payload).is_err());
-
-    // Wrong session ID.
-    assert!(authenticate_binding_payload(&trusted, "abcd1234", Some("sid-2"), 7, valid_payload).is_err());
-
-    // Wrong nonce.
-    let bad_nonce = r#"{"nonce":"deadbeef","type":"pin_dropped"}"#;
-    assert!(authenticate_binding_payload(&trusted, "abcd1234", Some("sid-1"), 7, bad_nonce).is_err());
+  fn a_message_without_the_nonce_is_refused() {
+    let pin = |nonce: &str| format!(r#"{{"nonce":"{nonce}","type":"pin_deleted","pinId":"a"}}"#);
+    let (event, dock) = read_hud_event(&pin("abcd1234"), "abcd1234", "frame-1").expect("ours");
+    assert!(matches!(event, Some(HudEvent::PinDeleted { .. })) && dock.is_none());
+    assert_eq!(
+      read_hud_event(&pin("deadbeef"), "abcd1234", "frame-1").err(),
+      Some("nonce mismatch")
+    );
+    assert_eq!(read_hud_event("{}", "abcd1234", "frame-1").err(), Some("missing nonce"));
   }
 
   #[test]

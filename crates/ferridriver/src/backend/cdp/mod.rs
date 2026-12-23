@@ -22,6 +22,7 @@ mod page_listeners;
 mod page_navigation;
 mod paused;
 pub mod pipe;
+mod private_world;
 pub(crate) mod recording;
 mod recycle;
 pub use recycle::RetireHints;
@@ -290,7 +291,7 @@ pub struct CdpBrowser {
   /// Read off the product string rather than a launch flag: the connect
   /// and discover paths never saw one, and the browser on the other end
   /// of a discover command is the only thing that knows how it started.
-  headful: bool,
+  pub(crate) headful: bool,
   /// Skip intrusive default overrides (media emulation, download behavior) on
   /// the existing default context while keeping focus emulation enabled.
   default_overrides: DefaultOverrides,
@@ -926,7 +927,7 @@ pub struct CdpPageInner {
   last_media_params: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
   /// Whether the browser draws real window chrome (see
   /// [`CdpBrowser::headful`]).
-  headful: bool,
+  pub(crate) headful: bool,
   no_defaults: bool,
   flavor: CdpFlavor,
   /// The browser window this page's target lives in, resolved on first

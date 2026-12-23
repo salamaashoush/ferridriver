@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use ferridriver::backend::AnyPage;
 use ferridriver::error::Result;
 use ferridriver::events::{EventCallback, ListenerId, PageEvent};
 use ferridriver::locator::Locator;
@@ -22,7 +23,6 @@ use ferridriver::page::Page;
 
 use super::composite;
 use super::location::DOM_LIB_JS;
-use super::require_cdp_page;
 use super::resolver::{BACKDROP_LIB_JS, aria_role, compute_wcag_contrast_ratio, parse_css_color};
 use super::types::{
   Annotation, AnnotationBatch, AnnotationIntent, AnnotationKind, EditCheck, ElementBaseline, GeometryDelta,
@@ -221,6 +221,25 @@ const INSPECT_ELEMENT_JS: &str = r"
   const clippedX = el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1 && (ox === 'hidden' || ox === 'clip');
   const clippedY = el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 1 && (oy === 'hidden' || oy === 'clip');
 
+  // Content laid out past the element's box and over what is beside it. What is positioned is
+  // meant to float over things: menus, badges, tooltips.
+  const boxes = (node) => [node, parentElementOf(node)].filter(Boolean)
+    .flatMap((n) => [n.previousElementSibling, n.nextElementSibling]).filter(Boolean)
+    .map((n) => n.getBoundingClientRect());
+  const beside = boxes(el);
+  const spills = oy !== 'hidden' && oy !== 'clip' && oy !== 'auto' && oy !== 'scroll'
+    && [...el.querySelectorAll('*')].slice(0, 400).some((node) => {
+      const b = node.getBoundingClientRect();
+      if (b.width < 1 || b.height < 1) return false;
+      if (b.bottom <= r.bottom + 4 && b.right <= r.right + 4 && b.top >= r.top - 4 && b.left >= r.left - 4) return false;
+      for (let n = node; n && n !== el; n = parentElementOf(n)) {
+        const s = getComputedStyle(n);
+        if (s.position === 'absolute' || s.position === 'fixed' || s.visibility === 'hidden' || s.opacity === '0') return false;
+      }
+      return beside.some((o) => Math.min(b.right, o.right) - Math.max(b.left, o.left) > 4
+        && Math.min(b.bottom, o.bottom) - Math.max(b.top, o.top) > 4);
+    });
+
   const parent = parentElementOf(el);
   const pr = parent ? parent.getBoundingClientRect() : { x: 0, y: 0 };
   // The colors of a container say nothing about the text its descendants render.
@@ -244,7 +263,7 @@ const INSPECT_ELEMENT_JS: &str = r"
     style: hash(styled.map((p) => cs.getPropertyValue(p)).join('\u0001') + longText),
     edited,
     computed,
-    clipped: clippedX || clippedY,
+    layout: [(clippedX || clippedY) && 'element_clipped', spills && 'content_spills'].filter(Boolean),
     hovered: el.matches(':hover'),
     docHorizontalOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
     fgColor: ownText ? cs.color : null,
@@ -317,7 +336,8 @@ struct ElementInspection {
   /// Current value of each edited property, in the order asked. For `text`, the element's own
   /// text and all of its text.
   edited: Vec<(String, String)>,
-  clipped: bool,
+  /// What is wrong with how its content fits it.
+  layout: Vec<GuardrailKind>,
   hovered: bool,
   doc_horizontal_overflow: bool,
   /// Text color, when the element renders text of its own.
@@ -342,12 +362,12 @@ impl ElementInspection {
     );
     [
       (self.doc_horizontal_overflow, GuardrailKind::HorizontalOverflow),
-      (self.clipped, GuardrailKind::ElementClipped),
       (!self.rect.is_non_empty(), GuardrailKind::ZeroSize),
       (contrast_failed, GuardrailKind::ContrastFailed),
     ]
     .into_iter()
     .filter_map(|(tripped, kind)| tripped.then_some(kind))
+    .chain(self.layout.iter().copied())
     .collect()
   }
 }
@@ -1790,16 +1810,26 @@ pub(crate) fn is_ignorable_favicon_error(text: &str, location_url: &str) -> bool
 /// Load the page at a phone's width and report whether the document overflows, then restore the
 /// page's own viewport and scale factor.
 async fn check_mobile_overflow(page: &Arc<Page>) -> Result<bool> {
-  let cdp = require_cdp_page(page)?;
-  cdp
-    .override_viewport_briefly(MOBILE_VIEWPORT_WIDTH, MOBILE_VIEWPORT_HEIGHT)
-    .await?;
+  let own = page.viewport_size();
+  if let AnyPage::Cdp(cdp) = page.inner() {
+    cdp
+      .override_viewport_briefly(MOBILE_VIEWPORT_WIDTH, MOBILE_VIEWPORT_HEIGHT)
+      .await?;
+  } else {
+    page
+      .set_viewport_size(MOBILE_VIEWPORT_WIDTH, MOBILE_VIEWPORT_HEIGHT)
+      .await?;
+  }
   let overflow = async {
     wait_one_frame(page).await?;
     page.eval::<bool>(CHECK_DOC_OVERFLOW_JS).await
   }
   .await;
-  cdp.restore_viewport_override().await?;
+  if let AnyPage::Cdp(cdp) = page.inner() {
+    cdp.restore_viewport_override().await?;
+  } else if let Some((width, height)) = own {
+    page.set_viewport_size(width, height).await?;
+  }
   wait_one_frame(page).await?;
   overflow
 }
@@ -1843,6 +1873,7 @@ fn build_guardrails(
     issues.push(match kind {
       GuardrailKind::HorizontalOverflow => "Document horizontal overflow detected".to_string(),
       GuardrailKind::ElementClipped => "Element content is clipped (scroll size exceeds client box)".to_string(),
+      GuardrailKind::ContentSpills => "Content spills out of the element over what is beside it".to_string(),
       GuardrailKind::ZeroSize => "Element rendered with zero width or height".to_string(),
       GuardrailKind::ContrastFailed => match contrast_ratio {
         Some(ratio) => format!("WCAG contrast ratio {ratio:.2}:1 below AA threshold"),
@@ -1866,6 +1897,7 @@ fn build_guardrails(
   GuardrailReport {
     horizontal_overflow: tripped.contains(&GuardrailKind::HorizontalOverflow),
     element_clipped: tripped.contains(&GuardrailKind::ElementClipped),
+    content_spills: tripped.contains(&GuardrailKind::ContentSpills),
     zero_size: tripped.contains(&GuardrailKind::ZeroSize),
     contrast_ratio,
     contrast_failed: tripped.contains(&GuardrailKind::ContrastFailed),
@@ -1886,6 +1918,7 @@ fn build_batch_guardrails(
   let trips = |report: &GuardrailReport, kind: GuardrailKind| match kind {
     GuardrailKind::HorizontalOverflow => report.horizontal_overflow,
     GuardrailKind::ElementClipped => report.element_clipped,
+    GuardrailKind::ContentSpills => report.content_spills,
     GuardrailKind::ZeroSize => report.zero_size,
     GuardrailKind::ContrastFailed => report.contrast_failed,
   };
@@ -1894,6 +1927,7 @@ fn build_batch_guardrails(
   for kind in [
     GuardrailKind::HorizontalOverflow,
     GuardrailKind::ElementClipped,
+    GuardrailKind::ContentSpills,
     GuardrailKind::ZeroSize,
     GuardrailKind::ContrastFailed,
   ] {

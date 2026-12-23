@@ -172,6 +172,7 @@ pub fn attach_listeners(
   let routes = Arc::clone(&page.routes);
   let frame_contexts = Arc::clone(&page.frame_contexts);
   let utility_contexts = Arc::clone(&page.utility_contexts);
+  let private_world = Arc::clone(&page.private_world);
   let websockets = Arc::clone(&page.websockets);
   let emitter_frame = emitter.clone();
   let _ = dialog_manager.register_emitter_bridge(emitter.clone());
@@ -195,6 +196,7 @@ pub fn attach_listeners(
     routes,
     frame_contexts,
     utility_contexts,
+    private_world,
     websockets,
     workers: Arc::clone(&page.workers),
     console_log: Arc::clone(&page.console_log),
@@ -337,6 +339,9 @@ async fn handle_provisional_target_created(params: &Value, page: &WebKitPage, pr
     "Page.createUserWorld",
     json!({ "name": super::page::UTILITY_WORLD_NAME }),
   ));
+  if let Some(world) = page.private_world.get() {
+    setup_cmds.push(("Page.createUserWorld", json!({ "name": world.name })));
+  }
   let bootstrap = page.bootstrap_source().await;
   setup_cmds.push(("Page.setBootstrapScript", json!({ "source": bootstrap })));
   if page.binding_channel_active() {
@@ -440,6 +445,7 @@ struct TargetListenerCtx {
   routes: Routes,
   frame_contexts: FrameContexts,
   utility_contexts: FrameContexts,
+  private_world: Arc<super::page::private_world::OpenWorld>,
   websockets: WebSockets,
   workers: super::worker::Workers,
   /// Sinks for captured events. Swapped in by
@@ -675,6 +681,7 @@ async fn dispatch_target_event(ctx: &TargetListenerCtx, env: super::protocol::En
         ctx.engine_injected.context_created(context);
       }
       handle_exec_context_created(&env.params, &ctx.frame_contexts, &ctx.utility_contexts).await;
+      ctx.private_world.context_created(&env.params, &ctx.target());
     },
     Some("Page.frameAttached") => {
       handle_frame_attached(&env.params, &ctx.emitter_frame);

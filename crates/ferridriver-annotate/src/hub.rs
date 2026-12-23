@@ -2,11 +2,11 @@
 //! provenance resolver pool (`ResolverPool`).
 //!
 //! Decouples the annotation lifecycle from any specific UI surface so that:
-//! - the local isolated-world HUD (Mode B),
+//! - the local in-page HUD (Mode B),
 //! - remote canvas / `WebRTC` / Wayland viewers, and
 //! - direct Rust / MCP / SDK callers
 //!
-//! all share the exact same staged pin state, pure-CDP hit-testing, 3-tier
+//! all share the exact same staged pin state, hit-testing, 3-tier
 //! provenance resolution, Rust PNG compositor, batch store, and live event fanout.
 
 use std::path::{Path, PathBuf};
@@ -16,23 +16,21 @@ use std::sync::{Arc, OnceLock, RwLock, Weak};
 use rustc_hash::FxHashMap;
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 
-use ferridriver_cdp_proto::dom::ResolveNode;
-use ferridriver_cdp_proto::runtime::ReleaseObject;
-
 use ferridriver::backend::AnyPage;
-use ferridriver::backend::cdp::CdpPage;
 use ferridriver::cdp_session::CdpSession;
 use ferridriver::error::{FerriError, Result};
 use ferridriver::page::Page;
+use ferridriver::private_world::{PrivateNode, PrivateWorld};
 
-use super::bridge::{RawBatchSubmit, RawPinEvent, RawPinUpdate, resolve_pin_backend_node_id, resolve_related_nodes};
+use super::bridge::{RawBatchSubmit, RawPinEvent, RawPinUpdate, resolve_pin, resolve_related};
 use super::freeze::Freezer;
 use super::location::{
-  ResolvedPinNode, fetch_border_box, harvest_pin_target_with_classes, harvest_region_children, offset_rect,
-  page_for_pin_session, probe_exception, resolve_via_location,
+  PinNode, fetch_border_box, harvest_pin_target_with_classes, harvest_region_children, offset_rect, resolve_point,
 };
 use super::persist::DraftPin;
-use super::resolver::{ProvenanceResolver, ResolvedElementProvenance, collect_causal_context};
+use super::resolver::{
+  LayoutFacts, PageSourceMaps, ProvenanceResolver, ResolvedElementProvenance, collect_causal_context,
+};
 use super::store::{AnnotationStore, PinReply};
 use super::types::{
   AnnotateOptions, Annotation, AnnotationBatch, AnnotationBatchState, AnnotationHubEvent, AnnotationKind,
@@ -42,7 +40,7 @@ use super::types::{
 use super::verify::capture_pin_baseline;
 use super::{
   BatchNotifyFn, Feedback, build_preview_label, capture_error_baselines, composite, format_pin_delta_summary, now_ms,
-  query_viewport_metrics, raw_pin_to_target, require_cdp_page, synthesize_interactive_locator,
+  query_viewport_metrics, raw_pin_to_target, require_support, synthesize_interactive_locator,
 };
 
 /// Pins one page can hold unsubmitted. Each keeps a full screenshot in memory.
@@ -71,6 +69,8 @@ pub(crate) const EVENT_BROADCAST_CAPACITY: usize = 64;
 /// supporting both the main page and out-of-process iframe (`OOPIF`) targets.
 pub(crate) struct ResolverPool {
   resolvers: FxHashMap<Option<String>, ProvenanceResolver>,
+  /// For browsers whose scripts are read through the page instead.
+  page_maps: Option<PageSourceMaps>,
   workspace_root: Option<PathBuf>,
 }
 
@@ -79,6 +79,7 @@ impl ResolverPool {
   pub(crate) fn new(workspace_root: Option<PathBuf>) -> Self {
     Self {
       resolvers: FxHashMap::default(),
+      page_maps: None,
       workspace_root,
     }
   }
@@ -95,15 +96,33 @@ impl ResolverPool {
   /// falling back gracefully to the main page's resolver).
   pub(crate) async fn resolve_for_node(
     &mut self,
-    main_page: &Page,
-    node: &ResolvedPinNode,
+    main_page: &Arc<Page>,
+    node: &PinNode,
     resolve_sources: bool,
   ) -> Option<ResolvedElementProvenance> {
-    let main_sid = match main_page.inner() {
-      AnyPage::Cdp(cdp) => cdp.primary_session_id().map(str::to_owned),
-      _ => None,
+    let world = PrivateWorld::of(main_page).await.ok()?;
+    let AnyPage::Cdp(cdp) = main_page.inner() else {
+      let maps = self.page_maps.get_or_insert_with(PageSourceMaps::default);
+      maps.set_policy(main_page.navigation_policy().await);
+      return maps
+        .resolve(
+          main_page,
+          &world,
+          &node.node,
+          self.workspace_root.as_deref(),
+          resolve_sources,
+        )
+        .await;
     };
-    let target_sid = node.page.primary_session_id().map(str::to_owned);
+    let backend_node_id = world.backend_node_id(&node.node).await.ok()??;
+    let layout = LayoutFacts::read(&world, &node.node).await;
+    let renderer = match node.node.frame() {
+      Some(frame) => cdp.renderer_for_frame(frame).await.ok()?,
+      None => None,
+    };
+    let page = renderer.as_deref().unwrap_or(cdp);
+    let main_sid = cdp.primary_session_id().map(str::to_owned);
+    let target_sid = page.primary_session_id().map(str::to_owned);
 
     if !self.resolvers.contains_key(&target_sid) {
       if target_sid == main_sid {
@@ -113,8 +132,8 @@ impl ResolverPool {
       } else {
         // Lazily attach a dedicated CDP session directly to the OOPIF renderer target.
         // Not `session_parts`' target id: for an iframe's process that is the main page's.
-        let (transport, _) = node.page.session_parts();
-        let cdp_target_id = node.page.main_frame_id_or_target();
+        let (transport, _) = page.session_parts();
+        let cdp_target_id = page.main_frame_id_or_target();
         let policy = main_page.navigation_policy().await;
         match CdpSession::attach_to_target(transport, cdp_target_id, None).await {
           Ok(session) => {
@@ -143,7 +162,7 @@ impl ResolverPool {
       self.resolvers.get_mut(&main_sid)
     }?;
 
-    Some(resolver.resolve_element(node.backend_node_id, resolve_sources).await)
+    Some(resolver.resolve_element(backend_node_id, layout, resolve_sources).await)
   }
 
   /// Ephemerally disable the `Debugger` domain across all pooled resolvers.
@@ -281,47 +300,6 @@ impl Capture {
 
 /// Element behind a staged pin, for re-measuring it. Holds the renderer session
 /// rather than the page, which owns this hub.
-#[derive(Clone)]
-struct PinNode {
-  session_id: Option<String>,
-  backend_node_id: i64,
-  frame_path: Vec<String>,
-  frame_offset: (f64, f64),
-}
-
-impl PinNode {
-  fn new(node: &ResolvedPinNode) -> Self {
-    Self {
-      session_id: node.page.primary_session_id().map(str::to_owned),
-      backend_node_id: node.backend_node_id,
-      frame_path: node.frame_path.clone(),
-      frame_offset: node.frame_offset,
-    }
-  }
-
-  fn resolved(&self, cdp: &CdpPage, frame_offset: (f64, f64)) -> ResolvedPinNode {
-    ResolvedPinNode {
-      page: page_for_pin_session(cdp, self.session_id.as_deref()),
-      backend_node_id: self.backend_node_id,
-      frame_id: None,
-      frame_path: self.frame_path.clone(),
-      frame_offset,
-    }
-  }
-
-  /// Where the element is now, given how far the page scrolled since it was captured.
-  async fn measure(&self, cdp: &CdpPage, scrolled: (f64, f64)) -> Option<ViewportRect> {
-    // Boxes are relative to the renderer's own viewport, which only moves with the page's
-    // scroll position when it is another process's.
-    let offset = if self.session_id.as_deref() == cdp.primary_session_id() {
-      self.frame_offset
-    } else {
-      (self.frame_offset.0 + scrolled.0, self.frame_offset.1 + scrolled.1)
-    };
-    fetch_border_box(&self.resolved(cdp, offset)).await
-  }
-}
-
 /// Capture-on-drop state for a single staged pin.
 #[derive(Clone)]
 struct StagedPinEntry {
@@ -500,7 +478,7 @@ fn pin_number(idx: usize) -> u32 {
 
 /// Surface-agnostic annotation coordinator owned by each browser page.
 ///
-/// Manages staged pins, capture-on-drop screenshots, pure-CDP target harvesting,
+/// Manages staged pins, capture-on-drop screenshots, target harvesting,
 /// `OOPIF`-aware 3-tier provenance resolution, batch finalization, store persistence,
 /// and live broadcast fanout to local and remote annotation surfaces.
 pub struct AnnotationHub {
@@ -687,7 +665,7 @@ impl AnnotationHub {
   ///
   /// Returns a CDP error when the page cannot be reached.
   pub async fn set_frozen(&self, page: &Arc<Page>, frozen: bool, guard_pointer: bool) -> Result<()> {
-    require_cdp_page(page)?;
+    require_support(page)?;
     let result = {
       let mut freezer = self.freezer.lock().await;
       let result = freezer.set(page, frozen, guard_pointer).await;
@@ -830,11 +808,11 @@ impl AnnotationHub {
   ///
   /// # Errors
   ///
-  /// Returns [`FerriError::Unsupported`] on non-Chromium backends, and
+  /// Returns [`FerriError::Unsupported`] for a browser that draws nothing, and
   /// [`FerriError::InvalidArgument`] when [`MAX_STAGED_PINS`] are staged already or
   /// nothing is found at the pin's position.
   pub async fn stage_pin(&self, page: &Arc<Page>, input: PinInput, options: &AnnotateOptions) -> Result<StagedPinView> {
-    require_cdp_page(page)?;
+    require_support(page)?;
     self.bind_page(page);
     let _ops = self.ops.lock().await;
     let requested_id = input.pin_id.as_deref().map(str::trim).map(str::to_owned);
@@ -979,7 +957,7 @@ impl AnnotationHub {
         format!("a pin takes at most {MAX_EDITS} changes"),
       ));
     }
-    let cdp = require_cdp_page(page)?;
+    require_support(page)?;
     let _ops = self.ops.lock().await;
     let (node, tried) = {
       let session = self.staged.lock().await;
@@ -992,8 +970,8 @@ impl AnnotationHub {
         .ok_or_else(|| FerriError::invalid_argument("pin_id", "only a pin on an element can be adjusted"))?;
       (node, entry.tried.clone())
     };
-    let element = node.resolved(&cdp, node.frame_offset);
-    let tried: Vec<TriedEdit> = apply_edits(&element, &tried, &edits).await?;
+    let world = PrivateWorld::of(page).await?;
+    let tried: Vec<TriedEdit> = apply_edits(&world, &node.node, &tried, &edits).await?;
 
     let mut session = self.staged.lock().await;
     let entry = session
@@ -1022,11 +1000,13 @@ impl AnnotationHub {
     let Some(page) = self.page.get().and_then(Weak::upgrade) else {
       return;
     };
-    let Ok(cdp) = require_cdp_page(&page) else { return };
+    let Ok(world) = PrivateWorld::of(&page).await else {
+      return;
+    };
     for entry in entries {
       if let Some(ref node) = entry.node
         && !entry.tried.is_empty()
-        && let Err(err) = apply_edits(&node.resolved(&cdp, node.frame_offset), &entry.tried, &[]).await
+        && let Err(err) = apply_edits(&world, &node.node, &entry.tried, &[]).await
       {
         tracing::debug!(%err, "cannot put a tried change back");
       }
@@ -1121,7 +1101,7 @@ impl AnnotationHub {
   ///
   /// Returns [`FerriError::InvalidArgument`] if `pins` is empty, has more than
   /// [`MAX_STAGED_PINS`] entries, or points at nothing, or [`FerriError::Unsupported`]
-  /// on non-Chromium backends.
+  /// for a browser that draws nothing.
   pub async fn submit_one_shot(
     &self,
     page: &Arc<Page>,
@@ -1138,7 +1118,7 @@ impl AnnotationHub {
         ),
       ));
     }
-    require_cdp_page(page)?;
+    require_support(page)?;
     let _ops = self.ops.lock().await;
 
     let started_at_ms = now_ms();
@@ -1233,9 +1213,11 @@ impl AnnotationHub {
   /// Re-measure pins and broadcast a snapshot when any moved, so surfaces that draw over a
   /// video of the page follow scrolling, layout, and navigation.
   pub async fn refresh_pins(&self, page: &Arc<Page>) {
-    let Ok(cdp) = require_cdp_page(page) else { return };
-    let sent_moved = self.refresh_sent(page, &cdp).await;
-    let staged_moved = self.staged_count.load(Ordering::Relaxed) > 0 && self.refresh_staged(page, &cdp).await;
+    if require_support(page).is_err() {
+      return;
+    }
+    let sent_moved = self.refresh_sent(page).await;
+    let staged_moved = self.staged_count.load(Ordering::Relaxed) > 0 && self.refresh_staged(page).await;
     if sent_moved || staged_moved {
       self.broadcast_snapshot();
     }
@@ -1243,7 +1225,7 @@ impl AnnotationHub {
 
   /// Find the elements of sent pins again. By selector: the agent's edit usually replaced
   /// the element itself.
-  async fn refresh_sent(&self, page: &Arc<Page>, cdp: &CdpPage) -> bool {
+  async fn refresh_sent(&self, page: &Arc<Page>) -> bool {
     const MEASURE_JS: &str = r"(pins => {
       const [width, height] = [innerWidth, innerHeight];
       const find = selector => {
@@ -1299,7 +1281,7 @@ impl AnnotationHub {
     if !here.is_empty() {
       let (ids, pins): (Vec<String>, Vec<serde_json::Value>) = here.into_iter().unzip();
       let expression = format!("{MEASURE_JS}({})", serde_json::Value::Array(pins));
-      let Ok(Some(measured)) = cdp.evaluate(&expression).await else {
+      let Ok(Some(measured)) = page.inner().evaluate(&expression).await else {
         return false;
       };
       let Ok(measured) = serde_json::from_value::<Vec<(Option<ViewportRect>, bool)>>(measured) else {
@@ -1316,7 +1298,7 @@ impl AnnotationHub {
     moved
   }
 
-  async fn refresh_staged(&self, page: &Arc<Page>, cdp: &CdpPage) -> bool {
+  async fn refresh_staged(&self, page: &Arc<Page>) -> bool {
     let pins: Vec<StagedPinEntry> = self.staged.lock().await.pins.clone();
     let metrics = query_viewport_metrics(page).await;
     let url = page.url();
@@ -1327,17 +1309,21 @@ impl AnnotationHub {
       height: metrics.size.1,
     };
 
+    let Ok(world) = PrivateWorld::of(page).await else {
+      return false;
+    };
     let mut measured = Vec::with_capacity(pins.len());
     for pin in pins {
       let dropped_at = pin.capture.metrics.scroll;
       let scrolled = (dropped_at.0 - metrics.scroll.0, dropped_at.1 - metrics.scroll.1);
       let rect = match pin.node {
-        Some(ref node) => node.measure(cdp, scrolled).await,
+        Some(ref node) => fetch_border_box(&world, &node.scrolled(scrolled)).await,
         None => (pin.capture.url == url).then(|| offset_rect(pin.annotation.target.rect, scrolled)),
       };
       let mut related = Vec::with_capacity(pin.related.len());
       for (node, last) in &pin.related {
-        related.push(node.measure(cdp, scrolled).await.unwrap_or(*last));
+        let rect = fetch_border_box(&world, &node.scrolled(scrolled)).await;
+        related.push(rect.unwrap_or(*last));
       }
       let visible = rect.is_some_and(|rect| rect.intersect(viewport).is_some());
       measured.push((pin.annotation.id, rect, visible, related));
@@ -1402,7 +1388,7 @@ impl AnnotationHub {
     input: PinInput,
     options: &AnnotateOptions,
   ) -> Result<StagedPinEntry> {
-    let cdp = require_cdp_page(page)?;
+    require_support(page)?;
     let strokes = checked_strokes(input.strokes)?;
     if input.related_points.len() > MAX_RELATED {
       return Err(FerriError::invalid_argument(
@@ -1446,10 +1432,11 @@ impl AnnotationHub {
         _ => None,
       };
       if let Some((x, y)) = point {
-        node = resolve_via_location(&cdp, x, y).await?;
+        node = resolve_point(page, x, y).await?;
       }
       if let Some(ref resolved) = node {
-        let (harvested, harvested_classes) = harvest_pin_target_with_classes(resolved).await;
+        let (harvested, harvested_classes) =
+          harvest_pin_target_with_classes(&PrivateWorld::of(page).await?, resolved).await;
         // The caller's rect may describe whatever was hovered a moment earlier.
         if input.kind == AnnotationKind::Element && harvested.rect.is_non_empty() {
           target.rect = harvested.rect;
@@ -1465,7 +1452,7 @@ impl AnnotationHub {
 
     let mut related = Vec::new();
     for (x, y) in input.related_points {
-      if let Some(found) = resolve_via_location(&cdp, x, y).await? {
+      if let Some(found) = resolve_point(page, x, y).await? {
         related.push(found);
       }
     }
@@ -1504,7 +1491,7 @@ impl AnnotationHub {
     raw: &RawPinEvent,
     options: &AnnotateOptions,
   ) -> Result<StagedPinEntry> {
-    let cdp = require_cdp_page(page)?;
+    require_support(page)?;
     let strokes = checked_strokes(raw.strokes.clone())?;
     let mut capture = Capture::take(page).await;
     if let Some(ref dropped_on) = raw.page_url
@@ -1516,18 +1503,17 @@ impl AnnotationHub {
     }
     let mut target = raw_pin_to_target(raw);
 
-    let picked = match resolve_pin_backend_node_id(&cdp, raw).await {
+    let picked = match resolve_pin(page, raw).await {
       Ok(picked) => picked,
       Err(err) => {
         tracing::debug!(%err, pin_id = %raw.pin_id, "annotation HUD target did not resolve");
         None
       },
     };
-    let picked = picked.map(|picked| {
-      target.frame_path.clone_from(&picked.node.frame_path);
-      target.rect = offset_rect(target.rect, picked.rect_offset);
-      picked.node
-    });
+    if let Some(ref picked) = picked {
+      target.frame_path.clone_from(&picked.frame_path);
+      target.rect = offset_rect(target.rect, picked.frame_offset);
+    }
     if raw.is_top_frame && !raw.is_fixed {
       // The person may have scrolled between dropping the pin and the screenshot.
       let (now_x, now_y) = capture.metrics.scroll;
@@ -1569,7 +1555,7 @@ impl AnnotationHub {
       },
     };
     let node = picked.filter(|_| raw.kind != AnnotationKind::Region);
-    let related = resolve_related_nodes(&cdp, raw).await;
+    let related = resolve_related(page, raw).await;
     Ok(Box::pin(self.enrich(page, annotation, node, related, raw.classes.clone(), capture, options)).await)
   }
 
@@ -1578,8 +1564,8 @@ impl AnnotationHub {
     &self,
     page: &Arc<Page>,
     mut annotation: Annotation,
-    node: Option<ResolvedPinNode>,
-    related: Vec<ResolvedPinNode>,
+    node: Option<PinNode>,
+    related: Vec<PinNode>,
     classes: Vec<String>,
     capture: Capture,
     options: &AnnotateOptions,
@@ -1591,15 +1577,18 @@ impl AnnotationHub {
       let provenance = {
         let mut pool = self.resolvers.lock().await;
         pool.set_workspace_root(options.workspace_root.clone());
-        pool.resolve_for_node(page, node, options.resolve_sources).await
+        Box::pin(pool.resolve_for_node(page, node, options.resolve_sources)).await
       };
       if let Some(provenance) = provenance {
-        apply_resolved_provenance(&mut annotation, provenance, node.frame_offset);
+        apply_resolved_provenance(&mut annotation, provenance);
       }
     }
     let mut related_nodes = Vec::with_capacity(related.len());
     for node in &related {
-      let (target, classes) = harvest_pin_target_with_classes(node).await;
+      let Ok(world) = PrivateWorld::of(page).await else {
+        break;
+      };
+      let (target, classes) = harvest_pin_target_with_classes(&world, node).await;
       let mut element = RelatedElement {
         baseline: capture_pin_baseline(page, &target).await,
         target,
@@ -1608,7 +1597,7 @@ impl AnnotationHub {
       };
       let provenance = {
         let mut pool = self.resolvers.lock().await;
-        pool.resolve_for_node(page, node, options.resolve_sources).await
+        Box::pin(pool.resolve_for_node(page, node, options.resolve_sources)).await
       };
       if let Some(provenance) = provenance {
         element.source = provenance.source;
@@ -1623,7 +1612,7 @@ impl AnnotationHub {
       if element.target.interactive_locator.is_none() {
         element.target.interactive_locator = synthesize_interactive_locator(&element.target);
       }
-      related_nodes.push((PinNode::new(node), element.target.rect));
+      related_nodes.push((node.clone(), element.target.rect));
       annotation.related.push(element);
     }
     if !classes.is_empty() {
@@ -1647,9 +1636,7 @@ impl AnnotationHub {
       live_rect: annotation.target.rect,
       visible: true,
       // Text and region pins mark an area, not the element's own box.
-      node: node
-        .filter(|_| annotation.kind == AnnotationKind::Element)
-        .map(|node| PinNode::new(&node)),
+      node: node.filter(|_| annotation.kind == AnnotationKind::Element),
       related: related_nodes,
       tried: Vec::new(),
       annotation,
@@ -1964,7 +1951,12 @@ impl Drop for AnnotationHub {
 }
 
 /// Replace the changes tried on `element` and report what each did to its computed value.
-async fn apply_edits(element: &ResolvedPinNode, tried: &[TriedEdit], edits: &[EditRequest]) -> Result<Vec<TriedEdit>> {
+async fn apply_edits(
+  world: &PrivateWorld,
+  node: &PrivateNode,
+  tried: &[TriedEdit],
+  edits: &[EditRequest],
+) -> Result<Vec<TriedEdit>> {
   const APPLY_JS: &str = r"function(undo, edits) {
     const textNode = () => {
       const own = [...this.childNodes].filter(n => n.nodeType === 3 && n.nodeValue.trim());
@@ -2010,41 +2002,16 @@ async fn apply_edits(element: &ResolvedPinNode, tried: &[TriedEdit], edits: &[Ed
     put('transition', ...moves);
     return applied;
   }";
-  let object = element
-    .page
-    .send_cdp(&ResolveNode {
-      backend_node_id: Some(element.backend_node_id),
-      ..Default::default()
-    })
-    .await?
-    .object
-    .object_id
-    .ok_or_else(|| FerriError::invalid_argument("pin_id", "the pinned element is gone"))?;
   let undo: Vec<serde_json::Value> = tried
     .iter()
     .map(|edit| serde_json::json!({ "property": edit.property, "inline": edit.inline, "priority": edit.priority }))
     .collect();
-  let reply = element
-    .page
-    .transport()
-    .send_command(
-      element.page.primary_session_id(),
-      "Runtime.callFunctionOn",
-      &serde_json::json!({
-        "objectId": object,
-        "functionDeclaration": APPLY_JS,
-        "arguments": [{ "value": undo }, { "value": edits }],
-        "returnByValue": true,
-        "silent": true,
-      }),
-    )
-    .await;
-  let _ = element.page.send_cdp(&ReleaseObject { object_id: &object }).await;
-  let reply = reply?;
-  if let Some(problem) = probe_exception(&reply) {
-    return Err(FerriError::invalid_argument("edits", problem));
-  }
-  Ok(serde_json::from_value(reply["result"]["value"].clone())?)
+  let gone = || FerriError::invalid_argument("pin_id", "the pinned element is gone");
+  let applied = world
+    .call(node, APPLY_JS, &[undo.into(), serde_json::to_value(edits)?])
+    .await
+    .map_err(|error| FerriError::invalid_argument("edits", error.to_string()))?;
+  Ok(serde_json::from_value(applied.ok_or_else(gone)?)?)
 }
 
 fn merge_missing_target_fields(target: &mut PinTarget, harvested: PinTarget) {
@@ -2083,7 +2050,7 @@ fn merge_missing_target_fields(target: &mut PinTarget, harvested: PinTarget) {
   }
 }
 
-fn apply_resolved_provenance(annotation: &mut Annotation, prov: ResolvedElementProvenance, frame_offset: (f64, f64)) {
+fn apply_resolved_provenance(annotation: &mut Annotation, prov: ResolvedElementProvenance) {
   annotation.source = prov.source;
   annotation.css = prov.css;
   let target = &mut annotation.target;
@@ -2095,12 +2062,6 @@ fn apply_resolved_provenance(annotation: &mut Annotation, prov: ResolvedElementP
   }
   if !prov.ax.states.is_empty() {
     target.states = prov.ax.states;
-  }
-  if let Some(box_rect) = prov.border_box
-    && box_rect.is_non_empty()
-    && !target.rect.is_non_empty()
-  {
-    target.rect = offset_rect(box_rect, frame_offset);
   }
 }
 

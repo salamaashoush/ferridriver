@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use serde_json::json;
 
+use ferridriver::backend::AnyPage;
 use ferridriver::cdp_session::CdpSession;
-use ferridriver::error::Result;
+use ferridriver::error::{FerriError, Result};
 use ferridriver::page::Page;
 
 use super::bridge::generate_nonce;
-use super::require_cdp_page;
 
 const FREEZE_JS: &str = include_str!("freeze.js");
 
@@ -110,7 +110,9 @@ fn switch_expr(key: &str, frozen: bool, guard_pointer: bool) -> String {
 
 /// Force `:hover` on what the pointer is over now, so menus shown by CSS stay when it leaves.
 async fn hold_hover(page: &Arc<Page>) -> Result<CdpSession> {
-  let cdp = require_cdp_page(page)?;
+  let AnyPage::Cdp(cdp) = page.inner() else {
+    return Err(FerriError::unsupported("only Chromium can keep an element hovered"));
+  };
   let (transport, target_id) = cdp.session_parts();
   let session = CdpSession::attach_to_target(transport, target_id, None).await?;
   session.send("DOM.enable", json!({})).await?;

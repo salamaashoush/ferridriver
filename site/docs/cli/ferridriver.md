@@ -137,13 +137,13 @@ See [MCP overview](/mcp/overview) and [Client setup](/mcp/setup).
 ## `ferridriver annotate`
 
 ```text
-ferridriver annotate [URL] [--prompt TEXT] [--output-dir DIR] [--mcp-port N]
+ferridriver annotate [URL] [--browser NAME] [--prompt TEXT] [--output-dir DIR] [--mcp-port N]
                      [--auto-connect | --attach SESSION | --ws-endpoint URL]
 ferridriver annotate wait [--session NAME] [--after N] [--timeout SECONDS] [--json]
                           [--mcp-url URL [--token TOKEN]]
 ```
 
-Opens a headed Chromium window with the annotation dock. `annotate wait` blocks until the next batch, prints it, and exits; each run returns the next batch no earlier run has returned. See [Visual annotations](/mcp/annotations).
+Opens a browser window with the annotation dock, Chromium unless `--browser` or the config file names another. `--mcp-port` needs Chromium. `annotate wait` blocks until the next batch, prints it, and exits; each run returns the next batch no earlier run has returned. See [Visual annotations](/mcp/annotations).
 
 ## `ferridriver test`
 
