@@ -3198,6 +3198,12 @@ export interface Page {
   unroute(url: string | RegExp | ((url: URL) => boolean), handler?: (route: Route, request: Request) => void | Promise<void>): Promise<void>;
   unrouteAll(options?: { behavior?: 'wait' | 'ignoreErrors' | 'default' }): Promise<void>;
   routeWebSocket(url: string | RegExp | ((url: URL) => boolean), handler: (ws: WebSocketRoute) => void | Promise<void>): Promise<void>;
+  /**
+   * ferridriver extension: answer requests from `ferrimock` mocks, the ones
+   * registered with `http.get(...)` and the like and those in files.
+   */
+  routeMock(options?: RouteMockOptions): Promise<MockRouteHandle>;
+  routeMock(handlers: unknown[], options?: RouteMockOptions): Promise<MockRouteHandle>;
 
   screenshot(options?: ScreenshotOptions): Promise<Buffer>;
   pdf(options?: Record<string, unknown>): Promise<Buffer>;
@@ -3469,6 +3475,83 @@ export interface Debugger {
   pausedDetails(): DebuggerPausedDetails | null;
 }
 
+export interface RouteMockOptions {
+  /** A folder of mock files. */
+  dir?: string;
+  /** One mock file: YAML, JSON, HAR or a GraphQL schema. */
+  file?: string;
+  files?: string[];
+  /** A file or a folder, whichever it is. */
+  path?: string;
+  /** Mocks written out here, in the format of the files. */
+  yaml?: string;
+  json?: string;
+  har?: string;
+  harOptions?: {
+    /** Answer as slowly as the recording did. Default true. */
+    preserveLatency?: boolean;
+    /** How a recorded URL has to match. Default `'hostScoped'`. */
+    urlMatching?: 'exact' | 'hostScoped' | 'pathOnly';
+  };
+  /** Only requests whose URL matches are looked at. */
+  url?: string | RegExp;
+  /** What a request no mock answers gets. Default `'continue'`: the network. */
+  notFound?: 'continue' | 'abort' | { status: number; body?: string };
+  /** Keep a list of those requests for `unmatched()`. */
+  trackUnmatched?: boolean;
+  /** Set false to leave out the handlers registered from script. */
+  drainRegistered?: boolean;
+}
+
+export interface MockStats {
+  hits: number;
+  misses: number;
+  networkErrors: number;
+  upstreamPatches: number;
+  canariesApplied: number;
+}
+
+export interface MockCoverage {
+  mockId: string;
+  count: number;
+  priority: number;
+  enabled: boolean;
+  sourceFile?: string;
+}
+
+export interface MockCoverageReport {
+  served: MockCoverage[];
+  unused: MockCoverage[];
+  totalMatches: number;
+  /** `machine.state` of each state nothing reached. */
+  unreachedStates: string[];
+  /** `machine.state --event->` of each move nothing made. */
+  untakenEdges: string[];
+}
+
+export interface UnmatchedRequests {
+  requests: { method: string; path: string; count: number; firstSeen: string; lastSeen: string }[];
+  total: number;
+  /** How many more there were than the list holds. */
+  dropped: number;
+}
+
+/** The mocks one `routeMock()` put in place. */
+export interface MockRouteHandle {
+  dispose(): Promise<void>;
+  /** The same as `dispose()`. */
+  remove(): Promise<void>;
+  mockCount(): number;
+  stats(): MockStats;
+  coverage(): MockCoverageReport;
+  unmatched(): UnmatchedRequests;
+  /** Throws unless mock `id` answered `expected` times, at least once by default. Returns how often it did. */
+  verify(
+    id: string,
+    expected?: number | 'never' | 'once' | 'called' | { exactly?: number; atLeast?: number; atMost?: number; never?: boolean }
+  ): number;
+}
+
 export interface BrowserContext {
   newPage(options?: { background?: boolean }): Promise<Page>;
   // Playwright's pages() is synchronous; ferridriver resolves the list
@@ -3479,6 +3562,10 @@ export interface BrowserContext {
   /** The service workers running in the context. Chromium only; empty elsewhere. */
   serviceWorkers(): Worker[];
   readonly debugger: Debugger;
+  /** What every `routeMock()` still in place has answered. */
+  activeMocks(): { mockCount: number; stats: MockStats; coverage: MockCoverageReport }[];
+  /** Takes all of them away, with the handlers registered since. Answers how many. */
+  clearMocks(): Promise<number>;
   // pages() after asking the browser which windows it has: a classic
   // WebDriver session is not told of one opened behind its back.
   discoverPages(): Promise<Page[]>;
@@ -3511,6 +3598,12 @@ export interface BrowserContext {
   exposeBinding(name: string, callback: (source: BindingSource, ...args: any[]) => any, options?: { handle?: boolean }): Promise<Disposable>;
   route(url: string | RegExp | ((url: URL) => boolean), handler: (route: Route, request: Request) => void | Promise<void>, options?: { times?: number }): Promise<void>;
   routeWebSocket(url: string | RegExp | ((url: URL) => boolean), handler: (ws: WebSocketRoute) => void | Promise<void>): Promise<void>;
+  /**
+   * ferridriver extension: answer requests from `ferrimock` mocks, the ones
+   * registered with `http.get(...)` and the like and those in files.
+   */
+  routeMock(options?: RouteMockOptions): Promise<MockRouteHandle>;
+  routeMock(handlers: unknown[], options?: RouteMockOptions): Promise<MockRouteHandle>;
   unroute(url: string | RegExp | ((url: URL) => boolean), handler?: (route: Route, request: Request) => void | Promise<void>): Promise<void>;
   unrouteAll(options?: { behavior?: 'wait' | 'ignoreErrors' | 'default' }): Promise<void>;
   waitForEvent<K extends keyof BrowserContextEventMap>(event: K, optionsOrPredicate?: number | ((event: BrowserContextEventMap[K]) => boolean | Promise<boolean>) | { predicate?: (event: BrowserContextEventMap[K]) => boolean | Promise<boolean>; timeout?: number; signal?: AbortSignal }): Promise<BrowserContextEventMap[K]>;

@@ -131,6 +131,7 @@ impl MockNotFound {
 
 /// Lock-free counters reported by [`MockRouter::stats`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MockRouterStats {
   /// Total requests matched by `ferrimock`.
   pub hits: u64,

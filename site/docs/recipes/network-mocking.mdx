@@ -171,6 +171,35 @@ expect(body.order_id).toBe('abc-123');
 </Tab>
 </Tabs>
 
+## Mock a whole API
+
+`page.routeMock()` and `context.routeMock()` answer from [ferrimock](https://salamaashoush.github.io/ferrimock/) mocks, in process and with no server. Write handlers in the spec, or point at mock files:
+
+```ts title="tests/orders.spec.ts"
+import { test, expect } from '@ferridriver/test';
+import { http, HttpResponse } from 'ferrimock';
+
+test('shows the order', async ({ page }) => {
+  http.get('https://api.example.com/orders/:id', ({ params }) => HttpResponse.json({ id: params.id, total: 40 }));
+
+  const mocks = await page.routeMock({
+    file: 'mocks/users.yaml',
+    notFound: { status: 501 },
+    trackUnmatched: true,
+  });
+
+  await page.goto('https://shop.example.com/orders/7');
+  await expect(page.getByText('Order 7')).toBeVisible();
+  expect(mocks.unmatched().requests).toEqual([]);
+});
+```
+
+ferridriver serves `ferrimock` itself. Install the package from npm as well if you want its types in the editor.
+
+- `notFound` decides what happens to a request no mock answers: `'continue'` (the default) sends it to the network, `'abort'` fails it, and `{ status, body }` answers it.
+- `stats()`, `coverage()` and `verify(id, times)` on the handle tell what was used. `dispose()` takes the mocks away.
+- `context.clearMocks()` takes away every one still in place.
+
 ## Context-wide routing
 
 Register routes on `BrowserContext` when traffic spans multiple tabs, popups, or service workers.
