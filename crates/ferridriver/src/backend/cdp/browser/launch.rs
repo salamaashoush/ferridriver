@@ -333,6 +333,7 @@ impl CdpBrowser {
           width: None,
           height: None,
           background: None,
+          new_window: None,
         },
       )
       .await;

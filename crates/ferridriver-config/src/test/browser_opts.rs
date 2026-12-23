@@ -511,14 +511,10 @@ impl ContextConfig {
     if self.viewport_maximized {
       return ferridriver::options::ViewportOption::Maximized;
     }
-    match self.viewport.as_ref() {
-      Some(ViewportOverride::Disabled) => ferridriver::options::ViewportOption::Null,
-      Some(ViewportOverride::Size(vp)) => ferridriver::options::ViewportOption::Size {
-        width: vp.width,
-        height: vp.height,
-      },
-      None => ferridriver::options::ViewportOption::Default,
-    }
+    self
+      .viewport
+      .as_ref()
+      .map_or(ferridriver::options::ViewportOption::Default, ViewportOverride::option)
   }
 
   /// The `colorScheme` a test sees as its fixture value: the one written,
@@ -746,14 +742,10 @@ impl BrowserConfig {
     if self.viewport_maximized {
       return ferridriver::options::ViewportOption::Maximized;
     }
-    match self.viewport.as_ref() {
-      Some(ViewportOverride::Disabled) => ferridriver::options::ViewportOption::Null,
-      Some(ViewportOverride::Size(vp)) => ferridriver::options::ViewportOption::Size {
-        width: vp.width,
-        height: vp.height,
-      },
-      None => ferridriver::options::ViewportOption::Default,
-    }
+    self
+      .viewport
+      .as_ref()
+      .map_or(ferridriver::options::ViewportOption::Default, ViewportOverride::option)
   }
 
   /// Take the engine from the `use` bag.

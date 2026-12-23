@@ -200,7 +200,7 @@ impl BidiPage {
 
     let mut tasks: Vec<(&'static str, BoxFuture<'_, Result<()>>)> = Vec::with_capacity(13);
     if opts.viewport.is_maximized() {
-      tasks.push(("viewport", Box::pin(async move { self.maximize_window().await })));
+      tasks.push(("viewport", Box::pin(async move { self.fill_window(None).await })));
     } else if let Some(vp) = opts.resolved_viewport() {
       tasks.push(("viewport", Box::pin(async move { self.emulate_viewport(&vp).await })));
     }
@@ -446,9 +446,7 @@ impl BidiPage {
     std::future::ready(Ok(()))
   }
 
-  /// Clear fixed viewport override and maximize this browsing context's client
-  /// window via `browser.setClientWindowState` (`viewport: "maximized"`, #43363).
-  async fn maximize_window(&self) -> Result<()> {
+  pub(crate) async fn fill_window(&self, size: Option<(i64, i64)>) -> Result<()> {
     let _ = self
       .cmd(
         "browsingContext.setViewport",
@@ -457,6 +455,10 @@ impl BidiPage {
       .await;
     if let Ok(mut slot) = self.emulated_viewport.lock() {
       *slot = None;
+    }
+    if let Some((width, height)) = size {
+      self.fit_window(width, height).await;
+      return Ok(());
     }
     let client_window = self
       .cmd(
@@ -505,6 +507,9 @@ impl BidiPage {
       .is_ok_and(|slot| slot.as_ref() == Some(config))
     {
       return Ok(());
+    }
+    if self.session.is_headful() {
+      self.fit_window(config.width, config.height).await;
     }
     let mut params = json!({
       "context": &*self.context_id,

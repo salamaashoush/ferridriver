@@ -198,6 +198,7 @@ pub enum PageAction {
   Select,
   List,
   Instances,
+  Resize,
   CloseContext,
   CloseInstance,
   CloseBrowser,
@@ -211,6 +212,11 @@ pub struct PageParams {
   pub url: Option<String>,
   #[schemars(description = "Tab index for 'close' or 'select'.")]
   pub page_index: Option<usize>,
+  #[schemars(description = "For 'new': a window of its own, still in the session, rather than a tab.")]
+  #[serde(default)]
+  pub new_window: bool,
+  #[serde(flatten)]
+  pub size: SizeParams,
   #[serde(flatten)]
   pub session: SessionParam,
 }
@@ -603,7 +609,22 @@ pub struct ConnectParams {
   #[serde(default)]
   pub annotate: Option<bool>,
   #[serde(flatten)]
+  pub size: SizeParams,
+  #[serde(flatten)]
   pub session: SessionParam,
+}
+
+/// The size of a session's page, for the tools that open or resize one.
+#[derive(Debug, Default, Clone, Deserialize, schemars::JsonSchema)]
+pub struct SizeParams {
+  #[schemars(
+    description = "Page size: 'WIDTHxHEIGHT', 'phone', 'tablet', 'laptop', 'desktop', 'window' (a real window the page fills) or 'maximized'."
+  )]
+  #[serde(default)]
+  pub viewport: Option<String>,
+  #[schemars(description = "Playwright device to emulate, such as 'iPhone 15'.")]
+  #[serde(default)]
+  pub device: Option<String>,
 }
 
 // Routing target for `webmcp_call`.

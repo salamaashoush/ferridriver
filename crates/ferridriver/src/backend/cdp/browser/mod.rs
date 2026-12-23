@@ -305,12 +305,7 @@ pub(super) fn default_emulated_media_raw() -> &'static str {
 /// (`chromium/crPage.ts::_updateViewport`); a browser with no UI window
 /// has no chrome to account for.
 ///
-/// Playwright adds another 46px of height for a persistent context, to
-/// leave room for the automation infobar. Deliberately not mirrored:
-/// ferridriver's switch list asks Chrome to suppress that bar
-/// (`--disable-infobars`), and the page gets its exact size from the
-/// metrics override either way — the insets only decide how much of the
-/// window the page fills.
+/// Only for a Chrome without `Browser.setContentsSize`, which measures instead.
 pub(super) const fn window_insets(headful: bool) -> (i64, i64) {
   if !headful {
     return (0, 0);
@@ -854,7 +849,11 @@ impl CdpBrowser {
   /// while the create is in flight the attach listener parks no-opener
   /// page targets instead of claiming them as `noopener` popups — the
   /// attach event can beat this response.
-  async fn create_owned_target(&self, browser_context_id: Option<&str>, background: bool) -> Result<String> {
+  async fn create_owned_target(
+    &self,
+    browser_context_id: Option<&str>,
+    options: crate::options::NewPageOptions,
+  ) -> Result<String> {
     self.create_ledger.begin_create();
     let result = self
       .transport
@@ -865,7 +864,8 @@ impl CdpBrowser {
           browser_context_id,
           width: None,
           height: None,
-          background: background.then_some(true),
+          background: options.background.then_some(true),
+          new_window: options.window.then_some(true),
         },
       )
       .await;
@@ -881,13 +881,13 @@ impl CdpBrowser {
   async fn create_attached_target(
     &self,
     browser_context_id: Option<&str>,
-    background: bool,
+    options: crate::options::NewPageOptions,
   ) -> Result<(String, Option<String>)> {
     // Tap BEFORE createTarget so we can't miss the auto-attach; a
     // broadcast drop here was a 30s new_page hang.
     let mut event_rx = self.transport.tap_event_methods(&["Target.attachedToTarget"], None);
 
-    let target_id = self.create_owned_target(browser_context_id, background).await?;
+    let target_id = self.create_owned_target(browser_context_id, options).await?;
 
     // Wait for Target.attachedToTarget event (from setAutoAttach in init).
     // The target is paused (waitForDebuggerOnStart) so we can set up everything.
@@ -924,7 +924,7 @@ impl CdpBrowser {
     browser_context_id: Option<&str>,
     viewport: Option<&crate::options::ViewportConfig>,
     desired_metrics: Option<&serde_json::Value>,
-    background: bool,
+    options: crate::options::NewPageOptions,
   ) -> Result<(
     String,
     Option<String>,
@@ -932,7 +932,7 @@ impl CdpBrowser {
     Option<serde_json::Value>,
   )> {
     use futures::FutureExt;
-    let kept = (!background)
+    let kept = (!options.background)
       .then(|| browser_context_id.and_then(|context| Some((context, self.spares.take_page(context)?))))
       .flatten();
     let inject_src = crate::selectors::lazy_inject_js();
@@ -974,7 +974,7 @@ impl CdpBrowser {
         .insert(adopted.target.clone(), sid.clone());
       Ok((adopted.target, sid, None, Some(adopted.applied_media)))
     } else {
-      let (target_id, sid) = self.create_attached_target(browser_context_id, background).await?;
+      let (target_id, sid) = self.create_attached_target(browser_context_id, options).await?;
       self
         .attached_targets
         .lock()
@@ -1054,12 +1054,7 @@ impl CdpBrowser {
     self.spares.record_default_metrics(desired_metrics.as_ref());
 
     let (target_id, sid, frame_tree_seed, applied_media) = self
-      .acquire_page_target(
-        browser_context_id,
-        viewport,
-        desired_metrics.as_ref(),
-        options.background,
-      )
+      .acquire_page_target(browser_context_id, viewport, desired_metrics.as_ref(), options)
       .await?;
 
     let lc_state = Arc::new(std::sync::Mutex::new(LifecycleState::new()));
@@ -1142,6 +1137,13 @@ impl CdpBrowser {
     // user issues any navigation) leaves `main_frame_id` empty, and
     // `Page::main_frame()` panics.
     let _ = page.main_frame_id.set(page.target_id.to_string());
+
+    // The default context of a browser this process only attached to has the user's own window.
+    if let Some(viewport) = viewport.filter(|_| self.headful)
+      && (browser_context_id.is_some() || self.child.lock().await.is_some())
+    {
+      page.fit_window(viewport).await;
+    }
 
     if url != "about:blank" && !url.is_empty() {
       page.goto(url, crate::backend::NavLifecycle::Load, 30_000, None).await?;

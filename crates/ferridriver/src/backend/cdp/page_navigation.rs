@@ -258,6 +258,21 @@ impl CdpPage {
   /// its time budget.
   pub async fn bring_to_front(&self) -> Result<()> {
     self.send_typed(&ferridriver_cdp_proto::page::BringToFront {}).await?;
+    // The tab that was in front may have sized the window they share for a viewport of its own.
+    let own = self
+      .last_metrics_params
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .as_ref()
+      .and_then(|metrics| metrics["width"].as_i64().zip(metrics["height"].as_i64()));
+    if let Some((width, height)) = own.filter(|_| self.headful) {
+      let viewport = crate::options::ViewportConfig {
+        width,
+        height,
+        ..Default::default()
+      };
+      self.fit_window(&viewport).await;
+    }
     Ok(())
   }
 
@@ -286,7 +301,7 @@ impl CdpPage {
       ..Default::default()
     };
     for _ in 0..FRONT_TAB_ATTEMPTS {
-      self.bring_to_front().await?;
+      self.send_typed(&ferridriver_cdp_proto::page::BringToFront {}).await?;
       let drawn = self.send_typed(&pixel);
       if let Ok(answer) = tokio::time::timeout(FRONT_TAB_DRAWN, drawn).await {
         return answer.map(|_| ());

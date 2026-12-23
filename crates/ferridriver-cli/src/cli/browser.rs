@@ -50,6 +50,35 @@ pub(crate) struct BrowserArgs {
   pub user_data_dir: Option<String>,
 }
 
+/// The size of the pages a host opens.
+#[derive(Args, Clone, Default)]
+pub(crate) struct PageSizeArgs {
+  /// Page size: `1440x900`, `phone`, `tablet`, `laptop`, `desktop`, `window` (a window the page
+  /// fills, so resizing it by hand resizes the page) or `maximized`.
+  #[arg(long, value_name = "SIZE", help_heading = "Browser")]
+  pub viewport: Option<ferridriver_config::browser::ViewportOverride>,
+
+  /// Playwright device to emulate, such as `"iPhone 15"`.
+  #[arg(long, value_name = "NAME", help_heading = "Browser", value_parser = known_device)]
+  pub device: Option<String>,
+}
+
+fn known_device(name: &str) -> Result<String, String> {
+  ferridriver::devices::get(name)
+    .map(|_| name.to_owned())
+    .ok_or_else(|| "use a name from Playwright's devices, such as \"iPhone 15\"".to_owned())
+}
+
+impl PageSizeArgs {
+  /// Put the flags over what the config says. Each replaces the whole of the size written there.
+  pub(crate) fn apply(&self, browser: &mut ferridriver_config::mcp::BrowserConfig) {
+    if self.viewport.is_some() || self.device.is_some() {
+      browser.viewport.clone_from(&self.viewport);
+      browser.device.clone_from(&self.device);
+    }
+  }
+}
+
 /// The browser settings a run will actually use, after CLI flags are
 /// applied on top of the config file.
 ///

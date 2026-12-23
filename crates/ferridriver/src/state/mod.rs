@@ -324,6 +324,8 @@ impl DetachedContext {
 pub struct PageOpenPlan {
   pub browser: AnyBrowser,
   pub viewport: Option<crate::options::ViewportConfig>,
+  /// The page area to give a new window, in place of emulating `viewport`.
+  pub window: Option<crate::options::ViewportConfig>,
   pub browser_context_id: Option<String>,
   /// True for the default context of a browser attached with `noDefaults: true`.
   pub no_defaults: bool,
@@ -444,11 +446,15 @@ pub(crate) enum Listing {
   Popup,
 }
 
-/// Initial window sizing policy for browser launches (`viewport: "maximized"`).
+/// What the default viewport does to the windows of a browser launched here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WindowMode {
   #[default]
   Normal,
+  /// It sizes the window, and pages fill that, so resizing it by hand resizes them.
+  /// Without a window to size it is emulated.
+  Sized,
+  /// `viewport: "maximized"`.
   Maximized,
 }
 

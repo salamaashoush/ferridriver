@@ -189,6 +189,15 @@ impl SharedState {
     self.inner.read().await.known_instances()
   }
 
+  /// The lock that serializes the calls on `context`.
+  pub(super) fn context_lock(&self, context: &str) -> Arc<Mutex<()>> {
+    self
+      .context_locks
+      .entry(context.to_string())
+      .or_insert_with(|| Arc::new(Mutex::new(())))
+      .clone()
+  }
+
   /// Get a cached `ArcSwap` handle for storing `ref_map`s (wait-free store).
   pub(crate) async fn ref_map_handle(&self, context: &str) -> Option<RefMapHandle> {
     if let Some(entry) = self.ref_maps.get(context) {
@@ -579,6 +588,12 @@ impl SharedState {
   /// Live metadata snapshots for all currently installed instances, sorted by instance name.
   pub(crate) async fn list_instances(&self) -> Vec<ferridriver::state::InstanceInfo> {
     self.inner.read().await.list_instances()
+  }
+
+  /// Whether this server started the browser of `instance`, rather than attach to it.
+  pub(crate) async fn instance_is_launched(&self, instance: &str) -> bool {
+    let instances = self.list_instances().await;
+    instances.iter().any(|info| info.instance == instance && info.launched)
   }
 
   /// Whether a live browser `instance` was launched headless (`None` if not yet launched).

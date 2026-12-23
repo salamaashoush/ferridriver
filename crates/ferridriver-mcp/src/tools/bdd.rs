@@ -279,6 +279,9 @@ impl McpServer {
     // Serialize with run_script / navigation on the same session so the
     // scenario doesn't interleave with another mutation of the live page.
     let _guard = self.session_guard(&session).await;
+    if p.session.as_opt().is_none() || self.was_closed(&session) {
+      self.check_session_open(p.session.as_opt()).await?;
+    }
 
     let strict_roots: Option<(PathBuf, PathBuf)> = if self.config.strict_sandbox() {
       let Some(root) = self.script_root.as_ref() else {

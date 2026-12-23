@@ -282,6 +282,62 @@ pub enum ViewportOverride {
   /// `viewport: null` — the window is not resized and the page gets
   /// whatever the browser window gives it.
   Disabled,
+  /// `"window"`: a window with a page area of the default size, which the page fills.
+  Window,
+  /// `"maximized"`: a maximized window, which the page fills.
+  Maximized,
+}
+
+/// The sizes with a name, for `viewport` wherever it is written as text.
+pub const VIEWPORT_PRESETS: [(&str, i64, i64); 4] = [
+  ("phone", 390, 844),
+  ("tablet", 820, 1180),
+  ("laptop", 1440, 900),
+  ("desktop", 1920, 1080),
+];
+
+impl std::fmt::Display for ViewportOverride {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Size(size) => write!(f, "{}x{}", size.width, size.height),
+      Self::Disabled => f.write_str("null"),
+      Self::Window => f.write_str("window"),
+      Self::Maximized => f.write_str("maximized"),
+    }
+  }
+}
+
+impl std::str::FromStr for ViewportOverride {
+  type Err = String;
+
+  fn from_str(text: &str) -> Result<Self, String> {
+    let text = text.trim().to_ascii_lowercase();
+    match text.as_str() {
+      "window" => return Ok(Self::Window),
+      "maximized" => return Ok(Self::Maximized),
+      _ => {},
+    }
+    let named = VIEWPORT_PRESETS
+      .iter()
+      .find(|(name, ..)| *name == text)
+      .map(|&(_, width, height)| (width, height));
+    let written = || {
+      let (width, height) = text.split_once(['x', ','])?;
+      Some((width.trim().parse().ok()?, height.trim().parse().ok()?))
+    };
+    match named.or_else(written) {
+      Some((width, height)) if (1..=16_384).contains(&width) && (1..=16_384).contains(&height) => {
+        Ok(Self::Size(ViewportConfig { width, height }))
+      },
+      _ => {
+        let presets = VIEWPORT_PRESETS.map(|(name, width, height)| format!("{name} ({width}x{height})"));
+        Err(format!(
+          "invalid viewport '{text}': expected WIDTHxHEIGHT such as 1440x900, {}, window or maximized",
+          presets.join(", ")
+        ))
+      },
+    }
+  }
 }
 
 impl ViewportOverride {
@@ -290,7 +346,23 @@ impl ViewportOverride {
   pub fn size(&self) -> Option<ViewportConfig> {
     match self {
       Self::Size(v) => Some(v.clone()),
-      Self::Disabled => None,
+      Self::Window => Some(ViewportConfig::default()),
+      Self::Disabled | Self::Maximized => None,
+    }
+  }
+
+  /// What a browser context is opened with.
+  #[must_use]
+  pub fn option(&self) -> ferridriver::options::ViewportOption {
+    use ferridriver::options::ViewportOption;
+    match self {
+      Self::Size(v) => ViewportOption::Size {
+        width: v.width,
+        height: v.height,
+      },
+      Self::Disabled => ViewportOption::Null,
+      Self::Window => ViewportOption::Default,
+      Self::Maximized => ViewportOption::Maximized,
     }
   }
 }
@@ -300,6 +372,7 @@ impl ViewportOverride {
 pub(crate) enum WrittenViewport {
   Size(ViewportConfig),
   Disabled,
+  Window,
   Maximized,
 }
 
@@ -308,6 +381,7 @@ impl WrittenViewport {
     match self {
       Self::Size(v) => (ViewportOverride::Size(v), false),
       Self::Disabled => (ViewportOverride::Disabled, false),
+      Self::Window => (ViewportOverride::Window, false),
       Self::Maximized => (ViewportOverride::Disabled, true),
     }
   }
@@ -319,6 +393,8 @@ impl WrittenViewport {
     viewport.map(|v| match v {
       ViewportOverride::Size(s) => Self::Size(s.clone()),
       ViewportOverride::Disabled => Self::Disabled,
+      ViewportOverride::Window => Self::Window,
+      ViewportOverride::Maximized => Self::Maximized,
     })
   }
 }
@@ -330,7 +406,7 @@ impl<'de> Deserialize<'de> for WrittenViewport {
       type Value = WrittenViewport;
 
       fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a viewport { width, height }, null, or \"maximized\"")
+        f.write_str("a viewport { width, height }, null, \"maximized\", or a size such as \"1440x900\"")
       }
 
       fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
@@ -346,13 +422,14 @@ impl<'de> Deserialize<'de> for WrittenViewport {
       }
 
       fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-        if v == "maximized" {
-          Ok(WrittenViewport::Maximized)
-        } else {
-          Err(E::custom(format!(
-            "invalid viewport {v:?}; expected {{ width, height }}, null, or \"maximized\""
-          )))
-        }
+        v.parse()
+          .map(|viewport| match viewport {
+            ViewportOverride::Size(size) => WrittenViewport::Size(size),
+            ViewportOverride::Disabled => WrittenViewport::Disabled,
+            ViewportOverride::Window => WrittenViewport::Window,
+            ViewportOverride::Maximized => WrittenViewport::Maximized,
+          })
+          .map_err(E::custom)
       }
 
       fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
@@ -368,6 +445,7 @@ impl Serialize for WrittenViewport {
     match self {
       Self::Size(v) => v.serialize(ser),
       Self::Disabled => ser.serialize_none(),
+      Self::Window => ser.serialize_str("window"),
       Self::Maximized => ser.serialize_str("maximized"),
     }
   }
@@ -385,7 +463,10 @@ where
 // viewport missing `height` would stop naming `height`.
 impl<'de> Deserialize<'de> for ViewportOverride {
   fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-    Ok(WrittenViewport::deserialize(de)?.into_parts().0)
+    Ok(match WrittenViewport::deserialize(de)?.into_parts() {
+      (_, true) => Self::Maximized,
+      (viewport, false) => viewport,
+    })
   }
 }
 
@@ -394,6 +475,8 @@ impl Serialize for ViewportOverride {
     match self {
       Self::Size(v) => v.serialize(ser),
       Self::Disabled => ser.serialize_none(),
+      Self::Window => ser.serialize_str("window"),
+      Self::Maximized => ser.serialize_str("maximized"),
     }
   }
 }

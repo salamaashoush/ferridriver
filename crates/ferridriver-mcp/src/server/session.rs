@@ -10,7 +10,6 @@ use rmcp::{
   model::{CallToolResult, ContentBlock},
 };
 use std::sync::Arc;
-use tokio::sync::Mutex;
 
 /// Default character ceiling for automatic post-action snapshots (`snap()` /
 /// `action_ok`) so large SPAs do not dump 30K–50K tokens on `navigate` or
@@ -831,18 +830,14 @@ impl McpServer {
   }
 
   pub async fn context_guard(&self, context: &str) -> tokio::sync::OwnedMutexGuard<()> {
-    let lock = self
-      .state
-      .context_locks
-      .entry(context.to_string())
-      .or_insert_with(|| Arc::new(Mutex::new(())))
-      .clone();
-    lock.lock_owned().await
+    self.state.context_lock(context).lock_owned().await
   }
 
   // Backward-compat alias.
   pub async fn session_guard(&self, context: &str) -> tokio::sync::OwnedMutexGuard<()> {
-    self.context_guard(context).await
+    let guard = self.context_guard(context).await;
+    self.mark_used(context).await;
+    guard
   }
 
   /// Ensure a browser instance exists for the context and return its active `AnyPage`.
@@ -864,6 +859,7 @@ impl McpServer {
     // hand-rolled split silently sent every bare key to `default`.
     let key = self.state.session_key(context).await;
     self.check_instance_health(key.instance.as_ref()).await?;
+    self.forget_closed(context);
     let ctx_ref = ferridriver::context::ContextRef::new_async(self.state.state_arc(), context.to_string()).await;
     let page = Box::pin(ctx_ref.active_or_new_page()).await.map_err(Self::err)?;
     self.invalidate_context(context);
@@ -878,7 +874,21 @@ impl McpServer {
   /// for the given context cannot be retrieved.
   pub async fn page(&self, context: &str) -> Result<Arc<Page>, ErrorData> {
     let any_page = Box::pin(self.ensure_active_page(context)).await?;
+    self.heed_other_huds(context).await;
     Ok(self.wrapper_for(context, any_page).await)
+  }
+
+  /// Keep the HUD of `ferridriver annotate` out of what this server does in a browser it attached
+  /// to. A script may use any page of the session, not only the active one.
+  async fn heed_other_huds(&self, context: &str) {
+    let instance = self.state.session_key(context).await.instance.to_string();
+    if self.state.instance_is_launched(&instance).await {
+      return;
+    }
+    let pages = self.state.write().await.open_pages(context).map(|(pages, _)| pages);
+    for page in pages.iter().flatten() {
+      ferridriver_annotate::heed_other_huds(page);
+    }
   }
 
   /// Return the active `Page` for `context` if one is already open, without
@@ -1053,20 +1063,21 @@ impl McpServer {
     ferridriver::response::TabState::capture_if_not_single(&self.state.state_arc(), context).await
   }
 
-  /// `### Open tabs` and a blank line, ahead of a snapshot, as Playwright
+  /// The sessions beside this one, if any, then `### Open tabs` and a blank line, ahead of a snapshot, as Playwright
   /// MCP lists the tabs beside every snapshot; empty when there is exactly
   /// one tab.
   pub(crate) async fn tabs_section(&self, context: &str) -> String {
+    let sessions = self.sessions_section(context).await;
     let Some(tabs) = self.open_tabs_if_not_single(context).await else {
-      return String::new();
+      return sessions;
     };
     let mut response = ferridriver::response::Response::new().with_secrets(self.secrets.clone());
     response.tabs(&tabs);
     let rendered = response.render();
     if rendered.is_empty() {
-      rendered
+      sessions
     } else {
-      format!("{rendered}\n")
+      format!("{sessions}{rendered}\n")
     }
   }
 
@@ -1123,6 +1134,23 @@ impl McpServer {
   /// Propagates a failure to launch or attach the context's browser, and
   /// whatever `f` returns.
   pub(crate) async fn on_page<F, Fut, T>(&self, session: Option<&String>, f: F) -> Result<T, ErrorData>
+  where
+    F: FnOnce(Arc<Page>, String) -> Fut,
+    Fut: std::future::Future<Output = Result<T, ErrorData>>,
+  {
+    let context = sess(session).to_string();
+    let _guard = self.session_guard(&context).await;
+    self.check_session_open(session).await?;
+    let page = Box::pin(self.page(&context)).await?;
+    f(page, context).await
+  }
+
+  /// [`Self::on_page`] for the tool whose purpose is to open the page it acts on.
+  ///
+  /// # Errors
+  ///
+  /// Propagates a failure to launch or attach the context's browser, and whatever `f` returns.
+  pub(crate) async fn on_opened_page<F, Fut, T>(&self, session: Option<&String>, f: F) -> Result<T, ErrorData>
   where
     F: FnOnce(Arc<Page>, String) -> Fut,
     Fut: std::future::Future<Output = Result<T, ErrorData>>,

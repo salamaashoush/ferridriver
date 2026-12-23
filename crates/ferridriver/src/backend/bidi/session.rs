@@ -28,6 +28,16 @@ pub(crate) struct LaunchedProfile {
   pub app_data: Option<tempfile::TempDir>,
 }
 
+/// Where the browser of a session came from. Only in a Firefox launched here may scripts run in
+/// the browser's own window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+  Connected,
+  Headless,
+  /// Launched with windows on the screen.
+  Headed,
+}
+
 /// A `BiDi` session -- holds the transport and session metadata.
 #[derive(Clone)]
 pub(crate) struct BidiSession {
@@ -46,8 +56,7 @@ pub(crate) struct BidiSession {
   unknown_commands: Arc<std::sync::Mutex<rustc_hash::FxHashSet<String>>>,
   /// The browsing context of the browser's own window, once asked for.
   browser_window: Arc<tokio::sync::Mutex<Option<String>>>,
-  /// Whether scripts may run in that window: only in a Firefox launched here.
-  system_access: bool,
+  origin: Origin,
   /// Whether scripts can run in a sandbox realm; cleared once the browser
   /// shows it has none.
   sandboxes: Arc<std::sync::atomic::AtomicBool>,
@@ -243,7 +252,7 @@ impl BidiSession {
       user_contexts,
       unknown_commands: Arc::default(),
       browser_window: Arc::default(),
-      system_access: false,
+      origin: Origin::Connected,
       sandboxes: Arc::new(std::sync::atomic::AtomicBool::new(true)),
       request_data_collector,
       scopes: Arc::default(),
@@ -333,7 +342,11 @@ impl BidiSession {
   /// # Errors
   /// Returns every other error `method` fails with.
   pub(crate) fn has_system_access(&self) -> bool {
-    self.system_access
+    self.origin != Origin::Connected
+  }
+
+  pub(crate) fn is_headful(&self) -> bool {
+    self.origin == Origin::Headed
   }
 
   /// The browsing context of a window of the browser itself, where scripts run with its rights.
@@ -577,7 +590,7 @@ impl BidiSession {
     debug!("Firefox BiDi endpoint: {ws_url}");
 
     let mut session = Box::pin(Self::connect_with_proxy(&ws_url, proxy)).await?;
-    session.system_access = true;
+    session.origin = if headless { Origin::Headless } else { Origin::Headed };
 
     Ok((session, group, profile_dir))
   }

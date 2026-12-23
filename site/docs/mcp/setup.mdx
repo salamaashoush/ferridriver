@@ -148,6 +148,54 @@ remoteArtifacts = true
 frameUntrusted = true
 ```
 
+## Page size
+
+With no size configured, pages open at 1280x720. In a headed Chromium or Firefox that is the size of a real window the page fills, so resizing the window by hand resizes the page. Give a size to hold it fixed:
+
+| Value | Page |
+|-------|------|
+| `1440x900` | Exactly that size, in a window with room for it |
+| `phone`, `tablet`, `laptop`, `desktop` | 390x844, 820x1180, 1440x900, 1920x1080 |
+| `window` | A window the page fills, the default |
+| `maximized` | A maximized window the page fills |
+
+An agent picks the size when it opens or changes a page, and one server drives any number of browsers and windows at once:
+
+```text title="tool calls"
+connect(session="shop", viewport="1440x900", open_url="https://example.com")
+connect(session="phone", device="iPhone 15", open_url="https://example.com")
+connect(session="firefox:main", browser="firefox", viewport="tablet")
+page(action="new", session="shop", new_window=true, viewport="900x700")
+page(action="resize", session="shop", viewport="maximized")
+```
+
+The part of `session` before `:` names a browser process and the part after it a login. `new_window` opens another window with the same login.
+
+The command line and the config set what a page gets when the call names no size:
+
+```bash title="terminal"
+ferridriver mcp --viewport 1440x900
+ferridriver mcp --device "iPhone 15"
+```
+
+```toml title="ferridriver.toml"
+[mcp.browser]
+viewport = "laptop"        # or { width = 1440, height = 900 }
+```
+
+`--viewport` and `--device` also apply to `ferridriver session open` and `ferridriver run --instance`.
+
+A window cannot be larger than the screen, and Chromium keeps it at least 500 pixels wide. A viewport larger than the screen is still emulated in full, but only part of it shows.
+
+## Idle browsers
+
+A headless browser the server launched is closed after an hour without a call, and the next call on its session says where the page was. Browsers with a window, ones the server only attached to, and ones being annotated stay open.
+
+```toml title="ferridriver.toml"
+[mcp]
+browserIdleTimeoutSecs = 600   # 0 keeps them open
+```
+
 ## Install browsers
 
 Install any supported browser directly through the CLI:

@@ -449,7 +449,76 @@ pub(super) fn resolve_chromium_for_channel(headless: bool, channel: Option<&str>
   if matches!(channel, Some("chromium" | "chrome-for-testing")) {
     return detect_chromium();
   }
+  if let Some(path) = channel.and_then(branded_executable) {
+    return path;
+  }
   resolve_chromium(headless)
+}
+
+/// Where the installer of a branded channel puts it (`registry/index.ts`). The path is answered
+/// whether or not the browser is there, so that a launch without it fails by naming it instead
+/// of opening another browser.
+fn branded_executable(channel: &str) -> Option<String> {
+  let (mac, linux, windows) = match channel {
+    "chrome" | "stable" => ("Google Chrome", "/opt/google/chrome/chrome", r"Google\Chrome"),
+    "chrome-beta" | "beta" => (
+      "Google Chrome Beta",
+      "/opt/google/chrome-beta/chrome",
+      r"Google\Chrome Beta",
+    ),
+    "chrome-dev" | "dev" => (
+      "Google Chrome Dev",
+      "/opt/google/chrome-unstable/chrome",
+      r"Google\Chrome Dev",
+    ),
+    "chrome-canary" | "canary" => (
+      "Google Chrome Canary",
+      "/opt/google/chrome-canary/chrome",
+      r"Google\Chrome SxS",
+    ),
+    "msedge" => ("Microsoft Edge", "/opt/microsoft/msedge/msedge", r"Microsoft\Edge"),
+    "msedge-beta" => (
+      "Microsoft Edge Beta",
+      "/opt/microsoft/msedge-beta/msedge",
+      r"Microsoft\Edge Beta",
+    ),
+    "msedge-dev" => (
+      "Microsoft Edge Dev",
+      "/opt/microsoft/msedge-dev/msedge",
+      r"Microsoft\Edge Dev",
+    ),
+    "msedge-canary" => (
+      "Microsoft Edge Canary",
+      "/opt/microsoft/msedge-canary/msedge",
+      r"Microsoft\Edge SxS",
+    ),
+    _ => return None,
+  };
+  let candidates: Vec<std::path::PathBuf> = if cfg!(target_os = "macos") {
+    let app = format!("Applications/{mac}.app/Contents/MacOS/{mac}");
+    let home = std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(&app));
+    std::iter::once(std::path::Path::new("/").join(&app))
+      .chain(home)
+      .collect()
+  } else if cfg!(target_os = "windows") {
+    let exe = if windows.starts_with("Google") {
+      "chrome.exe"
+    } else {
+      "msedge.exe"
+    };
+    ["LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"]
+      .into_iter()
+      .filter_map(std::env::var_os)
+      .map(|root| std::path::Path::new(&root).join(windows).join("Application").join(exe))
+      .collect()
+  } else {
+    vec![linux.into()]
+  };
+  candidates
+    .iter()
+    .find(|path| path.exists())
+    .or_else(|| candidates.first())
+    .map(|path| path.to_string_lossy().into_owned())
 }
 
 /// Auto-detect Chrome Headless Shell binary on the system.
@@ -742,4 +811,24 @@ pub fn detect_firefox() -> Result<String> {
   Err(FerriError::backend(
     "Firefox not found. Install with `ferridriver install firefox` or set FIREFOX_PATH.",
   ))
+}
+
+#[cfg(test)]
+mod channel_tests {
+  use super::{branded_executable, detect_chromium, resolve_chromium_for_channel};
+
+  #[test]
+  fn a_branded_channel_never_opens_another_browser() {
+    for channel in ["chrome", "stable", "beta", "chrome-canary", "msedge", "msedge-dev"] {
+      let path = resolve_chromium_for_channel(false, Some(channel));
+      assert_eq!(Some(&path), branded_executable(channel).as_ref(), "{channel}");
+      let brand = if channel.starts_with("msedge") {
+        "edge"
+      } else {
+        "chrome"
+      };
+      assert!(path.to_lowercase().contains(brand), "{channel}: {path}");
+    }
+    assert_eq!(resolve_chromium_for_channel(false, Some("chromium")), detect_chromium());
+  }
 }

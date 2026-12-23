@@ -352,12 +352,47 @@ impl BrowserState {
         .and_then(|ctx| ctx.cdp_context_id.clone())
     };
 
+    let window = (self.window_mode == super::WindowMode::Sized && inst.launched && !inst.headless)
+      .then(|| self.default_viewport.clone())
+      .flatten();
+
     Ok(PageOpenPlan {
+      window,
       browser: inst.browser.clone(),
       viewport: self.default_viewport.clone(),
       browser_context_id,
       no_defaults: self.context_defaults_policy == super::ContextDefaultsPolicy::Skip && &*key.context == "default",
     })
+  }
+
+  /// The sessions with a page open, named as a caller names them.
+  #[must_use]
+  pub fn open_session_names(&self) -> Vec<String> {
+    let mut names: Vec<String> = self
+      .instances
+      .iter()
+      .flat_map(|(instance, state)| {
+        state
+          .contexts
+          .iter()
+          .filter(|(_, context)| !context.pages.is_empty())
+          .map(move |(context, _)| match instance.as_str() {
+            "default" => context.clone(),
+            _ => format!("{instance}:{context}"),
+          })
+      })
+      .collect();
+    names.sort();
+    names
+  }
+
+  /// How many pages the context `composite` names has open.
+  pub(crate) fn open_page_count(&self, composite: &str) -> usize {
+    let key = self.session_key(composite);
+    self
+      .instance(&key.instance)
+      .and_then(|instance| instance.context(&key.context))
+      .map_or(0, |context| context.pages.len())
   }
 
   /// Record that `key`'s context now exists in the browser as

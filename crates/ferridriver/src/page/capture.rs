@@ -270,6 +270,38 @@ impl Page {
       .await
   }
 
+  /// Give the page a real window with a page area of this size, in place of an emulated viewport:
+  /// the page follows the window from then on. Without a window on the screen, or where the
+  /// browser sizes its window to the viewport anyway, this is [`Self::set_viewport_size`].
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the browser refuses to change the viewport.
+  pub async fn set_window_size(&self, width: i64, height: i64) -> Result<()> {
+    if !self.inner.has_own_window() {
+      return self.set_viewport_size(width, height).await;
+    }
+    self.inner.fill_window(Some((width, height))).await?;
+    self.set_cached_viewport(None);
+    Ok(())
+  }
+
+  /// Maximize the page's window and let the page fill it.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the browser has no window to maximize.
+  pub async fn maximize_window(&self) -> Result<()> {
+    if !self.inner.has_own_window() {
+      return Err(crate::error::FerriError::unsupported(
+        "maximizing needs a headed Chromium or Firefox",
+      ));
+    }
+    self.inner.fill_window(None).await?;
+    self.set_cached_viewport(None);
+    Ok(())
+  }
+
   // ── Input devices ───────────────────────────────────────────────────────
 
   /// Click at specific coordinates.

@@ -58,6 +58,12 @@ fn reject_conflicting_state_flags(args: &cli::RunArgs) -> anyhow::Result<()> {
        context, or `ferridriver session close` and open a new one."
     );
   }
+  if args.instance.is_none() && (args.size.viewport.is_some() || args.size.device.is_some()) {
+    anyhow::bail!(
+      "--viewport and --device size the page of the browser --instance names: without it, give the size to \
+       browser.newContext() in the script"
+    );
+  }
   Ok(())
 }
 
@@ -76,7 +82,10 @@ struct RunBrowser {
 
 /// Provision the browser `--instance` names, if any. Absent the flag nothing
 /// is launched: a script that never opens a browser pays for none.
-async fn provision_for_run(mcp: ferridriver_config::mcp::McpConfig, args: &cli::RunArgs) -> anyhow::Result<RunBrowser> {
+async fn provision_for_run(
+  mut mcp: ferridriver_config::mcp::McpConfig,
+  args: &cli::RunArgs,
+) -> anyhow::Result<RunBrowser> {
   let Some(name) = args.instance.as_deref() else {
     return Ok(RunBrowser {
       page: None,
@@ -85,6 +94,7 @@ async fn provision_for_run(mcp: ferridriver_config::mcp::McpConfig, args: &cli::
       owned: None,
     });
   };
+  args.size.apply(&mut mcp.browser);
   // Boxed: the future holds the whole `[mcp]` config plus the launch state it
   // builds, which is several kilobytes to carry inline on the stack.
   let p = Box::pin(instance::provision_instance(mcp, name, args.headed, args.fresh, None)).await?;
@@ -167,7 +177,7 @@ pub(crate) async fn run(file_config: FerridriverConfig, args: cli::RunArgs) -> a
     context: browser_context,
     browser,
     owned: owned_browser,
-  } = provision_for_run(*file_config.mcp, &args).await?;
+  } = Box::pin(provision_for_run(*file_config.mcp, &args)).await?;
 
   let ctx = ferridriver_script::RunContext {
     vars: Arc::new(ferridriver_script::InMemoryVars::new()),

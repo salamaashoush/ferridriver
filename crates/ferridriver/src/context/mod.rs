@@ -590,7 +590,16 @@ impl ContextRef {
       let plan = state.page_open_plan(&self.key)?;
       (opts, plan)
     };
-    let effective_viewport = effective_viewport(ctx_opts.as_ref(), plan.viewport.clone());
+    let window = plan.window.clone().filter(|_| {
+      ctx_opts
+        .as_ref()
+        .is_none_or(|opts| opts.viewport == crate::options::ViewportOption::Default)
+    });
+    let effective_viewport = if window.is_some() {
+      None
+    } else {
+      effective_viewport(ctx_opts.as_ref(), plan.viewport.clone())
+    };
 
     let (any_page, browser_context_id) = if &*self.key.context == "default" {
       (
@@ -658,6 +667,13 @@ impl ContextRef {
       Box::pin(page.inner().set_proxy(proxy)).await?;
     }
 
+    if let Some(size) = window
+      // Firefox opens every page in a window of its own, Chromium the pages of a context in one.
+      && (options.window || matches!(page.inner(), AnyPage::Bidi(_)) || self.state.read().await.open_page_count(&composite) == 1)
+    {
+      page.set_window_size(size.width, size.height).await?;
+    }
+
     if !(plan.no_defaults && ctx_opts.is_none()) {
       apply_context_options_or_defaults(&page, ctx_opts.as_ref()).await?;
     }
@@ -672,6 +688,19 @@ impl ContextRef {
 
     Box::pin(registries.apply(&composite, &page)).await?;
 
+    self.record_in_trace(&page).await;
+
+    // Playwright fires `browserContext.on('page')` for every page
+    // created in the context; a `waitForEvent('page')` registered
+    // before this `newPage` call resolves with the same wrapper the
+    // caller receives.
+    self.emit_page_created(Arc::clone(&page));
+
+    Ok(page)
+  }
+
+  /// Have a trace being recorded take in a page just opened.
+  async fn record_in_trace(&self, page: &Arc<Page>) {
     // A trace with screenshots films every page of the context —
     // including ones opened mid-recording.
     if let Some(recorder) = crate::trace::recorder_for(&self.key.to_composite()) {
@@ -688,14 +717,6 @@ impl ContextRef {
         tracing::debug!(target: "ferridriver::trace", "snapshot streamer eval skipped: {e}");
       }
     }
-
-    // Playwright fires `browserContext.on('page')` for every page
-    // created in the context; a `waitForEvent('page')` registered
-    // before this `newPage` call resolves with the same wrapper the
-    // caller receives.
-    self.emit_page_created(Arc::clone(&page));
-
-    Ok(page)
   }
 
   /// A new wrapper of this context's open page whose wrappers share

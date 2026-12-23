@@ -1,8 +1,9 @@
-use crate::params::{ConnectParams, NavigateParams, PageAction, PageParams};
+use crate::params::{ConnectParams, NavigateParams, PageAction, PageParams, SizeParams};
 use crate::server::{McpServer, sess};
-use ferridriver::options::BrowserKind;
+use ferridriver::options::{BrowserContextOptions, BrowserKind, ViewportOption};
 use ferridriver::state::LaunchInstanceRequest;
 use ferridriver_annotate::PageAnnotations as _;
+use ferridriver_config::browser::{ViewportConfig, ViewportOverride};
 use rmcp::{ErrorData, handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_router};
 use rustc_hash::FxHashMap;
 use std::fmt::Write;
@@ -48,7 +49,7 @@ impl McpServer {
     )
     .await;
     let out = self
-      .on_page(p.session.as_opt(), async |page, s| {
+      .on_opened_page(p.session.as_opt(), async |page, s| {
         let opts = ferridriver::options::GotoOptions {
           wait_until: Some(p.wait_until.unwrap_or_default().into()),
           timeout: None,
@@ -66,7 +67,7 @@ impl McpServer {
   #[tool(
     name = "page",
     title = "Manage Tabs",
-    description = "Manage tabs, history, contexts, and browser instances. Popups stay unfocused until selected via `list` + `select` (invalidates old refs). Teardown scopes: `close_context` (one session), `close_instance` (one browser), `close_browser` (all).",
+    description = "Manage tabs, history, page size (`resize`), contexts, and browser instances. Popups stay unfocused until selected via `list` + `select` (invalidates old refs). Teardown scopes: `close_context` (one session), `close_instance` (one browser), `close_browser` (all).",
     annotations(read_only_hint = false, destructive_hint = true, open_world_hint = false)
   )]
   async fn page_manage(&self, Parameters(p): Parameters<PageParams>) -> Result<CallToolResult, ErrorData> {
@@ -103,7 +104,16 @@ impl McpServer {
           .on_session(p.session.as_opt(), async |s| {
             let url = p.url.as_deref().unwrap_or("about:blank");
             let ctx_ref = ferridriver::context::ContextRef::new_async(self.state.state_arc(), s.clone()).await;
-            let page = Box::pin(ctx_ref.new_page()).await.map_err(Self::err)?;
+            let options = ferridriver::options::NewPageOptions {
+              window: p.new_window,
+              ..Default::default()
+            };
+            let page = Box::pin(ctx_ref.new_page_with_options(options))
+              .await
+              .map_err(Self::err)?;
+            if !p.size.is_empty() {
+              Self::apply_size(&page, &p.size, &self.sized_options(&s, &p.size).await?).await?;
+            }
             if url != "about:blank" {
               page.goto(url).await.map_err(Self::err)?;
             }
@@ -178,6 +188,23 @@ impl McpServer {
         Ok(self.ok_text(out))
       },
       PageAction::Instances => Ok(self.ok_text(self.render_instances_inventory().await)),
+      PageAction::Resize => {
+        if p.size.is_empty() {
+          return Err(Self::err("'viewport' or 'device' required for resize"));
+        }
+        self
+          .on_page(p.session.as_opt(), async |page, s| {
+            let options = self.sized_options(&s, &p.size).await?;
+            Self::apply_size(&page, &p.size, &options).await?;
+            self
+              .state
+              .read()
+              .await
+              .set_context_options(&self.state.session_key(&s).await.to_composite(), options);
+            Box::pin(self.action_ok(&page, &s, "Page resized.")).await
+          })
+          .await
+      },
       PageAction::CloseContext => {
         self
           .on_session(p.session.as_opt(), async |s| {
@@ -194,26 +221,8 @@ impl McpServer {
       PageAction::CloseInstance => {
         let s = sess(p.session.as_opt());
         let _guard = self.session_guard(s).await;
-        let known = self.state.known_instances().await;
-        let instance = ferridriver::state::SessionKey::parse_with(s, &known).instance;
-        let closed = self
-          .state
-          .write()
-          .await
-          .close_instance(&instance)
-          .await
-          .map_err(Self::err)?;
-        self.invalidate_all_caches();
-        // Session names are free-form, so match the way they are routed:
-        // everything before ':' (or the whole name for the default
-        // instance) selects the browser that just went away. Resolved
-        // against the same vocabulary, or a bare key naming an instance
-        // would keep a VM bound to the browser that just died.
-        self
-          .sessions
-          .remove_matching(|name| *ferridriver::state::SessionKey::parse_with(name, &known).instance == *instance)
-          .await
-          .map_err(Self::err)?;
+        let instance = self.state.session_key(s).await.instance.to_string();
+        let closed = self.close_browser_instance(&instance).await?;
         let msg = if closed {
           format!(
             "Closed browser instance '{instance}'. Other instances keep running; \
@@ -232,7 +241,72 @@ impl McpServer {
   }
 }
 
+impl SizeParams {
+  fn is_empty(&self) -> bool {
+    self.viewport.is_none() && self.device.is_none()
+  }
+
+  fn viewport(&self) -> Result<Option<ViewportOverride>, ErrorData> {
+    self
+      .viewport
+      .as_deref()
+      .map(|text| text.parse().map_err(McpServer::err))
+      .transpose()
+  }
+}
+
 impl McpServer {
+  /// The context options of `session` with `size` in them.
+  async fn sized_options(&self, session: &str, size: &SizeParams) -> Result<BrowserContextOptions, ErrorData> {
+    let key = self.state.session_key(session).await.to_composite();
+    let mut options = self.state.read().await.get_context_options(&key).unwrap_or_default();
+    if let Some(name) = size.device.as_deref() {
+      let device = ferridriver::devices::get(name).ok_or_else(|| {
+        Self::err(format!(
+          "unknown device '{name}': use a name from Playwright's devices, such as 'iPhone 15'"
+        ))
+      })?;
+      options.viewport = ViewportOption::Size {
+        width: device.viewport.width,
+        height: device.viewport.height,
+      };
+      options.screen = device.screen.map(|screen| ferridriver::options::ScreenSize {
+        width: screen.width,
+        height: screen.height,
+      });
+      options.device_scale_factor = Some(device.device_scale_factor);
+      options.is_mobile = Some(device.is_mobile);
+      options.has_touch = Some(device.has_touch);
+      options.user_agent = Some(device.user_agent.to_string());
+    }
+    if let Some(viewport) = size.viewport()? {
+      options.viewport = viewport.option();
+    }
+    Ok(options)
+  }
+
+  /// Give an open page the size that `options` now have.
+  async fn apply_size(
+    page: &Arc<ferridriver::Page>,
+    size: &SizeParams,
+    options: &BrowserContextOptions,
+  ) -> Result<(), ErrorData> {
+    let emulates = size.device.is_some()
+      || options.is_mobile.is_some()
+      || options.has_touch.is_some()
+      || options.device_scale_factor.is_some();
+    match size.viewport()? {
+      Some(ViewportOverride::Window) => {
+        let window = ViewportConfig::default();
+        page.set_window_size(window.width, window.height).await
+      },
+      Some(ViewportOverride::Maximized) => page.maximize_window().await,
+      Some(ViewportOverride::Size(size)) if !emulates => page.set_viewport_size(size.width, size.height).await,
+      _ => Box::pin(page.apply_context_options(options)).await,
+    }
+    .map_err(Self::err)
+  }
+
   async fn connect_impl(
     &self,
     p: ConnectParams,
@@ -392,6 +466,10 @@ impl McpServer {
     };
 
     let page = Box::pin(self.page(session)).await?;
+    if !p.size.is_empty() {
+      let options = self.sized_options(session, &p.size).await?;
+      Self::apply_size(&page, &p.size, &options).await?;
+    }
     let hud_note = self
       .apply_connect_post_actions(&page, session, instance, p.open_url.as_deref(), p.annotate, peer)
       .await?;
@@ -411,10 +489,11 @@ impl McpServer {
     instance: &str,
     peer: Option<&rmcp::service::Peer<rmcp::RoleServer>>,
   ) -> Result<CallToolResult, ErrorData> {
-    if p.browser.is_none() && p.headless.is_none() && p.open_url.is_none() && p.annotate.is_none() {
+    if p.browser.is_none() && p.headless.is_none() && p.open_url.is_none() && p.annotate.is_none() && p.size.is_empty()
+    {
       return Err(Self::err(
         "Provide debugger `url` or `auto_discover: true` to attach, or at least one of \
-         `browser`, `headless`, `open_url`, or `annotate` to launch or switch a browser session.",
+         `browser`, `headless`, `viewport`, `device`, `open_url`, or `annotate` to launch or switch a browser session.",
       ));
     }
 
@@ -448,11 +527,10 @@ impl McpServer {
     if browser_kind == BrowserKind::Lightpanda && !headless {
       return Err(Self::err("Lightpanda only supports headless mode (headless: true)."));
     }
-    if p.annotate == Some(true) && browser_kind != BrowserKind::Chromium {
-      return Err(Self::err(format!(
-        "annotate: true requires Chromium, not {}.",
-        browser_kind.name()
-      )));
+    if p.annotate == Some(true) && browser_kind == BrowserKind::Lightpanda {
+      return Err(Self::err(
+        "annotate: true needs a browser that draws pages, which Lightpanda does not.",
+      ));
     }
     if p.annotate == Some(true) && headless && !self.annotation_mode().allows_remote() {
       return Err(Self::err("annotate: true requires a headed browser (headless: false)."));
@@ -467,9 +545,22 @@ impl McpServer {
       preserve_state: p.preserve_state.unwrap_or(true),
       ..Default::default()
     };
+    let had_page = self.existing_page(session).await.is_some();
+    let sized = if p.size.is_empty() {
+      None
+    } else {
+      let options = self.sized_options(session, &p.size).await?;
+      let key = self.state.session_key(session).await.to_composite();
+      self.state.read().await.set_context_options(&key, options.clone());
+      Some(options)
+    };
     let outcome = self.launch_or_switch_browser(session, req).await?;
 
     let page = Box::pin(self.page(session)).await?;
+    // A page opened just now has the size from its context.
+    if let Some(options) = sized.filter(|_| had_page && !outcome.relaunched) {
+      Self::apply_size(&page, &p.size, &options).await?;
+    }
     let hud_note = self
       .apply_connect_post_actions(&page, session, instance, p.open_url.as_deref(), p.annotate, peer)
       .await?;
@@ -562,7 +653,7 @@ mod tests {
   use ferridriver::state::ConnectMode;
   use rmcp::handler::server::wrapper::Parameters;
 
-  use crate::params::{BrowserChoice, ConnectParams, PageAction, PageParams, SessionParam};
+  use crate::params::{BrowserChoice, ConnectParams, PageAction, PageParams, SessionParam, SizeParams};
   use crate::server::{McpServer, McpServerConfig};
 
   struct StrictSandboxConfig;
@@ -710,21 +801,21 @@ mod tests {
       err_lightpanda_headed.message
     );
 
-    let err_firefox_annotate = server
+    let err_lightpanda_annotate = server
       .connect_impl(
         ConnectParams {
-          browser: Some(BrowserChoice::Firefox),
+          browser: Some(BrowserChoice::Lightpanda),
           annotate: Some(true),
           ..Default::default()
         },
         None,
       )
       .await
-      .expect_err("connect(firefox, annotate=true) must fail fast");
+      .expect_err("connect(lightpanda, annotate=true) must fail fast");
     assert!(
-      err_firefox_annotate.message.contains("Chromium"),
+      err_lightpanda_annotate.message.contains("Lightpanda"),
       "{}",
-      err_firefox_annotate.message
+      err_lightpanda_annotate.message
     );
 
     let err_empty = server
@@ -742,6 +833,8 @@ mod tests {
         action: PageAction::Instances,
         url: None,
         page_index: None,
+        new_window: false,
+        size: SizeParams::default(),
         session: SessionParam::default(),
       }))
       .await
@@ -808,6 +901,8 @@ mod tests {
         action: PageAction::New,
         url: Some("http://169.254.169.254/latest/meta-data/".to_owned()),
         page_index: None,
+        new_window: false,
+        size: SizeParams::default(),
         session: SessionParam::default(),
       }))
       .await

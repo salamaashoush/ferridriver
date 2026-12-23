@@ -1,4 +1,4 @@
-//! `ferridriver annotate [url]` — launch or attach to a headed Chromium browser
+//! `ferridriver annotate [url]` — launch or attach to a headed browser
 //! with the live visual UI annotation HUD (Mode B) enabled and optional
 //! loopback discovery + co-hosted Streamable HTTP MCP server.
 
@@ -17,12 +17,13 @@ use ferridriver::state::{BrowserState, ConnectMode};
 use ferridriver::{Browser, BrowserType};
 use ferridriver_annotate::{
   AnnotateDiscoveryDescriptor, AnnotateEventDescriptor, AnnotateOptions, AnnotationBatch, AnnotationStore,
-  BatchNotifyFn, Feedback, Inbox, is_loopback_ws_endpoint, read_live_event_descriptor, remove_discovery_descriptor,
-  write_discovery_descriptor,
+  BatchNotifyFn, Feedback, Inbox, format_batch_markdown, is_loopback_ws_endpoint, read_live_event_descriptor,
+  remove_discovery_descriptor, write_discovery_descriptor,
 };
 use ferridriver_config::FerridriverConfig;
 use ferridriver_mcp::McpServer;
 use ferridriver_mcp::mcp::{HttpClient, HttpOptions, Served, serve_http_on_listener};
+use ferridriver_mcp::server::EventBridgeHandle;
 use ferridriver_session::{Registry, SessionClient};
 
 use crate::cli;
@@ -73,7 +74,8 @@ impl Drop for DiscoveryGuard {
 
 struct AcquiredBrowser {
   browser: Browser,
-  ws_endpoint: String,
+  /// Where other processes can attach: Chromium only.
+  ws_endpoint: Option<String>,
   closed: futures::future::BoxFuture<'static, ()>,
   owns_browser: bool,
 }
@@ -103,7 +105,8 @@ pub(crate) async fn run(config: FerridriverConfig, args: cli::AnnotateArgs) -> a
     return run_wait(wait_args).await;
   }
 
-  let acquired = Box::pin(acquire_browser(&config, &args)).await?;
+  let kind = browser_to_annotate(&config, &args)?;
+  let acquired = Box::pin(acquire_browser(&config, &args, kind)).await?;
   let output_dir = args
     .output_dir
     .clone()
@@ -122,7 +125,16 @@ pub(crate) async fn run(config: FerridriverConfig, args: cli::AnnotateArgs) -> a
     _ => args.url.clone().unwrap_or_else(|| "about:blank".to_string()),
   };
 
-  let (store, inbox, on_batch) = open_store(&output_dir);
+  let bridge = Bridge::default();
+  let (store, inbox, on_batch) = open_store(&output_dir, &bridge);
+  match EventBridgeHandle::start("window".to_owned(), Some(Arc::clone(&store))).await {
+    Ok(started) => {
+      let _ = bridge.set(started);
+    },
+    Err(err) => ui::note(&ui::warning(&format!(
+      "`annotate wait` cannot reach this window: {err}"
+    ))),
+  }
   let annotate_options = AnnotateOptions {
     prompt: args.prompt.clone(),
     workspace_root: std::env::current_dir().ok(),
@@ -134,15 +146,8 @@ pub(crate) async fn run(config: FerridriverConfig, args: cli::AnnotateArgs) -> a
     .await
     .context("enabling live visual annotation HUD")?;
 
-  let descriptor = AnnotateDiscoveryDescriptor {
-    ws_endpoint: acquired.ws_endpoint.clone(),
-    pid: std::process::id(),
-    url: effective_url.clone(),
-    started_at_ms: now_ms(),
-    inbox: inbox.as_ref().map(|inbox| inbox.dir().to_path_buf()),
-  };
-
-  let mut discovery_guard = match DiscoveryGuard::register(&descriptor) {
+  let registered = announce(&acquired, &effective_url, inbox.as_ref());
+  let mut discovery_guard = match registered {
     Ok(guard) => guard,
     Err(err) => {
       page.disable_annotations().await;
@@ -153,8 +158,8 @@ pub(crate) async fn run(config: FerridriverConfig, args: cli::AnnotateArgs) -> a
     },
   };
 
-  let mut co_hosted_mcp = if let Some(port) = args.mcp_port {
-    match Box::pin(start_co_hosted_mcp(config, acquired.ws_endpoint.clone(), port)).await {
+  let mut co_hosted_mcp = if let (Some(port), Some(ws_endpoint)) = (args.mcp_port, acquired.ws_endpoint.clone()) {
+    match Box::pin(start_co_hosted_mcp(config, ws_endpoint, port)).await {
       Ok(mcp) => Some(mcp),
       Err(err) => {
         page.disable_annotations().await;
@@ -205,9 +210,46 @@ pub(crate) async fn run(config: FerridriverConfig, args: cli::AnnotateArgs) -> a
   }
 }
 
+/// Which browser to open or attach to, refusing what cannot work before anything is launched.
+fn browser_to_annotate(config: &FerridriverConfig, args: &cli::AnnotateArgs) -> anyhow::Result<BrowserKind> {
+  let attaches = args.auto_connect || args.attach.is_some() || args.ws_endpoint.is_some();
+  let kind = match args.browser {
+    Some(kind) => kind,
+    None if attaches => BrowserKind::Chromium,
+    None => config.mcp.browser.browser.unwrap_or(BrowserKind::Chromium),
+  };
+  if kind == BrowserKind::Lightpanda {
+    anyhow::bail!("Lightpanda draws nothing, so its pages cannot be annotated");
+  }
+  if kind != BrowserKind::Chromium && args.mcp_port.is_some() {
+    anyhow::bail!(
+      "--mcp-port shares the window over Chromium's protocol; for {name} run `ferridriver mcp --browser {name} --annotate` instead",
+      name = kind.name()
+    );
+  }
+  Ok(kind)
+}
+
+/// Let MCP servers on this machine find the window, where they can attach to it.
+fn announce(acquired: &AcquiredBrowser, url: &str, inbox: Option<&Inbox>) -> anyhow::Result<Option<DiscoveryGuard>> {
+  let Some(ref ws_endpoint) = acquired.ws_endpoint else {
+    return Ok(None);
+  };
+  DiscoveryGuard::register(&AnnotateDiscoveryDescriptor {
+    ws_endpoint: ws_endpoint.clone(),
+    pid: std::process::id(),
+    url: url.to_owned(),
+    started_at_ms: now_ms(),
+    inbox: inbox.map(|inbox| inbox.dir().to_path_buf()),
+  })
+}
+
+/// The window's `annotate wait` endpoint, once it is up.
+type Bridge = Arc<std::sync::OnceLock<EventBridgeHandle>>;
+
 /// Where feedback is kept, and where it is left for an MCP server of this project, which
 /// picks it up now or when it starts.
-fn open_store(output_dir: &Path) -> (Arc<AnnotationStore>, Option<Inbox>, BatchNotifyFn) {
+fn open_store(output_dir: &Path, bridge: &Bridge) -> (Arc<AnnotationStore>, Option<Inbox>, BatchNotifyFn) {
   let inbox = std::env::current_dir().ok().map(|dir| Inbox::of_workspace(&dir));
   let store = Arc::new(AnnotationStore::open(
     &output_dir.join("annotations").join("saved").join("window.json"),
@@ -217,19 +259,41 @@ fn open_store(output_dir: &Path) -> (Arc<AnnotationStore>, Option<Inbox>, BatchN
     store.set_outbox(inbox.clone());
   }
   let left_in = inbox.clone();
+  let bridge = Arc::clone(bridge);
+  let known = Arc::clone(&store);
+  let publish = move |batch: &AnnotationBatch, pin: Option<&str>, markdown: String| {
+    if let Some(bridge) = bridge.get() {
+      let json = serde_json::to_value(batch).unwrap_or(serde_json::Value::Null);
+      let _ = bridge.publish(batch.id.clone(), pin.map(str::to_owned), markdown, json);
+    }
+  };
   let on_batch: BatchNotifyFn = Arc::new(move |feedback| match feedback {
     Feedback::Batch(batch) => {
+      publish(batch, None, format_batch_markdown(batch));
       if let Some(Err(err)) = left_in.as_ref().map(|inbox| inbox.leave_batch(batch)) {
         ui::note(&ui::warning(&format!("cannot leave {} for an agent: {err}", batch.id)));
       }
       ui::note(&format_batch_queued_line(batch));
     },
-    Feedback::Reply(reply) => ui::note(&format!("Reply on {} #{}", reply.batch_id, reply.pin.number)),
+    Feedback::Reply(reply) => {
+      if let (Some(batch), Some(message)) = (known.get(&reply.batch_id), reply.pin.thread.last()) {
+        let markdown = format!(
+          "# Reply on `{}` #{}\n\n{}",
+          reply.batch_id, reply.pin.number, message.text
+        );
+        publish(&batch, Some(&reply.pin.id), markdown);
+      }
+      ui::note(&format!("Reply on {} #{}", reply.batch_id, reply.pin.number));
+    },
   });
   (store, inbox, on_batch)
 }
 
-async fn acquire_browser(config: &FerridriverConfig, args: &cli::AnnotateArgs) -> anyhow::Result<AcquiredBrowser> {
+async fn acquire_browser(
+  config: &FerridriverConfig,
+  args: &cli::AnnotateArgs,
+  kind: BrowserKind,
+) -> anyhow::Result<AcquiredBrowser> {
   let (browser, owns_browser, fallback_ws) = if let Some(ref ws_url) = args.ws_endpoint {
     let browser = Box::pin(
       BrowserType::with_backend(BrowserKind::Chromium, BackendKind::CdpWs)
@@ -272,20 +336,27 @@ async fn acquire_browser(config: &FerridriverConfig, args: &cli::AnnotateArgs) -
       .with_context(|| format!("auto-connecting to running {channel} via DevToolsActivePort"))?;
     (Browser::from_state(state), false, None)
   } else {
-    let executable_path = args
-      .executable_path
-      .clone()
-      .or_else(|| config.mcp.browser.executable_path.clone());
+    let chromium = kind == BrowserKind::Chromium;
+    let configured = config.mcp.browser.browser.unwrap_or(BrowserKind::Chromium) == kind;
+    let executable_path = args.executable_path.clone().or_else(|| {
+      let path = config.mcp.browser.executable_path.clone();
+      path.filter(|_| configured)
+    });
     let user_data_dir = args
       .user_data_dir
       .clone()
       .or_else(|| config.mcp.browser.user_data_dir.clone());
     let plan = LaunchPlan {
-      backend: BackendKind::CdpWs,
-      kind: BrowserKind::Chromium,
+      // Over a socket, so that others can attach.
+      backend: if chromium {
+        BackendKind::CdpWs
+      } else {
+        kind.default_backend()
+      },
+      kind,
       headless: false,
       executable_path,
-      args: config.mcp.chrome_args(),
+      args: if chromium { config.mcp.chrome_args() } else { Vec::new() },
       channel: args.browser_channel.clone(),
       user_data_dir,
       default_viewport: None,
@@ -294,7 +365,7 @@ async fn acquire_browser(config: &FerridriverConfig, args: &cli::AnnotateArgs) -
     let mut state = BrowserState::with_plan(ConnectMode::Launch, plan);
     Box::pin(state.ensure_browser())
       .await
-      .context("launching headed Chromium over CDP WebSocket")?;
+      .with_context(|| format!("launching a {} window", kind.name()))?;
     (Browser::from_state(state), true, None)
   };
 
@@ -302,15 +373,12 @@ async fn acquire_browser(config: &FerridriverConfig, args: &cli::AnnotateArgs) -
     let default_ctx = browser.default_context();
     let state = browser.state().read().await;
     let key = state.session_key(default_ctx.name());
-    let plan = state
-      .page_open_plan(&key)
-      .context("inspecting launched Chromium browser plan")?;
-    let ws = plan
-      .browser
-      .cdp_ws_endpoint()
-      .map(str::to_owned)
-      .or(fallback_ws)
-      .ok_or_else(|| anyhow::anyhow!("Chromium browser did not expose a CDP WebSocket endpoint"))?;
+    let plan = state.page_open_plan(&key).context("inspecting the launched browser")?;
+    let ws = plan.browser.cdp_ws_endpoint().map(str::to_owned).or(fallback_ws);
+    anyhow::ensure!(
+      ws.is_some() || kind != BrowserKind::Chromium,
+      "Chromium browser did not expose a CDP WebSocket endpoint"
+    );
     let closed = plan.browser.closed();
     (ws, closed)
   };
@@ -513,7 +581,7 @@ fn print_startup_banner(url: &str, output_dir: &Path, discovery_registered: bool
   } else {
     ui::stderrln!(
       "{}",
-      ui::kv("Discovery", "skipped (remote CDP endpoint; loopback-only discovery)")
+      ui::kv("Discovery", "skipped (needs a Chromium window on this machine)")
     );
   }
   if let Some(addr) = mcp_addr {
@@ -997,7 +1065,7 @@ async fn wait_for_event_descriptor(
     let remaining = lookup_deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
       return Err(anyhow::anyhow!(
-        "No live annotation event bridge found (enable annotations via 'ferridriver mcp' connect/annotate first)."
+        "No annotation window found: open one with `ferridriver annotate <url>`, or have an agent enable annotations."
       ));
     }
     let sleep_for = remaining.min(WAIT_DESCRIPTOR_POLL_INTERVAL);

@@ -52,6 +52,8 @@ pub struct CreateTarget<'a> {
   pub height: Option<u32>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub background: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub new_window: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -253,6 +255,7 @@ mod tests {
       width: None,
       height: None,
       background: None,
+      new_window: None,
     })
     .unwrap();
     assert!(default.get("background").is_none());
@@ -263,6 +266,7 @@ mod tests {
       width: None,
       height: None,
       background: Some(true),
+      new_window: None,
     })
     .unwrap();
     assert_eq!(bg.get("background"), Some(&serde_json::Value::Bool(true)));

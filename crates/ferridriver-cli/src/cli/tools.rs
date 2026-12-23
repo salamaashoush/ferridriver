@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
 
-use super::browser::{BrowserArgs, TransportArgs};
+use super::browser::{BrowserArgs, PageSizeArgs, TransportArgs};
 
 /// Target coding-agent platforms for `ferridriver init --agents`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, clap::ValueEnum)]
@@ -126,6 +126,9 @@ pub(crate) struct McpArgs {
   pub browser: BrowserArgs,
 
   #[command(flatten)]
+  pub size: PageSizeArgs,
+
+  #[command(flatten)]
   pub transport: TransportArgs,
 
   /// Execution sandbox profile (`standard` or `strict`). In `strict` mode,
@@ -210,6 +213,15 @@ pub(crate) struct AnnotateArgs {
     help_heading = "Connection"
   )]
   pub ws_endpoint: Option<String>,
+
+  /// Browser to launch: any but `lightpanda`, which draws nothing. Real Safari takes no input by
+  /// hand while automated; `webkit` is its engine without that limit.
+  #[arg(
+    long,
+    conflicts_with_all = ["attach", "ws_endpoint", "auto_connect"],
+    help_heading = "Browser"
+  )]
+  pub browser: Option<ferridriver::options::BrowserKind>,
 
   /// Browser channel for `--auto-connect` or launch (e.g. `chrome`, `beta`, `dev`, `canary`, `chromium`).
   #[arg(

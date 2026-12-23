@@ -124,6 +124,12 @@ pub trait McpServerConfig: Send + Sync + 'static {
     Some(ferridriver::options::ViewportConfig::default())
   }
 
+  /// Whether a page on the screen fills a real window of [`Self::default_viewport`] rather than
+  /// having that size emulated in it, so whoever watches can resize it.
+  fn pages_fill_window(&self) -> bool {
+    true
+  }
+
   /// Options of the contexts this server opens pages in (a device's
   /// viewport, user agent, scale factor, mobile and touch flags), beyond
   /// the viewport [`Self::default_viewport`] gives. `None` leaves those
@@ -227,6 +233,11 @@ pub trait McpServerConfig: Send + Sync + 'static {
     None
   }
 
+  /// How long a headless browser launched here may go unused before it is closed.
+  fn browser_idle_timeout(&self) -> Option<std::time::Duration> {
+    None
+  }
+
   /// Origin-scoped secrets eligible for blind injection via `secrets.fill`
   /// inside `run_script`.
   ///
@@ -299,13 +310,16 @@ API calls, mocking, and structured extraction; use `evaluate` for quick in-page 
 and extension tools via `webmcp_tools` / `webmcp_call` and `ferridriver_extensions`.\n\
 \n\
 == SESSION KEYS & TABS ==\n\
-Every tool accepts `session` (`'instance:context'`, default `'default'`). Instance selects the \
-browser process/env; context isolates cookies/storage. `vars` persist per session across \
+Every tool accepts `session` (`'instance:context'`, default `'default'`). Keep one session for a \
+task and pass its name on every call: a new name opens a new window. Instance selects the \
+browser process/env; context isolates cookies/storage. A call on a session that is not open lists \
+the ones that are. `vars` persist per session across \
 `run_script` calls.\n\
 Refs (`eN`) expire on DOM mutation or navigation — prefer locators (`page.getByRole`, \
 `page.locator`) in scripts. Manage tabs, contexts, and browsers with `page` (`list`, `instances`, `select`, \
 `new`, `close`, `back`, `forward`, `reload`, `close_context`, `close_instance`, `close_browser`). \
-Switch browsers or headed/headless mode at runtime via `connect`, inspect live instances with \
+Switch browsers or headed/headless mode, or set `viewport`/`device`, at runtime via `connect`; \
+change an open page with `page(action='resize')`, inspect live instances with \
 `page(action='instances')`, and use `annotate` for live visual feedback (see `ferridriver://docs/annotate`). \
 Newly opened tabs appear under `### Open tabs` and stay unfocused until selected.\n\
 \n\

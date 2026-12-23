@@ -173,20 +173,7 @@ impl CdpPage {
     // method. Media is layered with the page's own overrides by
     // `AnyPage::apply_context_options`.
     if opts.viewport.is_maximized() {
-      pending.push((
-        "viewport",
-        Box::pin(async move {
-          let _ = self
-            .configure("Emulation.clearDeviceMetricsOverride", serde_json::json!({}))
-            .await;
-          *self
-            .last_metrics_params
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-          self.maximize_window().await;
-          Ok(())
-        }),
-      ));
+      pending.push(("viewport", Box::pin(async move { self.fill_window(None).await })));
     } else if let Some(vp) = opts.resolved_viewport() {
       pending.push(("viewport", Box::pin(async move { self.emulate_viewport(&vp).await })));
     }
@@ -412,6 +399,28 @@ impl CdpPage {
     Some(id)
   }
 
+  pub(crate) async fn fill_window(&self, size: Option<(i64, i64)>) -> Result<()> {
+    self
+      .configure("Emulation.clearDeviceMetricsOverride", serde_json::json!({}))
+      .await?;
+    *self
+      .last_metrics_params
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    match size {
+      Some((width, height)) => {
+        let config = crate::options::ViewportConfig {
+          width,
+          height,
+          ..Default::default()
+        };
+        self.fit_window(&config).await;
+      },
+      None => self.maximize_window().await,
+    }
+    Ok(())
+  }
+
   /// Maximize the browser window containing this page's target
   /// (`viewport: "maximized"`, Playwright #43363).
   async fn maximize_window(&self) {
@@ -430,48 +439,50 @@ impl CdpPage {
     }
   }
 
-  /// Size the browser window so its content area is exactly `config`.
+  /// Size the browser window so the page area in it is exactly `config`.
   ///
-  /// Playwright resizes the window alongside every viewport emulation
-  /// (`chromium/crPage.ts::_updateViewport`) and ferridriver did not,
-  /// which left a headed browser showing the viewport letterboxed
-  /// inside whatever bounds the window happened to have — and a browser
-  /// launched against a persistent profile starts at the bounds Chrome
-  /// restored from that profile's last run, so the window carried a
-  /// stale size across every later session.
-  async fn resize_window_for(&self, config: &crate::options::ViewportConfig) {
+  /// The size is best-effort: emulation gives the page its viewport whatever the window does, and
+  /// Chrome keeps a window at least 500px wide and within the display.
+  pub(super) async fn fit_window(&self, config: &crate::options::ViewportConfig) {
     if self.flavor.is_lightpanda() {
       return;
     }
     let Some(window_id) = self.window_id().await else {
       return;
     };
+    let Err(error) = self.resize_window(window_id, config).await else {
+      return;
+    };
+    // Chrome sizes only a window in its normal state, and a persistent profile restores the
+    // state it was left in.
+    let normal = serde_json::json!({ "windowId": window_id, "bounds": { "windowState": "normal" } });
+    let retried = match self.cmd("Browser.setWindowBounds", normal).await {
+      Ok(_) => self.resize_window(window_id, config).await,
+      Err(error) => Err(error),
+    };
+    if let Err(retry_error) = retried {
+      tracing::debug!("could not size the window to the viewport: {error}; {retry_error}");
+    }
+  }
+
+  async fn resize_window(&self, window_id: i64, config: &crate::options::ViewportConfig) -> Result<()> {
+    if self.headful {
+      let contents = serde_json::json!({
+        "windowId": window_id,
+        "width": config.width,
+        "height": config.height,
+      });
+      match self.cmd("Browser.setContentsSize", contents).await {
+        Err(error) if error.to_string().contains("wasn't found") => {},
+        result => return result.map(|_| ()),
+      }
+    }
     let (inset_w, inset_h) = window_insets(self.headful);
     let bounds = serde_json::json!({
       "windowId": window_id,
-      "bounds": {
-        "width": config.width + inset_w,
-        "height": config.height + inset_h,
-      },
+      "bounds": { "width": config.width + inset_w, "height": config.height + inset_h },
     });
-    let Err(e) = self.cmd("Browser.setWindowBounds", bounds.clone()).await else {
-      return;
-    };
-
-    // Chrome refuses to give a size to a window that is maximized,
-    // minimized or fullscreen. A persistent profile restores the state
-    // it was left in, so a browser someone maximized once comes back
-    // maximized and every resize after it fails — normalise and retry
-    // rather than leave the viewport unenforced. Done on the failure
-    // path so the ordinary case still costs one command.
-    let normal = serde_json::json!({ "windowId": window_id, "bounds": { "windowState": "normal" } });
-    if let Err(state_err) = self.cmd("Browser.setWindowBounds", normal).await {
-      tracing::debug!("could not resize the window for viewport emulation: {e}; {state_err}");
-      return;
-    }
-    if let Err(retry_err) = self.cmd("Browser.setWindowBounds", bounds).await {
-      tracing::debug!("could not resize the window for viewport emulation: {retry_err}");
-    }
+    self.cmd("Browser.setWindowBounds", bounds).await.map(|_| ())
   }
 
   /// # Errors
@@ -503,7 +514,7 @@ impl CdpPage {
       // (`crPage.ts::_updateViewport`): the embedder resize can clobber
       // the emulated size if it lands after it. Both hang off the same
       // unchanged-metrics guard, so a re-applied viewport costs nothing.
-      self.resize_window_for(config).await;
+      self.fit_window(config).await;
       self
         .configure("Emulation.setDeviceMetricsOverride", params.clone())
         .await?;

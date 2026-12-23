@@ -2,7 +2,7 @@
 
 use clap::{Args, Subcommand};
 
-use super::browser::BrowserArgs;
+use super::browser::{BrowserArgs, PageSizeArgs};
 
 #[derive(Args)]
 pub(crate) struct SessionArgs {
@@ -89,6 +89,9 @@ pub(crate) struct SessionOpenArgs {
 
   #[command(flatten)]
   pub browser: BrowserArgs,
+
+  #[command(flatten)]
+  pub size: PageSizeArgs,
 }
 
 #[derive(Args)]
@@ -128,6 +131,9 @@ pub(crate) struct SessionHostArgs {
 
   #[command(flatten)]
   pub browser: BrowserArgs,
+
+  #[command(flatten)]
+  pub size: PageSizeArgs,
 }
 
 #[derive(Args)]

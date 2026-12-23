@@ -995,6 +995,25 @@ impl AnyPage {
     page_dispatch!(self, emulate_viewport(config))
   }
 
+  /// Whether the page is in a window on the screen that is sized apart from its viewport.
+  pub(crate) fn has_own_window(&self) -> bool {
+    match self {
+      Self::Cdp(page) => page.headful,
+      Self::Bidi(page) => page.session.is_headful(),
+      Self::WebKit(_) | Self::WebDriver(_) => false,
+    }
+  }
+
+  /// End viewport emulation and let the page fill its window: one with a page area of `size`, or
+  /// a maximized one.
+  pub(crate) async fn fill_window(&self, size: Option<(i64, i64)>) -> Result<()> {
+    match self {
+      Self::Cdp(page) => page.fill_window(size).await,
+      Self::Bidi(page) => page.fill_window(size).await,
+      Self::WebKit(_) | Self::WebDriver(_) => Ok(()),
+    }
+  }
+
   /// `page.emulateMedia`: a partial update of the page's own overrides,
   /// which the context's media is the fallback for.
   ///

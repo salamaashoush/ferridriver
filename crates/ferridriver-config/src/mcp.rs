@@ -19,6 +19,7 @@ use ferridriver::state::ConnectMode;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
+use crate::browser::ViewportOverride;
 use crate::browser::{
   CommandCache, IgnoreDefaultArgsConfig, InstanceConfig, ProxyConfig, RoutingView, instance_overrides_from,
 };
@@ -73,6 +74,10 @@ pub struct McpConfig {
   pub browser: BrowserConfig,
   /// Execution sandbox profile (`"standard"` default, or `"strict"`).
   pub sandbox: Option<SandboxProfile>,
+  /// Seconds a headless browser this server launched may go unused before it is closed: an hour
+  /// by default, `0` for never. One with a window stays open, since somebody may be using it.
+  #[serde(alias = "browser_idle_timeout_secs")]
+  pub browser_idle_timeout_secs: Option<u64>,
   /// Hide host filesystem paths from MCP server instructions and direct
   /// callers to fetch outputs exclusively via `artifact://` resource URIs.
   #[serde(alias = "remote_artifacts")]
@@ -259,6 +264,12 @@ pub struct BrowserConfig {
 }
 
 impl McpConfig {
+  #[must_use]
+  pub fn browser_idle_timeout(&self) -> Option<Duration> {
+    let secs = self.browser_idle_timeout_secs.unwrap_or(60 * 60);
+    (secs > 0).then(|| Duration::from_secs(secs))
+  }
+
   /// The viewport pages opened by this server are emulated with.
   ///
   /// `[mcp.browser].viewport` first, then the top-level
@@ -267,15 +278,30 @@ impl McpConfig {
   /// way to ask for no emulation at all.
   #[must_use]
   pub fn viewport(&self) -> Option<crate::browser::ViewportConfig> {
+    self.written_viewport().map_or_else(
+      || Some(crate::browser::ViewportConfig::default()),
+      ViewportOverride::size,
+    )
+  }
+
+  fn written_viewport(&self) -> Option<&ViewportOverride> {
     self
       .browser
       .viewport
       .as_ref()
       .or_else(|| self.browser.global_browser.as_ref().and_then(|g| g.viewport.as_ref()))
-      .map_or_else(
-        || Some(crate::browser::ViewportConfig::default()),
-        crate::browser::ViewportOverride::size,
-      )
+  }
+
+  /// Whether pages on the screen fill a real window rather than have [`Self::viewport`] emulated
+  /// in it: when no size is asked for, so that whoever watches can resize it.
+  #[must_use]
+  pub fn pages_fill_window(&self) -> bool {
+    let section = &self.browser;
+    matches!(self.written_viewport(), None | Some(ViewportOverride::Window))
+      && section.device.is_none()
+      && section.device_scale_factor.is_none()
+      && section.is_mobile.is_none()
+      && section.has_touch.is_none()
   }
 
   /// The options of the contexts this server opens pages in, when the
@@ -303,18 +329,26 @@ impl McpConfig {
       && section.has_touch.is_none()
       && section.user_agent.is_none()
       && navigation_policy.is_none()
+      && !matches!(self.written_viewport(), Some(ViewportOverride::Maximized))
     {
       return Ok(None);
     }
-    let size = match (&section.viewport, device) {
-      (Some(written), _) => written.size().map(|v| (v.width, v.height)),
-      (None, Some(device)) => Some((device.viewport.width, device.viewport.height)),
-      (None, None) => self.viewport().map(|v| (v.width, v.height)),
+    let viewport = match (&section.viewport, device) {
+      (Some(written), _) => written.option(),
+      (None, Some(device)) => ferridriver::options::ViewportOption::Size {
+        width: device.viewport.width,
+        height: device.viewport.height,
+      },
+      (None, None) => match self.written_viewport() {
+        Some(written) => written.option(),
+        None if section.is_mobile.is_none() && section.device_scale_factor.is_none() && section.has_touch.is_none() => {
+          ferridriver::options::ViewportOption::Default
+        },
+        None => ViewportOverride::Size(crate::browser::ViewportConfig::default()).option(),
+      },
     };
     Ok(Some(ferridriver::options::BrowserContextOptions {
-      viewport: size.map_or(ferridriver::options::ViewportOption::Null, |(width, height)| {
-        ferridriver::options::ViewportOption::Size { width, height }
-      }),
+      viewport,
       screen: device
         .and_then(|device| device.screen)
         .map(|screen| ferridriver::options::ScreenSize {

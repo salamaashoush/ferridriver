@@ -32,7 +32,7 @@ mod worker;
 pub(crate) use audit::AuditPreset;
 pub(crate) use audit::{AuditArgs, AuditFormat, AuditHeapArgs, AuditSubcommand, AuditTraceArgs, OfflineAuditFormat};
 pub(crate) use bdd::BddArgs;
-pub(crate) use browser::{BrowserArgs, EffectiveBrowser, Transport, effective_browser};
+pub(crate) use browser::{BrowserArgs, EffectiveBrowser, PageSizeArgs, Transport, effective_browser};
 pub(crate) use capture_api::{CaptureApiArgs, CaptureApiOutputFormat};
 pub(crate) use config::{ConfigArgs, DoctorArgs};
 pub(crate) use ext::{ExtArgs, ExtCheckArgs, ExtCommand, ExtTypesArgs};

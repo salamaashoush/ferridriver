@@ -215,6 +215,12 @@ fn host_command(args: &SessionOpenArgs, origin: &ConfigOrigin<'_>) -> anyhow::Re
   if args.browser.headed {
     cmd.arg("--headed");
   }
+  if let Some(viewport) = &args.size.viewport {
+    cmd.arg("--viewport").arg(viewport.to_string());
+  }
+  if let Some(device) = &args.size.device {
+    cmd.arg("--device").arg(device);
+  }
   if let Some(endpoint) = &args.browser.connect {
     cmd.arg("--connect").arg(endpoint);
   }
@@ -312,6 +318,7 @@ async fn wait_for_descriptor(
 async fn host(mut config: FerridriverConfig, args: SessionHostArgs) -> anyhow::Result<()> {
   let instance = args.instance.as_deref().unwrap_or("default");
   let connection = configure_browser(&mut config.mcp, instance, &args.browser)?;
+  args.size.apply(&mut config.mcp.browser);
   let cwd = std::env::current_dir()?;
   let setup = crate::commands::script_setup::resolve(&config, &cwd, &args.extensions).await?;
   let provisioned = Box::pin(crate::commands::instance::provision_instance(

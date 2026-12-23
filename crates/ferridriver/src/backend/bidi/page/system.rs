@@ -101,6 +101,38 @@ impl BidiPage {
       .map(|_| ())
   }
 
+  /// Size the window so the page area in it is `width` by `height`. `BiDi` sizes windows by their
+  /// outer edge alone, without saying what the toolbars take.
+  pub(super) async fn fit_window(&self, width: i64, height: i64) {
+    let sized = self
+      .system(
+        "async (tab, { width, height }) => {
+          const window = tab.topChromeWindow;
+          if (window.windowState !== window.STATE_NORMAL) window.restore();
+          // The toolbars change height with the window, and a window says its old size until the
+          // system has resized it. A screen too small for the size ends the tries.
+          for (let tries = 0; tries < 5; tries++) {
+            // Only where the page starts: it may still be stretched to the viewport emulated
+            // until now.
+            const page = tab.embedderElement.getBoundingClientRect();
+            const wider = width - (window.innerWidth - Math.ceil(page.left));
+            const taller = height - (window.innerHeight - Math.ceil(page.top));
+            if (tries > 0 && wider === 0 && taller === 0) break;
+            window.resizeBy(wider, taller);
+            await new Promise(resolve => {
+              window.addEventListener('resize', () => window.requestAnimationFrame(resolve), { once: true });
+              window.setTimeout(resolve, 60);
+            });
+          }
+        }",
+        json!({ "width": width, "height": height }),
+      )
+      .await;
+    if let Err(error) = sized {
+      tracing::debug!("could not size the window to the viewport: {error}");
+    }
+  }
+
   /// Give documents touch events. One already loaded keeps the `window` it has, so an untouched
   /// page gets a new blank one.
   pub(super) async fn emulate_touch(&self) -> Result<()> {

@@ -808,6 +808,9 @@ impl From<&StorageState> for StorageStateInput {
 pub struct NewPageOptions {
   /// Open the page in a background tab without activating/focusing it.
   pub background: bool,
+  /// Open the page in a window of its own rather than as a tab beside the context's others.
+  /// Firefox does so for every page.
+  pub window: bool,
 }
 
 /// Service-worker policy.

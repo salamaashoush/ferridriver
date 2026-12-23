@@ -51,6 +51,10 @@ impl McpServerConfig for McpConfig {
     })
   }
 
+  fn pages_fill_window(&self) -> bool {
+    McpConfig::pages_fill_window(self)
+  }
+
   /// A device name the registry lacks never gets here: loading the config
   /// refuses it.
   fn default_context_options(&self) -> Option<ferridriver::options::BrowserContextOptions> {
@@ -83,6 +87,10 @@ impl McpServerConfig for McpConfig {
 
   fn frame_untrusted(&self) -> bool {
     McpConfig::frame_untrusted(self)
+  }
+
+  fn browser_idle_timeout(&self) -> Option<std::time::Duration> {
+    McpConfig::browser_idle_timeout(self)
   }
 
   fn navigation_policy(&self) -> Option<ferridriver::navigation_policy::NavigationPolicy> {
@@ -225,6 +233,10 @@ impl McpServerConfig for ferridriver_config::FerridriverConfig {
     McpServerConfig::default_viewport(&*self.mcp)
   }
 
+  fn pages_fill_window(&self) -> bool {
+    self.mcp.pages_fill_window()
+  }
+
   fn default_context_options(&self) -> Option<ferridriver::options::BrowserContextOptions> {
     let mut opts = McpServerConfig::default_context_options(&*self.mcp);
     if let Some(policy) = McpServerConfig::navigation_policy(self) {
@@ -262,6 +274,10 @@ impl McpServerConfig for ferridriver_config::FerridriverConfig {
 
   fn frame_untrusted(&self) -> bool {
     self.mcp.frame_untrusted()
+  }
+
+  fn browser_idle_timeout(&self) -> Option<std::time::Duration> {
+    self.mcp.browser_idle_timeout()
   }
 
   fn navigation_policy(&self) -> Option<ferridriver::navigation_policy::NavigationPolicy> {

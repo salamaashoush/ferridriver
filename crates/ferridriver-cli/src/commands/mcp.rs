@@ -80,6 +80,7 @@ pub(crate) async fn run(mut config: FerridriverConfig, args: cli::McpArgs) -> an
   }
   let (backend, headless) = (effective.backend, effective.headless);
   let connect_mode = args.browser.connect_mode();
+  args.size.apply(&mut config.mcp.browser);
 
   apply_security_flags(&mut config.mcp, &args);
 

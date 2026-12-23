@@ -44,6 +44,9 @@ pub(crate) struct RunArgs {
   #[arg(long, requires = "instance", help_heading = "Browser")]
   pub headed: bool,
 
+  #[command(flatten)]
+  pub size: super::PageSizeArgs,
+
   /// Start from a browser context with no cookies or storage, and close the
   /// browser this run launched when the script ends. An instance configured
   /// with a `userDataDir` otherwise hands every run the profile's logged-in

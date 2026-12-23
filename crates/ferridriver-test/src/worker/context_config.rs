@@ -23,7 +23,10 @@ impl EffectiveContextConfig {
       "context": &self.context,
       "viewport": match self.viewport_override.as_ref().or(self.default_viewport.as_ref()) {
         None => serde_json::json!("default"),
-        Some(ferridriver_config::browser::ViewportOverride::Disabled) => serde_json::Value::Null,
+        Some(
+          ferridriver_config::browser::ViewportOverride::Disabled | ferridriver_config::browser::ViewportOverride::Window,
+        ) => serde_json::Value::Null,
+        Some(ferridriver_config::browser::ViewportOverride::Maximized) => serde_json::json!("maximized"),
         Some(ferridriver_config::browser::ViewportOverride::Size(size)) => serde_json::json!(size),
       },
       "baseUrl": &self.request_base_url,
@@ -281,14 +284,10 @@ pub(super) fn build_context_options(
     .viewport_override
     .as_ref()
     .or(effective.default_viewport.as_ref());
-  opts.viewport = match viewport {
-    Some(ferridriver_config::browser::ViewportOverride::Disabled) => ferridriver::options::ViewportOption::Null,
-    Some(ferridriver_config::browser::ViewportOverride::Size(vp)) => ferridriver::options::ViewportOption::Size {
-      width: vp.width,
-      height: vp.height,
-    },
-    None => ferridriver::options::ViewportOption::Default,
-  };
+  opts.viewport = viewport.map_or(
+    ferridriver::options::ViewportOption::Default,
+    ferridriver_config::browser::ViewportOverride::option,
+  );
   opts.device_scale_factor = ctx_config.device_scale_factor;
   opts.screen = ctx_config.screen.as_ref().map(|s| ferridriver::options::ScreenSize {
     width: s.width,

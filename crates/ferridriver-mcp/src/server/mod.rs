@@ -8,6 +8,7 @@ pub(crate) mod remote_annotate;
 mod resources;
 mod session;
 mod state;
+mod usage;
 
 pub use config::{
   AnnotationMode, DEFAULT_INSTRUCTIONS, DEFAULT_SERVER_NAME, DEFAULT_SETTLE_TIMEOUT_MS, DefaultConfig, McpServerConfig,
@@ -31,6 +32,8 @@ use tokio::sync::Mutex;
 #[derive(Clone)]
 pub struct McpServer {
   pub(crate) state: SharedState,
+  /// When each browser was last used, for closing the ones nobody uses.
+  pub(super) usage: Arc<usage::Usage>,
   /// One cached `Arc<Page>` wrapper per context, validated against the
   /// currently-active backend page on every lookup. Tool handlers used
   /// to mint a fresh wrapper per call, which silently reset all
@@ -175,6 +178,10 @@ pub fn browser_state_for_with_secrets(
     },
   );
 
+  if config.pages_fill_window() {
+    browser_state.window_mode = ferridriver::state::WindowMode::Sized;
+  }
+
   let mut default_ctx_opts = config.default_context_options();
   if let Some(policy) = config.navigation_policy() {
     let bag = default_ctx_opts.get_or_insert_with(Default::default);
@@ -303,6 +310,7 @@ impl McpServer {
 
     Self {
       state,
+      usage: Arc::default(),
       page_wrappers: Arc::new(std::sync::Mutex::new(rustc_hash::FxHashMap::default())),
       tool_router: Self::tool_router(),
       config,

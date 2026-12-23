@@ -14,6 +14,8 @@ session: "admin"          isolated context "admin" on the default browser instan
 session: "staging:qa"     context "qa" on browser instance "staging"
 ```
 
+A session opens with `navigate`, `connect`, `page(action="new")`, or a `run_script` that names it. Any other call on a session that has no page, while others do, is refused with a list of the open sessions and their URLs, so a mistyped or forgotten name never opens a window. With more than one session open, replies name the others.
+
 ## Recommended workflow
 
 1. Call `navigate` (or `connect`) to open or attach to a session.
@@ -25,7 +27,7 @@ session: "staging:qa"     context "qa" on browser instance "staging"
 
 ### `connect`
 
-Attach to a running Chrome or Chromium instance via a debugger URL or automatic `DevToolsActivePort` discovery.
+Attach to a running Chrome or Chromium instance via a debugger URL or automatic `DevToolsActivePort` discovery, or launch the session's browser with another engine, mode or page size.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -33,6 +35,11 @@ Attach to a running Chrome or Chromium instance via a debugger URL or automatic 
 | `auto_discover` | `boolean` | `false` | Auto-discover a running Chrome instance from `DevToolsActivePort`. Required when `url` is omitted; ignored if `url` is set. |
 | `channel` | `string` | `"stable"` | Chrome channel for auto-discovery: `stable`, `beta`, `canary`, or `chromium`. |
 | `user_data_dir` | `string` | — | Custom Chrome user data directory for auto-discovery. |
+| `browser` | `string` | — | Engine to launch or switch to: `chromium`, `firefox`, `webkit` or `lightpanda`. |
+| `headless` | `boolean` | — | Launch with or without a window. |
+| `open_url` | `string` | — | Web page to open afterwards. |
+| `viewport` | `string` | — | Page size: `"1440x900"`, `"phone"`, `"tablet"`, `"laptop"`, `"desktop"`, `"window"` or `"maximized"`. See [Page size](/mcp/setup#page-size). |
+| `device` | `string` | — | Playwright device to emulate, such as `"iPhone 15"`. |
 | `session` | `string` | `"default"` | Target `instance:context` session key. |
 
 ### `navigate`
@@ -51,9 +58,12 @@ Manage tabs, history, contexts, and browser instances. Popups and `target="_blan
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `action` | `string` | required | One of: `back`, `forward`, `reload`, `new`, `close`, `select`, `list`, `close_context`, `close_instance`, `close_browser`. |
+| `action` | `string` | required | One of: `back`, `forward`, `reload`, `new`, `close`, `select`, `list`, `instances`, `resize`, `close_context`, `close_instance`, `close_browser`. |
 | `url` | `string` | — | URL to open when `action` is `"new"`. |
 | `page_index` | `integer` | — | Zero-based tab index for `select` or `close`. |
+| `new_window` | `boolean` | `false` | For `new`: open a window of its own, sharing the session's login, rather than a tab. |
+| `viewport` | `string` | — | For `new` and `resize`. Page size: `"1440x900"`, `"phone"`, `"tablet"`, `"laptop"`, `"desktop"`, `"window"` or `"maximized"`. See [Page size](/mcp/setup#page-size). |
+| `device` | `string` | — | For `new` and `resize`. Playwright device to emulate, such as `"iPhone 15"`. |
 | `session` | `string` | `"default"` | Target `instance:context` session key. |
 
 ## Observation (4)

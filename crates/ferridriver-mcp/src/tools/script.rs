@@ -320,6 +320,9 @@ impl McpServer {
     // Serialize per-session: a concurrent run_script / extension / navigation
     // call on the same session must not interleave browser state.
     let guard = self.session_guard(&session).await;
+    if script_needs_browser(prepared.source()) && (p.session.as_opt().is_none() || self.was_closed(&session)) {
+      self.check_session_open(p.session.as_opt()).await?;
+    }
     McpServer::emit_progress(&peer, token.as_ref(), 0.0, Some(1.0), "executing script").await;
 
     // Monotonic cursor into OutputDir so this call's newly written artifacts

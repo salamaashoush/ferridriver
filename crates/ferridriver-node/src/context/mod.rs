@@ -147,6 +147,7 @@ impl BrowserContext {
   pub async fn new_page(&self, options: Option<NapiNewPageOptions>) -> Result<crate::identity::PageObject> {
     let opts = ferridriver::options::NewPageOptions {
       background: options.and_then(|o| o.background).unwrap_or(false),
+      ..Default::default()
     };
     let page = Box::pin(self.inner.new_page_with_options(opts)).await.into_napi()?;
     Ok(crate::identity::PageObject(page))
