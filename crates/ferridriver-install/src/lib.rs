@@ -45,6 +45,7 @@ use playwright::PW_CDN_MIRRORS;
 use playwright::{NpmRelease, PwBrowsersJson, browser_revision, released_browsers_json_url};
 
 pub use android::{AndroidOptions, PreparedAndroidSdk};
+pub use ladybird::executable_in as ladybird_executable_in;
 pub use playwright_cache::{
   CachedBrowser, INSTALLATION_COMPLETE, build_dir, find_playwright_browser, installed_build, newest_build_in,
   playwright_cache_dir,

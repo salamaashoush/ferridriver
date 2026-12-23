@@ -60,10 +60,22 @@ struct AptSystem {
 /// the app bundle the macOS disk image holds, or the `/opt/ladybird`
 /// tree of the Linux package.
 pub(super) fn executable_path(install_dir: &Path) -> PathBuf {
-  if cfg!(target_os = "macos") {
-    install_dir.join("Ladybird.app/Contents/MacOS/Ladybird")
+  executable_in(&install_dir.join(if cfg!(target_os = "macos") {
+    "Ladybird.app/Contents/MacOS"
   } else {
-    install_dir.join("opt/ladybird/bin/Ladybird")
+    "opt/ladybird/bin"
+  }))
+}
+
+/// The Ladybird browser executable in `dir`. Releases before 2026.52 name it `Ladybird`.
+#[must_use]
+pub fn executable_in(dir: &Path) -> PathBuf {
+  let former = dir.join("Ladybird");
+  let current = dir.join("ladybird");
+  if former.is_file() && !current.is_file() {
+    former
+  } else {
+    current
   }
 }
 
@@ -361,5 +373,18 @@ mod tests {
     let members = super::ar_members(&archive).unwrap();
     assert_eq!(members[0], ("debian-binary".to_owned(), &b"2.0\n"[..]));
     assert_eq!(members[1], ("data.tar.xz".to_owned(), &b"abc"[..]));
+  }
+
+  #[test]
+  fn the_executable_is_found_under_its_former_name() {
+    let dir = tempfile::tempdir().expect("create a directory");
+    std::fs::write(dir.path().join("Ladybird"), "").expect("write the executable");
+    assert!(super::executable_in(dir.path()).is_file());
+  }
+
+  #[test]
+  fn the_executable_is_lowercase_by_default() {
+    let dir = tempfile::tempdir().expect("create a directory");
+    assert_eq!(super::executable_in(dir.path()), dir.path().join("ladybird"));
   }
 }

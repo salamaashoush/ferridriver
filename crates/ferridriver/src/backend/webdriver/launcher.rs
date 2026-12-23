@@ -100,21 +100,22 @@ where
 }
 
 /// The `WebDriver` service of the Ladybird whose browser executable is
-/// `browser`: beside it in the macOS app bundle, in `libexec` beside
-/// `bin` on Linux.
+/// `browser`. It is beside the browser, or in `libexec` beside `bin` in the
+/// Linux packages before 2026.52, which also name it `WebDriver`.
 ///
 /// # Errors
 ///
 /// Returns a backend error when neither location holds the service.
 pub(crate) fn ladybird_webdriver(browser: &std::path::Path) -> Result<std::path::PathBuf> {
-  let name = if cfg!(windows) { "WebDriver.exe" } else { "WebDriver" };
   let dir = browser.parent().unwrap_or_else(|| std::path::Path::new("."));
-  [dir.join(name), dir.join("../libexec").join(name)]
+  ["ladybird-driver", "WebDriver"]
     .into_iter()
+    .map(|name| format!("{name}{}", std::env::consts::EXE_SUFFIX))
+    .flat_map(|name| [dir.join(&name), dir.join("../libexec").join(&name)])
     .find(|path| path.is_file())
     .ok_or_else(|| {
       FerriError::backend(format!(
-        "no Ladybird WebDriver service beside {}; the build must include WebDriver",
+        "no Ladybird WebDriver service beside {}; the build must include ladybird-driver",
         browser.display()
       ))
     })

@@ -665,15 +665,16 @@ pub fn detect_ladybird() -> Result<String> {
   let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
   let mut candidates: Vec<std::path::PathBuf> = Vec::new();
   if cfg!(target_os = "macos") {
-    candidates.push("/Applications/Ladybird.app/Contents/MacOS/Ladybird".into());
+    candidates.push("/Applications/Ladybird.app/Contents/MacOS".into());
     if let Some(home) = &home {
-      candidates.push(home.join("Applications/Ladybird.app/Contents/MacOS/Ladybird"));
+      candidates.push(home.join("Applications/Ladybird.app/Contents/MacOS"));
     }
   } else if cfg!(target_os = "linux") {
-    candidates.push("/opt/ladybird/bin/Ladybird".into());
+    candidates.push("/opt/ladybird/bin".into());
   }
   candidates
     .into_iter()
+    .map(|dir| crate::install::ladybird_executable_in(&dir))
     .find(|path| path.is_file())
     .map(|path| path.to_string_lossy().into_owned())
     .ok_or_else(|| FerriError::backend("Ladybird not found. Run `ferridriver install ladybird` or set LADYBIRD_PATH"))

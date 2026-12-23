@@ -357,6 +357,10 @@ impl WebDriverPage {
           .ok_or_else(|| FerriError::protocol("get cookies", "expected a cookie object"))?;
         let expiry = object.remove("expiry").unwrap_or_else(|| json!(-1));
         object.insert("expires".into(), expiry);
+        // Ladybird names the attribute's absence.
+        if object.get("sameSite").and_then(serde_json::Value::as_str) == Some("Default") {
+          object.remove("sameSite");
+        }
         serde_json::from_value(cookie).map_err(|error| FerriError::protocol("get cookies", error.to_string()))
       })
       .collect()
