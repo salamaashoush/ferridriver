@@ -8,6 +8,9 @@ fn shared() -> (Arc<Shared>, Arc<Mutex<Vec<RecorderEvent>>>) {
   let shared = Arc::new(Shared {
     sink: Box::new(move |event| sink_seen.lock().unwrap().push(event)),
     state: Mutex::new(State::default()),
+    source: String::new(),
+    inbound: mpsc::unbounded_channel().0,
+    synced: Notify::new(),
   });
   (shared, seen)
 }

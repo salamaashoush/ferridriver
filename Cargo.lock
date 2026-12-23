@@ -2006,6 +2006,7 @@ version = "0.9.0"
 dependencies = [
  "ferridriver",
  "ferridriver-types",
+ "futures",
  "rustc-hash",
  "serde",
  "serde_json",

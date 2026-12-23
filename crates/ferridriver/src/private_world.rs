@@ -20,7 +20,8 @@ use crate::error::Result;
 use crate::frame::Frame;
 use crate::page::Page;
 
-/// Global function of the world that sends its string argument to [`PrivateWorld::listen`].
+/// Global function of the world that sends a string to whoever [`PrivateWorld::listen`]s: the name
+/// of the channel, a colon, and the text.
 pub const TELL: &str = "__fdTell";
 
 /// Deepest nesting of iframes followed to a point.
@@ -77,7 +78,7 @@ pub(crate) struct WorldState {
   pub name: String,
   pub contexts: RwLock<FxHashMap<String, WorldContext>>,
   pub scripts: Mutex<Vec<InstalledScript>>,
-  listener: Mutex<Option<mpsc::UnboundedSender<PrivateMessage>>>,
+  listeners: Mutex<FxHashMap<&'static str, mpsc::UnboundedSender<PrivateMessage>>>,
 }
 
 pub(crate) struct InstalledScript {
@@ -88,8 +89,12 @@ pub(crate) struct InstalledScript {
 }
 
 impl WorldState {
-  pub(crate) fn tell(&self, frame: &str, text: &str) {
-    if let Some(ref listener) = *self.listener.lock().unwrap_or_else(PoisonError::into_inner) {
+  pub(crate) fn tell(&self, frame: &str, said: &str) {
+    let Some((channel, text)) = said.split_once(':') else {
+      return;
+    };
+    let listeners = self.listeners.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(listener) = listeners.get(channel) {
       let _ = listener.send(PrivateMessage {
         frame: frame.to_owned(),
         text: text.to_owned(),
@@ -173,11 +178,13 @@ impl PrivateWorld {
     })
   }
 
-  /// Receive what code in the world sends, in place of whoever did before.
+  /// Receive what code in the world sends on `channel`, in place of whoever did before.
   #[must_use]
-  pub fn listen(&self) -> mpsc::UnboundedReceiver<PrivateMessage> {
+  pub fn listen(&self, channel: &'static str) -> mpsc::UnboundedReceiver<PrivateMessage> {
     let (sender, receiver) = mpsc::unbounded_channel();
-    *self.state.listener.lock().unwrap_or_else(PoisonError::into_inner) = Some(sender);
+    let mut listeners = self.state.listeners.lock().unwrap_or_else(PoisonError::into_inner);
+    listeners.insert(channel, sender);
+    drop(listeners);
     receiver
   }
 

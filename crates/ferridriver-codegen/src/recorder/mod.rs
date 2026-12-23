@@ -13,20 +13,22 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rustc_hash::FxHashMap;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc};
 
 use ferridriver::context::ContextRef;
-use ferridriver::disposable::Disposable;
 use ferridriver::error::{FerriError, Result};
-use ferridriver::events::{BindingSource, ContextEvent, ExposedBinding, ListenerId};
+use ferridriver::events::{ContextEvent, ListenerId};
 use ferridriver::frame::Frame;
-use ferridriver::options::InitScriptSource;
 use ferridriver::page::Page;
+use ferridriver::private_world::PrivateWorld;
 
 use super::{Action, FIRST_PAGE, RecordedAction};
 
 const RECORDER_JS: &str = include_str!("../recorder.js");
-const BINDING: &str = "__fdRecorderBinding";
+/// Channel of the pages' private worlds the recorder speaks on.
+const CHANNEL: &str = "recorder";
+/// Longest wait for a frame to confirm it has reported everything.
+const FLUSH: std::time::Duration = std::time::Duration::from_secs(2);
 const ENTER_FRAME: &str = " >> internal:control=enter-frame >> ";
 
 /// What the next click on the page means. The names are Playwright's
@@ -207,8 +209,8 @@ impl RecorderSink for tokio::sync::mpsc::UnboundedSender<RecorderEvent> {
   }
 }
 
-/// Contexts that already have a recorder. The page-side binding has one
-/// name, so two recorders on one context would steal each other's actions.
+/// Contexts that already have a recorder. A page reports to one, so two on
+/// one context would steal each other's actions.
 fn attached_contexts() -> &'static Mutex<rustc_hash::FxHashSet<AttachedContext>> {
   static CONTEXTS: std::sync::OnceLock<Mutex<rustc_hash::FxHashSet<AttachedContext>>> = std::sync::OnceLock::new();
   CONTEXTS.get_or_init(Mutex::default)
@@ -237,16 +239,19 @@ impl AttachedContext {
 struct RecordedPage {
   id: usize,
   alias: String,
-  /// Held, not just named: a page reaches a binding call only through a
-  /// live handle, and nothing else holds one for a popup a session host
-  /// adopted, so without this its actions arrived with no page and were
-  /// dropped.
   page: Arc<Page>,
+  /// The page-side recorder in the page's private world, once it is there.
+  script: Option<u64>,
 }
 
 struct Shared {
   sink: Box<dyn RecorderSink>,
   state: Mutex<State>,
+  /// What the pages run.
+  source: String,
+  inbound: mpsc::UnboundedSender<Inbound>,
+  /// Told of every confirmation counted in [`State::synced`].
+  synced: Notify,
 }
 
 #[derive(Default)]
@@ -257,6 +262,8 @@ struct State {
   /// Popups whose opening was already put on the action that opened them.
   announced_popups: rustc_hash::FxHashSet<usize>,
   detached: bool,
+  /// How many frames confirmed each flush still waited for.
+  synced: FxHashMap<u64, usize>,
   secrets: Secrets,
   /// Every secret name in use and its value, in the order they were given.
   names: Vec<RecordedSecret>,
@@ -477,12 +484,52 @@ impl Shared {
           id,
           alias: alias.clone(),
           page: Arc::clone(page),
+          script: None,
         });
         alias
       }
     };
     self.announce_popup(page, &alias);
     alias
+  }
+
+  fn recorded_pages(&self) -> Vec<Arc<Page>> {
+    self.state().pages.iter().map(|page| Arc::clone(&page.page)).collect()
+  }
+
+  /// Start the page-side recorder in every document of `page`.
+  async fn install(&self, page: &Arc<Page>) -> Result<()> {
+    let world = PrivateWorld::of(page).await?;
+    let mut said = world.listen(CHANNEL);
+    let inbound = self.inbound.clone();
+    let from = Arc::clone(page);
+    tokio::spawn(async move {
+      while let Some(message) = said.recv().await {
+        let said = Inbound::Said {
+          page: Arc::clone(&from),
+          frame: message.frame,
+          message: serde_json::from_str(&message.text).unwrap_or_default(),
+        };
+        if inbound.send(said).is_err() {
+          break;
+        }
+      }
+    });
+    let script = world.install(&self.source).await?;
+    let id = page.backend_page_id();
+    if let Some(recorded) = self.state().pages.iter_mut().find(|page| page.id == id) {
+      recorded.script = Some(script);
+    }
+    Ok(())
+  }
+
+  /// Tell every document what the next click means.
+  async fn show_mode(&self, mode: RecorderMode) {
+    for page in self.recorded_pages() {
+      if let Ok(world) = PrivateWorld::of(&page).await {
+        world.evaluate_everywhere(&set_mode_js(mode), None).await;
+      }
+    }
   }
 
   fn announce_popup(&self, popup: &Arc<Page>, alias: &str) {
@@ -628,14 +675,23 @@ impl Shared {
 
 /// What reaches the recorder from the browser, in the order it happened.
 enum Inbound {
-  /// A message the page-side recorder sent, answered with the mode.
-  Call {
-    source: BindingSource,
+  /// A message of the page-side recorder in `frame`.
+  Said {
+    page: Arc<Page>,
+    frame: String,
     message: serde_json::Value,
-    reply: oneshot::Sender<RecorderMode>,
   },
   /// A page opened in the recorded context.
   Page(Arc<Page>),
+}
+
+const TEARDOWN: &str = "window.__fdRecorderTeardown && window.__fdRecorderTeardown()";
+
+fn set_mode_js(mode: RecorderMode) -> String {
+  format!(
+    "window.__fdRecorderSetMode && window.__fdRecorderSetMode({})",
+    serde_json::Value::from(mode.as_str())
+  )
 }
 
 /// Consume what the browser reports, one item at a time so actions keep
@@ -647,34 +703,51 @@ async fn run(shared: Arc<Shared>, mut inbound: mpsc::UnboundedReceiver<Inbound>)
     match item {
       Inbound::Page(page) => {
         shared.alias_for(&page);
+        let shared = Arc::clone(&shared);
+        tokio::spawn(async move {
+          if let Err(error) = shared.install(&page).await {
+            tracing::debug!(target: "ferridriver::codegen", "recorder: cannot record a new page: {error}");
+          }
+        });
       },
-      Inbound::Call {
-        source,
+      Inbound::Said {
+        page,
+        frame,
         mut message,
-        reply,
       } => {
-        let mode = match source.live_page() {
-          Some(page) => {
-            let alias = shared.alias_for(&page);
-            let frame = page.frame_for_id(&source.frame);
-            if let Some(action) = message.get_mut("action")
-              && frame.parent_frame().is_some()
-            {
-              if !frame_paths.contains_key(frame.id()) {
-                let path = frame_path(&frame).await;
-                frame_paths.insert(Arc::clone(frame.id()), path);
-              }
-              if let Some(path) = frame_paths.get(frame.id()) {
-                enter_frames(action, &page.main_frame(), &frame, path).await;
-              }
-            }
-            shared.on_message(&alias, &message)
-          },
-          // The page went away before its call was handled: nothing to
-          // say where the action happened.
-          None => shared.state().mode,
-        };
-        let _ = reply.send(mode);
+        if message["kind"] == "sync" {
+          if let Some(id) = message["id"].as_u64()
+            && let Some(count) = shared.state().synced.get_mut(&id)
+          {
+            *count += 1;
+          }
+          shared.synced.notify_waiters();
+          continue;
+        }
+        let alias = shared.alias_for(&page);
+        let source = page.frame_for_id(&frame);
+        if let Some(action) = message.get_mut("action")
+          && source.parent_frame().is_some()
+        {
+          if !frame_paths.contains_key(source.id()) {
+            let path = frame_path(&source).await;
+            frame_paths.insert(Arc::clone(source.id()), path);
+          }
+          if let Some(path) = frame_paths.get(source.id()) {
+            enter_frames(action, &page.main_frame(), &source, path).await;
+          }
+        }
+        let before = shared.state().mode;
+        let mode = shared.on_message(&alias, &message);
+        if mode != before {
+          shared.show_mode(mode).await;
+        } else if message["kind"] == "hello"
+          && mode != RecorderMode::Recording
+          && let Ok(world) = PrivateWorld::of(&page).await
+          && let Err(error) = world.evaluate(Some(&frame), &set_mode_js(mode)).await
+        {
+          tracing::debug!(target: "ferridriver::codegen", "recorder: a new document was not told its mode: {error}");
+        }
       },
     }
   }
@@ -800,16 +873,12 @@ pub struct Recorded {
 /// A recorder attached to one browser context.
 ///
 /// Records every page of the context until [`Self::detach`]. Dropping it
-/// instead stops recording but leaves the page-side scripts in place until
-/// the pages navigate away.
+/// instead stops recording but leaves the page-side scripts in place.
 pub struct Recorder {
   page: Arc<Page>,
   context: ContextRef,
   shared: Arc<Shared>,
-  inbound: mpsc::UnboundedSender<Inbound>,
   worker: tokio::task::JoinHandle<()>,
-  init_script: Option<Disposable>,
-  binding: Option<Disposable>,
   page_listener: Option<ListenerId>,
   key: AttachedContext,
 }
@@ -853,28 +922,47 @@ impl Recorder {
         "a recorder is already attached to this page's context",
       ));
     }
+    let (inbound, receiver) = mpsc::unbounded_channel();
+    let source = format!(
+      "(async () => {{\nawait {};\n{}\n{RECORDER_JS}\n}})()",
+      ferridriver::selectors::build_lazy_inject_js_with(&context.test_id_attribute()),
+      ferridriver::selectors::RECORDER_SUPPORT_JS,
+    );
     let shared = Arc::new(Shared {
       sink: Box::new(sink),
       state: Mutex::new(State {
         secrets,
         ..State::default()
       }),
+      source,
+      inbound: inbound.clone(),
+      synced: Notify::new(),
     });
-    shared.alias_for(page);
-    let (inbound, receiver) = mpsc::unbounded_channel();
     let worker = tokio::spawn(run(Arc::clone(&shared), receiver));
+    let page_listener = context.on(
+      "page",
+      Arc::new(move |event| {
+        if let ContextEvent::Page(page) = event {
+          let _ = inbound.send(Inbound::Page(page));
+        }
+      }),
+    );
     let mut recorder = Self {
       page: Arc::clone(page),
       context,
       shared,
-      inbound,
       worker,
-      init_script: None,
-      binding: None,
-      page_listener: None,
+      page_listener: Some(page_listener),
       key,
     };
-    if let Err(error) = recorder.install().await {
+    recorder.shared.alias_for(page);
+    let mut installed = recorder.shared.install(page).await;
+    for other in recorder.context.pages() {
+      if installed.is_ok() && other.backend_page_id() != page.backend_page_id() {
+        installed = recorder.shared.install(&other).await;
+      }
+    }
+    if let Err(error) = installed {
       recorder.uninstall().await;
       return Err(error);
     }
@@ -887,81 +975,25 @@ impl Recorder {
     Ok(recorder)
   }
 
-  async fn install(&mut self) -> Result<()> {
-    let inbound = self.inbound.clone();
-    let binding: ExposedBinding = Arc::new(move |source, args| {
-      // Queued before the future is returned: the backend runs binding
-      // calls in the order the page made them, and that order is the
-      // recording.
-      let message = args
-        .first()
-        .and_then(serde_json::Value::as_str)
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-        .unwrap_or_default();
-      let (reply, answer) = oneshot::channel();
-      let queued = inbound.send(Inbound::Call { source, message, reply }).is_ok();
-      Box::pin(async move {
-        let mode = if queued {
-          answer.await.unwrap_or(RecorderMode::None)
-        } else {
-          RecorderMode::None
-        };
-        Ok(serde_json::Value::from(mode.as_str()).into())
-      })
-    });
-    let pages = self.inbound.clone();
-    self.page_listener = Some(self.context.on(
-      "page",
-      Arc::new(move |event| {
-        if let ContextEvent::Page(page) = event {
-          let _ = pages.send(Inbound::Page(page));
-        }
-      }),
-    ));
-    self.binding = Some(self.context.expose_binding(BINDING, binding).await?);
-
-    let test_id = self.context.test_id_attribute();
-    let recorder_support = ferridriver::selectors::RECORDER_SUPPORT_JS;
-    let source = format!(
-      "(async () => {{\nawait {};\n{recorder_support}\n{RECORDER_JS}\n}})()",
-      ferridriver::selectors::build_lazy_inject_js_with(&test_id)
-    );
-    self.init_script = Some(
-      self
-        .context
-        .add_init_script(InitScriptSource::Source(source.clone()), None)
-        .await?,
-    );
-    self.in_every_frame(&source).await;
-    Ok(())
-  }
-
-  /// Evaluate `expression` in every frame of every page the context has
-  /// now. A frame that went away in the meantime has nothing to record, so
-  /// failures are only logged.
-  async fn in_every_frame(&self, expression: &str) {
-    for page in self.context.pages() {
-      for frame in page.frames() {
-        if let Err(error) = page.inner().evaluate_in_frame(expression, frame.id()).await {
-          tracing::debug!(target: "ferridriver::codegen", "recorder: frame {}: {error}", frame.id());
-        }
-      }
-    }
-  }
-
   async fn uninstall(&mut self) {
     if let Some(listener) = self.page_listener.take() {
       self.context.off(listener);
     }
-    if let Some(script) = self.init_script.take()
-      && let Err(error) = script.dispose().await
-    {
-      tracing::debug!(target: "ferridriver::codegen", "recorder: removing init script: {error}");
-    }
-    if let Some(binding) = self.binding.take()
-      && let Err(error) = binding.dispose().await
-    {
-      tracing::debug!(target: "ferridriver::codegen", "recorder: removing binding: {error}");
+    let scripts: Vec<(Arc<Page>, u64)> = {
+      let mut state = self.shared.state();
+      let pages = state.pages.iter_mut();
+      pages
+        .filter_map(|page| Some((Arc::clone(&page.page), page.script.take()?)))
+        .collect()
+    };
+    for (page, script) in scripts {
+      match PrivateWorld::of(&page).await {
+        Ok(world) => {
+          world.uninstall(script).await;
+          world.evaluate_everywhere(TEARDOWN, None).await;
+        },
+        Err(error) => tracing::debug!(target: "ferridriver::codegen", "recorder: page went away: {error}"),
+      }
     }
     attached_contexts()
       .lock()
@@ -992,12 +1024,7 @@ impl Recorder {
   /// own and reports the change to the sink.
   pub async fn set_mode(&self, mode: RecorderMode) {
     self.shared.set_mode(mode);
-    self
-      .in_every_frame(&format!(
-        "window.__fdRecorderSetMode && window.__fdRecorderSetMode({})",
-        serde_json::Value::from(mode.as_str())
-      ))
-      .await;
+    self.shared.show_mode(mode).await;
   }
 
   /// The page an assertion about the page itself is about: the one the
@@ -1056,17 +1083,52 @@ impl Recorder {
     Ok(action)
   }
 
-  /// Wait until every action the pages reported so far has been recorded.
-  ///
-  /// The pages report through an exposed binding, whose calls are queued
-  /// in order and answered once handled; awaiting one more call is what
-  /// proves the earlier ones are in.
+  /// Wait until every action the pages reported so far has been recorded:
+  /// each frame confirms on the channel its actions took, which keeps the
+  /// order.
   pub async fn flush(&self) {
-    self
-      .in_every_frame(&format!(
-        "(async () => {{ if (window.{BINDING}) await window.{BINDING}(JSON.stringify({{ kind: 'sync' }})); }})()"
-      ))
-      .await;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    self.shared.state().synced.insert(id, 0);
+    let confirm = format!(
+      "globalThis.__fdTell ? (globalThis.__fdTell('{CHANNEL}:{{\"kind\":\"sync\",\"id\":{id}}}'), true) : false"
+    );
+    let mut expected = 0;
+    for page in self.shared.recorded_pages() {
+      let Ok(world) = PrivateWorld::of(&page).await else {
+        continue;
+      };
+      let main = page.main_frame();
+      let frames = page.frames();
+      let asked = frames.iter().map(|frame| {
+        let id = (frame.id() != main.id()).then(|| &**frame.id());
+        world.evaluate(id, &confirm)
+      });
+      let answers = futures::future::join_all(asked).await;
+      expected += answers
+        .iter()
+        .filter(|answer| matches!(answer, Ok(Some(serde_json::Value::Bool(true)))))
+        .count();
+    }
+    let confirmed = async {
+      loop {
+        let news = self.shared.synced.notified();
+        if self
+          .shared
+          .state()
+          .synced
+          .get(&id)
+          .is_none_or(|count| *count >= expected)
+        {
+          break;
+        }
+        news.await;
+      }
+    };
+    if tokio::time::timeout(FLUSH, confirmed).await.is_err() {
+      tracing::debug!(target: "ferridriver::codegen", "recorder: a frame did not confirm its last actions");
+    }
+    self.shared.state().synced.remove(&id);
   }
 
   /// Stop recording and remove the page-side scripts. Returns everything
@@ -1095,9 +1157,6 @@ impl Recorder {
     for secret in settled {
       self.shared.sink.event(secret);
     }
-    self
-      .in_every_frame("window.__fdRecorderTeardown && window.__fdRecorderTeardown()")
-      .await;
     self.uninstall().await;
     recorded
   }

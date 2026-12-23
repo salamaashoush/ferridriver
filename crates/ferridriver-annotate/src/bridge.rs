@@ -23,6 +23,9 @@ use super::types::{
 /// Standalone minified in-page HUD bundle (`dist/annotate-hud.min.js`).
 pub(crate) const ANNOTATE_HUD_JS: &str = include_str!("injected/dist/annotate-hud.min.js");
 
+/// Channel of the private world the HUD speaks on.
+const CHANNEL: &str = "annotate";
+
 /// How often the controller looks whether its page is still there.
 const LIVENESS: Duration = Duration::from_millis(500);
 
@@ -285,7 +288,7 @@ pub(crate) async fn start_hud(
 ) -> Result<(AnnotateHudHandle, mpsc::UnboundedReceiver<HudEvent>)> {
   let world = PrivateWorld::of(page).await?;
   let hud = HudBootstrap::new(mode, prompt.clone())?;
-  let messages = world.listen();
+  let messages = world.listen(CHANNEL);
   let script = world.install(&hud.script()?).await?;
   let mounted = world.evaluate(None, "typeof globalThis.__fdAnnotateCtrl").await?;
   if mounted.as_ref().and_then(serde_json::Value::as_str) != Some("object") {

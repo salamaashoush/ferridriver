@@ -1029,9 +1029,9 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     if (typeof fn !== 'function') return false;
     try {
       fn(
-        JSON.stringify({ nonce: config.nonce, type, tampered, ...data }, (_key, value) =>
+        `annotate:${JSON.stringify({ nonce: config.nonce, type, tampered, ...data }, (_key, value) =>
           typeof value === 'string' ? wellFormed(value) : value,
-        ),
+        )}`,
       );
       return true;
     } catch {

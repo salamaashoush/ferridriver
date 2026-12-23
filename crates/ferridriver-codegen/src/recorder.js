@@ -1,14 +1,13 @@
 // Page-side half of the recorder: turns the user's input into actions and
-// reports them through the `__fdRecorderBinding` exposed binding. Runs as
-// an init script in every document and frame of the recorded context,
-// after the selector engine and the recorder-support highlight helpers.
+// reports them to the host. Runs in the private world of every document and
+// frame of the recorded context, where the page can neither see it nor
+// report anything itself, after the selector engine and the
+// recorder-support highlight helpers.
 //
-// The binding knows which page and frame called it, so a frame reports its
-// own selectors and the host puts the frame path in front of them.
-//
-// Every message to the binding is answered with the recorder's current
-// mode, which is how a document that loads mid-recording learns whether it
-// is recording, paused or asserting.
+// The host knows which page and frame a message came from, so a frame
+// reports its own selectors and the host puts the frame path in front of
+// them. A document that loads mid-recording says hello and is told whether
+// it is recording, paused or asserting.
 (function() {
   'use strict';
   if (window.__fdRecorder) return;
@@ -52,15 +51,7 @@
   }
 
   function send(message) {
-    try {
-      var reply = window.__fdRecorderBinding(JSON.stringify(message));
-      if (reply && typeof reply.then === 'function') {
-        reply.then(function(m) { if (typeof m === 'string') setMode(m); }, function() {});
-      }
-      return reply;
-    } catch (e) {
-      return undefined;
-    }
+    if (globalThis.__fdTell) globalThis.__fdTell('recorder:' + JSON.stringify(message));
   }
 
   function emit(action, field) {
@@ -145,21 +136,24 @@
     e.stopImmediatePropagation();
   }
 
+  // What ferridriver shows on top of the page: a highlight or the annotation dock.
+  function isOverlayHost(node) {
+    return !!node && ((node.nodeName || '').toLowerCase() === 'x-pw-glass' ||
+      !!(node.hasAttribute && node.hasAttribute('data-fd-internal')));
+  }
+
   function isOverlayNode(node) {
     if (!node) return false;
     var cur = node.nodeType === 1 ? node : node.parentElement;
     while (cur) {
-      if ((cur.nodeName || '').toLowerCase() === 'x-pw-glass') return true;
+      if (isOverlayHost(cur)) return true;
       cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
     }
     return false;
   }
 
-  // The highlight's own glass pane is not the page.
   function onOverlay(e) {
-    return e.composedPath().some(function(node) {
-      return ((node && node.nodeName) || '').toLowerCase() === 'x-pw-glass';
-    });
+    return e.composedPath().some(isOverlayHost);
   }
 
   function deepEventTarget(e) {
