@@ -88,6 +88,8 @@ Shared by `test` and `bdd`:
 -j, --workers N            Parallel worker count or CPU percentage (e.g. `4`, `50%`)
 -u, --update-snapshots [MODE]
                            Update snapshots: `all`, `changed` (default for bare `-u`), `missing`, `none`, `default`
+--update-source-method METHOD
+                           Update snapshots written in a test as a `patch` (default), `3way` or `overwrite`
 --ignore-snapshots         Skip screenshot and snapshot comparisons
 --shard X/N                Run shard X of N (e.g. `2/4`)
 --shard-assignment FILE    JSON map of stable test IDs to 1-based shard indices (requires `--shard`)

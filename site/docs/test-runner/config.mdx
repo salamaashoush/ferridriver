@@ -618,6 +618,12 @@ The `TestConfig` Rust struct in `ferridriver-config` is the canonical schema. Ke
 | `snapshotDir` | path? | none | Snapshot baseline directory (`{snapshotDir}` in templates) |
 | `snapshotPathTemplate` | string? | legacy | Baseline path pattern — see [Snapshot paths](#snapshot-paths) |
 | `updateSnapshots` | enum | `"default"` | `all`, `changed`, `missing`, `none`, `default` |
+| `updateSourceMethod` | enum | `"patch"` | `patch`, `3way`, `overwrite`: see [Updating snapshots](#updating-snapshots) |
+| `respectGitIgnore` | `bool?` | none | Leave out test files a `.gitignore` names. When unset, only where no `testDir` is |
+| `captureGitInfo` | object / `bool` | `{}` | `{ commit?, diff? }`: put the last commit and the diff in the `metadata` reporters see. A part left unset is captured on CI |
+| `shard` | object? | none | `{ current, total }`: the part of the tests this run takes. `--shard` wins over it |
+| `tag` | `string \| Vec<String>` | `[]` | Tags every test of the run has, each starting with `@` |
+| `build` | object | `{}` | `{ external }` is accepted for Playwright configs and changes nothing |
 | `storageState` | path? | none | Saved auth state JSON |
 | `baseUrl` | string? | none | Base URL for relative `page.goto` and `request` calls |
 | `tsconfig` | path? | none | Pin a specific `tsconfig.json` (such as `tsconfig.test.json`) for bundling; missing file fails the bundle |
@@ -661,6 +667,18 @@ Override it per matcher with `expect.toHaveScreenshot.pathTemplate` or `expect.t
 You can embed an optional separator inside token braces: `{-projectName}` expands to `-chromium` for a named project and to an empty string when unnamed, so `{arg}{-projectName}{ext}` yields `button.png` in a single-project run and `button-chromium.png` in a matrix.
 
 Call `testInfo.snapshotPath(...name, { kind })` (`'snapshot'`, `'screenshot'`, or `'aria'`) to compute the exact path without incrementing the snapshot counter.
+
+## Updating snapshots
+
+`ferridriver test -u` writes what a snapshot matcher saw. A file is written at once. A template written in the test itself, as in `toMatchAriaSnapshot(\`...\`)`, is updated when the run is over, in the way `updateSourceMethod` (or `--update-source-method`) says:
+
+| Method | What it does |
+|---|---|
+| `patch` (default) | Writes `test-results/rebaselines.patch` and prints the `git apply` command for it |
+| `3way` | Leaves both versions in the source, between merge conflict markers |
+| `overwrite` | Replaces the template in the source |
+
+Write `toMatchAriaSnapshot('')` to have the template filled in for you. The test fails the first time, so that a new baseline is never taken for a passing one.
 
 ## Expect block
 

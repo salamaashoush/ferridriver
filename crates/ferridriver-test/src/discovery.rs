@@ -335,7 +335,8 @@ fn apply_filters(mut plan: TestPlan, _config: &TestConfig) -> TestPlan {
 
 /// Filter a test plan by grep pattern.
 ///
-/// Matches against the Playwright-style full name (`file > suite > name`),
+/// Matches against the Playwright-style full name (`file > suite > name`)
+/// followed by the tags (`common/test.ts::_grepTitleWithTags`),
 /// the libtest/nextest terse name (`suite::name`), and the bare test name
 /// (`name`), so both `--grep` regexes and `cargo test` / `cargo-nextest`
 /// `--exact suite::name` selectors work identically.
@@ -344,8 +345,15 @@ pub fn filter_by_grep(plan: &mut TestPlan, pattern: &str, invert: bool) {
   for suite in &mut plan.suites {
     suite.tests.retain(|test| {
       let full = test.id.full_name();
+      let mut tagged = full.clone();
       let terse = crate::listing::terse_name(&test.id);
-      let matched = is_match(&full) || is_match(&terse) || is_match(&test.id.name);
+      for annotation in &test.annotations {
+        if let TestAnnotation::Tag(tag) = annotation {
+          tagged.push(' ');
+          tagged.push_str(tag);
+        }
+      }
+      let matched = is_match(&full) || is_match(&tagged) || is_match(&terse) || is_match(&test.id.name);
       matched != invert
     });
   }
@@ -531,6 +539,18 @@ pub fn filter_by_locations(plan: &mut TestPlan, locations: &[crate::config::Test
   }
   plan.suites.retain(|s| !s.tests.is_empty());
   plan.total_tests = plan.suites.iter().map(|s| s.tests.len()).sum();
+}
+
+/// Give every test the tags its run has, ahead of its own.
+pub fn tag_all(plan: &mut TestPlan, tags: &[String]) {
+  for test in plan.suites.iter_mut().flat_map(|suite| &mut suite.tests) {
+    for tag in tags.iter().rev() {
+      let has = |a: &TestAnnotation| matches!(a, TestAnnotation::Tag(t) if t == tag);
+      if !test.annotations.iter().any(has) {
+        test.annotations.insert(0, TestAnnotation::Tag(tag.clone()));
+      }
+    }
+  }
 }
 
 /// Filter a test plan by tag.

@@ -213,7 +213,7 @@ impl TestHostBridge for MockBridge {
   ) -> BridgeFuture<Result<(), String>> {
     let kind = snapshot_target_kind(&target);
     let expected_yaml = match expected {
-      ferridriver_test::host::AriaExpectation::Template(yaml) => yaml,
+      ferridriver_test::host::AriaExpectation::Template { yaml, .. } => yaml,
       ferridriver_test::host::AriaExpectation::File(_) => "<file>".to_string(),
     };
     self.state(|s| {

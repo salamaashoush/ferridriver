@@ -41,6 +41,17 @@ pub(crate) struct RunnerArgs {
   )]
   pub update_snapshots: Option<ferridriver_config::test::UpdateSnapshotsMode>,
 
+  /// How to update a snapshot written in a test: `patch` (the default)
+  /// writes a file for `git apply`, `3way` leaves both versions in the
+  /// source between conflict markers, `overwrite` replaces it.
+  #[arg(
+    long,
+    value_name = "METHOD",
+    value_parser = ferridriver_config::test::UpdateSourceMethod::parse,
+    help_heading = "Run"
+  )]
+  pub update_source_method: Option<ferridriver_config::test::UpdateSourceMethod>,
+
   /// Ignore screenshot and snapshot expectations.
   #[arg(long, help_heading = "Run")]
   pub ignore_snapshots: bool,

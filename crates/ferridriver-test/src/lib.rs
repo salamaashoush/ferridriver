@@ -35,6 +35,7 @@ pub type Result<T> = std::result::Result<T, model::TestFailure>;
 // -- Core modules --
 pub mod api_steps;
 pub mod app;
+pub mod commit_info;
 pub mod comparator;
 pub mod config;
 pub mod context;
@@ -47,6 +48,7 @@ pub mod dispatcher;
 pub mod error_context;
 pub mod expect;
 pub mod fixture;
+pub mod git_ignore;
 pub mod host;
 pub mod identity;
 #[cfg(feature = "watch-ui")]

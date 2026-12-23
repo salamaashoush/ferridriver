@@ -528,9 +528,12 @@ declare global {
     baseUrl?: unknown;
     browser?: unknown;
     builtinSteps?: unknown;
+    build?: unknown;
     captureGitInfo?: unknown;
-    configGrep?: unknown;
-    configGrepInvert?: unknown;
+    shard?: unknown;
+    tag?: unknown;
+    grep?: unknown;
+    grepInvert?: unknown;
     contextPrewarm?: unknown;
     contextReuse?: unknown;
     dryRun?: unknown;
@@ -562,6 +565,7 @@ declare global {
     projects?: unknown;
     quiet?: unknown;
     repeatEach?: unknown;
+    respectGitIgnore?: unknown;
     reportSlowTests?: unknown;
     reporter?: unknown;
     retries?: unknown;
@@ -583,6 +587,7 @@ declare global {
     trace?: unknown;
     tsconfig?: unknown;
     updateSnapshots?: unknown;
+    updateSourceMethod?: unknown;
     video?: unknown;
     webServer?: unknown;
     workers?: unknown;
@@ -593,6 +598,7 @@ declare global {
     annotate?: unknown;
     annotateMode?: unknown;
     browser?: unknown;
+    browserIdleTimeoutSecs?: unknown;
     confirmConsequential?: unknown;
     confirmOutOfBandOnly?: unknown;
     frameUntrusted?: unknown;

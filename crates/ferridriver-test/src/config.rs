@@ -7,13 +7,13 @@
 //! and failure types defined in this crate.
 
 pub use ferridriver_config::test::{
-  BddIsolation, BrowserConfig, CliOverrides, ColorSchemeSetting, ContextConfig, DEFAULT_EXPECT_TIMEOUT_MS,
-  ExpectConfig, FilePattern, GeolocationConfig, GracefulShutdown, HttpCredentialsConfig, MockNotFoundConfig,
-  MocksConfig, ProjectConfig, ProxyConfig, RegExpPattern, ReportSlowTestsConfig, ReporterConfig, Retries, RetryRule,
-  RetryStrategy, ScreenshotMode, ScreenshotOption, ShardArg, StorageStateSetting, StringOrList, TestConfig,
-  TestLocation, ToHaveScreenshotConfig, ToMatchAriaSnapshotConfig, ToMatchSnapshotConfig, ToPassConfig, TraceMode,
-  TraceOption, UpdateSnapshotsMode, VideoConfig, VideoMode, VideoOption, ViewportConfig, ViewportOverride,
-  WebServerConfig, expand_context_options, expand_device_keys,
+  BddIsolation, BrowserConfig, CaptureGitInfo, CliOverrides, ColorSchemeSetting, ContextConfig,
+  DEFAULT_EXPECT_TIMEOUT_MS, ExpectConfig, FilePattern, GeolocationConfig, GracefulShutdown, HttpCredentialsConfig,
+  MockNotFoundConfig, MocksConfig, ProjectConfig, ProxyConfig, RegExpPattern, ReportSlowTestsConfig, ReporterConfig,
+  Retries, RetryRule, RetryStrategy, ScreenshotMode, ScreenshotOption, ShardArg, StorageStateSetting, StringOrList,
+  TestConfig, TestLocation, ToHaveScreenshotConfig, ToMatchAriaSnapshotConfig, ToMatchSnapshotConfig, ToPassConfig,
+  TraceMode, TraceOption, UpdateSnapshotsMode, UpdateSourceMethod, VideoConfig, VideoMode, VideoOption, ViewportConfig,
+  ViewportOverride, WebServerConfig, expand_context_options, expand_device_keys,
 };
 
 use std::path::Path;
@@ -840,7 +840,7 @@ fn apply_reporter_overrides(config: &mut TestConfig, overrides: &CliOverrides) {
   }
   // A sharded run's blob and stream name their shard in the header, and the
   // blob in its file name, unless the config already said otherwise.
-  if let Some(shard) = &overrides.shard {
+  if let Some(shard) = overrides.shard.as_ref().or(config.shard.as_ref()) {
     for entry in &mut config.reporter {
       if matches!(entry.name.as_str(), "blob" | "stream") {
         entry
@@ -965,6 +965,9 @@ fn apply_run_overrides(config: &mut TestConfig, overrides: &CliOverrides) -> fer
   }
   if let Some(mode) = overrides.update_snapshots {
     config.update_snapshots = mode;
+  }
+  if let Some(method) = overrides.update_source_method {
+    config.update_source_method = method;
   }
   if let Some(n) = overrides.max_failures {
     config.max_failures = n;

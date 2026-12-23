@@ -339,12 +339,15 @@ impl TestRunner {
         })
       })
       .collect();
+    let metadata = self.run_metadata();
     bus.emit(ReporterEvent::RunStarted {
       total_tests: planning.total_tests,
       num_workers,
-      metadata: with_shuffle_seed(self.config.metadata.clone(), self.overrides.shuffle.as_deref()),
       start_time: std::time::SystemTime::now(),
-      preamble: Arc::new(crate::reporter::api::RunPreamble::build(&self.config, &project_plans)),
+      preamble: Arc::new(
+        crate::reporter::api::RunPreamble::build(&self.config, &project_plans).with_metadata(&metadata),
+      ),
+      metadata,
     });
   }
 
@@ -1362,6 +1365,15 @@ pub(super) fn filter_plan_for_project(plan: &mut TestPlan, config: &TestConfig, 
         test_match.is_empty() || test_match.matches(file) || script_match.matches(file)
       };
       matched && !test_ignore.matches(file)
+    });
+  }
+
+  // Another project may have collected what this one leaves out.
+  if config.respects_git_ignore() {
+    let root = absolute_path(config.test_dir.as_deref().unwrap_or("."));
+    let git = crate::git_ignore::GitIgnore::below(&root);
+    crate::discovery::filter_by_file(plan, |file| {
+      !git.ignores(&absolute_path(&file.to_string_lossy()), false)
     });
   }
 

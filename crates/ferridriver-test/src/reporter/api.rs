@@ -338,6 +338,16 @@ impl RunPreamble {
       suite: root_suite(config, projects),
     }
   }
+
+  /// Show reporters what the run found out about itself, as Playwright's
+  /// plugins fill in `config.metadata`.
+  #[must_use]
+  pub fn with_metadata(mut self, metadata: &serde_json::Value) -> Self {
+    if let Some(config) = self.config.as_object_mut() {
+      config.insert("metadata".into(), metadata.clone());
+    }
+    self
+  }
 }
 
 /// One project of a run: its name, its merged config, and its plan.
@@ -385,8 +395,10 @@ pub fn full_config(config: &TestConfig) -> serde_json::Value {
       .map(|r| serde_json::json!([r.name, r.options]))
       .collect::<Vec<_>>(),
     "reportSlowTests": config.report_slow_tests,
-    "shard": serde_json::Value::Null,
+    "shard": config.shard,
+    "tags": config.tag,
     "updateSnapshots": config.update_snapshots,
+    "updateSourceMethod": config.update_source_method,
     "version": env!("CARGO_PKG_VERSION"),
     "workers": config.worker_count(),
     "webServer": config.web_server,

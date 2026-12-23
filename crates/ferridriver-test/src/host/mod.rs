@@ -153,7 +153,10 @@ pub trait TestHostBridge: crate::step::StepDriver {
 /// the test, or one kept in a snapshot file (`{ name? }`).
 #[derive(Debug, Clone)]
 pub enum AriaExpectation {
-  Template(String),
+  Template {
+    yaml: String,
+    at: Option<crate::snapshot::rebaseline::WrittenAt>,
+  },
   File(crate::snapshot_path::SnapshotName),
 }
 

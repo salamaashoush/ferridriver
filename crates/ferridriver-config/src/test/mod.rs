@@ -19,7 +19,7 @@ mod tests;
 
 pub use crate::browser::{ViewportConfig, ViewportOverride};
 pub use browser_opts::*;
-use browser_opts::{one_or_many_patterns, one_or_many_reporters, one_or_many_servers};
+use browser_opts::{one_or_many_patterns, one_or_many_reporters, one_or_many_servers, run_tags};
 use expect::deserialize_optional_workers;
 pub use expect::*;
 pub use media::*;
@@ -290,6 +290,9 @@ pub struct TestConfig {
   /// `context`, `browser`, `request`, `expect` and `test` in scope.
   pub script_match: Vec<String>,
   pub test_dir: Option<String>,
+  /// Leave out test files a `.gitignore` names. When unset, only where no
+  /// `testDir` is, as in Playwright.
+  pub respect_git_ignore: Option<bool>,
   #[serde(deserialize_with = "file_patterns")]
   pub test_ignore: Vec<FilePattern>,
   pub timeout: u64,
@@ -371,11 +374,20 @@ pub struct TestConfig {
   pub tsconfig: Option<String>,
   pub name: Option<String>,
   pub fail_on_flaky_tests: bool,
-  pub capture_git_info: bool,
+  pub capture_git_info: CaptureGitInfo,
+  /// The part of the tests this run takes. `--shard` wins over it.
+  pub shard: Option<ShardArg>,
+  /// Tags every test of the run has.
+  #[serde(deserialize_with = "run_tags")]
+  pub tag: Vec<String>,
   pub snapshot_dir: Option<String>,
   pub snapshot_path_template: Option<String>,
   #[serde(default)]
   pub update_snapshots: UpdateSnapshotsMode,
+  #[serde(default)]
+  pub update_source_method: UpdateSourceMethod,
+  #[serde(default)]
+  pub build: BuildConfig,
   pub preserve_output: String,
   #[serde(default)]
   pub report_slow_tests: Option<ReportSlowTestsConfig>,
@@ -497,6 +509,7 @@ impl Default for TestConfig {
       test_match: Vec::new(),
       script_match: Vec::new(),
       test_dir: None,
+      respect_git_ignore: None,
       test_ignore: vec!["**/node_modules/**".into(), "**/target/**".into()],
       timeout: 30_000,
       expect_timeout: DEFAULT_EXPECT_TIMEOUT_MS,
@@ -540,11 +553,15 @@ impl Default for TestConfig {
       tsconfig: None,
       name: None,
       fail_on_flaky_tests: false,
-      capture_git_info: false,
+      capture_git_info: CaptureGitInfo::default(),
+      shard: None,
+      tag: Vec::new(),
       report_slow_tests: Some(ReportSlowTestsConfig::default()),
       snapshot_dir: None,
       snapshot_path_template: None,
       update_snapshots: UpdateSnapshotsMode::default(),
+      update_source_method: UpdateSourceMethod::default(),
+      build: BuildConfig::default(),
       preserve_output: "always".into(),
       quiet: false,
       config_grep: None,
@@ -702,6 +719,12 @@ impl TestConfig {
     Ok(merged)
   }
 
+  /// Whether test files a `.gitignore` names are left out.
+  #[must_use]
+  pub fn respects_git_ignore(&self) -> bool {
+    self.respect_git_ignore.unwrap_or_else(|| self.test_dir.is_none())
+  }
+
   /// The run's worker budget: the configured count, else the default.
   #[must_use]
   pub fn worker_count(&self) -> u32 {
@@ -743,6 +766,9 @@ impl TestConfig {
     }
     if let Some(ref dir) = project.test_dir {
       merged.test_dir = Some(dir.clone());
+    }
+    if project.respect_git_ignore.is_some() {
+      merged.respect_git_ignore = project.respect_git_ignore;
     }
     if let Some(workers) = project.workers {
       merged.workers = Some(merged.worker_count().min(workers));

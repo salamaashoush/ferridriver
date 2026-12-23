@@ -157,6 +157,82 @@ impl UpdateSnapshotsMode {
   }
 }
 
+/// How `updateSnapshots` changes a template written in a test. Playwright:
+/// `updateSourceMethod`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateSourceMethod {
+  /// Write a patch to apply later.
+  #[default]
+  Patch,
+  /// Put both versions in the source, between merge conflict markers.
+  #[serde(rename = "3way")]
+  ThreeWay,
+  Overwrite,
+}
+
+impl UpdateSourceMethod {
+  /// The method a CLI value names.
+  ///
+  /// # Errors
+  /// When the value is not one of Playwright's three methods.
+  pub fn parse(value: &str) -> Result<Self, String> {
+    match value {
+      "patch" => Ok(Self::Patch),
+      "3way" => Ok(Self::ThreeWay),
+      "overwrite" => Ok(Self::Overwrite),
+      other => Err(format!(
+        "updateSourceMethod: expected one of 'overwrite', '3way', 'patch', got '{other}'"
+      )),
+    }
+  }
+}
+
+/// What `metadata` says of the repository. Playwright: `captureGitInfo`.
+/// A part left unset is captured on CI. `true` stands for the commit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct CaptureGitInfo {
+  pub commit: Option<bool>,
+  pub diff: Option<bool>,
+}
+
+impl<'de> Deserialize<'de> for CaptureGitInfo {
+  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Parts {
+      commit: Option<bool>,
+      diff: Option<bool>,
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Setting {
+      All(bool),
+      Parts(Parts),
+    }
+    Ok(match Setting::deserialize(deserializer)? {
+      Setting::All(true) => Self {
+        commit: Some(true),
+        diff: None,
+      },
+      Setting::All(false) => Self {
+        commit: Some(false),
+        diff: Some(false),
+      },
+      Setting::Parts(Parts { commit, diff }) => Self { commit, diff },
+    })
+  }
+}
+
+/// Playwright's `build`. What it lists is left out of the transpilation
+/// there. The bundler here compiles every file to bytecode, which leaves
+/// what a plain JavaScript file does as it is, so the list changes nothing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct BuildConfig {
+  pub external: Vec<String>,
+}
+
 /// Configuration for slow test reporting. Playwright: `reportSlowTests`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -184,6 +260,7 @@ pub struct ProjectConfig {
   #[serde(deserialize_with = "optional_file_patterns")]
   pub test_ignore: Option<Vec<FilePattern>>,
   pub test_dir: Option<String>,
+  pub respect_git_ignore: Option<bool>,
   pub browser: Option<BrowserConfig>,
   /// Playwright's project-level `use` block — where a
   /// `...devices['iPhone 15']` spread lands.
@@ -260,6 +337,7 @@ impl Default for ProjectConfig {
       test_match: None,
       test_ignore: None,
       test_dir: None,
+      respect_git_ignore: None,
       browser: None,
       use_options: None,
       output_dir: None,
@@ -335,10 +413,28 @@ impl Default for WebServerConfig {
   }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ShardArg {
   pub current: u32,
   pub total: u32,
+}
+
+impl<'de> Deserialize<'de> for ShardArg {
+  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Shard {
+      current: u32,
+      total: u32,
+    }
+    let Shard { current, total } = Shard::deserialize(deserializer)?;
+    if current == 0 || current > total {
+      return Err(serde::de::Error::custom(format!(
+        "shard.current must be between 1 and shard.total ({total}), got {current}"
+      )));
+    }
+    Ok(Self { current, total })
+  }
 }
 
 impl ShardArg {
@@ -457,6 +553,7 @@ pub struct CliOverrides {
   /// Port for the UI-mode server (`None` = ephemeral free port).
   pub ui_port: Option<u16>,
   pub update_snapshots: Option<UpdateSnapshotsMode>,
+  pub update_source_method: Option<super::UpdateSourceMethod>,
   pub profile: Option<String>,
   pub forbid_only: bool,
   pub last_failed: bool,

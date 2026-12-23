@@ -458,8 +458,21 @@ pub(super) fn read_baseline(path: &Path) -> Result<Vec<u8>, TestFailure> {
 /// becomes the baseline.
 const IMPOSSIBLE_ARIA_MATCH: &str = "- none \"Generating new baseline\"";
 
-/// `toMatchAriaSnapshot({ name? })`: the template lives in a file, which
-/// the update modes write (`matchers/toMatchAriaSnapshot.ts`).
+/// Where `toMatchAriaSnapshot` keeps its template.
+pub enum AriaTemplate<'a> {
+  /// In a file: `toMatchAriaSnapshot({ name? })`.
+  File(&'a crate::snapshot_path::SnapshotName),
+  /// In the call, whose place in the source is known unless the test has
+  /// no source map.
+  Written {
+    yaml: &'a str,
+    at: Option<&'a rebaseline::WrittenAt>,
+  },
+}
+
+/// `toMatchAriaSnapshot`, writing the template where the update mode asks
+/// for it (`matchers/toMatchAriaSnapshot.ts`): a file at once, one in the
+/// source when the run is over.
 ///
 /// `matcher` judges one template against the live tree; it is polled
 /// until it agrees or `timeout` passes. `Ok(Some(message))` is a pass
@@ -469,35 +482,30 @@ const IMPOSSIBLE_ARIA_MATCH: &str = "- none \"Generating new baseline\"";
 /// # Errors
 ///
 /// The mismatch, or a `.not` with no baseline to compare against.
-pub async fn match_aria_file<F, Fut>(
+pub async fn match_aria<F, Fut>(
   test_info: &TestInfo,
-  name: &crate::snapshot_path::SnapshotName,
+  template: AriaTemplate<'_>,
   is_not: bool,
   timeout: std::time::Duration,
-  mut matcher: F,
+  matcher: F,
 ) -> Result<Option<String>, TestFailure>
 where
   F: FnMut(String) -> Fut,
   Fut: std::future::Future<Output = ferridriver::Result<ferridriver::locator::AriaSnapshotMatch>>,
 {
   use crate::config::UpdateSnapshotsMode;
-  use crate::snapshot_path::SnapshotKind;
   let mode = test_info.update_snapshots;
   if test_info.ignore_snapshots {
     return Ok(None);
   }
-  // 1.51 moved the default extension to `.aria.yml`; a `.yml` baseline
-  // written before still counts.
-  let legacy = test_info
-    .resolve_snapshot_paths_with_extension(SnapshotKind::Aria, name, false, Some(".yml"))
-    .absolute_snapshot_path;
-  let mut path = test_info
-    .resolve_snapshot_paths(SnapshotKind::Aria, name, true)
-    .absolute_snapshot_path;
-  if !path.exists() && legacy.exists() {
-    path = legacy;
-  }
-  let stored = std::fs::read_to_string(&path).unwrap_or_default();
+  let (path, stored) = match template {
+    AriaTemplate::File(name) => {
+      let path = aria_file(test_info, name);
+      let stored = std::fs::read_to_string(&path).unwrap_or_default();
+      (Some(path), stored)
+    },
+    AriaTemplate::Written { yaml, .. } => (None, yaml.to_string()),
+  };
   let missing = matches!(mode, UpdateSnapshotsMode::Missing | UpdateSnapshotsMode::Default) && stored.is_empty();
   if missing && is_not {
     return Err(snapshot_failure(
@@ -505,18 +513,94 @@ where
     ));
   }
   let generate = !is_not && (mode == UpdateSnapshotsMode::All || missing);
-  let template = if generate {
+  let expected = if generate {
     IMPOSSIBLE_ARIA_MATCH.to_string()
   } else {
     stored
   };
-  let template =
-    crate::expect::aria_template_with_children(&template, test_info.expect.to_match_aria_snapshot.children.as_deref());
+  let expected =
+    crate::expect::aria_template_with_children(&expected, test_info.expect.to_match_aria_snapshot.children.as_deref());
+  let found = poll_aria(&expected, is_not, timeout, matcher)
+    .await
+    .map_err(|e| snapshot_failure(format!("toMatchAriaSnapshot: {e}")))?;
 
+  if !is_not && (generate || (mode == UpdateSnapshotsMode::Changed && !found.matches)) {
+    let message = match (path, template) {
+      (Some(path), _) => {
+        write_baseline(&path, found.regex.as_bytes())?;
+        let relative = std::env::current_dir()
+          .ok()
+          .and_then(|cwd| path.strip_prefix(cwd).ok().map(Path::to_path_buf))
+          .unwrap_or(path);
+        if !missing {
+          tracing::info!(target: "ferridriver::snapshot", "A snapshot is generated at {}.", relative.display());
+          return Ok(None);
+        }
+        format!("A snapshot doesn't exist at {}, writing actual.", relative.display())
+      },
+      (None, AriaTemplate::Written { at: Some(at), .. }) => {
+        rebaseline::suggest(at, &found.regex);
+        "A snapshot is not provided, generating new baseline.".to_string()
+      },
+      (None, _) => {
+        return Err(snapshot_failure(
+          "toMatchAriaSnapshot: cannot update the template, the source of this call is unknown".to_string(),
+        ));
+      },
+    };
+    if missing && mode == UpdateSnapshotsMode::Default {
+      return Ok(Some(message));
+    }
+    tracing::info!(target: "ferridriver::snapshot", "{message}");
+    return Ok(None);
+  }
+  if found.matches == is_not {
+    return Err(snapshot_failure(if is_not {
+      format!("Expected: not\n{expected}\nReceived:\n{}", found.received)
+    } else {
+      let diff = similar::TextDiff::from_lines(&expected, &found.received)
+        .unified_diff()
+        .header("Expected", "Received")
+        .to_string();
+      format!("toMatchAriaSnapshot failed:\n\n{diff}")
+    }));
+  }
+  Ok(None)
+}
+
+fn aria_file(test_info: &TestInfo, name: &crate::snapshot_path::SnapshotName) -> std::path::PathBuf {
+  use crate::snapshot_path::SnapshotKind;
+  // 1.51 moved the default extension to `.aria.yml`; a `.yml` baseline
+  // written before still counts.
+  let legacy = test_info
+    .resolve_snapshot_paths_with_extension(SnapshotKind::Aria, name, false, Some(".yml"))
+    .absolute_snapshot_path;
+  let path = test_info
+    .resolve_snapshot_paths(SnapshotKind::Aria, name, true)
+    .absolute_snapshot_path;
+  if !path.exists() && legacy.exists() {
+    legacy
+  } else {
+    path
+  }
+}
+
+/// Ask `matcher` until it agrees or `timeout` passes, and answer its last
+/// word.
+async fn poll_aria<F, Fut>(
+  template: &str,
+  is_not: bool,
+  timeout: std::time::Duration,
+  mut matcher: F,
+) -> ferridriver::Result<ferridriver::locator::AriaSnapshotMatch>
+where
+  F: FnMut(String) -> Fut,
+  Fut: std::future::Future<Output = ferridriver::Result<ferridriver::locator::AriaSnapshotMatch>>,
+{
   let deadline = std::time::Instant::now() + timeout;
   let mut attempt = 0usize;
-  let last = loop {
-    let result = matcher(template.clone()).await;
+  loop {
+    let result = matcher(template.to_string()).await;
     let settled = match &result {
       Ok(found) => found.matches != is_not,
       Err(_) => false,
@@ -528,43 +612,11 @@ where
       .unwrap_or(1000);
     let next = std::time::Instant::now() + std::time::Duration::from_millis(wait);
     if settled || next >= deadline {
-      break result;
+      return result;
     }
     attempt += 1;
     tokio::time::sleep_until(tokio::time::Instant::from_std(next)).await;
-  };
-  let found = last.map_err(|e| snapshot_failure(format!("toMatchAriaSnapshot: {e}")))?;
-  let pass = found.matches;
-
-  if !is_not && (generate || (mode == UpdateSnapshotsMode::Changed && !pass)) {
-    write_baseline(&path, found.regex.as_bytes())?;
-    let relative = std::env::current_dir()
-      .ok()
-      .and_then(|cwd| path.strip_prefix(cwd).ok().map(Path::to_path_buf))
-      .unwrap_or_else(|| path.clone());
-    if missing {
-      let message = format!("A snapshot doesn't exist at {}, writing actual.", relative.display());
-      if mode == UpdateSnapshotsMode::Default {
-        return Ok(Some(message));
-      }
-      tracing::info!(target: "ferridriver::snapshot", "{message}");
-      return Ok(None);
-    }
-    tracing::info!(target: "ferridriver::snapshot", "A snapshot is generated at {}.", relative.display());
-    return Ok(None);
   }
-  if pass == is_not {
-    return Err(snapshot_failure(if is_not {
-      format!("Expected: not\n{template}\nReceived:\n{}", found.received)
-    } else {
-      let diff = similar::TextDiff::from_lines(&template, &found.received)
-        .unified_diff()
-        .header("Expected", "Received")
-        .to_string();
-      format!("toMatchAriaSnapshot failed:\n\n{diff}")
-    }));
-  }
-  Ok(None)
 }
 
 /// `toMatchSnapshot.ts::handleMissing`: what a baseline that does not
@@ -609,6 +661,7 @@ pub(super) fn snapshot_failure(message: String) -> TestFailure {
   }
 }
 
+pub mod rebaseline;
 mod screenshot;
 #[cfg(test)]
 mod tests;

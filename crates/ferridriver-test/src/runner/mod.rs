@@ -307,7 +307,10 @@ impl TestRunner {
 
   /// Build a runner with programmatic suite hooks supplied at construction.
   #[must_use]
-  pub fn with_hooks(config: TestConfig, hooks: TestHooks, overrides: CliOverrides) -> Self {
+  pub fn with_hooks(config: TestConfig, hooks: TestHooks, mut overrides: CliOverrides) -> Self {
+    if overrides.shard.is_none() {
+      overrides.shard.clone_from(&config.shard);
+    }
     let reporters = crate::reporter::create_reporters(&config.reporter, &config);
     let list_format = if overrides.list_json {
       crate::config::ListFormat::Json
@@ -728,6 +731,7 @@ impl TestRunner {
     // sessions run many).
     self.worker_ids.store(0, std::sync::atomic::Ordering::SeqCst);
     let global_timeout = self.config.global_timeout;
+    let rebaseline = crate::snapshot::rebaseline::Rebaseline::begin(&self.config);
     let inner = async move {
       // ── Multi-project path ──
       if !self.config.projects.is_empty() {
@@ -775,7 +779,7 @@ impl TestRunner {
       apply_status_override(&self.reporters, exit_code)
     };
 
-    if global_timeout > 0 {
+    let exit_code = if global_timeout > 0 {
       if let Ok(code) = tokio::time::timeout(std::time::Duration::from_millis(global_timeout), inner).await {
         code
       } else {
@@ -789,7 +793,9 @@ impl TestRunner {
       }
     } else {
       inner.await
-    }
+    };
+    rebaseline.finish();
+    exit_code
   }
 
   /// [`Self::run`] for a one-shot command. The first SIGINT or SIGTERM
@@ -845,6 +851,7 @@ impl TestRunner {
   /// Apply every filter except `--shard` (test ids, positional files,
   /// locations, grep, tag, ignored).
   fn apply_non_shard_filters(&self, plan: &mut TestPlan, project: &str) {
+    crate::discovery::tag_all(plan, &self.config.tag);
     if !self.overrides.test_ids.is_empty() {
       crate::discovery::filter_by_test_ids(plan, project, &self.overrides.test_ids);
     }
@@ -1303,17 +1310,20 @@ impl TestRunner {
   /// `captureGitInfo`, the git state.
   fn run_metadata(&self) -> serde_json::Value {
     let mut run_metadata = with_shuffle_seed(self.config.metadata.clone(), self.overrides.shuffle.as_deref());
-    if self.config.capture_git_info {
+    if run_metadata.is_null() {
+      run_metadata = serde_json::json!({});
+    }
+    let Some(map) = run_metadata.as_object_mut() else {
+      return run_metadata;
+    };
+    if self.config.capture_git_info.commit == Some(true) {
       let info = crate::git_info::GitInfo::capture();
-      let git_value = serde_json::to_value(&info).unwrap_or(serde_json::Value::Null);
-      match &mut run_metadata {
-        serde_json::Value::Object(map) => {
-          map.insert("git".into(), git_value);
-        },
-        other => {
-          *other = serde_json::json!({ "git": git_value });
-        },
-      }
+      map.insert("git".into(), serde_json::to_value(&info).unwrap_or_default());
+    }
+    let directory = std::env::current_dir().unwrap_or_default();
+    crate::commit_info::capture(map, self.config.capture_git_info, &directory);
+    if map.is_empty() {
+      return self.config.metadata.clone();
     }
     run_metadata
   }
@@ -1326,12 +1336,15 @@ impl TestRunner {
       project: None,
       plan,
     }];
+    let metadata = self.run_metadata();
     event_bus.emit(ReporterEvent::RunStarted {
       total_tests,
       num_workers,
-      metadata: self.run_metadata(),
       start_time: std::time::SystemTime::now(),
-      preamble: Arc::new(crate::reporter::api::RunPreamble::build(&self.config, &project_plans)),
+      preamble: Arc::new(
+        crate::reporter::api::RunPreamble::build(&self.config, &project_plans).with_metadata(&metadata),
+      ),
+      metadata,
     });
   }
 

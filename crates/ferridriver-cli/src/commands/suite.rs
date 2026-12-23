@@ -37,6 +37,7 @@ pub(crate) fn apply_shared(
   overrides.project_filter.clone_from(&runner.project);
   overrides.workers = runner.workers;
   overrides.update_snapshots = runner.update_snapshots;
+  overrides.update_source_method = runner.update_source_method;
   overrides.ignore_snapshots = runner.ignore_snapshots;
   overrides.reporter.clone_from(&runner.reporter);
   overrides.add_reporter.clone_from(&runner.add_reporter);

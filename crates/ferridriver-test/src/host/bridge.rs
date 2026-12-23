@@ -418,9 +418,27 @@ impl TestHostBridge for InfoBridge {
         SnapshotTarget::Page(page) => page.locator("body"),
         SnapshotTarget::Value(_) => return Err("toMatchAriaSnapshot applies to a locator or a page".to_string()),
       };
-      let expected_yaml = match expected {
-        super::AriaExpectation::File(name) => {
-          let soft = crate::snapshot::match_aria_file(&info, &name, is_not, timeout, |template| {
+      let updates = {
+        use crate::config::UpdateSnapshotsMode::{All, Changed, Default, Missing, None};
+        |yaml: &str| match info.update_snapshots {
+          All => !is_not,
+          Changed => true,
+          Missing | Default => yaml.is_empty(),
+          None => false,
+        }
+      };
+      let template = match &expected {
+        super::AriaExpectation::File(name) => crate::snapshot::AriaTemplate::File(name),
+        super::AriaExpectation::Template { yaml, at } => {
+          crate::snapshot::AriaTemplate::Written { yaml, at: at.as_ref() }
+        },
+      };
+      let expected_yaml = match template {
+        crate::snapshot::AriaTemplate::Written { yaml, .. } if !updates(yaml) => {
+          crate::expect::aria_template_with_children(yaml, info.expect.to_match_aria_snapshot.children.as_deref())
+        },
+        template => {
+          let soft = crate::snapshot::match_aria(&info, template, is_not, timeout, |template| {
             let locator = locator.clone();
             async move { locator.match_aria_snapshot(&template, is_not).await }
           })
@@ -428,9 +446,6 @@ impl TestHostBridge for InfoBridge {
           .map_err(|f| f.message)?;
           record_missing_baseline(&info, soft);
           return Ok(());
-        },
-        super::AriaExpectation::Template(yaml) => {
-          crate::expect::aria_template_with_children(&yaml, info.expect.to_match_aria_snapshot.children.as_deref())
         },
       };
       if let SnapshotTarget::Page(page) = target {

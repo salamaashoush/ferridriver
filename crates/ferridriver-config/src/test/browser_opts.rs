@@ -708,6 +708,18 @@ pub(super) fn one_or_many_patterns<'de, D: serde::Deserializer<'de>>(deserialize
   Ok(optional_patterns(deserializer)?.unwrap_or_default())
 }
 
+/// `tag`: one or several, each starting with `@` (Playwright:
+/// `common/config.ts`).
+pub(super) fn run_tags<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+  let tags = one_or_many_patterns(deserializer)?;
+  match tags.iter().find(|tag| !tag.starts_with('@')) {
+    Some(tag) => Err(serde::de::Error::custom(format!(
+      "Tag must start with \"@\" symbol, got \"{tag}\" instead."
+    ))),
+    None => Ok(tags),
+  }
+}
+
 pub(super) fn optional_patterns<'de, D: serde::Deserializer<'de>>(
   deserializer: D,
 ) -> Result<Option<Vec<String>>, D::Error> {

@@ -110,6 +110,29 @@ impl<'js> FromParam<'js> for CallFrames {
   }
 }
 
+/// Where the call was written in the source, whoever is or is not reading
+/// call sites.
+pub struct WrittenAt(pub Option<ferridriver_test::snapshot::rebaseline::WrittenAt>);
+
+impl<'js> FromParam<'js> for WrittenAt {
+  fn param_requirement() -> ParamRequirement {
+    ParamRequirement::none()
+  }
+
+  fn from_param<'a>(params: &mut ParamsAccessor<'a, 'js>) -> rquickjs::Result<Self> {
+    let ctx = params.ctx();
+    let position =
+      capture_frame(ctx).and_then(|(file, line, column)| ferrijs::source_map::remap(ctx, &file, line, column));
+    Ok(Self(position.map(|at| {
+      ferridriver_test::snapshot::rebaseline::WrittenAt {
+        file: at.file.into(),
+        line: at.line,
+        column: at.column,
+      }
+    })))
+  }
+}
+
 /// Capture the calling JS frame, mapped back to the original source.
 #[must_use]
 pub fn capture(ctx: &Ctx<'_>) -> CallOrigin {

@@ -142,6 +142,9 @@ fn discover_sources<P: Clone + Into<FilePattern>>(config: &TestConfig, cwd: &Pat
     None => cwd.to_path_buf(),
   };
   let ignore = FileMatcher::new(&config.test_ignore);
+  let git = config
+    .respects_git_ignore()
+    .then(|| ferridriver_test::git_ignore::GitIgnore::below(&base));
   // A path that leads out of the test directory names files on its own.
   let (elsewhere, within): (Vec<FilePattern>, Vec<FilePattern>) = patterns
     .iter()
@@ -157,7 +160,10 @@ fn discover_sources<P: Clone + Into<FilePattern>>(config: &TestConfig, cwd: &Pat
     .collect();
   let within = FileMatcher::new(&within);
   if !within.is_empty() {
-    collect_files(&base, &ignore, &mut |file| {
+    let left_out = |path: &Path, is_folder: bool| {
+      (is_folder && ignore.covers(path)) || git.as_ref().is_some_and(|git| git.ignores(path, is_folder))
+    };
+    collect_files(&base, &left_out, &mut |file| {
       if within.matches(&file) {
         files.push(file);
       }
@@ -170,8 +176,8 @@ fn discover_sources<P: Clone + Into<FilePattern>>(config: &TestConfig, cwd: &Pat
 }
 
 /// Every file under `directory`, leaving out what Playwright's `collectFiles` does and what
-/// `ignore` covers whole.
-fn collect_files(directory: &Path, ignore: &FileMatcher, found: &mut impl FnMut(PathBuf)) {
+/// `left_out` says of a path and whether it is a folder.
+fn collect_files(directory: &Path, left_out: &impl Fn(&Path, bool) -> bool, found: &mut impl FnMut(PathBuf)) {
   let Ok(entries) = std::fs::read_dir(directory) else {
     return;
   };
@@ -180,10 +186,10 @@ fn collect_files(directory: &Path, ignore: &FileMatcher, found: &mut impl FnMut(
     // Not through a linked directory, which may lead back here.
     if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
       let name = entry.file_name();
-      if name != "node_modules" && name != ".git" && !ignore.covers(&path) {
-        collect_files(&path, ignore, found);
+      if name != "node_modules" && name != ".git" && !left_out(&path, true) {
+        collect_files(&path, left_out, found);
       }
-    } else if path.is_file() {
+    } else if path.is_file() && !left_out(&path, false) {
       found(path);
     }
   }

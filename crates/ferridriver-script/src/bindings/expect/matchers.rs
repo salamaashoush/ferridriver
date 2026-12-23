@@ -1144,6 +1144,7 @@ fn install_snapshot_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) -> rquick
       |this: This<Class<'js, ExpectJs>>,
        call_site: CallSite,
        call_stack: CallStack,
+       written_at: crate::bindings::call_site::WrittenAt,
        ctx: Ctx<'js>,
        expected: Opt<Value<'js>>,
        options: Opt<Value<'js>>| async move {
@@ -1153,12 +1154,14 @@ fn install_snapshot_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) -> rquick
             let o = opts_obj(&options);
             let mut timeout_ms = u64_field(o.as_ref(), "timeout");
             let expected = match expected.0 {
-              Some(v) if v.as_string().is_some() => ferridriver_test::host::AriaExpectation::Template(
-                v.as_string()
+              Some(v) if v.as_string().is_some() => ferridriver_test::host::AriaExpectation::Template {
+                yaml: v
+                  .as_string()
                   .map(rquickjs::String::to_string)
                   .transpose()?
                   .unwrap_or_default(),
-              ),
+                at: written_at.0,
+              },
               Some(v) if v.as_object().is_some() => {
                 let bag = v.as_object();
                 timeout_ms = u64_field(bag, "timeout").or(timeout_ms);

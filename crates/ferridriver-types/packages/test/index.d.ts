@@ -445,9 +445,17 @@ export interface FerridriverTestConfig {
   baseUrl?: unknown;
   browser?: unknown;
   builtinSteps?: unknown;
-  captureGitInfo?: unknown;
-  configGrep?: unknown;
-  configGrepInvert?: unknown;
+  /** Accepted for Playwright configs. Every file is compiled either way, so `external` changes nothing. */
+  build?: { external?: string[] };
+  /** What `metadata` says of the repository. A part left unset is captured on CI. `true` stands for the commit. */
+  captureGitInfo?: boolean | { commit?: boolean; diff?: boolean };
+  /** The part of the tests this run takes. `--shard` wins over it. */
+  shard?: { current: number; total: number } | null;
+  /** Tags every test of the run has. */
+  tag?: string | string[];
+  /** Run only the tests whose full title or tags match. */
+  grep?: string | RegExp | (string | RegExp)[];
+  grepInvert?: string | RegExp | (string | RegExp)[];
   contextPrewarm?: unknown;
   contextReuse?: unknown;
   dryRun?: unknown;
@@ -485,6 +493,8 @@ export interface FerridriverTestConfig {
   projects?: unknown;
   quiet?: unknown;
   repeatEach?: unknown;
+  /** Leave out test files a `.gitignore` names. When unset, only where no `testDir` is. */
+  respectGitIgnore?: boolean;
   reportSlowTests?: unknown;
   reporter?: unknown;
   retries?: number | RetryRule[];
@@ -506,6 +516,8 @@ export interface FerridriverTestConfig {
   trace?: unknown;
   tsconfig?: unknown;
   updateSnapshots?: unknown;
+  /** How a snapshot written in a test is updated: a patch to apply (the default), conflict markers, or in place. */
+  updateSourceMethod?: 'overwrite' | '3way' | 'patch';
   /**
    * Playwright's top-level `use` block. The same bag as
    * `browser.use`; a config may write either, and a key written in both
