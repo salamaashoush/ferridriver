@@ -9,11 +9,13 @@ use std::sync::{Arc, PoisonError};
 
 use ferridriver::options::LaunchOptions;
 use ferridriver::{Browser, Page};
-use ferridriver_annotate::types::{GuardrailKind, PinEdit, RelatedElement, SetupStep};
+use ferridriver_annotate::flow::{Flow, FlowStep};
+use ferridriver_annotate::types::{GuardrailKind, PinEdit, RelatedElement};
 use ferridriver_annotate::{
   AnnotateOptions, Annotation, AnnotationBatch, AnnotationIntent, AnnotationKind, PinInput, PinVerifyStatus,
   VerifyOptions, VerifyReport, ViewportRect,
 };
+use ferridriver_codegen::{Action, ClickOptions, RecordedAction};
 use rustc_hash::FxHashMap;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -956,11 +958,22 @@ async fn an_element_replaced_while_verify_waits_is_found_again() -> TestResult {
   // A full reload, which also closes the menu the pin was dropped in.
   fx.open(&page("1px")).await?;
   fx.js("menu.hidden = false").await?;
-  batch.pins[0].setup_steps = vec![SetupStep {
-    action: "click".to_owned(),
-    selector: "#open".to_owned(),
-    label: None,
-  }];
+  batch.pins[0].flow = Some(Box::new(Flow {
+    url: batch.url.clone(),
+    steps: vec![FlowStep {
+      number: 1,
+      action: RecordedAction::on_first_page(Action::Click {
+        selector: "#open".to_owned(),
+        locator: "locator('#open')".to_owned(),
+        options: ClickOptions::default(),
+      }),
+      at_ms: 0,
+      note: None,
+      image_uri: None,
+      after: None,
+    }],
+    ..Flow::default()
+  }));
   fx.serve("/", format!("<!doctype html><meta charset=utf-8>{}", page("9px")));
   fx.js("setTimeout(() => location.reload(), 150)").await?;
   let report = fx

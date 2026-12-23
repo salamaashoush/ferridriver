@@ -761,6 +761,8 @@ impl McpServer {
     let verify_opts = VerifyOptions {
       settle_timeout_ms: 3_000,
       check_mobile_overflow: p.check_mobile_overflow.unwrap_or(false),
+      // The person allows that on the flow itself.
+      replay_anywhere: false,
       graduate: p.graduate.unwrap_or(false),
       artifact_dir: self.artifacts_dir.as_ref().map(|d| d.root().to_path_buf()),
     };

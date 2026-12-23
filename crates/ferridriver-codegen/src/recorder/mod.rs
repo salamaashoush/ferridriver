@@ -101,6 +101,37 @@ pub enum Secrets {
   Env,
 }
 
+/// How a [`Recorder`] goes about it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecorderSettings {
+  pub secrets: Secrets,
+  /// Record in the background: point at nothing on the page, and leave out what a script or an
+  /// agent does while the annotation dock makes way for it.
+  pub quiet: bool,
+}
+
+impl From<Secrets> for RecorderSettings {
+  fn from(secrets: Secrets) -> Self {
+    Self { secrets, quiet: false }
+  }
+}
+
+/// The pages of a recording, for a sink that wants to look at the one an action was done on.
+/// Keeps neither the recorder nor its pages.
+#[derive(Clone)]
+pub struct RecordedPages(std::sync::Weak<Shared>);
+
+impl RecordedPages {
+  /// The page the recording calls `name`, unless the recorder is gone.
+  #[must_use]
+  pub fn named(&self, name: &str) -> Option<Arc<Page>> {
+    let shared = self.0.upgrade()?;
+    let state = shared.state();
+    let page = state.pages.iter().find(|page| page.alias == name)?;
+    Some(Arc::clone(&page.page))
+  }
+}
+
 /// A secret's name and the value it stands for.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RecordedSecret {
@@ -897,16 +928,20 @@ impl Recorder {
   /// has a recorder, or when the page-side scripts or binding cannot be
   /// installed.
   pub async fn attach(page: &Arc<Page>, sink: impl RecorderSink) -> Result<Self> {
-    Self::attach_with(page, Secrets::Literal, sink).await
+    Self::attach_with(page, RecorderSettings::default(), sink).await
   }
 
-  /// [`Self::attach`], doing `secrets` with the values typed into secret
-  /// fields.
+  /// [`Self::attach`], going about it as `settings` say.
   ///
   /// # Errors
   ///
   /// As [`Self::attach`].
-  pub async fn attach_with(page: &Arc<Page>, secrets: Secrets, sink: impl RecorderSink) -> Result<Self> {
+  pub async fn attach_with(
+    page: &Arc<Page>,
+    settings: impl Into<RecorderSettings>,
+    sink: impl RecorderSink,
+  ) -> Result<Self> {
+    let RecorderSettings { secrets, quiet } = settings.into();
     let context = page
       .context()
       .cloned()
@@ -924,7 +959,7 @@ impl Recorder {
     }
     let (inbound, receiver) = mpsc::unbounded_channel();
     let source = format!(
-      "(async () => {{\nawait {};\n{}\n{RECORDER_JS}\n}})()",
+      "(async () => {{\nawait {};\n{}\nglobalThis.__fdRecorderQuiet = {quiet};\n{RECORDER_JS}\n}})()",
       ferridriver::selectors::build_lazy_inject_js_with(&context.test_id_attribute()),
       ferridriver::selectors::RECORDER_SUPPORT_JS,
     );
@@ -999,6 +1034,12 @@ impl Recorder {
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .remove(&self.key);
+  }
+
+  /// The pages of this recording by the names its actions give them.
+  #[must_use]
+  pub fn pages(&self) -> RecordedPages {
+    RecordedPages(Arc::downgrade(&self.shared))
   }
 
   /// The page the recording started on.

@@ -1862,6 +1862,7 @@ dependencies = [
  "dirs 7.0.0",
  "ferridriver",
  "ferridriver-cdp-proto",
+ "ferridriver-codegen",
  "ferridriver-process",
  "futures",
  "image",

@@ -1,9 +1,10 @@
 import hudCss from './annotateHud.css?inline';
 import { createEditPanel, LiveEdits, type EditPanel, type PinEdit } from './annotateEdits';
+import { createFlowCard, keptSteps, stepCount, type FlowCard, type FlowView } from './annotateFlow';
 import { createThread, type PinMessage, type PinStatus, type ThreadView } from './annotateThread';
 
 export type HudMode = 'collect' | 'enable' | 'idle';
-export type AnnotationKind = 'element' | 'region' | 'text_selection';
+export type AnnotationKind = 'element' | 'region' | 'text_selection' | 'flow';
 export type AnnotationIntent = 'fix' | 'layout' | 'copy' | 'bug' | 'question';
 
 export interface AnnotateConfig {
@@ -84,6 +85,7 @@ export interface SentPinView {
   kind: AnnotationKind;
   intent: AnnotationIntent;
   note: string;
+  flow?: FlowView;
   tag: string;
   rect: ViewportRect;
   exactSelector?: string;
@@ -110,6 +112,8 @@ export interface HudState {
   staged: StagedPin[];
   sent: SentBatchView[];
   frozen: boolean;
+  /** Steps of the flow being recorded, if one is. */
+  recording?: number | null;
 }
 
 /** A pin staged on the page, from any frame, earlier document, or remote surface. */
@@ -127,6 +131,7 @@ export interface StagedPin {
   rect: ViewportRect;
   framePath?: string[];
   relatedSelectors?: string[];
+  flow?: FlowView;
   strokes?: [number, number][][];
   edits?: PinEdit[];
 }
@@ -136,6 +141,7 @@ export interface AnnotateControllerApi {
   setMode(mode: HudMode, prompt?: string): void;
   setCaptureHidden(hidden: boolean): void;
   yieldInput(ms: number): void;
+  isYielding(): boolean;
   showToast(message: string): void;
   setAgentStatus(status: AgentStatusPayload): void;
   setTool(tool: ToolMode): void;
@@ -257,6 +263,7 @@ const IS_MAC = (() => {
 })();
 
 const SEND_SHORTCUT = IS_MAC ? '⌘↵' : 'Ctrl↵';
+const RECORD_SHORTCUT = IS_MAC ? '⌥⇧S' : 'Alt+Shift+S';
 
 const HOST_STYLE_TEXT =
   [
@@ -299,7 +306,8 @@ type IconName =
   | 'pencil'
   | 'help'
   | 'theme'
-  | 'quote';
+  | 'quote'
+  | 'record';
 
 type SvgNodeSpec = [tag: string, attrs: Record<string, string>];
 
@@ -406,6 +414,7 @@ const ICON_SPECS: Record<IconName, SvgNodeSpec[]> = {
     ['path', { d: 'M12 3v18' }],
     ['path', { d: 'M12 8a4 4 0 0 1 0 8', fill: 'currentColor', stroke: 'none' }],
   ],
+  record: [['circle', { cx: '12', cy: '12', r: '6', fill: 'currentColor' }]],
   quote: [
     ['path', { d: 'M10 11H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v6a4 4 0 0 1-4 4' }],
     ['path', { d: 'M20 11h-4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v6a4 4 0 0 1-4 4' }],
@@ -930,6 +939,12 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   let btnInteract: HTMLButtonElement | null = null;
   let btnEye: HTMLButtonElement | null = null;
   let btnFreeze: HTMLButtonElement | null = null;
+  let btnRecord: HTMLButtonElement | null = null;
+  let flowCard: FlowCard | null = null;
+  /** Steps recorded so far, while a flow is. */
+  let recording: number | null = null;
+  /** The flow this HUD asked for is to be opened when it comes. */
+  let awaitsFlow = false;
   let btnMenu: HTMLButtonElement | null = null;
   let btnSubmit: HTMLButtonElement | null = null;
 
@@ -1341,9 +1356,14 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   }
 
   function positionDrawer(): void {
-    if (!drawerEl || !pillWrap || !drawerOpen) return;
+    if (drawerEl && drawerOpen) placeAtDock(drawerEl);
+  }
+
+  /** Put a panel above the dock, or below it where there is more room. */
+  function placeAtDock(panel: HTMLElement): void {
+    if (!pillWrap) return;
     const pr = pillWrap.getBoundingClientRect();
-    const dr = drawerEl.getBoundingClientRect();
+    const dr = panel.getBoundingClientRect();
     const w = dr.width || Math.min(360, window.innerWidth - 16);
     const h = dr.height || 260;
 
@@ -1356,8 +1376,8 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     } else {
       top = Math.min(window.innerHeight - h - 8, pr.bottom + 8);
     }
-    drawerEl.style.left = `${left}px`;
-    drawerEl.style.top = `${Math.max(8, top)}px`;
+    panel.style.left = `${left}px`;
+    panel.style.top = `${Math.max(8, top)}px`;
     if (toastTimer !== null) placeToast();
   }
 
@@ -1396,7 +1416,14 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     main.className = 'fd-drawer-main';
     const target = document.createElement('span');
     target.className = 'fd-drawer-target';
-    target.textContent = pin.previewLabel || pin.exactSelector || `<${pin.tag}>`;
+    target.textContent = pin.flow
+      ? `Recorded flow · ${stepCount(keptSteps(pin.flow))}`
+      : pin.previewLabel || pin.exactSelector || `<${pin.tag}>`;
+    if (pin.flow) {
+      row.addEventListener('click', e => {
+        if (e.isTrusted) openFlow(pin);
+      });
+    }
     main.appendChild(target);
     if (pin.note.trim()) {
       const note = document.createElement('span');
@@ -1409,7 +1436,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     const here = location.href.split('#')[0];
     if (pin.author?.name) origin.textContent = `by ${pin.author.name}`;
     else if (pin.pageUrl && pin.pageUrl.split('#')[0] !== here) origin.textContent = `on ${pin.pageUrl}`;
-    else origin.textContent = 'in an iframe or before a reload';
+    else if (!pin.flow) origin.textContent = 'in an iframe or before a reload';
     main.appendChild(origin);
 
     const trashBtn = document.createElement('button');
@@ -1760,7 +1787,10 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
     if (statusDotEl && statusTextEl) {
       let showChevron = drafts > 0 || sentBatches.length > 0;
-      if (interact) {
+      if (recording !== null) {
+        statusDotEl.dataset.state = 'recording';
+        setText(statusTextEl, `Recording · ${stepCount(recording)}`);
+      } else if (interact) {
         statusDotEl.dataset.state = 'interact';
         setText(statusTextEl, drafts > 0 ? `Interact · ${drafts}` : 'Interact');
       } else if (questionCount() > 0) {
@@ -1801,6 +1831,12 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       btn?.setAttribute('aria-pressed', String(on));
     }
     btnFreeze?.classList.toggle('fd-btn-toggled', frozen);
+    if (btnRecord) {
+      const on = recording !== null;
+      btnRecord.classList.toggle('fd-btn-recording', on);
+      btnRecord.setAttribute('aria-pressed', String(on));
+      btnRecord.title = on ? `Stop recording (${RECORD_SHORTCUT})` : `Record what you do (${RECORD_SHORTCUT})`;
+    }
     if (btnFreeze) btnFreeze.title = frozen ? 'Let the page go on (F)' : 'Freeze timers, animations and open menus (F)';
 
     if (btnEye) {
@@ -1810,8 +1846,14 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     }
 
     if (btnSubmit) {
-      btnSubmit.disabled = drafts === 0;
-      repaint(btnSubmit, String(drafts), () => {
+      const stops = recording !== null;
+      btnSubmit.disabled = drafts === 0 && !stops;
+      repaint(btnSubmit, stops ? 'stop' : String(drafts), () => {
+        if (stops) {
+          const label = document.createElement('span');
+          label.textContent = 'Stop and review';
+          return [label, kbd(RECORD_SHORTCUT)];
+        }
         const full = document.createElement('span');
         full.className = 'fd-cta-full';
         full.textContent = drafts === 0 ? 'Click page to pin' : `Send ${drafts} to Agent`;
@@ -1824,6 +1866,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
     updateMenuUi();
     positionPill();
+    placeFlowCard();
     renderDrawer();
     updatePopoverFooterButtons();
   }
@@ -2419,6 +2462,8 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   }
 
   function closePopover(): void {
+    // A pin dropped while recording is one stop on the way.
+    if (recording !== null && activePinId !== null) setTool('interact');
     editPanel?.release();
     activePinId = null;
     activePinIsNew = false;
@@ -2746,6 +2791,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
   function submitBatch(): void {
     if (activePinId !== null) saveActivePopoverNote(true);
+    flowCard?.close();
     const count = draftCount();
     if (count === 0) return;
     const recs = pinOrder.map(id => pins.get(id)).filter((r): r is PinRecord => r !== undefined);
@@ -2789,6 +2835,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   function sync(state: HudState): void {
     if (!state || !Array.isArray(state.staged) || !Array.isArray(state.sent)) return;
     frozen = state.frozen;
+    setRecording(state.recording ?? null);
     syncSent(state.sent);
     syncStaged(state.staged);
   }
@@ -2798,7 +2845,16 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     for (const id of [...gone]) {
       if (!present.has(id) && !sending.some(sp => sp.payload.pinId === id)) gone.delete(id);
     }
+    const knownFlows = new Set(stagedPins.filter(p => p.flow).map(p => p.pinId));
     stagedPins = staged.filter(p => !gone.has(p.pinId));
+    const fresh = stagedPins.findLast(p => p.flow && !knownFlows.has(p.pinId));
+    if (awaitsFlow && fresh) {
+      awaitsFlow = false;
+      openFlow(fresh);
+    }
+    const shownFlow = flowCard?.pinId ? present.get(flowCard.pinId) : undefined;
+    if (shownFlow?.flow) flowCard?.prove(shownFlow.flow);
+    else if (flowCard?.pinId) flowCard.close();
     for (const id of [...pinOrder]) {
       const rec = pins.get(id);
       if (!rec) continue;
@@ -2831,7 +2887,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   function adoptStaged(): void {
     if (!isTopFrame) return;
     for (const pin of stagedPins) {
-      if (pins.has(pin.pinId) || pin.kind === 'region' || pin.framePath?.length) continue;
+      if (pins.has(pin.pinId) || pin.kind === 'flow' || pin.kind === 'region' || pin.framePath?.length) continue;
       if (!pin.exactSelector || !onThisDocument(pin.pageUrl)) continue;
       const el = findBySelector(pin.exactSelector, pin.tag);
       if (!el) continue;
@@ -2901,7 +2957,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
         dropSentRecord(id);
         continue;
       }
-      if (!sp && isTopFrame && view.kind !== 'region' && !view.framePath?.length && onThisDocument(view.pageUrl)) {
+      if (!sp && isTopFrame && view.kind !== 'region' && view.kind !== 'flow' && !view.framePath?.length && onThisDocument(view.pageUrl)) {
         sp = adoptSent(view);
       }
       if (!sp) continue;
@@ -2979,6 +3035,44 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   }
 
   /** ferridriver holds the page: its timers live in the page's own world. */
+  function askForFlow(action: 'stop' | 'recent'): void {
+    awaitsFlow = true;
+    emit('flow', { action });
+  }
+
+  /** Start recording, which leaves the page to the person, or end it and look at the steps. */
+  function toggleRecording(): void {
+    if (recording !== null) {
+      askForFlow('stop');
+      return;
+    }
+    if (activePinId !== null) dismissPopoverSmart();
+    flowCard?.close();
+    emit('flow', { action: 'start' });
+  }
+
+  function setRecording(steps: number | null): void {
+    const was = recording;
+    recording = steps;
+    if ((was === null) === (steps === null)) return;
+    if (steps === null) awaitsFlow = true;
+    setTool(steps === null ? 'element' : 'interact');
+    announce(steps === null ? 'Recording ended' : 'Recording what you do');
+  }
+
+  function openFlow(pin: StagedPin): void {
+    if (!isTopFrame || !flowCard || !pin.flow) return;
+    if (activePinId !== null) dismissPopoverSmart();
+    drawerOpen = false;
+    flowCard.open(pin.pinId, pin.number, pin.note, pin.flow);
+    placeFlowCard();
+    updatePillUi();
+  }
+
+  function placeFlowCard(): void {
+    if (flowCard?.pinId) placeAtDock(flowCard.root);
+  }
+
   function toggleFreeze(): void {
     frozen = !frozen;
     if (!emit('freeze_toggle', { frozen })) frozen = false;
@@ -3131,7 +3225,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
   }
 
   function onFocusShield(e: Event): void {
-    if (!activePinId && !drawerOpen && !menuOpen) return;
+    if (!activePinId && !drawerOpen && !menuOpen && !flowCard?.pinId) return;
     if (!host || !isOwnEvent(e)) return;
     if (e.type === 'pointerdown' && e instanceof PointerEvent && shadow) {
       const hit = shadow.elementFromPoint(e.clientX, e.clientY);
@@ -3496,6 +3590,14 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
     if (!isHudActive()) return;
 
+    // While recording the page has all other keys.
+    if (e.altKey && e.shiftKey && e.code === 'KeyS') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      toggleRecording();
+      return;
+    }
+
     if (e.key === 'Alt') {
       if (!altHeld) {
         altHeld = true;
@@ -3551,6 +3653,12 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
         dismissPopoverSmart();
         return;
       }
+      if (flowCard?.pinId) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        flowCard.close();
+        return;
+      }
       if (drawerOpen) {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -3576,6 +3684,12 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
         e.preventDefault();
         e.stopImmediatePropagation();
         pickTool('element');
+        return;
+      }
+      if (k === 's') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        toggleRecording();
         return;
       }
       if (k === 'r') {
@@ -3726,6 +3840,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       ['R, or Shift+Drag', 'Pin an area'],
       ['D', 'Draw'],
       [`I, or hold ${alt}`, 'Use the page itself'],
+      [`S, or ${RECORD_SHORTCUT}`, 'Record what you do, step by step'],
       ['F', 'Freeze the page'],
       ['H', 'Hide or show pins'],
       [SEND_SHORTCUT, 'Send everything'],
@@ -4151,7 +4266,10 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
 
       btnDraw = makeToolBtn('pencil', 'Draw', 'D', 'Draw on the page (D)', () => pickTool('draw'));
 
-      seg.append(btnElem, btnRegion, btnDraw, btnInteract);
+      btnRecord = makeToolBtn('record', 'Record', 'S', `Record what you do (${RECORD_SHORTCUT})`, toggleRecording);
+      btnRecord.classList.add('fd-btn-record');
+
+      seg.append(btnElem, btnRegion, btnDraw, btnInteract, btnRecord);
 
       const sep2 = document.createElement('span');
       sep2.className = 'fd-sep';
@@ -4210,7 +4328,8 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       btnSubmit.addEventListener('click', e => {
         if (!e.isTrusted) return;
         e.stopPropagation();
-        submitBatch();
+        if (recording !== null) toggleRecording();
+        else submitBatch();
       });
 
       pill.append(handle, statusBtn, sep1, seg, sep2, btnEye, btnFreeze, btnMenu, sep3, btnSubmit);
@@ -4248,6 +4367,11 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
         });
         return { btn, labelSpan, metaSpan };
       };
+
+      const mRecent = makeMenuItem('record', 'Report what just happened', () => {
+        closeMenu();
+        askForFlow('recent');
+      });
 
       const mCopy = makeMenuItem('copy', 'Copy Markdown', () => {
         closeMenu();
@@ -4315,7 +4439,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       menuCloseBtn = mClose.btn;
       menuCloseLabel = mClose.labelSpan;
 
-      menuEl.append(menuCopyBtn, menuClearBtn, menuSentBtn, menuThemeBtn, mHelp.btn, menuSep, menuCloseBtn);
+      menuEl.append(mRecent.btn, menuCopyBtn, menuClearBtn, menuSentBtn, menuThemeBtn, mHelp.btn, menuSep, menuCloseBtn);
 
       // ---- Expandable Pins Review Drawer ----
       drawerEl = document.createElement('div');
@@ -4420,7 +4544,16 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
       toastEl.className = 'fd-toast';
 
       helpEl = buildHelp();
-      root.append(pillWrap, menuEl, drawerEl, helpEl, toastEl);
+      flowCard = createFlowCard(
+        {
+          changed: (pinId, note, flow) => emit('pin_updated', { pinId, intent: 'bug', note, edits: [], flow }),
+          send: submitBatch,
+          discard: pinId => emit('pin_deleted', { pinId }),
+          closed: updatePillUi,
+        },
+        SEND_SHORTCUT,
+      );
+      root.append(pillWrap, menuEl, drawerEl, flowCard.root, helpEl, toastEl);
       if (config.showHint) {
         hintEl = buildHint();
         pillWrap.prepend(hintEl);
@@ -4797,6 +4930,7 @@ export function installAnnotateHud(initialConfig: AnnotateConfig): AnnotateContr
     setMode,
     setCaptureHidden,
     yieldInput,
+    isYielding: () => yieldTimer !== null,
     showToast,
     setAgentStatus,
     takePinTarget(pinId: string, index = 0): Element | null {

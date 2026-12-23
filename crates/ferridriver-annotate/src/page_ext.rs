@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use crate::{
   AnnotateOptions, AnnotateSupport, AnnotationBatch, AnnotationHub, AnnotationHubEvent, AnnotationStore, BatchNotifyFn,
-  CollectSession, EditRequest, ExternalSurfaceGuard, PinInput, PinPatch, PointInspectResult, StagedPinView,
-  VerifyOptions, VerifyReport, existing_state, page_state, set_store_source,
+  CollectSession, EditRequest, ExternalSurfaceGuard, FlowRequest, PinInput, PinPatch, PointInspectResult,
+  StagedPinView, VerifyOptions, VerifyReport, existing_state, page_state, set_store_source,
 };
 use ferridriver::error::Result;
 use ferridriver::page::Page;
@@ -73,6 +73,18 @@ pub trait PageAnnotations {
   ///
   /// Returns [`ferridriver::FerriError::Unsupported`] for a browser that draws nothing, or a protocol error.
   fn set_annotation_freeze(self: &Arc<Self>, frozen: bool) -> impl Future<Output = Result<()>> + Send;
+
+  /// Record what is done on the page, or take what was just done, as a flow. Answers the staged
+  /// flow of a request that makes one.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the page cannot be recorded or nothing was done.
+  fn record_annotation_flow(
+    self: &Arc<Self>,
+    request: FlowRequest,
+    options: &AnnotateOptions,
+  ) -> impl Future<Output = Result<Option<StagedPinView>>> + Send;
 
   /// Delete a staged annotation pin by `pin_id`.
   fn delete_staged_annotation_pin(&self, pin_id: &str) -> impl Future<Output = bool> + Send;
@@ -242,6 +254,15 @@ impl PageAnnotations for Page {
     hub.set_frozen(self, frozen, guard_pointer).await
   }
 
+  async fn record_annotation_flow(
+    self: &Arc<Self>,
+    request: FlowRequest,
+    options: &AnnotateOptions,
+  ) -> Result<Option<StagedPinView>> {
+    let hub = self.annotation_hub().await;
+    Box::pin(crate::record_flow(self, &hub, request, options)).await
+  }
+
   async fn delete_staged_annotation_pin(&self, pin_id: &str) -> bool {
     let hub = self.annotation_hub().await;
     hub.delete_pin(pin_id).await
@@ -276,6 +297,7 @@ impl PageAnnotations for Page {
     let hub = self.annotation_hub().await;
     if self.annotate_support() != AnnotateSupport::Unsupported {
       hub.prepare_freeze(self).await;
+      Box::pin(hub.watch_flows(self)).await;
       hub.adopt_drafts(self).await;
     }
     hub.attach_surface()

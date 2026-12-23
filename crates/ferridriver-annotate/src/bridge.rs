@@ -14,10 +14,11 @@ use ferridriver::extension::PageOverlay;
 use ferridriver::page::Page;
 use ferridriver::private_world::{PrivateMessage, PrivateNode, PrivateWorld};
 
+use super::flow::FlowEdit;
 use super::location::PinNode;
 use super::overlay::HudOverlay;
 use super::types::{
-  AnnotateSupport, AnnotationIntent, AnnotationKind, PinEdit, SentBatchView, SetupStep, StagedPinView, ViewportRect,
+  AnnotateSupport, AnnotationIntent, AnnotationKind, FlowRequest, PinEdit, SentBatchView, StagedPinView, ViewportRect,
 };
 
 /// Standalone minified in-page HUD bundle (`dist/annotate-hud.min.js`).
@@ -109,8 +110,6 @@ pub(crate) struct RawPinEvent {
   #[serde(default)]
   pub region_children: Vec<String>,
   #[serde(default)]
-  pub setup_steps: Vec<SetupStep>,
-  #[serde(default)]
   pub is_top_frame: bool,
   #[serde(default)]
   pub tampered: bool,
@@ -146,6 +145,9 @@ pub(crate) struct RawPinUpdate {
   pub note: String,
   #[serde(default)]
   pub edits: Vec<PinEdit>,
+  /// The person's changes to a recorded flow.
+  #[serde(default)]
+  pub flow: Option<FlowEdit>,
   #[serde(default)]
   pub tampered: bool,
 }
@@ -186,6 +188,7 @@ pub(crate) enum HudEvent {
   FreezeToggled {
     frozen: bool,
   },
+  Flow(FlowRequest),
   /// A HUD of another process took over this page.
   Suspended,
   /// The person wrote about a pin sent earlier.
@@ -240,9 +243,9 @@ impl AnnotateHudHandle {
 
   /// Give every frame's HUD the state of the whole page: staged pins, so numbers agree and
   /// the dock counts pins dropped elsewhere, and sent ones with what became of them.
-  pub(crate) fn sync(&self, staged: &[StagedPinView], sent: &[SentBatchView], frozen: bool) {
+  pub(crate) fn sync(&self, staged: &[StagedPinView], sent: &[SentBatchView], frozen: bool, recording: Option<usize>) {
     let _ = self.cmd_tx.send(HudCmd::Sync(
-      serde_json::json!({ "staged": staged, "sent": sent, "frozen": frozen }),
+      serde_json::json!({ "staged": staged, "sent": sent, "frozen": frozen, "recording": recording }),
     ));
   }
 
@@ -570,6 +573,11 @@ fn pin_event(
     "freeze_toggle" => Some(HudEvent::FreezeToggled {
       frozen: payload["frozen"].as_bool().unwrap_or(false),
     }),
+    "flow" => payload
+      .get("action")
+      .cloned()
+      .and_then(|action| decode_payload(event_type, action))
+      .map(HudEvent::Flow),
     "hud_suspended" => Some(HudEvent::Suspended),
     "reply" => decode_payload(event_type, payload).map(HudEvent::Replied),
     "tamper_detected" => Some(HudEvent::TamperDetected {

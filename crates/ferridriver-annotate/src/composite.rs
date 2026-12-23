@@ -102,7 +102,8 @@ pub fn composite_annotated_png(clean_png: &[u8], css_viewport: (f64, f64), pins:
   let (scale_x, scale_y) = compute_scales(img_w, img_h, css_viewport);
   let stroke = stroke_width_for_scale(scale_x, scale_y);
 
-  for pin in pins {
+  // A flow is about no place on the picture.
+  for pin in pins.iter().filter(|pin| pin.kind != AnnotationKind::Flow) {
     let color = intent_color(pin.intent);
     let text_color = badge_text_color(pin.intent);
     let label = format!("#{}", pin.number);
@@ -121,7 +122,7 @@ pub fn composite_annotated_png(clean_png: &[u8], css_viewport: (f64, f64), pins:
     if box_rect.is_non_empty() && !drawn {
       let tint_alpha = match pin.kind {
         AnnotationKind::TextSelection => 40,
-        AnnotationKind::Element | AnnotationKind::Region => 28,
+        AnnotationKind::Element | AnnotationKind::Region | AnnotationKind::Flow => 28,
       };
       fill_rect_blended(&mut img, box_rect, with_alpha(color, tint_alpha));
 
@@ -131,7 +132,7 @@ pub fn composite_annotated_png(clean_png: &[u8], css_viewport: (f64, f64), pins:
           let gap = stroke.saturating_mul(2).max(5);
           draw_dashed_rect_outline(&mut img, box_rect, stroke, dash, gap, color);
         },
-        AnnotationKind::Element | AnnotationKind::TextSelection => {
+        AnnotationKind::Element | AnnotationKind::TextSelection | AnnotationKind::Flow => {
           draw_rect_outline(&mut img, box_rect, stroke, color);
         },
       }
@@ -1152,7 +1153,7 @@ mod tests {
       source: None,
       css: None,
       causal: None,
-      setup_steps: Vec::new(),
+      flow: None,
       page_url: None,
       drop_crop_artifact: None,
       before_clean_path: None,

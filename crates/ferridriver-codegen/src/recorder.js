@@ -112,6 +112,7 @@
   }
 
   function showHighlight(elements, selector) {
+    if (quiet) return;
     var hl = ensureHighlight();
     if (!hl) return;
     if (!elements || !elements.length) { hl.clearHighlight(); return; }
@@ -152,7 +153,11 @@
     return false;
   }
 
+  var quiet = !!globalThis.__fdRecorderQuiet;
+
+  // Input that is not the page's, or in a quiet recording not a person's.
   function onOverlay(e) {
+    if (quiet && globalThis.__fdAnnotateCtrl && globalThis.__fdAnnotateCtrl.isYielding()) return true;
     return e.composedPath().some(isOverlayHost);
   }
 

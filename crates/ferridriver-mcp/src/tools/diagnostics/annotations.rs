@@ -423,13 +423,8 @@ pub(crate) fn format_annotation_batch_for_mcp(server: &McpServer, batch: &Annota
       }
     }
 
-    if !pin.setup_steps.is_empty() {
-      let steps: Vec<String> = pin
-        .setup_steps
-        .iter()
-        .map(|step| format!("{} `{}`", step.action, step.selector))
-        .collect();
-      let _ = writeln!(page_meta, "- Setup steps: {}", steps.join(" -> "));
+    if let Some(ref flow) = pin.flow {
+      ferridriver_annotate::write_flow(&mut page_meta, flow, pin);
     }
 
     if !page_meta.is_empty() {

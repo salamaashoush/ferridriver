@@ -2824,6 +2824,8 @@ export interface VerifyAnnotationsOptions {
   graduate?: boolean;
   /** Where the before and after image is saved. */
   artifactDir?: string;
+  /** Do recorded steps again on any site. Without it, only on this machine and its network. */
+  replayAnywhere?: boolean;
 }
 
 export interface AnnotationRect { x: number; y: number; width: number; height: number }
@@ -2840,7 +2842,7 @@ export interface AnnotationSourceFrame {
 export interface Annotation {
   id: string;
   number: number;
-  kind: 'element' | 'region' | 'text_selection';
+  kind: 'element' | 'region' | 'text_selection' | 'flow';
   intent: 'fix' | 'layout' | 'copy' | 'bug' | 'question';
   note: string;
   /** Whether a person dropped the pin, rather than a script through the API. */
@@ -2865,6 +2867,8 @@ export interface Annotation {
   };
   source?: { framework?: string; component?: AnnotationSourceFrame; ownerStack?: AnnotationSourceFrame[] };
   css?: { classes?: string[]; computed?: [string, string][]; contrastRatio?: number };
+  /** What the note is about for kind `flow`; for a pin, what was done in the document before it. */
+  flow?: AnnotationFlow;
   /** Document the pin was dropped on. */
   pageUrl?: string;
   /** What the page and the element looked like at the drop, which a check compares against. */
@@ -2878,6 +2882,58 @@ export interface Annotation {
   status: 'open' | 'question' | 'resolved' | 'dismissed';
   thread?: { role: 'human' | 'agent'; text: string; createdAtMs: number; delivered?: boolean }[];
   createdAtMs: number;
+}
+
+/** What a person did, step by step. */
+export interface AnnotationFlow {
+  id: string;
+  /** Page it starts on. */
+  url: string;
+  viewportWidth: number;
+  viewportHeight: number;
+  steps: {
+    number: number;
+    /** The action, as the recorder writes it: `type`, `selector`, `locator` and what else it takes. */
+    action: { type: string; page: string; selector?: string; locator?: string; popup?: string; [detail: string]: unknown };
+    /** Milliseconds since the first step. */
+    atMs: number;
+    note?: string;
+    imageUri?: string;
+    /** The page once the step had taken effect, unless the next one came too soon. */
+    after?: {
+      url: string;
+      problems: {
+        failedRequests?: { method: string; url: string; status: number }[];
+        consoleErrors?: { kind: string; text: string }[];
+      };
+      /** Lines of the accessibility tree that appeared (`+`) or went away (`-`). */
+      changes?: string[];
+      text?: string;
+    };
+  }[];
+  droppedSteps?: number;
+  /** Names of the secrets typed. Their values stay on the machine. */
+  secrets?: string[];
+  hasStartState?: boolean;
+  /** The person lets it be repeated beyond this machine and its network. */
+  mayReplay?: boolean;
+  /** What doing it again right after recording it showed. `enough` are the steps that suffice. */
+  proof?: { happensAgain: boolean; enough?: number[]; firstDifference?: AnnotationFlowReplay['firstDifference'] };
+}
+
+/** How doing a flow again went. */
+export interface AnnotationFlowReplay {
+  atMs: number;
+  stepsRun: number;
+  /** The first step after which the page was not what it had been. */
+  firstDifference?: {
+    step: number;
+    kind: 'action' | 'url' | 'requests' | 'errors' | 'content';
+    recorded: string;
+    now: string;
+  };
+  newProblems?: string[];
+  sameProblems?: string[];
 }
 
 /** Problems of a page and its pinned elements. Only the ones not there at the drop fail a check. */
@@ -2928,6 +2984,8 @@ export interface AnnotationVerifyReport {
     healthy: boolean;
     pixelDiffPercent?: number;
     edits?: { property: string; wanted: string; actual: string; met: boolean }[];
+    /** For a flow. */
+    replay?: AnnotationFlowReplay;
     guardrails: AnnotationGuardrails;
   }[];
   guardrails: AnnotationGuardrails;

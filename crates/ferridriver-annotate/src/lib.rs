@@ -12,6 +12,7 @@
 
 pub(crate) mod bridge;
 pub mod composite;
+pub mod flow;
 mod freeze;
 pub mod hub;
 pub mod inbox;
@@ -19,6 +20,7 @@ pub mod location;
 mod overlay;
 mod page_ext;
 mod persist;
+mod recording;
 pub mod resolver;
 pub mod source_map;
 pub mod store;
@@ -56,10 +58,10 @@ pub use types::{
   AnnotateDiscoveryDescriptor, AnnotateEventDescriptor, AnnotateOptions, AnnotateSupport, Annotation, AnnotationAuthor,
   AnnotationBatch, AnnotationBatchState, AnnotationHubEvent, AnnotationIntent, AnnotationKind, BoxModelSummary,
   CausalConsoleError, CausalContext, CausalNetworkFailure, CssProvenance, CssRuleMatch, DesignTokenMatch, EditCheck,
-  EditRequest, ElementBaseline, GeometryDelta, GraduatedCheck, GuardrailKind, GuardrailReport, HandlerProvenance,
-  MessageRole, OwnerFrame, PinBaseline, PinEdit, PinInput, PinMessage, PinPatch, PinStatus, PinTarget, PinVerifyResult,
-  PinVerifyStatus, PointInspectResult, RelatedElement, SentBatchView, SentPinView, SetupStep, SiblingAlignment,
-  SourceProvenance, StagedPinView, StyleDelta, VerifyOptions, VerifyReport, ViewportRect,
+  EditRequest, ElementBaseline, FlowRequest, GeometryDelta, GraduatedCheck, GuardrailKind, GuardrailReport,
+  HandlerProvenance, MessageRole, OwnerFrame, PinBaseline, PinEdit, PinInput, PinMessage, PinPatch, PinStatus,
+  PinTarget, PinVerifyResult, PinVerifyStatus, PointInspectResult, RelatedElement, SentBatchView, SentPinView,
+  SiblingAlignment, SourceProvenance, StagedPinView, StyleDelta, VerifyOptions, VerifyReport, ViewportRect,
 };
 pub use verify::verify_batch;
 
@@ -188,6 +190,7 @@ impl AnnotatePageState {
     let prompt = binding.options.prompt.clone();
     let (handle, event_rx) = start_hud(page, mode, prompt).await?;
     self.hub.prepare_freeze(page).await;
+    Box::pin(self.hub.watch_flows(page)).await;
     self.hub.adopt_drafts(page).await;
     sync_hud(&handle, &self.hub);
     let new_tabs = follow_tabs
@@ -227,6 +230,7 @@ impl AnnotatePageState {
     hud.worker.abort();
     hud.handle.shutdown().await;
     if !self.hub.has_external_surface() {
+      self.hub.forget_flows();
       self.hub.clear_staged().await;
       self.hub.release_page(page).await;
     }
@@ -235,7 +239,12 @@ impl AnnotatePageState {
 }
 
 fn sync_hud(handle: &AnnotateHudHandle, hub: &AnnotationHub) {
-  handle.sync(&hub.staged_views(), &hub.sent_views(), hub.is_frozen());
+  handle.sync(
+    &hub.staged_views(),
+    &hub.sent_views(),
+    hub.is_frozen(),
+    hub.recorded_steps(),
+  );
 }
 
 /// Mount the HUD in tabs opened later, so that following a link to a new tab does not leave
@@ -607,9 +616,26 @@ async fn run_hud_worker(
         // The hub moved to another store.
         Err(broadcast::error::RecvError::Closed) => store_events = hub.store().subscribe(),
       },
+      () = hub.steps_changed() => hub.broadcast_snapshot(),
       _ = inbox_poll.tick() => hub.store().collect_inbox(),
     }
   }
+}
+
+/// Do what a surface asks of the flow recorder, and see in the background whether a flow it
+/// yields goes wrong again by itself.
+pub(crate) async fn record_flow(
+  page: &Arc<Page>,
+  hub: &Arc<AnnotationHub>,
+  request: FlowRequest,
+  options: &AnnotateOptions,
+) -> Result<Option<StagedPinView>> {
+  let staged = Box::pin(hub.record_flow(page, request, options)).await?;
+  if let Some(ref flow) = staged {
+    let (page, hub, pin_id) = (Arc::clone(page), Arc::clone(hub), flow.pin_id.clone());
+    tokio::spawn(async move { hub.prove_flow(&page, &pin_id).await });
+  }
+  Ok(staged)
 }
 
 async fn handle_hud_event(
@@ -645,6 +671,12 @@ async fn handle_hud_event(
       },
     },
     HudEvent::BatchCancelled => hub.cancel().await,
+    HudEvent::Flow(request) => {
+      if let Err(err) = Box::pin(record_flow(page, hub, request, options)).await {
+        tracing::debug!(%err, "the flow recorder did not do as asked");
+        handle.show_toast(err.to_string());
+      }
+    },
     HudEvent::HudToggled { active: false } => hub.disable_debuggers().await,
     HudEvent::HudToggled { active: true } => hub.refresh_freeze(page, false).await,
     HudEvent::FreezeToggled { frozen } => {
@@ -703,6 +735,13 @@ pub fn format_batch_markdown(batch: &AnnotationBatch) -> String {
         pin.note.trim()
       }
     );
+
+    if let Some(ref flow) = pin.flow {
+      write_flow(&mut out, flow, pin);
+    }
+    if pin.kind == AnnotationKind::Flow {
+      continue;
+    }
 
     if let Some(ref src) = pin.source {
       if let Some(ref comp) = src.component {
@@ -814,6 +853,87 @@ pub fn format_batch_markdown(batch: &AnnotationBatch) -> String {
   }
 
   out
+}
+
+/// The steps of a flow, one line each, with what went wrong in them.
+pub fn write_flow(out: &mut String, flow: &flow::Flow, pin: &Annotation) {
+  let own = pin.kind == AnnotationKind::Flow;
+  let _ = writeln!(
+    out,
+    "- {} {}:",
+    if own {
+      "Steps, starting at"
+    } else {
+      "Done before the pin, on"
+    },
+    flow.url
+  );
+  if flow.dropped_steps > 0 {
+    let _ = writeln!(out, "  - ({} earlier steps were not kept)", flow.dropped_steps);
+  }
+  for step in &flow.steps {
+    let _ = writeln!(out, "  {}. {} `{}`", step.number, step.label(), step.selector());
+    if let Some(ref note) = step.note {
+      let _ = writeln!(out, "     - NOTE: {}", note.trim());
+    }
+    let Some(ref after) = step.after else { continue };
+    for problem in flow::problems(after) {
+      let _ = writeln!(out, "     - Failed: {problem}");
+    }
+    if own {
+      if !after.changes.is_empty() {
+        let _ = writeln!(out, "     - Page: {}", after.changes.join("; "));
+      }
+      if let Some(ref uri) = step.image_uri {
+        let _ = writeln!(out, "     - Picture: `{uri}`");
+      }
+    }
+  }
+  if !own {
+    return;
+  }
+  match flow.proof {
+    Some(ref proof) if proof.happens_again && proof.enough.is_empty() => {
+      let _ = writeln!(out, "- Done again right after recording, it went wrong the same way.");
+    },
+    Some(ref proof) if proof.happens_again => {
+      let steps: Vec<String> = proof.enough.iter().map(u32::to_string).collect();
+      let _ = writeln!(
+        out,
+        "- Done again right after recording, it went wrong the same way. Steps {} are enough for that.",
+        steps.join(", ")
+      );
+    },
+    Some(ref proof) => {
+      let at = proof.first_difference.as_ref().map_or_else(String::new, |difference| {
+        format!(" It went differently at step {}.", difference.step)
+      });
+      let _ = writeln!(
+        out,
+        "- Done again right after recording, it did NOT happen: it may depend on timing or data.{at}"
+      );
+    },
+    None => {},
+  }
+  if !flow.secrets.is_empty() {
+    let _ = writeln!(
+      out,
+      "- Secrets typed, by the environment variable the code reads: {}",
+      flow.secrets.join(", ")
+    );
+  }
+  if flow.has_start_state {
+    let _ = writeln!(
+      out,
+      "- The browser's state at the start (sign-in, storage) is kept on the machine it was recorded on, and used when the flow is checked."
+    );
+  }
+  let title = if pin.note.trim().is_empty() {
+    "recorded flow"
+  } else {
+    pin.note.trim()
+  };
+  let _ = writeln!(out, "- As a test:\n\n```ts\n{}\n```", flow.code(title).trim_end());
 }
 
 /// Read an artifact image from disk if present.
@@ -1034,7 +1154,7 @@ mod tests {
         source: None,
         css: None,
         causal: None,
-        setup_steps: Vec::new(),
+        flow: None,
         page_url: None,
         drop_crop_artifact: None,
         baseline: None,
@@ -1106,6 +1226,7 @@ mod tests {
         pixel_diff_percent: Some(14.5),
         edits: Vec::new(),
         related: Vec::new(),
+        replay: None,
         guardrails: GuardrailReport::default(),
       }],
       guardrails: GuardrailReport::default(),

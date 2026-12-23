@@ -6,6 +6,7 @@
 //! SHA-256 comparison — NEVER accepts `FERRIDRIVER_MCP_TOKEN` or any tenant
 //! MCP bearer token.
 
+use ferridriver_annotate::FlowRequest;
 use ferridriver_annotate::PageAnnotations as _;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -112,6 +113,15 @@ struct FreezeBody {
   frozen: bool,
 }
 
+#[derive(Debug, Deserialize)]
+struct FlowBody {
+  #[serde(default)]
+  session: Option<String>,
+  #[serde(default)]
+  page: Option<String>,
+  action: FlowRequest,
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct SubmitBody {
   #[serde(default)]
@@ -155,6 +165,7 @@ pub(crate) fn router(
     )
     .route("/annotate/pins/{pin_id}/edits", post(handle_edits))
     .route("/annotate/batches/{batch_id}/pins/{pin_id}/reply", post(handle_reply))
+    .route("/annotate/flow", post(handle_flow))
     .route("/annotate/freeze", post(handle_freeze))
     .route("/annotate/submit", post(handle_submit))
     .route("/annotate/clear", post(handle_clear))
@@ -414,7 +425,7 @@ impl SseStreamState {
           if self.target.is_some() && self.page.is_closed() {
             return None;
           }
-          self.tick().await;
+          Box::pin(self.tick()).await;
           continue;
         },
       };
@@ -555,6 +566,21 @@ async fn handle_freeze(State(state): State<RemoteAnnotateState>, Json(body): Jso
   json_result(
     &state.server,
     frozen.map(|()| serde_json::json!({ "frozen": body.frozen })),
+  )
+}
+
+async fn handle_flow(State(state): State<RemoteAnnotateState>, Json(body): Json<FlowBody>) -> Response {
+  let session = sess(body.session.as_ref()).to_string();
+  let page = match resolve_page_for_remote(&state.server, &session, body.page.as_deref()).await {
+    Ok(p) => p,
+    Err(resp) => return resp,
+  };
+  page.set_annotation_store(state.server.annotation_store(&session)).await;
+  let opts = state.server.build_annotate_options(None, REMOTE_ANNOTATE_TIMEOUT_MS);
+  let recorded: BoxFuture<'_, _> = Box::pin(page.record_annotation_flow(body.action, &opts));
+  json_result(
+    &state.server,
+    recorded.await.map(|flow| serde_json::json!({ "flow": flow })),
   )
 }
 

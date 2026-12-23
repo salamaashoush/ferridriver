@@ -1,3 +1,4 @@
+import { writeFileSync } from 'node:fs';
 import { test, expect } from '@ferridriver/test';
 import type { Page } from '@ferridriver/test';
 
@@ -190,5 +191,89 @@ test.describe('annotation in every browser', () => {
     expect(pin.source?.framework).toBe('react');
     expect(pin.source?.component?.component).toBe('PayButton');
     expect(pin.source?.component?.line).toBe(12);
+  });
+
+  test('a recorded flow says what was done, and a check whether it still goes wrong', async ({ page }, testInfo) => {
+    const shop = testInfo.outputPath('shop.html');
+    const write = (price: string) =>
+      writeFileSync(shop, `<!doctype html><title>shop</title><style>body{margin:0}button,input{position:absolute;left:40px}</style>
+        <input id="name" aria-label="Name" style="top:20px;width:200px;height:30px">
+        <button id="add" style="top:70px;width:120px;height:40px">Add to cart</button>
+        <button id="pay" style="top:130px;width:120px;height:40px">Pay now</button>
+        <p id="total" style="margin-top:200px">Total: 0</p>
+        <script>
+          add.onclick = () => { total.textContent = 'Total: ' + ${price}; };
+          pay.onclick = () => { total.textContent = 'Paid by ' + document.querySelector('#name').value; };
+        </script>`);
+    write('NaN');
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto(`file://${shop}`);
+    await page.enableAnnotations({ resolveSources: false });
+    const hand = new Hand(page);
+
+    await hand.press('Alt+Shift+S');
+    await page.waitForTimeout(400);
+    await hand.click({ x: 140, y: 35 });
+    await hand.type('Ada');
+    await hand.click({ x: 100, y: 90 });
+    await page.waitForTimeout(1200);
+    await hand.click({ x: 100, y: 150 });
+    await page.waitForTimeout(1200);
+    await hand.press('Alt+Shift+S');
+    await page.waitForTimeout(1500);
+    await hand.type('The total is wrong');
+    // It is done again in the background meanwhile.
+    await page.waitForTimeout(8000);
+    const batch = await hand.send();
+
+    const [pin] = batch.pins;
+    expect(pin.kind).toBe('flow');
+    expect(pin.note).toBe('The total is wrong');
+    const flow = pin.flow!;
+    expect(flow.url).toBe(`file://${shop}`);
+    expect(flow.proof?.happensAgain).toBe(true);
+    expect(flow.proof?.enough).toEqual([1, 3]);
+    expect(flow.steps.map(step => step.action.type)).toEqual(['fill', 'click', 'click']);
+    expect(flow.steps[0].action.value).toBe('Ada');
+    expect(flow.steps[1].after?.changes?.join()).toContain('Total: NaN');
+
+    const before = await page.verifyAnnotations(batch);
+    expect(before.pins[0].status).toBe('unchanged');
+    expect(before.passed).toBe(false);
+
+    write('12');
+    const fixed = await page.verifyAnnotations(batch);
+    expect(fixed.pins[0].replay?.firstDifference?.step).toBe(2);
+    expect(fixed.pins[0].replay?.firstDifference?.now).toContain('Total: 12');
+    expect(fixed.pins[0].status).toBe('verified');
+    expect(fixed.passed).toBe(true);
+    expect(await page.locator('#total').textContent()).toBe('Paid by Ada');
+  });
+
+  test('a password typed in a flow is nowhere in what is sent', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.setContent(`<style>body{margin:0}input,button{position:absolute;left:40px;width:200px;height:40px}</style>
+      <input type="password" aria-label="Password" style="top:20px"><button style="top:80px">Sign in</button>`);
+    await page.enableAnnotations({ resolveSources: false });
+    const hand = new Hand(page);
+    await hand.press('Alt+Shift+S');
+    await page.waitForTimeout(400);
+    await hand.click({ x: 140, y: 40 });
+    await hand.type('hunt');
+    // Long enough for the page to be looked at half way.
+    await page.waitForTimeout(1200);
+    await hand.type('er2secret');
+    await page.waitForTimeout(1200);
+    await hand.click({ x: 140, y: 100 });
+    await page.waitForTimeout(1200);
+    await hand.press('Alt+Shift+S');
+    await page.waitForTimeout(1500);
+    const batch = await hand.send();
+    const [pin] = batch.pins;
+    expect(pin.flow!.steps.map(step => step.action.type)).toEqual(['fill', 'click']);
+    expect(pin.flow!.steps[0].action.secret).toBe('PASSWORD');
+    expect(pin.flow!.secrets).toEqual(['PASSWORD']);
+    expect(JSON.stringify(batch)).not.toContain('hunt');
+    expect(JSON.stringify(batch)).not.toContain('er2secret');
   });
 });

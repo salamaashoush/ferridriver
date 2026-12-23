@@ -33,6 +33,7 @@ An agent can also open the window itself, by calling `annotate` with `action: "c
 | `Enter` | Save the note (`Shift`+`Enter` for a new line) |
 | `Ctrl`+`Enter` or `Cmd`+`Enter` | Send all pins |
 | Hold `Alt`, or `I` | Use the page itself, for example to open a menu before pinning in it |
+| `S`, or `Alt`+`Shift`+`S` | Record what you do, and stop |
 | `F` | Freeze or unfreeze the page |
 | `H` | Hide or show the pins |
 | `Alt`+`Shift`+`A` | Minimize or restore the dock |
@@ -45,6 +46,30 @@ An agent can also open the window itself, by calling `annotate` with `action: "c
 Unsent pins stay when the page navigates or reloads. Pins in iframes and on earlier pages are listed in the dock and sent together. One page holds up to 64 unsent pins.
 
 Input a script or an agent sends goes to the page, not to the dock, so both can work in the same window.
+
+## Record a flow
+
+Some problems are not in one place but in what happens after a few steps. Press **Record**, use the page as you would, and press **Stop and review**. While recording, everything goes to the page; choose a tool in the dock to pin something on the way.
+
+The card then lists the steps, with the errors and failed requests of each. Leave steps out, write on the ones that went wrong, say what should have happened, and send. **Report what just happened** in the menu makes a flow of the last five minutes when you had not been recording.
+
+The agent gets the steps in words, each with its selector, address, errors, failed requests, and what changed on the page, a picture of each recorded step, and the whole flow as a test. A pin comes with the steps that led to it as well.
+
+While you write, the steps are done again in a hidden browser that starts with the same sign-in and storage. The card says whether the problem happens again, and which steps are enough for it.
+
+`verify` does the flow again and names the first step that went differently:
+
+| Status | Meaning for a flow |
+| --- | --- |
+| `unchanged` | It still goes exactly as recorded, problem included. |
+| `verified` | It goes differently now, and no request or error is worse. |
+| `incomplete` | Something changed, but a recorded error or failed request is still there. |
+| `regressed` | A step cannot be done any more, leads elsewhere, or something new fails. |
+| `ambiguous` | It was not done again, and the report says why. |
+
+**Steps are only done again without asking on this machine and its private network.** Anywhere else they could order, send, or delete something, so the card asks for your permission. File uploads cannot be repeated, since a page only learns the names of files.
+
+**Passwords, one-time codes, and card numbers stay on the machine.** The agent sees a name such as `PASSWORD`, and the test reads it from the environment. The cookies and storage a flow starts with are kept in a file only you can read, for seven days, and the agent is only told that they exist. Whatever else you type is part of the flow.
 
 ## The `annotate` tool
 
@@ -105,11 +130,12 @@ Requests carry `Authorization: Bearer TOKEN`, which is separate from the MCP tok
 | `POST /annotate/submit` | Send the staged pins. Pins without a note stay while others have one. |
 | `POST /annotate/clear` | Delete all staged pins. |
 | `POST /annotate/batches/{batch}/pins/{pin}/reply` | Write on a sent pin: `{ "text", "author" }`. |
+| `POST /annotate/flow` | Record a flow: `{ "action" }` is `start`, `stop`, `discard`, or `recent`. `stop` and `recent` stage a pin of kind `flow`. |
 | `POST /annotate/freeze` | Freeze or unfreeze the page: `{ "frozen" }`. |
 
-A pin can also carry `relatedPoints`, up to 11 `[x, y]` points of further elements, and `strokes`, up to 40 lists of points.
+A pin can also carry `relatedPoints`, up to 11 `[x, y]` points of further elements, and `strokes`, up to 40 lists of points. The patch of a flow takes `flow`: `{ "leftOut", "notes", "mayReplay" }`, by the numbers the steps were recorded with.
 
-A `snapshot` event holds the whole state and replaces what the viewer had. It arrives on connecting, on a tab switch, and whenever pins move, are deleted, or a batch changes state. `staged` holds the unsent pins, `sent` the batches with the conversation on each pin, and `frozen` whether the page is frozen. `visible` is false for a pin that is scrolled out or no longer on the page. Sent pins inside iframes are always reported as not visible.
+A `snapshot` event holds the whole state and replaces what the viewer had. It arrives on connecting, on a tab switch, and whenever pins move, are deleted, or a batch changes state. `staged` holds the unsent pins, `sent` the batches with the conversation on each pin, `frozen` whether the page is frozen, and `recording` how many steps the flow being recorded has. `visible` is false for a pin that is scrolled out or no longer on the page. Sent pins inside iframes are always reported as not visible.
 
 `--annotate-mode hybrid` uses a viewer when one is attached and the dock otherwise.
 

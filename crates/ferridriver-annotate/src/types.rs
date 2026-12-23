@@ -1,6 +1,7 @@
 //! Shared canonical data model for live visual UI annotations, 3-tier
 //! provenance resolution, closed-loop visual verification, and remote parity.
 
+use super::flow::{Flow, FlowEdit, FlowReplay, FlowView};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -25,6 +26,8 @@ pub enum AnnotationKind {
   Region,
   /// A highlighted text range inside an element (e.g., typo / copy tweak).
   TextSelection,
+  /// What the person did, step by step, rather than a place on the page.
+  Flow,
 }
 
 /// Lightweight developer intent tag controlling verification semantics.
@@ -96,20 +99,6 @@ impl ViewportRect {
       None
     }
   }
-}
-
-/// An interaction recorded while the user held `Alt` passthrough to open a
-/// dropdown, modal, tab, or hover menu prior to placing a pin.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetupStep {
-  /// Action kind (`"click"` or `"hover"`).
-  pub action: String,
-  /// Selector used to replay the step during Mode C verification.
-  pub selector: String,
-  /// Optional accessible label for human readability.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub label: Option<String>,
 }
 
 /// Single frame in a component/owner call stack.
@@ -472,9 +461,10 @@ pub struct Annotation {
   pub css: Option<CssProvenance>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub causal: Option<CausalContext>,
-  /// `Alt`-passthrough interactions performed immediately prior to dropping this pin.
-  #[serde(default, skip_serializing_if = "Vec::is_empty")]
-  pub setup_steps: Vec<SetupStep>,
+  /// What the note is about for [`AnnotationKind::Flow`]. For a pin, what the person did in the
+  /// document before dropping it, if anything.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub flow: Option<Box<Flow>>,
   /// Document URL at drop time. A batch may hold pins from several pages.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub page_url: Option<String>,
@@ -552,6 +542,19 @@ pub struct AnnotationBatch {
   pub last_verification: Option<VerifyReport>,
 }
 
+/// What to do with the recording of a flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowRequest {
+  Start,
+  /// End the recording and stage its flow, to be edited and sent like a pin.
+  Stop,
+  /// End the recording without keeping it.
+  Discard,
+  /// Stage a flow of what was done in the last minutes, recorded or not.
+  Recent,
+}
+
 /// Options for Mode A (`collect`) and Mode B (`enable`) annotation sessions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -607,6 +610,10 @@ pub struct VerifyOptions {
   /// Run a brief `390x844` mobile viewport overflow check and restore viewport (default: `false`).
   #[serde(default)]
   pub check_mobile_overflow: bool,
+  /// Do recorded steps again on any site. Without it they are only done again on this machine and
+  /// its network, since they may order, send or delete something.
+  #[serde(default)]
+  pub replay_anywhere: bool,
   /// Also emit a graduated `ferridriver` test & BDD regression snippet (default: `false`).
   #[serde(default)]
   pub graduate: bool,
@@ -624,6 +631,7 @@ impl Default for VerifyOptions {
     Self {
       settle_timeout_ms: default_settle_timeout_ms(),
       check_mobile_overflow: false,
+      replay_anywhere: false,
       graduate: false,
       artifact_dir: None,
     }
@@ -829,6 +837,9 @@ pub struct PinVerifyResult {
   /// Verdict on each of the pin's `related` elements, in the same order.
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub related: Vec<PinVerifyStatus>,
+  /// How doing the flow again went, for a pin that is one.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub replay: Option<FlowReplay>,
   pub guardrails: GuardrailReport,
 }
 
@@ -930,9 +941,6 @@ pub struct PinInput {
   /// Optional CSS class hints from the calling surface.
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub classes: Vec<String>,
-  /// Optional `Alt`-passthrough setup steps recorded before dropping this pin.
-  #[serde(default, skip_serializing_if = "Vec::is_empty")]
-  pub setup_steps: Vec<SetupStep>,
   /// Whether this pin originated from trusted human input (defaults to `true`).
   #[serde(default = "default_true")]
   pub trusted_human_input: bool,
@@ -959,7 +967,6 @@ impl Default for PinInput {
       related_points: Vec::new(),
       strokes: Vec::new(),
       classes: Vec::new(),
-      setup_steps: Vec::new(),
       trusted_human_input: true,
       author: None,
       created_at_ms: None,
@@ -971,6 +978,8 @@ impl Default for PinInput {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PinPatch {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub flow: Option<FlowEdit>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub intent: Option<AnnotationIntent>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1029,6 +1038,8 @@ pub struct StagedPinView {
   pub kind: AnnotationKind,
   pub intent: AnnotationIntent,
   pub note: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub flow: Option<FlowView>,
   pub rect: ViewportRect,
   pub tag: String,
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1082,6 +1093,8 @@ pub struct SentPinView {
   pub kind: AnnotationKind,
   pub intent: AnnotationIntent,
   pub note: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub flow: Option<FlowView>,
   pub tag: String,
   /// Where the element is now, while a viewer watches the page. Else where it was.
   pub rect: ViewportRect,
@@ -1128,6 +1141,9 @@ pub enum AnnotationHubEvent {
     /// Timers, animations, and media of the page are held still.
     #[serde(default)]
     frozen: bool,
+    /// Steps of the flow being recorded, `None` when none is.
+    #[serde(default)]
+    recording: Option<usize>,
   },
   CollectRequested {
     prompt: Option<String>,

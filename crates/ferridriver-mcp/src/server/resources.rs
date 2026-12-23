@@ -232,13 +232,14 @@ Live visual UI annotation lets a human click elements or drag regions on a heade
 - In **standard mode**, `annotate` is enabled by default (15 tools). Under **strict sandbox** (`--sandbox strict`) or `--no-annotate` / `[mcp] annotate = false`, `annotate` is disabled (14 tools).
 - You can open a headed Chromium window with the HUD active in one call:
   `connect({ headless: false, open_url: \"http://localhost:3000\", annotate: true })`
-- Calling `annotate({ action: \"collect\" | \"enable\", url: \"http://localhost:3000\" })` automatically launches or promotes the session to headed Chromium (preserving cookies, localStorage, and current URL) unless `launch_headed: false` is passed, or attaches to a loopback window opened via `ferridriver annotate <url>`.
+- Calling `annotate({ action: \"collect\" | \"enable\", url: \"http://localhost:3000\" })` automatically launches or promotes the session to a headed browser (preserving cookies, localStorage, and current URL) unless `launch_headed: false` is passed, or attaches to a loopback window opened via `ferridriver annotate <url>`.
 - Inspect live browser instances, engine/headed mode, active HUD state, and pending annotation counts without launching a browser via `page({ action: \"instances\" })`.
 
 ## Workflow Modes
 1. **Collect (`annotate({ action: \"collect\", url?: \"...\", prompt?: \"...\" })`)**: opens the in-page HUD (or attaches seamlessly to an already-active Mode B HUD without resetting pins, returning any already-pending batch immediately), waits without holding the session lock while emitting progress heartbeats, and returns numbered pins, component/CSS provenance, inline `annotated.png`, and `artifact://` links.
 2. **Toggleable Queue (`annotate({ action: \"enable\" | \"disable\", url?: \"...\" })`)**: keeps a floating HUD (`Alt+Shift+A`) active; each submitted batch is queued per session, pushes to Claude Code (`notifications/claude/channel`) and MCP resource subscribers (`browser://session/{session}/annotations`), publishes to the local loopback event bridge for `ferridriver annotate wait --session <session>`, and surfaces a one-line pending hint on `snapshot`.
 3. **Closed-Loop Verification (`annotate({ action: \"verify\", batch_id?: \"...\", graduate?: true })`)**: settles the page after code edits, re-locates pins, checks layout/contrast/console guardrails, returns a side-by-side `Before | After` PNG, and optionally graduates runnable `ferridriver-script` + Gherkin checks.
+- **Flows** (pins of kind `flow`): the note is about a sequence of steps the person recorded, each with its selector, errors, failed requests and what changed. The steps it takes come with it as a test. After the fix, `verify` does them again in a separate session: `unchanged` means it still goes wrong the same way, and the report names the first step that went differently. Steps that reach beyond this machine and its network are only done again when the person allowed it on the flow.
 
 ## Reading & Watching Queued Annotations (Multi-Host)
 - **Claude Code**: push wakeups arrive automatically via `notifications/claude/channel` and `browser://session/{session}/annotations`.

@@ -23,19 +23,21 @@ use ferridriver::page::Page;
 use ferridriver::private_world::{PrivateNode, PrivateWorld};
 
 use super::bridge::{RawBatchSubmit, RawPinEvent, RawPinUpdate, resolve_pin, resolve_related};
+use super::flow::{Flow, FlowEdit, FlowView, Ground};
 use super::freeze::Freezer;
 use super::location::{
   PinNode, fetch_border_box, harvest_pin_target_with_classes, harvest_region_children, offset_rect, resolve_point,
 };
 use super::persist::DraftPin;
+use super::recording::{FlowRecorder, TakenFlow, save_start_state};
 use super::resolver::{
   LayoutFacts, PageSourceMaps, ProvenanceResolver, ResolvedElementProvenance, collect_causal_context,
 };
 use super::store::{AnnotationStore, PinReply};
 use super::types::{
-  AnnotateOptions, Annotation, AnnotationBatch, AnnotationBatchState, AnnotationHubEvent, AnnotationKind,
-  CssProvenance, EditRequest, MessageRole, PinEdit, PinInput, PinPatch, PinStatus, PinTarget, PinVerifyStatus,
-  RelatedElement, SentBatchView, SentPinView, StagedPinView, VerifyReport, ViewportRect,
+  AnnotateOptions, Annotation, AnnotationBatch, AnnotationBatchState, AnnotationHubEvent, AnnotationIntent,
+  AnnotationKind, CssProvenance, EditRequest, FlowRequest, MessageRole, PinEdit, PinInput, PinPatch, PinStatus,
+  PinTarget, PinVerifyStatus, RelatedElement, SentBatchView, SentPinView, StagedPinView, VerifyReport, ViewportRect,
 };
 use super::verify::capture_pin_baseline;
 use super::{
@@ -314,6 +316,9 @@ struct StagedPinEntry {
   /// Inline style the element had before a remote surface tried changes on it.
   tried: Vec<TriedEdit>,
   preview_label: Option<String>,
+  /// The flow as recorded, for one that can still be edited.
+  taken: Option<Arc<TakenFlow>>,
+  edit: FlowEdit,
 }
 
 /// Inline value to put back when a tried change is reverted.
@@ -365,6 +370,14 @@ impl StagedPinEntry {
       related: Vec::new(),
       tried: Vec::new(),
       preview_label: build_preview_label(&draft.annotation),
+      // Its pictures went with the process that recorded it.
+      taken: draft.annotation.flow.as_deref().map(|flow| {
+        Arc::new(TakenFlow {
+          flow: flow.clone(),
+          pictures: Vec::new(),
+        })
+      }),
+      edit: FlowEdit::default(),
       annotation: draft.annotation,
     }
   }
@@ -376,6 +389,7 @@ impl StagedPinEntry {
       kind: self.annotation.kind,
       intent: self.annotation.intent,
       note: self.annotation.note.clone(),
+      flow: self.taken.as_ref().map(|taken| taken.flow.view_with(&self.edit)),
       rect: self.live_rect,
       tag: self.annotation.target.tag.clone(),
       exact_selector: self.annotation.target.exact_selector.clone(),
@@ -407,7 +421,9 @@ impl StagedPinEntry {
   }
 
   fn is_untouched_draft(&self) -> bool {
-    self.annotation.note.trim().is_empty() && self.annotation.edits.is_empty()
+    self.annotation.kind != AnnotationKind::Flow
+      && self.annotation.note.trim().is_empty()
+      && self.annotation.edits.is_empty()
   }
 }
 
@@ -489,6 +505,8 @@ pub struct AnnotationHub {
   page: OnceLock<Weak<Page>>,
   drafts: RwLock<Vec<DraftPin>>,
   freezer: AsyncMutex<Freezer>,
+  /// Records the page's browser context while somebody can annotate it.
+  flows: RwLock<Option<Arc<FlowRecorder>>>,
   frozen: AtomicBool,
   store: RwLock<Arc<AnnotationStore>>,
   /// Serializes staging, edits, and submission in arrival order. Capturing a pin takes
@@ -525,6 +543,7 @@ impl AnnotationHub {
       drafts: RwLock::new(Vec::new()),
       freezer: AsyncMutex::new(Freezer::default()),
       frozen: AtomicBool::new(false),
+      flows: RwLock::default(),
       store: RwLock::new(store),
       ops: AsyncMutex::new(()),
       staged: AsyncMutex::new(StagedSession::default()),
@@ -650,6 +669,185 @@ impl AnnotationHub {
     self.frozen.load(Ordering::Acquire)
   }
 
+  /// Start keeping what the person does, for flows and for how they got to a pin.
+  pub(crate) async fn watch_flows(&self, page: &Arc<Page>) {
+    if self.flow_recorder().is_some() {
+      return;
+    }
+    match FlowRecorder::of(page).await {
+      Ok(recorder) => {
+        *self.flows.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(recorder);
+      },
+      Err(err) => tracing::debug!(%err, "cannot record flows on this page"),
+    }
+  }
+
+  pub(crate) fn forget_flows(&self) {
+    *self.flows.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+  }
+
+  fn flow_recorder(&self) -> Option<Arc<FlowRecorder>> {
+    self
+      .flows
+      .read()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .clone()
+  }
+
+  /// Steps of the flow being recorded, `None` when none is.
+  #[must_use]
+  pub fn recorded_steps(&self) -> Option<usize> {
+    *self.flow_recorder()?.recorded().borrow()
+  }
+
+  /// Wait until [`Self::recorded_steps`] may have changed.
+  pub(crate) async fn steps_changed(&self) {
+    let changed = match self.flow_recorder() {
+      Some(recorder) => recorder.recorded().changed().await.is_ok(),
+      None => false,
+    };
+    if !changed {
+      std::future::pending::<()>().await;
+    }
+  }
+
+  /// Start or end recording a flow, or take one of what was just done. Ending one stages it like
+  /// a pin, to be edited and sent.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the page cannot be recorded or nothing was done.
+  pub(crate) async fn record_flow(
+    &self,
+    page: &Arc<Page>,
+    request: FlowRequest,
+    options: &AnnotateOptions,
+  ) -> Result<Option<StagedPinView>> {
+    require_support(page)?;
+    self.watch_flows(page).await;
+    let recorder = self
+      .flow_recorder()
+      .ok_or_else(|| FerriError::backend("this page cannot be recorded"))?;
+    let taken = match request {
+      FlowRequest::Start => {
+        recorder.start().await;
+        self.broadcast_snapshot();
+        return Ok(None);
+      },
+      FlowRequest::Discard => {
+        recorder.stop().await;
+        self.broadcast_snapshot();
+        return Ok(None);
+      },
+      FlowRequest::Stop => recorder.stop().await,
+      FlowRequest::Recent => recorder.recent().await,
+    };
+    self.broadcast_snapshot();
+    let taken = taken.ok_or_else(|| FerriError::invalid_argument("flow", "nothing was done on the page"))?;
+    Box::pin(self.stage_flow(page, taken, options)).await.map(Some)
+  }
+
+  /// See whether a staged flow goes wrong again by itself and which steps it takes, if it may be
+  /// done again without asking.
+  pub(crate) async fn prove_flow(&self, page: &Arc<Page>, pin_id: &str) {
+    let recorded = self.taken_flow(pin_id).await;
+    let Some(taken) = recorded.filter(|taken| taken.flow.replays_freely()) else {
+      return;
+    };
+    let proof = async {
+      let ground = Ground::prepare(page, &taken.flow).await?;
+      let proof = ground.prove(&taken.flow).await;
+      ground.leave().await;
+      proof
+    };
+    let proof = match Box::pin(proof).await {
+      Ok(proof) => proof,
+      Err(err) => {
+        tracing::debug!(%err, pin_id, "the flow could not be done again");
+        return;
+      },
+    };
+    let mut session = self.staged.lock().await;
+    let Some(entry) = session.pins.iter_mut().find(|pin| pin.annotation.id == pin_id) else {
+      return;
+    };
+    let mut proven = (*taken).clone();
+    proven.flow.proof = Some(proof);
+    entry.annotation.flow = Some(Box::new(proven.flow.edited(&entry.edit)));
+    entry.taken = Some(Arc::new(proven));
+    self.sync_views(&session);
+    drop(session);
+    self.broadcast_snapshot();
+  }
+
+  async fn taken_flow(&self, pin_id: &str) -> Option<Arc<TakenFlow>> {
+    let session = self.staged.lock().await;
+    let entry = session.pins.iter().find(|pin| pin.annotation.id == pin_id)?;
+    entry.taken.clone()
+  }
+
+  async fn stage_flow(
+    &self,
+    page: &Arc<Page>,
+    mut taken: TakenFlow,
+    options: &AnnotateOptions,
+  ) -> Result<StagedPinView> {
+    let _ops = self.ops.lock().await;
+    let capture = Capture::take(page).await;
+    (taken.flow.viewport_width, taken.flow.viewport_height) = capture.metrics.size;
+    let mut annotation = Annotation {
+      id: self.staged.lock().await.allocate_pin_id(None),
+      number: 0,
+      kind: AnnotationKind::Flow,
+      intent: AnnotationIntent::Bug,
+      note: String::new(),
+      trusted_human_input: true,
+      author: None,
+      target: PinTarget::default(),
+      source: None,
+      css: None,
+      causal: None,
+      flow: Some(Box::new(taken.flow.clone())),
+      page_url: Some(capture.url.clone()),
+      baseline: capture_pin_baseline(page, &PinTarget::default()).await,
+      related: Vec::new(),
+      edits: Vec::new(),
+      proposed_image_uri: None,
+      strokes: Vec::new(),
+      status: PinStatus::Open,
+      thread: Vec::new(),
+      drop_crop_artifact: None,
+      before_clean_path: None,
+      created_at_ms: now_ms(),
+    };
+    if options.include_causal_context {
+      annotation.causal = Some(collect_causal_context(page, 10_000).await);
+    }
+    let pin_id = annotation.id.clone();
+    let entry = StagedPinEntry {
+      preview_label: None,
+      live_rect: ViewportRect::default(),
+      visible: false,
+      node: None,
+      related: Vec::new(),
+      tried: Vec::new(),
+      taken: Some(Arc::new(taken)),
+      edit: FlowEdit::default(),
+      annotation,
+      capture,
+    };
+    let view = {
+      let mut session = self.staged.lock().await;
+      session.upsert(entry);
+      self.sync_views(&session);
+      session
+        .view(&pin_id)
+        .ok_or_else(|| FerriError::backend("the flow was discarded meanwhile"))?
+    };
+    let _ = self.event_tx.send(AnnotationHubEvent::PinStaged { pin: view.clone() });
+    Ok(view)
+  }
+
   /// Make the page ready to be frozen. Timers set before this cannot be held.
   pub(crate) async fn prepare_freeze(&self, page: &Arc<Page>) {
     if let Err(err) = self.freezer.lock().await.install(page).await {
@@ -729,6 +927,7 @@ impl AnnotationHub {
       pending_batches: store.pending_count(),
       sent: self.sent_views(),
       frozen: self.is_frozen(),
+      recording: self.recorded_steps(),
     }
   }
 
@@ -895,6 +1094,10 @@ impl AnnotationHub {
       ));
     };
     apply_pin_patch(&mut entry.annotation, &patch);
+    if let (Some(edit), Some(taken)) = (&patch.flow, &entry.taken) {
+      entry.annotation.flow = Some(Box::new(taken.flow.edited(edit)));
+      entry.edit.clone_from(edit);
+    }
     if let Some(rect) = patch.rect.filter(|rect| rect.is_non_empty()) {
       entry.live_rect = rect;
     }
@@ -1165,6 +1368,7 @@ impl AnnotationHub {
     let patch = PinPatch {
       intent: Some(update.intent),
       note: Some(update.note),
+      flow: update.flow,
       ..PinPatch::default()
     };
     if let Err(err) = self.update_pin(&update.pin_id, patch).await {
@@ -1469,7 +1673,7 @@ impl AnnotationHub {
       source: None,
       css: None,
       causal: None,
-      setup_steps: input.setup_steps,
+      flow: None,
       page_url: Some(capture.url.clone()),
       baseline: None,
       related: Vec::new(),
@@ -1537,7 +1741,7 @@ impl AnnotationHub {
       source: None,
       css: None,
       causal: None,
-      setup_steps: raw.setup_steps.clone(),
+      flow: None,
       page_url: Some(capture.url.clone()),
       baseline: None,
       related: Vec::new(),
@@ -1572,6 +1776,15 @@ impl AnnotationHub {
   ) -> StagedPinEntry {
     if capture.url == page.url() {
       annotation.baseline = capture_pin_baseline(page, &annotation.target).await;
+    }
+    if let (Some(baseline), Some(recorder)) = (&annotation.baseline, self.flow_recorder()) {
+      #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a time since 1970 in milliseconds"
+      )]
+      let loaded = baseline.document_origin_ms.max(0.0) as u64;
+      annotation.flow = recorder.leading_to(loaded).map(Box::new);
     }
     if let Some(ref node) = node {
       let provenance = {
@@ -1639,6 +1852,8 @@ impl AnnotationHub {
       node: node.filter(|_| annotation.kind == AnnotationKind::Element),
       related: related_nodes,
       tried: Vec::new(),
+      taken: None,
+      edit: FlowEdit::default(),
       annotation,
       capture,
     }
@@ -1685,6 +1900,10 @@ impl AnnotationHub {
       None
     };
     let edited: Vec<bool> = entries.iter().map(shows_edits).collect();
+    let flows: Vec<_> = entries
+      .iter()
+      .map(|entry| (entry.taken.clone(), entry.edit.clone()))
+      .collect();
     self.revert_tried(entries.clone()).await;
 
     let mut pins = Vec::with_capacity(entries.len());
@@ -1705,6 +1924,14 @@ impl AnnotationHub {
         let saved = save_image(dir, uri_base, "proposed.png", &png);
         for (pin, _) in pins.iter_mut().zip(&edited).filter(|(_, edited)| **edited) {
           pin.proposed_image_uri = saved.as_ref().map(|image| image.uri.clone());
+        }
+      }
+      for (pin, (taken, edit)) in pins.iter_mut().zip(&flows) {
+        if let (Some(taken), Some(flow)) = (taken, pin.flow.as_mut()) {
+          save_start_state(&flow.id);
+          if let Some((dir, uri_base)) = images.dir.as_ref() {
+            save_step_pictures(dir, uri_base, pin.number, taken, edit, flow);
+          }
         }
       }
       (pins, images)
@@ -1860,6 +2087,18 @@ fn create_batch_dir(root: &Path, batch_id: &str) -> std::io::Result<(PathBuf, St
   }
 }
 
+/// Write the pictures of the steps a flow kept, and name them on its steps.
+fn save_step_pictures(dir: &Path, uri_base: &str, pin: u32, taken: &TakenFlow, edit: &FlowEdit, flow: &mut Flow) {
+  for (recorded, png) in &taken.pictures {
+    let left_out = |number: u32| edit.left_out.contains(&number);
+    let kept = (!left_out(*recorded)).then(|| (1..*recorded).filter(|&number| !left_out(number)).count());
+    if let Some(step) = kept.and_then(|index| flow.steps.get_mut(index)) {
+      let name = format!("flow-{pin}-step-{}.png", step.number);
+      step.image_uri = save_image(dir, uri_base, &name, png).map(|image| image.uri);
+    }
+  }
+}
+
 fn save_image(dir: &Path, uri_base: &str, name: &str, bytes: &[u8]) -> Option<SavedImage> {
   let path = dir.join(name);
   match std::fs::write(&path, bytes) {
@@ -1917,6 +2156,12 @@ fn without_fragment(url: &str) -> &str {
   url.split_once('#').map_or(url, |(page, _)| page)
 }
 
+/// What a surface shows of a pin that is a flow.
+fn flow_view(pin: &Annotation) -> Option<FlowView> {
+  let flow = pin.flow.as_ref().filter(|_| pin.kind == AnnotationKind::Flow)?;
+  Some(flow.view())
+}
+
 /// A sent pin as surfaces should show it.
 #[must_use]
 pub fn sent_pin_view(pin: &Annotation, verification: Option<&VerifyReport>) -> SentPinView {
@@ -1927,6 +2172,7 @@ pub fn sent_pin_view(pin: &Annotation, verification: Option<&VerifyReport>) -> S
     kind: pin.kind,
     intent: pin.intent,
     note: pin.note.clone(),
+    flow: flow_view(pin),
     tag: pin.target.tag.clone(),
     rect: pin.target.rect,
     visible: true,
@@ -2246,7 +2492,7 @@ mod tests {
         source: None,
         css: None,
         causal: None,
-        setup_steps: Vec::new(),
+        flow: None,
         page_url: Some("https://example.com/".to_owned()),
         drop_crop_artifact: None,
         before_clean_path: None,
@@ -2265,6 +2511,8 @@ mod tests {
       visible: true,
       related: Vec::new(),
       tried: Vec::new(),
+      taken: None,
+      edit: FlowEdit::default(),
       preview_label: Some("#save".to_owned()),
     }
   }
@@ -2287,6 +2535,7 @@ mod tests {
         pending_batches: 0,
         sent: Vec::new(),
         frozen: false,
+        recording: None,
       }
     );
 
@@ -2336,6 +2585,7 @@ mod tests {
           pending_batches: 0,
           sent: Vec::new(),
           frozen: false,
+          recording: None,
         }
       );
     }

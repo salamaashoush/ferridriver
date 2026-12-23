@@ -2,40 +2,39 @@
 //!
 //! After an agent edits source code in response to an [`AnnotationBatch`],
 //! [`verify_batch`] settles the page, replays any recorded `Alt`-passthrough
-//! [`SetupStep`]s, re-locates each pin and answers three separate questions about it:
+//! steps, re-locates each pin and answers three separate questions about it:
 //! was it found again, did anything about it change since it was dropped, and did a
 //! guardrail regress. It composites a side-by-side `Before | After` PNG, and optionally
 //! graduates a runnable regression check (`ferridriver-script` + Gherkin BDD).
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use ferridriver::backend::AnyPage;
-use ferridriver::error::Result;
+use ferridriver::error::{FerriError, Result};
 use ferridriver::events::{EventCallback, ListenerId, PageEvent};
 use ferridriver::locator::Locator;
 use ferridriver::observed::ObservedFilter;
 use ferridriver::page::Page;
+use ferridriver_codegen::emitter::{CodeEmitter as _, GherkinEmitter, TypeScriptPlainEmitter};
 
 use super::composite;
+use super::flow::{self, DifferenceKind, Flow, FlowReplay, FlowStep, Ground};
 use super::location::DOM_LIB_JS;
 use super::resolver::{BACKDROP_LIB_JS, aria_role, compute_wcag_contrast_ratio, parse_css_color};
 use super::types::{
   Annotation, AnnotationBatch, AnnotationIntent, AnnotationKind, EditCheck, ElementBaseline, GeometryDelta,
   GraduatedCheck, GuardrailKind, GuardrailReport, PinBaseline, PinEdit, PinTarget, PinVerifyResult, PinVerifyStatus,
-  SetupStep, StyleDelta, VerifyOptions, VerifyReport, ViewportRect,
+  StyleDelta, VerifyOptions, VerifyReport, ViewportRect,
 };
 
 /// Mobile viewport dimensions used when [`VerifyOptions::check_mobile_overflow`] is enabled.
 const MOBILE_VIEWPORT_WIDTH: i64 = 390;
 const MOBILE_VIEWPORT_HEIGHT: i64 = 844;
-
-/// Per-step timeout for best-effort `Alt`-passthrough setup replay.
-const SETUP_STEP_TIMEOUT_MS: u64 = 1_500;
 
 /// Interval between looks at a pin that has not changed yet.
 const CHANGE_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -547,25 +546,30 @@ pub async fn verify_batch(page: &Arc<Page>, batch: &AnnotationBatch, options: &V
   let verified_at_ms = now_epoch_ms();
 
   let mut looks: Vec<Option<PinLook>> = Vec::with_capacity(batch.pins.len());
-  let mut last_replayed_setup: Option<&[SetupStep]> = None;
+  let mut redone: Option<&[FlowStep]> = None;
   let mut shared_after: Option<Vec<u8>> = None;
 
+  let mut replays: Vec<Option<Result<FlowReplay>>> = Vec::with_capacity(batch.pins.len());
   for pin in &batch.pins {
+    if let Some(flow) = pin.flow.as_ref().filter(|_| pin.kind == AnnotationKind::Flow) {
+      looks.push(None);
+      replays.push(Some(Box::pin(replay_apart(page, flow, options.replay_anywhere)).await));
+      continue;
+    }
+    replays.push(None);
     if pin_page_url(pin).is_some_and(|url| !same_document_url(url, &page.url())) {
       looks.push(None);
       continue;
     }
     let mut document = read_page_state(page).await?.document_origin_ms;
-    if !pin.setup_steps.is_empty() && last_replayed_setup != Some(pin.setup_steps.as_slice()) {
-      replay_setup_steps(page, &pin.setup_steps).await;
-      last_replayed_setup = Some(pin.setup_steps.as_slice());
+    let steps = pin.flow.as_deref().map(|flow| flow.steps.as_slice());
+    if steps.is_some() && redone != steps && is_new_document(pin, document) {
+      Box::pin(redo_steps(page, pin, options.replay_anywhere)).await;
+      redone = steps;
     }
 
     let before_path = pin_before_png(pin, batch);
-    let before_png = match before_path {
-      Some(path) => tokio::fs::read(path).await.ok(),
-      None => None,
-    };
+    let before_png = read_png(before_path).await;
     let mut look = Box::pin(watch_pin(
       page,
       pin,
@@ -573,16 +577,11 @@ pub async fn verify_batch(page: &Arc<Page>, batch: &AnnotationBatch, options: &V
       before_png.as_deref(),
       &mut document,
       deadline,
+      options.replay_anywhere,
     ))
     .await;
     if let Some(before_png) = before_png {
-      let after_png = page.screenshot().await?;
-      let state = read_page_state(page).await?;
-      if same_view(pin.baseline.as_ref(), batch, &state)
-        && let Some(frames) = composite::FramePair::decode(&before_png, &after_png, state.viewport())?
-      {
-        look.compare_pixels(pin, &frames);
-      }
+      let after_png = compare_pixels(page, pin, batch, &before_png, &mut look).await?;
       if before_path == batch.before_clean_path.as_deref() {
         shared_after = Some(after_png);
       }
@@ -600,7 +599,11 @@ pub async fn verify_batch(page: &Arc<Page>, batch: &AnnotationBatch, options: &V
     .pins
     .iter()
     .zip(looks)
-    .map(|(pin, look)| {
+    .zip(replays)
+    .map(|((pin, look), replay)| {
+      if let Some(replay) = replay {
+        return judge_flow(pin, replay);
+      }
       let errors = new_errors(pin, &current, &recent_errors, &document_errors);
       judge_pin(pin, look, &current, errors)
     })
@@ -608,14 +611,12 @@ pub async fn verify_batch(page: &Arc<Page>, batch: &AnnotationBatch, options: &V
 
   scroll_to(page, (initial.scroll_x, initial.scroll_y)).await;
   let mobile_horizontal_overflow = if options.check_mobile_overflow {
-    Some(check_mobile_overflow(page).await?)
+    let overflow = check_mobile_overflow(page).await?;
+    apply_mobile_overflow(&mut pin_results, overflow);
+    Some(overflow)
   } else {
     None
   };
-  if let Some(overflow) = mobile_horizontal_overflow {
-    apply_mobile_overflow(&mut pin_results, overflow);
-  }
-
   let batch_guardrails = build_batch_guardrails(&pin_results, &current, mobile_horizontal_overflow);
   let passed = batch_guardrails.passed()
     && batch
@@ -624,17 +625,14 @@ pub async fn verify_batch(page: &Arc<Page>, batch: &AnnotationBatch, options: &V
       .zip(&pin_results)
       .all(|(pin, result)| pin_passed(pin, result));
 
-  let (before_after_path, before_after_uri) = match (before_after, &options.artifact_dir) {
-    (Some(composite_source), Some(artifact_dir)) => {
-      let png = composite_source.render(&build_diff_header_label(batch, &pin_results, passed))?;
-      tokio::fs::create_dir_all(artifact_dir).await?;
-      let filename = format!("verify-{verified_at_ms}.png");
-      let full_path = artifact_dir.join(&filename);
-      tokio::fs::write(&full_path, &png).await?;
-      (Some(full_path), Some(format!("artifact://{filename}")))
+  let saved = match (before_after, &options.artifact_dir) {
+    (Some(composite), Some(dir)) => {
+      let png = composite.render(&build_diff_header_label(batch, &pin_results, passed))?;
+      Some(save_before_after(dir, verified_at_ms, &png).await?)
     },
-    _ => (None, None),
+    _ => None,
   };
+  let (before_after_path, before_after_uri) = saved.unzip();
 
   let graduated = options.graduate.then(|| generate_graduated_check(batch, &pin_results));
 
@@ -648,6 +646,43 @@ pub async fn verify_batch(page: &Arc<Page>, batch: &AnnotationBatch, options: &V
     before_after_uri,
     graduated,
   })
+}
+
+/// Whether the page was loaded again since the pin was dropped.
+fn is_new_document(pin: &Annotation, document: f64) -> bool {
+  let dropped_in = pin.baseline.as_ref().map(|baseline| baseline.document_origin_ms);
+  dropped_in.is_some_and(|dropped_in| (dropped_in - document).abs() > 1.0)
+}
+
+/// Compare the page with the screenshot of the drop, if they show the same part of it, and answer
+/// the new one.
+async fn compare_pixels(
+  page: &Arc<Page>,
+  pin: &Annotation,
+  batch: &AnnotationBatch,
+  before_png: &[u8],
+  look: &mut PinLook,
+) -> Result<Vec<u8>> {
+  let after_png = page.screenshot().await?;
+  let state = read_page_state(page).await?;
+  if same_view(pin.baseline.as_ref(), batch, &state)
+    && let Some(frames) = composite::FramePair::decode(before_png, &after_png, state.viewport())?
+  {
+    look.compare_pixels(pin, &frames);
+  }
+  Ok(after_png)
+}
+
+async fn read_png(path: Option<&Path>) -> Option<Vec<u8>> {
+  tokio::fs::read(path?).await.ok()
+}
+
+async fn save_before_after(dir: &Path, verified_at_ms: u64, png: &[u8]) -> Result<(PathBuf, String)> {
+  tokio::fs::create_dir_all(dir).await?;
+  let name = format!("verify-{verified_at_ms}.png");
+  let path = dir.join(&name);
+  tokio::fs::write(&path, png).await?;
+  Ok((path, format!("artifact://{name}")))
 }
 
 /// What one element of a pin looked like.
@@ -793,6 +828,7 @@ async fn watch_pin(
   before_png: Option<&[u8]>,
   document: &mut f64,
   deadline: Instant,
+  anywhere: bool,
 ) -> PinLook {
   let asks_for_removal = asks_for_removal(pin);
   let started = Instant::now();
@@ -801,7 +837,7 @@ async fn watch_pin(
 
   loop {
     let expired = Instant::now() >= deadline;
-    let state = prepare_view(page, pin, document).await;
+    let state = prepare_view(page, pin, document, anywhere).await;
     let look = look_at_pin(page, pin, batch, before_png, &state).await;
 
     if !pointer_synced && let Some(pointer) = hover_mismatch(pin, &look) {
@@ -834,14 +870,14 @@ async fn watch_pin(
 
 /// Bring back the view the pin was captured in, including its setup steps when the document was
 /// replaced since they were last taken in `document`.
-async fn prepare_view(page: &Arc<Page>, pin: &Annotation, document: &mut f64) -> PageState {
+async fn prepare_view(page: &Arc<Page>, pin: &Annotation, document: &mut f64, anywhere: bool) -> PageState {
   let Ok(mut state) = read_page_state(page).await else {
     return PageState::default();
   };
   let replaced = (*document - state.document_origin_ms).abs() > 1.0;
   *document = state.document_origin_ms;
-  if replaced && !pin.setup_steps.is_empty() {
-    replay_setup_steps(page, &pin.setup_steps).await;
+  if replaced {
+    Box::pin(redo_steps(page, pin, anywhere)).await;
   }
   if let Some(ref baseline) = pin.baseline
     && ((baseline.scroll_x - state.scroll_x).abs() > 1.0 || (baseline.scroll_y - state.scroll_y).abs() > 1.0)
@@ -1089,13 +1125,76 @@ fn color_distance(a: &str, b: &str) -> Option<f64> {
   )
 }
 
-fn judge_pin(
-  pin: &Annotation,
-  look: Option<PinLook>,
-  state: &PageState,
-  (console, page_errors): (usize, usize),
-) -> PinVerifyResult {
-  let mut result = PinVerifyResult {
+/// Do a flow again in a browser context of its own, so that neither the person's page nor their
+/// session is touched.
+async fn replay_apart(page: &Arc<Page>, flow: &Flow, anywhere: bool) -> Result<FlowReplay> {
+  if !(anywhere || flow.replays_freely()) {
+    return Err(FerriError::unsupported(
+      "the flow reaches beyond this machine and its network, where doing it again could order, send or delete \
+       something, and the person did not allow it",
+    ));
+  }
+  let ground = Ground::prepare(page, flow).await?;
+  let replayed = ground.replay(flow).await;
+  ground.leave().await;
+  replayed
+}
+
+/// The verdict on a flow: it was recorded with the problem in it, so going exactly as recorded
+/// means the problem is still there.
+fn judge_flow(pin: &Annotation, replay: Result<FlowReplay>) -> PinVerifyResult {
+  let mut result = unjudged(pin);
+  let replay = match replay {
+    Ok(replay) => replay,
+    Err(error) => {
+      result.status = PinVerifyStatus::Ambiguous;
+      result
+        .guardrails
+        .issues
+        .push(format!("The flow was not done again: {error}"));
+      return result;
+    },
+  };
+  result.relocated = true;
+  result.changed = Some(replay.first_difference.is_some());
+  result.healthy = replay.new_problems.is_empty();
+  let subject = pin.flow.as_ref().map_or(0, |flow| flow.subject());
+  let issues = &mut result.guardrails.issues;
+  result.status = match replay.first_difference {
+    Some(ref difference) if difference.kind == DifferenceKind::Action => {
+      issues.push(format!(
+        "Step {} could not be done: {}. It was: {}",
+        difference.step, difference.now, difference.recorded
+      ));
+      PinVerifyStatus::Regressed
+    },
+    Some(ref difference) if difference.kind == DifferenceKind::Url && difference.step < subject => {
+      issues.push(format!(
+        "Step {} led to {} instead of {}, before the step the flow is about",
+        difference.step, difference.now, difference.recorded
+      ));
+      PinVerifyStatus::Regressed
+    },
+    _ if !replay.new_problems.is_empty() => {
+      issues.push(format!("New problems: {}", replay.new_problems.join("; ")));
+      PinVerifyStatus::Regressed
+    },
+    None => {
+      issues.push("It still goes exactly as recorded".to_owned());
+      PinVerifyStatus::Unchanged
+    },
+    Some(_) if !replay.same_problems.is_empty() => {
+      issues.push(format!("Still failing: {}", replay.same_problems.join("; ")));
+      PinVerifyStatus::Incomplete
+    },
+    Some(_) => PinVerifyStatus::Verified,
+  };
+  result.replay = Some(replay);
+  result
+}
+
+fn unjudged(pin: &Annotation) -> PinVerifyResult {
+  PinVerifyResult {
     pin_id: pin.id.clone(),
     number: pin.number,
     status: PinVerifyStatus::OtherPage,
@@ -1108,8 +1207,18 @@ fn judge_pin(
     pixel_diff_percent: None,
     edits: Vec::new(),
     related: Vec::new(),
+    replay: None,
     guardrails: GuardrailReport::default(),
-  };
+  }
+}
+
+fn judge_pin(
+  pin: &Annotation,
+  look: Option<PinLook>,
+  state: &PageState,
+  (console, page_errors): (usize, usize),
+) -> PinVerifyResult {
+  let mut result = unjudged(pin);
   let Some(look) = look else {
     result.guardrails.issues.push(format!(
       "Pin was dropped on {}; open that page and verify again",
@@ -1433,60 +1542,16 @@ async fn move_pointer(page: &Arc<Page>, pointer: Pointer) {
   }
 }
 
-async fn replay_setup_steps(page: &Arc<Page>, steps: &[SetupStep]) {
-  let mut replayed_any = false;
-  for step in steps {
-    match step.action.as_str() {
-      "click" => {
-        if let Err(err) = page
-          .locator(&step.selector)
-          .click()
-          .timeout(SETUP_STEP_TIMEOUT_MS)
-          .await
-        {
-          tracing::debug!(
-            target: "ferridriver::annotate::verify",
-            selector = %step.selector,
-            error = %err,
-            "best-effort setup click step failed during verification"
-          );
-        }
-        replayed_any = true;
-      },
-      "hover" => {
-        if let Err(err) = page
-          .locator(&step.selector)
-          .hover()
-          .timeout(SETUP_STEP_TIMEOUT_MS)
-          .await
-        {
-          tracing::debug!(
-            target: "ferridriver::annotate::verify",
-            selector = %step.selector,
-            error = %err,
-            "best-effort setup hover step failed during verification"
-          );
-        }
-        replayed_any = true;
-      },
-      other => {
-        tracing::debug!(
-          target: "ferridriver::annotate::verify",
-          action = other,
-          selector = %step.selector,
-          "ignoring unsupported setup step action during verification"
-        );
-      },
-    }
+/// Bring a new document to where a pin was dropped by doing the steps before it again, where that
+/// may be done without asking.
+async fn redo_steps(page: &Arc<Page>, pin: &Annotation, anywhere: bool) {
+  let Some(ref flow) = pin.flow else { return };
+  if pin.kind == AnnotationKind::Flow || !(anywhere || flow.replays_freely()) {
+    return;
   }
-  if replayed_any {
-    let _ = page
-      .evaluate(
-        WAIT_ONE_FRAME_JS,
-        ferridriver::protocol::SerializedArgument::default(),
-        Some(true),
-      )
-      .await;
+  let kit = super::recording::kit(&flow.id);
+  if let Err(error) = flow::redo(page, flow, &kit.secrets).await {
+    tracing::debug!(target: "ferridriver::annotate::verify", %error, "cannot get back to where the pin was dropped");
   }
 }
 
@@ -2022,7 +2087,7 @@ pub fn generate_graduated_check(batch: &AnnotationBatch, results: &[PinVerifyRes
   );
   let _ = writeln!(bdd, "    Given I navigate to {}", quote_gherkin(&batch.url));
 
-  let mut emitted_setup: Option<&[SetupStep]> = None;
+  let mut done: Option<&[FlowStep]> = None;
 
   for pin in &batch.pins {
     let result = results.iter().find(|r| r.pin_id == pin.id);
@@ -2034,17 +2099,14 @@ pub fn generate_graduated_check(batch: &AnnotationBatch, results: &[PinVerifyRes
     let _ = writeln!(script);
     let _ = writeln!(script, "// Pin #{}: {note_summary}", pin.number);
 
-    if !pin.setup_steps.is_empty() && emitted_setup != Some(pin.setup_steps.as_slice()) {
-      for step in &pin.setup_steps {
-        if step.action == "hover" {
-          let _ = writeln!(script, "await page.locator({}).hover();", quote_js(&step.selector));
-          let _ = writeln!(bdd, "    When I hover over {}", quote_gherkin(&step.selector));
-        } else {
-          let _ = writeln!(script, "await page.locator({}).click();", quote_js(&step.selector));
-          let _ = writeln!(bdd, "    When I click {}", quote_gherkin(&step.selector));
-        }
+    let steps = pin.flow.as_deref().map_or(&[][..], |flow| flow.steps.as_slice());
+    if !steps.is_empty() && done != Some(steps) {
+      let (typescript, gherkin) = (TypeScriptPlainEmitter, GherkinEmitter::new());
+      for step in steps {
+        script.push_str(&typescript.action(&step.action));
+        bdd.push_str(&gherkin.action(&step.action));
       }
-      emitted_setup = Some(pin.setup_steps.as_slice());
+      done = Some(steps);
     }
 
     let Some(locator) = locator else {
@@ -2258,6 +2320,7 @@ fn now_epoch_ms() -> u64 {
 mod tests {
   use super::*;
   use crate::types::{AnnotationBatchState, AnnotationIntent, AnnotationKind};
+  use ferridriver_codegen::{Action, ClickOptions, RecordedAction};
 
   fn sample_batch() -> AnnotationBatch {
     AnnotationBatch {
@@ -2293,11 +2356,22 @@ mod tests {
         source: None,
         css: None,
         causal: None,
-        setup_steps: vec![SetupStep {
-          action: "click".to_string(),
-          selector: "#open-summary".to_string(),
-          label: Some("Open summary".to_string()),
-        }],
+        flow: Some(Box::new(Flow {
+          url: "http://localhost:3000/checkout".to_string(),
+          steps: vec![FlowStep {
+            number: 1,
+            action: RecordedAction::on_first_page(Action::Click {
+              selector: "#open-summary".to_string(),
+              locator: "locator('#open-summary')".to_string(),
+              options: ClickOptions::default(),
+            }),
+            at_ms: 0,
+            note: None,
+            image_uri: None,
+            after: None,
+          }],
+          ..Flow::default()
+        })),
         page_url: None,
         drop_crop_artifact: None,
         before_clean_path: None,
@@ -2412,6 +2486,7 @@ mod tests {
       pixel_diff_percent: Some(8.5),
       edits: Vec::new(),
       related: Vec::new(),
+      replay: None,
       guardrails: GuardrailReport::default(),
     }];
 
@@ -2424,7 +2499,7 @@ mod tests {
     assert!(
       graduated
         .script
-        .contains("await page.locator(\"#open-summary\").click();")
+        .contains("await page.locator('#open-summary').click();")
     );
     assert!(
       graduated
@@ -2570,6 +2645,7 @@ mod tests {
       pixel_diff_percent: None,
       edits: Vec::new(),
       related: Vec::new(),
+      replay: None,
       guardrails: GuardrailReport::default(),
     };
     let check = generate_graduated_check(&batch, &[removed]);
@@ -2695,6 +2771,7 @@ mod tests {
         met: true,
       }],
       related: Vec::new(),
+      replay: None,
       guardrails: GuardrailReport::default(),
     };
     batch.pins[0].target.inner_text = Some("Pay".to_string());

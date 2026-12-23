@@ -614,6 +614,20 @@
   box-shadow: 0 0 0 2px var(--fd-blue-soft);
 }
 
+.fd-status-dot[data-state="recording"] {
+  background: var(--fd-rose);
+  animation: fd-pulse 1.5s ease-in-out infinite;
+}
+
+.fd-btn.fd-btn-record svg {
+  color: var(--fd-rose);
+}
+
+.fd-btn.fd-btn-recording {
+  background: var(--fd-rose-soft);
+  color: var(--fd-rose-text);
+}
+
 .fd-status-dot[data-state="sending"] {
   width: 11px;
   height: 11px;
@@ -1100,6 +1114,191 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+
+/* Recorded steps */
+.fd-flow {
+  position: fixed;
+  pointer-events: auto;
+  width: min(400px, calc(100vw - 16px));
+  max-height: min(560px, calc(100vh - 72px));
+  padding: 0 12px 12px;
+  border-radius: 14px;
+  background: var(--fd-bg-solid);
+  border: 1px solid var(--fd-border-strong);
+  box-shadow: var(--fd-shadow);
+  color: var(--fd-text);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 2147483646;
+}
+
+.fd-flow-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  flex-shrink: 0;
+}
+
+.fd-flow-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.fd-flow-count {
+  flex: 1;
+  color: var(--fd-muted);
+  font-size: 12px;
+}
+
+.fd-flow .fd-textarea {
+  flex-shrink: 0;
+  min-height: 58px;
+}
+
+.fd-flow-proof {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 24px;
+  flex-shrink: 0;
+  padding-left: 2px;
+  color: var(--fd-muted);
+  font-size: 12px;
+}
+
+.fd-flow-proof.fd-hidden {
+  display: none;
+}
+
+.fd-flow-proof[data-state="again"] {
+  color: var(--fd-emerald-text);
+}
+
+.fd-flow-proof[data-state="different"] {
+  color: var(--fd-amber-text);
+}
+
+.fd-flow-steps {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  list-style: none;
+}
+
+.fd-flow-step {
+  position: relative;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.fd-flow-step:hover,
+.fd-flow-step:focus-within {
+  background: var(--fd-surface);
+}
+
+.fd-flow-out .fd-flow-main {
+  opacity: 0.45;
+}
+
+.fd-flow-number {
+  min-width: 16px;
+  color: var(--fd-muted);
+  font-family: var(--fd-mono);
+  font-size: 11px;
+  text-align: right;
+}
+
+.fd-flow-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-wrap: anywhere;
+}
+
+.fd-flow-problem {
+  color: var(--fd-rose-text);
+  font-family: var(--fd-mono);
+  font-size: 11px;
+}
+
+.fd-flow-note {
+  color: var(--fd-amber-text);
+}
+
+/* Over the end of the row, so that nothing moves when they show. */
+.fd-flow-tools {
+  position: absolute;
+  top: 3px;
+  right: 4px;
+  display: flex;
+  gap: 2px;
+  padding-left: 12px;
+  background: linear-gradient(to right, transparent, var(--fd-surface) 12px);
+  opacity: 0;
+}
+
+.fd-flow-step:hover .fd-flow-tools,
+.fd-flow-step:focus-within .fd-flow-tools {
+  opacity: 1;
+}
+
+.fd-flow-tool {
+  height: 22px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--fd-surface-hover);
+  color: var(--fd-text);
+  font: 500 11px var(--fd-font);
+  cursor: pointer;
+}
+
+.fd-flow-tool:focus-visible {
+  outline: 2px solid var(--fd-blue);
+}
+
+.fd-flow-field {
+  width: 100%;
+  padding: 4px 7px;
+  border: 1px solid var(--fd-border-strong);
+  border-radius: 6px;
+  background: var(--fd-bg-solid);
+  color: var(--fd-text);
+  font: 12.5px var(--fd-font);
+  outline: none;
+}
+
+.fd-flow-permit {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+  color: var(--fd-muted);
+  font-size: 12px;
+}
+
+.fd-flow-permit.fd-hidden {
+  display: none;
+}
+
+.fd-flow-foot {
+  display: flex;
+  justify-content: space-between;
+  flex-shrink: 0;
 }
 
 /* Note composer */

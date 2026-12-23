@@ -1350,7 +1350,7 @@ mod tests {
       source: None,
       css: None,
       causal: None,
-      setup_steps: Vec::new(),
+      flow: None,
       page_url: None,
       drop_crop_artifact: None,
       before_clean_path: None,
