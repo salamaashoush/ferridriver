@@ -16,15 +16,10 @@
 
 type GlobalOptions = {
   browserNameForWorkarounds?: string;
-  skipInertCheck?: boolean;
-  skipDialogCheck?: boolean;
 };
 let globalOptions: GlobalOptions = {};
 export function setGlobalOptions(options: GlobalOptions) {
   globalOptions = options;
-}
-export function getGlobalOptions(): GlobalOptions {
-  return globalOptions;
 }
 
 export function isInsideScope(scope: Node, element: Element | undefined): boolean {
@@ -51,12 +46,61 @@ export function parentElementOrShadowHost(element: Element): Element | undefined
     return (element.parentNode as ShadowRoot).host;
 }
 
+// https://html.spec.whatwg.org/multipage/interaction.html#inert-subtrees
+// Inert elements cannot be focused, clicked or otherwise interacted with.
+export function isElementInert(element: Element): boolean {
+  // Inert applies to all flat tree descendants, so we look up the hierarchy.
+  for (let e: Element | undefined = element; e; e = parentElementOrShadowHost(e)) {
+    if (e.hasAttribute('inert'))
+      return true;
+  }
+  return false;
+}
+
 export function enclosingShadowRootOrDocument(element: Element): Document | ShadowRoot | undefined {
   let node: Node = element;
   while (node.parentNode)
     node = node.parentNode;
   if (node.nodeType === 11 /* Node.DOCUMENT_FRAGMENT_NODE */ || node.nodeType === 9 /* Node.DOCUMENT_NODE */)
     return node as Document | ShadowRoot;
+}
+
+const kLabelableTagNames = ['BUTTON', 'INPUT', 'METER', 'OUTPUT', 'PROGRESS', 'SELECT', 'TEXTAREA'];
+
+export function getAssociatedLabels(element: Element): HTMLLabelElement[] {
+  // https://html.spec.whatwg.org/multipage/forms.html#category-label
+  const tagName = elementSafeTagName(element);
+  if (kLabelableTagNames.includes(tagName)) {
+    if (tagName === 'INPUT' && (element as HTMLInputElement).type === 'hidden')
+      return [];
+    if (!cacheLabelsByControl)
+      return [...(element as HTMLInputElement).labels || []];
+  } else if (!tagName.includes('-')) {
+    return [];
+  }
+
+  // Custom elements expose labels only through ElementInternals. Read the association from the labels instead.
+  const root = element.getRootNode() as Document | DocumentFragment | Element;
+  let labelsByControl = cacheLabelsByControl?.get(root);
+  if (!labelsByControl) {
+    labelsByControl = new Map();
+    const allLabels = [...root.querySelectorAll('label')];
+    if (root instanceof HTMLLabelElement)
+      allLabels.unshift(root);
+    for (const label of allLabels) {
+      const control = label.control;
+      if (!control)
+        continue;
+      let labels = labelsByControl.get(control);
+      if (!labels) {
+        labels = [];
+        labelsByControl.set(control, labels);
+      }
+      labels.push(label);
+    }
+    cacheLabelsByControl?.set(root, labelsByControl);
+  }
+  return labelsByControl.get(element) || [];
 }
 
 function enclosingShadowHost(element: Element): Element | undefined {
@@ -102,7 +146,8 @@ function computeElementStyleVisibilityVisible(element: Element, style?: CSSStyle
   // Element.checkVisibility checks for content-visibility and also looks at
   // styles up the flat tree including user-agent ShadowRoots, such as the
   // details element for example.
-  if (typeof Element.prototype.checkVisibility === 'function' && !Element.prototype.checkVisibility.call(element) && !isWebKitListBoxOptionVisible(element, style))
+  // Use the prototype because named form controls can override the method.
+  if (!Element.prototype.checkVisibility.call(element) && !isWebKitListBoxOptionVisible(element, style))
     return false;
   if (style.visibility !== 'visible')
     return false;
@@ -193,6 +238,7 @@ let cacheStyle: Map<Element, CSSStyleDeclaration | undefined> | undefined;
 let cacheStyleBefore: Map<Element, CSSStyleDeclaration | undefined> | undefined;
 let cacheStyleAfter: Map<Element, CSSStyleDeclaration | undefined> | undefined;
 let cacheStyleVisibility: Map<Element, boolean> | undefined;
+let cacheLabelsByControl: Map<Node, Map<Element, HTMLLabelElement[]>> | undefined;
 let cachesCounter = 0;
 
 export function beginDOMCaches() {
@@ -201,6 +247,7 @@ export function beginDOMCaches() {
   cacheStyleBefore ??= new Map();
   cacheStyleAfter ??= new Map();
   cacheStyleVisibility ??= new Map();
+  cacheLabelsByControl ??= new Map();
 }
 
 export function endDOMCaches() {
@@ -209,5 +256,6 @@ export function endDOMCaches() {
     cacheStyleBefore = undefined;
     cacheStyleAfter = undefined;
     cacheStyleVisibility = undefined;
+    cacheLabelsByControl = undefined;
   }
 }

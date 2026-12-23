@@ -89,7 +89,7 @@ pub const UTILITY_EVAL_WRAPPER: &str = "function(isFn, retVal, expr, count, seri
     if (!fd) throw new Error('ferridriver: selector engine missing');\
     const parsed = count > 0 ? JSON.parse(serializedArgs) : [];\
     const us = fd.__us || (fd.__us = fd.newUtilityScript());\
-    const result = us.evaluate(isFn, retVal, expr, count, ...parsed, ...handles);\
+    const result = us.evaluate(isFn, retVal, expr, parsed, handles);\
     if (result && typeof result.then === 'function') {\
       return result.then(r => {\
         if (retVal) {\

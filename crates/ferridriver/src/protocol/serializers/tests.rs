@@ -145,17 +145,17 @@ fn typed_array_bytes_per_element_matches_js() {
 // ── Collections ──────────────────────────────────────────────────────────
 
 #[test]
-fn serializes_array_with_id() {
+fn serializes_an_array_behind_its_tag() {
   let wire = serde_json::to_value(SerializedValue::array(
     1,
     vec![SerializedValue::Number(1.0), SerializedValue::Number(2.0)],
   ))
   .unwrap();
-  assert_eq!(wire, json!({"a": [1.0, 2.0], "id": 1}));
+  assert_eq!(wire, json!(["a", 1.0, 2.0]));
 }
 
 #[test]
-fn serializes_object_with_id_preserves_order() {
+fn serializes_an_object_as_keys_and_values_in_order() {
   let wire = serde_json::to_value(SerializedValue::object(
     2,
     vec![
@@ -170,21 +170,14 @@ fn serializes_object_with_id_preserves_order() {
     ],
   ))
   .unwrap();
-  assert_eq!(
-    wire,
-    json!({"o": [{"k": "first", "v": 1.0}, {"k": "second", "v": "two"}], "id": 2})
-  );
+  assert_eq!(wire, json!(["o", "first", 1.0, "second", "two"]));
 }
 
 #[test]
-fn serializes_handle_and_reference() {
+fn serializes_a_handle() {
   assert_eq!(
     serde_json::to_value(SerializedValue::handle(3)).unwrap(),
     json!({"h": 3})
-  );
-  assert_eq!(
-    serde_json::to_value(SerializedValue::reference(5)).unwrap(),
-    json!({"ref": 5})
   );
 }
 
@@ -220,7 +213,7 @@ fn deserializes_numbers_from_wire_text_exactly() {
     let decoded = serde_json::from_str::<SerializedValue>(text).unwrap();
     assert_eq!(decoded.as_number().map(f64::to_bits), Some(exact(text)), "{text}");
   }
-  let wire = format!("{{\"a\":[{}],\"id\":1}}", texts.join(","));
+  let wire = format!("[\"a\",{}]", texts.join(","));
   let SerializedValue::Array { items, .. } = serde_json::from_str::<SerializedValue>(&wire).unwrap() else {
     panic!("{wire} decodes as an array");
   };
@@ -281,18 +274,18 @@ fn deserializes_rich_tagged_forms() {
 }
 
 #[test]
-fn deserializes_array_and_object_with_id() {
+fn deserializes_an_array_and_an_object() {
   assert_eq!(
-    serde_json::from_value::<SerializedValue>(json!({"a": [1, 2], "id": 1})).unwrap(),
+    serde_json::from_value::<SerializedValue>(json!(["a", 1, 2])).unwrap(),
     SerializedValue::Array {
       id: 1,
       items: vec![SerializedValue::Number(1.0), SerializedValue::Number(2.0)],
     }
   );
   assert_eq!(
-    serde_json::from_value::<SerializedValue>(json!({"o": [{"k": "x", "v": true}], "id": 2})).unwrap(),
+    serde_json::from_value::<SerializedValue>(json!(["o", "x", true])).unwrap(),
     SerializedValue::Object {
-      id: 2,
+      id: 1,
       entries: vec![PropertyEntry {
         k: "x".into(),
         v: SerializedValue::Bool(true),
@@ -346,29 +339,52 @@ fn rejects_empty_tagged_object() {
 }
 
 #[test]
-fn deserializes_id_before_collection_and_rejects_missing_id() {
-  let from_str = serde_json::from_str::<SerializedValue>(r#"{"id":7,"a":[1,{"id":8,"o":[{"k":"x","v":"ok"}]}]}"#)
-    .expect("id before collection");
-  assert_eq!(
-    from_str,
-    SerializedValue::Array {
-      id: 7,
-      items: vec![
-        SerializedValue::Number(1.0),
-        SerializedValue::Object {
-          id: 8,
-          entries: vec![PropertyEntry {
-            k: "x".into(),
-            v: SerializedValue::Str("ok".into()),
-          }],
-        },
-      ],
-    }
+fn numbers_collections_in_the_order_they_are_read() {
+  let read: SerializedValue =
+    serde_json::from_str(r#"["a",["o","x",["a"]],["a",{"ref":2}],{"ref":1}]"#).expect("a tagged array");
+  let SerializedValue::Array { id: 1, items } = &read else {
+    panic!("the outermost collection is the first: {read:?}");
+  };
+  let [
+    SerializedValue::Object { id: 2, entries },
+    SerializedValue::Array { id: 4, items: last },
+    SerializedValue::Reference(1),
+  ] = items.as_slice()
+  else {
+    panic!("unexpected items: {items:?}");
+  };
+  assert!(matches!(entries[0].v, SerializedValue::Array { id: 3, .. }));
+  assert_eq!(last, &[SerializedValue::Reference(2)]);
+}
+
+#[test]
+fn a_reference_is_written_as_its_collections_position() {
+  let shared = SerializedValue::array(70, vec![]);
+  let value = SerializedValue::array(
+    9,
+    vec![shared, SerializedValue::reference(70), SerializedValue::reference(9)],
   );
-  let err = serde_json::from_str::<SerializedValue>(r#"{"a":[1,2]}"#).unwrap_err();
-  assert!(err.to_string().contains("must be paired with numeric id"), "{err}");
-  let err = serde_json::from_str::<SerializedValue>(r#"{"id":1}"#).unwrap_err();
-  assert!(err.to_string().contains("no recognised tag"), "{err}");
+  assert_eq!(
+    serde_json::to_value(&value).unwrap(),
+    json!(["a", ["a"], {"ref": 2}, {"ref": 1}])
+  );
+}
+
+#[test]
+fn a_reference_to_nothing_is_an_error() {
+  assert!(serde_json::to_value(SerializedValue::array(1, vec![SerializedValue::reference(2)])).is_err());
+}
+
+#[test]
+fn rejects_malformed_tagged_arrays() {
+  for (wire, reason) in [
+    ("[]", "without a tag"),
+    (r#"["q"]"#, "unknown array tag"),
+    (r#"["o","k"]"#, "has no value"),
+  ] {
+    let error = serde_json::from_str::<SerializedValue>(wire).unwrap_err();
+    assert!(error.to_string().contains(reason), "{wire}: {error}");
+  }
 }
 
 // ── Round-trip ──────────────────────────────────────────────────────────
@@ -396,14 +412,13 @@ fn roundtrips_every_variant_via_serde() {
     SerializedValue::array_buffer(vec![0x01, 0x02]),
     SerializedValue::array(1, vec![SerializedValue::Number(1.0)]),
     SerializedValue::object(
-      2,
+      1,
       vec![PropertyEntry {
         k: "x".into(),
-        v: SerializedValue::Bool(true),
+        v: SerializedValue::reference(1),
       }],
     ),
     SerializedValue::handle(0),
-    SerializedValue::reference(1),
   ];
   for v in values {
     let wire = serde_json::to_string(&v).unwrap();
@@ -555,7 +570,7 @@ fn serialized_argument_carries_handle_list() {
   assert_eq!(
     wire,
     json!({
-      "value": {"a": [{"h": 0}, {"h": 1}], "id": 1},
+      "value": ["a", {"h": 0}, {"h": 1}],
       "handles": [
         {"Cdp": {"object_id": "obj-1", "session_id": "session-sashoush"}},
         {"Bidi": {"shared_id": "shared-1", "handle": null}}
@@ -586,7 +601,7 @@ fn parity_array_of_mixed_primitives() {
   );
   assert_eq!(
     serde_json::to_value(&v).unwrap(),
-    json!({"a": [1.0, true, "x", {"v": "null"}, {"v": "NaN"}], "id": 1})
+    json!(["a", 1.0, true, "x", {"v": "null"}, {"v": "NaN"}])
   );
 }
 
@@ -613,12 +628,6 @@ fn parity_nested_object_with_handle_refs() {
   );
   assert_eq!(
     serde_json::to_value(&v).unwrap(),
-    json!({
-      "o": [
-        {"k": "el", "v": {"h": 0}},
-        {"k": "meta", "v": {"o": [{"k": "count", "v": 3.0}], "id": 2}}
-      ],
-      "id": 1
-    })
+    json!(["o", "el", {"h": 0}, "meta", ["o", "count", 3.0]])
   );
 }

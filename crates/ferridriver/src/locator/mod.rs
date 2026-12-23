@@ -269,6 +269,7 @@ macro_rules! retry_resolve {
 #[derive(Debug, Clone)]
 pub struct AriaSnapshotMatch {
   pub matches: bool,
+  /// Empty unless the outcome fails the assertion.
   pub received: String,
   /// The live tree rendered with its text as patterns: what a newly
   /// generated baseline file holds.

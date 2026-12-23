@@ -529,6 +529,42 @@ pub(super) struct AriaRaw {
   iframe_refs: Vec<Option<String>>,
   #[serde(default, rename = "iframeDepths")]
   iframe_depths: rustc_hash::FxHashMap<String, i32>,
+  #[serde(default, rename = "baseURI")]
+  base_uri: String,
+}
+
+/// A child frame's merged tree, and what its links are relative to.
+struct AriaChild {
+  json: Vec<serde_json::Value>,
+  base_uri: String,
+}
+
+/// Where `frame`'s content starts in the main frame's viewport, as the
+/// JavaScript point its boxes are shifted by.
+pub(super) async fn aria_frame_offset(frame: &crate::frame::Frame, boxes: Option<bool>) -> Result<serde_json::Value> {
+  let origin = || serde_json::json!({ "x": 0, "y": 0 });
+  if boxes != Some(true) || frame.is_main_frame() {
+    return Ok(origin());
+  }
+  let owner = frame.frame_element().await?;
+  let Some(bounds) = owner.bounding_box().await? else {
+    return Ok(origin());
+  };
+  let inset = owner
+    .as_js_handle()
+    .evaluate(
+      "iframe => window.__fd.iframeContentOffset(iframe)",
+      crate::protocol::SerializedArgument::default(),
+      Some(true),
+    )
+    .await?;
+  let inset = |axis: usize| {
+    inset
+      .as_array()
+      .and_then(|sides| sides.get(axis)?.as_number())
+      .unwrap_or(0.0)
+  };
+  Ok(serde_json::json!({ "x": bounds.x + inset(0), "y": bounds.y + inset(1) }))
 }
 
 /// Build the `AriaTreeOptions` JSON for the injected call. The ref
@@ -579,12 +615,13 @@ pub(super) fn aria_merge_frame(
       .collect();
     let mut children = rustc_hash::FxHashMap::with_capacity_and_hasher(rendered.len(), rustc_hash::FxBuildHasher);
     for refv in &rendered {
-      let child = aria_child_snapshot(&frame, refv, &mode, depth, boxes, &raw.iframe_depths, &seq).await?;
-      children.insert(refv.clone(), child);
+      if let Some(child) = aria_child_snapshot(&frame, refv, &mode, depth, boxes, &raw.iframe_depths, &seq).await? {
+        children.insert(refv.clone(), child);
+      }
     }
     let mut json = raw.json;
     for node in &mut json {
-      merge_iframe_children(node, &mut children, &ref_prefix);
+      merge_iframe_children(node, &mut children, &ref_prefix, mode == "ai");
     }
     Ok(json)
   })
@@ -596,8 +633,9 @@ pub(super) fn aria_merge_frame(
 /// applied here. A child tree arrives with its own prefix already.
 fn merge_iframe_children(
   node: &mut serde_json::Value,
-  children: &mut rustc_hash::FxHashMap<String, Vec<serde_json::Value>>,
+  children: &mut rustc_hash::FxHashMap<String, AriaChild>,
   ref_prefix: &str,
+  with_base_uri: bool,
 ) {
   let Some(object) = node.as_object_mut() else {
     return;
@@ -614,14 +652,20 @@ fn merge_iframe_children(
   if object.get("role").and_then(serde_json::Value::as_str) == Some("iframe")
     && let Some(own_ref) = own_ref
   {
-    if let Some(child) = children.remove(&own_ref).filter(|c| !c.is_empty()) {
-      object.insert("children".into(), serde_json::Value::Array(child));
+    if let Some(child) = children.remove(&own_ref) {
+      if with_base_uri {
+        object.insert("baseURI".into(), serde_json::Value::String(child.base_uri));
+      }
+      if !child.json.is_empty() {
+        object.remove("text");
+        object.insert("children".into(), serde_json::Value::Array(child.json));
+      }
     }
     return;
   }
   if let Some(serde_json::Value::Array(kids)) = object.get_mut("children") {
     for kid in kids {
-      merge_iframe_children(kid, children, ref_prefix);
+      merge_iframe_children(kid, children, ref_prefix, with_base_uri);
     }
   }
 }
@@ -643,7 +687,7 @@ pub(super) async fn render_aria_snapshot(frame: &crate::frame::Frame, json: &[se
 
 /// Resolve one child iframe (`refv`) into its content frame, snapshot
 /// its `<body>`, and recurse. A missing element or unresolvable content
-/// frame yields an empty tree, and the parent keeps its bare `iframe`
+/// frame yields none, and the parent keeps its bare `iframe`
 /// node, as Playwright's does.
 async fn aria_child_snapshot(
   frame: &crate::frame::Frame,
@@ -653,7 +697,7 @@ async fn aria_child_snapshot(
   boxes: Option<bool>,
   depths: &rustc_hash::FxHashMap<String, i32>,
   seq: &Arc<std::sync::atomic::AtomicU32>,
-) -> Result<Vec<serde_json::Value>> {
+) -> Result<Option<AriaChild>> {
   // Tag the iframe in JS, then re-resolve it through the normal
   // selector + content-frame path (the same one `frameLocator` uses).
   // Passing a utility-eval JSHandle straight into `content_frame()`
@@ -669,17 +713,17 @@ async fn aria_child_snapshot(
     crate::protocol::SerializedValue::Bool(true)
   );
   if !marked {
-    return Ok(Vec::new());
+    return Ok(None);
   }
   let page = frame.page_arc();
   let frame_id: Option<&str> = if frame.is_main_frame() { None } else { Some(frame.id()) };
   let sel = format!("[{ARIA_FRAME_ATTR}=\"{refv}\"]");
   let Ok(iframe_node) = selectors::query_one(page.inner(), &sel, false, frame_id).await else {
-    return Ok(Vec::new());
+    return Ok(None);
   };
   let iframe_handle = crate::element_handle::ElementHandle::from_any_element(Arc::clone(page), iframe_node).await?;
   let Some(child_frame) = iframe_handle.content_frame().await? else {
-    return Ok(Vec::new());
+    return Ok(None);
   };
 
   // Playwright: `childDepth = options.depth ? depth - iframeDepth - 1
@@ -695,6 +739,7 @@ async fn aria_child_snapshot(
   let n = seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
   let prefix = format!("f{n}");
   let copts = aria_opts_json(mode, child_depth, boxes);
+  let offset = aria_frame_offset(&child_frame, boxes).await?;
   let child_frame_id = (!child_frame.is_main_frame()).then(|| child_frame.id().to_string());
   selectors::ensure_aria_support(child_frame.page_arc().inner(), child_frame_id.as_deref()).await?;
   let body_js = format!(
@@ -707,7 +752,7 @@ async fn aria_child_snapshot(
           observer.observe(document, {{ childList: true, subtree: true }});
         }});
       }}
-      return JSON.stringify(window.__fd.ariaSnapshotFrame(document.body, {copts}));
+      return JSON.stringify(window.__fd.ariaSnapshotFrame(document.body, {copts}, {offset}));
     }}"
   );
   let raw_s = child_frame
@@ -716,10 +761,11 @@ async fn aria_child_snapshot(
     .as_str()
     .map_or_default(std::string::ToString::to_string);
   if raw_s.is_empty() {
-    return Ok(Vec::new());
+    return Ok(None);
   }
   let child_raw = parse_aria_raw(&raw_s)?;
-  aria_merge_frame(
+  let base_uri = child_raw.base_uri.clone();
+  let json = aria_merge_frame(
     child_frame,
     child_raw,
     mode.to_string(),
@@ -728,7 +774,8 @@ async fn aria_child_snapshot(
     prefix,
     Arc::clone(seq),
   )
-  .await
+  .await?;
+  Ok(Some(AriaChild { json, base_uri }))
 }
 
 #[cfg(test)]

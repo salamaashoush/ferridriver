@@ -345,7 +345,7 @@ async fn match_aria_snapshot_impl(
         // intervening depth are fine. A hand-rolled line-subsequence
         // comparison rejected every partial template.
         let result = locator
-          .match_aria_snapshot(&expected_yaml)
+          .match_aria_snapshot(&expected_yaml, is_not)
           .await
           .map_err(|e| MatchError::new(expected_yaml.clone(), e.to_string()))?;
         if result.matches == is_not {

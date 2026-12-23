@@ -292,10 +292,10 @@ impl ContextRef {
         self.write_cookies_raw(cookies).await?;
       }
       for origin in &emptied {
-        page.restore_origin_storage(origin, None).await?;
+        page.restore_origin_storage(origin, None, reset).await?;
       }
       for (origin, entry) in &entries {
-        page.restore_origin_storage(origin, Some(entry)).await?;
+        page.restore_origin_storage(origin, Some(entry), reset).await?;
       }
       Ok::<(), crate::error::FerriError>(())
     }

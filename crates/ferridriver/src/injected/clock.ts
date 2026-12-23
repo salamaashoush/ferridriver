@@ -45,6 +45,8 @@ interface Embedder {
   performanceNow(): EmbedderTicks;
   setTimeout(task: () => void, timeout?: number): () => void;
   setInterval(task: () => void, delay: number): () => void;
+  postTask(task: () => void): void;
+  reportError(error: unknown): void;
 }
 
 type Ticks = number & { readonly __brand: 'Ticks' };
@@ -247,9 +249,10 @@ export class ClockController {
         if (this._currentRealTimeTimer !== realTimeTimer)
           return;
         this._syncRealTime();
-        // eslint-disable-next-line no-console
-        realTimeTimer.promise = this._runTo(this._now.ticks).catch(e => console.error(e));
+        realTimeTimer.promise = this._runTo(this._now.ticks).catch(() => {});
         void realTimeTimer.promise.then(() => {
+          if (this._currentRealTimeTimer !== realTimeTimer)
+            return;
           this._currentRealTimeTimer = undefined;
           if (this._realTime)
             this._updateRealTimeTimer();
@@ -281,7 +284,7 @@ export class ClockController {
   async fastForward(ticks: number) {
     this._replayLogOnce();
     await this._runWithDisabledRealTimeSync(async () => {
-      await this._innerFastForwardTo(shiftTicks(this._now.ticks, ticks | 0));
+      await this._innerFastForwardTo(shiftTicks(this._now.ticks, Math.trunc(ticks)));
     });
   }
 
@@ -350,7 +353,7 @@ export class ClockController {
     this._advanceNow(timer.callAt);
 
     if (timer.type === TimerType.Interval)
-      timer.callAt = shiftTicks(timer.callAt, timer.delay);
+      timer.callAt = shiftTicks(timer.callAt, timer.delay || 1);
     else
       this._timers.delete(timer.id);
     return timer;
@@ -372,9 +375,10 @@ export class ClockController {
           // eslint-disable-next-line no-restricted-globals
           (() => { globalThis.eval(timer.func); })();
         } catch (e) {
+          this._embedder.reportError(e);
           error = e;
         }
-        await new Promise<void>(f => this._embedder.setTimeout(f));
+        await new Promise<void>(f => this._embedder.postTask(f));
         return { timerFound: true, error };
       }
 
@@ -388,9 +392,10 @@ export class ClockController {
       try {
         timer.func.apply(null, args);
       } catch (e) {
+        this._embedder.reportError(e);
         error = e;
       }
-      await new Promise<void>(f => this._embedder.setTimeout(f));
+      await new Promise<void>(f => this._embedder.postTask(f));
       return { timerFound: true, error };
     } finally {
       this._duringTick = false;
@@ -476,6 +481,10 @@ export class ClockController {
       this._innerResume();
     } else {
       this._realTime = undefined;
+      if (!this._currentRealTimeTimer?.promise) {
+        this._currentRealTimeTimer?.cancel();
+        this._currentRealTimeTimer = undefined;
+      }
     }
 
     this._log.length = 0;
@@ -561,22 +570,32 @@ function createIntl(clock: ClockController, NativeIntl: Builtins['Intl']): Built
   for (const key of Object.getOwnPropertyNames(NativeIntl) as (keyof Builtins['Intl'])[])
     ClockIntl[key] = NativeIntl[key];
 
+  // Formatters are native instances with a prototype that has the same own members as
+  // the native one, except that format() and formatToParts() default to the clock time.
+  const nativePrototype = NativeIntl.DateTimeFormat.prototype;
+  const nativeFormat = Object.getOwnPropertyDescriptor(nativePrototype, 'format')!.get!;
+  const nativeFormatToParts = nativePrototype.formatToParts;
   ClockIntl.DateTimeFormat = function(...args: any[]) {
-    const realFormatter = new NativeIntl.DateTimeFormat(...args);
-    const formatter: Intl.DateTimeFormat = {
-      formatRange: realFormatter.formatRange.bind(realFormatter),
-      formatRangeToParts: realFormatter.formatRangeToParts.bind(realFormatter),
-      resolvedOptions: realFormatter.resolvedOptions.bind(realFormatter),
-      format: date => realFormatter.format(date || clock.now()),
-      formatToParts: date => realFormatter.formatToParts(date || clock.now()),
-    };
-
-    return formatter;
+    return Reflect.construct(NativeIntl.DateTimeFormat, args, new.target ?? ClockIntl.DateTimeFormat);
   };
-
-  ClockIntl.DateTimeFormat.prototype = Object.create(
-      NativeIntl.DateTimeFormat.prototype,
-  );
+  ClockIntl.DateTimeFormat.prototype = Object.create(nativePrototype, {
+    ...Object.getOwnPropertyDescriptors(nativePrototype),
+    constructor: { value: ClockIntl.DateTimeFormat, writable: true, configurable: true },
+    format: {
+      get(this: Intl.DateTimeFormat) {
+        const format = nativeFormat.call(this);
+        return (date?: Date | number) => format(date === undefined ? clock.now() : date);
+      },
+      configurable: true,
+    },
+    formatToParts: {
+      value(this: Intl.DateTimeFormat, date?: Date | number) {
+        return nativeFormatToParts.call(this, date === undefined ? clock.now() : date);
+      },
+      writable: true,
+      configurable: true,
+    },
+  });
 
   ClockIntl.DateTimeFormat.supportedLocalesOf =
     NativeIntl.DateTimeFormat.supportedLocalesOf;
@@ -761,31 +780,22 @@ function fakePerformance(clock: ClockController, performance: Builtins['performa
   const result: any = {
     now: () => clock.performanceNow(),
   };
-  Object.defineProperty(result, 'timeOrigin', {
-    get: () => clock._now.origin || 0,
-    enumerable: true,
-    configurable: true,
-  });
-  for (let proto = Object.getPrototypeOf(performance); proto && proto !== Object.prototype; proto = Object.getPrototypeOf(proto)) {
-    for (const key of Object.keys(proto)) {
-      if (key in result)
-        continue;
-      if (key === 'getEntries' || key === 'getEntriesByName' || key === 'getEntriesByType')
-        result[key] = () => [];
-      else if (key === 'mark')
-        result[key] = (name: string) => new FakePerformanceEntry(name, 'mark', 0, 0);
-      else if (key === 'measure')
-        result[key] = (name: string) => new FakePerformanceEntry(name, 'measure', 0, 50);
-      else if (key === 'addEventListener' || key === 'removeEventListener' || key === 'dispatchEvent')
-        result[key] = (...args: any[]) => (performance as any)[key](...args);
-      else
-        result[key] = () => {};
-    }
+  result.__defineGetter__('timeOrigin', () => clock._now.origin || 0);
+  // eslint-disable-next-line no-proto
+  for (const key of Object.keys((performance as any).__proto__)) {
+    if (key === 'now' || key === 'timeOrigin')
+      continue;
+    if (key === 'getEntries' || key === 'getEntriesByName' || key === 'getEntriesByType')
+      result[key] = () => [];
+    else if (key === 'mark')
+      result[key] = (name: string) => new FakePerformanceEntry(name, 'mark', 0, 0);
+    else if (key === 'measure')
+      result[key] = (name: string) => new FakePerformanceEntry(name, 'measure', 0, 50);
+    else
+      result[key] = () => {};
   }
-  for (const key of ['addEventListener', 'removeEventListener', 'dispatchEvent'] as const) {
-    if (!(key in result) && typeof (performance as any)[key] === 'function')
-      result[key] = (...args: any[]) => (performance as any)[key](...args);
-  }
+  for (const key of ['addEventListener', 'removeEventListener', 'dispatchEvent'] as const)
+    result[key] = performance[key].bind(performance);
   return result;
 }
 
@@ -811,7 +821,12 @@ function fakeAbortSignal(clock: ClockController, abortSignal: Builtins['AbortSig
 
 export function createClock(globalObject: WindowOrWorkerGlobalScope, config: InstallConfig = {}): { clock: ClockController, api: Builtins, originals: Builtins } {
   const originals = platformOriginals(globalObject);
+  // Nested setTimeout(fn, 0) is clamped to 4ms, which adds up when many timers
+  // are due. A MessageChannel task is not clamped, so yield through one instead.
+  const tasks: (() => void)[] = [];
+  let channel: MessageChannel | undefined;
   const embedder: Embedder = {
+    reportError: globalObject.reportError ? globalObject.reportError.bind(globalObject) : () => {},
     dateNow: () => originals.raw.Date.now(),
     performanceNow: () => Math.ceil(originals.raw.performance!.now()) as EmbedderTicks,
     setTimeout: (task: () => void, timeout?: number) => {
@@ -821,6 +836,14 @@ export function createClock(globalObject: WindowOrWorkerGlobalScope, config: Ins
     setInterval: (task: () => void, delay: number) => {
       const intervalId = originals.bound.setInterval(task, delay);
       return () => originals.bound.clearInterval(intervalId);
+    },
+    postTask: (task: () => void) => {
+      if (!channel) {
+        channel = new (globalObject as any).MessageChannel() as MessageChannel;
+        channel.port1.onmessage = () => tasks.shift()!();
+      }
+      tasks.push(task);
+      channel.port2.postMessage(undefined);
     },
   };
 

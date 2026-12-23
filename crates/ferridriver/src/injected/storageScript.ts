@@ -15,7 +15,8 @@
  */
 
 import { kCoverageStashPrefix } from '@isomorphic/istanbulCoverage';
-import { parseEvaluationResultValue, serializeAsCallArgument, typedArrayToBase64 } from '@isomorphic/utilityScriptSerializers';
+import { typedArrayKind, webBase64 } from '@isomorphic/typedArrays';
+import { parseEvaluationResultValue, serializeAsCallArgument } from '@isomorphic/utilityScriptSerializers';
 
 import type { IndexedDBDatabase, OPFSEntry, OriginStorage, SetOriginStorage } from '@protocol/structs';
 
@@ -53,6 +54,9 @@ export class StorageScript {
   }
 
   private _isPlainObject(v: any) {
+    // Firefox Xray wrappers show Float16Array, BigInt64Array and BigUint64Array as plain objects.
+    if (typedArrayKind(v))
+      return false;
     const ctor = v?.constructor;
     if (this._isFirefox) {
       const constructorImpl = ctor?.toString() as string | undefined;
@@ -69,7 +73,7 @@ export class StorageScript {
         this._isPlainObject(v)
         || Array.isArray(v)
         || typeof v === 'string'
-        || typeof v === 'number'
+        || (typeof v === 'number' && Number.isFinite(v))
         || typeof v === 'boolean'
         || Object.is(v, null)
       );
@@ -105,7 +109,7 @@ export class StorageScript {
 
           if (objectStore.keyPath === null) {
             const { encoded, trivial } = this._trySerialize(key);
-            if (trivial)
+            if (encoded === undefined)
               record.key = trivial;
             else
               record.keyEncoded = encoded;
@@ -113,7 +117,7 @@ export class StorageScript {
 
           const value = await this._idbRequestToPromise(objectStore.get(key));
           const { encoded, trivial } = this._trySerialize(value);
-          if (trivial)
+          if (encoded === undefined)
             record.value = trivial;
           else
             record.valueEncoded = encoded;
@@ -162,7 +166,7 @@ export class StorageScript {
         if (handle.kind === 'directory')
           return [{ path, type: 'directory' }, ...await collect(handle as FileSystemDirectoryHandle, path)];
         const file = await (handle as FileSystemFileHandle).getFile();
-        const base64 = typedArrayToBase64(new Uint8Array(await file.arrayBuffer()));
+        const base64 = webBase64.encode(new Uint8Array(await file.arrayBuffer()));
         return [{ path, type: 'file', base64 }];
       }));
       return results.flat();
@@ -213,10 +217,11 @@ export class StorageScript {
       await Promise.all(dbInfo.stores.map(async store => {
         const objectStore = transaction.objectStore(store.name);
         await Promise.all(store.records.map(async record => {
-          const value = record.value ?? parseEvaluationResultValue(record.valueEncoded);
-          const key = record.key ?? parseEvaluationResultValue(record.keyEncoded);
           await this._idbRequestToPromise(
-              key !== undefined ? objectStore.add(value, key) : objectStore.add(value)
+              objectStore.add(
+                  'value' in record ? record.value : parseEvaluationResultValue(record.valueEncoded),
+                  'key' in record ? record.key : parseEvaluationResultValue(record.keyEncoded),
+              )
           );
         }));
       }));
@@ -272,39 +277,46 @@ export class StorageScript {
     return response.blob();
   }
 
-  async restore(originState: SetOriginStorage | undefined) {
-    // Clean Service Workers.
-    const registrations = this._global.navigator.serviceWorker ? await this._global.navigator.serviceWorker.getRegistrations() : [];
-    await Promise.all(registrations.map(async r => {
-      // Heuristic for service workers that stalled during main script fetch or importScripts:
-      // Waiting for them to finish unregistering takes ages so we do not await.
-      // However, they will unregister immediately after fetch finishes and should not affect next page load.
-      // Unfortunately, loading next page in Chromium still takes 5 seconds waiting for
-      // some operation on this bogus service worker to finish.
-      if (!r.installing && !r.waiting && !r.active)
-        r.unregister().catch(() => {});
-      else
-        await r.unregister().catch(() => {});
-    }));
+  async restore(originState: SetOriginStorage | undefined, clearExisting: boolean) {
+    if (clearExisting) {
+      // Clean Service Workers.
+      const registrations = this._global.navigator.serviceWorker ? await this._global.navigator.serviceWorker.getRegistrations() : [];
+      await Promise.all(registrations.map(async r => {
+        // Heuristic for service workers that stalled during main script fetch or importScripts:
+        // Waiting for them to finish unregistering takes ages so we do not await.
+        // However, they will unregister immediately after fetch finishes and should not affect next page load.
+        // Unfortunately, loading next page in Chromium still takes 5 seconds waiting for
+        // some operation on this bogus service worker to finish.
+        if (!r.installing && !r.waiting && !r.active)
+          r.unregister().catch(() => {});
+        else
+          await r.unregister().catch(() => {});
+      }));
+    }
 
     try {
-      for (const db of await this._global.indexedDB.databases?.() || []) {
-        // Do not wait for the callback - it is called on timer in Chromium (slow).
-        if (db.name)
-          this._global.indexedDB.deleteDatabase(db.name!);
+      if (clearExisting) {
+        for (const db of await this._global.indexedDB.databases?.() || []) {
+          // Do not wait for the callback - it is called on timer in Chromium (slow).
+          if (db.name)
+            this._global.indexedDB.deleteDatabase(db.name!);
+        }
       }
       await Promise.all((originState?.indexedDB ?? []).map(dbInfo => this._restoreDB(dbInfo)));
     } catch (e) {
       throw new Error('Unable to restore IndexedDB: ' + e.message);
     }
 
-    this._global.sessionStorage.clear();
-    this._global.localStorage.clear();
+    if (clearExisting) {
+      this._global.sessionStorage.clear();
+      this._global.localStorage.clear();
+    }
     for (const { name, value } of (originState?.localStorage || []))
       this._global.localStorage.setItem(name, value);
 
     try {
-      await this._restoreOPFS(originState);
+      if (originState?.opfs !== undefined)
+        await this._restoreOPFS(originState);
     } catch (e) {
       throw new Error('Unable to restore OPFS: ' + e.message);
     }

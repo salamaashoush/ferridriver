@@ -1294,9 +1294,10 @@ if (!(window.__fd instanceof Object)) {
     // parse is not here — it needs the `yaml` library, so it lives in the
     // on-demand `aria-support` bundle exactly like Playwright keeps it
     // out of the injected script.
-    matchAriaTemplate: (node: Element, template: any) => {
-      const result = (window as any).__fdAria.matchesExpectAriaTemplate(node, template);
-      return { matches: result.matches.length > 0, received: result.received.raw, regex: result.received.regex };
+    // The tree comes along only when the outcome fails the assertion.
+    matchAriaTemplate: (node: Element, template: any, isNot: boolean) => {
+      const { matches, received } = (window as any).__fdAria.matchesExpectAriaTemplate(node, template, isNot);
+      return { matches, received: received?.raw, regex: received?.regex };
     },
     ariaSnapshot: (node: Node, options?: { mode?: 'ai' | 'default'; depth?: number }) =>
       getInjected().ariaSnapshot(node, { mode: options?.mode || 'default', depth: options?.depth }),
@@ -1307,13 +1308,17 @@ if (!(window.__fd instanceof Object)) {
     ariaSnapshotFrame: (
       node: Node,
       options?: { mode?: 'ai' | 'default'; depth?: number; boxes?: boolean },
+      frameOffset?: { x: number; y: number },
     ) => {
-      const { json, iframeRefs, iframeDepths } = getInjected().ariaSnapshotJSON(node, {
+      return getInjected().ariaSnapshotJSON(node, {
         mode: options?.mode || 'default',
         depth: options?.depth,
         boxes: options?.boxes,
-      });
-      return { json, iframeRefs, iframeDepths };
+      }, frameOffset);
+    },
+    iframeContentOffset: (iframe: Element) => {
+      const { left, top } = getInjected().getIFrameContentOffset(iframe);
+      return [left, top];
     },
     renderAriaSnapshot: (json: any) => (window as any).__fdAria.renderAriaSnapshotAsYaml(json),
     // Tag the iframe/frame element that the renderer assigned `ref` to
@@ -1345,7 +1350,7 @@ if (!(window.__fd instanceof Object)) {
     // handle as the receiver. The function body is
     //   `(utilityScript, ...args) => utilityScript.evaluate(...args)`
     // and `utilityScript.evaluate(isFunction, returnByValue, expression,
-    // argCount, ...argsAndHandles)` reconstructs each serialized arg via
+    // args, handles)` reconstructs each serialized arg via
     // `parseEvaluationResultValue`, invokes the user function, and
     // serializes the result back with `serializeAsCallArgument`.
     UtilityScript,

@@ -170,5 +170,5 @@ test('page.ariaSnapshot renders the same tree as YAML', async ({ page }) => {
   await page.setContent(`<h1>Hello</h1><iframe srcdoc="<button>In frame</button>"></iframe>`);
   expect(await page.ariaSnapshot()).toBe('- heading "Hello" [level=1]\n- iframe');
   const ai = await page.ariaSnapshot({ mode: 'ai' });
-  expect(ai).toMatch(/- iframe \[ref=e\d+\]:\n\s+- button "In frame" \[ref=f\d+e\d+\]/);
+  expect(ai).toMatch(/- iframe \[ref=e\d+\]:\n\s+- \/baseURI: about:blank\n\s+- button "In frame" \[ref=f\d+e\d+\]/);
 });

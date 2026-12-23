@@ -233,7 +233,7 @@ pub(crate) const WORKER_UTILITY_EVAL_WRAPPER: &str = "function(isFn, retVal, exp
     if (!fd) throw new Error('ferridriver: utility script missing');\
     const parsed = count > 0 ? JSON.parse(serializedArgs) : [];\
     const us = fd.__us || (fd.__us = fd.newUtilityScript());\
-    const result = us.evaluate(isFn, retVal, expr, count, ...parsed, ...handles);\
+    const result = us.evaluate(isFn, retVal, expr, parsed, handles);\
     if (result && typeof result.then === 'function') {\
       return result.then(r => {\
         if (retVal) {\

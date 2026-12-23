@@ -77,7 +77,7 @@ return Promise.resolve(result).then(value=>{{
     map.set(id,value);
     return {{kind:'object',id}};
   }}
-  const encoded=JSON.stringify(window.__fd.__us.jsonValue(true,value));
+  const encoded=JSON.stringify(window.__fd.__us.jsonValue(value));
   return {{kind:'value',value:encoded===undefined?null:encoded}};
 }});
 ",

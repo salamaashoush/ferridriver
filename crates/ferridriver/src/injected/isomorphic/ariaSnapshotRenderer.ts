@@ -66,6 +66,8 @@ export function renderAriaSnapshotAsYaml(snapshot: AriaSnapshotJSON, options: Ar
       key += ` [pressed=mixed]`;
     if (node.pressed === true)
       key += ` [pressed]`;
+    if (node.required)
+      key += ` [required]`;
     if (node.selected === true)
       key += ` [selected]`;
     if (node.ariaHidden)
@@ -91,6 +93,8 @@ export function renderAriaSnapshotAsYaml(snapshot: AriaSnapshotJSON, options: Ar
     const props: [string, string][] = [];
     if (node.url !== undefined)
       props.push(['url', node.url]);
+    if (node.baseURI !== undefined)
+      props.push(['baseURI', node.baseURI]);
     if (node.placeholder !== undefined)
       props.push(['placeholder', node.placeholder]);
 
@@ -106,8 +110,10 @@ export function renderAriaSnapshotAsYaml(snapshot: AriaSnapshotJSON, options: Ar
     } else {
       // Node with (optional) props and some children.
       lines.push(escapedKey + ':');
-      for (const [name, value] of props)
-        lines.push(indent(depth + 1) + '- /' + name + ': ' + yamlEscapeValueIfNeeded(value));
+      for (const [name, value] of props) {
+        const escapedValue = value.startsWith('/') && value.endsWith('/') && value.length > 1 ? JSON.stringify(value) : yamlEscapeValueIfNeeded(value);
+        lines.push(indent(depth + 1) + '- /' + name + ': ' + escapedValue);
+      }
       if (node.text !== undefined) {
         visitText(includeText(node, node.text) ? node.text : '', depth + 1);
       } else {

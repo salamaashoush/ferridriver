@@ -117,4 +117,44 @@ describe('locator.ariaSnapshot', () => {
     expect(scoped).toContain('"in"');
     expect(scoped).not.toContain('"out"');
   });
+
+  test('required controls say so', async ({ page }) => {
+    await setBody(page, '<input required aria-label="Name"><input aria-required="true" aria-label="Mail"><input aria-label="Note">');
+    const snapshot = await page.locator('body').ariaSnapshot();
+    expect(snapshot).toContain('- textbox "Name" [required]');
+    expect(snapshot).toContain('- textbox "Mail" [required]');
+    expect(snapshot).toMatch(/- textbox "Note"$/m);
+    await expect(page.locator('body')).toMatchAriaSnapshot('- textbox "Name" [required]');
+    await expect(page.locator('body')).not.toMatchAriaSnapshot('- textbox "Note" [required]');
+  });
+
+  test('an ai snapshot shortens links and says what a frame resolves them against', async ({ page }) => {
+    await page.context().route('https://shop.example.com/**', route => route.fulfill({
+      contentType: 'text/html',
+      body: route.request().url().endsWith('/frame/index.html')
+        ? '<a href="deep/item.html">Item</a>'
+        : '<a href="https://shop.example.com/cart?x=1">Cart</a><a href="https://other.example.com/">Other</a><iframe src="/frame/index.html"></iframe>',
+    }));
+    await page.goto('https://shop.example.com/');
+    await expect(page.frameLocator('iframe').getByText('Item')).toBeVisible();
+    const ai = await page.locator('body').ariaSnapshot({ mode: 'ai' });
+    expect(ai).toContain('/url: cart?x=1');
+    expect(ai).toContain('/url: https://other.example.com/');
+    expect(ai).toContain('/baseURI: https://shop.example.com/frame/index.html');
+    expect(ai).toContain('/url: /frame/deep/item.html');
+    expect(await page.locator('body').ariaSnapshot()).toContain('/url: https://shop.example.com/cart?x=1');
+  });
+
+  test('boxes in a frame are measured from the page', async ({ page }) => {
+    await setBody(
+      page,
+      `<style>body{margin:0}</style><iframe style="position:absolute;left:100px;top:50px;border:5px solid;padding:0" srcdoc="<style>body{margin:0}</style><button style='position:absolute;left:10px;top:20px;width:80px;height:30px'>inner</button>"></iframe>`,
+    );
+    await expect(page.frameLocator('iframe').getByRole('button')).toBeVisible();
+    const box = /button "inner".*\[box=([^\]]+)\]/;
+    const whole = await page.locator('body').ariaSnapshot({ mode: 'ai', boxes: true });
+    expect(box.exec(whole)?.[1]).toBe('115,75,80,30');
+    const scoped = await page.frameLocator('iframe').locator('body').ariaSnapshot({ mode: 'ai', boxes: true });
+    expect(box.exec(scoped)?.[1]).toBe('115,75,80,30');
+  });
 });

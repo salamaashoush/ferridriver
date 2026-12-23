@@ -85,7 +85,7 @@ export function generateAriaTree(rootElement: Element, publicOptions: AriaTreeOp
   const nameSourceElements = new Map<aria.AriaNode, Set<Element> | undefined>();
 
   const snapshot: AriaSnapshot = {
-    root: { role: 'fragment', name: '', children: [], props: {}, box: computeBox(rootElement), receivesPointerEvents: true },
+    root: { role: 'fragment', name: '', children: [], props: {} },
     info: new Map<string, { element: Element, nameFromContentRefs: string[] }>(),
     refs: new Map<Element, string>(),
     iframeRefs: [],
@@ -124,9 +124,8 @@ export function generateAriaTree(rootElement: Element, publicOptions: AriaTreeOp
       visible = isElementVisibleForAria && isElementVisible(element);
 
     // Optimization: if we only consider aria visibility, we can skip child elements because
-    // they will not be visible for aria as well. The only exception is the topmost modal dialog
-    // that escapes inertness of its ancestors.
-    if (options.visibility === 'aria' && !visible && !roleUtils.containsTopmostModalDialog(element))
+    // they will not be visible for aria as well.
+    if (options.visibility === 'aria' && !visible)
       return;
 
     const ariaChildren: Element[] = [];
@@ -202,7 +201,7 @@ export function generateAriaTree(rootElement: Element, publicOptions: AriaTreeOp
 
     if (ariaNode.role === 'link' && element.hasAttribute('href')) {
       const href = element.getAttribute('href')!;
-      ariaNode.props['url'] = truncateDataUrl(href);
+      ariaNode.props['url'] = truncateDataUrl(publicOptions.mode === 'ai' ? relativeLink(href, element.ownerDocument.baseURI) : href);
     }
 
     if (ariaNode.role === 'textbox' && element.hasAttribute('placeholder') && element.getAttribute('placeholder') !== ariaNode.name) {
@@ -222,13 +221,31 @@ export function generateAriaTree(rootElement: Element, publicOptions: AriaTreeOp
   return snapshot;
 }
 
+function relativeLink(href: string, baseURI: string): string {
+  if (!URL.canParse(href, baseURI))
+    return href;
+  const url = new URL(href, baseURI);
+  const resolvesToTarget = (relative: string) => URL.canParse(relative, baseURI) && new URL(relative, baseURI).href === url.href;
+  if (url.href.startsWith(baseURI)) {
+    const relative = url.href.slice(baseURI.length);
+    if (resolvesToTarget(relative))
+      return relative;
+  }
+  if (url.origin === new URL(baseURI).origin) {
+    const relative = url.pathname + url.search + url.hash;
+    if (resolvesToTarget(relative))
+      return relative;
+  }
+  return url.href;
+}
+
 function computeAriaRef(ariaNode: aria.AriaNode, options: InternalOptions) {
   if (options.refs === 'none')
     return;
-  if (options.refs === 'interactable' && (!ariaNode.box.visible || !ariaNode.receivesPointerEvents))
+  const element = ariaNodeElement(ariaNode);
+  if (options.refs === 'interactable' && (!ariaNode.box?.visible || (ariaNode.role !== 'iframe' && !roleUtils.receivesPointerEvents(element))))
     return;
 
-  const element = ariaNodeElement(ariaNode);
   let ariaRef = (element as any)._ariaRef as AriaRef | undefined;
   if (!ariaRef || ariaRef.role !== ariaNode.role || ariaRef.name !== ariaNode.name) {
     ariaRef = { role: ariaNode.role, name: ariaNode.name, ref: (options.refPrefix ?? '') + 'e' + (++lastRef) };
@@ -239,14 +256,14 @@ function computeAriaRef(ariaNode: aria.AriaNode, options: InternalOptions) {
 
 function toAriaNode(element: Element, options: InternalOptions, nameSourceElements: Map<aria.AriaNode, Set<Element> | undefined>): aria.AriaNode | null {
   const active = element.ownerDocument.activeElement === element && element.ownerDocument.hasFocus();
+  const needsRef = options.refs !== 'none';
   if (element.nodeName === 'IFRAME' || element.nodeName === 'FRAME') {
     const ariaNode: aria.AriaNode = {
       role: 'iframe',
       name: '',
       children: [],
       props: {},
-      box: computeBox(element),
-      receivesPointerEvents: true,
+      box: needsRef ? computeBox(element) : undefined,
       active
     };
     setAriaNodeElement(ariaNode, element);
@@ -259,24 +276,22 @@ function toAriaNode(element: Element, options: InternalOptions, nameSourceElemen
   if (!role || role === 'presentation' || role === 'none')
     return null;
 
-  const name = roleUtils.getElementAccessibleName(element, false);
-  const receivesPointerEvents = roleUtils.receivesPointerEvents(element);
-
-  const box = computeBox(element);
-  if (role === 'generic' && box.inline && element.childNodes.length === 1 && element.childNodes[0].nodeType === Node.TEXT_NODE)
+  const box = needsRef || role === 'generic' ? computeBox(element) : undefined;
+  if (role === 'generic' && box?.inline && element.childNodes.length === 1 && element.childNodes[0].nodeType === Node.TEXT_NODE)
     return null;
 
+  const name = needsRef ? roleUtils.getElementAccessibleName(element, false) : undefined;
   const result: aria.AriaNode = {
     role,
-    name: normalizeWhiteSpace(name.text),
+    name: normalizeWhiteSpace(name ? name.text : roleUtils.getElementAccessibleNameText(element, false)),
     children: [],
     props: {},
     box,
-    receivesPointerEvents,
     active
   };
   setAriaNodeElement(result, element);
-  nameSourceElements.set(result, name.elements);
+  if (name)
+    nameSourceElements.set(result, name.elements);
   computeAriaRef(result, options);
 
   if (roleUtils.kAriaCheckedRoles.includes(role))
@@ -299,6 +314,9 @@ function toAriaNode(element: Element, options: InternalOptions, nameSourceElemen
   if (roleUtils.kAriaPressedRoles.includes(role))
     result.pressed = roleUtils.getAriaPressed(element);
 
+  if (roleUtils.kAriaRequiredRoles.includes(role))
+    result.required = roleUtils.getAriaRequired(element);
+
   if (roleUtils.kAriaSelectedRoles.includes(role))
     result.selected = roleUtils.getAriaSelected(element);
 
@@ -311,10 +329,8 @@ function toAriaNode(element: Element, options: InternalOptions, nameSourceElemen
 }
 
 function matchesStringOrRegex(text: string, template: aria.AriaRegex | string | undefined): boolean {
-  if (!template)
+  if (template === undefined)
     return true;
-  if (!text)
-    return false;
   if (typeof template === 'string')
     return text === template;
   return !!text.match(new RegExp(template.pattern));
@@ -344,7 +360,7 @@ function cachedRegex(template: aria.AriaTextValue): RegExp | null {
     return (template as any)[cachedRegexSymbol];
 
   const { raw } = template;
-  const canBeRegex = raw.startsWith('/') && raw.endsWith('/') && raw.length > 1;
+  const canBeRegex = !template.literal && raw.startsWith('/') && raw.endsWith('/') && raw.length > 1;
   let regex: RegExp | null;
   try {
     regex = canBeRegex ? new RegExp(raw.slice(1, -1)) : null;
@@ -360,9 +376,11 @@ export type MatcherReceived = {
   regex: string;
 };
 
-export function matchesExpectAriaTemplate(rootElement: Element, template: aria.AriaTemplateNode): { matches: aria.AriaNode[], received: MatcherReceived } {
+export function matchesExpectAriaTemplate(rootElement: Element, template: aria.AriaTemplateNode, isNot: boolean): { matches: boolean, received?: MatcherReceived } {
   const snapshot = generateAriaTree(rootElement, { mode: 'default' });
-  const matches = matchesNodeDeep(snapshot.root, template, false, false);
+  const matches = !!matchesNodeDeep(snapshot.root, template, false, false).length;
+  if (matches !== isNot)
+    return { matches };
   const { json } = renderAriaTreeAsJSON(snapshot, { mode: 'default' });
   return {
     matches,
@@ -388,6 +406,8 @@ function matchesNode(node: aria.AriaNode | string, template: aria.AriaTemplateNo
 
   if (template.role !== 'fragment' && template.role !== node.role)
     return false;
+  if (template.active !== undefined && template.active !== node.active)
+    return false;
   if (template.checked !== undefined && template.checked !== node.checked)
     return false;
   if (template.disabled !== undefined && template.disabled !== node.disabled)
@@ -400,11 +420,15 @@ function matchesNode(node: aria.AriaNode | string, template: aria.AriaTemplateNo
     return false;
   if (template.pressed !== undefined && template.pressed !== node.pressed)
     return false;
+  if (template.required !== undefined && template.required !== node.required)
+    return false;
   if (template.selected !== undefined && template.selected !== node.selected)
     return false;
   if (!matchesStringOrRegex(node.name, template.name))
     return false;
   if (!matchesTextValue(node.props.url, template.props?.url))
+    return false;
+  if (!matchesTextValue(node.props.placeholder, template.props?.placeholder))
     return false;
 
   // Proceed based on the container mode.
@@ -466,7 +490,7 @@ function matchesNodeDeep(root: aria.AriaNode, template: aria.AriaTemplateNode, c
   return results;
 }
 
-export function renderAriaTreeAsJSON(ariaSnapshot: AriaSnapshot, publicOptions: AriaTreeOptions): { json: aria.AriaSnapshotJSON, iframeDepths: Record<string, number> } {
+export function renderAriaTreeAsJSON(ariaSnapshot: AriaSnapshot, publicOptions: AriaTreeOptions, frameOffset: { x: number, y: number } = { x: 0, y: 0 }): { json: aria.AriaSnapshotJSON, iframeDepths: Record<string, number> } {
   const options = toInternalOptions(publicOptions);
   const iframeDepths: Record<string, number> = {};
 
@@ -491,6 +515,8 @@ export function renderAriaTreeAsJSON(ariaSnapshot: AriaSnapshot, publicOptions: 
       node.level = ariaNode.level;
     if (ariaNode.pressed === 'mixed' || ariaNode.pressed === true)
       node.pressed = ariaNode.pressed;
+    if (ariaNode.required)
+      node.required = true;
     if (ariaNode.selected === true)
       node.selected = true;
     if (ariaNode.ref) {
@@ -502,7 +528,7 @@ export function renderAriaTreeAsJSON(ariaSnapshot: AriaSnapshot, publicOptions: 
       const element = ariaNodeElement(ariaNode);
       if (element) {
         const r = element.getBoundingClientRect();
-        node.box = { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) };
+        node.box = { x: Math.round(r.x + frameOffset.x), y: Math.round(r.y + frameOffset.y), width: Math.round(r.width), height: Math.round(r.height) };
       }
     }
     if (ariaNode.props.url !== undefined)

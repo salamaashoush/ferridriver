@@ -42,26 +42,26 @@
 //! | `RegExp`           | `{r: {p, f}}`                     |
 //! | `TypedArray`       | `{ta: {b: <base64>, k: <kind>}}`  |
 //! | `ArrayBuffer`      | `{ab: {b: <base64>}}`             |
-//! | `Array`            | `{a: [...], id: <n>}`             |
-//! | `Object` (plain)   | `{o: [{k,v}, ...], id: <n>}`      |
+//! | `Array`            | `["a", item, ...]`                |
+//! | `Object` (plain)   | `["o", key, value, ...]`          |
 //! | `JSHandle` ref     | `{h: <index>}`                    |
 //! | exposed function   | `{fn: <binding name>}`            |
-//! | shared-subgraph    | `{ref: <id>}`                     |
+//! | shared-subgraph    | `{ref: <n>}`                      |
 //!
 //! `Map` / `Set` are NOT distinct variants — Playwright walks them as plain
 //! objects via `Object.keys`, matching browser iteration order.
 //!
 //! ## Dedup / cycles
 //!
-//! Arrays and objects carry a unique `id`; a second visit to the same
-//! JS object (pointer-equal) is encoded as `{ref: <id>}` instead, which
-//! terminates cycles and deduplicates shared subgraphs. For pure-JSON input
-//! (no shared structure) every collection still gets a fresh id — the
-//! deserializer ignores unreferenced ids harmlessly.
+//! Collections are numbered from 1 in the order they are written, and a
+//! second visit to the same JS object (pointer-equal) is encoded as
+//! `{ref: <n>}`, which terminates cycles and deduplicates shared subgraphs.
+//! The number is not on the wire: both sides count. In memory a collection
+//! carries an `id` of its builder's choosing, which writing translates.
 
 use base64::Engine;
-use serde::de::{self, MapAccess, Visitor};
-use serde::ser::SerializeMap;
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 // ── SpecialValue ────────────────────────────────────────────────────────────
@@ -250,22 +250,16 @@ impl<'de> Deserialize<'de> for ArrayBufferValue {
 
 // ── PropertyEntry ───────────────────────────────────────────────────────────
 
-/// A single `{ k, v }` entry inside a serialized `Object` (`o`).
+/// One property of a serialized `Object`.
 /// Playwright walks `Object.keys(value)` (own enumerable string-keyed
 /// properties in insertion order), so entry ordering is significant and
 /// we model it as an ordered `Vec`, not a map.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PropertyEntry {
   /// Property key. Always a string on the wire (Symbol keys are
   /// dropped by the JS serializer, matching `Object.keys`).
   pub k: String,
-  /// Property value. The page sends none for a function, which Playwright reads as `undefined`.
-  #[serde(default = "undefined")]
   pub v: SerializedValue,
-}
-
-fn undefined() -> SerializedValue {
-  SerializedValue::Special(SpecialValue::Undefined)
 }
 
 // ── SerializedValue ─────────────────────────────────────────────────────────
@@ -299,10 +293,10 @@ pub enum SerializedValue {
   TypedArray(TypedArrayValue),
   /// `ArrayBuffer` — wire shape `{ab: {b}}`.
   ArrayBuffer(ArrayBufferValue),
-  /// `Array` — wire shape `{a: [...], id}`. `id` enables back-references
-  /// from cycles / shared subgraphs.
+  /// `Array` — wire shape `["a", item, ...]`. `id` is what a
+  /// [`Self::Reference`] to it names.
   Array { id: u32, items: Vec<SerializedValue> },
-  /// Plain `Object` — wire shape `{o: [{k, v}, ...], id}`.
+  /// Plain `Object` — wire shape `["o", key, value, ...]`.
   Object { id: u32, entries: Vec<PropertyEntry> },
   /// `JSHandle` reference — wire shape `{h: <index>}` pointing into
   /// [`SerializedArgument::handles`].
@@ -718,75 +712,116 @@ impl SerializedValue {
 
 impl Serialize for SerializedValue {
   fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    match self {
+    Numbered {
+      value: self,
+      written: &std::cell::RefCell::default(),
+    }
+    .serialize(s)
+  }
+}
+
+/// A value being written, with the ids of the collections written so far:
+/// the one at index `n` has the number `n + 1` on the wire.
+struct Numbered<'a> {
+  value: &'a SerializedValue,
+  written: &'a std::cell::RefCell<Vec<u32>>,
+}
+
+impl<'a> Numbered<'a> {
+  fn member(&self, value: &'a SerializedValue) -> Self {
+    Self {
+      value,
+      written: self.written,
+    }
+  }
+}
+
+impl Serialize for Numbered<'_> {
+  fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    use SerializedValue as V;
+    match self.value {
       // Primitives pass through as raw JSON primitives.
-      Self::Bool(b) => s.serialize_bool(*b),
-      Self::Number(n) => s.serialize_f64(*n),
-      Self::Str(v) => s.serialize_str(v),
+      V::Bool(b) => s.serialize_bool(*b),
+      V::Number(n) => s.serialize_f64(*n),
+      V::Str(v) => s.serialize_str(v),
       // Single-key object shapes.
-      Self::Special(v) => {
+      V::Special(v) => {
         let mut m = s.serialize_map(Some(1))?;
         m.serialize_entry("v", v)?;
         m.end()
       },
-      Self::Date(d) => {
+      V::Date(d) => {
         let mut m = s.serialize_map(Some(1))?;
         m.serialize_entry("d", d)?;
         m.end()
       },
-      Self::Url(u) => {
+      V::Url(u) => {
         let mut m = s.serialize_map(Some(1))?;
         m.serialize_entry("u", u)?;
         m.end()
       },
-      Self::BigInt(bi) => {
+      V::BigInt(bi) => {
         let mut m = s.serialize_map(Some(1))?;
         m.serialize_entry("bi", bi)?;
         m.end()
       },
-      Self::Error(e) => {
+      V::Error(e) => {
         let mut m = s.serialize_map(Some(1))?;
         m.serialize_entry("e", e)?;
         m.end()
       },
-      Self::RegExp(r) => {
+      V::RegExp(r) => {
         let mut m = s.serialize_map(Some(1))?;
         m.serialize_entry("r", r)?;
         m.end()
       },
-      Self::TypedArray(ta) => {
+      V::TypedArray(ta) => {
         let mut m = s.serialize_map(Some(1))?;
         m.serialize_entry("ta", ta)?;
         m.end()
       },
-      Self::ArrayBuffer(ab) => {
+      V::ArrayBuffer(ab) => {
         let mut m = s.serialize_map(Some(1))?;
         m.serialize_entry("ab", ab)?;
         m.end()
       },
-      Self::Array { id, items } => {
-        let mut m = s.serialize_map(Some(2))?;
-        m.serialize_entry("a", items)?;
-        m.serialize_entry("id", id)?;
-        m.end()
+      V::Array { id, items } => {
+        self.written.borrow_mut().push(*id);
+        let mut tagged = s.serialize_seq(Some(items.len() + 1))?;
+        tagged.serialize_element("a")?;
+        for item in items {
+          tagged.serialize_element(&self.member(item))?;
+        }
+        tagged.end()
       },
-      Self::Object { id, entries } => {
-        let mut m = s.serialize_map(Some(2))?;
-        m.serialize_entry("o", entries)?;
-        m.serialize_entry("id", id)?;
-        m.end()
+      V::Object { id, entries } => {
+        self.written.borrow_mut().push(*id);
+        let mut tagged = s.serialize_seq(Some(entries.len() * 2 + 1))?;
+        tagged.serialize_element("o")?;
+        for PropertyEntry { k, v } in entries {
+          tagged.serialize_element(k)?;
+          tagged.serialize_element(&self.member(v))?;
+        }
+        tagged.end()
       },
-      Self::Handle(idx) => {
+      V::Handle(idx) => {
         let mut m = s.serialize_map(Some(1))?;
         m.serialize_entry("h", idx)?;
         m.end()
       },
-      Self::Reference(id) => {
+      V::Reference(id) => {
+        let number = self
+          .written
+          .borrow()
+          .iter()
+          .position(|written| written == id)
+          .ok_or_else(|| serde::ser::Error::custom(format!("reference to {id}, which is not written yet")))?
+          + 1;
         let mut m = s.serialize_map(Some(1))?;
-        m.serialize_entry("ref", id)?;
+        m.serialize_entry("ref", &number)?;
         m.end()
       },
-      Self::Function(name) => {
+      V::Function(name) => {
         let mut m = s.serialize_map(Some(1))?;
         m.serialize_entry("fn", name)?;
         m.end()
@@ -797,7 +832,19 @@ impl Serialize for SerializedValue {
 
 impl<'de> Deserialize<'de> for SerializedValue {
   fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    d.deserialize_any(SerializedValueVisitor)
+    Reader(&std::cell::Cell::new(0)).deserialize(d)
+  }
+}
+
+/// Reads a value, counting the collections it comes across.
+#[derive(Clone, Copy)]
+struct Reader<'a>(&'a std::cell::Cell<u32>);
+
+impl<'de> DeserializeSeed<'de> for Reader<'_> {
+  type Value = SerializedValue;
+
+  fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    d.deserialize_any(self)
   }
 }
 
@@ -805,13 +852,11 @@ impl<'de> Deserialize<'de> for SerializedValue {
 /// it surfaces through a `deserialize_any` visitor as a map.
 const AP_NUMBER_SENTINEL: &str = "$serde_json::private::Number";
 
-struct SerializedValueVisitor;
-
-impl<'de> Visitor<'de> for SerializedValueVisitor {
+impl<'de> Visitor<'de> for Reader<'_> {
   type Value = SerializedValue;
 
   fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.write_str("a Playwright isomorphic SerializedValue: raw bool/number/string, or single-key tagged object")
+    f.write_str("a Playwright isomorphic SerializedValue: raw bool/number/string, tagged array, or single-key object")
   }
 
   // Primitives come in as raw JSON values.
@@ -863,117 +908,76 @@ impl<'de> Visitor<'de> for SerializedValueVisitor {
     Ok(SerializedValue::Special(SpecialValue::Null))
   }
 
+  fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+    let tag = seq
+      .next_element::<String>()?
+      .ok_or_else(|| de::Error::custom(DecodeError::UntaggedArray))?;
+    let id = self.0.get() + 1;
+    self.0.set(id);
+    match tag.as_str() {
+      "a" => {
+        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        while let Some(item) = seq.next_element_seed(self)? {
+          items.push(item);
+        }
+        Ok(SerializedValue::Array { id, items })
+      },
+      "o" => {
+        let mut entries = Vec::with_capacity(seq.size_hint().unwrap_or(0) / 2);
+        while let Some(k) = seq.next_element::<String>()? {
+          let v = seq
+            .next_element_seed(self)?
+            .ok_or_else(|| de::Error::custom(DecodeError::MissingValue(k.clone())))?;
+          entries.push(PropertyEntry { k, v });
+        }
+        Ok(SerializedValue::Object { id, entries })
+      },
+      _ => Err(de::Error::custom(DecodeError::UnknownTag(tag))),
+    }
+  }
+
   fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-    // Stream directly into typed fields without materializing an intermediate
-    // `serde_json::Map` / `serde_json::Value` tree. Each nested array/object
-    // is decoded once in a single pass rather than re-parsed at every depth.
-    let mut primary: Option<(u8, SerializedValue)> = None;
-    let mut array: Option<Vec<SerializedValue>> = None;
-    let mut object: Option<Vec<PropertyEntry>> = None;
-    let mut id: Option<u32> = None;
-    let mut ap_number: Option<String> = None;
-    let mut key_count: usize = 0;
+    // Tag precedence mirrors Playwright's `parseEvaluationResultValue`.
+    let mut found: Option<(u8, SerializedValue)> = None;
     let mut unknown_keys: Vec<String> = Vec::new();
-
-    let mut set_primary = |prio: u8, val: SerializedValue| {
-      if primary.as_ref().is_none_or(|(p, _)| prio < *p) {
-        primary = Some((prio, val));
-      }
-    };
-
     while let Some(key) = map.next_key::<TagKey>()? {
-      key_count += 1;
-      match key {
-        TagKey::Ref => {
-          let raw = map.next_value::<u64>()?;
-          let ref_id = u32::try_from(raw).map_err(|e| de::Error::custom(DecodeError::IdRange(e)))?;
-          set_primary(0, SerializedValue::Reference(ref_id));
-        },
-        TagKey::V => {
-          let special = map.next_value::<SpecialValue>()?;
-          set_primary(1, SerializedValue::Special(special));
-        },
-        TagKey::D => set_primary(2, SerializedValue::Date(map.next_value::<String>()?)),
-        TagKey::U => set_primary(3, SerializedValue::Url(map.next_value::<String>()?)),
-        TagKey::Bi => set_primary(4, SerializedValue::BigInt(map.next_value::<String>()?)),
-        TagKey::E => set_primary(5, SerializedValue::Error(map.next_value::<ErrorValue>()?)),
-        TagKey::R => set_primary(6, SerializedValue::RegExp(map.next_value::<RegExpValue>()?)),
-        TagKey::A => {
-          array = Some(map.next_value::<Vec<SerializedValue>>()?);
-        },
-        TagKey::O => {
-          object = Some(map.next_value::<Vec<PropertyEntry>>()?);
-        },
-        TagKey::Id => {
-          let raw = map.next_value::<u64>()?;
-          id = Some(u32::try_from(raw).map_err(|e| de::Error::custom(DecodeError::IdRange(e)))?);
-        },
-        TagKey::H => {
-          let raw = map.next_value::<u64>()?;
-          let idx = u32::try_from(raw).map_err(|e| de::Error::custom(DecodeError::IdRange(e)))?;
-          set_primary(9, SerializedValue::Handle(idx));
-        },
-        TagKey::Fn => set_primary(10, SerializedValue::Function(map.next_value::<String>()?)),
-        TagKey::Ta => set_primary(11, SerializedValue::TypedArray(map.next_value::<TypedArrayValue>()?)),
-        TagKey::Ab => set_primary(12, SerializedValue::ArrayBuffer(map.next_value::<ArrayBufferValue>()?)),
+      let index = |raw: u64| u32::try_from(raw).map_err(|e| de::Error::custom(DecodeError::IndexRange(e)));
+      let (rank, value) = match key {
+        TagKey::Ref => (0, SerializedValue::Reference(index(map.next_value()?)?)),
+        TagKey::V => (1, SerializedValue::Special(map.next_value()?)),
+        TagKey::D => (2, SerializedValue::Date(map.next_value()?)),
+        TagKey::U => (3, SerializedValue::Url(map.next_value()?)),
+        TagKey::Bi => (4, SerializedValue::BigInt(map.next_value()?)),
+        TagKey::E => (5, SerializedValue::Error(map.next_value()?)),
+        TagKey::R => (6, SerializedValue::RegExp(map.next_value()?)),
+        TagKey::H => (7, SerializedValue::Handle(index(map.next_value()?)?)),
+        TagKey::Fn => (8, SerializedValue::Function(map.next_value()?)),
+        TagKey::Ta => (9, SerializedValue::TypedArray(map.next_value()?)),
+        TagKey::Ab => (10, SerializedValue::ArrayBuffer(map.next_value()?)),
+        // `serde_json`'s `arbitrary_precision` feature (force-enabled
+        // workspace-wide by a transitive dep) makes a bare JSON number reach
+        // a `deserialize_any` visitor as a one-key map.
         TagKey::ApNumber => {
-          ap_number = Some(map.next_value::<String>()?);
+          let literal = map.next_value::<String>()?;
+          (11, SerializedValue::Number(literal.parse().map_err(de::Error::custom)?))
         },
         TagKey::Unknown(name) => {
-          let _ = map.next_value::<de::IgnoredAny>()?;
+          map.next_value::<de::IgnoredAny>()?;
           unknown_keys.push(name);
+          continue;
         },
+      };
+      if found.as_ref().is_none_or(|(best, _)| rank < *best) {
+        found = Some((rank, value));
       }
     }
-
-    // `serde_json`'s `arbitrary_precision` feature (force-enabled
-    // workspace-wide by a transitive dep) makes a bare JSON number
-    // reach a `deserialize_any` visitor as a one-key map
-    // `{"$serde_json::private::Number": "<literal>"}` instead of
-    // `visit_f64`. Decode that back to a number before tag dispatch so
-    // the wire stays AP-agnostic.
-    if key_count == 1
-      && let Some(ref lit) = ap_number
-      && let Ok(n) = lit.parse::<f64>()
-    {
-      return Ok(SerializedValue::Number(n));
-    }
-
-    // Tag precedence mirrors Playwright's `parseEvaluationResultValue`:
-    // `ref` (0) > `v` (1) > `d`..`r` (2..=6) > `a` (7) > `o` (8) > `h`..`ab` (9..=12).
-    if let Some((prio, val)) = primary {
-      if prio < 7 {
-        return Ok(val);
-      }
-      if let Some(items) = array {
-        let id = id.ok_or_else(|| de::Error::custom(DecodeError::tag("a", "must be paired with numeric id")))?;
-        return Ok(SerializedValue::Array { id, items });
-      }
-      if let Some(entries) = object {
-        let id = id.ok_or_else(|| de::Error::custom(DecodeError::tag("o", "must be paired with numeric id")))?;
-        return Ok(SerializedValue::Object { id, entries });
-      }
-      return Ok(val);
-    }
-    if let Some(items) = array {
-      let id = id.ok_or_else(|| de::Error::custom(DecodeError::tag("a", "must be paired with numeric id")))?;
-      return Ok(SerializedValue::Array { id, items });
-    }
-    if let Some(entries) = object {
-      let id = id.ok_or_else(|| de::Error::custom(DecodeError::tag("o", "must be paired with numeric id")))?;
-      return Ok(SerializedValue::Object { id, entries });
-    }
-    if id.is_some() {
-      unknown_keys.push("id".to_string());
-    }
-    if ap_number.is_some() {
-      unknown_keys.push(AP_NUMBER_SENTINEL.to_string());
-    }
-    Err(de::Error::custom(DecodeError::UnknownShape(unknown_keys)))
+    found
+      .map(|(_, value)| value)
+      .ok_or_else(|| de::Error::custom(DecodeError::UnknownShape(unknown_keys)))
   }
 }
 
-/// Zero-allocation map key identifier for [`SerializedValueVisitor::visit_map`].
+/// Zero-allocation map key identifier for [`Reader`].
 enum TagKey {
   Ref,
   V,
@@ -982,9 +986,6 @@ enum TagKey {
   Bi,
   E,
   R,
-  A,
-  O,
-  Id,
   H,
   Fn,
   Ta,
@@ -1013,9 +1014,6 @@ impl<'de> Deserialize<'de> for TagKey {
           "bi" => TagKey::Bi,
           "e" => TagKey::E,
           "r" => TagKey::R,
-          "a" => TagKey::A,
-          "o" => TagKey::O,
-          "id" => TagKey::Id,
           "h" => TagKey::H,
           "fn" => TagKey::Fn,
           "ta" => TagKey::Ta,
@@ -1034,9 +1032,6 @@ impl<'de> Deserialize<'de> for TagKey {
           "bi" => Ok(TagKey::Bi),
           "e" => Ok(TagKey::E),
           "r" => Ok(TagKey::R),
-          "a" => Ok(TagKey::A),
-          "o" => Ok(TagKey::O),
-          "id" => Ok(TagKey::Id),
           "h" => Ok(TagKey::H),
           "fn" => Ok(TagKey::Fn),
           "ta" => Ok(TagKey::Ta),
@@ -1051,38 +1046,24 @@ impl<'de> Deserialize<'de> for TagKey {
   }
 }
 
-/// Typed decode-error for the Playwright tagged-object wire shape. Lives
-/// private to the serializer because the only consumer is a
-/// `serde::Deserialize` Visitor which forwards through
-/// `de::Error::custom(...)` and only needs `Display`. Using a dedicated
-/// enum (rather than `String`) gives matchable variants if a future
-/// caller wants to programmatically distinguish "missing id companion"
-/// from "unknown tag".
+/// What makes a wire value unreadable.
 #[derive(Debug, thiserror::Error)]
 enum DecodeError {
-  #[error("invalid tag {tag:?}: {reason}")]
-  InvalidTag {
-    tag: &'static str,
-    reason: std::string::String,
-  },
-  #[error("id companion out of range: {0}")]
-  IdRange(#[from] std::num::TryFromIntError),
+  #[error("an array without a tag")]
+  UntaggedArray,
+  #[error("unknown array tag {0:?}")]
+  UnknownTag(String),
+  #[error("property {0:?} has no value")]
+  MissingValue(String),
+  #[error("index out of range: {0}")]
+  IndexRange(#[from] std::num::TryFromIntError),
   #[error("no recognised tag in object (keys: {0:?})")]
-  UnknownShape(Vec<std::string::String>),
-}
-
-impl DecodeError {
-  fn tag(tag: &'static str, reason: impl Into<std::string::String>) -> Self {
-    Self::InvalidTag {
-      tag,
-      reason: reason.into(),
-    }
-  }
+  UnknownShape(Vec<String>),
 }
 
 // ── SerializationContext ────────────────────────────────────────────────────
 
-/// Tracks the next unique `id` to hand out when building `a` / `o` values.
+/// Tracks the next unique `id` to hand out when building collections.
 /// Held by the caller across a `from_json` invocation (or a manual build)
 /// so every collection in the resulting graph has a distinct id.
 #[derive(Debug, Clone, Default)]
@@ -1091,8 +1072,7 @@ pub struct SerializationContext {
 }
 
 impl SerializationContext {
-  /// Allocate a fresh id. First id handed out is `1` — Playwright's
-  /// `lastId` starts at `0` and the first `++lastId` produces `1`.
+  /// Allocate a fresh id. The first id handed out is `1`.
   pub fn alloc_id(&mut self) -> u32 {
     self.next_id = self.next_id.saturating_add(1);
     self.next_id

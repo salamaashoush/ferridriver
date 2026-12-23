@@ -6,7 +6,7 @@ use crate::error::Result;
 use crate::options::BoundingBox;
 use crate::selectors;
 
-use super::frame_locator::{aria_merge_frame, aria_opts_json, parse_aria_raw, render_aria_snapshot};
+use super::frame_locator::{aria_frame_offset, aria_merge_frame, aria_opts_json, parse_aria_raw, render_aria_snapshot};
 use super::{AriaSnapshotMatch, Locator, count_in};
 
 impl Locator {
@@ -139,7 +139,9 @@ impl Locator {
     let mode = options.mode.unwrap_or_default().as_str();
     let depth = options.depth;
     let opts_json = aria_opts_json(mode, depth, options.boxes);
-    let root_js = format!("function() {{ return JSON.stringify(window.__fd.ariaSnapshotFrame(this, {opts_json})); }}");
+    let offset = aria_frame_offset(&root_frame, options.boxes).await?;
+    let root_js =
+      format!("function() {{ return JSON.stringify(window.__fd.ariaSnapshotFrame(this, {opts_json}, {offset})); }}");
     retry_resolve!(self, options.timeout, "ariaSnapshot", |el, _page| async {
       selectors::ensure_aria_support(root_frame.page_arc().inner(), root_frame_id.as_deref()).await?;
       let raw_s = el
@@ -319,10 +321,13 @@ impl Locator {
   /// The YAML is parsed by the on-demand `aria-support` bundle, mirroring
   /// Playwright's split between a server-side parse and an in-page match.
   ///
+  /// The live tree is rendered only when it fails the assertion, which
+  /// `is_not` negates.
+  ///
   /// # Errors
   ///
   /// Selector parsing, a malformed template, or JS evaluation failure.
-  pub async fn match_aria_snapshot(&self, expected_yaml: &str) -> Result<AriaSnapshotMatch> {
+  pub async fn match_aria_snapshot(&self, expected_yaml: &str, is_not: bool) -> Result<AriaSnapshotMatch> {
     let (rframe, _) = self.resolved().await?;
     let inner = rframe.page_arc().inner();
     let frame_id = (!rframe.is_main_frame()).then(|| rframe.id().to_string());
@@ -330,7 +335,7 @@ impl Locator {
     let yaml_json = serde_json::to_string(expected_yaml).unwrap_or_else(|_| "\"\"".to_string());
     let raw = self
       .retry_eval_on_element(&format!(
-        "return JSON.stringify(window.__fd.matchAriaTemplate(el, window.__fdAria.parse({yaml_json})));"
+        "return JSON.stringify(window.__fd.matchAriaTemplate(el, window.__fdAria.parse({yaml_json}), {is_not}));"
       ))
       .await?
       .and_then(|v| v.as_str().map(std::string::ToString::to_string))

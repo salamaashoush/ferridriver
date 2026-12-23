@@ -113,7 +113,7 @@ async fn match_aria_snapshot_impl(page: &Page, meta: SnapshotMeta<'_>, expected:
       // rendered YAML accepted and rejected the wrong things.
       let result = page_arc
         .locator("body")
-        .match_aria_snapshot(&expected)
+        .match_aria_snapshot(&expected, is_not)
         .await
         .map_err(|e| MatchError::new("(aria snapshot)", format!("error: {e}")))?;
       if result.matches == is_not {

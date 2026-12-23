@@ -15,15 +15,15 @@ belongs upstream, send it there.
 | | |
 |---|---|
 | upstream | `microsoft/playwright` |
-| version | 1.65.0-next |
-| commit | `d9f2fd3` |
-| synced | 2026-10-09 |
+| version | 1.67.0-next |
+| commit | `3e38e4b30` |
+| synced | 2026-12-23 |
 
 ## Re-sync recipe
 
 ```bash
-# 1. refresh the clone (the compat harness keeps one at /tmp/playwright)
-git -C /tmp/playwright fetch --all && git -C /tmp/playwright checkout <rev>
+# 1. refresh the clone (kept at ~/Workspace/playwright)
+git -C ~/Workspace/playwright fetch --all && git -C ~/Workspace/playwright checkout <rev>
 
 # 2. copy the vendored files
 cd crates/ferridriver/src/injected
@@ -31,14 +31,14 @@ for f in domUtils highlight injectedScript layoutSelectorUtils roleSelectorEngin
          roleUtils selectorEngine selectorEvaluator selectorGenerator selectorUtils \
          utilityScript webSocketMock xpathSelectorEngine ariaSnapshot \
          ariaSnapshotDistiller clock consoleApi webAuthn storageScript; do
-  cp /tmp/playwright/packages/injected/src/$f.ts $f.ts
+  cp ~/Workspace/playwright/packages/injected/src/$f.ts $f.ts
 done
 for f in ariaSnapshot ariaSnapshotRenderer cssParser cssTokenizer istanbulCoverage \
          locatorGenerators locatorParser locatorUtils selectorParser stringUtils \
-         utilityScriptSerializers; do
-  cp /tmp/playwright/packages/isomorphic/$f.ts isomorphic/$f.ts
+         typedArrays utilityScriptSerializers; do
+  cp ~/Workspace/playwright/packages/isomorphic/$f.ts isomorphic/$f.ts
 done
-cp /tmp/playwright/packages/injected/src/highlight.css highlight.css
+cp ~/Workspace/playwright/packages/injected/src/highlight.css highlight.css
 
 # 3. type-check against the baseline, rebuild, then run the browser suite
 bun x tsc --noEmit -p tsconfig.json
@@ -64,7 +64,7 @@ the Rust side `include_str!`s them.
 `ariaSnapshotRenderer.ts`, `cssParser.ts`, `cssTokenizer.ts`,
 `istanbulCoverage.ts`, `locatorGenerators.ts`, `locatorParser.ts`,
 `locatorUtils.ts`, `selectorParser.ts`, `stringUtils.ts`,
-`utilityScriptSerializers.ts`.
+`typedArrays.ts`, `utilityScriptSerializers.ts`.
 
 ## ferridriver's own
 

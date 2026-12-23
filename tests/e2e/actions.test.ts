@@ -727,13 +727,9 @@ describe('actions', () => {
     expect(await page.locator('#d').inputValue()).toBe('2024-01-02');
     // Focus leaving the labelled field commits its own change first.
     expect((await events()).filter(e => e.split(':')[1] === 'd')).toEqual(['input:d:false:', 'change:d:false:']);
-    let malformed = '';
-    try {
-      await page.locator('#d').fill('soon');
-    } catch (e) {
-      malformed = String((e as Error).message ?? e);
-    }
-    expect(malformed).toContain('Malformed value');
+    // The browser drops a value its type cannot hold.
+    await page.locator('#d').fill('soon');
+    expect(await page.locator('#d').inputValue()).toBe('');
 
     await page.setContent("<input type='checkbox' id='x'>");
     let refused = '';

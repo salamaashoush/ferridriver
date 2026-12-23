@@ -422,7 +422,7 @@ impl TestHostBridge for InfoBridge {
         super::AriaExpectation::File(name) => {
           let soft = crate::snapshot::match_aria_file(&info, &name, is_not, timeout, |template| {
             let locator = locator.clone();
-            async move { locator.match_aria_snapshot(&template).await }
+            async move { locator.match_aria_snapshot(&template, is_not).await }
           })
           .await
           .map_err(|f| f.message)?;

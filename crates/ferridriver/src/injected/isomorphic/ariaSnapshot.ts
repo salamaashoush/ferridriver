@@ -32,6 +32,7 @@ export type AriaProps = {
   invalid?: boolean | 'grammar' | 'spelling';
   level?: number;
   pressed?: boolean | 'mixed';
+  required?: boolean;
   selected?: boolean;
 };
 
@@ -46,13 +47,12 @@ export type AriaNode = AriaProps & {
   name: string;
   ref?: string;
   children: (AriaNode | string)[];
-  box: AriaBox;
-  receivesPointerEvents: boolean;
+  box?: AriaBox;
   props: Record<string, string>;
 };
 
 export function hasPointerCursor(ariaNode: AriaNode): boolean {
-  return ariaNode.box.cursor === 'pointer';
+  return ariaNode.box?.cursor === 'pointer';
 }
 
 export type AriaNodeJSON = {
@@ -65,12 +65,14 @@ export type AriaNodeJSON = {
   invalid?: true | 'grammar' | 'spelling';
   level?: number;
   pressed?: true | 'mixed';
+  required?: true;
   selected?: true;
   ariaHidden?: true;
   ref?: string;
   cursor?: 'pointer';
   box?: { x: number, y: number, width: number, height: number };
   url?: string;
+  baseURI?: string;
   placeholder?: string;
   text?: string;
   children?: (AriaNodeJSON | string)[];
@@ -85,6 +87,7 @@ export type AriaRegex = { pattern: string };
 export type AriaTextValue = {
   raw: string;
   normalized: string;
+  literal?: boolean;
 };
 
 export type AriaTemplateTextNode = {
@@ -221,6 +224,13 @@ export function parseAriaSnapshot(yaml: YamlLibrary, text: string, options: Pars
 
       // - /url: "about:blank"
       if (key.value.startsWith('/')) {
+        if (key.value !== '/url' && key.value !== '/placeholder') {
+          errors.push({
+            message: `Unknown property "${key.value}", expected "/url", "/placeholder" or "/children"`,
+            range: convertRange((key as any).range || map.range),
+          });
+          continue;
+        }
         const valueIsString = value instanceof yaml.Scalar && typeof value.value === 'string';
         if (!valueIsString) {
           errors.push({
@@ -230,7 +240,10 @@ export function parseAriaSnapshot(yaml: YamlLibrary, text: string, options: Pars
           continue;
         }
         container.props = container.props ?? {};
-        container.props[key.value.slice(1)] = textValue(value.value);
+        container.props[key.value.slice(1)] = {
+          ...textValue(value.value),
+          literal: value.type === yaml.Scalar.QUOTE_DOUBLE || value.type === yaml.Scalar.QUOTE_SINGLE,
+        };
         continue;
       }
 
@@ -474,7 +487,7 @@ export class KeyParser {
 
     const role = this._readIdentifier('role') as AriaTemplateRoleNode['role'];
     this._skipWhitespace();
-    const name = this._readStringOrRegex() || '';
+    const name = this._readStringOrRegex() ?? undefined;
     const result: AriaTemplateRoleNode = { kind: 'role', role, name };
     this._readAttributes(result);
     this._skipWhitespace();
@@ -517,6 +530,11 @@ export class KeyParser {
     if (key === 'pressed') {
       this._assert(value === 'true' || value === 'false' || value === 'mixed', 'Value of "pressed" attribute must be a boolean or "mixed"', errorPos);
       node.pressed = value === 'true' ? true : value === 'false' ? false : 'mixed';
+      return;
+    }
+    if (key === 'required') {
+      this._assert(value === 'true' || value === 'false', 'Value of "required" attribute must be a boolean', errorPos);
+      node.required = value === 'true';
       return;
     }
     if (key === 'selected') {

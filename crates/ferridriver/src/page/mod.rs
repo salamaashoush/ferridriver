@@ -12,6 +12,7 @@ mod inspector;
 mod interaction;
 mod navigation;
 mod routing;
+mod storage_encoding;
 
 pub use extract::{
   DEFAULT_MAX_TABLE_ROWS, DEFAULT_MAX_TABLES, DEFAULT_MAX_TEXT_CHARS, ExtractOptions, ExtractStructuredOptions,

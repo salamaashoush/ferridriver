@@ -799,7 +799,7 @@ impl Page {
         if origin.is_empty() {
           continue;
         }
-        self.restore_origin_storage(origin, Some(origin_entry)).await?;
+        self.restore_origin_storage(origin, Some(origin_entry), true).await?;
       }
     }
     Ok(())
@@ -889,14 +889,25 @@ impl Page {
   }
 
   /// Run Playwright's `StorageScript.restore` for `origin` from a
-  /// document of that origin: it empties the origin's storage and puts
-  /// back the `localStorage`, `IndexedDB` and private file system of
-  /// `entry`, or nothing when the state has no entry for the origin.
-  pub(crate) async fn restore_origin_storage(&self, origin: &str, entry: Option<&serde_json::Value>) -> Result<()> {
+  /// document of that origin: it empties the origin's storage, if asked
+  /// to `clear` it, and puts back the `localStorage`, `IndexedDB` and
+  /// private file system of `entry`, or nothing when the state has no entry
+  /// for the origin.
+  pub(crate) async fn restore_origin_storage(
+    &self,
+    origin: &str,
+    entry: Option<&serde_json::Value>,
+    clear: bool,
+  ) -> Result<()> {
     self.goto_blank_origin(origin).await?;
-    let entry = entry.map_or_else(|| String::from("undefined"), ToString::to_string);
-    let restore =
-      crate::selectors::storage_script_call(self.inner.kind(), &format!("script.restore({entry}).then(() => true)"));
+    let entry = entry.map_or_else(
+      || String::from("undefined"),
+      |entry| super::storage_encoding::upgraded(entry.clone()).to_string(),
+    );
+    let restore = crate::selectors::storage_script_call(
+      self.inner.kind(),
+      &format!("script.restore({entry}, {clear}).then(() => true)"),
+    );
     self.inner.evaluate(&restore).await?;
     Ok(())
   }

@@ -810,7 +810,7 @@ impl Browser {
       // from a blank page: each origin's go while the keeper stands on it.
       let cookies_follow_the_document = keeper.inner().cookies_follow_the_document();
       for origin in &visited {
-        keeper.restore_origin_storage(origin, None).await?;
+        keeper.restore_origin_storage(origin, None, true).await?;
         if cookies_follow_the_document {
           keeper.inner().clear_cookies().await?;
         }

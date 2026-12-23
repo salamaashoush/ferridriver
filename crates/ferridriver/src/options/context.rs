@@ -208,7 +208,7 @@ mod origin_state_tests {
         "keyPath": "id",
         "records": [
           { "value": { "id": 1 } },
-          { "keyEncoded": { "d": "1970-01-01T00:00:00.000Z" }, "valueEncoded": { "o": [], "id": 1 } }
+          { "keyEncoded": { "d": "1970-01-01T00:00:00.000Z" }, "valueEncoded": ["o"] }
         ],
         "indexes": [{ "name": "by_name", "keyPathArray": ["a", "b"], "multiEntry": false, "unique": true }]
       }]
