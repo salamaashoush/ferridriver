@@ -60,7 +60,7 @@ KEY = {'type': 'r#type', 'override': 'r#override', 'where': 'r#where'}
 snake = lambda n: KEY.get(r := re.sub(r'(?<=[a-z0-9])(?=[A-Z])', '_', n).lower(), r)
 camel = lambda n: (lambda p: p[0] + ''.join(x.title() for x in p[1:]))(re.sub(r'^r#', '', snake(n)).split('_'))
 pascal = lambda n: ''.join(w[:1].upper() + w[1:] for w in re.split(r'[^A-Za-z0-9]+', n) if w)
-FLOAT = {'x','y','deltaX','deltaY','deltaZ','width','height','latitude','longitude','accuracy','timestamp','deviceScaleFactor','expires','startTime','force','radiusX','radiusY','rotationAngle','deviceWidth','deviceHeight','domainLookupStart','domainLookupEnd','connectStart','secureConnectionStart','connectEnd','requestStart','responseStart','validFrom','validTo','responseEndTiming'}
+FLOAT = {'x','y','deltaX','deltaY','deltaZ','width','height','latitude','longitude','accuracy','timestamp','deviceScaleFactor','expires','startTime','force','radiusX','radiusY','rotationAngle','deviceWidth','deviceHeight','domainLookupStart','domainLookupEnd','connectStart','secureConnectionStart','connectEnd','requestStart','responseStart','validFrom','validTo','responseEndTime'}
 INT32 = {'button','buttons','modifiers','clickCount','keyCode','location','quality','port','status','opcode','lineNumber','columnNumber','size','screencastId','transferSize','encodedBodySize'}
 NAMED = {}
 def shape(t):

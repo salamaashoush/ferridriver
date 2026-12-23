@@ -6,8 +6,10 @@
 //! not have it and is driven by [`super::bidi`].
 
 pub mod documents;
+pub mod events;
 pub mod input;
 pub mod launcher;
+pub mod network;
 pub mod page;
 
 pub use ferridriver_juggler_proto as protocol;

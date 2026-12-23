@@ -904,9 +904,7 @@ impl CdpPage {
     }
     let now_empty = {
       let mut routes = self.routes.write().await;
-      routes.retain(|r| {
-        r.scope != scope || !r.matcher.equivalent(matcher) || handler_id.is_some_and(|id| r.handler_id() != id)
-      });
+      crate::route::remove_routes(&mut routes, matcher, scope, handler_id);
       routes.is_empty()
     };
     if now_empty && self.fetch.enabled.load(std::sync::atomic::Ordering::SeqCst) {
@@ -930,10 +928,7 @@ impl CdpPage {
     }
     let now_empty = {
       let mut routes = self.routes.write().await;
-      match scope {
-        Some(scope) => routes.retain(|r| r.scope != scope),
-        None => routes.retain(|r| r.scope.is_internal()),
-      }
+      crate::route::remove_all_routes(&mut routes, scope);
       routes.is_empty()
     };
     if now_empty && self.fetch.enabled.load(std::sync::atomic::Ordering::SeqCst) {

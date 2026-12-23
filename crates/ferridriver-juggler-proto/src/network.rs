@@ -84,7 +84,7 @@ pub struct ResponseReceivedEvent {
 #[serde(rename_all = "camelCase")]
 pub struct RequestFinishedEvent {
   pub request_id: String,
-  pub response_end_time: i64,
+  pub response_end_time: f64,
   pub transfer_size: u32,
   pub encoded_body_size: u32,
   #[serde(skip_serializing_if = "Option::is_none")]

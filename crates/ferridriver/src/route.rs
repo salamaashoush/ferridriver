@@ -762,6 +762,32 @@ pub fn any_matching_route(routes: &[RegisteredRoute], url: &str) -> bool {
   routes.iter().any(|r| r.live() && r.matcher.matches(url))
 }
 
+/// Take away the routes of `scope` for `matcher`, only that of `handler_id`
+/// when there is one. Internal routes are not the caller's to take.
+pub(crate) fn remove_routes(
+  routes: &mut Vec<RegisteredRoute>,
+  matcher: &crate::url_matcher::UrlMatcher,
+  scope: RouteScope,
+  handler_id: Option<usize>,
+) {
+  if !scope.is_internal() {
+    routes.retain(|route| {
+      route.scope != scope
+        || !route.matcher.equivalent(matcher)
+        || handler_id.is_some_and(|id| route.handler_id() != id)
+    });
+  }
+}
+
+/// Take away every route of `scope`, or all but the internal ones.
+pub(crate) fn remove_all_routes(routes: &mut Vec<RegisteredRoute>, scope: Option<RouteScope>) {
+  match scope {
+    Some(scope) if scope.is_internal() => {},
+    Some(scope) => routes.retain(|route| route.scope != scope),
+    None => routes.retain(|route| route.scope.is_internal()),
+  }
+}
+
 /// Select the next live route matching `url` in Playwright precedence
 /// order — page-scoped registrations first, context-scoped after, newest
 /// first within each scope (Playwright `unshift`s new handlers and scans

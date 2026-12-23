@@ -337,10 +337,7 @@ impl BidiPage {
         .await;
     }
     let mut routes = self.routes.write().await;
-    match scope {
-      Some(scope) => routes.retain(|r| r.scope != scope),
-      None => routes.retain(|r| r.scope.is_internal()),
-    }
+    crate::route::remove_all_routes(&mut routes, scope);
     if routes.is_empty() {
       let mut ids = self.intercept_ids.write().await;
       for id in ids.drain(..) {

@@ -9,8 +9,8 @@ use serde_json::Value;
 use super::Session;
 use super::documents::{Documents, MAIN, Mark, Moved};
 use super::protocol::runtime::{
-  CallFunction, CallFunctionArgument, DisposeObject, Evaluate, ExceptionDetails, ObjectSubtype, RemoteObject,
-  UnserializableValue,
+  CallFunction, CallFunctionArgument, DisposeObject, Evaluate, ExceptionDetails, ObjectSubtype, ObjectType,
+  RemoteObject, UnserializableValue,
 };
 use super::protocol::{Command, heap, page};
 use crate::backend::common::{ENGINE_ATTEMPTS, ENGINE_MISSING, UTILITY_EVAL_WRAPPER};
@@ -40,6 +40,8 @@ pub struct Inner {
   pub(super) documents: Arc<Documents>,
   pub(super) mouse: Mutex<super::input::Buttons>,
   pub(crate) nav_request_slot: NavRequestSlot,
+  pub(super) network: super::network::Network,
+  pub(super) logs: arc_swap::ArcSwap<super::events::Logs>,
 }
 
 impl std::ops::Deref for JugglerPage {
@@ -67,14 +69,16 @@ pub struct Remote {
 }
 
 impl JugglerPage {
-  /// The page `session` was attached for.
+  /// The page `session` was attached for. It is to be used once it is
+  /// [`Self::ready`].
   #[must_use]
   pub fn attach(session: Session, target_id: &str, context_id: Option<&str>) -> Self {
     let frames = Arc::new(Mutex::new(FrameCache::new("")));
     let documents = Arc::new(Documents::new(Arc::clone(&frames)));
     let follow = Arc::clone(&documents);
     session.observe(Arc::new(move |event| follow.observe(event)));
-    Self(Arc::new(Inner {
+    let events = session.events();
+    let page = Self(Arc::new(Inner {
       shared: SharedPageState::with_frame_cache(frames),
       session,
       target_id: target_id.into(),
@@ -82,7 +86,48 @@ impl JugglerPage {
       documents,
       mouse: Mutex::default(),
       nav_request_slot: NavRequestSlot::new(),
-    }))
+      network: super::network::Network::default(),
+      logs: arc_swap::ArcSwap::default(),
+    }));
+    page.listen(events);
+    page
+  }
+
+  /// See [`Documents::ready`].
+  ///
+  /// # Errors
+  /// When the page closes first, as one does that turns into a download.
+  pub async fn ready(&self) -> Result<()> {
+    let mut events = self.events.subscribe();
+    if self.is_closed() {
+      return Err(FerriError::target_closed(None));
+    }
+    let closed = async {
+      while let Some(event) = events.recv().await {
+        if matches!(event, crate::events::PageEvent::Close) {
+          return;
+        }
+      }
+    };
+    tokio::select! {
+      biased;
+      ready = self.documents.ready() => ready,
+      () = closed => Err(FerriError::target_closed(None)),
+    }
+  }
+
+  /// Write what the page tells of to the caller's logs from now on.
+  pub fn attach_listeners(
+    &self,
+    console: Arc<tokio::sync::RwLock<Vec<crate::console_message::ConsoleMessage>>>,
+    network: Arc<tokio::sync::RwLock<Vec<crate::network::Request>>>,
+    dialogs: Arc<tokio::sync::RwLock<Vec<crate::state::DialogEvent>>>,
+  ) {
+    self.logs.store(Arc::new(super::events::Logs {
+      console,
+      network,
+      dialogs,
+    }));
   }
 
   #[must_use]
@@ -453,7 +498,7 @@ impl JugglerPage {
         self.documents.moved(since, NavLifecycle::Commit).await?;
         return Ok(None);
       };
-      self.documents.reached(&navigation, since, lifecycle).await?;
+      self.documents.reached(&navigation, url, since, lifecycle).await?;
       Ok(
         self
           .nav_request_slot
@@ -590,13 +635,17 @@ fn decode(context: &Arc<str>, result: &RemoteObject, by_value: bool) -> Result<E
       _ => SerializedValue::Special(SpecialValue::Undefined),
     }));
   }
+  Ok(EvaluateResult::Handle(
+    remote_or_value(context, result),
+    result.subtype == Some(ObjectSubtype::Node),
+  ))
+}
+
+pub(super) fn remote_or_value(context: &Arc<str>, result: &RemoteObject) -> JSHandleBacking {
   if let Some(Remote { context, object }) = remote(context, result) {
-    return Ok(EvaluateResult::Handle(
-      JSHandleBacking::Remote(HandleRemote::Juggler { context, object }),
-      result.subtype == Some(ObjectSubtype::Node),
-    ));
+    return JSHandleBacking::Remote(HandleRemote::Juggler { context, object });
   }
-  let value = match (result.unserializable_value, &result.value) {
+  JSHandleBacking::Value(match (result.unserializable_value, &result.value) {
     (Some(special), _) => SerializedValue::Special(match special {
       UnserializableValue::NaN => SpecialValue::NaN,
       UnserializableValue::Infinity => SpecialValue::Infinity,
@@ -606,8 +655,43 @@ fn decode(context: &Arc<str>, result: &RemoteObject, by_value: bool) -> Result<E
     (None, None) => SerializedValue::Special(SpecialValue::Undefined),
     (None, Some(Value::Null)) => SerializedValue::Special(SpecialValue::Null),
     (None, Some(value)) => SerializedValue::from_json(value, &mut SerializationContext::default()),
-  };
-  Ok(EvaluateResult::Handle(JSHandleBacking::Value(value), false))
+  })
+}
+
+/// What a remote object looks like in a message, after
+/// `ffExecutionContext.ts::renderPreview`: Firefox sends no description.
+pub(super) fn preview(object: &RemoteObject) -> Option<String> {
+  if object.r#type == Some(ObjectType::Undefined) {
+    return Some("undefined".to_string());
+  }
+  if let Some(special) = object.unserializable_value {
+    let name = match special {
+      UnserializableValue::NaN => "NaN",
+      UnserializableValue::Infinity => "Infinity",
+      UnserializableValue::NegInfinity => "-Infinity",
+      UnserializableValue::NegZero => "-0",
+    };
+    return Some(name.to_string());
+  }
+  if object.r#type == Some(ObjectType::Symbol) {
+    return Some("Symbol()".to_string());
+  }
+  let subtype = object.subtype.and_then(|subtype| match serde_json::to_value(subtype) {
+    Ok(Value::String(name)) => Some(name),
+    _ => None,
+  });
+  match (subtype.as_deref(), &object.value) {
+    (Some("regexp"), _) => Some("RegExp".to_string()),
+    (Some("weakmap"), _) => Some("WeakMap".to_string()),
+    (Some("weakset"), _) => Some("WeakSet".to_string()),
+    (Some(name), _) => {
+      let (first, rest) = name.split_at_checked(1)?;
+      Some(first.to_ascii_uppercase() + rest)
+    },
+    (None, Some(Value::String(text))) => Some(text.clone()),
+    (None, Some(value)) => Some(value.to_string()),
+    (None, None) => None,
+  }
 }
 
 #[cfg(test)]

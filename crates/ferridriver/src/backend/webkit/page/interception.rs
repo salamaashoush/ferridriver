@@ -71,12 +71,7 @@ impl WebKitPage {
     scope: crate::route::RouteScope,
     handler_id: Option<usize>,
   ) -> Result<()> {
-    if scope.is_internal() {
-      return Ok(());
-    }
-    self.routes.write().await.retain(|r| {
-      r.scope != scope || !r.matcher.equivalent(matcher) || handler_id.is_some_and(|id| r.handler_id() != id)
-    });
+    crate::route::remove_routes(&mut *self.routes.write().await, matcher, scope, handler_id);
     Ok(())
   }
 
@@ -88,14 +83,7 @@ impl WebKitPage {
     _behavior: crate::options::UnrouteBehavior,
     scope: Option<crate::route::RouteScope>,
   ) -> Result<()> {
-    if scope.is_some_and(crate::route::RouteScope::is_internal) {
-      return Ok(());
-    }
-    let mut routes = self.routes.write().await;
-    match scope {
-      Some(scope) => routes.retain(|r| r.scope != scope),
-      None => routes.retain(|r| r.scope.is_internal()),
-    }
+    crate::route::remove_all_routes(&mut *self.routes.write().await, scope);
     Ok(())
   }
 
