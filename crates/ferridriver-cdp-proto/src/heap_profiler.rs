@@ -43,6 +43,6 @@ impl Command for TakeHeapSnapshot {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddHeapSnapshotChunkEvent {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub chunk: String,
 }

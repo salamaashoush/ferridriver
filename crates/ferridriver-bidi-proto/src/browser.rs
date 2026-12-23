@@ -16,7 +16,7 @@ impl Command for Close {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserContextInfo {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub user_context: String,
 }
 
@@ -55,26 +55,26 @@ pub enum ClientWindowState {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientWindowInfo {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub active: bool,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub client_window: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub height: u64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub state: ClientWindowState,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub width: u64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub x: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub y: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetClientWindowsResult {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub client_windows: Vec<ClientWindowInfo>,
 }
 
@@ -90,7 +90,7 @@ impl Command for GetClientWindows {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetUserContextsResult {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub user_contexts: Vec<UserContextInfo>,
 }
 
@@ -137,7 +137,7 @@ impl Command for SetClientWindowState<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadBehaviorAllowed {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub destination_folder: String,
 }
 

@@ -36,7 +36,7 @@ impl Command for Enable {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetScriptSourceResponse {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub script_source: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub bytecode: Option<String>,
@@ -80,7 +80,7 @@ impl Command for SetSkipAllPauses {
 #[serde(rename_all = "camelCase")]
 pub struct Location {
   pub script_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub line_number: i64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub column_number: Option<i64>,
@@ -129,7 +129,7 @@ pub enum ScopeEmptyReason {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Scope {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: ScopeType,
   pub object: crate::runtime::RemoteObject,
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -146,14 +146,14 @@ pub struct Scope {
 #[serde(rename_all = "camelCase")]
 pub struct CallFrame {
   pub call_frame_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub function_name: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub function_location: Option<Location>,
   pub location: Location,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub url: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub scope_chain: Vec<Scope>,
   pub this: crate::runtime::RemoteObject,
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -199,9 +199,9 @@ pub enum PausedReason {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PausedEvent {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub call_frames: Vec<CallFrame>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub reason: PausedReason,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub data: Option<Value>,
@@ -244,7 +244,7 @@ pub enum DebugSymbolsType {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DebugSymbols {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: DebugSymbolsType,
   #[serde(rename = "externalURL", skip_serializing_if = "Option::is_none")]
   pub external_url: Option<String>,
@@ -261,20 +261,20 @@ pub struct ResolvedBreakpoint {
 #[serde(rename_all = "camelCase")]
 pub struct ScriptParsedEvent {
   pub script_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub url: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub start_line: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub start_column: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub end_line: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub end_column: i64,
   pub execution_context_id: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub hash: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub build_id: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub execution_context_aux_data: Option<Value>,

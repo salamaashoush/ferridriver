@@ -37,23 +37,23 @@ impl Command for ForcePseudoState<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CSSComputedStyleProperty {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub name: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComputedStyleExtraFields {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub is_appearance_base: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetComputedStyleForNodeResponse {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub computed_style: Vec<CSSComputedStyleProperty>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub extra_fields: Option<ComputedStyleExtraFields>,
@@ -73,22 +73,22 @@ impl Command for GetComputedStyleForNode {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceRange {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub start_line: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub start_column: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub end_line: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub end_column: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CSSProperty {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub name: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub important: Option<bool>,
@@ -109,9 +109,9 @@ pub struct CSSProperty {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShorthandEntry {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub name: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub important: Option<bool>,
@@ -122,9 +122,9 @@ pub struct ShorthandEntry {
 pub struct CSSStyle {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub style_sheet_id: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub css_properties: Vec<CSSProperty>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub shorthand_entries: Vec<ShorthandEntry>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub css_text: Option<String>,
@@ -135,24 +135,24 @@ pub struct CSSStyle {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpecificityComponent {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub text: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub a: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub b: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub c: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Specificity {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub a: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub b: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub c: i64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub components: Option<Vec<SpecificityComponent>>,
@@ -161,7 +161,7 @@ pub struct Specificity {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Value {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub text: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub range: Option<SourceRange>,
@@ -172,9 +172,9 @@ pub struct Value {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SelectorList {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub selectors: Vec<Value>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub text: String,
 }
 
@@ -213,11 +213,11 @@ pub enum CSSMediaSource {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaQueryExpression {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub unit: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub feature: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub value_range: Option<SourceRange>,
@@ -228,18 +228,18 @@ pub struct MediaQueryExpression {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaQuery {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub expressions: Vec<MediaQueryExpression>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub active: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CSSMedia {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub text: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub source: CSSMediaSource,
   #[serde(rename = "sourceURL", skip_serializing_if = "Option::is_none")]
   pub source_url: Option<String>,
@@ -254,7 +254,7 @@ pub struct CSSMedia {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CSSContainerQuery {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub text: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub range: Option<SourceRange>,
@@ -270,16 +270,16 @@ pub struct CSSContainerQuery {
   pub queries_scroll_state: Option<bool>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub queries_anchored: Option<bool>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub condition_text: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CSSSupports {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub text: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub active: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub range: Option<SourceRange>,
@@ -290,7 +290,7 @@ pub struct CSSSupports {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CSSLayer {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub text: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub range: Option<SourceRange>,
@@ -301,7 +301,7 @@ pub struct CSSLayer {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CSSScope {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub text: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub range: Option<SourceRange>,
@@ -345,7 +345,7 @@ pub struct CSSStartingStyle {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CSSNavigation {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub text: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub active: Option<bool>,
@@ -363,7 +363,7 @@ pub struct CSSRule {
   pub selector_list: SelectorList,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub nesting_selectors: Option<Vec<String>>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub origin: StyleSheetOrigin,
   pub style: CSSStyle,
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -390,18 +390,18 @@ pub struct CSSRule {
 #[serde(rename_all = "camelCase")]
 pub struct RuleMatch {
   pub rule: CSSRule,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub matching_selectors: Vec<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PseudoElementMatches {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub pseudo_type: crate::dom::PseudoType,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub pseudo_identifier: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub matches: Vec<RuleMatch>,
 }
 
@@ -410,14 +410,14 @@ pub struct PseudoElementMatches {
 pub struct InheritedStyleEntry {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub inline_style: Option<CSSStyle>,
-  #[serde(rename = "matchedCSSRules", default)]
+  #[serde(rename = "matchedCSSRules", default, deserialize_with = "crate::or_default")]
   pub matched_css_rules: Vec<RuleMatch>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InheritedPseudoElementMatches {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub pseudo_elements: Vec<PseudoElementMatches>,
 }
 
@@ -426,7 +426,7 @@ pub struct InheritedPseudoElementMatches {
 pub struct CSSKeyframeRule {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub style_sheet_id: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub origin: StyleSheetOrigin,
   pub key_text: Value,
   pub style: CSSStyle,
@@ -436,7 +436,7 @@ pub struct CSSKeyframeRule {
 #[serde(rename_all = "camelCase")]
 pub struct CSSKeyframesRule {
   pub animation_name: Value,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub keyframes: Vec<CSSKeyframeRule>,
 }
 
@@ -446,10 +446,10 @@ pub struct CSSPositionTryRule {
   pub name: Value,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub style_sheet_id: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub origin: StyleSheetOrigin,
   pub style: CSSStyle,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub active: bool,
 }
 
@@ -458,7 +458,7 @@ pub struct CSSPositionTryRule {
 pub struct CSSPropertyRule {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub style_sheet_id: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub origin: StyleSheetOrigin,
   pub property_name: Value,
   pub style: CSSStyle,
@@ -467,13 +467,13 @@ pub struct CSSPropertyRule {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CSSPropertyRegistration {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub property_name: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub initial_value: Option<Value>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub inherits: bool,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub syntax: String,
 }
 
@@ -516,7 +516,7 @@ pub enum CSSAtRuleSubsection {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CSSAtRule {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: CSSAtRuleType,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub subsection: Option<CSSAtRuleSubsection>,
@@ -524,7 +524,7 @@ pub struct CSSAtRule {
   pub name: Option<Value>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub style_sheet_id: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub origin: StyleSheetOrigin,
   pub style: CSSStyle,
 }
@@ -532,9 +532,9 @@ pub struct CSSAtRule {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CSSFunctionParameter {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub name: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: String,
 }
 
@@ -549,9 +549,9 @@ pub struct CSSFunctionConditionNode {
   pub supports: Option<CSSSupports>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub navigation: Option<CSSNavigation>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub children: Vec<CSSFunctionNode>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub condition_text: String,
 }
 
@@ -570,11 +570,11 @@ pub struct CSSFunctionRule {
   pub name: Value,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub style_sheet_id: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub origin: StyleSheetOrigin,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub parameters: Vec<CSSFunctionParameter>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub children: Vec<CSSFunctionNode>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub origin_tree_scope_node_id: Option<i64>,
@@ -627,7 +627,7 @@ impl Command for GetMatchedStylesForNode {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetStyleSheetTextResponse {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub text: String,
 }
 
@@ -655,18 +655,18 @@ impl Command for StartRuleUsageTracking {
 #[serde(rename_all = "camelCase")]
 pub struct RuleUsage {
   pub style_sheet_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub start_offset: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub end_offset: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub used: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StopRuleUsageTrackingResponse {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub rule_usage: Vec<RuleUsage>,
 }
 
@@ -684,35 +684,35 @@ impl Command for StopRuleUsageTracking {
 pub struct CSSStyleSheetHeader {
   pub style_sheet_id: String,
   pub frame_id: String,
-  #[serde(rename = "sourceURL", default)]
+  #[serde(rename = "sourceURL", default, deserialize_with = "crate::or_default")]
   pub source_url: String,
   #[serde(rename = "sourceMapURL", skip_serializing_if = "Option::is_none")]
   pub source_map_url: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub origin: StyleSheetOrigin,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub title: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub owner_node: Option<i64>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub disabled: bool,
   #[serde(rename = "hasSourceURL", skip_serializing_if = "Option::is_none")]
   pub has_source_url: Option<bool>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub is_inline: bool,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub is_mutable: bool,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub is_constructed: bool,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub start_line: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub start_column: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub length: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub end_line: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub end_column: f64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub loading_failed: Option<bool>,

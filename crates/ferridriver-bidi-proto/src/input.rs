@@ -15,23 +15,23 @@ pub struct PauseAction {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NoneSourceActions {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub actions: Vec<PauseAction>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyDownAction {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyUpAction {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: String,
 }
 
@@ -53,9 +53,9 @@ pub enum KeySourceAction {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeySourceActions {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub actions: Vec<KeySourceAction>,
 }
 
@@ -83,7 +83,7 @@ pub struct PointerParameters {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PointerDownAction {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub button: u64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub width: Option<u64>,
@@ -119,7 +119,7 @@ pub struct PointerDownAction {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PointerUpAction {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub button: u64,
 }
 
@@ -127,7 +127,7 @@ pub struct PointerUpAction {
 #[serde(rename_all = "camelCase")]
 #[serde(tag = "type", rename = "element")]
 pub struct ElementOrigin {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub element: crate::script::SharedReference,
 }
 
@@ -144,9 +144,17 @@ pub enum Origin {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PointerMoveAction {
-  #[serde(serialize_with = "crate::values::number", default)]
+  #[serde(
+    serialize_with = "crate::values::number",
+    default,
+    deserialize_with = "crate::or_default"
+  )]
   pub x: f64,
-  #[serde(serialize_with = "crate::values::number", default)]
+  #[serde(
+    serialize_with = "crate::values::number",
+    default,
+    deserialize_with = "crate::or_default"
+  )]
   pub y: f64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub duration: Option<u64>,
@@ -203,24 +211,24 @@ pub enum PointerSourceAction {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PointerSourceActions {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub id: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub parameters: Option<PointerParameters>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub actions: Vec<PointerSourceAction>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WheelScrollAction {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub x: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub y: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub delta_x: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub delta_y: i64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub duration: Option<u64>,
@@ -244,9 +252,9 @@ pub enum WheelSourceAction {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WheelSourceActions {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub actions: Vec<WheelSourceAction>,
 }
 
@@ -311,6 +319,6 @@ pub struct FileDialogInfo {
   pub user_context: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub element: Option<crate::script::SharedReference>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub multiple: bool,
 }

@@ -138,7 +138,7 @@ pub enum DeepSerializedValueType {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeepSerializedValue {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: DeepSerializedValueType,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub value: Option<Value>,
@@ -177,9 +177,9 @@ pub enum PropertyPreviewType {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PropertyPreview {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub name: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: PropertyPreviewType,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub value: Option<String>,
@@ -200,15 +200,15 @@ pub struct EntryPreview {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectPreview {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: ObjectType,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub subtype: Option<ObjectSubtype>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub description: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub overflow: bool,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub properties: Vec<PropertyPreview>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub entries: Option<Vec<EntryPreview>>,
@@ -217,7 +217,7 @@ pub struct ObjectPreview {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomPreview {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub header: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub body_getter_id: Option<String>,
@@ -226,7 +226,7 @@ pub struct CustomPreview {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteObject {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: ObjectType,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub subtype: Option<ObjectSubtype>,
@@ -255,21 +255,21 @@ pub struct RemoteObject {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallFrame {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub function_name: String,
   pub script_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub url: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub line_number: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub column_number: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StackTraceId {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub id: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub debugger_id: Option<String>,
@@ -280,7 +280,7 @@ pub struct StackTraceId {
 pub struct StackTrace {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub description: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub call_frames: Vec<CallFrame>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub parent: Option<Box<StackTrace>>,
@@ -291,13 +291,13 @@ pub struct StackTrace {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExceptionDetails {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub exception_id: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub text: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub line_number: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub column_number: i64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub script_id: Option<String>,
@@ -376,7 +376,7 @@ pub enum SerializationOptionsSerialization {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SerializationOptions {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub serialization: SerializationOptionsSerialization,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub max_depth: Option<i64>,
@@ -489,7 +489,7 @@ impl Command for Evaluate<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PropertyDescriptor {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub name: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub value: Option<RemoteObject>,
@@ -499,9 +499,9 @@ pub struct PropertyDescriptor {
   pub get: Option<RemoteObject>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub set: Option<RemoteObject>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub configurable: bool,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub enumerable: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub was_thrown: Option<bool>,
@@ -514,7 +514,7 @@ pub struct PropertyDescriptor {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InternalPropertyDescriptor {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub name: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub value: Option<RemoteObject>,
@@ -523,7 +523,7 @@ pub struct InternalPropertyDescriptor {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrivatePropertyDescriptor {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub name: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub value: Option<RemoteObject>,
@@ -536,7 +536,7 @@ pub struct PrivatePropertyDescriptor {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetPropertiesResponse {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub result: Vec<PropertyDescriptor>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub internal_properties: Option<Vec<InternalPropertyDescriptor>>,
@@ -625,9 +625,9 @@ impl Command for RemoveBinding<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BindingCalledEvent {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub name: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub payload: String,
   pub execution_context_id: i64,
 }
@@ -679,12 +679,12 @@ pub enum ConsoleAPICalledType {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsoleAPICalledEvent {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: ConsoleAPICalledType,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub args: Vec<RemoteObject>,
   pub execution_context_id: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub timestamp: f64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub stack_trace: Option<StackTrace>,
@@ -695,7 +695,7 @@ pub struct ConsoleAPICalledEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExceptionThrownEvent {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub timestamp: f64,
   pub exception_details: ExceptionDetails,
 }
@@ -704,9 +704,9 @@ pub struct ExceptionThrownEvent {
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionContextDescription {
   pub id: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub origin: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub name: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub unique_id: Option<String>,

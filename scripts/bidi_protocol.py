@@ -134,8 +134,8 @@ ALONE = {'ChannelValue': 'ChannelArgument'}
 READ = {'NodeRemoteValue'}
 # What is written into a command, where null is not the same as nothing.
 RESETS = {'MediaFeatures'}
-# What names something must be there; any other plain field may be missing,
-# from a browser that is behind the standard.
+# What names something must be there; any other plain field may be missing
+# or null, from a browser that is behind the standard or has none to tell.
 IDS = {'BrowsingContext.BrowsingContext', 'Network.Request'}
 # The types that have a default, and those of them that hold an id: what is
 # one of these has to be there too.
@@ -326,7 +326,7 @@ def struct(name, fields, domain, borrow=False, extra='', attr=''):
             attrs.append('skip_serializing_if = "Option::is_none"')
         elif not has_default(ty, domain): plain_all = False
         elif '.'.join(named(t, d) or ()) in IDS or path(ty, domain) in STRICT: STRICT.add(out_path)
-        elif not borrow: attrs.append('default')
+        elif not borrow: attrs.append('default, deserialize_with = "crate::or_default"')
         held |= "'a" in ty
         lines.append((f'  #[serde({", ".join(attrs)})]\n' if attrs else '') + f'  pub {snake(n)}: {ty},\n')
     if plain_all: DEFAULTS.add(out_path)

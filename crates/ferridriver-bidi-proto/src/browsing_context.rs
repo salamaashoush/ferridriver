@@ -18,7 +18,7 @@ impl Command for Activate<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureScreenshotResult {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub data: String,
 }
 
@@ -37,7 +37,7 @@ pub enum CaptureScreenshotOrigin {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageFormat {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: String,
   #[serde(
     serialize_with = "crate::values::number_if_any",
@@ -49,20 +49,36 @@ pub struct ImageFormat {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BoxClipRectangle {
-  #[serde(serialize_with = "crate::values::number", default)]
+  #[serde(
+    serialize_with = "crate::values::number",
+    default,
+    deserialize_with = "crate::or_default"
+  )]
   pub x: f64,
-  #[serde(serialize_with = "crate::values::number", default)]
+  #[serde(
+    serialize_with = "crate::values::number",
+    default,
+    deserialize_with = "crate::or_default"
+  )]
   pub y: f64,
-  #[serde(serialize_with = "crate::values::number", default)]
+  #[serde(
+    serialize_with = "crate::values::number",
+    default,
+    deserialize_with = "crate::or_default"
+  )]
   pub width: f64,
-  #[serde(serialize_with = "crate::values::number", default)]
+  #[serde(
+    serialize_with = "crate::values::number",
+    default,
+    deserialize_with = "crate::or_default"
+  )]
   pub height: f64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ElementClipRectangle {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub element: crate::script::SharedReference,
 }
 
@@ -160,16 +176,16 @@ impl Command for Create<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BaseInfo {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub children: Option<Vec<BaseInfo>>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub client_window: String,
   pub context: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub original_opener: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub url: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub user_context: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub parent: Option<String>,
@@ -178,7 +194,7 @@ pub struct BaseInfo {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetTreeResult {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub contexts: Vec<BaseInfo>,
 }
 
@@ -216,7 +232,7 @@ impl Command for HandleUserPrompt<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocateNodesResult {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub nodes: Vec<crate::script::NodeRemoteValue>,
 }
 
@@ -232,14 +248,14 @@ pub struct AccessibilityLocatorValue {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccessibilityLocator {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: AccessibilityLocatorValue,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CssLocator {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: String,
 }
 
@@ -270,7 +286,7 @@ pub enum InnerTextLocatorMatchType {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InnerTextLocator {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub ignore_case: Option<bool>,
@@ -283,7 +299,7 @@ pub struct InnerTextLocator {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct XPathLocator {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: String,
 }
 
@@ -327,9 +343,9 @@ impl Command for LocateNodes<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NavigateResult {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub navigation: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub url: String,
 }
 
@@ -364,7 +380,7 @@ impl Command for Navigate<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrintResult {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub data: String,
 }
 
@@ -488,9 +504,9 @@ impl Command for SetBypassCsp<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Viewport {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub width: u64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub height: u64,
 }
 
@@ -515,9 +531,9 @@ impl Command for SetViewport<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartScreencastResult {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub screencast: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub path: String,
 }
 
@@ -552,7 +568,7 @@ impl Command for StartScreencast<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StopScreencastResult {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub path: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub error: Option<String>,
@@ -584,20 +600,20 @@ impl Command for TraverseHistory<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextCreatedParameters {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub children: Option<Vec<BaseInfo>>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub client_window: String,
   pub context: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub original_opener: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub url: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub user_context: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub parent: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub has_planned_navigation: bool,
 }
 
@@ -605,11 +621,11 @@ pub struct ContextCreatedParameters {
 #[serde(rename_all = "camelCase")]
 pub struct BaseNavigationInfo {
   pub context: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub navigation: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub timestamp: u64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub url: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub user_context: Option<String>,
@@ -619,9 +635,9 @@ pub struct BaseNavigationInfo {
 #[serde(rename_all = "camelCase")]
 pub struct HistoryUpdatedParameters {
   pub context: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub timestamp: u64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub url: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub user_context: Option<String>,
@@ -630,16 +646,16 @@ pub struct HistoryUpdatedParameters {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadWillBeginParams {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub download: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub suggested_filename: String,
   pub context: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub navigation: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub timestamp: u64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub url: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub user_context: Option<String>,
@@ -648,14 +664,14 @@ pub struct DownloadWillBeginParams {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadCanceledParams {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub download: String,
   pub context: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub navigation: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub timestamp: u64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub url: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub user_context: Option<String>,
@@ -664,16 +680,16 @@ pub struct DownloadCanceledParams {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadCompleteParams {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub download: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub filepath: Option<String>,
   pub context: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub navigation: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub timestamp: u64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub url: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub user_context: Option<String>,
@@ -712,9 +728,9 @@ pub enum UserPromptType {
 #[serde(rename_all = "camelCase")]
 pub struct UserPromptClosedParameters {
   pub context: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub accepted: bool,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: UserPromptType,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub user_context: Option<String>,
@@ -726,11 +742,11 @@ pub struct UserPromptClosedParameters {
 #[serde(rename_all = "camelCase")]
 pub struct UserPromptOpenedParameters {
   pub context: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub handler: crate::session::UserPromptHandlerType,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub message: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: UserPromptType,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub user_context: Option<String>,

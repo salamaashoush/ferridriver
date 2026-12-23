@@ -20,9 +20,9 @@ impl Command for Close<'_> {
 pub struct ReadResponse {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub base64_encoded: Option<bool>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub data: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub eof: bool,
 }
 

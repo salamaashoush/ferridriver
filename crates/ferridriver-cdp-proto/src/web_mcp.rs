@@ -17,7 +17,7 @@ impl Command for Enable {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InvokeToolResponse {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub invocation_id: String,
 }
 
@@ -65,9 +65,9 @@ pub enum InvocationStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolRespondedEvent {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub invocation_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub status: InvocationStatus,
   #[serde(
     default,

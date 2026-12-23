@@ -7,7 +7,7 @@ use crate::{Command, EmptyResponse};
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SharedReference {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub shared_id: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub handle: Option<String>,
@@ -28,9 +28,9 @@ pub enum NodePropertiesMode {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeProperties {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub node_type: u64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub child_node_count: u64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub attributes: Option<std::collections::BTreeMap<String, String>>,
@@ -89,27 +89,27 @@ pub struct SerializationOptions {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StackFrame {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub column_number: u64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub function_name: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub line_number: u64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub url: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StackTrace {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub call_frames: Vec<StackFrame>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddPreloadScriptResult {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub script: String,
 }
 
@@ -128,7 +128,7 @@ pub enum ResultOwnership {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelProperties {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub channel: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub serialization_options: Option<SerializationOptions>,
@@ -140,7 +140,7 @@ pub struct ChannelProperties {
 #[serde(rename_all = "camelCase")]
 #[serde(tag = "type", rename = "channel")]
 pub struct ChannelArgument {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: ChannelProperties,
 }
 
@@ -189,7 +189,7 @@ impl Command for Disown<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StringValue {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: String,
 }
 
@@ -226,14 +226,14 @@ pub struct NumberValue {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BooleanValue {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BigIntValue {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: String,
 }
 
@@ -287,7 +287,7 @@ pub struct FunctionRemoteValue {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegExpValue {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub pattern: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub flags: Option<String>,
@@ -296,7 +296,7 @@ pub struct RegExpValue {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegExpRemoteValue {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: RegExpValue,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub handle: Option<String>,
@@ -307,7 +307,7 @@ pub struct RegExpRemoteValue {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DateRemoteValue {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub handle: Option<String>,
@@ -511,33 +511,33 @@ pub enum RemoteValue {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvaluateResultSuccess {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub result: RemoteValue,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub realm: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExceptionDetails {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub column_number: u64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub exception: RemoteValue,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub line_number: u64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub stack_trace: StackTrace,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub text: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvaluateResultException {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub exception_details: ExceptionDetails,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub realm: String,
 }
 
@@ -557,21 +557,21 @@ pub enum EvaluateResult {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelValue {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: ChannelProperties,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArrayLocalValue {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: Vec<LocalValue>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DateLocalValue {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: String,
 }
 
@@ -585,35 +585,35 @@ pub enum LocalKey {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MapLocalValue {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: Vec<(LocalKey, LocalValue)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectLocalValue {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: Vec<(LocalKey, LocalValue)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegExpLocalValue {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: RegExpValue,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetLocalValue {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: Vec<LocalValue>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteObjectReference {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub handle: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub shared_id: Option<String>,
@@ -699,9 +699,9 @@ impl Command for Evaluate<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowRealmInfo {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub realm: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub origin: String,
   pub context: String,
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -713,65 +713,65 @@ pub struct WindowRealmInfo {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DedicatedWorkerRealmInfo {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub realm: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub origin: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub owners: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SharedWorkerRealmInfo {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub realm: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub origin: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceWorkerRealmInfo {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub realm: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub origin: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerRealmInfo {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub realm: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub origin: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaintWorkletRealmInfo {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub realm: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub origin: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioWorkletRealmInfo {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub realm: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub origin: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkletRealmInfo {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub realm: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub origin: String,
 }
 
@@ -803,7 +803,7 @@ pub enum RealmInfo {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetRealmsResult {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub realms: Vec<RealmInfo>,
 }
 
@@ -859,7 +859,7 @@ impl Command for RemovePreloadScript<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Source {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub realm: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub context: Option<String>,
@@ -870,17 +870,17 @@ pub struct Source {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageParameters {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub channel: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub data: RemoteValue,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub source: Source,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RealmDestroyedParameters {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub realm: String,
 }

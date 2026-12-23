@@ -34,9 +34,17 @@ impl Command for SetForcedColorsModeThemeOverride<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GeolocationCoordinates {
-  #[serde(serialize_with = "crate::values::number", default)]
+  #[serde(
+    serialize_with = "crate::values::number",
+    default,
+    deserialize_with = "crate::or_default"
+  )]
   pub latitude: f64,
-  #[serde(serialize_with = "crate::values::number", default)]
+  #[serde(
+    serialize_with = "crate::values::number",
+    default,
+    deserialize_with = "crate::or_default"
+  )]
   pub longitude: f64,
   #[serde(
     serialize_with = "crate::values::number_if_any",
@@ -496,9 +504,9 @@ impl Command for SetNetworkConditions<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenArea {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub width: u64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub height: u64,
 }
 
@@ -548,9 +556,9 @@ pub enum ScreenOrientationType {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenOrientation {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub natural: ScreenOrientationNatural,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: ScreenOrientationType,
 }
 

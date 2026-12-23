@@ -75,20 +75,20 @@ pub enum ScreenOrientationType {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenOrientation {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: ScreenOrientationType,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub angle: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DisplayFeature {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub orientation: crate::dom::ScrollOrientation,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub offset: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub mask_length: i64,
 }
 
@@ -107,7 +107,7 @@ pub enum DevicePostureType {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DevicePosture {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: DevicePostureType,
 }
 
@@ -194,9 +194,9 @@ impl Command for SetDeviceMetricsOverride {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaFeature {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub name: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: String,
 }
 
@@ -288,9 +288,9 @@ impl Command for SetTimezoneOverride<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserAgentBrandVersion {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub brand: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub version: String,
 }
 
@@ -303,15 +303,15 @@ pub struct UserAgentMetadata {
   pub full_version_list: Option<Vec<UserAgentBrandVersion>>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub full_version: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub platform: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub platform_version: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub architecture: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub model: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub mobile: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub bitness: Option<String>,

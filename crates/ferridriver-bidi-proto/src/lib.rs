@@ -5,8 +5,8 @@
 //! standard. A command names its method and the answer it gets, so neither
 //! can be mixed up with another's.
 //!
-//! The browser may be behind the standard. A plain field it leaves out has
-//! its default, and a word the protocol does not have is `Unknown`. The id
+//! The browser may be behind the standard. A plain field it leaves out, or
+//! has `null` for, has its default, and a word the protocol does not have is `Unknown`. The id
 //! of a browsing context or a request must be there.
 
 #![expect(
@@ -29,6 +29,7 @@ mod values;
 pub mod web_extension;
 
 pub use events::BidiEvent;
+use ferridriver_types::protocol::or_default;
 pub use ferridriver_types::protocol::{Command, EmptyResponse, Event};
 
 #[cfg(test)]
@@ -178,6 +179,9 @@ mod tests {
   fn an_event_may_leave_out_all_but_its_ids() {
     assert!(event("browsingContext.load", &json!({ "context": "ctx-1" })).is_ok());
     assert!(event("browsingContext.load", &json!({ "url": "https://example.com/" })).is_err());
+    // What Firefox says of a tab that is gone.
+    let gone = json!({ "context": "ctx-1", "clientWindow": null, "url": null, "userContext": null, "children": null });
+    assert!(event("browsingContext.contextDestroyed", &gone).is_ok());
     assert!(event("network.responseStarted", &json!({ "request": { "request": "1" } })).is_ok());
     assert!(event("network.responseStarted", &json!({ "context": "ctx-1" })).is_err());
   }

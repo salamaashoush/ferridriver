@@ -53,7 +53,7 @@ impl Command for AttachToBrowserTarget {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloseTargetResponse {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub success: bool,
 }
 
@@ -95,7 +95,7 @@ impl Command for CreateBrowserContext<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetBrowserContextsResponse {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub browser_context_ids: Vec<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub default_browser_context_id: Option<String>,
@@ -196,13 +196,13 @@ impl Command for DisposeBrowserContext<'_> {
 #[serde(rename_all = "camelCase")]
 pub struct TargetInfo {
   pub target_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub title: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub url: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub attached: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub parent_id: Option<String>,
@@ -225,7 +225,7 @@ pub struct TargetInfo {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetTargetsResponse {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub target_infos: Vec<TargetInfo>,
 }
 
@@ -284,7 +284,7 @@ impl Command for SetDiscoverTargets {
 pub struct AttachedToTargetEvent {
   pub session_id: String,
   pub target_info: TargetInfo,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub waiting_for_debugger: bool,
 }
 

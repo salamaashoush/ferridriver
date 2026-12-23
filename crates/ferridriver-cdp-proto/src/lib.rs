@@ -6,8 +6,8 @@
 //! so neither can be mixed up with another's.
 //!
 //! The browser may be an older Chrome or another engine that speaks CDP. A
-//! plain field it leaves out has its default, and one the protocol calls
-//! experimental is an `Option`. An id must be there.
+//! plain field it leaves out, or has `null` for, has its default, and one
+//! the protocol calls experimental is an `Option`. An id must be there.
 
 #![expect(clippy::struct_field_names, reason = "these are the names of the protocol")]
 #![expect(
@@ -40,8 +40,8 @@ pub mod tracing;
 pub mod web_mcp;
 
 pub use events::CdpEvent;
-use ferridriver_types::protocol::present;
 pub use ferridriver_types::protocol::{Command, EmptyResponse, Event};
+use ferridriver_types::protocol::{or_default, present};
 use serde::Deserialize;
 
 /// The site a partitioned cookie is kept for. Chrome before 129 gives the

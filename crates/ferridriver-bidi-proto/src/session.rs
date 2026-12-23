@@ -7,9 +7,9 @@ use crate::{Command, EmptyResponse};
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatusResult {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub ready: bool,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub message: String,
 }
 
@@ -25,9 +25,9 @@ impl Command for Status {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewResult {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub session_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub capabilities: serde_json::Value,
 }
 
@@ -54,7 +54,7 @@ impl Command for End {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubscribeResult {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub subscription: String,
 }
 
@@ -108,7 +108,7 @@ pub struct ManualProxyConfiguration {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PacProxyConfiguration {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub proxy_autoconfig_url: String,
 }
 

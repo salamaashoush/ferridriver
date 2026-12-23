@@ -16,9 +16,9 @@ pub struct PartitionKey {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetCookiesResult {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub cookies: Vec<crate::network::Cookie>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub partition_key: PartitionKey,
 }
 
@@ -90,18 +90,18 @@ impl Command for GetCookies {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetCookieResult {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub partition_key: PartitionKey,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PartialCookie {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub name: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: crate::network::BytesValue,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub domain: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub path: Option<String>,
@@ -131,7 +131,7 @@ impl Command for SetCookie {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeleteCookiesResult {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub partition_key: PartitionKey,
 }
 

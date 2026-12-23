@@ -7,18 +7,18 @@ use crate::Command;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventListener {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub use_capture: bool,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub passive: bool,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub once: bool,
   pub script_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub line_number: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub column_number: i64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub handler: Option<crate::runtime::RemoteObject>,
@@ -31,7 +31,7 @@ pub struct EventListener {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetEventListenersResponse {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub listeners: Vec<EventListener>,
 }
 

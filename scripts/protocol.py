@@ -300,7 +300,7 @@ def struct(d, name, fields, borrow, extra=''):
         absent = not borrow and t == ('name', 'any') and name in ('RemoteObject', 'ExceptionDetails', 'CallFunctionArgument', 'CallArgument', 'ToolRespondedEvent')
         if absent: opt = True
         attrs = [] if camel(n) == n else [f'rename = "{n}"']
-        if not opt and lenient(t, d, borrow): attrs.append('default')
+        if not opt and lenient(t, d, borrow): attrs += ['default', 'deserialize_with = "crate::or_default"']
         read = 'crate::present' if absent else 'crate::partition_key' if ty.endswith('CookiePartitionKey') and not borrow else None
         if opt: ty = f'Option<{ty}>' ; attrs += (['default', f'deserialize_with = "{read}"'] if read else []) + ['skip_serializing_if = "Option::is_none"']
         lines.append(('' if not attrs else f'  #[serde({", ".join(attrs)})]\n') + f'  pub {snake(n)}: {ty},\n')

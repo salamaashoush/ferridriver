@@ -138,14 +138,14 @@ impl Command for Start<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DataCollectedEvent {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TracingCompleteEvent {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub data_loss_occurred: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub stream: Option<String>,

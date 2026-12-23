@@ -9,14 +9,14 @@ use crate::{Command, EmptyResponse};
 pub struct AdScriptIdentifier {
   pub script_id: String,
   pub debugger_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub name: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdAncestry {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub ancestry_chain: Vec<AdScriptIdentifier>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub root_script_filterlist_rule: Option<String>,
@@ -193,9 +193,9 @@ pub enum TrustTokenParamsRefreshPolicy {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrustTokenParams {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub operation: TrustTokenOperationType,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub refresh_policy: TrustTokenParamsRefreshPolicy,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub issuers: Option<Vec<String>>,
@@ -204,13 +204,13 @@ pub struct TrustTokenParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Request {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub url: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub url_fragment: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub method: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub headers: std::collections::BTreeMap<String, String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub post_data: Option<String>,
@@ -220,9 +220,9 @@ pub struct Request {
   pub post_data_entries: Option<Vec<PostDataEntry>>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub mixed_content_type: Option<crate::security::MixedContentType>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub initial_priority: ResourcePriority,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub referrer_policy: RequestReferrerPolicy,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub is_link_preload: Option<bool>,
@@ -257,9 +257,9 @@ impl Command for ClearBrowserCookies {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CookiePartitionKey {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub top_level_site: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub has_cross_site_ancestor: bool,
 }
 
@@ -362,9 +362,9 @@ impl Command for Enable {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetResponseBodyResponse {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub body: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub base64_encoded: bool,
 }
 
@@ -404,7 +404,7 @@ impl Command for SetCacheDisabled {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetCookieResponse {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub success: bool,
 }
 
@@ -487,9 +487,9 @@ impl Command for SetCookie<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CookieParam {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub name: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub url: Option<String>,
@@ -665,9 +665,9 @@ pub enum CorsError {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CorsErrorStatus {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub cors_error: CorsError,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub failed_parameter: String,
 }
 
@@ -675,11 +675,11 @@ pub struct CorsErrorStatus {
 #[serde(rename_all = "camelCase")]
 pub struct LoadingFailedEvent {
   pub request_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub timestamp: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: ResourceType,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub error_text: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub canceled: Option<bool>,
@@ -693,9 +693,9 @@ pub struct LoadingFailedEvent {
 #[serde(rename_all = "camelCase")]
 pub struct LoadingFinishedEvent {
   pub request_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub timestamp: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub encoded_data_length: f64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub encoded_body_length: Option<f64>,
@@ -728,7 +728,7 @@ pub enum InitiatorType {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Initiator {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: InitiatorType,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub stack: Option<crate::runtime::StackTrace>,
@@ -774,23 +774,23 @@ pub struct ServiceWorkerRouterInfo {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceTiming {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub request_time: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub proxy_start: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub proxy_end: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub dns_start: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub dns_end: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub connect_start: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub connect_end: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub ssl_start: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub ssl_end: f64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub worker_start: Option<f64>,
@@ -804,9 +804,9 @@ pub struct ResourceTiming {
   pub worker_router_evaluation_start: Option<f64>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub worker_cache_lookup_start: Option<f64>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub send_start: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub send_end: f64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub push_start: Option<f64>,
@@ -814,7 +814,7 @@ pub struct ResourceTiming {
   pub push_end: Option<f64>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub receive_headers_start: Option<f64>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub receive_headers_end: f64,
 }
 
@@ -861,21 +861,21 @@ pub enum AlternateProtocolUsage {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignedCertificateTimestamp {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub status: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub origin: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub log_description: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub log_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub timestamp: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub hash_algorithm: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub signature_algorithm: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub signature_data: String,
 }
 
@@ -896,61 +896,61 @@ pub enum CertificateTransparencyCompliance {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecurityDetails {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub protocol: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub key_exchange: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub key_exchange_group: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub cipher: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub mac: Option<String>,
   pub certificate_id: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub subject_name: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub san_list: Vec<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub issuer: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub valid_from: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub valid_to: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub signed_certificate_timestamp_list: Vec<SignedCertificateTimestamp>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub certificate_transparency_compliance: CertificateTransparencyCompliance,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub server_signature_algorithm: Option<i64>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub encrypted_client_hello: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Response {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub url: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub status: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub status_text: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub headers: std::collections::BTreeMap<String, String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub headers_text: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub mime_type: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub charset: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub request_headers: Option<std::collections::BTreeMap<String, String>>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub request_headers_text: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub connection_reused: bool,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub connection_id: f64,
   #[serde(rename = "remoteIPAddress", skip_serializing_if = "Option::is_none")]
   pub remote_ip_address: Option<String>,
@@ -966,7 +966,7 @@ pub struct Response {
   pub from_early_hints: Option<bool>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub service_worker_router_info: Option<ServiceWorkerRouterInfo>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub encoded_data_length: f64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub timing: Option<ResourceTiming>,
@@ -980,7 +980,7 @@ pub struct Response {
   pub protocol: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub alternate_protocol_usage: Option<AlternateProtocolUsage>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub security_state: crate::security::SecurityState,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub security_details: Option<SecurityDetails>,
@@ -1009,12 +1009,12 @@ pub enum RenderBlockingBehavior {
 pub struct RequestWillBeSentEvent {
   pub request_id: String,
   pub loader_id: String,
-  #[serde(rename = "documentURL", default)]
+  #[serde(rename = "documentURL", default, deserialize_with = "crate::or_default")]
   pub document_url: String,
   pub request: Request,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub timestamp: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub wall_time: f64,
   pub initiator: Initiator,
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -1036,9 +1036,9 @@ pub struct RequestWillBeSentEvent {
 pub struct ResponseReceivedEvent {
   pub request_id: String,
   pub loader_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub timestamp: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: ResourceType,
   pub response: Response,
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -1051,7 +1051,7 @@ pub struct ResponseReceivedEvent {
 #[serde(rename_all = "camelCase")]
 pub struct WebSocketClosedEvent {
   pub request_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub timestamp: f64,
 }
 
@@ -1059,7 +1059,7 @@ pub struct WebSocketClosedEvent {
 #[serde(rename_all = "camelCase")]
 pub struct WebSocketCreatedEvent {
   pub request_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub url: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub initiator: Option<Initiator>,
@@ -1069,20 +1069,20 @@ pub struct WebSocketCreatedEvent {
 #[serde(rename_all = "camelCase")]
 pub struct WebSocketFrameErrorEvent {
   pub request_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub timestamp: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub error_message: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebSocketFrame {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub opcode: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub mask: bool,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub payload_data: String,
 }
 
@@ -1090,7 +1090,7 @@ pub struct WebSocketFrame {
 #[serde(rename_all = "camelCase")]
 pub struct WebSocketFrameReceivedEvent {
   pub request_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub timestamp: f64,
   pub response: WebSocketFrame,
 }
@@ -1099,7 +1099,7 @@ pub struct WebSocketFrameReceivedEvent {
 #[serde(rename_all = "camelCase")]
 pub struct WebSocketFrameSentEvent {
   pub request_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub timestamp: f64,
   pub response: WebSocketFrame,
 }
@@ -1107,23 +1107,23 @@ pub struct WebSocketFrameSentEvent {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Cookie {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub name: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub domain: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub path: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub expires: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub size: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub http_only: bool,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub secure: bool,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub session: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub same_site: Option<CookieSameSite>,
@@ -1211,7 +1211,7 @@ pub enum CookieExemptionReason {
 #[serde(rename_all = "camelCase")]
 pub struct AssociatedCookie {
   pub cookie: Cookie,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub blocked_reasons: Vec<CookieBlockedReason>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub exemption_reason: Option<CookieExemptionReason>,
@@ -1220,16 +1220,16 @@ pub struct AssociatedCookie {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectTiming {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub request_time: f64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceBoundSessionKey {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub site: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub id: String,
 }
 
@@ -1257,7 +1257,7 @@ pub enum Usage {
 #[serde(rename_all = "camelCase")]
 pub struct DeviceBoundSessionWithUsage {
   pub session_key: DeviceBoundSessionKey,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub usage: Usage,
 }
 
@@ -1298,11 +1298,11 @@ pub enum LocalNetworkAccessRequestPolicy {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientSecurityState {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub initiator_is_secure_context: bool,
-  #[serde(rename = "initiatorIPAddressSpace", default)]
+  #[serde(rename = "initiatorIPAddressSpace", default, deserialize_with = "crate::or_default")]
   pub initiator_ip_address_space: IPAddressSpace,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub local_network_access_request_policy: LocalNetworkAccessRequestPolicy,
 }
 
@@ -1310,9 +1310,9 @@ pub struct ClientSecurityState {
 #[serde(rename_all = "camelCase")]
 pub struct RequestWillBeSentExtraInfoEvent {
   pub request_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub associated_cookies: Vec<AssociatedCookie>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub headers: std::collections::BTreeMap<String, String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub connect_timing: Option<ConnectTiming>,
@@ -1375,9 +1375,9 @@ pub enum SetCookieBlockedReason {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BlockedSetCookieWithReason {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub blocked_reasons: Vec<SetCookieBlockedReason>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub cookie_line: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub cookie: Option<Cookie>,
@@ -1386,9 +1386,9 @@ pub struct BlockedSetCookieWithReason {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExemptedSetCookieWithReason {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub exemption_reason: CookieExemptionReason,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub cookie_line: String,
   pub cookie: Cookie,
 }
@@ -1397,13 +1397,13 @@ pub struct ExemptedSetCookieWithReason {
 #[serde(rename_all = "camelCase")]
 pub struct ResponseReceivedExtraInfoEvent {
   pub request_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub blocked_cookies: Vec<BlockedSetCookieWithReason>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub headers: std::collections::BTreeMap<String, String>,
-  #[serde(rename = "resourceIPAddressSpace", default)]
+  #[serde(rename = "resourceIPAddressSpace", default, deserialize_with = "crate::or_default")]
   pub resource_ip_address_space: IPAddressSpace,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub status_code: i64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub headers_text: Option<String>,

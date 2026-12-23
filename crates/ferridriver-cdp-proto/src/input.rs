@@ -23,9 +23,9 @@ pub enum DispatchDragType {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DragDataItem {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub mime_type: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub data: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub title: Option<String>,
@@ -36,11 +36,11 @@ pub struct DragDataItem {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DragData {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub items: Vec<DragDataItem>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub files: Option<Vec<String>>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub drag_operations_mask: i64,
 }
 
@@ -232,9 +232,9 @@ pub enum DispatchTouchType {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TouchPoint {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub x: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub y: f64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub radius_x: Option<f64>,

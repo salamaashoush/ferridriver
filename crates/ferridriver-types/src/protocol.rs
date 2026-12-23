@@ -41,6 +41,15 @@ pub fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<serd
   Deserialize::deserialize(deserializer).map(Some)
 }
 
+/// Reads a value a browser may have none of: `null` is its default, as is
+/// what is left out.
+///
+/// # Errors
+/// When what is there is something else.
+pub fn or_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(deserializer: D) -> Result<T, D::Error> {
+  Option::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
 /// The name the protocol has for `value`, one of its enums.
 #[must_use]
 pub fn name_of<T: Serialize>(value: T) -> String {

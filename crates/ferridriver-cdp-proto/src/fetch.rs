@@ -65,9 +65,9 @@ impl Command for FailRequest<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HeaderEntry {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub name: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: String,
 }
 
@@ -129,7 +129,7 @@ pub enum Response {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthChallengeResponse {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub response: Response,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub username: Option<String>,
@@ -155,7 +155,7 @@ pub struct RequestPausedEvent {
   pub request_id: String,
   pub request: crate::network::Request,
   pub frame_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub resource_type: crate::network::ResourceType,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub response_error_reason: Option<crate::network::ErrorReason>,
@@ -188,11 +188,11 @@ pub enum AuthChallengeSource {
 pub struct AuthChallenge {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub source: Option<AuthChallengeSource>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub origin: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub scheme: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub realm: String,
 }
 
@@ -202,7 +202,7 @@ pub struct AuthRequiredEvent {
   pub request_id: String,
   pub request: crate::network::Request,
   pub frame_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub resource_type: crate::network::ResourceType,
   pub auth_challenge: AuthChallenge,
 }

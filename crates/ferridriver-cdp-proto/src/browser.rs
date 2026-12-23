@@ -173,15 +173,15 @@ impl Command for Close {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetVersionResponse {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub protocol_version: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub product: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub revision: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub user_agent: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub js_version: String,
 }
 
@@ -292,11 +292,11 @@ impl Command for SetContentsSize {
 #[serde(rename_all = "camelCase")]
 pub struct DownloadWillBeginEvent {
   pub frame_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub guid: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub url: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub suggested_filename: String,
 }
 
@@ -317,13 +317,13 @@ pub enum DownloadProgressState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadProgressEvent {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub guid: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub total_bytes: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub received_bytes: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub state: DownloadProgressState,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub file_path: Option<String>,

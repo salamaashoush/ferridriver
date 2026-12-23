@@ -34,7 +34,7 @@ impl Command for Start {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartPreciseCoverageResponse {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub timestamp: f64,
 }
 
@@ -57,16 +57,16 @@ impl Command for StartPreciseCoverage {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PositionTickInfo {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub line: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub ticks: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileNode {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub id: i64,
   pub call_frame: crate::runtime::CallFrame,
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -82,11 +82,11 @@ pub struct ProfileNode {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub nodes: Vec<ProfileNode>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub start_time: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub end_time: f64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub samples: Option<Vec<i64>>,
@@ -121,22 +121,22 @@ impl Command for StopPreciseCoverage {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CoverageRange {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub start_offset: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub end_offset: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub count: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FunctionCoverage {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub function_name: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub ranges: Vec<CoverageRange>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub is_block_coverage: bool,
 }
 
@@ -144,18 +144,18 @@ pub struct FunctionCoverage {
 #[serde(rename_all = "camelCase")]
 pub struct ScriptCoverage {
   pub script_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub url: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub functions: Vec<FunctionCoverage>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TakePreciseCoverageResponse {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub result: Vec<ScriptCoverage>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub timestamp: f64,
 }
 

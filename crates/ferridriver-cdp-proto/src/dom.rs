@@ -144,9 +144,9 @@ pub enum ShadowRootType {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackendNode {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub node_type: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub node_name: String,
   pub backend_node_id: i64,
 }
@@ -172,13 +172,13 @@ pub struct Node {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub parent_id: Option<i64>,
   pub backend_node_id: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub node_type: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub node_name: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub local_name: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub node_value: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub child_node_count: Option<i64>,
@@ -267,13 +267,13 @@ impl Command for DescribeNode<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Rect {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub x: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub y: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub width: f64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub height: f64,
 }
 
@@ -348,9 +348,9 @@ impl Command for Focus<'_> {
 #[serde(rename_all = "camelCase")]
 pub struct ShapeOutsideInfo {
   pub bounds: Vec<f64>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub shape: Vec<Value>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub margin_shape: Vec<Value>,
 }
 
@@ -361,9 +361,9 @@ pub struct BoxModel {
   pub padding: Vec<f64>,
   pub border: Vec<f64>,
   pub margin: Vec<f64>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub width: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub height: i64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub shape_outside: Option<ShapeOutsideInfo>,
@@ -394,7 +394,7 @@ impl Command for GetBoxModel<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetContentQuadsResponse {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub quads: Vec<Vec<f64>>,
 }
 
@@ -462,7 +462,7 @@ impl Command for GetNodeForLocation {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PushNodesByBackendIdsToFrontendResponse {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub node_ids: Vec<i64>,
 }
 
@@ -575,11 +575,11 @@ impl Command for GetFrameOwner<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Rgba {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub g: i64,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub b: i64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub a: Option<f64>,

@@ -19,7 +19,7 @@ impl Command for ClearDataForOrigin<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetCookiesResponse {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub cookies: Vec<crate::network::Cookie>,
 }
 

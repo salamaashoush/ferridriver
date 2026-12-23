@@ -242,7 +242,7 @@ pub enum AXValueNativeSourceType {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AXValueSource {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: AXValueSourceType,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub value: Option<AXValue>,
@@ -265,7 +265,7 @@ pub struct AXValueSource {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AXValue {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: AXValueType,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub value: Option<Value>,
@@ -278,7 +278,7 @@ pub struct AXValue {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AXProperty {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub name: AXPropertyName,
   pub value: AXValue,
 }
@@ -287,7 +287,7 @@ pub struct AXProperty {
 #[serde(rename_all = "camelCase")]
 pub struct AXNode {
   pub node_id: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub ignored: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub ignored_reasons: Option<Vec<AXProperty>>,
@@ -316,7 +316,7 @@ pub struct AXNode {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetPartialAXTreeResponse {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub nodes: Vec<AXNode>,
 }
 
@@ -341,7 +341,7 @@ impl Command for GetPartialAXTree<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetFullAXTreeResponse {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub nodes: Vec<AXNode>,
 }
 

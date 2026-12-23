@@ -7,28 +7,28 @@ use crate::{Command, EmptyResponse};
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallResult {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub extension: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtensionArchivePath {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub path: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtensionBase64Encoded {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub value: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtensionPath {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub path: String,
 }
 

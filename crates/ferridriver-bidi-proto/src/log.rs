@@ -21,32 +21,32 @@ pub enum Level {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsoleLogEntry {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub level: Level,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub source: crate::script::Source,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub text: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub timestamp: u64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub stack_trace: Option<crate::script::StackTrace>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub method: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub args: Vec<crate::script::RemoteValue>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JavascriptLogEntry {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub level: Level,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub source: crate::script::Source,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub text: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub timestamp: u64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub stack_trace: Option<crate::script::StackTrace>,
@@ -55,17 +55,17 @@ pub struct JavascriptLogEntry {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenericLogEntry {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub level: Level,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub source: crate::script::Source,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub text: Option<String>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub timestamp: u64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub stack_trace: Option<crate::script::StackTrace>,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "crate::or_default")]
   pub r#type: String,
 }
 
