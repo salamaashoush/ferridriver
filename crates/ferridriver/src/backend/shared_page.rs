@@ -22,7 +22,6 @@ use crate::element_handle::ElementHandle;
 use crate::events::{EventEmitter, PageEvent};
 use crate::file_chooser::{FileChooser, FileChooserManager};
 use crate::frame_cache::FrameCache;
-use crate::js_handle::{JSHandle, JSHandleBacking};
 use crate::observed::ObservedBuffers;
 use crate::web_error::{ErrorDetails, WebError};
 use ferridriver_driver::event_sink::{FrameSignal, PageEventSink, PageLifecycleSignal};
@@ -183,46 +182,28 @@ impl PageEventSink for SharedPageState {
   }
 }
 
-/// Parsed console event payload from any backend listener, ready to wrap
-/// into a [`ConsoleMessage`], append to the capped log, and emit.
-pub(crate) struct ConsoleEventInput {
-  pub kind: String,
-  pub explicit_text: Option<String>,
-  pub arg_backings: Vec<(JSHandleBacking, bool)>,
-  pub location: ConsoleMessageLocation,
-  pub timestamp: u64,
-}
-
 /// Unified console-message dispatch shared by CDP, `BiDi`, and `WebKit` listeners:
-/// upgrades the page backref, wraps remote object backings into `JSHandle`s,
-/// appends to the capped console log, and emits `PageEvent::Console`.
+/// appends to the capped console log, and tells the worker that logged it,
+/// then the page.
 pub(crate) async fn dispatch_console_event(
   page_backref: &PageBackref,
   console_log: &Arc<RwLock<Vec<ConsoleMessage>>>,
   emitter: &EventEmitter,
-  input: ConsoleEventInput,
+  worker: Option<crate::worker::Worker>,
+  call: crate::console_message::ConsoleCall,
 ) {
   let Some(page) = page_backref.upgrade() else {
     return;
   };
-  let args: Vec<JSHandle> = input
-    .arg_backings
-    .into_iter()
-    .map(|(backing, is_node)| JSHandle::from_backing(Arc::clone(&page), backing, is_node))
-    .collect();
-  let msg = ConsoleMessage::new(
-    &page,
-    input.kind,
-    input.explicit_text,
-    args,
-    input.location,
-    input.timestamp,
-  );
+  let msg = ConsoleMessage::on_page(&page, worker.clone(), call);
   crate::state::push_capped(
     &mut *console_log.write().await,
     msg.clone(),
     crate::state::CONSOLE_LOG_CAP,
   );
+  if let Some(worker) = worker {
+    worker.events().emit(crate::worker::WorkerEvent::Console(msg.clone()));
+  }
   emitter.emit(PageEvent::Console(msg));
 }
 

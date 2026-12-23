@@ -441,15 +441,15 @@ impl PageEventLoop {
     } else {
       None
     };
-    let arg_backings = params
+    let args = params
       .get("args")
       .and_then(|v| v.as_array())
       .map_or_default(Vec::as_slice)
       .iter()
-      .map(|arg| {
-        let backing = bidi_remote_value_to_backing(arg);
-        let is_node = arg.get("type").and_then(|v| v.as_str()) == Some("node");
-        (backing, is_node)
+      .map(|arg| crate::console_message::ConsoleArg {
+        backing: bidi_remote_value_to_backing(arg),
+        is_node: arg.get("type").and_then(|v| v.as_str()) == Some("node"),
+        preview: Some(crate::backend::remote_value::preview_bidi(arg)),
       })
       .collect();
     let location = bidi_stack_trace_to_location(params.get("stackTrace"), params.get("source"));
@@ -461,15 +461,24 @@ impl PageEventLoop {
       &self.page.page_backref,
       &self.console_log,
       &self.page.events,
-      crate::backend::shared_page::ConsoleEventInput {
+      self.worker_running(&location.url),
+      crate::console_message::ConsoleCall {
         kind: type_str.to_string(),
         explicit_text: text,
-        arg_backings,
+        args,
         location,
+        stack_trace: Vec::new(),
         timestamp,
       },
     )
     .await;
+  }
+
+  /// The page's worker running the script at `url`. Firefox reports what a
+  /// worker logs as logged by its document, and only the stack tells.
+  fn worker_running(&self, url: &str) -> Option<crate::worker::Worker> {
+    let page = self.page.page_backref.upgrade()?;
+    page.workers().into_iter().find(|worker| worker.url() == url)
   }
 
   async fn on_user_prompt_opened(&self, params: &serde_json::Value) {

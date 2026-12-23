@@ -419,6 +419,10 @@ fn cdp_remote_object_to_backing(
       session_id,
     });
   }
+  let special = arg.get("unserializableValue").and_then(|v| v.as_str());
+  if let Some(special) = special.and_then(super::remote_value::unserializable) {
+    return crate::js_handle::JSHandleBacking::Value(special);
+  }
   let value = arg.get("value").cloned().unwrap_or(serde_json::Value::Null);
   let ty = arg.get("type").and_then(|v| v.as_str()).unwrap_or("");
   let serialized = if value.is_null() {

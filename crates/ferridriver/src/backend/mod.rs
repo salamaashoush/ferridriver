@@ -16,6 +16,7 @@ mod binding;
 pub mod cdp;
 mod media;
 mod popups;
+pub(crate) mod remote_value;
 mod scroll;
 pub(crate) mod shared_page;
 mod types;

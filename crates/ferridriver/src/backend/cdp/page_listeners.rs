@@ -106,8 +106,12 @@ impl CdpPage {
         let method = event.get("method").and_then(|m| m.as_str()).unwrap_or("");
         match method {
           "Runtime.consoleAPICalled" => {
-            if let Some(params) = event.get("params") {
-              Self::handle_console_event(params, session_id.as_ref(), &console_log, &emitter, &page_backref).await;
+            if let Some(call) = event
+              .get("params")
+              .and_then(|params| console_call(params, session_id.as_ref()))
+            {
+              crate::backend::shared_page::dispatch_console_event(&page_backref, &console_log, &emitter, None, call)
+                .await;
             }
           },
           "Runtime.exceptionThrown" => {
@@ -120,7 +124,7 @@ impl CdpPage {
           "Inspector.targetCrashed" => emitter.emit(crate::events::PageEvent::Crash),
           "Target.attachedToTarget" | "Target.detachedFromTarget" => {
             if let Some(params) = event.get("params") {
-              Self::handle_worker_event(
+              let started = Self::handle_worker_event(
                 method,
                 params,
                 &transport,
@@ -129,6 +133,21 @@ impl CdpPage {
                 browser_context_id.as_deref(),
                 &mut workers,
               );
+              if let Some(worker) = started {
+                let (page, log, emitter) = (page_backref.clone(), Arc::clone(&console_log), emitter.clone());
+                follow_worker(&transport, &worker, move |worker, event| {
+                  let (page, log, emitter) = (page.clone(), Arc::clone(&log), emitter.clone());
+                  async move {
+                    match event {
+                      WorkerOutput::Console(call) => {
+                        crate::backend::shared_page::dispatch_console_event(&page, &log, &emitter, Some(worker), call)
+                          .await;
+                      },
+                      WorkerOutput::Exception(params) => Self::handle_exception_event(&params, &emitter, &page),
+                    }
+                  }
+                });
+              }
             }
           },
           "Page.frameAttached" | "Page.frameNavigated" => {
@@ -147,50 +166,6 @@ impl CdpPage {
       }
     })
     .abort_handle()
-  }
-
-  async fn handle_console_event(
-    params: &serde_json::Value,
-    session_id: Option<&Arc<str>>,
-    console_log: &Arc<RwLock<Vec<ConsoleMessage>>>,
-    emitter: &crate::events::EventEmitter,
-    page_backref: &crate::backend::PageBackref,
-  ) {
-    let Ok(payload) = ferridriver_cdp_proto::runtime::ConsoleApiCalledEvent::deserialize(params) else {
-      return;
-    };
-    let type_str = if payload.kind.is_empty() {
-      "log".to_string()
-    } else {
-      payload.kind
-    };
-    let arg_backings: Vec<_> = payload
-      .args
-      .iter()
-      .map(|arg| {
-        let backing = cdp_remote_object_to_backing(arg, session_id.cloned());
-        let is_node = arg.get("subtype").and_then(|v| v.as_str()) == Some("node");
-        (backing, is_node)
-      })
-      .collect();
-    let location = cdp_stack_trace_to_location(payload.stack_trace.as_ref());
-    let stack_trace = parse_cdp_stack_frames(payload.stack_trace.as_ref());
-    let timestamp = f64_to_u64_saturating(payload.timestamp);
-
-    let Some(page) = page_backref.upgrade() else {
-      return;
-    };
-    let args: Vec<crate::js_handle::JSHandle> = arg_backings
-      .into_iter()
-      .map(|(backing, is_node)| crate::js_handle::JSHandle::from_backing(Arc::clone(&page), backing, is_node))
-      .collect();
-    let msg = ConsoleMessage::new_with_stack_trace(&page, type_str, None, args, location, timestamp, stack_trace);
-    crate::state::push_capped(
-      &mut *console_log.write().await,
-      msg.clone(),
-      crate::state::CONSOLE_LOG_CAP,
-    );
-    emitter.emit(crate::events::PageEvent::Console(msg));
   }
 
   /// Translate `Runtime.exceptionThrown` into [`crate::events::PageEvent::PageError`]
@@ -232,13 +207,14 @@ impl CdpPage {
     network_registry: &Arc<ContextNetworkRegistry>,
     browser_context_id: Option<&str>,
     workers: &mut FxHashMap<String, crate::worker::Worker>,
-  ) {
+  ) -> Option<crate::worker::Worker> {
     match ferridriver_cdp_proto::CdpEvent::parse(method, params) {
       Some(ferridriver_cdp_proto::CdpEvent::DetachedFromTarget(ev)) => {
         network_registry.remove_session(&ev.session_id);
         if let Some(worker) = workers.remove(&ev.session_id) {
           worker.did_close();
         }
+        None
       },
       Some(ferridriver_cdp_proto::CdpEvent::AttachedToTarget(ev)) if ev.target_info.target_type == "worker" => {
         let ctx_key = ev
@@ -261,9 +237,10 @@ impl CdpPage {
           Arc::new(CdpWorker::new(Arc::clone(transport), Arc::from(ev.session_id.as_str()))),
         );
         workers.insert(ev.session_id, worker.clone());
-        emitter.emit(crate::events::PageEvent::Worker(worker));
+        emitter.emit(crate::events::PageEvent::Worker(worker.clone()));
+        Some(worker)
       },
-      _ => {},
+      _ => None,
     }
   }
 
@@ -895,6 +872,81 @@ impl CdpPage {
 
 /// Extract CDP `Runtime.StackTrace` `callFrames` (including optional async
 /// `parent` traces, capped at 64 frames) into [`crate::console_message::ConsoleStackFrame`]s.
+/// What a worker's session reports besides its replies.
+pub(super) enum WorkerOutput {
+  Console(crate::console_message::ConsoleCall),
+  Exception(serde_json::Value),
+}
+
+/// Hand what `worker` logs and throws to `deliver`, in order, until it
+/// closes. Chromium replays what it logged before `Runtime.enable`, so
+/// nothing is lost however late this starts.
+pub(super) fn follow_worker<F, D>(transport: &Arc<CdpTransport>, worker: &crate::worker::Worker, deliver: D)
+where
+  D: Fn(crate::worker::Worker, WorkerOutput) -> F + Send + 'static,
+  F: std::future::Future<Output = ()> + Send,
+{
+  let session: Arc<str> = Arc::from(worker.id());
+  let mut output =
+    transport.tap_event_methods(&["Runtime.consoleAPICalled", "Runtime.exceptionThrown"], Some(&session));
+  let (transport, worker) = (Arc::clone(transport), worker.clone());
+  tokio::spawn(async move {
+    let enabled = transport
+      .send(Some(&session), &ferridriver_cdp_proto::runtime::Enable {})
+      .await;
+    if let Err(error) = enabled {
+      tracing::debug!("worker console: {error}");
+      return;
+    }
+    loop {
+      let event = tokio::select! {
+        biased;
+        event = output.recv() => event,
+        () = worker.closed() => None,
+      };
+      let Some(event) = event else { break };
+      if event.get("sessionId").and_then(serde_json::Value::as_str) != Some(&*session) {
+        continue;
+      }
+      let Some(params) = event.get("params") else { continue };
+      if event.get("method").and_then(serde_json::Value::as_str) == Some("Runtime.exceptionThrown") {
+        deliver(worker.clone(), WorkerOutput::Exception(params.clone())).await;
+      } else if let Some(call) = console_call(params, Some(&session)) {
+        deliver(worker.clone(), WorkerOutput::Console(call)).await;
+      }
+    }
+  });
+}
+
+/// Read a `Runtime.consoleAPICalled` made in `session_id`.
+fn console_call(
+  params: &serde_json::Value,
+  session_id: Option<&Arc<str>>,
+) -> Option<crate::console_message::ConsoleCall> {
+  let payload = ferridriver_cdp_proto::runtime::ConsoleApiCalledEvent::deserialize(params).ok()?;
+  let args = payload
+    .args
+    .iter()
+    .map(|arg| crate::console_message::ConsoleArg {
+      backing: cdp_remote_object_to_backing(arg, session_id.cloned()),
+      is_node: arg.get("subtype").and_then(|v| v.as_str()) == Some("node"),
+      preview: crate::backend::remote_value::preview_object(arg),
+    })
+    .collect();
+  Some(crate::console_message::ConsoleCall {
+    kind: if payload.kind.is_empty() {
+      "log".to_string()
+    } else {
+      payload.kind
+    },
+    explicit_text: None,
+    args,
+    location: cdp_stack_trace_to_location(payload.stack_trace.as_ref()),
+    stack_trace: parse_cdp_stack_frames(payload.stack_trace.as_ref()),
+    timestamp: f64_to_u64_saturating(payload.timestamp),
+  })
+}
+
 fn parse_cdp_stack_frames(stack: Option<&serde_json::Value>) -> Vec<crate::console_message::ConsoleStackFrame> {
   const MAX_FRAMES: usize = 64;
   let mut frames = Vec::new();

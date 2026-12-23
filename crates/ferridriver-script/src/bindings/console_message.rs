@@ -79,6 +79,28 @@ impl ConsoleMessageJs {
     Ok(obj.into_value())
   }
 
+  /// Playwright: `consoleMessage.worker(): Worker | null`.
+  ///
+  /// # Errors
+  ///
+  /// Throws when the worker's object cannot be created in this context.
+  #[qjs(rename = "worker")]
+  pub fn worker<'js>(
+    &self,
+    #[expect(
+      clippy::needless_pass_by_value,
+      reason = "rquickjs hands a method its `Ctx` by value"
+    )]
+    ctx: rquickjs::Ctx<'js>,
+  ) -> rquickjs::Result<crate::bindings::convert::Null<Class<'js, crate::bindings::worker::WorkerJs>>> {
+    self
+      .inner
+      .worker()
+      .map(|worker| crate::bindings::identity::worker_object(&ctx, worker.clone()))
+      .transpose()
+      .map(crate::bindings::convert::Null)
+  }
+
   /// Playwright: `consoleMessage.page(): Page | null`.
   ///
   /// # Errors

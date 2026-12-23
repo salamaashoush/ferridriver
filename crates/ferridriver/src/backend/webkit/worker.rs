@@ -252,6 +252,7 @@ pub(crate) fn created(params: &Value, session: &Session, workers: &Workers, emit
     return;
   };
   let inbox = Arc::new(WorkerInbox::default());
+  let realm = WebKitWorker::new(session.clone(), worker_id, Arc::clone(&inbox));
   let worker = crate::worker::Worker::new(
     worker_id.to_string(),
     params
@@ -259,7 +260,7 @@ pub(crate) fn created(params: &Value, session: &Session, workers: &Workers, emit
       .and_then(Value::as_str)
       .unwrap_or_default()
       .to_string(),
-    Arc::new(WebKitWorker::new(session.clone(), worker_id, Arc::clone(&inbox))),
+    Arc::new(realm.clone()),
   );
   workers
     .lock()
@@ -269,28 +270,33 @@ pub(crate) fn created(params: &Value, session: &Session, workers: &Workers, emit
   let session = session.clone();
   let worker_id = worker_id.to_string();
   tokio::spawn(async move {
-    let _ = session
-      .send_typed(&ferridriver_webkit_proto::worker::Initialized { worker_id: &worker_id })
-      .await;
+    let initialized = ferridriver_webkit_proto::worker::Initialized { worker_id: &worker_id };
+    // The console is on before the script runs.
+    let _ = tokio::join!(
+      biased;
+      realm.command("Runtime.enable", json!({})),
+      realm.command("Console.enable", json!({})),
+      session.send_typed(&initialized),
+    );
   });
 }
 
-/// `Worker.dispatchMessageFromWorker`: a reply to one of our commands.
-pub(crate) fn dispatched(params: &Value, workers: &Workers) {
-  let (Some(worker_id), Some(message)) = (
-    params.get("workerId").and_then(Value::as_str),
-    params.get("message").and_then(Value::as_str),
-  ) else {
-    return;
-  };
-  let inbox = workers
+/// `Worker.dispatchMessageFromWorker`: a reply to one of our commands, or
+/// an event of the worker's own. A console message is answered, with the
+/// worker that logged it.
+pub(crate) fn dispatched(params: &Value, workers: &Workers) -> Option<(crate::worker::Worker, Value)> {
+  let worker_id = params.get("workerId").and_then(Value::as_str)?;
+  let message: Value = serde_json::from_str(params.get("message").and_then(Value::as_str)?).ok()?;
+  let (worker, inbox) = workers
     .lock()
     .unwrap_or_else(std::sync::PoisonError::into_inner)
     .get(worker_id)
-    .map(|(_, inbox)| Arc::clone(inbox));
-  if let (Some(inbox), Ok(message)) = (inbox, serde_json::from_str::<Value>(message)) {
-    inbox.deliver(&message);
+    .cloned()?;
+  if message.get("method").and_then(Value::as_str) == Some("Console.messageAdded") {
+    return Some((worker, message.get("params").cloned()?));
   }
+  inbox.deliver(&message);
+  None
 }
 
 /// `Worker.workerTerminated`, or every worker when `worker_id` is `None`:

@@ -17,11 +17,16 @@ use crate::protocol::{HandleId, SerializedArgument, SerializedValue};
 pub enum WorkerEvent {
   /// The worker terminated, or its page closed or navigated away.
   Close(Worker),
+  /// A `console.*` call in the worker.
+  Console(crate::console_message::ConsoleMessage),
 }
 
 impl crate::events::EmitterEvent for WorkerEvent {
   fn matches_name(name: &str, event: &Self) -> bool {
-    matches!((name, event), ("close", WorkerEvent::Close(_)))
+    matches!(
+      (name, event),
+      ("close", WorkerEvent::Close(_)) | ("console", WorkerEvent::Console(_))
+    )
   }
 }
 
@@ -80,6 +85,11 @@ impl Worker {
     Arc::ptr_eq(&self.inner, &other.inner)
   }
 
+  /// What its backend calls it: on CDP, the id of its session.
+  pub(crate) fn id(&self) -> &str {
+    &self.inner.id
+  }
+
   /// Playwright: `worker.url(): string`.
   #[must_use]
   pub fn url(&self) -> &str {
@@ -109,6 +119,51 @@ impl Worker {
   pub async fn closed(&self) {
     let mut closed = self.inner.closed.subscribe();
     let _ = closed.wait_for(|closed| *closed).await;
+  }
+
+  /// Playwright: `worker.waitForEvent('close' | 'console', { timeout? })`.
+  /// Listens from this call on, not from the first poll. Zero waits
+  /// forever.
+  ///
+  /// # Errors
+  ///
+  /// An event a worker does not have, the timeout, or the worker closing
+  /// before it logged anything.
+  pub fn wait_for_event(
+    &self,
+    event: &str,
+    timeout_ms: u64,
+  ) -> impl std::future::Future<Output = Result<WorkerEvent>> + Send + use<> {
+    let worker = self.clone();
+    let next = match event {
+      "close" => Ok(None),
+      "console" => Ok(Some(self.inner.events.wait_for_event(event, 0))),
+      other => Err(FerriError::invalid_argument(
+        "event",
+        format!("a worker emits \"close\" and \"console\", not {other:?}"),
+      )),
+    };
+    let name = event.to_string();
+    async move {
+      let next = next?;
+      let wait = async {
+        let Some(message) = next else {
+          worker.closed().await;
+          return Ok(WorkerEvent::Close(worker.clone()));
+        };
+        tokio::select! {
+          biased;
+          message = message => message,
+          () = worker.closed() => Err(FerriError::target_closed(Some("Worker was closed".into()))),
+        }
+      };
+      if timeout_ms == 0 {
+        return wait.await;
+      }
+      tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), wait)
+        .await
+        .unwrap_or_else(|_| Err(FerriError::timeout(format!("waiting for event \"{name}\""), timeout_ms)))
+    }
   }
 
   /// Shared evaluation choke point for [`Self::evaluate`],

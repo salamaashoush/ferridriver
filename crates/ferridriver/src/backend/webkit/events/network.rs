@@ -361,6 +361,12 @@ pub(super) fn pw_remote_object_to_backing(arg: &Value) -> crate::js_handle::JSHa
   if let Some(obj_id) = arg.get("objectId").and_then(Value::as_str) {
     return JSHandleBacking::Remote(HandleRemote::WebKit(Arc::from(obj_id)));
   }
+  let described = arg.get("description").and_then(Value::as_str);
+  if arg.get("type").and_then(Value::as_str) == Some("number")
+    && let Some(special) = described.and_then(crate::backend::remote_value::unserializable)
+  {
+    return JSHandleBacking::Value(special);
+  }
   let serialized = match arg.get("value") {
     None | Some(Value::Null) => {
       if arg.get("type").and_then(Value::as_str) == Some("undefined") {

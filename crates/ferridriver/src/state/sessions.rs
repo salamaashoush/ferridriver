@@ -72,6 +72,9 @@ fn forward_page_event_to_context(
         emit(ContextEvent::PageLoad(page));
       }
     },
+    // A service worker's message has no page; its context hears it once,
+    // however many pages do.
+    PageEvent::Console(message) if message.page().is_none() && message.worker().is_some() => {},
     PageEvent::Console(message) => emit(ContextEvent::Console(message.clone())),
     PageEvent::Request(request) => {
       if let Some(page) = upgrade() {

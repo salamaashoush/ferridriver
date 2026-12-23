@@ -75,6 +75,12 @@ impl ConsoleMessage {
     self.inner.page().map(crate::identity::PageObject)
   }
 
+  /// Playwright: `consoleMessage.worker(): Worker | null`.
+  #[napi(ts_return_type = "Worker | null")]
+  pub fn worker(&self) -> Option<crate::identity::WorkerObject> {
+    self.inner.worker().cloned().map(crate::identity::WorkerObject)
+  }
+
   /// Playwright: `consoleMessage.timestamp(): number`. Milliseconds
   /// since epoch.
   #[napi]

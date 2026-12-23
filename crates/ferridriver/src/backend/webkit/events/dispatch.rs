@@ -271,6 +271,7 @@ pub(super) async fn dispatch_console(
   console_log: &Arc<RwLock<Vec<ConsoleMessage>>>,
   emitter: &crate::events::EventEmitter,
   page_backref: &crate::backend::PageBackref,
+  worker: Option<crate::worker::Worker>,
 ) {
   let Some(message) = params.get("message") else {
     return;
@@ -280,7 +281,7 @@ pub(super) async fn dispatch_console(
   // Per `wkPage.ts::_onConsoleMessage`: a JS-source error fires
   // `addPageError` instead of a console message. Map to
   // [`PageEvent::PageError`].
-  if level == "error" && source == "javascript" {
+  if level == "error" && source == "javascript" && worker.is_none() {
     let raw = message.get("text").and_then(Value::as_str).unwrap_or("").to_string();
     let (name, msg_body) = match raw.split_once(": ") {
       Some((name, body)) => (name.to_string(), body.to_string()),
@@ -312,18 +313,21 @@ pub(super) async fn dispatch_console(
     line_number: u32::try_from(message.get("line").and_then(Value::as_u64).unwrap_or(1)).unwrap_or(1),
     column_number: u32::try_from(message.get("column").and_then(Value::as_u64).unwrap_or(1)).unwrap_or(1),
   };
-  let mut arg_backings = Vec::new();
-  if let Some(parameters) = message.get("parameters").and_then(Value::as_array) {
-    for arg in parameters {
-      let backing = pw_remote_object_to_backing(arg);
-      let is_node = arg.get("subtype").and_then(Value::as_str) == Some("node");
-      arg_backings.push((backing, is_node));
-    }
-  }
+  let args: Vec<_> = message
+    .get("parameters")
+    .and_then(Value::as_array)
+    .into_iter()
+    .flatten()
+    .map(|arg| crate::console_message::ConsoleArg {
+      backing: pw_remote_object_to_backing(arg),
+      is_node: arg.get("subtype").and_then(Value::as_str) == Some("node"),
+      preview: crate::backend::remote_value::preview_object(arg),
+    })
+    .collect();
   // PW `WebKit`'s `message.text` only carries the first formatted
   // token — defer to [`ConsoleMessage`]'s arg-join fallback by passing
   // `None`, so `text()` reconstructs the full message from args.
-  let explicit_text = if arg_backings.is_empty() {
+  let explicit_text = if args.is_empty() {
     Some(message.get("text").and_then(Value::as_str).unwrap_or("").to_string())
   } else {
     None
@@ -332,11 +336,13 @@ pub(super) async fn dispatch_console(
     page_backref,
     console_log,
     emitter,
-    crate::backend::shared_page::ConsoleEventInput {
+    worker,
+    crate::console_message::ConsoleCall {
       kind: ty.to_string(),
       explicit_text,
-      arg_backings,
+      args,
       location,
+      stack_trace: Vec::new(),
       timestamp: 0,
     },
   )

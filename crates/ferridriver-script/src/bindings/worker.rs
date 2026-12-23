@@ -9,7 +9,23 @@ use crate::bindings::convert::FerriResultCtxExt;
 /// Bound on the worker-listener pump, like the page-event pump.
 const WORKER_PUMP_CAPACITY: usize = 64;
 
-type WorkerPumpMsg = (u64, ferridriver::worker::Worker);
+type WorkerPumpMsg = (u64, ferridriver::worker::WorkerEvent);
+
+/// What a listener of `event` is given.
+fn worker_event_to_js<'js>(ctx: &Ctx<'js>, event: ferridriver::worker::WorkerEvent) -> rquickjs::Result<Value<'js>> {
+  match event {
+    ferridriver::worker::WorkerEvent::Close(worker) => {
+      rquickjs::IntoJs::into_js(crate::bindings::identity::worker_object(ctx, worker)?, ctx)
+    },
+    ferridriver::worker::WorkerEvent::Console(message) => rquickjs::IntoJs::into_js(
+      rquickjs::Class::instance(
+        ctx.clone(),
+        crate::bindings::console_message::ConsoleMessageJs::new(message),
+      )?,
+      ctx,
+    ),
+  }
+}
 
 #[derive(JsLifetime)]
 struct WorkerEventPumpUd(tokio::sync::mpsc::Sender<WorkerPumpMsg>);
@@ -23,12 +39,12 @@ fn ensure_worker_pump(ctx: &Ctx<'_>) -> tokio::sync::mpsc::Sender<WorkerPumpMsg>
   let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkerPumpMsg>(WORKER_PUMP_CAPACITY);
   let pump_ctx = ctx.clone();
   ctx.spawn(async move {
-    while let Some((id, worker)) = rx.recv().await {
+    while let Some((id, event)) = rx.recv().await {
       let Ok(Some(saved)) = crate::bindings::page::with_page_callbacks(&pump_ctx, |r| r.get_object_listener(id)) else {
         continue;
       };
       let Ok(f) = saved.restore(&pump_ctx) else { continue };
-      let Ok(arg) = crate::bindings::identity::worker_object(&pump_ctx, worker) else {
+      let Ok(arg) = worker_event_to_js(&pump_ctx, event) else {
         continue;
       };
       let _: rquickjs::Result<Value<'_>> = f.call((arg,));
@@ -71,8 +87,7 @@ impl WorkerJs {
     let pump = ensure_worker_pump(ctx);
     let callback: std::sync::Arc<dyn Fn(ferridriver::worker::WorkerEvent) + Send + Sync> =
       std::sync::Arc::new(move |event| {
-        let ferridriver::worker::WorkerEvent::Close(worker) = event;
-        let _ = pump.try_send((id, worker));
+        let _ = pump.try_send((id, event));
       });
     let core = if once {
       self.inner.events().once(&event, callback)
@@ -92,7 +107,7 @@ impl WorkerJs {
     self.inner.url().to_string()
   }
 
-  /// Playwright: `worker.on('close', listener)`.
+  /// Playwright: `worker.on('close' | 'console', listener)`.
   ///
   /// # Errors
   ///
@@ -260,47 +275,34 @@ impl WorkerJs {
     Ok(crate::bindings::js_handle::JSHandleJs::new(handle))
   }
 
-  /// Playwright: `worker.waitForEvent('close', optionsOrPredicate?)`. The
-  /// second argument is a timeout in ms or a `{ timeout? }` bag.
+  /// Playwright: `worker.waitForEvent('close' | 'console',
+  /// optionsOrTimeout?)`. The second argument is a timeout in ms or a
+  /// `{ timeout? }` bag.
   ///
   /// # Errors
   ///
-  /// Rejects with a `TypeError` for an event other than `close`, or a `TimeoutError` when the worker
-  /// is still open when the timeout runs out.
+  /// Rejects with the core error for an event a worker does not emit, a `TimeoutError` when it does
+  /// not come in time, or when the worker closes first.
   #[qjs(rename = "waitForEvent")]
-  pub async fn wait_for_event<'js>(
+  pub fn wait_for_event<'js>(
     &self,
     ctx: Ctx<'js>,
+    #[expect(
+      clippy::needless_pass_by_value,
+      reason = "rquickjs extracts JS arguments by value; a `&T` parameter would mean a borrowed class instance"
+    )]
     event: String,
     options: Opt<Value<'js>>,
-  ) -> rquickjs::Result<Value<'js>> {
-    if !event.eq_ignore_ascii_case("close") {
-      return Err(crate::bindings::convert::type_error(
-        &ctx,
-        format!("worker.waitForEvent: unknown event {event:?}; a worker emits \"close\""),
-      ));
-    }
+  ) -> rquickjs::promise::Promised<impl std::future::Future<Output = rquickjs::Result<Value<'js>>> + 'js> {
     let timeout_ms = match options.0 {
       Some(v) if v.is_number() => v.as_number(),
-      Some(v) if v.is_object() => v
+      Some(v) => v
         .as_object()
         .and_then(|bag| bag.get::<_, Option<f64>>("timeout").ok().flatten()),
-      _ => None,
+      None => None,
     };
-    let timeout = std::time::Duration::from_millis(timeout_ms.map_or(30_000, crate::bindings::convert::ms_f64_to_u64));
-    if timeout.is_zero() {
-      self.inner.closed().await;
-    } else if tokio::time::timeout(timeout, self.inner.closed()).await.is_err() {
-      return Err(crate::bindings::convert::throw_named(
-        &ctx,
-        "TimeoutError",
-        format!(
-          "Timeout {}ms exceeded while waiting for event \"close\"",
-          timeout.as_millis()
-        ),
-      ));
-    }
-    let object = crate::bindings::identity::worker_object(&ctx, self.inner.clone())?;
-    rquickjs::IntoJs::into_js(object, &ctx)
+    let timeout = timeout_ms.map_or(30_000, crate::bindings::convert::ms_f64_to_u64);
+    let next = self.inner.wait_for_event(&event, timeout);
+    rquickjs::promise::Promised::from(async move { worker_event_to_js(&ctx, next.await.into_js_with(&ctx)?) })
   }
 }

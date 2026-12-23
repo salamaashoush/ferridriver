@@ -621,15 +621,17 @@ fn is_main_frame_event(ctx: &TargetListenerCtx, params: &Value) -> bool {
   }
 }
 
+async fn log_console(ctx: &TargetListenerCtx, params: &Value, worker: Option<crate::worker::Worker>) {
+  let log = arc_swap::Guard::into_inner(ctx.console_log.load());
+  dispatch_console(params, &log, &ctx.emitter, &ctx.page_backref, worker).await;
+}
+
 async fn dispatch_target_event(ctx: &TargetListenerCtx, env: super::protocol::Envelope) {
   match env.method.as_deref() {
     Some("Runtime.bindingCalled") => {
       handle_binding_called(ctx, &env.params).await;
     },
-    Some("Console.messageAdded") => {
-      let log = arc_swap::Guard::into_inner(ctx.console_log.load());
-      dispatch_console(&env.params, &log, &ctx.emitter, &ctx.page_backref).await;
-    },
+    Some("Console.messageAdded") => log_console(ctx, &env.params, None).await,
     Some("Network.requestWillBeSent") => {
       bind_document_request(ctx, &env.params);
       let log = arc_swap::Guard::into_inner(ctx.network_log.load());
@@ -706,7 +708,11 @@ async fn dispatch_target_event(ctx: &TargetListenerCtx, env: super::protocol::En
       }
     },
     Some("Worker.workerCreated") => super::worker::created(&env.params, &ctx.target(), &ctx.workers, &ctx.emitter),
-    Some("Worker.dispatchMessageFromWorker") => super::worker::dispatched(&env.params, &ctx.workers),
+    Some("Worker.dispatchMessageFromWorker") => {
+      if let Some((worker, params)) = super::worker::dispatched(&env.params, &ctx.workers) {
+        log_console(ctx, &params, Some(worker)).await;
+      }
+    },
     Some("Worker.workerTerminated") => {
       super::worker::terminated(env.params.get("workerId").and_then(Value::as_str), &ctx.workers);
     },

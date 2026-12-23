@@ -6,7 +6,29 @@ use napi_derive::napi;
 
 use crate::error::IntoNapi;
 
-/// A dedicated web worker a page started.
+/// What a worker's listener is given.
+pub struct WorkerEventArg(ferridriver::worker::WorkerEvent);
+
+#[expect(unsafe_code, reason = "napi-rs declares ToNapiValue::to_napi_value unsafe")]
+impl napi::bindgen_prelude::ToNapiValue for WorkerEventArg {
+  unsafe fn to_napi_value(env: napi::sys::napi_env, val: Self) -> Result<napi::sys::napi_value> {
+    match val.0 {
+      // SAFETY: `env` is the live environment napi-rs handed this conversion.
+      ferridriver::worker::WorkerEvent::Close(worker) => unsafe {
+        crate::identity::WorkerObject::to_napi_value(env, crate::identity::WorkerObject(worker))
+      },
+      // SAFETY: `env` is the live environment napi-rs handed this conversion.
+      ferridriver::worker::WorkerEvent::Console(message) => unsafe {
+        crate::console_message::ConsoleMessage::to_napi_value(
+          env,
+          crate::console_message::ConsoleMessage::from_core(message),
+        )
+      },
+    }
+  }
+}
+
+/// A web worker a page started, or a service worker of a context.
 #[napi]
 pub struct Worker {
   pub(crate) inner: ferridriver::worker::Worker,
@@ -18,7 +40,7 @@ pub struct Worker {
 struct WorkerListenerReg {
   event: String,
   id: u64,
-  fn_ref: napi::bindgen_prelude::FunctionRef<crate::identity::WorkerObject, ()>,
+  fn_ref: napi::bindgen_prelude::FunctionRef<WorkerEventArg, ()>,
 }
 
 impl Worker {
@@ -32,7 +54,7 @@ impl Worker {
   fn register_listener(
     &self,
     event: &str,
-    listener: &napi::bindgen_prelude::Function<'_, crate::identity::WorkerObject, ()>,
+    listener: &napi::bindgen_prelude::Function<'_, WorkerEventArg, ()>,
     once: bool,
   ) -> Result<()> {
     let fn_ref = listener.create_ref()?;
@@ -44,9 +66,8 @@ impl Worker {
       .build()?;
     let callback: std::sync::Arc<dyn Fn(ferridriver::worker::WorkerEvent) + Send + Sync> =
       std::sync::Arc::new(move |event| {
-        let ferridriver::worker::WorkerEvent::Close(worker) = event;
         tsfn.call(
-          crate::identity::WorkerObject(worker),
+          WorkerEventArg(event),
           napi::threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
         );
       });
@@ -68,7 +89,7 @@ impl Worker {
   }
 }
 
-/// Options for `worker.waitForEvent('close', { timeout? })`.
+/// Options for `worker.waitForEvent(event, { timeout? })`.
 #[napi(object, object_to_js = false)]
 pub struct WorkerWaitOptions {
   /// Maximum wait in milliseconds; 0 waits forever.
@@ -87,17 +108,17 @@ impl Worker {
     self.inner.url().to_string()
   }
 
-  /// Playwright: `worker.on('close', listener)`; returns the worker so
+  /// Playwright: `worker.on('close' | 'console', listener)`; returns the worker so
   /// registrations chain.
   #[napi(
-    ts_args_type = "event: 'close', listener: (worker: Worker) => void",
+    ts_args_type = "event: 'close' | 'console', listener: (arg: Worker | ConsoleMessage) => void",
     ts_return_type = "this"
   )]
   pub fn on<'env>(
     &self,
     this: napi::bindgen_prelude::This<'env>,
     event: String,
-    listener: napi::bindgen_prelude::Function<'_, crate::identity::WorkerObject, ()>,
+    listener: napi::bindgen_prelude::Function<'_, WorkerEventArg, ()>,
   ) -> Result<napi::bindgen_prelude::Object<'env>> {
     self.register_listener(&event, &listener, false)?;
     Ok(this.object)
@@ -105,28 +126,28 @@ impl Worker {
 
   /// Node's `addListener`, an alias of [`Self::on`].
   #[napi(
-    ts_args_type = "event: 'close', listener: (worker: Worker) => void",
+    ts_args_type = "event: 'close' | 'console', listener: (arg: Worker | ConsoleMessage) => void",
     ts_return_type = "this"
   )]
   pub fn add_listener<'env>(
     &self,
     this: napi::bindgen_prelude::This<'env>,
     event: String,
-    listener: napi::bindgen_prelude::Function<'_, crate::identity::WorkerObject, ()>,
+    listener: napi::bindgen_prelude::Function<'_, WorkerEventArg, ()>,
   ) -> Result<napi::bindgen_prelude::Object<'env>> {
     self.on(this, event, listener)
   }
 
   /// One-shot [`Self::on`].
   #[napi(
-    ts_args_type = "event: 'close', listener: (worker: Worker) => void",
+    ts_args_type = "event: 'close' | 'console', listener: (arg: Worker | ConsoleMessage) => void",
     ts_return_type = "this"
   )]
   pub fn once<'env>(
     &self,
     this: napi::bindgen_prelude::This<'env>,
     event: String,
-    listener: napi::bindgen_prelude::Function<'_, crate::identity::WorkerObject, ()>,
+    listener: napi::bindgen_prelude::Function<'_, WorkerEventArg, ()>,
   ) -> Result<napi::bindgen_prelude::Object<'env>> {
     self.register_listener(&event, &listener, true)?;
     Ok(this.object)
@@ -134,7 +155,7 @@ impl Worker {
 
   /// Remove `listener` from `event`, or every listener of `event`.
   #[napi(
-    ts_args_type = "event: 'close', listener?: (worker: Worker) => void",
+    ts_args_type = "event: 'close' | 'console', listener?: (arg: Worker | ConsoleMessage) => void",
     ts_return_type = "this"
   )]
   pub fn off<'env>(
@@ -142,7 +163,7 @@ impl Worker {
     env: Env,
     this: napi::bindgen_prelude::This<'env>,
     event: String,
-    listener: Option<napi::bindgen_prelude::Function<'_, crate::identity::WorkerObject, ()>>,
+    listener: Option<napi::bindgen_prelude::Function<'_, WorkerEventArg, ()>>,
   ) -> Result<napi::bindgen_prelude::Object<'env>> {
     let mut regs = self
       .listener_regs
@@ -170,7 +191,7 @@ impl Worker {
 
   /// Node's `removeListener`, an alias of [`Self::off`].
   #[napi(
-    ts_args_type = "event: 'close', listener?: (worker: Worker) => void",
+    ts_args_type = "event: 'close' | 'console', listener?: (arg: Worker | ConsoleMessage) => void",
     ts_return_type = "this"
   )]
   pub fn remove_listener<'env>(
@@ -178,7 +199,7 @@ impl Worker {
     env: Env,
     this: napi::bindgen_prelude::This<'env>,
     event: String,
-    listener: Option<napi::bindgen_prelude::Function<'_, crate::identity::WorkerObject, ()>>,
+    listener: Option<napi::bindgen_prelude::Function<'_, WorkerEventArg, ()>>,
   ) -> Result<napi::bindgen_prelude::Object<'env>> {
     self.off(env, this, event, listener)
   }
@@ -221,38 +242,27 @@ impl Worker {
     Ok(crate::js_handle::JSHandle::wrap(handle))
   }
 
-  /// Playwright: `worker.waitForEvent('close', optionsOrTimeout?)`.
+  /// Playwright: `worker.waitForEvent('close' | 'console', optionsOrTimeout?)`.
   #[napi(
-    ts_args_type = "event: 'close', optionsOrTimeout?: number | { timeout?: number }",
-    ts_return_type = "Promise<Worker>"
+    ts_args_type = "event: 'close' | 'console', optionsOrTimeout?: number | { timeout?: number }",
+    ts_return_type = "Promise<Worker | ConsoleMessage>"
   )]
-  pub async fn wait_for_event(
+  pub fn wait_for_event(
     &self,
+    env: Env,
     event: String,
     options: Option<napi::Either<f64, WorkerWaitOptions>>,
-  ) -> Result<crate::identity::WorkerObject> {
-    if !event.eq_ignore_ascii_case("close") {
-      return Err(napi::Error::from_reason(format!(
-        "worker.waitForEvent: unknown event {event:?}; a worker emits \"close\""
-      )));
-    }
+  ) -> Result<napi::bindgen_prelude::AsyncBlock<WorkerEventArg>> {
     let timeout_ms = match options {
       Some(napi::Either::A(ms)) => Some(ms),
       Some(napi::Either::B(bag)) => bag.timeout,
       None => None,
-    }
-    .map_or(30_000, crate::types::f64_to_u64);
-    if timeout_ms == 0 {
-      self.inner.closed().await;
-    } else if tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), self.inner.closed())
-      .await
-      .is_err()
-    {
-      return Err(crate::error::to_napi(ferridriver::error::FerriError::timeout(
-        "waiting for event \"close\"",
-        timeout_ms,
-      )));
-    }
-    Ok(crate::identity::WorkerObject(self.inner.clone()))
+    };
+    // Listening from the call, before the promise is returned.
+    let next = self
+      .inner
+      .wait_for_event(&event, timeout_ms.map_or(30_000, crate::types::f64_to_u64));
+    napi::bindgen_prelude::AsyncBlockBuilder::new(async move { Ok(WorkerEventArg(next.await.into_napi()?)) })
+      .build(&env)
   }
 }

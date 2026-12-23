@@ -48,6 +48,12 @@ impl ServiceWorkers {
         let url = text("/params/targetInfo/url").unwrap_or_default();
         let worker = crate::worker::Worker::new(session.to_string(), url.to_string(), Arc::new(realm));
         self.0.insert(session.to_string(), (worker.clone(), loaded));
+        super::super::page_listeners::follow_worker(&ctx.transport, &worker, |worker, output| async move {
+          if let super::super::page_listeners::WorkerOutput::Console(call) = output {
+            let message = crate::console_message::ConsoleMessage::in_service_worker(&worker, call);
+            worker.events().emit(crate::worker::WorkerEvent::Console(message));
+          }
+        });
         crate::backend::push_opened(
           &ctx.taps,
           crate::backend::Opened::ServiceWorker {

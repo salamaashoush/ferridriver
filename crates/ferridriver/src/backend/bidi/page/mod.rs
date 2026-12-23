@@ -86,24 +86,7 @@ fn bidi_remote_value_to_backing(arg: &serde_json::Value) -> crate::js_handle::JS
       handle: Some(h.to_string()),
     });
   }
-  // Primitive path — fall back to an inline value-backed handle.
-  let serialized = match ty {
-    "undefined" => crate::protocol::SerializedValue::Special(crate::protocol::SpecialValue::Undefined),
-    "null" => crate::protocol::SerializedValue::Special(crate::protocol::SpecialValue::Null),
-    "bigint" => {
-      let s = arg
-        .get("value")
-        .and_then(|v| v.as_str())
-        .map_or_else(String::new, std::string::ToString::to_string);
-      crate::protocol::SerializedValue::BigInt(s)
-    },
-    _ => {
-      let value = arg.get("value").cloned().unwrap_or(serde_json::Value::Null);
-      let mut ctx = crate::protocol::SerializationContext::default();
-      crate::protocol::SerializedValue::from_json(&value, &mut ctx)
-    },
-  };
-  crate::js_handle::JSHandleBacking::Value(serialized)
+  crate::js_handle::JSHandleBacking::Value(crate::backend::remote_value::value_of_bidi(arg))
 }
 
 /// Extract a [`ConsoleMessageLocation`] from a `BiDi` log entry's

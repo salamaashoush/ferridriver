@@ -56,6 +56,12 @@ pub(crate) fn spawn_popup_pump(
   });
 }
 
+/// The folder of its script, which is the scope a service worker has unless
+/// it was registered with another.
+fn service_worker_scope(url: &str) -> Option<String> {
+  url::Url::parse(url).ok()?.join(".").ok().map(String::from)
+}
+
 /// List a service worker in its context and announce it there. One of a
 /// context this browser does not manage is another client's.
 fn register_service_worker(
@@ -69,9 +75,35 @@ fn register_service_worker(
   };
   let composite = crate::state::SessionKey::parse(&format!("{instance}:{name}")).to_composite();
   state.context_pages.service_workers.add(&composite, worker.clone());
-  state
-    .get_or_create_context_events(&composite)
-    .emit(crate::events::ContextEvent::ServiceWorker(worker));
+  let events = state.get_or_create_context_events(&composite);
+  let (pages, scope, context) = (
+    state.context_pages.clone(),
+    service_worker_scope(worker.url()),
+    events.clone(),
+  );
+  worker.events().on(
+    "console",
+    Arc::new(move |event| {
+      let crate::worker::WorkerEvent::Console(message) = event else {
+        return;
+      };
+      for page in pages.open(&composite) {
+        let url = {
+          let frames = page
+            .frame_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+          let main = frames.record(&frames.main_frame_id());
+          main.map_or_default(|frame| frame.info.url.clone())
+        };
+        if scope.as_deref().is_some_and(|scope| url.starts_with(scope)) {
+          page.events().emit(crate::events::PageEvent::Console(message.clone()));
+        }
+      }
+      context.emit(crate::events::ContextEvent::Console(message));
+    }),
+  );
+  events.emit(crate::events::ContextEvent::ServiceWorker(worker));
 }
 
 async fn configure_popup_pre_doc(

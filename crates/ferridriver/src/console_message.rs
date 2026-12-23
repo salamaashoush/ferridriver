@@ -95,6 +95,26 @@ struct ConsoleMessageState {
   /// Weak back-reference to the owning page. `ConsoleMessage::page`
   /// upgrades it; returns `None` if the page has been dropped.
   page: crate::backend::ErasedWeakPage,
+  worker: Option<crate::worker::Worker>,
+  /// How the protocol describes each of `args`.
+  previews: Vec<Option<String>>,
+}
+
+/// One argument of a `console.*` call, as a backend reads it off the wire.
+pub(crate) struct ConsoleArg {
+  pub(crate) backing: crate::js_handle::JSHandleBacking,
+  pub(crate) is_node: bool,
+  pub(crate) preview: Option<String>,
+}
+
+/// A `console.*` call, as a backend reads it off the wire.
+pub(crate) struct ConsoleCall {
+  pub(crate) kind: String,
+  pub(crate) explicit_text: Option<String>,
+  pub(crate) args: Vec<ConsoleArg>,
+  pub(crate) location: ConsoleMessageLocation,
+  pub(crate) stack_trace: Vec<ConsoleStackFrame>,
+  pub(crate) timestamp: u64,
 }
 
 impl ConsoleMessage {
@@ -135,7 +155,80 @@ impl ConsoleMessage {
         stack_trace,
         timestamp,
         page: crate::backend::ErasedWeakPage::from_arc(page),
+        worker: None,
+        previews: Vec::new(),
       }),
+    }
+  }
+
+  /// The message for `call`, made in `page` or in one of its workers.
+  pub(crate) fn on_page(page: &Arc<Page>, worker: Option<crate::worker::Worker>, call: ConsoleCall) -> Self {
+    let handle = |backing, is_node| match &worker {
+      Some(worker) => JSHandle::from_worker_backing(worker.clone(), backing),
+      None => JSHandle::from_backing(Arc::clone(page), backing, is_node),
+    };
+    let (args, previews) = call
+      .args
+      .into_iter()
+      .map(|arg| (handle(arg.backing, arg.is_node), arg.preview))
+      .unzip();
+    let mut message = Self::state(
+      call.kind,
+      call.explicit_text,
+      args,
+      call.location,
+      call.timestamp,
+      call.stack_trace,
+    );
+    message.page = crate::backend::ErasedWeakPage::from_arc(page);
+    message.previews = previews;
+    message.worker = worker;
+    Self {
+      inner: Arc::new(message),
+    }
+  }
+
+  /// The message for a `call` made in a service worker, which has no page.
+  pub(crate) fn in_service_worker(worker: &crate::worker::Worker, call: ConsoleCall) -> Self {
+    let (args, previews) = call
+      .args
+      .into_iter()
+      .map(|arg| (JSHandle::from_worker_backing(worker.clone(), arg.backing), arg.preview))
+      .unzip();
+    let mut message = Self::state(
+      call.kind,
+      call.explicit_text,
+      args,
+      call.location,
+      call.timestamp,
+      call.stack_trace,
+    );
+    message.previews = previews;
+    message.worker = Some(worker.clone());
+    Self {
+      inner: Arc::new(message),
+    }
+  }
+
+  fn state(
+    type_str: String,
+    explicit_text: Option<String>,
+    args: Vec<JSHandle>,
+    location: ConsoleMessageLocation,
+    timestamp: u64,
+    stack_trace: Vec<ConsoleStackFrame>,
+  ) -> ConsoleMessageState {
+    ConsoleMessageState {
+      type_str,
+      text_override: std::sync::OnceLock::new(),
+      explicit_text,
+      args,
+      location,
+      stack_trace,
+      timestamp,
+      page: crate::backend::ErasedWeakPage::default(),
+      worker: None,
+      previews: Vec::new(),
     }
   }
 
@@ -173,6 +266,8 @@ impl ConsoleMessage {
         stack_trace,
         timestamp,
         page: crate::backend::ErasedWeakPage::default(),
+        worker: None,
+        previews: Vec::new(),
       }),
     }
   }
@@ -187,7 +282,7 @@ impl ConsoleMessage {
 
   /// Text body. Playwright: `ConsoleMessage.text(): string`. If the
   /// protocol reported explicit text, returns it; otherwise lazily
-  /// renders `args.map(jsonValue).join(' ')` and caches the result
+  /// joins the previews of its arguments and caches the result
   /// (matches `server/console.ts::text()` lazy getter).
   #[must_use]
   pub fn text(&self) -> &str {
@@ -197,8 +292,19 @@ impl ConsoleMessage {
     self
       .inner
       .text_override
-      .get_or_init(|| self.inner.args.iter().map(preview_arg).collect::<Vec<_>>().join(" "))
+      .get_or_init(|| {
+        let previews: Vec<String> = (0..self.inner.args.len()).map(|index| self.preview(index)).collect();
+        previews.join(" ")
+      })
       .as_str()
+  }
+
+  /// How argument `index` reads.
+  fn preview(&self, index: usize) -> String {
+    let described = self.inner.previews.get(index).and_then(Clone::clone);
+    described
+      .or_else(|| self.inner.args.get(index).map(preview_arg))
+      .unwrap_or_default()
   }
 
   /// Live `JSHandle` args. Playwright: `ConsoleMessage.args(): JSHandle[]`.
@@ -227,6 +333,14 @@ impl ConsoleMessage {
   #[must_use]
   pub fn page(&self) -> Option<Arc<Page>> {
     self.inner.page.upgrade()
+  }
+
+  /// The worker that logged it. Playwright: `ConsoleMessage.worker():
+  /// Worker | null`. Firefox does not say which one, so there it is the
+  /// page's worker running the script that logged, if any.
+  #[must_use]
+  pub fn worker(&self) -> Option<&crate::worker::Worker> {
+    self.inner.worker.as_ref()
   }
 
   /// Wall-clock timestamp (milliseconds since epoch) reported by the
@@ -263,12 +377,13 @@ impl ConsoleMessage {
       .inner
       .args
       .iter()
-      .map(|h| {
+      .enumerate()
+      .map(|(index, h)| {
         let value = match h.backing() {
           crate::js_handle::JSHandleBacking::Value(v) => v.to_json_like().unwrap_or(serde_json::Value::Null),
           crate::js_handle::JSHandleBacking::Remote(_) => serde_json::Value::Null,
         };
-        serde_json::json!({ "preview": preview_arg(h), "value": value })
+        serde_json::json!({ "preview": self.preview(index), "value": value })
       })
       .collect()
   }

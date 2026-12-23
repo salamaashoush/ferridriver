@@ -40,6 +40,23 @@ for (const backend of BACKENDS) {
       expect(after).toContain("closed");
     });
 
+    it("hears what the worker logs", async () => {
+      await page.setContent("<p>workers</p>");
+      const [worker] = (await Promise.all([page.waitForEvent("worker"), page.evaluate(START)])) as any[];
+      const [onWorker, onPage] = (await Promise.all([
+        worker.waitForEvent("console"),
+        page.waitForEvent("console"),
+        worker.evaluate("console.log('hi', { n: 1 })"),
+      ])) as any[];
+      expect(onWorker.text()).toBe("hi {n: 1}");
+      expect(onPage.text()).toBe("hi {n: 1}");
+      expect(onWorker.worker()).toBe(worker);
+      expect(await onWorker.args()[1].jsonValue()).toEqual({ n: 1 });
+      const [plain] = (await Promise.all([page.waitForEvent("console"), page.evaluate("console.log([1, 2])")])) as any[];
+      expect([plain.text(), plain.worker()]).toEqual(["[1, 2]", null]);
+      await page.evaluate("window.__worker.terminate()");
+    });
+
     it("close listeners hear the worker until removed", async () => {
       await page.setContent("<p>workers</p>");
       const [worker] = (await Promise.all([page.waitForEvent("worker"), page.evaluate(START)])) as any[];
