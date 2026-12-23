@@ -233,7 +233,7 @@ mod tests {
     let (owner, _) = owner();
     let (read, _input) = tokio::io::duplex(1024);
     let (write, output) = tokio::io::duplex(1024);
-    let connection = Connection::spawn(super::super::transport::Transport::new(read, write));
+    let connection = Connection::spawn(ferridriver_transport::pipe::Transport::new(read, write));
     owner.install_connection(connection);
     let mut closing = Box::pin(owner.close());
     assert!(futures::poll!(&mut closing).is_pending());

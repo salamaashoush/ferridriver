@@ -704,11 +704,8 @@ impl WebKitPage {
   /// answered, a call sent before it has had its turn. It is reported
   /// like a call anchored in a document already gone, for the caller to
   /// make again in the document there now.
-  async fn call_function_on(
-    &self,
-    mut params: Value,
-  ) -> std::result::Result<Value, super::connection::ConnectionError> {
-    use super::connection::ConnectionError;
+  async fn call_function_on(&self, mut params: Value) -> std::result::Result<Value, super::ConnectionError> {
+    use super::ConnectionError;
     // As a user gesture, as Playwright's `WKExecutionContext` runs every
     // call: a script `focus()` moves the focus into a cross-origin frame
     // only from one.
@@ -756,7 +753,7 @@ impl WebKitPage {
       }
       params["objectId"] = Value::String(self.global_anchor().await?);
       match self.call_function_on(params.clone()).await {
-        Err(super::connection::ConnectionError::Protocol(message)) if !retried && message.contains(STALE_ANCHOR) => {
+        Err(super::ConnectionError::Protocol(message)) if !retried && message.contains(STALE_ANCHOR) => {
           retried = true;
           self.reset_realm();
         },
@@ -829,11 +826,11 @@ async fn initialize_target_session(
   proxy: &Session,
   opts: Option<&crate::options::BrowserContextOptions>,
   initial_mobile: bool,
-) -> std::result::Result<Value, super::connection::ConnectionError> {
+) -> std::result::Result<Value, super::ConnectionError> {
   let initial_bootstrap = initial_bootstrap_source(initial_mobile);
   let unset = crate::options::BrowserContextOptions::default();
   let opts = opts.unwrap_or(&unset);
-  let mut setup: Vec<futures::future::BoxFuture<'_, std::result::Result<(), super::connection::ConnectionError>>> =
+  let mut setup: Vec<futures::future::BoxFuture<'_, std::result::Result<(), super::ConnectionError>>> =
     Vec::with_capacity(10);
   // Page before Runtime so executionContextCreated ordering holds.
   for method in [
@@ -1029,8 +1026,8 @@ fn collect_frames(node: &Value, parent: Option<&str>, out: &mut Vec<FrameInfo>) 
   }
 }
 
-/// Map a [`super::connection::ConnectionError`] to a [`FerriError`].
-fn conn_err(e: super::connection::ConnectionError) -> FerriError {
+/// Map a [`super::ConnectionError`] to a [`FerriError`].
+fn conn_err(e: super::ConnectionError) -> FerriError {
   e.into()
 }
 

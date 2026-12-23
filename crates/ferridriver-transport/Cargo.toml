@@ -1,6 +1,6 @@
 [package]
 name = "ferridriver-transport"
-description = "Protocol wire transports for ferridriver: WebDriver BiDi WebSocket and Playwright WebKit NUL-delimited JSON pipe."
+description = "Protocol wire transports for ferridriver: WebDriver BiDi WebSocket and the NUL-delimited JSON pipe of Chromium, WebKit and Firefox."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,11 +16,11 @@ workspace = true
 
 [dependencies]
 arc-swap = { workspace = true }
-bytes = "1"
 dashmap = { workspace = true }
 ferridriver-bidi-proto = { workspace = true }
 ferridriver-driver = { workspace = true }
 ferridriver-error = { workspace = true }
+ferridriver-juggler-proto = { workspace = true }
 ferridriver-webkit-proto = { workspace = true }
 futures = { workspace = true }
 memchr = "2"

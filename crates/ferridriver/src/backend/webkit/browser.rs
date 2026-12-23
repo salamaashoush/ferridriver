@@ -11,7 +11,8 @@
 //! Clones share an owner that retains the child, transport and downloads
 //! directory through startup failures and retryable cleanup.
 
-use super::connection::{Connection, ConnectionError, Session};
+use super::ConnectionError;
+use super::connection::{Connection, Session};
 use super::launcher::{LaunchConfig, LaunchError};
 use super::page::WebKitPage;
 use super::protocol::{self, CreateContextParams, CreateContextResult, CreatePageParams, CreatePageResult};
@@ -949,7 +950,7 @@ mod ownership_tests {
       let witness = Arc::downgrade(&handle);
       let (read, mut input) = tokio::io::duplex(4096);
       let (write, wire) = tokio::io::duplex(4096);
-      let conn = Connection::spawn(super::super::transport::Transport::new(read, write));
+      let conn = Connection::spawn(ferridriver_transport::pipe::Transport::new(read, write));
       handle.install_connection(Arc::clone(&conn));
       let (popups, passes) = crate::backend::PopupWatch::with_barrier();
       let browser = WebKitBrowser {

@@ -3,7 +3,8 @@
 
 use serde_json::{Value, json};
 
-use super::connection::{ConnectionError, Session};
+use super::ConnectionError;
+use super::connection::Session;
 use super::protocol;
 use crate::error::{FerriError, Result};
 

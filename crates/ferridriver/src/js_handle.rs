@@ -60,6 +60,12 @@ pub enum HandleRemote {
   /// Playwright `WebKit` `Runtime.RemoteObjectId` — an opaque string.
   /// Released via `Runtime.releaseObject`.
   WebKit(Arc<str>),
+  /// An object of Playwright's Firefox, and the execution context that
+  /// every command about it has to name.
+  Juggler {
+    context: Arc<str>,
+    object: Arc<str>,
+  },
 }
 
 /// Backing of a [`JSHandle`] returned from `evaluateHandle`. Mirrors
@@ -135,6 +141,10 @@ impl HandleRemote {
         handle: handle.clone(),
       },
       Self::WebKit(obj) => HandleId::WebKit((**obj).to_string()),
+      Self::Juggler { context, object } => HandleId::Juggler {
+        context: context.to_string(),
+        object: object.to_string(),
+      },
     }
   }
 
@@ -150,6 +160,10 @@ impl HandleRemote {
       },
       HandleId::Bidi { shared_id, handle } => Self::Bidi { shared_id, handle },
       HandleId::WebKit(obj) => Self::WebKit(Arc::from(obj)),
+      HandleId::Juggler { context, object } => Self::Juggler {
+        context: Arc::from(context),
+        object: Arc::from(object),
+      },
     }
   }
 }

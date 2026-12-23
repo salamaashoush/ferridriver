@@ -1728,6 +1728,7 @@ dependencies = [
  "ferridriver-driver",
  "ferridriver-error",
  "ferridriver-install",
+ "ferridriver-juggler-proto",
  "ferridriver-process",
  "ferridriver-trace",
  "ferridriver-transport",
@@ -2092,6 +2093,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferridriver-juggler-proto"
+version = "0.9.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ferridriver-mcp"
 version = "0.9.0"
 dependencies = [
@@ -2350,11 +2359,11 @@ name = "ferridriver-transport"
 version = "0.9.0"
 dependencies = [
  "arc-swap",
- "bytes",
  "dashmap",
  "ferridriver-bidi-proto",
  "ferridriver-driver",
  "ferridriver-error",
+ "ferridriver-juggler-proto",
  "ferridriver-webkit-proto",
  "futures",
  "memchr",

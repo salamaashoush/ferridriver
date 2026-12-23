@@ -28,6 +28,7 @@ default-members = [
   "crates/ferridriver-install",
   "crates/ferridriver-cdp-proto",
   "crates/ferridriver-bidi-proto",
+  "crates/ferridriver-juggler-proto",
   "crates/ferridriver-webkit-proto",
   "crates/ferridriver-webdriver-proto",
   "crates/ferridriver-transport",
@@ -154,6 +155,7 @@ ferridriver-annotate = { path = "crates/ferridriver-annotate", version = "0.9.0"
 ferridriver-install = { path = "crates/ferridriver-install", version = "0.9.0" }
 ferridriver-cdp-proto = { path = "crates/ferridriver-cdp-proto", version = "0.9.0" }
 ferridriver-bidi-proto = { path = "crates/ferridriver-bidi-proto", version = "0.9.0" }
+ferridriver-juggler-proto = { path = "crates/ferridriver-juggler-proto", version = "0.9.0" }
 ferridriver-webkit-proto = { path = "crates/ferridriver-webkit-proto", version = "0.9.0" }
 ferridriver-webdriver-proto = { path = "crates/ferridriver-webdriver-proto", version = "0.9.0" }
 ferridriver-transport = { path = "crates/ferridriver-transport", version = "0.9.0" }

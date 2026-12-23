@@ -5,11 +5,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::{Connection, JugglerError};
+use super::Connection;
+use super::protocol::browser;
+use crate::backend::pipe_child::{self, PipedChild};
 use crate::backend::process::{ChildGroup, StderrTail, drain_pipe};
 use crate::error::{FerriError, Result};
+use ferridriver_transport::pipe::{ConnectionError, Transport};
 
 #[derive(Debug, Default, Clone)]
 pub struct LaunchConfig {
@@ -27,8 +30,7 @@ pub struct LaunchConfig {
 pub struct Launched {
   pub child: ChildGroup,
   pub connection: Arc<Connection>,
-  /// `Browser.getInfo`: `version` and `userAgent`.
-  pub info: Value,
+  pub info: browser::GetInfoResponse,
   pub output: StderrTail,
   pub profile: Option<tempfile::TempDir>,
 }
@@ -139,23 +141,26 @@ pub async fn launch(config: &LaunchConfig) -> Result<Launched> {
     .ok_or_else(|| FerriError::backend("the browser has no profile"))?;
   let args = arguments(config, directory)?;
   let (reader, writer) = std::io::pipe()?;
-  let (child, transport) = crate::backend::pipe_child::spawn(&binary, &args, &environment(config), Some(writer))?;
+  let PipedChild { child, read, write } = pipe_child::spawn(&binary, &args, &environment(config), Some(writer))?;
   let output = drain_pipe(reader)?;
   let mut child = ChildGroup::recorded(child, Some(directory), profile.is_some());
-  let connection = Connection::spawn(transport);
+  let connection = Connection::spawn(Transport::new(read, write));
   let root = connection.root();
-  let prefs: Vec<Value> = config
+  let prefs: Vec<browser::UserPreference> = config
     .firefox_user_prefs
     .iter()
-    .map(|(name, value)| json!({ "name": name, "value": value }))
+    .map(|(name, value)| browser::UserPreference {
+      name: name.clone(),
+      value: value.clone(),
+    })
     .collect();
   // The commands wait in the pipe until the browser reads it, so there is
   // no need to wait for the line that says it does.
-  let enabled = root.send(
-    "Browser.enable",
-    json!({ "attachToDefaultContext": config.user_data_dir.is_some(), "userPrefs": prefs }),
-  );
-  let info = root.send("Browser.getInfo", json!({}));
+  let enabled = root.send(&browser::Enable {
+    attach_to_default_context: config.user_data_dir.is_some(),
+    user_prefs: Some(&prefs),
+  });
+  let info = root.send(&browser::GetInfo {});
   match futures::try_join!(enabled, info) {
     Ok((_, info)) => Ok(Launched {
       child,
@@ -169,7 +174,7 @@ pub async fn launch(config: &LaunchConfig) -> Result<Launched> {
       let _ = child.shutdown().await;
       let printed = output.as_error_context().unwrap_or_default();
       Err(match error {
-        JugglerError::Closed { .. } => {
+        ConnectionError::Closed { .. } => {
           FerriError::backend(format!("Firefox ended before it could be driven\n{printed}"))
         },
         error => error.into(),

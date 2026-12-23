@@ -7,7 +7,9 @@
 //! ferridriver's own cache (populated by `ferridriver install webkit`),
 //! then Playwright's browser cache.
 
+use crate::backend::pipe_child::{self, PipedChild};
 use crate::backend::process::ChildGroup;
+use ferridriver_transport::pipe::Transport;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -142,10 +144,7 @@ fn arguments(config: &LaunchConfig) -> Result<Vec<String>, LaunchError> {
 ///
 /// Returns `LaunchError::Io` when the user data directory cannot be created or the child process
 /// fails to spawn.
-pub(crate) fn spawn(
-  binary: &Path,
-  config: &LaunchConfig,
-) -> Result<(ChildGroup, ferridriver_transport::webkit::Transport), LaunchError> {
+pub(crate) fn spawn(binary: &Path, config: &LaunchConfig) -> Result<(ChildGroup, Transport), LaunchError> {
   let mut env: Vec<(String, Option<String>)> = config
     .env
     .iter()
@@ -168,11 +167,11 @@ pub(crate) fn spawn(
   };
   #[cfg(not(windows))]
   let output = None;
-  let (child, transport) = crate::backend::pipe_child::spawn(binary, &arguments(config)?, &env, output)?;
+  let PipedChild { child, read, write } = pipe_child::spawn(binary, &arguments(config)?, &env, output)?;
   #[cfg(windows)]
   crate::backend::process::track_spawned(child.id().unwrap_or(0), config.user_data_dir.as_deref(), false);
   Ok((
     ChildGroup::recorded(child, config.user_data_dir.as_deref(), false),
-    transport,
+    Transport::new(read, write),
   ))
 }

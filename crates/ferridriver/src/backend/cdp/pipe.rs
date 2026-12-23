@@ -4,46 +4,16 @@
 //! We create a Unix socketpair, dup to fd 3/4, and communicate over the parent end.
 //! All dispatch logic (responses, nav waiters, lifecycle, broadcast) is in `CdpDispatcher`.
 
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
-#[cfg(windows)]
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use ferridriver_transport::pipe::{read_frames, write_frames};
 
 use super::transport::{CdpDispatcher, CdpTransport};
+use crate::backend::pipe_child::PipedChild;
+use crate::backend::process::OwnedChild;
 use crate::error::{FerriError, Result};
-
-#[cfg(unix)]
-type PipeReader = tokio::net::unix::OwnedReadHalf;
-#[cfg(unix)]
-type PipeWriter = tokio::net::unix::OwnedWriteHalf;
-#[cfg(windows)]
-type PipeReader = Box<dyn AsyncRead + Send + Unpin>;
-#[cfg(windows)]
-type PipeWriter = Box<dyn AsyncWrite + Send + Unpin>;
-
-/// Drain every NUL-terminated CDP message in `rx` without per-frame atomic
-/// refcount operations or allocations, compacting only any trailing partial
-/// frame after all complete messages have been dispatched.
-fn drain_nul_frames(rx: &mut Vec<u8>, scan_from: usize, mut on_frame: impl FnMut(&[u8])) {
-  let mut pos = 0usize;
-  let mut search_from = scan_from;
-  while let Some(rel) = memchr::memchr(0, &rx[search_from..]) {
-    let nul_pos = search_from + rel;
-    if nul_pos > pos {
-      on_frame(&rx[pos..nul_pos]);
-    }
-    pos = nul_pos + 1;
-    search_from = pos;
-  }
-  if pos == rx.len() {
-    rx.clear();
-  } else if pos > 0 {
-    let remaining = rx.len() - pos;
-    rx.copy_within(pos.., 0);
-    rx.truncate(remaining);
-  }
-}
 
 /// Pipe transport launcher for CDP (`--remote-debugging-pipe` over fd 3/4).
 pub struct PipeTransport;
@@ -60,260 +30,114 @@ impl PipeTransport {
     extra_flags: &[String],
     owns_user_data_dir: bool,
     env: &rustc_hash::FxHashMap<String, String>,
-  ) -> Result<(CdpTransport, tokio::process::Child)> {
-    let mut command = tokio::process::Command::new(chromium_path);
-    // Per-instance environment, merged onto the inherited one: an
-    // instance may need a different proxy, locale or vendor-specific
-    // variable than its siblings in the same process.
-    command.envs(env);
-    command.arg(format!("--user-data-dir={}", user_data_dir.display()));
-    command.arg("--remote-debugging-pipe");
-    for flag in extra_flags {
-      command.arg(flag);
-    }
-    command.arg("--no-startup-window");
-    command
-      .stdin(std::process::Stdio::null())
-      .stdout(std::process::Stdio::null())
-      .stderr(std::process::Stdio::piped())
-      .kill_on_drop(true);
-
-    let (mut child, reader, writer) = spawn_with_pipes(&mut command, chromium_path)?;
+  ) -> Result<(CdpTransport, OwnedChild)> {
+    let mut args = vec![
+      format!("--user-data-dir={}", user_data_dir.display()),
+      "--remote-debugging-pipe".to_string(),
+    ];
+    args.extend_from_slice(extra_flags);
+    args.push("--no-startup-window".into());
+    let PipedChild { child, read, write } = spawn(chromium_path, &args, env)
+      .map_err(|error| FerriError::Backend(format!("Failed to launch {chromium_path}: {error}")))?;
     // Track before the handshake: a process killed between spawn and
     // `ChildGroup` would otherwise leave a browser nothing knows about.
     crate::backend::process::track_spawned(child.id().unwrap_or(0), Some(user_data_dir), owns_user_data_dir);
-    crate::backend::process::drain_child_stderr(&mut child);
 
     let dispatcher = Arc::new(CdpDispatcher::new());
-
-    // Writer task: batches queued messages into a single write_all syscall,
-    // writing single uncontended frames directly without an extra memcpy.
-    let (write_tx, mut write_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+    let (queue, queued) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
     let (shutdown, mut stopping) = tokio::sync::watch::channel(false);
-    let writer_task = tokio::spawn(async move {
-      let mut writer: PipeWriter = writer;
-      let mut buf = Vec::with_capacity(8192);
+    let writer = tokio::spawn(async move {
       tokio::select! {
         biased;
         _ = stopping.wait_for(|stopping| *stopping) => {},
-        () = async {
-          while let Some(first) = write_rx.recv().await {
-            if let Ok(second) = write_rx.try_recv() {
-              buf.clear();
-              buf.extend_from_slice(&first);
-              buf.extend_from_slice(&second);
-              while let Ok(more) = write_rx.try_recv() {
-                buf.extend_from_slice(&more);
-              }
-              if writer.write_all(&buf).await.is_err() {
-                break;
-              }
-            } else if writer.write_all(&first).await.is_err() {
-              break;
-            }
-          }
-        } => {},
+        () = write_frames(write, queued) => {},
       }
     });
-
-    // Reader task: reads NUL-delimited messages, dispatches via CdpDispatcher.
-    //
-    // Uses a reusable `Vec<u8>` + `memchr::memchr` slice scanning:
-    //   1. `memchr` uses SIMD (NEON/SSE2) for NUL scanning, starting from
-    //      `scan_from` so partial frames are never rescanned.
-    //   2. Dispatching borrowed `&rx[pos..nul_pos]` slices avoids per-frame
-    //      `BytesMut::split_to` atomic refcount updates and reallocations.
-    //   3. When all complete frames are consumed, `rx.clear()` resets in O(1);
-    //      only a trailing partial frame is compacted via `copy_within`.
-    let dispatcher2 = Arc::clone(&dispatcher);
-    let reader_ended = shutdown.clone();
-    let reader_task = tokio::spawn(async move {
-      let mut reader: PipeReader = reader;
-      let mut rx = Vec::with_capacity(64 * 1024);
-
-      loop {
-        let scan_from = rx.len();
-        rx.reserve(32 * 1024);
-        match reader.read_buf(&mut rx).await {
-          Ok(0) | Err(_) => {
-            // Pipe EOF / error — chrome exited. Drain every pending
-            // oneshot so in-flight `send_command` awaits return with
-            // `target_closed` instead of stalling until the 30s
-            // response timeout. Without this, any close path that
-            // SIGKILLs chrome while requests are in flight makes
-            // every queued caller wait the full timeout.
-            dispatcher2.fail_all_pending("CDP transport closed (chrome exited)");
-            reader_ended.send_replace(true);
-            return;
-          },
-          Ok(_) => {},
-        }
-
-        drain_nul_frames(&mut rx, scan_from, |frame| dispatcher2.dispatch_message(frame));
-      }
-    });
-
+    let reader = {
+      let (dispatcher, ended) = (Arc::clone(&dispatcher), shutdown.clone());
+      tokio::spawn(async move {
+        read_frames(read, |frame| {
+          dispatcher.dispatch_message(frame);
+          ControlFlow::Continue(())
+        })
+        .await;
+        // Chrome is gone: what waits for an answer hears so now, and not
+        // when its time is up.
+        dispatcher.fail_all_pending("CDP transport closed (chrome exited)");
+        ended.send_replace(true);
+      })
+    };
     let transport = CdpTransport::from_pipe(
-      write_tx,
+      queue,
       dispatcher,
-      crate::backend::transport_tasks::TransportTasks::new(shutdown, vec![reader_task, writer_task]),
+      crate::backend::transport_tasks::TransportTasks::new(shutdown, vec![reader, writer]),
     );
     Ok((transport, child))
   }
 }
 
-// ── Platform-specific pipe spawning ──
-
-/// Places the child end of the socket pair on fds 3 and 4 of the forked
-/// Chrome, where `--remote-debugging-pipe` reads and writes, and puts Chrome
-/// in its own session so `kill_process_group` takes down every renderer, GPU
-/// and zygote helper with it (see `backend::process`). Any other number the
-/// socket has in the child is close-on-exec, as std opens every socket.
+/// Start Chrome on the shared pipe. The environment is merged onto the
+/// inherited one: an instance may need another proxy or locale than its
+/// siblings in this process.
 #[cfg(unix)]
-#[expect(
-  unsafe_code,
-  reason = "pre_exec has no safe form, and Chrome reads the pipe from the raw descriptor numbers 3 and 4, which no owned-fd API can name"
-)]
-fn hand_pipe_to_child(command: &mut tokio::process::Command, child_fd: std::os::fd::RawFd) {
-  let place_fds = move || -> std::io::Result<()> {
-    rustix::process::setsid()?;
-    // SAFETY: `child_fd` belongs to the `UnixStream` that `spawn_with_pipes`
-    // keeps alive until `spawn` returns, and the forked child runs this on
-    // its own copy of the descriptor table, so the descriptor stays open for
-    // the whole closure.
-    let socket = unsafe { std::os::fd::BorrowedFd::borrow_raw(child_fd) };
-    for target in [3, 4] {
-      if child_fd == target {
-        let flags = rustix::io::fcntl_getfd(socket)?;
-        rustix::io::fcntl_setfd(socket, flags.difference(rustix::io::FdFlags::CLOEXEC))?;
-      } else {
-        // SAFETY: `dup2` takes plain descriptor numbers and is
-        // async-signal-safe; whatever held `target` in the child is closed
-        // and replaced, which is the point.
-        let placed = unsafe { libc::dup2(child_fd, target) };
-        if placed == -1 {
-          return Err(std::io::Error::last_os_error());
-        }
-      }
-    }
-    Ok(())
-  };
-  // SAFETY: `place_fds` runs between fork and exec, where only
-  // async-signal-safe work is sound. It makes only the `setsid`, `fcntl` and
-  // `dup2` syscalls and allocates nothing, errors included.
-  unsafe {
-    command.pre_exec(place_fds);
-  }
-}
-
-#[cfg(unix)]
-fn spawn_with_pipes(
-  command: &mut tokio::process::Command,
+fn spawn(
   chromium_path: &str,
-) -> Result<(tokio::process::Child, PipeReader, PipeWriter)> {
-  use std::os::unix::io::AsRawFd;
-
-  // The socket pair is made under the same exclusion as the spawn: another
-  // launch forking while it is not yet close-on-exec would hand its browser
-  // this one's pipe, and the reader would never see this Chrome die.
-  let (child, parent_sock) = crate::backend::process::spawn_exclusive(|| {
-    let (parent_sock, child_sock) =
-      std::os::unix::net::UnixStream::pair().map_err(|e| FerriError::Backend(format!("socketpair: {e}")))?;
-    // Borrow the raw fd for `pre_exec`; ownership stays with `child_sock`
-    // so the parent's copy is CLOSED (via Drop) right after `spawn()`.
-    // Holding it open meant the reader could never see EOF when Chrome
-    // died — a live in-process fd to the child end kept the socketpair
-    // open, `fail_all_pending` never fired, and every in-flight command
-    // ate the full 30s timeout instead of failing fast.
-    let child_fd = child_sock.as_raw_fd();
-
-    hand_pipe_to_child(command, child_fd);
-
-    let child = command
-      .spawn()
-      .map_err(|e| FerriError::Backend(format!("Failed to launch {chromium_path}: {e}")))?;
-    drop(child_sock);
-    Ok::<_, FerriError>((child, parent_sock))
-  })?;
-
-  parent_sock
-    .set_nonblocking(true)
-    .map_err(|e| FerriError::Backend(format!("set_nonblocking: {e}")))?;
-  let stream =
-    tokio::net::UnixStream::from_std(parent_sock).map_err(|e| FerriError::Backend(format!("tokio stream: {e}")))?;
-  // `into_split` avoids the `BiLock` mutex contention of `tokio::io::split`
-  // so CDP reads and writes progress concurrently with static dispatch.
-  let (reader, writer) = stream.into_split();
-  Ok((child, reader, writer))
+  args: &[String],
+  env: &rustc_hash::FxHashMap<String, String>,
+) -> std::io::Result<PipedChild> {
+  let env: Vec<(String, Option<String>)> = env.iter().map(|(k, v)| (k.clone(), Some(v.clone()))).collect();
+  let (output, writer) = std::io::pipe()?;
+  let child = crate::backend::pipe_child::spawn(Path::new(chromium_path), args, &env, Some(writer))?;
+  crate::backend::process::drain_pipe(output)?;
+  Ok(child)
 }
 
+/// Chrome does not read descriptors 3 and 4 on Windows. It takes the
+/// handles of the pipe by their values, from a switch.
 #[cfg(windows)]
-fn spawn_with_pipes(
-  command: &mut tokio::process::Command,
+fn spawn(
   chromium_path: &str,
-) -> Result<(tokio::process::Child, PipeReader, PipeWriter)> {
-  use crate::backend::windows_spawn::{inheritable, pipe_pair};
+  args: &[String],
+  env: &rustc_hash::FxHashMap<String, String>,
+) -> std::io::Result<PipedChild> {
+  use crate::backend::windows_spawn::{PipePair, inheritable, pipe_pair};
   use std::os::windows::io::AsRawHandle as _;
 
+  let mut command = tokio::process::Command::new(chromium_path);
+  command
+    .envs(env)
+    .args(args)
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
   // Made and handed over under the same exclusion as the spawn, so no other
   // launch inherits this browser's ends while they are inheritable.
-  let (child, pair) = crate::backend::process::spawn_exclusive(|| {
-    let pair = pipe_pair("cdp").map_err(|e| FerriError::Backend(format!("CDP pipes: {e}")))?;
-    inheritable(&pair.theirs_read).map_err(|e| FerriError::Backend(format!("CDP pipes: {e}")))?;
-    inheritable(&pair.theirs_write).map_err(|e| FerriError::Backend(format!("CDP pipes: {e}")))?;
-    // Chromium reads the handle values from this switch on Windows.
+  let (mut child, pair) = crate::backend::process::spawn_exclusive(|| {
+    let pair = pipe_pair("cdp")?;
+    inheritable(&pair.theirs_read)?;
+    inheritable(&pair.theirs_write)?;
     command.arg(format!(
       "--remote-debugging-io-pipes={},{}",
       pair.theirs_read.as_raw_handle() as usize,
       pair.theirs_write.as_raw_handle() as usize,
     ));
-    let child = command
-      .spawn()
-      .map_err(|e| FerriError::Backend(format!("Failed to launch {chromium_path}: {e}")))?;
-    Ok::<_, FerriError>((child, pair))
+    Ok::<_, std::io::Error>((command.spawn()?, pair))
   })?;
-  // Our copies of the child's ends close here, so the reader sees EOF once
-  // the browser's go.
-  let crate::backend::windows_spawn::PipePair {
+  crate::backend::process::drain_child_stderr(&mut child);
+  let PipePair {
     ours_read, ours_write, ..
   } = pair;
-  Ok((
-    child,
-    Box::new(ours_read) as PipeReader,
-    Box::new(ours_write) as PipeWriter,
-  ))
+  Ok(PipedChild {
+    child: child.into(),
+    read: Box::new(ours_read),
+    write: Box::new(ours_write),
+  })
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
-
-  #[test]
-  fn drain_nul_frames_handles_single_batch_partial_and_empty_frames() {
-    let mut rx = Vec::with_capacity(64);
-    let initial_cap = rx.capacity();
-    let mut seen: Vec<Vec<u8>> = Vec::new();
-
-    // Burst with leading/consecutive NULs + trailing partial frame.
-    rx.extend_from_slice(b"\0{\"id\":1}\0\0{\"id\":2}\0{\"id\":");
-    drain_nul_frames(&mut rx, 0, |frame| seen.push(frame.to_vec()));
-    assert_eq!(seen, vec![b"{\"id\":1}".to_vec(), b"{\"id\":2}".to_vec()]);
-    assert_eq!(rx, b"{\"id\":");
-
-    // Second read completes the partial frame; scan starts at previous len.
-    let scan_from = rx.len();
-    rx.extend_from_slice(b"3}\0");
-    drain_nul_frames(&mut rx, scan_from, |frame| seen.push(frame.to_vec()));
-    assert_eq!(seen.last().map(Vec::as_slice), Some(b"{\"id\":3}".as_slice()));
-    assert_eq!(rx, b"");
-    assert_eq!(rx.capacity(), initial_cap);
-
-    // Chunk with no NUL at all preserves bytes for next read.
-    rx.extend_from_slice(b"partial");
-    drain_nul_frames(&mut rx, 0, |frame| seen.push(frame.to_vec()));
-    assert_eq!(rx, b"partial");
-    assert_eq!(seen.len(), 3);
-  }
 
   #[tokio::test(start_paused = true)]
   async fn operation_budgets_cover_replies_queueing_and_cancellation() {

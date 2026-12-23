@@ -11,10 +11,10 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use serde_json::Value;
 use tokio::sync::watch;
 
-use super::Event;
+use super::protocol::JugglerEvent;
+use super::protocol::page::{FiredName, NavigationCommittedEvent};
 use crate::backend::{FrameInfo, NavLifecycle};
 use crate::error::{FerriError, Result};
 use crate::frame_cache::FrameCache;
@@ -30,7 +30,6 @@ pub const UTILITY: &World = "__playwright_utility_world__";
 struct Progress {
   /// Counts main-frame documents.
   documents: u64,
-  navigation: String,
   content_loaded: bool,
   loaded: bool,
   /// Counts moves within a document.
@@ -73,10 +72,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
   mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn text<'a>(event: &'a Event, name: &str) -> &'a str {
-  event.params[name].as_str().unwrap_or_default()
-}
-
 impl Documents {
   #[must_use]
   pub fn new(frames: Arc<Mutex<FrameCache>>) -> Self {
@@ -97,75 +92,72 @@ impl Documents {
     *self.main_frame() == *frame
   }
 
-  pub fn observe(&self, event: &Event) {
-    let frame = text(event, "frameId");
-    match event.method.as_str() {
-      "Page.frameAttached" => lock(&self.frames).attach(FrameInfo {
-        frame_id: frame.to_string(),
-        parent_frame_id: event.params["parentFrameId"].as_str().map(str::to_string),
+  pub fn observe(&self, event: &JugglerEvent) {
+    match event {
+      JugglerEvent::PageFrameAttached(frame) => lock(&self.frames).attach(FrameInfo {
+        frame_id: frame.frame_id.clone(),
+        parent_frame_id: frame.parent_frame_id.clone(),
         name: String::new(),
         url: String::new(),
       }),
-      "Page.frameDetached" => {
-        lock(&self.frames).detach(frame);
-        lock(&self.contexts).current.remove(frame);
+      JugglerEvent::PageFrameDetached(frame) => {
+        lock(&self.frames).detach(&frame.frame_id);
+        lock(&self.contexts).current.remove(&frame.frame_id);
         self.changed.send_modify(|changes| *changes += 1);
       },
-      "Page.navigationCommitted" => self.committed(event, frame),
-      "Page.sameDocumentNavigation" => {
-        lock(&self.frames).navigated_within(frame, text(event, "url"));
-        if self.is_main(frame) {
+      JugglerEvent::PageNavigationCommitted(document) => self.committed(document),
+      JugglerEvent::PageSameDocumentNavigation(moved) => {
+        lock(&self.frames).navigated_within(&moved.frame_id, &moved.url);
+        if self.is_main(&moved.frame_id) {
           self.progress.send_modify(|progress| progress.moves += 1);
         }
       },
-      "Page.navigationAborted" if self.is_main(frame) => {
-        self.aborted(text(event, "navigationId"), text(event, "errorText"));
+      JugglerEvent::PageNavigationAborted(aborted) if self.is_main(&aborted.frame_id) => {
+        self.aborted(&aborted.navigation_id, &aborted.error_text);
       },
-      "Page.eventFired" if self.is_main(frame) => self.progress.send_modify(|progress| match text(event, "name") {
-        "load" => progress.loaded = true,
-        "DOMContentLoaded" => progress.content_loaded = true,
-        _ => {},
-      }),
-      "Runtime.executionContextCreated" => {
-        let (frame, world) = (&event.params["auxData"]["frameId"], &event.params["auxData"]["name"]);
-        let (Some(frame), Some(id)) = (frame.as_str(), event.params["executionContextId"].as_str()) else {
+      JugglerEvent::PageEventFired(fired) if self.is_main(&fired.frame_id) => {
+        self.progress.send_modify(|progress| match fired.name {
+          FiredName::Load => progress.loaded = true,
+          FiredName::DOMContentLoaded => progress.content_loaded = true,
+        });
+      },
+      JugglerEvent::RuntimeExecutionContextCreated(created) => {
+        let Some(frame) = &created.aux_data.frame_id else {
           return;
         };
-        lock(&self.contexts)
-          .current
-          .entry(frame.to_string())
-          .or_default()
-          .insert(world.as_str().unwrap_or_default().to_string(), id.into());
+        lock(&self.contexts).current.entry(frame.clone()).or_default().insert(
+          created.aux_data.name.clone().unwrap_or_default(),
+          created.execution_context_id.as_str().into(),
+        );
         self.changed.send_modify(|changes| *changes += 1);
       },
-      "Runtime.executionContextDestroyed" => {
-        let id = text(event, "executionContextId");
+      JugglerEvent::RuntimeExecutionContextDestroyed(destroyed) => {
+        let id = destroyed.execution_context_id.as_str();
         let mut contexts = lock(&self.contexts);
         for worlds in contexts.current.values_mut() {
           worlds.retain(|_, context| **context != *id);
         }
         contexts.with_engine.remove(id);
       },
-      "Runtime.executionContextsCleared" => *lock(&self.contexts) = Contexts::default(),
+      JugglerEvent::RuntimeExecutionContextsCleared => *lock(&self.contexts) = Contexts::default(),
       _ => {},
     }
   }
 
-  fn committed(&self, event: &Event, frame: &str) {
+  fn committed(&self, document: &NavigationCommittedEvent) {
     {
       let mut frames = lock(&self.frames);
-      let parent = frames.parent_id(frame).map(|id| id.to_string());
+      let parent = frames.parent_id(&document.frame_id).map(|id| id.to_string());
       frames.navigated(FrameInfo {
-        frame_id: frame.to_string(),
+        frame_id: document.frame_id.clone(),
         parent_frame_id: parent,
-        name: text(event, "name").to_string(),
-        url: text(event, "url").to_string(),
+        name: document.name.clone(),
+        url: document.url.clone(),
       });
     }
-    if self.is_main(frame) {
+    if self.is_main(&document.frame_id) {
       self.progress.send_modify(|progress| {
         progress.documents += 1;
-        progress.navigation = text(event, "navigationId").to_string();
         progress.content_loaded = false;
         progress.loaded = false;
       });
@@ -213,13 +205,20 @@ impl Documents {
       .map_err(|_| FerriError::backend(format!("juggler: no execution context for frame '{frame}'")))?
   }
 
+  /// The frame whose document `context` belongs to, while it is shown.
+  #[must_use]
+  pub fn frame_of(&self, context: &str) -> Option<String> {
+    lock(&self.contexts)
+      .current
+      .iter()
+      .find(|(_, worlds)| worlds.values().any(|id| **id == *context))
+      .map(|(frame, _)| frame.clone())
+  }
+
   /// Whether `context` is that of a document still shown.
   #[must_use]
   pub fn is_current(&self, context: &str) -> bool {
-    lock(&self.contexts)
-      .current
-      .values()
-      .any(|worlds| worlds.values().any(|id| **id == *context))
+    self.frame_of(context).is_some()
   }
 
   #[must_use]
@@ -314,54 +313,32 @@ impl Progress {
   }
 }
 
-/// The value an answer of `Runtime.evaluate` or `Runtime.callFunction`
-/// holds, or the error the script ended with.
-///
-/// # Errors
-/// When the script threw.
-pub fn outcome(answer: &Value) -> Result<&Value> {
-  let thrown = &answer["exceptionDetails"];
-  if thrown.is_null() {
-    return Ok(&answer["result"]);
-  }
-  let message = match (&thrown["value"], thrown["text"].as_str()) {
-    (Value::Null, message) => message.unwrap_or("evaluation threw").to_string(),
-    (value, _) => value.to_string(),
-  };
-  Err(FerriError::evaluation(match thrown["stack"].as_str() {
-    Some(stack) if !stack.is_empty() => format!("{message}\n{stack}"),
-    _ => message,
-  }))
-}
-
 #[cfg(test)]
 mod tests {
   use std::time::Duration;
 
   use super::*;
-  use serde_json::json;
+  use serde_json::{Value, json};
 
   const SOON: Duration = Duration::from_millis(50);
 
   fn page() -> Documents {
     let documents = Documents::new(Arc::new(Mutex::new(FrameCache::new(""))));
-    tell(&documents, "Page.frameAttached", json!({ "frameId": "main" }));
+    tell(&documents, "Page.frameAttached", &json!({ "frameId": "main" }));
     context(&documents, "main", "", "id-1");
     documents
   }
 
-  fn tell(documents: &Documents, method: &str, params: Value) {
-    documents.observe(&Event {
-      method: method.into(),
-      params,
-    });
+  fn tell(documents: &Documents, method: &str, params: &Value) {
+    let event = JugglerEvent::parse(method, params.to_string().as_bytes());
+    documents.observe(&event.expect("understood").expect("known"));
   }
 
   fn context(documents: &Documents, frame: &str, world: &str, id: &str) {
     tell(
       documents,
       "Runtime.executionContextCreated",
-      json!({ "executionContextId": id, "auxData": { "frameId": frame, "name": world } }),
+      &json!({ "executionContextId": id, "auxData": { "frameId": frame, "name": world } }),
     );
   }
 
@@ -369,12 +346,12 @@ mod tests {
     tell(
       documents,
       "Page.navigationCommitted",
-      json!({ "frameId": frame, "navigationId": navigation, "url": "https://example.com/", "name": "" }),
+      &json!({ "frameId": frame, "navigationId": navigation, "url": "https://example.com/", "name": "" }),
     );
   }
 
   fn fired(documents: &Documents, frame: &str, name: &str) {
-    tell(documents, "Page.eventFired", json!({ "frameId": frame, "name": name }));
+    tell(documents, "Page.eventFired", &json!({ "frameId": frame, "name": name }));
   }
 
   #[tokio::test(start_paused = true)]
@@ -387,7 +364,7 @@ mod tests {
     tell(
       &page,
       "Runtime.executionContextDestroyed",
-      json!({ "executionContextId": "id-1" }),
+      &json!({ "executionContextId": "id-1" }),
     );
     assert!(!page.has_engine("id-1") && !page.is_current("id-1"));
     page.engine_added(&"id-1".into());
@@ -412,11 +389,11 @@ mod tests {
     tell(
       &page,
       "Page.frameAttached",
-      json!({ "frameId": "child", "parentFrameId": "main" }),
+      &json!({ "frameId": "child", "parentFrameId": "main" }),
     );
     context(&page, "child", "", "id-2");
     assert!(page.context(Some("child"), MAIN, SOON).await.is_ok());
-    tell(&page, "Page.frameDetached", json!({ "frameId": "child" }));
+    tell(&page, "Page.frameDetached", &json!({ "frameId": "child" }));
     let error = page.context(Some("child"), MAIN, SOON).await.expect_err("gone");
     assert!(error.to_string().contains("Frame was detached"), "{error}");
   }
@@ -454,21 +431,11 @@ mod tests {
     tell(
       &page,
       "Page.sameDocumentNavigation",
-      json!({ "frameId": "main", "url": "https://example.com/#a" }),
+      &json!({ "frameId": "main", "url": "https://example.com/#a" }),
     );
     assert_eq!(
       page.moved(since, NavLifecycle::Load).await.expect("moved"),
       Moved::WithinDocument
     );
-  }
-
-  #[test]
-  fn a_script_ends_with_a_value_or_an_error() {
-    let value = json!({ "result": { "value": 1 } });
-    assert_eq!(outcome(&value).expect("value")["value"], 1);
-    let thrown = json!({ "exceptionDetails": { "text": "boom", "stack": "at x" } });
-    assert!(outcome(&thrown).expect_err("threw").to_string().contains("boom\nat x"));
-    let rejected = json!({ "exceptionDetails": { "text": "3", "value": 3 } });
-    assert!(outcome(&rejected).expect_err("threw").to_string().contains('3'));
   }
 }

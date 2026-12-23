@@ -6,7 +6,11 @@
 //! not have it and is driven by [`super::bidi`].
 
 pub mod documents;
+pub mod input;
 pub mod launcher;
+pub mod page;
 
-pub use ferridriver_transport::juggler::{Connection, Event, JugglerError, Session};
+pub use ferridriver_juggler_proto as protocol;
+pub use ferridriver_transport::juggler::{Connection, Session};
 pub use launcher::{LaunchConfig, Launched, launch, locate_binary};
+pub use page::{JugglerPage, Remote};

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use ferridriver_types::keyboard::{KeyStroke, mac_editing_selectors};
 
-use super::connection::ConnectionError;
+use super::ConnectionError;
 use super::page::WebKitPage;
 use crate::backend::{BackendClickArgs, BackendHoverArgs};
 use crate::error::{FerriError, Result};

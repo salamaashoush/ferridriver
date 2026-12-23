@@ -60,6 +60,7 @@ support: [BENCHMARKING.md](./BENCHMARKING.md). Reproduce with
 | `ferridriver-driver`           | Backend-agnostic primitives: `PageEventSink`, `FrameCache`, `UrlMatcher`, `OperationBudget`, `Disposable`, TOTP |
 | `ferridriver-cdp-proto`        | Strongly typed Chrome DevTools Protocol commands and events |
 | `ferridriver-bidi-proto`       | Strongly typed WebDriver BiDi commands and events |
+| `ferridriver-juggler-proto`    | Strongly typed commands and events of Playwright's Firefox build |
 | `ferridriver-webkit-proto`     | Strongly typed Playwright WebKit Inspector commands and events |
 | `ferridriver-webdriver-proto`  | Strongly typed W3C Classic WebDriver HTTP commands and responses |
 | `ferridriver-transport`        | Protocol wire transports: WebDriver BiDi WebSocket and WebKit NUL-delimited pipe |

@@ -43,6 +43,7 @@ ferridriver-driver = { workspace = true }
 ferridriver-install = { workspace = true }
 ferridriver-cdp-proto = { workspace = true }
 ferridriver-bidi-proto = { workspace = true }
+ferridriver-juggler-proto = { workspace = true }
 ferridriver-webkit-proto = { workspace = true }
 ferridriver-webdriver-proto = { workspace = true }
 ferridriver-transport = { workspace = true }

@@ -589,7 +589,7 @@ impl CdpDispatcher {
     if self.is_disconnected() {
       return;
     }
-    let env = json_scan::scan_cdp_envelope(raw);
+    let env = json_scan::scan_envelope(raw);
     let id = env.id;
 
     if id > 0 {
@@ -635,7 +635,7 @@ impl CdpDispatcher {
     }
   }
 
-  fn dispatch_event(&self, raw: &[u8], env: &json_scan::CdpEnvelope<'_>) {
+  fn dispatch_event(&self, raw: &[u8], env: &json_scan::Envelope<'_>) {
     // Event
     let method = env.method;
     let session_id = env.session_id;

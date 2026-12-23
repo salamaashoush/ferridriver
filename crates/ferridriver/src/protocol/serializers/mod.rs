@@ -1252,6 +1252,12 @@ pub enum HandleId {
   },
   /// Playwright `WebKit` `Runtime.RemoteObjectId` — an opaque string.
   WebKit(String),
+  /// Playwright's Firefox: an object id and the execution context it is
+  /// known in.
+  Juggler {
+    context: String,
+    object: String,
+  },
 }
 
 // ── base64 helpers (stand-alone) ────────────────────────────────────────────

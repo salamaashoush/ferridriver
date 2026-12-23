@@ -1,53 +1,53 @@
 //! Zero-allocation JSON field scanner — port of Bun's jsonField/jsonId/jsonString.
 //!
-//! Extracts field values from CDP JSON without full parse. Operates on byte
+//! Extracts field values from protocol messages without a full parse. Operates on byte
 //! slices, returns sub-slices. No allocations, no serde.
 //!
 //! Only used for hot-path fields (id, result, error, method, sessionId) where
 //! avoiding a full `serde_json` parse saves allocations per CDP message.
 
-/// Scan a JSON value starting at `vstart`. Depth-counts braces/brackets,
-/// tracks quoted strings. Returns the slice up to the end of the value
-/// (depth-0 comma or enclosing close).
+/// Scan a JSON value starting at `vstart`: the slice up to the comma after
+/// it, or to the end of what encloses it. A string is crossed in one search
+/// for its end, so a page's text or an image costs next to nothing.
 fn scan_value(data: &[u8], vstart: usize) -> &[u8] {
-  let mut depth: i32 = 0;
-  let mut in_str = false;
-  let mut esc = false;
+  let mut depth = 0u32;
   let mut i = vstart;
-  while i < data.len() {
-    let c = data[i];
-    if esc {
-      esc = false;
-      i += 1;
-      continue;
-    }
-    if c == b'\\' {
-      esc = true;
-      i += 1;
-      continue;
-    }
-    if c == b'"' {
-      in_str = !in_str;
-      i += 1;
-      continue;
-    }
-    if in_str {
-      i += 1;
-      continue;
-    }
-    if c == b'{' || c == b'[' {
-      depth += 1;
-    } else if c == b'}' || c == b']' {
-      if depth == 0 {
-        return &data[vstart..i];
-      }
-      depth -= 1;
-    } else if c == b',' && depth == 0 {
-      return &data[vstart..i];
+  while let Some(&byte) = data.get(i) {
+    match byte {
+      b'"' => i = string_end(data, i + 1),
+      b'{' | b'[' => depth += 1,
+      b'}' | b']' | b',' if depth == 0 => return &data[vstart..i],
+      b'}' | b']' => depth -= 1,
+      _ => {},
     }
     i += 1;
   }
-  &data[vstart..data.len()]
+  &data[vstart..]
+}
+
+/// Where the string whose first character is at `i` has its closing quote,
+/// or where the data ends.
+fn string_end(data: &[u8], mut i: usize) -> usize {
+  /// How far to look byte by byte: names are shorter, as are the runs of
+  /// text between two escapes, and a search costs more to start than they
+  /// take to cross.
+  const NEAR: usize = 24;
+  loop {
+    let near = (i + NEAR).min(data.len());
+    while i < near && data[i] != b'"' && data[i] != b'\\' {
+      i += 1;
+    }
+    if i >= near {
+      match data.get(i..).and_then(|rest| memchr::memchr2(b'"', b'\\', rest)) {
+        Some(found) => i += found,
+        None => return data.len(),
+      }
+    }
+    if data[i] == b'"' {
+      return i;
+    }
+    i += 2;
+  }
 }
 
 /// Find the value for a top-level key in a JSON object. Matches at depth 1
@@ -138,9 +138,9 @@ pub fn error_message(error_field: &[u8]) -> &[u8] {
   json_string(json_field(error_field, b"message"))
 }
 
-/// Top-level fields of a CDP JSON message extracted in a single pass.
+/// Top-level fields of a CDP or Juggler message, extracted in a single pass.
 #[derive(Default)]
-pub struct CdpEnvelope<'a> {
+pub struct Envelope<'a> {
   pub id: u64,
   pub method: &'a [u8],
   pub session_id: &'a [u8],
@@ -149,12 +149,12 @@ pub struct CdpEnvelope<'a> {
   pub params: &'a [u8],
 }
 
-/// Scan a CDP message once at depth 1 and extract its top-level envelope
+/// Scan a message once at depth 1 and extract its top-level envelope
 /// fields (`id`, `method`, `sessionId`, `result`, `error`, `params`),
 /// skipping over each field's value in one linear sweep.
 #[must_use]
-pub fn scan_cdp_envelope(data: &[u8]) -> CdpEnvelope<'_> {
-  let mut env = CdpEnvelope::default();
+pub fn scan_envelope(data: &[u8]) -> Envelope<'_> {
+  let mut env = Envelope::default();
   let mut depth: i32 = 0;
   let mut in_str = false;
   let mut esc = false;
@@ -236,4 +236,28 @@ pub fn scan_cdp_envelope(data: &[u8]) -> CdpEnvelope<'_> {
     pos += 1;
   }
   env
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn an_envelope_is_taken_apart_without_looking_into_it() {
+    let env =
+      scan_envelope(br#"{"method": "A.b","params":{"id":9,"t":"a\"}],\\","n":[1,{"x":"{"}]},"sessionId":"s","id":12}"#);
+    assert_eq!((env.id, env.method, env.session_id), (12, &b"A.b"[..], &b"s"[..]));
+    assert_eq!(env.params, br#"{"id":9,"t":"a\"}],\\","n":[1,{"x":"{"}]}"#);
+    let env = scan_envelope(br#"{"id":3,"error":{"message":"no"}}"#);
+    assert_eq!((env.id, error_message(env.error)), (3, &b"no"[..]));
+    assert!(env.result.is_empty() && env.params.is_empty());
+  }
+
+  #[test]
+  fn what_is_cut_short_does_not_panic() {
+    let whole = br#"{"id":1,"result":{"a":"b\\","c":[1,2]}}"#;
+    for end in 0..whole.len() {
+      let _ = scan_envelope(&whole[..end]);
+    }
+  }
 }
