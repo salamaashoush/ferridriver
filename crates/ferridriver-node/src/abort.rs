@@ -34,12 +34,13 @@ impl ValidateNapiValue for Signal {}
 #[expect(unsafe_code, reason = "napi-rs declares FromNapiValue::from_napi_value unsafe")]
 impl FromNapiValue for Signal {
   unsafe fn from_napi_value(env: sys::napi_env, value: sys::napi_value) -> Result<Self> {
-    // SAFETY: the `env` and `value` napi-rs handed this conversion. napi-rs
-    // checks the external's type tag, and the signal is cloned out while the
-    // current call still holds the JS value that owns it.
-    let handle = unsafe { External::<AbortSignal>::from_napi_ref(env, value) }
+    // SAFETY: the `env` and `value` napi-rs handed this conversion, whose type tag it checks.
+    // The reference is dropped here, with the signal cloned out of it: one kept for the call
+    // could only be taken while napi-rs converts arguments, and `waitForEvent` reads its options
+    // by hand.
+    let handle = unsafe { ExternalRef::<AbortSignal>::from_napi_value(env, value) }
       .map_err(|_| Error::from_reason("signal: expected an AbortSignal"))?;
-    Ok(Self((**handle).clone()))
+    Ok(Self((*handle).clone()))
   }
 }
 
@@ -139,10 +140,9 @@ mod load {
   use napi::bindgen_prelude::*;
   use napi_derive::napi;
 
-  type Arm<'env> = Function<'env, FnArgs<(bool, String)>, External<AbortSignal>>;
-  type Fire<'env> = Function<'env, FnArgs<(Unknown<'env>, String)>, ()>;
+  type Arm<'env> = Function<'env, FnArgs<(bool, String)>, Object<'env>>;
 
-  const WRAP_CLASSES: &str = r"((arm, fire, exports) => {
+  const WRAP_CLASSES: &str = r"((arm, exports) => {
   const text = reason =>
     reason !== null && typeof reason === 'object' && typeof reason.message === 'string' ? reason.message : String(reason);
   const wrap = proto => {
@@ -162,11 +162,11 @@ mod load {
         }
         if (at < 0) return original.apply(this, args);
         const signal = args[at].signal;
-        const handle = arm(signal.aborted, signal.aborted ? text(signal.reason) : '');
+        const { handle, fire } = arm(signal.aborted, signal.aborted ? text(signal.reason) : '');
         args[at] = { ...args[at], signal: handle };
         const result = original.apply(this, args);
         if (!(result instanceof Promise)) return result;
-        const onAbort = () => fire(handle, text(signal.reason));
+        const onAbort = () => fire(text(signal.reason));
         signal.addEventListener('abort', onAbort, { once: true });
         return result.then(
           value => {
@@ -189,20 +189,27 @@ mod load {
 
   #[napi(module_exports)]
   pub(super) fn wrap_classes(env: Env, exports: Object<'_>) -> Result<()> {
-    let arm = env.create_function_from_closure::<FnArgs<(bool, String)>, External<AbortSignal>, _>("arm", |ctx| {
+    let arm = env.create_function_from_closure::<FnArgs<(bool, String)>, Object<'_>, _>("arm", |ctx| {
       let reason: String = ctx.get(1)?;
-      Ok(External::new(if ctx.get::<bool>(0)? {
+      let signal = if ctx.get::<bool>(0)? {
         AbortSignal::refused(reason)
       } else {
         AbortSignal::new()
-      }))
+      };
+      let mut armed = Object::new(ctx.env)?;
+      armed.set("handle", External::new(signal.clone()))?;
+      // The call under way borrows the handle until it settles, so aborting it cannot go
+      // through the handle.
+      let fire = ctx
+        .env
+        .create_function_from_closure::<FnArgs<(String,)>, (), _>("fire", move |ctx| {
+          signal.abort(ctx.get::<String>(0)?);
+          Ok(())
+        })?;
+      armed.set("fire", fire)?;
+      Ok(armed)
     })?;
-    let fire = env.create_function_from_closure::<FnArgs<(Unknown<'_>, String)>, (), _>("fire", |ctx| {
-      let handle: &External<AbortSignal> = ctx.get(0)?;
-      handle.abort(ctx.get::<String>(1)?);
-      Ok(())
-    })?;
-    let wrap: Function<'_, FnArgs<(Arm<'_>, Fire<'_>, Object<'_>)>, ()> = env.run_script(WRAP_CLASSES)?;
-    wrap.call((arm, fire, exports).into())
+    let wrap: Function<'_, FnArgs<(Arm<'_>, Object<'_>)>, ()> = env.run_script(WRAP_CLASSES)?;
+    wrap.call((arm, exports).into())
   }
 }
