@@ -180,7 +180,7 @@ for entry in "${EXAMPLES[@]}"; do
   if [ "$mode" = collect ]; then
     # The suite mutates real remote state (creates/deletes a GitHub repo), so
     # the gate exercises discovery + bundling + registration only.
-    if out="$("$BIN" --no-inherit test -c "$cfg" --list 2>&1)"; then
+    if out="$("$BIN" test --no-inherit -c "$cfg" --list 2>&1)"; then
       n="$(printf '%s\n' "$out" | sed -n 's/^ *\([0-9][0-9]*\) test(s) found$/\1/p' | tail -1)"
       n="${n:-0}"
       echo "$out"
@@ -193,7 +193,7 @@ for entry in "${EXAMPLES[@]}"; do
     continue
   fi
 
-  "$BIN" --no-inherit test -c "$cfg" || true
+  "$BIN" test --no-inherit -c "$cfg" || true
   report="$WORK/$name-out/results.json"
   if [ ! -f "$report" ]; then
     echo "no JSON report at $report" >&2
