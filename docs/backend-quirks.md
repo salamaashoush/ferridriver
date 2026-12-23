@@ -32,6 +32,12 @@ the layer you are about to change.
   a fresh iframe document resolves against a map that has not caught up,
   misroutes to the main frame, and strands the caller's promise. Resolution
   happens inline in the tracker loop; the user callback is spawned.
+- **WebKit kills its network process over a download cancelled too early.**
+  `Playwright.downloadFilenameSuggested` comes before the file is created. A
+  cancel in between makes the UI process treat `DidCreateDestination` as an
+  invalid message, and every request of every context in that browser fails
+  with "WebKit encountered an internal error". Look for "Received an invalid
+  message" in `log show`.
 - **Lightpanda announces popups without pausing them.** Every other CDP browser
   pauses a new target, so "not paused" means "was there before us". Lightpanda
   numbers targets per connection, and each context has its own connection, so

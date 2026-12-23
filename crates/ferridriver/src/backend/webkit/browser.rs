@@ -819,6 +819,22 @@ fn spawn_download_listener(
   })
 }
 
+/// Wait until `WebKit` has created `file`, which it does right after naming
+/// the download. A download cancelled before that is forgotten by the UI
+/// process, which then takes the network process's news of the file for an
+/// attack and kills it, along with every request of every context.
+async fn download_begun(file: &std::path::Path) {
+  const LONGEST: std::time::Duration = std::time::Duration::from_secs(2);
+  let begun = async {
+    while !file.exists() {
+      tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+  };
+  if tokio::time::timeout(LONGEST, begun).await.is_err() {
+    tracing::debug!("cancelling a download whose file never appeared at {}", file.display());
+  }
+}
+
 fn handle_download_event(
   env: &protocol::Envelope,
   pages: &Arc<Mutex<Vec<WebKitPage>>>,
@@ -853,11 +869,14 @@ fn handle_download_event(
       // the terminal state then arrives via the regular
       // `Playwright.downloadFinished` event with error 'canceled'.
       let cancel_uuid = uuid.clone();
+      let file = downloads_dir.join(&uuid);
       let session_for_cancel = cancel_session.clone();
       let canceler: crate::download::DownloadCanceler = std::sync::Arc::new(move || {
         let session = session_for_cancel.clone();
         let uuid = cancel_uuid.clone();
+        let file = file.clone();
         Box::pin(async move {
+          download_begun(&file).await;
           session
             .send_typed(&ferridriver_webkit_proto::playwright::CancelDownload { uuid: &uuid })
             .await
