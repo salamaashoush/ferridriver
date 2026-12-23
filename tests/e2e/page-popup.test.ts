@@ -43,6 +43,16 @@ test.describe('page popup event', () => {
     expect(popup).toBeTruthy();
   });
 
+  test('closing a popup closes it for its opener too', async ({ page }) => {
+    const [popup] = await Promise.all([
+      page.waitForEvent('popup') as Promise<Page>,
+      page.evaluate(() => { (window as any).__popup = window.open('about:blank'); }),
+    ]);
+    expect(await page.evaluate(() => (window as any).__popup.closed)).toBe(false);
+    await popup.close();
+    await expect.poll(() => page.evaluate(() => (window as any).__popup.closed)).toBe(true);
+  });
+
   test('works with noopener and about:blank', async ({ page }) => {
     const [popup] = await Promise.all([
       page.waitForEvent('popup') as Promise<Page>,

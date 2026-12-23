@@ -66,7 +66,7 @@ jobs:
           newest="$(curl -fsSL https://raw.githubusercontent.com/microsoft/playwright/main/packages/playwright-core/browsers.json \
             | jq -r '.browsers[] | select(.name == "firefox") | .revision')"
           if ! grep -q "\"$newest\"" crates/ferridriver-juggler-proto/src/revision.rs; then
-            echo "Playwright is on Firefox build $newest: run scripts/juggler-proto.py and raise FIREFOX_BUILD in ferridriver-install"
+            echo "Playwright is on Firefox build $newest: run scripts/protocol.py and raise FIREFOX_BUILD in ferridriver-install"
             exit 1
           fi
 

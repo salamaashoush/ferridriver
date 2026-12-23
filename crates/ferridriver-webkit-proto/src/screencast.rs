@@ -1,23 +1,40 @@
-//! `WebKit` `Screencast` domain.
+//! The `Screencast` domain.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{Command, EmptyResponse};
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreencastFrameEvent {
+  pub data: String,
+  pub timestamp: f64,
+  pub device_width: f64,
+  pub device_height: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartScreencastResponse {
+  pub generation: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartScreencast {
-  pub quality: u8,
-  pub width: u32,
-  pub height: u32,
+  pub width: f64,
+  pub height: f64,
+  pub toolbar_height: i64,
+  pub quality: u32,
 }
 
 impl Command for StartScreencast {
   const METHOD: &'static str = "Screencast.startScreencast";
-  type Response = EmptyResponse;
+  type Response = StartScreencastResponse;
 }
 
-#[derive(Debug, Default, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StopScreencast {}
 
 impl Command for StopScreencast {
@@ -25,7 +42,7 @@ impl Command for StopScreencast {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreencastFrameAck {
   pub generation: i64,

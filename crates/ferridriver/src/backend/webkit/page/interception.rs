@@ -309,22 +309,29 @@ impl WebKitPage {
 
   /// # Errors
   ///
-  /// Never fails; `Target.close` is best effort with a two-second limit, and the `Result` matches
-  /// the other backends' signature.
-  pub async fn close_page(&self, _opts: crate::options::PageCloseOptions) -> Result<()> {
-    if self.closed.swap(true, Ordering::Relaxed) {
+  /// Never: a page that is gone already is closed.
+  pub async fn close_page(&self, options: crate::options::PageCloseOptions) -> Result<()> {
+    let run_before_unload = options.run_before_unload.unwrap_or(false);
+    // One that asks the user first may well stay, and says so when it goes.
+    if !run_before_unload && self.closed.swap(true, Ordering::Relaxed) {
       return Ok(());
     }
-    let target_id = self.target_id();
-    let send = self.proxy.send(
-      "Target.close",
-      json!({ "targetId": target_id.to_string(), "runBeforeUnload": false }),
-    );
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), send).await;
+    let command = ferridriver_webkit_proto::playwright::ClosePage {
+      page_proxy_id: &self.proxy_id,
+      run_before_unload: Some(run_before_unload),
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(2), self.browser.send_typed(&command)).await {
+      Ok(Ok(_)) => {},
+      Ok(Err(error)) => tracing::debug!(%error, "the page was closed already"),
+      Err(_) => tracing::debug!("the page takes its time to close"),
+    }
+    if run_before_unload {
+      return Ok(());
+    }
     // Reject pending in-flight calls bound to this page's proxy + target
     // routes so successive callers don't pile up indefinitely.
     let conn = self.proxy.connection_handle();
-    conn.close_route(Some(&self.proxy_id), Some(&target_id));
+    conn.close_route(Some(&self.proxy_id), Some(&self.target_id()));
     conn.close_route(Some(&self.proxy_id), None);
     // CDP and BiDi both emit `Close` on their page emitter here —
     // without it `page.waitForEvent('close')`, the frame-cache

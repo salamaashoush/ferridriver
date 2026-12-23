@@ -1,10 +1,25 @@
-//! `WebKit` `Emulation` domain.
+//! The `Emulation` domain.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{Command, EmptyResponse};
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDeviceMetricsOverride {
+  pub width: i64,
+  pub height: i64,
+  pub fixed_layout: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub device_scale_factor: Option<f64>,
+}
+
+impl Command for SetDeviceMetricsOverride {
+  const METHOD: &'static str = "Emulation.setDeviceMetricsOverride";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetJavaScriptEnabled {
   pub enabled: bool,
@@ -15,10 +30,40 @@ impl Command for SetJavaScriptEnabled {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthCredentials {
+  pub username: String,
+  pub password: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub origin: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyCredentials {
+  pub username: String,
+  pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetAuthCredentials<'a> {
+  pub credentials: &'a [AuthCredentials],
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub proxy_credentials: Option<ProxyCredentials>,
+}
+
+impl Command for SetAuthCredentials<'_> {
+  const METHOD: &'static str = "Emulation.setAuthCredentials";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetActiveAndFocused {
-  pub active: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub active: Option<bool>,
 }
 
 impl Command for SetActiveAndFocused {
@@ -26,18 +71,20 @@ impl Command for SetActiveAndFocused {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SetOrientationOverride {
-  pub angle: i32,
+pub struct GrantPermissions<'a> {
+  pub origin: &'a str,
+  pub permissions: &'a [String],
 }
 
-impl Command for SetOrientationOverride {
-  const METHOD: &'static str = "Emulation.setOrientationOverride";
+impl Command for GrantPermissions<'_> {
+  const METHOD: &'static str = "Emulation.grantPermissions";
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Default, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ResetPermissions {}
 
 impl Command for ResetPermissions {
@@ -45,24 +92,14 @@ impl Command for ResetPermissions {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SetActive {
-  pub value: bool,
+pub struct SetOrientationOverride {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub angle: Option<f64>,
 }
 
-impl Command for SetActive {
-  const METHOD: &'static str = "Emulation.setActive";
-  type Response = EmptyResponse;
-}
-
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetFocus {
-  pub value: bool,
-}
-
-impl Command for SetFocus {
-  const METHOD: &'static str = "Emulation.setFocus";
+impl Command for SetOrientationOverride {
+  const METHOD: &'static str = "Emulation.setOrientationOverride";
   type Response = EmptyResponse;
 }

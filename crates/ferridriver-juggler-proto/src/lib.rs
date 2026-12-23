@@ -1,7 +1,7 @@
 //! Commands, answers and events of Juggler, the protocol Playwright
 //! patches into its Firefox build.
 //!
-//! All but this file is written by `scripts/juggler-proto.py` from
+//! All but this file is written by `scripts/protocol.py` from
 //! `packages/playwright-core/src/server/firefox/protocol.d.ts`. A
 //! command names its method and the answer it gets, so neither can be
 //! mixed up with another's. The browser refuses a `null` where it expects

@@ -16,7 +16,7 @@ impl WebKitPage {
       .send_typed(&ferridriver_webkit_proto::page::GetResourceTree {})
       .await?;
     let mut frames = Vec::new();
-    collect_frames(&resp.frame_tree, None, &mut frames);
+    collect_frames(resp.frame_tree, None, &mut frames);
     Ok(frames)
   }
 
@@ -32,21 +32,9 @@ impl WebKitPage {
   /// Returns an error when the `DOM.describeNode` command fails.
   pub async fn content_frame_id(&self, object_id: &str) -> Result<Option<String>> {
     let resp = self
-      .send_typed(&ferridriver_webkit_proto::dom::DescribeNode {
-        object_id: Some(object_id),
-        node_id: None,
-      })
+      .send_typed(&ferridriver_webkit_proto::dom::DescribeNode { object_id })
       .await?;
-    // WebKit nests the node under `node`; the frame id is
-    // `contentFrameId` (top-level) in the DOM domain reply.
-    let frame_id = resp.content_frame_id.or_else(|| {
-      resp
-        .node
-        .get("contentFrameId")
-        .and_then(Value::as_str)
-        .map(std::string::ToString::to_string)
-    });
-    Ok(frame_id)
+    Ok(resp.content_frame_id)
   }
 
   /// Mark a child frame's owner `<iframe>` element with the child's
@@ -74,21 +62,13 @@ impl WebKitPage {
         ..Default::default()
       })
       .await?;
-    let object = &resolved.object;
-    if object.is_null() {
-      return Err(FerriError::protocol(
-        "DOM.resolveNode",
-        "frame owner did not resolve to an object",
-      ));
-    }
-    if object.get("subtype").and_then(Value::as_str) == Some("null") {
+    let object = resolved.object;
+    if object.subtype == Some(ferridriver_webkit_proto::runtime::ObjectSubtype::Null) {
       return Err(FerriError::protocol("DOM.resolveNode", "frame has been detached"));
     }
     let object_id = object
-      .get("objectId")
-      .and_then(Value::as_str)
-      .ok_or_else(|| FerriError::protocol("DOM.resolveNode", "frame owner has no objectId"))?
-      .to_string();
+      .object_id
+      .ok_or_else(|| FerriError::protocol("DOM.resolveNode", "frame owner has no objectId"))?;
     let declaration =
       format!("function(frameId) {{ const s = window[{streamer_global:?}]; if (s) s.markIframe(this, frameId); }}");
     let call = self
@@ -174,11 +154,6 @@ impl WebKitPage {
     .await
     .map_err(|_| FerriError::timeout(format!("navigating to {url}"), timeout_ms))?
     .map_err(conn_err)?;
-    if let Some(err) = parsed.error_text
-      && !err.is_empty()
-    {
-      return Err(FerriError::backend(format!("webkit navigate: {err}")));
-    }
     let grace = if parsed.loader_id.is_some() {
       self
         .wait_for_lifecycle(lifecycle, timeout_ms, parsed.loader_id.as_deref())
@@ -262,7 +237,7 @@ impl WebKitPage {
   /// Returns an error when the page is closed or the `Heap.gc` command fails.
   pub async fn request_gc(&self) -> Result<()> {
     self.ensure_open()?;
-    self.send_typed(&ferridriver_webkit_proto::page::HeapGc {}).await?;
+    self.send_typed(&ferridriver_webkit_proto::heap::Gc {}).await?;
     Ok(())
   }
 

@@ -424,17 +424,17 @@ pub(super) async fn dispatch_dialog(
   page: std::sync::Weak<crate::page::Page>,
 ) {
   let Ok(payload) =
-    <ferridriver_webkit_proto::page::JavascriptDialogOpeningEvent as serde::Deserialize>::deserialize(params)
+    <ferridriver_webkit_proto::dialog::JavascriptDialogOpeningEvent as serde::Deserialize>::deserialize(params)
   else {
     return;
   };
-  let dialog_type_str = if payload.dialog_type.is_empty() {
+  let dialog_type_str = if payload.r#type.is_empty() {
     "alert".to_string()
   } else {
-    payload.dialog_type
+    payload.r#type
   };
   let message = payload.message;
-  let default_value = payload.default_prompt;
+  let default_value = payload.default_prompt.unwrap_or_default();
   let dialog_type = crate::dialog::DialogType::parse(&dialog_type_str);
 
   let proxy_for_responder = proxy.clone();

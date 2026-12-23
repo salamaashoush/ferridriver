@@ -1,10 +1,53 @@
-"""Write the types of `ferridriver-juggler-proto` from Playwright's own.
+"""Write the types of a browser's protocol crate from Playwright's own.
 
-python3 scripts/juggler-proto.py <playwright>/packages/playwright-core/src/server/firefox/protocol.d.ts crates/ferridriver-juggler-proto/src
+python3 scripts/protocol.py <firefox|webkit> <playwright checkout>
 cargo fmt --all
+
+Firefox gets the whole of its protocol. WebKit's is far larger, and gets
+the commands and events that `METHODS` names.
 """
 import json, re, sys, os, pathlib
-src = open(sys.argv[1]).read(); out = pathlib.Path(sys.argv[2])
+METHODS = {'webkit': """
+Console.enable Console.messageAdded Console.messageRepeatCountUpdated
+DOM.describeNode DOM.resolveNode DOM.setInputFiles DOM.scrollIntoViewIfNeeded DOM.getContentQuads
+Dialog.enable Dialog.handleJavaScriptDialog Dialog.javascriptDialogOpening Dialog.javascriptDialogClosed
+Emulation.grantPermissions Emulation.resetPermissions Emulation.setActiveAndFocused Emulation.setAuthCredentials
+Emulation.setDeviceMetricsOverride Emulation.setJavaScriptEnabled Emulation.setOrientationOverride
+Heap.gc
+Input.dispatchKeyEvent Input.dispatchMouseEvent Input.dispatchTapEvent Input.dispatchWheelEvent
+Network.addInterception Network.enable Network.getResponseBody Network.interceptContinue
+Network.interceptRequestWithError Network.interceptRequestWithResponse Network.interceptWithRequest
+Network.loadingFailed Network.loadingFinished Network.requestIntercepted Network.requestWillBeSent
+Network.responseReceived Network.setEmulateOfflineState Network.setExtraHTTPHeaders
+Network.setInterceptionEnabled Network.setResourceCachingDisabled Network.webSocketClosed
+Network.webSocketCreated Network.webSocketFrameError Network.webSocketFrameReceived Network.webSocketFrameSent
+Network.webSocketHandshakeResponseReceived Network.webSocketWillSendHandshakeRequest
+Page.createUserWorld Page.domContentEventFired Page.enable Page.fileChooserOpened Page.frameAttached
+Page.frameDetached Page.frameNavigated Page.getResourceTree Page.goBack Page.goForward Page.insertText
+Page.loadEventFired Page.navigatedWithinDocument Page.overridePlatform Page.overrideSetting
+Page.overrideUserAgent Page.overrideUserPreference Page.reload Page.setBootstrapScript Page.setBypassCSP
+Page.setDefaultBackgroundColorOverride Page.setEmulatedMedia Page.setForcedColors
+Page.setInterceptFileChooserDialog Page.setScreenSizeOverride Page.setTimeZone Page.setTouchEmulationEnabled
+Page.snapshotRect Page.updateScrollingState Page.willCheckNavigationPolicy
+Playwright.cancelDownload Playwright.close Playwright.closePage Playwright.createContext Playwright.createPage
+Playwright.deleteAllCookies Playwright.deleteContext Playwright.downloadCreated
+Playwright.downloadFilenameSuggested Playwright.downloadFinished Playwright.enable Playwright.getAllCookies
+Playwright.getInfo Playwright.grantFileReadAccess Playwright.navigate Playwright.pageProxyCreated
+Playwright.pageProxyDestroyed Playwright.provisionalLoadFailed Playwright.setCookies
+Playwright.setDownloadBehavior Playwright.setGeolocationOverride Playwright.setIgnoreCertificateErrors
+Playwright.setLanguages Playwright.takePageScreenshot
+Runtime.addBinding Runtime.bindingCalled Runtime.callFunctionOn Runtime.enable Runtime.evaluate
+Runtime.executionContextCreated Runtime.releaseObject
+Screencast.screencastFrame Screencast.screencastFrameAck Screencast.startScreencast Screencast.stopScreencast
+Target.activate Target.didCommitProvisionalTarget Target.dispatchMessageFromTarget Target.resume
+Target.sendMessageToTarget Target.targetCreated Target.targetDestroyed
+Worker.dispatchMessageFromWorker Worker.enable Worker.initialized Worker.sendMessageToWorker
+Worker.workerCreated Worker.workerTerminated
+""".split()}
+browser, core = sys.argv[1], pathlib.Path(sys.argv[2]) / 'packages/playwright-core'
+crate, event_enum = {'firefox': ('juggler', 'JugglerEvent'), 'webkit': ('webkit', 'WebKitEvent')}[browser]
+wanted = METHODS.get(browser)
+src = (core / f'src/server/{browser}/protocol.d.ts').read_text(); out = pathlib.Path(sys.argv[3] if len(sys.argv) > 3 else f'crates/ferridriver-{crate}-proto/src')
 tok = re.compile(r'\s+|/\*.*?\*/|//[^\n]*|("(?:[^"\\]|\\.)*"|[A-Za-z_$][\w$.]*|\[\]|[{}()\[\];:?|=,<>])', re.S)
 def lex(t):
     pos = 0; res = []
@@ -49,12 +92,12 @@ class P:
         if x[0] == '"': return ('lit', x[1:-1])
         return ('name', x)
 types = {}; order = []
-start = src.index('export namespace Protocol {'); end = src.index('export interface Events') if 'export interface Events' in src else src.index('export type EventMap')
+start = src.index('export namespace Protocol {'); end = min(src.index(m) for m in ('\n  export type Events =', '\n  export interface Events', '\n  export type EventMap', '\n  export interface CommandParameters') if m in src) + 1
 for m in re.finditer(r'  export namespace (\w+) \{\n(.*?)\n  \}\n', src[start:end], re.S):
     dom, body = m.groups()
     p = P(lex(body))
     while p.peek():
-        assert p.next() == 'export', p.t[p.i-1:p.i+5]; assert p.next() == 'type'; n = p.next(); assert p.next() == '='
+        assert p.next() == 'export', p.t[p.i-1:p.i+5]; kind = p.next(); assert kind in ('type', 'interface'); n = p.next(); assert kind == 'interface' or p.next() == '='
         types[(dom, n)] = p.type(); order.append((dom, n)); p.eat(';')
 KEY = {'type': 'r#type', 'override': 'r#override', 'where': 'r#where'}
 snake = lambda n: KEY.get(r := re.sub(r'(?<=[a-z0-9])(?=[A-Z])', '_', n).lower(), r)
@@ -62,6 +105,16 @@ camel = lambda n: (lambda p: p[0] + ''.join(x.title() for x in p[1:]))(re.sub(r'
 pascal = lambda n: ''.join(w[:1].upper() + w[1:] for w in re.split(r'[^A-Za-z0-9]+', n) if w)
 FLOAT = {'x','y','deltaX','deltaY','deltaZ','width','height','latitude','longitude','accuracy','timestamp','deviceScaleFactor','expires','startTime','force','radiusX','radiusY','rotationAngle','deviceWidth','deviceHeight','domainLookupStart','domainLookupEnd','connectStart','secureConnectionStart','connectEnd','requestStart','responseStart','validFrom','validTo','responseEndTime'}
 INT32 = {'button','buttons','modifiers','clickCount','keyCode','location','quality','port','status','opcode','lineNumber','columnNumber','size','screencastId','transferSize','encodedBodySize'}
+# WebKit's file does not tell whole numbers from others, so one is taken for
+# whole only when it is known to be.
+WHOLE = {'id','nodeId','EventListenerId','backendNodeId','requestId','executionContextId','contextId','line','column','repeatCount','clickCount','button','buttons','modifiers','keyCode','windowsVirtualKeyCode','nativeVirtualKeyCode','code','status','port','opcode','generation','toolbarHeight','quality','count','overflow','size'}
+SCREENS = {'SetScreenSizeOverride', 'SetDeviceMetricsOverride'}
+owner = [None]
+def number(field):
+    if owner[0] in SCREENS and field in ('width', 'height'): return 'i64'
+    if browser == 'webkit' and field not in INT32: return 'i64' if field in WHOLE else 'f64'
+    return 'f64' if field in FLOAT else ('u32' if field in INT32 else 'i64')
+PLAIN = [('name', n) for n in ('string', 'number', 'boolean', 'any')]
 NAMED = {}
 def shape(t):
     if t[0] == 'object': return ('object', tuple(sorted((n, o, shape(x)) for n, o, x in t[1])))
@@ -93,10 +146,12 @@ def life(t, d, seen=()):
 def enum(d, name, lits):
     if name in doms[d].done: return name
     doms[d].done[name] = 1
-    words = {l: {"none": "None", "-0": "NegZero", "-Infinity": "NegInfinity", "": "Unset"}.get(l) or pascal(l) for l in lits}
+    words = {l: {"none": "None", "-0": "NegZero", "-Infinity": "NegInfinity", "": "Unset"}.get(l) or (pascal(l).capitalize() if l.isupper() and len(l) > 2 else pascal(l)) for l in lits}
     prefix = re.match(r'[A-Z][a-z]*', min(words.values(), key=len))
     if prefix and len(lits) > 1 and all(re.match(prefix[0] + '[A-Z]', w) for w in words.values()): words = {l: w[prefix.end():] for l, w in words.items()}
     var = ''.join(f'  #[serde(rename = "{l}")]\n  {words[l]},\n' for l in lits)
+    # The build of WebKit is whichever is newest, and may say more.
+    if browser == 'webkit': var += '  /// One this protocol does not have.\n  #[serde(other)]\n  ' + ('Unknown' if 'Unknown' not in words.values() else 'Unlisted') + ',\n'
     doms[d].items.append(f'#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]\npub enum {name} {{\n{var}}}\n'); return name
 def rust(t, d, name, field, borrow, known=True):
     k = t[0]
@@ -119,9 +174,10 @@ def rust(t, d, name, field, borrow, known=True):
         if n == 'string': return "&'a str" if borrow else 'String'
         if n == 'boolean': return 'bool'
         if n == 'any': return "&'a Value" if borrow else 'Value'
-        if n == 'number': return 'f64' if field in FLOAT else ('u32' if field in INT32 else 'i64')
+        if n == 'number': return number(field)
         if n == 'void': return None
         dd, nn = n.split('.')[-2:] if '.' in n else (d, n)
+        if types[(dd, nn)] in PLAIN: return rust(types[(dd, nn)], d, name, nn[0].lower() + nn[1:], borrow)
         r = named(dd, nn); return r if dd == d else f'crate::{dd.lower()}::{r}'
     if k == 'lit': return enum(d, name, [t[1]])
     if k == 'union':
@@ -143,7 +199,9 @@ def struct(d, name, fields, borrow, extra=''):
     if name in doms[d].done: return name
     doms[d].done[name] = sig; lines = []; at = len(doms[d].items); uses = False
     for n, opt, t in fields:
+        owner[0] = name
         ty = rust(t, d, pascal(name.replace('Event','')) + pascal(n) if t[0] in ('object','array','union','lit','nullable') else pascal(n), n, borrow)
+        if ty == name: ty = f'Box<{ty}>'
         uses |= "'a" in ty
         absent = not borrow and t == ('name', 'any') and name in ('RemoteObject', 'ExceptionDetails', 'CallFunctionArgument')
         if absent: opt = True
@@ -152,30 +210,37 @@ def struct(d, name, fields, borrow, extra=''):
         lines.append(('' if not attrs else f'  #[serde({", ".join(attrs)})]\n') + f'  pub {snake(n)}: {ty},\n')
     der = ['Debug', 'Clone'] + ([] if fields and not all(o or (not borrow and x == ('name', 'any') and name in ('RemoteObject', 'ExceptionDetails', 'CallFunctionArgument')) for _, o, x in fields) else ['Default']) + (['Serialize'] if borrow else ['Serialize', 'Deserialize'])
     body = '{\n' + ''.join(lines) + '}' if lines else '{}'
-    ids = lines and (len(fields) > 2 and all(n.endswith('Id') for n, _, _ in fields) or any(snake(n).startswith(snake(name) + '_') for n, _, _ in fields))
+    ids = lines and (len(fields) > 2 and all(n.endswith('Id') for n, _, _ in fields) or any(snake(n).startswith(snake(name) + '_') or snake(n).endswith('_' + snake(name)) for n, _, _ in fields))
     lint = '#[expect(clippy::struct_field_names, reason = "these are the names of the protocol")]\n' if ids else ''
     doms[d].items.append(lint + f'#[derive({", ".join(der)})]\n#[serde(rename_all = "camelCase")]\npub struct {name}{"<" + chr(39) + "a>" if uses else ""} {body}\n')
     if extra: doms[d].items.append(extra.replace('NAME', name + ("<'_>" if uses else '')))
     return name
 events = []
+asked = lambda d, m: wanted is None or f'{d}.{m}' in wanted
 for d, n in order:
-    if n.endswith('Parameters'):
+    if n.endswith('Parameters') and asked(d, n[:-10]):
         m = n[:-10]; t = types[(d, n)]; f = t[1] if t[0] == 'object' else []
         r = types[(d, m + 'ReturnValue')]
-        resp = 'EmptyResponse' if r[0] != 'object' else struct(d, pascal(m) + 'Response', r[1], False)
+        resp = 'EmptyResponse' if r[0] != 'object' or not r[1] else struct(d, pascal(m) + 'Response', r[1], False)
         struct(d, pascal(m), f, True, f'impl Command for NAME {{\n  const METHOD: &\'static str = "{d}.{m}";\n  type Response = {resp};\n}}\n')
-    elif n.endswith('Payload'):
+    elif n.endswith('Payload') and asked(d, n[:-7]):
         e = n[:-7]; t = types[(d, n)]; f = t[1] if t[0] == 'object' else []
         events.append((d, e, struct(d, pascal(e) + 'Event', f, False) if f else None))
+BIG = {'requestWillBeSent', 'responseReceived'} if browser == 'webkit' else set()
+held = lambda d, e, t: f'Box<{d.lower()}::{t}>' if e in BIG else f'{d.lower()}::{t}'
+if wanted:
+    known = {f'{d}.{n[:-10]}' for d, n in order if n.endswith('Parameters')} | {f'{d}.{n[:-7]}' for d, n in order if n.endswith('Payload')}
+    print('unknown:', sorted(set(wanted) - known))
+doms = {d: D for d, D in doms.items() if D.items}
 for d, D in doms.items():
     text = '\n'.join(D.items); use = [x for x in ('Command', 'EmptyResponse') if re.search(rf'\b{x}\b', text)]
-    head = f'//! The `{d}` domain.\n\nuse serde::{{{"Deserialize, " if "Deserialize" in text else ""}Serialize}};\n' + ('use serde_json::Value;\n' if 'Value' in re.sub(r'\w+Value|Value\w+', '', text) else '') + (f'\nuse crate::{{{", ".join(use)}}};\n' if use else '')
+    head = f'//! The `{d}` domain.\n\nuse serde::{{{"Deserialize, " if "Deserialize" in text else ""}Serialize}};\n' + ('use serde_json::Value;\n' if 'Value' in re.sub(r'\w+Value|Value\w+', '', text) else '') + (f'\nuse crate::{use[0]};\n' if len(use) == 1 else f'\nuse crate::{{{", ".join(use)}}};\n' if use else '')
     head = head.replace('{Serialize}', 'Serialize')
     (out / f'{d.lower()}.rs').write_text(head + '\n' + text)
 var = lambda d, e: pascal(d) + pascal(e)
-ev = '//! What the browser and its pages tell of.\n\nuse crate::{' + ', '.join(sorted({d.lower() for d, _, t in events if t})) + '};\n\n/// An event by its name, with what it says.\n#[derive(Debug, Clone)]\npub enum JugglerEvent {\n' + ''.join(f'  {var(d,e)}' + (f'({d.lower()}::{t})' if t else '') + ',\n' for d, e, t in events) + '}\n\nimpl JugglerEvent {\n  /// The event a notification is. `None` for one this protocol does not\n  /// have.\n  ///\n  /// # Errors\n  /// When it does not say what the protocol has it say.\n  pub fn parse(method: &str, params: &[u8]) -> Result<Option<Self>, serde_json::Error> {\n    Ok(Some(match method {\n' + ''.join(f'      "{d}.{e}" => ' + (f'Self::{var(d,e)}(serde_json::from_slice(params)?)' if t else f'Self::{var(d,e)}') + ',\n' for d, e, t in events) + '      _ => return Ok(None),\n    }))\n  }\n}\n'
+ev = '//! What the browser and its pages tell of.\n\nuse crate::{' + ', '.join(sorted({d.lower() for d, _, t in events if t})) + '};\n\n/// An event by its name, with what it says.\n#[derive(Debug, Clone)]\npub enum ' + event_enum + ' {\n' + ''.join(f'  {var(d,e)}' + (f'({held(d, e, t)})' if t else '') + ',\n' for d, e, t in events) + '}\n\nimpl ' + event_enum + ' {\n  /// The event a notification is. `None` for one this protocol does not\n  /// have.\n  ///\n  /// # Errors\n  /// When it does not say what the protocol has it say.\n  pub fn parse(method: &str, params: &[u8]) -> Result<Option<Self>, serde_json::Error> {\n    Ok(Some(match method {\n' + ''.join(f'      "{d}.{e}" => ' + (f'Self::{var(d,e)}(serde_json::from_slice(params)?)' if t else f'Self::{var(d,e)}') + ',\n' for d, e, t in events) + '      _ => return Ok(None),\n    }))\n  }\n}\n'
 (out / 'events.rs').write_text(ev)
-core = next(p for p in pathlib.Path(sys.argv[1]).resolve().parents if (p / 'browsers.json').is_file())
-build = next(b['revision'] for b in json.loads((core / 'browsers.json').read_text())['browsers'] if b['name'] == 'firefox')
-(out / 'revision.rs').write_text(f'/// The build of Playwright\'s Firefox this protocol is that of.\npub const FIREFOX_BUILD: &str = "{build}";\n')
-print(len(events), 'events', sum(n.endswith('Parameters') for _, n in order), 'commands', list(doms))
+if browser == 'firefox':
+    build = next(b['revision'] for b in json.loads((core / 'browsers.json').read_text())['browsers'] if b['name'] == 'firefox')
+    (out / 'revision.rs').write_text(f'/// The build of Playwright\'s Firefox this protocol is that of.\npub const FIREFOX_BUILD: &str = "{build}";\n')
+print(len(events), 'events', sum(n.endswith('Parameters') and asked(d, n[:-10]) for d, n in order), 'commands', list(doms))

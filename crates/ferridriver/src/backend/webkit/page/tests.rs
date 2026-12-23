@@ -84,10 +84,13 @@ fn mobile_settings_invert_between_desktop_and_mobile() {
   let desktop = WebKitPage::mobile_settings(false);
 
   for ((name, mobile_value), (_, desktop_value)) in mobile.iter().zip(desktop.iter()) {
-    assert_ne!(mobile_value, desktop_value, "{name} should differ between modes");
+    assert_ne!(mobile_value, desktop_value, "{name:?} should differ between modes");
   }
   assert!(
-    mobile.contains(&("DeviceOrientationEventEnabled", true)),
+    mobile.contains(&(
+      ferridriver_webkit_proto::page::Setting::DeviceOrientationEventEnabled,
+      true
+    )),
     "a mobile page must fire orientation events"
   );
 }

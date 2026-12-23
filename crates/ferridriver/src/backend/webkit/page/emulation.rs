@@ -438,14 +438,14 @@ impl WebKitPage {
     }));
     if config.is_mobile {
       let angle = if config.is_landscape || config.width > config.height {
-        90
+        90.0
       } else {
-        0
+        0.0
       };
       cmds.push(Box::pin(async move {
         let _ = self
           .proxy
-          .send_typed(&ferridriver_webkit_proto::emulation::SetOrientationOverride { angle })
+          .send_typed(&ferridriver_webkit_proto::emulation::SetOrientationOverride { angle: Some(angle) })
           .await;
         Ok(())
       }));
@@ -465,7 +465,10 @@ impl WebKitPage {
       let target = target.clone();
       cmds.push(Box::pin(async move {
         let _ = target
-          .send_typed(&ferridriver_webkit_proto::page::OverrideSetting { setting, value })
+          .send_typed(&ferridriver_webkit_proto::page::OverrideSetting {
+            setting,
+            value: Some(value),
+          })
           .await;
         Ok(())
       }));
@@ -481,15 +484,16 @@ impl WebKitPage {
 
   /// Settings `WebKit` gates on "is this a mobile device", in Playwright's
   /// `wkPage.ts::_initializeSession` order.
-  pub(super) fn mobile_settings(is_mobile: bool) -> [(&'static str, bool); 7] {
+  pub(super) fn mobile_settings(is_mobile: bool) -> [(ferridriver_webkit_proto::page::Setting, bool); 7] {
+    use ferridriver_webkit_proto::page::Setting;
     [
-      ("DeviceOrientationEventEnabled", is_mobile),
-      ("FullScreenEnabled", !is_mobile),
-      ("NotificationsEnabled", !is_mobile),
-      ("PointerLockEnabled", !is_mobile),
-      ("InputTypeMonthEnabled", is_mobile),
-      ("InputTypeWeekEnabled", is_mobile),
-      ("FixedBackgroundsPaintRelativeToDocument", is_mobile),
+      (Setting::DeviceOrientationEventEnabled, is_mobile),
+      (Setting::FullScreenEnabled, !is_mobile),
+      (Setting::NotificationsEnabled, !is_mobile),
+      (Setting::PointerLockEnabled, !is_mobile),
+      (Setting::InputTypeMonthEnabled, is_mobile),
+      (Setting::InputTypeWeekEnabled, is_mobile),
+      (Setting::FixedBackgroundsPaintRelativeToDocument, is_mobile),
     ]
   }
 
@@ -616,7 +620,7 @@ impl WebKitPage {
     let headers_val = Value::Object(map);
     self
       .target_session()
-      .send_typed(&ferridriver_webkit_proto::network::SetExtraHttpHeaders { headers: &headers_val })
+      .send_typed(&ferridriver_webkit_proto::network::SetExtraHTTPHeaders { headers: headers_val })
       .await
       .map_err(conn_err)?;
     Ok(())

@@ -1,44 +1,112 @@
-//! `WebKit` `Playwright` root domain.
+//! The `Playwright` domain.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::{Command, EmptyResponse};
 
-#[derive(Debug, Default, Clone, Copy, Serialize)]
-pub struct GetInfo {}
+#[expect(clippy::struct_field_names, reason = "these are the names of the protocol")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageProxyCreatedEvent {
+  pub browser_context_id: String,
+  pub page_proxy_id: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub opener_id: Option<String>,
+}
 
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageProxyDestroyedEvent {
+  pub page_proxy_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvisionalLoadFailedEvent {
+  pub page_proxy_id: String,
+  pub loader_id: String,
+  pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadCreatedEvent {
+  pub page_proxy_id: String,
+  pub frame_id: String,
+  pub uuid: String,
+  pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadFilenameSuggestedEvent {
+  pub uuid: String,
+  pub suggested_filename: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadFinishedEvent {
+  pub uuid: String,
+  pub error: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Enable {}
+
+impl Command for Enable {
+  const METHOD: &'static str = "Playwright.enable";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetInfoResponse {
-  #[serde(default)]
-  pub version: String,
+  pub os: String,
 }
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetInfo {}
 
 impl Command for GetInfo {
   const METHOD: &'static str = "Playwright.getInfo";
   type Response = GetInfoResponse;
 }
 
-#[derive(Debug, Default, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CreateContext {
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub proxy_options: Option<Value>,
+pub struct Close {}
+
+impl Command for Close {
+  const METHOD: &'static str = "Playwright.close";
+  type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateContextResponse {
   pub browser_context_id: String,
 }
 
-impl Command for CreateContext {
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateContext<'a> {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub proxy_server: Option<&'a str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub proxy_bypass_list: Option<&'a str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub enable_storage_partitioning: Option<bool>,
+}
+
+impl Command for CreateContext<'_> {
   const METHOD: &'static str = "Playwright.createContext";
   type Response = CreateContextResponse;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeleteContext<'a> {
   pub browser_context_id: &'a str,
@@ -49,17 +117,19 @@ impl Command for DeleteContext<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Default, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatePageResponse {
+  pub page_proxy_id: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatePage<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub browser_context_id: Option<&'a str>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreatePageResponse {
-  pub page_proxy_id: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub background: Option<bool>,
 }
 
 impl Command for CreatePage<'_> {
@@ -67,7 +137,14 @@ impl Command for CreatePage<'_> {
   type Response = CreatePageResponse;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavigateResponse {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub loader_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Navigate<'a> {
   pub url: &'a str,
@@ -78,15 +155,6 @@ pub struct Navigate<'a> {
   pub referrer: Option<&'a str>,
 }
 
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NavigateResponse {
-  #[serde(default)]
-  pub loader_id: Option<String>,
-  #[serde(default)]
-  pub error_text: Option<String>,
-}
-
 impl Command for Navigate<'_> {
   const METHOD: &'static str = "Playwright.navigate";
   type Response = NavigateResponse;
@@ -94,39 +162,46 @@ impl Command for Navigate<'_> {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SetLanguages<'a> {
-  pub languages: &'a [&'a str],
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub browser_context_id: Option<&'a str>,
+pub struct GrantFileReadAccess<'a> {
+  pub page_proxy_id: &'a str,
+  pub paths: &'a [String],
 }
 
-impl Command for SetLanguages<'_> {
-  const METHOD: &'static str = "Playwright.setLanguages";
+impl Command for GrantFileReadAccess<'_> {
+  const METHOD: &'static str = "Playwright.grantFileReadAccess";
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SetDownloadBehavior<'a> {
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub behavior: Option<&'a str>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub download_path: Option<&'a str>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub browser_context_id: Option<&'a str>,
+pub struct TakePageScreenshotResponse {
+  #[serde(rename = "dataURL")]
+  pub data_url: String,
 }
 
-impl Command for SetDownloadBehavior<'_> {
-  const METHOD: &'static str = "Playwright.setDownloadBehavior";
-  type Response = EmptyResponse;
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TakePageScreenshot<'a> {
+  pub page_proxy_id: &'a str,
+  pub x: f64,
+  pub y: f64,
+  pub width: f64,
+  pub height: f64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub omit_device_scale_factor: Option<bool>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+impl Command for TakePageScreenshot<'_> {
+  const METHOD: &'static str = "Playwright.takePageScreenshot";
+  type Response = TakePageScreenshotResponse;
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetIgnoreCertificateErrors<'a> {
-  pub ignore: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub browser_context_id: Option<&'a str>,
+  pub ignore: bool,
 }
 
 impl Command for SetIgnoreCertificateErrors<'_> {
@@ -134,18 +209,59 @@ impl Command for SetIgnoreCertificateErrors<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Default, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClosePage<'a> {
+  pub page_proxy_id: &'a str,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub run_before_unload: Option<bool>,
+}
+
+impl Command for ClosePage<'_> {
+  const METHOD: &'static str = "Playwright.closePage";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CookieSameSitePolicy {
+  #[serde(rename = "None")]
+  None,
+  #[serde(rename = "Lax")]
+  Lax,
+  #[serde(rename = "Strict")]
+  Strict,
+  /// One this protocol does not have.
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Cookie {
+  pub name: String,
+  pub value: String,
+  pub domain: String,
+  pub path: String,
+  pub expires: f64,
+  pub http_only: bool,
+  pub secure: bool,
+  pub session: bool,
+  pub same_site: CookieSameSitePolicy,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub partition_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetAllCookiesResponse {
+  pub cookies: Vec<Cookie>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetAllCookies<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub browser_context_id: Option<&'a str>,
-}
-
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GetAllCookiesResponse {
-  #[serde(default)]
-  pub cookies: Vec<Value>,
 }
 
 impl Command for GetAllCookies<'_> {
@@ -153,12 +269,33 @@ impl Command for GetAllCookies<'_> {
   type Response = GetAllCookiesResponse;
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetCookieParam {
+  pub name: String,
+  pub value: String,
+  pub domain: String,
+  pub path: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub expires: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub http_only: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub secure: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub session: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub same_site: Option<CookieSameSitePolicy>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub partition_key: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetCookies<'a> {
-  pub cookies: &'a [Value],
   #[serde(skip_serializing_if = "Option::is_none")]
   pub browser_context_id: Option<&'a str>,
+  pub cookies: &'a [SetCookieParam],
 }
 
 impl Command for SetCookies<'_> {
@@ -166,7 +303,7 @@ impl Command for SetCookies<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Default, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeleteAllCookies<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -178,7 +315,70 @@ impl Command for DeleteAllCookies<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Geolocation {
+  pub timestamp: f64,
+  pub latitude: f64,
+  pub longitude: f64,
+  pub accuracy: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetGeolocationOverride<'a> {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub browser_context_id: Option<&'a str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub geolocation: Option<Geolocation>,
+}
+
+impl Command for SetGeolocationOverride<'_> {
+  const METHOD: &'static str = "Playwright.setGeolocationOverride";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetLanguages<'a> {
+  pub languages: &'a [String],
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub browser_context_id: Option<&'a str>,
+}
+
+impl Command for SetLanguages<'_> {
+  const METHOD: &'static str = "Playwright.setLanguages";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Behavior {
+  #[serde(rename = "allow")]
+  Allow,
+  #[serde(rename = "deny")]
+  Deny,
+  /// One this protocol does not have.
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDownloadBehavior<'a> {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub behavior: Option<Behavior>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub download_path: Option<&'a str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub browser_context_id: Option<&'a str>,
+}
+
+impl Command for SetDownloadBehavior<'_> {
+  const METHOD: &'static str = "Playwright.setDownloadBehavior";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CancelDownload<'a> {
   pub uuid: &'a str,
@@ -187,73 +387,4 @@ pub struct CancelDownload<'a> {
 impl Command for CancelDownload<'_> {
   const METHOD: &'static str = "Playwright.cancelDownload";
   type Response = EmptyResponse;
-}
-
-#[derive(Debug, Default, Clone, Copy, Serialize)]
-pub struct Close {}
-
-impl Command for Close {
-  const METHOD: &'static str = "Playwright.close";
-  type Response = EmptyResponse;
-}
-
-/// `Playwright.downloadCreated` event payload.
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DownloadCreatedEvent {
-  #[serde(default)]
-  pub uuid: String,
-  #[serde(default)]
-  pub page_proxy_id: String,
-  #[serde(default)]
-  pub frame_id: String,
-  #[serde(default)]
-  pub url: String,
-}
-
-/// `Playwright.downloadFilenameSuggested` event payload.
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DownloadFilenameSuggestedEvent {
-  #[serde(default)]
-  pub uuid: String,
-  #[serde(default)]
-  pub suggested_filename: String,
-}
-
-/// `Playwright.downloadFinished` event payload.
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DownloadFinishedEvent {
-  #[serde(default)]
-  pub uuid: String,
-  #[serde(default)]
-  pub error: Option<String>,
-}
-
-/// `Playwright.pageProxyCreated` / `pageProxyDestroyed` info payload.
-#[derive(Debug, Default, Clone, Deserialize)]
-pub struct PageProxyInfo {
-  #[serde(default, rename = "pageProxyId")]
-  pub page_proxy: String,
-  #[serde(default, rename = "browserContextId")]
-  pub browser_context: Option<String>,
-  #[serde(default, rename = "openerId")]
-  pub opener: Option<String>,
-}
-
-/// `Playwright.pageProxyCreated` event payload.
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PageProxyCreatedEvent {
-  #[serde(default)]
-  pub page_proxy_info: PageProxyInfo,
-}
-
-/// `Playwright.pageProxyDestroyed` event payload.
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PageProxyDestroyedEvent {
-  #[serde(default)]
-  pub page_proxy_id: String,
 }

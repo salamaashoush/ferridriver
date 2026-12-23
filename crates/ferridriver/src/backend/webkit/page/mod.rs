@@ -130,14 +130,6 @@ struct AuthCredentials {
   proxy: Option<crate::options::HttpCredentials>,
 }
 
-/// The main frame's id in a `Page.getResourceTree` answer.
-fn main_frame_id(resource_tree: Option<&Value>) -> Option<String> {
-  resource_tree?
-    .pointer("/frameTree/frame/id")
-    .and_then(Value::as_str)
-    .map(str::to_string)
-}
-
 /// Playwright `WebKit` page. Cheaply cloneable (single `Arc` pointer).
 #[derive(Clone)]
 pub struct WebKitPage(Arc<WebKitPageInner>);
@@ -376,15 +368,13 @@ impl WebKitPage {
         initial_mobile,
       ))
       .await?;
-      let main_frame_id_cache = Arc::new(std::sync::Mutex::new(main_frame_id(Some(&resource_tree))));
-      if let Some(root) = resource_tree.get("frameTree") {
-        let mut frames = Vec::new();
-        collect_frames(root, None, &mut frames);
-        frame_cache
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner)
-          .seed(frames);
-      }
+      let main_frame_id_cache = Arc::new(std::sync::Mutex::new(Some(resource_tree.frame.id.clone())));
+      let mut frames = Vec::new();
+      collect_frames(resource_tree, None, &mut frames);
+      frame_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .seed(frames);
 
       let page = WebKitPage(Arc::new(WebKitPageInner {
         shared: crate::backend::SharedPageState::with_frame_cache(frame_cache),
@@ -826,24 +816,18 @@ async fn initialize_target_session(
   proxy: &Session,
   opts: Option<&crate::options::BrowserContextOptions>,
   initial_mobile: bool,
-) -> std::result::Result<Value, super::ConnectionError> {
+) -> std::result::Result<ferridriver_webkit_proto::page::FrameResourceTree, super::ConnectionError> {
   let initial_bootstrap = initial_bootstrap_source(initial_mobile);
   let unset = crate::options::BrowserContextOptions::default();
   let opts = opts.unwrap_or(&unset);
   let mut setup: Vec<futures::future::BoxFuture<'_, std::result::Result<(), super::ConnectionError>>> =
     Vec::with_capacity(10);
   // Page before Runtime so executionContextCreated ordering holds.
-  for method in [
-    "Page.enable",
-    "Runtime.enable",
-    "Network.enable",
-    "Console.enable",
-    "Worker.enable",
-  ] {
-    setup.push(Box::pin(
-      async move { target.send(method, json!({})).await.map(|_| ()) },
-    ));
-  }
+  setup.push(Box::pin(enable(target, ferridriver_webkit_proto::page::Enable {})));
+  setup.push(Box::pin(enable(target, ferridriver_webkit_proto::runtime::Enable {})));
+  setup.push(Box::pin(enable(target, ferridriver_webkit_proto::network::Enable {})));
+  setup.push(Box::pin(enable(target, ferridriver_webkit_proto::console::Enable {})));
+  setup.push(Box::pin(enable(target, ferridriver_webkit_proto::worker::Enable {})));
   setup.push(Box::pin(async move {
     proxy
       .send_typed(&ferridriver_webkit_proto::dialog::Enable {})
@@ -852,7 +836,7 @@ async fn initialize_target_session(
   }));
   setup.push(Box::pin(async move {
     proxy
-      .send_typed(&ferridriver_webkit_proto::emulation::SetActiveAndFocused { active: true })
+      .send_typed(&ferridriver_webkit_proto::emulation::SetActiveAndFocused { active: Some(true) })
       .await
       .map(|_| ())
   }));
@@ -878,12 +862,19 @@ async fn initialize_target_session(
   }));
   let (results, r_tree) = tokio::join!(
     futures::future::join_all(setup),
-    target.send("Page.getResourceTree", json!({})),
+    target.send_typed(&ferridriver_webkit_proto::page::GetResourceTree {}),
   );
   for res in results {
     res?;
   }
-  r_tree
+  Ok(r_tree?.frame_tree)
+}
+
+async fn enable<C: ferridriver_webkit_proto::Command>(
+  target: &Session,
+  command: C,
+) -> std::result::Result<(), super::ConnectionError> {
+  target.send_typed(&command).await.map(|_| ())
 }
 
 async fn apply_pre_page_overrides(target: &Session, proxy: &Session, opts: &crate::options::BrowserContextOptions) {
@@ -899,14 +890,14 @@ async fn apply_pre_page_overrides(target: &Session, proxy: &Session, opts: &crat
   if let Some(tz) = opts.timezone_id.as_deref() {
     cmds.push(Box::pin(async move {
       let _ = target
-        .send_typed(&ferridriver_webkit_proto::page::SetTimeZone { time_zone: tz })
+        .send_typed(&ferridriver_webkit_proto::page::SetTimeZone { time_zone: Some(tz) })
         .await;
     }));
   }
   if let Some(true) = opts.bypass_csp {
     cmds.push(Box::pin(async move {
       let _ = target
-        .send_typed(&ferridriver_webkit_proto::page::SetBypassCsp { enabled: true })
+        .send_typed(&ferridriver_webkit_proto::page::SetBypassCSP { enabled: true })
         .await;
     }));
   }
@@ -921,8 +912,8 @@ async fn apply_pre_page_overrides(target: &Session, proxy: &Session, opts: &crat
     cmds.push(Box::pin(async move {
       let _ = target
         .send_typed(&ferridriver_webkit_proto::page::SetScreenSizeOverride {
-          width: screen.width,
-          height: screen.height,
+          width: Some(screen.width),
+          height: Some(screen.height),
         })
         .await;
     }));
@@ -935,7 +926,7 @@ async fn apply_pre_page_overrides(target: &Session, proxy: &Session, opts: &crat
     let headers_val = Value::Object(map);
     cmds.push(Box::pin(async move {
       let _ = target
-        .send_typed(&ferridriver_webkit_proto::network::SetExtraHttpHeaders { headers: &headers_val })
+        .send_typed(&ferridriver_webkit_proto::network::SetExtraHTTPHeaders { headers: headers_val })
         .await;
     }));
   }
@@ -1008,21 +999,20 @@ fn page_target_id(env: &Envelope) -> Option<String> {
 }
 
 /// Walk a PW `Page.FrameResourceTree` into flat [`FrameInfo`]s.
-fn collect_frames(node: &Value, parent: Option<&str>, out: &mut Vec<FrameInfo>) {
-  let Some(frame) = node.get("frame") else {
-    return;
-  };
-  let frame_id = frame.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+fn collect_frames(
+  tree: ferridriver_webkit_proto::page::FrameResourceTree,
+  parent: Option<&str>,
+  out: &mut Vec<FrameInfo>,
+) {
+  let frame_id = tree.frame.id;
   out.push(FrameInfo {
     frame_id: frame_id.clone(),
     parent_frame_id: parent.map(str::to_string),
-    name: frame.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
-    url: frame.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
+    name: tree.frame.name.unwrap_or_default(),
+    url: tree.frame.url,
   });
-  if let Some(children) = node.get("childFrames").and_then(Value::as_array) {
-    for child in children {
-      collect_frames(child, Some(&frame_id), out);
-    }
+  for child in tree.child_frames.into_iter().flatten() {
+    collect_frames(child, Some(&frame_id), out);
   }
 }
 

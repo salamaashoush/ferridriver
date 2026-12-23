@@ -1,10 +1,20 @@
-//! `WebKit` `Dialog` domain.
+//! The `Dialog` domain.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{Command, EmptyResponse};
 
-#[derive(Debug, Default, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JavascriptDialogOpeningEvent {
+  pub r#type: String,
+  pub message: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub default_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Enable {}
 
 impl Command for Enable {
@@ -12,7 +22,7 @@ impl Command for Enable {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HandleJavaScriptDialog<'a> {
   pub accept: bool,
