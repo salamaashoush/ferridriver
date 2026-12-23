@@ -2,16 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from '@ferridriver/test';
 import { observation, runtimeProbe } from './support.mjs';
 
-const array = (...a) => ({ id: 1, a });
-const object = entries => ({ id: 1, o: Object.entries(entries).map(([k, v]) => ({ k, v })) });
-
-function normalize(value) {
-  if (value && typeof value === 'object') {
-    if (value.a) return { id: 0, a: value.a.map(normalize) };
-    if (value.o) return { id: 0, o: value.o.map(({ k, v }) => ({ k, v: normalize(v) })) };
-  }
-  return value;
-}
+const array = (...items) => ['a', ...items];
+const object = entries => ['o', ...Object.entries(entries).flat()];
 
 test('binding conversion round trips nested values without creating remote handles', async () => {
   const cases = [true, false, 42, -1.5, 'hello', { v: 'null' }, array(1, 'two', false),
@@ -19,14 +11,14 @@ test('binding conversion round trips nested values without creating remote handl
   const { results } = await runtimeProbe(cases.map(value => ({ op: 'convert-value', value })));
   for (let index = 0; index < cases.length; index++) {
     const result = observation(results[index]);
-    assert.deepEqual(normalize(result.serialized), normalize(cases[index]));
+    assert.deepEqual(result.serialized, cases[index]);
     assert.deepEqual(result.handles, []);
   }
 });
 
 test('binding conversion preserves identity when two array slots reference the same object', async () => {
   const { results } = await runtimeProbe([{
-    op: 'convert-value', value: { id: 100, a: [object({ k: 9 }), { ref: 1 }] },
+    op: 'convert-value', value: array(object({ k: 9 }), { ref: 2 }),
     expression: 'Array.isArray(__v) && __v.length === 2 && __v[0] === __v[1] && __v[0].k === 9',
   }]);
   assert.equal(observation(results[0]).probe, 'true');
