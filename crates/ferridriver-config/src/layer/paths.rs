@@ -23,11 +23,8 @@ const PATH_KEYS: &[&str] = &[
   "pfxPath",
 ];
 
-/// Leaf key names holding an ARRAY of filesystem paths.
-const PATH_ARRAY_KEYS: &[&str] = &["globalSetup", "globalTeardown"];
-
 /// Keys Playwright spells `string | string[]`, both forms holding paths.
-const PATH_STRING_OR_ARRAY_KEYS: &[&str] = &["stylePath"];
+const PATH_STRING_OR_ARRAY_KEYS: &[&str] = &["stylePath", "globalSetup", "globalTeardown"];
 
 /// Keys whose object value is keyed by the OPERATOR, not by the schema.
 /// Their contents are data, so no key inside them may be read as a path
@@ -134,7 +131,6 @@ pub(super) fn anchor_paths(value: &mut Value, dir: &Path) {
           // absolute path behind the operator's back.
           k if OPAQUE_MAP_KEYS.contains(&k) => {},
           k if PATH_KEYS.contains(&k) => anchor_in_place(child, dir),
-          k if PATH_ARRAY_KEYS.contains(&k) => anchor_array(child, dir),
           k if PATH_STRING_OR_ARRAY_KEYS.contains(&k) => {
             if child.is_array() {
               anchor_array(child, dir);

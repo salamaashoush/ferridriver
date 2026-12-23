@@ -1,7 +1,7 @@
 //! Reporter, project, web server, shard, location, and CLI override types.
 
 use super::MocksConfig;
-use super::browser_opts::{BrowserConfig, ContextConfig, optional_patterns};
+use super::browser_opts::{BrowserConfig, ContextConfig, one_or_many_servers, optional_patterns};
 use super::expect::{ExpectConfig, deserialize_optional_workers};
 use super::pattern::{FilePattern, optional_file_patterns, title_pattern};
 use super::retries::Retries;
@@ -199,6 +199,13 @@ pub struct ProjectConfig {
   pub output_dir: Option<String>,
   pub snapshot_dir: Option<String>,
   pub retries: Option<Retries>,
+  /// Servers started only when this project, or one that depends on it, runs.
+  #[serde(
+    default,
+    deserialize_with = "one_or_many_servers",
+    skip_serializing_if = "Vec::is_empty"
+  )]
+  pub web_server: Vec<WebServerConfig>,
   pub timeout: Option<u64>,
   pub repeat_each: Option<u32>,
   pub fully_parallel: Option<bool>,
@@ -258,6 +265,7 @@ impl Default for ProjectConfig {
       output_dir: None,
       snapshot_dir: None,
       retries: None,
+      web_server: Vec::new(),
       timeout: None,
       repeat_each: None,
       fully_parallel: None,

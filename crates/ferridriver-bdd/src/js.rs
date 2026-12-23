@@ -724,7 +724,7 @@ impl JsBddSession {
       browser: None,
       extensions: setup.extensions.to_vec(),
       host: ferridriver_script::ExtensionHost::Bdd,
-      caps: BDD_SCRIPT_CAPS.get().cloned().unwrap_or_default(),
+      caps: bdd_caps(),
       session: None,
     };
 
@@ -973,6 +973,7 @@ impl JsBddSession {
       file: &file,
       line: u32::try_from(crate::translate::scenario_line(scenario).unwrap_or(0)).unwrap_or(0),
       tags: &scenario.tags,
+      locks: &[],
       // A scenario expected to fail is expressed as an annotation the
       // runner acts on, not as an inverted step outcome.
       expected_status: ferridriver_test::model::ExpectedStatus::Pass,
@@ -1520,7 +1521,7 @@ pub async fn collect_plan_probe(
     browser: None,
     extensions: setup.extensions.to_vec(),
     host: ferridriver_script::ExtensionHost::Bdd,
-    caps: BDD_SCRIPT_CAPS.get().cloned().unwrap_or_default(),
+    caps: bdd_caps(),
     session: None,
   };
   let engine_config = ScriptEngineConfig {
@@ -1644,6 +1645,24 @@ fn bundle_key(bundle: &CompiledBundle) -> u64 {
   h.finish()
 }
 
+fn bdd_caps() -> ferridriver_script::ScriptCaps {
+  ferridriver_script::global_hooks::caps_with_suite_env(BDD_SCRIPT_CAPS.get().cloned().unwrap_or_default())
+}
+
+/// The `globalSetup` and `globalTeardown` of `config`.
+pub(crate) async fn global_hooks(
+  config: &ferridriver_test::config::TestConfig,
+) -> Result<ferridriver_test::model::TestHooks, ferridriver_script::ScriptError> {
+  let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+  let realm = ferridriver_script::global_hooks::HookRealm {
+    caps: bdd_caps(),
+    sidecars: BDD_SIDECARS.get().cloned().unwrap_or_default(),
+    extensions: Vec::new(),
+    host: ferridriver_script::ExtensionHost::Bdd,
+  };
+  ferridriver_script::global_hooks::load(config, &cwd, realm).await
+}
+
 /// The `[scripting]` sandbox caps the BDD step VM runs with. Set once
 /// by the `ferridriver bdd` entry point from resolved config (mirrors
 /// how the MCP server threads them); unset ⇒ locked down
@@ -1689,7 +1708,7 @@ pub fn set_bdd_sidecars(sidecars: Vec<ferridriver_script::sidecar::SidecarSpec>)
 /// environment its tools will run in.
 #[must_use]
 pub fn bdd_script_caps() -> ferridriver_script::ScriptCaps {
-  BDD_SCRIPT_CAPS.get().cloned().unwrap_or_default()
+  bdd_caps()
 }
 
 #[must_use]

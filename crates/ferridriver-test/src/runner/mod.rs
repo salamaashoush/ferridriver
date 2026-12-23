@@ -980,17 +980,18 @@ impl TestRunner {
     let start = Instant::now();
 
     if let Err(e) = self.set_up_global_scope(&global_pool).await {
-      let _ = global_pool.teardown_all().await;
+      self.tear_down_global_scope(&global_pool, &event_bus).await;
       if let Some(mgr) = web_server_manager {
         mgr.stop().await;
       }
-      Self::report_global_setup_failure(e, &event_bus, emit_boundary, total_tests, start);
-      return ExecuteSummary {
-        exit_code: 1,
-        total: total_tests,
-        failed: total_tests,
-        ..Default::default()
-      };
+      Self::report_setup_failure(
+        e.context("global setup failed"),
+        &event_bus,
+        emit_boundary,
+        total_tests,
+        start,
+      );
+      return ExecuteSummary::none_ran(total_tests);
     }
 
     let workers =
@@ -1357,14 +1358,7 @@ impl TestRunner {
   /// Run global teardown hooks and tear down the shared `Global` fixture pool
   /// once after all workers finish. Returns `true` if any cleanup failed.
   async fn tear_down_global_scope(&self, global_pool: &FixturePool, event_bus: &EventBus) -> bool {
-    let mut failed = false;
-    for err in self.run_global_teardown(global_pool).await {
-      failed = true;
-      event_bus.emit(ReporterEvent::RunError {
-        error: Box::new(err.context("global teardown failed")),
-        worker_info: None,
-      });
-    }
+    let mut failed = self.report_global_teardown(global_pool, event_bus).await;
     if let Err(err) = global_pool.teardown_all().await {
       failed = true;
       tracing::error!(target: "ferridriver::runner", "global fixture teardown failed: {err}");
@@ -1378,6 +1372,20 @@ impl TestRunner {
     failed
   }
 
+  /// Run the global teardown hooks, reporting each failure as a run error.
+  /// Returns whether any failed.
+  async fn report_global_teardown(&self, pool: &FixturePool, event_bus: &EventBus) -> bool {
+    let errors = self.run_global_teardown(pool).await;
+    let failed = !errors.is_empty();
+    for error in errors {
+      event_bus.emit(ReporterEvent::RunError {
+        error: Box::new(error.context("global teardown failed")),
+        worker_info: None,
+      });
+    }
+    failed
+  }
+
   /// Run every global setup function in order against the shared Global pool,
   /// catching panics cleanly.
   ///
@@ -1385,8 +1393,12 @@ impl TestRunner {
   ///
   /// Returns the first setup failure or panic; the ones after it do not run.
   async fn run_global_setup(&self, global_pool: &FixturePool) -> Result<(), crate::model::TestFailure> {
-    if self.hooks.global_setup_fns.is_empty() {
-      return Ok(());
+    let named = !(self.config.global_setup.is_empty() && self.config.global_teardown.is_empty());
+    if named && self.hooks.global_teardown_fns.is_empty() && !self.suppress_run_boundary {
+      tracing::warn!(
+        target: "ferridriver::runner",
+        "globalSetup and globalTeardown name modules, which only `ferridriver test` and `ferridriver bdd` run",
+      );
     }
     for setup_fn in &self.hooks.global_setup_fns {
       crate::worker::run_caught(setup_fn(global_pool.clone())).await?;
@@ -1394,29 +1406,23 @@ impl TestRunner {
     Ok(())
   }
 
-  /// Report a global setup failure: logged, and on the run's own
+  /// Report that the run could not be set up: logged, and on the run's own
   /// boundary as a run error and a run of nothing but failures.
-  fn report_global_setup_failure(
+  fn report_setup_failure(
     e: crate::model::TestFailure,
     event_bus: &EventBus,
     emit_boundary: bool,
     total_tests: usize,
     start: Instant,
   ) {
-    tracing::error!(target: "ferridriver::runner", "global setup failed: {e}");
+    tracing::error!(target: "ferridriver::runner", "{e}");
     if !emit_boundary {
       return;
     }
     // A setup failure belongs to no test; without this channel
     // every report would show a run of zero failures.
     event_bus.emit(ReporterEvent::RunError {
-      error: Box::new(crate::model::TestFailure {
-        message: format!("global setup failed: {e}"),
-        stack: e.stack,
-        diff: None,
-        screenshot: None,
-        error_context: None,
-      }),
+      error: Box::new(e),
       worker_info: None,
     });
     event_bus.emit(ReporterEvent::RunFinished {

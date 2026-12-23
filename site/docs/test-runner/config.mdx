@@ -402,6 +402,46 @@ export default defineConfig({
   </Tab>
 </Tabs>
 
+A project can have its own `webServer`. It starts only when that project, or one that depends on it, is selected, after [`globalSetup`](#global-setup-and-teardown), and stops before `globalTeardown`:
+
+```ts title="ferridriver.config.ts"
+export default {
+  projects: [
+    {
+      name: 'local',
+      webServer: { command: 'npm run start', url: 'http://localhost:3000' },
+      use: { baseURL: 'http://localhost:3000' },
+    },
+    { name: 'staging', use: { baseURL: 'https://staging.example.com' } },
+  ],
+};
+```
+
+## Global setup and teardown
+
+`globalSetup` names one or more modules whose default export runs once, before the first test and after `webServer` is up. It receives the resolved config, and a function it returns runs after the last test. `globalTeardown` modules run after that.
+
+```ts title="global-setup.ts"
+import { chromium } from '@ferridriver/test';
+
+export default async function globalSetup(config) {
+  const { baseURL, storageState } = config.projects[0].use;
+  const browser = await chromium.launch();
+  const page = await browser.newPage();
+  await page.goto(`${baseURL}/login`);
+  await page.getByRole('button', { name: 'Log in' }).click();
+  await page.context().storageState({ path: storageState });
+  await browser.close();
+  process.env.LOGGED_IN_AT = new Date().toISOString();
+}
+```
+
+- **Shared state:** all hooks of a run live in one realm, so a module that setup and teardown both import keeps its state. Tests run in other realms and see only files and `process.env`.
+- **Environment:** what setup sets on `process.env` reaches every test without listing it in `allowEnv`.
+- **Failure:** a setup that throws fails the run before any test. Teardown still runs.
+- **Watch and UI mode:** the hooks run with every run, as `webServer` does.
+- **Rust test binaries** do not run these modules and log a warning instead.
+
 ## TypeScript config (`ferridriver.config.ts`)
 
 `.ts` and `.js` configs are standard config formats, not a separate code path. They hold the exact same document schema as `ferridriver.toml`, compile through the same Oxc (`ferrijs-bundle`) → QuickJS pipeline (so you can import local helpers with zero build step), and layer cleanly with document configs.

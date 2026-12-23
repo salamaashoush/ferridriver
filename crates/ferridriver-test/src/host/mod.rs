@@ -180,5 +180,7 @@ pub struct TestWorldData {
   /// bare `expect(...)` there starts from the same defaults the Rust
   /// matchers use.
   pub expect: Arc<crate::config::ExpectConfig>,
+  /// `testInfo.locks`: the named locks the test and its suites declare.
+  pub locks: Vec<String>,
   pub info: TestInfoData,
 }

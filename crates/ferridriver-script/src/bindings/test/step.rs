@@ -668,6 +668,7 @@ pub(crate) fn set_current_test(
     install_browser_on(ctx, &obj, Arc::clone(b)).map_err(se)?;
   }
   let info_obj = build_test_info(ctx, &world.info)?;
+  info_obj.set("locks", world.locks.as_slice()).map_err(se)?;
   obj.set("testInfo", info_obj.clone()).map_err(se)?;
   // The `expect` block this test's project resolved to — every bare
   // `expect(...)` the body makes starts from its timeout.

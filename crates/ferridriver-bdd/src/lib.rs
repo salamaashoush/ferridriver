@@ -226,7 +226,16 @@ async fn run_bdd(
   let list_only = overrides.list_only;
   let list_json = overrides.list_json;
   // Boxed for the same reason as the configs it is built from.
-  let mut runner = Box::new(ferridriver_test::runner::TestRunner::new(*config, *overrides));
+  let hooks = match crate::js::global_hooks(&config).await {
+    Ok(hooks) => hooks,
+    Err(e) => {
+      eprintln!("Error: {}", e.message);
+      return 1;
+    },
+  };
+  let mut runner = Box::new(ferridriver_test::runner::TestRunner::with_hooks(
+    *config, hooks, *overrides,
+  ));
   runner.set_project_plans(project_plans);
   if list_only {
     return list_scenarios(&runner, &plan, &issues, strict, list_json);
@@ -356,7 +365,16 @@ async fn run_bdd_watch(
       }
     })
   });
-  let mut runner = Box::new(ferridriver_test::runner::TestRunner::new(*config, *overrides));
+  let hooks = match crate::js::global_hooks(&config).await {
+    Ok(hooks) => hooks,
+    Err(e) => {
+      eprintln!("Error: {}", e.message);
+      return 1;
+    },
+  };
+  let mut runner = Box::new(ferridriver_test::runner::TestRunner::with_hooks(
+    *config, hooks, *overrides,
+  ));
   let code = if ui_mode {
     runner.run_test_server(factory, cwd, None, ui_port).await
   } else {

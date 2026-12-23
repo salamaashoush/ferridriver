@@ -71,6 +71,10 @@ fn test_extensions() -> Vec<ferridriver_script::ExtensionBinding> {
   TEST_EXTENSIONS.get().cloned().unwrap_or_default()
 }
 
+fn test_caps() -> ferridriver_script::ScriptCaps {
+  ferridriver_script::global_hooks::caps_with_suite_env(TEST_SCRIPT_CAPS.get().cloned().unwrap_or_default())
+}
+
 /// The engine config a test VM runs with. One function, because the
 /// collection session and a worker diverging is how a registration
 /// index shifts between the two.
@@ -279,7 +283,7 @@ impl JsTestSession {
       browser: None,
       extensions: test_extensions(),
       host: ferridriver_script::ExtensionHost::Test,
-      caps: TEST_SCRIPT_CAPS.get().cloned().unwrap_or_default(),
+      caps: test_caps(),
       session: None,
     };
     let console = Arc::new(TestConsole::default());
@@ -390,6 +394,9 @@ impl SessionPool {
           .lock()
           .unwrap_or_else(std::sync::PoisonError::into_inner)
           .take();
+        // Module top levels ran in it without what `globalSetup` put in the
+        // environment since.
+        let seeded = seeded.filter(|_| ferridriver_test::config::suite_env().is_empty());
         let session = match seeded {
           Some(s) => {
             // The collection VM was created before `webServer` started and
@@ -548,7 +555,7 @@ pub async fn load_ts_tests(config: &TestConfig, cwd: &Path) -> anyhow::Result<Op
     browser: None,
     extensions: test_extensions(),
     host: ferridriver_script::ExtensionHost::Test,
-    caps: TEST_SCRIPT_CAPS.get().cloned().unwrap_or_default(),
+    caps: test_caps(),
     session: None,
   };
   let console = Arc::new(TestConsole::default());
@@ -604,6 +611,19 @@ fn empty_plan() -> TestPlan {
     total_tests: 0,
     shard: None,
   }
+}
+
+async fn global_hooks(
+  config: &TestConfig,
+  cwd: &Path,
+) -> Result<ferridriver_test::model::TestHooks, ferridriver_script::ScriptError> {
+  let realm = ferridriver_script::global_hooks::HookRealm {
+    caps: test_caps(),
+    sidecars: TEST_SIDECARS.get().cloned().unwrap_or_default(),
+    extensions: test_extensions(),
+    host: ferridriver_script::ExtensionHost::Test,
+  };
+  ferridriver_script::global_hooks::load(config, cwd, realm).await
 }
 
 /// The `ferridriver test` entry point: resolve discovery globs, build
@@ -675,7 +695,14 @@ pub async fn run_ts_tests_with(mut config: TestConfig, overrides: CliOverrides) 
         }
       })
     });
-    let mut runner = ferridriver_test::runner::TestRunner::new(config, overrides);
+    let hooks = match global_hooks(&config, &cwd).await {
+      Ok(hooks) => hooks,
+      Err(e) => {
+        eprintln!("Error: {}", e.message);
+        return 1;
+      },
+    };
+    let mut runner = ferridriver_test::runner::TestRunner::with_hooks(config, hooks, overrides);
     return if ui_mode {
       runner.run_test_server(factory, cwd, None, ui_port).await
     } else {
@@ -698,7 +725,14 @@ pub async fn run_ts_tests_with(mut config: TestConfig, overrides: CliOverrides) 
       return 1;
     },
   };
-  let code = ferridriver_test::runner::TestRunner::new(config, overrides)
+  let hooks = match global_hooks(&config, &cwd).await {
+    Ok(hooks) => hooks,
+    Err(e) => {
+      eprintln!("Error: {}", e.message);
+      return 1;
+    },
+  };
+  let code = ferridriver_test::runner::TestRunner::with_hooks(config, hooks, overrides)
     .run_with_signals(plan)
     .await;
   pool.teardown().await;

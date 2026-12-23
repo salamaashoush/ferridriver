@@ -117,6 +117,25 @@ pub struct ExecuteSummary {
   pub flaky: usize,
 }
 
+impl ExecuteSummary {
+  /// A run that failed before any of its `total` tests.
+  pub(super) fn none_ran(total: usize) -> Self {
+    Self {
+      exit_code: exit::FAILED,
+      total,
+      failed: total,
+      ..Self::default()
+    }
+  }
+}
+
+/// What a multi-project run holds around all of its projects.
+struct RunScope {
+  pool: Arc<crate::fixture::FixturePool>,
+  shared_servers: Option<crate::server::WebServerManager>,
+  project_servers: Option<crate::server::WebServerManager>,
+}
+
 impl TestRunner {
   /// Run multiple projects in dependency order, reporting to the
   /// configured reporters.
@@ -242,6 +261,18 @@ impl TestRunner {
     }
     let run_start = Instant::now();
 
+    let servers: Vec<_> = scheduled
+      .iter()
+      .flat_map(|&idx| projects[idx].web_server.iter().cloned())
+      .collect();
+    let scope = match self.set_up_run(&servers, web_server_manager, &bus).await {
+      Ok(scope) => scope,
+      Err(error) => {
+        Self::report_setup_failure(error, &bus, reporting_enabled, total_tests, run_start);
+        return ExecuteSummary::none_ran(total_tests);
+      },
+    };
+
     let mut agg = Box::pin(self.schedule_projects(
       ProjectRunContext {
         projects: &projects,
@@ -254,6 +285,10 @@ impl TestRunner {
       ProjectSchedule::new(prereqs, scheduled),
     ))
     .await;
+
+    if self.tear_down_run(scope, &bus).await {
+      agg.exit_code = exit::worst(agg.exit_code, exit::INFRASTRUCTURE);
+    }
 
     // ── Single aggregate RunFinished ──
     if reporting_enabled {
@@ -272,10 +307,6 @@ impl TestRunner {
           crate::reporter::RunStatus::Passed
         },
       });
-    }
-
-    if let Some(mgr) = web_server_manager {
-      mgr.stop().await;
     }
 
     // Every project is finished with its scratch directory now.
@@ -480,7 +511,49 @@ impl TestRunner {
     };
     let mut sub_runner = self.with_run_options(Arc::new(project_config), overrides);
     sub_runner.suppress_run_boundary = true;
+    // Once per run, around every project.
+    sub_runner.hooks = crate::model::TestHooks::default();
     sub_runner
+  }
+
+  /// The global setup, then the web servers of the projects that run, which
+  /// stay up for the projects that depend on them.
+  /// What was set up before a failure is torn down again.
+  async fn set_up_run(
+    &self,
+    project_servers: &[crate::config::WebServerConfig],
+    shared_servers: Option<crate::server::WebServerManager>,
+    bus: &EventBus,
+  ) -> Result<RunScope, crate::model::TestFailure> {
+    let mut scope = RunScope {
+      pool: self.build_global_pool(crate::discovery::collect_rust_fixtures()),
+      shared_servers,
+      project_servers: None,
+    };
+    let error = match self.run_global_setup(&scope.pool).await {
+      Ok(()) => match crate::server::WebServerManager::start(project_servers).await {
+        Ok(servers) => {
+          scope.project_servers = Some(servers);
+          return Ok(scope);
+        },
+        Err(error) => crate::model::TestFailure::msg(format!("webServer start failed: {error}")),
+      },
+      Err(error) => error.context("global setup failed"),
+    };
+    self.tear_down_run(scope, bus).await;
+    Err(error)
+  }
+
+  /// Undo [`Self::set_up_run`] in reverse. Returns whether a teardown hook failed.
+  async fn tear_down_run(&self, scope: RunScope, bus: &EventBus) -> bool {
+    if let Some(servers) = scope.project_servers {
+      servers.stop().await;
+    }
+    let failed = self.report_global_teardown(&scope.pool, bus).await;
+    if let Some(servers) = scope.shared_servers {
+      servers.stop().await;
+    }
+    failed
   }
 
   /// Start the run's web servers once for every project, publishing the

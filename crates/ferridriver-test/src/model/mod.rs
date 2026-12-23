@@ -142,9 +142,10 @@ pub type HookFn = Arc<
 /// expressed in the data-only `ferridriver-config` schema.
 #[derive(Clone, Default)]
 pub struct TestHooks {
-  /// Hooks invoked once before any tests run, per worker.
+  /// Hooks invoked once per run, before any test and after `webServer`.
   pub global_setup_fns: Vec<SuiteHookFn>,
-  /// Hooks invoked once after all tests finish, per worker.
+  /// Hooks invoked once per run, after all tests finish. They run after a
+  /// failed setup as well.
   pub global_teardown_fns: Vec<SuiteHookFn>,
 }
 

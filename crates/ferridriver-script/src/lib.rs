@@ -31,6 +31,7 @@ pub mod discover;
 pub mod engine;
 pub mod error;
 pub mod extension_load;
+pub mod global_hooks;
 pub mod output_dir;
 pub mod provided_modules;
 pub mod reporter;

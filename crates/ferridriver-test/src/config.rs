@@ -591,7 +591,27 @@ pub fn run_env() -> Vec<(String, String)> {
   run_base_url()
     .map(|url| ("FERRIDRIVER_BASE_URL".to_owned(), url))
     .into_iter()
+    .chain(suite_env())
     .collect()
+}
+
+static SUITE_ENV: std::sync::RwLock<std::collections::BTreeMap<String, String>> =
+  std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// The variables the suite's `globalSetup` put in `process.env`.
+#[must_use]
+pub fn suite_env() -> Vec<(String, String)> {
+  let held = SUITE_ENV.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+  held.iter().map(|(name, value)| (name.clone(), value.clone())).collect()
+}
+
+/// Add variables a `globalSetup` set to [`suite_env`]: Playwright's workers
+/// inherit the runner's environment as its setup left it.
+pub fn publish_suite_env(variables: impl IntoIterator<Item = (String, String)>) {
+  SUITE_ENV
+    .write()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .extend(variables);
 }
 
 /// Publish the run's `baseURL` to [`run_base_url`].

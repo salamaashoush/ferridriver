@@ -560,6 +560,8 @@ pub struct WorldMeta<'a> {
   pub file: &'a str,
   pub line: u32,
   pub tags: &'a [String],
+  /// The locks the test and its suites declare.
+  pub locks: &'a [String],
   pub expected_status: ExpectedStatus,
   /// Fallback browser config for a run with no per-project snapshot.
   /// The worker's own `TestInfo.config_snapshot` wins when present: a
@@ -602,6 +604,7 @@ pub fn world_data(meta: WorldMeta<'_>) -> TestWorldData {
       .or_else(crate::config::run_base_url),
     use_options: meta.use_options,
     expect: Arc::clone(&info.expect),
+    locks: meta.locks.to_vec(),
     info: TestInfoData {
       title: meta.title.to_string(),
       title_path: meta.title_path.to_vec(),

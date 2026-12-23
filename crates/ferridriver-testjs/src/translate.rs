@@ -409,6 +409,7 @@ struct TestFnParams {
   spec_use: Arc<serde_json::Value>,
   static_annotations: Arc<[(String, Option<String>)]>,
   tags: Arc<[String]>,
+  locks: Arc<[String]>,
   title_path: Arc<[String]>,
   file: Arc<str>,
   title: Arc<str>,
@@ -442,6 +443,7 @@ async fn build_world_data(
     file: &p.file,
     line: u32::try_from(test_info.test_id.line.unwrap_or(0)).unwrap_or(0),
     tags: &p.tags,
+    locks: &p.locks,
     expected_status: p.expected_status,
     browser_config: &p.browser_config,
     base_url: p.base_url.as_deref(),
@@ -651,6 +653,19 @@ struct TestMeta {
   retries: Option<ferridriver_test::config::Retries>,
 }
 
+/// The names of the locks among `annotations`, each once, outermost first.
+fn declared_locks(annotations: &[TestAnnotation]) -> Vec<String> {
+  let mut locks = Vec::new();
+  for annotation in annotations {
+    if let TestAnnotation::Lock(name) = annotation
+      && !locks.contains(name)
+    {
+      locks.push(name.clone());
+    }
+  }
+  locks
+}
+
 /// `@word` tokens in a title are tags, the way `{ tag: [...] }` is
 /// (Playwright: `testType.ts` reads both), so `--tag @smoke` and the
 /// UI's tag filter see a test titled `logs in @smoke`.
@@ -811,6 +826,7 @@ fn lower_test(
     spec_use: Arc::new(meta.use_bag.clone().unwrap_or_else(|| serde_json::json!({}))),
     static_annotations: Arc::from(static_annotation_pairs(&meta.annotations)),
     tags: Arc::from(tags),
+    locks: Arc::from(declared_locks(&meta.annotations)),
     title_path: Arc::from(title_path),
     file: Arc::from(file),
     title: Arc::from(test.title.as_str()),
@@ -884,6 +900,7 @@ fn lower_script(cx: &PlanCx<'_>, script: &crate::ScriptSource, builder: &mut Tes
     spec_use: Arc::new(serde_json::json!({})),
     static_annotations: Arc::from(static_annotation_pairs(&annotations)),
     tags: Arc::from(tags),
+    locks: Arc::from([]),
     title_path: Arc::from(title_path),
     file: Arc::from(file),
     title: Arc::from(title),
@@ -1041,6 +1058,7 @@ fn suite_hook_fn(p: SuiteHookParams) -> ferridriver_test::model::SuiteHookFn {
           Some(&spec_use),
         ),
         expect: expect_config,
+        locks: Vec::new(),
         info: ferridriver_test::host::world_data(ferridriver_test::host::WorldMeta {
           test_info: &test_info,
           title: "beforeAll/afterAll hook",
@@ -1048,6 +1066,7 @@ fn suite_hook_fn(p: SuiteHookParams) -> ferridriver_test::model::SuiteHookFn {
           file: &test_info.test_id.file,
           line: 0,
           tags: &[],
+          locks: &[],
           expected_status: ExpectedStatus::Pass,
           browser_config: &effective_browser,
           base_url: None,

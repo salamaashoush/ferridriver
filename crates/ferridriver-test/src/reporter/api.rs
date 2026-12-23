@@ -412,6 +412,7 @@ pub fn full_project(config: &TestConfig, project: Option<&ProjectConfig>) -> ser
         "testIgnore": config.test_ignore,
         "testMatch": config.test_match,
         "timeout": config.timeout,
+        "webServer": [],
       }),
       config.workers,
     ),
@@ -427,14 +428,32 @@ pub fn full_project(config: &TestConfig, project: Option<&ProjectConfig>) -> ser
         "testIgnore": project.test_ignore.clone().unwrap_or_else(|| config.test_ignore.clone()),
         "testMatch": project.test_match.clone().unwrap_or_else(|| config.test_match.clone()),
         "timeout": project.timeout.unwrap_or(config.timeout),
+        "webServer": project.web_server,
       }),
       project.workers,
     ),
   };
-  if let (Some(map), Some(workers)) = (value.as_object_mut(), workers) {
-    map.insert("workers".into(), serde_json::json!(workers));
+  if let Some(map) = value.as_object_mut() {
+    if let Some(workers) = workers {
+      map.insert("workers".into(), serde_json::json!(workers));
+    }
+    let used = match project {
+      None => used_options(config),
+      Some(project) => used_options(&config.merge_project(project)),
+    };
+    map.insert("use".into(), used);
   }
   value
+}
+
+/// The `use` options `config` resolved to, `baseURL` included wherever it was
+/// written.
+fn used_options(config: &TestConfig) -> serde_json::Value {
+  let mut used = serde_json::to_value(&config.browser.use_options).unwrap_or_default();
+  if let (Some(map), Some(url)) = (used.as_object_mut(), &config.base_url) {
+    map.insert("baseURL".into(), serde_json::json!(url));
+  }
+  used
 }
 
 fn root_dir(config: &TestConfig) -> String {

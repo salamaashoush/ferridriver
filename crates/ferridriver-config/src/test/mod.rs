@@ -324,7 +324,12 @@ pub struct TestConfig {
   /// every dependency-ready project runs at once.
   #[serde(default)]
   pub max_parallel_projects: u32,
+  /// Modules whose default export runs once before the first test, after
+  /// `webServer`. Playwright: `globalSetup: string | string[]`.
+  #[serde(deserialize_with = "one_or_many_patterns")]
   pub global_setup: Vec<String>,
+  /// Modules whose default export runs once after the last test.
+  #[serde(deserialize_with = "one_or_many_patterns")]
   pub global_teardown: Vec<String>,
   pub repeat_each: u32,
   pub forbid_only: bool,
@@ -770,6 +775,13 @@ impl TestConfig {
     merged.browser.apply_use_engine();
     merged.browser.normalize();
     merged.apply_use_options();
+    if merged.base_url.is_none()
+      && let [server] = project.web_server.as_slice()
+      && server.url.is_none()
+      && server.port != 0
+    {
+      merged.base_url = Some(format!("http://localhost:{}", server.port));
+    }
     merged.projects = Vec::new();
 
     merged
