@@ -5,7 +5,13 @@ const invoke = prototype?.invokeTool ?? model.invokeTool;
 if (toolName !== null && typeof invoke === 'function') return [true, await invoke.call(model, toolName, input ?? {})];
 const discover = prototype?.getTools ?? model.getTools;
 if (typeof discover !== 'function') return [false];
-const tools = (await discover.call(model)).filter(tool => !('window' in tool) || tool.window === window);
+// A document may be shown the tools of its frames too. Chromium 161 calls
+// `source` what was `window` before.
+const own = tool => {
+  const owner = tool.source ?? tool.window;
+  return owner === undefined || owner === window;
+};
+const tools = (await discover.call(model)).filter(own);
 const formFor = name => {
   for (const form of document.querySelectorAll('form[toolname]')) {
     if (form.getAttribute('toolname') === name) return form;
