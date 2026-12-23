@@ -1,13 +1,12 @@
-//! Strongly typed W3C Classic `WebDriver` HTTP protocol commands and responses.
+//! Commands and answers of Classic `WebDriver`, as in
+//! <https://www.w3.org/TR/webdriver2/>, and the few of Appium's that driving
+//! Safari on a device takes.
 //!
-//! Mirrors the W3C `WebDriver` Level 2 specification
-//! (<https://www.w3.org/TR/webdriver2/>). Each command implements
-//! [`Command`] with its HTTP method, relative session path segments, JSON
-//! body serialization, and typed response payload.
+//! A command names its HTTP method, its path and what it is answered with.
 
 pub use ferridriver_types::protocol::EmptyResponse;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 pub mod cookies;
 pub mod document;
@@ -35,65 +34,96 @@ impl HttpMethod {
   }
 }
 
-/// A strongly typed W3C Classic `WebDriver` command relative to `/session/{id}`.
+/// A command of a session, its path relative to `/session/{id}`.
 pub trait Command: Serialize {
-  /// HTTP method (`GET`, `POST`, or `DELETE`).
   const HTTP_METHOD: HttpMethod;
-  /// Typed response decoded from the W3C `{ "value": ... }` wrapper.
+  /// Whether a session's script timeout is for this command.
+  const RUNS_SCRIPT: bool = false;
+  /// What the `value` of the answer is.
   type Response: DeserializeOwned;
 
-  /// Relative path segments appended to `/session/{id}` (e.g. `["title"]` or
-  /// `["element", id, "click"]`).
+  /// What names the command, and the element or cookie it is for, as
+  /// segments of its path.
   fn path(&self) -> Vec<String>;
 
-  /// Optional JSON request body; `None` for `GET` and `DELETE` endpoints.
-  ///
-  /// # Errors
-  ///
-  /// Returns a serialization error if the command cannot be encoded as JSON.
-  fn body(&self) -> Result<Option<serde_json::Value>, serde_json::Error> {
-    match Self::HTTP_METHOD {
-      HttpMethod::Post => Ok(Some(serde_json::to_value(self)?)),
-      HttpMethod::Get | HttpMethod::Delete => Ok(None),
-    }
+  /// The timeouts the command sets, which the session has to know of.
+  fn timeouts(&self) -> Option<session::SetTimeouts> {
+    None
   }
+}
+
+/// What a remote end answers a command it did not carry out with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ErrorResponse {
+  #[serde(default)]
+  pub error: String,
+  #[serde(default)]
+  pub message: String,
+}
+
+/// A time in milliseconds, 0 being any.
+fn given(timeout_ms: u64) -> Option<u64> {
+  (timeout_ms != 0).then_some(timeout_ms)
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+  use serde_json::json;
+
+  fn told<C: Command>(command: &C) -> (&'static str, String, serde_json::Value) {
+    let body = serde_json::to_value(command).unwrap();
+    (C::HTTP_METHOD.as_str(), command.path().join("/"), body)
+  }
 
   #[test]
-  fn commands_expose_w3c_paths_methods_and_bodies() {
-    let nav = navigation::NavigateTo {
-      url: "https://example.test/",
-    };
-    assert_eq!(navigation::NavigateTo::HTTP_METHOD, HttpMethod::Post);
-    assert_eq!(nav.path(), vec!["url"]);
+  fn commands_have_the_paths_and_bodies_of_the_standard() {
+    let url = "https://example.test/";
     assert_eq!(
-      nav.body().unwrap(),
-      Some(serde_json::json!({ "url": "https://example.test/" }))
+      told(&navigation::NavigateTo { url }),
+      ("POST", "url".into(), json!({ "url": url }))
     );
-
-    let title = navigation::GetTitle;
-    assert_eq!(navigation::GetTitle::HTTP_METHOD, HttpMethod::Get);
-    assert_eq!(title.path(), vec!["title"]);
-    assert_eq!(title.body().unwrap(), None);
-
-    let click = element::Click { element_id: "el-1" };
-    assert_eq!(click.path(), vec!["element", "el-1", "click"]);
-    assert_eq!(click.body().unwrap(), Some(serde_json::json!({})));
-
+    assert_eq!(told(&navigation::GetTitle {}), ("GET", "title".into(), json!({})));
+    let element = element::ElementReference::from("e1".to_owned());
     let keys = element::SendKeys {
-      element_id: "el-1",
-      text: "hello",
+      element: &element,
+      text: "x",
+      value: None,
     };
-    assert_eq!(keys.path(), vec!["element", "el-1", "value"]);
-    assert_eq!(keys.body().unwrap(), Some(serde_json::json!({ "text": "hello" })));
+    assert_eq!(told(&keys), ("POST", "element/e1/value".into(), json!({ "text": "x" })));
+    assert_eq!(
+      told(&window::SwitchToFrame { id: Some(&element) }),
+      (
+        "POST",
+        "frame".into(),
+        json!({ "id": { "element-6066-11e4-a52e-4f735466cecf": "e1" } })
+      )
+    );
+    assert_eq!(
+      told(&window::SwitchToFrame { id: None }),
+      ("POST", "frame".into(), json!({ "id": null }))
+    );
+    assert_eq!(
+      told(&cookies::DeleteCookie { name: "a" }),
+      ("DELETE", "cookie/a".into(), json!({}))
+    );
+  }
 
-    let empty: EmptyResponse = serde_json::from_value(serde_json::Value::Null).unwrap();
-    assert_eq!(empty, EmptyResponse);
-    let empty_obj: EmptyResponse = serde_json::from_value(serde_json::json!({"ignored": 1})).unwrap();
-    assert_eq!(empty_obj, EmptyResponse);
+  #[test]
+  fn a_timeout_is_left_set_or_taken_away() {
+    assert_eq!(told(&session::SetTimeouts::script(5)).2, json!({ "script": 5 }));
+    assert_eq!(told(&session::SetTimeouts::page_load(0)).2, json!({ "pageLoad": null }));
+  }
+
+  #[test]
+  fn a_cookie_may_come_with_little_or_strangely() {
+    let cookies: Vec<cookies::Cookie> = serde_json::from_value(json!([
+      { "name": "a", "value": "1" },
+      { "name": "b", "value": "2", "expiry": 1_900_000_000.5, "sameSite": "Default", "httpOnly": true },
+    ]))
+    .unwrap();
+    assert_eq!(cookies[0].path, None);
+    assert_eq!(cookies[1].same_site, Some(cookies::SameSite::Unknown));
+    assert!(cookies[1].http_only);
   }
 }

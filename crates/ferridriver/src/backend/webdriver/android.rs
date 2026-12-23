@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
+use ferridriver_webdriver_proto::document::ExecuteSync;
 use serde_json::{Value, json};
 
 use super::WebDriverProtocol;
 use super::browser::WebDriverBrowser;
-use super::session::{Command, CreatedSession, Target, WebDriverSession};
+use super::session::{CreatedSession, Target, WebDriverSession, requiring};
 use crate::backend::AnyBrowser;
 use crate::error::{FerriError, Result};
 
@@ -30,7 +31,7 @@ pub(crate) async fn connect_android_chrome(
   let created = WebDriverSession::create(
     super::http_client(headers)?,
     super::session_url(endpoint)?,
-    capabilities,
+    requiring(capabilities),
     timeout_ms,
     headers,
   )
@@ -76,10 +77,10 @@ async fn attach(
     .session
     .execute(
       Target::default(),
-      Command::post(
-        &["execute", "sync"],
-        json!({"script":"mobile: getChromeCapabilities", "args":[]}),
-      ),
+      &ExecuteSync {
+        script: "mobile: getChromeCapabilities",
+        args: &[],
+      },
       timeout_ms,
     )
     .await;

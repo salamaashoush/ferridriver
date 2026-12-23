@@ -304,9 +304,10 @@ impl BidiBrowser {
       return Err(FerriError::invalid_argument("capabilities", "expected an object"));
     }
     let session_url = webdriver_session_url(endpoint)?;
-    let always_match = crate::backend::webdriver::session::CapabilityRequest::preferring_insecure_certs(
-      webdriver_capabilities(browser_name, extra_capabilities),
-    );
+    let always_match = crate::backend::webdriver::session::preferring_insecure_certs(webdriver_capabilities(
+      browser_name,
+      extra_capabilities,
+    ));
     let client = super::webdriver::http_client(headers)?;
     let created = crate::backend::webdriver::session::WebDriverSession::create(
       client,

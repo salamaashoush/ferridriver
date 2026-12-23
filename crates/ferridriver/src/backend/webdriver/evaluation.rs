@@ -1,4 +1,6 @@
-use serde_json::{Value, json};
+use ferridriver_webdriver_proto::element::ElementReference;
+use serde::Deserialize;
+use serde_json::json;
 
 use super::page::WebDriverPage;
 use crate::error::{FerriError, Result};
@@ -52,7 +54,7 @@ impl WebDriverPage {
           ));
         }
         Ok(if *element {
-          json!({"element":true,"value":{"element-6066-11e4-a52e-4f735466cecf":id}})
+          json!({"element":true,"value":ElementReference::from(id.clone())})
         } else {
           json!({"element":false,"id":id})
         })
@@ -83,8 +85,8 @@ return Promise.resolve(result).then(value=>{{
 ",
       crate::backend::common::UTILITY_EVAL_WRAPPER
     );
-    let result = page
-      .execute_script(
+    let answer: UtilityAnswer = page
+      .ask(
         &script,
         vec![
           json!(is_function),
@@ -96,7 +98,7 @@ return Promise.resolve(result).then(value=>{{
         ],
       )
       .await?;
-    evaluation_result(&result, frame, return_by_value)
+    evaluation_result(answer, frame, return_by_value)
   }
 
   /// # Errors
@@ -119,38 +121,35 @@ return Promise.resolve(result).then(value=>{{
   }
 }
 
-fn evaluation_result(result: &Value, frame: String, by_value: bool) -> Result<EvaluateResult> {
-  match result["kind"].as_str() {
-    Some("value") => {
-      let value = match &result["value"] {
-        Value::Null => SerializedValue::Special(SpecialValue::Undefined),
-        Value::String(value) => {
-          serde_json::from_str(value).map_err(|error| FerriError::protocol("evaluate", error.to_string()))?
+/// What the script above tells of a result.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum UtilityAnswer {
+  Value { value: Option<String> },
+  Element { value: ElementReference },
+  Object { id: String },
+}
+
+fn evaluation_result(answer: UtilityAnswer, frame: String, by_value: bool) -> Result<EvaluateResult> {
+  let (id, element) = match answer {
+    UtilityAnswer::Value { value } => {
+      let value = match value {
+        None => SerializedValue::Special(SpecialValue::Undefined),
+        Some(value) => {
+          serde_json::from_str(&value).map_err(|error| FerriError::protocol("evaluate", error.to_string()))?
         },
-        _ => return Err(FerriError::protocol("evaluate", "invalid serialized value")),
       };
-      Ok(if by_value {
+      return Ok(if by_value {
         EvaluateResult::Value(value)
       } else {
         EvaluateResult::Handle(JSHandleBacking::Value(value), false)
-      })
+      });
     },
-    Some(kind @ ("element" | "object")) => {
-      let element = kind == "element";
-      let id = if element {
-        &result["value"]["element-6066-11e4-a52e-4f735466cecf"]
-      } else {
-        &result["id"]
-      };
-      let id = id
-        .as_str()
-        .ok_or_else(|| FerriError::protocol("evaluate handle", "missing object reference"))?
-        .to_owned();
-      Ok(EvaluateResult::Handle(
-        JSHandleBacking::Remote(HandleRemote::WebDriver { id, frame, element }),
-        element,
-      ))
-    },
-    _ => Err(FerriError::protocol("evaluate", "invalid utility response")),
-  }
+    UtilityAnswer::Element { value } => (value.id, true),
+    UtilityAnswer::Object { id } => (id, false),
+  };
+  Ok(EvaluateResult::Handle(
+    JSHandleBacking::Remote(HandleRemote::WebDriver { id, frame, element }),
+    element,
+  ))
 }

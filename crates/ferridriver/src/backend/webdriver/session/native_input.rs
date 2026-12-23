@@ -1,19 +1,38 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use ferridriver_bidi_proto::input::{PointerSourceAction, SourceActions};
+use ferridriver_webdriver_proto::document::{ExecuteSync, PerformActions};
+use ferridriver_webdriver_proto::element::{
+  Clear, Click, ElementReference, FindElement, GetActiveElement, GetRect, SendKeys,
+};
+use ferridriver_webdriver_proto::session::SwitchContext;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::{Command, Target, WebDriverSession};
+use super::{Target, WebDriverSession};
 use crate::error::{FerriError, Result};
 
 static MARKERS: AtomicU64 = AtomicU64::new(0);
 
+const NATIVE_APP: SwitchContext<'static> = SwitchContext { name: "NATIVE_APP" };
+
+/// The address of the tab Safari shows, as its accessibility tree names it.
+const ADDRESS: FindElement<'static> = FindElement {
+  using: "accessibility id",
+  value: "TabBarItemTitle",
+};
+
 enum NativeOperation {
   Activate,
   Pointer(f64, f64),
-  Input(Command),
+  Input(Vec<SourceActions>),
   Navigate(String),
 }
+
+/// A point on the device's screen.
+type Point = (f64, f64);
 
 impl WebDriverSession {
   pub(crate) async fn native_navigate(self: &Arc<Self>, target: Target, url: &str, timeout_ms: u64) -> Result<()> {
@@ -29,11 +48,11 @@ impl WebDriverSession {
     x: f64,
     y: f64,
     timeout_ms: u64,
-  ) -> Result<(f64, f64)> {
+  ) -> Result<Point> {
     let point = self
       .native_operation(target, NativeOperation::Pointer(x, y), timeout_ms)
       .await?;
-    Ok((number(&point, "x")?, number(&point, "y")?))
+    point.ok_or_else(|| FerriError::protocol("native pointer position", "no position found"))
   }
 
   pub(crate) async fn activate_native_page(self: &Arc<Self>, target: Target, timeout_ms: u64) -> Result<()> {
@@ -43,13 +62,17 @@ impl WebDriverSession {
     Ok(())
   }
 
-  pub(crate) fn native_input_command(
+  /// Perform `actions` in the native app, the page's own tab in front.
+  pub(crate) async fn native_input(
     self: &Arc<Self>,
     target: Target,
-    command: Command,
+    actions: Vec<SourceActions>,
     timeout_ms: u64,
-  ) -> impl std::future::Future<Output = Result<Value>> {
-    self.native_operation(target, NativeOperation::Input(command), timeout_ms)
+  ) -> Result<()> {
+    self
+      .native_operation(target, NativeOperation::Input(actions), timeout_ms)
+      .await
+      .map(|_| ())
   }
 
   async fn native_operation(
@@ -57,7 +80,7 @@ impl WebDriverSession {
     target: Target,
     operation: NativeOperation,
     timeout_ms: u64,
-  ) -> Result<Value> {
+  ) -> Result<Option<Point>> {
     let session = Arc::clone(self);
     let activity = match &operation {
       NativeOperation::Activate => "activating native browser page",
@@ -81,16 +104,21 @@ impl WebDriverSession {
         session.select(&target, timeout_ms).await?;
         session.activate_safari_tab(&target, &marker, timeout_ms).await?;
         match operation {
-          NativeOperation::Activate => Ok(Value::Null),
-          NativeOperation::Pointer(x, y) => session.resolve_native_pointer(&marker, x, y, timeout_ms).await,
-          NativeOperation::Input(command) => {
-            session
-              .request(Command::post(&["context"], json!({"name":"NATIVE_APP"})), timeout_ms)
-              .await?;
-            trace_native_actions(&target, &command);
-            session.request(command, timeout_ms).await
+          NativeOperation::Activate => Ok(None),
+          NativeOperation::Pointer(x, y) => session
+            .resolve_native_pointer(&marker, x, y, timeout_ms)
+            .await
+            .map(Some),
+          NativeOperation::Input(actions) => {
+            session.ask(&NATIVE_APP, timeout_ms).await?;
+            trace_native_actions(&target, &actions);
+            session.ask(&PerformActions { actions: &actions }, timeout_ms).await?;
+            Ok(None)
           },
-          NativeOperation::Navigate(url) => session.navigate_safari_tab(&target, &marker, &url, timeout_ms).await,
+          NativeOperation::Navigate(url) => {
+            session.navigate_safari_tab(&target, &marker, &url, timeout_ms).await?;
+            Ok(None)
+          },
         }
       };
       let result = tokio::select! {
@@ -106,10 +134,7 @@ impl WebDriverSession {
       let cleanup_budget = crate::operation_budget::OperationBudget::wall_clock(5000)?;
       let cleanup = cleanup_budget.scope(cleanup_budget.wait(async {
         session.select(&target, 5000).await?;
-        session.request(Command::post(&["execute", "sync"], json!({
-          "script":"const key=arguments[0],state=window[key];if(state){if(state.element){if(state.had)state.element.setAttribute('aria-label',state.original);else state.element.removeAttribute('aria-label');}if('title' in state&&document.title===key)document.title=state.title;if(state.navigationRestore)window.removeEventListener('pageshow',state.navigationRestore);delete window[key];}",
-          "args":[marker]
-        })), 5000).await
+        session.run_script::<Value>("const key=arguments[0],state=window[key];if(state){if(state.element){if(state.had)state.element.setAttribute('aria-label',state.original);else state.element.removeAttribute('aria-label');}if('title' in state&&document.title===key)document.title=state.title;if(state.navigationRestore)window.removeEventListener('pageshow',state.navigationRestore);delete window[key];}", &[json!(marker)], 5000).await
       })).await;
       let detail = match cleanup {
         Ok(Ok(_)) => return result,
@@ -129,146 +154,99 @@ impl WebDriverSession {
     result?
   }
 
-  async fn navigate_safari_tab(&self, target: &Target, marker: &str, url: &str, timeout_ms: u64) -> Result<Value> {
+  async fn run_script<T: DeserializeOwned>(&self, script: &str, args: &[Value], timeout_ms: u64) -> Result<T> {
+    let answer = self.ask(&ExecuteSync { script, args }, timeout_ms).await?;
+    serde_json::from_value(answer).map_err(|error| FerriError::protocol("WebDriver script", error.to_string()))
+  }
+
+  async fn click_native(&self, element: &FindElement<'_>, timeout_ms: u64) -> Result<()> {
+    let element = self.ask(element, timeout_ms).await?;
+    self.ask(&Click { element: &element }, timeout_ms).await?;
+    Ok(())
+  }
+
+  async fn navigate_safari_tab(&self, target: &Target, marker: &str, url: &str, timeout_ms: u64) -> Result<()> {
     self
-      .request(
-        Command::post(
-          &["execute", "sync"],
-          json!({
-            "script":"const key=arguments[0],state=window[key]=Object.assign(window[key]||{},{url:location.href});state.navigationRestore=event=>{if(event.persisted){window.removeEventListener('pageshow',state.navigationRestore);delete window[key];}};window.addEventListener('pageshow',state.navigationRestore);",
-            "args":[marker]
-          }),
-        ),
+      .run_script::<Value>(
+        "const key=arguments[0],state=window[key]=Object.assign(window[key]||{},{url:location.href});state.navigationRestore=event=>{if(event.persisted){window.removeEventListener('pageshow',state.navigationRestore);delete window[key];}};window.addEventListener('pageshow',state.navigationRestore);",
+        &[json!(marker)],
         timeout_ms,
       )
       .await?;
-    self
-      .request(Command::post(&["context"], json!({"name":"NATIVE_APP"})), timeout_ms)
-      .await?;
-    let address = self
-      .request(
-        Command::post(
-          &["element"],
-          json!({
-            "using":"accessibility id","value":"TabBarItemTitle"
-          }),
-        ),
-        timeout_ms,
-      )
-      .await?;
-    self
-      .request(
-        Command::post(&["element", element_id(&address)?, "click"], json!({})),
-        timeout_ms,
-      )
-      .await?;
+    self.ask(&NATIVE_APP, timeout_ms).await?;
+    self.click_native(&ADDRESS, timeout_ms).await?;
     // The tap returns before Safari has moved focus into the address field.
     let field = loop {
-      match self.request(Command::get(&["element", "active"]), timeout_ms).await {
+      match self.ask(&GetActiveElement {}, timeout_ms).await {
         Err(FerriError::Protocol { message, .. }) if message.contains("error no such element") => {
           tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         },
         field => break field?,
       }
     };
-    let field = element_id(&field)?;
+    self.ask(&Clear { element: &field }, timeout_ms).await?;
+    let typed = format!("{url}\n");
     self
-      .request(Command::post(&["element", field, "clear"], json!({})), timeout_ms)
-      .await?;
-    let value = format!("{url}\n");
-    self
-      .request(
-        Command::post(&["element", field, "value"], json!({"text":value,"value":[value]})),
+      .ask(
+        &SendKeys {
+          element: &field,
+          text: &typed,
+          value: Some(&[&typed]),
+        },
         timeout_ms,
       )
       .await?;
     self.select(target, timeout_ms).await?;
     loop {
-      let committed = self.request(Command::post(&["execute", "sync"], json!({
-        "script":"const expected=new URL(arguments[1],location.href).href;if(location.href!==expected)return false;const state=window[arguments[0]];if(!state)return true;return state.url!==expected&&state.url.split('#')[0]===expected.split('#')[0];",
-        "args":[marker,url]
-      })), timeout_ms).await?;
-      if committed == json!(true) {
-        return Ok(Value::Null);
-      }
-      if committed != json!(false) {
-        return Err(FerriError::protocol(
-          "native navigation",
-          "missing document commit state",
-        ));
+      let committed: bool = self
+        .run_script(
+          "const expected=new URL(arguments[1],location.href).href;if(location.href!==expected)return false;const state=window[arguments[0]];if(!state)return true;return state.url!==expected&&state.url.split('#')[0]===expected.split('#')[0];",
+          &[json!(marker), json!(url)],
+          timeout_ms,
+        )
+        .await?;
+      if committed {
+        return Ok(());
       }
       tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
   }
 
   async fn activate_safari_tab(&self, target: &Target, marker: &str, timeout_ms: u64) -> Result<()> {
-    let visible = self.request(Command::post(&["execute", "sync"], json!({
-      "script":"if(document.visibilityState==='visible')return true;const key=arguments[0];window[key]={title:document.title};document.title=key;return false;",
-      "args":[marker]
-    })), timeout_ms).await?;
-    if visible == json!(true) {
+    let visible: bool = self
+      .run_script(
+        "if(document.visibilityState==='visible')return true;const key=arguments[0];window[key]={title:document.title};document.title=key;return false;",
+        &[json!(marker)],
+        timeout_ms,
+      )
+      .await?;
+    if visible {
       return Ok(());
     }
-    if visible != json!(false) {
-      return Err(FerriError::protocol(
-        "Safari tab activation",
-        "missing document visibility",
-      ));
-    }
-    self
-      .request(Command::post(&["context"], json!({"name":"NATIVE_APP"})), timeout_ms)
-      .await?;
-    let address = self
-      .request(
-        Command::post(
-          &["element"],
-          json!({
-            "using":"accessibility id","value":"TabBarItemTitle"
-          }),
-        ),
-        timeout_ms,
-      )
-      .await?;
-    let id = element_id(&address)?;
-    let rect = self.request(Command::get(&["element", id, "rect"]), timeout_ms).await?;
-    let x = number(&rect, "x")? + number(&rect, "width")? / 2.0;
-    let y = number(&rect, "y")? + number(&rect, "height")? / 2.0;
+    self.ask(&NATIVE_APP, timeout_ms).await?;
+    let address = self.ask(&ADDRESS, timeout_ms).await?;
+    let rect = self.ask(&GetRect { element: &address }, timeout_ms).await?;
+    let (x, y) = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
     // Safari's address-field swipe opens its tab overview without localized menu labels.
     self
-      .request(
-        Command::post(
-          &["execute", "sync"],
-          json!({
-            "script":"mobile: dragFromToForDuration",
-            "args":[{"duration":0.15,"fromX":x,"fromY":y,"toX":x,"toY":(y-250.0).max(0.0)}]
-          }),
-        ),
+      .run_script::<Value>(
+        "mobile: dragFromToForDuration",
+        &[json!({"duration":0.15,"fromX":x,"fromY":y,"toX":x,"toY":(y-250.0).max(0.0)})],
         timeout_ms,
       )
       .await?;
-    let tab = self.request(Command::post(&["element"], json!({
-      "using":"-ios predicate string",
-      "value":format!("type == 'XCUIElementTypeButton' AND name BEGINSWITH 'TabOverviewItemView?' AND label == '{marker}'")
-    })), timeout_ms).await?;
-    self
-      .request(
-        Command::post(&["element", element_id(&tab)?, "click"], json!({})),
-        timeout_ms,
-      )
-      .await?;
+    let tab =
+      format!("type == 'XCUIElementTypeButton' AND name BEGINSWITH 'TabOverviewItemView?' AND label == '{marker}'");
+    let tab = FindElement {
+      using: "-ios predicate string",
+      value: &tab,
+    };
+    self.click_native(&tab, timeout_ms).await?;
     self.select(target, timeout_ms).await?;
-    let visible = self
-      .request(
-        Command::post(
-          &["execute", "sync"],
-          json!({
-            "script":"return document.visibilityState === 'visible';","args":[]
-          }),
-        ),
-        timeout_ms,
-      )
+    let visible: bool = self
+      .run_script("return document.visibilityState === 'visible';", &[], timeout_ms)
       .await?;
-    if visible != json!(true) {
+    if !visible {
       return Err(FerriError::unsupported(
         "Safari's native tab selection did not activate the requested document",
       ));
@@ -276,77 +254,66 @@ impl WebDriverSession {
     Ok(())
   }
 
-  async fn resolve_native_pointer(&self, marker: &str, x: f64, y: f64, timeout_ms: u64) -> Result<Value> {
+  async fn resolve_native_pointer(&self, marker: &str, x: f64, y: f64, timeout_ms: u64) -> Result<Point> {
+    /// The point inside the element under it, and that element's size.
+    #[derive(Debug, Deserialize)]
+    struct Within {
+      x: f64,
+      y: f64,
+      width: f64,
+      height: f64,
+    }
     // Safari exposes the temporary document title as the web view's accessibility name.
     let element_marker = format!("{marker}_point");
-    let web = self.request(Command::post(&["execute", "sync"], json!({
-      "script":"const [key,x,y,label]=arguments;const element=document.elementFromPoint(x,y);if(!element)return null;const r=element.getBoundingClientRect();if(r.width<=0||r.height<=0)return null;window[key]=Object.assign(window[key]||{},{element,had:element.hasAttribute('aria-label'),original:element.getAttribute('aria-label')});element.setAttribute('aria-label',label);return {x:x-r.left,y:y-r.top,width:r.width,height:r.height,tag:element.tagName};",
-      "args":[marker,x,y,element_marker]
-    })), timeout_ms).await?;
-    if web.is_null() {
-      return Err(FerriError::invalid_argument(
-        "position",
-        "point is outside the web viewport",
-      ));
-    }
-    self
-      .request(Command::post(&["context"], json!({"name":"NATIVE_APP"})), timeout_ms)
-      .await?;
-    let element = self
-      .request(
-        Command::post(&["element"], json!({"using":"accessibility id","value":element_marker})),
+    let web: Option<Within> = self
+      .run_script(
+        "const [key,x,y,label]=arguments;const element=document.elementFromPoint(x,y);if(!element)return null;const r=element.getBoundingClientRect();if(r.width<=0||r.height<=0)return null;window[key]=Object.assign(window[key]||{},{element,had:element.hasAttribute('aria-label'),original:element.getAttribute('aria-label')});element.setAttribute('aria-label',label);return {x:x-r.left,y:y-r.top,width:r.width,height:r.height};",
+        &[json!(marker), json!(x), json!(y), json!(element_marker)],
         timeout_ms,
       )
       .await?;
-    let id = element["element-6066-11e4-a52e-4f735466cecf"]
-      .as_str()
-      .ok_or_else(|| FerriError::protocol("native element lookup", "missing element reference"))?;
-    let native = self.request(Command::get(&["element", id, "rect"]), timeout_ms).await?;
-    let mut point = json!({});
-    for (axis, size) in [("x", "width"), ("y", "height")] {
-      let extent = number(&web, size)?;
-      let native_extent = number(&native, size)?;
-      if extent <= 0.0 || native_extent <= 0.0 {
-        return Err(FerriError::protocol("native element rectangle", "element has no area"));
-      }
-      point[axis] = json!(number(&native, axis)? + number(&web, axis)? * native_extent / extent);
+    let web = web.ok_or_else(|| FerriError::invalid_argument("position", "point is outside the web viewport"))?;
+    self.ask(&NATIVE_APP, timeout_ms).await?;
+    let element: ElementReference = self
+      .ask(
+        &FindElement {
+          using: "accessibility id",
+          value: &element_marker,
+        },
+        timeout_ms,
+      )
+      .await?;
+    let native = self.ask(&GetRect { element: &element }, timeout_ms).await?;
+    if [web.width, web.height, native.width, native.height]
+      .iter()
+      .any(|extent| *extent <= 0.0)
+    {
+      return Err(FerriError::protocol("native element rectangle", "element has no area"));
     }
-    tracing::debug!(target: "ferridriver::webdriver::native_input", x, y, %web, %native, %point, "native pointer geometry");
+    let point = (
+      native.x + web.x * native.width / web.width,
+      native.y + web.y * native.height / web.height,
+    );
+    tracing::debug!(target: "ferridriver::webdriver::native_input", x, y, ?web, ?native, ?point, "native pointer geometry");
     Ok(point)
   }
 }
 
-fn trace_native_actions(target: &Target, command: &Command) {
-  if !tracing::enabled!(target: "ferridriver::webdriver::native_input", tracing::Level::DEBUG) {
-    return;
-  }
-  let points: Vec<_> = command
-    .body
-    .as_ref()
-    .and_then(|body| body["actions"].as_array())
-    .into_iter()
+fn trace_native_actions(target: &Target, actions: &[SourceActions]) {
+  let moves = actions.iter().filter_map(|source| match source {
+    SourceActions::Pointer(source) => Some(&source.actions),
+    _ => None,
+  });
+  let points: Vec<Point> = moves
     .flatten()
-    .filter(|source| source["type"] == "pointer")
-    .flat_map(|source| source["actions"].as_array().into_iter().flatten())
-    .filter(|step| step["type"] == "pointerMove")
-    .map(|step| json!({"x":step["x"],"y":step["y"],"origin":step["origin"]}))
+    .filter_map(|step| match step {
+      PointerSourceAction::PointerMove(to) => Some((to.x, to.y)),
+      _ => None,
+    })
     .collect();
   if !points.is_empty() {
     tracing::debug!(target: "ferridriver::webdriver::native_input", window = ?target.window, ?points, "native pointer dispatch");
   }
-}
-
-fn element_id(value: &Value) -> Result<&str> {
-  value["element-6066-11e4-a52e-4f735466cecf"]
-    .as_str()
-    .ok_or_else(|| FerriError::protocol("native element lookup", "missing element reference"))
-}
-
-fn number(value: &Value, key: &str) -> Result<f64> {
-  value[key]
-    .as_f64()
-    .filter(|number| number.is_finite())
-    .ok_or_else(|| FerriError::protocol("native element rectangle", format!("missing or invalid {key}")))
 }
 
 #[cfg(test)]
@@ -506,6 +473,11 @@ mod tests {
     assert_eq!(focus_reads, 2);
   }
 
+  fn key(steps: &[&str]) -> SourceActions {
+    let steps: Vec<Value> = steps.iter().map(|step| json!({ "type": step, "value": "a" })).collect();
+    serde_json::from_value(json!({ "type": "key", "id": "keyboard", "actions": steps })).unwrap()
+  }
+
   #[tokio::test]
   async fn native_navigation_waits_for_commit_and_restores_target() {
     navigation_case(false, false, false).await;
@@ -566,16 +538,12 @@ mod tests {
     });
     let lock = session.closed.lock().await;
     let mut input = Box::pin(async {
-      let command = Command::post(
-        &["actions"],
-        json!({"actions":[{
-          "type":"key","id":"keyboard","actions":[{"type":"keyDown","value":"a"},{"type":"keyUp","value":"a"}]
-        }]}),
-      );
+      let actions = vec![key(&["keyDown", "keyUp"])];
       if native {
-        session.native_input_command(Target::default(), command, 1000).await
+        session.native_input(Target::default(), actions, 1000).await
       } else {
-        session.execute(Target::default(), command, 1000).await
+        let command = PerformActions { actions: &actions };
+        session.execute(Target::default(), &command, 1000).await.map(|_| ())
       }
     });
     std::future::poll_fn(|cx| {
@@ -587,7 +555,11 @@ mod tests {
     drop(input);
     drop(lock);
     session
-      .execute(Target::default(), Command::get(&["title"]), 1000)
+      .execute_sequence(
+        Target::default(),
+        vec![super::super::Request::new(&ferridriver_webdriver_proto::navigation::GetTitle {}).unwrap()],
+        1000,
+      )
       .await
       .unwrap();
     session.close().await.unwrap();
@@ -643,16 +615,13 @@ mod tests {
     let worker = Arc::clone(&session);
     let caller = tokio::spawn(async move {
       worker
-        .native_input_command(
+        .native_input(
           Target {
             appium_context: Some("WEBVIEW_anchor".into()),
             window: Some("page-opaque".into()),
             ..Default::default()
           },
-          Command::post(
-            &["actions"],
-            json!({"actions":[{"type":"key","id":"keyboard","actions":[{"type":"keyDown","value":"a"}]}]}),
-          ),
+          vec![key(&["keyDown"])],
           1000,
         )
         .await

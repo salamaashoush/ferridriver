@@ -1,7 +1,14 @@
+use ferridriver_webdriver_proto::Command;
+use ferridriver_webdriver_proto::cookies::{self, AddCookie, Cookie, DeleteCookie, GetAllCookies};
+use ferridriver_webdriver_proto::element::ElementReference;
+use ferridriver_webdriver_proto::navigation::{Back, Forward, Refresh};
+use ferridriver_webdriver_proto::session::SetTimeouts;
+use ferridriver_webdriver_proto::window::GetWindowHandle;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::page::WebDriverPage;
-use super::session::Command;
+use super::session::Request;
 use crate::backend::{AnyElement, FrameInfo, NavLifecycle};
 use crate::error::{FerriError, Result};
 
@@ -45,7 +52,7 @@ impl WebDriverPage {
   pub(crate) fn in_frame(&self, frame_id: Option<&str>) -> Result<Self> {
     let mut page = self.clone();
     if let Some(frame_id) = frame_id {
-      let (window, frames): (Option<String>, Vec<Value>) =
+      let (window, frames): (Option<String>, Vec<ElementReference>) =
         serde_json::from_str(frame_id).map_err(|error| FerriError::invalid_argument("frame", error.to_string()))?;
       if window != self.target.window {
         return Err(FerriError::invalid_argument("frame", "frame belongs to another window"));
@@ -85,10 +92,7 @@ impl WebDriverPage {
         .activate_native_page((*self.target).clone(), self.timeout_ms)
         .await;
     }
-    self
-      .send_typed(&ferridriver_webdriver_proto::window::GetWindowHandle)
-      .await?;
-    Ok(())
+    self.send(&GetWindowHandle {}).await.map(|_| ())
   }
 
   /// # Errors
@@ -99,8 +103,8 @@ impl WebDriverPage {
     let mut pending = vec![(self.in_frame(None)?, None)];
     let mut frames = Vec::new();
     while let Some((page, parent_frame_id)) = pending.pop() {
-      let metadata = page
-        .execute_script(
+      let told: FrameTold = page
+        .ask(
           "return {name:window.name,url:location.href,children:Array.from(document.querySelectorAll('iframe,frame'))};",
           vec![],
         )
@@ -109,18 +113,12 @@ impl WebDriverPage {
       frames.push(FrameInfo {
         frame_id: frame_id.clone(),
         parent_frame_id,
-        name: metadata["name"].as_str().unwrap_or_default().to_owned(),
-        url: metadata["url"]
-          .as_str()
-          .ok_or_else(|| FerriError::protocol("frame tree", "missing frame URL"))?
-          .to_owned(),
+        name: told.name.unwrap_or_default(),
+        url: told.url,
       });
-      let children = metadata["children"]
-        .as_array()
-        .ok_or_else(|| FerriError::protocol("frame tree", "missing child frames"))?;
-      for element in children.iter().rev() {
+      for element in told.children.into_iter().rev() {
         let mut child = page.clone();
-        std::sync::Arc::make_mut(&mut child.target).frames.push(element.clone());
+        std::sync::Arc::make_mut(&mut child.target).frames.push(element);
         pending.push((child, Some(frame_id.clone())));
       }
     }
@@ -132,15 +130,14 @@ impl WebDriverPage {
   /// Returns an error when the `WebDriver` `POST /session/{id}/execute/sync` command that reads the
   /// element's tag name fails, for example when the element reference is stale.
   pub async fn content_frame_id(&self, object_id: &str) -> Result<Option<String>> {
-    let element = json!({"element-6066-11e4-a52e-4f735466cecf":object_id});
-    if self
-      .execute_script(
+    let element = ElementReference::from(object_id.to_owned());
+    let hosts: bool = self
+      .ask(
         "return /^(IFRAME|FRAME)$/.test(arguments[0].tagName);",
-        vec![element.clone()],
+        vec![json!(element)],
       )
-      .await?
-      != json!(true)
-    {
+      .await?;
+    if !hosts {
       return Ok(None);
     }
     let mut child = self.clone();
@@ -169,7 +166,7 @@ impl WebDriverPage {
       .in_frame(Some(parent_frame_id))?
       .execute_script(
         "const streamer=window[arguments[0]]; if(streamer) streamer.markIframe(arguments[1],arguments[2]);",
-        vec![json!(streamer_global), element.clone(), json!(child_frame_id)],
+        vec![json!(streamer_global), json!(element), json!(child_frame_id)],
       )
       .await?;
     Ok(())
@@ -222,15 +219,12 @@ impl WebDriverPage {
       NavLifecycle::DomContentLoaded => Some("DOMContentLoaded"),
       NavLifecycle::Load => Some("load"),
     };
-    let metadata = self.navigation_metadata(event, timeout_ms).await?;
+    let reached = self.navigation_metadata(event, timeout_ms).await?;
     let frame = FrameInfo {
       frame_id: self.frame_id(),
       parent_frame_id: None,
-      name: metadata["name"].as_str().unwrap_or_default().to_owned(),
-      url: metadata["url"]
-        .as_str()
-        .ok_or_else(|| FerriError::protocol("navigation", "missing URL"))?
-        .to_owned(),
+      name: reached.name.unwrap_or_default(),
+      url: reached.url,
     };
     // The state observer runs in the dispatcher. Navigation must not return
     // before it has updated synchronous page and frame accessors.
@@ -245,19 +239,19 @@ impl WebDriverPage {
       .events
       .emit(crate::events::PageEvent::FrameNavigated(frame.clone()));
     observed.await?;
-    if metadata["state"] == "interactive" || metadata["state"] == "complete" {
+    if matches!(reached.state.as_str(), "interactive" | "complete") {
       self.events.emit(crate::events::PageEvent::DomContentLoaded);
     }
-    if metadata["state"] == "complete" {
+    if reached.state == "complete" {
       self.events.emit(crate::events::PageEvent::Load);
     }
     Ok(())
   }
 
-  async fn navigation_metadata(&self, event: Option<&str>, timeout_ms: u64) -> Result<Value> {
+  async fn navigation_metadata(&self, event: Option<&str>, timeout_ms: u64) -> Result<DocumentTold> {
     let read = async {
       loop {
-        let result = self.execute_script("const event=arguments[0]; const result=()=>({name:window.name,url:location.href,state:document.readyState}); if(!event || document.readyState==='complete' || (event==='DOMContentLoaded' && document.readyState==='interactive')) return result(); return new Promise(resolve=>window.addEventListener(event,()=>resolve(result()),{once:true}));", vec![json!(event)]).await;
+        let result = self.ask("const event=arguments[0]; const result=()=>({name:window.name,url:location.href,state:document.readyState}); if(!event || document.readyState==='complete' || (event==='DOMContentLoaded' && document.readyState==='interactive')) return result(); return new Promise(resolve=>window.addEventListener(event,()=>resolve(result()),{once:true}));", vec![json!(event)]).await;
         // Appium can return this Inspector error inside HTTP 200 when history
         // navigation replaces the callback's realm. Only this read is replayed.
         if matches!(&result, Err(FerriError::Protocol { method, message })
@@ -290,7 +284,7 @@ impl WebDriverPage {
 
   async fn history_navigation(
     &self,
-    command: &str,
+    command: &impl Command,
     lifecycle: NavLifecycle,
     timeout_ms: u64,
   ) -> Result<Option<crate::network::Response>> {
@@ -299,11 +293,8 @@ impl WebDriverPage {
       .execute_sequence(
         (*self.target).clone(),
         vec![
-          Command::post(
-            &["timeouts"],
-            json!({"pageLoad":if timeout_ms == 0 { Value::Null } else { json!(timeout_ms) }}),
-          ),
-          Command::post(&[command], json!({})),
+          Request::new(&SetTimeouts::page_load(timeout_ms))?,
+          Request::new(command)?,
         ],
         timeout_ms,
       )
@@ -318,7 +309,7 @@ impl WebDriverPage {
   /// `POST /session/{id}/refresh` command fails, or when reading the document state for `lifecycle`
   /// fails or exceeds `timeout_ms`.
   pub async fn reload(&self, lifecycle: NavLifecycle, timeout_ms: u64) -> Result<Option<crate::network::Response>> {
-    self.history_navigation("refresh", lifecycle, timeout_ms).await
+    self.history_navigation(&Refresh {}, lifecycle, timeout_ms).await
   }
 
   /// # Errors
@@ -327,7 +318,7 @@ impl WebDriverPage {
   /// command fails, or when reading the document state for `lifecycle` fails or exceeds
   /// `timeout_ms`.
   pub async fn go_back(&self, lifecycle: NavLifecycle, timeout_ms: u64) -> Result<Option<crate::network::Response>> {
-    self.history_navigation("back", lifecycle, timeout_ms).await
+    self.history_navigation(&Back {}, lifecycle, timeout_ms).await
   }
 
   /// # Errors
@@ -336,7 +327,7 @@ impl WebDriverPage {
   /// `POST /session/{id}/forward` command fails, or when reading the document state for `lifecycle`
   /// fails or exceeds `timeout_ms`.
   pub async fn go_forward(&self, lifecycle: NavLifecycle, timeout_ms: u64) -> Result<Option<crate::network::Response>> {
-    self.history_navigation("forward", lifecycle, timeout_ms).await
+    self.history_navigation(&Forward {}, lifecycle, timeout_ms).await
   }
 
   /// # Errors
@@ -344,26 +335,8 @@ impl WebDriverPage {
   /// Returns an error when the `WebDriver` `GET /session/{id}/cookie` command fails, and
   /// `FerriError::Protocol` when the response is not an array of cookie objects.
   pub async fn get_cookies(&self) -> Result<Vec<crate::backend::CookieData>> {
-    let cookies = self.command(Command::get(&["cookie"])).await?;
-    let cookies = cookies
-      .as_array()
-      .ok_or_else(|| FerriError::protocol("get cookies", "expected an array"))?;
-    cookies
-      .iter()
-      .map(|cookie| {
-        let mut cookie = cookie.clone();
-        let object = cookie
-          .as_object_mut()
-          .ok_or_else(|| FerriError::protocol("get cookies", "expected a cookie object"))?;
-        let expiry = object.remove("expiry").unwrap_or_else(|| json!(-1));
-        object.insert("expires".into(), expiry);
-        // Ladybird names the attribute's absence.
-        if object.get("sameSite").and_then(serde_json::Value::as_str) == Some("Default") {
-          object.remove("sameSite");
-        }
-        serde_json::from_value(cookie).map_err(|error| FerriError::protocol("get cookies", error.to_string()))
-      })
-      .collect()
+    let cookies = self.send(&GetAllCookies {}).await?;
+    Ok(cookies.into_iter().map(cookie_data).collect())
   }
 
   /// # Errors
@@ -375,8 +348,7 @@ impl WebDriverPage {
     if super::capabilities::uses_xcuitest(&self.capabilities) {
       // Appium writes the cookie through the document, which drops one for
       // another host and reports success.
-      let host = self.execute_script("return location.hostname;", vec![]).await?;
-      let host = host.as_str().unwrap_or_default();
+      let host: String = self.ask("return location.hostname;", vec![]).await?;
       let domain = cookie.domain.trim_start_matches('.');
       let held = host.eq_ignore_ascii_case(domain)
         || host
@@ -392,19 +364,12 @@ impl WebDriverPage {
         )));
       }
     }
-    let mut value = serde_json::to_value(cookie)?;
-    let object = value
-      .as_object_mut()
-      .ok_or_else(|| FerriError::protocol("add cookie", "expected a cookie object"))?;
-    if let Some(expiry) = object.remove("expires")
-      && expiry.as_f64().is_some_and(|expiry| expiry >= 0.0)
-    {
-      object.insert("expiry".into(), expiry);
-    }
     self
-      .command(Command::post(&["cookie"], json!({"cookie":value})))
-      .await?;
-    Ok(())
+      .send(&AddCookie {
+        cookie: &cookie_of(cookie),
+      })
+      .await
+      .map(|_| ())
   }
 
   /// # Errors
@@ -430,14 +395,7 @@ impl WebDriverPage {
         ));
       }
     }
-    self
-      .command(Command {
-        method: reqwest::Method::DELETE,
-        path: vec!["cookie".into(), name.into()],
-        body: None,
-      })
-      .await?;
-    Ok(())
+    self.send(&DeleteCookie { name }).await.map(|_| ())
   }
 
   /// # Errors
@@ -451,6 +409,64 @@ impl WebDriverPage {
       ));
     }
     self.close().await
+  }
+}
+
+/// What a document tells of itself and the frames in it.
+#[derive(Deserialize)]
+struct FrameTold {
+  name: Option<String>,
+  url: String,
+  children: Vec<ElementReference>,
+}
+
+/// How far a document has come.
+#[derive(Debug, PartialEq, Deserialize)]
+struct DocumentTold {
+  name: Option<String>,
+  url: String,
+  state: String,
+}
+
+fn cookie_data(cookie: Cookie) -> crate::backend::CookieData {
+  crate::backend::CookieData {
+    name: cookie.name,
+    value: cookie.value,
+    domain: cookie.domain.unwrap_or_default(),
+    path: cookie.path.unwrap_or_else(|| "/".to_owned()),
+    secure: cookie.secure,
+    http_only: cookie.http_only,
+    expires: Some(cookie.expiry.and_then(|expiry| expiry.as_f64()).unwrap_or(-1.0)),
+    same_site: match cookie.same_site {
+      Some(cookies::SameSite::Strict) => Some(crate::backend::SameSite::Strict),
+      Some(cookies::SameSite::Lax) => Some(crate::backend::SameSite::Lax),
+      Some(cookies::SameSite::None) => Some(crate::backend::SameSite::None),
+      Some(cookies::SameSite::Unknown) | None => None,
+    },
+    url: None,
+    partition_key: None,
+  }
+}
+
+fn cookie_of(cookie: crate::backend::CookieData) -> Cookie {
+  let given = |text: String| Some(text).filter(|text| !text.is_empty());
+  Cookie {
+    name: cookie.name,
+    value: cookie.value,
+    path: given(cookie.path),
+    domain: given(cookie.domain),
+    secure: cookie.secure,
+    http_only: cookie.http_only,
+    // The standard has whole seconds.
+    expiry: cookie
+      .expires
+      .filter(|expires| *expires >= 0.0)
+      .map(|expires| crate::backend::common::f64_to_u64_saturating(expires).into()),
+    same_site: cookie.same_site.map(|same_site| match same_site {
+      crate::backend::SameSite::Strict => cookies::SameSite::Strict,
+      crate::backend::SameSite::Lax => cookies::SameSite::Lax,
+      crate::backend::SameSite::None => cookies::SameSite::None,
+    }),
   }
 }
 
@@ -534,8 +550,9 @@ mod tests {
   #[tokio::test]
   async fn navigation_metadata_retries_a_replaced_callback_realm() {
     let metadata = json!({"name":"","url":"https://example.com/restored","state":"complete"});
-    let (page, server) = callback_page(vec![missing_realm(), json!({"ok":true,"value":metadata})]).await;
-    assert_eq!(page.navigation_metadata(Some("load"), 1000).await.unwrap(), metadata);
+    let (page, server) = callback_page(vec![missing_realm(), json!({"ok":true,"value":metadata.clone()})]).await;
+    let reached = page.navigation_metadata(Some("load"), 1000).await.unwrap();
+    assert_eq!(reached, serde_json::from_value(metadata).unwrap());
     page.session.close().await.unwrap();
     assert_eq!(server.await.unwrap(), 2);
   }

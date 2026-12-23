@@ -1,3 +1,4 @@
+use ferridriver_webdriver_proto::element::{Clear, Click, ElementReference, SendKeys};
 use serde_json::{Value, json};
 
 use super::page::WebDriverPage;
@@ -5,7 +6,7 @@ use crate::error::{FerriError, Result};
 
 pub struct WebDriverElement {
   pub(crate) page: WebDriverPage,
-  pub(crate) id: String,
+  pub(crate) reference: ElementReference,
 }
 
 impl WebDriverElement {
@@ -17,24 +18,22 @@ impl WebDriverElement {
     if paths.is_empty() {
       self
         .page
-        .send_typed(&ferridriver_webdriver_proto::element::Clear { element_id: &self.id })
-        .await?;
-    } else {
-      let joined = paths.join("\n");
-      self
-        .page
-        .send_typed(&ferridriver_webdriver_proto::element::SendKeys {
-          element_id: &self.id,
-          text: &joined,
+        .send(&Clear {
+          element: &self.reference,
         })
         .await?;
+    } else {
+      self.type_str(&paths.join("\n")).await?;
     }
     Ok(())
   }
 
   #[must_use]
   pub fn new(page: WebDriverPage, id: String) -> Self {
-    Self { page, id }
+    Self {
+      page,
+      reference: id.into(),
+    }
   }
 
   /// # Errors
@@ -50,7 +49,9 @@ impl WebDriverElement {
     }
     self
       .page
-      .send_typed(&ferridriver_webdriver_proto::element::Click { element_id: &self.id })
+      .send(&Click {
+        element: &self.reference,
+      })
       .await?;
     Ok(())
   }
@@ -84,9 +85,10 @@ impl WebDriverElement {
   pub async fn type_str(&self, text: &str) -> Result<()> {
     self
       .page
-      .send_typed(&ferridriver_webdriver_proto::element::SendKeys {
-        element_id: &self.id,
+      .send(&SendKeys {
+        element: &self.reference,
         text,
+        value: None,
       })
       .await?;
     Ok(())
@@ -102,7 +104,7 @@ impl WebDriverElement {
       .page
       .execute_script(
         &format!("return ({function}).call(arguments[0], arguments[0]);"),
-        vec![json!({"element-6066-11e4-a52e-4f735466cecf":self.id})],
+        vec![json!(self.reference)],
       )
       .await?;
     Ok(Some(value))
@@ -125,16 +127,16 @@ impl WebDriverElement {
   }
 
   async fn center(&self) -> Result<(f64, f64)> {
-    let rect = self
+    #[derive(serde::Deserialize)]
+    struct Center {
+      x: f64,
+      y: f64,
+    }
+    let center = self
       .call_js_fn_value("el => {const r=el.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}}")
-      .await?
-      .ok_or_else(|| FerriError::protocol("WebDriver element rectangle", "missing rectangle"))?;
-    let x = rect["x"]
-      .as_f64()
-      .ok_or_else(|| FerriError::protocol("WebDriver element rectangle", "missing x"))?;
-    let y = rect["y"]
-      .as_f64()
-      .ok_or_else(|| FerriError::protocol("WebDriver element rectangle", "missing y"))?;
+      .await?;
+    let Center { x, y } = serde_json::from_value(center.unwrap_or_default())
+      .map_err(|error| FerriError::protocol("WebDriver element rectangle", error.to_string()))?;
     Ok((x, y))
   }
 }

@@ -1,6 +1,13 @@
 use std::sync::Arc;
 
-use reqwest::{Method, Url};
+use ferridriver_webdriver_proto::element::ElementReference;
+use ferridriver_webdriver_proto::session::{Capabilities, NewSession, NewSessionResponse, SetTimeouts, SwitchContext};
+use ferridriver_webdriver_proto::window::{SwitchToFrame, SwitchToWindow};
+use ferridriver_webdriver_proto::{Command, ErrorResponse, HttpMethod};
+use reqwest::{Method, StatusCode, Url};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use crate::error::{FerriError, Result};
@@ -60,45 +67,24 @@ impl ferridriver_driver::allocation_resource::AllocationResource for WebDriverSe
   }
 }
 
-/// The capabilities of a `POST /session`: what the session must have,
-/// and alternatives tried in order, each merged with it, for what it
-/// should have if the browser can give it.
-#[derive(Debug, Clone)]
-pub struct CapabilityRequest {
-  pub always_match: Value,
-  pub first_match: Vec<Value>,
-}
-
-impl From<Value> for CapabilityRequest {
-  fn from(always_match: Value) -> Self {
-    Self {
-      always_match,
-      first_match: Vec::new(),
-    }
+/// What a session is asked for: just `always_match`.
+pub(crate) fn requiring(always_match: Value) -> Capabilities {
+  Capabilities {
+    always_match,
+    first_match: Vec::new(),
   }
 }
 
-impl CapabilityRequest {
-  /// Ask for `acceptInsecureCerts` without requiring it, unless the
-  /// caller already decided either way. A browser that cannot accept
-  /// insecure certificates refuses a session that requires it.
-  #[must_use]
-  pub fn preferring_insecure_certs(always_match: Value) -> Self {
-    if always_match.get("acceptInsecureCerts").is_some() {
-      return always_match.into();
-    }
-    Self {
-      always_match,
-      first_match: vec![json!({"acceptInsecureCerts": true}), json!({})],
-    }
+/// Ask for `acceptInsecureCerts` without requiring it, unless the
+/// caller already decided either way. A browser that cannot accept
+/// insecure certificates refuses a session that requires it.
+pub(crate) fn preferring_insecure_certs(always_match: Value) -> Capabilities {
+  if always_match.get("acceptInsecureCerts").is_some() {
+    return requiring(always_match);
   }
-
-  fn payload(&self) -> Value {
-    if self.first_match.is_empty() {
-      json!({"capabilities": {"alwaysMatch": self.always_match}})
-    } else {
-      json!({"capabilities": {"alwaysMatch": self.always_match, "firstMatch": self.first_match}})
-    }
+  Capabilities {
+    always_match,
+    first_match: vec![json!({"acceptInsecureCerts": true}), json!({})],
   }
 }
 
@@ -112,60 +98,63 @@ pub struct CreatedSession {
 pub struct Target {
   pub appium_context: Option<String>,
   pub window: Option<String>,
-  pub frames: Vec<Value>,
+  /// The frame elements on the way to the document, each in the one
+  /// before it.
+  pub frames: Vec<ElementReference>,
 }
 
-pub struct Command {
-  pub method: Method,
-  pub path: Vec<String>,
-  pub body: Option<Value>,
+/// A command ready to go: one of a sequence of different ones.
+pub struct Request {
+  method: Method,
+  path: Vec<String>,
+  body: Option<Box<RawValue>>,
+  runs_script: bool,
+  timeouts: Option<SetTimeouts>,
 }
 
-impl Command {
-  fn script_timeout(&self) -> Option<&Value> {
-    if self.method != Method::POST || self.path != ["timeouts"] {
-      return None;
-    }
-    self.body.as_ref()?.get("script")
+impl Request {
+  /// # Errors
+  ///
+  /// When the command cannot be written as JSON.
+  pub fn new<C: Command>(command: &C) -> Result<Self> {
+    let (method, has_body) = match C::HTTP_METHOD {
+      HttpMethod::Get => (Method::GET, false),
+      HttpMethod::Post => (Method::POST, true),
+      HttpMethod::Delete => (Method::DELETE, false),
+    };
+    Ok(Self {
+      method,
+      path: command.path(),
+      body: has_body.then(|| serde_json::value::to_raw_value(command)).transpose()?,
+      runs_script: C::RUNS_SCRIPT,
+      timeouts: command.timeouts(),
+    })
   }
 
-  #[must_use]
-  pub fn get(path: &[&str]) -> Self {
-    Self {
-      method: Method::GET,
-      path: path.iter().map(|s| (*s).to_owned()).collect(),
-      body: None,
-    }
+  fn name(&self) -> String {
+    format!("WebDriver {} /{}", self.method, self.path.join("/"))
   }
 
-  #[must_use]
-  pub fn post(path: &[&str], body: Value) -> Self {
-    Self {
-      method: Method::POST,
-      path: path.iter().map(|s| (*s).to_owned()).collect(),
-      body: Some(body),
-    }
+  fn sets_script_timeout(&self) -> bool {
+    self.timeouts.is_some_and(|timeouts| timeouts.script.is_some())
   }
+}
 
-  /// Lower a strongly typed [`ferridriver_webdriver_proto::Command`] into a wire command.
+/// What a command came to, as the driver wrote it.
+#[derive(Debug)]
+pub struct Answer {
+  name: String,
+  value: Box<RawValue>,
+}
+
+impl Answer {
+  /// The answer by its type.
   ///
   /// # Errors
   ///
-  /// Returns an error if the command body fails to serialize to JSON.
-  pub fn from_typed<C: ferridriver_webdriver_proto::Command>(cmd: &C) -> Result<Self> {
-    let method = match C::HTTP_METHOD {
-      ferridriver_webdriver_proto::HttpMethod::Get => Method::GET,
-      ferridriver_webdriver_proto::HttpMethod::Post => Method::POST,
-      ferridriver_webdriver_proto::HttpMethod::Delete => Method::DELETE,
-    };
-    let body = cmd
-      .body()
-      .map_err(|error| FerriError::protocol("WebDriver serialize", error.to_string()))?;
-    Ok(Self {
-      method,
-      path: cmd.path(),
-      body,
-    })
+  /// `FerriError::Protocol` when it does not say what the protocol has it say.
+  pub fn read<T: DeserializeOwned>(&self) -> Result<T> {
+    serde_json::from_str(self.value.get()).map_err(|error| FerriError::protocol(&*self.name, error.to_string()))
   }
 }
 
@@ -197,13 +186,14 @@ impl WebDriverSession {
   pub async fn create(
     client: reqwest::Client,
     url: Url,
-    capabilities: impl Into<CapabilityRequest>,
+    capabilities: Capabilities,
     timeout_ms: u64,
     headers: Option<&rustc_hash::FxHashMap<String, String>>,
   ) -> Result<CreatedSession> {
-    let capabilities = capabilities.into();
     let secrets = connection_secrets(&url, &capabilities.always_match, headers);
-    let mut request = client.post(url.clone()).json(&capabilities.payload());
+    let mut request = client.post(url.clone()).json(&NewSession {
+      capabilities: &capabilities,
+    });
     if timeout_ms != 0 {
       request = request.timeout(std::time::Duration::from_millis(timeout_ms));
     }
@@ -212,27 +202,21 @@ impl WebDriverSession {
       .await
       .map_err(|error| request_error(error, "creating WebDriver session", timeout_ms))?;
     let status = response.status();
-    let mut payload = response
-      .json::<Value>()
+    let payload = response
+      .bytes()
       .await
       .map_err(|error| request_error(error, "reading WebDriver session response", timeout_ms))?;
-    if !status.is_success()
-      && let Some(message) = payload.pointer_mut("/value/message")
-    {
-      secrets.redact_json(message);
-    }
-    let value = decode_response(status, payload, "WebDriver /session", timeout_ms)?;
-    let id = value
-      .get("sessionId")
-      .and_then(Value::as_str)
+    let answer = decode_response(status, &payload, &secrets, "WebDriver /session", timeout_ms)?;
+    let created: NewSessionResponse = answer.read()?;
+    let id = created
+      .session_id
       .filter(|id| !id.is_empty())
-      .ok_or_else(|| FerriError::protocol("WebDriver /session", "response omitted sessionId"))?
-      .to_owned();
+      .ok_or_else(|| FerriError::protocol("WebDriver /session", "response omitted sessionId"))?;
     let mut session = Self::new(client, url, &id)?;
     session.secrets = secrets;
     let session = Arc::new(session);
     crate::state::allocation::retain_resource(&session);
-    let Some(capabilities) = value.get("capabilities").filter(|value| value.is_object()).cloned() else {
+    let Some(capabilities) = created.capabilities else {
       let error = FerriError::protocol("WebDriver /session", "response omitted capabilities");
       if let Err(cleanup) = session.close().await {
         return Err(FerriError::backend(format!("{error}; cleanup failed: {cleanup}")));
@@ -242,7 +226,7 @@ impl WebDriverSession {
     Ok(CreatedSession {
       session,
       id,
-      capabilities,
+      capabilities: Value::Object(capabilities),
     })
   }
 
@@ -267,13 +251,20 @@ impl WebDriverSession {
     })
   }
 
-  pub fn execute(
+  /// Carry out one command in `target`.
+  ///
+  /// # Errors
+  ///
+  /// As [`Self::execute_sequence`], and `FerriError::Protocol` when the answer is not what the
+  /// protocol has.
+  pub fn execute<C: Command>(
     self: &Arc<Self>,
     target: Target,
-    command: Command,
+    command: &C,
     timeout_ms: u64,
-  ) -> impl std::future::Future<Output = Result<Value>> {
-    self.execute_sequence(target, vec![command], timeout_ms)
+  ) -> impl std::future::Future<Output = Result<C::Response>> {
+    let request = Request::new(command);
+    async move { self.execute_sequence(target, vec![request?], timeout_ms).await?.read() }
   }
 
   /// # Errors
@@ -285,9 +276,9 @@ impl WebDriverSession {
   pub async fn execute_sequence(
     self: &Arc<Self>,
     target: Target,
-    mut commands: Vec<Command>,
+    mut commands: Vec<Request>,
     timeout_ms: u64,
-  ) -> Result<Value> {
+  ) -> Result<Answer> {
     if commands.is_empty() {
       return Err(FerriError::invalid_argument(
         "commands",
@@ -300,7 +291,7 @@ impl WebDriverSession {
     let budget = OperationBudget::current(timeout_ms)?;
     let timeout_ms = budget.timeout_ms();
     let (caller_alive, caller_cancelled) = tokio::sync::oneshot::channel::<()>();
-    let (reply, replied) = tokio::sync::oneshot::channel::<Result<Value>>();
+    let (reply, replied) = tokio::sync::oneshot::channel::<Result<Answer>>();
     // The remote command can continue after its caller is cancelled. Keep the
     // selection lock until its response so another target cannot overtake it.
     tokio::spawn(budget.scope(async move {
@@ -318,47 +309,41 @@ impl WebDriverSession {
         let _selection = session.lock_selection(caller_cancelled, budget).await?;
         if !explicit_budget
           && session.script_timeout_scoped.load(std::sync::atomic::Ordering::Relaxed)
-          && commands
-            .iter()
-            .any(|command| command.path == ["execute", "sync"] || command.path == ["execute", "async"])
-          && !commands.iter().any(|command| command.script_timeout().is_some())
+          && commands.iter().any(|command| command.runs_script)
+          && !commands.iter().any(Request::sets_script_timeout)
         {
-          commands.insert(
-            0,
-            Command::post(
-              &["timeouts"],
-              json!({"script": if timeout_ms == 0 { Value::Null } else { json!(timeout_ms) }}),
-            ),
-          );
+          commands.insert(0, Request::new(&SetTimeouts::script(timeout_ms))?);
         }
         let operation = async {
           session.select(&target, timeout_ms).await?;
-          let mut result = Value::Null;
+          let mut result = None;
           for mut command in commands {
             if let Some(admission) = admission {
               admission
                 .remaining_ms()
                 .map_err(|error| error.error("dispatching WebDriver command"))?;
             }
-            let sets_script_timeout = command.script_timeout().is_some();
+            let sets_script_timeout = command.sets_script_timeout();
             if explicit_budget
               && sets_script_timeout
-              && let Some(script) = command.body.as_mut().and_then(|body| body.get_mut("script"))
+              && let Some(timeouts) = command.timeouts
             {
-              *script = json!(
-                budget
-                  .remaining_ms()
-                  .map_err(|error| error.error("setting WebDriver script timeout"))?
-              );
+              let remaining = budget
+                .remaining_ms()
+                .map_err(|error| error.error("setting WebDriver script timeout"))?;
+              command = Request::new(&SetTimeouts {
+                script: Some(remaining),
+                ..timeouts
+              })?;
             }
-            result = session.request(command, timeout_ms).await?;
+            result = Some(session.request(command, timeout_ms).await?);
             if sets_script_timeout {
               session
                 .script_timeout_scoped
                 .store(explicit_budget, std::sync::atomic::Ordering::Relaxed);
             }
           }
-          Ok(result)
+          result.ok_or_else(|| FerriError::invalid_argument("commands", "expected at least one command"))
         };
         let mut operation = std::pin::pin!(operation);
         match budget.wait(operation.as_mut()).await {
@@ -416,59 +401,45 @@ impl WebDriverSession {
   }
 
   async fn select(&self, target: &Target, timeout_ms: u64) -> Result<()> {
-    if let Some(context) = &target.appium_context {
-      self
-        .request(
-          Command::from_typed(&ferridriver_webdriver_proto::session::SwitchContext { name: context })?,
-          timeout_ms,
-        )
-        .await?;
+    if let Some(name) = &target.appium_context {
+      self.request(Request::new(&SwitchContext { name })?, timeout_ms).await?;
     }
-    if let Some(window) = &target.window {
+    if let Some(handle) = &target.window {
       self
-        .request(
-          Command::from_typed(&ferridriver_webdriver_proto::window::SwitchToWindow { handle: window })?,
-          timeout_ms,
-        )
+        .request(Request::new(&SwitchToWindow { handle })?, timeout_ms)
         .await?;
       *self
         .selected_window
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(window.clone());
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle.clone());
       self
-        .request(
-          Command::from_typed(&ferridriver_webdriver_proto::window::SwitchToFrame { id: Value::Null })?,
-          timeout_ms,
-        )
+        .request(Request::new(&SwitchToFrame { id: None })?, timeout_ms)
         .await?;
     }
     for frame in &target.frames {
       self
-        .request(
-          Command::from_typed(&ferridriver_webdriver_proto::window::SwitchToFrame { id: frame.clone() })?,
-          timeout_ms,
-        )
+        .request(Request::new(&SwitchToFrame { id: Some(frame) })?, timeout_ms)
         .await?;
     }
     Ok(())
   }
 
-  async fn request(&self, command: Command, timeout_ms: u64) -> Result<Value> {
+  /// Carry out one command, and read its answer.
+  async fn ask<C: Command>(&self, command: &C, timeout_ms: u64) -> Result<C::Response> {
+    self.request(Request::new(command)?, timeout_ms).await?.read()
+  }
+
+  async fn request(&self, command: Request, timeout_ms: u64) -> Result<Answer> {
     let mut url = self.url.clone();
     url
       .path_segments_mut()
       .map_err(|()| FerriError::invalid_argument("endpoint", "WebDriver endpoint cannot hold path segments"))?
       .extend(&command.path);
-    let method = format!("WebDriver {} /{}", command.method, command.path.join("/"));
-    let unlimited_script = command.script_timeout() == Some(&Value::Null)
-      && command
-        .body
-        .as_ref()
-        .and_then(Value::as_object)
-        .is_some_and(|body| body.len() == 1);
+    let method = command.name();
+    let unlimited_script = command.timeouts == Some(SetTimeouts::script(0));
     let mut request = self.client.as_client().request(command.method, url);
     if let Some(body) = command.body {
-      tracing::trace!(target: "ferridriver::webdriver::wire", "> {method} {}", self.wire_excerpt(&body));
+      tracing::trace!(target: "ferridriver::webdriver::wire", "> {method} {}", self.wire_excerpt(body.get()));
       request = request.json(&body);
     } else {
       tracing::trace!(target: "ferridriver::webdriver::wire", "> {method}");
@@ -478,22 +449,18 @@ impl WebDriverSession {
         .remaining_ms()
         .map_err(|error| error.error(format!("dispatching {method}")))?;
     }
-    let response = request.send().await.map_err(|error| {
+    let lost = |error| {
       self.uncertain.store(true, std::sync::atomic::Ordering::Release);
       request_error(error, &method, timeout_ms)
-    })?;
+    };
+    let response = request.send().await.map_err(lost)?;
     let status = response.status();
-    let mut payload = response.json::<Value>().await.map_err(|error| {
+    let payload = response.bytes().await.map_err(lost)?;
+    tracing::trace!(target: "ferridriver::webdriver::wire", "< {method} {status} {}", self.wire_excerpt(&String::from_utf8_lossy(&payload)));
+    if serde_json::from_slice::<serde::de::IgnoredAny>(&payload).is_err() {
       self.uncertain.store(true, std::sync::atomic::Ordering::Release);
-      request_error(error, &method, timeout_ms)
-    })?;
-    if !status.is_success()
-      && let Some(message) = payload.pointer_mut("/value/message")
-    {
-      self.secrets.redact_json(message);
     }
-    tracing::trace!(target: "ferridriver::webdriver::wire", "< {method} {status} {}", self.wire_excerpt(&payload));
-    match decode_response(status, payload, &method, timeout_ms) {
+    match decode_response(status, &payload, &self.secrets, &method, timeout_ms) {
       Err(error @ (FerriError::InvalidArgument { .. } | FerriError::Unsupported(_))) if unlimited_script => Err(
         FerriError::unsupported(format!("WebDriver provider rejects unlimited script timeouts: {error}")),
       ),
@@ -501,9 +468,8 @@ impl WebDriverSession {
     }
   }
 
-  fn wire_excerpt(&self, value: &Value) -> String {
-    let text = value.to_string();
-    let text = self.secrets.redact(&text);
+  fn wire_excerpt(&self, text: &str) -> String {
+    let text = self.secrets.redact(text);
     match text.char_indices().nth(600).and_then(|(end, _)| text.get(..end)) {
       Some(excerpt) => format!("{excerpt}..."),
       None => text.into_owned(),
@@ -588,36 +554,56 @@ fn request_error(error: reqwest::Error, method: &str, timeout_ms: u64) -> FerriE
   }
 }
 
-fn decode_response(status: reqwest::StatusCode, mut payload: Value, method: &str, timeout_ms: u64) -> Result<Value> {
+/// What an HTTP answer says, or the error it tells of, `secrets` left out of
+/// its words.
+fn decode_response(
+  status: StatusCode,
+  payload: &[u8],
+  secrets: &crate::response::Secrets,
+  method: &str,
+  timeout_ms: u64,
+) -> Result<Answer> {
+  #[derive(Deserialize)]
+  struct Payload {
+    #[serde(default, deserialize_with = "told")]
+    value: Option<Box<RawValue>>,
+  }
+  // `null` is a value too.
+  fn told<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Option<Box<RawValue>>, D::Error> {
+    Deserialize::deserialize(deserializer).map(Some)
+  }
+  let payload: Payload = serde_json::from_slice(payload)
+    .map_err(|error| FerriError::backend(format!("{method}: the server's answer ({status}) is not JSON: {error}")))?;
   let value = payload
-    .get_mut("value")
-    .ok_or_else(|| FerriError::protocol(method, "response omitted value"))?
-    .take();
-  if !status.is_success()
-    && let Some(code) = value.get("error").and_then(Value::as_str)
-  {
-    let message = value
-      .get("message")
-      .and_then(Value::as_str)
-      .filter(|message| !message.is_empty());
-    let detail = message.map_or_else(|| code.to_owned(), |message| format!("{code}: {message}"));
-    return Err(match code {
-      "invalid session id" | "no such window" => FerriError::target_closed(Some(detail)),
-      "timeout" | "script timeout" => FerriError::timeout(format!("{method}: {detail}"), timeout_ms),
-      "javascript error" => FerriError::evaluation(detail),
-      "invalid argument" => FerriError::invalid_argument(method, detail),
-      "unknown command" | "unknown method" | "unsupported operation"
-        if matches!(status.as_u16(), 404 | 405 | 500 | 501) =>
-      {
-        FerriError::unsupported(format!("{method}: {detail}"))
-      },
-      _ => FerriError::protocol(method, format!("server returned {status}, error {detail}")),
+    .value
+    .ok_or_else(|| FerriError::protocol(method, "response omitted value"))?;
+  if status.is_success() {
+    return Ok(Answer {
+      name: method.to_owned(),
+      value,
     });
   }
-  if !status.is_success() {
+  let ErrorResponse { error: code, message } = serde_json::from_str(value.get()).unwrap_or_default();
+  if code.is_empty() {
     return Err(FerriError::protocol(method, format!("server returned {status}")));
   }
-  Ok(value)
+  let detail = if message.is_empty() {
+    code.clone()
+  } else {
+    format!("{code}: {}", secrets.redact(&message))
+  };
+  Err(match code.as_str() {
+    "invalid session id" | "no such window" => FerriError::target_closed(Some(detail)),
+    "timeout" | "script timeout" => FerriError::timeout(format!("{method}: {detail}"), timeout_ms),
+    "javascript error" => FerriError::evaluation(detail),
+    "invalid argument" => FerriError::invalid_argument(method, detail),
+    "unknown command" | "unknown method" | "unsupported operation"
+      if matches!(status.as_u16(), 404 | 405 | 500 | 501) =>
+    {
+      FerriError::unsupported(format!("{method}: {detail}"))
+    },
+    _ => FerriError::protocol(method, format!("server returned {status}, error {detail}")),
+  })
 }
 
 async fn delete_session(client: &reqwest::Client, url: Url, secrets: &crate::response::Secrets) -> Result<()> {
@@ -631,23 +617,34 @@ async fn delete_session(client: &reqwest::Client, url: Url, secrets: &crate::res
   if status.is_success() {
     return Ok(());
   }
-  let mut payload = response
-    .json::<Value>()
+  let payload = response
+    .bytes()
     .await
     .map_err(|error| request_error(error, "WebDriver session deletion", 5000))?;
-  if payload.pointer("/value/error").and_then(Value::as_str) == Some("invalid session id") {
-    return Ok(());
+  match decode_response(status, &payload, secrets, "WebDriver DELETE /session", 5000) {
+    Err(FerriError::TargetClosed { .. }) => Ok(()),
+    result => result.map(|_| ()),
   }
-  if let Some(message) = payload.pointer_mut("/value/message") {
-    secrets.redact_json(message);
-  }
-  decode_response(status, payload, "WebDriver DELETE /session", 5000).map(|_| ())
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
   use super::*;
+  use ferridriver_webdriver_proto::document::ExecuteSync;
+  use ferridriver_webdriver_proto::navigation::GetTitle;
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  fn decode_response(status: StatusCode, payload: &Value, method: &str, timeout_ms: u64) -> Result<Value> {
+    let payload = payload.to_string();
+    super::decode_response(
+      status,
+      payload.as_bytes(),
+      &crate::response::Secrets::default(),
+      method,
+      timeout_ms,
+    )?
+    .read()
+  }
 
   #[tokio::test]
   async fn malformed_capabilities_release_the_created_session() {
@@ -674,7 +671,13 @@ pub(crate) mod tests {
         socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
       }
     });
-    let create = WebDriverSession::create(reqwest::Client::new(), url, json!({"browserName":"safari"}), 1000, None);
+    let create = WebDriverSession::create(
+      reqwest::Client::new(),
+      url,
+      requiring(json!({"browserName":"safari"})),
+      1000,
+      None,
+    );
     tokio::pin!(create);
     tokio::select! {
       biased;
@@ -695,7 +698,7 @@ pub(crate) mod tests {
   fn script_results_with_error_fields_are_values() {
     let value = json!({"error":"application-level error", "message":"preserve me"});
     assert_eq!(
-      decode_response(reqwest::StatusCode::OK, json!({"value":value}), "execute", 1000).unwrap(),
+      decode_response(reqwest::StatusCode::OK, &json!({"value":value}), "execute", 1000).unwrap(),
       value
     );
   }
@@ -708,7 +711,7 @@ pub(crate) mod tests {
     ] {
       let result = decode_response(
         reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-        json!({"value":{"error":code}}),
+        &json!({"value":{"error":code}}),
         "execute",
         1000,
       );
@@ -717,17 +720,17 @@ pub(crate) mod tests {
     assert!(matches!(
       decode_response(
         reqwest::StatusCode::NOT_FOUND,
-        json!({"value":{"error":"unknown command"}}),
+        &json!({"value":{"error":"unknown command"}}),
         "execute",
         1000
       ),
       Err(FerriError::Unsupported(_))
     ));
-    assert!(decode_response(reqwest::StatusCode::OK, json!({}), "execute", 1000).is_err());
+    assert!(decode_response(reqwest::StatusCode::OK, &json!({}), "execute", 1000).is_err());
     assert!(matches!(
       decode_response(
         reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-        json!({"value":{"error":"javascript error","message":"script threw"}}),
+        &json!({"value":{"error":"javascript error","message":"script threw"}}),
         "execute",
         1000
       ),
@@ -736,7 +739,7 @@ pub(crate) mod tests {
     assert!(matches!(
       decode_response(
         reqwest::StatusCode::BAD_REQUEST,
-        json!({"value":{"error":"invalid argument","message":"invalid action"}}),
+        &json!({"value":{"error":"invalid argument","message":"invalid action"}}),
         "actions",
         1000
       ),
@@ -748,7 +751,7 @@ pub(crate) mod tests {
   fn appium_unimplemented_commands_preserve_the_operation_and_reason() {
     let error = decode_response(
       reqwest::StatusCode::METHOD_NOT_ALLOWED,
-      json!({"value":{"error":"unknown method","message":"Method has not yet been implemented"}}),
+      &json!({"value":{"error":"unknown method","message":"Method has not yet been implemented"}}),
       "POST window/new",
       1000,
     )
@@ -762,7 +765,7 @@ pub(crate) mod tests {
     for status in [401, 403, 429, 503] {
       let error = decode_response(
         reqwest::StatusCode::from_u16(status).unwrap(),
-        json!({"value":{"error":"unsupported operation","message":"provider rejected request"}}),
+        &json!({"value":{"error":"unsupported operation","message":"provider rejected request"}}),
         "execute",
         1000,
       )
@@ -786,7 +789,7 @@ pub(crate) mod tests {
     secrets.redact_json(&mut message);
     let error = decode_response(
       reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-      json!({"value":{"error":"session not created", "message":message}}),
+      &json!({"value":{"error":"session not created", "message":message}}),
       "session",
       1000,
     )
@@ -858,11 +861,7 @@ pub(crate) mod tests {
       assert_eq!(body["script"], 30_000);
       assert!(received.recv().await.unwrap().0.contains("/execute/sync"));
       session
-        .execute(
-          Target::default(),
-          Command::post(&["timeouts"], json!({"script":7000})),
-          30_000,
-        )
+        .execute(Target::default(), &SetTimeouts::script(7000), 30_000)
         .await
         .unwrap();
       assert_eq!(received.recv().await.unwrap().1["script"], 7000);
@@ -928,7 +927,7 @@ pub(crate) mod tests {
     assert!(command.await.is_err());
     release.send(()).unwrap();
     session
-      .execute(Target::default(), Command::get(&["title"]), 1000)
+      .execute_sequence(Target::default(), vec![Request::new(&GetTitle {}).unwrap()], 1000)
       .await
       .unwrap();
     session.close().await.unwrap();
@@ -1129,20 +1128,15 @@ pub(crate) mod tests {
     let result = session
       .execute(
         Target::default(),
-        Command::post(
-          &["execute", "sync"],
-          json!({
-            "script":"return 1", "args":[]
-          }),
-        ),
+        &ExecuteSync {
+          script: "return 1",
+          args: &[],
+        },
         1000,
       )
       .await;
     assert!(matches!(result, Err(FerriError::Timeout { .. })));
-    let value = session
-      .execute(Target::default(), Command::get(&["title"]), 1000)
-      .await
-      .unwrap();
+    let value = session.execute(Target::default(), &GetTitle {}, 1000).await.unwrap();
     assert_eq!(value, "recovered");
     session.close().await.unwrap();
     server.await.unwrap();
@@ -1170,10 +1164,10 @@ pub(crate) mod tests {
       operation
         .execute(
           Target::default(),
-          Command::post(
-            &["execute", "sync"],
-            json!({"script":"return new Promise(() => {})", "args":[]}),
-          ),
+          &ExecuteSync {
+            script: "return new Promise(() => {})",
+            args: &[],
+          },
           0,
         )
         .await
@@ -1215,10 +1209,13 @@ pub(crate) mod tests {
       answer(&mut second, "\"second\"").await;
     });
     let session = Arc::new(WebDriverSession::new(reqwest::Client::new(), url, "drain-session").unwrap());
-    let command = || Command::post(&["execute", "sync"], json!({"script":"return 1", "args":[]}));
+    let command = ExecuteSync {
+      script: "return 1",
+      args: &[],
+    };
     let timed_out = tokio::time::timeout(
       std::time::Duration::from_secs(1),
-      session.execute(Target::default(), command(), 50),
+      session.execute(Target::default(), &command, 50),
     )
     .await
     .expect("the caller is answered at its deadline, not when the command returns")
@@ -1226,7 +1223,7 @@ pub(crate) mod tests {
     assert_eq!(timed_out.name(), "TimeoutError", "{timed_out}");
     release_tx.send(()).unwrap();
     assert_eq!(
-      session.execute(Target::default(), command(), 5000).await.unwrap(),
+      session.execute(Target::default(), &command, 5000).await.unwrap(),
       json!("second")
     );
     server.await.unwrap();
@@ -1266,12 +1263,12 @@ pub(crate) mod tests {
     let first = Arc::clone(&session);
     let task = tokio::spawn(async move {
       first
-        .execute(
+        .execute_sequence(
           Target {
             window: Some("first".into()),
             ..Target::default()
           },
-          Command::get(&["title"]),
+          vec![Request::new(&GetTitle {}).unwrap()],
           3000,
         )
         .await
@@ -1284,12 +1281,12 @@ pub(crate) mod tests {
     let second = Arc::clone(&session);
     let task = tokio::spawn(async move {
       second
-        .execute(
+        .execute_sequence(
           Target {
             window: Some("second".into()),
             ..Target::default()
           },
-          Command::get(&["title"]),
+          vec![Request::new(&GetTitle {}).unwrap()],
           3000,
         )
         .await

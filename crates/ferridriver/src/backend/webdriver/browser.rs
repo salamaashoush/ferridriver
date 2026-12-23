@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
+use ferridriver_webdriver_proto::document::ExecuteSync;
+use ferridriver_webdriver_proto::window::{GetWindowHandles, NewWindow, WindowType};
 use serde_json::{Value, json};
 
 use super::page::WebDriverPage;
-use super::session::{Command, Target, WebDriverSession};
+use super::session::{Target, WebDriverSession, requiring};
 use crate::backend::process::ChildGroup;
 use crate::error::{FerriError, Result};
 
@@ -109,8 +111,14 @@ impl WebDriverBrowser {
       requested.extend(extra.iter().map(|(key, value)| (key.clone(), value.clone())));
     }
     let client = super::http_client(headers)?;
-    let created =
-      WebDriverSession::create(client, super::session_url(endpoint)?, requested, timeout_ms, headers).await?;
+    let created = WebDriverSession::create(
+      client,
+      super::session_url(endpoint)?,
+      requiring(requested),
+      timeout_ms,
+      headers,
+    )
+    .await?;
     let owner = Arc::clone(&created.session);
     match Self::from_created(created, deadline, timeout_ms).await {
       Ok(browser) => Ok(browser),
@@ -241,18 +249,17 @@ impl WebDriverBrowser {
       .map(|page| (*page.target).clone())
       .ok_or_else(|| FerriError::target_closed(Some("WebDriver session has no open windows".into())))?;
     let mut windows = self.windows.lock().await;
-    let result = self
+    let opened = self
       .session
       .execute(
         target,
-        Command::post(&["window", "new"], json!({"type":"tab"})),
+        &NewWindow {
+          r#type: WindowType::Tab,
+        },
         self.timeout_ms,
       )
       .await?;
-    let handle = result
-      .get("handle")
-      .and_then(Value::as_str)
-      .ok_or_else(|| FerriError::protocol("WebDriver new window", "response omitted handle"))?;
+    let handle = &*opened.handle;
     let page = window_page(&self.session, &self.capabilities, self.timeout_ms, handle);
     windows.pages.insert(handle.to_owned(), page.clone());
     let prepared = async {
@@ -338,29 +345,19 @@ async fn list_windows(
   let mut windows = windows.lock().await;
   let opener = session.selected_window();
   let handles = session
-    .execute(Target::default(), Command::get(&["window", "handles"]), timeout_ms)
+    .execute(Target::default(), &GetWindowHandles {}, timeout_ms)
     .await?;
-  let handles = handles
-    .as_array()
-    .ok_or_else(|| FerriError::protocol("WebDriver window handles", "expected an array"))?
-    .iter()
-    .map(|handle| {
-      handle
-        .as_str()
-        .ok_or_else(|| FerriError::protocol("WebDriver window handles", "expected a string handle"))
-    })
-    .collect::<Result<Vec<_>>>()?;
   windows.pages.retain(|handle, page| {
-    if handles.contains(&handle.as_str()) {
+    if handles.contains(handle) {
       return true;
     }
     page.dispose_local();
     false
   });
-  windows.announced.retain(|handle| handles.contains(&handle.as_str()));
+  windows.announced.retain(|handle| handles.contains(handle));
   let opened_here = std::mem::replace(&mut windows.listed, true);
   let mut listed = Vec::with_capacity(handles.len());
-  for handle in handles {
+  for handle in &handles {
     if let Some(page) = windows.pages.get(handle) {
       if !windows.announced.contains(handle) {
         listed.push(page.clone());
@@ -431,10 +428,10 @@ async fn browser_version(created: &super::session::CreatedSession, name: &str, t
       .session
       .execute(
         Target::default(),
-        Command::post(
-          &["execute", "sync"],
-          json!({"script":"return navigator.userAgent;", "args":[]}),
-        ),
+        &ExecuteSync {
+          script: "return navigator.userAgent;",
+          args: &[],
+        },
         timeout_ms,
       )
       .await?;
@@ -886,11 +883,15 @@ mod tests {
       .unwrap();
     let result = browser
       .session
-      .execute(Target::default(), Command::get(&["title"]), 1000)
+      .execute_sequence(
+        Target::default(),
+        vec![super::super::session::Request::new(&ferridriver_webdriver_proto::navigation::GetTitle {}).unwrap()],
+        1000,
+      )
       .await;
     browser.close().await.unwrap();
     server.await.unwrap();
-    assert_eq!(result.unwrap(), json!("completed"));
+    assert_eq!(result.unwrap().read::<String>().unwrap(), "completed");
   }
 
   #[tokio::test]

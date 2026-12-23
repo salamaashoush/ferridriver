@@ -301,10 +301,16 @@ mod tests {
     let (allocation, completion) = Allocation::new();
     allocation_resource::scope(Arc::clone(&allocation.partial), async {
       retain_resource(&Arc::new(DriverResource(Arc::clone(&driver))));
-      let error = WebDriverSession::create(reqwest::Client::new(), endpoint.parse().unwrap(), json!({}), 1000, None)
-        .await
-        .err()
-        .unwrap();
+      let error = WebDriverSession::create(
+        reqwest::Client::new(),
+        endpoint.parse().unwrap(),
+        crate::backend::webdriver::session::requiring(json!({})),
+        1000,
+        None,
+      )
+      .await
+      .err()
+      .unwrap();
       assert!(error.to_string().contains("cleanup failed"), "{error}");
       assert!(has_pending_sessions());
     })

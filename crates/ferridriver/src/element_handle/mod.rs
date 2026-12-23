@@ -657,7 +657,7 @@ impl ElementHandle {
       return Ok(
         element
           .page
-          .content_frame_id(&element.id)
+          .content_frame_id(&element.reference.id)
           .await?
           .map(|frame_id| crate::frame::Frame::new(std::sync::Arc::clone(self.page()), std::sync::Arc::from(frame_id))),
       );

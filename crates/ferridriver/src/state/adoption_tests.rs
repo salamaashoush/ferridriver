@@ -318,7 +318,7 @@ async fn adoption_failure_retains_the_same_owner_when_deletion_fails() {
     .await
     .unwrap_err()
     .to_string();
-  assert!(error.contains("expected an array"), "{error}");
+  assert!(error.contains("WebDriver GET /window/handles"), "{error}");
   assert!(error.contains("provider cleanup unavailable"), "{error}");
   assert_eq!(state.pending_cleanup.len(), 1);
   assert!(state.instances.is_empty());

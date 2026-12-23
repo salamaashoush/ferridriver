@@ -1,4 +1,4 @@
-//! W3C `WebDriver` navigation and document-identity endpoints.
+//! Where a page is, and moving it.
 
 use serde::Serialize;
 
@@ -19,7 +19,7 @@ impl Command for NavigateTo<'_> {
 }
 
 #[derive(Debug, Default, Clone, Copy, Serialize)]
-pub struct GetCurrentUrl;
+pub struct GetCurrentUrl {}
 
 impl Command for GetCurrentUrl {
   const HTTP_METHOD: HttpMethod = HttpMethod::Get;
@@ -31,7 +31,7 @@ impl Command for GetCurrentUrl {
 }
 
 #[derive(Debug, Default, Clone, Copy, Serialize)]
-pub struct GetTitle;
+pub struct GetTitle {}
 
 impl Command for GetTitle {
   const HTTP_METHOD: HttpMethod = HttpMethod::Get;

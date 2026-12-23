@@ -1812,7 +1812,7 @@ pub async fn element_handle_remote(element: &AnyElement) -> crate::error::Result
       handle: None,
     }),
     AnyElement::WebDriver(e) => Ok(HandleRemote::WebDriver {
-      id: e.id.clone(),
+      id: e.reference.id.clone(),
       frame: e.page.frame_id(),
       element: true,
     }),

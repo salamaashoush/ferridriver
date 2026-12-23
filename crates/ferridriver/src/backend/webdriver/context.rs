@@ -1,7 +1,6 @@
-use serde_json::json;
+use ferridriver_webdriver_proto::window::SetWindowRect;
 
 use super::page::WebDriverPage;
-use super::session::Command;
 use crate::error::{FerriError, Result};
 use crate::options::{BrowserContextOptions, ViewportConfig, ViewportOption};
 
@@ -76,24 +75,25 @@ impl WebDriverPage {
         "This WebDriver session does not support changing the device's window size",
       ));
     }
-    let dimensions = self
-      .execute_script(
+    let chrome: Chrome = self
+      .ask(
         "return {width:outerWidth-innerWidth,height:outerHeight-innerHeight};",
         vec![],
       )
       .await?;
-    let width = dimensions["width"]
-      .as_i64()
-      .ok_or_else(|| FerriError::protocol("viewport", "missing window width offset"))?;
-    let height = dimensions["height"]
-      .as_i64()
-      .ok_or_else(|| FerriError::protocol("viewport", "missing window height offset"))?;
     self
-      .command(Command::post(
-        &["window", "rect"],
-        json!({"width":viewport.width + width,"height":viewport.height + height}),
-      ))
-      .await?;
-    Ok(())
+      .send(&SetWindowRect {
+        width: viewport.width + chrome.width,
+        height: viewport.height + chrome.height,
+      })
+      .await
+      .map(|_| ())
   }
+}
+
+/// What a window has around its page.
+#[derive(serde::Deserialize)]
+struct Chrome {
+  width: i64,
+  height: i64,
 }

@@ -2,9 +2,19 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use ferridriver_bidi_proto::input::{Origin, PointerDownAction, PointerSourceAction, PointerUpAction, SourceActions};
+use ferridriver_webdriver_proto::Command;
+use ferridriver_webdriver_proto::cookies::DeleteAllCookies;
+use ferridriver_webdriver_proto::document::{ExecuteAsync, ExecuteSync, GetPageSource, PerformActions, TakeScreenshot};
+use ferridriver_webdriver_proto::element::ElementReference;
+use ferridriver_webdriver_proto::navigation::{GetCurrentUrl, GetTitle, NavigateTo};
+use ferridriver_webdriver_proto::session::SetTimeouts;
+use ferridriver_webdriver_proto::window::CloseWindow;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::session::{Command, Target, WebDriverSession};
+use super::element::WebDriverElement;
+use super::session::{Request, Target, WebDriverSession};
 use crate::error::{FerriError, Result};
 use crate::operation_budget::OperationBudget;
 use ferridriver_types::keyboard::KeyStroke;
@@ -69,7 +79,7 @@ impl WebDriverPage {
   /// Returns `FerriError::TargetClosed` if this window was closed, and otherwise the error of the
   /// `WebDriver` request, such as a transport failure, a timeout, or an error status from the remote
   /// end.
-  pub async fn command(&self, command: Command) -> Result<Value> {
+  pub async fn send<C: Command>(&self, command: &C) -> Result<C::Response> {
     self.ensure_open()?;
     self
       .session
@@ -102,11 +112,8 @@ impl WebDriverPage {
       .execute_sequence(
         (*self.target).clone(),
         vec![
-          Command::post(
-            &["timeouts"],
-            json!({"pageLoad":if timeout_ms == 0 { Value::Null } else { json!(timeout_ms) }}),
-          ),
-          Command::post(&["url"], json!({"url":url})),
+          Request::new(&SetTimeouts::page_load(timeout_ms))?,
+          Request::new(&NavigateTo { url })?,
         ],
         timeout_ms,
       )
@@ -123,29 +130,19 @@ impl WebDriverPage {
     self.ensure_open()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(self.timeout_ms);
     self
-      .session
-      .execute(
-        (*self.target).clone(),
-        Command::post(
-          &["execute", "sync"],
-          json!({"script":"location.href='about:blank#';location.href='about:blank';","args":[]}),
-        ),
-        self.timeout_ms,
-      )
+      .send(&ExecuteSync {
+        script: "location.href='about:blank#';location.href='about:blank';",
+        args: &[],
+      })
       .await?;
     loop {
       let settled = self
-        .session
-        .execute(
-          (*self.target).clone(),
-          Command::post(
-            &["execute", "sync"],
-            json!({"script":"return location.href==='about:blank'&&document.readyState==='complete';","args":[]}),
-          ),
-          self.timeout_ms,
-        )
+        .send(&ExecuteSync {
+          script: "return location.href==='about:blank'&&document.readyState==='complete';",
+          args: &[],
+        })
         .await?;
-      if settled == json!(true) {
+      if settled == true {
         return Ok(());
       }
       if self.timeout_ms != 0 && std::time::Instant::now() >= deadline {
@@ -178,19 +175,23 @@ impl WebDriverPage {
     self.ensure_open()?;
     let mut commands = Vec::with_capacity(2);
     if OperationBudget::capture().is_some() {
-      commands.push(Command::post(
-        &["timeouts"],
-        json!({"script": if self.timeout_ms == 0 { Value::Null } else { json!(self.timeout_ms) }}),
-      ));
+      commands.push(Request::new(&SetTimeouts::script(self.timeout_ms))?);
     }
-    commands.push(Command::post(
-      &["execute", "sync"],
-      json!({"script":script,"args":arguments}),
-    ));
+    commands.push(Request::new(&ExecuteSync {
+      script,
+      args: &arguments,
+    })?);
     self
       .session
       .execute_sequence((*self.target).clone(), commands, self.timeout_ms)
-      .await
+      .await?
+      .read()
+  }
+
+  /// What a script of ours answers with.
+  pub(super) async fn ask<T: DeserializeOwned>(&self, script: &str, arguments: Vec<Value>) -> Result<T> {
+    let answer = self.execute_script(script, arguments).await?;
+    serde_json::from_value(answer).map_err(|error| FerriError::protocol("WebDriver script", error.to_string()))
   }
 
   async fn execute_callback_script(&self, script: &str, arguments: Vec<Value>) -> Result<Value> {
@@ -223,28 +224,36 @@ impl WebDriverPage {
        Promise.resolve().then(()=>(function(){{{script}\n}}).apply(null,args)).then(\
        value=>done({{ok:true,value}}), error=>done({{ok:false,error:String(error)}}));"
     );
-    let result = self
+    let answer: CallbackAnswer = self
       .session
       .execute_sequence(
         (*self.target).clone(),
         vec![
-          Command::post(&["timeouts"], json!({"script":timeout_ms})),
-          Command::post(&["execute", "async"], json!({"script":script,"args":arguments})),
+          Request::new(&SetTimeouts::script(timeout_ms))?,
+          Request::new(&ExecuteAsync {
+            script: &script,
+            args: &arguments,
+          })?,
         ],
         self.timeout_ms,
       )
-      .await?;
-    match result["ok"].as_bool() {
-      Some(true) => Ok(result["value"].clone()),
-      Some(false) => {
-        Err(FerriError::evaluation(result["error"].as_str().ok_or_else(|| {
-          FerriError::protocol("execute async", "missing script error")
-        })?))
-      },
-      None => match result.pointer("/error/message").and_then(Value::as_str) {
-        Some(message) => Err(self.session.protocol_error("Runtime.awaitPromise", message)),
-        None => Err(FerriError::protocol("execute async", "invalid callback response")),
-      },
+      .await?
+      .read()?;
+    match answer {
+      CallbackAnswer {
+        ok: Some(true), value, ..
+      } => Ok(value),
+      CallbackAnswer {
+        ok: Some(false),
+        error: Some(CallbackError::Thrown(error)),
+        ..
+      } => Err(FerriError::evaluation(error)),
+      CallbackAnswer {
+        ok: None,
+        error: Some(CallbackError::Inspector { message }),
+        ..
+      } => Err(self.session.protocol_error("Runtime.awaitPromise", &message)),
+      _ => Err(FerriError::protocol("execute async", "invalid callback response")),
     }
   }
 
@@ -253,7 +262,7 @@ impl WebDriverPage {
   /// Returns `FerriError::InvalidSelector` when the selector matches no element, and an error when
   /// the selector cannot be compiled or injecting the selector engine or the `WebDriver`
   /// `POST /session/{id}/execute/sync` command fails.
-  pub async fn find_element(&self, selector: &str) -> Result<super::element::WebDriverElement> {
+  pub async fn find_element(&self, selector: &str) -> Result<WebDriverElement> {
     self.ensure_engine_injected().await?;
     let expression = crate::selectors::build_selone_js(selector, "window.__fd", false)?;
     let value = self.execute_script(&format!("return ({expression});"), vec![]).await?;
@@ -268,17 +277,15 @@ impl WebDriverPage {
   /// Returns an error when the `WebDriver` `POST /session/{id}/execute/sync` command fails or the
   /// expression throws, and `FerriError::Protocol` when the expression does not resolve to an
   /// element.
-  pub async fn evaluate_to_element(&self, expression: &str) -> Result<super::element::WebDriverElement> {
+  pub async fn evaluate_to_element(&self, expression: &str) -> Result<WebDriverElement> {
     let value = self.execute_script(&format!("return ({expression});"), vec![]).await?;
     self.element_from_value(&value)
   }
 
-  fn element_from_value(&self, value: &Value) -> Result<super::element::WebDriverElement> {
-    let id = value
-      .get("element-6066-11e4-a52e-4f735466cecf")
-      .and_then(Value::as_str)
-      .ok_or_else(|| FerriError::protocol("WebDriver element", "expression did not resolve to an element"))?;
-    Ok(super::element::WebDriverElement::new(self.clone(), id.to_owned()))
+  fn element_from_value(&self, value: &Value) -> Result<WebDriverElement> {
+    let element = ElementReference::deserialize(value)
+      .map_err(|_| FerriError::protocol("WebDriver element", "expression did not resolve to an element"))?;
+    Ok(WebDriverElement::new(self.clone(), element.id))
   }
 
   /// # Errors
@@ -289,21 +296,9 @@ impl WebDriverPage {
   pub async fn child_frame(&self, selector: &str) -> Result<Self> {
     let element = self.find_element(selector).await?;
     let mut page = self.clone();
-    Arc::make_mut(&mut page.target)
-      .frames
-      .push(json!({"element-6066-11e4-a52e-4f735466cecf":element.id}));
+    Arc::make_mut(&mut page.target).frames.push(element.reference);
     page.execute_script("return document.readyState;", vec![]).await?;
     Ok(page)
-  }
-
-  pub(super) async fn send_typed<C: ferridriver_webdriver_proto::Command>(&self, cmd: &C) -> Result<C::Response> {
-    let raw = self.command(Command::from_typed(cmd)?).await?;
-    serde_json::from_value(raw).map_err(|error| {
-      FerriError::protocol(
-        format!("WebDriver {} /{}", C::HTTP_METHOD.as_str(), cmd.path().join("/")),
-        error.to_string(),
-      )
-    })
   }
 
   /// # Errors
@@ -312,9 +307,7 @@ impl WebDriverPage {
   /// is closed, and `FerriError::Protocol` when the response is not base64 PNG data.
   pub async fn screenshot_png(&self) -> Result<Vec<u8>> {
     use base64::Engine;
-    let encoded = self
-      .send_typed(&ferridriver_webdriver_proto::document::TakeScreenshot)
-      .await?;
+    let encoded = self.send(&TakeScreenshot {}).await?;
     base64::engine::general_purpose::STANDARD
       .decode(encoded)
       .map_err(|error| FerriError::protocol("WebDriver screenshot", error.to_string()))
@@ -328,9 +321,7 @@ impl WebDriverPage {
     if self.is_closed() {
       return Ok(());
     }
-    let _ = self
-      .send_typed(&ferridriver_webdriver_proto::window::CloseWindow)
-      .await?;
+    let _ = self.send(&CloseWindow {}).await?;
     self.dispose_local();
     Ok(())
   }
@@ -358,10 +349,7 @@ impl WebDriverPage {
   /// Returns an error when the `WebDriver` `GET /session/{id}/title` command fails or the window is
   /// closed, and `FerriError::Protocol` when the title is not a string.
   pub async fn title(&self) -> Result<Option<String>> {
-    self
-      .send_typed(&ferridriver_webdriver_proto::navigation::GetTitle)
-      .await
-      .map(Some)
+    self.send(&GetTitle {}).await.map(Some)
   }
 
   /// # Errors
@@ -369,10 +357,7 @@ impl WebDriverPage {
   /// Returns an error when the `WebDriver` `GET /session/{id}/url` command fails or the window is
   /// closed, and `FerriError::Protocol` when the URL is not a string.
   pub async fn url(&self) -> Result<Option<String>> {
-    self
-      .send_typed(&ferridriver_webdriver_proto::navigation::GetCurrentUrl)
-      .await
-      .map(Some)
+    self.send(&GetCurrentUrl {}).await.map(Some)
   }
 
   /// # Errors
@@ -380,9 +365,7 @@ impl WebDriverPage {
   /// Returns an error when the `WebDriver` `GET /session/{id}/source` command fails or the window is
   /// closed, and `FerriError::Protocol` when the source is not a string.
   pub async fn content(&self) -> Result<String> {
-    self
-      .send_typed(&ferridriver_webdriver_proto::document::GetPageSource)
-      .await
+    self.send(&GetPageSource {}).await
   }
 
   /// # Errors
@@ -428,20 +411,12 @@ impl WebDriverPage {
     self.ensure_open()?;
     if super::capabilities::uses_xcuitest(&self.capabilities) {
       self.resolve_web_action_origins(&mut actions).await?;
-      self
+      return self
         .session
-        .native_input_command(
-          (*self.target).clone(),
-          Command::post(&["actions"], json!({ "actions": actions })),
-          self.timeout_ms,
-        )
-        .await?;
-      return Ok(());
+        .native_input((*self.target).clone(), actions, self.timeout_ms)
+        .await;
     }
-    self
-      .command(Command::post(&["actions"], json!({ "actions": actions })))
-      .await?;
-    Ok(())
+    self.send(&PerformActions { actions: &actions }).await.map(|_| ())
   }
 
   async fn resolve_web_action_origins(&self, actions: &mut [SourceActions]) -> Result<()> {
@@ -619,15 +594,25 @@ impl WebDriverPage {
   /// Returns an error when the `WebDriver` `DELETE /session/{id}/cookie` command fails or the window
   /// is closed.
   pub async fn clear_cookies(&self) -> Result<()> {
-    self
-      .command(Command {
-        method: reqwest::Method::DELETE,
-        path: vec!["cookie".into()],
-        body: None,
-      })
-      .await?;
-    Ok(())
+    self.send(&DeleteAllCookies {}).await.map(|_| ())
   }
+}
+
+/// What the callback of a script run through `execute/async` was given, or
+/// Appium's Inspector error in its place.
+#[derive(Deserialize)]
+struct CallbackAnswer {
+  ok: Option<bool>,
+  #[serde(default)]
+  value: Value,
+  error: Option<CallbackError>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CallbackError {
+  Thrown(String),
+  Inspector { message: String },
 }
 
 /// What to type into Safari's address field to reach `url`. The field takes

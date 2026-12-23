@@ -1,12 +1,12 @@
-//! W3C `WebDriver` window and frame endpoints.
+//! Windows and the frames in them.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
+use crate::element::ElementReference;
 use crate::{Command, EmptyResponse, HttpMethod};
 
 #[derive(Debug, Default, Clone, Copy, Serialize)]
-pub struct GetWindowHandle;
+pub struct GetWindowHandle {}
 
 impl Command for GetWindowHandle {
   const HTTP_METHOD: HttpMethod = HttpMethod::Get;
@@ -18,7 +18,7 @@ impl Command for GetWindowHandle {
 }
 
 #[derive(Debug, Default, Clone, Copy, Serialize)]
-pub struct GetWindowHandles;
+pub struct GetWindowHandles {}
 
 impl Command for GetWindowHandles {
   const HTTP_METHOD: HttpMethod = HttpMethod::Get;
@@ -29,8 +29,9 @@ impl Command for GetWindowHandles {
   }
 }
 
+/// Answers with the windows that are left.
 #[derive(Debug, Default, Clone, Copy, Serialize)]
-pub struct CloseWindow;
+pub struct CloseWindow {}
 
 impl Command for CloseWindow {
   const HTTP_METHOD: HttpMethod = HttpMethod::Delete;
@@ -55,20 +56,24 @@ impl Command for SwitchToWindow<'_> {
   }
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
-pub struct NewWindow<'a> {
-  #[serde(rename = "type")]
-  pub kind: &'a str,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowType {
+  Tab,
+  Window,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct NewWindowResponse {
   pub handle: String,
-  #[serde(default, rename = "type")]
-  pub kind: String,
 }
 
-impl Command for NewWindow<'_> {
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct NewWindow {
+  pub r#type: WindowType,
+}
+
+impl Command for NewWindow {
   const HTTP_METHOD: HttpMethod = HttpMethod::Post;
   type Response = NewWindowResponse;
 
@@ -77,16 +82,33 @@ impl Command for NewWindow<'_> {
   }
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct SwitchToFrame {
-  pub id: Value,
+/// Into the frame of an element, or with none back to the page itself.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct SwitchToFrame<'a> {
+  pub id: Option<&'a ElementReference>,
 }
 
-impl Command for SwitchToFrame {
+impl Command for SwitchToFrame<'_> {
   const HTTP_METHOD: HttpMethod = HttpMethod::Post;
   type Response = EmptyResponse;
 
   fn path(&self) -> Vec<String> {
     vec!["frame".into()]
+  }
+}
+
+/// The size of the whole window, its frame included.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct SetWindowRect {
+  pub width: i64,
+  pub height: i64,
+}
+
+impl Command for SetWindowRect {
+  const HTTP_METHOD: HttpMethod = HttpMethod::Post;
+  type Response = EmptyResponse;
+
+  fn path(&self) -> Vec<String> {
+    vec!["window".into(), "rect".into()]
   }
 }

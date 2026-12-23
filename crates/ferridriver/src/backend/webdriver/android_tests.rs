@@ -108,7 +108,7 @@ async fn remote_loopback_discovery_uses_classic_without_contacting_that_address(
   let created = WebDriverSession::create(
     super::super::http_client(None).unwrap(),
     super::super::session_url(&endpoint).unwrap(),
-    capabilities(),
+    super::requiring(capabilities()),
     1000,
     None,
   )

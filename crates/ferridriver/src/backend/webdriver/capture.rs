@@ -1,3 +1,4 @@
+use ferridriver_webdriver_proto::document::{Margin, Orientation, PageSize, PrintPage};
 use serde_json::Value;
 
 use super::page::WebDriverPage;
@@ -41,26 +42,29 @@ impl WebDriverPage {
       .map(str::trim)
       .filter(|range| !range.is_empty())
       .collect();
-    let value = self
-      .command(super::session::Command::post(
-        &["print"],
-        serde_json::json!({
-          "page":{"width":width * 2.54,"height":height * 2.54},
-          "margin":{
-            "top":margin.top.as_ref().map_or(0.0,crate::options::PdfSize::to_inches) * 2.54,
-            "bottom":margin.bottom.as_ref().map_or(0.0,crate::options::PdfSize::to_inches) * 2.54,
-            "left":margin.left.as_ref().map_or(0.0,crate::options::PdfSize::to_inches) * 2.54,
-            "right":margin.right.as_ref().map_or(0.0,crate::options::PdfSize::to_inches) * 2.54,
-          },
-          "scale":opts.scale.unwrap_or(1.0), "background":opts.print_background.unwrap_or(false),
-          "orientation":if opts.landscape.unwrap_or(false) { "landscape" } else { "portrait" },
-          "pageRanges":ranges,
-        }),
-      ))
+    let centimetres = |size: Option<&crate::options::PdfSize>| size.map_or(0.0, |size| size.to_inches() * 2.54);
+    let encoded = self
+      .send(&PrintPage {
+        page: PageSize {
+          width: width * 2.54,
+          height: height * 2.54,
+        },
+        margin: Margin {
+          top: centimetres(margin.top.as_ref()),
+          bottom: centimetres(margin.bottom.as_ref()),
+          left: centimetres(margin.left.as_ref()),
+          right: centimetres(margin.right.as_ref()),
+        },
+        scale: opts.scale.unwrap_or(1.0),
+        background: opts.print_background.unwrap_or(false),
+        orientation: if opts.landscape.unwrap_or(false) {
+          Orientation::Landscape
+        } else {
+          Orientation::Portrait
+        },
+        page_ranges: &ranges,
+      })
       .await?;
-    let encoded = value
-      .as_str()
-      .ok_or_else(|| FerriError::protocol("print", "expected base64 PDF"))?;
     base64::engine::general_purpose::STANDARD
       .decode(encoded)
       .map_err(|error| FerriError::protocol("print", error.to_string()))
@@ -90,18 +94,22 @@ impl WebDriverPage {
   /// viewport geometry, the `WebDriver` `GET /session/{id}/screenshot` command, or decoding and
   /// encoding the image fails.
   pub async fn take_screenshot(&self, capture: ScreenshotCapture) -> Result<Vec<u8>> {
-    let geometry = self
-      .execute_script(
+    let Viewport {
+      width: viewport_width,
+      height: viewport_height,
+      scroll_x,
+      scroll_y,
+    } = self
+      .ask(
         "return {width:innerWidth,height:innerHeight,scrollX:scrollX,scrollY:scrollY};",
         vec![],
       )
       .await?;
-    let number = |key: &str| geometry[key].as_f64().unwrap_or(0.0);
     let rect = match (capture.document_rect, capture.viewport_rect) {
       (_, Some(rect)) => rect,
       (Some(rect), None) => crate::options::ClipRect {
-        x: rect.x - number("scrollX"),
-        y: rect.y - number("scrollY"),
+        x: rect.x - scroll_x,
+        y: rect.y - scroll_y,
         width: rect.width,
         height: rect.height,
       },
@@ -110,8 +118,8 @@ impl WebDriverPage {
     let beyond = !capture.fits_viewport
       || rect.x < 0.0
       || rect.y < 0.0
-      || rect.x + rect.width > number("width")
-      || rect.y + rect.height > number("height");
+      || rect.x + rect.width > viewport_width
+      || rect.y + rect.height > viewport_height;
     if beyond {
       return Err(FerriError::unsupported(
         "Classic WebDriver screenshots capture the visible viewport and cannot capture beyond it",
@@ -120,9 +128,9 @@ impl WebDriverPage {
     let bytes = self.screenshot_png().await?;
     let (image_width, image_height) =
       crate::imaging::dimensions(&bytes).ok_or_else(|| FerriError::protocol("screenshot", "not a PNG"))?;
-    let viewport_width = Some(number("width"))
-      .filter(|width| *width > 0.0)
-      .ok_or_else(|| FerriError::protocol("screenshot", "invalid viewport width"))?;
+    if viewport_width <= 0.0 {
+      return Err(FerriError::protocol("screenshot", "invalid viewport width"));
+    }
     let ratio = f64::from(image_width) / viewport_width;
     let x = pixels((rect.x * ratio).floor())?;
     let y = pixels((rect.y * ratio).floor())?;
@@ -165,17 +173,24 @@ impl WebDriverPage {
   pub async fn accessibility_tree_with_depth(&self, depth: i32) -> Result<Vec<AxNodeData>> {
     self.ensure_engine_injected().await?;
     self.execute_script(crate::selectors::AX_SUPPORT_JS, vec![]).await?;
-    let values = self
-      .execute_script(
+    let values: Vec<Value> = self
+      .ask(
         "return window.__fd.accessibilityTree(arguments[0]);",
         vec![serde_json::json!(depth)],
       )
       .await?;
-    let values = values
-      .as_array()
-      .ok_or_else(|| FerriError::protocol("accessibility tree", "expected node array"))?;
     values.iter().map(ax_node).collect()
   }
+}
+
+/// What of the document is in view, in CSS pixels.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Viewport {
+  width: f64,
+  height: f64,
+  scroll_x: f64,
+  scroll_y: f64,
 }
 
 fn pixels(value: f64) -> Result<u32> {
