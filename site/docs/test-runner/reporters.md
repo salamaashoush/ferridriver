@@ -90,6 +90,8 @@ Boolean options can also be toggled via environment variables as `FERRIDRIVER_<R
 | `includeRetries` | Emit retries as `<flakyFailure>` / `<rerunFailure>` instead of collapsing to the final attempt. |
 | `stripANSIControlSequences` | Strip ANSI escape codes from XML attributes and text. |
 | `omitTags` | Omit tag annotations from `<properties>`. |
+| `addFileAttribute` | Give each `<testcase>` a `file` attribute with the path of its test file. |
+| `fileRoot` | Directory those paths are relative to. Defaults to the config's directory. |
 | `suiteId`, `suiteName` | Set `<testsuites>` `id` and `name` attributes. |
 
 ### `html`

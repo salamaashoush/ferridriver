@@ -638,6 +638,10 @@ fn document_reporter(
         .with_include_retries(base::bool_option(opts, "junit", "includeRetries"))
         .with_strip_ansi(base::bool_option(opts, "junit", "stripANSIControlSequences"))
         .with_omit_tags(base::bool_option(opts, "junit", "omitTags"))
+        .with_file_root(base::bool_option(opts, "junit", "addFileAttribute").then(|| {
+          let root = std::env::var("FERRIDRIVER_JUNIT_FILE_ROOT").ok();
+          crate::identity::root(config).join(root.or_else(|| base::str_option(opts, "fileRoot")).unwrap_or_default())
+        }))
         .with_only_failures(base::bool_option(opts, "junit", "onlyFailures"))
         .with_suite_id(base::str_option(opts, "suiteId").unwrap_or_default())
         .with_suite_name(base::str_option(opts, "suiteName").unwrap_or_default()),

@@ -26,6 +26,8 @@ pub struct JUnitReporter {
   include_retries: bool,
   strip_ansi: bool,
   omit_tags: bool,
+  /// Where `file` attributes are relative to; none are written without it.
+  file_root: Option<PathBuf>,
   only_failures: bool,
   suite_id: String,
   suite_name: String,
@@ -42,6 +44,7 @@ impl JUnitReporter {
       include_retries: false,
       strip_ansi: false,
       omit_tags: false,
+      file_root: None,
       only_failures: false,
       suite_id: String::new(),
       suite_name: String::new(),
@@ -53,6 +56,14 @@ impl JUnitReporter {
   #[must_use]
   pub fn with_only_failures(mut self, only_failures: bool) -> Self {
     self.only_failures = only_failures;
+    self
+  }
+
+  /// Give every `<testcase>` its test file, relative to `root`
+  /// (Playwright's `addFileAttribute` and `fileRoot`).
+  #[must_use]
+  pub fn with_file_root(mut self, root: Option<PathBuf>) -> Self {
+    self.file_root = root;
     self
   }
 
@@ -237,13 +248,24 @@ impl JUnitReporter {
     let mut xml = String::new();
     let _ = writeln!(
       xml,
-      r#"    <testcase name="{}" classname="{}" time="{time:.3}">"#,
+      r#"    <testcase name="{}" classname="{}" time="{time:.3}"{}>"#,
       self.attr(&name),
       self.attr(file),
+      self.file_attribute(&record.id().file),
     );
     xml.push_str(&children);
     let _ = writeln!(xml, "    </testcase>");
     xml
+  }
+
+  fn file_attribute(&self, file: &str) -> String {
+    let Some(root) = &self.file_root else {
+      return String::new();
+    };
+    let path = PathBuf::from(file);
+    let relative = pathdiff(&path, root).unwrap_or(path);
+    let posix = relative.to_string_lossy().replace('\\', "/");
+    format!(r#" file="{}""#, self.attr(&posix))
   }
 
   /// Annotations as `<properties>` — the Xray `JUnit` extension, and the
