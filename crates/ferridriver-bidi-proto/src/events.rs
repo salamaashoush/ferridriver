@@ -1,127 +1,66 @@
-//! Typed `WebDriver` `BiDi` event envelope parsed from `(method, params)`.
+//! What the browser and its pages tell of.
 
-use serde::Deserialize;
-use serde_json::Value;
+use crate::{Event, browsing_context, input, log, network, script};
 
-use crate::{browsing_context, input, log, script};
-
-/// Strongly typed `WebDriver` `BiDi` event decoded from a wire notification.
+/// An event by its name, with what it says.
 #[derive(Debug, Clone)]
 pub enum BidiEvent {
-  ContextCreated(browsing_context::ContextInfo),
-  ContextDestroyed(browsing_context::ContextInfo),
-  NavigationStarted(browsing_context::NavigationInfoEvent),
-  NavigationCommitted(browsing_context::NavigationInfoEvent),
-  DomContentLoaded(browsing_context::NavigationInfoEvent),
-  Load(browsing_context::NavigationInfoEvent),
-  HistoryUpdated(browsing_context::NavigationInfoEvent),
-  FragmentNavigated(browsing_context::NavigationInfoEvent),
-  UserPromptOpened(browsing_context::UserPromptOpenedEvent),
-  UserPromptClosed(browsing_context::UserPromptClosedEvent),
-  DownloadWillBegin(browsing_context::DownloadWillBeginEvent),
-  DownloadEnd(browsing_context::DownloadEndEvent),
-  LogEntryAdded(log::EntryAddedEvent),
-  ScriptMessage(script::MessageEvent),
-  FileDialogOpened(input::FileDialogOpenedEvent),
+  BrowsingContextContextCreated(browsing_context::ContextCreatedParameters),
+  BrowsingContextContextDestroyed(browsing_context::BaseInfo),
+  BrowsingContextNavigationStarted(browsing_context::BaseNavigationInfo),
+  BrowsingContextFragmentNavigated(browsing_context::BaseNavigationInfo),
+  BrowsingContextHistoryUpdated(browsing_context::HistoryUpdatedParameters),
+  BrowsingContextDomContentLoaded(browsing_context::BaseNavigationInfo),
+  BrowsingContextLoad(browsing_context::BaseNavigationInfo),
+  BrowsingContextDownloadWillBegin(browsing_context::DownloadWillBeginParams),
+  BrowsingContextDownloadEnd(browsing_context::DownloadEndParams),
+  BrowsingContextNavigationAborted(browsing_context::BaseNavigationInfo),
+  BrowsingContextNavigationCommitted(browsing_context::BaseNavigationInfo),
+  BrowsingContextNavigationFailed(browsing_context::BaseNavigationInfo),
+  BrowsingContextUserPromptClosed(browsing_context::UserPromptClosedParameters),
+  BrowsingContextUserPromptOpened(browsing_context::UserPromptOpenedParameters),
+  NetworkAuthRequired(network::AuthRequiredParameters),
+  NetworkBeforeRequestSent(network::BeforeRequestSentParameters),
+  NetworkFetchError(network::FetchErrorParameters),
+  NetworkResponseCompleted(network::ResponseCompletedParameters),
+  NetworkResponseStarted(network::ResponseStartedParameters),
+  ScriptMessage(script::MessageParameters),
+  ScriptRealmCreated(script::RealmInfo),
+  ScriptRealmDestroyed(script::RealmDestroyedParameters),
+  LogEntryAdded(log::Entry),
+  InputFileDialogOpened(input::FileDialogInfo),
 }
 
-impl BidiEvent {
-  /// Parse a raw `BiDi` notification's `(method, params)` into a typed [`BidiEvent`].
-  #[must_use]
-  pub fn parse(method: &str, params: &Value) -> Option<Self> {
-    match method {
-      "browsingContext.contextCreated" => Deserialize::deserialize(params).ok().map(Self::ContextCreated),
-      "browsingContext.contextDestroyed" => Deserialize::deserialize(params).ok().map(Self::ContextDestroyed),
-      "browsingContext.navigationStarted" => Deserialize::deserialize(params).ok().map(Self::NavigationStarted),
-      "browsingContext.navigationCommitted" => Deserialize::deserialize(params).ok().map(Self::NavigationCommitted),
-      "browsingContext.domContentLoaded" => Deserialize::deserialize(params).ok().map(Self::DomContentLoaded),
-      "browsingContext.load" => Deserialize::deserialize(params).ok().map(Self::Load),
-      "browsingContext.historyUpdated" => Deserialize::deserialize(params).ok().map(Self::HistoryUpdated),
-      "browsingContext.fragmentNavigated" => Deserialize::deserialize(params).ok().map(Self::FragmentNavigated),
-      "browsingContext.userPromptOpened" => Deserialize::deserialize(params).ok().map(Self::UserPromptOpened),
-      "browsingContext.userPromptClosed" => Deserialize::deserialize(params).ok().map(Self::UserPromptClosed),
-      "browsingContext.downloadWillBegin" => Deserialize::deserialize(params).ok().map(Self::DownloadWillBegin),
-      "browsingContext.downloadEnd" => Deserialize::deserialize(params).ok().map(Self::DownloadEnd),
-      "log.entryAdded" => Deserialize::deserialize(params).ok().map(Self::LogEntryAdded),
-      "script.message" => Deserialize::deserialize(params).ok().map(Self::ScriptMessage),
-      "input.fileDialogOpened" => Deserialize::deserialize(params).ok().map(Self::FileDialogOpened),
-      _ => None,
-    }
-  }
-}
-
-#[cfg(test)]
-mod tests {
-  use super::BidiEvent;
-
-  #[test]
-  fn parses_prompt_file_dialog_and_download_events() {
-    let prompt = BidiEvent::parse(
-      "browsingContext.userPromptOpened",
-      &serde_json::json!({
-        "context": "ctx-1",
-        "type": "confirm",
-        "message": "Proceed?",
-        "defaultValue": ""
-      }),
-    );
-    assert!(matches!(prompt, Some(BidiEvent::UserPromptOpened(e)) if e.prompt_type == "confirm"));
-
-    let file = BidiEvent::parse(
-      "input.fileDialogOpened",
-      &serde_json::json!({
-        "context": "ctx-1",
-        "element": { "sharedId": "el-42" },
-        "multiple": true
-      }),
-    );
-    assert!(
-      matches!(file, Some(BidiEvent::FileDialogOpened(e)) if e.multiple && e.element.as_ref().and_then(|el| el.shared_id.as_deref()) == Some("el-42"))
-    );
-  }
-
-  #[test]
-  fn parses_navigation_log_script_and_rejects_unknown_or_malformed() {
-    let nav = BidiEvent::parse(
-      "browsingContext.load",
-      &serde_json::json!({
-        "context": "ctx-1",
-        "url": "https://example.test/page"
-      }),
-    );
-    assert!(matches!(nav, Some(BidiEvent::Load(e)) if e.context == "ctx-1" && e.url == "https://example.test/page"));
-
-    let log = BidiEvent::parse(
-      "log.entryAdded",
-      &serde_json::json!({
-        "type": "console",
-        "level": "info",
-        "method": "log",
-        "text": "hello",
-        "timestamp": 42,
-        "source": { "context": "ctx-1" },
-        "args": [{ "type": "string", "value": "hello" }]
-      }),
-    );
-    assert!(matches!(log, Some(BidiEvent::LogEntryAdded(e)) if e.text.as_deref() == Some("hello")));
-
-    let msg = BidiEvent::parse(
-      "script.message",
-      &serde_json::json!({
-        "channel": "__fd_bind",
-        "data": { "type": "string", "value": "{}" },
-        "source": { "context": "ctx-1", "realm": "r-1" }
-      }),
-    );
-    assert!(matches!(msg, Some(BidiEvent::ScriptMessage(e)) if e.channel == "__fd_bind"));
-
-    assert!(BidiEvent::parse("unknown.event", &serde_json::json!({})).is_none());
-    assert!(
-      BidiEvent::parse(
-        "browsingContext.userPromptOpened",
-        &serde_json::json!({ "context": 123 })
-      )
-      .is_none()
-    );
+impl Event for BidiEvent {
+  fn parse(method: &str, params: &[u8]) -> Result<Option<Self>, serde_json::Error> {
+    Ok(Some(match method {
+      "browsingContext.contextCreated" => Self::BrowsingContextContextCreated(serde_json::from_slice(params)?),
+      "browsingContext.contextDestroyed" => Self::BrowsingContextContextDestroyed(serde_json::from_slice(params)?),
+      "browsingContext.navigationStarted" => Self::BrowsingContextNavigationStarted(serde_json::from_slice(params)?),
+      "browsingContext.fragmentNavigated" => Self::BrowsingContextFragmentNavigated(serde_json::from_slice(params)?),
+      "browsingContext.historyUpdated" => Self::BrowsingContextHistoryUpdated(serde_json::from_slice(params)?),
+      "browsingContext.domContentLoaded" => Self::BrowsingContextDomContentLoaded(serde_json::from_slice(params)?),
+      "browsingContext.load" => Self::BrowsingContextLoad(serde_json::from_slice(params)?),
+      "browsingContext.downloadWillBegin" => Self::BrowsingContextDownloadWillBegin(serde_json::from_slice(params)?),
+      "browsingContext.downloadEnd" => Self::BrowsingContextDownloadEnd(serde_json::from_slice(params)?),
+      "browsingContext.navigationAborted" => Self::BrowsingContextNavigationAborted(serde_json::from_slice(params)?),
+      "browsingContext.navigationCommitted" => {
+        Self::BrowsingContextNavigationCommitted(serde_json::from_slice(params)?)
+      },
+      "browsingContext.navigationFailed" => Self::BrowsingContextNavigationFailed(serde_json::from_slice(params)?),
+      "browsingContext.userPromptClosed" => Self::BrowsingContextUserPromptClosed(serde_json::from_slice(params)?),
+      "browsingContext.userPromptOpened" => Self::BrowsingContextUserPromptOpened(serde_json::from_slice(params)?),
+      "network.authRequired" => Self::NetworkAuthRequired(serde_json::from_slice(params)?),
+      "network.beforeRequestSent" => Self::NetworkBeforeRequestSent(serde_json::from_slice(params)?),
+      "network.fetchError" => Self::NetworkFetchError(serde_json::from_slice(params)?),
+      "network.responseCompleted" => Self::NetworkResponseCompleted(serde_json::from_slice(params)?),
+      "network.responseStarted" => Self::NetworkResponseStarted(serde_json::from_slice(params)?),
+      "script.message" => Self::ScriptMessage(serde_json::from_slice(params)?),
+      "script.realmCreated" => Self::ScriptRealmCreated(serde_json::from_slice(params)?),
+      "script.realmDestroyed" => Self::ScriptRealmDestroyed(serde_json::from_slice(params)?),
+      "log.entryAdded" => Self::LogEntryAdded(serde_json::from_slice(params)?),
+      "input.fileDialogOpened" => Self::InputFileDialogOpened(serde_json::from_slice(params)?),
+      _ => return Ok(None),
+    }))
   }
 }

@@ -1,54 +1,81 @@
-//! `BiDi` `log` module events.
+//! The `log` module.
 
-use serde::Deserialize;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StackFrame {
-  #[serde(default)]
-  pub url: String,
-  #[serde(default)]
-  pub function_name: String,
-  #[serde(default)]
-  pub line_number: u64,
-  #[serde(default)]
-  pub column_number: u64,
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Level {
+  #[serde(rename = "debug")]
+  Debug,
+  #[serde(rename = "info")]
+  Info,
+  #[serde(rename = "warn")]
+  Warn,
+  #[serde(rename = "error")]
+  Error,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
 }
 
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct StackTrace {
+pub struct ConsoleLogEntry {
   #[serde(default)]
-  pub call_frames: Vec<StackFrame>,
-}
-
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LogSource {
+  pub level: Level,
   #[serde(default)]
-  pub realm: String,
-  #[serde(default)]
-  pub context: Option<String>,
-}
-
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EntryAddedEvent {
-  #[serde(default, rename = "type")]
-  pub entry_type: String,
-  #[serde(default)]
-  pub level: String,
-  #[serde(default)]
-  pub source: LogSource,
+  pub source: crate::script::Source,
   #[serde(default)]
   pub text: Option<String>,
   #[serde(default)]
   pub timestamp: u64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub stack_trace: Option<crate::script::StackTrace>,
   #[serde(default)]
-  pub method: Option<String>,
+  pub method: String,
   #[serde(default)]
-  pub args: Option<Vec<Value>>,
+  pub args: Vec<crate::script::RemoteValue>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JavascriptLogEntry {
   #[serde(default)]
-  pub stack_trace: Option<StackTrace>,
+  pub level: Level,
+  #[serde(default)]
+  pub source: crate::script::Source,
+  #[serde(default)]
+  pub text: Option<String>,
+  #[serde(default)]
+  pub timestamp: u64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub stack_trace: Option<crate::script::StackTrace>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenericLogEntry {
+  #[serde(default)]
+  pub level: Level,
+  #[serde(default)]
+  pub source: crate::script::Source,
+  #[serde(default)]
+  pub text: Option<String>,
+  #[serde(default)]
+  pub timestamp: u64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub stack_trace: Option<crate::script::StackTrace>,
+  #[serde(default)]
+  pub r#type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum Entry {
+  #[serde(rename = "console")]
+  Console(ConsoleLogEntry),
+  #[serde(rename = "javascript")]
+  Javascript(JavascriptLogEntry),
+  #[serde(untagged)]
+  GenericLogEntry(GenericLogEntry),
 }

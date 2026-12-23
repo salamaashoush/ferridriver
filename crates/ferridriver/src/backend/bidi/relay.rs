@@ -17,14 +17,26 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use ferridriver_bidi_proto::BidiEvent;
+use ferridriver_bidi_proto::browser::{self, CreateUserContext, RemoveUserContext};
+use ferridriver_bidi_proto::browsing_context::{BaseInfo, GetTree};
+use ferridriver_bidi_proto::network::{
+  AddDataCollector, AddIntercept, AuthCredentials, ContinueWithAuth, ContinueWithAuthAction, RemoveDataCollector,
+  RemoveIntercept,
+};
+use ferridriver_bidi_proto::script::{AddPreloadScript, RemovePreloadScript};
+use ferridriver_bidi_proto::session::{End, New, Subscribe, SubscribeResult, Unsubscribe};
+use ferridriver_types::protocol::{Command, EmptyResponse, Prepared};
 use futures::{SinkExt as _, StreamExt as _};
 use rustc_hash::FxHashMap;
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::session::BidiSession;
-use super::transport::{BidiEvent, EventBarrier};
+use super::transport::{BidiMessage, BidiResult, EventBarrier};
 
 /// Bounds the requests remembered as answered on a long-lived server.
 const ANSWERED_REMEMBERED: usize = 10_000;
@@ -52,6 +64,22 @@ impl Subscription {
   }
 }
 
+/// Where an event is of: most name a context, those of a script its source.
+#[derive(Default, Deserialize)]
+struct Place {
+  context: Option<String>,
+  source: Option<Box<Place>>,
+}
+
+impl Place {
+  fn context(&self) -> Option<&str> {
+    self
+      .context
+      .as_deref()
+      .or_else(|| self.source.as_ref().and_then(|source| source.context()))
+  }
+}
+
 /// Where each browsing context sits: its parent and its user context, as
 /// the browser announced them.
 #[derive(Default)]
@@ -76,17 +104,18 @@ impl Tree {
     self.user_contexts.get(&self.top(context)).map(String::as_str)
   }
 
-  fn add(&mut self, info: &Value, parent: Option<&str>) {
-    let Some(context) = info["context"].as_str() else {
-      return;
-    };
-    let parent = info["parent"].as_str().or(parent).map(str::to_string);
-    self.parents.insert(context.to_string(), parent);
-    if let Some(user_context) = info["userContext"].as_str() {
-      self.user_contexts.insert(context.to_string(), user_context.to_string());
+  fn add(&mut self, info: &BaseInfo, parent: Option<&str>) {
+    let parent = info.parent.as_deref().or(parent);
+    self.place(&info.context, parent, &info.user_context);
+    for child in info.children.iter().flatten() {
+      self.add(child, Some(&info.context));
     }
-    for child in info["children"].as_array().into_iter().flatten() {
-      self.add(child, Some(context));
+  }
+
+  fn place(&mut self, context: &str, parent: Option<&str>, user_context: &str) {
+    self.parents.insert(context.to_owned(), parent.map(str::to_owned));
+    if !user_context.is_empty() {
+      self.user_contexts.insert(context.to_owned(), user_context.to_owned());
     }
   }
 
@@ -95,14 +124,11 @@ impl Tree {
     self.user_contexts.remove(context);
   }
 
-  fn covers(&self, subscription: &Subscription, params: &Value) -> bool {
+  fn covers(&self, subscription: &Subscription, place: &Place) -> bool {
     if subscription.contexts.is_none() && subscription.user_contexts.is_none() {
       return true;
     }
-    let Some(context) = params["context"]
-      .as_str()
-      .or_else(|| params["source"]["context"].as_str())
-    else {
+    let Some(context) = place.context() else {
       return false;
     };
     if let Some(contexts) = &subscription.contexts {
@@ -117,57 +143,104 @@ impl Tree {
 }
 
 /// A client joined to the session: where its messages go, what it
-/// subscribed to, and what it added that outlives a command, as the
-/// command that removes each.
+/// subscribed to, and what it added that outlives a command.
 struct Client {
   outbox: mpsc::UnboundedSender<Message>,
   subscriptions: Vec<Subscription>,
-  added: Vec<(&'static str, Value)>,
+  added: Vec<Added>,
 }
 
-/// What a command adds to the shared session, and how it is removed: the
-/// command, the field of the answer naming it, and the removing command
-/// with the parameter it takes. An intercept left behind would hold every
-/// request of every client.
-const ADDITIONS: [(&str, &str, &str, &str); 4] = [
-  (
-    "browser.createUserContext",
-    "userContext",
-    "browser.removeUserContext",
-    "userContext",
-  ),
-  (
-    "network.addIntercept",
-    "intercept",
-    "network.removeIntercept",
-    "intercept",
-  ),
-  (
-    "network.addDataCollector",
-    "collector",
-    "network.removeDataCollector",
-    "collector",
-  ),
-  (
-    "script.addPreloadScript",
-    "script",
-    "script.removePreloadScript",
-    "script",
-  ),
-];
-
-/// The addition a successful `method` with `result` made, as its removal.
-fn addition(method: &str, result: &Value) -> Option<(&'static str, Value)> {
-  let (_, field, removal, parameter) = ADDITIONS.iter().find(|(added, ..)| *added == method)?;
-  let name = result[*field].as_str()?;
-  Some((*removal, json!({ *parameter: name })))
+/// What a command adds to the shared session. An intercept left behind
+/// would hold every request of every client.
+#[derive(Debug, PartialEq, Eq)]
+enum Added {
+  UserContext(String),
+  Intercept(String),
+  DataCollector(String),
+  PreloadScript(String),
 }
 
-/// The addition a successful removal `method` with `params` took away.
-fn removal(method: &str, params: &Value) -> Option<(&'static str, Value)> {
-  let (_, _, removal, parameter) = ADDITIONS.iter().find(|(_, _, removal, _)| *removal == method)?;
-  let name = params[*parameter].as_str()?;
-  Some((*removal, json!({ *parameter: name })))
+/// How an addition is named, in the answer of the command that makes it and
+/// in the one that takes it away.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Named {
+  user_context: Option<String>,
+  intercept: Option<String>,
+  collector: Option<String>,
+  script: Option<String>,
+}
+
+impl Added {
+  /// The addition `answer` to `method` tells of.
+  fn by(method: &str, answer: &[u8]) -> Option<Self> {
+    match method {
+      CreateUserContext::METHOD => named(answer)?.user_context.map(Self::UserContext),
+      AddIntercept::METHOD => named(answer)?.intercept.map(Self::Intercept),
+      AddDataCollector::METHOD => named(answer)?.collector.map(Self::DataCollector),
+      AddPreloadScript::METHOD => named(answer)?.script.map(Self::PreloadScript),
+      _ => None,
+    }
+  }
+
+  /// The addition `method` with `params` takes away.
+  fn removed_by(method: &str, params: &[u8]) -> Option<Self> {
+    match method {
+      RemoveUserContext::METHOD => named(params)?.user_context.map(Self::UserContext),
+      RemoveIntercept::METHOD => named(params)?.intercept.map(Self::Intercept),
+      RemoveDataCollector::METHOD => named(params)?.collector.map(Self::DataCollector),
+      RemovePreloadScript::METHOD => named(params)?.script.map(Self::PreloadScript),
+      _ => None,
+    }
+  }
+
+  fn removal(&self) -> Prepared {
+    match self {
+      Self::UserContext(user_context) => Prepared::new(&RemoveUserContext { user_context }),
+      Self::Intercept(intercept) => Prepared::new(&RemoveIntercept { intercept }),
+      Self::DataCollector(collector) => Prepared::new(&RemoveDataCollector { collector }),
+      Self::PreloadScript(script) => Prepared::new(&RemovePreloadScript { script }),
+    }
+  }
+}
+
+fn named(json: &[u8]) -> Option<Named> {
+  serde_json::from_slice(json).ok()
+}
+
+/// A command as a client sent it. Its id and what it says go on as they
+/// came.
+#[derive(Deserialize)]
+struct Asked {
+  #[serde(default)]
+  id: Value,
+  method: Option<String>,
+  params: Option<Box<RawValue>>,
+}
+
+impl Asked {
+  fn params(&self) -> &RawValue {
+    self.params.as_deref().unwrap_or(RawValue::NULL)
+  }
+
+  /// What the command says, by its type.
+  fn read<'a, T: Deserialize<'a>>(&'a self) -> Result<T, String> {
+    serde_json::from_str(self.params().get()).map_err(|error| error.to_string())
+  }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Subscribing {
+  events: Vec<String>,
+  contexts: Option<Vec<String>>,
+  user_contexts: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct Unsubscribing {
+  events: Option<Vec<String>>,
+  subscriptions: Option<Vec<String>>,
 }
 
 /// The shared session and every client joined to it.
@@ -197,12 +270,9 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
   mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn success(id: &Value, result: &Value) -> Message {
-  Message::Text(
-    json!({ "type": "success", "id": id, "result": result })
-      .to_string()
-      .into(),
-  )
+/// The answer `result`, in JSON, to the command `id`.
+fn success(id: &Value, result: &str) -> Message {
+  Message::Text(format!(r#"{{"type":"success","id":{id},"result":{result}}}"#).into())
 }
 
 fn error(id: &Value, code: &str, message: &str) -> Message {
@@ -213,10 +283,13 @@ fn error(id: &Value, code: &str, message: &str) -> Message {
   )
 }
 
-fn strings(value: &Value) -> Option<Vec<String>> {
-  value
-    .as_array()
-    .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
+/// What a client is told its command came to.
+fn answered(id: &Value, answer: crate::error::Result<BidiResult>) -> Message {
+  match answer {
+    Ok(Ok(answer)) => success(id, &String::from_utf8_lossy(answer.json())),
+    Ok(Err(refused)) => error(id, &refused.error, &refused.message),
+    Err(failed) => error(id, "unknown error", &failed.to_string()),
+  }
 }
 
 impl Relay {
@@ -229,12 +302,8 @@ impl Relay {
     let mut tap = session.transport.tap_events();
     let barrier = tap.barrier();
     let mut tree = Tree::default();
-    let known = session
-      .transport
-      .send_command("browsingContext.getTree", json!({}))
-      .await?;
-    for context in known["contexts"].as_array().into_iter().flatten() {
-      tree.add(context, None);
+    for context in session.send(&GetTree::default()).await?.contexts {
+      tree.add(&context, None);
     }
     Ok(Arc::new_cyclic(|relay: &std::sync::Weak<Self>| {
       let relay = std::sync::Weak::clone(relay);
@@ -259,32 +328,38 @@ impl Relay {
 
   /// Answers a challenge of the launch proxy with its credentials, once
   /// per request; `false` for any other event.
-  fn answer_proxy(&self, event: &BidiEvent) -> bool {
-    let Some(credentials) = &self.proxy_credentials else {
+  fn answer_proxy(&self, event: &BidiMessage) -> bool {
+    let (Some(credentials), Some(BidiEvent::NetworkAuthRequired(challenge))) = (&self.proxy_credentials, event.event())
+    else {
       return false;
     };
-    if event.method != "network.authRequired" || event.params["response"]["status"] != 407 {
+    if challenge.response.status != 407 {
       return false;
     }
-    let Some(request) = event.params["request"]["request"].as_str() else {
-      return false;
-    };
+    let request = challenge.request.request.clone();
     let first = {
       let mut answered = lock(&self.answered);
       if answered.len() >= ANSWERED_REMEMBERED {
         answered.clear();
       }
-      answered.insert(request.to_string())
+      answered.insert(request.clone())
     };
-    let answer = if first {
-      json!({ "request": request, "action": "provideCredentials",
-              "credentials": { "type": "password", "username": credentials.username, "password": credentials.password } })
-    } else {
-      json!({ "request": request, "action": "cancel" })
-    };
+    let credentials = first.then(|| AuthCredentials {
+      username: credentials.username.clone(),
+      password: credentials.password.clone(),
+    });
     let session = Arc::clone(&self.session);
     tokio::spawn(async move {
-      if let Err(failed) = session.transport.send_command("network.continueWithAuth", answer).await {
+      let answer = ContinueWithAuth {
+        request: &request,
+        action: if credentials.is_some() {
+          ContinueWithAuthAction::ProvideCredentials
+        } else {
+          ContinueWithAuthAction::Cancel
+        },
+        credentials,
+      };
+      if let Err(failed) = session.send(&answer).await {
         tracing::debug!(target: "ferridriver::browser_server", %failed, "a proxy challenge was answered already");
       }
     });
@@ -292,32 +367,31 @@ impl Relay {
   }
 
   /// Hands `event` to every client one of whose subscriptions covers it.
-  fn deliver(&self, event: &BidiEvent) {
+  fn deliver(&self, event: &BidiMessage) {
     if self.answer_proxy(event) {
       return;
     }
     let mut tree = lock(&self.tree);
-    match event.method.as_str() {
-      "browsingContext.contextCreated" => tree.add(&event.params, None),
-      "browsingContext.contextDestroyed" => {
-        if let Some(context) = event.params["context"].as_str() {
-          tree.remove(context);
-        }
+    match event.event() {
+      Some(BidiEvent::BrowsingContextContextCreated(created)) => {
+        tree.place(&created.context, created.parent.as_deref(), &created.user_context);
       },
+      Some(BidiEvent::BrowsingContextContextDestroyed(gone)) => tree.remove(&gone.context),
       _ => {},
     }
-    let mut text = None;
-    let clients = lock(&self.clients);
-    for client in clients.values() {
-      let covered = client
-        .subscriptions
-        .iter()
-        .any(|subscription| subscription.names(&event.method) && tree.covers(subscription, &event.params));
-      if covered {
-        let message = text.get_or_insert_with(|| {
-          json!({ "type": "event", "method": event.method, "params": event.params }).to_string()
-        });
-        let _ = client.outbox.send(Message::Text(message.clone().into()));
+    let place = std::cell::LazyCell::new(|| serde_json::from_str::<Place>(event.params()).unwrap_or_default());
+    let text = std::cell::LazyCell::new(|| {
+      let text = format!(
+        r#"{{"type":"event","method":"{}","params":{}}}"#,
+        event.method(),
+        event.params()
+      );
+      tokio_tungstenite::tungstenite::Utf8Bytes::from(text)
+    });
+    for client in lock(&self.clients).values() {
+      let mut subscriptions = client.subscriptions.iter();
+      if subscriptions.any(|own| own.names(event.method()) && tree.covers(own, &place)) {
+        let _ = client.outbox.send(Message::Text(text.clone()));
       }
     }
   }
@@ -363,18 +437,19 @@ impl Relay {
         Some(Ok(Message::Close(_)) | Err(_)) | None => break,
         Some(Ok(_)) => continue,
       };
-      let Ok(command) = serde_json::from_str::<Value>(&text) else {
+      let Ok(command) = serde_json::from_str::<Asked>(&text) else {
         let _ = outbox.send(error(&Value::Null, "invalid argument", "the command is not JSON"));
         continue;
       };
-      let ending = matches!(command["method"].as_str(), Some("session.end" | "browser.close"));
+      let closing = command.method.as_deref() == Some(browser::Close::METHOD);
+      let ending = closing || command.method.as_deref() == Some(End::METHOD);
       let relay = Arc::clone(&self);
       let outbox = outbox.clone();
       if ending {
         // Its last command: what it opened goes, then it is answered.
         relay.leave(id).await;
-        let _ = outbox.send(success(&command["id"], &json!({})));
-        if command["method"] == "browser.close" {
+        let _ = outbox.send(success(&command.id, "{}"));
+        if closing {
           let _ = outbox.send(Message::Close(None));
         }
         continue;
@@ -394,91 +469,93 @@ impl Relay {
   }
 
   /// Carries out one command of client `id`, answered under its own id.
-  async fn command(&self, client: u64, command: &Value) -> Message {
-    let id = &command["id"];
-    let Some(method) = command["method"].as_str() else {
+  async fn command(&self, client: u64, command: &Asked) -> Message {
+    let id = &command.id;
+    let Some(method) = command.method.as_deref() else {
       return error(id, "invalid argument", "the command names no method");
     };
-    let params = command.get("params").cloned().unwrap_or_else(|| json!({}));
     match method {
-      "session.new" => success(
+      New::METHOD => success(
         id,
-        &json!({ "sessionId": self.session.session_id, "capabilities": self.session.capabilities }),
+        &json!({ "sessionId": self.session.session_id, "capabilities": self.session.capabilities }).to_string(),
       ),
-      "session.subscribe" => self.subscribe(client, id, params).await,
-      "session.unsubscribe" => self.unsubscribe(client, id, &params).await,
-      _ => match self.session.transport.send_raw(method, params).await {
-        Ok(Ok(result)) => {
-          if let Some(joined) = lock(&self.clients).get_mut(&client) {
-            if let Some(added) = addition(method, &result) {
-              joined.added.push(added);
-            }
-            if let Some(removed) = removal(method, &command["params"]) {
-              joined.added.retain(|added| *added != removed);
-            }
+      Subscribe::METHOD => self.subscribe(client, command).await,
+      Unsubscribe::METHOD => self.unsubscribe(client, command).await,
+      _ => {
+        let answer = self.pass_on(method, command).await;
+        if let (Ok(Ok(answer)), Some(joined)) = (&answer, lock(&self.clients).get_mut(&client)) {
+          joined.added.extend(Added::by(method, answer.json()));
+          if let Some(removed) = Added::removed_by(method, command.params().get().as_bytes()) {
+            joined.added.retain(|added| *added != removed);
           }
-          success(id, &result)
-        },
-        Ok(Err(refused)) => error(id, &refused.error, &refused.message),
-        Err(failed) => error(id, "unknown error", &failed.to_string()),
+        }
+        answered(id, answer)
       },
     }
   }
 
-  async fn subscribe(&self, client: u64, id: &Value, params: Value) -> Message {
-    let Some(events) = strings(&params["events"]) else {
-      return error(id, "invalid argument", "session.subscribe names no events");
+  async fn pass_on(&self, method: &str, command: &Asked) -> crate::error::Result<BidiResult> {
+    match command.params.as_deref() {
+      Some(params) => self.session.transport.send_raw(method, params).await,
+      None => self.session.transport.send_raw(method, &json!({})).await,
+    }
+  }
+
+  async fn subscribe(&self, client: u64, command: &Asked) -> Message {
+    let asked: Subscribing = match command.read() {
+      Ok(asked) => asked,
+      Err(reason) => return error(&command.id, "invalid argument", &format!("session.subscribe: {reason}")),
     };
-    let contexts = strings(&params["contexts"]).map(|contexts| {
+    let contexts = asked.contexts.map(|contexts| {
       let tree = lock(&self.tree);
       contexts.iter().map(|context| tree.top(context)).collect()
     });
-    let user_contexts = strings(&params["userContexts"]);
-    match self.session.transport.send_raw("session.subscribe", params).await {
-      Ok(Ok(result)) => {
-        let subscription = Subscription {
-          id: result["subscription"].as_str().map(str::to_string),
-          events,
-          contexts,
-          user_contexts,
-        };
-        if let Some(joined) = lock(&self.clients).get_mut(&client) {
-          joined.subscriptions.push(subscription);
-        }
-        success(id, &result)
-      },
-      Ok(Err(refused)) => error(id, &refused.error, &refused.message),
-      Err(failed) => error(id, "unknown error", &failed.to_string()),
+    let answer = self.pass_on(Subscribe::METHOD, command).await;
+    if let (Ok(Ok(answer)), Some(joined)) = (&answer, lock(&self.clients).get_mut(&client)) {
+      let subscribed: Option<SubscribeResult> = answer.read(Subscribe::METHOD).ok();
+      joined.subscriptions.push(Subscription {
+        id: subscribed
+          .map(|subscribed| subscribed.subscription)
+          .filter(|id| !id.is_empty()),
+        events: asked.events,
+        contexts,
+        user_contexts: asked.user_contexts,
+      });
     }
+    answered(&command.id, answer)
   }
 
   /// Removes the client's own subscriptions: those it names, or those
   /// covering the events it names. A subscription of another client, or
   /// the served browser's own, is never removed.
-  async fn unsubscribe(&self, client: u64, id: &Value, params: &Value) -> Message {
+  async fn unsubscribe(&self, client: u64, command: &Asked) -> Message {
+    let id = &command.id;
+    let asked: Unsubscribing = match command.read() {
+      Ok(asked) => asked,
+      Err(reason) => return error(id, "invalid argument", &format!("session.unsubscribe: {reason}")),
+    };
     let removed: Vec<Subscription> = {
       let mut clients = lock(&self.clients);
       let Some(joined) = clients.get_mut(&client) else {
         return error(id, "invalid argument", "the client has left");
       };
-      let (gone, kept): (Vec<Subscription>, Vec<Subscription>) =
-        match (strings(&params["subscriptions"]), strings(&params["events"])) {
-          (Some(named), _) => {
-            if named
-              .iter()
-              .any(|name| !joined.subscriptions.iter().any(|own| own.id.as_deref() == Some(name)))
-            {
-              return error(id, "invalid argument", "no such subscription");
-            }
-            std::mem::take(&mut joined.subscriptions)
-              .into_iter()
-              .partition(|own| own.id.as_ref().is_some_and(|own| named.contains(own)))
-          },
-          (None, Some(events)) => std::mem::take(&mut joined.subscriptions)
+      let (gone, kept): (Vec<Subscription>, Vec<Subscription>) = match (asked.subscriptions, asked.events) {
+        (Some(named), _) => {
+          if named
+            .iter()
+            .any(|name| !joined.subscriptions.iter().any(|own| own.id.as_deref() == Some(name)))
+          {
+            return error(id, "invalid argument", "no such subscription");
+          }
+          std::mem::take(&mut joined.subscriptions)
             .into_iter()
-            .partition(|own| own.events.iter().any(|event| events.contains(event))),
-          (None, None) => return error(id, "invalid argument", "session.unsubscribe names nothing"),
-        };
+            .partition(|own| own.id.as_ref().is_some_and(|own| named.contains(own)))
+        },
+        (None, Some(events)) => std::mem::take(&mut joined.subscriptions)
+          .into_iter()
+          .partition(|own| own.events.iter().any(|event| events.contains(event))),
+        (None, None) => return error(id, "invalid argument", "session.unsubscribe names nothing"),
+      };
       joined.subscriptions = kept;
       gone
     };
@@ -486,7 +563,7 @@ impl Relay {
       return error(id, "invalid argument", "no such subscription");
     }
     self.forget(&removed).await;
-    success(id, &json!({}))
+    success(id, "{}")
   }
 
   async fn forget(&self, subscriptions: &[Subscription]) {
@@ -496,8 +573,7 @@ impl Relay {
     }
     if let Err(failed) = self
       .session
-      .transport
-      .send(&ferridriver_bidi_proto::session::Unsubscribe {
+      .send(&Unsubscribe {
         events: None,
         subscriptions: Some(&ids),
       })
@@ -522,9 +598,9 @@ impl Relay {
       )
     };
     self.forget(&subscriptions).await;
-    for (method, params) in added.into_iter().rev() {
-      if let Err(failed) = self.session.transport.send_command(method, params).await {
-        tracing::debug!(target: "ferridriver::browser_server", %failed, method, "what a client added outlived it");
+    for added in added.into_iter().rev() {
+      if let Err(failed) = self.session.send_prepared::<EmptyResponse>(&added.removal()).await {
+        tracing::debug!(target: "ferridriver::browser_server", %failed, ?added, "what a client added outlived it");
       }
     }
   }
@@ -532,7 +608,7 @@ impl Relay {
 
 #[cfg(test)]
 mod tests {
-  use super::{Subscription, Tree};
+  use super::{Added, BaseInfo, Place, Subscription, Tree};
   use serde_json::json;
 
   fn subscription(events: &[&str], contexts: Option<&[&str]>, user_contexts: Option<&[&str]>) -> Subscription {
@@ -545,24 +621,30 @@ mod tests {
     }
   }
 
+  fn info(told: serde_json::Value) -> BaseInfo {
+    serde_json::from_value(told).unwrap()
+  }
+
+  fn place(params: serde_json::Value) -> Place {
+    serde_json::from_value(params).unwrap()
+  }
+
   #[test]
   fn what_a_client_adds_is_removed_by_its_own_command() {
+    let intercept = || Some(Added::Intercept("i1".to_owned()));
+    assert_eq!(Added::by("network.addIntercept", br#"{"intercept":"i1"}"#), intercept());
     assert_eq!(
-      super::addition("network.addIntercept", &json!({ "intercept": "i1" })),
-      Some(("network.removeIntercept", json!({ "intercept": "i1" })))
+      Added::removed_by("network.removeIntercept", br#"{"intercept":"i1"}"#),
+      intercept()
     );
+    let removal = intercept().unwrap().removal();
+    assert_eq!(removal.method(), "network.removeIntercept");
+    assert_eq!(removal.params().unwrap().get(), r#"{"intercept":"i1"}"#);
     assert_eq!(
-      super::removal("network.removeIntercept", &json!({ "intercept": "i1" })),
-      Some(("network.removeIntercept", json!({ "intercept": "i1" })))
+      Added::by("browser.createUserContext", br#"{"userContext":"u1"}"#),
+      Some(Added::UserContext("u1".to_owned()))
     );
-    assert_eq!(
-      super::addition("browser.createUserContext", &json!({ "userContext": "u1" })),
-      Some(("browser.removeUserContext", json!({ "userContext": "u1" })))
-    );
-    assert_eq!(
-      super::addition("browsingContext.create", &json!({ "context": "c1" })),
-      None
-    );
+    assert_eq!(Added::by("browsingContext.create", br#"{"context":"c1"}"#), None);
   }
 
   #[test]
@@ -578,22 +660,22 @@ mod tests {
   fn a_context_covers_the_frames_inside_it_and_a_user_context_its_pages() {
     let mut tree = Tree::default();
     tree.add(
-      &json!({ "context": "tab", "userContext": "acme", "children": [{ "context": "frame", "children": [] }] }),
+      &info(json!({ "context": "tab", "userContext": "acme", "children": [{ "context": "frame", "children": [] }] })),
       None,
     );
-    tree.add(&json!({ "context": "other", "userContext": "default" }), None);
+    tree.add(&info(json!({ "context": "other", "userContext": "default" })), None);
     let tab = subscription(&["log"], Some(&["tab"]), None);
-    assert!(tree.covers(&tab, &json!({ "source": { "context": "frame" } })));
-    assert!(!tree.covers(&tab, &json!({ "context": "other" })));
-    assert!(!tree.covers(&tab, &json!({})));
+    assert!(tree.covers(&tab, &place(json!({ "source": { "context": "frame" } }))));
+    assert!(!tree.covers(&tab, &place(json!({ "context": "other" }))));
+    assert!(!tree.covers(&tab, &place(json!({}))));
     let acme = subscription(&["network"], None, Some(&["acme"]));
-    assert!(tree.covers(&acme, &json!({ "context": "frame" })));
-    assert!(!tree.covers(&acme, &json!({ "context": "other" })));
+    assert!(tree.covers(&acme, &place(json!({ "context": "frame" }))));
+    assert!(!tree.covers(&acme, &place(json!({ "context": "other" }))));
     tree.remove("frame");
     assert!(
-      !tree.covers(&acme, &json!({ "context": "frame" })),
+      !tree.covers(&acme, &place(json!({ "context": "frame" }))),
       "a frame gone is no one's"
     );
-    assert!(tree.covers(&subscription(&["log"], None, None), &json!({})));
+    assert!(tree.covers(&subscription(&["log"], None, None), &place(json!({}))));
   }
 }

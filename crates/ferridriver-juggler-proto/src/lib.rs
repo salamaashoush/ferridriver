@@ -19,7 +19,7 @@ pub mod runtime;
 
 pub use events::JugglerEvent;
 use ferridriver_types::protocol::present;
-pub use ferridriver_types::protocol::{Command, EmptyResponse};
+pub use ferridriver_types::protocol::{Command, EmptyResponse, Event};
 pub use revision::FIREFOX_BUILD;
 
 #[cfg(test)]

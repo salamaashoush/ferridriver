@@ -1,7 +1,7 @@
 //! The envelope every message of the `WebKit` protocol comes in. What is
 //! inside stays text until someone asks for it by its type.
 
-use ferridriver_webkit_proto::WebKitEvent;
+use ferridriver_webkit_proto::{Event, WebKitEvent};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 

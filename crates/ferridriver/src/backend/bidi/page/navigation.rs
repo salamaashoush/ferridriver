@@ -1,6 +1,14 @@
 //! `BidiPage` frames and navigation.
 
-use super::{Arc, BidiPage, FerriError, FrameInfo, NavLifecycle, Response, Result, collect_frames, json};
+use ferridriver_bidi_proto::BidiEvent;
+use ferridriver_bidi_proto::browsing_context::{
+  Activate, ContextLocator, ContextLocatorValue, GetTree, LocateNodes, Locator, Navigate, ReadinessState, Reload,
+  TraverseHistory,
+};
+use ferridriver_bidi_proto::network::{Header, SetExtraHeaders};
+use ferridriver_bidi_proto::script::{CallFunction, Evaluate, LocalValue, ResultOwnership, Target};
+
+use super::{Arc, BidiPage, FerriError, FrameInfo, NavLifecycle, Response, Result, collect_frames};
 
 impl BidiPage {
   // ── Frames ──────────────────────────────────────────────────────────────
@@ -10,17 +18,15 @@ impl BidiPage {
   /// Returns an error when `browsingContext.getTree` fails or its response has no `contexts` array.
   /// A child frame whose name lookup fails keeps an empty name instead.
   pub async fn get_frame_tree(&self) -> Result<Vec<FrameInfo>> {
-    let result = self
-      .cmd("browsingContext.getTree", json!({"root": &*self.context_id}))
+    let tree = self
+      .send(&GetTree {
+        root: Some(&self.context_id),
+        ..Default::default()
+      })
       .await?;
-    let contexts = result
-      .get("contexts")
-      .and_then(|v| v.as_array())
-      .ok_or_else(|| FerriError::protocol("browsingContext.getTree", "missing contexts"))?;
-
     let mut frames = Vec::new();
-    for ctx in contexts {
-      collect_frames(ctx, None, &mut frames);
+    for context in tree.contexts {
+      collect_frames(context, None, &mut frames);
     }
 
     // BiDi doesn't include frame names in the context tree.
@@ -34,7 +40,7 @@ impl BidiPage {
     if !child_indices.is_empty() {
       let futs: Vec<_> = child_indices
         .iter()
-        .map(|&i| self.eval_internal("window.name", &frames[i].frame_id))
+        .map(|&i| self.evaluate_in("window.name", &frames[i].frame_id))
         .collect();
       let results = futures::future::join_all(futs).await;
       for (idx, result) in child_indices.into_iter().zip(results) {
@@ -64,7 +70,7 @@ impl BidiPage {
       self.wait_context_ready(frame_id).await?;
       self.ensure_engine_injected_in(frame_id).await?;
     }
-    self.eval_internal(expression, frame_id).await
+    self.evaluate_in(expression, frame_id).await
   }
 
   /// Mark a child frame's owner `<iframe>` element with the child's
@@ -85,46 +91,31 @@ impl BidiPage {
     streamer_global: &str,
   ) -> Result<()> {
     let located = self
-      .cmd(
-        "browsingContext.locateNodes",
-        json!({
-          "context": parent_frame_id,
-          "locator": { "type": "context", "value": { "context": child_frame_id } },
+      .send(&LocateNodes {
+        context: parent_frame_id,
+        locator: Locator::Context(ContextLocator {
+          value: ContextLocatorValue {
+            context: child_frame_id.to_owned(),
+          },
         }),
-      )
+        ..Default::default()
+      })
       .await?;
-    let shared_id = located
-      .get("nodes")
-      .and_then(|n| n.get(0))
-      .and_then(|n| n.get("sharedId"))
-      .and_then(serde_json::Value::as_str)
-      .ok_or_else(|| FerriError::protocol("browsingContext.locateNodes", "no node for child frame"))?
-      .to_string();
+    let owner = located.nodes.into_iter().next().and_then(|node| node.shared_id);
+    let owner = owner.ok_or_else(|| FerriError::protocol("browsingContext.locateNodes", "no node for child frame"))?;
     let declaration =
       format!("(el, frameId) => {{ const s = window[{streamer_global:?}]; if (s) s.markIframe(el, frameId); }}");
-    let result = self
-      .cmd(
-        "script.callFunction",
-        json!({
-          "functionDeclaration": declaration,
-          "target": { "context": parent_frame_id },
-          "arguments": [
-            { "type": "sharedReference", "sharedId": shared_id },
-            { "type": "string", "value": child_frame_id },
-          ],
-          "awaitPromise": false,
-          "resultOwnership": "none",
-        }),
-      )
-      .await?;
-    if result.get("type").and_then(serde_json::Value::as_str) == Some("exception") {
-      let text = result
-        .pointer("/exceptionDetails/text")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("markIframe threw");
-      return Err(FerriError::evaluation(text.to_string()));
-    }
-    Ok(())
+    self
+      .session
+      .run(CallFunction {
+        function_declaration: &declaration,
+        target: Target::context(parent_frame_id),
+        arguments: Some(&[LocalValue::node(owner), child_frame_id.into()]),
+        result_ownership: Some(ResultOwnership::None),
+        ..Default::default()
+      })
+      .await
+      .map(|_| ())
   }
 
   // ── Navigation ──────────────────────────────────────────────────────────
@@ -155,21 +146,13 @@ impl BidiPage {
     // requests on the same context.
     let had_referer = referer.is_some();
     if let Some(r) = referer {
-      let _ = self
-        .cmd(
-          "network.setExtraHeaders",
-          json!({
-            "headers": [{ "name": "Referer", "value": { "type": "string", "value": r } }],
-            "contexts": [&*self.context_id],
-          }),
-        )
-        .await;
+      let _ = self.send_extra_headers(&[Header::new("Referer", r)]).await;
     }
 
     let wait_state = Self::lifecycle_to_wait(lifecycle);
     let result = tokio::time::timeout_at(
       crate::backend::deadline_for(timeout_ms),
-      self.send_typed(&ferridriver_bidi_proto::browsing_context::Navigate {
+      self.send(&Navigate {
         context: &self.context_id,
         url,
         wait: Some(wait_state),
@@ -178,12 +161,7 @@ impl BidiPage {
     .await;
 
     if had_referer {
-      let _ = self
-        .cmd(
-          "network.setExtraHeaders",
-          json!({ "headers": [], "contexts": [&*self.context_id] }),
-        )
-        .await;
+      let _ = self.send_extra_headers(&[]).await;
     }
 
     match result {
@@ -198,12 +176,24 @@ impl BidiPage {
         };
         // A command that waited for the document answers after the
         // document's request was announced; `none` answers before it.
-        let announced = new_document && wait_state != ferridriver_bidi_proto::browsing_context::ReadinessState::None;
+        let announced = new_document && wait_state != ReadinessState::None;
         self.await_nav_response(grace, announced, deadline, timeout_ms).await
       },
       Ok(Err(e)) => Err(e),
       Err(_) => Err(FerriError::timeout(format!("navigating to {url}"), timeout_ms)),
     }
+  }
+
+  /// Have every request of the page carry `headers`, and no others of ours.
+  pub(super) async fn send_extra_headers(&self, headers: &[Header]) -> Result<()> {
+    self
+      .send(&SetExtraHeaders {
+        headers,
+        contexts: Some(&[&self.context_id]),
+        ..Default::default()
+      })
+      .await
+      .map(|_| ())
   }
 
   /// Resolve the main-document `Response` captured by the network
@@ -255,10 +245,7 @@ impl BidiPage {
     let ctx = Arc::clone(&self.context_id);
     let timeout = tokio::time::timeout(std::time::Duration::from_secs(30), async move {
       while let Some(event) = rx.recv().await {
-        if event.method == "browsingContext.load"
-          && let Some(c) = event.params.get("context").and_then(|v| v.as_str())
-          && c == &*ctx
-        {
+        if matches!(event.event(), Some(BidiEvent::BrowsingContextLoad(loaded)) if *loaded.context == *ctx) {
           return Ok(());
         }
       }
@@ -280,22 +267,21 @@ impl BidiPage {
   /// Returns an error when the `script.evaluate` command fails, and `FerriError::Unsupported` when
   /// `TestUtils.gc()` throws because the Firefox build has no `TestUtils`.
   pub async fn request_gc(&self) -> Result<()> {
-    let result = self
-      .cmd(
-        "script.evaluate",
-        json!({
-          "expression": "TestUtils.gc()",
-          "target": {"context": &*self.context_id},
-          "awaitPromise": true,
-        }),
-      )
-      .await?;
-    if result.get("type").and_then(|v| v.as_str()) == Some("exception") {
-      return Err(FerriError::unsupported(
+    let collected = self
+      .session
+      .run(Evaluate {
+        expression: "TestUtils.gc()",
+        target: Target::context(&*self.context_id),
+        await_promise: true,
+        ..Default::default()
+      })
+      .await;
+    match collected {
+      Err(FerriError::Evaluation(_)) => Err(FerriError::unsupported(
         "requestGC: TestUtils.gc() is unavailable in this Firefox build over WebDriver BiDi",
-      ));
+      )),
+      collected => collected.map(|_| ()),
     }
-    Ok(())
   }
 
   /// # Errors
@@ -303,7 +289,7 @@ impl BidiPage {
   /// Returns an error when the `browsingContext.activate` command fails.
   pub async fn bring_to_front(&self) -> Result<()> {
     self
-      .send_typed(&ferridriver_bidi_proto::browsing_context::Activate {
+      .send(&Activate {
         context: &self.context_id,
       })
       .await?;
@@ -322,7 +308,7 @@ impl BidiPage {
     let wait_state = Self::lifecycle_to_wait(lifecycle);
     let result = tokio::time::timeout_at(
       crate::backend::deadline_for(timeout_ms),
-      self.send_typed(&ferridriver_bidi_proto::browsing_context::Reload {
+      self.send(&Reload {
         context: &self.context_id,
         ignore_cache: None,
         wait: Some(wait_state),
@@ -335,7 +321,7 @@ impl BidiPage {
         self
           .await_nav_response(
             crate::network::NAV_REQUEST_GRACE,
-            wait_state != ferridriver_bidi_proto::browsing_context::ReadinessState::None,
+            wait_state != ReadinessState::None,
             deadline,
             timeout_ms,
           )
@@ -379,7 +365,7 @@ impl BidiPage {
     let mut rx = self.session.transport.tap_events();
     let result = tokio::time::timeout_at(
       deadline,
-      self.send_typed(&ferridriver_bidi_proto::browsing_context::TraverseHistory {
+      self.send(&TraverseHistory {
         context: &self.context_id,
         delta,
       }),
@@ -395,22 +381,27 @@ impl BidiPage {
 
     let is_new_document = tokio::time::timeout_at(deadline, async {
       while let Some(event) = rx.recv().await {
-        if event.params.get("context").and_then(|v| v.as_str()) != Some(&*self.context_id) {
-          continue;
-        }
-        match event.method.as_str() {
-          "browsingContext.historyUpdated" | "browsingContext.fragmentNavigated" => return Ok(false),
-          "browsingContext.navigationCommitted" if matches!(lifecycle, NavLifecycle::Commit) => return Ok(true),
-          "browsingContext.domContentLoaded"
-            if matches!(lifecycle, NavLifecycle::Commit | NavLifecycle::DomContentLoaded) =>
+        let ours = |context: &str| context == &*self.context_id;
+        match event.event() {
+          Some(BidiEvent::BrowsingContextHistoryUpdated(moved)) if ours(&moved.context) => return Ok(false),
+          Some(BidiEvent::BrowsingContextFragmentNavigated(moved)) if ours(&moved.context) => return Ok(false),
+          Some(BidiEvent::BrowsingContextNavigationCommitted(moved))
+            if ours(&moved.context) && matches!(lifecycle, NavLifecycle::Commit) =>
           {
             return Ok(true);
           },
-          "browsingContext.load" => return Ok(true),
-          "browsingContext.navigationFailed" | "browsingContext.navigationAborted" => {
+          Some(BidiEvent::BrowsingContextDomContentLoaded(moved))
+            if ours(&moved.context) && matches!(lifecycle, NavLifecycle::Commit | NavLifecycle::DomContentLoaded) =>
+          {
+            return Ok(true);
+          },
+          Some(BidiEvent::BrowsingContextLoad(moved)) if ours(&moved.context) => return Ok(true),
+          Some(
+            BidiEvent::BrowsingContextNavigationFailed(ended) | BidiEvent::BrowsingContextNavigationAborted(ended),
+          ) if ours(&ended.context) => {
             return Err(FerriError::Backend(format!("{label}: navigation aborted or failed")));
           },
-          "browsingContext.contextDestroyed" => {
+          Some(BidiEvent::BrowsingContextContextDestroyed(gone)) if ours(&gone.context) => {
             return Err(FerriError::target_closed(Some(
               "page closed during history traversal".to_string(),
             )));
@@ -439,7 +430,7 @@ impl BidiPage {
   /// parsed, and `FerriError::Evaluation` when it throws.
   pub async fn url(&self) -> Result<Option<String>> {
     self
-      .eval_internal("location.href", &self.context_id)
+      .evaluate_in("location.href", &self.context_id)
       .await
       .map(|v| v.and_then(|val| val.as_str().map(String::from)))
   }
@@ -450,7 +441,7 @@ impl BidiPage {
   /// parsed, and `FerriError::Evaluation` when it throws.
   pub async fn title(&self) -> Result<Option<String>> {
     self
-      .eval_internal("document.title", &self.context_id)
+      .evaluate_in("document.title", &self.context_id)
       .await
       .map(|v| v.and_then(|val| val.as_str().map(String::from)))
   }

@@ -1,8 +1,20 @@
 //! `BidiPage` file upload, network interception, lifecycle, init scripts, and exposed functions.
 
+use ferridriver_bidi_proto::BidiEvent;
+use ferridriver_bidi_proto::browsing_context::Close;
+use ferridriver_bidi_proto::input::SetFiles;
+use ferridriver_bidi_proto::network::{
+  AddIntercept, BeforeRequestSentParameters, CacheBehavior, ContinueRequest, InterceptPhase, RemoveIntercept,
+  SetCacheBehavior,
+};
+use ferridriver_bidi_proto::script::{
+  AddPreloadScript, CallFunction, ChannelArgument, ChannelValue, LocalValue, RemovePreloadScript, ResultOwnership,
+  SharedReference, Target,
+};
+
 use super::{
-  Arc, BINDING_CHANNEL, BidiPage, BidiSession, CONTEXT_SCRIPT, FerriError, FxHashMap, NetworkSettings, Ordering,
-  Result, RwLock, execute_bidi_route_action, json, parse_bidi_headers,
+  Arc, BINDING_CHANNEL, BidiPage, BidiSession, CONTEXT_SCRIPT, FerriError, NetworkSettings, Ordering, Result, RwLock,
+  execute_bidi_route_action, listeners,
 };
 
 impl BidiPage {
@@ -18,12 +30,15 @@ impl BidiPage {
   /// Returns an error when the `input.setFiles` command fails, or on a
   /// browser without it, when Classic `WebDriver` cannot send the paths.
   pub async fn set_input_files_element(&self, element: &super::super::BidiElement, paths: &[String]) -> Result<()> {
-    let params = json!({
-      "context": &*element.context_id,
-      "element": {"sharedId": element.shared_id},
-      "files": paths
-    });
-    if self.session.try_command("input.setFiles", params).await?.is_none() {
+    let command = SetFiles {
+      context: &element.context_id,
+      element: SharedReference {
+        shared_id: element.shared_id.clone(),
+        handle: None,
+      },
+      files: &paths.iter().map(String::as_str).collect::<Vec<_>>(),
+    };
+    if self.session.try_send(&command).await?.is_none() {
       // A node's shared id is its Classic element reference.
       let page = self.session.classic_page(&element.context_id)?;
       return crate::backend::webdriver::element::WebDriverElement::new(page, element.shared_id.clone())
@@ -63,31 +78,17 @@ impl BidiPage {
       // Register a single intercept for ALL requests on this context (no urlPatterns).
       // BiDi urlPatterns have limited syntax — filtering happens client-side via regex.
       // This matches Puppeteer's approach.
-      let result = self
-        .cmd(
-          "network.addIntercept",
-          json!({
-            "phases": ["beforeRequestSent"],
-            "contexts": [&*self.context_id]
-          }),
-        )
+      let added = self
+        .send(&AddIntercept {
+          phases: &[InterceptPhase::BeforeRequestSent],
+          contexts: Some(&[&self.context_id]),
+          ..Default::default()
+        })
         .await?;
-
-      let intercept_id = result
-        .get("intercept")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| FerriError::protocol("network.addIntercept", "missing intercept id"))?
-        .to_string();
-
-      self.intercept_ids.write().await.push(intercept_id);
+      self.intercept_ids.write().await.push(added.intercept);
       // A resource served from the page's memory cache is never requested,
       // so no route would see it.
-      let _ = self
-        .cmd(
-          "network.setCacheBehavior",
-          json!({ "cacheBehavior": "bypass", "contexts": [&*self.context_id] }),
-        )
-        .await;
+      self.set_cache(CacheBehavior::Bypass).await;
     }
 
     // Spawn the route-event listener exactly once per page. It reads the
@@ -100,59 +101,54 @@ impl BidiPage {
     Ok(())
   }
 
+  async fn set_cache(&self, cache_behavior: CacheBehavior) {
+    let command = SetCacheBehavior {
+      cache_behavior,
+      contexts: Some(&[&self.context_id]),
+    };
+    if let Err(error) = self.send(&command).await {
+      tracing::debug!("the page's cache stays as it was: {error}");
+    }
+  }
+
+  /// Give up the page's intercept, which no route needs any more.
+  async fn stop_intercepting(&self) {
+    for intercept in self.intercept_ids.write().await.drain(..) {
+      let _ = self.send(&RemoveIntercept { intercept: &intercept }).await;
+    }
+    self.set_cache(CacheBehavior::Default).await;
+  }
+
   /// Resolve one request an intercept blocked: through the page's routes
   /// when one matches, straight on otherwise.
   async fn resolve_blocked_request(
     session: &Arc<BidiSession>,
     routes: &Arc<RwLock<Vec<crate::route::RegisteredRoute>>>,
     network: &Arc<std::sync::Mutex<NetworkSettings>>,
-    event: &super::super::transport::BidiEvent,
+    sent: &BeforeRequestSentParameters,
   ) {
-    let req_obj = event.params.get("request");
-    let request_id = req_obj
-      .and_then(|v| v.get("request"))
-      .and_then(|v| v.as_str())
-      .unwrap_or("");
-    let url = req_obj
-      .and_then(|v| v.get("url"))
-      .and_then(|v| v.as_str())
-      .unwrap_or("");
-
+    let request = &sent.request;
     let has_match = {
       let guard = routes.read().await;
-      crate::route::any_matching_route(&guard, url)
+      crate::route::any_matching_route(&guard, &request.url)
     };
 
     if has_match {
-      let method = req_obj
-        .and_then(|r| r.get("method"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("GET");
-      let headers: FxHashMap<String, String> = req_obj
-        .and_then(|r| r.get("headers"))
-        .map_or_default(parse_bidi_headers);
-
+      let headers = crate::network::headers_array_to_map(&listeners::header_entries(&request.headers));
       // The original method/headers are forwarded when a `url` override
       // is applied (continue resolves to the new URL's content with the
       // request's own cookies/headers), so keep a copy before the
       // `InterceptedRequest` moves them into the handler's `Route`.
-      let orig_method = method.to_string();
+      let orig_method = request.method.clone();
       let orig_headers = headers.clone();
-      let body_size = req_obj
-        .and_then(|r| r.get("bodySize"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-      let resource_type = req_obj
-        .map_or("", |r| super::listeners::resource_type_from_bidi(r, &event.params))
-        .to_string();
-
+      let body_size = request.body_size.unwrap_or(0);
       let mut intercepted = crate::route::InterceptedRequest {
-        request_id: request_id.to_string(),
-        url: url.to_string(),
-        method: method.to_string(),
+        request_id: request.request.clone(),
+        url: request.url.clone(),
+        method: request.method.clone(),
         headers,
         post_data: None,
-        resource_type,
+        resource_type: listeners::resource_type(request, sent.initiator.as_ref()).to_string(),
       };
 
       // Resolve each blocked request on its own task — running the
@@ -162,7 +158,7 @@ impl BidiPage {
       // whose requests then hung blocked forever. Same shape as
       // the CDP Fetch listener.
       let session2 = Arc::clone(session);
-      let request_id_owned = request_id.to_string();
+      let request_id_owned = request.request.clone();
       let routes2 = Arc::clone(routes);
       let network = Arc::clone(network);
       tokio::spawn(async move {
@@ -174,7 +170,7 @@ impl BidiPage {
         let action = crate::route::run_route_chain(&routes2, intercepted).await;
         let network = network.lock().map_or_default(|settings| settings.clone());
         execute_bidi_route_action(
-          &session2.transport,
+          &session2,
           &request_id_owned,
           action,
           &orig_method,
@@ -185,16 +181,12 @@ impl BidiPage {
       });
     } else {
       let session2 = Arc::clone(session);
-      let request_id_owned = request_id.to_string();
+      let request_id_owned = request.request.clone();
       tokio::spawn(async move {
         let _ = session2
-          .transport
-          .send(&ferridriver_bidi_proto::network::ContinueRequest {
+          .send(&ContinueRequest {
             request: &request_id_owned,
-            body: None,
-            headers: None,
-            method: None,
-            url: None,
+            ..Default::default()
           })
           .await;
       });
@@ -236,15 +228,10 @@ impl BidiPage {
           (None, None) => None,
         };
         let Some(event) = event else { break };
-        if event.method != "network.beforeRequestSent" {
+        let Some(BidiEvent::NetworkBeforeRequestSent(sent)) = event.event() else {
           continue;
-        }
-        let is_blocked = event
-          .params
-          .get("isBlocked")
-          .and_then(serde_json::Value::as_bool)
-          .unwrap_or(false);
-        if !is_blocked {
+        };
+        if !sent.is_blocked {
           continue;
         }
         // The intercept covers this page's iframes too, whose requests
@@ -253,22 +240,13 @@ impl BidiPage {
         // or that it was forwarded here as this page's.
         let blocked_by_us = forwarded.is_some() || {
           let ours = intercept_ids.read().await;
-          event
-            .params
-            .get("intercepts")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|ids| {
-              ids
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .any(|id| ours.iter().any(|o| o == id))
-            })
+          sent.intercepts.iter().flatten().any(|id| ours.contains(id))
         };
         if !blocked_by_us {
           continue;
         }
 
-        Self::resolve_blocked_request(&session, &routes, &network, &event).await;
+        Self::resolve_blocked_request(&session, &routes, &network, sent).await;
       }
     });
     self.track_listener(route_listener.abort_handle());
@@ -302,16 +280,7 @@ impl BidiPage {
 
     // If no routes left, remove the intercept entirely
     if routes.is_empty() {
-      let mut ids = self.intercept_ids.write().await;
-      for id in ids.drain(..) {
-        let _ = self.cmd("network.removeIntercept", json!({"intercept": id})).await;
-      }
-      let _ = self
-        .cmd(
-          "network.setCacheBehavior",
-          json!({ "cacheBehavior": "default", "contexts": [&*self.context_id] }),
-        )
-        .await;
+      self.stop_intercepting().await;
     }
 
     Ok(())
@@ -339,16 +308,7 @@ impl BidiPage {
     let mut routes = self.routes.write().await;
     crate::route::remove_all_routes(&mut routes, scope);
     if routes.is_empty() {
-      let mut ids = self.intercept_ids.write().await;
-      for id in ids.drain(..) {
-        let _ = self.cmd("network.removeIntercept", json!({"intercept": id})).await;
-      }
-      let _ = self
-        .cmd(
-          "network.setCacheBehavior",
-          json!({ "cacheBehavior": "default", "contexts": [&*self.context_id] }),
-        )
-        .await;
+      self.stop_intercepting().await;
     }
     Ok(())
   }
@@ -363,13 +323,10 @@ impl BidiPage {
     // — true fires `beforeunload` handlers before unloading the context.
     // Mirrors Playwright's `bidiPage.ts:_closePage` param naming.
     self
-      .cmd(
-        "browsingContext.close",
-        json!({
-          "context": &*self.context_id,
-          "promptUnload": opts.run_before_unload.unwrap_or(false),
-        }),
-      )
+      .send(&Close {
+        context: &self.context_id,
+        prompt_unload: Some(opts.run_before_unload.unwrap_or(false)),
+      })
       .await?;
     // Whether it closes is for the page's user to say, and
     // `contextDestroyed` tells.
@@ -420,25 +377,17 @@ impl BidiPage {
   /// Returns an error when `script.addPreloadScript` fails or its response has no script id.
   pub async fn add_init_script(&self, source: &str) -> Result<String> {
     let wrapped = format!("() => {{ {source} }}");
-    let result = self
-      .cmd(
-        "script.addPreloadScript",
-        json!({
-          "functionDeclaration": wrapped,
-          "contexts": [&*self.context_id]
-        }),
-      )
+    let added = self
+      .send(&AddPreloadScript {
+        function_declaration: &wrapped,
+        contexts: Some(&[&self.context_id]),
+        ..Default::default()
+      })
       .await?;
-
-    let bidi_id = result
-      .get("script")
-      .and_then(|v| v.as_str())
-      .ok_or_else(|| FerriError::protocol("script.addPreloadScript", "missing script id"))?
-      .to_string();
 
     // Generate our own stable identifier
     let our_id = format!("init-{}", self.preload_scripts.read().await.len());
-    self.preload_scripts.write().await.insert(our_id.clone(), bidi_id);
+    self.preload_scripts.write().await.insert(our_id.clone(), added.script);
 
     Ok(our_id)
   }
@@ -474,9 +423,7 @@ impl BidiPage {
       // Every page of the context holds the identifier; the first to
       // give it up removes the one preload behind it.
       if let Some(script) = self.session.scopes.take_script(&self.user_context, key) {
-        self
-          .cmd("script.removePreloadScript", json!({"script": script}))
-          .await?;
+        self.send(&RemovePreloadScript { script: &script }).await?;
       }
       return Ok(());
     }
@@ -487,9 +434,7 @@ impl BidiPage {
       .remove(identifier)
       .ok_or_else(|| FerriError::invalid_argument("identifier", format!("init script '{identifier}' not found")))?;
 
-    self
-      .cmd("script.removePreloadScript", json!({"script": bidi_id}))
-      .await?;
+    self.send(&RemovePreloadScript { script: &bidi_id }).await?;
     Ok(())
   }
 
@@ -541,18 +486,13 @@ impl BidiPage {
         }};
       }}"
     );
-    let channel_arg = json!([{
-      "type": "channel",
-      "value": { "channel": BINDING_CHANNEL },
-    }]);
-
-    self
-      .preload(&format!("binding:{name}"), &js, &channel_arg, context_wide)
-      .await?;
+    self.preload(&format!("binding:{name}"), &js, context_wide).await?;
 
     // Also execute it now in every live frame (Playwright does the
     // same for already-live realms, with the same channel argument).
-    self.call_in_frames(&js, &channel_arg).await;
+    self
+      .call_in_frames(&js, &[LocalValue::Channel(ChannelValue::new(BINDING_CHANNEL))])
+      .await;
 
     self.exposed_fns.write().await.insert(name.to_string(), binding);
     Ok(())
@@ -585,26 +525,26 @@ impl BidiPage {
 
   /// Register a channel preload script: on this page, or once on its
   /// user context when the whole context has it.
-  async fn preload(&self, name: &str, function: &str, arguments: &serde_json::Value, context_wide: bool) -> Result<()> {
+  async fn preload(&self, name: &str, function: &str, context_wide: bool) -> Result<()> {
+    let arguments = [ChannelArgument {
+      value: ChannelValue::new(BINDING_CHANNEL).value,
+    }];
+    let mut command = AddPreloadScript {
+      function_declaration: function,
+      arguments: Some(&arguments),
+      ..Default::default()
+    };
+    let (page, context): ([&str; 1], [&str; 1]) = ([&self.context_id], [&self.user_context]);
     if !context_wide {
-      self
-        .cmd(
-          "script.addPreloadScript",
-          json!({"functionDeclaration": function, "arguments": arguments, "contexts": [&*self.context_id]}),
-        )
-        .await?;
-      return Ok(());
+      command.contexts = Some(&page);
+      return self.send(&command).await.map(|_| ());
     }
     let scopes = &self.session.scopes;
     if !scopes.claim_preload(&self.user_context, name) {
       return Ok(());
     }
-    let installed = self
-      .cmd(
-        "script.addPreloadScript",
-        json!({"functionDeclaration": function, "arguments": arguments, "userContexts": [&*self.user_context]}),
-      )
-      .await;
+    command.user_contexts = Some(&context);
+    let installed = self.send(&command).await;
     if installed.is_err() {
       scopes.release_preload(&self.user_context, name);
     }
@@ -639,15 +579,13 @@ impl BidiPage {
       }}",
       controller = crate::protocol::BINDINGS_CONTROLLER,
     );
-    let channel_arg = json!([{
-      "type": "channel",
-      "value": { "channel": BINDING_CHANNEL },
-    }]);
-    self.preload("controller", &js, &channel_arg, context_wide).await?;
+    self.preload("controller", &js, context_wide).await?;
     if *installed {
       return Ok(());
     }
-    self.call_in_frames(&js, &channel_arg).await;
+    self
+      .call_in_frames(&js, &[LocalValue::Channel(ChannelValue::new(BINDING_CHANNEL))])
+      .await;
     *installed = true;
     Ok(())
   }
@@ -659,29 +597,27 @@ impl BidiPage {
   pub async fn remove_exposed_function(&self, name: &str) -> Result<()> {
     self.exposed_fns.write().await.remove(name);
     let js = format!("() => {{ delete window['{name}'] }}");
-    self.call_in_frames(&js, &json!([])).await;
+    self.call_in_frames(&js, &[]).await;
     Ok(())
   }
 
   /// Call `function` in the document of every frame of this page; the
   /// page's own document alone if its frames cannot be listed.
-  async fn call_in_frames(&self, function: &str, arguments: &serde_json::Value) {
+  async fn call_in_frames(&self, function: &str, arguments: &[LocalValue]) {
     let contexts = match self.get_frame_tree().await {
       Ok(frames) => frames.into_iter().map(|frame| frame.frame_id).collect(),
       Err(_) => vec![self.context_id.to_string()],
     };
     for context in contexts {
       let _ = self
-        .cmd(
-          "script.callFunction",
-          json!({
-            "functionDeclaration": function,
-            "arguments": arguments,
-            "target": {"context": context},
-            "awaitPromise": false,
-            "resultOwnership": "none"
-          }),
-        )
+        .session
+        .run(CallFunction {
+          function_declaration: function,
+          arguments: Some(arguments),
+          target: Target::context(context),
+          result_ownership: Some(ResultOwnership::None),
+          ..Default::default()
+        })
         .await;
     }
   }

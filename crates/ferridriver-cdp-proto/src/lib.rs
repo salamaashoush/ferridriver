@@ -41,7 +41,7 @@ pub mod web_mcp;
 
 pub use events::CdpEvent;
 use ferridriver_types::protocol::present;
-pub use ferridriver_types::protocol::{Command, EmptyResponse};
+pub use ferridriver_types::protocol::{Command, EmptyResponse, Event};
 use serde::Deserialize;
 
 /// The site a partitioned cookie is kept for. Chrome before 129 gives the

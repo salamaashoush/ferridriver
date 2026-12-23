@@ -1,20 +1,35 @@
-//! `BiDi` `permissions` module.
+//! The `permissions` module.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{Command, EmptyResponse};
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PermissionDescriptor<'a> {
-  pub name: &'a str,
+pub struct PermissionDescriptor {
+  #[serde(default)]
+  pub name: String,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum PermissionState {
+  #[serde(rename = "granted")]
+  Granted,
+  #[serde(rename = "denied")]
+  Denied,
+  #[serde(rename = "prompt")]
+  Prompt,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetPermission<'a> {
-  pub descriptor: PermissionDescriptor<'a>,
-  pub state: &'a str,
+  pub descriptor: PermissionDescriptor,
+  pub state: PermissionState,
   pub origin: &'a str,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub user_context: Option<&'a str>,

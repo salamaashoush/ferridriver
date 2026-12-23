@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use ferridriver_driver::json_scan::scan_envelope;
 use ferridriver_error::Result as FerriResult;
-use ferridriver_juggler_proto::{Command, JugglerEvent, browser, page};
+use ferridriver_juggler_proto::{Command, Event, JugglerEvent, browser, page};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;

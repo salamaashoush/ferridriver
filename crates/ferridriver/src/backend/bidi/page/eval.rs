@@ -1,6 +1,9 @@
 //! `BidiPage` JavaScript evaluation, elements, content, utility eval, and handle disposal.
 
-use super::{AnyElement, Arc, BidiElement, BidiPage, EvaluateResult, FerriError, Result, json};
+use ferridriver_bidi_proto::BidiEvent;
+use ferridriver_bidi_proto::script::{CallFunction, Disown, Evaluate, RemoteValue, ResultOwnership, Target};
+
+use super::{AnyElement, Arc, BidiElement, BidiPage, FerriError, Result, remote};
 
 impl BidiPage {
   // ── JavaScript ──────────────────────────────────────────────────────────
@@ -55,7 +58,7 @@ impl BidiPage {
     // Fast path: query readiness directly. A successful evaluate also
     // proves the context is reachable. A probe the operation's deadline
     // cut off says nothing about the child, and the operation is over.
-    match self.eval_internal("document.readyState", ctx).await {
+    match self.evaluate_in("document.readyState", ctx).await {
       Ok(Some(v)) if v.as_str().is_some_and(|s| s == "interactive" || s == "complete") => return Ok(()),
       Err(error) if error.is_timeout_error() => return Err(error),
       _ => {},
@@ -68,10 +71,9 @@ impl BidiPage {
     let waited = budget
       .wait(async move {
         while let Some(event) = rx.recv().await {
-          if matches!(
-            event.method.as_str(),
-            "browsingContext.domContentLoaded" | "browsingContext.load"
-          ) && event.params.get("context").and_then(|v| v.as_str()) == Some(target.as_str())
+          if let Some(BidiEvent::BrowsingContextDomContentLoaded(ready) | BidiEvent::BrowsingContextLoad(ready)) =
+            event.event()
+            && ready.context == target
           {
             return;
           }
@@ -90,7 +92,7 @@ impl BidiPage {
   /// Returns an error when the `script.evaluate` command fails or its result cannot be parsed, and
   /// `FerriError::Evaluation` when the expression throws.
   pub async fn evaluate(&self, expression: &str) -> Result<Option<serde_json::Value>> {
-    self.eval_internal(expression, &self.context_id).await
+    self.evaluate_in(expression, &self.context_id).await
   }
 
   // ── Elements ────────────────────────────────────────────────────────────
@@ -150,61 +152,48 @@ impl BidiPage {
       self.ensure_engine_injected_in(fid).await?;
     }
 
-    let result = if is_function {
+    let target = Target::context(target_ctx);
+    let found = if is_function {
       self
-        .cmd(
-          "script.callFunction",
-          json!({
-            "functionDeclaration": js,
-            "target": {"context": target_ctx},
-            "awaitPromise": true,
-            "resultOwnership": "root"
-          }),
-        )
+        .session
+        .run(CallFunction {
+          function_declaration: js,
+          target,
+          await_promise: true,
+          result_ownership: Some(ResultOwnership::Root),
+          ..Default::default()
+        })
         .await?
     } else {
       self
-        .cmd(
-          "script.evaluate",
-          json!({
-            "expression": js,
-            "target": {"context": target_ctx},
-            "awaitPromise": true,
-            "resultOwnership": "root"
-          }),
-        )
+        .session
+        .run(Evaluate {
+          expression: js,
+          target,
+          await_promise: true,
+          result_ownership: Some(ResultOwnership::Root),
+          ..Default::default()
+        })
         .await?
     };
-
-    let eval_result: EvaluateResult = serde_json::from_value(result)
-      .map_err(|e| FerriError::protocol("script.callFunction", format!("BiDi evaluate_to_element parse: {e}")))?;
-
-    match eval_result {
-      EvaluateResult::Success { result: remote_val } => {
-        let shared_ref = remote_val.as_shared_reference().ok_or_else(|| {
-          FerriError::protocol("script.callFunction", "evaluate_to_element: result is not a DOM node")
-        })?;
-        // Element belongs to the realm we evaluated in.
-        let owning_ctx: Arc<str> = match frame_id {
-          Some(fid) => Arc::from(fid),
-          None => Arc::clone(&self.context_id),
-        };
-        // Record the realm so that when this element is repackaged as a
-        // `JSHandle`/`ElementHandle` and later evaluated against (with
-        // `frame_id = None`), `call_utility_evaluate` re-targets the
-        // owning child context instead of the page's main context.
-        self.remember_handle_realm(&shared_ref.shared_id, &owning_ctx);
-        Ok(AnyElement::Bidi(BidiElement::new(
-          Arc::clone(&self.session),
-          owning_ctx,
-          shared_ref.shared_id,
-        )))
-      },
-      EvaluateResult::Exception { exception_details } => Err(FerriError::evaluation(format!(
-        "JS error in evaluate_to_element: {}",
-        exception_details.text
-      ))),
-    }
+    let shared_id = found
+      .shared_id()
+      .ok_or_else(|| FerriError::protocol("script.callFunction", "evaluate_to_element: result is not a DOM node"))?;
+    // Element belongs to the realm we evaluated in.
+    let owning_ctx: Arc<str> = match frame_id {
+      Some(fid) => Arc::from(fid),
+      None => Arc::clone(&self.context_id),
+    };
+    // Record the realm so that when this element is repackaged as a
+    // `JSHandle`/`ElementHandle` and later evaluated against (with
+    // `frame_id = None`), `call_utility_evaluate` re-targets the
+    // owning child context instead of the page's main context.
+    self.remember_handle_realm(shared_id, &owning_ctx);
+    Ok(AnyElement::Bidi(BidiElement::new(
+      Arc::clone(&self.session),
+      owning_ctx,
+      shared_id.to_owned(),
+    )))
   }
 
   // ── Content ─────────────────────────────────────────────────────────────
@@ -215,7 +204,7 @@ impl BidiPage {
   /// its result cannot be parsed, and `FerriError::Evaluation` when it throws.
   pub async fn content(&self) -> Result<String> {
     let result = self
-      .eval_internal("document.documentElement.outerHTML", &self.context_id)
+      .evaluate_in("document.documentElement.outerHTML", &self.context_id)
       .await?;
     Ok(result.and_then(|v| v.as_str().map(String::from)).unwrap_or_default())
   }
@@ -226,18 +215,28 @@ impl BidiPage {
   /// fails.
   pub async fn set_content(&self, html: &str) -> Result<()> {
     self
-      .cmd_retry_context(
-        "script.callFunction",
-        json!({
-          "functionDeclaration": "(html) => { document.open(); document.write(html); document.close(); }",
-          "target": {"context": &*self.context_id},
-          "arguments": [{"type": "string", "value": html}],
-          "awaitPromise": false,
-          "resultOwnership": "none"
-        }),
+      .write_document(
+        "(html) => { document.open(); document.write(html); document.close(); }",
+        html,
       )
-      .await?;
-    Ok(())
+      .await
+      .map(|_| ())
+  }
+
+  /// Hand `html` to `function` in the page's document.
+  async fn write_document(&self, function: &str, html: &str) -> Result<RemoteValue> {
+    let arguments = [html.into()];
+    self
+      .retry_context(|| {
+        self.session.run(CallFunction {
+          function_declaration: function,
+          target: Target::context(&*self.context_id),
+          arguments: Some(&arguments),
+          result_ownership: Some(ResultOwnership::None),
+          ..Default::default()
+        })
+      })
+      .await
   }
 
   /// Write `html` into the document and evaluate the `readyState`/iframe check
@@ -252,19 +251,8 @@ impl BidiPage {
     } else {
       "(html) => { document.open(); document.write(html); document.close(); return document.readyState === 'complete' ? (document.querySelector('iframe,frame') ? 2 : 1) : 0; }"
     };
-    let result = self
-      .cmd_retry_context(
-        "script.callFunction",
-        json!({
-          "functionDeclaration": decl,
-          "target": {"context": &*self.context_id},
-          "arguments": [{"type": "string", "value": html}],
-          "awaitPromise": false,
-          "resultOwnership": "none"
-        }),
-      )
-      .await?;
-    Ok(result.pointer("/result/value").cloned())
+    let state = self.write_document(decl, html).await?;
+    Ok(remote::json(&state))
   }
 
   // ── Utility-script evaluate (Playwright `page.evaluate(fn, arg)`) ──────
@@ -342,7 +330,6 @@ impl BidiPage {
     return_by_value: bool,
   ) -> Result<crate::js_handle::EvaluateResult> {
     use crate::protocol::HandleId;
-    use serde_json::json;
 
     self.ensure_engine_injected().await?;
 
@@ -381,7 +368,7 @@ impl BidiPage {
       fn_source,
       args,
       handles,
-      json!({"context":target_ctx}),
+      Target::context(target_ctx),
       is_function,
       return_by_value,
     ))
@@ -394,20 +381,17 @@ impl BidiPage {
     arg: &crate::protocol::SerializedArgument,
     frame_id: &str,
   ) -> Result<crate::protocol::SerializedValue> {
-    let target = json!({"context":frame_id,"sandbox":"__ferridriver_webmcp"});
-    let injected = self
-      .cmd(
-        "script.evaluate",
-        json!({
-          "expression":crate::selectors::UTILITY_SCRIPT_JS,
-          "target":&target, "awaitPromise":true, "resultOwnership":"none",
-        }),
-      )
+    let target = Target::sandboxed(frame_id, "__ferridriver_webmcp");
+    self
+      .session
+      .run(Evaluate {
+        expression: crate::selectors::UTILITY_SCRIPT_JS,
+        target: target.clone(),
+        await_promise: true,
+        result_ownership: Some(ResultOwnership::None),
+        ..Default::default()
+      })
       .await?;
-    let injected: super::super::types::EvaluateResult = serde_json::from_value(injected)?;
-    if let super::super::types::EvaluateResult::Exception { exception_details } = injected {
-      return Err(FerriError::evaluation(exception_details.text));
-    }
     match self
       .call_utility_in_target(
         source,
@@ -431,199 +415,29 @@ impl BidiPage {
     fn_source: &str,
     args: &[crate::protocol::SerializedValue],
     handles: &[crate::protocol::HandleId],
-    target: serde_json::Value,
+    target: Target,
     is_function: Option<bool>,
     return_by_value: bool,
   ) -> Result<crate::js_handle::EvaluateResult> {
-    use crate::protocol::HandleId;
-    let target_ctx = target["context"]
-      .as_str()
-      .ok_or_else(|| FerriError::protocol("utility evaluation", "missing browsing context"))?
-      .to_owned();
-    let args_json = serde_json::to_string(args)?;
-    let count = args.len();
-
-    let is_fn_local = match is_function {
-      Some(true) => json!({"type": "boolean", "value": true}),
-      Some(false) => json!({"type": "boolean", "value": false}),
-      None => json!({"type": "undefined"}),
-    };
-
-    let mut arguments = vec![
-      is_fn_local,
-      json!({"type": "boolean", "value": return_by_value}),
-      json!({"type": "string", "value": fn_source}),
-      json!({"type": "number", "value": count}),
-      json!({"type": "string", "value": args_json}),
-    ];
-    for handle in handles {
-      match handle {
-        HandleId::Bidi { shared_id, handle } => {
-          // BiDi has two distinct handle shapes: `sharedReference`
-          // is DOM-node-only (cross-context node identity via UUID)
-          // and `handle` is any retained remote (Object, Array,
-          // Function, Map, Set, etc.) via the per-session handle
-          // registry. Prefer `handle` when present — it's the more
-          // general form that also works for nodes inside a single
-          // context. Only fall back to `sharedReference` when the
-          // remote is a node without a retained handle.
-          if let Some(h) = handle {
-            arguments.push(json!({"type": "handle", "handle": h}));
-          } else if !shared_id.is_empty() {
-            arguments.push(json!({"type": "sharedReference", "sharedId": shared_id}));
-          } else {
-            return Err(FerriError::invalid_argument(
-              "handles",
-              "BiDi handle carries neither sharedId nor handle",
-            ));
-          }
-        },
-        _ => {
-          return Err(FerriError::invalid_argument(
-            "handles",
-            "call_utility_evaluate: non-BiDi handle in arg.handles on BiDi backend",
-          ));
-        },
-      }
+    let context = target.context.clone().unwrap_or_default();
+    let arguments = remote::utility_arguments(is_function, return_by_value, fn_source, args, handles)?;
+    let result = self
+      .session
+      .run(CallFunction {
+        function_declaration: crate::backend::common::UTILITY_EVAL_WRAPPER,
+        target,
+        arguments: Some(&arguments),
+        await_promise: true,
+        result_ownership: Some(remote::kept(return_by_value)),
+        ..Default::default()
+      })
+      .await?;
+    // Remember which realm it came from, so that a later
+    // `JSHandle::evaluate` (dispatched with `frame_id = None`) goes there.
+    for name in [result.shared_id(), result.handle()].into_iter().flatten() {
+      self.remember_handle_realm(name, &context);
     }
-
-    let params = json!({
-      "functionDeclaration": crate::backend::common::UTILITY_EVAL_WRAPPER,
-      "target": target,
-      "arguments": arguments,
-      "awaitPromise": true,
-      "resultOwnership": if return_by_value { "none" } else { "root" },
-    });
-
-    let response = self.cmd("script.callFunction", params).await?;
-    let eval_result: super::super::types::EvaluateResult = serde_json::from_value(response)
-      .map_err(|e| FerriError::Backend(format!("BiDi call_utility_evaluate parse: {e}")))?;
-
-    self.parse_utility_result(eval_result, &target_ctx, return_by_value)
-  }
-
-  fn parse_utility_result(
-    &self,
-    eval_result: super::super::types::EvaluateResult,
-    target_ctx: &str,
-    return_by_value: bool,
-  ) -> Result<crate::js_handle::EvaluateResult> {
-    use crate::js_handle::{EvaluateResult as FdEvalResult, HandleRemote};
-    match eval_result {
-      super::super::types::EvaluateResult::Exception { exception_details } => Err(FerriError::evaluation(format!(
-        "Evaluation error: {}",
-        exception_details.text
-      ))),
-      super::super::types::EvaluateResult::Success { result } => {
-        if return_by_value {
-          // Wrapper JSON.stringified its result. The BiDi wire shape
-          // for a string is `{type: "string", value: "<json>"}`; for
-          // a null (undefined sentinel) it's `{type: "null"}`.
-          let inner_json: serde_json::Value = match result {
-            super::super::types::RemoteValue::String { value } => {
-              let s = value.as_str().unwrap_or("null").to_string();
-              serde_json::from_str(&s).map_err(|e| FerriError::Backend(format!("BiDi parse utility result: {e}")))?
-            },
-            super::super::types::RemoteValue::Null | super::super::types::RemoteValue::Undefined => {
-              return Ok(FdEvalResult::Value(crate::protocol::SerializedValue::Special(
-                crate::protocol::SpecialValue::Undefined,
-              )));
-            },
-            other => {
-              return Err(FerriError::Backend(format!(
-                "BiDi call_utility_evaluate: wrapper returned non-string in returnByValue mode: {other:?}"
-              )));
-            },
-          };
-          let parsed: crate::protocol::SerializedValue = serde_json::from_value(inner_json)
-            .map_err(|e| FerriError::Backend(format!("BiDi parse SerializedValue: {e}")))?;
-          Ok(FdEvalResult::Value(parsed))
-        } else {
-          // Returning a handle: the result is either a DOM node
-          // (sharedReference), a non-node object (handle field), or
-          // a primitive (inline value — no page-side retention).
-          // Playwright's `JSHandle` has both shapes; mirror that here.
-          if let Some(shared) = result.as_shared_reference() {
-            // sharedReference is BiDi's DOM-node shape. Remember which
-            // realm it came from so a later `JSHandle::evaluate`
-            // (dispatched with `frame_id = None`) re-targets it.
-            self.remember_handle_realm(&shared.shared_id, target_ctx);
-            if let Some(h) = shared.handle.as_deref() {
-              self.remember_handle_realm(h, target_ctx);
-            }
-            Ok(FdEvalResult::Handle(
-              crate::js_handle::JSHandleBacking::Remote(HandleRemote::Bidi {
-                shared_id: shared.shared_id,
-                handle: shared.handle,
-              }),
-              true,
-            ))
-          } else {
-            let non_node_handle = match &result {
-              super::super::types::RemoteValue::Array { handle, .. }
-              | super::super::types::RemoteValue::Object { handle, .. }
-              | super::super::types::RemoteValue::Map { handle, .. }
-              | super::super::types::RemoteValue::Set { handle, .. }
-              | super::super::types::RemoteValue::Function { handle }
-              | super::super::types::RemoteValue::Error { handle }
-              | super::super::types::RemoteValue::Promise { handle }
-              | super::super::types::RemoteValue::Symbol { handle } => handle.clone(),
-              _ => None,
-            };
-            if let Some(h) = non_node_handle {
-              // Store the BiDi handle ONLY in the `handle` slot —
-              // `shared_id` is reserved for DOM-node cross-context
-              // references. A later argument-pass emits this remote
-              // as `{type: "handle", handle}`, which BiDi accepts
-              // for any retained Object / Array / Function / ...
-              // remote. Emitting it as `{type: "sharedReference",
-              // sharedId}` (the old mistake) causes BiDi to reject
-              // with "no such node" because the handle-string was
-              // never registered as a node sharedId.
-              self.remember_handle_realm(&h, target_ctx);
-              Ok(FdEvalResult::Handle(
-                crate::js_handle::JSHandleBacking::Remote(HandleRemote::Bidi {
-                  shared_id: String::new(),
-                  handle: Some(h),
-                }),
-                false,
-              ))
-            } else {
-              // Primitive result from evaluateHandle — wrap the
-              // inline value as a value-backed JSHandle. BiDi maps
-              // `Undefined`, `Null`, `Boolean`, `Number`, `String`,
-              // `BigInt` to native JSON (plus a BigInt decimal
-              // string) via `RemoteValue::to_json`. The one BiDi
-              // shape that has no JSON projection (Symbol without a
-              // handle) already falls into the non-node branch above.
-              let as_json = result.to_json().unwrap_or(serde_json::Value::Null);
-              let serialized = match &result {
-                super::super::types::RemoteValue::Undefined => {
-                  crate::protocol::SerializedValue::Special(crate::protocol::SpecialValue::Undefined)
-                },
-                super::super::types::RemoteValue::Null => {
-                  crate::protocol::SerializedValue::Special(crate::protocol::SpecialValue::Null)
-                },
-                super::super::types::RemoteValue::BigInt { value } => {
-                  let s = value
-                    .as_str()
-                    .map_or_else(|| value.to_string(), std::string::ToString::to_string);
-                  crate::protocol::SerializedValue::BigInt(s)
-                },
-                _ => {
-                  let mut ctx = crate::protocol::SerializationContext::default();
-                  crate::protocol::SerializedValue::from_json(&as_json, &mut ctx)
-                },
-              };
-              Ok(FdEvalResult::Handle(
-                crate::js_handle::JSHandleBacking::Value(serialized),
-                false,
-              ))
-            }
-          }
-        }
-      },
-    }
+    remote::evaluated(&result, return_by_value)
   }
 
   // ── Handle lifecycle ────────────────────────────────────────────────────
@@ -652,13 +466,10 @@ impl BidiPage {
       .or_else(|| self.handle_realm(shared_id))
       .unwrap_or_else(|| Arc::clone(&self.context_id));
     let result = self
-      .cmd(
-        "script.disown",
-        json!({
-          "handles": [handle_str],
-          "target": {"context": &*ctx},
-        }),
-      )
+      .send(&Disown {
+        handles: &[handle_str],
+        target: Target::context(&*ctx),
+      })
       .await
       .map(|_| ());
     self.forget_handle_realm(shared_id);

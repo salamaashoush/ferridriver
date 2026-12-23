@@ -1,10 +1,17 @@
 //! `BiDi` network route action execution and `continue({ url })` re-fetch.
 
-use super::super::{CookieData, Engine, FerriError, FxHashMap, Result, json};
+use ferridriver_bidi_proto::browser::{DownloadBehavior, DownloadBehaviorAllowed, SetDownloadBehavior};
+use ferridriver_bidi_proto::emulation::{MediaFeatures, MediaFeaturesPrefersColorScheme};
+use ferridriver_bidi_proto::network::{
+  BytesValue, ContinueRequest, Cookie, FailRequest, Header, ProvideResponse, SameSite, SetCookieHeader,
+};
+use ferridriver_types::protocol::Prepared;
+
+use super::super::{BidiSession, CookieData, Engine, FerriError, FxHashMap, Result};
 
 /// Execute a route action via `BiDi` network commands.
 pub(in crate::backend::bidi::page) async fn execute_bidi_route_action(
-  transport: &crate::backend::bidi::transport::BidiTransport,
+  session: &BidiSession,
   request_id: &str,
   action: crate::route::RouteAction,
   orig_method: &str,
@@ -13,19 +20,8 @@ pub(in crate::backend::bidi::page) async fn execute_bidi_route_action(
 ) {
   match action {
     crate::route::RouteAction::Fulfill(resp) => {
-      let body_b64 = base64::engine::general_purpose::STANDARD.encode(&resp.body);
-      let (hdrs, cookies) = to_bidi_response_headers(resp.effective_headers());
-      let status_u16 = u16::try_from(resp.status).unwrap_or(200);
-      let _ = transport
-        .send(&ferridriver_bidi_proto::network::ProvideResponse {
-          request: request_id,
-          status_code: Some(status_u16),
-          reason_phrase: Some(crate::route::status_text(resp.status)),
-          headers: Some(&hdrs),
-          cookies: (!cookies.is_empty()).then_some(cookies.as_slice()),
-          body: Some(json!({"type": "base64", "value": body_b64})),
-        })
-        .await;
+      let status = u16::try_from(resp.status).unwrap_or(200);
+      provide(session, request_id, status, resp.effective_headers(), &resp.body).await;
     },
     crate::route::RouteAction::Continue(overrides) | crate::route::RouteAction::Fallback(overrides) => {
       if let Some(target_url) = &overrides.url {
@@ -48,7 +44,7 @@ pub(in crate::backend::bidi::page) async fn execute_bidi_route_action(
           merged.extend(over.iter().cloned());
         }
         bidi_continue_via_fetch(
-          transport,
+          session,
           request_id,
           RouteRefetch {
             url: target_url,
@@ -77,46 +73,53 @@ pub(in crate::backend::bidi::page) async fn execute_bidi_route_action(
           },
           (None, None) => None,
         };
-        let hdrs: Option<Vec<serde_json::Value>> = updated_headers.as_ref().map(|headers| {
-          headers
-            .iter()
-            .map(|(k, v)| json!({"name": k, "value": {"type": "string", "value": v}}))
-            .collect()
-        });
-        let body = overrides.post_data.as_ref().map(|post_data| {
-          let encoded = base64::engine::general_purpose::STANDARD.encode(post_data);
-          json!({"type": "base64", "value": encoded})
-        });
-        let _ = transport
-          .send(&ferridriver_bidi_proto::network::ContinueRequest {
+        let headers: Option<Vec<Header>> =
+          updated_headers.map(|headers| headers.into_iter().map(|(k, v)| Header::new(k, v)).collect());
+        let _ = session
+          .send(&ContinueRequest {
             request: request_id,
-            body,
-            headers: hdrs.as_deref(),
+            body: overrides.post_data.as_deref().map(encoded),
+            headers: headers.as_deref(),
             method: overrides.method.as_deref(),
-            url: None,
+            ..Default::default()
           })
           .await;
       }
     },
     crate::route::RouteAction::Abort(_reason) => {
-      let _ = transport
-        .send(&ferridriver_bidi_proto::network::FailRequest { request: request_id })
-        .await;
+      let _ = session.send(&FailRequest { request: request_id }).await;
     },
     // Chain-internal marker; never emitted as a terminal action. Fail
     // open like an unhandled route if it ever leaks.
     crate::route::RouteAction::PredicateRejected => {
-      let _ = transport
-        .send(&ferridriver_bidi_proto::network::ContinueRequest {
+      let _ = session
+        .send(&ContinueRequest {
           request: request_id,
-          body: None,
-          headers: None,
-          method: None,
-          url: None,
+          ..Default::default()
         })
         .await;
     },
   }
+}
+
+/// Answer a blocked request in the network's place.
+async fn provide(session: &BidiSession, request: &str, status: u16, headers: Vec<(String, String)>, body: &[u8]) {
+  let (headers, cookies) = to_bidi_response_headers(headers);
+  let answer = ProvideResponse {
+    request,
+    status_code: Some(status.into()),
+    reason_phrase: Some(crate::route::status_text(i32::from(status))),
+    headers: Some(&headers),
+    cookies: (!cookies.is_empty()).then_some(cookies.as_slice()),
+    body: Some(encoded(body)),
+  };
+  if let Err(error) = session.send(&answer).await {
+    tracing::debug!("a request went away before its answer: {error}");
+  }
+}
+
+fn encoded(body: &[u8]) -> BytesValue {
+  BytesValue::base64(base64::engine::general_purpose::STANDARD.encode(body))
 }
 
 /// A route's `continue({ url })` as this backend re-issues it.
@@ -134,35 +137,17 @@ struct RouteRefetch<'a> {
 /// rather than rewriting. The page's request resolves to the new URL's
 /// content (`response.url` stays original, not a redirect). On any failure
 /// the original request is continued unmodified so the page never stalls.
-async fn bidi_continue_via_fetch(
-  transport: &crate::backend::bidi::transport::BidiTransport,
-  request_id: &str,
-  refetch: RouteRefetch<'_>,
-) {
+async fn bidi_continue_via_fetch(session: &BidiSession, request_id: &str, refetch: RouteRefetch<'_>) {
   match fetch_for_route(&refetch).await {
     Ok((status, resp_headers, resp_body)) => {
-      let body_b64 = base64::engine::general_purpose::STANDARD.encode(&resp_body);
-      let (hdrs, cookies) = to_bidi_response_headers(resp_headers);
-      let _ = transport
-        .send(&ferridriver_bidi_proto::network::ProvideResponse {
-          request: request_id,
-          status_code: Some(status),
-          reason_phrase: Some(crate::route::status_text(i32::from(status))),
-          headers: Some(&hdrs),
-          cookies: (!cookies.is_empty()).then_some(cookies.as_slice()),
-          body: Some(json!({"type": "base64", "value": body_b64})),
-        })
-        .await;
+      provide(session, request_id, status, resp_headers, &resp_body).await;
     },
     Err(e) => {
       tracing::warn!("bidi route url-override fetch failed ({e}); continuing request unmodified");
-      let _ = transport
-        .send(&ferridriver_bidi_proto::network::ContinueRequest {
+      let _ = session
+        .send(&ContinueRequest {
           request: request_id,
-          body: None,
-          headers: None,
-          method: None,
-          url: None,
+          ..Default::default()
         })
         .await;
     },
@@ -240,92 +225,77 @@ pub(in crate::backend::bidi::page) fn forget_auth_attempts(
   attempted.remove(&auth_attempt_key(request, false));
 }
 
-/// Parse a `BiDi` network cookie into our `CookieData`.
-pub(in crate::backend::bidi::page) fn parse_bidi_cookie(c: &serde_json::Value) -> CookieData {
-  let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-  let value = c
-    .get("value")
-    .and_then(|v| {
-      // BiDi cookies have {type: "string", value: "..."} format
-      v.get("value").and_then(|inner| inner.as_str()).or_else(|| v.as_str())
-    })
-    .unwrap_or("")
-    .to_string();
-  let domain = c.get("domain").and_then(|v| v.as_str()).unwrap_or("").to_string();
-  let path = c.get("path").and_then(|v| v.as_str()).unwrap_or("/").to_string();
-  let secure = c.get("secure").and_then(serde_json::Value::as_bool).unwrap_or(false);
-  let http_only = c.get("httpOnly").and_then(serde_json::Value::as_bool).unwrap_or(false);
-  let expires = c.get("expiry").and_then(serde_json::Value::as_f64);
-  let same_site = c.get("sameSite").and_then(|v| v.as_str()).and_then(|s| match s {
-    "strict" => Some(crate::backend::SameSite::Strict),
-    "lax" => Some(crate::backend::SameSite::Lax),
-    "none" => Some(crate::backend::SameSite::None),
-    _ => None,
-  });
-
-  let partition_key = c.get("partitionKey").and_then(|v| {
-    crate::context::storage::partition_site(v).or_else(|| {
-      v.get("sourceOrigin")
-        .and_then(|s| s.as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-    })
-  });
-
+/// A cookie the browser keeps.
+pub(in crate::backend::bidi::page) fn cookie_data(cookie: Cookie) -> CookieData {
   CookieData {
-    name,
-    value,
-    domain,
-    path,
-    secure,
-    http_only,
-    expires,
-    same_site,
+    value: cookie.value.as_sent().to_owned(),
+    name: cookie.name,
+    domain: cookie.domain,
+    path: if cookie.path.is_empty() {
+      "/".to_owned()
+    } else {
+      cookie.path
+    },
+    secure: cookie.secure,
+    http_only: cookie.http_only,
+    expires: cookie.expiry.map(crate::backend::common::u64_to_f64),
+    same_site: match cookie.same_site {
+      SameSite::Strict => Some(crate::backend::SameSite::Strict),
+      SameSite::Lax => Some(crate::backend::SameSite::Lax),
+      SameSite::None => Some(crate::backend::SameSite::None),
+      SameSite::Default | SameSite::Unknown => None,
+    },
     url: None,
-    partition_key,
+    partition_key: None,
   }
 }
 
-/// The `prefers-color-scheme` value for `emulation.setMediaFeaturesOverride`:
+/// The `prefers-color-scheme` feature for `emulation.setMediaFeaturesOverride`:
 /// the scheme, or `null` for the browser's own appearance (which, unlike
 /// leaving the feature out, also sets aside a user context's override).
 /// `None` when nothing is asked of it.
 pub(in crate::backend::bidi::page) fn color_scheme_feature(
   scheme: &crate::options::MediaOverride,
-) -> Result<Option<serde_json::Value>> {
+) -> Result<Option<MediaFeatures>> {
   use crate::options::MediaOverride;
+  let preferring = |scheme| {
+    Ok(Some(MediaFeatures {
+      prefers_color_scheme: Some(scheme),
+      ..Default::default()
+    }))
+  };
   match scheme {
     MediaOverride::Unchanged => Ok(None),
-    MediaOverride::Disabled => Ok(Some(serde_json::Value::Null)),
-    MediaOverride::Set(value) if value == "light" || value == "dark" => Ok(Some(json!(value))),
+    MediaOverride::Disabled => preferring(None),
+    MediaOverride::Set(value) if value == "light" => preferring(Some(MediaFeaturesPrefersColorScheme::Light)),
+    MediaOverride::Set(value) if value == "dark" => preferring(Some(MediaFeaturesPrefersColorScheme::Dark)),
     MediaOverride::Set(value) => Err(FerriError::unsupported(format!(
       "BiDi/Firefox emulates `colorScheme` as light or dark only, not `{value}`"
     ))),
   }
 }
 
-/// The one `browser.setDownloadBehavior` payload both senders use.
+/// The one `browser.setDownloadBehavior` command both senders use.
 ///
 /// Firefox takes a destination folder only for the allowed case; a
 /// `denied` behaviour carrying one is rejected.
-pub(in crate::backend::bidi::page) fn download_behavior_params(
+pub(in crate::backend::bidi::page) fn download_behavior(
   accept_downloads: &std::sync::atomic::AtomicBool,
   downloads_subdir: &std::path::Path,
   user_context: Option<&str>,
-) -> serde_json::Value {
+) -> Prepared {
   let behavior = if accept_downloads.load(std::sync::atomic::Ordering::Relaxed) {
-    serde_json::json!({
-      "type": "allowed",
-      "destinationFolder": downloads_subdir.to_string_lossy(),
+    DownloadBehavior::Allowed(DownloadBehaviorAllowed {
+      destination_folder: downloads_subdir.to_string_lossy().into_owned(),
     })
   } else {
-    serde_json::json!({ "type": "denied" })
+    DownloadBehavior::Denied
   };
-  let mut params = serde_json::json!({ "downloadBehavior": behavior });
-  if let Some(uc) = user_context {
-    params["userContexts"] = serde_json::json!([uc]);
-  }
-  params
+  let user_contexts = user_context.map(|user_context| [user_context]);
+  Prepared::new(&SetDownloadBehavior {
+    download_behavior: Some(behavior),
+    user_contexts: user_contexts.as_ref().map(<[&str; 1]>::as_slice),
+  })
 }
 
 /// Update (or leave absent) `content-length` in `headers` to match a newly
@@ -342,7 +312,7 @@ fn update_content_length(headers: &mut [(String, String)], body_len: usize) {
 /// Split fulfillment/re-fetched response headers into `BiDi` `headers` and
 /// `cookies` (`network.SetCookieHeader[]`), stripping `content-encoding`
 /// because the body is already decoded (mirrors `bidiNetworkManager.ts:354-395`).
-fn to_bidi_response_headers(headers: Vec<(String, String)>) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+fn to_bidi_response_headers(headers: Vec<(String, String)>) -> (Vec<Header>, Vec<SetCookieHeader>) {
   let mut out_headers = Vec::new();
   let mut out_cookies = Vec::new();
   for (name, value) in headers {
@@ -350,76 +320,69 @@ fn to_bidi_response_headers(headers: Vec<(String, String)>) -> (Vec<serde_json::
       continue;
     }
     if name.eq_ignore_ascii_case("set-cookie") {
-      if let Some(cookie) = parse_set_cookie_to_bidi(&value) {
+      if let Some(cookie) = set_cookie_header(&value) {
         out_cookies.push(cookie);
       }
       continue;
     }
-    out_headers.push(json!({"name": name, "value": {"type": "string", "value": value}}));
+    out_headers.push(Header::new(name, value));
   }
   (out_headers, out_cookies)
 }
 
-/// Parse a `Set-Cookie` header value into a W3C `BiDi` `network.SetCookieHeader`
-/// JSON object.
-fn parse_set_cookie_to_bidi(raw: &str) -> Option<serde_json::Value> {
-  let mut parts = raw.split(';');
-  let pair = parts.next()?.trim();
-  let (name, value) = pair.split_once('=')?;
+/// A `Set-Cookie` header in parts.
+fn set_cookie_header(raw: &str) -> Option<SetCookieHeader> {
+  let mut parts = raw.split(';').map(str::trim);
+  let (name, value) = parts.next()?.split_once('=')?;
   let name = name.trim();
   if name.is_empty() {
     return None;
   }
-  let mut obj = serde_json::Map::new();
-  obj.insert("name".into(), json!(name));
-  obj.insert("value".into(), json!({"type": "string", "value": value.trim()}));
-  for attr in parts {
-    let attr = attr.trim();
-    if attr.is_empty() {
-      continue;
-    }
-    if let Some((k, v)) = attr.split_once('=') {
-      let k_lower = k.trim().to_ascii_lowercase();
-      let v = v.trim();
-      match k_lower.as_str() {
-        "domain" => {
-          obj.insert("domain".into(), json!(v));
-        },
-        "path" => {
-          obj.insert("path".into(), json!(v));
-        },
-        "expires" => {
-          obj.insert("expiry".into(), json!(v));
-        },
-        "max-age" => {
-          if let Ok(secs) = v.parse::<i64>() {
-            obj.insert("maxAge".into(), json!(secs));
-          }
-        },
-        "samesite" => {
-          let ss = match v.to_ascii_lowercase().as_str() {
-            "strict" => Some("strict"),
-            "lax" => Some("lax"),
-            "none" => Some("none"),
-            _ => None,
-          };
-          if let Some(ss) = ss {
-            obj.insert("sameSite".into(), json!(ss));
-          }
-        },
-        _ => {},
-      }
-    } else {
-      match attr.to_ascii_lowercase().as_str() {
-        "secure" => {
-          obj.insert("secure".into(), json!(true));
-        },
-        "httponly" => {
-          obj.insert("httpOnly".into(), json!(true));
-        },
-        _ => {},
-      }
+  let mut cookie = SetCookieHeader {
+    name: name.to_owned(),
+    value: BytesValue::text(value.trim()),
+    ..Default::default()
+  };
+  for attribute in parts {
+    let (key, value) = attribute.split_once('=').unwrap_or((attribute, ""));
+    let value = value.trim();
+    match key.trim().to_ascii_lowercase().as_str() {
+      "domain" => cookie.domain = Some(value.to_owned()),
+      "path" => cookie.path = Some(value.to_owned()),
+      "expires" => cookie.expiry = Some(value.to_owned()),
+      "max-age" => cookie.max_age = value.parse().ok(),
+      "samesite" => {
+        cookie.same_site = match value.to_ascii_lowercase().as_str() {
+          "strict" => Some(SameSite::Strict),
+          "lax" => Some(SameSite::Lax),
+          "none" => Some(SameSite::None),
+          _ => None,
+        };
+      },
+      "secure" => cookie.secure = Some(true),
+      "httponly" => cookie.http_only = Some(true),
+      _ => {},
     }
   }
-  Some(serde_json::Value::Object(obj))
+  Some(cookie)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::set_cookie_header;
+  use serde_json::json;
+
+  #[test]
+  fn a_set_cookie_header_comes_apart() {
+    let cookie = set_cookie_header("id=a=b; Path=/; Max-Age=60; SameSite=Lax; Secure; HttpOnly; Priority=High");
+    assert_eq!(
+      serde_json::to_value(cookie).unwrap(),
+      json!({
+        "name": "id", "value": { "type": "string", "value": "a=b" },
+        "path": "/", "maxAge": 60, "sameSite": "lax", "secure": true, "httpOnly": true,
+      })
+    );
+    assert!(set_cookie_header("=nameless").is_none());
+    assert!(set_cookie_header("no value").is_none());
+  }
 }

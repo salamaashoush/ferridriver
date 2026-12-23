@@ -1,54 +1,150 @@
-//! `BiDi` `storage`, `emulation`, `permissions`, and `log` modules.
+//! The `storage` module.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-use crate::{Command, EmptyResponse};
+use crate::Command;
 
-#[derive(Debug, Default, Clone, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartitionKey {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub user_context: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub source_origin: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetCookiesResult {
+  #[serde(default)]
+  pub cookies: Vec<crate::network::Cookie>,
+  #[serde(default)]
+  pub partition_key: PartitionKey,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CookieFilter {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub name: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub value: Option<crate::network::BytesValue>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub domain: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub path: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub size: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub http_only: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub secure: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub same_site: Option<crate::network::SameSite>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub expiry: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowsingContextPartitionDescriptor {
+  pub context: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageKeyPartitionDescriptor {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub user_context: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub source_origin: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum PartitionDescriptor {
+  #[serde(rename = "context")]
+  Context(BrowsingContextPartitionDescriptor),
+  #[serde(rename = "storageKey")]
+  StorageKey(StorageKeyPartitionDescriptor),
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetCookies {
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub filter: Option<Value>,
+  pub filter: Option<CookieFilter>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub partition: Option<Value>,
-}
-
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GetCookiesResponse {
-  #[serde(default)]
-  pub cookies: Vec<Value>,
+  pub partition: Option<PartitionDescriptor>,
 }
 
 impl Command for GetCookies {
   const METHOD: &'static str = "storage.getCookies";
-  type Response = GetCookiesResponse;
+  type Response = GetCookiesResult;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetCookieResult {
+  #[serde(default)]
+  pub partition_key: PartitionKey,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartialCookie {
+  #[serde(default)]
+  pub name: String,
+  #[serde(default)]
+  pub value: crate::network::BytesValue,
+  #[serde(default)]
+  pub domain: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub path: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub http_only: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub secure: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub same_site: Option<crate::network::SameSite>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub expiry: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetCookie {
-  pub cookie: Value,
+  pub cookie: PartialCookie,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub partition: Option<Value>,
+  pub partition: Option<PartitionDescriptor>,
 }
 
 impl Command for SetCookie {
   const METHOD: &'static str = "storage.setCookie";
-  type Response = EmptyResponse;
+  type Response = SetCookieResult;
 }
 
-#[derive(Debug, Default, Clone, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteCookiesResult {
+  #[serde(default)]
+  pub partition_key: PartitionKey,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeleteCookies {
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub filter: Option<Value>,
+  pub filter: Option<CookieFilter>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub partition: Option<Value>,
+  pub partition: Option<PartitionDescriptor>,
 }
 
 impl Command for DeleteCookies {
   const METHOD: &'static str = "storage.deleteCookies";
-  type Response = EmptyResponse;
+  type Response = DeleteCookiesResult;
 }

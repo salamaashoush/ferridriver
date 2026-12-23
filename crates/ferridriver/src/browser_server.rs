@@ -20,7 +20,7 @@ use ferridriver_cdp_proto::fetch::{
 };
 use ferridriver_cdp_proto::runtime::RunIfWaitingForDebugger;
 use ferridriver_cdp_proto::target::SetAutoAttach;
-use ferridriver_cdp_proto::{CdpEvent, Command};
+use ferridriver_cdp_proto::{CdpEvent, Command, Event};
 use std::net::SocketAddr;
 use std::sync::Arc;
 

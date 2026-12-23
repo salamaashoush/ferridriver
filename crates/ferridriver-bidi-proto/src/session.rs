@@ -1,47 +1,64 @@
-//! `BiDi` `session` module.
+//! The `session` module.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::{Command, EmptyResponse};
 
-#[derive(Debug, Default, Clone, Copy, Serialize)]
-pub struct Status {}
-
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct StatusResponse {
+pub struct StatusResult {
   #[serde(default)]
   pub ready: bool,
   #[serde(default)]
   pub message: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {}
+
 impl Command for Status {
   const METHOD: &'static str = "session.status";
-  type Response = StatusResponse;
+  type Response = StatusResult;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct New {
-  pub capabilities: Value,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NewResponse {
+pub struct NewResult {
+  #[serde(default)]
   pub session_id: String,
   #[serde(default)]
-  pub capabilities: Value,
+  pub capabilities: serde_json::Value,
 }
 
-impl Command for New {
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct New<'a> {
+  pub capabilities: &'a serde_json::Value,
+}
+
+impl Command for New<'_> {
   const METHOD: &'static str = "session.new";
-  type Response = NewResponse;
+  type Response = NewResult;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct End {}
+
+impl Command for End {
+  const METHOD: &'static str = "session.end";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscribeResult {
+  #[serde(default)]
+  pub subscription: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Subscribe<'a> {
   pub events: &'a [&'a str],
@@ -51,19 +68,12 @@ pub struct Subscribe<'a> {
   pub user_contexts: Option<&'a [&'a str]>,
 }
 
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SubscribeResponse {
-  #[serde(default)]
-  pub subscription: Option<String>,
-}
-
 impl Command for Subscribe<'_> {
   const METHOD: &'static str = "session.subscribe";
-  type Response = SubscribeResponse;
+  type Response = SubscribeResult;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Unsubscribe<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,10 +87,77 @@ impl Command for Unsubscribe<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Default, Clone, Copy, Serialize)]
-pub struct End {}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualProxyConfiguration {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub http_proxy: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub ssl_proxy: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub socks_proxy: Option<String>,
+  #[serde(
+    serialize_with = "crate::values::number_if_any",
+    skip_serializing_if = "Option::is_none"
+  )]
+  pub socks_version: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub no_proxy: Option<Vec<String>>,
+}
 
-impl Command for End {
-  const METHOD: &'static str = "session.end";
-  type Response = EmptyResponse;
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PacProxyConfiguration {
+  #[serde(default)]
+  pub proxy_autoconfig_url: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "proxyType")]
+pub enum ProxyConfiguration {
+  #[serde(rename = "autodetect")]
+  Autodetect,
+  #[serde(rename = "direct")]
+  Direct,
+  #[serde(rename = "manual")]
+  Manual(ManualProxyConfiguration),
+  #[serde(rename = "pac")]
+  Pac(PacProxyConfiguration),
+  #[serde(rename = "system")]
+  System,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum UserPromptHandlerType {
+  #[serde(rename = "accept")]
+  Accept,
+  #[serde(rename = "dismiss")]
+  Dismiss,
+  #[serde(rename = "ignore")]
+  Ignore,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserPromptHandler {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub alert: Option<UserPromptHandlerType>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub before_unload: Option<UserPromptHandlerType>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub confirm: Option<UserPromptHandlerType>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub default: Option<UserPromptHandlerType>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub file: Option<UserPromptHandlerType>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub prompt: Option<UserPromptHandlerType>,
 }

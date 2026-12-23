@@ -1,8 +1,14 @@
 //! `BidiPage` screenshots, accessibility, PDF, and screencast.
 
+use ferridriver_bidi_proto::BidiEvent;
+use ferridriver_bidi_proto::browsing_context::{
+  self, BoxClipRectangle, CaptureScreenshot, CaptureScreenshotOrigin, ClipRectangle, PrintMarginParameters,
+  PrintOrientation, PrintPageParameters, PrintPageRanges,
+};
+
 use super::{
   Arc, AxNodeData, AxProperty, BackgroundColor, BidiPage, Engine, FerriError, ImageFormat, Ordering, Result,
-  ScreenshotCapture, ScreenshotScale, json, to_css_pixels,
+  ScreenshotCapture, ScreenshotScale, to_css_pixels,
 };
 
 impl BidiPage {
@@ -42,28 +48,23 @@ impl BidiPage {
       // in viewport coordinates instead.
       (Some(rect), _) if capture.fits_viewport => {
         let scroll = self
-          .eval_internal(
-            "JSON.stringify({ x: window.scrollX, y: window.scrollY })",
-            &self.context_id,
-          )
-          .await?
-          .and_then(|v| {
-            v.as_str()
-              .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-          })
-          .unwrap_or_default();
-        let offset = |key: &str| scroll.get(key).and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+          .evaluate_in("JSON.stringify([window.scrollX, window.scrollY])", &self.context_id)
+          .await?;
+        let scroll = scroll.as_ref().and_then(serde_json::Value::as_str);
+        let (x, y): (f64, f64) = scroll
+          .and_then(|scroll| serde_json::from_str(scroll).ok())
+          .ok_or_else(|| FerriError::backend("screenshot: the page does not say where it is scrolled to"))?;
         (
           crate::options::ClipRect {
-            x: rect.x - offset("x"),
-            y: rect.y - offset("y"),
+            x: rect.x - x,
+            y: rect.y - y,
             ..rect
           },
-          "viewport",
+          CaptureScreenshotOrigin::Viewport,
         )
       },
-      (Some(rect), _) => (rect, "document"),
-      (None, Some(rect)) => (rect, "viewport"),
+      (Some(rect), _) => (rect, CaptureScreenshotOrigin::Document),
+      (None, Some(rect)) => (rect, CaptureScreenshotOrigin::Viewport),
       (None, None) => return Err(FerriError::backend("screenshot: no rect to capture")),
     };
     let format_type = match capture.format {
@@ -71,27 +72,25 @@ impl BidiPage {
       ImageFormat::Webp => "image/webp",
       ImageFormat::Jpeg => "image/jpeg",
     };
-    let mut format = json!({ "type": format_type });
-    if let Some(quality) = capture.quality {
-      format["quality"] = json!(f64::from(quality) / 100.0);
-    }
-    let result = self
-      .cmd(
-        "browsingContext.captureScreenshot",
-        json!({
-          "context": &*self.context_id,
-          "format": format,
-          "origin": origin,
-          "clip": { "type": "box", "x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height },
+    let shot = self
+      .send(&CaptureScreenshot {
+        context: &self.context_id,
+        origin: Some(origin),
+        format: Some(browsing_context::ImageFormat {
+          r#type: format_type.to_owned(),
+          quality: capture.quality.map(|quality| f64::from(quality) / 100.0),
         }),
-      )
+        clip: Some(ClipRectangle::Box(BoxClipRectangle {
+          x: rect.x,
+          y: rect.y,
+          width: rect.width,
+          height: rect.height,
+        })),
+        ..Default::default()
+      })
       .await?;
-    let data = result
-      .get("data")
-      .and_then(|v| v.as_str())
-      .ok_or_else(|| FerriError::backend("Screenshot: missing data"))?;
     let bytes = base64::engine::general_purpose::STANDARD
-      .decode(data)
+      .decode(shot.data)
       .map_err(|e| FerriError::Backend(format!("Screenshot base64 decode: {e}")))?;
     if capture.scale == ScreenshotScale::Css {
       return to_css_pixels(bytes, &rect, &capture);
@@ -116,13 +115,13 @@ impl BidiPage {
   pub async fn accessibility_tree_with_depth(&self, max_depth: i32) -> Result<Vec<AxNodeData>> {
     let fd = self.injected_script().await?;
     self
-      .eval_internal(crate::selectors::AX_SUPPORT_JS, &self.context_id)
+      .evaluate_in(crate::selectors::AX_SUPPORT_JS, &self.context_id)
       .await?;
     // Use the shared JS accessibility tree helper from window.__fd.accessibilityTree().
     // This uses Playwright's ARIA role/name computation and tags elements with data-fdref
     // for ref resolution. Shared between BiDi and WebKit backends.
     let result = self
-      .eval_internal(
+      .evaluate_in(
         &format!("JSON.stringify({fd}.accessibilityTree({max_depth}))"),
         &self.context_id,
       )
@@ -260,37 +259,38 @@ impl BidiPage {
     }
 
     let margin = opts.margin.unwrap_or_default();
-    let page_ranges: Option<Vec<String>> = opts
-      .page_ranges
-      .as_deref()
-      .filter(|s| !s.is_empty())
-      .map(|s| s.split(',').map(|r| r.trim().to_string()).collect());
-
-    let mut params = json!({
-      "context": &*self.context_id,
-      "background": opts.print_background.unwrap_or(false),
-      "margin": {
-        "bottom": margin.bottom.as_ref().map_or(0.0, crate::options::PdfSize::to_inches),
-        "left": margin.left.as_ref().map_or(0.0, crate::options::PdfSize::to_inches),
-        "right": margin.right.as_ref().map_or(0.0, crate::options::PdfSize::to_inches),
-        "top": margin.top.as_ref().map_or(0.0, crate::options::PdfSize::to_inches),
-      },
-      "orientation": if opts.landscape.unwrap_or(false) { "landscape" } else { "portrait" },
-      "page": { "width": paper_width, "height": paper_height },
-      "scale": opts.scale.unwrap_or(1.0),
+    let page_ranges: Option<Vec<PrintPageRanges>> = opts.page_ranges.as_deref().filter(|s| !s.is_empty()).map(|s| {
+      s.split(',')
+        .map(|r| PrintPageRanges::Text(r.trim().to_string()))
+        .collect()
     });
-    if let Some(ranges) = page_ranges {
-      params["pageRanges"] = serde_json::Value::Array(ranges.into_iter().map(serde_json::Value::String).collect());
-    }
-
-    let result = self.cmd("browsingContext.print", params).await?;
-
-    let data_str = result
-      .get("data")
-      .and_then(|v| v.as_str())
-      .ok_or_else(|| FerriError::backend("PDF: missing data"))?;
+    let inches = |size: Option<&crate::options::PdfSize>| Some(size.map_or(0.0, crate::options::PdfSize::to_inches));
+    let printed = self
+      .send(&browsing_context::Print {
+        context: &self.context_id,
+        background: Some(opts.print_background.unwrap_or(false)),
+        margin: Some(PrintMarginParameters {
+          bottom: inches(margin.bottom.as_ref()),
+          left: inches(margin.left.as_ref()),
+          right: inches(margin.right.as_ref()),
+          top: inches(margin.top.as_ref()),
+        }),
+        orientation: Some(if opts.landscape.unwrap_or(false) {
+          PrintOrientation::Landscape
+        } else {
+          PrintOrientation::Portrait
+        }),
+        page: Some(PrintPageParameters {
+          width: Some(paper_width),
+          height: Some(paper_height),
+        }),
+        page_ranges: page_ranges.as_deref(),
+        scale: Some(opts.scale.unwrap_or(1.0)),
+        ..Default::default()
+      })
+      .await?;
     base64::engine::general_purpose::STANDARD
-      .decode(data_str)
+      .decode(printed.data)
       .map_err(|e| FerriError::Backend(format!("PDF base64 decode: {e}")))
   }
 
@@ -323,13 +323,12 @@ impl BidiPage {
     // long after the recording stopped.
     let nav_tap = tokio::spawn(async move {
       while let Some(event) = crate::events::recv_tolerant(&mut event_rx).await {
-        let is_relevant = matches!(
-          event.method.as_str(),
-          "browsingContext.load" | "browsingContext.domContentLoaded" | "browsingContext.navigationCommitted"
-        );
-        if is_relevant
-          && let Some(c) = event.params.get("context").and_then(|v| v.as_str())
-          && c == &*event_ctx
+        if let Some(
+          BidiEvent::BrowsingContextLoad(shown)
+          | BidiEvent::BrowsingContextDomContentLoaded(shown)
+          | BidiEvent::BrowsingContextNavigationCommitted(shown),
+        ) = event.event()
+          && *shown.context == *event_ctx
         {
           event_notify2.notify_one();
         }
@@ -340,11 +339,15 @@ impl BidiPage {
 
     tokio::spawn(async move {
       let target_interval = std::time::Duration::from_millis(66); // ~15 fps
-      let capture_params = json!({
-        "context": &*ctx_id,
-        "format": {"type": "image/jpeg", "quality": f64::from(quality) / 100.0},
-        "origin": "viewport"
-      });
+      let capture = CaptureScreenshot {
+        context: &ctx_id,
+        format: Some(browsing_context::ImageFormat {
+          r#type: "image/jpeg".to_owned(),
+          quality: Some(f64::from(quality) / 100.0),
+        }),
+        origin: Some(CaptureScreenshotOrigin::Viewport),
+        ..Default::default()
+      };
 
       loop {
         if closed.load(Ordering::Relaxed)
@@ -357,33 +360,23 @@ impl BidiPage {
         }
         let frame_start = tokio::time::Instant::now();
 
-        let result = session
-          .transport
-          .send_command("browsingContext.captureScreenshot", capture_params.clone())
-          .await;
-
-        if let Ok(result) = result {
-          if let Some(data_str) = result.get("data").and_then(|v| v.as_str())
-            && let Ok(jpeg_bytes) = base64::engine::general_purpose::STANDARD.decode(data_str)
+        let Ok(shot) = session.send(&capture).await else { break };
+        if let Ok(jpeg_bytes) = base64::engine::general_purpose::STANDARD.decode(shot.data) {
+          let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+          if tx
+            .send(crate::backend::screencast::RawScreencastFrame {
+              data: jpeg_bytes,
+              timestamp: ts,
+              device_width: None,
+              device_height: None,
+            })
+            .is_err()
           {
-            let ts = std::time::SystemTime::now()
-              .duration_since(std::time::UNIX_EPOCH)
-              .unwrap_or_default()
-              .as_secs_f64();
-            if tx
-              .send(crate::backend::screencast::RawScreencastFrame {
-                data: jpeg_bytes,
-                timestamp: ts,
-                device_width: None,
-                device_height: None,
-              })
-              .is_err()
-            {
-              break;
-            }
+            break;
           }
-        } else {
-          break;
         }
 
         // Sleep for the remainder of the frame interval, or wake early on

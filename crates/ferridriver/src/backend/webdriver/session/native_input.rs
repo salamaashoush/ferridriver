@@ -29,10 +29,11 @@ impl WebDriverSession {
     x: f64,
     y: f64,
     timeout_ms: u64,
-  ) -> Result<Value> {
-    self
+  ) -> Result<(f64, f64)> {
+    let point = self
       .native_operation(target, NativeOperation::Pointer(x, y), timeout_ms)
-      .await
+      .await?;
+    Ok((number(&point, "x")?, number(&point, "y")?))
   }
 
   pub(crate) async fn activate_native_page(self: &Arc<Self>, target: Target, timeout_ms: u64) -> Result<()> {
@@ -781,9 +782,9 @@ mod tests {
       if fail {
         assert!(result.unwrap_err().to_string().contains("native rectangle failed"));
       } else {
-        let point = result.unwrap();
-        assert!((point["x"].as_f64().unwrap() - (46.0 + 20.0 * 263.0 / 180.0)).abs() < f64::EPSILON);
-        assert!((point["y"].as_f64().unwrap() - (248.0 + 20.0 * 67.0 / 45.0)).abs() < f64::EPSILON);
+        let (x, y) = result.unwrap();
+        assert!((x - (46.0 + 20.0 * 263.0 / 180.0)).abs() < f64::EPSILON);
+        assert!((y - (248.0 + 20.0 * 67.0 / 45.0)).abs() < f64::EPSILON);
       }
     }
     tokio::time::timeout(std::time::Duration::from_secs(1), wait_restored)

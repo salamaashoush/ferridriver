@@ -1,9 +1,18 @@
 //! `BidiPage` event listener loop, network tracker, and route execution.
 
+use ferridriver_bidi_proto::BidiEvent;
+use ferridriver_bidi_proto::browsing_context::{
+  ContextCreatedParameters, DownloadEndParams, DownloadWillBeginParams, HandleUserPrompt, UserPromptOpenedParameters,
+};
+use ferridriver_bidi_proto::input::FileDialogInfo;
+use ferridriver_bidi_proto::log::{ConsoleLogEntry, Entry, JavascriptLogEntry, Level};
+use ferridriver_bidi_proto::script::{CallFunction, Evaluate, MessageParameters, ResultOwnership, Target};
+use ferridriver_types::protocol::{EmptyResponse, name_of};
+
+use super::super::transport::BidiMessage;
 use super::{
-  Arc, BINDING_CHANNEL, BidiPage, BidiSession, ConsoleMessage, DialogEvent, EventEmitter, FxHashMap, NetworkRequest,
-  Ordering, PageEvent, RwLock, bidi_remote_value_to_backing, bidi_stack_to_location, bidi_stack_trace_to_location,
-  build_bidi_stack, f64_to_u64_saturating, json, split_error_text,
+  Arc, BINDING_CHANNEL, BidiPage, BidiSession, ConsoleMessage, DialogEvent, FxHashMap, NetworkRequest, Ordering,
+  PageEvent, RwLock, remote, split_error_text,
 };
 
 impl BidiPage {
@@ -34,11 +43,11 @@ impl BidiPage {
       let user_context = session.user_contexts.then(|| Arc::clone(&self.user_context));
       tokio::spawn(async move {
         let _ = session
-          .transport
-          .send_command(
-            "browser.setDownloadBehavior",
-            download_behavior_params(&accept_downloads, &downloads_subdir, user_context.as_deref()),
-          )
+          .send_prepared::<EmptyResponse>(&download_behavior(
+            &accept_downloads,
+            &downloads_subdir,
+            user_context.as_deref(),
+          ))
           .await;
       });
     }
@@ -105,10 +114,6 @@ pub(super) struct PageEventLoop {
   child_frames: FxHashMap<String, String>,
 }
 
-fn param_str<'a>(params: &'a serde_json::Value, key: &str) -> &'a str {
-  params.get(key).and_then(|v| v.as_str()).unwrap_or("")
-}
-
 impl PageEventLoop {
   async fn run(mut self, mut rx: super::super::transport::EventTap) {
     while let Some(event) = rx.recv().await {
@@ -118,93 +123,97 @@ impl PageEventLoop {
     }
   }
 
-  async fn handle(&mut self, event: &super::super::transport::BidiEvent) -> std::ops::ControlFlow<()> {
+  /// Whether `context` is this page's own or that of a frame in it.
+  fn has(&self, context: &str) -> bool {
+    context == &*self.page.context_id || self.child_frames.contains_key(context)
+  }
+
+  /// [`Self::has`], or `context` is not told: the event is then for every
+  /// page to look at.
+  fn may_have(&self, context: Option<&String>) -> bool {
+    context.is_none_or(|context| self.has(context))
+  }
+
+  async fn handle(&mut self, event: &BidiMessage) -> std::ops::ControlFlow<()> {
     use std::ops::ControlFlow;
-    let ctx: &str = &self.page.context_id;
-    // Filter events for this context. Accepts events targeting this
-    // top-level context directly, events with no `context` field
-    // (session-wide), and events whose `parent` matches us — the
-    // latter covers `browsingContext.contextCreated` for child
-    // iframes that BiDi reports under the child's own id.
-    let event_ctx = param_str(&event.params, "context");
-    let event_parent = param_str(&event.params, "parent");
-    // A frame inside a frame names its own parent, which is one of ours.
-    let child_of_this =
-      !event_parent.is_empty() && (event_parent == ctx || self.child_frames.contains_key(event_parent));
-    if event_ctx != ctx && !event_ctx.is_empty() && !child_of_this && !self.child_frames.contains_key(event_ctx) {
+    let Some(event) = event.event() else {
       return ControlFlow::Continue(());
-    }
-
-    if event.method == "browsingContext.contextCreated" && child_of_this {
-      self.on_child_context_created(event_ctx, event_parent, param_str(&event.params, "url"));
-      return ControlFlow::Continue(());
-    }
-
-    match event.method.as_str() {
+    };
+    match event {
+      BidiEvent::BrowsingContextContextCreated(created) => self.on_context_created(created),
+      BidiEvent::BrowsingContextContextDestroyed(gone) if *gone.context == *self.page.context_id => {
+        // `swap` dedupes against `close_page`, which also emits
+        // `Close` (it can't rely on this event still being
+        // routed once the listener is aborted).
+        if !self.page.closed.swap(true, Ordering::SeqCst) {
+          self.page.events.emit(PageEvent::Close);
+        }
+        // This page is gone — stop consuming session-wide events.
+        return ControlFlow::Break(());
+      },
+      // A child iframe was removed — that's a frame detach, not
+      // a page close (treating it as Close bricked the page and
+      // tore down every page-scoped consumer).
+      BidiEvent::BrowsingContextContextDestroyed(gone) => {
+        if self.child_frames.remove(&gone.context).is_some() {
+          self.page.events.emit(PageEvent::FrameDetached {
+            frame_id: gone.context.clone(),
+          });
+        }
+      },
       // Same-document navigations: `historyUpdated` covers
       // `history.pushState` / `replaceState`, `fragmentNavigated`
       // covers hash changes. The document (and `window.__fd`)
       // persists, so no engine reset — just keep the tracked URL
       // fresh. Mirrors Playwright's `bidiPage.ts::_onHistoryUpdated`
       // / `_onFragmentNavigated`.
-      "browsingContext.historyUpdated" | "browsingContext.fragmentNavigated" => {
-        if let Some(frame) = self.frame_info(event_ctx, param_str(&event.params, "url")) {
-          self.page.events.emit(PageEvent::FrameNavigatedWithinDocument(frame));
-        }
+      BidiEvent::BrowsingContextHistoryUpdated(moved) => self.on_navigated_within(&moved.context, &moved.url),
+      BidiEvent::BrowsingContextFragmentNavigated(moved) => self.on_navigated_within(&moved.context, &moved.url),
+      BidiEvent::BrowsingContextNavigationStarted(started) if self.has(&started.context) => {
+        self.on_navigation_started(&started.context, &started.url).await;
       },
-      "browsingContext.navigationStarted"
-      | "browsingContext.navigationCommitted"
-      | "browsingContext.domContentLoaded"
-      | "browsingContext.load" => self.on_navigation(event, event_ctx).await,
-      "script.message" => self.on_script_message(&event.params).await,
-      "log.entryAdded" => self.on_log_entry(&event.params).await,
-      "network.beforeRequestSent" => {
+      BidiEvent::BrowsingContextNavigationCommitted(committed) if self.has(&committed.context) => {
+        self.on_navigation_committed(&committed.context, &committed.url);
+      },
+      BidiEvent::BrowsingContextDomContentLoaded(loaded) if self.has(&loaded.context) => {
+        self.on_lifecycle(&loaded.context, PageEvent::DomContentLoaded);
+      },
+      BidiEvent::BrowsingContextLoad(loaded) if self.has(&loaded.context) => {
+        self.on_lifecycle(&loaded.context, PageEvent::Load);
+      },
+      BidiEvent::ScriptMessage(said) => self.on_script_message(said).await,
+      BidiEvent::LogEntryAdded(entry) => self.on_log_entry(entry).await,
+      BidiEvent::NetworkBeforeRequestSent(sent) if self.may_have(sent.context.as_ref()) => {
         self
           .tracker
-          .on_before_request_sent(&event.params, &self.page.events, &self.network_log)
+          .on_before_request_sent(sent, &self.page.events, &self.network_log)
           .await;
       },
-      "network.responseStarted" => {
-        self.tracker.on_response_started(&event.params, &self.page.events).await;
+      BidiEvent::NetworkResponseStarted(started) if self.may_have(started.context.as_ref()) => {
+        self.tracker.on_response_started(started, &self.page.events).await;
       },
-      "network.responseCompleted" => {
-        self
-          .tracker
-          .on_response_completed(&event.params, &self.page.events)
-          .await;
+      BidiEvent::NetworkResponseCompleted(completed) if self.may_have(completed.context.as_ref()) => {
+        self.tracker.on_response_completed(completed, &self.page.events).await;
       },
-      "network.fetchError" => {
-        self.tracker.on_fetch_error(&event.params, &self.page.events).await;
+      BidiEvent::NetworkFetchError(failed) if self.may_have(failed.context.as_ref()) => {
+        self.tracker.on_fetch_error(failed, &self.page.events).await;
       },
-      "network.authRequired" => {
-        self.tracker.on_auth_required(&event.params);
+      BidiEvent::NetworkAuthRequired(challenge) if self.may_have(challenge.context.as_ref()) => {
+        self.tracker.on_auth_required(challenge);
       },
-      "browsingContext.userPromptOpened" => self.on_user_prompt_opened(&event.params).await,
+      BidiEvent::BrowsingContextUserPromptOpened(opened) if self.has(&opened.context) => {
+        self.on_user_prompt_opened(opened).await;
+      },
       // Playwright's `_onUserPromptClosed`: a prompt the browser
       // closed without us still closes the dialog it opened.
-      "browsingContext.userPromptClosed" => self.page.dialog_manager.closed_in_browser(),
-      "browsingContext.contextDestroyed" => {
-        if event_ctx == ctx {
-          // `swap` dedupes against `close_page`, which also emits
-          // `Close` (it can't rely on this event still being
-          // routed once the listener is aborted).
-          if !self.page.closed.swap(true, Ordering::SeqCst) {
-            self.page.events.emit(PageEvent::Close);
-          }
-          // This page is gone — stop consuming session-wide events.
-          return ControlFlow::Break(());
-        }
-        // A child iframe was removed — that's a frame detach, not
-        // a page close (treating it as Close bricked the page and
-        // tore down every page-scoped consumer).
-        self.child_frames.remove(event_ctx);
-        self.page.events.emit(PageEvent::FrameDetached {
-          frame_id: event_ctx.to_string(),
-        });
+      BidiEvent::BrowsingContextUserPromptClosed(closed) if self.has(&closed.context) => {
+        self.page.dialog_manager.closed_in_browser();
       },
-      "input.fileDialogOpened" => self.on_file_dialog_opened(&event.params),
-      "browsingContext.downloadWillBegin" => self.on_download_will_begin(&event.params),
-      "browsingContext.downloadEnd" => self.on_download_end(&event.params),
+      BidiEvent::InputFileDialogOpened(opened) if self.has(&opened.context) => self.on_file_dialog_opened(opened),
+      BidiEvent::BrowsingContextDownloadWillBegin(begins) if self.has(&begins.context) => {
+        self.on_download_will_begin(begins);
+      },
+      BidiEvent::BrowsingContextDownloadEnd(ended) => self.on_download_end(ended),
       _ => {},
     }
     ControlFlow::Continue(())
@@ -232,82 +241,69 @@ impl PageEventLoop {
   /// so the page-level frame cache (used by `page.frame(name)`,
   /// `page.frames()`) sees the iframe. Without this `BiDi` pages
   /// expose no child-frame metadata at all.
-  ///
-  /// `BiDi`'s `contextCreated` payload does not carry the
-  /// iframe's `name` attribute. Spawn a follow-up
-  /// `browsingContext.getTree` to enrich the cache record with
-  /// name + final url once Firefox has wired the iframe up.
-  fn on_child_context_created(&mut self, frame_id: &str, parent_id: &str, url: &str) {
-    self.child_frames.insert(frame_id.to_string(), parent_id.to_string());
+  fn on_context_created(&mut self, created: &ContextCreatedParameters) {
+    let Some(parent_id) = created.parent.as_ref().filter(|parent| self.has(parent)) else {
+      return;
+    };
+    let frame_id = &created.context;
+    self.child_frames.insert(frame_id.clone(), parent_id.clone());
     self
       .page
       .events
       .emit(PageEvent::FrameAttached(crate::backend::FrameInfo {
-        frame_id: frame_id.to_string(),
-        parent_frame_id: Some(parent_id.to_string()),
+        frame_id: frame_id.clone(),
+        parent_frame_id: Some(parent_id.clone()),
         name: String::new(),
-        url: url.to_string(),
+        url: created.url.clone(),
       }));
-    // Async refresh: fetch the iframe's `name` (and updated `url`)
-    // via `browsingContext.getTree`. Firefox populates `name` once
-    // the iframe element is parsed; we re-emit a `FrameNavigated`
-    // with the enriched info so the cache lookup picks up
-    // `page.frame('target')` matches.
-    tokio::spawn(refresh_child_frame(
+    tokio::spawn(name_child_frame(
       Arc::clone(&self.page.session),
-      self.page.events.clone(),
       Arc::clone(&self.page.frame_cache),
-      parent_id.to_string(),
-      frame_id.to_string(),
+      parent_id.clone(),
+      frame_id.clone(),
     ));
   }
 
-  async fn on_navigation(&self, event: &super::super::transport::BidiEvent, event_ctx: &str) {
-    // Materialise context-wide permission grants for the newly
-    // navigated origin (mirrors Playwright's
-    // `doGrantGlobalPermissionsForURL` on navigation commit).
-    // Awaited inline so the grant lands before this same loop
-    // emits `load` — `goto` resolves on that event, so page
-    // code observing the document never races the grant. The
-    // helper sends nothing when the origin is already granted.
-    if event.method == "browsingContext.navigationStarted" {
-      let nav_url = param_str(&event.params, "url");
-      if let Err(e) = self.page.grant_global_permissions_for_url(nav_url).await {
-        tracing::debug!("permissions grant for {nav_url} failed: {e}");
-      }
+  fn on_navigated_within(&self, context: &str, url: &str) {
+    if let Some(frame) = self.frame_info(context, url) {
+      self.page.events.emit(PageEvent::FrameNavigatedWithinDocument(frame));
     }
-    // Surface the main frame's cross-document navigation as
-    // `FrameNavigated` (CDP gets this from `Page.frameNavigated`;
-    // BiDi has no direct analogue). Keeps the frame cache's
-    // main-frame URL fresh and starts a new `since-navigation`
-    // window for `consoleMessages()` / `pageErrors()`. Only the
-    // `navigationCommitted` arm fires — marking again at
-    // `domContentLoaded` / `load` would wrongly evict console
-    // output from inline scripts that ran during parse.
-    //
-    // A child-iframe cross-document navigation surfaces the same way,
-    // like CDP's per-frame `Page.frameNavigated`, so frame-scoped
-    // consumers (e.g. WebSocket-route teardown) observe it.
-    if event.method == "browsingContext.navigationCommitted"
-      && let Some(frame) = self.frame_info(event_ctx, param_str(&event.params, "url"))
-    {
+  }
+
+  /// Materialise context-wide permission grants for the newly navigated
+  /// origin (mirrors Playwright's `doGrantGlobalPermissionsForURL` on
+  /// navigation commit). Awaited inline so the grant lands before this same
+  /// loop emits `load` — `goto` resolves on that event, so page code
+  /// observing the document never races the grant. The helper sends nothing
+  /// when the origin is already granted.
+  async fn on_navigation_started(&self, context: &str, url: &str) {
+    if let Err(e) = self.page.grant_global_permissions_for_url(url).await {
+      tracing::debug!("permissions grant for {url} failed: {e}");
+    }
+    self.page.injected_script.reset_context(context);
+  }
+
+  /// Surface a frame's cross-document navigation as `FrameNavigated` (CDP
+  /// gets this from `Page.frameNavigated`; `BiDi` has no direct analogue).
+  /// Keeps the frame cache's URL fresh and starts a new `since-navigation`
+  /// window for `consoleMessages()` / `pageErrors()`. Only the commit does —
+  /// marking again at `domContentLoaded` / `load` would wrongly evict
+  /// console output from inline scripts that ran during parse.
+  fn on_navigation_committed(&self, context: &str, url: &str) {
+    if let Some(frame) = self.frame_info(context, url) {
       self.page.events.emit(PageEvent::FrameNavigated(frame));
     }
-    // Surface the main frame's lifecycle on the page emitter so
-    // `page.on('load' | 'domcontentloaded')` observes it.
-    if event_ctx == &*self.page.context_id {
-      match event.method.as_str() {
-        "browsingContext.domContentLoaded" => self.page.events.emit(PageEvent::DomContentLoaded),
-        "browsingContext.load" => self.page.events.emit(PageEvent::Load),
-        _ => {},
-      }
+    self.page.injected_script.reset_context(context);
+  }
+
+  /// The main frame's lifecycle is the page's. The engine is forgotten only
+  /// in the context that got a new document: a child iframe reloading leaves
+  /// the main one's `window.__fd` be.
+  fn on_lifecycle(&self, context: &str, reached: PageEvent) {
+    if context == &*self.page.context_id {
+      self.page.events.emit(reached);
     }
-    // Scope the engine-state reset to the context that actually
-    // navigated. A child iframe reloading must not wipe the
-    // main context's `window.__fd` (and vice-versa) — that
-    // blanket reset was forcing a redundant re-inject every
-    // time any frame fired a lifecycle event (Residual 2).
-    self.page.injected_script.reset_context(event_ctx);
+    self.page.injected_script.reset_context(context);
   }
 
   /// Exposed-binding dispatch. The shim installed by
@@ -318,36 +314,31 @@ impl PageEventLoop {
   /// caller surfaces its own frame, and the promise resolve
   /// below must target that same context). Mirrors
   /// Playwright's `bidiPage.ts::_onScriptMessage`.
-  async fn on_script_message(&self, params: &serde_json::Value) {
-    if params.get("channel").and_then(|v| v.as_str()) != Some(BINDING_CHANNEL) {
+  async fn on_script_message(&self, said: &MessageParameters) {
+    #[derive(serde::Deserialize)]
+    struct BindingCall {
+      name: String,
+      id: String,
+      #[serde(default)]
+      args: Vec<serde_json::Value>,
+    }
+    if said.channel != BINDING_CHANNEL {
       return;
     }
-    let Some(text) = params.get("data").and_then(|d| d.get("value")).and_then(|v| v.as_str()) else {
+    let Some(BindingCall {
+      name: fn_name,
+      id,
+      args,
+    }) = said.data.as_str().and_then(|text| serde_json::from_str(text).ok())
+    else {
       return;
     };
-    let Ok(payload) = serde_json::from_str::<serde_json::Value>(text) else {
-      return;
-    };
-    let fn_name = param_str(&payload, "name").to_string();
-    let id = param_str(&payload, "id").to_string();
-    let args: Vec<serde_json::Value> = payload
-      .get("args")
-      .and_then(|v| v.as_array())
-      .cloned()
-      .unwrap_or_default();
     let page_ctx = &*self.page.context_id;
-    let call_ctx = params
-      .get("source")
-      .and_then(|s| s.get("context"))
-      .and_then(|v| v.as_str())
-      .unwrap_or(page_ctx)
-      .to_string();
-    // `script.message` has no top-level `context`, so the page
-    // filter above can't scope it — every page's listener on
-    // this session sees every envelope. Only dispatch calls
-    // originating in THIS page's frame tree; otherwise a
+    let call_ctx = said.source.context.clone().unwrap_or_else(|| page_ctx.to_string());
+    // Every page's listener on this session sees every envelope. Only
+    // dispatch calls originating in THIS page's frame tree; otherwise a
     // same-named binding on another page would double-fire.
-    if call_ctx != page_ctx && !self.child_frames.contains_key(&call_ctx) {
+    if !self.has(&call_ctx) {
       return;
     }
     let source = crate::events::BindingSource {
@@ -369,22 +360,17 @@ impl PageEventLoop {
         Ok(expression) => (true, expression, String::new()),
         Err(message) => (false, String::from("undefined"), message),
       };
+      let settle = format!(
+        "(id, ok, message) => {{ const c = window.__ferri_exposed && window.__ferri_exposed[id]; if (c) {{ delete window.__ferri_exposed[id]; ok ? c.resolve({expression}) : c.reject(new Error(message)); }} }}"
+      );
       let _ = exposed_session
-        .transport
-        .send_command(
-          "script.callFunction",
-          json!({
-            "functionDeclaration": format!("(id, ok, message) => {{ const c = window.__ferri_exposed && window.__ferri_exposed[id]; if (c) {{ delete window.__ferri_exposed[id]; ok ? c.resolve({expression}) : c.reject(new Error(message)); }} }}"),
-            "arguments": [
-              {"type": "string", "value": id},
-              {"type": "boolean", "value": settled},
-              {"type": "string", "value": message},
-            ],
-            "target": {"context": call_ctx},
-            "awaitPromise": false,
-            "resultOwnership": "none"
-          }),
-        )
+        .run(CallFunction {
+          function_declaration: &settle,
+          arguments: Some(&[id.into(), settled.into(), message.into()]),
+          target: Target::context(call_ctx),
+          result_ownership: Some(ResultOwnership::None),
+          ..Default::default()
+        })
         .await;
     }));
   }
@@ -394,69 +380,55 @@ impl PageEventLoop {
   /// `PageEvent::PageError(WebError)`; `type: 'console'`
   /// entries to `PageEvent::Console(ConsoleMessage)`; other
   /// entry types (`'deprecation'`, etc.) are ignored.
-  async fn on_log_entry(&self, params: &serde_json::Value) {
-    // A log entry names its context in `source`, not at the top level that
-    // `handle` scopes events by, so every page is offered every entry.
-    let source = params.pointer("/source/context").and_then(serde_json::Value::as_str);
-    if source.is_some_and(|context| context != &*self.page.context_id && !self.child_frames.contains_key(context)) {
-      return;
+  async fn on_log_entry(&self, entry: &Entry) {
+    match entry {
+      Entry::Console(entry) if self.may_have(entry.source.context.as_ref()) => self.on_console(entry).await,
+      Entry::Javascript(entry) if self.may_have(entry.source.context.as_ref()) && entry.level == Level::Error => {
+        self.on_page_error(entry);
+      },
+      _ => {},
     }
-    let entry_type = param_str(params, "type");
-    let level = param_str(params, "level");
-    if entry_type == "javascript" && level == "error" {
-      // Parity with `bidiPage.ts:267-286`: split `text` at the
-      // first `': '` for `name` / `message`, synthesise `stack`
-      // from the entry's `stackTrace.callFrames` (BiDi
-      // line/column are 0-based so Playwright adds `+ 1`).
-      let text = param_str(params, "text");
-      let (name, message) = split_error_text(text);
-      let stack = build_bidi_stack(text, params.get("stackTrace"));
-      let details = crate::web_error::ErrorDetails { name, message, stack };
-      let location = bidi_stack_to_location(params.get("stackTrace"));
-      crate::backend::shared_page::dispatch_page_error_event(
-        &self.page.page_backref,
-        &self.page.events,
-        details,
-        location,
-      );
-      return;
-    }
-    if entry_type != "console" {
-      return;
-    }
+  }
 
-    // BiDi reports `method` for the console variant (e.g.
-    // 'log', 'warn', 'error'). Playwright remaps `'warn'` to
-    // `'warning'` for parity with CDP's `Runtime.consoleAPICalled.type`.
-    let method = params.get("method").and_then(|v| v.as_str()).unwrap_or("log");
-    let type_str = if method == "warn" { "warning" } else { method };
+  /// Parity with `bidiPage.ts:267-286`: split `text` at the first `': '`
+  /// for `name` / `message`, and write `stack` from the entry's frames.
+  fn on_page_error(&self, entry: &JavascriptLogEntry) {
+    let text = entry.text.as_deref().unwrap_or_default();
+    let (name, message) = split_error_text(text);
+    let stack = remote::error_stack(text, entry.stack_trace.as_ref());
+    crate::backend::shared_page::dispatch_page_error_event(
+      &self.page.page_backref,
+      &self.page.events,
+      crate::web_error::ErrorDetails { name, message, stack },
+      remote::location(entry.stack_trace.as_ref()),
+    );
+  }
+
+  async fn on_console(&self, entry: &ConsoleLogEntry) {
+    // Playwright remaps `'warn'` to `'warning'` for parity with CDP's
+    // `Runtime.consoleAPICalled.type`.
+    let type_str = match entry.method.as_str() {
+      "" => "log",
+      "warn" => "warning",
+      method => method,
+    };
     // `text` is explicit only for `timeLog` / `timeEnd`. For
     // other variants Playwright leaves it undefined so the
     // lazy `text()` falls back to args preview.
-    let text = if matches!(method, "timeLog" | "timeEnd") {
-      params
-        .get("text")
-        .and_then(|v| v.as_str())
-        .map(std::string::ToString::to_string)
-    } else {
-      None
-    };
-    let args = params
-      .get("args")
-      .and_then(|v| v.as_array())
-      .map_or_default(Vec::as_slice)
+    let text = entry
+      .text
+      .clone()
+      .filter(|_| matches!(entry.method.as_str(), "timeLog" | "timeEnd"));
+    let args = entry
+      .args
       .iter()
       .map(|arg| crate::console_message::ConsoleArg {
-        backing: bidi_remote_value_to_backing(arg),
-        is_node: arg.get("type").and_then(|v| v.as_str()) == Some("node"),
-        preview: Some(crate::backend::remote_value::preview_bidi(arg)),
+        backing: remote::backing(arg),
+        is_node: arg.shared_id().is_some(),
+        preview: Some(remote::preview(arg)),
       })
       .collect();
-    let location = bidi_stack_trace_to_location(params.get("stackTrace"), params.get("source"));
-    let timestamp = params
-      .get("timestamp")
-      .and_then(serde_json::Value::as_f64)
-      .map_or(0, f64_to_u64_saturating);
+    let location = remote::location(entry.stack_trace.as_ref());
     crate::backend::shared_page::dispatch_console_event(
       &self.page.page_backref,
       &self.console_log,
@@ -468,7 +440,7 @@ impl PageEventLoop {
         args,
         location,
         stack_trace: Vec::new(),
-        timestamp,
+        timestamp: entry.timestamp,
       },
     )
     .await;
@@ -481,20 +453,7 @@ impl PageEventLoop {
     page.workers().into_iter().find(|worker| worker.url() == url)
   }
 
-  async fn on_user_prompt_opened(&self, params: &serde_json::Value) {
-    let Ok(payload) =
-      <ferridriver_bidi_proto::browsing_context::UserPromptOpenedEvent as serde::Deserialize>::deserialize(params)
-    else {
-      return;
-    };
-    let prompt_type_str = if payload.prompt_type.is_empty() {
-      "alert".to_string()
-    } else {
-      payload.prompt_type
-    };
-    let message = payload.message;
-    let default_value = payload.default_value;
-
+  async fn on_user_prompt_opened(&self, opened: &UserPromptOpenedParameters) {
     // Build the responder: translates the user's accept/dismiss
     // into `browsingContext.handleUserPrompt`. Captures an Arc
     // of the session + context id.
@@ -509,8 +468,7 @@ impl PageEventLoop {
           crate::dialog::DialogResponse::Dismiss => (false, None),
         };
         session
-          .transport
-          .send(&ferridriver_bidi_proto::browsing_context::HandleUserPrompt {
+          .send(&HandleUserPrompt {
             context: &ctx,
             accept: Some(accept),
             user_text: user_text.as_deref(),
@@ -524,26 +482,20 @@ impl PageEventLoop {
       &self.page.page_backref,
       &self.page.dialog_manager,
       &self.dialog_log,
-      prompt_type_str,
-      message,
-      default_value,
+      name_of(opened.r#type),
+      opened.message.clone(),
+      opened.default_value.clone().unwrap_or_default(),
       responder,
     )
     .await;
   }
 
-  /// `BiDi` event shape:
-  /// { "context": "<frameId>", "element": { "sharedId": "..." }, "multiple": bool }
   /// Per `/tmp/playwright/packages/playwright-core/src/server/bidi/bidiPage.ts::_onFileDialogOpened`.
-  fn on_file_dialog_opened(&self, params: &serde_json::Value) {
-    let Ok(payload) = <ferridriver_bidi_proto::input::FileDialogOpenedEvent as serde::Deserialize>::deserialize(params)
-    else {
+  fn on_file_dialog_opened(&self, opened: &FileDialogInfo) {
+    let Some(shared_id) = opened.element.as_ref().map(|element| element.shared_id.clone()) else {
       return;
     };
-    let Some(shared_id) = payload.element.and_then(|e| e.shared_id) else {
-      return;
-    };
-    let is_multiple = payload.multiple;
+    let is_multiple = opened.multiple;
     // Resolve the element -> ElementHandle off the hot
     // subscription loop. Same rationale as the CDP listener:
     // we don't want rapid file-picker triggers queued
@@ -565,19 +517,10 @@ impl PageEventLoop {
   /// via the `navigation` id on the event. If the browser
   /// doesn't attribute it to a navigation, Playwright skips
   /// (see `bidiPage.ts::_onDownloadWillBegin`) — so do we.
-  fn on_download_will_begin(&self, params: &serde_json::Value) {
-    let Ok(payload) =
-      <ferridriver_bidi_proto::browsing_context::DownloadWillBeginEvent as serde::Deserialize>::deserialize(params)
-    else {
+  fn on_download_will_begin(&self, begins: &DownloadWillBeginParams) {
+    let Some(id) = download_id(&begins.download, begins.navigation.as_ref()) else {
       return;
     };
-    // A blob is saved without a navigation.
-    let Some(id) = payload.download.or(payload.navigation) else {
-      return;
-    };
-    let url = payload.url;
-    let suggested = payload.suggested_filename;
-
     // BiDi has no native cancel — Playwright's own
     // `bidiBrowser.ts::cancelDownload` is a no-op. Surface
     // typed `Unsupported` so callers know.
@@ -593,101 +536,80 @@ impl PageEventLoop {
       &self.page.page_backref,
       &self.page.download_manager,
       id,
-      url,
-      suggested,
+      begins.url.clone(),
+      begins.suggested_filename.clone(),
       self.page.downloads_subdir.to_path_buf(),
       canceler,
     );
   }
 
-  fn on_download_end(&self, params: &serde_json::Value) {
-    let Ok(payload) =
-      <ferridriver_bidi_proto::browsing_context::DownloadEndEvent as serde::Deserialize>::deserialize(params)
-    else {
-      return;
-    };
-    let Some(id) = payload.download.or(payload.navigation) else {
-      return;
-    };
-    let status = if payload.status.is_empty() {
-      "complete"
-    } else {
-      payload.status.as_str()
+  fn on_download_end(&self, ended: &DownloadEndParams) {
+    let (id, filepath) = match ended {
+      DownloadEndParams::Canceled(ended) => (download_id(&ended.download, ended.navigation.as_ref()), None),
+      DownloadEndParams::Complete(ended) => (
+        download_id(&ended.download, ended.navigation.as_ref()),
+        Some(ended.filepath.as_ref().map(std::path::PathBuf::from)),
+      ),
+      DownloadEndParams::Unknown => return,
     };
     let download_manager = &self.page.download_manager;
-    if let Some(d) = download_manager.take_for_guid(&id) {
-      if status == "canceled" {
-        download_manager.report_canceled(&d, "canceled");
-      } else {
-        // `complete` carries the absolute `filepath` Firefox
-        // wrote to — override the default
-        // `<downloads_dir>/<guid>` path with the real one.
-        let filepath = payload.filepath.map(std::path::PathBuf::from);
-        d.report_finished(filepath, None);
-      }
+    let Some(download) = id.and_then(|id| download_manager.take_for_guid(&id)) else {
+      return;
+    };
+    match filepath {
+      // Firefox says where it wrote the file, which is not the default
+      // `<downloads_dir>/<guid>`.
+      Some(filepath) => download.report_finished(filepath, None),
+      None => download_manager.report_canceled(&download, "canceled"),
     }
   }
 }
 
-/// Re-read child frame `child_id` of `parent_id` with
-/// `browsingContext.getTree` and record the name Firefox filled in.
-async fn refresh_child_frame(
+/// What a download goes by: its own id, or from a browser that gives none
+/// that of the navigation it came of. A blob is saved without a navigation.
+fn download_id(download: &str, navigation: Option<&String>) -> Option<String> {
+  if download.is_empty() {
+    return navigation.cloned();
+  }
+  Some(download.to_owned())
+}
+
+/// Ask frame `child_id` of `parent_id` for its name, which `BiDi` does not
+/// tell of.
+async fn name_child_frame(
   session: Arc<BidiSession>,
-  emitter: EventEmitter,
   frame_cache: Arc<std::sync::Mutex<crate::frame_cache::FrameCache>>,
   parent_id: String,
   child_id: String,
 ) {
-  let result = session
-    .transport
-    .send_command("browsingContext.getTree", json!({"root": &parent_id, "maxDepth": 1}))
+  let name = session
+    .run(Evaluate {
+      expression: "window.name",
+      target: Target::context(child_id.as_str()),
+      result_ownership: Some(ResultOwnership::None),
+      ..Default::default()
+    })
     .await;
-  let Ok(tree) = result else { return };
-  let Some(contexts) = tree.get("contexts").and_then(|v| v.as_array()) else {
+  let Ok(name) = name else { return };
+  let Some(name) = name.as_str().filter(|name| !name.is_empty()) else {
     return;
   };
-  // The returned array has the parent at index 0; its
-  // `children` array contains the iframe entries with `name`.
-  let Some(children) = contexts
-    .first()
-    .and_then(|p| p.get("children"))
-    .and_then(|v| v.as_array())
-  else {
-    return;
-  };
-  let Some(child) = children.iter().find(|child| param_str(child, "context") == child_id) else {
-    return;
-  };
-  let cid = param_str(child, "context");
-  let cname = param_str(child, "name").to_string();
-  let curl = param_str(child, "url").to_string();
-  // Only the name: the frame may have navigated since the
-  // tree was read, and the reader keeps its URL in wire order.
-  {
-    let mut cache = frame_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if cache.record(cid).is_some_and(|record| !record.detached) {
-      cache.attach(crate::backend::FrameInfo {
-        frame_id: cid.to_string(),
-        parent_frame_id: Some(parent_id.clone()),
-        name: cname.clone(),
-        url: String::new(),
-      });
-    }
+  // Only the name: the reader keeps the frame's URL in wire order.
+  let mut cache = frame_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+  if cache.record(&child_id).is_some_and(|record| !record.detached) {
+    cache.attach(crate::backend::FrameInfo {
+      frame_id: child_id,
+      parent_frame_id: Some(parent_id),
+      name: name.to_owned(),
+      url: String::new(),
+    });
   }
-  emitter.emit(PageEvent::FrameNavigated(crate::backend::FrameInfo {
-    frame_id: cid.to_string(),
-    parent_frame_id: Some(parent_id),
-    name: cname,
-    url: curl,
-  }));
 }
 
 mod route_actions;
 mod tracker;
 
 pub(crate) use route_actions::NetworkSettings;
-pub(super) use route_actions::{
-  color_scheme_feature, download_behavior_params, execute_bidi_route_action, parse_bidi_cookie,
-};
+pub(super) use route_actions::{color_scheme_feature, cookie_data, download_behavior, execute_bidi_route_action};
 use tracker::BidiNetworkTracker;
-pub(super) use tracker::{parse_bidi_headers, permissions_origin, resource_type_from_bidi};
+pub(super) use tracker::{header_entries, permissions_origin, resource_type};

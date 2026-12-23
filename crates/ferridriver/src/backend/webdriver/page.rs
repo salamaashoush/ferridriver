@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use ferridriver_bidi_proto::input::{Origin, PointerDownAction, PointerSourceAction, PointerUpAction, SourceActions};
 use serde_json::{Value, json};
 
 use super::session::{Command, Target, WebDriverSession};
@@ -423,7 +424,7 @@ impl WebDriverPage {
   /// `POST /session/{id}/actions` command fails. On `XCUITest` it also returns
   /// `FerriError::Unsupported` for wheel input or a non-primary button, and forwards failures
   /// translating pointer coordinates in the native context.
-  pub async fn perform_actions(&self, mut actions: Value) -> Result<()> {
+  pub async fn perform_actions(&self, mut actions: Vec<SourceActions>) -> Result<()> {
     self.ensure_open()?;
     if super::capabilities::uses_xcuitest(&self.capabilities) {
       self.resolve_web_action_origins(&mut actions).await?;
@@ -431,55 +432,45 @@ impl WebDriverPage {
         .session
         .native_input_command(
           (*self.target).clone(),
-          Command::post(&["actions"], json!({"actions":actions["actions"]})),
+          Command::post(&["actions"], json!({ "actions": actions })),
           self.timeout_ms,
         )
         .await?;
       return Ok(());
     }
     self
-      .command(Command::post(&["actions"], json!({"actions":actions["actions"]})))
+      .command(Command::post(&["actions"], json!({ "actions": actions })))
       .await?;
     Ok(())
   }
 
-  async fn resolve_web_action_origins(&self, actions: &mut Value) -> Result<()> {
-    let sources = actions["actions"]
-      .as_array_mut()
-      .ok_or_else(|| FerriError::invalid_argument("actions", "expected action sources"))?;
-    for source in sources {
-      if source["type"] == "wheel" {
-        return Err(FerriError::unsupported(
-          "XCUITest supports touch scrolling but not wheel input",
-        ));
-      }
-      if source["type"] != "pointer" {
-        continue;
-      }
-      let steps = source["actions"]
-        .as_array_mut()
-        .ok_or_else(|| FerriError::invalid_argument("actions", "expected pointer actions"))?;
-      for step in steps {
-        if matches!(step["type"].as_str(), Some("pointerDown" | "pointerUp")) && step["button"] != 0 {
+  async fn resolve_web_action_origins(&self, actions: &mut [SourceActions]) -> Result<()> {
+    for source in actions {
+      let source = match source {
+        SourceActions::Wheel(_) => {
           return Err(FerriError::unsupported(
-            "XCUITest touch input has no secondary mouse buttons",
+            "XCUITest supports touch scrolling but not wheel input",
           ));
-        }
-        if step["type"] != "pointerMove" || !(step["origin"].is_null() || step["origin"] == "viewport") {
-          continue;
-        }
-        let point = self
+        },
+        SourceActions::Pointer(source) => source,
+        _ => continue,
+      };
+      for step in &mut source.actions {
+        let step = match step {
+          PointerSourceAction::PointerDown(PointerDownAction { button: 1.., .. })
+          | PointerSourceAction::PointerUp(PointerUpAction { button: 1.. }) => {
+            return Err(FerriError::unsupported(
+              "XCUITest touch input has no secondary mouse buttons",
+            ));
+          },
+          PointerSourceAction::PointerMove(step) if matches!(step.origin, None | Some(Origin::Viewport)) => step,
+          _ => continue,
+        };
+        (step.x, step.y) = self
           .session
-          .native_pointer_position(
-            (*self.target).clone(),
-            coordinate(step, "x")?,
-            coordinate(step, "y")?,
-            self.timeout_ms,
-          )
+          .native_pointer_position((*self.target).clone(), step.x, step.y, self.timeout_ms)
           .await?;
-        step["x"] = point["x"].clone();
-        step["y"] = point["y"].clone();
-        step["origin"] = json!("viewport");
+        step.origin = Some(Origin::Viewport);
       }
     }
     Ok(())
@@ -490,7 +481,7 @@ impl WebDriverPage {
   /// Forwards the error from `perform_actions`, which sends the `WebDriver`
   /// `POST /session/{id}/actions` command.
   pub async fn click_at(&self, x: f64, y: f64) -> Result<()> {
-    self.perform_actions(crate::backend::w3c_input::click("", x, y)).await
+    self.perform_actions(crate::backend::w3c_input::click(x, y)).await
   }
 
   /// # Errors
@@ -501,7 +492,6 @@ impl WebDriverPage {
   pub async fn click_at_opts(&self, x: f64, y: f64, button: &str, click_count: u32) -> Result<()> {
     self
       .perform_actions(crate::backend::w3c_input::click_button(
-        "",
         x,
         y,
         crate::backend::w3c_input::button_name_to_id(button),
@@ -517,7 +507,7 @@ impl WebDriverPage {
   /// `FerriError::Unsupported`.
   pub async fn click_at_with(&self, x: f64, y: f64, args: &crate::backend::BackendClickArgs) -> Result<()> {
     self
-      .perform_actions(crate::backend::w3c_input::click_with_args("", x, y, args))
+      .perform_actions(crate::backend::w3c_input::click_with_args(x, y, args))
       .await
   }
 
@@ -527,7 +517,7 @@ impl WebDriverPage {
   /// `POST /session/{id}/actions` command.
   pub async fn hover_at_with(&self, x: f64, y: f64, args: &crate::backend::BackendHoverArgs) -> Result<()> {
     self
-      .perform_actions(crate::backend::w3c_input::hover_with_args("", x, y, *args))
+      .perform_actions(crate::backend::w3c_input::hover_with_args(x, y, *args))
       .await
   }
 
@@ -536,7 +526,7 @@ impl WebDriverPage {
   /// Forwards the error from `perform_actions`, which sends the `WebDriver`
   /// `POST /session/{id}/actions` command.
   pub async fn tap_at_with(&self, x: f64, y: f64) -> Result<()> {
-    self.perform_actions(crate::backend::w3c_input::tap("", x, y)).await
+    self.perform_actions(crate::backend::w3c_input::tap(x, y)).await
   }
 
   /// # Errors
@@ -545,7 +535,7 @@ impl WebDriverPage {
   /// `POST /session/{id}/actions` command.
   pub async fn move_mouse(&self, x: f64, y: f64) -> Result<()> {
     self
-      .perform_actions(crate::backend::w3c_input::pointer_move("", x, y))
+      .perform_actions(crate::backend::w3c_input::pointer_move(x, y))
       .await
   }
 
@@ -556,7 +546,7 @@ impl WebDriverPage {
   pub async fn move_mouse_smooth(&self, from_x: f64, from_y: f64, to_x: f64, to_y: f64, steps: u32) -> Result<()> {
     self
       .perform_actions(crate::backend::w3c_input::pointer_move_smooth(
-        "", from_x, from_y, to_x, to_y, steps,
+        from_x, from_y, to_x, to_y, steps,
       ))
       .await
   }
@@ -568,7 +558,7 @@ impl WebDriverPage {
   /// `FerriError::Unsupported`.
   pub async fn mouse_wheel(&self, x: f64, y: f64, delta_x: f64, delta_y: f64) -> Result<()> {
     self
-      .perform_actions(crate::backend::w3c_input::wheel_scroll("", x, y, delta_x, delta_y))
+      .perform_actions(crate::backend::w3c_input::wheel_scroll(x, y, delta_x, delta_y))
       .await
   }
 
@@ -583,7 +573,6 @@ impl WebDriverPage {
   pub async fn mouse_down(&self, x: f64, y: f64, button: &str, _click_count: u32) -> Result<()> {
     self
       .perform_actions(crate::backend::w3c_input::mouse_down(
-        "",
         x,
         y,
         crate::backend::w3c_input::button_name_to_id(button),
@@ -599,7 +588,6 @@ impl WebDriverPage {
   pub async fn mouse_up(&self, x: f64, y: f64, button: &str, _click_count: u32) -> Result<()> {
     self
       .perform_actions(crate::backend::w3c_input::mouse_up(
-        "",
         x,
         y,
         crate::backend::w3c_input::button_name_to_id(button),
@@ -610,13 +598,11 @@ impl WebDriverPage {
   /// Classic actions keep the held keys in the session's input state,
   /// which applies them to later key and pointer actions.
   pub(crate) async fn dispatch_key_down(&self, name: &str, _stroke: &KeyStroke) -> Result<()> {
-    self
-      .perform_actions(crate::backend::w3c_input::key_down("", name))
-      .await
+    self.perform_actions(crate::backend::w3c_input::key_down(name)).await
   }
 
   pub(crate) async fn dispatch_key_up(&self, name: &str, _stroke: &KeyStroke) -> Result<()> {
-    self.perform_actions(crate::backend::w3c_input::key_up("", name)).await
+    self.perform_actions(crate::backend::w3c_input::key_up(name)).await
   }
 
   /// # Errors
@@ -661,13 +647,6 @@ fn address_field_text(url: &str) -> String {
     }
   }
   text
-}
-
-fn coordinate(value: &Value, key: &str) -> Result<f64> {
-  value[key]
-    .as_f64()
-    .filter(|number| number.is_finite())
-    .ok_or_else(|| FerriError::protocol("XCUITest coordinate translation", format!("missing or invalid {key}")))
 }
 
 #[cfg(test)]

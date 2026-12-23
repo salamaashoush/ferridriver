@@ -1,18 +1,22 @@
 //! `BidiPage` keyboard and pointer input.
 
-use super::{BidiPage, FerriError, INSERT_TEXT, KeyStroke, Result, input, json};
+use ferridriver_bidi_proto::input::SourceActions;
+use ferridriver_bidi_proto::script::{CallFunction, RemoteValue, ResultOwnership, Target};
+
+use super::{BidiPage, FerriError, INSERT_TEXT, KeyStroke, Result, input};
 
 impl BidiPage {
   // ── Input ───────────────────────────────────────────────────────────────
+
+  pub(super) async fn perform(&self, actions: Vec<SourceActions>) -> Result<()> {
+    self.session.perform_actions(&self.context_id, actions).await
+  }
 
   /// # Errors
   ///
   /// Returns an error when the `input.performActions` command fails.
   pub async fn click_at(&self, x: f64, y: f64) -> Result<()> {
-    self
-      .cmd("input.performActions", input::click(&self.context_id, x, y))
-      .await?;
-    Ok(())
+    self.perform(input::click(x, y)).await
   }
 
   /// # Errors
@@ -20,39 +24,21 @@ impl BidiPage {
   /// Returns an error when the `input.performActions` command fails.
   pub async fn click_at_opts(&self, x: f64, y: f64, button: &str, click_count: u32) -> Result<()> {
     let btn = input::button_name_to_id(button);
-    self
-      .cmd(
-        "input.performActions",
-        input::click_button(&self.context_id, x, y, btn, click_count),
-      )
-      .await?;
-    Ok(())
+    self.perform(input::click_button(x, y, btn, click_count)).await
   }
 
   /// # Errors
   ///
   /// Returns an error when the `input.performActions` command fails.
   pub async fn click_at_with(&self, x: f64, y: f64, args: &crate::backend::BackendClickArgs) -> Result<()> {
-    self
-      .cmd(
-        "input.performActions",
-        input::click_with_args(&self.context_id, x, y, args),
-      )
-      .await?;
-    Ok(())
+    self.perform(input::click_with_args(x, y, args)).await
   }
 
   /// # Errors
   ///
   /// Returns an error when the `input.performActions` command fails.
   pub async fn hover_at_with(&self, x: f64, y: f64, args: &crate::backend::BackendHoverArgs) -> Result<()> {
-    self
-      .cmd(
-        "input.performActions",
-        input::hover_with_args(&self.context_id, x, y, *args),
-      )
-      .await?;
-    Ok(())
+    self.perform(input::hover_with_args(x, y, *args)).await
   }
 
   /// Native tap via `input.performActions` with a `touch` pointer
@@ -83,10 +69,7 @@ impl BidiPage {
          silently dropped (plain tap works; WebDriver BiDi has no per-action modifier field).",
       ));
     }
-    self
-      .cmd("input.performActions", input::tap(&self.context_id, x, y))
-      .await?;
-    Ok(())
+    self.perform(input::tap(x, y)).await
   }
 
   /// # Errors
@@ -94,7 +77,7 @@ impl BidiPage {
   /// Returns an error when the `input.performActions` command fails.
   pub async fn move_mouse(&self, x: f64, y: f64) -> Result<()> {
     self
-      .mouse_action(input::pointer_move(&self.context_id, x, y), "mousemove", (x, y), 0)
+      .mouse_action(input::pointer_move(x, y), "mousemove", (x, y), 0)
       .await
   }
 
@@ -116,13 +99,7 @@ impl BidiPage {
   ///
   /// Returns an error when the `input.performActions` command fails.
   pub async fn mouse_wheel(&self, x: f64, y: f64, delta_x: f64, delta_y: f64) -> Result<()> {
-    self
-      .cmd(
-        "input.performActions",
-        input::wheel_scroll(&self.context_id, x, y, delta_x, delta_y),
-      )
-      .await?;
-    Ok(())
+    self.perform(input::wheel_scroll(x, y, delta_x, delta_y)).await
   }
 
   /// `WebDriver` `BiDi`'s `pointerDown` has no click count, so `_click_count`
@@ -137,7 +114,7 @@ impl BidiPage {
   pub async fn mouse_down(&self, x: f64, y: f64, button: &str, _click_count: u32) -> Result<()> {
     let btn = input::button_name_to_id(button);
     self
-      .mouse_action(input::mouse_down(&self.context_id, x, y, btn), "mousedown", (x, y), btn)
+      .mouse_action(input::mouse_down(x, y, btn), "mousedown", (x, y), btn)
       .await
   }
 
@@ -147,7 +124,7 @@ impl BidiPage {
   pub async fn mouse_up(&self, x: f64, y: f64, button: &str, _click_count: u32) -> Result<()> {
     let btn = input::button_name_to_id(button);
     self
-      .mouse_action(input::mouse_up(&self.context_id, x, y, btn), "mouseup", (x, y), btn)
+      .mouse_action(input::mouse_up(x, y, btn), "mouseup", (x, y), btn)
       .await
   }
 
@@ -163,32 +140,18 @@ impl BidiPage {
   pub async fn insert_text(&self, text: &str) -> Result<()> {
     let mut context = self.context_id.to_string();
     loop {
-      let result = self
-        .cmd(
-          "script.callFunction",
-          json!({
-            "functionDeclaration": INSERT_TEXT,
-            "target": {"context": &context},
-            "arguments": [{"type": "string", "value": text}],
-            "awaitPromise": false,
-            "resultOwnership": "none",
-          }),
-        )
+      let focused = self
+        .session
+        .run(CallFunction {
+          function_declaration: INSERT_TEXT,
+          target: Target::context(context),
+          arguments: Some(&[text.into()]),
+          result_ownership: Some(ResultOwnership::None),
+          ..Default::default()
+        })
         .await?;
-      if result.get("type").and_then(serde_json::Value::as_str) == Some("exception") {
-        let reason = result
-          .pointer("/exceptionDetails/text")
-          .and_then(serde_json::Value::as_str)
-          .unwrap_or("inserting text threw");
-        return Err(FerriError::evaluation(reason.to_string()));
-      }
-      match result
-        .pointer("/result/value/context")
-        .and_then(serde_json::Value::as_str)
-      {
-        Some(frame) if result.pointer("/result/type").and_then(serde_json::Value::as_str) == Some("window") => {
-          context = frame.to_string();
-        },
+      match focused {
+        RemoteValue::Window(frame) => context = frame.value.context,
         _ => return Ok(()),
       }
     }
@@ -200,19 +163,13 @@ impl BidiPage {
     if Self::is_unshifted(stroke) && self.session.has_system_access() && self.focus_is_near().await? {
       return self.system_key_down(stroke).await;
     }
-    self
-      .cmd("input.performActions", input::key_down(&self.context_id, name))
-      .await?;
-    Ok(())
+    self.perform(input::key_down(name)).await
   }
 
   pub(crate) async fn dispatch_key_up(&self, name: &str, stroke: &KeyStroke) -> Result<()> {
     if self.system_key_up(stroke).await? {
       return Ok(());
     }
-    self
-      .cmd("input.performActions", input::key_up(&self.context_id, name))
-      .await?;
-    Ok(())
+    self.perform(input::key_up(name)).await
   }
 }

@@ -4,7 +4,8 @@
 //! Supports Chrome, Firefox, and future Safari via the standardized protocol.
 //!
 //! Architecture:
-//! - `BidiTransport`: WebSocket I/O with zero-alloc hot-path dispatch (`json_scan`)
+//! - `ferridriver_bidi_proto`: every command, answer and event by its type
+//! - `BidiTransport`: WebSocket I/O, answers and events left as text for whoever wants them
 //! - `BidiSession`: HTTP session creation + capability negotiation
 //! - `BidiBrowser`: Browser lifecycle, context management
 //! - `BidiPage`: Full page API (~50 methods) mapped to `BiDi` commands
@@ -17,12 +18,12 @@ mod frames;
 pub use crate::backend::w3c_input as input;
 pub mod page;
 pub(crate) mod relay;
+mod remote;
 mod scope;
 pub(crate) mod session;
 #[cfg(test)]
 mod session_tests;
 pub(crate) use ferridriver_transport::bidi as transport;
-pub mod types;
 mod webdriver;
 pub(crate) mod worker;
 

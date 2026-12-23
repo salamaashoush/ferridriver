@@ -1,6 +1,6 @@
 //! What the browser and its pages tell of.
 
-use crate::{console, dialog, network, page, playwright, runtime, screencast, target, worker};
+use crate::{Event, console, dialog, network, page, playwright, runtime, screencast, target, worker};
 
 /// An event by its name, with what it says.
 #[derive(Debug, Clone)]
@@ -47,13 +47,8 @@ pub enum WebKitEvent {
   WorkerDispatchMessageFromWorker(worker::DispatchMessageFromWorkerEvent),
 }
 
-impl WebKitEvent {
-  /// The event a notification is. `None` for one this protocol does not
-  /// have.
-  ///
-  /// # Errors
-  /// When it does not say what the protocol has it say.
-  pub fn parse(method: &str, params: &[u8]) -> Result<Option<Self>, serde_json::Error> {
+impl Event for WebKitEvent {
+  fn parse(method: &str, params: &[u8]) -> Result<Option<Self>, serde_json::Error> {
     Ok(Some(match method {
       "Console.messageAdded" => Self::ConsoleMessageAdded(serde_json::from_slice(params)?),
       "Console.messageRepeatCountUpdated" => Self::ConsoleMessageRepeatCountUpdated(serde_json::from_slice(params)?),

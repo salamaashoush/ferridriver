@@ -5,7 +5,12 @@
 //! (`MOZ_REMOTE_ALLOW_SYSTEM_ACCESS`). One it only connected to does not, and each of these then
 //! fails as unsupported.
 
-use super::{BidiPage, FerriError, KeyStroke, Result, json};
+use ferridriver_bidi_proto::browsing_context::{GetTree, Navigate, ReadinessState};
+use ferridriver_bidi_proto::input::SourceActions;
+use ferridriver_bidi_proto::script::{CallFunction, Target};
+use serde_json::json;
+
+use super::{BidiPage, FerriError, KeyStroke, Result, input};
 
 /// The CDP mask's bit for Shift.
 const SHIFT: u32 = 8;
@@ -58,39 +63,33 @@ impl BidiPage {
         return JSON.stringify((await ({function})(tab, JSON.parse(args))) ?? null);
       }}"
     );
-    let args = args.to_string();
+    let arguments = [(&*self.context_id).into(), args.to_string().into()];
     let call = async || {
       let window = self.session.browser_window().await?;
       self
-        .cmd(
-          "script.callFunction",
-          json!({
-            "functionDeclaration": declaration,
-            "target": { "context": window },
-            "awaitPromise": true,
-            "arguments": [
-              { "type": "string", "value": &*self.context_id },
-              { "type": "string", "value": args },
-            ],
-          }),
-        )
+        .session
+        .run(CallFunction {
+          function_declaration: &declaration,
+          target: Target::context(window),
+          arguments: Some(&arguments),
+          await_promise: true,
+          ..Default::default()
+        })
         .await
     };
-    let result = match call().await {
+    let answer = match call().await {
       Err(error) if error.to_string().contains("no such frame") => {
         self.session.forget_browser_window().await;
-        call().await?
+        call().await
       },
-      result => result?,
+      answer => answer,
     };
-    if let Some(details) = result.get("exceptionDetails") {
-      return Err(FerriError::backend(format!(
-        "Firefox: {}",
-        details["text"].as_str().unwrap_or("a system script failed")
-      )));
-    }
-    let answer = result["result"]["value"].as_str().unwrap_or("null");
-    serde_json::from_str(answer).map_err(|error| FerriError::backend(format!("Firefox: {error}")))
+    let answer = answer.map_err(|error| match error {
+      FerriError::Evaluation(thrown) => FerriError::backend(format!("Firefox: {thrown}")),
+      other => other,
+    })?;
+    serde_json::from_str(answer.as_str().unwrap_or("null"))
+      .map_err(|error| FerriError::backend(format!("Firefox: {error}")))
   }
 
   /// Set the `BrowsingContext` overrides in `values`, an object of field to value.
@@ -138,17 +137,19 @@ impl BidiPage {
   pub(super) async fn emulate_touch(&self) -> Result<()> {
     self.set_overrides(json!({ "touchEventsOverride": "enabled" })).await?;
     let tree = self
-      .cmd(
-        "browsingContext.getTree",
-        json!({ "root": &*self.context_id, "maxDepth": 0 }),
-      )
+      .send(&GetTree {
+        root: Some(&self.context_id),
+        max_depth: Some(0),
+        ..Default::default()
+      })
       .await?;
-    if tree["contexts"][0]["url"] == "about:blank" {
+    if tree.contexts.first().is_some_and(|page| page.url == "about:blank") {
       self
-        .cmd(
-          "browsingContext.navigate",
-          json!({ "context": &*self.context_id, "url": "about:blank", "wait": "complete" }),
-        )
+        .send(&Navigate {
+          context: &self.context_id,
+          url: "about:blank",
+          wait: Some(ReadinessState::Complete),
+        })
         .await?;
     }
     Ok(())
@@ -158,13 +159,13 @@ impl BidiPage {
   /// page the `event` itself.
   pub(super) async fn mouse_action(
     &self,
-    action: serde_json::Value,
+    action: Vec<SourceActions>,
     event: &str,
     (x, y): (f64, f64),
     button: u32,
   ) -> Result<()> {
     let bit = button_bit(button);
-    let result = self.cmd("input.performActions", action).await;
+    let result = self.perform(action).await;
     let mut input = self.system_input.lock().await;
     match result {
       Err(error) if is_out_of_bounds(&error) => {
@@ -182,7 +183,7 @@ impl BidiPage {
         Ok(())
       },
       Err(error) => Err(error),
-      Ok(_) => {
+      Ok(()) => {
         match event {
           "mousedown" => input.buttons |= bit,
           "mouseup" => input.buttons &= !bit,
@@ -225,22 +226,9 @@ impl BidiPage {
       "mousemove",
     ];
     self.in_content(HUSH, json!({ "types": types })).await?;
-    let released = self
-      .cmd(
-        "input.performActions",
-        json!({
-          "context": &*self.context_id,
-          "actions": [{
-            "type": "pointer",
-            "id": "mouse",
-            "parameters": { "pointerType": "mouse" },
-            "actions": [{ "type": "pointerUp", "button": button }],
-          }],
-        }),
-      )
-      .await;
+    let released = self.perform(input::release_button(button)).await;
     self.in_content("this.unhush?.()", json!({})).await?;
-    released.map(|_| ())
+    released
   }
 
   /// Run `source` with `args` in the page's content process, as the browser.

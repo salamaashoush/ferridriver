@@ -7,24 +7,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::Engine;
+use ferridriver_bidi_proto::browsing_context::{BaseInfo, ReadinessState};
+use ferridriver_bidi_proto::script::{Evaluate, GetRealms, ResultOwnership, Target};
+use ferridriver_bidi_proto::{BidiEvent, Command};
 use rustc_hash::FxHashMap;
-use serde_json::json;
 use tokio::sync::RwLock;
 
+use super::browser::DEFAULT_USER_CONTEXT;
 use super::element::BidiElement;
-use super::input;
 use super::session::BidiSession;
-use super::types::EvaluateResult;
+use super::{input, remote};
 use crate::backend::{
   AnyElement, AxNodeData, AxProperty, BackgroundColor, CookieData, FrameInfo, ImageFormat, MetricData, NavLifecycle,
   ScreenshotCapture, ScreenshotScale,
 };
-use crate::console_message::{ConsoleMessage, ConsoleMessageLocation};
+use crate::console_message::ConsoleMessage;
 use crate::error::{FerriError, Result};
 use crate::events::{EventEmitter, PageEvent};
-use crate::network::{
-  self, BodyFn, RemoteAddr, Request as NetworkRequest, RequestInit, Response, ResponseInit, SecurityDetails,
-};
+use crate::network::{self, BodyFn, Request as NetworkRequest, RequestInit, Response, ResponseInit};
 use crate::state::DialogEvent;
 use ferridriver_types::keyboard::KeyStroke;
 
@@ -39,10 +39,7 @@ mod private_world;
 mod system;
 
 pub(crate) use listeners::NetworkSettings;
-use listeners::{
-  color_scheme_feature, download_behavior_params, execute_bidi_route_action, parse_bidi_cookie, parse_bidi_headers,
-  permissions_origin,
-};
+use listeners::{color_scheme_feature, cookie_data, download_behavior, execute_bidi_route_action, permissions_origin};
 
 /// `BiDi` channel name the exposed-binding shim sends its payloads
 /// through (`script.addPreloadScript` channel argument →
@@ -54,137 +51,7 @@ const BINDING_CHANNEL: &str = "ferridriverBindingChannel";
 /// user context rather than one page.
 const CONTEXT_SCRIPT: &str = "context-init-";
 
-/// Convert a raw `BiDi` `Script.RemoteValue` JSON payload into a
-/// [`crate::js_handle::JSHandleBacking`]. DOM nodes become
-/// remote-backed via their `sharedId`; other object-like types
-/// (`object`, `array`, `map`, `set`, `function`, `error`, `promise`,
-/// `symbol`) use the `handle` slot; primitives inline their value.
-/// Mirrors Playwright's `bidiPage.ts::_onLogEntryAdded` which calls
-/// `createHandle(context, arg)` — the `BiDi` half of the same handle
-/// construction.
-fn bidi_remote_value_to_backing(arg: &serde_json::Value) -> crate::js_handle::JSHandleBacking {
-  let ty = arg.get("type").and_then(|v| v.as_str()).unwrap_or("");
-  if ty == "node"
-    && let Some(shared_id) = arg.get("sharedId").and_then(|v| v.as_str())
-  {
-    let handle = arg
-      .get("handle")
-      .and_then(|v| v.as_str())
-      .map(std::string::ToString::to_string);
-    return crate::js_handle::JSHandleBacking::Remote(crate::js_handle::HandleRemote::Bidi {
-      shared_id: shared_id.to_string(),
-      handle,
-    });
-  }
-  if matches!(
-    ty,
-    "object" | "array" | "map" | "set" | "function" | "error" | "promise" | "symbol" | "window" | "weakmap" | "weakset"
-  ) && let Some(h) = arg.get("handle").and_then(|v| v.as_str())
-  {
-    return crate::js_handle::JSHandleBacking::Remote(crate::js_handle::HandleRemote::Bidi {
-      shared_id: String::new(),
-      handle: Some(h.to_string()),
-    });
-  }
-  crate::js_handle::JSHandleBacking::Value(crate::backend::remote_value::value_of_bidi(arg))
-}
-
-/// Extract a [`ConsoleMessageLocation`] from a `BiDi` log entry's
-/// `stackTrace` (first frame) or its `source.realm` (fallback).
-/// `BiDi` doesn't always emit a `stackTrace`; when missing Playwright
-/// falls back to `{ '', 1, 1 }` (`bidiPage.ts:295`).
-fn bidi_stack_trace_to_location(
-  stack: Option<&serde_json::Value>,
-  _source: Option<&serde_json::Value>,
-) -> ConsoleMessageLocation {
-  let Some(frame) = stack
-    .and_then(|s| s.get("callFrames"))
-    .and_then(|v| v.as_array())
-    .and_then(|frames| frames.first())
-  else {
-    return ConsoleMessageLocation {
-      url: String::new(),
-      line_number: 1,
-      column_number: 1,
-    };
-  };
-  ConsoleMessageLocation {
-    url: frame.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-    line_number: frame
-      .get("lineNumber")
-      .and_then(serde_json::Value::as_u64)
-      .map_or(1, u64_to_u32_saturating),
-    column_number: frame
-      .get("columnNumber")
-      .and_then(serde_json::Value::as_u64)
-      .map_or(1, u64_to_u32_saturating),
-  }
-}
-
-use crate::backend::common::{f64_to_u64_saturating, split_error_message as split_error_text, u64_to_u32_saturating};
-
-/// Build the `error.stack` string for a `BiDi` JS error. Mirrors
-/// `bidiPage.ts:280-283` byte-for-byte: the first line is the original
-/// `text`, followed by one `    at <func> (<url>:<line+1>:<col+1>)`
-/// line per `stackTrace.callFrames` entry. `BiDi` line / column
-/// numbers are 0-based; Playwright adds `+ 1` to match the user-facing
-/// 1-based JS convention.
-/// Source location for a `BiDi` page error: the top `callFrames` entry,
-/// used raw (`BiDi` line/column are 0-based and `bidiPage.ts` does NOT
-/// add `+ 1` here — only the stack-string path does). Falls back to
-/// `{ "", 1, 1 }`, matching Playwright's `bidiPage.ts:289`.
-fn bidi_stack_to_location(stack: Option<&serde_json::Value>) -> crate::console_message::ConsoleMessageLocation {
-  let frame = stack
-    .and_then(|s| s.get("callFrames"))
-    .and_then(|v| v.as_array())
-    .and_then(|frames| frames.first());
-  match frame {
-    Some(frame) => crate::console_message::ConsoleMessageLocation {
-      url: frame.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-      line_number: u32::try_from(frame.get("lineNumber").and_then(serde_json::Value::as_u64).unwrap_or(0))
-        .unwrap_or(u32::MAX),
-      column_number: u32::try_from(
-        frame
-          .get("columnNumber")
-          .and_then(serde_json::Value::as_u64)
-          .unwrap_or(0),
-      )
-      .unwrap_or(u32::MAX),
-    },
-    None => crate::console_message::ConsoleMessageLocation {
-      url: String::new(),
-      line_number: 1,
-      column_number: 1,
-    },
-  }
-}
-
-fn build_bidi_stack(text: &str, stack: Option<&serde_json::Value>) -> String {
-  use std::fmt::Write as _;
-  let mut out = text.to_string();
-  let Some(frames) = stack.and_then(|s| s.get("callFrames")).and_then(|v| v.as_array()) else {
-    return out;
-  };
-  for frame in frames {
-    let url = frame.get("url").and_then(|v| v.as_str()).unwrap_or("");
-    let line = frame.get("lineNumber").and_then(serde_json::Value::as_u64).unwrap_or(0) + 1;
-    let col = frame
-      .get("columnNumber")
-      .and_then(serde_json::Value::as_u64)
-      .unwrap_or(0)
-      + 1;
-    let function_name = frame.get("functionName").and_then(|v| v.as_str()).unwrap_or("");
-    out.push('\n');
-    // `write!` into a `String` is infallible — ignore the `Result` to
-    // avoid the intermediate allocation clippy flags on `push_str(&format!)`.
-    if function_name.is_empty() {
-      let _ = write!(out, "    at {url}:{line}:{col}");
-    } else {
-      let _ = write!(out, "    at {function_name} ({url}:{line}:{col})");
-    }
-  }
-  out
-}
+use crate::backend::common::{f64_to_u64_saturating, split_error_message as split_error_text};
 
 /// Resample a device-pixel capture of `rect` to its CSS size.
 fn to_css_pixels(bytes: Vec<u8>, rect: &crate::options::ClipRect, capture: &ScreenshotCapture) -> Result<Vec<u8>> {
@@ -372,7 +239,7 @@ pub struct BidiPageInner {
   /// on in wire order by the listener that saw it created. A tap of the
   /// page's own would start after its first request had gone by.
   forwarded_requests:
-    Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Arc<super::transport::BidiEvent>>>>>,
+    Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Arc<super::transport::BidiMessage>>>>>,
   /// Abort handles for this page's long-lived listener tasks (the
   /// main event listener, the route listener, the screencast
   /// navigation tap). They subscribe to the SESSION-wide event
@@ -491,17 +358,7 @@ impl InjectedScriptManager {
       return Ok(());
     }
     let full_check_js = crate::selectors::build_lazy_inject_js();
-    page
-      .cmd(
-        "script.evaluate",
-        json!({
-          "expression": full_check_js,
-          "target": {"context": ctx},
-          "awaitPromise": true,
-          "resultOwnership": "none"
-        }),
-      )
-      .await?;
+    page.evaluate_in(&full_check_js, ctx).await?;
     if let Ok(mut s) = self.injected.lock() {
       s.insert(ctx.to_string());
     }
@@ -534,7 +391,7 @@ impl BidiPage {
       accept_downloads: Arc::new(std::sync::atomic::AtomicBool::new(true)),
       session,
       context_id: Arc::from(context_id),
-      user_context: Arc::from(user_context.unwrap_or("default")),
+      user_context: Arc::from(user_context.unwrap_or(DEFAULT_USER_CONTEXT)),
       routes: Arc::new(RwLock::new(Vec::new())),
       intercept_ids: Arc::new(RwLock::new(Vec::new())),
       preload_scripts: Arc::new(RwLock::new(FxHashMap::default())),
@@ -574,18 +431,14 @@ impl BidiPage {
     if navigation.is_settled() {
       return Ok(());
     }
-    self
-      .session
-      .transport
-      .send(&ferridriver_bidi_proto::session::Status {})
-      .await?;
+    self.session.send(&ferridriver_bidi_proto::session::Status {}).await?;
     navigation.settled_if_started().await;
     Ok(())
   }
 
   pub(super) fn adopt_popup(
     &self,
-    requests: tokio::sync::mpsc::UnboundedReceiver<Arc<super::transport::BidiEvent>>,
+    requests: tokio::sync::mpsc::UnboundedReceiver<Arc<super::transport::BidiMessage>>,
     first_navigation: Option<Arc<super::frames::FirstNavigation>>,
   ) {
     if let Some(navigation) = first_navigation
@@ -612,20 +465,19 @@ impl BidiPage {
     let emitter = self.events.clone();
     let task = tokio::spawn(async move {
       let mut realms = super::worker::WorkerRealms::new(Arc::clone(&session), &context);
-      if let Ok(reply) = session
-        .transport
-        .send_command("script.getRealms", json!({ "context": &*context }))
-        .await
-      {
-        realms.seed(&reply);
+      let known = GetRealms {
+        context: Some(&context),
+        ..Default::default()
+      };
+      if let Ok(known) = session.send(&known).await {
+        realms.seed(known);
       }
       while let Some(event) = tap.recv().await {
-        if let Some(worker) = realms.observe(&event.method, &event.params) {
+        let Some(event) = event.event() else { continue };
+        if let Some(worker) = realms.observe(event) {
           emitter.emit(PageEvent::Worker(worker));
         }
-        if event.method == "browsingContext.contextDestroyed"
-          && event.params.get("context").and_then(|v| v.as_str()) == Some(&*context)
-        {
+        if matches!(event, BidiEvent::BrowsingContextContextDestroyed(gone) if *gone.context == *context) {
           break;
         }
       }
@@ -679,15 +531,8 @@ impl BidiPage {
     }
   }
 
-  /// Helper: send a strongly typed `BiDi` command without building an
-  /// intermediate `serde_json::Value`.
-  pub(super) async fn send_typed<C: ferridriver_bidi_proto::Command>(&self, command: &C) -> Result<C::Response> {
-    self.session.transport.send(command).await
-  }
-
-  /// Helper: send a `BiDi` command.
-  async fn cmd(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
-    self.session.send_command(method, params).await
+  async fn send<C: Command>(&self, command: &C) -> Result<C::Response> {
+    self.session.send(command).await
   }
 
   pub(crate) fn is_retryable_context_error(err: &str) -> bool {
@@ -697,14 +542,13 @@ impl BidiPage {
       || err.contains("BiDi error 'no such window'")
   }
 
-  /// Send a `BiDi` command, retrying transient browsing-context swap errors
-  /// (`DiscardedBrowsingContextError` / `no such frame`) for up to 5 seconds
-  /// while the page is still open.
-  pub(super) async fn cmd_retry_context(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+  /// Do `attempt`, and again for up to 5 seconds while the page is open and
+  /// its browsing context is being swapped for another
+  /// (`DiscardedBrowsingContextError` / `no such frame`).
+  async fn retry_context<T, Attempt: Future<Output = Result<T>>>(&self, attempt: impl Fn() -> Attempt) -> Result<T> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-      match self.cmd(method, params.clone()).await {
-        Ok(value) => return Ok(value),
+      match attempt().await {
         Err(err)
           if !self.is_closed()
             && Self::is_retryable_context_error(&err.to_string())
@@ -712,7 +556,7 @@ impl BidiPage {
         {
           tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         },
-        Err(err) => return Err(err),
+        result => return result,
       }
     }
   }
@@ -723,22 +567,13 @@ impl BidiPage {
   /// missing browsing context is retried for up to 5 seconds before its error is returned.
   pub async fn wait_until_ready(&self) -> Result<()> {
     self
-      .cmd_retry_context(
-        "script.evaluate",
-        json!({
-          "expression": "document.readyState",
-          "target": {"context": &*self.context_id},
-          "awaitPromise": true,
-          "resultOwnership": "none"
-        }),
-      )
+      .retry_context(|| self.evaluate_in("document.readyState", &self.context_id))
       .await
       .map(|_| ())
   }
 
   /// Map `NavLifecycle` to `BiDi` readiness state.
-  fn lifecycle_to_wait(lifecycle: NavLifecycle) -> ferridriver_bidi_proto::browsing_context::ReadinessState {
-    use ferridriver_bidi_proto::browsing_context::ReadinessState;
+  fn lifecycle_to_wait(lifecycle: NavLifecycle) -> ReadinessState {
     match lifecycle {
       NavLifecycle::Commit => ReadinessState::None,
       NavLifecycle::DomContentLoaded => ReadinessState::Interactive,
@@ -746,49 +581,33 @@ impl BidiPage {
     }
   }
 
-  /// Helper: evaluate JS and parse the result.
-  async fn eval_internal(&self, expression: &str, context: &str) -> Result<Option<serde_json::Value>> {
-    let result = self
-      .cmd(
-        "script.evaluate",
-        json!({
-          "expression": expression,
-          "target": {"context": context},
-          "awaitPromise": true,
-          "resultOwnership": "none"
-        }),
-      )
+  /// What `expression` comes to in `context`, as plain JSON.
+  async fn evaluate_in(&self, expression: &str, context: &str) -> Result<Option<serde_json::Value>> {
+    let value = self
+      .session
+      .run(Evaluate {
+        expression,
+        target: Target::context(context),
+        await_promise: true,
+        result_ownership: Some(ResultOwnership::None),
+        ..Default::default()
+      })
       .await?;
-
-    let eval_result: EvaluateResult =
-      serde_json::from_value(result).map_err(|e| FerriError::Backend(format!("BiDi evaluate parse: {e}")))?;
-
-    match eval_result {
-      EvaluateResult::Success { result } => Ok(result.to_json()),
-      EvaluateResult::Exception { exception_details } => {
-        Err(FerriError::evaluation(format!("JS error: {}", exception_details.text)))
-      },
-    }
+    Ok(remote::json(&value))
   }
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
-/// Recursively collect frame info from context tree.
-fn collect_frames(ctx: &serde_json::Value, parent_id: Option<&str>, frames: &mut Vec<FrameInfo>) {
-  let context_id = ctx.get("context").and_then(|v| v.as_str()).unwrap_or("");
-  let url = ctx.get("url").and_then(|v| v.as_str()).unwrap_or("");
-
+/// The frames of `context`, itself first.
+fn collect_frames(context: BaseInfo, parent: Option<&str>, frames: &mut Vec<FrameInfo>) {
   frames.push(FrameInfo {
-    frame_id: context_id.to_string(),
-    parent_frame_id: parent_id.map(String::from),
+    frame_id: context.context.clone(),
+    parent_frame_id: parent.map(str::to_owned),
     name: String::new(),
-    url: url.to_string(),
+    url: context.url,
   });
-
-  if let Some(children) = ctx.get("children").and_then(|v| v.as_array()) {
-    for child in children {
-      collect_frames(child, Some(context_id), frames);
-    }
+  for child in context.children.into_iter().flatten() {
+    collect_frames(child, Some(&context.context), frames);
   }
 }

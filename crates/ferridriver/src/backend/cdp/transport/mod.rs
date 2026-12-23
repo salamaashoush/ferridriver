@@ -73,9 +73,9 @@ pub(crate) type PendingMap = DashMap<u64, PendingEntry>;
 mod dispatcher;
 use dispatcher::frame_event;
 pub(super) use dispatcher::navigated_frame;
-mod message;
 mod rtt;
-pub use message::CdpMessage;
+/// An event of the browser or of one of its sessions.
+pub type CdpMessage = ferridriver_transport::notification::Notification<ferridriver_cdp_proto::CdpEvent>;
 #[cfg(test)]
 mod tests;
 

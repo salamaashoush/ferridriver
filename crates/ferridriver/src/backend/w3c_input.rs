@@ -1,29 +1,27 @@
-//! Input action builders for `WebDriver` `BiDi` `input.performActions`.
-//!
-//! Provides ergonomic builders for composing mouse, keyboard, and wheel actions
-//! into the `BiDi` action chain format. All convenience methods return ready-to-send
-//! `serde_json::Value` params.
+//! What a user does with mouse, finger, wheel and keys, as the action chains
+//! `WebDriver` has for them, the same in `BiDi`'s `input.performActions` and
+//! in Classic's `POST /actions`.
 
-use serde_json::json;
+use ferridriver_bidi_proto::input::{
+  KeyDownAction, KeySourceAction, KeySourceActions, KeyUpAction, PauseAction, PointerDownAction, PointerMoveAction,
+  PointerParameters, PointerSourceAction, PointerSourceActions, PointerType, PointerUpAction, SourceActions,
+  WheelScrollAction, WheelSourceAction, WheelSourceActions,
+};
 
 /// The pixel a point falls in. The protocol takes whole pixels, and rounding a half up would
 /// name the next one.
-fn coord(v: f64) -> serde_json::Value {
-  integer(v.floor())
+fn coord(v: f64) -> f64 {
+  v.floor()
 }
 
 /// A distance to scroll.
-fn delta(v: f64) -> serde_json::Value {
+fn delta(v: f64) -> i64 {
   integer(v.round())
 }
 
-/// A float without a fraction as a JSON integer, with no `as` cast between the two.
-fn integer(v: f64) -> serde_json::Value {
-  if v.is_finite() {
-    serde_json::from_str(&format!("{v:.0}")).unwrap_or_else(|_| serde_json::Value::from(0))
-  } else {
-    serde_json::Value::from(0)
-  }
+/// A float without a fraction as an integer, with no `as` cast between the two.
+fn integer(v: f64) -> i64 {
+  format!("{v:.0}").parse().unwrap_or(0)
 }
 
 // ── Key Mapping ────────────────────────────────────────────────────────────
@@ -126,270 +124,175 @@ pub fn button_name_to_id(name: &str) -> u32 {
 
 // ── Action Builders ────────────────────────────────────────────────────────
 
-/// Build a click action at coordinates.
-#[must_use]
-pub fn click(context: &str, x: f64, y: f64) -> serde_json::Value {
-  json!({
-    "context": context,
-    "actions": [{
-      "type": "pointer",
-      "id": "mouse",
-      "parameters": {"pointerType": "mouse"},
-      "actions": [
-        {"type": "pointerMove", "x": coord(x), "y": coord(y), "duration": 0},
-        {"type": "pointerDown", "button": 0},
-        {"type": "pointerUp", "button": 0}
-      ]
-    }]
+fn move_to(x: f64, y: f64) -> PointerSourceAction {
+  PointerSourceAction::PointerMove(PointerMoveAction {
+    x: coord(x),
+    y: coord(y),
+    duration: Some(0),
+    ..Default::default()
   })
 }
 
-/// Build a click with specific button and click count.
-#[must_use]
-pub fn click_button(context: &str, x: f64, y: f64, button: u32, count: u32) -> serde_json::Value {
-  let mut actions = vec![json!({"type": "pointerMove", "x": coord(x), "y": coord(y), "duration": 0})];
-  for _ in 0..count {
-    actions.push(json!({"type": "pointerDown", "button": button}));
-    actions.push(json!({"type": "pointerUp", "button": button}));
-  }
-  json!({
-    "context": context,
-    "actions": [{
-      "type": "pointer",
-      "id": "mouse",
-      "parameters": {"pointerType": "mouse"},
-      "actions": actions
-    }]
+fn press(button: u32) -> PointerSourceAction {
+  PointerSourceAction::PointerDown(PointerDownAction {
+    button: button.into(),
+    ..Default::default()
   })
 }
 
-/// Build a click honoring the full `BackendClickArgs` surface:
-/// `button`, `click_count`, delay between press/release, and `steps`
-/// interpolated `pointerMove` actions before press. Mirrors Playwright's
-/// `/tmp/playwright/packages/playwright-core/src/server/bidi/bidiInput.ts`.
-#[must_use]
-pub fn click_with_args(context: &str, x: f64, y: f64, args: &crate::backend::BackendClickArgs) -> serde_json::Value {
-  let button = u32::from(args.button.as_bidi());
-  let steps = args.steps.max(1);
-  let mut actions: Vec<serde_json::Value> = Vec::new();
-  // A move that takes time gets more moves in between from Firefox, one a frame.
-  for i in 1..=steps {
-    let t = f64::from(i) / f64::from(steps);
-    let sx = if i == steps { x } else { x * t };
-    let sy = if i == steps { y } else { y * t };
-    actions.push(json!({"type": "pointerMove", "x": coord(sx), "y": coord(sy), "duration": 0}));
-  }
-  for n in 1..=args.click_count {
-    actions.push(json!({"type": "pointerDown", "button": button}));
-    if args.delay_ms > 0 {
-      actions.push(json!({"type": "pause", "duration": args.delay_ms}));
-    }
-    actions.push(json!({"type": "pointerUp", "button": button}));
-    if args.delay_ms > 0 && n < args.click_count {
-      actions.push(json!({"type": "pause", "duration": args.delay_ms}));
-    }
-  }
-  json!({
-    "context": context,
-    "actions": [{
-      "type": "pointer",
-      "id": "mouse",
-      "parameters": {"pointerType": "mouse"},
-      "actions": actions
-    }]
-  })
+fn release(button: u32) -> PointerSourceAction {
+  PointerSourceAction::PointerUp(PointerUpAction { button: button.into() })
 }
 
-/// Build a hover action — `steps` interpolated `pointerMove`s ending
-/// at `(x, y)`. No `pointerDown` / `pointerUp`. Held modifiers on
-/// Firefox `BiDi` live on the separate `key` source; `BiDi` doesn't
-/// accept a per-action modifier bitmask like CDP does.
-#[must_use]
-pub fn hover_with_args(context: &str, x: f64, y: f64, args: crate::backend::BackendHoverArgs) -> serde_json::Value {
-  let steps = args.steps.max(1);
-  let mut actions: Vec<serde_json::Value> = Vec::new();
-  for i in 1..=steps {
-    let t = f64::from(i) / f64::from(steps);
-    let sx = if i == steps { x } else { x * t };
-    let sy = if i == steps { y } else { y * t };
-    actions.push(json!({"type": "pointerMove", "x": coord(sx), "y": coord(sy), "duration": 0}));
-  }
-  json!({
-    "context": context,
-    "actions": [{
-      "type": "pointer",
-      "id": "mouse",
-      "parameters": {"pointerType": "mouse"},
-      "actions": actions
-    }]
-  })
+fn pause(ms: u64) -> PointerSourceAction {
+  PointerSourceAction::Pause(PauseAction { duration: Some(ms) })
 }
 
-/// Build a native tap: a `touch` pointer source performing
-/// `pointerMove` -> `pointerDown` -> `pointerUp` at `(x, y)`. The
-/// `WebDriver` `BiDi` `input.performActions` pointer parameters accept
-/// `pointerType: "touch"` (`Input.PointerType` in the spec, shared with
-/// `WebDriver` classic actions); Firefox dispatches pointer events with
-/// `pointerType === 'touch'` plus the compatibility mouse sequence.
-/// Held modifiers live on the key source, same as click/hover.
-#[must_use]
-pub fn tap(context: &str, x: f64, y: f64) -> serde_json::Value {
-  json!({
-    "context": context,
-    "actions": [{
-      "type": "pointer",
-      "id": "touch",
-      "parameters": {"pointerType": "touch"},
-      "actions": [
-        {"type": "pointerMove", "x": coord(x), "y": coord(y), "duration": 0},
-        {"type": "pointerDown", "button": 0},
-        {"type": "pointerUp", "button": 0}
-      ]
-    }]
-  })
+fn pointer(id: &str, kind: PointerType, actions: Vec<PointerSourceAction>) -> Vec<SourceActions> {
+  vec![SourceActions::Pointer(PointerSourceActions {
+    id: id.to_owned(),
+    parameters: Some(PointerParameters {
+      pointer_type: Some(kind),
+    }),
+    actions,
+  })]
 }
 
-/// Build a pointer move action.
-#[must_use]
-pub fn pointer_move(context: &str, x: f64, y: f64) -> serde_json::Value {
-  json!({
-    "context": context,
-    "actions": [{
-      "type": "pointer",
-      "id": "mouse",
-      "parameters": {"pointerType": "mouse"},
-      "actions": [
-        {"type": "pointerMove", "x": coord(x), "y": coord(y), "duration": 0}
-      ]
-    }]
-  })
+fn mouse(actions: Vec<PointerSourceAction>) -> Vec<SourceActions> {
+  pointer("mouse", PointerType::Mouse, actions)
 }
 
-/// Build a smooth mouse move with multiple interpolated steps.
-#[must_use]
-pub fn pointer_move_smooth(
-  context: &str,
-  from_x: f64,
-  from_y: f64,
-  to_x: f64,
-  to_y: f64,
-  steps: u32,
-) -> serde_json::Value {
+fn keyboard(actions: Vec<KeySourceAction>) -> Vec<SourceActions> {
+  vec![SourceActions::Key(KeySourceActions {
+    id: "keyboard".to_owned(),
+    actions,
+  })]
+}
+
+/// The way to `(x, y)` in `steps` moves. A move that takes time gets more
+/// moves in between from Firefox, one a frame.
+fn approach(x: f64, y: f64, steps: u32) -> Vec<PointerSourceAction> {
   let steps = steps.max(1);
-  let mut actions = Vec::with_capacity(steps as usize);
-  for i in 1..=steps {
+  let part = |step: u32| f64::from(step) / f64::from(steps);
+  let before = (1..steps).map(|step| move_to(x * part(step), y * part(step)));
+  before.chain([move_to(x, y)]).collect()
+}
+
+/// A click at a point.
+#[must_use]
+pub fn click(x: f64, y: f64) -> Vec<SourceActions> {
+  click_button(x, y, 0, 1)
+}
+
+/// `count` clicks of `button` at a point.
+#[must_use]
+pub fn click_button(x: f64, y: f64, button: u32, count: u32) -> Vec<SourceActions> {
+  let mut actions = vec![move_to(x, y)];
+  for _ in 0..count {
+    actions.extend([press(button), release(button)]);
+  }
+  mouse(actions)
+}
+
+/// A click honouring all of `BackendClickArgs`, after Playwright's
+/// `bidi/bidiInput.ts`.
+#[must_use]
+pub fn click_with_args(x: f64, y: f64, args: &crate::backend::BackendClickArgs) -> Vec<SourceActions> {
+  let button = u32::from(args.button.as_bidi());
+  let delay = (args.delay_ms > 0).then(|| pause(args.delay_ms));
+  let mut actions = approach(x, y, args.steps);
+  for n in 1..=args.click_count {
+    actions.push(press(button));
+    actions.extend(delay.clone());
+    actions.push(release(button));
+    actions.extend(delay.clone().filter(|_| n < args.click_count));
+  }
+  mouse(actions)
+}
+
+/// Only the way to a point. Held modifiers live on the separate key source:
+/// an action has no field for them.
+#[must_use]
+pub fn hover_with_args(x: f64, y: f64, args: crate::backend::BackendHoverArgs) -> Vec<SourceActions> {
+  mouse(approach(x, y, args.steps))
+}
+
+/// A finger that touches a point. The browser adds the mouse events a tap
+/// stands for.
+#[must_use]
+pub fn tap(x: f64, y: f64) -> Vec<SourceActions> {
+  pointer("touch", PointerType::Touch, vec![move_to(x, y), press(0), release(0)])
+}
+
+#[must_use]
+pub fn pointer_move(x: f64, y: f64) -> Vec<SourceActions> {
+  mouse(vec![move_to(x, y)])
+}
+
+/// A move from one point to another in `steps`.
+#[must_use]
+pub fn pointer_move_smooth(from_x: f64, from_y: f64, to_x: f64, to_y: f64, steps: u32) -> Vec<SourceActions> {
+  let steps = steps.max(1);
+  let step = |i: u32| {
     let t = f64::from(i) / f64::from(steps);
-    let x = from_x + (to_x - from_x) * t;
-    let y = from_y + (to_y - from_y) * t;
-    actions.push(json!({"type": "pointerMove", "x": coord(x), "y": coord(y), "duration": 0}));
-  }
-  json!({
-    "context": context,
-    "actions": [{
-      "type": "pointer",
-      "id": "mouse",
-      "parameters": {"pointerType": "mouse"},
-      "actions": actions
-    }]
-  })
+    move_to(from_x + (to_x - from_x) * t, from_y + (to_y - from_y) * t)
+  };
+  mouse((1..=steps).map(step).collect())
 }
 
-/// Build a mouse down action.
 #[must_use]
-pub fn mouse_down(context: &str, x: f64, y: f64, button: u32) -> serde_json::Value {
-  json!({
-    "context": context,
-    "actions": [{
-      "type": "pointer",
-      "id": "mouse",
-      "parameters": {"pointerType": "mouse"},
-      "actions": [
-        {"type": "pointerMove", "x": coord(x), "y": coord(y), "duration": 0},
-        {"type": "pointerDown", "button": button}
-      ]
-    }]
-  })
+pub fn mouse_down(x: f64, y: f64, button: u32) -> Vec<SourceActions> {
+  mouse(vec![move_to(x, y), press(button)])
 }
 
-/// Build a mouse up action.
 #[must_use]
-pub fn mouse_up(context: &str, x: f64, y: f64, button: u32) -> serde_json::Value {
-  json!({
-    "context": context,
-    "actions": [{
-      "type": "pointer",
-      "id": "mouse",
-      "parameters": {"pointerType": "mouse"},
-      "actions": [
-        {"type": "pointerMove", "x": coord(x), "y": coord(y), "duration": 0},
-        {"type": "pointerUp", "button": button}
-      ]
-    }]
-  })
+pub fn mouse_up(x: f64, y: f64, button: u32) -> Vec<SourceActions> {
+  mouse(vec![move_to(x, y), release(button)])
 }
 
-/// Build a wheel scroll action.
+/// A button released where the mouse is.
 #[must_use]
-pub fn wheel_scroll(context: &str, x: f64, y: f64, delta_x: f64, delta_y: f64) -> serde_json::Value {
-  json!({
-    "context": context,
-    "actions": [{
-      "type": "wheel",
-      "id": "wheel",
-      "actions": [
-        {"type": "scroll", "x": coord(x), "y": coord(y), "deltaX": delta(delta_x), "deltaY": delta(delta_y), "duration": 0}
-      ]
-    }]
-  })
+pub fn release_button(button: u32) -> Vec<SourceActions> {
+  mouse(vec![release(button)])
 }
 
-/// Build a type-text action (sequence of keyDown+keyUp for each character).
 #[must_use]
-pub fn type_text(context: &str, text: &str) -> serde_json::Value {
-  let mut actions = Vec::with_capacity(text.len() * 2);
-  for ch in text.chars() {
-    let key = ch.to_string();
-    actions.push(json!({"type": "keyDown", "value": key}));
-    actions.push(json!({"type": "keyUp", "value": key}));
-  }
-  json!({
-    "context": context,
-    "actions": [{
-      "type": "key",
-      "id": "keyboard",
-      "actions": actions
-    }]
-  })
+pub fn wheel_scroll(x: f64, y: f64, delta_x: f64, delta_y: f64) -> Vec<SourceActions> {
+  vec![SourceActions::Wheel(WheelSourceActions {
+    id: "wheel".to_owned(),
+    actions: vec![WheelSourceAction::Scroll(WheelScrollAction {
+      x: integer(coord(x)),
+      y: integer(coord(y)),
+      delta_x: delta(delta_x),
+      delta_y: delta(delta_y),
+      duration: Some(0),
+      origin: None,
+    })],
+  })]
 }
 
-/// Build a single keyDown action (does NOT release the key).
+/// Every character of `text`, pressed and released.
 #[must_use]
-pub fn key_down(context: &str, key: &str) -> serde_json::Value {
-  let bidi_key = key_to_bidi(key);
-  json!({
-    "context": context,
-    "actions": [{
-      "type": "key",
-      "id": "keyboard",
-      "actions": [
-        {"type": "keyDown", "value": bidi_key}
-      ]
-    }]
-  })
+pub fn type_text(text: &str) -> Vec<SourceActions> {
+  let keys = text.chars().flat_map(|key| {
+    let value = key.to_string();
+    [
+      KeySourceAction::KeyDown(KeyDownAction { value: value.clone() }),
+      KeySourceAction::KeyUp(KeyUpAction { value }),
+    ]
+  });
+  keyboard(keys.collect())
 }
 
-/// Build a single keyUp action.
+/// A key pressed, and held.
 #[must_use]
-pub fn key_up(context: &str, key: &str) -> serde_json::Value {
-  let bidi_key = key_to_bidi(key);
-  json!({
-    "context": context,
-    "actions": [{
-      "type": "key",
-      "id": "keyboard",
-      "actions": [
-        {"type": "keyUp", "value": bidi_key}
-      ]
-    }]
-  })
+pub fn key_down(key: &str) -> Vec<SourceActions> {
+  let value = key_to_bidi(key);
+  keyboard(vec![KeySourceAction::KeyDown(KeyDownAction { value })])
+}
+
+#[must_use]
+pub fn key_up(key: &str) -> Vec<SourceActions> {
+  let value = key_to_bidi(key);
+  keyboard(vec![KeySourceAction::KeyUp(KeyUpAction { value })])
 }

@@ -82,7 +82,7 @@ async fn missing_bidi_input_uses_the_owned_classic_session_and_caches_detection(
   .unwrap();
   for window in ["page-first", "page-second"] {
     session
-      .send_command("input.performActions", super::input::click(window, 20.0, 30.0))
+      .perform_actions(window, super::input::click(20.0, 30.0))
       .await
       .unwrap();
   }

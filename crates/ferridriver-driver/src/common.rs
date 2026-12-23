@@ -125,6 +125,16 @@ pub fn f64_to_u64_saturating(n: f64) -> u64 {
   if n.is_finite() { n as u64 } else { 0 }
 }
 
+/// `n` as JavaScript has numbers.
+#[expect(
+  clippy::cast_precision_loss,
+  reason = "a JS number is an f64; a value past 2^53 rounds as it would in JS"
+)]
+#[must_use]
+pub fn u64_to_f64(n: u64) -> f64 {
+  n as f64
+}
+
 /// Split a combined JS error line into `(name, message)` at the first `": "`
 /// separator (Playwright's `splitErrorMessage` convention). If absent, `name`
 /// is empty and `message` is the full input.

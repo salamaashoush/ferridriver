@@ -3,6 +3,7 @@
 //! - [`bidi`]: `WebDriver` `BiDi` WebSocket transport with command correlation
 //!   and event fan-out.
 //! - [`juggler`]: the pipe protocol of Playwright's Firefox build.
+//! - [`notification`]: an event as it came, read by type once for everyone.
 //! - [`pipe`]: the pipe browsers are driven over, and what is common to
 //!   the protocols spoken on it.
 //! - [`webkit`]: Playwright `WebKit` Inspector envelope schema and
@@ -12,6 +13,7 @@
 
 pub mod bidi;
 pub mod juggler;
+pub mod notification;
 pub mod pipe;
 pub mod webkit;
 pub mod ws;

@@ -7,11 +7,12 @@
 //! user-context form), as Playwright's `BidiBrowserContext` does, and a
 //! popup inherits it from the moment the browser creates it.
 
+use ferridriver_bidi_proto::network::{AddIntercept, InterceptPhase, RemoveIntercept};
+use ferridriver_bidi_proto::script::AddPreloadScript;
 use rustc_hash::{FxHashMap, FxHashSet};
-use serde_json::json;
 
 use super::session::BidiSession;
-use crate::error::{FerriError, Result};
+use crate::error::Result;
 use crate::route::RegisteredRoute;
 
 #[derive(Default)]
@@ -60,19 +61,13 @@ impl ContextScopes {
       scripts.insert(key, None);
     }
     let installed = session
-      .transport
-      .send_command(
-        "script.addPreloadScript",
-        json!({"functionDeclaration": function, "userContexts": [user_context]}),
-      )
+      .send(&AddPreloadScript {
+        function_declaration: function,
+        user_contexts: Some(&[user_context]),
+        ..Default::default()
+      })
       .await
-      .and_then(|result| {
-        result
-          .get("script")
-          .and_then(|v| v.as_str())
-          .map(str::to_string)
-          .ok_or_else(|| FerriError::protocol("script.addPreloadScript", "missing script id"))
-      });
+      .map(|added| added.script);
     let mut inner = self.lock();
     let scripts = &mut inner.contexts.entry(user_context.to_string()).or_default().scripts;
     match installed {
@@ -127,12 +122,12 @@ impl ContextScopes {
 
   /// Whether the session intercept alone blocked a request, so that no
   /// page's own intercept will see it resolved.
-  pub(crate) fn blocked_by_session_only(&self, intercepts: &[&str]) -> bool {
+  pub(crate) fn blocked_by_session_only(&self, intercepts: &[String]) -> bool {
     let inner = self.lock();
     inner
       .intercept
       .as_deref()
-      .is_some_and(|ours| !intercepts.is_empty() && intercepts.iter().all(|id| *id == ours))
+      .is_some_and(|ours| !intercepts.is_empty() && intercepts.iter().all(|id| id == ours))
   }
 
   /// Record a context route and make sure the session intercept that
@@ -155,11 +150,9 @@ impl ContextScopes {
       return Ok(());
     }
     let result = session
-      .transport
-      .send(&ferridriver_bidi_proto::network::AddIntercept {
-        phases: &[ferridriver_bidi_proto::network::InterceptPhase::BeforeRequestSent],
-        contexts: None,
-        url_patterns: None,
+      .send(&AddIntercept {
+        phases: &[InterceptPhase::BeforeRequestSent],
+        ..Default::default()
       })
       .await?;
     self.lock().intercept = Some(result.intercept);
@@ -190,10 +183,7 @@ impl ContextScopes {
       }
     };
     if let Some(intercept) = unused {
-      let _ = session
-        .transport
-        .send(&ferridriver_bidi_proto::network::RemoveIntercept { intercept: &intercept })
-        .await;
+      let _ = session.send(&RemoveIntercept { intercept: &intercept }).await;
     }
   }
 }
@@ -215,10 +205,10 @@ mod tests {
   #[test]
   fn only_a_request_no_page_intercept_blocked_is_the_sessions_to_let_through() {
     let scopes = ContextScopes::default();
-    assert!(!scopes.blocked_by_session_only(&["session"]));
+    assert!(!scopes.blocked_by_session_only(&["session".to_string()]));
     scopes.lock().intercept = Some("session".to_string());
-    assert!(scopes.blocked_by_session_only(&["session"]));
-    assert!(!scopes.blocked_by_session_only(&["session", "page"]));
+    assert!(scopes.blocked_by_session_only(&["session".to_string()]));
+    assert!(!scopes.blocked_by_session_only(&["session".to_string(), "page".to_string()]));
     assert!(!scopes.blocked_by_session_only(&[]));
   }
 

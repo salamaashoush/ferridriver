@@ -11,6 +11,16 @@ pub trait Command: Serialize {
   type Response: DeserializeOwned;
 }
 
+/// What a browser and its pages tell of by themselves, in one protocol.
+pub trait Event: Sized {
+  /// The event a notification is. `None` for one this protocol does not
+  /// have.
+  ///
+  /// # Errors
+  /// When it does not say what the protocol has it say.
+  fn parse(method: &str, params: &[u8]) -> Result<Option<Self>, serde_json::Error>;
+}
+
 /// The answer of a command that has nothing to say: `{}`, `null`, or
 /// something nobody asked for.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

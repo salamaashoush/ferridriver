@@ -1,27 +1,35 @@
 //! WebSocket transport for `WebDriver` `BiDi` protocol.
 //!
 //! Handles connection, command/response correlation, and event dispatch.
-//! Uses `json_scan` for zero-allocation hot-path field extraction (same as CDP).
+//! The reader looks at a message once, for its envelope. What an answer says
+//! is read by whoever asked, and an event by the first who listens.
 
 use dashmap::DashMap;
 use futures::StreamExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{broadcast, mpsc, oneshot};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Bytes, Message, Utf8Bytes};
 use tracing::{debug, trace, warn};
 
+use ferridriver_bidi_proto::{BidiEvent, Command};
 use ferridriver_driver::json_scan;
 use ferridriver_driver::operation_budget::OperationBudget;
 use ferridriver_driver::transport_tasks::{self, TransportTasks};
 use ferridriver_error::{FerriError, Result};
+use ferridriver_types::protocol::Prepared;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::notification::Notification;
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
 /// Error from a `BiDi` command.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize)]
 pub struct BidiError {
   pub error: String,
+  #[serde(default)]
   pub message: String,
 }
 
@@ -45,26 +53,45 @@ impl BidiError {
   }
 }
 
-pub type BidiResult = std::result::Result<serde_json::Value, BidiError>;
-
-/// A `BiDi` event received from the browser.
+/// What a command came to, as the browser wrote it.
 #[derive(Debug, Clone)]
-pub struct BidiEvent {
-  /// Event method name, e.g. "browsingContext.load"
-  pub method: String,
-  /// Raw event params
-  pub params: serde_json::Value,
+pub struct Answer(Bytes);
+
+impl Answer {
+  /// The answer as JSON.
+  #[must_use]
+  pub fn json(&self) -> &[u8] {
+    if self.0.is_empty() { b"{}" } else { &self.0 }
+  }
+
+  /// The answer by its type.
+  ///
+  /// # Errors
+  /// When it does not say what the protocol has `method` answer.
+  pub fn read<R: DeserializeOwned>(&self, method: &str) -> Result<R> {
+    serde_json::from_slice(self.json()).map_err(|error| {
+      FerriError::protocol(
+        method,
+        format!("the answer does not say what the protocol has it say: {error}"),
+      )
+    })
+  }
 }
+
+pub type BidiResult = std::result::Result<Answer, BidiError>;
+
+/// An event of the browser.
+pub type BidiMessage = Notification<BidiEvent>;
 
 /// Run by the reader on each event, in wire order, before the event is
 /// tapped and before any later reply is routed. For state a reply must
 /// already reflect (the frame tree after a `history.pushState` the caller
 /// just evaluated): a listener draining a tap can lag the reply that
 /// follows the event. Must not block. Returning `false` removes it.
-pub type EventObserver = Arc<dyn Fn(&BidiEvent) -> bool + Send + Sync>;
+pub type EventObserver = Arc<dyn Fn(&BidiMessage) -> bool + Send + Sync>;
 
 enum TapMessage {
-  Event(Arc<BidiEvent>),
+  Event(Arc<BidiMessage>),
   Barrier(oneshot::Sender<()>),
 }
 
@@ -111,7 +138,7 @@ impl EventTap {
   }
 
   /// Receive the next event in wire order, or `None` once the transport closes.
-  pub async fn recv(&mut self) -> Option<Arc<BidiEvent>> {
+  pub async fn recv(&mut self) -> Option<Arc<BidiMessage>> {
     while let Some(message) = self.receiver.recv().await {
       match message {
         TapMessage::Event(event) => return Some(event),
@@ -153,18 +180,12 @@ fn fail_pending(pending: &PendingMap) {
 
 // ── Transport ──────────────────────────────────────────────────────────────
 
-/// High-performance WebSocket transport for the `BiDi` protocol.
-///
-/// Design principles:
-/// - Zero-alloc hot path: `json_scan` extracts `type`, `id`, `method` without full parse
-/// - Direct string command building: skip `serde_json::Value` intermediary for envelope
-/// - Single WebSocket for all contexts (`BiDi` multiplexes natively)
-/// - Broadcast channel for events with method-based filtering at receive site
+/// The one WebSocket every context of a `BiDi` browser is driven over.
 pub struct BidiTransport {
   next_id: AtomicU64,
   pending: Arc<PendingMap>,
   write_tx: mpsc::Sender<Message>,
-  event_tx: Arc<arc_swap::ArcSwapOption<broadcast::Sender<Arc<BidiEvent>>>>,
+  event_tx: Arc<arc_swap::ArcSwapOption<broadcast::Sender<Arc<BidiMessage>>>>,
   /// Lossless taps fed by the reader in wire order before the broadcast
   /// fanout. State-mutating consumers (frame cache, network tracker,
   /// route interception) use these; a broadcast `Lagged` drop there
@@ -184,16 +205,6 @@ impl Drop for BidiTransport {
   fn drop(&mut self) {
     self.start_close();
   }
-}
-
-fn trace_event(event: &BidiEvent) {
-  trace!(
-    method = event.method,
-    context = ?event.params.get("context"),
-    request = ?event.params.get("request").and_then(|request| request.get("request")),
-    status = ?event.params.get("response").and_then(|response| response.get("status")),
-    "BiDi event"
-  );
 }
 
 fn websocket_request(
@@ -263,7 +274,7 @@ impl BidiTransport {
     // `browsingContext.contextDestroyed` and leak stale frames). See
     // `EVENT_BROADCAST_CAPACITY` in the CDP transport for the same
     // rationale.
-    let (event_tx, _) = broadcast::channel::<Arc<BidiEvent>>(4096);
+    let (event_tx, _) = broadcast::channel::<Arc<BidiMessage>>(4096);
     let event_tx = Arc::new(arc_swap::ArcSwapOption::from(Some(Arc::new(event_tx))));
     let event_tx2 = Arc::clone(&event_tx);
     let event_taps: Arc<std::sync::Mutex<Vec<mpsc::UnboundedSender<TapMessage>>>> =
@@ -275,7 +286,7 @@ impl BidiTransport {
     let closing = Arc::new(AtomicBool::new(false));
     let closing2 = Arc::clone(&closing);
 
-    // Reader task -- hot path uses json_scan for zero-alloc field extraction
+    // Reader task
     let pending2 = Arc::clone(&pending);
     let reader_ended = shutdown.clone();
     let reader = tokio::spawn(async move {
@@ -303,17 +314,7 @@ impl BidiTransport {
         if closing2.load(Ordering::Acquire) {
           continue;
         }
-        let bytes = text.as_bytes();
-
-        // Hot path: extract "type" field without full parse
-        let type_field = json_scan::json_string(json_scan::json_field(bytes, b"type"));
-
-        if type_field == b"success" || type_field == b"error" {
-          handle_command_response(bytes, type_field, &pending2);
-        } else if type_field == b"event" {
-          dispatch_bidi_event(bytes, &observers2, &event_taps2, &event_tx2);
-        }
-        // else: ignore unknown message types
+        receive(&text, &pending2, &observers2, &event_taps2, &event_tx2);
       }
       // WebSocket closed — drain pending oneshots so in-flight
       // `send_command` awaits return immediately with a `target_closed`
@@ -321,14 +322,8 @@ impl BidiTransport {
       // Mirrors the CDP pipe/ws reader fix.
       closing2.store(true, Ordering::Release);
       event_tx2.store(None);
-      event_taps2
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
-      observers2
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
+      lock(&event_taps2).clear();
+      lock(&observers2).clear();
       fail_pending(&pending2);
       reader_ended.send_replace(true);
       debug!("BiDi reader task ended");
@@ -352,16 +347,8 @@ impl BidiTransport {
   pub fn start_close(&self) {
     self.closing.store(true, Ordering::Release);
     self.event_tx.store(None);
-    self
-      .event_taps
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .clear();
-    self
-      .observers
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .clear();
+    lock(&self.event_taps).clear();
+    lock(&self.observers).clear();
     fail_pending(&self.pending);
     self.tasks.start_close();
   }
@@ -375,41 +362,41 @@ impl BidiTransport {
     self.tasks.close().await
   }
 
-  /// Send a strongly typed `BiDi` command, serializing `cmd` directly onto the
-  /// WebSocket frame without constructing an intermediate `serde_json::Value`,
-  /// and decode the response into `C::Response`.
+  /// Send a command and read its answer.
   ///
   /// # Errors
   /// Returns an error if the transport is closed, the command times out, the
-  /// browser replies with a `BiDi` error, or response decoding fails.
-  pub async fn send<C: ferridriver_bidi_proto::Command>(&self, cmd: &C) -> Result<C::Response> {
-    let value = self
-      .send_raw_serializable(C::METHOD, cmd)
-      .await?
-      .map_err(|e| e.into_error(C::METHOD))?;
-    serde_json::from_value(value).map_err(|e| FerriError::protocol(C::METHOD, format!("decode response: {e}")))
+  /// browser refuses it, or the answer is not what the protocol has.
+  pub async fn send<C: Command>(&self, command: &C) -> Result<C::Response> {
+    self.answer(C::METHOD, command).await?.read(C::METHOD)
   }
 
-  /// Send a `BiDi` command and await the response.
+  /// Send a command written before.
   ///
   /// # Errors
-  /// Returns an error if the transport fails, times out, or the browser replies
-  /// with a `BiDi` protocol error.
-  pub async fn send_command(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
-    self.send_raw(method, params).await?.map_err(|e| e.into_error(method))
+  /// As [`Self::send`], or when the command could not be written.
+  pub async fn send_prepared<R: DeserializeOwned>(&self, command: &Prepared) -> Result<R> {
+    let method = command.method();
+    let params = command
+      .params()
+      .map_err(|error| FerriError::protocol(method, error.to_string()))?;
+    self.answer(method, params).await?.read(method)
   }
 
-  /// Send a `BiDi` command and await the browser's answer as it gave it:
-  /// its result, or its error code and message. The outer error is the
+  async fn answer<P: Serialize + ?Sized>(&self, method: &str, params: &P) -> Result<Answer> {
+    self
+      .send_raw(method, params)
+      .await?
+      .map_err(|error| error.into_error(method))
+  }
+
+  /// Send a command and await the browser's answer as it gave it: its
+  /// result, or its error code and message. The outer error is the
   /// transport's own, the connection closed or the time up.
   ///
   /// # Errors
   /// Returns an error if the transport fails or times out.
-  pub async fn send_raw(&self, method: &str, params: serde_json::Value) -> Result<BidiResult> {
-    self.send_raw_serializable(method, &params).await
-  }
-
-  async fn send_raw_serializable<P: serde::Serialize>(&self, method: &str, params: &P) -> Result<BidiResult> {
+  pub async fn send_raw<P: Serialize + ?Sized>(&self, method: &str, params: &P) -> Result<BidiResult> {
     use std::io::Write as _;
 
     let budget = OperationBudget::current(60_000)?;
@@ -452,7 +439,7 @@ impl BidiTransport {
   /// Subscribe to `BiDi` events. Returns a broadcast receiver.
   /// Receivers filter by event method at the receive site.
   #[must_use]
-  pub fn subscribe_events(&self) -> broadcast::Receiver<Arc<BidiEvent>> {
+  pub fn subscribe_events(&self) -> broadcast::Receiver<Arc<BidiMessage>> {
     self
       .event_tx
       .load()
@@ -466,11 +453,7 @@ impl BidiTransport {
     if self.closing.load(Ordering::Acquire) {
       return;
     }
-    self
-      .observers
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .push(observer);
+    lock(&self.observers).push(observer);
   }
 
   /// Lossless, wire-ordered event tap. Never drops; consumers filter by
@@ -479,10 +462,7 @@ impl BidiTransport {
   #[must_use]
   pub fn tap_events(&self) -> EventTap {
     let (tx, rx) = EventTap::new();
-    let mut taps = self
-      .event_taps
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut taps = lock(&self.event_taps);
     if !self.closing.load(Ordering::Acquire) {
       taps.push(tx);
     }
@@ -490,52 +470,43 @@ impl BidiTransport {
   }
 }
 
-/// Parse and dispatch one `BiDi` event frame only when at least one observer,
-/// lossless tap, or broadcast subscriber is listening, moving `params` out of
-/// the parsed object without cloning.
-fn dispatch_bidi_event(
-  bytes: &[u8],
+/// Take in one message: an answer goes to whoever asked, an event to those
+/// who listen.
+fn receive(
+  frame: &Utf8Bytes,
+  pending: &PendingMap,
   observers: &std::sync::Mutex<Vec<EventObserver>>,
   taps: &std::sync::Mutex<Vec<mpsc::UnboundedSender<TapMessage>>>,
-  event_tx: &arc_swap::ArcSwapOption<broadcast::Sender<Arc<BidiEvent>>>,
+  event_tx: &arc_swap::ArcSwapOption<broadcast::Sender<Arc<BidiMessage>>>,
 ) {
-  let sender_guard = event_tx.load();
-  let has_broadcast = sender_guard.as_ref().is_some_and(|s| s.receiver_count() > 0);
-  let has_observers = !observers
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .is_empty();
-  let has_taps = !taps
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .is_empty();
-  if !has_broadcast && !has_observers && !has_taps {
+  let envelope = json_scan::scan_envelope(frame.as_bytes());
+  if envelope.method.is_empty() {
+    handle_answer(frame, &envelope, pending);
     return;
   }
-  let method_bytes = json_scan::json_string(json_scan::json_field(bytes, b"method"));
-  if method_bytes.is_empty() {
+  let sender = event_tx.load();
+  let sender = sender.as_ref().filter(|sender| sender.receiver_count() > 0);
+  let has_observers = !lock(observers).is_empty();
+  let has_taps = !lock(taps).is_empty();
+  if sender.is_none() && !has_observers && !has_taps {
     return;
   }
-  let method = String::from_utf8_lossy(method_bytes).to_string();
-  match serde_json::from_slice::<serde_json::Value>(bytes) {
-    Ok(mut parsed) => {
-      let params = parsed
-        .as_object_mut()
-        .and_then(|obj| obj.remove("params"))
-        .unwrap_or(serde_json::Value::Null);
-      let event = Arc::new(BidiEvent { method, params });
-      trace_event(&event);
-      if has_observers || has_taps {
-        deliver_losslessly(observers, taps, &event);
-      }
-      if has_broadcast && let Some(sender) = sender_guard.as_ref() {
-        let _ = sender.send(event);
-      }
-    },
-    Err(e) => {
-      warn!("BiDi event parse error: {e}");
-    },
+  let method = String::from_utf8_lossy(envelope.method);
+  let Some(event) = BidiMessage::new(&method, "", envelope.params).map(Arc::new) else {
+    warn!(%method, "a BiDi event is not JSON");
+    return;
+  };
+  trace!(%method, "BiDi event");
+  if has_observers || has_taps {
+    deliver_losslessly(observers, taps, &event);
   }
+  if let Some(sender) = sender {
+    let _ = sender.send(event);
+  }
+}
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+  mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Hand `event` to the observers, dropping the ones that are done, then to
@@ -544,70 +515,40 @@ fn dispatch_bidi_event(
 fn deliver_losslessly(
   observers: &std::sync::Mutex<Vec<EventObserver>>,
   taps: &std::sync::Mutex<Vec<mpsc::UnboundedSender<TapMessage>>>,
-  event: &Arc<BidiEvent>,
+  event: &Arc<BidiMessage>,
 ) {
   // Cloned out so an observer may register another; skip the Vec allocation
   // when no observers are registered (the common steady-state case).
   let current = {
-    let guard = observers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guard = lock(observers);
     if guard.is_empty() { Vec::new() } else { guard.clone() }
   };
   if !current.is_empty() {
     let finished: Vec<EventObserver> = current.into_iter().filter(|observer| !observer(event)).collect();
     if !finished.is_empty() {
-      observers
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|observer| !finished.iter().any(|done| Arc::ptr_eq(done, observer)));
+      lock(observers).retain(|observer| !finished.iter().any(|done| Arc::ptr_eq(done, observer)));
     }
   }
-  taps
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .retain(|tap| tap.send(TapMessage::Event(Arc::clone(event))).is_ok());
+  lock(taps).retain(|tap| tap.send(TapMessage::Event(Arc::clone(event))).is_ok());
 }
 
-/// Process a `BiDi` command response (success or error) by correlating with the pending map.
-fn handle_command_response(bytes: &[u8], type_field: &[u8], pending: &PendingMap) {
-  let id = json_scan::json_id(bytes);
-  if id == 0 {
-    warn!("BiDi response missing id");
-    return;
-  }
-
-  let tx = pending.remove(&id).map(|(_, tx)| tx);
-
-  let Some(tx) = tx else {
-    trace!("BiDi response for unknown id={id}");
+/// Hand an answer to whoever asked for it.
+fn handle_answer(frame: &Utf8Bytes, envelope: &json_scan::Envelope<'_>, pending: &PendingMap) {
+  let Some((id, asked)) = pending.remove(&envelope.id) else {
+    trace!(id = envelope.id, "a BiDi answer nobody waits for");
     return;
   };
-
-  if type_field == b"error" {
-    let error_str = json_scan::json_string(json_scan::json_field(bytes, b"error"));
-    let message_str = json_scan::json_string(json_scan::json_field(bytes, b"message"));
-    let error = String::from_utf8_lossy(error_str).to_string();
-    let message = String::from_utf8_lossy(message_str).to_string();
-    trace!("BiDi error id={id}: {error} - {message}");
-    let _ = tx.send(Err(BidiError { error, message }));
+  let answer = if envelope.error.is_empty() {
+    let bytes: &Bytes = frame.as_ref();
+    Ok(Answer(bytes.slice_ref(envelope.result)))
   } else {
-    match serde_json::from_slice::<serde_json::Value>(bytes) {
-      Ok(mut parsed) => {
-        let result = parsed
-          .as_object_mut()
-          .and_then(|obj| obj.remove("result"))
-          .unwrap_or(serde_json::Value::Null);
-        trace!("BiDi response id={id}");
-        let _ = tx.send(Ok(result));
-      },
-      Err(e) => {
-        warn!("BiDi parse error id={id}: {e}");
-        let _ = tx.send(Err(BidiError {
-          error: "parse_error".into(),
-          message: e.to_string(),
-        }));
-      },
-    }
-  }
+    Err(serde_json::from_str(frame).unwrap_or_else(|error| BidiError {
+      error: "unknown error".into(),
+      message: error.to_string(),
+    }))
+  };
+  trace!(id, refused = answer.is_err(), "BiDi answer");
+  let _ = asked.send(answer);
 }
 
 #[cfg(test)]
@@ -639,7 +580,7 @@ mod tests {
     let mut pending = Box::pin(
       OperationBudget::new(0)
         .unwrap()
-        .scope(transport.send_command("session.status", serde_json::json!({}))),
+        .scope(transport.send(&ferridriver_bidi_proto::session::Status {})),
     );
     assert!(futures::poll!(&mut pending).is_pending());
     transport.close().await.unwrap();
@@ -683,14 +624,14 @@ mod tests {
     let mut pending = Box::pin(
       OperationBudget::new(0)
         .unwrap()
-        .scope(transport.send_command("session.status", serde_json::json!({}))),
+        .scope(transport.send(&ferridriver_bidi_proto::session::Status {})),
     );
     assert!(futures::poll!(&mut pending).is_pending());
     receipt.await.unwrap();
     transport.close().await.unwrap();
     assert!(matches!(pending.await, Err(FerriError::TargetClosed { .. })));
     assert!(matches!(
-      transport.send_command("session.status", serde_json::json!({})).await,
+      transport.send(&ferridriver_bidi_proto::session::Status {}).await,
       Err(FerriError::TargetClosed { .. })
     ));
     assert!(transport.pending.is_empty());
@@ -718,27 +659,28 @@ mod tests {
       let mut command = Box::pin(
         OperationBudget::new(timeout)
           .unwrap()
-          .scope(transport.send_command("script.callFunction", serde_json::json!({}))),
+          .scope(transport.send_raw("script.callFunction", &())),
       );
       assert!(futures::poll!(&mut command).is_pending());
       let message: serde_json::Value = serde_json::from_str(queued.recv().await.unwrap().to_text().unwrap()).unwrap();
       tokio::time::advance(std::time::Duration::from_secs(61)).await;
       assert!(futures::poll!(&mut command).is_pending());
-      handle_command_response(
-        serde_json::json!({"type":"success","id":message["id"],"result":{"value":42}})
-          .to_string()
-          .as_bytes(),
-        b"success",
+      let answer = serde_json::json!({ "type": "success", "id": message["id"], "result": { "value": 42 } }).to_string();
+      receive(
+        &answer.into(),
         &transport.pending,
+        &transport.observers,
+        &transport.event_taps,
+        &transport.event_tx,
       );
-      assert_eq!(command.await.unwrap()["value"], 42);
+      assert_eq!(command.await.unwrap().unwrap().json(), br#"{"value":42}"#);
       assert!(transport.pending.is_empty());
     }
     transport.write_tx.send(Message::Text("queued".into())).await.unwrap();
     let mut command = Box::pin(
       OperationBudget::new(1000)
         .unwrap()
-        .scope(transport.send_command("script.callFunction", serde_json::json!({}))),
+        .scope(transport.send_raw("script.callFunction", &())),
     );
     assert!(futures::poll!(&mut command).is_pending());
     tokio::time::advance(std::time::Duration::from_secs(1)).await;
@@ -761,7 +703,7 @@ mod tests {
       closing: Arc::new(AtomicBool::new(false)),
       tasks: TransportTasks::new(tokio::sync::watch::channel(false).0, Vec::new()),
     };
-    let mut command = Box::pin(transport.send_command("session.status", serde_json::json!({})));
+    let mut command = Box::pin(transport.send(&ferridriver_bidi_proto::session::Status {}));
     assert!(futures::poll!(&mut command).is_pending());
     assert!(write_rx.recv().await.unwrap().is_text());
     assert_eq!(transport.pending.len(), 1);
@@ -775,20 +717,21 @@ mod tests {
   #[tokio::test]
   async fn event_barrier_waits_for_the_consumer_to_process_queued_responses() {
     let (sender, mut tap) = EventTap::new();
+    let started = |status: u64| {
+      let params = serde_json::json!({ "request": { "request": "1" }, "response": { "status": status } }).to_string();
+      Arc::new(BidiMessage::new("network.responseStarted", "", params.as_bytes()).unwrap())
+    };
+    let status = |event: &BidiMessage| match event.event() {
+      Some(BidiEvent::NetworkResponseStarted(started)) => started.response.status,
+      _ => panic!("not a response"),
+    };
     for status in [401, 200] {
-      assert!(
-        sender
-          .send(TapMessage::Event(Arc::new(BidiEvent {
-            method: "network.responseStarted".into(),
-            params: serde_json::json!({ "response": { "status": status } }),
-          })))
-          .is_ok()
-      );
+      assert!(sender.send(TapMessage::Event(started(status))).is_ok());
     }
     let Some(challenge) = tap.recv().await else {
       panic!("missing challenge")
     };
-    assert_eq!(challenge.params["response"]["status"], 401);
+    assert_eq!(status(&challenge), 401);
     let barrier = tap.barrier();
     let waiting = barrier.wait();
     tokio::pin!(waiting);
@@ -796,12 +739,30 @@ mod tests {
     let Some(authenticated) = tap.recv().await else {
       panic!("missing authenticated response")
     };
-    assert_eq!(authenticated.params["response"]["status"], 200);
+    assert_eq!(status(&authenticated), 200);
     assert!(futures::poll!(&mut waiting).is_pending());
     let next = tap.recv();
     tokio::pin!(next);
     assert!(futures::poll!(&mut next).is_pending());
     assert!(waiting.await.is_ok());
+  }
+
+  #[test]
+  fn a_refusal_is_told_in_the_words_of_the_browser() {
+    let pending = PendingMap::default();
+    let (asked, mut answered) = oneshot::channel();
+    pending.insert(7, asked);
+    receive(
+      &r#"{"type":"error","id":7,"error":"unknown command","message":"no \"such\" thing"}"#.into(),
+      &pending,
+      &std::sync::Mutex::default(),
+      &std::sync::Mutex::default(),
+      &arc_swap::ArcSwapOption::empty(),
+    );
+    let refused = answered.try_recv().unwrap().unwrap_err();
+    assert_eq!(refused.error, "unknown command");
+    assert_eq!(refused.message, r#"no "such" thing"#);
+    assert!(matches!(refused.into_error("a.b"), FerriError::Unsupported(_)));
   }
 
   #[tokio::test]

@@ -1,6 +1,6 @@
 //! What the browser and its pages tell of.
 
-use crate::{browser, network, page, runtime};
+use crate::{Event, browser, network, page, runtime};
 
 /// An event by its name, with what it says.
 #[derive(Debug, Clone)]
@@ -43,13 +43,8 @@ pub enum JugglerEvent {
   NetworkRequestFailed(network::RequestFailedEvent),
 }
 
-impl JugglerEvent {
-  /// The event a notification is. `None` for one this protocol does not
-  /// have.
-  ///
-  /// # Errors
-  /// When it does not say what the protocol has it say.
-  pub fn parse(method: &str, params: &[u8]) -> Result<Option<Self>, serde_json::Error> {
+impl Event for JugglerEvent {
+  fn parse(method: &str, params: &[u8]) -> Result<Option<Self>, serde_json::Error> {
     Ok(Some(match method {
       "Browser.attachedToTarget" => Self::BrowserAttachedToTarget(serde_json::from_slice(params)?),
       "Browser.detachedFromTarget" => Self::BrowserDetachedFromTarget(serde_json::from_slice(params)?),

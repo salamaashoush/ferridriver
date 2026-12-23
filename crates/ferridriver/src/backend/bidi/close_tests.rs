@@ -21,11 +21,11 @@ async fn forced_socket_close_releases_popup_listener_session_and_downloads() {
           let message = message.unwrap().unwrap();
           let request: serde_json::Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
           let result = if request["method"] == "session.new" {
-            json!({"sessionId":"sashoush","capabilities":{"browserName":"firefox","browserVersion":"contract"}})
+            serde_json::json!({"sessionId":"sashoush","capabilities":{"browserName":"firefox","browserVersion":"contract"}})
           } else {
-            json!({})
+            serde_json::json!({})
           };
-          socket.send(json!({"type":"success","id":request["id"],"result":result}).to_string().into()).await.unwrap();
+          socket.send(serde_json::json!({"type":"success","id":request["id"],"result":result}).to_string().into()).await.unwrap();
         },
       }
     }

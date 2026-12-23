@@ -297,7 +297,10 @@ mod tests {
       created("replacement"),
     ] {
       let params = event["params"].to_string();
-      let event = ferridriver_cdp_proto::CdpEvent::parse(event["method"].as_str().unwrap(), params.as_bytes());
+      let event = <ferridriver_cdp_proto::CdpEvent as ferridriver_cdp_proto::Event>::parse(
+        event["method"].as_str().unwrap(),
+        params.as_bytes(),
+      );
       let event = event.unwrap().unwrap();
       CdpPage::handle_tracker_event(&event, &contexts, &Arc::default(), &notify, &Arc::from("main"), &sender);
     }

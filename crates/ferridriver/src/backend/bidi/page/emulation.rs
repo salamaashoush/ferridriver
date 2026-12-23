@@ -1,8 +1,26 @@
 //! `BidiPage` cookies, emulation, tracing, and ref resolution.
 
+use ferridriver_bidi_proto::EmptyResponse;
+use ferridriver_bidi_proto::browser::{ClientWindowState, GetClientWindows, SetClientWindowState};
+use ferridriver_bidi_proto::browsing_context::{GetTree, SetViewport, Viewport};
+use ferridriver_bidi_proto::emulation::{
+  GeolocationCoordinates, NetworkConditionsOffline, ScreenArea, ScreenOrientation, ScreenOrientationNatural,
+  ScreenOrientationType, SetGeolocationOverride, SetLocaleOverride, SetMediaFeaturesOverride, SetNetworkConditions,
+  SetScreenOrientationOverride, SetScreenSettingsOverride, SetScriptingEnabled, SetTimezoneOverride,
+  SetUserAgentOverride,
+};
+use ferridriver_bidi_proto::network::{self, BytesValue, Header};
+use ferridriver_bidi_proto::permissions::{PermissionDescriptor, PermissionState, SetPermission};
+use ferridriver_bidi_proto::storage::{
+  CookieFilter, DeleteCookies, GetCookies, PartialCookie, PartitionDescriptor, SetCookie, StorageKeyPartitionDescriptor,
+};
+use ferridriver_types::protocol::Prepared;
+use serde_json::json;
+
 use super::{
-  AnyElement, BidiPage, CookieData, FerriError, FxHashMap, MetricData, Result, color_scheme_feature,
-  context_option_errors, download_behavior_params, json, parse_bidi_cookie, permissions_origin,
+  AnyElement, BidiPage, CookieData, DEFAULT_USER_CONTEXT, FerriError, FxHashMap, MetricData, Result,
+  color_scheme_feature, context_option_errors, cookie_data, download_behavior, f64_to_u64_saturating,
+  permissions_origin,
 };
 
 impl BidiPage {
@@ -10,41 +28,31 @@ impl BidiPage {
 
   /// Cookie partition descriptor: the owning user context's storage key
   /// (see the `user_context` field for why not `{type: "context"}`).
-  fn cookie_partition(&self) -> serde_json::Value {
-    json!({"type": "storageKey", "userContext": &*self.user_context})
+  fn cookie_partition(&self) -> PartitionDescriptor {
+    PartitionDescriptor::StorageKey(StorageKeyPartitionDescriptor {
+      user_context: Some(self.user_context.to_string()),
+      source_origin: None,
+    })
   }
 
   /// # Errors
   ///
-  /// Returns an error when `storage.getCookies` fails or its response has no `cookies` array.
+  /// Returns an error when `storage.getCookies` fails.
   pub async fn get_cookies(&self) -> Result<Vec<CookieData>> {
-    let Some(result) = self
-      .session
-      .try_command("storage.getCookies", json!({"partition": self.cookie_partition()}))
-      .await?
-    else {
-      return self.session.classic_page(&self.context_id)?.get_cookies().await;
+    let command = GetCookies {
+      partition: Some(self.cookie_partition()),
+      ..Default::default()
     };
-
-    let cookies = result
-      .get("cookies")
-      .and_then(|v| v.as_array())
-      .ok_or_else(|| FerriError::protocol("storage.getCookies", "missing cookies array"))?;
-
-    let mut out = Vec::with_capacity(cookies.len());
-    for c in cookies {
-      out.push(parse_bidi_cookie(c));
+    match self.session.try_send(&command).await? {
+      Some(kept) => Ok(kept.cookies.into_iter().map(cookie_data).collect()),
+      None => self.session.classic_page(&self.context_id)?.get_cookies().await,
     }
-    Ok(out)
   }
 
   /// # Errors
   ///
   /// Returns an error when the `storage.setCookie` command fails.
   pub async fn set_cookie(&self, cookie: CookieData) -> Result<()> {
-    if self.session.lacks("storage.setCookie") {
-      return self.session.classic_page(&self.context_id)?.set_cookie(cookie).await;
-    }
     // BiDi `storage.setCookie` has no `url` field (unlike CDP), and
     // `domain` is mandatory. Match Playwright by deriving domain/path
     // from `url` when domain/path are not given explicitly.
@@ -56,46 +64,33 @@ impl BidiPage {
         domain = parsed.host_str().unwrap_or("").to_string();
       }
       if path.is_empty() {
-        let p = parsed.path();
-        path = if p.is_empty() { "/".to_string() } else { p.to_string() };
+        path = parsed.path().to_string();
       }
     }
-    let mut cookie_obj = json!({
-      "name": cookie.name,
-      "value": {"type": "string", "value": cookie.value},
-      "domain": domain,
-      "path": path
-    });
-    if cookie.secure {
-      cookie_obj["secure"] = json!(true);
-    }
-    if cookie.http_only {
-      cookie_obj["httpOnly"] = json!(true);
-    }
-    if let Some(expires) = cookie.expires {
-      // Cookie expiry is a Unix timestamp (seconds). Convert to a JSON integer
-      // without a direct float-to-int cast by formatting and re-parsing.
-      let rounded = expires.round();
-      if rounded.is_finite()
-        && rounded >= 0.0
-        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&format!("{rounded:.0}"))
-      {
-        cookie_obj["expiry"] = v;
-      }
-    }
-    if let Some(ref ss) = cookie.same_site {
-      cookie_obj["sameSite"] = json!(ss.as_str().to_lowercase());
-    }
-
-    let mut partition = self.cookie_partition();
-    if let Some(ref pk) = cookie.partition_key
-      && let Some(obj) = partition.as_object_mut()
-    {
-      obj.insert("sourceOrigin".to_string(), json!(pk));
-    }
-
-    let params = json!({"cookie": cookie_obj, "partition": partition});
-    if self.session.try_command("storage.setCookie", params).await?.is_none() {
+    let command = SetCookie {
+      cookie: PartialCookie {
+        name: cookie.name.clone(),
+        value: BytesValue::text(&*cookie.value),
+        domain,
+        path: Some(path),
+        http_only: cookie.http_only.then_some(true),
+        secure: cookie.secure.then_some(true),
+        same_site: cookie.same_site.map(|same_site| match same_site {
+          crate::backend::SameSite::Strict => network::SameSite::Strict,
+          crate::backend::SameSite::Lax => network::SameSite::Lax,
+          crate::backend::SameSite::None => network::SameSite::None,
+        }),
+        expiry: cookie
+          .expires
+          .filter(|expires| expires.is_finite() && *expires >= 0.0)
+          .map(|expires| f64_to_u64_saturating(expires.round())),
+      },
+      partition: Some(PartitionDescriptor::StorageKey(StorageKeyPartitionDescriptor {
+        user_context: Some(self.user_context.to_string()),
+        source_origin: cookie.partition_key.clone(),
+      })),
+    };
+    if self.session.try_send(&command).await?.is_none() {
       return self.session.classic_page(&self.context_id)?.set_cookie(cookie).await;
     }
     Ok(())
@@ -105,17 +100,15 @@ impl BidiPage {
   ///
   /// Returns an error when the `storage.deleteCookies` command fails.
   pub async fn delete_cookie(&self, name: &str, domain: Option<&str>) -> Result<()> {
-    let mut filter = json!({"name": name});
-    if let Some(d) = domain {
-      filter["domain"] = json!(d);
-    }
-    let params = json!({"filter": filter, "partition": self.cookie_partition()});
-    if self
-      .session
-      .try_command("storage.deleteCookies", params)
-      .await?
-      .is_none()
-    {
+    let command = DeleteCookies {
+      filter: Some(CookieFilter {
+        name: Some(name.to_owned()),
+        domain: domain.map(str::to_owned),
+        ..Default::default()
+      }),
+      partition: Some(self.cookie_partition()),
+    };
+    if self.session.try_send(&command).await?.is_none() {
       return self
         .session
         .classic_page(&self.context_id)?
@@ -129,13 +122,11 @@ impl BidiPage {
   ///
   /// Returns an error when the `storage.deleteCookies` command fails.
   pub async fn clear_cookies(&self) -> Result<()> {
-    let params = json!({"partition": self.cookie_partition()});
-    if self
-      .session
-      .try_command("storage.deleteCookies", params)
-      .await?
-      .is_none()
-    {
+    let command = DeleteCookies {
+      partition: Some(self.cookie_partition()),
+      ..Default::default()
+    };
+    if self.session.try_send(&command).await?.is_none() {
       return self.session.classic_page(&self.context_id)?.clear_cookies().await;
     }
     Ok(())
@@ -154,10 +145,12 @@ impl BidiPage {
   pub async fn send_download_behavior(&self) -> Result<()> {
     let user_context = self.session.user_contexts.then_some(&*self.user_context);
     self
-      .cmd(
-        "browser.setDownloadBehavior",
-        download_behavior_params(&self.accept_downloads, &self.downloads_subdir, user_context),
-      )
+      .session
+      .send_prepared::<EmptyResponse>(&download_behavior(
+        &self.accept_downloads,
+        &self.downloads_subdir,
+        user_context,
+      ))
       .await
       .map(|_| ())
   }
@@ -166,19 +159,24 @@ impl BidiPage {
   /// own the override goes onto the context as well, where a page the
   /// browser opens there has it for its first request; the default user
   /// context is shared by pages configured apart, so it gets none.
-  async fn emulate(&self, method: &'static str, mut params: serde_json::Value) -> Result<()> {
-    if &*self.user_context != "default" {
-      let mut for_context = params.clone();
-      for_context["userContexts"] = json!([&*self.user_context]);
-      params["contexts"] = json!([&*self.context_id]);
-      let (ctx_res, page_res) = futures::future::join(self.cmd(method, for_context), self.cmd(method, params)).await;
-      if let Err(error) = ctx_res {
-        tracing::debug!("{method} for user context {}: {error}", self.user_context);
-      }
-      return page_res.map(|_| ());
+  /// `write` writes the command for the contexts and user contexts given.
+  async fn emulate(&self, write: impl Fn(Option<&[&str]>, Option<&[&str]>) -> Prepared + Send) -> Result<()> {
+    let for_page = write(Some(&[&self.context_id]), None);
+    let for_context = (&*self.user_context != DEFAULT_USER_CONTEXT).then(|| write(None, Some(&[&self.user_context])));
+    let on_page = self.session.send_prepared::<EmptyResponse>(&for_page);
+    let Some(for_context) = for_context else {
+      return on_page.await.map(|_| ());
+    };
+    let on_context = self.session.send_prepared::<EmptyResponse>(&for_context);
+    let (on_context, on_page) = futures::future::join(on_context, on_page).await;
+    if let Err(error) = on_context {
+      tracing::debug!(
+        "{} for user context {}: {error}",
+        for_context.method(),
+        self.user_context
+      );
     }
-    params["contexts"] = json!([&*self.context_id]);
-    self.cmd(method, params).await.map(|_| ())
+    on_page.map(|_| ())
   }
 
   /// Apply a [`crate::options::BrowserContextOptions`] bag to this
@@ -220,25 +218,50 @@ impl BidiPage {
     if let Some(ua) = opts.user_agent.as_deref() {
       tasks.push((
         "userAgent",
-        Box::pin(self.emulate("emulation.setUserAgentOverride", json!({"userAgent": ua}))),
+        Box::pin(self.emulate(move |contexts, user_contexts| {
+          Prepared::new(&SetUserAgentOverride {
+            user_agent: Some(ua),
+            contexts,
+            user_contexts,
+          })
+        })),
       ));
     }
     if let Some(l) = opts.locale.as_deref() {
       tasks.push((
         "locale",
-        Box::pin(self.emulate("emulation.setLocaleOverride", json!({"locale": l}))),
+        Box::pin(self.emulate(move |contexts, user_contexts| {
+          Prepared::new(&SetLocaleOverride {
+            locale: Some(l),
+            contexts,
+            user_contexts,
+          })
+        })),
       ));
     }
     if let Some(tz) = opts.timezone_id.as_deref() {
       tasks.push((
         "timezoneId",
-        Box::pin(self.emulate("emulation.setTimezoneOverride", json!({"timezone": tz}))),
+        Box::pin(self.emulate(move |contexts, user_contexts| {
+          Prepared::new(&SetTimezoneOverride {
+            timezone: Some(tz),
+            contexts,
+            user_contexts,
+          })
+        })),
       ));
     }
     if let Some(v) = opts.java_script_enabled {
       tasks.push((
         "javaScriptEnabled",
-        Box::pin(self.emulate("emulation.setScriptingEnabled", json!({"enabled": v}))),
+        Box::pin(self.emulate(move |contexts, user_contexts| {
+          Prepared::new(&SetScriptingEnabled {
+            // It can be turned off, or left to the page.
+            enabled: (!v).then_some(false),
+            contexts,
+            user_contexts,
+          })
+        })),
       ));
     }
     if opts.has_touch == Some(true) {
@@ -258,29 +281,10 @@ impl BidiPage {
       }),
     ));
     if let Some(g) = opts.geolocation {
-      tasks.push((
-        "geolocation",
-        Box::pin(self.context_command(
-          "emulation.setGeolocationOverride",
-          json!({"coordinates": {"latitude": g.latitude, "longitude": g.longitude, "accuracy": g.accuracy}}),
-        )),
-      ));
+      tasks.push(("geolocation", Box::pin(self.emulate_geolocation(g))));
     }
-    // Playwright's BiDi backend shape (bidiBrowser.ts:406):
-    // `networkConditions: { type: 'offline' } | null`.
     if let Some(o) = opts.offline {
-      let conditions = if o {
-        json!({"type": "offline"})
-      } else {
-        serde_json::Value::Null
-      };
-      tasks.push((
-        "offline",
-        Box::pin(self.context_command(
-          "emulation.setNetworkConditions",
-          json!({"networkConditions": conditions}),
-        )),
-      ));
+      tasks.push(("offline", Box::pin(self.emulate_offline(o))));
     }
     if let Some(policy) = opts.service_workers {
       tasks.push(("serviceWorkers", Box::pin(self.apply_service_workers(policy))));
@@ -312,10 +316,27 @@ impl BidiPage {
     }
   }
 
-  /// `method` with `params` scoped to this page's browsing context.
-  async fn context_command(&self, method: &'static str, mut params: serde_json::Value) -> Result<()> {
-    params["contexts"] = json!([&*self.context_id]);
-    self.cmd_retry_context(method, params).await.map(|_| ())
+  async fn emulate_geolocation(&self, position: crate::options::Geolocation) -> Result<()> {
+    let command = SetGeolocationOverride {
+      coordinates: Some(Some(GeolocationCoordinates {
+        latitude: position.latitude,
+        longitude: position.longitude,
+        accuracy: Some(position.accuracy),
+        ..Default::default()
+      })),
+      contexts: Some(&[&self.context_id]),
+      ..Default::default()
+    };
+    self.retry_context(|| self.send(&command)).await.map(|_| ())
+  }
+
+  async fn emulate_offline(&self, offline: bool) -> Result<()> {
+    let command = SetNetworkConditions {
+      network_conditions: offline.then_some(NetworkConditionsOffline {}),
+      contexts: Some(&[&self.context_id]),
+      ..Default::default()
+    };
+    self.retry_context(|| self.send(&command)).await.map(|_| ())
   }
 
   /// Record and re-assert: `attach_listeners` sends the same command
@@ -366,26 +387,34 @@ impl BidiPage {
 
   async fn emulate_screen(&self, screen: crate::options::ScreenSize, is_mobile: bool) -> Result<()> {
     let portrait = is_mobile || screen.height >= screen.width;
-    let (kind, angle, natural) = if portrait {
-      ("portrait-primary", 0, "portrait")
+    let orientation = if portrait {
+      ScreenOrientation {
+        natural: ScreenOrientationNatural::Portrait,
+        r#type: ScreenOrientationType::PortraitPrimary,
+      }
     } else {
-      ("landscape-primary", 0, "landscape")
+      ScreenOrientation {
+        natural: ScreenOrientationNatural::Landscape,
+        r#type: ScreenOrientationType::LandscapePrimary,
+      }
     };
-    let orientation = self.cmd(
-      "emulation.setScreenOrientationOverride",
-      json!({
-        "contexts": [&*self.context_id],
-        "screenOrientation": { "natural": natural, "type": kind, "angle": angle },
+    let contexts: &[&str] = &[&self.context_id];
+    let orientation = SetScreenOrientationOverride {
+      screen_orientation: Some(orientation),
+      contexts: Some(contexts),
+      ..Default::default()
+    };
+    let settings = SetScreenSettingsOverride {
+      screen_area: Some(ScreenArea {
+        width: pixels(screen.width),
+        height: pixels(screen.height),
       }),
-    );
-    let settings = self.cmd(
-      "emulation.setScreenSettingsOverride",
-      json!({
-        "contexts": [&*self.context_id],
-        "screenArea": { "width": screen.width, "height": screen.height },
-      }),
-    );
-    futures::future::try_join(orientation, settings).await.map(|_| ())
+      contexts: Some(contexts),
+      ..Default::default()
+    };
+    futures::future::try_join(self.send(&orientation), self.send(&settings))
+      .await
+      .map(|_| ())
   }
 
   /// The page's own media, layered over this, is applied by
@@ -393,7 +422,7 @@ impl BidiPage {
   /// goes onto its user context, so a page the browser opens there has
   /// it before its first document rather than once it is registered.
   async fn emulate_user_context_color_scheme(&self, color_scheme: &crate::options::MediaOverride) {
-    if &*self.user_context == "default" {
+    if &*self.user_context == DEFAULT_USER_CONTEXT {
       return;
     }
     let scheme = match color_scheme {
@@ -402,18 +431,15 @@ impl BidiPage {
       },
       other => other.clone(),
     };
-    let Ok(Some(value)) = color_scheme_feature(&scheme) else {
+    let Ok(Some(features)) = color_scheme_feature(&scheme) else {
       return;
     };
-    let params = json!({
-      "features": { "prefers-color-scheme": value },
-      "userContexts": [&*self.user_context],
-    });
-    if let Err(error) = self
-      .session
-      .try_command("emulation.setMediaFeaturesOverride", params)
-      .await
-    {
+    let command = SetMediaFeaturesOverride {
+      features: Some(features),
+      user_contexts: Some(&[&self.user_context]),
+      ..Default::default()
+    };
+    if let Err(error) = self.session.try_send(&command).await {
       tracing::debug!("colour scheme for user context {}: {error}", self.user_context);
     }
   }
@@ -447,12 +473,14 @@ impl BidiPage {
   }
 
   pub(crate) async fn fill_window(&self, size: Option<(i64, i64)>) -> Result<()> {
-    let _ = self
-      .cmd(
-        "browsingContext.setViewport",
-        json!({ "context": &*self.context_id, "viewport": null }),
-      )
-      .await;
+    let unset = SetViewport {
+      context: Some(&self.context_id),
+      viewport: Some(None),
+      ..Default::default()
+    };
+    if let Err(error) = self.send(&unset).await {
+      tracing::debug!("the viewport stays as it was emulated: {error}");
+    }
     if let Ok(mut slot) = self.emulated_viewport.lock() {
       *slot = None;
     }
@@ -460,36 +488,32 @@ impl BidiPage {
       self.fit_window(width, height).await;
       return Ok(());
     }
-    let client_window = self
-      .cmd(
-        "browsingContext.getTree",
-        json!({ "root": &*self.context_id, "maxDepth": 0 }),
-      )
+    let own = GetTree {
+      root: Some(&self.context_id),
+      max_depth: Some(0),
+      ..Default::default()
+    };
+    let own = self
+      .send(&own)
       .await
       .ok()
-      .and_then(|v| {
-        v.pointer("/contexts/0/clientWindow")
-          .and_then(serde_json::Value::as_str)
-          .map(str::to_owned)
-      });
-    let client_window = match client_window {
+      .and_then(|tree| tree.contexts.into_iter().next());
+    let client_window = match own.map(|page| page.client_window).filter(|id| !id.is_empty()) {
       Some(id) => Some(id),
       None => self
-        .cmd("browser.getClientWindows", json!({}))
+        .send(&GetClientWindows {})
         .await
         .ok()
-        .and_then(|v| {
-          v.pointer("/clientWindows/0/clientWindow")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-        }),
+        .and_then(|known| known.client_windows.into_iter().next())
+        .map(|window| window.client_window),
     };
-    if let Some(window_id) = client_window
+    if let Some(client_window) = client_window
       && let Err(e) = self
-        .cmd(
-          "browser.setClientWindowState",
-          json!({ "clientWindow": window_id, "state": "maximized" }),
-        )
+        .send(&SetClientWindowState {
+          client_window: &client_window,
+          state: ClientWindowState::Maximized,
+          ..Default::default()
+        })
         .await
     {
       tracing::debug!("could not maximize BiDi client window for viewport='maximized': {e}");
@@ -511,17 +535,16 @@ impl BidiPage {
     if self.session.is_headful() {
       self.fit_window(config.width, config.height).await;
     }
-    let mut params = json!({
-      "context": &*self.context_id,
-      "viewport": {
-        "width": config.width,
-        "height": config.height
-      }
-    });
-    if config.device_scale_factor > 0.0 {
-      params["devicePixelRatio"] = json!(config.device_scale_factor);
-    }
-    self.cmd_retry_context("browsingContext.setViewport", params).await?;
+    let command = SetViewport {
+      context: Some(&self.context_id),
+      viewport: Some(Some(Viewport {
+        width: pixels(config.width),
+        height: pixels(config.height),
+      })),
+      device_pixel_ratio: (config.device_scale_factor > 0.0).then_some(Some(config.device_scale_factor)),
+      ..Default::default()
+    };
+    self.retry_context(|| self.send(&command)).await?;
     if let Ok(mut slot) = self.emulated_viewport.lock() {
       *slot = Some(config.clone());
     }
@@ -550,17 +573,15 @@ impl BidiPage {
     if !overrides.is_empty() {
       self.set_overrides(overrides.into()).await?;
     }
-    let Some(value) = scheme else {
+    let Some(features) = scheme else {
       return Ok(());
     };
     self
-      .cmd(
-        "emulation.setMediaFeaturesOverride",
-        json!({
-          "features": { "prefers-color-scheme": value },
-          "contexts": [&*self.context_id],
-        }),
-      )
+      .send(&SetMediaFeaturesOverride {
+        features: Some(features),
+        contexts: Some(&[&self.context_id]),
+        ..Default::default()
+      })
       .await
       .map(|_| ())
   }
@@ -573,26 +594,11 @@ impl BidiPage {
   ///
   /// Returns an error when the `network.setExtraHeaders` command fails.
   pub async fn set_extra_http_headers(&self, headers: &FxHashMap<String, String>) -> Result<()> {
-    let header_list: Vec<serde_json::Value> = headers
+    let headers: Vec<Header> = headers
       .iter()
-      .map(|(k, v)| {
-        json!({
-          "name": k,
-          "value": {"type": "string", "value": v}
-        })
-      })
+      .map(|(name, value)| Header::new(name.as_str(), value.as_str()))
       .collect();
-
-    self
-      .cmd(
-        "network.setExtraHeaders",
-        json!({
-          "contexts": [&*self.context_id],
-          "headers": header_list
-        }),
-      )
-      .await?;
-    Ok(())
+    self.send_extra_headers(&headers).await
   }
 
   /// Called from [`crate::ContextRef::clear_permissions`]. Resets every
@@ -614,7 +620,7 @@ impl BidiPage {
     };
     for (origin, perms) in granted {
       for perm in perms {
-        self.set_permission(&perm, "prompt", &origin).await?;
+        self.set_permission(&perm, PermissionState::Prompt, &origin).await?;
       }
     }
     Ok(())
@@ -622,18 +628,16 @@ impl BidiPage {
 
   /// One W3C `permissions.setPermission` call (Firefox ships the
   /// permissions extension module — `bidiBrowser.ts::_setPermission`).
-  async fn set_permission(&self, permission: &str, state: &str, origin: &str) -> Result<()> {
+  async fn set_permission(&self, permission: &str, state: PermissionState, origin: &str) -> Result<()> {
     self
-      .session
-      .send_command(
-        "permissions.setPermission",
-        json!({
-          "descriptor": {"name": permission},
-          "state": state,
-          "origin": origin,
-          "userContext": &*self.user_context,
-        }),
-      )
+      .send(&SetPermission {
+        descriptor: PermissionDescriptor {
+          name: permission.to_owned(),
+        },
+        state,
+        origin,
+        user_context: Some(&self.user_context),
+      })
       .await
       .map(|_| ())
   }
@@ -673,7 +677,7 @@ impl BidiPage {
       Err(_) => Vec::new(),
     };
     for perm in missing {
-      self.set_permission(&perm, "granted", &origin).await?;
+      self.set_permission(&perm, PermissionState::Granted, &origin).await?;
       if let Ok(mut state) = self.permissions.lock() {
         state.granted.entry(origin.clone()).or_default().push(perm);
       }
@@ -710,4 +714,9 @@ impl BidiPage {
     // Resolve via data-fdref attribute (set during accessibility tree walk)
     self.find_element(&format!("[data-fdref='{backend_node_id}']")).await
   }
+}
+
+/// A size in pixels, which a page cannot have less than none of.
+fn pixels(size: i64) -> u64 {
+  u64::try_from(size).unwrap_or(0)
 }

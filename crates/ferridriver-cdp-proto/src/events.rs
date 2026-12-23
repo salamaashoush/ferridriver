@@ -1,7 +1,8 @@
 //! What the browser and its pages tell of.
 
 use crate::{
-  browser, css, debugger, fetch, heap_profiler, input, inspector, network, page, runtime, target, tracing, web_mcp,
+  Event, browser, css, debugger, fetch, heap_profiler, input, inspector, network, page, runtime, target, tracing,
+  web_mcp,
 };
 
 /// An event by its name, with what it says.
@@ -58,13 +59,8 @@ pub enum CdpEvent {
   RuntimeExecutionContextsCleared,
 }
 
-impl CdpEvent {
-  /// The event a notification is. `None` for one this protocol does not
-  /// have.
-  ///
-  /// # Errors
-  /// When it does not say what the protocol has it say.
-  pub fn parse(method: &str, params: &[u8]) -> Result<Option<Self>, serde_json::Error> {
+impl Event for CdpEvent {
+  fn parse(method: &str, params: &[u8]) -> Result<Option<Self>, serde_json::Error> {
     Ok(Some(match method {
       "Browser.downloadWillBegin" => Self::BrowserDownloadWillBegin(serde_json::from_slice(params)?),
       "Browser.downloadProgress" => Self::BrowserDownloadProgress(serde_json::from_slice(params)?),

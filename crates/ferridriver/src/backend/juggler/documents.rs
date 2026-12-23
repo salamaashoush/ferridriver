@@ -417,7 +417,7 @@ mod tests {
   }
 
   fn tell(documents: &Documents, method: &str, params: &Value) {
-    let event = JugglerEvent::parse(method, params.to_string().as_bytes());
+    let event = <JugglerEvent as ferridriver_juggler_proto::Event>::parse(method, params.to_string().as_bytes());
     documents.observe(&event.expect("understood").expect("known"));
   }
 

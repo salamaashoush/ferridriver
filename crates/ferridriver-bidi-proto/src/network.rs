@@ -1,104 +1,182 @@
-//! `BiDi` `network` module.
+//! The `network` module.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::{Command, EmptyResponse};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum InterceptPhase {
-  BeforeRequestSent,
-  ResponseStarted,
-  AuthRequired,
+pub struct AddDataCollectorResult {
+  #[serde(default)]
+  pub collector: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AddIntercept<'a> {
-  pub phases: &'a [InterceptPhase],
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub contexts: Option<&'a [&'a str]>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub url_patterns: Option<&'a [Value]>,
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum DataType {
+  #[serde(rename = "request")]
+  Request,
+  #[serde(rename = "response")]
+  Response,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AddInterceptResponse {
-  pub intercept: String,
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum CollectorType {
+  #[serde(rename = "blob")]
+  Blob,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
 }
 
-impl Command for AddIntercept<'_> {
-  const METHOD: &'static str = "network.addIntercept";
-  type Response = AddInterceptResponse;
-}
-
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoveIntercept<'a> {
-  pub intercept: &'a str,
-}
-
-impl Command for RemoveIntercept<'_> {
-  const METHOD: &'static str = "network.removeIntercept";
-  type Response = EmptyResponse;
-}
-
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddDataCollector<'a> {
-  pub data_types: &'a [&'a str],
+  pub data_types: &'a [DataType],
   pub max_encoded_data_size: u64,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub collector_type: Option<&'a str>,
+  pub collector_type: Option<CollectorType>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub contexts: Option<&'a [&'a str]>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub user_contexts: Option<&'a [&'a str]>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AddDataCollectorResponse {
-  pub collector: String,
-}
-
 impl Command for AddDataCollector<'_> {
   const METHOD: &'static str = "network.addDataCollector";
-  type Response = AddDataCollectorResponse;
+  type Response = AddDataCollectorResult;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GetData<'a> {
-  pub data_type: &'a str,
-  pub request: &'a str,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub collector: Option<&'a str>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub disown: Option<bool>,
+pub struct AddInterceptResult {
+  #[serde(default)]
+  pub intercept: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum InterceptPhase {
+  #[serde(rename = "beforeRequestSent")]
+  BeforeRequestSent,
+  #[serde(rename = "responseStarted")]
+  ResponseStarted,
+  #[serde(rename = "authRequired")]
+  AuthRequired,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GetDataResponse {
-  pub bytes: Value,
+pub struct UrlPatternPattern {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub protocol: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub hostname: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub port: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub pathname: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub search: Option<String>,
 }
 
-impl Command for GetData<'_> {
-  const METHOD: &'static str = "network.getData";
-  type Response = GetDataResponse;
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UrlPatternString {
+  #[serde(default)]
+  pub pattern: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum UrlPattern {
+  #[serde(rename = "pattern")]
+  Pattern(UrlPatternPattern),
+  #[serde(rename = "string")]
+  String(UrlPatternString),
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddIntercept<'a> {
+  pub phases: &'a [InterceptPhase],
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub contexts: Option<&'a [&'a str]>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub url_patterns: Option<&'a [UrlPattern]>,
+}
+
+impl Command for AddIntercept<'_> {
+  const METHOD: &'static str = "network.addIntercept";
+  type Response = AddInterceptResult;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StringValue {
+  #[serde(default)]
+  pub value: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Base64Value {
+  #[serde(default)]
+  pub value: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum BytesValue {
+  #[serde(rename = "string")]
+  String(StringValue),
+  #[serde(rename = "base64")]
+  Base64(Base64Value),
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CookieHeader {
+  #[serde(default)]
+  pub name: String,
+  #[serde(default)]
+  pub value: BytesValue,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Header {
+  #[serde(default)]
+  pub name: String,
+  #[serde(default)]
+  pub value: BytesValue,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContinueRequest<'a> {
   pub request: &'a str,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub body: Option<Value>,
+  pub body: Option<BytesValue>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub headers: Option<&'a [Value]>,
+  pub cookies: Option<&'a [CookieHeader]>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub headers: Option<&'a [Header]>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub method: Option<&'a str>,
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,7 +188,118 @@ impl Command for ContinueRequest<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SameSite {
+  #[serde(rename = "strict")]
+  Strict,
+  #[serde(rename = "lax")]
+  Lax,
+  #[serde(rename = "none")]
+  None,
+  #[serde(rename = "default")]
+  Default,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetCookieHeader {
+  #[serde(default)]
+  pub name: String,
+  #[serde(default)]
+  pub value: BytesValue,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub domain: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub http_only: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub expiry: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub max_age: Option<i64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub path: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub same_site: Option<SameSite>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub secure: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(tag = "type", rename = "password")]
+pub struct AuthCredentials {
+  #[serde(default)]
+  pub username: String,
+  #[serde(default)]
+  pub password: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContinueResponse<'a> {
+  pub request: &'a str,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub cookies: Option<&'a [SetCookieHeader]>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub credentials: Option<AuthCredentials>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub headers: Option<&'a [Header]>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub reason_phrase: Option<&'a str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub status_code: Option<u64>,
+}
+
+impl Command for ContinueResponse<'_> {
+  const METHOD: &'static str = "network.continueResponse";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ContinueWithAuthAction {
+  #[serde(rename = "provideCredentials")]
+  ProvideCredentials,
+  #[serde(rename = "default")]
+  Default,
+  #[serde(rename = "cancel")]
+  Cancel,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContinueWithAuth<'a> {
+  pub request: &'a str,
+  pub action: ContinueWithAuthAction,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub credentials: Option<AuthCredentials>,
+}
+
+impl Command for ContinueWithAuth<'_> {
+  const METHOD: &'static str = "network.continueWithAuth";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisownData<'a> {
+  pub data_type: DataType,
+  pub collector: &'a str,
+  pub request: &'a str,
+}
+
+impl Command for DisownData<'_> {
+  const METHOD: &'static str = "network.disownData";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FailRequest<'a> {
   pub request: &'a str,
@@ -121,20 +310,43 @@ impl Command for FailRequest<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetDataResult {
+  #[serde(default)]
+  pub bytes: BytesValue,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetData<'a> {
+  pub data_type: DataType,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub collector: Option<&'a str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub disown: Option<bool>,
+  pub request: &'a str,
+}
+
+impl Command for GetData<'_> {
+  const METHOD: &'static str = "network.getData";
+  type Response = GetDataResult;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProvideResponse<'a> {
   pub request: &'a str,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub body: Option<Value>,
+  pub body: Option<BytesValue>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub cookies: Option<&'a [Value]>,
+  pub cookies: Option<&'a [SetCookieHeader]>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub headers: Option<&'a [Value]>,
+  pub headers: Option<&'a [Header]>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub reason_phrase: Option<&'a str>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub status_code: Option<u16>,
+  pub status_code: Option<u64>,
 }
 
 impl Command for ProvideResponse<'_> {
@@ -142,10 +354,44 @@ impl Command for ProvideResponse<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveDataCollector<'a> {
+  pub collector: &'a str,
+}
+
+impl Command for RemoveDataCollector<'_> {
+  const METHOD: &'static str = "network.removeDataCollector";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveIntercept<'a> {
+  pub intercept: &'a str,
+}
+
+impl Command for RemoveIntercept<'_> {
+  const METHOD: &'static str = "network.removeIntercept";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum CacheBehavior {
+  #[serde(rename = "default")]
+  Default,
+  #[serde(rename = "bypass")]
+  Bypass,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetCacheBehavior<'a> {
-  pub cache_behavior: &'a str,
+  pub cache_behavior: CacheBehavior,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub contexts: Option<&'a [&'a str]>,
 }
@@ -155,10 +401,10 @@ impl Command for SetCacheBehavior<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetExtraHeaders<'a> {
-  pub headers: &'a [Value],
+  pub headers: &'a [Header],
   #[serde(skip_serializing_if = "Option::is_none")]
   pub contexts: Option<&'a [&'a str]>,
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -168,4 +414,268 @@ pub struct SetExtraHeaders<'a> {
 impl Command for SetExtraHeaders<'_> {
   const METHOD: &'static str = "network.setExtraHeaders";
   type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Cookie {
+  #[serde(default)]
+  pub name: String,
+  #[serde(default)]
+  pub value: BytesValue,
+  #[serde(default)]
+  pub domain: String,
+  #[serde(default)]
+  pub path: String,
+  #[serde(default)]
+  pub size: u64,
+  #[serde(default)]
+  pub http_only: bool,
+  #[serde(default)]
+  pub secure: bool,
+  #[serde(default)]
+  pub same_site: SameSite,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub expiry: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchTimingInfo {
+  #[serde(serialize_with = "crate::values::number", default)]
+  pub time_origin: f64,
+  #[serde(serialize_with = "crate::values::number", default)]
+  pub request_time: f64,
+  #[serde(serialize_with = "crate::values::number", default)]
+  pub redirect_start: f64,
+  #[serde(serialize_with = "crate::values::number", default)]
+  pub redirect_end: f64,
+  #[serde(serialize_with = "crate::values::number", default)]
+  pub fetch_start: f64,
+  #[serde(serialize_with = "crate::values::number", default)]
+  pub dns_start: f64,
+  #[serde(serialize_with = "crate::values::number", default)]
+  pub dns_end: f64,
+  #[serde(serialize_with = "crate::values::number", default)]
+  pub connect_start: f64,
+  #[serde(serialize_with = "crate::values::number", default)]
+  pub connect_end: f64,
+  #[serde(serialize_with = "crate::values::number", default)]
+  pub tls_start: f64,
+  #[serde(serialize_with = "crate::values::number", default)]
+  pub request_start: f64,
+  #[serde(serialize_with = "crate::values::number", default)]
+  pub response_start: f64,
+  #[serde(serialize_with = "crate::values::number", default)]
+  pub response_end: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestData {
+  pub request: String,
+  #[serde(default)]
+  pub url: String,
+  #[serde(default)]
+  pub method: String,
+  #[serde(default)]
+  pub headers: Vec<Header>,
+  #[serde(default)]
+  pub cookies: Vec<Cookie>,
+  #[serde(default)]
+  pub headers_size: u64,
+  #[serde(default)]
+  pub body_size: Option<u64>,
+  #[serde(default)]
+  pub destination: String,
+  #[serde(default)]
+  pub initiator_type: Option<String>,
+  #[serde(default)]
+  pub timings: FetchTimingInfo,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResponseContent {
+  #[serde(default)]
+  pub size: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthChallenge {
+  #[serde(default)]
+  pub scheme: String,
+  #[serde(default)]
+  pub realm: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResponseData {
+  #[serde(default)]
+  pub url: String,
+  #[serde(default)]
+  pub protocol: String,
+  #[serde(default)]
+  pub status: u64,
+  #[serde(default)]
+  pub status_text: String,
+  #[serde(default)]
+  pub from_cache: bool,
+  #[serde(default)]
+  pub headers: Vec<Header>,
+  #[serde(default)]
+  pub mime_type: String,
+  #[serde(default)]
+  pub bytes_received: u64,
+  #[serde(default)]
+  pub headers_size: Option<u64>,
+  #[serde(default)]
+  pub body_size: Option<u64>,
+  #[serde(default)]
+  pub content: ResponseContent,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub auth_challenges: Option<Vec<AuthChallenge>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthRequiredParameters {
+  #[serde(default)]
+  pub context: Option<String>,
+  #[serde(default)]
+  pub is_blocked: bool,
+  #[serde(default)]
+  pub navigation: Option<String>,
+  #[serde(default)]
+  pub redirect_count: u64,
+  pub request: RequestData,
+  #[serde(default)]
+  pub timestamp: u64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub user_context: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub intercepts: Option<Vec<String>>,
+  #[serde(default)]
+  pub response: ResponseData,
+}
+
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum InitiatorType {
+  #[serde(rename = "parser")]
+  Parser,
+  #[serde(rename = "script")]
+  Script,
+  #[serde(rename = "preflight")]
+  Preflight,
+  #[serde(rename = "other")]
+  Other,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Initiator {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub column_number: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub line_number: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub request: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub stack_trace: Option<crate::script::StackTrace>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub r#type: Option<InitiatorType>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BeforeRequestSentParameters {
+  #[serde(default)]
+  pub context: Option<String>,
+  #[serde(default)]
+  pub is_blocked: bool,
+  #[serde(default)]
+  pub navigation: Option<String>,
+  #[serde(default)]
+  pub redirect_count: u64,
+  pub request: RequestData,
+  #[serde(default)]
+  pub timestamp: u64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub user_context: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub intercepts: Option<Vec<String>>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub initiator: Option<Initiator>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchErrorParameters {
+  #[serde(default)]
+  pub context: Option<String>,
+  #[serde(default)]
+  pub is_blocked: bool,
+  #[serde(default)]
+  pub navigation: Option<String>,
+  #[serde(default)]
+  pub redirect_count: u64,
+  pub request: RequestData,
+  #[serde(default)]
+  pub timestamp: u64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub user_context: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub intercepts: Option<Vec<String>>,
+  #[serde(default)]
+  pub error_text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResponseCompletedParameters {
+  #[serde(default)]
+  pub context: Option<String>,
+  #[serde(default)]
+  pub is_blocked: bool,
+  #[serde(default)]
+  pub navigation: Option<String>,
+  #[serde(default)]
+  pub redirect_count: u64,
+  pub request: RequestData,
+  #[serde(default)]
+  pub timestamp: u64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub user_context: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub intercepts: Option<Vec<String>>,
+  #[serde(default)]
+  pub response: ResponseData,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResponseStartedParameters {
+  #[serde(default)]
+  pub context: Option<String>,
+  #[serde(default)]
+  pub is_blocked: bool,
+  #[serde(default)]
+  pub navigation: Option<String>,
+  #[serde(default)]
+  pub redirect_count: u64,
+  pub request: RequestData,
+  #[serde(default)]
+  pub timestamp: u64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub user_context: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub intercepts: Option<Vec<String>>,
+  #[serde(default)]
+  pub response: ResponseData,
 }

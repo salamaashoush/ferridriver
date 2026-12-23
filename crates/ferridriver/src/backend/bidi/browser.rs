@@ -1,7 +1,12 @@
 //! `BiDi` browser -- manages contexts, pages, and browser lifecycle.
 
-use serde_json::json;
 use std::sync::Arc;
+
+use ferridriver_bidi_proto::BidiEvent;
+use ferridriver_bidi_proto::browser::{Close, CreateUserContext, RemoveUserContext};
+use ferridriver_bidi_proto::browsing_context::{BaseInfo, Create, CreateType, GetTree};
+use ferridriver_bidi_proto::network::{BeforeRequestSentParameters, ContinueRequest};
+use ferridriver_bidi_proto::session::{ManualProxyConfiguration, ProxyConfiguration, Status};
 
 #[cfg(test)]
 #[path = "close_tests.rs"]
@@ -15,7 +20,7 @@ use crate::error::{FerriError, Result};
 
 /// The blocked requests of each popup, by its top-level context.
 type PopupRequests =
-  rustc_hash::FxHashMap<String, tokio::sync::mpsc::UnboundedSender<Arc<super::transport::BidiEvent>>>;
+  rustc_hash::FxHashMap<String, tokio::sync::mpsc::UnboundedSender<Arc<super::transport::BidiMessage>>>;
 
 /// What the popup listener needs to turn a top-level context the browser
 /// opened into a popup the pump registers.
@@ -118,47 +123,30 @@ impl BidiBrowser {
     format!("{}/{}", self.session.browser_name, self.session.browser_version)
   }
 
-  async fn wait_for_context_event(&self, method: &str, context_id: &str, timeout: std::time::Duration) -> Result<()> {
+  async fn wait_until_destroyed(&self, context_id: &str) {
     let mut rx = self.session.transport.tap_events();
-    let wait_for_event = async {
+    let destroyed = async {
       while let Some(event) = rx.recv().await {
-        if event.method != method {
-          continue;
-        }
-        if event.params.get("context").and_then(|v| v.as_str()) == Some(context_id) {
-          return Ok(());
+        if matches!(event.event(), Some(BidiEvent::BrowsingContextContextDestroyed(gone)) if gone.context == context_id)
+        {
+          return;
         }
       }
-      Err(FerriError::Backend(format!(
-        "BiDi event stream closed while waiting for {method}"
-      )))
     };
-    tokio::time::timeout(timeout, wait_for_event).await.map_err(|_| {
-      FerriError::timeout(
-        format!("BiDi event '{method}' on {context_id}"),
-        u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-      )
-    })?
+    if tokio::time::timeout(std::time::Duration::from_secs(2), destroyed)
+      .await
+      .is_err()
+    {
+      debug!("{context_id} outlived its user context");
+    }
   }
 
-  async fn list_context_ids_for_user_context(&self, user_context_id: &str) -> Result<Vec<String>> {
-    let result = self
-      .session
-      .transport
-      .send(&ferridriver_bidi_proto::browsing_context::GetTree {
-        max_depth: None,
-        root: None,
-      })
-      .await?;
-
-    Ok(
-      result
-        .contexts
-        .into_iter()
-        .filter(|ctx| ctx.user_context.as_deref() == Some(user_context_id))
-        .map(|ctx| ctx.context)
-        .collect(),
-    )
+  /// The top-level contexts of `user_context`, those of a browser without
+  /// user contexts being of the default one.
+  async fn contexts_of(&self, user_context: &str) -> Result<Vec<BaseInfo>> {
+    let mut tree = self.session.send(&GetTree::default()).await?.contexts;
+    tree.retain(|context| user_context_or_default(&context.user_context) == user_context);
+    Ok(tree)
   }
 
   /// Launch a browser with `BiDi` support.
@@ -403,11 +391,7 @@ impl BidiBrowser {
   /// the reply to a command comes after the creation event of any context
   /// the browser made before answering it.
   pub(crate) async fn popups_settled(&self) -> Result<()> {
-    self
-      .session
-      .transport
-      .send(&ferridriver_bidi_proto::session::Status {})
-      .await?;
+    self.session.send(&Status {}).await?;
     self.popups.settled().await;
     Ok(())
   }
@@ -473,39 +457,30 @@ impl BidiBrowser {
             continue;
           },
         };
-        match event.method.as_str() {
-          "browsingContext.contextCreated" => {},
-          "browsingContext.contextDestroyed" => {
-            if let Some(context) = event.params.get("context").and_then(|v| v.as_str()) {
-              popups.remove(context);
-              parents.remove(context);
-            }
+        let created = match event.event() {
+          Some(BidiEvent::BrowsingContextContextCreated(created)) => created,
+          Some(BidiEvent::BrowsingContextContextDestroyed(gone)) => {
+            popups.remove(&gone.context);
+            parents.remove(&gone.context);
             continue;
           },
-          "network.beforeRequestSent" => {
-            Self::forward_blocked_request(&session, &popups, &parents, event);
+          Some(BidiEvent::NetworkBeforeRequestSent(sent)) => {
+            Self::forward_blocked_request(&session, &popups, &parents, &event, sent);
             continue;
           },
           _ => continue,
-        }
-        let Some(context_id) = event.params.get("context").and_then(|v| v.as_str()) else {
-          continue;
         };
-        if let Some(parent) = event.params.get("parent").and_then(|v| v.as_str()) {
-          parents.insert(context_id.to_string(), parent.to_string());
+        let context_id = &created.context;
+        if let Some(parent) = &created.parent {
+          parents.insert(context_id.clone(), parent.clone());
           continue;
         }
-        let user_context = event
-          .params
-          .get("userContext")
-          .and_then(|v| v.as_str())
-          .unwrap_or("default")
-          .to_string();
+        let user_context = user_context_or_default(&created.user_context).to_owned();
         let claim = in_flight.claim();
-        if let Some(opener) = event.params.get("originalOpener").and_then(|v| v.as_str()) {
+        if let Some(opener) = &created.original_opener {
           adopter.adopt(&mut popups, context_id, user_context, Some(opener), claim);
         } else {
-          let parked = (context_id.to_string(), user_context.clone(), Arc::clone(&claim));
+          let parked = (context_id.clone(), user_context.clone(), Arc::clone(&claim));
           if ledger.try_claim_ownerless(context_id, parked) {
             adopter.adopt(&mut popups, context_id, user_context, None, claim);
           }
@@ -522,41 +497,31 @@ impl BidiBrowser {
     session: &Arc<BidiSession>,
     popups: &PopupRequests,
     parents: &rustc_hash::FxHashMap<String, String>,
-    event: Arc<super::transport::BidiEvent>,
+    event: &Arc<super::transport::BidiMessage>,
+    sent: &BeforeRequestSentParameters,
   ) {
-    if event.params.get("isBlocked").and_then(serde_json::Value::as_bool) != Some(true) {
+    if !sent.is_blocked {
       return;
     }
-    let mut top = event.params.get("context").and_then(|v| v.as_str()).unwrap_or("");
+    let mut top = sent.context.as_deref().unwrap_or_default();
     while let Some(parent) = parents.get(top) {
       top = parent;
     }
     if let Some(popup) = popups.get(top) {
-      let _ = popup.send(event);
+      let _ = popup.send(Arc::clone(event));
       return;
     }
-    let intercepts: Vec<&str> = event
-      .params
-      .get("intercepts")
-      .and_then(serde_json::Value::as_array)
-      .map_or_default(|ids| ids.iter().filter_map(serde_json::Value::as_str).collect());
-    if !session.scopes.blocked_by_session_only(&intercepts) {
+    let intercepts = sent.intercepts.as_deref().unwrap_or_default();
+    if !session.scopes.blocked_by_session_only(intercepts) {
       return;
     }
-    let Some(request) = event.params.pointer("/request/request").and_then(|v| v.as_str()) else {
-      return;
-    };
     let session = Arc::clone(session);
-    let request = request.to_string();
+    let request = sent.request.request.clone();
     tokio::spawn(async move {
       let _ = session
-        .transport
-        .send(&ferridriver_bidi_proto::network::ContinueRequest {
+        .send(&ContinueRequest {
           request: &request,
-          body: None,
-          headers: None,
-          method: None,
-          url: None,
+          ..Default::default()
         })
         .await;
     });
@@ -584,10 +549,10 @@ impl BidiBrowser {
   ) -> Result<String> {
     let result = self
       .session
-      .transport
-      .send(&ferridriver_bidi_proto::browser::CreateUserContext {
+      .send(&CreateUserContext {
         accept_insecure_certs: Some(accept_insecure_certs),
         proxy: proxy.map(bidi_proxy_capability),
+        ..Default::default()
       })
       .await?;
     Ok(result.user_context)
@@ -601,22 +566,14 @@ impl BidiBrowser {
   /// unknown user context. Failures listing the context's pages or waiting for them to close are
   /// ignored.
   pub async fn dispose_context(&self, user_context_id: &str) -> Result<()> {
-    let context_ids = self
-      .list_context_ids_for_user_context(user_context_id)
-      .await
-      .unwrap_or_default();
-    let mut waiters = Vec::with_capacity(context_ids.len());
-    for context_id in &context_ids {
-      waiters.push(self.wait_for_context_event(
-        "browsingContext.contextDestroyed",
-        context_id,
-        std::time::Duration::from_secs(2),
-      ));
-    }
+    let contexts = self.contexts_of(user_context_id).await.unwrap_or_default();
+    let waiters = contexts
+      .iter()
+      .map(|context| self.wait_until_destroyed(&context.context));
+    let waiters: Vec<_> = waiters.collect();
     self
       .session
-      .transport
-      .send(&ferridriver_bidi_proto::browser::RemoveUserContext {
+      .send(&RemoveUserContext {
         user_context: user_context_id,
       })
       .await?;
@@ -633,29 +590,16 @@ impl BidiBrowser {
   /// Returns an error when the `browsingContext.getTree` command fails, and `FerriError::Protocol`
   /// when its result lacks the contexts array or a context id.
   pub async fn pages(&self) -> Result<Vec<AnyPage>> {
-    let result = self
-      .session
-      .transport
-      .send(&ferridriver_bidi_proto::browsing_context::GetTree {
-        max_depth: None,
-        root: None,
-      })
-      .await?;
-
-    let mut pages = Vec::with_capacity(result.contexts.len());
-    for ctx in result.contexts {
-      let user_context = ctx.user_context.as_deref();
-      if user_context.is_some_and(|id| id != "default") {
-        continue;
-      }
-      pages.push(AnyPage::Bidi(BidiPage::create(
+    let contexts = self.contexts_of(DEFAULT_USER_CONTEXT).await?;
+    let pages = contexts.into_iter().map(|context| {
+      AnyPage::Bidi(BidiPage::create(
         Arc::clone(&self.session),
-        ctx.context,
-        user_context,
+        context.context,
+        None,
         Arc::clone(&self.downloads_dir),
-      )));
-    }
-    Ok(pages)
+      ))
+    });
+    Ok(pages.collect())
   }
 
   /// Create a new page (tab) and optionally navigate.
@@ -699,9 +643,8 @@ impl BidiBrowser {
     self.create_ledger.begin_create();
     let created = self
       .session
-      .transport
-      .send(&ferridriver_bidi_proto::browsing_context::Create {
-        kind: ferridriver_bidi_proto::browsing_context::CreateType::Window,
+      .send(&Create {
+        r#type: CreateType::Window,
         reference_context: None,
         background: options.background.then_some(true),
         user_context: user_context_id,
@@ -713,10 +656,8 @@ impl BidiBrowser {
 
     let wait_for_created = async {
       while let Some(event) = rx.recv().await {
-        if event.method != "browsingContext.contextCreated" {
-          continue;
-        }
-        if event.params.get("context").and_then(|v| v.as_str()) == Some(&context_id) {
+        if matches!(event.event(), Some(BidiEvent::BrowsingContextContextCreated(created)) if created.context == context_id)
+        {
           return Ok::<(), String>(());
         }
       }
@@ -768,11 +709,7 @@ impl BidiBrowser {
       let mut flushed = Ok(());
       if self.profile_dir.is_none() && self.webdriver.is_none() {
         let timeout = crate::backend::process::PROFILE_FLUSH_TIMEOUT;
-        let _ = tokio::time::timeout(
-          timeout,
-          self.session.transport.send(&ferridriver_bidi_proto::browser::Close {}),
-        )
-        .await;
+        let _ = tokio::time::timeout(timeout, self.session.send(&Close {})).await;
         flushed = group.wait_for_exit(timeout).await;
       }
       // Flag the transport first: the SIGKILLed Firefox never sends a
@@ -807,6 +744,15 @@ impl BidiBrowser {
   }
 }
 
+/// The user context of whatever was opened without naming one.
+pub(super) const DEFAULT_USER_CONTEXT: &str = "default";
+
+/// The user context a browser tells of, or fails to tell of for having
+/// only one.
+fn user_context_or_default(told: &str) -> &str {
+  if told.is_empty() { DEFAULT_USER_CONTEXT } else { told }
+}
+
 pub(crate) use crate::backend::webdriver::session_url as webdriver_session_url;
 
 pub(crate) use crate::backend::common::webdriver_capabilities;
@@ -815,40 +761,26 @@ pub(crate) use crate::backend::common::webdriver_capabilities;
 ///
 /// The same shape serves `session.new` (browser-wide, from
 /// `launch({ proxy })`) and `browser.createUserContext` (per context).
-pub(crate) fn bidi_proxy_capability(proxy: &crate::options::ProxyConfig) -> serde_json::Value {
-  let (proxy_type, host_port, is_socks, socks_version) = parse_bidi_proxy(&proxy.server_origin());
-  let mut capability = json!({ "proxyType": proxy_type });
-
-  if is_socks {
-    capability["socksProxy"] = json!(host_port);
-    if let Some(version) = socks_version {
-      capability["socksVersion"] = json!(version);
-    }
-  } else {
-    capability["httpProxy"] = json!(host_port);
-    capability["sslProxy"] = json!(host_port);
-  }
-
-  if let Some(ref bypass) = proxy.bypass {
-    // WebDriver noProxy is an array of host strings.
-    let list: Vec<&str> = bypass.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
-    capability["noProxy"] = json!(list);
-  }
-
-  capability
-}
-
-/// Decompose a Playwright-shaped proxy `server` string into the
-/// BiDi/WebDriver capability fields. Returns `(proxyType, host_port,
-/// is_socks, socks_version)`.
-fn parse_bidi_proxy(server: &str) -> (&'static str, String, bool, Option<i64>) {
-  let (scheme, rest) = server.split_once("://").unwrap_or(("", server));
-  let host_port = rest.to_string();
-  match scheme {
-    "socks5" | "socks5h" => ("manual", host_port, true, Some(5)),
-    "socks4" | "socks4a" => ("manual", host_port, true, Some(4)),
-    _ => ("manual", host_port, false, None),
-  }
+pub(crate) fn bidi_proxy_capability(proxy: &crate::options::ProxyConfig) -> ProxyConfiguration {
+  let origin = proxy.server_origin();
+  let (scheme, address) = origin.split_once("://").unwrap_or(("", &origin));
+  let socks_version = match scheme {
+    "socks5" | "socks5h" => Some(5.0),
+    "socks4" | "socks4a" => Some(4.0),
+    _ => None,
+  };
+  let through = |spoken: bool| spoken.then(|| address.to_owned());
+  let bypass = proxy.bypass.as_deref().map(|bypass| {
+    let hosts = bypass.split(',').map(str::trim).filter(|host| !host.is_empty());
+    hosts.map(str::to_owned).collect()
+  });
+  ProxyConfiguration::Manual(ManualProxyConfiguration {
+    http_proxy: through(socks_version.is_none()),
+    ssl_proxy: through(socks_version.is_none()),
+    socks_proxy: through(socks_version.is_some()),
+    socks_version,
+    no_proxy: bypass,
+  })
 }
 
 /// One temp downloads directory per browser. `Playwright.setDownloadBehavior`
@@ -864,8 +796,11 @@ fn new_downloads_dir() -> Result<Arc<tempfile::TempDir>> {
 
 #[cfg(test)]
 mod proxy_capability_tests {
-  use super::bidi_proxy_capability;
   use crate::options::ProxyConfig;
+
+  fn bidi_proxy_capability(proxy: &ProxyConfig) -> serde_json::Value {
+    serde_json::to_value(super::bidi_proxy_capability(proxy)).unwrap()
+  }
 
   #[test]
   fn an_http_proxy_becomes_a_manual_webdriver_capability() {

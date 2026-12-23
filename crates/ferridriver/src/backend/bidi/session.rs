@@ -7,6 +7,11 @@
 
 use std::sync::Arc;
 
+use ferridriver_bidi_proto::input::{PerformActions, SourceActions};
+use ferridriver_bidi_proto::network::{AddDataCollector, AddIntercept, BytesValue, DataType, GetData, InterceptPhase};
+use ferridriver_bidi_proto::script::{CallFunction, Evaluate, EvaluateResult, RemoteValue, Target};
+use ferridriver_bidi_proto::{Command, browser, browsing_context, session};
+use ferridriver_types::protocol::Prepared;
 use serde_json::json;
 use tracing::{debug, info};
 
@@ -53,7 +58,7 @@ pub(crate) struct BidiSession {
   /// contexts. Without them every page shares the default context.
   pub user_contexts: bool,
   /// Commands the browser answered `unknown command`.
-  unknown_commands: Arc<std::sync::Mutex<rustc_hash::FxHashSet<String>>>,
+  unknown_commands: Arc<std::sync::Mutex<rustc_hash::FxHashSet<&'static str>>>,
   /// The browsing context of the browser's own window, once asked for.
   browser_window: Arc<tokio::sync::Mutex<Option<String>>>,
   origin: Origin,
@@ -67,36 +72,81 @@ pub(crate) struct BidiSession {
   pub(super) scopes: Arc<super::scope::ContextScopes>,
 }
 
-// WebKit accepts module subscriptions without expanding them (WebKit bug
-// 291371), so lifecycle subscriptions must name their concrete events.
+/// How much of a body the browser keeps for whoever asks for it later.
+const COLLECTED_BYTES: u64 = 20_000_000;
 
-/// Interpret the startup `network.addDataCollector(["request", "response"])`
-/// reply, falling back to `["response"]` on older `BiDi` servers that reject
-/// `"request"` with a protocol error.
-async fn resolve_data_collector(transport: &BidiTransport, initial: Option<Result<serde_json::Value>>) -> Result<bool> {
-  match initial {
-    Some(Ok(_)) => Ok(true),
-    Some(Err(FerriError::Unsupported(reason))) => {
-      tracing::debug!(%reason, "optional BiDi network data collector unavailable");
-      Ok(false)
-    },
-    Some(Err(FerriError::Protocol { .. })) => {
-      match transport
-        .send_command(
-          "network.addDataCollector",
-          json!({"dataTypes": ["response"], "maxEncodedDataSize": 20_000_000}),
-        )
-        .await
-      {
-        Ok(_) => {},
-        Err(FerriError::Unsupported(reason)) => tracing::debug!(%reason, "optional BiDi capability unavailable"),
-        Err(error) => return Err(error),
-      }
-      Ok(false)
-    },
-    Some(Err(error)) => Err(error),
-    None => Ok(false),
+/// What every session listens to.
+const MODULES: [&str; 5] = ["browsingContext", "network", "log", "script", "input"];
+
+/// The same for Safari: `WebKit` accepts module subscriptions without expanding
+/// them (`WebKit` bug 291371), so lifecycle subscriptions name their events.
+const SAFARI_EVENTS: [&str; 19] = [
+  "browsingContext.contextCreated",
+  "browsingContext.contextDestroyed",
+  "browsingContext.domContentLoaded",
+  "browsingContext.fragmentNavigated",
+  "browsingContext.load",
+  "browsingContext.navigationAborted",
+  "browsingContext.navigationCommitted",
+  "browsingContext.navigationFailed",
+  "browsingContext.navigationStarted",
+  "browsingContext.userPromptClosed",
+  "browsingContext.userPromptOpened",
+  "browsingContext.downloadWillBegin",
+  "browsingContext.downloadEnd",
+  "log.entryAdded",
+  "script.realmCreated",
+  "script.realmDestroyed",
+  "script.message",
+  "network",
+  "input",
+];
+
+/// A command that runs a script somewhere.
+pub(crate) trait Script: Command<Response = EvaluateResult> + Send + Sync {
+  fn target(&mut self) -> &mut Target;
+}
+
+impl Script for Evaluate<'_> {
+  fn target(&mut self) -> &mut Target {
+    &mut self.target
   }
+}
+
+impl Script for CallFunction<'_> {
+  fn target(&mut self) -> &mut Target {
+    &mut self.target
+  }
+}
+
+/// What the browser has of a capability it may do without: `None` when it
+/// does not know the command.
+fn optional<T>(answer: Result<T>, capability: &str) -> Result<Option<T>> {
+  match answer {
+    Ok(answer) => Ok(Some(answer)),
+    Err(FerriError::Unsupported(reason)) => {
+      debug!(%reason, "the browser has no {capability} over BiDi");
+      Ok(None)
+    },
+    Err(error) => Err(error),
+  }
+}
+
+/// Whether the browser keeps the bodies of requests, having answered
+/// `both` to being asked for those and the responses'. An older one knows
+/// only responses, and refuses the two.
+async fn keeps_request_bodies(transport: &BidiTransport, both: Result<()>) -> Result<bool> {
+  if !matches!(both, Err(FerriError::Protocol { .. })) {
+    return optional(both, "network bodies").map(|kept| kept.is_some());
+  }
+  let responses = transport
+    .send(&AddDataCollector {
+      data_types: &[DataType::Response],
+      max_encoded_data_size: COLLECTED_BYTES,
+      ..Default::default()
+    })
+    .await;
+  optional(responses, "network bodies").map(|_| false)
 }
 
 impl BidiSession {
@@ -131,22 +181,15 @@ impl BidiSession {
       }
     });
     if let Some(proxy) = proxy {
-      always_match["proxy"] = super::browser::bidi_proxy_capability(proxy);
+      always_match["proxy"] = serde_json::to_value(super::browser::bidi_proxy_capability(proxy))?;
     }
 
-    let result = transport
-      .send_command(
-        "session.new",
-        json!({ "capabilities": { "alwaysMatch": always_match } }),
-      )
+    let created = transport
+      .send(&session::New {
+        capabilities: &json!({ "alwaysMatch": always_match }),
+      })
       .await?;
-
-    let session_id = result
-      .get("sessionId")
-      .and_then(|v| v.as_str())
-      .unwrap_or("unknown")
-      .to_string();
-    let capabilities = result.get("capabilities").cloned().unwrap_or_else(|| json!({}));
+    let (session_id, capabilities) = (created.session_id, created.capabilities);
     Self::finish(transport, session_id, capabilities, None).await
   }
 
@@ -181,65 +224,35 @@ impl BidiSession {
       .and_then(|v| v.as_str())
       .unwrap_or("unknown")
       .to_string();
-    let kept_capabilities = capabilities.clone();
 
     debug!("BiDi session created: id={session_id}, browser={browser_name} {browser_version}");
 
-    let events = if browser_name.eq_ignore_ascii_case("safari") {
-      json!([
-        "browsingContext.contextCreated",
-        "browsingContext.contextDestroyed",
-        "browsingContext.domContentLoaded",
-        "browsingContext.fragmentNavigated",
-        "browsingContext.load",
-        "browsingContext.navigationAborted",
-        "browsingContext.navigationCommitted",
-        "browsingContext.navigationFailed",
-        "browsingContext.navigationStarted",
-        "browsingContext.userPromptClosed",
-        "browsingContext.userPromptOpened",
-        "browsingContext.downloadWillBegin",
-        "browsingContext.downloadEnd",
-        "log.entryAdded",
-        "script.realmCreated",
-        "script.realmDestroyed",
-        "script.message",
-        "network",
-        "input"
-      ])
+    let events: &[&str] = if browser_name.eq_ignore_ascii_case("safari") {
+      &SAFARI_EVENTS
     } else {
-      json!(["browsingContext", "network", "log", "script", "input"])
+      &MODULES
     };
-    let startup: [futures::future::BoxFuture<'_, Result<serde_json::Value>>; 4] = [
-      Box::pin(transport.send_command("session.subscribe", json!({"events": events}))),
-      Box::pin(transport.send_command(
-        "network.addDataCollector",
-        json!({"dataTypes": ["request", "response"], "maxEncodedDataSize": 20_000_000}),
-      )),
-      Box::pin(transport.send_command("network.addIntercept", json!({"phases": ["authRequired"]}))),
-      Box::pin(transport.send_command("browser.getUserContexts", json!({}))),
-    ];
-    let mut results = futures::future::join_all(startup).await.into_iter();
-    if let Some(sub_res) = results.next() {
-      sub_res?;
-    }
-    let request_data_collector = resolve_data_collector(&transport, results.next()).await?;
-    if let Some(auth_res) = results.next() {
-      match auth_res {
-        Ok(_) => {},
-        Err(FerriError::Unsupported(reason)) => tracing::debug!(%reason, "optional BiDi capability unavailable"),
-        Err(error) => return Err(error),
-      }
-    }
-    let user_contexts = match results.next() {
-      Some(Ok(_)) => true,
-      Some(Err(FerriError::Unsupported(reason))) => {
-        tracing::debug!(%reason, "BiDi user contexts unavailable; pages share the default context");
-        false
-      },
-      Some(Err(error)) => return Err(error),
-      None => false,
-    };
+    let (subscribed, collected, challenged, contexts) = futures::future::join4(
+      transport.send(&session::Subscribe {
+        events,
+        ..Default::default()
+      }),
+      transport.send(&AddDataCollector {
+        data_types: &[DataType::Request, DataType::Response],
+        max_encoded_data_size: COLLECTED_BYTES,
+        ..Default::default()
+      }),
+      transport.send(&AddIntercept {
+        phases: &[InterceptPhase::AuthRequired],
+        ..Default::default()
+      }),
+      transport.send(&browser::GetUserContexts {}),
+    )
+    .await;
+    subscribed?;
+    let request_data_collector = keeps_request_bodies(&transport, collected.map(|_| ())).await?;
+    optional(challenged, "HTTP authentication")?;
+    let user_contexts = optional(contexts, "user contexts")?.is_some();
 
     info!("BiDi session ready: {browser_name} {browser_version}");
     Ok(Self {
@@ -248,7 +261,7 @@ impl BidiSession {
       browser_name,
       browser_version,
       classic,
-      capabilities: kept_capabilities,
+      capabilities,
       user_contexts,
       unknown_commands: Arc::default(),
       browser_window: Arc::default(),
@@ -262,85 +275,87 @@ impl BidiSession {
   /// Fetch collected request body bytes via `network.getData({ dataType: "request" })`
   /// when the session's data collector supports request payloads.
   pub(crate) async fn get_request_body(&self, request_id: &str) -> Option<Vec<u8>> {
-    use base64::Engine as _;
     if !self.request_data_collector {
       return None;
     }
-    let resp = self
-      .transport
-      .send(&ferridriver_bidi_proto::network::GetData {
-        data_type: "request",
-        request: request_id,
-        collector: None,
-        disown: None,
+    self.body(request_id, DataType::Request).await.ok()
+  }
+
+  /// The body of a request or of its response, from what the session's
+  /// data collector kept.
+  pub(crate) async fn body(&self, request: &str, data_type: DataType) -> Result<Vec<u8>> {
+    use base64::Engine as _;
+    let kept = self
+      .send(&GetData {
+        data_type,
+        request,
+        ..Default::default()
       })
-      .await
-      .ok()?;
-    let value = resp.bytes.get("value").and_then(serde_json::Value::as_str)?;
-    match resp.bytes.get("type").and_then(serde_json::Value::as_str) {
-      Some("string") => Some(value.as_bytes().to_vec()),
-      Some("base64") => base64::engine::general_purpose::STANDARD.decode(value).ok(),
-      _ => None,
+      .await?;
+    match kept.bytes {
+      BytesValue::String(text) => Ok(text.value.into_bytes()),
+      BytesValue::Base64(bytes) => base64::engine::general_purpose::STANDARD
+        .decode(bytes.value)
+        .map_err(|error| FerriError::protocol(GetData::METHOD, format!("base64: {error}"))),
+      BytesValue::Unknown => Err(FerriError::protocol(GetData::METHOD, "bytes of an unknown kind")),
     }
   }
 
-  pub(crate) async fn send_command(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
-    if method == "input.performActions" && self.classic.is_some() {
-      return Box::pin(self.send_input(params)).await;
-    }
-    if matches!(method, "script.evaluate" | "script.callFunction") && params.pointer("/target/sandbox").is_some() {
-      return Box::pin(self.send_sandboxed(method, params)).await;
-    }
-    self.transport.send_command(method, params).await
+  pub(crate) async fn send<C: Command>(&self, command: &C) -> Result<C::Response> {
+    self.transport.send(command).await
+  }
+
+  pub(crate) async fn send_prepared<R: serde::de::DeserializeOwned>(&self, command: &Prepared) -> Result<R> {
+    self.transport.send_prepared(command).await
   }
 
   /// Input over `BiDi`, or over Classic on a browser without
   /// `input.performActions`.
-  async fn send_input(&self, params: serde_json::Value) -> Result<serde_json::Value> {
-    if let Some(result) = self.try_command("input.performActions", params.clone()).await? {
-      return Ok(result);
-    }
-    let context = params
-      .get("context")
-      .and_then(serde_json::Value::as_str)
-      .ok_or_else(|| FerriError::invalid_argument("context", "input requires a browsing context"))?;
-    Box::pin(self.classic_page(context)?.perform_actions(params)).await?;
-    Ok(json!({}))
-  }
-
-  /// Run a script in the sandbox its target names, or in the page's own
-  /// realm on a browser that has no sandboxes. A browser that refuses the
-  /// sandbox but runs the same script without it has none; that is
-  /// remembered, so later scripts go straight to the page realm.
-  async fn send_sandboxed(&self, method: &str, mut params: serde_json::Value) -> Result<serde_json::Value> {
-    let without_sandbox = |params: &mut serde_json::Value| {
-      if let Some(target) = params.get_mut("target").and_then(serde_json::Value::as_object_mut) {
-        target.remove("sandbox");
-      }
+  pub(crate) async fn perform_actions(&self, context: &str, actions: Vec<SourceActions>) -> Result<()> {
+    let command = PerformActions {
+      context,
+      actions: &actions,
     };
-    if !self.sandboxes.load(std::sync::atomic::Ordering::Acquire) {
-      without_sandbox(&mut params);
-      return self.transport.send_command(method, params).await;
+    if self.classic.is_none() {
+      return self.send(&command).await.map(|_| ());
     }
-    match self.transport.send_raw(method, params.clone()).await? {
-      Ok(result) => Ok(result),
-      Err(error) if error.error == "unsupported operation" => {
-        without_sandbox(&mut params);
-        let result = self.transport.send_command(method, params).await?;
-        tracing::debug!(%method, %error, "BiDi sandboxes unavailable; scripts run in the page realm");
-        self.sandboxes.store(false, std::sync::atomic::Ordering::Release);
-        Ok(result)
-      },
-      Err(error) => Err(error.into_error(method)),
+    if self.try_send(&command).await?.is_none() {
+      return Box::pin(self.classic_page(context)?.perform_actions(actions)).await;
     }
+    Ok(())
   }
 
-  /// Send `method`, answering `None` when the browser does not implement
-  /// it. The answer is remembered, so a caller with another way to do the
-  /// same thing pays the round trip once.
-  ///
-  /// # Errors
-  /// Returns every other error `method` fails with.
+  /// Run a script, and answer what it came to or throw what it threw. One
+  /// for a sandbox runs in the page's own realm on a browser that has no
+  /// sandboxes. A browser that refuses the sandbox but runs the same script
+  /// without it has none; that is remembered, so later scripts go straight
+  /// to the page realm.
+  pub(crate) fn run<'a, C: Script + 'a>(&'a self, script: C) -> futures::future::BoxFuture<'a, Result<RemoteValue>> {
+    Box::pin(self.run_script(script))
+  }
+
+  async fn run_script<C: Script>(&self, mut script: C) -> Result<RemoteValue> {
+    let came = if script.target().sandbox.is_none() {
+      self.send(&script).await?
+    } else if self.sandboxes.load(std::sync::atomic::Ordering::Acquire) {
+      match self.transport.send_raw(C::METHOD, &script).await? {
+        Ok(answer) => answer.read(C::METHOD)?,
+        Err(error) if error.error == "unsupported operation" => {
+          script.target().sandbox = None;
+          let came = self.send(&script).await?;
+          debug!(%error, "BiDi sandboxes unavailable; scripts run in the page realm");
+          self.sandboxes.store(false, std::sync::atomic::Ordering::Release);
+          came
+        },
+        Err(error) => return Err(error.into_error(C::METHOD)),
+      }
+    } else {
+      script.target().sandbox = None;
+      self.send(&script).await?
+    };
+    came.into_value().map_err(FerriError::evaluation)
+  }
+
   pub(crate) fn has_system_access(&self) -> bool {
     self.origin != Origin::Connected
   }
@@ -357,22 +372,19 @@ impl BidiSession {
       ));
     }
     let mut window = self.browser_window.lock().await;
-    let tree = match &*window {
-      Some(known) => return Ok(known.clone()),
-      None => {
-        self
-          .transport
-          .send_command(
-            "browsingContext.getTree",
-            serde_json::json!({ "moz:scope": "chrome", "maxDepth": 0 }),
-          )
-          .await?
-      },
-    };
-    let found = tree["contexts"][0]["context"]
-      .as_str()
-      .ok_or_else(|| FerriError::protocol("browsingContext.getTree", "Firefox shows no window"))?;
-    Ok(window.insert(found.to_owned()).clone())
+    if let Some(known) = &*window {
+      return Ok(known.clone());
+    }
+    let tree = self
+      .send(&browsing_context::GetTree {
+        max_depth: Some(0),
+        moz_scope: Some("chrome"),
+        ..Default::default()
+      })
+      .await?;
+    let found = tree.contexts.into_iter().next();
+    let found = found.ok_or_else(|| FerriError::protocol("browsingContext.getTree", "Firefox shows no window"))?;
+    Ok(window.insert(found.context).clone())
   }
 
   /// Ask for the window again next time: the one known is gone.
@@ -380,22 +392,28 @@ impl BidiSession {
     *self.browser_window.lock().await = None;
   }
 
-  pub(crate) async fn try_command(&self, method: &str, params: serde_json::Value) -> Result<Option<serde_json::Value>> {
-    if self.lacks(method) {
+  /// Send a command, answering `None` when the browser does not implement
+  /// it. The answer is remembered, so a caller with another way to do the
+  /// same thing pays the round trip once.
+  ///
+  /// # Errors
+  /// Returns every other error the command fails with.
+  pub(crate) async fn try_send<C: Command>(&self, command: &C) -> Result<Option<C::Response>> {
+    if self.lacks(C::METHOD) {
       return Ok(None);
     }
-    match self.transport.send_raw(method, params).await? {
-      Ok(result) => Ok(Some(result)),
+    match self.transport.send_raw(C::METHOD, command).await? {
+      Ok(answer) => answer.read(C::METHOD).map(Some),
       Err(error) if error.error == "unknown command" => {
-        tracing::debug!(%method, %error, "BiDi command unavailable; using the fallback");
+        debug!(method = C::METHOD, %error, "BiDi command unavailable; using the fallback");
         self
           .unknown_commands
           .lock()
           .unwrap_or_else(std::sync::PoisonError::into_inner)
-          .insert(method.to_owned());
+          .insert(C::METHOD);
         Ok(None)
       },
-      Err(error) => Err(error.into_error(method)),
+      Err(error) => Err(error.into_error(C::METHOD)),
     }
   }
 
