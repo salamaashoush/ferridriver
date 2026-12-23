@@ -57,6 +57,7 @@ pub mod logging;
 pub mod mocks;
 pub mod model;
 pub mod reporter;
+pub mod retries;
 pub mod runner;
 pub mod server;
 pub mod shard;

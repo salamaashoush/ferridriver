@@ -78,7 +78,7 @@ fn project_summary(root_dir: &Path, project: &ProjectInfo<'_>) -> Value {
     "snapshotDir": relative(root_dir, config.snapshot_dir.as_deref().unwrap_or("__snapshots__")),
     "outputDir": relative(root_dir, &config.output_dir.display().to_string()),
     "repeatEach": config.repeat_each,
-    "retries": config.retries,
+    "retries": config.retries.most(),
     "testDir": relative(root_dir, config.test_dir.as_deref().unwrap_or(".")),
     "testIgnore": [],
     "testMatch": [],

@@ -325,7 +325,7 @@ impl Driver {
 
     // A UI run is one attempt: Playwright forces both
     // (`testRunner.ts::_innerRunTests`) because re-running is a click.
-    config.retries = 0;
+    config.retries = crate::config::Retries::default();
     config.repeat_each = 1;
 
     apply_run_options(&mut config, &mut overrides, request)?;

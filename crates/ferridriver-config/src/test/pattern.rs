@@ -27,7 +27,8 @@ pub struct RegExpPattern {
 impl RegExpPattern {
   /// The expression in this runner's own syntax, its flags inline. `g` and `y` say where a
   /// search resumes and `u` how the source is read, none of which changes whether it matches.
-  fn inline(&self) -> String {
+  #[must_use]
+  pub fn inline(&self) -> String {
     let flags: String = self.flags.chars().filter(|flag| "ims".contains(*flag)).collect();
     if flags.is_empty() {
       self.source.clone()

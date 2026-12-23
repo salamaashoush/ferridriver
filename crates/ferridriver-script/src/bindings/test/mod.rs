@@ -347,7 +347,7 @@ test.describe('group', () => {
 
     assert_eq!(collected.file_configure.len(), 1);
     assert_eq!(collected.file_configure[0].mode.as_deref(), Some("default"));
-    assert_eq!(collected.file_configure[0].retries, Some(3));
+    assert_eq!(collected.file_configure[0].retries, Some(3.into()));
     assert_eq!(collected.file_configure[0].timeout_ms, Some(9000));
     assert!(
       collected
@@ -359,7 +359,7 @@ test.describe('group', () => {
     assert_eq!(collected.suites.len(), 1);
     let suite = &collected.suites[0];
     assert_eq!(suite.mode.as_deref(), Some("default"));
-    assert_eq!(suite.retries, Some(2));
+    assert_eq!(suite.retries, Some(2.into()));
     assert_eq!(suite.timeout_ms, Some(4500));
     assert!(
       suite

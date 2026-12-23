@@ -404,7 +404,7 @@ pub fn full_project(config: &TestConfig, project: Option<&ProjectConfig>) -> ser
       serde_json::json!({
         "outputDir": config.output_dir,
         "repeatEach": config.repeat_each,
-        "retries": config.retries,
+        "retries": config.retries.most(),
         "metadata": config.metadata,
         "id": config.name.clone().unwrap_or_default(),
         "name": config.name.clone().unwrap_or_default(),
@@ -419,7 +419,7 @@ pub fn full_project(config: &TestConfig, project: Option<&ProjectConfig>) -> ser
       serde_json::json!({
         "outputDir": project.output_dir.clone().unwrap_or_else(|| config.output_dir.display().to_string()),
         "repeatEach": project.repeat_each.unwrap_or(config.repeat_each),
-        "retries": project.retries.unwrap_or(config.retries),
+        "retries": project.retries.as_ref().unwrap_or(&config.retries).most(),
         "metadata": serde_json::json!({ "project": project.name }),
         "id": project.name,
         "name": project.name,
@@ -596,7 +596,7 @@ pub fn case(root: &Path, project_name: &str, test: &crate::model::TestCase) -> C
     },
     expected_status: base::expected_status_str(test.expected_status).to_string(),
     timeout: test.timeout.map_or_default(ms),
-    retries: test.retries.unwrap_or_default(),
+    retries: test.retries.as_ref().map_or(0, crate::config::Retries::most),
     repeat_each_index: test.id.repeat_each_index,
     tags: tags(&test.annotations),
     annotations: annotations(&test.annotations),

@@ -12,7 +12,7 @@ use super::registry::{
   CollectedAnnotation, CollectedSuiteMode, FileAnnotationReg, FileConfigureReg, FileUseReg, SuiteReg, TestHookReg,
   append_fixture, capture_location, current_bridge, destructured_keys, fixture_set_of, interpolate_title,
   lock_annotations, modifier_annotation, modifier_call, parse_details, parse_fixture_entry, parse_registration,
-  push_test, test_type_key, with_test_registry,
+  push_test, retries_from_js, test_type_key, with_test_registry,
 };
 use super::step::make_step_fn;
 
@@ -475,10 +475,7 @@ pub(super) fn make_describe_configure_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Resul
         }),
         Err(_) => None,
       };
-      let retries = opts
-        .get::<_, f64>("retries")
-        .ok()
-        .map(crate::bindings::convert::f64_to_u32);
+      let retries = retries_from_js(&ctx, &opts)?;
       let timeout_ms = opts
         .get::<_, f64>("timeout")
         .ok()

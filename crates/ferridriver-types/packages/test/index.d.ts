@@ -16,11 +16,17 @@ export interface TestDetailsAnnotation {
   description?: string;
 }
 
+/** Retries given to a failed test whose errors match `condition`, or to any failed test without one. */
+export interface RetryRule {
+  count: number;
+  condition?: RegExp;
+}
+
 export interface TestDetails {
   tag?: string | string[];
   annotation?: TestDetailsAnnotation | TestDetailsAnnotation[];
   timeout?: number;
-  retries?: number;
+  retries?: number | RetryRule[];
   /** Named locks: tests sharing one never run at the same time. */
   lock?: string | string[];
 }
@@ -178,7 +184,7 @@ export interface DescribeFunction {
   only(title: string, body: () => void): void;
   only(title: string, details: TestDetails, body: () => void): void;
   each<Row>(rows: Row[]): (titleTemplate: string, body: (row: Row) => void) => void;
-  configure(options: { mode?: 'serial' | 'parallel' | 'default'; retries?: number; timeout?: number; lock?: string | string[] }): void;
+  configure(options: { mode?: 'serial' | 'parallel' | 'default'; retries?: number | RetryRule[]; timeout?: number; lock?: string | string[] }): void;
 }
 
 export type FixtureScope = 'test' | 'worker';
@@ -429,8 +435,8 @@ export interface FerridriverTestConfig {
   repeatEach?: unknown;
   reportSlowTests?: unknown;
   reporter?: unknown;
-  retries?: unknown;
-  retryStrategy?: 'immediate' | 'isolated';
+  retries?: number | RetryRule[];
+  retryStrategy?: 'immediate' | 'deferred' | 'isolated';
   screenshot?: unknown;
   screenshotOnFailure?: unknown;
   scriptMatch?: unknown;

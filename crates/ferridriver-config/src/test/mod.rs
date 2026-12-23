@@ -13,6 +13,7 @@ mod expect;
 mod media;
 mod pattern;
 mod project;
+mod retries;
 #[cfg(test)]
 mod tests;
 
@@ -25,6 +26,7 @@ pub use media::*;
 pub use pattern::{FilePattern, RegExpPattern};
 use pattern::{file_patterns, title_pattern};
 pub use project::*;
+pub use retries::{Retries, RetryRule};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -307,7 +309,7 @@ pub struct TestConfig {
   /// ([`Self::worker_count`]).
   #[serde(deserialize_with = "deserialize_optional_workers")]
   pub workers: Option<u32>,
-  pub retries: u32,
+  pub retries: Retries,
   #[serde(default)]
   pub retry_strategy: RetryStrategy,
   #[serde(deserialize_with = "one_or_many_reporters")]
@@ -496,7 +498,7 @@ impl Default for TestConfig {
       expect: ExpectConfig::default(),
       config_dir: None,
       workers: None,
-      retries: 0,
+      retries: Retries::default(),
       retry_strategy: RetryStrategy::default(),
       reporter: vec![ReporterConfig {
         name: "terminal".into(),
@@ -715,8 +717,8 @@ impl TestConfig {
       merged.workers = Some(merged.worker_count().min(workers));
     }
 
-    if let Some(retries) = project.retries {
-      merged.retries = retries;
+    if let Some(retries) = &project.retries {
+      merged.retries.clone_from(retries);
     }
     if let Some(timeout) = project.timeout {
       merged.timeout = timeout;

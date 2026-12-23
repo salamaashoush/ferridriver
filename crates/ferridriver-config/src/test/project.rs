@@ -4,6 +4,7 @@ use super::MocksConfig;
 use super::browser_opts::{BrowserConfig, ContextConfig, optional_patterns};
 use super::expect::{ExpectConfig, deserialize_optional_workers};
 use super::pattern::{FilePattern, optional_file_patterns, title_pattern};
+use super::retries::Retries;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -116,6 +117,8 @@ pub enum RetryStrategy {
   /// As soon as a worker is free.
   #[default]
   Immediate,
+  /// After every test that has not run yet, on as many workers as the run has.
+  Deferred,
   /// After everything else has run, one at a time, so a retry shares the
   /// machine with nothing.
   Isolated,
@@ -195,7 +198,7 @@ pub struct ProjectConfig {
   pub use_options: Option<ContextConfig>,
   pub output_dir: Option<String>,
   pub snapshot_dir: Option<String>,
-  pub retries: Option<u32>,
+  pub retries: Option<Retries>,
   pub timeout: Option<u64>,
   pub repeat_each: Option<u32>,
   pub fully_parallel: Option<bool>,

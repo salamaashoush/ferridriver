@@ -1123,7 +1123,7 @@ impl TestRunner {
       heal_hook: self.heal_hook.clone(),
     };
     let mut worker_handles: Vec<_> = roster
-      .enlist(&dispatcher.receiver())
+      .enlist(&dispatcher.queue())
       .into_iter()
       .map(|place| spawner.spawn(place))
       .collect();
@@ -1556,10 +1556,14 @@ impl TestRunner {
       .unwrap_or_else(|| crate::dispatcher::WorkerRoster::new(num_workers as usize, num_workers as usize));
     roster.begin(num_workers as usize);
     for unit in units {
-      roster.enqueue(timings.expected(unit.tests(), &project), || match unit {
-        crate::dispatcher::WorkItem::Single(assignment) => dispatcher.enqueue_single(*assignment),
-        crate::dispatcher::WorkItem::Serial(batch) => dispatcher.enqueue_serial(batch),
-      });
+      roster.enqueue(
+        timings.expected(unit.tests(), &project),
+        crate::dispatcher::Turn::Last,
+        || match unit {
+          crate::dispatcher::WorkItem::Single(assignment) => dispatcher.enqueue_single(*assignment),
+          crate::dispatcher::WorkItem::Serial(batch) => dispatcher.enqueue_serial(batch),
+        },
+      );
     }
     slots.started(&roster);
     (slots, roster)
@@ -1634,7 +1638,11 @@ impl TestRunner {
     // either finished or joined it, then they run one at a time.
     let isolated = self.config.retry_strategy == crate::config::RetryStrategy::Isolated;
     let mut waiting_retries: std::collections::VecDeque<WorkerTestResult> = std::collections::VecDeque::new();
-    let retry = |result: WorkerTestResult| requeue(dispatcher, roster, timings, project, result);
+    let turn = match self.config.retry_strategy {
+      crate::config::RetryStrategy::Immediate => crate::dispatcher::Turn::Next,
+      crate::config::RetryStrategy::Deferred | crate::config::RetryStrategy::Isolated => crate::dispatcher::Turn::Last,
+    };
+    let retry = |result: WorkerTestResult| requeue(dispatcher, roster, timings, project, turn, result);
 
     let mut stop_requested = false;
     loop {
@@ -1712,7 +1720,7 @@ impl TestRunner {
       if !dispatcher.is_stopped() {
         worker_handles.extend(
           roster
-            .enlist(&dispatcher.receiver())
+            .enlist(&dispatcher.queue())
             .into_iter()
             .map(|place| spawner.spawn(place)),
         );
@@ -1772,21 +1780,23 @@ fn requeue(
   roster: &crate::dispatcher::WorkerRoster,
   timings: &crate::timings::Timings,
   project: &str,
+  turn: crate::dispatcher::Turn,
   result: WorkerTestResult,
 ) {
   let expected = timings.expected(
     std::iter::once(&result.test).chain(result.serial_tail.iter().map(|tail| &tail.test)),
     project,
   );
-  roster.enqueue(expected, || {
-    dispatcher.retry_shared(crate::dispatcher::Retry {
+  roster.enqueue(expected, turn, || {
+    let retry = crate::dispatcher::Retry {
       test: result.test,
       attempt: result.outcome.attempt + 1,
       suite_key: result.suite_key,
       hooks: result.hooks,
       suite_mode: result.suite_mode,
       serial_tail: result.serial_tail,
-    });
+    };
+    dispatcher.retry_shared(retry, turn);
   });
 }
 
@@ -2001,7 +2011,7 @@ impl WorkerSpawner {
     let worker_ids = Arc::clone(&self.worker_ids);
     let project_worker_seq = Arc::clone(&self.project_worker_seq);
     let workers_per_browser = self.workers_per_browser;
-    let rx = self.dispatcher.receiver();
+    let queue = self.dispatcher.queue();
     let tx = self.result_tx.clone();
     let global_pool = Arc::clone(&self.global_pool);
     let shared = self.shared_browser.clone();
@@ -2052,7 +2062,7 @@ impl WorkerSpawner {
         let exit = Box::pin(worker.run(
           browser_handle,
           custom_pool,
-          rx.clone(),
+          queue.clone(),
           &place,
           tx.clone(),
           Arc::clone(&stop_flag),

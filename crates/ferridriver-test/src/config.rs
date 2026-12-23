@@ -9,10 +9,11 @@
 pub use ferridriver_config::test::{
   BddIsolation, BrowserConfig, CliOverrides, ColorSchemeSetting, ContextConfig, DEFAULT_EXPECT_TIMEOUT_MS,
   ExpectConfig, FilePattern, GeolocationConfig, GracefulShutdown, HttpCredentialsConfig, MockNotFoundConfig,
-  MocksConfig, ProjectConfig, ProxyConfig, RegExpPattern, ReportSlowTestsConfig, ReporterConfig, RetryStrategy,
-  ScreenshotMode, ScreenshotOption, ShardArg, StringOrList, TestConfig, TestLocation, ToHaveScreenshotConfig,
-  ToMatchAriaSnapshotConfig, ToMatchSnapshotConfig, ToPassConfig, TraceMode, TraceOption, UpdateSnapshotsMode,
-  VideoConfig, VideoMode, VideoOption, ViewportConfig, ViewportOverride, WebServerConfig, expand_device_keys,
+  MocksConfig, ProjectConfig, ProxyConfig, RegExpPattern, ReportSlowTestsConfig, ReporterConfig, Retries, RetryRule,
+  RetryStrategy, ScreenshotMode, ScreenshotOption, ShardArg, StringOrList, TestConfig, TestLocation,
+  ToHaveScreenshotConfig, ToMatchAriaSnapshotConfig, ToMatchSnapshotConfig, ToPassConfig, TraceMode, TraceOption,
+  UpdateSnapshotsMode, VideoConfig, VideoMode, VideoOption, ViewportConfig, ViewportOverride, WebServerConfig,
+  expand_device_keys,
 };
 
 use std::path::Path;
@@ -755,6 +756,10 @@ pub fn resolve_config_from(mut config: TestConfig, overrides: &CliOverrides) -> 
   config.browser.normalize();
   config.apply_use_options();
 
+  for retries in std::iter::once(&config.retries).chain(config.projects.iter().filter_map(|p| p.retries.as_ref())) {
+    crate::retries::check(retries).map_err(|error| ferridriver::FerriError::invalid_argument("retries", error))?;
+  }
+
   Ok(config)
 }
 
@@ -788,7 +793,7 @@ fn apply_early_env(config: &mut TestConfig) {
   if let Ok(r) = std::env::var("FERRIDRIVER_RETRIES")
     && let Ok(v) = r.parse()
   {
-    config.retries = v;
+    config.retries = Retries::Count(v);
   }
   if let Ok(t) = std::env::var("FERRIDRIVER_TIMEOUT")
     && let Ok(v) = t.parse()
@@ -913,7 +918,7 @@ fn apply_run_overrides(config: &mut TestConfig, overrides: &CliOverrides) -> fer
     config.timeout = t;
   }
   if let Some(r) = overrides.retries {
-    config.retries = r;
+    config.retries = Retries::Count(r);
   }
   if let Some(dir) = &overrides.output_dir {
     config.output_dir = PathBuf::from(dir);

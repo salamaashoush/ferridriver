@@ -26,7 +26,7 @@ struct SuiteChain {
   mode: Option<SuiteMode>,
   annotations: Vec<CollectedAnnotation>,
   use_options: Option<serde_json::Value>,
-  retries: Option<u32>,
+  retries: Option<ferridriver_test::config::Retries>,
   timeout_ms: Option<u64>,
 }
 
@@ -195,7 +195,7 @@ fn chain_for(collected: &CollectedTests, suite: Option<usize>) -> SuiteChain {
       merge_bag(&mut chain.use_options, bag);
     }
     if s.retries.is_some() {
-      chain.retries = s.retries;
+      chain.retries.clone_from(&s.retries);
     }
     if s.timeout_ms.is_some() {
       chain.timeout_ms = s.timeout_ms;
@@ -322,7 +322,7 @@ fn modifiers_for(
 struct FileScope {
   use_options: Option<serde_json::Value>,
   mode: Option<SuiteMode>,
-  retries: Option<u32>,
+  retries: Option<ferridriver_test::config::Retries>,
   timeout_ms: Option<u64>,
   /// `test.skip(true, 'reason')` written at file scope. Applies to
   /// every test in the file, whatever the declaration order — the same
@@ -370,7 +370,7 @@ fn file_scope(collected: &CollectedTests, bundle: &CompiledBundle, cwd: &Path, f
         });
       }
       if c.retries.is_some() {
-        out.retries = c.retries;
+        out.retries.clone_from(&c.retries);
       }
       if c.timeout_ms.is_some() {
         out.timeout_ms = c.timeout_ms;
@@ -648,7 +648,7 @@ struct TestMeta {
   /// config, which is not always the one discovery was done under (a UI
   /// run sends its own `timeout`).
   timeout_ms: Option<u64>,
-  retries: Option<u32>,
+  retries: Option<ferridriver_test::config::Retries>,
 }
 
 /// `@word` tokens in a title are tags, the way `{ tag: [...] }` is
@@ -712,7 +712,12 @@ fn resolve_meta(cx: &PlanCx<'_>, chain: &SuiteChain, fscope: &FileScope, test_id
     expected_status,
     use_bag,
     timeout_ms: test.timeout_ms.or(chain.timeout_ms).or(fscope.timeout_ms),
-    retries: test.retries.or(chain.retries).or(fscope.retries),
+    retries: test
+      .retries
+      .as_ref()
+      .or(chain.retries.as_ref())
+      .or(fscope.retries.as_ref())
+      .cloned(),
   }
 }
 

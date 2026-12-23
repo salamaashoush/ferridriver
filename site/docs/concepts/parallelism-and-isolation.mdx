@@ -232,6 +232,23 @@ ferridriver test --retries 2
 cargo test --test e2e -- --retries 2
 ```
 
+### Conditional retries
+
+`retries` also takes a list of rules. A rule applies when its `condition` matches one of the failed attempt's error messages, a rule without a condition always applies, and the largest `count` wins:
+
+```ts title="ferridriver.config.ts"
+export default {
+  retries: [
+    { count: 1 },
+    { count: 3, condition: /Target crashed|browser connection is closed/ },
+  ],
+};
+```
+
+In TOML, write the expression as `{ count = 3, condition = { regExp = "Target crashed", flags = "i" } }`. `test.describe.configure({ retries })` and `[[test.projects]]` accept the same rules. Lookaheads and backreferences are refused.
+
+`retryStrategy` decides when a retry runs: `"immediate"` (default) puts it ahead of the tests still queued, `"deferred"` after them, and `"isolated"` after everything else, one at a time.
+
 ## Practical guidance
 
 - **Start at `workers = 4`.** On most laptops and CI runners, four workers strike the best balance before memory and I/O contention climb.

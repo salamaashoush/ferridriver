@@ -16,7 +16,7 @@ pub struct CollectedTest {
   pub suite: Option<usize>,
   pub annotations: Vec<CollectedAnnotation>,
   pub timeout_ms: Option<u64>,
-  pub retries: Option<u32>,
+  pub retries: Option<ferridriver_test::config::Retries>,
   pub requested: Option<Vec<String>>,
   pub fixture_set: usize,
   pub has_each_arg: bool,
@@ -34,7 +34,7 @@ pub struct CollectedSuite {
   pub mode: Option<String>,
   pub annotations: Vec<CollectedAnnotation>,
   pub use_options: Option<serde_json::Value>,
-  pub retries: Option<u32>,
+  pub retries: Option<ferridriver_test::config::Retries>,
   pub timeout_ms: Option<u64>,
   pub file: String,
   pub line: u32,
@@ -98,7 +98,7 @@ pub struct CollectedFileUse {
 pub struct CollectedFileConfigure {
   /// `serial` | `parallel`
   pub mode: Option<String>,
-  pub retries: Option<u32>,
+  pub retries: Option<ferridriver_test::config::Retries>,
   pub timeout_ms: Option<u64>,
   pub file: String,
   pub line: u32,
@@ -175,7 +175,7 @@ pub async fn collect_tests(vm: &ferrijs::VmHandle) -> Result<CollectedTests, Scr
           suite: t.suite,
           annotations: t.annotations.clone(),
           timeout_ms: t.timeout_ms,
-          retries: t.retries,
+          retries: t.retries.clone(),
           requested: t.requested.clone(),
           fixture_set: t.fixture_set,
           has_each_arg: t.each_arg.is_some(),
@@ -193,7 +193,7 @@ pub async fn collect_tests(vm: &ferrijs::VmHandle) -> Result<CollectedTests, Scr
           mode: mode_str(s.mode),
           annotations: s.annotations.clone(),
           use_options: s.use_options.clone(),
-          retries: s.retries,
+          retries: s.retries.clone(),
           timeout_ms: s.timeout_ms,
           file: s.file.clone(),
           line: s.line,
@@ -252,7 +252,7 @@ pub async fn collect_tests(vm: &ferrijs::VmHandle) -> Result<CollectedTests, Scr
         .iter()
         .map(|c| CollectedFileConfigure {
           mode: mode_str(c.mode),
-          retries: c.retries,
+          retries: c.retries.clone(),
           timeout_ms: c.timeout_ms,
           file: c.file.clone(),
           line: c.line,

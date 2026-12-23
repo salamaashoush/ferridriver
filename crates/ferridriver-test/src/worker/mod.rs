@@ -327,7 +327,7 @@ impl Worker {
     errors
   }
 
-  /// Run work items from `rx` until it closes or `stop_flag` is set, then
+  /// Run work items from `queue` until it is empty or `stop_flag` is set, then
   /// tear down every fixture pool and close the browser. Returns the item
   /// of the next `repeatEach` repetition, which this worker stopped at
   /// rather than run.
@@ -340,7 +340,7 @@ impl Worker {
     &self,
     browser_handle: Arc<crate::runner::BrowserHandle>,
     custom_fixture_pool: FixturePool,
-    rx: async_channel::Receiver<WorkItem>,
+    queue: crate::dispatcher::WorkQueue,
     place: &crate::dispatcher::RosterPlace,
     result_tx: mpsc::Sender<WorkerTestResult>,
     stop_flag: Arc<std::sync::atomic::AtomicBool>,
@@ -360,7 +360,7 @@ impl Worker {
     let mut restart = false;
     while let Some(item) = match pending.take() {
       Some(item) => Some(item),
-      None => place.next_or_leave(&rx),
+      None => place.next_or_leave(&queue),
     } {
       // `--max-failures` / `-x` flips this flag; drop any items that were
       // already buffered in the channel rather than processing them.
@@ -377,7 +377,9 @@ impl Worker {
       let _held = crate::locks::acquire(locks.iter().map(String::as_str)).await;
       match item {
         WorkItem::Single(assignment) => {
-          self.pool.set_remaining_work(rx.len() + usize::from(pending.is_some()));
+          self
+            .pool
+            .set_remaining_work(queue.len() + usize::from(pending.is_some()));
           let result = ferridriver_expect::with_expect_config(
             self.expect_config(),
             Box::pin(self.run_single(&browser_handle, &custom_fixture_pool, &mut active_suites, *assignment)),
@@ -390,7 +392,7 @@ impl Worker {
         },
         WorkItem::Serial(batch) => {
           let results =
-            Box::pin(self.run_serial_batch(&browser_handle, &custom_fixture_pool, &mut active_suites, batch, &rx))
+            Box::pin(self.run_serial_batch(&browser_handle, &custom_fixture_pool, &mut active_suites, batch, &queue))
               .await;
           for result in results {
             if result_tx.send(result).await.is_err() {
@@ -519,14 +521,14 @@ impl Worker {
     custom_pool: &FixturePool,
     active_suites: &mut FxHashMap<String, SuiteState>,
     batch: SerialBatch,
-    rx: &async_channel::Receiver<WorkItem>,
+    queue: &crate::dispatcher::WorkQueue,
   ) -> Vec<WorkerTestResult> {
     let mut results = Vec::with_capacity(batch.assignments.len());
     let mut serial_failed = false;
 
     let mut assignments = batch.assignments.into_iter();
     while let Some(assignment) = assignments.next() {
-      self.pool.set_remaining_work(rx.len() + assignments.len());
+      self.pool.set_remaining_work(queue.len() + assignments.len());
       if serial_failed {
         // Skip remaining tests in the serial suite.
         let test = &assignment.test;
@@ -535,7 +537,7 @@ impl Worker {
           status: TestStatus::Skipped,
           duration: Duration::ZERO,
           attempt: assignment.attempt,
-          max_attempts: test.retries.unwrap_or(self.config.retries) + 1,
+          max_attempts: self.retries_of(test).most() + 1,
           error: Some(TestFailure {
             message: "skipped due to previous failure in serial suite".into(),
             stack: None,
@@ -622,7 +624,7 @@ impl Worker {
     let test = &assignment.test;
     tracing::Span::current().record("test", test.id.full_name().as_str());
     let attempt = assignment.attempt;
-    let max_attempts = test.retries.unwrap_or(self.config.retries) + 1;
+    let max_attempts = self.retries_of(test).most() + 1;
 
     tracing::debug!(
       target: "ferridriver::worker",
@@ -979,7 +981,7 @@ impl Worker {
       Ok(setup) => setup,
       Err(e) => {
         return self
-          .handle_setup_failure(&run, test, attempt, max_attempts, timeout, start, started_at, &e)
+          .handle_setup_failure(&run, test, attempt, timeout, start, started_at, &e)
           .await;
       },
     };
@@ -1071,16 +1073,11 @@ impl Worker {
 
   /// Tear down any partially initialized test-scoped fixtures and browser
   /// context when attempt setup fails (e.g. video page creation fails).
-  #[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper extracted from run_attempt to keep attempt flow concise"
-  )]
   async fn handle_setup_failure(
     &self,
     run: &AttemptRun,
     test: &crate::model::TestCase,
     attempt: u32,
-    max_attempts: u32,
     timeout: Duration,
     start: Instant,
     started_at: SystemTime,
@@ -1122,6 +1119,7 @@ impl Worker {
       teardown_stuck.map(|phase| after.exceeded_while(phase)),
       true,
     );
+    let max_attempts = self.attempts_after(test, attempt, &errors);
     let outcome = TestOutcome {
       test_id: test.id.clone(),
       status,
@@ -1563,6 +1561,9 @@ impl Worker {
     // error read it, and `error` stays the first for the ones that show one.
     let mut errors = collect_attempt_errors(error.as_ref(), test_info.drain_errors(), soft_errors);
     let (status, error) = apply_teardown_outcomes(status, error, &mut errors, teardown_errors, teardown_timeout);
+    let unexpected =
+      crate::model::outcome_kind(&[status], expected_status) == crate::model::TestOutcomeKind::Unexpected;
+    let max_attempts = self.attempts_after(test, attempt, &errors);
     let outcome = TestOutcome {
       test_id: test_id.clone(),
       status,
@@ -1583,11 +1584,19 @@ impl Worker {
       ..self.outcome_base(test, started_at)
     };
 
-    let should_retry = crate::model::outcome_kind(&[outcome.status], outcome.expected_status)
-      == crate::model::TestOutcomeKind::Unexpected
-      && attempt < max_attempts
-      && !test_info.non_retriable.load(std::sync::atomic::Ordering::Relaxed);
+    let should_retry =
+      unexpected && attempt < max_attempts && !test_info.non_retriable.load(std::sync::atomic::Ordering::Relaxed);
     (outcome, should_retry)
+  }
+
+  fn retries_of<'a>(&'a self, test: &'a crate::model::TestCase) -> &'a crate::config::Retries {
+    test.retries.as_ref().unwrap_or(&self.config.retries)
+  }
+
+  /// How many attempts `test` gets now that `attempt` ended with `errors`.
+  fn attempts_after(&self, test: &crate::model::TestCase, attempt: u32, errors: &[TestFailure]) -> u32 {
+    let messages: Vec<&str> = errors.iter().map(|error| error.message.as_str()).collect();
+    (crate::retries::granted(self.retries_of(test), &messages) + 1).max(attempt)
   }
 
   /// The expectation the attempt is judged against: the declared one, a

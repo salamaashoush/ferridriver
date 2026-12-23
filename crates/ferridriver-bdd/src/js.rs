@@ -993,7 +993,8 @@ impl JsBddSession {
   /// run `Before` hooks, the steps, then `After` hooks.
   pub async fn run_scenario(&self, scenario: &ScenarioExecution, world: &mut BrowserWorld) -> JsScenarioResult {
     let matches = self.match_steps(scenario);
-    let (result, _attachments) = Box::pin(self.run_scenario_matched(scenario, world, matches, None, 0)).await;
+    let retries = ferridriver_test::config::Retries::default();
+    let (result, _attachments) = Box::pin(self.run_scenario_matched(scenario, world, matches, None, &retries)).await;
     result
   }
 
@@ -1003,7 +1004,7 @@ impl JsBddSession {
     world: &mut BrowserWorld,
     matches: Vec<Result<StepMatch<'_>, MatchError>>,
     cached_config_use: Option<&serde_json::Value>,
-    max_retries: u32,
+    retries: &ferridriver_test::config::Retries,
   ) -> (JsScenarioResult, Vec<ScriptAttachment>) {
     let vm = self.session.vm_handle();
     let scenario_started = Instant::now();
@@ -1071,7 +1072,7 @@ impl JsBddSession {
         failed,
         skipped,
         scenario_started.elapsed(),
-        max_retries,
+        retries,
         &mut steps,
       )
       .await;
@@ -1233,7 +1234,7 @@ impl JsBddSession {
     failed: bool,
     skipped: bool,
     elapsed: Duration,
-    max_retries: u32,
+    retries: &ferridriver_test::config::Retries,
     steps: &mut Vec<JsStepResult>,
   ) -> (bool, Vec<ScriptAttachment>) {
     let mut teardown_failed = false;
@@ -1241,7 +1242,14 @@ impl JsBddSession {
     // After hooks always run (cleanup), even on failure. Pass the
     // scenario result so `After(s => { if (s.result.status === 'FAILED')
     // ... })` works (the screenshot-on-failure idiom).
-    let will_be_retried = failed && test_info.retry < max_retries;
+    let failures: Vec<&str> = steps
+      .iter()
+      .filter_map(|step| match &step.status {
+        JsStepStatus::Failed(message) | JsStepStatus::Undefined(message) => Some(message.as_str()),
+        _ => None,
+      })
+      .collect();
+    let will_be_retried = failed && test_info.retry < ferridriver_test::retries::granted(retries, &failures);
     let duration_ns = u64::try_from(elapsed.as_nanos()).ok();
     let after_outcome = self
       .run_hooks(HookKind::After, Some(&scenario.tags), Some(test_info), || {
@@ -1968,7 +1976,7 @@ struct JsPlanContext {
   setup: Arc<BddSessionSetup>,
   cached_config_use: Option<Arc<serde_json::Value>>,
   browser_config: Arc<ferridriver_test::config::BrowserConfig>,
-  default_retries: u32,
+  default_retries: ferridriver_test::config::Retries,
   strict: bool,
 }
 
@@ -1996,7 +2004,7 @@ fn build_js_test_case(
   let use_options = crate::translate::scenario_use_options(&scenario);
   let retries = crate::translate::scenario_retries(&scenario);
   let timeout = crate::translate::scenario_timeout(&scenario);
-  let effective_max_retries = retries.unwrap_or(ctx.default_retries);
+  let effective_retries = retries.map_or_else(|| ctx.default_retries.clone(), ferridriver_test::config::Retries::from);
   let metadata = serde_json::to_value(&scenario.source).ok();
   let fixture_requests = js_fixture_requests(&scenario, probe);
   let scenario = Arc::new(scenario);
@@ -2010,6 +2018,7 @@ fn build_js_test_case(
   let setup = Arc::clone(&ctx.setup);
 
   let test_fn: TestFn = Arc::new(move |pool: FixturePool| {
+    let effective_retries = effective_retries.clone();
     let scenario = Arc::clone(&scenario);
     let scenario_key = Arc::clone(&scenario_key);
     let bundle = Arc::clone(&bundle);
@@ -2060,7 +2069,7 @@ fn build_js_test_case(
             &mut world,
             matches,
             cached_config_use.as_deref(),
-            effective_max_retries,
+            &effective_retries,
           ))
           .await;
           forward_attachments(&test_info, attachments).await;
@@ -2084,7 +2093,7 @@ fn build_js_test_case(
     fixture_requests,
     annotations,
     timeout,
-    retries,
+    retries: retries.map(Into::into),
     expected_status: ExpectedStatus::Pass,
     use_options,
   }
@@ -2145,7 +2154,7 @@ pub fn translate_features_js_with_probe(
     }),
     cached_config_use: serde_json::to_value(&config.browser.use_options).ok().map(Arc::new),
     browser_config: Arc::new(config.browser.clone()),
-    default_retries: config.retries,
+    default_retries: config.retries.clone(),
     strict: config.strict,
   };
 
@@ -2405,7 +2414,7 @@ Feature: Wiring
     assert_eq!(plan.suites.len(), 1);
     assert_eq!(plan.suites[0].mode, ferridriver_test::model::SuiteMode::Serial);
     let data_tc = plan.suites[0].tests.iter().find(|t| t.id.name == "Data only").unwrap();
-    assert_eq!(data_tc.retries, Some(2));
+    assert_eq!(data_tc.retries, Some(2.into()));
     assert_eq!(data_tc.timeout, Some(Duration::from_secs(45)));
     assert!(!data_tc.fixture_requests.iter().any(|f| f == "browser"));
     assert!(!data_tc.fixture_requests.iter().any(|f| f == "page"));

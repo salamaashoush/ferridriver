@@ -44,7 +44,7 @@ pub struct TestCase {
   /// Per-test timeout override.
   pub timeout: Option<Duration>,
   /// Per-test retry override.
-  pub retries: Option<u32>,
+  pub retries: Option<crate::config::Retries>,
   /// Expected status (for `test.fail()` annotation).
   pub expected_status: ExpectedStatus,
   /// Per-test fixture overrides from `test.use()`. Merged with global config by the worker.

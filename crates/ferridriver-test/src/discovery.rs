@@ -170,7 +170,7 @@ pub fn collect_rust_tests(config: &TestConfig) -> TestPlan {
       fixture_requests: reg.fixture_requests.iter().map(|s| (*s).to_string()).collect(),
       annotations: (reg.annotations)(),
       timeout: reg.timeout_ms.map(std::time::Duration::from_millis),
-      retries: reg.retries,
+      retries: reg.retries.map(Into::into),
       expected_status: ExpectedStatus::Pass,
       use_options: reg.use_options.map(|s| serde_json::from_str(s).unwrap_or_default()),
     };

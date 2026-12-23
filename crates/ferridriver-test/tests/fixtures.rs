@@ -277,14 +277,12 @@ async fn worker_completion_propagates_fixture_cleanup_failure() {
     false,
   );
   let browser = Arc::new(BrowserHandle::new(ferridriver::options::LaunchPlan::default()));
-  let (send, receive) = async_channel::unbounded();
-  drop(send);
   let (results, _) = tokio::sync::mpsc::channel(1);
   let error = worker
     .run(
       browser,
       pool.clone(),
-      receive,
+      ferridriver_test::dispatcher::WorkQueue::default(),
       &ferridriver_test::dispatcher::WorkerRoster::new(1, 1).join(),
       results,
       Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -411,7 +409,7 @@ async fn test_runner_runs_test_scoped_on_teardown_on_pass_fail_and_panic() {
     fixture_requests: vec!["runner_tracked".into()],
     annotations: Vec::new(),
     timeout: None,
-    retries: Some(0),
+    retries: Some(0.into()),
     expected_status: ferridriver_test::model::ExpectedStatus::Pass,
     use_options: None,
     metadata: None,
@@ -502,7 +500,7 @@ async fn before_all_failure_fails_the_run() {
     fixture_requests: Vec::new(),
     annotations: Vec::new(),
     timeout: None,
-    retries: Some(0),
+    retries: Some(0.into()),
     expected_status: ferridriver_test::model::ExpectedStatus::Pass,
     use_options: None,
     metadata: None,
@@ -568,7 +566,7 @@ async fn after_each_failure_fails_passing_test_and_runs_remaining_hooks() {
     fixture_requests: Vec::new(),
     annotations: Vec::new(),
     timeout: None,
-    retries: Some(0),
+    retries: Some(0.into()),
     expected_status: ferridriver_test::model::ExpectedStatus::Pass,
     use_options: None,
     metadata: None,
@@ -628,7 +626,7 @@ async fn after_all_failure_fails_the_run() {
     fixture_requests: Vec::new(),
     annotations: Vec::new(),
     timeout: None,
-    retries: Some(0),
+    retries: Some(0.into()),
     expected_status: ferridriver_test::model::ExpectedStatus::Pass,
     use_options: None,
     metadata: None,
@@ -706,7 +704,7 @@ async fn runner_seeds_global_fixtures_and_overridable_base_url_for_request() {
     fixture_requests: vec!["shared_secret".into(), "request".into()],
     annotations: Vec::new(),
     timeout: None,
-    retries: Some(0),
+    retries: Some(0.into()),
     expected_status: ferridriver_test::model::ExpectedStatus::Pass,
     use_options: None,
     metadata: None,

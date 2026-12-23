@@ -9,6 +9,7 @@ use rquickjs::function::Rest;
 use rquickjs::{Ctx, Function, JsLifetime, Object, Persistent, Value};
 use rustc_hash::FxHashMap;
 
+use ferridriver_test::config::{RegExpPattern, Retries, RetryRule};
 use ferridriver_test::fixture::FixtureScope;
 use ferridriver_test::host::TestHostBridge;
 
@@ -51,7 +52,7 @@ pub(crate) struct TestReg {
   pub(crate) func: Persistent<Function<'static>>,
   pub(crate) annotations: Vec<CollectedAnnotation>,
   pub(crate) timeout_ms: Option<u64>,
-  pub(crate) retries: Option<u32>,
+  pub(crate) retries: Option<ferridriver_test::config::Retries>,
   /// Destructured fixture names from the body's parameter list. `None`
   /// when the body takes no destructuring pattern (conservative default
   /// applies in the glue).
@@ -73,7 +74,7 @@ pub(crate) struct SuiteReg {
   pub(crate) mode: Option<CollectedSuiteMode>,
   pub(crate) annotations: Vec<CollectedAnnotation>,
   pub(crate) use_options: Option<serde_json::Value>,
-  pub(crate) retries: Option<u32>,
+  pub(crate) retries: Option<ferridriver_test::config::Retries>,
   pub(crate) timeout_ms: Option<u64>,
   pub(crate) file: String,
   pub(crate) line: u32,
@@ -142,7 +143,7 @@ pub(crate) struct FileUseReg {
 /// A file-scope `describe.configure({...})`.
 pub(crate) struct FileConfigureReg {
   pub(crate) mode: Option<CollectedSuiteMode>,
-  pub(crate) retries: Option<u32>,
+  pub(crate) retries: Option<ferridriver_test::config::Retries>,
   pub(crate) timeout_ms: Option<u64>,
   pub(crate) file: String,
   pub(crate) line: u32,
@@ -376,7 +377,7 @@ pub(super) fn parse_destructured_keys(src: &str) -> Option<Vec<String>> {
 pub(super) struct ParsedDetails {
   pub(super) annotations: Vec<CollectedAnnotation>,
   pub(super) timeout_ms: Option<u64>,
-  pub(super) retries: Option<u32>,
+  pub(super) retries: Option<ferridriver_test::config::Retries>,
 }
 
 /// Parse a Playwright `TestDetails` bag: `{ tag?, annotation?, timeout?,
@@ -434,10 +435,51 @@ pub(super) fn parse_details<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> Result<Parse
   if let Ok(t) = o.get::<_, f64>("timeout") {
     out.timeout_ms = Some(crate::bindings::convert::f64_to_u64(t));
   }
-  if let Ok(r) = o.get::<_, f64>("retries") {
-    out.retries = Some(crate::bindings::convert::f64_to_u32(r));
-  }
+  out.retries = retries_from_js(ctx, o)?;
   Ok(out)
+}
+
+/// The `retries: number | { count: number, condition?: RegExp }[]` of a
+/// details or `describe.configure` bag.
+pub(super) fn retries_from_js<'js>(ctx: &Ctx<'js>, bag: &Object<'js>) -> Result<Option<Retries>, rquickjs::Error> {
+  let Ok(value) = bag.get::<_, Value<'_>>("retries") else {
+    return Ok(None);
+  };
+  if value.is_undefined() || value.is_null() {
+    return Ok(None);
+  }
+  if let Some(count) = value.as_number() {
+    return Ok(Some(Retries::Count(crate::bindings::convert::f64_to_u32(count))));
+  }
+  let invalid = |reason: &str| throw_script_error(ctx, &ScriptError::internal(format!("retries: {reason}")));
+  let Some(entries) = value.as_array() else {
+    return Err(invalid("expected a number or a list of { count, condition } rules"));
+  };
+  let mut rules = Vec::with_capacity(entries.len());
+  for entry in entries.iter::<Object<'js>>() {
+    let entry = entry?;
+    let count = entry
+      .get::<_, f64>("count")
+      .map_err(|_| invalid("a rule needs a numeric `count`"))?;
+    let condition = match entry.get::<_, Value<'_>>("condition")? {
+      value if value.is_undefined() => None,
+      value => {
+        let ferridriver::options::StringOrRegex::Regex { source, flags } =
+          crate::bindings::page::string_or_regex_from_js(&value)?
+        else {
+          return Err(invalid("`condition` must be a RegExp"));
+        };
+        Some(RegExpPattern { source, flags })
+      },
+    };
+    rules.push(RetryRule {
+      count: crate::bindings::convert::f64_to_u32(count),
+      condition,
+    });
+  }
+  let retries = Retries::Rules(rules);
+  ferridriver_test::retries::check(&retries).map_err(|error| invalid(&error))?;
+  Ok(Some(retries))
 }
 
 /// The `lock: string | string[]` of a details or `describe.configure`

@@ -179,7 +179,7 @@ pub fn translate_with_style(
         use_options: crate::translate::scenario_use_options(&scenario),
         metadata: serde_json::to_value(&scenario.source).ok(),
         timeout: crate::translate::scenario_timeout(&scenario),
-        retries: crate::translate::scenario_retries(&scenario),
+        retries: crate::translate::scenario_retries(&scenario).map(Into::into),
         id,
         test_fn: dry_run_fn(Arc::new(scenario), Arc::from(found), config.strict),
         fixture_requests: vec!["test_info".to_string()],
@@ -290,7 +290,7 @@ Feature: Special
     );
     assert_eq!(plan.suites.len(), 1);
     assert_eq!(plan.suites[0].mode, SuiteMode::Serial);
-    assert_eq!(plan.suites[0].tests[0].retries, Some(3));
+    assert_eq!(plan.suites[0].tests[0].retries, Some(3.into()));
     assert_eq!(plan.suites[0].tests[0].timeout, Some(std::time::Duration::from_secs(5)));
 
     let found = issues.values().next().unwrap();
