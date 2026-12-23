@@ -116,6 +116,10 @@ struct StampedEvent<E> {
 
 static EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
+/// One count for every emitter: the bindings keep the callbacks of all
+/// pages, contexts and browsers by listener id alone.
+static NEXT_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
+
 enum DispatchMsg<E> {
   Event(StampedEvent<E>),
   Flush(tokio::sync::oneshot::Sender<()>),
@@ -130,7 +134,6 @@ struct EmitterInner<E> {
   /// Runtime handle captured at construction so listener registration
   /// works from non-async contexts (NAPI).
   runtime_handle: std::sync::Mutex<Option<tokio::runtime::Handle>>,
-  next_id: AtomicU64,
   /// Node's max-listeners threshold for the leak warning (its default
   /// is 10). `0` disables it.
   max_listeners: std::sync::atomic::AtomicUsize,
@@ -302,7 +305,6 @@ impl<E: EmitterEvent> Emitter<E> {
       pending_rx: std::sync::Mutex::new(Some(queue_rx)),
       dispatcher_running: AtomicBool::new(false),
       runtime_handle: std::sync::Mutex::new(tokio::runtime::Handle::try_current().ok()),
-      next_id: AtomicU64::new(1),
       max_listeners: std::sync::atomic::AtomicUsize::new(DEFAULT_MAX_LISTENERS),
     });
     // Dispatcher spawns lazily on the first consumer registration so quiet
@@ -452,7 +454,7 @@ impl<E: EmitterEvent> Emitter<E> {
     self.inner.shared.consumers.fetch_add(1, Ordering::SeqCst);
     let registered = EVENT_SEQUENCE.fetch_add(1, Ordering::SeqCst);
     self.ensure_dispatcher();
-    let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+    let id = NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::unbounded_channel();
     lock_or_recover(&self.inner.shared.subscribers).push(SubscriberSlot { id, registered, tx });
     EventSubscription {
@@ -494,7 +496,7 @@ impl<E: EmitterEvent> Emitter<E> {
     event_name: &str,
     timeout_ms: u64,
   ) -> impl Future<Output = crate::error::Result<E>> + Send + use<E> {
-    let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+    let id = NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
     lock_or_recover(&self.inner.shared.waiters).push((id, event_name.to_string()));
     let guard = WaiterGuard {
       shared: Arc::downgrade(&self.inner.shared),
@@ -546,7 +548,7 @@ impl<E: EmitterEvent> Emitter<E> {
     self.inner.shared.consumers.fetch_add(1, Ordering::SeqCst);
     let registered = EVENT_SEQUENCE.fetch_add(1, Ordering::SeqCst);
     self.ensure_dispatcher();
-    let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+    let id = NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
     let slot = ListenerSlot {
       id,
       registered,

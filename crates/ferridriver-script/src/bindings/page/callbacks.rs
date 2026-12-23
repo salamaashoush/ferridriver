@@ -323,17 +323,14 @@ impl PageCallbacks {
     self.event_listeners.remove(&id);
   }
 
-  pub(crate) fn clear_event_listeners(&mut self) {
-    self.event_listeners.clear();
-  }
-
-  /// Drop every listener registered for `event`; returns the removed
-  /// core listener ids so the caller can detach them from the emitter.
-  pub(crate) fn remove_event_listeners_named(&mut self, event: &str) -> Vec<u64> {
+  /// Drop every listener `page_key` registered for `event`; returns the
+  /// removed core listener ids so the caller can detach them from the
+  /// emitter.
+  pub(crate) fn remove_event_listeners_named(&mut self, page_key: usize, event: &str) -> Vec<u64> {
     let ids: Vec<u64> = self
       .event_listeners
       .iter()
-      .filter(|(_, e)| e.event == event)
+      .filter(|(_, e)| e.page_key == page_key && e.event == event)
       .map(|(id, _)| *id)
       .collect();
     for id in &ids {
@@ -359,14 +356,14 @@ impl PageCallbacks {
     ids
   }
 
-  /// `(id, listener)` pairs registered for `event` — the `off(event,
+  /// `(id, listener)` pairs `page_key` registered for `event` — the `off(event,
   /// fn)` binding restores each and compares against the given function
   /// by JS identity.
-  pub(crate) fn event_listeners_named(&self, event: &str) -> Vec<(u64, SavedCallback)> {
+  pub(crate) fn event_listeners_named(&self, page_key: usize, event: &str) -> Vec<(u64, SavedCallback)> {
     self
       .event_listeners
       .iter()
-      .filter(|(_, e)| e.event == event)
+      .filter(|(_, e)| e.page_key == page_key && e.event == event)
       .map(|(id, e)| (*id, e.listener.clone()))
       .collect()
   }

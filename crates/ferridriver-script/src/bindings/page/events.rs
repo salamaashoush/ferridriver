@@ -289,14 +289,18 @@ impl super::PageJs {
     let Some(listener_fn) = listener_fn else {
       // Lenient `off(event)` — drop every listener for that event
       // (matches `removeAllListeners(event)` semantics).
-      let ids = super::with_page_callbacks(ctx, |r| r.remove_event_listeners_named(event))?;
+      let ids = super::with_page_callbacks(ctx, |r| {
+        r.remove_event_listeners_named(self.inner.backend_page_id(), event)
+      })?;
       for id in ids {
         self.inner.off(ferridriver::events::ListenerId(id));
       }
       return Ok(());
     };
     let target_value: rquickjs::Value<'js> = listener_fn.into_value();
-    for (id, saved) in super::with_page_callbacks(ctx, |r| r.event_listeners_named(event))? {
+    for (id, saved) in
+      super::with_page_callbacks(ctx, |r| r.event_listeners_named(self.inner.backend_page_id(), event))?
+    {
       let restored = saved.restore(ctx)?;
       if restored.into_value() == target_value {
         self.inner.off(ferridriver::events::ListenerId(id));
@@ -357,7 +361,7 @@ impl super::PageJs {
     ctx: &rquickjs::Ctx<'js>,
     event: &str,
   ) -> rquickjs::Result<Vec<rquickjs::Value<'js>>> {
-    let saved = super::with_page_callbacks(ctx, |r| r.event_listeners_named(event))?;
+    let saved = super::with_page_callbacks(ctx, |r| r.event_listeners_named(self.inner.backend_page_id(), event))?;
     let mut out = Vec::with_capacity(saved.len());
     // Dispatch order lives in core; the registry is a map.
     for id in self.inner.listener_ids_named(event) {
@@ -376,15 +380,16 @@ impl super::PageJs {
   ) -> rquickjs::Result<rquickjs::Value<'js>> {
     {
       let page = this.0.borrow();
+      let page_key = page.inner.backend_page_id();
       if let Some(ev) = event.0 {
-        let ids = super::with_page_callbacks(ctx, |r| r.remove_event_listeners_named(&ev))?;
+        let ids = super::with_page_callbacks(ctx, |r| r.remove_event_listeners_named(page_key, &ev))?;
         for id in ids {
           page.inner.off(ferridriver::events::ListenerId(id));
         }
         page.inner.remove_listeners_named(&ev);
       } else {
         page.inner.remove_all_listeners();
-        super::with_page_callbacks(ctx, super::PageCallbacks::clear_event_listeners)?;
+        super::with_page_callbacks(ctx, |r| r.remove_event_listeners_for_page(page_key))?;
       }
     }
     let Some(options) = options.0.filter(|v| !v.is_undefined() && !v.is_null()) else {

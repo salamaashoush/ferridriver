@@ -395,6 +395,12 @@ impl PageEventLoop {
   /// entries to `PageEvent::Console(ConsoleMessage)`; other
   /// entry types (`'deprecation'`, etc.) are ignored.
   async fn on_log_entry(&self, params: &serde_json::Value) {
+    // A log entry names its context in `source`, not at the top level that
+    // `handle` scopes events by, so every page is offered every entry.
+    let source = params.pointer("/source/context").and_then(serde_json::Value::as_str);
+    if source.is_some_and(|context| context != &*self.page.context_id && !self.child_frames.contains_key(context)) {
+      return;
+    }
     let entry_type = param_str(params, "type");
     let level = param_str(params, "level");
     if entry_type == "javascript" && level == "error" {
