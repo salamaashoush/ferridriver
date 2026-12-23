@@ -694,7 +694,7 @@ impl ContextRef {
     // created in the context; a `waitForEvent('page')` registered
     // before this `newPage` call resolves with the same wrapper the
     // caller receives.
-    self.emit_page_created(Arc::clone(&page));
+    self.announce_page(&page).await;
 
     Ok(page)
   }
@@ -767,10 +767,28 @@ impl ContextRef {
     browser.new_context(Some(&opts)).await
   }
 
-  /// Fire `ContextEvent::Page` on this context's shared emitter — used
-  /// by [`Self::new_page`] and the popup pump.
-  pub(crate) fn emit_page_created(&self, page: Arc<Page>) {
-    self.events.emit(crate::events::ContextEvent::Page(page));
+  /// Fire `ContextEvent::Page` on this context's shared emitter, once the
+  /// page's greeters are done with it — used by [`Self::new_page`] and the
+  /// popup pump.
+  pub(crate) async fn announce_page(&self, page: &Arc<Page>) {
+    if let Some(registry) = self.page_registry() {
+      registry.greeters.greet(&self.key.to_composite(), page).await;
+    }
+    self.events.emit(crate::events::ContextEvent::Page(Arc::clone(page)));
+  }
+
+  /// Have `greeter` run on every page opened in this context before the
+  /// page is announced, until the answer is dropped. For what has to be in
+  /// a page before anyone uses it, which a `page` listener is too late for.
+  ///
+  /// # Errors
+  ///
+  /// When the browser is busy opening or closing something else.
+  pub fn greet_pages(&self, greeter: crate::extension::PageGreeter) -> Result<crate::extension::Greeting> {
+    let registry = self
+      .page_registry()
+      .ok_or_else(|| crate::error::FerriError::backend("the browser is busy"))?;
+    Ok(registry.greeters.add(self.key.to_composite(), greeter))
   }
 
   /// Attach a raw CDP session to `page`'s target. Playwright:

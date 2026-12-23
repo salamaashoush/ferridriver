@@ -24,6 +24,68 @@ pub trait PageOverlay: Send + Sync {
   fn host_nodes(&self) -> FxHashSet<i64>;
 }
 
+/// What a feature does to each page of a context before anyone is told of it. Made with
+/// [`ContextRef::greet_pages`](crate::context::ContextRef::greet_pages).
+pub type PageGreeter = Arc<dyn Fn(Arc<crate::page::Page>) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// Longest a page is kept back for its greeters. One that opened a dialog answers nobody until
+/// the dialog is dealt with, which takes somebody who knows of the page.
+const GREETING_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The greeters of each context, by composite session key.
+#[derive(Clone, Default)]
+pub(crate) struct PageGreeters(Arc<Mutex<FxHashMap<String, Vec<PageGreeter>>>>);
+
+impl PageGreeters {
+  fn lock(&self) -> std::sync::MutexGuard<'_, FxHashMap<String, Vec<PageGreeter>>> {
+    self.0.lock().unwrap_or_else(PoisonError::into_inner)
+  }
+
+  pub(crate) fn add(&self, context: String, greeter: PageGreeter) -> Greeting {
+    self
+      .lock()
+      .entry(context.clone())
+      .or_default()
+      .push(Arc::clone(&greeter));
+    Greeting {
+      all: self.clone(),
+      context,
+      greeter,
+    }
+  }
+
+  pub(crate) async fn greet(&self, context: &str, page: &Arc<crate::page::Page>) {
+    let greeters = self.lock().get(context).cloned().unwrap_or_default();
+    if greeters.is_empty() {
+      return;
+    }
+    let greetings = futures::future::join_all(greeters.iter().map(|greet| tokio::spawn(greet(Arc::clone(page)))));
+    if tokio::time::timeout(GREETING_LIMIT, greetings).await.is_err() {
+      tracing::debug!("a new page is still being prepared; announcing it");
+    }
+  }
+}
+
+/// Keeps a [`PageGreeter`] in place until dropped.
+#[must_use = "dropping it stops the greeting"]
+pub struct Greeting {
+  all: PageGreeters,
+  context: String,
+  greeter: PageGreeter,
+}
+
+impl Drop for Greeting {
+  fn drop(&mut self) {
+    let mut all = self.all.lock();
+    if let Some(greeters) = all.get_mut(&self.context) {
+      greeters.retain(|greeter| !Arc::ptr_eq(greeter, &self.greeter));
+      if greeters.is_empty() {
+        all.remove(&self.context);
+      }
+    }
+  }
+}
+
 /// What other crates attached to one page. Clones share it, as do all handles of the page.
 #[derive(Clone, Default)]
 pub struct PageExtensions(Arc<Inner>);

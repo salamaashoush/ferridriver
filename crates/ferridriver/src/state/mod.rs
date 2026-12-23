@@ -1471,6 +1471,7 @@ impl ContextRegistries {
 pub struct ContextPages {
   by_context: Arc<std::sync::Mutex<HashMap<String, Vec<AnyPage>>>>,
   pub(crate) service_workers: ContextServiceWorkers,
+  pub(crate) greeters: crate::extension::PageGreeters,
 }
 
 impl ContextPages {

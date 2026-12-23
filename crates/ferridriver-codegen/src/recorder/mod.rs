@@ -17,7 +17,6 @@ use tokio::sync::{Notify, mpsc};
 
 use ferridriver::context::ContextRef;
 use ferridriver::error::{FerriError, Result};
-use ferridriver::events::{ContextEvent, ListenerId};
 use ferridriver::frame::Frame;
 use ferridriver::page::Page;
 use ferridriver::private_world::PrivateWorld;
@@ -713,7 +712,8 @@ enum Inbound {
     message: serde_json::Value,
   },
   /// A page opened in the recorded context.
-  Page(Arc<Page>),
+  /// A page was opened; answered once the recorder is in it.
+  Page(Arc<Page>, tokio::sync::oneshot::Sender<()>),
 }
 
 const TEARDOWN: &str = "window.__fdRecorderTeardown && window.__fdRecorderTeardown()";
@@ -732,13 +732,14 @@ async fn run(shared: Arc<Shared>, mut inbound: mpsc::UnboundedReceiver<Inbound>)
   let mut frame_paths: FxHashMap<Arc<str>, Vec<String>> = FxHashMap::default();
   while let Some(item) = inbound.recv().await {
     match item {
-      Inbound::Page(page) => {
+      Inbound::Page(page, installed) => {
         shared.alias_for(&page);
         let shared = Arc::clone(&shared);
         tokio::spawn(async move {
           if let Err(error) = shared.install(&page).await {
             tracing::debug!(target: "ferridriver::codegen", "recorder: cannot record a new page: {error}");
           }
+          let _ = installed.send(());
         });
       },
       Inbound::Said {
@@ -910,7 +911,7 @@ pub struct Recorder {
   context: ContextRef,
   shared: Arc<Shared>,
   worker: tokio::task::JoinHandle<()>,
-  page_listener: Option<ListenerId>,
+  greeting: Option<ferridriver::extension::Greeting>,
   key: AttachedContext,
 }
 
@@ -974,20 +975,32 @@ impl Recorder {
       synced: Notify::new(),
     });
     let worker = tokio::spawn(run(Arc::clone(&shared), receiver));
-    let page_listener = context.on(
-      "page",
-      Arc::new(move |event| {
-        if let ContextEvent::Page(page) = event {
-          let _ = inbound.send(Inbound::Page(page));
+    let greeting = context.greet_pages(Arc::new(move |page| {
+      let inbound = inbound.clone();
+      Box::pin(async move {
+        let (installed, done) = tokio::sync::oneshot::channel();
+        if inbound.send(Inbound::Page(page, installed)).is_ok() {
+          let _ = done.await;
         }
-      }),
-    );
+      })
+    }));
+    let greeting = match greeting {
+      Ok(greeting) => greeting,
+      Err(error) => {
+        worker.abort();
+        attached_contexts()
+          .lock()
+          .unwrap_or_else(PoisonError::into_inner)
+          .remove(&key);
+        return Err(error);
+      },
+    };
     let mut recorder = Self {
       page: Arc::clone(page),
       context,
       shared,
       worker,
-      page_listener: Some(page_listener),
+      greeting: Some(greeting),
       key,
     };
     recorder.shared.alias_for(page);
@@ -1011,9 +1024,7 @@ impl Recorder {
   }
 
   async fn uninstall(&mut self) {
-    if let Some(listener) = self.page_listener.take() {
-      self.context.off(listener);
-    }
+    self.greeting = None;
     let scripts: Vec<(Arc<Page>, u64)> = {
       let mut state = self.shared.state();
       let pages = state.pages.iter_mut();
@@ -1227,9 +1238,7 @@ impl Drop for Recorder {
   fn drop(&mut self) {
     self.shared.state().detached = true;
     self.worker.abort();
-    if let Some(listener) = self.page_listener.take() {
-      self.context.off(listener);
-    }
+    self.greeting = None;
     attached_contexts()
       .lock()
       .unwrap_or_else(PoisonError::into_inner)

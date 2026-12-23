@@ -240,7 +240,7 @@ async fn register_popup(
       crate::trace::spawn_screencast_pump(&recorder, page.inner()).await;
     }
   }
-  ctx_ref.emit_page_created(Arc::clone(&page));
+  ctx_ref.announce_page(&page).await;
   if let Some(opener) = opener {
     opener.events().emit(crate::events::PageEvent::Popup(Arc::clone(&page)));
   }
