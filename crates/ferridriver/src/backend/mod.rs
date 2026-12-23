@@ -3,6 +3,7 @@
 //! Provides a unified API across multiple browser protocols:
 //! - `cdp` (`CdpPipe` / `CdpWs`): Chrome `DevTools` Protocol over Unix pipes (fd 3/4) or WebSocket
 //! - `bidi`: `WebDriver` `BiDi` over WebSocket (Firefox, Ladybird, Chromium, Safari)
+//! - `juggler`: Playwright's Firefox build over its pipe
 //! - `webkit`: Playwright's `WebKit` build over `pw_run.sh` (NUL-delimited JSON inspector pipe)
 //! - `webdriver`: W3C Classic `WebDriver` over HTTP
 //!
@@ -14,7 +15,9 @@ mod any_page;
 pub mod bidi;
 mod binding;
 pub mod cdp;
+pub mod juggler;
 mod media;
+pub(crate) mod pipe_child;
 mod popups;
 pub(crate) mod remote_value;
 mod scroll;

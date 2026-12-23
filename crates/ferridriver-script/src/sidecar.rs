@@ -419,7 +419,7 @@ fn spawn_child(spec: &SidecarSpec) -> Result<(ChildGroup, Wire, Wire), SidecarEr
   })
   .map_err(spawn_error)?;
   drop(output_writer);
-  let _ = ferridriver::backend::process::drain_pipe(output);
+  ferridriver::backend::process::drain_pipe(output).map_err(spawn_error)?;
   let ferridriver::backend::windows_spawn::PipePair {
     ours_read, ours_write, ..
   } = pipes;

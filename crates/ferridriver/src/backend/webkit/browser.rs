@@ -15,14 +15,9 @@ use super::connection::{Connection, ConnectionError, Session};
 use super::launcher::{LaunchConfig, LaunchError};
 use super::page::WebKitPage;
 use super::protocol::{self, CreateContextParams, CreateContextResult, CreatePageParams, CreatePageResult};
-use super::transport::Transport;
 use crate::backend::AnyPage;
 use crate::error::{FerriError, Result};
 use serde_json::json;
-#[cfg(unix)]
-use std::os::fd::AsRawFd;
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
@@ -723,14 +718,7 @@ struct SpawnedBrowser {
   downloads_dir: Arc<std::path::Path>,
 }
 
-#[cfg(unix)]
 fn spawn_browser_process(config: &LaunchConfig) -> std::result::Result<SpawnedBrowser, BrowserError> {
-  // pair A — child reads fd 3 ← parent writes. pair B — child writes
-  // fd 4 → parent reads. Swapping the pairs deadlocks both ends.
-  let (parent_write, child_read) = UnixStream::pair()?;
-  let (parent_read, child_write) = UnixStream::pair()?;
-  let child_read_fd = child_read.as_raw_fd();
-  let child_write_fd = child_write.as_raw_fd();
   let downloads = tempfile::Builder::new()
     .prefix("ferridriver-webkit-downloads-")
     .tempdir()?;
@@ -739,54 +727,13 @@ fn spawn_browser_process(config: &LaunchConfig) -> std::result::Result<SpawnedBr
     .executable_path
     .clone()
     .map_or_else(super::launcher::locate_binary, super::launcher::require_executable)?;
-  let child = super::launcher::spawn(&binary, config, child_write_fd, child_read_fd)?;
+  let (child, transport) = super::launcher::spawn(&binary, config)?;
   let version = Arc::from(format!(
     "webkit-playwright/{}",
     super::launcher::revision_from_path(&binary)
   ));
   let handle = super::owner::WebKitOwner::new(child, downloads);
-  drop(child_read);
-  drop(child_write);
-
-  parent_read.set_nonblocking(true)?;
-  parent_write.set_nonblocking(true)?;
-  let transport = Transport::new(
-    tokio::net::UnixStream::from_std(parent_read)?,
-    tokio::net::UnixStream::from_std(parent_write)?,
-  );
   let conn = Connection::spawn(transport);
-  handle.install_connection(Arc::clone(&conn));
-  Ok(SpawnedBrowser {
-    version,
-    handle,
-    conn,
-    downloads_dir,
-  })
-}
-
-#[cfg(windows)]
-fn spawn_browser_process(config: &LaunchConfig) -> std::result::Result<SpawnedBrowser, BrowserError> {
-  let pipes = crate::backend::windows_spawn::pipe_pair("webkit")?;
-  let downloads = tempfile::Builder::new()
-    .prefix("ferridriver-webkit-downloads-")
-    .tempdir()?;
-  let downloads_dir: Arc<std::path::Path> = Arc::from(downloads.path());
-  let binary = config
-    .executable_path
-    .clone()
-    .map_or_else(super::launcher::locate_binary, super::launcher::require_executable)?;
-  let child = super::launcher::spawn(&binary, config, &pipes.theirs_read, &pipes.theirs_write)?;
-  let version = Arc::from(format!(
-    "webkit-playwright/{}",
-    super::launcher::revision_from_path(&binary)
-  ));
-  let handle = super::owner::WebKitOwner::new(child, downloads);
-  // Our copies of the child's ends close here, so the reader sees EOF once
-  // the browser's go.
-  let crate::backend::windows_spawn::PipePair {
-    ours_read, ours_write, ..
-  } = pipes;
-  let conn = Connection::spawn(Transport::new(ours_read, ours_write));
   handle.install_connection(Arc::clone(&conn));
   Ok(SpawnedBrowser {
     version,
@@ -1002,7 +949,7 @@ mod ownership_tests {
       let witness = Arc::downgrade(&handle);
       let (read, mut input) = tokio::io::duplex(4096);
       let (write, wire) = tokio::io::duplex(4096);
-      let conn = Connection::spawn(Transport::new(read, write));
+      let conn = Connection::spawn(super::super::transport::Transport::new(read, write));
       handle.install_connection(Arc::clone(&conn));
       let (popups, passes) = crate::backend::PopupWatch::with_barrier();
       let browser = WebKitBrowser {

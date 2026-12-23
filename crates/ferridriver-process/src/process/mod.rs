@@ -188,13 +188,17 @@ pub fn drain_child_output(child: &mut tokio::process::Child) -> StderrTail {
 
 /// [`drain_child_output`] for a child that writes its output to the
 /// write end of `reader`'s pipe rather than to tokio's.
-#[cfg(windows)]
-#[must_use]
-pub fn drain_pipe(reader: std::io::PipeReader) -> StderrTail {
+///
+/// # Errors
+/// When the runtime cannot watch the pipe.
+pub fn drain_pipe(reader: std::io::PipeReader) -> std::io::Result<StderrTail> {
   let tail = StderrTail::default();
-  let file = std::fs::File::from(std::os::windows::io::OwnedHandle::from(reader));
-  drain_stream(tokio::fs::File::from_std(file), tail.clone(), "output");
-  tail
+  #[cfg(unix)]
+  let stream = tokio::net::unix::pipe::Receiver::from_owned_fd(std::os::fd::OwnedFd::from(reader))?;
+  #[cfg(windows)]
+  let stream = tokio::fs::File::from_std(std::os::windows::io::OwnedHandle::from(reader).into());
+  drain_stream(stream, tail.clone(), "output");
+  Ok(tail)
 }
 
 fn drain_stream(stream: impl tokio::io::AsyncRead + Unpin + Send + 'static, tail: StderrTail, name: &'static str) {
