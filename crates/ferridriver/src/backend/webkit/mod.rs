@@ -17,6 +17,7 @@ pub mod input;
 pub mod launcher;
 pub mod page;
 pub use ferridriver_transport::webkit::protocol;
+pub(crate) mod remote;
 pub(crate) mod worker;
 
 pub use browser::{BrowserError, WebKitBrowser};

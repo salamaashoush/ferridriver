@@ -4,49 +4,54 @@
 //! session, and its replies come back as `Worker.dispatchMessageFromWorker`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 
+use ferridriver_webkit_proto::runtime::{CallFunctionOn, Evaluate, ReleaseObject};
+use ferridriver_webkit_proto::worker::{DispatchMessageFromWorkerEvent, SendMessageToWorker, WorkerCreatedEvent};
+use ferridriver_webkit_proto::{Command, WebKitEvent};
 use rustc_hash::FxHashMap;
-use serde_json::{Value, json};
+use serde_json::value::RawValue;
 
 use super::connection::Session;
+use super::protocol::Envelope;
+use super::remote;
 use crate::error::{FerriError, Result};
 
-type Pending = FxHashMap<u64, tokio::sync::oneshot::Sender<Result<Value>>>;
+/// What a worker says inside `Worker.dispatchMessageFromWorker`.
+type Reply = Result<Box<RawValue>>;
+type Pending = FxHashMap<i64, tokio::sync::oneshot::Sender<Reply>>;
+
+#[derive(serde::Serialize)]
+struct Outgoing<'a, C> {
+  id: i64,
+  method: &'static str,
+  params: &'a C,
+}
 
 /// The replies a worker owes, and its global object once known.
 #[derive(Default)]
 pub(crate) struct WorkerInbox {
-  next_id: AtomicU64,
+  next_id: AtomicI64,
   pending: std::sync::Mutex<Pending>,
   global: tokio::sync::Mutex<Option<String>>,
 }
 
 impl WorkerInbox {
   /// Hand a reply the worker dispatched to whoever is waiting for it.
-  pub(crate) fn deliver(&self, message: &Value) {
-    let Some(id) = message.get("id").and_then(Value::as_u64) else {
-      return;
-    };
-    let Some(waiter) = self
-      .pending
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .remove(&id)
-    else {
-      return;
-    };
-    let reply = match message.get("error") {
-      Some(error) => Err(FerriError::protocol(
-        "worker",
-        error
-          .get("message")
-          .and_then(Value::as_str)
-          .unwrap_or("worker command failed"),
-      )),
-      None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
-    };
-    let _ = waiter.send(reply);
+  fn deliver(&self, message: Envelope) {
+    let waiter = message.id.and_then(|id| {
+      self
+        .pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&id)
+    });
+    if let Some(waiter) = waiter {
+      let _ = waiter.send(match message.error {
+        Some(error) => Err(FerriError::protocol("worker", error.message)),
+        None => Ok(message.result.unwrap_or_else(|| RawValue::NULL.to_owned())),
+      });
+    }
   }
 
   /// Fail every waiting command: the worker is gone.
@@ -75,7 +80,7 @@ impl WebKitWorker {
     }
   }
 
-  async fn command(&self, method: &str, params: Value) -> Result<Value> {
+  async fn send<C: Command>(&self, command: &C) -> Result<C::Response> {
     let id = self.inbox.next_id.fetch_add(1, Ordering::Relaxed) + 1;
     let (reply, replied) = tokio::sync::oneshot::channel();
     self
@@ -84,13 +89,17 @@ impl WebKitWorker {
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
       .insert(id, reply);
-    let message = json!({ "id": id, "method": method, "params": params }).to_string();
+    let message = serde_json::to_string(&Outgoing {
+      id,
+      method: C::METHOD,
+      params: command,
+    })?;
     if let Err(error) = self
       .session
-      .send(
-        "Worker.sendMessageToWorker",
-        json!({ "workerId": &*self.worker_id, "message": message }),
-      )
+      .send(&SendMessageToWorker {
+        worker_id: &self.worker_id,
+        message: &message,
+      })
       .await
     {
       self
@@ -101,24 +110,20 @@ impl WebKitWorker {
         .remove(&id);
       return Err(FerriError::protocol("Worker.sendMessageToWorker", error.to_string()));
     }
-    replied
+    let reply = replied
       .await
-      .map_err(|_| FerriError::target_closed(Some("Worker was closed".into())))?
+      .map_err(|_| FerriError::target_closed(Some("Worker was closed".into())))??;
+    Ok(serde_json::from_str(reply.get())?)
   }
 
   async fn ensure_global(&self) -> Result<String> {
     let mut global = self.inbox.global.lock().await;
     if global.is_none() {
-      let reply = self
-        .command(
-          "Runtime.evaluate",
-          json!({ "expression": crate::worker::worker_bootstrap_expression() }),
-        )
-        .await?;
-      *global = reply
-        .pointer("/result/objectId")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+      let bootstrap = Evaluate {
+        expression: &crate::worker::worker_bootstrap_expression(),
+        ..Default::default()
+      };
+      *global = self.send(&bootstrap).await?.result.object_id;
     }
     global
       .clone()
@@ -138,18 +143,11 @@ impl WebKitWorker {
   ) -> Result<crate::js_handle::EvaluateResult> {
     let global = self.ensure_global().await?;
     let normalized = crate::js_handle::normalize_evaluation_expression(fn_source, is_function);
-    let serialized_args = serde_json::to_string(args)?;
-
-    let mut call_args = Vec::with_capacity(5 + handles.len());
-    call_args.push(json!({ "value": is_function }));
-    call_args.push(json!({ "value": return_by_value }));
-    call_args.push(json!({ "value": normalized }));
-    call_args.push(json!({ "value": args.len() }));
-    call_args.push(json!({ "value": serialized_args }));
+    let mut arguments = remote::utility_arguments(is_function, return_by_value, &normalized, args)?;
     for handle in handles {
       match handle {
         crate::protocol::HandleId::WebKit(obj_id) => {
-          call_args.push(json!({ "objectId": obj_id }));
+          arguments.push(remote::by_id(obj_id));
         },
         _ => {
           return Err(FerriError::invalid_argument(
@@ -161,63 +159,24 @@ impl WebKitWorker {
     }
 
     let reply = self
-      .command(
-        "Runtime.callFunctionOn",
-        json!({
-          "objectId": global,
-          "functionDeclaration": crate::worker::WORKER_UTILITY_EVAL_WRAPPER,
-          "arguments": call_args,
-          "awaitPromise": true,
-          "returnByValue": return_by_value,
-          "emulateUserGesture": true,
-        }),
-      )
+      .send(&CallFunctionOn {
+        object_id: &global,
+        function_declaration: crate::worker::WORKER_UTILITY_EVAL_WRAPPER,
+        arguments: Some(&arguments),
+        return_by_value: Some(return_by_value),
+        emulate_user_gesture: Some(true),
+        await_promise: Some(true),
+        ..Default::default()
+      })
       .await?;
-    if reply.get("wasThrown").and_then(Value::as_bool) == Some(true) {
-      let message = reply
-        .pointer("/result/description")
-        .and_then(Value::as_str)
-        .unwrap_or("worker evaluation threw");
-      return Err(FerriError::evaluation(message));
-    }
-    let result_obj = reply.get("result").cloned().unwrap_or(Value::Null);
-    if return_by_value {
-      let raw = result_obj.get("value").cloned().unwrap_or(Value::Null);
-      Ok(crate::js_handle::EvaluateResult::Value(
-        crate::worker::decode_evaluation(raw)?,
-      ))
-    } else if let Some(obj_id) = result_obj.get("objectId").and_then(Value::as_str) {
-      Ok(crate::js_handle::EvaluateResult::Handle(
-        crate::js_handle::JSHandleBacking::Remote(crate::js_handle::HandleRemote::WebKit(Arc::from(obj_id))),
-        false,
-      ))
-    } else {
-      let value = result_obj.get("value").cloned().unwrap_or(Value::Null);
-      let ty = result_obj.get("type").and_then(Value::as_str).unwrap_or("");
-      let serialized = if value.is_null() {
-        if ty == "undefined" {
-          crate::protocol::SerializedValue::Special(crate::protocol::SpecialValue::Undefined)
-        } else {
-          crate::protocol::SerializedValue::Special(crate::protocol::SpecialValue::Null)
-        }
-      } else {
-        let mut ctx = crate::protocol::SerializationContext::default();
-        crate::protocol::SerializedValue::from_json(&value, &mut ctx)
-      };
-      Ok(crate::js_handle::EvaluateResult::Handle(
-        crate::js_handle::JSHandleBacking::Value(serialized),
-        false,
-      ))
-    }
+    remote::evaluated(&remote::outcome(reply.result, reply.was_thrown)?, return_by_value)
   }
 
   async fn release_handle_impl(&self, remote: &crate::js_handle::HandleRemote) -> Result<()> {
     let crate::js_handle::HandleRemote::WebKit(obj_id) = remote else {
       return Ok(());
     };
-    let _ = self
-      .command("Runtime.releaseObject", json!({ "objectId": &**obj_id }))
-      .await;
+    let _ = self.send(&ReleaseObject { object_id: obj_id }).await;
     Ok(())
   }
 }
@@ -247,66 +206,50 @@ pub(crate) type Workers = Arc<std::sync::Mutex<FxHashMap<String, (crate::worker:
 
 /// `Worker.workerCreated`: announce the worker, then let it run
 /// (`Worker.initialized`), as `wkWorkers.ts` does.
-pub(crate) fn created(params: &Value, session: &Session, workers: &Workers, emitter: &crate::events::EventEmitter) {
-  let Some(worker_id) = params.get("workerId").and_then(Value::as_str) else {
-    return;
-  };
+pub(crate) fn created(
+  event: WorkerCreatedEvent,
+  session: &Session,
+  workers: &Workers,
+  emitter: &crate::events::EventEmitter,
+) {
+  let worker_id = event.worker_id;
   let inbox = Arc::new(WorkerInbox::default());
-  let realm = WebKitWorker::new(session.clone(), worker_id, Arc::clone(&inbox));
-  let worker = crate::worker::Worker::new(
-    worker_id.to_string(),
-    params
-      .get("url")
-      .and_then(Value::as_str)
-      .unwrap_or_default()
-      .to_string(),
-    Arc::new(realm.clone()),
-  );
+  let realm = WebKitWorker::new(session.clone(), &worker_id, Arc::clone(&inbox));
+  let worker = crate::worker::Worker::new(worker_id.clone(), event.url, Arc::new(realm.clone()));
   workers
     .lock()
     .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .insert(worker_id.to_string(), (worker.clone(), inbox));
+    .insert(worker_id.clone(), (worker.clone(), inbox));
   emitter.emit(crate::events::PageEvent::Worker(worker));
   let session = session.clone();
-  let worker_id = worker_id.to_string();
   tokio::spawn(async move {
     let initialized = ferridriver_webkit_proto::worker::Initialized { worker_id: &worker_id };
     // The console is on before the script runs.
     let _ = tokio::join!(
       biased;
-      realm.command("Runtime.enable", json!({})),
-      realm.command("Console.enable", json!({})),
-      session.send_typed(&initialized),
+      realm.send(&ferridriver_webkit_proto::runtime::Enable {}),
+      realm.send(&ferridriver_webkit_proto::console::Enable {}),
+      session.send(&initialized),
     );
   });
 }
 
-/// An event of a worker's own console.
-pub(crate) struct WorkerSaid {
-  pub(crate) worker: crate::worker::Worker,
-  pub(crate) method: String,
-  pub(crate) params: Value,
-}
-
 /// `Worker.dispatchMessageFromWorker`: a reply to one of our commands, or
-/// an event of the worker's own, of which those of its console are answered.
-pub(crate) fn dispatched(params: &Value, workers: &Workers) -> Option<WorkerSaid> {
-  let worker_id = params.get("workerId").and_then(Value::as_str)?;
-  let message: Value = serde_json::from_str(params.get("message").and_then(Value::as_str)?).ok()?;
+/// an event of the worker's own, which is answered with the worker.
+pub(crate) fn dispatched(
+  event: &DispatchMessageFromWorkerEvent,
+  workers: &Workers,
+) -> Option<(crate::worker::Worker, WebKitEvent)> {
+  let message: Envelope = serde_json::from_str(&event.message).ok()?;
   let (worker, inbox) = workers
     .lock()
     .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .get(worker_id)
+    .get(&event.worker_id)
     .cloned()?;
-  let method = message.get("method").and_then(Value::as_str);
-  if let Some(method) = method.filter(|method| method.starts_with("Console.")) {
-    return Some(WorkerSaid {
-      worker,
-      method: method.to_string(),
-      params: message.get("params").cloned()?,
-    });
+  if message.method.is_some() {
+    return message.event().map(|event| (worker, event));
   }
-  inbox.deliver(&message);
+  inbox.deliver(message);
   None
 }
 
@@ -337,11 +280,8 @@ mod tests {
     let (second, second_reply) = tokio::sync::oneshot::channel();
     inbox.pending.lock().unwrap().insert(1, first);
     inbox.pending.lock().unwrap().insert(2, second);
-    inbox.deliver(&json!({ "id": 1, "result": { "result": { "value": "\"ok\"" } } }));
-    assert_eq!(
-      first_reply.await.unwrap().unwrap(),
-      json!({ "result": { "value": "\"ok\"" } })
-    );
+    inbox.deliver(serde_json::from_str(r#"{"id":1,"result":{"value":"ok"}}"#).unwrap());
+    assert_eq!(first_reply.await.unwrap().unwrap().get(), r#"{"value":"ok"}"#);
     inbox.close();
     assert!(second_reply.await.unwrap().unwrap_err().is_target_closed_error());
   }

@@ -327,7 +327,7 @@ impl Command for SetBootstrapScript<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetEmulatedMedia<'a> {
   pub media: &'a str,
@@ -373,7 +373,7 @@ impl Command for SetTimeZone<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetTouchEmulationEnabled {
   pub enabled: bool,
@@ -439,7 +439,7 @@ impl Command for SetScreenSizeOverride {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InsertText<'a> {
   pub text: &'a str,
@@ -450,7 +450,7 @@ impl Command for InsertText<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetInterceptFileChooserDialog {
   pub enabled: bool,
@@ -473,7 +473,7 @@ impl Command for SetDefaultBackgroundColorOverride {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateUserWorld<'a> {
   pub name: &'a str,
@@ -484,7 +484,7 @@ impl Command for CreateUserWorld<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetBypassCSP {
   pub enabled: bool,

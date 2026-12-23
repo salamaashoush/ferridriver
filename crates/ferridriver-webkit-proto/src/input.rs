@@ -103,7 +103,7 @@ impl Command for DispatchMouseEvent {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchWheelEvent {
   pub x: f64,
@@ -121,7 +121,7 @@ impl Command for DispatchWheelEvent {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchTapEvent {
   pub x: f64,

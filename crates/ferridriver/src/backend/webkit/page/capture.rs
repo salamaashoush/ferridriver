@@ -1,5 +1,7 @@
 //! `WebKitPage` screenshots, accessibility, input, tracing, listeners, PDF, and screencast.
 
+use ferridriver_webkit_proto::{WebKitEvent, dom, generictypes, page, screencast};
+
 use super::*;
 
 impl WebKitPage {
@@ -11,13 +13,16 @@ impl WebKitPage {
   ///
   /// Returns an error when the `Page.setDefaultBackgroundColorOverride` command fails.
   pub async fn set_background_color(&self, color: Option<BackgroundColor>) -> Result<()> {
-    let params = match color {
-      Some(c) => json!({ "color": { "r": c.r, "g": c.g, "b": c.b, "a": c.a } }),
-      None => json!({}),
-    };
     self
       .target_session()
-      .send("Page.setDefaultBackgroundColorOverride", params)
+      .send(&page::SetDefaultBackgroundColorOverride {
+        color: color.map(|c| dom::RGBAColor {
+          r: c.r.into(),
+          g: c.g.into(),
+          b: c.b.into(),
+          a: Some(c.a),
+        }),
+      })
       .await
       .map_err(conn_err)?;
     Ok(())
@@ -33,8 +38,8 @@ impl WebKitPage {
   /// `devicePixelRatio`, or re-encoding the PNG as WebP fails.
   pub async fn take_screenshot(&self, capture: ScreenshotCapture) -> Result<Vec<u8>> {
     let (rect, coordinate_system) = match (capture.document_rect, capture.viewport_rect) {
-      (Some(rect), _) => (rect, "Page"),
-      (None, Some(rect)) => (rect, "Viewport"),
+      (Some(rect), _) => (rect, page::CoordinateSystem::Page),
+      (None, Some(rect)) => (rect, page::CoordinateSystem::Viewport),
       (None, None) => return Err(FerriError::backend("screenshot: no rect to capture")),
     };
     let omit_device_scale_factor = capture.scale == ScreenshotScale::Css;
@@ -44,29 +49,27 @@ impl WebKitPage {
     // WebKit on macOS has no WebP encoder: capture a PNG and re-encode it.
     let recode_png_to_webp = capture.format == ImageFormat::Webp && cfg!(target_os = "macos");
     let format = match capture.format {
-      ImageFormat::Png => "png",
-      ImageFormat::Jpeg => "jpeg",
-      ImageFormat::Webp if recode_png_to_webp => "png",
-      ImageFormat::Webp => "webp",
+      ImageFormat::Png => generictypes::ImageFormat::Png,
+      ImageFormat::Jpeg => generictypes::ImageFormat::Jpeg,
+      ImageFormat::Webp if recode_png_to_webp => generictypes::ImageFormat::Png,
+      ImageFormat::Webp => generictypes::ImageFormat::Webp,
     };
-    let mut params = json!({
-      "x": rect.x,
-      "y": rect.y,
-      "width": rect.width,
-      "height": rect.height,
-      "coordinateSystem": coordinate_system,
-      "omitDeviceScaleFactor": omit_device_scale_factor,
-      "format": format,
-    });
-    if let (Some(quality), false) = (capture.quality, recode_png_to_webp) {
-      params["quality"] = json!(quality);
-    }
-    let resp = self
+    let answer = self
       .target_session()
-      .send("Page.snapshotRect", params)
+      .send(&page::SnapshotRect {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+        coordinate_system,
+        omit_device_scale_factor: Some(omit_device_scale_factor),
+        scale: None,
+        format: Some(format),
+        quality: capture.quality.filter(|_| !recode_png_to_webp).map(Into::into),
+      })
       .await
       .map_err(conn_err)?;
-    let data_url = resp.get("dataURL").and_then(Value::as_str).unwrap_or_default();
+    let data_url = answer.data_url.as_str();
     let encoded = data_url.split_once(',').map_or(data_url, |(_, d)| d);
     let bytes = base64::engine::general_purpose::STANDARD
       .decode(encoded)
@@ -333,27 +336,15 @@ impl WebKitPage {
     max_height: u32,
   ) -> Result<crate::backend::screencast::RawScreencast> {
     fn frame_of(env: &Envelope) -> Option<crate::backend::screencast::RawScreencastFrame> {
-      if env.method.as_deref() != Some("Screencast.screencastFrame") {
+      let Some(WebKitEvent::ScreencastScreencastFrame(frame)) = env.event() else {
         return None;
-      }
-      let data = env.params.get("data").and_then(Value::as_str).unwrap_or("");
-      let ts = env.params.get("timestamp").and_then(Value::as_f64).unwrap_or(0.0);
-      let device_width = env
-        .params
-        .get("deviceWidth")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok());
-      let device_height = env
-        .params
-        .get("deviceHeight")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok());
-      let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+      };
+      let whole = |size: f64| u32::try_from(crate::backend::common::f64_to_u64_saturating(size)).ok();
       Some(crate::backend::screencast::RawScreencastFrame {
-        data: bytes,
-        timestamp: ts,
-        device_width,
-        device_height,
+        data: base64::engine::general_purpose::STANDARD.decode(frame.data).ok()?,
+        timestamp: frame.timestamp,
+        device_width: whole(frame.device_width),
+        device_height: whole(frame.device_height),
       })
     }
     // Subscribe BEFORE startScreencast so we don't drop frames that
@@ -361,34 +352,23 @@ impl WebKitPage {
     let mut events = self.proxy.events();
     let started = self
       .proxy
-      .send(
-        "Screencast.startScreencast",
-        json!({
-          "width": max_width,
-          "height": max_height,
-          "toolbarHeight": 0,
-          "quality": quality,
-        }),
-      )
+      .send(&screencast::StartScreencast {
+        width: max_width.into(),
+        height: max_height.into(),
+        toolbar_height: 0,
+        quality: quality.into(),
+      })
       .await
       .map_err(conn_err)?;
     // WebKit holds back further frames until each one is acknowledged
-    // with the generation startScreencast returned, as Playwright's
-    // wkPage.ts::_onScreencastFrame does.
-    let generation = started
-      .get("generation")
-      .cloned()
-      .ok_or_else(|| FerriError::protocol("Screencast.startScreencast", "no generation to acknowledge frames with"))?;
+    // with this, as Playwright's wkPage.ts::_onScreencastFrame does.
+    let generation = started.generation;
     let acknowledger = self.proxy.clone();
     let acknowledge = move || {
       let proxy = acknowledger.clone();
-      let generation = generation.clone();
       tokio::spawn(async move {
         // A frame arriving as the page closes has nobody left to ack it.
-        if let Err(error) = proxy
-          .send("Screencast.screencastFrameAck", json!({ "generation": generation }))
-          .await
-        {
+        if let Err(error) = proxy.send(&screencast::ScreencastFrameAck { generation }).await {
           tracing::debug!(target: "ferridriver::webkit", "screencast frame ack: {error}");
         }
       });
@@ -430,7 +410,7 @@ impl WebKitPage {
   pub async fn stop_screencast(&self) -> Result<()> {
     let _ = self
       .proxy
-      .send_typed(&ferridriver_webkit_proto::screencast::StopScreencast {})
+      .send(&ferridriver_webkit_proto::screencast::StopScreencast {})
       .await;
     Ok(())
   }

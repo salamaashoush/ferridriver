@@ -825,6 +825,48 @@ describe('context options', () => {
     }
   });
 
+  // A browser may well give another site another process, which starts
+  // with no settings of its own.
+  test('the settings of a context reach every site its page goes to', async ({ browser }) => {
+    const ctx = await browser.newContext({
+      userAgent: 'acme-agent',
+      timezoneId: 'Asia/Tokyo',
+      viewport: { width: 640, height: 480 },
+      screen: { width: 801, height: 602 },
+      ...(overBidi() ? {} : { bypassCSP: true }),
+    });
+    try {
+      const page = await ctx.newPage();
+      await page.route('**/*', route =>
+        route.fulfill({
+          contentType: 'text/html',
+          headers: overBidi() ? {} : { 'content-security-policy': "script-src 'none'" },
+          body: '<title>site</title>',
+        }),
+      );
+      for (const site of ['http://a.example/', 'http://b.example/', 'http://c.example/']) {
+        await page.goto(site);
+        const seen = await page.evaluate(() => {
+          const script = document.createElement('script');
+          script.textContent = 'window.ran = true';
+          document.head.append(script);
+          return {
+            agent: navigator.userAgent,
+            zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+            screen: [screen.width, screen.height],
+            ran: (window as unknown as { ran?: boolean }).ran === true,
+          };
+        });
+        expect([site, seen]).toEqual([
+          site,
+          { agent: 'acme-agent', zone: 'Asia/Tokyo', screen: [801, 602], ran: true },
+        ]);
+      }
+    } finally {
+      await ctx.close();
+    }
+  });
+
   test('context_options_base_url', async ({ browser, baseURL }) => {
     // Relative-URL resolution is purely client-side — the backend only
     // sees the already-resolved absolute URL.

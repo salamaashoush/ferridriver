@@ -22,7 +22,7 @@ impl Command for Enable {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HandleJavaScriptDialog<'a> {
   pub accept: bool,

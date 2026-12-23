@@ -313,7 +313,7 @@ impl AnyBrowser {
   ) -> Result<AnyPage> {
     match self {
       Self::Cdp(b) => Box::pin(b.new_page_with_options(url, browser_context_id, viewport, options)).await,
-      Self::WebKit(b) => Box::pin(b.new_page(url, browser_context_id, viewport)).await,
+      Self::WebKit(b) => Box::pin(b.new_page(url, browser_context_id, viewport, options)).await,
       Self::Juggler(b) => {
         let page = Box::pin(b.new_page(url, browser_context_id, options)).await?;
         if let Some(viewport) = viewport {

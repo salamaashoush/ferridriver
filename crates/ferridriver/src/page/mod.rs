@@ -871,8 +871,9 @@ impl Page {
   ///
   /// Accepts `Option<`[`crate::options::PageCloseOptions`]`>` — mirrors
   /// Playwright's `page.close({ runBeforeUnload, reason } = {})`.
-  /// `runBeforeUnload=true` fires the page's `beforeunload` handlers
-  /// before unloading. `reason`, if set, is stored on the `Page` and
+  /// `runBeforeUnload=true` fires the page's `beforeunload` handlers and
+  /// does not wait for the page to close, which its user may refuse.
+  /// `reason`, if set, is stored on the `Page` and
   /// surfaces through any `TargetClosed` error returned to in-flight
   /// operations on this page. Pass `None` for the common no-options case.
   ///
@@ -902,9 +903,14 @@ impl Page {
         *guard = Some(reason);
       }
     }
+    let asks_first = opts.run_before_unload == Some(true);
     self.inner.close_page(opts).await?;
-    // Playwright emits 'close' on the page once it is closed.
-    self.inner.events().emit(PageEvent::Close);
+    // A page that asks its user first may stay open. If it goes, the browser
+    // says so, as when the page closes itself.
+    if asks_first && !self.is_closed() {
+      return Ok(());
+    }
+    // The backend has announced it; whoever listens hears before we return.
     self.inner.events().flush().await;
 
     // Remove closed page from context's page list so context.pages() stays accurate.

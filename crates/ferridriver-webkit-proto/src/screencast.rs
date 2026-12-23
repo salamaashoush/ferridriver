@@ -19,7 +19,7 @@ pub struct StartScreencastResponse {
   pub generation: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartScreencast {
   pub width: f64,
@@ -42,7 +42,7 @@ impl Command for StopScreencast {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreencastFrameAck {
   pub generation: i64,

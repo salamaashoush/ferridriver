@@ -10,26 +10,33 @@ pub enum WebSocketPayload {
   Binary(Vec<u8>),
 }
 
-/// The payload of a `Network.webSocketFrameSent` / `...Received` event
-/// (CDP and `WebKit` share the shape). Like Playwright, a frame with no
-/// payload data or an opcode other than text (1) or binary (2) is not
-/// reported: those are control frames, the close handshake among them.
+impl WebSocketPayload {
+  /// What a frame carried. Like Playwright, a frame with nothing in it or
+  /// an opcode other than text (1) or binary (2) is not reported: those are
+  /// control frames, the close handshake among them.
+  pub(crate) fn of_frame(opcode: u32, data: String) -> Option<Self> {
+    use base64::Engine as _;
+    if data.is_empty() {
+      return None;
+    }
+    match opcode {
+      1 => Some(Self::Text(data)),
+      2 => {
+        let bytes = base64::engine::general_purpose::STANDARD.decode(&data);
+        Some(Self::Binary(bytes.unwrap_or_else(|_| data.into_bytes())))
+      },
+      _ => None,
+    }
+  }
+}
+
+/// [`WebSocketPayload::of_frame`] of a `Network.webSocketFrameSent` or
+/// `...Received` of CDP.
 pub(crate) fn websocket_frame_payload(params: &serde_json::Value) -> Option<WebSocketPayload> {
-  use base64::Engine as _;
   let response = params.get("response")?;
   let data = response.get("payloadData").and_then(serde_json::Value::as_str)?;
-  if data.is_empty() {
-    return None;
-  }
-  match response.get("opcode").and_then(serde_json::Value::as_u64) {
-    Some(1) => Some(WebSocketPayload::Text(data.to_string())),
-    Some(2) => Some(WebSocketPayload::Binary(
-      base64::engine::general_purpose::STANDARD
-        .decode(data)
-        .unwrap_or_else(|_| data.as_bytes().to_vec()),
-    )),
-    _ => None,
-  }
+  let opcode = response.get("opcode").and_then(serde_json::Value::as_u64)?;
+  WebSocketPayload::of_frame(u32::try_from(opcode).ok()?, data.to_string())
 }
 
 /// Playwright's `WebSocketEventMap`.

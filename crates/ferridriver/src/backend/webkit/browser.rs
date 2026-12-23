@@ -15,10 +15,9 @@ use super::ConnectionError;
 use super::connection::{Connection, Session};
 use super::launcher::{LaunchConfig, LaunchError};
 use super::page::WebKitPage;
-use super::protocol::{self, CreateContextParams, CreateContextResult, CreatePageParams, CreatePageResult};
 use crate::backend::AnyPage;
 use crate::error::{FerriError, Result};
-use serde_json::json;
+use ferridriver_webkit_proto::{WebKitEvent, playwright};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
@@ -122,29 +121,23 @@ impl WebKitBrowser {
     } = spawn_browser_process(config)?;
     let root = conn.browser_session();
     let startup_events = config.user_data_dir.as_ref().map(|_| root.events());
-    root.send(protocol::PLAYWRIGHT_ENABLE, json!({})).await?;
+    root.send(&playwright::Enable {}).await?;
 
     let default_context = if config.user_data_dir.is_some() {
       None
     } else {
-      let ctx_resp = root
-        .send(
-          protocol::PLAYWRIGHT_CREATE_CONTEXT,
-          serde_json::to_value(CreateContextParams::default())?,
-        )
-        .await?;
-      Some(
-        serde_json::from_value::<CreateContextResult>(ctx_resp)
-          .map(|r| Arc::<str>::from(r.browser_context_id))
-          .map_err(|e| BrowserError::Protocol(format!("default context: {e}")))?,
-      )
+      let created = root.send(&playwright::CreateContext::default()).await?;
+      Some(Arc::<str>::from(created.browser_context_id))
     };
 
-    let mut download_params = json!({ "behavior": "allow", "downloadPath": downloads_dir.to_string_lossy() });
-    if let Some(id) = &default_context {
-      download_params["browserContextId"] = json!(id.to_string());
-    }
-    root.send("Playwright.setDownloadBehavior", download_params).await?;
+    let download_path = downloads_dir.to_string_lossy();
+    root
+      .send(&playwright::SetDownloadBehavior {
+        behavior: Some(playwright::Behavior::Allow),
+        download_path: Some(&download_path),
+        browser_context_id: default_context.as_deref(),
+      })
+      .await?;
 
     let pages: Arc<Mutex<Vec<WebKitPage>>> = Arc::new(Mutex::new(Vec::new()));
     let download_events = root.events();
@@ -168,12 +161,8 @@ impl WebKitBrowser {
     if let Some(mut events) = startup_events {
       let proxy_id = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while let Some(event) = events.recv().await {
-          if event.method.as_deref() == Some("Playwright.pageProxyCreated") {
-            return event
-              .params
-              .get("pageProxyId")
-              .and_then(serde_json::Value::as_str)
-              .map(String::from);
+          if let Some(WebKitEvent::PlaywrightPageProxyCreated(created)) = event.event() {
+            return Some(created.page_proxy_id);
           }
         }
         None
@@ -238,7 +227,7 @@ impl WebKitBrowser {
     self
       .inner
       .root
-      .send_typed(&ferridriver_webkit_proto::playwright::GetInfo {})
+      .send(&playwright::GetInfo {})
       .await
       .map_err(|error| crate::error::FerriError::backend(error.to_string()))?;
     self.inner.popups.settled().await;
@@ -249,10 +238,7 @@ impl WebKitBrowser {
   /// closed here too, as `wkBrowser._onPageProxyDestroyed` closes it: the
   /// page answers nothing again, and its `close` event is what tells the
   /// context.
-  fn page_proxy_destroyed(&self, params: &serde_json::Value) {
-    let Some(proxy_id) = params.get("pageProxyId").and_then(serde_json::Value::as_str) else {
-      return;
-    };
+  fn page_proxy_destroyed(&self, proxy_id: &str) {
     let gone = {
       let mut pages = self
         .inner
@@ -315,38 +301,29 @@ impl WebKitBrowser {
         };
         let Some(inner) = browser.upgrade() else { break };
         let browser = WebKitBrowser { inner };
-        if env.method.as_deref() == Some(protocol::EVT_PAGE_PROXY_DESTROYED) {
-          browser.page_proxy_destroyed(&env.params);
-          continue;
-        }
-        if env.method.as_deref() != Some("Playwright.pageProxyCreated") {
-          continue;
-        }
-        let Some(proxy_id) = env.params.get("pageProxyId").and_then(serde_json::Value::as_str) else {
-          continue;
+        let created = match env.event() {
+          Some(WebKitEvent::PlaywrightPageProxyDestroyed(gone)) => {
+            browser.page_proxy_destroyed(&gone.page_proxy_id);
+            continue;
+          },
+          Some(WebKitEvent::PlaywrightPageProxyCreated(created)) => created,
+          _ => continue,
         };
-        let opener = env
-          .params
-          .get("openerId")
-          .and_then(serde_json::Value::as_str)
-          .map(String::from);
-        let context_id = env
-          .params
-          .get("browserContextId")
-          .and_then(serde_json::Value::as_str)
-          .map(String::from);
+        let proxy_id = created.page_proxy_id;
+        let opener = created.opener_id;
+        let context_id = Some(created.browser_context_id);
         let claim = browser.inner.popups.in_flight.claim();
         if opener.is_none() {
           let parked = ParkedProxy {
-            proxy_id: proxy_id.to_string(),
+            proxy_id: proxy_id.clone(),
             context_id: context_id.clone(),
             claim: Arc::clone(&claim),
           };
-          if !browser.inner.create_ledger.try_claim_ownerless(proxy_id, parked) {
+          if !browser.inner.create_ledger.try_claim_ownerless(&proxy_id, parked) {
             continue;
           }
         }
-        popups.spawn(browser.claim_popup_proxy(proxy_id.to_string(), context_id, opener, claim));
+        popups.spawn(browser.claim_popup_proxy(proxy_id, context_id, opener, claim));
       }
       popups.abort_all();
       while let Some(result) = popups.join_next().await {
@@ -425,27 +402,36 @@ impl WebKitBrowser {
   /// legacy `new_context(None)` callsite.
   ///
   async fn create_raw_context(&self, proxy: Option<&crate::options::ProxyConfig>) -> Result<String> {
-    let mut params = CreateContextParams::default();
-    if let Some(p) = proxy {
-      // Windows WebKit's curl resolves names locally for `socks5://`;
-      // Playwright's `socks5h://` hands them to the proxy (`wkBrowser.ts`).
-      let server = p.server_origin();
-      params.proxy_server = Some(if cfg!(windows) {
+    // Windows WebKit's curl resolves names locally for `socks5://`;
+    // Playwright's `socks5h://` hands them to the proxy (`wkBrowser.ts`).
+    let server = proxy.map(|proxy| {
+      let server = proxy.server_origin();
+      if cfg!(windows) {
         server.replacen("socks5://", "socks5h://", 1)
       } else {
         server
-      });
-      params.proxy_bypass_list = p.bypass_list();
-    }
-    let resp = self
-      .inner
-      .root
-      .send(protocol::PLAYWRIGHT_CREATE_CONTEXT, serde_json::to_value(&params)?)
-      .await
-      .map_err(BrowserError::from)?;
-    let parsed: CreateContextResult =
-      serde_json::from_value(resp).map_err(|e| FerriError::protocol("Playwright.createContext", e.to_string()))?;
-    Ok(parsed.browser_context_id)
+      }
+    });
+    let bypass = proxy.and_then(crate::options::ProxyConfig::bypass_list);
+    let command = playwright::CreateContext {
+      proxy_server: server.as_deref(),
+      proxy_bypass_list: bypass.as_deref(),
+      enable_storage_partitioning: None,
+    };
+    Ok(self.send(&command).await?.browser_context_id)
+  }
+
+  async fn send<C: ferridriver_webkit_proto::Command>(&self, command: &C) -> Result<C::Response> {
+    Ok(self.inner.root.send(command).await.map_err(BrowserError::from)?)
+  }
+
+  async fn set_download_behavior(&self, context: &str, behavior: playwright::Behavior) -> Result<()> {
+    let command = playwright::SetDownloadBehavior {
+      behavior: Some(behavior),
+      download_path: Some(&self.inner.downloads_dir.to_string_lossy()),
+      browser_context_id: Some(context),
+    };
+    self.send(&command).await.map(|_| ())
   }
 
   /// # Errors
@@ -458,19 +444,7 @@ impl WebKitBrowser {
     // (Playwright's WKBrowserContext.initialize sends it for every
     // context) — without it, downloads in a fresh context are denied
     // and terminate as 'cancelled'.
-    self
-      .inner
-      .root
-      .send(
-        "Playwright.setDownloadBehavior",
-        json!({
-          "behavior": "allow",
-          "downloadPath": self.inner.downloads_dir.to_string_lossy(),
-          "browserContextId": ctx_id.clone(),
-        }),
-      )
-      .await
-      .map_err(BrowserError::from)?;
+    self.set_download_behavior(&ctx_id, playwright::Behavior::Allow).await?;
     Ok(ctx_id)
   }
 
@@ -488,8 +462,7 @@ impl WebKitBrowser {
   ///
   /// Returns an error when [`Self::new_context`] fails, or when the
   /// `Playwright.setDownloadBehavior` (for `accept_downloads: Some(false)`) or
-  /// `Playwright.setIgnoreCertificateErrors` command fails. A failed `Playwright.setLanguages` is
-  /// ignored.
+  /// `Playwright.setIgnoreCertificateErrors` or `Playwright.setLanguages` command fails.
   pub async fn new_context_with_options(
     &self,
     options: Option<&crate::options::BrowserContextOptions>,
@@ -497,48 +470,31 @@ impl WebKitBrowser {
     let proxy = options.and_then(|o| o.proxy.as_ref());
     let ctx_id = self.create_raw_context(proxy).await?;
     let behavior = if options.and_then(|o| o.accept_downloads) == Some(false) {
-      "deny"
+      playwright::Behavior::Deny
     } else {
-      "allow"
+      playwright::Behavior::Allow
     };
-    let download_fut = self.inner.root.send(
-      "Playwright.setDownloadBehavior",
-      json!({
-        "behavior": behavior,
-        "downloadPath": self.inner.downloads_dir.to_string_lossy(),
-        "browserContextId": ctx_id.clone(),
-      }),
-    );
     let certs_fut = async {
       if options.and_then(|o| o.ignore_https_errors) == Some(true) {
-        self
-          .inner
-          .root
-          .send(
-            "Playwright.setIgnoreCertificateErrors",
-            json!({ "browserContextId": ctx_id.clone(), "ignore": true }),
-          )
-          .await
-          .map(|_| ())
-      } else {
-        Ok(())
+        let command = playwright::SetIgnoreCertificateErrors {
+          browser_context_id: Some(&ctx_id),
+          ignore: true,
+        };
+        self.send(&command).await?;
       }
+      Ok(())
     };
     let langs_fut = async {
-      if let Some(locale) = options.and_then(|o| o.locale.as_deref()) {
-        let _ = self
-          .inner
-          .root
-          .send(
-            "Playwright.setLanguages",
-            json!({ "browserContextId": ctx_id.clone(), "languages": [locale] }),
-          )
-          .await;
+      if let Some(locale) = options.and_then(|o| o.locale.clone()) {
+        let command = playwright::SetLanguages {
+          languages: &[locale],
+          browser_context_id: Some(&ctx_id),
+        };
+        self.send(&command).await?;
       }
+      Ok(())
     };
-    let (dl_res, cert_res, ()) = tokio::join!(download_fut, certs_fut, langs_fut);
-    dl_res.map_err(BrowserError::from)?;
-    cert_res.map_err(BrowserError::from)?;
+    tokio::try_join!(self.set_download_behavior(&ctx_id, behavior), certs_fut, langs_fut)?;
     if let Some(opts) = options {
       self
         .inner
@@ -579,15 +535,9 @@ impl WebKitBrowser {
       .unwrap_or_else(std::sync::PoisonError::into_inner)
       .remove(browser_context_id);
     self
-      .inner
-      .root
-      .send(
-        protocol::PLAYWRIGHT_DELETE_CONTEXT,
-        json!({ "browserContextId": browser_context_id }),
-      )
+      .send(&playwright::DeleteContext { browser_context_id })
       .await
-      .map_err(BrowserError::from)?;
-    Ok(())
+      .map(|_| ())
   }
 
   /// `Playwright.createPage` → returns the registered page-proxy [`Session`].
@@ -597,26 +547,17 @@ impl WebKitBrowser {
   ///
   /// Returns an error when the `Playwright.createPage` command fails or its reply carries no page
   /// proxy id.
-  pub async fn create_page(&self, browser_context_id: Option<&str>) -> Result<Session> {
-    let params = CreatePageParams {
-      browser_context_id: browser_context_id
-        .or(self.inner.default_context.as_deref())
-        .map(String::from),
-    };
+  pub async fn create_page(&self, browser_context_id: Option<&str>, background: bool) -> Result<Session> {
     // Ledger bracket: `pageProxyCreated` for this proxy can arrive
     // before the response; while the create is in flight the popup
     // listener parks no-opener proxies instead of claiming them.
     self.inner.create_ledger.begin_create();
-    let resp = self
-      .inner
-      .root
-      .send(protocol::PLAYWRIGHT_CREATE_PAGE, serde_json::to_value(&params)?)
-      .await
-      .map_err(BrowserError::from);
-    let parsed: Result<CreatePageResult> = resp.map_err(FerriError::from).and_then(|r| {
-      serde_json::from_value(r).map_err(|e| FerriError::protocol("Playwright.createPage", e.to_string()))
-    });
-    match parsed {
+    let command = playwright::CreatePage {
+      background: Some(background),
+      browser_context_id: browser_context_id.or(self.inner.default_context.as_deref()),
+    };
+    let created = self.send(&command).await;
+    match created {
       Ok(parsed) => {
         self.inner.create_ledger.end_create(Some(&parsed.page_proxy_id));
         Ok(self.inner.conn.page_proxy_session(parsed.page_proxy_id))
@@ -661,8 +602,9 @@ impl WebKitBrowser {
     url: &str,
     browser_context_id: Option<&str>,
     viewport: Option<&crate::options::ViewportConfig>,
+    options: crate::options::NewPageOptions,
   ) -> Result<AnyPage> {
-    let proxy = self.create_page(browser_context_id).await?;
+    let proxy = self.create_page(browser_context_id, options.background).await?;
     let resolved_ctx = browser_context_id
       .or(self.inner.default_context.as_deref())
       .map(String::from);
@@ -702,13 +644,8 @@ impl WebKitBrowser {
   /// # Errors
   ///
   /// Returns an error when the `Playwright.getInfo` command fails.
-  pub async fn info(&self) -> Result<serde_json::Value> {
-    self
-      .inner
-      .root
-      .send(protocol::PLAYWRIGHT_GET_INFO, json!({}))
-      .await
-      .map_err(|e| BrowserError::from(e).into())
+  pub async fn info(&self) -> Result<playwright::GetInfoResponse> {
+    self.send(&playwright::GetInfo {}).await
   }
 }
 
@@ -749,7 +686,7 @@ fn spawn_browser_process(config: &LaunchConfig) -> std::result::Result<SpawnedBr
 /// into per-page [`crate::download::Download`] handles.
 fn spawn_download_listener(
   root: &Session,
-  mut rx: tokio::sync::mpsc::UnboundedReceiver<protocol::Envelope>,
+  mut rx: tokio::sync::mpsc::UnboundedReceiver<super::protocol::Envelope>,
   pages: Arc<Mutex<Vec<WebKitPage>>>,
   downloads_dir: Arc<std::path::Path>,
   mut stopping: tokio::sync::watch::Receiver<bool>,
@@ -784,29 +721,15 @@ async fn download_begun(file: &std::path::Path) {
 }
 
 fn handle_download_event(
-  env: &protocol::Envelope,
+  env: &super::protocol::Envelope,
   pages: &Arc<Mutex<Vec<WebKitPage>>>,
   downloads_dir: &std::path::Path,
   cancel_session: &Session,
 ) {
-  match env.method.as_deref() {
-    Some("Playwright.downloadCreated") => {
-      let Some(page_proxy_id) = env.params.get("pageProxyId").and_then(serde_json::Value::as_str) else {
-        return;
-      };
-      let uuid = env
-        .params
-        .get("uuid")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .to_string();
-      let url = env
-        .params
-        .get("url")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .to_string();
-      let Some(page) = find_page(pages, page_proxy_id) else {
+  match env.event() {
+    Some(WebKitEvent::PlaywrightDownloadCreated(created)) => {
+      let (uuid, url) = (created.uuid, created.url);
+      let Some(page) = find_page(pages, &created.page_proxy_id) else {
         return;
       };
       let Some(arc_page) = page.page_backref.upgrade() else {
@@ -826,7 +749,7 @@ fn handle_download_event(
         Box::pin(async move {
           download_begun(&file).await;
           session
-            .send_typed(&ferridriver_webkit_proto::playwright::CancelDownload { uuid: &uuid })
+            .send(&playwright::CancelDownload { uuid: &uuid })
             .await
             .map(|_| ())
             .map_err(|e| crate::error::FerriError::Backend(format!("Playwright.cancelDownload: {e}")))
@@ -849,7 +772,7 @@ fn handle_download_event(
       // the Page.Events.Download event once the filename is known.
       page.download_manager.register_pending(&download);
     },
-    Some("Playwright.provisionalLoadFailed") => {
+    Some(WebKitEvent::PlaywrightProvisionalLoadFailed(failed)) => {
       // Main-frame provisional load failed (aborted route,
       // interception error, ...). The failing request lives on the
       // provisional target session whose events never reach the
@@ -857,20 +780,17 @@ fn handle_download_event(
       // `pageProxyId` inside `params` (browser-session routing) —
       // so the pending `goto` is failed from here. Mirrors
       // `wkPage._onProvisionalLoadFailed`.
-      handle_provisional_load_failed(&env.params, pages);
+      if let Some(page) = find_page(pages, &failed.page_proxy_id) {
+        page
+          .lifecycle
+          .mark_provisional_failed(Some(failed.loader_id), failed.error);
+      }
     },
-    Some("Playwright.downloadFilenameSuggested") => {
-      let uuid = env.params.get("uuid").and_then(serde_json::Value::as_str).unwrap_or("");
-      let suggested = env
-        .params
-        .get("suggestedFilename")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    Some(WebKitEvent::PlaywrightDownloadFilenameSuggested(named)) => {
       let pages_snapshot: Vec<WebKitPage> = pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
       for p in &pages_snapshot {
-        if let Some(dl) = p.download_manager.peek_for_guid(uuid) {
-          dl.filename_suggested(suggested);
+        if let Some(dl) = p.download_manager.peek_for_guid(&named.uuid) {
+          dl.filename_suggested(named.suggested_filename);
           // Now that the filename is known, fire the Download
           // event to JS listeners (Playwright parity — see
           // `server/download.ts::Download._fireDownloadEvent`).
@@ -879,19 +799,14 @@ fn handle_download_event(
         }
       }
     },
-    Some("Playwright.downloadFinished") => {
-      let uuid = env.params.get("uuid").and_then(serde_json::Value::as_str).unwrap_or("");
-      let error = env
-        .params
-        .get("error")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(std::string::ToString::to_string);
+    Some(WebKitEvent::PlaywrightDownloadFinished(finished)) => {
+      let uuid = finished.uuid;
+      let error = Some(finished.error).filter(|error| !error.is_empty());
       let pages_snapshot: Vec<WebKitPage> = pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
       for p in &pages_snapshot {
-        if let Some(dl) = p.download_manager.take_for_guid(uuid) {
+        if let Some(dl) = p.download_manager.take_for_guid(&uuid) {
           match error.as_deref() {
-            None => dl.report_finished(Some(downloads_dir.join(uuid)), None),
+            None => dl.report_finished(Some(downloads_dir.join(&uuid)), None),
             Some(reason) => p.download_manager.report_canceled(&dl, reason),
           }
           break;
@@ -899,24 +814,6 @@ fn handle_download_event(
       }
     },
     _ => {},
-  }
-}
-
-fn handle_provisional_load_failed(params: &serde_json::Value, pages: &Arc<Mutex<Vec<WebKitPage>>>) {
-  let Some(page_proxy_id) = params.get("pageProxyId").and_then(serde_json::Value::as_str) else {
-    return;
-  };
-  let err = params
-    .get("error")
-    .and_then(serde_json::Value::as_str)
-    .unwrap_or("provisional load failed")
-    .to_string();
-  let loader_id = params
-    .get("loaderId")
-    .and_then(serde_json::Value::as_str)
-    .map(str::to_string);
-  if let Some(page) = find_page(pages, page_proxy_id) {
-    page.lifecycle.mark_provisional_failed(loader_id, err);
   }
 }
 
@@ -979,8 +876,8 @@ mod ownership_tests {
         ));
       if popup {
         for event in [
-          json!({"method":"Playwright.pageProxyCreated","params":{"pageProxyId":"popup"}}),
-          json!({"method":"Target.targetCreated","pageProxyId":"popup","params":{"targetInfo":{"targetId":"target","type":"page"}}}),
+          serde_json::json!({"method":"Playwright.pageProxyCreated","params":{"browserContextId":"context","pageProxyId":"popup"}}),
+          serde_json::json!({"method":"Target.targetCreated","pageProxyId":"popup","params":{"targetInfo":{"targetId":"target","type":"page"}}}),
         ] {
           let mut bytes = serde_json::to_vec(&event).unwrap();
           bytes.push(0);

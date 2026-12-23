@@ -1,8 +1,7 @@
 //! `WebKitPage` file upload, interception, exposed functions, init scripts, and lifecycle.
 
 use super::{
-  CONTEXT_MENU_SUPPRESSOR, DESKTOP_ORIENTATION_SHIM, Ordering, Result, SAFARI_SURFACE_SHIM, WebKitPage, conn_err, json,
-  protocol,
+  CONTEXT_MENU_SUPPRESSOR, DESKTOP_ORIENTATION_SHIM, Ordering, Result, SAFARI_SURFACE_SHIM, WebKitPage, conn_err,
 };
 
 impl WebKitPage {
@@ -20,10 +19,11 @@ impl WebKitPage {
   /// Returns an error when the `Playwright.grantFileReadAccess` or `DOM.setInputFiles` command
   /// fails.
   pub async fn set_input_files_element(&self, element: &super::super::WebKitElement, paths: &[String]) -> Result<()> {
-    let grant = self.browser.send(
-      protocol::PLAYWRIGHT_GRANT_FILE_READ_ACCESS,
-      json!({ "pageProxyId": &*self.proxy_id, "paths": paths }),
-    );
+    let access = ferridriver_webkit_proto::playwright::GrantFileReadAccess {
+      page_proxy_id: &self.proxy_id,
+      paths,
+    };
+    let grant = self.browser.send(&access);
     let set = element.set_input_files(paths);
     let (grant_result, set_result) = tokio::join!(grant, set);
     grant_result.map_err(conn_err)?;
@@ -49,12 +49,9 @@ impl WebKitPage {
     // A resource served from the page's memory cache is never requested,
     // so no route would see it. Pipeline all three setup calls in order.
     let (r1, r2, r3) = tokio::join!(
-      target.send_typed(&ferridriver_webkit_proto::network::SetInterceptionEnabled { enabled: true }),
-      target.send_typed(&ferridriver_webkit_proto::network::SetResourceCachingDisabled { disabled: true }),
-      target.send(
-        "Network.addInterception",
-        json!({ "url": ".*", "stage": "request", "isRegex": true }),
-      ),
+      target.send(&ferridriver_webkit_proto::network::SetInterceptionEnabled { enabled: true }),
+      target.send(&ferridriver_webkit_proto::network::SetResourceCachingDisabled { disabled: true }),
+      target.send(&super::INTERCEPT_EVERYTHING),
     );
     r1.map_err(conn_err)?;
     r2.map_err(conn_err)?;
@@ -92,9 +89,9 @@ impl WebKitPage {
   /// Never fails; a failed `Page.setInterceptFileChooserDialog` is ignored and the `Result` matches
   /// the other backends' signature.
   pub async fn enable_file_chooser_intercept(&self) -> Result<()> {
-    let _ = self
-      .target_session()
-      .send_typed(&ferridriver_webkit_proto::page::SetInterceptFileChooserDialog { enabled: true })
+    self.file_choosers_intercepted.store(true, Ordering::Release);
+    self
+      .tell_process(vec![super::settings::intercept_file_choosers()])
       .await;
     Ok(())
   }
@@ -131,13 +128,9 @@ impl WebKitPage {
   async fn evaluate_in_frame_contexts(&self, expression: &str) {
     let contexts: Vec<i64> = self.frame_contexts.read().await.values().copied().collect();
     for context_id in contexts {
-      let _ = self
-        .target_session()
-        .send(
-          protocol::RUNTIME_EVALUATE,
-          json!({ "expression": expression, "contextId": context_id }),
-        )
-        .await;
+      if let Err(error) = self.evaluate_in_context(expression, true, Some(context_id)).await {
+        tracing::debug!(%error, "a frame went away before a script ran in it");
+      }
     }
   }
 
@@ -149,7 +142,7 @@ impl WebKitPage {
   pub(crate) async fn expose_binding_pre_doc(&self, name: &str, binding: crate::backend::PageBinding) -> Result<()> {
     if !self.binding_initialized.swap(true, Ordering::SeqCst) {
       self
-        .send_typed(&ferridriver_webkit_proto::runtime::AddBinding { name: "__fd_binding__" })
+        .send(&ferridriver_webkit_proto::runtime::AddBinding { name: "__fd_binding__" })
         .await?;
       self
         .add_init_script(crate::backend::common::BINDING_CONTROLLER_JS)
@@ -196,7 +189,7 @@ impl WebKitPage {
       return Ok(());
     }
     self
-      .send_typed(&ferridriver_webkit_proto::runtime::AddBinding { name: "__fd_binding__" })
+      .send(&ferridriver_webkit_proto::runtime::AddBinding { name: "__fd_binding__" })
       .await?;
     self
       .add_init_script(crate::backend::common::BINDING_CONTROLLER_JS)
@@ -229,7 +222,7 @@ impl WebKitPage {
   pub(crate) async fn expose_callback_pre_doc(&self, name: &str, binding: crate::backend::PageBinding) -> Result<()> {
     if !self.binding_initialized.swap(true, Ordering::SeqCst) {
       self
-        .send_typed(&ferridriver_webkit_proto::runtime::AddBinding { name: "__fd_binding__" })
+        .send(&ferridriver_webkit_proto::runtime::AddBinding { name: "__fd_binding__" })
         .await?;
       self
         .add_init_script(crate::backend::common::BINDING_CONTROLLER_JS)
@@ -300,7 +293,7 @@ impl WebKitPage {
   pub(super) async fn flush_bootstrap_script(&self) -> Result<()> {
     let joined = self.bootstrap_source().await;
     self
-      .send_typed(&ferridriver_webkit_proto::page::SetBootstrapScript { source: Some(&joined) })
+      .send(&ferridriver_webkit_proto::page::SetBootstrapScript { source: Some(&joined) })
       .await?;
     Ok(())
   }
@@ -320,7 +313,7 @@ impl WebKitPage {
       page_proxy_id: &self.proxy_id,
       run_before_unload: Some(run_before_unload),
     };
-    match tokio::time::timeout(std::time::Duration::from_secs(2), self.browser.send_typed(&command)).await {
+    match tokio::time::timeout(std::time::Duration::from_secs(2), self.browser.send(&command)).await {
       Ok(Ok(_)) => {},
       Ok(Err(error)) => tracing::debug!(%error, "the page was closed already"),
       Err(_) => tracing::debug!("the page takes its time to close"),

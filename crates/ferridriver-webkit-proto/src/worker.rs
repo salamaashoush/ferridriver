@@ -34,7 +34,7 @@ impl Command for Enable {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Initialized<'a> {
   pub worker_id: &'a str,
@@ -45,7 +45,7 @@ impl Command for Initialized<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendMessageToWorker<'a> {
   pub worker_id: &'a str,

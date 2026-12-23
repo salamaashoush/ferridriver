@@ -36,11 +36,9 @@ impl WebKitEvents {
   pub async fn next(&mut self) -> Option<WebKitEvent> {
     loop {
       let envelope = self.envelopes.recv().await?;
+      let params = serde_json::from_str(envelope.params()).unwrap_or_default();
       if let Some(method) = envelope.method {
-        return Some(WebKitEvent {
-          method,
-          params: envelope.params,
-        });
+        return Some(WebKitEvent { method, params });
       }
     }
   }
@@ -70,7 +68,7 @@ impl WebKitSession {
     self
       .page
       .target_session()
-      .send(method, params)
+      .send_raw(method, params)
       .await
       .map_err(Into::into)
   }

@@ -1,6 +1,6 @@
 //! Unit tests for `WebKit` event dispatch and cookie/frame helpers.
 
-use super::dispatch::{apply_frame_event, handle_frame_navigated, lock_cache};
+use super::dispatch::{apply_frame_event, frame_info, lock_cache};
 use super::interception::fulfilled_mime_type;
 use super::network::parse_remote_address;
 use super::*;
@@ -27,16 +27,21 @@ mod frame_event_tests {
       name: String::new(),
       url: "https://example.com/restored".into(),
     };
-    let navigated = crate::backend::webkit::protocol::Envelope {
-      id: None,
-      method: Some("Page.frameNavigated".into()),
-      params: serde_json::json!({"frame": {"id": root.frame_id, "url": root.url}}),
-      result: None,
-      error: None,
-      page_proxy_id: None,
+    let frame = page::Frame {
+      id: root.frame_id.clone(),
+      parent_id: None,
+      loader_id: "1".into(),
+      name: None,
+      url: root.url.clone(),
+      security_origin: String::new(),
+      mime_type: String::new(),
     };
-    apply_frame_event(&mut lock_cache(&cache), &navigated);
-    handle_frame_navigated(&navigated.params, &emitter);
+    let info = frame_info(&frame);
+    apply_frame_event(
+      &mut lock_cache(&cache),
+      &WebKitEvent::PageFrameNavigated(page::FrameNavigatedEvent { frame }),
+    );
+    emitter.emit(crate::events::PageEvent::FrameNavigated(info));
     cache.lock().unwrap().seed(vec![
       root,
       crate::backend::FrameInfo {
@@ -116,17 +121,5 @@ mod event_tests {
     let v6 = parse_remote_address("::1:443").unwrap();
     assert_eq!((v6.ip_address.as_str(), v6.port), ("[::1]", 443));
     assert!(parse_remote_address("no-port").is_none());
-  }
-
-  #[test]
-  fn only_the_live_target_crashing_is_a_crash() {
-    let crashed = serde_json::json!({ "targetId": "page-2", "crashed": true });
-    assert!(super::live_target_crashed(&crashed, "page-2"));
-    assert!(!super::live_target_crashed(&crashed, "page-3"), "a replaced target");
-    let swapped = serde_json::json!({ "targetId": "page-2" });
-    assert!(
-      !super::live_target_crashed(&swapped, "page-2"),
-      "a process swap destroys without crashing"
-    );
   }
 }

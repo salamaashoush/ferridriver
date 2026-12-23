@@ -371,6 +371,11 @@ impl BidiPage {
         }),
       )
       .await?;
+    // Whether it closes is for the page's user to say, and
+    // `contextDestroyed` tells.
+    if opts.run_before_unload == Some(true) {
+      return Ok(());
+    }
     // `swap` dedupes against the main listener's `contextDestroyed`
     // branch, which also emits `Close` when Firefox tears the context
     // down on its own.

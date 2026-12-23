@@ -2,7 +2,6 @@
 
 use super::{
   Arc, FerriError, FrameInfo, NavLifecycle, Ordering, Response, Result, Value, WebKitPage, collect_frames, conn_err,
-  json,
 };
 
 impl WebKitPage {
@@ -12,9 +11,7 @@ impl WebKitPage {
   ///
   /// Returns an error when the `Page.getResourceTree` command fails.
   pub async fn get_frame_tree(&self) -> Result<Vec<FrameInfo>> {
-    let resp = self
-      .send_typed(&ferridriver_webkit_proto::page::GetResourceTree {})
-      .await?;
+    let resp = self.send(&ferridriver_webkit_proto::page::GetResourceTree {}).await?;
     let mut frames = Vec::new();
     collect_frames(resp.frame_tree, None, &mut frames);
     Ok(frames)
@@ -32,7 +29,7 @@ impl WebKitPage {
   /// Returns an error when the `DOM.describeNode` command fails.
   pub async fn content_frame_id(&self, object_id: &str) -> Result<Option<String>> {
     let resp = self
-      .send_typed(&ferridriver_webkit_proto::dom::DescribeNode { object_id })
+      .send(&ferridriver_webkit_proto::dom::DescribeNode { object_id })
       .await?;
     Ok(resp.content_frame_id)
   }
@@ -56,7 +53,7 @@ impl WebKitPage {
   ) -> Result<()> {
     let ctx_id = self.resolve_frame_context(parent_frame_id).await?;
     let resolved = self
-      .send_typed(&ferridriver_webkit_proto::dom::ResolveNode {
+      .send(&ferridriver_webkit_proto::dom::ResolveNode {
         frame_id: Some(child_frame_id),
         execution_context_id: Some(ctx_id),
         ..Default::default()
@@ -71,17 +68,16 @@ impl WebKitPage {
       .ok_or_else(|| FerriError::protocol("DOM.resolveNode", "frame owner has no objectId"))?;
     let declaration =
       format!("function(frameId) {{ const s = window[{streamer_global:?}]; if (s) s.markIframe(this, frameId); }}");
-    let call = self
-      .call_function_on(json!({
-        "functionDeclaration": declaration,
-        "objectId": object_id,
-        "arguments": [{ "value": child_frame_id }],
-        "returnByValue": true,
-      }))
-      .await
-      .map_err(conn_err);
+    let arguments = [super::remote::by_value(child_frame_id)];
+    let mark = ferridriver_webkit_proto::runtime::CallFunctionOn {
+      function_declaration: &declaration,
+      arguments: Some(&arguments),
+      return_by_value: Some(true),
+      ..Default::default()
+    };
+    let call = self.call_on(&object_id, &mark).await;
     let _ = self
-      .send_typed(&ferridriver_webkit_proto::runtime::ReleaseObject { object_id: &object_id })
+      .send(&ferridriver_webkit_proto::runtime::ReleaseObject { object_id: &object_id })
       .await;
     call.map(|_| ())
   }
@@ -94,7 +90,7 @@ impl WebKitPage {
     let target_id = self.target_id();
     self
       .proxy
-      .send_typed(&ferridriver_webkit_proto::target::Activate { target_id: &target_id })
+      .send(&ferridriver_webkit_proto::target::Activate { target_id: &target_id })
       .await
       .map_err(conn_err)?;
     Ok(())
@@ -142,14 +138,12 @@ impl WebKitPage {
     self.lifecycle.reset();
     let parsed = tokio::time::timeout_at(
       crate::backend::deadline_for(timeout_ms),
-      self
-        .browser
-        .send_typed(&ferridriver_webkit_proto::playwright::Navigate {
-          url,
-          page_proxy_id: &self.proxy_id,
-          frame_id: None,
-          referrer,
-        }),
+      self.browser.send(&ferridriver_webkit_proto::playwright::Navigate {
+        url,
+        page_proxy_id: &self.proxy_id,
+        frame_id: None,
+        referrer,
+      }),
     )
     .await
     .map_err(|_| FerriError::timeout(format!("navigating to {url}"), timeout_ms))?
@@ -237,7 +231,7 @@ impl WebKitPage {
   /// Returns an error when the page is closed or the `Heap.gc` command fails.
   pub async fn request_gc(&self) -> Result<()> {
     self.ensure_open()?;
-    self.send_typed(&ferridriver_webkit_proto::heap::Gc {}).await?;
+    self.send(&ferridriver_webkit_proto::heap::Gc {}).await?;
     Ok(())
   }
 
@@ -251,9 +245,7 @@ impl WebKitPage {
     self.reset_realm();
     self.nav_request_slot.clear();
     self.lifecycle.reset();
-    self
-      .send_typed(&ferridriver_webkit_proto::page::Reload::default())
-      .await?;
+    self.send(&ferridriver_webkit_proto::page::Reload::default()).await?;
     self.wait_for_lifecycle(lifecycle, timeout_ms, None).await?;
     Ok(self.await_nav_response(crate::network::NAV_REQUEST_GRACE).await)
   }
@@ -264,7 +256,9 @@ impl WebKitPage {
   /// missing history entry (which yields `Ok(None)`), or when the new document fails to load. A
   /// `FerriError::Timeout` comes back when `lifecycle` is not reached within `timeout_ms`.
   pub async fn go_back(&self, lifecycle: NavLifecycle, timeout_ms: u64) -> Result<Option<Response>> {
-    self.history_traverse("Page.goBack", lifecycle, timeout_ms).await
+    self
+      .history_traverse(ferridriver_webkit_proto::page::GoBack {}, lifecycle, timeout_ms)
+      .await
   }
 
   /// # Errors
@@ -273,15 +267,22 @@ impl WebKitPage {
   /// a missing history entry (which yields `Ok(None)`), or when the new document fails to load. A
   /// `FerriError::Timeout` comes back when `lifecycle` is not reached within `timeout_ms`.
   pub async fn go_forward(&self, lifecycle: NavLifecycle, timeout_ms: u64) -> Result<Option<Response>> {
-    self.history_traverse("Page.goForward", lifecycle, timeout_ms).await
+    self
+      .history_traverse(ferridriver_webkit_proto::page::GoForward {}, lifecycle, timeout_ms)
+      .await
   }
 
-  async fn history_traverse(&self, method: &str, lifecycle: NavLifecycle, timeout_ms: u64) -> Result<Option<Response>> {
+  async fn history_traverse<C: ferridriver_webkit_proto::Command>(
+    &self,
+    step: C,
+    lifecycle: NavLifecycle,
+    timeout_ms: u64,
+  ) -> Result<Option<Response>> {
     self.ensure_open()?;
     self.reset_realm();
     self.nav_request_slot.clear();
     self.lifecycle.reset();
-    if let Err(e) = self.target_session().send(method, json!({})).await {
+    if let Err(e) = self.target_session().send(&step).await {
       // No history entry in that direction: Playwright maps the
       // protocol's "Failed to go" to a null response without waiting
       // (`wkPage.ts::goBack`/`goForward`).

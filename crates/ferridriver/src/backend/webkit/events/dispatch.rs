@@ -2,12 +2,19 @@
 
 use std::sync::Arc;
 
+use ferridriver_webkit_proto::dialog::JavascriptDialogOpeningEvent;
+use ferridriver_webkit_proto::page::{Frame, FrameAttachedEvent};
+use ferridriver_webkit_proto::runtime::{ExecutionContextDescription, ExecutionContextType};
+use ferridriver_webkit_proto::target::TargetInfoType;
+use ferridriver_webkit_proto::{WebKitEvent, console as proto};
 use serde_json::Value;
 use tokio::sync::RwLock;
 
 use super::TargetListenerCtx;
-use super::network::pw_remote_object_to_backing;
+use crate::backend::FrameInfo;
 use crate::backend::webkit::connection::Session;
+use crate::backend::webkit::protocol::Envelope;
+use crate::backend::webkit::remote;
 use crate::console_message::{ConsoleMessage, ConsoleMessageLocation};
 use crate::context::DialogEvent;
 
@@ -21,39 +28,20 @@ pub(super) type FrameContexts = Arc<tokio::sync::RwLock<rustc_hash::FxHashMap<St
 pub(super) type FrameCache = Arc<std::sync::Mutex<crate::frame_cache::FrameCache>>;
 
 pub(super) async fn handle_exec_context_created(
-  params: &Value,
+  context: &ExecutionContextDescription,
   frame_contexts: &FrameContexts,
   utility_contexts: &FrameContexts,
 ) {
-  let Some(ctx) = params.get("context") else {
-    return;
+  // Only the frame's own world counts as its context, as the CDP tracker's
+  // `isDefault` has it. The utility world is announced right after it for
+  // the same frame; in its place, frame-scoped evaluates would not see what
+  // the page put on its global object.
+  let contexts = match context.r#type {
+    ExecutionContextType::Normal => frame_contexts,
+    ExecutionContextType::User if context.name == crate::backend::webkit::page::UTILITY_WORLD_NAME => utility_contexts,
+    _ => return,
   };
-  if ctx.get("type").and_then(Value::as_str) == Some("user")
-    && ctx.get("name").and_then(Value::as_str) == Some(crate::backend::webkit::page::UTILITY_WORLD_NAME)
-    && let (Some(frame_id), Some(id)) = (
-      ctx.get("frameId").and_then(Value::as_str),
-      ctx.get("id").and_then(Value::as_i64),
-    )
-  {
-    utility_contexts.write().await.insert(frame_id.to_string(), id);
-    return;
-  }
-  // Track only the frame's normal (main-world) context — mirrors the CDP
-  // tracker's `isDefault` filter. WebKit announces the utility world
-  // (`__playwright_utility_world__`, type "user") right after the normal
-  // one for the same frameId; letting it overwrite the entry anchored
-  // frame-scoped evaluates in the utility world, where page-visible
-  // globals (e.g. the WebSocket mock's dispatch hook) don't exist.
-  if ctx.get("type").and_then(Value::as_str) != Some("normal") {
-    return;
-  }
-  let Some(frame_id) = ctx.get("frameId").and_then(Value::as_str) else {
-    return;
-  };
-  let Some(id) = ctx.get("id").and_then(Value::as_i64) else {
-    return;
-  };
-  frame_contexts.write().await.insert(frame_id.to_string(), id);
+  contexts.write().await.insert(context.frame_id.clone(), context.id);
 }
 
 /// Keeps a page's frame cache in wire order, from the connection's
@@ -67,7 +55,7 @@ pub(super) async fn handle_exec_context_created(
 #[derive(Clone)]
 pub(crate) struct FrameTracker {
   cache: FrameCache,
-  provisional: Arc<std::sync::Mutex<rustc_hash::FxHashMap<String, Vec<crate::backend::webkit::protocol::Envelope>>>>,
+  provisional: Arc<std::sync::Mutex<rustc_hash::FxHashMap<String, Vec<WebKitEvent>>>>,
 }
 
 impl FrameTracker {
@@ -82,7 +70,9 @@ impl FrameTracker {
   pub(crate) fn track_target(&self, target: &Session) {
     let cache = Arc::clone(&self.cache);
     target.observe(Arc::new(move |env| {
-      apply_frame_event(&mut lock_cache(&cache), env);
+      if let Some(event) = frame_event(env) {
+        apply_frame_event(&mut lock_cache(&cache), &event);
+      }
     }));
   }
 
@@ -90,25 +80,14 @@ impl FrameTracker {
   pub(crate) fn track_proxy(&self, proxy: &Session) {
     let tracker = self.clone();
     let session = proxy.clone();
-    proxy.observe(Arc::new(move |env| match env.method.as_deref() {
-      Some("Target.targetCreated") => {
-        let Some(info) = env.params.get("targetInfo") else {
-          return;
-        };
-        let provisional = info.get("isProvisional").and_then(Value::as_bool).unwrap_or(false);
-        let Some(target_id) = info.get("targetId").and_then(Value::as_str) else {
-          return;
-        };
-        if !provisional || info.get("type").and_then(Value::as_str) != Some("page") {
-          return;
-        }
-        tracker.provisional_target(&session, target_id);
-      },
-      Some("Target.didCommitProvisionalTarget") => {
-        if let Some(target_id) = env.params.get("newTargetId").and_then(Value::as_str) {
-          tracker.commit(target_id);
+    proxy.observe(Arc::new(move |env| match env.event() {
+      Some(WebKitEvent::TargetTargetCreated(created)) => {
+        let target = &created.target_info;
+        if target.is_provisional == Some(true) && target.r#type == TargetInfoType::Page {
+          tracker.provisional_target(&session, &target.target_id);
         }
       },
+      Some(WebKitEvent::TargetDidCommitProvisionalTarget(committed)) => tracker.commit(&committed.new_target_id),
       _ => {},
     }));
   }
@@ -121,14 +100,14 @@ impl FrameTracker {
     let tracker = self.clone();
     let target_id = target_id.to_string();
     target.observe(Arc::new(move |env| {
-      if !is_frame_event(env) {
+      let Some(event) = frame_event(env) else {
         return;
-      }
+      };
       if let Some(held) = lock_provisional(&tracker.provisional).get_mut(&target_id) {
-        held.push(env.clone());
+        held.push(event);
         return;
       }
-      apply_frame_event(&mut lock_cache(&tracker.cache), env);
+      apply_frame_event(&mut lock_cache(&tracker.cache), &event);
     }));
   }
 
@@ -140,8 +119,8 @@ impl FrameTracker {
       .unwrap_or_default();
     let mut cache = lock_cache(&self.cache);
     cache.new_process();
-    for env in &held {
-      apply_frame_event(&mut cache, env);
+    for event in &held {
+      apply_frame_event(&mut cache, event);
     }
   }
 }
@@ -150,225 +129,160 @@ pub(super) fn lock_cache(cache: &FrameCache) -> std::sync::MutexGuard<'_, crate:
   cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-type Held = rustc_hash::FxHashMap<String, Vec<crate::backend::webkit::protocol::Envelope>>;
+type Held = rustc_hash::FxHashMap<String, Vec<WebKitEvent>>;
 
 fn lock_provisional(provisional: &std::sync::Mutex<Held>) -> std::sync::MutexGuard<'_, Held> {
   provisional.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn is_frame_event(env: &crate::backend::webkit::protocol::Envelope) -> bool {
-  matches!(
-    env.method.as_deref(),
-    Some("Page.frameAttached" | "Page.frameNavigated" | "Page.navigatedWithinDocument" | "Page.frameDetached")
-  )
+/// The event, when it is about frames. The others are left as they are: this
+/// runs on the reader of the pipe.
+fn frame_event(env: &Envelope) -> Option<WebKitEvent> {
+  let method = env.method.as_deref()?;
+  let frames = matches!(
+    method,
+    "Page.frameAttached" | "Page.frameNavigated" | "Page.navigatedWithinDocument" | "Page.frameDetached"
+  );
+  frames.then(|| env.event()).flatten()
 }
 
-pub(super) fn apply_frame_event(
-  cache: &mut crate::frame_cache::FrameCache,
-  env: &crate::backend::webkit::protocol::Envelope,
-) {
-  let params = &env.params;
-  let frame_id = || params.get("frameId").and_then(Value::as_str);
-  match env.method.as_deref() {
-    Some("Page.frameAttached") => {
-      if let Some(frame_id) = frame_id() {
-        cache.attach(crate::backend::FrameInfo {
-          frame_id: frame_id.to_string(),
-          parent_frame_id: params.get("parentFrameId").and_then(Value::as_str).map(str::to_string),
-          name: String::new(),
-          url: String::new(),
-        });
-      }
-    },
-    Some("Page.frameNavigated") => {
-      if let Some(info) = navigated_frame(params) {
-        cache.navigated(info);
-      }
-    },
-    Some("Page.navigatedWithinDocument") => {
-      if let Some(frame_id) = frame_id() {
-        cache.navigated_within(frame_id, params.get("url").and_then(Value::as_str).unwrap_or(""));
-      }
-    },
-    Some("Page.frameDetached") => {
-      if let Some(frame_id) = frame_id() {
-        cache.detach(frame_id);
-      }
-    },
+pub(super) fn apply_frame_event(cache: &mut crate::frame_cache::FrameCache, event: &WebKitEvent) {
+  match event {
+    WebKitEvent::PageFrameAttached(attached) => cache.attach(attached_frame(attached)),
+    WebKitEvent::PageFrameNavigated(navigated) => cache.navigated(frame_info(&navigated.frame)),
+    WebKitEvent::PageNavigatedWithinDocument(moved) => cache.navigated_within(&moved.frame_id, &moved.url),
+    WebKitEvent::PageFrameDetached(detached) => cache.detach(&detached.frame_id),
     _ => {},
   }
 }
 
-pub(super) fn handle_frame_attached(params: &Value, emitter: &crate::events::EventEmitter) {
-  let Some(frame_id) = params.get("frameId").and_then(Value::as_str) else {
-    return;
-  };
-  let parent_id = params
-    .get("parentFrameId")
-    .and_then(Value::as_str)
-    .map(std::string::ToString::to_string);
-  emitter.emit(crate::events::PageEvent::FrameAttached(crate::backend::FrameInfo {
-    frame_id: frame_id.to_string(),
-    parent_frame_id: parent_id,
+pub(super) fn attached_frame(attached: &FrameAttachedEvent) -> FrameInfo {
+  FrameInfo {
+    frame_id: attached.frame_id.clone(),
+    parent_frame_id: attached.parent_frame_id.clone(),
     name: String::new(),
     url: String::new(),
-  }));
-}
-
-pub(super) fn handle_frame_navigated(params: &Value, emitter: &crate::events::EventEmitter) {
-  if let Some(info) = navigated_frame(params) {
-    emitter.emit(crate::events::PageEvent::FrameNavigated(info));
   }
 }
 
-/// The frame a `Page.frameNavigated` describes.
-fn navigated_frame(params: &Value) -> Option<crate::backend::FrameInfo> {
-  let frame = params.get("frame")?;
-  Some(crate::backend::FrameInfo {
-    frame_id: frame.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
-    parent_frame_id: frame
-      .get("parentId")
-      .and_then(Value::as_str)
-      .map(std::string::ToString::to_string),
-    name: frame.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
-    url: frame.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
-  })
+pub(super) fn frame_info(frame: &Frame) -> FrameInfo {
+  FrameInfo {
+    frame_id: frame.id.clone(),
+    parent_frame_id: frame.parent_id.clone(),
+    name: frame.name.clone().unwrap_or_default(),
+    url: frame.url.clone(),
+  }
 }
 
-/// Same-document navigation (`history.pushState` / `replaceState` /
-/// fragment): `WebKit` sends `{ frameId, url }`. URL-only cache update —
-/// the document (and any child frames) persists. Mirrors Playwright's
-/// `wkPage.ts::_onFrameNavigatedWithinDocument`.
-pub(super) fn handle_frame_navigated_within(params: &Value, emitter: &crate::events::EventEmitter) {
-  let Some(frame_id) = params.get("frameId").and_then(Value::as_str) else {
-    return;
-  };
-  let url = params.get("url").and_then(Value::as_str).unwrap_or("");
-  emitter.emit(crate::events::PageEvent::FrameNavigatedWithinDocument(
-    crate::backend::FrameInfo {
-      frame_id: frame_id.to_string(),
-      parent_frame_id: None,
-      name: String::new(),
-      url: url.to_string(),
-    },
-  ));
-}
-
-pub(super) async fn handle_frame_detached(params: &Value, ctx: &TargetListenerCtx) {
-  let Some(frame_id) = params.get("frameId").and_then(Value::as_str) else {
-    return;
-  };
-  ctx.frame_contexts.write().await.remove(frame_id);
-  ctx.utility_contexts.write().await.remove(frame_id);
-  ctx.private_world.frame_detached(frame_id);
-  ctx.emitter_frame.emit(crate::events::PageEvent::FrameDetached {
-    frame_id: frame_id.to_string(),
-  });
+pub(super) async fn handle_frame_detached(frame_id: String, ctx: &TargetListenerCtx) {
+  ctx.frame_contexts.write().await.remove(&frame_id);
+  ctx.utility_contexts.write().await.remove(&frame_id);
+  ctx.private_world.frame_detached(&frame_id);
+  ctx
+    .emitter_frame
+    .emit(crate::events::PageEvent::FrameDetached { frame_id });
 }
 
 /// What was last logged in a page and in each of its workers. `WebKit`
 /// sends a message that repeats the one before as a count alone.
 #[derive(Default)]
-pub(super) struct LastLogged(std::sync::Mutex<rustc_hash::FxHashMap<Option<String>, (Value, u64)>>);
+pub(super) struct LastLogged(std::sync::Mutex<rustc_hash::FxHashMap<Option<String>, (Said, i64)>>);
+
+type Said = Arc<proto::ConsoleMessage>;
 
 impl LastLogged {
-  /// The messages an event stands for, of the page or of `worker`.
-  pub(super) fn messages(&self, worker: Option<&str>, method: &str, params: &Value) -> Vec<Value> {
+  /// A message of the page, or of `worker`.
+  pub(super) fn added(&self, worker: Option<&str>, message: proto::ConsoleMessage) -> Said {
+    let message = Arc::new(message);
     let mut last = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let from = worker.map(str::to_string);
-    if method == "Console.messageAdded" {
-      let Some(message) = params.get("message") else {
-        return Vec::new();
-      };
-      last.insert(from, (message.clone(), 1));
-      return vec![message.clone()];
-    }
-    let Some((message, seen)) = last.get_mut(&from) else {
+    last.insert(worker.map(str::to_string), (Arc::clone(&message), 1));
+    message
+  }
+
+  /// The messages a new count of the last one stands for.
+  pub(super) fn repeated(&self, worker: Option<&str>, update: &proto::MessageRepeatCountUpdatedEvent) -> Vec<Said> {
+    let mut last = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((message, seen)) = last.get_mut(&worker.map(str::to_string)) else {
       return Vec::new();
     };
-    let count = params.get("count").and_then(Value::as_u64).unwrap_or(*seen);
-    let mut repeated = message.clone();
-    if let (Some(timestamp), Some(repeated)) = (params.get("timestamp"), repeated.as_object_mut()) {
-      repeated.insert("timestamp".to_string(), timestamp.clone());
-    }
-    let missed = count.saturating_sub(std::mem::replace(seen, count));
-    (0..missed).map(|_| repeated.clone()).collect()
+    let missed = update.count.saturating_sub(std::mem::replace(seen, update.count));
+    let mut again = proto::ConsoleMessage::clone(message);
+    again.timestamp = update.timestamp.or(again.timestamp);
+    let again = Arc::new(again);
+    (0..missed).map(|_| Arc::clone(&again)).collect()
   }
 }
 
-/// A `Console.ConsoleMessage`'s `type`, where `log` leaves it to the level.
-fn console_type(message: &Value) -> &str {
-  let text = |key: &str| message.get(key).and_then(Value::as_str);
-  match text("type") {
-    None | Some("log") => text("level").unwrap_or("log"),
-    Some("timing") => "timeEnd",
-    Some(other) => other,
+/// The name of a protocol's enum value, as the protocol has it.
+fn named(value: impl serde::Serialize) -> String {
+  match serde_json::to_value(value) {
+    Ok(Value::String(name)) => name,
+    _ => String::new(),
   }
 }
 
-/// Where a `Console.ConsoleMessage` was logged. `WebKit` counts from one.
-fn console_location(message: &Value) -> ConsoleMessageLocation {
-  let position = |key: &str| {
-    let from_one = message.get(key).and_then(Value::as_u64).unwrap_or(1).max(1);
-    u32::try_from(from_one - 1).unwrap_or(u32::MAX)
-  };
+/// A message's `type`, where `log` leaves it to the level.
+fn console_type(message: &proto::ConsoleMessage) -> String {
+  match message.r#type {
+    None | Some(proto::ConsoleMessageType::Log) => named(message.level),
+    Some(proto::ConsoleMessageType::Timing) => "timeEnd".to_string(),
+    Some(other) => named(other),
+  }
+}
+
+/// Where a message was logged. `WebKit` counts from one.
+fn console_location(message: &proto::ConsoleMessage) -> ConsoleMessageLocation {
+  let position = |from_one: Option<i64>| u32::try_from(from_one.unwrap_or(1).max(1) - 1).unwrap_or(u32::MAX);
   ConsoleMessageLocation {
-    url: message.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
-    line_number: position("line"),
-    column_number: position("column"),
+    url: message.url.clone().unwrap_or_default(),
+    line_number: position(message.line),
+    column_number: position(message.column),
   }
 }
 
 pub(super) async fn dispatch_console(
-  message: &Value,
+  message: &proto::ConsoleMessage,
   console_log: &Arc<RwLock<Vec<ConsoleMessage>>>,
   emitter: &crate::events::EventEmitter,
   page_backref: &crate::backend::PageBackref,
   worker: Option<crate::worker::Worker>,
 ) {
-  let level = message.get("level").and_then(Value::as_str).unwrap_or("log");
-  let source = message.get("source").and_then(Value::as_str).unwrap_or("");
   // Per `wkPage.ts::_onConsoleMessage`: a JS-source error fires
   // `addPageError` instead of a console message. Map to
   // [`PageEvent::PageError`].
-  if level == "error" && source == "javascript" && worker.is_none() {
-    let raw = message.get("text").and_then(Value::as_str).unwrap_or("").to_string();
-    let (name, msg_body) = match raw.split_once(": ") {
-      Some((name, body)) => (name.to_string(), body.to_string()),
-      None => (String::new(), raw.clone()),
-    };
-    let stack = build_stack(&raw, message.get("stackTrace"));
-    let err = crate::web_error::ErrorDetails::new(name, msg_body, stack);
+  if message.level == proto::ConsoleMessageLevel::Error
+    && message.source == proto::ChannelSource::Javascript
+    && worker.is_none()
+  {
+    let raw = message.text.as_str();
+    let (name, body) = raw.split_once(": ").unwrap_or(("", raw));
+    let stack = build_stack(raw, message.stack_trace.as_ref());
+    let err = crate::web_error::ErrorDetails::new(name, body, stack);
     // The message's own position, not the stack's.
     crate::backend::shared_page::dispatch_page_error_event(page_backref, emitter, err, console_location(message));
     return;
   }
   let args: Vec<_> = message
-    .get("parameters")
-    .and_then(Value::as_array)
-    .into_iter()
+    .parameters
+    .iter()
     .flatten()
     .map(|arg| crate::console_message::ConsoleArg {
-      backing: pw_remote_object_to_backing(arg),
-      is_node: arg.get("subtype").and_then(Value::as_str) == Some("node"),
-      preview: crate::backend::remote_value::preview_object(arg),
+      backing: remote::backing(arg),
+      is_node: remote::is_node(arg),
+      preview: remote::preview(arg),
     })
     .collect();
   // PW `WebKit`'s `message.text` only carries the first formatted
   // token — defer to [`ConsoleMessage`]'s arg-join fallback by passing
   // `None`, so `text()` reconstructs the full message from args.
-  let explicit_text = if args.is_empty() {
-    Some(message.get("text").and_then(Value::as_str).unwrap_or("").to_string())
-  } else {
-    None
-  };
+  let explicit_text = args.is_empty().then(|| message.text.clone());
   crate::backend::shared_page::dispatch_console_event(
     page_backref,
     console_log,
     emitter,
     worker,
     crate::console_message::ConsoleCall {
-      kind: console_type(message).to_string(),
+      kind: console_type(message),
       explicit_text,
       args,
       location: console_location(message),
@@ -381,8 +295,8 @@ pub(super) async fn dispatch_console(
 
 /// When a message was logged, in milliseconds since the epoch. `WebKit`
 /// counts in seconds.
-fn logged_at(message: &Value) -> u64 {
-  let seconds = message.get("timestamp").and_then(Value::as_f64).filter(|at| *at > 0.0);
+fn logged_at(message: &proto::ConsoleMessage) -> u64 {
+  let seconds = message.timestamp.filter(|at| *at > 0.0);
   let at = seconds
     .map(std::time::Duration::from_secs_f64)
     .or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok());
@@ -392,19 +306,24 @@ fn logged_at(message: &Value) -> u64 {
 /// Build a JS-error stack string from PW `WebKit`'s `stackTrace` payload.
 /// Mirrors `wkPage.ts`: first line is the raw text, then one
 /// `    at <fn> (<url>:<line>:<col>)` line per `stackTrace.callFrames`.
-fn build_stack(text: &str, stack: Option<&Value>) -> String {
+fn build_stack(text: &str, stack: Option<&proto::StackTrace>) -> String {
   use std::fmt::Write as _;
-  let mut out = text.to_string();
-  let Some(frames) = stack.and_then(|s| s.get("callFrames")).and_then(Value::as_array) else {
+  let Some(stack) = stack else {
     return String::new();
   };
-  for frame in frames {
-    let function_name = frame.get("functionName").and_then(Value::as_str).unwrap_or("unknown");
-    let url = frame.get("url").and_then(Value::as_str).unwrap_or("");
-    let line = frame.get("lineNumber").and_then(Value::as_u64).unwrap_or(0);
-    let col = frame.get("columnNumber").and_then(Value::as_u64).unwrap_or(0);
+  let mut out = text.to_string();
+  for frame in &stack.call_frames {
+    let name = if frame.function_name.is_empty() {
+      "unknown"
+    } else {
+      &frame.function_name
+    };
     out.push('\n');
-    let _ = write!(out, "    at {function_name} ({url}:{line}:{col})");
+    let _ = write!(
+      out,
+      "    at {name} ({}:{}:{})",
+      frame.url, frame.line_number, frame.column_number
+    );
   }
   out
 }
@@ -418,23 +337,14 @@ fn build_stack(text: &str, stack: Option<&Value>) -> String {
 /// matching the CDP backend's behaviour.
 pub(super) async fn dispatch_dialog(
   proxy: &Session,
-  params: &Value,
+  opening: JavascriptDialogOpeningEvent,
   dialog_manager: &crate::dialog::DialogManager,
   dialog_log: &Arc<RwLock<Vec<DialogEvent>>>,
   page: std::sync::Weak<crate::page::Page>,
 ) {
-  let Ok(payload) =
-    <ferridriver_webkit_proto::dialog::JavascriptDialogOpeningEvent as serde::Deserialize>::deserialize(params)
-  else {
-    return;
-  };
-  let dialog_type_str = if payload.r#type.is_empty() {
-    "alert".to_string()
-  } else {
-    payload.r#type
-  };
-  let message = payload.message;
-  let default_value = payload.default_prompt.unwrap_or_default();
+  let dialog_type_str = opening.r#type;
+  let message = opening.message;
+  let default_value = opening.default_prompt.unwrap_or_default();
   let dialog_type = crate::dialog::DialogType::parse(&dialog_type_str);
 
   let proxy_for_responder = proxy.clone();
@@ -446,7 +356,7 @@ pub(super) async fn dispatch_dialog(
         crate::dialog::DialogResponse::Dismiss => (false, None),
       };
       proxy
-        .send_typed(&ferridriver_webkit_proto::dialog::HandleJavaScriptDialog {
+        .send(&ferridriver_webkit_proto::dialog::HandleJavaScriptDialog {
           accept,
           prompt_text: prompt_text.as_deref(),
         })

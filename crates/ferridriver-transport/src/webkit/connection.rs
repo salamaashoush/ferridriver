@@ -20,7 +20,12 @@
 use super::protocol::Envelope;
 use crate::pipe::{ConnectionError, Exchange, Observer, Transport, Waiting};
 use ferridriver_error::Result as FerriResult;
-use serde_json::{Value, json};
+use ferridriver_webkit_proto::playwright::Close;
+use ferridriver_webkit_proto::target::SendMessageToTarget;
+use ferridriver_webkit_proto::{Command, WebKitEvent};
+use serde::Serialize;
+use serde_json::Value;
+use serde_json::value::RawValue;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -28,7 +33,7 @@ use tokio::sync::mpsc;
 /// answers it, so inbound frames carrying it are dropped.
 const BROWSER_CLOSE_ID: i64 = -9999;
 
-const WRAPPER: &str = "Target.sendMessageToTarget";
+const WRAPPER: &str = SendMessageToTarget::METHOD;
 
 /// See [`Observer`].
 pub type RouteObserver = Observer<Envelope>;
@@ -43,10 +48,13 @@ enum RouteKey {
   Target(String),
 }
 
-type Sent = Waiting<RouteKey, Envelope, Value>;
+/// The answer of a command, as the text it came in.
+type Answer = Option<Box<RawValue>>;
+
+type Sent = Waiting<RouteKey, Envelope, Answer>;
 
 pub struct Connection {
-  exchange: Arc<Exchange<RouteKey, Envelope, Value>>,
+  exchange: Arc<Exchange<RouteKey, Envelope, Answer>>,
 }
 
 impl Connection {
@@ -76,9 +84,12 @@ impl Connection {
   /// # Errors
   /// Returns an error if the outbound inspector pipe is already closed.
   pub fn request_browser_close(&self) -> Result<(), ConnectionError> {
-    let result = self.exchange.tell(&json!({
-      "id": BROWSER_CLOSE_ID, "method": super::protocol::PLAYWRIGHT_CLOSE, "params": {},
-    }));
+    let result = self.exchange.tell(&Message {
+      id: BROWSER_CLOSE_ID,
+      method: Close::METHOD,
+      params: Close {},
+      page_proxy_id: None,
+    });
     self.exchange.fail_all();
     result
   }
@@ -139,7 +150,7 @@ impl Connection {
 /// (route by global id); a frame carrying a `method` is an event
 /// (route by [`RouteKey`]). `Target.dispatchMessageFromTarget` is
 /// transport plumbing — its inner message is unwrapped and re-routed.
-fn dispatch(conn: &Exchange<RouteKey, Envelope, Value>, env: Envelope) {
+fn dispatch(conn: &Exchange<RouteKey, Envelope, Answer>, env: Envelope) {
   if env.id == Some(BROWSER_CLOSE_ID) {
     return;
   }
@@ -151,8 +162,10 @@ fn dispatch(conn: &Exchange<RouteKey, Envelope, Value>, env: Envelope) {
     return;
   };
   if method == "Target.dispatchMessageFromTarget" {
-    if let Some((target_id, inner)) = unwrap_target_message(&env) {
-      route_target_inner(conn, &target_id, inner);
+    if let Some(WebKitEvent::TargetDispatchMessageFromTarget(said)) = env.event()
+      && let Ok(inner) = serde_json::from_str::<Envelope>(&said.message)
+    {
+      route_target_inner(conn, said.target_id, inner);
     }
     return;
   }
@@ -162,30 +175,32 @@ fn dispatch(conn: &Exchange<RouteKey, Envelope, Value>, env: Envelope) {
   }
 }
 
-/// Decode the JSON payload nested inside `Target.dispatchMessageFromTarget`.
-fn unwrap_target_message(env: &Envelope) -> Option<(String, Envelope)> {
-  let target_id = env.params.get("targetId").and_then(Value::as_str)?.to_string();
-  let message = env.params.get("message").and_then(Value::as_str)?;
-  let inner = serde_json::from_str::<Envelope>(message).ok()?;
-  Some((target_id, inner))
-}
-
-fn route_target_inner(conn: &Exchange<RouteKey, Envelope, Value>, target_id: &str, env: Envelope) {
+fn route_target_inner(conn: &Exchange<RouteKey, Envelope, Answer>, target_id: String, env: Envelope) {
   if let Some(id) = env.id {
     conn.answer(id, response_of(env));
   } else if env.method.is_some() {
-    conn.deliver(&RouteKey::Target(target_id.to_string()), env);
+    conn.deliver(&RouteKey::Target(target_id), env);
   }
 }
 
 /// Consumes the envelope so large result payloads (screenshot base64,
 /// resource bodies) move into the caller's oneshot instead of being
 /// deep-cloned.
-fn response_of(env: Envelope) -> Result<Value, String> {
+fn response_of(env: Envelope) -> Result<Answer, String> {
   match env.error {
     Some(err) => Err(err.message),
-    None => Ok(env.result.unwrap_or(Value::Null)),
+    None => Ok(env.result),
   }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Message<'a, P> {
+  id: i64,
+  method: &'a str,
+  params: P,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  page_proxy_id: Option<&'a str>,
 }
 
 /// Which level of the protocol a [`Session`] speaks. Determines how
@@ -195,6 +210,27 @@ enum SessionKind {
   Browser,
   PageProxy { page_proxy_id: String },
   Target { page_proxy_id: String, target_id: String },
+}
+
+/// A command ready to be sent, for a list of different ones.
+pub struct Prepared {
+  method: &'static str,
+  params: Result<Box<RawValue>, serde_json::Error>,
+}
+
+impl Prepared {
+  #[must_use]
+  pub fn new<C: ferridriver_webkit_proto::Command>(command: &C) -> Self {
+    Self {
+      method: C::METHOD,
+      params: serde_json::value::to_raw_value(command),
+    }
+  }
+
+  #[must_use]
+  pub fn method(&self) -> &'static str {
+    self.method
+  }
 }
 
 /// A protocol session — one handle, three flavours. Cloning is cheap
@@ -236,18 +272,24 @@ impl Session {
   ///
   /// # Errors
   ///
-  /// Forwards [`Self::send`] errors or returns `ConnectionError::Json` if the
-  /// response cannot be decoded into `C::Response`.
-  pub async fn send_typed<C: ferridriver_webkit_proto::Command>(
-    &self,
-    cmd: &C,
-  ) -> Result<C::Response, ConnectionError> {
-    let params = serde_json::to_value(cmd)?;
-    let value = self.send(C::METHOD, params).await?;
-    serde_json::from_value(value).map_err(ConnectionError::Json)
+  /// Those of [`Self::send_raw`], and `ConnectionError::Json` when the answer
+  /// is not a `C::Response`.
+  pub async fn send<C: ferridriver_webkit_proto::Command>(&self, cmd: &C) -> Result<C::Response, ConnectionError> {
+    let answer = self.exchange(C::METHOD, serde_json::value::to_raw_value(cmd)?).await?;
+    Ok(serde_json::from_str(answer.as_deref().map_or("{}", RawValue::get))?)
   }
 
-  /// Send `method` and await its reply.
+  /// Send a command made ahead of time, whatever its type.
+  ///
+  /// # Errors
+  ///
+  /// Those of [`Self::send_raw`].
+  pub async fn send_prepared(&self, command: Prepared) -> Result<(), ConnectionError> {
+    self.exchange(command.method, command.params?).await.map(|_| ())
+  }
+
+  /// Send `method`, whatever it is, and await its reply. For a caller with
+  /// a command of its own; ours are typed.
   ///
   /// # Errors
   ///
@@ -256,7 +298,12 @@ impl Session {
   /// `ConnectionError::Protocol` when the browser answers with an error, including a rejected
   /// `Target.sendMessageToTarget` wrapper on a target session. `ConnectionError::Transport` or
   /// `ConnectionError::Json` come back when the message cannot be encoded or written.
-  pub async fn send(&self, method: &str, params: Value) -> Result<Value, ConnectionError> {
+  pub async fn send_raw(&self, method: &str, params: Value) -> Result<Value, ConnectionError> {
+    let answer = self.exchange(method, serde_json::value::to_raw_value(&params)?).await?;
+    Ok(serde_json::from_str(answer.as_deref().map_or("null", RawValue::get))?)
+  }
+
+  async fn exchange(&self, method: &str, params: Box<RawValue>) -> Result<Answer, ConnectionError> {
     let (mut command, wrapper) = self.start(method, &params)?;
     drop(params);
     if let Some(mut wrapper) = wrapper {
@@ -266,9 +313,9 @@ impl Session {
   }
 
   /// Send a command, and answer it with the wrapper it went out in, if any.
-  /// Not part of the future of [`Self::send`], which every page holds many
+  /// Not part of the future of [`Self::send_raw`], which every page holds many
   /// of.
-  fn start(&self, method: &str, params: &Value) -> Result<(Sent, Option<Sent>), ConnectionError> {
+  fn start(&self, method: &str, params: &RawValue) -> Result<(Sent, Option<Sent>), ConnectionError> {
     let exchange = &self.conn.exchange;
     let SessionKind::Target {
       page_proxy_id,
@@ -276,11 +323,12 @@ impl Session {
     } = &self.kind
     else {
       let command = exchange.send(&self.route_key(), method, |id| {
-        let mut message = json!({ "id": id, "method": method, "params": params });
-        if let Some(page_proxy_id) = self.page_proxy_id() {
-          message["pageProxyId"] = page_proxy_id.into();
-        }
-        Ok(message)
+        Ok(Message {
+          id,
+          method,
+          params,
+          page_proxy_id: self.page_proxy_id(),
+        })
       })?;
       return Ok((command, None));
     };
@@ -288,16 +336,24 @@ impl Session {
     // own: a target that is gone refuses that one, and would never answer
     // the inner.
     let (command, inner) = exchange.hold(&self.route_key(), method, |id| {
-      serde_json::to_string(&json!({ "id": id, "method": method, "params": params }))
+      serde_json::to_string(&Message {
+        id,
+        method,
+        params,
+        page_proxy_id: None,
+      })
     })?;
     let inner = inner?;
     let wrapper = exchange.send(&RouteKey::PageProxy(page_proxy_id.clone()), WRAPPER, |id| {
-      Ok(json!({
-        "id": id,
-        "method": WRAPPER,
-        "params": { "message": inner, "targetId": target_id },
-        "pageProxyId": page_proxy_id,
-      }))
+      Ok(Message {
+        id,
+        method: WRAPPER,
+        params: SendMessageToTarget {
+          target_id,
+          message: &inner,
+        },
+        page_proxy_id: Some(page_proxy_id),
+      })
     })?;
     Ok((command, Some(wrapper)))
   }
@@ -326,6 +382,11 @@ impl Session {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use serde_json::json;
+
+  fn raw(value: &Value) -> Box<RawValue> {
+    serde_json::value::to_raw_value(value).unwrap()
+  }
   use ferridriver_driver::operation_budget::OperationBudget;
 
   fn connection() -> (Arc<Connection>, mpsc::UnboundedReceiver<Vec<u8>>) {
@@ -349,17 +410,17 @@ mod tests {
       let mut command = Box::pin(
         OperationBudget::new(timeout)
           .unwrap()
-          .scope(session.send("Runtime.evaluate", json!({}))),
+          .scope(session.send_raw("Runtime.evaluate", json!({}))),
       );
       assert!(futures::poll!(&mut command).is_pending());
       let (wrapper, inner) = ids(&mut queued).await;
       tokio::time::advance(std::time::Duration::from_secs(31)).await;
       assert!(futures::poll!(&mut command).is_pending());
-      connection.exchange.answer(wrapper, Ok(json!({})));
+      connection.exchange.answer(wrapper, Ok(Some(raw(&json!({})))));
       assert!(futures::poll!(&mut command).is_pending());
       tokio::time::advance(std::time::Duration::from_secs(31)).await;
       assert!(futures::poll!(&mut command).is_pending());
-      connection.exchange.answer(inner, Ok(json!({"value":42})));
+      connection.exchange.answer(inner, Ok(Some(raw(&json!({"value":42})))));
       assert_eq!(command.await.unwrap()["value"], 42);
       assert!(connection.exchange.is_idle());
     }
@@ -372,29 +433,29 @@ mod tests {
     let mut command = Box::pin(
       OperationBudget::new(1000)
         .unwrap()
-        .scope(session.send("Runtime.evaluate", json!({}))),
+        .scope(session.send_raw("Runtime.evaluate", json!({}))),
     );
     assert!(futures::poll!(&mut command).is_pending());
     let (wrapper, inner) = ids(&mut queued).await;
     tokio::time::advance(std::time::Duration::from_millis(700)).await;
-    connection.exchange.answer(wrapper, Ok(json!({})));
+    connection.exchange.answer(wrapper, Ok(Some(raw(&json!({})))));
     assert!(futures::poll!(&mut command).is_pending());
     tokio::time::advance(std::time::Duration::from_millis(300)).await;
     assert!(matches!(command.await, Err(ConnectionError::Timeout { ms: 1000, .. })));
     assert!(connection.exchange.is_idle());
-    connection.exchange.answer(inner, Ok(json!({})));
+    connection.exchange.answer(inner, Ok(Some(raw(&json!({})))));
     for complete_wrapper in [false, true] {
-      let mut command = Box::pin(session.send("Runtime.evaluate", json!({})));
+      let mut command = Box::pin(session.send_raw("Runtime.evaluate", json!({})));
       assert!(futures::poll!(&mut command).is_pending());
       let (wrapper, inner) = ids(&mut queued).await;
       if complete_wrapper {
-        connection.exchange.answer(wrapper, Ok(json!({})));
+        connection.exchange.answer(wrapper, Ok(Some(raw(&json!({})))));
         assert!(futures::poll!(&mut command).is_pending());
       }
       drop(command);
       assert!(connection.exchange.is_idle());
-      connection.exchange.answer(wrapper, Ok(json!({})));
-      connection.exchange.answer(inner, Ok(json!({})));
+      connection.exchange.answer(wrapper, Ok(Some(raw(&json!({})))));
+      connection.exchange.answer(inner, Ok(Some(raw(&json!({})))));
       assert!(connection.exchange.is_idle());
     }
   }

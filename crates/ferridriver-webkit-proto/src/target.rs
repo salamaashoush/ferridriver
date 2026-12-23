@@ -59,7 +59,7 @@ pub struct DispatchMessageFromTargetEvent {
   pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Resume<'a> {
   pub target_id: &'a str,
@@ -70,7 +70,7 @@ impl Command for Resume<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendMessageToTarget<'a> {
   pub target_id: &'a str,
@@ -82,7 +82,7 @@ impl Command for SendMessageToTarget<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Activate<'a> {
   pub target_id: &'a str,

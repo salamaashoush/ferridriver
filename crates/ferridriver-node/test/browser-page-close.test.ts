@@ -78,7 +78,10 @@ for (const backend of BACKENDS) {
         "<script>let fired = false; window.addEventListener('beforeunload', () => { fired = true; window.__beforeUnloadFired = true; }, { capture: true });</script>",
       );
 
+      // Asked first, the page closes in its own time: close() does not wait.
+      const closed = page.waitForEvent("close");
       await page.close({ runBeforeUnload: true });
+      await closed;
       expect(page.isClosed()).toBe(true);
       // We can't introspect window state after close, but the call must
       // not throw — the backend path (CDP Page.close vs WebKit synthetic

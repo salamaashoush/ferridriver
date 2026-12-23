@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Command, EmptyResponse};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetDeviceMetricsOverride {
   pub width: i64,
@@ -19,7 +19,7 @@ impl Command for SetDeviceMetricsOverride {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetJavaScriptEnabled {
   pub enabled: bool,
@@ -46,7 +46,7 @@ pub struct ProxyCredentials {
   pub password: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetAuthCredentials<'a> {
   pub credentials: &'a [AuthCredentials],
@@ -71,7 +71,7 @@ impl Command for SetActiveAndFocused {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GrantPermissions<'a> {
   pub origin: &'a str,

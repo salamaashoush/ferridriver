@@ -204,7 +204,7 @@ pub struct EvaluateResponse {
   pub saved_result_index: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Evaluate<'a> {
   pub expression: &'a str,
@@ -248,7 +248,7 @@ pub struct CallArgument {
   pub object_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallFunctionOn<'a> {
   pub object_id: &'a str,
@@ -272,7 +272,7 @@ impl Command for CallFunctionOn<'_> {
   type Response = CallFunctionOnResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddBinding<'a> {
   pub name: &'a str,
@@ -283,7 +283,7 @@ impl Command for AddBinding<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReleaseObject<'a> {
   pub object_id: &'a str,

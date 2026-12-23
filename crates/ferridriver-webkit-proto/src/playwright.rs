@@ -106,7 +106,7 @@ impl Command for CreateContext<'_> {
   type Response = CreateContextResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeleteContext<'a> {
   pub browser_context_id: &'a str,
@@ -144,7 +144,7 @@ pub struct NavigateResponse {
   pub loader_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Navigate<'a> {
   pub url: &'a str,
@@ -160,7 +160,7 @@ impl Command for Navigate<'_> {
   type Response = NavigateResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GrantFileReadAccess<'a> {
   pub page_proxy_id: &'a str,
@@ -179,7 +179,7 @@ pub struct TakePageScreenshotResponse {
   pub data_url: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TakePageScreenshot<'a> {
   pub page_proxy_id: &'a str,
@@ -196,7 +196,7 @@ impl Command for TakePageScreenshot<'_> {
   type Response = TakePageScreenshotResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetIgnoreCertificateErrors<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -209,7 +209,7 @@ impl Command for SetIgnoreCertificateErrors<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClosePage<'a> {
   pub page_proxy_id: &'a str,
@@ -290,7 +290,7 @@ pub struct SetCookieParam {
   pub partition_key: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetCookies<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -338,7 +338,7 @@ impl Command for SetGeolocationOverride<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetLanguages<'a> {
   pub languages: &'a [String],
@@ -378,7 +378,7 @@ impl Command for SetDownloadBehavior<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CancelDownload<'a> {
   pub uuid: &'a str,

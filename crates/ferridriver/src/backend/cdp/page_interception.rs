@@ -311,34 +311,36 @@ impl CdpPage {
   /// Never fails: a rejected `Page.close` or `Target.closeTarget` is ignored, since the page is being torn
   /// down either way, and the `Result` keeps the signature every backend shares.
   pub async fn close_page(&self, opts: crate::options::PageCloseOptions) -> Result<()> {
+    if opts.run_before_unload == Some(true) {
+      // Whether it closes is for the page's user to say; the target's end
+      // is what tells.
+      self.finish_screen_recording().await;
+      let ask = ferridriver_cdp_proto::page::Close {};
+      if let Err(error) = self.transport.send(self.session_id.as_deref(), &ask).await {
+        tracing::debug!(%error, "the page was closed already");
+      }
+      return Ok(());
+    }
     if self.closed.swap(true, std::sync::atomic::Ordering::SeqCst) {
       self.dispose_local();
       return Ok(());
     }
     self.finish_screen_recording().await;
-    // Two CDP paths, matching Playwright's crPage.ts:
-    // * runBeforeUnload=true  → `Page.close` — fires beforeunload handlers.
-    // * runBeforeUnload=false → `Target.closeTarget` — force-close.
+    // `Target.closeTarget` closes without asking, as Playwright's crPage.ts
+    // does when `runBeforeUnload` is off.
     //
     // Context disposal is still handled by context.close() →
     // BrowserState::remove_context() → Target.disposeBrowserContext (one CDP
     // call kills the context + all its pages, matching Playwright's doClose).
-    if opts.run_before_unload.unwrap_or(false) {
-      let _ = self
-        .transport
-        .send(self.session_id.as_deref(), &ferridriver_cdp_proto::page::Close {})
-        .await;
-    } else {
-      let _ = self
-        .transport
-        .send(
-          None,
-          &ferridriver_cdp_proto::target::CloseTarget {
-            target_id: &self.target_id,
-          },
-        )
-        .await;
-    }
+    let _ = self
+      .transport
+      .send(
+        None,
+        &ferridriver_cdp_proto::target::CloseTarget {
+          target_id: &self.target_id,
+        },
+      )
+      .await;
     self.events.emit(crate::events::PageEvent::Close);
     // The per-page listeners subscribe to transport-wide event
     // channels that outlive this page — abort them so a closed page

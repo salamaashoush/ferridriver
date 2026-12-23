@@ -336,7 +336,7 @@ pub struct GetResponseBodyResponse {
   pub base64_encoded: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetResponseBody<'a> {
   pub request_id: &'a str,
@@ -347,7 +347,7 @@ impl Command for GetResponseBody<'_> {
   type Response = GetResponseBodyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetResourceCachingDisabled {
   pub disabled: bool,
@@ -358,7 +358,7 @@ impl Command for SetResourceCachingDisabled {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetInterceptionEnabled {
   pub enabled: bool,
@@ -408,7 +408,7 @@ impl Command for InterceptContinue<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InterceptWithRequest<'a> {
   pub request_id: &'a str,
@@ -471,7 +471,7 @@ impl Command for InterceptRequestWithError<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetEmulateOfflineState {
   pub offline: bool,

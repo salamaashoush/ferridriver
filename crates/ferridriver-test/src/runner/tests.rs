@@ -654,7 +654,7 @@ async fn three_projects_with_use_browser_name_resolve_and_execute_distinctly() {
     resolved_plans,
     vec![
       ("chromium".into(), BackendKind::CdpPipe, BrowserKind::Chromium),
-      ("firefox".into(), BackendKind::Bidi, BrowserKind::Firefox),
+      ("firefox".into(), BackendKind::Juggler, BrowserKind::Firefox),
       ("webkit".into(), BackendKind::WebKit, BrowserKind::WebKit),
     ]
   );
@@ -673,7 +673,7 @@ async fn three_projects_with_use_browser_name_resolve_and_execute_distinctly() {
     executed,
     vec![
       ("chromium".into(), "chromium".into(), "cdp-pipe".into()),
-      ("firefox".into(), "firefox".into(), "bidi".into()),
+      ("firefox".into(), "firefox".into(), "juggler".into()),
       ("webkit".into(), "webkit".into(), "webkit".into()),
     ]
   );

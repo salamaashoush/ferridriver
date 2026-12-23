@@ -251,7 +251,7 @@ impl Command for Close {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetFileInputFiles<'a> {
   pub frame_id: &'a str,
@@ -264,7 +264,7 @@ impl Command for SetFileInputFiles<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddBinding<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -295,7 +295,7 @@ impl Command for SetViewportSize {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetZoom {
   pub zoom: i64,
@@ -345,7 +345,7 @@ impl Command for SetEmulatedMedia {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetCacheDisabled {
   pub cache_disabled: bool,
@@ -365,7 +365,7 @@ pub struct DescribeNodeResponse {
   pub owner_frame_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DescribeNode<'a> {
   pub frame_id: &'a str,
@@ -386,7 +386,7 @@ pub struct Rect {
   pub height: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScrollIntoViewIfNeeded<'a> {
   pub frame_id: &'a str,
@@ -400,7 +400,7 @@ impl Command for ScrollIntoViewIfNeeded<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetInitScripts<'a> {
   pub scripts: &'a [InitScript],
@@ -417,7 +417,7 @@ pub struct NavigateResponse {
   pub navigation_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Navigate<'a> {
   pub frame_id: &'a str,
@@ -437,7 +437,7 @@ pub struct GoBackResponse {
   pub success: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GoBack<'a> {
   pub frame_id: &'a str,
@@ -454,7 +454,7 @@ pub struct GoForwardResponse {
   pub success: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GoForward<'a> {
   pub frame_id: &'a str,
@@ -481,7 +481,7 @@ pub struct AdoptNodeResponse {
 }
 
 #[expect(clippy::struct_field_names, reason = "these are the names of the protocol")]
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdoptNode<'a> {
   pub frame_id: &'a str,
@@ -549,7 +549,7 @@ pub struct GetContentQuadsResponse {
   pub quads: Vec<DOMQuad>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetContentQuads<'a> {
   pub frame_id: &'a str,
@@ -561,7 +561,7 @@ impl Command for GetContentQuads<'_> {
   type Response = GetContentQuadsResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchKeyEvent<'a> {
   pub r#type: &'a str,
@@ -625,7 +625,7 @@ impl Command for DispatchTouchEvent<'_> {
   type Response = DispatchTouchEventResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchTapEvent {
   pub x: f64,
@@ -666,7 +666,7 @@ impl Command for DispatchMouseEvent {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchWheelEvent {
   pub x: f64,
@@ -682,7 +682,7 @@ impl Command for DispatchWheelEvent {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InsertText<'a> {
   pub text: &'a str,
@@ -702,7 +702,7 @@ impl Command for Crash {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HandleDialog<'a> {
   pub dialog_id: &'a str,
@@ -716,7 +716,7 @@ impl Command for HandleDialog<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetInterceptFileChooserDialog {
   pub enabled: bool,
@@ -727,7 +727,7 @@ impl Command for SetInterceptFileChooserDialog {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendMessageToWorker<'a> {
   pub frame_id: &'a str,
@@ -740,7 +740,7 @@ impl Command for SendMessageToWorker<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartScreencast {
   pub width: f64,

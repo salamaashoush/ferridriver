@@ -147,3 +147,34 @@ test.describe('page popup event', () => {
     expect(context.pages()).toEqual([page]);
   });
 });
+
+test.describe('page.close({ runBeforeUnload: true })', () => {
+  for (const stays of [true, false]) {
+    test(`a page whose user ${stays ? 'stays' : 'leaves'} ${stays ? 'is still open' : 'closes'}`, async ({ context }) => {
+      const page = await context.newPage();
+      // A page asks only a user who did something in it.
+      await page.setContent(`<body>stay<script>
+        addEventListener('beforeunload', event => { event.preventDefault(); event.returnValue = ''; });
+      </script>`);
+      await page.click('body');
+      let closes = 0;
+      page.on('close', () => { closes += 1; });
+      const asked = page.waitForEvent('dialog');
+      const closing = page.close({ runBeforeUnload: true });
+      const dialog = await asked;
+      expect(dialog.type()).toBe('beforeunload');
+      if (stays) {
+        await dialog.dismiss();
+        await closing;
+        expect(await page.evaluate(() => document.body.innerText.trim())).toBe('stay');
+        expect([page.isClosed(), closes]).toEqual([false, 0]);
+        await page.close();
+      } else {
+        await dialog.accept();
+        await closing;
+      }
+      await expect.poll(() => [page.isClosed(), closes]).toEqual([true, 1]);
+      expect(context.pages()).not.toContain(page);
+    });
+  }
+});

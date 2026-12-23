@@ -39,7 +39,7 @@ pub struct DescribeNodeResponse {
   pub owner_frame_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DescribeNode<'a> {
   pub object_id: &'a str,
@@ -59,7 +59,7 @@ pub struct Rect {
   pub height: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScrollIntoViewIfNeeded<'a> {
   pub object_id: &'a str,
@@ -78,7 +78,7 @@ pub struct GetContentQuadsResponse {
   pub quads: Vec<Vec<f64>>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetContentQuads<'a> {
   pub object_id: &'a str,
@@ -89,7 +89,7 @@ impl Command for GetContentQuads<'_> {
   type Response = GetContentQuadsResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetInputFiles<'a> {
   pub object_id: &'a str,

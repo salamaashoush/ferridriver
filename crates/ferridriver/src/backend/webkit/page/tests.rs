@@ -1,8 +1,7 @@
 //! Unit tests for `WebKitPage` lifecycle latches, user-agent platform mapping, and shims.
 
 use super::{
-  DESKTOP_ORIENTATION_SHIM, EngineLatch, LifecycleSignals, NavLifecycle, SAFARI_SURFACE_SHIM, WebKitPage,
-  navigator_platform_for,
+  DESKTOP_ORIENTATION_SHIM, EngineLatch, LifecycleSignals, NavLifecycle, SAFARI_SURFACE_SHIM, navigator_platform_for,
 };
 
 #[test]
@@ -80,8 +79,8 @@ fn platform_follows_the_emulated_user_agent() {
 
 #[test]
 fn mobile_settings_invert_between_desktop_and_mobile() {
-  let mobile = WebKitPage::mobile_settings(true);
-  let desktop = WebKitPage::mobile_settings(false);
+  let mobile = super::settings::mobile_settings(true);
+  let desktop = super::settings::mobile_settings(false);
 
   for ((name, mobile_value), (_, desktop_value)) in mobile.iter().zip(desktop.iter()) {
     assert_ne!(mobile_value, desktop_value, "{name:?} should differ between modes");

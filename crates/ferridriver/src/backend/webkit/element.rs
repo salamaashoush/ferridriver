@@ -1,11 +1,12 @@
 //! Playwright `WebKit` element handle — DOM-node operations addressed
 //! by a `Runtime.RemoteObject.objectId` on the page's target session.
 
-use serde_json::{Value, json};
+use ferridriver_webkit_proto::dom::{DescribeNode, ResolveNode, SetInputFiles};
+use ferridriver_webkit_proto::runtime::{CallFunctionOn, RemoteObject};
+use serde_json::Value;
 
-use super::ConnectionError;
 use super::connection::Session;
-use super::protocol;
+use super::remote;
 use crate::error::{FerriError, Result};
 
 /// Element handle for the PW `WebKit` backend.
@@ -31,38 +32,26 @@ impl WebKitElement {
   /// `Runtime.callFunctionOn` with this element bound as `this` and
   /// passed as the first argument. `return_by_value` controls whether
   /// the reply inlines the value.
-  async fn call_fn(&self, function_declaration: &str, return_by_value: bool) -> Result<Value> {
-    let resp = self
+  async fn call_fn(&self, function_declaration: &str, return_by_value: bool) -> Result<RemoteObject> {
+    let arguments = [remote::by_id(&self.object_id)];
+    let answer = self
       .target
-      .send(
-        protocol::RUNTIME_CALL_FUNCTION_ON,
-        json!({
-          "objectId": self.object_id,
-          "functionDeclaration": function_declaration,
-          "arguments": [{ "objectId": self.object_id }],
-          "returnByValue": return_by_value,
-          "awaitPromise": true,
-          "emulateUserGesture": true,
-        }),
-      )
-      .await
-      .map_err(map_err)?;
-    if resp.get("wasThrown").and_then(Value::as_bool).unwrap_or(false) {
-      let msg = resp
-        .get("result")
-        .and_then(|r| r.get("description").or_else(|| r.get("value")))
-        .and_then(Value::as_str)
-        .unwrap_or("element function threw")
-        .to_string();
-      return Err(FerriError::evaluation(msg));
-    }
-    Ok(resp)
+      .send(&CallFunctionOn {
+        object_id: &self.object_id,
+        function_declaration,
+        arguments: Some(&arguments),
+        return_by_value: Some(return_by_value),
+        await_promise: Some(true),
+        emulate_user_gesture: Some(true),
+        ..Default::default()
+      })
+      .await?;
+    remote::outcome(answer.result, answer.was_thrown)
   }
 
   /// Run `function_declaration` and return the inlined JSON value.
   async fn call_fn_value(&self, function_declaration: &str) -> Result<Option<Value>> {
-    let resp = self.call_fn(function_declaration, true).await?;
-    Ok(resp.get("result").and_then(|r| r.get("value")).cloned())
+    Ok(self.call_fn(function_declaration, true).await?.value)
   }
 
   /// Element center in viewport coordinates after scrolling into view.
@@ -135,9 +124,8 @@ impl WebKitElement {
     self.call_fn("function(){this.focus();}", true).await?;
     self
       .target
-      .send_typed(&ferridriver_webkit_proto::page::InsertText { text })
-      .await
-      .map_err(map_err)?;
+      .send(&ferridriver_webkit_proto::page::InsertText { text })
+      .await?;
     Ok(())
   }
 
@@ -168,32 +156,32 @@ impl WebKitElement {
   ) -> Result<Option<Value>> {
     let node = self
       .target
-      .send("DOM.describeNode", json!({ "objectId": self.object_id }))
-      .await
-      .map_err(map_err)?;
+      .send(&DescribeNode {
+        object_id: &self.object_id,
+      })
+      .await?;
     let frame_id = node
-      .get("ownerFrameId")
-      .and_then(Value::as_str)
+      .owner_frame_id
       .ok_or_else(|| FerriError::protocol("DOM.describeNode", "the element has no frame"))?;
     let context = utility
       .read()
       .await
-      .get(frame_id)
+      .get(&frame_id)
       .copied()
       .ok_or_else(|| FerriError::protocol("DOM.resolveNode", "the frame has no utility world yet"))?;
     let adopted = self
       .target
-      .send(
-        "DOM.resolveNode",
-        json!({ "objectId": self.object_id, "executionContextId": context }),
-      )
-      .await
-      .map_err(map_err)?;
+      .send(&ResolveNode {
+        object_id: Some(&self.object_id),
+        execution_context_id: Some(context),
+        ..Default::default()
+      })
+      .await?;
     let adopted = adopted
-      .pointer("/object/objectId")
-      .and_then(Value::as_str)
+      .object
+      .object_id
       .ok_or_else(|| FerriError::protocol("DOM.resolveNode", "the element is not in the utility world"))?;
-    let adopted = Self::new(self.target.clone(), adopted.to_string());
+    let adopted = Self::new(self.target.clone(), adopted);
     let result = Box::pin(adopted.call_fn_value(function)).await;
     let _ = adopted.release().await;
     result
@@ -219,12 +207,11 @@ impl WebKitElement {
   pub async fn set_input_files(&self, paths: &[String]) -> Result<()> {
     self
       .target
-      .send(
-        protocol::DOM_SET_INPUT_FILES,
-        json!({ "objectId": self.object_id, "paths": paths }),
-      )
-      .await
-      .map_err(map_err)?;
+      .send(&SetInputFiles {
+        object_id: &self.object_id,
+        paths,
+      })
+      .await?;
     Ok(())
   }
 
@@ -237,14 +224,10 @@ impl WebKitElement {
   pub async fn release(&self) -> Result<()> {
     let _ = self
       .target
-      .send_typed(&ferridriver_webkit_proto::runtime::ReleaseObject {
+      .send(&ferridriver_webkit_proto::runtime::ReleaseObject {
         object_id: &self.object_id,
       })
       .await;
     Ok(())
   }
-}
-
-fn map_err(e: ConnectionError) -> FerriError {
-  e.into()
 }

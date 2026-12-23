@@ -1,7 +1,7 @@
 use anyhow::Result;
 use ferridriver::backend::NavLifecycle;
 use ferridriver::backend::webkit::{LaunchConfig, WebKitBrowser};
-use ferridriver::options::{BrowserContextOptions, PageCloseOptions, ViewportConfig};
+use ferridriver::options::{BrowserContextOptions, NewPageOptions, PageCloseOptions, ViewportConfig};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -40,7 +40,7 @@ async fn observe(browser: &WebKitBrowser, request: Request) -> Result<Value> {
   } else {
     "data:text/html,<h1>hello</h1>"
   };
-  let page = Box::pin(browser.new_page(url, Some(&context), viewport.as_ref())).await?;
+  let page = Box::pin(browser.new_page(url, Some(&context), viewport.as_ref(), NewPageOptions::default())).await?;
   page.goto(url, NavLifecycle::Load, 30_000, None).await?;
   let result = match request {
     Request::Navigation => json!({
@@ -56,7 +56,13 @@ async fn observe(browser: &WebKitBrowser, request: Request) -> Result<Value> {
       .await?;
       page.goto(&url, NavLifecycle::Load, 30_000, None).await?;
       let after = page.evaluate("navigator.language").await?;
-      let fresh = Box::pin(browser.new_page("data:text/html,<h1>c</h1>", Some(&context), None)).await?;
+      let fresh = Box::pin(browser.new_page(
+        "data:text/html,<h1>c</h1>",
+        Some(&context),
+        None,
+        NewPageOptions::default(),
+      ))
+      .await?;
       json!({ "before": before, "after": after, "fresh": fresh.evaluate("navigator.language").await? })
     },
     Request::Mobile => json!({ "probe": page.evaluate(

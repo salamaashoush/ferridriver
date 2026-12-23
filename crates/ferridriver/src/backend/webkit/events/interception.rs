@@ -2,50 +2,45 @@
 
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use ferridriver_webkit_proto::network::{
+  InterceptContinue, InterceptRequestWithError, InterceptRequestWithResponse, InterceptWithRequest, NetworkStage,
+  RequestInterceptedEvent, ResourceErrorType,
+};
+use ferridriver_webkit_proto::runtime::{CallFunctionOn, RemoteObject};
+use serde_json::Value;
 
 use super::dispatch::Routes;
+use super::network::string_headers;
+use crate::backend::webkit::ConnectionError;
+use crate::backend::webkit::connection::Session;
 
 /// Translate `Network.requestIntercepted` into a matched
 /// [`crate::route::Route`] dispatch. When no route matches, continue
 /// unmodified.
-pub(super) fn handle_request_intercepted(
-  params: &Value,
-  target: &crate::backend::webkit::connection::Session,
-  routes: &Routes,
-) {
-  let request_id = params
-    .get("requestId")
-    .and_then(Value::as_str)
-    .unwrap_or("")
-    .to_string();
-  if request_id.is_empty() {
-    return;
-  }
-  let request_payload = params.get("request").cloned().unwrap_or(Value::Null);
+pub(super) fn handle_request_intercepted(event: RequestInterceptedEvent, target: &Session, routes: &Routes) {
   let target = target.clone();
   let routes = Arc::clone(routes);
-  tokio::spawn(async move { dispatch_intercepted(target, routes, request_id, request_payload).await });
+  tokio::spawn(async move { dispatch_intercepted(target, routes, event).await });
 }
 
-async fn dispatch_intercepted(
-  target: crate::backend::webkit::connection::Session,
-  routes: Routes,
-  request_id: String,
-  request_payload: Value,
-) {
-  let intercepted = build_intercepted(&request_id, &request_payload);
+/// An interception that cannot be answered belongs to a page that has gone.
+fn answered<T>(answer: Result<T, ConnectionError>) {
+  if let Err(error) = answer {
+    tracing::debug!(%error, "an intercepted request was not answered");
+  }
+}
+
+async fn dispatch_intercepted(target: Session, routes: Routes, event: RequestInterceptedEvent) {
+  let request_id = event.request_id.clone();
+  let intercepted = intercepted(event);
   let has_match = {
     let guard = routes.read().await;
     crate::route::any_matching_route(&guard, &intercepted.url)
   };
   if !has_match {
-    let _ = target
-      .send(
-        "Network.interceptContinue",
-        json!({ "requestId": request_id, "stage": "request" }),
-      )
-      .await;
+    intercept_continue(&target, &request_id, crate::route::ContinueOverrides::default()).await;
     return;
   }
   let action = crate::route::run_route_chain(&routes, intercepted).await;
@@ -67,97 +62,69 @@ async fn dispatch_intercepted(
       // Cancellation get it; everything else (incl. the default
       // `failed`) is `General`.
       let error_type = match reason.to_lowercase().as_str() {
-        "aborted" | "blockedbyclient" => "Cancellation",
-        "accessdenied" => "AccessControl",
-        "timedout" => "Timeout",
-        _ => "General",
+        "aborted" | "blockedbyclient" => ResourceErrorType::Cancellation,
+        "accessdenied" => ResourceErrorType::AccessControl,
+        "timedout" => ResourceErrorType::Timeout,
+        _ => ResourceErrorType::General,
       };
-      let _ = target
-        .send(
-          "Network.interceptRequestWithError",
-          json!({ "requestId": request_id, "errorType": error_type }),
-        )
-        .await;
+      let error = InterceptRequestWithError {
+        request_id: &request_id,
+        error_type,
+      };
+      answered(target.send(&error).await);
     },
   }
 }
 
-fn build_intercepted(request_id: &str, request_payload: &Value) -> crate::route::InterceptedRequest {
-  let url = request_payload
-    .get("url")
-    .and_then(Value::as_str)
-    .unwrap_or("")
-    .to_string();
-  let method = request_payload
-    .get("method")
-    .and_then(Value::as_str)
-    .unwrap_or("GET")
-    .to_string();
+fn intercepted(event: RequestInterceptedEvent) -> crate::route::InterceptedRequest {
   // Base64 on the wire, as on `Network.requestWillBeSent`
   // (`wkInterceptableRequest.ts`).
-  let post_data = request_payload
-    .get("postData")
-    .and_then(Value::as_str)
-    .and_then(|encoded| {
-      use base64::Engine as _;
-      let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
-      Some(String::from_utf8_lossy(&bytes).into_owned())
-    });
-  let mut headers = rustc_hash::FxHashMap::default();
-  if let Some(map) = request_payload.get("headers").and_then(Value::as_object) {
-    for (k, v) in map {
-      if let Some(s) = v.as_str() {
-        headers.insert(k.clone(), s.to_string());
-      }
-    }
-  }
+  let post_data = event.request.post_data.and_then(|data| {
+    let bytes = BASE64.decode(data).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+  });
   crate::route::InterceptedRequest {
-    request_id: request_id.to_string(),
-    url,
-    method,
-    headers,
+    request_id: event.request_id,
+    url: event.request.url,
+    method: event.request.method,
+    headers: string_headers(&event.request.headers),
     post_data,
     resource_type: "Other".to_string(),
   }
 }
 
-async fn intercept_continue(
-  target: &crate::backend::webkit::connection::Session,
-  request_id: &str,
-  overrides: crate::route::ContinueOverrides,
-) {
-  use base64::Engine as _;
+async fn intercept_continue(target: &Session, request_id: &str, overrides: crate::route::ContinueOverrides) {
   if overrides.url.is_none()
     && overrides.method.is_none()
     && overrides.headers.is_none()
     && overrides.post_data.is_none()
   {
-    let _ = target
-      .send(
-        "Network.interceptContinue",
-        json!({ "requestId": request_id, "stage": "request" }),
-      )
-      .await;
+    let unchanged = InterceptContinue {
+      request_id,
+      stage: NetworkStage::Request,
+    };
+    answered(target.send(&unchanged).await);
     return;
   }
-  let mut params = json!({ "requestId": request_id });
-  if let Some(u) = overrides.url {
-    params["url"] = json!(u);
-  }
-  if let Some(m) = overrides.method {
-    params["method"] = json!(m);
-  }
-  if let Some(h) = overrides.headers {
-    let mut headers_map = serde_json::Map::new();
-    for (k, v) in h {
-      headers_map.insert(k, Value::String(v));
-    }
-    params["headers"] = Value::Object(headers_map);
-  }
-  if let Some(body) = overrides.post_data {
-    params["postData"] = json!(base64::engine::general_purpose::STANDARD.encode(&body));
-  }
-  let _ = target.send("Network.interceptWithRequest", params).await;
+  let post_data = overrides.post_data.map(|body| BASE64.encode(body));
+  let changed = InterceptWithRequest {
+    request_id,
+    url: overrides.url.as_deref(),
+    method: overrides.method.as_deref(),
+    headers: overrides.headers.map(object),
+    post_data: post_data.as_deref(),
+  };
+  answered(target.send(&changed).await);
+}
+
+/// Headers as the protocol has them.
+fn object(headers: impl IntoIterator<Item = (String, String)>) -> Value {
+  Value::Object(
+    headers
+      .into_iter()
+      .map(|(name, value)| (name, Value::String(value)))
+      .collect(),
+  )
 }
 
 pub(super) fn fulfilled_mime_type(response: &crate::route::FulfillResponse) -> String {
@@ -176,56 +143,35 @@ pub(super) fn fulfilled_mime_type(response: &crate::route::FulfillResponse) -> S
   }
 }
 
-async fn intercept_fulfill(
-  target: &crate::backend::webkit::connection::Session,
-  request_id: &str,
-  response: &crate::route::FulfillResponse,
-) {
-  use base64::Engine as _;
-  let mut headers_map = serde_json::Map::new();
+async fn intercept_fulfill(target: &Session, request_id: &str, response: &crate::route::FulfillResponse) {
   // WebKit's interception never sniffs — the `mimeType` param decides how
   // the document is parsed. When the handler names no content type, run
   // the WHATWG sniffing step ourselves so fulfill renders the same as on
   // CDP/BiDi (where the browser sniffs the header-less response).
-  let mime_type = fulfilled_mime_type(response);
-  for (k, v) in response.effective_headers() {
-    headers_map.insert(k, Value::String(v));
-  }
-  let content_b64 = base64::engine::general_purpose::STANDARD.encode(&response.body);
-  let status_text = crate::route::status_text(response.status);
-  let _ = target
-    .send(
-      "Network.interceptRequestWithResponse",
-      json!({
-        "requestId": request_id,
-        "content": content_b64,
-        "base64Encoded": true,
-        "mimeType": mime_type,
-        "status": response.status,
-        "statusText": status_text,
-        "headers": Value::Object(headers_map),
-      }),
-    )
-    .await;
+  let fulfilled = InterceptRequestWithResponse {
+    request_id,
+    content: &BASE64.encode(&response.body),
+    base64_encoded: true,
+    mime_type: &fulfilled_mime_type(response),
+    status: u32::try_from(response.status).unwrap_or(200),
+    status_text: crate::route::status_text(response.status),
+    headers: object(response.effective_headers()),
+  };
+  answered(target.send(&fulfilled).await);
 }
 
 /// Translate a `Page.fileChooserOpened` event into a live
 /// [`crate::file_chooser::FileChooser`] and dispatch through the
 /// page's manager.
 pub(super) fn dispatch_file_chooser(
-  params: &Value,
-  target: &crate::backend::webkit::connection::Session,
+  input: RemoteObject,
+  target: &Session,
   page_backref: &crate::backend::PageBackref,
   manager: &crate::file_chooser::FileChooserManager,
 ) {
-  let Some(object_id) = params
-    .get("element")
-    .and_then(|e| e.get("objectId"))
-    .and_then(Value::as_str)
-  else {
+  let Some(object_id) = input.object_id else {
     return;
   };
-  let object_id = object_id.to_string();
   let Some(page) = page_backref.upgrade() else {
     return;
   };
@@ -235,24 +181,19 @@ pub(super) fn dispatch_file_chooser(
     // Inspect `element.multiple` lazily so the per-event dispatch
     // surfaces an accurate `isMultiple()`. PW `WebKit`'s
     // `fileChooserOpened` payload doesn't carry the field.
-    let is_multiple_resp = target
-      .send(
-        "Runtime.callFunctionOn",
-        json!({
-          "objectId": object_id,
-          "functionDeclaration": "function(){return !!this.multiple}",
-          "returnByValue": true,
-          "awaitPromise": false,
-        }),
-      )
+    let multiple = target
+      .send(&CallFunctionOn {
+        object_id: &object_id,
+        function_declaration: "function(){return !!this.multiple}",
+        arguments: None,
+        do_not_pause_on_exceptions_and_mute_console: None,
+        return_by_value: Some(true),
+        generate_preview: None,
+        emulate_user_gesture: None,
+        await_promise: None,
+      })
       .await;
-    let is_multiple = is_multiple_resp
-      .ok()
-      .as_ref()
-      .and_then(|r| r.get("result"))
-      .and_then(|r| r.get("value"))
-      .and_then(Value::as_bool)
-      .unwrap_or(false);
+    let is_multiple = multiple.is_ok_and(|answer| answer.result.value == Some(Value::Bool(true)));
     let element = crate::backend::webkit::element::WebKitElement::new(target, object_id);
     let any_element = crate::backend::AnyElement::WebKit(element);
     crate::backend::shared_page::dispatch_file_chooser_event(page, &manager, any_element, is_multiple).await;

@@ -65,7 +65,7 @@ pub struct UserPreference {
   pub value: Value,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Enable<'a> {
   pub attach_to_default_context: bool,
@@ -96,7 +96,7 @@ impl Command for CreateBrowserContext {
   type Response = CreateBrowserContextResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoveBrowserContext<'a> {
   pub browser_context_id: &'a str,
@@ -152,7 +152,7 @@ impl Command for GetInfo {
   type Response = GetInfoResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetExtraHTTPHeaders<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -237,7 +237,7 @@ impl Command for SetHTTPCredentials<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetRequestInterception<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -250,7 +250,7 @@ impl Command for SetRequestInterception<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetCacheDisabled<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -339,7 +339,7 @@ impl Command for SetIgnoreHTTPSErrors<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetJavaScriptDisabled<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -442,7 +442,7 @@ impl Command for SetDefaultViewport<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetInitScripts<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -455,7 +455,7 @@ impl Command for SetInitScripts<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddBinding<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -471,7 +471,7 @@ impl Command for AddBinding<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GrantPermissions<'a> {
   pub origin: &'a str,
@@ -528,7 +528,7 @@ pub struct CookieOptions {
   pub expires: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetCookies<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]

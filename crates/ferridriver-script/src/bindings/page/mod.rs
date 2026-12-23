@@ -1188,6 +1188,10 @@ crate::bindings::macros::qjs_impl! {
         // before we release this page's persisted callbacks from the registry.
         drain_event_pump(&ctx).await;
         crate::bindings::context::drain_context_event_pump(&ctx).await;
+        // One that asked its user first may be open still, and in use.
+        if !self.inner.is_closed() {
+          return Ok(());
+        }
         let page_key = self.inner.backend_page_id();
         let ids = with_page_callbacks(&ctx, |r| {
           r.remove_routes_for_owner(&RouteOwner::Page(page_key));

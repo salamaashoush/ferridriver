@@ -5,7 +5,10 @@
 //! `Page.insertText` and `Page.updateScrollingState` go through the
 //! target session.
 
-use serde_json::{Value, json};
+use ferridriver_webkit_proto::input::{
+  DispatchKeyEvent, DispatchKeyType, DispatchMouseButton, DispatchMouseEvent, DispatchMouseType, DispatchTapEvent,
+  DispatchWheelEvent,
+};
 
 use ferridriver_types::keyboard::{KeyStroke, mac_editing_selectors};
 
@@ -28,14 +31,22 @@ pub(crate) struct MouseState {
 }
 
 /// The button and mask a move reports while buttons are held.
-fn pressed(page: &WebKitPage) -> (&'static str, u32) {
+fn pressed(page: &WebKitPage) -> (DispatchMouseButton, u32) {
   let state = page.mouse.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-  (state.last.map_or("none", MouseButton::as_cdp), state.buttons)
+  (state.last.map_or(DispatchMouseButton::None, named), state.buttons)
 }
 
 /// The page keyboard's held modifiers as a `WebKit` mask.
 fn held(page: &WebKitPage) -> u32 {
   cdp_to_wk_mask(page.keyboard.modifiers())
+}
+
+fn named(button: MouseButton) -> DispatchMouseButton {
+  match button {
+    MouseButton::Left => DispatchMouseButton::Left,
+    MouseButton::Right => DispatchMouseButton::Right,
+    MouseButton::Middle => DispatchMouseButton::Middle,
+  }
 }
 
 fn button_mask(button: MouseButton) -> u32 {
@@ -48,9 +59,9 @@ fn button_mask(button: MouseButton) -> u32 {
 
 /// Parameters for [`mouse_event`] — keeps the call sites readable
 /// without spreading 8 positional arguments at every dispatch.
-struct MouseEvent<'a> {
-  ty: &'a str,
-  button: &'a str,
+struct MouseEvent {
+  ty: DispatchMouseType,
+  button: DispatchMouseButton,
   buttons: u32,
   x: f64,
   y: f64,
@@ -59,17 +70,18 @@ struct MouseEvent<'a> {
 }
 
 /// Dispatch one `Input.dispatchMouseEvent` on the page-proxy session.
-async fn mouse_event(page: &WebKitPage, ev: MouseEvent<'_>) -> Result<()> {
-  let mut params = json!({
-    "type": ev.ty, "button": ev.button, "buttons": ev.buttons,
-    "x": ev.x, "y": ev.y, "modifiers": ev.modifiers,
-  });
-  if ev.click_count > 0 {
-    params["clickCount"] = json!(ev.click_count);
-  }
+async fn mouse_event(page: &WebKitPage, ev: MouseEvent) -> Result<()> {
   page
     .proxy_session()
-    .send("Input.dispatchMouseEvent", params)
+    .send(&DispatchMouseEvent {
+      r#type: ev.ty,
+      x: ev.x,
+      y: ev.y,
+      modifiers: Some(ev.modifiers),
+      button: Some(ev.button),
+      buttons: Some(ev.buttons),
+      click_count: (ev.click_count > 0).then_some(ev.click_count),
+    })
     .await
     .map_err(err)?;
   Ok(())
@@ -81,15 +93,15 @@ async fn mouse_event(page: &WebKitPage, ev: MouseEvent<'_>) -> Result<()> {
 /// fails; the events after it are not sent.
 pub async fn click(page: &WebKitPage, x: f64, y: f64, args: &BackendClickArgs) -> Result<()> {
   let mods = held(page);
-  let btn = args.button.as_cdp();
+  let btn = named(args.button);
   let bmask = button_mask(args.button);
   let count = args.click_count.max(1);
   if args.delay_ms == 0 {
     // Pipeline move + all press/release pairs in a single FIFO batch.
     let mut events = Vec::with_capacity(1 + (count as usize) * 2);
     events.push(MouseEvent {
-      ty: "move",
-      button: "none",
+      ty: DispatchMouseType::Move,
+      button: DispatchMouseButton::None,
       buttons: 0,
       x,
       y,
@@ -98,7 +110,7 @@ pub async fn click(page: &WebKitPage, x: f64, y: f64, args: &BackendClickArgs) -
     });
     for n in 1..=count {
       events.push(MouseEvent {
-        ty: "down",
+        ty: DispatchMouseType::Down,
         button: btn,
         buttons: bmask,
         x,
@@ -107,7 +119,7 @@ pub async fn click(page: &WebKitPage, x: f64, y: f64, args: &BackendClickArgs) -
         modifiers: mods,
       });
       events.push(MouseEvent {
-        ty: "up",
+        ty: DispatchMouseType::Up,
         button: btn,
         buttons: 0,
         x,
@@ -122,8 +134,8 @@ pub async fn click(page: &WebKitPage, x: f64, y: f64, args: &BackendClickArgs) -
   mouse_event(
     page,
     MouseEvent {
-      ty: "move",
-      button: "none",
+      ty: DispatchMouseType::Move,
+      button: DispatchMouseButton::None,
       buttons: 0,
       x,
       y,
@@ -136,7 +148,7 @@ pub async fn click(page: &WebKitPage, x: f64, y: f64, args: &BackendClickArgs) -
     mouse_event(
       page,
       MouseEvent {
-        ty: "down",
+        ty: DispatchMouseType::Down,
         button: btn,
         buttons: bmask,
         x,
@@ -152,7 +164,7 @@ pub async fn click(page: &WebKitPage, x: f64, y: f64, args: &BackendClickArgs) -
     mouse_event(
       page,
       MouseEvent {
-        ty: "up",
+        ty: DispatchMouseType::Up,
         button: btn,
         buttons: 0,
         x,
@@ -178,7 +190,7 @@ pub async fn hover(page: &WebKitPage, x: f64, y: f64, args: &BackendHoverArgs) -
   mouse_event(
     page,
     MouseEvent {
-      ty: "move",
+      ty: DispatchMouseType::Move,
       button,
       buttons,
       x,
@@ -216,10 +228,11 @@ fn cdp_to_wk_mask(cdp: u32) -> u32 {
 pub async fn tap(page: &WebKitPage, x: f64, y: f64) -> Result<()> {
   page
     .proxy_session()
-    .send(
-      "Input.dispatchTapEvent",
-      json!({ "x": x, "y": y, "modifiers": held(page) }),
-    )
+    .send(&DispatchTapEvent {
+      x,
+      y,
+      modifiers: Some(held(page)),
+    })
     .await
     .map_err(err)?;
   Ok(())
@@ -233,7 +246,7 @@ pub async fn move_mouse(page: &WebKitPage, x: f64, y: f64) -> Result<()> {
   mouse_event(
     page,
     MouseEvent {
-      ty: "move",
+      ty: DispatchMouseType::Move,
       button,
       buttons,
       x,
@@ -266,7 +279,7 @@ pub async fn move_mouse_smooth(
     mouse_event(
       page,
       MouseEvent {
-        ty: "move",
+        ty: DispatchMouseType::Move,
         button,
         buttons,
         x,
@@ -287,7 +300,7 @@ pub async fn move_mouse_smooth(
 pub async fn mouse_wheel(page: &WebKitPage, x: f64, y: f64, delta_x: f64, delta_y: f64) -> Result<()> {
   page
     .target_session()
-    .send_typed(&ferridriver_webkit_proto::page::UpdateScrollingState {})
+    .send(&ferridriver_webkit_proto::page::UpdateScrollingState {})
     .await
     .map_err(err)?;
   // Wheel events hit the compositor first — wait one frame for it to
@@ -296,10 +309,13 @@ pub async fn mouse_wheel(page: &WebKitPage, x: f64, y: f64, delta_x: f64, delta_
   page.wait_for_compositor_frame().await?;
   page
     .proxy_session()
-    .send(
-      "Input.dispatchWheelEvent",
-      json!({ "x": x, "y": y, "deltaX": delta_x, "deltaY": delta_y, "modifiers": held(page) }),
-    )
+    .send(&DispatchWheelEvent {
+      x,
+      y,
+      modifiers: Some(held(page)),
+      delta_x: Some(delta_x),
+      delta_y: Some(delta_y),
+    })
     .await
     .map_err(err)?;
   Ok(())
@@ -320,8 +336,8 @@ pub async fn mouse_down(page: &WebKitPage, x: f64, y: f64, button: &str, click_c
   mouse_event(
     page,
     MouseEvent {
-      ty: "down",
-      button: b.as_cdp(),
+      ty: DispatchMouseType::Down,
+      button: named(b),
       buttons,
       x,
       y,
@@ -347,8 +363,8 @@ pub async fn mouse_up(page: &WebKitPage, x: f64, y: f64, button: &str, click_cou
   mouse_event(
     page,
     MouseEvent {
-      ty: "up",
-      button: b.as_cdp(),
+      ty: DispatchMouseType::Up,
+      button: named(b),
       buttons,
       x,
       y,
@@ -365,7 +381,7 @@ pub async fn mouse_up(page: &WebKitPage, x: f64, y: f64, button: &str, click_cou
 pub async fn type_text(page: &WebKitPage, text: &str) -> Result<()> {
   page
     .target_session()
-    .send_typed(&ferridriver_webkit_proto::page::InsertText { text })
+    .send(&ferridriver_webkit_proto::page::InsertText { text })
     .await
     .map_err(err)?;
   Ok(())
@@ -376,36 +392,42 @@ pub async fn type_text(page: &WebKitPage, text: &str) -> Result<()> {
 /// a keydown's literal text unless the event also carries them, so
 /// without it Enter inserts a bare `\r` instead of running
 /// `insertNewline:`.
-fn key_down_params(stroke: &KeyStroke) -> Value {
+fn key_down_event<'a>(stroke: &'a KeyStroke, commands: &'a [String]) -> DispatchKeyEvent<'a> {
   let d = &stroke.description;
-  let mut params = json!({
-    "type": "keyDown",
-    "modifiers": cdp_to_wk_mask(stroke.modifiers),
-    "windowsVirtualKeyCode": d.key_code,
-    "code": d.code,
-    "key": d.key,
-    "text": d.text,
-    "unmodifiedText": d.text,
-    "autoRepeat": stroke.auto_repeat,
-    "isKeypad": d.is_keypad(),
-  });
-  let commands = mac_editing_selectors(d.code, stroke.modifiers);
-  if !commands.is_empty() {
-    params["macCommands"] = json!(commands);
+  DispatchKeyEvent {
+    r#type: DispatchKeyType::Down,
+    text: Some(d.text),
+    unmodified_text: Some(d.text),
+    auto_repeat: Some(stroke.auto_repeat),
+    mac_commands: (!commands.is_empty()).then_some(commands),
+    ..key_up_event(stroke)
   }
-  params
 }
 
-fn key_up_params(stroke: &KeyStroke) -> Value {
+fn key_up_event(stroke: &KeyStroke) -> DispatchKeyEvent<'_> {
   let d = &stroke.description;
-  json!({
-    "type": "keyUp",
-    "modifiers": cdp_to_wk_mask(stroke.modifiers),
-    "key": d.key,
-    "windowsVirtualKeyCode": d.key_code,
-    "code": d.code,
-    "isKeypad": d.is_keypad(),
-  })
+  DispatchKeyEvent {
+    r#type: DispatchKeyType::Up,
+    modifiers: Some(cdp_to_wk_mask(stroke.modifiers)),
+    text: None,
+    unmodified_text: None,
+    code: Some(d.code),
+    key: Some(d.key),
+    windows_virtual_key_code: Some(d.key_code.into()),
+    native_virtual_key_code: None,
+    auto_repeat: None,
+    is_keypad: Some(d.is_keypad()),
+    is_system_key: None,
+    mac_commands: None,
+  }
+}
+
+/// The selectors of [`key_down_event`].
+fn mac_commands(stroke: &KeyStroke) -> Vec<String> {
+  mac_editing_selectors(stroke.description.code, stroke.modifiers)
+    .iter()
+    .map(ToString::to_string)
+    .collect()
 }
 
 /// # Errors
@@ -414,7 +436,7 @@ fn key_up_params(stroke: &KeyStroke) -> Value {
 pub async fn key_down(page: &WebKitPage, stroke: &KeyStroke) -> Result<()> {
   page
     .proxy_session()
-    .send("Input.dispatchKeyEvent", key_down_params(stroke))
+    .send(&key_down_event(stroke, &mac_commands(stroke)))
     .await
     .map_err(err)?;
   Ok(())
@@ -424,20 +446,25 @@ pub async fn key_down(page: &WebKitPage, stroke: &KeyStroke) -> Result<()> {
 ///
 /// Returns an error when the `Input.dispatchKeyEvent` command fails.
 pub async fn key_up(page: &WebKitPage, stroke: &KeyStroke) -> Result<()> {
-  page
-    .proxy_session()
-    .send("Input.dispatchKeyEvent", key_up_params(stroke))
-    .await
-    .map_err(err)?;
+  page.proxy_session().send(&key_up_event(stroke)).await.map_err(err)?;
   Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+  use ferridriver_types::keyboard::KeyStroke;
   use ferridriver_types::keyboard::Keyboard;
-  use serde_json::json;
+  use serde_json::{Value, json};
 
-  use super::{key_down_params, key_up_params};
+  use super::{key_down_event, key_up_event, mac_commands};
+
+  fn key_down_params(stroke: &KeyStroke) -> Value {
+    serde_json::to_value(key_down_event(stroke, &mac_commands(stroke))).unwrap()
+  }
+
+  fn key_up_params(stroke: &KeyStroke) -> Value {
+    serde_json::to_value(key_up_event(stroke)).unwrap()
+  }
 
   #[test]
   fn key_events_carry_the_held_modifiers_in_webkit_order() {

@@ -149,7 +149,7 @@ pub struct EvaluateResponse {
   pub exception_details: Option<ExceptionDetails>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Evaluate<'a> {
   pub execution_context_id: &'a str,
@@ -189,7 +189,7 @@ pub struct CallFunctionArgument {
   pub value: Option<Value>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallFunction<'a> {
   pub execution_context_id: &'a str,
@@ -206,7 +206,7 @@ impl Command for CallFunction<'_> {
   type Response = CallFunctionResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DisposeObject<'a> {
   pub execution_context_id: &'a str,
@@ -231,7 +231,7 @@ pub struct GetObjectPropertiesResponse {
   pub properties: Vec<ObjectProperty>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetObjectProperties<'a> {
   pub execution_context_id: &'a str,

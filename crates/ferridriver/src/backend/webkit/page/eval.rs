@@ -46,24 +46,12 @@ impl WebKitPage {
     let js = crate::selectors::build_lazy_inject_js();
     let wrapper = format!("function(){{ return ({js}); }}");
     // Boxed: `call_on_global` may call back into this function.
-    let resp = Box::pin(self.call_on_global(
-      json!({
-        "functionDeclaration": wrapper,
-        "returnByValue": false,
-      }),
-      false,
-    ))
-    .await?;
-    if resp.get("wasThrown").and_then(Value::as_bool).unwrap_or(false) {
-      let text = resp
-        .get("result")
-        .and_then(|r| r.get("description").or_else(|| r.get("value")))
-        .and_then(Value::as_str)
-        .unwrap_or("engine injection threw")
-        .to_string();
-      return Err(FerriError::evaluation(text));
-    }
-    Ok(())
+    let inject = CallFunctionOn {
+      function_declaration: &wrapper,
+      return_by_value: Some(false),
+      ..Default::default()
+    };
+    Box::pin(self.call_on_global(&inject, false)).await.map(|_| ())
   }
 
   /// Block until the page has painted one frame. Wheel events hit the
@@ -73,18 +61,13 @@ impl WebKitPage {
   /// `Runtime.callFunctionOn` because `WebKit`'s `Runtime.evaluate` has
   /// no `awaitPromise`.
   pub(crate) async fn wait_for_compositor_frame(&self) -> Result<()> {
-    self
-      .call_on_global(
-        json!({
-          "functionDeclaration":
-            "function(){ return new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); }",
-          "returnByValue": true,
-          "awaitPromise": true,
-        }),
-        false,
-      )
-      .await?;
-    Ok(())
+    let painted = CallFunctionOn {
+      function_declaration: "function(){ return new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); }",
+      return_by_value: Some(true),
+      await_promise: Some(true),
+      ..Default::default()
+    };
+    self.call_on_global(&painted, false).await.map(|_| ())
   }
 
   /// Resolve the global-object `objectId` for a specific execution
@@ -100,20 +83,7 @@ impl WebKitPage {
     if let Some(id) = cached {
       return Ok(id);
     }
-    let resp = self
-      .target_session()
-      .send(
-        protocol::RUNTIME_EVALUATE,
-        json!({ "expression": "this", "returnByValue": false, "contextId": context_id }),
-      )
-      .await
-      .map_err(conn_err)?;
-    let id = resp
-      .get("result")
-      .and_then(|r| r.get("objectId"))
-      .and_then(Value::as_str)
-      .ok_or_else(|| FerriError::protocol("Runtime.evaluate", "frame context anchor: no objectId"))?
-      .to_string();
+    let id = self.global_of(Some(context_id)).await?;
     self
       .frame_engine_contexts
       .write()
@@ -155,24 +125,12 @@ impl WebKitPage {
     let anchor = self.frame_context_anchor(context_id).await?;
     let js = crate::selectors::build_lazy_inject_js();
     let wrapper = format!("function(){{ return ({js}); }}");
-    let resp = self
-      .call_function_on(json!({
-        "objectId": anchor,
-        "functionDeclaration": wrapper,
-        "returnByValue": false,
-        "awaitPromise": true,
-      }))
-      .await
-      .map_err(conn_err)?;
-    if resp.get("wasThrown").and_then(Value::as_bool).unwrap_or(false) {
-      let text = resp
-        .get("result")
-        .and_then(|r| r.get("description").or_else(|| r.get("value")))
-        .and_then(Value::as_str)
-        .unwrap_or("frame engine injection threw")
-        .to_string();
-      return Err(FerriError::evaluation(text));
-    }
+    let inject = CallFunctionOn {
+      function_declaration: &wrapper,
+      return_by_value: Some(false),
+      ..Default::default()
+    };
+    self.call_on(&anchor, &inject).await?;
     self
       .frame_engine_contexts
       .write()
@@ -222,40 +180,15 @@ impl WebKitPage {
       Some(fid) => self.frame_contexts.read().await.get(fid).copied(),
       None => None,
     };
-    let resp = if let Some(id) = ctx_id {
-      if js.contains("window.__fd") {
-        self.ensure_engine_in_context(id).await?;
-      }
-      let r = self
-        .target_session()
-        .send(
-          protocol::RUNTIME_EVALUATE,
-          json!({ "expression": js, "returnByValue": false, "contextId": id }),
-        )
-        .await
-        .map_err(conn_err)?;
-      if r.get("wasThrown").and_then(Value::as_bool).unwrap_or(false) {
-        let text = r
-          .get("result")
-          .and_then(|res| res.get("description").or_else(|| res.get("value")))
-          .and_then(Value::as_str)
-          .unwrap_or("evaluation threw")
-          .to_string();
-        return Err(FerriError::evaluation(text));
-      }
-      r
-    } else {
-      self.runtime_evaluate(js, false).await?
-    };
-    let object_id = resp
-      .get("result")
-      .and_then(|r| r.get("objectId"))
-      .and_then(Value::as_str)
+    if let Some(id) = ctx_id.filter(|_| js.contains("window.__fd")) {
+      self.ensure_engine_in_context(id).await?;
+    }
+    let object_id = self
+      .evaluate_in_context(js, false, ctx_id)
+      .await?
+      .object_id
       .ok_or_else(|| FerriError::protocol("Runtime.evaluate", "evaluate_to_element: result is not an object"))?;
-    Ok(AnyElement::WebKit(WebKitElement::new(
-      self.target_session(),
-      object_id.to_string(),
-    )))
+    Ok(AnyElement::WebKit(WebKitElement::new(self.target_session(), object_id)))
   }
 
   /// # Errors
@@ -321,7 +254,7 @@ impl WebKitPage {
         true,
       )
       .await
-      .map(Some)
+      .map(|result| result.value)
   }
 
   // ── Handle / utility evaluate ─────────────────────────────────────────
@@ -386,19 +319,7 @@ impl WebKitPage {
       None => None,
     };
 
-    let args_json = serde_json::to_string(args)?;
-    let is_fn: Value = match is_function {
-      Some(b) => Value::Bool(b),
-      None => Value::Null,
-    };
-    let count = args.len();
-    let mut arguments: Vec<Value> = vec![
-      json!({ "value": is_fn }),
-      json!({ "value": return_by_value }),
-      json!({ "value": fn_source }),
-      json!({ "value": count }),
-      json!({ "value": args_json }),
-    ];
+    let mut arguments = remote::utility_arguments(is_function, return_by_value, fn_source, args)?;
     let mut anchor: Option<String> = None;
     for handle in handles {
       match handle {
@@ -406,7 +327,7 @@ impl WebKitPage {
           if anchor.is_none() {
             anchor = Some(obj.clone());
           }
-          arguments.push(json!({ "objectId": obj }));
+          arguments.push(remote::by_id(obj));
         },
         other => {
           return Err(FerriError::invalid_argument(
@@ -433,26 +354,23 @@ impl WebKitPage {
       None => match frame_ctx_id {
         Some(ctx_id) => {
           self.ensure_engine_in_context(ctx_id).await?;
-          Some(self.anchor_in_context(ctx_id).await?)
+          Some(self.frame_context_anchor(ctx_id).await?)
         },
         None => None,
       },
     };
-    let params = json!({
-      "functionDeclaration": crate::backend::common::UTILITY_EVAL_WRAPPER,
-      "arguments": arguments,
-      "returnByValue": return_by_value,
-      "awaitPromise": true,
-    });
-    let resp = match anchor {
-      Some(anchor) => {
-        let mut params = params;
-        params["objectId"] = Value::String(anchor);
-        self.call_function_on(params).await.map_err(conn_err)?
-      },
-      None => self.call_on_global(params, true).await?,
+    let call = CallFunctionOn {
+      function_declaration: crate::backend::common::UTILITY_EVAL_WRAPPER,
+      arguments: Some(&arguments),
+      return_by_value: Some(return_by_value),
+      await_promise: Some(true),
+      ..Default::default()
     };
-    parse_eval_response(&resp, return_by_value)
+    let result = match anchor {
+      Some(anchor) => self.call_on(&anchor, &call).await?,
+      None => self.call_on_global(&call, true).await?,
+    };
+    remote::evaluated(&result, return_by_value)
   }
 
   /// # Errors
@@ -462,7 +380,7 @@ impl WebKitPage {
   pub async fn release_object(&self, object_id: &str) -> Result<()> {
     let _ = self
       .target_session()
-      .send(protocol::RUNTIME_RELEASE_OBJECT, json!({ "objectId": object_id }))
+      .send(&ferridriver_webkit_proto::runtime::ReleaseObject { object_id })
       .await;
     Ok(())
   }

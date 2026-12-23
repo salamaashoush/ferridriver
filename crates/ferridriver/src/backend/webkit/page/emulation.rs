@@ -1,20 +1,12 @@
 //! `WebKitPage` cookies and emulation.
 
+use ferridriver_webkit_proto::{emulation, network, page, playwright};
+
 use super::*;
+use crate::backend::webkit::connection::Prepared;
 
 impl WebKitPage {
   // ── Cookies ───────────────────────────────────────────────────────────
-
-  /// Browser-context-wide cookie params for the `Playwright.*Cookies`
-  /// browser-session commands. The page always carries a concrete
-  /// `browserContextId` (the minted default context when the caller didn't
-  /// name one), so the cookie store is always scoped to the right context.
-  fn cookie_ctx_params(&self) -> Value {
-    match &self.context_id {
-      Some(ctx) => json!({ "browserContextId": ctx.to_string() }),
-      None => json!({}),
-    }
-  }
 
   /// # Errors
   ///
@@ -31,31 +23,31 @@ impl WebKitPage {
     // page's own route and comes back after its writes have landed. A
     // page that cannot evaluate just now has no write of its own waiting.
     let _ = self.evaluate("void document.cookie").await;
-    let resp = self
+    let answer = self
       .browser
-      .send(
-        super::super::protocol::PLAYWRIGHT_GET_ALL_COOKIES,
-        self.cookie_ctx_params(),
-      )
+      .send(&playwright::GetAllCookies {
+        browser_context_id: self.context_id.as_deref(),
+      })
       .await
       .map_err(conn_err)?;
-    let arr = resp
-      .get("cookies")
-      .and_then(Value::as_array)
-      .cloned()
-      .unwrap_or_default();
-    Ok(arr.iter().map(super::super::events::parse_cookie).collect())
+    Ok(answer.cookies.into_iter().map(super::super::events::cookie).collect())
   }
 
   /// # Errors
   ///
   /// Returns an error when the `Playwright.setCookies` command fails.
   pub async fn set_cookie(&self, cookie: CookieData) -> Result<()> {
-    let mut params = self.cookie_ctx_params();
-    params["cookies"] = json!([super::super::events::webkit_set_cookie_param(&cookie)]);
+    self.set_cookies(&[cookie]).await
+  }
+
+  async fn set_cookies(&self, cookies: &[CookieData]) -> Result<()> {
+    let cookies: Vec<_> = cookies.iter().map(super::super::events::set_cookie_param).collect();
     self
       .browser
-      .send(super::super::protocol::PLAYWRIGHT_SET_COOKIES, params)
+      .send(&playwright::SetCookies {
+        browser_context_id: self.context_id.as_deref(),
+        cookies: &cookies,
+      })
       .await
       .map_err(conn_err)?;
     Ok(())
@@ -85,10 +77,9 @@ impl WebKitPage {
   pub async fn clear_cookies(&self) -> Result<()> {
     self
       .browser
-      .send(
-        super::super::protocol::PLAYWRIGHT_DELETE_ALL_COOKIES,
-        self.cookie_ctx_params(),
-      )
+      .send(&playwright::DeleteAllCookies {
+        browser_context_id: self.context_id.as_deref(),
+      })
       .await
       .map_err(conn_err)?;
     Ok(())
@@ -100,30 +91,10 @@ impl WebKitPage {
     if cookies.is_empty() {
       return Ok(());
     }
-    let params_array: Vec<Value> = cookies
-      .iter()
-      .map(super::super::events::webkit_set_cookie_param)
-      .collect();
-    let mut params = self.cookie_ctx_params();
-    params["cookies"] = json!(params_array);
-    self
-      .browser
-      .send(super::super::protocol::PLAYWRIGHT_SET_COOKIES, params)
-      .await
-      .map_err(conn_err)?;
-    Ok(())
+    self.set_cookies(&cookies).await
   }
 
   // ── Emulation ─────────────────────────────────────────────────────────
-
-  /// The timezone already in force on this page, if any.
-  fn applied_timezone(&self) -> Option<String> {
-    self
-      .applied_timezone
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .clone()
-  }
 
   /// Whether this page has already committed a document.
   ///
@@ -150,10 +121,9 @@ impl WebKitPage {
     // with it, so sending it on a live page reports success while the
     // page keeps its old zone — the worst of both. Say so instead;
     // `newContext({ timezoneId })` is the supported path and works.
-    let timezone_changes = match (opts.timezone_id.as_deref(), self.applied_timezone()) {
-      (Some(wanted), Some(applied)) => wanted != applied,
-      (Some(_), None) => true,
-      (None, _) => false,
+    let timezone_changes = {
+      let settings = self.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+      opts.timezone_id.is_some() && opts.timezone_id.as_deref() != settings.timezone()
     };
     if timezone_changes && self.has_committed_document() {
       return Err(FerriError::Unsupported(
@@ -218,31 +188,32 @@ impl WebKitPage {
   }
 
   async fn send_auth_credentials(&self) -> Result<()> {
-    let params = {
+    let (credentials, proxy_credentials) = {
       let auth = self
         .auth_credentials
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-      let credentials: Vec<Value> = auth
+      let credentials: Vec<emulation::AuthCredentials> = auth
         .site
         .iter()
-        .map(|creds| {
-          let mut value = json!({ "username": creds.username, "password": creds.password });
-          if let Some(origin) = &creds.origin {
-            value["origin"] = json!(origin);
-          }
-          value
+        .map(|creds| emulation::AuthCredentials {
+          username: creds.username.clone(),
+          password: creds.password.clone(),
+          origin: creds.origin.clone(),
         })
         .collect();
-      let mut params = json!({ "credentials": credentials });
-      if let Some(proxy) = &auth.proxy {
-        params["proxyCredentials"] = json!({ "username": proxy.username, "password": proxy.password });
-      }
-      params
+      let proxy = auth.proxy.as_ref().map(|proxy| emulation::ProxyCredentials {
+        username: proxy.username.clone(),
+        password: proxy.password.clone(),
+      });
+      (credentials, proxy)
     };
     self
       .proxy_session()
-      .send("Emulation.setAuthCredentials", params)
+      .send(&emulation::SetAuthCredentials {
+        credentials: &credentials,
+        proxy_credentials,
+      })
       .await
       .map_err(conn_err)?;
     Ok(())
@@ -270,47 +241,12 @@ impl WebKitPage {
   }
 
   async fn apply_target_session_overrides(&self, opts: &crate::options::BrowserContextOptions) {
-    let target = self.target_session();
-    let mut cmds: Vec<(&'static str, Value)> = Vec::new();
-    let ua = opts
-      .user_agent
-      .as_deref()
-      .unwrap_or(crate::backend::webkit::DEFAULT_USER_AGENT);
-    cmds.push(("Page.overrideUserAgent", json!({ "value": ua })));
-    // A UA claiming an iPhone with `navigator.platform` still reading
-    // "MacIntel" is a contradiction every device-sniffing script sees.
-    if let Some(platform) = navigator_platform_for(ua) {
-      cmds.push(("Page.overridePlatform", json!({ "value": platform })));
-    }
-    if let Some(tz) = opts.timezone_id.as_deref() {
-      cmds.push(("Page.setTimeZone", json!({ "timeZone": tz })));
-      *self
-        .applied_timezone
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tz.to_string());
-    }
-    if let Some(screen) = opts.screen {
-      cmds.push((
-        "Page.setScreenSizeOverride",
-        json!({ "width": screen.width, "height": screen.height }),
-      ));
-    }
-    if let Some(o) = opts.offline {
-      cmds.push(("Network.setEmulateOfflineState", json!({ "offline": o })));
-    }
-    if let Some(true) = opts.bypass_csp {
-      cmds.push(("Page.setBypassCSP", json!({ "enabled": true })));
-    }
-    if cmds.is_empty() {
-      return;
-    }
-    let futs = cmds.into_iter().map(|(method, params)| {
-      let target = target.clone();
-      async move {
-        let _ = target.send(method, params).await;
-      }
-    });
-    futures::future::join_all(futs).await;
+    let commands = {
+      let mut settings = self.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+      settings.update(opts);
+      settings.commands()
+    };
+    self.tell_process(commands).await;
   }
 
   async fn apply_proxy_session_overrides(&self, opts: &crate::options::BrowserContextOptions) {
@@ -318,7 +254,7 @@ impl WebKitPage {
       if let Some(true) = opts.java_script_enabled.map(|v| !v) {
         let _ = self
           .proxy
-          .send_typed(&ferridriver_webkit_proto::emulation::SetJavaScriptEnabled { enabled: false })
+          .send(&emulation::SetJavaScriptEnabled { enabled: false })
           .await;
       }
     };
@@ -344,13 +280,13 @@ impl WebKitPage {
       return Ok(());
     };
     let locale_fut = async {
-      if let Some(locale) = opts.locale.as_deref() {
+      if let Some(locale) = opts.locale.clone() {
         self
           .browser
-          .send(
-            "Playwright.setLanguages",
-            json!({ "browserContextId": ctx.to_string(), "languages": [locale] }),
-          )
+          .send(&playwright::SetLanguages {
+            languages: &[locale],
+            browser_context_id: Some(ctx),
+          })
           .await
           .map_err(conn_err)?;
       }
@@ -358,25 +294,20 @@ impl WebKitPage {
     };
     let geo_fut = async {
       if let Some(g) = opts.geolocation {
-        let ts: u64 = std::time::SystemTime::now()
+        let now = std::time::SystemTime::now()
           .duration_since(std::time::UNIX_EPOCH)
-          .ok()
-          .and_then(|d| u64::try_from(d.as_millis()).ok())
-          .unwrap_or(0);
+          .unwrap_or_default();
         let _ = self
           .browser
-          .send(
-            "Playwright.setGeolocationOverride",
-            json!({
-              "browserContextId": ctx.to_string(),
-              "geolocation": {
-                "latitude": g.latitude,
-                "longitude": g.longitude,
-                "accuracy": g.accuracy,
-                "timestamp": ts,
-              },
+          .send(&playwright::SetGeolocationOverride {
+            browser_context_id: Some(ctx),
+            geolocation: Some(playwright::Geolocation {
+              timestamp: now.as_secs_f64() * 1000.0,
+              latitude: g.latitude,
+              longitude: g.longitude,
+              accuracy: g.accuracy,
             }),
-          )
+          })
           .await;
       }
     };
@@ -403,38 +334,30 @@ impl WebKitPage {
       slot.bootstrap_mobile = config.is_mobile;
       changed
     };
-    let target = self.target_session();
-    let mut cmds: Vec<futures::future::BoxFuture<'_, Result<()>>> = Vec::with_capacity(12);
+    let mut cmds: Vec<futures::future::BoxFuture<'_, Result<()>>> = Vec::with_capacity(4);
     cmds.push(Box::pin(async {
       self
         .proxy
-        .send(
-          "Emulation.setDeviceMetricsOverride",
-          json!({
-            "width": config.width,
-            "height": config.height,
-            // `fixedLayout` is what makes the page lay out against the emulated
-            // viewport instead of the window: without it a 390px mobile viewport
-            // still laid out at the desktop fallback width of 980px.
-            "fixedLayout": config.is_mobile,
-            "deviceScaleFactor": if config.device_scale_factor > 0.0 { config.device_scale_factor } else { 1.0 },
+        .send(&emulation::SetDeviceMetricsOverride {
+          width: config.width,
+          height: config.height,
+          // What makes the page lay out against the emulated viewport
+          // instead of the window: without it a 390px mobile viewport
+          // still laid out at the desktop fallback width of 980px.
+          fixed_layout: config.is_mobile,
+          device_scale_factor: Some(if config.device_scale_factor > 0.0 {
+            config.device_scale_factor
+          } else {
+            1.0
           }),
-        )
+        })
         .await
         .map(|_| ())
         .map_err(conn_err)
     }));
-    cmds.push(Box::pin({
-      let target = target.clone();
-      async move {
-        let _ = target
-          .send(
-            "Page.setScreenSizeOverride",
-            json!({ "width": config.width, "height": config.height }),
-          )
-          .await;
-        Ok(())
-      }
+    cmds.push(Box::pin(async {
+      self.tell_process(super::settings::viewport_commands(config)).await;
+      Ok(())
     }));
     if config.is_mobile {
       let angle = if config.is_landscape || config.width > config.height {
@@ -445,30 +368,7 @@ impl WebKitPage {
       cmds.push(Box::pin(async move {
         let _ = self
           .proxy
-          .send_typed(&ferridriver_webkit_proto::emulation::SetOrientationOverride { angle: Some(angle) })
-          .await;
-        Ok(())
-      }));
-    }
-    cmds.push(Box::pin({
-      let target = target.clone();
-      async move {
-        let _ = target
-          .send_typed(&ferridriver_webkit_proto::page::SetTouchEmulationEnabled {
-            enabled: config.has_touch,
-          })
-          .await;
-        Ok(())
-      }
-    }));
-    for (setting, value) in Self::mobile_settings(config.is_mobile) {
-      let target = target.clone();
-      cmds.push(Box::pin(async move {
-        let _ = target
-          .send_typed(&ferridriver_webkit_proto::page::OverrideSetting {
-            setting,
-            value: Some(value),
-          })
+          .send(&emulation::SetOrientationOverride { angle: Some(angle) })
           .await;
         Ok(())
       }));
@@ -480,21 +380,6 @@ impl WebKitPage {
       res?;
     }
     Ok(())
-  }
-
-  /// Settings `WebKit` gates on "is this a mobile device", in Playwright's
-  /// `wkPage.ts::_initializeSession` order.
-  pub(super) fn mobile_settings(is_mobile: bool) -> [(ferridriver_webkit_proto::page::Setting, bool); 7] {
-    use ferridriver_webkit_proto::page::Setting;
-    [
-      (Setting::DeviceOrientationEventEnabled, is_mobile),
-      (Setting::FullScreenEnabled, !is_mobile),
-      (Setting::NotificationsEnabled, !is_mobile),
-      (Setting::PointerLockEnabled, !is_mobile),
-      (Setting::InputTypeMonthEnabled, is_mobile),
-      (Setting::InputTypeWeekEnabled, is_mobile),
-      (Setting::FixedBackgroundsPaintRelativeToDocument, is_mobile),
-    ]
   }
 
   /// Whether the page is currently emulating a mobile device.
@@ -518,60 +403,56 @@ impl WebKitPage {
   /// on a live override). The list shape lets
   /// `handle_provisional_target_created` replay the exact commands on
   /// the post-navigation session.
-  pub(crate) fn emulate_media_commands(opts: &crate::options::EmulateMediaOptions) -> Vec<(&'static str, Value)> {
+  pub(crate) fn emulate_media_commands(opts: &crate::options::EmulateMediaOptions) -> Vec<Prepared> {
     use crate::options::MediaOverride;
-    fn user_pref(name: &str, value: Option<&str>) -> Value {
-      // Removal is "value omitted", not `value: null` — the inspector
-      // protocol rejects an explicit null (Playwright sends `undefined`,
-      // which JSON.stringify drops).
-      match value {
-        Some(v) => json!({ "name": name, "value": v }),
-        None => json!({ "name": name }),
-      }
-    }
-    fn pref_value(field: &MediaOverride, map: fn(&str) -> &str) -> Option<&str> {
+    use page::{ForcedColors, UserPreferenceName, UserPreferenceValue};
+    // Removal is "value omitted", not `value: null`: the inspector
+    // protocol rejects an explicit null.
+    fn set<T>(field: &MediaOverride, map: fn(&str) -> Option<T>) -> Option<T> {
       match field {
-        MediaOverride::Set(v) => Some(map(v)),
+        MediaOverride::Set(value) => map(value),
         MediaOverride::Disabled | MediaOverride::Unchanged => None,
       }
     }
-    let media = match &opts.media {
-      MediaOverride::Set(v) => v.as_str(),
-      MediaOverride::Disabled | MediaOverride::Unchanged => "",
-    };
-    let color = pref_value(&opts.color_scheme, |v| match v {
-      "light" => "Light",
-      "dark" => "Dark",
-      other => other,
-    });
-    let reduced = pref_value(&opts.reduced_motion, |v| match v {
-      "reduce" => "Reduce",
-      "no-preference" => "NoPreference",
-      other => other,
-    });
-    let forced = pref_value(&opts.forced_colors, |v| match v {
-      "active" => "Active",
-      "none" => "None",
-      other => other,
-    });
-    let contrast = pref_value(&opts.contrast, |v| match v {
-      "more" => "More",
-      "no-preference" => "NoPreference",
-      other => other,
-    });
-    let forced_params = match forced {
-      Some(v) => json!({ "forcedColors": v }),
-      None => json!({}),
-    };
+    let preference = |name, value| Prepared::new(&page::OverrideUserPreference { name, value });
     vec![
-      ("Page.setEmulatedMedia", json!({ "media": media })),
-      ("Page.overrideUserPreference", user_pref("PrefersColorScheme", color)),
-      (
-        "Page.overrideUserPreference",
-        user_pref("PrefersReducedMotion", reduced),
+      Prepared::new(&page::SetEmulatedMedia {
+        media: match &opts.media {
+          MediaOverride::Set(media) => media,
+          MediaOverride::Disabled | MediaOverride::Unchanged => "",
+        },
+      }),
+      preference(
+        UserPreferenceName::ColorScheme,
+        set(&opts.color_scheme, |value| match value {
+          "light" => Some(UserPreferenceValue::Light),
+          "dark" => Some(UserPreferenceValue::Dark),
+          _ => None,
+        }),
       ),
-      ("Page.setForcedColors", forced_params),
-      ("Page.overrideUserPreference", user_pref("PrefersContrast", contrast)),
+      preference(
+        UserPreferenceName::ReducedMotion,
+        set(&opts.reduced_motion, |value| match value {
+          "reduce" => Some(UserPreferenceValue::Reduce),
+          "no-preference" => Some(UserPreferenceValue::NoPreference),
+          _ => None,
+        }),
+      ),
+      Prepared::new(&page::SetForcedColors {
+        forced_colors: set(&opts.forced_colors, |value| match value {
+          "active" => Some(ForcedColors::Active),
+          "none" => Some(ForcedColors::None),
+          _ => None,
+        }),
+      }),
+      preference(
+        UserPreferenceName::Contrast,
+        set(&opts.contrast, |value| match value {
+          "more" => Some(UserPreferenceValue::More),
+          "no-preference" => Some(UserPreferenceValue::NoPreference),
+          _ => None,
+        }),
+      ),
     ]
   }
 
@@ -594,9 +475,9 @@ impl WebKitPage {
       *slot = Some(opts.clone());
     }
     let target = self.target_session();
-    let futs = Self::emulate_media_commands(opts).into_iter().map(|(method, params)| {
+    let futs = Self::emulate_media_commands(opts).into_iter().map(|command| {
       let target = target.clone();
-      async move { target.send(method, params).await.map_err(conn_err) }
+      async move { target.send_prepared(command).await.map_err(conn_err) }
     });
     futures::future::try_join_all(futs).await?;
     Ok(())
@@ -620,7 +501,7 @@ impl WebKitPage {
     let headers_val = Value::Object(map);
     self
       .target_session()
-      .send_typed(&ferridriver_webkit_proto::network::SetExtraHTTPHeaders { headers: headers_val })
+      .send(&network::SetExtraHTTPHeaders { headers: headers_val })
       .await
       .map_err(conn_err)?;
     Ok(())
@@ -635,7 +516,7 @@ impl WebKitPage {
   pub async fn reset_permissions(&self) -> Result<()> {
     self
       .proxy
-      .send_typed(&ferridriver_webkit_proto::emulation::ResetPermissions {})
+      .send(&emulation::ResetPermissions {})
       .await
       .map_err(conn_err)?;
     Ok(())

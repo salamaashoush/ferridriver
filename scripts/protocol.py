@@ -208,7 +208,8 @@ def struct(d, name, fields, borrow, extra=''):
         attrs = [] if camel(n) == n else [f'rename = "{n}"']
         if opt: ty = f'Option<{ty}>' ; attrs += (['default', 'deserialize_with = "crate::present"'] if absent else []) + ['skip_serializing_if = "Option::is_none"']
         lines.append(('' if not attrs else f'  #[serde({", ".join(attrs)})]\n') + f'  pub {snake(n)}: {ty},\n')
-    der = ['Debug', 'Clone'] + ([] if fields and not all(o or (not borrow and x == ('name', 'any') and name in ('RemoteObject', 'ExceptionDetails', 'CallFunctionArgument')) for _, o, x in fields) else ['Default']) + (['Serialize'] if borrow else ['Serialize', 'Deserialize'])
+    plain = lambda x: x[0] == 'array' or x in PLAIN[:3] or x[0] == 'name' and types.get(tuple(x[1].split('.')[-2:]) if '.' in x[1] else (d, x[1])) in PLAIN[:3]
+    der = ['Debug', 'Clone'] + ([] if fields and not all(o or borrow and plain(x) or (not borrow and x == ('name', 'any') and name in ('RemoteObject', 'ExceptionDetails', 'CallFunctionArgument')) for _, o, x in fields) else ['Default']) + (['Serialize'] if borrow else ['Serialize', 'Deserialize'])
     body = '{\n' + ''.join(lines) + '}' if lines else '{}'
     ids = lines and (len(fields) > 2 and all(n.endswith('Id') for n, _, _ in fields) or any(snake(n).startswith(snake(name) + '_') or snake(n).endswith('_' + snake(name)) for n, _, _ in fields))
     lint = '#[expect(clippy::struct_field_names, reason = "these are the names of the protocol")]\n' if ids else ''

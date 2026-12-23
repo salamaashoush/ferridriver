@@ -11,12 +11,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use arc_swap::ArcSwap;
 use base64::Engine as _;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::browser::{BrowserError, WebKitBrowser};
 use super::connection::Session;
 use super::element::WebKitElement;
-use super::protocol::{self, Envelope};
+use super::protocol::Envelope;
+use super::remote;
 use crate::backend::{
   AnyElement, AxNodeData, BackgroundColor, CookieData, FrameInfo, ImageFormat, MetricData, NavLifecycle,
   ScreenshotCapture, ScreenshotScale,
@@ -26,6 +27,17 @@ use crate::error::{FerriError, Result};
 use crate::network::{Request as NetworkRequest, Response};
 use crate::state::DialogEvent;
 use ferridriver_types::keyboard::KeyStroke;
+use ferridriver_webkit_proto::WebKitEvent;
+use ferridriver_webkit_proto::runtime::{CallFunctionOn, CallFunctionOnResponse, Evaluate, RemoteObject};
+
+/// Hold back every request there is.
+pub(crate) const INTERCEPT_EVERYTHING: ferridriver_webkit_proto::network::AddInterception<'static> =
+  ferridriver_webkit_proto::network::AddInterception {
+    url: ".*",
+    stage: ferridriver_webkit_proto::network::NetworkStage::Request,
+    case_sensitive: None,
+    is_regex: Some(true),
+  };
 
 mod capture;
 mod emulation;
@@ -33,6 +45,7 @@ mod eval;
 mod interception;
 mod navigation;
 pub(crate) mod private_world;
+mod settings;
 
 /// Name of the utility execution context — mirrors `UTILITY_WORLD_NAME`
 /// in `wkPage.ts`.
@@ -212,7 +225,8 @@ pub struct WebKitPageInner {
   /// than silently dropped. Re-asserting the same value is a no-op and
   /// must stay one — [`WebKitPage::apply_context_options`] re-sends the whole
   /// bag on every context-level mutation.
-  pub(crate) applied_timezone: Arc<std::sync::Mutex<Option<String>>>,
+  pub(crate) settings: Arc<std::sync::Mutex<settings::ProcessSettings>>,
+  pub(crate) file_choosers_intercepted: AtomicBool,
   /// Viewport emulation currently in force and whether the installed
   /// `Page.setBootstrapScript` omitted [`DESKTOP_ORIENTATION_SHIM`], stashed
   /// for provisional-target replay and unchanged-viewport skipping.
@@ -359,7 +373,10 @@ impl WebKitPage {
       frames.track_proxy(&proxy);
 
       let opts = context_id.as_deref().and_then(options);
-      let pre_timezone = opts.as_ref().and_then(|o| o.timezone_id.clone());
+      let mut settings = settings::ProcessSettings::default();
+      if let Some(options) = &opts {
+        settings.update(options);
+      }
       let initial_mobile = opts.as_ref().and_then(|o| o.is_mobile).unwrap_or(false);
       let resource_tree = Box::pin(initialize_target_session(
         &target,
@@ -403,7 +420,8 @@ impl WebKitPage {
         nav_request_slot: crate::network::NavRequestSlot::new(),
         routes: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         intercept_enabled: Arc::new(AtomicBool::new(false)),
-        applied_timezone: Arc::new(std::sync::Mutex::new(pre_timezone)),
+        settings: Arc::new(std::sync::Mutex::new(settings)),
+        file_choosers_intercepted: AtomicBool::new(false),
         frame_contexts: Arc::new(tokio::sync::RwLock::new(rustc_hash::FxHashMap::default())),
         utility_contexts: Arc::new(tokio::sync::RwLock::new(rustc_hash::FxHashMap::default())),
         private_world: Arc::default(),
@@ -438,7 +456,7 @@ impl WebKitPage {
         } else {
           let _ = page
             .proxy
-            .send_typed(&ferridriver_webkit_proto::target::Resume {
+            .send(&ferridriver_webkit_proto::target::Resume {
               target_id: &page.target_id(),
             })
             .await;
@@ -455,7 +473,7 @@ impl WebKitPage {
       let mut events = self.events.subscribe();
       self
         .proxy
-        .send_typed(&ferridriver_webkit_proto::target::Resume {
+        .send(&ferridriver_webkit_proto::target::Resume {
           target_id: &self.target_id(),
         })
         .await
@@ -509,8 +527,8 @@ impl WebKitPage {
   }
 
   /// Send a strongly typed `WebKit` protocol command on the live target session.
-  pub(super) async fn send_typed<C: ferridriver_webkit_proto::Command>(&self, command: &C) -> Result<C::Response> {
-    self.target_session().send_typed(command).await.map_err(conn_err)
+  pub(super) async fn send<C: ferridriver_webkit_proto::Command>(&self, command: &C) -> Result<C::Response> {
+    self.target_session().send(command).await.map_err(conn_err)
   }
 
   /// Handle to the swappable target slot — used by the page-proxy
@@ -589,28 +607,33 @@ impl WebKitPage {
     self.runtime_evaluate("0", true).await.map(|_| ())
   }
 
-  async fn runtime_evaluate(&self, expression: &str, return_by_value: bool) -> Result<Value> {
-    let resp = self
-      .target_session()
-      .send(
-        protocol::RUNTIME_EVALUATE,
-        json!({
-          "expression": expression,
-          "returnByValue": return_by_value,
-        }),
-      )
-      .await
-      .map_err(conn_err)?;
-    if resp.get("wasThrown").and_then(Value::as_bool).unwrap_or(false) {
-      let msg = resp
-        .get("result")
-        .and_then(|r| r.get("description").or_else(|| r.get("value")))
-        .and_then(Value::as_str)
-        .unwrap_or("evaluation threw")
-        .to_string();
-      return Err(FerriError::evaluation(msg));
-    }
-    Ok(resp)
+  async fn runtime_evaluate(&self, expression: &str, return_by_value: bool) -> Result<RemoteObject> {
+    self.evaluate_in_context(expression, return_by_value, None).await
+  }
+
+  async fn evaluate_in_context(
+    &self,
+    expression: &str,
+    return_by_value: bool,
+    context_id: Option<i64>,
+  ) -> Result<RemoteObject> {
+    let answer = self
+      .send(&Evaluate {
+        expression,
+        context_id,
+        return_by_value: Some(return_by_value),
+        ..Default::default()
+      })
+      .await?;
+    remote::outcome(answer.result, answer.was_thrown)
+  }
+
+  /// The global object of a context.
+  async fn global_of(&self, context_id: Option<i64>) -> Result<String> {
+    let global = self.evaluate_in_context("this", false, context_id).await?;
+    global
+      .object_id
+      .ok_or_else(|| FerriError::protocol("Runtime.evaluate", "a global object without an id"))
   }
 
   /// Evaluate `expression` and return the inlined JSON value.
@@ -620,36 +643,22 @@ impl WebKitPage {
 
   async fn eval_value_in_context(&self, expression: &str, context_id: Option<i64>) -> Result<Value> {
     // Runtime.evaluate cannot await promises, including clock advancement.
-    let params = json!({
-      "functionDeclaration": "function(expression) { return (0, eval)(expression); }",
-      "arguments": [{ "value": expression }],
-      "returnByValue": true,
-      "awaitPromise": true,
-    });
-    let resp = match context_id {
-      Some(id) => {
-        let mut params = params;
-        params["objectId"] = Value::String(self.frame_context_anchor(id).await?);
-        self.call_function_on(params).await.map_err(conn_err)?
-      },
-      None => self.call_on_global(params, false).await?,
+    let arguments = [remote::by_value(expression)];
+    let call = CallFunctionOn {
+      function_declaration: "function(expression) { return (0, eval)(expression); }",
+      arguments: Some(&arguments),
+      return_by_value: Some(true),
+      await_promise: Some(true),
+      ..Default::default()
     };
-    if resp.get("wasThrown").and_then(Value::as_bool).unwrap_or(false) {
-      let text = resp
-        .get("result")
-        .and_then(|r| r.get("description").or_else(|| r.get("value")))
-        .and_then(Value::as_str)
-        .unwrap_or("evaluation threw")
-        .to_string();
-      return Err(FerriError::evaluation(text));
-    }
-    Ok(
-      resp
-        .get("result")
-        .and_then(|r| r.get("value"))
-        .cloned()
-        .unwrap_or(Value::Null),
-    )
+    let result = match context_id {
+      Some(id) => {
+        let anchor = self.frame_context_anchor(id).await?;
+        self.call_on(&anchor, &call).await?
+      },
+      None => self.call_on_global(&call, false).await?,
+    };
+    Ok(result.value.unwrap_or_default())
   }
 
   /// Drop realm-scoped caches — a new document invalidates the engine
@@ -673,13 +682,7 @@ impl WebKitPage {
     if let Some(id) = cached {
       return Ok(id);
     }
-    let resp = self.runtime_evaluate("this", false).await?;
-    let id = resp
-      .get("result")
-      .and_then(|r| r.get("objectId"))
-      .and_then(Value::as_str)
-      .ok_or_else(|| FerriError::protocol("Runtime.evaluate", "global anchor: no objectId"))?
-      .to_string();
+    let id = self.global_of(None).await?;
     *self
       .global_object_id
       .lock()
@@ -694,39 +697,50 @@ impl WebKitPage {
   /// answered, a call sent before it has had its turn. It is reported
   /// like a call anchored in a document already gone, for the caller to
   /// make again in the document there now.
-  async fn call_function_on(&self, mut params: Value) -> std::result::Result<Value, super::ConnectionError> {
+  async fn call_function_on(
+    &self,
+    anchor: &str,
+    call: &CallFunctionOn<'_>,
+  ) -> std::result::Result<CallFunctionOnResponse, super::ConnectionError> {
     use super::ConnectionError;
-    // As a user gesture, as Playwright's `WKExecutionContext` runs every
-    // call: a script `focus()` moves the focus into a cross-origin frame
-    // only from one.
-    params["emulateUserGesture"] = json!(true);
+    let call = CallFunctionOn {
+      object_id: anchor,
+      // As a user gesture, as Playwright's `WKExecutionContext` runs every
+      // call: a script `focus()` moves the focus into a cross-origin frame
+      // only from one.
+      emulate_user_gesture: Some(true),
+      ..call.clone()
+    };
     let session = self.target_session();
-    let Some(context) = params
-      .get("objectId")
-      .and_then(Value::as_str)
-      .and_then(object_id_context)
-    else {
-      return session.send(protocol::RUNTIME_CALL_FUNCTION_ON, params).await;
+    let Some(context) = object_id_context(anchor) else {
+      return session.send(&call).await;
     };
     let mut document = self.engine_injected.watch(context);
-    let mut call = Box::pin(session.send(protocol::RUNTIME_CALL_FUNCTION_ON, params));
+    let mut answered = Box::pin(session.send(&call));
     tokio::select! {
       biased;
-      answer = &mut call => return answer,
+      answer = &mut answered => return answer,
       () = document.gone() => {},
     }
     if !document.on_live_target() {
       return Err(ConnectionError::Protocol(STALE_ANCHOR.to_string()));
     }
-    let later = session.send(
-      protocol::RUNTIME_EVALUATE,
-      json!({ "expression": "0", "returnByValue": true }),
-    );
+    let nothing = Evaluate {
+      expression: "0",
+      return_by_value: Some(true),
+      ..Default::default()
+    };
     tokio::select! {
       biased;
-      answer = &mut call => answer,
-      _ = later => Err(ConnectionError::Protocol(STALE_ANCHOR.to_string())),
+      answer = &mut answered => answer,
+      _ = session.send(&nothing) => Err(ConnectionError::Protocol(STALE_ANCHOR.to_string())),
     }
+  }
+
+  /// Call a function on `anchor`, which names the realm it runs in too.
+  async fn call_on(&self, anchor: &str, call: &CallFunctionOn<'_>) -> Result<RemoteObject> {
+    let answer = self.call_function_on(anchor, call).await.map_err(conn_err)?;
+    remote::outcome(answer.result, answer.was_thrown)
   }
 
   /// `Runtime.callFunctionOn` anchored on the main-world global. A
@@ -735,19 +749,22 @@ impl WebKitPage {
   /// given objectId" without running the function. The realm caches are
   /// dropped and the call is made once more on a fresh anchor, with the
   /// engine re-injected first when the function needs `window.__fd`.
-  async fn call_on_global(&self, mut params: Value, needs_engine: bool) -> Result<Value> {
+  async fn call_on_global(&self, call: &CallFunctionOn<'_>, needs_engine: bool) -> Result<RemoteObject> {
     let mut retried = false;
     loop {
       if needs_engine {
         self.ensure_engine_injected().await?;
       }
-      params["objectId"] = Value::String(self.global_anchor().await?);
-      match self.call_function_on(params.clone()).await {
+      let anchor = self.global_anchor().await?;
+      match self.call_function_on(&anchor, call).await {
         Err(super::ConnectionError::Protocol(message)) if !retried && message.contains(STALE_ANCHOR) => {
           retried = true;
           self.reset_realm();
         },
-        result => return result.map_err(conn_err),
+        answer => {
+          let answer = answer.map_err(conn_err)?;
+          return remote::outcome(answer.result, answer.was_thrown);
+        },
       }
     }
   }
@@ -770,27 +787,6 @@ impl WebKitPage {
     Err(FerriError::backend(format!(
       "webkit: no execution context found for frame '{frame_id}'. Frame may not be loaded yet."
     )))
-  }
-
-  /// `this` objectId in a specific execution context — the frame-scoped
-  /// analogue of [`Self::global_anchor`]. Not cached: the context dies on
-  /// every navigation of its frame and utility evals into child frames
-  /// are rare.
-  async fn anchor_in_context(&self, ctx_id: i64) -> Result<String> {
-    let resp = self
-      .target_session()
-      .send(
-        protocol::RUNTIME_EVALUATE,
-        json!({ "expression": "this", "returnByValue": false, "contextId": ctx_id }),
-      )
-      .await
-      .map_err(conn_err)?;
-    resp
-      .get("result")
-      .and_then(|r| r.get("objectId"))
-      .and_then(Value::as_str)
-      .map(std::string::ToString::to_string)
-      .ok_or_else(|| FerriError::protocol("Runtime.evaluate", "frame anchor: no objectId"))
   }
 
   fn ensure_open(&self) -> Result<()> {
@@ -830,13 +826,13 @@ async fn initialize_target_session(
   setup.push(Box::pin(enable(target, ferridriver_webkit_proto::worker::Enable {})));
   setup.push(Box::pin(async move {
     proxy
-      .send_typed(&ferridriver_webkit_proto::dialog::Enable {})
+      .send(&ferridriver_webkit_proto::dialog::Enable {})
       .await
       .map(|_| ())
   }));
   setup.push(Box::pin(async move {
     proxy
-      .send_typed(&ferridriver_webkit_proto::emulation::SetActiveAndFocused { active: Some(true) })
+      .send(&ferridriver_webkit_proto::emulation::SetActiveAndFocused { active: Some(true) })
       .await
       .map(|_| ())
   }));
@@ -846,7 +842,7 @@ async fn initialize_target_session(
   }));
   setup.push(Box::pin(async move {
     let _ = target
-      .send_typed(&ferridriver_webkit_proto::page::CreateUserWorld {
+      .send(&ferridriver_webkit_proto::page::CreateUserWorld {
         name: UTILITY_WORLD_NAME,
       })
       .await;
@@ -854,7 +850,7 @@ async fn initialize_target_session(
   }));
   setup.push(Box::pin(async move {
     let _ = target
-      .send_typed(&ferridriver_webkit_proto::page::SetBootstrapScript {
+      .send(&ferridriver_webkit_proto::page::SetBootstrapScript {
         source: Some(&initial_bootstrap),
       })
       .await;
@@ -862,7 +858,7 @@ async fn initialize_target_session(
   }));
   let (results, r_tree) = tokio::join!(
     futures::future::join_all(setup),
-    target.send_typed(&ferridriver_webkit_proto::page::GetResourceTree {}),
+    target.send(&ferridriver_webkit_proto::page::GetResourceTree {}),
   );
   for res in results {
     res?;
@@ -874,50 +870,24 @@ async fn enable<C: ferridriver_webkit_proto::Command>(
   target: &Session,
   command: C,
 ) -> std::result::Result<(), super::ConnectionError> {
-  target.send_typed(&command).await.map(|_| ())
+  target.send(&command).await.map(|_| ())
+}
+
+/// Give a process its settings, sent in order and answered together.
+pub(crate) async fn tell(target: &Session, commands: Vec<super::connection::Prepared>) {
+  let sent = commands.into_iter().map(|command| async move {
+    let method = command.method();
+    if let Err(error) = target.send_prepared(command).await {
+      tracing::debug!(%error, method, "the page's process refused a setting");
+    }
+  });
+  futures::future::join_all(sent).await;
 }
 
 async fn apply_pre_page_overrides(target: &Session, proxy: &Session, opts: &crate::options::BrowserContextOptions) {
-  let mut cmds: Vec<futures::future::BoxFuture<'_, ()>> = Vec::new();
-  {
-    let ua = opts.user_agent.as_deref().unwrap_or(super::DEFAULT_USER_AGENT);
-    cmds.push(Box::pin(async move {
-      let _ = target
-        .send_typed(&ferridriver_webkit_proto::page::OverrideUserAgent { value: Some(ua) })
-        .await;
-    }));
-  }
-  if let Some(tz) = opts.timezone_id.as_deref() {
-    cmds.push(Box::pin(async move {
-      let _ = target
-        .send_typed(&ferridriver_webkit_proto::page::SetTimeZone { time_zone: Some(tz) })
-        .await;
-    }));
-  }
-  if let Some(true) = opts.bypass_csp {
-    cmds.push(Box::pin(async move {
-      let _ = target
-        .send_typed(&ferridriver_webkit_proto::page::SetBypassCSP { enabled: true })
-        .await;
-    }));
-  }
-  if let Some(o) = opts.offline {
-    cmds.push(Box::pin(async move {
-      let _ = target
-        .send_typed(&ferridriver_webkit_proto::network::SetEmulateOfflineState { offline: o })
-        .await;
-    }));
-  }
-  if let Some(screen) = opts.screen {
-    cmds.push(Box::pin(async move {
-      let _ = target
-        .send_typed(&ferridriver_webkit_proto::page::SetScreenSizeOverride {
-          width: Some(screen.width),
-          height: Some(screen.height),
-        })
-        .await;
-    }));
-  }
+  let mut settings = settings::ProcessSettings::default();
+  settings.update(opts);
+  let mut cmds: Vec<futures::future::BoxFuture<'_, ()>> = vec![Box::pin(tell(target, settings.commands()))];
   if let Some(headers) = opts.extra_http_headers.as_ref() {
     let map: serde_json::Map<String, Value> = headers
       .iter()
@@ -926,14 +896,14 @@ async fn apply_pre_page_overrides(target: &Session, proxy: &Session, opts: &crat
     let headers_val = Value::Object(map);
     cmds.push(Box::pin(async move {
       let _ = target
-        .send_typed(&ferridriver_webkit_proto::network::SetExtraHTTPHeaders { headers: headers_val })
+        .send(&ferridriver_webkit_proto::network::SetExtraHTTPHeaders { headers: headers_val })
         .await;
     }));
   }
   if matches!(opts.java_script_enabled, Some(false)) {
     cmds.push(Box::pin(async move {
       let _ = proxy
-        .send_typed(&ferridriver_webkit_proto::emulation::SetJavaScriptEnabled { enabled: false })
+        .send(&ferridriver_webkit_proto::emulation::SetJavaScriptEnabled { enabled: false })
         .await;
     }));
   }
@@ -953,11 +923,12 @@ async fn grant_permissions(proxy: &Session, opts: &crate::options::BrowserContex
     .map(|(origin, permissions)| (origin.as_str(), permissions));
   for (origin, permissions) in everywhere.chain(by_origin) {
     let permissions = crate::permissions::webkit(permissions)?;
+    let permissions: Vec<String> = permissions.iter().map(ToString::to_string).collect();
     proxy
-      .send(
-        "Emulation.grantPermissions",
-        json!({ "origin": origin, "permissions": permissions }),
-      )
+      .send(&ferridriver_webkit_proto::emulation::GrantPermissions {
+        origin,
+        permissions: &permissions,
+      })
       .await
       .map_err(conn_err)?;
   }
@@ -971,31 +942,16 @@ async fn grant_permissions(proxy: &Session, opts: &crate::options::BrowserContex
 async fn wait_for_first_page_target(
   rx: &mut tokio::sync::mpsc::UnboundedReceiver<Envelope>,
 ) -> std::result::Result<(String, bool), BrowserError> {
+  use ferridriver_webkit_proto::target::TargetInfoType;
   while let Some(env) = rx.recv().await {
-    if let Some(id) = page_target_id(&env) {
-      let paused = env
-        .params
-        .get("targetInfo")
-        .and_then(|i| i.get("isPaused"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-      return Ok((id, paused));
+    if let Some(WebKitEvent::TargetTargetCreated(created)) = env.event() {
+      let target = created.target_info;
+      if target.r#type == TargetInfoType::Page && target.is_provisional != Some(true) {
+        return Ok((target.target_id, target.is_paused == Some(true)));
+      }
     }
   }
   Err(BrowserError::Protocol("page proxy closed before target".into()))
-}
-
-fn page_target_id(env: &Envelope) -> Option<String> {
-  if env.method.as_deref()? != "Target.targetCreated" {
-    return None;
-  }
-  let info = env.params.get("targetInfo")?;
-  if info.get("type").and_then(Value::as_str) != Some("page")
-    || info.get("isProvisional").and_then(Value::as_bool).unwrap_or(false)
-  {
-    return None;
-  }
-  Some(info.get("targetId")?.as_str()?.to_string())
 }
 
 /// Walk a PW `Page.FrameResourceTree` into flat [`FrameInfo`]s.
@@ -1030,65 +986,6 @@ fn object_id_context(object_id: &str) -> Option<i64> {
     .ok()?
     .get("injectedScriptId")
     .and_then(Value::as_i64)
-}
-
-/// Decode a `Runtime.callFunctionOn` reply produced by the
-/// `UTILITY_EVAL_WRAPPER` into an [`EvaluateResult`]. PW `WebKit`
-/// signals errors via `wasThrown` (not CDP's `exceptionDetails`).
-fn parse_eval_response(resp: &Value, return_by_value: bool) -> Result<crate::js_handle::EvaluateResult> {
-  use crate::js_handle::{EvaluateResult, HandleRemote, JSHandleBacking};
-  use crate::protocol::{SerializationContext, SerializedValue, SpecialValue};
-
-  let result = resp
-    .get("result")
-    .ok_or_else(|| FerriError::protocol("Runtime.callFunctionOn", "call_utility_evaluate: no result"))?;
-  if resp.get("wasThrown").and_then(Value::as_bool).unwrap_or(false) {
-    let text = result
-      .get("description")
-      .or_else(|| result.get("value"))
-      .and_then(Value::as_str)
-      .unwrap_or("evaluation threw");
-    return Err(FerriError::evaluation(text.to_string()));
-  }
-
-  if return_by_value {
-    // The wrapper `JSON.stringify`d the isomorphic wire shape, so the
-    // backend ships back a plain string; `null` is the `undefined`
-    // sentinel.
-    let wire = result.get("value").cloned().unwrap_or(Value::Null);
-    let parsed: SerializedValue = match wire {
-      Value::Null => SerializedValue::Special(SpecialValue::Undefined),
-      Value::String(ref s) => {
-        let inner: Value = serde_json::from_str(s)
-          .map_err(|e| FerriError::backend(format!("call_utility_evaluate: inner JSON: {e}")))?;
-        serde_json::from_value(inner)
-          .map_err(|e| FerriError::backend(format!("call_utility_evaluate: parse result: {e}")))?
-      },
-      other => serde_json::from_value(other)
-        .map_err(|e| FerriError::backend(format!("call_utility_evaluate: parse result: {e}")))?,
-    };
-    return Ok(EvaluateResult::Value(parsed));
-  }
-
-  if let Some(obj_id) = result.get("objectId").and_then(Value::as_str) {
-    let is_node = result.get("subtype").and_then(Value::as_str) == Some("node");
-    return Ok(EvaluateResult::Handle(
-      JSHandleBacking::Remote(HandleRemote::WebKit(Arc::from(obj_id))),
-      is_node,
-    ));
-  }
-
-  let value = result.get("value").cloned().unwrap_or(Value::Null);
-  let serialized = if value.is_null() {
-    if result.get("type").and_then(Value::as_str) == Some("undefined") {
-      SerializedValue::Special(SpecialValue::Undefined)
-    } else {
-      SerializedValue::Special(SpecialValue::Null)
-    }
-  } else {
-    SerializedValue::from_json(&value, &mut SerializationContext::default())
-  };
-  Ok(EvaluateResult::Handle(JSHandleBacking::Value(serialized), false))
 }
 
 mod lifecycle;

@@ -5,7 +5,12 @@
 
 use std::sync::{Arc, PoisonError, Weak};
 
-use serde_json::{Value, json};
+use ferridriver_webkit_proto::dom::ResolveNode;
+use ferridriver_webkit_proto::page::CreateUserWorld;
+use ferridriver_webkit_proto::runtime::{
+  CallArgument, CallFunctionOn, Evaluate, ExecutionContextDescription, ReleaseObject,
+};
+use serde_json::Value;
 
 use super::{WebKitElement, WebKitPage, conn_err};
 use crate::backend::AnyElement;
@@ -31,18 +36,12 @@ impl OpenWorld {
   }
 
   /// Follow a `Runtime.executionContextCreated`.
-  pub(crate) fn context_created(&self, params: &Value, target: &Session) {
-    let Some(world) = self.get() else { return };
-    let named = params.pointer("/context/name").and_then(Value::as_str) == Some(&world.name);
-    let (Some(frame), Some(id), true) = (
-      params.pointer("/context/frameId").and_then(Value::as_str),
-      params.pointer("/context/id").and_then(Value::as_i64),
-      named,
-    ) else {
+  pub(crate) fn context_created(&self, context: ExecutionContextDescription, target: &Session) {
+    let Some(world) = self.get().filter(|world| *world.name == context.name) else {
       return;
     };
     let world = Arc::downgrade(&world);
-    tokio::spawn(serve_context(world, target.clone(), frame.to_owned(), id));
+    tokio::spawn(serve_context(world, target.clone(), context.frame_id, context.id));
   }
 
   pub(crate) fn frame_detached(&self, frame: &str) {
@@ -75,12 +74,13 @@ const LIVENESS: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Start the world's scripts in a new context and pass on what they say, for as long as it lives.
 async fn serve_context(world: Weak<WorldState>, target: Session, frame: String, id: i64) {
-  let start = json!({ "expression": format!("globalThis.{TELL} = {TELL_JS}; this"), "contextId": id });
-  let global = match target.send("Runtime.evaluate", start).await {
-    Ok(started) => started
-      .pointer("/result/objectId")
-      .and_then(Value::as_str)
-      .map(str::to_owned),
+  let start = Evaluate {
+    expression: &format!("globalThis.{TELL} = {TELL_JS}; this"),
+    context_id: Some(id),
+    ..Default::default()
+  };
+  let global = match target.send(&start).await {
+    Ok(started) => started.result.object_id,
     Err(error) => {
       tracing::debug!(%error, "a document has no private world");
       None
@@ -97,22 +97,29 @@ async fn serve_context(world: Weak<WorldState>, target: Session, frame: String, 
   let sources = known.sources();
   drop(known);
   for source in sources {
-    let run = json!({ "expression": source, "contextId": id });
-    if let Err(error) = target.send("Runtime.evaluate", run).await {
+    let run = Evaluate {
+      expression: &source,
+      context_id: Some(id),
+      ..Default::default()
+    };
+    if let Err(error) = target.send(&run).await {
       tracing::debug!(%error, "a document did not run a private script");
     }
   }
+  let name = [CallArgument {
+    value: Some(TELL.into()),
+    object_id: None,
+  }];
+  let listen = CallFunctionOn {
+    object_id: &global,
+    function_declaration: HEAR_JS,
+    arguments: Some(&name),
+    return_by_value: Some(true),
+    await_promise: Some(true),
+    ..Default::default()
+  };
   loop {
-    let mut hear = std::pin::pin!(target.send(
-      "Runtime.callFunctionOn",
-      json!({
-        "objectId": global,
-        "functionDeclaration": HEAR_JS,
-        "arguments": [{ "value": TELL }],
-        "returnByValue": true,
-        "awaitPromise": true,
-      }),
-    ));
+    let mut hear = std::pin::pin!(target.send(&listen));
     let said = loop {
       tokio::select! {
         answer = &mut hear => break answer,
@@ -127,7 +134,7 @@ async fn serve_context(world: Weak<WorldState>, target: Session, frame: String, 
     let (Ok(said), Some(world)) = (said, world.upgrade()) else {
       return;
     };
-    let Some(said) = said.pointer("/result/value").and_then(Value::as_array) else {
+    let Some(Value::Array(said)) = said.result.value else {
       return;
     };
     for text in said.iter().filter_map(Value::as_str) {
@@ -141,7 +148,7 @@ impl WebKitPage {
     *self.private_world.0.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(world));
     self
       .target_session()
-      .send("Page.createUserWorld", json!({ "name": world.name }))
+      .send(&CreateUserWorld { name: &world.name })
       .await
       .map_err(conn_err)?;
     self.world_context(world, None).await.map(|_| ())
@@ -184,16 +191,15 @@ impl WebKitPage {
     let context = self.world_context(world, frame).await?;
     let target = self.target_session();
     let held = target
-      .send(
-        "Runtime.evaluate",
-        json!({ "expression": expression, "contextId": context, "returnByValue": false }),
-      )
+      .send(&Evaluate {
+        expression,
+        context_id: Some(context),
+        return_by_value: Some(false),
+        ..Default::default()
+      })
       .await
       .map_err(conn_err)?;
-    let held = held
-      .pointer("/result/objectId")
-      .and_then(Value::as_str)
-      .ok_or_else(gone)?;
+    let held = held.result.object_id.ok_or_else(gone)?;
     let main = self
       .main_frame_id_cache
       .lock()
@@ -202,20 +208,15 @@ impl WebKitPage {
     let frame = frame.map(str::to_owned).or(main).ok_or_else(gone)?;
     let page_world = self.resolve_frame_context(&frame).await?;
     let adopted = target
-      .send(
-        "DOM.resolveNode",
-        json!({ "objectId": held, "executionContextId": page_world }),
-      )
+      .send(&ResolveNode {
+        object_id: Some(&held),
+        execution_context_id: Some(page_world),
+        ..Default::default()
+      })
       .await
       .map_err(conn_err)?;
-    let _ = target.send("Runtime.releaseObject", json!({ "objectId": held })).await;
-    let adopted = adopted
-      .pointer("/object/objectId")
-      .and_then(Value::as_str)
-      .ok_or_else(gone)?;
-    Ok(AnyElement::WebKit(WebKitElement::new(
-      target.clone(),
-      adopted.to_owned(),
-    )))
+    let _ = target.send(&ReleaseObject { object_id: &held }).await;
+    let adopted = adopted.object.object_id.ok_or_else(gone)?;
+    Ok(AnyElement::WebKit(WebKitElement::new(target.clone(), adopted)))
   }
 }

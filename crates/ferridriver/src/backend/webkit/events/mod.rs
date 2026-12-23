@@ -6,6 +6,12 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
+use ferridriver_webkit_proto::playwright::{self, CookieSameSitePolicy};
+use ferridriver_webkit_proto::runtime::BindingCalledEvent;
+use ferridriver_webkit_proto::target::{TargetInfo, TargetInfoType};
+use ferridriver_webkit_proto::{WebKitEvent, console, network as proto_network, page, runtime, worker};
+
+use super::connection::Prepared;
 use super::page::WebKitPage;
 use crate::backend::{AxNodeData, AxProperty, CookieData, SameSite};
 use crate::console_message::ConsoleMessage;
@@ -70,71 +76,62 @@ fn is_session_sentinel(expires: f64) -> bool {
   (expires + 1.0).abs() < f64::EPSILON
 }
 
-/// Parse one `Page.Cookie` JSON object into [`CookieData`].
+/// `expires` is in milliseconds here and in seconds for the user:
+/// `expires === -1 ? -1 : expires / 1000` (`wkBrowser.ts::cookies`).
 #[must_use]
-pub fn parse_cookie(c: &Value) -> CookieData {
-  let same_site = c.get("sameSite").and_then(Value::as_str).and_then(|s| match s {
-    "Strict" => Some(SameSite::Strict),
-    "Lax" => Some(SameSite::Lax),
-    "None" => Some(SameSite::None),
-    _ => None,
-  });
+pub fn cookie(cookie: playwright::Cookie) -> CookieData {
   CookieData {
-    name: c.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
-    value: c.get("value").and_then(Value::as_str).unwrap_or("").to_string(),
-    domain: c.get("domain").and_then(Value::as_str).unwrap_or("").to_string(),
-    path: c.get("path").and_then(Value::as_str).unwrap_or("/").to_string(),
-    secure: c.get("secure").and_then(Value::as_bool).unwrap_or(false),
-    http_only: c.get("httpOnly").and_then(Value::as_bool).unwrap_or(false),
-    // WebKit reports `expires` in MILLISECONDS; the user-facing value is
-    // unix seconds. Playwright: `expires === -1 ? -1 : expires / 1000`
-    // (wkBrowser.ts::cookies).
-    expires: c
-      .get("expires")
-      .and_then(Value::as_f64)
-      .map(|e| if is_session_sentinel(e) { e } else { e / 1000.0 }),
-    same_site,
+    name: cookie.name,
+    value: cookie.value,
+    domain: cookie.domain,
+    path: cookie.path,
+    secure: cookie.secure,
+    http_only: cookie.http_only,
+    expires: Some(if is_session_sentinel(cookie.expires) {
+      cookie.expires
+    } else {
+      cookie.expires / 1000.0
+    }),
+    same_site: match cookie.same_site {
+      CookieSameSitePolicy::Strict => Some(SameSite::Strict),
+      CookieSameSitePolicy::Lax => Some(SameSite::Lax),
+      CookieSameSitePolicy::None => Some(SameSite::None),
+      CookieSameSitePolicy::Unknown => None,
+    },
     url: None,
-    partition_key: c
-      .get("partitionKey")
-      .and_then(ferridriver_cdp_proto::network::parse_cdp_partition_key),
+    partition_key: cookie.partition_key,
   }
 }
 
-/// Build a `Playwright.setCookies` `SetCookieParam` (browser-context-wide, no
-/// `url` field — domain/path/secure carry the scope). Mirrors Playwright's
-/// `wkBrowser.ts::addCookies` mapping. Cookies are set through the root
-/// browser session so they populate the whole context's store, not just the
-/// current page's reachable origin.
+/// After `wkBrowser.ts::addCookies`. Cookies are set through the root
+/// browser session, so they fill the store of the whole context and not
+/// only what the current page's origin reaches.
 #[must_use]
-pub fn webkit_set_cookie_param(cookie: &CookieData) -> Value {
-  let mut obj = json!({
-    "name": cookie.name,
-    "value": cookie.value,
-    "domain": cookie.domain,
-    "path": if cookie.path.is_empty() { "/".to_string() } else { cookie.path.clone() },
-    "secure": cookie.secure,
-    "httpOnly": cookie.http_only,
-    "session": cookie.expires.is_none_or(is_session_sentinel),
-  });
-  // WebKit's `SetCookieParam.expires` is MILLISECONDS; the user-facing
-  // value is unix seconds. Playwright: `expires && expires !== -1 ?
-  // expires * 1000 : expires` (wkBrowser.ts::addCookies).
-  if let Some(exp) = cookie.expires {
-    obj["expires"] = if is_session_sentinel(exp) {
-      json!(exp)
+pub fn set_cookie_param(cookie: &CookieData) -> playwright::SetCookieParam {
+  let expires = cookie.expires;
+  playwright::SetCookieParam {
+    name: cookie.name.clone(),
+    value: cookie.value.clone(),
+    domain: cookie.domain.clone(),
+    path: if cookie.path.is_empty() {
+      "/".to_string()
     } else {
-      json!(exp * 1000.0)
-    };
+      cookie.path.clone()
+    },
+    expires: expires.map(|at| if is_session_sentinel(at) { at } else { at * 1000.0 }),
+    http_only: Some(cookie.http_only),
+    secure: Some(cookie.secure),
+    session: Some(expires.is_none_or(is_session_sentinel)),
+    // Left out when unset. Forcing "None" broke cookie writes on Linux:
+    // libsoup rejects `SameSite=None` without `Secure`, while macOS
+    // CFNetwork accepts it.
+    same_site: cookie.same_site.map(|policy| match policy {
+      SameSite::Strict => CookieSameSitePolicy::Strict,
+      SameSite::Lax => CookieSameSitePolicy::Lax,
+      SameSite::None => CookieSameSitePolicy::None,
+    }),
+    partition_key: cookie.partition_key.clone(),
   }
-  // Omit `sameSite` when unset (Playwright passes it through as
-  // undefined). Forcing "None" broke cookie writes on Linux WebKit:
-  // libsoup rejects `SameSite=None` without `Secure`, while macOS
-  // CFNetwork accepts it — the Linux CI run stored no cookies at all.
-  if let Some(ss) = cookie.same_site {
-    obj["sameSite"] = json!(ss.as_str());
-  }
-  obj
 }
 
 /// Spawn the always-on per-page listener loop. Translates `Console.*` /
@@ -225,13 +222,13 @@ pub fn attach_listeners(
           None => break,
         },
         ev = proxy_rx.recv() => match ev {
-          Some(env) => match env.method.as_deref() {
-            Some("Dialog.javascriptDialogOpening") => {
+          Some(env) => match env.event() {
+            Some(WebKitEvent::DialogJavascriptDialogOpening(opening)) => {
               let log = arc_swap::Guard::into_inner(dialog_log.load());
-              dispatch_dialog(&proxy, &env.params, &dialog_manager, &log, page.page_backref.weak()).await;
+              dispatch_dialog(&proxy, opening, &dialog_manager, &log, page.page_backref.weak()).await;
             },
-            Some("Target.targetCreated") => {
-              handle_provisional_target_created(&env.params, &page, Arc::clone(&provisional)).await;
+            Some(WebKitEvent::TargetTargetCreated(created)) => {
+              handle_provisional_target_created(created.target_info, &page, Arc::clone(&provisional)).await;
             },
             // A destroyed target answers nothing ever again. Without
             // this, a call already on the wire when the target went away
@@ -241,17 +238,17 @@ pub fn attach_listeners(
             // back to check it. A cross-process navigation destroys the
             // old target the moment its provisional replacement commits,
             // so this is the ordinary path, not a crash path.
-            Some("Target.targetDestroyed") => {
-              if let Some(gone) = env.params.get("targetId").and_then(Value::as_str) {
-                page.proxy_session().connection_handle().close_route(None, Some(gone));
-              }
-              if live_target_crashed(&env.params, &page.target_id()) {
+            Some(WebKitEvent::TargetTargetDestroyed(gone)) => {
+              page.proxy_session().connection_handle().close_route(None, Some(&gone.target_id));
+              // A provisional or replaced target going away is ordinary
+              // navigation (`wkPage._onTargetDestroyed`).
+              if gone.crashed && *gone.target_id == *page.target_id() {
                 page.events.emit(crate::events::PageEvent::Crash);
               }
             },
-            Some("Target.didCommitProvisionalTarget") => {
+            Some(WebKitEvent::TargetDidCommitProvisionalTarget(committed)) => {
               if let Some(new_rx) =
-                handle_committed_provisional_target(&env.params, &page, Arc::clone(&provisional)).await
+                handle_committed_provisional_target(&committed.new_target_id, &page, Arc::clone(&provisional)).await
               {
                 target_rx = new_rx;
               }
@@ -265,14 +262,6 @@ pub fn attach_listeners(
   });
 }
 
-/// Whether a `Target.targetDestroyed` reports the page's own target
-/// crashing (`wkPage._onTargetDestroyed`); a provisional or replaced
-/// target going away is ordinary navigation.
-fn live_target_crashed(params: &Value, live_target: &str) -> bool {
-  params.get("crashed").and_then(Value::as_bool) == Some(true)
-    && params.get("targetId").and_then(Value::as_str) == Some(live_target)
-}
-
 /// Handle `Target.targetCreated` with `isProvisional: true` — open a
 /// fresh target session for the new (post-process-swap) page, run the
 /// standard `*.enable` initialisation, apply per-page context
@@ -283,34 +272,25 @@ fn live_target_crashed(params: &Value, live_target: &str) -> bool {
 /// Mirrors `wkPage.ts::_onTargetCreated` for the `isProvisional: true`
 /// branch, which constructs a `WKProvisionalPage`, opens a session,
 /// and resumes the paused target.
-async fn handle_provisional_target_created(params: &Value, page: &WebKitPage, provisional: ProvisionalSlot) {
-  let Some(info) = params.get("targetInfo") else {
-    return;
-  };
-  if info.get("type").and_then(Value::as_str) != Some("page") {
+async fn handle_provisional_target_created(target: TargetInfo, page: &WebKitPage, provisional: ProvisionalSlot) {
+  if target.r#type != TargetInfoType::Page || target.is_provisional != Some(true) {
     return;
   }
-  if !info.get("isProvisional").and_then(Value::as_bool).unwrap_or(false) {
-    return;
-  }
-  let target_id = match info.get("targetId").and_then(Value::as_str) {
-    Some(s) => s.to_string(),
-    None => return,
-  };
+  let target_id = target.target_id;
   let proxy = page.proxy_session().clone();
   let proxy_id = page.page_proxy_id().to_string();
   let conn = proxy.connection_handle();
   let new_target = conn.target_session(proxy_id, target_id.clone());
   // The workers belonged to the document the old target held.
-  super::worker::terminated(None, &page.workers);
+  crate::backend::webkit::worker::terminated(None, &page.workers);
   // Pipeline every domain enable and state replay command in exact FIFO
   // wire order before resuming the provisional target.
-  let mut setup_cmds: Vec<(&'static str, Value)> = vec![
-    ("Page.enable", json!({})),
-    ("Runtime.enable", json!({})),
-    ("Network.enable", json!({})),
-    ("Console.enable", json!({})),
-    ("Worker.enable", json!({})),
+  let mut setup: Vec<Prepared> = vec![
+    Prepared::new(&page::Enable {}),
+    Prepared::new(&runtime::Enable {}),
+    Prepared::new(&proto_network::Enable {}),
+    Prepared::new(&console::Enable {}),
+    Prepared::new(&worker::Enable {}),
   ];
   let extra_headers = page
     .extra_http_headers
@@ -318,43 +298,40 @@ async fn handle_provisional_target_created(params: &Value, page: &WebKitPage, pr
     .unwrap_or_else(std::sync::PoisonError::into_inner)
     .clone();
   if let Some(headers) = extra_headers {
-    setup_cmds.push(("Network.setExtraHTTPHeaders", json!({ "headers": headers })));
+    setup.push(Prepared::new(&proto_network::SetExtraHTTPHeaders {
+      headers: Value::Object(headers),
+    }));
   }
+  setup.extend(page.process_settings());
   let emulated = page
     .emulated_media
     .lock()
     .unwrap_or_else(std::sync::PoisonError::into_inner)
     .clone();
   if let Some(opts) = emulated {
-    setup_cmds.extend(super::page::WebKitPage::emulate_media_commands(&opts));
+    setup.extend(super::page::WebKitPage::emulate_media_commands(&opts));
   }
   if page.interception_enabled() {
-    setup_cmds.push(("Network.setInterceptionEnabled", json!({ "enabled": true })));
-    setup_cmds.push(("Network.setResourceCachingDisabled", json!({ "disabled": true })));
-    setup_cmds.push((
-      "Network.addInterception",
-      json!({ "url": ".*", "stage": "request", "isRegex": true }),
-    ));
+    setup.push(Prepared::new(&proto_network::SetInterceptionEnabled { enabled: true }));
+    setup.push(Prepared::new(&proto_network::SetResourceCachingDisabled {
+      disabled: true,
+    }));
+    setup.push(Prepared::new(&super::page::INTERCEPT_EVERYTHING));
   }
-  setup_cmds.push((
-    "Page.createUserWorld",
-    json!({ "name": super::page::UTILITY_WORLD_NAME }),
-  ));
+  setup.push(Prepared::new(&page::CreateUserWorld {
+    name: super::page::UTILITY_WORLD_NAME,
+  }));
   if let Some(world) = page.private_world.get() {
-    setup_cmds.push(("Page.createUserWorld", json!({ "name": world.name })));
+    setup.push(Prepared::new(&page::CreateUserWorld { name: &world.name }));
   }
   let bootstrap = page.bootstrap_source().await;
-  setup_cmds.push(("Page.setBootstrapScript", json!({ "source": bootstrap })));
+  setup.push(Prepared::new(&page::SetBootstrapScript {
+    source: Some(&bootstrap),
+  }));
   if page.binding_channel_active() {
-    setup_cmds.push(("Runtime.addBinding", json!({ "name": "__fd_binding__" })));
+    setup.push(Prepared::new(&runtime::AddBinding { name: "__fd_binding__" }));
   }
-  futures::future::join_all(setup_cmds.into_iter().map(|(method, params)| {
-    let session = new_target.clone();
-    async move {
-      let _ = session.send(method, params).await;
-    }
-  }))
-  .await;
+  super::page::tell(&new_target, setup).await;
   // Drain the provisional session's events NOW instead of waiting for
   // commit. The provisional target carries the navigation request; when
   // that request is intercepted, `Network.requestIntercepted` arrives on
@@ -373,7 +350,9 @@ async fn handle_provisional_target_created(params: &Value, page: &WebKitPage, pr
   tokio::spawn(async move {
     while let Some(env) = raw_rx.recv().await {
       if env.method.as_deref() == Some("Network.requestIntercepted") {
-        handle_request_intercepted(&env.params, &drain_session, &drain_routes);
+        if let Some(WebKitEvent::NetworkRequestIntercepted(event)) = env.event() {
+          handle_request_intercepted(event, &drain_session, &drain_routes);
+        }
         continue;
       }
       // Receiver dropped = this provisional was superseded or its
@@ -389,9 +368,9 @@ async fn handle_provisional_target_created(params: &Value, page: &WebKitPage, pr
     let mut slot = provisional.lock().await;
     *slot = Some((new_target, Arc::<str>::from(target_id.clone()), fwd_rx));
   }
-  if info.get("isPaused").and_then(Value::as_bool).unwrap_or(false) {
+  if target.is_paused == Some(true) {
     let _ = proxy
-      .send_typed(&ferridriver_webkit_proto::target::Resume { target_id: &target_id })
+      .send(&ferridriver_webkit_proto::target::Resume { target_id: &target_id })
       .await;
   }
 }
@@ -404,16 +383,12 @@ async fn handle_provisional_target_created(params: &Value, page: &WebKitPage, pr
 /// Mirrors `wkPage.ts::_onDidCommitProvisionalTarget` which calls
 /// `_setSession(newSession)`.
 async fn handle_committed_provisional_target(
-  params: &Value,
+  new_target_id: &str,
   page: &WebKitPage,
   provisional: ProvisionalSlot,
 ) -> Option<tokio::sync::mpsc::UnboundedReceiver<super::protocol::Envelope>> {
-  let ev =
-    <ferridriver_webkit_proto::target::DidCommitProvisionalTargetEvent as serde::Deserialize>::deserialize(params)
-      .ok()?;
-  let new_target_id = ev.new_target_id;
   let (new_session, stashed_id, fwd_rx) = provisional.lock().await.take()?;
-  if &*stashed_id != new_target_id.as_str() {
+  if *stashed_id != *new_target_id {
     // Defensive: if WebKit committed a target other than the one we
     // stashed, drop the stash and let the next attach cycle recover.
     return None;
@@ -448,7 +423,7 @@ struct TargetListenerCtx {
   utility_contexts: FrameContexts,
   private_world: Arc<super::page::private_world::OpenWorld>,
   websockets: WebSockets,
-  workers: super::worker::Workers,
+  workers: crate::backend::webkit::worker::Workers,
   /// Sinks for captured events. Swapped in by
   /// [`super::page::WebKitPage::attach_listeners`]; the listener
   /// reads the current pointer on each event so post-attach calls land
@@ -488,34 +463,27 @@ impl TargetListenerCtx {
 /// `__fd_bc` promise via a `Runtime.evaluate` on the live (swap-following)
 /// target session. Mirrors the controller protocol set up in
 /// `WebKitPage::ensure_binding_channel`.
-async fn handle_binding_called(ctx: &TargetListenerCtx, params: &Value) {
-  if params.get("name").and_then(Value::as_str) != Some("__fd_binding__") {
+async fn handle_binding_called(ctx: &TargetListenerCtx, event: BindingCalledEvent) {
+  if event.name != "__fd_binding__" {
     return;
   }
-  let payload_str = params.get("argument").and_then(Value::as_str).unwrap_or("{}");
-  let payload = payload_str.to_string();
-
-  // WebKit's `bindingCalled` carries the calling execution context id;
-  // reverse it through the frame-context map so iframe callers surface
-  // their own frame in the `BindingSource` (unmapped contexts fall back
-  // to the main frame).
-  let ctx_id = params.get("contextId").and_then(Value::as_i64);
+  // Reverse the calling execution context through the frame-context map so
+  // iframe callers surface their own frame in the `BindingSource`
+  // (unmapped contexts fall back to the main frame).
+  let context = event.context_id;
   let main_frame = ctx
     .main_frame_id_cache
     .lock()
     .unwrap_or_else(std::sync::PoisonError::into_inner)
     .clone()
     .unwrap_or_default();
-  let source_frame = match ctx_id {
-    Some(id) => ctx
-      .frame_contexts
-      .read()
-      .await
-      .iter()
-      .find_map(|(fid, &cid)| (cid == id).then(|| fid.clone()))
-      .unwrap_or_else(|| main_frame.clone()),
-    None => main_frame.clone(),
-  };
+  let source_frame = ctx
+    .frame_contexts
+    .read()
+    .await
+    .iter()
+    .find_map(|(frame, known)| (*known == context).then(|| frame.clone()))
+    .unwrap_or_else(|| main_frame.clone());
   let source = crate::events::BindingSource {
     context: String::new(),
     page: main_frame,
@@ -526,20 +494,20 @@ async fn handle_binding_called(ctx: &TargetListenerCtx, params: &Value) {
   let exposed = Arc::clone(&ctx.exposed_fns);
   let target_swap = Arc::clone(&ctx.target_swap);
   let _ = ctx.binding_tx.send(Box::pin(async move {
-    let Some(deliver_js) = crate::backend::answer_binding(&exposed, source, &payload).await else {
+    let Some(deliver_js) = crate::backend::answer_binding(&exposed, source, &event.argument).await else {
       return;
     };
     // Resolve in the calling context — each frame has its own `__fd_bc`
     // controller, so a default-context evaluate would strand an iframe
     // caller's promise.
-    let mut eval_params = json!({ "expression": deliver_js });
-    if let Some(id) = ctx_id {
-      eval_params["contextId"] = json!(id);
+    let settle = runtime::Evaluate {
+      expression: &deliver_js,
+      context_id: Some(context),
+      ..Default::default()
+    };
+    if let Err(error) = target_swap.load().send(&settle).await {
+      tracing::debug!(%error, "the caller of an exposed function is gone");
     }
-    let _ = target_swap
-      .load()
-      .send(super::protocol::RUNTIME_EVALUATE, eval_params)
-      .await;
   }));
 }
 
@@ -553,172 +521,153 @@ async fn handle_binding_called(ctx: &TargetListenerCtx, params: &Value) {
 /// reset the cached global anchor points into the dead document and
 /// every evaluate fails with "Missing injected script for given
 /// objectId".
-fn handle_main_frame_commit(ctx: &TargetListenerCtx, params: &Value) {
-  if params.get("frame").and_then(|f| f.get("parentId")).is_some() {
+fn handle_main_frame_commit(ctx: &TargetListenerCtx, frame: &page::Frame) {
+  if frame.parent_id.is_some() {
     return;
   }
-  let loader_id = params
-    .pointer("/frame/loaderId")
-    .and_then(Value::as_str)
-    .map(str::to_string);
-  ctx.lifecycle.commit_document(loader_id.clone());
-  if let Some(loader_id) = loader_id {
-    ctx.nav_slot.commit_loader(loader_id);
-  }
+  ctx.lifecycle.commit_document(Some(frame.loader_id.clone()));
+  ctx.nav_slot.commit_loader(frame.loader_id.clone());
   ctx.engine_injected.document_replaced();
   *ctx
     .global_object_id
     .lock()
     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-  if let Some(new_main_id) = params.get("frame").and_then(|f| f.get("id")).and_then(Value::as_str) {
-    let mut slot = ctx
-      .main_frame_id_cache
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *slot = Some(new_main_id.to_string());
-  }
-}
-
-/// A failed request fails the pending navigation when it carries it.
-fn fail_pending_document(ctx: &TargetListenerCtx, params: &Value) {
-  if let Some(request_id) = params.get("requestId").and_then(Value::as_str) {
-    let error_text = params
-      .get("errorText")
-      .and_then(Value::as_str)
-      .unwrap_or("navigation failed");
-    ctx.lifecycle.request_failed(request_id, error_text);
-  }
-}
-
-/// A main-frame document request now carries the pending navigation.
-fn bind_document_request(ctx: &TargetListenerCtx, params: &Value) {
-  if params.get("type").and_then(Value::as_str) == Some("Document")
-    && is_main_frame_event(ctx, params)
-    && let Some(request_id) = params.get("requestId").and_then(Value::as_str)
-  {
-    ctx.lifecycle.bind_pending_request(request_id.to_string());
-  }
-}
-
-/// Whether an event's `frameId` names the main frame. Unknown until the
-/// first commit, and again after a cross-process swap, when every frame
-/// is the main one.
-fn is_main_frame_event(ctx: &TargetListenerCtx, params: &Value) -> bool {
-  let main = ctx
+  *ctx
     .main_frame_id_cache
     .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
-  match (main.as_deref(), params.get("frameId").and_then(Value::as_str)) {
-    (Some(main), Some(frame)) => main == frame,
-    _ => true,
-  }
+    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(frame.id.clone());
 }
 
-async fn log_console(ctx: &TargetListenerCtx, method: &str, params: &Value, worker: Option<crate::worker::Worker>) {
-  let log = arc_swap::Guard::into_inner(ctx.console_log.load());
+/// Whether `frame` is the main one. Which that is, is unknown until the
+/// first commit and again after a cross-process swap, when every frame is.
+fn is_main_frame(ctx: &TargetListenerCtx, frame: &str) -> bool {
+  ctx
+    .main_frame_id_cache
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .as_deref()
+    .is_none_or(|main| main == frame)
+}
+
+/// A message of the page's console, or of a worker's.
+async fn log_console(ctx: &TargetListenerCtx, event: WebKitEvent, worker: Option<crate::worker::Worker>) {
   let from = worker.as_ref().map(crate::worker::Worker::id);
-  for message in ctx.last_logged.messages(from, method, params) {
+  let messages = match event {
+    WebKitEvent::ConsoleMessageAdded(added) => vec![ctx.last_logged.added(from, added.message)],
+    WebKitEvent::ConsoleMessageRepeatCountUpdated(update) => ctx.last_logged.repeated(from, &update),
+    _ => return,
+  };
+  let log = arc_swap::Guard::into_inner(ctx.console_log.load());
+  for message in messages {
     dispatch_console(&message, &log, &ctx.emitter, &ctx.page_backref, worker.clone()).await;
   }
 }
 
 async fn dispatch_target_event(ctx: &TargetListenerCtx, env: super::protocol::Envelope) {
-  match env.method.as_deref() {
-    Some("Runtime.bindingCalled") => {
-      handle_binding_called(ctx, &env.params).await;
+  let Some(event) = env.event() else { return };
+  match event {
+    WebKitEvent::RuntimeBindingCalled(event) => handle_binding_called(ctx, event).await,
+    WebKitEvent::ConsoleMessageAdded(_) | WebKitEvent::ConsoleMessageRepeatCountUpdated(_) => {
+      log_console(ctx, event, None).await;
     },
-    Some(method @ ("Console.messageAdded" | "Console.messageRepeatCountUpdated")) => {
-      log_console(ctx, method, &env.params, None).await;
+    WebKitEvent::NetworkRequestWillBeSent(event) => {
+      // The pending navigation is carried by the main frame's document
+      // request, and fails with it.
+      if event.r#type == Some(page::ResourceType::Document) && is_main_frame(ctx, &event.frame_id) {
+        ctx.lifecycle.bind_pending_request(event.request_id.clone());
+      }
+      handle_request_will_be_sent(ctx, *event).await;
     },
-    Some("Network.requestWillBeSent") => {
-      bind_document_request(ctx, &env.params);
-      let log = arc_swap::Guard::into_inner(ctx.network_log.load());
-      handle_request_will_be_sent(
-        &env.params,
-        &ctx.requests,
-        &ctx.nav_slot,
-        &log,
-        &ctx.emitter,
-        &ctx.page_proxy_id,
-        &ctx.scoped_secrets,
-      )
-      .await;
+    WebKitEvent::NetworkResponseReceived(event) => handle_response_received(ctx, *event).await,
+    WebKitEvent::NetworkLoadingFinished(event) => handle_loading_finished(ctx, event).await,
+    WebKitEvent::NetworkLoadingFailed(event) => {
+      ctx.lifecycle.request_failed(&event.request_id, &event.error_text);
+      handle_loading_failed(ctx, event).await;
     },
-    Some("Network.responseReceived") => {
-      let target = ctx.target();
-      handle_response_received(&env.params, &ctx.requests, &target, &ctx.emitter).await;
+    WebKitEvent::NetworkRequestIntercepted(event) => {
+      handle_request_intercepted(event, &ctx.target(), &ctx.routes);
     },
-    Some("Network.loadingFinished") => {
-      handle_loading_finished(&env.params, &ctx.requests, &ctx.emitter).await;
+    WebKitEvent::RuntimeExecutionContextCreated(event) => {
+      ctx.engine_injected.context_created(event.context.id);
+      handle_exec_context_created(&event.context, &ctx.frame_contexts, &ctx.utility_contexts).await;
+      ctx.private_world.context_created(event.context, &ctx.target());
     },
-    Some("Network.loadingFailed") => {
-      fail_pending_document(ctx, &env.params);
-      handle_loading_failed(&env.params, &ctx.requests, &ctx.emitter).await;
+    WebKitEvent::NetworkWebSocketCreated(event) => handle_websocket_created(ctx, event),
+    WebKitEvent::NetworkWebSocketFrameSent(event) => {
+      handle_websocket_frame(&ctx.websockets, &event.request_id, event.response, true);
     },
-    Some("Page.willCheckNavigationPolicy") => {
-      if is_main_frame_event(ctx, &env.params) {
+    WebKitEvent::NetworkWebSocketFrameReceived(event) => {
+      handle_websocket_frame(&ctx.websockets, &event.request_id, event.response, false);
+    },
+    WebKitEvent::NetworkWebSocketFrameError(event) => handle_websocket_error(&ctx.websockets, event),
+    WebKitEvent::NetworkWebSocketClosed(event) => handle_websocket_closed(&ctx.websockets, &event.request_id),
+    WebKitEvent::WorkerWorkerCreated(event) => {
+      crate::backend::webkit::worker::created(event, &ctx.target(), &ctx.workers, &ctx.emitter);
+    },
+    WebKitEvent::WorkerDispatchMessageFromWorker(event) => {
+      if let Some((worker, said)) = crate::backend::webkit::worker::dispatched(&event, &ctx.workers) {
+        log_console(ctx, said, Some(worker)).await;
+      }
+    },
+    WebKitEvent::WorkerWorkerTerminated(event) => {
+      crate::backend::webkit::worker::terminated(Some(&event.worker_id), &ctx.workers);
+    },
+    event => dispatch_page_event(ctx, event).await,
+  }
+}
+
+async fn dispatch_page_event(ctx: &TargetListenerCtx, event: WebKitEvent) {
+  use crate::events::PageEvent;
+  match event {
+    WebKitEvent::PageWillCheckNavigationPolicy(event) => {
+      if is_main_frame(ctx, &event.frame_id) {
         ctx.lifecycle.unbind_pending_request();
       }
     },
-    Some("Page.loadEventFired") => {
+    WebKitEvent::PageLoadEventFired(_) => {
       ctx.lifecycle.mark(crate::backend::NavLifecycle::Load);
-      ctx.emitter.emit(crate::events::PageEvent::Load);
+      ctx.emitter.emit(PageEvent::Load);
     },
-    Some("Page.domContentEventFired") => {
+    WebKitEvent::PageDomContentEventFired(_) => {
       ctx.lifecycle.mark(crate::backend::NavLifecycle::DomContentLoaded);
-      ctx.emitter.emit(crate::events::PageEvent::DomContentLoaded);
+      ctx.emitter.emit(PageEvent::DomContentLoaded);
     },
-    Some("Page.fileChooserOpened") => {
-      let target = ctx.target();
-      dispatch_file_chooser(&env.params, &target, &ctx.page_backref, &ctx.file_chooser_manager);
+    WebKitEvent::PageFileChooserOpened(event) => {
+      dispatch_file_chooser(
+        event.element,
+        &ctx.target(),
+        &ctx.page_backref,
+        &ctx.file_chooser_manager,
+      );
     },
-    Some("Network.requestIntercepted") => {
-      let target = ctx.target();
-      handle_request_intercepted(&env.params, &target, &ctx.routes);
+    WebKitEvent::PageFrameAttached(event) => {
+      ctx
+        .emitter_frame
+        .emit(PageEvent::FrameAttached(dispatch::attached_frame(&event)));
     },
-    Some("Runtime.executionContextCreated") => {
-      if let Some(context) = env.params.pointer("/context/id").and_then(Value::as_i64) {
-        ctx.engine_injected.context_created(context);
-      }
-      handle_exec_context_created(&env.params, &ctx.frame_contexts, &ctx.utility_contexts).await;
-      ctx.private_world.context_created(&env.params, &ctx.target());
+    WebKitEvent::PageFrameNavigated(event) => {
+      handle_main_frame_commit(ctx, &event.frame);
+      ctx
+        .emitter_frame
+        .emit(PageEvent::FrameNavigated(dispatch::frame_info(&event.frame)));
     },
-    Some("Page.frameAttached") => {
-      handle_frame_attached(&env.params, &ctx.emitter_frame);
-    },
-    Some("Page.frameNavigated") => {
-      handle_main_frame_commit(ctx, &env.params);
-      handle_frame_navigated(&env.params, &ctx.emitter_frame);
-    },
-    Some("Page.frameDetached") => {
-      handle_frame_detached(&env.params, ctx).await;
-    },
-    Some("Page.navigatedWithinDocument") => {
-      let frame_id = env.params.get("frameId").and_then(Value::as_str);
-      let main_frame = ctx
-        .main_frame_id_cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-      handle_frame_navigated_within(&env.params, &ctx.emitter_frame);
-      if main_frame.is_none() || main_frame.as_deref() == frame_id {
+    WebKitEvent::PageFrameDetached(event) => handle_frame_detached(event.frame_id, ctx).await,
+    WebKitEvent::PageNavigatedWithinDocument(event) => {
+      let main = is_main_frame(ctx, &event.frame_id);
+      // The document persists, and any child frames with it: only the
+      // address is new (`wkPage.ts::_onFrameNavigatedWithinDocument`).
+      ctx
+        .emitter_frame
+        .emit(PageEvent::FrameNavigatedWithinDocument(crate::backend::FrameInfo {
+          frame_id: event.frame_id,
+          parent_frame_id: None,
+          name: String::new(),
+          url: event.url,
+        }));
+      if main {
         ctx.lifecycle.mark_same_document();
       }
     },
-    Some("Worker.workerCreated") => super::worker::created(&env.params, &ctx.target(), &ctx.workers, &ctx.emitter),
-    Some("Worker.dispatchMessageFromWorker") => {
-      if let Some(said) = super::worker::dispatched(&env.params, &ctx.workers) {
-        log_console(ctx, &said.method, &said.params, Some(said.worker)).await;
-      }
-    },
-    Some("Worker.workerTerminated") => {
-      super::worker::terminated(env.params.get("workerId").and_then(Value::as_str), &ctx.workers);
-    },
-    Some("Network.webSocketCreated") => handle_websocket_created(&env.params, &ctx.websockets, &ctx.emitter),
-    Some("Network.webSocketFrameSent") => handle_websocket_frame(&env.params, &ctx.websockets, true),
-    Some("Network.webSocketFrameReceived") => handle_websocket_frame(&env.params, &ctx.websockets, false),
-    Some("Network.webSocketFrameError") => handle_websocket_error(&env.params, &ctx.websockets),
-    Some("Network.webSocketClosed") => handle_websocket_closed(&env.params, &ctx.websockets),
     _ => {},
   }
 }
@@ -745,8 +694,7 @@ mod tests;
 
 pub(crate) use dispatch::FrameTracker;
 use dispatch::{
-  FrameContexts, Routes, dispatch_console, dispatch_dialog, handle_exec_context_created, handle_frame_attached,
-  handle_frame_detached, handle_frame_navigated, handle_frame_navigated_within,
+  FrameContexts, Routes, dispatch_console, dispatch_dialog, handle_exec_context_created, handle_frame_detached,
 };
 use interception::{dispatch_file_chooser, handle_request_intercepted};
 use network::{

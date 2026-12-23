@@ -60,7 +60,12 @@ pub(crate) fn preview_object(object: &Value) -> Option<String> {
         .collect();
       Some(format!("{{{}}}", tokens.join(", ")))
     },
-    (_, Some("array"), Some(properties)) => Some(sparse_array(properties)),
+    (_, Some("array"), Some(properties)) => {
+      let entries = properties
+        .iter()
+        .filter_map(|property| Some((property_name(property).parse().ok()?, property_value(property))));
+      Some(sparse_array(entries.collect()))
+    },
     (description, ..) => description.map(str::to_string),
   }
 }
@@ -73,11 +78,8 @@ fn property_value(property: &Value) -> String {
   property.get("value").map_or_else(|| "undefined".to_string(), js_string)
 }
 
-fn sparse_array(properties: &[Value]) -> String {
-  let mut entries: Vec<(usize, String)> = properties
-    .iter()
-    .filter_map(|property| Some((property_name(property).parse().ok()?, property_value(property))))
-    .collect();
+/// An array by the places that hold something, with the holes between them.
+pub(crate) fn sparse_array(mut entries: Vec<(usize, String)>) -> String {
   entries.sort_by_key(|(index, _)| *index);
   let mut tokens = Vec::with_capacity(entries.len());
   let mut next = 0;

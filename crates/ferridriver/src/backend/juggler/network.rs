@@ -146,14 +146,6 @@ fn body_of(session: &Session, request: &Request) -> BodyFn {
   })
 }
 
-fn payload(opcode: u32, data: String) -> Option<WebSocketPayload> {
-  match opcode {
-    1 => Some(WebSocketPayload::Text(data)),
-    2 => BASE64.decode(data).ok().map(WebSocketPayload::Binary),
-    _ => None,
-  }
-}
-
 impl JugglerPage {
   pub(super) async fn request_will_be_sent(&self, event: RequestWillBeSentEvent) {
     // A handshake is told of by the events of its WebSocket.
@@ -325,7 +317,7 @@ impl JugglerPage {
   }
 
   pub(super) fn socket_frame(&self, frame: &str, id: &str, opcode: u32, data: String, sent: bool) {
-    if let (Some(socket), Some(payload)) = (self.socket(frame, id), payload(opcode, data)) {
+    if let (Some(socket), Some(payload)) = (self.socket(frame, id), WebSocketPayload::of_frame(opcode, data)) {
       if sent {
         socket.emit_frame_sent(payload);
       } else {

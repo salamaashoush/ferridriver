@@ -98,7 +98,7 @@ pub struct RequestFailedEvent {
   pub error_code: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetRequestInterception {
   pub enabled: bool,
@@ -111,7 +111,7 @@ impl Command for SetRequestInterception {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetExtraHTTPHeaders<'a> {
   pub headers: &'a [HTTPHeader],
@@ -122,7 +122,7 @@ impl Command for SetExtraHTTPHeaders<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AbortInterceptedRequest<'a> {
   pub request_id: &'a str,
@@ -134,7 +134,7 @@ impl Command for AbortInterceptedRequest<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResumeInterceptedRequest<'a> {
   pub request_id: &'a str,
@@ -153,7 +153,7 @@ impl Command for ResumeInterceptedRequest<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FulfillInterceptedRequest<'a> {
   pub request_id: &'a str,
@@ -177,7 +177,7 @@ pub struct GetResponseBodyResponse {
   pub evicted: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetResponseBody<'a> {
   pub request_id: &'a str,
