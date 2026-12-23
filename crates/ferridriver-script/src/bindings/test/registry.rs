@@ -178,6 +178,11 @@ pub(crate) struct CurrentTest {
   pub(crate) test_info: Persistent<Object<'static>>,
   pub(crate) bridge: Arc<dyn TestHostBridge>,
   pub(crate) pending: Vec<PendingFixture>,
+  /// The registrations already set up for this test.
+  pub(crate) resolved: Vec<usize>,
+  /// [`open_test`](super::open_test) set the option fixtures up, and the
+  /// test itself is still to run.
+  pub(crate) opened: bool,
   /// Lazily initialized on first `testInfo.annotations` access so tests that
   /// never touch `annotations` skip two JS array allocations and teardown fold.
   pub(crate) annotations: Option<AnnotationsMirror>,

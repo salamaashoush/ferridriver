@@ -1003,6 +1003,7 @@ mod tests {
 
   fn case(name: &str) -> crate::model::TestCase {
     crate::model::TestCase {
+      option_fixtures: None,
       metadata: None,
       id: crate::model::TestId {
         root_path: None,

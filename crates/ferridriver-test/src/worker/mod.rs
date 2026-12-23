@@ -39,10 +39,10 @@ use artifacts::{
 pub(crate) use artifacts::{run_caught, test_artifact_dir_name, with_panic_capture};
 #[cfg(test)]
 use context_config::{EffectiveContextConfig, build_context_options, config_viewport};
-use context_config::{build_effective_context_config, build_suite_effective_context_config, core_http_credentials};
+use context_config::{build_effective_context_config, build_suite_effective_context_config};
 use resources::{
-  TestBrowserResources, TraceSpec, WORKER_BROWSER_LAUNCH, build_request_def, build_suite_fixture_defs,
-  build_test_fixture_defs, build_worker_browser_def,
+  TestBrowserResources, TraceSpec, WORKER_BROWSER_LAUNCH, build_suite_fixture_defs, build_test_fixture_defs,
+  build_worker_browser_def,
 };
 pub(crate) use resources::{create_ready_page, is_retryable_bidi_page_error};
 
@@ -259,35 +259,13 @@ impl Worker {
 
   /// The worker's own fixtures, registered on the custom pool so child
   /// suite and test pools resolve them through the parent chain.
-  fn worker_fixture_defs(&self, browser_handle: &Arc<crate::runner::BrowserHandle>) -> FxHashMap<String, FixtureDef> {
-    // Register `browser` (worker scope) and `request` (test scope) on the
-    // custom pool so child suite/test pools resolve them via the parent
-    // chain. The backing `BrowserHandle` makes the browser launch lazy.
-    // `request` is a new client per test, as Playwright's fixture is a
-    // new `APIRequestContext` per test: one shared across the worker
-    // carried each test's cookies into the next.
+  fn worker_fixture_defs(browser_handle: &Arc<crate::runner::BrowserHandle>) -> FxHashMap<String, FixtureDef> {
+    // The backing `BrowserHandle` makes the browser launch lazy.
     let mut worker_defs: FxHashMap<String, FixtureDef> = FxHashMap::default();
     worker_defs.insert("browser".into(), build_worker_browser_def(Arc::clone(browser_handle)));
     worker_defs.insert(
       WORKER_BROWSER_LAUNCH.into(),
       build_worker_browser_def(Arc::clone(browser_handle)),
-    );
-    worker_defs.insert(
-      "request".into(),
-      build_request_def(
-        self.config.base_url.clone().or_else(crate::config::run_base_url),
-        core_http_credentials(&self.config.browser.use_options.http_credentials),
-        self
-          .config
-          .browser
-          .use_options
-          .proxy
-          .as_ref()
-          .map(crate::config::ProxyConfig::to_engine),
-        self.config.browser.use_options.ignore_https_errors,
-        self.config.browser.use_options.client_certificates.clone(),
-        self.config.browser.use_options.ca_certs.clone(),
-      ),
     );
     worker_defs
   }
@@ -350,7 +328,7 @@ impl Worker {
       event_bus.emit(ReporterEvent::WorkerStarted { worker_id: self.id });
     }
 
-    let worker_defs = self.worker_fixture_defs(&browser_handle);
+    let worker_defs = Self::worker_fixture_defs(&browser_handle);
     let root_fixture_pool = custom_fixture_pool;
     let custom_fixture_pool = root_fixture_pool.child_with_defs(worker_defs, FixtureScope::Worker);
 
@@ -475,7 +453,7 @@ impl Worker {
       .collect();
     let _held = crate::locks::acquire(locks.iter().map(String::as_str)).await;
 
-    let worker_defs = self.worker_fixture_defs(browser_handle);
+    let worker_defs = Self::worker_fixture_defs(browser_handle);
     let worker_pool = custom_fixture_pool.child_with_defs(worker_defs, FixtureScope::Worker);
     let mut active_suites: FxHashMap<String, SuiteState> = FxHashMap::default();
 
@@ -936,7 +914,7 @@ impl Worker {
     });
     let resources = Arc::new(TestBrowserResources::new(
       Arc::clone(browser),
-      build_effective_context_config(&self.config, test),
+      build_effective_context_config(&self.config, test.use_options.as_ref()),
       test_info.output_dir.clone(),
       trace_spec,
       Arc::clone(&self.pool),
@@ -1218,7 +1196,15 @@ impl Worker {
     // The same identity reports each of those calls as a `pw:api` step.
     let api_steps = crate::api_steps::observe(&run.test_info);
     let mut timed_out_while: Option<&'static str> = None;
-    if before_each_err.is_none() {
+    if before_each_err.is_none()
+      && let Some(options) = &test.option_fixtures
+    {
+      match self.set_up_options(run, test, options, budget).await {
+        Ok(result) => before_each_err = result.err(),
+        Err(ferridriver::pause::Timedout) => timed_out_while = Some("setting up fixtures"),
+      }
+    }
+    if before_each_err.is_none() && timed_out_while.is_none() {
       match run.set_up_auto_fixtures(budget).await {
         Ok(result) => before_each_err = result.err(),
         Err(ferridriver::pause::Timedout) => timed_out_while = Some("setting up fixtures"),
@@ -1261,6 +1247,30 @@ impl Worker {
       video_handle,
       api_steps,
     })
+  }
+
+  /// Run the test's own option fixtures and make its context from what they answer.
+  async fn set_up_options(
+    &self,
+    run: &AttemptRun,
+    test: &crate::model::TestCase,
+    options: &crate::model::OptionsFn,
+    budget: ferridriver::pause::BudgetStart,
+  ) -> Result<Result<(), TestFailure>, ferridriver::pause::Timedout> {
+    let set_up = async {
+      let values = options(run.test_pool.clone()).await?;
+      let used = crate::host::merge_use_options(test.use_options.as_ref(), Some(&values));
+      run
+        .resources
+        .set_effective_config(build_effective_context_config(&self.config, Some(&used)));
+      Ok(())
+    };
+    ferridriver::pause::run_within_updates_from(
+      budget,
+      run.modifiers.timeout_updates.subscribe(),
+      run.in_test_scope(run_caught(set_up)),
+    )
+    .await
   }
 
   /// The test's timeout: its own or the config's, tripled when a `slow`
@@ -2087,7 +2097,7 @@ impl WarmWorker {
     if let Some(event_bus) = &worker.event_bus {
       event_bus.emit(ReporterEvent::WorkerStarted { worker_id: worker.id });
     }
-    let worker_defs = worker.worker_fixture_defs(&browser_handle);
+    let worker_defs = Worker::worker_fixture_defs(&browser_handle);
     let worker_fixture_pool = root_fixture_pool.child_with_defs(worker_defs, FixtureScope::Worker);
     Self {
       worker,
@@ -2208,7 +2218,7 @@ impl WarmWorker {
     }
 
     let fresh_handle = Arc::new(self.browser_handle.fresh());
-    let worker_defs = self.worker.worker_fixture_defs(&fresh_handle);
+    let worker_defs = Worker::worker_fixture_defs(&fresh_handle);
     self.worker_fixture_pool = self
       .root_fixture_pool
       .child_with_defs(worker_defs, FixtureScope::Worker);

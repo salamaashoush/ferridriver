@@ -399,6 +399,7 @@ async fn test_runner_runs_test_scoped_on_teardown_on_pass_fail_and_panic() {
   RUNNER_TEARDOWN_COUNT.store(0, Ordering::SeqCst);
 
   let make_case = |name: &str, body: ferridriver_test::TestFn| TestCase {
+    option_fixtures: None,
     id: TestId {
       file: "fixtures.rs".into(),
       suite: Some("teardown_suite".into()),
@@ -490,6 +491,7 @@ async fn before_all_failure_fails_the_run() {
     })),
   });
   builder.add_test(TestCase {
+    option_fixtures: None,
     id: TestId {
       file: "fixtures.rs".into(),
       suite: Some("bad_before_all".into()),
@@ -556,6 +558,7 @@ async fn after_each_failure_fails_passing_test_and_runs_remaining_hooks() {
     })),
   });
   builder.add_test(TestCase {
+    option_fixtures: None,
     id: TestId {
       file: "fixtures.rs".into(),
       suite: Some("bad_after_each".into()),
@@ -616,6 +619,7 @@ async fn after_all_failure_fails_the_run() {
     kind: HookKind::AfterAll(Arc::new(|_| Box::pin(async { Err(TestFailure::msg("afterAll boom")) }))),
   });
   builder.add_test(TestCase {
+    option_fixtures: None,
     id: TestId {
       file: "fixtures.rs".into(),
       suite: Some("bad_after_all".into()),
@@ -684,6 +688,7 @@ async fn runner_seeds_global_fixtures_and_overridable_base_url_for_request() {
     serial_scope: None,
   });
   builder.add_test(TestCase {
+    option_fixtures: None,
     id: TestId {
       file: "fixtures.rs".into(),
       suite: Some("global_suite".into()),

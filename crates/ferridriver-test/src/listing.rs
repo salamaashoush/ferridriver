@@ -288,6 +288,7 @@ mod tests {
 
   fn case(name: &str, line: usize, annotations: Vec<TestAnnotation>) -> TestCase {
     TestCase {
+      option_fixtures: None,
       id: TestId {
         file: "tests/cart.spec.ts".into(),
         suite: Some("tests/cart.spec.ts::checkout".into()),

@@ -834,6 +834,7 @@ mod tests {
 
   fn dummy_case(file: &str, suite: Option<&str>, name: &str) -> TestCase {
     TestCase {
+      option_fixtures: None,
       id: TestId {
         root_path: None,
         repeat_each_index: 0,

@@ -207,6 +207,28 @@ export const test = base.extend<{ profile: string }>({
 Setting a key in `use` that names a non-option fixture (including `page`, `context`, `request`, or `browser`) fails the run. A key that matches no known option or fixture is reported as `use.unknownKey` and ignored.
 :::
 
+### Reading and replacing options in a test
+
+Every built-in option is also a fixture. A test reads one by naming it, and `test.extend` replaces one before the test's context is made from it:
+
+```ts
+import { test as base, expect } from '@ferridriver/test';
+
+const test = base.extend<{ country: string }>({
+  country: ['de', { option: true }],
+  locale: ({ country }, use) => use(`${country}-${country.toUpperCase()}`),
+});
+
+test('greets in German', async ({ page, locale }) => {
+  await page.goto('/');
+  expect(locale).toBe('de-DE');
+});
+```
+
+A `test.use` in the spec wins over a fixture of the same name. A fixture that replaces an option cannot depend on `page`, `context`, or `request`, because those are made from it. For one login per worker, see [Login and saved auth state](/recipes/login-and-auth-state).
+
+`contextOptions` holds any of the same options. A key written directly in `use` wins over the one inside it.
+
 ### Locating only visible elements
 
 `locateOnlyVisible: true` makes every locator find only elements a user can see. `first()`, `last()` and `nth()` count only those, and strictness ignores hidden matches. A locator that says otherwise, `locator.filter({ visible: false })`, keeps its meaning, and methods that take a selector, such as `page.click(selector)`, are unaffected. `browser.newContext({ locateOnlyVisible: true })` sets it for one context.

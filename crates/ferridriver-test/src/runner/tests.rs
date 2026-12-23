@@ -135,6 +135,7 @@ mod project_plan_tests {
         name: suite.to_string(),
         file: format!("{suite}.feature"),
         tests: vec![TestCase {
+          option_fixtures: None,
           metadata: None,
           id: TestId {
             root_path: None,
@@ -467,7 +468,7 @@ mod project_filter_tests {
 
   #[test]
   fn no_filter_selects_default_projects_unless_asked_for_all() {
-    let projects = [project("a", None), project("b", Some(false)), project("c", Some(true))];
+    let projects = vec![project("a", None), project("b", Some(false)), project("c", Some(true))];
     assert_eq!(select_projects(&projects, &[], false), Ok(vec![0, 2]));
     assert_eq!(select_projects(&projects, &[], true), Ok(vec![0, 1, 2]));
   }
@@ -555,6 +556,7 @@ fn single_smoke_plan(test_fn: crate::model::TestFn) -> crate::model::TestPlan {
       name: "smoke".into(),
       file: "smoke.spec.ts".into(),
       tests: vec![TestCase {
+        option_fixtures: None,
         metadata: None,
         id: TestId {
           root_path: None,
@@ -725,6 +727,7 @@ fn two_test_shard_plan() -> crate::model::TestPlan {
       tests: ["alpha", "beta"]
         .into_iter()
         .map(|name| TestCase {
+          option_fixtures: None,
           id: TestId {
             root_path: None,
             repeat_each_index: 0,

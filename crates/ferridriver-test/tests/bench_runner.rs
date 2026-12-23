@@ -29,6 +29,7 @@ fn data_url(html: &str) -> String {
 
 fn make_nav_test(i: usize) -> TestCase {
   TestCase {
+    option_fixtures: None,
     metadata: None,
     id: TestId {
       root_path: None,
@@ -72,6 +73,7 @@ fn make_nav_test(i: usize) -> TestCase {
 
 fn make_interaction_test(i: usize) -> TestCase {
   TestCase {
+    option_fixtures: None,
     metadata: None,
     id: TestId {
       root_path: None,

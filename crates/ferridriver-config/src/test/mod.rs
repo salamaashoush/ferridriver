@@ -965,6 +965,15 @@ fn merge_context(base: &mut ContextConfig, overlay: &ContextConfig) {
   if overlay.forced_colors.is_some() {
     base.forced_colors.clone_from(&overlay.forced_colors);
   }
+  if overlay.contrast.is_some() {
+    base.contrast.clone_from(&overlay.contrast);
+  }
+  if overlay.strict_selectors.is_some() {
+    base.strict_selectors = overlay.strict_selectors;
+  }
+  if !overlay.context_options.is_empty() {
+    base.context_options.clone_from(&overlay.context_options);
+  }
   if overlay.test_id_attribute.is_some() {
     base.test_id_attribute.clone_from(&overlay.test_id_attribute);
   }

@@ -256,6 +256,7 @@ fn a_plan_keeps_its_suites_in_the_order_their_tests_were_added() {
   let added: Vec<String> = (0..16).map(|n| format!("{n:02}.spec.ts")).collect();
   for file in &added {
     builder.add_test(TestCase {
+      option_fixtures: None,
       id: TestId {
         file: file.clone(),
         suite: Some(format!("{file}::root")),

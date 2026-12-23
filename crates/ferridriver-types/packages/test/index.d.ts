@@ -170,6 +170,47 @@ export interface TestFixtures {
   hasTouch: boolean;
   baseURL: string | undefined;
   testInfo: TestInfo;
+  /// The library itself, as `import { chromium, devices } from` has it.
+  playwright: PlaywrightLibrary;
+  acceptDownloads: boolean;
+  actionTimeout: number;
+  bypassCSP: boolean;
+  clientCertificates: ClientCertificate[] | undefined;
+  colorScheme: 'light' | 'dark' | 'no-preference' | null;
+  contextOptions: BrowserContextOptions;
+  contrast: 'more' | 'no-preference' | null | undefined;
+  deviceScaleFactor: number | undefined;
+  extraHTTPHeaders: Record<string, string> | undefined;
+  forcedColors: 'active' | 'none' | null | undefined;
+  geolocation: { latitude: number; longitude: number; accuracy?: number } | undefined;
+  httpCredentials: HttpCredentials | HttpCredentials[] | undefined;
+  ignoreHTTPSErrors: boolean;
+  javaScriptEnabled: boolean;
+  locale: string | undefined;
+  locateOnlyVisible: boolean;
+  navigationTimeout: number;
+  offline: boolean;
+  permissions: string[] | undefined;
+  proxy: { server: string; bypass?: string; username?: string; password?: string } | undefined;
+  reducedMotion: 'reduce' | 'no-preference' | null | undefined;
+  screen: { width: number; height: number } | undefined;
+  serviceWorkers: 'allow' | 'block';
+  storageState: string | StorageState | undefined;
+  strictSelectors: boolean;
+  testIdAttribute: string;
+  timezoneId: string | undefined;
+  userAgent: string | undefined;
+  viewport: { width: number; height: number } | 'maximized' | null;
+}
+
+export interface PlaywrightLibrary {
+  chromium: typeof chromium;
+  firefox: typeof firefox;
+  webkit: typeof webkit;
+  devices: typeof devices;
+  selectors: typeof selectors;
+  request: typeof request;
+  errors: typeof errors;
 }
 
 export type TestBody<TFixtures> = (fixtures: TFixtures, testInfo: TestInfo) => void | Promise<void>;

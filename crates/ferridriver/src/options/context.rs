@@ -729,7 +729,9 @@ pub enum OpfsEntryKind {
 /// only when asked for (`storageState({ indexedDB: true, opfs: true })`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StorageState {
+  #[serde(default)]
   pub cookies: Vec<crate::backend::CookieData>,
+  #[serde(default)]
   pub origins: Vec<OriginState>,
   /// The context's `WebAuthn` passkeys, present only when asked for with
   /// `storageState({ credentials: true })`.
@@ -762,6 +764,36 @@ pub enum StorageStateInput {
   Path(std::path::PathBuf),
   /// Inline state object.
   Inline(serde_json::Value),
+}
+
+impl StorageStateInput {
+  /// The state's JSON, read from its file if a path.
+  ///
+  /// # Errors
+  ///
+  /// When the file cannot be read or is not JSON.
+  pub(crate) fn value(&self) -> crate::error::Result<serde_json::Value> {
+    match self {
+      Self::Inline(value) => Ok(value.clone()),
+      Self::Path(path) => {
+        let text = std::fs::read_to_string(path)
+          .map_err(|e| crate::error::FerriError::Backend(format!("storageState: read {}: {e}", path.display())))?;
+        serde_json::from_str(&text).map_err(|e| {
+          crate::error::FerriError::Backend(format!("storageState: parse JSON from {}: {e}", path.display()))
+        })
+      },
+    }
+  }
+
+  /// The state itself, as [`HttpClient`](crate::http_client::HttpClient) takes it.
+  ///
+  /// # Errors
+  ///
+  /// When the file cannot be read, or what it holds is not a storage state.
+  pub fn load(&self) -> crate::error::Result<StorageState> {
+    serde_json::from_value(self.value()?)
+      .map_err(|e| crate::error::FerriError::invalid_argument("storageState", e.to_string()))
+  }
 }
 
 impl From<&str> for StorageStateInput {

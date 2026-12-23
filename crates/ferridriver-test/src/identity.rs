@@ -39,6 +39,7 @@ mod tests {
         name: "suite".into(),
         file: file.into(),
         tests: vec![crate::model::TestCase {
+          option_fixtures: None,
           id: TestId {
             file: file.into(),
             suite: Some(format!("{file}::suite")),

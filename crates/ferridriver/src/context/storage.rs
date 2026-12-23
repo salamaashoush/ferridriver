@@ -590,20 +590,6 @@ fn parse_storage_cookies(state: &serde_json::Value) -> Vec<CookieData> {
     .collect()
 }
 
-/// The storage state a context was given, read from its file if a path.
-pub(super) fn storage_state_value(storage: &crate::options::StorageStateInput) -> Result<serde_json::Value> {
-  match storage {
-    crate::options::StorageStateInput::Inline(v) => Ok(v.clone()),
-    crate::options::StorageStateInput::Path(path) => {
-      let text = std::fs::read_to_string(path)
-        .map_err(|e| crate::error::FerriError::Backend(format!("storageState: read {}: {e}", path.display())))?;
-      serde_json::from_str(&text).map_err(|e| {
-        crate::error::FerriError::Backend(format!("storageState: parse JSON from {}: {e}", path.display()))
-      })
-    },
-  }
-}
-
 /// The `WebAuthn` credentials of a storage state, none when it has no
 /// `credentials` key.
 pub(super) fn state_credentials(state: &serde_json::Value) -> Result<Vec<crate::credentials::VirtualCredential>> {

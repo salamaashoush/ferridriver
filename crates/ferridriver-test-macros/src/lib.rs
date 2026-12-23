@@ -112,6 +112,8 @@ const USE_STR_KEYS: &[(&str, &str)] = &[
   ("user_agent", "userAgent"),
   ("reduced_motion", "reducedMotion"),
   ("forced_colors", "forcedColors"),
+  ("contrast", "contrast"),
+  ("strict_selectors", "strictSelectors"),
   ("service_workers", "serviceWorkers"),
   ("storage_state", "storageState"),
   ("base_url", "baseURL"),

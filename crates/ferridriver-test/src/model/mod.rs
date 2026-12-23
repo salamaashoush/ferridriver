@@ -32,6 +32,12 @@ pub type TestFn =
 
 // ── Test Case ──
 
+/// Sets up fixtures and answers the `use` options they stand for, as one
+/// JSON object keyed like `use`.
+pub type OptionsFn = Arc<
+  dyn Fn(FixturePool) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, TestFailure>> + Send>> + Send + Sync,
+>;
+
 /// A single test case with metadata and body.
 #[derive(Clone)]
 pub struct TestCase {
@@ -49,6 +55,9 @@ pub struct TestCase {
   pub expected_status: ExpectedStatus,
   /// Per-test fixture overrides from `test.use()`. Merged with global config by the worker.
   pub use_options: Option<serde_json::Value>,
+  /// Sets up the test's own versions of the built-in options, such as a
+  /// `storageState` a fixture makes, before a context is made from them.
+  pub option_fixtures: Option<OptionsFn>,
   /// Arbitrary metadata for a domain the core does not model — the same
   /// role [`TestStep::metadata`] plays for a step. A BDD scenario
   /// carries its Gherkin source here (keywords, descriptions, tag

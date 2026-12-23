@@ -41,6 +41,7 @@ pub(crate) struct Case {
 
 fn case(spec: Case) -> TestCase {
   TestCase {
+    option_fixtures: None,
     metadata: None,
     id: TestId {
       root_path: None,

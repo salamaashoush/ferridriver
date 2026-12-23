@@ -19,7 +19,7 @@ use super::registry::{
   BASE_FIXTURE_SET, FixtureBox, PendingFixture, TEST_SKIP_SENTINEL, TestRegistry, WorkerFixture,
   fold_pushed_annotations, optional_bridge, truthy, with_test_registry,
 };
-use super::step::{clear_current_test, fixture_slots, se, set_current_test};
+use super::step::{clear_current_test, enter_test, fixture_slots, se, set_current_test};
 
 /// Playwright raises these as load errors, failing every test in the
 /// file; ferridriver raises them per function, so only the test that
@@ -60,9 +60,102 @@ pub(crate) async fn resolve_custom_fixtures<'js>(
   let ordered = fixture_graph::resolution_order(&slots, requested, &is_builtin).map_err(ScriptError::internal)?;
 
   for pos in ordered {
-    resolve_one_fixture(ctx, world_obj, slots[pos].reg, use_options, source_label).await?;
+    let reg = slots[pos].reg;
+    if with_test_registry(ctx, |r| r.current.as_ref().is_some_and(|c| c.resolved.contains(&reg)))? {
+      continue;
+    }
+    resolve_one_fixture(ctx, world_obj, reg, use_options, source_label).await?;
+    with_test_registry(ctx, |r| {
+      if let Some(current) = r.current.as_mut() {
+        current.resolved.push(reg);
+      }
+    })?;
   }
   Ok(())
+}
+
+/// The built-in options a test's chain has fixtures for.
+#[derive(Debug, Clone)]
+pub struct OptionFixtures {
+  pub fixture_set: usize,
+  pub names: Vec<String>,
+  /// Of those, what the spec's own `test.use` sets: it wins over the
+  /// fixture, as a config's `use` does not.
+  pub used: Vec<String>,
+}
+
+/// Set up what a test's `test.extend` chain says about the built-in
+/// options, before the page and context made from them exist, and answer
+/// the values by name. The test stays open for [`run_test`], or for
+/// [`close_test`] where it never gets that far.
+///
+/// # Errors
+///
+/// When the VM has shut down or a fixture fails to set up; what was set up
+/// by then is torn down.
+pub async fn open_test(
+  vm: &ferrijs::VmHandle,
+  options: OptionFixtures,
+  source_label: String,
+  world: TestWorldData,
+  bridge: Arc<dyn TestHostBridge>,
+) -> Result<serde_json::Value, ScriptError> {
+  let route_vm = vm.clone();
+  crate::vm_with!(vm => |ctx| {
+    enter_test(&ctx, &route_vm, &world, bridge)?;
+    let set_up = async {
+      let world_obj = super::step::current_world_object(&ctx)?;
+      let OptionFixtures { fixture_set, names, used } = options;
+      with_test_registry(&ctx, |r| {
+        let kept = fixture_slots(r, fixture_set).into_iter().filter(|slot| used.contains(&slot.name));
+        let kept: Vec<usize> = kept.map(|slot| slot.reg).collect();
+        if let Some(current) = r.current.as_mut() {
+          current.resolved.extend(kept);
+        }
+      })?;
+      resolve_custom_fixtures(&ctx, &world_obj, fixture_set, &names, &world.use_options, &source_label).await?;
+      let mut values = serde_json::Map::new();
+      for name in names.into_iter().filter(|name| !used.contains(name)) {
+        let value: Value<'_> = world_obj.get(name.as_str()).map_err(se)?;
+        if !value.is_undefined() {
+          let json = crate::bindings::convert::serde_from_js(&ctx, value)
+            .map_err(|e| ScriptError::internal(format!("fixture `{name}`: {e}")))?;
+          values.insert(name, json);
+        }
+      }
+      Ok(serde_json::Value::Object(values))
+    }
+    .await;
+    if set_up.is_ok() {
+      with_test_registry(&ctx, |r| {
+        if let Some(current) = r.current.as_mut() {
+          current.opened = true;
+        }
+      })?;
+    } else {
+      let _ = teardown_test_fixtures(&ctx).await;
+      let _ = clear_current_test(&ctx);
+    }
+    set_up
+  })
+  .await?
+}
+
+/// Tear down a test [`open_test`] opened that never ran.
+///
+/// # Errors
+///
+/// When the VM has shut down or a fixture's teardown fails.
+pub async fn close_test(vm: &ferrijs::VmHandle) -> Result<(), ScriptError> {
+  crate::vm_with!(vm => |ctx| {
+    if !with_test_registry(&ctx, |r| r.current.as_ref().is_some_and(|current| current.opened))? {
+      return Ok(());
+    }
+    let teardown = teardown_test_fixtures(&ctx).await;
+    let _ = clear_current_test(&ctx);
+    teardown
+  })
+  .await?
 }
 
 async fn resolve_one_fixture<'js>(
@@ -645,7 +738,7 @@ pub async fn run_test(
         spec.test_idx, test_count
       )));
     }
-    set_current_test(&ctx, &route_vm, &world, Arc::clone(&bridge))?;
+    enter_test(&ctx, &route_vm, &world, Arc::clone(&bridge))?;
 
     let result = drive_current_test(&ctx, &spec, &world).await;
 
@@ -683,7 +776,7 @@ pub async fn run_script_test(
 ) -> Result<(), ScriptError> {
   let route_vm = vm.clone();
   crate::vm_with!(vm => |ctx| {
-    set_current_test(&ctx, &route_vm, &world, Arc::clone(&bridge))?;
+    enter_test(&ctx, &route_vm, &world, Arc::clone(&bridge))?;
     let result = drive_script(&ctx, &script, &world).await;
     clear_script_globals(&ctx);
     fold_pushed_annotations(&ctx);

@@ -1,6 +1,6 @@
 //! Effective per-test and per-suite browser context configuration lowering.
 
-use crate::config::{ColorSchemeSetting, ContextConfig, TestConfig, ViewportConfig};
+use crate::config::{ColorSchemeSetting, ContextConfig, StorageStateSetting, TestConfig, ViewportConfig};
 
 #[derive(Clone)]
 pub(super) struct EffectiveContextConfig {
@@ -109,6 +109,12 @@ pub(super) fn apply_spec_emulation(ctx_config: &mut ContextConfig, opts: &serde_
   if let Some(v) = opts.get("forcedColors").and_then(|v| v.as_str()) {
     ctx_config.forced_colors = Some(v.to_string());
   }
+  if let Some(v) = opts.get("contrast").and_then(|v| v.as_str()) {
+    ctx_config.contrast = Some(v.to_string());
+  }
+  if let Some(v) = opts.get("strictSelectors").and_then(serde_json::Value::as_bool) {
+    ctx_config.strict_selectors = Some(v);
+  }
 }
 
 /// The storage, permission and network keys of a spec's
@@ -117,8 +123,14 @@ pub(super) fn apply_spec_environment(ctx_config: &mut ContextConfig, opts: &serd
   if let Some(v) = opts.get("serviceWorkers").and_then(|v| v.as_str()) {
     ctx_config.service_workers = Some(v.to_string());
   }
-  if let Some(v) = opts.get("storageState").and_then(|v| v.as_str()) {
-    ctx_config.storage_state = Some(v.to_string());
+  match opts.get("storageState") {
+    Some(serde_json::Value::String(path)) => {
+      ctx_config.storage_state = Some(StorageStateSetting::Path(path.clone()));
+    },
+    Some(serde_json::Value::Object(state)) => {
+      ctx_config.storage_state = Some(StorageStateSetting::State(state.clone()));
+    },
+    _ => {},
   }
   if let Some(v) = opts.get("acceptDownloads").and_then(serde_json::Value::as_bool) {
     ctx_config.accept_downloads = v;
@@ -139,19 +151,22 @@ pub(super) fn apply_spec_environment(ctx_config: &mut ContextConfig, opts: &serd
     });
   }
   if let Some(arr) = opts.get("permissions").and_then(|v| v.as_array()) {
-    let perms: Vec<String> = arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
-    if !perms.is_empty() {
-      ctx_config.permissions = perms;
-    }
+    ctx_config.permissions = arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
   }
   if let Some(obj) = opts.get("extraHTTPHeaders").and_then(|v| v.as_object()) {
-    let headers: std::collections::BTreeMap<String, String> = obj
+    ctx_config.extra_http_headers = obj
       .iter()
       .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
       .collect();
-    if !headers.is_empty() {
-      ctx_config.extra_http_headers = headers;
+  }
+  if let Some(value) = opts.get("clientCertificates") {
+    match serde_json::from_value(value.clone()) {
+      Ok(certificates) => ctx_config.client_certificates = certificates,
+      Err(error) => tracing::warn!(target: "ferridriver::worker", %error, "test.use({{ clientCertificates }}) ignored"),
     }
+  }
+  if let Some(arr) = opts.get("caCerts").and_then(|v| v.as_array()) {
+    ctx_config.ca_certs = arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
   }
   if let Some(value) = opts.get("proxy") {
     // A proxy that does not parse must not quietly send the test's
@@ -183,15 +198,16 @@ pub(super) fn apply_spec_environment(ctx_config: &mut ContextConfig, opts: &serd
 
 pub(super) fn build_effective_context_config(
   config: &TestConfig,
-  test: &crate::model::TestCase,
+  test_use: Option<&serde_json::Value>,
 ) -> EffectiveContextConfig {
   let mut ctx_config = config.browser.use_options.clone();
   // `test.use({ device })` pre-seeds the keys a config layer's `device`
   // pre-seeds, through the same function — a spec and a config cannot
   // disagree about what a device is.
-  let spec_use = test.use_options.as_ref().map(|opts| {
+  let spec_use = test_use.map(|opts| {
     let mut expanded = opts.as_object().cloned().unwrap_or_default();
     crate::config::expand_device_keys(&mut expanded);
+    crate::config::expand_context_options(&mut expanded);
     serde_json::Value::Object(expanded)
   });
   if let Some(ref opts) = spec_use {
@@ -223,7 +239,7 @@ pub(super) fn build_effective_context_config(
     .or_else(crate::config::run_base_url);
 
   if ctx_config.storage_state.is_none() {
-    ctx_config.storage_state.clone_from(&config.storage_state);
+    ctx_config.storage_state = config.storage_state.clone().map(StorageStateSetting::Path);
   }
 
   EffectiveContextConfig {
@@ -253,7 +269,7 @@ pub(super) fn config_viewport(
 pub(super) fn build_suite_effective_context_config(config: &TestConfig) -> EffectiveContextConfig {
   let mut ctx_config = config.browser.use_options.clone();
   if ctx_config.storage_state.is_none() {
-    ctx_config.storage_state.clone_from(&config.storage_state);
+    ctx_config.storage_state = config.storage_state.clone().map(StorageStateSetting::Path);
   }
 
   EffectiveContextConfig {
@@ -307,6 +323,8 @@ pub(super) fn build_context_options(
     ColorSchemeSetting::media_override,
   );
   opts.reduced_motion = ctx_config.reduced_motion.clone().into();
+  opts.contrast = ctx_config.contrast.clone().into();
+  opts.strict_selectors = ctx_config.strict_selectors;
   opts.forced_colors = ctx_config.forced_colors.clone().into();
   opts.locale.clone_from(&ctx_config.locale);
   opts.timezone_id.clone_from(&ctx_config.timezone_id);
@@ -383,25 +401,53 @@ pub(super) fn build_context_options(
   if ctx_config.service_workers.as_deref() == Some("block") {
     opts.service_workers = Some(ferridriver::options::ServiceWorkerPolicy::Block);
   }
-  if let Some(ss_path) = ctx_config.storage_state.as_deref() {
-    opts.storage_state = Some(ferridriver::options::StorageStateInput::Path(ss_path.into()));
-  }
+  opts.storage_state = ctx_config.storage_state.as_ref().map(core_storage_state);
 
   opts
 }
 
-/// Worker-scope `request` fixture. Builds one [`HttpClient`] per worker
-/// so the underlying reqwest connection pool, TLS context, and cookie
-/// jar are reused across every test on this worker — saves the per-test
-/// `reqwest::Client::builder().build()` cost (~1-10ms each on the bench).
-///
-/// `base_url` is captured from the worker's config; per-test
-/// `use_options.base_url` overrides aren't honored at this scope. Tests
-/// that need a different base URL should construct an `HttpClient`
-/// inside the test body, or we expose a per-test override fixture
-/// later (Playwright's `request` fixture has the same worker-scoped
-/// shape — `playwright/types/test.d.ts` `APIRequestContext`).
-pub(super) fn core_http_credentials(
+/// The options and starting storage of a `request` fixture whose test runs
+/// with `effective`.
+pub(super) fn build_request_options(
+  effective: &EffectiveContextConfig,
+) -> ferridriver::error::Result<(
+  ferridriver::http_client::HttpClientOptions,
+  Option<ferridriver::options::StorageState>,
+)> {
+  let used = &effective.context;
+  let storage = used
+    .storage_state
+    .as_ref()
+    .map(|state| core_storage_state(state).load())
+    .transpose()?;
+  let options = ferridriver::http_client::HttpClientOptions {
+    base_url: effective.request_base_url.clone(),
+    extra_http_headers: used
+      .extra_http_headers
+      .iter()
+      .map(|(name, value)| (name.clone(), value.clone()))
+      .collect(),
+    http_credentials: core_http_credentials(&used.http_credentials),
+    user_agent: used.user_agent.clone(),
+    proxy: used.proxy.as_ref().map(crate::config::ProxyConfig::to_engine),
+    ignore_https_errors: used.ignore_https_errors,
+    client_certificates: used.client_certificates.clone(),
+    ca_certs: used.ca_certs.clone(),
+    ..Default::default()
+  };
+  Ok((options, storage))
+}
+
+fn core_storage_state(state: &StorageStateSetting) -> ferridriver::options::StorageStateInput {
+  match state {
+    StorageStateSetting::Path(path) => ferridriver::options::StorageStateInput::Path(path.into()),
+    StorageStateSetting::State(state) => {
+      ferridriver::options::StorageStateInput::Inline(serde_json::Value::Object(state.clone()))
+    },
+  }
+}
+
+fn core_http_credentials(
   configured: &[crate::config::HttpCredentialsConfig],
 ) -> Vec<ferridriver::options::HttpCredentials> {
   configured

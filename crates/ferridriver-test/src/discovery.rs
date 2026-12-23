@@ -156,6 +156,7 @@ pub fn collect_rust_tests(config: &TestConfig) -> TestPlan {
 
     let test_fn_ptr = reg.test_fn;
     let test_case: TestCase = TestCase {
+      option_fixtures: None,
       metadata: None,
       id: TestId {
         root_path: None,
@@ -553,6 +554,7 @@ mod tests {
 
   fn dummy_test(name: &str, annotations: Vec<TestAnnotation>) -> TestCase {
     TestCase {
+      option_fixtures: None,
       metadata: None,
       id: TestId {
         root_path: None,

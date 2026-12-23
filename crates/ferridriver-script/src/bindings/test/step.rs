@@ -637,6 +637,54 @@ pub(super) fn parse_attach_args<'js>(
   ))
 }
 
+/// Put the live objects `world` holds on a fixtures object.
+fn install_handles<'js>(
+  ctx: &Ctx<'js>,
+  obj: &Object<'js>,
+  vm: &ferrijs::VmHandle,
+  world: &TestWorldData,
+) -> Result<(), ScriptError> {
+  if let Some(page) = &world.page {
+    install_page_on(ctx, obj, Arc::clone(page), vm.clone()).map_err(se)?;
+  }
+  if let Some(c) = &world.context {
+    install_browser_context_on(ctx, obj, Arc::clone(c)).map_err(se)?;
+  }
+  if let Some(r) = &world.request {
+    install_request_on(ctx, obj, Arc::clone(r)).map_err(se)?;
+  }
+  if let Some(b) = &world.browser {
+    install_browser_on(ctx, obj, Arc::clone(b)).map_err(se)?;
+  }
+  Ok(())
+}
+
+/// Make `world` the VM's current test, or, where [`open_test`] already
+/// did, give that test the objects made since.
+///
+/// [`open_test`]: super::open_test
+pub(crate) fn enter_test(
+  ctx: &Ctx<'_>,
+  vm: &ferrijs::VmHandle,
+  world: &TestWorldData,
+  bridge: Arc<dyn TestHostBridge>,
+) -> Result<(), ScriptError> {
+  let opened = with_test_registry(ctx, |r| {
+    r.current.as_mut().filter(|current| current.opened).map(|current| {
+      current.opened = false;
+      current.bridge = Arc::clone(&bridge);
+      current.world.clone()
+    })
+  })?;
+  match opened {
+    Some(obj) => {
+      crate::bindings::expect::set_expect_bridge(ctx, Some(bridge));
+      install_handles(ctx, &obj.restore(ctx).map_err(se)?, vm, world)
+    },
+    None => set_current_test(ctx, vm, world, bridge),
+  }
+}
+
 /// Build the per-test fixtures object (`{ page, context, request,
 /// browser, browserName, headless, isMobile, hasTouch, testInfo, ...
 /// custom }`) and register it as the VM's current test.
@@ -655,18 +703,8 @@ pub(crate) fn set_current_test(
   obj.set("isMobile", world.is_mobile).map_err(se)?;
   obj.set("hasTouch", world.has_touch).map_err(se)?;
   obj.set("baseURL", world.base_url.as_deref()).map_err(se)?;
-  if let Some(page) = &world.page {
-    install_page_on(ctx, &obj, Arc::clone(page), vm.clone()).map_err(se)?;
-  }
-  if let Some(c) = &world.context {
-    install_browser_context_on(ctx, &obj, Arc::clone(c)).map_err(se)?;
-  }
-  if let Some(r) = &world.request {
-    install_request_on(ctx, &obj, Arc::clone(r)).map_err(se)?;
-  }
-  if let Some(b) = &world.browser {
-    install_browser_on(ctx, &obj, Arc::clone(b)).map_err(se)?;
-  }
+  super::options::set_use_options(ctx, &obj, &world.use_options)?;
+  install_handles(ctx, &obj, vm, world)?;
   let info_obj = build_test_info(ctx, &world.info)?;
   info_obj.set("locks", world.locks.as_slice()).map_err(se)?;
   obj.set("testInfo", info_obj.clone()).map_err(se)?;
@@ -684,6 +722,8 @@ pub(crate) fn set_current_test(
       test_info: info_saved,
       bridge,
       pending: Vec::new(),
+      resolved: Vec::new(),
+      opened: false,
       annotations: None,
       abort_tx,
     });

@@ -6,7 +6,7 @@ use std::time::Duration;
 use rustc_hash::FxHashMap;
 use tokio::sync::Mutex;
 
-use super::context_config::{EffectiveContextConfig, build_context_options};
+use super::context_config::{EffectiveContextConfig, build_context_options, build_request_options};
 use crate::fixture::{FixtureDef, FixturePool, FixtureScope};
 
 async fn resolve_base_url_fixture(pool: &FixturePool) -> ferridriver::error::Result<Option<String>> {
@@ -29,7 +29,7 @@ enum TestBrowserState {
 
 pub(super) struct TestBrowserResources {
   handle: Arc<crate::runner::BrowserHandle>,
-  effective: EffectiveContextConfig,
+  effective: std::sync::RwLock<EffectiveContextConfig>,
   /// Optional override resolved lazily from a user-defined `#[fixture]` named
   /// `base_url` returning `String`.
   base_url_override: std::sync::RwLock<Option<String>>,
@@ -123,7 +123,7 @@ impl TestBrowserResources {
   ) -> Self {
     Self {
       handle,
-      effective,
+      effective: std::sync::RwLock::new(effective),
       base_url_override: std::sync::RwLock::new(None),
       output_dir,
       state: Mutex::new(TestBrowserState::Empty),
@@ -155,8 +155,20 @@ impl TestBrowserResources {
       .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(url);
   }
 
+  /// Make this test's context from `effective` instead.
+  pub(super) fn set_effective_config(&self, effective: EffectiveContextConfig) {
+    *self
+      .effective
+      .write()
+      .unwrap_or_else(std::sync::PoisonError::into_inner) = effective;
+  }
+
   fn effective_config(&self) -> EffectiveContextConfig {
-    let mut effective = self.effective.clone();
+    let mut effective = self
+      .effective
+      .read()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .clone();
     if let Some(url) = self
       .base_url_override
       .read()
@@ -207,10 +219,11 @@ impl TestBrowserResources {
     // Playwright applies `use: { actionTimeout, navigationTimeout }` to
     // the context after creating it; neither is a `newContext` option
     // there or here.
-    if let Some(ms) = self.effective.context.action_timeout {
+    let effective = self.effective_config();
+    if let Some(ms) = effective.context.action_timeout {
       ctx.set_default_timeout(ms);
     }
-    if let Some(ms) = self.effective.context.navigation_timeout {
+    if let Some(ms) = effective.context.navigation_timeout {
       ctx.set_default_navigation_timeout(ms);
     }
     if let Some(mocks) = &self.mocks {
@@ -615,41 +628,29 @@ fn build_browser_fixture_defs(
     },
   );
 
+  defs.insert("request".into(), build_request_def(resources, scope));
+
   defs
 }
 
-pub(super) fn build_request_def(
-  base_url: Option<String>,
-  http_credentials: Vec<ferridriver::options::HttpCredentials>,
-  proxy: Option<ferridriver::options::ProxyConfig>,
-  ignore_https_errors: bool,
-  client_certificates: Vec<ferridriver::options::ClientCertificate>,
-  ca_certs: Vec<String>,
-) -> FixtureDef {
+/// `request` is a client per test, as Playwright's fixture is an
+/// `APIRequestContext` per test: one shared across the worker would carry
+/// each test's cookies into the next. It takes the options the test's
+/// context takes, and starts no browser.
+fn build_request_def(resources: &Arc<TestBrowserResources>, scope: FixtureScope) -> FixtureDef {
+  let resources = Arc::clone(resources);
   FixtureDef {
     name: "request".into(),
-    scope: FixtureScope::Test,
+    scope,
     dependencies: vec![],
     setup: Arc::new(move |pool| {
-      let base_url = base_url.clone();
-      let http_credentials = http_credentials.clone();
-      let proxy = proxy.clone();
-      let client_certificates = client_certificates.clone();
-      let ca_certs = ca_certs.clone();
+      let resources = Arc::clone(&resources);
       Box::pin(async move {
-        let resolved_base_url = resolve_base_url_fixture(&pool).await?.or(base_url);
-        let client = ferridriver::http_client::HttpClient::try_new(
-          ferridriver::http_client::HttpClientOptions {
-            base_url: resolved_base_url,
-            http_credentials,
-            proxy,
-            ignore_https_errors,
-            client_certificates,
-            ca_certs,
-            ..Default::default()
-          },
-          None,
-        )?;
+        if let Some(url) = resolve_base_url_fixture(&pool).await? {
+          resources.set_base_url_override(url);
+        }
+        let (options, storage) = build_request_options(&resources.effective_config())?;
+        let client = ferridriver::http_client::HttpClient::try_new(options, storage)?;
         Ok(Arc::new(client) as Arc<dyn std::any::Any + Send + Sync>)
       })
     }),

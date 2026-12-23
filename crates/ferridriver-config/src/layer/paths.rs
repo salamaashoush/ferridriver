@@ -100,6 +100,7 @@ fn hoist_use(map: &mut Map<String, Value>) {
 fn expand_device(block: Option<&mut Value>) {
   if let Some(block) = block.and_then(Value::as_object_mut) {
     crate::test::expand_device_keys(block);
+    crate::test::expand_context_options(block);
   }
 }
 

@@ -230,6 +230,21 @@ pub fn expand_device_keys(block: &mut serde_json::Map<String, serde_json::Value>
   }
 }
 
+/// Pre-seed a `use` block from its `contextOptions`: each key means what
+/// it means in `use` itself, which wins where it says the same thing.
+pub fn expand_context_options(block: &mut serde_json::Map<String, serde_json::Value>) {
+  let Some(options) = block
+    .get("contextOptions")
+    .and_then(serde_json::Value::as_object)
+    .cloned()
+  else {
+    return;
+  };
+  for (key, value) in options {
+    block.entry(key).or_insert(value);
+  }
+}
+
 #[expect(
   clippy::struct_excessive_bools,
   reason = "each bool is an independent key of Playwright's `use` options; enums would change the wire format"
@@ -306,9 +321,16 @@ pub struct ContextConfig {
   pub cpu_throttling: Option<f64>,
   pub proxy: Option<ProxyConfig>,
   pub service_workers: Option<String>,
-  pub storage_state: Option<String>,
+  pub storage_state: Option<StorageStateSetting>,
   pub reduced_motion: Option<String>,
   pub forced_colors: Option<String>,
+  pub contrast: Option<String>,
+  /// Selector-taking page methods throw when a selector matches more than
+  /// one element.
+  pub strict_selectors: Option<bool>,
+  /// What `contextOptions` was written as. Its keys take effect by
+  /// [`expand_context_options`]; this is what a test reads back.
+  pub context_options: serde_json::Map<String, serde_json::Value>,
   /// Attribute `getByTestId` reads. Playwright's `use.testIdAttribute`;
   /// a comma-separated list matches any of the named attributes.
   /// `None` = `data-testid`.
@@ -377,9 +399,13 @@ struct ContextConfigSerde {
   cpu_throttling: Option<f64>,
   proxy: Option<ProxyConfig>,
   service_workers: Option<String>,
-  storage_state: Option<String>,
+  storage_state: Option<StorageStateSetting>,
   reduced_motion: Option<String>,
   forced_colors: Option<String>,
+  contrast: Option<String>,
+  strict_selectors: Option<bool>,
+  #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+  context_options: serde_json::Map<String, serde_json::Value>,
   test_id_attribute: Option<String>,
   #[serde(flatten)]
   extra: BTreeMap<String, serde_json::Value>,
@@ -432,6 +458,9 @@ impl From<&ContextConfig> for ContextConfigSerde {
       storage_state: cfg.storage_state.clone(),
       reduced_motion: cfg.reduced_motion.clone(),
       forced_colors: cfg.forced_colors.clone(),
+      contrast: cfg.contrast.clone(),
+      strict_selectors: cfg.strict_selectors,
+      context_options: cfg.context_options.clone(),
       test_id_attribute: cfg.test_id_attribute.clone(),
       extra: cfg.extra.clone(),
     }
@@ -488,6 +517,9 @@ impl<'de> Deserialize<'de> for ContextConfig {
       storage_state: raw.storage_state,
       reduced_motion: raw.reduced_motion,
       forced_colors: raw.forced_colors,
+      contrast: raw.contrast,
+      strict_selectors: raw.strict_selectors,
+      context_options: raw.context_options,
       test_id_attribute: raw.test_id_attribute,
       extra: raw.extra,
     })
@@ -498,6 +530,18 @@ impl Serialize for ContextConfig {
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
     ContextConfigSerde::from(self).serialize(serializer)
   }
+}
+
+/// `storageState: string | { cookies, origins }`: a file written by
+/// `context.storageState({ path })`, or the state itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+  untagged,
+  expecting = "expected a path or a storage state with `cookies` and `origins`"
+)]
+pub enum StorageStateSetting {
+  Path(String),
+  State(serde_json::Map<String, serde_json::Value>),
 }
 
 /// A written `use.colorScheme`. `null` asks for no emulation, so the page
@@ -724,6 +768,9 @@ impl Default for ContextConfig {
       storage_state: None,
       reduced_motion: None,
       forced_colors: None,
+      contrast: None,
+      strict_selectors: None,
+      context_options: serde_json::Map::new(),
       extra: BTreeMap::new(),
     }
   }

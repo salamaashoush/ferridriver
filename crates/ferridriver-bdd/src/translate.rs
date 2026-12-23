@@ -487,6 +487,7 @@ fn translate_scenario(scenario: ScenarioExecution, registry: Arc<StepRegistry>, 
   });
 
   TestCase {
+    option_fixtures: None,
     id,
     test_fn,
     fixture_requests: vec![

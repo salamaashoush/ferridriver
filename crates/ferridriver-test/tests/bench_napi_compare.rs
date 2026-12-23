@@ -51,6 +51,7 @@ fn fail<T: std::fmt::Display>(msg: T) -> TestFailure {
 
 fn make_nav_test(i: usize) -> TestCase {
   TestCase {
+    option_fixtures: None,
     metadata: None,
     id: TestId {
       root_path: None,
@@ -85,6 +86,7 @@ fn make_nav_test(i: usize) -> TestCase {
 
 fn make_click_test(i: usize) -> TestCase {
   TestCase {
+    option_fixtures: None,
     metadata: None,
     id: TestId {
       root_path: None,
@@ -134,6 +136,7 @@ fn make_click_test(i: usize) -> TestCase {
 
 fn make_eval_test(i: usize) -> TestCase {
   TestCase {
+    option_fixtures: None,
     metadata: None,
     id: TestId {
       root_path: None,

@@ -87,6 +87,7 @@ mod tests {
 
   fn case(file: &str, suite: &str, name: &str) -> TestCase {
     TestCase {
+      option_fixtures: None,
       id: TestId {
         file: file.into(),
         suite: Some(format!("{file}::{suite}")),

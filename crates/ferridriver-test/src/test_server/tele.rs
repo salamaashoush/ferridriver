@@ -570,6 +570,7 @@ mod tests {
       mode: crate::model::SuiteMode::Parallel,
     };
     suite.tests.push(crate::model::TestCase {
+      option_fixtures: None,
       metadata: None,
       id: test_id(),
       test_fn: std::sync::Arc::new(|_| Box::pin(async { Ok(()) })),

@@ -2106,6 +2106,7 @@ fn build_js_test_case(
   });
 
   TestCase {
+    option_fixtures: None,
     metadata,
     id,
     test_fn,

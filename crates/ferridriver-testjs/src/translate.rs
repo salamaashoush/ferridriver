@@ -424,6 +424,7 @@ async fn build_world_data(
   pool: &ferridriver_test::FixturePool,
   test_info: &Arc<TestInfo>,
   p: &TestFnParams,
+  requests: &[String],
 ) -> Result<TestWorldData, TestFailure> {
   // Playwright's `use` precedence, resolved here rather than at
   // translation time: the worker's config snapshot is the project's
@@ -449,7 +450,7 @@ async fn build_world_data(
     base_url: p.base_url.as_deref(),
     use_options,
   });
-  for name in &p.requests {
+  for name in requests {
     match name.as_str() {
       "page" => {
         world.page = Some(
@@ -511,8 +512,124 @@ impl Drop for PoisonUnlessClean {
   }
 }
 
-fn make_test_fn(p: TestFnParams) -> TestFn {
-  let p = Arc::new(p);
+/// What a test's `test.extend` chain does to the built-in options.
+struct OverriddenOptions {
+  fixtures: ferridriver_script::OptionFixtures,
+  /// One of them, or a fixture it depends on, uses `browser`.
+  needs_browser: bool,
+}
+
+fn overridden_options(
+  collected: &CollectedTests,
+  fixture_set: usize,
+  spec_use: &serde_json::Value,
+) -> Option<OverriddenOptions> {
+  let slots = collected.fixture_slots(fixture_set);
+  let names: Vec<String> = ferridriver_script::CONTEXT_OPTIONS
+    .iter()
+    .filter(|option| slots.iter().any(|slot| slot.name == **option))
+    .map(|option| (*option).to_string())
+    .collect();
+  if names.is_empty() {
+    return None;
+  }
+  // A chain that does not resolve fails when it is set up, with its reason.
+  let order = ferridriver_test::fixture_graph::dependency_order(&slots, &names, &|_| true).unwrap_or_default();
+  Some(OverriddenOptions {
+    needs_browser: order
+      .iter()
+      .any(|&pos| slots[pos].deps.iter().any(|dep| dep == "browser")),
+    fixtures: ferridriver_script::OptionFixtures {
+      fixture_set,
+      used: names
+        .iter()
+        .filter(|name| spec_use.get(name).is_some())
+        .cloned()
+        .collect(),
+      names,
+    },
+  })
+}
+
+/// Set up the option fixtures in the worker's VM, under the test's own
+/// deadline and console, and leave the test open for its body.
+fn make_options_fn(p: Arc<TestFnParams>, overridden: OverriddenOptions) -> ferridriver_test::model::OptionsFn {
+  let overridden = Arc::new(overridden);
+  Arc::new(move |pool| {
+    let p = Arc::clone(&p);
+    let overridden = Arc::clone(&overridden);
+    Box::pin(async move {
+      let test_info: Arc<TestInfo> = pool
+        .get("test_info")
+        .await
+        .map_err(|e| TestFailure::wrap("fixture 'test_info' failed", &e))?;
+      let session = p
+        .sessions
+        .get(test_info.worker_index, &pool)
+        .await
+        .map_err(|e| TestFailure::msg(format!("test session load failed: {e}")))?;
+      let modifiers = pool
+        .get("__test_modifiers")
+        .await
+        .map_err(|e| TestFailure::wrap("fixture '__test_modifiers' failed", &e))?;
+      let requests: &[String] = if overridden.needs_browser {
+        &["browser".to_string()]
+      } else {
+        &[]
+      };
+      let world = build_world_data(&pool, &test_info, &p, requests).await?;
+      let source_map = Arc::new(ferridriver_script::BundleSourceMap::new(
+        Arc::clone(&p.bundle),
+        Arc::clone(&p.cwd),
+      ));
+      let bridge = Arc::new(InfoBridge::new(
+        Arc::clone(&test_info),
+        modifiers,
+        Arc::new(session.session().deadline()),
+        Arc::clone(&source_map) as _,
+        Arc::clone(&p.cwd),
+        test_info.timeout,
+        p.static_annotations.to_vec(),
+      ));
+      let vm = session.vm_handle();
+      pool.register_teardown(
+        "__option_fixtures",
+        Arc::new(()) as _,
+        Arc::new(move |_| {
+          let vm = vm.clone();
+          Box::pin(async move {
+            ferridriver_script::close_test(&vm)
+              .await
+              .map_err(|e| ferridriver::FerriError::backend(e.message))
+          })
+        }),
+      );
+      let console = session.capture_console(Arc::clone(&test_info));
+      session.session().arm_deadline(test_info.timeout);
+      let mut halt = PoisonUnlessClean {
+        sessions: Arc::clone(&p.sessions),
+        worker_index: test_info.worker_index,
+        clean: false,
+      };
+      let values = ferridriver_script::open_test(
+        &session.vm_handle(),
+        overridden.fixtures.clone(),
+        p.file.to_string(),
+        world,
+        Arc::clone(&bridge) as _,
+      )
+      .await;
+      halt.clean = !session.session().deadline().force_halted();
+      session.session().disarm_deadline();
+      drop(halt);
+      drop(console);
+      bridge.flush().await;
+      values.map_err(|e| script_failure(&p.bundle, &source_map, &e, bridge.take_failure_context()))
+    })
+  })
+}
+
+fn make_test_fn(p: Arc<TestFnParams>) -> TestFn {
   Arc::new(move |pool| {
     let p = Arc::clone(&p);
     Box::pin(async move {
@@ -532,7 +649,7 @@ fn make_test_fn(p: TestFnParams) -> TestFn {
         .await
         .map_err(|e| TestFailure::wrap("fixture \'__test_modifiers\' failed", &e))?;
 
-      let world = build_world_data(&pool, &test_info, &p).await?;
+      let world = build_world_data(&pool, &test_info, &p, &p.requests).await?;
 
       let base_timeout = test_info.timeout;
       let source_map = Arc::new(ferridriver_script::BundleSourceMap::new(
@@ -721,6 +838,10 @@ fn resolve_meta(cx: &PlanCx<'_>, chain: &SuiteChain, fscope: &FileScope, test_id
   if let Some(sb) = &chain.use_options {
     merge_bag(&mut use_bag, sb);
   }
+  if let Some(bag) = use_bag.as_mut().and_then(serde_json::Value::as_object_mut) {
+    ferridriver_test::config::expand_device_keys(bag);
+    ferridriver_test::config::expand_context_options(bag);
+  }
 
   TestMeta {
     annotations,
@@ -812,7 +933,7 @@ fn lower_test(
     })
     .collect();
 
-  let test_fn = make_test_fn(TestFnParams {
+  let params = Arc::new(TestFnParams {
     body: TestBody::Registered {
       test_idx,
       modifiers,
@@ -835,11 +956,14 @@ fn lower_test(
     expected_status: meta.expected_status,
     requests: requests.clone(),
   });
+  let option_fixtures = overridden_options(collected, test.fixture_set, &params.spec_use)
+    .map(|overridden| make_options_fn(Arc::clone(&params), overridden));
 
   Ok(TestCase {
+    option_fixtures,
     metadata: None,
     id,
-    test_fn,
+    test_fn: make_test_fn(params),
     fixture_requests: requests,
     annotations: meta.annotations,
     timeout: meta.timeout_ms.map(Duration::from_millis),
@@ -891,7 +1015,7 @@ fn lower_script(cx: &PlanCx<'_>, script: &crate::ScriptSource, builder: &mut Tes
     })
     .collect();
   let requests: Vec<String> = DEFAULT_REQUESTS.iter().map(|s| (*s).to_string()).collect();
-  let test_fn = make_test_fn(TestFnParams {
+  let test_fn = make_test_fn(Arc::new(TestFnParams {
     body: TestBody::Script,
     sessions: Arc::clone(&cx.sessions),
     bundle: Arc::clone(&script.bundle),
@@ -908,8 +1032,9 @@ fn lower_script(cx: &PlanCx<'_>, script: &crate::ScriptSource, builder: &mut Tes
     base_url: cx.config.base_url.clone(),
     expected_status: ExpectedStatus::Pass,
     requests: requests.clone(),
-  });
+  }));
   TestCase {
+    option_fixtures: None,
     metadata: None,
     id,
     test_fn,

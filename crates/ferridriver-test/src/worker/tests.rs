@@ -360,6 +360,7 @@ fn hot_dispatch_case(
 
   let calls = Arc::clone(body_calls);
   crate::model::TestCase {
+    option_fixtures: None,
     id: crate::model::TestId {
       root_path: None,
       repeat_each_index: 0,

@@ -751,6 +751,27 @@ fn api_request<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
   Ok(rquickjs::Class::instance(ctx.clone(), super::HttpClientJs::new(std::sync::Arc::new(client)))?.into_value())
 }
 
+/// Playwright's `playwright` fixture: the library itself.
+pub(crate) fn playwright_library<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
+  let library = Object::new(ctx.clone())?;
+  for name in [
+    "chromium",
+    "firefox",
+    "webkit",
+    "safari",
+    "ladybird",
+    "lightpanda",
+    "_android",
+  ] {
+    library.set(name, global(ctx, name)?)?;
+  }
+  library.set("devices", devices_object(ctx)?)?;
+  library.set("selectors", fd_prop(ctx, "selectors")?)?;
+  library.set("request", api_request(ctx)?)?;
+  library.set("errors", ctx.eval::<Value<'_>, _>(ERRORS)?)?;
+  Ok(library)
+}
+
 /// The module object IS the `test` function, carrying every named export
 /// as a property — Playwright's `module.exports = Object.assign(test,
 /// exports)` — so `import test, { expect } from …`,

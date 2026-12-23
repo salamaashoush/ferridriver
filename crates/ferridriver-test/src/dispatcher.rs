@@ -609,6 +609,7 @@ mod tests {
 
   fn case(name: &str) -> TestCase {
     TestCase {
+      option_fixtures: None,
       id: TestId {
         file: "a.spec.ts".into(),
         name: name.into(),

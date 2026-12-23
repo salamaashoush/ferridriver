@@ -9,6 +9,7 @@ use ferridriver_test::runner::TestRunner;
 
 fn make_test(i: usize) -> TestCase {
   TestCase {
+    option_fixtures: None,
     metadata: None,
     id: TestId {
       root_path: None,

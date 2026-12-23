@@ -2517,6 +2517,7 @@ mod tests {
     use ferridriver_test::model::{ExpectedStatus, Hooks, SuiteMode, TestCase, TestId, TestPlan, TestSuite};
 
     let mk_case = |name: &str| TestCase {
+      option_fixtures: None,
       id: TestId {
         root_path: None,
         repeat_each_index: 0,
@@ -2698,6 +2699,7 @@ mod tests {
     for name in ["test-a", "test-b"] {
       let assignment = ferridriver_test::dispatcher::TestAssignment {
         test: TestCase {
+          option_fixtures: None,
           id: TestId {
             root_path: None,
             repeat_each_index: 0,

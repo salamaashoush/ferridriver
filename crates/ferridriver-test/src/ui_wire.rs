@@ -840,6 +840,7 @@ mod tests {
         serial_scope: None,
         hooks: Hooks::default(),
         tests: vec![TestCase {
+          option_fixtures: None,
           id: TestId {
             repeat_each_index: 0,
             file: "tests/auth.spec.ts".into(),

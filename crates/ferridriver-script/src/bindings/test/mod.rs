@@ -15,6 +15,7 @@
 
 mod builders;
 mod collect;
+mod options;
 mod registry;
 mod runner;
 mod step;
@@ -31,10 +32,13 @@ pub use collect::{
   CollectedFileAnnotation, CollectedFileConfigure, CollectedFileUse, CollectedFixture, CollectedModifier,
   CollectedSuite, CollectedTest, CollectedTestHook, CollectedTests, collect_tests,
 };
+pub use options::CONTEXT_OPTIONS;
 pub use registry::{CollectedAnnotation, CollectedSuiteMode, TEST_SKIP_SENTINEL, base_is_sealed, seal_base_fixtures};
 pub(crate) use registry::{TestRegistry, current_bridge, destructured_keys, fixture_set_of, with_test_registry};
+pub use runner::{
+  OptionFixtures, close_test, open_test, run_script_test, run_standalone_hook, run_test, teardown_worker_fixtures,
+};
 pub(crate) use runner::{resolve_custom_fixtures, teardown_test_fixtures};
-pub use runner::{run_script_test, run_standalone_hook, run_test, teardown_worker_fixtures};
 pub(crate) use step::{
   clear_current_test, current_world_object, fixture_set_table, fixture_table, registration_count, registrations_since,
   registry_marks, set_current_test,

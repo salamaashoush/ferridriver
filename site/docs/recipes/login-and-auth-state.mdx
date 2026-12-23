@@ -105,6 +105,32 @@ test('opens dashboard already signed in', async ({ page }) => {
 </Tab>
 </Tabs>
 
+## One login per worker
+
+Tests that change data on the server need an account each. Give every worker its own: a worker fixture signs in once, and `storageState` starts each of that worker's tests from it.
+
+```ts title="tests/fixtures.ts"
+import { test as base } from '@ferridriver/test';
+
+export const test = base.extend<{}, { workerStorageState: any }>({
+  storageState: ({ workerStorageState }, use) => use(workerStorageState),
+
+  workerStorageState: [async ({ browser }, use, workerInfo) => {
+    const page = await browser.newPage();
+    await page.goto('https://app.example.com/login');
+    await page.getByLabel('Email').fill(`user${workerInfo.parallelIndex}@example.com`);
+    await page.getByLabel('Password').fill(process.env.APP_PASSWORD!);
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await page.waitForURL('**/dashboard');
+    const state = await page.context().storageState();
+    await page.close();
+    await use(state);
+  }, { scope: 'worker' }],
+});
+```
+
+A test that must start signed out says `test.use({ storageState: { cookies: [], origins: [] } })`.
+
 ## Multiple roles
 
 Store one state file per role (for example `.auth/admin.json` and `.auth/editor.json`) and assign each to a project under `[test.projects.use]`:

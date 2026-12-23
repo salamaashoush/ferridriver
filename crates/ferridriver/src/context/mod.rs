@@ -1258,7 +1258,7 @@ impl ContextRef {
     if !should_hydrate {
       return Ok(());
     }
-    Box::pin(self.restore_storage_state(&storage_state_value(storage)?, false)).await
+    Box::pin(self.restore_storage_state(&storage.value()?, false)).await
   }
 
   /// Whether a path on this machine names the same file to the
@@ -1297,7 +1297,7 @@ impl ContextRef {
     let Some(storage) = opts.storage_state.as_ref() else {
       return Ok(());
     };
-    let credentials = state_credentials(&storage_state_value(storage)?)?;
+    let credentials = state_credentials(&storage.value()?)?;
     if credentials.is_empty() {
       return Ok(());
     }
@@ -1731,4 +1731,4 @@ mod storage;
 
 pub(crate) use popups::spawn_popup_pump;
 use popups::{PageRegistries, effective_viewport, start_video_recording};
-use storage::{state_credentials, storage_state_value};
+use storage::state_credentials;
