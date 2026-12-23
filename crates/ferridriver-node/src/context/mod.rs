@@ -65,8 +65,8 @@ impl BrowserContext {
 crate::macros::napi_event_emitter!(
   target: BrowserContext,
   arg: ContextEventArg,
-  ts_on: "event: 'page' | 'weberror' | 'download' | 'frameattached' | 'framedetached' | 'framenavigated' | 'pageclose' | 'pageload' | 'dialog' | 'dialogclosed' | 'console' | 'request' | 'response' | 'requestfinished' | 'requestfailed' | 'close', listener: (arg: WebError | Download | Frame | Page | Dialog | ConsoleMessage | Request | Response | BrowserContext) => void",
-  ts_off: "event: 'page' | 'weberror' | 'download' | 'frameattached' | 'framedetached' | 'framenavigated' | 'pageclose' | 'pageload' | 'dialog' | 'dialogclosed' | 'console' | 'request' | 'response' | 'requestfinished' | 'requestfailed' | 'close', listener?: (arg: WebError | Download | Frame | Page | Dialog | ConsoleMessage | Request | Response | BrowserContext) => void",
+  ts_on: "event: 'page' | 'weberror' | 'download' | 'frameattached' | 'framedetached' | 'framenavigated' | 'pageclose' | 'pageload' | 'dialog' | 'dialogclosed' | 'console' | 'request' | 'response' | 'requestfinished' | 'requestfailed' | 'serviceworker' | 'close', listener: (arg: WebError | Download | Frame | Page | Dialog | ConsoleMessage | Request | Response | Worker | BrowserContext) => void",
+  ts_off: "event: 'page' | 'weberror' | 'download' | 'frameattached' | 'framedetached' | 'framenavigated' | 'pageclose' | 'pageload' | 'dialog' | 'dialogclosed' | 'console' | 'request' | 'response' | 'requestfinished' | 'requestfailed' | 'serviceworker' | 'close', listener?: (arg: WebError | Download | Frame | Page | Dialog | ConsoleMessage | Request | Response | Worker | BrowserContext) => void",
   full
 );
 
@@ -294,6 +294,14 @@ impl BrowserContext {
   #[napi(js_name = "setExtraHTTPHeaders")]
   pub async fn set_extra_http_headers(&self, headers: crate::types::HashMap<String, String>) -> Result<()> {
     self.inner.set_extra_http_headers(&headers).await.into_napi()
+  }
+
+  /// Playwright: `browserContext.serviceWorkers(): Worker[]`. Chromium
+  /// only; empty elsewhere.
+  #[napi(ts_return_type = "Worker[]")]
+  pub fn service_workers(&self) -> Vec<crate::identity::WorkerObject> {
+    let workers = self.inner.service_workers();
+    workers.into_iter().map(crate::identity::WorkerObject).collect()
   }
 
   /// Playwright: `browserContext.setUserAgent(userAgent: string)`.
@@ -547,8 +555,8 @@ impl BrowserContext {
   /// `browserContext.waitForEvent(event, options?)`; resolves with the
   /// matching live class instance.
   #[napi(
-    ts_args_type = "event: 'page' | 'weberror' | 'download' | 'frameattached' | 'framedetached' | 'framenavigated' | 'pageclose' | 'pageload' | 'dialog' | 'dialogclosed' | 'console' | 'request' | 'response' | 'requestfinished' | 'requestfailed' | 'close', timeoutMs?: number",
-    ts_return_type = "Promise<WebError | Download | Frame | Page | Dialog | ConsoleMessage | Request | Response | BrowserContext>"
+    ts_args_type = "event: 'page' | 'weberror' | 'download' | 'frameattached' | 'framedetached' | 'framenavigated' | 'pageclose' | 'pageload' | 'dialog' | 'dialogclosed' | 'console' | 'request' | 'response' | 'requestfinished' | 'requestfailed' | 'serviceworker' | 'close', timeoutMs?: number",
+    ts_return_type = "Promise<WebError | Download | Frame | Page | Dialog | ConsoleMessage | Request | Response | Worker | BrowserContext>"
   )]
   pub fn wait_for_event(
     &self,

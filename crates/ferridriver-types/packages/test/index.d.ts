@@ -2820,6 +2820,8 @@ export interface BrowserContextEventMap {
   requestfailed: Request;
   requestfinished: Request;
   response: Response;
+  /** Chromium only. */
+  serviceworker: Worker;
   weberror: WebError;
 }
 
@@ -2839,6 +2841,7 @@ export type BrowserContextEvent =
   | 'requestfailed'
   | 'requestfinished'
   | 'response'
+  | 'serviceworker'
   | 'weberror';
 
 export type PageEvent =
@@ -3484,6 +3487,8 @@ export interface BrowserContext {
   setOffline(offline: boolean): Promise<void>;
   /** For the pages open now and the ones opened later. */
   setUserAgent(userAgent: string): Promise<void>;
+  /** The service workers running in the context. Chromium only; empty elsewhere. */
+  serviceWorkers(): Worker[];
   /** ferridriver extension, Chromium only: throttle every page; `null` lifts it. */
   setNetworkConditions(conditions: NetworkPreset | NetworkConditions | null): Promise<void>;
   /** ferridriver extension, Chromium only: slow the CPU by `rate` (4 is four times slower); `null` lifts it. */

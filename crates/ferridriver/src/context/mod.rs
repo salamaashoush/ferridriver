@@ -887,6 +887,16 @@ impl ContextRef {
       .collect()
   }
 
+  /// Playwright: `browserContext.serviceWorkers(): Worker[]`
+  /// (`packages/playwright-core/src/client/browserContext.ts`): those
+  /// running now. Chromium only; empty elsewhere.
+  #[must_use]
+  pub fn service_workers(&self) -> Vec<crate::worker::Worker> {
+    self
+      .page_registry()
+      .map_or_default(|registry| registry.service_workers.running(&self.key.to_composite()))
+  }
+
   /// [`Self::pages`] after asking the browser which windows it has,
   /// which is how a classic `WebDriver` session learns of one it did not
   /// open and forgets one that closed. Every other backend is told as it

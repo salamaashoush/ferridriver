@@ -947,6 +947,24 @@ crate::bindings::macros::qjs_impl! {
     page_array(&ctx, self.inner.pages())
   }
 
+  /// Playwright: `browserContext.serviceWorkers(): Worker[]`. Chromium
+  /// only; empty elsewhere.
+  ///
+  /// # Errors
+  ///
+  /// Throws when a `Worker` instance cannot be created.
+  #[qjs(rename = "serviceWorkers")]
+  pub fn service_workers<'js>(
+    &self,
+    ctx: Ctx<'js>,
+  ) -> rquickjs::Result<Vec<Class<'js, crate::bindings::worker::WorkerJs>>> {
+    let workers = self.inner.service_workers();
+    workers
+      .into_iter()
+      .map(|worker| crate::bindings::identity::worker_object(&ctx, worker))
+      .collect()
+  }
+
   /// Playwright: `browserContext.backgroundPages(): Page[]`, which is
   /// always empty: they went with Manifest V2 extensions.
   ///

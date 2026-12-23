@@ -73,7 +73,14 @@ pub struct CdpWorker {
   /// bootstrapped) so subsequent evaluations run via `Runtime.callFunctionOn`
   /// without re-shipping the utility script.
   global_object_id: Arc<tokio::sync::OnceCell<String>>,
+  /// Turns true once a service worker's script has run, before which its
+  /// realm is empty. `None` for a dedicated worker.
+  loaded: Option<tokio::sync::watch::Receiver<bool>>,
 }
+
+/// How long an evaluation waits for a service worker's script. Chromium
+/// before 143 never says that it has run.
+const SCRIPT_LOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl Clone for CdpWorker {
   fn clone(&self) -> Self {
@@ -81,6 +88,7 @@ impl Clone for CdpWorker {
       transport: Arc::clone(&self.transport),
       session_id: Arc::clone(&self.session_id),
       global_object_id: Arc::clone(&self.global_object_id),
+      loaded: self.loaded.clone(),
     }
   }
 }
@@ -111,10 +119,20 @@ impl CdpWorker {
       transport,
       session_id,
       global_object_id: Arc::new(tokio::sync::OnceCell::new()),
+      loaded: None,
     }
   }
 
+  /// Evaluate only after `loaded` turns true.
+  pub(super) fn once_loaded(mut self, loaded: tokio::sync::watch::Receiver<bool>) -> Self {
+    self.loaded = Some(loaded);
+    self
+  }
+
   async fn ensure_global_object(&self) -> Result<&str> {
+    if let Some(mut loaded) = self.loaded.clone() {
+      let _ = tokio::time::timeout(SCRIPT_LOAD_WAIT, loaded.wait_for(|loaded| *loaded)).await;
+    }
     let id = self
       .global_object_id
       .get_or_try_init(|| async {

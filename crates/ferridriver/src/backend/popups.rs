@@ -30,15 +30,28 @@ pub struct PopupInfo {
   pub(crate) claim: Arc<PopupClaim>,
 }
 
-/// Registry of live popup subscriptions a backend browser pushes
-/// [`PopupInfo`] into. Shared across browser clones.
-pub(crate) type PopupTaps = Arc<std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<PopupInfo>>>>;
+/// What a browser started by itself in one of its contexts.
+pub enum Opened {
+  Popup(PopupInfo),
+  ServiceWorker {
+    worker: crate::worker::Worker,
+    browser_context_id: Option<String>,
+  },
+}
+
+/// Registry of live subscriptions a backend browser pushes what it
+/// [`Opened`] into. Shared across browser clones.
+pub(crate) type PopupTaps = Arc<std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Opened>>>>;
 
 pub(crate) fn push_popup(taps: &PopupTaps, info: PopupInfo) -> bool {
+  push_opened(taps, Opened::Popup(info))
+}
+
+pub(crate) fn push_opened(taps: &PopupTaps, opened: Opened) -> bool {
   let mut taps = taps.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
   taps.retain(|tap| !tap.is_closed());
   match taps.last() {
-    Some(tap) => tap.send(info).is_ok(),
+    Some(tap) => tap.send(opened).is_ok(),
     None => false,
   }
 }

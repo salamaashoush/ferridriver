@@ -1470,6 +1470,7 @@ impl ContextRegistries {
 #[derive(Clone, Default)]
 pub struct ContextPages {
   by_context: Arc<std::sync::Mutex<HashMap<String, Vec<AnyPage>>>>,
+  pub(crate) service_workers: ContextServiceWorkers,
 }
 
 impl ContextPages {
@@ -1496,6 +1497,45 @@ impl ContextPages {
 
   fn forget(&self, composite: &str) {
     self.lock().remove(composite);
+    self.service_workers.forget(composite);
+  }
+}
+
+/// The running service workers of each context, by composite session key.
+/// Part of [`ContextPages`], so read without the state lock.
+#[derive(Clone, Default)]
+pub(crate) struct ContextServiceWorkers {
+  by_context: Arc<std::sync::Mutex<HashMap<String, Vec<crate::worker::Worker>>>>,
+}
+
+impl ContextServiceWorkers {
+  fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<crate::worker::Worker>>> {
+    self
+      .by_context
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+  }
+
+  pub(crate) fn add(&self, composite: &str, worker: crate::worker::Worker) {
+    let mut all = self.lock();
+    let workers = all.entry(composite.to_string()).or_default();
+    workers.retain(|known| !known.is_closed());
+    workers.push(worker);
+  }
+
+  /// Those of `composite` still running, in the order they started.
+  pub(crate) fn running(&self, composite: &str) -> Vec<crate::worker::Worker> {
+    self
+      .lock()
+      .get(composite)
+      .map_or_default(|workers| workers.iter().filter(|worker| !worker.is_closed()).cloned().collect())
+  }
+
+  fn forget(&self, composite: &str) {
+    let workers = self.lock().remove(composite);
+    for worker in workers.unwrap_or_default() {
+      worker.did_close();
+    }
   }
 }
 

@@ -813,7 +813,9 @@ mod tests {
     .unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].page_guid(), "first");
-    let popup = popups.try_recv().unwrap();
+    let crate::backend::Opened::Popup(popup) = popups.try_recv().unwrap() else {
+      panic!("a window is a popup");
+    };
     assert_eq!(popup.page.backend_target_id(), "second");
     assert_eq!(popup.opener_target_id.as_deref(), Some("first"));
 

@@ -53,6 +53,7 @@ pub enum ContextEventArg {
     page: std::sync::Arc<ferridriver::Page>,
     response: ferridriver::network::Response,
   },
+  Worker(ferridriver::worker::Worker),
   Context(ferridriver::context::ContextRef),
 }
 
@@ -97,6 +98,10 @@ impl napi::bindgen_prelude::ToNapiValue for ContextEventArg {
         crate::network::Response::to_napi_value(env, crate::network::Response::from_core_with_page(response, page))
       },
       // SAFETY: `env` is the live environment napi-rs handed this conversion.
+      ContextEventArg::Worker(worker) => unsafe {
+        crate::identity::WorkerObject::to_napi_value(env, crate::identity::WorkerObject(worker))
+      },
+      // SAFETY: `env` is the live environment napi-rs handed this conversion.
       ContextEventArg::Context(context) => unsafe { BrowserContext::to_napi_value(env, BrowserContext::wrap(context)) },
     }
   }
@@ -119,6 +124,7 @@ impl ContextEventArg {
       | ContextEvent::RequestFinished { page, request }
       | ContextEvent::RequestFailed { page, request } => Self::Request { page, request },
       ContextEvent::Response { page, response } => Self::Response { page, response },
+      ContextEvent::ServiceWorker(worker) => Self::Worker(worker),
       ContextEvent::Close(context) => Self::Context(context),
     }
   }

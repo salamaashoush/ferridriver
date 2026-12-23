@@ -44,8 +44,10 @@ pub use any_element::AnyElement;
 pub use any_page::{AnyPage, element_from_remote, element_handle_remote};
 pub(crate) use binding::{PageBinding, binding_settle_js};
 pub(crate) use media::{DEFAULT_COLOR_SCHEME, SharedMediaEmulation};
-pub use popups::PopupInfo;
-pub(crate) use popups::{BarrierPasses, CreateLedger, PopupClaim, PopupTaps, PopupWatch, PopupsInFlight, push_popup};
+pub(crate) use popups::{
+  BarrierPasses, CreateLedger, PopupClaim, PopupTaps, PopupWatch, PopupsInFlight, push_opened, push_popup,
+};
+pub use popups::{Opened, PopupInfo};
 pub(crate) use scroll::SCROLL_INTO_VIEW_IF_NEEDED;
 #[cfg(test)]
 pub(crate) use types::EMPTY_PARAMS;

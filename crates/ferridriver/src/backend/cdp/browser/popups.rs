@@ -11,6 +11,57 @@ use super::{
 
 const LIGHTPANDA_PLACEHOLDER_CONTEXT: &str = "BID-STARTUP";
 
+/// The service workers a connection is attached to, by session.
+#[derive(Default)]
+struct ServiceWorkers(FxHashMap<String, (crate::worker::Worker, tokio::sync::watch::Sender<bool>)>);
+
+impl ServiceWorkers {
+  /// Follow a service worker through `event`. Answers whether that was all
+  /// there is to do with it.
+  fn observe(&mut self, ctx: &AttachCtx, event: &serde_json::Value) -> bool {
+    let method = event
+      .get("method")
+      .and_then(serde_json::Value::as_str)
+      .unwrap_or_default();
+    let text = |pointer: &str| event.pointer(pointer).and_then(serde_json::Value::as_str);
+    match method {
+      "Inspector.workerScriptLoaded" => {
+        if let Some((_, loaded)) = text("/sessionId").and_then(|session| self.0.get(session)) {
+          loaded.send_replace(true);
+        }
+        true
+      },
+      "Target.detachedFromTarget" => {
+        if let Some((worker, _)) = text("/params/sessionId").and_then(|session| self.0.remove(session)) {
+          worker.did_close();
+        }
+        false
+      },
+      "Target.attachedToTarget" if text("/params/targetInfo/type") == Some("service_worker") => {
+        // Both the browser and the page that registered it see it attach.
+        let (Some(session), None) = (text("/params/sessionId"), text("/sessionId")) else {
+          return false;
+        };
+        let waiting = event.pointer("/params/waitingForDebugger") == Some(&serde_json::Value::Bool(true));
+        let (loaded, ready) = tokio::sync::watch::channel(!waiting);
+        let realm = super::super::CdpWorker::new(Arc::clone(&ctx.transport), Arc::from(session)).once_loaded(ready);
+        let url = text("/params/targetInfo/url").unwrap_or_default();
+        let worker = crate::worker::Worker::new(session.to_string(), url.to_string(), Arc::new(realm));
+        self.0.insert(session.to_string(), (worker.clone(), loaded));
+        crate::backend::push_opened(
+          &ctx.taps,
+          crate::backend::Opened::ServiceWorker {
+            worker,
+            browser_context_id: text("/params/targetInfo/browserContextId").map(str::to_string),
+          },
+        );
+        false
+      },
+      _ => false,
+    }
+  }
+}
+
 impl CdpBrowser {
   /// Resume every auto-attached target the page-open flow does not
   /// claim. `setAutoAttach` pauses ALL new targets
@@ -54,6 +105,7 @@ impl CdpBrowser {
         "Target.attachedToTarget",
         "Target.detachedFromTarget",
         "Target.targetDestroyed",
+        "Inspector.workerScriptLoaded",
       ],
       None,
     );
@@ -99,6 +151,7 @@ impl CdpBrowser {
       // Popup targets already claimed — Chromium can announce the
       // same related target through more than one auto-attach scope.
       let mut claimed_popups: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+      let mut service_workers = ServiceWorkers::default();
       loop {
         // Events first: a barrier pass is answered only once every event
         // queued ahead of it has been handled, which is what lets a caller
@@ -116,6 +169,9 @@ impl CdpBrowser {
             continue;
           },
         };
+        if service_workers.observe(&claim_ctx, &event) {
+          continue;
+        }
         let Some(params) = event.get("params") else { continue };
         Self::handle_attach_event(&claim_ctx, &resume_transport, &mut claimed_popups, &event, params);
       }

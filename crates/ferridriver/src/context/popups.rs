@@ -25,7 +25,17 @@ pub(crate) fn spawn_popup_pump(
 ) {
   let mut rx = browser.tap_popups();
   tokio::spawn(async move {
-    while let Some(popup) = rx.recv().await {
+    while let Some(opened) = rx.recv().await {
+      let popup = match opened {
+        crate::backend::Opened::Popup(popup) => popup,
+        crate::backend::Opened::ServiceWorker {
+          worker,
+          browser_context_id,
+        } => {
+          register_service_worker(&*state.read().await, &instance, worker, browser_context_id.as_deref());
+          continue;
+        },
+      };
       let state = Arc::clone(&state);
       let instance = Arc::clone(&instance);
       // Per-popup task: registration is a multi-await sequence and the
@@ -44,6 +54,24 @@ pub(crate) fn spawn_popup_pump(
       });
     }
   });
+}
+
+/// List a service worker in its context and announce it there. One of a
+/// context this browser does not manage is another client's.
+fn register_service_worker(
+  state: &BrowserState,
+  instance: &str,
+  worker: crate::worker::Worker,
+  browser_context_id: Option<&str>,
+) {
+  let Some(name) = state.context_name_for_backend_id(instance, browser_context_id) else {
+    return;
+  };
+  let composite = crate::state::SessionKey::parse(&format!("{instance}:{name}")).to_composite();
+  state.context_pages.service_workers.add(&composite, worker.clone());
+  state
+    .get_or_create_context_events(&composite)
+    .emit(crate::events::ContextEvent::ServiceWorker(worker));
 }
 
 async fn configure_popup_pre_doc(

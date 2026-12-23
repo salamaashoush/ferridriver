@@ -193,11 +193,13 @@ fn forward_popups(browser: &CdpBrowser, raw: &str, id: &str, taps: crate::backen
     .push(tx);
   let (raw, id) = (raw.to_owned(), id.to_owned());
   tokio::spawn(async move {
-    while let Some(mut popup) = rx.recv().await {
-      if popup.browser_context_id.as_deref() == Some(raw.as_str()) {
-        popup.browser_context_id = Some(id.clone());
+    while let Some(mut opened) = rx.recv().await {
+      let (crate::backend::Opened::Popup(crate::backend::PopupInfo { browser_context_id, .. })
+      | crate::backend::Opened::ServiceWorker { browser_context_id, .. }) = &mut opened;
+      if browser_context_id.as_deref() == Some(raw.as_str()) {
+        *browser_context_id = Some(id.clone());
       }
-      crate::backend::push_popup(&taps, popup);
+      crate::backend::push_opened(&taps, opened);
     }
   });
 }

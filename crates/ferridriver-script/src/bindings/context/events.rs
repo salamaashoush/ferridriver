@@ -156,6 +156,7 @@ pub(super) fn context_event_to_js<'js>(
       crate::bindings::network::ResponseJs::new_with_page(response, page),
     )?
     .into_js(ctx),
+    ContextEvent::ServiceWorker(worker) => crate::bindings::identity::worker_object(ctx, worker)?.into_js(ctx),
     ContextEvent::Close(context) => {
       Class::instance(ctx.clone(), BrowserContextJs::new(Arc::new(context)))?.into_js(ctx)
     },

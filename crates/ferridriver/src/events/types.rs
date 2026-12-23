@@ -321,8 +321,8 @@ impl EmitterEvent for PageEvent {
 // ── Context-level event system ─────────────────────────────────────────
 
 /// Events emitted by browser contexts: Playwright's
-/// `BrowserContextEventMap`, less the Chromium-only `'serviceworker'`
-/// and `'backgroundpage'`.
+/// `BrowserContextEventMap`, less `'backgroundpage'`, which went with
+/// Manifest V2 extensions.
 #[derive(Debug, Clone)]
 pub enum ContextEvent {
   /// Unhandled error / rejection in any page in this context. Mirrors
@@ -391,6 +391,9 @@ pub enum ContextEvent {
     page: Arc<crate::page::Page>,
     request: Request,
   },
+  /// A service worker started in this context. Chromium only.
+  /// `browserContext.on('serviceworker', (worker: Worker) => ...)`.
+  ServiceWorker(crate::worker::Worker),
   /// The context closed, by `close()` or with its browser.
   /// `browserContext.on('close', (context: BrowserContext) => ...)`.
   Close(crate::context::ContextRef),
@@ -415,6 +418,7 @@ impl EmitterEvent for ContextEvent {
         | ("response", ContextEvent::Response { .. })
         | ("requestfinished", ContextEvent::RequestFinished { .. })
         | ("requestfailed", ContextEvent::RequestFailed { .. })
+        | ("serviceworker", ContextEvent::ServiceWorker(_))
         | ("close", ContextEvent::Close(_))
     )
   }

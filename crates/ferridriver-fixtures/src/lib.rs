@@ -638,6 +638,7 @@ async fn handle_fx(
       b"cached".to_vec(),
       &[("cache-control", "public, max-age=31536000".to_owned())],
     ),
+    "service-worker.js" => fx_service_worker(),
     "event-stream" => fx_event_stream(),
     "event-stream-page" => fx_html(
       "<!doctype html><h1>waiting</h1><script>new EventSource('/fx/event-stream').onmessage = (e) => \
@@ -667,30 +668,7 @@ async fn handle_fx(
     ),
     "set-cookie" => fx_set_cookie(query.as_deref()),
     "set-cookie-redirect" => fx_set_cookie_redirect(query.as_deref()),
-    "auth" => {
-      // `?expect=name:secret` names the credentials this request must
-      // carry, so one server can ask different origins for different ones.
-      let expected = query_values(query.as_deref(), "expect")
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| "user:pass".to_string());
-      let authed = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Basic "))
-        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok())
-        .is_some_and(|creds| creds == expected.as_bytes());
-      if authed {
-        fx_html("AUTHED")
-      } else {
-        fx_build(
-          401,
-          "text/html",
-          b"NOAUTH".to_vec(),
-          &[("www-authenticate", "Basic realm=\"fx\"".to_string())],
-        )
-      }
-    },
+    "auth" => fx_auth(query.as_deref(), &headers),
     "csp" => fx_build(
       200,
       "text/html",
@@ -717,6 +695,38 @@ async fn handle_fx(
     "reset-arm" => fx_reset_arm(&state.reset, query.as_deref()),
     "proxy-log" => fx_proxy_log(&state.proxy, &method, query.as_deref()),
     _ => fx_page_quality(&path, query.as_deref()).unwrap_or_else(fx_unknown_route),
+  }
+}
+
+fn fx_service_worker() -> Response<Body> {
+  let script = "self.answer = 42;\n\
+    self.addEventListener('install', () => self.skipWaiting());\n\
+    self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));\n";
+  fx_build(200, "text/javascript", script.as_bytes().to_vec(), &[])
+}
+
+fn fx_auth(query: Option<&str>, headers: &HeaderMap) -> Response<Body> {
+  // `?expect=name:secret` names the credentials this request must
+  // carry, so one server can ask different origins for different ones.
+  let expected = query_values(query, "expect")
+    .into_iter()
+    .next()
+    .unwrap_or_else(|| "user:pass".to_string());
+  let authed = headers
+    .get("authorization")
+    .and_then(|v| v.to_str().ok())
+    .and_then(|v| v.strip_prefix("Basic "))
+    .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok())
+    .is_some_and(|creds| creds == expected.as_bytes());
+  if authed {
+    fx_html("AUTHED")
+  } else {
+    fx_build(
+      401,
+      "text/html",
+      b"NOAUTH".to_vec(),
+      &[("www-authenticate", "Basic realm=\"fx\"".to_string())],
+    )
   }
 }
 

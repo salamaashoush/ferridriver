@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::error::{FerriError, Result};
 
-use super::{AnyPage, BackendKind, PopupInfo, bidi, cdp, webdriver, webkit};
+use super::{AnyPage, BackendKind, bidi, cdp, webdriver, webkit};
 
 /// Browser instance — enum dispatch across backends.
 #[derive(Clone)]
@@ -92,7 +92,7 @@ impl AnyBrowser {
   /// Subscribe to browser-created pages (popups). Lossless unbounded
   /// tap — the popup pump must never miss one (a missed CDP popup is a
   /// target parked on `waitForDebuggerOnStart` forever).
-  pub(crate) fn tap_popups(&self) -> tokio::sync::mpsc::UnboundedReceiver<PopupInfo> {
+  pub(crate) fn tap_popups(&self) -> tokio::sync::mpsc::UnboundedReceiver<super::Opened> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let taps = browser_dispatch_sync!(self, popup_taps());
     taps.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(tx);
