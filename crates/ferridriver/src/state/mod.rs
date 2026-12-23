@@ -931,12 +931,13 @@ impl BrowserState {
     }
   }
 
-  /// Find an open page in `instance` by its backend target id (CDP
-  /// targetId / `BiDi` context id / `WebKit` pageProxyId). Used to wire
-  /// `page.opener()` for popups.
-  pub(crate) fn find_page_by_backend_id(&self, instance: &str, backend_id: &str) -> Option<AnyPage> {
-    let inst = self.instances.get(instance)?;
-    let pages = || inst.contexts.values().flat_map(|ctx| ctx.pages.iter());
+  /// Find an open page of `context` in `instance` by its backend target id
+  /// (CDP targetId / `BiDi` context id / `WebKit` pageProxyId). Used to wire
+  /// `page.opener()` for popups, which share their opener's context. The id
+  /// alone names no page: Lightpanda numbers targets per context.
+  pub(crate) fn find_page_by_backend_id(&self, instance: &str, context: &str, backend_id: &str) -> Option<AnyPage> {
+    let context = self.instances.get(instance)?.contexts.get(context)?;
+    let pages = || context.pages.iter();
     pages()
       .find(|page| page.backend_target_id() == backend_id)
       // A popup a child frame opened names that frame (a `BiDi` browsing

@@ -32,6 +32,12 @@ the layer you are about to change.
   a fresh iframe document resolves against a map that has not caught up,
   misroutes to the main frame, and strands the caller's promise. Resolution
   happens inline in the tracker loop; the user callback is spawned.
+- **Lightpanda announces popups without pausing them.** Every other CDP browser
+  pauses a new target, so "not paused" means "was there before us". Lightpanda
+  numbers targets per connection, and each context has its own connection, so
+  two contexts both hold an `FID-0000000001`: look a target up in its context.
+  It answers `Emulation.setEmulatedMedia`, `setTouchEmulationEnabled` and
+  `setTimezoneOverride` with success and does nothing.
 - **Lightpanda quirks behind `CdpFlavor::Lightpanda`.** Lightpanda reports
   `Chrome/<v>` (not `HeadlessChrome/<v>`) from `Browser.getVersion`, so
   `headful` must be forced `false` and `Browser.getWindowForTarget` /

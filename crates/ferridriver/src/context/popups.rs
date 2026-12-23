@@ -136,7 +136,7 @@ async fn register_popup(
   let opener = if let Some(opener_id) = popup.opener_target_id.as_deref() {
     let opener = {
       let s = state.read().await;
-      s.find_page_by_backend_id(instance, opener_id)
+      s.find_page_by_backend_id(instance, &ctx_name, opener_id)
     };
     if let Some(opener) = opener.as_ref() {
       page.set_opener(opener);

@@ -9,6 +9,8 @@ use super::{
   recording, recycle,
 };
 
+const LIGHTPANDA_PLACEHOLDER_CONTEXT: &str = "BID-STARTUP";
+
 impl CdpBrowser {
   /// Resume every auto-attached target the page-open flow does not
   /// claim. `setAutoAttach` pauses ALL new targets
@@ -238,13 +240,20 @@ impl CdpBrowser {
       .and_then(|v| v.as_str())
       .unwrap_or("")
       .to_string();
-    if !waiting || target_id.is_empty() || claimed.contains(&target_id) {
-      return;
-    }
     let browser_context_id = params
       .pointer("/targetInfo/browserContextId")
       .and_then(|v| v.as_str())
       .map(std::string::ToString::to_string);
+    // Chromium pauses every new target, so one that runs already was there before us. Lightpanda
+    // pauses none: only the placeholder it announces for `setAutoAttach` is not a new page.
+    let is_new = if ctx.flavor.is_lightpanda() {
+      browser_context_id.as_deref() != Some(LIGHTPANDA_PLACEHOLDER_CONTEXT)
+    } else {
+      waiting
+    };
+    if !is_new || target_id.is_empty() || claimed.contains(&target_id) {
+      return;
+    }
     let parked = ParkedTarget {
       target: target_id.clone(),
       session: session_id.to_string(),

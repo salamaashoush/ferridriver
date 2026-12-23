@@ -199,8 +199,11 @@ Drives [Lightpanda](https://lightpanda.io) — a Zig-based headless browser buil
 
 - **SHA-256 verified install:** Run `ferridriver install lightpanda` to download the static executable for your architecture from GitHub Releases and verify its published SHA-256 digest (set `GITHUB_TOKEN` in CI to avoid GitHub API rate limits). Override the binary with `LIGHTPANDA_PATH`.
 - **Defaults ferridriver tunes automatically:** raises `--cdp-max-connections` to 128 (one CDP connection per context), sets `--cdp-max-message-size` to 64 MiB, disables Lightpanda's 15 s `--http-timeout` so ferridriver timeouts govern, enables sub-resource loading (`--load-resources`), and disables usage telemetry and Prometheus metrics (all overridable via launch `args` / `env`).
-- **What works:** `Page.printToPDF`, `Accessibility.getFullAXTree`, cookies, `Fetch` network interception, `IndexedDB` storage state, and raw `CDPSession`.
-- **Experimental limits:** headless only; minimal layout (pixel snapshots differ from Chromium); no video screencast; popups, blocking dialogs, file choosers, downloads, throttling, heap snapshots, and coverage return `Unsupported`. No native Windows build (run inside WSL).
+- **What works:** popups, downloads, file choosers, `Page.printToPDF`, `Accessibility.getFullAXTree`, cookies, `Fetch` network interception, `IndexedDB` storage state, and raw `CDPSession`. Use Lightpanda 1.0.10 or later.
+- **Experimental limits:** headless only; minimal layout (pixel snapshots differ from Chromium); no video screencast; workers, throttling, heap snapshots, and coverage are unavailable. A popup is not paused before its first document, so init scripts and context options reach it only afterwards.
+- **Dialogs answer themselves:** Lightpanda closes a dialog before a handler can reply, so `dialog` events arrive but `accept()` and `dismiss()` fail.
+- **Fixed media and time zone:** pages always see `prefers-color-scheme: light`, no reduced motion, no forced colors and the `screen` medium, and asking for another value returns `Unsupported`. The time zone belongs to the whole browser: set it with launch `args: ['--timezone', 'America/New_York']`.
+- **Platforms:** No native Windows build (run inside WSL).
 
 ## Mobile targets (Android & iOS Simulator)
 

@@ -2,6 +2,28 @@
 
 use super::*;
 
+/// Lightpanda answers `Emulation.setEmulatedMedia` and changes nothing, so only the values its pages
+/// always show can be asked of it.
+fn lightpanda_media(opts: &crate::options::EmulateMediaOptions) -> Result<()> {
+  use crate::options::MediaOverride;
+  for (name, asked, shown) in [
+    ("media", &opts.media, "screen"),
+    ("colorScheme", &opts.color_scheme, "light"),
+    ("reducedMotion", &opts.reduced_motion, "no-preference"),
+    ("forcedColors", &opts.forced_colors, "none"),
+    ("contrast", &opts.contrast, "no-preference"),
+  ] {
+    if let MediaOverride::Set(value) = asked
+      && value != shown
+    {
+      return Err(FerriError::unsupported(format!(
+        "Lightpanda cannot emulate {name}: {value:?}; its pages always see {shown:?}"
+      )));
+    }
+  }
+  Ok(())
+}
+
 impl CdpPage {
   // ---- Cookies ----
 
@@ -209,7 +231,17 @@ impl CdpPage {
     if let Some(tz) = opts.timezone_id.as_deref() {
       pending.push((
         "timezoneId",
-        Box::pin(self.configure("Emulation.setTimezoneOverride", serde_json::json!({"timezoneId": tz}))),
+        Box::pin(async move {
+          // Lightpanda has one time zone per process, so an override would move every other context too.
+          if self.flavor.is_lightpanda() {
+            return Err(FerriError::unsupported(
+              "Lightpanda has one time zone for the whole browser; launch it with args [\"--timezone\", \"<zone>\"]",
+            ));
+          }
+          self
+            .configure("Emulation.setTimezoneOverride", serde_json::json!({"timezoneId": tz}))
+            .await
+        }),
       ));
     }
     if let Some(v) = opts.java_script_enabled {
@@ -607,6 +639,9 @@ impl CdpPage {
   /// outlives its time budget.
   pub async fn emulate_media(&self, opts: &crate::options::EmulateMediaOptions) -> Result<()> {
     use crate::options::MediaOverride;
+    if self.flavor.is_lightpanda() {
+      return lightpanda_media(opts);
+    }
     // `Emulation.setEmulatedMedia` replaces the emulation state per call.
     // Chrome treats a feature listed in `features` with `value: ""` as
     // *still overridden* (the value just happens to be the empty string)
@@ -1070,5 +1105,24 @@ mod trace_parse_tests {
     assert!(CdpPage::parse_trace_events(br#"{"metadata":{}}"#).is_err());
     assert!(CdpPage::parse_trace_events(br#"{"traceEvents":"not-an-array"}"#).is_err());
     assert!(CdpPage::parse_trace_events(b"not json").is_err());
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::lightpanda_media;
+  use crate::options::{EmulateMediaOptions, MediaOverride};
+
+  #[test]
+  fn lightpanda_takes_only_the_media_its_pages_show() {
+    let scheme = |value: MediaOverride| EmulateMediaOptions {
+      color_scheme: value,
+      ..EmulateMediaOptions::default()
+    };
+    assert!(lightpanda_media(&scheme(MediaOverride::Unchanged)).is_ok());
+    assert!(lightpanda_media(&scheme(MediaOverride::Disabled)).is_ok());
+    assert!(lightpanda_media(&scheme(MediaOverride::Set("light".into()))).is_ok());
+    let refused = lightpanda_media(&scheme(MediaOverride::Set("dark".into())));
+    assert!(matches!(refused, Err(crate::FerriError::Unsupported(reason)) if reason.contains("colorScheme")));
   }
 }
