@@ -1063,7 +1063,7 @@ impl JsBddSession {
     }
 
     let mut steps = Vec::with_capacity(scenario.steps.len());
-    let (mut failed, mut skipped) = self.run_before_and_steps(world, scenario, matches, &mut steps).await;
+    let (mut failed, mut skipped) = Box::pin(self.run_before_and_steps(world, scenario, matches, &mut steps)).await;
 
     let (teardown_failed, attachments) = self
       .finish_scenario(

@@ -260,7 +260,7 @@ impl MockRouter {
 
   /// Build a [`MockRouter`] from a single declarative `ferrimock` file on disk.
   ///
-  /// Accepts the exact same files used by `ferrimock mock serve` and
+  /// Accepts the exact same files used by `ferrimock serve` and
   /// `ferrimock proxy`: `.yaml`/`.yml`/`.json` mock collections (including
   /// `world:`, `machines:`, `mocks:`, `chaos:`, HTTP, GraphQL, MCP, AI, SSE,
   /// and WebSocket rules), `.har`/`.har.gz`/`.har.zip` archives, and

@@ -175,6 +175,8 @@ expect(body.order_id).toBe('abc-123');
 
 Register routes on `BrowserContext` when traffic spans multiple tabs, popups, or service workers.
 
+A page that answers its own requests from a service worker, such as one running `ferrimock/browser`, does so before they reach the network, so routes and mocks set here never see them. Set `serviceWorkers: 'block'` in `use` to take over.
+
 <Tabs groupId="lang">
 <Tab label="Rust">
 

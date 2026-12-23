@@ -21,8 +21,8 @@ use ferridriver::mock::MockRouter;
 use ferrimock::engine::MockRegistry;
 use ferrimock::spec::infer::openapi::{OperationTable, parse_openapi};
 use ferrimock_verify::{
-  CheckCategory, CheckConfig, CheckFinding, CheckReport, DiagnosticSeverity, FindingVerdict, SummaryCounts, Verifier,
-  check_har_trace,
+  CheckCategory, CheckConfig, CheckFinding, CheckOutcome, CheckReport, DiagnosticSeverity, FindingVerdict,
+  SummaryCounts, Verifier, check_har_trace,
 };
 use serde::Serialize;
 
@@ -119,11 +119,14 @@ pub fn check_browser_har_trace(
     let mut findings = parse_findings;
     findings.extend(report.findings);
     let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    report = CheckReport::from_parts(
-      findings,
-      report.proved_count,
-      report.bounded_ok_count,
-      elapsed_ms,
+    report = CheckReport::from_outcome(
+      CheckOutcome {
+        findings,
+        proofs: report.proofs,
+        sampled_ok_count: report.sampled_ok_count,
+        bounded_ok_count: report.bounded_ok_count,
+        elapsed_ms,
+      },
       config,
     );
   }
@@ -375,9 +378,8 @@ mocks:
     );
   }
 
-  #[test]
-  fn check_browser_har_trace_passes_on_clean_first_party_traffic() {
-    let har = json!({
+  fn health_check_har() -> String {
+    json!({
       "log": {
         "version": "1.2",
         "creator": { "name": "ferridriver", "version": "0.9.0" },
@@ -412,11 +414,40 @@ mocks:
         ]
       }
     })
-    .to_string();
+    .to_string()
+  }
 
-    let outcome = MockGateOutcome::from(check_browser_har_trace(&har, None, &[], &CheckConfig::default()));
+  #[test]
+  fn check_browser_har_trace_passes_on_clean_first_party_traffic() {
+    let spec = r#"
+openapi: 3.0.3
+info: { title: Health, version: "1" }
+paths:
+  /v1/health:
+    get:
+      responses:
+        "200":
+          description: up
+          content:
+            application/json:
+              schema: { type: object, required: [ok], properties: { ok: { type: boolean } } }
+"#;
+    let report = check_browser_har_trace(&health_check_har(), None, &[spec], &CheckConfig::default());
+    assert!(report.sampled_ok_count > 0, "{}", report.render_text());
+    let outcome = MockGateOutcome::from(report);
     assert!(outcome.passed, "clean HAR must pass:\n{}", outcome.to_text());
     assert!(outcome.to_json().expect("json").contains("\"provedCount\""));
     assert!(outcome.into_result().is_ok());
+  }
+
+  #[test]
+  fn a_trace_with_nothing_to_judge_does_not_pass() {
+    let report = check_browser_har_trace(&health_check_har(), None, &[], &CheckConfig::default());
+    assert!(!report.is_ok());
+    assert!(
+      report.findings.iter().any(|f| f.code == "E001"),
+      "{}",
+      report.render_text()
+    );
   }
 }

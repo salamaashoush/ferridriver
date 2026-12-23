@@ -41,8 +41,6 @@ const FERRIDRIVER_MODULE_NAMES: &[&str] = &[
   "cucumber",
   // Drop-in `playwright-bdd` v7/v8 runtime surface.
   "playwright-bdd",
-  // Embedded in-process HTTP/GraphQL/AI/MCP mocking runtime surface.
-  "ferrimock",
 ];
 
 /// Specifiers ferridriver serves that are ONE module under several
@@ -88,6 +86,9 @@ fn namespace_group(specifier: &str) -> String {
   {
     return group[0].to_string();
   }
+  if let Some(canonical) = MOCK_MODULES.canonical_str(specifier) {
+    return canonical.to_string();
+  }
   ferrijs::std::modules::modules()
     .into_iter()
     .find(|module| module.specifiers.contains(&specifier))
@@ -102,8 +103,18 @@ pub fn native_module_names() -> Vec<&'static str> {
   for module in ferrijs::std::modules::modules() {
     names.extend_from_slice(module.specifiers);
   }
+  names.extend(MOCK_MODULES.names_iter());
   names
 }
+
+/// What the mocking runtime serves, as it registers it.
+static MOCK_MODULES: std::sync::LazyLock<ModuleRegistry> = std::sync::LazyLock::new(|| {
+  let mut registry = ModuleRegistry::new();
+  if let Err(error) = ferrijs::Extension::modules(&ferrimock::scripting::FerrimockExtension, &mut registry) {
+    tracing::error!(target: "ferridriver::script", %error, "ferrimock's modules cannot be served");
+  }
+  registry
+});
 
 /// Extra specifiers the native loader answers, each mapped onto one of
 /// [`native_module_names`]. Configured via `[test].moduleAliases`, this

@@ -2,7 +2,7 @@
 //! [`MockRouteHandle`] NAPI bindings.
 //!
 //! Reuses the exact same declarative mock files and directories as
-//! `ferrimock mock serve` and `ferrimock proxy` (YAML, JSON, HAR, GraphQL
+//! `ferrimock serve` and `ferrimock proxy` (YAML, JSON, HAR, GraphQL
 //! schemas, worlds, state machines, AI/MCP/SSE/WebSocket mocks) with zero
 //! per-request FFI overhead.
 
