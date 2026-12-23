@@ -16,13 +16,16 @@
 //! Playwright likewise drives navigation off `Page.lifecycleEvent` only).
 
 use dashmap::DashMap;
+use ferridriver_cdp_proto::CdpEvent;
+use ferridriver_cdp_proto::page::FrameDetachedReason;
+use ferridriver_cdp_proto::runtime::ExecutionContextDescription;
+pub(crate) use ferridriver_types::protocol::Prepared;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 use tokio::sync::{broadcast, oneshot};
 
-use crate::backend::json_scan;
 use crate::error::{FerriError, Result};
 
 /// Truncate a string for logging, appending "..." if truncated.
@@ -35,8 +38,8 @@ fn truncate_for_log(s: &str, max: usize) -> String {
   }
 }
 
-/// Result of a single CDP command: either the response value or a typed error.
-type CdpResult = Result<serde_json::Value>;
+/// The answer to one command, as it came, or a typed error.
+type CdpResult = Result<Box<[u8]>>;
 
 /// In-flight CDP command entry. Carries the response oneshot plus the
 /// method name and send timestamp so [`RttStats`] can attribute the
@@ -69,7 +72,10 @@ pub(crate) type PendingMap = DashMap<u64, PendingEntry>;
 
 mod dispatcher;
 use dispatcher::frame_event;
+pub(super) use dispatcher::navigated_frame;
+mod message;
 mod rtt;
+pub use message::CdpMessage;
 #[cfg(test)]
 mod tests;
 
@@ -186,7 +192,7 @@ impl CdpTransport {
     mut data: Vec<u8>,
     rx: oneshot::Receiver<CdpResult>,
     budget: crate::operation_budget::OperationBudget,
-  ) -> Result<serde_json::Value> {
+  ) -> CdpResult {
     let mut pending = self.dispatcher.pending_command(id);
     match &self.sender {
       WireSender::Pipe(tx) => {
@@ -204,7 +210,7 @@ impl CdpTransport {
       #[cfg(test)]
       WireSender::Null => {
         pending.completed();
-        return Ok(serde_json::Value::Null);
+        return Ok(b"{}".as_slice().into());
       },
     }
     let result = budget
@@ -216,9 +222,20 @@ impl CdpTransport {
     result
   }
 
-  /// Send a strongly typed CDP command, serializing `cmd` directly onto the
-  /// wire without constructing an intermediate `serde_json::Value`, and decode
-  /// the response into `C::Response`.
+  async fn exchange<P: serde::Serialize + ?Sized>(
+    &self,
+    session_id: Option<&str>,
+    method: &str,
+    params: &P,
+  ) -> CdpResult {
+    let budget = crate::operation_budget::OperationBudget::current(30_000)?;
+    let (id, data, rx) = self.dispatcher.build_command(session_id, method, params)?;
+    // The wait is most of what a caller's future holds, and every caller has
+    // one; on the heap it costs less than the message beside it.
+    Box::pin(self.dispatch_command(id, method, data, rx, budget)).await
+  }
+
+  /// Send a command and await its answer.
   ///
   /// # Errors
   ///
@@ -231,60 +248,54 @@ impl CdpTransport {
     session_id: Option<&str>,
     cmd: &C,
   ) -> Result<C::Response> {
-    let budget = crate::operation_budget::OperationBudget::current(30_000)?;
-    let (id, data, rx) = self.dispatcher.build_typed_command(session_id, C::METHOD, cmd)?;
-    let value = self.dispatch_command(id, C::METHOD, data, rx, budget).await?;
-    serde_json::from_value(value).map_err(|e| FerriError::protocol(C::METHOD, format!("decode response: {e}")))
+    decode(C::METHOD, &self.exchange(session_id, C::METHOD, cmd).await?)
   }
 
+  /// Send a command prepared earlier, and read its answer as `R`.
+  ///
   /// # Errors
   ///
-  /// Returns an error if the transport is disconnected, serialization fails, the command
-  /// outlives its operation budget, or Chrome rejects the command.
-  #[tracing::instrument(skip(self, session_id, params), fields(method))]
-  pub async fn send_command(
+  /// Those of [`Self::send`].
+  pub async fn send_prepared<R: serde::de::DeserializeOwned>(
+    &self,
+    session_id: Option<&str>,
+    command: &Prepared,
+  ) -> Result<R> {
+    let params = command
+      .params()
+      .map_err(|error| FerriError::Backend(format!("Serialize: {error}")))?;
+    let method = command.method();
+    decode(method, &self.exchange(session_id, method, params).await?)
+  }
+
+  /// Send `method`, whatever it is, and await its answer. For a caller with
+  /// a command of its own; ours are typed.
+  ///
+  /// # Errors
+  ///
+  /// Those of [`Self::send`].
+  #[tracing::instrument(skip(self, session_id, params))]
+  pub async fn send_raw(
     &self,
     session_id: Option<&str>,
     method: &str,
     params: &serde_json::Value,
   ) -> Result<serde_json::Value> {
-    let budget = crate::operation_budget::OperationBudget::current(30_000)?;
-    let (id, data, rx) = self.dispatcher.build_command(session_id, method, params)?;
-    self.dispatch_command(id, method, data, rx, budget).await
-  }
-
-  /// Send a CDP command whose `params` object is already valid serialized JSON.
-  /// Avoids intermediate `serde_json::Value` trees, re-escaping large static
-  /// scripts (like `engine.min.js`), and incremental buffer growth.
-  ///
-  /// # Errors
-  ///
-  /// Returns an error if the transport is disconnected, the command outlives its operation
-  /// budget, or Chrome rejects the command.
-  #[tracing::instrument(skip(self, session_id, raw_params_json), fields(method))]
-  pub async fn send_command_raw(
-    &self,
-    session_id: Option<&str>,
-    method: &str,
-    raw_params_json: &str,
-  ) -> Result<serde_json::Value> {
-    let budget = crate::operation_budget::OperationBudget::current(30_000)?;
-    let (id, data, rx) = self.dispatcher.build_command_raw(session_id, method, raw_params_json)?;
-    self.dispatch_command(id, method, data, rx, budget).await
+    decode(method, &self.exchange(session_id, method, params).await?)
   }
 
   #[must_use]
-  pub fn subscribe_events(&self) -> broadcast::Receiver<Arc<serde_json::Value>> {
+  pub fn subscribe_events(&self) -> broadcast::Receiver<Arc<CdpMessage>> {
     self.dispatcher.subscribe_events()
   }
 
   #[must_use]
-  pub fn subscribe_event_method(&self, method: &'static str) -> broadcast::Receiver<Arc<serde_json::Value>> {
+  pub fn subscribe_event_method(&self, method: &'static str) -> broadcast::Receiver<Arc<CdpMessage>> {
     self.dispatcher.subscribe_event_method(method)
   }
 
   #[must_use]
-  pub fn subscribe_event_domain(&self, domain: &'static str) -> broadcast::Receiver<Arc<serde_json::Value>> {
+  pub fn subscribe_event_domain(&self, domain: &'static str) -> broadcast::Receiver<Arc<CdpMessage>> {
     self.dispatcher.subscribe_event_domain(domain)
   }
 
@@ -299,7 +310,7 @@ impl CdpTransport {
     &self,
     methods: &'static [&'static str],
     session_id: Option<&str>,
-  ) -> tokio::sync::mpsc::UnboundedReceiver<Arc<serde_json::Value>> {
+  ) -> tokio::sync::mpsc::UnboundedReceiver<Arc<CdpMessage>> {
     self.dispatcher.tap_event_methods(methods, session_id)
   }
 
@@ -312,7 +323,7 @@ impl CdpTransport {
     &self,
     domains: &'static [&'static str],
     session_id: Option<&str>,
-  ) -> tokio::sync::mpsc::UnboundedReceiver<Arc<serde_json::Value>> {
+  ) -> tokio::sync::mpsc::UnboundedReceiver<Arc<CdpMessage>> {
     self.dispatcher.tap_event_domains(domains, session_id)
   }
 
@@ -320,7 +331,7 @@ impl CdpTransport {
   /// session. Strict session match: browser-scoped events do not leak
   /// into a page-session stream. Backs the public `CDPSession` events.
   #[must_use]
-  pub fn tap_all_events(&self, session_id: &str) -> tokio::sync::mpsc::UnboundedReceiver<Arc<serde_json::Value>> {
+  pub fn tap_all_events(&self, session_id: &str) -> tokio::sync::mpsc::UnboundedReceiver<Arc<CdpMessage>> {
     self.dispatcher.tap_all_events(session_id)
   }
 
@@ -464,7 +475,7 @@ fn is_clean_session_command(method: &str) -> bool {
 
 // ── Shared dispatch state ──────────────────────────────────────────────────
 
-pub type FrameStateObserver = Arc<dyn Fn(&[u8], &str) + Send + Sync>;
+pub type FrameStateObserver = Arc<dyn Fn(&CdpMessage) + Send + Sync>;
 
 pub(crate) fn frame_state_observer(
   cache: Arc<std::sync::Mutex<crate::frame_cache::FrameCache>>,
@@ -487,17 +498,15 @@ fn make_frame_state_observer(
   events: crate::events::EventEmitter,
   renderer: Option<(String, String)>,
 ) -> FrameStateObserver {
-  Arc::new(move |raw, method| {
-    if method == "Page.frameDetached" {
-      let params = json_scan::json_field(raw, b"params");
-      if json_scan::json_string(json_scan::json_field(params, b"reason")) == b"swap" {
-        if let Ok(frame) = std::str::from_utf8(json_scan::json_string(json_scan::json_field(params, b"frameId"))) {
-          lock_or_recover(&cache).detach_descendants(frame);
-        }
-        return;
-      }
+  Arc::new(move |message| {
+    let Some(told) = message.event() else { return };
+    if let CdpEvent::PageFrameDetached(event) = told
+      && event.reason == Some(FrameDetachedReason::Swap)
+    {
+      lock_or_recover(&cache).detach_descendants(&event.frame_id);
+      return;
     }
-    if let Some(mut event) = frame_event(raw, method) {
+    if let Some(mut event) = frame_event(told) {
       if let Some((frame, parent)) = &renderer
         && let crate::events::PageEvent::FrameNavigated(info) = &mut event
         && info.frame_id == *frame
@@ -551,48 +560,45 @@ struct ContextSnapshots(FxHashMap<String, FxHashMap<(String, bool), CachedContex
 
 struct CachedContext {
   id: i64,
-  event: Vec<u8>,
+  message: Arc<CdpMessage>,
+}
+
+/// The frame a context is of, and whether it is the frame's own rather than
+/// an isolated world. `None` for the context of a worker.
+pub(crate) fn context_frame(context: &ExecutionContextDescription) -> Option<(&str, bool)> {
+  let aux = context.aux_data.as_ref()?;
+  let is_default = aux.get("isDefault").is_some_and(|told| told == true);
+  Some((aux.get("frameId")?.as_str()?, is_default))
 }
 
 impl ContextSnapshots {
-  fn observe(&mut self, session: &str, method: &str, raw: &[u8]) {
-    if method == "Runtime.executionContextsCleared" {
-      self.0.remove(session);
-      return;
-    }
-    let Ok(event) = serde_json::from_slice::<serde_json::Value>(raw) else {
-      return;
-    };
-    let params = &event["params"];
-    match method {
-      "Runtime.executionContextCreated" => {
-        let context = &params["context"];
-        let is_default = context["auxData"]["isDefault"] == true;
-        let is_utility = !is_default && context["name"].as_str() == Some(super::UTILITY_WORLD);
-        if (is_default || is_utility)
-          && let (Some(frame), Some(id)) = (context["auxData"]["frameId"].as_str(), context["id"].as_i64())
+  fn observe(&mut self, session: &str, message: &Arc<CdpMessage>) {
+    match message.event() {
+      Some(CdpEvent::RuntimeExecutionContextsCleared) => {
+        self.0.remove(session);
+        return;
+      },
+      Some(CdpEvent::RuntimeExecutionContextCreated(event)) => {
+        if let Some((frame, is_default)) = context_frame(&event.context)
+          && (is_default || event.context.name == super::UTILITY_WORLD)
         {
           self.0.entry(session.to_owned()).or_default().insert(
-            (frame.to_owned(), is_utility),
+            (frame.to_owned(), !is_default),
             CachedContext {
-              id,
-              event: raw.to_vec(),
+              id: event.context.id,
+              message: Arc::clone(message),
             },
           );
         }
       },
-      "Runtime.executionContextDestroyed" => {
-        if let Some(id) = params["executionContextId"].as_i64()
-          && let Some(contexts) = self.0.get_mut(session)
-        {
-          contexts.retain(|_, context| context.id != id);
+      Some(CdpEvent::RuntimeExecutionContextDestroyed(event)) => {
+        if let Some(contexts) = self.0.get_mut(session) {
+          contexts.retain(|_, context| context.id != event.execution_context_id);
         }
       },
-      "Page.frameDetached" => {
-        if let Some(frame) = params["frameId"].as_str()
-          && let Some(contexts) = self.0.get_mut(session)
-        {
-          contexts.retain(|(f, _), _| f != frame);
+      Some(CdpEvent::PageFrameDetached(event)) => {
+        if let Some(contexts) = self.0.get_mut(session) {
+          contexts.retain(|(frame, _), _| *frame != event.frame_id);
         }
       },
       _ => {},
@@ -617,17 +623,16 @@ pub(crate) struct CdpDispatcher {
   context_snapshots: std::sync::Mutex<ContextSnapshots>,
   /// Per-message broadcast channel. Wraps the message in `Arc` so
   /// fanout to N subscribers is N refcount bumps (~5ns each)
-  /// instead of N deep `serde_json::Value` clones (~400ns + ~10
-  /// allocs each). At 200 events/s × ~12 subscribers per page this
+  /// instead of N deep clones. At 200 events/s × ~12 subscribers per page this
   /// is the single biggest hot-loop CPU win in transport.
-  event_tx: arc_swap::ArcSwapOption<broadcast::Sender<Arc<serde_json::Value>>>,
+  event_tx: arc_swap::ArcSwapOption<broadcast::Sender<Arc<CdpMessage>>>,
   /// Routed event channels keyed by exact CDP method, for listeners
   /// that should not wake up for unrelated traffic.
-  method_event_txs: Arc<DashMap<&'static str, broadcast::Sender<Arc<serde_json::Value>>>>,
+  method_event_txs: Arc<DashMap<&'static str, broadcast::Sender<Arc<CdpMessage>>>>,
   /// Routed event channels keyed by CDP domain (`Network`, `Fetch`,
   /// `Runtime`, ...), for listeners that legitimately consume many
   /// methods in one domain but should not receive the rest of CDP.
-  domain_event_txs: Arc<DashMap<&'static str, broadcast::Sender<Arc<serde_json::Value>>>>,
+  domain_event_txs: Arc<DashMap<&'static str, broadcast::Sender<Arc<CdpMessage>>>>,
   /// Lossless per-consumer taps keyed by exact CDP method. Fed
   /// synchronously by the reader task in wire order; the unbounded
   /// senders never drop, so tap consumers are structurally immune to
@@ -670,7 +675,7 @@ fn lock_or_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// is scoped to (`None` = every session).
 pub(crate) struct EventTap {
   session: Option<String>,
-  tx: tokio::sync::mpsc::UnboundedSender<Arc<serde_json::Value>>,
+  tx: tokio::sync::mpsc::UnboundedSender<Arc<CdpMessage>>,
   /// Strict taps match the event's `sessionId` exactly — browser-scoped
   /// events (empty sid) do NOT pass a page-session filter. Used by the
   /// public `CDPSession` wildcard stream, where an attached session must
@@ -694,7 +699,7 @@ impl EventTap {
 
 /// Deliver `msg` to every matching tap in `taps` under a shared read lock.
 /// Returns `true` if any matching tap's receiver was dropped and should be pruned.
-pub(super) fn send_to_taps_read(taps: &[EventTap], sid: &str, msg: &Arc<serde_json::Value>) -> bool {
+pub(super) fn send_to_taps_read(taps: &[EventTap], sid: &str, msg: &Arc<CdpMessage>) -> bool {
   let mut needs_prune = false;
   for tap in taps {
     if tap.matches_session(sid) && tap.tx.send(Arc::clone(msg)).is_err() {
@@ -706,7 +711,7 @@ pub(super) fn send_to_taps_read(taps: &[EventTap], sid: &str, msg: &Arc<serde_js
 
 /// Deliver `msg` to every matching tap in `taps`, pruning taps whose
 /// receiver was dropped.
-fn send_to_taps(taps: &mut Vec<EventTap>, sid: &str, msg: &Arc<serde_json::Value>) {
+fn send_to_taps(taps: &mut Vec<EventTap>, sid: &str, msg: &Arc<CdpMessage>) {
   taps.retain(|tap| {
     if !tap.matches_session(sid) {
       return true;
@@ -730,18 +735,18 @@ fn send_to_taps(taps: &mut Vec<EventTap>, sid: &str, msg: &Arc<serde_json::Value
 /// 4096 is large enough to absorb a worst-case page load
 /// (network requests + lifecycle + DOM events) for multiple
 /// concurrent subscribers without dropping events. The memory
-/// cost is bounded by `Arc<serde_json::Value>` * capacity per
+/// cost is bounded by `Arc<CdpMessage>` * capacity per
 /// transport, i.e. <1MB even at full saturation.
 const EVENT_BROADCAST_CAPACITY: usize = 4096;
 
 #[derive(Default)]
 struct IframeTargets {
-  attached: Vec<Arc<serde_json::Value>>,
+  attached: Vec<Arc<CdpMessage>>,
   taps: Vec<tokio::sync::mpsc::UnboundedSender<IframeTargetEvent>>,
 }
 
 pub enum IframeTargetEvent {
-  Target(Arc<serde_json::Value>),
+  Target(Arc<CdpMessage>),
   Checkpoint(tokio::sync::oneshot::Sender<()>),
   Closed,
 }
@@ -752,35 +757,49 @@ pub struct IframeTargetSubscription {
 }
 
 impl IframeTargets {
-  fn dispatch(&mut self, event: &Arc<serde_json::Value>) {
-    let session = &event["params"]["sessionId"];
-    if event["method"] == "Target.attachedToTarget" {
-      if event["params"]["targetInfo"]["type"] != "iframe" {
-        return;
-      }
-      self.attached.retain(|old| old["params"]["sessionId"] != *session);
-      self.attached.push(Arc::clone(event));
-    } else if let Some(session) = session.as_str() {
-      self.forget_session(session);
+  fn dispatch(&mut self, message: &Arc<CdpMessage>) {
+    match message.event() {
+      Some(CdpEvent::TargetAttachedToTarget(event)) => {
+        if event.target_info.r#type != "iframe" {
+          return;
+        }
+        self
+          .attached
+          .retain(|old| attached_session(old) != Some(&event.session_id));
+        self.attached.push(Arc::clone(message));
+      },
+      Some(CdpEvent::TargetDetachedFromTarget(event)) => self.forget_session(&event.session_id),
+      _ => return,
     }
     self
       .taps
-      .retain(|tap| tap.send(IframeTargetEvent::Target(Arc::clone(event))).is_ok());
+      .retain(|tap| tap.send(IframeTargetEvent::Target(Arc::clone(message))).is_ok());
   }
 
   fn forget_session(&mut self, session: &str) {
     let mut removed = vec![session.to_owned()];
     while let Some(session) = removed.pop() {
-      self.attached.retain(|event| {
-        if event["sessionId"] == session {
-          if let Some(child) = event["params"]["sessionId"].as_str() {
-            removed.push(child.to_owned());
-          }
+      self.attached.retain(|message| {
+        let child = attached_session(message);
+        if message.session() == Some(&session) {
+          removed.extend(child.map(str::to_owned));
           false
         } else {
-          event["params"]["sessionId"] != session
+          child != Some(&session)
         }
       });
     }
   }
+}
+
+/// The session a `Target.attachedToTarget` started.
+fn attached_session(message: &CdpMessage) -> Option<&str> {
+  match message.event()? {
+    CdpEvent::TargetAttachedToTarget(event) => Some(&event.session_id),
+    _ => None,
+  }
+}
+
+fn decode<R: serde::de::DeserializeOwned>(method: &str, answer: &[u8]) -> Result<R> {
+  serde_json::from_slice(answer).map_err(|e| FerriError::protocol(method, format!("decode response: {e}")))
 }

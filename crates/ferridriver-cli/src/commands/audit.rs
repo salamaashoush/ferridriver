@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use ferridriver::accessibility::AccessibilityReport;
-use ferridriver::coverage::{CoverageRange, CssCoverageEntry, JsCoverageEntry};
+use ferridriver::coverage::{CoverageRange, CssCoverageEntry, FunctionCoverage, JsCoverageEntry};
 use ferridriver::options::{
   BrowserContextOptions, BrowserKind, BrowserSelection, LaunchOptions, StorageStateInput, ViewportOption,
 };
@@ -422,7 +422,7 @@ struct RawJsCoverageEntry {
   #[serde(default)]
   source: Option<String>,
   #[serde(default)]
-  functions: Vec<serde_json::Value>,
+  functions: Vec<FunctionCoverage>,
 }
 
 #[derive(Deserialize)]

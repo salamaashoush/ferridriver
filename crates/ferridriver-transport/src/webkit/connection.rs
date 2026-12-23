@@ -212,26 +212,7 @@ enum SessionKind {
   Target { page_proxy_id: String, target_id: String },
 }
 
-/// A command ready to be sent, for a list of different ones.
-pub struct Prepared {
-  method: &'static str,
-  params: Result<Box<RawValue>, serde_json::Error>,
-}
-
-impl Prepared {
-  #[must_use]
-  pub fn new<C: ferridriver_webkit_proto::Command>(command: &C) -> Self {
-    Self {
-      method: C::METHOD,
-      params: serde_json::value::to_raw_value(command),
-    }
-  }
-
-  #[must_use]
-  pub fn method(&self) -> &'static str {
-    self.method
-  }
-}
+pub use ferridriver_types::protocol::Prepared;
 
 /// A protocol session — one handle, three flavours. Cloning is cheap
 /// (an `Arc` bump plus a couple of `String`s) and every clone shares
@@ -285,7 +266,8 @@ impl Session {
   ///
   /// Those of [`Self::send_raw`].
   pub async fn send_prepared(&self, command: Prepared) -> Result<(), ConnectionError> {
-    self.exchange(command.method, command.params?).await.map(|_| ())
+    let (method, params) = command.into_parts()?;
+    self.exchange(method, params).await.map(|_| ())
   }
 
   /// Send `method`, whatever it is, and await its reply. For a caller with

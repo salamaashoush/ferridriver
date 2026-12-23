@@ -13,12 +13,10 @@ categories.workspace = true
 
 [dependencies]
 serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 
 [build-dependencies]
 serde = { workspace = true }
-serde_json = { workspace = true }
-
-[dev-dependencies]
 serde_json = { workspace = true }
 
 [lints]

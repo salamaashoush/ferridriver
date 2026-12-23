@@ -17,20 +17,7 @@ pub mod session;
 pub mod storage;
 
 pub use events::BidiEvent;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
-
-/// A strongly typed `WebDriver` `BiDi` command with its wire method name and response type.
-pub trait Command: Serialize {
-  /// Exact `BiDi` method string (e.g. `"browsingContext.navigate"`).
-  const METHOD: &'static str;
-  /// Typed response decoded from the JSON-RPC `"result"` object.
-  type Response: DeserializeOwned;
-}
-
-/// Empty response `{}` for `BiDi` commands that return no result fields.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
-pub struct EmptyResponse {}
+pub use ferridriver_types::protocol::{Command, EmptyResponse};
 
 #[cfg(test)]
 mod tests {

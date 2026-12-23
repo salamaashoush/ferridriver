@@ -1,5 +1,10 @@
 //! `CdpPage` JavaScript evaluation, frame queries, element resolution, and content.
 
+use ferridriver_cdp_proto::browser::{Behavior, SetDownloadBehavior};
+use ferridriver_cdp_proto::dom::{DescribeNode, GetDocument, GetFrameOwner, QuerySelector, ResolveNode};
+use ferridriver_cdp_proto::page::{CreateIsolatedWorld, SetDocumentContent, SetInterceptFileChooserDialog};
+use ferridriver_cdp_proto::{CdpEvent, web_mcp};
+
 use super::*;
 
 impl CdpPage {
@@ -67,10 +72,10 @@ impl CdpPage {
       return Ok(());
     }
     let _ = self
-      .cmd(
-        "Page.setInterceptFileChooserDialog",
-        serde_json::json!({ "enabled": true }),
-      )
+      .send_typed(&SetInterceptFileChooserDialog {
+        enabled: true,
+        ..SetInterceptFileChooserDialog::default()
+      })
       .await;
     Ok(())
   }
@@ -101,24 +106,17 @@ impl CdpPage {
     // `downloadProgress` state of `canceled`, which is how
     // `download.path()` learns to reject.
     let behavior = if self.accept_downloads.load(std::sync::atomic::Ordering::Relaxed) {
-      "allowAndName"
+      Behavior::AllowAndName
     } else {
-      "deny"
+      Behavior::Deny
     };
-    let mut params = serde_json::json!({
-      "behavior": behavior,
-      "downloadPath": self.downloads_dir.browser_path(),
-      "eventsEnabled": true,
-    });
-    if let Some(ref ctx) = self.browser_context_id
-      && let Some(map) = params.as_object_mut()
-    {
-      map.insert(
-        "browserContextId".into(),
-        serde_json::Value::String((**ctx).to_string()),
-      );
-    }
-    self.cmd("Browser.setDownloadBehavior", params).await.map(|_| ())
+    let downloads = SetDownloadBehavior {
+      behavior,
+      browser_context_id: self.browser_context_id.as_deref(),
+      download_path: Some(&self.downloads_dir.browser_path()),
+      events_enabled: Some(true),
+    };
+    self.send_typed(&downloads).await.map(|_| ())
   }
 
   /// Evaluate `expression` directly inside the frame's isolated `UTILITY_WORLD`
@@ -155,10 +153,11 @@ impl CdpPage {
         id
       } else {
         let world = self
-          .send_typed(&ferridriver_cdp_proto::page::CreateIsolatedWorld {
+          .send_typed(&CreateIsolatedWorld {
             frame_id: fid,
             world_name: Some(UTILITY_WORLD),
             grant_univeral_access: Some(true),
+            content_security_policy: None,
           })
           .await?;
         let id = world.execution_context_id;
@@ -169,28 +168,8 @@ impl CdpPage {
           .insert(fid.to_owned(), id);
         id
       };
-      let eval_res = self
-        .send_typed(&ferridriver_cdp_proto::runtime::Evaluate {
-          expression,
-          context_id: Some(context_id),
-          return_by_value: Some(true),
-          await_promise: Some(true),
-          user_gesture: None,
-          silent: None,
-        })
-        .await;
-      match eval_res {
-        Ok(result) => {
-          if let Some(exception) = result.exception_details {
-            let text = if exception.text.is_empty() {
-              "Evaluation error".to_string()
-            } else {
-              exception.text
-            };
-            return Err(FerriError::Backend(text));
-          }
-          return Ok(result.result.value);
-        },
+      match self.value_in(Some(context_id), expression).await {
+        Ok(value) => return Ok(value),
         Err(err) if attempt == 0 && err.to_string().contains("Cannot find context") => {
           self
             .utility_contexts
@@ -211,27 +190,20 @@ impl CdpPage {
   /// its time budget. Also returns [`FerriError::Backend`] carrying the exception text when the expression
   /// throws.
   pub async fn evaluate(&self, expression: &str) -> Result<Option<serde_json::Value>> {
-    let result = self
-      .send_typed(&ferridriver_cdp_proto::runtime::Evaluate {
-        expression,
-        context_id: None,
-        return_by_value: Some(true),
-        await_promise: Some(true),
-        user_gesture: None,
-        silent: None,
-      })
-      .await?;
+    self.value_in(None, expression).await
+  }
 
-    if let Some(exception) = result.exception_details {
-      let text = if exception.text.is_empty() {
-        "Evaluation error".to_string()
-      } else {
-        exception.text
-      };
-      return Err(FerriError::Backend(text));
-    }
-
-    Ok(result.result.value)
+  /// The value of `expression` in a context, or in the page's own.
+  async fn value_in(&self, context_id: Option<i64>, expression: &str) -> Result<Option<serde_json::Value>> {
+    let evaluate = Evaluate {
+      expression,
+      context_id,
+      return_by_value: Some(true),
+      await_promise: Some(true),
+      ..Evaluate::default()
+    };
+    let answer = self.send_typed(&evaluate).await?;
+    remote::value_of(answer.result, answer.exception_details.as_deref())
   }
 
   pub(super) fn peek_frame_context(&self, frame_id: &str) -> Option<i64> {
@@ -275,7 +247,6 @@ impl CdpPage {
   /// no debugger has detached from the page: after that, a frame without scripts has no
   /// context, and has not run its init scripts, until something needs one.
   async fn create_frame_context(&self, frame_id: &str) -> Result<()> {
-    use ferridriver_cdp_proto::dom::{DescribeNode, GetFrameOwner, ResolveNode};
     let owner = self.send_typed(&GetFrameOwner { frame_id }).await?;
     let described = self
       .send_typed(&DescribeNode {
@@ -293,9 +264,7 @@ impl CdpPage {
       })
       .await?;
     if let Some(ref object_id) = resolved.object.object_id {
-      self
-        .send_typed(&ferridriver_cdp_proto::runtime::ReleaseObject { object_id })
-        .await?;
+      self.send_typed(&ReleaseObject { object_id }).await?;
     }
     Ok(())
   }
@@ -377,11 +346,11 @@ impl CdpPage {
     frame_id: &str,
     name: &str,
     input: &serde_json::Value,
-  ) -> Result<Option<serde_json::Value>> {
+  ) -> Result<Option<web_mcp::ToolRespondedEvent>> {
     if let Some(renderer) = self.page_for_frame(frame_id).await? {
       return Box::pin(renderer.webmcp_invoke(frame_id, name, input)).await;
     }
-    if let Err(error) = self.cmd("WebMCP.enable", serde_json::json!({})).await {
+    if let Err(error) = self.send_typed(&web_mcp::Enable {}).await {
       if error.to_string().contains("wasn't found") {
         return Ok(None);
       }
@@ -392,29 +361,25 @@ impl CdpPage {
     let mut responses = self
       .transport
       .tap_event_methods(&["WebMCP.toolResponded"], self.session_id.as_deref());
-    let invoked = self
-      .cmd(
-        "WebMCP.invokeTool",
-        serde_json::json!({"frameId": frame_id, "toolName": name, "input": input}),
-      )
-      .await?;
-    let id = invoked["invocationId"]
-      .as_str()
-      .ok_or_else(|| FerriError::protocol("WebMCP.invokeTool", "missing invocationId"))?
-      .to_owned();
+    let invoke = web_mcp::InvokeTool {
+      frame_id,
+      tool_id: None,
+      tool_name: Some(name),
+      input,
+    };
+    let id = self.send_typed(&invoke).await?.invocation_id;
     let mut pending = PendingWebMcpInvocation {
       transport: Arc::clone(&self.transport),
       session_id: self.session_id.clone(),
       id: Some(id.clone()),
     };
-    while let Some(event) = responses.recv().await {
-      if event.get("sessionId").and_then(serde_json::Value::as_str) != self.session_id.as_deref() {
-        continue;
-      }
-      let params = &event["params"];
-      if params["invocationId"].as_str() == Some(id.as_str()) {
+    while let Some(message) = responses.recv().await {
+      if message.session() == self.session_id.as_deref()
+        && let Some(CdpEvent::WebMCPToolResponded(response)) = message.event()
+        && response.invocation_id == id
+      {
         pending.id = None;
-        return Ok(Some(params.clone()));
+        return Ok(Some(response.clone()));
       }
     }
     Err(FerriError::target_closed(Some(
@@ -431,29 +396,22 @@ impl CdpPage {
     if let Some(renderer) = self.page_for_frame(frame_id).await? {
       return Box::pin(renderer.evaluate_isolated(source, arg, frame_id)).await;
     }
-    let world = self
-      .cmd(
-        "Page.createIsolatedWorld",
-        serde_json::json!({
-          "frameId":frame_id, "worldName":"__ferridriver_webmcp",
-        }),
-      )
-      .await?;
-    let context = world["executionContextId"]
-      .as_i64()
-      .ok_or_else(|| FerriError::protocol("Page.createIsolatedWorld", "missing execution context"))?;
-    let injected = self
-      .cmd(
-        "Runtime.evaluate",
-        serde_json::json!({
-          "expression":crate::selectors::UTILITY_SCRIPT_JS, "contextId":context,
-          "returnByValue":true, "awaitPromise":true,
-        }),
-      )
-      .await?;
-    if let Some(exception) = injected.get("exceptionDetails") {
-      return Err(FerriError::evaluation(cdp_get_exception_message(exception)));
-    }
+    let world = CreateIsolatedWorld {
+      frame_id,
+      world_name: Some("__ferridriver_webmcp"),
+      grant_univeral_access: None,
+      content_security_policy: None,
+    };
+    let context = self.send_typed(&world).await?.execution_context_id;
+    let inject = Evaluate {
+      expression: crate::selectors::UTILITY_SCRIPT_JS,
+      context_id: Some(context),
+      return_by_value: Some(true),
+      await_promise: Some(true),
+      ..Evaluate::default()
+    };
+    let injected = self.send_typed(&inject).await?;
+    remote::outcome(injected.result, injected.exception_details.as_deref())?;
     match self
       .call_utility_in_context(
         source,
@@ -481,22 +439,7 @@ impl CdpPage {
     is_function: Option<bool>,
     return_by_value: bool,
   ) -> Result<crate::js_handle::EvaluateResult> {
-    let args_json = serde_json::to_string(args)?;
-    let is_fn_json: serde_json::Value = match is_function {
-      Some(true) => serde_json::Value::Bool(true),
-      Some(false) => serde_json::Value::Bool(false),
-      None => serde_json::Value::Null,
-    };
-
-    let count = args.len();
-
-    let mut arguments: Vec<serde_json::Value> = vec![
-      serde_json::json!({"value": is_fn_json}),
-      serde_json::json!({"value": return_by_value}),
-      serde_json::json!({"value": fn_source}),
-      serde_json::json!({"value": count}),
-      serde_json::json!({"value": args_json}),
-    ];
+    let mut arguments = remote::utility_arguments(is_function, return_by_value, fn_source, args)?;
     for handle in handles {
       match handle {
         crate::protocol::HandleId::Cdp {
@@ -509,7 +452,7 @@ impl CdpPage {
               "handles belong to different renderer sessions",
             ));
           }
-          arguments.push(serde_json::json!({"objectId": obj_id}));
+          arguments.push(remote::by_id(obj_id));
         },
         _ => {
           return Err(FerriError::invalid_argument(
@@ -539,41 +482,23 @@ impl CdpPage {
     //  `Runtime.evaluate` (the user's wrapper invocation), saving
     //  one RTT per evaluate that has no handles AND no cached
     //  contextId — i.e. the bench's `page.evaluate(string)` shape.
-    if let Some(ctx_id) = context_id {
-      let params = serde_json::json!({
-        "functionDeclaration": UTILITY_EVAL_WRAPPER,
-        "arguments": arguments,
-        "returnByValue": return_by_value,
-        "awaitPromise": true,
-        "userGesture": true,
-        "executionContextId": ctx_id,
-      });
-      let response = self.cmd("Runtime.callFunctionOn", params).await?;
-      return self.parse_eval_response(&response, return_by_value);
-    }
-
-    if !handles.is_empty() {
-      // Anchor on the first handle's objectId — gives Chrome the
-      // execution context for free, no extra RTT.
-      let anchor = match &handles[0] {
-        crate::protocol::HandleId::Cdp { object_id, .. } => object_id.clone(),
-        _ => {
-          return Err(FerriError::invalid_argument(
-            "handles",
-            "call_utility_evaluate: non-CDP handle in arg.handles on CDP backend",
-          ));
-        },
+    let anchor = match (context_id, handles.first()) {
+      (None, Some(crate::protocol::HandleId::Cdp { object_id, .. })) => Some(object_id.as_str()),
+      _ => None,
+    };
+    if context_id.is_some() || anchor.is_some() {
+      let call = CallFunctionOn {
+        function_declaration: UTILITY_EVAL_WRAPPER,
+        arguments: Some(&arguments),
+        return_by_value: Some(return_by_value),
+        await_promise: Some(true),
+        user_gesture: Some(true),
+        execution_context_id: context_id,
+        object_id: anchor,
+        ..CallFunctionOn::default()
       };
-      let params = serde_json::json!({
-        "functionDeclaration": UTILITY_EVAL_WRAPPER,
-        "arguments": arguments,
-        "returnByValue": return_by_value,
-        "awaitPromise": true,
-        "userGesture": true,
-        "objectId": anchor,
-      });
-      let response = self.cmd("Runtime.callFunctionOn", params).await?;
-      return self.parse_eval_response(&response, return_by_value);
+      let answer = self.send_typed(&call).await?;
+      return self.evaluated(answer.result, answer.exception_details.as_deref(), return_by_value);
     }
 
     // Every path passes `userGesture` as Playwright's `evaluateWithArguments`
@@ -583,100 +508,30 @@ impl CdpPage {
     // `(WRAPPER)(literal_args...)`. Args are JS-literal-safe via
     // `serde_json::to_string` (a valid JSON string is a valid JS
     // string literal too).
-    let is_fn_lit = match is_function {
-      Some(true) => "true",
-      Some(false) => "false",
-      None => "null",
+    let literals = arguments
+      .iter()
+      .map(|argument| serde_json::to_string(&argument.value))
+      .collect::<std::result::Result<Vec<_>, _>>()?;
+    let evaluate = Evaluate {
+      expression: &format!("({UTILITY_EVAL_WRAPPER})({})", literals.join(",")),
+      return_by_value: Some(return_by_value),
+      await_promise: Some(true),
+      user_gesture: Some(true),
+      ..Evaluate::default()
     };
-    let return_by_value_lit = if return_by_value { "true" } else { "false" };
-    let fn_source_lit = serde_json::to_string(fn_source)?;
-    let args_json_lit = serde_json::to_string(&args_json)?;
-    let expression =
-      format!("({UTILITY_EVAL_WRAPPER})({is_fn_lit},{return_by_value_lit},{fn_source_lit},{count},{args_json_lit})");
-    let response = self
-      .cmd(
-        "Runtime.evaluate",
-        serde_json::json!({
-          "expression": expression,
-          "returnByValue": return_by_value,
-          "awaitPromise": true,
-          "userGesture": true,
-        }),
-      )
-      .await?;
-    self.parse_eval_response(&response, return_by_value)
+    let answer = self.send_typed(&evaluate).await?;
+    self.evaluated(answer.result, answer.exception_details.as_deref(), return_by_value)
   }
 
-  /// Decode a `Runtime.evaluate` / `Runtime.callFunctionOn` response
-  /// produced by the `UtilityScript` wrapper (`UTILITY_EVAL_WRAPPER`
-  /// callFunctionOn path).
-  /// Both shapes return the same `{ result: { value, objectId, type,
-  /// subtype, ... } }` envelope, so the decoder is shared.
-  fn parse_eval_response(
+  /// What the wrapper of the `UtilityScript` answered with.
+  fn evaluated(
     &self,
-    response: &serde_json::Value,
+    result: ferridriver_cdp_proto::runtime::RemoteObject,
+    exception: Option<&ferridriver_cdp_proto::runtime::ExceptionDetails>,
     return_by_value: bool,
   ) -> Result<crate::js_handle::EvaluateResult> {
-    if let Some(exception) = response.get("exceptionDetails") {
-      return Err(FerriError::Backend(cdp_get_exception_message(exception)));
-    }
-
-    let result_obj = response
-      .get("result")
-      .ok_or_else(|| FerriError::protocol("Runtime.callFunctionOn", "call_utility_evaluate: no result"))?;
-
-    if return_by_value {
-      // The wrapper JSON.stringified the isomorphic wire shape so
-      // CDP just ships a string back. `result.value` is that string;
-      // deserialize directly into `SerializedValue` without an intermediate
-      // `serde_json::Value` tree. `null` (from `undefined` sentinel) maps to
-      // `SerializedValue::Special(Undefined)`.
-      let parsed: crate::protocol::SerializedValue = match result_obj.get("value") {
-        None | Some(serde_json::Value::Null) => {
-          crate::protocol::SerializedValue::Special(crate::protocol::SpecialValue::Undefined)
-        },
-        Some(serde_json::Value::String(s)) => serde_json::from_str(s)
-          .map_err(|e| FerriError::Backend(format!("call_utility_evaluate: parse inner JSON: {e}")))?,
-        Some(other) => serde_json::from_value(other.clone())
-          .map_err(|e| FerriError::Backend(format!("call_utility_evaluate: parse result: {e}")))?,
-      };
-      Ok(crate::js_handle::EvaluateResult::Value(parsed))
-    } else if let Some(obj_id) = result_obj.get("objectId").and_then(|v| v.as_str()) {
-      let is_node = result_obj.get("subtype").and_then(|v| v.as_str()) == Some("node");
-      Ok(crate::js_handle::EvaluateResult::Handle(
-        crate::js_handle::JSHandleBacking::Remote(crate::js_handle::HandleRemote::Cdp {
-          object_id: Arc::from(obj_id),
-          session_id: self.session_id.clone(),
-        }),
-        is_node,
-      ))
-    } else {
-      // No objectId — the CDP result is a primitive (number, string,
-      // boolean, null, undefined). Playwright's `createHandle`
-      // (`/tmp/playwright/packages/playwright-core/src/server/chromium/crProtocolHelper.ts`)
-      // produces a value-backed JSHandle here. Parse the inline
-      // `value` into our wire shape and ride it back through
-      // `JSHandleBacking::Value`.
-      let value = result_obj.get("value").cloned().unwrap_or(serde_json::Value::Null);
-      let mut ctx = crate::protocol::SerializationContext::default();
-      let serialized = if value.is_null() {
-        // CDP encodes `null` literally but encodes `undefined` as a
-        // missing `value` field with `type: "undefined"`. Distinguish
-        // the two via `type` so jsonValue round-trips faithfully.
-        let ty = result_obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if ty == "undefined" {
-          crate::protocol::SerializedValue::Special(crate::protocol::SpecialValue::Undefined)
-        } else {
-          crate::protocol::SerializedValue::Special(crate::protocol::SpecialValue::Null)
-        }
-      } else {
-        crate::protocol::SerializedValue::from_json(&value, &mut ctx)
-      };
-      Ok(crate::js_handle::EvaluateResult::Handle(
-        crate::js_handle::JSHandleBacking::Value(serialized),
-        false,
-      ))
-    }
+    remote::thrown_in_page(exception)?;
+    remote::evaluated(result, return_by_value, self.session_id.as_ref())
   }
 
   // ---- Frames ----
@@ -703,12 +558,9 @@ impl CdpPage {
         return Ok(tree);
       }
     }
-    let result = self.cmd("Page.getFrameTree", super::super::empty_params()).await?;
-
+    let tree = self.send_typed(&GetFrameTree {}).await?;
     let mut frames = Vec::new();
-    if let Some(tree) = result.get("frameTree") {
-      collect_frames(tree, &mut frames);
-    }
+    collect_frames(&tree.frame_tree, &mut frames);
 
     // Chrome's `Page.getFrameTree` returns the iframe's HTML `name`
     // attribute on the `frame.name` field, but srcdoc iframes can
@@ -766,16 +618,11 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `DOM.describeNode`, the target has closed, or the command outlives
   /// its time budget.
   pub async fn content_frame_id(&self, object_id: &str) -> Result<Option<String>> {
-    let res = self
-      .cmd("DOM.describeNode", serde_json::json!({ "objectId": object_id }))
-      .await?;
-    Ok(
-      res
-        .get("node")
-        .and_then(|n| n.get("frameId"))
-        .and_then(|v| v.as_str())
-        .map(std::string::ToString::to_string),
-    )
+    let describe = DescribeNode {
+      object_id: Some(object_id),
+      ..DescribeNode::default()
+    };
+    Ok(self.send_typed(&describe).await?.node.frame_id)
   }
 
   /// Mark a child frame's owner `<iframe>` element with the child's
@@ -796,45 +643,38 @@ impl CdpPage {
     streamer_global: &str,
   ) -> Result<()> {
     let owner = self
-      .cmd("DOM.getFrameOwner", serde_json::json!({ "frameId": child_frame_id }))
+      .send_typed(&GetFrameOwner {
+        frame_id: child_frame_id,
+      })
       .await?;
-    let backend_node_id = owner
-      .get("backendNodeId")
-      .and_then(serde_json::Value::as_i64)
-      .ok_or_else(|| FerriError::protocol("DOM.getFrameOwner", "no backendNodeId for frame owner"))?;
     // Resolve the owner element in the parent's world when we know it,
     // and otherwise let the protocol pick the node's own frame — the
     // main frame's context id is frequently absent from the map (its
     // creation event predates the tracker), and WAITING for one that
     // will never arrive cost the full resolve timeout on every snapshot
     // of every action on a page with an iframe.
-    let mut params = serde_json::json!({ "backendNodeId": backend_node_id });
-    if let Some(ctx_id) = self.peek_frame_context(parent_frame_id) {
-      params["executionContextId"] = serde_json::json!(ctx_id);
-    }
-    let resolved = self.cmd("DOM.resolveNode", params).await?;
-    let object_id = resolved
-      .get("object")
-      .and_then(|o| o.get("objectId"))
-      .and_then(|v| v.as_str())
-      .ok_or_else(|| FerriError::protocol("DOM.resolveNode", "frame owner did not resolve to an object"))?
-      .to_string();
+    let resolve = ResolveNode {
+      backend_node_id: Some(owner.backend_node_id),
+      execution_context_id: self.peek_frame_context(parent_frame_id),
+      ..ResolveNode::default()
+    };
+    let object_id = self
+      .send_typed(&resolve)
+      .await?
+      .object
+      .object_id
+      .ok_or_else(|| FerriError::protocol("DOM.resolveNode", "frame owner did not resolve to an object"))?;
     let declaration =
       format!("function(frameId) {{ const s = window[{streamer_global:?}]; if (s) s.markIframe(this, frameId); }}");
-    let call = self
-      .cmd(
-        "Runtime.callFunctionOn",
-        serde_json::json!({
-          "functionDeclaration": declaration,
-          "objectId": object_id,
-          "arguments": [{ "value": child_frame_id }],
-          "returnByValue": true,
-        }),
-      )
-      .await;
-    let _ = self
-      .cmd("Runtime.releaseObject", serde_json::json!({ "objectId": object_id }))
-      .await;
+    let mark = CallFunctionOn {
+      function_declaration: &declaration,
+      object_id: Some(&object_id),
+      arguments: Some(&[remote::by_value(child_frame_id)]),
+      return_by_value: Some(true),
+      ..CallFunctionOn::default()
+    };
+    let call = self.send_typed(&mark).await;
+    let _ = self.release_object(&object_id).await;
     call.map(|_| ())
   }
 
@@ -863,26 +703,7 @@ impl CdpPage {
       return self.evaluate(expression).await;
     }
     let ctx_id = self.resolve_frame_context(frame_id).await?;
-    let result = self
-      .send_typed(&ferridriver_cdp_proto::runtime::Evaluate {
-        expression,
-        context_id: Some(ctx_id),
-        return_by_value: Some(true),
-        await_promise: Some(true),
-        user_gesture: None,
-        silent: None,
-      })
-      .await?;
-
-    if let Some(exception) = result.exception_details {
-      let text = if exception.text.is_empty() {
-        "Evaluation error".to_string()
-      } else {
-        exception.text
-      };
-      return Err(FerriError::Backend(text));
-    }
-    Ok(result.result.value)
+    self.value_in(Some(ctx_id), expression).await
   }
 
   // ---- Elements ----
@@ -893,24 +714,16 @@ impl CdpPage {
   /// the command outlives its time budget. Returns [`FerriError::InvalidSelector`] when nothing matches
   /// `selector`.
   pub async fn find_element(&self, selector: &str) -> Result<AnyElement> {
-    let doc = self.cmd("DOM.getDocument", serde_json::json!({"depth": 0})).await?;
-    let root_id = doc
-      .get("root")
-      .and_then(|r| r.get("nodeId"))
-      .and_then(serde_json::Value::as_i64)
-      .ok_or_else(|| FerriError::protocol("DOM.getDocument", "No document root"))?;
-
-    let result = self
-      .cmd(
-        "DOM.querySelector",
-        serde_json::json!({"nodeId": root_id, "selector": selector}),
-      )
-      .await?;
-
-    let node_id = result
-      .get("nodeId")
-      .and_then(serde_json::Value::as_i64)
-      .ok_or_else(|| FerriError::protocol("DOM.querySelector", format!("'{selector}' not found")))?;
+    let document = GetDocument {
+      depth: Some(0),
+      ..GetDocument::default()
+    };
+    let root = self.send_typed(&document).await?.root;
+    let query = QuerySelector {
+      node_id: root.node_id,
+      selector,
+    };
+    let node_id = self.send_typed(&query).await?.node_id;
 
     if node_id == 0 {
       return Err(FerriError::invalid_selector(selector, "not found"));
@@ -974,45 +787,15 @@ impl CdpPage {
       None => None,
     };
 
-    let mut params = serde_json::json!({
-      "expression": js,
-      "returnByValue": false,
-    });
-    if let Some(ctx_id) = context_id {
-      params["contextId"] = serde_json::json!(ctx_id);
-    }
-
-    let result = self.cmd("Runtime.evaluate", params).await?;
-
-    if let Some(exception) = result.get("exceptionDetails") {
-      // `text` is typically the short prefix Chrome attaches
-      // ("Uncaught"); the real message lives on
-      // `exception.exception.description` (V8 format) or
-      // `exception.exception.value`. Combine so the caller's
-      // `err.contains("strict mode violation")` / similar checks
-      // actually see the engine-thrown payload.
-      let text = exception.get("text").and_then(|v| v.as_str()).unwrap_or("");
-      let inner = exception
-        .get("exception")
-        .and_then(|e| {
-          e.get("description")
-            .and_then(|v| v.as_str())
-            .or_else(|| e.get("value").and_then(|v| v.as_str()))
-        })
-        .unwrap_or("");
-      let combined = match (text.is_empty(), inner.is_empty()) {
-        (false, false) => format!("{text}: {inner}"),
-        (false, true) => text.to_string(),
-        (true, false) => inner.to_string(),
-        (true, true) => "Evaluation error".to_string(),
-      };
-      return Err(FerriError::evaluation(combined));
-    }
-
-    let object_id = result
-      .get("result")
-      .and_then(|r| r.get("objectId"))
-      .and_then(|v| v.as_str())
+    let evaluate = Evaluate {
+      expression: js,
+      context_id,
+      return_by_value: Some(false),
+      ..Evaluate::default()
+    };
+    let answer = self.send_typed(&evaluate).await?;
+    let object_id = remote::outcome(answer.result, answer.exception_details.as_deref())?
+      .object_id
       .ok_or_else(|| FerriError::protocol("Runtime.evaluate", "JS did not return a DOM element"))?;
 
     Ok(AnyElement::Cdp(CdpElement {
@@ -1032,22 +815,11 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Runtime.evaluate`, the target has closed, or the command outlives
   /// its time budget.
   pub async fn content(&self) -> Result<String> {
-    let mut result = self
-      .cmd_raw(
-        "Runtime.evaluate",
-        r#"{"expression":"document.documentElement.outerHTML","returnByValue":true}"#,
-      )
-      .await?;
-    Ok(
-      result
-        .get_mut("result")
-        .and_then(|r| r.get_mut("value"))
-        .and_then(|v| match v.take() {
-          serde_json::Value::String(s) => Some(s),
-          _ => None,
-        })
-        .unwrap_or_default(),
-    )
+    let html = self.value_in(None, "document.documentElement.outerHTML").await?;
+    Ok(match html {
+      Some(serde_json::Value::String(html)) => html,
+      _ => String::new(),
+    })
   }
 
   /// # Errors
@@ -1055,26 +827,17 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Page.getFrameTree` or `Page.setDocumentContent`, the target has
   /// closed, or the command outlives its time budget. Also fails when the frame tree has no main frame.
   pub async fn set_content(&self, html: &str) -> Result<()> {
-    let frame_id = self
-      .main_frame_id
-      .get_or_try_init(|| async {
-        let tree = self.cmd("Page.getFrameTree", super::super::empty_params()).await?;
-        tree
-          .get("frameTree")
-          .and_then(|f| f.get("frame"))
-          .and_then(|f| f.get("id"))
-          .and_then(|v| v.as_str())
-          .map(std::string::ToString::to_string)
-          .ok_or_else(|| FerriError::protocol("Page.getFrameTree", "no main frame"))
-      })
-      .await?;
+    let frame_id = self.main_frame_id().await?;
 
     // Selector engine is already injected via Page.addScriptToEvaluateOnNewDocument
     // during page setup, so setDocumentContent triggers it automatically.
-    self
-      .send_typed(&ferridriver_cdp_proto::page::SetDocumentContent { frame_id, html })
-      .await?;
+    self.send_typed(&SetDocumentContent { frame_id, html }).await?;
     Ok(())
+  }
+
+  async fn main_frame_id(&self) -> Result<&str> {
+    let ask = || async { Ok(self.send_typed(&GetFrameTree {}).await?.frame_tree.frame.id) };
+    self.main_frame_id.get_or_try_init(ask).await.map(String::as_str)
   }
 
   /// Set the main frame's HTML and immediately evaluate `check_js` in a single
@@ -1087,28 +850,14 @@ impl CdpPage {
   /// fails; an evaluation error in `check_js` is surfaced as `Ok(None)` so the
   /// caller falls back to lifecycle waiting.
   pub async fn set_content_and_check(&self, html: &str, check_js: &str) -> Result<Option<serde_json::Value>> {
-    let frame_id = self
-      .main_frame_id
-      .get_or_try_init(|| async {
-        let tree = self.cmd("Page.getFrameTree", super::super::empty_params()).await?;
-        tree
-          .get("frameTree")
-          .and_then(|f| f.get("frame"))
-          .and_then(|f| f.get("id"))
-          .and_then(|v| v.as_str())
-          .map(std::string::ToString::to_string)
-          .ok_or_else(|| FerriError::protocol("Page.getFrameTree", "no main frame"))
-      })
-      .await?;
+    let frame_id = self.main_frame_id().await?;
 
-    let set_cmd = ferridriver_cdp_proto::page::SetDocumentContent { frame_id, html };
-    let check_cmd = ferridriver_cdp_proto::runtime::Evaluate {
+    let set_cmd = SetDocumentContent { frame_id, html };
+    let check_cmd = Evaluate {
       expression: check_js,
-      context_id: None,
       return_by_value: Some(true),
       await_promise: Some(false),
-      user_gesture: None,
-      silent: None,
+      ..Evaluate::default()
     };
     let (set_res, check_res) = tokio::join!(self.send_typed(&set_cmd), self.send_typed(&check_cmd));
     set_res?;

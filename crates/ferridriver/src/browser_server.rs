@@ -14,6 +14,13 @@
 //! `DevTools` connection of its own that attaches to every target before it
 //! runs, so a client's contexts reach the proxy without knowing its password.
 
+use ferridriver_cdp_proto::fetch::{
+  AuthChallengeResponse, AuthChallengeSource, AuthRequiredEvent, ContinueRequest, ContinueWithAuth, Enable,
+  RequestPattern, Response as AuthAnswer,
+};
+use ferridriver_cdp_proto::runtime::RunIfWaitingForDebugger;
+use ferridriver_cdp_proto::target::SetAutoAttach;
+use ferridriver_cdp_proto::{CdpEvent, Command};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -377,8 +384,55 @@ async fn join(
   Ok(())
 }
 
-fn auto_attach() -> serde_json::Value {
-  serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true })
+/// Hold every target until it is told to run, on a session of its own.
+const AUTO_ATTACH: SetAutoAttach = SetAutoAttach {
+  auto_attach: true,
+  wait_for_debugger_on_start: true,
+  flatten: Some(true),
+  filter: None,
+};
+
+/// What the browser sends: an answer by its `id`, or an event.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Told {
+  #[serde(default)]
+  id: Option<u64>,
+  #[serde(default)]
+  error: Option<serde_json::Value>,
+  #[serde(default)]
+  session_id: Option<String>,
+  #[serde(default)]
+  method: String,
+  #[serde(default)]
+  params: Option<Box<serde_json::value::RawValue>>,
+}
+
+impl Told {
+  fn event(&self) -> Option<CdpEvent> {
+    let params = self.params.as_ref()?;
+    CdpEvent::parse(&self.method, params.get().as_bytes()).ok()?
+  }
+}
+
+/// A command in the envelope it is sent in.
+fn command_text<C: Command>(id: u64, session: Option<&str>, command: &C) -> String {
+  #[derive(serde::Serialize)]
+  #[serde(rename_all = "camelCase")]
+  struct Envelope<'a, C> {
+    id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
+    method: &'static str,
+    params: &'a C,
+  }
+  let envelope = Envelope {
+    id,
+    session_id: session,
+    method: C::METHOD,
+    params: command,
+  };
+  serde_json::to_string(&envelope).unwrap_or_default()
 }
 
 /// Connect to the browser at `upstream` and answer the proxy's challenges on
@@ -393,21 +447,23 @@ async fn answer_proxy_challenges(
     .await
     .map_err(|e| refused(&e))?;
   let (mut sink, mut stream) = socket.split();
-  let attach = serde_json::json!({ "id": 0, "method": "Target.setAutoAttach", "params": auto_attach() });
   sink
-    .send(Message::Text(attach.to_string().into()))
+    .send(Message::Text(command_text(0, None, &AUTO_ATTACH).into()))
     .await
     .map_err(|e| refused(&e))?;
   let mut early = Vec::new();
   loop {
     let message = match stream.next().await {
-      Some(Ok(Message::Text(text))) => serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default(),
+      Some(Ok(Message::Text(text))) => match serde_json::from_str::<Told>(&text) {
+        Ok(told) => told,
+        Err(_) => continue,
+      },
       Some(Ok(_)) => continue,
       Some(Err(e)) => return Err(refused(&e)),
       None => return Err(refused(&"the browser closed the connection")),
     };
-    if message["id"] == 0 {
-      if let Some(error) = message.get("error") {
+    if message.id == Some(0) {
+      if let Some(error) = &message.error {
         return Err(refused(error));
       }
       break;
@@ -429,7 +485,7 @@ async fn answer_proxy_challenges(
     }
     while let Some(Ok(message)) = stream.next().await {
       if let Message::Text(text) = message
-        && let Ok(message) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Ok(message) = serde_json::from_str::<Told>(&text)
         && answers.handle(&message).await.is_err()
       {
         return;
@@ -456,62 +512,73 @@ struct ProxyAnswers {
 }
 
 impl ProxyAnswers {
-  async fn command(
+  async fn command<C: Command>(
     &mut self,
-    session: &str,
-    method: &str,
-    params: serde_json::Value,
+    session: Option<&str>,
+    command: &C,
   ) -> std::result::Result<(), tokio_tungstenite::tungstenite::Error> {
     self.next_id += 1;
-    let message = serde_json::json!({ "id": self.next_id, "sessionId": session, "method": method, "params": params });
-    self.sink.send(Message::Text(message.to_string().into())).await
+    let text = command_text(self.next_id, session, command);
+    self.sink.send(Message::Text(text.into())).await
   }
 
-  async fn handle(
-    &mut self,
-    message: &serde_json::Value,
-  ) -> std::result::Result<(), tokio_tungstenite::tungstenite::Error> {
-    let session = message["sessionId"].as_str().unwrap_or_default().to_string();
-    let params = &message["params"];
-    match message["method"].as_str() {
-      Some("Target.attachedToTarget") => {
-        let Some(attached) = params["sessionId"].as_str() else {
-          return Ok(());
-        };
+  async fn handle(&mut self, told: &Told) -> std::result::Result<(), tokio_tungstenite::tungstenite::Error> {
+    let session = told.session_id.as_deref();
+    match told.event() {
+      Some(CdpEvent::TargetAttachedToTarget(event)) => {
+        let attached = Some(event.session_id.as_str());
         // In order on one session: interception is on before the target
         // runs, and the targets it starts are held the same way.
-        let fetch = serde_json::json!({ "handleAuthRequests": true, "patterns": [{ "urlPattern": "*" }] });
-        self.command(attached, "Fetch.enable", fetch).await?;
-        self.command(attached, "Target.setAutoAttach", auto_attach()).await?;
-        self
-          .command(attached, "Runtime.runIfWaitingForDebugger", serde_json::json!({}))
-          .await
-      },
-      Some("Fetch.requestPaused") => {
-        let request = serde_json::json!({ "requestId": params["requestId"] });
-        self.command(&session, "Fetch.continueRequest", request).await
-      },
-      Some("Fetch.authRequired") => {
-        let request = params["requestId"].as_str().unwrap_or_default().to_string();
-        let response = if params["authChallenge"]["source"] != "Proxy" {
-          serde_json::json!({ "response": "Default" })
-        } else if !self.answered.contains(&request) {
-          if self.answered.len() >= ANSWERED_REMEMBERED {
-            self.answered.clear();
-          }
-          self.answered.insert(request.clone());
-          serde_json::json!({
-            "response": "ProvideCredentials",
-            "username": self.credentials.username,
-            "password": self.credentials.password,
-          })
-        } else {
-          serde_json::json!({ "response": "CancelAuth" })
+        let everything = [RequestPattern {
+          url_pattern: Some("*".to_string()),
+          ..RequestPattern::default()
+        }];
+        let intercept = Enable {
+          patterns: Some(&everything),
+          handle_auth_requests: Some(true),
         };
-        let answer = serde_json::json!({ "requestId": request, "authChallengeResponse": response });
-        self.command(&session, "Fetch.continueWithAuth", answer).await
+        self.command(attached, &intercept).await?;
+        self.command(attached, &AUTO_ATTACH).await?;
+        self.command(attached, &RunIfWaitingForDebugger {}).await
+      },
+      Some(CdpEvent::FetchRequestPaused(event)) => {
+        let go_on = ContinueRequest {
+          request_id: &event.request_id,
+          ..ContinueRequest::default()
+        };
+        self.command(session, &go_on).await
+      },
+      Some(CdpEvent::FetchAuthRequired(event)) => {
+        let answer = ContinueWithAuth {
+          request_id: &event.request_id,
+          auth_challenge_response: self.answer(&event),
+        };
+        self.command(session, &answer).await
       },
       _ => Ok(()),
+    }
+  }
+
+  fn answer(&mut self, event: &AuthRequiredEvent) -> AuthChallengeResponse {
+    let refused = |response| AuthChallengeResponse {
+      response,
+      username: None,
+      password: None,
+    };
+    if event.auth_challenge.source != Some(AuthChallengeSource::Proxy) {
+      return refused(AuthAnswer::Default);
+    }
+    if self.answered.contains(&event.request_id) {
+      return refused(AuthAnswer::CancelAuth);
+    }
+    if self.answered.len() >= ANSWERED_REMEMBERED {
+      self.answered.clear();
+    }
+    self.answered.insert(event.request_id.clone());
+    AuthChallengeResponse {
+      response: AuthAnswer::ProvideCredentials,
+      username: Some(self.credentials.username.clone()),
+      password: Some(self.credentials.password.clone()),
     }
   }
 }

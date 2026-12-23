@@ -1,5 +1,15 @@
 //! `CdpPage` screenshots, screencast, PDF export, and accessibility tree.
 
+use ferridriver_cdp_proto::CdpEvent;
+use ferridriver_cdp_proto::accessibility::{AXPropertyName, AXValue, GetFullAXTree};
+use ferridriver_cdp_proto::dom::Rgba;
+use ferridriver_cdp_proto::emulation::SetDefaultBackgroundColorOverride;
+use ferridriver_cdp_proto::page::{
+  CaptureScreenshot, CaptureScreenshotFormat, GetLayoutMetrics, PrintToPDF, ScreencastFrameAck, StartScreencast,
+  StartScreencastFormat, StopScreencast, Viewport,
+};
+use ferridriver_types::protocol::name_of;
+
 use super::*;
 
 impl CdpPage {
@@ -13,12 +23,12 @@ impl CdpPage {
   /// or the command outlives its time budget.
   pub async fn set_background_color(&self, color: Option<BackgroundColor>) -> Result<()> {
     self
-      .send_typed(&ferridriver_cdp_proto::emulation::SetDefaultBackgroundColorOverride {
-        color: color.map(|c| ferridriver_cdp_proto::emulation::Rgba {
-          r: c.r,
-          g: c.g,
-          b: c.b,
-          a: c.a,
+      .send_typed(&SetDefaultBackgroundColorOverride {
+        color: color.map(|c| Rgba {
+          r: c.r.into(),
+          g: c.g.into(),
+          b: c.b.into(),
+          a: Some(c.a),
         }),
       })
       .await?;
@@ -41,19 +51,14 @@ impl CdpPage {
   }
 
   async fn take_screenshot_inner(&self, capture: ScreenshotCapture) -> Result<Vec<u8>> {
-    let metrics = self.cmd("Page.getLayoutMetrics", super::super::empty_params()).await?;
-    let metric = |object: &str, key: &str| {
-      metrics
-        .get(object)
-        .and_then(|v| v.get(key))
-        .and_then(serde_json::Value::as_f64)
-    };
-    let page_scale = metric("visualViewport", "scale").unwrap_or(1.0);
+    let metrics = self.send_typed(&GetLayoutMetrics {}).await?;
+    let visual = &metrics.visual_viewport;
+    let page_scale = if visual.scale > 0.0 { visual.scale } else { 1.0 };
     let document_rect = match (capture.document_rect, capture.viewport_rect) {
       (Some(rect), _) => rect,
       (None, Some(viewport)) => crate::options::ClipRect {
-        x: metric("visualViewport", "pageX").unwrap_or(0.0) + viewport.x,
-        y: metric("visualViewport", "pageY").unwrap_or(0.0) + viewport.y,
+        x: visual.page_x + viewport.x,
+        y: visual.page_y + viewport.y,
         width: (viewport.width / page_scale + 1e-3).floor(),
         height: (viewport.height / page_scale + 1e-3).floor(),
       },
@@ -70,45 +75,35 @@ impl CdpPage {
       // The deviceScaleFactor override does not reach the layout
       // metrics, so an emulated one wins over the computed ratio.
       let overridden = self
-        .last_metrics_params
+        .last_metrics
         .lock()
-        .ok()
-        .and_then(|p| {
-          p.as_ref()
-            .and_then(|p| p.get("deviceScaleFactor"))
-            .and_then(serde_json::Value::as_f64)
-        })
-        .filter(|dsf| *dsf > 0.0);
-      let computed = match (metric("contentSize", "width"), metric("cssContentSize", "width")) {
-        (Some(device), Some(css)) if css > 0.0 => Some(device / css),
-        _ => None,
-      };
-      clip_scale /= overridden.or(computed).filter(|dsf| *dsf > 0.0).unwrap_or(1.0);
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map(|metrics| metrics.device_scale_factor)
+        .filter(|factor| *factor > 0.0);
+      let computed = metrics.content_size.width / metrics.css_content_size.width;
+      let computed = Some(computed).filter(|factor| factor.is_finite() && *factor > 0.0);
+      clip_scale /= overridden.or(computed).unwrap_or(1.0);
     }
     let transcode_from_png = self.flavor.is_lightpanda() && capture.format != ImageFormat::Png;
-    let wire_format = if transcode_from_png {
-      "png"
-    } else {
-      match capture.format {
-        ImageFormat::Png => "png",
-        ImageFormat::Jpeg => "jpeg",
-        ImageFormat::Webp => "webp",
-      }
+    let format = match capture.format {
+      ImageFormat::Jpeg if !transcode_from_png => CaptureScreenshotFormat::Jpeg,
+      ImageFormat::Webp if !transcode_from_png => CaptureScreenshotFormat::Webp,
+      _ => CaptureScreenshotFormat::Png,
     };
-    let mut params = serde_json::json!({
-      "format": wire_format,
-      "clip": {
-        "x": document_rect.x,
-        "y": document_rect.y,
-        "width": document_rect.width,
-        "height": document_rect.height,
-        "scale": clip_scale,
-      },
-      "captureBeyondViewport": !capture.fits_viewport,
-    });
-    if !transcode_from_png && let Some(quality) = capture.quality {
-      params["quality"] = serde_json::json!(quality);
-    }
+    let shot = CaptureScreenshot {
+      format: Some(format),
+      clip: Some(Viewport {
+        x: document_rect.x,
+        y: document_rect.y,
+        width: document_rect.width,
+        height: document_rect.height,
+        scale: clip_scale,
+      }),
+      capture_beyond_viewport: Some(!capture.fits_viewport),
+      quality: capture.quality.filter(|_| !transcode_from_png).map(Into::into),
+      ..CaptureScreenshot::default()
+    };
     // Capturing beyond the viewport resets touch emulation in Chromium
     // (crbug.com/558509412), so a page that had it gets it back.
     let had_touch = !capture.fits_viewport
@@ -119,19 +114,14 @@ impl CdpPage {
         .flatten()
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let bytes = screenshot::capture(&self.transport, self.session_id.as_deref(), params).await?;
+    let bytes = screenshot::capture(&self.transport, self.session_id.as_deref(), &shot).await?;
     let bytes = if transcode_from_png && capture.format != ImageFormat::Png {
       crate::imaging::convert(&bytes, None, None, capture.format, capture.quality)?
     } else {
       bytes
     };
     if had_touch {
-      self
-        .send_typed(&ferridriver_cdp_proto::emulation::SetTouchEmulationEnabled {
-          enabled: true,
-          max_touch_points: Some(5),
-        })
-        .await?;
+      self.send_typed(&settings::TOUCH).await?;
     }
     Ok(bytes)
   }
@@ -168,12 +158,13 @@ impl CdpPage {
     Self::spawn_screencast_listener(Arc::clone(&self.transport), self.session_id.clone(), tx, shutdown_rx);
 
     self
-      .send_typed(&ferridriver_cdp_proto::page::StartScreencast {
-        format: Some("jpeg"),
-        quality: Some(quality),
-        max_width: Some(max_width),
-        max_height: Some(max_height),
+      .send_typed(&StartScreencast {
+        format: Some(StartScreencastFormat::Jpeg),
+        quality: Some(quality.into()),
+        max_width: Some(max_width.into()),
+        max_height: Some(max_height.into()),
         every_nth_frame: Some(1),
+        ..StartScreencast::default()
       })
       .await
       .map_err(|e| map_cdp_unsupported(e, "screencast / video recording is not supported by this browser"))?;
@@ -188,7 +179,7 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Page.stopScreencast`, the target has closed, or the command outlives
   /// its time budget.
   pub async fn stop_screencast(&self) -> Result<()> {
-    self.send_typed(&ferridriver_cdp_proto::page::StopScreencast {}).await?;
+    self.send_typed(&StopScreencast {}).await?;
     Ok(())
   }
 
@@ -249,62 +240,43 @@ impl CdpPage {
   }
 
   fn process_screencast_event(
-    event: &serde_json::Value,
+    message: &CdpMessage,
     session_id: Option<&Arc<str>>,
     transport: &Arc<CdpTransport>,
     frame_tx: &tokio::sync::mpsc::UnboundedSender<crate::backend::screencast::RawScreencastFrame>,
   ) {
-    if let Some(expected_sid) = session_id {
-      let event_sid = event.get("sessionId").and_then(|v| v.as_str());
-      if event_sid != Some(&**expected_sid) {
-        return;
-      }
-    }
-    if event.get("method").and_then(|m| m.as_str()) != Some("Page.screencastFrame") {
+    if session_id.is_some() && message.session() != session_id.map(|session| &**session) {
       return;
     }
-    let Some(params) = event.get("params") else { return };
-    let metadata = params.get("metadata");
-    let timestamp = metadata
-      .and_then(|m| m.get("timestamp"))
-      .and_then(serde_json::Value::as_f64)
-      .unwrap_or_else(|| {
-        std::time::SystemTime::now()
-          .duration_since(std::time::UNIX_EPOCH)
-          .unwrap_or_default()
-          .as_secs_f64()
-      });
-    let parse_dim = |key: &str| -> Option<u32> {
-      let val = metadata?.get(key)?;
-      val.as_u64().and_then(|n| u32::try_from(n).ok()).or_else(|| {
-        val
-          .as_f64()
-          .filter(|v| v.is_finite() && *v > 0.0)
-          .and_then(|v| format!("{:.0}", v.round()).parse::<u32>().ok())
-      })
+    let Some(CdpEvent::PageScreencastFrame(event)) = message.event() else {
+      return;
     };
-    let device_width = parse_dim("deviceWidth");
-    let device_height = parse_dim("deviceHeight");
-    if let Some(data_str) = params.get("data").and_then(|v| v.as_str())
-      && let Ok(jpeg_bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data_str)
-    {
+    let metadata = &event.metadata;
+    let timestamp = metadata.timestamp.unwrap_or_else(|| {
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+    });
+    let pixels = |size: f64| {
+      let size = f64_to_u64_saturating(size.round());
+      u32::try_from(size).ok().filter(|size| *size > 0)
+    };
+    if let Ok(data) = base64::engine::general_purpose::STANDARD.decode(&event.data) {
       let _ = frame_tx.send(crate::backend::screencast::RawScreencastFrame {
-        data: jpeg_bytes,
+        data,
         timestamp,
-        device_width,
-        device_height,
+        device_width: pixels(metadata.device_width),
+        device_height: pixels(metadata.device_height),
       });
     }
-    let ack_id = params.get("sessionId").and_then(serde_json::Value::as_i64).unwrap_or(0);
-    let t = Arc::clone(transport);
-    let sid = session_id.cloned();
+    let ack = ScreencastFrameAck {
+      session_id: event.session_id,
+    };
+    let transport = Arc::clone(transport);
+    let session = session_id.cloned();
     tokio::spawn(async move {
-      let _ = t
-        .send(
-          sid.as_deref(),
-          &ferridriver_cdp_proto::page::ScreencastFrameAck { session_id: ack_id },
-        )
-        .await;
+      let _ = transport.send(session.as_deref(), &ack).await;
     });
   }
 
@@ -357,23 +329,24 @@ impl CdpPage {
     let footer_template = opts.footer_template.unwrap_or_default();
     let page_ranges = opts.page_ranges.unwrap_or_default();
     let result = self
-      .send_typed(&ferridriver_cdp_proto::page::PrintToPdf {
-        landscape: opts.landscape.unwrap_or(false),
-        display_header_footer: opts.display_header_footer.unwrap_or(false),
-        header_template: &header_template,
-        footer_template: &footer_template,
-        print_background: opts.print_background.unwrap_or(false),
-        scale: opts.scale.unwrap_or(1.0),
-        paper_width,
-        paper_height,
-        margin_top,
-        margin_bottom,
-        margin_left,
-        margin_right,
-        page_ranges: &page_ranges,
-        prefer_css_page_size: opts.prefer_css_page_size.unwrap_or(false),
-        generate_tagged_pdf: opts.tagged.unwrap_or(false),
-        generate_document_outline: opts.outline.unwrap_or(false),
+      .send_typed(&PrintToPDF {
+        landscape: Some(opts.landscape.unwrap_or(false)),
+        display_header_footer: Some(opts.display_header_footer.unwrap_or(false)),
+        header_template: Some(&header_template),
+        footer_template: Some(&footer_template),
+        print_background: Some(opts.print_background.unwrap_or(false)),
+        scale: Some(opts.scale.unwrap_or(1.0)),
+        paper_width: Some(paper_width),
+        paper_height: Some(paper_height),
+        margin_top: Some(margin_top),
+        margin_bottom: Some(margin_bottom),
+        margin_left: Some(margin_left),
+        margin_right: Some(margin_right),
+        page_ranges: Some(&page_ranges),
+        prefer_css_page_size: Some(opts.prefer_css_page_size.unwrap_or(false)),
+        generate_tagged_pdf: Some(opts.tagged.unwrap_or(false)),
+        generate_document_outline: Some(opts.outline.unwrap_or(false)),
+        transfer_mode: None,
       })
       .await?;
     base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &result.data)
@@ -398,7 +371,7 @@ impl CdpPage {
   /// outlives its time budget. Also fails when it returns no nodes.
   pub async fn accessibility_tree_with_depth(&self, depth: i32) -> Result<Vec<AxNodeData>> {
     let result = self
-      .send_typed(&ferridriver_cdp_proto::accessibility::GetFullAxTree {
+      .send_typed(&GetFullAXTree {
         depth: Some(i64::from(depth)),
         frame_id: None,
       })
@@ -408,7 +381,7 @@ impl CdpPage {
       .nodes
       .into_iter()
       .map(|node| {
-        let ax_str = |v: Option<ferridriver_cdp_proto::accessibility::AxValue>| -> Option<String> {
+        let ax_str = |v: Option<AXValue>| -> Option<String> {
           v.and_then(|av| av.value)
             .and_then(|val| val.as_str().map(std::string::ToString::to_string))
         };
@@ -416,8 +389,9 @@ impl CdpPage {
           .properties
           .unwrap_or_default()
           .into_iter()
+          .filter(|p| p.name != AXPropertyName::Unknown)
           .map(|p| AxProperty {
-            name: p.name.to_lowercase(),
+            name: name_of(p.name).to_lowercase(),
             value: p.value.value,
           })
           .collect();

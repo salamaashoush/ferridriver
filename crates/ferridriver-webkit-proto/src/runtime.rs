@@ -242,7 +242,11 @@ pub struct CallFunctionOnResponse {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallArgument {
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "crate::present",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub value: Option<Value>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub object_id: Option<String>,

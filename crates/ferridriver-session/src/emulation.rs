@@ -13,6 +13,7 @@
 use std::sync::Arc;
 
 use ferridriver::backend::AnyPage;
+use ferridriver::cdp::emulation::ClearGeolocationOverride;
 use ferridriver::options::{
   BrowserContextOptions, EmulateMediaOptions, Geolocation, MediaOverride, ScreenSize, ViewportOption,
 };
@@ -567,9 +568,7 @@ async fn apply_geolocation(
     if backend == BackendKind::Chromium {
       for target in target_pages {
         if let Ok(cdp) = ctx_ref.new_cdp_session(target).await {
-          let _ = cdp
-            .send("Emulation.clearGeolocationOverride", serde_json::json!({}))
-            .await;
+          let _ = cdp.execute(&ClearGeolocationOverride {}).await;
           let _ = cdp.detach().await;
         }
       }

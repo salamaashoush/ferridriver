@@ -12,7 +12,6 @@ pub struct Size {
   pub height: f64,
 }
 
-#[expect(clippy::struct_field_names, reason = "these are the names of the protocol")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Viewport {
@@ -480,7 +479,6 @@ pub struct AdoptNodeResponse {
   pub remote_object: Option<crate::runtime::RemoteObject>,
 }
 
-#[expect(clippy::struct_field_names, reason = "these are the names of the protocol")]
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdoptNode<'a> {

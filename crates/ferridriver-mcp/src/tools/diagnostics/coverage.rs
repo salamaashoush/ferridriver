@@ -224,13 +224,14 @@ mod tests {
       url: "https://site.example/app.js".into(),
       script_id: "1".into(),
       source: Some("a".repeat(1000)),
-      functions: vec![json!({
+      functions: serde_json::from_value(json!([{
         "functionName": "",
         "ranges": [
           { "startOffset": 0, "endOffset": 1000, "count": 1 },
           { "startOffset": 200, "endOffset": 1000, "count": 0 }
         ]
-      })],
+      }]))
+      .unwrap(),
     }];
     let css = vec![CssCoverageEntry {
       url: "https://site.example/site.css".into(),

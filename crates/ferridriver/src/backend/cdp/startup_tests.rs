@@ -56,7 +56,9 @@ async fn closing_an_attached_browser_disconnects_retained_protocol_handles() {
     "close left retained protocol handles connected"
   );
   assert!(matches!(
-    retained.send_command(None, "Browser.getVersion", &json!({})).await,
+    retained
+      .send(None, &ferridriver_cdp_proto::browser::GetVersion {})
+      .await,
     Err(crate::FerriError::TargetClosed { .. })
   ));
   let methods = tokio::time::timeout(std::time::Duration::from_secs(1), server)

@@ -205,9 +205,9 @@ impl Frame {
         },
         PageEvent::FrameNavigated(info) if self.is_described_by(&info, main) => {
           if wanted(&info.url) {
-            break match document.take() {
+            break match document.take().filter(|response| is_of_document(response, &info.url)) {
               Some(response) => Some(response),
-              None => self.late_document_response(&mut events, main).await,
+              None => self.late_document_response(&mut events, main, &info.url).await,
             };
           }
           document = None;
@@ -246,6 +246,7 @@ impl Frame {
     &self,
     events: &mut crate::events::EventSubscription<crate::events::PageEvent>,
     main: bool,
+    url: &str,
   ) -> Option<crate::network::Response> {
     let deadline = tokio::time::Instant::now() + crate::network::NAV_REQUEST_GRACE;
     while let Ok(Some(event)) = tokio::time::timeout_at(deadline, events.recv()).await {
@@ -254,6 +255,7 @@ impl Frame {
         && response
           .frame_id()
           .is_some_and(|id| id == &*self.id || (main && id == &*self.page.main_frame().id))
+        && is_of_document(&response, url)
       {
         return Some(response);
       }
@@ -740,4 +742,13 @@ fn remaining_timeout(deadline: Option<tokio::time::Instant>) -> Option<u64> {
       left => Some(u64::try_from(left).unwrap_or(u64::MAX)),
     },
   }
+}
+
+/// Whether `response` brought the document now at `url`. The one before it
+/// may still be on its way when a navigation starts, and arrive in between.
+fn is_of_document(response: &crate::network::Response, url: &str) -> bool {
+  fn document(url: &str) -> &str {
+    url.split_once('#').map_or(url, |(document, _)| document)
+  }
+  document(response.url()) == document(url)
 }

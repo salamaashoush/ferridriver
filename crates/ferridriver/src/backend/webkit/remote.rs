@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 
-use ferridriver_webkit_proto::runtime::{CallArgument, ObjectSubtype, ObjectType, PropertyPreview, RemoteObject};
+use ferridriver_webkit_proto::runtime::{CallArgument, ObjectSubtype, ObjectType, RemoteObject};
 use serde_json::Value;
 
+use crate::backend::remote_value::{RemoteKind, RemoteTold};
 use crate::error::{FerriError, Result};
 use crate::js_handle::{EvaluateResult, HandleRemote, JSHandleBacking};
-use crate::protocol::{SerializationContext, SerializedValue, SpecialValue};
+use crate::protocol::SerializedValue;
 
 /// What a script ended with, or the error it threw.
 pub(super) fn outcome(result: RemoteObject, thrown: Option<bool>) -> Result<RemoteObject> {
@@ -74,65 +75,33 @@ pub(super) fn backing(object: &RemoteObject) -> JSHandleBacking {
   if let Some(id) = &object.object_id {
     return JSHandleBacking::Remote(HandleRemote::WebKit(Arc::from(id.as_str())));
   }
-  JSHandleBacking::Value(value(object))
+  JSHandleBacking::Value(told(object).value())
 }
 
-fn value(object: &RemoteObject) -> SerializedValue {
-  // `null` stands for NaN and 0 for -0; only the description tells.
-  if object.r#type == ObjectType::Number
-    && let Some(special) = object
-      .description
-      .as_deref()
-      .and_then(crate::backend::remote_value::unserializable)
-  {
-    return special;
-  }
-  match &object.value {
-    None | Some(Value::Null) if object.r#type == ObjectType::Undefined => {
-      SerializedValue::Special(SpecialValue::Undefined)
+fn told(object: &RemoteObject) -> RemoteTold<'_> {
+  RemoteTold {
+    kind: match (object.r#type, object.subtype) {
+      (_, Some(ObjectSubtype::Node)) => RemoteKind::Node,
+      (_, Some(ObjectSubtype::Array)) => RemoteKind::Array,
+      (ObjectType::Number, _) => RemoteKind::Number,
+      (ObjectType::Undefined, _) => RemoteKind::Undefined,
+      _ => RemoteKind::Other,
     },
-    None | Some(Value::Null) => SerializedValue::Special(SpecialValue::Null),
-    Some(value) => SerializedValue::from_json(value, &mut SerializationContext::default()),
+    value: object.value.as_ref(),
+    unserializable: None,
+    description: object.description.as_deref(),
   }
 }
 
 /// How a value reads in a message, after `wkExecutionContext.ts::renderPreview`.
 pub(super) fn preview(object: &RemoteObject) -> Option<String> {
-  if is_node(object) {
-    return Some("JSHandle@node".to_string());
-  }
-  match object.r#type {
-    ObjectType::Undefined => return Some("undefined".to_string()),
-    ObjectType::Number if object.description.is_some() => return object.description.clone(),
-    _ => {},
-  }
-  match &object.value {
-    Some(Value::String(text)) => return Some(text.clone()),
-    Some(value) => return Some(value.to_string()),
-    None => {},
-  }
   let properties = object
     .preview
     .as_ref()
     .and_then(|preview| preview.properties.as_deref());
-  match (object.description.as_deref(), properties) {
-    (Some("Object"), Some(properties)) => {
-      let tokens: Vec<String> = properties
-        .iter()
-        .map(|property| format!("{}: {}", property.name, told(property)))
-        .collect();
-      Some(format!("{{{}}}", tokens.join(", ")))
-    },
-    (_, Some(properties)) if object.subtype == Some(ObjectSubtype::Array) => {
-      let entries = properties
-        .iter()
-        .filter_map(|property| Some((property.name.parse().ok()?, told(property).to_string())));
-      Some(crate::backend::remote_value::sparse_array(entries.collect()))
-    },
-    (description, _) => description.map(str::to_string),
-  }
-}
-
-fn told(property: &PropertyPreview) -> &str {
-  property.value.as_deref().unwrap_or("undefined")
+  told(object).preview(properties.map(|properties| {
+    properties
+      .iter()
+      .map(|property| (property.name.as_str(), property.value.as_deref()))
+  }))
 }

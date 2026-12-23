@@ -205,8 +205,8 @@ mod tests {
       dispatcher.dispatch_message(&serde_json::to_vec(&created(session, 11)).unwrap());
       tokio::task::yield_now().await;
       assert_eq!(page.resolve_frame_context("frame").await.unwrap(), 11);
-      let barrier_params = json!({"expression":"0"});
-      let mut barrier = Box::pin(transport.send_command(Some(session), "Runtime.evaluate", &barrier_params));
+      let barrier_command = ferridriver_cdp_proto::browser::GetVersion {};
+      let mut barrier = Box::pin(transport.send(Some(session), &barrier_command));
       assert!(futures::poll!(&mut barrier).is_pending());
       let message = queued.try_recv().unwrap();
       let request: serde_json::Value = serde_json::from_slice(message.strip_suffix(&[0]).unwrap()).unwrap();
@@ -296,12 +296,15 @@ mod tests {
       json!({"method":"Runtime.executionContextsCleared","params":{}}),
       created("replacement"),
     ] {
+      let params = event["params"].to_string();
+      let event = ferridriver_cdp_proto::CdpEvent::parse(event["method"].as_str().unwrap(), params.as_bytes());
+      let event = event.unwrap().unwrap();
       CdpPage::handle_tracker_event(&event, &contexts, &Arc::default(), &notify, &Arc::from("main"), &sender);
     }
     let call = queued.try_recv().unwrap();
     assert_eq!(call.source.frame, "child");
     assert_eq!(call.source.page, "main");
-    assert_eq!(call.ctx_id, Some(11));
+    assert_eq!(call.ctx_id, 11);
     assert_eq!(call.args, vec![json!("sashoush")]);
     assert_eq!(contexts.read().unwrap().get("replacement"), Some(&11));
     assert!(!contexts.read().unwrap().contains_key("child"));
@@ -328,7 +331,7 @@ mod tests {
     );
     dispatcher.dispatch_message(&serde_json::to_vec(&serde_json::json!({
       "sessionId": "session", "method": "Fetch.requestPaused",
-      "params": { "requestId": "first-request", "request": { "url": "http://example.com/" } }
+      "params": { "requestId": "first-request", "frameId": "page", "request": { "url": "http://example.com/" } }
     }))?);
     let command = tokio::time::timeout(std::time::Duration::from_secs(1), write_rx.recv()).await;
     listener.abort();
@@ -367,17 +370,19 @@ mod tests {
       serde_json::json!({
         "sessionId": "session", "method": "Network.requestWillBeSent",
         "params": {"requestId": "document", "loaderId": "document", "type": "Document", "frameId": "page",
+          "initiator": {"type": "other"},
           "request": {"url": "http://example.com/", "method": "GET", "headers": {}}}
       }),
       serde_json::json!({
         "sessionId": "session", "method": "Network.responseReceived",
-        "params": {"requestId": "document", "response": {
+        "params": {"requestId": "document", "loaderId": "document", "response": {
           "url": "http://example.com/", "status": 200, "statusText": "OK", "headers": {}}}
       }),
       // An iframe's document: a navigation request too, but not the page's.
       serde_json::json!({
         "sessionId": "session", "method": "Network.requestWillBeSent",
         "params": {"requestId": "frame", "loaderId": "frame", "type": "Document", "frameId": "child",
+          "initiator": {"type": "parser"},
           "request": {"url": "http://example.com/frame", "method": "GET", "headers": {}}}
       }),
     ] {

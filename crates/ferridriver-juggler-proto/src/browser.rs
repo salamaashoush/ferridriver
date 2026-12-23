@@ -331,7 +331,7 @@ pub struct SetIgnoreHTTPSErrors<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub browser_context_id: Option<&'a str>,
   #[serde(rename = "ignoreHTTPSErrors")]
-  pub ignore_httpserrors: Option<bool>,
+  pub ignore_https_errors: Option<bool>,
 }
 
 impl Command for SetIgnoreHTTPSErrors<'_> {

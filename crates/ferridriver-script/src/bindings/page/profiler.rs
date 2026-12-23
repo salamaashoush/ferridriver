@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use ferridriver::cdp::profiler::{self, StartPreciseCoverage, StopPreciseCoverage, TakePreciseCoverage};
 use rquickjs::function::Opt;
 use rquickjs::{Ctx, Function, Value};
 
@@ -11,15 +12,30 @@ use super::callbacks::{PageCallbacks, SavedCallback, with_page_callbacks};
 use crate::bindings::convert::{FerriResultCtxExt, serde_from_js, throw_named};
 use crate::bindings::locator::LocatorJs;
 
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct JsPreciseCoverageOptions {
+  call_count: Option<bool>,
+  detailed: Option<bool>,
+  allow_triggered_updates: Option<bool>,
+}
+
+fn protocol_to_js<'js>(ctx: &Ctx<'js>, answer: &impl serde::Serialize) -> rquickjs::Result<Value<'js>> {
+  let answer = serde_json::to_value(answer)
+    .map_err(ferridriver::FerriError::from)
+    .into_js_with(ctx)?;
+  crate::bindings::convert::json_to_js(ctx, &answer)
+}
+
 impl PageJs {
   pub(super) async fn start_js_coverage_impl<'js>(
     &self,
     ctx: &Ctx<'js>,
     options: Opt<Value<'js>>,
   ) -> rquickjs::Result<Value<'js>> {
-    let options = match options.into_inner() {
+    let options: JsPreciseCoverageOptions = match options.into_inner() {
       Some(value) if !value.is_undefined() && !value.is_null() => serde_from_js(ctx, value)?,
-      _ => serde_json::json!({}),
+      _ => JsPreciseCoverageOptions::default(),
     };
     let context = self
       .inner
@@ -35,26 +51,15 @@ impl PageJs {
       ));
     }
     let session = context.new_cdp_session(&self.inner).await.into_js_with(ctx)?;
-    session
-      .send("Profiler.enable", serde_json::json!({}))
-      .await
-      .into_js_with(ctx)?;
-    let result = session
-      .send(
-        "Profiler.startPreciseCoverage",
-        serde_json::json!({
-          "callCount": options.get("callCount").and_then(serde_json::Value::as_bool).unwrap_or(false),
-          "detailed": options.get("detailed").and_then(serde_json::Value::as_bool).unwrap_or(true),
-          "allowTriggeredUpdates": options
-            .get("allowTriggeredUpdates")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
-        }),
-      )
-      .await
-      .into_js_with(ctx)?;
+    session.execute(&profiler::Enable {}).await.into_js_with(ctx)?;
+    let start = StartPreciseCoverage {
+      call_count: Some(options.call_count.unwrap_or(false)),
+      detailed: Some(options.detailed.unwrap_or(true)),
+      allow_triggered_updates: Some(options.allow_triggered_updates.unwrap_or(false)),
+    };
+    let result = session.execute(&start).await.into_js_with(ctx)?;
     *coverage = Some(session);
-    crate::bindings::convert::json_to_js(ctx, &result)
+    protocol_to_js(ctx, &result)
   }
 
   pub(super) async fn take_js_coverage_impl<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
@@ -66,11 +71,8 @@ impl PageJs {
         "page.takeJSCoverage: JavaScript coverage has not been started",
       ));
     };
-    let result = session
-      .send("Profiler.takePreciseCoverage", serde_json::json!({}))
-      .await
-      .into_js_with(ctx)?;
-    crate::bindings::convert::json_to_js(ctx, &result)
+    let result = session.execute(&TakePreciseCoverage {}).await.into_js_with(ctx)?;
+    protocol_to_js(ctx, &result)
   }
 
   pub(super) async fn stop_js_coverage_impl<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
@@ -82,15 +84,9 @@ impl PageJs {
         "page.stopJSCoverage: JavaScript coverage has not been started",
       ));
     };
-    let result = session
-      .send("Profiler.stopPreciseCoverage", serde_json::json!({}))
-      .await
-      .into_js_with(ctx)?;
-    session
-      .send("Profiler.disable", serde_json::json!({}))
-      .await
-      .into_js_with(ctx)?;
-    crate::bindings::convert::json_to_js(ctx, &result)
+    session.execute(&StopPreciseCoverage {}).await.into_js_with(ctx)?;
+    session.execute(&profiler::Disable {}).await.into_js_with(ctx)?;
+    crate::bindings::convert::json_to_js(ctx, &serde_json::json!({}))
   }
 
   pub(super) async fn start_cpu_profile_impl<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {

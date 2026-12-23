@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::location::{DOM_LIB_JS, PROBE_LIB_JS, probe, probe_exception};
+use crate::location::{DOM_LIB_JS, PROBE_LIB_JS, probe};
 use crate::source_map::{
   SourceMapCache, canonicalize_workspace_source, is_data_url, style_block_line, workspace_file_for_asset,
 };
@@ -22,6 +22,18 @@ use crate::types::{
   BoxModelSummary, CausalConsoleError, CausalContext, CausalNetworkFailure, CssProvenance, CssRuleMatch,
   DesignTokenMatch, HandlerProvenance, OwnerFrame, SiblingAlignment, SourceProvenance, ViewportRect,
 };
+use ferridriver::cdp::accessibility::{AXPropertyName, GetPartialAXTree, GetPartialAXTreeResponse};
+use ferridriver::cdp::css::{
+  CSSComputedStyleProperty, CSSMediaSource, CSSRule, CSSStyle, GetComputedStyleForNode, GetMatchedStylesForNode,
+  GetMatchedStylesForNodeResponse, SourceRange, StyleSheetOrigin,
+};
+use ferridriver::cdp::debugger::{GetScriptSource, Resume, SetSkipAllPauses};
+use ferridriver::cdp::dom::{DescribeNode, GetDocument, PseudoType, PushNodesByBackendIdsToFrontend, ResolveNode};
+use ferridriver::cdp::dom_debugger::GetEventListeners;
+use ferridriver::cdp::runtime::{
+  CallFunctionOn, Evaluate, GetProperties, GetPropertiesResponse, ReleaseObject, ReleaseObjectGroup, RemoteObject,
+};
+use ferridriver::cdp::{CdpEvent, Command, css, debugger, dom};
 use ferridriver::cdp_session::{CdpListenerId, CdpSendOptions, CdpSession};
 use ferridriver::element_handle::ElementHandle;
 use ferridriver::error::{FerriError, Result};
@@ -29,6 +41,7 @@ use ferridriver::navigation_policy::NavigationPolicy;
 use ferridriver::observed::ObservedFilter;
 use ferridriver::page::Page;
 use ferridriver::private_world::{PrivateNode, PrivateWorld};
+use ferridriver_types::protocol::name_of;
 
 /// Maximum number of parsed scripts tracked in the ephemeral script index.
 const MAX_INDEXED_SCRIPTS: usize = 4_096;
@@ -40,7 +53,7 @@ const MAX_SCRIPT_VERSIONS: usize = 8;
 const MAX_OWNERS: usize = 6;
 
 /// CDP `Debugger.enable` script cache size cap (10 MB).
-const DEBUGGER_MAX_SCRIPTS_CACHE_SIZE: u64 = 10_000_000;
+const DEBUGGER_MAX_SCRIPTS_CACHE_SIZE: f64 = 10_000_000.0;
 
 /// Inline `data:` source maps larger than this threshold are deferred until queried.
 const INLINE_MAP_DEFER_THRESHOLD: usize = 64 * 1024;
@@ -296,8 +309,8 @@ pub struct ProvenanceResolver {
   debugger_enabled: bool,
   stylesheets: Arc<Mutex<FxHashMap<String, StyleSheetMeta>>>,
   scripts: Arc<Mutex<ScriptIndex>>,
-  css_listeners: Vec<CdpListenerId>,
-  debugger_listeners: Vec<CdpListenerId>,
+  css_listener: Option<CdpListenerId>,
+  debugger_listener: Option<CdpListenerId>,
   resume_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
@@ -331,8 +344,8 @@ impl ProvenanceResolver {
       debugger_enabled: false,
       stylesheets: Arc::new(Mutex::new(FxHashMap::default())),
       scripts: Arc::new(Mutex::new(ScriptIndex::default())),
-      css_listeners: Vec::new(),
-      debugger_listeners: Vec::new(),
+      css_listener: None,
+      debugger_listener: None,
       resume_tasks: Arc::new(Mutex::new(Vec::new())),
     }
   }
@@ -396,60 +409,29 @@ impl ProvenanceResolver {
       return Ok(());
     }
     let sheets = Arc::clone(&self.stylesheets);
-    let on_sheet = self.session.on(
-      "CSS.styleSheetAdded",
-      Arc::new(move |params: Value| {
-        let Some(header) = params.get("header") else {
-          return;
-        };
-        let Some(id) = header.get("styleSheetId").and_then(Value::as_str) else {
-          return;
-        };
-        let source_url = header
-          .get("sourceURL")
-          .and_then(Value::as_str)
-          .unwrap_or_default()
-          .to_owned();
-        let source_map_url = header
-          .get("sourceMapURL")
-          .and_then(Value::as_str)
-          .map(str::trim)
-          .filter(|s| !s.is_empty())
-          .map(str::to_owned);
-        let mut guard = sheets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(
-          id.to_owned(),
-          StyleSheetMeta {
-            source_url,
-            owner_node: header.get("ownerNode").and_then(Value::as_i64),
-            start_line: header
-              .get("startLine")
-              .and_then(Value::as_u64)
-              .and_then(|n| u32::try_from(n).ok())
-              .unwrap_or(0),
-            source_map_url,
-          },
-        );
-      }),
-    );
-    self.css_listeners.push(on_sheet);
-    let sheets = Arc::clone(&self.stylesheets);
-    let on_removed = self.session.on(
-      "CSS.styleSheetRemoved",
-      Arc::new(move |params: Value| {
-        if let Some(id) = params.get("styleSheetId").and_then(Value::as_str) {
-          sheets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(id);
-        }
-      }),
-    );
-    self.css_listeners.push(on_removed);
+    self.css_listener = Some(self.session.listen(move |event| {
+      let mut sheets = sheets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+      match event {
+        CdpEvent::CSSStyleSheetAdded(added) => {
+          let header = &added.header;
+          let meta = StyleSheetMeta {
+            source_url: header.source_url.clone(),
+            owner_node: header.owner_node,
+            start_line: whole(header.start_line),
+            source_map_url: map_reference(header.source_map_url.as_deref()).map(str::to_owned),
+          };
+          sheets.insert(header.style_sheet_id.clone(), meta);
+        },
+        CdpEvent::CSSStyleSheetRemoved(removed) => {
+          sheets.remove(&removed.style_sheet_id);
+        },
+        _ => {},
+      }
+    }));
 
-    let _ = self.send_bounded("DOM.enable", json!({})).await?;
-    let _ = self.send_bounded("DOM.getDocument", json!({ "depth": 0 })).await?;
-    let _ = self.send_bounded("CSS.enable", json!({})).await?;
+    self.send_bounded(&dom::Enable::default()).await?;
+    self.send_bounded(&DOCUMENT).await?;
+    self.send_bounded(&css::Enable {}).await?;
     self.session.flush().await;
     self.dom_css_enabled = true;
     Ok(())
@@ -465,79 +447,57 @@ impl ProvenanceResolver {
       return Ok(());
     }
 
-    // 1. Safety listener MUST be registered BEFORE Debugger.enable so a paused target can never wedge.
+    // Registered before `Debugger.enable`, so that a paused page can never wedge. Scripts are
+    // indexed but for those of `node_modules/` and extensions, up to 4,096 of them, and giant
+    // inline source maps are not kept until someone asks.
     let session_for_resume = self.session.clone();
     let resume_tasks = Arc::clone(&self.resume_tasks);
-    let on_paused = self.session.on(
-      "Debugger.paused",
-      Arc::new(move |_| {
-        let sess = session_for_resume.clone();
+    let scripts = Arc::clone(&self.scripts);
+    self.debugger_listener = Some(self.session.listen(move |event| match event {
+      CdpEvent::DebuggerPaused(_) => {
+        let session = session_for_resume.clone();
         let handle = tokio::spawn(async move {
-          let _ = sess.send("Debugger.resume", json!({})).await;
+          let _ = session.execute(&Resume::default()).await;
         });
         let mut guard = resume_tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.retain(|h| !h.is_finished());
         guard.push(handle);
-      }),
-    );
-
-    // 2. Script index listener (filters node_modules/ & chrome-extension://, caps at 4,096,
-    //    and defers storing giant inline data: source maps until queried).
-    let scripts = Arc::clone(&self.scripts);
-    let on_script = self.session.on(
-      "Debugger.scriptParsed",
-      Arc::new(move |params: Value| {
-        let Some(script_id) = params.get("scriptId").and_then(Value::as_str) else {
-          return;
-        };
-        let url = params.get("url").and_then(Value::as_str).unwrap_or_default();
-        if should_ignore_script_url(url) {
-          return;
-        }
-        let raw_map = params
-          .get("sourceMapURL")
-          .and_then(Value::as_str)
-          .map(str::trim)
-          .filter(|s| !s.is_empty());
-
-        let (source_map_url, deferred_inline_map) = match raw_map {
+      },
+      CdpEvent::DebuggerScriptParsed(script) if !should_ignore_script_url(&script.url) => {
+        let (source_map_url, deferred_inline_map) = match map_reference(script.source_map_url.as_deref()) {
           Some(map) if is_data_url(map) && map.len() > INLINE_MAP_DEFER_THRESHOLD => (None, true),
-          Some(map) => (Some(map.to_owned()), false),
-          None => (None, false),
+          map => (map.map(str::to_owned), false),
         };
-
-        let mut guard = scripts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let version = params
-          .get("hash")
-          .and_then(Value::as_str)
-          .filter(|hash| !hash.is_empty())
-          .unwrap_or(script_id);
-        guard.insert(ScriptMeta {
-          script_id: script_id.to_owned(),
-          version_key: format!("{version} {url}"),
-          url: url.to_owned(),
+        let version = if script.hash.is_empty() {
+          &script.script_id
+        } else {
+          &script.hash
+        };
+        let meta = ScriptMeta {
+          script_id: script.script_id.clone(),
+          version_key: format!("{version} {}", script.url),
+          url: script.url.clone(),
           source_map_url,
           deferred_inline_map,
-        });
-      }),
-    );
-
-    self.debugger_listeners.push(on_paused);
-    self.debugger_listeners.push(on_script);
+        };
+        scripts
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner)
+          .insert(meta);
+      },
+      _ => {},
+    }));
 
     let enable_res = self
-      .send_bounded(
-        "Debugger.enable",
-        json!({ "maxScriptsCacheSize": DEBUGGER_MAX_SCRIPTS_CACHE_SIZE }),
-      )
+      .send_bounded(&debugger::Enable {
+        max_scripts_cache_size: Some(DEBUGGER_MAX_SCRIPTS_CACHE_SIZE),
+      })
       .await;
     if let Err(err) = enable_res {
-      self.remove_debugger_listeners();
+      self.remove_debugger_listener();
       return Err(err);
     }
-    let _ = self
-      .send_bounded("Debugger.setSkipAllPauses", json!({ "skip": true }))
-      .await;
+    let _ = self.send_bounded(&SetSkipAllPauses { skip: true }).await;
     self.session.flush().await;
     self.debugger_enabled = true;
     Ok(())
@@ -546,10 +506,10 @@ impl ProvenanceResolver {
   /// Ephemerally disable the `Debugger` domain and release its listeners and script index.
   pub async fn disable_debugger(&mut self) {
     if self.debugger_enabled {
-      let _ = self.send_bounded("Debugger.disable", json!({})).await;
+      let _ = self.send_bounded(&debugger::Disable {}).await;
       self.debugger_enabled = false;
     }
-    self.remove_debugger_listeners();
+    self.remove_debugger_listener();
     {
       let mut guard = self.scripts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
       guard.clear();
@@ -570,11 +530,11 @@ impl ProvenanceResolver {
   pub async fn shutdown_domains(&mut self) {
     self.disable_debugger().await;
     if self.dom_css_enabled {
-      let _ = self.send_bounded("CSS.disable", json!({})).await;
-      let _ = self.send_bounded("DOM.disable", json!({})).await;
+      let _ = self.send_bounded(&css::Disable {}).await;
+      let _ = self.send_bounded(&dom::Disable {}).await;
       self.dom_css_enabled = false;
     }
-    for id in self.css_listeners.drain(..) {
+    if let Some(id) = self.css_listener.take() {
       self.session.off(id);
     }
   }
@@ -585,56 +545,37 @@ impl ProvenanceResolver {
     let _ = self.session.detach().await;
   }
 
-  fn remove_debugger_listeners(&mut self) {
-    for id in self.debugger_listeners.drain(..) {
+  fn remove_debugger_listener(&mut self) {
+    if let Some(id) = self.debugger_listener.take() {
       self.session.off(id);
     }
   }
 
-  async fn send_bounded(&self, method: &str, params: Value) -> Result<Value> {
-    let opts = CdpSendOptions {
+  async fn send_bounded<C: Command>(&self, command: &C) -> Result<C::Response> {
+    let options = CdpSendOptions {
       timeout: Some(OUTER_PROBE_TIMEOUT),
       signal: None,
     };
-    match tokio::time::timeout(
-      OUTER_PROBE_TIMEOUT,
-      self.session.send_with_options(method, params, opts),
-    )
-    .await
-    {
-      Ok(res) => res,
-      Err(_) => Err(FerriError::timeout(
-        format!("cdpSession.send({method})"),
-        u64::try_from(OUTER_PROBE_TIMEOUT.as_millis()).unwrap_or(600),
-      )),
-    }
+    self.session.execute_with_options(command, options).await
   }
 
   async fn release_object(&self, object_id: &str) {
-    let _ = self
-      .send_bounded("Runtime.releaseObject", json!({ "objectId": object_id }))
-      .await;
+    let _ = self.send_bounded(&ReleaseObject { object_id }).await;
   }
 
-  async fn release_object_group(&self, group: &str) {
-    let _ = self
-      .send_bounded("Runtime.releaseObjectGroup", json!({ "objectGroup": group }))
-      .await;
+  async fn release_object_group(&self, object_group: &str) {
+    let _ = self.send_bounded(&ReleaseObjectGroup { object_group }).await;
   }
 
   // ── Tier 1: Framework & Event-Handler Provenance ─────────────────────────
 
   /// Tier-1 framework component, owner stack, Astro island, and event-handler provenance.
   pub async fn resolve_source_provenance(&mut self, backend_node_id: i64) -> Option<SourceProvenance> {
-    let resolved = self
-      .send_bounded("DOM.resolveNode", json!({ "backendNodeId": backend_node_id }))
-      .await
-      .ok()?;
-    let object_id = resolved
-      .get("object")
-      .and_then(|o| o.get("objectId"))
-      .and_then(Value::as_str)?
-      .to_owned();
+    let resolve = ResolveNode {
+      backend_node_id: Some(backend_node_id),
+      ..ResolveNode::default()
+    };
+    let object_id = self.send_bounded(&resolve).await.ok()?.object.object_id?;
 
     let result = Box::pin(self.resolve_source_for_object(&object_id)).await;
     self.release_object(&object_id).await;
@@ -724,7 +665,7 @@ impl ProvenanceResolver {
     label: &str,
     body: &str,
     read_only: bool,
-  ) -> std::result::Result<Option<Value>, String> {
+  ) -> std::result::Result<Option<GetPropertiesResponse>, String> {
     let function = format!("function() {{{DOM_LIB_JS}{PROBE_LIB_JS}{FRAMEWORK_LIB_JS}{body}}}");
     self.call_for_properties(object_id, label, &function, read_only).await
   }
@@ -735,33 +676,35 @@ impl ProvenanceResolver {
     label: &str,
     function: &str,
     read_only: bool,
-  ) -> std::result::Result<Option<Value>, String> {
-    let reply = self
-      .send_bounded(
-        "Runtime.callFunctionOn",
-        json!({
-          "objectId": object_id,
-          "functionDeclaration": function,
-          "returnByValue": false,
-          "throwOnSideEffect": read_only,
-          "silent": true,
-          "objectGroup": HARVEST_OBJECT_GROUP,
-        }),
-      )
-      .await
-      .map_err(|error| error.to_string())?;
-    if let Some(reason) = probe_exception(&reply) {
+  ) -> std::result::Result<Option<GetPropertiesResponse>, String> {
+    let call = CallFunctionOn {
+      object_id: Some(object_id),
+      function_declaration: function,
+      return_by_value: Some(false),
+      throw_on_side_effect: Some(read_only),
+      silent: Some(true),
+      object_group: Some(HARVEST_OBJECT_GROUP),
+      ..CallFunctionOn::default()
+    };
+    let reply = self.send_bounded(&call).await.map_err(|error| error.to_string())?;
+    if let Some(details) = reply.exception_details {
+      let reason = details
+        .exception
+        .and_then(|thrown| thrown.description)
+        .unwrap_or(details.text);
       tracing::debug!(target: "ferridriver::annotate", probe = label, read_only, %reason, "page probe failed");
       return Err(reason);
     }
-    let Some(harvested) = reply.pointer("/result/objectId").and_then(Value::as_str) else {
+    let Some(harvested) = reply.result.object_id else {
       return Ok(None);
     };
+    let properties = GetProperties {
+      object_id: &harvested,
+      own_properties: Some(true),
+      ..GetProperties::default()
+    };
     self
-      .send_bounded(
-        "Runtime.getProperties",
-        json!({ "objectId": harvested, "ownProperties": true }),
-      )
+      .send_bounded(&properties)
       .await
       .map(Some)
       .map_err(|error| error.to_string())
@@ -853,47 +796,21 @@ impl ProvenanceResolver {
   }
 
   async fn resolve_dom_event_listeners(&mut self, object_id: &str, provenance: &mut SourceProvenance) {
-    let Ok(reply) = self
-      .send_bounded(
-        "DOMDebugger.getEventListeners",
-        json!({
-          "objectId": object_id,
-          "depth": 1,
-          "pierce": true,
-        }),
-      )
-      .await
-    else {
+    let ask = GetEventListeners {
+      object_id,
+      depth: Some(1),
+      pierce: Some(true),
+    };
+    let Ok(reply) = self.send_bounded(&ask).await else {
       return;
     };
-
-    let Some(listeners) = reply.get("listeners").and_then(Value::as_array) else {
-      return;
-    };
-    if listeners.is_empty() {
+    if reply.listeners.is_empty() {
       return;
     }
+    let _ = self.ensure_debugger_enabled().await;
 
-    let mut need_debugger = false;
-    for listener in listeners {
-      if listener.get("scriptId").and_then(Value::as_str).is_some() {
-        need_debugger = true;
-        break;
-      }
-    }
-    if need_debugger {
-      let _ = self.ensure_debugger_enabled().await;
-    }
-
-    for listener in listeners.iter().take(12) {
-      let Some(event_type) = listener.get("type").and_then(Value::as_str) else {
-        continue;
-      };
-      let handler_oid = listener
-        .get("handler")
-        .and_then(|h| h.get("objectId"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    for listener in reply.listeners.into_iter().take(12) {
+      let handler_oid = listener.handler.and_then(|handler| handler.object_id);
 
       let resolved = if let Some(ref oid) = handler_oid {
         let loc = self.resolve_function_location(oid).await;
@@ -903,22 +820,13 @@ impl ProvenanceResolver {
         None
       };
 
-      let final_loc = if let Some(loc) = resolved {
-        Some(loc)
-      } else if let (Some(script_id), Some(line0), Some(col0)) = (
-        listener.get("scriptId").and_then(Value::as_str),
-        listener
-          .get("lineNumber")
-          .and_then(Value::as_u64)
-          .and_then(|n| u32::try_from(n).ok()),
-        listener
-          .get("columnNumber")
-          .and_then(Value::as_u64)
-          .and_then(|n| u32::try_from(n).ok()),
-      ) {
-        self.map_script_location_0based(script_id, line0, col0, None).await
+      let final_loc = if resolved.is_some() {
+        resolved
       } else {
-        None
+        let (line0, col0) = (from_zero(listener.line_number), from_zero(listener.column_number));
+        self
+          .map_script_location_0based(&listener.script_id, line0, col0, None)
+          .await
       };
 
       if let Some(loc) = final_loc {
@@ -933,7 +841,7 @@ impl ProvenanceResolver {
         push_unique_handler(
           &mut provenance.handlers,
           HandlerProvenance {
-            event: event_type.to_owned(),
+            event: listener.r#type,
             source: "dom".to_owned(),
             function_name: loc.function_name.as_deref().map(page_name),
             workspace_file: loc.workspace_file,
@@ -959,16 +867,12 @@ impl ProvenanceResolver {
       if !visited.insert(current_id.clone()) {
         break;
       }
-      let Ok(props) = self
-        .send_bounded(
-          "Runtime.getProperties",
-          json!({
-            "objectId": current_id,
-            "ownProperties": false,
-          }),
-        )
-        .await
-      else {
+      let properties = GetProperties {
+        object_id: &current_id,
+        own_properties: Some(false),
+        ..GetProperties::default()
+      };
+      let Ok(props) = self.send_bounded(&properties).await else {
         break;
       };
 
@@ -1080,14 +984,11 @@ impl ProvenanceResolver {
   async fn version_of_frame<'a>(&self, versions: &'a [ScriptMeta], frame: &RawStackFrame) -> Option<&'a ScriptMeta> {
     if versions.len() > 1 {
       for script in versions {
-        let source = self
-          .send_bounded("Debugger.getScriptSource", json!({ "scriptId": script.script_id }))
-          .await
-          .ok();
-        if source
-          .as_ref()
-          .and_then(|reply| reply.get("scriptSource")?.as_str())
-          .is_some_and(|source| calls_jsx_at(source, frame.line, frame.column))
+        let source = GetScriptSource {
+          script_id: &script.script_id,
+        };
+        if let Ok(reply) = self.send_bounded(&source).await
+          && calls_jsx_at(&reply.script_source, frame.line, frame.column)
         {
           return Some(script);
         }
@@ -1097,19 +998,15 @@ impl ProvenanceResolver {
   }
 
   async fn document_url(&self) -> Option<String> {
-    let reply = self
-      .send_bounded(
-        "Runtime.evaluate",
-        json!({
-          "expression": "document.URL",
-          "returnByValue": true,
-          "throwOnSideEffect": true,
-          "silent": true,
-        }),
-      )
-      .await
-      .ok()?;
-    Some(reply.pointer("/result/value")?.as_str()?.to_owned())
+    let evaluate = Evaluate {
+      expression: "document.URL",
+      return_by_value: Some(true),
+      throw_on_side_effect: Some(true),
+      silent: Some(true),
+      ..Evaluate::default()
+    };
+    let url = self.send_bounded(&evaluate).await.ok()?.result.value?;
+    url.as_str().map(str::to_owned)
   }
 
   /// A position in a script as served. When the script declares a source map that did not cover
@@ -1162,11 +1059,12 @@ impl ProvenanceResolver {
     }
 
     if meta.deferred_inline_map
-      && let Ok(reply) = self
-        .send_bounded("Debugger.getScriptSource", json!({ "scriptId": meta.script_id }))
+      && let Ok(script) = self
+        .send_bounded(&GetScriptSource {
+          script_id: &meta.script_id,
+        })
         .await
-      && let Some(src) = reply.get("scriptSource").and_then(Value::as_str)
-      && let Ok(Some(sm_ref)) = sourcemap::locate_sourcemap_reference_slice(src.as_bytes())
+      && let Ok(Some(sm_ref)) = sourcemap::locate_sourcemap_reference_slice(script.script_source.as_bytes())
     {
       self
         .load_source_map(&meta.version_key, &meta.url, sm_ref.get_url())
@@ -1188,28 +1086,20 @@ impl ProvenanceResolver {
     let mut node_id = self.push_node(backend_node_id).await;
     if node_id.is_none() {
       // A navigation discards the document this session had requested.
-      let _ = self.send_bounded("DOM.getDocument", json!({ "depth": 0 })).await;
+      let _ = self.send_bounded(&DOCUMENT).await;
       node_id = self.push_node(backend_node_id).await;
     }
 
     let node_id = node_id?;
 
-    let matched_json = self
-      .send_bounded("CSS.getMatchedStylesForNode", json!({ "nodeId": node_id }))
-      .await
-      .ok();
-
-    let computed_json = self
-      .send_bounded("CSS.getComputedStyleForNode", json!({ "nodeId": node_id }))
-      .await
-      .ok();
-
-    let computed_map = parse_computed_style_map(computed_json.as_ref());
+    let matched = self.send_bounded(&GetMatchedStylesForNode { node_id }).await.ok();
+    let computed = self.send_bounded(&GetComputedStyleForNode { node_id }).await.ok();
+    let computed_map = computed_styles(computed.map_or_default(|computed| computed.computed_style));
     let mut rules = Vec::new();
     let mut token_catalog = Vec::new();
     let mut referenced_vars: Vec<(String, String)> = Vec::new();
 
-    if let Some(ref matched) = matched_json {
+    if let Some(matched) = &matched {
       let mut extracted = extract_matched_rules_and_tokens(matched);
       if resolve_sources {
         self.apply_css_source_maps(&mut extracted).await;
@@ -1226,18 +1116,11 @@ impl ProvenanceResolver {
   }
 
   async fn push_node(&self, backend_node_id: i64) -> Option<i64> {
-    self
-      .send_bounded(
-        "DOM.pushNodesByBackendIdsToFrontend",
-        json!({ "backendNodeIds": [backend_node_id] }),
-      )
-      .await
-      .ok()?
-      .get("nodeIds")?
-      .as_array()?
-      .first()?
-      .as_i64()
-      .filter(|&id| id > 0)
+    let push = PushNodesByBackendIdsToFrontend {
+      backend_node_ids: &[backend_node_id],
+    };
+    let pushed = self.send_bounded(&push).await.ok()?;
+    pushed.node_ids.first().copied().filter(|&id| id > 0)
   }
 
   async fn apply_css_source_maps(&mut self, extracted: &mut ExtractedCssData) {
@@ -1315,16 +1198,15 @@ impl ProvenanceResolver {
     meta: &StyleSheetMeta,
     line0: u32,
   ) -> Option<(Option<String>, String, Option<u32>)> {
-    let reply = self
-      .send_bounded("DOM.describeNode", json!({ "backendNodeId": meta.owner_node? }))
-      .await
-      .ok()?;
-    let attributes = reply.pointer("/node/attributes")?.as_array()?;
+    let describe = DescribeNode {
+      backend_node_id: Some(meta.owner_node?),
+      ..DescribeNode::default()
+    };
+    let attributes = self.send_bounded(&describe).await.ok()?.node.attributes?;
     let id = attributes
       .chunks(2)
-      .find(|pair| pair.first().and_then(Value::as_str) == Some("data-vite-dev-id"))?
-      .get(1)?
-      .as_str()?;
+      .find(|pair| pair.first().is_some_and(|name| name == "data-vite-dev-id"))?
+      .get(1)?;
     let (file, url) = canonicalize_workspace_source(id, self.workspace_root.as_deref());
     let line = match id.split_once('?') {
       None => id
@@ -1346,16 +1228,12 @@ impl ProvenanceResolver {
 
   /// Resolve ARIA `role`, `accessible_name`, and `states` via `Accessibility.getPartialAXTree`.
   pub async fn resolve_ax_info(&self, backend_node_id: i64) -> AxNodeInfo {
-    let Ok(reply) = self
-      .send_bounded(
-        "Accessibility.getPartialAXTree",
-        json!({
-          "backendNodeId": backend_node_id,
-          "fetchRelatives": true,
-        }),
-      )
-      .await
-    else {
+    let ask = GetPartialAXTree {
+      backend_node_id: Some(backend_node_id),
+      fetch_relatives: Some(true),
+      ..GetPartialAXTree::default()
+    };
+    let Ok(reply) = self.send_bounded(&ask).await else {
       return AxNodeInfo::default();
     };
 
@@ -2193,14 +2071,35 @@ struct ExtractedCssData {
   referenced_vars: Vec<(String, String)>,
 }
 
-fn extract_matched_rules_and_tokens(matched: &Value) -> ExtractedCssData {
+/// The whole document, which `CSS` and `DOM` want to have been asked for before they know a node.
+const DOCUMENT: GetDocument = GetDocument {
+  depth: Some(0),
+  pierce: None,
+};
+
+/// A source map as it was referred to, unless by nothing.
+fn map_reference(url: Option<&str>) -> Option<&str> {
+  url.map(str::trim).filter(|url| !url.is_empty())
+}
+
+/// A position the protocol counts from zero.
+fn from_zero(at: i64) -> u32 {
+  u32::try_from(at.max(0)).unwrap_or(u32::MAX)
+}
+
+/// [`from_zero`] for a position it tells as any number.
+fn whole(at: f64) -> u32 {
+  u32::try_from(float_ms_to_u64(at)).unwrap_or(u32::MAX)
+}
+
+fn extract_matched_rules_and_tokens(matched: &GetMatchedStylesForNodeResponse) -> ExtractedCssData {
   let mut rules = Vec::new();
   let mut catalog = Vec::new();
   let mut referenced_vars = Vec::new();
   let mut directly_declared_typo: FxHashSet<String> = FxHashSet::default();
 
   // 1. Inline style declarations.
-  if let Some(inline_style) = matched.get("inlineStyle") {
+  if let Some(inline_style) = &matched.inline_style {
     let decls = extract_clean_declarations(inline_style, &mut catalog, &mut referenced_vars, None, None);
     for (prop, _) in &decls {
       if INHERITED_TYPO_PROPS.contains(&prop.as_str()) {
@@ -2231,21 +2130,13 @@ fn extract_matched_rules_and_tokens(matched: &Value) -> ExtractedCssData {
   // 2. Direct matched CSS rules (filter user-agent, filter `--tw-*`, compact `@layer utilities`).
   //    CDP lists them weakest first, the catalog keeps the first definition it is given.
   let mut direct_tokens: Vec<Vec<TokenCatalogEntry>> = Vec::new();
-  for entry in matched
-    .get("matchedCSSRules")
-    .and_then(Value::as_array)
-    .into_iter()
-    .flatten()
-  {
-    let Some(rule_obj) = entry.get("rule") else {
-      continue;
-    };
-    if is_user_agent_rule(rule_obj) {
+  for entry in matched.matched_css_rules.iter().flatten() {
+    if entry.rule.origin == StyleSheetOrigin::UserAgent {
       continue;
     }
     let mut tokens = Vec::new();
     if let Some(pending) = process_css_rule(
-      rule_obj,
+      &entry.rule,
       None,
       false,
       None,
@@ -2292,40 +2183,24 @@ fn merge_tokens(catalog: &mut Vec<TokenCatalogEntry>, tokens: Vec<TokenCatalogEn
 }
 
 fn extract_pseudo_rules(
-  matched: &Value,
+  matched: &GetMatchedStylesForNodeResponse,
   rules: &mut Vec<PendingCssRule>,
   catalog: &mut Vec<TokenCatalogEntry>,
   referenced_vars: &mut Vec<(String, String)>,
 ) {
-  for pseudo_block in matched
-    .get("pseudoElements")
-    .and_then(Value::as_array)
-    .into_iter()
-    .flatten()
-  {
-    let Some(pseudo_type) = pseudo_block.get("pseudoType").and_then(Value::as_str) else {
-      continue;
-    };
-    let pseudo_label = match pseudo_type {
-      "before" => "::before",
-      "after" => "::after",
+  for pseudo_block in matched.pseudo_elements.iter().flatten() {
+    let pseudo_label = match pseudo_block.pseudo_type {
+      PseudoType::Before => "::before",
+      PseudoType::After => "::after",
       _ => continue,
     };
     let mut ignored_typo = FxHashSet::default();
-    for entry in pseudo_block
-      .get("matches")
-      .and_then(Value::as_array)
-      .into_iter()
-      .flatten()
-    {
-      let Some(rule_obj) = entry.get("rule") else {
-        continue;
-      };
-      if is_user_agent_rule(rule_obj) {
+    for entry in &pseudo_block.matches {
+      if entry.rule.origin == StyleSheetOrigin::UserAgent {
         continue;
       }
       if let Some(pending) = process_css_rule(
-        rule_obj,
+        &entry.rule,
         Some(pseudo_label),
         false,
         None,
@@ -2340,14 +2215,14 @@ fn extract_pseudo_rules(
 }
 
 fn extract_inherited_rules(
-  matched: &Value,
+  matched: &GetMatchedStylesForNodeResponse,
   mut won_inherited: FxHashSet<String>,
   rules: &mut Vec<PendingCssRule>,
   catalog: &mut Vec<TokenCatalogEntry>,
   referenced_vars: &mut Vec<(String, String)>,
 ) {
-  for ancestor in matched.get("inherited").and_then(Value::as_array).into_iter().flatten() {
-    if let Some(inline_style) = ancestor.get("inlineStyle") {
+  for ancestor in matched.inherited.iter().flatten() {
+    if let Some(inline_style) = &ancestor.inline_style {
       let decls = extract_clean_declarations(inline_style, catalog, referenced_vars, None, None);
       let winning: Vec<(String, String)> = decls
         .into_iter()
@@ -2374,20 +2249,12 @@ fn extract_inherited_rules(
       }
     }
 
-    let ancestor_rules = ancestor
-      .get("matchedCSSRules")
-      .and_then(Value::as_array)
-      .map_or_default(Vec::as_slice);
-
-    for entry in ancestor_rules.iter().rev() {
-      let Some(rule_obj) = entry.get("rule") else {
-        continue;
-      };
-      if is_user_agent_rule(rule_obj) {
+    for entry in ancestor.matched_css_rules.iter().rev() {
+      if entry.rule.origin == StyleSheetOrigin::UserAgent {
         continue;
       }
       if let Some(pending) = process_css_rule(
-        rule_obj,
+        &entry.rule,
         None,
         true,
         Some(&mut won_inherited),
@@ -2402,7 +2269,7 @@ fn extract_inherited_rules(
 }
 
 fn process_css_rule(
-  rule_obj: &Value,
+  rule: &CSSRule,
   pseudo: Option<&str>,
   inherited: bool,
   won_inherited: Option<&mut FxHashSet<String>>,
@@ -2410,36 +2277,22 @@ fn process_css_rule(
   referenced_vars: &mut Vec<(String, String)>,
   directly_declared_typo: &mut FxHashSet<String>,
 ) -> Option<PendingCssRule> {
-  let selector = rule_obj
-    .get("selectorList")
-    .and_then(|s| s.get("text"))
-    .and_then(Value::as_str)
-    .unwrap_or_default()
-    .trim()
-    .to_owned();
+  let selector = rule.selector_list.text.trim().to_owned();
+  let layer = extract_rule_layers(rule);
+  let media = extract_rule_media(rule);
+  let container_query = extract_rule_container_queries(rule);
+  let style_sheet_id = rule.style_sheet_id.clone();
+  let start = rule
+    .selector_list
+    .selectors
+    .first()
+    .and_then(|selector| selector.range.as_ref())
+    .or(rule.style.range.as_ref());
+  let start_line0 = start.map(|range| from_zero(range.start_line));
+  let start_col0 = start.map(|range| from_zero(range.start_column));
 
-  let layer = extract_rule_layers(rule_obj);
-  let media = extract_rule_media(rule_obj);
-  let container_query = extract_rule_container_queries(rule_obj);
-  let style_sheet_id = rule_obj.get("styleSheetId").and_then(Value::as_str).map(str::to_owned);
-  let start_line0 = rule_obj
-    .get("selectorList")
-    .and_then(|s| s.get("range"))
-    .or_else(|| rule_obj.get("style").and_then(|s| s.get("range")))
-    .and_then(|r| r.get("startLine"))
-    .and_then(Value::as_u64)
-    .and_then(|n| u32::try_from(n).ok());
-  let start_col0 = rule_obj
-    .get("selectorList")
-    .and_then(|s| s.get("range"))
-    .or_else(|| rule_obj.get("style").and_then(|s| s.get("range")))
-    .and_then(|r| r.get("startColumn"))
-    .and_then(Value::as_u64)
-    .and_then(|n| u32::try_from(n).ok());
-
-  let style_obj = rule_obj.get("style")?;
   let all_decls = extract_clean_declarations(
-    style_obj,
+    &rule.style,
     catalog,
     referenced_vars,
     style_sheet_id.as_deref(),
@@ -2496,31 +2349,18 @@ fn process_css_rule(
 }
 
 fn extract_clean_declarations(
-  style_obj: &Value,
+  style: &CSSStyle,
   catalog: &mut Vec<TokenCatalogEntry>,
   referenced_vars: &mut Vec<(String, String)>,
   style_sheet_id: Option<&str>,
   rule_line0: Option<u32>,
 ) -> Vec<(String, String)> {
   let mut decls = Vec::new();
-  for prop in style_obj
-    .get("cssProperties")
-    .and_then(Value::as_array)
-    .into_iter()
-    .flatten()
-  {
-    if prop.get("disabled").and_then(Value::as_bool) == Some(true) {
+  for prop in &style.css_properties {
+    if prop.disabled == Some(true) || prop.parsed_ok == Some(false) {
       continue;
     }
-    if prop.get("parsedOk").and_then(Value::as_bool) == Some(false) {
-      continue;
-    }
-    let Some(name) = prop.get("name").and_then(Value::as_str).map(str::trim) else {
-      continue;
-    };
-    let Some(val) = prop.get("value").and_then(Value::as_str).map(str::trim) else {
-      continue;
-    };
+    let (name, val) = (prop.name.trim(), prop.value.trim());
     if name.is_empty() || val.is_empty() {
       continue;
     }
@@ -2532,12 +2372,11 @@ fn extract_clean_declarations(
 
     // Collect custom property definitions (`--*`) into the active design-token catalog.
     if name.starts_with("--") {
-      let prop_line0 = prop
-        .get("range")
-        .and_then(|r| r.get("startLine"))
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .or(rule_line0);
+      let own_line = prop
+        .range
+        .as_ref()
+        .map(|range: &SourceRange| from_zero(range.start_line));
+      let prop_line0 = own_line.or(rule_line0);
       if !catalog.iter().any(|c| c.name == name) {
         catalog.push(TokenCatalogEntry {
           name: name.to_owned(),
@@ -2557,7 +2396,7 @@ fn extract_clean_declarations(
       referenced_vars.push((name.to_owned(), var_name));
     }
 
-    let important = prop.get("important").and_then(Value::as_bool) == Some(true);
+    let important = prop.important == Some(true);
     let val = &*clip(val, MAX_CSS_TEXT_CHARS);
     let formatted_val = if important {
       format!("{val} !important")
@@ -2569,78 +2408,43 @@ fn extract_clean_declarations(
   decls
 }
 
-fn is_user_agent_rule(rule_obj: &Value) -> bool {
-  rule_obj
-    .get("origin")
-    .and_then(Value::as_str)
-    .is_some_and(|o| o.eq_ignore_ascii_case("user-agent"))
-}
-
 fn is_tailwind_utilities_layer(layer: Option<&str>) -> bool {
   layer.is_some_and(|l| l.split('.').any(|seg| seg.trim().eq_ignore_ascii_case("utilities")))
 }
 
-fn extract_rule_layers(rule_obj: &Value) -> Option<String> {
-  let names: Vec<&str> = rule_obj
-    .get("layers")
-    .and_then(Value::as_array)
-    .into_iter()
-    .flatten()
-    // CDP lists the innermost layer first.
-    .rev()
-    .filter_map(|l| l.get("text").and_then(Value::as_str))
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-    .collect();
-  (!names.is_empty()).then(|| names.join("."))
+/// The queries that hold, joined, without those that say nothing.
+fn joined<'a>(texts: impl Iterator<Item = &'a str>, separator: &str) -> Option<String> {
+  let texts: Vec<&str> = texts.map(str::trim).filter(|text| !text.is_empty()).collect();
+  (!texts.is_empty()).then(|| texts.join(separator))
 }
 
-fn extract_rule_media(rule_obj: &Value) -> Option<String> {
-  let queries: Vec<&str> = rule_obj
-    .get("media")
-    .and_then(Value::as_array)
-    .into_iter()
-    .flatten()
-    .filter(|m| {
-      m.get("source")
-        .and_then(Value::as_str)
-        .is_none_or(|s| s == "mediaRule" || s == "importRule")
-    })
-    .filter_map(|m| m.get("text").and_then(Value::as_str))
-    .map(str::trim)
-    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-    .collect();
-  (!queries.is_empty()).then(|| queries.join(" and "))
+fn extract_rule_layers(rule: &CSSRule) -> Option<String> {
+  // CDP lists the innermost layer first.
+  let layers = rule.layers.iter().flatten().rev();
+  joined(layers.map(|layer| layer.text.as_str()), ".")
 }
 
-fn extract_rule_container_queries(rule_obj: &Value) -> Option<String> {
-  let queries: Vec<&str> = rule_obj
-    .get("containerQueries")
-    .and_then(Value::as_array)
-    .into_iter()
+fn extract_rule_media(rule: &CSSRule) -> Option<String> {
+  let of_rule = [CSSMediaSource::MediaRule, CSSMediaSource::ImportRule];
+  let queries = rule
+    .media
+    .iter()
     .flatten()
-    .filter_map(|c| c.get("text").and_then(Value::as_str))
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-    .collect();
-  (!queries.is_empty()).then(|| queries.join(" and "))
+    .filter(|media| of_rule.contains(&media.source));
+  let queries = queries.map(|media| media.text.as_str());
+  joined(queries.filter(|text| !text.trim().eq_ignore_ascii_case("all")), " and ")
 }
 
-fn parse_computed_style_map(computed_json: Option<&Value>) -> FxHashMap<String, String> {
-  let mut map = FxHashMap::default();
-  for entry in computed_json
-    .and_then(|v| v.get("computedStyle"))
-    .and_then(Value::as_array)
+fn extract_rule_container_queries(rule: &CSSRule) -> Option<String> {
+  let queries = rule.container_queries.iter().flatten();
+  joined(queries.map(|query| query.text.as_str()), " and ")
+}
+
+fn computed_styles(properties: Vec<CSSComputedStyleProperty>) -> FxHashMap<String, String> {
+  let mut map: FxHashMap<String, String> = properties
     .into_iter()
-    .flatten()
-  {
-    if let (Some(name), Some(val)) = (
-      entry.get("name").and_then(Value::as_str),
-      entry.get("value").and_then(Value::as_str),
-    ) {
-      map.insert(name.to_owned(), val.to_owned());
-    }
-  }
+    .map(|property| (property.name, property.value))
+    .collect();
   add_computed_shorthands(&mut map);
   map
 }
@@ -2842,55 +2646,42 @@ fn is_file_url(raw: &str) -> bool {
 
 // ── AX Tree Parsing ──────────────────────────────────────────────────────────
 
-fn parse_partial_ax_tree(reply: &Value, target_backend_node_id: i64) -> AxNodeInfo {
-  let Some(nodes) = reply.get("nodes").and_then(Value::as_array) else {
-    return AxNodeInfo::default();
-  };
-
-  let target_node = nodes
+fn parse_partial_ax_tree(reply: &GetPartialAXTreeResponse, target_backend_node_id: i64) -> AxNodeInfo {
+  let target = Some(target_backend_node_id);
+  let nodes = &reply.nodes;
+  let Some(node) = nodes
     .iter()
-    .find(|n| n.get("backendDOMNodeId").and_then(Value::as_i64) == Some(target_backend_node_id))
-    .or_else(|| {
-      nodes
-        .iter()
-        .find(|n| n.get("ignored").and_then(Value::as_bool) != Some(true))
-    });
-
-  let Some(node) = target_node else {
+    .find(|node| node.backend_dom_node_id == target)
+    .or_else(|| nodes.iter().find(|node| !node.ignored))
+  else {
     return AxNodeInfo::default();
   };
-
-  let role = node
-    .get("role")
-    .and_then(|r| r.get("value"))
-    .and_then(Value::as_str)
+  let role = node.role.as_ref().and_then(|role| role.value.as_ref()?.as_str());
+  let role = role
     .and_then(aria_role)
     .filter(|r| !matches!(*r, "none" | "presentation" | "generic"))
     .map(str::to_owned);
-
-  let accessible_name = node
-    .get("name")
-    .and_then(|n| n.get("value"))
-    .and_then(Value::as_str)
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-    .map(str::to_owned);
+  let name = node.name.as_ref().and_then(|name| name.value.as_ref()?.as_str());
+  let accessible_name = name.map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned);
 
   let mut states = Vec::new();
-  for prop in node.get("properties").and_then(Value::as_array).into_iter().flatten() {
-    let Some(prop_name) = prop.get("name").and_then(Value::as_str) else {
+  for property in node.properties.iter().flatten() {
+    if property.name == AXPropertyName::Unknown {
       continue;
-    };
-    let Some(prop_val) = prop.get("value").and_then(|v| v.get("value")) else {
-      continue;
-    };
-    match prop_val {
-      Value::Bool(true) => states.push(prop_name.to_owned()),
-      Value::String(s) if !s.is_empty() && s != "false" => {
-        states.push(format!("{prop_name}={s}"));
+    }
+    let name = name_of(property.name);
+    match &property.value.value {
+      Some(Value::Bool(true)) => states.push(name),
+      Some(Value::String(told)) if !told.is_empty() && told != "false" => {
+        states.push(format!("{name}={told}"));
       },
-      Value::Number(n) if matches!(prop_name, "level" | "valuemin" | "valuemax" | "valuenow") => {
-        states.push(format!("{prop_name}={n}"));
+      Some(Value::Number(told))
+        if matches!(
+          property.name,
+          AXPropertyName::Level | AXPropertyName::Valuemin | AXPropertyName::Valuemax
+        ) =>
+      {
+        states.push(format!("{name}={told}"));
       },
       _ => {},
     }
@@ -3111,26 +2902,25 @@ fn is_analytics_url(raw_url: &str) -> bool {
   })
 }
 
-fn extract_harvested_entries(props: &Value) -> (FxHashMap<usize, String>, FxHashMap<usize, String>) {
+/// What a harvested property holds, by its name.
+fn harvested(props: &GetPropertiesResponse) -> impl Iterator<Item = (&str, &RemoteObject)> {
+  let held = props.result.iter();
+  held.filter_map(|property| Some((property.name.as_str(), property.value.as_ref()?)))
+}
+
+fn text_of(object: &RemoteObject) -> Option<&str> {
+  object.value.as_ref()?.as_str()
+}
+
+fn extract_harvested_entries(props: &GetPropertiesResponse) -> (FxHashMap<usize, String>, FxHashMap<usize, String>) {
   let mut meta_by_idx = FxHashMap::default();
   let mut fn_by_idx = FxHashMap::default();
-  for prop in props.get("result").and_then(Value::as_array).into_iter().flatten() {
-    let Some(name) = prop.get("name").and_then(Value::as_str) else {
-      continue;
-    };
-    if let Some(idx_str) = name.strip_prefix('m')
-      && let Ok(idx) = idx_str.parse::<usize>()
-      && let Some(val) = prop.get("value").and_then(|v| v.get("value")).and_then(Value::as_str)
-    {
-      meta_by_idx.insert(idx, val.to_owned());
-    } else if let Some(idx_str) = name.strip_prefix('f')
-      && let Ok(idx) = idx_str.parse::<usize>()
-      && let Some(fn_oid) = prop
-        .get("value")
-        .and_then(|v| v.get("objectId"))
-        .and_then(Value::as_str)
-    {
-      fn_by_idx.insert(idx, fn_oid.to_owned());
+  for (name, value) in harvested(props) {
+    let index = |prefix: char| name.strip_prefix(prefix)?.parse::<usize>().ok();
+    if let (Some(index), Some(meta)) = (index('m'), text_of(value)) {
+      meta_by_idx.insert(index, meta.to_owned());
+    } else if let (Some(index), Some(function)) = (index('f'), &value.object_id) {
+      fn_by_idx.insert(index, function.clone());
     }
   }
   (meta_by_idx, fn_by_idx)
@@ -3198,61 +2988,43 @@ struct InspectedFnProps {
   location: Option<(String, u32, u32)>,
 }
 
-fn inspect_function_properties(props: &Value) -> InspectedFnProps {
-  let mut fn_name = None;
-  for prop in props.get("result").and_then(Value::as_array).into_iter().flatten() {
-    if prop.get("name").and_then(Value::as_str) == Some("name")
-      && let Some(n) = prop.get("value").and_then(|v| v.get("value")).and_then(Value::as_str)
-    {
-      let raw = n.trim();
-      let trimmed = raw.strip_prefix("bound ").unwrap_or(raw);
-      if !trimmed.is_empty() {
-        fn_name = Some(trimmed.to_owned());
-        break;
-      }
-    }
-  }
+/// Where V8 says a function is, counted from zero.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FunctionLocation {
+  script_id: String,
+  line_number: u32,
+  column_number: u32,
+}
+
+fn inspect_function_properties(props: &GetPropertiesResponse) -> InspectedFnProps {
+  let mut names = harvested(props).filter(|(name, _)| *name == "name");
+  let fn_name = names.find_map(|(_, value)| {
+    let raw = text_of(value)?.trim();
+    let name = raw.strip_prefix("bound ").unwrap_or(raw);
+    (!name.is_empty()).then(|| name.to_owned())
+  });
 
   let mut next_target_id = None;
   let mut location = None;
-  for internal in props
-    .get("internalProperties")
-    .and_then(Value::as_array)
-    .into_iter()
-    .flatten()
-  {
-    let Some(name) = internal.get("name").and_then(Value::as_str) else {
-      continue;
-    };
-    if name == "[[TargetFunction]]"
-      && let Some(target_oid) = internal
-        .get("value")
-        .and_then(|v| v.get("objectId"))
-        .and_then(Value::as_str)
-    {
-      next_target_id = Some(target_oid.to_owned());
-    } else if name == "[[FunctionLocation]]"
-      && let Some(val) = internal.get("value").and_then(|v| v.get("value"))
-      && let (Some(script_id), Some(line0), Some(col0)) = (
-        val.get("scriptId").and_then(Value::as_str),
-        val
-          .get("lineNumber")
-          .and_then(Value::as_u64)
-          .and_then(|n| u32::try_from(n).ok()),
-        val
-          .get("columnNumber")
-          .and_then(Value::as_u64)
-          .and_then(|n| u32::try_from(n).ok()),
-      )
-    {
-      location = Some((script_id.to_owned(), line0, col0));
+  for internal in props.internal_properties.iter().flatten() {
+    let Some(value) = &internal.value else { continue };
+    match internal.name.as_str() {
+      "[[TargetFunction]]" => next_target_id.clone_from(&value.object_id),
+      "[[FunctionLocation]]" => {
+        location = value
+          .value
+          .as_ref()
+          .and_then(|told| FunctionLocation::deserialize(told).ok());
+      },
+      _ => {},
     }
   }
 
   InspectedFnProps {
     fn_name,
     next_target_id,
-    location,
+    location: location.map(|at| (at.script_id, at.line_number, at.column_number)),
   }
 }
 
@@ -3405,7 +3177,7 @@ impl PageSourceMaps {
       .await
       .map_err(|error| tracing::debug!(target: "ferridriver::annotate", %error, "component probe failed"))
       .ok()??;
-    let probe = parse_tier1_probe(&found)?;
+    let probe = parse_tier1_probe(&serde_json::from_value(found).ok()?)?;
     let mut provenance = SourceProvenance {
       framework: probe.framework.clone(),
       component: None,
@@ -3487,15 +3259,9 @@ impl PageSourceMaps {
 
 /// Read the `{ json, e0, e1, ... }` object [`TIER1_META_PROBE_JS`] returns, putting the text of
 /// each harvested `Error` where the metadata refers to it.
-fn parse_tier1_probe(props: &Value) -> Option<Tier1ProbeOutput> {
-  let entries = props.get("result")?.as_array()?;
-  let value_of = |name: &str| {
-    entries
-      .iter()
-      .find(|prop| prop.get("name").and_then(Value::as_str) == Some(name))
-      .and_then(|prop| prop.get("value"))
-  };
-  let mut probe: Tier1ProbeOutput = match serde_json::from_str(value_of("json")?.get("value")?.as_str()?) {
+fn parse_tier1_probe(props: &GetPropertiesResponse) -> Option<Tier1ProbeOutput> {
+  let value_of = |wanted: &str| harvested(props).find_map(|(name, value)| (name == wanted).then_some(value));
+  let mut probe: Tier1ProbeOutput = match serde_json::from_str(text_of(value_of("json")?)?) {
     Ok(probe) => probe,
     Err(error) => {
       tracing::debug!(target: "ferridriver::annotate", %error, "component probe answered in an unexpected shape");
@@ -3504,10 +3270,7 @@ fn parse_tier1_probe(props: &Value) -> Option<Tier1ProbeOutput> {
   };
   for frame in probe.component.iter_mut().chain(&mut probe.owners) {
     if let Some(index) = frame.stack_error {
-      frame.stack_str = value_of(&format!("e{index}"))
-        .and_then(|error| error.get("description"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+      frame.stack_str = value_of(&format!("e{index}")).and_then(|error| error.description.clone());
     }
   }
   Some(probe)
@@ -4248,6 +4011,10 @@ const TIER2_LAYOUT_PROBE_JS: &str = r"
 mod tests {
   use super::*;
 
+  fn told<T: serde::de::DeserializeOwned>(value: Value) -> T {
+    serde_json::from_value(value).unwrap()
+  }
+
   #[test]
   fn parse_react_19_debug_stack_skips_internals_and_keeps_app_frames() {
     let stack = r"Error: react-stack-top-frame
@@ -4415,7 +4182,7 @@ mod tests {
       ]
     });
 
-    let extracted = extract_matched_rules_and_tokens(&matched);
+    let extracted = extract_matched_rules_and_tokens(&told(matched));
     // Should contain: `.btn-primary`, `.btn-primary::before`, and inherited `:root` typography.
     assert_eq!(extracted.rules.len(), 3);
     assert_eq!(extracted.rules[0].rule.selector, ".btn-primary");
@@ -4473,6 +4240,7 @@ mod tests {
     let ax = json!({
       "nodes": [
         {
+          "nodeId": "1",
           "backendDOMNodeId": 99,
           "ignored": false,
           "role": { "type": "role", "value": "button" },
@@ -4485,7 +4253,7 @@ mod tests {
         }
       ]
     });
-    let info = parse_partial_ax_tree(&ax, 99);
+    let info = parse_partial_ax_tree(&told(ax), 99);
     assert_eq!(info.role.as_deref(), Some("button"));
     assert_eq!(info.accessible_name.as_deref(), Some("Pay now"));
     assert_eq!(info.states, vec!["disabled".to_owned(), "pressed=mixed".to_owned()]);
@@ -4522,9 +4290,9 @@ mod tests {
         ] }
       } })
     };
-    let extracted = extract_matched_rules_and_tokens(&json!({
+    let extracted = extract_matched_rules_and_tokens(&told(json!({
       "matchedCSSRules": [rule(".btn", "gray", 1), rule(".btn-primary", "blue", 5)]
-    }));
+    })));
     let tokens = build_design_token_matches(&extracted.referenced_vars, &FxHashMap::default(), &extracted.catalog);
     assert_eq!(tokens.len(), 1);
     assert_eq!((tokens[0].value.as_str(), tokens[0].line), ("blue", Some(6)));
@@ -4532,15 +4300,23 @@ mod tests {
 
   #[test]
   fn nested_layers_read_outermost_first() {
-    let rule = json!({ "layers": [{ "text": "buttons" }, { "text": "base" }] });
-    assert_eq!(extract_rule_layers(&rule).as_deref(), Some("base.buttons"));
+    let rule = json!({
+      "origin": "regular",
+      "selectorList": { "text": ".btn" },
+      "style": {},
+      "layers": [{ "text": "buttons" }, { "text": "base" }]
+    });
+    assert_eq!(extract_rule_layers(&told(rule)).as_deref(), Some("base.buttons"));
   }
 
   #[test]
   fn computed_shorthands_are_rebuilt_from_longhands() {
     let longhands = |pairs: &[(&str, &str)]| {
-      let entries: Vec<Value> = pairs.iter().map(|(n, v)| json!({ "name": n, "value": v })).collect();
-      parse_computed_style_map(Some(&json!({ "computedStyle": entries })))
+      let entries = pairs.iter().map(|(name, value)| CSSComputedStyleProperty {
+        name: (*name).to_owned(),
+        value: (*value).to_owned(),
+      });
+      computed_styles(entries.collect())
     };
     let map = longhands(&[
       ("padding-top", "1px"),
@@ -4595,7 +4371,7 @@ mod tests {
   #[test]
   fn accessibility_roles_become_locatable_ones() {
     let role = |value: &str| {
-      let ax = json!({ "nodes": [{ "backendDOMNodeId": 1, "role": { "value": value } }] });
+      let ax = told(json!({ "nodes": [{ "nodeId": "1", "backendDOMNodeId": 1, "role": { "value": value } }] }));
       parse_partial_ax_tree(&ax, 1).role
     };
     assert_eq!(role("image").as_deref(), Some("img"));

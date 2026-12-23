@@ -13,7 +13,7 @@ pub(crate) async fn verify_operation_budgets<M>(
   use crate::operation_budget::OperationBudget;
   let params = serde_json::json!({});
   for timeout in [0, 90_000] {
-    let mut command = Box::pin(OperationBudget::new(timeout).unwrap().scope(transport.send_command(
+    let mut command = Box::pin(OperationBudget::new(timeout).unwrap().scope(transport.send_raw(
       None,
       "Runtime.evaluate",
       &params,
@@ -32,7 +32,7 @@ pub(crate) async fn verify_operation_budgets<M>(
     assert_eq!(command.await.unwrap()["value"], 42);
     assert_eq!(dispatcher.pending_count(), 0);
   }
-  let mut command = Box::pin(transport.send_command(None, "Runtime.evaluate", &params));
+  let mut command = Box::pin(transport.send_raw(None, "Runtime.evaluate", &params));
   assert!(futures::poll!(&mut command).is_pending());
   assert!(queued.recv().await.is_some());
   let id = *dispatcher.pending.iter().next().unwrap().key();
@@ -44,7 +44,7 @@ pub(crate) async fn verify_operation_budgets<M>(
     .send(placeholder)
     .await
     .unwrap_or_else(|_| panic!("writer closed"));
-  let mut command = Box::pin(OperationBudget::new(1000).unwrap().scope(transport.send_command(
+  let mut command = Box::pin(OperationBudget::new(1000).unwrap().scope(transport.send_raw(
     None,
     "Runtime.evaluate",
     &params,
@@ -89,8 +89,8 @@ mod dispatcher_tests {
         "session",
         std::sync::Arc::new(std::sync::Mutex::new(crate::backend::cdp::LifecycleState::new())),
         std::sync::Arc::new(tokio::sync::Notify::new()),
-        std::sync::Arc::new(move |_, method| {
-          observed.lock().unwrap().push(method.to_owned());
+        std::sync::Arc::new(move |message| {
+          observed.lock().unwrap().push(message.method().to_owned());
         }),
       );
       assert!(
@@ -141,6 +141,8 @@ mod dispatcher_tests {
   }
 
   use super::*;
+  use ferridriver_cdp_proto::Command as _;
+  use ferridriver_cdp_proto::page::{Navigate, SetLifecycleEventsEnabled};
   use std::sync::atomic::{AtomicUsize, Ordering};
   use std::time::Instant;
 
@@ -197,7 +199,7 @@ mod dispatcher_tests {
       global_handles.push(tokio::spawn(async move {
         for _ in 0..EVENTS {
           let event = rx.recv().await.expect("global event");
-          let _ = event.get("method").and_then(|m| m.as_str());
+          let _ = event.event();
           wakeups.fetch_add(1, Ordering::Relaxed);
         }
       }));
@@ -231,7 +233,7 @@ mod dispatcher_tests {
     let network_handle = tokio::spawn(async move {
       for _ in 0..EVENTS {
         let event = network_rx.recv().await.expect("routed network event");
-        let _ = event.get("method").and_then(|m| m.as_str());
+        let _ = event.event();
         wakeups.fetch_add(1, Ordering::Relaxed);
       }
     });
@@ -269,62 +271,31 @@ mod dispatcher_tests {
     assert_eq!(idle_method_wakeups + idle_domain_wakeups, 0);
   }
 
-  /// `build_command` borrows its params, so the shared `EMPTY_PARAMS`
-  /// static can be serialized by reference for every no-param CDP call
-  /// instead of cloning a fresh `{}` map per call. This guards both the
-  /// borrowed signature and the serialized wire shape: `params:{}` with
-  /// no trailing junk.
   #[test]
-  fn build_command_serializes_borrowed_empty_params_by_reference() {
+  fn a_command_is_written_the_same_typed_prepared_or_raw() {
     let dispatcher = CdpDispatcher::new();
-    let empty = &crate::backend::EMPTY_PARAMS;
-
-    // Two builds from the same static reference: identical params shape,
-    // monotonically increasing ids, and no per-call clone of the map
-    // (the reference is what reaches `build_command`).
-    let (_id1, data1, _rx1) = dispatcher
-      .build_command(Some("sess-1"), "Page.enable", empty)
-      .expect("build with session");
-    let (_id2, data2, _rx2) = dispatcher
-      .build_command(None, "Runtime.enable", empty)
-      .expect("build without session");
-
-    let s1 = String::from_utf8(data1).expect("utf8");
-    let s2 = String::from_utf8(data2).expect("utf8");
-
-    assert!(s1.contains(r#""params":{}"#), "expected empty params object, got {s1}");
-    assert!(s1.contains(r#""method":"Page.enable""#), "method missing: {s1}");
-    assert!(s1.contains(r#""sessionId":"sess-1""#), "sessionId missing: {s1}");
-    assert!(s2.contains(r#""params":{}"#), "expected empty params object, got {s2}");
-    assert!(!s2.contains("sessionId"), "no sessionId expected: {s2}");
-
-    // The static is a single shared instance — repeated borrows resolve
-    // to the same address, confirming no clone is materialized per call.
-    let a = std::ptr::from_ref::<serde_json::Value>(&crate::backend::EMPTY_PARAMS);
-    let b = std::ptr::from_ref::<serde_json::Value>(&crate::backend::EMPTY_PARAMS);
-    assert_eq!(a, b, "EMPTY_PARAMS must be a single shared static");
-  }
-
-  #[test]
-  fn build_command_raw_matches_build_command_wire_format() {
-    let d1 = CdpDispatcher::new();
-    let d2 = CdpDispatcher::new();
-    let params = serde_json::json!({"enabled": true});
-    let (_id1, v_data, _rx1) = d1
-      .build_command(Some("sess-9"), "Page.setLifecycleEventsEnabled", &params)
-      .expect("value build");
-    let (_id2, raw_data, _rx2) = d2
-      .build_command_raw(Some("sess-9"), "Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)
-      .expect("raw build");
-    assert_eq!(raw_data, v_data);
-
-    let (_id3, v_no_sess, _rx3) = d1
-      .build_command(None, "Browser.getVersion", &crate::backend::EMPTY_PARAMS)
-      .expect("value build without session");
-    let (_id4, raw_no_sess, _rx4) = d2
-      .build_command_raw(None, "Browser.getVersion", "{}")
-      .expect("raw build without session");
-    assert_eq!(raw_no_sess, v_no_sess);
+    let command = SetLifecycleEventsEnabled { enabled: true };
+    let prepared = Prepared::new(&command);
+    let method = SetLifecycleEventsEnabled::METHOD;
+    let words = |built: Result<(u64, Vec<u8>, oneshot::Receiver<CdpResult>)>| {
+      let (id, data, _answer) = built.expect("a command");
+      let data = String::from_utf8(data).expect("utf8");
+      data.replacen(&format!(r#""id":{id}"#), r#""id":0"#, 1)
+    };
+    for session in [Some("sess-9"), None] {
+      let typed = words(dispatcher.build_command(session, method, &command));
+      let raw = serde_json::json!({ "enabled": true });
+      assert_eq!(words(dispatcher.build_command(session, method, &raw)), typed);
+      assert_eq!(
+        words(dispatcher.build_command(session, prepared.method(), prepared.params().unwrap())),
+        typed
+      );
+      let session = session.map_or(String::new(), |session| format!(r#","sessionId":"{session}""#));
+      assert_eq!(
+        typed,
+        format!(r#"{{"id":0,"method":"Page.setLifecycleEventsEnabled","params":{{"enabled":true}}{session}}}"#) + "\0"
+      );
+    }
   }
 
   fn register_test_tracker(
@@ -373,7 +344,7 @@ mod dispatcher_tests {
       "https://example.test/"
     );
     dispatcher.dispatch_message(
-      br#"{"method":"Page.frameNavigated","sessionId":"other","params":{"frame":{"id":"f1","url":"https://wrong.test/"}}}"#,
+      br#"{"method":"Page.frameNavigated","sessionId":"other","params":{"frame":{"id":"f1","loaderId":"L9","url":"https://wrong.test/"}}}"#,
     );
     assert_eq!(
       lock_or_recover(&cache).record("f1").unwrap().info.url,
@@ -383,7 +354,7 @@ mod dispatcher_tests {
       br#"{"method":"Page.frameAttached","sessionId":"s1","params":{"frameId":"child","parentFrameId":"f1"}}"#,
     );
     dispatcher.dispatch_message(
-      br#"{"method":"Page.frameNavigated","sessionId":"s1","params":{"frame":{"id":"child","parentId":"f1","name":"child","url":"https://example.test/frame"}}}"#,
+      br#"{"method":"Page.frameNavigated","sessionId":"s1","params":{"frame":{"id":"child","loaderId":"L3","parentId":"f1","name":"child","url":"https://example.test/frame"}}}"#,
     );
     dispatcher.dispatch_message(
       br#"{"method":"Page.navigatedWithinDocument","sessionId":"s1","params":{"frameId":"child","url":"https://example.test/frame#\u0061"}}"#,
@@ -430,21 +401,21 @@ mod dispatcher_tests {
     dispatcher.dispatch_message(br#"{"method":"Target.attachedToTarget","sessionId":"parent","params":{"sessionId":"child","targetInfo":{"type":"iframe","targetId":"frame"}}}"#);
     let subscription = dispatcher.tap_iframe_targets();
     let mut events = subscription.events;
-    let target = |event| match event {
-      IframeTargetEvent::Target(value) => value,
+    let started = |event: &IframeTargetEvent| match event {
+      IframeTargetEvent::Target(message) => attached_session(message).map(str::to_owned),
       _ => panic!("expected target event"),
     };
-    assert_eq!(target(events.try_recv().unwrap())["params"]["sessionId"], "child");
+    assert_eq!(started(&events.try_recv().unwrap()).as_deref(), Some("child"));
     assert!(events.try_recv().is_err());
     dispatcher.dispatch_message(br#"{"method":"Target.attachedToTarget","sessionId":"child","params":{"sessionId":"nested","targetInfo":{"type":"iframe","targetId":"nested-frame"}}}"#);
-    assert_eq!(target(events.try_recv().unwrap())["params"]["sessionId"], "nested");
+    assert_eq!(started(&events.try_recv().unwrap()).as_deref(), Some("nested"));
     dispatcher.dispatch_message(
       br#"{"method":"Target.detachedFromTarget","sessionId":"parent","params":{"sessionId":"child"}}"#,
     );
-    assert_eq!(
-      target(events.try_recv().unwrap())["method"],
-      "Target.detachedFromTarget"
-    );
+    assert!(matches!(
+      events.try_recv(),
+      Ok(IframeTargetEvent::Target(message)) if message.method() == "Target.detachedFromTarget"
+    ));
     assert!(dispatcher.tap_iframe_targets().events.try_recv().is_err());
     dispatcher.fail_all_pending("test disconnect");
     assert!(matches!(events.try_recv(), Ok(IframeTargetEvent::Closed)));
@@ -465,7 +436,7 @@ mod dispatcher_tests {
     }
 
     dispatcher.dispatch_message(
-      br#"{"method":"Page.lifecycleEvent","sessionId":"s1","params":{"loaderId":"L1","name":"load"}}"#,
+      br#"{"method":"Page.lifecycleEvent","sessionId":"s1","params":{"frameId":"f1","loaderId":"L1","name":"load"}}"#,
     );
     {
       let guard = lock_or_recover(&state);
@@ -504,7 +475,7 @@ mod dispatcher_tests {
     );
     // A subframe lifecycle event carries a different loaderId; it must not set load.
     dispatcher.dispatch_message(
-      br#"{"method":"Page.lifecycleEvent","sessionId":"s1","params":{"loaderId":"OTHER","name":"load"}}"#,
+      br#"{"method":"Page.lifecycleEvent","sessionId":"s1","params":{"frameId":"f2","loaderId":"OTHER","name":"load"}}"#,
     );
     let guard = lock_or_recover(&state);
     assert_eq!(guard.fired, crate::backend::cdp::LC_COMMIT);
@@ -537,14 +508,9 @@ mod dispatcher_tests {
 
     let mut seqs = Vec::new();
     while let Ok(msg) = rx.try_recv() {
-      assert_eq!(msg.get("sessionId").and_then(|v| v.as_str()), Some("s1"));
-      seqs.push(
-        msg
-          .get("params")
-          .and_then(|p| p.get("seq"))
-          .and_then(serde_json::Value::as_i64)
-          .unwrap_or(-1),
-      );
+      assert_eq!(msg.session(), Some("s1"));
+      let params: serde_json::Value = serde_json::from_str(msg.params()).unwrap();
+      seqs.push(params["seq"].as_i64().unwrap_or(-1));
     }
     let expected: Vec<i64> = (0..5000).filter(|i| i % 3 != 2).collect();
     assert_eq!(
@@ -567,14 +533,8 @@ mod dispatcher_tests {
 
     let mut guids = Vec::new();
     while let Ok(msg) = rx.try_recv() {
-      guids.push(
-        msg
-          .get("params")
-          .and_then(|p| p.get("guid"))
-          .and_then(|v| v.as_str())
-          .unwrap_or("")
-          .to_string(),
-      );
+      let params: serde_json::Value = serde_json::from_str(msg.params()).unwrap();
+      guids.push(params["guid"].as_str().unwrap_or_default().to_string());
     }
     assert_eq!(guids, ["g1", "g2"]);
   }
@@ -590,17 +550,13 @@ mod dispatcher_tests {
   }
 
   #[test]
-  fn build_typed_command_matches_wire_format_and_dirty_bits() {
-    use ferridriver_cdp_proto::Command as _;
+  fn a_navigation_dirties_the_network_of_its_session() {
     let dispatcher = CdpDispatcher::new();
-    let cmd = ferridriver_cdp_proto::page::Navigate {
+    let cmd = Navigate {
       url: "https://example.com/",
-      referrer: None,
-      frame_id: None,
+      ..Navigate::default()
     };
-    let (id, bytes, _rx) = dispatcher
-      .build_typed_command(Some("s1"), ferridriver_cdp_proto::page::Navigate::METHOD, &cmd)
-      .unwrap();
+    let (id, bytes, _rx) = dispatcher.build_command(Some("s1"), Navigate::METHOD, &cmd).unwrap();
     let parsed: serde_json::Value = serde_json::from_slice(bytes.strip_suffix(&[0]).unwrap()).unwrap();
     assert_eq!(parsed["id"], id);
     assert_eq!(parsed["method"], "Page.navigate");

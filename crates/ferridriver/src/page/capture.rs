@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use crate::backend::CookieData;
 use crate::error::Result;
 use crate::locator::Locator;
 use crate::options::ScreenshotOptions;
@@ -810,27 +809,7 @@ impl Page {
 
   /// Add the cookies of a storage state to this page's context.
   pub(crate) async fn restore_cookies(&self, state: &serde_json::Value) -> Result<()> {
-    let Some(cookies) = state.get("cookies").and_then(|v| v.as_array()) else {
-      return Ok(());
-    };
-    for c in cookies {
-      let cookie = CookieData {
-        name: c.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        value: c.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        domain: c.get("domain").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        path: c.get("path").and_then(|v| v.as_str()).unwrap_or("/").to_string(),
-        secure: c.get("secure").and_then(serde_json::Value::as_bool).unwrap_or(false),
-        http_only: c.get("httpOnly").and_then(serde_json::Value::as_bool).unwrap_or(false),
-        expires: c.get("expires").and_then(serde_json::Value::as_f64),
-        same_site: c
-          .get("sameSite")
-          .and_then(|v| v.as_str())
-          .and_then(|v| v.parse::<crate::backend::SameSite>().ok()),
-        url: None,
-        partition_key: c
-          .get("partitionKey")
-          .and_then(ferridriver_cdp_proto::network::parse_cdp_partition_key),
-      };
+    for cookie in crate::context::storage::parse_storage_cookies(state) {
       self.inner.set_cookie(cookie).await?;
     }
     Ok(())

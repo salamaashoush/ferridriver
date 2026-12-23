@@ -8,9 +8,15 @@
 
 use std::sync::{Arc, Mutex};
 
+use ferridriver_cdp_proto::CdpEvent;
+use ferridriver_cdp_proto::css::{GetStyleSheetText, StartRuleUsageTracking, StopRuleUsageTracking};
+use ferridriver_cdp_proto::debugger::{GetScriptSource, Resume, SetSkipAllPauses};
+pub use ferridriver_cdp_proto::profiler::FunctionCoverage;
+use ferridriver_cdp_proto::profiler::{StartPreciseCoverage, StopPreciseCoverage, TakePreciseCoverage};
+use ferridriver_cdp_proto::{css, debugger, dom, profiler, runtime};
 use rustc_hash::{FxHashMap, FxHashSet};
-use serde_json::{Value, json};
 
+use crate::backend::common::f64_to_u64_saturating;
 use crate::cdp_session::{CdpListenerId, CdpSession};
 use crate::error::{FerriError, Result};
 
@@ -40,8 +46,8 @@ pub struct JsCoverageEntry {
   pub script_id: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub source: Option<String>,
-  /// V8's `FunctionCoverage` list, as the protocol reports it.
-  pub functions: Vec<Value>,
+  /// What of each function ran, as V8 reports it.
+  pub functions: Vec<FunctionCoverage>,
 }
 
 impl JsCoverageEntry {
@@ -95,22 +101,14 @@ impl JsCoverageEntry {
   }
 
   fn collect_ranges(&self) -> Vec<(u64, u64, u64)> {
-    let mut nested = Vec::new();
-    for func in &self.functions {
-      for range in func.get("ranges").and_then(Value::as_array).into_iter().flatten() {
-        let (Some(start), Some(end), Some(count)) = (
-          range.get("startOffset").and_then(Value::as_u64),
-          range.get("endOffset").and_then(Value::as_u64),
-          range.get("count").and_then(Value::as_u64),
-        ) else {
-          continue;
-        };
-        if end > start {
-          nested.push((start, end, count));
-        }
-      }
-    }
-    nested
+    let ranges = self.functions.iter().flat_map(|function| &function.ranges);
+    ranges
+      .filter_map(|range| {
+        let [start, end, count] =
+          [range.start_offset, range.end_offset, range.count].map(|number| u64::try_from(number).ok());
+        Some((start?, end?, count?)).filter(|(start, end, _)| end > start)
+      })
+      .collect()
   }
 }
 
@@ -197,34 +195,32 @@ struct Collected {
   urls: FxHashMap<String, String>,
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+  mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 struct Run {
   session: CdpSession,
-  listeners: Vec<CdpListenerId>,
+  listener: CdpListenerId,
   collected: Arc<Mutex<Collected>>,
   fetches: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
   report_anonymous: bool,
 }
 
 impl Run {
-  fn lock(&self) -> std::sync::MutexGuard<'_, Collected> {
-    self.collected.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-  }
-
   /// Let every event that arrived before the last reply reach its
   /// listener, then wait for the source fetches those started, so an
   /// entry does not lose its text to a race with `stop`.
   async fn settle(&self) {
     self.session.flush().await;
-    let fetches = std::mem::take(&mut *self.fetches.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    let fetches = std::mem::take(&mut *lock(&self.fetches));
     for fetch in fetches {
       let _ = fetch.await;
     }
   }
 
   async fn finish(self) {
-    for id in &self.listeners {
-      self.session.off(*id);
-    }
+    self.session.off(self.listener);
     let _ = self.session.detach().await;
   }
 }
@@ -251,15 +247,15 @@ impl Coverage {
     self.page.coverage_state()
   }
 
-  /// Fetch `method` on `session` for an event, without blocking the
-  /// event pump, remembering the task so `stop` can wait for it.
+  /// Do `work` on `session` for an event, without blocking the event
+  /// pump, remembering the task so `stop` can wait for it.
   fn fetch_later(
     run_session: &CdpSession,
     fetches: &Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     work: impl FnOnce(CdpSession) -> futures::future::BoxFuture<'static, ()>,
   ) {
     let task = tokio::spawn(work(run_session.clone()));
-    let mut fetches = fetches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut fetches = lock(fetches);
     fetches.retain(|fetch| !fetch.is_finished());
     fetches.push(task);
   }
@@ -291,76 +287,50 @@ impl Coverage {
     let report_anonymous = options.report_anonymous_scripts.unwrap_or(false);
     let collected = Arc::new(Mutex::new(Collected::default()));
     let fetches = Arc::new(Mutex::new(Vec::new()));
-    let on_script = {
-      let collected = Arc::clone(&collected);
-      let fetches = Arc::clone(&fetches);
-      let session_for_fetch = session.clone();
-      session.on(
-        "Debugger.scriptParsed",
-        Arc::new(move |params: Value| {
-          let Some(id) = params.get("scriptId").and_then(Value::as_str).map(str::to_string) else {
-            return;
-          };
-          collected
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .ids
-            .insert(id.clone());
-          let anonymous = params.get("url").and_then(Value::as_str).is_none_or(str::is_empty);
-          if anonymous && !report_anonymous {
+    let listener = {
+      let (collected, fetches, pumped) = (Arc::clone(&collected), Arc::clone(&fetches), session.clone());
+      session.listen(move |event| match event {
+        CdpEvent::DebuggerScriptParsed(script) => {
+          let id = script.script_id.clone();
+          lock(&collected).ids.insert(id.clone());
+          if script.url.is_empty() && !report_anonymous {
             return;
           }
           let collected = Arc::clone(&collected);
-          Self::fetch_later(&session_for_fetch, &fetches, move |session| {
+          Self::fetch_later(&pumped, &fetches, move |session| {
             Box::pin(async move {
               // The page may already have navigated away from the script.
-              if let Ok(reply) = session
-                .send("Debugger.getScriptSource", json!({ "scriptId": id }))
-                .await
-                && let Some(source) = reply.get("scriptSource").and_then(Value::as_str)
-              {
-                collected
-                  .lock()
-                  .unwrap_or_else(std::sync::PoisonError::into_inner)
-                  .sources
-                  .insert(id, source.to_string());
+              if let Ok(script) = session.execute(&GetScriptSource { script_id: &id }).await {
+                lock(&collected).sources.insert(id, script.script_source);
               }
             })
           });
+        },
+        CdpEvent::RuntimeExecutionContextsCleared if reset => *lock(&collected) = Collected::default(),
+        CdpEvent::DebuggerPaused(_) => Self::fetch_later(&pumped, &fetches, |session| {
+          Box::pin(async move {
+            let _ = session.execute(&Resume::default()).await;
+          })
         }),
-      )
-    };
-    let cleared = Self::on_contexts_cleared(&session, &collected, reset);
-    let on_pause = {
-      let session_for_resume = session.clone();
-      let resume_fetches = Arc::clone(&fetches);
-      session.on(
-        "Debugger.paused",
-        Arc::new(move |_| {
-          Self::fetch_later(&session_for_resume, &resume_fetches, |session| {
-            Box::pin(async move {
-              let _ = session.send("Debugger.resume", json!({})).await;
-            })
-          });
-        }),
-      )
+        _ => {},
+      })
     };
     let started = async {
-      session.send("Runtime.enable", json!({})).await?;
-      session.send("Profiler.enable", json!({})).await?;
-      session
-        .send(
-          "Profiler.startPreciseCoverage",
-          json!({ "callCount": true, "detailed": true }),
-        )
-        .await?;
-      session.send("Debugger.enable", json!({})).await?;
-      session.send("Debugger.setSkipAllPauses", json!({ "skip": true })).await
+      session.execute(&runtime::Enable {}).await?;
+      session.execute(&profiler::Enable {}).await?;
+      let start = StartPreciseCoverage {
+        call_count: Some(true),
+        detailed: Some(true),
+        ..StartPreciseCoverage::default()
+      };
+      session.execute(&start).await?;
+      session.execute(&debugger::Enable::default()).await?;
+      session.execute(&SetSkipAllPauses { skip: true }).await
     }
     .await;
     let run = Run {
       session,
-      listeners: vec![on_script, cleared, on_pause],
+      listener,
       collected,
       fetches,
       report_anonymous,
@@ -383,36 +353,25 @@ impl Coverage {
     let Some(run) = self.state().lock().await.js.take() else {
       return Ok(Vec::new());
     };
-    let profile = run.session.send("Profiler.takePreciseCoverage", json!({})).await;
+    let profile = run.session.execute(&TakePreciseCoverage {}).await;
     // Sources are fetched through the Debugger, so they are collected
     // before it is turned off.
     run.settle().await;
-    let _ = run.session.send("Profiler.stopPreciseCoverage", json!({})).await;
-    let _ = run.session.send("Profiler.disable", json!({})).await;
-    let _ = run.session.send("Debugger.disable", json!({})).await;
+    let _ = run.session.execute(&StopPreciseCoverage {}).await;
+    let _ = run.session.execute(&profiler::Disable {}).await;
+    let _ = run.session.execute(&debugger::Disable {}).await;
     let entries = profile.map(|profile| {
-      let collected = run.lock();
+      let collected = lock(&run.collected);
       profile
-        .get("result")
-        .and_then(Value::as_array)
+        .result
         .into_iter()
-        .flatten()
-        .filter_map(|script| {
-          let script_id = script.get("scriptId").and_then(Value::as_str)?;
-          let url = script.get("url").and_then(Value::as_str).unwrap_or_default();
-          if !collected.ids.contains(script_id) || (url.is_empty() && !run.report_anonymous) {
-            return None;
-          }
-          Some(JsCoverageEntry {
-            url: url.to_string(),
-            script_id: script_id.to_string(),
-            source: collected.sources.get(script_id).cloned(),
-            functions: script
-              .get("functions")
-              .and_then(Value::as_array)
-              .cloned()
-              .unwrap_or_default(),
-          })
+        .filter(|script| collected.ids.contains(&script.script_id))
+        .filter(|script| run.report_anonymous || !script.url.is_empty())
+        .map(|script| JsCoverageEntry {
+          source: collected.sources.get(&script.script_id).cloned(),
+          url: script.url,
+          script_id: script.script_id,
+          functions: script.functions,
         })
         .collect()
     });
@@ -443,55 +402,39 @@ impl Coverage {
     let reset = options.reset_on_navigation.unwrap_or(true);
     let collected = Arc::new(Mutex::new(Collected::default()));
     let fetches = Arc::new(Mutex::new(Vec::new()));
-    let added = {
-      let collected = Arc::clone(&collected);
-      let fetches = Arc::clone(&fetches);
-      let session_for_fetch = session.clone();
-      session.on(
-        "CSS.styleSheetAdded",
-        Arc::new(move |params: Value| {
-          let header = params.get("header").cloned().unwrap_or(Value::Null);
-          let (Some(id), Some(url)) = (
-            header.get("styleSheetId").and_then(Value::as_str).map(str::to_string),
-            header
-              .get("sourceURL")
-              .and_then(Value::as_str)
-              .filter(|url| !url.is_empty())
-              .map(str::to_string),
-          ) else {
-            return;
-          };
+    let listener = {
+      let (collected, fetches, pumped) = (Arc::clone(&collected), Arc::clone(&fetches), session.clone());
+      session.listen(move |event| match event {
+        CdpEvent::CSSStyleSheetAdded(added) if !added.header.source_url.is_empty() => {
+          let (id, url) = (added.header.style_sheet_id.clone(), added.header.source_url.clone());
           let collected = Arc::clone(&collected);
-          Self::fetch_later(&session_for_fetch, &fetches, move |session| {
+          Self::fetch_later(&pumped, &fetches, move |session| {
             Box::pin(async move {
-              if let Ok(reply) = session
-                .send("CSS.getStyleSheetText", json!({ "styleSheetId": id }))
-                .await
-                && let Some(text) = reply.get("text").and_then(Value::as_str)
-              {
-                let mut collected = collected.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+              if let Ok(sheet) = session.execute(&GetStyleSheetText { style_sheet_id: &id }).await {
+                let mut collected = lock(&collected);
                 collected.urls.insert(id.clone(), url);
-                collected.sources.insert(id, text.to_string());
+                collected.sources.insert(id, sheet.text);
               }
             })
           });
-        }),
-      )
+        },
+        CdpEvent::RuntimeExecutionContextsCleared if reset => *lock(&collected) = Collected::default(),
+        _ => {},
+      })
     };
-    let cleared = Self::on_contexts_cleared(&session, &collected, reset);
     let started = async {
       if self.page.inner().is_lightpanda() {
         return Err(FerriError::unsupported("CSS coverage needs Chromium"));
       }
-      session.send("Runtime.enable", json!({})).await?;
-      session.send("DOM.enable", json!({})).await?;
-      session.send("CSS.enable", json!({})).await?;
-      session.send("CSS.startRuleUsageTracking", json!({})).await
+      session.execute(&runtime::Enable {}).await?;
+      session.execute(&dom::Enable::default()).await?;
+      session.execute(&css::Enable {}).await?;
+      session.execute(&StartRuleUsageTracking {}).await
     }
     .await;
     let run = Run {
       session,
-      listeners: vec![added, cleared],
+      listener,
       collected,
       fetches,
       report_anonymous: false,
@@ -514,29 +457,22 @@ impl Coverage {
     let Some(run) = self.state().lock().await.css.take() else {
       return Ok(Vec::new());
     };
-    let usage = run.session.send("CSS.stopRuleUsageTracking", json!({})).await;
+    let usage = run.session.execute(&StopRuleUsageTracking {}).await;
     // Stylesheet text is fetched through the CSS domain, which forgets
     // every sheet once disabled.
     run.settle().await;
-    let _ = run.session.send("CSS.disable", json!({})).await;
-    let _ = run.session.send("DOM.disable", json!({})).await;
+    let _ = run.session.execute(&css::Disable {}).await;
+    let _ = run.session.execute(&dom::Disable {}).await;
     let entries = usage.map(|usage| {
       let mut by_sheet: FxHashMap<String, Vec<(u64, u64, u64)>> = FxHashMap::default();
-      for rule in usage.get("ruleUsage").and_then(Value::as_array).into_iter().flatten() {
-        let (Some(id), Some(start), Some(end)) = (
-          rule.get("styleSheetId").and_then(Value::as_str),
-          rule.get("startOffset").and_then(Value::as_u64),
-          rule.get("endOffset").and_then(Value::as_u64),
-        ) else {
-          continue;
-        };
-        let used = rule.get("used").and_then(Value::as_bool) == Some(true);
+      for rule in usage.rule_usage {
+        let [start, end] = [rule.start_offset, rule.end_offset].map(f64_to_u64_saturating);
         by_sheet
-          .entry(id.to_string())
+          .entry(rule.style_sheet_id)
           .or_default()
-          .push((start, end, u64::from(used)));
+          .push((start, end, u64::from(rule.used)));
       }
-      let collected = run.lock();
+      let collected = lock(&run.collected);
       collected
         .urls
         .iter()
@@ -549,18 +485,6 @@ impl Coverage {
     });
     run.finish().await;
     entries
-  }
-
-  fn on_contexts_cleared(session: &CdpSession, collected: &Arc<Mutex<Collected>>, reset: bool) -> CdpListenerId {
-    let collected = Arc::clone(collected);
-    session.on(
-      "Runtime.executionContextsCleared",
-      Arc::new(move |_| {
-        if reset {
-          *collected.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Collected::default();
-        }
-      }),
-    )
   }
 }
 
@@ -628,6 +552,11 @@ fn flatten_used_ranges(nested: Vec<(u64, u64, u64)>, min_len: u64) -> Vec<Covera
 #[cfg(test)]
 mod tests {
   use super::*;
+  use serde_json::json;
+
+  fn functions(told: serde_json::Value) -> Vec<FunctionCoverage> {
+    serde_json::from_value(told).unwrap()
+  }
 
   #[test]
   fn nested_rule_ranges_flatten_to_where_the_innermost_rule_was_used() {
@@ -658,29 +587,29 @@ mod tests {
       url: "https://example.test/app.js".into(),
       script_id: "1".into(),
       source: Some("a".repeat(100)),
-      functions: vec![
-        json!({
+      functions: functions(json!([
+        {
           "functionName": "",
           "isBlockCoverage": true,
           "ranges": [{ "startOffset": 0, "endOffset": 100, "count": 1 }]
-        }),
-        json!({
+        },
+        {
           "functionName": "unusedOuter",
           "isBlockCoverage": true,
           "ranges": [
             { "startOffset": 20, "endOffset": 60, "count": 0 },
             { "startOffset": 30, "endOffset": 40, "count": 3 }
           ]
-        }),
-        json!({
+        },
+        {
           "functionName": "withDeadBranch",
           "isBlockCoverage": true,
           "ranges": [
             { "startOffset": 70, "endOffset": 90, "count": 2 },
             { "startOffset": 75, "endOffset": 85, "count": 0 }
           ]
-        }),
-      ],
+        },
+      ])),
     };
     assert_eq!(entry.total_bytes(), 100);
     assert_eq!(entry.used_bytes(), 60);
@@ -691,13 +620,13 @@ mod tests {
       url: "https://example.test/chunk.js".into(),
       script_id: "2".into(),
       source: None,
-      functions: vec![json!({
+      functions: functions(json!([{
         "functionName": "",
         "ranges": [
           { "startOffset": 0, "endOffset": 80, "count": 1 },
           { "startOffset": 50, "endOffset": 80, "count": 0 }
         ]
-      })],
+      }])),
     };
     assert_eq!(no_source.total_bytes(), 80);
     assert_eq!(no_source.used_bytes(), 50);

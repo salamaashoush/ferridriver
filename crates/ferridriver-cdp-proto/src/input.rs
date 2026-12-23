@@ -1,95 +1,113 @@
-//! CDP `Input` domain.
+//! The `Input` domain.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::{Command, EmptyResponse};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MouseEventType {
-  #[serde(rename = "mousePressed")]
-  Pressed,
-  #[serde(rename = "mouseReleased")]
-  Released,
-  #[serde(rename = "mouseMoved")]
-  Moved,
-  #[serde(rename = "mouseWheel")]
-  Wheel,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DispatchDragType {
+  #[serde(rename = "dragEnter")]
+  DragEnter,
+  #[serde(rename = "dragOver")]
+  DragOver,
+  #[serde(rename = "drop")]
+  Drop,
+  #[serde(rename = "dragCancel")]
+  DragCancel,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum MouseButton {
-  None,
-  Left,
-  Middle,
-  Right,
-  Back,
-  Forward,
+pub struct DragDataItem {
+  #[serde(default)]
+  pub mime_type: String,
+  #[serde(default)]
+  pub data: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub title: Option<String>,
+  #[serde(rename = "baseURL", skip_serializing_if = "Option::is_none")]
+  pub base_url: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DispatchMouseEvent {
-  #[serde(rename = "type")]
-  pub event_type: MouseEventType,
+pub struct DragData {
+  #[serde(default)]
+  pub items: Vec<DragDataItem>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub files: Option<Vec<String>>,
+  #[serde(default)]
+  pub drag_operations_mask: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchDragEvent {
+  pub r#type: DispatchDragType,
   pub x: f64,
   pub y: f64,
+  pub data: DragData,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub modifiers: Option<u32>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub button: Option<MouseButton>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub buttons: Option<u32>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub click_count: Option<u32>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub delta_x: Option<f64>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub delta_y: Option<f64>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub pointer_type: Option<&'static str>,
+  pub modifiers: Option<i64>,
 }
 
-impl Command for DispatchMouseEvent {
-  const METHOD: &'static str = "Input.dispatchMouseEvent";
+impl Command for DispatchDragEvent {
+  const METHOD: &'static str = "Input.dispatchDragEvent";
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum KeyEventType {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DispatchKeyType {
+  #[serde(rename = "keyDown")]
   KeyDown,
+  #[serde(rename = "keyUp")]
   KeyUp,
+  #[serde(rename = "rawKeyDown")]
   RawKeyDown,
+  #[serde(rename = "char")]
   Char,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchKeyEvent<'a> {
-  #[serde(rename = "type")]
-  pub event_type: KeyEventType,
+  pub r#type: DispatchKeyType,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub modifiers: Option<u32>,
+  pub modifiers: Option<i64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub timestamp: Option<f64>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub text: Option<&'a str>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub unmodified_text: Option<&'a str>,
   #[serde(skip_serializing_if = "Option::is_none")]
+  pub key_identifier: Option<&'a str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub code: Option<&'a str>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub key: Option<&'a str>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub windows_virtual_key_code: Option<u32>,
+  pub windows_virtual_key_code: Option<i64>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub is_keypad: Option<bool>,
+  pub native_virtual_key_code: Option<i64>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub auto_repeat: Option<bool>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub location: Option<u32>,
+  pub is_keypad: Option<bool>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub commands: Option<&'a [&'a str]>,
+  pub is_system_key: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub location: Option<i64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub commands: Option<&'a [String]>,
 }
 
 impl Command for DispatchKeyEvent<'_> {
@@ -97,7 +115,7 @@ impl Command for DispatchKeyEvent<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InsertText<'a> {
   pub text: &'a str,
@@ -108,29 +126,145 @@ impl Command for InsertText<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DispatchMouseType {
+  #[serde(rename = "mousePressed")]
+  Pressed,
+  #[serde(rename = "mouseReleased")]
+  Released,
+  #[serde(rename = "mouseMoved")]
+  Moved,
+  #[serde(rename = "mouseWheel")]
+  Wheel,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MouseButton {
+  #[serde(rename = "none")]
+  None,
+  #[serde(rename = "left")]
+  Left,
+  #[serde(rename = "middle")]
+  Middle,
+  #[serde(rename = "right")]
+  Right,
+  #[serde(rename = "back")]
+  Back,
+  #[serde(rename = "forward")]
+  Forward,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DispatchMousePointerType {
+  #[serde(rename = "mouse")]
+  Mouse,
+  #[serde(rename = "pen")]
+  Pen,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchMouseEvent {
+  pub r#type: DispatchMouseType,
+  pub x: f64,
+  pub y: f64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub modifiers: Option<i64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub timestamp: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub button: Option<MouseButton>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub buttons: Option<i64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub click_count: Option<i64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub force: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub tangential_pressure: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub tilt_x: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub tilt_y: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub twist: Option<i64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub delta_x: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub delta_y: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub pointer_type: Option<DispatchMousePointerType>,
+}
+
+impl Command for DispatchMouseEvent {
+  const METHOD: &'static str = "Input.dispatchMouseEvent";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DispatchTouchType {
+  #[serde(rename = "touchStart")]
+  Start,
+  #[serde(rename = "touchEnd")]
+  End,
+  #[serde(rename = "touchMove")]
+  Move,
+  #[serde(rename = "touchCancel")]
+  Cancel,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TouchPoint {
+  #[serde(default)]
   pub x: f64,
+  #[serde(default)]
   pub y: f64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub radius_x: Option<f64>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub radius_y: Option<f64>,
   #[serde(skip_serializing_if = "Option::is_none")]
+  pub rotation_angle: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub force: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub tangential_pressure: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub tilt_x: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub tilt_y: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub twist: Option<i64>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub id: Option<f64>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchTouchEvent<'a> {
-  #[serde(rename = "type")]
-  pub event_type: &'a str,
+  pub r#type: DispatchTouchType,
   pub touch_points: &'a [TouchPoint],
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub modifiers: Option<u32>,
+  pub modifiers: Option<i64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub timestamp: Option<f64>,
 }
 
 impl Command for DispatchTouchEvent<'_> {
@@ -138,7 +272,7 @@ impl Command for DispatchTouchEvent<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetInterceptDrags {
   pub enabled: bool,
@@ -149,19 +283,8 @@ impl Command for SetInterceptDrags {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DispatchDragEvent<'a> {
-  #[serde(rename = "type")]
-  pub event_type: &'a str,
-  pub x: f64,
-  pub y: f64,
-  pub data: Value,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub modifiers: Option<u32>,
-}
-
-impl Command for DispatchDragEvent<'_> {
-  const METHOD: &'static str = "Input.dispatchDragEvent";
-  type Response = EmptyResponse;
+pub struct DragInterceptedEvent {
+  pub data: DragData,
 }

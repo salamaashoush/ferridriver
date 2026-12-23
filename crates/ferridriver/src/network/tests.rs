@@ -37,18 +37,12 @@ fn sample_response(request: Request, status: i64, headers: Headers) -> Response 
 
 #[test]
 fn only_text_and_binary_frames_with_data_are_reported() {
-  let frame = |opcode: u64, data: &str| serde_json::json!({ "response": { "opcode": opcode, "payloadData": data } });
-  assert!(matches!(websocket_frame_payload(&frame(1, "hi")), Some(WebSocketPayload::Text(t)) if t == "hi"));
-  assert!(matches!(
-    websocket_frame_payload(&frame(2, "AQL/")),
-    Some(WebSocketPayload::Binary(b)) if b == [1, 2, 255]
-  ));
-  assert!(websocket_frame_payload(&frame(1, "")).is_none(), "no payload");
-  assert!(
-    websocket_frame_payload(&frame(8, "\u{3}\u{e8}")).is_none(),
-    "the close handshake"
-  );
-  assert!(websocket_frame_payload(&frame(9, "ping")).is_none());
+  let frame = |opcode, data: &str| WebSocketPayload::of_frame(opcode, data.to_string());
+  assert!(matches!(frame(1, "hi"), Some(WebSocketPayload::Text(t)) if t == "hi"));
+  assert!(matches!(frame(2, "AQL/"), Some(WebSocketPayload::Binary(b)) if b == [1, 2, 255]));
+  assert!(frame(1, "").is_none(), "no payload");
+  assert!(frame(8, "\u{3}\u{e8}").is_none(), "the close handshake");
+  assert!(frame(9, "ping").is_none());
 }
 
 #[tokio::test]

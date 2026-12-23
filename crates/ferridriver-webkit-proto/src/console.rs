@@ -107,7 +107,6 @@ pub struct CallFrame {
   pub column_number: u32,
 }
 
-#[expect(clippy::struct_field_names, reason = "these are the names of the protocol")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StackTrace {

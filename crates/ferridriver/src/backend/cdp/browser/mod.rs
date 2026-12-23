@@ -1,5 +1,15 @@
 //! `CdpBrowser` launch, connect, context, target, and popup management.
 
+use ferridriver_cdp_proto::emulation::ClearDeviceMetricsOverride;
+use ferridriver_cdp_proto::network::CookieParam;
+use ferridriver_cdp_proto::page::SetLifecycleEventsEnabled;
+use ferridriver_cdp_proto::runtime::RunIfWaitingForDebugger;
+use ferridriver_cdp_proto::target::CreateTarget;
+use ferridriver_cdp_proto::tracing::StartTransferMode;
+use ferridriver_cdp_proto::{
+  CdpEvent, EmptyResponse, inspector, network as proto_network, page as proto_page, runtime,
+};
+
 use super::*;
 
 impl CdpBrowser {
@@ -22,7 +32,7 @@ impl CdpBrowser {
       .transport
       .send(None, &ferridriver_cdp_proto::storage::GetCookies { browser_context_id })
       .await?;
-    Ok(result.cookies.iter().map(cookie_from_cdp).collect())
+    Ok(result.cookies.into_iter().map(cookie_from_cdp).collect())
   }
 
   /// Playwright's `CRBrowserContext.addCookies`: `Storage.setCookies`.
@@ -38,7 +48,7 @@ impl CdpBrowser {
     {
       return fut.await;
     }
-    let cdp_cookies: Vec<serde_json::Value> = cookies.iter().map(cookie_to_cdp).collect();
+    let cdp_cookies: Vec<CookieParam> = cookies.iter().map(cookie_to_cdp).collect();
     self
       .transport
       .send(
@@ -160,47 +170,6 @@ impl Clone for CdpBrowser {
   }
 }
 
-/// Build the `Emulation.setDeviceMetricsOverride` params object for
-/// `config`. Shared between the per-page `enable_domains` parallel
-/// batch (which seeds `last_metrics_params` with the value it just
-/// shipped) and `emulate_viewport` (which compares against that
-/// seed to skip redundant RTTs). Mirrors Playwright's
-/// `_metricsOverride` shape in `crPage.ts:920`.
-pub(super) fn metrics_params_for(
-  config: &crate::options::ViewportConfig,
-  screen: Option<crate::options::ScreenSize>,
-) -> serde_json::Value {
-  let is_landscape = config.is_landscape || config.width > config.height;
-  let orientation = if config.is_mobile {
-    if is_landscape {
-      serde_json::json!({"angle": 90, "type": "landscapePrimary"})
-    } else {
-      serde_json::json!({"angle": 0, "type": "portraitPrimary"})
-    }
-  } else {
-    serde_json::json!({"angle": 0, "type": "landscapePrimary"})
-  };
-  // `window.screen` reports the context's `screen` when it has one and
-  // the viewport otherwise — Playwright ships both in ONE
-  // `setDeviceMetricsOverride` (`chromium/crPage.ts::_updateViewport`),
-  // which is why the screen cannot be a command of its own: a second
-  // override would replace the width, height, scale factor and mobile
-  // flag this one just set.
-  let screen = screen.unwrap_or(crate::options::ScreenSize {
-    width: config.width,
-    height: config.height,
-  });
-  serde_json::json!({
-    "width": config.width,
-    "height": config.height,
-    "deviceScaleFactor": config.device_scale_factor,
-    "mobile": config.is_mobile,
-    "screenWidth": screen.width,
-    "screenHeight": screen.height,
-    "screenOrientation": orientation,
-  })
-}
-
 /// Translate a Playwright glob into a CDP `Fetch.RequestPattern.urlPattern`
 /// that is guaranteed to be a strict superset of the glob (so Chrome never
 /// skips a request that `UrlMatcher::Glob` would accept, while avoiding pausing
@@ -274,33 +243,6 @@ pub(super) fn glob_to_cdp_url_pattern(pattern: &str) -> Option<String> {
     return None;
   }
   Some(out)
-}
-
-pub(super) const EMPTY_PARAMS_RAW: &str = "{}";
-pub(super) const ENABLED_TRUE_RAW: &str = r#"{"enabled":true}"#;
-pub(super) const AUTOATTACH_PARAMS_RAW: &str = r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true}"#;
-
-/// Default `Emulation.setEmulatedMedia` params matching [`crate::backend::MediaEmulation::effective`]
-/// when neither context nor page specifies custom media overrides. Shipped in the
-/// initial `enable_domains` / recycle batch so `apply_context_options` skips the
-/// sequential `Emulation.setEmulatedMedia` RTT on every default page.
-pub(super) fn default_emulated_media_params() -> serde_json::Value {
-  serde_json::json!({
-    "features": [
-      { "name": "prefers-color-scheme", "value": crate::backend::DEFAULT_COLOR_SCHEME },
-      { "name": "prefers-reduced-motion", "value": "no-preference" },
-      { "name": "forced-colors", "value": "none" },
-      { "name": "prefers-contrast", "value": "no-preference" },
-    ],
-    "media": "",
-  })
-}
-
-/// Pre-serialized wire JSON for [`default_emulated_media_params`], computed once
-/// per process for zero-allocation dispatch in page bootstrap and recycling.
-pub(super) fn default_emulated_media_raw() -> &'static str {
-  static RAW: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-  RAW.get_or_init(|| serde_json::to_string(&default_emulated_media_params()).unwrap_or_else(|_| "{}".to_string()))
 }
 
 /// How much bigger than its viewport a browser window has to be for the
@@ -382,7 +324,7 @@ pub(super) fn is_default_context_page(
   target: &ferridriver_cdp_proto::target::TargetInfo,
   created: &rustc_hash::FxHashSet<String>,
 ) -> bool {
-  target.target_type == "page"
+  target.r#type == "page"
     && !target
       .browser_context_id
       .as_deref()
@@ -408,35 +350,25 @@ impl CdpBrowser {
     init_script: Option<&str>,
     flavor: CdpFlavor,
     no_defaults: bool,
-  ) -> Result<Option<Vec<super::super::FrameInfo>>> {
+  ) -> Result<()> {
     // Page bootstrap has no context options yet; a `screen` in the bag
     // is applied by `apply_context_options`, which re-sends this
     // override with it.
-    let vp_params = viewport.map(|vp| metrics_params_for(vp, None));
+    let metrics = viewport.map(|viewport| settings::metrics(viewport, None));
 
     // Fire all CDP commands in parallel — matches Playwright's FrameSession._initialize().
     // Keep default page bootstrap minimal. Domains for logging and explicit focus
     // emulation are feature-specific and can be enabled later if needed.
     let vp_fut = async {
-      if let Some(params) = vp_params {
-        if viewport.is_some_and(|v| v.has_touch) && !flavor.is_lightpanda() {
-          let (r_vp, _) = tokio::join!(
-            transport.send_command(session_id, "Emulation.setDeviceMetricsOverride", &params),
-            transport.send_command_raw(
-              session_id,
-              "Emulation.setTouchEmulationEnabled",
-              r#"{"enabled":true,"maxTouchPoints":5}"#,
-            ),
-          );
-          r_vp.map(|_| ())
-        } else {
-          transport
-            .send_command(session_id, "Emulation.setDeviceMetricsOverride", &params)
-            .await
-            .map(|_| ())
-        }
+      let Some(metrics) = &metrics else { return Ok(()) };
+      if viewport.is_some_and(|v| v.has_touch) && !flavor.is_lightpanda() {
+        let (sized, _) = tokio::join!(
+          transport.send(session_id, metrics),
+          transport.send(session_id, &settings::TOUCH),
+        );
+        sized.map(|_| ())
       } else {
-        Ok(())
+        transport.send(session_id, metrics).await.map(|_| ())
       }
     };
 
@@ -445,7 +377,7 @@ impl CdpBrowser {
     let unpause_fut = async {
       if unpause {
         transport
-          .send_command_raw(session_id, "Runtime.runIfWaitingForDebugger", EMPTY_PARAMS_RAW)
+          .send(session_id, &RunIfWaitingForDebugger {})
           .await
           .map(|_| ())
       } else {
@@ -460,10 +392,11 @@ impl CdpBrowser {
     // the lazy `ensure_engine_injected` RTT.
     let inject_fut = async {
       if let Some(src) = init_script {
-        let [main, utility] = engine_registrations_raw(src, true);
+        let engine = prepared_engine(src, true);
+        let [main, utility] = &*engine;
         tokio::try_join!(
-          transport.send_command_raw(session_id, "Page.addScriptToEvaluateOnNewDocument", &main),
-          transport.send_command_raw(session_id, "Page.addScriptToEvaluateOnNewDocument", &utility),
+          transport.send_prepared::<EmptyResponse>(session_id, main),
+          transport.send_prepared::<EmptyResponse>(session_id, utility),
         )
         .map(|_| ())
       } else {
@@ -505,7 +438,6 @@ impl CdpBrowser {
     // (`Inspector.targetCrashed`, `page.on('crash')`).
     // `DOM.enable` is omitted — `DOM.getDocument` enables it implicitly
     // when needed, and Playwright never sends it during page bootstrap.
-    let default_media = default_emulated_media_raw();
     // Lightpanda has no renderer crash events (`Inspector.targetCrashed`),
     // no screencast focus gating, and no CSS media-feature emulation, so
     // skipping those three commands saves three wire messages on every page
@@ -518,29 +450,32 @@ impl CdpBrowser {
       // (Playwright #44101), while skipping intrusive default media emulation.
       if no_defaults {
         let (f1, f2) = tokio::join!(
-          transport.send_command_raw(session_id, "Emulation.setFocusEmulationEnabled", ENABLED_TRUE_RAW),
-          transport.send_command_raw(session_id, "Inspector.enable", EMPTY_PARAMS_RAW),
+          transport.send(session_id, &settings::FOCUSED),
+          transport.send(session_id, &inspector::Enable {}),
         );
         f1?;
         f2?;
         return Ok(());
       }
+      let media = settings::Media::default();
+      let media = media.command();
       let (f1, f2, f3) = tokio::join!(
-        transport.send_command_raw(session_id, "Emulation.setFocusEmulationEnabled", ENABLED_TRUE_RAW),
-        transport.send_command_raw(session_id, "Inspector.enable", EMPTY_PARAMS_RAW),
-        transport.send_command_raw(session_id, "Emulation.setEmulatedMedia", default_media),
+        transport.send(session_id, &settings::FOCUSED),
+        transport.send(session_id, &inspector::Enable {}),
+        transport.send(session_id, &media),
       );
       f1?;
       f2?;
       f3?;
       Ok(())
     };
+    let (page_enable, network_enable) = (proto_page::Enable::default(), proto_network::Enable::default());
     let (r1, r2, r3, r4, r5, r6, r7, r8, r9) = tokio::join!(
-      transport.send_command_raw(session_id, "Page.enable", EMPTY_PARAMS_RAW),
-      transport.send_command_raw(session_id, "Runtime.enable", EMPTY_PARAMS_RAW),
-      transport.send_command_raw(session_id, "Network.enable", EMPTY_PARAMS_RAW),
-      transport.send_command_raw(session_id, "Page.setLifecycleEventsEnabled", ENABLED_TRUE_RAW),
-      transport.send_command_raw(session_id, "Target.setAutoAttach", AUTOATTACH_PARAMS_RAW),
+      transport.send(session_id, &page_enable),
+      transport.send(session_id, &runtime::Enable {}),
+      transport.send(session_id, &network_enable),
+      transport.send(session_id, &SetLifecycleEventsEnabled { enabled: true }),
+      transport.send(session_id, &settings::AUTO_ATTACH),
       chromium_only,
       vp_fut,
       inject_fut,
@@ -554,8 +489,7 @@ impl CdpBrowser {
     r6?;
     r7?;
     r8?;
-    r9?;
-    Ok(None)
+    r9
   }
 
   /// Internal constructor for after transport + child process setup.
@@ -598,16 +532,11 @@ impl CdpBrowser {
       flavor,
     );
 
-    let auto_attach = ferridriver_cdp_proto::target::SetAutoAttach {
-      auto_attach: true,
-      wait_for_debugger_on_start: true,
-      flatten: Some(true),
-    };
     // Pipeline Browser.getVersion and Target.setAutoAttach in one RTT:
     // attach_listener already owns its tap so no startup attach event can be missed.
     let (version_resp, _) = tokio::try_join!(
       transport.send(None, &ferridriver_cdp_proto::browser::GetVersion {}),
-      transport.send(None, &auto_attach),
+      transport.send(None, &settings::AUTO_ATTACH),
     )?;
     // `product` is a string like "HeadlessChrome/120.0.6099.109" — mirrors
     // what Playwright surfaces via `browser.version()`.
@@ -662,7 +591,7 @@ impl CdpBrowser {
     let created = created_browser_contexts(&self.transport).await?;
     let result = self
       .transport
-      .send(None, &ferridriver_cdp_proto::target::GetTargets {})
+      .send(None, &ferridriver_cdp_proto::target::GetTargets::default())
       .await?;
 
     let mut pages = renderer::AdoptedPages::new();
@@ -752,8 +681,8 @@ impl CdpBrowser {
       http_credentials: Arc::new(tokio::sync::RwLock::new(None)),
       proxy_credentials: Arc::new(tokio::sync::RwLock::new(None)),
       main_frame_id: Arc::new(tokio::sync::OnceCell::new()),
-      last_metrics_params: Arc::new(std::sync::Mutex::new(None)),
-      last_media_params: Arc::new(std::sync::Mutex::new(None)),
+      last_metrics: Arc::default(),
+      last_media: Arc::default(),
       headful: self.headful,
       no_defaults: self.default_overrides.is_skipped(),
       flavor: self.flavor,
@@ -815,6 +744,7 @@ impl CdpBrowser {
           dispose_on_detach: Some(true),
           proxy_server: proxy_server.as_deref(),
           proxy_bypass_list: proxy_bypass.as_deref(),
+          ..Default::default()
         },
       )
       .await?;
@@ -868,13 +798,12 @@ impl CdpBrowser {
       .transport
       .send(
         None,
-        &ferridriver_cdp_proto::target::CreateTarget {
+        &CreateTarget {
           url: "about:blank",
           browser_context_id,
-          width: None,
-          height: None,
           background: options.background.then_some(true),
           new_window: options.window.then_some(true),
+          ..CreateTarget::default()
         },
       )
       .await;
@@ -891,7 +820,7 @@ impl CdpBrowser {
     &self,
     browser_context_id: Option<&str>,
     options: crate::options::NewPageOptions,
-  ) -> Result<(String, Option<String>)> {
+  ) -> Result<(String, String)> {
     // Tap BEFORE createTarget so we can't miss the auto-attach; a
     // broadcast drop here was a 30s new_page hang.
     let mut event_rx = self.transport.tap_event_methods(&["Target.attachedToTarget"], None);
@@ -900,28 +829,7 @@ impl CdpBrowser {
 
     // Wait for Target.attachedToTarget event (from setAutoAttach in init).
     // The target is paused (waitForDebuggerOnStart) so we can set up everything.
-    let tid = target_id.clone();
-    let sid = tokio::time::timeout(Duration::from_secs(30), async move {
-      while let Some(event) = event_rx.recv().await {
-        if event.get("method").and_then(|m| m.as_str()) == Some("Target.attachedToTarget")
-          && let Some(params) = event.get("params")
-        {
-          let event_tid = params
-            .get("targetInfo")
-            .and_then(|i| i.get("targetId"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-          if event_tid == tid {
-            return Ok(params.get("sessionId").and_then(|v| v.as_str()).map(String::from));
-          }
-        }
-      }
-      Err(FerriError::target_closed(Some(
-        "CDP event channel closed while waiting for Target.attachedToTarget".into(),
-      )))
-    })
-    .await
-    .map_err(|_| FerriError::timeout(format!("auto-attach of target {target_id}"), 30_000))??;
+    let sid = attached_session(&mut event_rx, &target_id).await?;
     Ok((target_id, sid))
   }
 
@@ -932,14 +840,9 @@ impl CdpBrowser {
     &self,
     browser_context_id: Option<&str>,
     viewport: Option<&crate::options::ViewportConfig>,
-    desired_metrics: Option<&serde_json::Value>,
+    desired_metrics: Option<&SetDeviceMetricsOverride>,
     options: crate::options::NewPageOptions,
-  ) -> Result<(
-    String,
-    Option<String>,
-    Option<Vec<super::super::FrameInfo>>,
-    Option<serde_json::Value>,
-  )> {
+  ) -> Result<(String, String, Option<settings::Media>)> {
     use futures::FutureExt;
     let kept = (!options.background)
       .then(|| browser_context_id.and_then(|context| Some((context, self.spares.take_page(context)?))))
@@ -947,25 +850,12 @@ impl CdpBrowser {
     let inject_src = crate::selectors::lazy_inject_js();
     if let Some((context, page)) = kept {
       let adopted = self.adopt_kept_page(context, page, &inject_src).boxed().await?;
-      let sid = Some(adopted.session.clone());
+      let sid = adopted.session.clone();
       if desired_metrics != adopted.applied_metrics.as_ref() {
         match desired_metrics {
-          Some(metrics) => {
-            self
-              .transport
-              .send_command(sid.as_deref(), "Emulation.setDeviceMetricsOverride", metrics)
-              .await?;
-          },
-          None => {
-            self
-              .transport
-              .send(
-                sid.as_deref(),
-                &ferridriver_cdp_proto::emulation::ClearDeviceMetricsOverride {},
-              )
-              .await?;
-          },
-        }
+          Some(metrics) => self.transport.send(Some(&sid), metrics).await?,
+          None => self.transport.send(Some(&sid), &ClearDeviceMetricsOverride {}).await?,
+        };
       }
       self.spares.record_active_page(
         context,
@@ -980,19 +870,19 @@ impl CdpBrowser {
         .attached_targets
         .lock()
         .map_err(|e| FerriError::Backend(format!("Lock poisoned: {e}")))?
-        .insert(adopted.target.clone(), sid.clone());
-      Ok((adopted.target, sid, None, Some(adopted.applied_media)))
+        .insert(adopted.target.clone(), Some(sid.clone()));
+      Ok((adopted.target, sid, Some(adopted.applied_media)))
     } else {
       let (target_id, sid) = self.create_attached_target(browser_context_id, options).await?;
       self
         .attached_targets
         .lock()
         .map_err(|e| FerriError::Backend(format!("Lock poisoned: {e}")))?
-        .insert(target_id.clone(), sid.clone());
+        .insert(target_id.clone(), Some(sid.clone()));
       let skip_default_media = self.default_overrides.is_skipped() && browser_context_id.is_none();
-      let frame_tree_seed = Self::enable_domains(
+      Self::enable_domains(
         &self.transport,
-        sid.as_deref(),
+        Some(&sid),
         viewport,
         true,
         Some(inject_src.as_ref()),
@@ -1001,24 +891,22 @@ impl CdpBrowser {
       )
       .boxed()
       .await?;
-      let applied_media = (!skip_default_media).then(default_emulated_media_params);
-      if let Some(session) = sid.as_deref() {
-        // Clear bootstrap commands from dirty tracking so a clean test on this
-        // fresh page can use the keep-session fast path on retirement.
-        self.transport.reset_session_dirty(session);
-        if let Some(ctx) = browser_context_id {
-          self.spares.record_active_page(
-            ctx,
-            &target_id,
-            session,
-            desired_metrics.cloned(),
-            applied_media.clone().unwrap_or_else(default_emulated_media_params),
-            true,
-            inject_src.into_owned(),
-          );
-        }
+      let applied_media = (!skip_default_media).then(settings::Media::default);
+      // Clear bootstrap commands from dirty tracking so a clean test on this
+      // fresh page can use the keep-session fast path on retirement.
+      self.transport.reset_session_dirty(&sid);
+      if let Some(ctx) = browser_context_id {
+        self.spares.record_active_page(
+          ctx,
+          &target_id,
+          &sid,
+          desired_metrics.cloned(),
+          applied_media.clone().unwrap_or_default(),
+          true,
+          inject_src.into_owned(),
+        );
       }
-      Ok((target_id, sid, frame_tree_seed, applied_media))
+      Ok((target_id, sid, applied_media))
     }
   }
 
@@ -1059,10 +947,10 @@ impl CdpBrowser {
     {
       return page.await;
     }
-    let desired_metrics = viewport.map(|vp| metrics_params_for(vp, None));
+    let desired_metrics = viewport.map(|viewport| settings::metrics(viewport, None));
     self.spares.record_default_metrics(desired_metrics.as_ref());
 
-    let (target_id, sid, frame_tree_seed, applied_media) = self
+    let (target_id, sid, applied_media) = self
       .acquire_page_target(browser_context_id, viewport, desired_metrics.as_ref(), options)
       .await?;
 
@@ -1076,15 +964,11 @@ impl CdpBrowser {
       .injected
       .store(true, std::sync::atomic::Ordering::Relaxed);
     let shared = super::super::SharedPageState::new(&target_id);
-    if let Some(ref session_id) = sid {
-      self
-        .network_registry
-        .register_page_session(session_id, browser_context_id);
-    }
+    self.network_registry.register_page_session(&sid, browser_context_id);
     let page = CdpPage(Arc::new(CdpPageInner {
       shared,
       transport: Arc::clone(&self.transport),
-      session_id: sid.map(Arc::from),
+      session_id: Some(Arc::from(sid)),
       setup: Arc::default(),
       target_id: Arc::from(target_id),
       browser_context_id: browser_context_id.map(Arc::from),
@@ -1101,14 +985,14 @@ impl CdpBrowser {
       main_frame_id: Arc::new(tokio::sync::OnceCell::new()),
       // Seed the metrics and media caches with the exact params just shipped,
       // so `apply_context_options` skips redundant RTTs when defaults match.
-      last_metrics_params: Arc::new(std::sync::Mutex::new(desired_metrics)),
-      last_media_params: Arc::new(std::sync::Mutex::new(applied_media)),
+      last_metrics: Arc::new(std::sync::Mutex::new(desired_metrics)),
+      last_media: Arc::new(std::sync::Mutex::new(applied_media)),
       headful: self.headful,
       no_defaults: self.default_overrides.is_skipped() && browser_context_id.is_none(),
       flavor: self.flavor,
       window_id: Arc::new(tokio::sync::OnceCell::new()),
       context_screen: Arc::new(std::sync::Mutex::new(None)),
-      seeded_frame_tree: Arc::new(std::sync::Mutex::new(frame_tree_seed)),
+      seeded_frame_tree: Arc::default(),
       last_cursor_pos: Arc::new(std::sync::Mutex::new(None)),
       lifecycle: Arc::clone(&lc_state),
       lifecycle_notify: Arc::clone(&lc_notify),
@@ -1250,7 +1134,7 @@ pub(crate) struct DevToolsTracingHandle {
   transport: Arc<CdpTransport>,
   session_id: Option<String>,
   path: Option<std::path::PathBuf>,
-  events_rx: tokio::sync::mpsc::UnboundedReceiver<Arc<serde_json::Value>>,
+  events_rx: tokio::sync::mpsc::UnboundedReceiver<Arc<CdpMessage>>,
 }
 
 async fn start_devtools_tracing_on_transport(
@@ -1271,7 +1155,8 @@ async fn start_devtools_tracing_on_transport(
       session_id.as_deref(),
       &ferridriver_cdp_proto::tracing::Start {
         categories: Some(&categories_csv),
-        transfer_mode: Some("ReturnAsStream"),
+        transfer_mode: Some(StartTransferMode::ReturnAsStream),
+        ..Default::default()
       },
     )
     .await
@@ -1306,23 +1191,14 @@ impl DevToolsTracingHandle {
       let remaining = deadline
         .checked_duration_since(tokio::time::Instant::now())
         .ok_or_else(|| FerriError::timeout("Tracing.tracingComplete", 30_000))?;
-      let event = tokio::time::timeout(remaining, self.events_rx.recv())
+      let message = tokio::time::timeout(remaining, self.events_rx.recv())
         .await
         .map_err(|_| FerriError::timeout("Tracing.tracingComplete", 30_000))?
         .ok_or_else(|| FerriError::backend("CDP event stream closed before Tracing.tracingComplete"))?;
-
-      match event.get("method").and_then(serde_json::Value::as_str) {
-        Some("Tracing.dataCollected") => {
-          if let Some(items) = event.pointer("/params/value").and_then(serde_json::Value::as_array) {
-            collected_events.extend(items.iter().cloned());
-          }
-        },
-        Some("Tracing.tracingComplete") => {
-          break event
-            .pointer("/params/stream")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+      match message.event() {
+        Some(CdpEvent::TracingDataCollected(event)) => collected_events.extend(event.value.iter().cloned()),
+        Some(CdpEvent::TracingTracingComplete(event)) => {
+          break event.stream.clone().filter(|stream| !stream.is_empty());
         },
         _ => {},
       }
@@ -1509,6 +1385,28 @@ mod tracing_tests {
     assert_eq!(parsed["traceEvents"][0]["name"], "evt1");
     assert_eq!(parsed["traceEvents"][1]["name"], "evt2");
   }
+}
+
+/// The session `events` tells was attached to `target`.
+async fn attached_session(
+  events: &mut tokio::sync::mpsc::UnboundedReceiver<Arc<CdpMessage>>,
+  target: &str,
+) -> Result<String> {
+  let attached = async {
+    while let Some(message) = events.recv().await {
+      if let Some(CdpEvent::TargetAttachedToTarget(event)) = message.event()
+        && event.target_info.target_id == target
+      {
+        return Ok(event.session_id.clone());
+      }
+    }
+    Err(FerriError::target_closed(Some(
+      "CDP event channel closed while waiting for Target.attachedToTarget".into(),
+    )))
+  };
+  tokio::time::timeout(Duration::from_secs(30), attached)
+    .await
+    .map_err(|_| FerriError::timeout(format!("auto-attach of target {target}"), 30_000))?
 }
 
 mod launch;

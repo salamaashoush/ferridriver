@@ -1,5 +1,11 @@
 //! `CdpPage` navigation, lifecycle waits, and history traversal.
 
+use ferridriver_cdp_proto::heap_profiler::CollectGarbage;
+use ferridriver_cdp_proto::page::{
+  BringToFront, CaptureScreenshot, CaptureScreenshotFormat, GetNavigationHistory, Navigate, NavigateToHistoryEntry,
+  Reload, Viewport,
+};
+
 use super::*;
 
 impl CdpPage {
@@ -94,10 +100,10 @@ impl CdpPage {
       (state.current_loader_id.clone(), state.same_document_seq)
     };
     let nav_result = self
-      .send_typed(&ferridriver_cdp_proto::page::Navigate {
+      .send_typed(&Navigate {
         url,
         referrer: referer,
-        frame_id: None,
+        ..Navigate::default()
       })
       .await?;
 
@@ -246,7 +252,7 @@ impl CdpPage {
   /// outlives its time budget.
   pub async fn request_gc(&self) -> Result<()> {
     self
-      .send_typed(&ferridriver_cdp_proto::heap_profiler::CollectGarbage {})
+      .send_typed(&CollectGarbage {})
       .await
       .map_err(|e| map_cdp_unsupported(e, "requestGC needs Chromium"))?;
     Ok(())
@@ -257,14 +263,14 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Page.bringToFront`, the target has closed, or the command outlives
   /// its time budget.
   pub async fn bring_to_front(&self) -> Result<()> {
-    self.send_typed(&ferridriver_cdp_proto::page::BringToFront {}).await?;
+    self.send_typed(&BringToFront {}).await?;
     // The tab that was in front may have sized the window they share for a viewport of its own.
     let own = self
-      .last_metrics_params
+      .last_metrics
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
       .as_ref()
-      .and_then(|metrics| metrics["width"].as_i64().zip(metrics["height"].as_i64()));
+      .map(|metrics| (metrics.width, metrics.height));
     if let Some((width, height)) = own.filter(|_| self.headful) {
       let viewport = crate::options::ViewportConfig {
         width,
@@ -289,9 +295,9 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Page.bringToFront` or `Page.captureScreenshot`, the target has
   /// closed, or the command outlives its time budget.
   pub async fn bring_to_front_drawn(&self) -> Result<()> {
-    let pixel = ferridriver_cdp_proto::page::CaptureScreenshot {
-      format: Some("png"),
-      clip: Some(ferridriver_cdp_proto::page::Viewport {
+    let pixel = CaptureScreenshot {
+      format: Some(CaptureScreenshotFormat::Png),
+      clip: Some(Viewport {
         x: 0.0,
         y: 0.0,
         width: 1.0,
@@ -301,7 +307,7 @@ impl CdpPage {
       ..Default::default()
     };
     for _ in 0..FRONT_TAB_ATTEMPTS {
-      self.send_typed(&ferridriver_cdp_proto::page::BringToFront {}).await?;
+      self.send_typed(&BringToFront {}).await?;
       let drawn = self.send_typed(&pixel);
       if let Ok(answer) = tokio::time::timeout(FRONT_TAB_DRAWN, drawn).await {
         return answer.map(|_| ());
@@ -329,7 +335,7 @@ impl CdpPage {
       let state = self.lifecycle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
       state.current_loader_id.clone()
     };
-    self.send_typed(&ferridriver_cdp_proto::page::Reload::default()).await?;
+    self.send_typed(&Reload::default()).await?;
     self
       .await_loader_change(&pre_loader_id, target_event, timeout_ms)
       .await?;
@@ -365,9 +371,7 @@ impl CdpPage {
     lifecycle: crate::backend::NavLifecycle,
     timeout_ms: u64,
   ) -> Result<Option<Response>> {
-    let hist = self
-      .send_typed(&ferridriver_cdp_proto::page::GetNavigationHistory {})
-      .await?;
+    let hist = self.send_typed(&GetNavigationHistory {}).await?;
     let current = i32::try_from(hist.current_index).unwrap_or(i32::MAX);
     let target = current + delta;
     let Ok(target_usize) = usize::try_from(target) else {
@@ -384,9 +388,7 @@ impl CdpPage {
       let state = self.lifecycle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
       (state.current_loader_id.clone(), state.same_document_seq)
     };
-    self
-      .send_typed(&ferridriver_cdp_proto::page::NavigateToHistoryEntry { entry_id })
-      .await?;
+    self.send_typed(&NavigateToHistoryEntry { entry_id }).await?;
     // Playwright answers a history step that stays in the document with a
     // null response as soon as it commits (`Frame._waitForNavigation`).
     if self
@@ -524,21 +526,11 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Runtime.evaluate`, the target has closed, or the command outlives
   /// its time budget.
   pub async fn url(&self) -> Result<Option<String>> {
-    let mut result = self
-      .cmd_raw(
-        "Runtime.evaluate",
-        r#"{"expression":"location.href","returnByValue":true}"#,
-      )
-      .await?;
-    Ok(
-      result
-        .get_mut("result")
-        .and_then(|r| r.get_mut("value"))
-        .and_then(|v| match v.take() {
-          serde_json::Value::String(s) => Some(s),
-          _ => None,
-        }),
-    )
+    let told = self.evaluate("location.href").await?;
+    Ok(match told {
+      Some(serde_json::Value::String(told)) => Some(told),
+      _ => None,
+    })
   }
 
   /// # Errors
@@ -546,20 +538,10 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Runtime.evaluate`, the target has closed, or the command outlives
   /// its time budget.
   pub async fn title(&self) -> Result<Option<String>> {
-    let mut result = self
-      .cmd_raw(
-        "Runtime.evaluate",
-        r#"{"expression":"document.title","returnByValue":true}"#,
-      )
-      .await?;
-    Ok(
-      result
-        .get_mut("result")
-        .and_then(|r| r.get_mut("value"))
-        .and_then(|v| match v.take() {
-          serde_json::Value::String(s) => Some(s),
-          _ => None,
-        }),
-    )
+    let told = self.evaluate("document.title").await?;
+    Ok(match told {
+      Some(serde_json::Value::String(told)) => Some(told),
+      _ => None,
+    })
   }
 }

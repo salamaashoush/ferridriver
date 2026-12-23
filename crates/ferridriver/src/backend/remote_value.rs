@@ -23,63 +23,95 @@ pub(crate) fn unserializable(text: &str) -> Option<SerializedValue> {
 }
 
 /// `String(value)` for a JSON primitive.
-fn js_string(value: &Value) -> String {
+pub(crate) fn js_string(value: &Value) -> String {
   match value {
     Value::String(text) => text.clone(),
     other => other.to_string(),
   }
 }
 
-/// A CDP or `WebKit` `Runtime.RemoteObject`.
-pub(crate) fn preview_object(object: &Value) -> Option<String> {
-  let text = |key: &str| object.get(key).and_then(Value::as_str);
-  if text("subtype") == Some("node") {
-    return Some("JSHandle@node".to_string());
-  }
-  if text("type") == Some("undefined") {
-    return Some("undefined".to_string());
-  }
-  // WebKit has `null` for NaN and 0 for -0, and only describes them.
-  if text("type") == Some("number")
-    && let Some(number) = text("description")
-  {
-    return Some(number.to_string());
-  }
-  if let Some(value) = object.get("value") {
-    return Some(js_string(value));
-  }
-  if let Some(value) = text("unserializableValue") {
-    return Some(value.to_string());
-  }
-  let properties = object.pointer("/preview/properties").and_then(Value::as_array);
-  match (text("description"), text("subtype"), properties) {
-    (Some("Object"), _, Some(properties)) => {
-      let tokens: Vec<String> = properties
-        .iter()
-        .map(|property| format!("{}: {}", property_name(property), property_value(property)))
-        .collect();
-      Some(format!("{{{}}}", tokens.join(", ")))
-    },
-    (_, Some("array"), Some(properties)) => {
-      let entries = properties
-        .iter()
-        .filter_map(|property| Some((property_name(property).parse().ok()?, property_value(property))));
-      Some(sparse_array(entries.collect()))
-    },
-    (description, ..) => description.map(str::to_string),
-  }
+/// The kinds of a remote object that read in a way of their own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteKind {
+  Node,
+  Array,
+  Number,
+  Undefined,
+  Other,
 }
 
-fn property_name(property: &Value) -> &str {
-  property.get("name").and_then(Value::as_str).unwrap_or_default()
+/// What a `Runtime.RemoteObject` tells, of CDP or `WebKit`.
+#[derive(Clone, Copy)]
+pub(crate) struct RemoteTold<'a> {
+  pub(crate) kind: RemoteKind,
+  pub(crate) value: Option<&'a Value>,
+  pub(crate) unserializable: Option<&'a str>,
+  pub(crate) description: Option<&'a str>,
 }
 
-fn property_value(property: &Value) -> String {
-  property.get("value").map_or_else(|| "undefined".to_string(), js_string)
+impl RemoteTold<'_> {
+  fn is(self, kind: RemoteKind) -> bool {
+    self.kind == kind
+  }
+
+  /// The value of anything that is not an object.
+  pub(crate) fn value(self) -> SerializedValue {
+    // WebKit has `null` for NaN and 0 for -0, and only describes them.
+    let special = self
+      .unserializable
+      .or_else(|| self.description.filter(|_| self.is(RemoteKind::Number)))
+      .and_then(unserializable);
+    match (special, self.value) {
+      (Some(special), _) => special,
+      (None, None | Some(Value::Null)) if self.is(RemoteKind::Undefined) => {
+        SerializedValue::Special(SpecialValue::Undefined)
+      },
+      (None, None | Some(Value::Null)) => SerializedValue::Special(SpecialValue::Null),
+      (None, Some(value)) => SerializedValue::from_json(value, &mut SerializationContext::default()),
+    }
+  }
+
+  /// How it reads in a message. `properties` are those of its preview.
+  pub(crate) fn preview<'p>(
+    self,
+    properties: Option<impl Iterator<Item = (&'p str, Option<&'p str>)>>,
+  ) -> Option<String> {
+    if self.is(RemoteKind::Node) {
+      return Some("JSHandle@node".to_string());
+    }
+    if self.is(RemoteKind::Undefined) {
+      return Some("undefined".to_string());
+    }
+    if self.is(RemoteKind::Number)
+      && let Some(number) = self.description
+    {
+      return Some(number.to_string());
+    }
+    if let Some(value) = self.value {
+      return Some(js_string(value));
+    }
+    if let Some(value) = self.unserializable {
+      return Some(value.to_string());
+    }
+    match (self.description, properties) {
+      (Some("Object"), Some(properties)) => {
+        let tokens: Vec<String> = properties
+          .map(|(name, value)| format!("{name}: {}", value.unwrap_or("undefined")))
+          .collect();
+        Some(format!("{{{}}}", tokens.join(", ")))
+      },
+      (_, Some(properties)) if self.is(RemoteKind::Array) => {
+        let entries =
+          properties.filter_map(|(name, value)| Some((name.parse().ok()?, value.unwrap_or("undefined").to_string())));
+        Some(sparse_array(entries.collect()))
+      },
+      (description, _) => description.map(str::to_string),
+    }
+  }
 }
 
 /// An array by the places that hold something, with the holes between them.
-pub(crate) fn sparse_array(mut entries: Vec<(usize, String)>) -> String {
+fn sparse_array(mut entries: Vec<(usize, String)>) -> String {
   entries.sort_by_key(|(index, _)| *index);
   let mut tokens = Vec::with_capacity(entries.len());
   let mut next = 0;
@@ -244,40 +276,6 @@ impl BidiReader {
 mod tests {
   use super::*;
   use serde_json::json;
-
-  #[test]
-  fn remote_objects_read_as_playwright_prints_them() {
-    for (object, expected) in [
-      (json!({"type": "undefined"}), "undefined"),
-      (json!({"type": "object", "subtype": "null", "value": null}), "null"),
-      (json!({"type": "number", "value": 1.5}), "1.5"),
-      (
-        json!({"type": "number", "unserializableValue": "-0", "description": "-0"}),
-        "-0",
-      ),
-      (
-        json!({"type": "object", "description": "Object", "preview": {"properties": [
-          {"name": "a", "type": "number", "value": "1"}, {"name": "b", "type": "accessor"}]}}),
-        "{a: 1, b: undefined}",
-      ),
-      (
-        json!({"type": "object", "subtype": "array", "description": "Array(6)", "preview": {"properties": [
-          {"name": "4", "value": "x"}, {"name": "1", "value": "y"}, {"name": "extra", "value": "z"}]}}),
-        "[empty, y, empty x 2, x]",
-      ),
-      (
-        json!({"type": "object", "subtype": "map", "description": "Map(1)"}),
-        "Map(1)",
-      ),
-      (
-        json!({"type": "object", "subtype": "node", "description": "div"}),
-        "JSHandle@node",
-      ),
-    ] {
-      assert_eq!(preview_object(&object).as_deref(), Some(expected), "{object}");
-    }
-    assert_eq!(preview_object(&json!({"type": "object"})), None);
-  }
 
   #[test]
   fn bidi_values_read_as_playwright_prints_them() {

@@ -8,6 +8,7 @@
 //! standard `executeTool()` with an `AbortSignal` the page aborts at the same
 //! deadline.
 
+use ferridriver_cdp_proto::web_mcp::{InvocationStatus, ToolRespondedEvent};
 use serde::{Deserialize, Serialize};
 
 use crate::Frame;
@@ -348,16 +349,16 @@ async fn native_call(frame: &Frame, name: &str, input: &SerializedArgument) -> R
     }
   };
   let Some(response) = response else { return Ok(None) };
-  match response["status"].as_str() {
+  match response.status {
     // Chromium hands the result over as JSON text and passes through what
     // does not parse, which for a tool returning `undefined` is the bare
     // word: the same convention the page's own `executeTool()` uses.
-    Some("Completed") => Ok(Some(match response.get("output") {
+    InvocationStatus::Completed => Ok(Some(match &response.output {
       None => SerializedValue::undefined(),
       Some(serde_json::Value::String(text)) if text == "undefined" => SerializedValue::undefined(),
       Some(output) => argument_from_serde(output)?.value,
     })),
-    Some("Canceled") => Err(FerriError::evaluation(format!("WebMCP tool \"{name}\" was canceled"))),
+    InvocationStatus::Canceled => Err(FerriError::evaluation(format!("WebMCP tool \"{name}\" was canceled"))),
     _ => Err(FerriError::evaluation(format!(
       "WebMCP tool \"{name}\" failed: {}",
       failure_text(&response)
@@ -367,13 +368,14 @@ async fn native_call(frame: &Frame, name: &str, input: &SerializedArgument) -> R
 
 /// The tool's own error: the thrown exception's message without the stack,
 /// else the browser's error text.
-fn failure_text(response: &serde_json::Value) -> String {
-  let thrown = response["exception"]["description"]
-    .as_str()
-    .map(|description| description.split("\n    at ").next().unwrap_or(description).trim())
-    .filter(|message| !message.is_empty());
-  let reported = response["errorText"].as_str().filter(|text| !text.is_empty());
-  thrown.or(reported).unwrap_or("the invocation failed").to_owned()
+fn failure_text(response: &ToolRespondedEvent) -> &str {
+  let thrown = response
+    .exception
+    .as_ref()
+    .and_then(|exception| exception.description.as_deref())
+    .map(|description| description.split("\n    at ").next().unwrap_or(description).trim());
+  let mut told = [thrown, response.error_text.as_deref()].into_iter().flatten();
+  told.find(|text| !text.is_empty()).unwrap_or("the invocation failed")
 }
 
 fn document_closed(name: &str, cause: &str) -> FerriError {

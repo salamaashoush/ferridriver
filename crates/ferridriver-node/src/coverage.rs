@@ -57,7 +57,11 @@ impl From<ferridriver::coverage::JsCoverageEntry> for JsCoverageEntry {
       url: entry.url,
       script_id: entry.script_id,
       source: entry.source,
-      functions: entry.functions,
+      functions: entry
+        .functions
+        .into_iter()
+        .filter_map(|function| serde_json::to_value(function).ok())
+        .collect(),
     }
   }
 }

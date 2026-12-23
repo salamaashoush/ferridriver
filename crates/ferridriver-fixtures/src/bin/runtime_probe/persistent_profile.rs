@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use ferridriver::backend::BackendKind;
 use ferridriver::backend::cdp::ws::WsTransport;
 use ferridriver::backend::process::ChildGroup;
+use ferridriver::cdp::browser::{Bounds, GetWindowBounds, GetWindowForTarget, SetWindowBounds, WindowState};
 use ferridriver::options::{BrowserKind, InstanceOverrides, LaunchPlan, ViewportConfig};
 use ferridriver::state::{BrowserState, ConnectMode};
 use serde::Deserialize;
@@ -60,23 +61,13 @@ async fn observe(state: &mut BrowserState, scenario: Scenario, profile: &Path) -
   let mut maximized = Value::Null;
   if matches!(scenario, Scenario::Maximized) {
     let session = page.new_cdp_session().await?;
-    let window_id = session
-      .send("Browser.getWindowForTarget", json!({}))
-      .await?
-      .get("windowId")
-      .and_then(Value::as_i64)
-      .context("window ID missing")?;
-    session
-      .send(
-        "Browser.setWindowBounds",
-        json!({
-          "windowId": window_id, "bounds": { "windowState": "maximized" },
-        }),
-      )
-      .await?;
-    maximized = session
-      .send("Browser.getWindowBounds", json!({ "windowId": window_id }))
-      .await?;
+    let window_id = session.execute(&GetWindowForTarget::default()).await?.window_id;
+    let bounds = Bounds {
+      window_state: Some(WindowState::Maximized),
+      ..Bounds::default()
+    };
+    session.execute(&SetWindowBounds { window_id, bounds }).await?;
+    maximized = serde_json::to_value(session.execute(&GetWindowBounds { window_id }).await?)?;
     page
       .emulate_viewport(&ViewportConfig {
         width: 900,

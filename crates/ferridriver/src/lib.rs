@@ -33,6 +33,9 @@ pub mod browser_server;
 pub mod browser_type;
 pub mod canaries;
 pub mod capture_api;
+/// The Chrome `DevTools` Protocol by type, for [`CdpSession::execute`] and
+/// [`CdpSession::listen`].
+pub use ferridriver_cdp_proto as cdp;
 pub mod cdp_session;
 pub mod clock;
 pub mod console_message;

@@ -4,17 +4,16 @@
 use std::sync::{Arc, PoisonError, Weak};
 use std::time::Duration;
 
-use ferridriver_cdp_proto::dom::{DescribeNode, GetNodeForLocation, ResolveNode};
+use ferridriver_cdp_proto::CdpEvent;
+use ferridriver_cdp_proto::dom::{DescribeNode, GetNodeForLocation, ResolveNode, ShadowRootType};
 use ferridriver_cdp_proto::page::{
   AddScriptToEvaluateOnNewDocument, CreateIsolatedWorld, RemoveScriptToEvaluateOnNewDocument,
 };
-use ferridriver_cdp_proto::runtime::{
-  AddBinding, BindingCalledEvent, Evaluate, ExecutionContextCreatedEvent, ExecutionContextDestroyedEvent, ReleaseObject,
-};
-use serde::Deserialize as _;
-use serde_json::{Value, json};
+use ferridriver_cdp_proto::runtime::{AddBinding, CallFunctionOn, Evaluate, ReleaseObject};
+use serde_json::Value;
 
-use super::CdpPage;
+use super::transport::{CdpMessage, context_frame};
+use super::{CdpPage, remote};
 use crate::backend::AnyElement;
 use crate::error::{FerriError, Result};
 use crate::private_world::{TELL, WorldContext, WorldState};
@@ -67,9 +66,8 @@ impl CdpPage {
           },
           event = events.recv() => {
             let (Some(event), Some(world)) = (event, world.upgrade()) else { break };
-            let session = event.get("sessionId").and_then(Value::as_str);
-            if known.iter().any(|known| known.as_deref() == session) {
-              follow(&world, session, &event);
+            if known.iter().any(|known| known.as_deref() == event.session()) {
+              follow(&world, &event);
             }
           },
         }
@@ -88,6 +86,7 @@ impl CdpPage {
     self
       .send_typed(&AddBinding {
         name: TELL,
+        execution_context_id: None,
         execution_context_name: Some(&world.name),
       })
       .await?;
@@ -139,6 +138,7 @@ impl CdpPage {
         frame_id: frame,
         world_name: Some(&world.name),
         grant_univeral_access: Some(true),
+        content_security_policy: None,
       })
       .await?;
     let context = WorldContext {
@@ -205,19 +205,11 @@ impl CdpPage {
       context_id: Some(context.id),
       return_by_value: Some(by_value),
       await_promise: Some(by_value),
-      user_gesture: None,
       silent: Some(true),
+      ..Evaluate::default()
     };
     let answer = self.transport().send(context.session.as_deref(), &evaluate).await?;
-    match answer.exception_details {
-      Some(exception) => Err(FerriError::evaluation(
-        exception
-          .exception
-          .and_then(|thrown| thrown.description)
-          .unwrap_or(exception.text),
-      )),
-      None => Ok(answer.result),
-    }
+    remote::outcome(answer.result, answer.exception_details.as_deref())
   }
 
   async fn remote_in_world(
@@ -321,12 +313,8 @@ impl CdpPage {
   ) -> Result<bool> {
     let (context, described) = self.node_in_world(world, frame, host).await?;
     let session = context.session.as_deref();
-    let is_closed = |kind: Option<&str>| kind == Some("closed");
-    if !described
-      .shadow_roots
-      .iter()
-      .any(|root| is_closed(root.shadow_root_type.as_deref()))
-    {
+    let mut roots = described.shadow_roots.iter().flatten();
+    if !roots.any(|root| root.shadow_root_type == Some(ShadowRootType::Closed)) {
       return Ok(false);
     }
     // The protocol takes coordinates of the session's root document, scrolled.
@@ -372,27 +360,26 @@ impl CdpPage {
     let Some(object_id) = inside.object.object_id else {
       return Ok(false);
     };
-    let hold = json!({
-      "objectId": object_id,
-      "functionDeclaration": format!(
-        "function() {{
+    let hold = format!(
+      "function() {{
           const el = this.nodeType === 1 ? this : this.parentElement;
           let host = el?.getRootNode().host;
           while (host && host !== {host}) host = host.getRootNode().host;
           if (!host) return false;
           (globalThis.__fdHeld ??= new Map()).set({key}, new WeakRef(el)); return true; }}"
-      ),
-      "returnByValue": true,
-    });
-    let answer = self
-      .transport()
-      .send_command(session, "Runtime.callFunctionOn", &hold)
-      .await?;
+    );
+    let hold = CallFunctionOn {
+      object_id: Some(&object_id),
+      function_declaration: &hold,
+      return_by_value: Some(true),
+      ..CallFunctionOn::default()
+    };
+    let answer = self.transport().send(session, &hold).await?;
     let _ = self
       .transport()
       .send(session, &ReleaseObject { object_id: &object_id })
       .await;
-    Ok(answer.pointer("/result/value") == Some(&Value::Bool(true)))
+    Ok(answer.result.value == Some(Value::Bool(true)))
   }
 }
 
@@ -405,32 +392,28 @@ fn whole(value: f64) -> i64 {
 }
 
 /// Keep the world's contexts in step with the browser, and pass on what its code says.
-fn follow(world: &WorldState, session: Option<&str>, event: &Value) {
-  let Some(params) = event.get("params") else { return };
-  match event.get("method").and_then(Value::as_str) {
-    Some("Runtime.executionContextCreated") => {
-      if let Ok(event) = ExecutionContextCreatedEvent::deserialize(params)
-        && event.context.name == world.name
-        && let Some(frame) = event.context.aux_data.and_then(|aux| aux.frame_id)
+fn follow(world: &WorldState, message: &CdpMessage) {
+  let session = message.session();
+  match message.event() {
+    Some(CdpEvent::RuntimeExecutionContextCreated(event)) => {
+      if event.context.name == world.name
+        && let Some((frame, _)) = context_frame(&event.context)
       {
         let context = WorldContext {
           session: session.map(str::to_owned),
           id: event.context.id,
         };
-        world.enter(&frame, context);
+        world.enter(frame, context);
       }
     },
-    Some("Runtime.executionContextDestroyed") => {
-      if let Ok(event) = ExecutionContextDestroyedEvent::deserialize(params) {
-        world.leave(|_, known| known.id == event.execution_context_id && known.session.as_deref() == session);
-      }
+    Some(CdpEvent::RuntimeExecutionContextDestroyed(event)) => {
+      world.leave(|_, known| known.id == event.execution_context_id && known.session.as_deref() == session);
     },
-    Some("Runtime.executionContextsCleared") => world.leave(|_, known| known.session.as_deref() == session),
-    Some("Runtime.bindingCalled") => {
-      if let Ok(event) = BindingCalledEvent::deserialize(params)
-        && event.name == TELL
-        && let Some(frame) = world.frame_of(session, event.execution_context_id)
-      {
+    Some(CdpEvent::RuntimeExecutionContextsCleared) => {
+      world.leave(|_, known| known.session.as_deref() == session);
+    },
+    Some(CdpEvent::RuntimeBindingCalled(event)) if event.name == TELL => {
+      if let Some(frame) = world.frame_of(session, event.execution_context_id) {
         world.tell(&frame, &event.payload);
       }
     },

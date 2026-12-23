@@ -1,11 +1,15 @@
 //! `CdpPage` mouse, keyboard, touch, and native drag-and-drop input.
 
+use ferridriver_cdp_proto::CdpEvent;
+use ferridriver_cdp_proto::emulation::SetTouchEmulationEnabled;
 use ferridriver_cdp_proto::input::{
-  DispatchMouseEvent, DispatchTouchEvent, InsertText, MouseButton, MouseEventType, TouchPoint,
+  DispatchDragEvent, DispatchDragType, DispatchMouseEvent, DispatchMouseType, DispatchTouchEvent, DispatchTouchType,
+  DragData, InsertText, MouseButton, SetInterceptDrags, TouchPoint,
 };
+use ferridriver_cdp_proto::runtime::Evaluate;
 
 use super::{
-  Arc, CdpPage, DRAG_CLEANUP_JS, DRAG_SETUP_JS, KeyStroke, Result, cdp_button_bit, key_down_params, key_up_params,
+  Arc, CdpPage, DRAG_CLEANUP_JS, DRAG_SETUP_JS, KeyStroke, Result, cdp_button_bit, editing_commands, key_down, key_up,
 };
 
 fn mouse_button(button: &str) -> MouseButton {
@@ -19,27 +23,36 @@ fn mouse_button(button: &str) -> MouseButton {
   }
 }
 
-fn mouse_event(
-  event_type: MouseEventType,
-  x: f64,
-  y: f64,
-  modifiers: u32,
-  button: Option<MouseButton>,
-  buttons: Option<u32>,
-  click_count: Option<u32>,
-) -> DispatchMouseEvent {
+/// The mouse doing something at a point, with nothing else said of it.
+pub(super) fn mouse_event(r#type: DispatchMouseType, x: f64, y: f64) -> DispatchMouseEvent {
   DispatchMouseEvent {
-    event_type,
+    r#type,
     x,
     y,
-    modifiers: Some(modifiers),
-    button,
-    buttons,
-    click_count,
+    modifiers: None,
+    timestamp: None,
+    button: None,
+    buttons: None,
+    click_count: None,
+    force: None,
+    tangential_pressure: None,
+    tilt_x: None,
+    tilt_y: None,
+    twist: None,
     delta_x: None,
     delta_y: None,
     pointer_type: None,
   }
+}
+
+/// `button` going down and up again as the `count`th click in a row.
+pub(super) fn click_events(x: f64, y: f64, modifiers: u32, button: MouseButton, count: u32) -> [DispatchMouseEvent; 2] {
+  [DispatchMouseType::Pressed, DispatchMouseType::Released].map(|kind| DispatchMouseEvent {
+    modifiers: Some(modifiers.into()),
+    button: Some(button),
+    click_count: Some(count.into()),
+    ..mouse_event(kind, x, y)
+  })
 }
 
 impl CdpPage {
@@ -58,11 +71,9 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Input.dispatchMouseEvent`, the target has closed, or the command
   /// outlives its time budget.
   pub async fn click_at_opts(&self, x: f64, y: f64, button: &str, click_count: u32) -> Result<()> {
-    let mods = self.keyboard.modifiers();
-    let btn = Some(mouse_button(button));
+    let (mods, button) = (self.keyboard.modifiers(), mouse_button(button));
     let events: Vec<_> = (1..=click_count)
-      .flat_map(|n| [(MouseEventType::Pressed, n), (MouseEventType::Released, n)])
-      .map(|(kind, n)| mouse_event(kind, x, y, mods, btn, None, Some(n)))
+      .flat_map(|count| click_events(x, y, mods, button, count))
       .collect();
     futures::future::try_join_all(events.iter().map(|event| self.send_typed(event))).await?;
     if let Ok(mut guard) = self.last_cursor_pos.lock() {
@@ -71,24 +82,12 @@ impl CdpPage {
     Ok(())
   }
 
-  /// Single-click fast path: `click_count == 1`, no delay, `steps == 1`.
-  /// Pipelines the (optional pre-press move +) press + release in one
-  /// `try_join!` so the renderer sees them back-to-back at one CDP RTT.
-  async fn single_click_fast_path(&self, x: f64, y: f64, button: &str, mods: u32, skip_move: bool) -> Result<()> {
-    let btn = Some(mouse_button(button));
-    let press_cmd = mouse_event(MouseEventType::Pressed, x, y, mods, btn, None, Some(1));
-    let release_cmd = mouse_event(MouseEventType::Released, x, y, mods, btn, None, Some(1));
-    if skip_move {
-      let _ = tokio::try_join!(self.send_typed(&press_cmd), self.send_typed(&release_cmd))?;
-    } else {
-      let move_cmd = mouse_event(MouseEventType::Moved, x, y, mods, None, None, None);
-      let _ = tokio::try_join!(
-        self.send_typed(&move_cmd),
-        self.send_typed(&press_cmd),
-        self.send_typed(&release_cmd),
-      )?;
+  /// The mouse moving to a point with the held modifiers and no button.
+  fn moved_to(&self, x: f64, y: f64) -> DispatchMouseEvent {
+    DispatchMouseEvent {
+      modifiers: Some(self.keyboard.modifiers().into()),
+      ..mouse_event(DispatchMouseType::Moved, x, y)
     }
-    Ok(())
   }
 
   /// Dispatch a click at `(x, y)` honoring the full Playwright option
@@ -102,7 +101,7 @@ impl CdpPage {
   /// outlives its time budget.
   pub async fn click_at_with(&self, x: f64, y: f64, args: &super::super::BackendClickArgs) -> Result<()> {
     self.shared.extensions.before_input().await;
-    let button = args.button.as_cdp();
+    let button = mouse_button(args.button.as_cdp());
     let mods = self.keyboard.modifiers();
     // Steps-1 intermediate mousemoves + one final at (x,y). Playwright
     // default is `steps: 1` → single mousemove at dest. Mirror that by
@@ -126,21 +125,14 @@ impl CdpPage {
         Err(_) => false,
       };
     if args.delay_ms == 0 && steps == 1 {
-      if args.click_count == 1 {
-        self.single_click_fast_path(x, y, button, mods, skip_move).await?;
-      } else {
-        // Pipeline move + all press/release pairs (e.g. dblclick) in one batch.
-        let btn = Some(mouse_button(button));
-        let mut events = Vec::with_capacity((usize::from(!skip_move)) + (args.click_count as usize) * 2);
-        if !skip_move {
-          events.push(mouse_event(MouseEventType::Moved, x, y, mods, None, None, None));
-        }
-        for n in 1..=args.click_count {
-          events.push(mouse_event(MouseEventType::Pressed, x, y, mods, btn, None, Some(n)));
-          events.push(mouse_event(MouseEventType::Released, x, y, mods, btn, None, Some(n)));
-        }
-        futures::future::try_join_all(events.iter().map(|ev| self.send_typed(ev))).await?;
+      // The move and every press and release go in one batch, so the
+      // renderer sees them back to back at the cost of one round trip.
+      let mut events = Vec::with_capacity(1 + (args.click_count as usize) * 2);
+      if !skip_move {
+        events.push(self.moved_to(x, y));
       }
+      events.extend((1..=args.click_count).flat_map(|count| click_events(x, y, mods, button, count)));
+      futures::future::try_join_all(events.iter().map(|event| self.send_typed(event))).await?;
       if let Ok(mut guard) = self.last_cursor_pos.lock() {
         *guard = Some((x, y));
       }
@@ -149,57 +141,20 @@ impl CdpPage {
 
     if !skip_move {
       // Pipeline the interpolated moves: enqueue the burst in order and
-      // await all acks together (same mechanism `single_click_fast_path`
-      // relies on for press-before-release ordering) — one round trip
+      // await all acks together (the browser runs a session's
+      // commands in order) — one round trip
       // instead of one per step. No button is held here, so the drag
       // manager never needs to intercept mid-burst.
-      let moves = (1..=steps).map(|i| {
-        let t = f64::from(i) / f64::from(steps);
-        // conservative: interpolate from (0,0) when we lack prior-pos state
-        let sx = x * t;
-        let sy = y * t;
-        self.cmd(
-          "Input.dispatchMouseEvent",
-          serde_json::json!({
-            "type": "mouseMoved",
-            "x": if i == steps { x } else { sx },
-            "y": if i == steps { y } else { sy },
-            "modifiers": mods,
-          }),
-        )
-      });
-      futures::future::try_join_all(moves).await?;
+      // Without the prior position the path starts at the corner.
+      self.move_from_corner(x, y, steps).await?;
     }
     for n in 1..=args.click_count {
-      self
-        .cmd(
-          "Input.dispatchMouseEvent",
-          serde_json::json!({
-            "type": "mousePressed",
-            "x": x,
-            "y": y,
-            "button": button,
-            "clickCount": n,
-            "modifiers": mods,
-          }),
-        )
-        .await?;
+      let [press, release] = click_events(x, y, mods, button, n);
+      self.send_typed(&press).await?;
       if args.delay_ms > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(args.delay_ms)).await;
       }
-      self
-        .cmd(
-          "Input.dispatchMouseEvent",
-          serde_json::json!({
-            "type": "mouseReleased",
-            "x": x,
-            "y": y,
-            "button": button,
-            "clickCount": n,
-            "modifiers": mods,
-          }),
-        )
-        .await?;
+      self.send_typed(&release).await?;
       if args.delay_ms > 0 && n < args.click_count {
         tokio::time::sleep(std::time::Duration::from_millis(args.delay_ms)).await;
       }
@@ -222,7 +177,6 @@ impl CdpPage {
   /// outlives its time budget.
   pub async fn hover_at_with(&self, x: f64, y: f64, args: &super::super::BackendHoverArgs) -> Result<()> {
     self.shared.extensions.before_input().await;
-    let mods = self.keyboard.modifiers();
     let steps = args.steps.max(1);
     let skip_move = steps == 1
       && match self.last_cursor_pos.lock() {
@@ -232,26 +186,29 @@ impl CdpPage {
     if !skip_move {
       // Pipelined like the click move burst: no button held, one round
       // trip for the whole interpolation.
-      let moves = (1..=steps).map(|i| {
-        let t = f64::from(i) / f64::from(steps);
-        let sx = if i == steps { x } else { x * t };
-        let sy = if i == steps { y } else { y * t };
-        self.cmd(
-          "Input.dispatchMouseEvent",
-          serde_json::json!({
-            "type": "mouseMoved",
-            "x": sx,
-            "y": sy,
-            "modifiers": mods,
-          }),
-        )
-      });
-      futures::future::try_join_all(moves).await?;
+      self.move_from_corner(x, y, steps).await?;
     }
     if let Ok(mut guard) = self.last_cursor_pos.lock() {
       *guard = Some((x, y));
     }
     Ok(())
+  }
+
+  /// Move to `(x, y)` in `steps`, all in one batch.
+  async fn move_from_corner(&self, x: f64, y: f64, steps: u32) -> Result<()> {
+    let moves: Vec<_> = (1..=steps)
+      .map(|step| {
+        let t = f64::from(step) / f64::from(steps);
+        if step == steps {
+          self.moved_to(x, y)
+        } else {
+          self.moved_to(x * t, y * t)
+        }
+      })
+      .collect();
+    futures::future::try_join_all(moves.iter().map(|moved| self.send_typed(moved)))
+      .await
+      .map(|_| ())
   }
 
   /// Dispatch a native tap at `(x, y)` via CDP `Input.dispatchTouchEvent`:
@@ -280,10 +237,10 @@ impl CdpPage {
     let mods = self.keyboard.modifiers();
     if !self.touch_emulation_enabled.load(std::sync::atomic::Ordering::Relaxed) {
       self
-        .cmd(
-          "Emulation.setTouchEmulationEnabled",
-          serde_json::json!({ "enabled": true, "maxTouchPoints": 1 }),
-        )
+        .send_typed(&SetTouchEmulationEnabled {
+          enabled: true,
+          max_touch_points: Some(1),
+        })
         .await?;
       self
         .touch_emulation_enabled
@@ -292,21 +249,16 @@ impl CdpPage {
     let touch_point = [TouchPoint {
       x,
       y,
-      radius_x: None,
-      radius_y: None,
-      force: None,
-      id: None,
+      ..TouchPoint::default()
     }];
-    let start_cmd = DispatchTouchEvent {
-      event_type: "touchStart",
-      touch_points: &touch_point,
-      modifiers: Some(mods),
+    let touch = |r#type, touch_points| DispatchTouchEvent {
+      r#type,
+      touch_points,
+      modifiers: Some(mods.into()),
+      timestamp: None,
     };
-    let end_cmd = DispatchTouchEvent {
-      event_type: "touchEnd",
-      touch_points: &[],
-      modifiers: Some(mods),
-    };
+    let start_cmd = touch(DispatchTouchType::Start, &touch_point[..]);
+    let end_cmd = touch(DispatchTouchType::End, &[]);
     let _ = tokio::try_join!(self.send_typed(&start_cmd), self.send_typed(&end_cmd))?;
     Ok(())
   }
@@ -334,11 +286,12 @@ impl CdpPage {
       .tap_event_methods(&["Input.dragIntercepted"], self.session_id.as_deref());
     let dm = Arc::clone(&self.drag_manager);
     let task = tokio::spawn(async move {
-      while let Some(evt) = rx.recv().await {
-        if let Some(data) = evt.get("params").and_then(|p| p.get("data")).cloned() {
+      while let Some(message) = rx.recv().await {
+        if let Some(CdpEvent::InputDragIntercepted(event)) = message.event() {
+          let data = Some(event.data.clone());
           match dm.intercepted_slot.lock() {
-            Ok(mut slot) => *slot = Some(data),
-            Err(poisoned) => *poisoned.into_inner() = Some(data),
+            Ok(mut slot) => *slot = data,
+            Err(poisoned) => *poisoned.into_inner() = data,
           }
           // `notify_one` stores a permit when nobody is waiting yet, so
           // an event landing between the intercept flow's slot check and
@@ -360,34 +313,30 @@ impl CdpPage {
   /// the moral equivalent of Playwright's
   /// `safeNonStallingEvaluateInAllFrames`.
   async fn eval_bool_in_all_contexts(&self, js: &str, await_promise: bool) -> Vec<bool> {
-    let base = serde_json::json!({
-      "expression": js,
-      "returnByValue": true,
-      "awaitPromise": await_promise,
-    });
-    let mut params = vec![base.clone()];
-    for ctx_id in self
+    let contexts: Vec<i64> = self
       .frame_contexts
       .read()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
       .values()
-    {
-      let mut p = base.clone();
-      p["contextId"] = serde_json::json!(ctx_id);
-      params.push(p);
-    }
-    let evals = params.into_iter().map(|p| self.cmd("Runtime.evaluate", p));
+      .copied()
+      .collect();
+    let evaluations: Vec<_> = std::iter::once(None)
+      .chain(contexts.into_iter().map(Some))
+      .map(|context_id| Evaluate {
+        expression: js,
+        context_id,
+        return_by_value: Some(true),
+        await_promise: Some(await_promise),
+        ..Evaluate::default()
+      })
+      .collect();
+    let evals = evaluations.iter().map(|evaluate| self.send_typed(evaluate));
     let joined = tokio::time::timeout(std::time::Duration::from_secs(1), futures::future::join_all(evals));
     match joined.await {
       Ok(results) => results
         .into_iter()
         .filter_map(std::result::Result::ok)
-        .map(|r| {
-          r.get("result")
-            .and_then(|res| res.get("value"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-        })
+        .map(|answer| answer.result.value.is_some_and(|value| value == true))
         .collect(),
       Err(_) => Vec::new(),
     }
@@ -400,47 +349,36 @@ impl CdpPage {
   /// adopt the `Input.dragIntercepted` payload as the active drag and
   /// announce it with a `dragEnter`.
   async fn intercept_drag_caused_by_move(&self, x: f64, y: f64, mask: u32) -> Result<()> {
-    let mods = self.keyboard.modifiers();
+    let moved = DispatchMouseEvent {
+      button: Some(MouseButton::Left),
+      buttons: Some(mask.into()),
+      ..self.moved_to(x, y)
+    };
     self.ensure_drag_intercept_tap();
     match self.drag_manager.intercepted_slot.lock() {
       Ok(mut slot) => *slot = None,
       Err(poisoned) => *poisoned.into_inner() = None,
     }
     self.eval_bool_in_all_contexts(DRAG_SETUP_JS, false).await;
-    if let Err(e) = self
-      .cmd("Input.setInterceptDrags", serde_json::json!({"enabled": true}))
-      .await
-    {
+    if let Err(e) = self.send_typed(&SetInterceptDrags { enabled: true }).await {
       // Embedder builds without drag interception (the command only
       // exists on real Chromium): fall back to the plain move rather
       // than failing every held-button move.
       if e.to_string().contains("wasn't found") {
         tracing::debug!(target: "ferridriver::cdp", "Input.setInterceptDrags unavailable; skipping drag interception");
-        self
-          .cmd(
-            "Input.dispatchMouseEvent",
-            serde_json::json!({"type": "mouseMoved", "x": x, "y": y, "button": "left", "buttons": mask, "modifiers": mods}),
-          )
-          .await?;
+        self.send_typed(&moved).await?;
         self.set_cursor_pos(x, y);
         return Ok(());
       }
       return Err(e);
     }
-    let move_result = self
-      .cmd(
-        "Input.dispatchMouseEvent",
-        serde_json::json!({"type": "mouseMoved", "x": x, "y": y, "button": "left", "buttons": mask, "modifiers": mods}),
-      )
-      .await;
+    let move_result = self.send_typed(&moved).await;
     let expecting = self
       .eval_bool_in_all_contexts(DRAG_CLEANUP_JS, true)
       .await
       .into_iter()
       .any(|started| started);
-    let _ = self
-      .cmd("Input.setInterceptDrags", serde_json::json!({"enabled": false}))
-      .await;
+    let _ = self.send_typed(&SetInterceptDrags { enabled: false }).await;
     move_result?;
 
     let take_slot = || match self.drag_manager.intercepted_slot.lock() {
@@ -471,16 +409,22 @@ impl CdpPage {
       }
     }
     if let Some(data) = drag_data {
-      self
-        .cmd(
-          "Input.dispatchDragEvent",
-          serde_json::json!({"type": "dragEnter", "x": x, "y": y, "data": data, "modifiers": mods}),
-        )
-        .await?;
+      self.drag(DispatchDragType::DragEnter, x, y, data.clone()).await?;
       *self.drag_manager.drag_data.lock().await = Some(data);
     }
     self.set_cursor_pos(x, y);
     Ok(())
+  }
+
+  async fn drag(&self, r#type: DispatchDragType, x: f64, y: f64, data: DragData) -> Result<()> {
+    let event = DispatchDragEvent {
+      r#type,
+      x,
+      y,
+      data,
+      modifiers: Some(self.keyboard.modifiers().into()),
+    };
+    self.send_typed(&event).await.map(|_| ())
   }
 
   /// Cancel an in-flight intercepted drag (`crDragDrop.ts::cancelDrag`).
@@ -490,17 +434,11 @@ impl CdpPage {
       return Ok(false);
     }
     let (x, y) = self.last_cursor_pos.lock().ok().and_then(|g| *g).unwrap_or((0.0, 0.0));
-    self
-      .cmd(
-        "Input.dispatchDragEvent",
-        serde_json::json!({
-          "type": "dragCancel",
-          "x": x,
-          "y": y,
-          "data": {"items": [], "dragOperationsMask": 0xFFFF},
-        }),
-      )
-      .await?;
+    let nothing = DragData {
+      drag_operations_mask: 0xFFFF,
+      ..DragData::default()
+    };
+    self.drag(DispatchDragType::DragCancel, x, y, nothing).await?;
     Ok(true)
   }
 
@@ -517,12 +455,7 @@ impl CdpPage {
     // a starting native drag.
     let drag_data = self.drag_manager.drag_data.lock().await.clone();
     if let Some(data) = drag_data {
-      self
-        .cmd(
-          "Input.dispatchDragEvent",
-          serde_json::json!({"type": "dragOver", "x": x, "y": y, "data": data, "modifiers": self.keyboard.modifiers()}),
-        )
-        .await?;
+      self.drag(DispatchDragType::DragOver, x, y, data).await?;
       self.set_cursor_pos(x, y);
       return Ok(());
     }
@@ -530,19 +463,12 @@ impl CdpPage {
     if mask & 1 == 0 {
       // No left button held — plain move. `button`/`buttons` carry any
       // held secondary button so `event.buttons`-gating handlers see it.
-      self
-        .cmd(
-          "Input.dispatchMouseEvent",
-          serde_json::json!({
-            "type": "mouseMoved",
-            "x": x,
-            "y": y,
-            "button": self.drag_manager.move_button(),
-            "buttons": mask,
-            "modifiers": self.keyboard.modifiers(),
-          }),
-        )
-        .await?;
+      let moved = DispatchMouseEvent {
+        button: Some(self.drag_manager.move_button()),
+        buttons: Some(mask.into()),
+        ..self.moved_to(x, y)
+      };
+      self.send_typed(&moved).await?;
       self.set_cursor_pos(x, y);
       return Ok(());
     }
@@ -574,19 +500,13 @@ impl CdpPage {
   /// outlives its time budget.
   pub async fn mouse_wheel(&self, x: f64, y: f64, delta_x: f64, delta_y: f64) -> Result<()> {
     self.shared.extensions.before_input().await;
-    self
-      .cmd(
-        "Input.dispatchMouseEvent",
-        serde_json::json!({
-          "type": "mouseWheel",
-          "x": x,
-          "y": y,
-          "deltaX": delta_x,
-          "deltaY": delta_y,
-          "modifiers": self.keyboard.modifiers(),
-        }),
-      )
-      .await?;
+    let wheel = DispatchMouseEvent {
+      delta_x: Some(delta_x),
+      delta_y: Some(delta_y),
+      modifiers: Some(self.keyboard.modifiers().into()),
+      ..mouse_event(DispatchMouseType::Wheel, x, y)
+    };
+    self.send_typed(&wheel).await?;
     Ok(())
   }
 
@@ -604,20 +524,12 @@ impl CdpPage {
       self.set_cursor_pos(x, y);
       return Ok(());
     }
-    self
-      .cmd(
-        "Input.dispatchMouseEvent",
-        serde_json::json!({
-          "type": "mousePressed",
-          "x": x,
-          "y": y,
-          "button": button,
-          "buttons": mask,
-          "clickCount": click_count,
-          "modifiers": self.keyboard.modifiers(),
-        }),
-      )
-      .await?;
+    let [press, _] = click_events(x, y, self.keyboard.modifiers(), mouse_button(button), click_count);
+    let press = DispatchMouseEvent {
+      buttons: Some(mask.into()),
+      ..press
+    };
+    self.send_typed(&press).await?;
     self.set_cursor_pos(x, y);
     Ok(())
   }
@@ -633,29 +545,16 @@ impl CdpPage {
     // `mouseReleased` (`crInput.ts::RawMouseImpl.up`).
     let drag_data = self.drag_manager.drag_data.lock().await.take();
     if let Some(data) = drag_data {
-      self
-        .cmd(
-          "Input.dispatchDragEvent",
-          serde_json::json!({"type": "drop", "x": x, "y": y, "data": data, "modifiers": self.keyboard.modifiers()}),
-        )
-        .await?;
+      self.drag(DispatchDragType::Drop, x, y, data).await?;
       self.set_cursor_pos(x, y);
       return Ok(());
     }
-    self
-      .cmd(
-        "Input.dispatchMouseEvent",
-        serde_json::json!({
-          "type": "mouseReleased",
-          "x": x,
-          "y": y,
-          "button": button,
-          "buttons": mask,
-          "clickCount": click_count,
-          "modifiers": self.keyboard.modifiers(),
-        }),
-      )
-      .await?;
+    let [_, release] = click_events(x, y, self.keyboard.modifiers(), mouse_button(button), click_count);
+    let release = DispatchMouseEvent {
+      buttons: Some(mask.into()),
+      ..release
+    };
+    self.send_typed(&release).await?;
     self.set_cursor_pos(x, y);
     Ok(())
   }
@@ -677,18 +576,14 @@ impl CdpPage {
     if stroke.description.code == "Escape" && self.cancel_drag().await? {
       return Ok(());
     }
-    self
-      .cmd(
-        "Input.dispatchKeyEvent",
-        key_down_params(stroke, crate::backend::keyboard::MAC),
-      )
-      .await?;
+    let commands = editing_commands(stroke, crate::backend::keyboard::MAC);
+    self.send_typed(&key_down(stroke, &commands)).await?;
     Ok(())
   }
 
   pub(crate) async fn dispatch_key_up(&self, _name: &str, stroke: &KeyStroke) -> Result<()> {
     self.shared.extensions.before_input().await;
-    self.cmd("Input.dispatchKeyEvent", key_up_params(stroke)).await?;
+    self.send_typed(&key_up(stroke)).await?;
     Ok(())
   }
 }

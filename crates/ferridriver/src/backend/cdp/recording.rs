@@ -77,9 +77,10 @@ impl ScreenRecorder {
       },
     };
     let request = ferridriver_cdp_proto::page::StartScreenRecording {
-      max_width: params.max_width,
-      max_height: params.max_height,
-      frame_rate: params.frame_rate,
+      max_width: Some(params.max_width.into()),
+      max_height: Some(params.max_height.into()),
+      frame_rate: Some(params.frame_rate.into()),
+      ..Default::default()
     };
     let deadline = Instant::now() + START_WINDOW;
     let stream = loop {
@@ -140,7 +141,7 @@ async fn detach(transport: &CdpTransport, session: &str) {
       None,
       &ferridriver_cdp_proto::target::DetachFromTarget {
         session_id: Some(session),
-        target_id: None,
+        ..Default::default()
       },
     )
     .await;
@@ -160,8 +161,7 @@ pub(crate) async fn read_stream(transport: &CdpTransport, session: Option<&str>,
         session,
         &ferridriver_cdp_proto::io::Read {
           handle,
-          offset: None,
-          size: None,
+          ..Default::default()
         },
       )
       .await
@@ -174,7 +174,7 @@ pub(crate) async fn read_stream(transport: &CdpTransport, session: Option<&str>,
       },
       Err(error) => return Err(error),
     };
-    if chunk.base64_encoded {
+    if chunk.base64_encoded == Some(true) {
       bytes.extend(
         base64::engine::general_purpose::STANDARD
           .decode(&chunk.data)

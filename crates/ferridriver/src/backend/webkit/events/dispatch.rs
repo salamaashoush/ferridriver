@@ -7,7 +7,6 @@ use ferridriver_webkit_proto::page::{Frame, FrameAttachedEvent};
 use ferridriver_webkit_proto::runtime::{ExecutionContextDescription, ExecutionContextType};
 use ferridriver_webkit_proto::target::TargetInfoType;
 use ferridriver_webkit_proto::{WebKitEvent, console as proto};
-use serde_json::Value;
 use tokio::sync::RwLock;
 
 use super::TargetListenerCtx;
@@ -15,6 +14,8 @@ use crate::backend::FrameInfo;
 use crate::backend::webkit::connection::Session;
 use crate::backend::webkit::protocol::Envelope;
 use crate::backend::webkit::remote;
+use ferridriver_types::protocol::name_of;
+
 use crate::console_message::{ConsoleMessage, ConsoleMessageLocation};
 use crate::context::DialogEvent;
 
@@ -213,20 +214,12 @@ impl LastLogged {
   }
 }
 
-/// The name of a protocol's enum value, as the protocol has it.
-fn named(value: impl serde::Serialize) -> String {
-  match serde_json::to_value(value) {
-    Ok(Value::String(name)) => name,
-    _ => String::new(),
-  }
-}
-
 /// A message's `type`, where `log` leaves it to the level.
 fn console_type(message: &proto::ConsoleMessage) -> String {
   match message.r#type {
-    None | Some(proto::ConsoleMessageType::Log) => named(message.level),
+    None | Some(proto::ConsoleMessageType::Log) => name_of(message.level),
     Some(proto::ConsoleMessageType::Timing) => "timeEnd".to_string(),
-    Some(other) => named(other),
+    Some(other) => name_of(other),
   }
 }
 

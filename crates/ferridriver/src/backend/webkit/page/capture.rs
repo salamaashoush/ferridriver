@@ -1,6 +1,6 @@
 //! `WebKitPage` screenshots, accessibility, input, tracing, listeners, PDF, and screencast.
 
-use ferridriver_webkit_proto::{WebKitEvent, dom, generictypes, page, screencast};
+use ferridriver_webkit_proto::{WebKitEvent, dom, generic_types, page, screencast};
 
 use super::*;
 
@@ -49,10 +49,10 @@ impl WebKitPage {
     // WebKit on macOS has no WebP encoder: capture a PNG and re-encode it.
     let recode_png_to_webp = capture.format == ImageFormat::Webp && cfg!(target_os = "macos");
     let format = match capture.format {
-      ImageFormat::Png => generictypes::ImageFormat::Png,
-      ImageFormat::Jpeg => generictypes::ImageFormat::Jpeg,
-      ImageFormat::Webp if recode_png_to_webp => generictypes::ImageFormat::Png,
-      ImageFormat::Webp => generictypes::ImageFormat::Webp,
+      ImageFormat::Png => generic_types::ImageFormat::Png,
+      ImageFormat::Jpeg => generic_types::ImageFormat::Jpeg,
+      ImageFormat::Webp if recode_png_to_webp => generic_types::ImageFormat::Png,
+      ImageFormat::Webp => generic_types::ImageFormat::Webp,
     };
     let answer = self
       .target_session()

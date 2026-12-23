@@ -7,12 +7,14 @@
 //! its method and the answer it gets, so neither can be mixed up with
 //! another's.
 
+#![expect(clippy::struct_field_names, reason = "these are the names of the protocol")]
+
 pub mod console;
 pub mod dialog;
 pub mod dom;
 pub mod emulation;
 pub mod events;
-pub mod generictypes;
+pub mod generic_types;
 pub mod heap;
 pub mod input;
 pub mod network;
@@ -25,24 +27,8 @@ pub mod target;
 pub mod worker;
 
 pub use events::WebKitEvent;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
-
-/// A command, with its method and its answer.
-pub trait Command: Serialize {
-  const METHOD: &'static str;
-  type Response: DeserializeOwned;
-}
-
-/// A value that is there, `null` included: what is left out stands for
-/// `undefined`.
-fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error> {
-  serde::Deserialize::deserialize(deserializer).map(Some)
-}
-
-/// The answer of a command that has nothing to say.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
-pub struct EmptyResponse {}
+use ferridriver_types::protocol::present;
+pub use ferridriver_types::protocol::{Command, EmptyResponse};
 
 #[cfg(test)]
 mod tests {

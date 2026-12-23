@@ -16,7 +16,7 @@ workspace = true
 
 [dependencies]
 ferridriver = { workspace = true }
-ferridriver-cdp-proto = { workspace = true }
+ferridriver-types = { workspace = true }
 ferridriver-codegen = { workspace = true }
 ferridriver-process = { workspace = true }
 base64 = { workspace = true }

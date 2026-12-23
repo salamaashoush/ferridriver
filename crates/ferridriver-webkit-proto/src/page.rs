@@ -415,7 +415,7 @@ pub struct SnapshotRect {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub scale: Option<f64>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub format: Option<crate::generictypes::ImageFormat>,
+  pub format: Option<crate::generic_types::ImageFormat>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub quality: Option<u32>,
 }

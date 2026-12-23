@@ -1,149 +1,121 @@
-//! Typed CDP event envelope parsed from `(method, params)`.
+//! What the browser and its pages tell of.
 
-use serde::Deserialize;
-use serde_json::Value;
+use crate::{
+  browser, css, debugger, fetch, heap_profiler, input, inspector, network, page, runtime, target, tracing, web_mcp,
+};
 
-use crate::{browser, page, runtime, target};
-
-/// Strongly typed CDP event decoded from a wire notification.
+/// An event by its name, with what it says.
 #[derive(Debug, Clone)]
 pub enum CdpEvent {
-  ConsoleApiCalled(runtime::ConsoleApiCalledEvent),
-  ExceptionThrown(runtime::ExceptionThrownEvent),
-  ExecutionContextCreated(runtime::ExecutionContextCreatedEvent),
-  ExecutionContextDestroyed(runtime::ExecutionContextDestroyedEvent),
-  ExecutionContextsCleared,
-  BindingCalled(runtime::BindingCalledEvent),
-  FrameNavigated(page::FrameNavigatedEvent),
-  NavigatedWithinDocument(page::NavigatedWithinDocumentEvent),
-  FrameAttached(page::FrameAttachedEvent),
-  FrameDetached(page::FrameDetachedEvent),
-  LifecycleEvent(page::LifecycleEvent),
-  LoadEventFired(page::LoadEventFiredEvent),
-  DomContentEventFired(page::DomContentEventFiredEvent),
-  JavascriptDialogOpening(page::JavascriptDialogOpeningEvent),
-  JavascriptDialogClosed(page::JavascriptDialogClosedEvent),
-  FileChooserOpened(page::FileChooserOpenedEvent),
-  DownloadWillBegin(browser::DownloadWillBeginEvent),
-  DownloadProgress(browser::DownloadProgressEvent),
-  AttachedToTarget(target::AttachedToTargetEvent),
-  DetachedFromTarget(target::DetachedFromTargetEvent),
-  TargetCreated(target::TargetCreatedEvent),
-  TargetDestroyed(target::TargetDestroyedEvent),
-  TargetCrashed,
+  BrowserDownloadWillBegin(browser::DownloadWillBeginEvent),
+  BrowserDownloadProgress(browser::DownloadProgressEvent),
+  CSSStyleSheetAdded(css::StyleSheetAddedEvent),
+  CSSStyleSheetRemoved(css::StyleSheetRemovedEvent),
+  FetchRequestPaused(fetch::RequestPausedEvent),
+  FetchAuthRequired(fetch::AuthRequiredEvent),
+  InputDragIntercepted(input::DragInterceptedEvent),
+  InspectorDetached(inspector::DetachedEvent),
+  InspectorTargetCrashed,
+  InspectorWorkerScriptLoaded,
+  NetworkLoadingFailed(network::LoadingFailedEvent),
+  NetworkLoadingFinished(network::LoadingFinishedEvent),
+  NetworkRequestWillBeSent(Box<network::RequestWillBeSentEvent>),
+  NetworkResponseReceived(Box<network::ResponseReceivedEvent>),
+  NetworkWebSocketClosed(network::WebSocketClosedEvent),
+  NetworkWebSocketCreated(network::WebSocketCreatedEvent),
+  NetworkWebSocketFrameError(network::WebSocketFrameErrorEvent),
+  NetworkWebSocketFrameReceived(network::WebSocketFrameReceivedEvent),
+  NetworkWebSocketFrameSent(network::WebSocketFrameSentEvent),
+  NetworkRequestWillBeSentExtraInfo(network::RequestWillBeSentExtraInfoEvent),
+  NetworkResponseReceivedExtraInfo(network::ResponseReceivedExtraInfoEvent),
+  PageDomContentEventFired(page::DomContentEventFiredEvent),
+  PageFileChooserOpened(page::FileChooserOpenedEvent),
+  PageFrameAttached(page::FrameAttachedEvent),
+  PageFrameDetached(page::FrameDetachedEvent),
+  PageFrameNavigated(page::FrameNavigatedEvent),
+  PageFrameStartedNavigating(page::FrameStartedNavigatingEvent),
+  PageJavascriptDialogClosed(page::JavascriptDialogClosedEvent),
+  PageJavascriptDialogOpening(page::JavascriptDialogOpeningEvent),
+  PageLifecycleEvent(page::LifecycleEventEvent),
+  PageLoadEventFired(page::LoadEventFiredEvent),
+  PageNavigatedWithinDocument(page::NavigatedWithinDocumentEvent),
+  PageScreencastFrame(page::ScreencastFrameEvent),
+  TargetAttachedToTarget(target::AttachedToTargetEvent),
+  TargetDetachedFromTarget(target::DetachedFromTargetEvent),
+  TargetTargetCreated(target::TargetCreatedEvent),
+  TargetTargetDestroyed(target::TargetDestroyedEvent),
+  TracingDataCollected(tracing::DataCollectedEvent),
+  TracingTracingComplete(tracing::TracingCompleteEvent),
+  WebMCPToolResponded(web_mcp::ToolRespondedEvent),
+  DebuggerPaused(debugger::PausedEvent),
+  DebuggerScriptParsed(debugger::ScriptParsedEvent),
+  HeapProfilerAddHeapSnapshotChunk(heap_profiler::AddHeapSnapshotChunkEvent),
+  RuntimeBindingCalled(runtime::BindingCalledEvent),
+  RuntimeConsoleAPICalled(runtime::ConsoleAPICalledEvent),
+  RuntimeExceptionThrown(runtime::ExceptionThrownEvent),
+  RuntimeExecutionContextCreated(runtime::ExecutionContextCreatedEvent),
+  RuntimeExecutionContextDestroyed(runtime::ExecutionContextDestroyedEvent),
+  RuntimeExecutionContextsCleared,
 }
 
 impl CdpEvent {
-  /// Parse a raw CDP notification's `(method, params)` pair into a typed [`CdpEvent`].
-  /// Returns `None` for unrecognized methods or malformed payloads.
-  #[must_use]
-  pub fn parse(method: &str, params: &Value) -> Option<Self> {
-    match method {
-      "Runtime.consoleAPICalled" => Deserialize::deserialize(params).ok().map(Self::ConsoleApiCalled),
-      "Runtime.exceptionThrown" => Deserialize::deserialize(params).ok().map(Self::ExceptionThrown),
-      "Runtime.executionContextCreated" => Deserialize::deserialize(params).ok().map(Self::ExecutionContextCreated),
-      "Runtime.executionContextDestroyed" => Deserialize::deserialize(params)
-        .ok()
-        .map(Self::ExecutionContextDestroyed),
-      "Runtime.executionContextsCleared" => Some(Self::ExecutionContextsCleared),
-      "Runtime.bindingCalled" => Deserialize::deserialize(params).ok().map(Self::BindingCalled),
-      "Page.frameNavigated" => Deserialize::deserialize(params).ok().map(Self::FrameNavigated),
-      "Page.navigatedWithinDocument" => Deserialize::deserialize(params).ok().map(Self::NavigatedWithinDocument),
-      "Page.frameAttached" => Deserialize::deserialize(params).ok().map(Self::FrameAttached),
-      "Page.frameDetached" => Deserialize::deserialize(params).ok().map(Self::FrameDetached),
-      "Page.lifecycleEvent" => Deserialize::deserialize(params).ok().map(Self::LifecycleEvent),
-      "Page.loadEventFired" => Deserialize::deserialize(params).ok().map(Self::LoadEventFired),
-      "Page.domContentEventFired" => Deserialize::deserialize(params).ok().map(Self::DomContentEventFired),
-      "Page.javascriptDialogOpening" => Deserialize::deserialize(params).ok().map(Self::JavascriptDialogOpening),
-      "Page.javascriptDialogClosed" => Deserialize::deserialize(params).ok().map(Self::JavascriptDialogClosed),
-      "Page.fileChooserOpened" => Deserialize::deserialize(params).ok().map(Self::FileChooserOpened),
-      "Browser.downloadWillBegin" => Deserialize::deserialize(params).ok().map(Self::DownloadWillBegin),
-      "Browser.downloadProgress" => Deserialize::deserialize(params).ok().map(Self::DownloadProgress),
-      "Target.attachedToTarget" => Deserialize::deserialize(params).ok().map(Self::AttachedToTarget),
-      "Target.detachedFromTarget" => Deserialize::deserialize(params).ok().map(Self::DetachedFromTarget),
-      "Target.targetCreated" => Deserialize::deserialize(params).ok().map(Self::TargetCreated),
-      "Target.targetDestroyed" => Deserialize::deserialize(params).ok().map(Self::TargetDestroyed),
-      "Inspector.targetCrashed" => Some(Self::TargetCrashed),
-      _ => None,
-    }
-  }
-}
-
-#[cfg(test)]
-mod tests {
-  use super::CdpEvent;
-
-  #[test]
-  fn parses_console_dialog_and_download_events() {
-    let console = CdpEvent::parse(
-      "Runtime.consoleAPICalled",
-      &serde_json::json!({
-        "type": "warning",
-        "args": [{ "type": "string", "value": "hi" }],
-        "executionContextId": 3,
-        "timestamp": 1234.5
-      }),
-    );
-    assert!(matches!(console, Some(CdpEvent::ConsoleApiCalled(e)) if e.kind == "warning" && e.args.len() == 1));
-
-    let dialog = CdpEvent::parse(
-      "Page.javascriptDialogOpening",
-      &serde_json::json!({
-        "type": "prompt",
-        "message": "Name?",
-        "defaultPrompt": "Alice"
-      }),
-    );
-    assert!(
-      matches!(dialog, Some(CdpEvent::JavascriptDialogOpening(e)) if e.dialog_type == "prompt" && e.default_prompt == "Alice")
-    );
-
-    let dl = CdpEvent::parse(
-      "Browser.downloadProgress",
-      &serde_json::json!({
-        "guid": "g1",
-        "state": "completed"
-      }),
-    );
-    assert!(matches!(dl, Some(CdpEvent::DownloadProgress(e)) if e.guid == "g1" && e.state == "completed"));
-  }
-
-  #[test]
-  fn parses_frame_lifecycle_target_and_rejects_unknown_or_malformed() {
-    let nav = CdpEvent::parse(
-      "Page.frameNavigated",
-      &serde_json::json!({
-        "frame": { "id": "F1", "url": "https://example.test/", "name": "main" }
-      }),
-    );
-    assert!(matches!(nav, Some(CdpEvent::FrameNavigated(e)) if e.frame.id == "F1"));
-
-    let life = CdpEvent::parse(
-      "Page.lifecycleEvent",
-      &serde_json::json!({
-        "frameId": "F1",
-        "loaderId": "L1",
-        "name": "load",
-        "timestamp": 1.0
-      }),
-    );
-    assert!(matches!(life, Some(CdpEvent::LifecycleEvent(e)) if e.name == "load" && e.loader_id == "L1"));
-
-    let attached = CdpEvent::parse(
-      "Target.attachedToTarget",
-      &serde_json::json!({
-        "sessionId": "S1",
-        "targetInfo": { "targetId": "T1", "type": "page", "url": "about:blank" },
-        "waitingForDebugger": true
-      }),
-    );
-    assert!(matches!(attached, Some(CdpEvent::AttachedToTarget(e)) if e.session_id == "S1" && e.waiting_for_debugger));
-
-    assert!(matches!(
-      CdpEvent::parse("Inspector.targetCrashed", &serde_json::json!({})),
-      Some(CdpEvent::TargetCrashed)
-    ));
-    assert!(CdpEvent::parse("Unknown.method", &serde_json::json!({})).is_none());
-    assert!(CdpEvent::parse("Page.frameNavigated", &serde_json::json!({ "bad": true })).is_none());
+  /// The event a notification is. `None` for one this protocol does not
+  /// have.
+  ///
+  /// # Errors
+  /// When it does not say what the protocol has it say.
+  pub fn parse(method: &str, params: &[u8]) -> Result<Option<Self>, serde_json::Error> {
+    Ok(Some(match method {
+      "Browser.downloadWillBegin" => Self::BrowserDownloadWillBegin(serde_json::from_slice(params)?),
+      "Browser.downloadProgress" => Self::BrowserDownloadProgress(serde_json::from_slice(params)?),
+      "CSS.styleSheetAdded" => Self::CSSStyleSheetAdded(serde_json::from_slice(params)?),
+      "CSS.styleSheetRemoved" => Self::CSSStyleSheetRemoved(serde_json::from_slice(params)?),
+      "Fetch.requestPaused" => Self::FetchRequestPaused(serde_json::from_slice(params)?),
+      "Fetch.authRequired" => Self::FetchAuthRequired(serde_json::from_slice(params)?),
+      "Input.dragIntercepted" => Self::InputDragIntercepted(serde_json::from_slice(params)?),
+      "Inspector.detached" => Self::InspectorDetached(serde_json::from_slice(params)?),
+      "Inspector.targetCrashed" => Self::InspectorTargetCrashed,
+      "Inspector.workerScriptLoaded" => Self::InspectorWorkerScriptLoaded,
+      "Network.loadingFailed" => Self::NetworkLoadingFailed(serde_json::from_slice(params)?),
+      "Network.loadingFinished" => Self::NetworkLoadingFinished(serde_json::from_slice(params)?),
+      "Network.requestWillBeSent" => Self::NetworkRequestWillBeSent(serde_json::from_slice(params)?),
+      "Network.responseReceived" => Self::NetworkResponseReceived(serde_json::from_slice(params)?),
+      "Network.webSocketClosed" => Self::NetworkWebSocketClosed(serde_json::from_slice(params)?),
+      "Network.webSocketCreated" => Self::NetworkWebSocketCreated(serde_json::from_slice(params)?),
+      "Network.webSocketFrameError" => Self::NetworkWebSocketFrameError(serde_json::from_slice(params)?),
+      "Network.webSocketFrameReceived" => Self::NetworkWebSocketFrameReceived(serde_json::from_slice(params)?),
+      "Network.webSocketFrameSent" => Self::NetworkWebSocketFrameSent(serde_json::from_slice(params)?),
+      "Network.requestWillBeSentExtraInfo" => Self::NetworkRequestWillBeSentExtraInfo(serde_json::from_slice(params)?),
+      "Network.responseReceivedExtraInfo" => Self::NetworkResponseReceivedExtraInfo(serde_json::from_slice(params)?),
+      "Page.domContentEventFired" => Self::PageDomContentEventFired(serde_json::from_slice(params)?),
+      "Page.fileChooserOpened" => Self::PageFileChooserOpened(serde_json::from_slice(params)?),
+      "Page.frameAttached" => Self::PageFrameAttached(serde_json::from_slice(params)?),
+      "Page.frameDetached" => Self::PageFrameDetached(serde_json::from_slice(params)?),
+      "Page.frameNavigated" => Self::PageFrameNavigated(serde_json::from_slice(params)?),
+      "Page.frameStartedNavigating" => Self::PageFrameStartedNavigating(serde_json::from_slice(params)?),
+      "Page.javascriptDialogClosed" => Self::PageJavascriptDialogClosed(serde_json::from_slice(params)?),
+      "Page.javascriptDialogOpening" => Self::PageJavascriptDialogOpening(serde_json::from_slice(params)?),
+      "Page.lifecycleEvent" => Self::PageLifecycleEvent(serde_json::from_slice(params)?),
+      "Page.loadEventFired" => Self::PageLoadEventFired(serde_json::from_slice(params)?),
+      "Page.navigatedWithinDocument" => Self::PageNavigatedWithinDocument(serde_json::from_slice(params)?),
+      "Page.screencastFrame" => Self::PageScreencastFrame(serde_json::from_slice(params)?),
+      "Target.attachedToTarget" => Self::TargetAttachedToTarget(serde_json::from_slice(params)?),
+      "Target.detachedFromTarget" => Self::TargetDetachedFromTarget(serde_json::from_slice(params)?),
+      "Target.targetCreated" => Self::TargetTargetCreated(serde_json::from_slice(params)?),
+      "Target.targetDestroyed" => Self::TargetTargetDestroyed(serde_json::from_slice(params)?),
+      "Tracing.dataCollected" => Self::TracingDataCollected(serde_json::from_slice(params)?),
+      "Tracing.tracingComplete" => Self::TracingTracingComplete(serde_json::from_slice(params)?),
+      "WebMCP.toolResponded" => Self::WebMCPToolResponded(serde_json::from_slice(params)?),
+      "Debugger.paused" => Self::DebuggerPaused(serde_json::from_slice(params)?),
+      "Debugger.scriptParsed" => Self::DebuggerScriptParsed(serde_json::from_slice(params)?),
+      "HeapProfiler.addHeapSnapshotChunk" => Self::HeapProfilerAddHeapSnapshotChunk(serde_json::from_slice(params)?),
+      "Runtime.bindingCalled" => Self::RuntimeBindingCalled(serde_json::from_slice(params)?),
+      "Runtime.consoleAPICalled" => Self::RuntimeConsoleAPICalled(serde_json::from_slice(params)?),
+      "Runtime.exceptionThrown" => Self::RuntimeExceptionThrown(serde_json::from_slice(params)?),
+      "Runtime.executionContextCreated" => Self::RuntimeExecutionContextCreated(serde_json::from_slice(params)?),
+      "Runtime.executionContextDestroyed" => Self::RuntimeExecutionContextDestroyed(serde_json::from_slice(params)?),
+      "Runtime.executionContextsCleared" => Self::RuntimeExecutionContextsCleared,
+      _ => return Ok(None),
+    }))
   }
 }

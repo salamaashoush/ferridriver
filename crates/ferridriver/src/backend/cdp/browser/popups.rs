@@ -1,12 +1,17 @@
 //! `CdpBrowser` target-attach listener and popup target claiming.
 
-use crate::backend::{SharedPageState, empty_params};
+use ferridriver_cdp_proto::CdpEvent;
+use ferridriver_cdp_proto::page::GetFrameTree;
+use ferridriver_cdp_proto::runtime::RunIfWaitingForDebugger;
+use ferridriver_cdp_proto::target::AttachedToTargetEvent;
+
+use super::CdpMessage;
+use crate::backend::SharedPageState;
 
 use super::{
   AnyPage, Arc, AttachCtx, AttachTasks, AttachedTargets, CdpBrowser, CdpFlavor, CdpPage, CdpPageInner, CdpTransport,
   ContextNetworkRegistry, CreateLedger, DownloadsDir, DragManagerState, FxHashMap, InjectedScriptManager,
-  LifecycleState, ParkedTarget, Result, apply_worker_network_conditions, default_emulated_media_params, paused,
-  recording, recycle,
+  LifecycleState, ParkedTarget, Result, apply_worker_network_conditions, paused, recording, recycle, settings,
 };
 
 const LIGHTPANDA_PLACEHOLDER_CONTEXT: &str = "BID-STARTUP";
@@ -18,53 +23,51 @@ struct ServiceWorkers(FxHashMap<String, (crate::worker::Worker, tokio::sync::wat
 impl ServiceWorkers {
   /// Follow a service worker through `event`. Answers whether that was all
   /// there is to do with it.
-  fn observe(&mut self, ctx: &AttachCtx, event: &serde_json::Value) -> bool {
-    let method = event
-      .get("method")
-      .and_then(serde_json::Value::as_str)
-      .unwrap_or_default();
-    let text = |pointer: &str| event.pointer(pointer).and_then(serde_json::Value::as_str);
-    match method {
-      "Inspector.workerScriptLoaded" => {
-        if let Some((_, loaded)) = text("/sessionId").and_then(|session| self.0.get(session)) {
+  fn observe(&mut self, ctx: &AttachCtx, message: &CdpMessage) -> bool {
+    match message.event() {
+      Some(CdpEvent::InspectorWorkerScriptLoaded) => {
+        if let Some((_, loaded)) = message.session().and_then(|session| self.0.get(session)) {
           loaded.send_replace(true);
         }
         true
       },
-      "Target.detachedFromTarget" => {
-        if let Some((worker, _)) = text("/params/sessionId").and_then(|session| self.0.remove(session)) {
+      Some(CdpEvent::TargetDetachedFromTarget(event)) => {
+        if let Some((worker, _)) = self.0.remove(&event.session_id) {
           worker.did_close();
         }
         false
       },
-      "Target.attachedToTarget" if text("/params/targetInfo/type") == Some("service_worker") => {
-        // Both the browser and the page that registered it see it attach.
-        let (Some(session), None) = (text("/params/sessionId"), text("/sessionId")) else {
-          return false;
-        };
-        let waiting = event.pointer("/params/waitingForDebugger") == Some(&serde_json::Value::Bool(true));
-        let (loaded, ready) = tokio::sync::watch::channel(!waiting);
-        let realm = super::super::CdpWorker::new(Arc::clone(&ctx.transport), Arc::from(session)).once_loaded(ready);
-        let url = text("/params/targetInfo/url").unwrap_or_default();
-        let worker = crate::worker::Worker::new(session.to_string(), url.to_string(), Arc::new(realm));
-        self.0.insert(session.to_string(), (worker.clone(), loaded));
-        super::super::page_listeners::follow_worker(&ctx.transport, &worker, |worker, output| async move {
-          if let super::super::page_listeners::WorkerOutput::Console(call) = output {
-            let message = crate::console_message::ConsoleMessage::in_service_worker(&worker, call);
-            worker.events().emit(crate::worker::WorkerEvent::Console(message));
-          }
-        });
-        crate::backend::push_opened(
-          &ctx.taps,
-          crate::backend::Opened::ServiceWorker {
-            worker,
-            browser_context_id: text("/params/targetInfo/browserContextId").map(str::to_string),
-          },
-        );
+      // Both the browser and the page that registered it see it attach.
+      Some(CdpEvent::TargetAttachedToTarget(event))
+        if event.target_info.r#type == "service_worker" && message.session().is_none() =>
+      {
+        self.attached(ctx, event);
         false
       },
       _ => false,
     }
+  }
+
+  fn attached(&mut self, ctx: &AttachCtx, event: &AttachedToTargetEvent) {
+    let session = &event.session_id;
+    let (loaded, ready) = tokio::sync::watch::channel(!event.waiting_for_debugger);
+    let realm =
+      super::super::CdpWorker::new(Arc::clone(&ctx.transport), Arc::from(session.as_str())).once_loaded(ready);
+    let worker = crate::worker::Worker::new(session.clone(), event.target_info.url.clone(), Arc::new(realm));
+    self.0.insert(session.clone(), (worker.clone(), loaded));
+    super::super::page_listeners::follow_worker(&ctx.transport, &worker, |worker, output| async move {
+      if let super::super::page_listeners::WorkerOutput::Console(call) = output {
+        let message = crate::console_message::ConsoleMessage::in_service_worker(&worker, call);
+        worker.events().emit(crate::worker::WorkerEvent::Console(message));
+      }
+    });
+    crate::backend::push_opened(
+      &ctx.taps,
+      crate::backend::Opened::ServiceWorker {
+        worker,
+        browser_context_id: event.target_info.browser_context_id.clone(),
+      },
+    );
   }
 }
 
@@ -178,8 +181,7 @@ impl CdpBrowser {
         if service_workers.observe(&claim_ctx, &event) {
           continue;
         }
-        let Some(params) = event.get("params") else { continue };
-        Self::handle_attach_event(&claim_ctx, &resume_transport, &mut claimed_popups, &event, params);
+        Self::handle_attach_event(&claim_ctx, &resume_transport, &mut claimed_popups, &event);
       }
     });
     (
@@ -194,59 +196,52 @@ impl CdpBrowser {
     claim_ctx: &AttachCtx,
     resume_transport: &Arc<CdpTransport>,
     claimed_popups: &mut rustc_hash::FxHashSet<String>,
-    event: &serde_json::Value,
-    params: &serde_json::Value,
+    message: &CdpMessage,
   ) {
-    // A target that went away must leave the session cache, or the
-    // map grows by one dead entry for every page ever opened.
-    if event.get("method").and_then(|m| m.as_str()) != Some("Target.attachedToTarget") {
-      if let Some(session_id) = params.get("sessionId").and_then(|v| v.as_str()) {
-        claim_ctx.network_registry.remove_session(session_id);
-      }
-      if let Some(target_id) = params.get("targetId").and_then(|v| v.as_str()) {
-        claim_ctx
-          .attached
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner)
-          .remove(target_id);
-      }
-      return;
-    }
-    let target_type = params
-      .pointer("/targetInfo/type")
-      .and_then(|v| v.as_str())
-      .unwrap_or("");
-    let waiting = params
-      .get("waitingForDebugger")
-      .and_then(serde_json::Value::as_bool)
-      .unwrap_or(false);
-    let Some(session_id) = params.get("sessionId").and_then(|v| v.as_str()) else {
-      return;
+    let forget = |target_id: &str| {
+      claim_ctx
+        .attached
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(target_id);
     };
-    if target_type == "page" {
-      if let (Some(ctx_id), Some(tid)) = (
-        params.pointer("/targetInfo/browserContextId").and_then(|v| v.as_str()),
-        params.pointer("/targetInfo/targetId").and_then(|v| v.as_str()),
-      ) {
-        claim_ctx.spares.note_attached_target(ctx_id, tid);
+    let attached = match message.event() {
+      Some(CdpEvent::TargetAttachedToTarget(event)) => event,
+      // A target that went away must leave the session cache, or the
+      // map grows by one dead entry for every page ever opened.
+      Some(CdpEvent::TargetDetachedFromTarget(event)) => {
+        claim_ctx.network_registry.remove_session(&event.session_id);
+        if let Some(target_id) = &event.target_id {
+          forget(target_id);
+        }
+        return;
+      },
+      Some(CdpEvent::TargetTargetDestroyed(event)) => return forget(&event.target_id),
+      _ => return,
+    };
+    let target = &attached.target_info;
+    let waiting = attached.waiting_for_debugger;
+    if target.r#type == "page" {
+      if let Some(context) = &target.browser_context_id {
+        claim_ctx.spares.note_attached_target(context, &target.target_id);
       }
-      Self::maybe_claim_popup(claim_ctx, claimed_popups, params, waiting, session_id);
+      Self::maybe_claim_popup(claim_ctx, claimed_popups, attached);
       return;
     }
-    if target_type == "iframe" {
+    if target.r#type == "iframe" {
       return;
     }
     // Track dedicated workers and emulate offline/network conditions before
     // resuming them so a worker created while offline fails its very first
     // network request (Playwright #44516).
-    let worker_conditions = if target_type == "worker" {
-      let browser_ctx_id = params.pointer("/targetInfo/browserContextId").and_then(|v| v.as_str());
-      let parent_sid = event.get("sessionId").and_then(|v| v.as_str());
-      let ctx_key = claim_ctx
+    let worker_conditions = if target.r#type == "worker" {
+      let context = claim_ctx
         .network_registry
-        .resolve_context_key(browser_ctx_id, parent_sid);
-      claim_ctx.network_registry.register_worker(session_id, &ctx_key);
-      claim_ctx.network_registry.conditions_for(&ctx_key)
+        .resolve_context_key(target.browser_context_id.as_deref(), message.session());
+      claim_ctx
+        .network_registry
+        .register_worker(&attached.session_id, &context);
+      claim_ctx.network_registry.conditions_for(&context)
     } else {
       None
     };
@@ -258,19 +253,14 @@ impl CdpBrowser {
     // auto-attach both see it), and a session Chrome never
     // answers must not stall the other session's resume behind
     // the 30s command timeout.
-    let session_id = session_id.to_string();
+    let session_id = attached.session_id.clone();
     let transport = Arc::clone(resume_transport);
     tokio::spawn(async move {
       if let Some((offline, conditions)) = worker_conditions {
         apply_worker_network_conditions(&transport, &session_id, offline, conditions).await;
       }
       if waiting {
-        let _ = transport
-          .send(
-            Some(&session_id),
-            &ferridriver_cdp_proto::runtime::RunIfWaitingForDebugger {},
-          )
-          .await;
+        let _ = transport.send(Some(&session_id), &RunIfWaitingForDebugger {}).await;
       }
     });
   }
@@ -286,48 +276,31 @@ impl CdpBrowser {
   /// Claims run off the listener loop — `enable_domains` is a
   /// multi-command round-trip and the loop must keep consuming attach
   /// events.
-  fn maybe_claim_popup(
-    ctx: &AttachCtx,
-    claimed: &mut rustc_hash::FxHashSet<String>,
-    params: &serde_json::Value,
-    waiting: bool,
-    session_id: &str,
-  ) {
-    let opener_id = params
-      .pointer("/targetInfo/openerId")
-      .and_then(|v| v.as_str())
-      .map(std::string::ToString::to_string);
-    let target_id = params
-      .pointer("/targetInfo/targetId")
-      .and_then(|v| v.as_str())
-      .unwrap_or("")
-      .to_string();
-    let browser_context_id = params
-      .pointer("/targetInfo/browserContextId")
-      .and_then(|v| v.as_str())
-      .map(std::string::ToString::to_string);
+  fn maybe_claim_popup(ctx: &AttachCtx, claimed: &mut rustc_hash::FxHashSet<String>, attached: &AttachedToTargetEvent) {
+    let target = &attached.target_info;
+    let target_id = &target.target_id;
     // Chromium pauses every new target, so one that runs already was there before us. Lightpanda
     // pauses none: only the placeholder it announces for `setAutoAttach` is not a new page.
     let is_new = if ctx.flavor.is_lightpanda() {
-      browser_context_id.as_deref() != Some(LIGHTPANDA_PLACEHOLDER_CONTEXT)
+      target.browser_context_id.as_deref() != Some(LIGHTPANDA_PLACEHOLDER_CONTEXT)
     } else {
-      waiting
+      attached.waiting_for_debugger
     };
-    if !is_new || target_id.is_empty() || claimed.contains(&target_id) {
+    if !is_new || claimed.contains(target_id) {
       return;
     }
     let parked = ParkedTarget {
       target: target_id.clone(),
-      session: session_id.to_string(),
-      browser_context: browser_context_id,
-      opener: opener_id,
+      session: attached.session_id.clone(),
+      browser_context: target.browser_context_id.clone(),
+      opener: target.opener_id.clone(),
       claim: ctx.in_flight.claim(),
     };
     if parked.opener.is_none() && !ctx.ledger.try_claim_ownerless(&parked.target, parked.clone()) {
       // Parked — a create in flight may own it; the flush decides.
       return;
     }
-    claimed.insert(target_id);
+    claimed.insert(target_id.clone());
     Self::claim_parked_popup(
       &ctx.transport,
       &ctx.taps,
@@ -393,12 +366,7 @@ impl CdpBrowser {
         // No pump listening (core used without the state layer) or a
         // failed claim — resume so the popup at least runs instead of
         // staying parked on waitForDebuggerOnStart.
-        let _ = transport
-          .send(
-            Some(&session_id),
-            &ferridriver_cdp_proto::runtime::RunIfWaitingForDebugger {},
-          )
-          .await;
+        let _ = transport.send(Some(&session_id), &RunIfWaitingForDebugger {}).await;
       }
     });
   }
@@ -442,8 +410,8 @@ impl CdpBrowser {
       http_credentials: Arc::new(tokio::sync::RwLock::new(None)),
       proxy_credentials: Arc::new(tokio::sync::RwLock::new(None)),
       main_frame_id: Arc::new(tokio::sync::OnceCell::new()),
-      last_metrics_params: Arc::new(std::sync::Mutex::new(None)),
-      last_media_params: Arc::new(std::sync::Mutex::new(Some(default_emulated_media_params()))),
+      last_metrics: Arc::default(),
+      last_media: Arc::new(std::sync::Mutex::new(Some(settings::Media::default()))),
       headful,
       no_defaults: false,
       flavor,
@@ -477,9 +445,8 @@ impl CdpBrowser {
     let enable = {
       let transport = Arc::clone(transport);
       let session = session_id.to_string();
-      let seed = Arc::clone(&page.seeded_frame_tree);
       async move {
-        let frames = Box::pin(Self::enable_domains(
+        Box::pin(Self::enable_domains(
           &transport,
           Some(&session),
           None,
@@ -488,19 +455,14 @@ impl CdpBrowser {
           flavor,
           false,
         ))
-        .await?;
-        if frames.is_some() {
-          *seed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = frames;
-        }
-        Ok(())
+        .await
       }
     };
     page.setup.write(Box::pin(enable)).await?;
     let setup = Arc::clone(&page.setup);
     page
-      .write_paused("Page.getFrameTree", empty_params(), move |tree| {
-        let url = tree.pointer("/frameTree/frame/url").and_then(|url| url.as_str());
-        setup.main_frame_url_answered(url.unwrap_or_default());
+      .write_paused(GetFrameTree {}, move |tree| {
+        setup.main_frame_url_answered(&tree.frame_tree.frame.url);
         Ok(())
       })
       .await?;

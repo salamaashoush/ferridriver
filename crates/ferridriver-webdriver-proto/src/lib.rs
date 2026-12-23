@@ -5,6 +5,7 @@
 //! [`Command`] with its HTTP method, relative session path segments, JSON
 //! body serialization, and typed response payload.
 
+pub use ferridriver_types::protocol::EmptyResponse;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -55,18 +56,6 @@ pub trait Command: Serialize {
       HttpMethod::Post => Ok(Some(serde_json::to_value(self)?)),
       HttpMethod::Get | HttpMethod::Delete => Ok(None),
     }
-  }
-}
-
-/// Placeholder response for `WebDriver` commands whose `"value"` is `null` or
-/// ignored by the caller.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct EmptyResponse;
-
-impl<'de> serde::Deserialize<'de> for EmptyResponse {
-  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-    let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
-    Ok(Self)
   }
 }
 

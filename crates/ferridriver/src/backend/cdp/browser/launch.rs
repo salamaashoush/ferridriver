@@ -1,7 +1,9 @@
 //! `CdpBrowser` pipe, WebSocket, Lightpanda launch, and attach/connect helpers.
 
 use super::super::*;
-use super::{created_browser_contexts, is_default_context_page};
+use super::{
+  CreateTarget, RunIfWaitingForDebugger, attached_session, created_browser_contexts, is_default_context_page,
+};
 
 // ── Pipe-specific launch ───────────────���─────────────────────────────────────
 
@@ -199,19 +201,18 @@ impl CdpBrowser {
       flavor,
     );
 
-    let auto_attach = ferridriver_cdp_proto::target::SetAutoAttach {
-      auto_attach: true,
-      wait_for_debugger_on_start: true,
-      flatten: Some(true),
-    };
     let proxy_server = proxy.map(crate::options::ProxyConfig::chromium_server);
     let proxy_bypass = proxy.and_then(crate::options::ProxyConfig::chromium_bypass_list);
     let create_ctx = ferridriver_cdp_proto::target::CreateBrowserContext {
       dispose_on_detach: Some(true),
       proxy_server: proxy_server.as_deref(),
       proxy_bypass_list: proxy_bypass.as_deref(),
+      ..Default::default()
     };
-    let res = tokio::try_join!(transport.send(None, &auto_attach), transport.send(None, &create_ctx));
+    let res = tokio::try_join!(
+      transport.send(None, &settings::AUTO_ATTACH),
+      transport.send(None, &create_ctx)
+    );
     let (_, ctx) = match res {
       Ok(pair) => pair,
       Err(error) => {
@@ -330,13 +331,9 @@ impl CdpBrowser {
     let create_result = transport
       .send(
         None,
-        &ferridriver_cdp_proto::target::CreateTarget {
+        &CreateTarget {
           url: "about:blank",
-          browser_context_id: None,
-          width: None,
-          height: None,
-          background: None,
-          new_window: None,
+          ..CreateTarget::default()
         },
       )
       .await;
@@ -351,28 +348,10 @@ impl CdpBrowser {
     // second session attached by hand can run commands, but resuming
     // there leaves the page frozen, never painting and never answering
     // a navigation.
-    let tid = target_id.clone();
-    let sid = tokio::time::timeout(Duration::from_secs(30), async move {
-      while let Some(event) = attach_events.recv().await {
-        if let Some(params) = event.get("params")
-          && params
-            .get("targetInfo")
-            .and_then(|info| info.get("targetId"))
-            .and_then(|v| v.as_str())
-            == Some(tid.as_str())
-        {
-          return Ok(params.get("sessionId").and_then(|v| v.as_str()).map(String::from));
-        }
-      }
-      Err(FerriError::target_closed(Some(
-        "CDP event channel closed while waiting for Target.attachedToTarget".into(),
-      )))
-    })
-    .await
-    .map_err(|_| FerriError::timeout(format!("auto-attach of target {target_id}"), 30_000))??;
+    let sid = attached_session(&mut attach_events, &target_id).await?;
     Box::pin(Self::enable_domains(
       transport,
-      sid.as_deref(),
+      Some(&sid),
       None,
       false,
       None,
@@ -380,13 +359,8 @@ impl CdpBrowser {
       no_defaults,
     ))
     .await?;
-    let _ = transport
-      .send(
-        sid.as_deref(),
-        &ferridriver_cdp_proto::runtime::RunIfWaitingForDebugger {},
-      )
-      .await;
-    attached.insert(target_id, sid);
+    let _ = transport.send(Some(&sid), &RunIfWaitingForDebugger {}).await;
+    attached.insert(target_id, Some(sid));
     Ok(())
   }
 
@@ -422,7 +396,10 @@ impl CdpBrowser {
       transport.send(None, &ferridriver_cdp_proto::browser::GetVersion {}),
       transport.send(
         None,
-        &ferridriver_cdp_proto::target::SetDiscoverTargets { discover: true },
+        &ferridriver_cdp_proto::target::SetDiscoverTargets {
+          discover: true,
+          filter: None,
+        },
       ),
     )?;
     let user_agent: Arc<str> = Arc::from(version_resp.user_agent.as_str());
@@ -452,16 +429,10 @@ impl CdpBrowser {
     // CDP can emit attachedToTarget before setAutoAttach replies. The
     // listener already owns its tap; pipeline setAutoAttach and getTargets in
     // one RTT so attach-time discovery pays one round trip instead of two.
+    let list = ferridriver_cdp_proto::target::GetTargets::default();
     let (_, result) = tokio::try_join!(
-      transport.send(
-        None,
-        &ferridriver_cdp_proto::target::SetAutoAttach {
-          auto_attach: true,
-          wait_for_debugger_on_start: true,
-          flatten: Some(true),
-        },
-      ),
-      transport.send(None, &ferridriver_cdp_proto::target::GetTargets {}),
+      transport.send(None, &settings::AUTO_ATTACH),
+      transport.send(None, &list),
     )?;
 
     let mut attached = FxHashMap::default();

@@ -229,7 +229,7 @@ impl JugglerPage {
       http_version: None,
       headers: by_name(&headers),
       remote_addr: event
-        .remote_ipaddress
+        .remote_ip_address
         .zip(port)
         .map(|(ip_address, port)| RemoteAddr { ip_address, port }),
       security_details: event.security_details.map(|details| SecurityDetails {

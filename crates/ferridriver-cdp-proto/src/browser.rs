@@ -1,13 +1,176 @@
-//! CDP `Browser` domain.
+//! The `Browser` domain.
 
 use serde::{Deserialize, Serialize};
 
 use crate::{Command, EmptyResponse};
 
-#[derive(Debug, Default, Clone, Copy, Serialize)]
-pub struct GetVersion {}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PermissionType {
+  #[serde(rename = "ar")]
+  Ar,
+  #[serde(rename = "audioCapture")]
+  AudioCapture,
+  #[serde(rename = "automaticFullscreen")]
+  AutomaticFullscreen,
+  #[serde(rename = "backgroundFetch")]
+  BackgroundFetch,
+  #[serde(rename = "backgroundSync")]
+  BackgroundSync,
+  #[serde(rename = "cameraPanTiltZoom")]
+  CameraPanTiltZoom,
+  #[serde(rename = "capturedSurfaceControl")]
+  CapturedSurfaceControl,
+  #[serde(rename = "clipboardReadWrite")]
+  ClipboardReadWrite,
+  #[serde(rename = "clipboardSanitizedWrite")]
+  ClipboardSanitizedWrite,
+  #[serde(rename = "displayCapture")]
+  DisplayCapture,
+  #[serde(rename = "durableStorage")]
+  DurableStorage,
+  #[serde(rename = "geolocation")]
+  Geolocation,
+  #[serde(rename = "handTracking")]
+  HandTracking,
+  #[serde(rename = "idleDetection")]
+  IdleDetection,
+  #[serde(rename = "keyboardLock")]
+  KeyboardLock,
+  #[serde(rename = "localFonts")]
+  LocalFonts,
+  #[serde(rename = "localNetwork")]
+  LocalNetwork,
+  #[serde(rename = "localNetworkAccess")]
+  LocalNetworkAccess,
+  #[serde(rename = "loopbackNetwork")]
+  LoopbackNetwork,
+  #[serde(rename = "midi")]
+  Midi,
+  #[serde(rename = "midiSysex")]
+  MidiSysex,
+  #[serde(rename = "nfc")]
+  Nfc,
+  #[serde(rename = "notifications")]
+  Notifications,
+  #[serde(rename = "paymentHandler")]
+  PaymentHandler,
+  #[serde(rename = "periodicBackgroundSync")]
+  PeriodicBackgroundSync,
+  #[serde(rename = "pointerLock")]
+  PointerLock,
+  #[serde(rename = "protectedMediaIdentifier")]
+  ProtectedMediaIdentifier,
+  #[serde(rename = "sensors")]
+  Sensors,
+  #[serde(rename = "smartCard")]
+  SmartCard,
+  #[serde(rename = "speakerSelection")]
+  SpeakerSelection,
+  #[serde(rename = "storageAccess")]
+  StorageAccess,
+  #[serde(rename = "videoCapture")]
+  VideoCapture,
+  #[serde(rename = "vr")]
+  Vr,
+  #[serde(rename = "wakeLockScreen")]
+  WakeLockScreen,
+  #[serde(rename = "wakeLockSystem")]
+  WakeLockSystem,
+  #[serde(rename = "webAppInstallation")]
+  WebAppInstallation,
+  #[serde(rename = "webPrinting")]
+  WebPrinting,
+  #[serde(rename = "windowManagement")]
+  WindowManagement,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
 
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantPermissions<'a> {
+  pub permissions: &'a [PermissionType],
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub origin: Option<&'a str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub browser_context_id: Option<&'a str>,
+}
+
+impl Command for GrantPermissions<'_> {
+  const METHOD: &'static str = "Browser.grantPermissions";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetPermissions<'a> {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub browser_context_id: Option<&'a str>,
+}
+
+impl Command for ResetPermissions<'_> {
+  const METHOD: &'static str = "Browser.resetPermissions";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Behavior {
+  #[serde(rename = "deny")]
+  Deny,
+  #[serde(rename = "allow")]
+  Allow,
+  #[serde(rename = "allowAndName")]
+  AllowAndName,
+  #[serde(rename = "default")]
+  Default,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDownloadBehavior<'a> {
+  pub behavior: Behavior,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub browser_context_id: Option<&'a str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub download_path: Option<&'a str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub events_enabled: Option<bool>,
+}
+
+impl Command for SetDownloadBehavior<'_> {
+  const METHOD: &'static str = "Browser.setDownloadBehavior";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelDownload<'a> {
+  pub guid: &'a str,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub browser_context_id: Option<&'a str>,
+}
+
+impl Command for CancelDownload<'_> {
+  const METHOD: &'static str = "Browser.cancelDownload";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Close {}
+
+impl Command for Close {
+  const METHOD: &'static str = "Browser.close";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetVersionResponse {
   #[serde(default)]
@@ -22,38 +185,75 @@ pub struct GetVersionResponse {
   pub js_version: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetVersion {}
+
 impl Command for GetVersion {
   const METHOD: &'static str = "Browser.getVersion";
   type Response = GetVersionResponse;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GetWindowForTarget<'a> {
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub target_id: Option<&'a str>,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowState {
+  #[serde(rename = "normal")]
+  Normal,
+  #[serde(rename = "minimized")]
+  Minimized,
+  #[serde(rename = "maximized")]
+  Maximized,
+  #[serde(rename = "fullscreen")]
+  Fullscreen,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Bounds {
-  #[serde(default)]
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub left: Option<i64>,
-  #[serde(default)]
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub top: Option<i64>,
-  #[serde(default)]
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub width: Option<i64>,
-  #[serde(default)]
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub height: Option<i64>,
-  #[serde(default)]
-  pub window_state: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub window_state: Option<WindowState>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetWindowBoundsResponse {
+  pub bounds: Bounds,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetWindowBounds {
+  pub window_id: i64,
+}
+
+impl Command for GetWindowBounds {
+  const METHOD: &'static str = "Browser.getWindowBounds";
+  type Response = GetWindowBoundsResponse;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetWindowForTargetResponse {
   pub window_id: i64,
   pub bounds: Bounds,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetWindowForTarget<'a> {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub target_id: Option<&'a str>,
 }
 
 impl Command for GetWindowForTarget<'_> {
@@ -61,26 +261,11 @@ impl Command for GetWindowForTarget<'_> {
   type Response = GetWindowForTargetResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetWindowBoundsParams {
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub left: Option<i64>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub top: Option<i64>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub width: Option<i64>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub height: Option<i64>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub window_state: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetWindowBounds {
   pub window_id: i64,
-  pub bounds: SetWindowBoundsParams,
+  pub bounds: Bounds,
 }
 
 impl Command for SetWindowBounds {
@@ -88,85 +273,24 @@ impl Command for SetWindowBounds {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub enum DownloadBehavior {
-  Deny,
-  Allow,
-  AllowAndName,
-  Default,
+pub struct SetContentsSize {
+  pub window_id: i64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub width: Option<i64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub height: Option<i64>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetDownloadBehavior<'a> {
-  pub behavior: DownloadBehavior,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub browser_context_id: Option<&'a str>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub download_path: Option<&'a str>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub events_enabled: Option<bool>,
-}
-
-impl Command for SetDownloadBehavior<'_> {
-  const METHOD: &'static str = "Browser.setDownloadBehavior";
+impl Command for SetContentsSize {
+  const METHOD: &'static str = "Browser.setContentsSize";
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CancelDownload<'a> {
-  pub guid: &'a str,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub browser_context_id: Option<&'a str>,
-}
-
-impl Command for CancelDownload<'_> {
-  const METHOD: &'static str = "Browser.cancelDownload";
-  type Response = EmptyResponse;
-}
-
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GrantPermissions<'a> {
-  pub permissions: &'a [&'a str],
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub origin: Option<&'a str>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub browser_context_id: Option<&'a str>,
-}
-
-impl Command for GrantPermissions<'_> {
-  const METHOD: &'static str = "Browser.grantPermissions";
-  type Response = EmptyResponse;
-}
-
-#[derive(Debug, Default, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ResetPermissions<'a> {
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub browser_context_id: Option<&'a str>,
-}
-
-impl Command for ResetPermissions<'_> {
-  const METHOD: &'static str = "Browser.resetPermissions";
-  type Response = EmptyResponse;
-}
-
-#[derive(Debug, Default, Clone, Copy, Serialize)]
-pub struct Close {}
-
-impl Command for Close {
-  const METHOD: &'static str = "Browser.close";
-  type Response = EmptyResponse;
-}
-
-/// `Browser.downloadWillBegin` event payload.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadWillBeginEvent {
-  #[serde(default)]
   pub frame_id: String,
   #[serde(default)]
   pub guid: String,
@@ -176,8 +300,21 @@ pub struct DownloadWillBeginEvent {
   pub suggested_filename: String,
 }
 
-/// `Browser.downloadProgress` event payload.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DownloadProgressState {
+  #[serde(rename = "inProgress")]
+  InProgress,
+  #[serde(rename = "completed")]
+  Completed,
+  #[serde(rename = "canceled")]
+  Canceled,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadProgressEvent {
   #[serde(default)]
@@ -187,5 +324,7 @@ pub struct DownloadProgressEvent {
   #[serde(default)]
   pub received_bytes: f64,
   #[serde(default)]
-  pub state: String,
+  pub state: DownloadProgressState,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub file_path: Option<String>,
 }

@@ -1,22 +1,38 @@
 //! `CdpPage` init scripts, exposed bindings, recording, lifecycle, Fetch interception, and handle disposal.
 
+use ferridriver_cdp_proto::fetch::{
+  AuthChallengeResponse, AuthChallengeSource, AuthRequiredEvent, ContinueRequest, ContinueWithAuth, Disable, Enable,
+  FailRequest, FulfillRequest, HeaderEntry, RequestPattern, RequestPausedEvent, RequestStage, Response as AuthAnswer,
+};
+use ferridriver_cdp_proto::network::{ErrorReason, SetCacheDisabled};
+use ferridriver_cdp_proto::runtime::{AddBinding, BindingCalledEvent};
+use ferridriver_cdp_proto::{CdpEvent, page, target};
+use ferridriver_types::protocol::name_of;
+
 use super::*;
 
-fn cdp_abort_reason(reason: &str) -> &'static str {
+fn abort_reason(reason: &str) -> ErrorReason {
   match reason.to_lowercase().as_str() {
-    "aborted" => "Aborted",
-    "accessdenied" => "AccessDenied",
-    "addressunreachable" => "AddressUnreachable",
-    "blockedbyclient" => "BlockedByClient",
-    "connectionfailed" => "ConnectionFailed",
-    "connectionrefused" => "ConnectionRefused",
-    "connectionreset" => "ConnectionReset",
-    "internetdisconnected" => "InternetDisconnected",
-    "namenotresolved" => "NameNotResolved",
-    "timedout" => "TimedOut",
-    _ => "Failed",
+    "aborted" => ErrorReason::Aborted,
+    "accessdenied" => ErrorReason::AccessDenied,
+    "addressunreachable" => ErrorReason::AddressUnreachable,
+    "blockedbyclient" => ErrorReason::BlockedByClient,
+    "connectionfailed" => ErrorReason::ConnectionFailed,
+    "connectionrefused" => ErrorReason::ConnectionRefused,
+    "connectionreset" => ErrorReason::ConnectionReset,
+    "internetdisconnected" => ErrorReason::InternetDisconnected,
+    "namenotresolved" => ErrorReason::NameNotResolved,
+    "timedout" => ErrorReason::TimedOut,
+    _ => ErrorReason::Failed,
   }
 }
+
+/// The binding every exposed function is called through.
+pub(super) const BINDING: AddBinding<'static> = AddBinding {
+  name: "__fd_binding__",
+  execution_context_id: None,
+  execution_context_name: None,
+};
 
 impl CdpPage {
   // ---- Init Scripts ----
@@ -52,19 +68,9 @@ impl CdpPage {
     if *initialized {
       return Ok(());
     }
-    self
-      .send_typed(&ferridriver_cdp_proto::runtime::AddBinding {
-        name: "__fd_binding__",
-        execution_context_name: None,
-      })
-      .await?;
+    self.send_typed(&BINDING).await?;
     for renderer in &self.renderer_pages() {
-      renderer
-        .send_typed(&ferridriver_cdp_proto::runtime::AddBinding {
-          name: "__fd_binding__",
-          execution_context_name: None,
-        })
-        .await?;
+      renderer.send_typed(&BINDING).await?;
     }
     self.add_init_script(Self::BINDING_CONTROLLER_JS).await?;
     self.evaluate_in_renderer_frames(Self::BINDING_CONTROLLER_JS).await?;
@@ -78,15 +84,14 @@ impl CdpPage {
   /// an iframe's first binding call must not resolve against a map that
   /// has not seen its `executionContextCreated` yet.
   pub(super) fn parse_binding_called(
-    params: &serde_json::Value,
+    called: &BindingCalledEvent,
     frame_contexts: &FxHashMap<String, i64>,
     main_frame_id: &Arc<str>,
   ) -> Option<BindingCall> {
-    if params.get("name").and_then(|v| v.as_str()) != Some("__fd_binding__") {
+    if called.name != BINDING.name {
       return None;
     }
-    let payload_str = params.get("payload").and_then(|v| v.as_str()).unwrap_or("{}");
-    let payload: serde_json::Value = serde_json::from_str(payload_str).unwrap_or_default();
+    let payload: serde_json::Value = serde_json::from_str(&called.payload).unwrap_or_default();
     let fn_name = payload.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let seq = payload.get("seq").and_then(serde_json::Value::as_u64).unwrap_or(0);
     let args: Vec<serde_json::Value> = payload
@@ -98,13 +103,10 @@ impl CdpPage {
     // Resolve the calling frame from the event's execution context:
     // iframe callers arrive on their own (default) context. Unmapped
     // contexts (isolated worlds, workers) fall back to the main frame.
-    let ctx_id = params.get("executionContextId").and_then(serde_json::Value::as_i64);
-    let source_frame = ctx_id
-      .and_then(|id| {
-        frame_contexts
-          .iter()
-          .find_map(|(fid, &cid)| (cid == id).then(|| fid.clone()))
-      })
+    let ctx_id = called.execution_context_id;
+    let source_frame = frame_contexts
+      .iter()
+      .find_map(|(frame, &context)| (context == ctx_id).then(|| frame.clone()))
       .unwrap_or_else(|| main_frame_id.to_string());
     Some(BindingCall {
       fn_name,
@@ -151,14 +153,13 @@ impl CdpPage {
       let transport = Arc::clone(transport);
       let sid = session_id.cloned();
       move |deliver_js: String| {
-        let mut eval_params = serde_json::json!({"expression": deliver_js});
-        if let Some(id) = ctx_id {
-          eval_params["contextId"] = serde_json::json!(id);
-        }
         tokio::spawn(async move {
-          let _ = transport
-            .send_command(sid.as_deref(), "Runtime.evaluate", &eval_params)
-            .await;
+          let evaluate = Evaluate {
+            expression: &deliver_js,
+            context_id: Some(ctx_id),
+            ..Evaluate::default()
+          };
+          let _ = transport.send(sid.as_deref(), &evaluate).await;
         });
       }
     };
@@ -207,9 +208,7 @@ impl CdpPage {
     {
       let mut initialized = self.binding_initialized.lock().await;
       if !*initialized {
-        self
-          .configure("Runtime.addBinding", serde_json::json!({"name": "__fd_binding__"}))
-          .await?;
+        self.configure(BINDING).await?;
         self.add_init_script(Self::BINDING_CONTROLLER_JS).await?;
         // The first document runs the controller init script, so
         // later `expose_binding` calls (post-resume) can evaluate
@@ -252,9 +251,7 @@ impl CdpPage {
     {
       let mut initialized = self.binding_initialized.lock().await;
       if !*initialized {
-        self
-          .configure("Runtime.addBinding", serde_json::json!({"name": "__fd_binding__"}))
-          .await?;
+        self.configure(BINDING).await?;
         self.add_init_script(Self::BINDING_CONTROLLER_JS).await?;
         *initialized = true;
       }
@@ -315,7 +312,7 @@ impl CdpPage {
       // Whether it closes is for the page's user to say; the target's end
       // is what tells.
       self.finish_screen_recording().await;
-      let ask = ferridriver_cdp_proto::page::Close {};
+      let ask = page::Close {};
       if let Err(error) = self.transport.send(self.session_id.as_deref(), &ask).await {
         tracing::debug!(%error, "the page was closed already");
       }
@@ -336,7 +333,7 @@ impl CdpPage {
       .transport
       .send(
         None,
-        &ferridriver_cdp_proto::target::CloseTarget {
+        &target::CloseTarget {
           target_id: &self.target_id,
         },
       )
@@ -410,46 +407,41 @@ impl CdpPage {
   /// non-matching assets (images/fonts/CSS/scripts). Falls back to `"*"`
   /// whenever any route is `Any`, `Regex`, or `Predicate`, or auth handling
   /// is enabled.
-  fn fetch_enable_params(
-    routes: &[crate::route::RegisteredRoute],
-    has_creds: bool,
-    flavor: CdpFlavor,
-  ) -> serde_json::Value {
-    let wildcard = || {
-      serde_json::json!({
-        "patterns": [{"urlPattern": "*", "requestStage": "Request"}],
-        "handleAuthRequests": has_creds,
-      })
+  fn fetch_enable(routes: &[crate::route::RegisteredRoute], has_creds: bool, flavor: CdpFlavor) -> FetchEnable {
+    let pattern = |url: String| RequestPattern {
+      url_pattern: Some(url),
+      request_stage: Some(RequestStage::Request),
+      ..RequestPattern::default()
+    };
+    let everything = || FetchEnable {
+      patterns: vec![pattern("*".to_string())],
+      auth: has_creds,
     };
     if has_creds || routes.is_empty() {
-      return wildcard();
+      return everything();
     }
-    let mut patterns: Vec<serde_json::Value> = Vec::with_capacity(routes.len());
-    let mut seen = rustc_hash::FxHashSet::default();
+    let mut urls: Vec<String> = Vec::with_capacity(routes.len());
     for route in routes {
       let crate::url_matcher::UrlMatcher::Glob { pattern, .. } = &route.matcher else {
-        return wildcard();
+        return everything();
       };
-      let Some(mut cdp_pat) = glob_to_cdp_url_pattern(pattern) else {
-        return wildcard();
+      let Some(mut url) = glob_to_cdp_url_pattern(pattern) else {
+        return everything();
       };
       // Lightpanda matches `Fetch.enable` urlPatterns against URLs that still
       // carry their `#fragment`, so a pattern not ending in `*` (e.g.
       // `*/fx/landed`) would skip `http://.../fx/landed#part`.
-      if flavor.is_lightpanda() && !cdp_pat.ends_with('*') {
-        cdp_pat.push('*');
+      if flavor.is_lightpanda() && !url.ends_with('*') {
+        url.push('*');
       }
-      if seen.insert(cdp_pat.clone()) {
-        patterns.push(serde_json::json!({"urlPattern": cdp_pat, "requestStage": "Request"}));
+      if !urls.contains(&url) {
+        urls.push(url);
       }
     }
-    if patterns.is_empty() {
-      return wildcard();
+    FetchEnable {
+      patterns: urls.into_iter().map(pattern).collect(),
+      auth: false,
     }
-    serde_json::json!({
-      "patterns": patterns,
-      "handleAuthRequests": false,
-    })
   }
 
   pub(super) async fn ensure_fetch_enabled_current(&self) -> Result<()> {
@@ -457,7 +449,7 @@ impl CdpPage {
     let has_creds = self.http_credentials.read().await.is_some() || self.proxy_credentials.read().await.is_some();
     let enable = {
       let routes = self.routes.read().await;
-      Self::fetch_enable_params(&routes, has_creds, self.flavor)
+      Self::fetch_enable(&routes, has_creds, self.flavor)
     };
     if self.fetch.enabled.load(std::sync::atomic::Ordering::SeqCst) {
       let unchanged = self
@@ -471,7 +463,7 @@ impl CdpPage {
         return Ok(());
       }
       // Patterns or auth handling changed: re-enable with the updated pattern set.
-      self.cmd("Fetch.enable", enable.clone()).await?;
+      self.send_typed(&enable.command()).await?;
       *self
         .fetch
         .last_enable
@@ -500,9 +492,7 @@ impl CdpPage {
     }
     // A request the renderer answers from its memory cache never reaches
     // the network, so no route would see it.
-    let _ = self
-      .configure("Network.setCacheDisabled", serde_json::json!({ "cacheDisabled": true }))
-      .await;
+    let _ = self.configure(SetCacheDisabled { cache_disabled: true }).await;
     if self.setup.is_paused() {
       // A popup in a browsing instance of its own (`noopener`) answers
       // nothing until it runs. Waiting here for the answer resumed it, and
@@ -519,9 +509,7 @@ impl CdpPage {
       return self
         .setup
         .write(Box::pin(async move {
-          let answer = transport
-            .send_command(session.as_deref(), "Fetch.enable", &enable)
-            .await;
+          let answer = transport.send(session.as_deref(), &enable.command()).await;
           if answer.is_err() {
             fetch.enabled.store(false, std::sync::atomic::Ordering::SeqCst);
             *fetch
@@ -534,7 +522,7 @@ impl CdpPage {
         }))
         .await;
     }
-    if let Err(error) = self.cmd("Fetch.enable", enable.clone()).await {
+    if let Err(error) = self.send_typed(&enable.command()).await {
       self.fetch.enabled.store(false, std::sync::atomic::Ordering::SeqCst);
       handle.abort();
       return Err(error);
@@ -582,13 +570,8 @@ impl CdpPage {
       .last_enable
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    let _ = self.cmd("Fetch.disable", serde_json::json!({})).await;
-    let _ = self
-      .cmd(
-        "Network.setCacheDisabled",
-        serde_json::json!({ "cacheDisabled": false }),
-      )
-      .await;
+    let _ = self.send_typed(&Disable {}).await;
+    let _ = self.send_typed(&SetCacheDisabled { cache_disabled: false }).await;
     if let Ok(mut slot) = self.fetch.interceptor.lock()
       && let Some(handle) = slot.take()
     {
@@ -601,36 +584,33 @@ impl CdpPage {
     session_id: Option<Arc<str>>,
     routes: Arc<tokio::sync::RwLock<Vec<crate::route::RegisteredRoute>>>,
     credentials: Credentials,
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<Arc<serde_json::Value>>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<Arc<CdpMessage>>,
   ) {
     let mut attempted_auth = rustc_hash::FxHashSet::<String>::default();
-    while let Some(event) = rx.recv().await {
-      if let Some(ref expected_sid) = session_id {
-        let event_sid = event.get("sessionId").and_then(|v| v.as_str());
-        if event_sid != Some(&**expected_sid) {
-          continue;
-        }
+    while let Some(message) = rx.recv().await {
+      if session_id.is_some() && message.session() != session_id.as_deref() {
+        continue;
       }
-      let Some(params) = event.get("params") else { continue };
-      match event.get("method").and_then(|m| m.as_str()) {
-        Some("Fetch.authRequired") => {
-          let request_id = params.get("requestId").and_then(|v| v.as_str()).unwrap_or("");
-          let challenge = Self::auth_challenge_response(params, &credentials, &mut attempted_auth).await;
-          let response = serde_json::json!({ "requestId": request_id, "authChallengeResponse": challenge });
+      match message.event() {
+        Some(CdpEvent::FetchAuthRequired(event)) => {
+          let answer = Self::auth_challenge_response(event, &credentials, &mut attempted_auth).await;
           // Spawned so the auth round-trip never stalls the loop —
           // while this listener is blocked the broadcast buffer fills,
           // and a lapped `Fetch.requestPaused` is a request Chrome
           // holds paused forever.
-          let transport2 = Arc::clone(&transport);
-          let sid2 = session_id.clone();
+          let transport = Arc::clone(&transport);
+          let session = session_id.clone();
+          let request_id = event.request_id.clone();
           tokio::spawn(async move {
-            let _ = transport2
-              .send_command(sid2.as_deref(), "Fetch.continueWithAuth", &response)
-              .await;
+            let answer = ContinueWithAuth {
+              request_id: &request_id,
+              auth_challenge_response: answer,
+            };
+            let _ = transport.send(session.as_deref(), &answer).await;
           });
         },
-        Some("Fetch.requestPaused") => {
-          Self::on_request_paused(params, &transport, session_id.as_ref(), &routes).await;
+        Some(CdpEvent::FetchRequestPaused(event)) => {
+          Self::on_request_paused(event, &transport, session_id.as_ref(), &routes).await;
         },
         _ => {},
       }
@@ -647,69 +627,55 @@ impl CdpPage {
   /// credentials, never the website's, and each source gets one attempt
   /// per request.
   async fn auth_challenge_response(
-    params: &serde_json::Value,
+    event: &AuthRequiredEvent,
     credentials: &Credentials,
     attempted_auth: &mut rustc_hash::FxHashSet<String>,
-  ) -> serde_json::Value {
-    let request_id = params.get("requestId").and_then(|v| v.as_str()).unwrap_or("");
-    let req_url = params
-      .get("request")
-      .and_then(|r| r.get("url"))
-      .and_then(|v| v.as_str())
-      .unwrap_or("");
-    let from_proxy = params
-      .get("authChallenge")
-      .and_then(|c| c.get("source"))
-      .and_then(|v| v.as_str())
-      == Some("Proxy");
-    let attempt = format!("{request_id}:{}", if from_proxy { "proxy" } else { "server" });
+  ) -> AuthChallengeResponse {
+    let answer = |response| AuthChallengeResponse {
+      response,
+      username: None,
+      password: None,
+    };
+    let provide = |entry: &crate::options::HttpCredentials| AuthChallengeResponse {
+      response: AuthAnswer::ProvideCredentials,
+      username: Some(entry.username.clone()),
+      password: Some(entry.password.clone()),
+    };
+    let from_proxy = event.auth_challenge.source == Some(AuthChallengeSource::Proxy);
+    let attempt = format!("{}:{}", event.request_id, if from_proxy { "proxy" } else { "server" });
     if from_proxy {
       let proxy = credentials.proxy.read().await.clone();
       return match proxy {
-        Some(_) if !attempted_auth.insert(attempt) => serde_json::json!({ "response": "CancelAuth" }),
-        Some(entry) => serde_json::json!({
-          "response": "ProvideCredentials",
-          "username": entry.username,
-          "password": entry.password,
-        }),
-        None => serde_json::json!({ "response": "Default" }),
+        Some(_) if !attempted_auth.insert(attempt) => answer(AuthAnswer::CancelAuth),
+        Some(entry) => provide(&entry),
+        None => answer(AuthAnswer::Default),
       };
     }
     let creds = credentials.server.read().await;
     let Some(list) = creds.as_deref() else {
-      return serde_json::json!({ "response": "CancelAuth" });
+      return answer(AuthAnswer::CancelAuth);
     };
-    match crate::options::matching_http_credentials(list, req_url) {
+    match crate::options::matching_http_credentials(list, &event.request.url) {
       // A second challenge for one request means the credentials
       // were refused; answering again would never end.
-      Some(_) if !attempted_auth.insert(attempt) => serde_json::json!({ "response": "CancelAuth" }),
-      Some(entry) => serde_json::json!({
-        "response": "ProvideCredentials",
-        "username": entry.username,
-        "password": entry.password,
-      }),
-      None => serde_json::json!({ "response": "Default" }),
+      Some(_) if !attempted_auth.insert(attempt) => answer(AuthAnswer::CancelAuth),
+      Some(entry) => provide(entry),
+      None => answer(AuthAnswer::Default),
     }
   }
 
   async fn on_request_paused(
-    params: &serde_json::Value,
+    event: &RequestPausedEvent,
     transport: &Arc<CdpTransport>,
     session_id: Option<&Arc<str>>,
     routes: &Arc<tokio::sync::RwLock<Vec<crate::route::RegisteredRoute>>>,
   ) {
-    let request_id = params.get("requestId").and_then(|v| v.as_str()).unwrap_or("");
-    let req_obj = params.get("request");
-    // Borrow URL directly from the JSON event — zero allocation for matching.
-    // Strip any `#fragment` (Lightpanda includes fragments in `Fetch.requestPaused`).
-    let raw_url = req_obj
-      .and_then(|r| r.get("url"))
-      .and_then(|v| v.as_str())
-      .unwrap_or("");
-    let url = raw_url.split('#').next().unwrap_or(raw_url);
+    let request = &event.request;
+    // Lightpanda includes the `#fragment`.
+    let url = request.url.split('#').next().unwrap_or_default();
 
-    // Cheap pre-check under a read lock — the full request payload is
-    // only parsed when at least one live route matches.
+    // Cheap pre-check under a read lock — the request is only copied when
+    // at least one live route matches.
     let has_match = {
       let guard = routes.read().await;
       crate::route::any_matching_route(&guard, url)
@@ -717,31 +683,15 @@ impl CdpPage {
 
     let transport2 = Arc::clone(transport);
     let sid2 = session_id.cloned();
-    let request_id_owned = request_id.to_string();
+    let request_id = event.request_id.clone();
     if has_match {
-      let method = req_obj
-        .and_then(|r| r.get("method"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("GET");
-      let resource_type = params.get("resourceType").and_then(|v| v.as_str()).unwrap_or("");
-      let post_data = req_obj.and_then(|r| r.get("postData")).and_then(|v| v.as_str());
-      let headers: FxHashMap<String, String> = req_obj
-        .and_then(|r| r.get("headers"))
-        .and_then(|h| h.as_object())
-        .map_or_default(|obj| {
-          obj
-            .iter()
-            .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
-            .collect()
-        });
-
       let intercepted = crate::route::InterceptedRequest {
-        request_id: request_id.to_string(),
+        request_id: request_id.clone(),
         url: url.to_string(),
-        method: method.to_string(),
-        headers,
-        post_data: post_data.map(str::to_string),
-        resource_type: resource_type.to_string(),
+        method: request.method.clone(),
+        headers: request.headers.clone().into_iter().collect(),
+        post_data: request.post_data.clone(),
+        resource_type: name_of(event.resource_type),
       };
 
       // Each paused request is resolved on its own task. Running the
@@ -757,7 +707,7 @@ impl CdpPage {
       let routes2 = Arc::clone(routes);
       tokio::spawn(async move {
         let action = crate::route::run_route_chain(&routes2, intercepted).await;
-        Self::execute_route_action(&transport2, sid2.as_deref(), &request_id_owned, Some(action)).await;
+        Self::execute_route_action(&transport2, sid2.as_deref(), &request_id, Some(action)).await;
       });
     } else {
       // No matching route — continue on a spawned task so even the
@@ -767,12 +717,9 @@ impl CdpPage {
         let _ = transport2
           .send(
             sid2.as_deref(),
-            &ferridriver_cdp_proto::fetch::ContinueRequest {
-              request_id: &request_id_owned,
-              url: None,
-              method: None,
-              post_data: None,
-              headers: None,
+            &ContinueRequest {
+              request_id: &request_id,
+              ..ContinueRequest::default()
             },
           )
           .await;
@@ -786,8 +733,6 @@ impl CdpPage {
     request_id: &str,
     action: Option<crate::route::RouteAction>,
   ) {
-    use ferridriver_cdp_proto::fetch::{ContinueRequest, FailRequest, FulfillRequest, HeaderEntry};
-
     match action {
       Some(crate::route::RouteAction::Fulfill(resp)) => {
         let body_b64 = base64::engine::general_purpose::STANDARD.encode(&resp.body);
@@ -801,10 +746,11 @@ impl CdpPage {
             session_id,
             &FulfillRequest {
               request_id,
-              response_code: u16::try_from(resp.status).unwrap_or(200),
+              response_code: resp.status.into(),
               response_phrase: Some(crate::route::status_text(resp.status)),
               response_headers: Some(&hdrs),
               body: Some(&body_b64),
+              ..FulfillRequest::default()
             },
           )
           .await;
@@ -834,12 +780,13 @@ impl CdpPage {
               method: overrides.method.as_deref(),
               headers: hdrs.as_deref(),
               post_data: post_data_b64.as_deref(),
+              ..ContinueRequest::default()
             },
           )
           .await;
       },
       Some(crate::route::RouteAction::Abort(reason)) => {
-        let error_reason = cdp_abort_reason(&reason);
+        let error_reason = abort_reason(&reason);
         let _ = transport
           .send(
             session_id,
@@ -859,10 +806,7 @@ impl CdpPage {
             session_id,
             &ContinueRequest {
               request_id,
-              url: None,
-              method: None,
-              post_data: None,
-              headers: None,
+              ..ContinueRequest::default()
             },
           )
           .await;
@@ -958,7 +902,7 @@ impl CdpPage {
   pub(crate) async fn release_object_in_session(&self, object_id: &str, session_id: Option<&str>) -> Result<()> {
     self
       .transport
-      .send(session_id, &ferridriver_cdp_proto::runtime::ReleaseObject { object_id })
+      .send(session_id, &ReleaseObject { object_id })
       .await
       .map(|_| ())
   }
@@ -968,10 +912,23 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Runtime.releaseObject`, the target has closed, or the command
   /// outlives its time budget.
   pub async fn release_object(&self, object_id: &str) -> Result<()> {
-    self
-      .send_typed(&ferridriver_cdp_proto::runtime::ReleaseObject { object_id })
-      .await
-      .map(|_| ())
+    self.send_typed(&ReleaseObject { object_id }).await.map(|_| ())
+  }
+}
+
+/// What `Fetch.enable` was last asked for.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct FetchEnable {
+  patterns: Vec<RequestPattern>,
+  auth: bool,
+}
+
+impl FetchEnable {
+  fn command(&self) -> Enable<'_> {
+    Enable {
+      patterns: Some(&self.patterns),
+      handle_auth_requests: Some(self.auth),
+    }
   }
 }
 
@@ -1004,8 +961,8 @@ mod interception_guard_tests {
       http_credentials: Arc::new(tokio::sync::RwLock::new(None)),
       proxy_credentials: Arc::new(tokio::sync::RwLock::new(None)),
       main_frame_id: Arc::new(tokio::sync::OnceCell::new()),
-      last_metrics_params: Arc::new(std::sync::Mutex::new(None)),
-      last_media_params: Arc::new(std::sync::Mutex::new(None)),
+      last_metrics: Arc::new(std::sync::Mutex::new(None)),
+      last_media: Arc::new(std::sync::Mutex::new(None)),
       headful: false,
       no_defaults: false,
       flavor: CdpFlavor::Chromium,

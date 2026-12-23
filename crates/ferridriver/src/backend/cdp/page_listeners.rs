@@ -1,13 +1,33 @@
 //! `CdpPage` CDP event listener tasks (console, dialog, file chooser, download, network, frames).
 
-use serde::Deserialize as _;
+use ferridriver_cdp_proto::CdpEvent;
+use ferridriver_cdp_proto::browser::{
+  CancelDownload, DownloadProgressEvent, DownloadProgressState, DownloadWillBeginEvent,
+};
+use ferridriver_cdp_proto::dom::{DescribeNode, GetFrameOwner};
+use ferridriver_cdp_proto::page::{FileChooserOpenedEvent, FileChooserOpenedMode, HandleJavaScriptDialog};
+use ferridriver_cdp_proto::runtime::{ConsoleAPICalledEvent, ConsoleAPICalledType, Enable, ExceptionDetails};
+use ferridriver_types::protocol::name_of;
 
+use super::transport::{CdpMessage, context_frame};
 use super::{
   Arc, BindingCall, CdpPage, CdpTransport, CdpWorker, ConsoleMessage, ContextNetworkRegistry, DownloadsDir, FxHashMap,
-  NetworkRequest, NetworkTracker, RwLock, UTILITY_WORLD, apply_worker_network_conditions,
-  cdp_exception_to_error_details, cdp_exception_to_location, cdp_remote_object_to_backing, cdp_stack_trace_to_location,
-  f64_to_u64_saturating, transport,
+  NetworkRequest, NetworkTracker, RwLock, UTILITY_WORLD, WebSocket, apply_worker_network_conditions,
+  f64_to_u64_saturating, remote, transport,
 };
+
+/// The next event of `session` alone. A tap also hands on the browser's own.
+async fn next_of(
+  events: &mut tokio::sync::mpsc::UnboundedReceiver<Arc<CdpMessage>>,
+  session: Option<&str>,
+) -> Option<Arc<CdpMessage>> {
+  loop {
+    let message = events.recv().await?;
+    if session.is_none() || message.session() == session {
+      return Some(message);
+    }
+  }
+}
 
 impl CdpPage {
   // ---- Event listeners ----
@@ -97,66 +117,56 @@ impl CdpPage {
 
     tokio::spawn(async move {
       let mut workers: FxHashMap<String, crate::worker::Worker> = FxHashMap::default();
-      while let Some(event) = rx.recv().await {
-        if let Some(ref expected_sid) = session_id
-          && event.get("sessionId").and_then(|v| v.as_str()) != Some(&**expected_sid)
-        {
-          continue;
-        }
-        let method = event.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        match method {
-          "Runtime.consoleAPICalled" => {
-            if let Some(call) = event
-              .get("params")
-              .and_then(|params| console_call(params, session_id.as_ref()))
-            {
-              crate::backend::shared_page::dispatch_console_event(&page_backref, &console_log, &emitter, None, call)
-                .await;
-            }
+      while let Some(message) = next_of(&mut rx, session_id.as_deref()).await {
+        let Some(event) = message.event() else { continue };
+        match event {
+          CdpEvent::RuntimeConsoleAPICalled(call) => {
+            let call = console_call(call, session_id.as_ref());
+            crate::backend::shared_page::dispatch_console_event(&page_backref, &console_log, &emitter, None, call)
+              .await;
           },
-          "Runtime.exceptionThrown" => {
-            if let Some(params) = event.get("params") {
-              Self::handle_exception_event(params, &emitter, &page_backref);
-            }
+          CdpEvent::RuntimeExceptionThrown(thrown) => {
+            Self::handle_exception_event(&thrown.exception_details, &emitter, &page_backref);
           },
-          "Page.loadEventFired" => emitter.emit(crate::events::PageEvent::Load),
-          "Page.domContentEventFired" => emitter.emit(crate::events::PageEvent::DomContentLoaded),
-          "Inspector.targetCrashed" => emitter.emit(crate::events::PageEvent::Crash),
-          "Target.attachedToTarget" | "Target.detachedFromTarget" => {
-            if let Some(params) = event.get("params") {
-              let started = Self::handle_worker_event(
-                method,
-                params,
-                &transport,
-                &emitter,
-                &network_registry,
-                browser_context_id.as_deref(),
-                &mut workers,
-              );
-              if let Some(worker) = started {
-                let (page, log, emitter) = (page_backref.clone(), Arc::clone(&console_log), emitter.clone());
-                follow_worker(&transport, &worker, move |worker, event| {
-                  let (page, log, emitter) = (page.clone(), Arc::clone(&log), emitter.clone());
-                  async move {
-                    match event {
-                      WorkerOutput::Console(call) => {
-                        crate::backend::shared_page::dispatch_console_event(&page, &log, &emitter, Some(worker), call)
-                          .await;
-                      },
-                      WorkerOutput::Exception(params) => Self::handle_exception_event(&params, &emitter, &page),
-                    }
+          CdpEvent::PageLoadEventFired(_) => emitter.emit(crate::events::PageEvent::Load),
+          CdpEvent::PageDomContentEventFired(_) => emitter.emit(crate::events::PageEvent::DomContentLoaded),
+          CdpEvent::InspectorTargetCrashed => emitter.emit(crate::events::PageEvent::Crash),
+          CdpEvent::TargetAttachedToTarget(_) | CdpEvent::TargetDetachedFromTarget(_) => {
+            let started = Self::handle_worker_event(
+              event,
+              &transport,
+              &emitter,
+              &network_registry,
+              browser_context_id.as_deref(),
+              &mut workers,
+            );
+            if let Some(worker) = started {
+              let (page, log, emitter) = (page_backref.clone(), Arc::clone(&console_log), emitter.clone());
+              follow_worker(&transport, &worker, move |worker, event| {
+                let (page, log, emitter) = (page.clone(), Arc::clone(&log), emitter.clone());
+                async move {
+                  match event {
+                    WorkerOutput::Console(call) => {
+                      crate::backend::shared_page::dispatch_console_event(&page, &log, &emitter, Some(worker), call)
+                        .await;
+                    },
+                    WorkerOutput::Exception(details) => Self::handle_exception_event(&details, &emitter, &page),
                   }
-                });
-              }
+                }
+              });
             }
           },
-          "Page.frameAttached" | "Page.frameNavigated" => {
-            Self::handle_frame_name_event(method, &event, &transport, session_id.as_ref(), &frame_cache);
+          // Asked when the frame attaches, so the name is known before its
+          // first document finishes loading; asked again when a navigation
+          // arrives without it, since the owner's attribute may have changed.
+          CdpEvent::PageFrameAttached(event) => {
+            Self::look_up_frame_name(&event.frame_id, &transport, session_id.as_ref(), &frame_cache);
           },
-          "Page.fileChooserOpened" => {
-            if let Some(params) = event.get("params") {
-              Self::handle_file_chooser_event(params, &file_chooser_manager, &page_backref);
-            }
+          CdpEvent::PageFrameNavigated(event) if event.frame.parent_id.is_some() && event.frame.name.is_none() => {
+            Self::look_up_frame_name(&event.frame.id, &transport, session_id.as_ref(), &frame_cache);
+          },
+          CdpEvent::PageFileChooserOpened(event) => {
+            Self::handle_file_chooser_event(event, &file_chooser_manager, &page_backref);
           },
           _ => {},
         }
@@ -169,29 +179,20 @@ impl CdpPage {
   }
 
   /// Translate `Runtime.exceptionThrown` into [`crate::events::PageEvent::PageError`]
-  /// carrying a live [`crate::web_error::WebError`]. Mirrors Playwright's
-  /// `crPage.ts:751` (`exceptionToError(exceptionDetails)` → `page.addPageError`).
-  ///
-  /// The exception conversion follows
-  /// `crProtocolHelper.ts::{getExceptionMessage, exceptionToError}`
-  /// byte-for-byte: the combined `description` + stack lines is split at
-  /// the first `    at …` line; everything before becomes
-  /// `{ name, message }` (parsed via `splitErrorMessage`'s `': '`
-  /// separator), everything from that line onward becomes `stack`. When
-  /// the exception carries an object `preview` with a `name` property,
-  /// that value overrides the parsed name — matches Playwright's
-  /// `nameOverride` branch.
+  /// carrying a live [`crate::web_error::WebError`], as Playwright's
+  /// `crPage.ts` does.
   fn handle_exception_event(
-    params: &serde_json::Value,
+    details: &ExceptionDetails,
     emitter: &crate::events::EventEmitter,
     page_backref: &crate::backend::PageBackref,
   ) {
-    let Some(exception_details) = params.get("exceptionDetails") else {
-      return;
-    };
-    let details = cdp_exception_to_error_details(exception_details);
-    let location = cdp_exception_to_location(exception_details);
-    crate::backend::shared_page::dispatch_page_error_event(page_backref, emitter, details, location);
+    let location = remote::location(details.stack_trace.as_ref());
+    crate::backend::shared_page::dispatch_page_error_event(
+      page_backref,
+      emitter,
+      remote::error_details(details),
+      location,
+    );
   }
 
   /// Dedicated workers auto-attach under the page's session. The
@@ -200,23 +201,22 @@ impl CdpPage {
   /// registry so `setOffline()` toggles reach it (Playwright #44516), and
   /// closes it when its session goes.
   fn handle_worker_event(
-    method: &str,
-    params: &serde_json::Value,
+    event: &CdpEvent,
     transport: &Arc<CdpTransport>,
     emitter: &crate::events::EventEmitter,
     network_registry: &Arc<ContextNetworkRegistry>,
     browser_context_id: Option<&str>,
     workers: &mut FxHashMap<String, crate::worker::Worker>,
   ) -> Option<crate::worker::Worker> {
-    match ferridriver_cdp_proto::CdpEvent::parse(method, params) {
-      Some(ferridriver_cdp_proto::CdpEvent::DetachedFromTarget(ev)) => {
+    match event {
+      CdpEvent::TargetDetachedFromTarget(ev) => {
         network_registry.remove_session(&ev.session_id);
         if let Some(worker) = workers.remove(&ev.session_id) {
           worker.did_close();
         }
         None
       },
-      Some(ferridriver_cdp_proto::CdpEvent::AttachedToTarget(ev)) if ev.target_info.target_type == "worker" => {
+      CdpEvent::TargetAttachedToTarget(ev) if ev.target_info.r#type == "worker" => {
         let ctx_key = ev
           .target_info
           .browser_context_id
@@ -233,10 +233,10 @@ impl CdpPage {
         }
         let worker = crate::worker::Worker::new(
           ev.session_id.clone(),
-          ev.target_info.url,
+          ev.target_info.url.clone(),
           Arc::new(CdpWorker::new(Arc::clone(transport), Arc::from(ev.session_id.as_str()))),
         );
-        workers.insert(ev.session_id, worker.clone());
+        workers.insert(ev.session_id.clone(), worker.clone());
         emitter.emit(crate::events::PageEvent::Worker(worker.clone()));
         Some(worker)
       },
@@ -247,26 +247,13 @@ impl CdpPage {
   /// `Page.frameNavigated`'s `frame.name` is optional, and a browser that
   /// leaves it out still names a child frame in the `name` attribute of
   /// the element that owns it, which is where this reads it from.
-  fn handle_frame_name_event(
-    method: &str,
-    event: &serde_json::Value,
+  fn look_up_frame_name(
+    frame_id: &str,
     transport: &Arc<CdpTransport>,
     session_id: Option<&Arc<str>>,
     cache: &Arc<std::sync::Mutex<crate::frame_cache::FrameCache>>,
   ) {
-    // Asked when the frame attaches, so the name is known before its
-    // first document finishes loading; asked again when a navigation
-    // arrives without it, since the owner's attribute may have changed.
-    let frame_id = match method {
-      "Page.frameAttached" => event.pointer("/params/frameId"),
-      _ => event
-        .pointer("/params/frame")
-        .filter(|frame| frame.get("parentId").is_some() && frame.get("name").is_none())
-        .and_then(|frame| frame.get("id")),
-    };
-    let Some(frame_id) = frame_id.and_then(serde_json::Value::as_str).map(str::to_owned) else {
-      return;
-    };
+    let frame_id = frame_id.to_owned();
     let (transport, session_id, cache) = (Arc::clone(transport), session_id.cloned(), Arc::clone(cache));
     tokio::spawn(async move {
       if let Some(name) = Self::resolve_frame_owner_name(&transport, session_id.as_deref(), &frame_id).await {
@@ -287,17 +274,14 @@ impl CdpPage {
   /// `crPage._updateFileChooserInterception`), saving one RTT per page when
   /// no test uses file pickers.
   fn handle_file_chooser_event(
-    params: &serde_json::Value,
+    event: &FileChooserOpenedEvent,
     file_chooser_manager: &crate::file_chooser::FileChooserManager,
     page_backref: &crate::backend::PageBackref,
   ) {
-    let Ok(payload) = ferridriver_cdp_proto::page::FileChooserOpenedEvent::deserialize(params) else {
+    let Some(backend_node_id) = event.backend_node_id else {
       return;
     };
-    let Some(backend_node_id) = payload.backend_node_id else {
-      return;
-    };
-    let is_multiple = payload.mode == "selectMultiple";
+    let is_multiple = event.mode == FileChooserOpenedMode::Multiple;
 
     // Upgrade the Weak back-reference; the outer Page may not exist yet
     // (listener spawned before `Page::new` populated the backref) or may
@@ -337,16 +321,10 @@ impl CdpPage {
       .transport
       .tap_event_methods(&["Target.targetDestroyed", "Target.detachedFromTarget"], None);
     tokio::spawn(async move {
-      while let Some(event) = rx.recv().await {
-        let Some(params) = event.get("params") else {
-          continue;
-        };
-        let method = event.get("method").and_then(|v| v.as_str()).unwrap_or("");
-        let gone = match ferridriver_cdp_proto::CdpEvent::parse(method, params) {
-          Some(ferridriver_cdp_proto::CdpEvent::TargetDestroyed(ev)) => ev.target_id == *page.target_id,
-          Some(ferridriver_cdp_proto::CdpEvent::DetachedFromTarget(ev)) => {
-            page.session_id.as_deref() == Some(ev.session_id.as_str())
-          },
+      while let Some(message) = rx.recv().await {
+        let gone = match message.event() {
+          Some(CdpEvent::TargetTargetDestroyed(ev)) => ev.target_id == *page.target_id,
+          Some(CdpEvent::TargetDetachedFromTarget(ev)) => page.session_id.as_deref() == Some(ev.session_id.as_str()),
           _ => false,
         };
         if gone {
@@ -365,14 +343,11 @@ impl CdpPage {
     session: Option<&str>,
     frame_id: &str,
   ) -> Option<String> {
-    let owner = transport
-      .send(session, &ferridriver_cdp_proto::dom::GetFrameOwner { frame_id })
-      .await
-      .ok()?;
+    let owner = transport.send(session, &GetFrameOwner { frame_id }).await.ok()?;
     let described = transport
       .send(
         session,
-        &ferridriver_cdp_proto::dom::DescribeNode {
+        &DescribeNode {
           backend_node_id: Some(owner.backend_node_id),
           ..Default::default()
         },
@@ -416,81 +391,29 @@ impl CdpPage {
       scoped_secrets,
     ));
     tokio::spawn(async move {
-      while let Some(event) = rx.recv().await {
-        if let Some(ref expected_sid) = session_id {
-          let event_sid = event.get("sessionId").and_then(|v| v.as_str());
-          if event_sid != Some(&**expected_sid) {
-            continue;
-          }
-        }
-        let method = event.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        let params = event.get("params");
-        match method {
-          "Page.frameNavigated" => {
-            let frame = params.and_then(|p| p.get("frame"));
-            if let Some(loader_id) = frame
-              .filter(|f| f.get("id").and_then(|v| v.as_str()) == Some(&*main_frame))
-              .and_then(|f| f.get("loaderId"))
-              .and_then(|v| v.as_str())
-            {
-              commits.commit_loader(loader_id.to_string());
-            }
+      while let Some(message) = next_of(&mut rx, session_id.as_deref()).await {
+        let Some(event) = message.event() else { continue };
+        match event {
+          CdpEvent::PageFrameNavigated(event) if event.frame.id == *main_frame => {
+            commits.commit_loader(event.frame.loader_id.clone());
           },
-          "Network.requestWillBeSent" => {
-            if let Some(p) = params {
-              tracker.on_request_will_be_sent(p, &network_log, &emitter).await;
-            }
+          CdpEvent::NetworkRequestWillBeSent(event) => {
+            tracker.on_request_will_be_sent(event, &network_log, &emitter).await;
           },
-          "Network.requestWillBeSentExtraInfo" => {
-            if let Some(p) = params {
-              tracker.on_request_extra_info(p).await;
-            }
+          CdpEvent::NetworkRequestWillBeSentExtraInfo(event) => tracker.on_request_extra_info(event).await,
+          CdpEvent::NetworkResponseReceived(event) => tracker.on_response_received(event, &emitter).await,
+          CdpEvent::NetworkResponseReceivedExtraInfo(event) => tracker.on_response_extra_info(event).await,
+          CdpEvent::NetworkLoadingFinished(event) => tracker.on_loading_finished(event, &emitter).await,
+          CdpEvent::NetworkLoadingFailed(event) => tracker.on_loading_failed(event, &emitter).await,
+          CdpEvent::NetworkWebSocketCreated(event) => tracker.on_websocket_created(event, &emitter),
+          CdpEvent::NetworkWebSocketFrameSent(event) => {
+            tracker.on_websocket_frame(&event.request_id, &event.response, WebSocket::emit_frame_sent);
           },
-          "Network.responseReceived" => {
-            if let Some(p) = params {
-              tracker.on_response_received(p, &emitter).await;
-            }
+          CdpEvent::NetworkWebSocketFrameReceived(event) => {
+            tracker.on_websocket_frame(&event.request_id, &event.response, WebSocket::emit_frame_received);
           },
-          "Network.responseReceivedExtraInfo" => {
-            if let Some(p) = params {
-              tracker.on_response_extra_info(p).await;
-            }
-          },
-          "Network.loadingFinished" => {
-            if let Some(p) = params {
-              tracker.on_loading_finished(p, &emitter).await;
-            }
-          },
-          "Network.loadingFailed" => {
-            if let Some(p) = params {
-              tracker.on_loading_failed(p, &emitter).await;
-            }
-          },
-          "Network.webSocketCreated" => {
-            if let Some(p) = params {
-              tracker.on_websocket_created(p, &emitter);
-            }
-          },
-          "Network.webSocketFrameSent" => {
-            if let Some(p) = params {
-              tracker.on_websocket_frame_sent(p);
-            }
-          },
-          "Network.webSocketFrameReceived" => {
-            if let Some(p) = params {
-              tracker.on_websocket_frame_received(p);
-            }
-          },
-          "Network.webSocketFrameError" => {
-            if let Some(p) = params {
-              tracker.on_websocket_error(p);
-            }
-          },
-          "Network.webSocketClosed" => {
-            if let Some(p) = params {
-              tracker.on_websocket_closed(p);
-            }
-          },
+          CdpEvent::NetworkWebSocketFrameError(event) => tracker.on_websocket_error(event),
+          CdpEvent::NetworkWebSocketClosed(event) => tracker.on_websocket_closed(&event.request_id),
           _ => {},
         }
       }
@@ -515,32 +438,17 @@ impl CdpPage {
       session_id.as_deref(),
     );
     tokio::spawn(async move {
-      while let Some(event) = rx.recv().await {
-        if let Some(ref expected_sid) = session_id {
-          let event_sid = event.get("sessionId").and_then(|v| v.as_str());
-          if event_sid != Some(&**expected_sid) {
+      while let Some(message) = next_of(&mut rx, session_id.as_deref()).await {
+        let opened = match message.event() {
+          // Playwright's `crPage._onDialogClosed`: a dialog the browser
+          // closed without us still closes.
+          Some(CdpEvent::PageJavascriptDialogClosed(_)) => {
+            dialog_manager.closed_in_browser();
             continue;
-          }
-        }
-        // Playwright's `crPage._onDialogClosed`: a dialog the browser
-        // closed without us still closes.
-        if event.get("method").and_then(|v| v.as_str()) == Some("Page.javascriptDialogClosed") {
-          dialog_manager.closed_in_browser();
-          continue;
-        }
-        let Some(params) = event.get("params") else {
-          continue;
+          },
+          Some(CdpEvent::PageJavascriptDialogOpening(opened)) => opened,
+          _ => continue,
         };
-        let Ok(payload) = ferridriver_cdp_proto::page::JavascriptDialogOpeningEvent::deserialize(params) else {
-          continue;
-        };
-        let dialog_type_str = if payload.dialog_type.is_empty() {
-          "alert".to_string()
-        } else {
-          payload.dialog_type
-        };
-        let message = payload.message;
-        let default_value = payload.default_prompt;
 
         // Build the responder: a closure that translates the user's
         // accept/dismiss into CDP `Page.handleJavaScriptDialog`. The
@@ -559,7 +467,7 @@ impl CdpPage {
             transport
               .send(
                 session.as_deref(),
-                &ferridriver_cdp_proto::page::HandleJavaScriptDialog {
+                &HandleJavaScriptDialog {
                   accept,
                   prompt_text: prompt_text.as_deref(),
                 },
@@ -573,9 +481,9 @@ impl CdpPage {
           &page_backref,
           &dialog_manager,
           &dialog_log,
-          dialog_type_str,
-          message,
-          default_value,
+          name_of(opened.r#type),
+          opened.message.clone(),
+          opened.default_prompt.clone().unwrap_or_default(),
           responder,
         )
         .await;
@@ -630,26 +538,20 @@ impl CdpPage {
       // `apply_context_options` still fires `setDownloadBehavior` when
       // the `BrowserContextOptions.accept_downloads` field is
       // explicitly set, so opt-in callers keep working.
-      while let Some(event) = rx.recv().await {
+      while let Some(message) = rx.recv().await {
         // `Browser.downloadWillBegin` / `Browser.downloadProgress` fire
         // on the root browser session (no `sessionId`) when
-        // `eventsEnabled: true`. Events with a `sessionId` come from
-        // page targets; those are irrelevant to downloads. Accept
-        // events whose `sessionId` is absent OR matches ours — CDP's
-        // flatten-mode behaviour varies by Chrome version and we want
-        // to cover both.
-        let event_sid = event.get("sessionId").and_then(|v| v.as_str());
-        if let (Some(expected), Some(got)) = (session_id.as_deref(), event_sid)
+        // `eventsEnabled: true`. Accept events whose `sessionId` is absent
+        // OR matches ours — CDP's flatten-mode behaviour varies by Chrome
+        // version and we want to cover both.
+        if let (Some(expected), Some(got)) = (session_id.as_deref(), message.session())
           && got != expected
         {
           continue;
         }
-        let Some(params) = event.get("params") else {
-          continue;
-        };
-        match event.get("method").and_then(|m| m.as_str()) {
-          Some("Browser.downloadWillBegin") => Self::on_download_will_begin(
-            params,
+        match message.event() {
+          Some(CdpEvent::BrowserDownloadWillBegin(event)) => Self::on_download_will_begin(
+            event,
             &transport,
             session_id.as_ref(),
             browser_context_id.as_ref(),
@@ -657,7 +559,9 @@ impl CdpPage {
             &downloads_dir,
             &page_backref,
           ),
-          Some("Browser.downloadProgress") => Self::on_download_progress(params, &download_manager, &downloads_dir),
+          Some(CdpEvent::BrowserDownloadProgress(event)) => {
+            Self::on_download_progress(event, &download_manager, &downloads_dir);
+          },
           _ => {},
         }
       }
@@ -666,7 +570,7 @@ impl CdpPage {
   }
 
   fn on_download_will_begin(
-    params: &serde_json::Value,
+    event: &DownloadWillBeginEvent,
     transport: &Arc<CdpTransport>,
     session_id: Option<&Arc<str>>,
     browser_context_id: Option<&Arc<str>>,
@@ -674,15 +578,7 @@ impl CdpPage {
     downloads_dir: &DownloadsDir,
     page_backref: &crate::backend::PageBackref,
   ) {
-    let Ok(payload) = ferridriver_cdp_proto::browser::DownloadWillBeginEvent::deserialize(params) else {
-      return;
-    };
-    if payload.guid.is_empty() {
-      return;
-    }
-    let guid = payload.guid;
-    let url = payload.url;
-    let suggested = payload.suggested_filename;
+    let guid = event.guid.clone();
 
     // Build the canceler that issues `Browser.cancelDownload`.
     let transport_c = Arc::clone(transport);
@@ -698,7 +594,7 @@ impl CdpPage {
         transport
           .send(
             session.as_deref(),
-            &ferridriver_cdp_proto::browser::CancelDownload {
+            &CancelDownload {
               guid: &guid,
               browser_context_id: ctx.as_deref(),
             },
@@ -713,27 +609,21 @@ impl CdpPage {
       page_backref,
       download_manager,
       guid,
-      url,
-      suggested,
+      event.url.clone(),
+      event.suggested_filename.clone(),
       downloads_dir.path().to_path_buf(),
       canceler,
     );
   }
 
   fn on_download_progress(
-    params: &serde_json::Value,
+    event: &DownloadProgressEvent,
     download_manager: &crate::download::DownloadManager,
     downloads_dir: &DownloadsDir,
   ) {
-    let Ok(payload) = ferridriver_cdp_proto::browser::DownloadProgressEvent::deserialize(params) else {
-      return;
-    };
-    if payload.guid.is_empty() {
-      return;
-    }
-    let guid = payload.guid;
-    match payload.state.as_str() {
-      "completed" => {
+    let guid = event.guid.clone();
+    match event.state {
+      DownloadProgressState::Completed => {
         if let Some(d) = download_manager.take_for_guid(&guid) {
           match downloads_dir.remote.get() {
             None => d.report_finished(None, None),
@@ -750,13 +640,12 @@ impl CdpPage {
           }
         }
       },
-      "canceled" => {
+      DownloadProgressState::Canceled => {
         if let Some(d) = download_manager.take_for_guid(&guid) {
           download_manager.report_canceled(&d, "canceled");
         }
       },
-      // "inProgress" — no-op; we only surface terminal state.
-      _ => {},
+      DownloadProgressState::InProgress | DownloadProgressState::Unknown => {},
     }
   }
 
@@ -780,54 +669,40 @@ impl CdpPage {
     let utility = Arc::clone(&self.utility_contexts);
     let notify = Arc::clone(&self.frame_contexts_notify);
     let target = Arc::clone(&self.target_id);
-    Arc::new(move |raw, method| {
-      if matches!(
-        method,
-        "Runtime.executionContextCreated"
-          | "Runtime.executionContextDestroyed"
-          | "Runtime.executionContextsCleared"
-          | "Runtime.bindingCalled"
-          | "Page.frameDetached"
-      ) && let Ok(event) = serde_json::from_slice(raw)
-      {
-        Self::handle_tracker_event(&event, &contexts, &utility, &notify, &target, &binding_tx);
+    Arc::new(move |message| {
+      if let Some(event) = message.event() {
+        Self::handle_tracker_event(event, &contexts, &utility, &notify, &target, &binding_tx);
       }
     })
   }
 
   pub(super) fn handle_tracker_event(
-    event: &serde_json::Value,
+    event: &CdpEvent,
     frame_contexts: &Arc<std::sync::RwLock<FxHashMap<String, i64>>>,
     utility_contexts: &Arc<std::sync::RwLock<FxHashMap<String, i64>>>,
     contexts_notify: &Arc<tokio::sync::Notify>,
     target_id: &Arc<str>,
     binding_tx: &tokio::sync::mpsc::UnboundedSender<BindingCall>,
   ) {
-    let method = event.get("method").and_then(|m| m.as_str()).unwrap_or("");
-    let Some(params) = event.get("params") else {
-      return;
-    };
-    match ferridriver_cdp_proto::CdpEvent::parse(method, params) {
-      Some(ferridriver_cdp_proto::CdpEvent::ExecutionContextCreated(ev)) => {
-        let ctx_id = ev.context.id;
-        if let Some(aux) = ev.context.aux_data {
-          let frame_id = aux.frame_id.as_deref().unwrap_or("");
-          let is_default = aux.is_default.unwrap_or(false);
-          if is_default && !frame_id.is_empty() {
-            frame_contexts
-              .write()
-              .unwrap_or_else(std::sync::PoisonError::into_inner)
-              .insert(frame_id.to_string(), ctx_id);
-            contexts_notify.notify_waiters();
-          } else if !frame_id.is_empty() && ev.context.name == UTILITY_WORLD {
-            utility_contexts
-              .write()
-              .unwrap_or_else(std::sync::PoisonError::into_inner)
-              .insert(frame_id.to_string(), ctx_id);
-          }
+    match event {
+      CdpEvent::RuntimeExecutionContextCreated(ev) => {
+        let Some((frame_id, is_default)) = context_frame(&ev.context) else {
+          return;
+        };
+        let contexts = match (is_default, ev.context.name == UTILITY_WORLD) {
+          (true, _) => frame_contexts,
+          (false, true) => utility_contexts,
+          (false, false) => return,
+        };
+        contexts
+          .write()
+          .unwrap_or_else(std::sync::PoisonError::into_inner)
+          .insert(frame_id.to_string(), ev.context.id);
+        if is_default {
+          contexts_notify.notify_waiters();
         }
       },
-      Some(ferridriver_cdp_proto::CdpEvent::ExecutionContextDestroyed(ev)) => {
+      CdpEvent::RuntimeExecutionContextDestroyed(ev) => {
         let ctx_id = ev.execution_context_id;
         let mut contexts = frame_contexts
           .write()
@@ -839,7 +714,7 @@ impl CdpPage {
           .unwrap_or_else(std::sync::PoisonError::into_inner)
           .retain(|_, &mut v| v != ctx_id);
       },
-      Some(ferridriver_cdp_proto::CdpEvent::ExecutionContextsCleared) => {
+      CdpEvent::RuntimeExecutionContextsCleared => {
         frame_contexts
           .write()
           .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -849,13 +724,13 @@ impl CdpPage {
           .unwrap_or_else(std::sync::PoisonError::into_inner)
           .clear();
       },
-      Some(ferridriver_cdp_proto::CdpEvent::BindingCalled(_)) => {
+      CdpEvent::RuntimeBindingCalled(called) => {
         let contexts = frame_contexts.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(call) = Self::parse_binding_called(params, &contexts, target_id) {
+        if let Some(call) = Self::parse_binding_called(called, &contexts, target_id) {
           let _ = binding_tx.send(call);
         }
       },
-      Some(ferridriver_cdp_proto::CdpEvent::FrameDetached(ev)) => {
+      CdpEvent::PageFrameDetached(ev) => {
         frame_contexts
           .write()
           .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -870,12 +745,10 @@ impl CdpPage {
   }
 }
 
-/// Extract CDP `Runtime.StackTrace` `callFrames` (including optional async
-/// `parent` traces, capped at 64 frames) into [`crate::console_message::ConsoleStackFrame`]s.
 /// What a worker's session reports besides its replies.
 pub(super) enum WorkerOutput {
   Console(crate::console_message::ConsoleCall),
-  Exception(serde_json::Value),
+  Exception(Box<ExceptionDetails>),
 }
 
 /// Hand what `worker` logs and throws to `deliver`, in order, until it
@@ -891,9 +764,7 @@ where
     transport.tap_event_methods(&["Runtime.consoleAPICalled", "Runtime.exceptionThrown"], Some(&session));
   let (transport, worker) = (Arc::clone(transport), worker.clone());
   tokio::spawn(async move {
-    let enabled = transport
-      .send(Some(&session), &ferridriver_cdp_proto::runtime::Enable {})
-      .await;
+    let enabled = transport.send(Some(&session), &Enable {}).await;
     if let Err(error) = enabled {
       tracing::debug!("worker console: {error}");
       return;
@@ -904,111 +775,51 @@ where
         event = output.recv() => event,
         () = worker.closed() => None,
       };
-      let Some(event) = event else { break };
-      if event.get("sessionId").and_then(serde_json::Value::as_str) != Some(&*session) {
+      let Some(message) = event else { break };
+      if message.session() != Some(&*session) {
         continue;
       }
-      let Some(params) = event.get("params") else { continue };
-      if event.get("method").and_then(serde_json::Value::as_str) == Some("Runtime.exceptionThrown") {
-        deliver(worker.clone(), WorkerOutput::Exception(params.clone())).await;
-      } else if let Some(call) = console_call(params, Some(&session)) {
-        deliver(worker.clone(), WorkerOutput::Console(call)).await;
+      match message.event() {
+        Some(CdpEvent::RuntimeExceptionThrown(thrown)) => {
+          deliver(
+            worker.clone(),
+            WorkerOutput::Exception(Box::new(thrown.exception_details.clone())),
+          )
+          .await;
+        },
+        Some(CdpEvent::RuntimeConsoleAPICalled(call)) => {
+          deliver(
+            worker.clone(),
+            WorkerOutput::Console(console_call(call, Some(&session))),
+          )
+          .await;
+        },
+        _ => {},
       }
     }
   });
 }
 
-/// Read a `Runtime.consoleAPICalled` made in `session_id`.
-fn console_call(
-  params: &serde_json::Value,
-  session_id: Option<&Arc<str>>,
-) -> Option<crate::console_message::ConsoleCall> {
-  let payload = ferridriver_cdp_proto::runtime::ConsoleApiCalledEvent::deserialize(params).ok()?;
-  let args = payload
+/// Read a `Runtime.consoleAPICalled` made in `session`.
+fn console_call(event: &ConsoleAPICalledEvent, session: Option<&Arc<str>>) -> crate::console_message::ConsoleCall {
+  let args = event
     .args
     .iter()
     .map(|arg| crate::console_message::ConsoleArg {
-      backing: cdp_remote_object_to_backing(arg, session_id.cloned()),
-      is_node: arg.get("subtype").and_then(|v| v.as_str()) == Some("node"),
-      preview: crate::backend::remote_value::preview_object(arg),
+      backing: remote::backing(arg, session),
+      is_node: remote::is_node(arg),
+      preview: remote::preview(arg),
     })
     .collect();
-  Some(crate::console_message::ConsoleCall {
-    kind: if payload.kind.is_empty() {
-      "log".to_string()
-    } else {
-      payload.kind
+  crate::console_message::ConsoleCall {
+    kind: match event.r#type {
+      ConsoleAPICalledType::Unknown => "log".to_string(),
+      kind => name_of(kind),
     },
     explicit_text: None,
     args,
-    location: cdp_stack_trace_to_location(payload.stack_trace.as_ref()),
-    stack_trace: parse_cdp_stack_frames(payload.stack_trace.as_ref()),
-    timestamp: f64_to_u64_saturating(payload.timestamp),
-  })
-}
-
-fn parse_cdp_stack_frames(stack: Option<&serde_json::Value>) -> Vec<crate::console_message::ConsoleStackFrame> {
-  const MAX_FRAMES: usize = 64;
-  let mut frames = Vec::new();
-  let mut current = stack;
-  while let Some(trace) = current {
-    if let Some(call_frames) = trace.get("callFrames").and_then(serde_json::Value::as_array) {
-      for frame in call_frames {
-        if frames.len() >= MAX_FRAMES {
-          return frames;
-        }
-        frames.push(crate::console_message::ConsoleStackFrame {
-          function_name: frame
-            .get("functionName")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-          url: frame
-            .get("url")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-          line_number: frame
-            .get("lineNumber")
-            .and_then(serde_json::Value::as_u64)
-            .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
-          column_number: frame
-            .get("columnNumber")
-            .and_then(serde_json::Value::as_u64)
-            .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
-        });
-      }
-    }
-    current = trace.get("parent");
-  }
-  frames
-}
-
-#[cfg(test)]
-mod stack_frame_tests {
-  use super::parse_cdp_stack_frames;
-
-  #[test]
-  fn parses_call_frames_and_async_parent_stack() {
-    let payload = serde_json::json!({
-      "callFrames": [
-        { "functionName": "inner", "url": "https://example.test/a.js", "lineNumber": 10, "columnNumber": 2 },
-        { "functionName": "", "url": "https://example.test/a.js", "lineNumber": 25, "columnNumber": 0 }
-      ],
-      "parent": {
-        "callFrames": [
-          { "functionName": "onClick", "url": "https://example.test/ui.js", "lineNumber": 7, "columnNumber": 4 }
-        ]
-      }
-    });
-    let frames = parse_cdp_stack_frames(Some(&payload));
-    assert_eq!(frames.len(), 3);
-    assert_eq!(frames[0].function_name, "inner");
-    assert_eq!(frames[0].url, "https://example.test/a.js");
-    assert_eq!(frames[0].line_number, 10);
-    assert_eq!(frames[0].column_number, 2);
-    assert_eq!(frames[2].function_name, "onClick");
-    assert_eq!(frames[2].line_number, 7);
-    assert_eq!(parse_cdp_stack_frames(None), []);
+    location: remote::location(event.stack_trace.as_ref()),
+    stack_trace: remote::stack_frames(event.stack_trace.as_ref()),
+    timestamp: f64_to_u64_saturating(event.timestamp),
   }
 }

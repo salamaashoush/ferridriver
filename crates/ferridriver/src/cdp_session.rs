@@ -18,10 +18,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use ferridriver_cdp_proto::{CdpEvent, Command};
 use rustc_hash::FxHashMap;
 
 use crate::abort::AbortSignal;
-use crate::backend::cdp::transport::CdpTransport;
+use crate::backend::cdp::transport::{CdpMessage, CdpTransport};
 use crate::error::{FerriError, Result};
 
 /// Per-command options for [`CdpSession::send_with_options`].
@@ -41,6 +42,9 @@ pub type CdpEventCallback = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 
 /// Callback invoked for every protocol event on the session with `(method, params)`.
 pub type CdpWildcardCallback = Arc<dyn Fn(String, serde_json::Value) + Send + Sync>;
+
+/// Callback handed every event ferridriver has a type for.
+type TypedCallback = Arc<dyn Fn(&CdpEvent) + Send + Sync>;
 
 /// Callback invoked once when the session closes (via `detach()` or transport/target close).
 pub type CdpCloseCallback = Arc<dyn Fn() + Send + Sync>;
@@ -72,6 +76,8 @@ struct ListenerRegistry {
   /// Listeners for every event (Playwright's `'event'` wildcard —
   /// invoked lazily with `(method, params)`).
   wildcard: Vec<WildcardListener>,
+  /// Listeners for events by their type.
+  typed: Vec<(CdpListenerId, TypedCallback)>,
   /// Listeners for session close (Playwright's `'close'`).
   close: Vec<CloseListener>,
 }
@@ -184,6 +190,51 @@ impl CdpSession {
     self.send_with_options(method, params, CdpSendOptions::default()).await
   }
 
+  /// Send a command of [`crate::cdp`] and read its answer by type.
+  ///
+  /// ```no_run
+  /// # async fn hold(session: ferridriver::cdp_session::CdpSession) -> ferridriver::Result<()> {
+  /// use ferridriver::cdp::runtime::Evaluate;
+  /// let answer = session
+  ///   .execute(&Evaluate { expression: "1 + 1", ..Evaluate::default() })
+  ///   .await?;
+  /// assert_eq!(answer.result.value, Some(2.into()));
+  /// # Ok(())
+  /// # }
+  /// ```
+  ///
+  /// # Errors
+  ///
+  /// Those of [`Self::send_with_options`].
+  pub async fn execute<C: Command>(&self, command: &C) -> Result<C::Response> {
+    self.execute_with_options(command, CdpSendOptions::default()).await
+  }
+
+  /// [`Self::execute`] with a timeout and a cancellation signal of its own.
+  ///
+  /// # Errors
+  ///
+  /// Those of [`Self::send_with_options`].
+  pub async fn execute_with_options<C: Command>(&self, command: &C, options: CdpSendOptions) -> Result<C::Response> {
+    let answer = self.inner.transport.send(Some(&self.inner.session_id), command);
+    self.race(C::METHOD, options, answer).await
+  }
+
+  async fn race<T>(
+    &self,
+    method: &str,
+    options: CdpSendOptions,
+    answer: impl std::future::Future<Output = Result<T>>,
+  ) -> Result<T> {
+    if self.inner.detached.load(Ordering::SeqCst) {
+      return Err(FerriError::target_closed(Some(
+        "Session already detached. Most likely the page has been closed.".to_string(),
+      )));
+    }
+    let signal = options.signal.or_else(crate::abort::current);
+    race_cdp_send(method, options.timeout, signal, answer).await
+  }
+
   /// Send a raw protocol command on this session with optional per-command
   /// timeout and cancellation signal. Playwright:
   /// `cdpSession.send(method, params?, options?: { timeout?: number; signal?: AbortSignal })`.
@@ -198,17 +249,11 @@ impl CdpSession {
     params: serde_json::Value,
     options: CdpSendOptions,
   ) -> Result<serde_json::Value> {
-    if self.inner.detached.load(Ordering::SeqCst) {
-      return Err(FerriError::target_closed(Some(
-        "Session already detached. Most likely the page has been closed.".to_string(),
-      )));
-    }
-    let signal = options.signal.or_else(crate::abort::current);
-    let fut = self
+    let answer = self
       .inner
       .transport
-      .send_command(Some(&self.inner.session_id), method, &params);
-    race_cdp_send(method, options.timeout, signal, fut).await
+      .send_raw(Some(&self.inner.session_id), method, &params);
+    self.race(method, options, answer).await
   }
 
   /// Detach the session. Playwright: `cdpSession.detach()` —
@@ -240,7 +285,7 @@ impl CdpSession {
         None,
         &ferridriver_cdp_proto::target::DetachFromTarget {
           session_id: Some(&self.inner.session_id),
-          target_id: None,
+          ..Default::default()
         },
       )
       .await;
@@ -259,6 +304,21 @@ impl CdpSession {
   /// One-shot variant of [`Self::on`].
   pub fn once(&self, method: &str, callback: CdpEventCallback) -> CdpListenerId {
     self.register_method(method, callback, true)
+  }
+
+  /// Have `callback` see every event of this session that [`crate::cdp`] has
+  /// a type for.
+  pub fn listen(&self, callback: impl Fn(&CdpEvent) + Send + Sync + 'static) -> CdpListenerId {
+    let id = self.inner.next_listener_id.fetch_add(1, Ordering::Relaxed);
+    self
+      .inner
+      .listeners
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .typed
+      .push((id, Arc::new(callback)));
+    self.ensure_pump();
+    id
   }
 
   /// Register a lazy wildcard listener for EVERY protocol event on this
@@ -337,6 +397,7 @@ impl CdpSession {
     if registry.wildcard.is_empty() {
       self.inner.has_wildcard.store(false, Ordering::Release);
     }
+    registry.typed.retain(|(typed, _)| *typed != id);
     registry.close.retain(|l| l.id != id);
     for listeners in registry.by_method.values_mut() {
       listeners.retain(|l| l.id != id);
@@ -445,11 +506,11 @@ impl CdpSession {
           detached = detached_rx.recv() => {
             if let Some(event) = detached {
               let Some(inner) = inner.upgrade() else { break };
-              let sid = event
-                .get("params")
-                .and_then(|p| p.get("sessionId"))
-                .and_then(serde_json::Value::as_str);
-              if sid == Some(inner.session_id.as_ref()) || sid == Some(inner.event_session_id.as_ref()) {
+              let gone = match event.event() {
+                Some(CdpEvent::TargetDetachedFromTarget(event)) => Some(event.session_id.as_str()),
+                _ => None,
+              };
+              if gone == Some(&*inner.session_id) || gone == Some(&*inner.event_session_id) {
                 while let Ok(ev) = rx.try_recv() {
                   dispatch(&inner, &ev);
                 }
@@ -498,15 +559,13 @@ fn emit_close(inner: &SessionInner) {
 /// Hand one session event to the listeners registered for it: method
 /// listeners get `params`, wildcard listeners lazily get `(method, params)`
 /// only when at least one wildcard subscriber is active.
-fn dispatch(inner: &SessionInner, event: &serde_json::Value) {
+fn dispatch(inner: &SessionInner, message: &CdpMessage) {
   if inner.detached.load(Ordering::Acquire) {
     return;
   }
-  let Some(method) = event.get("method").and_then(serde_json::Value::as_str) else {
-    return;
-  };
+  let method = message.method();
   let has_wildcard = inner.has_wildcard.load(Ordering::Acquire);
-  let (method_cbs, wildcard_cbs) = {
+  let (typed, method_cbs, wildcard_cbs) = {
     let mut registry = inner
       .listeners
       .lock()
@@ -531,12 +590,24 @@ fn dispatch(inner: &SessionInner, event: &serde_json::Value) {
     } else {
       Vec::new()
     };
-    (method_cbs, wildcard_cbs)
+    let typed: Vec<TypedCallback> = registry
+      .typed
+      .iter()
+      .map(|(_, callback)| Arc::clone(callback))
+      .collect();
+    (typed, method_cbs, wildcard_cbs)
   };
+  if !typed.is_empty()
+    && let Some(event) = message.event()
+  {
+    for callback in typed {
+      callback(event);
+    }
+  }
   if method_cbs.is_empty() && wildcard_cbs.is_empty() {
     return;
   }
-  let params = event.get("params").cloned().unwrap_or(serde_json::Value::Null);
+  let params: serde_json::Value = serde_json::from_str(message.params()).unwrap_or_default();
   let method_count = method_cbs.len();
   let wildcard_count = wildcard_cbs.len();
   if method_count == 1 && wildcard_count == 0 {

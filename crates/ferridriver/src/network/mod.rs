@@ -33,7 +33,6 @@ pub use headers::{
 };
 pub(crate) use response::ResponseState;
 pub use response::{Response, ResponseInit};
-pub(crate) use websocket::websocket_frame_payload;
 pub use websocket::{WebSocket, WebSocketEvent, WebSocketPayload};
 
 /// Header map. Lower-case-keyed combined view (matches Playwright's

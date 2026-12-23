@@ -37,10 +37,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use ferridriver_cdp_proto::browser::{Behavior, ResetPermissions, SetDownloadBehavior};
+use ferridriver_cdp_proto::emulation::SetDeviceMetricsOverride;
+use ferridriver_cdp_proto::input::DispatchMouseType;
+use ferridriver_cdp_proto::network::ClearBrowserCache;
+use ferridriver_cdp_proto::page::{
+  AddScriptToEvaluateOnNewDocumentResponse, HandleJavaScriptDialog, Navigate, ResetNavigationHistory,
+  SetLifecycleEventsEnabled,
+};
+use ferridriver_cdp_proto::runtime::Evaluate;
+use ferridriver_cdp_proto::storage::{ClearCookies, ClearDataForOrigin};
+use ferridriver_cdp_proto::{EmptyResponse, inspector, network, page, runtime};
 use futures::FutureExt;
 use rustc_hash::FxHashMap;
-use serde_json::json;
 
+use super::settings::{self, Media};
+use super::transport::Prepared;
 use super::{AttachedTargets, CdpBrowser, CdpTransport};
 use crate::error::{FerriError, Result};
 
@@ -65,9 +77,9 @@ pub(super) struct KeptPage {
   pub(super) target: String,
   pub(super) session: String,
   /// `Emulation.setDeviceMetricsOverride` params already applied on `session`, if any.
-  pub(super) applied_metrics: Option<serde_json::Value>,
+  pub(super) applied_metrics: Option<SetDeviceMetricsOverride>,
   /// `Emulation.setEmulatedMedia` params already applied on `session`.
-  pub(super) applied_media: serde_json::Value,
+  pub(super) applied_media: Media,
   /// True when `engine.min.js` is registered directly on `session` (from its
   /// initial `enable_domains` bootstrap) rather than on a separate `EngineSession`.
   pub(super) engine_on_session: bool,
@@ -80,8 +92,8 @@ pub(super) struct KeptPage {
 struct ActivePage {
   target: String,
   session: String,
-  applied_metrics: Option<serde_json::Value>,
-  applied_media: serde_json::Value,
+  applied_metrics: Option<SetDeviceMetricsOverride>,
+  applied_media: Media,
   engine_on_session: bool,
   engine_source: String,
   multi_target: bool,
@@ -118,7 +130,7 @@ pub(super) struct Spares {
   proxied: std::sync::Mutex<rustc_hash::FxHashSet<String>>,
   /// Most recent default viewport metrics params requested by `new_page`,
   /// pre-applied during recycle so adopting the kept page needs 0 RTTs.
-  default_metrics: std::sync::Mutex<Option<serde_json::Value>>,
+  default_metrics: std::sync::Mutex<Option<SetDeviceMetricsOverride>>,
   /// Number of background retirement tasks currently emptying a context.
   in_flight: AtomicUsize,
   /// Wakes callers of [`Self::take_context_or_wait`] when a background
@@ -194,13 +206,13 @@ impl Spares {
 
   /// Remember the viewport metrics used by `new_page` so recycled pages
   /// can pre-apply it during background teardown.
-  pub(super) fn record_default_metrics(&self, metrics: Option<&serde_json::Value>) {
+  pub(super) fn record_default_metrics(&self, metrics: Option<&SetDeviceMetricsOverride>) {
     if let Some(m) = metrics {
       *lock(&self.default_metrics) = Some(m.clone());
     }
   }
 
-  fn default_metrics(&self) -> Option<serde_json::Value> {
+  fn default_metrics(&self) -> Option<SetDeviceMetricsOverride> {
     lock(&self.default_metrics).clone()
   }
 
@@ -219,8 +231,8 @@ impl Spares {
     context: &str,
     target: &str,
     session: &str,
-    applied_metrics: Option<serde_json::Value>,
-    applied_media: serde_json::Value,
+    applied_metrics: Option<SetDeviceMetricsOverride>,
+    applied_media: Media,
     engine_on_session: bool,
     engine_source: String,
   ) {
@@ -389,7 +401,7 @@ impl CdpBrowser {
       .await?;
       go_blank_on(self.transport.as_ref(), &new_session, true).boxed().await?;
       let applied_metrics = self.spares.default_metrics();
-      let applied_media = super::default_emulated_media_params();
+      let applied_media = Media::default();
       clear_and_prepare_on(
         self.transport.as_ref(),
         browser_context_id,
@@ -429,11 +441,7 @@ impl CdpBrowser {
         .await?;
       self
         .transport
-        .send_command_raw(
-          Some(&page.session),
-          "Page.resetNavigationHistory",
-          super::EMPTY_PARAMS_RAW,
-        )
+        .send(Some(&page.session), &ResetNavigationHistory {})
         .await?;
       page.engine_source = engine.to_string();
     }
@@ -580,7 +588,7 @@ async fn empty_context_on(
     .await?;
   go_blank_on(transport.as_ref(), &session, true).boxed().await?;
   let applied_metrics = spares.default_metrics();
-  let applied_media = super::default_emulated_media_params();
+  let applied_media = Media::default();
   let network_dirty = known_network_dirty.unwrap_or(true) || cookies_dirty;
   clear_and_prepare_on(
     transport.as_ref(),
@@ -620,18 +628,7 @@ fn spawn_pointer_reset(transport: &Arc<CdpTransport>, session: &str) {
     let _ = transport
       .send(
         Some(&pointer_session),
-        &ferridriver_cdp_proto::input::DispatchMouseEvent {
-          event_type: ferridriver_cdp_proto::input::MouseEventType::Moved,
-          x: -1.0,
-          y: -1.0,
-          modifiers: None,
-          button: None,
-          buttons: None,
-          click_count: None,
-          delta_x: None,
-          delta_y: None,
-          pointer_type: None,
-        },
+        &super::page_input::mouse_event(DispatchMouseType::Moved, -1.0, -1.0),
       )
       .await;
   });
@@ -644,12 +641,12 @@ async fn keep_one_page_on(
   browser_context_id: &str,
 ) -> Result<Option<String>> {
   let targets = transport
-    .send(None, &ferridriver_cdp_proto::target::GetTargets {})
+    .send(None, &ferridriver_cdp_proto::target::GetTargets::default())
     .await?;
   let mut pages: Vec<String> = targets
     .target_infos
     .into_iter()
-    .filter(|info| info.browser_context_id.as_deref() == Some(browser_context_id) && info.target_type == "page")
+    .filter(|info| info.browser_context_id.as_deref() == Some(browser_context_id) && info.r#type == "page")
     .map(|info| info.target_id)
     .collect();
   if pages.is_empty() {
@@ -696,7 +693,7 @@ async fn replace_session_on(
   let attached = if let Some(session) = previous {
     let detach_cmd = ferridriver_cdp_proto::target::DetachFromTarget {
       session_id: Some(&session),
-      target_id: None,
+      ..Default::default()
     };
     let (_, attached) = tokio::try_join!(transport.send(None, &detach_cmd), transport.send(None, &attach_cmd),)?;
     transport.unregister_session(&session);
@@ -749,21 +746,17 @@ async fn engine_registered_on(
       .await?;
     let session = attached.session_id;
     // A registration only takes effect on a session with `Page` enabled.
-    transport
-      .send_command_raw(Some(&session), "Page.enable", super::EMPTY_PARAMS_RAW)
-      .await?;
+    transport.send(Some(&session), &page::Enable::default()).await?;
     session
   };
-  let [main, utility] = super::engine_registrations_raw(engine, false);
-  let (in_main, in_utility) = tokio::try_join!(
-    transport.send_command_raw(Some(&session), "Page.addScriptToEvaluateOnNewDocument", &main),
-    transport.send_command_raw(Some(&session), "Page.addScriptToEvaluateOnNewDocument", &utility),
-  )?;
-  let scripts = [in_main, in_utility]
-    .iter()
-    .filter_map(|registered| registered.get("identifier").and_then(serde_json::Value::as_str))
-    .map(str::to_string)
-    .collect();
+  let prepared = super::prepared_engine(engine, false);
+  let registered = futures::future::try_join_all(
+    prepared
+      .iter()
+      .map(|script| transport.send_prepared::<AddScriptToEvaluateOnNewDocumentResponse>(Some(&session), script)),
+  )
+  .await?;
+  let scripts = registered.into_iter().map(|script| script.identifier).collect();
   engines.insert(
     target.to_string(),
     EngineSession {
@@ -785,12 +778,11 @@ async fn go_blank_on(transport: &CdpTransport, session: &str, enable_page: bool)
   // reaches a session with `Page` enabled.
   let mut dialogs = transport.tap_event_methods(&["Page.javascriptDialogOpening"], on_page);
   if enable_page {
-    transport.send(on_page, &ferridriver_cdp_proto::page::Enable {}).await?;
+    transport.send(on_page, &page::Enable::default()).await?;
   }
-  let blank = ferridriver_cdp_proto::page::Navigate {
+  let blank = Navigate {
     url: "about:blank",
-    referrer: None,
-    frame_id: None,
+    ..Navigate::default()
   };
   let go = transport.send(on_page, &blank);
   tokio::pin!(go);
@@ -801,7 +793,7 @@ async fn go_blank_on(transport: &CdpTransport, session: &str, enable_page: bool)
         transport
           .send(
             on_page,
-            &ferridriver_cdp_proto::page::HandleJavaScriptDialog {
+            &HandleJavaScriptDialog {
               accept: true,
               prompt_text: None,
             },
@@ -825,98 +817,57 @@ struct ClearPlan<'a> {
   permissions_dirty: bool,
 }
 
-fn push_cmd<'a>(
-  cmds: &mut Vec<futures::future::BoxFuture<'a, Result<()>>>,
-  transport: &'a CdpTransport,
-  session: Option<&'a str>,
-  method: &'static str,
-  params: serde_json::Value,
-) {
-  cmds.push(Box::pin(async move {
-    transport.send_command(session, method, &params).await.map(|_| ())
-  }));
+/// A command, and the session it goes to: `None` for the browser itself.
+type Clear<'a> = (Option<&'a str>, Prepared);
+
+/// Send them all in one batch and await every answer.
+async fn send_all(transport: &CdpTransport, commands: &[Clear<'_>]) -> Result<()> {
+  futures::future::try_join_all(
+    commands
+      .iter()
+      .map(|(session, command)| transport.send_prepared::<EmptyResponse>(*session, command)),
+  )
+  .await
+  .map(|_| ())
 }
 
-fn push_raw_cmd<'a>(
-  cmds: &mut Vec<futures::future::BoxFuture<'a, Result<()>>>,
-  transport: &'a CdpTransport,
-  session: Option<&'a str>,
-  method: &'static str,
-  raw_params: &'static str,
-) {
-  cmds.push(Box::pin(async move {
-    transport
-      .send_command_raw(session, method, raw_params)
-      .await
-      .map(|_| ())
-  }));
-}
-
-fn push_clears<'a>(
-  cmds: &mut Vec<futures::future::BoxFuture<'a, Result<()>>>,
-  transport: &'a CdpTransport,
-  browser_context_id: &str,
-  session: &'a str,
-  plan: &ClearPlan<'a>,
-) {
+fn clears<'a>(browser_context_id: &str, session: &'a str, plan: &ClearPlan<'_>) -> Vec<Clear<'a>> {
+  let browser_context_id = Some(browser_context_id);
   let on_page = Some(session);
-  if plan.network_dirty {
-    push_cmd(
-      cmds,
-      transport,
-      None,
-      "Storage.clearCookies",
-      json!({ "browserContextId": browser_context_id }),
-    );
-    push_raw_cmd(
-      cmds,
-      transport,
+  let mut clears = vec![
+    (on_page, Prepared::new(&ResetNavigationHistory {})),
+    (
       on_page,
-      "Network.clearBrowserCache",
-      super::EMPTY_PARAMS_RAW,
-    );
+      Prepared::new(&Evaluate {
+        expression: "window.name = ''; undefined",
+        ..Evaluate::default()
+      }),
+    ),
+  ];
+  if plan.network_dirty {
+    clears.push((None, Prepared::new(&ClearCookies { browser_context_id })));
+    clears.push((on_page, Prepared::new(&ClearBrowserCache {})));
   }
   if plan.permissions_dirty {
-    push_cmd(
-      cmds,
-      transport,
-      None,
-      "Browser.resetPermissions",
-      json!({ "browserContextId": browser_context_id }),
-    );
+    clears.push((None, Prepared::new(&ResetPermissions { browser_context_id })));
   }
   if plan.download_touched {
-    push_cmd(
-      cmds,
-      transport,
-      None,
-      "Browser.setDownloadBehavior",
-      json!({ "behavior": "default", "browserContextId": browser_context_id }),
-    );
+    let downloads = SetDownloadBehavior {
+      behavior: Behavior::Default,
+      browser_context_id,
+      download_path: None,
+      events_enabled: None,
+    };
+    clears.push((None, Prepared::new(&downloads)));
   }
-  push_raw_cmd(
-    cmds,
-    transport,
-    on_page,
-    "Page.resetNavigationHistory",
-    super::EMPTY_PARAMS_RAW,
-  );
-  push_raw_cmd(
-    cmds,
-    transport,
-    on_page,
-    "Runtime.evaluate",
-    r#"{"expression":"window.name = ''; undefined"}"#,
-  );
-  for origin in plan.origins {
-    push_cmd(
-      cmds,
-      transport,
-      on_page,
-      "Storage.clearDataForOrigin",
-      json!({ "origin": origin, "storageTypes": "all" }),
-    );
-  }
+  clears.extend(plan.origins.iter().map(|origin| {
+    let clear = ClearDataForOrigin {
+      origin,
+      storage_types: "all",
+    };
+    (on_page, Prepared::new(&clear))
+  }));
+  clears
 }
 
 /// Minimal pipelined clear batch for a clean kept session whose domains and
@@ -927,22 +878,7 @@ async fn clear_kept_session_on(
   session: &str,
   plan: ClearPlan<'_>,
 ) -> Result<()> {
-  if !plan.network_dirty && !plan.permissions_dirty && !plan.download_touched && plan.origins.is_empty() {
-    let on_page = Some(session);
-    tokio::try_join!(
-      transport.send_command_raw(on_page, "Page.resetNavigationHistory", super::EMPTY_PARAMS_RAW),
-      transport.send_command_raw(
-        on_page,
-        "Runtime.evaluate",
-        r#"{"expression":"window.name = ''; undefined"}"#,
-      ),
-    )?;
-    return Ok(());
-  }
-  let mut cmds = Vec::with_capacity(6 + plan.origins.len());
-  push_clears(&mut cmds, transport, browser_context_id, session, &plan);
-  futures::future::try_join_all(cmds).await?;
-  Ok(())
+  send_all(transport, &clears(browser_context_id, session, &plan)).await
 }
 
 /// Clear what outlives a session AND pre-enable the fresh session's domains
@@ -953,58 +889,21 @@ async fn clear_and_prepare_on(
   browser_context_id: &str,
   session: &str,
   plan: ClearPlan<'_>,
-  default_metrics: Option<&serde_json::Value>,
+  default_metrics: Option<&SetDeviceMetricsOverride>,
 ) -> Result<()> {
-  let on_page = Some(session);
-  let mut cmds = Vec::with_capacity(15 + plan.origins.len());
-  // Pre-enable domains on the fresh session in the same batch.
-  push_raw_cmd(&mut cmds, transport, on_page, "Runtime.enable", super::EMPTY_PARAMS_RAW);
-  push_raw_cmd(&mut cmds, transport, on_page, "Network.enable", super::EMPTY_PARAMS_RAW);
-  push_raw_cmd(
-    &mut cmds,
-    transport,
-    on_page,
-    "Page.setLifecycleEventsEnabled",
-    super::ENABLED_TRUE_RAW,
-  );
-  push_raw_cmd(
-    &mut cmds,
-    transport,
-    on_page,
-    "Target.setAutoAttach",
-    super::AUTOATTACH_PARAMS_RAW,
-  );
-  push_raw_cmd(
-    &mut cmds,
-    transport,
-    on_page,
-    "Emulation.setFocusEmulationEnabled",
-    super::ENABLED_TRUE_RAW,
-  );
-  push_raw_cmd(
-    &mut cmds,
-    transport,
-    on_page,
-    "Inspector.enable",
-    super::EMPTY_PARAMS_RAW,
-  );
-  push_raw_cmd(
-    &mut cmds,
-    transport,
-    on_page,
-    "Emulation.setEmulatedMedia",
-    super::default_emulated_media_raw(),
-  );
-  if let Some(metrics) = default_metrics {
-    push_cmd(
-      &mut cmds,
-      transport,
-      on_page,
-      "Emulation.setDeviceMetricsOverride",
-      metrics.clone(),
-    );
-  }
-  push_clears(&mut cmds, transport, browser_context_id, session, &plan);
-  futures::future::try_join_all(cmds).await?;
-  Ok(())
+  let mut commands: Vec<Clear<'_>> = [
+    Prepared::new(&runtime::Enable {}),
+    Prepared::new(&network::Enable::default()),
+    Prepared::new(&SetLifecycleEventsEnabled { enabled: true }),
+    Prepared::new(&settings::AUTO_ATTACH),
+    Prepared::new(&settings::FOCUSED),
+    Prepared::new(&inspector::Enable {}),
+    Prepared::new(&Media::default().command()),
+  ]
+  .into_iter()
+  .chain(default_metrics.map(Prepared::new))
+  .map(|command| (Some(session), command))
+  .collect();
+  commands.extend(clears(browser_context_id, session, &plan));
+  send_all(transport, &commands).await
 }

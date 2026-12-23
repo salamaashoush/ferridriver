@@ -30,7 +30,7 @@ mock = ["dep:ferrimock"]
 tokio = { workspace = true }
 pin-project-lite = "0.2"
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 futures = { workspace = true }
 regex = { workspace = true }
 async-trait = { workspace = true }

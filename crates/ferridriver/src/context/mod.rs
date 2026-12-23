@@ -1760,7 +1760,7 @@ mod tests {
 mod bindings;
 mod events;
 mod popups;
-mod storage;
+pub(crate) mod storage;
 
 pub(crate) use popups::spawn_popup_pump;
 use popups::{PageRegistries, effective_viewport, start_video_recording};

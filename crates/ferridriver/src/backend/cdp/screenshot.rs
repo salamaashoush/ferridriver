@@ -1,10 +1,15 @@
 use base64::Engine as _;
-use serde_json::Value;
+use ferridriver_cdp_proto::page::CaptureScreenshot;
+use ferridriver_cdp_proto::runtime::Evaluate;
 
 use super::transport::CdpTransport;
 use crate::error::{FerriError, Result};
 
-pub(super) async fn capture(transport: &CdpTransport, session_id: Option<&str>, params: Value) -> Result<Vec<u8>> {
+pub(super) async fn capture(
+  transport: &CdpTransport,
+  session_id: Option<&str>,
+  shot: &CaptureScreenshot,
+) -> Result<Vec<u8>> {
   // Layout metrics can be valid before Chromium has a captureable surface.
   // Synchronize with rendering so the first capture cannot sample that gap.
   // The gap closes with the document's first frame, so only the first
@@ -14,14 +19,12 @@ pub(super) async fn capture(transport: &CdpTransport, session_id: Option<&str>, 
   let rendered = transport
     .send(
       session_id,
-      &ferridriver_cdp_proto::runtime::Evaluate {
+      &Evaluate {
         expression: "(() => { const k = Symbol.for('ferridriver.painted'); if (globalThis[k]) return undefined; \
                      return new Promise(resolve => requestAnimationFrame(() => { globalThis[k] = true; resolve(undefined); })); })()",
-        context_id: None,
         return_by_value: Some(true),
         await_promise: Some(true),
-        user_gesture: None,
-        silent: None,
+        ..Evaluate::default()
       },
     )
     .await?;
@@ -33,14 +36,8 @@ pub(super) async fn capture(transport: &CdpTransport, session_id: Option<&str>, 
     };
     return Err(FerriError::backend(msg));
   }
-  let result = transport
-    .send_command(session_id, "Page.captureScreenshot", &params)
-    .await?;
-  let data = result
-    .get("data")
-    .and_then(Value::as_str)
-    .ok_or_else(|| FerriError::backend("No screenshot data"))?;
+  let captured = transport.send(session_id, shot).await?;
   base64::engine::general_purpose::STANDARD
-    .decode(data)
+    .decode(captured.data)
     .map_err(|error| FerriError::Backend(format!("Decode screenshot: {error}")))
 }

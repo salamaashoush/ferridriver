@@ -593,19 +593,6 @@ pub(crate) async fn probe<T: DeserializeOwned>(
   }
 }
 
-/// The exception a `Runtime.callFunctionOn` reply carries, if any.
-pub(crate) fn probe_exception(reply: &Value) -> Option<String> {
-  let details = reply.get("exceptionDetails")?;
-  Some(
-    details
-      .pointer("/exception/description")
-      .or_else(|| details.get("text"))
-      .and_then(Value::as_str)
-      .unwrap_or("unknown exception")
-      .to_owned(),
-  )
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;

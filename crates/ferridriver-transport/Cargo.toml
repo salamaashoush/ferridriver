@@ -21,6 +21,7 @@ ferridriver-bidi-proto = { workspace = true }
 ferridriver-driver = { workspace = true }
 ferridriver-error = { workspace = true }
 ferridriver-juggler-proto = { workspace = true }
+ferridriver-types = { workspace = true }
 ferridriver-webkit-proto = { workspace = true }
 futures = { workspace = true }
 memchr = "2"

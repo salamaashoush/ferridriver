@@ -1,41 +1,36 @@
 //! `CdpElement` handle operations (DOM resolution, click, box model, files).
 
+use ferridriver_cdp_proto::dom::{
+  DescribeNode, GetBoxModel, RequestNode, ResolveNode, ScrollIntoViewIfNeeded, SetFileInputFiles,
+};
+use ferridriver_cdp_proto::input::{DispatchMouseType, InsertText};
+use ferridriver_cdp_proto::page::CreateIsolatedWorld;
+
+use super::page_input::{click_events, mouse_event};
 use super::*;
 
 impl CdpElement {
   pub(crate) fn session_id(&self) -> Option<Arc<str>> {
     self.session_id.clone()
   }
-  async fn cmd(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
-    self
-      .transport
-      .send_command(self.session_id.as_deref(), method, &params)
-      .await
+  async fn send<C: ferridriver_cdp_proto::Command>(&self, command: &C) -> Result<C::Response> {
+    self.transport.send(self.session_id.as_deref(), command).await
   }
 
   async fn resolve_node_id_from_object(&self, object_id: &str) -> Result<i64> {
-    let node_result = self
-      .cmd("DOM.requestNode", serde_json::json!({"objectId": object_id}))
-      .await?;
-    let node_id = node_result
-      .get("nodeId")
-      .and_then(serde_json::Value::as_i64)
-      .ok_or_else(|| FerriError::protocol("DOM.requestNode", "Could not resolve element nodeId"))?;
-    if node_id == 0 {
-      return Err(FerriError::protocol("DOM.requestNode", "Element not found"));
+    match self.send(&RequestNode { object_id }).await?.node_id {
+      0 => Err(FerriError::protocol("DOM.requestNode", "Element not found")),
+      node_id => Ok(node_id),
     }
-    Ok(node_id)
   }
 
-  async fn resolve_object_id_from_node(&self, node_id: i64) -> Result<Arc<str>> {
-    let resolved = self
-      .cmd("DOM.resolveNode", serde_json::json!({"nodeId": node_id}))
-      .await?;
-    resolved
-      .get("object")
-      .and_then(|o| o.get("objectId"))
-      .and_then(|v| v.as_str())
-      .map(Arc::from)
+  /// The object a node is, where `resolve` says to.
+  async fn resolve(&self, resolve: &ResolveNode<'_>) -> Result<String> {
+    self
+      .send(resolve)
+      .await?
+      .object
+      .object_id
       .ok_or_else(|| FerriError::protocol("DOM.resolveNode", "Cannot resolve element"))
   }
 
@@ -69,7 +64,13 @@ impl CdpElement {
     let Some(node_id) = node_id else {
       return Err(FerriError::backend("Element handle has neither nodeId nor objectId"));
     };
-    let object_id = self.resolve_object_id_from_node(node_id).await?;
+    let object_id = self
+      .resolve(&ResolveNode {
+        node_id: Some(node_id),
+        ..ResolveNode::default()
+      })
+      .await?;
+    let object_id: Arc<str> = Arc::from(object_id);
     let mut handles = self.handles.lock().await;
     handles.object_id = Some(Arc::clone(&object_id));
     Ok(object_id)
@@ -94,23 +95,14 @@ impl CdpElement {
   /// Get element center coordinates for clicking.
   async fn get_center(&self) -> Result<(f64, f64)> {
     let node_id = self.node_id().await?;
-    let result = self
-      .cmd("DOM.getBoxModel", serde_json::json!({"nodeId": node_id}))
-      .await?;
-    let content = result
-      .get("model")
-      .and_then(|m| m.get("content"))
-      .and_then(|c| c.as_array())
-      .ok_or_else(|| FerriError::protocol("DOM.getBoxModel", "No box model"))?;
-
-    if content.len() < 8 {
+    let model = GetBoxModel {
+      node_id: Some(node_id),
+      ..GetBoxModel::default()
+    };
+    let model = self.send(&model).await?.model;
+    let [x1, y1, _, _, x3, y3, ..] = model.content[..] else {
       return Err(FerriError::protocol("DOM.getBoxModel", "Invalid box model"));
-    }
-    let x1 = content[0].as_f64().unwrap_or(0.0);
-    let y1 = content[1].as_f64().unwrap_or(0.0);
-    let x3 = content[4].as_f64().unwrap_or(0.0);
-    let y3 = content[5].as_f64().unwrap_or(0.0);
-
+    };
     Ok((f64::midpoint(x1, x3), f64::midpoint(y1, y3)))
   }
 
@@ -121,25 +113,21 @@ impl CdpElement {
   /// throws.
   pub async fn call_js_fn_value(&self, function: &str) -> Result<Option<serde_json::Value>> {
     let object_id = self.object_id().await?;
-    let result = self
-      .cmd(
-        "Runtime.callFunctionOn",
-        serde_json::json!({
-            "objectId": &*object_id,
-            "functionDeclaration": function,
-            "returnByValue": true,
-            // Allow `function` to be an async function or return a
-            // Promise — CDP awaits the resolution before returning so
-            // callers don't have to wrap the page-side helper in a
-            // synthetic synchronous shell. Synchronous returns pay no
-            // extra RTT; Chrome short-circuits when the result is not
-            // a Promise.
-            "awaitPromise": true,
-        }),
-      )
-      .await?;
-    thrown_in_page(&result)?;
-    Ok(result.get("result").and_then(|r| r.get("value")).cloned())
+    self.call_on(&object_id, function).await
+  }
+
+  /// Call `function` on an object of this session and await the promise it
+  /// may answer with. One that answers at once costs nothing for it.
+  async fn call_on(&self, object_id: &str, function: &str) -> Result<Option<serde_json::Value>> {
+    let call = CallFunctionOn {
+      object_id: Some(object_id),
+      function_declaration: function,
+      return_by_value: Some(true),
+      await_promise: Some(true),
+      ..CallFunctionOn::default()
+    };
+    let answer = self.send(&call).await?;
+    remote::value_of(answer.result, answer.exception_details.as_deref())
   }
 
   /// [`Self::call_js_fn_value`] in the frame's utility world, where the
@@ -169,91 +157,66 @@ impl CdpElement {
     {
       return self.call_adopted(&adopted, function).await;
     }
-    let root = self
-      .cmd(
-        "Runtime.callFunctionOn",
-        serde_json::json!({
-          "objectId": &*object_id,
-          "functionDeclaration": "function() { return (this.ownerDocument || this).documentElement; }",
-        }),
-      )
-      .await?;
-    thrown_in_page(&root)?;
+    let root = CallFunctionOn {
+      object_id: Some(&object_id),
+      function_declaration: "function() { return (this.ownerDocument || this).documentElement; }",
+      ..CallFunctionOn::default()
+    };
+    let root = self.send(&root).await?;
+    remote::thrown_in_page(root.exception_details.as_deref())?;
     let root = root
-      .pointer("/result/objectId")
-      .and_then(serde_json::Value::as_str)
+      .result
+      .object_id
       .ok_or_else(|| FerriError::target_closed(Some("the element has no document".into())))?;
-    let frame = self
-      .cmd("DOM.describeNode", serde_json::json!({ "objectId": root }))
-      .await?;
-    let frame_id = frame
-      .pointer("/node/frameId")
-      .and_then(serde_json::Value::as_str)
-      .ok_or_else(|| FerriError::protocol("DOM.describeNode", "the document has no frame"))?
-      .to_string();
-    let world = self
-      .cmd(
-        "Page.createIsolatedWorld",
-        serde_json::json!({ "frameId": frame_id, "worldName": UTILITY_WORLD, "grantUniveralAccess": true }),
-      )
-      .await?;
-    let context = world["executionContextId"]
-      .as_i64()
-      .ok_or_else(|| FerriError::protocol("Page.createIsolatedWorld", "missing execution context"))?;
+    let frame_id = self
+      .describe(&root)
+      .await?
+      .frame_id
+      .ok_or_else(|| FerriError::protocol("DOM.describeNode", "the document has no frame"))?;
+    let world = CreateIsolatedWorld {
+      frame_id: &frame_id,
+      world_name: Some(UTILITY_WORLD),
+      grant_univeral_access: Some(true),
+      content_security_policy: None,
+    };
+    let context = self.send(&world).await?.execution_context_id;
     let adopted = self.adopt_into(&object_id, context).await?;
     self.call_adopted(&adopted, function).await
   }
 
+  async fn describe(&self, object_id: &str) -> Result<ferridriver_cdp_proto::dom::Node> {
+    let describe = DescribeNode {
+      object_id: Some(object_id),
+      ..DescribeNode::default()
+    };
+    Ok(self.send(&describe).await?.node)
+  }
+
   /// This element's handle in the world of `context`.
   async fn adopt_into(&self, object_id: &str, context: i64) -> Result<String> {
-    let node = self
-      .cmd("DOM.describeNode", serde_json::json!({ "objectId": object_id }))
-      .await?;
-    let backend_node = node
-      .pointer("/node/backendNodeId")
-      .and_then(serde_json::Value::as_i64)
-      .ok_or_else(|| FerriError::protocol("DOM.describeNode", "missing backendNodeId"))?;
-    let adopted = self
-      .cmd(
-        "DOM.resolveNode",
-        serde_json::json!({ "backendNodeId": backend_node, "executionContextId": context }),
-      )
-      .await?;
-    adopted
-      .pointer("/object/objectId")
-      .and_then(serde_json::Value::as_str)
-      .map(str::to_string)
-      .ok_or_else(|| FerriError::protocol("DOM.resolveNode", "the element is not in the utility world"))
+    let node = self.describe(object_id).await?;
+    self
+      .resolve(&ResolveNode {
+        backend_node_id: Some(node.backend_node_id),
+        execution_context_id: Some(context),
+        ..ResolveNode::default()
+      })
+      .await
   }
 
   /// Call `function` on an adopted handle and release it asynchronously so
   /// callers never block on a trailing `Runtime.releaseObject` round trip.
   async fn call_adopted(&self, adopted: &str, function: &str) -> Result<Option<serde_json::Value>> {
-    let result = self
-      .cmd(
-        "Runtime.callFunctionOn",
-        serde_json::json!({
-          "objectId": adopted,
-          "functionDeclaration": function,
-          "returnByValue": true,
-          "awaitPromise": true,
-        }),
-      )
-      .await;
+    let result = self.call_on(adopted, function).await;
     let transport = Arc::clone(&self.transport);
     let session = self.session_id.clone();
     let adopted_id = adopted.to_string();
     tokio::spawn(async move {
       let _ = transport
-        .send(
-          session.as_deref(),
-          &ferridriver_cdp_proto::runtime::ReleaseObject { object_id: &adopted_id },
-        )
+        .send(session.as_deref(), &ReleaseObject { object_id: &adopted_id })
         .await;
     });
-    let result = result?;
-    thrown_in_page(&result)?;
-    Ok(result.get("result").and_then(|r| r.get("value")).cloned())
+    result
   }
 
   /// # Errors
@@ -293,18 +256,7 @@ impl CdpElement {
       if x == 0.0 && y == 0.0 {
         return self.call_js_fn("function() { this.click(); }").await;
       }
-      self
-        .cmd(
-          "Input.dispatchMouseEvent",
-          serde_json::json!({"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1}),
-        )
-        .await?;
-      self
-        .cmd(
-          "Input.dispatchMouseEvent",
-          serde_json::json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1}),
-        )
-        .await?;
+      self.press_and_release(x, y, 1).await?;
       Ok(())
     } else {
       self.call_js_fn("function() { this.click(); }").await
@@ -329,38 +281,21 @@ impl CdpElement {
           .call_js_fn("function() { this.dispatchEvent(new MouseEvent('dblclick', {bubbles:true})); }")
           .await;
       }
-      // First click (clickCount=1) fires 'click'
-      self
-        .cmd(
-          "Input.dispatchMouseEvent",
-          serde_json::json!({"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1}),
-        )
-        .await?;
-      self
-        .cmd(
-          "Input.dispatchMouseEvent",
-          serde_json::json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1}),
-        )
-        .await?;
-      // Second click (clickCount=2) fires 'dblclick'
-      self
-        .cmd(
-          "Input.dispatchMouseEvent",
-          serde_json::json!({"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 2}),
-        )
-        .await?;
-      self
-        .cmd(
-          "Input.dispatchMouseEvent",
-          serde_json::json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 2}),
-        )
-        .await?;
+      self.press_and_release(x, y, 2).await?;
       Ok(())
     } else {
       self
         .call_js_fn("function() { this.dispatchEvent(new MouseEvent('dblclick', {bubbles:true})); }")
         .await
     }
+  }
+
+  /// Click `times` in a row, each press and release after the last.
+  async fn press_and_release(&self, x: f64, y: f64, times: u32) -> Result<()> {
+    for event in (1..=times).flat_map(|count| click_events(x, y, 0, MouseButton::Left, count)) {
+      self.send(&event).await?;
+    }
+    Ok(())
   }
 
   /// # Errors
@@ -371,12 +306,7 @@ impl CdpElement {
   pub async fn hover(&self) -> Result<()> {
     self.scroll_into_view().await?;
     let (x, y) = self.get_center().await?;
-    self
-      .cmd(
-        "Input.dispatchMouseEvent",
-        serde_json::json!({"type": "mouseMoved", "x": x, "y": y}),
-      )
-      .await?;
+    self.send(&mouse_event(DispatchMouseType::Moved, x, y)).await?;
     Ok(())
   }
 
@@ -394,12 +324,13 @@ impl CdpElement {
   /// outlives its time budget. Also fails when the element cannot be resolved.
   pub async fn set_input_files(&self, paths: &[String]) -> Result<()> {
     let object_id = self.object_id().await?;
-    self
-      .cmd(
-        "DOM.setFileInputFiles",
-        serde_json::json!({"files": paths, "objectId": &*object_id}),
-      )
-      .await?;
+    let set = SetFileInputFiles {
+      files: paths,
+      object_id: Some(&object_id),
+      node_id: None,
+      backend_node_id: None,
+    };
+    self.send(&set).await?;
     Ok(())
   }
 
@@ -409,7 +340,7 @@ impl CdpElement {
   /// its time budget. Also fails when clicking the element to focus it fails.
   pub async fn type_str(&self, text: &str) -> Result<()> {
     self.click().await?;
-    self.cmd("Input.insertText", serde_json::json!({"text": text})).await?;
+    self.send(&InsertText { text }).await?;
     Ok(())
   }
 
@@ -419,16 +350,13 @@ impl CdpElement {
   /// outlives its time budget. Also fails when the element cannot be resolved.
   pub async fn call_js_fn(&self, function: &str) -> Result<()> {
     let object_id = self.object_id().await?;
-    let result = self
-      .cmd(
-        "Runtime.callFunctionOn",
-        serde_json::json!({
-            "objectId": &*object_id,
-            "functionDeclaration": function,
-        }),
-      )
-      .await?;
-    thrown_in_page(&result)
+    let call = CallFunctionOn {
+      object_id: Some(&object_id),
+      function_declaration: function,
+      ..CallFunctionOn::default()
+    };
+    let answer = self.send(&call).await?;
+    remote::thrown_in_page(answer.exception_details.as_deref())
   }
 
   /// # Errors
@@ -445,12 +373,11 @@ impl CdpElement {
     // the Runtime `objectId` (already resolved by the page-side
     // selector engine) bypasses the DOM-agent state entirely.
     let object_id = self.object_id().await?;
-    self
-      .cmd(
-        "DOM.scrollIntoViewIfNeeded",
-        serde_json::json!({"objectId": &*object_id}),
-      )
-      .await?;
+    let scroll = ScrollIntoViewIfNeeded {
+      object_id: Some(&object_id),
+      ..ScrollIntoViewIfNeeded::default()
+    };
+    self.send(&scroll).await?;
     Ok(())
   }
 }

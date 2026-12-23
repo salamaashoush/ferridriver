@@ -563,8 +563,15 @@ impl ContextRef {
   }
 }
 
+/// The site a cookie is kept for: its name, or the object Chromium has for
+/// it since 129.
+pub(crate) fn partition_site(key: &serde_json::Value) -> Option<String> {
+  let site = key.get("topLevelSite").unwrap_or(key).as_str()?;
+  (!site.is_empty()).then(|| site.to_string())
+}
+
 /// Parse cookies from a serialized `StorageState` JSON object.
-fn parse_storage_cookies(state: &serde_json::Value) -> Vec<CookieData> {
+pub(crate) fn parse_storage_cookies(state: &serde_json::Value) -> Vec<CookieData> {
   let Some(cookies) = state.get("cookies").and_then(|v| v.as_array()) else {
     return Vec::new();
   };
@@ -583,9 +590,7 @@ fn parse_storage_cookies(state: &serde_json::Value) -> Vec<CookieData> {
         .and_then(|v| v.as_str())
         .and_then(|v| v.parse::<crate::backend::SameSite>().ok()),
       url: None,
-      partition_key: c
-        .get("partitionKey")
-        .and_then(ferridriver_cdp_proto::network::parse_cdp_partition_key),
+      partition_key: c.get("partitionKey").and_then(partition_site),
     })
     .collect()
 }

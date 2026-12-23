@@ -5,19 +5,6 @@ use std::sync::Arc;
 
 use crate::error::{FerriError, Result};
 
-/// Shared empty JSON object `{}` for CDP commands that take no params.
-///
-/// CDP `send_command` / `build_command` borrow their params
-/// (`&serde_json::Value`), so every no-param call serializes this single
-/// static by reference instead of allocating and cloning a fresh `Map`.
-/// The hot per-page-enable batch (`Page.enable` / `Runtime.enable` /
-/// `Network.enable` / `DOM.enable`, fired on every new target) previously
-/// paid five `Map::clone()`s per page; it now borrows this static. Built
-/// once via `LazyLock`.
-#[cfg(test)]
-pub(crate) static EMPTY_PARAMS: std::sync::LazyLock<serde_json::Value> =
-  std::sync::LazyLock::new(|| serde_json::Value::Object(serde_json::Map::new()));
-
 /// When an operation given `timeout_ms` gives up. `0` is Playwright's no
 /// timeout, so its deadline is a year off: never, for a navigation, and
 /// inside the range tokio's timer accepts.
@@ -30,13 +17,6 @@ pub(crate) fn deadline_for(timeout_ms: u64) -> tokio::time::Instant {
     std::time::Duration::from_millis(timeout_ms).min(NEVER)
   };
   tokio::time::Instant::now() + wait
-}
-
-/// Owned empty JSON object `{}` for the few cold paths that build `params`
-/// as an owned value (e.g. the cookie-context branch that conditionally
-/// produces a populated map). Hot/no-param paths borrow [`EMPTY_PARAMS`].
-pub(crate) fn empty_params() -> serde_json::Value {
-  serde_json::Value::Object(serde_json::Map::new())
 }
 
 /// Event delivery prefers the newest live wrapper, while retaining weak

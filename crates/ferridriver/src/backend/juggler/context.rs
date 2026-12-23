@@ -192,7 +192,7 @@ impl JugglerContext {
       settings.push(Box::pin(async move {
         let command = SetIgnoreHTTPSErrors {
           browser_context_id: id,
-          ignore_httpserrors: Some(ignore),
+          ignore_https_errors: Some(ignore),
         };
         self.set(&command).await
       }));

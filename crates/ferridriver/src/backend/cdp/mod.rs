@@ -25,9 +25,11 @@ pub mod pipe;
 mod private_world;
 pub(crate) mod recording;
 mod recycle;
+mod remote;
 pub use recycle::RetireHints;
 mod renderer;
 mod screenshot;
+mod settings;
 pub mod transport;
 pub mod ws;
 
@@ -50,12 +52,19 @@ use crate::network::{
   self, BodyFn, HeaderEntry, Headers, RawHeadersFn, RemoteAddr, Request as NetworkRequest, RequestInit, RequestSizes,
   RequestTiming, Response, ResponseInit, SecurityDetails, WebSocket,
 };
+use ferridriver_cdp_proto::emulation::SetDeviceMetricsOverride;
+use ferridriver_cdp_proto::input::{DispatchKeyEvent, DispatchKeyType, DragData, MouseButton};
+use ferridriver_cdp_proto::network::EmulateNetworkConditions;
+use ferridriver_cdp_proto::page::{
+  AddScriptToEvaluateOnNewDocument, AddScriptToEvaluateOnNewDocumentResponse, GetFrameTree,
+};
+use ferridriver_cdp_proto::runtime::{CallFunctionOn, Evaluate, ReleaseObject};
 use ferridriver_types::keyboard::KeyStroke;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
-use transport::CdpTransport;
+use transport::{CdpMessage, CdpTransport, Prepared};
 
 pub(crate) const LC_COMMIT: u8 = 0b001;
 pub(crate) const LC_DOMCONTENTLOADED: u8 = 0b010;
@@ -137,24 +146,14 @@ impl CdpWorker {
       .global_object_id
       .get_or_try_init(|| async {
         let expression = crate::worker::worker_bootstrap_expression();
-        let response = self
-          .transport
-          .send_command(
-            Some(&self.session_id),
-            "Runtime.evaluate",
-            &serde_json::json!({
-              "expression": expression,
-              "returnByValue": false,
-            }),
-          )
-          .await?;
-        if let Some(exception) = response.get("exceptionDetails") {
-          return Err(FerriError::evaluation(cdp_get_exception_message(exception)));
-        }
-        response
-          .pointer("/result/objectId")
-          .and_then(serde_json::Value::as_str)
-          .map(str::to_string)
+        let evaluate = Evaluate {
+          expression: &expression,
+          return_by_value: Some(false),
+          ..Evaluate::default()
+        };
+        let answer = self.transport.send(Some(&self.session_id), &evaluate).await?;
+        remote::outcome(answer.result, answer.exception_details.as_deref())?
+          .object_id
           .ok_or_else(|| FerriError::protocol("Runtime.evaluate", "worker global has no objectId"))
       })
       .await?;
@@ -171,20 +170,13 @@ impl CdpWorker {
   ) -> Result<crate::js_handle::EvaluateResult> {
     let global_id = self.ensure_global_object().await?;
     let normalized = crate::js_handle::normalize_evaluation_expression(fn_source, is_function);
-    let serialized_args = serde_json::to_string(args)?;
-
-    let mut call_args = Vec::with_capacity(5 + handles.len());
-    call_args.push(serde_json::json!({ "value": is_function }));
-    call_args.push(serde_json::json!({ "value": return_by_value }));
-    call_args.push(serde_json::json!({ "value": normalized }));
-    call_args.push(serde_json::json!({ "value": args.len() }));
-    call_args.push(serde_json::json!({ "value": serialized_args }));
+    let mut arguments = remote::utility_arguments(is_function, return_by_value, &normalized, args)?;
     for handle in handles {
       match handle {
         crate::protocol::HandleId::Cdp { object_id, session_id }
           if session_id.as_deref() == Some(&*self.session_id) =>
         {
-          call_args.push(serde_json::json!({ "objectId": object_id }));
+          arguments.push(remote::by_id(object_id));
         },
         _ => {
           return Err(FerriError::invalid_argument(
@@ -195,33 +187,17 @@ impl CdpWorker {
       }
     }
 
-    let response = self
-      .transport
-      .send_command(
-        Some(&self.session_id),
-        "Runtime.callFunctionOn",
-        &serde_json::json!({
-          "objectId": global_id,
-          "functionDeclaration": crate::worker::WORKER_UTILITY_EVAL_WRAPPER,
-          "arguments": call_args,
-          "awaitPromise": true,
-          "returnByValue": return_by_value,
-        }),
-      )
-      .await?;
-    if let Some(exception) = response.get("exceptionDetails") {
-      return Err(FerriError::evaluation(cdp_get_exception_message(exception)));
-    }
-    let result_obj = response.get("result").cloned().unwrap_or(serde_json::Value::Null);
-    if return_by_value {
-      let raw = result_obj.get("value").cloned().unwrap_or(serde_json::Value::Null);
-      Ok(crate::js_handle::EvaluateResult::Value(
-        crate::worker::decode_evaluation(raw)?,
-      ))
-    } else {
-      let backing = cdp_remote_object_to_backing(&result_obj, Some(Arc::clone(&self.session_id)));
-      Ok(crate::js_handle::EvaluateResult::Handle(backing, false))
-    }
+    let call = CallFunctionOn {
+      object_id: Some(global_id),
+      function_declaration: crate::worker::WORKER_UTILITY_EVAL_WRAPPER,
+      arguments: Some(&arguments),
+      await_promise: Some(true),
+      return_by_value: Some(return_by_value),
+      ..CallFunctionOn::default()
+    };
+    let answer = self.transport.send(Some(&self.session_id), &call).await?;
+    let result = remote::outcome(answer.result, answer.exception_details.as_deref())?;
+    remote::evaluated(result, return_by_value, Some(&self.session_id))
   }
 
   async fn release_handle_impl(&self, remote: &crate::js_handle::HandleRemote) -> Result<()> {
@@ -230,11 +206,7 @@ impl CdpWorker {
     };
     match self
       .transport
-      .send_command(
-        Some(&self.session_id),
-        "Runtime.releaseObject",
-        &serde_json::json!({ "objectId": &**object_id }),
-      )
+      .send(Some(&self.session_id), &ReleaseObject { object_id })
       .await
     {
       Ok(_) => Ok(()),
@@ -382,9 +354,7 @@ impl Drop for AttachTasks {
 
 pub(crate) use browser::DevToolsTracingHandle;
 use browser::{
-  AUTOATTACH_PARAMS_RAW, AttachedTargets, CreateLedger, EMPTY_PARAMS_RAW, ENABLED_TRUE_RAW, FRONT_TAB_ATTEMPTS,
-  FRONT_TAB_DRAWN, default_emulated_media_params, default_emulated_media_raw, glob_to_cdp_url_pattern,
-  metrics_params_for, window_insets,
+  AttachedTargets, CreateLedger, FRONT_TAB_ATTEMPTS, FRONT_TAB_DRAWN, glob_to_cdp_url_pattern, window_insets,
 };
 use network_tracker::{NetworkTracker, PendingWebMcpInvocation, cookie_from_cdp, cookie_to_cdp};
 
@@ -403,230 +373,15 @@ pub(super) fn map_cdp_unsupported(error: FerriError, reason: &str) -> FerriError
 
 // ---- CdpPage ------------------------------------------------------------
 
-/// Recursively collect frame info from a CDP frame tree node.
-/// Convert a CDP `Runtime.RemoteObject` JSON payload into a
-/// [`crate::js_handle::JSHandleBacking`]. Remote-backed handles come
-/// from objects with `objectId`; value-backed handles come from inline
-/// primitives. Mirrors Playwright's
-/// `crProtocolHelper.ts::createHandle(context, arg)` behaviour.
-fn cdp_remote_object_to_backing(
-  arg: &serde_json::Value,
-  session_id: Option<Arc<str>>,
-) -> crate::js_handle::JSHandleBacking {
-  if let Some(obj_id) = arg.get("objectId").and_then(|v| v.as_str()) {
-    return crate::js_handle::JSHandleBacking::Remote(crate::js_handle::HandleRemote::Cdp {
-      object_id: Arc::from(obj_id),
-      session_id,
-    });
-  }
-  let special = arg.get("unserializableValue").and_then(|v| v.as_str());
-  if let Some(special) = special.and_then(super::remote_value::unserializable) {
-    return crate::js_handle::JSHandleBacking::Value(special);
-  }
-  let value = arg.get("value").cloned().unwrap_or(serde_json::Value::Null);
-  let ty = arg.get("type").and_then(|v| v.as_str()).unwrap_or("");
-  let serialized = if value.is_null() {
-    if ty == "undefined" {
-      crate::protocol::SerializedValue::Special(crate::protocol::SpecialValue::Undefined)
-    } else {
-      crate::protocol::SerializedValue::Special(crate::protocol::SpecialValue::Null)
-    }
-  } else {
-    let mut ctx = crate::protocol::SerializationContext::default();
-    crate::protocol::SerializedValue::from_json(&value, &mut ctx)
-  };
-  crate::js_handle::JSHandleBacking::Value(serialized)
-}
-
-/// Convert a CDP `Runtime.StackTrace` JSON payload into a
-/// [`crate::console_message::ConsoleMessageLocation`] from its first
-/// call frame. Mirrors Playwright's
-/// `crProtocolHelper.ts::toConsoleMessageLocation` byte-for-byte.
-fn cdp_stack_trace_to_location(stack: Option<&serde_json::Value>) -> crate::console_message::ConsoleMessageLocation {
-  let Some(stack) = stack else {
-    return crate::console_message::ConsoleMessageLocation::default();
-  };
-  let Some(frames) = stack.get("callFrames").and_then(|v| v.as_array()) else {
-    return crate::console_message::ConsoleMessageLocation::default();
-  };
-  let Some(frame) = frames.first() else {
-    return crate::console_message::ConsoleMessageLocation::default();
-  };
-  crate::console_message::ConsoleMessageLocation {
-    url: frame.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-    line_number: frame
-      .get("lineNumber")
-      .and_then(serde_json::Value::as_u64)
-      .map_or(0, u64_to_u32_saturating),
-    column_number: frame
-      .get("columnNumber")
-      .and_then(serde_json::Value::as_u64)
-      .map_or(0, u64_to_u32_saturating),
-  }
-}
-
-use super::common::{UTILITY_EVAL_WRAPPER, f64_to_u64_saturating, split_error_message, u64_to_u32_saturating};
-
-/// A `Runtime.callFunctionOn` whose function threw answers without a
-/// protocol error: the throw is in `exceptionDetails`, and a caller that
-/// does not look reports success for a call that failed.
-fn thrown_in_page(result: &serde_json::Value) -> Result<()> {
-  match result.get("exceptionDetails") {
-    Some(exception) => Err(FerriError::Backend(cdp_get_exception_message(exception))),
-    None => Ok(()),
-  }
-}
-
-/// Convert a CDP `Runtime.ExceptionDetails` JSON payload into a
-/// [`crate::web_error::ErrorDetails`]. Mirrors Playwright's
-/// `server/chromium/crProtocolHelper.ts::{getExceptionMessage, exceptionToError}`
-/// byte-for-byte (see `/tmp/playwright/packages/playwright-core/src/server/chromium/crProtocolHelper.ts:28-100`):
-///
-/// 1. Build the combined message:
-///    - If `exception.description` is set, use it (carries the full
-///      `Error: message\n    at foo (bar.js:3:5)` form the engine
-///      produces).
-///    - Else if `exception.value` is set, stringify it.
-///    - Else fall back to `exceptionDetails.text` and synthesise stack
-///      frames by appending `\n    at <func> (<url>:<line>:<col>)` for
-///      each `stackTrace.callFrames` entry.
-/// 2. Split at the first line starting with `    at`. Everything before
-///    is `{ name, message }` (parsed via `splitErrorMessage`'s `': '`
-///    separator); everything from that line onward is `stack`.
-/// 3. If the exception's remote-object preview exposes a `name`
-///    property, override the parsed name with its value
-///    (e.g. custom `Error` subclasses).
-fn cdp_exception_to_error_details(exception_details: &serde_json::Value) -> crate::web_error::ErrorDetails {
-  let message_with_stack = cdp_get_exception_message(exception_details);
-  let lines: Vec<&str> = message_with_stack.split('\n').collect();
-  let first_stack_idx = lines.iter().position(|l| l.starts_with("    at"));
-  let (message_with_name, stack) = match first_stack_idx {
-    Some(idx) => (lines[..idx].join("\n"), message_with_stack.clone()),
-    None => (message_with_stack.clone(), String::new()),
-  };
-  let (parsed_name, parsed_message) = split_error_message(&message_with_name);
-  let name_override = exception_details
-    .get("exception")
-    .and_then(|e| e.get("preview"))
-    .and_then(|p| p.get("properties"))
-    .and_then(|v| v.as_array())
-    .and_then(|props| {
-      props
-        .iter()
-        .find(|p| p.get("name").and_then(|n| n.as_str()) == Some("name"))
-    })
-    .and_then(|p| {
-      p.get("value")
-        .and_then(|v| v.as_str())
-        .map(std::string::ToString::to_string)
-    });
-  let name = name_override.unwrap_or(parsed_name);
-  crate::web_error::ErrorDetails {
-    name,
-    message: parsed_message,
-    stack,
-  }
-}
-
-/// Source location for a CDP `Runtime.ExceptionDetails`. Mirrors
-/// `crProtocolHelper.ts::stackTraceToLocation`: take the top
-/// `stackTrace.callFrames` entry, falling back to `{ "", 0, 0 }`.
-fn cdp_exception_to_location(exception_details: &serde_json::Value) -> crate::console_message::ConsoleMessageLocation {
-  let frame = exception_details
-    .get("stackTrace")
-    .and_then(|s| s.get("callFrames"))
-    .and_then(|f| f.as_array())
-    .and_then(|frames| frames.first());
-  match frame {
-    Some(frame) => crate::console_message::ConsoleMessageLocation {
-      url: frame.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-      line_number: u32::try_from(frame.get("lineNumber").and_then(serde_json::Value::as_u64).unwrap_or(0))
-        .unwrap_or(u32::MAX),
-      column_number: u32::try_from(
-        frame
-          .get("columnNumber")
-          .and_then(serde_json::Value::as_u64)
-          .unwrap_or(0),
-      )
-      .unwrap_or(u32::MAX),
-    },
-    None => crate::console_message::ConsoleMessageLocation::default(),
-  }
-}
-
-/// Build the combined `description + stack` message for a CDP
-/// `Runtime.ExceptionDetails` payload. Mirrors
-/// `crProtocolHelper.ts::getExceptionMessage` byte-for-byte.
-fn cdp_get_exception_message(exception_details: &serde_json::Value) -> String {
-  use std::fmt::Write as _;
-  if let Some(exception) = exception_details.get("exception") {
-    if let Some(description) = exception.get("description").and_then(|v| v.as_str()) {
-      return description.to_string();
-    }
-    if let Some(value) = exception.get("value") {
-      return value_to_plain_string(value);
-    }
-  }
-  let mut message = exception_details
-    .get("text")
-    .and_then(|v| v.as_str())
-    .unwrap_or("")
-    .to_string();
-  if let Some(stack_trace) = exception_details.get("stackTrace")
-    && let Some(frames) = stack_trace.get("callFrames").and_then(|v| v.as_array())
-  {
-    for frame in frames {
-      let url = frame.get("url").and_then(|v| v.as_str()).unwrap_or("");
-      let line = frame.get("lineNumber").and_then(serde_json::Value::as_u64).unwrap_or(0);
-      let column = frame
-        .get("columnNumber")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-      let function_name = frame.get("functionName").and_then(|v| v.as_str()).unwrap_or("");
-      let function_name = if function_name.is_empty() {
-        "<anonymous>"
-      } else {
-        function_name
-      };
-      // Write directly into the buffer to avoid an extra allocation;
-      // writes into a String are infallible.
-      let _ = write!(message, "\n    at {function_name} ({url}:{line}:{column})");
-    }
-  }
-  message
-}
-
-/// JS `String(value)` equivalent for the handful of JSON-representable
-/// remote-object `value` shapes that appear in `Runtime.ExceptionDetails.exception.value`.
-fn value_to_plain_string(value: &serde_json::Value) -> String {
-  match value {
-    serde_json::Value::Null => "null".to_string(),
-    serde_json::Value::Bool(b) => b.to_string(),
-    serde_json::Value::Number(n) => n.to_string(),
-    serde_json::Value::String(s) => s.clone(),
-    other => other.to_string(),
-  }
-}
+use super::common::{UTILITY_EVAL_WRAPPER, f64_to_u64_saturating};
 
 /// One context option's label and the command that applies it.
 type ContextOptionCommand<'a> = (&'static str, futures::future::BoxFuture<'a, Result<()>>);
 
-fn collect_frames(node: &serde_json::Value, out: &mut Vec<super::FrameInfo>) {
-  if let Some(frame) = node.get("frame") {
-    out.push(super::FrameInfo {
-      frame_id: frame.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-      parent_frame_id: frame
-        .get("parentId")
-        .and_then(|v| v.as_str())
-        .map(std::string::ToString::to_string),
-      name: frame.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-      url: frame.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-    });
-  }
-  if let Some(children) = node.get("childFrames").and_then(|v| v.as_array()) {
-    for child in children {
-      collect_frames(child, out);
-    }
+fn collect_frames(tree: &ferridriver_cdp_proto::page::FrameTree, out: &mut Vec<super::FrameInfo>) {
+  out.push(transport::navigated_frame(&tree.frame));
+  for child in tree.child_frames.iter().flatten() {
+    collect_frames(child, out);
   }
 }
 
@@ -738,17 +493,18 @@ impl LifecycleState {
   }
 }
 
-/// Build the CDP `Network.emulateNetworkConditions` params object.
-pub(crate) fn network_conditions_params(
+/// The command that has `conditions` hold on a session.
+pub(crate) fn network_conditions(
   offline: bool,
   conditions: crate::options::NetworkConditions,
-) -> serde_json::Value {
-  serde_json::json!({
-    "offline": offline,
-    "latency": conditions.latency,
-    "downloadThroughput": conditions.download_throughput.unwrap_or(-1.0),
-    "uploadThroughput": conditions.upload_throughput.unwrap_or(-1.0),
-  })
+) -> EmulateNetworkConditions {
+  EmulateNetworkConditions {
+    offline,
+    latency: conditions.latency,
+    download_throughput: conditions.download_throughput.unwrap_or(-1.0),
+    upload_throughput: conditions.upload_throughput.unwrap_or(-1.0),
+    ..EmulateNetworkConditions::default()
+  }
 }
 
 /// Apply `Network.emulateNetworkConditions` to an attached dedicated worker
@@ -761,10 +517,13 @@ pub(crate) async fn apply_worker_network_conditions(
   offline: bool,
   conditions: crate::options::NetworkConditions,
 ) {
-  let params = network_conditions_params(offline, conditions);
+  let (enable, emulate) = (
+    ferridriver_cdp_proto::network::Enable::default(),
+    network_conditions(offline, conditions),
+  );
   let _ = tokio::join!(
-    transport.send_command_raw(Some(worker_session_id), "Network.enable", EMPTY_PARAMS_RAW),
-    transport.send_command(Some(worker_session_id), "Network.emulateNetworkConditions", &params),
+    transport.send(Some(worker_session_id), &enable),
+    transport.send(Some(worker_session_id), &emulate),
   );
 }
 
@@ -937,17 +696,15 @@ pub struct CdpPageInner {
   /// params. Used by `emulate_viewport` to skip the redundant
   /// `setDeviceMetricsOverride` RTT that `apply_context_options`
   /// would otherwise pay re-applying the same size+orientation
-  /// `enable_domains` already sent at page-init time. Cached as the
-  /// exact JSON `Value` we'd ship — mirrors Playwright's
-  /// `_metricsOverride` JSON-string equality check
-  /// (`/tmp/playwright/packages/playwright-core/src/server/chromium/crPage.ts:932`).
+  /// `enable_domains` already sent at page-init time, as Playwright's
+  /// `_metricsOverride` does (`crPage.ts`).
   /// Touch emulation lives in a separate command and runs through its
   /// own idempotent path so changing `has_touch` doesn't get masked
   /// by a metrics-only cache hit.
-  last_metrics_params: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
-  /// Last `Emulation.setEmulatedMedia` params shipped on this session;
-  /// short-circuits redundant calls when context options match defaults.
-  last_media_params: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+  last_metrics: Arc<std::sync::Mutex<Option<SetDeviceMetricsOverride>>>,
+  /// The media last emulated on this session; short-circuits redundant
+  /// calls when context options match defaults.
+  last_media: Arc<std::sync::Mutex<Option<settings::Media>>>,
   /// Whether the browser draws real window chrome (see
   /// [`CdpBrowser::headful`]).
   pub(crate) headful: bool,
@@ -1079,7 +836,7 @@ struct BindingCall {
   args: Vec<serde_json::Value>,
   /// Execution context the call came from; the result is delivered back
   /// into it, not the main frame's.
-  ctx_id: Option<i64>,
+  ctx_id: i64,
   source: crate::events::BindingSource,
 }
 
@@ -1088,7 +845,7 @@ struct DragManagerState {
   /// native drag is in flight; `None` when no drag is active. While
   /// `Some`, mouse moves become `dragOver`, mouse up becomes `drop`,
   /// and Escape becomes `dragCancel`.
-  drag_data: tokio::sync::Mutex<Option<serde_json::Value>>,
+  drag_data: tokio::sync::Mutex<Option<DragData>>,
   /// Currently-pressed buttons as a CDP `buttons` bitmask
   /// (left=1, right=2, middle=4). Updated by mouse down/up; moves
   /// consult it to decide drag interception and to stamp
@@ -1097,7 +854,7 @@ struct DragManagerState {
   buttons: std::sync::Mutex<u32>,
   /// Latest `Input.dragIntercepted` payload (`params.data`), written
   /// by the lossless tap task; consumed by the intercept flow.
-  intercepted_slot: std::sync::Mutex<Option<serde_json::Value>>,
+  intercepted_slot: std::sync::Mutex<Option<DragData>>,
   /// Wakes the intercept flow when `intercepted_slot` fills.
   intercepted_notify: tokio::sync::Notify,
   /// One-time latch for the `Input.dragIntercepted` tap task.
@@ -1131,57 +888,73 @@ impl DragManagerState {
   /// CDP `button` field for a mousemove: the primary held button, or
   /// `"none"` when nothing is pressed (mirrors Playwright's
   /// `_lastButton` threading into `RawMouse.move`).
-  fn move_button(&self) -> &'static str {
+  fn move_button(&self) -> MouseButton {
     let mask = self.pressed_buttons();
     if mask & 1 != 0 {
-      "left"
+      MouseButton::Left
     } else if mask & 2 != 0 {
-      "right"
+      MouseButton::Right
     } else if mask & 4 != 0 {
-      "middle"
+      MouseButton::Middle
     } else {
-      "none"
+      MouseButton::None
     }
   }
 }
 
-/// `Input.dispatchKeyEvent` for a keydown. A key that types nothing is a
-/// `rawKeyDown`; on macOS the editing commands go with it, because
-/// Chromium there performs a shortcut such as select-all only when the
-/// event names its command.
-fn key_down_params(stroke: &KeyStroke, mac: bool) -> serde_json::Value {
-  let d = &stroke.description;
-  let commands = if mac {
-    ferridriver_types::keyboard::mac_editing_commands(d.code, stroke.modifiers)
-  } else {
-    Vec::new()
-  };
-  serde_json::json!({
-    "type": if d.text.is_empty() { "rawKeyDown" } else { "keyDown" },
-    "modifiers": stroke.modifiers,
-    "windowsVirtualKeyCode": d.key_code_without_location,
-    "code": d.code,
-    "commands": commands,
-    "key": d.key,
-    "text": d.text,
-    "unmodifiedText": d.text,
-    "autoRepeat": stroke.auto_repeat,
-    "location": d.location,
-    "isKeypad": d.is_keypad(),
-  })
+/// The commands macOS binds to a key, which Chromium runs only when told:
+/// headless it has no `NSApplication` to look them up.
+fn editing_commands(stroke: &KeyStroke, mac: bool) -> Vec<String> {
+  if !mac {
+    return Vec::new();
+  }
+  ferridriver_types::keyboard::mac_editing_commands(stroke.description.code, stroke.modifiers)
+    .into_iter()
+    .map(str::to_string)
+    .collect()
 }
 
-fn key_up_params(stroke: &KeyStroke) -> serde_json::Value {
-  let d = &stroke.description;
-  serde_json::json!({
-    "type": "keyUp",
-    "modifiers": stroke.modifiers,
-    "key": d.key,
-    "windowsVirtualKeyCode": d.key_code_without_location,
-    "code": d.code,
-    "location": d.location,
-    "isKeypad": d.is_keypad(),
-  })
+fn key_event(stroke: &KeyStroke, r#type: DispatchKeyType) -> DispatchKeyEvent<'_> {
+  let description = &stroke.description;
+  DispatchKeyEvent {
+    r#type,
+    modifiers: Some(stroke.modifiers.into()),
+    code: Some(description.code),
+    key: Some(description.key),
+    windows_virtual_key_code: Some(description.key_code_without_location.into()),
+    location: Some(description.location.into()),
+    is_keypad: Some(description.is_keypad()),
+    timestamp: None,
+    text: None,
+    unmodified_text: None,
+    key_identifier: None,
+    native_virtual_key_code: None,
+    auto_repeat: None,
+    is_system_key: None,
+    commands: None,
+  }
+}
+
+/// A keydown. A key that types nothing is a `rawKeyDown`, which gives the
+/// page no `keypress`.
+fn key_down<'a>(stroke: &'a KeyStroke, commands: &'a [String]) -> DispatchKeyEvent<'a> {
+  let text = stroke.description.text;
+  let r#type = if text.is_empty() {
+    DispatchKeyType::RawKeyDown
+  } else {
+    DispatchKeyType::KeyDown
+  };
+  DispatchKeyEvent {
+    text: Some(text),
+    unmodified_text: Some(text),
+    auto_repeat: Some(stroke.auto_repeat),
+    commands: Some(commands),
+    ..key_event(stroke, r#type)
+  }
+}
+
+fn key_up(stroke: &KeyStroke) -> DispatchKeyEvent<'_> {
+  key_event(stroke, DispatchKeyType::KeyUp)
 }
 
 fn cdp_button_bit(button: &str) -> u32 {
@@ -1241,35 +1014,34 @@ const DRAG_CLEANUP_JS: &str = "window.__cleanupDrag ? window.__cleanupDrag() : f
 /// `run_immediately` is for a page whose current document is to be used
 /// as it is. A caller about to navigate leaves it off and lets the new
 /// document take the engine through the cached path.
-fn serialize_engine_registrations(source: &str, run_immediately: bool) -> [String; 2] {
-  let escaped = serde_json::to_string(source).unwrap_or_else(|_| "\"\"".to_string());
-  [
-    format!(r#"{{"source":{escaped},"runImmediately":{run_immediately}}}"#),
-    format!(r#"{{"source":{escaped},"worldName":"{UTILITY_WORLD}"}}"#),
-  ]
+fn engine_registrations(source: &str, run_immediately: bool) -> [Prepared; 2] {
+  let main = AddScriptToEvaluateOnNewDocument {
+    source,
+    run_immediately: Some(run_immediately),
+    ..AddScriptToEvaluateOnNewDocument::default()
+  };
+  let utility = AddScriptToEvaluateOnNewDocument {
+    source,
+    world_name: Some(UTILITY_WORLD),
+    ..AddScriptToEvaluateOnNewDocument::default()
+  };
+  [Prepared::new(&main), Prepared::new(&utility)]
 }
 
-/// Pre-serialized `Page.addScriptToEvaluateOnNewDocument` JSON payloads for the
-/// main and utility worlds.
-///
-/// When `source` points to the default static bundle (`lazy_inject_js()`), returns
-/// cached process-wide JSON strings without cloning or re-escaping the 113 KB
-/// engine script on every page creation.
-pub(super) fn engine_registrations_raw(source: &str, run_immediately: bool) -> [std::borrow::Cow<'static, str>; 2] {
-  use std::borrow::Cow;
-  use std::sync::OnceLock;
+/// The [`engine_registrations`] of `source`. Those of the engine as it is
+/// bundled are written once for the process: it is 113 KB, and every page
+/// takes it.
+pub(super) fn prepared_engine(source: &str, run_immediately: bool) -> Arc<[Prepared; 2]> {
+  static IMMEDIATE: std::sync::OnceLock<Arc<[Prepared; 2]>> = std::sync::OnceLock::new();
+  static DEFERRED: std::sync::OnceLock<Arc<[Prepared; 2]>> = std::sync::OnceLock::new();
 
-  if let Cow::Borrowed(static_src) = crate::selectors::lazy_inject_js()
-    && std::ptr::eq(source, static_src)
+  if let std::borrow::Cow::Borrowed(bundled) = crate::selectors::lazy_inject_js()
+    && std::ptr::eq(source, bundled)
   {
-    static IMMEDIATE: OnceLock<[String; 2]> = OnceLock::new();
-    static DEFERRED: OnceLock<[String; 2]> = OnceLock::new();
-    let cache = if run_immediately { &IMMEDIATE } else { &DEFERRED };
-    let pair = cache.get_or_init(|| serialize_engine_registrations(static_src, run_immediately));
-    return [Cow::Borrowed(pair[0].as_str()), Cow::Borrowed(pair[1].as_str())];
+    let kept = if run_immediately { &IMMEDIATE } else { &DEFERRED };
+    return Arc::clone(kept.get_or_init(|| Arc::new(engine_registrations(bundled, run_immediately))));
   }
-  let [main, utility] = serialize_engine_registrations(source, run_immediately);
-  [Cow::Owned(main), Cow::Owned(utility)]
+  Arc::new(engine_registrations(source, run_immediately))
 }
 
 pub struct InjectedScriptManager {
@@ -1304,10 +1076,11 @@ impl InjectedScriptManager {
     // `/tmp/playwright/packages/playwright-core/src/server/chromium/crPage.ts`
     // injection pattern.
     let src = crate::selectors::lazy_inject_js();
-    let [main, utility] = engine_registrations_raw(&src, true);
+    let engine = prepared_engine(&src, true);
+    let [main, utility] = &*engine;
     tokio::try_join!(
-      Box::pin(page.cmd_raw("Page.addScriptToEvaluateOnNewDocument", &main)),
-      Box::pin(page.cmd_raw("Page.addScriptToEvaluateOnNewDocument", &utility)),
+      page.send_prepared::<AddScriptToEvaluateOnNewDocumentResponse>(main),
+      page.send_prepared::<AddScriptToEvaluateOnNewDocumentResponse>(utility),
     )?;
     self.injected.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(())
@@ -1322,11 +1095,9 @@ impl CdpPage {
       Arc::clone(&self.lifecycle_notify),
       self.frame_observer(),
     );
-    let tree = self.cmd("Page.getFrameTree", super::empty_params()).await?;
+    let tree = self.send_typed(&GetFrameTree {}).await?.frame_tree;
     let mut frames = Vec::new();
-    if let Some(tree) = tree.get("frameTree") {
-      collect_frames(tree, &mut frames);
-    }
+    collect_frames(&tree, &mut frames);
     {
       let mut cache = self
         .frame_cache
@@ -1340,53 +1111,32 @@ impl CdpPage {
       .seeded_frame_tree
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(frames);
-    if let Some(frame) = tree.pointer("/frameTree/frame") {
-      if let Some(id) = frame.get("id").and_then(serde_json::Value::as_str) {
-        let _ = self.main_frame_id.set(id.to_owned());
-      }
-      if let Some(loader) = frame.get("loaderId").and_then(serde_json::Value::as_str) {
-        let mut lifecycle = self.lifecycle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if lifecycle.current_loader_id.is_empty() {
-          loader.clone_into(&mut lifecycle.current_loader_id);
-        }
+    let _ = self.main_frame_id.set(tree.frame.id);
+    {
+      let mut lifecycle = self.lifecycle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+      if lifecycle.current_loader_id.is_empty() {
+        lifecycle.current_loader_id = tree.frame.loader_id;
       }
     }
     self.initialize_existing_renderers().await
   }
 
-  /// Send a strongly typed CDP command to this page's session without building
-  /// an intermediate `serde_json::Value` on the fast path.
+  /// Send a CDP command to this page's session.
   pub(super) async fn send_typed<C: ferridriver_cdp_proto::Command>(&self, command: &C) -> Result<C::Response> {
     if self.setup.is_paused() {
-      let params = serde_json::to_value(command)?;
-      let raw = Box::pin(self.cmd_while_paused(C::METHOD, params)).await?;
-      return serde_json::from_value(raw)
-        .map_err(|e| FerriError::protocol(C::METHOD, format!("response decode failed: {e}")));
+      return Box::pin(self.send_while_paused(self.transport.send(self.session_id.as_deref(), command), C::METHOD))
+        .await;
     }
     self.transport.send(self.session_id.as_deref(), command).await
   }
 
-  /// Send a CDP command to this page's session.
-  async fn cmd(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+  /// [`Self::send_typed`] for a command already in words.
+  async fn send_prepared<R: serde::de::DeserializeOwned>(&self, command: &Prepared) -> Result<R> {
+    let answer = self.transport.send_prepared(self.session_id.as_deref(), command);
     if self.setup.is_paused() {
-      return Box::pin(self.cmd_while_paused(method, params)).await;
+      return Box::pin(self.send_while_paused(answer, command.method())).await;
     }
-    self
-      .transport
-      .send_command(self.session_id.as_deref(), method, &params)
-      .await
-  }
-
-  async fn cmd_raw(&self, method: &str, raw_params_json: &str) -> Result<serde_json::Value> {
-    if self.setup.is_paused() {
-      let params: serde_json::Value =
-        serde_json::from_str(raw_params_json).map_err(|e| FerriError::Backend(format!("Parse: {e}")))?;
-      return Box::pin(self.cmd_while_paused(method, params)).await;
-    }
-    self
-      .transport
-      .send_command_raw(self.session_id.as_deref(), method, raw_params_json)
-      .await
+    answer.await
   }
 
   /// A command whose answer the caller needs, on a popup still paused.
@@ -1394,8 +1144,7 @@ impl CdpPage {
   /// resumed, so it is resumed here rather than left to stall its setup:
   /// what was written already still reaches its first document, what
   /// follows may not.
-  async fn cmd_while_paused(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
-    let answer = self.transport.send_command(self.session_id.as_deref(), method, &params);
+  async fn send_while_paused<R>(&self, answer: impl Future<Output = Result<R>>, method: &str) -> Result<R> {
     tokio::pin!(answer);
     if let Ok(result) = tokio::time::timeout(paused::ANSWER_GRACE, &mut answer).await {
       return result;
@@ -1407,27 +1156,33 @@ impl CdpPage {
 
   /// Send a setup command nothing reads the answer of. A popup still
   /// paused gets it written and is not waited on.
-  async fn configure(&self, method: &'static str, params: serde_json::Value) -> Result<()> {
-    if !self.setup.is_paused() {
-      return self.cmd(method, params).await.map(|_| ());
-    }
-    self.write_paused(method, params, |_| Ok(())).await
+  async fn configure<C: ferridriver_cdp_proto::Command>(&self, command: C) -> Result<()>
+  where
+    C::Response: Send,
+  {
+    self.write_paused(command, |_| Ok(())).await
   }
 
-  /// Write a command to a paused popup, `then` taking its answer once
-  /// the popup is resumed.
-  async fn write_paused(
+  /// Send a command, `then` taking its answer: at once, or once a popup
+  /// still paused is resumed, which is not waited for.
+  async fn write_paused<C: ferridriver_cdp_proto::Command>(
     &self,
-    method: &'static str,
-    params: serde_json::Value,
-    then: impl FnOnce(serde_json::Value) -> Result<()> + Send + 'static,
-  ) -> Result<()> {
+    command: C,
+    then: impl FnOnce(C::Response) -> Result<()> + Send + 'static,
+  ) -> Result<()>
+  where
+    C::Response: Send,
+  {
+    if !self.setup.is_paused() {
+      return then(self.send_typed(&command).await?);
+    }
     let transport = Arc::clone(&self.transport);
     let session = self.session_id.clone();
+    let command = Prepared::new(&command);
     self
       .setup
       .write(Box::pin(async move {
-        then(transport.send_command(session.as_deref(), method, &params).await?)
+        then(transport.send_prepared(session.as_deref(), &command).await?)
       }))
       .await
   }
@@ -1519,7 +1274,7 @@ impl CdpPage {
           None,
           &ferridriver_cdp_proto::target::DetachFromTarget {
             session_id: Some(session),
-            target_id: None,
+            ..Default::default()
           },
         )
         .await?;
@@ -1641,10 +1396,10 @@ mod worker_offline_and_downloads_tests {
   }
 
   #[test]
-  fn network_conditions_params_serializes_unthrottled_as_minus_one() {
-    let params = network_conditions_params(true, NetworkConditions::NONE);
+  fn what_is_not_throttled_is_told_as_minus_one() {
+    let command = network_conditions(true, NetworkConditions::NONE);
     assert_eq!(
-      params,
+      serde_json::to_value(command).unwrap(),
       serde_json::json!({
         "offline": true,
         "latency": 0.0,

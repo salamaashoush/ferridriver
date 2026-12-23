@@ -183,7 +183,7 @@ impl BrowserDispatcher {
         json(result.and_then(|a| to_json(&a)))
       },
       #[cfg(feature = "annotate")]
-      _ => json(crate::annotate::dispatch(&self.browser, context, verb, args).await?),
+      _ => json(Box::pin(crate::annotate::dispatch(&self.browser, context, verb, args)).await?),
       #[cfg(not(feature = "annotate"))]
       _ => return None,
     };

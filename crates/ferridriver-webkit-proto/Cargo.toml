@@ -12,5 +12,6 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+ferridriver-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -7,6 +7,8 @@
 //! mixed up with another's. The browser refuses a `null` where it expects
 //! a value, so what is not set is left out.
 
+#![expect(clippy::struct_field_names, reason = "these are the names of the protocol")]
+
 pub mod browser;
 pub mod events;
 pub mod heap;
@@ -16,31 +18,9 @@ mod revision;
 pub mod runtime;
 
 pub use events::JugglerEvent;
+use ferridriver_types::protocol::present;
+pub use ferridriver_types::protocol::{Command, EmptyResponse};
 pub use revision::FIREFOX_BUILD;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
-
-/// A command, with its method and its answer.
-pub trait Command: Serialize {
-  const METHOD: &'static str;
-  type Response: DeserializeOwned;
-}
-
-/// A value that is there, `null` included: what is left out stands for
-/// `undefined`.
-fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error> {
-  serde::Deserialize::deserialize(deserializer).map(Some)
-}
-
-/// The answer of a command that has nothing to say.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct EmptyResponse;
-
-impl<'de> serde::Deserialize<'de> for EmptyResponse {
-  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-    serde::de::IgnoredAny::deserialize(deserializer).map(|_| Self)
-  }
-}
 
 #[cfg(test)]
 mod tests {

@@ -6,6 +6,9 @@ use std::sync::Arc;
 use serde_json::json;
 
 use ferridriver::backend::AnyPage;
+use ferridriver::cdp::css::{self, ForcePseudoState};
+use ferridriver::cdp::dom::{self, GetDocument, RequestNode};
+use ferridriver::cdp::runtime::{Evaluate, GetProperties, ObjectSubtype};
 use ferridriver::cdp_session::CdpSession;
 use ferridriver::error::{FerriError, Result};
 use ferridriver::page::Page;
@@ -115,40 +118,39 @@ async fn hold_hover(page: &Arc<Page>) -> Result<CdpSession> {
   };
   let (transport, target_id) = cdp.session_parts();
   let session = CdpSession::attach_to_target(transport, target_id, None).await?;
-  session.send("DOM.enable", json!({})).await?;
-  session.send("CSS.enable", json!({})).await?;
-  session.send("DOM.getDocument", json!({ "depth": 0 })).await?;
-  let hovered = session
-    .send(
-      "Runtime.evaluate",
-      json!({ "expression": format!("[...document.querySelectorAll(':hover')].slice(-{MAX_HOVERED})") }),
-    )
-    .await?;
-  let Some(list) = hovered.pointer("/result/objectId").cloned() else {
+  session.execute(&dom::Enable::default()).await?;
+  session.execute(&css::Enable {}).await?;
+  let document = GetDocument {
+    depth: Some(0),
+    ..GetDocument::default()
+  };
+  session.execute(&document).await?;
+  let hovered = Evaluate {
+    expression: &format!("[...document.querySelectorAll(':hover')].slice(-{MAX_HOVERED})"),
+    ..Evaluate::default()
+  };
+  let Some(list) = session.execute(&hovered).await?.result.object_id else {
     return Ok(session);
   };
-  let elements = session
-    .send(
-      "Runtime.getProperties",
-      json!({ "objectId": list, "ownProperties": true }),
-    )
-    .await?;
-  for property in elements["result"].as_array().into_iter().flatten() {
-    let Some(object_id) = property.pointer("/value/objectId") else {
+  let elements = GetProperties {
+    object_id: &list,
+    own_properties: Some(true),
+    ..GetProperties::default()
+  };
+  for property in session.execute(&elements).await?.result {
+    let Some(element) = property
+      .value
+      .filter(|value| value.subtype == Some(ObjectSubtype::Node))
+    else {
       continue;
     };
-    if property["value"]["subtype"] != "node" {
-      continue;
-    }
-    let node = session
-      .send("DOM.requestNode", json!({ "objectId": object_id }))
-      .await?;
-    session
-      .send(
-        "CSS.forcePseudoState",
-        json!({ "nodeId": node["nodeId"], "forcedPseudoClasses": ["hover"] }),
-      )
-      .await?;
+    let Some(object_id) = &element.object_id else { continue };
+    let node = session.execute(&RequestNode { object_id }).await?;
+    let hover = ForcePseudoState {
+      node_id: node.node_id,
+      forced_pseudo_classes: &["hover".to_string()],
+    };
+    session.execute(&hover).await?;
   }
   Ok(session)
 }

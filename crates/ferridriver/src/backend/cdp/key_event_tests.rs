@@ -1,7 +1,15 @@
 use ferridriver_types::keyboard::Keyboard;
 use serde_json::json;
 
-use super::{key_down_params, key_up_params};
+use super::{KeyStroke, editing_commands, key_down, key_up};
+
+fn key_down_params(stroke: &KeyStroke, mac: bool) -> serde_json::Value {
+  serde_json::to_value(key_down(stroke, &editing_commands(stroke, mac))).unwrap()
+}
+
+fn key_up_params(stroke: &KeyStroke) -> serde_json::Value {
+  serde_json::to_value(key_up(stroke)).unwrap()
+}
 
 #[test]
 fn a_held_modifier_rides_on_every_later_key_event() {

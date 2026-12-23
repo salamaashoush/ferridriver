@@ -1,12 +1,16 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use ferridriver_cdp_proto::page::{
+  AddScriptToEvaluateOnNewDocument, FrameDetachedReason, GetFrameTree, RemoveScriptToEvaluateOnNewDocument,
+};
+use ferridriver_cdp_proto::runtime::RunIfWaitingForDebugger;
+use ferridriver_cdp_proto::{CdpEvent, Command, page, runtime};
 use rustc_hash::FxHashMap;
-use serde_json::json;
 use tokio::sync::Notify;
 
-use super::transport::IframeTargetEvent;
-use super::{CdpPage, InjectedScriptManager, LifecycleState};
+use super::transport::{CdpMessage, IframeTargetEvent};
+use super::{CdpPage, InjectedScriptManager, LifecycleState, page_interception, settings};
 use crate::error::{FerriError, Result};
 
 pub(super) struct AdoptedPages {
@@ -42,7 +46,7 @@ pub(super) struct FetchState {
   /// Last `Fetch.enable` params sent so `ensure_fetch_enabled_current` can
   /// update Chrome's native `urlPattern` filter when routes change without
   /// redundant `Fetch.enable` calls.
-  pub last_enable: std::sync::Mutex<Option<serde_json::Value>>,
+  pub last_enable: std::sync::Mutex<Option<super::page_interception::FetchEnable>>,
   /// The live `Fetch.*` interceptor task, if interception is enabled.
   /// `unroute`/`unroute_all` MUST abort it when they `Fetch.disable` on
   /// the last route: a later `route` re-enables and spawns a fresh
@@ -202,21 +206,14 @@ impl CdpPage {
       let setup = Arc::clone(&self.setup);
       let ours = identifier.clone();
       self
-        .write_paused(
-          "Page.addScriptToEvaluateOnNewDocument",
-          json!({"source":source}),
-          move |result| {
-            setup.script_answered(ours, script_identifier(&result)?);
-            Ok(())
-          },
-        )
+        .write_paused(script(source), move |added| {
+          setup.script_answered(ours, added.identifier);
+          Ok(())
+        })
         .await?;
       identifier
     } else {
-      let result = self
-        .cmd("Page.addScriptToEvaluateOnNewDocument", json!({"source":source}))
-        .await?;
-      script_identifier(&result)?
+      self.send_typed(&script(source)).await?.identifier
     };
     scripts.push((identifier.clone(), source.to_owned()));
     for renderer in self.current_renderers() {
@@ -234,28 +231,21 @@ impl CdpPage {
     {
       return Ok(());
     }
-    let result = self
-      .renderer_command(
-        renderer,
-        "Page.addScriptToEvaluateOnNewDocument",
-        json!({"source":source}),
-      )
-      .await?;
+    let added = self.send_to(renderer, &script(source)).await?;
     renderer
       .scripts
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .insert(identifier.to_owned(), script_identifier(&result)?);
+      .insert(identifier.to_owned(), added.identifier);
     Ok(())
   }
 
   pub(super) async fn uninstall_init_script(&self, identifier: &str) -> Result<()> {
     let mut scripts = self.renderers.scripts.lock().await;
     self
-      .cmd(
-        "Page.removeScriptToEvaluateOnNewDocument",
-        json!({"identifier":self.setup.protocol_script(identifier)}),
-      )
+      .send_typed(&RemoveScriptToEvaluateOnNewDocument {
+        identifier: &self.setup.protocol_script(identifier),
+      })
       .await?;
     scripts.retain(|(id, _)| id != identifier);
     for renderer in self.current_renderers() {
@@ -266,11 +256,7 @@ impl CdpPage {
         .remove(identifier);
       if let Some(remote) = remote {
         self
-          .renderer_command(
-            &renderer,
-            "Page.removeScriptToEvaluateOnNewDocument",
-            json!({"identifier":remote}),
-          )
+          .send_to(&renderer, &RemoveScriptToEvaluateOnNewDocument { identifier: &remote })
           .await?;
       }
     }
@@ -280,18 +266,14 @@ impl CdpPage {
   async fn start_renderer_document(&self, renderer: &Renderer) -> Result<()> {
     let binding = self.binding_initialized.lock().await;
     if *binding {
-      self
-        .renderer_command(renderer, "Runtime.addBinding", json!({"name":"__fd_binding__"}))
-        .await?;
+      self.send_to(renderer, &page_interception::BINDING).await?;
     }
     let scripts = self.renderers.scripts.lock().await;
     for (identifier, source) in scripts.iter() {
       self.install_renderer_script(renderer, identifier, source).await?;
     }
     // Keep configuration locked until live calls can see the initialized renderer.
-    self
-      .renderer_command(renderer, "Runtime.runIfWaitingForDebugger", json!({}))
-      .await?;
+    self.send_to(renderer, &RunIfWaitingForDebugger {}).await?;
     renderer.ready.send_if_modified(|ready| {
       if ready.is_some() {
         return false;
@@ -322,22 +304,10 @@ impl CdpPage {
     };
     let renderers = Arc::downgrade(&self.renderers);
     let contexts = self.context_observer();
-    Arc::new(move |raw, method| {
-      contexts(raw, method);
+    Arc::new(move |message| {
+      contexts(message);
       let Some(renderers) = renderers.upgrade() else { return };
-      if matches!(
-        method,
-        "Page.frameAttached" | "Page.frameDetached" | "Page.frameNavigated" | "Page.navigatedWithinDocument"
-      ) {
-        let Ok(event) = serde_json::from_slice::<serde_json::Value>(raw) else {
-          return;
-        };
-        let params = &event["params"];
-        let frame = if method == "Page.frameNavigated" {
-          params["frame"]["id"].as_str()
-        } else {
-          params["frameId"].as_str()
-        };
+      if let Some((event, frame)) = message.event().and_then(|event| Some((event, frame_of(event)?))) {
         let sessions = renderers
           .sessions
           .lock()
@@ -351,27 +321,21 @@ impl CdpPage {
         {
           return;
         }
-        if let Some(renderer) = frame.and_then(|frame| sessions.get(frame)) {
-          if method == "Page.frameAttached" && Some(&*renderer.session) != session.as_deref() {
-            renderer.swapped_in.store(true, Ordering::Release);
-          }
-          if method == "Page.frameDetached" {
-            if params["reason"] == "swap" && !renderer.swapped_in.load(Ordering::Acquire) {
+        if let Some(renderer) = sessions.get(frame) {
+          let foreign = Some(&*renderer.session) != session.as_deref();
+          let swapped_in = renderer.swapped_in.load(Ordering::Acquire);
+          match event {
+            CdpEvent::PageFrameAttached(_) if foreign => renderer.swapped_in.store(true, Ordering::Release),
+            CdpEvent::PageFrameDetached(event) if event.reason != Some(FrameDetachedReason::Swap) => renderer.stop(),
+            CdpEvent::PageFrameDetached(_) if !swapped_in => return,
+            CdpEvent::PageFrameNavigated(_) | CdpEvent::PageNavigatedWithinDocument(_) if foreign && !swapped_in => {
               return;
-            }
-            if params["reason"] != "swap" {
-              renderer.stop();
-            }
-          }
-          if matches!(method, "Page.frameNavigated" | "Page.navigatedWithinDocument")
-            && Some(&*renderer.session) != session.as_deref()
-            && !renderer.swapped_in.load(Ordering::Acquire)
-          {
-            return;
+            },
+            _ => {},
           }
         }
       }
-      observer(raw, method);
+      observer(message);
     })
   }
 
@@ -395,16 +359,8 @@ impl CdpPage {
     Ok(Box::new(self.renderer_page(renderer)))
   }
 
-  async fn renderer_command(
-    &self,
-    renderer: &Renderer,
-    method: &str,
-    params: serde_json::Value,
-  ) -> Result<serde_json::Value> {
-    self
-      .transport
-      .send_command(Some(&renderer.session), method, &params)
-      .await
+  async fn send_to<C: Command>(&self, renderer: &Renderer, command: &C) -> Result<C::Response> {
+    self.transport.send(Some(&renderer.session), command).await
   }
 
   fn renderer_page(&self, renderer: &Renderer) -> Self {
@@ -549,8 +505,8 @@ impl CdpPage {
     }
   }
 
-  fn accept_renderer_target(&self, event: &serde_json::Value) {
-    let parent_session = event["sessionId"].as_str();
+  fn accept_renderer_target(&self, message: &CdpMessage) {
+    let parent_session = message.session();
     let belongs = parent_session == self.session_id.as_deref() || {
       let sessions = self
         .renderers
@@ -564,23 +520,15 @@ impl CdpPage {
     if !belongs {
       return;
     }
-    let params = &event["params"];
-    let Some(session) = params["sessionId"].as_str() else {
-      return;
+    let attached = match message.event() {
+      Some(CdpEvent::TargetAttachedToTarget(event)) if event.target_info.r#type == "iframe" => event,
+      Some(CdpEvent::TargetDetachedFromTarget(event)) => return self.remove_renderer(&event.session_id),
+      _ => return,
     };
-    if event["method"] == "Target.detachedFromTarget" {
-      self.remove_renderer(session);
-      return;
-    }
-    if params["targetInfo"]["type"] != "iframe" {
-      return;
-    }
-    let Some(frame) = params["targetInfo"]["targetId"].as_str() else {
-      return;
-    };
+    let frame = attached.target_info.target_id.as_str();
     let renderer = Arc::new(Renderer::new(
       frame.to_owned(),
-      Arc::from(session),
+      Arc::from(attached.session_id.as_str()),
       parent_session.map(Arc::from),
     ));
     let previous = {
@@ -604,15 +552,12 @@ impl CdpPage {
       self.transport.unregister_session(&old.session);
     }
     let page = self.clone();
-    let parent = params["targetInfo"]["parentFrameId"].as_str().map(str::to_owned);
+    let parent = attached.target_info.parent_frame_id.clone();
     let tasks = Arc::clone(&renderer.tasks);
     let task = tokio::spawn(async move {
       let result = match page.initialize_renderer(&renderer, parent).await {
         Ok(()) => Ok(()),
-        Err(error) => match page
-          .renderer_command(&renderer, "Runtime.runIfWaitingForDebugger", json!({}))
-          .await
-        {
+        Err(error) => match page.send_to(&renderer, &RunIfWaitingForDebugger {}).await {
           Ok(_) => Err(error),
           Err(resume) => Err(FerriError::backend(format!("{error}; resuming frame failed: {resume}"))),
         },
@@ -665,21 +610,15 @@ impl CdpPage {
       Arc::new(Notify::new()),
       observer,
     );
-    let params = json!({});
-    let (enable_page, enable_runtime, auto_attach) = tokio::join!(
-      page.cmd("Page.enable", params.clone()),
-      page.cmd("Runtime.enable", params),
-      page.cmd(
-        "Target.setAutoAttach",
-        json!({"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true})
-      ),
-    );
-    enable_page?;
-    enable_runtime?;
-    auto_attach?;
-    let tree = page.cmd("Page.getFrameTree", json!({})).await?;
+    let (enable_page, enable_runtime) = (page::Enable::default(), runtime::Enable {});
+    tokio::try_join!(
+      page.send_typed(&enable_page),
+      page.send_typed(&enable_runtime),
+      page.send_typed(&settings::AUTO_ATTACH),
+    )?;
+    let tree = page.send_typed(&GetFrameTree {}).await?;
     let mut frames = Vec::new();
-    super::collect_frames(&tree["frameTree"], &mut frames);
+    super::collect_frames(&tree.frame_tree, &mut frames);
     for mut frame in frames {
       if frame.frame_id == renderer.frame {
         frame.parent_frame_id = Some(parent.clone());
@@ -720,11 +659,22 @@ impl CdpPage {
   }
 }
 
-fn script_identifier(result: &serde_json::Value) -> Result<String> {
-  result["identifier"]
-    .as_str()
-    .map(str::to_owned)
-    .ok_or_else(|| FerriError::protocol("Page.addScriptToEvaluateOnNewDocument", "missing identifier"))
+fn script(source: &str) -> AddScriptToEvaluateOnNewDocument<'_> {
+  AddScriptToEvaluateOnNewDocument {
+    source,
+    ..AddScriptToEvaluateOnNewDocument::default()
+  }
+}
+
+/// The frame an event about frames is of.
+fn frame_of(event: &CdpEvent) -> Option<&str> {
+  Some(match event {
+    CdpEvent::PageFrameAttached(event) => &event.frame_id,
+    CdpEvent::PageFrameDetached(event) => &event.frame_id,
+    CdpEvent::PageFrameNavigated(event) => &event.frame.id,
+    CdpEvent::PageNavigatedWithinDocument(event) => &event.frame_id,
+    _ => return None,
+  })
 }
 
 fn page_task(tasks: &std::sync::Mutex<Vec<tokio::task::AbortHandle>>, task: tokio::task::AbortHandle) {

@@ -6,15 +6,17 @@ use std::time::Instant;
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
+use ferridriver_cdp_proto::CdpEvent;
+use ferridriver_cdp_proto::page::Frame;
 use tokio::sync::{broadcast, oneshot};
 
 use crate::backend::json_scan;
 use crate::error::{FerriError, Result};
 
 use super::{
-  AtomicU64, CdpDispatcher, CdpResult, EVENT_BROADCAST_CAPACITY, EventTap, IframeTargetEvent, IframeTargetSubscription,
-  LifecycleTracker, PendingCommand, PendingEntry, RttStats, SessionDirty, global_rtt_stats, is_clean_session_command,
-  lock_or_recover, rtt_stats_enabled, send_to_taps, send_to_taps_read, truncate_for_log,
+  AtomicU64, CdpDispatcher, CdpMessage, CdpResult, EVENT_BROADCAST_CAPACITY, EventTap, IframeTargetEvent,
+  IframeTargetSubscription, LifecycleTracker, PendingCommand, PendingEntry, RttStats, SessionDirty, global_rtt_stats,
+  is_clean_session_command, lock_or_recover, rtt_stats_enabled, send_to_taps, send_to_taps_read, truncate_for_log,
 };
 
 impl CdpDispatcher {
@@ -113,7 +115,7 @@ impl CdpDispatcher {
     &self,
     methods: &'static [&'static str],
     session_id: Option<&str>,
-  ) -> tokio::sync::mpsc::UnboundedReceiver<Arc<serde_json::Value>> {
+  ) -> tokio::sync::mpsc::UnboundedReceiver<Arc<CdpMessage>> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     for method in methods {
       self.method_taps.entry(method).or_default().push(EventTap {
@@ -131,10 +133,7 @@ impl CdpDispatcher {
   /// Lossless, wire-ordered tap of EVERY event carried by exactly one
   /// session (strict match — browser-scoped events do not leak into a
   /// page-session stream). Backs the public `CDPSession` event surface.
-  pub(crate) fn tap_all_events(
-    &self,
-    session_id: &str,
-  ) -> tokio::sync::mpsc::UnboundedReceiver<Arc<serde_json::Value>> {
+  pub(crate) fn tap_all_events(&self, session_id: &str) -> tokio::sync::mpsc::UnboundedReceiver<Arc<CdpMessage>> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let mut taps = lock_or_recover(&self.wildcard_taps);
     if !self.is_disconnected() {
@@ -152,7 +151,7 @@ impl CdpDispatcher {
     &self,
     domains: &'static [&'static str],
     session_id: Option<&str>,
-  ) -> tokio::sync::mpsc::UnboundedReceiver<Arc<serde_json::Value>> {
+  ) -> tokio::sync::mpsc::UnboundedReceiver<Arc<CdpMessage>> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     for domain in domains {
       self.domain_taps.entry(domain).or_default().push(EventTap {
@@ -178,7 +177,7 @@ impl CdpDispatcher {
     let snapshots = lock_or_recover(&self.context_snapshots);
     if let Some(contexts) = snapshots.0.get(session_id) {
       for context in contexts.values() {
-        frame_observer(&context.event, "Runtime.executionContextCreated");
+        frame_observer(&context.message);
       }
     }
     self.lifecycle_trackers.insert(
@@ -218,7 +217,7 @@ impl CdpDispatcher {
     }
   }
 
-  pub(crate) fn subscribe_events(&self) -> broadcast::Receiver<Arc<serde_json::Value>> {
+  pub(crate) fn subscribe_events(&self) -> broadcast::Receiver<Arc<CdpMessage>> {
     self
       .event_tx
       .load()
@@ -226,7 +225,7 @@ impl CdpDispatcher {
       .map_or_else(|| broadcast::channel(1).1, |sender| sender.subscribe())
   }
 
-  pub(crate) fn subscribe_event_method(&self, method: &'static str) -> broadcast::Receiver<Arc<serde_json::Value>> {
+  pub(crate) fn subscribe_event_method(&self, method: &'static str) -> broadcast::Receiver<Arc<CdpMessage>> {
     let receiver = match self.method_event_txs.entry(method) {
       Entry::Occupied(entry) => entry.get().subscribe(),
       Entry::Vacant(entry) => {
@@ -241,7 +240,7 @@ impl CdpDispatcher {
     receiver
   }
 
-  pub(crate) fn subscribe_event_domain(&self, domain: &'static str) -> broadcast::Receiver<Arc<serde_json::Value>> {
+  pub(crate) fn subscribe_event_domain(&self, domain: &'static str) -> broadcast::Receiver<Arc<CdpMessage>> {
     let receiver = match self.domain_event_txs.entry(domain) {
       Entry::Occupied(entry) => entry.get().subscribe(),
       Entry::Vacant(entry) => {
@@ -344,9 +343,12 @@ impl CdpDispatcher {
     }
   }
 
-  /// Build a strongly typed CDP command directly into the wire buffer without
-  /// constructing an intermediate `serde_json::Value` tree.
-  pub(crate) fn build_typed_command<P: serde::Serialize>(
+  /// Write a command as NUL-terminated JSON and register for its answer.
+  ///
+  /// Fails at once when the transport is known to be dead: the writer has
+  /// stopped reading by then, and the caller would wait its whole budget
+  /// for an answer that can never come.
+  pub(crate) fn build_command<P: serde::Serialize + ?Sized>(
     &self,
     session_id: Option<&str>,
     method: &str,
@@ -365,9 +367,8 @@ impl CdpDispatcher {
     let params_start = data.len();
     serde_json::to_writer(&mut data, params).map_err(|e| FerriError::Backend(format!("Serialize: {e}")))?;
     let params_end = data.len();
-    let params_bytes = &data[params_start..params_end];
 
-    self.record_dirty_from_raw(session_id, method, params_bytes);
+    self.record_dirty(session_id, method, &data[params_start..params_end]);
 
     if let Some(sid) = session_id {
       let _ = write!(data, r#","sessionId":"{sid}"}}"#);
@@ -391,7 +392,7 @@ impl CdpDispatcher {
     Ok((id, data, rx))
   }
 
-  fn record_dirty_from_raw(&self, session_id: Option<&str>, method: &str, params_bytes: &[u8]) {
+  fn record_dirty(&self, session_id: Option<&str>, method: &str, params_bytes: &[u8]) {
     if method == "Browser.grantPermissions" {
       let ctx = json_scan::json_string(json_scan::json_field(params_bytes, b"browserContextId"));
       if let Ok(ctx_id) = std::str::from_utf8(ctx)
@@ -415,8 +416,8 @@ impl CdpDispatcher {
       let pointer = method == "Input.dispatchTouchEvent"
         || (method == "Input.dispatchMouseEvent"
           && !(json_scan::json_string(json_scan::json_field(params_bytes, b"type")) == b"mouseMoved"
-            && json_scan::json_field(params_bytes, b"x") == b"-1"
-            && json_scan::json_field(params_bytes, b"y") == b"-1"));
+            && minus_one(json_scan::json_field(params_bytes, b"x"))
+            && minus_one(json_scan::json_field(params_bytes, b"y"))));
       let network = matches!(
         method,
         "Network.setCookie" | "Network.setCookies" | "Storage.setCookies" | "Page.reload"
@@ -425,132 +426,6 @@ impl CdpDispatcher {
       let session_state = !is_clean_session_command(method);
       self.mark_session_dirty(sid, pointer, network, session_state);
     }
-  }
-
-  /// Build a CDP command as NUL-terminated JSON bytes and register a response receiver.
-  ///
-  /// Fails immediately once the transport is known to be dead. Without
-  /// that check a command issued after the browser exited is queued to a
-  /// writer task that has already stopped reading, and the caller waits
-  /// the full 30s response timeout for an answer that can never come —
-  /// which is exactly what every call did after an external browser kill.
-  pub(crate) fn build_command(
-    &self,
-    session_id: Option<&str>,
-    method: &str,
-    params: &serde_json::Value,
-  ) -> Result<(u64, Vec<u8>, oneshot::Receiver<CdpResult>)> {
-    use std::io::Write as _;
-
-    if self.is_disconnected() {
-      return Err(FerriError::target_closed(Some(format!(
-        "browser connection is closed (sending {method})"
-      ))));
-    }
-    if method == "Browser.grantPermissions" {
-      if let Some(ctx_id) = params.get("browserContextId").and_then(serde_json::Value::as_str) {
-        lock_or_recover(&self.permissions_dirty_contexts).insert(ctx_id.to_string());
-      } else {
-        self.permissions_dirty_global.store(true, Ordering::Release);
-      }
-    } else if method == "Storage.setCookies" {
-      if let Some(ctx_id) = params.get("browserContextId").and_then(serde_json::Value::as_str) {
-        lock_or_recover(&self.cookies_dirty_contexts).insert(ctx_id.to_string());
-      } else {
-        self.cookies_dirty_global.store(true, Ordering::Release);
-      }
-    }
-    if let Some(sid) = session_id {
-      let pointer = method == "Input.dispatchTouchEvent"
-        || (method == "Input.dispatchMouseEvent"
-          && !(params.get("type").and_then(serde_json::Value::as_str) == Some("mouseMoved")
-            && params.get("x").and_then(serde_json::Value::as_i64) == Some(-1)
-            && params.get("y").and_then(serde_json::Value::as_i64) == Some(-1)));
-      let network = matches!(
-        method,
-        "Network.setCookie" | "Network.setCookies" | "Storage.setCookies" | "Page.reload"
-      ) || (method == "Page.navigate"
-        && params.get("url").and_then(serde_json::Value::as_str) != Some("about:blank"));
-      let session_state = !is_clean_session_command(method);
-      self.mark_session_dirty(sid, pointer, network, session_state);
-    }
-    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-    let mut data = Vec::with_capacity(128 + method.len() + session_id.map_or(0, str::len));
-    let _ = write!(data, r#"{{"id":{id},"method":"{method}","params":"#);
-    let params_start = data.len();
-    serde_json::to_writer(&mut data, params).map_err(|e| FerriError::Backend(format!("Serialize: {e}")))?;
-    let params_end = data.len();
-    if let Some(sid) = session_id {
-      let _ = write!(data, r#","sessionId":"{sid}"}}"#);
-    } else {
-      data.push(b'}');
-    }
-    data.push(0);
-
-    if tracing::enabled!(target: "ferridriver::cdp::send", tracing::Level::DEBUG) {
-      let params_str = std::str::from_utf8(&data[params_start..params_end]).unwrap_or("");
-      tracing::debug!(
-        target: "ferridriver::cdp::send",
-        id,
-        method,
-        params = truncate_for_log(params_str, 200),
-        "CDP >>",
-      );
-    }
-
-    let rx = self.register_command(id, session_id, method)?;
-    Ok((id, data, rx))
-  }
-
-  /// Build a CDP command from an already-serialized JSON `params` string.
-  ///
-  /// Allocates the exact wire frame once and copies `raw_params_json` directly
-  /// without walking or re-escaping a `serde_json::Value` tree.
-  pub(crate) fn build_command_raw(
-    &self,
-    session_id: Option<&str>,
-    method: &str,
-    raw_params_json: &str,
-  ) -> Result<(u64, Vec<u8>, oneshot::Receiver<CdpResult>)> {
-    use std::io::Write as _;
-
-    if self.is_disconnected() {
-      return Err(FerriError::target_closed(Some(format!(
-        "browser connection is closed (sending {method})"
-      ))));
-    }
-    if let Some(sid) = session_id {
-      let pointer = matches!(method, "Input.dispatchTouchEvent" | "Input.dispatchMouseEvent");
-      let network = matches!(
-        method,
-        "Network.setCookie" | "Network.setCookies" | "Storage.setCookies" | "Page.reload" | "Page.navigate"
-      );
-      let session_state = !is_clean_session_command(method);
-      self.mark_session_dirty(sid, pointer, network, session_state);
-    }
-    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-    let mut data = Vec::with_capacity(64 + method.len() + raw_params_json.len() + session_id.map_or(0, str::len));
-    let _ = write!(data, r#"{{"id":{id},"method":"{method}","params":"#);
-    data.extend_from_slice(raw_params_json.as_bytes());
-    if let Some(sid) = session_id {
-      let _ = write!(data, r#","sessionId":"{sid}"}}"#);
-    } else {
-      data.push(b'}');
-    }
-    data.push(0);
-
-    if tracing::enabled!(target: "ferridriver::cdp::send", tracing::Level::DEBUG) {
-      tracing::debug!(
-        target: "ferridriver::cdp::send",
-        id,
-        method,
-        params = truncate_for_log(raw_params_json, 200),
-        "CDP >>",
-      );
-    }
-
-    let rx = self.register_command(id, session_id, method)?;
-    Ok((id, data, rx))
   }
 
   pub(super) fn register_command(
@@ -595,13 +470,8 @@ impl CdpDispatcher {
     if id > 0 {
       // Response
       let payload = if env.error.is_empty() {
-        if env.result.is_empty() {
-          Ok(serde_json::Value::Object(serde_json::Map::new()))
-        } else {
-          let val: serde_json::Value =
-            serde_json::from_slice(env.result).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
-          Ok(val)
-        }
+        let result = if env.result.is_empty() { b"{}" } else { env.result };
+        Ok(result.into())
       } else {
         let msg_bytes = json_scan::error_message(env.error);
         let msg_str = std::str::from_utf8(msg_bytes).unwrap_or("CDP error");
@@ -616,7 +486,7 @@ impl CdpDispatcher {
           target: "ferridriver::cdp::recv",
           id,
           ok = payload.is_ok(),
-          payload = truncate_for_log(&format!("{payload:?}"), 200),
+          payload = truncate_for_log(&String::from_utf8_lossy(raw), 200),
           "CDP << response",
         );
       }
@@ -631,11 +501,11 @@ impl CdpDispatcher {
         let _ = entry.tx.send(payload);
       }
     } else {
-      self.dispatch_event(raw, &env);
+      self.dispatch_event(&env);
     }
   }
 
-  fn dispatch_event(&self, raw: &[u8], env: &json_scan::Envelope<'_>) {
+  fn dispatch_event(&self, env: &json_scan::Envelope<'_>) {
     // Event
     let method = env.method;
     let session_id = env.session_id;
@@ -660,104 +530,95 @@ impl CdpDispatcher {
       self.fail_session_pending(detached_session);
     }
 
-    if matches!(
-      method_str,
-      "Runtime.executionContextCreated"
-        | "Runtime.executionContextDestroyed"
-        | "Runtime.executionContextsCleared"
-        | "Runtime.bindingCalled"
-        | "Page.frameDetached"
-    ) {
-      let mut snapshots = lock_or_recover(&self.context_snapshots);
-      if method_str != "Runtime.bindingCalled" {
-        snapshots.observe(sid_str, method_str, raw);
-      }
-      self.dispatch_lifecycle(raw, env.params, method_str, sid_str);
-    } else {
-      self.dispatch_lifecycle(raw, env.params, method_str, sid_str);
-    }
-
     tracing::trace!(
       target: "ferridriver::cdp::recv",
       method = method_str,
       "CDP << event",
     );
 
-    self.fanout_event(raw, method_str, sid_str);
+    let is_context = matches!(
+      method_str,
+      "Runtime.executionContextCreated"
+        | "Runtime.executionContextDestroyed"
+        | "Runtime.executionContextsCleared"
+        | "Runtime.bindingCalled"
+        | "Page.frameDetached"
+    );
+    let is_target = matches!(method_str, "Target.attachedToTarget" | "Target.detachedFromTarget");
+    let listeners = self.listeners(method_str, sid_str);
+    let tracked = is_tracked(method_str) && self.lifecycle_trackers.contains_key(sid_str);
+    if !(is_context || is_target || tracked || listeners.any()) {
+      return;
+    }
+    let Some(message) = CdpMessage::new(method_str, sid_str, env.params).map(Arc::new) else {
+      return;
+    };
+    if is_context {
+      // Held over the tracker's turn, so that one registered meanwhile sees
+      // the event live or replayed, never both and never neither.
+      let mut snapshots = lock_or_recover(&self.context_snapshots);
+      snapshots.observe(sid_str, &message);
+      self.dispatch_lifecycle(&message, sid_str);
+    } else if tracked {
+      self.dispatch_lifecycle(&message, sid_str);
+    }
+    if is_target {
+      lock_or_recover(&self.iframe_targets).dispatch(&message);
+    }
+    self.fanout_event(&message, sid_str, listeners);
   }
 
-  fn fanout_event(&self, raw: &[u8], method_str: &str, sid_str: &str) {
-    let domain = method_str.split_once('.').map(|(domain, _)| domain);
-    let method_tx = self.method_event_txs.get(method_str).map(|entry| entry.clone());
-    let domain_tx = domain.and_then(|d| self.domain_event_txs.get(d).map(|entry| entry.clone()));
-    let global = self.event_tx.load();
-    let needs_global = global.as_ref().is_some_and(|sender| sender.receiver_count() > 0);
-    let needs_method = method_tx.as_ref().is_some_and(|tx| tx.receiver_count() > 0);
-    let needs_domain = domain_tx.as_ref().is_some_and(|tx| tx.receiver_count() > 0);
-    let has_method_taps = self
-      .method_taps
-      .get(method_str)
-      .is_some_and(|taps| taps.iter().any(|tap| tap.matches_session(sid_str)));
-    let has_domain_taps = domain.is_some_and(|d| {
-      self
-        .domain_taps
-        .get(d)
-        .is_some_and(|taps| taps.iter().any(|tap| tap.matches_session(sid_str)))
-    });
-    let has_wildcard_taps = self.has_wildcard_taps.load(Ordering::Acquire)
-      && lock_or_recover(&self.wildcard_taps)
-        .iter()
-        .any(|tap| tap.matches_session(sid_str));
-    let target_event = matches!(method_str, "Target.attachedToTarget" | "Target.detachedFromTarget");
-
-    if (target_event
-      || needs_global
-      || needs_method
-      || needs_domain
-      || has_method_taps
-      || has_domain_taps
-      || has_wildcard_taps)
-      && let Ok(msg) = serde_json::from_slice::<serde_json::Value>(raw)
-    {
-      let msg = Arc::new(msg);
-      if target_event {
-        lock_or_recover(&self.iframe_targets).dispatch(&msg);
-      }
-      // Taps first: state trackers must see the event before any
-      // best-effort broadcast consumer can react to it. Deliver under a
-      // shared shard read lock and only take an exclusive write lock to
-      // prune if a receiver was dropped.
-      if has_method_taps {
-        Self::deliver_to_taps(&self.method_taps, method_str, sid_str, &msg);
-      }
-      if has_domain_taps && let Some(d) = domain {
-        Self::deliver_to_taps(&self.domain_taps, d, sid_str, &msg);
-      }
-      if has_wildcard_taps {
-        let mut wildcard = lock_or_recover(&self.wildcard_taps);
-        send_to_taps(&mut wildcard, sid_str, &msg);
-        if wildcard.is_empty() {
-          self.has_wildcard_taps.store(false, Ordering::Release);
-        }
-      }
-      if needs_global && let Some(sender) = global.as_ref() {
-        let _ = sender.send(Arc::clone(&msg));
-      }
-      if needs_method && let Some(tx) = method_tx {
-        let _ = tx.send(Arc::clone(&msg));
-      }
-      if needs_domain && let Some(tx) = domain_tx {
-        let _ = tx.send(msg);
-      }
+  /// Who listens for an event of `method` on the session `sid`.
+  fn listeners(&self, method: &str, sid: &str) -> Listeners {
+    let listening = |tx: &broadcast::Sender<Arc<CdpMessage>>| tx.receiver_count() > 0;
+    let tapped = |taps: &Vec<EventTap>| taps.iter().any(|tap| tap.matches_session(sid));
+    let domain = method.split_once('.').map(|(domain, _)| domain);
+    Listeners {
+      global: self.event_tx.load_full().filter(|tx| listening(tx)),
+      method: self
+        .method_event_txs
+        .get(method)
+        .map(|entry| entry.clone())
+        .filter(listening),
+      domain: domain
+        .and_then(|domain| self.domain_event_txs.get(domain).map(|entry| entry.clone()))
+        .filter(listening),
+      method_taps: self.method_taps.get(method).is_some_and(|taps| tapped(&taps)),
+      domain_taps: domain.is_some_and(|domain| self.domain_taps.get(domain).is_some_and(|taps| tapped(&taps))),
+      wildcard_taps: self.has_wildcard_taps.load(Ordering::Acquire) && tapped(&lock_or_recover(&self.wildcard_taps)),
     }
   }
 
-  fn deliver_to_taps(
-    taps_map: &DashMap<&'static str, Vec<EventTap>>,
-    key: &str,
-    sid_str: &str,
-    msg: &Arc<serde_json::Value>,
-  ) {
+  fn fanout_event(&self, message: &Arc<CdpMessage>, sid: &str, listeners: Listeners) {
+    let method = message.method();
+    // Taps first: state trackers must see the event before any
+    // best-effort broadcast consumer can react to it. Deliver under a
+    // shared shard read lock and only take an exclusive write lock to
+    // prune if a receiver was dropped.
+    if listeners.method_taps {
+      Self::deliver_to_taps(&self.method_taps, method, sid, message);
+    }
+    if listeners.domain_taps
+      && let Some((domain, _)) = method.split_once('.')
+    {
+      Self::deliver_to_taps(&self.domain_taps, domain, sid, message);
+    }
+    if listeners.wildcard_taps {
+      let mut wildcard = lock_or_recover(&self.wildcard_taps);
+      send_to_taps(&mut wildcard, sid, message);
+      if wildcard.is_empty() {
+        self.has_wildcard_taps.store(false, Ordering::Release);
+      }
+    }
+    if let Some(sender) = listeners.global {
+      let _ = sender.send(Arc::clone(message));
+    }
+    for sender in [listeners.method, listeners.domain].into_iter().flatten() {
+      let _ = sender.send(Arc::clone(message));
+    }
+  }
+
+  fn deliver_to_taps(taps_map: &DashMap<&'static str, Vec<EventTap>>, key: &str, sid_str: &str, msg: &Arc<CdpMessage>) {
     let prune = taps_map
       .get(key)
       .is_some_and(|taps| send_to_taps_read(&taps, sid_str, msg));
@@ -777,160 +638,128 @@ impl CdpDispatcher {
   ///
   /// `Inspector.targetCrashed` sets `crashed` and wakes waiters so
   /// goto/reload return immediately instead of stalling until timeout.
-  fn dispatch_lifecycle(&self, raw: &[u8], params: &[u8], method_str: &str, key: &str) {
-    if let Some(tracker) = self.lifecycle_trackers.get(key) {
-      (tracker.frame_observer)(raw, method_str);
-      match method_str {
-        "Page.frameNavigated" => {
-          let frame = json_scan::json_field(params, b"frame");
-          let parent_id = json_scan::json_field(frame, b"parentId");
-          if !parent_id.is_empty() {
+  fn dispatch_lifecycle(&self, message: &CdpMessage, key: &str) {
+    let Some(tracker) = self.lifecycle_trackers.get(key) else {
+      return;
+    };
+    (tracker.frame_observer)(message);
+    let Some(event) = message.event() else {
+      return;
+    };
+    {
+      let mut state = lock_or_recover(&tracker.state);
+      match event {
+        CdpEvent::PageFrameNavigated(event) => {
+          if event.frame.parent_id.is_some() {
             // Subframe commit — leave main-frame lifecycle untouched.
             return;
           }
-          let loader_id = json_scan::json_string(json_scan::json_field(frame, b"loaderId"));
-          // Allocate the owned loaderId string BEFORE taking the lock so the
-          // critical section holds no heap work — only the two field stores.
-          let loader_id_owned = std::str::from_utf8(loader_id).unwrap_or("").to_string();
-          {
-            let mut state = lock_or_recover(&tracker.state);
-            state.current_loader_id = loader_id_owned;
-            state.fired = crate::backend::cdp::LC_COMMIT;
-            state.nav_committed_seq = state.nav_committed_seq.wrapping_add(1);
-          }
-          tracker.notify.notify_waiters();
+          state.current_loader_id.clone_from(&event.frame.loader_id);
+          state.fired = crate::backend::cdp::LC_COMMIT;
+          state.nav_committed_seq = state.nav_committed_seq.wrapping_add(1);
         },
-        "Page.navigatedWithinDocument" => {
-          let frame_id = json_scan::json_string(json_scan::json_field(params, b"frameId"));
-          let frame_id_owned = std::str::from_utf8(frame_id).unwrap_or("").to_string();
-          {
-            let mut state = lock_or_recover(&tracker.state);
-            state.same_document_seq = state.same_document_seq.wrapping_add(1);
-            state.same_document_frame = frame_id_owned;
-          }
-          tracker.notify.notify_waiters();
+        CdpEvent::PageNavigatedWithinDocument(event) => {
+          state.same_document_seq = state.same_document_seq.wrapping_add(1);
+          state.same_document_frame.clone_from(&event.frame_id);
         },
-        "Page.frameStartedNavigating" => {
-          // A navigation began (any frame). Bump the generation counter so a
-          // post-input settle knows the action created a navigation and must
-          // wait for it to commit. Main-frame filtering is done by the waiter
-          // (it waits for the main-frame loader to change, bounded), so a
-          // subframe nav here costs at most the bounded settle, never a hang.
-          {
-            let mut state = lock_or_recover(&tracker.state);
-            state.nav_started_seq = state.nav_started_seq.wrapping_add(1);
-          }
-          tracker.notify.notify_waiters();
-        },
-        "Page.lifecycleEvent" => {
-          let loader_id = json_scan::json_string(json_scan::json_field(params, b"loaderId"));
-          let loader_id_str = std::str::from_utf8(loader_id).unwrap_or("");
-          let name = json_scan::json_string(json_scan::json_field(params, b"name"));
-          let name_str = std::str::from_utf8(name).unwrap_or("");
-          let event_name = match name_str {
-            "DOMContentLoaded" => Some(crate::backend::cdp::LC_DOMCONTENTLOADED),
-            "load" => Some(crate::backend::cdp::LC_LOAD),
-            _ => None,
+        // A navigation began (any frame). Bump the generation counter so a
+        // post-input settle knows the action created a navigation and must
+        // wait for it to commit. Main-frame filtering is done by the waiter
+        // (it waits for the main-frame loader to change, bounded), so a
+        // subframe nav here costs at most the bounded settle, never a hang.
+        CdpEvent::PageFrameStartedNavigating(_) => state.nav_started_seq = state.nav_started_seq.wrapping_add(1),
+        // Strict loaderId match. A subframe lifecycle event carries the
+        // subframe's loaderId, which never matches the main frame's.
+        // `CdpPage::goto` seeds `current_loader_id` from the
+        // `Page.navigate` answer before it awaits any lifecycle event, so
+        // it is known before the first `Page.frameNavigated` lands.
+        CdpEvent::PageLifecycleEvent(event) => {
+          let fired = match event.name.as_str() {
+            "DOMContentLoaded" => crate::backend::cdp::LC_DOMCONTENTLOADED,
+            "load" => crate::backend::cdp::LC_LOAD,
+            _ => return,
           };
-          if let Some(event_flag) = event_name {
-            // Strict loaderId match. A subframe lifecycle event carries
-            // the subframe's loaderId, which never matches the main
-            // frame's `current_loader_id`. The previous "or is_empty()"
-            // relaxation was a workaround for the initial-nav case
-            // where `current_loader_id` is unset before the first
-            // `Page.frameNavigated` lands; we drop it because the
-            // wrapper now seeds `current_loader_id` from the
-            // `Page.navigate` response (see
-            // `crates/ferridriver/src/backend/cdp/mod.rs::CdpPage::goto`)
-            // before awaiting any lifecycle event.
-            //
-            // The critical section holds only the compare-and-set; the
-            // `loader_id_str` borrows the incoming buffer (no allocation),
-            // and `notify_waiters` runs after the guard drops.
-            let matched = {
-              let mut state = lock_or_recover(&tracker.state);
-              if state.current_loader_id == loader_id_str {
-                state.fired |= event_flag;
-                true
-              } else {
-                false
-              }
-            };
-            if matched {
-              tracker.notify.notify_waiters();
-            }
+          if state.current_loader_id != event.loader_id {
+            return;
           }
+          state.fired |= fired;
         },
-        "Inspector.targetCrashed" => {
-          let mut state = lock_or_recover(&tracker.state);
-          state.crashed = true;
-          drop(state);
-          tracker.notify.notify_waiters();
-        },
-        _ => {},
+        CdpEvent::InspectorTargetCrashed => state.crashed = true,
+        _ => return,
       }
     }
+    tracker.notify.notify_waiters();
   }
 }
 
-pub(super) fn navigated_frame(frame: &serde_json::Value) -> crate::backend::FrameInfo {
-  let text = |key: &str| frame.get(key).and_then(serde_json::Value::as_str).unwrap_or("");
-  let base_url = text("url");
-  let fragment = text("urlFragment");
-  let url = if fragment.is_empty() {
-    base_url.to_string()
-  } else {
-    format!("{base_url}{fragment}")
-  };
-  crate::backend::FrameInfo {
-    frame_id: text("id").to_string(),
-    parent_frame_id: frame
-      .get("parentId")
-      .and_then(serde_json::Value::as_str)
-      .map(str::to_owned),
-    name: text("name").to_string(),
-    url,
+/// Who listens for one event.
+struct Listeners {
+  global: Option<Arc<broadcast::Sender<Arc<CdpMessage>>>>,
+  method: Option<broadcast::Sender<Arc<CdpMessage>>>,
+  domain: Option<broadcast::Sender<Arc<CdpMessage>>>,
+  method_taps: bool,
+  domain_taps: bool,
+  wildcard_taps: bool,
+}
+
+impl Listeners {
+  fn any(&self) -> bool {
+    self.global.is_some()
+      || self.method.is_some()
+      || self.domain.is_some()
+      || self.method_taps
+      || self.domain_taps
+      || self.wildcard_taps
   }
 }
 
-pub(super) fn frame_event(raw: &[u8], method: &str) -> Option<crate::events::PageEvent> {
-  use crate::events::PageEvent;
-  if !matches!(
+/// Whether the lifecycle of a page follows events of `method`.
+fn is_tracked(method: &str) -> bool {
+  matches!(
     method,
-    "Page.frameAttached" | "Page.frameDetached" | "Page.frameNavigated" | "Page.navigatedWithinDocument"
-  ) {
-    return None;
+    "Page.frameAttached"
+      | "Page.frameNavigated"
+      | "Page.navigatedWithinDocument"
+      | "Page.frameStartedNavigating"
+      | "Page.lifecycleEvent"
+      | "Inspector.targetCrashed"
+  )
+}
+
+fn minus_one(number: &[u8]) -> bool {
+  matches!(number, b"-1" | b"-1.0")
+}
+
+pub(in crate::backend::cdp) fn navigated_frame(frame: &Frame) -> crate::backend::FrameInfo {
+  crate::backend::FrameInfo {
+    frame_id: frame.id.clone(),
+    parent_frame_id: frame.parent_id.clone(),
+    name: frame.name.clone().unwrap_or_default(),
+    url: frame.url.clone() + frame.url_fragment.as_deref().unwrap_or_default(),
   }
-  let params: serde_json::Value = serde_json::from_slice(json_scan::json_field(raw, b"params")).ok()?;
-  let text = |key: &str| {
-    params
-      .get(key)
-      .and_then(serde_json::Value::as_str)
-      .unwrap_or("")
-      .to_string()
+}
+
+pub(super) fn frame_event(event: &CdpEvent) -> Option<crate::events::PageEvent> {
+  use crate::events::PageEvent;
+  let unnamed = |frame_id: &str, parent: Option<&str>, url: &str| crate::backend::FrameInfo {
+    frame_id: frame_id.to_owned(),
+    parent_frame_id: parent.map(str::to_owned),
+    name: String::new(),
+    url: url.to_owned(),
   };
-  match method {
-    "Page.frameAttached" => Some(PageEvent::FrameAttached(crate::backend::FrameInfo {
-      frame_id: text("frameId"),
-      parent_frame_id: params
-        .get("parentFrameId")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned),
-      name: String::new(),
-      url: String::new(),
-    })),
-    "Page.frameDetached" => Some(PageEvent::FrameDetached {
-      frame_id: text("frameId"),
-    }),
-    "Page.frameNavigated" => Some(PageEvent::FrameNavigated(navigated_frame(params.get("frame")?))),
-    "Page.navigatedWithinDocument" => Some(PageEvent::FrameNavigatedWithinDocument(crate::backend::FrameInfo {
-      frame_id: text("frameId"),
-      parent_frame_id: None,
-      name: String::new(),
-      url: text("url"),
-    })),
-    _ => None,
-  }
+  Some(match event {
+    CdpEvent::PageFrameAttached(event) => {
+      PageEvent::FrameAttached(unnamed(&event.frame_id, Some(&event.parent_frame_id), ""))
+    },
+    CdpEvent::PageFrameDetached(event) => PageEvent::FrameDetached {
+      frame_id: event.frame_id.clone(),
+    },
+    CdpEvent::PageFrameNavigated(event) => PageEvent::FrameNavigated(navigated_frame(&event.frame)),
+    CdpEvent::PageNavigatedWithinDocument(event) => {
+      PageEvent::FrameNavigatedWithinDocument(unnamed(&event.frame_id, None, &event.url))
+    },
+    _ => return None,
+  })
 }
 
 impl Drop for CdpDispatcher {

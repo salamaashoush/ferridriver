@@ -739,13 +739,14 @@ mod tests {
         url: "https://site.example/app.js".into(),
         script_id: "1".into(),
         source: Some("a".repeat(100)),
-        functions: vec![json!({
+        functions: serde_json::from_value(json!([{
           "functionName": "",
           "ranges": [
             { "startOffset": 0, "endOffset": 100, "count": 1 },
             { "startOffset": 40, "endOffset": 100, "count": 0 }
           ]
-        })],
+        }]))
+        .unwrap(),
       },
       // Anonymous script without URL is filtered out.
       JsCoverageEntry {

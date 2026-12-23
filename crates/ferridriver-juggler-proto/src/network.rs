@@ -70,7 +70,7 @@ pub struct ResponseReceivedEvent {
   pub request_id: String,
   pub from_cache: bool,
   #[serde(rename = "remoteIPAddress", skip_serializing_if = "Option::is_none")]
-  pub remote_ipaddress: Option<String>,
+  pub remote_ip_address: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub remote_port: Option<i64>,
   pub status: u32,

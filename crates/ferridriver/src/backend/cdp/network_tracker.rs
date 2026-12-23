@@ -1,6 +1,15 @@
 //! CDP per-page network request/response tracking, `WebMCP` invocation guard, and cookie conversion.
 
+use ferridriver_cdp_proto::network::{
+  Cookie, CookieParam, CookieSameSite, LoadingFailedEvent, LoadingFinishedEvent, RequestWillBeSentEvent,
+  RequestWillBeSentExtraInfoEvent, ResourceTiming, Response as ToldResponse, ResponseReceivedEvent,
+  ResponseReceivedExtraInfoEvent, WebSocketCreatedEvent, WebSocketFrame, WebSocketFrameErrorEvent,
+};
+use ferridriver_types::protocol::name_of;
+
 use super::*;
+use crate::backend::SameSite;
+use crate::network::WebSocketPayload;
 
 // ── NetworkTracker ─────────────────────────────────────────────────────────
 //
@@ -67,63 +76,25 @@ impl NetworkTracker {
 
   pub(super) async fn on_request_will_be_sent(
     self: &Arc<Self>,
-    params: &serde_json::Value,
+    event: &RequestWillBeSentEvent,
     network_log: &Arc<RwLock<Vec<NetworkRequest>>>,
     emitter: &crate::events::EventEmitter,
   ) {
-    let request_id = params
-      .get("requestId")
-      .and_then(|v| v.as_str())
-      .unwrap_or("")
-      .to_string();
-    if request_id.is_empty() {
-      return;
-    }
-    let req = params.get("request");
-    let url = req
-      .and_then(|r| r.get("url"))
-      .and_then(|v| v.as_str())
-      .unwrap_or("")
-      .to_string();
-    let method = req
-      .and_then(|r| r.get("method"))
-      .and_then(|v| v.as_str())
-      .unwrap_or("GET")
-      .to_string();
-    let resource_type = params.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let mut headers = req
-      .and_then(|r| r.get("headers"))
-      .and_then(|h| h.as_object())
-      .map_or_default(|obj| {
-        obj
-          .iter()
-          .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
-          .collect::<Headers>()
-      });
+    let request_id = event.request_id.clone();
+    let request = &event.request;
+    let mut headers: Headers = request.headers.clone().into_iter().collect();
     if let Some(store) = self.scoped_secrets.load_full() {
       store.scrub_headers(&mut headers);
     }
-    let post_data = req
-      .and_then(|r| r.get("postData"))
-      .and_then(|v| v.as_str())
-      .map(|s| s.as_bytes().to_vec());
-    let frame_id = params
-      .get("frameId")
-      .and_then(|v| v.as_str())
-      .map(std::string::ToString::to_string);
-    let is_navigation_request = params
-      .get("loaderId")
-      .and_then(|v| v.as_str())
-      .is_some_and(|loader| params.get("requestId").and_then(|v| v.as_str()) == Some(loader));
 
     // Redirect detection: when redirectResponse is set we synthesise a
     // Response on the prior request, then create a NEW request linked
     // to it via redirected_from. Same CDP requestId is reused for the
     // chain, so we re-key the prior in the tracker map.
-    let redirected_from = if let Some(redirect_resp) = params.get("redirectResponse") {
+    let redirected_from = if let Some(redirect_resp) = &event.redirect_response {
       let prev = lock_map(&self.requests).remove(&request_id);
       if let Some(prev) = prev {
-        let synthesised = self.build_response_from_value(prev.clone(), redirect_resp, &request_id);
+        let synthesised = self.build_response(prev.clone(), redirect_resp, &request_id);
         prev.set_response(&synthesised).await;
         synthesised.finish_success().await;
         emitter.emit(crate::events::PageEvent::Response(synthesised));
@@ -140,24 +111,21 @@ impl NetworkTracker {
 
     // `wallTime` is epoch seconds — the one wall-clock sample CDP
     // provides for a request (`ResourceTiming.requestTime` is monotonic).
-    let timing = params
-      .get("wallTime")
-      .and_then(serde_json::Value::as_f64)
-      .filter(|wall| *wall > 0.0)
-      .map(|wall| network::RequestTiming {
-        start_time: wall * 1000.0,
-        ..network::RequestTiming::empty()
-      });
+    let timing = (event.wall_time > 0.0).then(|| network::RequestTiming {
+      start_time: event.wall_time * 1000.0,
+      ..network::RequestTiming::empty()
+    });
 
     let new_request = network::Request::new(RequestInit {
       id: request_id.clone(),
-      url,
-      method,
-      resource_type,
-      is_navigation_request,
-      post_data,
+      url: request.url.clone(),
+      method: request.method.clone(),
+      resource_type: event.r#type.map_or_default(name_of),
+      // CDP marks a document's request by naming it after its loader.
+      is_navigation_request: event.request_id == event.loader_id,
+      post_data: request.post_data.as_ref().map(|body| body.clone().into_bytes()),
       headers,
-      frame_id,
+      frame_id: event.frame_id.clone(),
       page_guid: Some(self.target_id.to_string()),
       redirected_from,
       timing,
@@ -192,11 +160,9 @@ impl NetworkTracker {
     emitter.emit(crate::events::PageEvent::Request(new_request));
   }
 
-  pub(super) async fn on_request_extra_info(self: &Arc<Self>, params: &serde_json::Value) {
-    let Some(request_id) = params.get("requestId").and_then(|v| v.as_str()) else {
-      return;
-    };
-    let mut raw = parse_raw_headers(params.get("headers"));
+  pub(super) async fn on_request_extra_info(self: &Arc<Self>, event: &RequestWillBeSentExtraInfoEvent) {
+    let request_id = event.request_id.as_str();
+    let mut raw = raw_headers(&event.headers);
     if let Some(store) = self.scoped_secrets.load_full() {
       store.scrub_header_entries(&mut raw);
     }
@@ -210,19 +176,14 @@ impl NetworkTracker {
 
   pub(super) async fn on_response_received(
     self: &Arc<Self>,
-    params: &serde_json::Value,
+    event: &ResponseReceivedEvent,
     emitter: &crate::events::EventEmitter,
   ) {
-    let Some(request_id) = params.get("requestId").and_then(|v| v.as_str()) else {
-      return;
-    };
+    let request_id = event.request_id.as_str();
     let Some(req) = lock_map(&self.requests).get(request_id).cloned() else {
       return;
     };
-    let Some(resp_value) = params.get("response") else {
-      return;
-    };
-    let response = self.build_response_from_value(req.clone(), resp_value, request_id);
+    let response = self.build_response(req.clone(), &event.response, request_id);
     let extras = lock_map(&self.pending_response_extra).remove(request_id);
     if let Some(extras) = extras {
       response.set_raw_headers(extras).await;
@@ -232,11 +193,9 @@ impl NetworkTracker {
     emitter.emit(crate::events::PageEvent::Response(response));
   }
 
-  pub(super) async fn on_response_extra_info(self: &Arc<Self>, params: &serde_json::Value) {
-    let Some(request_id) = params.get("requestId").and_then(|v| v.as_str()) else {
-      return;
-    };
-    let raw = parse_raw_headers(params.get("headers"));
+  pub(super) async fn on_response_extra_info(self: &Arc<Self>, event: &ResponseReceivedExtraInfoEvent) {
+    let request_id = event.request_id.as_str();
+    let raw = raw_headers(&event.headers);
     let resp = lock_map(&self.responses).get(request_id).cloned();
     if let Some(resp) = resp {
       resp.set_raw_headers(raw).await;
@@ -247,19 +206,14 @@ impl NetworkTracker {
 
   pub(super) async fn on_loading_finished(
     self: &Arc<Self>,
-    params: &serde_json::Value,
+    event: &LoadingFinishedEvent,
     emitter: &crate::events::EventEmitter,
   ) {
-    let Some(request_id) = params.get("requestId").and_then(|v| v.as_str()) else {
-      return;
-    };
+    let request_id = event.request_id.as_str();
     let Some(req) = lock_map(&self.requests).get(request_id).cloned() else {
       return;
     };
-    let total_encoded = params
-      .get("encodedDataLength")
-      .and_then(serde_json::Value::as_f64)
-      .unwrap_or(0.0);
+    let total_encoded = event.encoded_data_length;
     if total_encoded > 0.0 {
       // Best-effort allocation of `encodedDataLength` to body vs
       // headers. CDP doesn't split it — Playwright treats the full
@@ -280,20 +234,17 @@ impl NetworkTracker {
 
   pub(super) async fn on_loading_failed(
     self: &Arc<Self>,
-    params: &serde_json::Value,
+    event: &LoadingFailedEvent,
     emitter: &crate::events::EventEmitter,
   ) {
-    let Some(request_id) = params.get("requestId").and_then(|v| v.as_str()) else {
-      return;
-    };
+    let request_id = event.request_id.as_str();
     let Some(req) = lock_map(&self.requests).get(request_id).cloned() else {
       return;
     };
-    let error_text = params
-      .get("errorText")
-      .and_then(|v| v.as_str())
-      .unwrap_or("net::ERR_FAILED")
-      .to_string();
+    let error_text = match event.error_text.as_str() {
+      "" => "net::ERR_FAILED".to_string(),
+      text => text.to_string(),
+    };
     req.set_failure(error_text.clone());
     let resp = lock_map(&self.responses).get(request_id).cloned();
     if let Some(resp) = resp {
@@ -304,130 +255,72 @@ impl NetworkTracker {
 
   pub(super) fn on_websocket_created(
     self: &Arc<Self>,
-    params: &serde_json::Value,
+    event: &WebSocketCreatedEvent,
     emitter: &crate::events::EventEmitter,
   ) {
-    let Some(request_id) = params.get("requestId").and_then(|v| v.as_str()) else {
-      return;
-    };
-    let url = params.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let ws = WebSocket::new(url);
+    let request_id = event.request_id.as_str();
+    let ws = WebSocket::new(event.url.clone());
     lock_map(&self.websockets).insert(request_id.to_string(), ws.clone());
     emitter.emit(crate::events::PageEvent::WebSocket(ws));
   }
 
-  pub(super) fn on_websocket_frame_sent(self: &Arc<Self>, params: &serde_json::Value) {
-    let Some(request_id) = params.get("requestId").and_then(|v| v.as_str()) else {
-      return;
-    };
-    let Some(payload) = crate::network::websocket_frame_payload(params) else {
-      return;
-    };
-    if let Some(ws) = lock_map(&self.websockets).get(request_id) {
-      ws.emit_frame_sent(payload);
+  /// `deliver` a frame that carries something to the socket of `request_id`.
+  pub(super) fn on_websocket_frame(
+    self: &Arc<Self>,
+    request_id: &str,
+    frame: &WebSocketFrame,
+    deliver: impl FnOnce(&WebSocket, WebSocketPayload),
+  ) {
+    let payload = opcode(frame).and_then(|opcode| WebSocketPayload::of_frame(opcode, frame.payload_data.clone()));
+    if let Some(payload) = payload
+      && let Some(ws) = lock_map(&self.websockets).get(request_id)
+    {
+      deliver(ws, payload);
     }
   }
 
-  pub(super) fn on_websocket_frame_received(self: &Arc<Self>, params: &serde_json::Value) {
-    let Some(request_id) = params.get("requestId").and_then(|v| v.as_str()) else {
-      return;
-    };
-    let Some(payload) = crate::network::websocket_frame_payload(params) else {
-      return;
-    };
-    if let Some(ws) = lock_map(&self.websockets).get(request_id) {
-      ws.emit_frame_received(payload);
+  pub(super) fn on_websocket_error(self: &Arc<Self>, event: &WebSocketFrameErrorEvent) {
+    if let Some(ws) = lock_map(&self.websockets).get(&event.request_id) {
+      ws.emit_error(event.error_message.clone());
     }
   }
 
-  pub(super) fn on_websocket_error(self: &Arc<Self>, params: &serde_json::Value) {
-    let Some(request_id) = params.get("requestId").and_then(|v| v.as_str()) else {
-      return;
-    };
-    let msg = params
-      .get("errorMessage")
-      .and_then(|v| v.as_str())
-      .unwrap_or("WebSocket error")
-      .to_string();
-    if let Some(ws) = lock_map(&self.websockets).get(request_id) {
-      ws.emit_error(msg);
-    }
-  }
-
-  pub(super) fn on_websocket_closed(self: &Arc<Self>, params: &serde_json::Value) {
-    let Some(request_id) = params.get("requestId").and_then(|v| v.as_str()) else {
-      return;
-    };
+  pub(super) fn on_websocket_closed(self: &Arc<Self>, request_id: &str) {
     let ws = lock_map(&self.websockets).remove(request_id);
     if let Some(ws) = ws {
       ws.emit_close();
     }
   }
 
-  fn build_response_from_value(
-    self: &Arc<Self>,
-    request: network::Request,
-    resp: &serde_json::Value,
-    request_id: &str,
-  ) -> Response {
-    let url = resp.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let status = resp.get("status").and_then(serde_json::Value::as_i64).unwrap_or(0);
-    let status_text = resp
-      .get("statusText")
-      .and_then(|v| v.as_str())
-      .unwrap_or("")
-      .to_string();
-    let from_service_worker = resp
-      .get("fromServiceWorker")
-      .and_then(serde_json::Value::as_bool)
-      .unwrap_or(false);
-    let http_version = resp
-      .get("protocol")
-      .and_then(|v| v.as_str())
-      .map(std::string::ToString::to_string);
-    let headers = resp.get("headers").and_then(|h| h.as_object()).map_or_default(|obj| {
-      obj
-        .iter()
-        .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
-        .collect::<Headers>()
+  fn build_response(self: &Arc<Self>, request: network::Request, told: &ToldResponse, request_id: &str) -> Response {
+    let headers: Headers = told.headers.clone().into_iter().collect();
+    let port = told.remote_port.and_then(|port| u16::try_from(port).ok()).unwrap_or(0);
+    let remote_addr = told
+      .remote_ip_address
+      .clone()
+      .map(|ip_address| RemoteAddr { ip_address, port });
+    let security_details = told.security_details.as_ref().map(|details| SecurityDetails {
+      protocol: Some(details.protocol.clone()),
+      subject_name: Some(details.subject_name.clone()),
+      issuer: Some(details.issuer.clone()),
+      valid_from: Some(details.valid_from),
+      valid_to: Some(details.valid_to),
     });
-    let remote_addr = resp.get("remoteIPAddress").and_then(|v| v.as_str()).map(|ip| {
-      let port = resp
-        .get("remotePort")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|p| u16::try_from(p).ok())
-        .unwrap_or(0);
-      RemoteAddr {
-        ip_address: ip.to_string(),
-        port,
-      }
-    });
-    let security = resp
-      .get("securityDetails")
-      .and_then(|s| s.as_object())
-      .map(|obj| SecurityDetails {
-        protocol: obj.get("protocol").and_then(|v| v.as_str()).map(String::from),
-        subject_name: obj.get("subjectName").and_then(|v| v.as_str()).map(String::from),
-        issuer: obj.get("issuer").and_then(|v| v.as_str()).map(String::from),
-        valid_from: obj.get("validFrom").and_then(serde_json::Value::as_f64),
-        valid_to: obj.get("validTo").and_then(serde_json::Value::as_f64),
-      });
-    let timing = resp.get("timing").map_or_default(parse_timing);
-    request.update_timing(timing);
+    request.update_timing(told.timing.as_ref().map_or_default(request_timing));
 
     let body_fn = self.make_response_body_fn(request_id);
     let raw_headers_fn = provisional_raw_headers_fn(&headers);
 
     Response::new(ResponseInit {
       request,
-      url,
-      status,
-      status_text,
-      from_service_worker,
-      http_version,
+      url: told.url.clone(),
+      status: told.status,
+      status_text: told.status_text.clone(),
+      from_service_worker: told.from_service_worker == Some(true),
+      http_version: told.protocol.clone(),
       headers,
       remote_addr,
-      security_details: security,
+      security_details,
       body_fn: Some(body_fn),
       raw_headers_fn,
     })
@@ -466,43 +359,39 @@ impl NetworkTracker {
   }
 }
 
-pub(super) fn parse_raw_headers(headers: Option<&serde_json::Value>) -> Vec<HeaderEntry> {
-  let Some(headers) = headers else {
-    return Vec::new();
-  };
-  let Some(obj) = headers.as_object() else {
-    return Vec::new();
-  };
-  let mut out = Vec::with_capacity(obj.len());
-  for (name, value) in obj {
-    let raw = value.as_str().unwrap_or("");
-    // CDP joins duplicate header values with `\n`; explode them back so
-    // Playwright's `headersArray()` shape is preserved.
-    for part in raw.split('\n') {
-      out.push(HeaderEntry {
-        name: name.clone(),
-        value: part.to_string(),
-      });
-    }
-  }
-  out
+/// The kind of a frame. Chromium tells it as a number of any sort.
+fn opcode(frame: &WebSocketFrame) -> Option<u32> {
+  u32::try_from(f64_to_u64_saturating(frame.opcode)).ok()
 }
 
-pub(super) fn parse_timing(value: &serde_json::Value) -> RequestTiming {
-  let f = |key: &str, default: f64| value.get(key).and_then(serde_json::Value::as_f64).unwrap_or(default);
+fn raw_headers(headers: &std::collections::BTreeMap<String, String>) -> Vec<HeaderEntry> {
+  // CDP joins duplicate header values with `\n`; explode them back so
+  // Playwright's `headersArray()` shape is preserved.
+  headers
+    .iter()
+    .flat_map(|(name, value)| {
+      value.split('\n').map(|value| HeaderEntry {
+        name: name.clone(),
+        value: value.to_string(),
+      })
+    })
+    .collect()
+}
+
+fn request_timing(timing: &ResourceTiming) -> RequestTiming {
   RequestTiming {
     // CDP `requestTime` is MONOTONIC seconds, not wall clock — the
     // request's epoch-ms anchor (from `requestWillBeSent.wallTime`)
     // survives the merge in `Request::update_timing`.
     start_time: 0.0,
-    domain_lookup_start: f("dnsStart", -1.0),
-    domain_lookup_end: f("dnsEnd", -1.0),
-    connect_start: f("connectStart", -1.0),
-    secure_connection_start: f("sslStart", -1.0),
-    connect_end: f("connectEnd", -1.0),
-    request_start: f("sendStart", -1.0),
-    response_start: f("receiveHeadersStart", -1.0),
-    response_end: f("receiveHeadersEnd", -1.0),
+    domain_lookup_start: timing.dns_start,
+    domain_lookup_end: timing.dns_end,
+    connect_start: timing.connect_start,
+    secure_connection_start: timing.ssl_start,
+    connect_end: timing.connect_end,
+    request_start: timing.send_start,
+    response_start: timing.receive_headers_start.unwrap_or(-1.0),
+    response_end: timing.receive_headers_end,
   }
 }
 
@@ -536,62 +425,62 @@ impl Drop for PendingWebMcpInvocation {
   }
 }
 
-/// A cookie as `Storage.getCookies` / `Network.getCookies` return it.
-pub(super) fn cookie_from_cdp(c: &serde_json::Value) -> CookieData {
+/// A cookie as `Storage.getCookies` and `Network.getCookies` return it.
+pub(super) fn cookie_from_cdp(cookie: Cookie) -> CookieData {
   CookieData {
-    name: c.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-    value: c.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-    domain: c.get("domain").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-    path: c.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-    secure: c.get("secure").and_then(serde_json::Value::as_bool).unwrap_or(false),
-    http_only: c.get("httpOnly").and_then(serde_json::Value::as_bool).unwrap_or(false),
-    expires: c.get("expires").and_then(serde_json::Value::as_f64),
-    same_site: c
-      .get("sameSite")
-      .and_then(|v| v.as_str())
-      .and_then(|v| v.parse::<super::super::SameSite>().ok()),
+    name: cookie.name,
+    value: cookie.value,
+    domain: cookie.domain,
+    path: cookie.path,
+    secure: cookie.secure,
+    http_only: cookie.http_only,
+    // -1 is a cookie of the session, and 0 one nobody told of.
+    expires: (cookie.expires != 0.0).then_some(cookie.expires),
+    same_site: cookie.same_site.and_then(|same_site| match same_site {
+      CookieSameSite::Strict => Some(SameSite::Strict),
+      CookieSameSite::Lax => Some(SameSite::Lax),
+      CookieSameSite::None => Some(SameSite::None),
+      CookieSameSite::Unknown => None,
+    }),
     url: None,
-    partition_key: c
-      .get("partitionKey")
-      .and_then(ferridriver_cdp_proto::network::parse_cdp_partition_key),
+    partition_key: cookie.partition_key.map(|key| key.top_level_site),
   }
 }
 
-/// A cookie as `Network.setCookie` and `Storage.setCookies` take it
-/// (`Network.CookieParam`). Playwright's `SetNetworkCookieParam.url` is
-/// forwarded: the browser derives domain and path from it, so
-/// `addCookies([{ name, value, url }])` works without either.
-pub(super) fn cookie_to_cdp(cookie: &CookieData) -> serde_json::Value {
-  let mut params = serde_json::json!({
-      "name": cookie.name,
-      "value": cookie.value,
-  });
-  if let Some(u) = &cookie.url {
-    params["url"] = serde_json::json!(u);
+/// A cookie as `Network.setCookie` and `Storage.setCookies` take it.
+/// Playwright's `SetNetworkCookieParam.url` is forwarded: the browser
+/// derives domain and path from it, so `addCookies([{ name, value, url }])`
+/// works without either.
+pub(super) fn cookie_to_cdp(cookie: &CookieData) -> CookieParam {
+  let given = |text: &String| (!text.is_empty()).then(|| text.clone());
+  CookieParam {
+    name: cookie.name.clone(),
+    value: cookie.value.clone(),
+    url: cookie.url.clone(),
+    domain: given(&cookie.domain),
+    path: given(&cookie.path),
+    secure: Some(cookie.secure),
+    http_only: Some(cookie.http_only),
+    expires: cookie.expires,
+    same_site: cookie.same_site.map(|same_site| match same_site {
+      SameSite::Strict => CookieSameSite::Strict,
+      SameSite::Lax => CookieSameSite::Lax,
+      SameSite::None => CookieSameSite::None,
+    }),
+    partition_key: cookie.partition_key.as_deref().map(Into::into),
+    ..CookieParam::default()
   }
-  if !cookie.domain.is_empty() {
-    params["domain"] = serde_json::json!(cookie.domain);
-  }
-  if !cookie.path.is_empty() {
-    params["path"] = serde_json::json!(cookie.path);
-  }
-  params["secure"] = serde_json::json!(cookie.secure);
-  params["httpOnly"] = serde_json::json!(cookie.http_only);
-  if let Some(e) = cookie.expires {
-    params["expires"] = serde_json::json!(e);
-  }
-  if let Some(ss) = cookie.same_site {
-    params["sameSite"] = serde_json::json!(ss.as_str());
-  }
-  if let Some(pk) = &cookie.partition_key {
-    params["partitionKey"] = serde_json::json!(ferridriver_cdp_proto::network::cdp_partition_key_param(pk));
-  }
-  params
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+  use serde_json::json;
+
+  /// Read what a browser sent, with what its protocol always says.
+  fn told<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
+    serde_json::from_value(value).unwrap()
+  }
   use crate::backend::cdp::transport::CdpDispatcher;
 
   #[tokio::test]
@@ -611,7 +500,9 @@ mod tests {
 
     tracker
       .on_request_will_be_sent(
-        &serde_json::json!({
+        &told(json!({
+          "loaderId": "loader",
+          "initiator": { "type": "script" },
           "requestId": "req-1",
           "request": {
             "url": "https://example.test/api",
@@ -622,14 +513,16 @@ mod tests {
             }
           },
           "type": "Fetch"
-        }),
+        })),
         &network_log,
         &emitter,
       )
       .await;
     tracker
       .on_response_received(
-        &serde_json::json!({
+        &told(json!({
+          "loaderId": "loader",
+          "initiator": { "type": "script" },
           "requestId": "req-1",
           "response": {
             "url": "https://example.test/api",
@@ -639,7 +532,7 @@ mod tests {
               "Set-Cookie": "a=1\nb=2"
             }
           }
-        }),
+        })),
         &emitter,
       )
       .await;
@@ -676,7 +569,7 @@ mod tests {
       "sameSite": "None",
       "partitionKey": "https://top.example.com"
     });
-    let from_legacy = cookie_from_cdp(&legacy);
+    let from_legacy = cookie_from_cdp(told(legacy));
     assert_eq!(from_legacy.partition_key.as_deref(), Some("https://top.example.com"));
 
     let chrome129 = serde_json::json!({
@@ -691,10 +584,10 @@ mod tests {
         "hasCrossSiteAncestor": true
       }
     });
-    let from_obj = cookie_from_cdp(&chrome129);
+    let from_obj = cookie_from_cdp(told(chrome129));
     assert_eq!(from_obj.partition_key.as_deref(), Some("https://parent.example.org"));
 
-    let wire = cookie_to_cdp(&from_obj);
+    let wire = serde_json::to_value(cookie_to_cdp(&from_obj)).unwrap();
     assert_eq!(
       wire["partitionKey"],
       serde_json::json!({
@@ -702,17 +595,17 @@ mod tests {
         "hasCrossSiteAncestor": false
       })
     );
-    let roundtrip = cookie_from_cdp(&wire);
+    let roundtrip = cookie_from_cdp(told(wire));
     assert_eq!(roundtrip.partition_key, from_obj.partition_key);
 
-    let plain = cookie_from_cdp(&serde_json::json!({
+    let plain = cookie_from_cdp(told(serde_json::json!({
       "name": "plain",
       "value": "x",
       "domain": "example.com",
       "path": "/"
-    }));
+    })));
     assert_eq!(plain.partition_key, None);
-    assert!(cookie_to_cdp(&plain).get("partitionKey").is_none());
+    assert!(cookie_to_cdp(&plain).partition_key.is_none());
   }
 
   #[tokio::test]
@@ -750,7 +643,9 @@ mod tests {
 
     tracker
       .on_request_will_be_sent(
-        &serde_json::json!({
+        &told(json!({
+          "loaderId": "loader",
+          "initiator": { "type": "script" },
           "requestId": "req-sec-1",
           "request": {
             "url": "https://api.example.test/v1/orders",
@@ -762,19 +657,19 @@ mod tests {
             }
           },
           "type": "Fetch"
-        }),
+        })),
         &network_log,
         &emitter,
       )
       .await;
     tracker
-      .on_request_extra_info(&serde_json::json!({
+      .on_request_extra_info(&told(json!({
         "requestId": "req-sec-1",
         "headers": {
           "Authorization": "Bearer sk-super-secret-7777",
           "Accept": "application/json"
         }
-      }))
+      })))
       .await;
 
     let logged = network_log.read().await;

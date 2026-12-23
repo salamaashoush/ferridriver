@@ -55,12 +55,10 @@ pub(crate) use popups::{
 };
 pub use popups::{Opened, PopupInfo};
 pub(crate) use scroll::SCROLL_INTO_VIEW_IF_NEEDED;
-#[cfg(test)]
-pub(crate) use types::EMPTY_PARAMS;
 pub use types::{
   AxNodeData, AxProperty, BackendClickArgs, BackendHoverArgs, BackendKind, BackgroundColor, ClearCookieOptions,
   CompiledCookieFilter, CookieData, FrameInfo, ImageFormat, MetricData, NavLifecycle, PageBackref, Protocol, SameSite,
   ScreenshotCapture, ScreenshotScale, SetCookieParams,
 };
-pub(crate) use types::{deadline_for, empty_params, ensure_user_data_dir};
+pub(crate) use types::{deadline_for, ensure_user_data_dir};
 pub(crate) use webkit::events::parse_ax_nodes;

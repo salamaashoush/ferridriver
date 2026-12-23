@@ -30,15 +30,6 @@ impl WebSocketPayload {
   }
 }
 
-/// [`WebSocketPayload::of_frame`] of a `Network.webSocketFrameSent` or
-/// `...Received` of CDP.
-pub(crate) fn websocket_frame_payload(params: &serde_json::Value) -> Option<WebSocketPayload> {
-  let response = params.get("response")?;
-  let data = response.get("payloadData").and_then(serde_json::Value::as_str)?;
-  let opcode = response.get("opcode").and_then(serde_json::Value::as_u64)?;
-  WebSocketPayload::of_frame(u32::try_from(opcode).ok()?, data.to_string())
-}
-
 /// Playwright's `WebSocketEventMap`.
 #[derive(Debug, Clone)]
 pub enum WebSocketEvent {

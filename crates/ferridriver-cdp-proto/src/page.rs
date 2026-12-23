@@ -1,170 +1,41 @@
-//! CDP `Page` domain.
+//! The `Page` domain.
 
 use serde::{Deserialize, Serialize};
 
 use crate::{Command, EmptyResponse};
 
-#[derive(Debug, Default, Clone, Copy, Serialize)]
-pub struct Enable {}
-
-impl Command for Enable {
-  const METHOD: &'static str = "Page.enable";
-  type Response = EmptyResponse;
-}
-
-#[derive(Debug, Default, Clone, Copy, Serialize)]
-pub struct Disable {}
-
-impl Command for Disable {
-  const METHOD: &'static str = "Page.disable";
-  type Response = EmptyResponse;
-}
-
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Navigate<'a> {
-  pub url: &'a str,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub referrer: Option<&'a str>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub frame_id: Option<&'a str>,
+pub struct Viewport {
+  #[serde(default)]
+  pub x: f64,
+  #[serde(default)]
+  pub y: f64,
+  #[serde(default)]
+  pub width: f64,
+  #[serde(default)]
+  pub height: f64,
+  #[serde(default)]
+  pub scale: f64,
 }
 
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct NavigateResponse {
+pub struct AddScriptToEvaluateOnNewDocumentResponse {
   #[serde(default)]
-  pub frame_id: String,
-  #[serde(default)]
-  pub loader_id: Option<String>,
-  #[serde(default)]
-  pub error_text: Option<String>,
+  pub identifier: String,
 }
 
-impl Command for Navigate<'_> {
-  const METHOD: &'static str = "Page.navigate";
-  type Response = NavigateResponse;
-}
-
-#[derive(Debug, Default, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Reload {
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub ignore_cache: Option<bool>,
-}
-
-impl Command for Reload {
-  const METHOD: &'static str = "Page.reload";
-  type Response = EmptyResponse;
-}
-
-#[derive(Debug, Default, Clone, Copy, Serialize)]
-pub struct GetNavigationHistory {}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NavigationEntry {
-  pub id: i64,
-  #[serde(default)]
-  pub url: String,
-  #[serde(default)]
-  pub user_typed_url: String,
-  #[serde(default)]
-  pub title: String,
-}
-
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GetNavigationHistoryResponse {
-  #[serde(default)]
-  pub current_index: usize,
-  #[serde(default)]
-  pub entries: Vec<NavigationEntry>,
-}
-
-impl Command for GetNavigationHistory {
-  const METHOD: &'static str = "Page.getNavigationHistory";
-  type Response = GetNavigationHistoryResponse;
-}
-
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NavigateToHistoryEntry {
-  pub entry_id: i64,
-}
-
-impl Command for NavigateToHistoryEntry {
-  const METHOD: &'static str = "Page.navigateToHistoryEntry";
-  type Response = EmptyResponse;
-}
-
-#[derive(Debug, Default, Clone, Copy, Serialize)]
-pub struct GetFrameTree {}
-
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Frame {
-  #[serde(default)]
-  pub id: String,
-  #[serde(default)]
-  pub parent_id: Option<String>,
-  #[serde(default)]
-  pub loader_id: String,
-  #[serde(default)]
-  pub name: Option<String>,
-  #[serde(default)]
-  pub url: String,
-  #[serde(default)]
-  pub url_fragment: Option<String>,
-}
-
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FrameTree {
-  pub frame: Frame,
-  #[serde(default)]
-  pub child_frames: Vec<FrameTree>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GetFrameTreeResponse {
-  pub frame_tree: FrameTree,
-}
-
-impl Command for GetFrameTree {
-  const METHOD: &'static str = "Page.getFrameTree";
-  type Response = GetFrameTreeResponse;
-}
-
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetDocumentContent<'a> {
-  pub frame_id: &'a str,
-  pub html: &'a str,
-}
-
-impl Command for SetDocumentContent<'_> {
-  const METHOD: &'static str = "Page.setDocumentContent";
-  type Response = EmptyResponse;
-}
-
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddScriptToEvaluateOnNewDocument<'a> {
   pub source: &'a str,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub world_name: Option<&'a str>,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(rename = "includeCommandLineAPI", skip_serializing_if = "Option::is_none")]
   pub include_command_line_api: Option<bool>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub run_immediately: Option<bool>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AddScriptToEvaluateOnNewDocumentResponse {
-  pub identifier: String,
 }
 
 impl Command for AddScriptToEvaluateOnNewDocument<'_> {
@@ -172,55 +43,43 @@ impl Command for AddScriptToEvaluateOnNewDocument<'_> {
   type Response = AddScriptToEvaluateOnNewDocumentResponse;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RemoveScriptToEvaluateOnNewDocument<'a> {
-  pub identifier: &'a str,
-}
+pub struct BringToFront {}
 
-impl Command for RemoveScriptToEvaluateOnNewDocument<'_> {
-  const METHOD: &'static str = "Page.removeScriptToEvaluateOnNewDocument";
+impl Command for BringToFront {
+  const METHOD: &'static str = "Page.bringToFront";
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CreateIsolatedWorld<'a> {
-  pub frame_id: &'a str,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub world_name: Option<&'a str>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub grant_univeral_access: Option<bool>,
+pub struct CaptureScreenshotResponse {
+  #[serde(default)]
+  pub data: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreateIsolatedWorldResponse {
-  pub execution_context_id: i64,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureScreenshotFormat {
+  #[serde(rename = "jpeg")]
+  Jpeg,
+  #[serde(rename = "png")]
+  Png,
+  #[serde(rename = "webp")]
+  Webp,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
 }
 
-impl Command for CreateIsolatedWorld<'_> {
-  const METHOD: &'static str = "Page.createIsolatedWorld";
-  type Response = CreateIsolatedWorldResponse;
-}
-
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Viewport {
-  pub x: f64,
-  pub y: f64,
-  pub width: f64,
-  pub height: f64,
-  pub scale: f64,
-}
-
-#[derive(Debug, Default, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CaptureScreenshot<'a> {
+pub struct CaptureScreenshot {
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub format: Option<&'a str>,
+  pub format: Option<CaptureScreenshotFormat>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub quality: Option<u8>,
+  pub quality: Option<i64>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub clip: Option<Viewport>,
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -231,40 +90,332 @@ pub struct CaptureScreenshot<'a> {
   pub optimize_for_speed: Option<bool>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CaptureScreenshotResponse {
-  pub data: String,
-}
-
-impl Command for CaptureScreenshot<'_> {
+impl Command for CaptureScreenshot {
   const METHOD: &'static str = "Page.captureScreenshot";
   type Response = CaptureScreenshotResponse;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SetLifecycleEventsEnabled {
-  pub enabled: bool,
+pub struct CreateIsolatedWorldResponse {
+  pub execution_context_id: i64,
 }
 
-impl Command for SetLifecycleEventsEnabled {
-  const METHOD: &'static str = "Page.setLifecycleEventsEnabled";
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateIsolatedWorld<'a> {
+  pub frame_id: &'a str,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub world_name: Option<&'a str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub grant_univeral_access: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub content_security_policy: Option<&'a str>,
+}
+
+impl Command for CreateIsolatedWorld<'_> {
+  const METHOD: &'static str = "Page.createIsolatedWorld";
+  type Response = CreateIsolatedWorldResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Disable {}
+
+impl Command for Disable {
+  const METHOD: &'static str = "Page.disable";
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SetInterceptFileChooserDialog {
-  pub enabled: bool,
+pub struct Enable {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub enable_file_chooser_opened_event: Option<bool>,
 }
 
-impl Command for SetInterceptFileChooserDialog {
-  const METHOD: &'static str = "Page.setInterceptFileChooserDialog";
+impl Command for Enable {
+  const METHOD: &'static str = "Page.enable";
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityOriginDetails {
+  #[serde(default)]
+  pub is_localhost: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AdFrameType {
+  #[serde(rename = "none")]
+  None,
+  #[serde(rename = "child")]
+  Child,
+  #[serde(rename = "root")]
+  Root,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AdFrameExplanation {
+  #[serde(rename = "ParentIsAd")]
+  ParentIsAd,
+  #[serde(rename = "CreatedByAdScript")]
+  CreatedByAdScript,
+  #[serde(rename = "MatchedBlockingRule")]
+  MatchedBlockingRule,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdFrameStatus {
+  #[serde(default)]
+  pub ad_frame_type: AdFrameType,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub explanations: Option<Vec<AdFrameExplanation>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SecureContextType {
+  #[serde(rename = "Secure")]
+  Secure,
+  #[serde(rename = "SecureLocalhost")]
+  SecureLocalhost,
+  #[serde(rename = "InsecureScheme")]
+  InsecureScheme,
+  #[serde(rename = "InsecureAncestor")]
+  InsecureAncestor,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CrossOriginIsolatedContextType {
+  #[serde(rename = "Isolated")]
+  Isolated,
+  #[serde(rename = "NotIsolated")]
+  NotIsolated,
+  #[serde(rename = "NotIsolatedFeatureDisabled")]
+  NotIsolatedFeatureDisabled,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GatedAPIFeatures {
+  #[serde(rename = "SharedArrayBuffers")]
+  SharedArrayBuffers,
+  #[serde(rename = "SharedArrayBuffersTransferAllowed")]
+  SharedArrayBuffersTransferAllowed,
+  #[serde(rename = "PerformanceMeasureMemory")]
+  PerformanceMeasureMemory,
+  #[serde(rename = "PerformanceProfile")]
+  PerformanceProfile,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Frame {
+  pub id: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub parent_id: Option<String>,
+  pub loader_id: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub name: Option<String>,
+  #[serde(default)]
+  pub url: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub url_fragment: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub domain_and_registry: Option<String>,
+  #[serde(default)]
+  pub security_origin: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub security_origin_details: Option<SecurityOriginDetails>,
+  #[serde(default)]
+  pub mime_type: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub unreachable_url: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub ad_frame_status: Option<AdFrameStatus>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub secure_context_type: Option<SecureContextType>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub cross_origin_isolated_context_type: Option<CrossOriginIsolatedContextType>,
+  #[serde(rename = "gatedAPIFeatures", skip_serializing_if = "Option::is_none")]
+  pub gated_api_features: Option<Vec<GatedAPIFeatures>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameTree {
+  pub frame: Frame,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub child_frames: Option<Vec<FrameTree>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetFrameTreeResponse {
+  pub frame_tree: FrameTree,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetFrameTree {}
+
+impl Command for GetFrameTree {
+  const METHOD: &'static str = "Page.getFrameTree";
+  type Response = GetFrameTreeResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutViewport {
+  #[serde(default)]
+  pub page_x: i64,
+  #[serde(default)]
+  pub page_y: i64,
+  #[serde(default)]
+  pub client_width: i64,
+  #[serde(default)]
+  pub client_height: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisualViewport {
+  #[serde(default)]
+  pub offset_x: f64,
+  #[serde(default)]
+  pub offset_y: f64,
+  #[serde(default)]
+  pub page_x: f64,
+  #[serde(default)]
+  pub page_y: f64,
+  #[serde(default)]
+  pub client_width: f64,
+  #[serde(default)]
+  pub client_height: f64,
+  #[serde(default)]
+  pub scale: f64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub zoom: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetLayoutMetricsResponse {
+  pub layout_viewport: LayoutViewport,
+  pub visual_viewport: VisualViewport,
+  pub content_size: crate::dom::Rect,
+  pub css_layout_viewport: LayoutViewport,
+  pub css_visual_viewport: VisualViewport,
+  pub css_content_size: crate::dom::Rect,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetLayoutMetrics {}
+
+impl Command for GetLayoutMetrics {
+  const METHOD: &'static str = "Page.getLayoutMetrics";
+  type Response = GetLayoutMetricsResponse;
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransitionType {
+  #[serde(rename = "link")]
+  Link,
+  #[serde(rename = "typed")]
+  Typed,
+  #[serde(rename = "address_bar")]
+  AddressBar,
+  #[serde(rename = "auto_bookmark")]
+  AutoBookmark,
+  #[serde(rename = "auto_subframe")]
+  AutoSubframe,
+  #[serde(rename = "manual_subframe")]
+  ManualSubframe,
+  #[serde(rename = "generated")]
+  Generated,
+  #[serde(rename = "auto_toplevel")]
+  AutoToplevel,
+  #[serde(rename = "form_submit")]
+  FormSubmit,
+  #[serde(rename = "reload")]
+  Reload,
+  #[serde(rename = "keyword")]
+  Keyword,
+  #[serde(rename = "keyword_generated")]
+  KeywordGenerated,
+  #[serde(rename = "other")]
+  Other,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavigationEntry {
+  #[serde(default)]
+  pub id: i64,
+  #[serde(default)]
+  pub url: String,
+  #[serde(rename = "userTypedURL", default)]
+  pub user_typed_url: String,
+  #[serde(default)]
+  pub title: String,
+  #[serde(default)]
+  pub transition_type: TransitionType,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetNavigationHistoryResponse {
+  #[serde(default)]
+  pub current_index: i64,
+  #[serde(default)]
+  pub entries: Vec<NavigationEntry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetNavigationHistory {}
+
+impl Command for GetNavigationHistory {
+  const METHOD: &'static str = "Page.getNavigationHistory";
+  type Response = GetNavigationHistoryResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetNavigationHistory {}
+
+impl Command for ResetNavigationHistory {
+  const METHOD: &'static str = "Page.resetNavigationHistory";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HandleJavaScriptDialog<'a> {
   pub accept: bool,
@@ -277,70 +428,167 @@ impl Command for HandleJavaScriptDialog<'_> {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SetBypassCsp {
-  pub enabled: bool,
+pub struct NavigateResponse {
+  pub frame_id: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub loader_id: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub error_text: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub is_download: Option<bool>,
 }
 
-impl Command for SetBypassCsp {
-  const METHOD: &'static str = "Page.setBypassCSP";
-  type Response = EmptyResponse;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReferrerPolicy {
+  #[serde(rename = "noReferrer")]
+  NoReferrer,
+  #[serde(rename = "noReferrerWhenDowngrade")]
+  NoReferrerWhenDowngrade,
+  #[serde(rename = "origin")]
+  Origin,
+  #[serde(rename = "originWhenCrossOrigin")]
+  OriginWhenCrossOrigin,
+  #[serde(rename = "sameOrigin")]
+  SameOrigin,
+  #[serde(rename = "strictOrigin")]
+  StrictOrigin,
+  #[serde(rename = "strictOriginWhenCrossOrigin")]
+  StrictOriginWhenCrossOrigin,
+  #[serde(rename = "unsafeUrl")]
+  UnsafeUrl,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
 }
 
-#[derive(Debug, Default, Clone, Copy, Serialize)]
-pub struct BringToFront {}
-
-impl Command for BringToFront {
-  const METHOD: &'static str = "Page.bringToFront";
-  type Response = EmptyResponse;
-}
-
-#[derive(Debug, Default, Clone, Copy, Serialize)]
-pub struct Close {}
-
-impl Command for Close {
-  const METHOD: &'static str = "Page.close";
-  type Response = EmptyResponse;
-}
-
-#[derive(Debug, Default, Clone, Copy, Serialize)]
-pub struct StopLoading {}
-
-impl Command for StopLoading {
-  const METHOD: &'static str = "Page.stopLoading";
-  type Response = EmptyResponse;
-}
-
-#[derive(Debug, Default, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct StartScreencast<'a> {
+pub struct Navigate<'a> {
+  pub url: &'a str,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub format: Option<&'a str>,
+  pub referrer: Option<&'a str>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub quality: Option<u8>,
+  pub transition_type: Option<TransitionType>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub max_width: Option<u32>,
+  pub frame_id: Option<&'a str>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub max_height: Option<u32>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub every_nth_frame: Option<u32>,
+  pub referrer_policy: Option<ReferrerPolicy>,
 }
 
-impl Command for StartScreencast<'_> {
-  const METHOD: &'static str = "Page.startScreencast";
+impl Command for Navigate<'_> {
+  const METHOD: &'static str = "Page.navigate";
+  type Response = NavigateResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavigateToHistoryEntry {
+  pub entry_id: i64,
+}
+
+impl Command for NavigateToHistoryEntry {
+  const METHOD: &'static str = "Page.navigateToHistoryEntry";
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Default, Clone, Copy, Serialize)]
-pub struct StopScreencast {}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrintToPDFResponse {
+  #[serde(default)]
+  pub data: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub stream: Option<String>,
+}
 
-impl Command for StopScreencast {
-  const METHOD: &'static str = "Page.stopScreencast";
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrintToPDFTransferMode {
+  #[serde(rename = "ReturnAsBase64")]
+  AsBase64,
+  #[serde(rename = "ReturnAsStream")]
+  AsStream,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrintToPDF<'a> {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub landscape: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub display_header_footer: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub print_background: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub scale: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub paper_width: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub paper_height: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub margin_top: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub margin_bottom: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub margin_left: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub margin_right: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub page_ranges: Option<&'a str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub header_template: Option<&'a str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub footer_template: Option<&'a str>,
+  #[serde(rename = "preferCSSPageSize", skip_serializing_if = "Option::is_none")]
+  pub prefer_css_page_size: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub transfer_mode: Option<PrintToPDFTransferMode>,
+  #[serde(rename = "generateTaggedPDF", skip_serializing_if = "Option::is_none")]
+  pub generate_tagged_pdf: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub generate_document_outline: Option<bool>,
+}
+
+impl Command for PrintToPDF<'_> {
+  const METHOD: &'static str = "Page.printToPDF";
+  type Response = PrintToPDFResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reload<'a> {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub ignore_cache: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub script_to_evaluate_on_load: Option<&'a str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub loader_id: Option<&'a str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub check_for_repost: Option<bool>,
+}
+
+impl Command for Reload<'_> {
+  const METHOD: &'static str = "Page.reload";
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveScriptToEvaluateOnNewDocument<'a> {
+  pub identifier: &'a str,
+}
+
+impl Command for RemoveScriptToEvaluateOnNewDocument<'_> {
+  const METHOD: &'static str = "Page.removeScriptToEvaluateOnNewDocument";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreencastFrameAck {
   pub session_id: i64,
@@ -351,156 +599,108 @@ impl Command for ScreencastFrameAck {
   type Response = EmptyResponse;
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[expect(
-  clippy::struct_excessive_bools,
-  reason = "CDP Page.printToPDF wire schema defines six boolean flags"
-)]
-pub struct PrintToPdf<'a> {
-  pub landscape: bool,
-  pub display_header_footer: bool,
-  pub header_template: &'a str,
-  pub footer_template: &'a str,
-  pub print_background: bool,
-  pub scale: f64,
-  pub paper_width: f64,
-  pub paper_height: f64,
-  pub margin_top: f64,
-  pub margin_bottom: f64,
-  pub margin_left: f64,
-  pub margin_right: f64,
-  pub page_ranges: &'a str,
-  #[serde(rename = "preferCSSPageSize")]
-  pub prefer_css_page_size: bool,
-  #[serde(rename = "generateTaggedPDF")]
-  pub generate_tagged_pdf: bool,
-  pub generate_document_outline: bool,
+pub struct SetBypassCSP {
+  pub enabled: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+impl Command for SetBypassCSP {
+  const METHOD: &'static str = "Page.setBypassCSP";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PrintToPdfResponse {
-  pub data: String,
+pub struct SetDocumentContent<'a> {
+  pub frame_id: &'a str,
+  pub html: &'a str,
 }
 
-impl Command for PrintToPdf<'_> {
-  const METHOD: &'static str = "Page.printToPDF";
-  type Response = PrintToPdfResponse;
+impl Command for SetDocumentContent<'_> {
+  const METHOD: &'static str = "Page.setDocumentContent";
+  type Response = EmptyResponse;
 }
 
-/// `Page.frameNavigated` event payload.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FrameNavigatedEvent {
-  pub frame: Frame,
+pub struct SetLifecycleEventsEnabled {
+  pub enabled: bool,
 }
 
-/// `Page.navigatedWithinDocument` event payload.
-#[derive(Debug, Clone, Deserialize)]
+impl Command for SetLifecycleEventsEnabled {
+  const METHOD: &'static str = "Page.setLifecycleEventsEnabled";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StartScreencastFormat {
+  #[serde(rename = "jpeg")]
+  Jpeg,
+  #[serde(rename = "png")]
+  Png,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct NavigatedWithinDocumentEvent {
-  pub frame_id: String,
-  pub url: String,
+pub struct StartScreencast {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub format: Option<StartScreencastFormat>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub quality: Option<i64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub max_width: Option<i64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub max_height: Option<i64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub every_nth_frame: Option<i64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub max_frames_in_flight: Option<i64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub send_last_frame: Option<bool>,
 }
 
-/// `Page.frameAttached` event payload.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FrameAttachedEvent {
-  pub frame_id: String,
-  pub parent_frame_id: String,
+impl Command for StartScreencast {
+  const METHOD: &'static str = "Page.startScreencast";
+  type Response = EmptyResponse;
 }
 
-/// `Page.frameDetached` event payload.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FrameDetachedEvent {
-  pub frame_id: String,
-  #[serde(default)]
-  pub reason: Option<String>,
-}
-
-/// `Page.lifecycleEvent` event payload.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LifecycleEvent {
-  #[serde(default)]
-  pub frame_id: String,
-  #[serde(default)]
-  pub loader_id: String,
-  #[serde(default)]
-  pub name: String,
-  #[serde(default)]
-  pub timestamp: f64,
-}
-
-/// `Page.javascriptDialogOpening` event payload.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JavascriptDialogOpeningEvent {
-  #[serde(default)]
-  pub url: String,
-  #[serde(default)]
-  pub message: String,
-  #[serde(default, rename = "type")]
-  pub dialog_type: String,
-  #[serde(default)]
-  pub default_prompt: String,
-}
-
-/// `Page.fileChooserOpened` event payload.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FileChooserOpenedEvent {
-  #[serde(default)]
-  pub frame_id: String,
-  #[serde(default)]
-  pub mode: String,
-  #[serde(default)]
-  pub backend_node_id: Option<i64>,
-}
-
-/// `Page.javascriptDialogClosed` event payload.
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JavascriptDialogClosedEvent {
-  #[serde(default)]
-  pub result: bool,
-  #[serde(default)]
-  pub user_input: String,
-}
-
-/// `Page.loadEventFired` event payload.
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LoadEventFiredEvent {
-  #[serde(default)]
-  pub timestamp: f64,
-}
-
-/// `Page.domContentEventFired` event payload.
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DomContentEventFiredEvent {
-  #[serde(default)]
-  pub timestamp: f64,
-}
-
-/// `Page.startScreenRecording` (Chrome M153+).
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StartScreenRecording {
-  pub max_width: u32,
-  pub max_height: u32,
-  pub frame_rate: u32,
-}
-
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartScreenRecordingResponse {
-  #[serde(default)]
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub stream: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StartScreenRecordingCaptureArea {
+  #[serde(rename = "target")]
+  Target,
+  #[serde(rename = "browserWindow")]
+  BrowserWindow,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartScreenRecording {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub audio: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub max_width: Option<i64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub max_height: Option<i64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub frame_rate: Option<i64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub capture_area: Option<StartScreenRecordingCaptureArea>,
 }
 
 impl Command for StartScreenRecording {
@@ -508,11 +708,321 @@ impl Command for StartScreenRecording {
   type Response = StartScreenRecordingResponse;
 }
 
-/// `Page.stopScreenRecording` (Chrome M153+).
-#[derive(Debug, Default, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopScreenRecordingResponse {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub stream: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StopScreenRecording {}
 
 impl Command for StopScreenRecording {
   const METHOD: &'static str = "Page.stopScreenRecording";
+  type Response = StopScreenRecordingResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopLoading {}
+
+impl Command for StopLoading {
+  const METHOD: &'static str = "Page.stopLoading";
   type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Close {}
+
+impl Command for Close {
+  const METHOD: &'static str = "Page.close";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopScreencast {}
+
+impl Command for StopScreencast {
+  const METHOD: &'static str = "Page.stopScreencast";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SetInterceptFileChooserDialogMode {
+  #[serde(rename = "handle")]
+  Handle,
+  #[serde(rename = "cancel")]
+  Cancel,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetInterceptFileChooserDialog {
+  pub enabled: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub cancel: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub mode: Option<SetInterceptFileChooserDialogMode>,
+}
+
+impl Command for SetInterceptFileChooserDialog {
+  const METHOD: &'static str = "Page.setInterceptFileChooserDialog";
+  type Response = EmptyResponse;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomContentEventFiredEvent {
+  #[serde(default)]
+  pub timestamp: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileChooserOpenedMode {
+  #[serde(rename = "selectSingle")]
+  Single,
+  #[serde(rename = "selectMultiple")]
+  Multiple,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileChooserOpenedType {
+  #[serde(rename = "openFile")]
+  OpenFile,
+  #[serde(rename = "saveFile")]
+  SaveFile,
+  #[serde(rename = "directory")]
+  Directory,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileChooserOpenedEvent {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub frame_id: Option<String>,
+  #[serde(default)]
+  pub mode: FileChooserOpenedMode,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub backend_node_id: Option<i64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub r#type: Option<FileChooserOpenedType>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameAttachedEvent {
+  pub frame_id: String,
+  pub parent_frame_id: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub stack: Option<crate::runtime::StackTrace>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FrameDetachedReason {
+  #[serde(rename = "remove")]
+  Remove,
+  #[serde(rename = "swap")]
+  Swap,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameDetachedEvent {
+  pub frame_id: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub reason: Option<FrameDetachedReason>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NavigationType {
+  #[serde(rename = "Navigation")]
+  Navigation,
+  #[serde(rename = "BackForwardCacheRestore")]
+  BackForwardCacheRestore,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameNavigatedEvent {
+  pub frame: Frame,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub r#type: Option<NavigationType>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FrameStartedNavigatingNavigationType {
+  #[serde(rename = "reload")]
+  Reload,
+  #[serde(rename = "reloadBypassingCache")]
+  ReloadBypassingCache,
+  #[serde(rename = "restore")]
+  Restore,
+  #[serde(rename = "restoreWithPost")]
+  RestoreWithPost,
+  #[serde(rename = "historySameDocument")]
+  HistorySameDocument,
+  #[serde(rename = "historyDifferentDocument")]
+  HistoryDifferentDocument,
+  #[serde(rename = "sameDocument")]
+  SameDocument,
+  #[serde(rename = "differentDocument")]
+  DifferentDocument,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameStartedNavigatingEvent {
+  pub frame_id: String,
+  #[serde(default)]
+  pub url: String,
+  pub loader_id: String,
+  #[serde(default)]
+  pub navigation_type: FrameStartedNavigatingNavigationType,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JavascriptDialogClosedEvent {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub frame_id: Option<String>,
+  #[serde(default)]
+  pub result: bool,
+  #[serde(default)]
+  pub user_input: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DialogType {
+  #[serde(rename = "alert")]
+  Alert,
+  #[serde(rename = "confirm")]
+  Confirm,
+  #[serde(rename = "prompt")]
+  Prompt,
+  #[serde(rename = "beforeunload")]
+  Beforeunload,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JavascriptDialogOpeningEvent {
+  #[serde(default)]
+  pub url: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub frame_id: Option<String>,
+  #[serde(default)]
+  pub message: String,
+  #[serde(default)]
+  pub r#type: DialogType,
+  #[serde(default)]
+  pub has_browser_handler: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub default_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LifecycleEventEvent {
+  pub frame_id: String,
+  pub loader_id: String,
+  #[serde(default)]
+  pub name: String,
+  #[serde(default)]
+  pub timestamp: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadEventFiredEvent {
+  #[serde(default)]
+  pub timestamp: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NavigatedWithinDocumentNavigationType {
+  #[serde(rename = "fragment")]
+  Fragment,
+  #[serde(rename = "historyApi")]
+  HistoryApi,
+  #[serde(rename = "other")]
+  Other,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavigatedWithinDocumentEvent {
+  pub frame_id: String,
+  #[serde(default)]
+  pub url: String,
+  #[serde(default)]
+  pub navigation_type: NavigatedWithinDocumentNavigationType,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreencastFrameMetadata {
+  #[serde(default)]
+  pub offset_top: f64,
+  #[serde(default)]
+  pub page_scale_factor: f64,
+  #[serde(default)]
+  pub device_width: f64,
+  #[serde(default)]
+  pub device_height: f64,
+  #[serde(default)]
+  pub scroll_offset_x: f64,
+  #[serde(default)]
+  pub scroll_offset_y: f64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub timestamp: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub monotonic_timestamp: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreencastFrameEvent {
+  #[serde(default)]
+  pub data: String,
+  pub metadata: ScreencastFrameMetadata,
+  #[serde(default)]
+  pub session_id: i64,
 }

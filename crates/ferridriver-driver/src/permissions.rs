@@ -1,44 +1,13 @@
 //! Playwright's permission names, as each engine's protocol spells them
-//! (`crBrowser.ts::doGrantPermissions`, `wkPage.ts::_grantPermissions`,
-//! `bidiBrowser.ts::doGrantPermissions`).
+//! (`wkPage.ts::_grantPermissions`, `bidiBrowser.ts::doGrantPermissions`).
+//! Chromium's are the backend's own, by the type its protocol has.
 
 use ferridriver_error::{FerriError, Result};
 
-fn unknown(permission: &str) -> FerriError {
+/// What is said of a permission an engine cannot grant.
+#[must_use]
+pub fn unknown(permission: &str) -> FerriError {
   FerriError::invalid_argument("permissions", format!("Unknown permission: {permission}"))
-}
-
-/// `Browser.PermissionType`s for `permissions`. `legacy` is the fallback
-/// Playwright retries with for browsers that predate the newer
-/// local-network names.
-/// # Errors
-///
-/// Returns an error if any permission name is unknown or invalid for Chromium.
-pub fn chromium(permissions: &[String], legacy: bool) -> Result<Vec<&'static str>> {
-  let mut out = Vec::with_capacity(permissions.len());
-  for permission in permissions {
-    let mapped: &[&'static str] = match permission.as_str() {
-      "geolocation" => &["geolocation"],
-      "midi" => &["midi"],
-      "notifications" => &["notifications"],
-      "camera" => &["videoCapture"],
-      "microphone" => &["audioCapture"],
-      "background-sync" => &["backgroundSync"],
-      "ambient-light-sensor" | "accelerometer" | "gyroscope" | "magnetometer" => &["sensors"],
-      "clipboard-read" => &["clipboardReadWrite"],
-      "clipboard-write" => &["clipboardSanitizedWrite"],
-      "payment-handler" => &["paymentHandler"],
-      "midi-sysex" => &["midiSysex"],
-      "storage-access" => &["storageAccess"],
-      "local-fonts" => &["localFonts"],
-      "local-network-access" if legacy => &["localNetworkAccess"],
-      "local-network-access" => &["localNetworkAccess", "localNetwork", "loopbackNetwork"],
-      "screen-wake-lock" => &["wakeLockScreen"],
-      other => return Err(unknown(other)),
-    };
-    out.extend_from_slice(mapped);
-  }
-  Ok(out)
 }
 
 /// `Emulation.grantPermissions` names for Playwright's `WebKit` build.
@@ -118,18 +87,6 @@ mod tests {
   #[test]
   fn each_engine_spells_the_permissions_its_own_way() {
     assert_eq!(
-      chromium(&names(&["camera", "clipboard-read", "gyroscope"]), false).unwrap(),
-      ["videoCapture", "clipboardReadWrite", "sensors"]
-    );
-    assert_eq!(
-      chromium(&names(&["local-network-access"]), false).unwrap(),
-      ["localNetworkAccess", "localNetwork", "loopbackNetwork"]
-    );
-    assert_eq!(
-      chromium(&names(&["local-network-access"]), true).unwrap(),
-      ["localNetworkAccess"]
-    );
-    assert_eq!(
       webkit(&names(&["camera", "geolocation"])).unwrap(),
       ["camera", "geolocation"]
     );
@@ -142,7 +99,7 @@ mod tests {
   #[test]
   fn an_unknown_permission_is_refused_by_name() {
     assert!(
-      chromium(&names(&["teleport"]), false)
+      webkit(&names(&["teleport"]))
         .unwrap_err()
         .to_string()
         .contains("Unknown permission: teleport")

@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Command, EmptyResponse};
 
-#[expect(clippy::struct_field_names, reason = "these are the names of the protocol")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PageProxyCreatedEvent {

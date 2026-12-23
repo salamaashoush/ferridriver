@@ -1,5 +1,20 @@
 //! `CdpPage` cookies, viewport/media/context emulation, heap snapshots, and tracing.
 
+use ferridriver_cdp_proto::browser::{
+  Bounds, GetWindowForTarget, GrantPermissions, ResetPermissions, SetContentsSize, SetWindowBounds, WindowState,
+};
+use ferridriver_cdp_proto::dom::ResolveNode;
+use ferridriver_cdp_proto::emulation::{
+  ClearDeviceMetricsOverride, SetCPUThrottlingRate, SetGeolocationOverride, SetLocaleOverride,
+  SetScriptExecutionDisabled, SetTimezoneOverride,
+};
+use ferridriver_cdp_proto::network::{DeleteCookies, SetCookie, SetExtraHTTPHeaders, SetUserAgentOverride};
+use ferridriver_cdp_proto::page::SetBypassCSP;
+use ferridriver_cdp_proto::security::SetIgnoreCertificateErrors;
+use ferridriver_cdp_proto::storage::{ClearCookies, GetCookies};
+use ferridriver_cdp_proto::tracing::{Start, StartTransferMode, TraceConfig};
+use ferridriver_cdp_proto::{CdpEvent, heap_profiler, performance, profiler, tracing as proto_tracing};
+
 use super::*;
 
 /// Lightpanda answers `Emulation.setEmulatedMedia` and changes nothing, so only the values its pages
@@ -24,6 +39,15 @@ fn lightpanda_media(opts: &crate::options::EmulateMediaOptions) -> Result<()> {
   Ok(())
 }
 
+fn extra_headers<'a>(headers: impl IntoIterator<Item = (&'a String, &'a String)>) -> SetExtraHTTPHeaders {
+  SetExtraHTTPHeaders {
+    headers: headers
+      .into_iter()
+      .map(|(name, value)| (name.clone(), value.clone()))
+      .collect(),
+  }
+}
+
 impl CdpPage {
   // ---- Cookies ----
 
@@ -44,23 +68,10 @@ impl CdpPage {
     // everything set on a page in an isolated `Target.createBrowserContext`).
     // Send on the root session with explicit `browserContextId` so
     // test-fixture contexts see their own cookies.
-    let (sid, cmd) = if let Some(ref ctx_id) = self.browser_context_id {
-      (
-        None,
-        ferridriver_cdp_proto::storage::GetCookies {
-          browser_context_id: Some(ctx_id.as_ref()),
-        },
-      )
-    } else {
-      (
-        self.session_id.as_deref(),
-        ferridriver_cdp_proto::storage::GetCookies {
-          browser_context_id: None,
-        },
-      )
-    };
-    let result = self.transport.send(sid, &cmd).await?;
-    Ok(result.cookies.iter().map(cookie_from_cdp).collect())
+    let browser_context_id = self.browser_context_id.as_deref();
+    let session = self.session_id.as_deref().filter(|_| browser_context_id.is_none());
+    let told = self.transport.send(session, &GetCookies { browser_context_id }).await?;
+    Ok(told.cookies.into_iter().map(cookie_from_cdp).collect())
   }
 
   /// # Errors
@@ -68,8 +79,21 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Network.setCookie`, the target has closed, or the command outlives
   /// its time budget.
   pub async fn set_cookie(&self, cookie: CookieData) -> Result<()> {
-    self.cmd("Network.setCookie", cookie_to_cdp(&cookie)).await?;
-    Ok(())
+    let cookie = cookie_to_cdp(&cookie);
+    let set = SetCookie {
+      name: &cookie.name,
+      value: &cookie.value,
+      url: cookie.url.as_deref(),
+      domain: cookie.domain.as_deref(),
+      path: cookie.path.as_deref(),
+      secure: cookie.secure,
+      http_only: cookie.http_only,
+      same_site: cookie.same_site,
+      expires: cookie.expires,
+      partition_key: cookie.partition_key,
+      ..SetCookie::default()
+    };
+    self.send_typed(&set).await.map(|_| ())
   }
 
   /// # Errors
@@ -77,14 +101,17 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Network.deleteCookies`, the target has closed, or the command
   /// outlives its time budget.
   pub async fn delete_cookie(&self, name: &str, domain: Option<&str>) -> Result<()> {
-    let mut params = serde_json::json!({"name": name});
-    if let Some(d) = domain {
-      params["domain"] = serde_json::json!(d);
-    } else if let Ok(Some(url)) = self.url().await {
-      params["url"] = serde_json::json!(url);
-    }
-    self.cmd("Network.deleteCookies", params).await?;
-    Ok(())
+    let url = match domain {
+      Some(_) => None,
+      None => self.url().await.ok().flatten(),
+    };
+    let delete = DeleteCookies {
+      name,
+      url: url.as_deref(),
+      domain,
+      ..DeleteCookies::default()
+    };
+    self.send_typed(&delete).await.map(|_| ())
   }
 
   /// # Errors
@@ -99,7 +126,7 @@ impl CdpPage {
         .transport
         .send(
           None,
-          &ferridriver_cdp_proto::storage::ClearCookies {
+          &ClearCookies {
             browser_context_id: Some(ctx_id.as_ref()),
           },
         )
@@ -108,16 +135,13 @@ impl CdpPage {
     }
     let cookies = self.get_cookies().await?;
     for c in &cookies {
-      self
-        .cmd(
-          "Network.deleteCookies",
-          serde_json::json!({
-            "name": c.name,
-            "domain": c.domain,
-            "path": c.path,
-          }),
-        )
-        .await?;
+      let delete = DeleteCookies {
+        name: &c.name,
+        domain: Some(&c.domain),
+        path: Some(&c.path),
+        ..DeleteCookies::default()
+      };
+      self.send_typed(&delete).await?;
     }
     Ok(())
   }
@@ -209,21 +233,23 @@ impl CdpPage {
     if let Some(ua) = opts.user_agent.as_deref().filter(|_| opts.locale.is_none()) {
       pending.push((
         "userAgent",
-        Box::pin(self.configure("Network.setUserAgentOverride", serde_json::json!({"userAgent": ua}))),
+        Box::pin(self.configure(SetUserAgentOverride {
+          user_agent: ua,
+          ..SetUserAgentOverride::default()
+        })),
       ));
     }
     if let Some(l) = opts.locale.as_deref() {
       pending.push((
         "locale",
         Box::pin(async move {
-          let _ = self
-            .configure("Emulation.setLocaleOverride", serde_json::json!({"locale": l}))
-            .await;
+          let _ = self.configure(SetLocaleOverride { locale: Some(l) }).await;
           self
-            .configure(
-              "Network.setUserAgentOverride",
-              serde_json::json!({"userAgent": opts.user_agent.as_deref().unwrap_or(""), "acceptLanguage": l}),
-            )
+            .configure(SetUserAgentOverride {
+              user_agent: opts.user_agent.as_deref().unwrap_or_default(),
+              accept_language: Some(l),
+              ..SetUserAgentOverride::default()
+            })
             .await
         }),
       ));
@@ -238,9 +264,7 @@ impl CdpPage {
               "Lightpanda has one time zone for the whole browser; launch it with args [\"--timezone\", \"<zone>\"]",
             ));
           }
-          self
-            .configure("Emulation.setTimezoneOverride", serde_json::json!({"timezoneId": tz}))
-            .await
+          self.configure(SetTimezoneOverride { timezone_id: tz }).await
         }),
       ));
     }
@@ -249,22 +273,19 @@ impl CdpPage {
         "javaScriptEnabled",
         Box::pin(async move {
           self
-            .configure("Emulation.setScriptExecutionDisabled", serde_json::json!({"value": !v}))
+            .configure(SetScriptExecutionDisabled { value: !v })
             .await
             .map_err(|e| map_cdp_unsupported(e, "disabling JavaScript is not supported by this browser"))
         }),
       ));
     }
     if let Some(v) = opts.bypass_csp {
-      pending.push((
-        "bypassCSP",
-        Box::pin(self.configure("Page.setBypassCSP", serde_json::json!({"enabled": v}))),
-      ));
+      pending.push(("bypassCSP", Box::pin(self.configure(SetBypassCSP { enabled: v }))));
     }
     if let Some(v) = opts.ignore_https_errors {
       pending.push((
         "ignoreHTTPSErrors",
-        Box::pin(self.configure("Security.setIgnoreCertificateErrors", serde_json::json!({"ignore": v}))),
+        Box::pin(self.configure(SetIgnoreCertificateErrors { ignore: v })),
       ));
     }
   }
@@ -289,12 +310,10 @@ impl CdpPage {
     if opts.service_workers == Some(crate::options::ServiceWorkerPolicy::Block) {
       pending.push((
         "serviceWorkers",
-        Box::pin(self.configure(
-          "Page.addScriptToEvaluateOnNewDocument",
-          serde_json::json!({
-            "source": "if(navigator.serviceWorker){navigator.serviceWorker.register=()=>Promise.reject(new Error('Service workers blocked'))}"
-          }),
-        )),
+        Box::pin(self.configure(AddScriptToEvaluateOnNewDocument {
+          source: "if(navigator.serviceWorker){navigator.serviceWorker.register=()=>Promise.reject(new Error('Service workers blocked'))}",
+          ..AddScriptToEvaluateOnNewDocument::default()
+        })),
       ));
     }
     // Record rather than send: `enable_download_behavior` owns the one
@@ -320,22 +339,17 @@ impl CdpPage {
       ));
     }
     if let Some(h) = opts.extra_http_headers.as_ref() {
-      let pairs: serde_json::Map<String, serde_json::Value> = h
-        .iter()
-        .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
-        .collect();
-      pending.push((
-        "extraHTTPHeaders",
-        Box::pin(self.configure("Network.setExtraHTTPHeaders", serde_json::json!({"headers": pairs}))),
-      ));
+      pending.push(("extraHTTPHeaders", Box::pin(self.configure(extra_headers(h)))));
     }
     if let Some(g) = opts.geolocation {
       pending.push((
         "geolocation",
-        Box::pin(self.configure(
-          "Emulation.setGeolocationOverride",
-          serde_json::json!({"latitude": g.latitude, "longitude": g.longitude, "accuracy": g.accuracy}),
-        )),
+        Box::pin(self.configure(SetGeolocationOverride {
+          latitude: Some(g.latitude),
+          longitude: Some(g.longitude),
+          accuracy: Some(g.accuracy),
+          ..SetGeolocationOverride::default()
+        })),
       ));
     }
     if opts.permissions.is_some() || !opts.origin_permissions.is_empty() {
@@ -380,9 +394,8 @@ impl CdpPage {
               self
                 .network_registry
                 .set_context_conditions(self.browser_context_id.as_deref(), offline, conditions);
-            let params = network_conditions_params(offline, conditions);
             let page_res = self
-              .configure("Network.emulateNetworkConditions", params)
+              .configure(network_conditions(offline, conditions))
               .await
               .map_err(|e| map_cdp_unsupported(e, "offline emulation is not supported by this browser"));
             // Propagate offline / throttling changes to all attached dedicated
@@ -405,7 +418,7 @@ impl CdpPage {
         "cpuThrottling",
         Box::pin(async move {
           self
-            .configure("Emulation.setCPUThrottlingRate", serde_json::json!({ "rate": rate }))
+            .configure(SetCPUThrottlingRate { rate })
             .await
             .map_err(|e| map_cdp_unsupported(e, "CPU throttling needs Chromium"))
         }),
@@ -422,21 +435,16 @@ impl CdpPage {
     if let Some(id) = self.window_id.get() {
       return Some(*id);
     }
-    let resp = self
-      .cmd("Browser.getWindowForTarget", serde_json::json!({}))
-      .await
-      .ok()?;
-    let id = resp.get("windowId").and_then(serde_json::Value::as_i64)?;
+    let window = self.send_typed(&GetWindowForTarget::default()).await.ok()?;
+    let id = window.window_id;
     let _ = self.window_id.set(id);
     Some(id)
   }
 
   pub(crate) async fn fill_window(&self, size: Option<(i64, i64)>) -> Result<()> {
-    self
-      .configure("Emulation.clearDeviceMetricsOverride", serde_json::json!({}))
-      .await?;
+    self.configure(ClearDeviceMetricsOverride {}).await?;
     *self
-      .last_metrics_params
+      .last_metrics
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     match size {
@@ -462,11 +470,7 @@ impl CdpPage {
     let Some(window_id) = self.window_id().await else {
       return;
     };
-    let bounds = serde_json::json!({
-      "windowId": window_id,
-      "bounds": { "windowState": "maximized" },
-    });
-    if let Err(e) = self.cmd("Browser.setWindowBounds", bounds).await {
+    if let Err(e) = self.set_window_state(window_id, WindowState::Maximized).await {
       tracing::debug!("could not maximize the window for viewport='maximized': {e}");
     }
   }
@@ -487,9 +491,8 @@ impl CdpPage {
     };
     // Chrome sizes only a window in its normal state, and a persistent profile restores the
     // state it was left in.
-    let normal = serde_json::json!({ "windowId": window_id, "bounds": { "windowState": "normal" } });
-    let retried = match self.cmd("Browser.setWindowBounds", normal).await {
-      Ok(_) => self.resize_window(window_id, config).await,
+    let retried = match self.set_window_state(window_id, WindowState::Normal).await {
+      Ok(()) => self.resize_window(window_id, config).await,
       Err(error) => Err(error),
     };
     if let Err(retry_error) = retried {
@@ -497,24 +500,39 @@ impl CdpPage {
     }
   }
 
+  async fn set_window_state(&self, window_id: i64, state: WindowState) -> Result<()> {
+    let bounds = Bounds {
+      window_state: Some(state),
+      ..Bounds::default()
+    };
+    self
+      .send_typed(&SetWindowBounds { window_id, bounds })
+      .await
+      .map(|_| ())
+  }
+
   async fn resize_window(&self, window_id: i64, config: &crate::options::ViewportConfig) -> Result<()> {
     if self.headful {
-      let contents = serde_json::json!({
-        "windowId": window_id,
-        "width": config.width,
-        "height": config.height,
-      });
-      match self.cmd("Browser.setContentsSize", contents).await {
+      let contents = SetContentsSize {
+        window_id,
+        width: Some(config.width),
+        height: Some(config.height),
+      };
+      match self.send_typed(&contents).await {
         Err(error) if error.to_string().contains("wasn't found") => {},
         result => return result.map(|_| ()),
       }
     }
     let (inset_w, inset_h) = window_insets(self.headful);
-    let bounds = serde_json::json!({
-      "windowId": window_id,
-      "bounds": { "width": config.width + inset_w, "height": config.height + inset_h },
-    });
-    self.cmd("Browser.setWindowBounds", bounds).await.map(|_| ())
+    let bounds = Bounds {
+      width: Some(config.width + inset_w),
+      height: Some(config.height + inset_h),
+      ..Bounds::default()
+    };
+    self
+      .send_typed(&SetWindowBounds { window_id, bounds })
+      .await
+      .map(|_| ())
   }
 
   /// # Errors
@@ -527,7 +545,7 @@ impl CdpPage {
       Ok(g) => *g,
       Err(p) => *p.into_inner(),
     };
-    let params = metrics_params_for(config, screen);
+    let metrics = settings::metrics(config, screen);
 
     // Skip the `setDeviceMetricsOverride` RTT when params match the
     // last shipped value (Playwright `_metricsOverride` JSON-equality
@@ -535,11 +553,11 @@ impl CdpPage {
     // command and runs through its own idempotent path below — a
     // metrics cache hit must not mask a `has_touch` change.
     let metrics_unchanged = {
-      let last = match self.last_metrics_params.lock() {
+      let last = match self.last_metrics.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
       };
-      last.as_ref() == Some(&params)
+      last.as_ref() == Some(&metrics)
     };
     if !metrics_unchanged {
       // Window first, override second — Playwright's ordering
@@ -547,14 +565,12 @@ impl CdpPage {
       // the emulated size if it lands after it. Both hang off the same
       // unchanged-metrics guard, so a re-applied viewport costs nothing.
       self.fit_window(config).await;
-      self
-        .configure("Emulation.setDeviceMetricsOverride", params.clone())
-        .await?;
-      let mut last = match self.last_metrics_params.lock() {
+      self.configure(metrics.clone()).await?;
+      let mut last = match self.last_metrics.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
       };
-      *last = Some(params);
+      *last = Some(metrics);
     }
 
     if config.has_touch
@@ -562,27 +578,18 @@ impl CdpPage {
         .touch_emulation_enabled
         .swap(true, std::sync::atomic::Ordering::Relaxed)
     {
-      // Pass `maxTouchPoints` explicitly so `navigator.maxTouchPoints`
-      // reports a non-zero value (Chrome leaves it at 0 when the
-      // param is omitted on some channels). Mirrors Playwright's
-      // `crEmulationManager._updateTouch` which uses 5.
-      let _ = self
-        .configure(
-          "Emulation.setTouchEmulationEnabled",
-          serde_json::json!({"enabled": true, "maxTouchPoints": 5}),
-        )
-        .await;
+      let _ = self.configure(settings::TOUCH).await;
     }
     Ok(())
   }
 
   pub(crate) async fn visual_viewport_offset(&self) -> Result<(f64, f64)> {
     let mobile = self
-      .last_metrics_params
+      .last_metrics
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
       .as_ref()
-      .is_some_and(|metrics| metrics["mobile"] == true);
+      .is_some_and(|metrics| metrics.mobile);
     if !mobile {
       return Ok((0.0, 0.0));
     }
@@ -602,14 +609,17 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Emulation.setDeviceMetricsOverride`.
   pub async fn override_viewport_briefly(&self, width: i64, height: i64) -> Result<()> {
     let own = self
-      .last_metrics_params
+      .last_metrics
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
       .clone();
-    let mut params = own.unwrap_or_else(|| serde_json::json!({ "deviceScaleFactor": 0, "mobile": false }));
-    params["width"] = width.into();
-    params["height"] = height.into();
-    self.configure("Emulation.setDeviceMetricsOverride", params).await
+    self
+      .configure(SetDeviceMetricsOverride {
+        width,
+        height,
+        ..own.unwrap_or_default()
+      })
+      .await
   }
 
   /// Undo [`Self::override_viewport_briefly`].
@@ -619,17 +629,13 @@ impl CdpPage {
   /// Returns an error if Chrome rejects the command restoring the page's emulation.
   pub async fn restore_viewport_override(&self) -> Result<()> {
     let own = self
-      .last_metrics_params
+      .last_metrics
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
       .clone();
     match own {
-      Some(params) => self.configure("Emulation.setDeviceMetricsOverride", params).await,
-      None => {
-        self
-          .configure("Emulation.clearDeviceMetricsOverride", serde_json::json!({}))
-          .await
-      },
+      Some(metrics) => self.configure(metrics).await,
+      None => self.configure(ClearDeviceMetricsOverride {}).await,
     }
   }
 
@@ -638,53 +644,25 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Emulation.setEmulatedMedia`, the target has closed, or the command
   /// outlives its time budget.
   pub async fn emulate_media(&self, opts: &crate::options::EmulateMediaOptions) -> Result<()> {
-    use crate::options::MediaOverride;
     if self.flavor.is_lightpanda() {
       return lightpanda_media(opts);
     }
-    // `Emulation.setEmulatedMedia` replaces the emulation state per call.
-    // Chrome treats a feature listed in `features` with `value: ""` as
-    // *still overridden* (the value just happens to be the empty string)
-    // — to actually clear an override the feature must be *omitted* from
-    // the array. Tested empirically against Chrome 147; the legacy
-    // "always include all four features" path Playwright still uses
-    // does not reset the override on current Chromium builds and breaks
-    // `page.emulateMedia({colorScheme: null})`.
-    //
-    // Strategy: include features only when they're actively `Set`.
-    // `Disabled` and `Unchanged` drop out of the array so the override
-    // is cleared. `media` ships an empty string to clear (still
-    // honoured by Chrome).
-    let mut features: Vec<serde_json::Value> = Vec::with_capacity(4);
-    let push_if_set = |features: &mut Vec<serde_json::Value>, name: &str, o: &MediaOverride| {
-      if let MediaOverride::Set(v) = o {
-        features.push(serde_json::json!({ "name": name, "value": v }));
-      }
-    };
-    push_if_set(&mut features, "prefers-color-scheme", &opts.color_scheme);
-    push_if_set(&mut features, "prefers-reduced-motion", &opts.reduced_motion);
-    push_if_set(&mut features, "forced-colors", &opts.forced_colors);
-    push_if_set(&mut features, "prefers-contrast", &opts.contrast);
-    let media = match &opts.media {
-      MediaOverride::Set(v) => v.as_str(),
-      MediaOverride::Disabled | MediaOverride::Unchanged => "",
-    };
-    let params = serde_json::json!({"features": features, "media": media});
+    let media = settings::Media::of(opts);
     let unchanged = {
       let last = self
-        .last_media_params
+        .last_media
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-      last.as_ref() == Some(&params)
+      last.as_ref() == Some(&media)
     };
     if unchanged {
       return Ok(());
     }
-    self.configure("Emulation.setEmulatedMedia", params.clone()).await?;
+    self.configure(media.command()).await?;
     *self
-      .last_media_params
+      .last_media
       .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(params);
+      .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(media);
     Ok(())
   }
 
@@ -694,12 +672,12 @@ impl CdpPage {
   /// older local-network names.
   async fn grant_permissions(&self, origin: Option<&str>, permissions: &[String]) -> Result<()> {
     let send = |legacy: bool| async move {
-      let names = crate::permissions::chromium(permissions, legacy)?;
+      let names = settings::permissions(permissions, legacy)?;
       self
         .transport
         .send(
           None,
-          &ferridriver_cdp_proto::browser::GrantPermissions {
+          &GrantPermissions {
             permissions: &names,
             origin,
             browser_context_id: self.browser_context_id.as_deref(),
@@ -728,7 +706,7 @@ impl CdpPage {
       .transport
       .send(
         None,
-        &ferridriver_cdp_proto::browser::ResetPermissions {
+        &ResetPermissions {
           browser_context_id: self.browser_context_id.as_deref(),
         },
       )
@@ -747,14 +725,7 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Network.setExtraHTTPHeaders`, the target has closed, or the command
   /// outlives its time budget.
   pub async fn set_extra_http_headers(&self, headers: &FxHashMap<String, String>) -> Result<()> {
-    let pairs: serde_json::Map<String, serde_json::Value> = headers
-      .iter()
-      .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
-      .collect();
-    self
-      .cmd("Network.setExtraHTTPHeaders", serde_json::json!({"headers": pairs}))
-      .await?;
-    Ok(())
+    self.send_typed(&extra_headers(headers)).await.map(|_| ())
   }
 
   /// Set (or clear) the HTTP credentials used to answer
@@ -830,30 +801,27 @@ impl CdpPage {
 
     // Drain chunks concurrently as they arrive on the wire so large snapshots
     // (200+ MB) are appended directly into a single String instead of queuing
-    // hundreds of megabytes of `serde_json::Value` trees in the unbounded mpsc.
+    // hundreds of megabytes in the unbounded mpsc.
     let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
     let drainer = tokio::spawn(async move {
       let mut snapshot = String::new();
+      let mut take = |message: &CdpMessage| {
+        if let Some(CdpEvent::HeapProfilerAddHeapSnapshotChunk(event)) = message.event() {
+          snapshot.push_str(&event.chunk);
+        }
+      };
       loop {
         tokio::select! {
           biased;
-          maybe_event = rx.recv() => {
-            match maybe_event {
-              Some(event) => {
-                if let Some(chunk) = event.pointer("/params/chunk").and_then(serde_json::Value::as_str) {
-                  snapshot.push_str(chunk);
-                }
-              },
-              None => break,
-            }
+          message = rx.recv() => match message {
+            Some(message) => take(&message),
+            None => break,
           },
           _ = &mut done_rx => {
             // Every chunk preceded the `takeHeapSnapshot` reply on the single
             // connection, so any chunks not yet polled are already queued.
-            while let Ok(event) = rx.try_recv() {
-              if let Some(chunk) = event.pointer("/params/chunk").and_then(serde_json::Value::as_str) {
-                snapshot.push_str(chunk);
-              }
+            while let Ok(message) = rx.try_recv() {
+              take(&message);
             }
             break;
           },
@@ -864,18 +832,11 @@ impl CdpPage {
 
     let cmd_result: Result<()> = async {
       self
-        .cmd("HeapProfiler.enable", super::super::empty_params())
+        .send_typed(&heap_profiler::Enable {})
         .await
         .map_err(|e| map_cdp_unsupported(e, "heap snapshots need Chromium"))?;
-      self
-        .cmd("HeapProfiler.collectGarbage", super::super::empty_params())
-        .await?;
-      self
-        .cmd(
-          "HeapProfiler.takeHeapSnapshot",
-          serde_json::json!({ "reportProgress": false }),
-        )
-        .await?;
+      self.send_typed(&heap_profiler::CollectGarbage {}).await?;
+      self.send_typed(&heap_profiler::TakeHeapSnapshot::default()).await?;
       Ok(())
     }
     .await;
@@ -907,11 +868,11 @@ impl CdpPage {
   /// the target has closed, or the command outlives its time budget.
   pub async fn start_cpu_profile(&self) -> Result<()> {
     self
-      .cmd("Profiler.enable", super::super::empty_params())
+      .send_typed(&profiler::Enable {})
       .await
       .map_err(|e| map_cdp_unsupported(e, "CPU profiling needs Chromium"))?;
     self
-      .cmd("Profiler.start", super::super::empty_params())
+      .send_typed(&profiler::Start {})
       .await
       .map_err(|e| map_cdp_unsupported(e, "CPU profiling needs Chromium"))?;
     Ok(())
@@ -925,13 +886,9 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Profiler.stop`, returns no `profile`
   /// object, the target has closed, or the command outlives its time budget.
   pub async fn stop_cpu_profile(&self) -> Result<serde_json::Value> {
-    let stop_result = self.cmd("Profiler.stop", super::super::empty_params()).await;
-    let _ = self.cmd("Profiler.disable", super::super::empty_params()).await;
-    let mut result = stop_result?;
-    if let Some(profile) = result.as_object_mut().and_then(|map| map.remove("profile")) {
-      return Ok(profile);
-    }
-    Err(FerriError::protocol("Profiler.stop", "missing profile in response"))
+    let stopped = self.send_typed(&profiler::Stop {}).await;
+    let _ = self.send_typed(&profiler::Disable {}).await;
+    Ok(serde_json::to_value(stopped?.profile)?)
   }
 
   // ---- Tracing ----
@@ -956,20 +913,25 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `Tracing.start`, the target has closed, or the command outlives its
   /// time budget.
   pub async fn start_tracing(&self, categories: Option<&[String]>) -> Result<()> {
-    let categories = match categories {
-      Some(c) if !c.is_empty() => c.join(","),
-      _ => crate::trace_categories::DEFAULT.join(","),
+    let included = match categories {
+      Some(categories) if !categories.is_empty() => categories.to_vec(),
+      _ => crate::trace_categories::DEFAULT
+        .iter()
+        .map(ToString::to_string)
+        .collect(),
+    };
+    let start = Start {
+      // Keep the trace lossless. Chrome writes the complete trace to
+      // an IO stream and announces its handle after Tracing.end.
+      transfer_mode: Some(StartTransferMode::ReturnAsStream),
+      trace_config: Some(TraceConfig {
+        included_categories: Some(included),
+        ..TraceConfig::default()
+      }),
+      ..Start::default()
     };
     self
-      .cmd(
-        "Tracing.start",
-        serde_json::json!({
-          // Keep the trace lossless. Chrome writes the complete trace to
-          // an IO stream and announces its handle after Tracing.end.
-          "transferMode": "ReturnAsStream",
-          "traceConfig": { "includedCategories": categories.split(',').collect::<Vec<_>>() },
-        }),
-      )
+      .send_typed(&start)
       .await
       .map_err(|e| map_cdp_unsupported(e, "CDP tracing needs Chromium"))?;
     Ok(())
@@ -993,16 +955,17 @@ impl CdpPage {
       .transport
       .tap_event_methods(&["Tracing.tracingComplete"], self.session_id.as_deref());
 
-    self.cmd("Tracing.end", super::super::empty_params()).await?;
+    self.send_typed(&proto_tracing::End {}).await?;
 
-    let event = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+    let message = tokio::time::timeout(Duration::from_secs(30), rx.recv())
       .await
       .map_err(|_| FerriError::timeout("Tracing.tracingComplete", 30_000))?
       .ok_or_else(|| FerriError::backend("CDP event stream closed before Tracing.tracingComplete"))?;
-    let stream = event
-      .pointer("/params/stream")
-      .and_then(serde_json::Value::as_str)
-      .ok_or_else(|| FerriError::protocol("Tracing.tracingComplete", "missing stream handle"))?;
+    let stream = match message.event() {
+      Some(CdpEvent::TracingTracingComplete(event)) => event.stream.as_deref(),
+      _ => None,
+    };
+    let stream = stream.ok_or_else(|| FerriError::protocol("Tracing.tracingComplete", "missing stream handle"))?;
 
     recording::read_stream(&self.transport, self.session_id.as_deref(), stream).await
   }
@@ -1026,19 +989,15 @@ impl CdpPage {
     // Chrome only populates Performance.getMetrics after the domain is
     // enabled. The command is idempotent, so keeping this at the read
     // boundary also makes a first metrics call useful on a fresh page.
-    self.cmd("Performance.enable", super::super::empty_params()).await?;
-    let result = self.cmd("Performance.getMetrics", super::super::empty_params()).await?;
-    let metrics = result
-      .get("metrics")
-      .and_then(|m| m.as_array())
-      .cloned()
-      .unwrap_or_default();
+    self.send_typed(&performance::Enable::default()).await?;
+    let told = self.send_typed(&performance::GetMetrics {}).await?;
     Ok(
-      metrics
-        .iter()
-        .map(|m| MetricData {
-          name: m.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-          value: m.get("value").and_then(serde_json::Value::as_f64).unwrap_or(0.0),
+      told
+        .metrics
+        .into_iter()
+        .map(|metric| MetricData {
+          name: metric.name,
+          value: metric.value,
         })
         .collect(),
     )
@@ -1051,14 +1010,15 @@ impl CdpPage {
   /// Returns an error if Chrome rejects `DOM.resolveNode`, the target has closed, or the command outlives its
   /// time budget. Also fails when the node is gone and `ref_id` no longer resolves.
   pub async fn resolve_backend_node(&self, backend_node_id: i64, ref_id: &str) -> Result<AnyElement> {
-    let resolve_result = self
-      .cmd("DOM.resolveNode", serde_json::json!({"backendNodeId": backend_node_id}))
-      .await?;
-
-    let object_id = resolve_result
-      .get("object")
-      .and_then(|o| o.get("objectId"))
-      .and_then(|v| v.as_str())
+    let resolve = ResolveNode {
+      backend_node_id: Some(backend_node_id),
+      ..ResolveNode::default()
+    };
+    let object_id = self
+      .send_typed(&resolve)
+      .await?
+      .object
+      .object_id
       .ok_or_else(|| FerriError::protocol("DOM.resolveNode", format!("Ref '{ref_id}' no longer valid.")))?;
 
     // We intentionally do NOT call `DOM.requestNode` here. Without an
