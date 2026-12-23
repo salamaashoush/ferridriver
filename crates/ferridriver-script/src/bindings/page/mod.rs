@@ -1311,7 +1311,7 @@ crate::bindings::macros::qjs_impl! {
       let disposable = inner.route_mock(Arc::clone(&router)).await.into_js_with(&ctx)?;
       let handle = rquickjs::class::Class::instance(
         ctx.clone(),
-        crate::bindings::mock::register_mounted_mock(&ctx, router, disposable),
+        crate::bindings::mock::register_mounted_mock(&ctx, inner.context().cloned(), router, disposable),
       )?;
       rquickjs::IntoJs::into_js(handle, &ctx)
     }))

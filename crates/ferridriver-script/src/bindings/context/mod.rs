@@ -679,27 +679,26 @@ crate::bindings::macros::qjs_impl! {
       let disposable = inner.route_mock(Arc::clone(&router)).await.into_js_with(&ctx)?;
       let handle = rquickjs::class::Class::instance(
         ctx.clone(),
-        crate::bindings::mock::register_mounted_mock(&ctx, router, disposable),
+        crate::bindings::mock::register_mounted_mock(&ctx, Some(ContextRef::clone(&inner)), router, disposable),
       )?;
       rquickjs::IntoJs::into_js(handle, &ctx)
     }))
   }
 
   /// Inspect all active `ferrimock` routers mounted via `context.routeMock` or
-  /// `page.routeMock` in this realm. Returns an array of
+  /// `page.routeMock` in this context. Returns an array of
   /// `{ mockCount, stats, coverage }` snapshots.
   ///
   /// # Errors
   ///
   /// Throws if serializing router stats or coverage into JS fails.
   #[qjs(rename = "activeMocks")]
-  #[expect(clippy::unused_self, reason = "rquickjs prototype method on BrowserContext")]
   pub fn active_mocks<'js>(&self, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-    crate::bindings::mock::active_mocks_js(&ctx)
+    crate::bindings::mock::active_mocks_js(&ctx, &self.inner)
   }
 
   /// Dispose all active `ferrimock` routers mounted via `context.routeMock` or
-  /// `page.routeMock` in this realm and clear any pending JS mock handler
+  /// `page.routeMock` in this context and clear any pending JS mock handler
   /// registrations. Returns the number of mounted routers disposed.
   ///
   /// # Errors
@@ -707,7 +706,7 @@ crate::bindings::macros::qjs_impl! {
   /// Rejects if disposing an active router or clearing registrations fails.
   #[qjs(rename = "clearMocks")]
   pub async fn clear_mocks(&self, ctx: Ctx<'_>) -> rquickjs::Result<usize> {
-    crate::bindings::mock::clear_mocks_js(&ctx).await
+    crate::bindings::mock::clear_mocks_js(&ctx, &self.inner).await
   }
 
   /// Playwright: `browserContext.unroute(url, handler?)` —

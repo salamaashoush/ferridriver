@@ -28,7 +28,7 @@ test('handlers from each entry point answer the page', async ({ page }) => {
   expect(got).toEqual([{ hello: 'acme' }, { data: { items: 3 } }]);
 });
 
-test('the handle says what was answered, and takes the mocks away', async ({ page, context }) => {
+test('the handle says what was answered, and takes the mocks away', async ({ page, context, browser }) => {
   const { http, HttpResponse } = await import('ferrimock' as any);
   http.get(`${ORIGIN}/orders/:id`, ({ params }: any) => HttpResponse.json({ id: params.id }));
   const mocks = await context.routeMock({ url: `${ORIGIN}/orders/**`, notFound: { status: 501, body: 'none' }, trackUnmatched: true });
@@ -43,6 +43,11 @@ test('the handle says what was answered, and takes the mocks away', async ({ pag
   expect(mocks.verify(served.mockId, 'once')).toBe(1);
   expect(() => mocks.verify(served.mockId, 'never')).toThrow();
   expect(mocks.unmatched().requests.map(({ method, path }) => `${method} ${path}`)).toEqual(['GET /orders/7/lines']);
+  expect(context.activeMocks()).toHaveLength(1);
+  const elsewhere = await browser.newContext();
+  expect(elsewhere.activeMocks()).toEqual([]);
+  expect(await elsewhere.clearMocks()).toBe(0);
+  await elsewhere.close();
   expect(context.activeMocks()).toHaveLength(1);
 
   await mocks.dispose();

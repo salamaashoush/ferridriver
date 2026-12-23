@@ -198,7 +198,7 @@ ferridriver serves `ferrimock` itself. Install the package from npm as well if y
 
 - `notFound` decides what happens to a request no mock answers: `'continue'` (the default) sends it to the network, `'abort'` fails it, and `{ status, body }` answers it.
 - `stats()`, `coverage()` and `verify(id, times)` on the handle tell what was used. `dispose()` takes the mocks away.
-- `context.clearMocks()` takes away every one still in place.
+- `context.activeMocks()` lists what is in place in the context, and `context.clearMocks()` takes all of it away.
 
 ## Context-wide routing
 

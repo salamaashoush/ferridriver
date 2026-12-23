@@ -497,6 +497,12 @@ impl ContextRef {
     self.browser.as_ref().is_some_and(|b| !b.is_connected())
   }
 
+  /// Whether both handles are of one browser context.
+  #[must_use]
+  pub fn is_same_context(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.closed, &other.closed)
+  }
+
   /// Context-scoped event emitter. Cheap to clone.
   #[must_use]
   pub fn events(&self) -> &crate::events::ContextEventEmitter {
