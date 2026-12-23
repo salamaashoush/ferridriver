@@ -1,6 +1,7 @@
 //! Scripts that run ahead of a page's own, functions exposed to it, the
 //! files it is given, and its end.
 
+use super::context::ScriptKey;
 use super::page::{JugglerPage, Remote};
 use super::protocol::page::{
   AddBinding, BindingCalledEvent, Close, InitScript, SetFileInputFiles, SetInitScripts, SetInterceptFileChooserDialog,
@@ -14,55 +15,72 @@ use crate::events::BindingSource;
 #[derive(Default)]
 pub struct InitScripts {
   next: u64,
-  scripts: Vec<(String, String)>,
+  scripts: Vec<(String, InitScript)>,
 }
 
 const BINDING: &str = "__fd_binding__";
 
+/// How the id of a script starts that belongs to the whole context.
+const CONTEXT_SCRIPT: &str = "context-";
+
+/// Puts the exposed function `name` on the page.
+fn register(name: &str) -> String {
+  format!("globalThis.__fd_bc.add('{}')", crate::backend::js_escape(name))
+}
+
 impl JugglerPage {
-  /// The browser takes the whole list each time.
-  async fn send_init_scripts(&self) -> Result<()> {
-    // Held until the answer, so that two lists cannot arrive the other way
-    // round.
-    let scripts = self.init_scripts.lock().await;
-    let scripts: Vec<InitScript> = scripts
-      .scripts
-      .iter()
-      .map(|(_, script)| InitScript {
-        script: script.clone(),
-        world_name: None,
-      })
-      .collect();
+  /// The browser takes the whole list each time. The list is held until
+  /// the answer, so that two cannot arrive the other way round.
+  async fn send_init_scripts(&self, scripts: &InitScripts) -> Result<()> {
+    let scripts: Vec<InitScript> = scripts.scripts.iter().map(|(_, script)| script.clone()).collect();
     self.send(&SetInitScripts { scripts: &scripts }).await?;
     Ok(())
   }
 
-  /// # Errors
-  /// When the page goes away.
-  pub async fn add_init_script(&self, source: &str) -> Result<String> {
-    let id = {
-      let mut scripts = self.init_scripts.lock().await;
-      scripts.next += 1;
-      let id = scripts.next.to_string();
-      scripts.scripts.push((id.clone(), source.to_string()));
-      id
+  /// Run `source` ahead of every document's own scripts, in the page's own
+  /// world or in one named `world`, which it brings into being.
+  pub(super) async fn add_script_to(&self, world: Option<&str>, source: &str) -> Result<String> {
+    let mut scripts = self.init_scripts.lock().await;
+    scripts.next += 1;
+    let id = scripts.next.to_string();
+    let script = InitScript {
+      script: source.to_string(),
+      world_name: world.map(str::to_string),
     };
-    self.send_init_scripts().await?;
+    scripts.scripts.push((id.clone(), script));
+    self.send_init_scripts(&scripts).await?;
     Ok(id)
   }
 
   /// # Errors
   /// When the page goes away.
+  pub async fn add_init_script(&self, source: &str) -> Result<String> {
+    self.add_script_to(None, source).await
+  }
+
+  /// # Errors
+  /// When the page goes away.
+  pub async fn add_context_init_script(&self, key: u64, source: &str) -> Result<String> {
+    self.context.add_script(ScriptKey::Registered(key), source).await?;
+    Ok(format!("{CONTEXT_SCRIPT}{key}"))
+  }
+
+  /// # Errors
+  /// When the page goes away.
   pub async fn remove_init_script(&self, id: &str) -> Result<()> {
-    self.init_scripts.lock().await.scripts.retain(|(known, _)| known != id);
-    self.send_init_scripts().await
+    if let Some(key) = id.strip_prefix(CONTEXT_SCRIPT).and_then(|key| key.parse().ok()) {
+      return self.context.remove_script(&ScriptKey::Registered(key)).await;
+    }
+    let mut scripts = self.init_scripts.lock().await;
+    scripts.scripts.retain(|(known, _)| known != id);
+    self.send_init_scripts(&scripts).await
   }
 
   /// The browser puts the binding, and the script that goes with it, into
   /// every document there is and every one to come.
   async fn install_bindings(&self) -> Result<()> {
     let mut installed = self.bindings_installed.lock().await;
-    if !*installed {
+    if !*installed && !self.context.has_binding().await {
       self
         .send(&AddBinding {
           world_name: None,
@@ -90,7 +108,7 @@ impl JugglerPage {
   /// When the page goes away.
   pub async fn expose_binding(&self, name: &str, binding: PageBinding) -> Result<()> {
     self.expose_callback(name, binding).await?;
-    let register = format!("globalThis.__fd_bc.add('{}')", crate::backend::js_escape(name));
+    let register = register(name);
     self.add_init_script(&register).await?;
     self.run_in_frames(&register).await;
     Ok(())
@@ -103,8 +121,38 @@ impl JugglerPage {
   /// When the page goes away.
   pub async fn expose_callback(&self, name: &str, binding: PageBinding) -> Result<()> {
     self.install_bindings().await?;
-    self.bindings.write().await.insert(name.to_string(), binding);
+    self.inherit_binding(name, binding).await;
     Ok(())
+  }
+
+  /// [`Self::expose_binding`] for a function the whole context has.
+  ///
+  /// # Errors
+  /// When the page goes away.
+  pub async fn expose_context_binding(&self, name: &str, binding: PageBinding) -> Result<()> {
+    self.expose_context_callback(name, binding).await?;
+    let register = register(name);
+    let key = ScriptKey::Exposed(name.to_string());
+    self.context.add_script(key, &register).await?;
+    self.run_in_frames(&register).await;
+    Ok(())
+  }
+
+  /// [`Self::expose_callback`] for a callback the whole context has.
+  ///
+  /// # Errors
+  /// When the page goes away.
+  pub async fn expose_context_callback(&self, name: &str, binding: PageBinding) -> Result<()> {
+    self.context.install_binding(BINDING, BINDING_CONTROLLER_JS).await?;
+    self.inherit_binding(name, binding).await;
+    Ok(())
+  }
+
+  /// Answer calls of `name`, which the documents of a popup have from its
+  /// context. The page is told nothing: with a dialog open it would not
+  /// answer.
+  pub async fn inherit_binding(&self, name: &str, binding: PageBinding) {
+    self.bindings.write().await.insert(name.to_string(), binding);
   }
 
   pub async fn remove_callback(&self, name: &str) {
@@ -112,9 +160,13 @@ impl JugglerPage {
   }
 
   /// # Errors
-  /// Never; the signature is that of the other backends.
+  /// When the context is gone.
   pub async fn remove_exposed_function(&self, name: &str) -> Result<()> {
     self.remove_callback(name).await;
+    self
+      .context
+      .remove_script(&ScriptKey::Exposed(name.to_string()))
+      .await?;
     let remove = format!(
       "if(globalThis.__fd_bc)globalThis.__fd_bc.del('{}')",
       crate::backend::js_escape(name)

@@ -662,19 +662,12 @@ impl ElementHandle {
           .map(|frame_id| crate::frame::Frame::new(std::sync::Arc::clone(self.page()), std::sync::Arc::from(frame_id))),
       );
     }
-    // Deterministic first: CDP and WebKit `DOM.describeNode` map the
-    // iframe element to its real content-frame id (robust for unnamed
-    // / `srcdoc` / `data:` / churned iframes). Backends without it
-    // return `None` and we fall through to the name/url cache
-    // heuristic below.
-    let describe_obj = match self.js_handle.remote() {
-      Some(
-        crate::js_handle::HandleRemote::Cdp { object_id: obj, .. } | crate::js_handle::HandleRemote::WebKit(obj),
-      ) => Some(obj),
-      _ => None,
-    };
-    if let Some(obj) = describe_obj
-      && let Ok(Some(fid)) = self.page().inner().content_frame_id(obj).await
+    // Deterministic first: the browser maps the iframe element to its real
+    // content-frame id (robust for unnamed / `srcdoc` / `data:` / churned
+    // iframes). Backends that cannot answer `None` and we fall through to
+    // the name/url cache heuristic below.
+    if let Some(remote) = self.js_handle.remote()
+      && let Ok(Some(fid)) = self.page().inner().content_frame_id(remote).await
     {
       return Ok(Some(crate::frame::Frame::new(
         std::sync::Arc::clone(self.page()),

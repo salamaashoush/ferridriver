@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from '@ferridriver/test';
 import { observation, passed, run, runtimeProbe, workspace } from './support.mjs';
 
-const backends = [['cdp-pipe', 'chromium'], ['cdp-raw', 'chromium'], ['bidi', 'firefox'], ['webkit', 'webkit']];
+const backends = [['cdp-pipe', 'chromium'], ['cdp-raw', 'chromium'], ['juggler', 'firefox'], ['bidi', 'firefox'], ['webkit', 'webkit']];
 const projects = backends.map(([backend, browser]) => `
 [[test.projects]]
 name = "${backend}"
@@ -53,7 +53,7 @@ export function greet(who: string) { const result = 'hello ' + who; calls.push(r
     'pkg/entry.ts': `import { calls } from 'fake-vendor'; calls.push('from-entry');`,
   }, ['./pkg'], projects);
   passed(result);
-  assert.match(result.text, /4 passed/);
+  assert.match(result.text, new RegExp(`${backends.length} passed`));
 });
 
 test('an unmet package requirement is reported without dropping valid test extensions', async () => {

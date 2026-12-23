@@ -70,7 +70,7 @@ Shared by `mcp`, `test`, `bdd`, `codegen`, `session open`, and `config`:
 
 ```text
 --browser NAME             chromium | firefox | webkit | safari | ladybird | lightpanda
---backend BACKEND          cdp | bidi | webkit | webdriver (alias `web-driver`; flag alias `--protocol`; legacy `cdp-pipe`/`cdp-ws`/`cdp-raw` accepted)
+--backend BACKEND          cdp | juggler | bidi | webkit | webdriver (alias `web-driver`; flag alias `--protocol`; legacy `cdp-pipe`/`cdp-ws`/`cdp-raw` accepted)
 --cdp-transport TYPE       pipe (default) | ws (applies to CDP backends)
 --headless / --headed      Force headless or headed window mode (overrides config)
 --executable-path PATH     Path to a local browser binary

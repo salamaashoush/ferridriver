@@ -15,7 +15,7 @@ test('concurrent MCP callers each receive their own correlated response', async 
   }
 });
 
-for (const backend of ['cdp-pipe', 'cdp-raw', 'bidi', 'webkit']) {
+for (const backend of ['cdp-pipe', 'cdp-raw', 'juggler', 'bidi', 'webkit']) {
   test(`${backend}: MCP close cancels an active browser wait and admits a fresh session afterward`, async () => {
     const source = `
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer

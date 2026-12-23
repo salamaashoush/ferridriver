@@ -84,7 +84,8 @@ pub(crate) fn ffmpeg_build(platform: &str) -> Option<(&'static str, &'static str
 /// Linux and macOS, the browser itself on Windows.
 pub(crate) const WEBKIT_EXECUTABLE: &str = if cfg!(windows) { "Playwright.exe" } else { "pw_run.sh" };
 
-pub(crate) fn webkit_platform_for_host() -> Result<String> {
+/// The name Playwright has for this machine in the tables of its builds.
+pub(crate) fn playwright_host_platform() -> Result<String> {
   let os = std::env::consts::OS;
   let arch = std::env::consts::ARCH;
   match os {
@@ -99,9 +100,7 @@ pub(crate) fn webkit_platform_for_host() -> Result<String> {
       Ok(mac_host_platform(&uname.release().to_string_lossy(), arch))
     },
     "windows" => Ok("win64".to_string()),
-    _ => Err(FerriError::unsupported(format!(
-      "no Playwright WebKit build for {os}/{arch}"
-    ))),
+    _ => Err(FerriError::unsupported(format!("no Playwright builds for {os}/{arch}"))),
   }
 }
 
@@ -133,6 +132,21 @@ pub(crate) fn mac_host_platform(darwin_release: &str, arch: &str) -> String {
     ""
   };
   format!("mac{version}{suffix}")
+}
+
+/// The Firefox archive built for `platform`. macOS before 14 has no
+/// current build.
+pub(crate) fn firefox_archive(platform: &str) -> Option<&'static str> {
+  #[cfg(target_os = "linux")]
+  if let Some(archive) = linux::firefox_archive(platform) {
+    return Some(archive);
+  }
+  Some(match platform {
+    "mac14" | "mac15" | "mac26" => "firefox-mac.zip",
+    "mac14-arm64" | "mac15-arm64" | "mac26-arm64" => "firefox-mac-arm64.zip",
+    "win64" => "firefox-win64.zip",
+    _ => return None,
+  })
 }
 
 /// The `WebKit` archive built for `platform`. macOS before 14 has no

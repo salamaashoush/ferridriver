@@ -372,7 +372,7 @@ fn check_browser(config: &FerridriverConfig) -> Vec<Check> {
     }];
   }
 
-  vec![match installed_browser(selection.browser) {
+  vec![match installed_browser(selection) {
     Some(path) => Check {
       name: "browser",
       status: Status::Pass,
@@ -390,13 +390,17 @@ fn check_browser(config: &FerridriverConfig) -> Vec<Check> {
 }
 
 /// Locate the browser binary a backend would launch.
-fn installed_browser(browser: ferridriver::options::BrowserKind) -> Option<String> {
+fn installed_browser(selection: ferridriver::options::BrowserSelection) -> Option<String> {
   use ferridriver::options::BrowserKind;
   let installer = ferridriver::install::BrowserInstaller::new();
-  match browser {
-    BrowserKind::Firefox => installer.find_installed_firefox(),
-    // WebKit runs Playwright's `pw_run.sh`, not a bundle we install
-    // ourselves, so ask the launcher where it is.
+  match selection.browser {
+    BrowserKind::Firefox if selection.backend != ferridriver::backend::BackendKind::Juggler => {
+      ferridriver::state::detect_firefox().ok()
+    },
+    // Playwright's own builds are found by their launchers.
+    BrowserKind::Firefox => ferridriver::backend::juggler::launcher::locate_binary()
+      .ok()
+      .map(|p| p.display().to_string()),
     BrowserKind::WebKit => ferridriver::backend::webkit::launcher::locate_binary()
       .ok()
       .map(|p| p.display().to_string()),

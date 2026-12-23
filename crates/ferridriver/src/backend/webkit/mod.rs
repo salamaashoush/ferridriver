@@ -15,7 +15,6 @@ pub mod element;
 pub mod events;
 pub mod input;
 pub mod launcher;
-pub(crate) mod owner;
 pub mod page;
 pub use ferridriver_transport::webkit::protocol;
 pub(crate) mod worker;

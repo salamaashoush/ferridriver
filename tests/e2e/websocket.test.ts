@@ -8,10 +8,11 @@
 import { test, describe, expect } from '@ferridriver/test';
 import type { WebSocket as WsInfo } from '@ferridriver/test';
 import { fxWsUrl } from './helpers/server';
+import { overBidi } from './helpers/projects';
 
 describe('websocket', () => {
-  test('network_websocket', async ({ page, baseURL, browserName }) => {
-    if (browserName === 'firefox') {
+  test('network_websocket', async ({ page, baseURL }) => {
+    if (overBidi()) {
       // W3C BiDi exposes no WebSocket frame events (Playwright's own
       // BiDi backend skips WebSocket handling for the same reason) —
       // the wait rejects with a typed Timeout rather than dangling.

@@ -9,7 +9,7 @@ import { McpClient, ok, payload } from './mcp-client.mjs';
 
 // Firefox has no touch or mobile mode, so it gets a desktop device that
 // still differs from the browser's own agent, size and scale.
-const deviceFor = backend => (backend === 'bidi' ? 'Desktop Firefox HiDPI' : 'iPhone 15');
+const deviceFor = backend => (backend === 'bidi' || backend === 'juggler' ? 'Desktop Firefox HiDPI' : 'iPhone 15');
 
 // What a page reports about itself once it lays out at the device width.
 const observe = `
@@ -53,7 +53,7 @@ function assertAll(value, device, agent) {
   assert.ok(Math.abs(value.own.dpr - device.deviceScaleFactor) > 0.5, JSON.stringify(value.own));
 }
 
-for (const backend of ['cdp-pipe', 'cdp-raw', 'webkit', 'bidi']) {
+for (const backend of ['cdp-pipe', 'cdp-raw', 'webkit', 'juggler', 'bidi']) {
   const name = deviceFor(backend);
   const device = devices[name];
 

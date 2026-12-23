@@ -165,6 +165,7 @@ impl PrivateWorld {
         });
         match page.inner() {
           AnyPage::Cdp(cdp) => cdp.open_world(&state).await?,
+          AnyPage::Juggler(page) => page.open_world(&state).await?,
           AnyPage::Bidi(bidi) => bidi.open_world(&state).await?,
           AnyPage::WebKit(webkit) => webkit.open_world(&state).await?,
           AnyPage::WebDriver(classic) => classic.open_world(&state),
@@ -201,6 +202,7 @@ impl PrivateWorld {
       format!("if (!(globalThis.__fdRan ??= new Set()).has({id})) {{ globalThis.__fdRan.add({id});\n{source}\n}}");
     let registrations = match self.page.inner() {
       AnyPage::Cdp(cdp) => cdp.register_in_world(&self.state, &source).await?,
+      AnyPage::Juggler(page) => page.register_in_world(&self.state, &source).await?,
       AnyPage::Bidi(bidi) => bidi.register_in_world(&self.state, &source).await?,
       AnyPage::WebKit(_) | AnyPage::WebDriver(_) => Vec::new(),
     };
@@ -226,6 +228,7 @@ impl PrivateWorld {
     let Some(script) = script else { return };
     match self.page.inner() {
       AnyPage::Cdp(cdp) => cdp.unregister_in_world(script.registrations).await,
+      AnyPage::Juggler(page) => page.unregister_in_world(script.registrations).await,
       AnyPage::Bidi(bidi) => bidi.unregister_in_world(script.registrations).await,
       AnyPage::WebKit(_) | AnyPage::WebDriver(_) => {},
     }
@@ -240,6 +243,7 @@ impl PrivateWorld {
   pub async fn evaluate(&self, frame: Option<&str>, expression: &str) -> Result<Option<Value>> {
     match self.page.inner() {
       AnyPage::Cdp(page) => page.evaluate_in_world(&self.state, frame, expression).await,
+      AnyPage::Juggler(page) => page.evaluate_in_world(&self.state, frame, expression).await,
       AnyPage::Bidi(page) => page.evaluate_in_world(&self.state, frame, expression).await,
       AnyPage::WebKit(page) => page.evaluate_in_world(&self.state, frame, expression).await,
       AnyPage::WebDriver(page) => page.evaluate_in_world(frame, expression).await,
@@ -312,6 +316,7 @@ impl PrivateWorld {
     let expression = node.expression();
     let element = match self.page.inner() {
       AnyPage::Cdp(page) => page.element_of_world(&self.state, node.frame(), &expression).await?,
+      AnyPage::Juggler(page) => page.element_of_world(&self.state, node.frame(), &expression).await?,
       AnyPage::Bidi(page) => page.element_of_world(&self.state, node.frame(), &expression).await?,
       AnyPage::WebKit(page) => page.element_of_world(&self.state, node.frame(), &expression).await?,
       AnyPage::WebDriver(page) => page.element_of_world(node.frame(), &expression).await?,

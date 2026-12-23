@@ -934,12 +934,19 @@ async fn run_tls(listener: tokio::net::TcpListener) {
         return;
       };
       let mut buf = [0u8; 8192];
-      let _ = tls.read(&mut buf).await;
-      let _ = tls
-        .write_all(
-          b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nsecured!!",
-        )
-        .await;
+      let read = tls.read(&mut buf).await.unwrap_or(0);
+      // `/request` answers with the request as it arrived.
+      let body = if buf.starts_with(b"GET /request ") {
+        &buf[..read]
+      } else {
+        b"secured!!"
+      };
+      let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+      );
+      let _ = tls.write_all(head.as_bytes()).await;
+      let _ = tls.write_all(body).await;
       let _ = tls.flush().await;
     });
   }

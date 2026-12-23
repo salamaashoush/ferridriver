@@ -314,7 +314,7 @@ impl Locator {
       return Some(Ok(raw));
     }
     let inject_and_fill = format!(
-      "(async () => {{ await {}; return window.__fd.resolveAndFill({parts}, {}, {value_lit}, {force}); }})()",
+      "(() => {{ {}; return window.__fd.resolveAndFill({parts}, {}, {value_lit}, {force}); }})()",
       crate::selectors::lazy_inject_js(),
       self.strict
     );

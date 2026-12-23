@@ -54,6 +54,27 @@ describe('proxies wanting credentials', () => {
     }
   });
 
+  test('the credentials stay between the browser and the proxy', async ({ browser, baseURL, request }) => {
+    const key = crypto.randomUUID();
+    const { tls } = (await (await request.get(fxUrl(baseURL, '/endpoints'))).json()) as { tls: string };
+    const ctx = await browser.newContext({
+      ignoreHTTPSErrors: true,
+      proxy: { server: HTTP_PROXY, username: USER, password: PASSWORD },
+    });
+    try {
+      const page = await ctx.newPage();
+      const site = `https://${key}.proxied.test:${new URL(tls).port}/request`;
+      expect((await page.goto(site))?.status()).toBe(200);
+      const received = (await page.textContent('body')) ?? '';
+      expect(received).toContain('GET /request');
+      expect(received.toLowerCase()).not.toContain('proxy-authorization');
+      expect((await forwardLog(request, baseURL, key)).some((line) => line.startsWith('http CONNECT'))).toBe(true);
+    } finally {
+      await ctx.close();
+      await dropLog(request, baseURL, key);
+    }
+  });
+
   test('a socks5 proxy carries the page and the context request, resolving the name itself', async ({ browser, baseURL, request }) => {
     const key = crypto.randomUUID();
     const ctx = await browser.newContext({ proxy: { server: SOCKS_PROXY, username: USER, password: PASSWORD } });

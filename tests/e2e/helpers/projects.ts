@@ -8,3 +8,9 @@ export function runOnceAcrossProjects(): void {
   const project = test.info().project.name;
   test.skip(project !== '' && project !== 'chromium', 'launches its own browsers; runs on chromium');
 }
+
+// Stock Firefox, which has less to offer over WebDriver BiDi than
+// Playwright's build has over Juggler.
+export function overBidi(): boolean {
+  return test.info().project.name === 'firefox-bidi';
+}

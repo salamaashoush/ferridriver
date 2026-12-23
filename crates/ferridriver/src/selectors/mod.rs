@@ -211,12 +211,8 @@ pub(crate) fn lazy_inject_js() -> std::borrow::Cow<'static, str> {
   std::borrow::Cow::Owned(build_lazy_inject_js_with(&default_test_id_attribute()))
 }
 
-/// Unified lazy-injection IIFE.
-/// 1. Checks if already ready.
-/// 2. Checks if currently injecting.
-/// 3. Otherwise, starts injection and stores the promise.
-///
-/// Returns the `InjectedScript` instance.
+/// Puts the injected script on the page unless it is there, as an
+/// expression whose value is the `InjectedScript` instance.
 #[must_use]
 pub fn build_lazy_inject_js() -> String {
   lazy_inject_js().into_owned()
@@ -246,26 +242,20 @@ pub fn build_lazy_inject_js_with(test_id_attribute: &str) -> String {
   // The engine JS directly creates window.__fd at the end of its IIFE,
   // reading `window.__fdOptions` as it goes.
   //
+  // Nothing here waits: with the page's scripts turned off a promise that
+  // is pending stays so.
+  //
   // An injection that races a navigation can run in the outgoing
   // document and still set `window.__fd` on the new one, through the
   // shared WindowProxy. That engine's functions belong to a dead realm, so
   // its promises never settle; `instanceof` against this realm's `Object`
-  // tells it apart, and it is injected over rather than waited on.
+  // tells it apart, and it is injected over.
   format!(
-    r"(async () => {{
+    r"(() => {{
       if (window.__fd instanceof Object) return window.__fd;
-      if (window.__fd === undefined && window.__fd_promise instanceof Promise) return await window.__fd_promise;
-      window.__fd_promise = (async () => {{
-        try {{
-          window.__fdOptions = {options};
-          {engine_js}
-          return window.__fd;
-        }} catch (e) {{
-          window.__fd_promise = null;
-          throw e;
-        }}
-      }})();
-      return await window.__fd_promise;
+      window.__fdOptions = {options};
+      {engine_js}
+      return window.__fd;
     }})()"
   )
 }
@@ -322,7 +312,7 @@ pub(crate) const STORAGE_SCRIPT_JS: &str = include_str!("../injected/dist/storag
 /// it back as one flat string.
 pub(crate) fn storage_script_call(browser: crate::backend::BackendKind, expression: &str) -> String {
   let name = match browser {
-    crate::backend::BackendKind::Bidi => "firefox",
+    crate::backend::BackendKind::Juggler | crate::backend::BackendKind::Bidi => "firefox",
     crate::backend::BackendKind::WebKit => "webkit",
     crate::backend::BackendKind::CdpPipe
     | crate::backend::BackendKind::CdpWs

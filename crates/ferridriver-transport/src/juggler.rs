@@ -102,6 +102,16 @@ impl Connection {
 }
 
 fn receive(exchange: &Pages, frame: &[u8]) -> Result<(), serde_json::Error> {
+  receive_from(exchange, None, frame)
+}
+
+/// The route of a worker: it has no session of its own, and speaks through
+/// that of its page.
+fn worker_route(page: &str, worker: &str) -> Route {
+  format!("{page}/{worker}").into()
+}
+
+fn receive_from(exchange: &Pages, worker: Option<&Route>, frame: &[u8]) -> Result<(), serde_json::Error> {
   let message = scan_envelope(frame);
   if let (Ok(id @ 1..), true) = (i64::try_from(message.id), message.method.is_empty()) {
     let answer = if message.error.is_empty() {
@@ -128,12 +138,20 @@ fn receive(exchange: &Pages, frame: &[u8]) -> Result<(), serde_json::Error> {
       return Ok(());
     },
   };
+  let route: Route = match worker {
+    Some(worker) => Arc::clone(worker),
+    None => String::from_utf8_lossy(message.session_id).into(),
+  };
   let ended: Option<Route> = match &event {
     JugglerEvent::BrowserDetachedFromTarget(gone) => Some(gone.session_id.as_str().into()),
+    JugglerEvent::PageWorkerDestroyed(gone) => Some(worker_route(&route, &gone.worker_id)),
+    JugglerEvent::PageDispatchMessageFromWorker(said) => {
+      let worker = worker_route(&route, &said.worker_id);
+      return receive_from(exchange, Some(&worker), said.message.as_bytes());
+    },
     _ => None,
   };
   let crashed = matches!(event, JugglerEvent::PageCrashed);
-  let route: Route = String::from_utf8_lossy(message.session_id).into();
   exchange.deliver(&route, event);
   if crashed {
     exchange.crash(&route);
@@ -180,12 +198,7 @@ impl Session {
     command: &C,
   ) -> impl Future<Output = Result<C::Response, ConnectionError>> + Send + use<C> {
     let sent = self.start(command);
-    async move {
-      let answer = sent?.answer(C::METHOD).await?;
-      // A command with nothing to say is answered with nothing at all.
-      let answer = if answer.is_empty() { b"null" } else { &*answer };
-      Ok(serde_json::from_slice(answer)?)
-    }
+    async move { decode(&sent?.answer(C::METHOD).await?) }
   }
 
   fn start<C: Command>(&self, command: &C) -> Result<Waiting<Route, JugglerEvent, Box<[u8]>>, ConnectionError> {
@@ -205,6 +218,68 @@ impl Session {
       })
     })
   }
+}
+
+/// A worker of a page. What is said to it travels inside a command of the
+/// page.
+#[derive(Clone)]
+pub struct WorkerSession {
+  page: Session,
+  frame: Arc<str>,
+  worker: Arc<str>,
+  route: Route,
+}
+
+impl WorkerSession {
+  #[must_use]
+  pub fn new(page: &Session, frame: &str, worker: &str) -> Self {
+    Self {
+      page: page.clone(),
+      frame: frame.into(),
+      worker: worker.into(),
+      route: worker_route(&page.route, worker),
+    }
+  }
+
+  /// See [`Exchange::events`].
+  #[must_use]
+  pub fn events(&self) -> mpsc::UnboundedReceiver<JugglerEvent> {
+    self.page.connection.exchange.events(&self.route)
+  }
+
+  /// # Errors
+  /// When the worker refuses the command, or it or its page goes away
+  /// before the answer.
+  pub async fn send<C: Command>(&self, command: &C) -> Result<C::Response, ConnectionError> {
+    let exchange = &self.page.connection.exchange;
+    let (mut waiting, message) = exchange.hold(&self.route, C::METHOD, |id| {
+      serde_json::to_string(&Outgoing {
+        id,
+        method: C::METHOD,
+        params: command,
+        session_id: None,
+      })
+    })?;
+    self
+      .page
+      .send(&page::SendMessageToWorker {
+        frame_id: &self.frame,
+        worker_id: &self.worker,
+        message: &message?,
+      })
+      .await?;
+    let answer = waiting.answer(C::METHOD).await?;
+    decode(&answer)
+  }
+}
+
+/// A command with nothing to say is answered with nothing at all.
+fn decode<T: serde::de::DeserializeOwned>(answer: &[u8]) -> Result<T, ConnectionError> {
+  Ok(serde_json::from_slice(if answer.is_empty() {
+    b"null"
+  } else {
+    answer
+  })?)
 }
 
 #[cfg(test)]
@@ -265,5 +340,36 @@ mod tests {
     let gone = json!({ "method": "Browser.detachedFromTarget", "params": { "sessionId": "s", "targetId": "t" } });
     say(&connection, &gone);
     assert!(matches!(close.await, Err(ConnectionError::Closed { .. })));
+  }
+
+  #[tokio::test]
+  async fn a_worker_answers_through_its_page() {
+    let (connection, mut queued) = connection();
+    let page = connection.session("s");
+    let worker = WorkerSession::new(&page, "f", "w");
+    let mut events = worker.events();
+    let info = tokio::spawn({
+      let worker = worker.clone();
+      async move { worker.send(&browser::GetInfo {}).await }
+    });
+    tokio::task::yield_now().await;
+    let sent = hear(&mut queued);
+    assert_eq!(
+      (&sent["method"], &sent["params"]["workerId"]),
+      (&json!("Page.sendMessageToWorker"), &json!("w"))
+    );
+    let inner: Value = serde_json::from_str(sent["params"]["message"].as_str().expect("text")).expect("json");
+    say(&connection, &json!({ "id": sent["id"], "result": {} }));
+    let from_worker = |message: Value| {
+      let params = json!({ "workerId": "w", "message": message.to_string() });
+      say(
+        &connection,
+        &json!({ "method": "Page.dispatchMessageFromWorker", "params": params, "sessionId": "s" }),
+      );
+    };
+    from_worker(json!({ "method": "Page.ready", "params": {} }));
+    from_worker(json!({ "id": inner["id"], "result": { "version": "1", "userAgent": "UA" } }));
+    assert!(matches!(events.recv().await, Some(JugglerEvent::PageReady)));
+    assert_eq!(info.await.expect("join").expect("info").version, "1");
   }
 }

@@ -15,7 +15,8 @@ import { chromium, firefox, webkit, type Browser } from "../index.js";
  *
  * - `cdp-pipe` -> `chromium().launch()`
  * - `cdp-raw`  -> `chromium({ transport: 'ws' }).launch()`
- * - `bidi`     -> `firefox().launch()`
+ * - `juggler`  -> `firefox().launch()`
+ * - `bidi`     -> `firefox().launch({ channel: 'moz-firefox' })`
  * - `webkit`   -> `webkit().launch()` (macOS only)
  */
 export function launchForBackend(backend: string): Promise<Browser> {
@@ -24,8 +25,10 @@ export function launchForBackend(backend: string): Promise<Browser> {
       return chromium().launch();
     case "cdp-raw":
       return chromium({ transport: "ws" }).launch();
-    case "bidi":
+    case "juggler":
       return firefox().launch();
+    case "bidi":
+      return firefox().launch({ channel: "moz-firefox" });
     case "webkit":
       return webkit().launch();
     default:

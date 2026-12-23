@@ -18,11 +18,12 @@ use crate::ui;
 /// engine and the video encoder, and they are here because they are
 /// provisioned the same way and to the same place, rather than vendored
 /// into the repository or left to the system.
-const KNOWN: [(&str, Target); 13] = [
+const KNOWN: [(&str, Target); 14] = [
   ("chromium", Target::Chromium),
   ("chromium-headless-shell", Target::ChromiumHeadlessShell),
   ("chromedriver", Target::Chromedriver),
   ("firefox", Target::Firefox),
+  ("moz-firefox", Target::MozFirefox),
   ("webkit", Target::Webkit),
   ("safari", Target::Safari),
   ("ladybird", Target::Ladybird),
@@ -40,6 +41,7 @@ enum Target {
   ChromiumHeadlessShell,
   Chromedriver,
   Firefox,
+  MozFirefox,
   Webkit,
   Safari,
   Ladybird,
@@ -84,6 +86,7 @@ pub(crate) async fn run(args: cli::InstallArgs) -> anyhow::Result<()> {
       Target::ChromiumHeadlessShell => installer.install_chromium_headless_shell(phase.callback()).await,
       Target::Chromedriver => installer.install_chromedriver(phase.callback()).await,
       Target::Firefox => installer.install_firefox(phase.callback()).await,
+      Target::MozFirefox => installer.install_moz_firefox(phase.callback()).await,
       Target::Webkit => installer.install_webkit(phase.callback()).await,
       Target::Safari => installer.install_safari(phase.callback()).await,
       Target::Ladybird => installer.install_ladybird(phase.callback()).await,

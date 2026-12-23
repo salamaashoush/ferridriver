@@ -111,15 +111,16 @@ Type declarations for authoring custom ferridriver extensions (`defineTool`, `de
 
 ## Browsers and companion tools
 
-`ferridriver install` downloads browsers and companion tools into a local cache. All **13** targets are supported:
+`ferridriver install` downloads browsers and companion tools into a local cache. All **14** targets are supported:
 
 | Target | What it installs |
 |---|---|
-| `chromium` | Chromium for Testing (default when no target is passed) |
+| `chromium` | Chrome for Testing, at the version Playwright's main branch is on (default when no target is passed) |
 | `chromium-headless-shell` | Lightweight headless Chromium shell (preferred automatically in headless mode) |
 | `chromedriver` | ChromeDriver matching the newest cached Chromium for Classic WebDriver |
-| `firefox` | Bundled Firefox build for WebDriver BiDi |
-| `webkit` | Playwright WebKit build (Linux, macOS, and Windows) |
+| `firefox` | Playwright's Firefox build, at the revision this release of ferridriver speaks to |
+| `moz-firefox` | Mozilla's latest Firefox release, driven over WebDriver BiDi |
+| `webkit` | Playwright's newest WebKit build (Linux, macOS, and Windows) |
 | `safari` | Verifies Safari automation on macOS by detecting `/usr/bin/safaridriver --version` (does not run `safaridriver --enable`) |
 | `ladybird` | Official Ladybird release (macOS Apple Silicon and Linux x86\_64 / arm64) |
 | `lightpanda` | Official Lightpanda release (macOS and Linux x86\_64 / arm64) |
@@ -128,6 +129,8 @@ Type declarations for authoring custom ferridriver extensions (`defineTool`, `de
 | `ios` | Isolated Node.js runtime, patched Appium/XCUITest driver, and iOS Simulator runtime on macOS |
 | `axe` | `axe-core` rule engine for accessibility audits |
 | `ffmpeg` | Static `ffmpeg` build for `--video` test recording |
+
+Every install resolves the newest build and, once it is in place, removes the one it replaces (`--no-remove` keeps it). Run the same command again to update a browser.
 
 Common install commands:
 

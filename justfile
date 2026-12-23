@@ -52,7 +52,7 @@ test-integration-gated:
   cargo gate test --only integration --only types
 
 # Run one backend: the native e2e project and MCP tests.
-# Accepts either project or backend naming (chromium, chromium-ws, firefox, webkit).
+# Accepts either project or backend naming (chromium, chromium-ws, firefox, firefox-bidi, webkit).
 test-backend backend:
   #!/usr/bin/env bash
   set -euo pipefail
@@ -61,14 +61,16 @@ test-backend backend:
   case "$project" in
     cdp-pipe) project="chromium" ;;
     cdp-raw|cdp-ws) project="chromium-ws" ;;
-    bidi) project="firefox" ;;
+    juggler) project="firefox" ;;
+    bidi) project="firefox-bidi" ;;
   esac
   ./target/debug/ferridriver test --headless --project "$project"
   grep_tag="$project"
   case "$project" in
     chromium) grep_tag="cdp-pipe" ;;
     chromium-ws) grep_tag="cdp-raw" ;;
-    firefox) grep_tag="bidi" ;;
+    firefox) grep_tag="juggler" ;;
+    firefox-bidi) grep_tag="bidi" ;;
   esac
   ./target/debug/ferridriver test 'tests/integration/mcp-*.test.mjs' --no-inherit --headless --config tests/integration/ferridriver.toml --grep "${grep_tag}:"
 

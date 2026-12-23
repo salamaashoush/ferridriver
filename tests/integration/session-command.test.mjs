@@ -23,7 +23,7 @@ async function openSession(id, url = 'data:text/html,<p>seed</p>', files = {}, f
   };
 }
 
-for (const [backend, product] of [['cdp-pipe', 'Chrome/'], ['bidi', 'firefox/'], ['webkit', 'webkit-playwright/']]) {
+for (const [backend, product] of [['cdp-pipe', 'Chrome/'], ['juggler', 'Firefox/'], ['bidi', 'firefox/'], ['webkit', 'webkit-playwright/']]) {
   test(`session host uses its configured ${backend} instance across script calls`, async () => {
     const session = await openSession(`configured-${backend}`, undefined, {
       'ferridriver.json': JSON.stringify({browser: {instances: {target: {backend, headless: true}}}}),

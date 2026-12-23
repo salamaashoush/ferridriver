@@ -772,7 +772,7 @@ mod browser_selection_tests {
   fn products_select_their_driver_without_transport_configuration() {
     for (browser, backend) in [
       (BrowserKind::Chromium, BackendKind::CdpPipe),
-      (BrowserKind::Firefox, BackendKind::Bidi),
+      (BrowserKind::Firefox, BackendKind::Juggler),
       (BrowserKind::WebKit, BackendKind::WebKit),
       (BrowserKind::Safari, BackendKind::WebDriver),
       (BrowserKind::Ladybird, BackendKind::Bidi),
@@ -798,13 +798,20 @@ mod browser_selection_tests {
       for backend in [
         BackendKind::CdpPipe,
         BackendKind::CdpWs,
+        BackendKind::Juggler,
         BackendKind::Bidi,
         BackendKind::WebKit,
         BackendKind::WebDriver,
       ] {
         let expected = match browser {
-          BrowserKind::Chromium => backend != BackendKind::WebKit,
-          BrowserKind::Firefox | BrowserKind::Safari | BrowserKind::Ladybird => {
+          BrowserKind::Chromium => !matches!(backend, BackendKind::WebKit | BackendKind::Juggler),
+          BrowserKind::Firefox => {
+            matches!(
+              backend,
+              BackendKind::Juggler | BackendKind::Bidi | BackendKind::WebDriver
+            )
+          },
+          BrowserKind::Safari | BrowserKind::Ladybird => {
             matches!(backend, BackendKind::Bidi | BackendKind::WebDriver)
           },
           BrowserKind::WebKit => backend == BackendKind::WebKit,
@@ -817,6 +824,19 @@ mod browser_selection_tests {
         }
       }
     }
+  }
+
+  #[test]
+  fn mozillas_firefox_is_driven_over_bidi() {
+    let firefox = BrowserSelection::resolve(Some(BrowserKind::Firefox), None).unwrap();
+    assert_eq!(firefox.for_channel(None).backend, BackendKind::Juggler);
+    assert_eq!(firefox.for_channel(Some("firefox")).backend, BackendKind::Juggler);
+    for channel in ["moz-firefox", "moz-firefox-beta", "moz-firefox-nightly"] {
+      assert_eq!(firefox.for_channel(Some(channel)).backend, BackendKind::Bidi);
+    }
+    assert_eq!(firefox.without_juggler().backend, BackendKind::Bidi);
+    let webkit = BrowserSelection::resolve(Some(BrowserKind::WebKit), None).unwrap();
+    assert_eq!(webkit.without_juggler(), webkit);
   }
 
   #[test]

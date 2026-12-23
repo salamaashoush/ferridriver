@@ -4,7 +4,7 @@ import { launchForBackend } from "./_helpers.js";
 
 const BACKENDS: string[] = process.env.FERRIDRIVER_BACKEND
   ? [process.env.FERRIDRIVER_BACKEND]
-  : ["cdp-pipe", "cdp-raw", "bidi", "webkit"];
+  : ["cdp-pipe", "cdp-raw", "juggler", "bidi", "webkit"];
 
 const MOCKS = `
 mocks:

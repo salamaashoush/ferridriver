@@ -333,7 +333,7 @@ async fn has_no_accessibility_violations(page: &Page) -> ferridriver_test::Resul
 Instead of juggling 13 separate DevTools heap MCP tools that repeatedly re-parse `.heapsnapshot` files from disk, one `HeapSnapshot` object gives you class aggregates, before/after leak diffs, retaining paths to GC roots, dominator chains, duplicate strings, realm attribution, and regex object search in memory.
 
 :::info Chromium only
-V8 heap snapshots are supported on Chromium (`cdp`). Calling `takeHeapSnapshot` / `take_heap_snapshot` on WebKit, Firefox (`bidi`), or Classic WebDriver returns a typed `Unsupported` error.
+V8 heap snapshots are supported on Chromium (`cdp`). Calling `takeHeapSnapshot` / `take_heap_snapshot` on WebKit, Firefox, or Classic WebDriver returns a typed `Unsupported` error.
 :::
 
 <Tabs groupId="lang">

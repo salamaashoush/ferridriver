@@ -1,16 +1,17 @@
-//! `AnyBrowser` — zero-cost enum dispatch across all four browser backends.
+//! `AnyBrowser` — zero-cost enum dispatch across all browser backends.
 
 use std::sync::Arc;
 
 use crate::error::{FerriError, Result};
 
-use super::{AnyPage, BackendKind, bidi, cdp, webdriver, webkit};
+use super::{AnyPage, BackendKind, bidi, cdp, juggler, webdriver, webkit};
 
 /// Browser instance — enum dispatch across backends.
 #[derive(Clone)]
 pub enum AnyBrowser {
   Cdp(cdp::CdpBrowser),
   WebKit(webkit::WebKitBrowser),
+  Juggler(juggler::JugglerBrowser),
   Bidi(bidi::BidiBrowser),
   WebDriver(webdriver::browser::WebDriverBrowser),
 }
@@ -20,6 +21,7 @@ macro_rules! browser_dispatch {
     match $self {
       Self::Cdp(b) => b.$method($($arg),*).await,
       Self::WebKit(b) => b.$method($($arg),*).await,
+      Self::Juggler(b) => b.$method($($arg),*).await,
       Self::Bidi(b) => b.$method($($arg),*).await,
       Self::WebDriver(b) => b.$method($($arg),*).await,
     }
@@ -31,6 +33,7 @@ macro_rules! browser_dispatch_sync {
     match $self {
       Self::Cdp(b) => b.$method($($arg),*),
       Self::WebKit(b) => b.$method($($arg),*),
+      Self::Juggler(b) => b.$method($($arg),*),
       Self::Bidi(b) => b.$method($($arg),*),
       Self::WebDriver(b) => b.$method($($arg),*),
     }
@@ -42,6 +45,7 @@ impl AnyBrowser {
     match self {
       Self::Cdp(b) => b.backend_kind(),
       Self::WebKit(_) => BackendKind::WebKit,
+      Self::Juggler(_) => BackendKind::Juggler,
       Self::Bidi(_) => BackendKind::Bidi,
       Self::WebDriver(_) => BackendKind::WebDriver,
     }
@@ -50,7 +54,7 @@ impl AnyBrowser {
   pub(crate) fn supports_isolated_contexts(&self) -> bool {
     match self {
       Self::Cdp(browser) => browser.isolated_contexts,
-      Self::WebKit(_) => true,
+      Self::WebKit(_) | Self::Juggler(_) => true,
       Self::Bidi(browser) => browser.session.user_contexts,
       Self::WebDriver(_) => false,
     }
@@ -61,7 +65,7 @@ impl AnyBrowser {
   pub(crate) fn front_tab_turn(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
     match self {
       Self::Cdp(browser) => browser.front_tab_turn(),
-      Self::WebKit(_) | Self::Bidi(_) | Self::WebDriver(_) => None,
+      Self::WebKit(_) | Self::Juggler(_) | Self::Bidi(_) | Self::WebDriver(_) => None,
     }
   }
 
@@ -79,7 +83,7 @@ impl AnyBrowser {
   pub(crate) fn shares_host_files(&self) -> bool {
     match self {
       Self::Cdp(browser) => browser.isolated_contexts,
-      Self::WebKit(_) | Self::Bidi(_) | Self::WebDriver(_) => true,
+      Self::WebKit(_) | Self::Juggler(_) | Self::Bidi(_) | Self::WebDriver(_) => true,
     }
   }
 
@@ -111,9 +115,9 @@ impl AnyBrowser {
     use crate::cdp_session::CdpSession;
     match self {
       Self::Cdp(b) => CdpSession::attach_to_browser_target(b.transport_arc()).await,
-      Self::WebKit(_) | Self::Bidi(_) | Self::WebDriver(_) => Err(crate::error::FerriError::unsupported(
-        "CDP session is only available on Chromium (CDP backends)",
-      )),
+      Self::WebKit(_) | Self::Juggler(_) | Self::Bidi(_) | Self::WebDriver(_) => Err(
+        crate::error::FerriError::unsupported("CDP session is only available on Chromium (CDP backends)"),
+      ),
     }
   }
 
@@ -128,6 +132,7 @@ impl AnyBrowser {
     match self {
       Self::Cdp(b) => Box::pin(b.pages()).await,
       Self::WebKit(b) => Box::pin(b.pages()).await,
+      Self::Juggler(b) => Box::pin(b.pages()).await,
       Self::Bidi(b) => Box::pin(b.pages()).await,
       Self::WebDriver(b) => Ok(b.pages().await?.into_iter().map(AnyPage::WebDriver).collect()),
     }
@@ -165,6 +170,7 @@ impl AnyBrowser {
     match self {
       Self::Cdp(b) => b.is_alive() && b.child_is_running().unwrap_or(true),
       Self::WebKit(b) => b.child_is_running(),
+      Self::Juggler(b) => b.child_is_running(),
       Self::Bidi(b) => b.child_is_running().unwrap_or(true),
       Self::WebDriver(b) => !b.session.is_closed(),
     }
@@ -177,6 +183,7 @@ impl AnyBrowser {
     match self {
       Self::Cdp(b) => b.closed(),
       Self::WebKit(b) => b.closed(),
+      Self::Juggler(b) => b.closed(),
       Self::Bidi(b) => b.closed(),
       Self::WebDriver(_) => Box::pin(std::future::pending()),
     }
@@ -205,6 +212,7 @@ impl AnyBrowser {
       let protocol = match self {
         Self::Cdp(_) => "CDP",
         Self::WebKit(_) => "WebKit",
+        Self::Juggler(_) => "Juggler",
         Self::Bidi(_) => "WebDriver BiDi",
         Self::WebDriver(_) => "Classic WebDriver",
       };
@@ -218,6 +226,7 @@ impl AnyBrowser {
     match self {
       Self::Cdp(b) => b.new_context(proxy).await,
       Self::WebKit(b) => b.new_context_with_options(options).await,
+      Self::Juggler(b) => Box::pin(b.new_context(options)).await,
       Self::Bidi(b) => {
         b.new_context(proxy, options.is_some_and(|o| o.ignore_https_errors == Some(true)))
           .await
@@ -245,7 +254,9 @@ impl AnyBrowser {
   ) -> Result<()> {
     match self {
       Self::Cdp(b) => Box::pin(b.retire_context(browser_context_id, origins, hints)).await,
-      Self::WebKit(_) | Self::Bidi(_) | Self::WebDriver(_) => self.dispose_context(browser_context_id).await,
+      Self::WebKit(_) | Self::Juggler(_) | Self::Bidi(_) | Self::WebDriver(_) => {
+        self.dispose_context(browser_context_id).await
+      },
     }
   }
 
@@ -259,6 +270,7 @@ impl AnyBrowser {
     match self {
       Self::Cdp(b) => b.dispose_context(browser_context_id).await,
       Self::WebKit(b) => b.dispose_context(browser_context_id).await,
+      Self::Juggler(b) => b.dispose_context(browser_context_id).await,
       Self::Bidi(b) => b.dispose_context(browser_context_id).await,
       Self::WebDriver(_) => Err(FerriError::unsupported(
         "Classic WebDriver cannot dispose a browser context independently of its session",
@@ -302,6 +314,13 @@ impl AnyBrowser {
     match self {
       Self::Cdp(b) => Box::pin(b.new_page_with_options(url, browser_context_id, viewport, options)).await,
       Self::WebKit(b) => Box::pin(b.new_page(url, browser_context_id, viewport)).await,
+      Self::Juggler(b) => {
+        let page = Box::pin(b.new_page(url, browser_context_id, options)).await?;
+        if let Some(viewport) = viewport {
+          page.emulate_viewport(viewport).await?;
+        }
+        Ok(page)
+      },
       Self::Bidi(b) => Box::pin(b.new_page_with_options(url, browser_context_id, viewport, options)).await,
       Self::WebDriver(b) => {
         if browser_context_id.is_some() {
@@ -344,6 +363,7 @@ impl AnyBrowser {
     match self {
       Self::Cdp(b) => b.version().to_string(),
       Self::WebKit(b) => b.version(),
+      Self::Juggler(b) => b.version(),
       Self::Bidi(b) => b.version(),
       Self::WebDriver(b) => b.product.clone(),
     }
@@ -360,6 +380,7 @@ impl AnyBrowser {
     match self {
       Self::Cdp(b) => Some(b.user_agent().to_string()).filter(|agent| !agent.is_empty()),
       Self::WebKit(_) => Some(super::webkit::DEFAULT_USER_AGENT.to_string()),
+      Self::Juggler(b) => Some(b.user_agent().to_string()),
       Self::Bidi(b) => reported(&b.session.capabilities),
       Self::WebDriver(b) => reported(&b.capabilities),
     }

@@ -5,7 +5,7 @@ import { test } from '@ferridriver/test';
 import { passed, run } from './support.mjs';
 import { McpClient, dataUrl, ok } from './mcp-client.mjs';
 
-for (const backend of ['cdp-pipe', 'cdp-raw', 'bidi', 'webkit']) {
+for (const backend of ['cdp-pipe', 'cdp-raw', 'juggler', 'bidi', 'webkit']) {
   test(`${backend}: a bound MCP browser serves its live page and persistent script state`, async () => {
     const client = await McpClient.launch(backend);
     const env = { FERRIDRIVER_SESSION_DIR: client.registry };
@@ -38,7 +38,7 @@ for (const backend of ['cdp-pipe', 'cdp-raw', 'bidi', 'webkit']) {
   });
 }
 
-for (const backend of ['cdp-pipe', 'cdp-raw', 'bidi', 'webkit']) {
+for (const backend of ['cdp-pipe', 'cdp-raw', 'juggler', 'bidi', 'webkit']) {
   test(`${backend}: cooperative close retires a global binding before its ID and port are reused`, async () => {
     const client = await McpClient.launch(backend);
     const env = { FERRIDRIVER_SESSION_DIR: client.registry };

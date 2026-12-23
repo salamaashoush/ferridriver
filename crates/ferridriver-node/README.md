@@ -92,10 +92,10 @@ standalone `APIRequestContext`.
 Factory functions: `chromium(options?)`, `firefox()`, `webkit()` — each
 returns a `BrowserType`.
 
-Helper functions: `findInstalledChromium()`, `findInstalledFirefox()`,
+Helper functions: `findInstalledChromium()`, `findInstalledFirefox()`, `findInstalledMozFirefox()`,
 `findInstalledHeadlessShell()`, `getBrowserCacheDir()`, `installChromium()`,
 `installChromiumHeadlessShell()`, `installChromiumWithDeps()`,
-`installFirefox()`, `installSystemDeps()`.
+`installFirefox()`, `installMozFirefox()`, `installSystemDeps()`.
 
 ## Notable differences from Playwright
 

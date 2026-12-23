@@ -1,9 +1,10 @@
 // keyboard.insertText puts text in at the focus with no key events, on
 // every engine, and the page sees one trusted `input` event carrying it.
-// Firefox has no command that types text, so there it goes in through the
-// editing command, which the page cannot tell from typing.
+// WebDriver BiDi has no command that types text, so there it goes in
+// through the editing command, which the page cannot tell from typing.
 
 import { test, describe, expect } from '@ferridriver/test';
+import { overBidi } from './helpers/projects';
 
 const LOG =
   '<script>window.log = [];' +
@@ -29,11 +30,17 @@ describe('keyboard.insertText', () => {
     expect(log.filter((e) => e.startsWith('input|'))).toEqual(['input|i|true|héllo', 'input|s|true|X']);
   });
 
-  test('inserts a line break in a contenteditable', async ({ page }) => {
+  test('inserts a line break in a contenteditable', async ({ page, browserName }) => {
     await page.setContent(`<div id=c contenteditable></div>${LOG}`);
     await page.focus('#c');
     await page.keyboard.insertText('top\nbottom');
-    expect(await page.locator('#c').innerText()).toMatch(/^top\n+bottom$/);
+    if (browserName === 'firefox' && !overBidi()) {
+      // Playwright's Firefox puts the whole text in as one piece, in which
+      // the line break is a character like any other.
+      expect(await page.locator('#c').textContent()).toBe('top\nbottom');
+    } else {
+      expect(await page.locator('#c').innerText()).toMatch(/^top\n+bottom$/);
+    }
     const log = (await page.evaluate('window.log')) as string[];
     expect(log.filter((e) => e.startsWith('key'))).toEqual([]);
   });

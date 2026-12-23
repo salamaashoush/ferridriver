@@ -58,6 +58,14 @@ headless = true
 name = "firefox"
 [test.projects.browser]
 browser = "firefox"
+backend = "juggler"
+headless = true
+
+# Stock Firefox, which speaks only WebDriver BiDi.
+[[test.projects]]
+name = "firefox-bidi"
+[test.projects.browser]
+browser = "firefox"
 backend = "bidi"
 headless = true
 

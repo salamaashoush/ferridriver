@@ -7,10 +7,11 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 use serde_json::Value;
 
-use super::Connection;
 use super::protocol::browser;
+use super::{Connection, Session};
+use crate::backend::firefox_profile;
 use crate::backend::pipe_child::{self, PipedChild};
-use crate::backend::process::{ChildGroup, StderrTail, drain_pipe};
+use crate::backend::process::{ChildGroup, drain_pipe};
 use crate::error::{FerriError, Result};
 use ferridriver_transport::pipe::{ConnectionError, Transport};
 
@@ -24,6 +25,9 @@ pub struct LaunchConfig {
   /// which goes when it does.
   pub user_data_dir: Option<PathBuf>,
   pub firefox_user_prefs: FxHashMap<String, Value>,
+  /// How long the browser may take to answer; 30 seconds unless said, and
+  /// as long as it likes when 0.
+  pub timeout_ms: Option<u64>,
 }
 
 /// A browser that has answered.
@@ -31,12 +35,14 @@ pub struct Launched {
   pub child: ChildGroup,
   pub connection: Arc<Connection>,
   pub info: browser::GetInfoResponse,
-  pub output: StderrTail,
-  pub profile: Option<tempfile::TempDir>,
+  /// Goes with the browser: its downloads, and its profile when it has no
+  /// other.
+  pub folder: tempfile::TempDir,
+  pub downloads: Arc<std::path::Path>,
 }
 
-/// Playwright's Firefox: `FERRIDRIVER_FIREFOX`, else the newest one in
-/// Playwright's cache.
+/// Playwright's Firefox: `FERRIDRIVER_FIREFOX`, else the build this crate's
+/// protocol is that of, from ferridriver's cache or Playwright's.
 ///
 /// # Errors
 /// When neither names a file.
@@ -44,11 +50,14 @@ pub fn locate_binary() -> Result<PathBuf> {
   if let Some(path) = std::env::var_os("FERRIDRIVER_FIREFOX").map(PathBuf::from) {
     return existing(path);
   }
-  crate::install::find_playwright_browser(crate::install::CachedBrowser::Firefox).ok_or_else(|| {
-    FerriError::backend(
-      "Playwright's Firefox is not installed: run `ferridriver install firefox`, or name one in FERRIDRIVER_FIREFOX",
-    )
-  })
+  crate::install::BrowserInstaller::new()
+    .find_installed_firefox()
+    .ok_or_else(|| {
+      FerriError::backend(
+        "Playwright's Firefox is not installed: run `ferridriver install firefox`, or name one in FERRIDRIVER_FIREFOX. \
+       An installed Firefox is used with the channel \"moz-firefox\"",
+      )
+    })
 }
 
 fn existing(path: PathBuf) -> Result<PathBuf> {
@@ -117,35 +126,58 @@ fn environment(config: &LaunchConfig) -> Vec<(String, Option<String>)> {
   env
 }
 
-/// Start the browser and enable its protocol.
+/// Start the browser and enable its protocol. `listen` is called before the
+/// first command, and so hears of everything.
 ///
 /// # Errors
 /// When there is no such browser, it cannot be started, or it ends before
 /// it answers, in which case the error has what it printed.
-pub async fn launch(config: &LaunchConfig) -> Result<Launched> {
+pub async fn launch(config: &LaunchConfig, listen: impl FnOnce(&Session)) -> Result<Launched> {
   let binary = match &config.executable_path {
     Some(path) => existing(path.clone())?,
     None => locate_binary()?,
   };
-  let profile = match &config.user_data_dir {
-    Some(dir) => {
-      crate::backend::ensure_user_data_dir(Some(&dir.to_string_lossy()))?;
-      None
-    },
-    None => Some(tempfile::Builder::new().prefix("ferridriver-firefox-").tempdir()?),
+  firefox_profile::validate_preferences(Some(&config.firefox_user_prefs))?;
+  let folder = tempfile::Builder::new().prefix("ferridriver-firefox-").tempdir()?;
+  let downloads = folder.path().join("downloads");
+  std::fs::create_dir(&downloads)?;
+  let own = folder.path().join("profile");
+  let profile = if let Some(dir) = config.user_data_dir.as_deref() {
+    crate::backend::ensure_user_data_dir(Some(&dir.to_string_lossy()))?;
+    dir
+  } else {
+    std::fs::create_dir(&own)?;
+    &own
   };
-  let directory = profile
-    .as_ref()
-    .map(tempfile::TempDir::path)
-    .or(config.user_data_dir.as_deref())
-    .ok_or_else(|| FerriError::backend("the browser has no profile"))?;
-  let args = arguments(config, directory)?;
+  let args = arguments(config, profile)?;
+  // Held until the browser has its own lock on the profile.
+  let _guard = match &config.user_data_dir {
+    Some(dir) => {
+      let guard = firefox_profile::ProfileGuard::acquire(dir)?;
+      #[cfg(unix)]
+      guard.allow_firefox_start()?;
+      #[cfg(windows)]
+      let guard = guard.allow_firefox_start();
+      Some(guard)
+    },
+    None => None,
+  };
+  let mut env = environment(config);
+  if !config.env.contains_key("MOZ_APP_DATA") && std::env::var_os("MOZ_APP_DATA").is_none() {
+    // Firefox writes there before it reads its profile, and would
+    // otherwise in the user's own data.
+    let data = folder.path().join("data");
+    std::fs::create_dir(&data)?;
+    env.push(("MOZ_APP_DATA".into(), Some(data.to_string_lossy().into_owned())));
+  }
   let (reader, writer) = std::io::pipe()?;
-  let PipedChild { child, read, write } = pipe_child::spawn(&binary, &args, &environment(config), Some(writer))?;
+  let PipedChild { child, read, write } = pipe_child::spawn(&binary, &args, &env, Some(writer))?;
   let output = drain_pipe(reader)?;
-  let mut child = ChildGroup::recorded(child, Some(directory), profile.is_some());
+  let mut child = ChildGroup::recorded(child, Some(profile), config.user_data_dir.is_none());
+  child.own_dir(folder.path());
   let connection = Connection::spawn(Transport::new(read, write));
   let root = connection.root();
+  listen(&root);
   let prefs: Vec<browser::UserPreference> = config
     .firefox_user_prefs
     .iter()
@@ -161,13 +193,24 @@ pub async fn launch(config: &LaunchConfig) -> Result<Launched> {
     user_prefs: Some(&prefs),
   });
   let info = root.send(&browser::GetInfo {});
-  match futures::try_join!(enabled, info) {
+  let limit = config.timeout_ms.unwrap_or(30_000);
+  let budget = crate::operation_budget::OperationBudget::new(limit)?;
+  let answered = budget
+    .scope(budget.wait(async { futures::try_join!(enabled, info) }))
+    .await
+    .unwrap_or_else(|_| {
+      Err(ConnectionError::Timeout {
+        method: "Browser.enable".into(),
+        ms: limit,
+      })
+    });
+  match answered {
     Ok((_, info)) => Ok(Launched {
       child,
       connection,
       info,
-      output,
-      profile,
+      folder,
+      downloads: downloads.into(),
     }),
     Err(error) => {
       connection.start_close();
@@ -177,6 +220,11 @@ pub async fn launch(config: &LaunchConfig) -> Result<Launched> {
         ConnectionError::Closed { .. } => {
           FerriError::backend(format!("Firefox ended before it could be driven\n{printed}"))
         },
+        ConnectionError::Timeout { ms, .. } => FerriError::timeout(
+          "launching Firefox, which did not answer over Juggler: only Playwright's build does, and Mozilla's needs \
+           the channel \"moz-firefox\" or the backend \"bidi\"",
+          ms,
+        ),
         error => error.into(),
       })
     },
@@ -186,6 +234,11 @@ pub async fn launch(config: &LaunchConfig) -> Result<Launched> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn the_installed_build_speaks_this_protocol() {
+    assert_eq!(crate::install::FIREFOX_BUILD, ferridriver_juggler_proto::FIREFOX_BUILD);
+  }
 
   #[test]
   fn the_command_line_is_playwrights() {
@@ -220,10 +273,13 @@ mod tests {
     let binary = folder.path().join("firefox");
     std::fs::write(&binary, "#!/bin/sh\necho 'no display' >&2\n").expect("write");
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    let error = launch(&LaunchConfig {
-      executable_path: Some(binary),
-      ..LaunchConfig::default()
-    })
+    let error = launch(
+      &LaunchConfig {
+        executable_path: Some(binary),
+        ..LaunchConfig::default()
+      },
+      |_| {},
+    )
     .await
     .err()
     .expect("fails")

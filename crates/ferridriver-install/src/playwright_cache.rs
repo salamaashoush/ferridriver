@@ -36,7 +36,7 @@ impl CachedBrowser {
   /// Where the executable sits inside one build directory, for this host.
   /// Chromium also lists the layout older Chromium builds shipped in, which
   /// caches written before Chrome for Testing still hold.
-  fn executables(self) -> &'static [&'static str] {
+  pub(crate) fn executables(self) -> &'static [&'static str] {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let table: &[&str] = match self {
       Self::Chromium => &[

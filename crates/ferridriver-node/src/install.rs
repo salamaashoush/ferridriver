@@ -110,7 +110,30 @@ pub fn find_installed_headless_shell() -> Option<String> {
   BrowserInstaller::new().find_installed_headless_shell()
 }
 
-/// Install the latest stable Firefox.
+/// Install Playwright's Firefox, the one `firefox()` launches.
+/// Returns the path to the installed firefox executable.
+///
+/// # Errors
+///
+/// When the download fails after every retry, extraction fails, or the
+/// platform is unsupported.
+#[napi]
+pub async fn install_firefox() -> Result<String> {
+  let installer = BrowserInstaller::new();
+  installer.install_firefox(|_| {}).await.map_err(crate::error::to_napi)
+}
+
+/// Find an installed Playwright Firefox.
+/// Returns the path to the executable or null if not found.
+#[napi]
+#[must_use]
+pub fn find_installed_firefox() -> Option<String> {
+  let found = BrowserInstaller::new().find_installed_firefox()?;
+  Some(found.to_string_lossy().into_owned())
+}
+
+/// Install Mozilla's latest stable Firefox, launched with
+/// `channel: 'moz-firefox'`.
 /// Returns the path to the installed firefox executable.
 ///
 /// # Errors
@@ -118,17 +141,20 @@ pub fn find_installed_headless_shell() -> Option<String> {
 /// When the Mozilla API is unreachable, the download fails after every
 /// retry, extraction fails, or the platform is unsupported.
 #[napi]
-pub async fn install_firefox() -> Result<String> {
+pub async fn install_moz_firefox() -> Result<String> {
   let installer = BrowserInstaller::new();
-  installer.install_firefox(|_| {}).await.map_err(crate::error::to_napi)
+  installer
+    .install_moz_firefox(|_| {})
+    .await
+    .map_err(crate::error::to_napi)
 }
 
-/// Find an installed Firefox in the ferridriver cache.
+/// Find an installed Firefox of Mozilla's in the ferridriver cache.
 /// Returns the path to the executable or null if not found.
 #[napi]
 #[must_use]
-pub fn find_installed_firefox() -> Option<String> {
-  BrowserInstaller::new().find_installed_firefox()
+pub fn find_installed_moz_firefox() -> Option<String> {
+  BrowserInstaller::new().find_installed_moz_firefox()
 }
 
 /// Get the browser cache directory path.

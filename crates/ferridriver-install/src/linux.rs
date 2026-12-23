@@ -81,6 +81,22 @@ pub(super) fn webkit_archive(platform: &str) -> Option<&'static str> {
   })
 }
 
+/// The Firefox archive built for a Linux `platform`, from the same table.
+/// Ubuntu 26.04 has no build of its own and takes 24.04's.
+pub(super) fn firefox_archive(platform: &str) -> Option<&'static str> {
+  Some(match platform {
+    "ubuntu22.04-x64" => "firefox-ubuntu-22.04.zip",
+    "ubuntu22.04-arm64" => "firefox-ubuntu-22.04-arm64.zip",
+    "ubuntu24.04-x64" | "ubuntu26.04-x64" | "arch-x64" => "firefox-ubuntu-24.04.zip",
+    "ubuntu24.04-arm64" | "ubuntu26.04-arm64" | "arch-arm64" => "firefox-ubuntu-24.04-arm64.zip",
+    "debian12-x64" => "firefox-debian-12.zip",
+    "debian12-arm64" => "firefox-debian-12-arm64.zip",
+    "debian13-x64" => "firefox-debian-13.zip",
+    "debian13-arm64" => "firefox-debian-13-arm64.zip",
+    _ => return None,
+  })
+}
+
 /// Playwright's ffmpeg archive for `platform`: one static build per
 /// architecture, published for the releases it builds `WebKit` for.
 pub(super) fn ffmpeg_archive(platform: &str) -> Option<&'static str> {
@@ -929,11 +945,17 @@ mod tests {
   }
 
   #[test]
-  fn webkit_builds_follow_the_release_and_architecture() {
+  fn builds_follow_the_release_and_architecture() {
     assert_eq!(webkit_archive("debian12-arm64"), Some("webkit-debian-12-arm64.zip"));
     assert_eq!(webkit_archive("ubuntu26.04-x64"), Some("webkit-ubuntu-26.04.zip"));
     assert_eq!(webkit_archive("arch-x64"), Some("webkit-ubuntu-24.04.zip"));
     assert_eq!(webkit_archive("ubuntu20.04-x64"), None);
+    assert_eq!(firefox_archive("debian13-x64"), Some("firefox-debian-13.zip"));
+    assert_eq!(
+      firefox_archive("ubuntu26.04-arm64"),
+      Some("firefox-ubuntu-24.04-arm64.zip")
+    );
+    assert_eq!(firefox_archive("ubuntu20.04-x64"), None);
     // ffmpeg is one static build per architecture, for the same releases.
     assert_eq!(ffmpeg_archive("debian13-arm64"), Some("ffmpeg-linux-arm64.zip"));
     assert_eq!(ffmpeg_archive("arch-x64"), Some("ffmpeg-linux.zip"));

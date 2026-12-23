@@ -460,6 +460,26 @@ mod use_options_tests {
   /// project's device names, as Playwright's `browserName` defaults from
   /// `defaultBrowserType`. One the root names itself still wins.
   #[test]
+  fn a_mozilla_channel_is_driven_over_bidi() {
+    use ferridriver::backend::BackendKind;
+    let kinds = |toml: &str| {
+      let mut cfg = config(toml);
+      cfg.apply_use_options();
+      cfg.browser.normalize();
+      cfg.browser.resolve_kinds().unwrap().0
+    };
+    assert_eq!(kinds("[browser]\nbrowser = \"firefox\""), BackendKind::Juggler);
+    assert_eq!(
+      kinds("[browser]\nbrowser = \"firefox\"\nchannel = \"moz-firefox\""),
+      BackendKind::Bidi
+    );
+    assert_eq!(
+      kinds("[browser]\nbrowser = \"firefox\"\n[browser.use]\nchannel = \"moz-firefox-beta\""),
+      BackendKind::Bidi
+    );
+  }
+
+  #[test]
   fn a_project_device_picks_the_engine_over_a_defaulted_root() {
     let mut cfg = config(
       r#"
@@ -479,7 +499,7 @@ mod use_options_tests {
     let firefox = cfg.merge_project(&cfg.projects[0]);
     assert_eq!(
       (firefox.browser.browser.as_str(), firefox.browser.backend.as_str()),
-      ("firefox", "bidi")
+      ("firefox", "juggler")
     );
     let webkit = cfg.merge_project(&cfg.projects[1]);
     assert_eq!(
@@ -876,7 +896,7 @@ mod bdd_patterns_config_tests {
     let firefox = cfg.merge_project(&cfg.projects[1]);
     assert_eq!(
       (firefox.browser.browser.as_str(), firefox.browser.backend.as_str()),
-      ("firefox", "bidi")
+      ("firefox", "juggler")
     );
     assert!(firefox.browser.resolve_kinds().is_ok());
 

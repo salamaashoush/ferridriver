@@ -14,7 +14,7 @@ async function readUntil(name, text) {
   return seen;
 }
 
-for (const backend of ['cdp-pipe', 'webkit', 'bidi']) {
+for (const backend of ['cdp-pipe', 'webkit', 'juggler', 'bidi']) {
   test(`codegen --attach records a headless ${backend} session page into a spec that passes`, async () => {
     const cwd = await workspace({});
     const registry = await workspace({});

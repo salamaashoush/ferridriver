@@ -719,14 +719,37 @@ pub fn detect_lightpanda() -> Result<String> {
     })
 }
 
-/// Detect Firefox binary on the system.
+/// Where the Firefox of a `moz-*` channel other than the stable one is
+/// installed, as in Playwright's `registry/index.ts`.
+pub(crate) fn firefox_channel_path(channel: &str) -> Option<&'static str> {
+  let (linux, mac) = match channel {
+    "moz-firefox-beta" => (
+      "/opt/firefox-beta/firefox",
+      "/Applications/Firefox.app/Contents/MacOS/firefox",
+    ),
+    "moz-firefox-nightly" => (
+      "/opt/firefox-nightly/firefox",
+      "/Applications/Firefox Nightly.app/Contents/MacOS/firefox",
+    ),
+    _ => return None,
+  };
+  Some(if cfg!(target_os = "macos") {
+    mac
+  } else if cfg!(windows) {
+    r"C:\Program Files\Mozilla Firefox\firefox.exe"
+  } else {
+    linux
+  })
+}
+
+/// Detect Mozilla's own Firefox on the system. Playwright's, which is
+/// driven over Juggler, is found by its launcher.
 ///
 /// Search order (matches Chrome detection pattern):
 /// 1. `FIREFOX_PATH` environment variable
-/// 2. ferridriver's own browser cache (installed via `install_firefox()`)
-/// 3. Playwright's browser cache
-/// 4. System-installed Firefox (platform-specific paths)
-/// 5. `which firefox` fallback
+/// 2. ferridriver's own browser cache (installed via `install_moz_firefox()`)
+/// 3. System-installed Firefox (platform-specific paths)
+/// 4. `which firefox` fallback
 ///
 /// # Errors
 ///
@@ -740,16 +763,11 @@ pub fn detect_firefox() -> Result<String> {
   }
 
   // 2. ferridriver's own cache
-  if let Some(p) = crate::install::BrowserInstaller::new().find_installed_firefox() {
+  if let Some(p) = crate::install::BrowserInstaller::new().find_installed_moz_firefox() {
     return Ok(p);
   }
 
-  // 3. Playwright's Firefox cache
-  if let Some(p) = playwright_build(crate::install::CachedBrowser::Firefox) {
-    return Ok(p);
-  }
-
-  // 4. System-installed Firefox
+  // 3. System-installed Firefox
   #[cfg(target_os = "macos")]
   {
     let paths = [
@@ -805,7 +823,7 @@ pub fn detect_firefox() -> Result<String> {
     }
   }
 
-  // 5. which/where fallback
+  // 4. which/where fallback
   let cmd = if cfg!(windows) { "where" } else { "which" };
   if let Ok(output) = std::process::Command::new(cmd).arg("firefox").output()
     && output.status.success()
@@ -822,7 +840,7 @@ pub fn detect_firefox() -> Result<String> {
   }
 
   Err(FerriError::backend(
-    "Firefox not found. Install with `ferridriver install firefox` or set FIREFOX_PATH.",
+    "Firefox not found. Install with `ferridriver install moz-firefox` or set FIREFOX_PATH.",
   ))
 }
 

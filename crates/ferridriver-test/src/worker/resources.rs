@@ -93,7 +93,7 @@ async fn ensure_page_alive(page: &Arc<ferridriver::Page>) -> ferridriver::Result
 }
 
 /// Returns true when [`ensure_page_alive`] should fire on a freshly
-/// created page. Only `BiDi` needs the probe; CDP and Playwright `WebKit`
+/// created page. Only `BiDi` needs the probe; CDP, `WebKit` and Juggler
 /// pages skip the check (~1 RTT per test saved).
 fn needs_alive_check(backend: ferridriver::backend::BackendKind) -> bool {
   matches!(backend, ferridriver::backend::BackendKind::Bidi)

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { test } from '@ferridriver/test';
 import { quote, repo, run, workspace } from './support.mjs';
 
-for (const [backend, version] of [['cdp-pipe', 'Chrome/'], ['cdp-raw', 'Chrome/'], ['bidi', 'firefox/'], ['webkit', 'webkit-playwright/']]) {
+for (const [backend, version] of [['cdp-pipe', 'Chrome/'], ['cdp-raw', 'Chrome/'], ['juggler', 'Firefox/'], ['bidi', 'firefox/'], ['webkit', 'webkit-playwright/']]) {
   test(`a configured ${backend} test target selects the matching browser`, async () => {
     const cwd = await workspace({
       'target.test.ts': `import {test, expect} from '@ferridriver/test';

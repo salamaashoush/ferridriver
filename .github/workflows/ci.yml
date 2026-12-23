@@ -50,6 +50,26 @@ jobs:
           persist-credentials: false
       - uses: crate-ci/typos@v1
 
+  # Playwright's Firefox and the protocol we speak to it go together, so
+  # its build is pinned while every other browser is resolved when it is
+  # installed. This says when Playwright has moved on.
+  firefox-build:
+    name: Playwright's Firefox build
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          newest="$(curl -fsSL https://raw.githubusercontent.com/microsoft/playwright/main/packages/playwright-core/browsers.json \
+            | jq -r '.browsers[] | select(.name == "firefox") | .revision')"
+          if ! grep -q "\"$newest\"" crates/ferridriver-juggler-proto/src/revision.rs; then
+            echo "Playwright is on Firefox build $newest: run scripts/juggler-proto.py and raise FIREFOX_BUILD in ferridriver-install"
+            exit 1
+          fi
+
   typecheck:
     name: Typecheck e2e specs
     runs-on: ubuntu-latest
@@ -173,22 +193,23 @@ jobs:
           - { os: ubuntu-latest, id: e2e-chromium, gate: --only e2e --project chromium, install: chromium firefox webkit axe ffmpeg }
           - { os: ubuntu-latest, id: e2e-chromium-ws, gate: --only e2e --project chromium-ws, install: chromium axe ffmpeg }
           - { os: ubuntu-latest, id: e2e-firefox, gate: --only e2e --project firefox, install: chromium firefox axe ffmpeg }
+          - { os: ubuntu-latest, id: e2e-firefox-bidi, gate: --only e2e --project firefox-bidi, install: chromium moz-firefox axe ffmpeg }
           - { os: ubuntu-latest, id: e2e-webkit, gate: --only e2e --project webkit, install: chromium webkit axe ffmpeg }
-          - { os: ubuntu-latest, id: integration, gate: --only integration, install: chromium chromedriver firefox webkit axe }
+          - { os: ubuntu-latest, id: integration, gate: --only integration, install: chromium chromedriver firefox moz-firefox webkit axe }
           - { os: ubuntu-latest, id: bdd, gate: --only bdd, install: chromium }
           - { os: ubuntu-latest, id: acceptance, gate: --only acceptance --only acceptance-bdd, install: chromium webkit }
-          - { os: ubuntu-latest, id: napi, gate: --only napi, install: chromium chromedriver firefox webkit axe ffmpeg }
-          - { os: ubuntu-latest, id: rust, gate: --only rust-build --only doc-tests, install: chromium firefox webkit axe }
+          - { os: ubuntu-latest, id: napi, gate: --only napi, install: chromium chromedriver firefox moz-firefox webkit axe ffmpeg }
+          - { os: ubuntu-latest, id: rust, gate: --only rust-build --only doc-tests, install: chromium firefox moz-firefox webkit axe }
           - { os: macos-latest, id: e2e-webkit, gate: --only e2e --project webkit, install: chromium webkit axe ffmpeg }
           - { os: macos-latest, id: e2e-chromium, gate: --only e2e --project chromium, install: chromium firefox webkit axe ffmpeg }
-          - { os: macos-latest, id: napi, gate: --only napi, install: chromium chromedriver firefox webkit axe ffmpeg }
-          - { os: macos-latest, id: rust, gate: --only rust-build --only doc-tests, install: chromium firefox webkit axe }
+          - { os: macos-latest, id: napi, gate: --only napi, install: chromium chromedriver firefox moz-firefox webkit axe ffmpeg }
+          - { os: macos-latest, id: rust, gate: --only rust-build --only doc-tests, install: chromium firefox moz-firefox webkit axe }
           - { os: windows-latest, id: e2e-chromium, gate: --only e2e --project chromium, install: chromium firefox webkit axe ffmpeg }
           - { os: windows-latest, id: e2e-webkit, gate: --only e2e --project webkit, install: chromium webkit axe ffmpeg }
           - { os: windows-latest, id: e2e-firefox, gate: --only e2e --project firefox, install: chromium firefox axe ffmpeg }
-          - { os: windows-latest, id: napi, gate: --only napi, install: chromium chromedriver firefox webkit axe ffmpeg }
-          - { os: windows-latest, id: rust, gate: --only rust-build --only doc-tests, install: chromium firefox webkit axe }
-          - { os: windows-11-arm, id: rust, gate: --only rust-build --only doc-tests, install: chromium firefox webkit axe }
+          - { os: windows-latest, id: napi, gate: --only napi, install: chromium chromedriver firefox moz-firefox webkit axe ffmpeg }
+          - { os: windows-latest, id: rust, gate: --only rust-build --only doc-tests, install: chromium firefox moz-firefox webkit axe }
+          - { os: windows-11-arm, id: rust, gate: --only rust-build --only doc-tests, install: chromium firefox moz-firefox webkit axe }
     steps:
       - uses: actions/checkout@v4
         with:

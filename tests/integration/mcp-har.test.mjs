@@ -7,7 +7,7 @@ import { workspace } from './support.mjs';
 import { fixtureServer } from './fixture-server.mjs';
 import { McpClient } from './mcp-client.mjs';
 
-for (const backend of ['cdp-pipe', 'cdp-raw', 'bidi', 'webkit']) {
+for (const backend of ['cdp-pipe', 'cdp-raw', 'juggler', 'bidi', 'webkit']) {
   test(`${backend}: MCP records a complete HAR archive and replays it with the origin offline`, async () => {
     const server = await fixtureServer();
     const client = await McpClient.launch(backend);

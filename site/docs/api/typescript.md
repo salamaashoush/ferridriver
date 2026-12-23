@@ -33,7 +33,7 @@ npm install @ferridriver/node
 | Export | Signature | Description |
 |--------|-----------|-------------|
 | `chromium` | `(options?: { transport?: 'pipe' \| 'ws' }) => BrowserType` | Chromium engine over CDP pipe (default) or WebSocket |
-| `firefox` | `() => BrowserType` | Firefox engine over WebDriver BiDi |
+| `firefox` | `() => BrowserType` | Playwright's Firefox over Juggler; `channel: 'moz-firefox'` for Mozilla's over WebDriver BiDi |
 | `webkit` | `() => BrowserType` | Playwright WebKit engine over WebKit Inspector pipe |
 | `safari` | `() => BrowserType` | Real macOS Safari via `safaridriver` (W3C Classic WebDriver) |
 | `ladybird` | `() => BrowserType` | Ladybird browser over W3C Classic WebDriver |
@@ -42,7 +42,7 @@ npm install @ferridriver/node
 | `request` | `{ newContext(options?) }` | Standalone HTTP `APIRequestContext` factory (`request.newContext(options?)`) |
 | `selectors` | `{ register(name, script, options?), setTestIdAttribute(attributeName) }` | Custom selector engines (`selectors.register`) and default test ID attribute (`selectors.setTestIdAttribute`) |
 | `_android` | `{ devices(opts?), setDefaultTimeout(timeout), connect(endpoint, opts?) }` | Real Android devices, emulators, Chrome, and WebViews over ADB |
-| Install helpers | `installChromium()`, `installChromiumHeadlessShell()`, `installChromiumWithDeps()`, `installFirefox()`, `installSystemDeps()`, `findInstalledChromium()`, `findInstalledFirefox()`, `findInstalledHeadlessShell()`, `getBrowserCacheDir()` | Programmatic browser download and cache inspection |
+| Install helpers | `installChromium()`, `installChromiumHeadlessShell()`, `installChromiumWithDeps()`, `installFirefox()`, `installMozFirefox()`, `installSystemDeps()`, `findInstalledChromium()`, `findInstalledFirefox()`, `findInstalledMozFirefox()`, `findInstalledHeadlessShell()`, `getBrowserCacheDir()` | Programmatic browser download and cache inspection |
 
 ### Core browser classes
 

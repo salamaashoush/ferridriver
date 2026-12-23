@@ -214,6 +214,7 @@ pub(crate) enum Backend {
   CdpWs,
   #[value(name = "webkit")]
   WebKit,
+  Juggler,
   Bidi,
   #[value(name = "webdriver", alias = "web-driver")]
   WebDriver,
@@ -236,6 +237,7 @@ pub(super) fn backend_to_kind(b: &Backend) -> BackendKind {
     Backend::Cdp | Backend::CdpPipe => BackendKind::CdpPipe,
     Backend::CdpWs => BackendKind::CdpWs,
     Backend::WebKit => BackendKind::WebKit,
+    Backend::Juggler => BackendKind::Juggler,
     Backend::Bidi => BackendKind::Bidi,
     Backend::WebDriver => BackendKind::WebDriver,
   }

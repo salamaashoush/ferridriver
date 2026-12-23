@@ -12,9 +12,11 @@ pub mod events;
 pub mod heap;
 pub mod network;
 pub mod page;
+mod revision;
 pub mod runtime;
 
 pub use events::JugglerEvent;
+pub use revision::FIREFOX_BUILD;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 

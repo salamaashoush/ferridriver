@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { launchForBackend } from "./_helpers.js";
 
-for (const backend of ["cdp-pipe", "cdp-raw", "bidi", "webkit"]) {
+for (const backend of ["cdp-pipe", "cdp-raw", "juggler", "bidi", "webkit"]) {
   test(`${backend}: a lazy context lists pages through the same browser`, async () => {
     const browser = await launchForBackend(backend);
     try {

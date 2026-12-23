@@ -36,13 +36,14 @@ use archive::{extract_dmg, extract_firefox_archive, extract_zip, firefox_archive
 #[cfg(test)]
 use archive::{extract_tar_xz, link_stays_inside};
 #[cfg(test)]
-use platform::{WEBKIT_EXECUTABLE, mac_host_platform, webkit_archive, webkit_platform_for_host};
+use platform::{WEBKIT_EXECUTABLE, mac_host_platform, playwright_host_platform, webkit_archive};
 use platform::{
   chrome_executable_path, chromedriver_executable_path, current_platform, headless_shell_executable_path,
 };
-use playwright::PW_CDN_MIRRORS;
+pub use playwright::FIREFOX_BUILD;
+use playwright::{PW_CDN_MIRRORS, browser_version};
 #[cfg(test)]
-use playwright::{NpmRelease, PwBrowsersJson, browser_revision, released_browsers_json_url};
+use playwright::{PwBrowsersJson, browser_revision};
 
 pub use android::{AndroidOptions, PreparedAndroidSdk};
 pub use ladybird::executable_in as ladybird_executable_in;
@@ -55,7 +56,6 @@ use std::path::{Path, PathBuf};
 
 use futures::StreamExt;
 use reqwest::Client;
-use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 
 use ferridriver_error::{FerriError, Result};
@@ -95,15 +95,25 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Chrome for Testing API types
+// Where the builds are
 // ---------------------------------------------------------------------------
-
-const CFT_VERSIONS_URL: &str =
-  "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
 
 /// Where Chrome for Testing publishes every version's builds, by version
 /// and platform.
 const CFT_DOWNLOADS_URL: &str = "https://storage.googleapis.com/chrome-for-testing-public";
+
+/// The platforms Chrome for Testing publishes builds for.
+const CFT_PLATFORMS: [&str; 6] = ["linux64", "linux-arm64", "mac-x64", "mac-arm64", "win64", "win32"];
+
+/// One of the products of a Chrome for Testing version.
+struct ChromeForTesting {
+  /// As its archives are named.
+  product: &'static str,
+  /// What its directory in the cache is called, ahead of the version.
+  directory: &'static str,
+  /// Where its executable is in that directory, on a platform.
+  executable: fn(&Path, &str) -> PathBuf,
+}
 
 /// Numbers this process's `ChromeDriver` staging directories apart.
 static CHROMEDRIVER_STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -129,36 +139,6 @@ const AXE_CORE_SHA256: &str = "66a8aaa95a8b044a7fd74a5435873bf04ff65a1ca75567c92
 /// Download retry count (matches Playwright's 5 attempts).
 const DOWNLOAD_RETRIES: u32 = 5;
 
-#[derive(Debug, Deserialize)]
-struct CftResponse {
-  channels: CftChannels,
-}
-
-#[derive(Debug, Deserialize)]
-struct CftChannels {
-  #[serde(rename = "Stable")]
-  stable: CftChannel,
-}
-
-#[derive(Debug, Deserialize)]
-struct CftChannel {
-  version: String,
-  downloads: CftDownloads,
-}
-
-#[derive(Debug, Deserialize)]
-struct CftDownloads {
-  chrome: Vec<CftDownload>,
-  #[serde(rename = "chrome-headless-shell")]
-  chrome_headless_shell: Vec<CftDownload>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CftDownload {
-  platform: String,
-  url: String,
-}
-
 // ---------------------------------------------------------------------------
 // Progress reporting
 // ---------------------------------------------------------------------------
@@ -166,7 +146,7 @@ struct CftDownload {
 /// Progress updates during browser installation.
 #[derive(Debug, Clone)]
 pub enum InstallProgress {
-  /// Resolving the latest stable Chrome version.
+  /// Finding out which build is the newest.
   Resolving,
   /// Downloading the browser archive.
   Downloading {
@@ -192,7 +172,10 @@ pub enum CacheFamily {
   Chromium,
   ChromiumHeadlessShell,
   ChromeDriver,
+  /// Playwright's build.
   Firefox,
+  /// Mozilla's releases.
+  MozFirefox,
   WebKit,
   AxeCore,
   Ffmpeg,
@@ -210,6 +193,7 @@ impl CacheFamily {
       "chromium-headless-shell" => Self::ChromiumHeadlessShell,
       "chromedriver" => Self::ChromeDriver,
       "firefox" => Self::Firefox,
+      "moz-firefox" => Self::MozFirefox,
       "webkit" => Self::WebKit,
       "axe" => Self::AxeCore,
       "ffmpeg" => Self::Ffmpeg,
@@ -222,6 +206,7 @@ impl CacheFamily {
   fn root(self, cache_dir: &Path) -> PathBuf {
     match self {
       Self::WebKit => cache_dir.join("webkit"),
+      Self::Firefox => cache_dir.join("firefox"),
       _ => cache_dir.to_path_buf(),
     }
   }
@@ -231,7 +216,7 @@ impl CacheFamily {
       Self::Chromium => "chromium-",
       Self::ChromiumHeadlessShell => "chromium-headless-shell-",
       Self::ChromeDriver => "chromedriver-",
-      Self::Firefox => "firefox-",
+      Self::Firefox | Self::MozFirefox => "firefox-",
       Self::WebKit => "webkit-",
       Self::AxeCore => "axe-core-",
       Self::Ffmpeg => "ffmpeg-",
@@ -267,7 +252,7 @@ impl DependencyGroup {
   pub fn of_target(target: &str) -> Option<Self> {
     Some(match target {
       "chromium" | "chromium-headless-shell" => Self::Chromium,
-      "firefox" => Self::Firefox,
+      "firefox" | "moz-firefox" => Self::Firefox,
       "webkit" => Self::WebKit,
       _ => return None,
     })
@@ -441,7 +426,8 @@ impl BrowserInstaller {
     Ok(removed)
   }
 
-  /// Install the latest stable Chromium.
+  /// Install Chromium: the Chrome for Testing build Playwright's main
+  /// branch is on.
   ///
   /// Downloads from Chrome for Testing CDN, extracts to the cache directory,
   /// and returns the absolute path to the chrome executable.
@@ -451,125 +437,98 @@ impl BrowserInstaller {
   ///
   /// # Errors
   ///
-  /// Returns an error if the Chrome for Testing API is unreachable, the download
+  /// Returns an error if Playwright's `browsers.json` is unreachable, the download
   /// fails after all retries, extraction fails, or the platform is unsupported.
   pub async fn install_chromium<F>(&self, progress: F) -> Result<String>
   where
     F: Fn(InstallProgress),
   {
+    let chromium = ChromeForTesting {
+      product: "chrome",
+      directory: "chromium",
+      executable: chrome_executable_path,
+    };
+    self.install_chrome_for_testing(&chromium, &progress).await
+  }
+
+  async fn install_chrome_for_testing<F>(&self, build: &ChromeForTesting, progress: &F) -> Result<String>
+  where
+    F: Fn(InstallProgress),
+  {
     progress(InstallProgress::Resolving);
-
-    // Fetch the latest stable version info
-    let cft: CftResponse = self
-      .client()?
-      .get(CFT_VERSIONS_URL)
-      .send()
-      .await
-      .map_err(|e| backend_err(format!("failed to fetch Chrome for Testing versions: {e}")))?
-      .json()
-      .await
-      .map_err(|e| backend_err(format!("failed to parse Chrome for Testing response: {e}")))?;
-
-    let version = &cft.channels.stable.version;
+    let ChromeForTesting {
+      product,
+      directory,
+      executable,
+    } = build;
+    let version = browser_version(self.playwright_browsers().await?, "chromium")?;
     let platform = current_platform();
+    if !CFT_PLATFORMS.contains(&platform.as_str()) {
+      return Err(FerriError::unsupported(format!(
+        "no Chrome for Testing build for platform: {platform}"
+      )));
+    }
 
-    // Find the download URL for our platform
-    let download = cft
-      .channels
-      .stable
-      .downloads
-      .chrome
-      .iter()
-      .find(|d| d.platform == platform)
-      .ok_or_else(|| FerriError::unsupported(format!("no Chrome for Testing build for platform: {platform}")))?;
-
-    // Check if already installed via marker file (matches Playwright's .downloaded marker)
-    let install_dir = self.cache_dir.join(format!("chromium-{version}"));
+    let install_dir = self.cache_dir.join(format!("{directory}-{version}"));
     let marker_file = install_dir.join(".downloaded");
-    let executable = chrome_executable_path(&install_dir, &platform);
-
+    let executable = executable(&install_dir, &platform);
+    let path = executable.to_string_lossy().to_string();
     if marker_file.exists() && executable.exists() {
-      let path = executable.to_string_lossy().to_string();
       progress(InstallProgress::AlreadyInstalled {
-        version: version.clone(),
+        version,
         path: path.clone(),
       });
       return Ok(path);
     }
-
-    // Clean up partial install if exists
     if install_dir.exists() {
       let _ = tokio::fs::remove_dir_all(&install_dir).await;
     }
 
-    // Download with retries (matching Playwright's 5-attempt strategy)
     let tmp_dir = self.cache_dir.join(".tmp");
     tokio::fs::create_dir_all(&tmp_dir).await?;
-
-    let zip_path = tmp_dir.join(format!("chrome-{version}-{platform}.zip"));
-    let mut last_error = String::new();
-
+    let zip_path = tmp_dir.join(format!("{product}-{version}-{platform}.zip"));
+    let url = format!("{CFT_DOWNLOADS_URL}/{version}/{platform}/{product}-{platform}.zip");
     for attempt in 1..=DOWNLOAD_RETRIES {
       progress(InstallProgress::Downloading {
         bytes_downloaded: 0,
         total_bytes: None,
       });
-
-      match self.download_file(&download.url, &zip_path, &progress).await {
-        Ok(()) => {
-          last_error.clear();
-          break;
-        },
-        Err(e) => {
-          last_error = format!("attempt {attempt}/{DOWNLOAD_RETRIES}: {e}");
+      match self.download_file(&url, &zip_path, progress).await {
+        Ok(()) => break,
+        Err(error) => {
           let _ = tokio::fs::remove_file(&zip_path).await;
           if attempt == DOWNLOAD_RETRIES {
             return Err(backend_err(format!(
-              "download failed after {DOWNLOAD_RETRIES} attempts: {last_error}"
+              "{product} download failed after {DOWNLOAD_RETRIES} attempts: {error}"
             )));
           }
         },
       }
     }
 
-    // Extract
     progress(InstallProgress::Extracting);
-
     tokio::fs::create_dir_all(&install_dir).await?;
-
-    let install_dir_clone = install_dir.clone();
-    let zip_path_clone = zip_path.clone();
-    tokio::task::spawn_blocking(move || extract_zip(&zip_path_clone, &install_dir_clone))
+    let (archive, unpacked) = (zip_path.clone(), install_dir.clone());
+    tokio::task::spawn_blocking(move || extract_zip(&archive, &unpacked))
       .await
       .map_err(|e| backend_err(format!("extract task failed: {e}")))??;
-
-    // Clean up temp file
     let _ = tokio::fs::remove_file(&zip_path).await;
-
-    // Set executable permissions on Unix
+    if !executable.exists() {
+      return Err(backend_err(format!(
+        "extraction completed but {product} was not found at: {path}"
+      )));
+    }
     #[cfg(unix)]
     {
       use std::os::unix::fs::PermissionsExt;
-      if executable.exists() {
-        let _ = std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755));
-      }
+      let _ = std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755));
     }
-
-    let path = executable.to_string_lossy().to_string();
-    if !executable.exists() {
-      return Err(backend_err(format!(
-        "extraction completed but chrome executable not found at: {path}"
-      )));
-    }
-
-    // Write marker file (matches Playwright's .downloaded marker)
     let _ = tokio::fs::write(&marker_file, version.as_bytes()).await;
 
     progress(InstallProgress::Complete {
-      version: version.clone(),
+      version,
       path: path.clone(),
     });
-
     Ok(path)
   }
 
@@ -858,117 +817,18 @@ impl BrowserInstaller {
   ///
   /// # Errors
   ///
-  /// Returns an error if the Chrome for Testing API is unreachable, the download
+  /// Returns an error if Playwright's `browsers.json` is unreachable, the download
   /// fails after all retries, extraction fails, or the platform is unsupported.
   pub async fn install_chromium_headless_shell<F>(&self, progress: F) -> Result<String>
   where
     F: Fn(InstallProgress),
   {
-    progress(InstallProgress::Resolving);
-
-    let cft: CftResponse = self
-      .client()?
-      .get(CFT_VERSIONS_URL)
-      .send()
-      .await
-      .map_err(|e| backend_err(format!("failed to fetch Chrome for Testing versions: {e}")))?
-      .json()
-      .await
-      .map_err(|e| backend_err(format!("failed to parse Chrome for Testing response: {e}")))?;
-
-    let version = &cft.channels.stable.version;
-    let platform = current_platform();
-
-    let download = cft
-      .channels
-      .stable
-      .downloads
-      .chrome_headless_shell
-      .iter()
-      .find(|d| d.platform == platform)
-      .ok_or_else(|| FerriError::unsupported(format!("no Chrome Headless Shell build for platform: {platform}")))?;
-
-    let install_dir = self.cache_dir.join(format!("chromium-headless-shell-{version}"));
-    let marker_file = install_dir.join(".downloaded");
-    let executable = headless_shell_executable_path(&install_dir, &platform);
-
-    if marker_file.exists() && executable.exists() {
-      let path = executable.to_string_lossy().to_string();
-      progress(InstallProgress::AlreadyInstalled {
-        version: version.clone(),
-        path: path.clone(),
-      });
-      return Ok(path);
-    }
-
-    if install_dir.exists() {
-      let _ = tokio::fs::remove_dir_all(&install_dir).await;
-    }
-
-    let tmp_dir = self.cache_dir.join(".tmp");
-    tokio::fs::create_dir_all(&tmp_dir).await?;
-
-    let zip_path = tmp_dir.join(format!("chrome-headless-shell-{version}-{platform}.zip"));
-    let mut last_error = String::new();
-
-    for attempt in 1..=DOWNLOAD_RETRIES {
-      progress(InstallProgress::Downloading {
-        bytes_downloaded: 0,
-        total_bytes: None,
-      });
-
-      match self.download_file(&download.url, &zip_path, &progress).await {
-        Ok(()) => {
-          last_error.clear();
-          break;
-        },
-        Err(e) => {
-          last_error = format!("attempt {attempt}/{DOWNLOAD_RETRIES}: {e}");
-          let _ = tokio::fs::remove_file(&zip_path).await;
-          if attempt == DOWNLOAD_RETRIES {
-            return Err(backend_err(format!(
-              "download failed after {DOWNLOAD_RETRIES} attempts: {last_error}"
-            )));
-          }
-        },
-      }
-    }
-
-    progress(InstallProgress::Extracting);
-
-    tokio::fs::create_dir_all(&install_dir).await?;
-
-    let install_dir_clone = install_dir.clone();
-    let zip_path_clone = zip_path.clone();
-    tokio::task::spawn_blocking(move || extract_zip(&zip_path_clone, &install_dir_clone))
-      .await
-      .map_err(|e| backend_err(format!("extract task failed: {e}")))??;
-
-    let _ = tokio::fs::remove_file(&zip_path).await;
-
-    #[cfg(unix)]
-    {
-      use std::os::unix::fs::PermissionsExt;
-      if executable.exists() {
-        let _ = std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755));
-      }
-    }
-
-    let path = executable.to_string_lossy().to_string();
-    if !executable.exists() {
-      return Err(backend_err(format!(
-        "extraction completed but chrome-headless-shell executable not found at: {path}"
-      )));
-    }
-
-    let _ = tokio::fs::write(&marker_file, version.as_bytes()).await;
-
-    progress(InstallProgress::Complete {
-      version: version.clone(),
-      path: path.clone(),
-    });
-
-    Ok(path)
+    let shell = ChromeForTesting {
+      product: "chrome-headless-shell",
+      directory: "chromium-headless-shell",
+      executable: headless_shell_executable_path,
+    };
+    self.install_chrome_for_testing(&shell, &progress).await
   }
 
   /// Return the path to an installed Chrome Headless Shell, or `None` if not installed.
@@ -1133,7 +993,8 @@ impl BrowserInstaller {
     (install_dir.join(".downloaded").exists() && executable.exists()).then(|| executable.to_string_lossy().to_string())
   }
 
-  /// Install the latest stable Firefox.
+  /// Install Mozilla's latest stable Firefox, which is driven over
+  /// `WebDriver` `BiDi`. Playwright's is [`Self::install_firefox`].
   ///
   /// Downloads from Mozilla's official archive, extracts to the cache directory,
   /// and returns the absolute path to the firefox executable.
@@ -1145,7 +1006,7 @@ impl BrowserInstaller {
   ///
   /// Returns an error if the Mozilla API is unreachable, the download
   /// fails after all retries, extraction fails, or the platform is unsupported.
-  pub async fn install_firefox<F>(&self, progress: F) -> Result<String>
+  pub async fn install_moz_firefox<F>(&self, progress: F) -> Result<String>
   where
     F: Fn(InstallProgress),
   {

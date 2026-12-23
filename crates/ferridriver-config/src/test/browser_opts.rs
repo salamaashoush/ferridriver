@@ -1060,7 +1060,8 @@ impl BrowserConfig {
     let backend = (self.backend != "auto")
       .then(|| ferridriver::backend::BackendKind::parse(&self.backend))
       .transpose()?;
-    let selection = ferridriver::options::BrowserSelection::resolve_with_transport(browser, backend, self.transport)?;
+    let selection = ferridriver::options::BrowserSelection::resolve_with_transport(browser, backend, self.transport)?
+      .for_channel(self.launch_options().channel.as_deref());
     Ok((selection.backend, selection.browser))
   }
 }

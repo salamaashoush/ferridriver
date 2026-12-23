@@ -752,9 +752,8 @@ impl ContextRef {
     self.state.write().await.register_backend_context(&self.key, id)
   }
 
-  /// Create this context in the browser. An authenticated SOCKS5 proxy,
-  /// which no browser can log in to, is handed over as a loopback relay that
-  /// logs in for it.
+  /// Create this context in the browser. A proxy the browser cannot log in
+  /// to is handed over as a loopback relay that logs in for it.
   async fn create_backend_context(
     &self,
     browser: &crate::backend::AnyBrowser,
@@ -762,7 +761,7 @@ impl ContextRef {
   ) -> Result<String> {
     let Some(proxy) = stored
       .and_then(|opts| opts.proxy.as_ref())
-      .filter(|proxy| proxy.is_authenticated_socks())
+      .filter(|proxy| proxy.needs_relay(browser.kind()))
     else {
       return browser.new_context(stored).await;
     };

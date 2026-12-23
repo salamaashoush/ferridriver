@@ -221,6 +221,21 @@ impl<P> CreateLedger<P> {
     }
   }
 
+  /// Whether a page is being created, so that one without an opener may be
+  /// it.
+  pub(crate) fn pending(&self) -> bool {
+    self.pending.load(std::sync::atomic::Ordering::SeqCst) > 0
+  }
+
+  /// Keep a page until the creates in flight have said which are theirs.
+  pub(crate) fn park(&self, id: &str, payload: P) {
+    self
+      .parked
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .insert(id.to_string(), payload);
+  }
+
   /// Resolve a no-opener browser-created page: `true` → claim it as a
   /// popup right now; `false` → either a completed create owns it (do
   /// nothing) or it was parked for the flush to decide.

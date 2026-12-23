@@ -472,7 +472,7 @@ pub async fn fill(element: &AnyElement, page: &AnyPage, value: &str, force: bool
   let mut raw = call().await?;
   if raw.contains("\"inject\"") {
     let inject = format!(
-      "async function() {{ await {}; return true; }}",
+      "function() {{ {}; return true; }}",
       crate::selectors::build_lazy_inject_js()
     );
     page.call_on_element_in_utility(element, &inject).await?;

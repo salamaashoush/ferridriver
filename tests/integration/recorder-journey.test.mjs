@@ -78,7 +78,7 @@ async function record(backend, id, shop, journey) {
   }
 }
 
-for (const backend of ['cdp-pipe', 'cdp-raw', 'webkit', 'bidi']) {
+for (const backend of ['cdp-pipe', 'cdp-raw', 'webkit', 'juggler', 'bidi']) {
   test(`${backend}: records a click on a text field and a select its page sets from script`, async () => {
     await journey(backend, `form-${backend}`, `
       await click(page, page.getByRole('textbox', { name: 'Name' }));

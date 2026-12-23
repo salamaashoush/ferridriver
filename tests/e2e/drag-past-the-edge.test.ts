@@ -1,8 +1,10 @@
 // People do pull things past the edge of the window.
 
 import { test, expect } from '@ferridriver/test';
+import { overBidi } from './helpers/projects';
 
-test('the mouse may leave the window during a drag', async ({ page }) => {
+test('the mouse may leave the window during a drag', async ({ page, browserName }) => {
+  test.skip(browserName === 'firefox' && !overBidi(), "Playwright's Firefox takes the mouse off the page at its edge");
   await page.setContent(`<body style="margin:0;height:500px"><script>
     window.log = [];
     for (const type of ['pointerdown', 'pointermove', 'pointerup', 'mouseup', 'click'])

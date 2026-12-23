@@ -51,7 +51,7 @@ pub struct WebKitBrowser {
 struct BrowserInner {
   conn: Arc<Connection>,
   root: Session,
-  handle: Arc<super::owner::WebKitOwner>,
+  handle: Arc<crate::backend::piped_owner::PipedOwner<Connection>>,
   /// Pages created through this browser. `pages()` snapshots it; the
   /// PW `WebKit` protocol has no page-list RPC.
   pages: Arc<Mutex<Vec<WebKitPage>>>,
@@ -714,7 +714,7 @@ impl WebKitBrowser {
 
 struct SpawnedBrowser {
   version: Arc<str>,
-  handle: Arc<super::owner::WebKitOwner>,
+  handle: Arc<crate::backend::piped_owner::PipedOwner<Connection>>,
   conn: Arc<Connection>,
   downloads_dir: Arc<std::path::Path>,
 }
@@ -733,7 +733,7 @@ fn spawn_browser_process(config: &LaunchConfig) -> std::result::Result<SpawnedBr
     "webkit-playwright/{}",
     super::launcher::revision_from_path(&binary)
   ));
-  let handle = super::owner::WebKitOwner::new(child, downloads);
+  let handle = crate::backend::piped_owner::PipedOwner::new(child, downloads);
   let conn = Connection::spawn(transport);
   handle.install_connection(Arc::clone(&conn));
   Ok(SpawnedBrowser {
@@ -946,7 +946,7 @@ mod ownership_tests {
         .spawn()
         .unwrap();
       let mut output = child.stdout.take().unwrap();
-      let handle = super::super::owner::WebKitOwner::new(ChildGroup::unregistered(child), downloads);
+      let handle = crate::backend::piped_owner::PipedOwner::new(ChildGroup::unregistered(child), downloads);
       let witness = Arc::downgrade(&handle);
       let (read, mut input) = tokio::io::duplex(4096);
       let (write, wire) = tokio::io::duplex(4096);

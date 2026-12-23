@@ -69,13 +69,14 @@ impl BrowserKind {
   }
 
   /// Default backend protocol for this product. Chromium runs over the
-  /// CDP pipe transport (lowest latency), Firefox over `WebDriver`
-  /// `BiDi`, and `WebKit` over the native macOS host IPC.
+  /// CDP pipe transport (lowest latency), and Playwright's own Firefox and
+  /// `WebKit` builds each over the protocol it was given.
   #[must_use]
   pub fn default_backend(self) -> crate::backend::BackendKind {
     match self {
       Self::Chromium => crate::backend::BackendKind::CdpPipe,
-      Self::Firefox | Self::Ladybird => crate::backend::BackendKind::Bidi,
+      Self::Firefox => crate::backend::BackendKind::Juggler,
+      Self::Ladybird => crate::backend::BackendKind::Bidi,
       Self::Safari => crate::backend::BackendKind::WebDriver,
       Self::Lightpanda => crate::backend::BackendKind::CdpWs,
       Self::WebKit => crate::backend::BackendKind::WebKit,
@@ -110,7 +111,7 @@ impl BrowserSelection {
   ) -> crate::error::Result<Self> {
     use crate::backend::BackendKind;
     let browser = browser.unwrap_or(match backend {
-      Some(BackendKind::Bidi) => BrowserKind::Firefox,
+      Some(BackendKind::Juggler | BackendKind::Bidi) => BrowserKind::Firefox,
       Some(BackendKind::WebKit) => BrowserKind::WebKit,
       _ => BrowserKind::Chromium,
     });
@@ -125,6 +126,7 @@ impl BrowserSelection {
         BrowserKind::Firefox | BrowserKind::Safari | BrowserKind::Ladybird,
         BackendKind::Bidi | BackendKind::WebDriver
       ) | (BrowserKind::WebKit, BackendKind::WebKit)
+        | (BrowserKind::Firefox, BackendKind::Juggler)
         | (BrowserKind::Lightpanda, BackendKind::CdpWs)
     );
     if !compatible {
@@ -138,6 +140,32 @@ impl BrowserSelection {
       ));
     }
     Ok(Self { browser, backend })
+  }
+
+  /// This selection for a browser of `channel`. A `moz-*` channel is
+  /// Mozilla's own Firefox, which speaks `WebDriver` `BiDi` and not
+  /// Juggler, as in Playwright's `firefox.ts`.
+  #[must_use]
+  pub fn for_channel(self, channel: Option<&str>) -> Self {
+    if channel.is_some_and(|channel| channel.starts_with("moz-")) {
+      self.without_juggler()
+    } else {
+      self
+    }
+  }
+
+  /// This selection for a Firefox that Playwright did not build, or that
+  /// runs already: Juggler has only the pipe the browser is started with.
+  #[must_use]
+  pub fn without_juggler(self) -> Self {
+    use crate::backend::BackendKind;
+    Self {
+      backend: match self.backend {
+        BackendKind::Juggler => BackendKind::Bidi,
+        other => other,
+      },
+      ..self
+    }
   }
 }
 
@@ -156,10 +184,10 @@ pub struct LaunchOptions {
   /// Chromium unpacked extension directories to load at launch.
   /// Chromium-only; other browser products ignore this list.
   pub extensions: Vec<std::path::PathBuf>,
-  /// Browser distribution channel (e.g. `"chrome"`, `"chrome-beta"`,
-  /// `"msedge"`). Currently surface-only — the bundled-browser resolver
-  /// reads this when selecting between the headless shell and a
-  /// channel-specific Chrome install.
+  /// Browser distribution channel: `"chrome"`, `"chrome-beta"`,
+  /// `"msedge"` and the like for Chromium, and `"moz-firefox"`,
+  /// `"moz-firefox-beta"` or `"moz-firefox-nightly"` for Mozilla's own
+  /// Firefox instead of Playwright's.
   pub channel: Option<String>,
   /// Environment variables to set when spawning the browser process.
   pub env: Option<rustc_hash::FxHashMap<String, String>>,
@@ -421,6 +449,9 @@ impl LaunchPlan {
       (BrowserKind::Chromium, Some(ChromiumTransport::Ws)) => crate::backend::BackendKind::CdpWs,
       _ => kind.default_backend(),
     };
+    let backend = BrowserSelection { browser: kind, backend }
+      .for_channel(opts.channel.as_deref())
+      .backend;
     let mut args = opts.args;
     if kind == BrowserKind::Chromium && !opts.extensions.is_empty() {
       let paths = opts

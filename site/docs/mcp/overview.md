@@ -41,7 +41,8 @@ ferridriver mcp --transport http --port 8080
 
 # Backend choice
 ferridriver mcp --backend webkit          # Playwright WebKit
-ferridriver mcp --backend bidi            # Firefox via WebDriver BiDi
+ferridriver mcp --backend juggler         # Playwright's Firefox
+ferridriver mcp --backend bidi            # stock Firefox via WebDriver BiDi
 ferridriver mcp --backend cdp --headless
 ferridriver mcp --backend cdp --cdp-transport ws --headless
 

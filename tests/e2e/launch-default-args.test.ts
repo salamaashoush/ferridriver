@@ -82,11 +82,11 @@ describe('ignoreDefaultArgs', () => {
   test('the backends with no switch list to drop say so', async () => {
     runOnceAcrossProjects();
     // Named for the backend rather than the product: `firefox()` is the
-    // BiDi launch path, and the error says which one refused. Neither
+    // Juggler launch path, and the error says which one refused. Neither
     // injects a switch list, so filtering one is a request there is no
     // honest answer to.
     for (const [name, factory] of [
-      ['bidi', firefox],
+      ['juggler', firefox],
       ['webkit', webkit],
     ] as const) {
       let message = '';

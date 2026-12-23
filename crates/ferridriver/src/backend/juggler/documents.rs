@@ -41,6 +41,8 @@ struct Progress {
   loaded: bool,
   /// Counts moves within a document.
   moves: u64,
+  /// Counts requests for a document.
+  requests: u64,
   aborted: Vec<(String, String)>,
   /// The request that fetches the main frame's next document, and the
   /// navigation it is for: with it the navigation fails.
@@ -52,6 +54,7 @@ struct Progress {
 pub struct Mark {
   documents: u64,
   moves: u64,
+  requests: u64,
   aborted: usize,
 }
 
@@ -186,8 +189,16 @@ impl Documents {
   pub fn requested(&self, request: &str, frame: &str, navigation: &str) {
     if self.is_main(frame) {
       let pending = Some((request.to_string(), navigation.to_string()));
-      self.progress.send_modify(|progress| progress.pending = pending);
+      self.progress.send_modify(|progress| {
+        progress.pending = pending;
+        progress.requests += 1;
+      });
     }
+  }
+
+  #[must_use]
+  pub fn requested_since(&self, since: Mark) -> bool {
+    self.progress.borrow().requests > since.requests
   }
 
   /// A request failed, which the main frame's next document may have been
@@ -200,6 +211,18 @@ impl Documents {
       progress.aborted.push((navigation, error.to_string()));
       true
     });
+  }
+
+  /// The document `frame` was waiting for is a download instead.
+  pub fn download_starts(&self, frame: &str) {
+    if self.is_main(frame) {
+      self.progress.send_modify(|progress| {
+        let navigation = progress.pending.take().map(|(_, navigation)| navigation);
+        progress
+          .aborted
+          .push((navigation.unwrap_or_default(), "Download is starting".to_string()));
+      });
+    }
   }
 
   /// The main frame's navigation `id` ended without a document: the
@@ -303,6 +326,7 @@ impl Documents {
     Mark {
       documents: progress.documents,
       moves: progress.moves,
+      requests: progress.requests,
       aborted: progress.aborted.len(),
     }
   }

@@ -463,6 +463,15 @@ impl ProxyConfig {
     self.credentials().is_some() && self.scheme().starts_with("socks")
   }
 
+  /// Whether a browser driven over `backend` reaches this proxy through a
+  /// relay that logs in for it. `WebKit` leaves the challenge of an HTTP
+  /// proxy unanswered.
+  #[must_use]
+  pub(crate) fn needs_relay(&self, backend: crate::backend::BackendKind) -> bool {
+    self.is_authenticated_socks()
+      || (backend == crate::backend::BackendKind::WebKit && self.scheme() == "http" && self.credentials().is_some())
+  }
+
   /// The proxy as the request client speaks to it.
   #[must_use]
   pub fn transport(&self) -> ferrijs_fetch::Proxy {

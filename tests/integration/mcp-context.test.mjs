@@ -64,7 +64,7 @@ args = []
   } finally { await client.close(); }
 });
 
-for (const backend of ['cdp-pipe', 'cdp-raw', 'bidi', 'webkit']) {
+for (const backend of ['cdp-pipe', 'cdp-raw', 'juggler', 'bidi', 'webkit']) {
   test(`${backend}: MCP can create, list and select a second page`, async () => {
     const client = await McpClient.launch(backend);
     try {

@@ -6,7 +6,7 @@ import { launchForBackend } from "./_helpers.js";
 
 const BACKENDS: string[] = process.env.FERRIDRIVER_BACKEND
   ? [process.env.FERRIDRIVER_BACKEND]
-  : ["cdp-pipe", "cdp-raw", "bidi", "webkit"];
+  : ["cdp-pipe", "cdp-raw", "juggler", "bidi", "webkit"];
 
 for (const backend of BACKENDS) {
   describe(`Clock [${backend}]`, () => {
@@ -16,7 +16,7 @@ for (const backend of BACKENDS) {
     beforeAll(async () => {
       browser = await launchForBackend(backend);
       page = await browser.newPage();
-    });
+    }, 30_000);
 
     afterAll(async () => {
       await browser.close();

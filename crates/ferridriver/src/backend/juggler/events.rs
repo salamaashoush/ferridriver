@@ -5,16 +5,20 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use super::page::{JugglerPage, preview, remote_or_value};
-use super::protocol::page::{DialogOpenedEvent, DialogOpenedType, FiredName, HandleDialog, UncaughtErrorEvent};
+use super::element::JugglerElement;
+use super::page::{JugglerPage, preview, remote, remote_or_value};
+use super::protocol::page::{
+  DialogOpenedEvent, DialogOpenedType, FileChooserOpenedEvent, FiredName, HandleDialog, UncaughtErrorEvent,
+};
 use super::protocol::runtime::{ConsoleEvent, ObjectSubtype, ScriptLocation};
 use super::protocol::{JugglerEvent, page};
-use crate::backend::FrameInfo;
+use crate::backend::{AnyElement, FrameInfo};
 use crate::console_message::{ConsoleArg, ConsoleCall, ConsoleMessage, ConsoleMessageLocation};
 use crate::dialog::{DialogResponder, DialogResponse};
 use crate::events::PageEvent;
 use crate::state::DialogEvent;
 use crate::web_error::ErrorDetails;
+use crate::worker::Worker;
 
 /// Where a page writes what it tells of.
 #[derive(Default)]
@@ -69,11 +73,30 @@ impl JugglerPage {
         answering.binding_called(call).await;
       }
     });
+    let mut heard = self.heard.subscribe();
     tokio::spawn(async move {
-      while let Some(event) = events.recv().await {
+      // Nothing holds back a page the browser opens, so what it tells is
+      // held back until there is someone to tell it to.
+      let mut held = std::collections::VecDeque::new();
+      loop {
+        tokio::select! {
+          biased;
+          _ = heard.wait_for(|heard| *heard) => break,
+          event = events.recv() => match event {
+            Some(event) => held.push_back(event),
+            None => break,
+          },
+        }
+      }
+      while let Some(event) = match held.pop_front() {
+        Some(event) => Some(event),
+        None => events.recv().await,
+      } {
         match event {
           JugglerEvent::PageBindingCalled(call) => {
-            let _ = calls.send(call);
+            if !page.told_in_world(&call) {
+              let _ = calls.send(call);
+            }
           },
           event => page.handle(event).await,
         }
@@ -82,9 +105,23 @@ impl JugglerPage {
     });
   }
 
+  /// There is someone now to hear what the page tells.
+  pub fn start_telling(&self) {
+    self.heard.send_replace(true);
+  }
+
+  /// The popup has its listeners. One that closed at once still counts.
+  pub async fn resume_popup(&self) {
+    self.start_telling();
+    if self.ready().await.is_err() {
+      self.dispose_local();
+    }
+  }
+
   /// Mark the page closed and say so, once.
   pub fn dispose_local(&self) {
     if !self.shared.closed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+      self.workers_leave(None);
       self.events.emit(PageEvent::Close);
     }
   }
@@ -100,12 +137,18 @@ impl JugglerPage {
       JugglerEvent::PageFrameDetached(frame) => self.events.emit(PageEvent::FrameDetached {
         frame_id: frame.frame_id,
       }),
-      JugglerEvent::PageNavigationCommitted(document) => self.events.emit(PageEvent::FrameNavigated(FrameInfo {
-        parent_frame_id: self.parent_of(&document.frame_id),
-        frame_id: document.frame_id,
-        name: document.name,
-        url: document.url,
-      })),
+      JugglerEvent::PageWorkerCreated(event) => self.worker_created(event),
+      JugglerEvent::PageWorkerDestroyed(event) => self.worker_destroyed(&event.worker_id),
+      JugglerEvent::PageFileChooserOpened(event) => self.file_chooser_opened(event),
+      JugglerEvent::PageNavigationCommitted(document) => {
+        self.workers_leave(Some(&document.frame_id));
+        self.events.emit(PageEvent::FrameNavigated(FrameInfo {
+          parent_frame_id: self.parent_of(&document.frame_id),
+          frame_id: document.frame_id,
+          name: document.name,
+          url: document.url,
+        }));
+      },
       JugglerEvent::PageSameDocumentNavigation(moved) => {
         self.events.emit(PageEvent::FrameNavigatedWithinDocument(FrameInfo {
           parent_frame_id: self.parent_of(&moved.frame_id),
@@ -163,12 +206,17 @@ impl JugglerPage {
     if !self.documents.is_current(&event.execution_context_id) {
       return;
     }
-    let context: Arc<str> = event.execution_context_id.into();
+    let context: Arc<str> = event.execution_context_id.as_str().into();
+    self.log(&context, None, event).await;
+  }
+
+  /// A message of the page, or of `worker`.
+  pub(super) async fn log(&self, context: &Arc<str>, worker: Option<Worker>, event: ConsoleEvent) {
     let args = event
       .args
       .iter()
       .map(|arg| ConsoleArg {
-        backing: remote_or_value(&context, arg),
+        backing: remote_or_value(context, arg),
         is_node: arg.subtype == Some(ObjectSubtype::Node),
         preview: preview(arg),
       })
@@ -181,7 +229,7 @@ impl JugglerPage {
       &self.page_backref,
       &console,
       &self.events,
-      None,
+      worker,
       ConsoleCall {
         // Firefox says `warn` for some messages of its own.
         kind: if event.r#type == "warn" {
@@ -235,6 +283,22 @@ impl JugglerPage {
       responder,
     )
     .await;
+  }
+
+  fn file_chooser_opened(&self, event: FileChooserOpenedEvent) {
+    let context: Arc<str> = event.execution_context_id.into();
+    let (Some(shown_on), Some(input)) = (self.page_backref.upgrade(), remote(&context, &event.element)) else {
+      return;
+    };
+    let page = self.clone();
+    // Asked outside the listener, which has to read the answer.
+    tokio::spawn(async move {
+      let multiple = page.call_on(&input, "function() { return !!this.multiple; }").await;
+      let element = AnyElement::Juggler(JugglerElement::new(page.clone(), input));
+      let manager = &page.file_chooser_manager;
+      let multiple = multiple.is_ok_and(|multiple| multiple == true);
+      crate::backend::shared_page::dispatch_file_chooser_event(shown_on, manager, element, multiple).await;
+    });
   }
 
   fn parent_of(&self, frame: &str) -> Option<String> {

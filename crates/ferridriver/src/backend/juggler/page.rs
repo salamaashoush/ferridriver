@@ -22,7 +22,7 @@ use crate::network::{NavRequestSlot, Response};
 use crate::protocol::{HandleId, SerializationContext, SerializedValue, SpecialValue};
 
 /// How long a frame may be between two documents.
-const CONTEXT_WAIT: Duration = Duration::from_secs(30);
+pub(super) const CONTEXT_WAIT: Duration = Duration::from_secs(30);
 
 /// What the browser answers a call into a document that is gone, before
 /// it ran or while it did.
@@ -45,6 +45,14 @@ pub struct Inner {
   pub(super) init_scripts: tokio::sync::Mutex<super::scripts::InitScripts>,
   pub(super) bindings: crate::backend::ExposedBindings,
   pub(super) bindings_installed: tokio::sync::Mutex<bool>,
+  pub(super) workers: super::worker::Workers,
+  pub(super) world: super::world::OpenWorld,
+  /// Whether the page has a size other than its context's.
+  pub(super) sized: std::sync::atomic::AtomicBool,
+  /// Whether anyone is there to hear what the page tells.
+  pub(super) heard: tokio::sync::watch::Sender<bool>,
+  pub(crate) screencast_hub: crate::backend::screencast::ScreencastHub,
+  pub(crate) network_idle: Arc<crate::network_idle::NetworkIdle>,
 }
 
 impl std::ops::Deref for JugglerPage {
@@ -85,18 +93,36 @@ impl JugglerPage {
       shared: SharedPageState::with_frame_cache(frames),
       session,
       target_id: target_id.into(),
+      network: super::network::Network::with_routes(context.routes()),
       context,
       documents,
       mouse: Mutex::default(),
       nav_request_slot: NavRequestSlot::new(),
-      network: super::network::Network::default(),
       logs: arc_swap::ArcSwap::default(),
       init_scripts: tokio::sync::Mutex::default(),
       bindings: crate::backend::ExposedBindings::default(),
       bindings_installed: tokio::sync::Mutex::default(),
+      workers: super::worker::Workers::default(),
+      world: super::world::OpenWorld::default(),
+      sized: std::sync::atomic::AtomicBool::default(),
+      heard: tokio::sync::watch::Sender::default(),
+      screencast_hub: crate::backend::screencast::ScreencastHub::default(),
+      network_idle: Arc::default(),
     }));
     page.listen(events);
+    page.make_utility_world();
     page
+  }
+
+  /// A world of ours in every frame, which an init script in it makes the
+  /// browser provide.
+  fn make_utility_world(&self) {
+    let page = self.clone();
+    tokio::spawn(async move {
+      if let Err(error) = page.add_script_to(Some(super::documents::UTILITY), "").await {
+        tracing::debug!(%error, "the page went away before it had a world of ours");
+      }
+    });
   }
 
   /// See [`Documents::ready`].
@@ -439,6 +465,25 @@ impl JugglerPage {
       .ok_or_else(|| FerriError::backend("Unable to adopt element handle from a different document"))
   }
 
+  /// The element in the document of `parent` that holds the frame `child`.
+  ///
+  /// # Errors
+  /// When the frame is gone.
+  pub async fn frame_element(&self, child: &str, parent: &str) -> Result<Remote> {
+    let context = self.documents.context(Some(parent), MAIN, CONTEXT_WAIT).await?;
+    let adopted = self
+      .send(&page::AdoptNode {
+        frame_id: child,
+        object_id: None,
+        execution_context_id: &context,
+      })
+      .await?;
+    adopted
+      .remote_object
+      .and_then(|element| remote(&context, &element))
+      .ok_or_else(|| FerriError::backend("Frame has been detached."))
+  }
+
   // ── Content ──
 
   /// # Errors
@@ -505,14 +550,19 @@ impl JugglerPage {
         return Ok(None);
       };
       self.documents.reached(&navigation, url, since, lifecycle).await?;
-      Ok(
-        self
-          .nav_request_slot
-          .final_response(crate::network::NAV_REQUEST_GRACE)
-          .await,
-      )
+      Ok(self.response_since(since).await)
     })
     .await
+  }
+
+  /// The answer the main frame's document came in. One that needed no
+  /// request, such as a blank one, has none to wait for.
+  async fn response_since(&self, since: Mark) -> Option<Response> {
+    if !self.documents.requested_since(since) {
+      return None;
+    }
+    let slot = &self.nav_request_slot;
+    slot.final_response(crate::network::NAV_REQUEST_GRACE).await
   }
 
   async fn after(&self, since: Mark, lifecycle: NavLifecycle, timeout_ms: u64) -> Result<Option<Response>> {
@@ -524,12 +574,7 @@ impl JugglerPage {
     .await?;
     Ok(match moved {
       Moved::WithinDocument => None,
-      Moved::NewDocument => {
-        self
-          .nav_request_slot
-          .final_response(crate::network::NAV_REQUEST_GRACE)
-          .await
-      },
+      Moved::NewDocument => self.response_since(since).await,
     })
   }
 
@@ -590,7 +635,7 @@ fn never_ran(error: &FerriError) -> bool {
   error.to_string().contains(GONE[0])
 }
 
-fn by_value_argument(value: impl Into<Value>) -> CallFunctionArgument {
+pub(super) fn by_value_argument(value: impl Into<Value>) -> CallFunctionArgument {
   CallFunctionArgument {
     object_id: None,
     unserializable_value: None,
@@ -598,7 +643,7 @@ fn by_value_argument(value: impl Into<Value>) -> CallFunctionArgument {
   }
 }
 
-fn object_argument(object: &str) -> CallFunctionArgument {
+pub(super) fn object_argument(object: &str) -> CallFunctionArgument {
   CallFunctionArgument {
     object_id: Some(object.to_string()),
     unserializable_value: None,
@@ -607,7 +652,7 @@ fn object_argument(object: &str) -> CallFunctionArgument {
 }
 
 /// What a script ended with: a result, or what it threw.
-fn outcome(result: Option<RemoteObject>, thrown: Option<ExceptionDetails>) -> Result<RemoteObject> {
+pub(super) fn outcome(result: Option<RemoteObject>, thrown: Option<ExceptionDetails>) -> Result<RemoteObject> {
   let Some(thrown) = thrown else {
     return Ok(result.unwrap_or_default());
   };
@@ -621,7 +666,7 @@ fn outcome(result: Option<RemoteObject>, thrown: Option<ExceptionDetails>) -> Re
   }))
 }
 
-fn remote(context: &Arc<str>, result: &RemoteObject) -> Option<Remote> {
+pub(super) fn remote(context: &Arc<str>, result: &RemoteObject) -> Option<Remote> {
   Some(Remote {
     context: Arc::clone(context),
     object: result.object_id.as_deref()?.into(),
@@ -630,11 +675,11 @@ fn remote(context: &Arc<str>, result: &RemoteObject) -> Option<Remote> {
 
 /// A value as JSON has it: `undefined`, `NaN` and the infinities, which it
 /// has no form for, are `null`.
-fn value_of(result: RemoteObject) -> Value {
+pub(super) fn value_of(result: RemoteObject) -> Value {
   result.value.unwrap_or_default()
 }
 
-fn decode(context: &Arc<str>, result: &RemoteObject, by_value: bool) -> Result<EvaluateResult> {
+pub(super) fn decode(context: &Arc<str>, result: &RemoteObject, by_value: bool) -> Result<EvaluateResult> {
   if by_value {
     return Ok(EvaluateResult::Value(match &result.value {
       Some(Value::String(encoded)) => serde_json::from_str(encoded)?,
@@ -667,7 +712,9 @@ pub(super) fn remote_or_value(context: &Arc<str>, result: &RemoteObject) -> JSHa
 /// What a remote object looks like in a message, after
 /// `ffExecutionContext.ts::renderPreview`: Firefox sends no description.
 pub(super) fn preview(object: &RemoteObject) -> Option<String> {
-  if object.r#type == Some(ObjectType::Undefined) {
+  // Of `undefined` itself the browser says nothing at all.
+  let nothing = object.object_id.is_none() && object.value.is_none() && object.unserializable_value.is_none();
+  if nothing || object.r#type == Some(ObjectType::Undefined) {
     return Some("undefined".to_string());
   }
   if let Some(special) = object.unserializable_value {

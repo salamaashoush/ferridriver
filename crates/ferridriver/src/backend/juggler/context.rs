@@ -1,7 +1,7 @@
 //! The settings of a browser context, which its pages are born with, after
 //! `ffBrowser.ts::FFBrowserContext`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures::future::BoxFuture;
 use rustc_hash::FxHashMap;
@@ -9,24 +9,55 @@ use rustc_hash::FxHashMap;
 use super::Session;
 use super::protocol::Command;
 use super::protocol::browser::{
-  ClearCookies, ColorScheme, Contrast, CookieOptions, CookieOptionsSameSite, DefaultViewport, DownloadOptions,
-  DownloadOptionsBehavior, ForcedColors, Geolocation, GetCookies, GrantPermissions, Override, ReducedMotion,
-  ResetPermissions, SetBrowserProxyType, SetBypassCSP, SetColorScheme, SetContextProxy, SetContrast, SetCookies,
-  SetDefaultViewport, SetDownloadOptions, SetExtraHTTPHeaders, SetForcedColors, SetGeolocationOverride,
-  SetHTTPCredentials, SetIgnoreHTTPSErrors, SetInitScripts, SetJavaScriptDisabled, SetLocaleOverride,
-  SetOnlineOverride, SetReducedMotion, SetTimezoneOverride, SetTouchOverride, SetUserAgentOverride,
+  AddBinding, ClearCookies, ColorScheme, Contrast, CookieOptions, CookieOptionsSameSite, DefaultViewport,
+  DownloadOptions, DownloadOptionsBehavior, ForcedColors, Geolocation, GetCookies, GrantPermissions, Override,
+  ReducedMotion, ResetPermissions, SetBrowserProxyType, SetBypassCSP, SetCacheDisabled, SetColorScheme,
+  SetContextProxy, SetContrast, SetCookies, SetDefaultViewport, SetDownloadOptions, SetExtraHTTPHeaders,
+  SetForcedColors, SetGeolocationOverride, SetHTTPCredentials, SetIgnoreHTTPSErrors, SetInitScripts,
+  SetJavaScriptDisabled, SetLocaleOverride, SetOnlineOverride, SetReducedMotion, SetRequestInterception,
+  SetTimezoneOverride, SetTouchOverride, SetUserAgentOverride,
 };
 use super::protocol::network::{HTTPCredentials, HTTPHeader};
 use super::protocol::page::{InitScript, Size, Viewport};
 use crate::backend::{CookieData, SameSite};
 use crate::error::Result;
 use crate::options::{BrowserContextOptions, HttpCredentials, MediaOverride, ProxyConfig, ViewportConfig};
+use crate::route::RegisteredRoute;
 
 /// A context of the browser. The one of a persistent profile has no id.
 #[derive(Clone)]
 pub struct JugglerContext {
   root: Session,
   id: Option<Arc<str>>,
+  scope: Arc<Scope>,
+}
+
+/// What a context gives every page of it, those it opens by itself
+/// included: such a page loads its first document at once, too soon for
+/// anything given to it alone.
+#[derive(Default)]
+struct Scope {
+  /// The settings the browser was last given, by command. Every page of
+  /// the context asks for them again, and only a change is worth sending.
+  settings: Mutex<FxHashMap<String, String>>,
+  viewport: Mutex<Option<ViewportConfig>>,
+  scripts: tokio::sync::Mutex<Vec<(ScriptKey, String)>>,
+  /// Whether the binding behind exposed functions is in place.
+  binding: tokio::sync::Mutex<bool>,
+  routes: Mutex<Vec<RegisteredRoute>>,
+}
+
+/// Which script of a context one is.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ScriptKey {
+  /// Puts the exposed function of this name on the page. These run first,
+  /// for the others to find them.
+  Exposed(String),
+  Registered(u64),
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+  mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub(super) fn headers(headers: &FxHashMap<String, String>) -> Vec<HTTPHeader> {
@@ -43,20 +74,19 @@ pub(super) fn headers(headers: &FxHashMap<String, String>) -> Vec<HTTPHeader> {
   clippy::cast_precision_loss,
   reason = "no screen is wide enough to leave the integers a double holds"
 )]
-fn size(width: i64, height: i64) -> Size {
+pub(super) fn size(width: i64, height: i64) -> Size {
   Size {
     width: width as f64,
     height: height as f64,
   }
 }
 
-/// What `field` is set to, `default` when the caller left it alone, and
-/// nothing when they asked for no override.
-fn media<T>(field: &MediaOverride, default: T, named: impl Fn(&str) -> Option<T>) -> Option<T> {
+/// What `field` is set to, or `default` when the caller left it alone.
+fn media<T>(field: &MediaOverride, default: T, named: impl Fn(&str) -> T) -> Option<T> {
   match field {
     MediaOverride::Unchanged => Some(default),
     MediaOverride::Disabled => None,
-    MediaOverride::Set(value) => named(value),
+    MediaOverride::Set(value) => Some(named(value)),
   }
 }
 
@@ -66,6 +96,7 @@ impl JugglerContext {
     Self {
       root,
       id: id.map(Into::into),
+      scope: Arc::default(),
     }
   }
 
@@ -76,6 +107,31 @@ impl JugglerContext {
 
   async fn send<C: Command>(&self, command: &C) -> Result<C::Response> {
     Ok(self.root.send(command).await?)
+  }
+
+  /// Send a setting unless the browser has it so already.
+  async fn set<C: Command>(&self, command: &C) -> Result<()> {
+    self.set_for(C::METHOD.to_string(), command).await
+  }
+
+  /// [`Self::set`] for a command that sets more than one thing, `key`
+  /// telling which.
+  async fn set_for<C: Command>(&self, key: String, command: &C) -> Result<()> {
+    let value = serde_json::to_string(command)?;
+    // Noted before the answer: whoever comes meanwhile with another value
+    // is behind this one in the pipe.
+    if lock(&self.scope.settings).insert(key.clone(), value.clone()).as_ref() == Some(&value) {
+      return Ok(());
+    }
+    let sent = self.send(command).await;
+    if sent.is_err() {
+      lock(&self.scope.settings).remove(&key);
+    }
+    sent.map(|_| ())
+  }
+
+  fn was_set<C: Command>(&self) -> bool {
+    lock(&self.scope.settings).contains_key(C::METHOD)
   }
 
   /// Give the context the settings of `options`, before it has a page.
@@ -129,7 +185,7 @@ impl JugglerContext {
           browser_context_id: id,
           bypass_csp: Some(bypass),
         };
-        self.send(&command).await.map(|_| ())
+        self.set(&command).await
       }));
     }
     if let Some(ignore) = options.ignore_https_errors {
@@ -138,7 +194,7 @@ impl JugglerContext {
           browser_context_id: id,
           ignore_httpserrors: Some(ignore),
         };
-        self.send(&command).await.map(|_| ())
+        self.set(&command).await
       }));
     }
     if let Some(enabled) = options.java_script_enabled {
@@ -147,7 +203,7 @@ impl JugglerContext {
           browser_context_id: id,
           java_script_disabled: !enabled,
         };
-        self.send(&command).await.map(|_| ())
+        self.set(&command).await
       }));
     }
     if let Some(locale) = &options.locale {
@@ -156,7 +212,7 @@ impl JugglerContext {
           browser_context_id: id,
           locale: Some(locale),
         };
-        self.send(&command).await.map(|_| ())
+        self.set(&command).await
       }));
     }
     if let Some(timezone) = &options.timezone_id {
@@ -165,7 +221,7 @@ impl JugglerContext {
           browser_context_id: id,
           timezone_id: Some(timezone),
         };
-        self.send(&command).await.map(|_| ())
+        self.set(&command).await
       }));
     }
     if let Some(headers) = &options.extra_http_headers {
@@ -174,17 +230,17 @@ impl JugglerContext {
     if let Some(credentials) = &options.http_credentials {
       settings.push(Box::pin(self.set_http_credentials(Some(credentials))));
     }
-    if let Some(at) = options.geolocation {
+    if options.geolocation.is_some() || self.was_set::<SetGeolocationOverride<'_>>() {
       settings.push(Box::pin(async move {
         let command = SetGeolocationOverride {
           browser_context_id: id,
-          geolocation: Some(Geolocation {
+          geolocation: options.geolocation.map(|at| Geolocation {
             latitude: at.latitude,
             longitude: at.longitude,
             accuracy: Some(at.accuracy),
           }),
         };
-        self.send(&command).await.map(|_| ())
+        self.set(&command).await
       }));
     }
     if let Some(offline) = options.offline {
@@ -193,7 +249,7 @@ impl JugglerContext {
           browser_context_id: id,
           r#override: Some(if offline { Override::Offline } else { Override::Online }),
         };
-        self.send(&command).await.map(|_| ())
+        self.set(&command).await
       }));
     }
     settings.push(Box::pin(self.grant_permissions(options)));
@@ -216,8 +272,14 @@ impl JugglerContext {
       browser_context_id: self.id(),
       has_touch: Some(viewport.has_touch),
     };
-    futures::try_join!(self.send(&default), self.send(&touch))?;
+    *lock(&self.scope.viewport) = Some(viewport);
+    futures::try_join!(self.set(&default), self.set(&touch))?;
     Ok(())
+  }
+
+  /// The size every page of the context starts with.
+  pub(super) fn viewport(&self) -> Option<ViewportConfig> {
+    lock(&self.scope.viewport).clone()
   }
 
   async fn set_media(&self, options: &BrowserContextOptions) -> Result<()> {
@@ -225,9 +287,9 @@ impl JugglerContext {
     let color_scheme = SetColorScheme {
       browser_context_id,
       color_scheme: media(&options.color_scheme, ColorScheme::Light, |value| match value {
-        "light" => Some(ColorScheme::Light),
-        "dark" => Some(ColorScheme::Dark),
-        _ => Some(ColorScheme::NoPreference),
+        "light" => ColorScheme::Light,
+        "dark" => ColorScheme::Dark,
+        _ => ColorScheme::NoPreference,
       }),
     };
     let reduced_motion = SetReducedMotion {
@@ -236,34 +298,40 @@ impl JugglerContext {
         &options.reduced_motion,
         ReducedMotion::NoPreference,
         |value| match value {
-          "reduce" => Some(ReducedMotion::Reduce),
-          _ => Some(ReducedMotion::NoPreference),
+          "reduce" => ReducedMotion::Reduce,
+          _ => ReducedMotion::NoPreference,
         },
       ),
     };
     let forced_colors = SetForcedColors {
       browser_context_id,
       forced_colors: media(&options.forced_colors, ForcedColors::None, |value| match value {
-        "active" => Some(ForcedColors::Active),
-        _ => Some(ForcedColors::None),
+        "active" => ForcedColors::Active,
+        _ => ForcedColors::None,
       }),
     };
     let contrast = SetContrast {
       browser_context_id,
       contrast: media(&options.contrast, Contrast::NoPreference, |value| match value {
-        "more" => Some(Contrast::More),
-        "less" => Some(Contrast::Less),
-        "custom" => Some(Contrast::Custom),
-        _ => Some(Contrast::NoPreference),
+        "more" => Contrast::More,
+        "less" => Contrast::Less,
+        "custom" => Contrast::Custom,
+        _ => Contrast::NoPreference,
       }),
     };
+    // The browser takes `null` in the protocol and then refuses it, so a
+    // feature left to the browser is not mentioned.
     futures::try_join!(
-      self.send(&color_scheme),
-      self.send(&reduced_motion),
-      self.send(&forced_colors),
-      self.send(&contrast)
+      self.set_named(color_scheme.color_scheme.is_some(), &color_scheme),
+      self.set_named(reduced_motion.reduced_motion.is_some(), &reduced_motion),
+      self.set_named(forced_colors.forced_colors.is_some(), &forced_colors),
+      self.set_named(contrast.contrast.is_some(), &contrast)
     )?;
     Ok(())
+  }
+
+  async fn set_named<C: Command>(&self, named: bool, command: &C) -> Result<()> {
+    if named { self.set(command).await } else { Ok(()) }
   }
 
   /// # Errors
@@ -273,7 +341,7 @@ impl JugglerContext {
       browser_context_id: self.id(),
       user_agent,
     };
-    self.send(&command).await.map(|_| ())
+    self.set(&command).await
   }
 
   /// # Errors
@@ -283,7 +351,7 @@ impl JugglerContext {
       browser_context_id: self.id(),
       headers: &headers(extra),
     };
-    self.send(&command).await.map(|_| ())
+    self.set(&command).await
   }
 
   /// # Errors
@@ -303,7 +371,7 @@ impl JugglerContext {
       browser_context_id: self.id(),
       credentials: credentials.as_deref(),
     };
-    self.send(&command).await.map(|_| ())
+    self.set(&command).await
   }
 
   /// # Errors
@@ -324,7 +392,7 @@ impl JugglerContext {
       username: proxy.username.as_deref(),
       password: proxy.password.as_deref(),
     };
-    self.send(&command).await.map(|_| ())
+    self.set(&command).await
   }
 
   async fn grant_permissions(&self, options: &BrowserContextOptions) -> Result<()> {
@@ -339,7 +407,9 @@ impl JugglerContext {
         browser_context_id: self.id(),
         permissions: &crate::permissions::juggler(permissions)?,
       };
-      self.send(&command).await?;
+      self
+        .set_for(format!("{} {origin}", GrantPermissions::METHOD), &command)
+        .await?;
     }
     Ok(())
   }
@@ -347,21 +417,68 @@ impl JugglerContext {
   /// # Errors
   /// When the context is gone.
   pub async fn reset_permissions(&self) -> Result<()> {
+    lock(&self.scope.settings).retain(|key, _| !key.starts_with(GrantPermissions::METHOD));
     let command = ResetPermissions {
       browser_context_id: self.id(),
     };
     self.send(&command).await.map(|_| ())
   }
 
-  /// Run `sources` ahead of the scripts of every document of the context,
-  /// the first one of a popup included.
+  /// Run `source` ahead of the scripts of every document of the context.
+  /// Each page of the context may add it again.
   ///
   /// # Errors
   /// When the context is gone.
-  pub async fn set_init_scripts(&self, sources: &[String]) -> Result<()> {
-    let scripts: Vec<InitScript> = sources
+  pub(super) async fn add_script(&self, key: ScriptKey, source: &str) -> Result<()> {
+    let mut scripts = self.scope.scripts.lock().await;
+    if scripts.iter().any(|(known, _)| *known == key) {
+      return Ok(());
+    }
+    let place = match &key {
+      ScriptKey::Exposed(_) => scripts.partition_point(|(known, _)| matches!(known, ScriptKey::Exposed(_))),
+      ScriptKey::Registered(_) => scripts.len(),
+    };
+    scripts.insert(place, (key, source.to_string()));
+    self.send_init_scripts(&scripts).await
+  }
+
+  /// # Errors
+  /// When the context is gone.
+  pub(super) async fn remove_script(&self, key: &ScriptKey) -> Result<()> {
+    let mut scripts = self.scope.scripts.lock().await;
+    let before = scripts.len();
+    scripts.retain(|(known, _)| known != key);
+    if scripts.len() == before {
+      return Ok(());
+    }
+    self.send_init_scripts(&scripts).await
+  }
+
+  /// Put the binding behind exposed functions, and the script that goes
+  /// with it, into every document of the context.
+  pub(super) async fn install_binding(&self, name: &str, script: &str) -> Result<()> {
+    let mut installed = self.scope.binding.lock().await;
+    if !*installed {
+      let command = AddBinding {
+        browser_context_id: self.id(),
+        world_name: None,
+        name,
+        script,
+      };
+      self.send(&command).await?;
+      *installed = true;
+    }
+    Ok(())
+  }
+
+  pub(super) async fn has_binding(&self) -> bool {
+    *self.scope.binding.lock().await
+  }
+
+  async fn send_init_scripts(&self, scripts: &[(ScriptKey, String)]) -> Result<()> {
+    let scripts: Vec<InitScript> = scripts
       .iter()
-      .map(|script| InitScript {
+      .map(|(_, script)| InitScript {
         script: script.clone(),
         world_name: None,
       })
@@ -371,6 +488,33 @@ impl JugglerContext {
       scripts: &scripts,
     };
     self.send(&command).await.map(|_| ())
+  }
+
+  /// The routes a page of the context starts with.
+  pub(super) fn routes(&self) -> Vec<RegisteredRoute> {
+    lock(&self.scope.routes).clone()
+  }
+
+  /// Have the requests of every page of the context held back while it has
+  /// a route.
+  pub(super) async fn change_routes(&self, change: impl FnOnce(&mut Vec<RegisteredRoute>)) -> Result<()> {
+    let wanted = {
+      let mut routes = lock(&self.scope.routes);
+      let before = routes.is_empty();
+      change(&mut routes);
+      (before != routes.is_empty()).then_some(!routes.is_empty())
+    };
+    let Some(enabled) = wanted else { return Ok(()) };
+    let intercept = SetRequestInterception {
+      browser_context_id: self.id(),
+      enabled,
+    };
+    let cache = SetCacheDisabled {
+      browser_context_id: self.id(),
+      cache_disabled: enabled,
+    };
+    futures::try_join!(self.send(&intercept), self.send(&cache))?;
+    Ok(())
   }
 
   // ── Cookies ──
@@ -465,15 +609,15 @@ fn cookie_options(cookie: &CookieData) -> CookieOptions {
 
 /// A proxy as Juggler takes one, after `toJugglerProxyOptions`.
 #[derive(Debug, PartialEq, Eq)]
-struct Proxy {
-  kind: SetBrowserProxyType,
-  host: String,
-  port: u32,
-  bypass: Vec<String>,
+pub(super) struct Proxy {
+  pub(super) kind: SetBrowserProxyType,
+  pub(super) host: String,
+  pub(super) port: u32,
+  pub(super) bypass: Vec<String>,
 }
 
 impl Proxy {
-  fn of(proxy: &ProxyConfig) -> Result<Self> {
+  pub(super) fn of(proxy: &ProxyConfig) -> Result<Self> {
     let server = proxy.server_origin();
     let url = url::Url::parse(&server)
       .map_err(|error| crate::FerriError::invalid_argument("proxy", format!("{server}: {error}")))?;

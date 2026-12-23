@@ -8,7 +8,8 @@ use ferridriver_error::{FerriError, Result};
 
 use crate::archive::{ANDROID_DRIVER_APKS, extract_zip, firefox_executable_path};
 use crate::platform::{
-  BuildMarker, PlaywrightBuild, WEBKIT_EXECUTABLE, ffmpeg_build, webkit_archive, webkit_platform_for_host,
+  BuildMarker, PlaywrightBuild, WEBKIT_EXECUTABLE, ffmpeg_build, firefox_archive, playwright_host_platform,
+  webkit_archive,
 };
 use crate::playwright_cache::{CachedBrowser, installed_build};
 use crate::{
@@ -16,33 +17,25 @@ use crate::{
   version_order,
 };
 
-/// The latest released `playwright-core`. Its `browsers.json` names the
-/// `WebKit` and Android driver builds that release ships, the way Chrome
-/// for Testing and Mozilla name their current stable release. Main's names
-/// builds no release has shipped yet.
-const PW_LATEST_RELEASE_URL: &str = "https://registry.npmjs.org/playwright-core/latest";
+/// The build of Playwright's Firefox whose protocol
+/// `ferridriver-juggler-proto` holds. The browser refuses a command with a
+/// field it does not know, so the two go together, as they do in a release
+/// of Playwright.
+pub const FIREFOX_BUILD: &str = "1589";
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct NpmRelease {
-  pub(crate) version: String,
-}
+/// The browsers Playwright's main branch is on: the newest builds it has,
+/// which its next release will ship.
+const PW_BROWSERS_URL: &str =
+  "https://raw.githubusercontent.com/microsoft/playwright/main/packages/playwright-core/browsers.json";
 
-/// `browsers.json` as tagged for `release`.
-pub(crate) fn released_browsers_json_url(release: &NpmRelease) -> Result<String> {
-  let version = release.version.trim();
-  let plain = !version.is_empty()
-    && version.split('.').count() == 3
-    && version
-      .split('.')
-      .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
-  if !plain {
-    return Err(backend_err(format!(
-      "the latest playwright-core is '{version}', which is not a release version"
-    )));
-  }
-  Ok(format!(
-    "https://raw.githubusercontent.com/microsoft/playwright/v{version}/packages/playwright-core/browsers.json"
-  ))
+/// The version `browsers` names for `name`, as the browser itself has it.
+pub(crate) fn browser_version(browsers: PwBrowsersJson, name: &str) -> Result<String> {
+  browsers
+    .browsers
+    .into_iter()
+    .find(|b| b.name == name)
+    .and_then(|b| b.browser_version)
+    .ok_or_else(|| backend_err(format!("Playwright browsers.json names no version of {name}")))
 }
 
 /// The build revision `browsers` names for `name`, taking the override
@@ -73,54 +66,31 @@ pub(crate) struct PwBrowsersJson {
 pub(crate) struct PwBrowserEntry {
   pub(crate) name: String,
   pub(crate) revision: String,
+  #[serde(default)]
+  pub(crate) browser_version: Option<String>,
   /// Host platforms pinned to an older build, such as `mac14-arm64`.
   #[serde(default)]
   pub(crate) revision_overrides: std::collections::BTreeMap<String, String>,
 }
 
 impl BrowserInstaller {
-  async fn released_browsers_json(&self) -> Result<PwBrowsersJson> {
-    let release: NpmRelease = self
-      .client()?
-      .get(PW_LATEST_RELEASE_URL)
-      .send()
-      .await
-      .map_err(|e| backend_err(format!("failed to resolve the latest Playwright release: {e}")))?
-      .json()
-      .await
-      .map_err(|e| backend_err(format!("failed to parse the latest Playwright release: {e}")))?;
+  pub(crate) async fn playwright_browsers(&self) -> Result<PwBrowsersJson> {
     self
       .client()?
-      .get(released_browsers_json_url(&release)?)
+      .get(PW_BROWSERS_URL)
       .send()
       .await
-      .map_err(|e| {
-        backend_err(format!(
-          "failed to fetch Playwright {} browsers.json: {e}",
-          release.version
-        ))
-      })?
-      .error_for_status()
-      .map_err(|e| {
-        backend_err(format!(
-          "failed to fetch Playwright {} browsers.json: {e}",
-          release.version
-        ))
-      })?
+      .and_then(reqwest::Response::error_for_status)
+      .map_err(|e| backend_err(format!("failed to fetch Playwright's browsers.json: {e}")))?
       .json()
       .await
-      .map_err(|e| {
-        backend_err(format!(
-          "failed to parse Playwright {} browsers.json: {e}",
-          release.version
-        ))
-      })
+      .map_err(|e| backend_err(format!("failed to parse Playwright's browsers.json: {e}")))
   }
 
   /// Install the Playwright `WebKit` binary.
   ///
-  /// Reads the `WebKit` revision from the `browsers.json` of the latest
-  /// released Playwright, downloads the matching archive from the
+  /// Reads the `WebKit` revision from the `browsers.json` of Playwright's
+  /// main branch, downloads the matching archive from the
   /// Playwright CDN, and extracts it to
   /// `~/.cache/ferridriver/webkit/webkit-<rev>/`.
   ///
@@ -138,9 +108,9 @@ impl BrowserInstaller {
   {
     progress(InstallProgress::Resolving);
 
-    let browsers = self.released_browsers_json().await?;
+    let browsers = self.playwright_browsers().await?;
 
-    let platform = webkit_platform_for_host()?;
+    let platform = playwright_host_platform()?;
     let archive = webkit_archive(&platform)
       .ok_or_else(|| FerriError::unsupported(format!("no Playwright WebKit build for {platform}")))?;
     let revision = browser_revision(browsers, "webkit", &platform)?;
@@ -162,6 +132,69 @@ impl BrowserInstaller {
       .await
   }
 
+  /// Install Playwright's Firefox, build [`FIREFOX_BUILD`], from the
+  /// Playwright CDN to `firefox/firefox-<build>` in the cache.
+  ///
+  /// The launcher finds it there. `FERRIDRIVER_FIREFOX` names another.
+  /// Mozilla's own Firefox is [`Self::install_moz_firefox`].
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the host platform has no published build, the
+  /// download fails after all retries, or extraction fails.
+  pub async fn install_firefox<F>(&self, progress: F) -> Result<String>
+  where
+    F: Fn(InstallProgress),
+  {
+    let platform = playwright_host_platform()?;
+    let archive = firefox_archive(&platform)
+      .ok_or_else(|| FerriError::unsupported(format!("no Playwright Firefox build for {platform}")))?;
+    let (install_dir, executable) = self.firefox_build()?;
+    self
+      .install_playwright_build(
+        PlaywrightBuild {
+          name: "firefox",
+          label: "Firefox",
+          executable,
+          install_dir,
+          revision: FIREFOX_BUILD.to_string(),
+          archive,
+          marker: BuildMarker::Archive,
+        },
+        &progress,
+      )
+      .await
+  }
+
+  /// The folder of Playwright's Firefox, and the executable in it.
+  fn firefox_build(&self) -> Result<(PathBuf, PathBuf)> {
+    let dir = CacheFamily::Firefox
+      .root(&self.cache_dir)
+      .join(format!("firefox-{FIREFOX_BUILD}"));
+    let [executable] = CachedBrowser::Firefox.executables() else {
+      return Err(FerriError::unsupported("no Playwright Firefox build for this platform"));
+    };
+    let executable = dir.join(executable);
+    Ok((dir, executable))
+  }
+
+  /// Playwright's Firefox, build [`FIREFOX_BUILD`]: ours, or the one in
+  /// Playwright's own cache. Another build may not know every command.
+  #[must_use]
+  pub fn find_installed_firefox(&self) -> Option<PathBuf> {
+    let ours = self.firefox_build().ok();
+    ours
+      .filter(|(dir, executable)| dir.join(".downloaded").exists() && executable.is_file())
+      .map(|(_, executable)| executable)
+      .or_else(|| {
+        installed_build(
+          &playwright_cache::playwright_cache_dir()?,
+          CachedBrowser::Firefox,
+          FIREFOX_BUILD,
+        )
+      })
+  }
+
   /// Install Playwright's ffmpeg, the build `playwright install ffmpeg`
   /// fetches: the one video recording encodes with. It decodes the
   /// screencast's JPEG frames and writes VP8 into `WebM`, and nothing else.
@@ -176,8 +209,8 @@ impl BrowserInstaller {
     F: Fn(InstallProgress),
   {
     progress(InstallProgress::Resolving);
-    let browsers = self.released_browsers_json().await?;
-    let platform = webkit_platform_for_host()?;
+    let browsers = self.playwright_browsers().await?;
+    let platform = playwright_host_platform()?;
     let (archive, executable) = ffmpeg_build(&platform)
       .ok_or_else(|| FerriError::unsupported(format!("no Playwright ffmpeg build for {platform}")))?;
     let revision = browser_revision(browsers, "ffmpeg", &platform)?;
@@ -283,7 +316,7 @@ impl BrowserInstaller {
   ///
   /// For a project pinned to one `playwright-core`, whose `browsers.json`
   /// names the revision. [`Self::install_webkit`] instead installs the
-  /// latest release's build into ferridriver's own cache. A build already
+  /// newest build into ferridriver's own cache. A build already
   /// marked complete is kept, and a directory left without the marker by an
   /// interrupted install is replaced.
   ///
@@ -302,7 +335,7 @@ impl BrowserInstaller {
         format!("'{revision}' is not a WebKit build number"),
       ));
     }
-    let platform = webkit_platform_for_host()?;
+    let platform = playwright_host_platform()?;
     let archive = webkit_archive(&platform)
       .ok_or_else(|| FerriError::unsupported(format!("no Playwright WebKit build for {platform}")))?;
 
@@ -380,7 +413,7 @@ impl BrowserInstaller {
     F: Fn(InstallProgress),
   {
     progress(InstallProgress::Resolving);
-    let browsers = self.released_browsers_json().await?;
+    let browsers = self.playwright_browsers().await?;
     let revision = browser_revision(browsers, "android", "")?;
 
     let install_dir = self.cache_dir.join(format!("android-driver-{revision}"));
@@ -471,7 +504,7 @@ impl BrowserInstaller {
   /// Return the path to an installed ffmpeg, or `None` if not installed.
   #[must_use]
   pub fn find_installed_ffmpeg(&self) -> Option<String> {
-    let platform = webkit_platform_for_host().ok()?;
+    let platform = playwright_host_platform().ok()?;
     let (_, executable) = ffmpeg_build(&platform)?;
     let entries = std::fs::read_dir(&self.cache_dir).ok()?;
     let mut candidates: Vec<_> = entries
@@ -519,9 +552,10 @@ impl BrowserInstaller {
     })
   }
 
-  /// Return the path to an installed Firefox, or `None` if not installed.
+  /// Return the path to an installed Firefox of Mozilla's, or `None` if not
+  /// installed.
   #[must_use]
-  pub fn find_installed_firefox(&self) -> Option<String> {
+  pub fn find_installed_moz_firefox(&self) -> Option<String> {
     let entries = std::fs::read_dir(&self.cache_dir).ok()?;
     let mut candidates: Vec<_> = entries
       .filter_map(std::result::Result::ok)

@@ -2,10 +2,6 @@
 //!
 //! Exposes the Playwright-compatible Browser/Page/Locator API to Node.js.
 
-// Deep async futures holding cyclic `Browser` / `Emitter<BrowserEvent>` types
-// can exceed rustc's default 128-step `Send` trait-solver recursion limit.
-#![recursion_limit = "256"]
-
 // Use mimalloc as the global allocator for better NAPI workload performance.
 // Reduces fragmentation and improves throughput for the frequent small allocations
 // that occur at the Rust/JS boundary (strings, options structs, callbacks).
@@ -68,8 +64,8 @@ pub use browser_type::{chromium, firefox, ladybird, lightpanda, safari, webkit};
 pub use http_client::new_context;
 pub use install::{
   dump_rtt_stats, find_installed_chromium, find_installed_firefox, find_installed_headless_shell,
-  get_browser_cache_dir, install_chromium, install_chromium_headless_shell, install_chromium_with_deps,
-  install_firefox, install_system_deps,
+  find_installed_moz_firefox, get_browser_cache_dir, install_chromium, install_chromium_headless_shell,
+  install_chromium_with_deps, install_firefox, install_moz_firefox, install_system_deps,
 };
 pub use selectors::{register_selector_engine, set_test_id_attribute};
 pub use types::analyze_trace;

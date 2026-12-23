@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from '@ferridriver/test';
 import { McpClient, dataUrl, isError, ok, payload } from './mcp-client.mjs';
 
-for (const backend of ['cdp-pipe', 'cdp-raw', 'bidi', 'webkit']) {
+for (const backend of ['cdp-pipe', 'cdp-raw', 'juggler', 'bidi', 'webkit']) {
   test(`${backend}: MCP keeps session variables across calls and ordinary exceptions`, async () => {
     const client = await McpClient.launch(backend);
     try {

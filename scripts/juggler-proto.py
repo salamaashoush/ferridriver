@@ -3,7 +3,7 @@
 python3 scripts/juggler-proto.py <playwright>/packages/playwright-core/src/server/firefox/protocol.d.ts crates/ferridriver-juggler-proto/src
 cargo fmt --all
 """
-import re, sys, os, pathlib
+import json, re, sys, os, pathlib
 src = open(sys.argv[1]).read(); out = pathlib.Path(sys.argv[2])
 tok = re.compile(r'\s+|/\*.*?\*/|//[^\n]*|("(?:[^"\\]|\\.)*"|[A-Za-z_$][\w$.]*|\[\]|[{}()\[\];:?|=,<>])', re.S)
 def lex(t):
@@ -175,4 +175,7 @@ for d, D in doms.items():
 var = lambda d, e: pascal(d) + pascal(e)
 ev = '//! What the browser and its pages tell of.\n\nuse crate::{' + ', '.join(sorted({d.lower() for d, _, t in events if t})) + '};\n\n/// An event by its name, with what it says.\n#[derive(Debug, Clone)]\npub enum JugglerEvent {\n' + ''.join(f'  {var(d,e)}' + (f'({d.lower()}::{t})' if t else '') + ',\n' for d, e, t in events) + '}\n\nimpl JugglerEvent {\n  /// The event a notification is. `None` for one this protocol does not\n  /// have.\n  ///\n  /// # Errors\n  /// When it does not say what the protocol has it say.\n  pub fn parse(method: &str, params: &[u8]) -> Result<Option<Self>, serde_json::Error> {\n    Ok(Some(match method {\n' + ''.join(f'      "{d}.{e}" => ' + (f'Self::{var(d,e)}(serde_json::from_slice(params)?)' if t else f'Self::{var(d,e)}') + ',\n' for d, e, t in events) + '      _ => return Ok(None),\n    }))\n  }\n}\n'
 (out / 'events.rs').write_text(ev)
+core = next(p for p in pathlib.Path(sys.argv[1]).resolve().parents if (p / 'browsers.json').is_file())
+build = next(b['revision'] for b in json.loads((core / 'browsers.json').read_text())['browsers'] if b['name'] == 'firefox')
+(out / 'revision.rs').write_text(f'/// The build of Playwright\'s Firefox this protocol is that of.\npub const FIREFOX_BUILD: &str = "{build}";\n')
 print(len(events), 'events', sum(n.endswith('Parameters') for _, n in order), 'commands', list(doms))

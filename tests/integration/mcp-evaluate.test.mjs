@@ -12,7 +12,7 @@ const values = [
   ['object', '({a: 1, b: true})', /a.*1/s],
   ['null', 'null', /null|undefined/],
 ];
-for (const backend of ['cdp-pipe', 'cdp-raw', 'bidi', 'webkit']) {
+for (const backend of ['cdp-pipe', 'cdp-raw', 'juggler', 'bidi', 'webkit']) {
   test(`${backend}: MCP evaluates primitives, DOM, promises and large payloads`, async () => {
     const client = await McpClient.launch(backend);
     try {

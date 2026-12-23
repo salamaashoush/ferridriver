@@ -695,10 +695,10 @@ mod tests {
     config.browser.browser = Some(BrowserKind::Firefox);
     let selection = config.browser_selection().unwrap();
     assert_eq!(selection.browser, BrowserKind::Firefox);
-    assert_eq!(selection.backend, BackendKind::Bidi);
+    assert_eq!(selection.backend, BackendKind::Juggler);
     let overrides = config.base_overrides("default").unwrap();
     assert_eq!(overrides.kind, Some(BrowserKind::Firefox));
-    assert_eq!(overrides.backend, Some(BackendKind::Bidi));
+    assert_eq!(overrides.backend, Some(BackendKind::Juggler));
     config.browser.backend = Some(BackendKind::CdpPipe);
     assert!(config.browser_selection().is_err());
     assert!(config.base_overrides("default").is_err());

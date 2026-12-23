@@ -22,8 +22,6 @@
 //! let md = page.markdown().await?;
 //! ```
 
-#![recursion_limit = "256"]
-
 // ── Public API (Playwright-compatible) ──
 pub mod abort;
 pub mod accessibility;
@@ -130,10 +128,10 @@ pub mod prelude {
 
 // ── Public lower-level modules (needed by MCP server and consumers) ──
 pub mod backend;
+mod proxy_relay;
 pub mod route;
 mod screenshotter;
 pub mod snapshot;
-mod socks_relay;
 pub mod state;
 pub mod trace;
 pub use ferridriver_driver::trace_categories;

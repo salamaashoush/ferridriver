@@ -1,6 +1,7 @@
 // What a console message says of its arguments, and which worker it came
 // from (playwright-core/src/server/console.ts, client/consoleMessage.ts).
 import { test, expect } from '@ferridriver/test';
+import { overBidi } from './helpers/projects';
 
 const ORIGIN = 'http://127.0.0.1:47831';
 
@@ -9,9 +10,13 @@ const logged = async (page: any, run: () => void) => {
   return message;
 };
 
-test('objects and arrays read as what they hold', async ({ page }) => {
+// Playwright's Firefox does not say what an object holds.
+const bare = (browserName: string) => browserName === 'firefox' && !overBidi();
+
+test('objects and arrays read as what they hold', async ({ page, browserName }) => {
   const message = await logged(page, () => console.log('hi', { a: 1, b: 'x' }, [1, 'two', null], null, undefined, NaN, -0, true));
-  expect(message.text()).toBe('hi {a: 1, b: x} [1, two, null] null undefined NaN -0 true');
+  const [object, array] = bare(browserName) ? ['JSHandle@object', 'Array'] : ['{a: 1, b: x}', '[1, two, null]'];
+  expect(message.text()).toBe(`hi ${object} ${array} null undefined NaN -0 true`);
   expect(message.args()).toHaveLength(8);
   expect(await message.args()[1].jsonValue()).toEqual({ a: 1, b: 'x' });
   expect(await message.args()[2].jsonValue()).toEqual([1, 'two', null]);
@@ -21,7 +26,8 @@ test('objects and arrays read as what they hold', async ({ page }) => {
   expect(message.page()).toBe(page);
 });
 
-test('big integers and sets say what they are', async ({ page }) => {
+test('big integers and sets say what they are', async ({ page, browserName }) => {
+  test.skip(bare(browserName), "Playwright's Firefox loses a message with a big integer in it");
   expect((await logged(page, () => console.log(5n, new Set([1, 2])))).text()).toMatch(/^5n Set/);
 });
 
@@ -55,8 +61,9 @@ const start = (page: any, script: string) =>
     (window as any).worker = new Worker(URL.createObjectURL(new Blob([source], { type: 'application/javascript' })));
   }, script);
 
-test('a worker is heard on itself, its page and its context', async ({ page, context }) => {
+test('a worker is heard on itself, its page and its context', async ({ page, context, browserName }) => {
   const heard: string[] = [];
+  const object = bare(browserName) ? 'JSHandle@object' : '{n: 1}';
   const note = (where: string) => (message: any) => heard.push(`${where} ${message.text()}`);
   page.on('console', note('page'));
   context.on('console', note('context'));
@@ -72,7 +79,7 @@ test('a worker is heard on itself, its page and its context', async ({ page, con
   expect(message.worker()).toBe(worker);
   expect(message.page()).toBe(page);
   await expect.poll(() => [...heard].sort()).toEqual(
-    ['context', 'page', 'worker'].map(where => `${where} from the worker {n: 1}`));
+    ['context', 'page', 'worker'].map(where => `${where} from the worker ${object}`));
 });
 
 test('what a worker logs as it starts is not lost', async ({ page }) => {

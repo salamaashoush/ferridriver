@@ -312,7 +312,7 @@ fn ready_jobs() -> Vec<Job> {
 /// The e2e projects the gate holds green. `ladybird` and `lightpanda` are
 /// projects too, run with `--project`; they fail the part of the suite
 /// their engines have not implemented yet.
-const GATED_PROJECTS: [&str; 4] = ["chromium", "chromium-ws", "firefox", "webkit"];
+const GATED_PROJECTS: [&str; 5] = ["chromium", "chromium-ws", "firefox", "firefox-bidi", "webkit"];
 
 fn e2e_job(workers: usize, projects: &[String]) -> Job {
   // Browser work is mostly waiting on independent renderer processes. The

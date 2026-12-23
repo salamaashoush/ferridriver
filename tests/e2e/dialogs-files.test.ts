@@ -6,6 +6,7 @@
 import { test, describe, expect } from '@ferridriver/test';
 import type { Dialog, Download, FileChooser, Page } from '@ferridriver/test';
 import { dataUrl } from './helpers/html';
+import { overBidi } from './helpers/projects';
 
 async function pollTitle(page: Page, pred: (title: string) => boolean, timeoutMs = 5000): Promise<string> {
   const deadline = Date.now() + timeoutMs;
@@ -272,8 +273,8 @@ describe('dialogs and files', () => {
     expect(await fs.promises.readFile(savePath, 'utf8')).toBe('fx-download-payload');
   });
 
-  test('download_cancel_surfaces_failure', async ({ page, browserName }) => {
-    if (browserName === 'firefox') {
+  test('download_cancel_surfaces_failure', async ({ page }) => {
+    if (overBidi()) {
       // Firefox's BiDi has no cancel command — Playwright's own BiDi
       // backend leaves cancelDownload as a no-op; ferridriver surfaces
       // the gap as a typed Unsupported instead of a silent no-op. The
@@ -296,7 +297,7 @@ describe('dialogs and files', () => {
     }
     // /fx/download-hang serves an attachment that never finishes, so
     // the download is deterministically still in-flight when cancel()
-    // fires. CDP: Browser.cancelDownload; WebKit:
+    // fires. CDP: Browser.cancelDownload; Juggler and WebKit:
     // Playwright.cancelDownload — both settle failure() as 'canceled'.
     await gotoDownloadPage(page, '/fx/download-hang');
     const downloadPromise = page.waitForEvent('download', { timeout: 15000 });

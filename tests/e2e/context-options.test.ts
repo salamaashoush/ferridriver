@@ -11,6 +11,7 @@ import { test, describe, expect } from '@ferridriver/test';
 import type { Browser, BrowserContextOptions, Page, Response } from '@ferridriver/test';
 import { dirname, join } from 'node:path';
 import { fxProxyLog, fxProxyLogReset, fxProxyUrl } from './helpers/server';
+import { overBidi } from './helpers/projects';
 
 // Firefox/BiDi rejects unsupported context options with a typed error
 // naming the option at newPage (attach) time — assert that contract
@@ -155,7 +156,7 @@ describe('context options', () => {
   });
 
   test('context_options_javascript_enabled', async ({ browser, browserName }) => {
-    if (browserName === 'firefox') {
+    if (overBidi()) {
       // The backend sends emulation.setScriptingEnabled; shipping
       // Firefox rejects it as unknown command — the protocol error
       // surfaces (naming the option) instead of a silent no-op.
@@ -258,6 +259,8 @@ describe('context options', () => {
     const ctx = await browser.newContext({ viewport: { width: 800, height: 600 }, hasTouch: true });
     try {
       const p = await ctx.newPage();
+      // Firefox has touch from the first document it navigates to.
+      await p.goto('data:text/html,touch');
       expect(await p.evaluate(() => 'ontouchstart' in window || navigator.maxTouchPoints > 0)).toBe(true);
     } finally {
       await ctx.close();
@@ -803,7 +806,7 @@ describe('context options', () => {
   });
 
   test('context_options_bypass_csp', async ({ browser, baseURL, browserName }) => {
-    if (browserName === 'firefox') {
+    if (overBidi()) {
       await expectOptionUnsupportedOnFirefox(browser, { bypassCSP: true }, 'bypassCSP');
       return;
     }

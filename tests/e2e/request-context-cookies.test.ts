@@ -5,6 +5,7 @@
 // store, and `BrowserContextAPIRequestContext`, which is the context's).
 import { test, describe, expect } from '@ferridriver/test';
 import type { APIRequestContext } from '@ferridriver/test';
+import { overBidi } from './helpers/projects';
 
 const ORIGIN = 'http://127.0.0.1:47831';
 const OTHER = 'http://localhost:47831';
@@ -164,7 +165,7 @@ describe('response timing and security details', () => {
       // What each browser's protocol reports, as Playwright reports it:
       // WebDriver BiDi carries no certificate and WebKit no issuer.
       const details = await response.securityDetails();
-      if (browserName === 'firefox') {
+      if (overBidi()) {
         expect(details).toBeNull();
       } else {
         expect(details!.subjectName).toBe('rcgen self signed cert');
@@ -176,7 +177,7 @@ describe('response timing and security details', () => {
       }
       // WebDriver BiDi reports no server address, as in Playwright.
       const address = await response.serverAddr();
-      if (browserName === 'firefox') {
+      if (overBidi()) {
         expect(address).toBeNull();
       } else {
         expect(address!.ipAddress).toBe('127.0.0.1');

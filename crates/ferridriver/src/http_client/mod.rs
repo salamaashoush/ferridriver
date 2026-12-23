@@ -183,7 +183,7 @@ struct ContextProxy {
   pool: Arc<tokio::sync::OnceCell<ErasedClientPool>>,
 }
 
-fn basic_authorization(credentials: &HttpCredentials) -> String {
+pub(crate) fn basic_authorization(credentials: &HttpCredentials) -> String {
   use base64::Engine as _;
   let pair = format!("{}:{}", credentials.username, credentials.password);
   format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(pair))

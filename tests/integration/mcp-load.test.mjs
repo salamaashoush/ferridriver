@@ -4,7 +4,7 @@ import { McpClient, dataUrl, isError, ok, payload } from './mcp-client.mjs';
 
 const small = dataUrl('<h1 id="t">x</h1><button id="b">go</button>');
 
-for (const backend of ['cdp-pipe', 'cdp-raw', 'bidi', 'webkit']) {
+for (const backend of ['cdp-pipe', 'cdp-raw', 'juggler', 'bidi', 'webkit']) {
   test(`${backend}: 32 callers share one MCP session without losing or deadlocking calls`, async () => {
     const client = await McpClient.launch(backend);
     try {

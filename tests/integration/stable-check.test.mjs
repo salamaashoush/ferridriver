@@ -5,6 +5,7 @@ import { passed, run, workspace } from './support.mjs';
 const PROJECTS = [
   ['cdp-pipe', 'chromium', 'cdp-pipe'],
   ['cdp-raw', 'chromium', 'cdp-raw'],
+  ['juggler', 'firefox', 'juggler'],
   ['bidi', 'firefox', 'bidi'],
   ['webkit', 'webkit', 'webkit'],
 ];

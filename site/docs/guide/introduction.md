@@ -35,10 +35,10 @@ Pick the workflow that matches how your team ships:
 
 ## Browsers, protocols, and targets
 
-ferridriver drives **6 desktop browsers** and **2 mobile targets** behind one unified API using **4 wire protocols** across **5 backends** (`cdp-pipe`, `cdp-ws`, `webkit`, `bidi`, and `webdriver`):
+ferridriver drives **6 desktop browsers** and **2 mobile targets** behind one unified API using **5 wire protocols** across **6 backends** (`cdp-pipe`, `cdp-ws`, `webkit`, `juggler`, `bidi`, and `webdriver`):
 
 - **Chromium / Chrome** — CDP over pipes (`cdp-pipe`, default) or WebSocket (`cdp-ws`), using `chrome-headless-shell` by default when headless. Also supports WebDriver BiDi (`bidi`) and Classic WebDriver (`webdriver` / `chromedriver`) in connect-only mode (`--connect`).
-- **Firefox** — native WebDriver BiDi (`bidi`) over WebSocket, installable with `ferridriver install firefox`.
+- **Firefox** — Playwright's build over Juggler (`juggler`), installable with `ferridriver install firefox`, or Mozilla's own over WebDriver BiDi (`bidi`) with the channel `moz-firefox`.
 - **Playwright WebKit** — Playwright WebKit Inspector protocol (`webkit`) on Linux, macOS, and Windows.
 - **Real Safari** — W3C Classic WebDriver (`webdriver`) or BiDi on macOS.
 - **Ladybird** — WebDriver BiDi (`bidi`) or Classic WebDriver (`webdriver`) on Linux and macOS.

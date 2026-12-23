@@ -50,11 +50,12 @@ describe('network', () => {
     const failure = failedEvent!.failure();
     const text = failure ? failure.errorText : '';
     // CDP: net::ERR_BLOCKED_BY_CLIENT or the literal reason string;
-    // BiDi (Firefox): NS_ERROR_ABORT; WebKit: "Blocked by Web Inspector".
+    // Firefox: NS_ERROR_ABORT over BiDi, NS_ERROR_FAILURE over Juggler; WebKit: "Blocked by Web Inspector".
     const known =
       text.includes('blockedbyclient') ||
       text.includes('net::ERR_BLOCKED') ||
       text.includes('NS_ERROR_ABORT') ||
+      text.includes('NS_ERROR_FAILURE') ||
       text.includes('Blocked by Web Inspector');
     expect([browserName, known]).toEqual([browserName, true]);
   });
@@ -311,7 +312,7 @@ describe('network', () => {
   test('request_existing_response', async ({ page }) => {
     // request.existingResponse() (Playwright 1.59) returns the response
     // already received for a completed navigation, without awaiting.
-    const resp = (await page.goto('data:text/html,<title>existing-response</title>')) as Response;
+    const resp = (await page.goto('/fx/landed')) as Response;
     const req = resp.request();
     const existing = await req.existingResponse();
     const viaWait = await req.response();

@@ -36,6 +36,15 @@ pub struct Network {
 }
 
 impl Network {
+  /// That of a page that starts with `routes`.
+  pub(super) fn with_routes(routes: Vec<RegisteredRoute>) -> Self {
+    Self {
+      intercepting: AtomicBool::new(!routes.is_empty()),
+      routes: Arc::new(RwLock::new(routes)),
+      ..Self::default()
+    }
+  }
+
   fn request(&self, id: &str) -> Option<Request> {
     self
       .requests
@@ -345,7 +354,23 @@ impl JugglerPage {
   /// # Errors
   /// When the page goes away.
   pub async fn route(&self, route: RegisteredRoute) -> Result<()> {
-    self.network.routes.write().await.push(route);
+    if route.scope == RouteScope::Context {
+      let shared = route.clone();
+      self
+        .context
+        .change_routes(|routes| {
+          if !routes.iter().any(|known| known.handler_id() == shared.handler_id()) {
+            routes.push(shared);
+          }
+        })
+        .await?;
+    }
+    let mut routes = self.network.routes.write().await;
+    // One of the context's may be here from the page's start.
+    if !routes.iter().any(|known| known.handler_id() == route.handler_id()) {
+      routes.push(route);
+    }
+    drop(routes);
     self.update_interception().await
   }
 
@@ -357,6 +382,12 @@ impl JugglerPage {
     scope: RouteScope,
     handler_id: Option<usize>,
   ) -> Result<()> {
+    if scope == RouteScope::Context {
+      let remove = |routes: &mut Vec<RegisteredRoute>| {
+        crate::route::remove_routes(routes, matcher, scope, handler_id);
+      };
+      self.context.change_routes(remove).await?;
+    }
     crate::route::remove_routes(&mut *self.network.routes.write().await, matcher, scope, handler_id);
     self.update_interception().await
   }
@@ -364,6 +395,10 @@ impl JugglerPage {
   /// # Errors
   /// When the page goes away.
   pub async fn unroute_all(&self, _behavior: crate::options::UnrouteBehavior, scope: Option<RouteScope>) -> Result<()> {
+    if scope == Some(RouteScope::Context) {
+      let remove = |routes: &mut Vec<RegisteredRoute>| crate::route::remove_all_routes(routes, scope);
+      self.context.change_routes(remove).await?;
+    }
     crate::route::remove_all_routes(&mut *self.network.routes.write().await, scope);
     self.update_interception().await
   }

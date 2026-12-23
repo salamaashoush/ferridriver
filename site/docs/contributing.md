@@ -24,7 +24,10 @@ Documentation lives in [`site/`](https://github.com/salamaashoush/ferridriver/bl
 - For the WebKit backend: the Playwright WebKit binary (`ferridriver
   install webkit`, `npx playwright install webkit`, or set
   `FERRIDRIVER_WEBKIT`).
-- For the BiDi backend: Firefox installed locally.
+- For the Juggler backend: Playwright's Firefox (`ferridriver install
+  firefox`).
+- For the BiDi backend: Mozilla's Firefox (`ferridriver install
+  moz-firefox`, or one installed on the system).
 - Linux: `pkg-config`, `libclang-dev`, and the Chromium runtime
   dependencies. `ferridriver install --with-deps chromium` covers them.
 

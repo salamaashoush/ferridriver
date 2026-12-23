@@ -4,7 +4,7 @@ import { McpClient, dataUrl, ok } from './mcp-client.mjs';
 
 // An MCP session's page is emulated light like any other page whose
 // context names no colour scheme, whatever the host's appearance.
-for (const backend of ['cdp-pipe', 'cdp-raw', 'bidi', 'webkit']) {
+for (const backend of ['cdp-pipe', 'cdp-raw', 'juggler', 'bidi', 'webkit']) {
   test(`${backend}: an MCP session page is emulated light`, async () => {
     const client = await McpClient.launch(backend);
     try {

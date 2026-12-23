@@ -157,7 +157,7 @@ pub fn browser_state_for_with_secrets(
   scoped_secrets: Arc<ferridriver::secret_fill::ScopedSecretStore>,
 ) -> BrowserState {
   let kind = match backend {
-    BackendKind::Bidi => ferridriver::options::BrowserKind::Firefox,
+    BackendKind::Juggler | BackendKind::Bidi => ferridriver::options::BrowserKind::Firefox,
     BackendKind::WebKit => ferridriver::options::BrowserKind::WebKit,
     _ => ferridriver::options::BrowserKind::Chromium,
   };

@@ -29,14 +29,14 @@ fn profile_key(profile: &Path) -> std::io::Result<ProfileKey> {
   profile.canonicalize()
 }
 
-pub(super) struct ProfileGuard {
+pub(crate) struct ProfileGuard {
   file: Option<File>,
   _claim: File,
   _local: tokio::sync::OwnedMutexGuard<()>,
 }
 
 impl ProfileGuard {
-  pub(super) fn acquire(profile: &Path) -> Result<Self> {
+  pub(crate) fn acquire(profile: &Path) -> Result<Self> {
     static LOCKS: OnceLock<Mutex<ProfileLocks>> = OnceLock::new();
     let key = profile_key(profile)?;
     let local = {
@@ -66,7 +66,7 @@ impl ProfileGuard {
   }
 
   #[cfg(unix)]
-  pub(super) fn allow_firefox_start(&self) -> Result<()> {
+  pub(crate) fn allow_firefox_start(&self) -> Result<()> {
     if let Some(file) = &self.file {
       rustix::fs::fcntl_lock(file, rustix::fs::FlockOperation::Unlock).map_err(std::io::Error::from)?;
     }
@@ -75,7 +75,7 @@ impl ProfileGuard {
 
   /// Firefox opens its lock file unshared on Windows, so ours is closed.
   #[cfg(windows)]
-  pub(super) fn allow_firefox_start(mut self) -> Self {
+  pub(crate) fn allow_firefox_start(mut self) -> Self {
     self.file.take();
     self
   }
@@ -224,7 +224,7 @@ fn preference_number(number: &serde_json::Number) -> Option<i32> {
   format!("{value:.0}").parse().ok()
 }
 
-pub(super) fn validate_preferences(preferences: Option<&FxHashMap<String, Value>>) -> Result<()> {
+pub(crate) fn validate_preferences(preferences: Option<&FxHashMap<String, Value>>) -> Result<()> {
   for (name, value) in preferences.into_iter().flatten() {
     let supported = match value {
       Value::String(text) => !text.contains('\0'),
@@ -242,7 +242,7 @@ pub(super) fn validate_preferences(preferences: Option<&FxHashMap<String, Value>
   Ok(())
 }
 
-pub(super) fn write_preferences(
+pub(crate) fn write_preferences(
   profile: &Path,
   defaults: &[u8],
   preferences: Option<&FxHashMap<String, Value>>,
@@ -413,7 +413,7 @@ mod tests {
     use crate::backend::process::test_support::{test_forking_launcher, test_process_ends, test_read_pid};
     let dir = tempfile::tempdir().unwrap();
     let (launcher, forked) = test_forking_launcher(dir.path()).unwrap();
-    let outcome = super::super::session::BidiSession::launch_firefox(
+    let outcome = crate::backend::bidi::session::BidiSession::launch_firefox(
       &launcher.to_string_lossy(),
       &[],
       true,
@@ -445,7 +445,7 @@ mod tests {
       serde_json::json!("sashoush\0preference"),
     ] {
       let preferences = FxHashMap::from_iter([("custom".into(), invalid)]);
-      let result = super::super::session::BidiSession::launch_firefox(
+      let result = crate::backend::bidi::session::BidiSession::launch_firefox(
         "missing-firefox",
         &[],
         true,

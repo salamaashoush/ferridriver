@@ -9,7 +9,7 @@ const leftovers = action('evaluate', {
 
 // The runner's only separation between tests on a browser with one
 // context (Android Chrome): what `Browser::reset_default_context` clears.
-for (const backend of ['cdp-pipe', 'cdp-raw', 'bidi', 'webkit']) {
+for (const backend of ['cdp-pipe', 'cdp-raw', 'juggler', 'bidi', 'webkit']) {
   test(`[${backend}] a reset default context holds nothing of its previous user`, async () => {
     await fixtureServer(async base => {
       const url = `${base}/fx/landed`;

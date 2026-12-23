@@ -1,13 +1,14 @@
-//! `AnyElement` — zero-cost enum dispatch across all four browser backends.
+//! `AnyElement` — zero-cost enum dispatch across all browser backends.
 
 use crate::error::Result;
 
-use super::{bidi, cdp, webdriver, webkit};
+use super::{bidi, cdp, juggler, webdriver, webkit};
 
 /// Element handle — enum dispatch across backends.
 pub enum AnyElement {
   Cdp(cdp::CdpElement),
   WebKit(webkit::WebKitElement),
+  Juggler(juggler::JugglerElement),
   Bidi(bidi::BidiElement),
   WebDriver(webdriver::element::WebDriverElement),
 }
@@ -17,6 +18,7 @@ macro_rules! element_dispatch {
     match $self {
       AnyElement::Cdp(e) => e.$method($($arg),*).await,
       AnyElement::WebKit(e) => e.$method($($arg),*).await,
+      AnyElement::Juggler(e) => e.$method($($arg),*).await,
       AnyElement::Bidi(e) => e.$method($($arg),*).await,
       AnyElement::WebDriver(e) => e.$method($($arg),*).await,
     }

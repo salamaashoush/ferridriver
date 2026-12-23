@@ -7,7 +7,7 @@ import { Tab, Tabs } from '@rspress/core/theme';
 
 # Backends
 
-ferridriver runs **four wire protocols** (five backends) behind one `Browser` / `BrowserContext` / `Page` / `Locator` API. Every browser speaks one of those protocols, so moving a suite between browsers is a project config change rather than a rewrite.
+ferridriver runs **five wire protocols** (six backends) behind one `Browser` / `BrowserContext` / `Page` / `Locator` API. Every browser speaks one of those protocols, so moving a suite between browsers is a project config change rather than a rewrite.
 
 ## Wire protocols at a glance
 
@@ -15,7 +15,8 @@ ferridriver runs **four wire protocols** (five backends) behind one `Browser` / 
 |---|---|---|---|
 | `cdp` (default) | `pipe` (default) or `ws` | Chromium, Chrome, Lightpanda (`ws`) | Default choice. `pipe` gives the lowest latency; `ws` attaches to a running Chrome or drives Lightpanda. |
 | `webkit` | Inspector pipe | Playwright WebKit | Safari-family rendering coverage across Linux, macOS, and Windows |
-| `bidi` | WebSocket | Firefox, Safari, Ladybird, Chromium (`--connect`) | Firefox, Ladybird, and WebDriver BiDi interop |
+| `juggler` | Pipe | Playwright's Firefox | Firefox coverage across Linux, macOS, and Windows |
+| `bidi` | WebSocket | Mozilla's Firefox, Safari, Ladybird, Chromium (`--connect`) | Stock Firefox, Ladybird, and WebDriver BiDi interop |
 | `webdriver` | HTTP | Safari, Ladybird, Chromium (`chromedriver`, `--connect`), W3C drivers | Real Safari, Selenium grids, Appium |
 
 Legacy combined names (`cdp-pipe`, `cdp-ws`, and `cdp-raw`) are still accepted wherever `backend` is configured, and `protocol` works as an alias for `backend`.
@@ -25,7 +26,7 @@ Legacy combined names (`cdp-pipe`, `cdp-ws`, and `cdp-raw`) are still accepted w
 | Browser | Default protocol / transport | Other protocols | Platforms | Status |
 |---|---|---|---|---|
 | `chromium` | `cdp` (`pipe`) | `cdp` (`ws`), `bidi` (`--connect`), `webdriver` (`chromedriver`, `--connect`) | Linux, macOS, Windows | Stable |
-| `firefox` | `bidi` | `webdriver` (connect) | Linux, macOS, Windows | Stable |
+| `firefox` | `juggler` | `bidi` (stock Firefox), `webdriver` (connect) | Linux, macOS, Windows | Stable |
 | `webkit` | `webkit` | — | Linux, macOS, Windows | Stable |
 | `safari` | `webdriver` | `bidi` | macOS (remote from any OS) | Stable |
 | `ladybird` | `bidi` | `webdriver` | Linux, macOS | Experimental |
@@ -176,11 +177,25 @@ name = "safari"
 browser = "safari"
 ```
 
-## `bidi` — Firefox via WebDriver BiDi
+## `juggler` — Playwright's Firefox
 
-Launches Firefox with an isolated profile and speaks **WebDriver BiDi** over WebSocket.
+`browser = "firefox"` launches the Firefox build Playwright ships and drives it over **Juggler**, the protocol Playwright adds to it.
 
-- **Bundled install:** run `ferridriver install firefox` to download Firefox into the local cache, or set `executable_path` / `executablePath` to target a system Firefox binary.
+- **Install:** `ferridriver install firefox` downloads the build this version of ferridriver speaks to. The browser and the protocol go together, so the build is pinned; Playwright's own cache is used when it holds the same one. `FERRIDRIVER_FIREFOX` names another binary.
+- **What it has over `bidi`:** WebSocket frame events, `Download.cancel()`, `bypassCSP`, `javaScriptEnabled: false`, tap modifiers, click counts, server certificates and addresses, and all of `emulateMedia`.
+- **As in Playwright:** `console.log({ a: 1 })` reads `JSHandle@object`, `insertText` commits text the way an input method does, and moving the mouse past the edge of the page takes it off the page. `page.pdf()`, tracing categories, and `metrics()` need Chromium.
+
+## `bidi` — stock Firefox via WebDriver BiDi
+
+Launches Mozilla's Firefox with an isolated profile and speaks **WebDriver BiDi** over WebSocket. Choose it with a `moz-` channel, as in Playwright, or by naming the backend:
+
+```toml title="ferridriver.toml"
+[test.browser]
+browser = "firefox"
+channel = "moz-firefox"   # or moz-firefox-beta, moz-firefox-nightly
+```
+
+- **Install:** run `ferridriver install moz-firefox` to download the latest release into the local cache. Without it, `FIREFOX_PATH` and then an installed Firefox are used. To run a stock Firefox by path, set `executablePath` together with `backend = "bidi"`: only Playwright's build speaks Juggler.
 - **Real Gecko engine:** full Gecko layout, SpiderMonkey JS engine, and Firefox networking stack — including network interception, download interception, and HAR recording (`recordHar`).
 - **Known protocol gaps:** `Download.cancel()`, engine tracing / `metrics()`, certain `emulateMedia` overrides (`media`, `reducedMotion`, `forcedColors`, `contrast`), keyboard-modifier mouse actions, background color override, and WebSocket frame observation return `FerriError::Unsupported` under BiDi.
 
@@ -251,7 +266,6 @@ browser = "chromium"
 name = "firefox"
 [test.projects.browser]
 browser = "firefox"
-backend = "bidi"
 
 [[test.projects]]
 name = "webkit"
@@ -273,7 +287,7 @@ Approximate per-action protocol round-trip times on a warm local machine:
 
 ## Picking in practice
 
-- **New test suite:** start on `cdp` (`pipe`, default) with `chrome-headless-shell`, then add `firefox` (`bidi`) and `webkit` projects for cross-browser CI coverage.
+- **New test suite:** start on `cdp` (`pipe`, default) with `chrome-headless-shell`, then add `firefox` and `webkit` projects for cross-browser CI coverage.
 - **Debugging a single test:** pass `--headed -j 1` (or `--ui`) for linear, visible execution.
 - **Attaching to a logged-in Chrome:** use `cdp` with `transport = "ws"` and `chromium().connect(...)` or `--auto-connect chrome`.
 - **Mobile testing:** use `ferridriver-adb` for Android Chrome/WebView and iOS Simulator on macOS.

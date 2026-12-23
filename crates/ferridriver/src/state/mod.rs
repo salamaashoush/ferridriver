@@ -519,7 +519,7 @@ pub struct BrowserState {
   /// Loopback relays standing in for a context's authenticated SOCKS5
   /// proxy, which the browser cannot authenticate to itself; kept for the
   /// context's life.
-  context_relays: Arc<std::sync::Mutex<HashMap<String, Arc<crate::socks_relay::SocksRelay>>>>,
+  context_relays: Arc<std::sync::Mutex<HashMap<String, Arc<crate::proxy_relay::ProxyRelay>>>>,
   /// Milliseconds every input, focus and navigation action waits after it
   /// runs (`launch`/`connect({ slowMo })`), launched or connected alike.
   pub slow_mo: Option<u64>,
@@ -770,7 +770,7 @@ impl BrowserState {
     let base_channel = plan.channel;
     let chromium_path = explicit_executable_path
       .clone()
-      .unwrap_or_else(|| browser_executable(plan.kind, plan.headless, base_channel.as_deref()));
+      .unwrap_or_else(|| browser_executable(plan.kind, plan.backend, plan.headless, base_channel.as_deref()));
     Self {
       instances: HashMap::default(),
       pending_cleanup: Vec::new(),
@@ -1121,9 +1121,9 @@ impl BrowserState {
     })
   }
 
-  /// The proxy to create `composite`'s browser context with. An
-  /// authenticated SOCKS5 proxy, which no browser can log in to, is swapped
-  /// for a loopback relay that logs in for it, held until the context goes.
+  /// The proxy to create `composite`'s browser context with in place of
+  /// `proxy`, which the browser cannot log in to: a loopback relay that logs
+  /// in for it, held until the context goes.
   ///
   /// # Errors
   ///
@@ -1133,10 +1133,7 @@ impl BrowserState {
     composite: &str,
     proxy: &crate::options::ProxyConfig,
   ) -> Result<crate::options::ProxyConfig> {
-    if !proxy.is_authenticated_socks() {
-      return Ok(proxy.clone());
-    }
-    let relay = crate::socks_relay::SocksRelay::start(proxy).await?;
+    let relay = crate::proxy_relay::ProxyRelay::start(proxy).await?;
     let browser_proxy = relay.browser_proxy(proxy);
     self
       .context_relays

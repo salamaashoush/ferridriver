@@ -423,7 +423,9 @@ impl NavLifecycle {
 pub enum Protocol {
   /// Chrome `DevTools` Protocol (Chromium, Chrome, Lightpanda).
   Cdp,
-  /// `WebDriver` `BiDi` (Firefox, Ladybird, Chromium, Safari).
+  /// Juggler (Playwright's Firefox build).
+  Juggler,
+  /// `WebDriver` `BiDi` (stock Firefox, Ladybird, Chromium, Safari).
   Bidi,
   /// Playwright `WebKit` Inspector protocol.
   #[serde(rename = "webkit")]
@@ -434,13 +436,14 @@ pub enum Protocol {
 }
 
 impl Protocol {
-  pub const ALL: &'static [&'static str] = &["cdp", "bidi", "webkit", "webdriver"];
+  pub const ALL: &'static [&'static str] = &["cdp", "juggler", "bidi", "webkit", "webdriver"];
 
   /// # Errors
   /// Rejects unknown protocol names.
   pub fn parse(value: &str) -> Result<Self> {
     match value {
       "cdp" => Ok(Self::Cdp),
+      "juggler" => Ok(Self::Juggler),
       "bidi" => Ok(Self::Bidi),
       "webkit" => Ok(Self::WebKit),
       "webdriver" | "web-driver" => Ok(Self::WebDriver),
@@ -455,6 +458,7 @@ impl Protocol {
   pub const fn name(self) -> &'static str {
     match self {
       Self::Cdp => "cdp",
+      Self::Juggler => "juggler",
       Self::Bidi => "bidi",
       Self::WebKit => "webkit",
       Self::WebDriver => "webdriver",
@@ -475,6 +479,8 @@ pub enum BackendKind {
   /// Playwright `WebKit` Inspector protocol (cross-platform, bundled binary).
   #[serde(rename = "webkit")]
   WebKit,
+  /// Juggler, the protocol of Playwright's Firefox build.
+  Juggler,
   /// `WebDriver` `BiDi` protocol (cross-browser: Firefox, Ladybird, Chromium, Safari).
   Bidi,
   #[serde(rename = "webdriver", alias = "web-driver")]
@@ -482,7 +488,7 @@ pub enum BackendKind {
 }
 
 impl BackendKind {
-  pub const ALL: &'static [&'static str] = &["cdp-pipe", "cdp-ws", "bidi", "webkit", "webdriver"];
+  pub const ALL: &'static [&'static str] = &["cdp-pipe", "cdp-ws", "juggler", "bidi", "webkit", "webdriver"];
 
   /// # Errors
   /// Rejects unknown protocol names.
@@ -490,6 +496,7 @@ impl BackendKind {
     match value {
       "cdp" | "cdp-pipe" => Ok(Self::CdpPipe),
       "cdp-ws" | "cdp-raw" => Ok(Self::CdpWs),
+      "juggler" => Ok(Self::Juggler),
       "bidi" => Ok(Self::Bidi),
       "webkit" => Ok(Self::WebKit),
       "web-driver" | "webdriver" => Ok(Self::WebDriver),
@@ -508,6 +515,7 @@ impl BackendKind {
     match (protocol, transport) {
       (Protocol::Cdp, None | Some(crate::options::ChromiumTransport::Pipe)) => Ok(Self::CdpPipe),
       (Protocol::Cdp, Some(crate::options::ChromiumTransport::Ws)) => Ok(Self::CdpWs),
+      (Protocol::Juggler, None) => Ok(Self::Juggler),
       (Protocol::Bidi, None) => Ok(Self::Bidi),
       (Protocol::WebKit, None) => Ok(Self::WebKit),
       (Protocol::WebDriver, None) => Ok(Self::WebDriver),
@@ -528,6 +536,7 @@ impl BackendKind {
     match self {
       Self::CdpPipe | Self::CdpWs => Protocol::Cdp,
       Self::WebKit => Protocol::WebKit,
+      Self::Juggler => Protocol::Juggler,
       Self::Bidi => Protocol::Bidi,
       Self::WebDriver => Protocol::WebDriver,
     }
@@ -539,7 +548,7 @@ impl BackendKind {
     match self {
       Self::CdpPipe => Some(crate::options::ChromiumTransport::Pipe),
       Self::CdpWs => Some(crate::options::ChromiumTransport::Ws),
-      Self::WebKit | Self::Bidi | Self::WebDriver => None,
+      Self::WebKit | Self::Juggler | Self::Bidi | Self::WebDriver => None,
     }
   }
 
@@ -570,6 +579,7 @@ impl BackendKind {
       Self::CdpPipe => "cdp-pipe",
       Self::CdpWs => "cdp-ws",
       Self::WebKit => "webkit",
+      Self::Juggler => "juggler",
       Self::Bidi => "bidi",
       Self::WebDriver => "webdriver",
     }

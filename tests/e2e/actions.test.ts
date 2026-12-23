@@ -8,6 +8,7 @@
 
 import { test, describe, expect } from '@ferridriver/test';
 import { dataUrl } from './helpers/html';
+import { overBidi } from './helpers/projects';
 
 describe('actions', () => {
   test('script_click_at', async ({ page }) => {
@@ -222,7 +223,7 @@ describe('actions', () => {
     // Input pipeline must stay alive after the native drag (no wedged
     // drag session).
     expect(await page.evaluate('window.clicked')).toBe(true);
-    if (browserName !== 'firefox') {
+    if (!overBidi()) {
       expect(log).toContain('dragenter');
       expect(log).toContain('drop:payload-123');
     }
@@ -388,7 +389,7 @@ describe('actions', () => {
     await page.mouse.up();
     await page.mouse.down({ clickCount: 2 });
     await page.mouse.up({ clickCount: 2 });
-    if (browserName === 'firefox') {
+    if (overBidi()) {
       // WebDriver BiDi has no click count to send, and Firefox resets its own
       // count at the end of every action chain, so separate presses never
       // pair up (Playwright's BiDi backend is bound by the same rule).
@@ -689,7 +690,7 @@ describe('actions', () => {
     // The value goes in as typing puts it in: the field is focused, its
     // content selected and replaced through the input domain, so the page
     // sees trusted `beforeinput` and `input` events, and emptying it is a
-    // Delete. Firefox has no command that types text, so there it goes in
+    // Delete. WebDriver BiDi has no command that types text, so there it goes in
     // through the editing command, which sends no `beforeinput`.
     await page.goto(
       dataUrl(
@@ -706,9 +707,11 @@ describe('actions', () => {
     await page.locator('#i').fill('new');
     expect(await page.locator('#i').inputValue()).toBe('new');
     const typed = await events();
-    expect(typed).toContain('input:i:true:insertText');
+    // Playwright's Firefox commits text the way an input method does.
+    const inputType = browserName === 'firefox' && !overBidi() ? 'insertCompositionText' : 'insertText';
+    expect(typed).toContain(`input:i:true:${inputType}`);
     expect(typed.every(e => e.split(':')[2] === 'true')).toBe(true);
-    if (browserName !== 'firefox') expect(typed).toContain('beforeinput:i:true:insertText');
+    if (!overBidi()) expect(typed).toContain(`beforeinput:i:true:${inputType}`);
 
     await page.locator('#i').fill('');
     expect(await page.locator('#i').inputValue()).toBe('');
@@ -844,7 +847,7 @@ describe('actions', () => {
     // Modifiers propagate to the touch event: tap + Shift ->
     // event.shiftKey. Firefox never applies key-source modifier state to
     // touch-pointer events (the BiDi wire has no per-action modifier
-    // field), so on Firefox tap-with-modifiers surfaces typed
+    // field), so over BiDi tap-with-modifiers surfaces typed
     // Unsupported instead of silently dropping the modifiers.
     await page.goto(
       dataUrl(
@@ -856,7 +859,7 @@ describe('actions', () => {
           '</script>',
       ),
     );
-    if (browserName === 'firefox') {
+    if (overBidi()) {
       let msg = 'no-throw';
       try {
         await page.locator('#b').tap({ modifiers: ['Shift'], timeout: 2000 });

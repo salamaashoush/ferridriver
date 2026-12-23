@@ -96,7 +96,6 @@ browser = "chromium"
 name = "firefox"
 [test.projects.browser]
 browser = "firefox"
-backend = "bidi"
 
 [[test.projects]]
 name = "webkit"
@@ -115,7 +114,7 @@ export default defineConfig({
   test: {
     projects: [
       { name: 'chromium', browser: { browser: 'chromium' } },
-      { name: 'firefox', browser: { browser: 'firefox', backend: 'bidi' } },
+      { name: 'firefox', browser: { browser: 'firefox' } },
       { name: 'webkit', browser: { browser: 'webkit', backend: 'webkit' } },
     ],
   },

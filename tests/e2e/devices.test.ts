@@ -84,7 +84,8 @@ describe('device descriptors', () => {
       // 980px fallback width, so the descriptor's viewport is only
       // observable from a document that opts into the device width —
       // which is what a mobile page does.
-      await page.setContent('<meta name="viewport" content="width=device-width"><body>device</body>');
+      // Firefox has touch from the first document it navigates to.
+      await page.goto('data:text/html,<meta name="viewport" content="width=device-width"><body>device</body>');
       const seen = (await page.evaluate(() => ({
         touch: 'ontouchstart' in window || navigator.maxTouchPoints > 0,
         agent: navigator.userAgent,

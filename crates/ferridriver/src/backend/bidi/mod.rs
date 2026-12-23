@@ -16,7 +16,6 @@ pub mod element;
 mod frames;
 pub use crate::backend::w3c_input as input;
 pub mod page;
-mod profile;
 pub(crate) mod relay;
 mod scope;
 pub(crate) mod session;

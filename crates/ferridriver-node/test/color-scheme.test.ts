@@ -8,7 +8,7 @@ import { launchForBackend } from "./_helpers.js";
 
 const BACKENDS = process.env.FERRIDRIVER_BACKEND
   ? [process.env.FERRIDRIVER_BACKEND]
-  : ["cdp-pipe", "cdp-raw", "bidi", "webkit"];
+  : ["cdp-pipe", "cdp-raw", "juggler", "bidi", "webkit"];
 
 async function scheme(page: Page): Promise<{ light: boolean; dark: boolean }> {
   return {
@@ -34,7 +34,7 @@ function desktopPrefersDark(): boolean {
 }
 
 function ownSchemeIsDark(backend: string): boolean {
-  if (backend === "bidi") return false;
+  if (backend === "bidi" || backend === "juggler") return false;
   return desktopPrefersDark();
 }
 

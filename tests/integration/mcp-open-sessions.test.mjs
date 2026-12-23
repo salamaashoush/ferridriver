@@ -75,7 +75,7 @@ test('a browser in use is not closed however long a call takes', async () => {
   } finally { await client.close(); }
 });
 
-for (const backend of ['cdp-pipe', 'bidi', 'webkit']) {
+for (const backend of ['cdp-pipe', 'juggler', 'bidi', 'webkit']) {
   test(`${backend}: connect opens a session at a size, and page resizes it`, async () => {
     const client = await McpClient.launch(backend);
     try {

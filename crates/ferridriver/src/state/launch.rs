@@ -769,7 +769,7 @@ pub(super) type LaunchedProxies = Arc<std::sync::Mutex<rustc_hash::FxHashMap<Str
 pub(super) struct LaunchedProxy {
   pub(super) proxy: crate::options::ProxyConfig,
   /// Held, never read: the relay serves the browser until dropped.
-  _relay: Option<Arc<crate::socks_relay::SocksRelay>>,
+  _relay: Option<Arc<crate::proxy_relay::ProxyRelay>>,
 }
 
 #[derive(Default)]
@@ -1047,8 +1047,6 @@ impl LaunchSpec {
     if let Some(rt) = runtime {
       args.extend(rt.args.iter().cloned());
     }
-    self.apply_window_size_flags(&mode, browser_kind, selection.backend, &mut args);
-
     let channel_override = runtime.and_then(|r| r.channel.clone()).or_else(|| {
       (!runtime_switched_from_overrides)
         .then(|| overrides.channel.clone())
@@ -1058,20 +1056,20 @@ impl LaunchSpec {
       .clone()
       .or_else(|| (!switched_from_base).then(|| self.base_channel.clone()).flatten());
 
-    if browser_kind == crate::options::BrowserKind::Chromium
-      && matches!(mode, ConnectMode::Launch)
-      && let Some(channel) = effective_channel
-        .as_deref()
-        .filter(|channel| !is_chromium_channel(channel))
-    {
-      return Err(FerriError::invalid_argument(
-        "channel",
-        format!("Unsupported chromium channel \"{channel}\""),
-      ));
+    let selection = if matches!(mode, ConnectMode::Launch) {
+      selection.for_channel(effective_channel.as_deref())
+    } else {
+      selection.without_juggler()
+    };
+    self.apply_window_size_flags(&mode, browser_kind, selection.backend, &mut args);
+
+    if browser_kind == crate::options::BrowserKind::Chromium && matches!(mode, ConnectMode::Launch) {
+      check_chromium_channel(effective_channel.as_deref())?;
     }
 
     let chromium_path = self.resolve_executable_path(
       browser_kind,
+      selection.backend,
       headless,
       switched_from_base,
       runtime_switched_from_overrides,
@@ -1208,6 +1206,7 @@ impl LaunchSpec {
   fn resolve_executable_path(
     &self,
     browser_kind: crate::options::BrowserKind,
+    backend_kind: BackendKind,
     headless: bool,
     switched_from_base: bool,
     runtime_switched_from_overrides: bool,
@@ -1229,11 +1228,14 @@ impl LaunchSpec {
           && let Some(ref explicit) = self.explicit_executable_path
         {
           explicit.clone()
-        } else if !switched_from_base && headless == self.headless && effective_channel == self.base_channel.as_deref()
+        } else if !switched_from_base
+          && backend_kind == self.backend_kind
+          && headless == self.headless
+          && effective_channel == self.base_channel.as_deref()
         {
           self.chromium_path.clone()
         } else {
-          browser_executable(browser_kind, headless, effective_channel)
+          browser_executable(browser_kind, backend_kind, headless, effective_channel)
         }
       })
   }
@@ -1280,7 +1282,7 @@ impl LaunchSpec {
     &self,
     instance: &str,
     proxy: Option<&crate::options::ProxyConfig>,
-    relay: Option<Arc<crate::socks_relay::SocksRelay>>,
+    relay: Option<Arc<crate::proxy_relay::ProxyRelay>>,
   ) {
     let mut launched = self
       .launched_proxies
@@ -1298,17 +1300,17 @@ impl LaunchSpec {
     };
   }
 
-  /// Point `eff` at a loopback relay when its proxy is an authenticated
-  /// SOCKS5 one, which no browser can log in to. The relay has to outlive
+  /// Point `eff` at a loopback relay when its proxy is one the browser
+  /// cannot log in to. The relay has to outlive
   /// the launch, so it is handed back to be kept with the instance.
   pub(super) async fn relay_launch_proxy(
     &self,
     eff: &mut EffectiveLaunch,
-  ) -> Result<Option<Arc<crate::socks_relay::SocksRelay>>> {
-    let Some(proxy) = eff.proxy.as_ref().filter(|proxy| proxy.is_authenticated_socks()) else {
+  ) -> Result<Option<Arc<crate::proxy_relay::ProxyRelay>>> {
+    let Some(proxy) = eff.proxy.as_ref().filter(|proxy| proxy.needs_relay(eff.backend_kind)) else {
       return Ok(None);
     };
-    let relay = crate::socks_relay::SocksRelay::start(proxy).await?;
+    let relay = crate::proxy_relay::ProxyRelay::start(proxy).await?;
     eff.proxy = Some(relay.browser_proxy(proxy));
     Ok(Some(relay))
   }
@@ -1317,100 +1319,103 @@ impl LaunchSpec {
     if let Some(browser) = Box::pin(launch_with_own_launcher(eff)).await? {
       return Ok(browser);
     }
-    // `launch({ proxy })` is a per-process setting on every engine that has
-    // one, so it is lowered here rather than at context creation: a context
-    // that names no proxy of its own inherits it.
-    let proxy_flags = eff
+    match eff.backend_kind {
+      BackendKind::WebDriver => Err(FerriError::unsupported(
+        "Local Classic WebDriver launching currently requires Safari; use a WebDriver endpoint for other installed drivers",
+      )),
+      BackendKind::CdpPipe | BackendKind::CdpWs => Box::pin(launch_chromium(eff)).await,
+      BackendKind::WebKit => Box::pin(launch_webkit(eff)).await,
+      BackendKind::Juggler => Box::pin(launch_playwright_firefox(eff)).await,
+      BackendKind::Bidi => Box::pin(launch_stock_firefox(eff)).await,
+    }
+  }
+}
+
+async fn launch_chromium(eff: &EffectiveLaunch) -> Result<AnyBrowser> {
+  use crate::backend::cdp::CdpBrowser;
+  let mut args = eff.args.clone();
+  // A setting of the process on every engine that has one, so it is lowered
+  // here rather than at context creation: a context that names no proxy of
+  // its own inherits it.
+  args.extend(
+    eff
       .proxy
       .as_ref()
-      .map_or_default(|proxy| proxy.launch_flags(eff.backend_kind));
+      .map_or_default(|proxy| proxy.launch_flags(eff.backend_kind)),
+  );
+  let flags = chrome_flags_with(
+    eff.headless,
+    &args,
+    eff.ignore_default_args.as_ref(),
+    eff.chromium_sandbox == Some(true),
+  );
+  let (path, env) = (&eff.chromium_path, &eff.env);
+  let profile = eff.user_data_dir.as_deref().map(std::path::Path::new);
+  let browser = match (eff.backend_kind, profile) {
+    (BackendKind::CdpWs, Some(dir)) => Box::pin(CdpBrowser::launch_ws_with_flags_in_dir(path, &flags, dir, env)).await,
+    (BackendKind::CdpWs, None) => Box::pin(CdpBrowser::launch_ws_with_flags(path, &flags, env)).await,
+    (_, Some(dir)) => Box::pin(CdpBrowser::launch_pipe_with_flags_in_dir(path, &flags, dir, env)).await,
+    (_, None) => Box::pin(CdpBrowser::launch_pipe_with_flags(path, &flags, env)).await,
+  };
+  Ok(AnyBrowser::Cdp(browser?))
+}
 
-    Ok(match eff.backend_kind {
-      BackendKind::WebDriver => {
-        return Err(FerriError::unsupported(
-          "Local Classic WebDriver launching currently requires Safari; use a WebDriver endpoint for other installed drivers",
-        ));
-      },
-      BackendKind::CdpPipe => {
-        use crate::backend::cdp::CdpBrowser;
-        let mut args = eff.args.clone();
-        args.extend(proxy_flags);
-        let flags = chrome_flags_with(
-          eff.headless,
-          &args,
-          eff.ignore_default_args.as_ref(),
-          eff.chromium_sandbox == Some(true),
-        );
-        let browser = match &eff.user_data_dir {
-          Some(dir) => {
-            CdpBrowser::launch_pipe_with_flags_in_dir(&eff.chromium_path, &flags, std::path::Path::new(dir), &eff.env)
-              .await?
-          },
-          None => CdpBrowser::launch_pipe_with_flags(&eff.chromium_path, &flags, &eff.env).await?,
-        };
-        AnyBrowser::Cdp(browser)
-      },
-      BackendKind::CdpWs => {
-        use crate::backend::cdp::CdpBrowser;
-        let mut args = eff.args.clone();
-        args.extend(proxy_flags);
-        let flags = chrome_flags_with(
-          eff.headless,
-          &args,
-          eff.ignore_default_args.as_ref(),
-          eff.chromium_sandbox == Some(true),
-        );
-        let browser = match &eff.user_data_dir {
-          Some(dir) => {
-            Box::pin(CdpBrowser::launch_ws_with_flags_in_dir(
-              &eff.chromium_path,
-              &flags,
-              std::path::Path::new(dir),
-              &eff.env,
-            ))
-            .await?
-          },
-          None => CdpBrowser::launch_ws_with_flags(&eff.chromium_path, &flags, &eff.env).await?,
-        };
-        AnyBrowser::Cdp(browser)
-      },
-      BackendKind::WebKit => {
-        use crate::backend::webkit::{LaunchConfig, WebKitBrowser};
-        eff.reject_ignore_default_args("webkit")?;
-        let config = LaunchConfig {
-          executable_path: (!eff.chromium_path.is_empty()).then(|| std::path::PathBuf::from(&eff.chromium_path)),
-          headless: eff.headless,
-          env: eff.env.clone(),
-          user_data_dir: eff.user_data_dir.as_ref().map(std::path::PathBuf::from),
-          extra_args: eff.args.clone(),
-          proxy_server: eff.proxy.as_ref().map(crate::options::ProxyConfig::server_origin),
-          proxy_bypass_list: eff.proxy.as_ref().and_then(crate::options::ProxyConfig::bypass_list),
-        };
-        AnyBrowser::WebKit(Box::pin(WebKitBrowser::launch(&config)).await?)
-      },
-      BackendKind::Bidi => {
-        use crate::backend::bidi::BidiBrowser;
-        eff.reject_ignore_default_args("bidi")?;
-        let mut flags = eff.args.clone();
-        if eff.headless {
-          flags.push("--headless".into());
-        }
-        // Firefox takes no proxy switch: the proxy is a session capability,
-        // so it goes into `session.new` rather than onto the command line.
-        AnyBrowser::Bidi(
-          Box::pin(BidiBrowser::launch_with_flags(
-            &eff.chromium_path,
-            &flags,
-            &eff.env,
-            eff.user_data_dir.as_deref().map(std::path::Path::new),
-            eff.proxy.as_ref(),
-            eff.firefox_user_prefs.as_ref(),
-          ))
-          .await?,
-        )
-      },
-    })
+/// The executable that was asked for, if one was.
+fn named_executable(eff: &EffectiveLaunch) -> Option<std::path::PathBuf> {
+  (!eff.chromium_path.is_empty()).then(|| std::path::PathBuf::from(&eff.chromium_path))
+}
+
+async fn launch_webkit(eff: &EffectiveLaunch) -> Result<AnyBrowser> {
+  use crate::backend::webkit::{LaunchConfig, WebKitBrowser};
+  eff.reject_ignore_default_args("webkit")?;
+  let config = LaunchConfig {
+    executable_path: named_executable(eff),
+    headless: eff.headless,
+    env: eff.env.clone(),
+    user_data_dir: eff.user_data_dir.as_ref().map(std::path::PathBuf::from),
+    extra_args: eff.args.clone(),
+    proxy_server: eff.proxy.as_ref().map(crate::options::ProxyConfig::server_origin),
+    proxy_bypass_list: eff.proxy.as_ref().and_then(crate::options::ProxyConfig::bypass_list),
+  };
+  Ok(AnyBrowser::WebKit(WebKitBrowser::launch(&config).await?))
+}
+
+async fn launch_playwright_firefox(eff: &EffectiveLaunch) -> Result<AnyBrowser> {
+  use crate::backend::juggler::{JugglerBrowser, launcher::LaunchConfig};
+  eff.reject_ignore_default_args("juggler")?;
+  let config = LaunchConfig {
+    executable_path: named_executable(eff),
+    headless: eff.headless,
+    args: eff.args.clone(),
+    env: eff.env.clone(),
+    user_data_dir: eff.user_data_dir.as_ref().map(std::path::PathBuf::from),
+    firefox_user_prefs: eff.firefox_user_prefs.clone().unwrap_or_default(),
+    timeout_ms: eff.launch_timeout,
+  };
+  Ok(AnyBrowser::Juggler(
+    JugglerBrowser::launch(&config, eff.proxy.as_ref()).await?,
+  ))
+}
+
+async fn launch_stock_firefox(eff: &EffectiveLaunch) -> Result<AnyBrowser> {
+  use crate::backend::bidi::BidiBrowser;
+  eff.reject_ignore_default_args("bidi")?;
+  let mut flags = eff.args.clone();
+  if eff.headless {
+    flags.push("--headless".into());
   }
+  // Firefox takes no proxy switch: the proxy is a session capability,
+  // so it goes into `session.new` rather than onto the command line.
+  let browser = BidiBrowser::launch_with_flags(
+    &eff.chromium_path,
+    &flags,
+    &eff.env,
+    eff.user_data_dir.as_deref().map(std::path::Path::new),
+    eff.proxy.as_ref(),
+    eff.firefox_user_prefs.as_ref(),
+  )
+  .await?;
+  Ok(AnyBrowser::Bidi(browser))
 }
 
 /// Launch a product that has a launcher of its own rather than the
@@ -1519,11 +1524,34 @@ pub(super) async fn launch_lightpanda(eff: &EffectiveLaunch) -> Result<AnyBrowse
   Ok(AnyBrowser::Cdp(browser))
 }
 
-pub(super) fn browser_executable(kind: crate::options::BrowserKind, headless: bool, channel: Option<&str>) -> String {
+fn check_chromium_channel(channel: Option<&str>) -> Result<()> {
+  match channel.filter(|channel| !is_chromium_channel(channel)) {
+    Some(channel) => Err(FerriError::invalid_argument(
+      "channel",
+      format!("Unsupported chromium channel \"{channel}\""),
+    )),
+    None => Ok(()),
+  }
+}
+
+/// The executable `backend` drives `kind` with, or nothing when its own
+/// launcher finds it: Playwright's Firefox is another build than the stock
+/// one.
+pub(super) fn browser_executable(
+  kind: crate::options::BrowserKind,
+  backend: BackendKind,
+  headless: bool,
+  channel: Option<&str>,
+) -> String {
+  if backend == BackendKind::Juggler {
+    return String::new();
+  }
   match kind {
     crate::options::BrowserKind::Chromium => resolve_chromium_for_channel(headless, channel),
-    crate::options::BrowserKind::Firefox => std::env::var("FIREFOX_PATH")
-      .ok()
+    crate::options::BrowserKind::Firefox => channel
+      .and_then(super::discover::firefox_channel_path)
+      .map(str::to_owned)
+      .or_else(|| std::env::var("FIREFOX_PATH").ok())
       .or_else(|| detect_firefox().ok())
       .unwrap_or_else(|| "firefox".to_owned()),
     crate::options::BrowserKind::Safari => "/usr/bin/safaridriver".to_owned(),

@@ -590,7 +590,8 @@ for the wire format.
 | Browser           | Backends (default first)              | Platforms             | Install                          |
 |-------------------|---------------------------------------|-----------------------|----------------------------------|
 | Chromium / Chrome | `cdp-pipe`, `cdp-raw`, `bidi`, `webdriver` | Linux, macOS, Windows | `ferridriver install chromium`   |
-| Firefox           | `bidi`, `webdriver`                   | Linux, macOS, Windows | `ferridriver install firefox`    |
+| Firefox (Playwright's build) | `juggler`                  | Linux, macOS, Windows | `ferridriver install firefox`    |
+| Firefox (Mozilla's) | `bidi`, `webdriver`                 | Linux, macOS, Windows | `ferridriver install moz-firefox` |
 | Playwright WebKit | `webkit`                              | Linux, macOS, Windows | `ferridriver install webkit`     |
 | Safari            | `webdriver`, `bidi`                   | macOS                 | ships with macOS (`safaridriver`) |
 | Ladybird          | `bidi`, `webdriver`                   | Linux, macOS          | `ferridriver install ladybird`   |
@@ -609,10 +610,13 @@ there and each test reuses the default context.
 | `cdp-pipe`  | CDP over pipes (fd 3/4)                        | Chromium                              |
 | `cdp-raw`   | CDP over WebSocket (can attach via `connect`)  | Chromium, Lightpanda                  |
 | `webkit`    | Playwright's WebKit Inspector protocol over `pw_run.sh` | Playwright WebKit            |
+| `juggler`   | Juggler over pipes (fd 3/4)                    | Playwright's Firefox                  |
 | `bidi`      | WebDriver BiDi over WebSocket                  | Firefox, Chromium, Safari, Ladybird   |
 | `webdriver` | Classic WebDriver over HTTP                    | Chromium, Firefox, Safari, Ladybird   |
 
-ferridriver launches Firefox, Safari and Ladybird over `bidi`, and Safari and
+`firefox` is Playwright's build over `juggler`; the channel `moz-firefox` is
+Mozilla's over `bidi`, the split Playwright makes. ferridriver also launches
+Safari and Ladybird over `bidi`, and Safari and
 Ladybird over `webdriver`. Every other pairing connects to a WebDriver server
 you run (`chromedriver`, `geckodriver`, a Selenium grid, Appium).
 
@@ -664,12 +668,13 @@ bun test
   `rust-toolchain.toml`; `rust-version` (MSRV) is 1.97.
 - Chrome or Chromium (`ferridriver install chromium`, or set
   `CHROMIUM_PATH` to use an existing install).
-- Firefox for the `bidi` backend (`ferridriver install firefox`, or set
-  `FIREFOX_PATH`).
+- Playwright's Firefox for the `juggler` backend (`ferridriver install
+  firefox`, or set `FERRIDRIVER_FIREFOX`), and Mozilla's for the `bidi`
+  backend (`ferridriver install moz-firefox`, or set `FIREFOX_PATH`).
 - Playwright WebKit binary for the `webkit` backend (`ferridriver install
   webkit`, or set `FERRIDRIVER_WEBKIT`).
-- Without an explicit path, a launch takes the newest build in ferridriver's
-  own cache (`FERRIDRIVER_BROWSERS_PATH`), then the newest in Playwright's
+- Without an explicit path, a launch takes the newest build (of Playwright's
+  Firefox, the one build it speaks to) in ferridriver's own cache (`FERRIDRIVER_BROWSERS_PATH`), then the newest in Playwright's
   (`PLAYWRIGHT_BROWSERS_PATH`), then a browser installed on the system.
 - ffmpeg for video recording (optional): `ferridriver install ffmpeg`, or an `ffmpeg` on `PATH`.
 - Node.js 16+ or Bun 1.0+ only if you build or consume `@ferridriver/node`.

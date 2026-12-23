@@ -50,7 +50,7 @@ impl BackendKind {
   pub(crate) fn of(page: &AnyPage) -> Self {
     match page {
       AnyPage::Cdp(_) => Self::Chromium,
-      AnyPage::Bidi(_) => Self::Firefox,
+      AnyPage::Juggler(_) | AnyPage::Bidi(_) => Self::Firefox,
       AnyPage::WebKit(_) => Self::WebKit,
       AnyPage::WebDriver(_) => Self::WebDriver,
     }

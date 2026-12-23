@@ -968,7 +968,7 @@ mod runtime_launch_override_tests {
   }
 
   #[tokio::test]
-  async fn switching_chromium_to_firefox_selects_bidi_and_drops_chromium_only_settings() {
+  async fn switching_chromium_to_firefox_selects_juggler_and_drops_chromium_only_settings() {
     let mut state = BrowserState::with_plan(
       ConnectMode::Launch,
       LaunchPlan {
@@ -1003,7 +1003,7 @@ mod runtime_launch_override_tests {
       .await
       .unwrap();
     assert_eq!(eff.browser_kind, BrowserKind::Firefox);
-    assert_eq!(eff.backend_kind, BackendKind::Bidi);
+    assert_eq!(eff.backend_kind, BackendKind::Juggler);
     assert!(
       eff.ignore_default_args.is_none(),
       "Chromium-only ignore_default_args must be dropped when switching to Firefox"

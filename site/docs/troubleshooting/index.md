@@ -86,7 +86,7 @@ Install Firefox into Ferridriver's cache:
 ferridriver install --with-deps firefox
 ```
 
-Or point at an existing local Firefox installation via `--executable-path /usr/bin/firefox` or `[test.browser] executablePath`.
+That is Playwright's build, the one `browser = "firefox"` launches. To use the Firefox installed on the machine instead, set `channel = "moz-firefox"`, or `backend = "bidi"` with an `executablePath`: a stock Firefox does not speak Juggler, and a launch that expects it times out.
 
 ## Tests & assertions
 

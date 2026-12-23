@@ -25,7 +25,7 @@ async function assertRouted(request, baseURL) {
 for (const [backend, browserType] of [
   ['cdp-pipe', () => chromium()],
   ['cdp-raw', () => chromium({ transport: 'ws' })],
-  ['bidi', () => firefox()],
+  ['juggler', () => firefox()],
   ['webkit', () => webkit()],
 ]) {
   test(`${backend}: browser launch routes HTTPS requests through its proxy`, async ({ request }) => {
@@ -68,7 +68,7 @@ test('a standalone script routes through its launch proxy without poisoning its 
 for (const [backend, browserType] of [
   ['cdp-pipe', () => chromium()],
   ['cdp-raw', () => chromium({ transport: 'ws' })],
-  ['bidi', () => firefox()],
+  ['juggler', () => firefox()],
   ['webkit', () => webkit()],
 ]) {
   for (const kind of ['authProxy', 'socksProxy']) {
@@ -101,7 +101,7 @@ for (const [backend, browserType] of [
 for (const [backend, browserType] of [
   ['cdp-pipe', () => chromium()],
   ['cdp-raw', () => chromium({ transport: 'ws' })],
-  ['bidi', () => firefox()],
+  ['juggler', () => firefox()],
   ['webkit', () => webkit()],
 ]) {
   for (const bypass of [undefined, 'elsewhere.example.com', '127.0.0.1']) {

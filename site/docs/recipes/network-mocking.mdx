@@ -311,8 +311,8 @@ test('records HAR on a dedicated context', async ({ browser }) => {
 </Tabs>
 
 :::info Backend support for routing and HAR
-- **`route`, `unroute`, and `routeFromHAR`** work on `cdp` (`transport = "pipe"` or `"ws"`), `webkit`, and `bidi`. Classic `webdriver` does not expose network interception.
-- **`recordHar` recording** works on `cdp`, `webkit`, and `bidi`. Classic `webdriver` does not expose a network event stream.
+- **`route`, `unroute`, and `routeFromHAR`** work on `cdp` (`transport = "pipe"` or `"ws"`), `webkit`, `juggler`, and `bidi`. Classic `webdriver` does not expose network interception.
+- **`recordHar` recording** works on `cdp`, `webkit`, `juggler`, and `bidi`. Classic `webdriver` does not expose a network event stream.
 :::
 
 ## Removing routes

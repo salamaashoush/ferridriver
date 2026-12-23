@@ -1122,6 +1122,7 @@ pub(crate) fn page_state_observer(
     crate::backend::BackendKind::CdpPipe
       | crate::backend::BackendKind::CdpWs
       | crate::backend::BackendKind::WebKit
+      | crate::backend::BackendKind::Juggler
       | crate::backend::BackendKind::Bidi
   );
   move |event| {

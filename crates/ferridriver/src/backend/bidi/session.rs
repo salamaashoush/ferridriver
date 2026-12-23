@@ -452,7 +452,7 @@ impl BidiSession {
     proxy: Option<&crate::options::ProxyConfig>,
     firefox_user_prefs: Option<&rustc_hash::FxHashMap<String, serde_json::Value>>,
   ) -> Result<(Self, crate::backend::process::ChildGroup, LaunchedProfile)> {
-    super::profile::validate_preferences(firefox_user_prefs)?;
+    crate::backend::firefox_profile::validate_preferences(firefox_user_prefs)?;
     // Prefix the throwaway profile dir so test-harness cleanup can
     // `pkill -f` any leaked Firefox processes by their `--profile` arg —
     // mirrors the `ferridriver-pipe-` / `ferridriver-raw-` prefixes
@@ -490,7 +490,7 @@ impl BidiSession {
       );
     }
 
-    let profile_guard = super::profile::ProfileGuard::acquire(&profile_dir.path)?;
+    let profile_guard = crate::backend::firefox_profile::ProfileGuard::acquire(&profile_dir.path)?;
 
     // Pre-create the per-profile downloads dir and pin Firefox to it
     // via `browser.download.dir` + `folderList=2`. Without these prefs
@@ -507,7 +507,7 @@ impl BidiSession {
 
     // Write automation preferences to user.js in the profile directory.
     // Matches Playwright's firefoxPreferences + Puppeteer's essentials.
-    super::profile::write_preferences(
+    crate::backend::firefox_profile::write_preferences(
       &profile_dir.path,
       &firefox_default_prefs(&downloads_dir)?,
       firefox_user_prefs,

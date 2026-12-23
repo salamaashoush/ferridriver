@@ -793,7 +793,7 @@ impl RoutingView<'_> {
       if cfg.connect_options.is_some()
         || ((matches!(
           cfg.backend.or_else(|| cfg.browser.is_none().then_some(self.backend)),
-          Some(BackendKind::WebDriver | BackendKind::Bidi)
+          Some(BackendKind::WebDriver | BackendKind::Bidi | BackendKind::Juggler)
         ) || matches!(
           browser,
           Some(
@@ -817,7 +817,7 @@ impl RoutingView<'_> {
             Some(ferridriver::options::BrowserKind::Chromium) => "chrome",
             None => match cfg.backend.map_or(self.backend, BackendChoice::kind) {
               BackendKind::WebKit => "safari",
-              BackendKind::Bidi => "firefox",
+              BackendKind::Juggler | BackendKind::Bidi => "firefox",
               _ => "chrome",
             },
           })
@@ -841,12 +841,12 @@ impl RoutingView<'_> {
 
     // Discovery answers "is there a browser already running I can attach to",
     // and both answers it knows -- a `DevToolsActivePort` file and a `ws://`
-    // endpoint -- are CDP. A WebKit browser is driven over an inspector pipe
-    // its launcher owns, with no endpoint for anyone else to attach to, so
-    // running the section's discover command for a WebKit instance can only
+    // endpoint -- are CDP. Playwright's WebKit and Firefox are driven over a
+    // pipe their launcher owns, with no endpoint for anyone else to attach
+    // to, so running the section's discover command for one of them can only
     // waste its timeout before every launch.
     let backend = cfg.and_then(|c| c.backend).map_or(self.backend, BackendChoice::kind);
-    if backend == BackendKind::WebKit {
+    if matches!(backend, BackendKind::WebKit | BackendKind::Juggler) {
       return None;
     }
 

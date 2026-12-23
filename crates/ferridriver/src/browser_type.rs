@@ -157,7 +157,7 @@ impl BrowserType {
   pub(crate) fn for_backend(backend: BackendKind) -> Self {
     let kind = match backend {
       BackendKind::CdpPipe | BackendKind::CdpWs => BrowserKind::Chromium,
-      BackendKind::Bidi => BrowserKind::Firefox,
+      BackendKind::Juggler | BackendKind::Bidi => BrowserKind::Firefox,
       BackendKind::WebKit => BrowserKind::WebKit,
       BackendKind::WebDriver => BrowserKind::Safari,
     };
@@ -184,6 +184,9 @@ impl BrowserType {
   #[must_use]
   pub fn executable_path(self) -> Option<std::path::PathBuf> {
     match self.kind {
+      BrowserKind::Firefox if self.backend.is_none_or(|backend| backend == BackendKind::Juggler) => {
+        crate::backend::juggler::launcher::locate_binary().ok()
+      },
       BrowserKind::Firefox => std::env::var("FIREFOX_PATH")
         .ok()
         .map(std::path::PathBuf::from)
@@ -213,8 +216,9 @@ impl BrowserType {
     resources: Option<&crate::BrowserResources>,
   ) -> Result<Browser> {
     let mut plan = LaunchPlan::from_public(self.kind, self.transport, options);
-    plan.backend =
-      crate::options::BrowserSelection::resolve(Some(self.kind), self.backend.or(Some(plan.backend)))?.backend;
+    plan.backend = crate::options::BrowserSelection::resolve(Some(self.kind), self.backend.or(Some(plan.backend)))?
+      .for_channel(plan.channel.as_deref())
+      .backend;
     let state = BrowserState::with_plan(ConnectMode::Launch, plan)
       .start_owned(resources)?
       .await?;
@@ -445,8 +449,9 @@ impl BrowserType {
       plan.maximized_viewport = true;
     }
     plan.apply_ca_certs(&context.ca_certs)?;
-    plan.backend =
-      crate::options::BrowserSelection::resolve(Some(self.kind), self.backend.or(Some(plan.backend)))?.backend;
+    plan.backend = crate::options::BrowserSelection::resolve(Some(self.kind), self.backend.or(Some(plan.backend)))?
+      .for_channel(plan.channel.as_deref())
+      .backend;
     plan.user_data_dir = Some(user_data_dir.to_string_lossy().into_owned());
     let mut state = BrowserState::with_plan(ConnectMode::Launch, plan);
     state.persistent_context = true;

@@ -42,10 +42,7 @@ impl WebKitPage {
   }
 
   async fn inject_engine(&self) -> Result<()> {
-    // The lazy-inject script is an async IIFE returning a promise.
-    // `Runtime.evaluate` has no `awaitPromise`; route the call through
-    // `Runtime.callFunctionOn` (which does) anchored on the global, so
-    // we synchronously block until `window.__fd` is live.
+    // Anchored on the global, which is where the engine puts itself.
     let js = crate::selectors::build_lazy_inject_js();
     let wrapper = format!("function(){{ return ({js}); }}");
     // Boxed: `call_on_global` may call back into this function.
@@ -53,7 +50,6 @@ impl WebKitPage {
       json!({
         "functionDeclaration": wrapper,
         "returnByValue": false,
-        "awaitPromise": true,
       }),
       false,
     ))

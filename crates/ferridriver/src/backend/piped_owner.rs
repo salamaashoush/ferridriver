@@ -1,19 +1,55 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::connection::Connection;
 use crate::backend::{async_tempdir::AsyncTempDir, process::ChildGroup};
 
-pub(crate) struct WebKitOwner {
+/// The connection of a browser driven over a pipe, as far as its end goes.
+pub(crate) trait PipedConnection: Send + Sync + 'static {
+  /// Ask the browser to quit; whether it could be asked.
+  fn request_close(&self) -> bool;
+  fn start_close(&self);
+  fn close(&self) -> impl Future<Output = crate::Result<()>> + Send;
+}
+
+impl PipedConnection for super::webkit::Connection {
+  fn request_close(&self) -> bool {
+    self.request_browser_close().is_ok()
+  }
+
+  fn start_close(&self) {
+    Self::start_close(self);
+  }
+
+  fn close(&self) -> impl Future<Output = crate::Result<()>> + Send {
+    Self::close(self)
+  }
+}
+
+impl PipedConnection for super::juggler::Connection {
+  fn request_close(&self) -> bool {
+    Self::request_close(self).is_ok()
+  }
+
+  fn start_close(&self) {
+    Self::start_close(self);
+  }
+
+  fn close(&self) -> impl Future<Output = crate::Result<()>> + Send {
+    Self::close(self)
+  }
+}
+
+/// A browser's process, its pipe, and the folder that goes when it does.
+pub(crate) struct PipedOwner<C: PipedConnection> {
   child: Arc<tokio::sync::Mutex<Option<ChildGroup>>>,
-  connection: Arc<Mutex<Option<Arc<Connection>>>>,
-  downloads: Arc<AsyncTempDir>,
+  connection: Arc<Mutex<Option<Arc<C>>>>,
+  folder: Arc<AsyncTempDir>,
   closing: AtomicBool,
   observers: std::sync::OnceLock<crate::backend::transport_tasks::TransportTasks>,
   close_mode: Mutex<CloseMode>,
 }
 
-impl ferridriver_driver::allocation_resource::AllocationResource for WebKitOwner {
+impl<C: PipedConnection> ferridriver_driver::allocation_resource::AllocationResource for PipedOwner<C> {
   fn cleanup_complete(&self) -> bool {
     Self::cleanup_complete(self)
   }
@@ -29,12 +65,12 @@ enum CloseMode {
   Forced,
 }
 
-impl WebKitOwner {
-  pub(super) fn new(child: ChildGroup, downloads: tempfile::TempDir) -> Arc<Self> {
+impl<C: PipedConnection> PipedOwner<C> {
+  pub(crate) fn new(child: ChildGroup, folder: tempfile::TempDir) -> Arc<Self> {
     let owner = Arc::new(Self {
       child: Arc::new(tokio::sync::Mutex::new(Some(child))),
       connection: Arc::new(Mutex::new(None)),
-      downloads: Arc::new(AsyncTempDir::new(downloads)),
+      folder: Arc::new(AsyncTempDir::new(folder)),
       closing: AtomicBool::new(false),
       observers: std::sync::OnceLock::new(),
       close_mode: Mutex::new(CloseMode::Open),
@@ -43,14 +79,14 @@ impl WebKitOwner {
     owner
   }
 
-  pub(super) fn install_connection(&self, connection: Arc<Connection>) {
+  pub(crate) fn install_connection(&self, connection: Arc<C>) {
     *self
       .connection
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(connection);
   }
 
-  pub(super) fn is_running(&self) -> bool {
+  pub(crate) fn is_running(&self) -> bool {
     !self.closing.load(Ordering::Acquire)
       && self
         .child
@@ -58,9 +94,9 @@ impl WebKitOwner {
         .map_or(true, |mut child| child.as_mut().is_some_and(ChildGroup::is_running))
   }
 
-  pub(super) fn install_observers(&self, tasks: crate::backend::transport_tasks::TransportTasks) {
+  pub(crate) fn install_observers(&self, tasks: crate::backend::transport_tasks::TransportTasks) {
     if self.observers.set(tasks).is_err() {
-      tracing::error!("WebKit observers were installed more than once");
+      tracing::error!("browser observers were installed more than once");
     }
   }
 
@@ -71,7 +107,7 @@ impl WebKitOwner {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .is_none()
-      && self.downloads.cleanup_complete()
+      && self.folder.cleanup_complete()
   }
 
   pub(crate) async fn close(&self) -> crate::Result<()> {
@@ -81,7 +117,7 @@ impl WebKitOwner {
       Some(tasks) => tasks.close().await,
       None => Ok(()),
     };
-    let resources = cleanup(&self.child, &self.connection, &self.downloads, deadline).await;
+    let resources = cleanup(&self.child, &self.connection, &self.folder, deadline).await;
     observers?;
     resources
   }
@@ -97,7 +133,7 @@ impl WebKitOwner {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
-        .is_some_and(|conn| conn.request_browser_close().is_ok());
+        .is_some_and(|conn| conn.request_close());
       *mode = if requested {
         CloseMode::Requested(tokio::time::Instant::now() + std::time::Duration::from_secs(3))
       } else {
@@ -111,10 +147,10 @@ impl WebKitOwner {
   }
 }
 
-async fn cleanup(
+async fn cleanup<C: PipedConnection>(
   child: &tokio::sync::Mutex<Option<ChildGroup>>,
-  connection: &Mutex<Option<Arc<Connection>>>,
-  downloads: &AsyncTempDir,
+  connection: &Mutex<Option<Arc<C>>>,
+  folder: &AsyncTempDir,
   deadline: Option<tokio::time::Instant>,
 ) -> crate::Result<()> {
   let conn = connection
@@ -153,10 +189,10 @@ async fn cleanup(
   };
   process?;
   transport?;
-  downloads.remove_now().await
+  folder.remove_now().await
 }
 
-impl Drop for WebKitOwner {
+impl<C: PipedConnection> Drop for PipedOwner<C> {
   fn drop(&mut self) {
     if self.cleanup_complete() {
       return;
@@ -171,11 +207,11 @@ impl Drop for WebKitOwner {
     }
     let child = Arc::clone(&self.child);
     let connection = Arc::clone(&self.connection);
-    let downloads = Arc::clone(&self.downloads);
+    let folder = Arc::clone(&self.folder);
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
       runtime.spawn(async move {
-        if let Err(error) = cleanup(&child, &connection, &downloads, None).await {
-          tracing::warn!(%error, "final WebKit resource cleanup failed");
+        if let Err(error) = cleanup(&child, &connection, &folder, None).await {
+          tracing::warn!(%error, "final browser resource cleanup failed");
         }
       });
     }
@@ -185,15 +221,16 @@ impl Drop for WebKitOwner {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::backend::webkit::Connection;
 
-  fn owner() -> (Arc<WebKitOwner>, std::path::PathBuf) {
+  fn owner() -> (Arc<PipedOwner<Connection>>, std::path::PathBuf) {
     let downloads = tempfile::tempdir().unwrap();
     let path = downloads.path().to_owned();
     let child = tokio::process::Command::from(crate::backend::process::test_sleeper(30))
       .kill_on_drop(true)
       .spawn()
       .unwrap();
-    (WebKitOwner::new(ChildGroup::unregistered(child), downloads), path)
+    (PipedOwner::new(ChildGroup::unregistered(child), downloads), path)
   }
 
   #[tokio::test]

@@ -77,7 +77,7 @@ mod removal_tests {
 
     // What a launch would pick over the installed one stays.
     let none = installer
-      .remove_older_versions(CacheFamily::Firefox, "157.0.1")
+      .remove_older_versions(CacheFamily::MozFirefox, "157.0.1")
       .await
       .expect("remove");
     assert_eq!(none, Vec::new());
@@ -121,7 +121,7 @@ mod removal_tests {
     std::os::unix::fs::symlink(elsewhere.path(), root.path().join("firefox-100.0")).expect("link");
     let installer = BrowserInstaller::with_cache_dir(root.path().to_path_buf());
     let removed = installer
-      .remove_older_versions(CacheFamily::Firefox, "157.0.1")
+      .remove_older_versions(CacheFamily::MozFirefox, "157.0.1")
       .await
       .expect("remove");
     assert_eq!(removed, Vec::new());
@@ -229,9 +229,7 @@ mod extraction_tests {
 
 #[cfg(test)]
 mod webkit_platform_tests {
-  use super::{
-    NpmRelease, PwBrowsersJson, browser_revision, mac_host_platform, released_browsers_json_url, webkit_archive,
-  };
+  use super::{PwBrowsersJson, browser_revision, browser_version, mac_host_platform, webkit_archive};
 
   #[test]
   fn darwin_releases_map_to_mac_platforms() {
@@ -258,18 +256,11 @@ mod webkit_platform_tests {
   }
 
   #[test]
-  fn browser_builds_come_from_the_latest_release_tag_not_main() {
-    let release: NpmRelease = serde_json::from_str(r#"{"name":"playwright-core","version":"1.65.0"}"#).unwrap();
-    assert_eq!(
-      released_browsers_json_url(&release).unwrap(),
-      "https://raw.githubusercontent.com/microsoft/playwright/v1.65.0/packages/playwright-core/browsers.json"
-    );
-    for unreleased in ["1.66.0-alpha-2026-11-06", "1.65.0-beta-1793921730000", "main", ""] {
-      let release = NpmRelease {
-        version: unreleased.to_string(),
-      };
-      assert!(released_browsers_json_url(&release).is_err(), "{unreleased}");
-    }
+  fn chromium_is_the_version_playwright_is_on() {
+    let json = r#"{"browsers":[{"name":"chromium","revision":"1260","browserVersion":"161.0.8219.4"},{"name":"ffmpeg","revision":"1013"}]}"#;
+    let parse = || serde_json::from_str::<PwBrowsersJson>(json).unwrap();
+    assert_eq!(browser_version(parse(), "chromium").unwrap(), "161.0.8219.4");
+    assert!(browser_version(parse(), "ffmpeg").is_err());
   }
 
   #[test]
@@ -318,7 +309,7 @@ mod webkit_revision_tests {
 
   use super::playwright_cache::{CachedBrowser, INSTALLATION_COMPLETE, newest_build_in};
   use super::{
-    BrowserInstaller, DOWNLOAD_RETRIES, InstallProgress, WEBKIT_EXECUTABLE, webkit_archive, webkit_platform_for_host,
+    BrowserInstaller, DOWNLOAD_RETRIES, InstallProgress, WEBKIT_EXECUTABLE, playwright_host_platform, webkit_archive,
   };
 
   /// A host that serves `builds` by path and records every path asked for.
@@ -375,7 +366,7 @@ mod webkit_revision_tests {
   }
 
   fn archive_path(revision: &str) -> String {
-    let platform = webkit_platform_for_host().expect("platform");
+    let platform = playwright_host_platform().expect("platform");
     let archive = webkit_archive(&platform).expect("archive");
     format!("/builds/webkit/{revision}/{archive}")
   }

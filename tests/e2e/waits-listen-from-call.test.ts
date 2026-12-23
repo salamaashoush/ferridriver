@@ -6,6 +6,7 @@
 import { test, describe, expect } from '@ferridriver/test';
 import type { ConsoleMessage, Dialog, Download, Page, Request, Response, WebSocket } from '@ferridriver/test';
 import { fxWsUrl } from './helpers/server';
+import { overBidi } from './helpers/projects';
 
 function busy(ms: number): void {
   const until = Date.now() + ms;
@@ -139,7 +140,7 @@ describe('waits listen from the call', () => {
   test('webSocket.waitForEvent', async ({ page, baseURL, browserName }) => {
     // WebDriver BiDi reports no WebSocket traffic; Playwright's BiDi
     // backend has no WebSocket events either.
-    test.skip(browserName === 'firefox', 'WebDriver BiDi has no WebSocket events');
+    test.skip(overBidi(), 'WebDriver BiDi has no WebSocket events');
     await page.goto('/fx/landed');
     const opened = page.waitForEvent('websocket');
     await page.evaluate((url: string) => {
