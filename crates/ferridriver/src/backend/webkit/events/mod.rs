@@ -185,6 +185,7 @@ pub fn attach_listeners(
     }
   });
   let ctx = TargetListenerCtx {
+    last_logged: dispatch::LastLogged::default(),
     binding_tx,
     target_swap: page.target_swap(),
     emitter,
@@ -452,6 +453,7 @@ struct TargetListenerCtx {
   /// [`super::page::WebKitPage::attach_listeners`]; the listener
   /// reads the current pointer on each event so post-attach calls land
   /// in the caller's logs.
+  last_logged: dispatch::LastLogged,
   console_log: Arc<arc_swap::ArcSwap<RwLock<Vec<ConsoleMessage>>>>,
   network_log: Arc<arc_swap::ArcSwap<RwLock<Vec<NetworkRequest>>>>,
   lifecycle: Arc<super::page::LifecycleSignals>,
@@ -621,9 +623,12 @@ fn is_main_frame_event(ctx: &TargetListenerCtx, params: &Value) -> bool {
   }
 }
 
-async fn log_console(ctx: &TargetListenerCtx, params: &Value, worker: Option<crate::worker::Worker>) {
+async fn log_console(ctx: &TargetListenerCtx, method: &str, params: &Value, worker: Option<crate::worker::Worker>) {
   let log = arc_swap::Guard::into_inner(ctx.console_log.load());
-  dispatch_console(params, &log, &ctx.emitter, &ctx.page_backref, worker).await;
+  let from = worker.as_ref().map(crate::worker::Worker::id);
+  for message in ctx.last_logged.messages(from, method, params) {
+    dispatch_console(&message, &log, &ctx.emitter, &ctx.page_backref, worker.clone()).await;
+  }
 }
 
 async fn dispatch_target_event(ctx: &TargetListenerCtx, env: super::protocol::Envelope) {
@@ -631,7 +636,9 @@ async fn dispatch_target_event(ctx: &TargetListenerCtx, env: super::protocol::En
     Some("Runtime.bindingCalled") => {
       handle_binding_called(ctx, &env.params).await;
     },
-    Some("Console.messageAdded") => log_console(ctx, &env.params, None).await,
+    Some(method @ ("Console.messageAdded" | "Console.messageRepeatCountUpdated")) => {
+      log_console(ctx, method, &env.params, None).await;
+    },
     Some("Network.requestWillBeSent") => {
       bind_document_request(ctx, &env.params);
       let log = arc_swap::Guard::into_inner(ctx.network_log.load());
@@ -709,8 +716,8 @@ async fn dispatch_target_event(ctx: &TargetListenerCtx, env: super::protocol::En
     },
     Some("Worker.workerCreated") => super::worker::created(&env.params, &ctx.target(), &ctx.workers, &ctx.emitter),
     Some("Worker.dispatchMessageFromWorker") => {
-      if let Some((worker, params)) = super::worker::dispatched(&env.params, &ctx.workers) {
-        log_console(ctx, &params, Some(worker)).await;
+      if let Some(said) = super::worker::dispatched(&env.params, &ctx.workers) {
+        log_console(ctx, &said.method, &said.params, Some(said.worker)).await;
       }
     },
     Some("Worker.workerTerminated") => {

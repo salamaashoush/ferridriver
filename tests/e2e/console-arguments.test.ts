@@ -25,6 +25,31 @@ test('big integers and sets say what they are', async ({ page }) => {
   expect((await logged(page, () => console.log(5n, new Set([1, 2])))).text()).toMatch(/^5n Set/);
 });
 
+test('the same message again is heard again', async ({ page }) => {
+  const heard: string[] = [];
+  page.on('console', message => heard.push(message.text()));
+  await page.evaluate(() => { for (let i = 0; i < 4; i++) console.log('same'); });
+  await page.evaluate(() => console.log('same'));
+  await page.evaluate(() => console.log('other'));
+  await expect.poll(() => heard).toEqual(['same', 'same', 'same', 'same', 'same', 'other']);
+});
+
+test('a message has its type, its place counted from zero, and its time', async ({ page }) => {
+  const before = Date.now();
+  const messages: any[] = [];
+  page.on('console', message => messages.push(message));
+  // Navigated to: Firefox counts one line more in a script that
+  // `setContent` writes into the page.
+  const html = '<script>\nconsole.log("a");\nconsole.table([1]);\n  console.error("b");\n</script>';
+  await page.goto(`data:text/html,${encodeURIComponent(html)}`);
+  await expect.poll(() => messages.map(message => message.type())).toEqual(['log', 'table', 'error']);
+  expect(messages.map(message => message.location().lineNumber)).toEqual([1, 2, 3]);
+  for (const message of messages) {
+    expect(message.timestamp()).toBeGreaterThan(before - 5000);
+    expect(message.timestamp()).toBeLessThan(Date.now() + 5000);
+  }
+});
+
 const start = (page: any, script: string) =>
   page.evaluate((source: string) => {
     (window as any).worker = new Worker(URL.createObjectURL(new Blob([source], { type: 'application/javascript' })));

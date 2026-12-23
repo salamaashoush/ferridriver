@@ -281,10 +281,16 @@ pub(crate) fn created(params: &Value, session: &Session, workers: &Workers, emit
   });
 }
 
+/// An event of a worker's own console.
+pub(crate) struct WorkerSaid {
+  pub(crate) worker: crate::worker::Worker,
+  pub(crate) method: String,
+  pub(crate) params: Value,
+}
+
 /// `Worker.dispatchMessageFromWorker`: a reply to one of our commands, or
-/// an event of the worker's own. A console message is answered, with the
-/// worker that logged it.
-pub(crate) fn dispatched(params: &Value, workers: &Workers) -> Option<(crate::worker::Worker, Value)> {
+/// an event of the worker's own, of which those of its console are answered.
+pub(crate) fn dispatched(params: &Value, workers: &Workers) -> Option<WorkerSaid> {
   let worker_id = params.get("workerId").and_then(Value::as_str)?;
   let message: Value = serde_json::from_str(params.get("message").and_then(Value::as_str)?).ok()?;
   let (worker, inbox) = workers
@@ -292,8 +298,13 @@ pub(crate) fn dispatched(params: &Value, workers: &Workers) -> Option<(crate::wo
     .unwrap_or_else(std::sync::PoisonError::into_inner)
     .get(worker_id)
     .cloned()?;
-  if message.get("method").and_then(Value::as_str) == Some("Console.messageAdded") {
-    return Some((worker, message.get("params").cloned()?));
+  let method = message.get("method").and_then(Value::as_str);
+  if let Some(method) = method.filter(|method| method.starts_with("Console.")) {
+    return Some(WorkerSaid {
+      worker,
+      method: method.to_string(),
+      params: message.get("params").cloned()?,
+    });
   }
   inbox.deliver(&message);
   None

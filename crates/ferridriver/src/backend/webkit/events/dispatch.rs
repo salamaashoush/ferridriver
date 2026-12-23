@@ -266,16 +266,66 @@ pub(super) async fn handle_frame_detached(params: &Value, ctx: &TargetListenerCt
   });
 }
 
+/// What was last logged in a page and in each of its workers. `WebKit`
+/// sends a message that repeats the one before as a count alone.
+#[derive(Default)]
+pub(super) struct LastLogged(std::sync::Mutex<rustc_hash::FxHashMap<Option<String>, (Value, u64)>>);
+
+impl LastLogged {
+  /// The messages an event stands for, of the page or of `worker`.
+  pub(super) fn messages(&self, worker: Option<&str>, method: &str, params: &Value) -> Vec<Value> {
+    let mut last = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let from = worker.map(str::to_string);
+    if method == "Console.messageAdded" {
+      let Some(message) = params.get("message") else {
+        return Vec::new();
+      };
+      last.insert(from, (message.clone(), 1));
+      return vec![message.clone()];
+    }
+    let Some((message, seen)) = last.get_mut(&from) else {
+      return Vec::new();
+    };
+    let count = params.get("count").and_then(Value::as_u64).unwrap_or(*seen);
+    let mut repeated = message.clone();
+    if let (Some(timestamp), Some(repeated)) = (params.get("timestamp"), repeated.as_object_mut()) {
+      repeated.insert("timestamp".to_string(), timestamp.clone());
+    }
+    let missed = count.saturating_sub(std::mem::replace(seen, count));
+    (0..missed).map(|_| repeated.clone()).collect()
+  }
+}
+
+/// A `Console.ConsoleMessage`'s `type`, where `log` leaves it to the level.
+fn console_type(message: &Value) -> &str {
+  let text = |key: &str| message.get(key).and_then(Value::as_str);
+  match text("type") {
+    None | Some("log") => text("level").unwrap_or("log"),
+    Some("timing") => "timeEnd",
+    Some(other) => other,
+  }
+}
+
+/// Where a `Console.ConsoleMessage` was logged. `WebKit` counts from one.
+fn console_location(message: &Value) -> ConsoleMessageLocation {
+  let position = |key: &str| {
+    let from_one = message.get(key).and_then(Value::as_u64).unwrap_or(1).max(1);
+    u32::try_from(from_one - 1).unwrap_or(u32::MAX)
+  };
+  ConsoleMessageLocation {
+    url: message.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
+    line_number: position("line"),
+    column_number: position("column"),
+  }
+}
+
 pub(super) async fn dispatch_console(
-  params: &Value,
+  message: &Value,
   console_log: &Arc<RwLock<Vec<ConsoleMessage>>>,
   emitter: &crate::events::EventEmitter,
   page_backref: &crate::backend::PageBackref,
   worker: Option<crate::worker::Worker>,
 ) {
-  let Some(message) = params.get("message") else {
-    return;
-  };
   let level = message.get("level").and_then(Value::as_str).unwrap_or("log");
   let source = message.get("source").and_then(Value::as_str).unwrap_or("");
   // Per `wkPage.ts::_onConsoleMessage`: a JS-source error fires
@@ -289,30 +339,10 @@ pub(super) async fn dispatch_console(
     };
     let stack = build_stack(&raw, message.get("stackTrace"));
     let err = crate::web_error::ErrorDetails::new(name, msg_body, stack);
-    // `wkPage.ts:549`: location is the message-level `url`/`line`/`column`
-    // (1-based, converted to 0-based via `(v || 1) - 1`), not the stack.
-    let location = crate::console_message::ConsoleMessageLocation {
-      url: message.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
-      line_number: u32::try_from(message.get("line").and_then(Value::as_u64).unwrap_or(1).max(1) - 1)
-        .unwrap_or(u32::MAX),
-      column_number: u32::try_from(message.get("column").and_then(Value::as_u64).unwrap_or(1).max(1) - 1)
-        .unwrap_or(u32::MAX),
-    };
-    crate::backend::shared_page::dispatch_page_error_event(page_backref, emitter, err, location);
+    // The message's own position, not the stack's.
+    crate::backend::shared_page::dispatch_page_error_event(page_backref, emitter, err, console_location(message));
     return;
   }
-  let ty = match level {
-    "error" => "error",
-    "warning" => "warning",
-    "debug" => "debug",
-    "info" => "info",
-    _ => "log",
-  };
-  let location = ConsoleMessageLocation {
-    url: message.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
-    line_number: u32::try_from(message.get("line").and_then(Value::as_u64).unwrap_or(1)).unwrap_or(1),
-    column_number: u32::try_from(message.get("column").and_then(Value::as_u64).unwrap_or(1)).unwrap_or(1),
-  };
   let args: Vec<_> = message
     .get("parameters")
     .and_then(Value::as_array)
@@ -338,15 +368,25 @@ pub(super) async fn dispatch_console(
     emitter,
     worker,
     crate::console_message::ConsoleCall {
-      kind: ty.to_string(),
+      kind: console_type(message).to_string(),
       explicit_text,
       args,
-      location,
+      location: console_location(message),
       stack_trace: Vec::new(),
-      timestamp: 0,
+      timestamp: logged_at(message),
     },
   )
   .await;
+}
+
+/// When a message was logged, in milliseconds since the epoch. `WebKit`
+/// counts in seconds.
+fn logged_at(message: &Value) -> u64 {
+  let seconds = message.get("timestamp").and_then(Value::as_f64).filter(|at| *at > 0.0);
+  let at = seconds
+    .map(std::time::Duration::from_secs_f64)
+    .or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok());
+  at.map_or(0, |at| u64::try_from(at.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// Build a JS-error stack string from PW `WebKit`'s `stackTrace` payload.
