@@ -66,6 +66,11 @@ impl WorkItem {
     assignments.iter().map(|assignment| &assignment.test)
   }
 
+  /// The options its tests need a worker of their own for.
+  pub(crate) fn worker_options(&self) -> Option<serde_json::Value> {
+    self.tests().find_map(TestCase::worker_options)
+  }
+
   pub(crate) fn repeat_each_index(&self) -> u32 {
     match self {
       Self::Single(assignment) => assignment.test.id.repeat_each_index,

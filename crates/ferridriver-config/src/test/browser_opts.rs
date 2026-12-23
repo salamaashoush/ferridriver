@@ -274,6 +274,11 @@ pub struct ContextConfig {
   /// Playwright's `use: { headless }` — optional per-project or suite-level
   /// headless override.
   pub headless: Option<bool>,
+  /// Playwright's `use: { channel }`; wins over `launchOptions.channel`
+  /// and `[test.browser].channel`.
+  pub channel: Option<String>,
+  pub launch_options: Option<LaunchSettings>,
+  pub connect_options: Option<ConnectSettings>,
   /// Playwright spells `baseURL` inside `use`; `[test].baseUrl` is the
   /// older top-level spelling and loses to it.
   pub base_url: Option<String>,
@@ -359,6 +364,12 @@ struct ContextConfigSerde {
   browser_name: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   headless: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  channel: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  launch_options: Option<LaunchSettings>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  connect_options: Option<ConnectSettings>,
   #[serde(rename = "baseURL", alias = "baseUrl")]
   base_url: Option<String>,
   action_timeout: Option<u64>,
@@ -427,6 +438,9 @@ impl From<&ContextConfig> for ContextConfigSerde {
       screen: cfg.screen.clone(),
       browser_name: cfg.browser_name.clone(),
       headless: cfg.headless,
+      channel: cfg.channel.clone(),
+      launch_options: cfg.launch_options.clone(),
+      connect_options: cfg.connect_options.clone(),
       base_url: cfg.base_url.clone(),
       action_timeout: cfg.action_timeout,
       navigation_timeout: cfg.navigation_timeout,
@@ -486,6 +500,9 @@ impl<'de> Deserialize<'de> for ContextConfig {
       screen: raw.screen,
       browser_name: raw.browser_name,
       headless: raw.headless,
+      channel: raw.channel,
+      launch_options: raw.launch_options,
+      connect_options: raw.connect_options,
       base_url: raw.base_url,
       action_timeout: raw.action_timeout,
       navigation_timeout: raw.navigation_timeout,
@@ -530,6 +547,59 @@ impl Serialize for ContextConfig {
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
     ContextConfigSerde::from(self).serialize(serializer)
   }
+}
+
+/// Playwright's `use: { launchOptions }`: how the project's browser is
+/// started. A key it does not have is an error, since the browser would
+/// not be the one asked for.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct LaunchSettings {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub headless: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub executable_path: Option<String>,
+  /// Added to `[test.browser].args`.
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  pub args: Vec<String>,
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  pub extensions: Vec<std::path::PathBuf>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub channel: Option<String>,
+  #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+  pub env: BTreeMap<String, String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub slow_mo: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub timeout: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub downloads_path: Option<std::path::PathBuf>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub ignore_default_args: Option<crate::browser::IgnoreDefaultArgsConfig>,
+  #[serde(rename = "handleSIGHUP", skip_serializing_if = "Option::is_none")]
+  pub handle_sighup: Option<bool>,
+  #[serde(rename = "handleSIGINT", skip_serializing_if = "Option::is_none")]
+  pub handle_sigint: Option<bool>,
+  #[serde(rename = "handleSIGTERM", skip_serializing_if = "Option::is_none")]
+  pub handle_sigterm: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub chromium_sandbox: Option<bool>,
+  #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+  pub firefox_user_prefs: BTreeMap<String, serde_json::Value>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub proxy: Option<ProxyConfig>,
+}
+
+/// Playwright's `use: { connectOptions }`: a running browser to connect
+/// to instead of starting one.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConnectSettings {
+  pub ws_endpoint: String,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub headers: BTreeMap<String, String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub timeout: Option<u64>,
 }
 
 /// `storageState: string | { cookies, origins }`: a file written by
@@ -703,7 +773,7 @@ pub(super) fn one_or_many_reporters<'de, D: serde::Deserializer<'de>>(
   })
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyConfig {
   pub server: String,
@@ -736,6 +806,9 @@ impl Default for ContextConfig {
       screen: None,
       browser_name: None,
       headless: None,
+      channel: None,
+      launch_options: None,
+      connect_options: None,
       default_browser_type: None,
       base_url: None,
       action_timeout: None,
@@ -908,6 +981,37 @@ impl BrowserConfig {
     routing.overrides_for(instance)
   }
 
+  /// What `launch()` is given for this browser: `launchOptions`, with what
+  /// `use` and this section say directly over it.
+  #[must_use]
+  pub fn launch_options(&self) -> ferridriver::options::LaunchOptions {
+    let used = self.use_options.launch_options.clone().unwrap_or_default();
+    let mut prefs = self.firefox_user_prefs.clone();
+    prefs.extend(used.firefox_user_prefs);
+    ferridriver::options::LaunchOptions {
+      headless: Some(self.headless),
+      executable_path: self.executable_path.clone(),
+      args: self.args.iter().cloned().chain(used.args).collect(),
+      extensions: used.extensions,
+      channel: self.channel.clone(),
+      env: (!used.env.is_empty()).then(|| used.env.into_iter().collect()),
+      slow_mo: self.slow_mo,
+      timeout: used.timeout,
+      downloads_path: used.downloads_path,
+      ignore_default_args: used
+        .ignore_default_args
+        .as_ref()
+        .and_then(crate::browser::IgnoreDefaultArgsConfig::lower),
+      handle_sighup: used.handle_sighup,
+      handle_sigint: used.handle_sigint,
+      handle_sigterm: used.handle_sigterm,
+      chromium_sandbox: used.chromium_sandbox,
+      firefox_user_prefs: (!prefs.is_empty()).then(|| prefs.into_iter().collect()),
+      proxy: used.proxy.as_ref().map(ProxyConfig::to_engine),
+      traces_dir: None,
+    }
+  }
+
   /// How to reach the selected instance, when it is already running.
   ///
   /// # Errors
@@ -917,7 +1021,13 @@ impl BrowserConfig {
       return Ok(Some(connect.clone()));
     }
     let Some(instance) = self.instance.as_deref() else {
-      return Ok(None);
+      return Ok(self.use_options.connect_options.as_ref().map(|connect| {
+        ferridriver::state::ConnectMode::ConnectUrlWith {
+          url: connect.ws_endpoint.clone(),
+          headers: (!connect.headers.is_empty()).then(|| connect.headers.clone().into_iter().collect()),
+          timeout: connect.timeout,
+        }
+      }));
     };
     Ok(self.routing()?.resolve_connect(instance))
   }

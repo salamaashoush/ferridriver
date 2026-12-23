@@ -8,7 +8,7 @@ use rustc_hash::FxHashMap as HashMap;
 
 use super::discover::{
   chrome_flags_with, detect_firefox, detect_ladybird, detect_lightpanda, discover_chrome_ws, discover_ws_with_headers,
-  resolve_chromium_for_channel,
+  is_chromium_channel, resolve_chromium_for_channel,
 };
 use super::{
   BrowserInstance, BrowserState, ConnectMode, ContextPages, InstanceInfo, InstanceOverridesFn, InstanceResolverFn,
@@ -1057,6 +1057,18 @@ impl LaunchSpec {
     let effective_channel = channel_override
       .clone()
       .or_else(|| (!switched_from_base).then(|| self.base_channel.clone()).flatten());
+
+    if browser_kind == crate::options::BrowserKind::Chromium
+      && matches!(mode, ConnectMode::Launch)
+      && let Some(channel) = effective_channel
+        .as_deref()
+        .filter(|channel| !is_chromium_channel(channel))
+    {
+      return Err(FerriError::invalid_argument(
+        "channel",
+        format!("Unsupported chromium channel \"{channel}\""),
+      ));
+    }
 
     let chromium_path = self.resolve_executable_path(
       browser_kind,

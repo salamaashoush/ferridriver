@@ -66,6 +66,34 @@ pub struct TestCase {
   pub metadata: Option<serde_json::Value>,
 }
 
+/// The `use` keys that say what a worker and its browser are, as
+/// Playwright's worker-scoped options do.
+const WORKER_OPTIONS: &[&str] = &[
+  "browserName",
+  "channel",
+  "connectOptions",
+  "defaultBrowserType",
+  "headless",
+  "launchOptions",
+  "screenshot",
+  "trace",
+  "video",
+];
+
+impl TestCase {
+  /// What the test's own `use` says about its worker. Tests that differ
+  /// here cannot share one.
+  #[must_use]
+  pub fn worker_options(&self) -> Option<serde_json::Value> {
+    let used = self.use_options.as_ref()?.as_object()?;
+    let options: serde_json::Map<_, _> = WORKER_OPTIONS
+      .iter()
+      .filter_map(|key| Some(((*key).to_string(), used.get(*key)?.clone())))
+      .collect();
+    (!options.is_empty()).then_some(serde_json::Value::Object(options))
+  }
+}
+
 // ── Test Suite ──
 
 /// A group of tests (maps to `test.describe` / `#[cfg(test)] mod`).

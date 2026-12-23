@@ -134,6 +134,9 @@ pub struct Worker {
   /// Run tests annotated with `skip`/`fixme` instead of skipping them
   /// (libtest `--ignored` / `--include-ignored`).
   run_ignored: bool,
+  /// The spec options `config` already carries; an item that asks for
+  /// others is left to another worker.
+  options: Option<serde_json::Value>,
   /// Contexts pre-created for this worker's upcoming tests. Shared by
   /// every test the worker runs; drained when the worker exits.
   pool: Arc<crate::context_pool::ContextPool>,
@@ -152,6 +155,7 @@ impl Worker {
       event_bus,
       live_traces,
       run_ignored: false,
+      options: None,
       pool,
       heal_hook: None,
     }
@@ -162,6 +166,14 @@ impl Worker {
   #[must_use]
   pub fn with_heal_hook(mut self, hook: Option<Arc<dyn ferridriver::heal::HealHook>>) -> Self {
     self.heal_hook = hook;
+    self
+  }
+
+  /// Run the tests whose [`crate::model::TestCase::worker_options`] are
+  /// `options`, which the worker's config was made with.
+  #[must_use]
+  pub fn with_options(mut self, options: Option<serde_json::Value>) -> Self {
+    self.options = options;
     self
   }
 
@@ -346,7 +358,7 @@ impl Worker {
         break;
       }
       let index = item.repeat_each_index();
-      if repetition.is_some_and(|previous| previous != index) {
+      if repetition.is_some_and(|previous| previous != index) || item.worker_options() != self.options {
         pending = Some(item);
         break;
       }

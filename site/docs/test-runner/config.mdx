@@ -278,7 +278,7 @@ Supported recording modes match Playwright:
 - **`trace` and `video` (7 modes):** `off`, `on`, `retain-on-failure`, `on-first-retry` (deprecated aliases `retry-with-trace` / `retry-with-video`), `on-all-retries`, `retain-on-first-failure`, `retain-on-failure-and-retries`.
 - **`screenshot` (4 modes):** `off`, `on`, `only-on-failure`, `on-first-failure`.
 
-Recording and retaining are separate decisions: `retain-on-failure` records every attempt and keeps only failures, whereas `on-first-retry` skips recording on the initial attempt. `actionTimeout` and `navigationTimeout` are test-scoped (settable via `test.use(...)`); `trace`, `video`, and `screenshot` are worker-scoped and come from config or project definitions.
+Recording and retaining are separate decisions: `retain-on-failure` records every attempt and keeps only failures, whereas `on-first-retry` skips recording on the initial attempt. `actionTimeout` and `navigationTimeout` are test-scoped (settable via `test.use(...)`); `trace`, `video`, and `screenshot` are worker-scoped: a spec that sets one runs on a worker of its own.
 
 ### Devices
 
@@ -336,6 +336,29 @@ Important proxy behavior across backends:
 - **SOCKS5 authentication:** Because browsers speak unauthenticated SOCKS5, authenticated `socks5://` proxies are served through a local loopback relay automatically (with proxy-side DNS resolution, like `socks5h`).
 - **Loopback routing:** By default, `localhost`, `127.0.0.1`, and `::1` travel through the proxy (useful for remote tunnels). List them in `bypass` to hit your local loopback directly. On Chromium, listing any loopback entry bypasses all loopback traffic (`<-loopback>`); on Firefox and WebKit, each listed host is bypassed individually.
 - **Firefox credential scope:** Firefox caches proxy credentials browser-wide per proxy address, whereas Chromium and WebKit isolate credentials per context. Firefox also launches with `network.proxy.allow_hijacking_localhost` enabled; override it via `[test.browser.firefoxUserPrefs]` if needed.
+
+### Launching the browser
+
+`channel`, `launchOptions` and `connectOptions` go in `use`, as in Playwright, and a project's own replace the shared ones:
+
+```toml title="ferridriver.toml"
+[test.use]
+channel = "chrome"
+
+[test.use.launchOptions]
+args = ["--force-prefers-reduced-motion"]
+env  = { TZ = "Asia/Tokyo" }
+```
+
+`launchOptions` takes what `chromium.launch()` takes, except `tracesDir`. An option it does not have, or a channel that is not one, fails the run. Its `args` are added to `[test.browser].args`.
+
+A spec may set these too, along with `browserName`, `headless`, `trace`, `video` and `screenshot`. Its tests then run on a worker of their own:
+
+```ts
+test.use({ launchOptions: { args: ['--lang=de'] }, trace: 'on' });
+```
+
+`connectOptions = { wsEndpoint = "ws://...", headers = { ... }, timeout = 30000 }` runs the project on a browser that is already there.
 
 ### Remote browsers & browser launch options
 

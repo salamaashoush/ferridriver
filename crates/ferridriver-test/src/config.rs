@@ -880,9 +880,13 @@ fn apply_browser_overrides(config: &mut TestConfig, overrides: &CliOverrides) {
   }
   if let Some(ref ch) = overrides.channel {
     config.browser.channel = Some(ch.clone());
+    config.browser.use_options.channel = Some(ch.clone());
   }
   if let Some(ref p) = overrides.executable_path {
     config.browser.executable_path = Some(p.clone());
+    if let Some(launch) = &mut config.browser.use_options.launch_options {
+      launch.executable_path = None;
+    }
   }
   if let Some(ref connect) = overrides.connect {
     config.browser.connect = Some(connect.clone());

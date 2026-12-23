@@ -209,7 +209,7 @@ fn hand_pipe_to_child(command: &mut tokio::process::Command, child_fd: std::os::
 #[cfg(unix)]
 fn spawn_with_pipes(
   command: &mut tokio::process::Command,
-  _chromium_path: &str,
+  chromium_path: &str,
 ) -> Result<(tokio::process::Child, PipeReader, PipeWriter)> {
   use std::os::unix::io::AsRawFd;
 
@@ -231,7 +231,7 @@ fn spawn_with_pipes(
 
     let child = command
       .spawn()
-      .map_err(|e| FerriError::Backend(format!("Failed to launch Chrome with --remote-debugging-pipe: {e}")))?;
+      .map_err(|e| FerriError::Backend(format!("Failed to launch {chromium_path}: {e}")))?;
     drop(child_sock);
     Ok::<_, FerriError>((child, parent_sock))
   })?;
@@ -250,7 +250,7 @@ fn spawn_with_pipes(
 #[cfg(windows)]
 fn spawn_with_pipes(
   command: &mut tokio::process::Command,
-  _chromium_path: &str,
+  chromium_path: &str,
 ) -> Result<(tokio::process::Child, PipeReader, PipeWriter)> {
   use crate::backend::windows_spawn::{inheritable, pipe_pair};
   use std::os::windows::io::AsRawHandle as _;
@@ -269,7 +269,7 @@ fn spawn_with_pipes(
     ));
     let child = command
       .spawn()
-      .map_err(|e| FerriError::Backend(format!("Failed to launch Chrome with --remote-debugging-pipe: {e}")))?;
+      .map_err(|e| FerriError::Backend(format!("Failed to launch {chromium_path}: {e}")))?;
     Ok::<_, FerriError>((child, pair))
   })?;
   // Our copies of the child's ends close here, so the reader sees EOF once

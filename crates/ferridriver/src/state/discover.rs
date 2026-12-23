@@ -442,12 +442,24 @@ pub fn resolve_chromium(headless: bool) -> String {
   detect_chromium()
 }
 
+const HEADLESS_SHELL_CHANNELS: &[&str] = &["chromium-headless-shell", "chrome-headless-shell"];
+
+/// Whether `channel` names a Chromium this can find.
+pub(super) fn is_chromium_channel(channel: &str) -> bool {
+  matches!(channel, "chromium" | "chrome-for-testing")
+    || HEADLESS_SHELL_CHANNELS.contains(&channel)
+    || branded_executable(channel).is_some()
+}
+
 /// Like [`resolve_chromium`], honoring Playwright's `channel: "chromium"` (and
 /// `"chrome-for-testing"`) opt-in to full Chromium in headless mode.
 #[must_use]
 pub(super) fn resolve_chromium_for_channel(headless: bool, channel: Option<&str>) -> String {
   if matches!(channel, Some("chromium" | "chrome-for-testing")) {
     return detect_chromium();
+  }
+  if channel.is_some_and(|channel| HEADLESS_SHELL_CHANNELS.contains(&channel)) {
+    return resolve_chromium(true);
   }
   if let Some(path) = channel.and_then(branded_executable) {
     return path;

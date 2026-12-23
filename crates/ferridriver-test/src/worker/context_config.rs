@@ -94,9 +94,6 @@ pub(super) fn apply_spec_emulation(ctx_config: &mut ContextConfig, opts: &serde_
   if let Some(v) = opts.get("deviceScaleFactor").and_then(serde_json::Value::as_f64) {
     ctx_config.device_scale_factor = Some(v);
   }
-  // Test-scoped in Playwright, so a spec may set them; `trace`,
-  // `video` and `screenshot` are WORKER options there and stay
-  // config/project-level here for the same reason.
   if let Some(v) = opts.get("actionTimeout").and_then(serde_json::Value::as_u64) {
     ctx_config.action_timeout = Some(v);
   }

@@ -21,6 +21,7 @@ const PATH_KEYS: &[&str] = &[
   "certPath",
   "keyPath",
   "pfxPath",
+  "downloadsPath",
 ];
 
 /// Keys Playwright spells `string | string[]`, both forms holding paths.
@@ -119,6 +120,13 @@ pub(super) fn anchor_paths(value: &mut Value, dir: &Path) {
           // `file` is too common a leaf name to anchor globally, so the
           // secrets table anchors its own member.
           "secrets" => anchor_member(child, "file", dir),
+          // `extensions` names ferridriver's own packages elsewhere.
+          "launchOptions" => {
+            if let Some(extensions) = child.get_mut("extensions") {
+              anchor_array(extensions, dir);
+            }
+            anchor_paths(child, dir);
+          },
           // `[test.mocks]` / `[[test.projects]]` `mocks` hold `dir` and `files`,
           // which are too generic to anchor globally.
           "mocks" => anchor_mocks(child, dir),

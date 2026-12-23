@@ -587,7 +587,11 @@ pub fn world_data(meta: WorldMeta<'_>) -> TestWorldData {
     .config_snapshot
     .as_ref()
     .map_or(meta.browser_config, |cfg| &cfg.browser);
-  let bag = |key: &str| meta.use_options.get(key);
+  let mut use_options = meta.use_options;
+  if let (Some(bag), Some(channel)) = (use_options.as_object_mut(), &browser.channel) {
+    bag.insert("channel".to_string(), channel.as_str().into());
+  }
+  let bag = |key: &str| use_options.get(key);
   TestWorldData {
     page: None,
     context: None,
@@ -602,7 +606,7 @@ pub fn world_data(meta: WorldMeta<'_>) -> TestWorldData {
       .map(String::from)
       .or_else(|| meta.base_url.map(String::from))
       .or_else(crate::config::run_base_url),
-    use_options: meta.use_options,
+    use_options,
     expect: Arc::clone(&info.expect),
     locks: meta.locks.to_vec(),
     info: TestInfoData {

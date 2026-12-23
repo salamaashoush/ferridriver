@@ -1546,10 +1546,13 @@ impl TestRunner {
       // Longest first, so the run does not end on one long test while the
       // other workers wait. A test that never ran has no length to go by
       // and goes first, in plan order.
+      // Tests that need the same kind of worker stay together, since each
+      // change of kind starts another.
       units.sort_by_cached_key(|unit| {
-        timings
+        let (known, longest) = timings
           .estimate(unit, &project)
-          .map_or((false, std::cmp::Reverse(0)), |ms| (true, std::cmp::Reverse(ms)))
+          .map_or((false, std::cmp::Reverse(0)), |ms| (true, std::cmp::Reverse(ms)));
+        (unit.worker_options().map(|options| options.to_string()), known, longest)
       });
     }
     let slots = self
@@ -1978,6 +1981,20 @@ fn shared_browser_pool(
   (workers_per_browser, handles)
 }
 
+/// The config a worker runs a spec's own worker options with, and the
+/// browser those ask for.
+fn worker_setup(
+  config: &TestConfig,
+  options: &serde_json::Value,
+) -> ferridriver::error::Result<(Arc<TestConfig>, LaunchPlan, ConnectMode)> {
+  let config = config
+    .with_worker_options(options)
+    .map_err(|error| ferridriver::FerriError::invalid_argument("test.use", error.to_string()))?;
+  let plan = build_launch_plan(&config.browser).map_err(ferridriver::FerriError::backend)?;
+  let connection = config.browser.resolve_instance()?.unwrap_or(ConnectMode::Launch);
+  Ok((Arc::new(config), plan, connection))
+}
+
 /// Starts the run's workers. Worker numbers are handed out per RUN, not
 /// per runner: projects execute concurrently, and two workers numbered 0
 /// would share a scratch directory, a `.playwright-artifacts-0` the UI
@@ -2022,8 +2039,8 @@ impl WorkerSpawner {
     let global_pool = Arc::clone(&self.global_pool);
     let shared = self.shared_browser.clone();
     let run_shared_handles = self.run_shared_handles.clone();
-    let plan = self.launch_plan.clone();
-    let connection = self.connection.clone();
+    let run_plan = self.launch_plan.clone();
+    let run_connection = self.connection.clone();
     let stop_flag = self.dispatcher.stop_flag();
     let launch_failed = Arc::clone(&self.launch_failed);
     let slots = Arc::clone(&self.slots);
@@ -2048,13 +2065,23 @@ impl WorkerSpawner {
       let mut pending = None;
       loop {
         let id = worker_ids.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let options = pending.as_ref().and_then(crate::dispatcher::WorkItem::worker_options);
+        let (config, plan, connection) = match &options {
+          None => (Arc::clone(&config), run_plan.clone(), run_connection.clone()),
+          Some(options) => worker_setup(&config, options).map_err(|error| WorkerExitError {
+            worker_info: crate::reporter::api::worker_info(id, lease.index(), &config),
+            error,
+          })?,
+        };
+        let own_browser = connection != run_connection || !same_launch(&plan, &run_plan);
         let worker = Worker::new(id, lease.index(), Arc::clone(&config), event_bus.clone(), live_traces)
+          .with_options(options)
           .with_run_ignored(run_ignored)
           .with_heal_hook(heal_hook.clone());
         let custom_pool = (*global_pool).clone();
-        let browser_handle = if let Some(b) = &shared {
+        let browser_handle = if let Some(b) = shared.as_ref().filter(|_| !own_browser) {
           Arc::new(BrowserHandle::from_shared(Arc::clone(b)))
-        } else if let Some(shared_handle) = &run_shared
+        } else if let Some(shared_handle) = run_shared.as_ref().filter(|_| !own_browser)
           && shared_handle.try_get().is_none_or(|b| b.is_connected())
         {
           Arc::new(shared_handle.borrow_shared_scoped(u64::from(id) + 1))

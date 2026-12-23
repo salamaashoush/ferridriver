@@ -648,9 +648,19 @@ impl TestConfig {
   /// into the top-level field so every consumer keeps asking one place.
   pub fn apply_use_options(&mut self) {
     let used = self.browser.use_options.clone();
-    if let Some(headless) = used.headless {
+    let launch = used.launch_options.unwrap_or_default();
+    if let Some(headless) = used.headless.or(launch.headless) {
       self.browser.headless = headless;
       self.browser.headless_override = Some(headless);
+    }
+    if let Some(channel) = used.channel.or(launch.channel) {
+      self.browser.channel = Some(channel);
+    }
+    if launch.executable_path.is_some() {
+      self.browser.executable_path = launch.executable_path;
+    }
+    if launch.slow_mo.is_some() {
+      self.browser.slow_mo = launch.slow_mo;
     }
     if let Some(ref url) = used.base_url {
       self.base_url = Some(url.clone());
@@ -674,6 +684,22 @@ impl TestConfig {
       None => {},
     }
     self.screenshot_on_failure = self.screenshot.mode != ScreenshotMode::Off;
+  }
+
+  /// This config with a spec's own `use` keys over its own, for the
+  /// options that belong to a worker and its browser.
+  ///
+  /// # Errors
+  ///
+  /// When a value is not one its key takes.
+  pub fn with_worker_options(&self, options: &serde_json::Value) -> Result<Self, serde_json::Error> {
+    let used: ContextConfig = serde::Deserialize::deserialize(options)?;
+    let mut merged = self.clone();
+    merge_context(&mut merged.browser.use_options, &used);
+    merged.browser.apply_use_engine();
+    merged.browser.normalize();
+    merged.apply_use_options();
+    Ok(merged)
   }
 
   /// The run's worker budget: the configured count, else the default.
@@ -804,6 +830,10 @@ fn merge_project_browser(base: &mut BrowserConfig, pb: &BrowserConfig) {
   }
   if let Some(ref ch) = pb.channel {
     base.channel = Some(ch.clone());
+    base.use_options.channel = None;
+    if let Some(launch) = &mut base.use_options.launch_options {
+      launch.channel = None;
+    }
   }
   if let Some(headless) = pb.headless_override {
     base.headless = headless;
@@ -818,6 +848,9 @@ fn merge_project_browser(base: &mut BrowserConfig, pb: &BrowserConfig) {
   }
   if let Some(ref ep) = pb.executable_path {
     base.executable_path = Some(ep.clone());
+    if let Some(launch) = &mut base.use_options.launch_options {
+      launch.executable_path = None;
+    }
   }
   if !pb.args.is_empty() {
     base.args.clone_from(&pb.args);
@@ -828,6 +861,9 @@ fn merge_project_browser(base: &mut BrowserConfig, pb: &BrowserConfig) {
   }
   if let Some(slow_mo) = pb.slow_mo {
     base.slow_mo = Some(slow_mo);
+    if let Some(launch) = &mut base.use_options.launch_options {
+      launch.slow_mo = None;
+    }
   }
   // A project's preferences add to the suite's, and win per name.
   base.firefox_user_prefs.extend(
@@ -858,6 +894,15 @@ fn merge_device_and_runner_keys(base: &mut ContextConfig, overlay: &ContextConfi
   }
   if overlay.headless.is_some() {
     base.headless = overlay.headless;
+  }
+  if overlay.channel.is_some() {
+    base.channel.clone_from(&overlay.channel);
+  }
+  if overlay.launch_options.is_some() {
+    base.launch_options.clone_from(&overlay.launch_options);
+  }
+  if overlay.connect_options.is_some() {
+    base.connect_options.clone_from(&overlay.connect_options);
   }
   if overlay.default_browser_type.is_some() {
     base.default_browser_type.clone_from(&overlay.default_browser_type);

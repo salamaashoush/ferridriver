@@ -32,6 +32,12 @@ pub(super) fn same_launch(a: &LaunchPlan, b: &LaunchPlan) -> bool {
     && a.user_data_dir == b.user_data_dir
     && a.args == b.args
     && a.env == b.env
+    && a.ignore_default_args == b.ignore_default_args
+    && a.chromium_sandbox == b.chromium_sandbox
+    && a.firefox_user_prefs == b.firefox_user_prefs
+    && a.proxy == b.proxy
+    && a.downloads_path == b.downloads_path
+    && a.slow_mo == b.slow_mo
 }
 
 impl TestRunner {
@@ -99,7 +105,8 @@ pub(super) fn build_launch_plan(browser_config: &crate::config::BrowserConfig) -
   .map_err(|error| error.to_string())?;
   let (backend, kind) = (selection.backend, selection.browser);
 
-  let mut args = browser_config.args.clone();
+  let mut plan = LaunchPlan::from_public(kind, None, browser_config.launch_options());
+  let args = &mut plan.args;
   // `use.proxy` is a per-context option, as Playwright's `proxy` fixture
   // is (`build_context_options`), not a launch flag.
   // Ignore HTTPS errors launch arg.
@@ -107,7 +114,7 @@ pub(super) fn build_launch_plan(browser_config: &crate::config::BrowserConfig) -
     args.push("--ignore-certificate-errors".to_string());
   }
   if !browser_config.use_options.ca_certs.is_empty() && kind == ferridriver::options::BrowserKind::Chromium {
-    ferridriver::options::append_chromium_spki_flag(&mut args, &browser_config.use_options.ca_certs)
+    ferridriver::options::append_chromium_spki_flag(args, &browser_config.use_options.ca_certs)
       .map_err(|error| error.to_string())?;
   }
 
@@ -121,39 +128,31 @@ pub(super) fn build_launch_plan(browser_config: &crate::config::BrowserConfig) -
 
   args.extend(overrides.args);
 
-  Ok(LaunchPlan {
-    backend,
-    kind,
-    headless: overrides.headless.unwrap_or(headless),
-    executable_path: overrides
-      .executable_path
-      .or_else(|| browser_config.executable_path.clone()),
-    user_data_dir: overrides.user_data_dir,
-    env: (!overrides.env.is_empty()).then_some(overrides.env),
-    ignore_default_args: overrides.ignore_default_args,
-    slow_mo: browser_config.slow_mo,
-    firefox_user_prefs: (!browser_config.firefox_user_prefs.is_empty()).then(|| {
-      browser_config
-        .firefox_user_prefs
-        .iter()
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
-    }),
-    args,
-    default_viewport: browser_config
-      .viewport
-      .as_ref()
-      .map_or_else(
-        || Some(crate::config::ViewportConfig::default()),
-        ferridriver_config::browser::ViewportOverride::size,
-      )
-      .map(|v| ferridriver::options::ViewportConfig {
-        width: v.width,
-        height: v.height,
-        ..Default::default()
-      }),
-    ..Default::default()
-  })
+  plan.backend = backend;
+  plan.headless = overrides.headless.unwrap_or(headless);
+  if overrides.executable_path.is_some() {
+    plan.executable_path = overrides.executable_path;
+  }
+  plan.user_data_dir = overrides.user_data_dir;
+  if !overrides.env.is_empty() {
+    plan.env.get_or_insert_default().extend(overrides.env);
+  }
+  if overrides.ignore_default_args.is_some() {
+    plan.ignore_default_args = overrides.ignore_default_args;
+  }
+  plan.default_viewport = browser_config
+    .viewport
+    .as_ref()
+    .map_or_else(
+      || Some(crate::config::ViewportConfig::default()),
+      ferridriver_config::browser::ViewportOverride::size,
+    )
+    .map(|v| ferridriver::options::ViewportConfig {
+      width: v.width,
+      height: v.height,
+      ..Default::default()
+    });
+  Ok(plan)
 }
 
 /// Launch a browser using the runner's internal `LaunchPlan`. Wraps
