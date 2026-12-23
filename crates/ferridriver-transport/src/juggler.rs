@@ -103,7 +103,14 @@ enum Listeners {
   Live(Vec<mpsc::UnboundedSender<Event>>),
 }
 
+/// Told of each event as it is read, before anything later is: what it
+/// keeps is up to date by the time a later answer arrives, which a task
+/// reading [`Session::events`] cannot promise. It must not block or use
+/// the connection.
+pub type Observer = Arc<dyn Fn(&Event) + Send + Sync>;
+
 struct SessionState {
+  observer: Option<Observer>,
   listeners: Listeners,
   crashed: bool,
 }
@@ -277,12 +284,16 @@ impl Connection {
 impl SessionState {
   fn new() -> Self {
     Self {
+      observer: None,
       listeners: Listeners::Waiting(Vec::new()),
       crashed: false,
     }
   }
 
   fn deliver(&mut self, event: Event) {
+    if let Some(observer) = &self.observer {
+      observer(&event);
+    }
     match &mut self.listeners {
       Listeners::Waiting(events) => events.push(event),
       Listeners::Live(listeners) => {
@@ -355,6 +366,19 @@ impl Session {
       }
     }
     receiver
+  }
+
+  /// Have `observer` told of every event, those that came already
+  /// included. A session has one, set before anybody listens.
+  pub fn observe(&self, observer: Observer) {
+    if let Some(session) = self.connection.state().sessions.get_mut(&*self.id) {
+      if let Listeners::Waiting(events) = &session.listeners {
+        for event in events {
+          observer(event);
+        }
+      }
+      session.observer = Some(observer);
+    }
   }
 
   /// Send a command and wait for its answer. The command is on its way
@@ -539,6 +563,12 @@ mod tests {
       "Browser.attachedToTarget"
     );
     let page = connection.session("s");
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&observed);
+    page.observe(Arc::new(move |event| {
+      seen.lock().expect("lock").push(event.method.clone());
+    }));
+    assert_eq!(*observed.lock().expect("lock"), ["Page.ready"]);
     assert_eq!(page.events().recv().await.expect("kept").method, "Page.ready");
 
     let reload = page.send("Page.reload", json!({}));
