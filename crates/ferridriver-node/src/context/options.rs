@@ -110,6 +110,8 @@ pub struct NapiBrowserContextOptions {
   #[napi(ts_type = "string | NapiStorageState")]
   pub storage_state: Option<serde_json::Value>,
   pub strict_selectors: Option<bool>,
+  /// Locators find only visible elements.
+  pub locate_only_visible: Option<bool>,
   pub timezone_id: Option<String>,
   pub user_agent: Option<String>,
   /// Playwright allows `viewport: null` to opt out of viewport
@@ -433,6 +435,7 @@ impl NapiBrowserContextOptions {
       service_workers,
       storage_state,
       strict_selectors: self.strict_selectors,
+      locate_only_visible: self.locate_only_visible,
       timezone_id: self.timezone_id,
       user_agent: self.user_agent,
       viewport,

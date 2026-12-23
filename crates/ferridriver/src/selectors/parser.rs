@@ -185,7 +185,7 @@ fn should_ignore_text_selector_quote(prefix: &str) -> bool {
   !body.is_empty()
 }
 
-fn split_by_chain(s: &str) -> Vec<&str> {
+pub(super) fn split_by_chain(s: &str) -> Vec<&str> {
   // Fast path: no chain operator, avoid scanning
   if !s.contains(">>") {
     let t = s.trim();

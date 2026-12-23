@@ -519,6 +519,7 @@ action_options!(crate::options::BrowserContextOptions {
   opt service_workers: crate::options::ServiceWorkerPolicy,
   opt storage_state: crate::options::StorageStateInput,
   opt strict_selectors: bool,
+  opt locate_only_visible: bool,
   opt timezone_id: String,
   opt user_agent: String,
   raw viewport: crate::options::ViewportOption,

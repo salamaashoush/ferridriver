@@ -207,6 +207,10 @@ export const test = base.extend<{ profile: string }>({
 Setting a key in `use` that names a non-option fixture (including `page`, `context`, `request`, or `browser`) fails the run. A key that matches no known option or fixture is reported as `use.unknownKey` and ignored.
 :::
 
+### Locating only visible elements
+
+`locateOnlyVisible: true` makes every locator find only elements a user can see. `first()`, `last()` and `nth()` count only those, and strictness ignores hidden matches. A locator that says otherwise, `locator.filter({ visible: false })`, keeps its meaning, and methods that take a selector, such as `page.click(selector)`, are unaffected. `browser.newContext({ locateOnlyVisible: true })` sets it for one context.
+
 ### Runner options in `use`
 
 Playwright places `baseURL`, `actionTimeout`, `navigationTimeout`, `trace`, `video`, and `screenshot` inside `use` so projects can override them independently. Keys in `use` override any top-level `[test]` equivalent.

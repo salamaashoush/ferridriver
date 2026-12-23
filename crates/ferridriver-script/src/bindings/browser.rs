@@ -472,6 +472,7 @@ pub(crate) struct JsBrowserContextOptions {
   /// `storageState: string | { cookies, origins }`.
   storage_state: Option<serde_json::Value>,
   strict_selectors: Option<bool>,
+  locate_only_visible: Option<bool>,
   timezone_id: Option<String>,
   user_agent: Option<String>,
   /// JS `null` → explicit opt-out; omitted → browser default.
@@ -691,6 +692,7 @@ impl JsBrowserContextOptions {
         other => fo::StorageStateInput::Inline(other),
       }),
       strict_selectors: self.strict_selectors,
+      locate_only_visible: self.locate_only_visible,
       timezone_id: self.timezone_id,
       user_agent: self.user_agent,
       viewport,

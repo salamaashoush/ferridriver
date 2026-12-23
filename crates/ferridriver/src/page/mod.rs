@@ -91,6 +91,8 @@ pub struct Page {
   /// is why `page.click(selector)` tolerates several matches while
   /// `page.locator(selector).click()` never does.
   strict_selectors: std::sync::atomic::AtomicBool,
+  /// The context's `locateOnlyVisible`, read by every locator made here.
+  locate_only_visible: std::sync::atomic::AtomicBool,
   context_ref: Option<crate::context::ContextRef>,
   /// Human-readable `reason` passed to the last `close({ reason })` call,
   /// surfaced on subsequent `TargetClosed` errors — Playwright parity.
@@ -167,6 +169,7 @@ impl Page {
       mouse_position: Mutex::new((0.0, 0.0)),
       viewport: Mutex::new(None),
       strict_selectors: std::sync::atomic::AtomicBool::new(false),
+      locate_only_visible: std::sync::atomic::AtomicBool::new(false),
       context_ref: None,
       close_reason: Mutex::new(None),
       frame_cache,
@@ -205,6 +208,7 @@ impl Page {
       mouse_position: Mutex::new((0.0, 0.0)),
       viewport: Mutex::new(None),
       strict_selectors: std::sync::atomic::AtomicBool::new(false),
+      locate_only_visible: std::sync::atomic::AtomicBool::new(false),
       context_ref: Some(context),
       close_reason: Mutex::new(None),
       frame_cache,
@@ -686,6 +690,16 @@ impl Page {
   #[must_use]
   pub fn strict_selectors(&self) -> bool {
     self.strict_selectors.load(std::sync::atomic::Ordering::Relaxed)
+  }
+
+  pub(crate) fn locate_only_visible(&self) -> bool {
+    self.locate_only_visible.load(std::sync::atomic::Ordering::Relaxed)
+  }
+
+  pub(crate) fn set_locate_only_visible(&self, only_visible: bool) {
+    self
+      .locate_only_visible
+      .store(only_visible, std::sync::atomic::Ordering::Relaxed);
   }
 
   pub(crate) fn set_strict_selectors(&self, strict: bool) {

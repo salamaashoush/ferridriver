@@ -3655,6 +3655,8 @@ export interface BrowserContextOptions {
    * and are always strict.
    */
   strictSelectors?: boolean;
+  /** Locators find only visible elements, and `first()`, `last()` and `nth()` count only those. */
+  locateOnlyVisible?: boolean;
   /**
    * Record a HAR archive of everything the context requests, written
    * when the context closes. A `.zip` path packs bodies as separate

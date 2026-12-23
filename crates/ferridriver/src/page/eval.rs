@@ -61,7 +61,7 @@ impl Page {
     }
     self
       .locator_handlers
-      .register(locator.selector().to_string(), handler, times, no_wait_after);
+      .register(locator.query_selector()?.into_owned(), handler, times, no_wait_after);
     Ok(())
   }
 
@@ -69,7 +69,10 @@ impl Page {
   /// `page.removeLocatorHandler(locator)`
   /// (`/tmp/playwright/packages/playwright-core/src/client/page.ts:423`).
   pub fn remove_locator_handler(self: &Arc<Self>, locator: &Locator) {
-    self.locator_handlers.remove_by_selector(locator.selector());
+    // A selector that does not parse was never registered.
+    if let Ok(selector) = locator.query_selector() {
+      self.locator_handlers.remove_by_selector(&selector);
+    }
   }
 
   #[must_use]

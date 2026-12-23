@@ -491,6 +491,9 @@ impl Page {
     if let Some(strict) = opts.strict_selectors {
       self.set_strict_selectors(strict);
     }
+    if let Some(only_visible) = opts.locate_only_visible {
+      self.set_locate_only_visible(only_visible);
+    }
     if opts.auto_mask_secrets.is_some()
       || opts
         .scoped_secrets

@@ -292,6 +292,8 @@ pub struct Locator {
   /// runs in strict mode by default; `first()` / `last()` / `nth()` /
   /// `strict(false)` opt out.
   pub(crate) strict: bool,
+  /// The context's `locateOnlyVisible`.
+  pub(crate) only_visible: bool,
 }
 
 impl Locator {
@@ -299,9 +301,26 @@ impl Locator {
   #[must_use]
   pub(crate) fn new(frame: crate::frame::Frame, selector: String) -> Self {
     Self {
+      only_visible: frame.page_arc().locate_only_visible(),
       frame,
       selector,
       strict: true,
+    }
+  }
+
+  /// This locator without the context's `locateOnlyVisible`, which is for
+  /// locators and not for the methods that take a selector.
+  pub(crate) fn finding_hidden(mut self) -> Self {
+    self.only_visible = false;
+    self
+  }
+
+  /// The selector to look elements up by.
+  pub(crate) fn query_selector(&self) -> Result<std::borrow::Cow<'_, str>> {
+    if self.only_visible && !self.selector.is_empty() {
+      crate::selectors::only_visible(&self.selector).map(Into::into)
+    } else {
+      Ok(self.selector.as_str().into())
     }
   }
 
@@ -396,6 +415,7 @@ impl Locator {
         frame: self.frame.clone(),
         selector: healed_selector,
         strict: self.strict,
+        only_visible: self.only_visible,
       },
       event,
     })
@@ -419,9 +439,10 @@ impl Locator {
   /// `resolveFramesForSelector`): the one frame where it matches wins, and
   /// matches in more than one frame are an error retrying cannot fix.
   pub(crate) async fn resolved(&self) -> Result<(crate::frame::Frame, String)> {
-    match any_frame_rest(&self.selector)? {
+    let selector = self.query_selector()?;
+    match any_frame_rest(&selector)? {
       Some(rest) => Box::pin(resolve_in_any_frame(&self.frame, rest)).await,
-      None => Box::pin(resolve_frame_hops(self.frame.clone(), &self.selector)).await,
+      None => Box::pin(resolve_frame_hops(self.frame.clone(), &selector)).await,
     }
   }
 
@@ -437,6 +458,7 @@ impl Locator {
       frame: self.frame.clone(),
       selector: self.selector.clone(),
       strict,
+      only_visible: self.only_visible,
     }
   }
   // ── Sub-locators (chain with >>) ──────────────────────────────────────────
@@ -766,6 +788,7 @@ impl Locator {
         frame: self.frame.clone(),
         selector,
         strict: true,
+        only_visible: self.only_visible,
       });
     }
     Ok(locators)
@@ -870,14 +893,11 @@ impl Locator {
   /// Returns [`crate::error::FerriError`] on selector parse failure,
   /// missing match, or strict-mode violation.
   pub async fn element_handle(&self) -> crate::error::Result<crate::element_handle::ElementHandle> {
-    let page = self.frame.page_arc();
+    let (frame, selector) = self.resolved().await?;
+    let page = frame.page_arc();
     page.inner().ensure_engine_injected().await?;
-    let frame_id: Option<&str> = if self.frame.is_main_frame() {
-      None
-    } else {
-      Some(self.frame.id())
-    };
-    let element = crate::selectors::query_one(page.inner(), &self.selector, self.strict, frame_id).await?;
+    let frame_id: Option<&str> = if frame.is_main_frame() { None } else { Some(frame.id()) };
+    let element = crate::selectors::query_one(page.inner(), &selector, self.strict, frame_id).await?;
     crate::element_handle::ElementHandle::from_any_element(Arc::clone(page), element).await
   }
 
@@ -889,14 +909,11 @@ impl Locator {
   /// Returns [`crate::error::FerriError`] on selector parse / protocol
   /// failure.
   pub async fn element_handles(&self) -> crate::error::Result<Vec<crate::element_handle::ElementHandle>> {
-    let page = self.frame.page_arc();
+    let (frame, selector) = self.resolved().await?;
+    let page = frame.page_arc();
     page.inner().ensure_engine_injected().await?;
-    let frame_id: Option<&str> = if self.frame.is_main_frame() {
-      None
-    } else {
-      Some(self.frame.id())
-    };
-    let matches = crate::selectors::query_all(page.inner(), &self.selector, frame_id).await?;
+    let frame_id: Option<&str> = if frame.is_main_frame() { None } else { Some(frame.id()) };
+    let matches = crate::selectors::query_all(page.inner(), &selector, frame_id).await?;
     let count = matches.len();
     let mut handles = Vec::with_capacity(count);
     for i in 0..count {
@@ -1015,6 +1032,7 @@ impl Locator {
       frame: self.frame.clone(),
       selector,
       strict: self.strict,
+      only_visible: self.only_visible,
     }
   }
 
@@ -1219,6 +1237,7 @@ impl std::fmt::Debug for Locator {
       .field("selector", &self.selector)
       .field("frame", &self.frame)
       .field("strict", &self.strict)
+      .field("only_visible", &self.only_visible)
       .finish()
   }
 }

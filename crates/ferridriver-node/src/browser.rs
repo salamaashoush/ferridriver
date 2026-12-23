@@ -221,6 +221,7 @@ impl Browser {
     screen?: { width: number; height: number };
     serviceWorkers?: 'allow' | 'block';
     strictSelectors?: boolean;
+    locateOnlyVisible?: boolean;
     timezoneId?: string;
     userAgent?: string;
     viewport?: { width: number; height: number } | 'maximized';

@@ -20,6 +20,8 @@ use crate::backend::{AnyElement, AnyPage};
 use crate::error::{FerriError, Result};
 
 mod parser;
+mod visible;
+pub(crate) use visible::only_visible;
 #[cfg(test)]
 mod tests;
 

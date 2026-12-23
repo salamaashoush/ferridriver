@@ -911,6 +911,9 @@ fn merge_context(base: &mut ContextConfig, overlay: &ContextConfig) {
   if overlay.bypass_csp != defaults.bypass_csp {
     base.bypass_csp = overlay.bypass_csp;
   }
+  if overlay.locate_only_visible != defaults.locate_only_visible {
+    base.locate_only_visible = overlay.locate_only_visible;
+  }
   if overlay.accept_downloads != defaults.accept_downloads {
     base.accept_downloads = overlay.accept_downloads;
   }

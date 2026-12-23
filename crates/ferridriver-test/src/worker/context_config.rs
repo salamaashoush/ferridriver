@@ -82,6 +82,9 @@ pub(super) fn apply_spec_emulation(ctx_config: &mut ContextConfig, opts: &serde_
   if let Some(v) = opts.get("bypassCSP").and_then(serde_json::Value::as_bool) {
     ctx_config.bypass_csp = v;
   }
+  if let Some(v) = opts.get("locateOnlyVisible").and_then(serde_json::Value::as_bool) {
+    ctx_config.locate_only_visible = v;
+  }
   if let Some(v) = opts.get("userAgent").and_then(|v| v.as_str()) {
     ctx_config.user_agent = Some(v.to_string());
   }
@@ -347,6 +350,9 @@ pub(super) fn build_context_options(
   }
   if ctx_config.bypass_csp && !is_webkit {
     opts.bypass_csp = Some(true);
+  }
+  if ctx_config.locate_only_visible {
+    opts.locate_only_visible = Some(true);
   }
   if ctx_config.ignore_https_errors && !is_webkit {
     opts.ignore_https_errors = Some(true);

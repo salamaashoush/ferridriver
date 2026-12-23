@@ -123,6 +123,7 @@ const USE_BOOL_KEYS: &[(&str, &str)] = &[
   ("offline", "offline"),
   ("java_script_enabled", "javaScriptEnabled"),
   ("bypass_csp", "bypassCSP"),
+  ("locate_only_visible", "locateOnlyVisible"),
   ("accept_downloads", "acceptDownloads"),
   ("ignore_https_errors", "ignoreHTTPSErrors"),
 ];

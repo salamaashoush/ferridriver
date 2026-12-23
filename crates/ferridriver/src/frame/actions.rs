@@ -358,6 +358,7 @@ impl Frame {
   fn read_locator(&self, selector: &str, strict: Option<bool>) -> Locator {
     self
       .locator(selector)
+      .finding_hidden()
       .strict(strict.unwrap_or_else(|| self.page.strict_selectors()))
   }
 

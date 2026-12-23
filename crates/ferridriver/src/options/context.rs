@@ -888,6 +888,9 @@ pub struct BrowserContextOptions {
   pub service_workers: Option<ServiceWorkerPolicy>,
   pub storage_state: Option<StorageStateInput>,
   pub strict_selectors: Option<bool>,
+  /// Locators find only visible elements, and `first`, `last` and `nth`
+  /// count only those. Playwright: `locateOnlyVisible?: boolean`.
+  pub locate_only_visible: Option<bool>,
   pub timezone_id: Option<String>,
   pub user_agent: Option<String>,
   pub viewport: ViewportOption,
@@ -1009,6 +1012,7 @@ impl BrowserContextOptions {
       service_workers: self.service_workers.or(base.service_workers),
       storage_state: self.storage_state.clone().or_else(|| base.storage_state.clone()),
       strict_selectors: self.strict_selectors.or(base.strict_selectors),
+      locate_only_visible: self.locate_only_visible.or(base.locate_only_visible),
       timezone_id: self.timezone_id.clone().or_else(|| base.timezone_id.clone()),
       user_agent: self.user_agent.clone().or_else(|| base.user_agent.clone()),
       viewport: match self.viewport {
