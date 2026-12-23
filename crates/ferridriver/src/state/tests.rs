@@ -182,7 +182,7 @@ mod state_tests {
         Some(ConnectMode::WebDriver {
           endpoint: endpoint.clone(),
           browser_name: "safari".into(),
-          protocol: crate::backend::webdriver::WebDriverProtocol::Auto,
+          protocol: crate::backend::WebDriverProtocol::Auto,
           capabilities: None,
           headers: None,
           timeout: Some(1000),
@@ -252,7 +252,7 @@ mod state_tests {
       state.connect_mode = ConnectMode::WebDriver {
         endpoint,
         browser_name: "safari".into(),
-        protocol: crate::backend::webdriver::WebDriverProtocol::Classic,
+        protocol: crate::backend::WebDriverProtocol::Classic,
         capabilities: None,
         headers: None,
         timeout: Some(1000),

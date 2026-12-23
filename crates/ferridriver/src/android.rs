@@ -1034,3 +1034,36 @@ mod tests {
     );
   }
 }
+
+/// Whether `capabilities` ask an Appium server for Chrome on Android rather
+/// than for an app.
+pub(crate) fn is_appium_chrome(capabilities: Option<&serde_json::Value>) -> bool {
+  let Some(caps) = capabilities else {
+    return false;
+  };
+  if ["appium:app", "appium:appPackage", "appium:bundleId"]
+    .iter()
+    .any(|key| caps.get(key).is_some())
+    || ["app", "appPackage", "bundleId"].iter().any(|key| {
+      caps
+        .get("appium:options")
+        .and_then(|options| options.get(key))
+        .is_some()
+    })
+  {
+    return false;
+  }
+  caps
+    .get("platformName")
+    .and_then(serde_json::Value::as_str)
+    .is_some_and(|v| v.eq_ignore_ascii_case("android"))
+    && caps
+      .pointer("/appium:options/automationName")
+      .or_else(|| caps.get("appium:automationName"))
+      .and_then(serde_json::Value::as_str)
+      .is_some_and(|v| v.eq_ignore_ascii_case("uiautomator2"))
+    && caps
+      .get("browserName")
+      .and_then(serde_json::Value::as_str)
+      .is_none_or(|v| v.eq_ignore_ascii_case("chrome"))
+}

@@ -4,15 +4,26 @@ use std::sync::Arc;
 
 use crate::error::{FerriError, Result};
 
-use super::{AnyPage, BackendKind, bidi, cdp, juggler, webdriver, webkit};
+use super::cdp;
+#[cfg(feature = "firefox")]
+use super::juggler;
+#[cfg(feature = "webkit")]
+use super::webkit;
+use super::{AnyPage, BackendKind};
+#[cfg(feature = "webdriver")]
+use super::{bidi, webdriver};
 
 /// Browser instance — enum dispatch across backends.
 #[derive(Clone)]
 pub enum AnyBrowser {
   Cdp(cdp::CdpBrowser),
+  #[cfg(feature = "webkit")]
   WebKit(webkit::WebKitBrowser),
+  #[cfg(feature = "firefox")]
   Juggler(juggler::JugglerBrowser),
+  #[cfg(feature = "webdriver")]
   Bidi(bidi::BidiBrowser),
+  #[cfg(feature = "webdriver")]
   WebDriver(webdriver::browser::WebDriverBrowser),
 }
 
@@ -20,9 +31,13 @@ macro_rules! browser_dispatch {
   ($self:expr, $method:ident ( $($arg:expr),* $(,)? )) => {
     match $self {
       Self::Cdp(b) => b.$method($($arg),*).await,
+      #[cfg(feature = "webkit")]
       Self::WebKit(b) => b.$method($($arg),*).await,
+      #[cfg(feature = "firefox")]
       Self::Juggler(b) => b.$method($($arg),*).await,
+      #[cfg(feature = "webdriver")]
       Self::Bidi(b) => b.$method($($arg),*).await,
+      #[cfg(feature = "webdriver")]
       Self::WebDriver(b) => b.$method($($arg),*).await,
     }
   };
@@ -32,9 +47,13 @@ macro_rules! browser_dispatch_sync {
   ($self:expr, $method:ident ( $($arg:expr),* $(,)? )) => {
     match $self {
       Self::Cdp(b) => b.$method($($arg),*),
+      #[cfg(feature = "webkit")]
       Self::WebKit(b) => b.$method($($arg),*),
+      #[cfg(feature = "firefox")]
       Self::Juggler(b) => b.$method($($arg),*),
+      #[cfg(feature = "webdriver")]
       Self::Bidi(b) => b.$method($($arg),*),
+      #[cfg(feature = "webdriver")]
       Self::WebDriver(b) => b.$method($($arg),*),
     }
   };
@@ -44,9 +63,13 @@ impl AnyBrowser {
   pub(crate) fn kind(&self) -> BackendKind {
     match self {
       Self::Cdp(b) => b.backend_kind(),
+      #[cfg(feature = "webkit")]
       Self::WebKit(_) => BackendKind::WebKit,
+      #[cfg(feature = "firefox")]
       Self::Juggler(_) => BackendKind::Juggler,
+      #[cfg(feature = "webdriver")]
       Self::Bidi(_) => BackendKind::Bidi,
+      #[cfg(feature = "webdriver")]
       Self::WebDriver(_) => BackendKind::WebDriver,
     }
   }
@@ -54,9 +77,11 @@ impl AnyBrowser {
   pub(crate) fn supports_isolated_contexts(&self) -> bool {
     match self {
       Self::Cdp(browser) => browser.isolated_contexts,
-      Self::WebKit(_) | Self::Juggler(_) => true,
+      #[cfg(feature = "webdriver")]
       Self::Bidi(browser) => browser.session.user_contexts,
+      #[cfg(feature = "webdriver")]
       Self::WebDriver(_) => false,
+      _ => true,
     }
   }
 
@@ -65,7 +90,7 @@ impl AnyBrowser {
   pub(crate) fn front_tab_turn(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
     match self {
       Self::Cdp(browser) => browser.front_tab_turn(),
-      Self::WebKit(_) | Self::Juggler(_) | Self::Bidi(_) | Self::WebDriver(_) => None,
+      _ => None,
     }
   }
 
@@ -83,7 +108,7 @@ impl AnyBrowser {
   pub(crate) fn shares_host_files(&self) -> bool {
     match self {
       Self::Cdp(browser) => browser.isolated_contexts,
-      Self::WebKit(_) | Self::Juggler(_) | Self::Bidi(_) | Self::WebDriver(_) => true,
+      _ => true,
     }
   }
 
@@ -115,9 +140,9 @@ impl AnyBrowser {
     use crate::cdp_session::CdpSession;
     match self {
       Self::Cdp(b) => CdpSession::attach_to_browser_target(b.transport_arc()).await,
-      Self::WebKit(_) | Self::Juggler(_) | Self::Bidi(_) | Self::WebDriver(_) => Err(
-        crate::error::FerriError::unsupported("CDP session is only available on Chromium (CDP backends)"),
-      ),
+      _ => Err(crate::error::FerriError::unsupported(
+        "CDP session is only available on Chromium (CDP backends)",
+      )),
     }
   }
 
@@ -131,9 +156,13 @@ impl AnyBrowser {
   pub async fn pages(&self) -> Result<Vec<AnyPage>> {
     match self {
       Self::Cdp(b) => Box::pin(b.pages()).await,
+      #[cfg(feature = "webkit")]
       Self::WebKit(b) => Box::pin(b.pages()).await,
+      #[cfg(feature = "firefox")]
       Self::Juggler(b) => Box::pin(b.pages()).await,
+      #[cfg(feature = "webdriver")]
       Self::Bidi(b) => Box::pin(b.pages()).await,
+      #[cfg(feature = "webdriver")]
       Self::WebDriver(b) => Ok(b.pages().await?.into_iter().map(AnyPage::WebDriver).collect()),
     }
   }
@@ -151,8 +180,10 @@ impl AnyBrowser {
   /// The `WebDriver` `BiDi` session of a browser driven over one, which a
   /// served browser shares with its clients. `None` on every other
   /// transport.
+  #[cfg(feature = "webdriver")]
   pub(crate) fn bidi_session(&self) -> Option<std::sync::Arc<bidi::session::BidiSession>> {
     match self {
+      #[cfg(feature = "webdriver")]
       Self::Bidi(b) => Some(std::sync::Arc::clone(&b.session)),
       _ => None,
     }
@@ -169,9 +200,13 @@ impl AnyBrowser {
   pub fn is_alive(&self) -> bool {
     match self {
       Self::Cdp(b) => b.is_alive() && b.child_is_running().unwrap_or(true),
+      #[cfg(feature = "webkit")]
       Self::WebKit(b) => b.child_is_running(),
+      #[cfg(feature = "firefox")]
       Self::Juggler(b) => b.child_is_running(),
+      #[cfg(feature = "webdriver")]
       Self::Bidi(b) => b.child_is_running().unwrap_or(true),
+      #[cfg(feature = "webdriver")]
       Self::WebDriver(b) => !b.session.is_closed(),
     }
   }
@@ -182,9 +217,13 @@ impl AnyBrowser {
   pub fn closed(&self) -> futures::future::BoxFuture<'static, ()> {
     match self {
       Self::Cdp(b) => b.closed(),
+      #[cfg(feature = "webkit")]
       Self::WebKit(b) => b.closed(),
+      #[cfg(feature = "firefox")]
       Self::Juggler(b) => b.closed(),
+      #[cfg(feature = "webdriver")]
       Self::Bidi(b) => b.closed(),
+      #[cfg(feature = "webdriver")]
       Self::WebDriver(_) => Box::pin(std::future::pending()),
     }
   }
@@ -211,9 +250,13 @@ impl AnyBrowser {
       }
       let protocol = match self {
         Self::Cdp(_) => "CDP",
+        #[cfg(feature = "webkit")]
         Self::WebKit(_) => "WebKit",
+        #[cfg(feature = "firefox")]
         Self::Juggler(_) => "Juggler",
+        #[cfg(feature = "webdriver")]
         Self::Bidi(_) => "WebDriver BiDi",
+        #[cfg(feature = "webdriver")]
         Self::WebDriver(_) => "Classic WebDriver",
       };
       return Err(FerriError::unsupported(format!(
@@ -225,12 +268,16 @@ impl AnyBrowser {
     let proxy = options.and_then(|o| o.proxy.as_ref());
     match self {
       Self::Cdp(b) => b.new_context(proxy).await,
+      #[cfg(feature = "webkit")]
       Self::WebKit(b) => b.new_context_with_options(options).await,
+      #[cfg(feature = "firefox")]
       Self::Juggler(b) => Box::pin(b.new_context(options)).await,
+      #[cfg(feature = "webdriver")]
       Self::Bidi(b) => {
         b.new_context(proxy, options.is_some_and(|o| o.ignore_https_errors == Some(true)))
           .await
       },
+      #[cfg(feature = "webdriver")]
       Self::WebDriver(_) => Err(FerriError::unsupported(
         "A Classic WebDriver session has one browser context; use the session's default context",
       )),
@@ -254,9 +301,7 @@ impl AnyBrowser {
   ) -> Result<()> {
     match self {
       Self::Cdp(b) => Box::pin(b.retire_context(browser_context_id, origins, hints)).await,
-      Self::WebKit(_) | Self::Juggler(_) | Self::Bidi(_) | Self::WebDriver(_) => {
-        self.dispose_context(browser_context_id).await
-      },
+      _ => self.dispose_context(browser_context_id).await,
     }
   }
 
@@ -269,9 +314,13 @@ impl AnyBrowser {
   pub async fn dispose_context(&self, browser_context_id: &str) -> Result<()> {
     match self {
       Self::Cdp(b) => b.dispose_context(browser_context_id).await,
+      #[cfg(feature = "webkit")]
       Self::WebKit(b) => b.dispose_context(browser_context_id).await,
+      #[cfg(feature = "firefox")]
       Self::Juggler(b) => b.dispose_context(browser_context_id).await,
+      #[cfg(feature = "webdriver")]
       Self::Bidi(b) => b.dispose_context(browser_context_id).await,
+      #[cfg(feature = "webdriver")]
       Self::WebDriver(_) => Err(FerriError::unsupported(
         "Classic WebDriver cannot dispose a browser context independently of its session",
       )),
@@ -313,7 +362,9 @@ impl AnyBrowser {
   ) -> Result<AnyPage> {
     match self {
       Self::Cdp(b) => Box::pin(b.new_page_with_options(url, browser_context_id, viewport, options)).await,
+      #[cfg(feature = "webkit")]
       Self::WebKit(b) => Box::pin(b.new_page(url, browser_context_id, viewport, options)).await,
+      #[cfg(feature = "firefox")]
       Self::Juggler(b) => {
         let page = Box::pin(b.new_page(url, browser_context_id, options)).await?;
         if let Some(viewport) = viewport {
@@ -321,7 +372,9 @@ impl AnyBrowser {
         }
         Ok(page)
       },
+      #[cfg(feature = "webdriver")]
       Self::Bidi(b) => Box::pin(b.new_page_with_options(url, browser_context_id, viewport, options)).await,
+      #[cfg(feature = "webdriver")]
       Self::WebDriver(b) => {
         if browser_context_id.is_some() {
           return Err(FerriError::unsupported(
@@ -362,9 +415,13 @@ impl AnyBrowser {
   pub fn version(&self) -> String {
     match self {
       Self::Cdp(b) => b.version().to_string(),
+      #[cfg(feature = "webkit")]
       Self::WebKit(b) => b.version(),
+      #[cfg(feature = "firefox")]
       Self::Juggler(b) => b.version(),
+      #[cfg(feature = "webdriver")]
       Self::Bidi(b) => b.version(),
+      #[cfg(feature = "webdriver")]
       Self::WebDriver(b) => b.product.clone(),
     }
   }
@@ -379,9 +436,13 @@ impl AnyBrowser {
     };
     match self {
       Self::Cdp(b) => Some(b.user_agent().to_string()).filter(|agent| !agent.is_empty()),
+      #[cfg(feature = "webkit")]
       Self::WebKit(_) => Some(super::webkit::DEFAULT_USER_AGENT.to_string()),
+      #[cfg(feature = "firefox")]
       Self::Juggler(b) => Some(b.user_agent().to_string()),
+      #[cfg(feature = "webdriver")]
       Self::Bidi(b) => reported(&b.session.capabilities),
+      #[cfg(feature = "webdriver")]
       Self::WebDriver(b) => reported(&b.capabilities),
     }
   }

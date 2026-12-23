@@ -12,21 +12,30 @@
 mod any_browser;
 mod any_element;
 mod any_page;
+pub(crate) mod ax;
+#[cfg(feature = "webdriver")]
 pub mod bidi;
 mod binding;
 pub mod cdp;
+#[cfg(any(feature = "firefox", feature = "webdriver"))]
 pub(crate) mod firefox_profile;
+pub(crate) mod http;
+#[cfg(feature = "firefox")]
 pub mod juggler;
 mod media;
 pub(crate) mod pipe_child;
+#[cfg(any(feature = "firefox", feature = "webkit"))]
 pub(crate) mod piped_owner;
 mod popups;
 pub(crate) mod remote_value;
 mod scroll;
 pub(crate) mod shared_page;
 mod types;
+#[cfg(feature = "webdriver")]
 pub mod w3c_input;
+#[cfg(feature = "webdriver")]
 pub mod webdriver;
+#[cfg(feature = "webkit")]
 pub mod webkit;
 
 pub use ferridriver_driver::common;
@@ -58,7 +67,6 @@ pub(crate) use scroll::SCROLL_INTO_VIEW_IF_NEEDED;
 pub use types::{
   AxNodeData, AxProperty, BackendClickArgs, BackendHoverArgs, BackendKind, BackgroundColor, ClearCookieOptions,
   CompiledCookieFilter, CookieData, FrameInfo, ImageFormat, MetricData, NavLifecycle, PageBackref, Protocol, SameSite,
-  ScreenshotCapture, ScreenshotScale, SetCookieParams,
+  ScreenshotCapture, ScreenshotScale, SetCookieParams, WebDriverProtocol,
 };
 pub(crate) use types::{deadline_for, ensure_user_data_dir};
-pub(crate) use webkit::events::parse_ax_nodes;

@@ -10,21 +10,32 @@ use crate::events::EventEmitter;
 use crate::network::Request as NetworkRequest;
 
 use super::binding::{PageBinding, binding_result_expression};
+use super::cdp;
+#[cfg(feature = "firefox")]
+use super::juggler;
 use super::media::{MediaEmulation, MediaFeature, MediaFeatures, SharedMediaEmulation};
 use super::types::split_key_combo;
+#[cfg(feature = "webkit")]
+use super::webkit;
 use super::{
   AnyElement, AxNodeData, BackendClickArgs, BackendHoverArgs, BackendKind, BackgroundColor, ClearCookieOptions,
-  CookieData, FrameInfo, MetricData, NavLifecycle, PageBackref, ScreenshotCapture, SharedPageState, bidi, cdp, juggler,
-  keyboard, screencast, webdriver, webkit,
+  CookieData, FrameInfo, MetricData, NavLifecycle, PageBackref, ScreenshotCapture, SharedPageState, keyboard,
+  screencast,
 };
+#[cfg(feature = "webdriver")]
+use super::{bidi, webdriver};
 
 /// Page handle — enum dispatch across backends. Cheaply cloneable (Arc-based).
 #[derive(Clone)]
 pub enum AnyPage {
   Cdp(cdp::CdpPage),
+  #[cfg(feature = "webkit")]
   WebKit(webkit::WebKitPage),
+  #[cfg(feature = "firefox")]
   Juggler(juggler::JugglerPage),
+  #[cfg(feature = "webdriver")]
   Bidi(bidi::BidiPage),
+  #[cfg(feature = "webdriver")]
   WebDriver(webdriver::page::WebDriverPage),
 }
 
@@ -33,9 +44,13 @@ macro_rules! page_dispatch {
   ($self:expr, $method:ident ( $($arg:expr),* $(,)? )) => {
     match $self {
       AnyPage::Cdp(p) => p.$method($($arg),*).await,
+      #[cfg(feature = "webkit")]
       AnyPage::WebKit(p) => p.$method($($arg),*).await,
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(p) => p.$method($($arg),*).await,
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(p) => p.$method($($arg),*).await,
+      #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(p) => p.$method($($arg),*).await,
     }
   };
@@ -46,9 +61,13 @@ macro_rules! page_dispatch_sync {
   ($self:expr, $method:ident ( $($arg:expr),* $(,)? )) => {
     match $self {
       AnyPage::Cdp(p) => p.$method($($arg),*),
+      #[cfg(feature = "webkit")]
       AnyPage::WebKit(p) => p.$method($($arg),*),
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(p) => p.$method($($arg),*),
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(p) => p.$method($($arg),*),
+      #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(p) => p.$method($($arg),*),
     }
   };
@@ -59,9 +78,13 @@ macro_rules! page_dispatch_field {
   ($self:expr, $field:ident) => {
     match $self {
       AnyPage::Cdp(p) => &p.$field,
+      #[cfg(feature = "webkit")]
       AnyPage::WebKit(p) => &p.$field,
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(p) => &p.$field,
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(p) => &p.$field,
+      #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(p) => &p.$field,
     }
   };
@@ -131,9 +154,13 @@ impl AnyPage {
   pub async fn enable_file_chooser_intercept(&self) -> Result<()> {
     match self {
       AnyPage::Cdp(p) => p.enable_file_chooser_intercept().await,
+      #[cfg(feature = "webkit")]
       AnyPage::WebKit(p) => p.enable_file_chooser_intercept().await,
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(p) => p.enable_file_chooser_intercept().await,
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(_) => Ok(()),
+      #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(_) => Err(FerriError::unsupported(
         "Classic WebDriver does not expose file chooser interception; use locator.setInputFiles",
       )),
@@ -152,11 +179,13 @@ impl AnyPage {
   pub async fn enable_download_behavior(&self) -> Result<()> {
     match self {
       AnyPage::Cdp(p) => p.enable_download_behavior().await,
+      #[cfg(feature = "webkit")]
       AnyPage::WebKit(p) => p.enable_download_behavior().await,
-      AnyPage::Juggler(_) | AnyPage::Bidi(_) => Ok(()),
+      #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(_) => Err(FerriError::unsupported(
         "Classic WebDriver does not expose download events or browser download controls",
       )),
+      _ => Ok(()),
     }
   }
 
@@ -198,9 +227,13 @@ impl AnyPage {
   pub(crate) fn backend_target_id(&self) -> String {
     match self {
       AnyPage::Cdp(p) => p.target_id.to_string(),
+      #[cfg(feature = "webkit")]
       AnyPage::WebKit(p) => p.page_proxy_id().to_string(),
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(p) => p.target_id().to_string(),
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(p) => p.context_id.to_string(),
+      #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(p) => p.page_guid(),
     }
   }
@@ -214,12 +247,16 @@ impl AnyPage {
   pub(crate) async fn resume_popup(&self) -> Result<()> {
     match self {
       AnyPage::Cdp(p) => p.resume_popup().await,
+      #[cfg(feature = "webkit")]
       AnyPage::WebKit(p) => p.resume_popup().await,
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(p) => {
         p.resume_popup().await;
         Ok(())
       },
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(p) => p.first_document_committed().await,
+      #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(_) => Ok(()),
     }
   }
@@ -231,7 +268,7 @@ impl AnyPage {
     self.resume_popup().await?;
     match self {
       AnyPage::Cdp(p) => p.detach_session().await,
-      AnyPage::WebKit(_) | AnyPage::Juggler(_) | AnyPage::Bidi(_) | AnyPage::WebDriver(_) => Ok(()),
+      _ => Ok(()),
     }
   }
 
@@ -250,10 +287,13 @@ impl AnyPage {
   /// `WebDriver` has no media emulation at all.
   fn emulated_media_features(&self) -> MediaFeatures {
     match self {
-      AnyPage::Cdp(_) | AnyPage::WebKit(_) | AnyPage::Juggler(_) => MediaFeatures::ALL,
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(page) if page.session.has_system_access() => MediaFeatures::ALL,
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(_) => MediaFeatures(&[MediaFeature::ColorScheme]),
+      #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(_) => MediaFeatures::NONE,
+      _ => MediaFeatures::ALL,
     }
   }
 
@@ -290,9 +330,13 @@ impl AnyPage {
   pub(crate) fn network_idle(&self) -> Option<&std::sync::Arc<crate::network_idle::NetworkIdle>> {
     match self {
       AnyPage::Cdp(p) => Some(&p.network_idle),
+      #[cfg(feature = "webkit")]
       AnyPage::WebKit(p) => Some(&p.network_idle),
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(p) => Some(&p.network_idle),
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(p) => Some(&p.network_idle),
+      #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(_) => None,
     }
   }
@@ -321,9 +365,11 @@ impl AnyPage {
   #[must_use]
   pub(crate) fn cookies_follow_the_document(&self) -> bool {
     match self {
+      #[cfg(feature = "webdriver")]
       Self::WebDriver(_) => true,
+      #[cfg(feature = "webdriver")]
       Self::Bidi(page) => page.session.lacks("storage.deleteCookies"),
-      Self::Cdp(_) | Self::WebKit(_) | Self::Juggler(_) => false,
+      _ => false,
     }
   }
 
@@ -335,9 +381,13 @@ impl AnyPage {
   pub fn kind(&self) -> BackendKind {
     match self {
       AnyPage::Cdp(p) => p.backend_kind(),
+      #[cfg(feature = "webkit")]
       AnyPage::WebKit(_) => BackendKind::WebKit,
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(_) => BackendKind::Juggler,
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(_) => BackendKind::Bidi,
+      #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(_) => BackendKind::WebDriver,
     }
   }
@@ -381,7 +431,7 @@ impl AnyPage {
   pub async fn bring_to_front_drawn(&self) -> Result<()> {
     match self {
       Self::Cdp(page) => page.bring_to_front_drawn().await,
-      Self::WebKit(_) | Self::Juggler(_) | Self::Bidi(_) | Self::WebDriver(_) => self.bring_to_front().await,
+      _ => self.bring_to_front().await,
     }
   }
 
@@ -421,7 +471,9 @@ impl AnyPage {
     use crate::js_handle::HandleRemote;
     match (self, element) {
       (AnyPage::Cdp(p), HandleRemote::Cdp { object_id, .. }) => p.content_frame_id(object_id).await,
+      #[cfg(feature = "webkit")]
       (AnyPage::WebKit(p), HandleRemote::WebKit(object_id)) => p.content_frame_id(object_id).await,
+      #[cfg(feature = "firefox")]
       (AnyPage::Juggler(p), HandleRemote::Juggler { context, object }) => {
         let remote = juggler::Remote {
           context: Arc::clone(context),
@@ -429,6 +481,7 @@ impl AnyPage {
         };
         p.content_frame_id(&remote).await
       },
+      #[cfg(feature = "webdriver")]
       (AnyPage::WebDriver(p), HandleRemote::WebDriver { id, .. }) => p.content_frame_id(id).await,
       _ => Ok(None),
     }
@@ -542,8 +595,11 @@ impl AnyPage {
         element.call_js_fn_value_in_utility(function, known).await
       },
       (_, AnyElement::Cdp(element)) => element.call_js_fn_value_in_utility(function, None).await,
+      #[cfg(feature = "webdriver")]
       (_, AnyElement::Bidi(element)) => element.call_js_fn_value_in_utility(function).await,
+      #[cfg(feature = "firefox")]
       (_, AnyElement::Juggler(element)) => element.call_js_fn_value_in_utility(function).await,
+      #[cfg(feature = "webkit")]
       (AnyPage::WebKit(page), AnyElement::WebKit(element)) => {
         element.call_js_fn_value_in(&page.utility_contexts, function).await
       },
@@ -561,18 +617,22 @@ impl AnyPage {
   ) -> Option<Result<Option<serde_json::Value>>> {
     match self {
       Self::Cdp(page) => Some(page.evaluate_in_utility_world(frame_id, expression).await),
+      #[cfg(feature = "webkit")]
       Self::WebKit(page) => Some(match frame_id {
         Some(fid) => page.evaluate_in_frame(expression, fid).await,
         None => page.evaluate(expression).await,
       }),
+      #[cfg(feature = "firefox")]
       Self::Juggler(page) => Some(match frame_id {
         Some(frame) => page.evaluate_in_frame(expression, frame).await,
         None => page.evaluate(expression).await,
       }),
+      #[cfg(feature = "webdriver")]
       Self::Bidi(page) => Some(match frame_id {
         Some(fid) => page.evaluate_in_frame(expression, fid).await,
         None => page.evaluate(expression).await,
       }),
+      #[cfg(feature = "webdriver")]
       Self::WebDriver(_) => None,
     }
   }
@@ -590,10 +650,13 @@ impl AnyPage {
   /// the lazy injection on every call, so neither keeps state to forget.
   pub fn forget_engine(&self, frame_id: Option<&str>) {
     match self {
+      #[cfg(feature = "webdriver")]
       Self::Bidi(page) => page.forget_engine(frame_id),
+      #[cfg(feature = "webkit")]
       Self::WebKit(page) => page.forget_engine(),
+      #[cfg(feature = "firefox")]
       Self::Juggler(page) => page.forget_engine(),
-      Self::Cdp(_) | Self::WebDriver(_) => {},
+      _ => {},
     }
   }
 
@@ -612,12 +675,16 @@ impl AnyPage {
   pub async fn find_element(&self, selector: &str) -> Result<AnyElement> {
     match self {
       Self::Cdp(page) => page.find_element(selector).await,
+      #[cfg(feature = "webkit")]
       Self::WebKit(page) => page.find_element(selector).await,
+      #[cfg(feature = "firefox")]
       Self::Juggler(page) => page
         .find_element(selector)
         .await
         .map(|element| AnyElement::Juggler(juggler::JugglerElement::new(page.clone(), element))),
+      #[cfg(feature = "webdriver")]
       Self::Bidi(page) => page.find_element(selector).await,
+      #[cfg(feature = "webdriver")]
       Self::WebDriver(page) => page.find_element(selector).await.map(AnyElement::WebDriver),
     }
   }
@@ -639,12 +706,16 @@ impl AnyPage {
   pub async fn evaluate_to_element(&self, js: &str, frame_id: Option<&str>) -> Result<AnyElement> {
     match self {
       Self::Cdp(page) => page.evaluate_to_element(js, frame_id).await,
+      #[cfg(feature = "webkit")]
       Self::WebKit(page) => page.evaluate_to_element(js, frame_id).await,
+      #[cfg(feature = "firefox")]
       Self::Juggler(page) => page
         .evaluate_to_element(js, frame_id)
         .await
         .map(|element| AnyElement::Juggler(juggler::JugglerElement::new(page.clone(), element))),
+      #[cfg(feature = "webdriver")]
       Self::Bidi(page) => page.evaluate_to_element(js, frame_id).await,
+      #[cfg(feature = "webdriver")]
       Self::WebDriver(page) => page
         .in_frame(frame_id)?
         .evaluate_to_element(js)
@@ -683,12 +754,16 @@ impl AnyPage {
     };
     match self {
       Self::Cdp(p) => p.set_content_and_check(html, check_js).await,
+      #[cfg(feature = "webdriver")]
       Self::Bidi(p) => p.set_content_and_check(html, dom_content_loaded).await,
+      #[cfg(feature = "webkit")]
       Self::WebKit(p) => p.set_content_and_check(html, dom_content_loaded).await,
+      #[cfg(feature = "firefox")]
       Self::Juggler(p) => {
         p.set_content(html).await?;
         p.evaluate(check_js).await
       },
+      #[cfg(feature = "webdriver")]
       Self::WebDriver(p) => {
         p.set_content(html).await?;
         Ok(p.evaluate(check_js).await.ok().flatten())
@@ -715,9 +790,13 @@ impl AnyPage {
   pub async fn set_background_color(&self, color: Option<BackgroundColor>) -> Result<()> {
     match self {
       Self::Cdp(p) => p.set_background_color(color).await,
+      #[cfg(feature = "webkit")]
       Self::WebKit(p) => p.set_background_color(color).await,
+      #[cfg(feature = "firefox")]
       Self::Juggler(_) => juggler::JugglerPage::set_background_color(color),
+      #[cfg(feature = "webdriver")]
       Self::Bidi(_) => bidi::BidiPage::set_background_color(color),
+      #[cfg(feature = "webdriver")]
       Self::WebDriver(_) => webdriver::page::WebDriverPage::set_background_color(color),
     }
   }
@@ -733,16 +812,30 @@ impl AnyPage {
 
   /// # Errors
   ///
-  /// Forwards the error of the active backend's `accessibility_tree`.
+  /// As [`Self::accessibility_tree_with_depth`].
   pub async fn accessibility_tree(&self) -> Result<Vec<AxNodeData>> {
-    page_dispatch!(self, accessibility_tree())
+    self.accessibility_tree_with_depth(-1).await
   }
 
+  /// The page's accessibility tree down to `depth`, or all of it for `-1`:
+  /// Chromium's own, and elsewhere the one the injected engine makes, with
+  /// Playwright's roles and names.
+  ///
   /// # Errors
   ///
-  /// Forwards the error of the active backend's `accessibility_tree_with_depth`.
+  /// Returns an error when the browser refuses to tell its tree, or when a script of the engine
+  /// fails or throws, and `FerriError::Protocol` when what it answers is no tree.
   pub async fn accessibility_tree_with_depth(&self, depth: i32) -> Result<Vec<AxNodeData>> {
-    page_dispatch!(self, accessibility_tree_with_depth(depth))
+    if let Self::Cdp(page) = self {
+      return page.accessibility_tree_with_depth(depth).await;
+    }
+    self.ensure_engine_injected().await?;
+    self.evaluate(crate::selectors::AX_SUPPORT_JS).await?;
+    let tree = self
+      .evaluate(&format!("JSON.stringify(window.__fd.accessibilityTree({depth}))"))
+      .await?;
+    let tree = tree.as_ref().and_then(serde_json::Value::as_str).unwrap_or("[]");
+    super::ax::nodes_of(tree).map_err(|error| FerriError::protocol("accessibility tree", error.to_string()))
   }
 
   // ── Input ──
@@ -1042,8 +1135,9 @@ impl AnyPage {
   pub(crate) fn has_own_window(&self) -> bool {
     match self {
       Self::Cdp(page) => page.headful,
+      #[cfg(feature = "webdriver")]
       Self::Bidi(page) => page.session.is_headful(),
-      Self::WebKit(_) | Self::Juggler(_) | Self::WebDriver(_) => false,
+      _ => false,
     }
   }
 
@@ -1052,8 +1146,9 @@ impl AnyPage {
   pub(crate) async fn fill_window(&self, size: Option<(i64, i64)>) -> Result<()> {
     match self {
       Self::Cdp(page) => page.fill_window(size).await,
+      #[cfg(feature = "webdriver")]
       Self::Bidi(page) => page.fill_window(size).await,
-      Self::WebKit(_) | Self::Juggler(_) | Self::WebDriver(_) => Ok(()),
+      _ => Ok(()),
     }
   }
 
@@ -1134,13 +1229,16 @@ impl AnyPage {
   pub async fn set_proxy(&self, proxy: Option<crate::options::ProxyConfig>) -> Result<()> {
     match self {
       AnyPage::Cdp(p) => p.set_proxy(proxy).await,
+      #[cfg(feature = "webkit")]
       AnyPage::WebKit(p) => p.set_proxy(proxy).await,
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(p) => p.set_proxy(proxy).await,
+      #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(_) if proxy.is_some() => Err(FerriError::unsupported(
         "Classic WebDriver has no per-context proxy; set the proxy in the session's capabilities",
       )),
       // Juggler logs in with what the context was given.
-      AnyPage::Juggler(_) | AnyPage::WebDriver(_) => Ok(()),
+      _ => Ok(()),
     }
   }
 
@@ -1170,11 +1268,9 @@ impl AnyPage {
   pub async fn take_heap_snapshot(&self) -> Result<String> {
     match self {
       Self::Cdp(p) => p.take_heap_snapshot().await,
-      Self::WebKit(_) | Self::Juggler(_) | Self::Bidi(_) | Self::WebDriver(_) => {
-        Err(crate::error::FerriError::unsupported(
-          "heap snapshots are V8's format, so they are only available on Chromium (CDP backends)",
-        ))
-      },
+      _ => Err(crate::error::FerriError::unsupported(
+        "heap snapshots are V8's format, so they are only available on Chromium (CDP backends)",
+      )),
     }
   }
 
@@ -1189,9 +1285,9 @@ impl AnyPage {
   pub async fn start_cpu_profile(&self) -> Result<()> {
     match self {
       Self::Cdp(p) => p.start_cpu_profile().await,
-      Self::WebKit(_) | Self::Juggler(_) | Self::Bidi(_) | Self::WebDriver(_) => Err(
-        crate::error::FerriError::unsupported("CPU profiling is V8-only and only available on Chromium (CDP backends)"),
-      ),
+      _ => Err(crate::error::FerriError::unsupported(
+        "CPU profiling is V8-only and only available on Chromium (CDP backends)",
+      )),
     }
   }
 
@@ -1205,9 +1301,9 @@ impl AnyPage {
   pub async fn stop_cpu_profile(&self) -> Result<serde_json::Value> {
     match self {
       Self::Cdp(p) => p.stop_cpu_profile().await,
-      Self::WebKit(_) | Self::Juggler(_) | Self::Bidi(_) | Self::WebDriver(_) => Err(
-        crate::error::FerriError::unsupported("CPU profiling is V8-only and only available on Chromium (CDP backends)"),
-      ),
+      _ => Err(crate::error::FerriError::unsupported(
+        "CPU profiling is V8-only and only available on Chromium (CDP backends)",
+      )),
     }
   }
 
@@ -1218,10 +1314,14 @@ impl AnyPage {
   /// Forwards the error of the active backend's `start_tracing`.
   pub async fn start_tracing(&self, categories: Option<&[String]>) -> Result<()> {
     match self {
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(_) => Err(chromium_only("performance tracing")),
       AnyPage::Cdp(p) => p.start_tracing(categories).await,
+      #[cfg(feature = "webkit")]
       AnyPage::WebKit(p) => p.start_tracing(categories).await,
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(p) => p.start_tracing(categories).await,
+      #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(p) => p.start_tracing(categories).await,
     }
   }
@@ -1236,9 +1336,9 @@ impl AnyPage {
   pub async fn stop_tracing_raw(&self) -> Result<Vec<u8>> {
     match self {
       Self::Cdp(p) => p.stop_tracing_raw().await,
-      Self::WebKit(_) | Self::Juggler(_) | Self::Bidi(_) | Self::WebDriver(_) => Err(
-        crate::error::FerriError::unsupported("Performance tracing is Chromium-only (CDP backends)"),
-      ),
+      _ => Err(crate::error::FerriError::unsupported(
+        "Performance tracing is Chromium-only (CDP backends)",
+      )),
     }
   }
 
@@ -1247,10 +1347,14 @@ impl AnyPage {
   /// Forwards the error of the active backend's `stop_tracing`.
   pub async fn stop_tracing(&self) -> Result<Vec<serde_json::Value>> {
     match self {
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(_) => Err(chromium_only("performance tracing")),
       AnyPage::Cdp(p) => p.stop_tracing().await,
+      #[cfg(feature = "webkit")]
       AnyPage::WebKit(p) => p.stop_tracing().await,
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(p) => p.stop_tracing().await,
+      #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(p) => p.stop_tracing().await,
     }
   }
@@ -1260,10 +1364,14 @@ impl AnyPage {
   /// Forwards the error of the active backend's `metrics`.
   pub async fn metrics(&self) -> Result<Vec<MetricData>> {
     match self {
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(_) => Err(chromium_only("performance metrics")),
       AnyPage::Cdp(p) => p.metrics().await,
+      #[cfg(feature = "webkit")]
       AnyPage::WebKit(p) => p.metrics().await,
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(p) => p.metrics().await,
+      #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(p) => p.metrics().await,
     }
   }
@@ -1295,10 +1403,14 @@ impl AnyPage {
   /// Forwards the error of the active backend's `pdf`.
   pub async fn pdf(&self, opts: crate::options::PdfOptions) -> Result<Vec<u8>> {
     match self {
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(_) => Err(chromium_only("PDF generation")),
       AnyPage::Cdp(p) => p.pdf(opts).await,
+      #[cfg(feature = "webkit")]
       AnyPage::WebKit(p) => p.pdf(opts).await,
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(p) => p.pdf(opts).await,
+      #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(p) => p.pdf(opts).await,
     }
   }
@@ -1310,9 +1422,13 @@ impl AnyPage {
   pub(crate) fn screencast_hub(&self) -> Result<&screencast::ScreencastHub> {
     match self {
       AnyPage::Cdp(p) => Ok(&p.screencast_hub),
+      #[cfg(feature = "webkit")]
       AnyPage::WebKit(p) => Ok(&p.screencast_hub),
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(p) => Ok(&p.screencast_hub),
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(p) => Ok(&p.screencast_hub),
+      #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(_) => Err(FerriError::unsupported(
         "Classic WebDriver does not expose a screencast stream",
       )),
@@ -1338,7 +1454,7 @@ impl AnyPage {
   ) -> Option<tokio::sync::watch::Receiver<Option<cdp::recording::Recorded>>> {
     match self {
       AnyPage::Cdp(p) => p.start_screen_recording(params).await,
-      AnyPage::WebKit(_) | AnyPage::Juggler(_) | AnyPage::Bidi(_) | AnyPage::WebDriver(_) => None,
+      _ => None,
     }
   }
 
@@ -1357,12 +1473,16 @@ impl AnyPage {
       max_height,
     } = params;
     match self {
+      #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(_) => Err(FerriError::unsupported(
         "Classic WebDriver does not expose a screencast stream",
       )),
       AnyPage::Cdp(p) => p.start_screencast(quality, max_width, max_height).await,
+      #[cfg(feature = "webkit")]
       AnyPage::WebKit(p) => p.start_screencast(quality, max_width, max_height).await,
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(p) => p.start_screencast(quality, max_width, max_height).await,
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(p) => p.start_screencast(quality, max_width, max_height).await,
     }
   }
@@ -1389,9 +1509,13 @@ impl AnyPage {
   pub async fn set_input_files_element(&self, element: &AnyElement, paths: &[String]) -> Result<()> {
     match (self, element) {
       (AnyPage::Cdp(_), AnyElement::Cdp(e)) => e.set_input_files(paths).await,
+      #[cfg(feature = "webkit")]
       (AnyPage::WebKit(p), AnyElement::WebKit(e)) => p.set_input_files_element(e, paths).await,
+      #[cfg(feature = "firefox")]
       (AnyPage::Juggler(p), AnyElement::Juggler(e)) => p.set_input_files(e.remote(), paths).await,
+      #[cfg(feature = "webdriver")]
       (AnyPage::Bidi(p), AnyElement::Bidi(e)) => p.set_input_files_element(e, paths).await,
+      #[cfg(feature = "webdriver")]
       (AnyPage::WebDriver(_), AnyElement::WebDriver(e)) => e.set_input_files(paths).await,
       _ => Err(crate::error::FerriError::backend(
         "set_input_files: element does not belong to this page's backend",
@@ -1409,9 +1533,13 @@ impl AnyPage {
   pub fn page_guid(&self) -> String {
     match self {
       Self::Cdp(p) => p.session_parts().1.to_string(),
+      #[cfg(feature = "webkit")]
       Self::WebKit(p) => p.page_proxy_id().to_string(),
+      #[cfg(feature = "firefox")]
       Self::Juggler(p) => p.target_id().to_string(),
+      #[cfg(feature = "webdriver")]
       Self::Bidi(p) => p.page_guid(),
+      #[cfg(feature = "webdriver")]
       Self::WebDriver(p) => p.page_guid(),
     }
   }
@@ -1432,9 +1560,9 @@ impl AnyPage {
         let event_override = p.is_lightpanda().then(|| p.primary_session_id()).flatten();
         CdpSession::attach_to_target(transport, target_id, event_override).await
       },
-      Self::WebKit(_) | Self::Juggler(_) | Self::Bidi(_) | Self::WebDriver(_) => Err(
-        crate::error::FerriError::unsupported("CDP session is only available on Chromium (CDP backends)"),
-      ),
+      _ => Err(crate::error::FerriError::unsupported(
+        "CDP session is only available on Chromium (CDP backends)",
+      )),
     }
   }
 
@@ -1444,12 +1572,14 @@ impl AnyPage {
   ///
   /// Returns [`crate::error::FerriError::Unsupported`] off the `WebKit`
   /// backend.
+  #[cfg(feature = "webkit")]
   pub fn new_webkit_session(&self) -> Result<crate::webkit_session::WebKitSession> {
     match self {
+      #[cfg(feature = "webkit")]
       Self::WebKit(p) => Ok(crate::webkit_session::WebKitSession::new(p.clone())),
-      Self::Cdp(_) | Self::Juggler(_) | Self::Bidi(_) | Self::WebDriver(_) => Err(
-        crate::error::FerriError::unsupported("WebKit session is only available on the webkit backend"),
-      ),
+      _ => Err(crate::error::FerriError::unsupported(
+        "WebKit session is only available on the webkit backend",
+      )),
     }
   }
 
@@ -1505,7 +1635,7 @@ impl AnyPage {
   pub(crate) fn cdp_target_id(&self) -> Option<&str> {
     match self {
       Self::Cdp(p) => Some(&p.target_id),
-      Self::WebKit(_) | Self::Juggler(_) | Self::Bidi(_) | Self::WebDriver(_) => None,
+      _ => None,
     }
   }
 
@@ -1518,7 +1648,7 @@ impl AnyPage {
         p.download_behavior_enabled.load(std::sync::atomic::Ordering::Relaxed)
           || !p.accept_downloads.load(std::sync::atomic::Ordering::Relaxed)
       },
-      Self::WebKit(_) | Self::Juggler(_) | Self::Bidi(_) | Self::WebDriver(_) => false,
+      _ => false,
     }
   }
 
@@ -1566,12 +1696,16 @@ impl AnyPage {
     let binding = self.page_binding(binding);
     match self {
       AnyPage::Cdp(p) => p.expose_binding_pre_doc(name, binding).await,
+      #[cfg(feature = "webkit")]
       AnyPage::WebKit(p) => p.expose_binding_pre_doc(name, binding).await,
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(p) => {
         p.inherit_binding(name, binding).await;
         Ok(())
       },
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(p) => p.expose_context_binding(name, binding).await,
+      #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(p) => p.expose_binding(name, binding).await,
     }
   }
@@ -1581,7 +1715,9 @@ impl AnyPage {
   /// registers it on the context, where the popup inherits it.
   pub(crate) async fn expose_context_binding(&self, name: &str, binding: crate::events::ExposedBinding) -> Result<()> {
     match self {
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(p) => p.expose_context_binding(name, self.page_binding(binding)).await,
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(p) => p.expose_context_binding(name, self.page_binding(binding)).await,
       _ => self.expose_binding(name, binding).await,
     }
@@ -1590,7 +1726,9 @@ impl AnyPage {
   /// [`Self::expose_callback`] for a callback the page's whole context has.
   pub(crate) async fn expose_context_callback(&self, name: &str, binding: crate::events::ExposedBinding) -> Result<()> {
     match self {
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(p) => p.expose_context_callback(name, self.page_binding(binding)).await,
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(p) => p.expose_context_callback(name, self.page_binding(binding)).await,
       _ => self.expose_callback(name, binding).await,
     }
@@ -1600,7 +1738,9 @@ impl AnyPage {
   /// `key` naming it across the context's pages.
   pub(crate) async fn add_context_init_script(&self, key: u64, source: &str) -> Result<String> {
     match self {
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(p) => p.add_context_init_script(key, source).await,
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(p) => p.add_context_init_script(key, source).await,
       _ => self.add_init_script(source).await,
     }
@@ -1638,12 +1778,16 @@ impl AnyPage {
     let binding = self.page_binding(binding);
     match self {
       AnyPage::Cdp(p) => p.expose_callback_pre_doc(name, binding).await,
+      #[cfg(feature = "webkit")]
       AnyPage::WebKit(p) => p.expose_callback_pre_doc(name, binding).await,
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(p) => {
         p.inherit_binding(name, binding).await;
         Ok(())
       },
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(p) => p.expose_context_callback(name, binding).await,
+      #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(p) => p.expose_callback(name, binding).await,
     }
   }
@@ -1651,9 +1795,13 @@ impl AnyPage {
   pub async fn remove_callback(&self, name: &str) {
     match self {
       AnyPage::Cdp(p) => p.remove_callback(name).await,
+      #[cfg(feature = "webkit")]
       AnyPage::WebKit(p) => p.remove_callback(name).await,
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(p) => p.remove_callback(name).await,
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(p) => p.remove_callback(name).await,
+      #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(_) => {},
     }
   }
@@ -1713,7 +1861,9 @@ impl AnyPage {
       (Self::Cdp(p), HandleRemote::Cdp { object_id, session_id }) => {
         p.release_object_in_session(object_id, session_id.as_deref()).await
       },
+      #[cfg(feature = "webkit")]
       (Self::WebKit(p), HandleRemote::WebKit(obj)) => p.release_object(obj).await,
+      #[cfg(feature = "firefox")]
       (Self::Juggler(p), HandleRemote::Juggler { context, object }) => {
         let remote = juggler::Remote {
           context: Arc::clone(context),
@@ -1721,7 +1871,9 @@ impl AnyPage {
         };
         p.release(&remote).await
       },
+      #[cfg(feature = "webdriver")]
       (Self::Bidi(p), HandleRemote::Bidi { shared_id, handle }) => p.release_handle(shared_id, handle.as_deref()).await,
+      #[cfg(feature = "webdriver")]
       (Self::WebDriver(p), HandleRemote::WebDriver { id, frame, element }) => {
         p.release_handle(id, frame, *element).await
       },
@@ -1754,6 +1906,7 @@ pub fn element_from_remote(
     (AnyPage::Cdp(p), HandleRemote::Cdp { object_id, session_id }) => Ok(AnyElement::Cdp(
       p.element_from_object_id(Arc::clone(object_id), session_id.clone()),
     )),
+    #[cfg(feature = "firefox")]
     (AnyPage::Juggler(p), HandleRemote::Juggler { context, object }) => {
       let remote = juggler::Remote {
         context: Arc::clone(context),
@@ -1761,12 +1914,15 @@ pub fn element_from_remote(
       };
       Ok(AnyElement::Juggler(juggler::JugglerElement::new(p.clone(), remote)))
     },
+    #[cfg(feature = "webkit")]
     (AnyPage::WebKit(p), HandleRemote::WebKit(obj)) => {
       Ok(AnyElement::WebKit(p.element_from_object_id(obj.to_string())))
     },
+    #[cfg(feature = "webdriver")]
     (AnyPage::Bidi(p), HandleRemote::Bidi { shared_id, .. }) => {
       Ok(AnyElement::Bidi(p.element_from_shared_id(shared_id.clone())))
     },
+    #[cfg(feature = "webdriver")]
     (
       AnyPage::WebDriver(p),
       HandleRemote::WebDriver {
@@ -1802,15 +1958,19 @@ pub async fn element_handle_remote(element: &AnyElement) -> crate::error::Result
         session_id: e.session_id(),
       })
     },
+    #[cfg(feature = "webkit")]
     AnyElement::WebKit(e) => Ok(HandleRemote::WebKit(std::sync::Arc::from(e.object_id()))),
+    #[cfg(feature = "firefox")]
     AnyElement::Juggler(e) => Ok(HandleRemote::Juggler {
       context: Arc::clone(&e.remote().context),
       object: Arc::clone(&e.remote().object),
     }),
+    #[cfg(feature = "webdriver")]
     AnyElement::Bidi(e) => Ok(HandleRemote::Bidi {
       shared_id: e.shared_id.clone(),
       handle: None,
     }),
+    #[cfg(feature = "webdriver")]
     AnyElement::WebDriver(e) => Ok(HandleRemote::WebDriver {
       id: e.reference.id.clone(),
       frame: e.page.frame_id(),

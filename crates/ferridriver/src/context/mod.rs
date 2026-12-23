@@ -675,7 +675,7 @@ impl ContextRef {
 
     if let Some(size) = window
       // Firefox opens every page in a window of its own, Chromium the pages of a context in one.
-      && (options.window || matches!(page.inner(), AnyPage::Bidi(_)) || self.state.read().await.open_page_count(&composite) == 1)
+      && (options.window || page.inner().kind() == crate::backend::BackendKind::Bidi || self.state.read().await.open_page_count(&composite) == 1)
     {
       page.set_window_size(size.width, size.height).await?;
     }
@@ -823,6 +823,7 @@ impl ContextRef {
   /// Returns [`crate::error::FerriError::InvalidArgument`] for a page of
   /// another context, and [`crate::error::FerriError::Unsupported`] on
   /// Chromium, `BiDi`, and `WebDriver`.
+  #[cfg(feature = "webkit")]
   pub fn new_webkit_session(&self, page: &Page) -> Result<crate::webkit_session::WebKitSession> {
     if page.context().map(Self::composite) != Some(self.composite()) {
       return Err(crate::error::FerriError::invalid_argument(

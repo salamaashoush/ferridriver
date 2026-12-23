@@ -17,7 +17,7 @@ pub(super) async fn discover_ws_with_headers(
       return Err(FerriError::invalid_argument("url", "CDP discovery requires an HTTP or HTTPS endpoint"));
     }
     url.set_path(&format!("{}/json/version", url.path().trim_end_matches('/')));
-    let response = crate::backend::webdriver::http_client(headers)?.get(url.clone()).send().await
+    let response = crate::backend::http::http_client(headers)?.get(url.clone()).send().await
       .map_err(|error| FerriError::backend(format!("CDP discovery request failed: {error}")))?;
     if !response.status().is_success() {
       return Err(FerriError::backend(format!(

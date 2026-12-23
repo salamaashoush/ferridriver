@@ -4,27 +4,10 @@ use serde_json::{Value, json};
 
 use super::browser::WebDriverBrowser;
 use super::session::WebDriverSession;
-use crate::backend::{AnyBrowser, BackendKind, bidi::BidiBrowser};
+use crate::backend::{AnyBrowser, WebDriverProtocol, bidi::BidiBrowser};
 use crate::error::{FerriError, Result};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum WebDriverProtocol {
-  #[default]
-  Auto,
-  Classic,
-  Bidi,
-}
-
 impl WebDriverProtocol {
-  #[must_use]
-  pub fn from_backend(backend: Option<BackendKind>) -> Self {
-    match backend {
-      Some(BackendKind::WebDriver) => Self::Classic,
-      Some(BackendKind::Bidi) => Self::Bidi,
-      _ => Self::Auto,
-    }
-  }
-
   fn resolve(self, capabilities: Option<&Value>) -> Result<Self> {
     if capabilities.is_some_and(|value| !value.is_object()) {
       return Err(FerriError::invalid_argument("capabilities", "expected an object"));
@@ -60,7 +43,7 @@ pub(crate) async fn connect(
     .unwrap_or(browser_name);
   if protocol != WebDriverProtocol::Bidi
     && effective_name.eq_ignore_ascii_case("chrome")
-    && super::uses_android_chrome(capabilities)
+    && crate::android::is_appium_chrome(capabilities)
   {
     return super::connect_android_chrome(
       endpoint,

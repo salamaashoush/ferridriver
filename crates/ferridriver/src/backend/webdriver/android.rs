@@ -3,10 +3,10 @@ use std::sync::Arc;
 use ferridriver_webdriver_proto::document::ExecuteSync;
 use serde_json::{Value, json};
 
-use super::WebDriverProtocol;
 use super::browser::WebDriverBrowser;
 use super::session::{CreatedSession, Target, WebDriverSession, requiring};
 use crate::backend::AnyBrowser;
+use crate::backend::WebDriverProtocol;
 use crate::error::{FerriError, Result};
 
 #[cfg(test)]

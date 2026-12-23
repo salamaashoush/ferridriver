@@ -653,6 +653,7 @@ impl ElementHandle {
   /// Forwards backend error on protocol failure / page-side exception.
   pub async fn content_frame(&self) -> Result<Option<crate::frame::Frame>> {
     self.ensure_live()?;
+    #[cfg(feature = "webdriver")]
     if let AnyElement::WebDriver(element) = &*self.element {
       return Ok(
         element
@@ -677,6 +678,7 @@ impl ElementHandle {
     // BiDi deterministic path: the iframe's `contentWindow` serialises
     // with its child browsing-context id (works for srcdoc / data: /
     // nested / re-attached, unlike the name/url heuristic).
+    #[cfg(feature = "webdriver")]
     if let AnyElement::Bidi(be) = &*self.element
       && let Ok(Some(ctx)) = be.content_frame_context().await
     {

@@ -91,6 +91,13 @@ leak-check *args:
 lint:
   cargo clippy --workspace --all-targets -- -D warnings
 
+# The library with each browser alone beside Chromium. The workspace has them
+# all on, so nothing else notices code that needs one left out.
+lint-browsers:
+  for browsers in "" firefox webkit webdriver; do \
+    cargo check -p ferridriver --no-default-features --features "$browsers" --config 'build.warnings="deny"' || exit 1; \
+  done
+
 # Format check
 fmt:
   cargo fmt --all -- --check

@@ -14,15 +14,20 @@ categories.workspace = true
 [lints]
 workspace = true
 
+[features]
+bidi = ["dep:ferridriver-bidi-proto", "dep:arc-swap", "dep:dashmap"]
+juggler = ["dep:ferridriver-juggler-proto"]
+webkit = ["dep:ferridriver-webkit-proto"]
+
 [dependencies]
-arc-swap = { workspace = true }
-dashmap = { workspace = true }
-ferridriver-bidi-proto = { workspace = true }
+arc-swap = { workspace = true, optional = true }
+dashmap = { workspace = true, optional = true }
+ferridriver-bidi-proto = { workspace = true, optional = true }
 ferridriver-driver = { workspace = true }
 ferridriver-error = { workspace = true }
-ferridriver-juggler-proto = { workspace = true }
+ferridriver-juggler-proto = { workspace = true, optional = true }
 ferridriver-types = { workspace = true }
-ferridriver-webkit-proto = { workspace = true }
+ferridriver-webkit-proto = { workspace = true, optional = true }
 futures = { workspace = true }
 memchr = "2"
 rustc-hash = "2"

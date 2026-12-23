@@ -91,7 +91,7 @@ mod browser_launch_ownership_tests {
       ConnectMode::WebDriver {
         endpoint,
         browser_name: "safari".into(),
-        protocol: ferridriver::backend::webdriver::WebDriverProtocol::Classic,
+        protocol: ferridriver::backend::WebDriverProtocol::Classic,
         capabilities: None,
         headers: None,
         timeout: Some(2000),

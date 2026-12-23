@@ -293,7 +293,7 @@ impl PoolBackend for RealPoolBackend {
 
   fn launch<'a>(&'a self, fingerprint: &'a LaunchFingerprint) -> BoxFut<'a, Result<Self::BrowserHandle>> {
     Box::pin(async move {
-      let browser_type = browser_type_for(fingerprint.browser);
+      let browser_type = BrowserType::of(fingerprint.browser);
       browser_type.launch(fingerprint.to_launch_options()).await
     })
   }
@@ -323,17 +323,6 @@ impl PoolBackend for RealPoolBackend {
       let divisor = u64::try_from(active_browsers.max(1)).unwrap_or(1);
       total / divisor
     })
-  }
-}
-
-fn browser_type_for(kind: BrowserKind) -> BrowserType {
-  match kind {
-    BrowserKind::Chromium => BrowserType::chromium(),
-    BrowserKind::Firefox => BrowserType::firefox(),
-    BrowserKind::WebKit => BrowserType::webkit(),
-    BrowserKind::Safari => BrowserType::safari(),
-    BrowserKind::Ladybird => BrowserType::ladybird(),
-    BrowserKind::Lightpanda => BrowserType::lightpanda(),
   }
 }
 

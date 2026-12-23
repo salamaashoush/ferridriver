@@ -15,6 +15,11 @@ workspace = true
 
 [features]
 default = []
+# Browsers beside Chromium, as `ferridriver` has them.
+firefox = ["ferridriver/firefox"]
+webkit = ["ferridriver/webkit"]
+webdriver = ["ferridriver/webdriver"]
+all-browsers = ["ferridriver/all-browsers"]
 audit = ["ferridriver-expect/audit"]
 watch-ui = ["dep:ratatui", "dep:crossterm", "dep:notify", "dep:notify-debouncer-mini"]
 ui-server = [

@@ -17,7 +17,7 @@ default = []
 script-debug = ["dep:ferridriver-script"]
 
 [dependencies]
-ferridriver = { path = "../../crates/ferridriver" }
+ferridriver = { path = "../../crates/ferridriver", features = ["all-browsers"] }
 ferridriver-test = { path = "../../crates/ferridriver-test" }
 ferridriver-script = { path = "../../crates/ferridriver-script", optional = true }
 tokio = { workspace = true }

@@ -731,7 +731,7 @@ pub enum ConnectMode {
   WebDriver {
     endpoint: String,
     browser_name: String,
-    protocol: crate::backend::webdriver::WebDriverProtocol,
+    protocol: crate::backend::WebDriverProtocol,
     capabilities: Option<serde_json::Value>,
     headers: Option<rustc_hash::FxHashMap<String, String>>,
     timeout: Option<u64>,
@@ -1595,6 +1595,8 @@ mod launch;
 mod sessions;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "webdriver")]
+mod webdriver;
 
 #[cfg(test)]
 mod adoption_tests;

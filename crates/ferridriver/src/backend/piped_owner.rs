@@ -11,6 +11,7 @@ pub(crate) trait PipedConnection: Send + Sync + 'static {
   fn close(&self) -> impl Future<Output = crate::Result<()>> + Send;
 }
 
+#[cfg(feature = "webkit")]
 impl PipedConnection for super::webkit::Connection {
   fn request_close(&self) -> bool {
     self.request_browser_close().is_ok()
@@ -25,6 +26,7 @@ impl PipedConnection for super::webkit::Connection {
   }
 }
 
+#[cfg(feature = "firefox")]
 impl PipedConnection for super::juggler::Connection {
   fn request_close(&self) -> bool {
     Self::request_close(self).is_ok()

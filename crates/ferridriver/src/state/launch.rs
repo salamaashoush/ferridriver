@@ -986,7 +986,7 @@ impl EffectiveLaunch {
   /// # Errors
   ///
   /// Returns [`FerriError::Unsupported`] naming the backend.
-  fn reject_ignore_default_args(&self, backend: &str) -> Result<()> {
+  pub(super) fn reject_ignore_default_args(&self, backend: &str) -> Result<()> {
     if self.ignore_default_args.is_none() {
       return Ok(());
     }
@@ -1320,13 +1320,19 @@ impl LaunchSpec {
       return Ok(browser);
     }
     match eff.backend_kind {
+      BackendKind::CdpPipe | BackendKind::CdpWs => Box::pin(launch_chromium(eff)).await,
+      #[cfg(feature = "webkit")]
+      BackendKind::WebKit => Box::pin(launch_webkit(eff)).await,
+      #[cfg(feature = "firefox")]
+      BackendKind::Juggler => Box::pin(launch_playwright_firefox(eff)).await,
+      #[cfg(feature = "webdriver")]
+      BackendKind::Bidi => Box::pin(super::webdriver::launch_stock_firefox(eff)).await,
+      #[cfg(feature = "webdriver")]
       BackendKind::WebDriver => Err(FerriError::unsupported(
         "Local Classic WebDriver launching currently requires Safari; use a WebDriver endpoint for other installed drivers",
       )),
-      BackendKind::CdpPipe | BackendKind::CdpWs => Box::pin(launch_chromium(eff)).await,
-      BackendKind::WebKit => Box::pin(launch_webkit(eff)).await,
-      BackendKind::Juggler => Box::pin(launch_playwright_firefox(eff)).await,
-      BackendKind::Bidi => Box::pin(launch_stock_firefox(eff)).await,
+      #[cfg(not(all(feature = "webkit", feature = "firefox", feature = "webdriver")))]
+      left_out => Err(left_out.left_out()),
     }
   }
 }
@@ -1365,6 +1371,7 @@ fn named_executable(eff: &EffectiveLaunch) -> Option<std::path::PathBuf> {
   (!eff.chromium_path.is_empty()).then(|| std::path::PathBuf::from(&eff.chromium_path))
 }
 
+#[cfg(feature = "webkit")]
 async fn launch_webkit(eff: &EffectiveLaunch) -> Result<AnyBrowser> {
   use crate::backend::webkit::{LaunchConfig, WebKitBrowser};
   eff.reject_ignore_default_args("webkit")?;
@@ -1380,6 +1387,7 @@ async fn launch_webkit(eff: &EffectiveLaunch) -> Result<AnyBrowser> {
   Ok(AnyBrowser::WebKit(WebKitBrowser::launch(&config).await?))
 }
 
+#[cfg(feature = "firefox")]
 async fn launch_playwright_firefox(eff: &EffectiveLaunch) -> Result<AnyBrowser> {
   use crate::backend::juggler::{JugglerBrowser, launcher::LaunchConfig};
   eff.reject_ignore_default_args("juggler")?;
@@ -1397,105 +1405,17 @@ async fn launch_playwright_firefox(eff: &EffectiveLaunch) -> Result<AnyBrowser> 
   ))
 }
 
-async fn launch_stock_firefox(eff: &EffectiveLaunch) -> Result<AnyBrowser> {
-  use crate::backend::bidi::BidiBrowser;
-  eff.reject_ignore_default_args("bidi")?;
-  let mut flags = eff.args.clone();
-  if eff.headless {
-    flags.push("--headless".into());
-  }
-  // Firefox takes no proxy switch: the proxy is a session capability,
-  // so it goes into `session.new` rather than onto the command line.
-  let browser = BidiBrowser::launch_with_flags(
-    &eff.chromium_path,
-    &flags,
-    &eff.env,
-    eff.user_data_dir.as_deref().map(std::path::Path::new),
-    eff.proxy.as_ref(),
-    eff.firefox_user_prefs.as_ref(),
-  )
-  .await?;
-  Ok(AnyBrowser::Bidi(browser))
-}
-
 /// Launch a product that has a launcher of its own rather than the
 /// backend's browser spawn; `None` for every other product.
 pub(super) async fn launch_with_own_launcher(eff: &EffectiveLaunch) -> Result<Option<AnyBrowser>> {
   Ok(Some(match eff.browser_kind {
-    crate::options::BrowserKind::Safari => launch_safari(eff).await?,
-    crate::options::BrowserKind::Ladybird => launch_ladybird(eff).await?,
+    #[cfg(feature = "webdriver")]
+    crate::options::BrowserKind::Safari => super::webdriver::launch_safari(eff).await?,
+    #[cfg(feature = "webdriver")]
+    crate::options::BrowserKind::Ladybird => super::webdriver::launch_ladybird(eff).await?,
     crate::options::BrowserKind::Lightpanda => launch_lightpanda(eff).await?,
     _ => return Ok(None),
   }))
-}
-
-pub(super) async fn launch_safari(eff: &EffectiveLaunch) -> Result<AnyBrowser> {
-  eff.reject_ignore_default_args("safari")?;
-  if eff.headless || eff.user_data_dir.is_some() || !eff.args.is_empty() || eff.proxy.is_some() {
-    return Err(FerriError::unsupported(
-      "Safari does not support headless mode, custom profiles, browser arguments, or a launch proxy",
-    ));
-  }
-  if eff.backend_kind == BackendKind::WebDriver {
-    Ok(AnyBrowser::WebDriver(
-      Box::pin(crate::backend::webdriver::browser::WebDriverBrowser::launch_safari(
-        &eff.env,
-        eff.launch_timeout,
-      ))
-      .await?,
-    ))
-  } else {
-    Ok(AnyBrowser::Bidi(
-      Box::pin(crate::backend::bidi::BidiBrowser::launch_safari(
-        &eff.env,
-        eff.launch_timeout,
-      ))
-      .await?,
-    ))
-  }
-}
-
-/// Ladybird is launched through the `WebDriver` service it ships, which
-/// builds the browser's command line itself: there is no channel for
-/// browser arguments or a launch proxy.
-pub(super) async fn launch_ladybird(eff: &EffectiveLaunch) -> Result<AnyBrowser> {
-  eff.reject_ignore_default_args("ladybird")?;
-  if !eff.args.is_empty() || eff.proxy.is_some() {
-    return Err(FerriError::unsupported(
-      "Ladybird's WebDriver service accepts no browser arguments or launch proxy",
-    ));
-  }
-  // `chromium_path` is the resolved executable of whichever browser this is.
-  let browser = if eff.chromium_path.is_empty() {
-    std::path::PathBuf::from(detect_ladybird()?)
-  } else {
-    std::path::PathBuf::from(&eff.chromium_path)
-  };
-  let webdriver = crate::backend::webdriver::launcher::ladybird_webdriver(&browser)?;
-  let user_data_dir = eff.user_data_dir.as_deref().map(std::path::Path::new);
-  if eff.backend_kind == BackendKind::WebDriver {
-    Ok(AnyBrowser::WebDriver(
-      Box::pin(crate::backend::webdriver::browser::WebDriverBrowser::launch_ladybird(
-        &webdriver,
-        eff.headless,
-        user_data_dir,
-        &eff.env,
-        eff.launch_timeout,
-      ))
-      .await?,
-    ))
-  } else {
-    Ok(AnyBrowser::Bidi(
-      Box::pin(crate::backend::bidi::BidiBrowser::launch_ladybird(
-        &webdriver,
-        eff.headless,
-        user_data_dir,
-        &eff.env,
-        eff.launch_timeout,
-      ))
-      .await?,
-    ))
-  }
 }
 
 /// Lightpanda serves CDP itself; its arguments are `lightpanda serve`
@@ -1574,42 +1494,6 @@ pub(super) fn resolve_with_prefix(resolver: &InstanceResolverFn, instance_name: 
   resolver(prefix)
 }
 
-pub(super) async fn connect_classic(mode: &ConnectMode) -> Result<AnyBrowser> {
-  let browser = match mode {
-    ConnectMode::WebDriver {
-      endpoint,
-      browser_name,
-      capabilities,
-      headers,
-      timeout,
-      ..
-    } => {
-      crate::backend::webdriver::browser::WebDriverBrowser::connect(
-        endpoint,
-        browser_name,
-        capabilities.as_ref(),
-        headers.as_ref(),
-        *timeout,
-      )
-      .await?
-    },
-    ConnectMode::ConnectUrl(endpoint) => {
-      crate::backend::webdriver::browser::WebDriverBrowser::connect(endpoint, "safari", None, None, None).await?
-    },
-    ConnectMode::ConnectUrlWith { url, headers, timeout } => {
-      crate::backend::webdriver::browser::WebDriverBrowser::connect(url, "safari", None, headers.as_ref(), *timeout)
-        .await?
-    },
-    _ => {
-      return Err(FerriError::invalid_argument(
-        "endpoint",
-        "Classic WebDriver requires an HTTP endpoint",
-      ));
-    },
-  };
-  Ok(AnyBrowser::WebDriver(browser))
-}
-
 /// Attach to a browser someone else is running. CDP uses discovery for HTTP
 /// endpoints; `BiDi` accepts either its direct WebSocket endpoint or a W3C
 /// `WebDriver` endpoint that negotiates `webSocketUrl` during session creation.
@@ -1637,52 +1521,18 @@ pub(super) async fn connect_browser(
   if let ConnectMode::Device { target, headless } = mode {
     return match target {
       crate::device::DeviceTarget::Android(options) => crate::android::launch(options, *headless, args).await,
+      #[cfg(feature = "webdriver")]
       crate::device::DeviceTarget::Ios(options) => Box::pin(crate::ios::launch(options, *headless)).await,
+      #[cfg(not(feature = "webdriver"))]
+      crate::device::DeviceTarget::Ios(_) => Err(BackendKind::WebDriver.left_out()),
     };
   }
-  if let ConnectMode::WebDriver {
-    endpoint,
-    browser_name,
-    protocol,
-    capabilities,
-    headers,
-    timeout,
-  } = mode
-  {
-    return Box::pin(crate::backend::webdriver::connect(
-      endpoint,
-      browser_name,
-      capabilities.as_ref(),
-      headers.as_ref(),
-      *timeout,
-      *protocol,
-    ))
-    .await;
+  #[cfg(feature = "webdriver")]
+  if let Some(browser) = Box::pin(super::webdriver::connect(mode, backend_kind, headers)).await? {
+    return Ok(browser);
   }
-  if backend_kind == BackendKind::WebDriver {
-    return connect_classic(mode).await;
-  }
-  if backend_kind == BackendKind::Bidi {
-    let endpoint = match mode {
-      ConnectMode::ConnectUrl(endpoint) | ConnectMode::ConnectUrlWith { url: endpoint, .. }
-        if endpoint.starts_with("http://") || endpoint.starts_with("https://") =>
-      {
-        return Ok(AnyBrowser::Bidi(
-          Box::pin(crate::backend::bidi::BidiBrowser::connect_webdriver(
-            endpoint, "firefox", None, headers, None,
-          ))
-          .await?,
-        ));
-      },
-      ConnectMode::ConnectUrl(endpoint) | ConnectMode::ConnectUrlWith { url: endpoint, .. } => endpoint,
-      _ => return Err(FerriError::unsupported("WebDriver BiDi requires a WebSocket endpoint")),
-    };
-    return Ok(AnyBrowser::Bidi(
-      Box::pin(crate::backend::bidi::BidiBrowser::connect_with_headers(
-        endpoint, headers,
-      ))
-      .await?,
-    ));
+  if backend_kind.feature().is_some() || matches!(mode, ConnectMode::WebDriver { .. }) {
+    return Err(backend_kind.left_out());
   }
   let ws_url = match mode {
     ConnectMode::ConnectUrl(url) | ConnectMode::ConnectUrlWith { url, .. }

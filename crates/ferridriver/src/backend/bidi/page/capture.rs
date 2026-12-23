@@ -7,8 +7,8 @@ use ferridriver_bidi_proto::browsing_context::{
 };
 
 use super::{
-  Arc, AxNodeData, AxProperty, BackgroundColor, BidiPage, Engine, FerriError, ImageFormat, Ordering, Result,
-  ScreenshotCapture, ScreenshotScale, to_css_pixels,
+  Arc, BackgroundColor, BidiPage, Engine, FerriError, ImageFormat, Ordering, Result, ScreenshotCapture,
+  ScreenshotScale, to_css_pixels,
 };
 
 impl BidiPage {
@@ -99,122 +99,6 @@ impl BidiPage {
   }
 
   // ── Accessibility ───────────────────────────────────────────────────────
-
-  /// # Errors
-  ///
-  /// Returns an error when injecting the selector engine or one of the `script.evaluate` calls
-  /// fails or throws, or when the returned tree is not valid JSON.
-  pub async fn accessibility_tree(&self) -> Result<Vec<AxNodeData>> {
-    self.accessibility_tree_with_depth(-1).await
-  }
-
-  /// # Errors
-  ///
-  /// Returns an error when injecting the selector engine or one of the `script.evaluate` calls
-  /// fails or throws, or when the returned tree is not valid JSON.
-  pub async fn accessibility_tree_with_depth(&self, max_depth: i32) -> Result<Vec<AxNodeData>> {
-    let fd = self.injected_script().await?;
-    self
-      .evaluate_in(crate::selectors::AX_SUPPORT_JS, &self.context_id)
-      .await?;
-    // Use the shared JS accessibility tree helper from window.__fd.accessibilityTree().
-    // This uses Playwright's ARIA role/name computation and tags elements with data-fdref
-    // for ref resolution. Shared between BiDi and WebKit backends.
-    let result = self
-      .evaluate_in(
-        &format!("JSON.stringify({fd}.accessibilityTree({max_depth}))"),
-        &self.context_id,
-      )
-      .await?;
-
-    let json_str = result
-      .and_then(|v| v.as_str().map(String::from))
-      .unwrap_or_else(|| "[]".into());
-    let arr: Vec<serde_json::Value> = serde_json::from_str(&json_str)
-      .map_err(|e| FerriError::protocol("script.evaluate", format!("accessibility_tree parse: {e}")))?;
-
-    let mut nodes = Vec::with_capacity(arr.len());
-    for item in &arr {
-      let mut properties = Vec::new();
-      // Extract rich properties from the JS helper
-      if let Some(checked) = item.get("checked").and_then(|v| v.as_str())
-        && !checked.is_empty()
-      {
-        properties.push(AxProperty {
-          name: "checked".into(),
-          value: Some(serde_json::Value::String(checked.into())),
-        });
-      }
-      if item
-        .get("disabled")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-      {
-        properties.push(AxProperty {
-          name: "disabled".into(),
-          value: Some(serde_json::Value::Bool(true)),
-        });
-      }
-      if item
-        .get("readonly")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-      {
-        properties.push(AxProperty {
-          name: "readonly".into(),
-          value: Some(serde_json::Value::Bool(true)),
-        });
-      }
-      let level = item.get("level").and_then(serde_json::Value::as_i64).unwrap_or(0);
-      if level > 0 {
-        properties.push(AxProperty {
-          name: "level".into(),
-          value: Some(serde_json::json!(level)),
-        });
-      }
-      if let Some(expanded) = item.get("expanded").and_then(|v| v.as_str())
-        && !expanded.is_empty()
-      {
-        properties.push(AxProperty {
-          name: "expanded".into(),
-          value: Some(serde_json::Value::String(expanded.into())),
-        });
-      }
-      if item
-        .get("required")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-      {
-        properties.push(AxProperty {
-          name: "required".into(),
-          value: Some(serde_json::Value::Bool(true)),
-        });
-      }
-      if let Some(url) = item.get("url").and_then(|v| v.as_str())
-        && !url.is_empty()
-      {
-        properties.push(AxProperty {
-          name: "url".into(),
-          value: Some(serde_json::Value::String(url.into())),
-        });
-      }
-
-      nodes.push(AxNodeData {
-        node_id: item.get("nodeId").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        parent_id: item.get("parentId").and_then(|v| v.as_str()).map(String::from),
-        backend_dom_node_id: item.get("backendId").and_then(serde_json::Value::as_i64),
-        ignored: item
-          .get("ignored")
-          .and_then(serde_json::Value::as_bool)
-          .unwrap_or(false),
-        role: item.get("role").and_then(|v| v.as_str()).map(String::from),
-        name: item.get("name").and_then(|v| v.as_str()).map(String::from),
-        description: item.get("description").and_then(|v| v.as_str()).map(String::from),
-        properties,
-      });
-    }
-    Ok(nodes)
-  }
 
   // ── Element screenshot ──────────────────────────────────────────────────
 

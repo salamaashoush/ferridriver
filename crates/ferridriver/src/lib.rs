@@ -22,6 +22,19 @@
 //! let md = page.markdown().await?;
 //! ```
 
+#![cfg_attr(
+  not(all(feature = "firefox", feature = "webkit", feature = "webdriver")),
+  allow(
+    dead_code,
+    irrefutable_let_patterns,
+    unreachable_code,
+    unused_imports,
+    unused_variables,
+    unreachable_patterns,
+    reason = "what the browsers share has parts only a browser left out uses; a build with all of them has none"
+  )
+)]
+
 // ── Public API (Playwright-compatible) ──
 pub mod abort;
 pub mod accessibility;
@@ -92,7 +105,13 @@ pub mod web_mcp;
 pub use action::Action;
 pub use browser::Browser;
 pub use browser_resources::BrowserResources;
-pub use browser_type::{BrowserType, chromium, firefox, ladybird, lightpanda, safari, webkit};
+#[cfg(feature = "firefox")]
+pub use browser_type::firefox;
+#[cfg(feature = "webkit")]
+pub use browser_type::webkit;
+pub use browser_type::{BrowserType, chromium, lightpanda};
+#[cfg(feature = "webdriver")]
+pub use browser_type::{ladybird, safari};
 pub use cdp_session::{CdpSendOptions, CdpSession};
 pub use clock::Clock;
 pub use context::{BrowserContext, ContextRef};
@@ -114,7 +133,11 @@ pub use video::Video;
 /// Commonly used browser automation types and entry points.
 pub mod prelude {
   pub use crate::browser::Browser;
-  pub use crate::browser_type::{BrowserType, chromium, firefox, webkit};
+  #[cfg(feature = "firefox")]
+  pub use crate::browser_type::firefox;
+  #[cfg(feature = "webkit")]
+  pub use crate::browser_type::webkit;
+  pub use crate::browser_type::{BrowserType, chromium};
   pub use crate::context::ContextRef;
   pub use crate::error::{FerriError, Result};
   pub use crate::frame::Frame;
@@ -155,6 +178,7 @@ pub mod selectors;
 pub mod video;
 
 // ── Backend sessions & workers ──
+#[cfg(feature = "webkit")]
 pub mod webkit_session;
 pub mod worker;
 mod x509;

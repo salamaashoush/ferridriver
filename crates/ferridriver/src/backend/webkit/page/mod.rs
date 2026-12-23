@@ -19,8 +19,8 @@ use super::element::WebKitElement;
 use super::protocol::Envelope;
 use super::remote;
 use crate::backend::{
-  AnyElement, AxNodeData, BackgroundColor, CookieData, FrameInfo, ImageFormat, MetricData, NavLifecycle,
-  ScreenshotCapture, ScreenshotScale,
+  AnyElement, BackgroundColor, CookieData, FrameInfo, ImageFormat, MetricData, NavLifecycle, ScreenshotCapture,
+  ScreenshotScale,
 };
 use crate::console_message::ConsoleMessage;
 use crate::error::{FerriError, Result};

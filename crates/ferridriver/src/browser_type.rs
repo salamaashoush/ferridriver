@@ -51,15 +51,22 @@ pub struct BrowserType {
 }
 
 impl BrowserType {
+  /// The type of `kind`, driven the way it is by default. Launching one this
+  /// crate was built without fails.
+  #[must_use]
+  pub const fn of(kind: BrowserKind) -> Self {
+    Self {
+      kind,
+      transport: None,
+      backend: None,
+    }
+  }
+
   /// Construct a Chromium `BrowserType`. Equivalent to the top-level
   /// [`chromium`] function. Defaults to the CDP-pipe transport.
   #[must_use]
   pub fn chromium() -> Self {
-    Self {
-      kind: BrowserKind::Chromium,
-      transport: None,
-      backend: None,
-    }
+    Self::of(BrowserKind::Chromium)
   }
 
   /// Construct a Chromium `BrowserType` with explicit
@@ -76,50 +83,34 @@ impl BrowserType {
 
   /// Construct a Firefox `BrowserType`. Equivalent to the top-level
   /// [`firefox`] function.
+  #[cfg(feature = "firefox")]
   #[must_use]
   pub fn firefox() -> Self {
-    Self {
-      kind: BrowserKind::Firefox,
-      transport: None,
-      backend: None,
-    }
+    Self::of(BrowserKind::Firefox)
   }
 
   /// Construct a `WebKit` `BrowserType`. Equivalent to the top-level [`webkit`] function.
+  #[cfg(feature = "webkit")]
   #[must_use]
   pub fn webkit() -> Self {
-    Self {
-      kind: BrowserKind::WebKit,
-      transport: None,
-      backend: None,
-    }
+    Self::of(BrowserKind::WebKit)
   }
 
+  #[cfg(feature = "webdriver")]
   #[must_use]
   pub fn safari() -> Self {
-    Self {
-      kind: BrowserKind::Safari,
-      transport: None,
-      backend: None,
-    }
+    Self::of(BrowserKind::Safari)
   }
 
+  #[cfg(feature = "webdriver")]
   #[must_use]
   pub fn ladybird() -> Self {
-    Self {
-      kind: BrowserKind::Ladybird,
-      transport: None,
-      backend: None,
-    }
+    Self::of(BrowserKind::Ladybird)
   }
 
   #[must_use]
   pub fn lightpanda() -> Self {
-    Self {
-      kind: BrowserKind::Lightpanda,
-      transport: None,
-      backend: None,
-    }
+    Self::of(BrowserKind::Lightpanda)
   }
 
   /// Rust-only escape hatch used by the test runner to pin both the
@@ -184,6 +175,7 @@ impl BrowserType {
   #[must_use]
   pub fn executable_path(self) -> Option<std::path::PathBuf> {
     match self.kind {
+      #[cfg(feature = "firefox")]
       BrowserKind::Firefox if self.backend.is_none_or(|backend| backend == BackendKind::Juggler) => {
         crate::backend::juggler::launcher::locate_binary().ok()
       },
@@ -192,7 +184,10 @@ impl BrowserType {
         .map(std::path::PathBuf::from)
         .or_else(|| crate::state::detect_firefox().ok().map(std::path::PathBuf::from)),
       BrowserKind::Chromium => Some(std::path::PathBuf::from(crate::state::resolve_chromium(true))),
+      #[cfg(feature = "webkit")]
       BrowserKind::WebKit => crate::backend::webkit::locate_binary().ok(),
+      #[cfg(not(feature = "webkit"))]
+      BrowserKind::WebKit => None,
       BrowserKind::Safari => {
         cfg!(target_os = "macos").then(|| std::path::PathBuf::from("/Applications/Safari.app/Contents/MacOS/Safari"))
       },
@@ -257,7 +252,7 @@ impl BrowserType {
       }
       let plan = LaunchPlan {
         backend: if self.kind == BrowserKind::Chromium
-          && crate::backend::webdriver::uses_android_chrome(options.capabilities.as_ref())
+          && crate::android::is_appium_chrome(options.capabilities.as_ref())
         {
           BackendKind::CdpWs
         } else if self.kind == BrowserKind::Safari {
@@ -281,7 +276,7 @@ impl BrowserType {
       let mode = ConnectMode::WebDriver {
         endpoint: ws_endpoint.to_string(),
         browser_name: browser_name.to_string(),
-        protocol: crate::backend::webdriver::WebDriverProtocol::from_backend(self.backend),
+        protocol: crate::backend::WebDriverProtocol::from_backend(self.backend),
         capabilities: options.capabilities,
         headers: options.headers,
         timeout: options.timeout,
@@ -480,6 +475,7 @@ pub fn chromium() -> BrowserType {
 
 /// Playwright top-level `firefox` accessor.
 #[must_use]
+#[cfg(feature = "firefox")]
 pub fn firefox() -> BrowserType {
   BrowserType::firefox()
 }
@@ -488,16 +484,19 @@ pub fn firefox() -> BrowserType {
 /// type on other platforms is allowed but `launch()` returns a typed
 /// error.
 #[must_use]
+#[cfg(feature = "webkit")]
 pub fn webkit() -> BrowserType {
   BrowserType::webkit()
 }
 
 #[must_use]
+#[cfg(feature = "webdriver")]
 pub fn safari() -> BrowserType {
   BrowserType::safari()
 }
 
 #[must_use]
+#[cfg(feature = "webdriver")]
 pub fn ladybird() -> BrowserType {
   BrowserType::ladybird()
 }

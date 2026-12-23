@@ -171,6 +171,7 @@ async fn simctl(args: &[&str]) -> Result<String> {
     .map(|value| value.trim().to_owned())
 }
 
+#[cfg(feature = "webdriver")]
 pub(crate) async fn launch(options: &IosOptions, headless: bool) -> Result<crate::backend::AnyBrowser> {
   if options.timeout == 0 {
     return Err(FerriError::invalid_argument(
@@ -217,6 +218,7 @@ impl ferridriver_driver::allocation_resource::AllocationResource for IosOwner {
   }
 }
 
+#[cfg(feature = "webdriver")]
 async fn launch_owned(
   options: &IosOptions,
   headless: bool,

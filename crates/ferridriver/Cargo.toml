@@ -1,6 +1,6 @@
 [package]
 name = "ferridriver"
-description = "Browser automation in Rust with a Playwright-compatible API. Four pluggable backends: CDP pipe, CDP WebSocket, Playwright WebKit, Firefox BiDi."
+description = "Browser automation in Rust with a Playwright-compatible API. Chromium by default; Firefox, WebKit and WebDriver browsers by feature."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,7 +18,17 @@ workspace = true
 all-features = true
 
 [features]
+# Chromium is always there: its protocol is also what raw sessions, coverage and tracing speak. The
+# others are asked for by name.
 default = ["images"]
+# Playwright's Firefox build.
+firefox = ["dep:ferridriver-juggler-proto", "ferridriver-transport/juggler"]
+# Playwright's WebKit build.
+webkit = ["dep:ferridriver-webkit-proto", "ferridriver-transport/webkit"]
+# Browsers driven over WebDriver, BiDi and Classic: Safari, stock Firefox, Ladybird, and whatever a
+# remote service or Appium serves.
+webdriver = ["dep:ferridriver-bidi-proto", "dep:ferridriver-webdriver-proto", "ferridriver-transport/bidi"]
+all-browsers = ["firefox", "webkit", "webdriver"]
 # Screenshots a browser cannot encode, crop, or scale itself: JPEG, WebP, and CSS-pixel captures
 # outside Chromium.
 images = ["dep:image", "dep:webp"]
@@ -42,10 +52,10 @@ ferridriver-process = { workspace = true }
 ferridriver-driver = { workspace = true }
 ferridriver-install = { workspace = true }
 ferridriver-cdp-proto = { workspace = true }
-ferridriver-bidi-proto = { workspace = true }
-ferridriver-juggler-proto = { workspace = true }
-ferridriver-webkit-proto = { workspace = true }
-ferridriver-webdriver-proto = { workspace = true }
+ferridriver-bidi-proto = { workspace = true, optional = true }
+ferridriver-juggler-proto = { workspace = true, optional = true }
+ferridriver-webkit-proto = { workspace = true, optional = true }
+ferridriver-webdriver-proto = { workspace = true, optional = true }
 ferridriver-transport = { workspace = true }
 ferridriver-adb = { workspace = true }
 libc = { workspace = true }
@@ -82,6 +92,8 @@ rustix = { version = "1", features = ["fs", "process", "system"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
 
 [dev-dependencies]
+# The tests are of every browser.
+ferridriver = { path = ".", features = ["all-browsers"] }
 ferridriver-process = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 criterion = { version = "0.8", features = ["html_reports"] }

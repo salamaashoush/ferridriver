@@ -10,7 +10,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-ferridriver = { workspace = true, features = ["mock"] }
+ferridriver = { workspace = true, features = ["all-browsers", "mock"] }
 ferridriver-audits = { workspace = true }
 ferridriver-perf = { workspace = true }
 ferridriver-codegen = { workspace = true }

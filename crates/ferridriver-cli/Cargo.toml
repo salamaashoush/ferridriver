@@ -34,7 +34,7 @@ ferridriver-session = { workspace = true, features = ["annotate"] }
 ferridriver-viewer = { workspace = true }
 ferridriver-types = { workspace = true }
 ferridriver-codegen = { workspace = true }
-ferridriver = { workspace = true }
+ferridriver = { workspace = true, features = ["all-browsers"] }
 ferridriver-annotate = { workspace = true }
 ferridriver-audits = { workspace = true }
 ferridriver-perf = { workspace = true }

@@ -165,9 +165,13 @@ impl PrivateWorld {
         });
         match page.inner() {
           AnyPage::Cdp(cdp) => cdp.open_world(&state).await?,
+          #[cfg(feature = "firefox")]
           AnyPage::Juggler(page) => page.open_world(&state).await?,
+          #[cfg(feature = "webdriver")]
           AnyPage::Bidi(bidi) => bidi.open_world(&state).await?,
+          #[cfg(feature = "webkit")]
           AnyPage::WebKit(webkit) => webkit.open_world(&state).await?,
+          #[cfg(feature = "webdriver")]
           AnyPage::WebDriver(classic) => classic.open_world(&state),
         }
         Ok::<_, crate::error::FerriError>(state)
@@ -202,9 +206,11 @@ impl PrivateWorld {
       format!("if (!(globalThis.__fdRan ??= new Set()).has({id})) {{ globalThis.__fdRan.add({id});\n{source}\n}}");
     let registrations = match self.page.inner() {
       AnyPage::Cdp(cdp) => cdp.register_in_world(&self.state, &source).await?,
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(page) => page.register_in_world(&self.state, &source).await?,
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(bidi) => bidi.register_in_world(&self.state, &source).await?,
-      AnyPage::WebKit(_) | AnyPage::WebDriver(_) => Vec::new(),
+      _ => Vec::new(),
     };
     {
       let mut scripts = self.state.scripts.lock().unwrap_or_else(PoisonError::into_inner);
@@ -228,9 +234,11 @@ impl PrivateWorld {
     let Some(script) = script else { return };
     match self.page.inner() {
       AnyPage::Cdp(cdp) => cdp.unregister_in_world(script.registrations).await,
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(page) => page.unregister_in_world(script.registrations).await,
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(bidi) => bidi.unregister_in_world(script.registrations).await,
-      AnyPage::WebKit(_) | AnyPage::WebDriver(_) => {},
+      _ => {},
     }
   }
 
@@ -243,9 +251,13 @@ impl PrivateWorld {
   pub async fn evaluate(&self, frame: Option<&str>, expression: &str) -> Result<Option<Value>> {
     match self.page.inner() {
       AnyPage::Cdp(page) => page.evaluate_in_world(&self.state, frame, expression).await,
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(page) => page.evaluate_in_world(&self.state, frame, expression).await,
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(page) => page.evaluate_in_world(&self.state, frame, expression).await,
+      #[cfg(feature = "webkit")]
       AnyPage::WebKit(page) => page.evaluate_in_world(&self.state, frame, expression).await,
+      #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(page) => page.evaluate_in_world(frame, expression).await,
     }
   }
@@ -316,9 +328,13 @@ impl PrivateWorld {
     let expression = node.expression();
     let element = match self.page.inner() {
       AnyPage::Cdp(page) => page.element_of_world(&self.state, node.frame(), &expression).await?,
+      #[cfg(feature = "firefox")]
       AnyPage::Juggler(page) => page.element_of_world(&self.state, node.frame(), &expression).await?,
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(page) => page.element_of_world(&self.state, node.frame(), &expression).await?,
+      #[cfg(feature = "webkit")]
       AnyPage::WebKit(page) => page.element_of_world(&self.state, node.frame(), &expression).await?,
+      #[cfg(feature = "webdriver")]
       AnyPage::WebDriver(page) => page.element_of_world(node.frame(), &expression).await?,
     };
     ElementHandle::from_any_element(Arc::clone(&self.page), element).await

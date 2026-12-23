@@ -825,7 +825,7 @@ impl RoutingView<'_> {
         return Some(ConnectMode::WebDriver {
           endpoint: url.clone(),
           browser_name,
-          protocol: ferridriver::backend::webdriver::WebDriverProtocol::from_backend(
+          protocol: ferridriver::backend::WebDriverProtocol::from_backend(
             cfg
               .backend
               .map(BackendChoice::kind)

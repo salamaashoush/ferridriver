@@ -11,9 +11,12 @@
 //! - [`ws`]: Shared `ws://` / `wss://` WebSocket client connector backed by
 //!   `rustls` with native OS roots and Mozilla's `webpki-roots`.
 
+#[cfg(feature = "bidi")]
 pub mod bidi;
+#[cfg(feature = "juggler")]
 pub mod juggler;
 pub mod notification;
 pub mod pipe;
+#[cfg(feature = "webkit")]
 pub mod webkit;
 pub mod ws;

@@ -63,6 +63,7 @@ enum Upstream {
   /// connection of its own to.
   Cdp(String),
   /// The browser's one `BiDi` session, shared.
+  #[cfg(feature = "webdriver")]
   Bidi(Arc<crate::backend::bidi::relay::Relay>),
 }
 
@@ -206,14 +207,18 @@ impl BrowserServer {
         .as_ref()
         .filter(|proxy| !proxy.is_authenticated_socks())
         .and_then(crate::options::ProxyConfig::credentials);
-      let upstream = match (plan.browser.cdp_ws_endpoint(), plan.browser.bidi_session()) {
-        (Some(endpoint), _) => Upstream::Cdp(endpoint.to_string()),
-        (None, Some(session)) => Upstream::Bidi(crate::backend::bidi::relay::Relay::start(session, credentials).await?),
-        (None, None) => {
-          return Err(FerriError::backend(
-            "launchServer: the browser exposes neither a DevTools endpoint nor a BiDi session",
-          ));
-        },
+      let neither = "launchServer: the browser exposes neither a DevTools endpoint nor a BiDi session";
+      let upstream = if let Some(endpoint) = plan.browser.cdp_ws_endpoint() {
+        Upstream::Cdp(endpoint.to_string())
+      } else {
+        #[cfg(feature = "webdriver")]
+        {
+          let session = plan.browser.bidi_session();
+          let session = session.ok_or_else(|| FerriError::backend(neither))?;
+          Upstream::Bidi(crate::backend::bidi::relay::Relay::start(session, credentials).await?)
+        }
+        #[cfg(not(feature = "webdriver"))]
+        return Err(FerriError::backend(neither));
       };
       (upstream, proxy)
     };
@@ -356,6 +361,7 @@ async fn join(
     .map_err(|e| format!("handshake: {e}"))?;
   let upstream = match upstream {
     Upstream::Cdp(endpoint) => endpoint,
+    #[cfg(feature = "webdriver")]
     Upstream::Bidi(relay) => {
       Arc::clone(relay).join(client, stopped).await;
       return Ok(());

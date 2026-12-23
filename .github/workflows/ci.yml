@@ -110,6 +110,13 @@ jobs:
       - run: |
           cargo clippy --locked --workspace --all-targets \
             --exclude bdd-example -- -D warnings
+      # The workspace turns every browser of the library on. This is what a
+      # program that asked for fewer gets.
+      - run: |
+          for browsers in "" firefox webkit webdriver; do
+            cargo check --locked -p ferridriver --no-default-features --features "$browsers" \
+              --config 'build.warnings="deny"'
+          done
 
   # Windows-only code paths (job objects, named pipes, the C runtime
   # descriptor hand-over) are invisible to the Linux lint.

@@ -9,7 +9,7 @@ use super::protocol::page::{
   Rect, ScreencastFrameAck, ScreencastFrameEvent, Screenshot, ScreenshotMimeType, StartScreencast, StopScreencast,
 };
 use crate::backend::screencast::{RawScreencast, RawScreencastFrame};
-use crate::backend::{AxNodeData, BackgroundColor, ImageFormat, ScreenshotCapture, ScreenshotScale};
+use crate::backend::{BackgroundColor, ImageFormat, ScreenshotCapture, ScreenshotScale};
 use crate::error::{FerriError, Result};
 
 fn frame(event: ScreencastFrameEvent) -> Option<RawScreencastFrame> {
@@ -77,27 +77,6 @@ impl JugglerPage {
     BASE64
       .decode(picture.data)
       .map_err(|error| FerriError::protocol("Page.screenshot", error.to_string()))
-  }
-
-  /// # Errors
-  /// When the page goes away.
-  pub async fn accessibility_tree(&self) -> Result<Vec<AxNodeData>> {
-    self.accessibility_tree_with_depth(-1).await
-  }
-
-  /// # Errors
-  /// When the page goes away.
-  pub async fn accessibility_tree_with_depth(&self, depth: i32) -> Result<Vec<AxNodeData>> {
-    self.ensure_engine_injected().await?;
-    self.evaluate(crate::selectors::AX_SUPPORT_JS).await?;
-    let tree = self
-      .evaluate(&format!("JSON.stringify(window.__fd.accessibilityTree({depth}))"))
-      .await?;
-    let nodes: Vec<serde_json::Value> = match tree.as_ref().and_then(serde_json::Value::as_str) {
-      Some(tree) => serde_json::from_str(tree)?,
-      None => Vec::new(),
-    };
-    Ok(crate::backend::parse_ax_nodes(&nodes))
   }
 
   /// # Errors

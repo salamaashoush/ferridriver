@@ -293,6 +293,27 @@ fn ready_jobs() -> Vec<Job> {
     ],
     &["format"],
   ));
+  // The workspace turns every browser of the library on, so only a build of
+  // its own shows that one can be left out.
+  for browsers in ["", "firefox", "webkit", "webdriver"] {
+    let name = if browsers.is_empty() { "chromium" } else { browsers };
+    jobs.push(Job::new(
+      &format!("only-{name}"),
+      &[
+        "cargo",
+        "check",
+        "--locked",
+        "--package",
+        "ferridriver",
+        "--no-default-features",
+        "--features",
+        browsers,
+        "--config",
+        r#"build.warnings="deny""#,
+      ],
+      &["lint"],
+    ));
+  }
   let mut docs = Job::new(
     "docs",
     &["cargo", "doc", "--locked", "--workspace", "--no-deps", "--keep-going"],

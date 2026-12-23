@@ -233,7 +233,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`firefox()` and `webkit()` are factories with the same shape. `chromium()`
+`firefox()` and `webkit()` are factories with the same shape, each behind the
+cargo feature of its name; `webdriver` adds Safari, stock Firefox and Ladybird,
+and `all-browsers` everything. Chromium alone is the default. `chromium()`
 defaults to the `CdpPipe` backend; use `BrowserType::chromium_with(&BrowserTypeOptions
 { transport: Some(ChromiumTransport::Ws), .. })` for `CdpRaw`.
 

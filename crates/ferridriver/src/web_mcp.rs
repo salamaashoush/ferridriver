@@ -18,6 +18,7 @@ use crate::error::{FerriError, Result};
 use crate::events::PageEvent;
 use crate::protocol::{SerializedArgument, SerializedValue, argument_from_serde, result_to_serde};
 
+#[cfg(feature = "webdriver")]
 mod classic;
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
@@ -386,7 +387,9 @@ fn document_closed(name: &str, cause: &str) -> FerriError {
 /// callers in the page's own realm, so its call leaves the sandbox.
 async fn page_call(frame: &Frame, name: &str, input: SerializedArgument) -> Result<SerializedValue> {
   let firefox = match frame.page().inner() {
+    #[cfg(feature = "webdriver")]
     AnyPage::Bidi(page) => page.session.browser_name.eq_ignore_ascii_case("firefox"),
+    #[cfg(feature = "webdriver")]
     AnyPage::WebDriver(page) => page.capabilities["browserName"]
       .as_str()
       .is_some_and(|name| name.eq_ignore_ascii_case("firefox")),
@@ -398,11 +401,12 @@ async fn page_call(frame: &Frame, name: &str, input: SerializedArgument) -> Resu
     .flatten()
     .unwrap_or(0);
   let source = page_script(Some(name), legacy_chromium_input(frame).await?, deadline)?;
-  let result = if matches!(frame.page().inner(), AnyPage::WebDriver(_)) {
-    Box::pin(classic::call(frame, &source, input)).await?
-  } else {
-    evaluate(frame, &source, input, !firefox).await?
-  };
+  #[cfg(feature = "webdriver")]
+  if frame.page().inner().kind() == crate::backend::BackendKind::WebDriver {
+    let result = Box::pin(classic::call(frame, &source, input)).await?;
+    return operation_result(result, Some((name, deadline)));
+  }
+  let result = evaluate(frame, &source, input, !firefox).await?;
   operation_result(result, Some((name, deadline)))
 }
 
@@ -418,6 +422,7 @@ async fn evaluate(frame: &Frame, source: &str, input: SerializedArgument, isolat
   if isolated {
     match frame.page().inner() {
       AnyPage::Cdp(page) => return page.evaluate_isolated(source, &input, frame.frame_id()).await,
+      #[cfg(feature = "webdriver")]
       AnyPage::Bidi(page) => return page.evaluate_isolated(source, &input, frame.frame_id()).await,
       _ => {},
     }
@@ -432,7 +437,9 @@ async fn legacy_chromium_input(frame: &Frame) -> Result<bool> {
       Some(browser) => browser.version().to_owned(),
       None => cdp_version(&backend.session_parts().0).await?,
     },
+    #[cfg(feature = "webdriver")]
     AnyPage::Bidi(backend) if is_chromium(&backend.session.browser_name) => backend.session.browser_version.clone(),
+    #[cfg(feature = "webdriver")]
     AnyPage::WebDriver(backend) if backend.capabilities["browserName"].as_str().is_some_and(is_chromium) => backend
       .capabilities["browserVersion"]
       .as_str()

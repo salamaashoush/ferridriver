@@ -10,7 +10,7 @@ name = "bdd"
 harness = false
 
 [dependencies]
-ferridriver = { path = "../../crates/ferridriver" }
+ferridriver = { path = "../../crates/ferridriver", features = ["all-browsers"] }
 ferridriver-bdd = { path = "../../crates/ferridriver-bdd" }
 ferridriver-test = { path = "../../crates/ferridriver-test" }
 tokio = { workspace = true }

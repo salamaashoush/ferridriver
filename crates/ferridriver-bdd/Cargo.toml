@@ -10,6 +10,13 @@ homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+# Browsers beside Chromium, as `ferridriver` has them.
+firefox = ["ferridriver-test/firefox"]
+webkit = ["ferridriver-test/webkit"]
+webdriver = ["ferridriver-test/webdriver"]
+all-browsers = ["ferridriver-test/all-browsers"]
+
 [dependencies]
 ferridriver = { workspace = true }
 ferridriver-expect = { workspace = true }

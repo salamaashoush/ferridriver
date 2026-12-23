@@ -727,7 +727,7 @@ fn connection_options_on_a_websocket_url_keep_the_browsers_own_protocol() {
 
 #[test]
 fn remote_protocol_selection_follows_instance_and_section_precedence() {
-  use ferridriver::backend::webdriver::WebDriverProtocol;
+  use ferridriver::backend::WebDriverProtocol;
   for (section, browser, instance_backend, expected, name) in [
     (BackendKind::WebDriver, None, None, WebDriverProtocol::Classic, "chrome"),
     (BackendKind::Bidi, None, None, WebDriverProtocol::Bidi, "firefox"),

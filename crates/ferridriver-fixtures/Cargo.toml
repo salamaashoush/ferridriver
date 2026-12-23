@@ -17,7 +17,7 @@ dirs = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
-ferridriver = { workspace = true }
+ferridriver = { workspace = true, features = ["all-browsers"] }
 ferridriver-config = { workspace = true, features = ["yaml"] }
 ferridriver-script = { workspace = true }
 ferridriver-bdd = { workspace = true }

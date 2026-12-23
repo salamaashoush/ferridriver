@@ -1722,6 +1722,7 @@ dependencies = [
  "criterion",
  "dashmap",
  "dirs 7.0.0",
+ "ferridriver",
  "ferridriver-adb",
  "ferridriver-bidi-proto",
  "ferridriver-cdp-proto",

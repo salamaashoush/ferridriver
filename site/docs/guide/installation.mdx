@@ -71,6 +71,24 @@ ferridriver-test = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
+`ferridriver` drives Chromium. The other browsers are cargo features, so a program compiles only what it uses:
+
+| Feature | Browsers |
+|---|---|
+| `firefox` | Playwright's Firefox build |
+| `webkit` | Playwright's WebKit build |
+| `webdriver` | Safari, stock Firefox, Ladybird, and WebDriver or Appium servers |
+| `all-browsers` | All of the above |
+| `images` (default) | JPEG, WebP and CSS-pixel screenshots where the browser cannot make them itself |
+| `mock` | `Page::route_mock` and `BrowserContext::route_mock` |
+
+```toml title="Cargo.toml"
+[dependencies]
+ferridriver = { version = "0.9", features = ["firefox", "webkit"] }
+```
+
+`ferridriver-test` and `ferridriver-bdd` take the same browser features and pass them on. A browser asked for at run time without its feature, by name or from a config file, fails with an error that names the feature. The CLI, the MCP server and `@ferridriver/node` have every browser.
+
 Companion crates published in lockstep: `ferridriver-expect`, `ferridriver-bdd`, `ferridriver-mcp`, and their matching `*-macros` crates. No build-time system libraries are required beyond a working linker and `pkg-config` on Linux.
 
 ## TypeScript, Node.js, and Bun packages

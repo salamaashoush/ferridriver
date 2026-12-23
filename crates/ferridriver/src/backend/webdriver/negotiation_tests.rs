@@ -1,7 +1,8 @@
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
-use super::{WebDriverProtocol, connect};
+use super::connect;
+use crate::backend::WebDriverProtocol;
 use crate::backend::{AnyBrowser, BackendKind};
 use crate::error::FerriError;
 

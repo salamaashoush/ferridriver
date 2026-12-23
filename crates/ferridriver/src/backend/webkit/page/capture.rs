@@ -109,31 +109,6 @@ impl WebKitPage {
 
   // ── Accessibility ─────────────────────────────────────────────────────
 
-  /// # Errors
-  ///
-  /// Returns an error when injecting the selector engine fails, or when evaluating the
-  /// accessibility-tree scripts with `Runtime.callFunctionOn` fails or throws.
-  pub async fn accessibility_tree(&self) -> Result<Vec<AxNodeData>> {
-    self.accessibility_tree_with_depth(-1).await
-  }
-
-  /// # Errors
-  ///
-  /// Returns an error when injecting the selector engine fails, or when evaluating the
-  /// accessibility-tree scripts with `Runtime.callFunctionOn` fails or throws.
-  pub async fn accessibility_tree_with_depth(&self, max_depth: i32) -> Result<Vec<AxNodeData>> {
-    let fd = self.injected_script().await?;
-    self.eval_value(crate::selectors::AX_SUPPORT_JS).await?;
-    let json_str = self
-      .eval_value(&format!("JSON.stringify({fd}.accessibilityTree({max_depth}))"))
-      .await?;
-    let arr: Vec<Value> = json_str
-      .as_str()
-      .and_then(|s| serde_json::from_str(s).ok())
-      .unwrap_or_default();
-    Ok(super::super::events::parse_ax_nodes(&arr))
-  }
-
   // ── Input ─────────────────────────────────────────────────────────────
 
   /// # Errors

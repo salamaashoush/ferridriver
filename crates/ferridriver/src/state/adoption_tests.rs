@@ -68,7 +68,7 @@ async fn a_cancelled_launch_caller_does_not_discard_or_duplicate_its_session() {
   state.connect_mode = ConnectMode::WebDriver {
     endpoint,
     browser_name: "safari".into(),
-    protocol: crate::backend::webdriver::WebDriverProtocol::Classic,
+    protocol: crate::backend::WebDriverProtocol::Classic,
     capabilities: None,
     headers: None,
     timeout: Some(1000),
@@ -132,7 +132,7 @@ async fn failed_initialization_retains_the_raw_session_until_deletion_succeeds()
       state.connect_mode = ConnectMode::WebDriver {
         endpoint,
         browser_name: "firefox".into(),
-        protocol: crate::backend::webdriver::WebDriverProtocol::Bidi,
+        protocol: crate::backend::WebDriverProtocol::Bidi,
         capabilities: None,
         headers: None,
         timeout: Some(1000),
@@ -221,7 +221,7 @@ async fn shutdown_waits_for_inflight_allocation_and_retains_failed_deletion() {
     state.connect_mode = ConnectMode::WebDriver {
       endpoint,
       browser_name: "safari".into(),
-      protocol: crate::backend::webdriver::WebDriverProtocol::Classic,
+      protocol: crate::backend::WebDriverProtocol::Classic,
       capabilities: None,
       headers: None,
       timeout: Some(1000),

@@ -522,6 +522,27 @@ impl BackendKind {
     }
   }
 
+  /// The feature of this crate the backend is built with. `None` for one
+  /// that is always there.
+  #[must_use]
+  pub const fn feature(self) -> Option<&'static str> {
+    match self {
+      Self::CdpPipe | Self::CdpWs => None,
+      Self::WebKit => Some("webkit"),
+      Self::Juggler => Some("firefox"),
+      Self::Bidi | Self::WebDriver => Some("webdriver"),
+    }
+  }
+
+  /// What a program built without the backend answers when asked for it.
+  pub(crate) fn left_out(self) -> FerriError {
+    FerriError::unsupported(format!(
+      "ferridriver was built without the {} backend; enable its `{}` feature",
+      self.name(),
+      self.feature().unwrap_or_default(),
+    ))
+  }
+
   /// The CDP wire transport, or `None` for non-CDP backends.
   #[must_use]
   pub const fn transport(self) -> Option<crate::options::ChromiumTransport> {
@@ -562,6 +583,26 @@ impl BackendKind {
       Self::Juggler => "juggler",
       Self::Bidi => "bidi",
       Self::WebDriver => "webdriver",
+    }
+  }
+}
+
+/// Which of a `WebDriver` server's protocols a session is driven over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WebDriverProtocol {
+  #[default]
+  Auto,
+  Classic,
+  Bidi,
+}
+
+impl WebDriverProtocol {
+  #[must_use]
+  pub fn from_backend(backend: Option<BackendKind>) -> Self {
+    match backend {
+      Some(BackendKind::WebDriver) => Self::Classic,
+      Some(BackendKind::Bidi) => Self::Bidi,
+      _ => Self::Auto,
     }
   }
 }

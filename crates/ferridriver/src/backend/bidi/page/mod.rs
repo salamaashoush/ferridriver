@@ -18,8 +18,8 @@ use super::element::BidiElement;
 use super::session::BidiSession;
 use super::{input, remote};
 use crate::backend::{
-  AnyElement, AxNodeData, AxProperty, BackgroundColor, CookieData, FrameInfo, ImageFormat, MetricData, NavLifecycle,
-  ScreenshotCapture, ScreenshotScale,
+  AnyElement, BackgroundColor, CookieData, FrameInfo, ImageFormat, MetricData, NavLifecycle, ScreenshotCapture,
+  ScreenshotScale,
 };
 use crate::console_message::ConsoleMessage;
 use crate::error::{FerriError, Result};

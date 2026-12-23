@@ -1,8 +1,7 @@
 use ferridriver_webdriver_proto::document::{Margin, Orientation, PageSize, PrintPage};
-use serde_json::Value;
 
 use super::page::WebDriverPage;
-use crate::backend::{AxNodeData, AxProperty, BackgroundColor, ImageFormat, ScreenshotCapture, ScreenshotScale};
+use crate::backend::{BackgroundColor, ImageFormat, ScreenshotCapture, ScreenshotScale};
 use crate::error::{FerriError, Result};
 
 impl WebDriverPage {
@@ -157,30 +156,6 @@ impl WebDriverPage {
     let crop = crate::imaging::Region { x, y, width, height };
     crate::imaging::convert(&bytes, Some(crop), size, capture.format, capture.quality)
   }
-
-  /// # Errors
-  ///
-  /// Forwards the error from `accessibility_tree_with_depth`.
-  pub async fn accessibility_tree(&self) -> Result<Vec<AxNodeData>> {
-    self.accessibility_tree_with_depth(-1).await
-  }
-
-  /// # Errors
-  ///
-  /// Returns an error when injecting the selector engine and accessibility support or the `WebDriver`
-  /// `POST /session/{id}/execute/sync` command that collects the tree fails, and
-  /// `FerriError::Protocol` when the result is not an array of nodes with ids.
-  pub async fn accessibility_tree_with_depth(&self, depth: i32) -> Result<Vec<AxNodeData>> {
-    self.ensure_engine_injected().await?;
-    self.execute_script(crate::selectors::AX_SUPPORT_JS, vec![]).await?;
-    let values: Vec<Value> = self
-      .ask(
-        "return window.__fd.accessibilityTree(arguments[0]);",
-        vec![serde_json::json!(depth)],
-      )
-      .await?;
-    values.iter().map(ax_node).collect()
-  }
 }
 
 /// What of the document is in view, in CSS pixels.
@@ -198,36 +173,4 @@ fn pixels(value: f64) -> Result<u32> {
     .to_string()
     .parse()
     .map_err(|_| FerriError::invalid_argument("screenshot", "invalid pixel dimension"))
-}
-
-fn ax_node(item: &Value) -> Result<AxNodeData> {
-  let mut properties = Vec::new();
-  for name in [
-    "checked", "disabled", "readonly", "level", "expanded", "required", "url",
-  ] {
-    if let Some(value) = item.get(name)
-      && !value.is_null()
-      && value != ""
-      && value != false
-      && value != 0
-    {
-      properties.push(AxProperty {
-        name: name.into(),
-        value: Some(value.clone()),
-      });
-    }
-  }
-  Ok(AxNodeData {
-    node_id: item["nodeId"]
-      .as_str()
-      .ok_or_else(|| FerriError::protocol("accessibility tree", "missing node id"))?
-      .into(),
-    parent_id: item["parentId"].as_str().map(str::to_owned),
-    backend_dom_node_id: item["backendId"].as_i64(),
-    ignored: item["ignored"].as_bool().unwrap_or(false),
-    role: item["role"].as_str().map(str::to_owned),
-    name: item["name"].as_str().map(str::to_owned),
-    description: item["description"].as_str().map(str::to_owned),
-    properties,
-  })
 }

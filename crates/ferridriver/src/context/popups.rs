@@ -212,8 +212,8 @@ async fn register_popup(
   // window is found some time after it opened and reports no navigation.
   // A popup that closed at once still counts: Playwright reports it.
   if matches!(
-    &popup.page,
-    crate::backend::AnyPage::Bidi(_) | crate::backend::AnyPage::WebDriver(_)
+    popup.page.kind(),
+    crate::backend::BackendKind::Bidi | crate::backend::BackendKind::WebDriver
   ) && let Err(e) = page.sync_frames().await
   {
     tracing::debug!("popup frames: {e}");

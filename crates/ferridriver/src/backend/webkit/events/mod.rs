@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::RwLock;
 
 use ferridriver_webkit_proto::playwright::{self, CookieSameSitePolicy};
@@ -13,61 +13,9 @@ use ferridriver_webkit_proto::{WebKitEvent, console, network as proto_network, p
 
 use super::connection::Prepared;
 use super::page::WebKitPage;
-use crate::backend::{AxNodeData, AxProperty, CookieData, SameSite};
+use crate::backend::{CookieData, SameSite};
 use crate::console_message::ConsoleMessage;
 use crate::network::Request as NetworkRequest;
-
-/// Parse the JSON array produced by `window.__fd.accessibilityTree(depth)`
-/// into [`AxNodeData`]. Shared shape with the `BiDi` backend.
-#[must_use]
-pub fn parse_ax_nodes(arr: &[Value]) -> Vec<AxNodeData> {
-  let mut nodes = Vec::with_capacity(arr.len());
-  for item in arr {
-    let mut properties = Vec::new();
-    let mut push_str = |name: &str, key: &str| {
-      if let Some(v) = item.get(key).and_then(Value::as_str)
-        && !v.is_empty()
-      {
-        properties.push(AxProperty {
-          name: name.to_string(),
-          value: Some(Value::String(v.to_string())),
-        });
-      }
-    };
-    push_str("checked", "checked");
-    push_str("expanded", "expanded");
-    push_str("url", "url");
-    for (name, key) in [
-      ("disabled", "disabled"),
-      ("readonly", "readonly"),
-      ("required", "required"),
-    ] {
-      if item.get(key).and_then(Value::as_bool).unwrap_or(false) {
-        properties.push(AxProperty {
-          name: name.to_string(),
-          value: Some(Value::Bool(true)),
-        });
-      }
-    }
-    if let Some(level) = item.get("level").and_then(Value::as_i64).filter(|l| *l > 0) {
-      properties.push(AxProperty {
-        name: "level".to_string(),
-        value: Some(json!(level)),
-      });
-    }
-    nodes.push(AxNodeData {
-      node_id: item.get("nodeId").and_then(Value::as_str).unwrap_or("").to_string(),
-      parent_id: item.get("parentId").and_then(Value::as_str).map(String::from),
-      backend_dom_node_id: item.get("backendId").and_then(Value::as_i64),
-      ignored: item.get("ignored").and_then(Value::as_bool).unwrap_or(false),
-      role: item.get("role").and_then(Value::as_str).map(String::from),
-      name: item.get("name").and_then(Value::as_str).map(String::from),
-      description: item.get("description").and_then(Value::as_str).map(String::from),
-      properties,
-    });
-  }
-  nodes
-}
 
 /// `-1` is the "session cookie" sentinel on the wire — an exact literal,
 /// never a computed float, so the comparison is by fixed margin only to
