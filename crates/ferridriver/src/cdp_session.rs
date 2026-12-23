@@ -310,6 +310,21 @@ impl CdpSession {
     rx
   }
 
+  /// Have listener `id` called before the others of its event, as Node's
+  /// `prependListener` does.
+  pub fn bring_to_front(&self, id: CdpListenerId) {
+    let mut registry = self
+      .inner
+      .listeners
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    registry.wildcard.sort_by_key(|l| l.id != id);
+    registry.close.sort_by_key(|l| l.id != id);
+    for listeners in registry.by_method.values_mut() {
+      listeners.sort_by_key(|l| l.id != id);
+    }
+  }
+
   /// Remove a previously registered listener (method, wildcard `'event'`,
   /// or `'close'`).
   pub fn off(&self, id: CdpListenerId) {

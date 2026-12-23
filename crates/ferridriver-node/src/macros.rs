@@ -845,7 +845,7 @@ macro_rules! napi_event_emitter {
             self.listener_regs.forget_event(&event);
           },
           Some(listener) => {
-            for id in self.listener_regs.take_matching(env, &event, &listener)? {
+            for id in self.listener_regs.take_matching(env, &event, Some(&listener))? {
               self.inner.off(ferridriver::events::ListenerId(id));
             }
           },
@@ -961,7 +961,7 @@ macro_rules! napi_event_emitter {
             self.listener_regs.forget_event(&event);
           },
           Some(listener) => {
-            for id in self.listener_regs.take_matching(env, &event, &listener)? {
+            for id in self.listener_regs.take_matching(env, &event, Some(&listener))? {
               self.inner.events().off(ferridriver::events::ListenerId(id));
             }
           },

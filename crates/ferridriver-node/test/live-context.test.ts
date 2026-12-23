@@ -41,6 +41,27 @@ for (const backend of BACKENDS) {
       await context.close();
     });
 
+    it("chains and orders the listeners of a CDP session", async () => {
+      if (!backend.startsWith("cdp")) return;
+      const context = browser.newContext();
+      const page = await context.newPage();
+      const session = await context.newCDPSession(page);
+      await session.send("Runtime.enable");
+      const heard: string[] = [];
+      const event = "Runtime.consoleAPICalled";
+      const chained = session.on(event, () => heard.push("kept")).prependListener(event, () => heard.push("first"));
+      expect(chained).toBe(session);
+      await page.evaluate("console.log(1)");
+      for (let i = 0; i < 50 && heard.length < 2; i++) await Bun.sleep(20);
+      expect(heard).toEqual(["first", "kept"]);
+      session.off(event);
+      await page.evaluate("console.log(2)");
+      await session.send("Runtime.evaluate", { expression: "1" });
+      await Bun.sleep(50);
+      expect(heard).toHaveLength(2);
+      await context.close();
+    });
+
     it("lists its service workers", async () => {
       const context = browser.newContext();
       const page = await context.newPage();

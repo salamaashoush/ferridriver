@@ -277,6 +277,17 @@ impl ContextDebugger {
     self.register_listener(callback, true)
   }
 
+  /// Have callback `id` called before the others, as Node's
+  /// `prependListener` does.
+  pub fn bring_to_front(&self, id: DebuggerListenerId) {
+    let mut listeners = self
+      .inner
+      .listeners
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    listeners.sort_by_key(|l| l.id != id);
+  }
+
   /// Remove a previously registered `'pausedstatechanged'` callback.
   pub fn off_paused_state_changed(&self, id: DebuggerListenerId) {
     let mut listeners = self

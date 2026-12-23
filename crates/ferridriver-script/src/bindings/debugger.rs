@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ferridriver::debugger::{ContextDebugger, DebuggerListenerId, DebuggerLocation};
 use rquickjs::class::{Class, Trace};
-use rquickjs::function::This;
+use rquickjs::function::{Opt, This};
 use rquickjs::{Ctx, JsLifetime, Value};
 use rustc_hash::FxHashMap;
 
@@ -172,6 +172,27 @@ impl DebuggerJs {
     Ok(this.0)
   }
 
+  /// [`Self::on`], called before the listeners already there.
+  ///
+  /// # Errors
+  ///
+  /// Throws when the callback registry is unavailable.
+  #[qjs(rename = "prependListener")]
+  pub fn prepend_listener<'js>(
+    this: This<Class<'js, Self>>,
+    ctx: Ctx<'js>,
+    event: String,
+    handler: rquickjs::Function<'js>,
+  ) -> rquickjs::Result<Class<'js, Self>> {
+    {
+      let debugger = this.0.borrow();
+      if let Some(id) = debugger.register(&ctx, &event, handler, false)? {
+        debugger.inner.bring_to_front(id);
+      }
+    }
+    Ok(this.0)
+  }
+
   /// One-shot variant of [`Self::on`].
   ///
   /// # Errors
@@ -198,9 +219,9 @@ impl DebuggerJs {
     this: This<Class<'js, Self>>,
     ctx: Ctx<'js>,
     event: String,
-    handler: rquickjs::Function<'js>,
+    handler: Opt<rquickjs::Function<'js>>,
   ) -> rquickjs::Result<Class<'js, Self>> {
-    this.0.borrow().unregister(&ctx, &event, handler)?;
+    this.0.borrow().unregister(&ctx, &event, handler.0)?;
     Ok(this.0)
   }
 
@@ -214,9 +235,9 @@ impl DebuggerJs {
     this: This<Class<'js, Self>>,
     ctx: Ctx<'js>,
     event: String,
-    handler: rquickjs::Function<'js>,
+    handler: Opt<rquickjs::Function<'js>>,
   ) -> rquickjs::Result<Class<'js, Self>> {
-    this.0.borrow().unregister(&ctx, &event, handler)?;
+    this.0.borrow().unregister(&ctx, &event, handler.0)?;
     Ok(this.0)
   }
 }
@@ -228,7 +249,7 @@ impl DebuggerJs {
     event: &str,
     handler: rquickjs::Function<'js>,
     once: bool,
-  ) -> rquickjs::Result<()> {
+  ) -> rquickjs::Result<Option<DebuggerListenerId>> {
     let saved = SavedCallback::save(ctx, handler);
     let id = with_debugger_callbacks(ctx, |r| {
       r.next_id = r.next_id.wrapping_add(1);
@@ -260,11 +281,16 @@ impl DebuggerJs {
         },
       );
     })?;
-    Ok(())
+    Ok(core_id)
   }
 
-  fn unregister<'js>(&self, ctx: &Ctx<'js>, event: &str, handler: rquickjs::Function<'js>) -> rquickjs::Result<()> {
-    let target = handler.into_value();
+  fn unregister<'js>(
+    &self,
+    ctx: &Ctx<'js>,
+    event: &str,
+    handler: Option<rquickjs::Function<'js>>,
+  ) -> rquickjs::Result<()> {
+    let target = handler.map(rquickjs::Function::into_value);
     let entries: Vec<(u64, Option<DebuggerListenerId>, SavedCallback)> = with_debugger_callbacks(ctx, |r| {
       r.listeners
         .iter()
@@ -273,7 +299,7 @@ impl DebuggerJs {
         .collect()
     })?;
     for (id, core_id, cb) in entries {
-      if cb.restore(ctx)?.into_value() == target {
+      if target.is_none() || Some(cb.restore(ctx)?.into_value()) == target {
         with_debugger_callbacks(ctx, |r| r.listeners.remove(&id))?;
         if let Some(core_id) = core_id {
           self.inner.off_paused_state_changed(core_id);

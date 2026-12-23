@@ -56,6 +56,7 @@ impl Worker {
     event: &str,
     listener: &napi::bindgen_prelude::Function<'_, WorkerEventArg, ()>,
     once: bool,
+    front: bool,
   ) -> Result<()> {
     let fn_ref = listener.create_ref()?;
     let tsfn = listener
@@ -71,10 +72,10 @@ impl Worker {
           napi::threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
         );
       });
-    let id = if once {
-      self.inner.events().once(event, callback)
-    } else {
-      self.inner.events().on(event, callback)
+    let id = match (once, front) {
+      (true, _) => self.inner.events().once(event, callback),
+      (false, true) => self.inner.events().prepend(event, callback),
+      (false, false) => self.inner.events().on(event, callback),
     };
     self
       .listener_regs
@@ -120,7 +121,7 @@ impl Worker {
     event: String,
     listener: napi::bindgen_prelude::Function<'_, WorkerEventArg, ()>,
   ) -> Result<napi::bindgen_prelude::Object<'env>> {
-    self.register_listener(&event, &listener, false)?;
+    self.register_listener(&event, &listener, false, false)?;
     Ok(this.object)
   }
 
@@ -138,6 +139,21 @@ impl Worker {
     self.on(this, event, listener)
   }
 
+  /// [`Self::on`], called before the listeners already there.
+  #[napi(
+    ts_args_type = "event: 'close' | 'console', listener: (arg: Worker | ConsoleMessage) => void",
+    ts_return_type = "this"
+  )]
+  pub fn prepend_listener<'env>(
+    &self,
+    this: napi::bindgen_prelude::This<'env>,
+    event: String,
+    listener: napi::bindgen_prelude::Function<'_, WorkerEventArg, ()>,
+  ) -> Result<napi::bindgen_prelude::Object<'env>> {
+    self.register_listener(&event, &listener, false, true)?;
+    Ok(this.object)
+  }
+
   /// One-shot [`Self::on`].
   #[napi(
     ts_args_type = "event: 'close' | 'console', listener: (arg: Worker | ConsoleMessage) => void",
@@ -149,7 +165,7 @@ impl Worker {
     event: String,
     listener: napi::bindgen_prelude::Function<'_, WorkerEventArg, ()>,
   ) -> Result<napi::bindgen_prelude::Object<'env>> {
-    self.register_listener(&event, &listener, true)?;
+    self.register_listener(&event, &listener, true, false)?;
     Ok(this.object)
   }
 

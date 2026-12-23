@@ -47,20 +47,26 @@ impl<Arg: ToNapiValue + 'static, Id> ListenerRegistry<Arg, Id> {
       });
   }
 
-  /// Remove entries matching `event` and JS function identity (`===`),
+  /// Remove the entries of `event` that are `listener` (`===`), or all of
+  /// them without one,
   /// returning their core listener ids so the caller can unsubscribe them
   /// from the core emitter.
-  pub(crate) fn take_matching(&self, env: napi::Env, event: &str, listener: &Function<'_, Arg, ()>) -> Result<Vec<Id>> {
-    let incoming = listener.create_ref()?;
+  pub(crate) fn take_matching(
+    &self,
+    env: napi::Env,
+    event: &str,
+    listener: Option<&Function<'_, Arg, ()>>,
+  ) -> Result<Vec<Id>> {
+    let incoming = listener.map(Function::create_ref).transpose()?;
     let mut regs = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut removed = Vec::new();
     let mut i = 0;
     while i < regs.len() {
-      let hit = regs[i].event == event && {
-        let a = incoming.borrow_back(&env)?;
-        let b = regs[i].fn_ref.borrow_back(&env)?;
-        env.strict_equals(a, b)?
-      };
+      let hit = regs[i].event == event
+        && match &incoming {
+          Some(wanted) => env.strict_equals(wanted.borrow_back(&env)?, regs[i].fn_ref.borrow_back(&env)?)?,
+          None => true,
+        };
       if hit {
         removed.push(regs.remove(i).id);
       } else {

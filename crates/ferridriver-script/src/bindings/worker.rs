@@ -80,6 +80,7 @@ impl WorkerJs {
     event: String,
     handler: rquickjs::Function<'js>,
     once: bool,
+    front: bool,
   ) -> rquickjs::Result<()> {
     let id = crate::bindings::page::with_page_callbacks(ctx, crate::bindings::page::PageCallbacks::next_route_id)?;
     let saved = crate::bindings::page::SavedCallback::save(ctx, handler);
@@ -89,10 +90,10 @@ impl WorkerJs {
       std::sync::Arc::new(move |event| {
         let _ = pump.try_send((id, event));
       });
-    let core = if once {
-      self.inner.events().once(&event, callback)
-    } else {
-      self.inner.events().on(&event, callback)
+    let core = match (once, front) {
+      (true, _) => self.inner.events().once(&event, callback),
+      (false, true) => self.inner.events().prepend(&event, callback),
+      (false, false) => self.inner.events().on(&event, callback),
     };
     self.listeners.borrow_mut().push((id, event, core));
     Ok(())
@@ -123,7 +124,7 @@ impl WorkerJs {
     event: String,
     handler: rquickjs::Function<'js>,
   ) -> rquickjs::Result<rquickjs::class::Class<'js, Self>> {
-    this.0.borrow().register(&ctx, event, handler, false)?;
+    this.0.borrow().register(&ctx, event, handler, false, false)?;
     Ok(this.0)
   }
 
@@ -142,6 +143,26 @@ impl WorkerJs {
     Self::on(this, ctx, event, handler)
   }
 
+  /// `on`, called before the listeners already there.
+  ///
+  /// # Errors
+  ///
+  /// Throws when the page callback registry is missing from this context.
+  #[qjs(rename = "prependListener")]
+  pub fn prepend_listener<'js>(
+    this: rquickjs::function::This<rquickjs::class::Class<'js, Self>>,
+    #[expect(
+      clippy::needless_pass_by_value,
+      reason = "rquickjs hands a method its `Ctx` by value"
+    )]
+    ctx: Ctx<'js>,
+    event: String,
+    handler: rquickjs::Function<'js>,
+  ) -> rquickjs::Result<rquickjs::class::Class<'js, Self>> {
+    this.0.borrow().register(&ctx, event, handler, false, true)?;
+    Ok(this.0)
+  }
+
   /// One-shot `on`.
   ///
   /// # Errors
@@ -158,7 +179,7 @@ impl WorkerJs {
     event: String,
     handler: rquickjs::Function<'js>,
   ) -> rquickjs::Result<rquickjs::class::Class<'js, Self>> {
-    this.0.borrow().register(&ctx, event, handler, true)?;
+    this.0.borrow().register(&ctx, event, handler, true, false)?;
     Ok(this.0)
   }
 

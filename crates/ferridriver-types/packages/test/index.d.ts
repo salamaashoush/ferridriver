@@ -2757,7 +2757,12 @@ export interface CDPSession {
   once(event: 'close', handler: (session: CDPSession) => void): this;
   once(event: 'event', handler: (payload: { method: string; params: unknown }) => void): this;
   once(event: string, handler: (params: unknown) => void): this;
-  off(event: string, handler?: (params: unknown) => void): this;
+  addListener(event: string, handler: (params: any) => void): this;
+  /** `on`, called before the listeners already there. */
+  prependListener(event: string, handler: (params: any) => void): this;
+  /** Removes `handler`, or every listener of `event`. */
+  off(event: string, handler?: (params: any) => void): this;
+  removeListener(event: string, handler?: (params: any) => void): this;
   detach(): Promise<void>;
 }
 
@@ -2775,6 +2780,8 @@ export interface Worker {
   on(event: 'console', listener: (message: ConsoleMessage) => void): this;
   addListener(event: 'close', listener: (worker: Worker) => void): this;
   addListener(event: 'console', listener: (message: ConsoleMessage) => void): this;
+  prependListener(event: 'close', listener: (worker: Worker) => void): this;
+  prependListener(event: 'console', listener: (message: ConsoleMessage) => void): this;
   once(event: 'close', listener: (worker: Worker) => void): this;
   once(event: 'console', listener: (message: ConsoleMessage) => void): this;
   off(event: 'close' | 'console', listener?: (arg: any) => void): this;
@@ -3469,6 +3476,7 @@ export interface BrowserContext {
   pages(): Page[];
   /** @deprecated Always empty: background pages went with Manifest V2 extensions. */
   backgroundPages(): Page[];
+  /** The service workers running in the context. Chromium only; empty elsewhere. */
   serviceWorkers(): Worker[];
   readonly debugger: Debugger;
   // pages() after asking the browser which windows it has: a classic
@@ -3489,8 +3497,6 @@ export interface BrowserContext {
   setOffline(offline: boolean): Promise<void>;
   /** For the pages open now and the ones opened later. */
   setUserAgent(userAgent: string): Promise<void>;
-  /** The service workers running in the context. Chromium only; empty elsewhere. */
-  serviceWorkers(): Worker[];
   /** ferridriver extension, Chromium only: throttle every page; `null` lifts it. */
   setNetworkConditions(conditions: NetworkPreset | NetworkConditions | null): Promise<void>;
   /** ferridriver extension, Chromium only: slow the CPU by `rate` (4 is four times slower); `null` lifts it. */

@@ -8,7 +8,8 @@
 //! via `browser.newBrowserCDPSession()` or
 //! `browserContext.newCDPSession(page)`; Chromium-only.
 
-use rquickjs::function::Opt;
+use rquickjs::class::Class;
+use rquickjs::function::{Opt, This};
 use rquickjs::{Ctx, JsLifetime, Value, class::Trace};
 
 use crate::bindings::convert::{FerriResultCtxExt, json_to_js, serde_from_js};
@@ -106,6 +107,10 @@ struct JsCdpSendOptions {
 }
 
 #[rquickjs::methods]
+#[expect(
+  clippy::needless_pass_by_value,
+  reason = "rquickjs hands methods their Ctx and JS arguments by value"
+)]
 impl CdpSessionJs {
   /// Playwright: `cdpSession.send(method, params?, options?: { timeout?, signal? })`.
   ///
@@ -170,20 +175,49 @@ impl CdpSessionJs {
   /// Throws when the page callback registry is missing from this context.
   #[qjs(rename = "on")]
   pub fn on<'js>(
-    &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs hands a method its `Ctx` by value"
-    )]
+    this: This<Class<'js, Self>>,
     ctx: Ctx<'js>,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs extracts JS arguments by value; a `&T` parameter would mean a borrowed class instance"
-    )]
     event: String,
     handler: rquickjs::Function<'js>,
-  ) -> rquickjs::Result<()> {
-    self.register(&ctx, &event, handler, false)
+  ) -> rquickjs::Result<Class<'js, Self>> {
+    this.0.borrow().register(&ctx, &event, handler, false)?;
+    Ok(this.0)
+  }
+
+  /// Node's `addListener`, an alias of `on`.
+  ///
+  /// # Errors
+  ///
+  /// Throws when the page callback registry is missing from this context.
+  #[qjs(rename = "addListener")]
+  pub fn add_listener<'js>(
+    this: This<Class<'js, Self>>,
+    ctx: Ctx<'js>,
+    event: String,
+    handler: rquickjs::Function<'js>,
+  ) -> rquickjs::Result<Class<'js, Self>> {
+    this.0.borrow().register(&ctx, &event, handler, false)?;
+    Ok(this.0)
+  }
+
+  /// `on`, called before the listeners already there.
+  ///
+  /// # Errors
+  ///
+  /// Throws when the page callback registry is missing from this context.
+  #[qjs(rename = "prependListener")]
+  pub fn prepend_listener<'js>(
+    this: This<Class<'js, Self>>,
+    ctx: Ctx<'js>,
+    event: String,
+    handler: rquickjs::Function<'js>,
+  ) -> rquickjs::Result<Class<'js, Self>> {
+    {
+      let session = this.0.borrow();
+      let id = session.register(&ctx, &event, handler, false)?;
+      session.inner.bring_to_front(id);
+    }
+    Ok(this.0)
   }
 
   /// One-shot variant of `on`.
@@ -193,76 +227,80 @@ impl CdpSessionJs {
   /// Throws when the page callback registry is missing from this context.
   #[qjs(rename = "once")]
   pub fn once<'js>(
-    &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs hands a method its `Ctx` by value"
-    )]
+    this: This<Class<'js, Self>>,
     ctx: Ctx<'js>,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs extracts JS arguments by value; a `&T` parameter would mean a borrowed class instance"
-    )]
     event: String,
     handler: rquickjs::Function<'js>,
-  ) -> rquickjs::Result<()> {
-    self.register(&ctx, &event, handler, true)
+  ) -> rquickjs::Result<Class<'js, Self>> {
+    this.0.borrow().register(&ctx, &event, handler, true)?;
+    Ok(this.0)
   }
 
-  /// Remove a previously registered listener (matched by JS function
-  /// identity).
+  /// Remove `handler` from `event` (matched by JS function identity), or
+  /// every listener of `event`.
   ///
   /// # Errors
   ///
-  /// Throws when the page callback registry is missing or a saved listener cannot be restored into
-  /// this context.
+  /// Throws when the page callback registry is missing from this context.
   #[qjs(rename = "off")]
   pub fn off<'js>(
-    &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs hands a method its `Ctx` by value"
-    )]
+    this: This<Class<'js, Self>>,
     ctx: Ctx<'js>,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs extracts JS arguments by value; a `&T` parameter would mean a borrowed class instance"
-    )]
     event: String,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs extracts JS arguments by value; a `&T` parameter would mean a borrowed class instance"
-    )]
-    handler: rquickjs::Function<'js>,
-  ) -> rquickjs::Result<()> {
-    let saved = with_page_callbacks(&ctx, |r| r.cdp_listeners_for_event(&event))?;
-    let mut victims: Vec<u64> = Vec::new();
-    for (id, sp) in saved {
-      let stored = sp.restore(&ctx)?;
-      if stored.as_value() == handler.as_value() {
-        victims.push(id);
-      }
-    }
-    for id in victims {
-      with_page_callbacks(&ctx, |r| r.remove_cdp_listener(id))?;
-      let mut core_ids = self.core_ids.borrow_mut();
-      if let Some(pos) = core_ids.iter().position(|(rid, _)| *rid == id) {
-        let (_, core_id) = core_ids.remove(pos);
-        self.inner.off(core_id);
-      }
-    }
-    Ok(())
+    handler: Opt<rquickjs::Function<'js>>,
+  ) -> rquickjs::Result<Class<'js, Self>> {
+    this.0.borrow().unregister(&ctx, &event, handler.0.as_ref())?;
+    Ok(this.0)
+  }
+
+  /// Node's `removeListener`, an alias of `off`.
+  ///
+  /// # Errors
+  ///
+  /// Throws when the page callback registry is missing from this context.
+  #[qjs(rename = "removeListener")]
+  pub fn remove_listener<'js>(
+    this: This<Class<'js, Self>>,
+    ctx: Ctx<'js>,
+    event: String,
+    handler: Opt<rquickjs::Function<'js>>,
+  ) -> rquickjs::Result<Class<'js, Self>> {
+    this.0.borrow().unregister(&ctx, &event, handler.0.as_ref())?;
+    Ok(this.0)
   }
 }
 
 impl CdpSessionJs {
+  fn unregister<'js>(
+    &self,
+    ctx: &Ctx<'js>,
+    event: &str,
+    handler: Option<&rquickjs::Function<'js>>,
+  ) -> rquickjs::Result<()> {
+    for (id, saved) in with_page_callbacks(ctx, |r| r.cdp_listeners_for_event(event))? {
+      if let Some(handler) = handler
+        && saved.restore(ctx)?.as_value() != handler.as_value()
+      {
+        continue;
+      }
+      // One registered through another session stays.
+      let mut core_ids = self.core_ids.borrow_mut();
+      if let Some(position) = core_ids.iter().position(|(known, _)| *known == id) {
+        let (_, core_id) = core_ids.remove(position);
+        self.inner.off(core_id);
+        with_page_callbacks(ctx, |r| r.remove_cdp_listener(id))?;
+      }
+    }
+    Ok(())
+  }
+
   fn register<'js>(
     &self,
     ctx: &Ctx<'js>,
     event: &str,
     handler: rquickjs::Function<'js>,
     once: bool,
-  ) -> rquickjs::Result<()> {
+  ) -> rquickjs::Result<ferridriver::cdp_session::CdpListenerId> {
     let id = with_page_callbacks(ctx, PageCallbacks::next_route_id)?;
     let saved = crate::bindings::page::SavedCallback::save(ctx, handler);
     with_page_callbacks(ctx, |r| r.insert_cdp_listener(id, event.to_string(), saved))?;
@@ -305,6 +343,6 @@ impl CdpSessionJs {
       },
     };
     self.core_ids.borrow_mut().push((id, core_id));
-    Ok(())
+    Ok(core_id)
   }
 }

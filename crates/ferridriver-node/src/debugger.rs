@@ -113,46 +113,101 @@ impl ContextDebugger {
   }
 
   /// Playwright: `debugger.on('pausedstatechanged', listener)`.
-  #[napi(ts_args_type = "event: 'pausedstatechanged', listener: () => void")]
-  pub fn on(&self, event: String, listener: napi::bindgen_prelude::Function<'static, (), ()>) -> Result<()> {
-    self.register(&event, &listener, false)
+  #[napi(
+    ts_args_type = "event: 'pausedstatechanged', listener: () => void",
+    ts_return_type = "this"
+  )]
+  pub fn on<'env>(
+    &self,
+    this: napi::bindgen_prelude::This<'env>,
+    event: String,
+    listener: napi::bindgen_prelude::Function<'static, (), ()>,
+  ) -> Result<napi::bindgen_prelude::Object<'env>> {
+    self.register(&event, &listener, false)?;
+    Ok(this.object)
   }
 
-  /// Alias of [`Self::on`].
-  #[napi(ts_args_type = "event: 'pausedstatechanged', listener: () => void")]
-  pub fn add_listener(&self, event: String, listener: napi::bindgen_prelude::Function<'static, (), ()>) -> Result<()> {
-    self.register(&event, &listener, false)
+  /// Node's `addListener`, an alias of [`Self::on`].
+  #[napi(
+    ts_args_type = "event: 'pausedstatechanged', listener: () => void",
+    ts_return_type = "this"
+  )]
+  pub fn add_listener<'env>(
+    &self,
+    this: napi::bindgen_prelude::This<'env>,
+    event: String,
+    listener: napi::bindgen_prelude::Function<'static, (), ()>,
+  ) -> Result<napi::bindgen_prelude::Object<'env>> {
+    self.register(&event, &listener, false)?;
+    Ok(this.object)
+  }
+
+  /// [`Self::on`], called before the listeners already there.
+  #[napi(
+    ts_args_type = "event: 'pausedstatechanged', listener: () => void",
+    ts_return_type = "this"
+  )]
+  pub fn prepend_listener<'env>(
+    &self,
+    this: napi::bindgen_prelude::This<'env>,
+    event: String,
+    listener: napi::bindgen_prelude::Function<'static, (), ()>,
+  ) -> Result<napi::bindgen_prelude::Object<'env>> {
+    if let Some(id) = self.register(&event, &listener, false)? {
+      self.inner.bring_to_front(id);
+    }
+    Ok(this.object)
   }
 
   /// One-shot variant of [`Self::on`].
-  #[napi(ts_args_type = "event: 'pausedstatechanged', listener: () => void")]
-  pub fn once(&self, event: String, listener: napi::bindgen_prelude::Function<'static, (), ()>) -> Result<()> {
-    self.register(&event, &listener, true)
-  }
-
-  /// Remove a previously registered listener (matched by JS function identity).
-  #[napi(ts_args_type = "event: 'pausedstatechanged', listener: () => void")]
-  pub fn off(
+  #[napi(
+    ts_args_type = "event: 'pausedstatechanged', listener: () => void",
+    ts_return_type = "this"
+  )]
+  pub fn once<'env>(
     &self,
-    env: napi::Env,
+    this: napi::bindgen_prelude::This<'env>,
     event: String,
     listener: napi::bindgen_prelude::Function<'static, (), ()>,
-  ) -> Result<()> {
-    for id in self.listeners.take_matching(env, &event, &listener)? {
+  ) -> Result<napi::bindgen_prelude::Object<'env>> {
+    self.register(&event, &listener, true)?;
+    Ok(this.object)
+  }
+
+  /// Remove `listener` from `event`, or every listener of `event`.
+  #[napi(
+    ts_args_type = "event: 'pausedstatechanged', listener?: () => void",
+    ts_return_type = "this"
+  )]
+  pub fn off<'env>(
+    &self,
+    env: napi::Env,
+    this: napi::bindgen_prelude::This<'env>,
+    event: String,
+    listener: Option<napi::bindgen_prelude::Function<'static, (), ()>>,
+  ) -> Result<napi::bindgen_prelude::Object<'env>> {
+    for id in self.listeners.take_matching(env, &event, listener.as_ref())? {
       self.inner.off_paused_state_changed(id);
     }
-    Ok(())
+    Ok(this.object)
   }
 
-  /// Alias of [`Self::off`].
-  #[napi(ts_args_type = "event: 'pausedstatechanged', listener: () => void")]
-  pub fn remove_listener(
+  /// Node's `removeListener`, an alias of [`Self::off`].
+  #[napi(
+    ts_args_type = "event: 'pausedstatechanged', listener?: () => void",
+    ts_return_type = "this"
+  )]
+  pub fn remove_listener<'env>(
     &self,
     env: napi::Env,
+    this: napi::bindgen_prelude::This<'env>,
     event: String,
-    listener: napi::bindgen_prelude::Function<'static, (), ()>,
-  ) -> Result<()> {
-    self.off(env, event, listener)
+    listener: Option<napi::bindgen_prelude::Function<'static, (), ()>>,
+  ) -> Result<napi::bindgen_prelude::Object<'env>> {
+    for id in self.listeners.take_matching(env, &event, listener.as_ref())? {
+      self.inner.off_paused_state_changed(id);
+    }
+    Ok(this.object)
   }
 }
 
@@ -162,9 +217,9 @@ impl ContextDebugger {
     event: &str,
     listener: &napi::bindgen_prelude::Function<'static, (), ()>,
     once: bool,
-  ) -> Result<()> {
+  ) -> Result<Option<ferridriver::debugger::DebuggerListenerId>> {
     if event != "pausedstatechanged" {
-      return Ok(());
+      return Ok(None);
     }
     let fn_ref = listener.create_ref()?;
     let tsfn: PausedStateTsfn = listener
@@ -182,7 +237,7 @@ impl ContextDebugger {
       self.inner.on_paused_state_changed(callback)
     };
     self.listeners.record(event, id, fn_ref);
-    Ok(())
+    Ok(Some(id))
   }
 }
 

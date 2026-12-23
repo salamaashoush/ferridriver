@@ -113,30 +113,100 @@ impl CDPSession {
   /// with the session when detached/closed; `'event'` is the lazy wildcard
   /// receiving `{ method, params }`; any other name listens for that CDP
   /// method's `params`.
-  #[napi(ts_args_type = "event: 'close' | 'event' | string, listener: (arg: any) => void")]
-  pub fn on(&self, event: String, listener: napi::bindgen_prelude::Function<'static, CdpEventArg, ()>) -> Result<()> {
-    self.register(&event, &listener, false)
+  #[napi(
+    ts_args_type = "event: 'close' | 'event' | string, listener: (arg: any) => void",
+    ts_return_type = "this"
+  )]
+  pub fn on<'env>(
+    &self,
+    this: napi::bindgen_prelude::This<'env>,
+    event: String,
+    listener: napi::bindgen_prelude::Function<'static, CdpEventArg, ()>,
+  ) -> Result<napi::bindgen_prelude::Object<'env>> {
+    self.register(&event, &listener, false)?;
+    Ok(this.object)
+  }
+
+  /// Node's `addListener`, an alias of [`Self::on`].
+  #[napi(
+    ts_args_type = "event: 'close' | 'event' | string, listener: (arg: any) => void",
+    ts_return_type = "this"
+  )]
+  pub fn add_listener<'env>(
+    &self,
+    this: napi::bindgen_prelude::This<'env>,
+    event: String,
+    listener: napi::bindgen_prelude::Function<'static, CdpEventArg, ()>,
+  ) -> Result<napi::bindgen_prelude::Object<'env>> {
+    self.register(&event, &listener, false)?;
+    Ok(this.object)
+  }
+
+  /// [`Self::on`], called before the listeners already there.
+  #[napi(
+    ts_args_type = "event: 'close' | 'event' | string, listener: (arg: any) => void",
+    ts_return_type = "this"
+  )]
+  pub fn prepend_listener<'env>(
+    &self,
+    this: napi::bindgen_prelude::This<'env>,
+    event: String,
+    listener: napi::bindgen_prelude::Function<'static, CdpEventArg, ()>,
+  ) -> Result<napi::bindgen_prelude::Object<'env>> {
+    let id = self.register(&event, &listener, false)?;
+    self.inner.bring_to_front(id);
+    Ok(this.object)
   }
 
   /// One-shot variant of [`Self::on`].
-  #[napi(ts_args_type = "event: 'close' | 'event' | string, listener: (arg: any) => void")]
-  pub fn once(&self, event: String, listener: napi::bindgen_prelude::Function<'static, CdpEventArg, ()>) -> Result<()> {
-    self.register(&event, &listener, true)
-  }
-
-  /// Remove a previously registered listener (matched by function
-  /// identity, like `page.off`).
-  #[napi(ts_args_type = "event: 'close' | 'event' | string, listener: (arg: any) => void")]
-  pub fn off(
+  #[napi(
+    ts_args_type = "event: 'close' | 'event' | string, listener: (arg: any) => void",
+    ts_return_type = "this"
+  )]
+  pub fn once<'env>(
     &self,
-    env: napi::Env,
+    this: napi::bindgen_prelude::This<'env>,
     event: String,
     listener: napi::bindgen_prelude::Function<'static, CdpEventArg, ()>,
-  ) -> Result<()> {
-    for id in self.listeners.take_matching(env, &event, &listener)? {
+  ) -> Result<napi::bindgen_prelude::Object<'env>> {
+    self.register(&event, &listener, true)?;
+    Ok(this.object)
+  }
+
+  /// Remove `listener` from `event`, or every listener of `event`.
+  #[napi(
+    ts_args_type = "event: 'close' | 'event' | string, listener?: (arg: any) => void",
+    ts_return_type = "this"
+  )]
+  pub fn off<'env>(
+    &self,
+    env: napi::Env,
+    this: napi::bindgen_prelude::This<'env>,
+    event: String,
+    listener: Option<napi::bindgen_prelude::Function<'static, CdpEventArg, ()>>,
+  ) -> Result<napi::bindgen_prelude::Object<'env>> {
+    for id in self.listeners.take_matching(env, &event, listener.as_ref())? {
       self.inner.off(id);
     }
-    Ok(())
+    Ok(this.object)
+  }
+
+  /// Node's `removeListener`, an alias of [`Self::off`].
+  #[napi(
+    ts_args_type = "event: 'close' | 'event' | string, listener?: (arg: any) => void",
+    ts_return_type = "this"
+  )]
+  pub fn remove_listener<'env>(
+    &self,
+    env: napi::Env,
+    this: napi::bindgen_prelude::This<'env>,
+    event: String,
+    listener: Option<napi::bindgen_prelude::Function<'static, CdpEventArg, ()>>,
+  ) -> Result<napi::bindgen_prelude::Object<'env>> {
+    for id in self.listeners.take_matching(env, &event, listener.as_ref())? {
+      self.inner.off(id);
+    }
+    Ok(this.object)
   }
 }
 
@@ -146,7 +216,7 @@ impl CDPSession {
     event: &str,
     listener: &napi::bindgen_prelude::Function<'static, CdpEventArg, ()>,
     once: bool,
-  ) -> Result<()> {
+  ) -> Result<ferridriver::cdp_session::CdpListenerId> {
     let fn_ref = listener.create_ref()?;
     let tsfn: EventTsfn = listener
       .build_threadsafe_function()
@@ -197,7 +267,7 @@ impl CDPSession {
       },
     };
     self.listeners.record(event, id, fn_ref);
-    Ok(())
+    Ok(id)
   }
 }
 
