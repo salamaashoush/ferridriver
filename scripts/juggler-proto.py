@@ -76,7 +76,7 @@ for (d, n), t in types.items():
 num = lambda *f: ('object', [(n, False, ('name', 'number')) for n in f])
 for t, name in ((num('width', 'height'), ('Browser', 'Size')), (num('x', 'y', 'width', 'height'), ('Page', 'Clip'))):
     if shape(t) not in NAMED: NAMED[shape(t)] = name; types[name] = t
-ALIAS = {'SetInitScriptsScript': 'InitScript', 'RemoteObjectUnserializableValue': 'UnserializableValue', 'RemoteObjectType': 'ObjectType', 'RemoteObjectSubtype': 'ObjectSubtype'}
+ALIAS = {'SetInitScriptsScript': 'InitScript', 'RemoteObjectUnserializableValue': 'UnserializableValue', 'RemoteObjectType': 'ObjectType', 'RemoteObjectSubtype': 'ObjectSubtype', 'SetDefaultViewportViewport': 'DefaultViewport'}
 class Dom:
     def __init__(s, d): s.d = d; s.items = []; s.done = {}
 doms = {d: Dom(d) for d, _ in order}
@@ -104,6 +104,10 @@ def rust(t, d, name, field, borrow, known=True):
         at = NAMED.get(shape(t))
         if at:
             r = named(*at); return r if at[0] == d else f'crate::{at[0].lower()}::{r}'
+        lits, objects = [x[1] for x in t[1] if x[0] == 'lit'], [x for x in t[1] if x[0] == 'object']
+        if k == 'union' and lits and len(objects) == 1:
+            name = ALIAS.get(name, name); inner = rust(objects[0], d, 'Viewport', field, False); doms[d].done[name] = 1
+            doms[d].items.append('#[derive(Debug, Clone, Serialize, Deserialize)]\npub enum ' + name + ' {\n' + ''.join(f'  #[serde(rename = "{l}")]\n  {pascal(l)},\n' for l in lits) + f'  #[serde(untagged)]\n  Of({inner}),\n}}\n'); return name
         name = ALIAS.get(name, name); own = pascal(field)
         if name.endswith(own + own): name = own
         elif name.startswith('Set' + own) and name.endswith(own): name = own
@@ -148,7 +152,7 @@ def struct(d, name, fields, borrow, extra=''):
         lines.append(('' if not attrs else f'  #[serde({", ".join(attrs)})]\n') + f'  pub {snake(n)}: {ty},\n')
     der = ['Debug', 'Clone'] + ([] if fields and not all(o or (not borrow and x == ('name', 'any') and name in ('RemoteObject', 'ExceptionDetails', 'CallFunctionArgument')) for _, o, x in fields) else ['Default']) + (['Serialize'] if borrow else ['Serialize', 'Deserialize'])
     body = '{\n' + ''.join(lines) + '}' if lines else '{}'
-    ids = lines and len(fields) > 2 and all(n.endswith('Id') for n, _, _ in fields)
+    ids = lines and (len(fields) > 2 and all(n.endswith('Id') for n, _, _ in fields) or any(snake(n).startswith(snake(name) + '_') for n, _, _ in fields))
     lint = '#[expect(clippy::struct_field_names, reason = "these are the names of the protocol")]\n' if ids else ''
     doms[d].items.append(lint + f'#[derive({", ".join(der)})]\n#[serde(rename_all = "camelCase")]\npub struct {name}{"<" + chr(39) + "a>" if uses else ""} {body}\n')
     if extra: doms[d].items.append(extra.replace('NAME', name + ("<'_>" if uses else '')))

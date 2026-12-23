@@ -84,6 +84,40 @@ pub(crate) fn binding_settle_js(seq: u64, outcome: &std::result::Result<String, 
   }
 }
 
+/// The callbacks a page has exposed, by name.
+pub(crate) type ExposedBindings = tokio::sync::RwLock<rustc_hash::FxHashMap<String, PageBinding>>;
+
+/// What the `__fd_bc` controller sends through the binding.
+#[derive(serde::Deserialize)]
+struct BindingCall {
+  name: String,
+  seq: u64,
+  #[serde(default)]
+  args: Vec<serde_json::Value>,
+}
+
+/// Run the callback a page called, and answer with the statement that
+/// settles the call, to be evaluated in the calling context.
+pub(crate) async fn answer_binding(
+  bindings: &ExposedBindings,
+  source: crate::events::BindingSource,
+  payload: &str,
+) -> Option<String> {
+  let call: BindingCall = match serde_json::from_str(payload) {
+    Ok(call) => call,
+    Err(error) => {
+      tracing::debug!(%error, "a call of a binding was not understood");
+      return None;
+    },
+  };
+  let callback = bindings.read().await.get(&call.name).cloned();
+  let outcome = match callback {
+    Some(callback) => callback(source, call.args).await,
+    None => Err(format!("Function not found: {}", call.name)),
+  };
+  Some(binding_settle_js(call.seq, &outcome))
+}
+
 #[cfg(test)]
 mod binding_result_tests {
   use super::{PageBackref, binding_result_expression, binding_settle_js};

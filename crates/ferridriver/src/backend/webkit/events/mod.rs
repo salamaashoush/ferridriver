@@ -493,14 +493,7 @@ async fn handle_binding_called(ctx: &TargetListenerCtx, params: &Value) {
     return;
   }
   let payload_str = params.get("argument").and_then(Value::as_str).unwrap_or("{}");
-  let payload: Value = serde_json::from_str(payload_str).unwrap_or_default();
-  let fn_name = payload.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-  let seq = payload.get("seq").and_then(Value::as_u64).unwrap_or(0);
-  let args: Vec<Value> = payload
-    .get("args")
-    .and_then(Value::as_array)
-    .cloned()
-    .unwrap_or_default();
+  let payload = payload_str.to_string();
 
   // WebKit's `bindingCalled` carries the calling execution context id;
   // reverse it through the frame-context map so iframe callers surface
@@ -530,14 +523,12 @@ async fn handle_binding_called(ctx: &TargetListenerCtx, params: &Value) {
     live: None,
   };
 
-  let maybe_fn = ctx.exposed_fns.read().await.get(&fn_name).cloned();
+  let exposed = Arc::clone(&ctx.exposed_fns);
   let target_swap = Arc::clone(&ctx.target_swap);
   let _ = ctx.binding_tx.send(Box::pin(async move {
-    let outcome = match maybe_fn {
-      Some(callback) => callback(source, args).await,
-      None => Err(format!("Function not found: {fn_name}")),
+    let Some(deliver_js) = crate::backend::answer_binding(&exposed, source, &payload).await else {
+      return;
     };
-    let deliver_js = crate::backend::binding_settle_js(seq, &outcome);
     // Resolve in the calling context — each frame has its own `__fd_bc`
     // controller, so a default-context evaluate would strand an iframe
     // caller's promise.

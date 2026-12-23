@@ -7,6 +7,26 @@ use crate::{Command, EmptyResponse};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct Size {
+  pub width: f64,
+  pub height: f64,
+}
+
+#[expect(clippy::struct_field_names, reason = "these are the names of the protocol")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Viewport {
+  pub viewport_size: Size,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub device_scale_factor: Option<f64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub screen_size: Option<Size>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub is_mobile: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InitScript {
   pub script: String,
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -256,13 +276,6 @@ pub struct AddBinding<'a> {
 impl Command for AddBinding<'_> {
   const METHOD: &'static str = "Page.addBinding";
   type Response = EmptyResponse;
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Size {
-  pub width: f64,
-  pub height: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]

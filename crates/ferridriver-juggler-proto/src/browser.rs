@@ -421,12 +421,20 @@ impl Command for SetTouchOverride<'_> {
   type Response = EmptyResponse;
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum DefaultViewport {
+  #[serde(rename = "maximized")]
+  Maximized,
+  #[serde(untagged)]
+  Of(crate::page::Viewport),
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetDefaultViewport<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub browser_context_id: Option<&'a str>,
-  pub viewport: Option<Value>,
+  pub viewport: Option<DefaultViewport>,
 }
 
 impl Command for SetDefaultViewport<'_> {

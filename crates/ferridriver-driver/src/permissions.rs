@@ -60,6 +60,29 @@ pub fn webkit(permissions: &[String]) -> Result<Vec<&'static str>> {
     .collect()
 }
 
+/// The names Playwright's Firefox build has for permissions, after
+/// `ffBrowser.ts::doGrantPermissions`.
+///
+/// # Errors
+///
+/// A permission this engine cannot grant.
+pub fn juggler(permissions: &[String]) -> Result<Vec<String>> {
+  let mut out = Vec::with_capacity(permissions.len());
+  for permission in permissions {
+    let mapped: &[&str] = match permission.as_str() {
+      "geolocation" => &["geo"],
+      "persistent-storage" => &["persistent-storage"],
+      "push" => &["push"],
+      "notifications" => &["desktop-notification"],
+      "screen-wake-lock" => &["screen-wake-lock"],
+      "local-network-access" => &["local-network", "loopback-network"],
+      other => return Err(unknown(other)),
+    };
+    out.extend(mapped.iter().map(ToString::to_string));
+  }
+  Ok(out)
+}
+
 /// W3C permission names for `permissions.setPermission`: Playwright's,
 /// except the one that names two descriptors.
 #[must_use]

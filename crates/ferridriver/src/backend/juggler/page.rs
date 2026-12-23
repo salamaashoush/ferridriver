@@ -36,12 +36,15 @@ pub struct Inner {
   pub shared: SharedPageState,
   pub(super) session: Session,
   pub(super) target_id: Arc<str>,
-  pub(super) context_id: Option<Arc<str>>,
+  pub(super) context: super::JugglerContext,
   pub(super) documents: Arc<Documents>,
   pub(super) mouse: Mutex<super::input::Buttons>,
   pub(crate) nav_request_slot: NavRequestSlot,
   pub(super) network: super::network::Network,
   pub(super) logs: arc_swap::ArcSwap<super::events::Logs>,
+  pub(super) init_scripts: tokio::sync::Mutex<super::scripts::InitScripts>,
+  pub(super) bindings: crate::backend::ExposedBindings,
+  pub(super) bindings_installed: tokio::sync::Mutex<bool>,
 }
 
 impl std::ops::Deref for JugglerPage {
@@ -72,7 +75,7 @@ impl JugglerPage {
   /// The page `session` was attached for. It is to be used once it is
   /// [`Self::ready`].
   #[must_use]
-  pub fn attach(session: Session, target_id: &str, context_id: Option<&str>) -> Self {
+  pub fn attach(session: Session, target_id: &str, context: super::JugglerContext) -> Self {
     let frames = Arc::new(Mutex::new(FrameCache::new("")));
     let documents = Arc::new(Documents::new(Arc::clone(&frames)));
     let follow = Arc::clone(&documents);
@@ -82,12 +85,15 @@ impl JugglerPage {
       shared: SharedPageState::with_frame_cache(frames),
       session,
       target_id: target_id.into(),
-      context_id: context_id.map(Into::into),
+      context,
       documents,
       mouse: Mutex::default(),
       nav_request_slot: NavRequestSlot::new(),
       network: super::network::Network::default(),
       logs: arc_swap::ArcSwap::default(),
+      init_scripts: tokio::sync::Mutex::default(),
+      bindings: crate::backend::ExposedBindings::default(),
+      bindings_installed: tokio::sync::Mutex::default(),
     }));
     page.listen(events);
     page
@@ -136,8 +142,8 @@ impl JugglerPage {
   }
 
   #[must_use]
-  pub fn browser_context_id(&self) -> Option<&str> {
-    self.context_id.as_deref()
+  pub fn context(&self) -> &super::JugglerContext {
+    &self.context
   }
 
   pub(super) async fn send<C: Command>(&self, command: &C) -> Result<C::Response> {
@@ -176,7 +182,7 @@ impl JugglerPage {
     Ok(node.content_frame_id)
   }
 
-  fn frame_of(&self, element: &Remote) -> Result<String> {
+  pub(super) fn frame_of(&self, element: &Remote) -> Result<String> {
     self
       .documents
       .frame_of(&element.context)
@@ -201,7 +207,7 @@ impl JugglerPage {
 
   /// Evaluate in `context`, awaiting a promise. The browser does the
   /// awaiting.
-  async fn evaluate_in(&self, context: &str, expression: &str, by_value: bool) -> Result<RemoteObject> {
+  pub(super) async fn evaluate_in(&self, context: &str, expression: &str, by_value: bool) -> Result<RemoteObject> {
     let answer = self
       .send(&Evaluate {
         execution_context_id: context,

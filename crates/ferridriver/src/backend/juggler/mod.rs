@@ -5,13 +5,17 @@
 //! (`packages/playwright-core/src/server/firefox/`). A stock Firefox does
 //! not have it and is driven by [`super::bidi`].
 
+pub mod capture;
+pub mod context;
 pub mod documents;
 pub mod events;
 pub mod input;
 pub mod launcher;
 pub mod network;
 pub mod page;
+pub mod scripts;
 
+pub use context::JugglerContext;
 pub use ferridriver_juggler_proto as protocol;
 pub use ferridriver_transport::juggler::{Connection, Session};
 pub use launcher::{LaunchConfig, Launched, launch, locate_binary};

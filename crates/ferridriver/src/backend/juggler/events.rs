@@ -60,9 +60,23 @@ impl JugglerPage {
   pub(super) fn listen(&self, mut events: UnboundedReceiver<JugglerEvent>) {
     self.shared.register_emitter_bridges();
     let page = self.clone();
+    // A callback may take its time, and may wait for what the page tells
+    // next.
+    let (calls, mut called) = tokio::sync::mpsc::unbounded_channel();
+    let answering = self.clone();
+    tokio::spawn(async move {
+      while let Some(call) = called.recv().await {
+        answering.binding_called(call).await;
+      }
+    });
     tokio::spawn(async move {
       while let Some(event) = events.recv().await {
-        page.handle(event).await;
+        match event {
+          JugglerEvent::PageBindingCalled(call) => {
+            let _ = calls.send(call);
+          },
+          event => page.handle(event).await,
+        }
       }
       page.dispose_local();
     });

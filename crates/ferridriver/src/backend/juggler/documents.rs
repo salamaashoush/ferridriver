@@ -253,6 +253,17 @@ impl Documents {
       .map(|(frame, _)| frame.clone())
   }
 
+  /// The page's own world in every frame that has one now.
+  #[must_use]
+  pub fn main_worlds(&self) -> Vec<Arc<str>> {
+    let contexts = lock(&self.contexts);
+    contexts
+      .current
+      .values()
+      .filter_map(|worlds| worlds.get(MAIN).cloned())
+      .collect()
+  }
+
   /// Whether `context` is that of a document still shown.
   #[must_use]
   pub fn is_current(&self, context: &str) -> bool {
