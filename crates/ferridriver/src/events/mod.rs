@@ -271,7 +271,21 @@ fn dispatch_event<E: EmitterEvent>(
 /// raw [`EventSubscription`]s. Nothing is ever dropped; a subscriber
 /// that stops draining accumulates queued events until it is dropped.
 pub struct Emitter<E: EmitterEvent> {
-  inner: Arc<EmitterInner<E>>,
+  /// Behind a trait, whose bounds say what the compiler would otherwise
+  /// find out by following the events: they lead to pages, and those to
+  /// more emitters, deeper than it goes for a crate that has a page in a
+  /// future of its own.
+  inner: Arc<dyn Held<E>>,
+}
+
+trait Held<E>: Send + Sync {
+  fn get(&self) -> &EmitterInner<E>;
+}
+
+impl<E: EmitterEvent> Held<E> for EmitterInner<E> {
+  fn get(&self) -> &Self {
+    self
+  }
 }
 
 impl<E: EmitterEvent> Clone for Emitter<E> {
@@ -289,6 +303,10 @@ impl<E: EmitterEvent> Default for Emitter<E> {
 }
 
 impl<E: EmitterEvent> Emitter<E> {
+  fn inner(&self) -> &EmitterInner<E> {
+    self.inner.get()
+  }
+
   #[must_use]
   pub fn new() -> Self {
     let (queue_tx, queue_rx) = mpsc::unbounded_channel();
@@ -316,18 +334,18 @@ impl<E: EmitterEvent> Emitter<E> {
   /// buffer in the channel until a runtime is available, so nothing is
   /// lost when the emitter is constructed outside a runtime.
   fn ensure_dispatcher(&self) {
-    if self.inner.dispatcher_running.load(Ordering::Acquire) {
+    if self.inner().dispatcher_running.load(Ordering::Acquire) {
       return;
     }
-    let mut pending = lock_or_recover(&self.inner.pending_rx);
+    let mut pending = lock_or_recover(&self.inner().pending_rx);
     let Some(rx) = pending.take() else {
       return;
     };
-    let shared = Arc::clone(&self.inner.shared);
+    let shared = Arc::clone(&self.inner().shared);
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
       handle.spawn(dispatch_loop(shared, rx));
     } else {
-      let stored = lock_or_recover(&self.inner.runtime_handle);
+      let stored = lock_or_recover(&self.inner().runtime_handle);
       if let Some(handle) = stored.as_ref() {
         handle.spawn(dispatch_loop(shared, rx));
       } else {
@@ -340,7 +358,7 @@ impl<E: EmitterEvent> Emitter<E> {
         });
       }
     }
-    self.inner.dispatcher_running.store(true, Ordering::Release);
+    self.inner().dispatcher_running.store(true, Ordering::Release);
   }
 
   /// Run `task` on the runtime this emitter dispatches on: the current
@@ -350,7 +368,7 @@ impl<E: EmitterEvent> Emitter<E> {
   pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
       handle.spawn(task);
-    } else if let Some(handle) = lock_or_recover(&self.inner.runtime_handle).as_ref() {
+    } else if let Some(handle) = lock_or_recover(&self.inner().runtime_handle).as_ref() {
       handle.spawn(task);
     } else {
       tracing::debug!(target: "ferridriver::events", "no runtime to run an emitter task on");
@@ -361,19 +379,19 @@ impl<E: EmitterEvent> Emitter<E> {
   /// for the dispatcher task (or discarded immediately when no consumers are
   /// attached).
   pub fn emit(&self, event: E) {
-    if self.inner.shared.consumers.load(Ordering::SeqCst) == 0 {
+    if self.inner().shared.consumers.load(Ordering::SeqCst) == 0 {
       return;
     }
     self.emit_stamped(event, EVENT_SEQUENCE.fetch_add(1, Ordering::SeqCst));
   }
 
   pub(crate) fn emit_stamped(&self, event: E, sequence: u64) {
-    if self.inner.shared.consumers.load(Ordering::SeqCst) == 0 {
+    if self.inner().shared.consumers.load(Ordering::SeqCst) == 0 {
       return;
     }
     self.ensure_dispatcher();
     let _ = self
-      .inner
+      .inner()
       .queue_tx
       .send(DispatchMsg::Event(StampedEvent { event, sequence }));
   }
@@ -383,11 +401,11 @@ impl<E: EmitterEvent> Emitter<E> {
   ///
   /// No-op when no dispatcher has ever been started (no consumers attached).
   pub async fn flush(&self) {
-    if !self.inner.dispatcher_running.load(Ordering::Acquire) {
+    if !self.inner().dispatcher_running.load(Ordering::Acquire) {
       return;
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
-    if self.inner.queue_tx.send(DispatchMsg::Flush(tx)).is_ok() {
+    if self.inner().queue_tx.send(DispatchMsg::Flush(tx)).is_ok() {
       let _ = rx.await;
     }
   }
@@ -397,12 +415,12 @@ impl<E: EmitterEvent> Emitter<E> {
   /// forwarded event payloads when nobody is listening.
   #[must_use]
   pub(crate) fn has_consumers(&self) -> bool {
-    self.inner.shared.consumers.load(Ordering::SeqCst) > 0
+    self.inner().shared.consumers.load(Ordering::SeqCst) > 0
   }
 
   pub(crate) fn set_state_observer(&self, observer: StateObserver<E>) -> bool {
-    if self.inner.shared.state_observer.set(observer).is_ok() {
-      self.inner.shared.consumers.fetch_add(1, Ordering::SeqCst);
+    if self.inner().shared.state_observer.set(observer).is_ok() {
+      self.inner().shared.consumers.fetch_add(1, Ordering::SeqCst);
       self.ensure_dispatcher();
       true
     } else {
@@ -413,8 +431,8 @@ impl<E: EmitterEvent> Emitter<E> {
   /// Attach an inline non-blocking forwarder that runs on this emitter's
   /// dispatcher task for every event with its original sequence stamp.
   pub(crate) fn set_bridge(&self, bridge: EventBridge<E>) -> bool {
-    if self.inner.shared.bridge.set(bridge).is_ok() {
-      self.inner.shared.consumers.fetch_add(1, Ordering::SeqCst);
+    if self.inner().shared.bridge.set(bridge).is_ok() {
+      self.inner().shared.consumers.fetch_add(1, Ordering::SeqCst);
       self.ensure_dispatcher();
       true
     } else {
@@ -430,10 +448,10 @@ impl<E: EmitterEvent> Emitter<E> {
   /// [`Self::subscribe`] subscribers don't count.
   #[must_use]
   pub fn has_listener(&self, event_name: &str) -> bool {
-    lock_or_recover(&self.inner.shared.listeners)
+    lock_or_recover(&self.inner().shared.listeners)
       .iter()
       .any(|slot| slot.name == event_name)
-      || lock_or_recover(&self.inner.shared.waiters)
+      || lock_or_recover(&self.inner().shared.waiters)
         .iter()
         .any(|(_, name)| name == event_name)
   }
@@ -442,7 +460,7 @@ impl<E: EmitterEvent> Emitter<E> {
   /// subscriptions (zero = nobody is listening).
   #[must_use]
   pub fn receiver_count(&self) -> usize {
-    lock_or_recover(&self.inner.shared.listeners).len() + lock_or_recover(&self.inner.shared.subscribers).len()
+    lock_or_recover(&self.inner().shared.listeners).len() + lock_or_recover(&self.inner().shared.subscribers).len()
   }
 
   /// Subscribe to the raw ordered event stream. The subscription is
@@ -451,16 +469,16 @@ impl<E: EmitterEvent> Emitter<E> {
   /// slot immediately.
   #[must_use]
   pub fn subscribe(&self) -> EventSubscription<E> {
-    self.inner.shared.consumers.fetch_add(1, Ordering::SeqCst);
+    self.inner().shared.consumers.fetch_add(1, Ordering::SeqCst);
     let registered = EVENT_SEQUENCE.fetch_add(1, Ordering::SeqCst);
     self.ensure_dispatcher();
     let id = NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::unbounded_channel();
-    lock_or_recover(&self.inner.shared.subscribers).push(SubscriberSlot { id, registered, tx });
+    lock_or_recover(&self.inner().shared.subscribers).push(SubscriberSlot { id, registered, tx });
     EventSubscription {
       rx,
       id,
-      shared: Arc::downgrade(&self.inner.shared),
+      shared: Arc::downgrade(&self.inner().shared),
     }
   }
 
@@ -497,9 +515,9 @@ impl<E: EmitterEvent> Emitter<E> {
     timeout_ms: u64,
   ) -> impl Future<Output = crate::error::Result<E>> + Send + use<E> {
     let id = NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
-    lock_or_recover(&self.inner.shared.waiters).push((id, event_name.to_string()));
+    lock_or_recover(&self.inner().shared.waiters).push((id, event_name.to_string()));
     let guard = WaiterGuard {
-      shared: Arc::downgrade(&self.inner.shared),
+      shared: Arc::downgrade(&self.inner().shared),
       id,
     };
     let name = event_name.to_string();
@@ -545,7 +563,7 @@ impl<E: EmitterEvent> Emitter<E> {
     once: bool,
     front: bool,
   ) -> ListenerId {
-    self.inner.shared.consumers.fetch_add(1, Ordering::SeqCst);
+    self.inner().shared.consumers.fetch_add(1, Ordering::SeqCst);
     let registered = EVENT_SEQUENCE.fetch_add(1, Ordering::SeqCst);
     self.ensure_dispatcher();
     let id = NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
@@ -556,7 +574,7 @@ impl<E: EmitterEvent> Emitter<E> {
       once,
       callback,
     };
-    let mut listeners = lock_or_recover(&self.inner.shared.listeners);
+    let mut listeners = lock_or_recover(&self.inner().shared.listeners);
     if front {
       // Only relative to the SAME event: Node's ordering is per event
       // name, and dispatch walks the whole list filtering by name.
@@ -578,7 +596,7 @@ impl<E: EmitterEvent> Emitter<E> {
   /// listener is far more often a leak than a design. Warn once per
   /// event name so a loop does not print thousands of lines.
   fn warn_if_leaking(&self, event_name: &str, count: usize) {
-    let max = self.inner.max_listeners.load(Ordering::Relaxed);
+    let max = self.inner().max_listeners.load(Ordering::Relaxed);
     if max == 0 || count != max + 1 {
       return;
     }
@@ -594,19 +612,19 @@ impl<E: EmitterEvent> Emitter<E> {
 
   /// Node's `setMaxListeners(n)`; `0` disables the warning entirely.
   pub fn set_max_listeners(&self, max: usize) {
-    self.inner.max_listeners.store(max, Ordering::Relaxed);
+    self.inner().max_listeners.store(max, Ordering::Relaxed);
   }
 
   /// Node's `getMaxListeners()`.
   #[must_use]
   pub fn max_listeners(&self) -> usize {
-    self.inner.max_listeners.load(Ordering::Relaxed)
+    self.inner().max_listeners.load(Ordering::Relaxed)
   }
 
   /// Node's `listenerCount(type)`.
   #[must_use]
   pub fn listener_count(&self, event_name: &str) -> usize {
-    lock_or_recover(&self.inner.shared.listeners)
+    lock_or_recover(&self.inner().shared.listeners)
       .iter()
       .filter(|slot| slot.name == event_name)
       .count()
@@ -617,7 +635,7 @@ impl<E: EmitterEvent> Emitter<E> {
   #[must_use]
   pub fn event_names(&self) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    for slot in lock_or_recover(&self.inner.shared.listeners).iter() {
+    for slot in lock_or_recover(&self.inner().shared.listeners).iter() {
       if !names.iter().any(|name| name == &slot.name) {
         names.push(slot.name.clone());
       }
@@ -630,7 +648,7 @@ impl<E: EmitterEvent> Emitter<E> {
   /// what `listeners(type)` and identity removal need.
   #[must_use]
   pub fn listener_ids_named(&self, event_name: &str) -> Vec<ListenerId> {
-    lock_or_recover(&self.inner.shared.listeners)
+    lock_or_recover(&self.inner().shared.listeners)
       .iter()
       .filter(|slot| slot.name == event_name)
       .map(|slot| ListenerId(slot.id))
@@ -639,22 +657,22 @@ impl<E: EmitterEvent> Emitter<E> {
 
   /// Remove an event listener by ID.
   pub fn off(&self, id: ListenerId) {
-    let mut listeners = lock_or_recover(&self.inner.shared.listeners);
+    let mut listeners = lock_or_recover(&self.inner().shared.listeners);
     let before = listeners.len();
     listeners.retain(|slot| slot.id != id.0);
     let removed = before - listeners.len();
     if removed > 0 {
-      self.inner.shared.consumers.fetch_sub(removed, Ordering::SeqCst);
+      self.inner().shared.consumers.fetch_sub(removed, Ordering::SeqCst);
     }
   }
 
   /// Remove all event listeners.
   pub fn remove_all_listeners(&self) {
-    let mut listeners = lock_or_recover(&self.inner.shared.listeners);
+    let mut listeners = lock_or_recover(&self.inner().shared.listeners);
     let removed = listeners.len();
     listeners.clear();
     if removed > 0 {
-      self.inner.shared.consumers.fetch_sub(removed, Ordering::SeqCst);
+      self.inner().shared.consumers.fetch_sub(removed, Ordering::SeqCst);
     }
   }
 
@@ -662,12 +680,12 @@ impl<E: EmitterEvent> Emitter<E> {
   /// events' listeners attached (Playwright's
   /// `removeAllListeners(type)` with a type argument).
   pub fn remove_listeners_named(&self, event_name: &str) {
-    let mut listeners = lock_or_recover(&self.inner.shared.listeners);
+    let mut listeners = lock_or_recover(&self.inner().shared.listeners);
     let before = listeners.len();
     listeners.retain(|slot| slot.name != event_name);
     let removed = before - listeners.len();
     if removed > 0 {
-      self.inner.shared.consumers.fetch_sub(removed, Ordering::SeqCst);
+      self.inner().shared.consumers.fetch_sub(removed, Ordering::SeqCst);
     }
   }
 }

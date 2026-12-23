@@ -354,7 +354,7 @@ impl SourceMapCache {
         .map_err(|blocked| SourceMapError::PolicyBlocked(blocked.reason))?;
     }
 
-    let bytes = self.fetch_http_bounded(resolved_url.as_str()).await?;
+    let bytes = Self::fetch_http_bounded(resolved_url.as_str()).await?;
     self.insert_bytes_with_base(script_id, Some(parent_url), Some(resolved_url.as_str()), &bytes)
   }
 
@@ -508,45 +508,49 @@ impl SourceMapCache {
     None
   }
 
-  async fn fetch_http_bounded(&self, url: &str) -> Result<Vec<u8>, SourceMapError> {
-    let client =
-      shared_http_client().ok_or_else(|| SourceMapError::HttpFetch("failed to initialize HTTP client".to_owned()))?;
+  /// Boxed, so that a caller's future is not made of the HTTP client's,
+  /// which alone takes most of what rustc follows to tell that it is `Send`.
+  fn fetch_http_bounded(url: &str) -> futures::future::BoxFuture<'_, Result<Vec<u8>, SourceMapError>> {
+    Box::pin(async move {
+      let client =
+        shared_http_client().ok_or_else(|| SourceMapError::HttpFetch("failed to initialize HTTP client".to_owned()))?;
 
-    let mut resp = client
-      .get(url)
-      .send()
-      .await
-      .map_err(|e| SourceMapError::HttpFetch(e.to_string()))?;
+      let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| SourceMapError::HttpFetch(e.to_string()))?;
 
-    let status = resp.status();
-    if !status.is_success() {
-      return Err(SourceMapError::HttpFetch(format!(
-        "non-success HTTP status {status} (redirects are disabled)"
-      )));
-    }
-
-    if let Some(content_len) = resp.content_length()
-      && content_len > u64::try_from(MAX_DECODED_SOURCEMAP_BYTES).unwrap_or(u64::MAX)
-    {
-      return Err(SourceMapError::TooLarge(format!(
-        "Content-Length ({content_len} bytes) exceeds limit ({MAX_DECODED_SOURCEMAP_BYTES} bytes)"
-      )));
-    }
-
-    let mut body = Vec::new();
-    while let Some(chunk) = resp
-      .chunk()
-      .await
-      .map_err(|e| SourceMapError::HttpFetch(e.to_string()))?
-    {
-      if body.len().saturating_add(chunk.len()) > MAX_DECODED_SOURCEMAP_BYTES {
-        return Err(SourceMapError::TooLarge(format!(
-          "streamed source-map body exceeded post-decompression limit ({MAX_DECODED_SOURCEMAP_BYTES} bytes)"
+      let status = resp.status();
+      if !status.is_success() {
+        return Err(SourceMapError::HttpFetch(format!(
+          "non-success HTTP status {status} (redirects are disabled)"
         )));
       }
-      body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+
+      if let Some(content_len) = resp.content_length()
+        && content_len > u64::try_from(MAX_DECODED_SOURCEMAP_BYTES).unwrap_or(u64::MAX)
+      {
+        return Err(SourceMapError::TooLarge(format!(
+          "Content-Length ({content_len} bytes) exceeds limit ({MAX_DECODED_SOURCEMAP_BYTES} bytes)"
+        )));
+      }
+
+      let mut body = Vec::new();
+      while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| SourceMapError::HttpFetch(e.to_string()))?
+      {
+        if body.len().saturating_add(chunk.len()) > MAX_DECODED_SOURCEMAP_BYTES {
+          return Err(SourceMapError::TooLarge(format!(
+            "streamed source-map body exceeded post-decompression limit ({MAX_DECODED_SOURCEMAP_BYTES} bytes)"
+          )));
+        }
+        body.extend_from_slice(&chunk);
+      }
+      Ok(body)
+    })
   }
 }
 

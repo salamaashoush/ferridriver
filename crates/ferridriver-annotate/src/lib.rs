@@ -8,8 +8,6 @@
 //! the elements of pins live in the page's [private world](ferridriver::private_world). Chromium's
 //! protocol adds detail to a pin: where event handlers and CSS rules are written.
 
-#![recursion_limit = "256"]
-
 pub(crate) mod bridge;
 pub mod composite;
 pub mod flow;

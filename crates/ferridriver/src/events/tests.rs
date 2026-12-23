@@ -254,15 +254,15 @@ async fn idle_emitter_stays_lazy_and_resumes_on_attach_detach_cycles() {
   let emitter = EventEmitter::new();
   // Emitting without any consumer must not spawn the dispatcher task.
   emitter.emit(PageEvent::Load);
-  assert!(!emitter.inner.dispatcher_running.load(Ordering::Acquire));
-  assert_eq!(emitter.inner.shared.consumers.load(Ordering::SeqCst), 0);
+  assert!(!emitter.inner().dispatcher_running.load(Ordering::Acquire));
+  assert_eq!(emitter.inner().shared.consumers.load(Ordering::SeqCst), 0);
 
   let sub1 = emitter.subscribe();
   let mut sub2 = emitter.subscribe();
-  assert!(emitter.inner.dispatcher_running.load(Ordering::Acquire));
-  assert_eq!(emitter.inner.shared.consumers.load(Ordering::SeqCst), 2);
+  assert!(emitter.inner().dispatcher_running.load(Ordering::Acquire));
+  assert_eq!(emitter.inner().shared.consumers.load(Ordering::SeqCst), 2);
   drop(sub1);
-  assert_eq!(emitter.inner.shared.consumers.load(Ordering::SeqCst), 1);
+  assert_eq!(emitter.inner().shared.consumers.load(Ordering::SeqCst), 1);
 
   emitter.emit(PageEvent::DomContentLoaded);
   assert!(matches!(
@@ -270,17 +270,17 @@ async fn idle_emitter_stays_lazy_and_resumes_on_attach_detach_cycles() {
     Ok(Some(PageEvent::DomContentLoaded))
   ));
   drop(sub2);
-  assert_eq!(emitter.inner.shared.consumers.load(Ordering::SeqCst), 0);
+  assert_eq!(emitter.inner().shared.consumers.load(Ordering::SeqCst), 0);
 
   // Re-attaching after returning to 0 consumers delivers subsequent events cleanly.
   let counter = Arc::new(AtomicUsize::new(0));
   let id = emitter.once("load", counting(&counter));
-  assert_eq!(emitter.inner.shared.consumers.load(Ordering::SeqCst), 1);
+  assert_eq!(emitter.inner().shared.consumers.load(Ordering::SeqCst), 1);
   emitter.emit(PageEvent::Load);
   settle(&counter, 1).await;
   assert_eq!(counter.load(Ordering::SeqCst), 1);
-  assert_eq!(emitter.inner.shared.consumers.load(Ordering::SeqCst), 0);
+  assert_eq!(emitter.inner().shared.consumers.load(Ordering::SeqCst), 0);
   // Double off is a no-op and must not underflow consumers.
   emitter.off(id);
-  assert_eq!(emitter.inner.shared.consumers.load(Ordering::SeqCst), 0);
+  assert_eq!(emitter.inner().shared.consumers.load(Ordering::SeqCst), 0);
 }

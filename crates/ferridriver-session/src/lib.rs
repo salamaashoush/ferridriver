@@ -21,8 +21,6 @@
 //! browser state, and a [`ScriptHost`] that runs the scripts those commands
 //! carry.
 
-#![recursion_limit = "256"]
-
 #[cfg(feature = "annotate")]
 pub mod annotate;
 pub mod bind;
