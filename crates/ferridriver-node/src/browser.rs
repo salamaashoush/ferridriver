@@ -303,6 +303,12 @@ impl Browser {
     self.inner.version().to_string()
   }
 
+  /// Playwright: `browser.userAgent(): string`.
+  #[napi]
+  pub fn user_agent(&self) -> Result<String> {
+    self.inner.user_agent().map(str::to_string).into_napi()
+  }
+
   /// Playwright: `browser.browserType(): BrowserType`.
   #[napi]
   pub fn browser_type(&self) -> crate::browser_type::BrowserType {

@@ -335,6 +335,7 @@ mod tests {
       attached_targets: Arc::default(),
       spares: Arc::default(),
       version: Arc::from("Chrome/fixture"),
+      user_agent: Arc::from(""),
       isolated_contexts: true,
       flavor: super::super::CdpFlavor::Chromium,
       headful: false,

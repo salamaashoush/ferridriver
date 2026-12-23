@@ -36,6 +36,6 @@ describe(`[${backend}] ariaSnapshotJSON`, () => {
     await page.setContent(`<h1>Hello</h1><iframe srcdoc="<button>In frame</button>"></iframe>`);
     await page.frameLocator("iframe").locator("button").waitFor();
     expect(await page.ariaSnapshot()).toBe('- heading "Hello" [level=1]\n- iframe');
-    expect(await page.ariaSnapshot({ mode: "ai" })).toMatch(/- iframe \[ref=e\d+\]:\n\s+- button "In frame" \[ref=f\d+e\d+\]/);
+    expect(await page.ariaSnapshot({ mode: "ai" })).toMatch(/- iframe \[ref=e\d+\]:\n\s+- \/baseURI: about:blank\n\s+- button "In frame" \[ref=f\d+e\d+\]/);
   });
 });

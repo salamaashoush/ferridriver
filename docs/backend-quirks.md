@@ -114,6 +114,11 @@ the layer you are about to change.
   is reachable from page-side JS through the page-side handle registry, so no
   extra protocol method is needed.
 
+- **A document keeps the user agent a script has read.** `Page.overrideUserAgent`
+  changes requests at once, but `navigator.userAgent` is cached by the document
+  on its first read, so after `context.setUserAgent` such a page shows the old
+  value until it navigates.
+
 ## BiDi
 
 - **BiDi marks referenced elements with `data-fdref="<id>"`.** `innerHTML`

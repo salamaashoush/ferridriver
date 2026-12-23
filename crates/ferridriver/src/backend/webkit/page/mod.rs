@@ -831,6 +831,8 @@ async fn initialize_target_session(
   initial_mobile: bool,
 ) -> std::result::Result<Value, super::connection::ConnectionError> {
   let initial_bootstrap = initial_bootstrap_source(initial_mobile);
+  let unset = crate::options::BrowserContextOptions::default();
+  let opts = opts.unwrap_or(&unset);
   let mut setup: Vec<futures::future::BoxFuture<'_, std::result::Result<(), super::connection::ConnectionError>>> =
     Vec::with_capacity(10);
   // Page before Runtime so executionContextCreated ordering holds.
@@ -857,12 +859,10 @@ async fn initialize_target_session(
       .await
       .map(|_| ())
   }));
-  if let Some(opts) = opts {
-    setup.push(Box::pin(async move {
-      apply_pre_page_overrides(target, proxy, opts).await;
-      Ok(())
-    }));
-  }
+  setup.push(Box::pin(async move {
+    apply_pre_page_overrides(target, proxy, opts).await;
+    Ok(())
+  }));
   setup.push(Box::pin(async move {
     let _ = target
       .send_typed(&ferridriver_webkit_proto::page::CreateUserWorld {
@@ -891,7 +891,8 @@ async fn initialize_target_session(
 
 async fn apply_pre_page_overrides(target: &Session, proxy: &Session, opts: &crate::options::BrowserContextOptions) {
   let mut cmds: Vec<futures::future::BoxFuture<'_, ()>> = Vec::new();
-  if let Some(ua) = opts.user_agent.as_deref() {
+  {
+    let ua = opts.user_agent.as_deref().unwrap_or(super::DEFAULT_USER_AGENT);
     cmds.push(Box::pin(async move {
       let _ = target
         .send_typed(&ferridriver_webkit_proto::page::OverrideUserAgent { value: Some(ua) })

@@ -31,6 +31,7 @@ struct BrowserInner {
   /// `Browser.getVersion().product`. Cached here so `version()` stays
   /// synchronous and `Arc`-shared across cheap `Browser::clone`s.
   version: Arc<str>,
+  user_agent: Option<Arc<str>>,
   /// Negotiated backend cached for synchronous feature checks.
   backend_kind: crate::backend::BackendKind,
   instance: Arc<str>,
@@ -173,6 +174,10 @@ fn default_context_registry() -> Arc<std::sync::Mutex<Vec<ContextEntry>>> {
   }]))
 }
 
+fn agent_of(backend: Option<&crate::backend::AnyBrowser>) -> Option<Arc<str>> {
+  backend.and_then(crate::backend::AnyBrowser::user_agent).map(Arc::from)
+}
+
 impl Browser {
   fn from_inner(inner: BrowserInner) -> Self {
     Self {
@@ -192,6 +197,7 @@ impl Browser {
   pub(crate) fn from_parts(
     state: Arc<RwLock<BrowserState>>,
     version: Arc<str>,
+    user_agent: Option<Arc<str>>,
     backend_kind: crate::backend::BackendKind,
     headless: bool,
     context_options: Arc<std::sync::Mutex<rustc_hash::FxHashMap<String, crate::options::BrowserContextOptions>>>,
@@ -221,6 +227,7 @@ impl Browser {
       isolated_contexts,
       state,
       version,
+      user_agent,
       backend_kind,
       instance: Arc::from("default"),
       headless,
@@ -259,6 +266,7 @@ impl Browser {
       .default_browser()
       .map(crate::backend::AnyBrowser::version)
       .map_or_else(|| Arc::from("Unknown"), Arc::from);
+    let user_agent = agent_of(state.default_browser());
     let backend_kind = state
       .default_browser()
       .map_or_else(|| state.backend_kind(), crate::backend::AnyBrowser::kind);
@@ -269,6 +277,7 @@ impl Browser {
     Self::from_parts(
       state.into_shared(),
       version,
+      user_agent,
       backend_kind,
       headless,
       context_options,
@@ -286,6 +295,7 @@ impl Browser {
       .instance_browser(instance)
       .ok_or_else(|| crate::FerriError::invalid_argument("instance", "browser has not been connected"))?;
     let version = Arc::from(backend.version());
+    let user_agent = agent_of(Some(backend));
     let isolated_contexts = backend.supports_isolated_contexts();
     let backend_kind = backend.kind();
     let closed = backend.closed();
@@ -301,6 +311,7 @@ impl Browser {
     let browser = Self::from_inner(BrowserInner {
       state: state.into_shared(),
       version,
+      user_agent,
       backend_kind,
       instance: Arc::from(instance),
       isolated_contexts,
@@ -335,6 +346,7 @@ impl Browser {
     let browser = Self::from_inner(BrowserInner {
       state: Arc::clone(&state),
       version: Arc::from(backend.version()),
+      user_agent: agent_of(Some(backend)),
       backend_kind: backend.kind(),
       instance: Arc::from(instance),
       isolated_contexts: backend.supports_isolated_contexts(),
@@ -447,6 +459,7 @@ impl Browser {
   pub fn from_shared_state(state: Arc<RwLock<BrowserState>>) -> Self {
     let (
       version,
+      user_agent,
       backend_kind,
       headless,
       context_options,
@@ -460,6 +473,7 @@ impl Browser {
       || {
         (
           Arc::from("Unknown"),
+          None,
           crate::backend::BackendKind::CdpPipe,
           true,
           Arc::new(std::sync::Mutex::new(rustc_hash::FxHashMap::default())),
@@ -479,6 +493,7 @@ impl Browser {
           s.default_browser()
             .map(crate::backend::AnyBrowser::version)
             .map_or_else(|| Arc::<str>::from("Unknown"), Arc::from),
+          agent_of(s.default_browser()),
           kind,
           s.headless,
           Arc::clone(&s.context_options),
@@ -496,6 +511,7 @@ impl Browser {
       isolated_contexts,
       state,
       version,
+      user_agent,
       backend_kind,
       instance: Arc::from("default"),
       headless,
@@ -1179,6 +1195,22 @@ impl Browser {
     &self.inner.version
   }
 
+  /// Playwright: `browser.userAgent(): string`
+  /// (`packages/playwright-core/src/client/browser.ts`): the browser's own,
+  /// whatever its contexts override.
+  ///
+  /// # Errors
+  ///
+  /// [`FerriError::Unsupported`](crate::FerriError::Unsupported) for a
+  /// browser whose protocol does not report it.
+  pub fn user_agent(&self) -> Result<&str> {
+    self
+      .inner
+      .user_agent
+      .as_deref()
+      .ok_or_else(|| crate::FerriError::unsupported("this browser does not report its user agent"))
+  }
+
   /// Playwright: `browser.browserType(): BrowserType`.
   #[must_use]
   pub fn browser_type(&self) -> crate::browser_type::BrowserType {
@@ -1388,6 +1420,7 @@ mod tests {
     let bidi_browser = Browser::from_parts(
       BrowserState::with_plan(crate::state::ConnectMode::Launch, crate::options::LaunchPlan::default()).into_shared(),
       Arc::from("firefox/135.0"),
+      None,
       crate::backend::BackendKind::Bidi,
       true,
       Arc::default(),

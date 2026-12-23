@@ -4,6 +4,11 @@
 //! JSON pipe to a `pw_run.sh` child process. Same transport / message
 //! envelope on every platform.
 
+/// What a page calls itself unless its context says otherwise, as in
+/// Playwright (`wkBrowser.ts`): the engine's own name for itself leaves out
+/// the `Version` and `Safari` parts that sites look for.
+pub(crate) const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15";
+
 pub mod browser;
 pub use ferridriver_transport::webkit::connection;
 pub mod element;

@@ -272,13 +272,15 @@ impl WebKitPage {
   async fn apply_target_session_overrides(&self, opts: &crate::options::BrowserContextOptions) {
     let target = self.target_session();
     let mut cmds: Vec<(&'static str, Value)> = Vec::new();
-    if let Some(ua) = opts.user_agent.as_deref() {
-      cmds.push(("Page.overrideUserAgent", json!({ "value": ua })));
-      // A UA claiming an iPhone with `navigator.platform` still reading
-      // "MacIntel" is a contradiction every device-sniffing script sees.
-      if let Some(platform) = navigator_platform_for(ua) {
-        cmds.push(("Page.overridePlatform", json!({ "value": platform })));
-      }
+    let ua = opts
+      .user_agent
+      .as_deref()
+      .unwrap_or(crate::backend::webkit::DEFAULT_USER_AGENT);
+    cmds.push(("Page.overrideUserAgent", json!({ "value": ua })));
+    // A UA claiming an iPhone with `navigator.platform` still reading
+    // "MacIntel" is a contradiction every device-sniffing script sees.
+    if let Some(platform) = navigator_platform_for(ua) {
+      cmds.push(("Page.overridePlatform", json!({ "value": platform })));
     }
     if let Some(tz) = opts.timezone_id.as_deref() {
       cmds.push(("Page.setTimeZone", json!({ "timeZone": tz })));

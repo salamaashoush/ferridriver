@@ -348,4 +348,20 @@ impl AnyBrowser {
       Self::WebDriver(b) => b.product.clone(),
     }
   }
+
+  /// What a page of the browser calls itself when no context says
+  /// otherwise. `None` where the protocol does not report it.
+  #[must_use]
+  pub fn user_agent(&self) -> Option<String> {
+    let reported = |capabilities: &serde_json::Value| {
+      let agent = capabilities.get("userAgent").and_then(serde_json::Value::as_str);
+      agent.filter(|agent| !agent.is_empty()).map(str::to_string)
+    };
+    match self {
+      Self::Cdp(b) => Some(b.user_agent().to_string()).filter(|agent| !agent.is_empty()),
+      Self::WebKit(_) => Some(super::webkit::DEFAULT_USER_AGENT.to_string()),
+      Self::Bidi(b) => reported(&b.session.capabilities),
+      Self::WebDriver(b) => reported(&b.capabilities),
+    }
+  }
 }

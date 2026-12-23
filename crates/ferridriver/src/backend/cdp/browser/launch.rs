@@ -163,6 +163,7 @@ impl CdpBrowser {
     browser.connections = Some(Arc::new(connections::ContextConnections::new(
       ws_url,
       Arc::clone(&browser.version),
+      Arc::clone(&browser.user_agent),
       Arc::clone(&browser.downloads_dir),
       browser.flavor,
     )));
@@ -177,6 +178,7 @@ impl CdpBrowser {
   pub(crate) async fn connect_context_connection(
     ws_url: &str,
     version: Arc<str>,
+    user_agent: Arc<str>,
     downloads_dir: Arc<DownloadsDir>,
     flavor: CdpFlavor,
     proxy: Option<&crate::options::ProxyConfig>,
@@ -231,6 +233,7 @@ impl CdpBrowser {
         child: Arc::new(tokio::sync::Mutex::new(None)),
         attached_targets,
         version,
+        user_agent,
         isolated_contexts: true,
         flavor,
         headful,
@@ -422,6 +425,7 @@ impl CdpBrowser {
         &ferridriver_cdp_proto::target::SetDiscoverTargets { discover: true },
       ),
     )?;
+    let user_agent: Arc<str> = Arc::from(version_resp.user_agent.as_str());
     let version: Arc<str> = if version_resp.product.is_empty() {
       Arc::from("Unknown")
     } else {
@@ -482,6 +486,7 @@ impl CdpBrowser {
       child: Arc::new(tokio::sync::Mutex::new(None)),
       attached_targets,
       version,
+      user_agent,
       isolated_contexts,
       flavor: CdpFlavor::Chromium,
       headful,

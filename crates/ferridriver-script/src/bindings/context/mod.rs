@@ -401,6 +401,23 @@ crate::bindings::macros::qjs_impl! {
       .await
   }
 
+  /// Playwright: `browserContext.setUserAgent(userAgent)`.
+  ///
+  /// # Errors
+  ///
+  /// Rejects with the core error when an open page cannot take it.
+  #[qjs(rename = "setUserAgent")]
+  pub async fn set_user_agent(
+    &self,
+    call_site: crate::bindings::CallSite,
+    ctx: rquickjs::Ctx<'_>,
+    user_agent: String,
+  ) -> rquickjs::Result<()> {
+    call_site
+      .scope(async move { self.inner.set_user_agent(&user_agent).await.into_js_with(&ctx) })
+      .await
+  }
+
   /// Toggle offline mode for this context.
   ///
   /// # Errors

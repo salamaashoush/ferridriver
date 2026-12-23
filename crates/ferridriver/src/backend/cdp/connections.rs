@@ -33,6 +33,7 @@ pub(crate) struct Routed {
 pub(crate) struct ContextConnections {
   server: String,
   version: Arc<str>,
+  user_agent: Arc<str>,
   downloads_dir: Arc<DownloadsDir>,
   flavor: CdpFlavor,
   next: AtomicU64,
@@ -40,10 +41,17 @@ pub(crate) struct ContextConnections {
 }
 
 impl ContextConnections {
-  pub(crate) fn new(server: String, version: Arc<str>, downloads_dir: Arc<DownloadsDir>, flavor: CdpFlavor) -> Self {
+  pub(crate) fn new(
+    server: String,
+    version: Arc<str>,
+    user_agent: Arc<str>,
+    downloads_dir: Arc<DownloadsDir>,
+    flavor: CdpFlavor,
+  ) -> Self {
     Self {
       server,
       version,
+      user_agent,
       downloads_dir,
       flavor,
       next: AtomicU64::new(0),
@@ -73,6 +81,7 @@ impl ContextConnections {
       let (browser, raw) = CdpBrowser::connect_context_connection(
         &self.server,
         Arc::clone(&self.version),
+        Arc::clone(&self.user_agent),
         Arc::clone(&self.downloads_dir),
         self.flavor,
         proxy,

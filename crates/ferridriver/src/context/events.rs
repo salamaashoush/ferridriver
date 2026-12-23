@@ -392,6 +392,24 @@ impl ContextRef {
       .await
   }
 
+  /// Playwright: `browserContext.setUserAgent(userAgent: string)`
+  /// (`packages/playwright-core/src/client/browserContext.ts`), for the
+  /// pages open now and the ones opened later.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if re-application fails on any page.
+  pub async fn set_user_agent(&self, user_agent: &str) -> Result<()> {
+    let agent = user_agent.to_string();
+    self
+      .traced(
+        "setUserAgent",
+        serde_json::json!({ "userAgent": user_agent }),
+        self.mutate_options(|o| o.user_agent = Some(agent)),
+      )
+      .await
+  }
+
   /// Playwright: `browserContext.setOffline(offline)`.
   ///
   /// # Errors

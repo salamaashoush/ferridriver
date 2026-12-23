@@ -282,6 +282,7 @@ pub struct CdpBrowser {
   /// (its initializer stores the same value and returns it synchronously).
   /// Example: `"HeadlessChrome/120.0.6099.109"`.
   version: Arc<str>,
+  user_agent: Arc<str>,
   pub(crate) isolated_contexts: bool,
   flavor: CdpFlavor,
   /// Whether this browser draws real window chrome, so a viewport has

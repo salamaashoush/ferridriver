@@ -78,6 +78,16 @@ crate::bindings::macros::qjs_impl! {
     self.inner.version().to_string()
   }
 
+  /// Playwright: `browser.userAgent(): string`.
+  ///
+  /// # Errors
+  ///
+  /// Throws for a browser that does not report it.
+  #[qjs(rename = "userAgent")]
+  pub fn user_agent(&self, ctx: Ctx<'_>) -> rquickjs::Result<String> {
+    self.inner.user_agent().map(str::to_string).into_js_with(&ctx)
+  }
+
   /// Playwright: `browser.browserType(): BrowserType`.
   #[qjs(rename = "browserType")]
   #[must_use]

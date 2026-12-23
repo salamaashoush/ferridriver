@@ -608,16 +608,18 @@ pub(super) fn state_credentials(state: &serde_json::Value) -> Result<Vec<crate::
 impl crate::http_client::ContextBridge for ContextRef {
   fn defaults(&self) -> crate::http_client::BridgeFuture<'_, crate::http_client::ContextDefaults> {
     Box::pin(async move {
-      let opts = {
+      let (opts, browser_agent) = {
         let state = self.state.read().await;
-        state.get_context_options(&self.key.to_composite()).unwrap_or_default()
+        let opts = state.get_context_options(&self.key.to_composite()).unwrap_or_default();
+        let browser = state.instance_browser(&self.key.instance);
+        (opts, browser.and_then(crate::backend::AnyBrowser::user_agent))
       };
       Ok::<_, crate::http_client::FetchError>(crate::http_client::ContextDefaults {
         base_url: opts.base_url,
         extra_http_headers: opts
           .extra_http_headers
           .map_or_default(|headers| headers.into_iter().collect()),
-        user_agent: opts.user_agent,
+        user_agent: opts.user_agent.or(browser_agent),
         ignore_https_errors: opts.ignore_https_errors.unwrap_or(false),
       })
     })

@@ -3482,6 +3482,8 @@ export interface BrowserContext {
   clearPermissions(): Promise<void>;
   setGeolocation(geolocation: { latitude: number; longitude: number; accuracy?: number } | null): Promise<void>;
   setOffline(offline: boolean): Promise<void>;
+  /** For the pages open now and the ones opened later. */
+  setUserAgent(userAgent: string): Promise<void>;
   /** ferridriver extension, Chromium only: throttle every page; `null` lifts it. */
   setNetworkConditions(conditions: NetworkPreset | NetworkConditions | null): Promise<void>;
   /** ferridriver extension, Chromium only: slow the CPU by `rate` (4 is four times slower); `null` lifts it. */
@@ -3726,6 +3728,8 @@ export interface Browser {
   newPage(options?: BrowserContextOptions): Promise<Page>;
   contexts(): BrowserContext[];
   version(): string;
+  /** The browser's own user agent, whatever its contexts override. */
+  userAgent(): string;
   browserType(): BrowserType;
   isConnected(): boolean;
   close(): Promise<void>;

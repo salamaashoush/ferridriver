@@ -95,6 +95,12 @@ impl CdpBrowser {
     &self.version
   }
 
+  /// The browser's own user agent, captured at handshake.
+  #[must_use]
+  pub fn user_agent(&self) -> &str {
+    &self.user_agent
+  }
+
   /// The lock a page holds while it is captured, for a browser that
   /// draws only the tab in front: Chrome on an Android device, the one
   /// browser with a single context. A tab behind another there never
@@ -133,6 +139,7 @@ impl Clone for CdpBrowser {
       attached_targets: Arc::clone(&self.attached_targets),
       spares: Arc::clone(&self.spares),
       version: Arc::clone(&self.version),
+      user_agent: Arc::clone(&self.user_agent),
       isolated_contexts: self.isolated_contexts,
       flavor: self.flavor,
       headful: self.headful,
@@ -604,6 +611,7 @@ impl CdpBrowser {
     )?;
     // `product` is a string like "HeadlessChrome/120.0.6099.109" — mirrors
     // what Playwright surfaces via `browser.version()`.
+    let user_agent: Arc<str> = Arc::from(version_resp.user_agent.as_str());
     let version: Arc<str> = if version_resp.product.is_empty() {
       Arc::from("Unknown")
     } else {
@@ -620,6 +628,7 @@ impl CdpBrowser {
       child: Arc::new(tokio::sync::Mutex::new(child)),
       attached_targets,
       version,
+      user_agent,
       isolated_contexts,
       flavor,
       headful,

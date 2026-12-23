@@ -296,6 +296,12 @@ impl BrowserContext {
     self.inner.set_extra_http_headers(&headers).await.into_napi()
   }
 
+  /// Playwright: `browserContext.setUserAgent(userAgent: string)`.
+  #[napi]
+  pub async fn set_user_agent(&self, user_agent: String) -> Result<()> {
+    self.inner.set_user_agent(&user_agent).await.into_napi()
+  }
+
   #[napi]
   pub async fn set_offline(&self, offline: bool) -> Result<()> {
     self.inner.set_offline(offline).await.into_napi()
