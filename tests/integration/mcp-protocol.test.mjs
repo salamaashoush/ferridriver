@@ -12,7 +12,7 @@ test('MCP advertises titles and accurate observer, navigation and tab annotation
       assert.ok(tool, `missing ${name}`);
       return tool;
     };
-    assert.equal(find('snapshot').title, 'Accessibility Snapshot');
+    assert.equal(find('snapshot').title, 'Page Snapshot');
     assert.equal(find('snapshot').annotations.readOnlyHint, true);
     assert.equal(find('navigate').title, 'Navigate');
     assert.equal(find('navigate').annotations.openWorldHint, true);

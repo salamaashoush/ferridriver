@@ -34,7 +34,7 @@ class Handler(BaseHTTPRequestHandler):
    args=body.get('args',[])
    if len(args)==6 and 'const toolName' in str(args[2]):
     requests.append({'method':'WEBMCP','path':self.path,'timeout':script_timeout})
-    return self.reply({'kind':'value','value':json.dumps({'a':[True,{'a':[],'id':2}],'id':1})})
+    return self.reply({'kind':'value','value':json.dumps(['a',True,['a']])})
    return self.reply({'name':'','url':'about:blank','children':[]})
   self.reply(None)
  def do_GET(self):

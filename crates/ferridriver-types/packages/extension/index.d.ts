@@ -552,6 +552,7 @@ declare global {
     maxFailures?: unknown;
     maxParallelProjects?: unknown;
     metadata?: unknown;
+    mocks?: unknown;
     name?: unknown;
     order?: unknown;
     outputDir?: unknown;
@@ -589,8 +590,11 @@ declare global {
   }
 
   interface McpConfigDefaults {
+    annotate?: unknown;
+    annotateMode?: unknown;
     browser?: unknown;
     confirmConsequential?: unknown;
+    confirmOutOfBandOnly?: unknown;
     frameUntrusted?: unknown;
     remoteArtifacts?: unknown;
     sandbox?: unknown;

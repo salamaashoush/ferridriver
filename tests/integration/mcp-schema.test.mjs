@@ -25,7 +25,8 @@ test('MCP schemas enumerate legal arguments and publish structured result contra
     for (const [name, terms] of [
       ['page', ['back', 'forward', 'reload', 'new', 'close', 'select', 'list', 'close_context', 'close_instance', 'close_browser']],
       ['screenshot', ['png', 'jpeg', 'webp', 'minimum', 'maximum']],
-      ['diagnostics', ['console', 'network', 'trace_start', 'trace_stop']],
+      ['inspect', ['console', 'network']],
+      ['audit', ['trace_start', 'trace_stop']],
     ]) {
       const schema = JSON.stringify(find(name).inputSchema);
       for (const term of terms) assert.ok(schema.includes(term), `${name}: ${term}`);
@@ -38,8 +39,10 @@ test('MCP schemas enumerate legal arguments and publish structured result contra
     assert.equal(find('run_script').annotations.readOnlyHint, false);
     for (const [name, args, terms] of [
       ['page', { action: 'close_tab' }, ['close_context']],
-      ['diagnostics', { type: 'netwrok' }, ['console', 'network', 'trace_start', 'trace_stop']],
-      ['diagnostics', {}, ['type']],
+      ['inspect', { type: 'netwrok' }, ['console', 'network']],
+      ['audit', { type: 'trace' }, ['trace_start', 'trace_stop']],
+      ['inspect', {}, ['type']],
+      ['audit', {}, ['type']],
     ]) {
       const response = await client.call(name, args);
       assert.equal(isError(response), true);

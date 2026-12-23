@@ -36,16 +36,16 @@ for (const backend of ['cdp-pipe', 'cdp-raw', 'bidi', 'webkit']) {
       await client.script("globalThis.consoleSeen = page.waitForEvent('console', { predicate: message => message.text() === 'warn456' });");
       await text('evaluate', { expression: "console.log('hello123'); console.warn('warn456')" });
       await client.script('await globalThis.consoleSeen;');
-      const consoleOutput = await text('diagnostics', { type: 'console' });
+      const consoleOutput = await text('inspect', { type: 'console' });
       assert.match(consoleOutput, /hello123/);
       assert.match(consoleOutput, /warn456/);
       ok(await client.call('navigate', { url: `${server.url}/fx/har` }));
-      assert.match(await text('diagnostics', { type: 'network' }), /127\.0\.0\.1|GET|request/);
+      assert.match(await text('inspect', { type: 'network' }), /127\.0\.0\.1|GET|request/);
       if (backend.startsWith('cdp')) {
         await navigate('<body></body>');
-        await text('diagnostics', { type: 'trace_start' });
+        await text('audit', { type: 'trace_start' });
         await text('evaluate', { expression: 'for(let i=0;i<1000;i++) Math.sqrt(i)' });
-        const trace = await text('diagnostics', { type: 'trace_stop' });
+        const trace = await text('audit', { type: 'trace_stop' });
         for (const expected of ['# Performance Report:', 'Core Web Vitals', 'Insights']) assert.ok(trace.includes(expected), trace);
       }
     } finally {

@@ -474,6 +474,8 @@ export interface FerridriverTestConfig {
   maxFailures?: unknown;
   maxParallelProjects?: unknown;
   metadata?: unknown;
+  /** Mock files served to every test: `{ dir?, files? }`. */
+  mocks?: unknown;
   name?: unknown;
   order?: unknown;
   outputDir?: unknown;

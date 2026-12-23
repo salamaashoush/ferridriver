@@ -18,7 +18,7 @@ test('MCP diagnostics filter before limiting, preserve order and honor case and 
       return true;
     `, [urls]);
     const read = async args => {
-      const parsed = JSON.parse(ok(await client.call('diagnostics', { type: 'console', ...args })).result.content[0].text);
+      const parsed = JSON.parse(ok(await client.call('inspect', { type: 'console', ...args })).result.content[0].text);
       return Array.isArray(parsed) ? parsed : (parsed.items ?? []);
     };
     const select = async args => (await read(args)).map(message => message.text);

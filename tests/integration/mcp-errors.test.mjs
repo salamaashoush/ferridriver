@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from '@ferridriver/test';
-import { McpClient, dataUrl, ok } from './mcp-client.mjs';
+import { McpClient, dataUrl, ok, payload } from './mcp-client.mjs';
 
 function toolError(response) {
   assert.equal(Object.hasOwn(response, 'error'), false, JSON.stringify(response));
@@ -17,8 +17,9 @@ test('MCP distinguishes protocol errors from failed operations and keeps serving
     toolError(await client.call('page', { action: 'select' }));
     toolError(await client.call('page', { action: 'select', page_index: 99 }));
     ok(await client.call('navigate', { url: dataUrl('<h1>err</h1>') }));
-    const thrown = toolError(await client.call('run_script', { source: "throw new Error('boom');" }));
-    assert.match(thrown, /"status": "error"/);
+    const failed = await client.call('run_script', { source: "throw new Error('boom');" });
+    const thrown = toolError(failed);
+    assert.equal(payload(failed).status, 'error');
     assert.match(thrown, /boom/);
     assert.match(thrown, /\[runtime_error\]/);
     ok(await client.call('navigate', { url: dataUrl('<h1>fine</h1>') }));
