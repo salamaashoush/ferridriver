@@ -463,10 +463,9 @@ fn suite_jobs(plan: &GatePlan<'_>) -> Vec<Job> {
     ),
   ] {
     let mut job = Job::new(name, &command, &["build", "types"]);
+    job.command.push("--forbid-only".into());
     if matches!(name, "integration" | "acceptance") {
-      job
-        .command
-        .extend(["--forbid-only", "--retries", "0"].map(String::from));
+      job.command.extend(["--retries", "0"].map(String::from));
     }
     job.browsers = shared_workers;
     if name == "acceptance-bdd" {
