@@ -282,13 +282,33 @@ impl<E: std::fmt::Display> IntoExitCode for std::result::Result<std::process::Ex
 #[macro_export]
 macro_rules! main {
   () => {
+    $crate::__default_harness_guard!("ferridriver_test::main!");
     fn main() -> ::std::process::ExitCode {
       $crate::run_harness()
     }
   };
   ($setup:expr) => {
+    $crate::__default_harness_guard!("ferridriver_test::main!");
     fn main() -> ::std::process::ExitCode {
       $crate::run_harness_with($setup)
+    }
+  };
+}
+
+/// A `#[test]` that only the default harness compiles, where it stands in
+/// for the tests that harness does not see. Without `harness = false` the
+/// binary would otherwise report 0 tests and pass.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __default_harness_guard {
+  ($entry:literal) => {
+    #[test]
+    fn harness_is_not_disabled() -> ::std::result::Result<(), $crate::app::DefaultHarness> {
+      ::std::result::Result::Err($crate::app::DefaultHarness::new(
+        $entry,
+        ::core::file!(),
+        ::core::module_path!(),
+      ))
     }
   };
 }

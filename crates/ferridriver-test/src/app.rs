@@ -459,6 +459,44 @@ impl Harness {
   }
 }
 
+/// Why a harness binary built with the default test harness fails.
+pub struct DefaultHarness {
+  message: String,
+}
+
+impl DefaultHarness {
+  /// `entry` is the macro, used in the target `crate_name` whose root is
+  /// `file`.
+  #[must_use]
+  pub fn new(entry: &str, file: &str, crate_name: &str) -> Self {
+    // The crate name has `_` for every `-` of the target's name, which the
+    // file or its directory still has.
+    let name = std::path::Path::new(file)
+      .with_extension("")
+      .iter()
+      .rev()
+      .filter_map(std::ffi::OsStr::to_str)
+      .find(|part| part.replace('-', "_") == crate_name)
+      .unwrap_or(crate_name)
+      .to_string();
+    Self {
+      message: format!(
+        "none of this binary's tests ran: `{entry}` brings its own test harness, \
+         and the default one is still on. Turn it off in Cargo.toml:\n\n\
+         [[test]]\nname = \"{name}\"\nharness = false\n"
+      ),
+    }
+  }
+}
+
+/// The message as it is: the default harness prints a test's error with
+/// `Debug`.
+impl std::fmt::Debug for DefaultHarness {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(&self.message)
+  }
+}
+
 fn to_exit_code(code: i32) -> std::process::ExitCode {
   u8::try_from(code).map_or(std::process::ExitCode::FAILURE, std::process::ExitCode::from)
 }
@@ -467,6 +505,16 @@ fn to_exit_code(code: i32) -> std::process::ExitCode {
 mod tests {
   use super::*;
   use axum::{Router, routing};
+
+  #[test]
+  fn a_binary_on_the_default_harness_is_told_the_cargo_toml_fix() {
+    let shown = |file, krate| format!("{:?}", DefaultHarness::new("ferridriver_test::main!", file, krate));
+    let text = shown("tests/web-e2e.rs", "web_e2e");
+    assert!(text.contains("`ferridriver_test::main!`"), "{text}");
+    assert!(text.contains("[[test]]\nname = \"web-e2e\"\nharness = false"), "{text}");
+    assert!(shown("tests/web-e2e/main.rs", "web_e2e").contains("name = \"web-e2e\""));
+    assert!(shown("elsewhere/suite.rs", "web_e2e").contains("name = \"web_e2e\""));
+  }
 
   #[tokio::test]
   async fn spawn_tcp_serves_requests_and_shuts_down_gracefully() {

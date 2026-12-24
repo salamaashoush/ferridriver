@@ -21,6 +21,9 @@ name = "e2e"
 harness = false
 ```
 
+Without `harness = false` the binary fails with one test,
+`harness_is_not_disabled`, which says so.
+
 In `tests/e2e.rs`:
 
 ```rust

@@ -46,6 +46,8 @@ pub use ferridriver_bdd_macros::{after, before, given, param_type, step, then, w
 // Re-export inventory and core error/helper types so proc macro expansions
 // work in downstream crates without an explicit direct dependency on `ferridriver`.
 pub use ferridriver::FerriError;
+#[doc(hidden)]
+pub use ferridriver_test as __ferridriver_test;
 pub use inventory;
 
 use ferridriver_test::{Harness, HarnessRun};
@@ -124,6 +126,7 @@ macro_rules! step_err {
 #[macro_export]
 macro_rules! bdd_main {
   () => {
+    $crate::__ferridriver_test::__default_harness_guard!("ferridriver_bdd::bdd_main!");
     fn main() -> ::std::process::ExitCode {
       $crate::run_bdd_harness()
     }

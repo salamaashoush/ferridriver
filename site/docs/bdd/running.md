@@ -102,6 +102,8 @@ ferridriver-bdd  = "0.9"
 ferridriver-test = "0.9"
 ```
 
+Leave `harness = false` out and `cargo test` fails with one test, `harness_is_not_disabled`, that says so.
+
 ```bash title="terminal"
 cargo test --test bdd -- -j 4 --tags '@smoke and not @wip'
 ```
