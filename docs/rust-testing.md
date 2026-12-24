@@ -181,9 +181,9 @@ and applies to all rows.
 
 ```rust
 #[ferritest_each(data = [
-    ("admin", "admin@example.com"),
-    ("guest", "guest@example.com"),
-], names = ["admin login", "guest login"], tag = "auth", retries = 1)]
+    "admin login" => ("admin", "admin@example.com"),
+    "guest login" => ("guest", "guest@example.com"),
+], tag = "auth", retries = 1)]
 async fn login(page: &Page, role: &str, email: &str) -> ferridriver_test::Result<()> {
     page.goto(&format!("/login?role={role}")).await?;
     page.fill("#email", email).await?;
@@ -191,8 +191,9 @@ async fn login(page: &Page, role: &str, email: &str) -> ferridriver_test::Result
 }
 ```
 
-`names` labels the generated tests (`login (admin login)`, ...); without
-it the row values become the suffix.
+The name in front of a row labels its test (`login (admin login)`); without
+one the row's values become the suffix. `names = [...]` beside `data` names
+all rows in one list.
 
 ## Custom fixtures
 
@@ -281,6 +282,15 @@ mod payment_flow {
         Ok(())
     }
 }
+```
+
+`#[ferritest_suite]` takes the arguments of `#[ferritest]` as well, for every
+test in the module and in the modules inside it. Tags, locks and conditions
+add up; a `timeout`, `retries` or context override closer to the test wins:
+
+```rust
+#[ferritest_suite(viewport = "390x844", is_mobile, tag = "mobile", timeout = "60s")]
+mod mobile_checkout { /* ... */ }
 ```
 
 ## Driving the browser

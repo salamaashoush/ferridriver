@@ -85,13 +85,49 @@ pub struct FixtureRegistration {
 inventory::collect!(FixtureRegistration);
 
 /// What the `#[ferritest_suite]` proc macro submits via `inventory::submit!`.
-/// Sets the execution mode of the suite derived from `module_path`.
-pub struct SuiteModeRegistration {
+/// Applies to the suite derived from `module_path` and to those inside it.
+pub struct SuiteRegistration {
   pub module_path: &'static str,
-  pub mode: crate::model::SuiteMode,
+  /// `None` keeps the mode of the module around it.
+  pub mode: Option<crate::model::SuiteMode>,
+  pub annotations: fn() -> Vec<TestAnnotation>,
+  pub timeout_ms: Option<u64>,
+  pub retries: Option<u32>,
+  /// Raw JSON, as [`TestRegistration::use_options`].
+  pub use_options: Option<&'static str>,
 }
 
-inventory::collect!(SuiteModeRegistration);
+inventory::collect!(SuiteRegistration);
+
+impl SuiteRegistration {
+  /// Give `suite` what this declares, under what its tests already have:
+  /// applied from the innermost module out, the closest one wins.
+  fn apply_to(&self, suite: &mut TestSuite) {
+    for test in &mut suite.tests {
+      if test.timeout.is_none() {
+        test.timeout = self.timeout_ms.map(std::time::Duration::from_millis);
+      }
+      if test.retries.is_none() {
+        test.retries = self.retries.map(Into::into);
+      }
+      if let Some(options) = self.use_options {
+        test.use_options = Some(options_under(options, test.use_options.take()));
+      }
+      test.annotations.splice(0..0, (self.annotations)());
+    }
+  }
+}
+
+/// `outer` with the keys of `inner` replacing its own.
+fn options_under(outer: &str, inner: Option<serde_json::Value>) -> serde_json::Value {
+  let mut merged: serde_json::Value = serde_json::from_str(outer).unwrap_or_default();
+  match (&mut merged, inner) {
+    (serde_json::Value::Object(merged), Some(serde_json::Value::Object(inner))) => merged.extend(inner),
+    (_, Some(inner)) => return inner,
+    (_, None) => {},
+  }
+  merged
+}
 
 /// Collect every `#[fixture]`-registered custom fixture into a defs map,
 /// keyed by fixture name. Merged into the worker fixture pool so tests and
@@ -217,17 +253,18 @@ pub fn collect_rust_tests(config: &TestConfig) -> TestPlan {
 
   attach_rust_hooks(&mut suites);
 
-  // Apply explicit suite modes from `#[ferritest_suite]`, ordered from least
-  // specific (crate root / parent module) to most specific (child module) so
-  // nested modules inherit parent mode and can override it.
-  let mut mode_regs: Vec<&SuiteModeRegistration> = inventory::iter::<SuiteModeRegistration>.into_iter().collect();
-  mode_regs.sort_by_key(|reg| (module_depth(reg.module_path), reg.module_path));
-  for reg in mode_regs {
-    for suite in suites.values_mut() {
+  // `#[ferritest_suite]` declarations, innermost module first.
+  let mut declared: Vec<&SuiteRegistration> = inventory::iter::<SuiteRegistration>.into_iter().collect();
+  declared.sort_by_key(|reg| (std::cmp::Reverse(module_depth(reg.module_path)), reg.module_path));
+  for suite in suites.values_mut() {
+    let mut mode = None;
+    for reg in &declared {
       if module_applies_to_suite(reg.module_path, &suite.name) {
-        suite.mode = reg.mode;
+        mode = mode.or(reg.mode);
+        reg.apply_to(suite);
       }
     }
+    suite.mode = mode.unwrap_or_default();
   }
 
   let mut suites: Vec<TestSuite> = suites.into_values().collect();

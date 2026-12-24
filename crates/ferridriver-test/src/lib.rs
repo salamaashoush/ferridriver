@@ -96,8 +96,8 @@ pub use app::{AppServer, Harness, HarnessRun, ShutdownSignal};
 pub use config::{CliOverrides, ListFormat, ParsedCliArgs, TestConfig, parse_cli_args, parse_common_cli_args};
 pub use context::TestContext;
 pub use discovery::{
-  FixtureRegistration, HookKindTag, HookRegistration as InventoryHookRegistration, SuiteModeRegistration,
-  TestRegistration, collect_rust_fixtures,
+  FixtureRegistration, HookKindTag, HookRegistration as InventoryHookRegistration, SuiteRegistration, TestRegistration,
+  collect_rust_fixtures,
 };
 pub use expect::{ToPassOptions, expect, expect_configured, expect_poll, to_pass, to_pass_with_options};
 pub use fixture::{Fixture, FixtureDef, FixturePool, FixtureScope};

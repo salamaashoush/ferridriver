@@ -274,13 +274,30 @@ accept_downloads  ignore_https_errors  base_url = "..."
 use_options = r#"{...}"#   # raw-JSON escape hatch for the rest
 ```
 
+### Options for a whole suite
+
+`#[ferritest_suite]` takes the same arguments, for every test in the module and in the modules inside it, next to `mode = "serial"`. Tags, locks and conditions add up; a `timeout`, `retries` or context override closer to the test wins:
+
+```rust title="tests/checkout.rs"
+#[ferritest_suite(mode = "serial", viewport = "390x844", is_mobile, tag = "mobile", timeout = "60s")]
+mod mobile_checkout {
+    use ferridriver_test::prelude::*;
+
+    #[ferritest]
+    async fn opens_the_cart(page: &Page) -> ferridriver_test::Result<()> {
+        page.goto("/cart").await?;
+        Ok(())
+    }
+}
+```
+
 ## Parameterized tests
 
 ```rust title="tests/titles.rs"
 #[ferritest_each(data = [
-    ("https://example.com",   "Example Domain"),
-    ("https://rust-lang.org", "Rust Programming Language"),
-], names = ["example.com", "rust-lang.org"])]
+    "example.com"   => ("https://example.com",   "Example Domain"),
+    "rust-lang.org" => ("https://rust-lang.org", "Rust Programming Language"),
+])]
 async fn title_check(page: &Page, url: &str, title: &str) -> ferridriver_test::Result<()> {
     page.goto(url).await?;
     expect(page).to_contain_title(title).await?;
@@ -288,4 +305,4 @@ async fn title_check(page: &Page, url: &str, title: &str) -> ferridriver_test::R
 }
 ```
 
-`#[ferritest_each]` generates one test per row — named after the `names` entry, or the row values when `names` is omitted. Fixture parameters come first; the remaining parameters receive the tuple elements. Every `#[ferritest]` attribute (plus `#[ignore]` and `#[should_panic]`) applies to all generated rows.
+`#[ferritest_each]` generates one test per row, named by the text before `=>`, or by the row's values without one (a separate `names = [...]` list also works). Fixture parameters come first; the remaining parameters receive the tuple elements. Every `#[ferritest]` attribute (plus `#[ignore]` and `#[should_panic]`) applies to all generated rows.

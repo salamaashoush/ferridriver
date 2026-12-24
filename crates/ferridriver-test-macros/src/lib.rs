@@ -952,78 +952,109 @@ pub fn ferritest(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Arguments for `#[ferritest_each]`: `data = [...]` plus every common
 /// `#[ferritest]` argument (`retries`, `tag`, `skip`, `viewport`, ...).
 struct FerritestEachArgs {
-  data: Vec<(Vec<Expr>, proc_macro2::Span)>,
-  /// Optional per-row display names (`names = ["admin", "guest"]`),
-  /// used instead of the value-derived suffix.
-  names: Option<Vec<String>>,
+  data: Vec<EachRow>,
   common: FerritestArgs,
+}
+
+/// One row of `data`: `(a, b)`, `a`, or either after `"name" =>`.
+struct EachRow {
+  /// Shown instead of the suffix derived from the values.
+  name: Option<String>,
+  values: Vec<Expr>,
+  span: proc_macro2::Span,
+}
+
+impl Parse for EachRow {
+  fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+    let name = if input.peek(syn::LitStr) && input.peek2(Token![=>]) {
+      let name: syn::LitStr = input.parse()?;
+      input.parse::<Token![=>]>()?;
+      Some(name.value())
+    } else {
+      None
+    };
+    let row: Expr = input.parse()?;
+    if input.peek(Token![=>]) {
+      return Err(syn::Error::new(row.span(), "a row's name must be a string literal"));
+    }
+    let span = row.span();
+    let values = match row {
+      Expr::Tuple(tuple) => tuple.elems.into_iter().collect(),
+      Expr::Paren(paren) => vec![*paren.expr],
+      other => vec![other],
+    };
+    Ok(Self { name, values, span })
+  }
+}
+
+/// The names of `names = ["a", "b"]`, the list beside `data`.
+fn row_names(nv: &syn::MetaNameValue) -> syn::Result<Vec<String>> {
+  let Expr::Array(arr) = &nv.value else {
+    return Err(syn::Error::new(nv.value.span(), "expected `names = [\"a\", \"b\"]`"));
+  };
+  arr
+    .elems
+    .iter()
+    .map(|elem| match elem {
+      Expr::Lit(syn::ExprLit { lit: Lit::Str(s), .. }) => Ok(s.value()),
+      _ => Err(syn::Error::new(elem.span(), "names entries must be string literals")),
+    })
+    .collect()
 }
 
 impl Parse for FerritestEachArgs {
   fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-    let mut data: Option<Vec<(Vec<Expr>, proc_macro2::Span)>> = None;
+    let mut data: Option<Vec<EachRow>> = None;
     let mut names: Option<(Vec<String>, proc_macro2::Span)> = None;
     let mut common = FerritestArgs::default();
 
-    let metas = Punctuated::<Meta, Token![,]>::parse_terminated(input)?;
-    for meta in metas {
-      if let Meta::NameValue(nv) = &meta {
-        if nv.path.is_ident("data") {
-          let Expr::Array(arr) = &nv.value else {
-            return Err(syn::Error::new(nv.value.span(), "expected `data = [(...), (...)]`"));
-          };
-          let mut rows = Vec::new();
-          for elem in &arr.elems {
-            let row_span = elem.span();
-            match elem {
-              Expr::Tuple(t) => rows.push((t.elems.iter().cloned().collect(), row_span)),
-              Expr::Paren(p) => rows.push((vec![(*p.expr).clone()], row_span)),
-              other => rows.push((vec![other.clone()], row_span)),
-            }
-          }
-          data = Some(rows);
-          continue;
+    while !input.is_empty() {
+      // `"name" => row` is no expression, so `data` cannot go through `Meta`.
+      if input.fork().parse::<syn::Ident>().is_ok_and(|key| key == "data") {
+        input.parse::<syn::Ident>()?;
+        input.parse::<Token![=]>()?;
+        if !input.peek(syn::token::Bracket) {
+          return Err(input.error("expected `data = [(...), (...)]`"));
         }
-        if nv.path.is_ident("names") {
-          let Expr::Array(arr) = &nv.value else {
-            return Err(syn::Error::new(nv.value.span(), "expected `names = [\"a\", \"b\"]`"));
-          };
-          let mut list = Vec::new();
-          for elem in &arr.elems {
-            if let Expr::Lit(lit) = elem
-              && let Lit::Str(s) = &lit.lit
-            {
-              list.push(s.value());
-              continue;
-            }
-            return Err(syn::Error::new(elem.span(), "names entries must be string literals"));
-          }
-          names = Some((list, nv.value.span()));
-          continue;
+        let rows;
+        syn::bracketed!(rows in input);
+        data = Some(
+          Punctuated::<EachRow, Token![,]>::parse_terminated(&rows)?
+            .into_iter()
+            .collect(),
+        );
+      } else {
+        match input.parse::<Meta>()? {
+          Meta::NameValue(nv) if nv.path.is_ident("names") => names = Some((row_names(&nv)?, nv.value.span())),
+          meta => common.apply_meta(&meta)?,
         }
       }
-      common.apply_meta(&meta)?;
+      if !input.is_empty() {
+        input.parse::<Token![,]>()?;
+      }
     }
 
-    let Some(data) = data else {
+    let Some(mut data) = data else {
       return Err(syn::Error::new(
         proc_macro2::Span::call_site(),
         "ferritest_each requires `data = [...]`",
       ));
     };
-    if let Some((ref list, names_span)) = names
-      && list.len() != data.len()
-    {
-      return Err(syn::Error::new(
-        names_span,
-        format!("names has {} entries but data has {} rows", list.len(), data.len()),
-      ));
+    if let Some((names, span)) = names {
+      if names.len() != data.len() {
+        return Err(syn::Error::new(
+          span,
+          format!("names has {} entries but data has {} rows", names.len(), data.len()),
+        ));
+      }
+      if data.iter().any(|row| row.name.is_some()) {
+        return Err(syn::Error::new(span, "rows are named in `data` already"));
+      }
+      for (row, name) in data.iter_mut().zip(names) {
+        row.name = Some(name);
+      }
     }
-    Ok(Self {
-      data,
-      names: names.map(|(list, _)| list),
-      common,
-    })
+    Ok(Self { data, common })
   }
 }
 
@@ -1033,18 +1064,18 @@ impl Parse for FerritestEachArgs {
 /// `&[T]`, `&MyType`, or `Arc<T>`).
 fn split_each_params(
   inputs: &mut Punctuated<FnArg, Token![,]>,
-  data: &[(Vec<Expr>, proc_macro2::Span)],
+  data: &[EachRow],
   fn_ident: &syn::Ident,
 ) -> syn::Result<(Vec<BoundParam>, Vec<syn::PatType>)> {
-  if let Some((first_row, _)) = data.first() {
-    let data_arity = first_row.len();
-    for (row_idx, (row, row_span)) in data.iter().enumerate() {
-      if row.len() != data_arity {
+  if let Some(first_row) = data.first() {
+    let data_arity = first_row.values.len();
+    for (row_idx, row) in data.iter().enumerate() {
+      if row.values.len() != data_arity {
         return Err(syn::Error::new(
-          *row_span,
+          row.span,
           format!(
             "data row {row_idx} has {} values, expected {data_arity} to match row 0",
-            row.len()
+            row.values.len()
           ),
         ));
       }
@@ -1126,6 +1157,9 @@ fn split_each_params(
 /// }
 /// ```
 /// Registers: `login (admin, admin@example.com)` and `login (guest, guest@example.com)`.
+///
+/// A row may carry its own name, `data = ["admin login" => ("admin", "admin@example.com"), ...]`,
+/// which registers `login (admin login)`.
 #[proc_macro_attribute]
 pub fn ferritest_each(attr: TokenStream, item: TokenStream) -> TokenStream {
   let args = parse_macro_input!(attr as FerritestEachArgs);
@@ -1160,17 +1194,14 @@ pub fn ferritest_each(attr: TokenStream, item: TokenStream) -> TokenStream {
   let should_panic_expected = attr_mods.should_panic.as_ref().map(should_panic_expected_tokens);
 
   let mut submissions = Vec::with_capacity(args.data.len());
-  for (row_idx, (row, _row_span)) in args.data.iter().enumerate() {
-    let suffix = args.names.as_ref().map_or_else(
-      || {
-        row
-          .iter()
-          .map(|e| quote!(#e).to_string().replace('"', ""))
-          .collect::<Vec<_>>()
-          .join(", ")
-      },
-      |names| names[row_idx].clone(),
-    );
+  for (row_idx, EachRow { name, values: row, .. }) in args.data.iter().enumerate() {
+    let suffix = name.clone().unwrap_or_else(|| {
+      row
+        .iter()
+        .map(|e| quote!(#e).to_string().replace('"', ""))
+        .collect::<Vec<_>>()
+        .join(", ")
+    });
     let test_name = format!("{fn_name_str} ({suffix})");
     let row_index = u32::try_from(row_idx).unwrap_or(u32::MAX);
     let fixture_array = fixture_names.iter().map(|f| quote! { #f });
@@ -1548,19 +1579,23 @@ enum SuiteModeArg {
   Parallel,
 }
 
+/// `mode = "..."` plus the `#[ferritest]` arguments that make sense for
+/// every test of a module.
+#[derive(Default)]
 struct SuiteArgs {
-  mode: SuiteModeArg,
+  mode: Option<SuiteModeArg>,
+  tests: FerritestArgs,
 }
 
 impl Parse for SuiteArgs {
   fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-    let mut mode = SuiteModeArg::Parallel;
+    let mut args = Self::default();
     let metas = Punctuated::<Meta, Token![,]>::parse_terminated(input)?;
     for meta in metas {
       match &meta {
         Meta::NameValue(nv) if nv.path.is_ident("mode") => {
           let (val, span) = lit_str_spanned(nv)?;
-          mode = match val.as_str() {
+          args.mode = Some(match val.as_str() {
             "serial" => SuiteModeArg::Serial,
             "parallel" => SuiteModeArg::Parallel,
             other => {
@@ -1569,17 +1604,19 @@ impl Parse for SuiteArgs {
                 format!("unknown suite mode '{other}' (use \"serial\" or \"parallel\")"),
               ));
             },
-          };
+          });
         },
-        _ => {
+        Meta::Path(path) if path.is_ident("serial") => {
           return Err(syn::Error::new_spanned(
-            &meta,
-            "expected `mode = \"serial\" | \"parallel\"`",
+            path,
+            "use `mode = \"serial\"` to run the suite in order, or `lock = \"serial\"` to keep its tests from \
+             overlapping others with that lock",
           ));
         },
+        _ => args.tests.apply_meta(&meta)?,
       }
     }
-    Ok(Self { mode })
+    Ok(args)
   }
 }
 
@@ -1588,8 +1625,13 @@ impl Parse for SuiteArgs {
 /// one batch to a single worker, runs in source order, and skips the rest
 /// on first failure. The default (no attribute) is parallel.
 ///
+/// Every `#[ferritest]` argument is accepted too and applies to each test in
+/// the module and in the modules inside it: tags, locks and conditions add
+/// up, while a `timeout`, `retries` or context override closer to the test
+/// wins.
+///
 /// ```ignore
-/// #[ferritest_suite(mode = "serial")]
+/// #[ferritest_suite(mode = "serial", viewport = "390x844", tag = "smoke", timeout = "60s")]
 /// mod payment_flow {
 ///     use ferridriver_test::prelude::*;
 ///
@@ -1613,19 +1655,27 @@ pub fn ferritest_suite(attr: TokenStream, item: TokenStream) -> TokenStream {
     .into();
   };
 
-  let mode_tok = match args.mode {
+  let mode_tok = option_tokens(args.mode.map(|mode| match mode {
     SuiteModeArg::Serial => quote! { ::ferridriver_test::model::SuiteMode::Serial },
     SuiteModeArg::Parallel => quote! { ::ferridriver_test::model::SuiteMode::Parallel },
-  };
+  }));
+  let annotations = args.tests.annotations();
+  let retries_expr = option_tokens(args.tests.retries);
+  let timeout_ms_expr = option_tokens(args.tests.timeout_ms);
+  let use_options_expr = option_tokens(args.tests.use_options_json());
 
   // Inject the registration INSIDE the module so `module_path!()` resolves
   // to this module's path — the same key `#[ferritest]` registrations derive
   // their suite name from.
   let submit: syn::Item = parse_quote! {
     ::ferridriver_test::inventory::submit! {
-      ::ferridriver_test::discovery::SuiteModeRegistration {
+      ::ferridriver_test::discovery::SuiteRegistration {
         module_path: ::core::module_path!(),
         mode: #mode_tok,
+        annotations: || ::std::vec![#(#annotations),*],
+        timeout_ms: #timeout_ms_expr,
+        retries: #retries_expr,
+        use_options: #use_options_expr,
       }
     }
   };
@@ -1868,9 +1918,42 @@ mod tests {
     assert!(parse_str::<SuiteArgs>(r#"mode = "bogus""#).is_err());
 
     let serial: SuiteArgs = parse_str(r#"mode = "serial""#).unwrap();
-    assert_eq!(serial.mode, SuiteModeArg::Serial);
+    assert_eq!(serial.mode, Some(SuiteModeArg::Serial));
     let parallel: SuiteArgs = parse_str(r#"mode = "parallel""#).unwrap();
-    assert_eq!(parallel.mode, SuiteModeArg::Parallel);
+    assert_eq!(parallel.mode, Some(SuiteModeArg::Parallel));
+  }
+
+  #[test]
+  fn suite_args_take_test_arguments_and_leave_the_mode_unset() {
+    let args: SuiteArgs = parse_str(r#"viewport = "390x844", tag = "smoke", timeout = "60s""#).unwrap();
+    assert_eq!(args.mode, None);
+    assert_eq!(args.tests.timeout_ms, Some(60_000));
+    assert_eq!(args.tests.tags, ["smoke"]);
+    assert!(args.tests.use_options_json().is_some_and(|json| json.contains("390")));
+
+    let error = parse_str::<SuiteArgs>("serial").err().map(|e| e.to_string());
+    assert!(error.is_some_and(|e| e.contains("mode = \"serial\"")));
+    assert!(parse_str::<SuiteArgs>("bogus = 1").is_err());
+  }
+
+  #[test]
+  fn each_rows_are_named_in_place() {
+    let args: FerritestEachArgs =
+      parse_str(r#"data = ["admin login" => ("admin", 1), ("guest", 2), "one" => 3,], tag = "auth""#).unwrap();
+    let names: Vec<Option<&str>> = args.data.iter().map(|row| row.name.as_deref()).collect();
+    assert_eq!(names, [Some("admin login"), None, Some("one")]);
+    let arity: Vec<usize> = args.data.iter().map(|row| row.values.len()).collect();
+    assert_eq!(arity, [2, 2, 1]);
+    assert_eq!(args.common.tags, ["auth"]);
+  }
+
+  #[test]
+  fn each_names_list_still_works_but_not_beside_named_rows() {
+    let listed: FerritestEachArgs = parse_str(r#"data = [1, 2], names = ["one", "two"]"#).unwrap();
+    assert_eq!(listed.data[1].name.as_deref(), Some("two"));
+    assert!(parse_str::<FerritestEachArgs>(r#"data = [1, 2], names = ["one"]"#).is_err());
+    assert!(parse_str::<FerritestEachArgs>(r#"data = ["one" => 1], names = ["one"]"#).is_err());
+    assert!(parse_str::<FerritestEachArgs>("data = [name => 1]").is_err());
   }
 
   #[test]

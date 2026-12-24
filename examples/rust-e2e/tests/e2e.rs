@@ -90,7 +90,7 @@ async fn captures_console_from_click(page: &Page) -> ferridriver_test::Result<()
 }
 
 /// Parameterized rows with readable names and `&Page` injection.
-#[ferritest_each(data = [("alice", 5), ("bob", 3)], names = ["alice length", "bob length"])]
+#[ferritest_each(data = ["alice length" => ("alice", 5), "bob length" => ("bob", 3)])]
 async fn name_lengths(page: &Page, name: &str, len: usize) -> ferridriver_test::Result<()> {
   page.goto(&format!("data:text/html,<p>{name}</p>")).await?;
   let text: String = page.locator("p").eval("el => el.textContent").await?;
@@ -257,6 +257,22 @@ async fn ignored_external_smoke(page: &Page) -> ferridriver_test::Result<()> {
   page.goto("https://example.com").await?;
   expect(page).to_have_title("Example Domain").await?;
   Ok(())
+}
+
+/// Options for a whole module: every test in it runs on a phone.
+#[ferritest_suite(viewport = "390x844", tag = "mobile", timeout = "20s")]
+mod on_a_phone {
+  use ferridriver_test::prelude::*;
+
+  #[ferritest]
+  async fn has_a_narrow_page(page: &Page) -> ferridriver_test::Result<()> {
+    page
+      .goto("data:text/html,<meta name=viewport content=width=device-width>")
+      .await?;
+    let width: u32 = page.eval("() => window.innerWidth").await?;
+    assert_eq!(width, 390);
+    Ok(())
+  }
 }
 
 /// Repetitions whose `shows_cart` has run, so `pays` can prove it came second.
