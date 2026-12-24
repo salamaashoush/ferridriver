@@ -880,6 +880,37 @@ mod tests {
   }
 
   #[test]
+  fn a_budget_is_not_met_by_what_was_not_measured() {
+    let budget = AuditBudget {
+      min_accessibility: Some(90),
+      max_a11y_violations: Some(0),
+      ..Default::default()
+    };
+    let unmet = |categories: &[AuditCategorySelection]| {
+      let report = build_unified_report(
+        "https://site.example/".into(),
+        ScoringPreset::Mobile,
+        None,
+        None,
+        Some("axe-core is not installed".into()),
+        None,
+        Some((&budget, ResolvedCategories::from_selection(categories))),
+      );
+      let unmet = report.budget_violations.into_iter();
+      unmet.map(|v| (v.metric, v.actual)).collect::<Vec<_>>()
+    };
+    let not_measured = |metric: &str| (metric.to_string(), "not measured".to_string());
+    assert_eq!(
+      unmet(&[]),
+      [not_measured("accessibility"), not_measured("a11y-violations")]
+    );
+    assert!(
+      unmet(&[AuditCategorySelection::Seo]).is_empty(),
+      "a budget may name categories this audit leaves out"
+    );
+  }
+
+  #[test]
   fn unified_audit_report_scores_budget_and_renderers() {
     let quality = crate::run_with_options(
       &crate::Artifacts {
@@ -961,29 +992,6 @@ mod tests {
       None,
     );
     assert!(skipped.passed_budget());
-
-    let unmet = |categories: &[AuditCategorySelection]| {
-      let report = build_unified_report(
-        "https://site.example/".into(),
-        ScoringPreset::Mobile,
-        None,
-        None,
-        Some("axe-core is not installed".into()),
-        None,
-        Some((&budget, ResolvedCategories::from_selection(categories))),
-      );
-      let unmet = report.budget_violations.into_iter();
-      unmet.map(|v| (v.metric, v.actual)).collect::<Vec<_>>()
-    };
-    let not_measured = |metric: &str| (metric.to_string(), "not measured".to_string());
-    assert_eq!(
-      unmet(&[]),
-      [not_measured("accessibility"), not_measured("a11y-violations")]
-    );
-    assert!(
-      unmet(&[AuditCategorySelection::Seo]).is_empty(),
-      "a budget may name categories this audit leaves out"
-    );
     assert!(skipped.to_markdown().contains("Skipped: axe-core is not installed"));
     assert!(
       skipped
