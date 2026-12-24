@@ -138,10 +138,6 @@ impl ScriptHost for SessionScriptHost {
   async fn run(&self, context: &str, request: ScriptRequest, events: EventSink) -> Result<serde_json::Value, String> {
     let key = ferridriver_session::context_key_for(&self.browser, context).map_err(|error| error.to_string())?;
     let context = key.context.as_ref();
-    let router = self.router_for(context);
-    let mut engine = self.config.engine.clone();
-    engine.console_sink = Some(Arc::clone(&router) as Arc<dyn ConsoleSink>);
-
     let options = RunOptions {
       timeout: request.timeout_ms.map(std::time::Duration::from_millis),
       ..RunOptions::default()
@@ -168,6 +164,11 @@ impl ScriptHost for SessionScriptHost {
     // sweeping here keeps the map bounded by LIVE contexts rather than by
     // every context name a client has ever addressed.
     self.routers.retain(|name, _| self.sessions.contains(name));
+    // Made only now: until this context has a session, another client's sweep
+    // would drop the router its VM is about to be built with.
+    let router = self.router_for(context);
+    let mut engine = self.config.engine.clone();
+    engine.console_sink = Some(Arc::clone(&router) as Arc<dyn ConsoleSink>);
 
     // Resolving the page happens UNDER the slot lock: it opens one when the
     // context has none, and two clients racing on a fresh context would
@@ -408,5 +409,73 @@ impl Drop for RouterGuard<'_> {
     if let Ok(mut target) = self.0.target.lock() {
       *target = None;
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use ferridriver_session::EventPayload;
+
+  fn script(kind: ScriptKind, code: impl Into<String>) -> ScriptRequest {
+    ScriptRequest {
+      kind,
+      code: code.into(),
+      source_map: None,
+      module_name: None,
+      args: Vec::new(),
+      timeout_ms: None,
+      trace: false,
+      code_language: None,
+      page_state: false,
+    }
+  }
+
+  /// What a run of `context` printed.
+  async fn printed(host: &SessionScriptHost, context: &str, request: ScriptRequest) -> Vec<String> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let result = host.run(context, request, EventSink::new(1, tx)).await.expect("run");
+    assert_eq!(result["status"], "ok", "{result}");
+    let mut lines = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+      if let EventPayload::Console { message, .. } = event.payload {
+        lines.push(message);
+      }
+    }
+    lines
+  }
+
+  #[tokio::test(flavor = "multi_thread")]
+  async fn a_context_keeps_printing_after_another_ran_while_its_first_script_compiled() {
+    let browser = ferridriver::BrowserType::chromium().launch().await.expect("launch");
+    let config = SessionScriptConfig {
+      script_root: std::env::temp_dir(),
+      artifacts: None,
+      caps: ScriptCaps::default(),
+      extensions: Vec::new(),
+      engine: ScriptEngineConfig::default(),
+    };
+    let host = Arc::new(SessionScriptHost::new(Arc::new(browser.clone()), "acme", config));
+    let other = || script(ScriptKind::Source, "console.log('other')");
+    assert_eq!(printed(&host, "other", other()).await, ["other"]);
+
+    // Long enough to compile that the other context runs meanwhile.
+    let mut module: String = (0..20_000).map(|n| format!("export const n{n} = {n};\n")).collect();
+    module.push_str("console.log('first');");
+    let first = tokio::spawn({
+      let host = Arc::clone(&host);
+      async move { printed(&host, "compiled", script(ScriptKind::Module, module)).await }
+    });
+    let mut meanwhile = 0;
+    while !first.is_finished() {
+      printed(&host, "other", other()).await;
+      meanwhile += 1;
+    }
+    let first = first.await.expect("join");
+    assert!(meanwhile > 0);
+    assert_eq!(first, ["first"]);
+    let second = script(ScriptKind::Source, "console.log('second')");
+    assert_eq!(printed(&host, "compiled", second).await, ["second"]);
+    browser.close().await.expect("close");
   }
 }
