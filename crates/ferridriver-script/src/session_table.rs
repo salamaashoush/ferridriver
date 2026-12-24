@@ -133,13 +133,15 @@ impl BrowserSession {
     epoch: Option<u64>,
   ) -> Result<(), ScriptError> {
     self.resources.ensure_open()?;
-    if self.vm.as_ref().is_some_and(Session::poisoned) || self.vm.is_some() && self.epoch != epoch {
+    // A VM made before there was a browser holds nothing of one.
+    let another_browser = self.epoch.is_some() && self.epoch != epoch;
+    if another_browser || self.vm.as_ref().is_some_and(Session::poisoned) {
       self.vm = None;
     }
     if self.vm.is_none() {
       self.vm = Some(self.resources.create(config, context).await?);
-      self.epoch = epoch;
     }
+    self.epoch = epoch;
     Ok(())
   }
 
@@ -313,7 +315,10 @@ impl SessionTable {
       }
       Arc::clone(&admission.generation)
     };
-    self.maybe_reap_idle().await?;
+    // What an idle session leaves open is no reason to refuse this one.
+    if let Err(error) = self.maybe_reap_idle().await {
+      tracing::warn!(error = %error.message, "could not close every idle session; trying again later");
+    }
     let admission = self.admission.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if admission.closing || !Arc::ptr_eq(&generation, &admission.generation) {
       return Err(ScriptError::named(
@@ -402,7 +407,8 @@ impl SessionTable {
       let Ok(mut session) = entry.session.try_lock() else {
         continue;
       };
-      if entry.resources.ensure_open().is_err() || now.saturating_duration_since(session.last_used) < ttl {
+      // One that is not open was left so by a close that failed.
+      if entry.resources.ensure_open().is_ok() && now.saturating_duration_since(session.last_used) < ttl {
         continue;
       }
       if let Err(error) = self.close_entry(&name, &entry, &mut session).await {
@@ -848,6 +854,50 @@ mod tests {
     assert_ok(&r, &serde_json::json!("gone"));
     let r = run(&slot, "return vars.get('v') ?? 'missing';", Some(2)).await;
     assert_ok(&r, &serde_json::json!("keep"));
+  }
+
+  #[tokio::test(flavor = "multi_thread")]
+  async fn globals_set_before_there_was_a_browser_stay() {
+    let table = SessionTable::new(8, None);
+    let slot = table.acquire("s").await.unwrap();
+    assert!(run(&slot, "globalThis.k = 7; return null;", None).await.is_ok());
+    let r = run(&slot, "return globalThis.k ?? 'gone';", Some(1)).await;
+    assert_ok(&r, &serde_json::json!(7));
+    let r = run(&slot, "return globalThis.k ?? 'gone';", None).await;
+    assert_ok(&r, &serde_json::json!("gone"));
+  }
+
+  #[tokio::test(flavor = "multi_thread")]
+  async fn an_idle_session_that_fails_to_close_refuses_nobody_and_is_closed_later() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let mut webdriver = serve_webdriver(listener);
+    let server = tokio::spawn(async move {
+      let created =
+        serde_json::json!({"sessionId":"owned","capabilities":{"browserName":"safari","browserVersion":"contract"}});
+      let failed = serde_json::json!({"error":"unknown error","message":"busy"});
+      for (status, value) in [
+        ("200 OK", created),
+        ("500 Internal Server Error", failed),
+        ("200 OK", serde_json::Value::Null),
+      ] {
+        let (_, mut stream) = webdriver.next().await;
+        reply(&mut stream, status, value).await;
+      }
+    });
+    let table = SessionTable::new(8, Some(Duration::from_millis(1)));
+    let slot = table.acquire("idle").await.unwrap();
+    let connect = format!("globalThis.nested = await safari().connect({endpoint:?}, {{timeout:1000}}); return null;");
+    assert!(run(&slot, &connect, None).await.is_ok());
+    drop(slot);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    table.acquire("other").await.unwrap();
+    assert!(table.contains("idle"), "a session that did not close is not forgotten");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    table.reap_idle().await.unwrap();
+    assert!(!table.contains("idle"));
+    server.await.unwrap();
   }
 
   #[tokio::test(flavor = "multi_thread")]
