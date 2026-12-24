@@ -3,8 +3,9 @@
 //! Demonstrates the Rust-native full-stack E2E workflow:
 //! - Shared Rust domain structs (`Todo`, `CreateTodo`) used by both Axum
 //!   handlers and E2E tests.
-//! - Ephemeral loopback server spun up in-process via `AppServer::spawn_tcp`
-//!   with graceful shutdown on fixture teardown.
+//! - Ephemeral loopback servers spun up in-process via `AppServer::spawn_tcp`:
+//!   one shared by the run through `harness.serve`, and one per test from a
+//!   fixture, for tests that change the app's state.
 //! - Real browser interactions (`page.goto`, `fill`, `click`, `wait_for_url`,
 //!   `expect(...)`) combined with typed HTTP API assertions
 //!   (`expect(&resp).to_have_status(...)`, `resp.json::<Vec<Todo>>()`) and
@@ -179,16 +180,41 @@ fn router(todos: SharedTodos) -> Router {
     .with_state(todos)
 }
 
+async fn serve_todos(todos: SharedTodos) -> ferridriver_test::Result<AppServer> {
+  AppServer::spawn_tcp(|listener, shutdown| async move {
+    axum::serve(listener, router(todos))
+      .with_graceful_shutdown(shutdown)
+      .await
+  })
+  .await
+}
+
+/// The app every test can reach by a relative URL, for `harness.serve`.
+pub(crate) async fn serve_shared() -> ferridriver_test::Result<AppServer> {
+  let welcome = Todo {
+    id: 1,
+    title: "Shared by the whole run".to_owned(),
+    done: false,
+  };
+  serve_todos(Arc::new(RwLock::new(vec![welcome]))).await
+}
+
+#[ferritest(tag = "fullstack")]
+async fn opens_the_shared_server_by_relative_url(page: &Page, request: &HttpClient) -> ferridriver_test::Result<()> {
+  page.goto("/todos/1").await?;
+  expect(page.get_by_role("heading"))
+    .to_have_text("Shared by the whole run")
+    .await?;
+  let todos: Vec<Todo> = request.get("/api/todos").await?.json()?;
+  assert_eq!(todos.len(), 1);
+  Ok(())
+}
+
 /// Per-test isolated Axum server bound to `127.0.0.1:0` with graceful shutdown.
 #[fixture(scope = "test")]
 async fn todo_app() -> ferridriver_test::Result<Fixture<TodoApp>> {
   let todos: SharedTodos = Arc::new(RwLock::new(Vec::new()));
-  let app_router = router(Arc::clone(&todos));
-  let server = AppServer::spawn_tcp(|listener, shutdown| async move {
-    axum::serve(listener, app_router).with_graceful_shutdown(shutdown).await
-  })
-  .await?;
-
+  let server = serve_todos(Arc::clone(&todos)).await?;
   Ok(Fixture::new(TodoApp { server, todos }).on_teardown(|app| async move {
     app.server.shutdown().await;
   }))

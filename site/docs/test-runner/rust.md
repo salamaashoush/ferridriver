@@ -37,7 +37,7 @@ mod login;
 ferridriver_test::main!();
 ```
 
-Or pass an async setup closure to `main!(|harness| ...)` to start an in-process web server (`AppServer::spawn_tcp` / `AppServer::spawn_std_tcp`), set `base_url`, and seed global fixtures before the suite runs:
+Or pass a closure to `main!(|harness| ...)` to serve your app in process (`AppServer::spawn_tcp` / `AppServer::spawn_std_tcp`) and seed global fixtures. `serve` starts the server only when there are tests to run, so listing them (`--list`, `cargo nextest`) starts nothing, makes its URL the run's `base_url`, and stops it afterwards. A server that exits while tests run is reported as an error of the run, with the reason:
 
 ```rust title="tests/e2e.rs"
 use ferridriver_test::prelude::*;
@@ -45,22 +45,15 @@ use ferridriver_test::prelude::*;
 mod homepage;
 mod login;
 
-ferridriver_test::main!(|harness| async move {
-    let server = AppServer::spawn_tcp(|listener, shutdown| async move {
-        axum::serve(listener, my_app::router())
-            .with_graceful_shutdown(shutdown)
-            .await
-    })
-    .await?;
-
-    let code = harness
-        .base_url(server.base_url())
+ferridriver_test::main!(|harness| {
+    harness
+        .serve(|| AppServer::spawn_tcp(|listener, shutdown| async move {
+            axum::serve(listener, my_app::router())
+                .with_graceful_shutdown(shutdown)
+                .await
+        }))
         .fixture("api_token", "test-secret".to_string())
         .run()
-        .await;
-
-    server.shutdown().await;
-    Ok::<_, TestFailure>(code)
 });
 ```
 
@@ -244,7 +237,7 @@ own. That changes what tests share:
   listed as ignored; `--run-ignored all` runs it.
 - A `[[test.webServer]]` would be started once per test. Start the server
   outside the run (a nextest setup script) with `reuseExistingServer`, or
-  in the harness on a port of its own.
+  use `harness.serve`, where every process gets a port of its own.
 - Reporters that write one file, and `--last-failed`, cover one process.
   Use nextest's own JUnit output.
 

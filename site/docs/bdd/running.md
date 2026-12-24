@@ -102,6 +102,22 @@ ferridriver-bdd  = "0.9"
 ferridriver-test = "0.9"
 ```
 
+Pass a closure to serve the app under test in process, as [`ferridriver_test::main!`](/test-runner/rust#harness) does. Relative URLs in steps resolve against it:
+
+```rust title="tests/bdd.rs"
+use ferridriver_test::AppServer;
+
+ferridriver_bdd::bdd_main!(|harness| {
+    harness
+        .serve(|| AppServer::spawn_tcp(|listener, shutdown| async move {
+            axum::serve(listener, my_app::router())
+                .with_graceful_shutdown(shutdown)
+                .await
+        }))
+        .run()
+});
+```
+
 Leave `harness = false` out and `cargo test` fails with one test, `harness_is_not_disabled`, that says so.
 
 ```bash title="terminal"

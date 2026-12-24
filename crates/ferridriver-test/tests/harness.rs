@@ -72,6 +72,22 @@ mod suite {
     std::fs::remove_file(marker)?;
     Ok(())
   }
+
+  pub(crate) async fn serve(mode: String) -> ferridriver_test::Result<AppServer> {
+    if mode == "unavailable" {
+      return Err(TestFailure::msg("no database"));
+    }
+    std::fs::write("started", "")?;
+    AppServer::spawn_tcp(|_listener, shutdown| async move {
+      match mode.as_str() {
+        "dying" => return Err(std::io::Error::other("database is gone")),
+        "panicking" => panic!("no routes"),
+        _ => shutdown.await,
+      }
+      std::fs::write("stopped", "")
+    })
+    .await
+  }
 }
 
 #[cfg(test)]
@@ -166,6 +182,38 @@ mod checks {
     }
   }
 
+  fn an_app_server_runs_only_around_tests(cwd: &Path) {
+    let serving = |args: &[&str]| {
+      harness(cwd, args)
+        .env(AS_HARNESS, "serving")
+        .output()
+        .expect("start the harness")
+    };
+    let output = serving(&["--list", "--format", "terse"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(!cwd.join("started").exists(), "a listing serves nothing");
+
+    let output = serving(&["--exact", "suite::plain"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(cwd.join("started").exists() && cwd.join("stopped").exists());
+  }
+
+  fn an_app_server_that_stops_or_never_starts_fails_the_run(cwd: &Path) {
+    for (mode, reason) in [
+      ("dying", "stopped before the run did: database is gone"),
+      ("panicking", "stopped before the run did: it panicked: no routes"),
+      ("unavailable", "app server start failed: no database"),
+    ] {
+      let output = harness(cwd, &["--exact", "suite::plain"])
+        .env(AS_HARNESS, mode)
+        .output()
+        .expect("start the harness");
+      let text = format!("{}{}", stdout(&output), String::from_utf8_lossy(&output.stderr));
+      assert!(!output.status.success(), "{mode}: {text}");
+      assert!(text.contains(reason), "{mode}: {text}");
+    }
+  }
+
   type Check = fn(&Path);
 
   pub(crate) fn run_all() -> ExitCode {
@@ -176,11 +224,13 @@ mod checks {
       }
       return ExitCode::SUCCESS;
     }
-    let checks: [(&str, Check); 4] = [
+    let checks: [(&str, Check); 6] = [
       ("listing", the_listing_names_what_a_process_can_run_alone),
       ("conditional skip", a_conditional_skip_is_ignored_on_its_browser_alone),
       ("run alone", every_listed_name_runs_alone),
       ("locks", a_named_lock_holds_across_processes),
+      ("served", an_app_server_runs_only_around_tests),
+      ("server failure", an_app_server_that_stops_or_never_starts_fails_the_run),
     ];
     for (name, check) in checks {
       println!("check: {name}");
@@ -192,8 +242,9 @@ mod checks {
 }
 
 fn main() -> ExitCode {
-  if std::env::var_os(AS_HARNESS).is_some() {
-    return ferridriver_test::run_harness();
+  match std::env::var(AS_HARNESS) {
+    Ok(mode) if mode == "1" => ferridriver_test::run_harness(),
+    Ok(mode) => ferridriver_test::run_harness_with(|harness| harness.serve(|| suite::serve(mode)).run()),
+    Err(_) => checks::run_all(),
   }
-  checks::run_all()
 }

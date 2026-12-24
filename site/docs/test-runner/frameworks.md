@@ -43,7 +43,7 @@ Two patterns cover almost every Axum codebase: a **shared global server** for fa
 
 ### Shared global server with `Harness`
 
-Start one in-process Axum server in `ferridriver_test::main!(|harness| ...)`, wire its ephemeral address as the default `base_url`, and seed shared state into the global fixture pool:
+Serve one in-process Axum server in `ferridriver_test::main!(|harness| ...)`, whose ephemeral address becomes the default `base_url`, and seed shared state into the global fixture pool:
 
 ```rust title="tests/e2e.rs"
 use ferridriver_test::prelude::*;
@@ -82,25 +82,17 @@ async fn creates_todo_through_ui_and_api(
     Ok(())
 }
 
-ferridriver_test::main!(|harness| async move {
+ferridriver_test::main!(|harness| {
     let state = AppState::in_memory();
     let app = router(state.clone());
-
-    let server = AppServer::spawn_tcp(|listener, shutdown| async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown)
-            .await
-    })
-    .await?;
-
-    let code = harness
-        .base_url(server.base_url())
+    harness
+        .serve(|| AppServer::spawn_tcp(|listener, shutdown| async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown)
+                .await
+        }))
         .fixture("state", state)
         .run()
-        .await;
-
-    server.shutdown().await;
-    Ok::<_, TestFailure>(code)
 });
 ```
 
@@ -316,8 +308,8 @@ async fn index() -> HttpResponse {
         .body("<h1>Actix Todo</h1><button id='ping'>Ping</button>")
 }
 
-ferridriver_test::main!(|harness| async move {
-    let server = AppServer::spawn_std_tcp(|listener, shutdown| async move {
+async fn serve() -> ferridriver_test::Result<AppServer> {
+    AppServer::spawn_std_tcp(|listener, shutdown| async move {
         let srv = HttpServer::new(|| App::new().route("/", web::get().to(index)))
             .workers(1)
             .listen(listener)?
@@ -331,12 +323,10 @@ ferridriver_test::main!(|harness| async move {
 
         srv.await
     })
-    .await?;
+    .await
+}
 
-    let code = harness.base_url(server.base_url()).run().await;
-    server.shutdown().await;
-    Ok::<_, TestFailure>(code)
-});
+ferridriver_test::main!(|harness| harness.serve(serve).run());
 ```
 
 `AppServer::spawn_std_tcp` binds `127.0.0.1:0` synchronously before spawning the server task, so `server.base_url()` is ready immediately with zero port conflicts across parallel runs.

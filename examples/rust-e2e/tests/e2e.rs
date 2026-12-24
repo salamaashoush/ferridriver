@@ -229,4 +229,4 @@ mod checkout_flow {
   }
 }
 
-ferridriver_test::main!();
+ferridriver_test::main!(|harness| harness.serve(axum_app::serve_shared).run());

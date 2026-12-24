@@ -591,12 +591,7 @@ where
   match std::panic::AssertUnwindSafe(scoped).catch_unwind().await {
     Ok(result) => Ok(result),
     Err(payload) => {
-      let message = payload
-        .downcast_ref::<&'static str>()
-        .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("panic with non-string payload")
-        .to_string();
+      let message = panic_message(payload.as_ref()).to_string();
       let stack = LAST_PANIC_STACK.with(|cell| cell.borrow_mut().take());
       Err((message, stack))
     },
@@ -665,6 +660,15 @@ pub(super) async fn capture_screenshot(
   .await
   .ok()
   .and_then(Result::ok)
+}
+
+/// The text a caught panic was raised with.
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+  payload
+    .downcast_ref::<&str>()
+    .copied()
+    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+    .unwrap_or("panic with non-string payload")
 }
 
 /// Evaluate an annotation condition string against the current environment.

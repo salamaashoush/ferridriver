@@ -24,6 +24,9 @@ use crate::exit;
 use crate::model::{TestFailure, TestHooks};
 use crate::runner::TestRunner;
 
+/// Starts one of the harness's app servers.
+pub(crate) type StartServer = Box<dyn FnOnce() -> BoxFuture<'static, std::result::Result<AppServer, String>> + Send>;
+
 type SharedShutdown = Shared<BoxFuture<'static, ()>>;
 
 /// Cloneable, awaitable graceful shutdown signal handed to [`AppServer`]
@@ -100,6 +103,8 @@ pub struct AppServer {
   base_url: String,
   trigger: Option<ShutdownTrigger>,
   action: tokio::sync::Mutex<Option<ShutdownAction>>,
+  /// Why the server stopped, once it has without being asked to.
+  failure: tokio::sync::watch::Receiver<Option<String>>,
 }
 
 impl AppServer {
@@ -124,20 +129,7 @@ impl AppServer {
     let addr = listener
       .local_addr()
       .map_err(|err| TestFailure::msg(format!("AppServer::spawn_tcp failed to read local_addr: {err}")))?;
-    let base_url = format!("http://{addr}");
-    let (trigger, signal) = ShutdownTrigger::pair();
-    let handle = tokio::spawn(async move {
-      if let Err(err) = serve(listener, signal).await {
-        tracing::debug!(target: "ferridriver::app", "AppServer task exited with error: {err}");
-      }
-    });
-    tokio::task::yield_now().await;
-    Ok(Self {
-      addr,
-      base_url,
-      trigger: Some(trigger),
-      action: tokio::sync::Mutex::new(Some(ShutdownAction::Task(handle))),
-    })
+    Ok(Self::spawn(addr, |shutdown| serve(listener, shutdown)).await)
   }
 
   /// Bind a `std::net::TcpListener` on `127.0.0.1:0` and spawn `serve` on the
@@ -160,20 +152,59 @@ impl AppServer {
     let addr = listener
       .local_addr()
       .map_err(|err| TestFailure::msg(format!("AppServer::spawn_std_tcp failed to read local_addr: {err}")))?;
+    Ok(Self::spawn(addr, |shutdown| serve(listener, shutdown)).await)
+  }
+
+  async fn spawn<Fut, E>(addr: SocketAddr, serve: impl FnOnce(ShutdownSignal) -> Fut + Send + 'static) -> Self
+  where
+    Fut: Future<Output = std::result::Result<(), E>> + Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+  {
     let base_url = format!("http://{addr}");
     let (trigger, signal) = ShutdownTrigger::pair();
+    let (report, failure) = tokio::sync::watch::channel(None);
+    let url = base_url.clone();
     let handle = tokio::spawn(async move {
-      if let Err(err) = serve(listener, signal).await {
-        tracing::debug!(target: "ferridriver::app", "AppServer std task exited with error: {err}");
+      let stopping = signal.clone();
+      let served = std::panic::AssertUnwindSafe(async move { serve(signal).await })
+        .catch_unwind()
+        .await;
+      let why = match served {
+        Ok(Ok(())) => "it returned".to_string(),
+        Ok(Err(err)) => err.to_string(),
+        Err(payload) => format!("it panicked: {}", crate::worker::panic_message(payload.as_ref())),
+      };
+      if stopping.is_triggered() {
+        tracing::debug!(target: "ferridriver::app", "AppServer at {url} stopped: {why}");
+      } else {
+        report.send_replace(Some(format!(
+          "the app server at {url} stopped before the run did: {why}"
+        )));
       }
     });
     tokio::task::yield_now().await;
-    Ok(Self {
+    Self {
       addr,
       base_url,
       trigger: Some(trigger),
       action: tokio::sync::Mutex::new(Some(ShutdownAction::Task(handle))),
-    })
+      failure,
+    }
+  }
+
+  /// Why the server stopped, when it did so before [`Self::shutdown`]: its
+  /// error, a panic, or a plain return. Always `None` for
+  /// [`Self::from_addr`], whose server is not watched.
+  #[must_use]
+  pub fn failure(&self) -> Option<String> {
+    self.failure.borrow().clone()
+  }
+
+  /// Resolves with [`Self::failure`] when it happens, or with `None` once
+  /// it no longer can.
+  pub(crate) fn died(&self) -> impl Future<Output = Option<String>> + Send + 'static {
+    let mut failure = self.failure.clone();
+    async move { failure.wait_for(Option::is_some).await.ok().and_then(|why| why.clone()) }
   }
 
   /// Wrap an already-running server at `addr` with a custom async shutdown
@@ -185,6 +216,7 @@ impl AppServer {
       base_url: format!("http://{addr}"),
       trigger: None,
       action: tokio::sync::Mutex::new(Some(ShutdownAction::Custom(Box::new(shutdown)))),
+      failure: tokio::sync::watch::channel(None).1,
     }
   }
 
@@ -261,29 +293,26 @@ impl Drop for AppServer {
 
 /// Programmatic test harness builder for Rust E2E binaries.
 ///
-/// Allows starting an [`AppServer`], setting a default `base_url`, and seeding
+/// Allows serving an [`AppServer`], setting a default `base_url`, and seeding
 /// [`FixtureScope::Global`](crate::fixture::FixtureScope::Global) fixtures
 /// before discovering and running all `#[ferritest]` tests in the binary:
 ///
 /// ```ignore
-/// ferridriver_test::main!(|harness| async move {
-///     let server = AppServer::spawn_tcp(|listener, shutdown| async move {
-///         axum::serve(listener, my_router())
-///             .with_graceful_shutdown(shutdown)
-///             .await
-///     }).await?;
-///     let code = harness
-///         .base_url(server.base_url())
+/// ferridriver_test::main!(|harness| {
+///     harness
+///         .serve(|| AppServer::spawn_tcp(|listener, shutdown| async move {
+///             axum::serve(listener, my_router())
+///                 .with_graceful_shutdown(shutdown)
+///                 .await
+///         }))
 ///         .fixture("api_token", "secret-token".to_string())
 ///         .run()
-///         .await;
-///     server.shutdown().await;
-///     Ok::<_, TestFailure>(code)
 /// });
 /// ```
 pub struct Harness {
   base_url: Option<String>,
   seeded_fixtures: FxHashMap<String, Arc<dyn Any + Send + Sync>>,
+  servers: Vec<StartServer>,
   suite: Suite,
 }
 
@@ -300,6 +329,7 @@ pub struct HarnessRun {
   /// `--include-ignored`.
   pub include_ignored: bool,
   seeded_fixtures: FxHashMap<String, Arc<dyn Any + Send + Sync>>,
+  servers: Vec<StartServer>,
 }
 
 impl HarnessRun {
@@ -317,7 +347,13 @@ impl HarnessRun {
       ignored_only: false,
       include_ignored: false,
       seeded_fixtures: FxHashMap::default(),
+      servers: Vec::new(),
     }
+  }
+
+  /// Run without the harness's app servers, for a run that opens no page.
+  pub fn drop_servers(&mut self) {
+    self.servers.clear();
   }
 
   /// The runner for this run, with the suite's own global `hooks`.
@@ -325,6 +361,7 @@ impl HarnessRun {
   pub fn into_runner(self, hooks: TestHooks) -> TestRunner {
     let mut runner =
       TestRunner::with_hooks(self.config, hooks, self.overrides).with_global_fixtures(self.seeded_fixtures);
+    runner.set_app_servers(self.servers);
     runner.set_list_format(self.list_format);
     runner.set_ignored_filter(self.ignored_only, self.include_ignored);
     runner
@@ -342,12 +379,7 @@ async fn run_registered_tests(run: Box<HarnessRun>) -> i32 {
   // Spawned by `ferridriver test --ui`: stream the plan + reporter
   // events back to the CLI's UI server over its unix socket.
   if let Some(sock_path) = std::env::var_os(crate::ui_wire::UI_SOCK_ENV).filter(|v| !v.is_empty()) {
-    return Box::pin(crate::ui_wire::run_harness_ui(
-      sock_path.into(),
-      run.config,
-      run.overrides,
-    ))
-    .await;
+    return Box::pin(crate::ui_wire::run_harness_ui(sock_path.into(), run)).await;
   }
   let plan = crate::discovery::collect_rust_tests(&run.config);
   let mut runner = run.into_runner(TestHooks::default());
@@ -368,8 +400,30 @@ impl Harness {
     Self {
       base_url: None,
       seeded_fixtures: FxHashMap::default(),
+      servers: Vec::new(),
       suite: Box::new(suite),
     }
+  }
+
+  /// Serve an app for the run: `start` is called once there are tests to
+  /// run, never for `--list`, and its server is shut down after the last
+  /// one. The first server's URL becomes the run's base URL, unless
+  /// [`Self::base_url`] or `--base-url` names another.
+  ///
+  /// A server that fails to start fails the run before any test. One that
+  /// stops while tests run is reported as an error of the run, with the
+  /// error it stopped on.
+  #[must_use]
+  pub fn serve<F, Fut, E>(mut self, start: F) -> Self
+  where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = std::result::Result<AppServer, E>> + Send + 'static,
+    E: std::fmt::Display,
+  {
+    self.servers.push(Box::new(|| {
+      Box::pin(async move { start().await.map_err(|err| err.to_string()) })
+    }));
+    self
   }
 
   /// Set the default `base_url` for all tests in this run (CLI `--base-url`
@@ -439,11 +493,14 @@ impl Harness {
       },
     };
 
-    if let Some(url) = self.base_url
-      && overrides.base_url.is_none()
-    {
-      config.base_url = Some(url.clone());
-      crate::config::publish_run_base_url(&url);
+    if overrides.base_url.is_none() {
+      if let Some(url) = self.base_url {
+        crate::config::publish_run_base_url(&url);
+        config.base_url = Some(url);
+      } else if !self.servers.is_empty() {
+        // The served URL is known, and published, once the server is up.
+        config.base_url = None;
+      }
     }
 
     let run = Box::new(HarnessRun {
@@ -453,6 +510,7 @@ impl Harness {
       ignored_only: parsed.ignored_only,
       include_ignored: parsed.include_ignored,
       seeded_fixtures: self.seeded_fixtures,
+      servers: self.servers,
     });
     to_exit_code((self.suite)(run).await)
   }

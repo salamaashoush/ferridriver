@@ -132,7 +132,7 @@ impl ExecuteSummary {
 /// What a multi-project run holds around all of its projects.
 struct RunScope {
   pool: Arc<crate::fixture::FixturePool>,
-  shared_servers: Option<crate::server::WebServerManager>,
+  shared_servers: crate::run_servers::RunServers,
   project_servers: Option<crate::server::WebServerManager>,
 }
 
@@ -221,9 +221,13 @@ impl TestRunner {
     // project; starting/stopping the same servers per project would bind the
     // same ports concurrently. Start them once here and clear the per-project
     // copies so each project's `execute()` skips its web-server lifecycle.
-    let web_server_manager = match self.start_shared_web_servers(&bus).await {
-      Ok(manager) => manager,
-      Err(summary) => return summary,
+    let shared_servers = match self.start_servers(&bus, 0).await {
+      Ok(servers) => servers,
+      Err(summary) => {
+        let failed = crate::reporter::RunStatus::Failed;
+        Self::emit_run_finished(&bus, &summary, 0, std::time::Duration::ZERO, failed);
+        return summary;
+      },
     };
 
     let (planning, mut plans) = match self.plan_projects(&plan, &projects, &scheduled, &hooks) {
@@ -239,9 +243,7 @@ impl TestRunner {
     let scratch = self.enter_scratch(planning.merged.values());
     let total_tests = planning.total_tests;
     if total_tests == 0 && planning.matched_before_shard == 0 && !self.pass_with_no_tests() {
-      if let Some(mgr) = web_server_manager {
-        mgr.stop().await;
-      }
+      shared_servers.stop().await;
       return Self::no_tests_found_summary(&bus);
     }
 
@@ -261,7 +263,7 @@ impl TestRunner {
       .iter()
       .flat_map(|&idx| projects[idx].web_server.iter().cloned())
       .collect();
-    let scope = match self.set_up_run(&servers, web_server_manager, &bus).await {
+    let scope = match self.set_up_run(&servers, shared_servers, &bus).await {
       Ok(scope) => scope,
       Err(error) => {
         Self::report_setup_failure(error, &bus, reporting_enabled, total_tests, run_start);
@@ -282,27 +284,21 @@ impl TestRunner {
     ))
     .await;
 
-    if self.tear_down_run(scope, &bus).await {
+    let infrastructure_failed = self.tear_down_run(scope, &bus).await;
+    if infrastructure_failed {
       agg.exit_code = exit::worst(agg.exit_code, exit::INFRASTRUCTURE);
     }
 
     // ── Single aggregate RunFinished ──
     if reporting_enabled {
-      bus.emit(ReporterEvent::RunFinished {
-        total: total_tests,
-        passed: agg.passed,
-        failed: agg.failed,
-        skipped: agg.skipped,
-        flaky: agg.flaky,
-        duration: run_start.elapsed(),
-        status: if agg.failed > 0 {
-          crate::reporter::RunStatus::Failed
-        } else if self.run_stop.is_requested() {
-          crate::reporter::RunStatus::Interrupted
-        } else {
-          crate::reporter::RunStatus::Passed
-        },
-      });
+      let status = if agg.failed > 0 || infrastructure_failed {
+        crate::reporter::RunStatus::Failed
+      } else if self.run_stop.is_requested() {
+        crate::reporter::RunStatus::Interrupted
+      } else {
+        crate::reporter::RunStatus::Passed
+      };
+      Self::emit_run_finished(&bus, &agg, total_tests, run_start.elapsed(), status);
     }
 
     // Every project is finished with its scratch directory now.
@@ -313,6 +309,24 @@ impl TestRunner {
     }
     agg.total = total_tests;
     agg
+  }
+
+  fn emit_run_finished(
+    bus: &EventBus,
+    ran: &ExecuteSummary,
+    total: usize,
+    duration: std::time::Duration,
+    status: crate::reporter::RunStatus,
+  ) {
+    bus.emit(ReporterEvent::RunFinished {
+      total,
+      passed: ran.passed,
+      failed: ran.failed,
+      skipped: ran.skipped,
+      flaky: ran.flaky,
+      duration,
+      status,
+    });
   }
 
   fn emit_projects_started(
@@ -510,6 +524,7 @@ impl TestRunner {
     };
     let mut sub_runner = self.with_run_options(Arc::new(project_config), overrides);
     sub_runner.suppress_run_boundary = true;
+    sub_runner.set_app_servers(Vec::new());
     // Once per run, around every project.
     sub_runner.hooks = crate::model::TestHooks::default();
     sub_runner
@@ -521,7 +536,7 @@ impl TestRunner {
   async fn set_up_run(
     &self,
     project_servers: &[crate::config::WebServerConfig],
-    shared_servers: Option<crate::server::WebServerManager>,
+    shared_servers: crate::run_servers::RunServers,
     bus: &EventBus,
   ) -> Result<RunScope, crate::model::TestFailure> {
     let mut scope = RunScope {
@@ -543,63 +558,14 @@ impl TestRunner {
     Err(error)
   }
 
-  /// Undo [`Self::set_up_run`] in reverse. Returns whether a teardown hook failed.
+  /// Undo [`Self::set_up_run`] in reverse. Returns whether a teardown hook
+  /// failed or a server had died.
   async fn tear_down_run(&self, scope: RunScope, bus: &EventBus) -> bool {
     if let Some(servers) = scope.project_servers {
       servers.stop().await;
     }
     let failed = self.report_global_teardown(&scope.pool, bus).await;
-    if let Some(servers) = scope.shared_servers {
-      servers.stop().await;
-    }
-    failed
-  }
-
-  /// Start the run's web servers once for every project, publishing the
-  /// first one's URL as the base URL when none is configured.
-  ///
-  /// # Errors
-  ///
-  /// Returns the summary of a run that could not start: the failure is
-  /// reported on `bus` as a run error and an empty finished run.
-  async fn start_shared_web_servers(
-    &self,
-    bus: &EventBus,
-  ) -> Result<Option<crate::server::WebServerManager>, ExecuteSummary> {
-    if self.config.web_server.is_empty() {
-      return Ok(None);
-    }
-    match crate::server::WebServerManager::start(&self.config.web_server).await {
-      Ok(mgr) => {
-        if let Some(url) = mgr.first_url()
-          && self.config.base_url.is_none()
-        {
-          crate::config::publish_run_base_url(&url);
-          tracing::info!(target: "ferridriver::runner", "webServer base_url={url}");
-        }
-        Ok(Some(mgr))
-      },
-      Err(e) => {
-        tracing::error!(target: "ferridriver::runner", "webServer start failed: {e}");
-        bus.emit(ReporterEvent::RunError {
-          error: Box::new(crate::model::TestFailure::msg(format!("webServer start failed: {e}"))),
-          worker_info: None,
-        });
-        bus.emit(ReporterEvent::RunFinished {
-          total: 0,
-          passed: 0,
-          failed: 0,
-          skipped: 0,
-          flaky: 0,
-          duration: std::time::Duration::ZERO,
-          status: crate::reporter::RunStatus::Failed,
-        });
-        Err(ExecuteSummary {
-          exit_code: exit::INFRASTRUCTURE,
-          ..Default::default()
-        })
-      },
-    }
+    scope.shared_servers.stop().await || failed
   }
 
   /// Each scheduled project's merged config and filtered plan, built up

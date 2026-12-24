@@ -13,6 +13,7 @@ use crate::exit;
 use crate::fixture::{FixturePool, FixtureScope, builtin_fixtures, validate_dag_with_globals};
 use crate::model::{Hooks, TestHooks, TestPlan, TestStatus};
 use crate::reporter::{EventBus, EventBusBuilder, ReporterDriver, ReporterEvent, ReporterSet};
+use crate::run_servers::RunServers;
 use crate::shard;
 use crate::worker::{Worker, WorkerTestResult};
 
@@ -200,6 +201,8 @@ pub struct TestRunner {
   /// Programmatically seeded `FixtureScope::Global` fixture values (e.g.
   /// registered via [`crate::app::Harness::fixture`]).
   seeded_global_fixtures: Arc<FxHashMap<String, Arc<dyn std::any::Any + Send + Sync>>>,
+  /// The harness's app servers, until the run starts them.
+  app_servers: Arc<std::sync::Mutex<Vec<crate::app::StartServer>>>,
   /// Listing output format (`--list --format pretty|terse|json`).
   list_format: crate::config::ListFormat,
   /// Libtest `--ignored` / `--include-ignored` handling.
@@ -332,6 +335,7 @@ impl TestRunner {
       project_roster: None,
       timings: None,
       seeded_global_fixtures: Arc::new(FxHashMap::default()),
+      app_servers: Arc::default(),
       list_format,
       ignored_mode: IgnoredMode::Normal,
       heal_hook: None,
@@ -437,6 +441,10 @@ impl TestRunner {
   pub fn with_global_fixtures(mut self, fixtures: FxHashMap<String, Arc<dyn std::any::Any + Send + Sync>>) -> Self {
     self.seeded_global_fixtures = Arc::new(fixtures);
     self
+  }
+
+  pub(crate) fn set_app_servers(&mut self, servers: Vec<crate::app::StartServer>) {
+    self.app_servers = Arc::new(std::sync::Mutex::new(servers));
   }
 
   /// Configure the `--list` output format (including libtest `--format terse`).
@@ -576,6 +584,7 @@ impl TestRunner {
       project_roster: None,
       timings: self.timings.clone(),
       seeded_global_fixtures: Arc::clone(&self.seeded_global_fixtures),
+      app_servers: Arc::clone(&self.app_servers),
       list_format: self.list_format,
       ignored_mode: self.ignored_mode,
       heal_hook: self.heal_hook.clone(),
@@ -970,8 +979,8 @@ impl TestRunner {
 
     // ── Web server lifecycle ──
     // Follows Playwright's pattern: start servers, publish the base URL.
-    let web_server_manager = match self.start_web_servers(&event_bus, total_tests).await {
-      Ok(manager) => manager,
+    let servers = match self.start_servers(&event_bus, total_tests).await {
+      Ok(servers) => servers,
       Err(summary) => return summary,
     };
 
@@ -985,9 +994,7 @@ impl TestRunner {
 
     if let Err(e) = self.set_up_global_scope(&global_pool).await {
       self.tear_down_global_scope(&global_pool, &event_bus).await;
-      if let Some(mgr) = web_server_manager {
-        mgr.stop().await;
-      }
+      servers.stop().await;
       Self::report_setup_failure(
         e.context("global setup failed"),
         &event_bus,
@@ -1003,9 +1010,7 @@ impl TestRunner {
         Ok(workers) => workers,
         Err(summary) => {
           let _ = global_pool.teardown_all().await;
-          if let Some(mgr) = web_server_manager {
-            mgr.stop().await;
-          }
+          servers.stop().await;
           return summary;
         },
       };
@@ -1016,17 +1021,14 @@ impl TestRunner {
     let counts = RunCounts::of(&workers.attempt_history);
     self.drop_passing_output(&workers.attempt_history);
 
-    // ── Web server teardown ──
-    if let Some(mgr) = web_server_manager {
-      mgr.stop().await;
-    }
+    let server_died = servers.stop().await;
 
     // The loose trace files were only interesting while their tests were
     // running; the ones worth keeping are zipped into each test's own
     // output directory by now.
     drop(scratch);
 
-    let infrastructure_failed = workers.infrastructure_failed || global_cleanup_failed;
+    let infrastructure_failed = workers.infrastructure_failed || global_cleanup_failed || server_died;
     if emit_boundary {
       event_bus.emit(ReporterEvent::RunFinished {
         total: total_tests,
@@ -1245,47 +1247,40 @@ impl TestRunner {
     Ok(())
   }
 
-  /// Start the configured web servers, publishing the first one's URL as
-  /// the base URL when none is configured.
+  /// Start the configured web servers and the harness's app servers,
+  /// publishing the first one's URL as the base URL when none is configured.
   ///
   /// # Errors
   ///
   /// Returns the summary of a run whose servers did not come up; the
-  /// failure is reported on `event_bus`.
-  async fn start_web_servers(
-    &self,
-    event_bus: &EventBus,
-    total_tests: usize,
-  ) -> Result<Option<crate::server::WebServerManager>, ExecuteSummary> {
-    if self.config.web_server.is_empty() {
-      return Ok(None);
-    }
-    match crate::server::WebServerManager::start(&self.config.web_server).await {
-      Ok(mgr) => {
-        if let Some(url) = mgr.first_url()
-          && self.config.base_url.is_none()
-        {
-          crate::config::publish_run_base_url(&url);
-          tracing::info!(target: "ferridriver::runner", "webServer base_url={url}");
-        }
-        Ok(Some(mgr))
-      },
-      Err(e) => {
-        tracing::error!(target: "ferridriver::runner", "webServer start failed: {e}");
-        // Before the run boundary: only the error itself is known,
-        // and a report with no tests and this error beats a silent one.
+  /// failure is reported on `event_bus` and nothing is left running.
+  async fn start_servers(&self, event_bus: &EventBus, total_tests: usize) -> Result<RunServers, ExecuteSummary> {
+    let apps = std::mem::take(
+      &mut *self
+        .app_servers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    let servers = RunServers::start(&self.config.web_server, apps, event_bus)
+      .await
+      .map_err(|error| {
+        tracing::error!(target: "ferridriver::runner", "{error}");
         event_bus.emit(ReporterEvent::RunError {
-          error: Box::new(crate::model::TestFailure::msg(format!("webServer start failed: {e}"))),
+          error: Box::new(crate::model::TestFailure::msg(error)),
           worker_info: None,
         });
-        Err(ExecuteSummary {
+        ExecuteSummary {
           exit_code: exit::INFRASTRUCTURE,
-          total: total_tests,
-          failed: total_tests,
-          ..Default::default()
-        })
-      },
+          ..ExecuteSummary::none_ran(total_tests)
+        }
+      })?;
+    if let Some(url) = servers.base_url()
+      && self.config.base_url.is_none()
+    {
+      crate::config::publish_run_base_url(&url);
+      tracing::info!(target: "ferridriver::runner", "served base_url={url}");
     }
+    Ok(servers)
   }
 
   /// The run's `metadata`, with the shuffle seed and, per

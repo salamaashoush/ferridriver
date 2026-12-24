@@ -554,11 +554,7 @@ fn teardown_future(callback: TeardownFn, value: ArcValue) -> TeardownFuture {
       .catch_unwind()
       .await
       .unwrap_or_else(|payload| {
-        let message = payload
-          .downcast_ref::<String>()
-          .map(String::as_str)
-          .or_else(|| payload.downcast_ref::<&str>().copied())
-          .unwrap_or("non-string panic");
+        let message = crate::worker::panic_message(payload.as_ref());
         Err(ferridriver::FerriError::backend(format!(
           "fixture teardown panicked: {message}"
         )))

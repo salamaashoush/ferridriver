@@ -26,7 +26,6 @@ use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use crate::config::{CliOverrides, TestConfig};
 use crate::model::{AttachmentBody, TestAnnotation, TestFailure, TestId, TestOutcome, TestPlan, TestStep};
 use crate::reporter::{Reporter, ReporterEvent};
 use crate::snapshot_record::SnapshotComparison;
@@ -764,14 +763,15 @@ fn binary_key() -> String {
 /// exit (list cycle) or run with the socket reporter attached. Traces
 /// are forced on, mirroring `TestRunner::run_ui`, so every finished
 /// test carries a trace attachment for the embedded viewer.
-pub async fn run_harness_ui(sock_path: PathBuf, mut config: TestConfig, overrides: CliOverrides) -> i32 {
+pub async fn run_harness_ui(sock_path: PathBuf, mut run: Box<crate::app::HarnessRun>) -> i32 {
+  let config = &mut run.config;
   if let Some(dir) = std::env::var_os(UI_ARTIFACTS_ENV).filter(|v| !v.is_empty()) {
     config.output_dir = PathBuf::from(dir);
   }
   if config.trace == crate::config::TraceMode::Off {
     config.trace = crate::config::TraceMode::On;
   }
-  let plan = crate::discovery::collect_rust_tests(&config);
+  let plan = crate::discovery::collect_rust_tests(config);
 
   let sock = match UiSock::connect(&sock_path) {
     Ok(sock) => Arc::new(sock),
@@ -780,12 +780,12 @@ pub async fn run_harness_ui(sock_path: PathBuf, mut config: TestConfig, override
         "ferritest: UI server socket {} unreachable ({e}); running without UI streaming",
         sock_path.display()
       );
-      let mut runner = crate::runner::TestRunner::new(config, overrides);
+      let mut runner = run.into_runner(crate::model::TestHooks::default());
       return Box::pin(runner.run(plan)).await;
     },
   };
   sock.send(&hello_message(&plan));
-  if overrides.list_only {
+  if run.overrides.list_only {
     return 0;
   }
 
@@ -796,8 +796,8 @@ pub async fn run_harness_ui(sock_path: PathBuf, mut config: TestConfig, override
       None
     },
   };
-  let artifacts_root = config.output_dir.clone();
-  let mut runner = crate::runner::TestRunner::new(config, overrides);
+  let artifacts_root = run.config.output_dir.clone();
+  let mut runner = run.into_runner(crate::model::TestHooks::default());
   runner.add_reporter(Box::new(UiSockReporter {
     sock,
     artifacts_root,

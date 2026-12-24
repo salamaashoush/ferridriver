@@ -48,22 +48,15 @@ Or boot an in-process Rust web app (Axum, Actix-web, Hyper, Loco, etc.) before
 running tests with `Harness` and `AppServer`:
 
 ```rust
-ferridriver_test::main!(|harness| async move {
-    let server = AppServer::spawn_tcp(|listener, shutdown| async move {
-        axum::serve(listener, my_app::router())
-            .with_graceful_shutdown(shutdown)
-            .await
-    })
-    .await?;
-
-    let code = harness
-        .base_url(server.base_url())
+ferridriver_test::main!(|harness| {
+    harness
+        .serve(|| AppServer::spawn_tcp(|listener, shutdown| async move {
+            axum::serve(listener, my_app::router())
+                .with_graceful_shutdown(shutdown)
+                .await
+        }))
         .fixture("api_token", "secret-token".to_string())
         .run()
-        .await;
-
-    server.shutdown().await;
-    Ok::<_, TestFailure>(code)
 });
 ```
 

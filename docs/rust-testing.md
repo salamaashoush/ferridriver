@@ -43,8 +43,8 @@ ferridriver_test::main!();
 `main!()` expands to a `main` that reads `ferridriver.toml` (auto-discovered
 walking up from the working directory), applies CLI flags, discovers every
 `#[ferritest]` in the binary, and runs them through the parallel worker pool.
-`main!(|harness| async move { ... })` lets you start an in-process
-`AppServer`, set `base_url`, and seed global fixtures before running tests.
+`main!(|harness| ...)` lets you serve an in-process `AppServer`, set
+`base_url`, and seed global fixtures before running tests.
 A complete runnable example — including a full-stack in-process Axum SSR + JSON
 API Todo app — lives at `examples/rust-e2e`.
 
@@ -86,7 +86,7 @@ own. That changes what tests share:
   listed as ignored; `--run-ignored all` runs it.
 - A `[[test.webServer]]` would be started once per test. Start the server
   outside the run (a nextest setup script) with `reuseExistingServer`, or
-  in the harness on a port of its own.
+  use `harness.serve`, where every process gets a port of its own.
 - Reporters that write one file, and `--last-failed`, cover one process.
   Use nextest's own JUnit output.
 
@@ -449,27 +449,25 @@ if total == 0 {
 A server written in Rust can run directly inside the test process via
 `AppServer::spawn_tcp` (Axum, Hyper, Loco, Warp, Poem) or
 `AppServer::spawn_std_tcp` (Actix-web). Start it once globally in
-`main!(|harness| ...)` or per-test inside a `#[fixture]`:
+`main!(|harness| ...)` or per-test inside a `#[fixture]`. `harness.serve`
+starts it only when there are tests to run (not for `--list`), makes its URL
+the run's base URL, and stops it afterwards; a server that exits while tests
+run is reported as an error of the run. `bdd_main!(|harness| ...)` takes the
+same harness:
 
 ```rust
 // Shared global server with Harness:
-ferridriver_test::main!(|harness| async move {
+ferridriver_test::main!(|harness| {
     let state = my_app::AppState::in_memory();
     let app = my_app::router(state.clone());
-    let server = AppServer::spawn_tcp(|listener, shutdown| async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown)
-            .await
-    })
-    .await?;
-
-    let code = harness
-        .base_url(server.base_url())
+    harness
+        .serve(|| AppServer::spawn_tcp(|listener, shutdown| async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown)
+                .await
+        }))
         .fixture("state", state)
         .run()
-        .await;
-    server.shutdown().await;
-    Ok::<_, TestFailure>(code)
 });
 ```
 

@@ -56,6 +56,7 @@ pub mod mocks;
 pub mod model;
 pub mod reporter;
 pub mod retries;
+mod run_servers;
 pub mod runner;
 pub(crate) mod scratch;
 pub mod server;
@@ -257,9 +258,9 @@ impl<E: std::fmt::Display> IntoExitCode for std::result::Result<std::process::Ex
 /// applies CLI args (`-- --headed --backend webkit --workers 1`),
 /// and runs all registered tests through the parallel runner.
 ///
-/// Optionally accepts an async setup closure receiving a [`Harness`] builder
-/// so the binary can start an in-process [`AppServer`] and seed global
-/// fixtures before running tests:
+/// Optionally accepts a setup closure receiving a [`Harness`] builder so the
+/// binary can serve an in-process [`AppServer`] and seed global fixtures
+/// before running tests:
 ///
 /// ```ignore
 /// use ferridriver_test::prelude::*;
@@ -271,13 +272,8 @@ impl<E: std::fmt::Display> IntoExitCode for std::result::Result<std::process::Ex
 ///
 /// ferridriver_test::main!();
 ///
-/// // Or with a custom Harness setup closure:
-/// ferridriver_test::main!(|harness| async move {
-///     let server = AppServer::spawn_tcp(serve_app).await?;
-///     let code = harness.base_url(server.base_url()).run().await;
-///     server.shutdown().await;
-///     Ok::<_, TestFailure>(code)
-/// });
+/// // Or with a Harness that serves the app for the run:
+/// ferridriver_test::main!(|harness| harness.serve(|| AppServer::spawn_tcp(serve_app)).run());
 /// ```
 #[macro_export]
 macro_rules! main {

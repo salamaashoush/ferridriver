@@ -112,6 +112,9 @@ macro_rules! step_err {
 /// async fn my_step(world: &mut BrowserWorld) { /* ... */ }
 ///
 /// ferridriver_bdd::bdd_main!();
+///
+/// // Or with the same harness `ferridriver_test::main!` hands out:
+/// ferridriver_bdd::bdd_main!(|harness| harness.serve(start_my_app).run());
 /// ```
 ///
 /// Run with:
@@ -131,6 +134,12 @@ macro_rules! bdd_main {
       $crate::run_bdd_harness()
     }
   };
+  ($setup:expr) => {
+    $crate::__ferridriver_test::__default_harness_guard!("ferridriver_bdd::bdd_main!");
+    fn main() -> ::std::process::ExitCode {
+      $crate::run_bdd_harness_with($setup)
+    }
+  };
 }
 
 /// Entry point called by `bdd_main!()`.
@@ -140,7 +149,18 @@ macro_rules! bdd_main {
 /// retries, sharding, and reporter support. Returns the run's exit status
 /// for `main` to hand back to the process.
 pub fn run_bdd_harness() -> std::process::ExitCode {
-  ferridriver_test::run_harness_on(Harness::for_suite(|run| Box::pin(run_bdd(run))), Harness::run)
+  run_bdd_harness_with(Harness::run)
+}
+
+/// Entry point called by `bdd_main!(|harness| ...)`: `setup` with a harness
+/// that runs the feature files.
+pub fn run_bdd_harness_with<F, Fut, R>(setup: F) -> std::process::ExitCode
+where
+  F: FnOnce(Harness) -> Fut,
+  Fut: std::future::Future<Output = R>,
+  R: ferridriver_test::IntoExitCode,
+{
+  ferridriver_test::run_harness_on(Harness::for_suite(|run| Box::pin(run_bdd(run))), setup)
 }
 
 /// Run BDD scenarios against a pre-resolved `TestConfig` and `CliOverrides`.
@@ -165,6 +185,10 @@ async fn run_bdd(mut run: Box<HarnessRun>) -> i32 {
   if let Err(code) = apply_bdd_overrides(config, overrides) {
     return code;
   }
+  if config.dry_run {
+    run.drop_servers();
+  }
+  let HarnessRun { config, overrides, .. } = &mut *run;
 
   // JS step files take the QuickJS path; otherwise inventory-collected
   // Rust steps. `--steps` overrides `[test].steps`. Top-level

@@ -36,7 +36,7 @@ use artifacts::{
   snapshot_dir, stop_video, take_page_snapshot, video_file, wants_page_snapshot, with_teardown_failure,
   write_error_context,
 };
-pub(crate) use artifacts::{run_caught, test_artifact_dir_name, with_panic_capture};
+pub(crate) use artifacts::{panic_message, run_caught, test_artifact_dir_name, with_panic_capture};
 #[cfg(test)]
 use context_config::{EffectiveContextConfig, build_context_options, config_viewport};
 use context_config::{build_effective_context_config, build_suite_effective_context_config};

@@ -24,6 +24,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ferridriver_bdd::prelude::*;
+use ferridriver_test::AppServer;
 
 // ── Custom step definitions ──
 // These are auto-registered via inventory and available in all .feature files
@@ -151,4 +152,16 @@ async fn closure_throws_caught(_world: &mut BrowserWorld) {
 // ── Entry point ──
 // Uses the same TestRunner as E2E and component tests:
 // parallel workers, retry/flaky detection, reporters, sharding.
-ferridriver_bdd::bdd_main!();
+// The app is served in process for the scenarios that navigate by path.
+ferridriver_bdd::bdd_main!(|harness| harness.serve(serve_app).run());
+
+async fn serve_app() -> ferridriver_test::Result<AppServer> {
+  let app = axum::Router::new().route(
+    "/greeting",
+    axum::routing::get(|| async { axum::response::Html("<h1>Hello from the app</h1>") }),
+  );
+  AppServer::spawn_tcp(
+    |listener, shutdown| async move { axum::serve(listener, app).with_graceful_shutdown(shutdown).await },
+  )
+  .await
+}
