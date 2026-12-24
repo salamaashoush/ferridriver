@@ -50,9 +50,7 @@ test('steps is the number of moves', async ({ page }) => {
   expect(await log(page)).toEqual([50, 75, 100, 80, 60, 40, 20, 0]);
 });
 
-test('a click arrives in its steps', async ({ page, browserName }) => {
-  test.fixme(browserName === 'chromium', 'the moves are sent at once, and Chromium merges them');
-  test.fixme(browserName === 'webkit', 'the WebKit backend sends one move whatever the steps');
+test('a click arrives in its steps', async ({ page }) => {
   await page.setContent(`<body style="margin:0;height:500px">
     <button id=target style="position:absolute;left:200px;top:100px;width:100px;height:60px">x</button><script>
     window.log = [];
@@ -60,8 +58,7 @@ test('a click arrives in its steps', async ({ page, browserName }) => {
       addEventListener(type, e => log.push(type === 'mousemove' ? e.clientX : type));
   </script>`);
   for (const delay of [0, 20]) {
-    const options: object = { steps: 5, delay };
-    await page.locator('#target').click(options);
+    await page.locator('#target').click({ steps: 5, delay });
     expect(await log(page)).toEqual([50, 100, 150, 200, 250, 'mousedown', 'mouseup', 'click']);
     await page.evaluate(() => { (window as any).log = []; });
   }

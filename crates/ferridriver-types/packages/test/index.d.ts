@@ -1232,6 +1232,8 @@ export interface ClickOptions {
   modifiers?: Array<'Alt' | 'Control' | 'ControlOrMeta' | 'Meta' | 'Shift'>;
   force?: boolean;
   noWaitAfter?: boolean;
+  /** How many moves bring the pointer to the element. One by default. */
+  steps?: number;
   trial?: boolean;
   timeout?: number;
   signal?: AbortSignal;

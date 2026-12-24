@@ -140,11 +140,7 @@ impl CdpPage {
     }
 
     if !skip_move {
-      // Pipeline the interpolated moves: enqueue the burst in order and
-      // await all acks together (the browser runs a session's
-      // commands in order) — one round trip
-      // instead of one per step. No button is held here, so the drag
-      // manager never needs to intercept mid-burst.
+      // No button is held here, so the drag manager has nothing to intercept.
       // Without the prior position the path starts at the corner.
       self.move_from_corner(x, y, steps).await?;
     }
@@ -184,8 +180,6 @@ impl CdpPage {
         Err(_) => false,
       };
     if !skip_move {
-      // Pipelined like the click move burst: no button held, one round
-      // trip for the whole interpolation.
       self.move_from_corner(x, y, steps).await?;
     }
     if let Ok(mut guard) = self.last_cursor_pos.lock() {
@@ -194,21 +188,15 @@ impl CdpPage {
     Ok(())
   }
 
-  /// Move to `(x, y)` in `steps`, all in one batch.
+  /// Move to `(x, y)` in `steps`. One at a time: moves that arrive together
+  /// reach the page merged into the last.
   async fn move_from_corner(&self, x: f64, y: f64, steps: u32) -> Result<()> {
-    let moves: Vec<_> = (1..=steps)
-      .map(|step| {
-        let t = f64::from(step) / f64::from(steps);
-        if step == steps {
-          self.moved_to(x, y)
-        } else {
-          self.moved_to(x * t, y * t)
-        }
-      })
-      .collect();
-    futures::future::try_join_all(moves.iter().map(|moved| self.send_typed(moved)))
-      .await
-      .map(|_| ())
+    for step in 1..steps {
+      let part = f64::from(step) / f64::from(steps);
+      self.send_typed(&self.moved_to(x * part, y * part)).await?;
+    }
+    self.send_typed(&self.moved_to(x, y)).await?;
+    Ok(())
   }
 
   /// Dispatch a native tap at `(x, y)` via CDP `Input.dispatchTouchEvent`:

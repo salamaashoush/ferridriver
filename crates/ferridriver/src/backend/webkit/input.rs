@@ -87,6 +87,12 @@ async fn mouse_event(page: &WebKitPage, ev: MouseEvent) -> Result<()> {
   Ok(())
 }
 
+/// Move to `(x, y)` in `steps`, one at a time as a pointer moves. Without the
+/// prior position the path starts at the corner, as in the other browsers.
+async fn move_from_corner(page: &WebKitPage, x: f64, y: f64, steps: u32) -> Result<()> {
+  move_mouse_smooth(page, 0.0, 0.0, x, y, steps).await
+}
+
 /// # Errors
 ///
 /// Returns an error when an `Input.dispatchMouseEvent` command for the move, press or release
@@ -96,7 +102,7 @@ pub async fn click(page: &WebKitPage, x: f64, y: f64, args: &BackendClickArgs) -
   let btn = named(args.button);
   let bmask = button_mask(args.button);
   let count = args.click_count.max(1);
-  if args.delay_ms == 0 {
+  if args.delay_ms == 0 && args.steps <= 1 {
     // Pipeline move + all press/release pairs in a single FIFO batch.
     let mut events = Vec::with_capacity(1 + (count as usize) * 2);
     events.push(MouseEvent {
@@ -131,19 +137,7 @@ pub async fn click(page: &WebKitPage, x: f64, y: f64, args: &BackendClickArgs) -
     futures::future::try_join_all(events.into_iter().map(|ev| mouse_event(page, ev))).await?;
     return Ok(());
   }
-  mouse_event(
-    page,
-    MouseEvent {
-      ty: DispatchMouseType::Move,
-      button: DispatchMouseButton::None,
-      buttons: 0,
-      x,
-      y,
-      click_count: 0,
-      modifiers: mods,
-    },
-  )
-  .await?;
+  move_from_corner(page, x, y, args.steps).await?;
   for n in 1..=count {
     mouse_event(
       page,
@@ -185,21 +179,7 @@ pub async fn click(page: &WebKitPage, x: f64, y: f64, args: &BackendClickArgs) -
 ///
 /// Returns an error when the `Input.dispatchMouseEvent` command fails.
 pub async fn hover(page: &WebKitPage, x: f64, y: f64, args: &BackendHoverArgs) -> Result<()> {
-  let _ = args;
-  let (button, buttons) = pressed(page);
-  mouse_event(
-    page,
-    MouseEvent {
-      ty: DispatchMouseType::Move,
-      button,
-      buttons,
-      x,
-      y,
-      click_count: 0,
-      modifiers: held(page),
-    },
-  )
-  .await
+  move_from_corner(page, x, y, args.steps).await
 }
 
 /// Convert a CDP `modifiers` bitmask (alt=1, ctrl=2, meta=4, shift=8)
