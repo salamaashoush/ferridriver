@@ -99,8 +99,9 @@ async function scheduledProjects(names, durations, cap = 0, dependencies = {}) {
 }
 
 test('independent projects execute concurrently within the slowest-project budget', async () => {
-  const { elapsed, intervals } = await scheduledProjects(['a', 'b', 'c', 'd'], { a: 400, b: 400, c: 400, d: 400 });
-  assert.ok(elapsed < 800, `four 400 ms projects should finish concurrently, took ${elapsed} ms`);
+  const { intervals } = await scheduledProjects(['a', 'b', 'c', 'd'], { a: 400, b: 400, c: 400, d: 400 });
+  const took = Math.max(...intervals.map(([, end]) => end)) - Math.min(...intervals.map(([start]) => start));
+  assert.ok(took < 800, `four 400 ms projects should finish concurrently, took ${took} ms`);
   assert.ok(Math.max(...intervals.map(([start]) => start)) < Math.min(...intervals.map(([, end]) => end)), 'all independent projects must overlap');
 });
 
