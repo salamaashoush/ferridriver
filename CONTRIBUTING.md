@@ -17,7 +17,7 @@ Documentation lives in [`site/`](./site/) (rspress) and per-crate
 ## Prerequisites
 
 - Stable Rust (edition 2024), pinned in `rust-toolchain.toml`. MSRV
-  (`rust-version`) is 1.97.
+  (`rust-version`) is 1.98.
 - `just` — task runner. `cargo install just` or use your package manager.
 - Bun 1.0+ (only for the `ferridriver-node` NAPI binding and the
   documentation site).

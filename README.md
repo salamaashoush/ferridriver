@@ -5,7 +5,7 @@
 [![crates.io](https://img.shields.io/crates/v/ferridriver.svg?logo=rust&color=c97b4a)](https://crates.io/crates/ferridriver)
 [![docs.rs](https://img.shields.io/docsrs/ferridriver?logo=docs.rs&color=c97b4a)](https://docs.rs/ferridriver)
 [![npm](https://img.shields.io/npm/v/@ferridriver/node.svg?logo=npm&color=c97b4a)](https://www.npmjs.com/package/@ferridriver/node)
-[![MSRV](https://img.shields.io/badge/MSRV-1.97-c97b4a?logo=rust)](./rust-toolchain.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.98-c97b4a?logo=rust)](./rust-toolchain.toml)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-c97b4a.svg)](./README.md#license)
 
 Browser automation written in Rust with a Playwright-compatible API. Chromium,
@@ -665,7 +665,7 @@ bun test
 ## Requirements
 
 - Stable Rust (edition 2024). The toolchain is pinned in
-  `rust-toolchain.toml`; `rust-version` (MSRV) is 1.97.
+  `rust-toolchain.toml`; `rust-version` (MSRV) is 1.98.
 - Chrome or Chromium (`ferridriver install chromium`, or set
   `CHROMIUM_PATH` to use an existing install).
 - Playwright's Firefox for the `juggler` backend (`ferridriver install

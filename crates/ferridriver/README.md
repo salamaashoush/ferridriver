@@ -2,19 +2,23 @@
 
 [![crates.io](https://img.shields.io/crates/v/ferridriver.svg?logo=rust&color=c97b4a)](https://crates.io/crates/ferridriver)
 [![docs.rs](https://img.shields.io/docsrs/ferridriver?logo=docs.rs&color=c97b4a)](https://docs.rs/ferridriver)
-[![MSRV](https://img.shields.io/badge/MSRV-1.91-c97b4a?logo=rust)](https://github.com/salamaashoush/ferridriver/blob/main/rust-toolchain.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.98-c97b4a?logo=rust)](https://github.com/salamaashoush/ferridriver/blob/main/rust-toolchain.toml)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-c97b4a.svg)](https://github.com/salamaashoush/ferridriver)
 
-Browser automation written in Rust with a Playwright-compatible API. Four
-backends behind one surface — `Browser`, `BrowserContext`, `Page`, `Frame`,
-`Locator`, `ElementHandle` — selected per launch.
+Browser automation written in Rust with a Playwright-compatible API. Six
+backends behind one surface (`Browser`, `BrowserContext`, `Page`, `Frame`,
+`Locator`, `ElementHandle`), selected per launch.
 
-| Backend kind         | Browser            | Transport |
-|----------------------|--------------------|-----------|
-| `BackendKind::CdpPipe` (default) | Chromium / Chrome | CDP over Unix pipes (fd 3/4) |
-| `BackendKind::CdpRaw`            | Chromium / Chrome | CDP over WebSocket |
-| `BackendKind::WebKit`            | Playwright WebKit | Playwright Inspector protocol over `pw_run.sh` |
-| `BackendKind::Bidi`              | Firefox           | WebDriver BiDi over WebSocket |
+| Backend kind | Browser | Transport | Cargo feature |
+|---|---|---|---|
+| `BackendKind::CdpPipe` (default) | Chromium, Chrome | CDP over pipes | always built |
+| `BackendKind::CdpWs` | Chromium, Chrome | CDP over WebSocket | always built |
+| `BackendKind::Juggler` | Playwright's Firefox build | Juggler over pipes | `firefox` |
+| `BackendKind::WebKit` | Playwright's WebKit build | WebKit Inspector protocol over pipes | `webkit` |
+| `BackendKind::Bidi` | stock Firefox, Ladybird | WebDriver BiDi over WebSocket | `webdriver` |
+| `BackendKind::WebDriver` | Safari, any W3C driver | WebDriver over HTTP | `webdriver` |
+
+The feature `all-browsers` turns all of them on.
 
 This crate is the Rust core. For the test runner, BDD framework, MCP
 server, CLI binary, or Node binding, depend on `ferridriver-test`,
@@ -97,15 +101,14 @@ per-query JS eval.
 
 ## Feature parity by backend
 
-All four backends speak the same `Browser` / `Page` / `Locator` surface.
+All six backends speak the same `Browser` / `Page` / `Locator` surface.
 Genuinely-unsupported operations return `FerriError::Unsupported` rather
 than placeholder values. Today's gaps:
 
-- HAR recording: BiDi returns `Unsupported`.
-- Download interception: BiDi returns `Unsupported`.
-- CDP-only tracing: WebKit and BiDi.
-
-For everything else, the same test runs on every backend without change.
+- Performance tracing, metrics, coverage and PDF: Chromium alone.
+- `omit_background` of a screenshot: not in Firefox.
+- `Download::cancel`: not over BiDi.
+- Safari over WebDriver has what that protocol offers, which is less.
 
 ## License
 
