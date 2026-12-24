@@ -37,15 +37,22 @@ map.
 ## Public API (programmatic use)
 
 ```rust
-use ferridriver_script::{bundle::bundle_and_compile, engine::ScriptEngine};
+use std::path::{Path, PathBuf};
 
-// One-shot bundle + compile to bytecode.
-let bundle = bundle_and_compile(&entry_paths, &cwd).await?;
+use ferridriver_script::{
+    RunContext, RunOptions, ScriptEngineConfig, ScriptError, ScriptResult, Session, bundle_and_compile, eval_bundle,
+};
 
-// Load into a per-session VM and run a script.
-let mut engine = ScriptEngine::new(config).await?;
-engine.eval_bundle(&bundle).await?;
-let result = engine.run("await page.title()").await?;
+async fn run(entries: &[PathBuf], cwd: &Path, context: &RunContext) -> Result<ScriptResult, ScriptError> {
+    // Bundle and compile to bytecode once.
+    let bundle = bundle_and_compile(entries, cwd).await?;
+
+    // Load it into a persistent VM and run a script there.
+    let session = Session::create(ScriptEngineConfig::default(), context).await?;
+    eval_bundle(&session.vm_handle(), &bundle).await?;
+    let run = session.execute("return await page.title()", &[], RunOptions::default(), context).await;
+    Ok(run.result)
+}
 ```
 
 ## Sandbox

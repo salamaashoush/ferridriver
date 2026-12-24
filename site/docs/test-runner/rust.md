@@ -48,7 +48,7 @@ mod login;
 ferridriver_test::main!(|harness| {
     harness
         .serve(|| AppServer::spawn_tcp(|listener, shutdown| async move {
-            axum::serve(listener, my_app::router())
+            axum::serve(listener, my_app::router(my_app::AppState::default()))
                 .with_graceful_shutdown(shutdown)
                 .await
         }))
@@ -144,9 +144,9 @@ async fn panics_on_invalid_state() {
 Every option-taking operation is a deferred action: await it directly for defaults, or chain option setters first — no `None` arguments, no option structs at call sites. Timeouts accept untyped millisecond literals (`2_000`) or a `Duration`:
 
 ```rust
-page.goto(url).wait_until(LoadState::NetworkIdle).timeout(10_000).await?;
+page.goto("/orders").wait_until(LoadState::NetworkIdle).timeout(10_000).await?;
 page.get_by_role("button").name("Save").click().await?;
-locator.click().button(MouseButton::Right).position((8.0, 8.0)).await?;
+locator.click().button(MouseButton::Right).position((8, 8)).await?;
 page.wait_for_url("**/dashboard").timeout(5_000).await?;
 let png = page.screenshot().full_page(true).await?;
 
@@ -155,9 +155,11 @@ let count: u32 = page.evaluate("() => document.images.length").await?;
 let ok: bool = page.evaluate("sel => !!document.querySelector(sel)").arg("#app").await?;
 page.evaluate::<()>("() => window.scrollTo(0, 0)").await?;
 
-// Network mocking with ergonomic JSON responses.
-page.route("**/api/status", |route| {
-    let _ = route.fulfill_json(&json!({ "ok": true }));
+// A route answers with what it calls on the request, or from an async closure.
+page.route("**/api/status", |route| route.fulfill().json(&json!({ "ok": true }))).await?;
+page.route("**/api/slow", |route| async move {
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    route.abort().reason(AbortReason::TimedOut).await
 })
 .await?;
 

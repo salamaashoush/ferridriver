@@ -60,7 +60,7 @@ The lower-level crates powering the workspace are also published for embedders a
 For standalone Rust browser automation binaries or libraries using `ferridriver` directly:
 
 - **Entry points & handles:** `chromium`, `firefox`, `webkit`, `BrowserType`, `Browser`, `BrowserContext`, `Page`, `Frame`, `Locator`
-- **HTTP & routing:** `HttpClient`, `HttpResponse`, `Route`, `FulfillResponse`, `ContinueOverrides`, `UrlMatcher`
+- **HTTP & routing:** `HttpClient`, `HttpResponse`, `Route`, `AbortReason`, `UrlMatcher`
 - **Common options & errors:** `FerriError`, `Result`, `FilePayload`, `LoadState`, `MediaOverride`, `MouseButton`, `SelectOptionValue`, `StorageStateInput`, `ViewportOption`
 
 ```rust title="src/main.rs"
@@ -83,7 +83,7 @@ For `#[ferritest]` E2E test suites:
 - **Macros:** `#[ferritest]`, `#[ferritest_each]`, `#[ferritest_suite]`, `#[fixture]`, `#[before_each]`, `#[after_each]`, `#[before_all]`, `#[after_all]`
 - **Harness & fixtures:** `AppServer`, `Harness`, `ShutdownSignal`, `TestContext`, `Fixture`, `FixturePool`, `Context`, `TestFailure`, `TestInfo`, `step`
 - **Assertions:** `expect`, `expect_configured`, `expect_poll`, `expect_value`, `to_pass`, `LocatorSnapshotMatchers`, `PageSnapshotMatchers`, `ScreenshotMatcherOptions`, `CheckedOptions`, `HaveCssOptions`, `InViewportOptions`, `TextMatchOptions`
-- **Browser types & helpers:** `Browser`, `BrowserContext`, `Page`, `Frame`, `FrameLocator`, `Locator`, `Route`, `FulfillResponse`, `UrlMatcher`, `HttpClient`, `HttpResponse`, `FerriError`, `Arc`, `Duration`, `serde_json::json`, plus option types (`FilePayload`, `LoadState`, `MediaOverride`, `Modifier`, `MouseButton`, `Role`, `ScreenshotFormat`, `SelectOptionValue`, `StorageStateInput`, `StringOrRegex`, `ViewportConfig`, `ViewportOption`, `WaitState`)
+- **Browser types & helpers:** `Browser`, `BrowserContext`, `Page`, `Frame`, `FrameLocator`, `Locator`, `Route`, `AbortReason`, `UrlMatcher`, `HttpClient`, `HttpResponse`, `FerriError`, `Arc`, `Duration`, `serde_json::json`, plus option types (`FilePayload`, `LoadState`, `MediaOverride`, `Modifier`, `MouseButton`, `Role`, `ScreenshotFormat`, `SelectOptionValue`, `StorageStateInput`, `StringOrRegex`, `ViewportConfig`, `ViewportOption`, `WaitState`)
 
 ```rust title="tests/e2e.rs"
 use ferridriver_test::prelude::*;

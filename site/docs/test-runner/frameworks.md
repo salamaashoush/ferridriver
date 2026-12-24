@@ -37,6 +37,8 @@ ferridriver rust-test --test e2e --ui
 
 ---
 
+In the examples `my_app` is your crate: its router, its state and its models are yours to fill in. Those with sqlx, SeaORM, Loco or Actix-web need these crates in `[dev-dependencies]` too.
+
 ## Axum
 
 Two patterns cover almost every Axum codebase: a **shared global server** for fast read-mostly suites, and a **per-test isolated server** when every test needs a clean database.
@@ -100,7 +102,7 @@ ferridriver_test::main!(|harness| {
 
 When tests mutate database state in parallel, spawn a fresh server and in-memory SQLite (or per-test Postgres schema) inside a test-scoped `#[fixture]`. Override the built-in `base_url` fixture so `page.goto("/...")` and `request.get("/...")` automatically resolve against that test's server:
 
-```rust title="tests/isolated_e2e.rs"
+```rust partial title="tests/isolated_e2e.rs"
 use ferridriver_test::prelude::*;
 use sqlx::SqlitePool;
 
@@ -163,7 +165,7 @@ Modern batteries-included Rust web frameworks — such as **Ferro**, **Kit**, **
 
 With `ferridriver-test`, you test the full stack (migrations, middleware, CSRF tokens, session cookies, Inertia/SSR rendering, and SeaORM models) inside a single Rust binary:
 
-```rust title="tests/fullstack_e2e.rs"
+```rust partial title="tests/fullstack_e2e.rs"
 use ferridriver_test::prelude::*;
 use sea_orm::{Database, DatabaseConnection, EntityTrait};
 
@@ -226,7 +228,7 @@ During development, run `ferridriver mcp` alongside your dev server so coding ag
 
 Loco.rs apps boot cleanly in-process via `loco_rs::boot::create_app`. Bind its router with `AppServer::spawn_tcp` and expose Loco's `AppContext` as a fixture so tests can assert against SeaORM and Loco's stub mailer directly:
 
-```rust title="tests/loco_e2e.rs"
+```rust partial title="tests/loco_e2e.rs"
 use ferridriver_test::prelude::*;
 use loco_rs::{
     app::AppContext,
@@ -298,7 +300,7 @@ ferridriver_test::main!();
 
 Actix-web's `HttpServer::listen` takes a `std::net::TcpListener`. Use `AppServer::spawn_std_tcp` and forward the `ShutdownSignal` to Actix's `ServerHandle::stop(true)`:
 
-```rust title="tests/actix_e2e.rs"
+```rust partial title="tests/actix_e2e.rs"
 use actix_web::{App, HttpResponse, HttpServer, web};
 use ferridriver_test::prelude::*;
 

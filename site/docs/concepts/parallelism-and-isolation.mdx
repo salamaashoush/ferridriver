@@ -110,7 +110,7 @@ async fn isolated_session(
     expect(&resp).to_be_ok()?;
     page.goto("/").await?;
     test_info.attach("url", "text/plain", page.url()).await;
-    let _ = context;
+    assert_eq!(context.pages().len(), 1);
     Ok(())
 }
 ```

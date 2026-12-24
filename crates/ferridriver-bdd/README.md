@@ -200,20 +200,21 @@ NDJSON), `usage`, `rerun`, `progress`, `dot`.
 Bypass the CLI / macros and drive the executor directly when embedding:
 
 ```rust
-use ferridriver_bdd::{registry::StepRegistry, executor::ScenarioExecutor};
+use ferridriver_bdd::executor::{ScenarioExecutor, StepObserver};
+use ferridriver_bdd::scenario::{ScenarioExecution, ScenarioResult};
+use ferridriver_bdd::{registry::StepRegistry, world::BrowserWorld};
 use std::sync::Arc;
 use std::time::Duration;
 
-let registry = StepRegistry::build();
-let executor = ScenarioExecutor::new(
-    Arc::new(registry),
-    Duration::from_millis(5000),
-    /* strict */ false,
-    /* screenshot_on_failure */ true,
-);
-let result = executor
-    .run_scenario_observed(&mut world, &scenario, &observer)
-    .await;
+async fn run(world: &mut BrowserWorld, scenario: &ScenarioExecution, observer: &dyn StepObserver) -> ScenarioResult {
+    let executor = ScenarioExecutor::new(
+        Arc::new(StepRegistry::build()),
+        Duration::from_millis(5000),
+        /* strict */ false,
+        /* screenshot_on_failure */ true,
+    );
+    executor.run_scenario_observed(world, scenario, observer).await
+}
 ```
 
 `StepRegistry::register()` / `register_regex()` accept handler closures —

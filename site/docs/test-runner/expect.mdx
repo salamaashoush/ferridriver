@@ -94,15 +94,16 @@ Chain modifiers on any `Expect<T>` builder before calling a matcher:
 A matcher runs when awaited, so its options chain after it, as they do on `page.goto(...)`. `.timeout(...)` works on every retrying matcher and wins over the one on `expect(...)`:
 
 ```rust
+let title = page.get_by_role("heading");
 expect(&title).to_have_text("welcome").ignore_case(true).timeout(5_000).await?;
-expect(&toggle).to_be_checked().checked(false).await?;
-expect(&hero).to_be_in_viewport().ratio(0.5).await?;
+expect(page.get_by_role("switch")).to_be_checked().checked(false).await?;
+expect(page.locator("#hero")).to_be_in_viewport().ratio(0.5).await?;
 
 // A list expects one entry per element, in order.
 expect(page.get_by_role("listitem")).to_have_text(["alice", "bob"]).await?;
 
 // Anything serde can write is an expected JS property.
-expect(&widget).to_have_js_property("dataset", json!({ "state": "ready" })).await?;
+expect(page.locator("#widget")).to_have_js_property("dataset", json!({ "state": "ready" })).await?;
 ```
 
 ### Page (6)

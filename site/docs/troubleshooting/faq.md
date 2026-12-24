@@ -72,7 +72,7 @@ Or connect programmatically in Rust or TypeScript:
 use ferridriver::chromium;
 
 let browser = chromium()
-    .connect_over_cdp("http://127.0.0.1:9222", Default::default())
+    .connect_over_cdp("http://127.0.0.1:9222")
     .await?;
 ```
 

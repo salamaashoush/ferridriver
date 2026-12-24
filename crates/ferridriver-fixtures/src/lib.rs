@@ -20,6 +20,12 @@
 
 pub mod forward_proxy;
 
+/// The Rust blocks of the READMEs and the documentation (`build.rs`).
+#[cfg(doctest)]
+mod documentation {
+  include!(concat!(env!("OUT_DIR"), "/documentation.rs"));
+}
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

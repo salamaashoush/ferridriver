@@ -112,7 +112,7 @@ use ferridriver_test::AppServer;
 ferridriver_bdd::bdd_main!(|harness| {
     harness
         .serve(|| AppServer::spawn_tcp(|listener, shutdown| async move {
-            axum::serve(listener, my_app::router())
+            axum::serve(listener, my_app::router(my_app::AppState::default()))
                 .with_graceful_shutdown(shutdown)
                 .await
         }))

@@ -57,7 +57,7 @@ async fn creates_order(
 ) -> ferridriver_test::Result<()> {
     let resp = request.get("/api/users").await?;
     expect(&resp).to_have_status(200)?;
-    page.goto(&format!("/users/{}", users[0])).await?;
+    page.goto(format!("/users/{}", users[0])).await?;
     expect(page.locator("h1")).to_have_text(&users[0]).await?;
     Ok(())
 }
@@ -88,7 +88,7 @@ fn admin_user() -> AdminUser {
 #[fixture(scope = "global")]
 async fn api_server() -> ferridriver_test::Result<Fixture<AppServer>> {
     let server = AppServer::spawn_tcp(|listener, shutdown| async move {
-        axum::serve(listener, my_app::router())
+        axum::serve(listener, my_app::router(my_app::AppState::default()))
             .with_graceful_shutdown(shutdown)
             .await
     })
@@ -110,7 +110,7 @@ Wrap any fixture value in `Fixture::new(value)` to attach cleanup that runs auto
 ```rust title="tests/workspace_fixture.rs"
 #[fixture(scope = "test")]
 async fn temp_workspace() -> ferridriver_test::Result<Fixture<std::path::PathBuf>> {
-    let dir = std::env::temp_dir().join(format!("e2e-{}", uuid::Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("e2e-{}", std::process::id()));
     tokio::fs::create_dir_all(&dir).await?;
     Ok(Fixture::new(dir).on_teardown_result(|dir| async move {
         tokio::fs::remove_dir_all(dir.as_ref()).await

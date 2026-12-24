@@ -12,6 +12,15 @@ homepage.workspace = true
 [lints]
 workspace = true
 
+# What the documentation uses, whose Rust blocks are doc tests of this crate.
+[dev-dependencies]
+ferridriver-annotate = { workspace = true }
+ferridriver-audits = { workspace = true }
+ferridriver-expect = { workspace = true }
+ferridriver-mcp = { workspace = true }
+ferridriver-perf = { workspace = true }
+regex = { workspace = true }
+
 [dependencies]
 dirs = { workspace = true }
 anyhow = { workspace = true }

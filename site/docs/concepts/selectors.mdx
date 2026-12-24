@@ -19,10 +19,10 @@ Any selector string without a recognized engine prefix is treated as CSS:
 <Tab label="Rust">
 
 ```rust title="css_selectors.rs"
-page.locator("#email")
-page.locator(".btn.primary")
-page.locator("button[type=submit]")
-page.locator("form > input:first-child")
+page.locator("#email").fill("ada@example.com").await?;
+page.locator(".btn.primary").click().await?;
+page.locator("button[type=submit]").click().await?;
+page.locator("form > input:first-child").focus().await?;
 ```
 
 </Tab>
@@ -69,14 +69,14 @@ The `>>` combinator narrows scope: each part's matching nodes become the roots f
 <Tab label="Rust">
 
 ```rust title="chaining.rs"
-// Buttons named "Delete" inside a table row
-page.locator("css=tr.row >> role=button[name=Delete]")
+// The button named "Delete" inside a table row
+page.locator("css=tr.row >> role=button[name=Delete]").click().await?;
 
 // First list item containing "Keep"
-page.locator("css=li >> has-text=Keep >> nth=0")
+let kept = page.locator("css=li >> has-text=Keep >> nth=0").inner_text().await?;
 
 // Visible h2 headings containing "Section"
-page.locator("css=h2 >> visible=true >> has-text=Section")
+let sections = page.locator("css=h2 >> visible=true >> has-text=Section").count().await?;
 ```
 
 </Tab>

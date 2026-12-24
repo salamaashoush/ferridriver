@@ -310,12 +310,12 @@ use ferridriver_bdd::prelude::*;
 
 #[given("I navigate to {string}")]
 async fn navigate(world: &mut BrowserWorld, url: String) {
-    world.page().goto(&url).await.unwrap();
+    world.page()?.goto(url).await?;
 }
 
 #[when("I click {string}")]
 async fn click(world: &mut BrowserWorld, selector: String) {
-    world.page().locator(&selector).click().await.unwrap();
+    world.page()?.locator(selector).click().await?;
 }
 ```
 

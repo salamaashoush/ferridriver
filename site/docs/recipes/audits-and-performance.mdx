@@ -157,7 +157,6 @@ test('captures a Chromium trace and CPU profile', async ({ page }) => {
 <Tab label="Rust">
 
 ```rust title="tests/perf_insights.rs"
-use ferridriver::protocol::serializers::SerializedArgument;
 use ferridriver_perf::insights::Severity;
 use ferridriver_perf::lantern;
 use ferridriver_test::prelude::*;
@@ -173,12 +172,8 @@ async fn asserts_core_web_vitals_and_insights(
     page.wait_for_load_state().await?;
 
     // Let two compositor frames commit so FCP/LCP markers are recorded
-    page.evaluate(
-        "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(1))))",
-        SerializedArgument::default(),
-        None,
-    )
-    .await?;
+    page.evaluate::<()>("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(1))))")
+        .await?;
 
     let events = page.stop_tracing().await?;
     let report = ferridriver_perf::analyze_values(&events);

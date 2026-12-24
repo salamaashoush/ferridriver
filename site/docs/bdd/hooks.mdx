@@ -108,16 +108,12 @@ async fn start_database() {
 
 #[before(scenario)]
 async fn fresh_world(world: &mut BrowserWorld) {
-    world.set_var("started_at", &chrono::Utc::now().to_rfc3339());
+    world.set_var("run_id", std::process::id().to_string());
 }
 
 #[before(scenario, tags = "@auth", order = 10)]
 async fn login(world: &mut BrowserWorld) -> Result<(), ferridriver_bdd::FerriError> {
-    world
-        .page()
-        .map_err(|e| ferridriver_bdd::FerriError::other(e.to_string()))?
-        .goto("https://app.example.com/login")
-        .await?;
+    world.page()?.goto("https://app.example.com/login").await?;
     Ok(())
 }
 

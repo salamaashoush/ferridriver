@@ -109,7 +109,7 @@ The element matched the selector but was not visible, stable, enabled, or unobst
 - **Populated after an async request:** wait on visibility with an explicit timeout before interacting:
 
 ```rust
-expect(&loc).timeout(10_000).to_be_visible().await?;
+expect(page.locator("#menu")).timeout(10_000).to_be_visible().await?;
 ```
 
 - **Inside an iframe:** target it through `page.frame_locator("iframe").locator(...)`.
@@ -129,7 +129,8 @@ page.locator(".btn:visible").click().await?;
 Whitespace differences. Use `to_contain_text` for substring checks or trim/normalize expected strings:
 
 ```rust
-expect(&loc).to_have_text(expected.trim()).await?;
+let expected = std::fs::read_to_string("tests/welcome.txt")?;
+expect(page.locator("h1")).to_have_text(expected.trim()).await?;
 ```
 
 ### Assertion times out at 5,000 ms
@@ -137,7 +138,7 @@ expect(&loc).to_have_text(expected.trim()).await?;
 `expectTimeout` defaults to `5000` ms. Override it on a single assertion with `.timeout(ms)` (chained *before* the matcher):
 
 ```rust
-expect(&loc).timeout(30_000).to_be_visible().await?;
+expect(page.locator("#report")).timeout(30_000).to_be_visible().await?;
 ```
 
 Or raise the project default in `ferridriver.toml`:

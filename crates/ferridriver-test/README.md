@@ -51,7 +51,7 @@ running tests with `Harness` and `AppServer`:
 ferridriver_test::main!(|harness| {
     harness
         .serve(|| AppServer::spawn_tcp(|listener, shutdown| async move {
-            axum::serve(listener, my_app::router())
+            axum::serve(listener, my_app::router(my_app::AppState::default()))
                 .with_graceful_shutdown(shutdown)
                 .await
         }))
@@ -181,10 +181,21 @@ and traces.
 ## Hooks
 
 ```rust
-#[before_all]   async fn setup(ctx: TestContext) { ... }       // once per suite per worker
-#[after_all]    async fn teardown(ctx: TestContext) { ... }    // once per suite per worker (runs on failure)
-#[before_each]  async fn auth(context: &BrowserContext) { ... } // before every test
-#[after_each]   async fn dump(test_info: &TestInfo) { ... }    // after every test, even on failure
+/// Once per suite per worker.
+#[before_all]
+async fn setup(ctx: TestContext) { /* ... */ }
+
+/// Once per suite per worker, after a failure as well.
+#[after_all]
+async fn teardown(ctx: TestContext) { /* ... */ }
+
+/// Before every test.
+#[before_each]
+async fn auth(context: &BrowserContext) { /* ... */ }
+
+/// After every test, one that failed as well.
+#[after_each]
+async fn dump(test_info: &TestInfo) { /* ... */ }
 ```
 
 Hooks declared in a parent module (or crate root) apply to nested child suite

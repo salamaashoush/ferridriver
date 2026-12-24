@@ -20,10 +20,10 @@ use ferridriver_test::prelude::*;
 #[ferritest]
 async fn mocks_user_list(page: &Page) -> ferridriver_test::Result<()> {
     page.route("**/api/users", |route| {
-        let _ = route.fulfill_json(&json!([
+        route.fulfill().json(&json!([
             { "id": 1, "name": "Ada" },
             { "id": 2, "name": "Grace" },
-        ]));
+        ]))
     })
     .await?;
 
@@ -70,7 +70,7 @@ Abort analytics, ads, or heavy assets so tests stay fast and deterministic.
 use ferridriver_test::prelude::*;
 
 page.route("**/{google-analytics,segment,mixpanel}.com/**", |route| {
-    route.abort_with(AbortReason::BlockedByClient);
+    route.abort().reason(AbortReason::BlockedByClient)
 })
 .await?;
 ```
@@ -98,9 +98,9 @@ Forward a request to the real server while injecting headers or overriding the U
 use ferridriver_test::prelude::*;
 
 page.route("**/api/**", |route| {
-    let mut headers = route.request().headers.clone();
+    let mut headers = route.request().headers();
     headers.insert("x-test-run".into(), "ci-12345".into());
-    route.continue_with(ContinueOverrides::default().with_headers(headers));
+    route.continue_route().headers(headers)
 })
 .await?;
 ```
@@ -202,9 +202,7 @@ A page that answers its own requests from a service worker, such as one running 
 use ferridriver_test::prelude::*;
 
 context
-    .route("**/api/**", |route| {
-        let _ = route.fulfill_json(&json!({ "ok": true }));
-    })
+    .route("**/api/**", |route| route.fulfill().json(&json!({ "ok": true })))
     .await?;
 ```
 

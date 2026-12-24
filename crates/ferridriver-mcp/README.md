@@ -52,15 +52,19 @@ Zero upfront schema cost; agents read on demand via `resources/read`:
 ## Embedding
 
 ```rust
-use ferridriver_mcp::{serve_stdio, serve_http};
+use ferridriver_mcp::mcp::{HttpOptions, serve_http, serve_stdio};
 use ferridriver::backend::BackendKind;
 use ferridriver::state::ConnectMode;
 
-// stdio transport (mode, backend, headless)
-serve_stdio(ConnectMode::Launch, BackendKind::CdpPipe, /* headless */ true).await?;
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // stdio transport (mode, backend, headless)
+    serve_stdio(ConnectMode::Launch, BackendKind::CdpPipe, /* headless */ true).await?;
 
-// or Streamable HTTP on loopback 127.0.0.1:<port>/mcp
-serve_http(ConnectMode::Launch, BackendKind::CdpPipe, 8080, /* headless */ true).await?;
+    // or Streamable HTTP on loopback 127.0.0.1:<port>/mcp
+    serve_http(ConnectMode::Launch, BackendKind::CdpPipe, HttpOptions { port: 8080, ..Default::default() }, /* headless */ true).await?;
+    Ok(())
+}
 ```
 
 To customize the server (config, extensions, bearer tenants, `allowed_origins`,

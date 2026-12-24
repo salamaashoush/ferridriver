@@ -46,8 +46,9 @@ Every matcher supports:
 A matcher runs when awaited, so its own options chain after it:
 
 ```rust
+let title = page.get_by_role("heading");
 expect(&title).to_have_text("welcome").ignore_case(true).timeout(5_000).await?;
-expect(&toggle).to_be_checked().checked(false).await?;
+expect(page.get_by_role("switch")).to_be_checked().checked(false).await?;
 ```
 
 ## Matcher list

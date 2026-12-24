@@ -62,10 +62,7 @@ Pass multiple paths for multi-file inputs:
 
 ```rust title="tests/upload.rs"
 page.locator("input[type=file][multiple]")
-    .set_input_files(InputFiles::Paths(vec![
-        "fixtures/photo-1.jpg".into(),
-        "fixtures/photo-2.jpg".into(),
-    ]))
+    .set_input_files(["fixtures/photo-1.jpg", "fixtures/photo-2.jpg"])
     .await?;
 ```
 

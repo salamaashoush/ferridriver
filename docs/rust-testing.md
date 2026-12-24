@@ -150,6 +150,7 @@ Standard Rust `#[ignore]`, `#[ignore = "reason"]`, `#[should_panic]`, and
     fixme, fail, only,         // Playwright annotations
     info = "issue:PROJ-123",   // structured metadata
 )]
+async fn checkout(page: &Page) { /* ... */ }
 ```
 
 Context overrides per test (Playwright's `test.use`), as structured keys:
@@ -185,7 +186,7 @@ and applies to all rows.
     "guest login" => ("guest", "guest@example.com"),
 ], tag = "auth", retries = 1)]
 async fn login(page: &Page, role: &str, email: &str) -> ferridriver_test::Result<()> {
-    page.goto(&format!("/login?role={role}")).await?;
+    page.goto(format!("/login?role={role}")).await?;
     page.fill("#email", email).await?;
     Ok(())
 }
@@ -300,10 +301,10 @@ structs at call sites:
 
 ```rust
 page.goto("https://example.com").await?;
-page.goto(url).wait_until(LoadState::NetworkIdle).timeout(Duration::from_secs(10)).await?;
+page.goto("/orders").wait_until(LoadState::NetworkIdle).timeout(Duration::from_secs(10)).await?;
 
 page.click("#submit").await?;
-page.locator(".row").click().button(MouseButton::Right).position((8.0, 8.0)).await?;
+page.locator(".row").click().button(MouseButton::Right).position((8, 8)).await?;
 locator.fill("hello").timeout(2_000).await?;
 page.wait_for_url("**/dashboard").timeout(5_000).await?;
 
@@ -331,13 +332,15 @@ let res = request.post("/api/todos").json(json!({ "title": "milk" })).header("x-
 expect(&res).to_have_status(201)?;
 let todos: Vec<Todo> = request.get("/api/todos").param("done", "false").await?.json()?;
 
-page.route("**/api/health", |route| {
-    let _ = route.fulfill_json(&json!({ "ok": true }));
+page.route("**/api/health", |route| route.fulfill().json(&json!({ "ok": true }))).await?;
+page.route("**/api/slow", |route| async move {
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    route.abort().reason(AbortReason::TimedOut).await
 })
 .await?;
 
 page.wait_for_function("() => window.appReady").polling(100).await?;
-page.wait_for_function("n => document.querySelectorAll('li').length === n").arg(&3).await?;
+page.wait_for_function("n => document.querySelectorAll('li').length === n").arg(3).await?;
 page.add_script_tag().content("window.seed = 1").await?;
 context.clear_cookies().name("session").await?;
 ```
@@ -358,7 +361,7 @@ parsed option struct pass it wholesale with `.options(bag)` or
 let count: u32 = page.evaluate("() => document.images.length").await?;
 let ok: bool = page.evaluate("sel => !!document.querySelector(sel)").arg("#app").await?;
 let text: String = locator.evaluate("el => el.textContent").await?;
-let prices: Vec<f64> = rows.evaluate_all("(els, key) => els.map(el => +el.dataset[key])").arg("price").await?;
+let prices: Vec<f64> = page.locator("tr").evaluate_all("(els, key) => els.map(el => +el.dataset[key])").arg("price").await?;
 page.evaluate::<()>("() => window.scrollTo(0, 0)").await?;
 ```
 
@@ -370,7 +373,7 @@ an argument, alone or inside one:
 
 ```rust
 let list = page.evaluate_handle("() => window.list").await?;
-let nth: Option<String> = page.evaluate("([list, n]) => list[n]").arg(&(&list, 2)).await?;
+let nth: Option<String> = page.evaluate("([list, n]) => list[n]").arg((&list, 2)).await?;
 ```
 
 Event waits arm before the triggering action runs, so nothing races:
@@ -396,9 +399,7 @@ name what to wait for; a name as text works too, and gives the whole `PageEvent`
 
 ```rust
 page.on(event::Console, |message| println!("{}", message.text()));
-page.on_async(event::Dialog, |dialog| async move {
-    let _ = dialog.accept().await;
-});
+page.on(event::Dialog, |dialog| async move { dialog.accept().await });
 
 let saved = page
     .wait_for_event(event::Response)
@@ -444,7 +445,7 @@ page.route_web_socket("**/chat", |socket| async move {
 })
 .await?;
 
-page.add_locator_handler(&page.get_by_text("Subscribe?"), |overlay| async move {
+page.add_locator_handler(page.get_by_text("Subscribe?"), |overlay| async move {
     overlay.get_by_role("button").name("No thanks").click().await
 })
 .times(1)
@@ -465,12 +466,13 @@ expect(&locator).timeout(10_000).to_have_count(3).await?;
 
 // A matcher's options chain after it, up to the `.await`:
 expect(&locator).to_have_text("hi").ignore_case(true).timeout(5_000).await?;
-expect(&checkbox).to_be_checked().checked(false).await?;
+expect(page.get_by_role("checkbox")).to_be_checked().checked(false).await?;
 // A list expects one entry per element, and a JS property takes any `Serialize`:
-expect(&rows).to_have_text(["alice", "bob"]).await?;
-expect(&widget).to_have_js_property("selection", &selection).await?;
+expect(page.get_by_role("listitem")).to_have_text(["alice", "bob"]).await?;
+expect(page.locator("#editor")).to_have_js_property("selection", &[2, 5]).await?;
 
 // Synchronous HTTP API response assertions:
+let res = request.get("/api/todos").await?;
 expect(&res).to_be_ok()?;
 expect(&res).to_have_status(200)?;
 expect(&res).to_have_header("content-type", regex::Regex::new("application/json")?)?;
@@ -483,6 +485,7 @@ valid ECMAScript pattern (a leading `(?i)` becomes the `i` flag).
 
 ```rust
 expect(page).to_have_url(regex::Regex::new(r"/todos$")?).await?;
+let rows = page.get_by_role("listitem");
 expect(rows.filter().has_text(regex::Regex::new(r"(?i)^ship")?)).to_have_count(1).await?;
 ```
 
@@ -492,8 +495,9 @@ configured `expectTimeout`, and `.not()`, `.with_timeout()`,
 (`to_equal`, `to_satisfy`, `to_be_greater_than`, ...):
 
 ```rust
-expect_poll(|| async { api.pending_jobs().await }).to_equal(0).await?;
-expect_poll(read_status).not().to_equal("loading".into()).await?;
+let db = DbHandle::connect().await?;
+expect_poll(|| async { db.pending_jobs().await }).to_equal(0).await?;
+expect_poll(|| async { page.url() }).not().to_equal("about:blank".into()).await?;
 ```
 
 Screenshot and ARIA snapshot matchers (`to_have_screenshot`,
@@ -518,11 +522,15 @@ their `source()` chain. The report names the line of the `?` (or of the
 a missing value; `TestFailure::msg` builds one from text:
 
 ```rust
-let total: u32 = page.locator("#total").inner_text().await?.parse().context("cart total")?;
-let names = rows.all_inner_texts().await?;
-let first = names.first().context("no rows rendered")?;
-if total == 0 {
-    return Err(TestFailure::msg("empty cart"));
+#[ferritest]
+async fn cart_is_not_empty(page: &Page) -> ferridriver_test::Result<()> {
+    let total: u32 = page.locator("#total").inner_text().await?.parse().context("cart total")?;
+    let names = page.locator("tr").all_inner_texts().await?;
+    let first = names.first().context("no rows rendered")?;
+    if total == 0 {
+        return Err(TestFailure::msg(format!("empty cart beside {first}")));
+    }
+    Ok(())
 }
 ```
 
@@ -559,7 +567,7 @@ Or per-test isolated server + `base_url` fixture override:
 #[fixture(scope = "test")]
 async fn app() -> ferridriver_test::Result<Fixture<AppServer>> {
     let server = AppServer::spawn_tcp(|listener, shutdown| async move {
-        axum::serve(listener, my_app::router())
+        axum::serve(listener, my_app::router(my_app::AppState::default()))
             .with_graceful_shutdown(shutdown)
             .await
     })

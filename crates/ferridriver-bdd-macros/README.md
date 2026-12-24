@@ -22,6 +22,8 @@ need the macros without the runner.
 Step handler signature:
 
 ```rust
+use ferridriver_bdd::prelude::*;
+
 #[given("I have {int} items in my {string}")]
 async fn step(
     world: &mut BrowserWorld,

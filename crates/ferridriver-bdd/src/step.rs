@@ -399,6 +399,13 @@ impl fmt::Display for StepError {
 
 impl std::error::Error for StepError {}
 
+/// What a hook fails with, so that `world.page()?` works in one.
+impl From<StepError> for ferridriver::FerriError {
+  fn from(error: StepError) -> Self {
+    Self::backend(error.to_string())
+  }
+}
+
 impl From<String> for StepError {
   #[track_caller]
   fn from(message: String) -> Self {
