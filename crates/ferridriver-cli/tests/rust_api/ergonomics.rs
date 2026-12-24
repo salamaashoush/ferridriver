@@ -102,7 +102,7 @@ pub(crate) async fn errors(browser: &Browser) -> anyhow::Result<()> {
   page.set_content("<ul><li>one</li><li>two</li></ul>").await?;
 
   let thrown = page.evaluate::<()>("() => { throw new Error('no such luck') }").await;
-  let shown = thrown.as_ref().err().map(ToString::to_string).unwrap_or_default();
+  let shown = thrown.as_ref().err().map_or_default(ToString::to_string);
   ensure!(matches!(thrown, Err(FerriError::Evaluation(_))), "{thrown:?}");
   // Firefox tells the message without the name of the error.
   ensure!(
@@ -111,7 +111,7 @@ pub(crate) async fn errors(browser: &Browser) -> anyhow::Result<()> {
   );
 
   let late = page.locator("#nobody").click().timeout(50).await;
-  let shown = late.as_ref().err().map(ToString::to_string).unwrap_or_default();
+  let shown = late.as_ref().err().map_or_default(ToString::to_string);
   ensure!(
     matches!(late, Err(FerriError::Timeout { timeout_ms: 50, .. })),
     "{late:?}"
@@ -127,7 +127,7 @@ pub(crate) async fn errors(browser: &Browser) -> anyhow::Result<()> {
     items.inner_text().await.err(),
     items.fill("x").await.err(),
   ] {
-    let shown = many.as_ref().map(ToString::to_string).unwrap_or_default();
+    let shown = many.as_ref().map_or_default(ToString::to_string);
     ensure!(
       shown.starts_with("strict mode violation: locator('li') resolved to 2 elements:\n    1) <li>one</li> aka getByText('one')\n    2) <li>two</li>"),
       "{shown}"
@@ -145,7 +145,7 @@ pub(crate) async fn errors(browser: &Browser) -> anyhow::Result<()> {
   let missing = browser.new_context().storage_state("/no/such/state.json").await.err();
   let also = context.set_storage_state("/no/such/state.json").await.err();
   for missing in [missing, also] {
-    let shown = missing.as_ref().map(ToString::to_string).unwrap_or_default();
+    let shown = missing.as_ref().map_or_default(ToString::to_string);
     ensure!(
       matches!(&missing, Some(FerriError::Io(io)) if io.kind() == std::io::ErrorKind::NotFound),
       "{missing:?}"
@@ -242,7 +242,7 @@ pub(crate) async fn references(context: &BrowserContext) -> anyhow::Result<()> {
   ensure!(button.or(&note).count().await? == 2);
   ensure!(button.or(note).count().await? == 2);
   ensure!(button.and(page.get_by_role("button").name("Save")).count().await? == 1);
-  ensure!(button.and(&page.get_by_text("Save")).count().await? == 1);
+  ensure!(button.and(page.get_by_text("Save")).count().await? == 1);
   let (items, bold) = (page.locator("li"), page.locator("b"));
   ensure!(items.filter().has(&bold).count().await? == 1);
   ensure!(items.filter().has(bold).count().await? == 1);

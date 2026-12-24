@@ -472,7 +472,7 @@ impl Probe {
       Operation::ConfigLayers { request } => config_layers::run(&self.root, request),
       Operation::FixtureRoute { scenario } => fixture_routes::run(&self.root, scenario).await,
       Operation::ScreenshotSnapshot { name, expression } => {
-        screenshot::run(&self.root, &name, expression.as_deref()).await
+        Box::pin(screenshot::run(&self.root, &name, expression.as_deref())).await
       },
       Operation::WebServerShutdown { request } => web_server::shutdown(&self.root, request).await,
       Operation::WebServerProbes => web_server::probes().await,

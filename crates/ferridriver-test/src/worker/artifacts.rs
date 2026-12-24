@@ -647,7 +647,10 @@ pub(super) fn own_frames(backtrace: &str) -> String {
       if !own.is_empty() {
         own.push('\n');
       }
-      own.push_str(&format!("  {}\n{place}", symbol.trim()));
+      own.push_str("  ");
+      own.push_str(symbol.trim());
+      own.push('\n');
+      own.push_str(place);
     }
   }
   own

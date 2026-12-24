@@ -83,7 +83,12 @@ fn rust_line(action: &ActionInfo, secrets: &Secrets) -> String {
     })
     .collect::<Vec<_>>()
     .join(", ");
-  let call = format!("{receiver}.{}({args}).await?", to_snake_case(&action.method));
+  let method = match action.method.as_str() {
+    "type" => "type_text".to_string(),
+    "move" => "move_to".to_string(),
+    method => to_snake_case(method),
+  };
+  let call = format!("{receiver}.{method}({args}).await?");
   if action.class == "Expect" {
     // The assertion crate's builder shape, so the line pastes into a
     // `#[ferritest]` body as-is.
@@ -153,6 +158,9 @@ fn render_rust(value: &serde_json::Value, secrets: &Secrets) -> String {
     serde_json::Value::String(s) => match secrets.name_for(s) {
       Some(name) => Secrets::env_expression(name, OutputLanguage::Rust),
       None => quote_rust(&secrets.redact(s)),
+    },
+    serde_json::Value::Object(size) if size.len() == 2 && size.contains_key("width") && size.contains_key("height") => {
+      format!("({}, {})", size["width"], size["height"])
     },
     other => other.to_string(),
   }
@@ -285,10 +293,21 @@ mod tests {
       "page.locator(\"button\").click().await?;"
     );
 
-    let viewport = action("Page", "setViewportSize", serde_json::json!({ "width": 800 }));
+    let size = serde_json::json!({ "viewportSize": { "width": 800, "height": 600 } });
+    let viewport = action("Page", "setViewportSize", size);
     assert_eq!(
       line_for(&viewport, OutputLanguage::Rust).unwrap(),
-      "page.set_viewport_size(800).await?;"
+      "page.set_viewport_size((800, 600)).await?;"
+    );
+
+    let typed = action(
+      "Locator",
+      "type",
+      serde_json::json!({ "selector": "input", "text": "Ada" }),
+    );
+    assert_eq!(
+      line_for(&typed, OutputLanguage::Rust).unwrap(),
+      "page.locator(\"input\").type_text(\"Ada\").await?;"
     );
   }
 

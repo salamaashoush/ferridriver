@@ -387,7 +387,7 @@ impl Locator {
             };
             let answer = parse_fill_reply(&raw);
             if let Some(count) = answer.strict {
-              return Err(self.strict_violation(count).await);
+              return Err(Box::pin(self.strict_violation(count)).await);
             }
             if let Some(error) = answer.error {
               return Err(crate::error::FerriError::backend(error));
@@ -667,7 +667,7 @@ impl Locator {
       .and_then(|s| serde_json::from_str(s).ok())
       .unwrap_or_default();
     if let Some(count) = parsed.strict {
-      return Err(self.strict_violation(count).await);
+      return Err(Box::pin(self.strict_violation(count)).await);
     }
     if let Some(msg) = parsed.invalid {
       return Err(crate::error::FerriError::invalid_argument("element", msg));

@@ -245,7 +245,7 @@ async fn script_tags_function_waits_and_json_fulfill(page: &Page) -> ferridriver
   assert_eq!(flag, "yes");
   page
     .wait_for_function("n => document.querySelectorAll('p').length === n")
-    .arg(&1)
+    .arg(1)
     .timeout(2_000)
     .await?;
   Ok(())

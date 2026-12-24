@@ -146,7 +146,7 @@ async fn handlers(context: &BrowserContext) -> anyhow::Result<()> {
     )
     .await?;
   page
-    .add_locator_handler(&page.locator("#ad"), |ad| async move { ad.click().await })
+    .add_locator_handler(page.locator("#ad"), |ad| async move { ad.click().await })
     .times(1)
     .await?;
   for expected in [Some(1), None] {
@@ -201,7 +201,7 @@ async fn registrations(context: &BrowserContext) -> anyhow::Result<()> {
     )
     .await?;
   let overlay = page
-    .add_locator_handler(&page.locator("#ad"), |ad| async move { ad.click().await })
+    .add_locator_handler(page.locator("#ad"), |ad| async move { ad.click().await })
     .await?;
   overlay.dispose().await?;
   ensure!(page.click("button").timeout(500).await.is_err());
@@ -643,7 +643,7 @@ async fn workers(page: &Page) -> anyhow::Result<()> {
       .timeout(WAIT);
     page
       .evaluate::<()>("said => window.worker.postMessage(said)")
-      .arg(&said)
+      .arg(said)
       .await?;
     logged.await?;
   }
@@ -784,12 +784,7 @@ async fn page_functions(page: &Page) -> anyhow::Result<()> {
 
   let worker = page.wait_for_event(event::Worker).timeout(WAIT);
   page
-    .evaluate::<()>(
-      "() => new Promise(done => {
-        window.worker = new Worker('data:text/javascript,self.base = 40; postMessage(0)');
-        window.worker.onmessage = () => done();
-      })",
-    )
+    .evaluate::<()>("() => { window.worker = new Worker('data:text/javascript,self.base = 40'); }")
     .await?;
   // The worker is there before its script has run.
   let sum: i32 = worker
@@ -800,7 +795,7 @@ async fn page_functions(page: &Page) -> anyhow::Result<()> {
         return self.base + n;
       }",
     )
-    .arg(&2)
+    .arg(2)
     .await?;
   ensure!(sum == 42, "the worker gave {sum}");
 
@@ -820,7 +815,7 @@ async fn waits(page: &Page) -> anyhow::Result<()> {
     .await?;
   let ready = page
     .wait_for_function("n => window.ready && window.ready.by === n && window.ready")
-    .arg(&3)
+    .arg(3)
     .polling(10)
     .timeout(WAIT)
     .await?;
@@ -829,7 +824,7 @@ async fn waits(page: &Page) -> anyhow::Result<()> {
   page
     .locator("ul")
     .wait_for_function("(ul, n) => ul.children.length === n && window.ready")
-    .arg(&2)
+    .arg(2)
     .timeout(WAIT)
     .await?;
 

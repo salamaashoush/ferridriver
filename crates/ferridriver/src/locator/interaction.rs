@@ -972,7 +972,7 @@ impl Locator {
           .and_then(|answer| answer.get("strict"))
           .and_then(serde_json::Value::as_u64)
         {
-          return Err(self.strict_violation(count).await);
+          return Err(Box::pin(self.strict_violation(count)).await);
         }
         // No frame, no engine or no document to ask: nothing is attached.
         if matches!(
