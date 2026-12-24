@@ -1147,66 +1147,19 @@ impl Page {
     >,
     timeout_ms: Option<f64>,
   ) -> Result<napi::bindgen_prelude::AsyncBlock<crate::network::Request>> {
-    use napi::bindgen_prelude::Either3;
-    let mut rx = self.inner.events().subscribe();
-    let timeout = timeout_ms.map_or_else(|| self.inner.default_timeout(), crate::types::f64_to_u64);
-    let page = Arc::clone(&self.inner);
-    let predicate = match &url {
-      Either3::C(p) => Some(
-        p.build_threadsafe_function::<crate::network::Request>()
-          .callee_handled::<false>()
-          .weak::<false>()
-          .max_queue_size::<0>()
-          .build()?,
-      ),
-      Either3::A(_) | Either3::B(_) => None,
-    };
-    let spec = match url {
-      Either3::A(g) => Some(MatcherSpec::Glob(g)),
-      Either3::B(re) => Some(MatcherSpec::Regex {
-        source: re.source,
-        flags: re.flags,
-      }),
-      Either3::C(_) => None,
-    };
-    napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
-      let matcher = match spec {
-        Some(s) => Some(s.build()?),
-        None => None,
-      };
-      let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout);
-      loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-          return Err(napi::Error::from_reason("Timeout while waiting for request"));
-        }
-        match tokio::time::timeout(remaining, rx.recv()).await {
-          Ok(Some(ferridriver::events::PageEvent::Request(r))) => {
-            let hit = if let Some(m) = &matcher {
-              m.matches(r.url())
-            } else if let Some(tsfn) = &predicate {
-              let np = crate::network::Request::from_core_with_page(r.clone(), Arc::clone(&page));
-              let res = tsfn
-                .call_async(np)
-                .await
-                .map_err(|e| napi::Error::from_reason(e.to_string()))?;
-              resolve_pred(res).await
-            } else {
-              false
-            };
-            if hit {
-              return Ok(crate::network::Request::from_core_with_page(r, page));
-            }
-          },
-          Ok(Some(_)) => {},
-          Ok(None) => {
-            return Err(napi::Error::from_reason("page closed while waiting for request"));
-          },
-          Err(_) => return Err(napi::Error::from_reason("Timeout while waiting for request")),
-        }
-      }
-    })
-    .build(&env)
+    events::wait_for_exchange(
+      &self.inner,
+      env,
+      "request",
+      url,
+      timeout_ms,
+      |event| match event {
+        ferridriver::events::PageEvent::Request(request) => Some(request),
+        _ => None,
+      },
+      ferridriver::network::Request::url,
+      crate::network::Request::from_core_with_page,
+    )
   }
 
   #[napi(getter)]

@@ -566,9 +566,11 @@ impl BrowserContext {
     event: String,
     timeout_ms: Option<f64>,
   ) -> Result<napi::bindgen_prelude::AsyncBlock<ContextEventArg>> {
-    let timeout = crate::types::f64_to_u64(timeout_ms.unwrap_or(30000.0));
     // Listening from the call, before the promise is returned.
-    let next = self.inner.wait_for_event(&event).timeout(timeout);
+    let mut next = self.inner.wait_for_event(&event);
+    if let Some(timeout) = timeout_ms {
+      next = next.timeout(crate::types::f64_to_u64(timeout));
+    }
     napi::bindgen_prelude::AsyncBlockBuilder::new(
       async move { Ok(ContextEventArg::from_event(next.await.into_napi()?)) },
     )

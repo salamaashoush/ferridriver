@@ -12,12 +12,11 @@ use rquickjs::{Ctx, Function, IntoJs, Value};
 
 use super::PageJs;
 use super::events::{
-  call_predicate_truthy, match_event_name, page_event_to_js, recv_matching, wait_request_predicate,
-  wait_response_predicate,
+  call_predicate_truthy, match_event_name, page_event_to_js, wait_request_predicate, wait_response_predicate,
 };
 use super::options::{parse_wait_for_navigation_options, parse_wait_timeout, url_value_to_matcher};
 use crate::bindings::CallSite;
-use crate::bindings::convert::{FerriResultCtxExt, Null, arm_now, ms_f64_to_u64, throw_named};
+use crate::bindings::convert::{FerriResultCtxExt, Null, arm_now, ms_f64_to_u64};
 use crate::bindings::network::{RequestJs, ResponseJs};
 
 type Pending<T> = Pin<Box<dyn Future<Output = ferridriver::Result<T>> + Send>>;
@@ -203,28 +202,15 @@ impl PageJs {
       // emitter bridge claims dialog / filechooser / download live
       // handles on behalf of broadcast listeners, so the predicate sees
       // the same live object a `page.on` listener would.
-      let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout);
-      loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-          return Err(throw_named(
-            &ctx,
-            "TimeoutError",
-            format!("Timeout {timeout}ms exceeded while waiting for event '{event}'"),
-          ));
+      rx.first_accepted(&format!("event '{event}'"), timeout, async |ev| {
+        if !match_event_name(&event_lc, &ev) {
+          return Ok(None);
         }
-        let recv = tokio::time::timeout(remaining, recv_matching(&mut rx, &event_lc)).await;
-        let Ok(Some(ev)) = recv else {
-          if recv.is_err() {
-            continue; // deadline check at loop top surfaces the timeout
-          }
-          return Err(throw_named(&ctx, "Error", "page closed while waiting for event"));
-        };
         let arg = page_event_to_js(&ctx, &page, ev)?;
-        if call_predicate_truthy(&pred, arg.clone(), &ctx).await? {
-          return Ok(arg);
-        }
-      }
+        Ok(call_predicate_truthy(&pred, arg.clone(), &ctx).await?.then_some(arg))
+      })
+      .await
+      .into_js_with(&ctx)?
     }))
   }
 }

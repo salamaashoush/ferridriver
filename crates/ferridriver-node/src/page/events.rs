@@ -180,6 +180,91 @@ pub(crate) async fn resolve_pred(r: PredReturn) -> bool {
   }
 }
 
+type PredTsfn<A> = napi::threadsafe_function::ThreadsafeFunction<A, PredReturn, A, napi::Status, false, false, 0>;
+
+fn predicate_tsfn<A>(predicate: &napi::bindgen_prelude::Function<'_, A, PredReturn>) -> Result<PredTsfn<A>>
+where
+  A: napi::bindgen_prelude::JsValuesTupleIntoVec + 'static,
+{
+  predicate
+    .build_threadsafe_function::<A>()
+    .callee_handled::<false>()
+    .weak::<false>()
+    .max_queue_size::<0>()
+    .build()
+}
+
+/// Ask a wait's predicate about `arg`. What it throws or rejects with is what
+/// the wait rejects with.
+async fn accepts<A>(predicate: &PredTsfn<A>, arg: A) -> Result<bool>
+where
+  A: napi::bindgen_prelude::JsValuesTupleIntoVec + Send + 'static,
+{
+  match predicate.call_async_catch(arg).await? {
+    napi::Either::A(accepted) => Ok(accepted),
+    napi::Either::B(promise) => promise.await,
+  }
+}
+
+/// `waitForRequest` / `waitForResponse`: the first thing `pick` finds that
+/// the URL matcher or the predicate takes.
+pub(super) fn wait_for_exchange<T, A>(
+  page: &Arc<ferridriver::Page>,
+  env: napi::Env,
+  awaited: &'static str,
+  url: napi::bindgen_prelude::Either3<
+    String,
+    crate::types::JsRegExpLike,
+    napi::bindgen_prelude::Function<'_, A, PredReturn>,
+  >,
+  timeout_ms: Option<f64>,
+  pick: fn(ferridriver::events::PageEvent) -> Option<T>,
+  url_of: fn(&T) -> &str,
+  lift: fn(T, Arc<ferridriver::Page>) -> A,
+) -> Result<napi::bindgen_prelude::AsyncBlock<A>>
+where
+  T: Clone + Send + Sync + 'static,
+  A: napi::bindgen_prelude::JsValuesTupleIntoVec + napi::bindgen_prelude::ToNapiValue + Send + 'static,
+{
+  use napi::bindgen_prelude::Either3;
+  enum Wanted<A: napi::bindgen_prelude::JsValuesTupleIntoVec + 'static> {
+    Url(MatcherSpec),
+    Predicate(PredTsfn<A>),
+  }
+  let mut events = page.events().subscribe();
+  let timeout = timeout_ms.map_or_else(|| page.default_timeout(), crate::types::f64_to_u64);
+  let page = Arc::clone(page);
+  let wanted = match url {
+    Either3::A(glob) => Wanted::Url(MatcherSpec::Glob(glob)),
+    Either3::B(regex) => Wanted::Url(MatcherSpec::Regex {
+      source: regex.source,
+      flags: regex.flags,
+    }),
+    Either3::C(predicate) => Wanted::Predicate(predicate_tsfn(&predicate)?),
+  };
+  napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
+    let found = match wanted {
+      Wanted::Url(spec) => {
+        let matcher = spec.build()?;
+        let matching = |event| std::future::ready(Ok(pick(event).filter(|found| matcher.matches(url_of(found)))));
+        events.first_accepted(awaited, timeout, matching).await
+      },
+      Wanted::Predicate(predicate) => {
+        let predicate = &predicate;
+        let page = &page;
+        let asking = |event| async move {
+          let Some(found) = pick(event) else { return Ok(None) };
+          let accepted = accepts(predicate, lift(found.clone(), Arc::clone(page))).await?;
+          Ok::<_, napi::Error>(accepted.then_some(found))
+        };
+        events.first_accepted(awaited, timeout, asking).await
+      },
+    };
+    Ok(lift(found.into_napi()??, page))
+  })
+  .build(&env)
+}
+
 impl Page {
   /// Shared body of `on` / `once`: build the threadsafe dispatch, keep
   /// a `FunctionRef` for `off(event, listener)` identity matching, and
@@ -217,10 +302,6 @@ impl Page {
 }
 
 #[napi]
-#[expect(
-  clippy::needless_pass_by_value,
-  reason = "napi-derive takes JS strings, functions and option bags only by value"
-)]
 impl Page {
   // ── Events (waitForEvent / waitForResponse) ─────────────────────────
 
@@ -258,13 +339,7 @@ impl Page {
       None => {},
       Some(Either3::A(t)) => timeout_ms = Some(t),
       Some(Either3::B(f)) => {
-        predicate = Some(
-          f.build_threadsafe_function::<PageWaitForEventResult>()
-            .callee_handled::<false>()
-            .weak::<false>()
-            .max_queue_size::<0>()
-            .build()?,
-        );
+        predicate = Some(predicate_tsfn(&f)?);
       },
       Some(Either3::C(obj)) => {
         timeout_ms = obj.get::<f64>("timeout")?;
@@ -272,17 +347,11 @@ impl Page {
         if let Some(f) =
           obj.get::<napi::bindgen_prelude::Function<'_, PageWaitForEventResult, PredReturn>>("predicate")?
         {
-          predicate = Some(
-            f.build_threadsafe_function::<PageWaitForEventResult>()
-              .callee_handled::<false>()
-              .weak::<false>()
-              .max_queue_size::<0>()
-              .build()?,
-          );
+          predicate = Some(predicate_tsfn(&f)?);
         }
       },
     }
-    let timeout = crate::types::f64_to_u64(timeout_ms.unwrap_or(30000.0));
+    let timeout = timeout_ms.map_or_else(|| self.inner.default_timeout(), crate::types::f64_to_u64);
     let event_lc = event.to_ascii_lowercase();
     let page = Arc::clone(&self.inner);
 
@@ -332,30 +401,20 @@ impl Page {
     // `wait_for_response` for the same pattern.
     let mut rx = self.inner.events().subscribe();
     napi::bindgen_prelude::AsyncBlockBuilder::new(crate::abort::race(signal, async move {
-      let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout);
-      loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let ev = ferridriver::events::drain_until(
-          &mut rx,
-          {
-            let event_lc = event_lc.clone();
-            move |e| ferridriver::events::event_name_matches(&event_lc, e)
-          },
-          remaining.as_millis().try_into().unwrap_or(0),
-        )
-        .await
-        .into_napi()?;
-        let Some(tsfn) = &predicate else {
-          return Ok(live_event_arg(&page, ev));
-        };
-        let res = tsfn
-          .call_async(live_event_arg(&page, ev.clone()))
-          .await
-          .map_err(|e| napi::Error::from_reason(e.to_string()))?;
-        if resolve_pred(res).await {
-          return Ok(live_event_arg(&page, ev));
+      let (name, page, predicate) = (&event_lc, &page, &predicate);
+      let awaited = format!("event \"{event}\"");
+      let found = rx.first_accepted(&awaited, timeout, |ev| async move {
+        if !ferridriver::events::event_name_matches(name, &ev) {
+          return Ok(None);
         }
-      }
+        let accepted = match predicate {
+          Some(predicate) => accepts(predicate, live_event_arg(page, ev.clone())).await?,
+          None => true,
+        };
+        Ok::<_, napi::Error>(accepted.then_some(ev))
+      });
+      let ev = found.await.into_napi()??;
+      Ok(live_event_arg(page, ev))
     }))
     .build(&env)
   }
@@ -389,65 +448,18 @@ impl Page {
     >,
     timeout_ms: Option<f64>,
   ) -> Result<napi::bindgen_prelude::AsyncBlock<crate::network::Response>> {
-    use napi::bindgen_prelude::Either3;
-    let mut rx = self.inner.events().subscribe();
-    let timeout = timeout_ms.map_or_else(|| self.inner.default_timeout(), crate::types::f64_to_u64);
-    let page = Arc::clone(&self.inner);
-    let predicate = match &url {
-      Either3::C(p) => Some(
-        p.build_threadsafe_function::<crate::network::Response>()
-          .callee_handled::<false>()
-          .weak::<false>()
-          .max_queue_size::<0>()
-          .build()?,
-      ),
-      Either3::A(_) | Either3::B(_) => None,
-    };
-    let spec = match url {
-      Either3::A(g) => Some(MatcherSpec::Glob(g)),
-      Either3::B(re) => Some(MatcherSpec::Regex {
-        source: re.source,
-        flags: re.flags,
-      }),
-      Either3::C(_) => None,
-    };
-    napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
-      let matcher = match spec {
-        Some(s) => Some(s.build()?),
-        None => None,
-      };
-      let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout);
-      loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-          return Err(napi::Error::from_reason("Timeout while waiting for response"));
-        }
-        match tokio::time::timeout(remaining, rx.recv()).await {
-          Ok(Some(ferridriver::events::PageEvent::Response(r))) => {
-            let hit = if let Some(m) = &matcher {
-              m.matches(r.url())
-            } else if let Some(tsfn) = &predicate {
-              let np = crate::network::Response::from_core_with_page(r.clone(), Arc::clone(&page));
-              let res = tsfn
-                .call_async(np)
-                .await
-                .map_err(|e| napi::Error::from_reason(e.to_string()))?;
-              resolve_pred(res).await
-            } else {
-              false
-            };
-            if hit {
-              return Ok(crate::network::Response::from_core_with_page(r, page));
-            }
-          },
-          Ok(Some(_)) => {},
-          Ok(None) => {
-            return Err(napi::Error::from_reason("page closed while waiting for response"));
-          },
-          Err(_) => return Err(napi::Error::from_reason("Timeout while waiting for response")),
-        }
-      }
-    })
-    .build(&env)
+    wait_for_exchange(
+      &self.inner,
+      env,
+      "response",
+      url,
+      timeout_ms,
+      |event| match event {
+        ferridriver::events::PageEvent::Response(response) => Some(response),
+        _ => None,
+      },
+      ferridriver::network::Response::url,
+      crate::network::Response::from_core_with_page,
+    )
   }
 }

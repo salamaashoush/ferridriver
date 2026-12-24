@@ -4,7 +4,7 @@ use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 
 use super::{EmitterEvent, EventSubscription, WaiterGuard};
-use crate::error::{FerriError, Result};
+use crate::error::Result;
 
 type Matching<T> = Box<dyn Fn(&T) -> bool + Send + Sync>;
 
@@ -60,23 +60,19 @@ impl<E: EmitterEvent, T: Send + 'static> EventWait<E, T> {
   }
 
   async fn next(mut self) -> Result<T> {
-    let limit = (self.timeout_ms > 0).then(|| std::time::Duration::from_millis(self.timeout_ms));
-    let next = async {
-      while let Some(event) = self.events.recv().await {
-        if E::matches_name(&self.name, &event)
-          && let Some(payload) = (self.payload)(event)
-          && self.matching.as_ref().is_none_or(|matching| matching(&payload))
-        {
-          return Ok(payload);
-        }
-      }
-      Err(FerriError::target_closed(Some("event channel closed".into())))
-    };
-    match limit {
-      Some(limit) => tokio::time::timeout(limit, next)
-        .await
-        .unwrap_or_else(|_| Err(FerriError::timeout("waiting for event", self.timeout_ms))),
-      None => next.await,
+    let found = self
+      .events
+      .first_accepted("event", self.timeout_ms, |event| {
+        let found = E::matches_name(&self.name, &event)
+          .then(|| (self.payload)(event))
+          .flatten()
+          .filter(|payload| self.matching.as_ref().is_none_or(|matching| matching(payload)));
+        std::future::ready(Ok::<_, std::convert::Infallible>(found))
+      })
+      .await?;
+    match found {
+      Ok(payload) => Ok(payload),
+      Err(never) => match never {},
     }
   }
 }

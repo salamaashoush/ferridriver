@@ -5,22 +5,10 @@ use std::sync::Arc;
 
 use ferridriver::Page;
 
+use crate::bindings::convert::FerriResultCtxExt;
+
 pub(crate) fn match_event_name(name: &str, ev: &ferridriver::events::PageEvent) -> bool {
   ferridriver::events::event_name_matches(name, ev)
-}
-
-/// Receive the next subscribed event matching `event_lc`, skipping
-/// non-matching events. `None` once the emitter is dropped.
-pub(crate) async fn recv_matching(
-  rx: &mut ferridriver::EventSubscription<ferridriver::events::PageEvent>,
-  event_lc: &str,
-) -> Option<ferridriver::events::PageEvent> {
-  loop {
-    let ev = rx.recv().await?;
-    if match_event_name(event_lc, &ev) {
-      return Some(ev);
-    }
-  }
 }
 
 /// Lift a core [`ferridriver::events::PageEvent`] into the live class
@@ -124,7 +112,6 @@ where
   W: FnOnce(ferridriver::url_matcher::UrlCondition) -> F,
   F: std::future::Future<Output = ferridriver::error::Result<()>>,
 {
-  use crate::bindings::convert::FerriResultCtxExt;
   use ferridriver::error::FerriError;
   type Question = (String, tokio::sync::oneshot::Sender<ferridriver::error::Result<bool>>);
 
@@ -186,46 +173,20 @@ pub(crate) async fn wait_request_predicate<'js>(
   pred: rquickjs::Function<'js>,
   timeout_ms: u64,
 ) -> rquickjs::Result<crate::bindings::network::RequestJs> {
+  use crate::bindings::network::RequestJs;
   use ferridriver::events::PageEvent;
-  use rquickjs::class::Class;
-  let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-  loop {
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
-      return Err(crate::bindings::convert::throw_named(
-        &ctx,
-        "TimeoutError",
-        format!("Timeout {timeout_ms}ms exceeded while waiting for request"),
-      ));
-    }
-    match tokio::time::timeout(remaining, rx.recv()).await {
-      Ok(Some(PageEvent::Request(req))) => {
-        let probe = crate::bindings::network::RequestJs::new_with_page(req.clone(), Arc::clone(&page));
-        let inst = Class::instance(ctx.clone(), probe)?;
-        if call_predicate_truthy(&pred, inst, &ctx).await? {
-          return Ok(crate::bindings::network::RequestJs::new_with_page(
-            req,
-            Arc::clone(&page),
-          ));
-        }
-      },
-      Ok(Some(_)) => {},
-      Ok(None) => {
-        return Err(crate::bindings::convert::throw_named(
-          &ctx,
-          "Error",
-          "page closed while waiting for request",
-        ));
-      },
-      Err(_) => {
-        return Err(crate::bindings::convert::throw_named(
-          &ctx,
-          "TimeoutError",
-          format!("Timeout {timeout_ms}ms exceeded while waiting for request"),
-        ));
-      },
-    }
-  }
+  let request: rquickjs::Result<_> = rx
+    .first_accepted("request", timeout_ms, async |event| {
+      let PageEvent::Request(request) = event else {
+        return Ok(None);
+      };
+      let shown = RequestJs::new_with_page(request.clone(), Arc::clone(&page));
+      let shown = rquickjs::class::Class::instance(ctx.clone(), shown)?;
+      Ok(call_predicate_truthy(&pred, shown, &ctx).await?.then_some(request))
+    })
+    .await
+    .into_js_with(&ctx)?;
+  Ok(RequestJs::new_with_page(request?, page))
 }
 
 /// Response-side twin of [`wait_request_predicate`].
@@ -236,46 +197,20 @@ pub(crate) async fn wait_response_predicate<'js>(
   pred: rquickjs::Function<'js>,
   timeout_ms: u64,
 ) -> rquickjs::Result<crate::bindings::network::ResponseJs> {
+  use crate::bindings::network::ResponseJs;
   use ferridriver::events::PageEvent;
-  use rquickjs::class::Class;
-  let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-  loop {
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
-      return Err(crate::bindings::convert::throw_named(
-        &ctx,
-        "TimeoutError",
-        format!("Timeout {timeout_ms}ms exceeded while waiting for response"),
-      ));
-    }
-    match tokio::time::timeout(remaining, rx.recv()).await {
-      Ok(Some(PageEvent::Response(resp))) => {
-        let probe = crate::bindings::network::ResponseJs::new_with_page(resp.clone(), Arc::clone(&page));
-        let inst = Class::instance(ctx.clone(), probe)?;
-        if call_predicate_truthy(&pred, inst, &ctx).await? {
-          return Ok(crate::bindings::network::ResponseJs::new_with_page(
-            resp,
-            Arc::clone(&page),
-          ));
-        }
-      },
-      Ok(Some(_)) => {},
-      Ok(None) => {
-        return Err(crate::bindings::convert::throw_named(
-          &ctx,
-          "Error",
-          "page closed while waiting for response",
-        ));
-      },
-      Err(_) => {
-        return Err(crate::bindings::convert::throw_named(
-          &ctx,
-          "TimeoutError",
-          format!("Timeout {timeout_ms}ms exceeded while waiting for response"),
-        ));
-      },
-    }
-  }
+  let response: rquickjs::Result<_> = rx
+    .first_accepted("response", timeout_ms, async |event| {
+      let PageEvent::Response(response) = event else {
+        return Ok(None);
+      };
+      let shown = ResponseJs::new_with_page(response.clone(), Arc::clone(&page));
+      let shown = rquickjs::class::Class::instance(ctx.clone(), shown)?;
+      Ok(call_predicate_truthy(&pred, shown, &ctx).await?.then_some(response))
+    })
+    .await
+    .into_js_with(&ctx)?;
+  Ok(ResponseJs::new_with_page(response?, page))
 }
 
 impl super::PageJs {

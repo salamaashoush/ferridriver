@@ -748,27 +748,62 @@ impl<E: EmitterEvent> EventSubscription<E> {
   where
     F: Fn(&E) -> bool,
   {
-    // Playwright's `timeout: 0` waits without a limit.
-    let deadline = (timeout_ms > 0).then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms));
-    loop {
-      let remaining = match deadline {
-        Some(deadline) => deadline.saturating_duration_since(tokio::time::Instant::now()),
-        None => std::time::Duration::MAX,
-      };
-      if remaining.is_zero() {
-        return Err(crate::error::FerriError::timeout("waiting for event", timeout_ms));
-      }
-      match tokio::time::timeout(remaining, self.recv()).await {
-        Ok(Some(event)) if predicate(&event) => return Ok(event),
-        Ok(Some(_)) => {},
-        Ok(None) => {
-          return Err(crate::error::FerriError::target_closed(Some(
-            "event channel closed".into(),
-          )));
-        },
-        Err(_) => return Err(crate::error::FerriError::timeout("waiting for event", timeout_ms)),
-      }
+    let found = self
+      .first_accepted("event", timeout_ms, move |event| {
+        let taken = predicate(&event).then_some(event);
+        std::future::ready(Ok::<_, std::convert::Infallible>(taken))
+      })
+      .await?;
+    match found {
+      Ok(event) => Ok(event),
+      Err(never) => match never {},
     }
+  }
+
+  /// The first thing `accept` makes of an event. `accept` answers in its own
+  /// time, one event after the other, and is asked no more once `timeout_ms`
+  /// is over, 0 being never. `awaited` says in the timeout what did not come.
+  ///
+  /// It runs wherever this future is polled, so a binding whose predicate has
+  /// to stay on one thread awaits this there.
+  ///
+  /// # Errors
+  ///
+  /// The timeout, or the emitter being dropped. What `accept` itself fails
+  /// with is the inner error.
+  pub async fn first_accepted<T, X, F, Fut>(
+    &mut self,
+    awaited: &str,
+    timeout_ms: u64,
+    mut accept: F,
+  ) -> crate::error::Result<std::result::Result<T, X>>
+  where
+    F: FnMut(E) -> Fut,
+    Fut: Future<Output = std::result::Result<Option<T>, X>>,
+  {
+    let accepted = async {
+      while let Some(event) = self.recv().await {
+        match accept(event).await {
+          Ok(None) => {},
+          Ok(Some(found)) => return Ok(Ok(found)),
+          Err(error) => return Ok(Err(error)),
+        }
+      }
+      Err(crate::error::FerriError::target_closed(Some(
+        "event channel closed".into(),
+      )))
+    };
+    if timeout_ms == 0 {
+      return accepted.await;
+    }
+    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), accepted)
+      .await
+      .unwrap_or_else(|_| {
+        Err(crate::error::FerriError::timeout(
+          format!("waiting for {awaited}"),
+          timeout_ms,
+        ))
+      })
   }
 }
 

@@ -368,30 +368,19 @@ impl BrowserContextJs {
         },
         ContextWait::Matching(rx, predicate) => (rx, predicate),
       };
-      let deadline = (timeout != 0).then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(timeout));
-      loop {
-        let next = match deadline {
-          Some(deadline) => tokio::time::timeout_at(deadline, rx.recv()).await.ok(),
-          None => Some(rx.recv().await),
-        };
-        let Some(next) = next else {
-          return Err(throw_named(
-            &ctx,
-            "TimeoutError",
-            format!("Timeout {timeout}ms exceeded while waiting for event \"{event}\""),
-          ));
-        };
-        let Some(ev) = next else {
-          return Err(throw_named(&ctx, "Error", "context closed while waiting for event"));
-        };
+      rx.first_accepted(&format!("event \"{event}\""), timeout, async |ev| {
         if !ferridriver::events::ContextEvent::matches_name(&event, &ev) {
-          continue;
+          return Ok(None);
         }
-        let arg = context_event_to_js(&ctx, ev.clone())?;
-        if crate::bindings::page::call_predicate_truthy(&predicate, arg, &ctx).await? {
-          return context_event_to_js(&ctx, ev);
-        }
-      }
+        let arg = context_event_to_js(&ctx, ev)?;
+        Ok(
+          crate::bindings::page::call_predicate_truthy(&predicate, arg.clone(), &ctx)
+            .await?
+            .then_some(arg),
+        )
+      })
+      .await
+      .into_js_with(&ctx)?
     })
   }
 }
