@@ -285,10 +285,12 @@ pub(crate) async fn screenshot_page(page: &Page, options: &ScreenshotOptions) ->
       // Firefox reports the scrolling box before the reflow that adds a
       // vertical scrollbar has run, so the same page measured 400px or
       // 385px wide depending on which side of that flush it landed.
-      page
-        .inner
-        .evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
-        .await?;
+      if reflows_after_measuring(&page.inner) {
+        page
+          .inner
+          .evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+          .await?;
+      }
       let full = full_page_size(page).await?;
       let fits_viewport = full.width <= viewport.width && full.height <= viewport.height;
       let document_rect = match options.clip {
@@ -502,6 +504,18 @@ async fn original_viewport_size(page: &Page) -> Result<Size> {
   )
   .await?;
   size_of(&value).ok_or_else(|| FerriError::backend("could not read the viewport size"))
+}
+
+/// Everything but Chromium and Playwright's `WebKit`, which lay the page out
+/// before they answer.
+fn reflows_after_measuring(page: &AnyPage) -> bool {
+  match page {
+    AnyPage::Cdp(_) => false,
+    #[cfg(feature = "webkit")]
+    AnyPage::WebKit(_) => false,
+    #[cfg(any(feature = "firefox", feature = "webdriver"))]
+    _ => true,
+  }
 }
 
 async fn full_page_size(page: &Page) -> Result<Size> {
