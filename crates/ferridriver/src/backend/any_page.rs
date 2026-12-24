@@ -1220,6 +1220,17 @@ impl AnyPage {
     page_dispatch!(self, set_extra_http_headers(headers))
   }
 
+  /// Backs [`crate::ContextRef::set_geolocation`]. `None` takes the
+  /// position away, which an options bag without one leaves alone.
+  ///
+  /// # Errors
+  ///
+  /// `FerriError::Unsupported` over Classic `WebDriver`, and otherwise the error of the active
+  /// backend's `set_geolocation`.
+  pub async fn set_geolocation(&self, position: Option<crate::options::Geolocation>) -> Result<()> {
+    page_dispatch!(self, set_geolocation(position))
+  }
+
   /// Set (or clear) HTTP credentials. Backs
   /// [`crate::ContextRef::set_http_credentials`] (Playwright
   /// `browserContext.setHTTPCredentials(creds | null)`).

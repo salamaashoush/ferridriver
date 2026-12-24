@@ -341,16 +341,8 @@ impl CdpPage {
     if let Some(h) = opts.extra_http_headers.as_ref() {
       pending.push(("extraHTTPHeaders", Box::pin(self.configure(extra_headers(h)))));
     }
-    if let Some(g) = opts.geolocation {
-      pending.push((
-        "geolocation",
-        Box::pin(self.configure(SetGeolocationOverride {
-          latitude: Some(g.latitude),
-          longitude: Some(g.longitude),
-          accuracy: Some(g.accuracy),
-          ..SetGeolocationOverride::default()
-        })),
-      ));
+    if let Some(position) = opts.geolocation {
+      pending.push(("geolocation", Box::pin(self.set_geolocation(Some(position)))));
     }
     if opts.permissions.is_some() || !opts.origin_permissions.is_empty() {
       pending.push((
@@ -366,6 +358,19 @@ impl CdpPage {
         }),
       ));
     }
+  }
+
+  /// Playwright's `crPage._updateGeolocation`: an override that names no
+  /// position emulates one being unavailable.
+  pub(crate) async fn set_geolocation(&self, position: Option<crate::options::Geolocation>) -> Result<()> {
+    self
+      .configure(SetGeolocationOverride {
+        latitude: position.map(|at| at.latitude),
+        longitude: position.map(|at| at.longitude),
+        accuracy: position.map(|at| at.accuracy),
+        ..SetGeolocationOverride::default()
+      })
+      .await
   }
 
   /// Queue offline, network-conditions, and CPU-throttling emulation commands.

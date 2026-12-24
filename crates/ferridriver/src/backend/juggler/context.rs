@@ -130,10 +130,6 @@ impl JugglerContext {
     sent.map(|_| ())
   }
 
-  fn was_set<C: Command>(&self) -> bool {
-    lock(&self.scope.settings).contains_key(C::METHOD)
-  }
-
   /// Give the context the settings of `options`, before it has a page.
   ///
   /// # Errors
@@ -230,18 +226,8 @@ impl JugglerContext {
     if let Some(credentials) = &options.http_credentials {
       settings.push(Box::pin(self.set_http_credentials(Some(credentials))));
     }
-    if options.geolocation.is_some() || self.was_set::<SetGeolocationOverride<'_>>() {
-      settings.push(Box::pin(async move {
-        let command = SetGeolocationOverride {
-          browser_context_id: id,
-          geolocation: options.geolocation.map(|at| Geolocation {
-            latitude: at.latitude,
-            longitude: at.longitude,
-            accuracy: Some(at.accuracy),
-          }),
-        };
-        self.set(&command).await
-      }));
+    if options.geolocation.is_some() {
+      settings.push(Box::pin(self.set_geolocation(options.geolocation)));
     }
     if let Some(offline) = options.offline {
       settings.push(Box::pin(async move {
@@ -255,6 +241,20 @@ impl JugglerContext {
     settings.push(Box::pin(self.grant_permissions(options)));
     futures::future::try_join_all(settings).await?;
     Ok(())
+  }
+
+  /// # Errors
+  /// When the context is gone.
+  pub async fn set_geolocation(&self, position: Option<crate::options::Geolocation>) -> Result<()> {
+    let command = SetGeolocationOverride {
+      browser_context_id: self.id(),
+      geolocation: position.map(|at| Geolocation {
+        latitude: at.latitude,
+        longitude: at.longitude,
+        accuracy: Some(at.accuracy),
+      }),
+    };
+    self.set(&command).await
   }
 
   async fn set_viewport(&self, viewport: Option<ViewportConfig>, options: &BrowserContextOptions) -> Result<()> {

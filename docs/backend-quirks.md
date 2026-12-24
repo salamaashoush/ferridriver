@@ -119,6 +119,12 @@ the layer you are about to change.
   on its first read, so after `context.setUserAgent` such a page shows the old
   value until it navigates.
 
+- **A cleared position is still handed to the next page that asks.**
+  `Playwright.setGeolocationOverride` without a `geolocation` tells the open
+  watches that the position is unavailable, but WebKit keeps the last one and
+  gives it to whoever starts asking later, in Playwright too. Firefox is the
+  other way round: a later request fails and an open watch hears nothing.
+
 ## BiDi
 
 - **BiDi marks referenced elements with `data-fdref="<id>"`.** `innerHTML`

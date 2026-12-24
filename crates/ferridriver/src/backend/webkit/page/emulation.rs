@@ -293,26 +293,33 @@ impl WebKitPage {
       Ok::<(), FerriError>(())
     };
     let geo_fut = async {
-      if let Some(g) = opts.geolocation {
-        let now = std::time::SystemTime::now()
-          .duration_since(std::time::UNIX_EPOCH)
-          .unwrap_or_default();
-        let _ = self
-          .browser
-          .send(&playwright::SetGeolocationOverride {
-            browser_context_id: Some(ctx),
-            geolocation: Some(playwright::Geolocation {
-              timestamp: now.as_secs_f64() * 1000.0,
-              latitude: g.latitude,
-              longitude: g.longitude,
-              accuracy: g.accuracy,
-            }),
-          })
-          .await;
+      match opts.geolocation {
+        Some(position) => self.set_geolocation(Some(position)).await,
+        None => Ok(()),
       }
     };
-    let (r_locale, ()) = tokio::join!(locale_fut, geo_fut);
-    r_locale
+    let (locale, geolocation) = tokio::join!(locale_fut, geo_fut);
+    locale.and(geolocation)
+  }
+
+  pub(crate) async fn set_geolocation(&self, position: Option<crate::options::Geolocation>) -> Result<()> {
+    let now = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .unwrap_or_default();
+    self
+      .browser
+      .send(&playwright::SetGeolocationOverride {
+        browser_context_id: self.context_id.as_deref(),
+        geolocation: position.map(|at| playwright::Geolocation {
+          timestamp: now.as_secs_f64() * 1000.0,
+          latitude: at.latitude,
+          longitude: at.longitude,
+          accuracy: at.accuracy,
+        }),
+      })
+      .await
+      .map(|_| ())
+      .map_err(conn_err)
   }
 
   /// # Errors

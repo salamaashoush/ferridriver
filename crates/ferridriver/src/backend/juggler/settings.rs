@@ -33,6 +33,10 @@ impl JugglerPage {
     self.context.apply(options).await
   }
 
+  pub(crate) async fn set_geolocation(&self, position: Option<crate::options::Geolocation>) -> Result<()> {
+    self.context.set_geolocation(position).await
+  }
+
   /// # Errors
   /// When the page goes away.
   pub async fn emulate_viewport(&self, viewport: &ViewportConfig) -> Result<()> {

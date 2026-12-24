@@ -280,8 +280,8 @@ impl BidiPage {
         Ok(())
       }),
     ));
-    if let Some(g) = opts.geolocation {
-      tasks.push(("geolocation", Box::pin(self.emulate_geolocation(g))));
+    if let Some(position) = opts.geolocation {
+      tasks.push(("geolocation", Box::pin(self.set_geolocation(Some(position)))));
     }
     if let Some(o) = opts.offline {
       tasks.push(("offline", Box::pin(self.emulate_offline(o))));
@@ -316,12 +316,12 @@ impl BidiPage {
     }
   }
 
-  async fn emulate_geolocation(&self, position: crate::options::Geolocation) -> Result<()> {
+  pub(crate) async fn set_geolocation(&self, position: Option<crate::options::Geolocation>) -> Result<()> {
     let command = SetGeolocationOverride {
-      coordinates: Some(Some(GeolocationCoordinates {
-        latitude: position.latitude,
-        longitude: position.longitude,
-        accuracy: Some(position.accuracy),
+      coordinates: Some(position.map(|at| GeolocationCoordinates {
+        latitude: at.latitude,
+        longitude: at.longitude,
+        accuracy: Some(at.accuracy),
         ..Default::default()
       })),
       contexts: Some(&[&self.context_id]),

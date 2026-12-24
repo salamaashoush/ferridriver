@@ -13,7 +13,6 @@
 use std::sync::Arc;
 
 use ferridriver::backend::AnyPage;
-use ferridriver::cdp::emulation::ClearGeolocationOverride;
 use ferridriver::options::{
   BrowserContextOptions, EmulateMediaOptions, Geolocation, MediaOverride, ScreenSize, ViewportOption,
 };
@@ -566,21 +565,20 @@ async fn apply_geolocation(
     return Ok(());
   }
   if resolved.clear_geolocation {
-    if backend == BackendKind::Chromium {
-      for target in target_pages {
-        if let Ok(cdp) = ctx_ref.new_cdp_session(target).await {
-          let _ = cdp.execute(&ClearGeolocationOverride {}).await;
-          let _ = cdp.detach().await;
-        }
-      }
-      push_unique(&mut result.applied, "clearGeolocation");
-    } else {
-      match ctx_ref.set_geolocation(None).await {
-        Ok(()) => push_unique(&mut result.applied, "clearGeolocation"),
-        Err(err) if is_unsupported_error(&err) => push_unique(&mut result.unsupported, "clearGeolocation"),
+    let mut unsupported = false;
+    for target in target_pages {
+      match target.inner().set_geolocation(None).await {
+        Ok(()) => {},
+        Err(err) if is_unsupported_error(&err) => unsupported = true,
         Err(err) => return Err(format!("clearing geolocation: {err}")),
       }
     }
+    let bucket = if unsupported {
+      &mut result.unsupported
+    } else {
+      &mut result.applied
+    };
+    push_unique(bucket, "clearGeolocation");
   } else if let Some(geo) = resolved.geolocation {
     let _ = ctx_ref.grant_permissions(["geolocation"]).await;
     let opts = BrowserContextOptions {

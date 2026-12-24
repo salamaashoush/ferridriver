@@ -41,6 +41,10 @@ impl WebDriverPage {
     set_http_credentials(_credentials: Option<Vec<crate::options::HttpCredentials>>) -> (),
     "Classic WebDriver does not expose HTTP authentication interception"
   );
+  unavailable!(
+    set_geolocation(_position: Option<crate::options::Geolocation>) -> (),
+    "Classic WebDriver does not expose geolocation emulation"
+  );
   unavailable!(reset_permissions() -> (), "Classic WebDriver does not expose browser permission overrides");
   unavailable!(
     start_tracing(_categories: Option<&[String]>) -> (),

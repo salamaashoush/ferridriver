@@ -375,20 +375,34 @@ impl ContextRef {
   }
 
   /// Playwright: `browserContext.setGeolocation(geolocation | null)` —
-  /// mutates the options bag and re-applies to every open page; `None`
-  /// clears the override.
+  /// for the pages open now and the ones opened later. `None` ends the
+  /// emulation.
   ///
   /// # Errors
   ///
-  /// Returns an error if re-application fails on any page.
+  /// Returns an error if the browser refuses the change for any page.
   pub async fn set_geolocation(&self, geolocation: Option<crate::options::Geolocation>) -> Result<()> {
     self
       .traced(
         "setGeolocation",
         serde_json::json!({ "geolocation": geolocation.is_some() }),
-        self.mutate_options(|o| o.geolocation = geolocation),
+        self.set_geolocation_untraced(geolocation),
       )
       .await
+  }
+
+  async fn set_geolocation_untraced(&self, geolocation: Option<crate::options::Geolocation>) -> Result<()> {
+    let composite = self.key.to_composite();
+    {
+      let state = self.state.read().await;
+      let mut opts = state.get_context_options(&composite).unwrap_or_default();
+      opts.geolocation = geolocation;
+      state.set_context_options(&composite, opts);
+    }
+    for page in self.discover_pages().await? {
+      page.inner().set_geolocation(geolocation).await?;
+    }
+    Ok(())
   }
 
   /// Playwright: `browserContext.setExtraHTTPHeaders(headers)`.
