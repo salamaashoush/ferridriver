@@ -292,7 +292,7 @@ async fn a_wait_passes_over_what_its_predicate_turns_down() {
     .wait_for_event(crate::event::Load, 1_000)
     .matching(move |()| counting.fetch_add(1, Ordering::SeqCst) == 1);
   emitter.emit(PageEvent::Load);
-  emitter.emit(PageEvent::Close);
+  emitter.emit(PageEvent::DomContentLoaded);
   emitter.emit(PageEvent::Load);
   assert!(second.await.is_ok());
   assert_eq!(seen.load(Ordering::SeqCst), 2);
@@ -303,6 +303,72 @@ async fn a_wait_ends_at_the_timeout_set_on_it() {
   let emitter = EventEmitter::new();
   let wait = emitter.wait_for_event(crate::event::Load, 0).timeout(20);
   assert!(matches!(wait.await, Err(crate::error::FerriError::Timeout { .. })));
+}
+
+#[tokio::test]
+async fn a_wait_claims_one_event_and_a_picky_one_every() {
+  let emitter = EventEmitter::new();
+  let any = emitter.wait_for_event("dialog", 0);
+  assert!(emitter.claim("dialog"));
+  assert!(!emitter.claim("dialog"));
+  drop(any);
+
+  let picky = emitter.wait_for_event("dialog", 0).matching(|_| false);
+  assert!(emitter.claim("dialog") && emitter.claim("dialog"));
+  drop(picky);
+  assert!(!emitter.claim("dialog"));
+
+  emitter.on("dialog", |_| {});
+  assert!(emitter.claim("dialog") && emitter.claim("dialog"));
+}
+
+#[tokio::test]
+async fn a_wait_ends_when_its_page_does() {
+  let emitter = EventEmitter::new();
+  let load = emitter.wait_for_event(crate::event::Load, 0);
+  let close = emitter.wait_for_event(crate::event::Close, 0);
+  emitter.emit(PageEvent::Close);
+  assert!(load.await.unwrap_err().is_target_closed_error());
+  close.await.unwrap();
+
+  let load = emitter.wait_for_event(crate::event::Load, 0);
+  let crash = emitter.wait_for_event(crate::event::Crash, 0);
+  emitter.emit(PageEvent::Crash);
+  assert!(load.await.unwrap_err().to_string().contains("Page crashed"));
+  crash.await.unwrap();
+}
+
+#[tokio::test]
+async fn predicates_add_up_and_one_can_be_awaited() {
+  let emitter = EventEmitter::new();
+  let navigated = |url: &str| {
+    emitter.emit(PageEvent::FrameNavigated(crate::backend::FrameInfo {
+      frame_id: "main".to_owned(),
+      parent_frame_id: None,
+      name: String::new(),
+      url: url.to_owned(),
+    }));
+  };
+  let wait = || {
+    emitter
+      .wait_for_event(crate::event::FrameNavigated, 1_000)
+      .matching(|frame| frame.url.contains('a'))
+      .matching(|frame| frame.url.contains('b'))
+  };
+  let both = wait();
+  let asked = wait().first_accepted(async |frame: crate::backend::FrameInfo| {
+    tokio::task::yield_now().await;
+    match frame.url.len() {
+      2 => Ok(None),
+      3 => Ok(Some(frame.url)),
+      _ => Err("too long"),
+    }
+  });
+  for url in ["a", "b", "ab", "abc"] {
+    navigated(url);
+  }
+  assert_eq!(both.await.unwrap().url, "ab");
+  assert_eq!(asked.await.unwrap(), Ok("abc".to_owned()));
 }
 
 #[tokio::test]

@@ -59,7 +59,7 @@ let you pin a backend explicitly.
   `markdown`, `evaluate`, `evaluate_handle`, `screenshot`, `pdf`, `route`,
   `wait_for_url`, `wait_for_load_state`, `wait_for_navigation`,
   `wait_for_event`, `wait_for_request`, `wait_for_response`,
-  `wait_for_dialog`, `wait_for_file_chooser`, `wait_for_download`,
+  `expect_event`, `expect_popup`, `expect_download`, `expect_dialog`,
   `add_init_script`, `expose_function`, `set_extra_http_headers`,
   `emulate_media`, `set_viewport_size`, `start_tracing`, `stop_tracing`,
   `keyboard()`, `mouse()`, `touchscreen()`, plus the shorthand action and

@@ -344,6 +344,12 @@ impl BrowserState {
       Arc::clone(&ctx.dialog_log),
     );
     let _ = page.dialog_manager().register_context_bridge(context_events.clone());
+    if context_events.has_listener("download") {
+      let page = page.clone();
+      tokio::spawn(async move {
+        let _ = page.enable_download_behavior().await;
+      });
+    }
 
     // Install the page→context bridge inline on the page's event dispatcher
     // (once per registered page). Running inline avoids spawning a second

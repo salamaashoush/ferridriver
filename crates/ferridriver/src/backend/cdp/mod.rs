@@ -757,7 +757,7 @@ pub struct CdpPageInner {
   /// Mirrors Playwright's `_updateFileChooserInterception` lazy
   /// enabling: the CDP command fires once, the first time a user
   /// shows interest (`page.on('filechooser', ...)`,
-  /// `wait_for_file_chooser`, etc.). With no listener registered the
+  /// `wait_for_event`, etc.). With no listener registered the
   /// command is never sent — saves one RTT per page in workloads
   /// that don't use file pickers.
   pub file_chooser_intercept_enabled: Arc<std::sync::atomic::AtomicBool>,
@@ -767,7 +767,7 @@ pub struct CdpPageInner {
   /// Idempotency latch for `Browser.setDownloadBehavior`. Lazy
   /// enabling: the CDP command fires once, the first time a user
   /// shows interest in downloads (`page.on('download', ...)`,
-  /// `wait_for_download`, etc.). Saves one RTT per page on workloads
+  /// `wait_for_event`, etc.). Saves one RTT per page on workloads
   /// that don't trigger downloads. Note: `apply_context_options`
   /// still fires the command when `accept_downloads` is explicitly
   /// set in the bag, so opt-in callers keep working without needing

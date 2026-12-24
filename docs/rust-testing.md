@@ -370,12 +370,19 @@ Event waits arm before the triggering action runs, so nothing races:
 
 ```rust
 let (download, ()) = page.expect_download(|| page.click("#export")).await?;
-let (msg, ()) = page.expect_console(|| page.click("button")).await?;
+let (msg, ()) = page
+    .expect_console(|| page.click("button"))
+    .matching(|message| message.text().contains("saved"))
+    .timeout(5_000)
+    .await?;
+let (tab, ()) = context.expect_page(|| page.click("a[target=_blank]")).await?;
 ```
 
-(`expect_dialog`, `expect_request`, `expect_response`, `expect_websocket`,
-`expect_file_chooser`, `expect_page_error`, and the generic
-`expect_event(event, action)` follow the same shape.)
+(`expect_popup`, `expect_dialog`, `expect_request`, `expect_response`,
+`expect_websocket`, `expect_worker`, `expect_file_chooser`, `expect_page_error`,
+and the generic `expect_event(event, action)` follow the same shape. A context
+has those of its own events, and a browser `expect_context`.) A dialog that is
+expected or waited for stays open until you accept or dismiss it.
 
 Listeners name the event by type and are handed what it carries. The same types
 name what to wait for; a name as text works too, and gives the whole `PageEvent`:

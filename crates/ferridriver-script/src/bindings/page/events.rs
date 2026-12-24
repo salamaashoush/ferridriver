@@ -1,15 +1,11 @@
-//! Page-event plumbing: name matching, subscription draining, event →
-//! live JS object conversion, and the predicate wait loops.
+//! Page-event plumbing: event → live JS object conversion, and the
+//! predicate wait loops.
 
 use std::sync::Arc;
 
 use ferridriver::Page;
 
 use crate::bindings::convert::FerriResultCtxExt;
-
-pub(crate) fn match_event_name(name: &str, ev: &ferridriver::events::PageEvent) -> bool {
-  ferridriver::events::event_name_matches(name, ev)
-}
 
 /// Lift a core [`ferridriver::events::PageEvent`] into the live class
 /// instance Playwright hands to listeners: `ConsoleMessage`, `Request`,

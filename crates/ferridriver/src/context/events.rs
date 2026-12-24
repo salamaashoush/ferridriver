@@ -7,8 +7,44 @@ use crate::page::Page;
 
 use super::{BrowserContext, bind_source};
 
+crate::events::expect_events!(BrowserContext, ContextEvent {
+  /// [`Self::expect_event`] for the page `action` opens in the context.
+  expect_page: Page => Page;
+  /// [`Self::expect_event`] for the download `action` starts.
+  expect_download: Download => crate::download::Download;
+  /// [`Self::expect_event`] for the dialog `action` opens, which stays open
+  /// until it is accepted or dismissed.
+  expect_dialog: Dialog => crate::dialog::Dialog;
+  /// [`Self::expect_event`] for what `action` has a page log.
+  expect_console: Console => crate::console_message::ConsoleMessage;
+  /// [`Self::expect_event`] for the request `action` makes.
+  expect_request: Request => crate::network::Request;
+  /// [`Self::expect_event`] for the response to what `action` requests.
+  expect_response: Response => crate::network::Response;
+  /// [`Self::expect_event`] for the service worker `action` registers.
+  expect_service_worker: ServiceWorker => crate::worker::Worker;
+  /// [`Self::expect_event`] for the error `action` has a page throw.
+  expect_web_error: WebError => crate::web_error::WebError;
+});
+
 impl BrowserContext {
   // ── Context-level events ────────────────────────────────────────────────
+
+  /// Have the browser report the downloads of the pages open now, which it
+  /// does only once told. A page opened later is told as it is opened.
+  fn lazy_enable_for_event(&self, event_name: &str) {
+    if event_name != "download" {
+      return;
+    }
+    let pages = self
+      .page_registry()
+      .map_or_default(|pages| pages.open(&self.key.to_composite()));
+    self.events.spawn(async move {
+      for page in pages {
+        let _ = page.enable_download_behavior().await;
+      }
+    });
+  }
 
   /// Call `listener` with what each `event` of the context brings. Returns
   /// an id for [`Self::off`].
@@ -21,6 +57,7 @@ impl BrowserContext {
     event: K,
     listener: impl Fn(K::Payload) + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
+    self.lazy_enable_for_event(event.name());
     self.events.on(event, listener)
   }
 
@@ -33,6 +70,7 @@ impl BrowserContext {
     event: K,
     listener: impl Fn(K::Payload) -> Fut + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
+    self.lazy_enable_for_event(event.name());
     self.events.on_async(event, listener)
   }
 
@@ -42,6 +80,7 @@ impl BrowserContext {
     event: K,
     listener: impl Fn(K::Payload) + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
+    self.lazy_enable_for_event(event.name());
     self.events.once(event, listener)
   }
 
@@ -57,6 +96,7 @@ impl BrowserContext {
     event: K,
     listener: impl Fn(K::Payload) + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
+    self.lazy_enable_for_event(event.name());
     self.events.prepend(event, listener)
   }
 
@@ -66,6 +106,7 @@ impl BrowserContext {
     event: K,
     listener: impl Fn(K::Payload) + Send + Sync + 'static,
   ) -> crate::events::ListenerId {
+    self.lazy_enable_for_event(event.name());
     self.events.prepend_once(event, listener)
   }
 
@@ -115,6 +156,7 @@ impl BrowserContext {
     &self,
     event: K,
   ) -> crate::events::EventWait<crate::events::ContextEvent, K::Payload> {
+    self.lazy_enable_for_event(event.name());
     self.events.wait_for_event(event, self.default_timeout())
   }
 

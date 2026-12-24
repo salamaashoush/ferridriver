@@ -14,7 +14,7 @@
 //!     let _ = chooser.set_files(InputFiles::Paths(vec!["/tmp/a.txt".into()]), None).await;
 //! });
 //!
-//! let chooser = page.wait_for_file_chooser(5_000).await?;
+//! let chooser = page.wait_for_event(event::FileChooser).await?;
 //! chooser.set_files(InputFiles::Paths(vec!["/tmp/a.txt".into()]), None).await?;
 //! ```
 //!
@@ -219,27 +219,13 @@ impl FileChooserManager {
     }
   }
 
-  /// Register the default emitter-bridge handler: every page installs
-  /// one at construction time so `page.events().on("filechooser", cb)`
-  /// continues to deliver live [`FileChooser`] handles to broadcast
-  /// listeners. The handler inspects the emitter's named-listener
-  /// count via [`crate::events::EventEmitter::has_listener`]:
-  ///
-  /// * **When a named `filechooser` listener is registered**, the
-  ///   handler emits [`crate::events::PageEvent::FileChooser`] on the
-  ///   broadcast and returns `true`, claiming ownership synchronously.
-  ///   The downstream listener task runs asynchronously and may
-  ///   eventually call `chooser.set_files(...)`.
-  /// * **When no named listener is present**, the handler returns
-  ///   `false`. Any handler registered directly via
-  ///   [`Self::add_handler`] (e.g. one-shot listener installed by
-  ///   [`crate::page::Page::wait_for_file_chooser`]) may still claim
-  ///   the chooser. If nobody claims, [`Self::did_open`] disposes the
-  ///   element.
+  /// Hand the page's file choosers to its `filechooser` listeners and waits.
+  /// Every page has this from the start. One none of them claims at once is
+  /// left to the other handlers, and then disposed of by [`Self::did_open`].
   #[must_use]
   pub fn register_emitter_bridge(&self, events: crate::events::EventEmitter) -> FileChooserHandlerId {
     self.add_handler(Arc::new(move |chooser: &FileChooser| {
-      if events.has_listener("filechooser") {
+      if events.claim("filechooser") {
         events.emit(crate::events::PageEvent::FileChooser(chooser.clone()));
         true
       } else {

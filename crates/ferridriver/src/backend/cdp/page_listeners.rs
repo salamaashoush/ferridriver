@@ -534,7 +534,7 @@ impl CdpPage {
       // We do NOT fire `Browser.setDownloadBehavior` here. Mirrors
       // Playwright's lazy pattern: download behaviour is configured
       // when a `download` listener registers (`page.on('download', ...)`,
-      // `wait_for_download`) — see `enable_download_behavior` below.
+      // `wait_for_event`) — see `enable_download_behavior` below.
       // Saves one RTT per page when no test uses downloads. Note:
       // `apply_context_options` still fires `setDownloadBehavior` when
       // the `BrowserContextOptions.accept_downloads` field is

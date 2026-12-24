@@ -15,7 +15,7 @@
 //!     let _ = download.save_as("/tmp/saved.bin").await;
 //! });
 //!
-//! let download = page.wait_for_download(5_000).await?;
+//! let download = page.wait_for_event(event::Download).await?;
 //! download.save_as("/tmp/x.bin").await?;
 //! ```
 //!
@@ -613,20 +613,13 @@ impl DownloadManager {
     guard.iter().find(|d| d.guid() == guid).cloned()
   }
 
-  /// Register the default emitter-bridge handler: every page installs
-  /// one at `attach_listeners` time so `page.events().on("download", cb)`
-  /// delivers live [`Download`] handles on the broadcast. See
-  /// [`crate::file_chooser::FileChooserManager::register_emitter_bridge`]
-  /// for the underlying rationale.
+  /// Tell the page's `download` listeners of its downloads, and through them
+  /// its context's. Every page has this from the start.
   #[must_use]
   pub fn register_emitter_bridge(&self, events: crate::events::EventEmitter) -> DownloadHandlerId {
     self.add_handler(Arc::new(move |download: &Download| {
-      if events.has_listener("download") {
-        events.emit(crate::events::PageEvent::Download(download.clone()));
-        true
-      } else {
-        false
-      }
+      events.emit(crate::events::PageEvent::Download(download.clone()));
+      true
     }))
   }
 }

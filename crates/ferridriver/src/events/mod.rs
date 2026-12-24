@@ -18,11 +18,14 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::event::EventKey;
 
+mod expect;
 #[cfg(test)]
 mod tests;
 mod types;
 mod wait;
 
+pub use expect::ExpectEvent;
+pub(crate) use expect::expect_events;
 pub use wait::EventWait;
 
 pub(crate) use types::exposed;
@@ -96,8 +99,8 @@ struct EmitterShared<E> {
   bridge: std::sync::OnceLock<EventBridge<E>>,
   listeners: std::sync::Mutex<Vec<ListenerSlot<E>>>,
   subscribers: std::sync::Mutex<Vec<SubscriberSlot<E>>>,
-  /// Events a pending [`Emitter::wait_for_event`] is waiting on, by id.
-  waiters: std::sync::Mutex<Vec<(u64, String)>>,
+  /// What each pending [`Emitter::wait_for_event`] is waiting on.
+  waiters: std::sync::Mutex<Vec<Waiter>>,
   /// Count of live consumers (`state_observer` + `bridge` + `listeners` +
   /// `subscribers`). Incremented (`SeqCst`) before a new consumer mints its
   /// `registered` sequence number and decremented only after removal, so
@@ -106,16 +109,39 @@ struct EmitterShared<E> {
   consumers: std::sync::atomic::AtomicUsize,
 }
 
+struct Waiter {
+  id: u64,
+  name: String,
+  /// Whether it may turn an event down, and so has to be asked about the
+  /// next one too.
+  picky: bool,
+}
+
 /// Unregisters a [`Emitter::wait_for_event`] waiter however its wait ends.
 struct WaiterGuard<E> {
   shared: std::sync::Weak<EmitterShared<E>>,
   id: u64,
 }
 
+impl<E> WaiterGuard<E> {
+  /// Have the waiter for `name` stay after the first event of that name.
+  fn turn_picky(&self, name: &str) {
+    if let Some(shared) = self.shared.upgrade() {
+      let mut waiters = lock_or_recover(&shared.waiters);
+      waiters.retain(|waiter| waiter.id != self.id);
+      waiters.push(Waiter {
+        id: self.id,
+        name: name.to_owned(),
+        picky: true,
+      });
+    }
+  }
+}
+
 impl<E> Drop for WaiterGuard<E> {
   fn drop(&mut self) {
     if let Some(shared) = self.shared.upgrade() {
-      lock_or_recover(&shared.waiters).retain(|(id, _)| *id != self.id);
+      lock_or_recover(&shared.waiters).retain(|waiter| waiter.id != self.id);
     }
   }
 }
@@ -465,7 +491,17 @@ impl<E: EmitterEvent> Emitter<E> {
       .any(|slot| slot.name == event_name)
       || lock_or_recover(&self.inner().shared.waiters)
         .iter()
-        .any(|(_, name)| name == event_name)
+        .any(|waiter| waiter.name == event_name)
+  }
+
+  /// [`Self::has_listener`], for whoever has one `event_name` to give away
+  /// and deals with it otherwise: a dialog is dismissed that nobody takes. A
+  /// pending [`Self::wait_for_event`] that takes whatever comes takes this
+  /// one, and not the next.
+  pub(crate) fn claim(&self, event_name: &str) -> bool {
+    let claimed = self.has_listener(event_name);
+    lock_or_recover(&self.inner().shared.waiters).retain(|waiter| waiter.picky || waiter.name != event_name);
+    claimed
   }
 
   /// Number of attached consumers: named listeners plus live raw
@@ -520,7 +556,11 @@ impl<E: EmitterEvent> Emitter<E> {
   pub fn wait_for_event<K: EventKey<E>>(&self, event: K, timeout_ms: u64) -> EventWait<E, K::Payload> {
     let id = NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
     let name = event.into_name();
-    lock_or_recover(&self.inner().shared.waiters).push((id, name.clone()));
+    lock_or_recover(&self.inner().shared.waiters).push(Waiter {
+      id,
+      name: name.clone(),
+      picky: false,
+    });
     let guard = WaiterGuard {
       shared: Arc::downgrade(&self.inner().shared),
       id,

@@ -149,7 +149,7 @@ impl AnyPage {
   /// `_updateFileChooserInterception` — the page-level listener
   /// loop is already subscribed to events, but the underlying
   /// browser only emits `fileChooserOpened` after we ask it to.
-  /// Called from `Page::wait_for_file_chooser` and
+  /// Called from `Page::wait_for_event` and
   /// `Page::on('filechooser', ...)`.
   ///
   /// # Errors
@@ -175,7 +175,7 @@ impl AnyPage {
   /// Idempotently fire the backend command that turns on download
   /// reporting. Lazy parity with Playwright's per-context
   /// `Browser.setDownloadBehavior` (`crBrowser.ts:354`). Called from
-  /// `Page::wait_for_download` and `Page::on('download', ...)`.
+  /// `Page::wait_for_event` and `Page::on('download', ...)`.
   ///
   /// # Errors
   ///

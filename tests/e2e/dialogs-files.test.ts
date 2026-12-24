@@ -271,6 +271,44 @@ describe('dialogs and files', () => {
     expect(await fs.promises.readFile(savePath, 'utf8')).toBe('fx-download-payload');
   });
 
+  test('listeners_hear_file_choosers_and_downloads', async ({ page }) => {
+    const heard: string[] = [];
+    page.on('filechooser', (chooser) => heard.push(`chooser ${(chooser as FileChooser).isMultiple()}`));
+    page.on('download', (download) => heard.push(`page ${(download as Download).suggestedFilename()}`));
+    await page.setContent('<input type=file multiple>');
+    await page.click('input');
+    await expect.poll(() => heard).toEqual(['chooser true']);
+    await gotoDownloadPage(page, '/fx/download');
+    await page.click('#dl');
+    await expect.poll(() => heard).toEqual(['chooser true', 'page greeting.txt']);
+  });
+
+  test('a_context_alone_hears_a_download', async ({ page, context }) => {
+    const heard = context.waitForEvent('download', { timeout: 15000 });
+    await gotoDownloadPage(page, '/fx/download');
+    await page.click('#dl');
+    const later = await context.newPage();
+    const again = context.waitForEvent('download', {
+      predicate: async (download: unknown) => (download as Download).page() === later,
+      timeout: 15000,
+    });
+    expect(((await heard) as Download).page()).toBe(page);
+    await gotoDownloadPage(later, '/fx/download');
+    await later.click('#dl');
+    expect(((await again) as Download).page()).toBe(later);
+  });
+
+  test('a_wait_with_a_predicate_takes_the_dialog', async ({ page }) => {
+    const waiting = page.waitForEvent('dialog', async (dialog) => {
+      if ((dialog as Dialog).message() === 'second') return true;
+      await (dialog as Dialog).dismiss();
+      return false;
+    });
+    const answers = page.evaluate(() => [confirm('first'), confirm('second')]);
+    await ((await waiting) as Dialog).accept();
+    expect(await answers).toEqual([false, true]);
+  });
+
   test('download_cancel_surfaces_failure', async ({ page }) => {
     if (overBidi()) {
       // Firefox's BiDi has no cancel command — Playwright's own BiDi

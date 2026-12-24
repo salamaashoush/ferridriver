@@ -384,7 +384,7 @@ pub(super) fn build_context_options(
   // `apply_context_options` fire `Browser.setDownloadBehavior` on
   // every per-test page, which is ~3-5ms per test on the bench's
   // tight loop. The page-level lazy `enable_download_behavior` (fired
-  // on first `wait_for_download` / `page.on('download')`) handles the
+  // on first `wait_for_event` / `page.on('download')`) handles the
   // CDP command when a test actually needs it. Tests that opt OUT
   // (`acceptDownloads: false`) still flow through, since opts.deny is
   // an explicit decision the bag has to encode.

@@ -178,6 +178,11 @@ fn agent_of(backend: Option<&crate::backend::AnyBrowser>) -> Option<Arc<str>> {
   backend.and_then(crate::backend::AnyBrowser::user_agent).map(Arc::from)
 }
 
+crate::events::expect_events!(Browser, BrowserEvent {
+  /// [`Self::expect_event`] for the context `action` makes.
+  expect_context: Context => BrowserContext;
+});
+
 impl Browser {
   fn from_inner(inner: BrowserInner) -> Self {
     Self {

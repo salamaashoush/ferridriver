@@ -333,6 +333,14 @@ impl EmitterEvent for PageEvent {
   fn matches_name(name: &str, event: &Self) -> bool {
     event_name_matches(name, event)
   }
+
+  fn ends(_: &str, event: &Self) -> Option<crate::error::FerriError> {
+    match event {
+      PageEvent::Close => Some(crate::error::FerriError::target_closed(None)),
+      PageEvent::Crash => Some(crate::error::FerriError::backend("Page crashed")),
+      _ => None,
+    }
+  }
 }
 
 // ── Context-level event system ─────────────────────────────────────────
@@ -420,6 +428,10 @@ impl EmitterEvent for ContextEvent {
         | ("serviceworker", ContextEvent::ServiceWorker(_))
         | ("close", ContextEvent::Close(_))
     )
+  }
+
+  fn ends(_: &str, event: &Self) -> Option<crate::error::FerriError> {
+    matches!(event, ContextEvent::Close(_)).then(|| crate::error::FerriError::target_closed(None))
   }
 }
 

@@ -4,29 +4,18 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use rquickjs::class::Class;
 use rquickjs::function::Opt;
 use rquickjs::promise::Promised;
-use rquickjs::{Ctx, Function, IntoJs, Value};
+use rquickjs::{Ctx, Function, Value};
 
 use super::PageJs;
-use super::events::{
-  call_predicate_truthy, match_event_name, page_event_to_js, wait_request_predicate, wait_response_predicate,
-};
+use super::events::{call_predicate_truthy, page_event_to_js, wait_request_predicate, wait_response_predicate};
 use super::options::{parse_wait_for_navigation_options, parse_wait_timeout, url_value_to_matcher};
 use crate::bindings::CallSite;
 use crate::bindings::convert::{FerriResultCtxExt, Null, arm_now, ms_f64_to_u64};
 use crate::bindings::network::{RequestJs, ResponseJs};
 
 type Pending<T> = Pin<Box<dyn Future<Output = ferridriver::Result<T>> + Send>>;
-
-/// What a `page.waitForEvent` listens with, armed at the call.
-enum Armed {
-  Events(ferridriver::EventSubscription<ferridriver::events::PageEvent>),
-  Dialog(Pending<ferridriver::dialog::Dialog>),
-  FileChooser(Pending<ferridriver::file_chooser::FileChooser>),
-  Download(Pending<ferridriver::download::Download>),
-}
 
 /// A `waitForRequest` / `waitForResponse` armed at the call: a JS
 /// predicate over the page's events, or the core wait for a URL.
@@ -133,7 +122,8 @@ impl PageJs {
     options_or_predicate: Opt<Value<'js>>,
   ) -> Promised<impl Future<Output = rquickjs::Result<Value<'js>>> + use<'js>> {
     let page = self.inner.clone();
-    let event_lc = event.to_ascii_lowercase();
+    let mut event = event;
+    event.make_ascii_lowercase();
     let options = arm_now(&ctx, || {
       let mut timeout_ms: Option<f64> = None;
       let mut predicate: Option<Function<'js>> = None;
@@ -154,62 +144,26 @@ impl PageJs {
     // Listening starts here, not at the promise's first poll: the caller's
     // next statement can fire the event while nothing has polled it yet (a
     // script that ends without awaiting, a run of synchronous code).
-    // `dialog`, `filechooser` and `download` without a predicate claim the
-    // live handle through a one-shot handler on the page's manager, which
-    // takes it synchronously with the backend event (Playwright's
-    // `addDialogHandler` + `dialogDidOpen` flow).
     let armed = options.map(|(timeout_ms, predicate)| {
-      let timeout = timeout_ms.map_or_else(|| page.default_timeout(), ms_f64_to_u64);
-      let armed = match (predicate.is_none(), event_lc.as_str()) {
-        (true, "dialog") => Armed::Dialog(Box::pin(page.wait_for_dialog(timeout))),
-        (true, "filechooser") => Armed::FileChooser(Box::pin(page.wait_for_file_chooser(timeout))),
-        (true, "download") => Armed::Download(Box::pin(page.wait_for_download(timeout))),
-        _ => Armed::Events(page.events().subscribe()),
-      };
-      (timeout, predicate, armed)
+      let mut wait = page.wait_for_event(event);
+      if let Some(timeout) = timeout_ms {
+        wait = wait.timeout(ms_f64_to_u64(timeout));
+      }
+      (wait, predicate)
     });
 
     Promised::from(call_site.scope(async move {
-      let (timeout, predicate, armed) = armed.map_err(|deferred| deferred.raise(&ctx))?;
-      let mut rx = match armed {
-        Armed::Events(rx) => rx,
-        Armed::Dialog(dialog) => {
-          let dialog = dialog.await.into_js_with(&ctx)?;
-          let instance = crate::bindings::identity::dialog_object(&ctx, dialog)?;
-          return instance.into_js(&ctx);
-        },
-        Armed::FileChooser(chooser) => {
-          let chooser = chooser.await.into_js_with(&ctx)?;
-          let instance = Class::instance(ctx.clone(), crate::bindings::file_chooser::FileChooserJs::new(chooser))?;
-          return instance.into_js(&ctx);
-        },
-        Armed::Download(download) => {
-          let download = download.await.into_js_with(&ctx)?;
-          let instance = Class::instance(ctx.clone(), crate::bindings::download::DownloadJs::new(download))?;
-          return instance.into_js(&ctx);
-        },
-      };
+      let (wait, predicate) = armed.map_err(|deferred| deferred.raise(&ctx))?;
       let Some(pred) = predicate else {
-        let name = event_lc.clone();
-        let ev = rx
-          .drain_until(move |e| match_event_name(&name, e), timeout)
-          .await
-          .into_js_with(&ctx)?;
-        return page_event_to_js(&ctx, &page, ev);
+        return page_event_to_js(&ctx, &page, wait.await.into_js_with(&ctx)?);
       };
-      // Predicate waits drain the broadcast for every event type — the
-      // emitter bridge claims dialog / filechooser / download live
-      // handles on behalf of broadcast listeners, so the predicate sees
-      // the same live object a `page.on` listener would.
-      rx.first_accepted(&format!("event '{event}'"), timeout, async |ev| {
-        if !match_event_name(&event_lc, &ev) {
-          return Ok(None);
-        }
-        let arg = page_event_to_js(&ctx, &page, ev)?;
-        Ok(call_predicate_truthy(&pred, arg.clone(), &ctx).await?.then_some(arg))
-      })
-      .await
-      .into_js_with(&ctx)?
+      wait
+        .first_accepted(async |ev| {
+          let arg = page_event_to_js(&ctx, &page, ev)?;
+          Ok(call_predicate_truthy(&pred, arg.clone(), &ctx).await?.then_some(arg))
+        })
+        .await
+        .into_js_with(&ctx)?
     }))
   }
 }

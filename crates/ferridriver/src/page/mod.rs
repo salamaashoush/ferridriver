@@ -1226,23 +1226,6 @@ pub(crate) fn page_state_observer(
   }
 }
 
-/// Drop guard that runs a cleanup callback unless disarmed.
-struct Unregister(Option<Box<dyn FnOnce() + Send>>);
-
-impl Unregister {
-  fn new(remove: impl FnOnce() + Send + 'static) -> Self {
-    Self(Some(Box::new(remove)))
-  }
-}
-
-impl Drop for Unregister {
-  fn drop(&mut self) {
-    if let Some(remove) = self.0.take() {
-      remove();
-    }
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use super::input_devices::{TypeToken, parse_named_keys};

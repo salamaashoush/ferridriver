@@ -3,11 +3,8 @@
  *
  * `page.waitForEvent('dialog')` returns a live `Dialog` class instance
  * — `type()`, `message()`, `defaultValue()`, and async
- * `accept(promptText?)` / `dismiss()`. The dispatch bypasses the
- * broadcast emitter and routes through the Rust-core
- * `DialogManager::add_handler` path so the claim is synchronous with
- * the browser's `javascriptDialogOpening` event — no grace window,
- * no race.
+ * `accept(promptText?)` / `dismiss()`. The wait claims the dialog as the
+ * browser reports it, so nothing dismisses it first.
  *
  * Gated to CDP backends here; the specs in `tests/e2e` cover the others.
  */
@@ -41,6 +38,17 @@ for (const backend of BACKENDS) {
 
     afterAll(async () => {
       await browser?.close();
+    });
+
+    it("a wait with a predicate takes the dialog", async () => {
+      const waiting = page.waitForEvent("dialog", async (dialog: any) => {
+        if (dialog.message() === "second") return true;
+        await dialog.dismiss();
+        return false;
+      });
+      const answers = page.evaluate("[confirm('first'), confirm('second')]");
+      await ((await waiting) as any).accept();
+      expect(await answers).toEqual([false, true]);
     });
 
     it("waitForEvent('dialog') + dialog.accept() lets confirm return true", async () => {

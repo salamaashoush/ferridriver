@@ -351,70 +351,24 @@ impl Page {
         }
       },
     }
-    let timeout = timeout_ms.map_or_else(|| self.inner.default_timeout(), crate::types::f64_to_u64);
-    let event_lc = event.to_ascii_lowercase();
     let page = self.inner.clone();
-
-    // `dialog` / `filechooser` / `download` bypass the broadcast when
-    // there is no predicate — they register a one-shot handler on the
-    // per-page manager, at the call so the caller's next line cannot
-    // race past it. With a predicate they go through the broadcast
-    // like every other event (the emitter bridge claims the live
-    // handles on behalf of broadcast listeners).
-    if predicate.is_none() {
-      let claimed: Option<std::pin::Pin<Box<dyn std::future::Future<Output = Result<PageWaitForEventResult>> + Send>>> =
-        match event_lc.as_str() {
-          "dialog" => {
-            let dialog = page.wait_for_dialog(timeout);
-            Some(Box::pin(async move {
-              let d = dialog.await.into_napi()?;
-              Ok(napi::bindgen_prelude::Either11::D(crate::identity::DialogObject(d)))
-            }))
-          },
-          "filechooser" => {
-            let chooser = page.wait_for_file_chooser(timeout);
-            Some(Box::pin(async move {
-              let fc = chooser.await.into_napi()?;
-              Ok(napi::bindgen_prelude::Either11::E(
-                crate::file_chooser::FileChooser::from_core(fc),
-              ))
-            }))
-          },
-          "download" => {
-            let download = page.wait_for_download(timeout);
-            Some(Box::pin(async move {
-              let d = download.await.into_napi()?;
-              Ok(napi::bindgen_prelude::Either11::F(
-                crate::download::Download::from_core(d),
-              ))
-            }))
-          },
-          _ => None,
-        };
-      if let Some(claimed) = claimed {
-        return napi::bindgen_prelude::AsyncBlockBuilder::new(crate::abort::race(signal, claimed)).build(&env);
-      }
+    let mut event = event;
+    event.make_ascii_lowercase();
+    // Listening from the call, before the promise is returned.
+    let mut wait = page.wait_for_event(event);
+    if let Some(timeout) = timeout_ms {
+      wait = wait.timeout(crate::types::f64_to_u64(timeout));
     }
-
-    // Broadcast-backed events: subscribe synchronously so the JS
-    // caller's subsequent triggering line can't race past us. See
-    // `wait_for_response` for the same pattern.
-    let mut rx = self.inner.events().subscribe();
     napi::bindgen_prelude::AsyncBlockBuilder::new(crate::abort::race(signal, async move {
-      let (name, page, predicate) = (&event_lc, &page, &predicate);
-      let awaited = format!("event \"{event}\"");
-      let found = rx.first_accepted(&awaited, timeout, |ev| async move {
-        if !ferridriver::events::event_name_matches(name, &ev) {
-          return Ok(None);
-        }
-        let accepted = match predicate {
-          Some(predicate) => accepts(predicate, live_event_arg(page, ev.clone())).await?,
-          None => true,
-        };
+      let Some(predicate) = predicate else {
+        return Ok(live_event_arg(&page, wait.await.into_napi()?));
+      };
+      let (predicate, page) = (&predicate, &page);
+      let found = wait.first_accepted(|ev| async move {
+        let accepted = accepts(predicate, live_event_arg(page, ev.clone())).await?;
         Ok::<_, napi::Error>(accepted.then_some(ev))
       });
-      let ev = found.await.into_napi()??;
-      Ok(live_event_arg(page, ev))
+      Ok(live_event_arg(page, found.await.into_napi()??))
     }))
     .build(&env)
   }

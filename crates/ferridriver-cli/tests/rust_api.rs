@@ -76,6 +76,74 @@ async fn events(page: &Page) -> anyhow::Result<()> {
   Ok(())
 }
 
+/// What brings an event about and the event, from a page, its context and the
+/// browser. A dialog waited for is left to the caller, and only that one.
+async fn expectations(browser: &Browser, context: &BrowserContext) -> anyhow::Result<()> {
+  let page = context.new_page().await?;
+  page.goto(&format!("{ORIGIN}/")).await?;
+  let ask = "() => setTimeout(() => { window.answers = [confirm('one'), confirm('two')]; }, 0)";
+  let (dialog, _) = page
+    .expect_dialog(|| page.evaluate::<serde_json::Value>(ask))
+    .timeout(WAIT)
+    .await?;
+  ensure!(dialog.message() == "one", "{dialog:?}");
+  dialog.accept(None).await?;
+  let answers: Vec<bool> = page
+    .evaluate("() => new Promise(done => { const look = () => window.answers ? done(window.answers) : setTimeout(look, 10); look(); })")
+    .await?;
+  ensure!(answers == [true, false], "{answers:?}");
+
+  page
+    .set_content(
+      "<input type=file><a download='rust.txt'>get</a>
+      <script>document.querySelector('a').href = URL.createObjectURL(new Blob(['text']))</script>",
+    )
+    .await?;
+  let (chooser, ()) = page.expect_file_chooser(|| page.click("input")).timeout(WAIT).await?;
+  ensure!(!chooser.is_multiple());
+  let (download, ()) = context.expect_download(|| page.click("a")).timeout(WAIT).await?;
+  ensure!(download.suggested_filename() == "rust.txt", "{download:?}");
+
+  let (said, seen) = context
+    .expect_event(event::Console, || {
+      page.evaluate::<u32>("() => { console.log('no'); console.log('yes'); return 7; }")
+    })
+    .matching(|message| message.text() == "yes")
+    .timeout(WAIT)
+    .await?;
+  ensure!(said.text() == "yes" && seen == 7);
+  let (opened, page) = context.expect_page(|| context.new_page()).timeout(WAIT).await?;
+  ensure!(opened == page);
+  let silent = page
+    .expect_console(|| async { Ok(()) })
+    .timeout(Duration::from_millis(50))
+    .await
+    .err();
+  ensure!(
+    matches!(silent, Some(FerriError::Timeout { timeout_ms: 50, .. })),
+    "{silent:?}"
+  );
+  let refused = page
+    .expect_console(|| async { Err::<(), _>(FerriError::invalid_argument("it", "is not")) })
+    .await
+    .err();
+  ensure!(
+    matches!(refused, Some(FerriError::InvalidArgument { .. })),
+    "{refused:?}"
+  );
+  let (closed, waited) = tokio::join!(
+    page.close().into_future(),
+    page.wait_for_event(event::Popup).timeout(WAIT).into_future()
+  );
+  closed?;
+  ensure!(waited.is_err_and(|error| error.is_target_closed_error()));
+
+  let (announced, made) = browser.expect_context(|| browser.new_context()).timeout(WAIT).await?;
+  ensure!(announced.name() == made.name());
+  made.close().await?;
+  Ok(())
+}
+
 async fn workers(page: &Page) -> anyhow::Result<()> {
   let started = page.wait_for_event(event::Worker).timeout(WAIT);
   page
@@ -336,6 +404,7 @@ async fn drives(browser: BrowserType) -> anyhow::Result<()> {
   values(&context, &page).await.context("values")?;
   page_functions(&page).await.context("page functions")?;
   waits(&page).await.context("waits")?;
+  expectations(&browser, &context).await.context("expectations")?;
   browser.close().await?;
   Ok(())
 }

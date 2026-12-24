@@ -8,9 +8,9 @@ use std::io::{Read as _, Write as _};
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
-use ferridriver::Page;
 use ferridriver::events::{ContextEvent, PageEvent};
 use ferridriver::options::LaunchOptions;
+use ferridriver::{Page, event};
 
 // Hosted Windows (especially ARM64 running x64-emulated Firefox) can stall a
 // browser IPC or download round-trip under parallel gate load; 30s is an upper
@@ -136,7 +136,7 @@ async fn event_waits(page: &Page, origin: &str) -> anyhow::Result<Vec<String>> {
     .await,
   );
 
-  let loaded = page.expect_navigation(Some(WAIT));
+  let loaded = page.wait_for_event(event::Load).timeout(WAIT);
   let navigation = page
     .wait_for_navigation()
     .options(ferridriver::options::WaitForNavigationOptions {
@@ -144,7 +144,11 @@ async fn event_waits(page: &Page, origin: &str) -> anyhow::Result<Vec<String>> {
       ..Default::default()
     });
   page.goto(&format!("{origin}/?next")).await?;
-  check(&mut missed, "Page::expect_navigation", loaded.await.map_err(Into::into));
+  check(
+    &mut missed,
+    "Page::wait_for_event(Load)",
+    loaded.await.map_err(Into::into),
+  );
   check(
     &mut missed,
     "Frame::wait_for_navigation",
@@ -161,12 +165,12 @@ async fn event_waits(page: &Page, origin: &str) -> anyhow::Result<Vec<String>> {
 /// browser waits.
 async fn claims_and_contexts(browser: &ferridriver::Browser, page: &Page) -> anyhow::Result<Vec<String>> {
   let mut missed = Vec::new();
-  let dialog = page.wait_for_dialog(WAIT);
+  let dialog = page.wait_for_event(event::Dialog).timeout(WAIT);
   run(page, "setTimeout(() => alert('later'), 0)").await?;
   tokio::time::sleep(Duration::from_millis(500)).await;
   check(
     &mut missed,
-    "Page::wait_for_dialog",
+    "Page::wait_for_event(Dialog)",
     async {
       let dialog = dialog.await?;
       ensure!(dialog.message() == "later");
@@ -177,19 +181,15 @@ async fn claims_and_contexts(browser: &ferridriver::Browser, page: &Page) -> any
   );
 
   // A first download turns on the browser's download reporting, which
-  // takes a round trip; the second is about the claim alone.
-  let (first, clicked) = tokio::join!(page.wait_for_download(WAIT), async {
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    run(page, "document.getElementById('dl').click()").await
-  });
-  clicked?;
-  first?;
-  let download = page.wait_for_download(WAIT);
+  // takes a round trip that `expect_download` waits for; the second is about
+  // the claim alone.
+  page.expect_download(|| page.click("#dl")).timeout(WAIT).await?;
+  let download = page.wait_for_event(event::Download).timeout(WAIT);
   run(page, "document.getElementById('dl').click()").await?;
   tokio::time::sleep(Duration::from_millis(1000)).await;
   check(
     &mut missed,
-    "Page::wait_for_download",
+    "Page::wait_for_event(Download)",
     async {
       ensure!(download.await?.url().ends_with("/download"));
       Ok(())

@@ -120,7 +120,7 @@ pub fn attach_listeners(
   let private_world = Arc::clone(&page.private_world);
   let websockets = Arc::clone(&page.websockets);
   let emitter_frame = emitter.clone();
-  let _ = dialog_manager.register_emitter_bridge(emitter.clone());
+  page.shared.register_emitter_bridges();
 
   let (binding_tx, mut binding_rx) = tokio::sync::mpsc::unbounded_channel::<futures::future::BoxFuture<'static, ()>>();
   let mut binding_worker = tokio::task::JoinSet::new();

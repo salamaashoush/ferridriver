@@ -20,9 +20,9 @@
 //!   [`Dialog`] and emits it as [`crate::events::PageEvent::Dialog`].
 //!   JavaScript execution in the page is paused until the dialog is
 //!   handled.
-//! * If any `dialog` listener is registered on the page (tracked by
-//!   [`crate::events::EventEmitter::has_listener`]), the listener is
-//!   expected to call [`Dialog::accept`] or [`Dialog::dismiss`] exactly
+//! * If a `dialog` listener is registered on the page, or something waits
+//!   for one ([`crate::page::Page::wait_for_event`]), that is expected to
+//!   call [`Dialog::accept`] or [`Dialog::dismiss`] exactly
 //!   once. Calling either twice returns an error.
 //! * If no listener is registered at open-time, the dialog is
 //!   auto-closed: `beforeunload` is **accepted** (matches Playwright's
@@ -472,26 +472,13 @@ impl DialogManager {
     self.inner.open.lock().map_or(0, |g| g.len())
   }
 
-  /// Register the default emitter-bridge handler: every page installs
-  /// one at construction time so `page.events().on("dialog", cb)`
-  /// continues to deliver live [`Dialog`] handles to broadcast
-  /// listeners. The handler inspects the emitter's named-listener
-  /// count via [`crate::events::EventEmitter::has_listener`]:
-  ///
-  /// * **When a named `dialog` listener is registered**, the handler
-  ///   emits [`crate::events::PageEvent::Dialog`] on the broadcast
-  ///   and returns `true`, claiming ownership synchronously. The
-  ///   downstream listener task runs asynchronously and eventually
-  ///   calls `dialog.accept(...)` or `dialog.dismiss()`.
-  /// * **When no named listener is present**, the handler returns
-  ///   `false`. Any handler registered directly via
-  ///   [`Self::add_handler`] (e.g. one-shot listener installed by
-  ///   [`crate::page::Page::wait_for_dialog`]) may still claim the
-  ///   dialog. If nobody claims, [`Self::did_open`] auto-closes.
+  /// Hand the page's dialogs to its `dialog` listeners and waits. Every page
+  /// has this from the start. A dialog none of them claims at once is left
+  /// to the other handlers, and then to [`Self::did_open`], which closes it.
   #[must_use]
   pub fn register_emitter_bridge(&self, events: crate::events::EventEmitter) -> DialogHandlerId {
     self.add_handler(Arc::new(move |dialog: &Dialog| {
-      if events.has_listener("dialog") {
+      if events.claim("dialog") {
         events.emit(crate::events::PageEvent::Dialog(dialog.clone()));
         true
       } else {
@@ -507,7 +494,7 @@ impl DialogManager {
   pub fn register_context_bridge(&self, events: crate::events::ContextEventEmitter) -> DialogHandlerId {
     let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
     let handler: DialogHandlerFn = Arc::new(move |dialog: &Dialog| {
-      if events.has_listener("dialog") {
+      if events.claim("dialog") {
         events.emit(crate::events::ContextEvent::Dialog(dialog.clone()));
         true
       } else {

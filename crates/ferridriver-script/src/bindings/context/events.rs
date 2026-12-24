@@ -161,17 +161,6 @@ pub(super) fn context_event_to_js<'js>(
   }
 }
 
-/// What a `context.waitForEvent` listens with, armed at the call.
-enum ContextWait<'js> {
-  Next(
-    std::pin::Pin<Box<dyn std::future::Future<Output = ferridriver::Result<ferridriver::events::ContextEvent>> + Send>>,
-  ),
-  Matching(
-    ferridriver::EventSubscription<ferridriver::events::ContextEvent>,
-    rquickjs::Function<'js>,
-  ),
-}
-
 impl BrowserContextJs {
   /// Shared core for the context emitter: persist the JS listener, then
   /// register a core callback that only forwards `(id, event)` to this
@@ -334,7 +323,6 @@ impl BrowserContextJs {
     event: String,
     options: Opt<Value<'js>>,
   ) -> rquickjs::promise::Promised<impl std::future::Future<Output = rquickjs::Result<Value<'js>>> + 'js> {
-    use ferridriver::events::EmitterEvent;
     let armed = crate::bindings::convert::arm_now(&ctx, || {
       let mut timeout_ms: Option<f64> = None;
       let mut predicate: Option<rquickjs::Function<'js>> = None;
@@ -350,35 +338,25 @@ impl BrowserContextJs {
           predicate = found.as_function().cloned();
         }
       }
-      let timeout = timeout_ms.map_or_else(|| self.inner.default_timeout(), crate::bindings::convert::ms_f64_to_u64);
-      let armed = match predicate {
-        None => ContextWait::Next(self.inner.wait_for_event(&event).timeout(timeout).into_future()),
-        Some(predicate) => ContextWait::Matching(self.inner.events().subscribe(), predicate),
-      };
-      Ok((timeout, armed))
+      let mut wait = self.inner.wait_for_event(event);
+      if let Some(timeout) = timeout_ms {
+        wait = wait.timeout(crate::bindings::convert::ms_f64_to_u64(timeout));
+      }
+      Ok((wait, predicate))
     });
     rquickjs::promise::Promised::from(async move {
-      let (timeout, armed) = armed.map_err(|deferred| deferred.raise(&ctx))?;
-      let (mut rx, predicate) = match armed {
-        ContextWait::Next(next) => {
-          let ev = next.await.into_js_with(&ctx)?;
-          return context_event_to_js(&ctx, ev);
-        },
-        ContextWait::Matching(rx, predicate) => (rx, predicate),
+      let (wait, predicate) = armed.map_err(|deferred| deferred.raise(&ctx))?;
+      let Some(predicate) = predicate else {
+        return context_event_to_js(&ctx, wait.await.into_js_with(&ctx)?);
       };
-      rx.first_accepted(&format!("event \"{event}\""), timeout, async |ev| {
-        if !ferridriver::events::ContextEvent::matches_name(&event, &ev) {
-          return Ok(None);
-        }
-        let arg = context_event_to_js(&ctx, ev)?;
-        Ok(
-          crate::bindings::page::call_predicate_truthy(&predicate, arg.clone(), &ctx)
-            .await?
-            .then_some(arg),
-        )
-      })
-      .await
-      .into_js_with(&ctx)?
+      wait
+        .first_accepted(async |ev| {
+          let arg = context_event_to_js(&ctx, ev)?;
+          let accepted = crate::bindings::page::call_predicate_truthy(&predicate, arg.clone(), &ctx).await?;
+          Ok(accepted.then_some(arg))
+        })
+        .await
+        .into_js_with(&ctx)?
     })
   }
 }

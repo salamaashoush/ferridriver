@@ -49,6 +49,22 @@ impl<E: Send + 'static> EventKey<E> for &str {
   }
 }
 
+impl<E: Send + 'static> EventKey<E> for String {
+  type Payload = E;
+
+  fn name(&self) -> &str {
+    self
+  }
+
+  fn into_name(self) -> String {
+    self
+  }
+
+  fn payload(event: E) -> Option<E> {
+    Some(event)
+  }
+}
+
 impl<E: Send + 'static> EventKey<E> for &String {
   type Payload = E;
 
