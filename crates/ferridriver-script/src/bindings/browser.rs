@@ -124,7 +124,7 @@ crate::bindings::macros::qjs_impl! {
     ctx: Ctx<'js>,
     event: Opt<String>,
   ) -> rquickjs::Result<Class<'js, Self>> {
-    listeners::remove_all(&ctx, &Emitter::Browser, event.0.as_deref())?;
+    listeners::remove_all(&ctx, &this.0.borrow().emitter(), event.0.as_deref())?;
     Ok(this.0)
   }
 
@@ -135,7 +135,7 @@ crate::bindings::macros::qjs_impl! {
   /// Throws an `Error` when the browser's listener registry is unavailable.
   #[qjs(rename = "listeners")]
   pub fn listeners<'js>(&self, ctx: Ctx<'js>, event: String) -> rquickjs::Result<Vec<Value<'js>>> {
-    listeners::listeners(&ctx, &Emitter::Browser, &event)
+    listeners::listeners(&ctx, &self.emitter(), &event)
   }
 
   /// `browser.waitForEvent('context' | 'disconnected', optionsOrPredicate?)`,
@@ -673,6 +673,10 @@ fn browser_event_to_js<'js>(ctx: &Ctx<'js>, event: ferridriver::events::BrowserE
 }
 
 impl BrowserJs {
+  fn emitter(&self) -> Emitter {
+    Emitter::Browser(Arc::clone(&self.inner))
+  }
+
   fn register_listener<'js>(
     &self,
     ctx: &Ctx<'js>,
@@ -681,9 +685,9 @@ impl BrowserJs {
     once: bool,
     front: bool,
   ) -> rquickjs::Result<()> {
-    let browser = self.inner.clone();
+    let browser = Arc::clone(&self.inner);
     let mode = Mode { once, front };
-    listeners::listen(ctx, Emitter::Browser, event, listener, mode, |delivery| {
+    listeners::listen(ctx, self.emitter(), event, listener, mode, |event, delivery| {
       let callback = move |happened: ferridriver::events::BrowserEvent| {
         delivery.send(move |ctx| Ok(vec![browser_event_to_js(ctx, happened)?]));
       };
@@ -697,12 +701,8 @@ impl BrowserJs {
     })
   }
 
-  #[expect(
-    clippy::unused_self,
-    reason = "the emitter mixin calls it on the object it is mixed into"
-  )]
   fn off_impl<'js>(&self, ctx: &Ctx<'js>, event: &str, listener: Option<&Value<'js>>) -> rquickjs::Result<()> {
-    listeners::off(ctx, &Emitter::Browser, event, listener.and_then(Value::as_function))
+    listeners::off(ctx, &self.emitter(), event, listener.and_then(Value::as_function))
   }
 }
 

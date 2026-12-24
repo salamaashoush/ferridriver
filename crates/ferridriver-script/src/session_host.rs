@@ -460,8 +460,7 @@ mod tests {
     assert_eq!(printed(&host, "other", other()).await, ["other"]);
 
     // Long enough to compile that the other context runs meanwhile.
-    let mut module: String = (0..20_000).map(|n| format!("export const n{n} = {n};\n")).collect();
-    module.push_str("console.log('first');");
+    let module = format!("{}console.log('first');", "(() => 1)();\n".repeat(20_000));
     let first = tokio::spawn({
       let host = Arc::clone(&host);
       async move { printed(&host, "compiled", script(ScriptKind::Module, module)).await }

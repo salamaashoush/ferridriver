@@ -921,7 +921,7 @@ pub(crate) async fn finish_test(ctx: &Ctx<'_>) -> Result<(), ScriptError> {
   let teardown = teardown_test_fixtures(ctx).await;
   let late = current_interruption(ctx);
   let _ = clear_current_test(ctx);
-  teardown.and(late.map_or(Ok(()), Err))
+  teardown.and_then(|()| late.map_or(Ok(()), Err))
 }
 
 /// Race an async test phase against `test.abort(message?)` and failures

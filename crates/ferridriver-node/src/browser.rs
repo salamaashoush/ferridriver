@@ -112,10 +112,9 @@ fn build_browser_event_callback(
 
 #[napi]
 #[expect(
-  clippy::needless_pass_by_value,
   clippy::unused_async,
   clippy::unused_async_trait_impl,
-  reason = "napi-derive takes JS strings, functions and option bags only by value, and turns only an async fn into the Promise the Playwright signature returns"
+  reason = "napi-derive turns only an async fn into the Promise the Playwright signature returns"
 )]
 impl Browser {
   /// Playwright: `browser.newPage(options?)`. A page in a context of its

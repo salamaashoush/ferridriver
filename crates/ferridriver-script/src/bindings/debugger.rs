@@ -202,7 +202,7 @@ impl DebuggerJs {
     mode: Mode,
   ) -> rquickjs::Result<()> {
     let debugger = self.inner.clone();
-    listeners::listen(ctx, self.emitter(), event, handler, mode, |delivery| {
+    listeners::listen(ctx, self.emitter(), event, handler, mode, |event, delivery| {
       if event != "pausedstatechanged" {
         return Box::new(|| {});
       }

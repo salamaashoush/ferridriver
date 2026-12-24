@@ -43,7 +43,7 @@ fn already_handled() -> napi::Error {
   napi::Error::from_reason(ferridriver::route::ALREADY_HANDLED)
 }
 
-fn settled<'env>(env: &'env Env, answered: Result<()>) -> Result<PromiseRaw<'env, ()>> {
+fn settled(env: &Env, answered: Result<()>) -> Result<PromiseRaw<'_, ()>> {
   match answered {
     Ok(()) => PromiseRaw::resolve(env, ()),
     Err(error) => PromiseRaw::reject(env, error),

@@ -95,7 +95,7 @@ impl Page {
     >,
     handler: Option<crate::route_registry::RouteHandlerFn<'_>>,
   ) -> Result<napi::bindgen_prelude::AsyncBlock<()>> {
-    let routes = self.routes.prepare_unroute(env, url, handler)?;
+    let routes = self.routes.prepare_unroute(env, url, handler.as_ref())?;
     let inner = self.inner.clone();
     napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
       for (matcher, handler_id) in routes {

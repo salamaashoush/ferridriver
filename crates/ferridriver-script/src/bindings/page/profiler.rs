@@ -206,10 +206,10 @@ impl PageJs {
     max_width: u32,
     max_height: u32,
     callback: Function<'js>,
-  ) -> rquickjs::Result<rquickjs::promise::Promised<impl std::future::Future<Output = rquickjs::Result<()>> + 'js>> {
+  ) -> rquickjs::promise::Promised<impl std::future::Future<Output = rquickjs::Result<()>> + 'js> {
     let saved = SavedCallback::save(&ctx, callback);
     let inner = self.inner.clone();
-    Ok(rquickjs::promise::Promised::from(async move {
+    rquickjs::promise::Promised::from(async move {
       let mut rx = inner
         .start_screencast(quality, max_width, max_height)
         .await
@@ -229,11 +229,13 @@ impl PageJs {
             let _: Value<'_> = f.call((payload,))?;
             Ok(())
           };
-          let _ = deliver();
+          if let Err(error) = deliver() {
+            ferrijs_std::uncaught::report_error(&pump_ctx, &error);
+          }
         }
       });
       Ok(())
-    }))
+    })
   }
 }
 

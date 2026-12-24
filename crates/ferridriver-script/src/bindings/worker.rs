@@ -44,24 +44,31 @@ impl WorkerJs {
   fn register<'js>(
     &self,
     ctx: &Ctx<'js>,
-    event: &str,
+    event: String,
     handler: rquickjs::Function<'js>,
     once: bool,
     front: bool,
   ) -> rquickjs::Result<()> {
     let worker = self.inner.clone();
     let mode = Mode { once, front };
-    listeners::listen(ctx, Emitter::Worker(self.id), event, handler, mode, |delivery| {
-      let callback = move |happened: ferridriver::worker::WorkerEvent| {
-        delivery.send(move |ctx| Ok(vec![worker_event_to_js(ctx, happened)?]));
-      };
-      let id = match (once, front) {
-        (true, _) => worker.events().once(event, callback),
-        (false, true) => worker.events().prepend(event, callback),
-        (false, false) => worker.events().on(event, callback),
-      };
-      Box::new(move || worker.events().off(id))
-    })
+    listeners::listen(
+      ctx,
+      Emitter::Worker(self.id),
+      event,
+      handler,
+      mode,
+      |event, delivery| {
+        let callback = move |happened: ferridriver::worker::WorkerEvent| {
+          delivery.send(move |ctx| Ok(vec![worker_event_to_js(ctx, happened)?]));
+        };
+        let id = match (once, front) {
+          (true, _) => worker.events().once(event, callback),
+          (false, true) => worker.events().prepend(event, callback),
+          (false, false) => worker.events().on(event, callback),
+        };
+        Box::new(move || worker.events().off(id))
+      },
+    )
   }
 }
 
@@ -69,6 +76,7 @@ impl WorkerJs {
 impl WorkerJs {
   /// Playwright: `worker.url(): string`.
   #[qjs(rename = "url")]
+  #[must_use]
   pub fn url(&self) -> String {
     self.inner.url().to_string()
   }
@@ -89,7 +97,7 @@ impl WorkerJs {
     event: String,
     handler: rquickjs::Function<'js>,
   ) -> rquickjs::Result<rquickjs::class::Class<'js, Self>> {
-    this.0.borrow().register(&ctx, &event, handler, false, false)?;
+    this.0.borrow().register(&ctx, event, handler, false, false)?;
     Ok(this.0)
   }
 
@@ -124,7 +132,7 @@ impl WorkerJs {
     event: String,
     handler: rquickjs::Function<'js>,
   ) -> rquickjs::Result<rquickjs::class::Class<'js, Self>> {
-    this.0.borrow().register(&ctx, &event, handler, false, true)?;
+    this.0.borrow().register(&ctx, event, handler, false, true)?;
     Ok(this.0)
   }
 
@@ -144,7 +152,7 @@ impl WorkerJs {
     event: String,
     handler: rquickjs::Function<'js>,
   ) -> rquickjs::Result<rquickjs::class::Class<'js, Self>> {
-    this.0.borrow().register(&ctx, &event, handler, true, false)?;
+    this.0.borrow().register(&ctx, event, handler, true, false)?;
     Ok(this.0)
   }
 

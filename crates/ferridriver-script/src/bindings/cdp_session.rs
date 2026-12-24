@@ -217,7 +217,7 @@ impl CdpSessionJs {
     mode: Mode,
   ) -> rquickjs::Result<()> {
     let (session, id) = (self.inner.clone(), self.id);
-    listeners::listen(ctx, Emitter::Cdp(id), event, handler, mode, |delivery| {
+    listeners::listen(ctx, Emitter::Cdp(id), event, handler, mode, |event, delivery| {
       let core_id = match event {
         "close" => {
           let closed = session.clone();

@@ -535,36 +535,45 @@ impl WebSocketJs {
   fn register<'js>(
     &self,
     ctx: &Ctx<'js>,
-    event: &str,
+    event: String,
     handler: rquickjs::Function<'js>,
     once: bool,
   ) -> rquickjs::Result<()> {
     let socket = self.inner.clone();
     let mode = Mode { once, front: false };
-    listeners::listen(ctx, Emitter::Socket(self.id), event, handler, mode, |delivery| {
-      let of = socket.clone();
-      let callback = move |happened: WebSocketEvent| {
-        let socket = of.clone();
-        delivery.send(move |ctx| Ok(vec![socket_event_to_js(ctx, happened, socket)?]));
-      };
-      let id = if once {
-        socket.events().once(event, callback)
-      } else {
-        socket.events().on(event, callback)
-      };
-      Box::new(move || socket.events().off(id))
-    })
+    listeners::listen(
+      ctx,
+      Emitter::Socket(self.id),
+      event,
+      handler,
+      mode,
+      |event, delivery| {
+        let of = socket.clone();
+        let callback = move |happened: WebSocketEvent| {
+          let socket = of.clone();
+          delivery.send(move |ctx| Ok(vec![socket_event_to_js(ctx, happened, socket)?]));
+        };
+        let id = if once {
+          socket.events().once(event, callback)
+        } else {
+          socket.events().on(event, callback)
+        };
+        Box::new(move || socket.events().off(id))
+      },
+    )
   }
 }
 
 #[rquickjs::methods]
 impl WebSocketJs {
   #[qjs(rename = "url")]
+  #[must_use]
   pub fn url(&self) -> String {
     self.inner.url().to_string()
   }
 
   #[qjs(rename = "isClosed")]
+  #[must_use]
   pub fn is_closed(&self) -> bool {
     self.inner.is_closed()
   }
@@ -585,7 +594,7 @@ impl WebSocketJs {
     event: String,
     handler: rquickjs::Function<'js>,
   ) -> rquickjs::Result<rquickjs::class::Class<'js, Self>> {
-    this.0.borrow().register(&ctx, &event, handler, false)?;
+    this.0.borrow().register(&ctx, event, handler, false)?;
     Ok(this.0)
   }
 
@@ -620,7 +629,7 @@ impl WebSocketJs {
     event: String,
     handler: rquickjs::Function<'js>,
   ) -> rquickjs::Result<rquickjs::class::Class<'js, Self>> {
-    this.0.borrow().register(&ctx, &event, handler, true)?;
+    this.0.borrow().register(&ctx, event, handler, true)?;
     Ok(this.0)
   }
 
@@ -784,6 +793,10 @@ fn overrides<'js>(
 }
 
 #[rquickjs::methods]
+#[expect(
+  clippy::needless_pass_by_value,
+  reason = "rquickjs hands methods their Ctx and JS arguments by value"
+)]
 impl RouteJs {
   /// Playwright: `route.request(): Request`, the object the handler is given
   /// beside the route.

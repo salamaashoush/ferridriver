@@ -1995,9 +1995,10 @@ crate::bindings::macros::qjs_impl! {
   ///
   /// # Errors
   ///
-  /// Throws an `Error` when the context's page-callback registry is missing. The promise rejects with the core
-  /// failure (`TimeoutError`, `TargetClosedError` or `FerriError`) when the screencast cannot start.
+  /// The promise rejects with the core failure (`TimeoutError`, `TargetClosedError` or `FerriError`) when the
+  /// screencast cannot start.
   #[qjs(rename = "startScreencast")]
+  #[must_use]
   pub fn start_screencast<'js>(
     &self,
     ctx: rquickjs::Ctx<'js>,
@@ -2005,7 +2006,7 @@ crate::bindings::macros::qjs_impl! {
     max_width: u32,
     max_height: u32,
     callback: rquickjs::Function<'js>,
-  ) -> rquickjs::Result<rquickjs::promise::Promised<impl std::future::Future<Output = rquickjs::Result<()>> + 'js>> {
+  ) -> rquickjs::promise::Promised<impl std::future::Future<Output = rquickjs::Result<()>> + 'js> {
     self.start_screencast_impl(ctx, quality, max_width, max_height, callback)
   }
 

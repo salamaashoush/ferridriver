@@ -44,3 +44,17 @@ test('each context hears only itself', async ({ browser }) => {
   await expect.poll(() => heard).toEqual(['context 0', 'context 1']);
   for (const context of contexts) await context.close();
 });
+
+test('each browser hears only itself', async ({ browser: shared }) => {
+  // The runner's own contexts are announced on the shared one, if late.
+  const launch = () => shared.browserType().launch({ headless: true });
+  const [browser, other] = [await launch(), await launch()];
+  const heard: string[] = [];
+  browser.on('context', () => heard.push('browser'));
+  other.on('context', () => heard.push('unwanted'));
+  other.off('context');
+  await browser.newContext();
+  await expect.poll(() => heard).toEqual(['browser']);
+  await browser.close();
+  await other.close();
+});

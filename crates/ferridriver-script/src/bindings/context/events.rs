@@ -73,7 +73,7 @@ impl BrowserContextJs {
   ) -> rquickjs::Result<()> {
     let context = Arc::clone(&self.inner);
     let mode = Mode { once, front };
-    listeners::listen(ctx, self.emitter(), event, listener, mode, |delivery| {
+    listeners::listen(ctx, self.emitter(), event, listener, mode, |event, delivery| {
       let callback = move |happened: ferridriver::events::ContextEvent| {
         delivery.send(move |ctx| Ok(vec![context_event_to_js(ctx, happened)?]));
       };

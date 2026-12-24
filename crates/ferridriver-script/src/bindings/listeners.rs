@@ -19,6 +19,7 @@
 //! A backend thread never touches a `Ctx` or a `Persistent` itself: it may only
 //! send.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rquickjs::function::Rest;
@@ -41,7 +42,7 @@ pub(crate) enum Emitter {
   Page(usize),
   Context(String),
   Debugger(String),
-  Browser,
+  Browser(Arc<ferridriver::Browser>),
   Worker(ObjectId),
   Socket(ObjectId),
   SocketRoute(RouteOwner),
@@ -67,7 +68,7 @@ impl Emitter {
     match self {
       Self::Page(_) => Stream::Page,
       Self::Context(_) | Self::Debugger(_) => Stream::Context,
-      Self::Browser | Self::Android(_) => Stream::Browser,
+      Self::Browser(_) | Self::Android(_) => Stream::Browser,
       Self::Worker(_) => Stream::Worker,
       Self::Socket(_) => Stream::Socket,
       Self::SocketRoute(_) => Stream::SocketRoute,
@@ -270,24 +271,25 @@ fn settle<'js>(ctx: &Ctx<'js>, emitter: Emitter, event: String, returned: rquick
   });
 }
 
-/// Add `listener` for `event`. `attach` puts it on the core emitter, which
-/// sends what happens through the [`Delivery`] it is given.
+/// Add `listener` for `event`. `attach` puts it on the core emitter under that
+/// name, to send what happens through the [`Delivery`] it is given.
 pub(crate) fn listen<'js>(
   ctx: &Ctx<'js>,
   emitter: Emitter,
-  event: &str,
+  event: impl Into<String>,
   listener: Function<'js>,
   mode: Mode,
-  attach: impl FnOnce(Delivery) -> Detach,
+  attach: impl FnOnce(&str, Delivery) -> Detach,
 ) -> rquickjs::Result<()> {
+  let event = event.into();
   let stream = emitter.stream();
   let pump = pump(ctx, stream)?;
   let id = with_registry(ctx, Registry::mint)?;
-  let detach = attach(Delivery { id, stream, pump });
+  let detach = attach(&event, Delivery { id, stream, pump });
   let listener = Listener {
     id,
     emitter,
-    event: event.to_string(),
+    event,
     once: mode.once,
     callback: SavedCallback::save(ctx, listener),
     detach,
@@ -301,7 +303,7 @@ pub(crate) fn listen<'js>(
 /// Keep `callback` for `emitter` to call, until the emitter's are removed.
 pub(crate) fn callback<'js>(ctx: &Ctx<'js>, emitter: Emitter, callback: Function<'js>) -> rquickjs::Result<Delivery> {
   let mut sends = None;
-  listen(ctx, emitter, "", callback, Mode::default(), |delivery| {
+  listen(ctx, emitter, "", callback, Mode::default(), |_, delivery| {
     sends = Some(delivery);
     Box::new(|| {})
   })?;

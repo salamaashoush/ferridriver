@@ -220,12 +220,12 @@ impl AndroidJs {
 fn add_listener<'js>(
   ctx: &Ctx<'js>,
   id: ObjectId,
-  event: &str,
+  event: String,
   listener: Function<'js>,
   once: bool,
 ) -> rquickjs::Result<()> {
   let mode = Mode { once, front: false };
-  listeners::listen(ctx, Emitter::Android(id), event, listener, mode, |_| Box::new(|| {}))
+  listeners::listen(ctx, Emitter::Android(id), event, listener, mode, |_, _| Box::new(|| {}))
 }
 
 /// One JS object per web view of a device, as Playwright's
@@ -434,7 +434,7 @@ impl AndroidDeviceJs {
   /// Throws when the listener registry is missing from this context.
   #[qjs(rename = "on")]
   pub fn on<'js>(&self, ctx: Ctx<'js>, event: String, listener: Function<'js>) -> rquickjs::Result<()> {
-    add_listener(&ctx, self.id, &event, listener, false)?;
+    add_listener(&ctx, self.id, event, listener, false)?;
     self.pump(ctx);
     Ok(())
   }
@@ -446,7 +446,7 @@ impl AndroidDeviceJs {
   /// Throws when the listener registry is missing from this context.
   #[qjs(rename = "once")]
   pub fn once<'js>(&self, ctx: Ctx<'js>, event: String, listener: Function<'js>) -> rquickjs::Result<()> {
-    add_listener(&ctx, self.id, &event, listener, true)?;
+    add_listener(&ctx, self.id, event, listener, true)?;
     self.pump(ctx);
     Ok(())
   }
@@ -986,7 +986,7 @@ pub struct AndroidWebViewJs {
 }
 
 impl AndroidWebViewJs {
-  fn listen<'js>(&self, ctx: Ctx<'js>, event: &str, listener: Function<'js>, once: bool) -> rquickjs::Result<()> {
+  fn listen<'js>(&self, ctx: Ctx<'js>, event: String, listener: Function<'js>, once: bool) -> rquickjs::Result<()> {
     add_listener(&ctx, self.id, event, listener, once)?;
     if self.pumping.replace(true) {
       return Ok(());
@@ -1033,7 +1033,7 @@ impl AndroidWebViewJs {
   /// Throws when the listener registry is missing from this context.
   #[qjs(rename = "on")]
   pub fn on<'js>(&self, ctx: Ctx<'js>, event: String, listener: Function<'js>) -> rquickjs::Result<()> {
-    self.listen(ctx, &event, listener, false)
+    self.listen(ctx, event, listener, false)
   }
 
   /// Playwright: `androidWebView.once('close', listener)`.
@@ -1043,7 +1043,7 @@ impl AndroidWebViewJs {
   /// Throws when the listener registry is missing from this context.
   #[qjs(rename = "once")]
   pub fn once<'js>(&self, ctx: Ctx<'js>, event: String, listener: Function<'js>) -> rquickjs::Result<()> {
-    self.listen(ctx, &event, listener, true)
+    self.listen(ctx, event, listener, true)
   }
 
   /// Playwright: `androidWebView.off('close', listener)`.
@@ -1089,7 +1089,7 @@ pub struct AndroidSocketJs {
 impl AndroidSocketJs {
   /// What the device sent is held until the first listener asks, then
   /// delivered in order: `data` a chunk at a time, `close` at the end.
-  fn listen<'js>(&self, ctx: Ctx<'js>, event: &str, listener: Function<'js>, once: bool) -> rquickjs::Result<()> {
+  fn listen<'js>(&self, ctx: Ctx<'js>, event: String, listener: Function<'js>, once: bool) -> rquickjs::Result<()> {
     add_listener(&ctx, self.id, event, listener, once)?;
     if self.pumping.replace(true) {
       return Ok(());
@@ -1135,7 +1135,7 @@ impl AndroidSocketJs {
   /// Throws when the listener registry is missing from this context.
   #[qjs(rename = "on")]
   pub fn on<'js>(&self, ctx: Ctx<'js>, event: String, listener: Function<'js>) -> rquickjs::Result<()> {
-    self.listen(ctx, &event, listener, false)
+    self.listen(ctx, event, listener, false)
   }
 
   /// Playwright: `androidSocket.once(event, listener)`.
@@ -1145,7 +1145,7 @@ impl AndroidSocketJs {
   /// Throws when the listener registry is missing from this context.
   #[qjs(rename = "once")]
   pub fn once<'js>(&self, ctx: Ctx<'js>, event: String, listener: Function<'js>) -> rquickjs::Result<()> {
-    self.listen(ctx, &event, listener, true)
+    self.listen(ctx, event, listener, true)
   }
 
   /// Playwright: `androidSocket.off(event, listener)`.

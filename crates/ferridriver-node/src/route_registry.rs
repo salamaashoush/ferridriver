@@ -32,6 +32,7 @@ const ADAPTER: &str = "(handler, predicate) => async (route, request, url) => {
   return true;
 }";
 
+type Adapter<'a> = Function<'a, FnArgs<(RouteHandlerFn<'a>, Option<Function<'a, JsUrl, PredReturn>>)>, Adapted<'a>>;
 type Adapted<'a> = Function<'a, FnArgs<(Route, RequestObject, JsUrl)>, Promise<bool>>;
 
 /// One `route` registration, for `unroute` to compare with what it is given.
@@ -94,8 +95,7 @@ impl RouteRegistry {
       Either3::C(predicate) => (Ok(UrlMatcher::predicate(|_| true)), Some(predicate)),
     };
     let pred_ref = predicate.as_ref().map(Function::create_ref).transpose()?;
-    let adapt: Function<'_, FnArgs<(RouteHandlerFn<'_>, Option<Function<'_, JsUrl, PredReturn>>)>, Adapted<'_>> =
-      env.run_script(ADAPTER)?;
+    let adapt: Adapter<'_> = env.run_script(ADAPTER)?;
     let adapted = adapt.call((handler, predicate).into())?;
     let tsfn = Arc::new(
       adapted
@@ -171,7 +171,7 @@ impl RouteRegistry {
     &self,
     env: napi::Env,
     url: Either3<String, crate::types::JsRegExpLike, Function<'_, JsUrl, PredReturn>>,
-    handler: Option<RouteHandlerFn<'_>>,
+    handler: Option<&RouteHandlerFn<'_>>,
   ) -> Result<Vec<Unroute>> {
     let (matcher, predicate) = match url {
       Either3::A(glob) => (Some(MatcherSpec::Glob(glob).build()?), None),
@@ -184,7 +184,7 @@ impl RouteRegistry {
       },
       Either3::C(predicate) => (None, Some(predicate.create_ref()?)),
     };
-    let handler = handler.as_ref().map(Function::create_ref).transpose()?;
+    let handler = handler.map(Function::create_ref).transpose()?;
     let mut routes = Vec::new();
     let mut kept = Vec::new();
     let mut registered = self.routes();
