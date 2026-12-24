@@ -294,12 +294,11 @@ async fn response_status_should_be(world: &mut BrowserWorld, expected: i64) {
   let resp = last_response(world)?;
   let expected = i32::try_from(expected).map_err(|_| StepError::from(format!("{expected} is not an HTTP status")))?;
   if resp.status != expected {
-    return Err(StepError {
-      message: format!("expected response status {expected}, got {}", resp.status),
-      diff: Some((expected.to_string(), resp.status.to_string())),
-      pending: false,
-      skipped: false,
-    });
+    return Err(StepError::mismatch(
+      format!("expected response status {expected}, got {}", resp.status),
+      expected.to_string(),
+      resp.status.to_string(),
+    ));
   }
 }
 
@@ -307,12 +306,11 @@ async fn response_status_should_be(world: &mut BrowserWorld, expected: i64) {
 async fn response_body_should_contain(world: &mut BrowserWorld, expected: String) {
   let resp = last_response(world)?;
   if !resp.body.contains(&expected) {
-    return Err(StepError {
-      message: format!("response body does not contain \"{expected}\""),
-      diff: Some((expected, resp.body)),
-      pending: false,
-      skipped: false,
-    });
+    return Err(StepError::mismatch(
+      format!("response body does not contain \"{expected}\""),
+      expected,
+      resp.body,
+    ));
   }
 }
 
@@ -320,12 +318,11 @@ async fn response_body_should_contain(world: &mut BrowserWorld, expected: String
 async fn response_body_should_equal(world: &mut BrowserWorld, expected: String) {
   let resp = last_response(world)?;
   if resp.body.trim() != expected.trim() {
-    return Err(StepError {
-      message: "response body does not match expected".to_string(),
-      diff: Some((expected, resp.body)),
-      pending: false,
-      skipped: false,
-    });
+    return Err(StepError::mismatch(
+      "response body does not match expected",
+      expected,
+      resp.body,
+    ));
   }
 }
 
@@ -334,11 +331,10 @@ async fn response_header_should_contain(world: &mut BrowserWorld, header: String
   let resp = last_response(world)?;
   let header_val = resp.headers.get(&header.to_lowercase()).map_or("", String::as_str);
   if !header_val.contains(&expected) {
-    return Err(StepError {
-      message: format!("response header \"{header}\" does not contain \"{expected}\" (got \"{header_val}\")"),
-      diff: Some((expected, header_val.to_string())),
-      pending: false,
-      skipped: false,
-    });
+    return Err(StepError::mismatch(
+      format!("response header \"{header}\" does not contain \"{expected}\" (got \"{header_val}\")"),
+      expected,
+      header_val.to_string(),
+    ));
   }
 }

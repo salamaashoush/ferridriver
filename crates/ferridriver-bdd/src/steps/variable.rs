@@ -35,11 +35,10 @@ async fn variable_should_equal(world: &mut BrowserWorld, name: String, expected:
     .var(&name)
     .ok_or_else(|| StepError::from(format!("variable \"{name}\" is not set")))?;
   if actual != expected {
-    return Err(StepError {
-      message: format!("expected variable \"{name}\" to equal {expected:?}, got {actual:?}"),
-      diff: Some((expected, actual.to_string())),
-      pending: false,
-      skipped: false,
-    });
+    return Err(StepError::mismatch(
+      format!("expected variable \"{name}\" to equal {expected:?}, got {actual:?}"),
+      expected,
+      actual.to_string(),
+    ));
   }
 }

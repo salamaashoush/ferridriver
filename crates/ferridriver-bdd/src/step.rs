@@ -280,7 +280,7 @@ pub use crate::data_table::DataTable;
 // ── Step error ──
 
 /// Error returned by a step handler.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct StepError {
   pub message: String,
   pub diff: Option<(String, String)>,
@@ -288,6 +288,12 @@ pub struct StepError {
   pub pending: bool,
   /// When true, the step requested to be skipped dynamically rather than failing.
   pub skipped: bool,
+  /// The line of the step definition that raised it, as a stack frame.
+  /// `None` for a built-in step, whose source is not the suite's.
+  pub location: Option<String>,
+  /// The page's accessibility tree where an `expect` failed, as
+  /// [`ferridriver_test::TestFailure::error_context`].
+  pub error_context: Option<String>,
 }
 
 impl StepError {
@@ -295,9 +301,8 @@ impl StepError {
   pub fn pending(message: impl Into<String>) -> Self {
     Self {
       message: message.into(),
-      diff: None,
       pending: true,
-      skipped: false,
+      ..Self::default()
     }
   }
 
@@ -305,9 +310,17 @@ impl StepError {
   pub fn skipped(reason: impl Into<String>) -> Self {
     Self {
       message: reason.into(),
-      diff: None,
-      pending: false,
       skipped: true,
+      ..Self::default()
+    }
+  }
+
+  /// A failed comparison, printed with both sides.
+  #[track_caller]
+  pub fn mismatch(message: impl Into<String>, expected: impl Into<String>, actual: impl Into<String>) -> Self {
+    Self {
+      diff: Some((expected.into(), actual.into())),
+      ..Self::from(message.into())
     }
   }
 
@@ -328,34 +341,44 @@ impl StepError {
   /// `TargetClosedError:`). Identical convention to
   /// [`ferridriver_test::TestFailure::wrap`].
   #[must_use]
+  #[track_caller]
   pub fn wrap(prefix: impl std::fmt::Display, err: &ferridriver::FerriError) -> Self {
-    Self {
-      message: format!("{prefix}: {}", err.display_named()),
-      diff: None,
-      pending: false,
-      skipped: false,
-    }
+    Self::from(format!("{prefix}: {}", err.display_named()))
   }
 }
 
 impl From<ferridriver::FerriError> for StepError {
+  #[track_caller]
   fn from(err: ferridriver::FerriError) -> Self {
-    Self {
-      message: err.display_named(),
-      diff: None,
-      pending: false,
-      skipped: false,
-    }
+    Self::from(err.display_named())
   }
 }
 
 impl From<ferridriver_expect::AssertionFailure> for StepError {
+  #[track_caller]
   fn from(err: ferridriver_expect::AssertionFailure) -> Self {
+    Self {
+      location: err
+        .location
+        .and_then(ferridriver_test::model::suite_frame)
+        .or_else(ferridriver_test::model::caller_frame),
+      message: err.message,
+      diff: err.diff.map(|d| (d, String::new())),
+      error_context: err.error_context,
+      ..Self::default()
+    }
+  }
+}
+
+impl From<ferridriver_test::TestFailure> for StepError {
+  #[track_caller]
+  fn from(err: ferridriver_test::TestFailure) -> Self {
     Self {
       message: err.message,
       diff: err.diff.map(|d| (d, String::new())),
-      pending: false,
-      skipped: false,
+      location: err.stack.or_else(ferridriver_test::model::caller_frame),
+      error_context: err.error_context,
+      ..Self::default()
     }
   }
 }
@@ -377,24 +400,20 @@ impl fmt::Display for StepError {
 impl std::error::Error for StepError {}
 
 impl From<String> for StepError {
+  #[track_caller]
   fn from(message: String) -> Self {
     Self {
       message,
-      diff: None,
-      pending: false,
-      skipped: false,
+      location: ferridriver_test::model::caller_frame(),
+      ..Self::default()
     }
   }
 }
 
 impl From<&str> for StepError {
+  #[track_caller]
   fn from(message: &str) -> Self {
-    Self {
-      message: message.to_string(),
-      diff: None,
-      pending: false,
-      skipped: false,
-    }
+    Self::from(message.to_string())
   }
 }
 
@@ -606,22 +625,12 @@ mod tests {
 
   #[test]
   fn step_error_diff_omits_empty_actual_line() {
-    let single_diff = StepError {
-      message: "assertion failed".into(),
-      diff: Some(("- expected\n+ received".into(), String::new())),
-      pending: false,
-      skipped: false,
-    };
+    let single_diff = StepError::mismatch("assertion failed", "- expected\n+ received", "");
     let formatted = single_diff.to_string();
     assert!(formatted.contains("- expected\n+ received"), "got: {formatted}");
     assert!(!formatted.contains("actual:"), "empty actual line leaked: {formatted}");
 
-    let pair_diff = StepError {
-      message: "mismatch".into(),
-      diff: Some(("200".into(), "404".into())),
-      pending: false,
-      skipped: false,
-    };
+    let pair_diff = StepError::mismatch("mismatch", "200", "404");
     let pair_fmt = pair_diff.to_string();
     assert!(pair_fmt.contains("expected: 200") && pair_fmt.contains("actual:   404"));
   }

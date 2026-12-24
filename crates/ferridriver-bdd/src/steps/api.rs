@@ -133,12 +133,11 @@ async fn api_response_status(world: &mut BrowserWorld, expected: i64) {
   let resp = last_api_response(world)?;
   let actual = i64::from(resp.status());
   if actual != expected {
-    return Err(StepError {
-      message: format!("expected API response status {expected}, got {actual}"),
-      diff: Some((expected.to_string(), actual.to_string())),
-      pending: false,
-      skipped: false,
-    });
+    return Err(StepError::mismatch(
+      format!("expected API response status {expected}, got {actual}"),
+      expected.to_string(),
+      actual.to_string(),
+    ));
   }
 }
 
@@ -158,12 +157,11 @@ async fn api_response_body_contains(world: &mut BrowserWorld, expected: String) 
   let resp = last_api_response(world)?;
   let body = resp.text()?;
   if !body.contains(&expected) {
-    return Err(StepError {
-      message: format!("API response body does not contain \"{expected}\""),
-      diff: Some((expected, body)),
-      pending: false,
-      skipped: false,
-    });
+    return Err(StepError::mismatch(
+      format!("API response body does not contain \"{expected}\""),
+      expected,
+      body,
+    ));
   }
 }
 
@@ -172,12 +170,11 @@ async fn api_response_body_equals(world: &mut BrowserWorld, expected: String) {
   let resp = last_api_response(world)?;
   let body = resp.text()?;
   if body.trim() != expected.trim() {
-    return Err(StepError {
-      message: "API response body does not match expected".to_string(),
-      diff: Some((expected, body)),
-      pending: false,
-      skipped: false,
-    });
+    return Err(StepError::mismatch(
+      "API response body does not match expected",
+      expected,
+      body,
+    ));
   }
 }
 
@@ -186,11 +183,10 @@ async fn api_response_header_contains(world: &mut BrowserWorld, header: String, 
   let resp = last_api_response(world)?;
   let header_val = resp.header(&header).unwrap_or_default();
   if !header_val.contains(&expected) {
-    return Err(StepError {
-      message: format!("API response header \"{header}\" does not contain \"{expected}\" (got \"{header_val}\")"),
-      diff: Some((expected, header_val)),
-      pending: false,
-      skipped: false,
-    });
+    return Err(StepError::mismatch(
+      format!("API response header \"{header}\" does not contain \"{expected}\" (got \"{header_val}\")"),
+      expected,
+      header_val,
+    ));
   }
 }

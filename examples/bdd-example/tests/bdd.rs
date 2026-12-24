@@ -32,11 +32,7 @@ use ferridriver_test::AppServer;
 
 #[given("I am on the example page")]
 async fn navigate_example(world: &mut BrowserWorld) {
-  world
-    .page()?
-    .goto("https://example.com")
-    .await
-    .map_err(|e| step_err!("{e}"))?;
+  world.page()?.goto("https://example.com").await?;
 }
 
 #[then("I should see the example heading")]
@@ -44,13 +40,12 @@ async fn check_heading(world: &mut BrowserWorld) {
   let locator = world.page()?.locator("h1");
   ferridriver_test::expect::expect(&locator)
     .to_have_text("Example Domain")
-    .await
-    .map_err(|e| StepError::from(e.message))?;
+    .await?;
 }
 
 #[when("I store the page info")]
 async fn store_info(world: &mut BrowserWorld) {
-  let title = world.page()?.title().await.map_err(|e| step_err!("{e}"))?;
+  let title = world.page()?.title().await?;
   world.set_var("page_title", title);
 
   let url = world.page()?.url();
@@ -96,14 +91,12 @@ async fn store_synthetic_json(world: &mut BrowserWorld) {
 async fn doc_equals_expected(world: &mut BrowserWorld) {
   let raw = world.var("doc").ok_or_else(|| step_err!("missing 'doc'"))?;
   let actual: serde_json::Value = serde_json::from_str(raw).map_err(|e| step_err!("{e}"))?;
-  ferridriver_test::expect::expect_value(actual)
-    .to_equal(&serde_json::json!({
-      "id": 42,
-      "name": "Ada",
-      "tags": ["admin", "user"],
-      "address": { "city": "London", "zip": "EC1A" },
-    }))
-    .map_err(|e| StepError::from(e.message))?;
+  ferridriver_test::expect::expect_value(actual).to_equal(&serde_json::json!({
+    "id": 42,
+    "name": "Ada",
+    "tags": ["admin", "user"],
+    "address": { "city": "London", "zip": "EC1A" },
+  }))?;
 }
 
 #[then("the document matches an asymmetric expected shape")]
@@ -121,9 +114,7 @@ async fn doc_matches_asymmetric(world: &mut BrowserWorld) {
     "tags": { "@@asym": "arrayContaining", "items": ["admin"] },
     "address": { "@@asym": "objectContaining", "subset": { "city": "London" } },
   });
-  ferridriver_test::expect::expect_value(actual)
-    .to_equal(&expected)
-    .map_err(|e| StepError::from(e.message))?;
+  ferridriver_test::expect::expect_value(actual).to_equal(&expected)?;
 }
 
 #[then("a closure that throws is caught by toThrow")]
@@ -137,16 +128,9 @@ async fn closure_throws_caught(_world: &mut BrowserWorld) {
     message: "boom: out of range".into(),
     class_name: Some("RangeError".into()),
   });
-  expect_fn(caught.clone())
-    .to_throw(Some(&ThrowMatcher::Substring("out of range".into())))
-    .map_err(|e| StepError::from(e.message))?;
-  expect_fn(caught)
-    .to_throw(Some(&ThrowMatcher::ClassName("RangeError".into())))
-    .map_err(|e| StepError::from(e.message))?;
-  expect_fn(None)
-    .not()
-    .to_throw(None)
-    .map_err(|e| StepError::from(e.message))?;
+  expect_fn(caught.clone()).to_throw(Some(&ThrowMatcher::Substring("out of range".into())))?;
+  expect_fn(caught).to_throw(Some(&ThrowMatcher::ClassName("RangeError".into())))?;
+  expect_fn(None).not().to_throw(None)?;
 }
 
 // ── Entry point ──

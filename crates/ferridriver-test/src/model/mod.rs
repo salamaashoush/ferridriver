@@ -22,6 +22,8 @@ pub use outcome::{
   Attachment, AttachmentBody, Context, ExpectedStatus, IntoTestResult, TestAnnotation, TestFailure, TestModifiers,
   TestOutcome, TestOutcomeKind, TestStatus, outcome_kind,
 };
+#[doc(hidden)]
+pub use outcome::{caller_frame, suite_frame};
 
 // ── Test Function ──
 

@@ -478,10 +478,9 @@ fn translate_scenario(scenario: ScenarioExecution, registry: Arc<StepRegistry>, 
           .await;
       }
 
-      if let Some(msg) = result.error {
-        Err(TestFailure::msg(msg))
-      } else {
-        Ok(())
+      match result.error {
+        Some(message) => Err(result.origin.failure(message)),
+        None => Ok(()),
       }
     })
   });

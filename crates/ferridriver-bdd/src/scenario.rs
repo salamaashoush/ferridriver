@@ -600,6 +600,32 @@ pub struct StepResult {
   pub duration: Duration,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub error: Option<String>,
+  #[serde(skip)]
+  pub origin: FailureOrigin,
+}
+
+/// Where a step failed, beside the text of its error.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FailureOrigin {
+  /// A stack frame: the step definition's line, or the step's own in the
+  /// feature file.
+  pub location: Option<String>,
+  /// The page's accessibility tree where an `expect` failed.
+  pub error_context: Option<String>,
+}
+
+impl FailureOrigin {
+  /// The test failure of a scenario that failed here with `message`.
+  #[must_use]
+  pub fn failure(self, message: String) -> ferridriver_test::TestFailure {
+    ferridriver_test::TestFailure {
+      message,
+      stack: self.location,
+      diff: None,
+      screenshot: None,
+      error_context: self.error_context,
+    }
+  }
 }
 
 /// Result of executing an entire scenario.
@@ -615,6 +641,9 @@ pub struct ScenarioResult {
   pub tags: Vec<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub error: Option<String>,
+  /// Of the step that failed the scenario.
+  #[serde(skip)]
+  pub origin: FailureOrigin,
   #[serde(skip)]
   pub failure_screenshot: Option<Vec<u8>>,
 }

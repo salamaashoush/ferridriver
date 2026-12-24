@@ -141,19 +141,29 @@ impl fmt::Display for TestFailure {
   }
 }
 
-/// The frame of the line that called into this crate, unless ferridriver
-/// itself did: a failure it raises on its own behalf (a fixture that timed
-/// out, a script that threw) has no line of the suite to show, and one in
-/// its sources would be taken for the failing one. The same goes for the
-/// standard library, which is the caller in `map_err(TestFailure::msg)`.
-#[track_caller]
-fn caller_frame() -> Option<String> {
-  let location = std::panic::Location::caller();
-  let parts: Vec<&str> = location.file().split(['/', '\\']).collect();
+/// The stack frame of `location`, unless it is ferridriver's own: a failure
+/// raised on its own behalf (a fixture that timed out, a script that threw)
+/// has no line of the suite to show, and one in its sources would be taken
+/// for the failing one. The same goes for the standard library, which is
+/// the caller in `map_err(TestFailure::msg)`.
+#[doc(hidden)]
+#[must_use]
+pub fn suite_frame(location: ferridriver_expect::CallerLocation) -> Option<String> {
+  let parts: Vec<&str> = location.file.split(['/', '\\']).collect();
   let ours = parts
     .windows(2)
     .any(|pair| (pair[0].starts_with("ferridriver-") && pair[1] == "src") || pair == ["library", "core"]);
-  (!ours).then(|| format!("at {}", ferridriver_expect::CallerLocation::from_std(location)))
+  (!ours).then(|| format!("at {location}"))
+}
+
+/// [`suite_frame`] of the line that called into the caller's function.
+#[doc(hidden)]
+#[must_use]
+#[track_caller]
+pub fn caller_frame() -> Option<String> {
+  suite_frame(ferridriver_expect::CallerLocation::from_std(
+    std::panic::Location::caller(),
+  ))
 }
 
 impl TestFailure {

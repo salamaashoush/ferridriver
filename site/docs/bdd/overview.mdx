@@ -113,6 +113,8 @@ async fn check_receipt(
 }
 ```
 
+`?` converts browser errors, `expect(...)` failures and `ferridriver_test::Result` errors into a `StepError`, which keeps the line of the step definition that raised it and the page's accessibility tree at that moment for the report. A failing built-in step points at its line in the feature file.
+
 Wire a harness-free test binary entry point and include your step module so Cargo links the step definitions:
 
 ```rust title="tests/bdd.rs"

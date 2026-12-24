@@ -121,11 +121,10 @@ async fn evaluate_in_frame_expect(world: &mut BrowserWorld, expression: String, 
   let actual = result.as_string_lossy();
 
   if actual != expected {
-    return Err(StepError {
-      message: format!("frame evaluate {expression}: expected {expected:?}, got {actual:?}"),
-      diff: Some((expected, actual)),
-      pending: false,
-      skipped: false,
-    });
+    return Err(StepError::mismatch(
+      format!("frame evaluate {expression}: expected {expected:?}, got {actual:?}"),
+      expected,
+      actual,
+    ));
   }
 }
