@@ -123,6 +123,7 @@ impl CdpPage {
     let mut rx = self.transport.tap_event_methods(methods, self.session_id.as_deref());
     let transport = Arc::clone(&self.transport);
     let session_id = self.session_id.clone();
+    let shared = self.shared.clone();
     let emitter = self.events.clone();
     let page_backref = self.page_backref.clone();
     let frame_cache = Arc::clone(&self.frame_cache);
@@ -145,7 +146,7 @@ impl CdpPage {
           },
           CdpEvent::PageLoadEventFired(_) => emitter.emit(crate::events::PageEvent::Load),
           CdpEvent::PageDomContentEventFired(_) => emitter.emit(crate::events::PageEvent::DomContentLoaded),
-          CdpEvent::InspectorTargetCrashed => emitter.emit(crate::events::PageEvent::Crash),
+          CdpEvent::InspectorTargetCrashed => shared.announce_crash(),
           CdpEvent::TargetAttachedToTarget(_) | CdpEvent::TargetDetachedFromTarget(_) => {
             let started = Self::handle_worker_event(
               event,

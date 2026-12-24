@@ -381,7 +381,7 @@ impl Navigations {
       let outcome = {
         let progress = progress.borrow_and_update();
         if progress.crashed {
-          return Err(FerriError::target_closed(Some("target crashed".into())));
+          return Err(FerriError::target_closed(Some("Page crashed".into())));
         }
         done(&progress)
       };

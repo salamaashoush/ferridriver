@@ -161,7 +161,7 @@ impl JugglerPage {
           FiredName::DOMContentLoaded => PageEvent::DomContentLoaded,
         });
       },
-      JugglerEvent::PageCrashed => self.events.emit(PageEvent::Crash),
+      JugglerEvent::PageCrashed => self.announce_crash(),
       JugglerEvent::PageUncaughtError(error) => self.uncaught(&error),
       JugglerEvent::RuntimeConsole(message) => self.logged(message).await,
       JugglerEvent::PageDialogOpened(dialog) => self.dialog_opened(dialog).await,

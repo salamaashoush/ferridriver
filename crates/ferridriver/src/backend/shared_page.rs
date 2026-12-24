@@ -121,6 +121,9 @@ pub struct SharedPageState {
   exposed_scripts: Arc<std::sync::Mutex<rustc_hash::FxHashMap<String, String>>>,
   /// Whether this page has been closed.
   pub(crate) closed: Arc<AtomicBool>,
+  /// Whether its renderer crashed. The page is still open then, and answers
+  /// nothing again.
+  crashed: Arc<AtomicBool>,
   /// Wakes what waits on an open page.
   closing: Arc<tokio::sync::Notify>,
   /// Why the page was closed, where its closer said.
@@ -174,6 +177,7 @@ impl SharedPageState {
       timeouts: Arc::default(),
       exposed_scripts: Arc::default(),
       closed: Arc::new(AtomicBool::new(false)),
+      crashed: Arc::default(),
       closing: Arc::default(),
       close_reason: Arc::default(),
       tasks: Arc::default(),
@@ -244,12 +248,28 @@ impl SharedPageState {
       .clone()
   }
 
-  /// What an operation on this page fails with once it is closed.
+  /// What an operation on this page fails with once it is closed or has
+  /// crashed.
   pub(crate) fn closed_error(&self) -> FerriError {
+    if !self.is_closed() && self.has_crashed() {
+      return FerriError::target_closed(Some("Page crashed".into()));
+    }
     FerriError::target_closed(self.close_reason())
   }
 
-  /// Run `work`, which needs the page open. Once the page closes it fails
+  fn has_crashed(&self) -> bool {
+    self.crashed.load(Ordering::Acquire)
+  }
+
+  /// Say that the page's renderer is gone, which ends what runs on the page
+  /// and leaves it to be closed.
+  pub(crate) fn announce_crash(&self) {
+    self.crashed.store(true, Ordering::Release);
+    self.events.emit(PageEvent::Crash);
+    self.closing.notify_waiters();
+  }
+
+  /// Run `work`, which needs the page open. Once the page closes or crashes it fails
   /// with `TargetClosed`, whether `work` would have gone on waiting or the
   /// browser refused a command in words of its own.
   ///
@@ -267,7 +287,7 @@ impl SharedPageState {
       let closing = self.closing.notified();
       tokio::pin!(closing);
       closing.as_mut().enable();
-      if self.is_closed() {
+      if self.is_closed() || self.has_crashed() {
         return Err(self.closed_error());
       }
       let outcome = tokio::select! {
@@ -285,7 +305,7 @@ impl SharedPageState {
           | FerriError::ElementNotFound { .. }
           | FerriError::TargetClosed { .. }
           | FerriError::Timeout { .. },
-        ) if self.is_closed() => Err(self.closed_error()),
+        ) if self.is_closed() || self.has_crashed() => Err(self.closed_error()),
         outcome => outcome,
       }
     })

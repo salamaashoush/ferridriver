@@ -182,7 +182,7 @@ pub fn attach_listeners(
               // A provisional or replaced target going away is ordinary
               // navigation (`wkPage._onTargetDestroyed`).
               if gone.crashed && *gone.target_id == *page.target_id() {
-                page.events.emit(crate::events::PageEvent::Crash);
+                page.announce_crash();
               }
             },
             Some(WebKitEvent::TargetDidCommitProvisionalTarget(committed)) => {
