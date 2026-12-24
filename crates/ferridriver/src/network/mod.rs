@@ -26,10 +26,10 @@ mod response;
 mod tests;
 mod websocket;
 
-pub(crate) use headers::lowercase_names;
 use headers::url_decode_form;
-pub use headers::{
+pub(crate) use headers::{
   get_header_value, headers_array_to_map, headers_map_to_split_array, headers_to_array, known_raw_headers,
+  lowercase_names,
 };
 pub(crate) use response::ResponseState;
 pub use response::{Response, ResponseInit};
@@ -141,18 +141,6 @@ pub type BodyFn = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> +
 /// HSTS, cookie injection, redirects). CDP delivers them via push event;
 /// for backends without push, the `Response` calls this lazily.
 pub type RawHeadersFn = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<Vec<HeaderEntry>>> + Send>> + Send + Sync>;
-
-/// Returns a `BodyFn` that reports the operation as unsupported. Kept
-/// as a typed fallback for any request whose backend genuinely can't
-/// expose its body. (The Playwright `WebKit` backend fetches bodies via
-/// `Network.getResponseBody`, so it does not use this.)
-#[must_use]
-pub fn body_unsupported(reason: &'static str) -> BodyFn {
-  Arc::new(move || {
-    let reason = reason.to_string();
-    Box::pin(async move { Err(FerriError::Unsupported(reason)) })
-  })
-}
 
 // ── RedirectChain ───────────────────────────────────────────────────────────
 
@@ -809,7 +797,7 @@ pub(crate) fn without_fragment(mut url: String) -> String {
 /// the lifecycle says the navigation finished. Long enough to cover the
 /// gap between two event consumers, short enough that a navigation with
 /// no request at all (same-document, back/forward cache) is not held up.
-pub const NAV_REQUEST_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+pub(crate) const NAV_REQUEST_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// A navigation request and the document loader it belongs to.
 type LoaderRequest = (Option<String>, Request);

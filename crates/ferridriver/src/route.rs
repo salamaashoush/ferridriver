@@ -923,7 +923,7 @@ impl RegisteredRoute {
 /// Whether any live route matches `url` — cheap pre-check the backend
 /// interception loops run before parsing the full request payload.
 #[must_use]
-pub fn any_matching_route(routes: &[RegisteredRoute], url: &str) -> bool {
+pub(crate) fn any_matching_route(routes: &[RegisteredRoute], url: &str) -> bool {
   let url = url.split_once('#').map_or(url, |(request_url, _)| request_url);
   routes.iter().any(|r| r.live() && r.matcher.matches(url))
 }
@@ -1208,7 +1208,7 @@ pub async fn run_route_chain(
 /// optional leading whitespace, a known tag pattern, then a
 /// tag-terminating byte (space or `>`). Falls back to `text/plain`.
 #[must_use]
-pub fn sniff_content_type(body: &[u8]) -> &'static str {
+pub(crate) fn sniff_content_type(body: &[u8]) -> &'static str {
   const HTML_PATTERNS: &[&str] = &[
     "<!DOCTYPE HTML",
     "<HTML",

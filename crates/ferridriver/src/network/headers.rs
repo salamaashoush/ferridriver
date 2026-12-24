@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 use super::{HeaderEntry, Headers, RawHeadersFn};
 
 #[must_use]
-pub fn headers_to_array(map: &Headers) -> Vec<HeaderEntry> {
+pub(crate) fn headers_to_array(map: &Headers) -> Vec<HeaderEntry> {
   map
     .iter()
     .map(|(k, v)| HeaderEntry {
@@ -30,7 +30,11 @@ pub fn headers_to_array(map: &Headers) -> Vec<HeaderEntry> {
 /// in the map distinguishes the two cases, which is why Playwright's
 /// own `WebKit` backend splits the same way and lives with it.
 #[must_use]
-pub fn headers_map_to_split_array(map: &Headers, separator: &str, set_cookie_separator: &str) -> Vec<HeaderEntry> {
+pub(crate) fn headers_map_to_split_array(
+  map: &Headers,
+  separator: &str,
+  set_cookie_separator: &str,
+) -> Vec<HeaderEntry> {
   let mut out = Vec::with_capacity(map.len());
   for (name, values) in map {
     let sep = if name.eq_ignore_ascii_case("set-cookie") {
@@ -50,7 +54,7 @@ pub fn headers_map_to_split_array(map: &Headers, separator: &str, set_cookie_sep
 
 /// A [`RawHeadersFn`] that answers with headers already in hand.
 #[must_use]
-pub fn known_raw_headers(headers: Vec<HeaderEntry>) -> RawHeadersFn {
+pub(crate) fn known_raw_headers(headers: Vec<HeaderEntry>) -> RawHeadersFn {
   Arc::new(move || {
     let headers = headers.clone();
     Box::pin(async move { Ok(headers) })
@@ -76,7 +80,7 @@ pub(crate) fn lowercase_names(map: &Headers) -> Headers {
 }
 
 #[must_use]
-pub fn headers_array_to_map(arr: &[HeaderEntry]) -> Headers {
+pub(crate) fn headers_array_to_map(arr: &[HeaderEntry]) -> Headers {
   let mut out: Headers = FxHashMap::with_capacity_and_hasher(arr.len(), rustc_hash::FxBuildHasher);
   for h in arr {
     let lc = h.name.to_ascii_lowercase();
@@ -93,7 +97,7 @@ pub fn headers_array_to_map(arr: &[HeaderEntry]) -> Headers {
 }
 
 #[must_use]
-pub fn get_header_value(arr: &[HeaderEntry], name: &str) -> Option<String> {
+pub(crate) fn get_header_value(arr: &[HeaderEntry], name: &str) -> Option<String> {
   let sep = if name.eq_ignore_ascii_case("set-cookie") {
     "\n"
   } else {

@@ -286,7 +286,7 @@ pub fn evaluation_script(
 ///
 /// Returns an error unless `script` is a function, or if `arg` holds a
 /// handle.
-pub fn evaluation_script_exposing(
+pub(crate) fn evaluation_script_exposing(
   script: InitScriptSource,
   arg: &crate::protocol::SerializedValue,
 ) -> Result<String, crate::error::FerriError> {
@@ -940,7 +940,7 @@ impl Modifier {
 /// Fold a list of modifiers into the CDP bitmask expected by
 /// `Input.dispatchMouseEvent.modifiers`.
 #[must_use]
-pub fn modifiers_bitmask(mods: &[Modifier]) -> u32 {
+pub(crate) fn modifiers_bitmask(mods: &[Modifier]) -> u32 {
   let mut m = 0u32;
   for md in mods {
     m |= u32::from(md.cdp_bit());
@@ -976,12 +976,13 @@ mod launch;
 mod tests;
 pub(crate) mod tls;
 
+pub(crate) use action::pdf_paper_format_size;
 pub use action::{
   BrowserCloseOptions, CheckOptions, ClickOptions, ContextCloseOptions, DblClickOptions, DispatchEventOptions,
   DragAndDropOptions, DropOptions, DropPayload, EmulateMediaOptions, FilePayload, FillOptions, HoverOptions,
   InputFiles, MediaOverride, PageCloseOptions, PdfMargin, PdfOptions, PdfSize, Polling, PressOptions,
   SelectOptionOptions, SelectOptionValue, SelectOptionValues, SetInputFilesOptions, TapOptions, TypeOptions,
-  UnrouteBehavior, ViewportConfig, WaitForFunctionOptions, pdf_paper_format_size,
+  UnrouteBehavior, ViewportConfig, WaitForFunctionOptions,
 };
 pub use context::{
   BrowserContextOptions, FrameSelector, Geolocation, GrantPermissionsOptions, HighlightStyle, HttpCredentials,
@@ -990,17 +991,16 @@ pub use context::{
   RecordHarMode, RecordHarOptions, RouteOptions, ScreenSize, ServiceWorkerPolicy, StorageState, StorageStateInput,
   StorageStateOptions, ViewportOption, WebStorageKind, matching_http_credentials,
 };
+pub(crate) use launch::construct_url_with_base;
 pub use launch::{
   AutoConnectOptions, BrowserKind, BrowserSelection, BrowserTypeOptions, ChromiumTransport, ConnectOptions,
   ConnectOverCdpOptions, GotoOptions, IgnoreDefaultArgs, InstanceOverrides, LaunchOptions,
   LaunchPersistentContextOptions, LaunchPlan, NavigationOptions, RecordVideoOptions, VideoSize,
-  construct_url_with_base,
 };
 pub use tls::{
-  ClientCertificate, LoadedClientCertificate, append_chromium_spki_flag, chromium_spki_flag, extract_pem_certificates,
-  matching_client_certificate, reqwest_root_certificates, resolve_ca_certs_der, spki_list_from_ca_certs,
-  spki_sha256_from_der, spki_sha256_from_pem,
+  ClientCertificate, LoadedClientCertificate, append_chromium_spki_flag, chromium_spki_flag, spki_sha256_from_pem,
 };
+pub(crate) use tls::{matching_client_certificate, reqwest_root_certificates, spki_list_from_ca_certs};
 
 #[cfg(test)]
 mod ergonomics_tests {

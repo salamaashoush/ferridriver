@@ -23,10 +23,10 @@ use crate::url_matcher::UrlMatcher;
 
 /// Binding name the mock calls to notify the driver of WS events. Must
 /// match `webSocketMock.ts` (`__pwWebSocketBinding`).
-pub const WS_BINDING_NAME: &str = "__pwWebSocketBinding";
+pub(crate) const WS_BINDING_NAME: &str = "__pwWebSocketBinding";
 
 /// Bundled WebSocket-mock init script (overrides `globalThis.WebSocket`).
-pub const WS_MOCK_SOURCE: &str = include_str!("injected/dist/websocket-mock.min.js");
+pub(crate) const WS_MOCK_SOURCE: &str = include_str!("injected/dist/websocket-mock.min.js");
 
 /// A WebSocket frame payload — text or binary.
 #[derive(Clone, Debug)]
@@ -525,7 +525,7 @@ impl WebSocketRouteServer {
 /// `onCreate`: page-level routes are consulted first, context-level
 /// routes only when no page route matches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WsRouteScope {
+pub(crate) enum WsRouteScope {
   Page,
   Context,
 }
@@ -535,7 +535,7 @@ pub enum WsRouteScope {
 /// scope — Playwright `unshift`s new handlers and takes the first
 /// match) and the live `id -> WebSocketRoute` map. Shared (Arc) between
 /// the owning page and the exposed-binding dispatcher closure.
-pub struct PageWsRouter {
+pub(crate) struct PageWsRouter {
   page: AnyPage,
   internal_policies: Mutex<Vec<crate::navigation_policy::NavigationPolicy>>,
   page_routes: Mutex<Vec<(UrlMatcher, WsHandler)>>,
@@ -546,7 +546,7 @@ pub struct PageWsRouter {
 
 impl PageWsRouter {
   #[must_use]
-  pub fn new(page: AnyPage) -> Arc<Self> {
+  pub(crate) fn new(page: AnyPage) -> Arc<Self> {
     let router = Arc::new(Self {
       page,
       internal_policies: Mutex::new(Vec::new()),
@@ -618,7 +618,7 @@ impl PageWsRouter {
   /// Register an internal [`crate::navigation_policy::NavigationPolicy`] guard
   /// evaluated BEFORE any page- or context-scoped user WebSocket route. Returns
   /// `true` the first time any route or policy is installed on this router.
-  pub fn add_internal_policy(&self, policy: crate::navigation_policy::NavigationPolicy) -> bool {
+  pub(crate) fn add_internal_policy(&self, policy: crate::navigation_policy::NavigationPolicy) -> bool {
     let mut policies = self
       .internal_policies
       .lock()
@@ -633,7 +633,7 @@ impl PageWsRouter {
   /// within their scope (Playwright `unshift`s handlers). Returns
   /// `true` the first time any route registers (caller must then
   /// install the binding + init script).
-  pub fn add_route(&self, matcher: UrlMatcher, handler: WsHandler, scope: WsRouteScope) -> bool {
+  pub(crate) fn add_route(&self, matcher: UrlMatcher, handler: WsHandler, scope: WsRouteScope) -> bool {
     let list = match scope {
       WsRouteScope::Page => &self.page_routes,
       WsRouteScope::Context => &self.context_routes,
@@ -662,7 +662,7 @@ impl PageWsRouter {
   /// `source_frame` is the calling frame from the binding's
   /// `BindingSource` — an iframe-created socket dispatches back into
   /// that same frame (Playwright stores `source.frame` at `onCreate`).
-  pub async fn handle_binding(self: &Arc<Self>, payload: &Value, source_frame: Option<&str>) {
+  pub(crate) async fn handle_binding(self: &Arc<Self>, payload: &Value, source_frame: Option<&str>) {
     let kind = payload.get("type").and_then(Value::as_str).unwrap_or("");
     if kind == "onCreate" {
       self.handle_create(payload, source_frame).await;
@@ -811,7 +811,7 @@ static WS_ROUTERS: OnceLock<Mutex<rustc_hash::FxHashMap<usize, Weak<PageWsRouter
 /// script only when [`PageWsRouter::add_route`] reports it registered the
 /// first route (which is exactly the first time a router is created here).
 #[must_use]
-pub fn router_for_page(page_id: usize, page: AnyPage) -> Arc<PageWsRouter> {
+pub(crate) fn router_for_page(page_id: usize, page: AnyPage) -> Arc<PageWsRouter> {
   let map = WS_ROUTERS.get_or_init(|| Mutex::new(rustc_hash::FxHashMap::default()));
   let mut guard = map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
   if let Some(existing) = guard.get(&page_id).and_then(Weak::upgrade) {
@@ -854,7 +854,7 @@ fn was_clean(payload: &Value) -> bool {
 /// `BindingSource` so iframe-created sockets dispatch back into their
 /// own frame.
 #[must_use]
-pub fn binding_callback(router: Arc<PageWsRouter>) -> crate::events::ExposedBinding {
+pub(crate) fn binding_callback(router: Arc<PageWsRouter>) -> crate::events::ExposedBinding {
   Arc::new(move |source: crate::events::BindingSource, args: Vec<Value>| {
     let router = Arc::clone(&router);
     Box::pin(async move {
@@ -869,6 +869,6 @@ pub fn binding_callback(router: Arc<PageWsRouter>) -> crate::events::ExposedBind
 
 /// The init-script source that installs the WebSocket mock.
 #[must_use]
-pub fn mock_init_script() -> crate::options::InitScriptSource {
+pub(crate) fn mock_init_script() -> crate::options::InitScriptSource {
   crate::options::InitScriptSource::Source(WS_MOCK_SOURCE.to_string())
 }

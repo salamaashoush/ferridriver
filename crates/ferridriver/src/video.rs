@@ -57,7 +57,7 @@ pub const MAX_FPS: u32 = 120;
 /// Normalize an optional video frame rate into the supported `1..=120` range,
 /// defaulting to [`DEFAULT_FPS`] (`25`).
 #[must_use]
-pub fn normalize_fps(fps: Option<u32>) -> u32 {
+pub(crate) fn normalize_fps(fps: Option<u32>) -> u32 {
   fps.unwrap_or(DEFAULT_FPS).clamp(MIN_FPS, MAX_FPS)
 }
 
@@ -197,7 +197,7 @@ pub async fn start_recording(
 /// # Errors
 ///
 /// Returns an error if the page's screencast cannot be started.
-pub async fn start_recording_with_fps(
+pub(crate) async fn start_recording_with_fps(
   page: &Page,
   output_path: PathBuf,
   width: u32,
@@ -326,7 +326,7 @@ pub async fn start_buffered_recording(
 /// # Errors
 ///
 /// Returns an error if the page's screencast cannot be started.
-pub async fn start_buffered_recording_with_fps(
+pub(crate) async fn start_buffered_recording_with_fps(
   page: &Page,
   width: u32,
   height: u32,
@@ -472,7 +472,7 @@ impl Video {
   /// read-only [`Video`] and dispatch the sink into whatever task
   /// actually awaits the page close / encoder completion.
   #[must_use]
-  pub fn new() -> (Self, VideoSink) {
+  pub(crate) fn new() -> (Self, VideoSink) {
     let (tx, rx) = watch::channel(None);
     let video = Self {
       state: Arc::new(VideoState { path_rx: rx }),
@@ -572,7 +572,7 @@ impl Video {
 /// announce the terminal state. Cheap to move; drop sets the channel
 /// to `Err("dropped before completion")` automatically via the
 /// `tokio::sync::watch` Sender being dropped.
-pub struct VideoSink {
+pub(crate) struct VideoSink {
   tx: watch::Sender<Option<FinalPath>>,
 }
 
@@ -582,7 +582,7 @@ impl VideoSink {
   /// the path and proceed. Uses `send_replace` so listeners that
   /// subscribe before the first publish see the terminal value on
   /// their next poll.
-  pub fn finish_ok(self, path: PathBuf) {
+  pub(crate) fn finish_ok(self, path: PathBuf) {
     let _ = self.tx.send_replace(Some(Ok(path)));
   }
 
@@ -591,7 +591,7 @@ impl VideoSink {
   /// a process-level failure, not a JS exception) is the typical
   /// caller: a `WebKit` page's `page.video()` accessor still returns
   /// a [`Video`], but its accessors all resolve with a reason string.
-  pub fn finish_err(self, error: FerriError) {
+  pub(crate) fn finish_err(self, error: FerriError) {
     let _ = self.tx.send_replace(Some(Err(error)));
   }
 }

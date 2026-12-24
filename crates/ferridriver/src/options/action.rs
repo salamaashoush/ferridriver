@@ -920,7 +920,7 @@ pub struct PdfOptions {
 ///
 /// Returns `(width, height)` in inches, or `None` if the format is unknown.
 #[must_use]
-pub fn pdf_paper_format_size(format: &str) -> Option<(f64, f64)> {
+pub(crate) fn pdf_paper_format_size(format: &str) -> Option<(f64, f64)> {
   match format.to_ascii_lowercase().as_str() {
     "letter" => Some((8.5, 11.0)),
     "legal" => Some((8.5, 14.0)),

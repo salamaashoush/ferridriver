@@ -7,7 +7,7 @@
 //! translating coordinates across each iframe's border and padding — and
 //! selects an option by index with standard DOM `input` and `change` events.
 //!
-//! Implemented strictly through [`crate::Frame::eval_with`] and
+//! Implemented strictly through [`crate::Frame::evaluate`] and
 //! [`crate::Frame::child_frames`], so behavior is identical across Chromium
 //! (CDP), Firefox (`BiDi`), and `WebKit`.
 

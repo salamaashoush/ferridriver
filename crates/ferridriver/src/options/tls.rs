@@ -246,7 +246,7 @@ impl ClientCertificate {
 
 /// First configured [`ClientCertificate`] whose normalized origin matches `url`.
 #[must_use]
-pub fn matching_client_certificate<'a>(
+pub(crate) fn matching_client_certificate<'a>(
   certificates: &'a [ClientCertificate],
   url: &str,
 ) -> Option<&'a ClientCertificate> {
@@ -266,7 +266,7 @@ pub fn matching_client_certificate<'a>(
 ///
 /// Returns [`FerriError::InvalidArgument`] if no certificate block is present,
 /// a block is truncated, or base64 decoding fails.
-pub fn extract_pem_certificates(pem: &str) -> Result<Vec<Vec<u8>>> {
+pub(crate) fn extract_pem_certificates(pem: &str) -> Result<Vec<Vec<u8>>> {
   let mut certs = Vec::new();
   let mut rest = pem;
   while let Some((_, after_begin)) = rest.split_once(PEM_CERT_BEGIN) {
@@ -305,7 +305,7 @@ pub fn extract_pem_certificates(pem: &str) -> Result<Vec<Vec<u8>>> {
 ///
 /// Returns [`FerriError::InvalidArgument`] when `der` is not a valid X.509
 /// certificate.
-pub fn spki_sha256_from_der(der: &[u8]) -> Result<String> {
+pub(crate) fn spki_sha256_from_der(der: &[u8]) -> Result<String> {
   let certificate = crate::x509::Certificate::parse(der)
     .ok_or_else(|| FerriError::invalid_argument("caCerts", "invalid X.509 certificate DER"))?;
   let digest = sha2::Sha256::digest(certificate.public_key_info);
@@ -333,7 +333,7 @@ pub fn spki_sha256_from_pem(pem: &str) -> Result<Vec<String>> {
 ///
 /// Returns [`FerriError::InvalidArgument`] if an entry is empty, a file cannot
 /// be read, or any PEM block is malformed.
-pub fn resolve_ca_certs_der(entries: &[String]) -> Result<Vec<Vec<u8>>> {
+pub(crate) fn resolve_ca_certs_der(entries: &[String]) -> Result<Vec<Vec<u8>>> {
   let mut ders = Vec::new();
   for entry in entries {
     if entry.trim().is_empty() {
@@ -361,7 +361,7 @@ pub fn resolve_ca_certs_der(entries: &[String]) -> Result<Vec<Vec<u8>>> {
 ///
 /// Returns [`FerriError::InvalidArgument`] when any entry is unreadable or
 /// contains invalid PEM/X.509 data.
-pub fn spki_list_from_ca_certs(entries: &[String]) -> Result<Vec<String>> {
+pub(crate) fn spki_list_from_ca_certs(entries: &[String]) -> Result<Vec<String>> {
   let mut seen = FxHashSet::default();
   let mut hashes = Vec::new();
   for der in resolve_ca_certs_der(entries)? {
@@ -438,7 +438,7 @@ pub fn append_chromium_spki_flag(args: &mut Vec<String>, entries: &[String]) -> 
 ///
 /// Returns [`FerriError::InvalidArgument`] if any entry cannot be read or
 /// parsed as an X.509 certificate.
-pub fn reqwest_root_certificates(entries: &[String]) -> Result<Vec<reqwest::Certificate>> {
+pub(crate) fn reqwest_root_certificates(entries: &[String]) -> Result<Vec<reqwest::Certificate>> {
   resolve_ca_certs_der(entries)?
     .into_iter()
     .map(|der| {

@@ -592,7 +592,7 @@ impl Default for VideoSize {
 
 /// Matches Playwright's `constructURLBasedOnBaseURL`, including its invalid-input fallback.
 #[must_use]
-pub fn construct_url_with_base(base: Option<&str>, given: &str) -> String {
+pub(crate) fn construct_url_with_base(base: Option<&str>, given: &str) -> String {
   let resolved = match base {
     Some(base) => reqwest::Url::parse(base).and_then(|base| base.join(given)),
     None => reqwest::Url::parse(given),

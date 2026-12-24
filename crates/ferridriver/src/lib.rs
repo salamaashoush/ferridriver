@@ -95,6 +95,7 @@ pub mod pool;
 pub use ferridriver_driver::pause;
 pub(crate) use ferridriver_driver::permissions;
 pub mod picker;
+#[doc(hidden)]
 pub mod private_world;
 pub mod protocol;
 pub mod response;
@@ -178,6 +179,7 @@ mod proxy_relay;
 pub mod route;
 mod screenshotter;
 pub mod snapshot;
+#[doc(hidden)]
 pub mod state;
 mod timeout_settings;
 pub mod trace;
@@ -192,7 +194,9 @@ pub use ferridriver_install as install;
 pub mod ios;
 
 // ── Implementation modules (used by MCP server, will be internalized) ──
+#[doc(hidden)]
 pub mod actions;
+#[doc(hidden)]
 pub mod ffmpeg;
 pub mod http_client;
 pub mod selectors;
