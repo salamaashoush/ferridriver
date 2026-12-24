@@ -231,7 +231,7 @@ pub(super) struct DeviceInner {
   pub(super) registry: std::sync::Weak<std::sync::Mutex<Vec<AndroidDevice>>>,
   /// The browsers this device launched and the local port each one's
   /// `DevTools` socket is forwarded to, for [`AndroidDevice::close`].
-  pub(super) browsers: tokio::sync::Mutex<Vec<(crate::context::ContextRef, u16)>>,
+  pub(super) browsers: tokio::sync::Mutex<Vec<(crate::context::BrowserContext, u16)>>,
   pub(super) omit_driver_install: bool,
   /// The driver, installed and started by the first call that needs it.
   pub(super) driver: tokio::sync::Mutex<Option<Arc<Driver>>>,

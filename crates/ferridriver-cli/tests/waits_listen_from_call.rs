@@ -203,7 +203,7 @@ async fn claims_and_contexts(browser: &ferridriver::Browser, page: &Page) -> any
   tokio::time::sleep(Duration::from_millis(500)).await;
   check(
     &mut missed,
-    "ContextRef::wait_for_event",
+    "BrowserContext::wait_for_event",
     async {
       ensure!(matches!(opened.await?, ContextEvent::Page(_)));
       Ok(())

@@ -136,9 +136,9 @@ impl ErasedClientPool {
   }
 }
 
-/// Type-erases [`crate::context::ContextRef`] inside [`HttpClient`] so
+/// Type-erases [`crate::context::BrowserContext`] inside [`HttpClient`] so
 /// proving `HttpClient: Send + Sync` stops here instead of walking the
-/// `ContextRef -> BrowserState -> Browser -> Emitter<BrowserEvent>` cycle
+/// `BrowserContext -> BrowserState -> Browser -> Emitter<BrowserEvent>` cycle
 /// in downstream crates like `ferridriver-mcp`.
 trait ContextHandle: Send + Sync {
   fn storage_state(&self) -> futures::future::BoxFuture<'_, crate::error::Result<crate::options::StorageState>>;
@@ -153,7 +153,7 @@ trait ContextHandle: Send + Sync {
   ) -> futures::future::BoxFuture<'a, crate::error::Result<()>>;
 }
 
-impl ContextHandle for crate::context::ContextRef {
+impl ContextHandle for crate::context::BrowserContext {
   fn storage_state(&self) -> futures::future::BoxFuture<'_, crate::error::Result<crate::options::StorageState>> {
     Box::pin(self.storage_state_impl(None))
   }
@@ -632,7 +632,7 @@ impl HttpClient {
   /// The context whose cookies `cookies()` / `add_cookies()` /
   /// `clear_cookies()` read and write, for a client bound to one.
   #[must_use]
-  pub fn with_context(mut self, context: crate::context::ContextRef) -> Self {
+  pub fn with_context(mut self, context: crate::context::BrowserContext) -> Self {
     if let ClientMode::ContextBound(bound) = &mut self.mode {
       bound.context = Some(Arc::new(context));
     }

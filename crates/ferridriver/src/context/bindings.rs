@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use crate::error::Result;
 
-use super::{ContextRef, bind_source};
+use super::{BrowserContext, bind_source};
 
-impl ContextRef {
+impl BrowserContext {
   // ── Exposed bindings / functions (apply to all pages) ───────────────────
 
   /// Playwright: `browserContext.exposeBinding(name, callback)` from

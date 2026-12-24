@@ -102,7 +102,7 @@ impl McpServer {
         self
           .on_session(p.session.as_opt(), async |s| {
             let url = p.url.as_deref().unwrap_or("about:blank");
-            let ctx_ref = ferridriver::context::ContextRef::new_async(self.state.state_arc(), s.clone()).await;
+            let ctx_ref = ferridriver::context::BrowserContext::new_async(self.state.state_arc(), s.clone()).await;
             let options = ferridriver::options::NewPageOptions {
               window: p.new_window,
               ..Default::default()

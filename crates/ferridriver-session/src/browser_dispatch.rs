@@ -309,7 +309,7 @@ pub async fn page_for(browser: &Browser, context: &str) -> ferridriver::Result<P
   let state = browser.state();
   let key = context_key_for(browser, context)?;
   let context = key.to_composite();
-  let ctx_ref = ferridriver::context::ContextRef::new_async(Arc::clone(state), context.clone())
+  let ctx_ref = ferridriver::context::BrowserContext::new_async(Arc::clone(state), context.clone())
     .await
     .with_browser(browser.clone());
   {
@@ -337,7 +337,7 @@ const ADOPTION_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 /// invalid argument when no open page of the context has that id.
 pub async fn page_with_target_id(browser: &Browser, context: &str, target_id: &str) -> ferridriver::Result<Page> {
   let key = context_key_for(browser, context)?;
-  let ctx_ref = ferridriver::context::ContextRef::new_async(Arc::clone(browser.state()), key.to_composite())
+  let ctx_ref = ferridriver::context::BrowserContext::new_async(Arc::clone(browser.state()), key.to_composite())
     .await
     .with_browser(browser.clone());
   let named = |page: &Page| !page.is_closed() && &**page.main_frame().id() == target_id;

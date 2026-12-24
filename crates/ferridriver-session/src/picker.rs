@@ -92,7 +92,7 @@ pub(crate) async fn chrome(
       Some(p)
     },
     ChromeAction::NewTab { url } => {
-      let ctx_ref = ferridriver::context::ContextRef::new_async(Arc::clone(browser.state()), composite_key.clone())
+      let ctx_ref = ferridriver::context::BrowserContext::new_async(Arc::clone(browser.state()), composite_key.clone())
         .await
         .with_browser(browser.clone());
       let new_page = ctx_ref.new_page().await.map_err(|e| format!("opening new tab: {e}"))?;

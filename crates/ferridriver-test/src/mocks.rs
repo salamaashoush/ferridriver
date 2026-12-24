@@ -188,13 +188,13 @@ mocks:
     assert_eq!(router.mock_count(), 2);
     assert!(router.url_filter().is_some());
 
-    // Mount on an isolated ContextRef and verify route matching + disposal.
+    // Mount on an isolated BrowserContext and verify route matching + disposal.
     let state = ferridriver::state::BrowserState::with_plan(
       ferridriver::state::ConnectMode::Launch,
       ferridriver::options::LaunchPlan::default(),
     )
     .into_shared();
-    let ctx = ferridriver::context::ContextRef::new_async(Arc::clone(&state), "default".to_owned()).await;
+    let ctx = ferridriver::context::BrowserContext::new_async(Arc::clone(&state), "default".to_owned()).await;
     let disp = ctx.route_mock(Arc::clone(&router)).await.expect("mount route_mock");
 
     let entries = {

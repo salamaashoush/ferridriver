@@ -26,7 +26,7 @@ use std::path::Path;
 use crate::action::Action;
 use crate::backend::BackendKind;
 use crate::browser::Browser;
-use crate::context::ContextRef;
+use crate::context::BrowserContext;
 use crate::error::Result;
 use crate::options::{
   BrowserKind, BrowserTypeOptions, ChromiumTransport, ConnectOptions, ConnectOverCdpOptions, LaunchOptions,
@@ -376,7 +376,7 @@ impl BrowserType {
     endpoint_url: &str,
     context: crate::options::BrowserContextOptions,
     remote_downloads: Option<crate::download::RemoteDownloads>,
-  ) -> Result<ContextRef> {
+  ) -> Result<BrowserContext> {
     let context = context.checked()?;
     let plan = LaunchPlan {
       backend: BackendKind::CdpWs,
@@ -414,7 +414,7 @@ impl BrowserType {
   /// Launches a browser whose default context shares storage with the
   /// supplied user-data directory and applies the provided
   /// `BrowserContextOptions` to that default context. Returns the
-  /// default `ContextRef`; closing the returned context (or the
+  /// default `BrowserContext`; closing the returned context (or the
   /// underlying browser) terminates the launch.
   ///
   /// # Errors
@@ -424,7 +424,7 @@ impl BrowserType {
   pub fn launch_persistent_context(
     self,
     user_data_dir: impl Into<std::path::PathBuf>,
-  ) -> Action<'static, LaunchPersistentContextOptions, ContextRef> {
+  ) -> Action<'static, LaunchPersistentContextOptions, BrowserContext> {
     let dir = user_data_dir.into();
     Action::new(move |options| {
       Box::pin(async move { self.launch_persistent_context_with_resources(&dir, options, None).await })
@@ -436,7 +436,7 @@ impl BrowserType {
     user_data_dir: &Path,
     options: LaunchPersistentContextOptions,
     resources: Option<&crate::BrowserResources>,
-  ) -> Result<ContextRef> {
+  ) -> Result<BrowserContext> {
     let LaunchPersistentContextOptions { launch, context } = options;
     let context = context.checked()?;
     if let Some(certs) = context.client_certificates.as_deref()

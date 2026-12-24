@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use rustc_hash::FxHashMap;
 use tokio::sync::{Notify, mpsc};
 
-use ferridriver::context::ContextRef;
+use ferridriver::context::BrowserContext;
 use ferridriver::error::{FerriError, Result};
 use ferridriver::frame::Frame;
 use ferridriver::page::Page;
@@ -257,7 +257,7 @@ struct AttachedContext {
 }
 
 impl AttachedContext {
-  fn of(context: &ferridriver::context::ContextRef) -> Self {
+  fn of(context: &ferridriver::context::BrowserContext) -> Self {
     Self {
       state: Arc::as_ptr(context.state()) as usize,
       key: context.composite(),
@@ -908,7 +908,7 @@ pub struct Recorded {
 /// instead stops recording but leaves the page-side scripts in place.
 pub struct Recorder {
   page: Page,
-  context: ContextRef,
+  context: BrowserContext,
   shared: Arc<Shared>,
   worker: tokio::task::JoinHandle<()>,
   greeting: Option<ferridriver::extension::Greeting>,

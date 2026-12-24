@@ -25,7 +25,7 @@ pub trait PageOverlay: Send + Sync {
 }
 
 /// What a feature does to each page of a context before anyone is told of it. Made with
-/// [`ContextRef::greet_pages`](crate::context::ContextRef::greet_pages).
+/// [`BrowserContext::greet_pages`](crate::context::BrowserContext::greet_pages).
 pub type PageGreeter = Arc<dyn Fn(crate::page::Page) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// Longest a page is kept back for its greeters. One that opened a dialog answers nobody until

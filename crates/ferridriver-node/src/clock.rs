@@ -42,11 +42,11 @@ pub struct ClockInstallOptions {
 /// Fake-time controller for a browser context (Playwright `Clock`).
 #[napi]
 pub struct Clock {
-  inner: ferridriver::ContextRef,
+  inner: ferridriver::BrowserContext,
 }
 
 impl Clock {
-  pub(crate) fn wrap(inner: ferridriver::ContextRef) -> Self {
+  pub(crate) fn wrap(inner: ferridriver::BrowserContext) -> Self {
     Self { inner }
   }
 }

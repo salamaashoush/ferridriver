@@ -257,7 +257,7 @@ pub struct RunContext {
   /// Typically `.ferridriver/artifacts/` alongside `script_root`.
   pub artifacts: Option<Arc<OutputDir>>,
   pub page: Option<ferridriver::Page>,
-  pub browser_context: Option<Arc<ferridriver::context::ContextRef>>,
+  pub browser_context: Option<Arc<ferridriver::context::BrowserContext>>,
   pub request: Option<Arc<ferridriver::http_client::HttpClient>>,
   /// Optional root `Browser` handle exposed as the `browser` global.
   pub browser: Option<Arc<ferridriver::Browser>>,
@@ -1178,7 +1178,7 @@ fn install_commands(
 /// helper stays under the clippy arity limit as the binding surface grows.
 struct GlobalsInstall {
   page: Option<ferridriver::Page>,
-  browser_context: Option<Arc<ferridriver::context::ContextRef>>,
+  browser_context: Option<Arc<ferridriver::context::BrowserContext>>,
   request: Option<Arc<ferridriver::http_client::HttpClient>>,
   default_request: Arc<ferridriver::http_client::HttpClient>,
   browser: Option<Arc<ferridriver::Browser>>,

@@ -65,7 +65,7 @@ impl StepObserver for NoopObserver {
 /// `TestRunner` or `FixturePool`.
 ///
 /// The caller is responsible for constructing a `BrowserWorld` with the
-/// desired `Page` and `ContextRef`.  The executor handles step matching,
+/// desired `Page` and `BrowserContext`.  The executor handles step matching,
 /// hooks, variable interpolation, and result collection.
 #[derive(Clone)]
 pub struct ScenarioExecutor {

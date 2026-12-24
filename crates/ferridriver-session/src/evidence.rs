@@ -113,7 +113,7 @@ struct PendingNetwork {
 /// Keeps context event listeners active and holds page wrappers alive for the
 /// lifetime of an `evidence.subscribe` stream.
 struct EvidenceWatch {
-  context: ferridriver::context::ContextRef,
+  context: ferridriver::context::BrowserContext,
   listeners: Vec<ListenerId>,
   rx: mpsc::UnboundedReceiver<ContextEvent>,
   held: Vec<Page>,
@@ -121,9 +121,10 @@ struct EvidenceWatch {
 
 impl EvidenceWatch {
   async fn start(browser: &Browser, composite_key: &str, request: &EvidenceSubscribeRequest) -> Self {
-    let context = ferridriver::context::ContextRef::new_async(Arc::clone(browser.state()), composite_key.to_string())
-      .await
-      .with_browser(browser.clone());
+    let context =
+      ferridriver::context::BrowserContext::new_async(Arc::clone(browser.state()), composite_key.to_string())
+        .await
+        .with_browser(browser.clone());
     let (tx, rx) = mpsc::unbounded_channel();
 
     let mut names: Vec<&'static str> = vec!["page", "pageclose", "close"];

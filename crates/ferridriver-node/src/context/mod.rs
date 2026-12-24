@@ -1,4 +1,4 @@
-//! `BrowserContext` class -- NAPI binding for `ferridriver::ContextRef`.
+//! `BrowserContext` class -- NAPI binding for `ferridriver::BrowserContext`.
 
 mod events;
 mod options;
@@ -21,7 +21,7 @@ use napi_derive::napi;
 /// Mirrors Playwright's `BrowserContext`.
 #[napi]
 pub struct BrowserContext {
-  inner: ferridriver::ContextRef,
+  inner: ferridriver::BrowserContext,
   /// `context.on` / `context.once` registrations, so `off(event,
   /// listener)` resolves the core `ListenerId` from JS function
   /// identity — the same registry `Page` keeps.
@@ -31,7 +31,7 @@ pub struct BrowserContext {
 }
 
 impl BrowserContext {
-  pub(crate) fn wrap(inner: ferridriver::ContextRef) -> Self {
+  pub(crate) fn wrap(inner: ferridriver::BrowserContext) -> Self {
     Self {
       inner,
       listener_regs: crate::emitter::ListenerRegistry::new(),
@@ -395,7 +395,7 @@ impl BrowserContext {
   // ── Context-level routing ──
 
   /// Playwright: `browserContext.route(url, handler)`. Routes every page
-  /// in this context (current and future) — the core `ContextRef::route`
+  /// in this context (current and future) — the core `BrowserContext::route`
   /// fans the handler out to each page.
   /// `/tmp/playwright/packages/playwright-core/src/client/browserContext.ts:377`.
   #[napi(

@@ -176,7 +176,7 @@ impl From<&String> for LocatorLike {
 }
 
 /// Script argument shape for [`crate::page::Page::add_init_script`] and
-/// [`crate::context::ContextRef::add_init_script`]. Accepts the
+/// [`crate::context::BrowserContext::add_init_script`]. Accepts the
 /// `Function | string | { path?, content? }` union.
 ///
 /// The binding layer (NAPI / `QuickJS`) is responsible for the engine-local

@@ -68,10 +68,10 @@ impl TestContext {
   ///
   /// Returns a [`TestFailure`] when the `context` fixture cannot be set up:
   /// its setup or a dependency's failed or timed out.
-  pub async fn browser_context(&self) -> Result<Arc<ferridriver::ContextRef>, TestFailure> {
+  pub async fn browser_context(&self) -> Result<Arc<ferridriver::BrowserContext>, TestFailure> {
     self
       .pool
-      .get::<ferridriver::ContextRef>("context")
+      .get::<ferridriver::BrowserContext>("context")
       .await
       .map_err(TestFailure::from)
   }

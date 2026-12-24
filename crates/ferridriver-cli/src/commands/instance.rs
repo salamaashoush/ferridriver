@@ -17,7 +17,7 @@ use std::sync::Arc;
 /// which host read it.
 pub(crate) struct Provisioned {
   pub page: ferridriver::Page,
-  pub context: Arc<ferridriver::context::ContextRef>,
+  pub context: Arc<ferridriver::context::BrowserContext>,
   pub browser: Arc<ferridriver::Browser>,
   /// Whether this process started the browser. Closing one it merely attached
   /// to would take down something another host is holding open.
@@ -83,7 +83,7 @@ pub(crate) async fn provision_instance(
   state.ensure_instance(instance).await?;
   let browser = ferridriver::Browser::from_instance_state(state, instance)?;
 
-  // The full `instance:context` key, not the bare name: `ContextRef` does not
+  // The full `instance:context` key, not the bare name: `BrowserContext` does not
   // run the async bare-name resolution the MCP server does, so a bare label
   // would be read as a context on `default` and launch the wrong browser.
   //

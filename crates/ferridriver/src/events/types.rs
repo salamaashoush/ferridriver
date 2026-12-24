@@ -77,7 +77,7 @@ pub enum PageEvent {
   /// shape plus a weak back-reference to the owning page. Observed via
   /// `page.on('pageerror', cb)` (page-scoped) and fanned out to
   /// `context.on('weberror', cb)` by the per-page → per-context
-  /// bridge registered in `ContextRef::new_page`.
+  /// bridge registered in `BrowserContext::new_page`.
   PageError(WebError),
   /// Browser-initiated download. Carries a live
   /// [`crate::download::Download`] handle with `path` / `save_as` /
@@ -267,7 +267,7 @@ impl BindingSource {
 
   /// The context of the page the call came from.
   #[must_use]
-  pub fn live_context(&self) -> Option<crate::context::ContextRef> {
+  pub fn live_context(&self) -> Option<crate::context::BrowserContext> {
     self.live.as_ref().and_then(|page| page.context().cloned())
   }
 }
@@ -359,7 +359,7 @@ pub enum ContextEvent {
   FrameNavigated { page: crate::page::Page, frame_id: String },
   /// A new page was created in this context. Mirrors Playwright's
   /// `browserContext.on('page', (page: Page) => ...)` — fired from
-  /// `ContextRef::new_page` once the public wrapper exists, and by the
+  /// `BrowserContext::new_page` once the public wrapper exists, and by the
   /// popup pump for the pages the browser opens.
   Page(crate::page::Page),
   /// A page in this context was closed.
@@ -395,7 +395,7 @@ pub enum ContextEvent {
   ServiceWorker(crate::worker::Worker),
   /// The context closed, by `close()` or with its browser.
   /// `browserContext.on('close', (context: BrowserContext) => ...)`.
-  Close(crate::context::ContextRef),
+  Close(crate::context::BrowserContext),
 }
 
 impl EmitterEvent for ContextEvent {
@@ -432,9 +432,9 @@ pub type ContextEventEmitter = Emitter<ContextEvent>;
 #[derive(Clone)]
 pub enum BrowserEvent {
   /// A new browser context was created on this browser. Carries the
-  /// live [`crate::context::ContextRef`]. Mirrors
+  /// live [`crate::context::BrowserContext`]. Mirrors
   /// `browser.on('context', (context: BrowserContext) => ...)`.
-  Context(crate::context::ContextRef),
+  Context(crate::context::BrowserContext),
   /// The connection to the browser ended: closed, crashed, or the
   /// remote end went away. `browser.on('disconnected', (browser: Browser) => ...)`.
   Disconnected(crate::browser::Browser),

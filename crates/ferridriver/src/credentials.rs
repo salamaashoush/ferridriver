@@ -207,11 +207,11 @@ impl CredentialStore {
 /// `browserContext.credentials`.
 #[derive(Clone)]
 pub struct Credentials {
-  context: crate::context::ContextRef,
+  context: crate::context::BrowserContext,
 }
 
 impl Credentials {
-  pub(crate) fn new(context: crate::context::ContextRef) -> Self {
+  pub(crate) fn new(context: crate::context::BrowserContext) -> Self {
     Self { context }
   }
 

@@ -569,7 +569,7 @@ impl Page {
   // Playwright's public API where these are all properties of the
   // `BrowserContextOptions` bag, not page-level mutators. Context-
   // level setters (`context.setGeolocation` etc.) live on
-  // [`crate::ContextRef`] and mutate the bag + re-apply to every
+  // [`crate::BrowserContext`] and mutate the bag + re-apply to every
   // open page.
 
   /// Emulate media features (color scheme, reduced motion, media type,
@@ -624,7 +624,7 @@ impl Page {
   }
 
   /// Set (or clear) the HTTP credentials answered to auth challenges.
-  /// Backs [`crate::ContextRef::set_http_credentials`]
+  /// Backs [`crate::BrowserContext::set_http_credentials`]
   /// (Playwright `browserContext.setHTTPCredentials(creds | null)`).
   ///
   /// # Errors

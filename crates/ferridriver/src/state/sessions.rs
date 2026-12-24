@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::backend::{AnyBrowser, AnyPage, BackendKind};
-use crate::context::BrowserContext;
+use crate::context::ContextState;
 use crate::error::{FerriError, Result};
 use rustc_hash::FxHashMap as HashMap;
 
@@ -448,7 +448,7 @@ impl BrowserState {
     // Pull the context-event emitter for this session key BEFORE
     // taking the mutable instance borrow, so we can hand it to the
     // per-page → per-context `PageError` → `WebError` bridge spawned
-    // below. Every `ContextRef` cloned with the same composite key
+    // below. Every `BrowserContext` cloned with the same composite key
     // receives the same emitter via the registry, so listeners
     // registered anywhere (NAPI `context.on('weberror')`, QuickJS
     // `context.waitForEvent('weberror')`, etc.) all observe events
@@ -563,8 +563,8 @@ impl BrowserState {
     } else {
       // Legacy `open_page_keyed` path — no options bag flows through
       // here (used by older MCP call sites that don't go via
-      // `ContextRef::new_page`). Proxy wiring happens on the
-      // `ContextRef` path exclusively.
+      // `BrowserContext::new_page`). Proxy wiring happens on the
+      // `BrowserContext` path exclusively.
       let ctx_id = plan.browser.new_context(None).await?;
       let p = Box::pin(plan.browser.new_page(url, Some(&ctx_id), plan.viewport.as_ref())).await?;
       (p, Some(ctx_id))
@@ -611,7 +611,7 @@ impl BrowserState {
   /// # Errors
   ///
   /// Returns an error if the instance or context does not exist.
-  pub fn context(&self, context: &str) -> Result<&BrowserContext> {
+  pub fn context(&self, context: &str) -> Result<&ContextState> {
     let key = self.session_key(context);
     let inst = self.instance(&key.instance)?;
     inst.context(&key.context)
@@ -620,7 +620,7 @@ impl BrowserState {
   /// # Errors
   ///
   /// Returns an error if the instance or context does not exist.
-  pub fn context_mut_checked(&mut self, context: &str) -> Result<&mut BrowserContext> {
+  pub fn context_mut_checked(&mut self, context: &str) -> Result<&mut ContextState> {
     let key = self.session_key(context);
     let inst = self.instance_mut(&key.instance)?;
     inst.context_mut_checked(&key.context)
@@ -637,8 +637,8 @@ impl BrowserState {
   /// — megabytes per context.
   ///
   /// Callers must have already drained anything with an exit action:
-  /// `ContextRef::close_impl` flushes HAR updates before it gets here.
-  /// Live `ContextRef` clones are unaffected — they hold their own `Arc`
+  /// `BrowserContext::close_impl` flushes HAR updates before it gets here.
+  /// Live `BrowserContext` clones are unaffected — they hold their own `Arc`
   /// clones of the closed-flag and emitter rather than reading the map.
   pub(super) async fn purge_context_registries(&self, composite: &str) {
     fn drop_key<T>(map: &Arc<std::sync::Mutex<HashMap<String, T>>>, key: &str) {

@@ -34,7 +34,7 @@ pub struct Tracing {
 }
 
 impl Tracing {
-  pub(crate) fn wrap(inner: &ferridriver::ContextRef) -> Self {
+  pub(crate) fn wrap(inner: &ferridriver::BrowserContext) -> Self {
     Self { inner: inner.tracing() }
   }
 

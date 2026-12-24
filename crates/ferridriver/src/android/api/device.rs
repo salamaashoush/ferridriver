@@ -565,12 +565,12 @@ impl AndroidDevice {
   /// Returns an error if the device is closed, the package or an argument
   /// is not usable, the browser does not start, or its `DevTools` socket
   /// does not open within thirty seconds.
-  pub async fn launch_browser(&self, options: AndroidLaunchBrowserOptions) -> Result<crate::context::ContextRef> {
+  pub async fn launch_browser(&self, options: AndroidLaunchBrowserOptions) -> Result<crate::context::BrowserContext> {
     // Boxed here once, so a caller's own future does not carry the whole launch.
     Box::pin(self.launch(options)).await
   }
 
-  async fn launch(&self, options: AndroidLaunchBrowserOptions) -> Result<crate::context::ContextRef> {
+  async fn launch(&self, options: AndroidLaunchBrowserOptions) -> Result<crate::context::BrowserContext> {
     self.ensure_open()?;
     let server = &self.inner.server;
     let serial = self.inner.serial.as_str();

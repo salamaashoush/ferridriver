@@ -165,7 +165,7 @@ pub enum AriaExpectation {
 #[derive(Clone, Default)]
 pub struct TestWorldData {
   pub page: Option<ferridriver::Page>,
-  pub context: Option<Arc<ferridriver::context::ContextRef>>,
+  pub context: Option<Arc<ferridriver::context::BrowserContext>>,
   pub request: Option<Arc<ferridriver::http_client::HttpClient>>,
   pub browser: Option<Arc<ferridriver::Browser>>,
   pub browser_name: String,

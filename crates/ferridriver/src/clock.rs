@@ -17,7 +17,7 @@
 //! history (`clock.ts::_replayLogOnce`); (3) the controller method is
 //! evaluated into every live frame for immediate effect.
 
-use crate::context::ContextRef;
+use crate::context::BrowserContext;
 use crate::error::{FerriError, Result};
 
 /// The compiled fake-clock engine (Playwright `injected/src/clock.ts`).
@@ -45,14 +45,14 @@ pub enum ClockTicks {
   Text(String),
 }
 
-/// `context.clock` handle. Cheap to construct (wraps a [`ContextRef`]).
+/// `context.clock` handle. Cheap to construct (wraps a [`BrowserContext`]).
 pub struct Clock {
-  ctx: ContextRef,
+  ctx: BrowserContext,
 }
 
 impl Clock {
   #[must_use]
-  pub(crate) fn new(ctx: ContextRef) -> Self {
+  pub(crate) fn new(ctx: BrowserContext) -> Self {
     Self { ctx }
   }
 

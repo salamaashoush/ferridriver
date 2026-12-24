@@ -14,7 +14,7 @@
 //! let page = browser.new_page_with_url("https://example.com").await?;
 //! ```
 
-use crate::context::ContextRef;
+use crate::context::BrowserContext;
 use crate::error::Result;
 use crate::page::Page;
 use crate::state::BrowserState;
@@ -23,7 +23,7 @@ use tokio::sync::RwLock;
 
 /// Immutable-after-launch handles shared across every [`Browser`] clone and
 /// worker-scoped view. Keeping these behind a single `Arc` shrinks `Browser`
-/// (and therefore `ContextRef` and `ContextEvent`) to a handful of words and
+/// (and therefore `BrowserContext` and `ContextEvent`) to a handful of words and
 /// turns `Browser::clone()` from a dozen atomic increments into three.
 struct BrowserInner {
   state: Arc<RwLock<BrowserState>>,
@@ -47,7 +47,7 @@ struct BrowserInner {
   /// Mirror of [`BrowserState::record_video`] for the same reason — so
   /// a caller that only sets `record_video` via the bag still gets the
   /// per-page recording runtime kicked off in
-  /// [`crate::context::ContextRef::new_page`]. Kept alongside
+  /// [`crate::context::BrowserContext::new_page`]. Kept alongside
   /// `context_options` until the video-only registry is retired.
   record_video: Arc<std::sync::Mutex<rustc_hash::FxHashMap<String, crate::options::RecordVideoOptions>>>,
   /// Direct handle to [`BrowserState::context_defaults`]: a context
@@ -387,31 +387,31 @@ impl Browser {
     self.announce_disconnect(contexts);
   }
 
-  /// Build a [`ContextRef`] attached to this browser using the lock-free
-  /// registries when present, falling back to `ContextRef::new` only if the
+  /// Build a [`BrowserContext`] attached to this browser using the lock-free
+  /// registries when present, falling back to `BrowserContext::new` only if the
   /// browser itself was constructed via `from_shared_state` under a held write
   /// lock.
-  fn context_ref_sync(&self, name: String) -> ContextRef {
+  fn context_ref_sync(&self, name: String) -> BrowserContext {
     match &self.inner.context_registries {
-      Some(registries) => ContextRef::from_registries(Arc::clone(&self.inner.state), name, registries),
-      None => ContextRef::new(Arc::clone(&self.inner.state), name),
+      Some(registries) => BrowserContext::from_registries(Arc::clone(&self.inner.state), name, registries),
+      None => BrowserContext::new(Arc::clone(&self.inner.state), name),
     }
     .with_browser(self.clone())
   }
 
-  /// Build a [`ContextRef`] attached to this browser without ever degrading to
+  /// Build a [`BrowserContext`] attached to this browser without ever degrading to
   /// a detached emitter.
-  async fn context_ref_async(&self, name: String) -> ContextRef {
+  async fn context_ref_async(&self, name: String) -> BrowserContext {
     match &self.inner.context_registries {
-      Some(registries) => ContextRef::from_registries(Arc::clone(&self.inner.state), name, registries),
-      None => ContextRef::new_async(Arc::clone(&self.inner.state), name).await,
+      Some(registries) => BrowserContext::from_registries(Arc::clone(&self.inner.state), name, registries),
+      None => BrowserContext::new_async(Arc::clone(&self.inner.state), name).await,
     }
     .with_browser(self.clone())
   }
 
   /// The contexts as their own emitters, which removing a context from
   /// the state forgets: resolve them before the browser shuts down.
-  async fn live_contexts(&self) -> Vec<ContextRef> {
+  async fn live_contexts(&self) -> Vec<BrowserContext> {
     let names: Vec<String> = self
       .inner
       .context_names
@@ -428,7 +428,7 @@ impl Browser {
     contexts
   }
 
-  fn announce_disconnect(&self, contexts: Vec<ContextRef>) {
+  fn announce_disconnect(&self, contexts: Vec<BrowserContext>) {
     for context in contexts {
       context.did_close();
     }
@@ -437,7 +437,7 @@ impl Browser {
       .emit(crate::events::BrowserEvent::Disconnected(self.clone()));
   }
 
-  async fn announce_disconnect_and_flush(&self, contexts: Vec<ContextRef>) {
+  async fn announce_disconnect_and_flush(&self, contexts: Vec<BrowserContext>) {
     for context in &contexts {
       context.did_close();
     }
@@ -533,12 +533,12 @@ impl Browser {
   /// Options are stored on the shared
   /// [`crate::state::BrowserState::context_options`] registry keyed by
   /// composite session key and consumed by
-  /// [`ContextRef::new_page`] as each page is opened. The registry
+  /// [`BrowserContext::new_page`] as each page is opened. The registry
   /// itself is a plain `std::sync::Mutex` clone-handle on `self` so
   /// the underlying setter stays sync regardless of whether an async
   /// writer holds the outer `RwLock<BrowserState>`.
   #[track_caller]
-  pub fn new_context(&self) -> crate::action::Action<'static, crate::options::BrowserContextOptions, ContextRef> {
+  pub fn new_context(&self) -> crate::action::Action<'static, crate::options::BrowserContextOptions, BrowserContext> {
     let this = self.clone();
     crate::action::Action::new(move |opts: crate::options::BrowserContextOptions| {
       Box::pin(async move {
@@ -602,7 +602,7 @@ impl Browser {
   #[track_caller]
   pub fn new_context_unlisted(
     &self,
-  ) -> crate::action::Action<'static, crate::options::BrowserContextOptions, ContextRef> {
+  ) -> crate::action::Action<'static, crate::options::BrowserContextOptions, BrowserContext> {
     let this = self.clone();
     crate::action::Action::new(move |opts: crate::options::BrowserContextOptions| {
       Box::pin(async move {
@@ -638,7 +638,7 @@ impl Browser {
   /// Make a context from [`Self::new_context_unlisted`] visible to
   /// [`Self::contexts`] and fire the deferred `'context'` event. No-op
   /// for a context that is already listed.
-  pub fn publish_context(&self, ctx: &ContextRef) {
+  pub fn publish_context(&self, ctx: &BrowserContext) {
     {
       let mut names = match self.inner.context_names.lock() {
         Ok(g) => g,
@@ -656,7 +656,7 @@ impl Browser {
     &self,
     options: Option<crate::options::BrowserContextOptions>,
     listed: bool,
-  ) -> ContextRef {
+  ) -> BrowserContext {
     static CTX_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let id = CTX_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = if &*self.inner.instance == "default" {
@@ -695,7 +695,7 @@ impl Browser {
 
   /// Record the options a context starts with, where its pages read
   /// them as they open.
-  fn seed_context_options(&self, ctx: &ContextRef, mut opts: crate::options::BrowserContextOptions) {
+  fn seed_context_options(&self, ctx: &BrowserContext, mut opts: crate::options::BrowserContextOptions) {
     // Inherit and enforce browser-level security/policy boundaries so an inner
     // `browser.newContext(...)` inside a policy-governed host (e.g. MCP
     // `run_script`) can never escape, replace, or weaken the operator's
@@ -779,7 +779,7 @@ impl Browser {
   /// What the previous user left goes: its pages, its routes, bindings,
   /// init scripts, listeners and recordings, the cookies, the granted
   /// permissions, and the storage of every origin it visited. A
-  /// [`ContextRef`] obtained before the reset keeps the listeners it was
+  /// [`BrowserContext`] obtained before the reset keeps the listeners it was
   /// given and hears nothing further.
   ///
   /// # Errors
@@ -791,7 +791,7 @@ impl Browser {
   pub async fn reset_default_context(
     &self,
     options: crate::options::BrowserContextOptions,
-  ) -> crate::error::Result<(ContextRef, crate::Page)> {
+  ) -> crate::error::Result<(BrowserContext, crate::Page)> {
     let previous = self.default_context();
     Box::pin(crate::state::BrowserState::ensure_instance_shared(
       &self.inner.state,
@@ -860,7 +860,7 @@ impl Browser {
   /// Playwright where newContext is async and the event fires after an
   /// await point. Listeners registered synchronously via `on`/`once`
   /// (which subscribe eagerly) still receive it.
-  fn emit_context_created(&self, ctx: ContextRef) {
+  fn emit_context_created(&self, ctx: BrowserContext) {
     let event = crate::events::BrowserEvent::Context(ctx);
     match tokio::runtime::Handle::try_current() {
       Ok(handle) => {
@@ -988,7 +988,7 @@ impl Browser {
 
   /// Get the default browser context.
   #[must_use]
-  pub fn default_context(&self) -> ContextRef {
+  pub fn default_context(&self) -> BrowserContext {
     let name = if &*self.inner.instance == "default" {
       "default".to_owned()
     } else {
@@ -1176,7 +1176,7 @@ impl Browser {
   /// registry (default + every `new_context`); no state lock, no
   /// per-page round-trip.
   #[must_use]
-  pub fn contexts(&self) -> Vec<ContextRef> {
+  pub fn contexts(&self) -> Vec<BrowserContext> {
     let names = match self.inner.context_names.lock() {
       Ok(g) => g,
       Err(poisoned) => poisoned.into_inner(),

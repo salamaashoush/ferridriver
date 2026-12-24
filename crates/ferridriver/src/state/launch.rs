@@ -851,7 +851,7 @@ async fn snapshot_session_state(
 
   let mut storage = None;
   if has_context {
-    let ctx_ref = crate::context::ContextRef::new_async(Arc::clone(state), composite.to_owned()).await;
+    let ctx_ref = crate::context::BrowserContext::new_async(Arc::clone(state), composite.to_owned()).await;
     match ctx_ref.storage_state().await {
       Ok(exported) => match serde_json::to_value(&exported) {
         Ok(val) => storage = Some(val),
@@ -895,7 +895,7 @@ async fn restore_session_state(
     return Ok((false, None));
   }
 
-  let ctx_ref = crate::context::ContextRef::new_async(Arc::clone(state), composite.to_owned()).await;
+  let ctx_ref = crate::context::BrowserContext::new_async(Arc::clone(state), composite.to_owned()).await;
   // Open a tab FIRST so the browser stays at >= 1 tab while
   // `restore_storage_state` opens and closes its throwaway storage page.
   let page = ctx_ref.new_page().await?;

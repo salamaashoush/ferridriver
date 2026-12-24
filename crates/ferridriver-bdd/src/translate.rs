@@ -152,7 +152,7 @@ async fn build_suite_world(
     .await
     .map(Arc::unwrap_or_clone)
     .map_err(|e| TestFailure::wrap("fixture 'page' failed", &e))?;
-  let context: Arc<ferridriver::context::ContextRef> = pool
+  let context: Arc<ferridriver::context::BrowserContext> = pool
     .get("context")
     .await
     .map_err(|e| TestFailure::wrap("fixture 'context' failed", &e))?;
@@ -421,7 +421,7 @@ fn translate_scenario(scenario: ScenarioExecution, registry: Arc<StepRegistry>, 
         .await
         .map(Arc::unwrap_or_clone)
         .map_err(|e| TestFailure::wrap("fixture 'page' failed", &e))?;
-      let context: Arc<ferridriver::context::ContextRef> = pool
+      let context: Arc<ferridriver::context::BrowserContext> = pool
         .get("context")
         .await
         .map_err(|e| TestFailure::wrap("fixture 'context' failed", &e))?;

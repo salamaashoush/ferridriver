@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use super::{
-  ContextRef, apply_context_options_or_defaults_pre_doc, bind_source, install_context_internal_routes_pre_doc,
+  BrowserContext, apply_context_options_or_defaults_pre_doc, bind_source, install_context_internal_routes_pre_doc,
 };
 use crate::error::Result;
 use crate::page::Page;
@@ -102,7 +102,7 @@ fn register_service_worker(
 
 async fn configure_popup_pre_doc(
   page: &Page,
-  ctx_ref: &ContextRef,
+  ctx_ref: &BrowserContext,
   ctx_opts: Option<&crate::options::BrowserContextOptions>,
   proxy: Option<crate::options::ProxyConfig>,
 ) -> Result<()> {
@@ -171,7 +171,7 @@ async fn register_popup(
   // transient emitter when the state lock is contended, and a popup
   // announced on one is a popup the suite's `waitForEvent('page')`
   // never sees.
-  let ctx_ref = ContextRef::new_async(Arc::clone(&state), composite.clone())
+  let ctx_ref = BrowserContext::new_async(Arc::clone(&state), composite.clone())
     .await
     .with_browser(crate::Browser::from_shared_state(Arc::clone(&state)));
   let page = Page::with_context(popup.page.clone(), ctx_ref.clone());
@@ -255,7 +255,7 @@ async fn register_popup(
 }
 
 /// Context-level registry handles captured under the single write lock in
-/// [`ContextRef::new_page`] so re-applying them onto a fresh page needs no
+/// [`BrowserContext::new_page`] so re-applying them onto a fresh page needs no
 /// further `BrowserState` locks.
 pub(super) struct PageRegistries {
   pub(super) bindings: Arc<

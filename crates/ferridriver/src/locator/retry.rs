@@ -35,7 +35,7 @@ pub(crate) async fn begin_locator_trace(
   op: &str,
   extra: serde_json::Value,
 ) -> Option<crate::trace::ActionSpan> {
-  let composite = page.context().map(crate::context::ContextRef::composite);
+  let composite = page.context().map(crate::context::BrowserContext::composite);
   let mut params = serde_json::json!({ "selector": selector });
   if let (Some(dst), Some(src)) = (params.as_object_mut(), extra.as_object()) {
     for (k, v) in src {

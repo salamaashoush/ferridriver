@@ -5,9 +5,9 @@ use std::sync::Arc;
 use crate::error::Result;
 use crate::page::Page;
 
-use super::{ContextRef, bind_source};
+use super::{BrowserContext, bind_source};
 
-impl ContextRef {
+impl BrowserContext {
   // ── Context-level events ────────────────────────────────────────────────
 
   /// Call `listener` with what each `event` of the context brings. Returns

@@ -120,7 +120,7 @@ pub(crate) struct PageShared {
   strict_selectors: std::sync::atomic::AtomicBool,
   /// The context's `locateOnlyVisible`, read by every locator made here.
   locate_only_visible: std::sync::atomic::AtomicBool,
-  context_ref: Option<crate::context::ContextRef>,
+  context_ref: Option<crate::context::BrowserContext>,
   /// Human-readable `reason` passed to the last `close({ reason })` call,
   /// surfaced on subsequent `TargetClosed` errors — Playwright parity.
   close_reason: Mutex<Option<String>>,
@@ -187,11 +187,11 @@ impl Page {
 
   /// A page of `context`.
   #[must_use]
-  pub fn with_context(inner: AnyPage, context: crate::context::ContextRef) -> Self {
+  pub fn with_context(inner: AnyPage, context: crate::context::BrowserContext) -> Self {
     Self::over(inner, Some(context))
   }
 
-  fn over(inner: AnyPage, context_ref: Option<crate::context::ContextRef>) -> Self {
+  fn over(inner: AnyPage, context_ref: Option<crate::context::BrowserContext>) -> Self {
     let frame_cache = Arc::clone(inner.frame_cache());
     let shared = Arc::new(PageShared {
       inner,
@@ -285,7 +285,7 @@ impl Page {
       .shared
       .context_ref
       .as_ref()
-      .map(super::context::ContextRef::composite);
+      .map(super::context::BrowserContext::composite);
     let trace_page_id = crate::trace::trace_page_id(&self.shared.inner);
     let trace_inner = self.shared.inner.clone();
     tokio::spawn(async move {
@@ -336,7 +336,7 @@ impl Page {
 
   /// Get the `BrowserContext` this page belongs to (matches Playwright's `page.context()`).
   #[must_use]
-  pub fn context(&self) -> Option<&crate::context::ContextRef> {
+  pub fn context(&self) -> Option<&crate::context::BrowserContext> {
     self.shared.context_ref.as_ref()
   }
 
@@ -346,7 +346,7 @@ impl Page {
   /// page constructed without a context handle.
   #[must_use]
   pub fn http_client(&self) -> Option<crate::http_client::HttpClient> {
-    self.context().map(crate::context::ContextRef::http_client)
+    self.context().map(crate::context::BrowserContext::http_client)
   }
 
   /// Playwright: `page.opener(): Promise<null | Page>` —
@@ -381,7 +381,11 @@ impl Page {
   /// `None` for a page constructed without a context handle.
   #[must_use]
   pub fn clock(&self) -> Option<crate::clock::Clock> {
-    self.shared.context_ref.as_ref().map(super::context::ContextRef::clock)
+    self
+      .shared
+      .context_ref
+      .as_ref()
+      .map(super::context::BrowserContext::clock)
   }
 
   /// Open a trace action span for a page-level API call when this
@@ -394,7 +398,7 @@ impl Page {
       .shared
       .context_ref
       .as_ref()
-      .map(super::context::ContextRef::composite);
+      .map(super::context::BrowserContext::composite);
     crate::trace::begin_action(
       composite.as_deref(),
       "Page",
@@ -428,7 +432,7 @@ impl Page {
   /// appears in the trace with DOM snapshots exactly like a page
   /// action. `None` when the context is not being traced.
   pub async fn begin_expect_trace(&self, matcher: &str, params: serde_json::Value) -> Option<crate::trace::ActionSpan> {
-    let composite = self.context().map(crate::context::ContextRef::composite);
+    let composite = self.context().map(crate::context::BrowserContext::composite);
     let span = crate::trace::begin_action(
       composite.as_deref(),
       "Expect",
@@ -551,7 +555,7 @@ impl Page {
           .shared
           .context_ref
           .as_ref()
-          .map(super::context::ContextRef::composite);
+          .map(super::context::BrowserContext::composite);
         let span = crate::trace::begin_action(
           composite.as_deref(),
           class,
@@ -657,7 +661,7 @@ impl Page {
         .shared
         .context_ref
         .as_ref()
-        .map(crate::context::ContextRef::default_timeout)
+        .map(crate::context::BrowserContext::default_timeout)
         .filter(|ms| *ms != 0)
         .unwrap_or(DEFAULT_TIMEOUT_MS),
       v => v,
@@ -689,11 +693,11 @@ impl Page {
     }
     let context = self.shared.context_ref.as_ref();
     context
-      .map(crate::context::ContextRef::default_navigation_timeout)
+      .map(crate::context::BrowserContext::default_navigation_timeout)
       .filter(|ms| *ms != 0)
       .or_else(|| {
         context
-          .map(crate::context::ContextRef::default_timeout)
+          .map(crate::context::BrowserContext::default_timeout)
           .filter(|ms| *ms != 0)
       })
       .unwrap_or(DEFAULT_TIMEOUT_MS)
@@ -713,7 +717,7 @@ impl Page {
   }
 
   /// Seed the tracked viewport with the emulation the page was created
-  /// under (see [`crate::context::ContextRef::new_page`]'s
+  /// under (see [`crate::context::BrowserContext::new_page`]'s
   /// `effective_viewport`).
   pub(crate) fn set_cached_viewport(&self, viewport: Option<(i64, i64)>) {
     *self

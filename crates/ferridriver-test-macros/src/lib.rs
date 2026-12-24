@@ -599,7 +599,7 @@ fn builtin_fixture_name_for_type(ty: &Type) -> Option<&'static str> {
   let ident = tp.path.segments.last()?.ident.to_string();
   match ident.as_str() {
     "Page" => Some("page"),
-    "BrowserContext" | "ContextRef" => Some("context"),
+    "BrowserContext" => Some("context"),
     "Browser" => Some("browser"),
     "HttpClient" => Some("request"),
     "TestInfo" => Some("test_info"),

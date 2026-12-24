@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ferridriver::context::ContextRef;
+use ferridriver::context::BrowserContext;
 use ferridriver::mock::{DirLoadOptions, Expected, HarLoadOptions, MockNotFound, MockRouter, UrlMatchingMode};
 use rquickjs::class::Trace;
 use rquickjs::function::Opt;
@@ -19,13 +19,13 @@ use crate::bindings::convert::{FerriResultCtxExt, json_to_js, readable, throw_na
 
 struct MountedMock {
   id: u64,
-  context: Option<ContextRef>,
+  context: Option<BrowserContext>,
   router: Arc<MockRouter>,
   disposable: Arc<ferridriver::Disposable>,
 }
 
 impl MountedMock {
-  fn is_in(&self, context: &ContextRef) -> bool {
+  fn is_in(&self, context: &BrowserContext) -> bool {
     self.context.as_ref().is_none_or(|own| own.is_same_context(context))
   }
 }
@@ -52,7 +52,7 @@ fn ensure_mock_routes(ctx: &Ctx<'_>) {
 /// registry and return its [`MockRouteHandleJs`].
 pub(crate) fn register_mounted_mock(
   ctx: &Ctx<'_>,
-  context: Option<ContextRef>,
+  context: Option<BrowserContext>,
   router: Arc<MockRouter>,
   disposable: ferridriver::Disposable,
 ) -> MockRouteHandleJs {
@@ -87,7 +87,7 @@ fn unregister_mounted_mock(ctx: &Ctx<'_>, id: u64) {
 
 /// Snapshot all active mock routers mounted in `context` for
 /// `context.activeMocks()`: returns an array of `{ mockCount, stats, coverage }`.
-pub(crate) fn active_mocks_js<'js>(ctx: &Ctx<'js>, context: &ContextRef) -> rquickjs::Result<Value<'js>> {
+pub(crate) fn active_mocks_js<'js>(ctx: &Ctx<'js>, context: &BrowserContext) -> rquickjs::Result<Value<'js>> {
   let routers: Vec<Arc<MockRouter>> = ctx.userdata::<MockRoutesUd>().map_or_else(Vec::new, |ud| {
     ud.0
       .borrow()
@@ -114,7 +114,7 @@ pub(crate) fn active_mocks_js<'js>(ctx: &Ctx<'js>, context: &ContextRef) -> rqui
 
 /// Dispose every active mock router mounted in `context` and clear any
 /// pending `ferrimock` JS handler registrations, returning the count disposed.
-pub(crate) async fn clear_mocks_js(ctx: &Ctx<'_>, context: &ContextRef) -> rquickjs::Result<usize> {
+pub(crate) async fn clear_mocks_js(ctx: &Ctx<'_>, context: &BrowserContext) -> rquickjs::Result<usize> {
   let mounted: Vec<MountedMock> = ctx.userdata::<MockRoutesUd>().map_or_else(Vec::new, |ud| {
     ud.0
       .borrow_mut()
@@ -267,7 +267,7 @@ impl MockRouteHandleJs {
 
 /// Synchronously prepared mock router plus declarative payloads and on-disk
 /// mock sources to load asynchronously before mounting onto `Page` or
-/// `ContextRef`.
+/// `BrowserContext`.
 pub(crate) struct PreparedMockRoute {
   router: MockRouter,
   dir: Option<PathBuf>,
@@ -1122,7 +1122,7 @@ export default { surface, mockCount: handle.mockCount() };
     )
     .into_shared();
     let browser_ctx =
-      Arc::new(ferridriver::context::ContextRef::new_async(Arc::clone(&state), "default".to_owned()).await);
+      Arc::new(ferridriver::context::BrowserContext::new_async(Arc::clone(&state), "default".to_owned()).await);
 
     let ctx = RunContext {
       vars: Arc::new(InMemoryVars::new()),
@@ -1277,7 +1277,7 @@ export default { surface, mockCount: handle.mockCount() };
     )
     .into_shared();
     let browser_ctx =
-      Arc::new(ferridriver::context::ContextRef::new_async(Arc::clone(&state), "default".to_owned()).await);
+      Arc::new(ferridriver::context::BrowserContext::new_async(Arc::clone(&state), "default".to_owned()).await);
     let ctx = RunContext {
       vars: Arc::new(InMemoryVars::new()),
       script_root: root.to_path_buf(),
@@ -1607,7 +1607,7 @@ mocks:
     )
     .into_shared();
     let browser_ctx =
-      Arc::new(ferridriver::context::ContextRef::new_async(Arc::clone(&state), "default".to_owned()).await);
+      Arc::new(ferridriver::context::BrowserContext::new_async(Arc::clone(&state), "default".to_owned()).await);
     let ctx = RunContext {
       vars: Arc::new(InMemoryVars::new()),
       script_root: root.to_path_buf(),

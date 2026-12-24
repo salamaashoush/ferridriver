@@ -666,7 +666,7 @@ impl SharedState {
     Arc::clone(&self.inner)
   }
 
-  /// Get a clone of the inner `Arc<RwLock<BrowserState>>` for constructing `ContextRef`.
+  /// Get a clone of the inner `Arc<RwLock<BrowserState>>` for constructing `BrowserContext`.
   pub(crate) fn state_arc(&self) -> Arc<RwLock<BrowserState>> {
     Arc::clone(&self.inner)
   }

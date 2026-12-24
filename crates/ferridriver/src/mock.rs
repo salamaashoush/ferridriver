@@ -1,6 +1,6 @@
 //! In-process declarative HTTP, GraphQL, MCP, AI/LLM, SSE, and HAR mocking
 //! powered by [`ferrimock`], bridged directly onto [`crate::Page::route_mock`]
-//! and [`crate::ContextRef::route_mock`] with zero external server process.
+//! and [`crate::BrowserContext::route_mock`] with zero external server process.
 //!
 //! All HTTP/GraphQL/MCP/AI/SSE/HAR routing, wait-free `ArcSwap` snapshot
 //! matching, 3-tier compiled templates, fake data generation, stateful
@@ -629,7 +629,7 @@ impl MockRouter {
   }
 
   /// Convert this router into a [`RouteHandler`] for [`crate::Page::route_mock`]
-  /// and [`crate::ContextRef::route_mock`], supporting full
+  /// and [`crate::BrowserContext::route_mock`], supporting full
   /// [`MockAction::PatchUpstream`] via browser `route.fetch()`.
   #[must_use]
   pub fn into_route_handler(self: Arc<Self>) -> RouteHandler {
@@ -1900,11 +1900,11 @@ mocks:
     };
     assert_eq!(resp.body, b"user-fallback");
 
-    // Verify ContextRef Disposable isolation: disposing mock 1 NEVER wipes an unrelated UrlMatcher::any() route.
+    // Verify BrowserContext Disposable isolation: disposing mock 1 NEVER wipes an unrelated UrlMatcher::any() route.
     let state =
       crate::state::BrowserState::with_plan(crate::state::ConnectMode::Launch, crate::options::LaunchPlan::default())
         .into_shared();
-    let ctx = crate::context::ContextRef::new_async(Arc::clone(&state), "default".to_owned()).await;
+    let ctx = crate::context::BrowserContext::new_async(Arc::clone(&state), "default".to_owned()).await;
     let _user_disp = ctx
       .route(UrlMatcher::any(), |route| {
         route.fulfill(FulfillResponse::text("still-here"));
@@ -2487,7 +2487,7 @@ mocks:
     let state =
       crate::state::BrowserState::with_plan(crate::state::ConnectMode::Launch, crate::options::LaunchPlan::default())
         .into_shared();
-    let ctx = crate::context::ContextRef::new_async(Arc::clone(&state), "default".to_owned()).await;
+    let ctx = crate::context::BrowserContext::new_async(Arc::clone(&state), "default".to_owned()).await;
     let disp = ctx.route_mock(Arc::clone(&router)).await.expect("mount");
 
     let entries = {

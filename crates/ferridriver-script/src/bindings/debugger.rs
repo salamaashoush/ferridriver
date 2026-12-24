@@ -315,7 +315,7 @@ mod tests {
   use std::sync::Arc;
   use std::time::Duration;
 
-  use ferridriver::context::ContextRef;
+  use ferridriver::context::BrowserContext;
   use ferridriver::debugger::DebuggerLocation;
   use ferridriver::options::LaunchPlan;
   use ferridriver::state::{BrowserState, ConnectMode};
@@ -328,7 +328,7 @@ mod tests {
   async fn quickjs_context_debugger_controls_pause_and_events() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let state = BrowserState::with_plan(ConnectMode::Launch, LaunchPlan::default()).into_shared();
-    let bcx = Arc::new(ContextRef::new_async(state, "default".to_string()).await);
+    let bcx = Arc::new(BrowserContext::new_async(state, "default".to_string()).await);
     let core_dbg = bcx.debugger();
 
     let driver_dbg = core_dbg.clone();

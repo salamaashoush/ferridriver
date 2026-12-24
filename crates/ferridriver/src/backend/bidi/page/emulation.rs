@@ -613,7 +613,7 @@ impl BidiPage {
     self.send_extra_headers(&headers).await
   }
 
-  /// Called from [`crate::ContextRef::clear_permissions`]. Resets every
+  /// Called from [`crate::BrowserContext::clear_permissions`]. Resets every
   /// (origin, permission) pair this page granted back to `"prompt"` and
   /// drops the context-wide grant list — mirrors Playwright's
   /// `bidiBrowser.ts::doClearPermissions`.

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 
 use ferridriver::Page;
-use ferridriver::context::ContextRef;
+use ferridriver::context::BrowserContext;
 
 /// Shared mutable state for a single BDD scenario.
 ///
@@ -129,7 +129,7 @@ impl BrowserWorld {
   /// # Errors
   ///
   /// When the scenario did not request browser fixtures.
-  pub fn context(&self) -> Result<&ContextRef, crate::step::StepError> {
+  pub fn context(&self) -> Result<&BrowserContext, crate::step::StepError> {
     Ok(&self.fixtures()?.context)
   }
 

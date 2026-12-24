@@ -169,7 +169,7 @@ pub(crate) async fn open_pages(browser: &Browser, key: &str) -> Outcome<(Vec<Pag
     .await
     .open_pages(key)
     .map_err(|e| e.to_string())?;
-  let context = ferridriver::context::ContextRef::new_async(Arc::clone(browser.state()), key.to_string())
+  let context = ferridriver::context::BrowserContext::new_async(Arc::clone(browser.state()), key.to_string())
     .await
     .with_browser(browser.clone());
   let pages = pages
@@ -225,7 +225,7 @@ pub(crate) async fn select(
 /// as long as it is held, and keeps a wrapper of every listed page alive:
 /// a context event about a page is delivered only while one is.
 struct PagesWatch {
-  context: ferridriver::context::ContextRef,
+  context: ferridriver::context::BrowserContext,
   listeners: Vec<ferridriver::events::ListenerId>,
   changed: tokio::sync::mpsc::UnboundedReceiver<()>,
   held: Vec<Page>,
@@ -234,7 +234,7 @@ struct PagesWatch {
 impl PagesWatch {
   async fn start(browser: &Browser, key: &str) -> Self {
     use ferridriver::events::ContextEvent;
-    let context = ferridriver::context::ContextRef::new_async(Arc::clone(browser.state()), key.to_string())
+    let context = ferridriver::context::BrowserContext::new_async(Arc::clone(browser.state()), key.to_string())
       .await
       .with_browser(browser.clone());
     let (tx, changed) = tokio::sync::mpsc::unbounded_channel();

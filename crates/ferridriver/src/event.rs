@@ -162,7 +162,7 @@ events! {
   /// The page, the context or the worker closed.
   Close = "close" {
     PageEvent: PageEvent::Close => () = ();
-    ContextEvent: ContextEvent::Close(context) => crate::context::ContextRef = context;
+    ContextEvent: ContextEvent::Close(context) => crate::context::BrowserContext = context;
     WorkerEvent: WorkerEvent::Close(worker) => crate::worker::Worker = worker;
   }
   /// The page's process crashed.
@@ -208,7 +208,7 @@ events! {
   }
   /// The browser has a new context.
   Context = "context" {
-    BrowserEvent: BrowserEvent::Context(context) => crate::context::ContextRef = context;
+    BrowserEvent: BrowserEvent::Context(context) => crate::context::BrowserContext = context;
   }
   /// The connection to the browser ended.
   Disconnected = "disconnected" {

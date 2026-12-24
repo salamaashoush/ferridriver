@@ -77,7 +77,7 @@ async fn events(page: &Page) -> anyhow::Result<()> {
   Ok(())
 }
 
-async fn values(context: &ContextRef, page: &Page) -> anyhow::Result<()> {
+async fn values(context: &BrowserContext, page: &Page) -> anyhow::Result<()> {
   page
     .expose_function("add", |(a, b): (f64, f64)| async move {
       if b < 0.0 {

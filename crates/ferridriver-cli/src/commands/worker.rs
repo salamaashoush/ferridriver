@@ -1081,7 +1081,7 @@ async fn handle_run_script(
 )]
 async fn execute_script_in_context(
   state: &WorkerState,
-  context: &ferridriver::context::ContextRef,
+  context: &ferridriver::context::BrowserContext,
   job_id: u64,
   source: &str,
   script_path: Option<&Path>,
@@ -1735,7 +1735,7 @@ async fn handle_heap_check(
   reason = "keeps heap check execution parameters explicit without introducing an extra wrapper struct"
 )]
 async fn execute_heap_check_in_context(
-  context: &ferridriver::context::ContextRef,
+  context: &ferridriver::context::BrowserContext,
   job_id: u64,
   url: &str,
   setup_script: Option<&str>,

@@ -403,7 +403,7 @@ impl TestPlanBuilder {
 pub struct TestFixtures {
   pub browser: Arc<ferridriver::Browser>,
   pub page: ferridriver::Page,
-  pub context: Arc<ferridriver::context::ContextRef>,
+  pub context: Arc<ferridriver::context::BrowserContext>,
   pub request: Arc<ferridriver::http_client::HttpClient>,
   pub test_info: Arc<TestInfo>,
   pub modifiers: Arc<TestModifiers>,

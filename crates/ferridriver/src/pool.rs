@@ -3,7 +3,7 @@
 //! per job.
 //!
 //! Each acquired [`ContextLease`] receives a fresh incognito/ephemeral
-//! [`ContextRef`] (isolated cookies, storage, cache, permissions, and service
+//! [`BrowserContext`] (isolated cookies, storage, cache, permissions, and service
 //! workers). Releasing the lease unconditionally closes the context within a
 //! bounded timeout; if closing fails or times out, or if the browser exceeds
 //! its configured run-count, age, or RSS limits, the parent browser instance is
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::browser::Browser;
 use crate::browser_type::BrowserType;
-use crate::context::ContextRef;
+use crate::context::BrowserContext;
 use crate::error::{FerriError, Result};
 use crate::options::{BrowserContextOptions, BrowserKind, LaunchOptions, ProxyConfig, spki_list_from_ca_certs};
 
@@ -54,7 +54,7 @@ pub const DEFAULT_CONTEXT_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// Two jobs with equal [`LaunchFingerprint`] values can share the same warm
 /// browser process while remaining isolated in separate ephemeral
-/// [`ContextRef`]s. Any difference in launch-time flags (browser kind,
+/// [`BrowserContext`]s. Any difference in launch-time flags (browser kind,
 /// headless mode, browser-level proxy, extra CLI arguments, Chromium CA SPKI
 /// allowlist, or executable path) produces a distinct bucket.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,7 +191,7 @@ pub struct BrowserPoolConfig {
   pub max_browser_rss_mb: u64,
   /// Close idle warm browsers unused for longer than this duration (`Duration::ZERO` disables).
   pub idle_ttl: Duration,
-  /// Maximum time allowed for [`ContextRef::close`] on release before tainting the browser.
+  /// Maximum time allowed for [`BrowserContext::close`] on release before tainting the browser.
   pub context_close_timeout: Duration,
 }
 
@@ -289,7 +289,7 @@ struct RealPoolBackend;
 
 impl PoolBackend for RealPoolBackend {
   type BrowserHandle = Browser;
-  type ContextHandle = ContextRef;
+  type ContextHandle = BrowserContext;
 
   fn launch<'a>(&'a self, fingerprint: &'a LaunchFingerprint) -> BoxFut<'a, Result<Self::BrowserHandle>> {
     Box::pin(async move {
@@ -1036,7 +1036,7 @@ impl<B: PoolBackend> Drop for LeaseInner<B> {
 // ── Public WarmBrowserPool & ContextLease ───────────────────────────────────
 
 /// Pool of warm launched browser processes that hands out isolated ephemeral
-/// [`ContextRef`] leases per job.
+/// [`BrowserContext`] leases per job.
 ///
 /// Cloning [`WarmBrowserPool`] is cheap and shares the same underlying pool.
 #[derive(Clone)]
@@ -1059,7 +1059,7 @@ impl WarmBrowserPool {
     &self.inner.config
   }
 
-  /// Acquire an isolated ephemeral [`ContextRef`] on a warm browser matching
+  /// Acquire an isolated ephemeral [`BrowserContext`] on a warm browser matching
   /// `fingerprint`, launching a new browser if no healthy warm match is
   /// available.
   ///
@@ -1122,7 +1122,7 @@ impl Default for WarmBrowserPool {
   }
 }
 
-/// Exclusive lease of an isolated ephemeral [`ContextRef`] checked out from a
+/// Exclusive lease of an isolated ephemeral [`BrowserContext`] checked out from a
 /// [`WarmBrowserPool`].
 ///
 /// Always closes the underlying context when [`Self::release`] is called (or on
@@ -1134,7 +1134,7 @@ pub struct ContextLease {
 impl ContextLease {
   /// The isolated ephemeral browser context for this job.
   #[must_use]
-  pub fn context(&self) -> &ContextRef {
+  pub fn context(&self) -> &BrowserContext {
     &self.inner.context
   }
 

@@ -64,7 +64,7 @@ crate::macros::napi_event_emitter!(
 /// value across the tokio→napi boundary; the `ToNapiValue` conversion
 /// (run on the JS thread) wraps it into its class instance.
 pub enum BrowserEventArg {
-  Context(ferridriver::ContextRef),
+  Context(ferridriver::BrowserContext),
   Browser(ferridriver::Browser),
 }
 

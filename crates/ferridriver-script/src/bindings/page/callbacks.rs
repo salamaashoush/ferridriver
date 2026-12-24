@@ -119,7 +119,7 @@ pub(crate) enum RouteOwner {
   /// `PageJs` wrappers a session mints for the same page.
   Page(usize),
   /// Core context name — stable across `BrowserContextJs` wrappers
-  /// (`page.context()` mints a fresh `Arc<ContextRef>` per call, so
+  /// (`page.context()` mints a fresh `Arc<BrowserContext>` per call, so
   /// pointer identity is not usable).
   Context(String),
 }

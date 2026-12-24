@@ -176,7 +176,7 @@ impl Frame {
   }
 
   /// `getByTestId` in this frame, against the attribute this frame's
-  /// context reads ([`crate::context::ContextRef::test_id_attribute`]).
+  /// context reads ([`crate::context::BrowserContext::test_id_attribute`]).
   #[must_use]
   pub fn get_by_test_id(&self, test_id: impl Into<StringOrRegex>) -> Locator {
     Locator::new(
@@ -192,7 +192,7 @@ impl Frame {
   pub fn test_id_attribute(&self) -> std::borrow::Cow<'static, str> {
     self.page.context().map_or_else(
       crate::selectors::default_test_id_attribute,
-      super::context::ContextRef::test_id_attribute,
+      super::context::BrowserContext::test_id_attribute,
     )
   }
 

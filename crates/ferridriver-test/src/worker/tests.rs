@@ -731,7 +731,7 @@ mocks:
     ferridriver::options::LaunchPlan::default(),
   )
   .into_shared();
-  let ctx = ferridriver::context::ContextRef::new_async(Arc::clone(&state), "default".to_owned()).await;
+  let ctx = ferridriver::context::BrowserContext::new_async(Arc::clone(&state), "default".to_owned()).await;
 
   resources.adopt_context(&ctx).await.expect("adopt_context mounts mocks");
 

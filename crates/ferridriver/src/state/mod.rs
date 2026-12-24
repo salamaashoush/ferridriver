@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use crate::backend::{AnyBrowser, AnyPage, BackendKind};
-use crate::context::BrowserContext;
+use crate::context::ContextState;
 use crate::error::{FerriError, Result};
 use rustc_hash::FxHashMap as HashMap;
 
@@ -154,7 +154,7 @@ impl SessionKey {
 /// A single Chrome process and its isolated contexts.
 struct BrowserInstance {
   browser: AnyBrowser,
-  contexts: HashMap<String, BrowserContext>,
+  contexts: HashMap<String, ContextState>,
   /// Monotonic id assigned when this instance was (re)created. A
   /// consumer that caches state derived from a browser session (e.g. the
   /// MCP per-session script VM, which may hold JS handles into pages)
@@ -332,21 +332,21 @@ pub struct PageOpenPlan {
 }
 
 impl BrowserInstance {
-  fn context(&self, name: &str) -> Result<&BrowserContext> {
+  fn context(&self, name: &str) -> Result<&ContextState> {
     self
       .contexts
       .get(name)
       .ok_or_else(|| FerriError::invalid_argument("context", format!("'{name}' not found in this instance")))
   }
 
-  fn context_mut(&mut self, name: &str) -> &mut BrowserContext {
+  fn context_mut(&mut self, name: &str) -> &mut ContextState {
     self
       .contexts
       .entry(name.to_string())
-      .or_insert_with(|| BrowserContext::new(name.to_string(), self.refocus))
+      .or_insert_with(|| ContextState::new(name.to_string(), self.refocus))
   }
 
-  fn context_mut_checked(&mut self, name: &str) -> Result<&mut BrowserContext> {
+  fn context_mut_checked(&mut self, name: &str) -> Result<&mut ContextState> {
     self
       .contexts
       .get_mut(name)
@@ -414,7 +414,7 @@ pub type ContextRoutes = HashMap<String, Vec<crate::route::RegisteredRoute>>;
 /// Per-context init-script registry map: composite session key → the
 /// scripts in registration order. Applied to every page of the context —
 /// current pages at registration time, future pages by
-/// `ContextRef::new_page`.
+/// `BrowserContext::new_page`.
 pub type ContextInitScripts = HashMap<String, Vec<ContextInitScript>>;
 
 /// One context init script and every page it went onto, so disposing it
@@ -564,38 +564,38 @@ pub struct BrowserState {
   /// Reason passed to the most recent `Browser::close({ reason })` call,
   /// surfaced on `TargetClosed` errors emitted after shutdown.
   close_reason: Option<String>,
-  /// Per-context-name event emitter registry. Every [`crate::ContextRef`]
+  /// Per-context-name event emitter registry. Every [`crate::BrowserContext`]
   /// constructed with the same composite session key must share the
   /// same `ContextEventEmitter` so that `context.on('weberror', cb)`
   /// and the per-page → per-context `PageError` → `WebError` bridge
   /// dispatch through the same broadcast channel. The registry is a
-  /// sync `std::sync::Mutex` (not tokio) so `ContextRef::new` can
+  /// sync `std::sync::Mutex` (not tokio) so `BrowserContext::new` can
   /// lazily init the entry without needing to own the tokio `RwLock`
   /// guard — `get_or_create_context_events` is called on every
-  /// `ContextRef::new` for its composite key.
+  /// `BrowserContext::new` for its composite key.
   pub context_events: Arc<std::sync::Mutex<HashMap<String, crate::events::ContextEventEmitter>>>,
   /// Per-context closed-flag registry. Mirrors `context_events`: every
-  /// `ContextRef` constructed with the same composite key shares one
+  /// `BrowserContext` constructed with the same composite key shares one
   /// `Arc<AtomicBool>` so `context.close()` on one handle is observed by
   /// `context.isClosed()` on any clone. The flag starts `false` at
   /// context-handle creation (before any page is opened, matching
   /// Playwright's `_closingStatus === 'none'`) and flips `true` on
-  /// `ContextRef::close`. Sync mutex so `ContextRef::new` can init the
+  /// `BrowserContext::close`. Sync mutex so `BrowserContext::new` can init the
   /// entry without owning the tokio `RwLock` guard.
   pub context_closed: Arc<std::sync::Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
   /// `testIdAttribute` per composite session key, shared by every
-  /// `ContextRef` clone that names the same context — two handles to one
+  /// `BrowserContext` clone that names the same context — two handles to one
   /// context must not disagree about what `getByTestId` reads. Absent
   /// until something overrides the process default.
   pub context_test_id_attribute: Arc<std::sync::Mutex<HashMap<String, TestIdAttributeSlot>>>,
   /// Per-context programmatic debugger (`context.debugger`), shared by every
-  /// `ContextRef` clone with the same composite key.
+  /// `BrowserContext` clone with the same composite key.
   pub context_debuggers: Arc<std::sync::Mutex<HashMap<String, Arc<crate::debugger::ContextDebugger>>>>,
   /// Per-context `recordVideo` configuration registry. Mirrors
   /// `context_events` above: sync `std::sync::Mutex` so the
-  /// non-async setter (`ContextRef::set_record_video`) can write
+  /// non-async setter (`BrowserContext::set_record_video`) can write
   /// without the tokio `RwLock` and `register_opened_page` can read
-  /// without awaiting. Populated by `ContextRef::set_record_video`;
+  /// without awaiting. Populated by `BrowserContext::set_record_video`;
   /// consumed by `register_opened_page` when attaching a
   /// [`crate::video::Video`] handle to the new page. §4.1's
   /// `BrowserContextOptions` bag will fold this into a single
@@ -604,7 +604,7 @@ pub struct BrowserState {
   /// Per-context `BrowserContextOptions` registry. Populated by
   /// [`Self::set_context_options`] when the caller constructs a
   /// context via `Browser::new_context(Some(options))`; consumed by
-  /// `ContextRef::new_page` to apply emulation/permissions/headers on
+  /// `BrowserContext::new_page` to apply emulation/permissions/headers on
   /// every fresh page. Sync mutex so non-async construction paths
   /// can write without owning a tokio guard.
   pub context_options: Arc<std::sync::Mutex<HashMap<String, crate::options::BrowserContextOptions>>>,
@@ -627,13 +627,13 @@ pub struct BrowserState {
   /// Per-context `routeFromHAR(update: true)` recorder registry. Unlike
   /// `har_recorders` (one explicit `startHar` per context), a context
   /// can accumulate several update recordings; all are flushed by
-  /// `ContextRef::close`.
+  /// `BrowserContext::close`.
   pub context_har_updates: Arc<std::sync::Mutex<HashMap<String, Vec<crate::tracing::HarRecorder>>>>,
   /// Per-context binding registry — `exposeBinding` / `exposeFunction`
-  /// callbacks registered on a [`crate::ContextRef`]. Keyed by composite
+  /// callbacks registered on a [`crate::BrowserContext`]. Keyed by composite
   /// session key, then by binding name so a context-level binding
   /// applies to every page in the context (current + future). Consumed
-  /// by `ContextRef::new_page` to inject the binding onto each fresh
+  /// by `BrowserContext::new_page` to inject the binding onto each fresh
   /// page. `tokio::sync::RwLock` (not the sync mutex used by the
   /// emitter/options registries) because the stored
   /// [`crate::events::ExposedBinding`] is invoked across `.await`
@@ -647,19 +647,19 @@ pub struct BrowserState {
   pub(crate) context_credentials: Arc<std::sync::Mutex<HashMap<String, Arc<crate::credentials::CredentialStore>>>>,
   /// Per-context WebSocket-route registry — `context.routeWebSocket`
   /// handlers keyed by composite session key, in registration order.
-  /// Consumed by `ContextRef::new_page` so a context-level WS route
+  /// Consumed by `BrowserContext::new_page` so a context-level WS route
   /// applies to every page in the context (current + future), matching
   /// Playwright's context-scoped interception patterns.
   pub context_ws_routes: Arc<tokio::sync::RwLock<ContextWsRoutes>>,
   /// Per-context route registry — `context.route` / `context.routeFromHAR`
   /// registrations keyed by composite session key. Consumed by
-  /// `ContextRef::new_page` so a context-level route applies to every
+  /// `BrowserContext::new_page` so a context-level route applies to every
   /// page in the context (current + future) with one shared `times`
   /// budget, matching Playwright's context-scoped `_routes` list.
   pub context_routes: Arc<tokio::sync::RwLock<ContextRoutes>>,
   /// Per-context init-script registry — `context.addInitScript`
   /// registrations keyed by composite session key. Consumed by
-  /// `ContextRef::new_page` so a context-level init script reaches
+  /// `BrowserContext::new_page` so a context-level init script reaches
   /// pages created after registration (Playwright context init scripts
   /// are current + future). Also carries the fake-clock engine + call
   /// log, which every new document must replay.
@@ -1191,8 +1191,8 @@ impl BrowserState {
 
   /// Shared handle to the per-context binding registry. Cheap clone of
   /// the `Arc`; callers take the async lock themselves. Used by
-  /// `ContextRef::expose_binding` to register and by
-  /// `ContextRef::new_page` to re-apply bindings onto a fresh page.
+  /// `BrowserContext::expose_binding` to register and by
+  /// `BrowserContext::new_page` to re-apply bindings onto a fresh page.
   #[must_use]
   pub fn context_bindings_handle(
     &self,
@@ -1201,8 +1201,8 @@ impl BrowserState {
   }
 
   /// Shared handle to the per-context WebSocket-route registry. Used by
-  /// `ContextRef::route_web_socket` to register and by
-  /// `ContextRef::new_page` to apply context-level routes onto a fresh
+  /// `BrowserContext::route_web_socket` to register and by
+  /// `BrowserContext::new_page` to apply context-level routes onto a fresh
   /// page.
   #[must_use]
   pub fn context_ws_routes_handle(&self) -> Arc<tokio::sync::RwLock<ContextWsRoutes>> {
@@ -1210,8 +1210,8 @@ impl BrowserState {
   }
 
   /// Shared handle to the per-context route registry. Used by
-  /// `ContextRef::route` / `route_from_har` to register and by
-  /// `ContextRef::new_page` to apply context-level routes onto a fresh
+  /// `BrowserContext::route` / `route_from_har` to register and by
+  /// `BrowserContext::new_page` to apply context-level routes onto a fresh
   /// page.
   #[must_use]
   pub fn context_routes_handle(&self) -> Arc<tokio::sync::RwLock<ContextRoutes>> {
@@ -1219,7 +1219,7 @@ impl BrowserState {
   }
 
   /// Look up (or lazily create) the `ContextEventEmitter` for a
-  /// composite session key. All `ContextRef` clones with the same key
+  /// composite session key. All `BrowserContext` clones with the same key
   /// receive the same emitter so `context.on('weberror', cb)`
   /// observers and the per-page page-error bridge dispatch through
   /// the same broadcast channel.
@@ -1323,7 +1323,7 @@ impl BrowserState {
   }
 
   /// Shared `Arc` handles to the lock-free per-context registries so callers
-  /// such as [`crate::Browser`] can construct [`crate::ContextRef`] handles
+  /// such as [`crate::Browser`] can construct [`crate::BrowserContext`] handles
   /// without acquiring `RwLock<BrowserState>` or risking a detached transient
   /// emitter when a sibling worker holds a write lock.
   pub(crate) fn context_registries(&self) -> ContextRegistries {
@@ -1395,7 +1395,7 @@ impl BrowserState {
 /// Shared handles to the per-context registries on [`BrowserState`].
 ///
 /// Every field is `Arc`-backed behind a sync mutex or immutable slice, so a
-/// [`crate::Browser`] holding a clone can construct [`crate::ContextRef`]
+/// [`crate::Browser`] holding a clone can construct [`crate::BrowserContext`]
 /// handles synchronously without touching `RwLock<BrowserState>`.
 #[derive(Clone)]
 pub(crate) struct ContextRegistries {

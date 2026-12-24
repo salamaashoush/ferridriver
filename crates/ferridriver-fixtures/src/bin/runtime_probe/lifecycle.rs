@@ -66,12 +66,12 @@ impl Callback {
 
 struct Lifecycle {
   browser: Browser,
-  context: Option<ferridriver::context::ContextRef>,
+  context: Option<ferridriver::context::BrowserContext>,
   page: Option<Page>,
 }
 
 impl Lifecycle {
-  fn context(&self) -> Result<&ferridriver::context::ContextRef> {
+  fn context(&self) -> Result<&ferridriver::context::BrowserContext> {
     self.context.as_ref().context("no context")
   }
 

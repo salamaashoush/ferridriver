@@ -571,7 +571,7 @@ pub trait AsyncRouteAdapter: Send + Sync {
 }
 
 /// Adapt an [`AsyncRouteAdapter`] into a [`RouteHandler`] suitable for
-/// [`crate::Page::route`] or [`crate::ContextRef::route`].
+/// [`crate::Page::route`] or [`crate::BrowserContext::route`].
 #[must_use]
 pub fn route_handler_from_adapter(adapter: std::sync::Arc<dyn AsyncRouteAdapter>) -> RouteHandler {
   std::sync::Arc::new(move |route: Route| {

@@ -153,7 +153,7 @@ impl CdpPage {
   /// per-field helper methods. Mirrors Playwright's
   /// `crPage._updateXxx()` family in
   /// `/tmp/playwright/packages/playwright-core/src/server/chromium/crPage.ts:520`
-  /// but folded into one call so `ContextRef::new_page` dispatches
+  /// but folded into one call so `BrowserContext::new_page` dispatches
   /// once and every command ships in parallel via
   /// [`futures::future::join_all`].
   ///
@@ -699,7 +699,7 @@ impl CdpPage {
 
   /// Reset permissions granted via the options-bag / context-level
   /// `grantPermissions` — called from
-  /// [`crate::ContextRef::clear_permissions`] (`Playwright
+  /// [`crate::BrowserContext::clear_permissions`] (`Playwright
   /// browserContext.clearPermissions`).
   ///
   /// # Errors

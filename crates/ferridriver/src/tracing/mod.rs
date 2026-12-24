@@ -25,14 +25,14 @@ pub(crate) use har::{collect_page_titles, flush_recorder};
 
 use std::path::PathBuf;
 
-use crate::context::ContextRef;
+use crate::context::BrowserContext;
 use crate::error::{FerriError, Result};
 use crate::network::Request;
 use crate::url_matcher::UrlMatcher;
 
 #[derive(Clone)]
 enum TracingBackend {
-  Context(ContextRef),
+  Context(BrowserContext),
   HttpClient(crate::http_client::HttpClientTracing),
 }
 
@@ -44,7 +44,7 @@ pub struct Tracing {
 
 impl Tracing {
   #[must_use]
-  pub(crate) fn new(ctx: ContextRef) -> Self {
+  pub(crate) fn new(ctx: BrowserContext) -> Self {
     Self {
       backend: TracingBackend::Context(ctx),
     }
@@ -57,7 +57,7 @@ impl Tracing {
     }
   }
 
-  fn context(&self) -> Result<&ContextRef> {
+  fn context(&self) -> Result<&BrowserContext> {
     match &self.backend {
       TracingBackend::Context(ctx) => Ok(ctx),
       TracingBackend::HttpClient(_) => Err(FerriError::unsupported(
@@ -137,14 +137,14 @@ impl Tracing {
     flush_recorder(&recorder, &requests, &titles, scoped_secrets.as_deref()).await
   }
 
-  async fn network_log_len(&self, ctx: &ContextRef) -> usize {
+  async fn network_log_len(&self, ctx: &BrowserContext) -> usize {
     match ctx.network_log_handle().await {
       Some(log) => log.read().await.len(),
       None => 0,
     }
   }
 
-  async fn network_log_slice(&self, ctx: &ContextRef, start: usize) -> Vec<Request> {
+  async fn network_log_slice(&self, ctx: &BrowserContext, start: usize) -> Vec<Request> {
     match ctx.network_log_handle().await {
       Some(log) => {
         let reqs = log.read().await;
@@ -244,7 +244,7 @@ impl Tracing {
   /// capture expression's epoch check self-resets it on the next
   /// capture ([`crate::snapshotter`]), with no boundary-time evaluate
   /// into every frame (which would stall on dead frames).
-  async fn install_snapshot_streamer(&self, ctx: &ContextRef) {
+  async fn install_snapshot_streamer(&self, ctx: &BrowserContext) {
     let source = crate::snapshotter::install_source();
     if let Err(e) = ctx.add_init_script_source(source.clone()).await {
       tracing::warn!(target: "ferridriver::trace", "snapshot streamer init-script failed: {e}");
@@ -258,7 +258,7 @@ impl Tracing {
     }
   }
 
-  async fn context_pages(&self, ctx: &ContextRef) -> Vec<crate::backend::AnyPage> {
+  async fn context_pages(&self, ctx: &BrowserContext) -> Vec<crate::backend::AnyPage> {
     let state = ctx.state().read().await;
     state.context(ctx.name()).map_or_default(|c| c.pages.clone())
   }
@@ -381,7 +381,7 @@ impl Tracing {
   /// `_monotonicTime` the viewer sorts and correlates by.
   async fn trace_network_entries(
     &self,
-    ctx: &ContextRef,
+    ctx: &BrowserContext,
     recorder: &crate::trace::TraceRecorder,
   ) -> Vec<serde_json::Value> {
     let start = usize::try_from(recorder.network_start_len.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(0);
@@ -468,7 +468,7 @@ impl Tracing {
 
   /// Start a screencast pump on every open page, feeding JPEG frames
   /// into the trace (Playwright film strip).
-  async fn start_screencast_pumps(&self, ctx: &ContextRef, recorder: &std::sync::Arc<crate::trace::TraceRecorder>) {
+  async fn start_screencast_pumps(&self, ctx: &BrowserContext, recorder: &std::sync::Arc<crate::trace::TraceRecorder>) {
     let pages = {
       let state = ctx.state().read().await;
       state.context(ctx.name()).map_or_default(|c| c.pages.clone())

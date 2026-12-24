@@ -54,7 +54,7 @@ pub enum ContextEventArg {
     response: ferridriver::network::Response,
   },
   Worker(ferridriver::worker::Worker),
-  Context(ferridriver::context::ContextRef),
+  Context(ferridriver::context::BrowserContext),
 }
 
 #[expect(unsafe_code, reason = "napi-rs declares ToNapiValue::to_napi_value unsafe")]
@@ -132,7 +132,7 @@ impl ContextEventArg {
 
 /// Lower a JS listener `Function<'_>` (which is `!Send` because it
 /// holds a raw NAPI value pointer) into a pure-Send
-/// [`ferridriver::ContextRef::on`] listener.
+/// [`ferridriver::BrowserContext::on`] listener.
 pub(super) fn build_context_event_callback(
   listener: &napi::bindgen_prelude::Function<'_, ContextEventArg, ()>,
 ) -> Result<impl Fn(ferridriver::events::ContextEvent) + Send + Sync + use<>> {

@@ -226,7 +226,7 @@ pub fn install_page_on<'js>(
 /// # Errors
 ///
 /// When creating the `BrowserContext` instance or setting the global fails.
-pub fn install_browser_context(ctx: &Ctx<'_>, bcx: Arc<ferridriver::context::ContextRef>) -> rquickjs::Result<()> {
+pub fn install_browser_context(ctx: &Ctx<'_>, bcx: Arc<ferridriver::context::BrowserContext>) -> rquickjs::Result<()> {
   install_browser_context_on(ctx, &ctx.globals(), bcx)?;
   crate::bindings::runtime::mirror_global(ctx, "context")
 }
@@ -239,7 +239,7 @@ pub fn install_browser_context(ctx: &Ctx<'_>, bcx: Arc<ferridriver::context::Con
 pub fn install_browser_context_on<'js>(
   ctx: &Ctx<'js>,
   target: &rquickjs::Object<'js>,
-  bcx: Arc<ferridriver::context::ContextRef>,
+  bcx: Arc<ferridriver::context::BrowserContext>,
 ) -> rquickjs::Result<()> {
   let js_bcx = Class::instance(ctx.clone(), BrowserContextJs::new(bcx))?;
   target.set("context", js_bcx)?;

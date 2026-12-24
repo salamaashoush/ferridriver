@@ -1120,7 +1120,7 @@ impl AnyPage {
   /// single dispatch point for context-level state — each backend
   /// implementation fires the relevant protocol commands in parallel
   /// via `tokio::join!` and aggregates errors. Callers in
-  /// `ContextRef::new_page` and the context-level public setters
+  /// `BrowserContext::new_page` and the context-level public setters
   /// (`setOffline`, `setGeolocation`, etc.) mutate the bag and
   /// re-apply.
   ///
@@ -1236,7 +1236,7 @@ impl AnyPage {
     page_dispatch!(self, set_extra_http_headers(headers))
   }
 
-  /// Backs [`crate::ContextRef::set_geolocation`]. `None` takes the
+  /// Backs [`crate::BrowserContext::set_geolocation`]. `None` takes the
   /// position away, which an options bag without one leaves alone.
   ///
   /// # Errors
@@ -1248,7 +1248,7 @@ impl AnyPage {
   }
 
   /// Set (or clear) HTTP credentials. Backs
-  /// [`crate::ContextRef::set_http_credentials`] (Playwright
+  /// [`crate::BrowserContext::set_http_credentials`] (Playwright
   /// `browserContext.setHTTPCredentials(creds | null)`).
   ///
   /// # Errors
@@ -1282,7 +1282,7 @@ impl AnyPage {
   }
 
   /// Reset any context-granted permissions. Backs
-  /// [`crate::ContextRef::clear_permissions`] (Playwright
+  /// [`crate::BrowserContext::clear_permissions`] (Playwright
   /// `browserContext.clearPermissions`).
   ///
   /// # Errors

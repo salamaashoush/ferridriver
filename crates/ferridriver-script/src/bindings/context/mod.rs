@@ -1,4 +1,4 @@
-//! `BrowserContextJs`: JS wrapper around `ferridriver::context::ContextRef`.
+//! `BrowserContextJs`: JS wrapper around `ferridriver::context::BrowserContext`.
 
 mod events;
 mod helpers;
@@ -8,7 +8,7 @@ pub(crate) use helpers::{clear_cookie_options, cookie_urls};
 
 use std::sync::Arc;
 
-use ferridriver::context::ContextRef;
+use ferridriver::context::BrowserContext;
 use rquickjs::function::{Opt, This};
 use rquickjs::{Ctx, JsLifetime, Value, class::Class, class::Trace};
 use rustc_hash::FxHashMap;
@@ -23,18 +23,18 @@ use helpers::page_array;
 #[rquickjs::class(rename = "BrowserContext")]
 pub struct BrowserContextJs {
   #[qjs(skip_trace)]
-  inner: Arc<ContextRef>,
+  inner: Arc<BrowserContext>,
 }
 
 impl BrowserContextJs {
   #[must_use]
-  pub fn new(inner: Arc<ContextRef>) -> Self {
+  pub fn new(inner: Arc<BrowserContext>) -> Self {
     Self { inner }
   }
 
   /// This context's route-registry owner key. Keyed by core context
   /// name, not wrapper identity — `page.context()` mints a fresh
-  /// `Arc<ContextRef>` per call, so `unroute(fn)` must work across
+  /// `Arc<BrowserContext>` per call, so `unroute(fn)` must work across
   /// wrappers of the same context.
   fn route_owner(&self) -> RouteOwner {
     RouteOwner::Context(self.inner.name().to_string())
@@ -681,7 +681,7 @@ crate::bindings::macros::qjs_impl! {
       let disposable = inner.route_mock(Arc::clone(&router)).await.into_js_with(&ctx)?;
       let handle = rquickjs::class::Class::instance(
         ctx.clone(),
-        crate::bindings::mock::register_mounted_mock(&ctx, Some(ContextRef::clone(&inner)), router, disposable),
+        crate::bindings::mock::register_mounted_mock(&ctx, Some(BrowserContext::clone(&inner)), router, disposable),
       )?;
       rquickjs::IntoJs::into_js(handle, &ctx)
     }))
@@ -910,7 +910,7 @@ crate::bindings::macros::qjs_impl! {
   /// `BrowserContext`). Opens a new tab in this context; the returned
   /// [`crate::bindings::page::PageJs`] inherits the context's
   /// `recordVideo` configuration (if any) and every other per-context
-  /// setting wired through [`ContextRef`].
+  /// setting wired through [`BrowserContext`].
   ///
   /// # Errors
   ///

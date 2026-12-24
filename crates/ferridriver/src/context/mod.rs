@@ -28,7 +28,7 @@ pub struct DialogEvent {
 /// Isolated browser context. Directly holds pages, cookies, and event logs.
 /// This IS the state -- not a wrapper around some other struct.
 /// Stored in `BrowserState`'s context map.
-pub struct BrowserContext {
+pub struct ContextState {
   /// Pages in this context.
   pub pages: Vec<AnyPage>,
   /// Active page index.
@@ -79,7 +79,7 @@ impl Refocus {
   }
 }
 
-impl BrowserContext {
+impl ContextState {
   /// Create a new empty context.
   pub(crate) fn new(name: String, refocus: Refocus) -> Self {
     Self {
@@ -287,14 +287,14 @@ impl BrowserContext {
   }
 }
 
-// -- ContextRef: handle for the high-level Browser API -----------------------
+// -- BrowserContext: handle for the high-level Browser API -----------------------
 
 use crate::state::BrowserState;
 
 /// Handle to a browser context. Created by `Browser::new_context()` / `default_context()`.
 /// Provides the Playwright-compatible context API by delegating to `BrowserState`.
 #[derive(Clone)]
-pub struct ContextRef {
+pub struct BrowserContext {
   pub(crate) state: Arc<RwLock<BrowserState>>,
   pub(crate) name: Arc<str>,
   /// Pre-parsed session key (avoids re-parsing on every operation).
@@ -312,13 +312,13 @@ pub struct ContextRef {
   /// Shared via `Arc<AtomicU64>` for the same reason as
   /// [`Self::default_timeout_ms`].
   default_navigation_timeout_ms: Arc<std::sync::atomic::AtomicU64>,
-  /// Context-scoped event emitter. Shared across every `ContextRef`
+  /// Context-scoped event emitter. Shared across every `BrowserContext`
   /// clone with the same composite session key via the per-state
   /// [`BrowserState::get_or_create_context_events`] registry — without
   /// this, `browser.defaultContext()` called twice would hand out two
   /// separate emitters and `context.on('weberror', cb)` would silently
   /// miss events dispatched via the per-page bridge installed on a
-  /// page created through a different `ContextRef` instance.
+  /// page created through a different `BrowserContext` instance.
   events: crate::events::ContextEventEmitter,
   /// Parent browser handle. `Some` when the context was created from a
   /// [`crate::Browser`] (`browser.newContext()` / `browser.defaultContext()`);
@@ -339,16 +339,16 @@ pub struct ContextRef {
   pages: Arc<std::sync::OnceLock<crate::state::ContextPages>>,
 }
 
-impl std::fmt::Debug for ContextRef {
+impl std::fmt::Debug for BrowserContext {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("ContextRef")
+    f.debug_struct("BrowserContext")
       .field("name", &self.name)
       .field("closed", &self.is_closed())
       .finish_non_exhaustive()
   }
 }
 
-impl ContextRef {
+impl BrowserContext {
   /// [`Self::new`] for a caller that can await.
   ///
   /// The sync constructor falls back to a TRANSIENT emitter when it
@@ -422,12 +422,12 @@ impl ContextRef {
   pub fn new(state: Arc<RwLock<BrowserState>>, name: String) -> Self {
     // Look up (or initialise) the shared emitter for this composite
     // key, and resolve the key against the state's own instance names.
-    // Uses `try_read` because `ContextRef::new` must be callable
+    // Uses `try_read` because `BrowserContext::new` must be callable
     // from sync contexts (e.g. `Browser::default_context`). In the
     // common case the state lock is uncontended at construction time;
     // if `try_read` fails (concurrent writer) we fall back to a
     // transient per-instance emitter so the handle is still usable —
-    // event delivery would then be scoped to this `ContextRef` clone
+    // event delivery would then be scoped to this `BrowserContext` clone
     // only, matching the old behaviour. `get_or_create_context_events`
     // itself uses a `std::sync::Mutex` so it doesn't need the tokio
     // read guard to stay alive beyond the call.
@@ -1124,7 +1124,7 @@ impl ContextRef {
   /// and the backbone for future per-field mutators.
   ///
   /// Future pages opened in this context see the updated bag because
-  /// `ContextRef::new_page` reads from the same registry.
+  /// `BrowserContext::new_page` reads from the same registry.
   ///
   /// # Errors
   ///
@@ -1518,7 +1518,7 @@ pub(super) fn bind_source(
 /// existing Page setter; fields with no backend support on a given
 /// backend bubble up the backend's `FerriError` (typically
 /// `FerriError::Unsupported { reason }`) which then fails
-/// `ContextRef::new_page`. Field application order mirrors Playwright's
+/// `BrowserContext::new_page`. Field application order mirrors Playwright's
 /// `BrowserContext.doCreateNewContext` server-side sequencing
 /// (`/tmp/playwright/packages/playwright-core/src/server/browserContext.ts`):
 /// emulation before navigation, permissions last.
@@ -1653,8 +1653,8 @@ mod tests {
   async fn context_debugger_is_shared_and_wakes_on_context_close() {
     let state =
       BrowserState::with_plan(crate::state::ConnectMode::Launch, crate::options::LaunchPlan::default()).into_shared();
-    let ctx_a = ContextRef::new_async(Arc::clone(&state), "default".to_string()).await;
-    let ctx_b = ContextRef::new_async(Arc::clone(&state), "default".to_string()).await;
+    let ctx_a = BrowserContext::new_async(Arc::clone(&state), "default".to_string()).await;
+    let ctx_b = BrowserContext::new_async(Arc::clone(&state), "default".to_string()).await;
 
     let dbg_a = ctx_a.debugger();
     let dbg_b = ctx_b.debugger();
@@ -1709,7 +1709,7 @@ mod tests {
     );
     assert!(local_cdp.is_local());
     let shared = local_cdp.into_shared();
-    let ctx = ContextRef::new_async(shared, "default".to_string()).await;
+    let ctx = BrowserContext::new_async(shared, "default".to_string()).await;
     assert!(ctx.shares_host_files().await);
 
     let remote_cdp = BrowserState::with_plan(
@@ -1721,7 +1721,7 @@ mod tests {
     );
     assert!(!remote_cdp.is_local());
     let shared_remote = remote_cdp.into_shared();
-    let ctx_remote = ContextRef::new_async(shared_remote, "default".to_string()).await;
+    let ctx_remote = BrowserContext::new_async(shared_remote, "default".to_string()).await;
     assert!(!ctx_remote.shares_host_files().await);
   }
 

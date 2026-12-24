@@ -30,7 +30,7 @@ use tokio::sync::{Mutex, mpsc};
 /// A context and its page, created ahead of the test that will use them.
 struct Prepared {
   key: String,
-  ctx: Arc<ferridriver::ContextRef>,
+  ctx: Arc<ferridriver::BrowserContext>,
   page: ferridriver::Page,
   /// Whether [`warm_layout`] has already run on this page.
   warm: bool,
@@ -125,7 +125,7 @@ impl ContextPool {
     key: &str,
     opts: &ferridriver::options::BrowserContextOptions,
     backend: ferridriver::backend::BackendKind,
-  ) -> ferridriver::error::Result<(Arc<ferridriver::ContextRef>, ferridriver::Page)> {
+  ) -> ferridriver::error::Result<(Arc<ferridriver::BrowserContext>, ferridriver::Page)> {
     let prepared = loop {
       let mut inbox = self.inbox.lock().await;
       inbox.drain_arrivals(&self.disabled);

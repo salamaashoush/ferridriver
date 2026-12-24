@@ -1,11 +1,11 @@
 //! Context cookie jar, `storageState` persistence, and `HttpClient` bridge.
 
-use super::ContextRef;
+use super::BrowserContext;
 use crate::backend::{AnyPage, CookieData};
 use crate::error::Result;
 use crate::page::Page;
 
-/// Where [`ContextRef`] reads and writes cookies: the context's live
+/// Where [`BrowserContext`] reads and writes cookies: the context's live
 /// page, or a page of it opened for the purpose and closed after.
 struct CookieJar {
   page: AnyPage,
@@ -25,7 +25,7 @@ impl CookieJar {
   }
 }
 
-impl ContextRef {
+impl BrowserContext {
   /// Playwright: `browserContext.cookies(urls?)`. The cookies a request
   /// to any of `urls` would carry; all of them without one.
   ///
@@ -605,11 +605,11 @@ pub(super) fn state_credentials(state: &serde_json::Value) -> Result<Vec<crate::
 }
 
 /// The browser side of the context-bound HTTP client
-/// ([`ContextRef::http_client`]): cookie reads/writes go through the
+/// ([`BrowserContext::http_client`]): cookie reads/writes go through the
 /// context's cookie surface, defaults come live from the stored context
 /// options (so `setExtraHTTPHeaders` after client creation is visible,
 /// matching Playwright's per-request `_defaultOptions()` read).
-impl crate::http_client::ContextBridge for ContextRef {
+impl crate::http_client::ContextBridge for BrowserContext {
   fn defaults(&self) -> crate::http_client::BridgeFuture<'_, crate::http_client::ContextDefaults> {
     Box::pin(async move {
       let (opts, browser_agent) = {
@@ -631,7 +631,7 @@ impl crate::http_client::ContextBridge for ContextRef {
 
   fn cookies(&self) -> crate::http_client::BridgeFuture<'_, Vec<CookieData>> {
     Box::pin(async move {
-      match ContextRef::cookies(self).await {
+      match BrowserContext::cookies(self).await {
         Ok(cookies) => Ok(cookies),
         // A context materializes in BrowserState on its first page open;
         // until then (`browser.newContext()` + immediate `context.request`)
@@ -644,7 +644,7 @@ impl crate::http_client::ContextBridge for ContextRef {
 
   fn add_cookies(&self, cookies: Vec<CookieData>) -> crate::http_client::BridgeFuture<'_, ()> {
     Box::pin(async move {
-      ContextRef::add_cookies(self, cookies)
+      BrowserContext::add_cookies(self, cookies)
         .await
         .map_err(|e| crate::http_client::FetchError::Bridge(e.to_string()))
     })

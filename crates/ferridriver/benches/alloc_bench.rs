@@ -275,7 +275,7 @@ fn bench_locator_clone(c: &mut Criterion) {
 }
 
 // ============================================================================
-// 5. ContextRef clone: String fields (before) vs Arc<str> fields (after)
+// 5. BrowserContext clone: String fields (before) vs Arc<str> fields (after)
 // ============================================================================
 
 #[derive(Clone)]

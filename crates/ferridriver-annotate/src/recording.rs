@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
-use ferridriver::context::ContextRef;
+use ferridriver::context::BrowserContext;
 use ferridriver::error::{FerriError, Result};
 use ferridriver::options::StorageState;
 use ferridriver::page::Page;
@@ -134,7 +134,7 @@ pub(crate) fn save_start_state(id: &str) {
 
 /// Records one browser context for as long as anybody holds it.
 pub(crate) struct FlowRecorder {
-  context: ContextRef,
+  context: BrowserContext,
   memory: Arc<Mutex<Memory>>,
   /// Taken when dropped, to detach.
   recorder: Option<Recorder>,

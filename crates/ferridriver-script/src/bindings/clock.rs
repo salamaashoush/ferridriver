@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use ferridriver::clock::{ClockTicks, ClockTime};
-use ferridriver::context::ContextRef;
+use ferridriver::context::BrowserContext;
 use rquickjs::function::Opt;
 use rquickjs::{Ctx, JsLifetime, Value, class::Trace};
 
@@ -19,12 +19,12 @@ use crate::bindings::convert::FerriResultCtxExt;
 #[rquickjs::class(rename = "Clock")]
 pub struct ClockJs {
   #[qjs(skip_trace)]
-  inner: Arc<ContextRef>,
+  inner: Arc<BrowserContext>,
 }
 
 impl ClockJs {
   #[must_use]
-  pub fn new(inner: Arc<ContextRef>) -> Self {
+  pub fn new(inner: Arc<BrowserContext>) -> Self {
     Self { inner }
   }
 }

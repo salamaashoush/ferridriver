@@ -92,7 +92,7 @@ struct HudSession {
   binding: Arc<RwLock<HudBinding>>,
   /// Listener mounting the HUD in tabs opened later, and those tabs.
   new_tabs: Option<(
-    ferridriver::context::ContextRef,
+    ferridriver::context::BrowserContext,
     ferridriver::events::ListenerId,
     FollowedTabs,
   )>,
@@ -251,7 +251,7 @@ fn follow_new_tabs(
   binding: &HudBinding,
   hub: &AnnotationHub,
 ) -> Option<(
-  ferridriver::context::ContextRef,
+  ferridriver::context::BrowserContext,
   ferridriver::events::ListenerId,
   FollowedTabs,
 )> {

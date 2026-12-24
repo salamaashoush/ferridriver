@@ -114,7 +114,7 @@ pub use browser_type::{BrowserType, chromium, lightpanda};
 pub use browser_type::{ladybird, safari};
 pub use cdp_session::{CdpSendOptions, CdpSession};
 pub use clock::Clock;
-pub use context::{BrowserContext, ContextRef};
+pub use context::BrowserContext;
 pub use disposable::Disposable;
 pub use element_handle::{BoundingBox, ElementHandle, ElementState};
 pub use error::{FerriError, Result};
@@ -138,7 +138,7 @@ pub mod prelude {
   #[cfg(feature = "webkit")]
   pub use crate::browser_type::webkit;
   pub use crate::browser_type::{BrowserType, chromium};
-  pub use crate::context::ContextRef;
+  pub use crate::context::BrowserContext;
   pub use crate::error::{FerriError, Result};
   pub use crate::event;
   pub use crate::frame::Frame;

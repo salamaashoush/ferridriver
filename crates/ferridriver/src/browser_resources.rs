@@ -5,7 +5,7 @@ use tokio::sync::RwLock;
 
 use crate::options::{ConnectOptions, ConnectOverCdpOptions, LaunchOptions, LaunchPersistentContextOptions};
 use crate::state::BrowserState;
-use crate::{Browser, BrowserType, ContextRef, FerriError, Result};
+use crate::{Browser, BrowserContext, BrowserType, FerriError, Result};
 
 #[cfg(test)]
 #[path = "browser_resources_tests.rs"]
@@ -69,7 +69,7 @@ impl BrowserResources {
     browser_type: BrowserType,
     user_data_dir: &Path,
     options: LaunchPersistentContextOptions,
-  ) -> Result<ContextRef> {
+  ) -> Result<BrowserContext> {
     browser_type
       .launch_persistent_context_with_resources(user_data_dir, options, Some(self))
       .await

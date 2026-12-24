@@ -790,7 +790,7 @@ pub fn builtin_fixtures(browser_config: &BrowserConfig) -> ferridriver::error::R
       teardown: Some(Arc::new(|val| {
         Box::pin(async move {
           let context = val
-            .downcast::<ferridriver::ContextRef>()
+            .downcast::<ferridriver::BrowserContext>()
             .map_err(|_| ferridriver::FerriError::backend("context fixture has the wrong value type"))?;
           context.close().await
         })
@@ -809,7 +809,7 @@ pub fn builtin_fixtures(browser_config: &BrowserConfig) -> ferridriver::error::R
       dependencies: vec!["context".into()],
       setup: Arc::new(|pool| {
         Box::pin(async move {
-          let context: Arc<ferridriver::ContextRef> = pool.get("context").await?;
+          let context: Arc<ferridriver::BrowserContext> = pool.get("context").await?;
           let page = context.new_page().await?;
           Ok(erase(Arc::new(page)))
         })

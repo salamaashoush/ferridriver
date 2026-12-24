@@ -19,9 +19,9 @@ async fn resolve_base_url_fixture(pool: &FixturePool) -> ferridriver::error::Res
 
 enum TestBrowserState {
   Empty,
-  Context(Arc<ferridriver::ContextRef>),
+  Context(Arc<ferridriver::BrowserContext>),
   Page {
-    ctx: Arc<ferridriver::ContextRef>,
+    ctx: Arc<ferridriver::BrowserContext>,
     page: ferridriver::Page,
   },
   Failed(ferridriver::FerriError),
@@ -46,7 +46,7 @@ pub(super) struct TestBrowserResources {
   heal_hook: Option<Arc<dyn ferridriver::heal::HealHook>>,
   /// Resolved declarative `[test.mocks]` config mounted onto each test context.
   mocks: Option<crate::config::MocksConfig>,
-  /// Route disposable returned by `ContextRef::route_mock`, disposed when this
+  /// Route disposable returned by `BrowserContext::route_mock`, disposed when this
   /// test context closes/resets so routes never leak across pooled or reused contexts.
   mock_disposable: Mutex<Option<ferridriver::disposable::Disposable>>,
 }
@@ -100,7 +100,7 @@ fn needs_alive_check(backend: ferridriver::backend::BackendKind) -> bool {
 }
 
 pub(crate) async fn create_ready_page(
-  ctx: &ferridriver::ContextRef,
+  ctx: &ferridriver::BrowserContext,
   backend: ferridriver::backend::BackendKind,
 ) -> ferridriver::error::Result<ferridriver::Page> {
   let page = ctx.new_page().await?;
@@ -189,7 +189,7 @@ impl TestBrowserResources {
   pub(super) async fn acquire_pooled(
     &self,
     browser: &Arc<ferridriver::Browser>,
-  ) -> Option<ferridriver::error::Result<(Arc<ferridriver::ContextRef>, ferridriver::Page)>> {
+  ) -> Option<ferridriver::error::Result<(Arc<ferridriver::BrowserContext>, ferridriver::Page)>> {
     if !browser.supports_isolated_contexts() {
       return None;
     }
@@ -215,7 +215,7 @@ impl TestBrowserResources {
   /// One seam for every path that produces a context — pooled, fresh, or
   /// reused — so a per-context setting cannot be applied on some of them
   /// and not the others.
-  pub(super) async fn adopt_context(&self, ctx: &ferridriver::ContextRef) -> ferridriver::error::Result<()> {
+  pub(super) async fn adopt_context(&self, ctx: &ferridriver::BrowserContext) -> ferridriver::error::Result<()> {
     // Playwright applies `use: { actionTimeout, navigationTimeout }` to
     // the context after creating it; neither is a `newContext` option
     // there or here.
@@ -234,13 +234,13 @@ impl TestBrowserResources {
   }
 
   /// Build a fresh per-context [`ferridriver::mock::MockRouter`] from `[test.mocks]`
-  /// and mount it via [`ferridriver::ContextRef::route_mock`].
+  /// and mount it via [`ferridriver::BrowserContext::route_mock`].
   ///
   /// Boxed to keep `adopt_context`'s future type shallow (prevents `Send` trait-solver
   /// recursion overflow in `tokio::spawn` inside `runner`).
   fn mount_mocks<'a>(
     &'a self,
-    ctx: &'a ferridriver::ContextRef,
+    ctx: &'a ferridriver::BrowserContext,
     mocks: &'a crate::config::MocksConfig,
   ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ferridriver::error::Result<()>> + Send + 'a>> {
     Box::pin(async move {
@@ -265,7 +265,7 @@ impl TestBrowserResources {
   }
 
   /// Start the per-test trace on a freshly created context.
-  pub(super) async fn start_tracing(&self, ctx: &ferridriver::ContextRef) {
+  pub(super) async fn start_tracing(&self, ctx: &ferridriver::BrowserContext) {
     let Some(spec) = &self.trace else { return };
     let options = ferridriver::trace::TracingStartOptions {
       name: Some(spec.name.clone()),
@@ -295,7 +295,7 @@ impl TestBrowserResources {
 
   /// Discard a live trace on a context that is being torn down without
   /// the worker's explicit stop (page-creation failure, `BiDi` retry).
-  pub(super) async fn discard_tracing(&self, ctx: &ferridriver::ContextRef) {
+  pub(super) async fn discard_tracing(&self, ctx: &ferridriver::BrowserContext) {
     let Some(spec) = &self.trace else { return };
     let started = spec
       .composite
@@ -310,7 +310,7 @@ impl TestBrowserResources {
   }
 
   /// The test's live context, if one has been created. Never creates.
-  pub(super) async fn current_context(&self) -> Option<Arc<ferridriver::ContextRef>> {
+  pub(super) async fn current_context(&self) -> Option<Arc<ferridriver::BrowserContext>> {
     let state = self.state.lock().await;
     match &*state {
       TestBrowserState::Context(ctx) | TestBrowserState::Page { ctx, .. } => Some(Arc::clone(ctx)),
@@ -318,7 +318,7 @@ impl TestBrowserResources {
     }
   }
 
-  pub(super) async fn context(&self) -> ferridriver::error::Result<Arc<ferridriver::ContextRef>> {
+  pub(super) async fn context(&self) -> ferridriver::error::Result<Arc<ferridriver::BrowserContext>> {
     let mut state = self.state.lock().await;
     match &mut *state {
       TestBrowserState::Context(ctx) | TestBrowserState::Page { ctx, .. } => Ok(Arc::clone(ctx)),
@@ -485,7 +485,7 @@ impl TestBrowserResources {
 async fn new_test_context(
   browser: &Arc<ferridriver::Browser>,
   opts: ferridriver::options::BrowserContextOptions,
-) -> ferridriver::error::Result<(ferridriver::ContextRef, Option<ferridriver::Page>)> {
+) -> ferridriver::error::Result<(ferridriver::BrowserContext, Option<ferridriver::Page>)> {
   if browser.supports_isolated_contexts() {
     Ok((browser.new_context().options(opts).await?, None))
   } else {
@@ -502,7 +502,7 @@ async fn new_test_context(
 /// the shared default container — closing it would tear down the
 /// only browsing context available on a backend that shares the
 /// persistent default, including Android Chrome.
-async fn close_test_context(ctx: &ferridriver::ContextRef) {
+async fn close_test_context(ctx: &ferridriver::BrowserContext) {
   if ctx.name() == "default" {
     return;
   }

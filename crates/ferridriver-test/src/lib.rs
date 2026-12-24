@@ -401,7 +401,7 @@ pub mod prelude {
     StorageStateInput, StringOrRegex, ViewportConfig, ViewportOption, WaitState,
   };
   pub use ferridriver::route::{FulfillResponse, Route};
-  pub use ferridriver::{Browser, ContextRef as BrowserContext, FerriError, Frame, FrameLocator, Locator, Page};
+  pub use ferridriver::{Browser, BrowserContext, FerriError, Frame, FrameLocator, Locator, Page};
   pub use ferridriver_expect::{
     CheckedOptions, CssPseudo, HaveCssOptions, InViewportOptions, Matcher, TextMatchOptions,
   };

@@ -5,7 +5,7 @@
 //! (`start` / `stop` / `startChunk` / `stopChunk`) surfaces the core's
 //! typed Unsupported error.
 
-use ferridriver::ContextRef;
+use ferridriver::BrowserContext;
 use ferridriver::tracing::{HarContentPolicy, HarMode, StartHarOptions};
 use rquickjs::function::Opt;
 use rquickjs::{Ctx, JsLifetime, Value, class::Trace};
@@ -21,7 +21,7 @@ pub struct TracingJs {
 
 impl TracingJs {
   #[must_use]
-  pub fn new(ctx: &ContextRef) -> Self {
+  pub fn new(ctx: &BrowserContext) -> Self {
     Self { inner: ctx.tracing() }
   }
 

@@ -197,7 +197,7 @@ impl McpServer {
   /// BDD steps cannot bypass or weaken them.
   pub(crate) async fn inherited_browser(
     &self,
-    ctx_ref: &ferridriver::context::ContextRef,
+    ctx_ref: &ferridriver::context::BrowserContext,
   ) -> Arc<ferridriver::Browser> {
     let mut browser = ferridriver::Browser::from_shared_state(self.state.state_arc());
     let default_opts = self.config.default_context_options();
@@ -860,7 +860,7 @@ impl McpServer {
     let key = self.state.session_key(context).await;
     self.check_instance_health(key.instance.as_ref()).await?;
     self.forget_closed(context);
-    let ctx_ref = ferridriver::context::ContextRef::new_async(self.state.state_arc(), context.to_string()).await;
+    let ctx_ref = ferridriver::context::BrowserContext::new_async(self.state.state_arc(), context.to_string()).await;
     let page = Box::pin(ctx_ref.active_or_new_page()).await.map_err(Self::err)?;
     self.invalidate_context(context);
     Ok(page)
@@ -907,7 +907,7 @@ impl McpServer {
       let mut state = self.state.write().await;
       state.open_pages(context).ok()?.0
     };
-    let ctx_ref = ferridriver::context::ContextRef::new_async(self.state.state_arc(), context.to_string()).await;
+    let ctx_ref = ferridriver::context::BrowserContext::new_async(self.state.state_arc(), context.to_string()).await;
     let page = pages
       .into_iter()
       .map(|page| Page::with_context(page, ctx_ref.clone()))
@@ -940,7 +940,7 @@ impl McpServer {
         return cached.clone();
       }
     }
-    let ctx_ref = ferridriver::context::ContextRef::new_async(self.state.state_arc(), context.to_string()).await;
+    let ctx_ref = ferridriver::context::BrowserContext::new_async(self.state.state_arc(), context.to_string()).await;
     let page = Page::with_context(any_page.clone(), ctx_ref);
     page
       .set_annotation_store_source(self.annotation_store_source(context))
@@ -968,7 +968,7 @@ impl McpServer {
     Box::pin(self.ensure_active_page(context)).await
   }
 
-  /// Get a `Page` and `ContextRef` for a session in a single operation.
+  /// Get a `Page` and `BrowserContext` for a session in a single operation.
   ///
   /// This is the primary entry point for BDD integration -- provides both
   /// the page (for DOM interaction) and the context handle (for cookies,
@@ -979,9 +979,12 @@ impl McpServer {
   /// # Errors
   ///
   /// Returns an error if the browser instance cannot be launched or accessed.
-  pub async fn page_and_context(&self, context: &str) -> Result<(Page, ferridriver::context::ContextRef), ErrorData> {
+  pub async fn page_and_context(
+    &self,
+    context: &str,
+  ) -> Result<(Page, ferridriver::context::BrowserContext), ErrorData> {
     let any_page = Box::pin(self.ensure_active_page(context)).await?;
-    let ctx_ref = ferridriver::context::ContextRef::new_async(self.state.state_arc(), context.to_string()).await;
+    let ctx_ref = ferridriver::context::BrowserContext::new_async(self.state.state_arc(), context.to_string()).await;
     let page = self.wrapper_for(context, any_page).await;
     Ok((page, ctx_ref))
   }
@@ -1088,7 +1091,7 @@ impl McpServer {
       return;
     };
     let within = std::time::Duration::from_millis(page.default_navigation_timeout());
-    let ctx_ref = ferridriver::context::ContextRef::new_async(self.state.state_arc(), context.to_string()).await;
+    let ctx_ref = ferridriver::context::BrowserContext::new_async(self.state.state_arc(), context.to_string()).await;
     if let Err(error) = ctx_ref.opened_pages_settled(within).await {
       tracing::debug!(%error, "tabs the call opened are not all listed yet");
     }
