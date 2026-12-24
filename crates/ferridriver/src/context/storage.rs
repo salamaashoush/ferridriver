@@ -98,6 +98,7 @@ impl BrowserContext {
     &self,
     opts: Option<crate::options::StorageStateOptions>,
   ) -> Result<crate::options::StorageState> {
+    self.ensure_open()?;
     let indexed_db = opts.as_ref().and_then(|o| o.indexed_db).unwrap_or(false);
     let file_system = opts.as_ref().and_then(|o| o.opfs).unwrap_or(false);
 
@@ -224,6 +225,7 @@ impl BrowserContext {
   /// Returns an error if the state cannot be read, the context has no page to
   /// act through, or clearing / applying cookies or localStorage fails.
   pub async fn set_storage_state(&self, state: impl Into<crate::options::StorageStateInput>) -> Result<()> {
+    self.ensure_open()?;
     let state = &state.into().value()?;
     let was_open = self.is_open().await;
     if was_open {

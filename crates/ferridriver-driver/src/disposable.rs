@@ -8,7 +8,7 @@
 //! core; the `NAPI` and `QuickJS` layers wrap it as a JS object exposing
 //! `dispose()` (and the `remove()` alias).
 
-use ferridriver_error::Result;
+use ferridriver_error::{FerriError, Result};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -45,11 +45,12 @@ impl Disposable {
   }
 
   /// Run the unbind closure exactly once. Repeat calls are no-ops and return
-  /// `Ok(())`, matching Playwright's `DisposableStub.dispose` semantics.
+  /// `Ok(())`, and so is a call once what the registration was for has
+  /// closed, matching Playwright's `DisposableStub.dispose` semantics.
   ///
   /// # Errors
   ///
-  /// Propagates any error returned by the underlying unbind closure.
+  /// Propagates any other error returned by the underlying unbind closure.
   pub async fn dispose(&self) -> Result<()> {
     let taken = {
       let mut guard = self
@@ -59,7 +60,10 @@ impl Disposable {
       guard.take()
     };
     match taken {
-      Some(f) => f().await,
+      Some(f) => match f().await {
+        Err(FerriError::TargetClosed { .. }) => Ok(()),
+        disposed => disposed,
+      },
       None => Ok(()),
     }
   }

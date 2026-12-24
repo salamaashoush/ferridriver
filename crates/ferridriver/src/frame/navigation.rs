@@ -390,6 +390,10 @@ impl Frame {
   }
 
   /// Playwright: `frame.waitForTimeout(timeout): Promise<void>`.
+  ///
+  /// # Errors
+  ///
+  /// As [`crate::Page::wait_for_timeout`].
   pub async fn wait_for_timeout(&self, timeout_ms: u64) -> Result<()> {
     self.page.wait_for_timeout(timeout_ms).await
   }

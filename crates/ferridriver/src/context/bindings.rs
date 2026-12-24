@@ -68,6 +68,7 @@ impl BrowserContext {
     name: &str,
     callback: crate::events::ExposedBinding,
   ) -> Result<crate::disposable::Disposable> {
+    self.ensure_open()?;
     {
       let bindings = self.state.read().await.context_bindings_handle();
       let mut guard = bindings.write().await;

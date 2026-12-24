@@ -151,8 +151,15 @@ impl BrowserContext {
     &self,
     event: K,
   ) -> crate::events::EventWait<crate::events::ContextEvent, K::Payload> {
-    self.lazy_enable_for_event(event.name());
-    self.events.wait_for_event(event, self.default_timeout())
+    let open = self.ensure_open();
+    if open.is_ok() {
+      self.lazy_enable_for_event(event.name());
+    }
+    let wait = self.events.wait_for_event(event, self.default_timeout());
+    match open {
+      Ok(()) => wait,
+      Err(closed) => wait.settled(Err(closed)),
+    }
   }
 
   // ── Context-level APIs (apply to all pages) ────────────────────────────

@@ -1669,7 +1669,7 @@ impl AnyPage {
     scope: crate::route::RouteScope,
     handler_id: Option<usize>,
   ) -> Result<()> {
-    page_dispatch!(self, unroute(matcher, scope, handler_id))
+    open_page_dispatch!(self, unroute(matcher, scope, handler_id))
   }
 
   /// # Errors
@@ -1680,7 +1680,7 @@ impl AnyPage {
     behavior: crate::options::UnrouteBehavior,
     scope: Option<crate::route::RouteScope>,
   ) -> Result<()> {
-    page_dispatch!(self, unroute_all(behavior, scope))
+    open_page_dispatch!(self, unroute_all(behavior, scope))
   }
 
   // ── Lifecycle ──
@@ -1828,7 +1828,7 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `remove_exposed_function`.
   pub async fn remove_exposed_function(&self, name: &str) -> Result<()> {
-    page_dispatch!(self, remove_exposed_function(name))
+    open_page_dispatch!(self, remove_exposed_function(name))
   }
 
   /// Register the callback behind a function passed as an argument: the
@@ -1889,7 +1889,7 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `remove_init_script`.
   pub async fn remove_init_script(&self, identifier: &str) -> Result<()> {
-    page_dispatch!(self, remove_init_script(identifier))
+    open_page_dispatch!(self, remove_init_script(identifier))
   }
 
   // ── Handle lifecycle ──

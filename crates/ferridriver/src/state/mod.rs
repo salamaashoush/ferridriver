@@ -16,6 +16,8 @@ use crate::error::{FerriError, Result};
 use rustc_hash::FxHashMap as HashMap;
 
 pub(crate) mod allocation;
+mod closing;
+pub use closing::Closing;
 
 /// Cached per-context `(config, signer)` pairs for RFC 9421 Web Bot Auth.
 pub(crate) type WebBotAuthSignerCache = Arc<
@@ -574,9 +576,6 @@ pub struct BrowserState {
   /// directory and its live traces have to land there. Sync mutex for
   /// the same reason as `record_video` — the setter is not async.
   pub context_traces_dir: Arc<std::sync::Mutex<HashMap<String, std::path::PathBuf>>>,
-  /// Reason passed to the most recent `Browser::close({ reason })` call,
-  /// surfaced on `TargetClosed` errors emitted after shutdown.
-  close_reason: Option<String>,
   /// Per-context-name event emitter registry. Every [`crate::BrowserContext`]
   /// constructed with the same composite session key must share the
   /// same `ContextEventEmitter` so that `context.on('weberror', cb)`
@@ -589,13 +588,13 @@ pub struct BrowserState {
   pub context_events: Arc<std::sync::Mutex<HashMap<String, crate::events::ContextEventEmitter>>>,
   /// Per-context closed-flag registry. Mirrors `context_events`: every
   /// `BrowserContext` constructed with the same composite key shares one
-  /// `Arc<AtomicBool>` so `context.close()` on one handle is observed by
+  /// [`Closing`] so `context.close()` on one handle is observed by
   /// `context.isClosed()` on any clone. The flag starts `false` at
   /// context-handle creation (before any page is opened, matching
   /// Playwright's `_closingStatus === 'none'`) and flips `true` on
   /// `BrowserContext::close`. Sync mutex so `BrowserContext::new` can init the
   /// entry without owning the tokio `RwLock` guard.
-  pub context_closed: Arc<std::sync::Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
+  pub context_closed: Arc<std::sync::Mutex<HashMap<String, Arc<Closing>>>>,
   /// `testIdAttribute` per composite session key, shared by every
   /// `BrowserContext` clone that names the same context — two handles to one
   /// context must not disagree about what `getByTestId` reads. Absent
@@ -831,7 +830,6 @@ impl BrowserState {
       },
       is_local: plan.is_local,
       context_traces_dir: Arc::new(std::sync::Mutex::new(HashMap::default())),
-      close_reason: None,
       context_events: Arc::new(std::sync::Mutex::new(HashMap::default())),
       context_closed: Arc::new(std::sync::Mutex::new(HashMap::default())),
       context_test_id_attribute: Arc::new(std::sync::Mutex::new(HashMap::default())),
@@ -1267,10 +1265,20 @@ impl BrowserState {
     )
   }
 
-  /// Record the reason given to `Browser::close({ reason })` so downstream
-  /// `TargetClosed` errors can carry it through to consumers.
-  pub(crate) fn set_close_reason(&mut self, reason: String) {
-    self.close_reason = Some(reason);
+  /// Tell the pages of `context`, or of every context, why they are about to
+  /// be closed.
+  pub(crate) fn give_close_reason(&self, context: Option<&str>, reason: &str) {
+    let wanted = context.map(|context| self.session_key(context));
+    for (instance, browser) in &self.instances {
+      for (name, context) in &browser.contexts {
+        let is_wanted = |key: &SessionKey| *key.instance == **instance && *key.context == **name;
+        if wanted.as_ref().is_none_or(is_wanted) {
+          for page in &context.pages {
+            page.shared().set_close_reason(reason);
+          }
+        }
+      }
+    }
   }
 
   /// Set a callback for per-instance launch settings (args, profile
@@ -1382,7 +1390,7 @@ impl BrowserState {
 #[derive(Clone, Default)]
 pub(crate) struct ContextRegistries {
   events: Arc<std::sync::Mutex<HashMap<String, crate::events::ContextEventEmitter>>>,
-  closed: Arc<std::sync::Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
+  closed: Arc<std::sync::Mutex<HashMap<String, Arc<Closing>>>>,
   test_id_attribute: Arc<std::sync::Mutex<HashMap<String, TestIdAttributeSlot>>>,
   timeouts: TimeoutsByContext,
   debuggers: Arc<std::sync::Mutex<HashMap<String, Arc<crate::debugger::ContextDebugger>>>>,
@@ -1405,14 +1413,9 @@ impl ContextRegistries {
     emitter
   }
 
-  pub(crate) fn closed(&self, composite: &str) -> Arc<std::sync::atomic::AtomicBool> {
+  pub(crate) fn closed(&self, composite: &str) -> Arc<Closing> {
     let mut map = self.closed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(existing) = map.get(composite) {
-      return Arc::clone(existing);
-    }
-    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    map.insert(composite.to_string(), Arc::clone(&flag));
-    flag
+    Arc::clone(map.entry(composite.to_string()).or_default())
   }
 
   pub(crate) fn test_id_attribute(&self, composite: &str) -> TestIdAttributeSlot {

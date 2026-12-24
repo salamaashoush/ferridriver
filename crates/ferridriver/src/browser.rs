@@ -145,7 +145,7 @@ pub struct Browser {
   /// same listeners.
   events: crate::events::BrowserEventEmitter,
   /// Set once the connection ended; `disconnected` fires on that edge.
-  disconnected: Arc<std::sync::atomic::AtomicBool>,
+  disconnected: Arc<crate::state::Closing>,
   /// Options every context this handle makes with [`Self::new_context`]
   /// starts from, under the ones the caller names. Per handle, not per
   /// browser: a test runner gives each test its own clone carrying that
@@ -213,7 +213,7 @@ impl Browser {
     Self {
       inner: Arc::new(inner),
       events: crate::events::BrowserEventEmitter::new(),
-      disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+      disconnected: Arc::default(),
       inherited_context_options: None,
       context_owner: None,
     }
@@ -410,7 +410,7 @@ impl Browser {
   /// The browser went away on its own: its contexts close, then
   /// `disconnected` fires, once (Playwright's `Browser._didClose`).
   async fn did_disconnect(&self) {
-    if self.disconnected.swap(true, std::sync::atomic::Ordering::SeqCst) {
+    if !self.disconnected.close() {
       return;
     }
     let contexts = self.live_contexts().await;
@@ -572,6 +572,7 @@ impl Browser {
     let this = self.clone();
     crate::action::Action::new(move |opts: crate::options::BrowserContextOptions| {
       Box::pin(async move {
+        this.ensure_open()?;
         if !this.supports_isolated_contexts() {
           return Err(crate::FerriError::unsupported(
             "This browser does not support isolated contexts; use its default context",
@@ -612,7 +613,7 @@ impl Browser {
   pub fn scoped_for_worker(&self, owner: u64) -> Self {
     Self {
       events: crate::events::BrowserEventEmitter::new(),
-      disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+      disconnected: Arc::default(),
       context_owner: Some(owner),
       ..self.clone()
     }
@@ -636,6 +637,7 @@ impl Browser {
     let this = self.clone();
     crate::action::Action::new(move |opts: crate::options::BrowserContextOptions| {
       Box::pin(async move {
+        this.ensure_open()?;
         if !this.supports_isolated_contexts() {
           return Err(crate::FerriError::unsupported(
             "This browser does not support isolated contexts; use its default context",
@@ -1140,6 +1142,10 @@ impl Browser {
   }
 
   pub(crate) async fn close_impl(&self, opts: Option<crate::options::BrowserCloseOptions>) -> Result<()> {
+    let reason = opts.and_then(|opts| opts.reason);
+    if let Some(reason) = &reason {
+      self.disconnected.give_reason(reason);
+    }
     if let Some(owner) = self.context_owner {
       let owned_names: Vec<String> = {
         let names = match self.inner.context_names.lock() {
@@ -1159,17 +1165,17 @@ impl Browser {
       for ctx in &owned {
         let _ = ctx.close().await;
       }
-      let first_close = !self.disconnected.swap(true, std::sync::atomic::Ordering::SeqCst);
+      let first_close = self.disconnected.close();
       if first_close {
         self.announce_disconnect_and_flush(owned).await;
       }
       return Ok(());
     }
     let contexts = self.live_contexts().await;
-    let first_close = !self.disconnected.swap(true, std::sync::atomic::Ordering::SeqCst);
+    let first_close = self.disconnected.close();
     let mut state = self.inner.state.write().await;
-    if let Some(reason) = opts.and_then(|o| o.reason) {
-      state.set_close_reason(reason);
+    if let Some(reason) = &reason {
+      state.give_close_reason(None, reason);
     }
     let result = state.shutdown().await;
     drop(state);
@@ -1191,6 +1197,9 @@ impl Browser {
   /// per-page round-trip.
   #[must_use]
   pub fn contexts(&self) -> Vec<BrowserContext> {
+    if self.disconnected.is_closed() {
+      return Vec::new();
+    }
     let names = match self.inner.context_names.lock() {
       Ok(g) => g,
       Err(poisoned) => poisoned.into_inner(),
@@ -1257,8 +1266,17 @@ impl Browser {
   /// `browser.isConnected(): boolean`.
   #[must_use]
   pub fn is_connected(&self) -> bool {
-    self.inner.connected.load(std::sync::atomic::Ordering::Relaxed)
-      && !self.disconnected.load(std::sync::atomic::Ordering::SeqCst)
+    self.inner.connected.load(std::sync::atomic::Ordering::Relaxed) && !self.disconnected.is_closed()
+  }
+
+  /// Refuse what a closed browser cannot do any more. A handle to one still
+  /// to be launched is open.
+  ///
+  /// # Errors
+  ///
+  /// `TargetClosed` once the browser was closed or went away.
+  pub(crate) fn ensure_open(&self) -> Result<()> {
+    self.disconnected.ensure_open()
   }
 
   /// Attach a raw CDP session to the browser target. Playwright:

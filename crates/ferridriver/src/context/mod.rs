@@ -324,7 +324,7 @@ pub struct BrowserContext {
   /// Shared closed-flag for this context's composite key (see
   /// [`BrowserState::context_closed`]). `false` from handle creation
   /// until [`Self::close`] flips it `true`; backs [`Self::is_closed`].
-  closed: Arc<std::sync::atomic::AtomicBool>,
+  closed: Arc<crate::state::Closing>,
   /// Shared per-context programmatic debugger (`context.debugger`).
   debugger: Arc<crate::debugger::ContextDebugger>,
   /// The state's lock-free page registry, shared by every clone of this
@@ -457,11 +457,26 @@ impl BrowserContext {
   /// seen by every clone with the same composite key.
   #[must_use]
   pub fn is_closed(&self) -> bool {
-    if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+    if self.closed.is_closed() {
       return true;
     }
     // A disconnected browser implicitly closes every context.
     self.browser.as_ref().is_some_and(|b| !b.is_connected())
+  }
+
+  /// Refuse what a closed context cannot do any more. One whose browser is
+  /// still to be launched is open.
+  ///
+  /// # Errors
+  ///
+  /// `TargetClosed` once this context or its browser was closed.
+  pub(crate) fn ensure_open(&self) -> Result<()> {
+    if self.closed.reason().is_none()
+      && let Some(browser) = &self.browser
+    {
+      browser.ensure_open()?;
+    }
+    self.closed.ensure_open()
   }
 
   /// Whether both handles are of one browser context.
@@ -546,6 +561,7 @@ impl BrowserContext {
   }
 
   async fn open_page(&self, options: crate::options::NewPageOptions) -> Result<Page> {
+    self.ensure_open()?;
     if self.debugger.is_armed() {
       let location = crate::trace::call_origin_here()
         .location
@@ -996,7 +1012,11 @@ impl BrowserContext {
       let composite = self.composite();
       let span = crate::trace::begin_action(Some(&composite), "BrowserContext", method, None, params);
       let span = crate::trace::open_action(span).await;
-      let result = crate::trace::within_action(crate::abort::guard(op)).await;
+      let work = async {
+        self.ensure_open()?;
+        op.await
+      };
+      let result = crate::trace::within_action(crate::abort::guard(work)).await;
       if let Some(span) = span {
         span.finish(result.as_ref().err());
       }
@@ -1213,7 +1233,11 @@ impl BrowserContext {
   }
 
   pub(crate) async fn close_impl(&self, opts: Option<crate::options::ContextCloseOptions>) -> Result<()> {
-    let first_close = !self.closed.swap(true, std::sync::atomic::Ordering::SeqCst);
+    let reason = opts.and_then(|opts| opts.reason);
+    if let Some(reason) = &reason {
+      self.closed.give_reason(reason);
+    }
+    let first_close = self.closed.close();
     self.debugger.close();
     // Flush `routeFromHAR(update: true)` recorders while the network log
     // is still reachable — Playwright writes the updated HAR on context
@@ -1221,8 +1245,8 @@ impl BrowserContext {
     self.flush_har_updates().await?;
     let (persistent, detached) = {
       let mut state = self.state.write().await;
-      if let Some(reason) = opts.and_then(|o| o.reason) {
-        state.set_close_reason(reason);
+      if let Some(reason) = &reason {
+        state.give_close_reason(Some(&self.name), reason);
       }
       let persistent = state.persistent_context;
       let detached = state.detach_context(&self.name).await;
@@ -1255,7 +1279,7 @@ impl BrowserContext {
   /// does for [`Self::close`].
   pub(crate) fn did_close(&self) {
     self.debugger.close();
-    if !self.closed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+    if self.closed.close() {
       self.events.emit(crate::events::ContextEvent::Close(self.clone()));
     }
   }
