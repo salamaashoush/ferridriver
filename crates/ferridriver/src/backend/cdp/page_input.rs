@@ -106,36 +106,19 @@ impl CdpPage {
     // emitting a `mouseMoved` at the target before press so the page
     // sees the move even when we can't track the prior cursor.
     let steps = args.steps.max(1);
-    // Read the prior cursor position synchronously. When `steps == 1`
-    // and the prior position is already at the click target, the
-    // pre-press `mouseMoved` is a no-op event-wise (Chrome treats
-    // identical-position consecutive moves as a single hover state),
-    // but the RTT itself still costs ~1 CDP RTT. Skip it on the
-    // common bench shape (back-to-back clicks at the same button).
-    // Mirrors Playwright's `_lastPosition` short-circuit in
-    // `packages/playwright-core/src/server/chromium/crInput.ts`
-    // (Mouse class). The short-circuit is bypassed when `steps > 1`
-    // (caller asked for an animated move) or when no prior position
-    // is known (first click — must seed cursor in the renderer).
-    let skip_move = steps == 1
-      && matches!(self.shared.pointer.known(), Some((px, py)) if (px - x).abs() < 0.5 && (py - y).abs() < 0.5);
     if args.delay_ms == 0 && steps == 1 {
       // The move and every press and release go in one batch, so the
       // renderer sees them back to back at the cost of one round trip.
       let mut events = Vec::with_capacity(1 + (args.click_count as usize) * 2);
-      if !skip_move {
-        events.push(self.moved_to(x, y));
-      }
+      events.push(self.moved_to(x, y));
       events.extend((1..=args.click_count).flat_map(|count| click_events(x, y, mods, button, count)));
       futures::future::try_join_all(events.iter().map(|event| self.send_typed(event))).await?;
       self.shared.pointer.moved(x, y);
       return Ok(());
     }
 
-    if !skip_move {
-      // No button is held here, so the drag manager has nothing to intercept.
-      self.approach(x, y, steps).await?;
-    }
+    // No button is held here, so the drag manager has nothing to intercept.
+    self.approach(x, y, steps).await?;
     for n in 1..=args.click_count {
       let [press, release] = click_events(x, y, mods, button, n);
       self.send_typed(&press).await?;
@@ -147,8 +130,6 @@ impl CdpPage {
         tokio::time::sleep(std::time::Duration::from_millis(args.delay_ms)).await;
       }
     }
-    // Record final cursor position for the next click's
-    // skip-redundant-mouseMoved short-circuit.
     self.shared.pointer.moved(x, y);
     Ok(())
   }
@@ -164,11 +145,7 @@ impl CdpPage {
   pub async fn hover_at_with(&self, x: f64, y: f64, args: &super::super::BackendHoverArgs) -> Result<()> {
     self.shared.extensions.before_input().await;
     let steps = args.steps.max(1);
-    let skip_move = steps == 1
-      && matches!(self.shared.pointer.known(), Some((px, py)) if (px - x).abs() < 0.5 && (py - y).abs() < 0.5);
-    if !skip_move {
-      self.approach(x, y, steps).await?;
-    }
+    self.approach(x, y, steps).await?;
     self.shared.pointer.moved(x, y);
     Ok(())
   }

@@ -171,20 +171,32 @@ impl PopupWatch {
 /// `end_create` flushes whatever no create took — every parked page is
 /// deterministically resolved within one create round-trip, no timers.
 pub(crate) struct CreateLedger<P> {
-  pending: std::sync::atomic::AtomicUsize,
-  owned: std::sync::Mutex<rustc_hash::FxHashSet<String>>,
-  parked: std::sync::Mutex<rustc_hash::FxHashMap<String, P>>,
+  /// Under one lock, so that no create ends between a page's look at the
+  /// count and what it does about it.
+  entries: std::sync::Mutex<Entries<P>>,
   flush_tx: tokio::sync::mpsc::UnboundedSender<()>,
   flush_rx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<()>>>,
 }
+
+struct Entries<P> {
+  pending: usize,
+  /// The latest ids creates have answered with. Their pages may be announced
+  /// after the answer, but not hundreds of creates after it.
+  owned: std::collections::VecDeque<String>,
+  parked: rustc_hash::FxHashMap<String, P>,
+}
+
+const OWNED_IDS: usize = 256;
 
 impl<P> Default for CreateLedger<P> {
   fn default() -> Self {
     let (flush_tx, flush_rx) = tokio::sync::mpsc::unbounded_channel();
     Self {
-      pending: std::sync::atomic::AtomicUsize::new(0),
-      owned: std::sync::Mutex::new(rustc_hash::FxHashSet::default()),
-      parked: std::sync::Mutex::new(rustc_hash::FxHashMap::default()),
+      entries: std::sync::Mutex::new(Entries {
+        pending: 0,
+        owned: std::collections::VecDeque::new(),
+        parked: rustc_hash::FxHashMap::default(),
+      }),
       flush_tx,
       flush_rx: std::sync::Mutex::new(Some(flush_rx)),
     }
@@ -192,80 +204,65 @@ impl<P> Default for CreateLedger<P> {
 }
 
 impl<P> CreateLedger<P> {
+  fn entries(&self) -> std::sync::MutexGuard<'_, Entries<P>> {
+    self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+  }
+
   pub(crate) fn begin_create(&self) {
-    self.pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    self.entries().pending += 1;
   }
 
   pub(crate) fn end_create(&self, owned_id: Option<&str>) {
-    {
-      let mut owned = self.owned.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-      if let Some(id) = owned_id {
-        owned.insert(id.to_string());
-        self
-          .parked
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner)
-          .remove(id);
+    let mut entries = self.entries();
+    if let Some(id) = owned_id {
+      if entries.owned.len() == OWNED_IDS {
+        entries.owned.pop_front();
       }
+      entries.owned.push_back(id.to_string());
+      entries.parked.remove(id);
     }
-    let remaining = self.pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) - 1;
-    if remaining == 0 {
-      let has_parked = !self
-        .parked
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_empty();
-      if has_parked {
-        let _ = self.flush_tx.send(());
-      }
+    entries.pending -= 1;
+    if entries.pending == 0 && !entries.parked.is_empty() {
+      let _ = self.flush_tx.send(());
     }
   }
 
   /// Whether a page is being created, so that one without an opener may be
   /// it.
   pub(crate) fn pending(&self) -> bool {
-    self.pending.load(std::sync::atomic::Ordering::SeqCst) > 0
+    self.entries().pending > 0
   }
 
   /// Keep a page until the creates in flight have said which are theirs.
   pub(crate) fn park(&self, id: &str, payload: P) {
-    self
-      .parked
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .insert(id.to_string(), payload);
+    self.entries().parked.insert(id.to_string(), payload);
   }
 
   /// Resolve a no-opener browser-created page: `true` → claim it as a
   /// popup right now; `false` → either a completed create owns it (do
   /// nothing) or it was parked for the flush to decide.
   pub(crate) fn try_claim_ownerless(&self, id: &str, payload: P) -> bool {
-    let owned = self.owned.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if owned.contains(id) {
+    let mut entries = self.entries();
+    if entries.owned.iter().any(|owned| owned == id) {
       return false;
     }
-    if self.pending.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+    if entries.pending == 0 {
       return true;
     }
-    self
-      .parked
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .insert(id.to_string(), payload);
+    entries.parked.insert(id.to_string(), payload);
     false
   }
 
-  /// Drain every parked page no create claimed.
+  /// Drain every parked page no create claimed. While one is in flight again
+  /// a parked page may be its own: the flush after it decides.
   pub(crate) fn take_unowned_parked(&self) -> Vec<P> {
-    let owned = self.owned.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    self
-      .parked
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .drain()
-      .filter(|(id, _)| !owned.contains(id))
-      .map(|(_, p)| p)
-      .collect()
+    let mut entries = self.entries();
+    if entries.pending > 0 {
+      return Vec::new();
+    }
+    let Entries { owned, parked, .. } = &mut *entries;
+    let unowned = parked.drain().filter(|(id, _)| !owned.contains(id));
+    unowned.map(|(_, payload)| payload).collect()
   }
 
   /// One-shot receiver for the flush signal (listener side). A second
@@ -277,5 +274,45 @@ impl<P> CreateLedger<P> {
       .unwrap_or_else(std::sync::PoisonError::into_inner)
       .take()
       .unwrap_or_else(|| tokio::sync::mpsc::unbounded_channel().1)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::CreateLedger;
+
+  #[test]
+  fn a_page_parked_for_a_create_that_began_since_is_left_to_it() {
+    let ledger = CreateLedger::default();
+    let mut flushed = ledger.take_flush_rx();
+    ledger.begin_create();
+    assert!(!ledger.try_claim_ownerless("popup", "popup"));
+    ledger.end_create(Some("first"));
+    assert!(flushed.try_recv().is_ok());
+
+    ledger.begin_create();
+    assert!(!ledger.try_claim_ownerless("second", "second"));
+    assert!(
+      ledger.take_unowned_parked().is_empty(),
+      "the create in flight has not answered"
+    );
+    ledger.end_create(Some("second"));
+    assert!(flushed.try_recv().is_ok());
+    assert_eq!(ledger.take_unowned_parked(), ["popup"]);
+    assert!(
+      !ledger.try_claim_ownerless("second", "second"),
+      "announced after its answer"
+    );
+    assert!(ledger.try_claim_ownerless("later", "later"));
+  }
+
+  #[test]
+  fn the_ids_of_finished_creates_do_not_pile_up() {
+    let ledger = CreateLedger::<()>::default();
+    for id in 0..super::OWNED_IDS * 2 {
+      ledger.begin_create();
+      ledger.end_create(Some(&id.to_string()));
+    }
+    assert_eq!(ledger.entries().owned.len(), super::OWNED_IDS);
   }
 }
