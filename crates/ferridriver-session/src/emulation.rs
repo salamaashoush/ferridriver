@@ -5,14 +5,13 @@
 //! geolocation, user agent, extra HTTP headers) to open pages and persists
 //! context-wide updates so newly opened tabs inherit them.
 //!
-//! Overrides unsupported by the active browser engine (for example `hasTouch`
-//! / `isMobile` on Firefox `BiDi`, or mid-session `timezone` on `WebKit`) are
-//! reported transparently in [`EmulationResult::unsupported`] instead of
-//! failing the session or aborting the remaining overrides.
+//! What an engine cannot do is known to core alone, which refuses it with
+//! [`FerriError::Unsupported`]. Such an override is reported in
+//! [`EmulationResult::unsupported`] instead of failing the session or holding
+//! back the remaining overrides.
 
 use std::sync::Arc;
 
-use ferridriver::backend::AnyPage;
 use ferridriver::options::{
   BrowserContextOptions, EmulateMediaOptions, Geolocation, MediaOverride, ScreenSize, ViewportOption,
 };
@@ -22,53 +21,6 @@ use rustc_hash::FxHashMap;
 use crate::browser_dispatch::page_with_target_id;
 use crate::drive::{Outcome, key, open_pages, page, parse};
 use crate::protocol::{EmulationPatch, EmulationResult, GeolocationPatch, ScreenPatch, ViewportSize};
-
-/// Engine family inferred from an [`AnyPage`] variant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BackendKind {
-  Chromium,
-  Firefox,
-  WebKit,
-  WebDriver,
-}
-
-/// Emulation capability categories queried per [`BackendKind`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Capability {
-  IsMobile,
-  HasTouch,
-  Media,
-  UserAgent,
-  Locale,
-  Timezone,
-  Geolocation,
-  ExtraHeaders,
-}
-
-impl BackendKind {
-  #[must_use]
-  pub(crate) fn of(page: &AnyPage) -> Self {
-    use ferridriver::backend::BackendKind as Backend;
-    match page.kind() {
-      Backend::CdpPipe | Backend::CdpWs => Self::Chromium,
-      Backend::Juggler | Backend::Bidi => Self::Firefox,
-      Backend::WebKit => Self::WebKit,
-      Backend::WebDriver => Self::WebDriver,
-    }
-  }
-
-  #[must_use]
-  pub(crate) const fn supports(self, cap: Capability) -> bool {
-    match cap {
-      Capability::IsMobile | Capability::HasTouch => matches!(self, Self::Chromium | Self::WebKit),
-      Capability::Locale => matches!(self, Self::Chromium | Self::Firefox),
-      Capability::Timezone => matches!(self, Self::Chromium | Self::Firefox | Self::WebKit),
-      Capability::Media | Capability::UserAgent | Capability::Geolocation | Capability::ExtraHeaders => {
-        !matches!(self, Self::WebDriver)
-      },
-    }
-  }
-}
 
 /// Validated, device-expanded emulation patch ready for execution.
 #[derive(Debug, Clone, Default)]
@@ -237,52 +189,28 @@ pub(crate) fn resolve_patch(patch: &EmulationPatch) -> Outcome<ResolvedPatch> {
   Ok(resolved)
 }
 
-/// List fields statically known to be unsupported on `backend` so applying
-/// them cannot abort sibling overrides that are supported.
-#[must_use]
-pub(crate) fn unsupported_fields(backend: BackendKind, patch: &ResolvedPatch) -> Vec<String> {
-  let mut unsupported = Vec::new();
-  if patch.is_mobile.is_some() && !backend.supports(Capability::IsMobile) {
-    unsupported.push("isMobile".to_owned());
+impl ResolvedPatch {
+  /// The overrides this patch asks for, by the names a result reports.
+  fn fields(&self) -> Vec<&'static str> {
+    [
+      ("viewport", self.viewport.is_some()),
+      ("screen", self.screen.is_some()),
+      ("deviceScaleFactor", self.device_scale_factor.is_some()),
+      ("isMobile", self.is_mobile.is_some()),
+      ("hasTouch", self.has_touch.is_some()),
+      ("userAgent", self.user_agent.is_some()),
+      ("colorScheme", self.color_scheme.is_specified()),
+      ("reducedMotion", self.reduced_motion.is_specified()),
+      ("locale", self.locale.is_some()),
+      ("timezone", self.timezone.is_some()),
+      ("geolocation", self.geolocation.is_some()),
+      ("clearGeolocation", self.clear_geolocation),
+      ("extraHttpHeaders", self.extra_http_headers.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(name, asked)| asked.then_some(name))
+    .collect()
   }
-  if patch.has_touch.is_some() && !backend.supports(Capability::HasTouch) {
-    unsupported.push("hasTouch".to_owned());
-  }
-  if patch.color_scheme.is_specified() && !backend.supports(Capability::Media) {
-    unsupported.push("colorScheme".to_owned());
-  }
-  if patch.reduced_motion.is_specified() && !backend.supports(Capability::Media) {
-    unsupported.push("reducedMotion".to_owned());
-  }
-  if patch.user_agent.is_some() && !backend.supports(Capability::UserAgent) {
-    unsupported.push("userAgent".to_owned());
-  }
-  if patch.locale.is_some() && !backend.supports(Capability::Locale) {
-    unsupported.push("locale".to_owned());
-  }
-  if patch.timezone.is_some() && !backend.supports(Capability::Timezone) {
-    unsupported.push("timezone".to_owned());
-  }
-  if patch.geolocation.is_some() && !backend.supports(Capability::Geolocation) {
-    unsupported.push("geolocation".to_owned());
-  }
-  if patch.clear_geolocation && !backend.supports(Capability::Geolocation) {
-    unsupported.push("clearGeolocation".to_owned());
-  }
-  if patch.extra_http_headers.is_some() && !backend.supports(Capability::ExtraHeaders) {
-    unsupported.push("extraHttpHeaders".to_owned());
-  }
-  unsupported
-}
-
-fn push_unique(list: &mut Vec<String>, name: &str) {
-  if !list.iter().any(|existing| existing == name) {
-    list.push(name.to_owned());
-  }
-}
-
-fn is_unsupported_error(err: &FerriError) -> bool {
-  matches!(err, FerriError::Unsupported(_))
 }
 
 /// Apply `emulation.set` overrides to the target page or all open pages of
@@ -308,412 +236,131 @@ pub(crate) async fn set(browser: &Browser, context: &str, args: serde_json::Valu
     }
   };
 
-  let Some(first_page) = target_pages.first() else {
-    return Ok(EmulationResult::default());
-  };
-  let backend = BackendKind::of(first_page.inner());
-  let mut result = EmulationResult {
-    applied: Vec::new(),
-    unsupported: unsupported_fields(backend, &resolved),
-  };
-
-  let ctx_ref = ferridriver::context::ContextRef::new_async(Arc::clone(browser.state()), composite_key.clone())
-    .await
-    .with_browser(browser.clone());
-  let existing_bag = browser
+  let before = browser
     .state()
     .read()
     .await
     .get_context_options(&composite_key)
     .unwrap_or_default();
+  let mut options = before.clone();
+  let mut result = EmulationResult::default();
 
-  apply_metrics(
-    backend,
-    &target_pages,
-    first_page,
-    &existing_bag,
-    &resolved,
-    &mut result,
-  )
-  .await?;
-  apply_media(backend, &target_pages, &resolved, &mut result).await?;
-  apply_ua_and_locale(backend, &target_pages, &existing_bag, &resolved, &mut result).await?;
-  apply_timezone(backend, &target_pages, &resolved, &mut result).await?;
-  apply_geolocation(backend, &ctx_ref, &target_pages, &resolved, &mut result).await?;
-  apply_headers(backend, &target_pages, &resolved, &mut result).await?;
+  let asked = resolved.fields();
+  let together = with_fields(&options, &resolved, &asked);
+  if apply(&target_pages, &together, &resolved, &asked).await.is_ok() {
+    options = together;
+    result.applied = asked.into_iter().map(str::to_owned).collect();
+  } else {
+    // Something was refused, and one at a time tells which.
+    for field in asked {
+      let next = with_fields(&options, &resolved, &[field]);
+      match apply(&target_pages, &next, &resolved, &[field]).await {
+        Ok(()) => {
+          options = next;
+          result.applied.push(field.to_owned());
+        },
+        Err(FerriError::Unsupported(reason)) => {
+          tracing::debug!(field, reason, "emulation override is not supported here");
+          result.unsupported.push(field.to_owned());
+        },
+        Err(error) => return Err(format!("applying {field} emulation: {error}")),
+      }
+    }
+  }
 
   if resolved.device.is_some() && !result.applied.is_empty() {
     result.applied.insert(0, "device".to_owned());
   }
 
-  if patch.page.is_none() {
-    let state = browser.state().read().await;
-    let mut bag = state.get_context_options(&composite_key).unwrap_or_default();
-    merge_applied_into_bag(&mut bag, &resolved, &result.applied);
-    state.set_context_options(&composite_key, bag);
-  }
+  // Applying options to a page records some of them for its context, which
+  // an override of one page is not.
+  let kept = if patch.page.is_none() { options } else { before };
+  browser.state().read().await.set_context_options(&composite_key, kept);
 
   Ok(result)
 }
 
-async fn apply_metrics(
-  backend: BackendKind,
-  target_pages: &[Arc<Page>],
-  first_page: &Arc<Page>,
-  existing_bag: &BrowserContextOptions,
+/// Bring `pages` to `options`, which has `fields` of `resolved` in it. The
+/// context's whole bag is applied each time: a backend takes an option left
+/// out as one to put back.
+async fn apply(
+  pages: &[Arc<Page>],
+  options: &BrowserContextOptions,
   resolved: &ResolvedPatch,
-  result: &mut EmulationResult,
-) -> Outcome<()> {
-  let allow_is_mobile = backend.supports(Capability::IsMobile);
-  let allow_has_touch = backend.supports(Capability::HasTouch);
-  let has_metrics = resolved.viewport.is_some()
-    || resolved.screen.is_some()
-    || resolved.device_scale_factor.is_some()
-    || (resolved.is_mobile.is_some() && allow_is_mobile)
-    || (resolved.has_touch.is_some() && allow_has_touch);
-  if !has_metrics {
-    return Ok(());
-  }
-
-  let viewport_opt = if let Some(vp) = resolved.viewport {
-    ViewportOption::Size {
-      width: i64::from(vp.width),
-      height: i64::from(vp.height),
+  fields: &[&str],
+) -> ferridriver::Result<()> {
+  let has = |name: &str| fields.contains(&name);
+  let sized = ["viewport", "screen", "deviceScaleFactor", "isMobile", "hasTouch"]
+    .into_iter()
+    .any(has);
+  for page in pages {
+    let mut options = options.clone();
+    if !sized {
+      options.viewport = ViewportOption::Null;
+    } else if !has("viewport")
+      && let Some((width, height)) = page.viewport_size()
+    {
+      options.viewport = ViewportOption::Size { width, height };
     }
-  } else if let Some((w, h)) = first_page.viewport_size() {
-    ViewportOption::Size { width: w, height: h }
-  } else {
-    existing_bag.viewport.clone()
-  };
-
-  let metrics_opts = BrowserContextOptions {
-    viewport: viewport_opt,
-    screen: resolved.screen.or(existing_bag.screen),
-    device_scale_factor: resolved.device_scale_factor.or(existing_bag.device_scale_factor),
-    is_mobile: if allow_is_mobile {
-      resolved.is_mobile.or(existing_bag.is_mobile)
+    if options.viewport == ViewportOption::Null {
+      Box::pin(page.inner().apply_context_options(&options)).await?;
     } else {
-      None
-    },
-    has_touch: if allow_has_touch {
-      resolved.has_touch.or(existing_bag.has_touch)
-    } else {
-      None
-    },
-    ..BrowserContextOptions::default()
-  };
-
-  let mut metrics_unsupported = false;
-  for target in target_pages {
-    let apply_res = if metrics_opts.viewport == ViewportOption::Null {
-      Box::pin(target.inner().apply_context_options(&metrics_opts)).await
-    } else {
-      target.apply_context_options(&metrics_opts).await
-    };
-    if let Err(err) = apply_res {
-      if is_unsupported_error(&err) {
-        metrics_unsupported = true;
-      } else {
-        return Err(format!("applying viewport/screen emulation: {err}"));
-      }
+      page.apply_context_options(&options).await?;
     }
-  }
-
-  let bucket = if metrics_unsupported {
-    &mut result.unsupported
-  } else {
-    &mut result.applied
-  };
-  if resolved.viewport.is_some() {
-    push_unique(bucket, "viewport");
-  }
-  if resolved.screen.is_some() {
-    push_unique(bucket, "screen");
-  }
-  if resolved.device_scale_factor.is_some() {
-    push_unique(bucket, "deviceScaleFactor");
-  }
-  if resolved.is_mobile.is_some() && allow_is_mobile {
-    push_unique(bucket, "isMobile");
-  }
-  if resolved.has_touch.is_some() && allow_has_touch {
-    push_unique(bucket, "hasTouch");
+    if has("clearGeolocation") {
+      page.inner().set_geolocation(None).await?;
+    }
+    // Over the context's media, so that an `emulateMedia` the page has
+    // called before does not outlive the override.
+    let mut media = EmulateMediaOptions::default();
+    if has("colorScheme") {
+      media.color_scheme = resolved.color_scheme.clone();
+    }
+    if has("reducedMotion") {
+      media.reduced_motion = resolved.reduced_motion.clone();
+    }
+    if !media.is_empty() {
+      page.inner().emulate_media(&media).await?;
+    }
   }
   Ok(())
 }
 
-async fn apply_media(
-  backend: BackendKind,
-  target_pages: &[Arc<Page>],
-  resolved: &ResolvedPatch,
-  result: &mut EmulationResult,
-) -> Outcome<()> {
-  if !backend.supports(Capability::Media) {
-    return Ok(());
-  }
-  if resolved.color_scheme.is_specified() {
-    let media = EmulateMediaOptions {
-      color_scheme: resolved.color_scheme.clone(),
-      ..EmulateMediaOptions::default()
-    };
-    apply_media_field(target_pages, &media, "colorScheme", result).await?;
-  }
-  if resolved.reduced_motion.is_specified() {
-    let media = EmulateMediaOptions {
-      reduced_motion: resolved.reduced_motion.clone(),
-      ..EmulateMediaOptions::default()
-    };
-    apply_media_field(target_pages, &media, "reducedMotion", result).await?;
-  }
-  Ok(())
-}
-
-async fn apply_ua_and_locale(
-  backend: BackendKind,
-  target_pages: &[Arc<Page>],
-  existing_bag: &BrowserContextOptions,
-  resolved: &ResolvedPatch,
-  result: &mut EmulationResult,
-) -> Outcome<()> {
-  let allow_user_agent = backend.supports(Capability::UserAgent);
-  let allow_locale = backend.supports(Capability::Locale);
-  // On Chromium, CDP's `Network.setUserAgentOverride` carries both `userAgent`
-  // and `acceptLanguage`, so send them together to avoid clobbering either.
-  if backend == BackendKind::Chromium
-    && ((resolved.user_agent.is_some() && allow_user_agent) || (resolved.locale.is_some() && allow_locale))
-  {
-    let opts = BrowserContextOptions {
-      viewport: ViewportOption::Null,
-      user_agent: resolved.user_agent.clone().or_else(|| existing_bag.user_agent.clone()),
-      locale: resolved.locale.clone().or_else(|| existing_bag.locale.clone()),
-      ..BrowserContextOptions::default()
-    };
-    let mut unsupported = false;
-    for target in target_pages {
-      if let Err(err) = Box::pin(target.inner().apply_context_options(&opts)).await {
-        if is_unsupported_error(&err) {
-          unsupported = true;
-        } else {
-          return Err(format!("applying userAgent/locale emulation: {err}"));
+/// `options` with `fields` of `resolved` set.
+fn with_fields(options: &BrowserContextOptions, resolved: &ResolvedPatch, fields: &[&str]) -> BrowserContextOptions {
+  let mut options = options.clone();
+  for field in fields {
+    match *field {
+      "viewport" => {
+        if let Some(size) = resolved.viewport {
+          options.viewport = ViewportOption::Size {
+            width: i64::from(size.width),
+            height: i64::from(size.height),
+          };
         }
-      }
-    }
-    let bucket = if unsupported {
-      &mut result.unsupported
-    } else {
-      &mut result.applied
-    };
-    if resolved.user_agent.is_some() {
-      push_unique(bucket, "userAgent");
-    }
-    if resolved.locale.is_some() {
-      push_unique(bucket, "locale");
-    }
-    return Ok(());
-  }
-
-  if let Some(ua) = &resolved.user_agent
-    && allow_user_agent
-  {
-    let opts = BrowserContextOptions {
-      viewport: ViewportOption::Null,
-      user_agent: Some(ua.clone()),
-      ..BrowserContextOptions::default()
-    };
-    apply_context_field(target_pages, &opts, "userAgent", result).await?;
-  }
-  if let Some(locale) = &resolved.locale
-    && allow_locale
-  {
-    let opts = BrowserContextOptions {
-      viewport: ViewportOption::Null,
-      locale: Some(locale.clone()),
-      ..BrowserContextOptions::default()
-    };
-    apply_context_field(target_pages, &opts, "locale", result).await?;
-  }
-  Ok(())
-}
-
-async fn apply_timezone(
-  backend: BackendKind,
-  target_pages: &[Arc<Page>],
-  resolved: &ResolvedPatch,
-  result: &mut EmulationResult,
-) -> Outcome<()> {
-  if let Some(tz) = &resolved.timezone
-    && backend.supports(Capability::Timezone)
-  {
-    let opts = BrowserContextOptions {
-      viewport: ViewportOption::Null,
-      timezone_id: Some(tz.clone()),
-      ..BrowserContextOptions::default()
-    };
-    apply_context_field(target_pages, &opts, "timezone", result).await?;
-  }
-  Ok(())
-}
-
-async fn apply_geolocation(
-  backend: BackendKind,
-  ctx_ref: &ferridriver::context::ContextRef,
-  target_pages: &[Arc<Page>],
-  resolved: &ResolvedPatch,
-  result: &mut EmulationResult,
-) -> Outcome<()> {
-  if !backend.supports(Capability::Geolocation) {
-    return Ok(());
-  }
-  if resolved.clear_geolocation {
-    let mut unsupported = false;
-    for target in target_pages {
-      match target.inner().set_geolocation(None).await {
-        Ok(()) => {},
-        Err(err) if is_unsupported_error(&err) => unsupported = true,
-        Err(err) => return Err(format!("clearing geolocation: {err}")),
-      }
-    }
-    let bucket = if unsupported {
-      &mut result.unsupported
-    } else {
-      &mut result.applied
-    };
-    push_unique(bucket, "clearGeolocation");
-  } else if let Some(geo) = resolved.geolocation {
-    let _ = ctx_ref.grant_permissions(["geolocation"]).await;
-    let opts = BrowserContextOptions {
-      viewport: ViewportOption::Null,
-      geolocation: Some(geo),
-      ..BrowserContextOptions::default()
-    };
-    apply_context_field(target_pages, &opts, "geolocation", result).await?;
-  }
-  Ok(())
-}
-
-async fn apply_headers(
-  backend: BackendKind,
-  target_pages: &[Arc<Page>],
-  resolved: &ResolvedPatch,
-  result: &mut EmulationResult,
-) -> Outcome<()> {
-  let Some(headers) = &resolved.extra_http_headers else {
-    return Ok(());
-  };
-  if !backend.supports(Capability::ExtraHeaders) {
-    return Ok(());
-  }
-  let mut unsupported = false;
-  for target in target_pages {
-    if let Err(err) = target.inner().set_extra_http_headers(headers).await {
-      if is_unsupported_error(&err) {
-        unsupported = true;
-      } else {
-        return Err(format!("applying extraHttpHeaders: {err}"));
-      }
+      },
+      "screen" => options.screen = resolved.screen,
+      "deviceScaleFactor" => options.device_scale_factor = resolved.device_scale_factor,
+      "isMobile" => options.is_mobile = resolved.is_mobile,
+      "hasTouch" => options.has_touch = resolved.has_touch,
+      "userAgent" => options.user_agent.clone_from(&resolved.user_agent),
+      "colorScheme" => options.color_scheme = resolved.color_scheme.clone(),
+      "reducedMotion" => options.reduced_motion = resolved.reduced_motion.clone(),
+      "locale" => options.locale.clone_from(&resolved.locale),
+      "timezone" => options.timezone_id.clone_from(&resolved.timezone),
+      "geolocation" => {
+        options.geolocation = resolved.geolocation;
+        let granted = options.permissions.get_or_insert_default();
+        if !granted.iter().any(|name| name == "geolocation") {
+          granted.push("geolocation".to_owned());
+        }
+      },
+      "clearGeolocation" => options.geolocation = None,
+      "extraHttpHeaders" => options.extra_http_headers.clone_from(&resolved.extra_http_headers),
+      _ => {},
     }
   }
-  if unsupported {
-    push_unique(&mut result.unsupported, "extraHttpHeaders");
-  } else {
-    push_unique(&mut result.applied, "extraHttpHeaders");
-  }
-  Ok(())
-}
-
-async fn apply_media_field(
-  pages: &[Arc<Page>],
-  media: &EmulateMediaOptions,
-  field: &str,
-  result: &mut EmulationResult,
-) -> Outcome<()> {
-  let mut unsupported = false;
-  for target in pages {
-    if let Err(err) = target.inner().emulate_media(media).await {
-      if is_unsupported_error(&err) {
-        unsupported = true;
-      } else {
-        return Err(format!("applying {field} emulation: {err}"));
-      }
-    }
-  }
-  if unsupported {
-    push_unique(&mut result.unsupported, field);
-  } else {
-    push_unique(&mut result.applied, field);
-  }
-  Ok(())
-}
-
-async fn apply_context_field(
-  pages: &[Arc<Page>],
-  opts: &BrowserContextOptions,
-  field: &str,
-  result: &mut EmulationResult,
-) -> Outcome<()> {
-  let mut unsupported = false;
-  for target in pages {
-    if let Err(err) = Box::pin(target.inner().apply_context_options(opts)).await {
-      if is_unsupported_error(&err) {
-        unsupported = true;
-      } else {
-        return Err(format!("applying {field} emulation: {err}"));
-      }
-    }
-  }
-  if unsupported {
-    push_unique(&mut result.unsupported, field);
-  } else {
-    push_unique(&mut result.applied, field);
-  }
-  Ok(())
-}
-
-fn merge_applied_into_bag(bag: &mut BrowserContextOptions, resolved: &ResolvedPatch, applied: &[String]) {
-  let has = |name: &str| applied.iter().any(|item| item == name);
-  if has("viewport")
-    && let Some(vp) = resolved.viewport
-  {
-    bag.viewport = ViewportOption::Size {
-      width: i64::from(vp.width),
-      height: i64::from(vp.height),
-    };
-  }
-  if has("screen") && resolved.screen.is_some() {
-    bag.screen = resolved.screen;
-  }
-  if has("deviceScaleFactor") && resolved.device_scale_factor.is_some() {
-    bag.device_scale_factor = resolved.device_scale_factor;
-  }
-  if has("isMobile") && resolved.is_mobile.is_some() {
-    bag.is_mobile = resolved.is_mobile;
-  }
-  if has("hasTouch") && resolved.has_touch.is_some() {
-    bag.has_touch = resolved.has_touch;
-  }
-  if has("userAgent") && resolved.user_agent.is_some() {
-    bag.user_agent.clone_from(&resolved.user_agent);
-  }
-  if has("colorScheme") && resolved.color_scheme.is_specified() {
-    bag.color_scheme = resolved.color_scheme.clone();
-  }
-  if has("reducedMotion") && resolved.reduced_motion.is_specified() {
-    bag.reduced_motion = resolved.reduced_motion.clone();
-  }
-  if has("locale") && resolved.locale.is_some() {
-    bag.locale.clone_from(&resolved.locale);
-  }
-  if has("timezone") && resolved.timezone.is_some() {
-    bag.timezone_id.clone_from(&resolved.timezone);
-  }
-  if has("clearGeolocation") {
-    bag.geolocation = None;
-  } else if has("geolocation") && resolved.geolocation.is_some() {
-    bag.geolocation = resolved.geolocation;
-  }
-  if has("extraHttpHeaders") && resolved.extra_http_headers.is_some() {
-    bag.extra_http_headers.clone_from(&resolved.extra_http_headers);
-  }
+  options
 }
 
 #[cfg(test)]
@@ -796,44 +443,7 @@ mod tests {
   }
 
   #[test]
-  fn capability_classification_reports_unsupported_fields_per_engine() {
-    let resolved = resolve_patch(&EmulationPatch {
-      device: Some("iPhone 15".to_owned()),
-      locale: Some("de-DE".to_owned()),
-      timezone: Some("Europe/Berlin".to_owned()),
-      color_scheme: Some("dark".to_owned()),
-      ..EmulationPatch::default()
-    })
-    .unwrap();
-
-    // Chromium supports everything in this patch.
-    assert_eq!(
-      unsupported_fields(BackendKind::Chromium, &resolved),
-      Vec::<String>::new()
-    );
-
-    // Firefox BiDi reports isMobile and hasTouch as unsupported while allowing locale/timezone/colorScheme.
-    assert_eq!(
-      unsupported_fields(BackendKind::Firefox, &resolved),
-      vec!["isMobile", "hasTouch"]
-    );
-    assert!(
-      BackendKind::Firefox.supports(Capability::Locale)
-        && BackendKind::Firefox.supports(Capability::Timezone)
-        && BackendKind::Firefox.supports(Capability::Media)
-    );
-
-    // WebKit reports mid-session locale as unsupported while allowing mobile/touch/media.
-    assert_eq!(unsupported_fields(BackendKind::WebKit, &resolved), vec!["locale"]);
-    assert!(
-      BackendKind::WebKit.supports(Capability::IsMobile)
-        && BackendKind::WebKit.supports(Capability::HasTouch)
-        && BackendKind::WebKit.supports(Capability::Media)
-    );
-  }
-
-  #[test]
-  fn merge_applied_into_bag_updates_only_applied_fields() {
+  fn only_the_fields_named_are_set() {
     let resolved = resolve_patch(&EmulationPatch {
       viewport: Some(ViewportSize {
         width: 1024,
@@ -846,9 +456,12 @@ mod tests {
     })
     .unwrap();
 
-    let mut bag = BrowserContextOptions::default();
-    let applied = vec!["viewport".to_owned(), "colorScheme".to_owned()];
-    merge_applied_into_bag(&mut bag, &resolved, &applied);
+    assert_eq!(resolved.fields(), ["viewport", "hasTouch", "colorScheme", "locale"]);
+    let bag = with_fields(
+      &BrowserContextOptions::default(),
+      &resolved,
+      &["viewport", "colorScheme"],
+    );
 
     assert_eq!(
       bag.viewport,
@@ -858,7 +471,6 @@ mod tests {
       }
     );
     assert_eq!(bag.color_scheme, MediaOverride::Set("dark".to_owned()));
-    // Unapplied fields must not pollute the bag.
     assert!(bag.locale.is_none());
     assert!(bag.has_touch.is_none());
   }

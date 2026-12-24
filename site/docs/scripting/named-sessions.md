@@ -381,14 +381,14 @@ In Rust, embed the same primitives directly with `ferridriver_codegen::recorder:
 
 ### 5. Emulate (`emulation.set`)
 
-Apply mid-session emulation overrides across all open pages in the context (or a single `"page"` target id) and persist context-wide overrides for newly opened tabs. Supported fields include `device`, `viewport`, `screen`, `deviceScaleFactor`, `isMobile`, `hasTouch`, `userAgent`, `colorScheme`, `reducedMotion`, `locale`, `timezone`, `geolocation`, `clearGeolocation`, and `extraHttpHeaders`. Any override unsupported by the active engine is reported in `unsupported` rather than failing the session:
+Apply mid-session emulation overrides across all open pages in the context (or a single `"page"` target id) and persist context-wide overrides for newly opened tabs. Supported fields include `device`, `viewport`, `screen`, `deviceScaleFactor`, `isMobile`, `hasTouch`, `userAgent`, `colorScheme`, `reducedMotion`, `locale`, `timezone`, `geolocation`, `clearGeolocation`, and `extraHttpHeaders`. Any override unsupported by the active engine is reported in `unsupported` rather than failing the session, as `isMobile` is here on stock Firefox. On WebKit a new `locale` shows from the next site a page goes to:
 
 ```json title="emulation-set.json"
 {"id": 12, "verb": "emulation.set", "args": {"device": "iPhone 15", "colorScheme": "dark", "reducedMotion": "reduce", "timezone": "Europe/Berlin"}}
 ```
 
 ```json title="emulation-result.json"
-{"applied": ["device", "viewport", "screen", "deviceScaleFactor", "userAgent", "colorScheme", "reducedMotion", "timezone"], "unsupported": ["isMobile", "hasTouch"]}
+{"applied": ["device", "viewport", "screen", "deviceScaleFactor", "hasTouch", "userAgent", "colorScheme", "reducedMotion", "timezone"], "unsupported": ["isMobile"]}
 ```
 
 ### 6. Native `<select>` Picker & Browser Chrome (`picker.*` & `chrome`)

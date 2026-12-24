@@ -68,23 +68,30 @@ fn to_css_pixels(bytes: Vec<u8>, rect: &crate::options::ClipRect, capture: &Scre
 }
 
 /// Every field `apply_context_options` failed to apply, then every one
-/// this backend cannot honour, as one error.
+/// this backend cannot honour, as one error. It stays an
+/// `FerriError::Unsupported` where nothing else went wrong.
 fn context_option_errors(
   applied: Vec<(&'static str, Result<()>)>,
   opts: &crate::options::BrowserContextOptions,
 ) -> Result<()> {
-  let errs: Vec<String> = applied
-    .into_iter()
-    .filter_map(|(label, r)| match r {
-      Err(e) => Some(format!("{label}: {e}")),
-      Ok(()) => None,
-    })
-    .chain(unsupported_context_options(opts))
-    .collect();
-  if errs.is_empty() {
+  let mut unsupported: Vec<String> = Vec::new();
+  let mut failed: Vec<String> = Vec::new();
+  for (label, result) in applied {
+    match result {
+      Ok(()) => {},
+      Err(FerriError::Unsupported(reason)) => unsupported.push(format!("{label}: {reason}")),
+      Err(error) => failed.push(format!("{label}: {error}")),
+    }
+  }
+  unsupported.extend(unsupported_context_options(opts));
+  if !failed.is_empty() {
+    failed.extend(unsupported);
+    return Err(FerriError::Backend(failed.join("; ")));
+  }
+  if unsupported.is_empty() {
     Ok(())
   } else {
-    Err(FerriError::Backend(errs.join("; ")))
+    Err(FerriError::Unsupported(unsupported.join("; ")))
   }
 }
 
@@ -227,6 +234,8 @@ pub struct BidiPageInner {
   /// with identical dimensions/scale (e.g. `apply_context_options` right after
   /// `BidiBrowser::new_page`) skips the redundant round trip.
   emulated_viewport: Arc<std::sync::Mutex<Option<crate::options::ViewportConfig>>>,
+  /// Whether the page belongs to a context made with `isMobile`.
+  mobile: Arc<AtomicBool>,
   pub(crate) network_idle: Arc<crate::network_idle::NetworkIdle>,
   system_input: tokio::sync::Mutex<system::SystemInput>,
   /// Idempotent latch for the route (`network.beforeRequestSent`) listener.
@@ -404,6 +413,7 @@ impl BidiPage {
       downloads_dir,
       first_navigation: Arc::default(),
       emulated_viewport: Arc::default(),
+      mobile: Arc::default(),
       network_idle: Arc::default(),
       route_listener_started: Arc::new(AtomicBool::new(false)),
       forwarded_requests: Arc::new(std::sync::Mutex::new(None)),

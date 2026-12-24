@@ -272,8 +272,26 @@ impl JugglerContext {
       browser_context_id: self.id(),
       has_touch: Some(viewport.has_touch),
     };
+    let mobile = viewport.is_mobile;
     *lock(&self.scope.viewport) = Some(viewport);
-    futures::try_join!(self.set(&default), self.set(&touch))?;
+    if !mobile {
+      futures::try_join!(self.set(&default), self.set(&touch))?;
+      return Ok(());
+    }
+    // The browser answers once every page has the size, which a document laid
+    // out wider than the phone's screen never comes to. A context without
+    // pages answers before the next command does.
+    let sized = std::pin::pin!(self.set(&default));
+    let touched = std::pin::pin!(self.send(&touch));
+    match futures::future::select(sized, touched).await {
+      futures::future::Either::Left((sized, touched)) => {
+        sized?;
+        touched.await?;
+      },
+      futures::future::Either::Right((touched, _)) => {
+        touched?;
+      },
+    }
     Ok(())
   }
 

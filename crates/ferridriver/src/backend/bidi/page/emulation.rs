@@ -523,7 +523,8 @@ impl BidiPage {
 
   /// # Errors
   ///
-  /// Returns an error when the `browsingContext.setViewport` command fails.
+  /// Returns `FerriError::Unsupported` when a page that is showing a document is to become mobile,
+  /// and an error when the `browsingContext.setViewport` command fails.
   pub async fn emulate_viewport(&self, config: &crate::options::ViewportConfig) -> Result<()> {
     if self
       .emulated_viewport
@@ -531,6 +532,17 @@ impl BidiPage {
       .is_ok_and(|slot| slot.as_ref() == Some(config))
     {
       return Ok(());
+    }
+    if config.is_mobile && !self.mobile.load(std::sync::atomic::Ordering::Relaxed) {
+      // Playwright's BiDi backend takes `isMobile` for a new context and gives it a portrait
+      // screen; nothing in the protocol lays a page out as a phone does.
+      let sized = self.emulated_viewport.lock().is_ok_and(|slot| slot.is_some());
+      if sized && self.url().await?.is_some_and(|url| url != "about:blank") {
+        return Err(FerriError::unsupported(
+          "isMobile cannot be turned on for an open page: WebDriver BiDi has no mobile layout",
+        ));
+      }
+      self.mobile.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     if self.session.is_headful() {
       self.fit_window(config.width, config.height).await;
