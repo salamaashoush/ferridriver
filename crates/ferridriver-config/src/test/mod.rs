@@ -276,6 +276,24 @@ pub enum BddIsolation {
 }
 
 /// Test runner configuration.
+/// What the command line sets over the config and over every project in it,
+/// Playwright's `ConfigCLIOverrides` (`common/config.ts`).
+#[derive(Debug, Clone, Default)]
+pub struct CommandLine {
+  pub timeout: Option<u64>,
+  pub retries: Option<Retries>,
+  pub output_dir: Option<PathBuf>,
+  pub fully_parallel: Option<bool>,
+  /// Repeats the projects that were asked for, not the ones they depend on.
+  pub repeat_each: Option<u32>,
+  /// What one BDD step may take, within its scenario's timeout.
+  pub step_timeout: Option<u64>,
+  pub trace: Option<TraceMode>,
+  pub video: Option<VideoMode>,
+  /// The `use` options that have a flag.
+  pub use_options: ContextConfig,
+}
+
 #[expect(
   clippy::struct_excessive_bools,
   reason = "each bool is an independent key of the Playwright config schema; enums would change the wire format"
@@ -335,6 +353,9 @@ pub struct TestConfig {
   #[serde(deserialize_with = "one_or_many_patterns")]
   pub global_teardown: Vec<String>,
   pub repeat_each: u32,
+  /// What the command line asks for, over this config and its projects.
+  #[serde(skip)]
+  pub command_line: Box<CommandLine>,
   pub forbid_only: bool,
   pub fully_parallel: bool,
   #[serde(deserialize_with = "one_or_many_patterns")]
@@ -530,6 +551,7 @@ impl Default for TestConfig {
       global_setup: Vec::new(),
       global_teardown: Vec::new(),
       repeat_each: 1,
+      command_line: Box::default(),
       forbid_only: false,
       fully_parallel: false,
       features: Vec::new(),
@@ -703,6 +725,41 @@ impl TestConfig {
     self.screenshot_on_failure = self.screenshot.mode != ScreenshotMode::Off;
   }
 
+  /// Put [`Self::command_line`] over the config, as it goes over each project
+  /// once that is merged.
+  pub fn apply_command_line(&mut self) {
+    let line = (*self.command_line).clone();
+    self.timeout = line.timeout.unwrap_or(self.timeout);
+    self.fully_parallel = line.fully_parallel.unwrap_or(self.fully_parallel);
+    if let Some(retries) = line.retries {
+      self.retries = retries;
+    }
+    if let Some(output_dir) = line.output_dir {
+      self.output_dir = output_dir;
+    }
+    let used = &mut self.browser.use_options;
+    merge_context(used, &line.use_options);
+    // A mode alone: what else the config says about recording stays.
+    if let Some(mode) = line.trace {
+      used.trace.get_or_insert_default().mode = mode;
+    }
+    if let Some(mode) = line.video {
+      used.video.get_or_insert_default().mode = mode;
+    }
+  }
+
+  /// How often each test runs, unless its project is only depended on.
+  #[must_use]
+  pub fn repetitions(&self) -> u32 {
+    self.command_line.repeat_each.unwrap_or(self.repeat_each)
+  }
+
+  /// What one BDD step may take, in ms.
+  #[must_use]
+  pub fn step_timeout(&self) -> u64 {
+    self.command_line.step_timeout.unwrap_or(self.timeout)
+  }
+
   /// This config with a spec's own `use` keys over its own, for the
   /// options that belong to a worker and its browser.
   ///
@@ -824,6 +881,7 @@ impl TestConfig {
       merged.mocks = Some(mocks.resolved_against(merged.config_dir.as_deref()));
     }
 
+    merged.apply_command_line();
     merged.browser.apply_use_engine();
     merged.browser.normalize();
     merged.apply_use_options();
@@ -953,41 +1011,25 @@ fn merge_device_and_runner_keys(base: &mut ContextConfig, overlay: &ContextConfi
   }
 }
 
-/// Deep-merge context config: only override fields that differ from defaults.
+/// Put `overlay` over `base`, key by key: what it does not name stays.
 fn merge_context(base: &mut ContextConfig, overlay: &ContextConfig) {
-  let defaults = ContextConfig::default();
-
   merge_device_and_runner_keys(base, overlay);
-  if overlay.is_mobile != defaults.is_mobile {
-    base.is_mobile = overlay.is_mobile;
-  }
-  if overlay.has_touch != defaults.has_touch {
-    base.has_touch = overlay.has_touch;
-  }
-  if overlay.color_scheme != defaults.color_scheme {
+  base.is_mobile = overlay.is_mobile.or(base.is_mobile);
+  base.has_touch = overlay.has_touch.or(base.has_touch);
+  if overlay.color_scheme.is_some() {
     base.color_scheme.clone_from(&overlay.color_scheme);
   }
-  if overlay.locale != defaults.locale {
+  if overlay.locale.is_some() {
     base.locale.clone_from(&overlay.locale);
   }
-  if overlay.device_scale_factor != defaults.device_scale_factor {
+  if overlay.device_scale_factor.is_some() {
     base.device_scale_factor = overlay.device_scale_factor;
   }
-  if overlay.offline != defaults.offline {
-    base.offline = overlay.offline;
-  }
-  if overlay.java_script_enabled != defaults.java_script_enabled {
-    base.java_script_enabled = overlay.java_script_enabled;
-  }
-  if overlay.bypass_csp != defaults.bypass_csp {
-    base.bypass_csp = overlay.bypass_csp;
-  }
-  if overlay.locate_only_visible != defaults.locate_only_visible {
-    base.locate_only_visible = overlay.locate_only_visible;
-  }
-  if overlay.accept_downloads != defaults.accept_downloads {
-    base.accept_downloads = overlay.accept_downloads;
-  }
+  base.offline = overlay.offline.or(base.offline);
+  base.java_script_enabled = overlay.java_script_enabled.or(base.java_script_enabled);
+  base.bypass_csp = overlay.bypass_csp.or(base.bypass_csp);
+  base.locate_only_visible = overlay.locate_only_visible.or(base.locate_only_visible);
+  base.accept_downloads = overlay.accept_downloads.or(base.accept_downloads);
   if overlay.user_agent.is_some() {
     base.user_agent.clone_from(&overlay.user_agent);
   }
@@ -1012,9 +1054,7 @@ fn merge_context(base: &mut ContextConfig, overlay: &ContextConfig) {
   if !overlay.http_credentials.is_empty() {
     base.http_credentials.clone_from(&overlay.http_credentials);
   }
-  if overlay.ignore_https_errors != defaults.ignore_https_errors {
-    base.ignore_https_errors = overlay.ignore_https_errors;
-  }
+  base.ignore_https_errors = overlay.ignore_https_errors.or(base.ignore_https_errors);
   if !overlay.ca_certs.is_empty() {
     base.ca_certs.clone_from(&overlay.ca_certs);
   }

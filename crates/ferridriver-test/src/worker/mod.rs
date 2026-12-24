@@ -370,7 +370,7 @@ impl Worker {
     // The serial scope a failure ended, whose later tests do not run.
     let mut fallen: Option<String> = None;
     while let Some(assignment) = rest.pop_front() {
-      if run.stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+      if run.stop_flag.load(std::sync::atomic::Ordering::SeqCst) || self.stop.is_requested() {
         break;
       }
       self.pool.set_remaining_work(run.queue.len() + rest.len());

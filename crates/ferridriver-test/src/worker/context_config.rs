@@ -59,13 +59,13 @@ pub(super) fn apply_spec_emulation(ctx_config: &mut ContextConfig, opts: &serde_
     ctx_config.timezone_id = Some(v.to_string());
   }
   if let Some(v) = opts.get("isMobile").and_then(serde_json::Value::as_bool) {
-    ctx_config.is_mobile = v;
+    ctx_config.is_mobile = Some(v);
   }
   if let Some(v) = opts.get("hasTouch").and_then(serde_json::Value::as_bool) {
-    ctx_config.has_touch = v;
+    ctx_config.has_touch = Some(v);
   }
   if let Some(v) = opts.get("offline").and_then(serde_json::Value::as_bool) {
-    ctx_config.offline = v;
+    ctx_config.offline = Some(v);
   }
   if let Some(v) = opts
     .get("networkConditions")
@@ -77,13 +77,13 @@ pub(super) fn apply_spec_emulation(ctx_config: &mut ContextConfig, opts: &serde_
     ctx_config.cpu_throttling = Some(v);
   }
   if let Some(v) = opts.get("javaScriptEnabled").and_then(serde_json::Value::as_bool) {
-    ctx_config.java_script_enabled = v;
+    ctx_config.java_script_enabled = Some(v);
   }
   if let Some(v) = opts.get("bypassCSP").and_then(serde_json::Value::as_bool) {
-    ctx_config.bypass_csp = v;
+    ctx_config.bypass_csp = Some(v);
   }
   if let Some(v) = opts.get("locateOnlyVisible").and_then(serde_json::Value::as_bool) {
-    ctx_config.locate_only_visible = v;
+    ctx_config.locate_only_visible = Some(v);
   }
   if let Some(v) = opts.get("userAgent").and_then(|v| v.as_str()) {
     ctx_config.user_agent = Some(v.to_string());
@@ -130,10 +130,10 @@ pub(super) fn apply_spec_environment(ctx_config: &mut ContextConfig, opts: &serd
     _ => {},
   }
   if let Some(v) = opts.get("acceptDownloads").and_then(serde_json::Value::as_bool) {
-    ctx_config.accept_downloads = v;
+    ctx_config.accept_downloads = Some(v);
   }
   if let Some(v) = opts.get("ignoreHTTPSErrors").and_then(serde_json::Value::as_bool) {
-    ctx_config.ignore_https_errors = v;
+    ctx_config.ignore_https_errors = Some(v);
   }
   if let Some(geo) = opts.get("geolocation").and_then(|v| v.as_object())
     && let (Some(lat), Some(lon)) = (
@@ -309,10 +309,10 @@ pub(super) fn build_context_options(
     width: s.width,
     height: s.height,
   });
-  if ctx_config.is_mobile {
+  if ctx_config.is_mobile == Some(true) {
     opts.is_mobile = Some(true);
   }
-  if ctx_config.has_touch {
+  if ctx_config.has_touch == Some(true) {
     opts.has_touch = Some(true);
   }
   opts.color_scheme = ctx_config.color_scheme.as_ref().map_or(
@@ -332,7 +332,7 @@ pub(super) fn build_context_options(
       accuracy: geo.accuracy.unwrap_or(0.0),
     });
   }
-  if ctx_config.offline {
+  if ctx_config.offline == Some(true) {
     opts.offline = Some(true);
   }
   opts.network_conditions = ctx_config.network_conditions;
@@ -360,16 +360,16 @@ pub(super) fn build_context_options(
   if opts.base_url.is_none() {
     opts.base_url.clone_from(&effective.request_base_url);
   }
-  if !ctx_config.java_script_enabled {
+  if ctx_config.java_script_enabled == Some(false) {
     opts.java_script_enabled = Some(false);
   }
-  if ctx_config.bypass_csp && !is_webkit {
+  if ctx_config.bypass_csp == Some(true) && !is_webkit {
     opts.bypass_csp = Some(true);
   }
-  if ctx_config.locate_only_visible {
+  if ctx_config.locate_only_visible == Some(true) {
     opts.locate_only_visible = Some(true);
   }
-  if ctx_config.ignore_https_errors && !is_webkit {
+  if ctx_config.ignore_https_errors == Some(true) && !is_webkit {
     opts.ignore_https_errors = Some(true);
   }
   if !ctx_config.ca_certs.is_empty() {
@@ -388,7 +388,7 @@ pub(super) fn build_context_options(
   // CDP command when a test actually needs it. Tests that opt OUT
   // (`acceptDownloads: false`) still flow through, since opts.deny is
   // an explicit decision the bag has to encode.
-  if !ctx_config.accept_downloads && !is_webkit {
+  if ctx_config.accept_downloads == Some(false) && !is_webkit {
     opts.accept_downloads = Some(false);
   }
   if !ctx_config.http_credentials.is_empty() {
@@ -427,7 +427,7 @@ pub(super) fn build_request_options(
     http_credentials: core_http_credentials(&used.http_credentials),
     user_agent: used.user_agent.clone(),
     proxy: used.proxy.as_ref().map(crate::config::ProxyConfig::to_engine),
-    ignore_https_errors: used.ignore_https_errors,
+    ignore_https_errors: used.ignore_https_errors == Some(true),
     client_certificates: used.client_certificates.clone(),
     ca_certs: used.ca_certs.clone(),
     ..Default::default()

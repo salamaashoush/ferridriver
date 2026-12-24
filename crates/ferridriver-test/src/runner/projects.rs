@@ -77,7 +77,7 @@ impl ProjectRun {
     if let Some(project) = &self.project {
       filter_plan_for_project(&mut narrowed, &self.config, project);
     }
-    narrowed.expand_repetitions(self.config.repeat_each);
+    narrowed.expand_repetitions(self.config.repetitions());
     narrowed.fully_parallel = self.config.fully_parallel;
     narrowed
   }
@@ -521,6 +521,7 @@ impl TestRunner {
     };
     let mut sub_runner = self.with_run_options(Arc::new(project_config), overrides);
     sub_runner.suppress_run_boundary = true;
+    sub_runner.run_output_dir = Some(self.config.output_dir.clone());
     sub_runner.set_app_servers(Vec::new());
     // Once per run, around every project.
     sub_runner.hooks = crate::model::TestHooks::default();
@@ -589,7 +590,7 @@ impl TestRunner {
     // A project others depend on runs whole, and only when one of them
     // has tests (see `dependents_of`); dependents are planned first.
     let dependents = dependents_of(projects, scheduled);
-    let exempt_overrides = without_file_filters(&self.overrides);
+    let exempt_overrides = without_selection(&self.overrides);
     let exempt_runner = self.with_run_options(Arc::clone(&self.config), exempt_overrides.clone());
     let mut exempt: rustc_hash::FxHashSet<usize> = rustc_hash::FxHashSet::default();
     for &idx in scheduled.iter().rev() {
@@ -623,7 +624,11 @@ impl TestRunner {
       } else {
         matched_before_shard += before_shard;
       }
-      p.expand_repetitions(mc.repeat_each);
+      p.expand_repetitions(if needed_by.is_empty() {
+        mc.repetitions()
+      } else {
+        mc.repeat_each
+      });
       if let Some(narrow) = hooks.narrow {
         narrow(&projects[idx].name, &mut p);
       }
@@ -779,7 +784,7 @@ impl TestRunner {
       let overrides = if needed_by.is_empty() {
         self.overrides.clone()
       } else {
-        without_file_filters(&self.overrides)
+        without_selection(&self.overrides)
       };
       let runner = self.with_run_options(Arc::clone(&run.config), overrides);
       runner.select_tests(&mut narrowed, &run.name)?;
@@ -1309,12 +1314,19 @@ pub(super) fn dependents_of(projects: &[ProjectConfig], scheduled: &[usize]) -> 
     .collect()
 }
 
-/// `overrides` without the positional file and `file:line` filters, as a
-/// dependency project runs.
-pub(super) fn without_file_filters(overrides: &CliOverrides) -> CliOverrides {
+/// `overrides` without what picks tests, as a project others depend on runs:
+/// Playwright filters and shards the projects asked for only
+/// (`runner/loadUtils.ts`).
+pub(super) fn without_selection(overrides: &CliOverrides) -> CliOverrides {
   let mut overrides = overrides.clone();
   overrides.test_files.clear();
   overrides.locations.clear();
+  overrides.test_ids.clear();
+  overrides.grep = None;
+  overrides.grep_invert = None;
+  overrides.tag = None;
+  overrides.last_failed = false;
+  overrides.shard = None;
   overrides
 }
 

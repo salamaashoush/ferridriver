@@ -245,10 +245,6 @@ pub fn expand_context_options(block: &mut serde_json::Map<String, serde_json::Va
   }
 }
 
-#[expect(
-  clippy::struct_excessive_bools,
-  reason = "each bool is an independent key of Playwright's `use` options; enums would change the wire format"
-)]
 #[derive(Debug, Clone)]
 pub struct ContextConfig {
   /// A name from Playwright's device registry, pre-seeding every key a
@@ -256,8 +252,8 @@ pub struct ContextConfig {
   /// `use` key written beside it — in this layer or a higher one — wins
   /// over what the device would have set.
   pub device: Option<String>,
-  pub is_mobile: bool,
-  pub has_touch: bool,
+  pub is_mobile: Option<bool>,
+  pub has_touch: Option<bool>,
   /// `null` is not "unset": Playwright's `viewport: null` disables the
   /// fixed viewport, so absent and explicitly-null have to stay apart.
   /// Present here it wins over `[test.browser].viewport`, the spelling
@@ -299,11 +295,11 @@ pub struct ContextConfig {
   pub color_scheme: Option<ColorSchemeSetting>,
   pub locale: Option<String>,
   pub device_scale_factor: Option<f64>,
-  pub offline: bool,
-  pub java_script_enabled: bool,
-  pub bypass_csp: bool,
-  pub locate_only_visible: bool,
-  pub accept_downloads: bool,
+  pub offline: Option<bool>,
+  pub java_script_enabled: Option<bool>,
+  pub bypass_csp: Option<bool>,
+  pub locate_only_visible: Option<bool>,
+  pub accept_downloads: Option<bool>,
   pub user_agent: Option<String>,
   pub timezone_id: Option<String>,
   pub geolocation: Option<GeolocationConfig>,
@@ -311,7 +307,7 @@ pub struct ContextConfig {
   pub extra_http_headers: BTreeMap<String, String>,
   /// One set of credentials or a list, as Playwright's `httpCredentials`.
   pub http_credentials: Vec<HttpCredentialsConfig>,
-  pub ignore_https_errors: bool,
+  pub ignore_https_errors: Option<bool>,
   /// Custom root CA certificates (inline PEM strings or paths to PEM files) to
   /// trust. On Chromium launches, lowered to
   /// `--ignore-certificate-errors-spki-list=<spki,...>`; also trusted by
@@ -344,16 +340,14 @@ pub struct ContextConfig {
   pub extra: BTreeMap<String, serde_json::Value>,
 }
 
-#[expect(
-  clippy::struct_excessive_bools,
-  reason = "wire representation matching ContextConfig"
-)]
 #[derive(Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct ContextConfigSerde {
   device: Option<String>,
-  is_mobile: bool,
-  has_touch: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  is_mobile: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  has_touch: Option<bool>,
   #[serde(
     default,
     deserialize_with = "written_viewport_ext",
@@ -386,12 +380,17 @@ struct ContextConfigSerde {
   color_scheme: Option<ColorSchemeSetting>,
   locale: Option<String>,
   device_scale_factor: Option<f64>,
-  offline: bool,
-  java_script_enabled: bool,
-  bypass_csp: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  offline: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  java_script_enabled: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  bypass_csp: Option<bool>,
 
-  locate_only_visible: bool,
-  accept_downloads: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  locate_only_visible: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  accept_downloads: Option<bool>,
   user_agent: Option<String>,
   timezone_id: Option<String>,
   geolocation: Option<GeolocationConfig>,
@@ -401,7 +400,8 @@ struct ContextConfigSerde {
   extra_http_headers: BTreeMap<String, String>,
   #[serde(default, deserialize_with = "one_or_many_credentials")]
   http_credentials: Vec<HttpCredentialsConfig>,
-  ignore_https_errors: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  ignore_https_errors: Option<bool>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   ca_certs: Vec<String>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -811,8 +811,8 @@ impl Default for ContextConfig {
   fn default() -> Self {
     Self {
       device: None,
-      is_mobile: false,
-      has_touch: false,
+      is_mobile: None,
+      has_touch: None,
       viewport: None,
       viewport_maximized: false,
       screen: None,
@@ -832,18 +832,18 @@ impl Default for ContextConfig {
       color_scheme: None,
       locale: None,
       device_scale_factor: None,
-      offline: false,
-      java_script_enabled: true,
-      bypass_csp: false,
-      locate_only_visible: false,
-      accept_downloads: true,
+      offline: None,
+      java_script_enabled: None,
+      bypass_csp: None,
+      locate_only_visible: None,
+      accept_downloads: None,
       user_agent: None,
       timezone_id: None,
       geolocation: None,
       permissions: Vec::new(),
       extra_http_headers: BTreeMap::new(),
       http_credentials: Vec::new(),
-      ignore_https_errors: false,
+      ignore_https_errors: None,
       ca_certs: Vec::new(),
       client_certificates: Vec::new(),
       network_conditions: None,

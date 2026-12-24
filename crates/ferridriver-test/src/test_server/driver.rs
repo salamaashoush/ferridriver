@@ -327,6 +327,8 @@ impl Driver {
     // (`testRunner.ts::_innerRunTests`) because re-running is a click.
     config.retries = crate::config::Retries::default();
     config.repeat_each = 1;
+    config.command_line.retries = None;
+    config.command_line.repeat_each = None;
 
     apply_run_options(&mut config, &mut overrides, request)?;
 

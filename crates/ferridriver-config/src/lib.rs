@@ -1104,7 +1104,7 @@ test:
     root.test.timeout = 60_000;
     root.test.test_match = vec!["custom/**/*.spec.ts".into()];
     root.test.browser.headless = true;
-    root.test.browser.use_options.is_mobile = true;
+    root.test.browser.use_options.is_mobile = Some(true);
     root.test.browser.use_options.locale = Some("en-GB".into());
 
     let json = serde_json::to_value(&root).expect("serialize populated");
@@ -1117,7 +1117,7 @@ test:
     assert_eq!(parsed.mcp.browser.headless, Some(true));
     assert_eq!(parsed.test.workers, Some(4));
     assert!(parsed.test.browser.headless);
-    assert!(parsed.test.browser.use_options.is_mobile);
+    assert_eq!(parsed.test.browser.use_options.is_mobile, Some(true));
   }
 
   #[test]

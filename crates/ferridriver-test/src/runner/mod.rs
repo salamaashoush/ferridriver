@@ -201,6 +201,9 @@ pub struct TestRunner {
   /// Programmatically seeded `FixtureScope::Global` fixture values (e.g.
   /// registered via [`crate::app::Harness::fixture`]).
   seeded_global_fixtures: Arc<FxHashMap<String, Arc<dyn std::any::Any + Send + Sync>>>,
+  /// Where the run this one is a project of keeps its own files; its
+  /// config's `outputDir` is the project's.
+  run_output_dir: Option<std::path::PathBuf>,
   /// The harness's app servers, until the run starts them.
   app_servers: Arc<std::sync::Mutex<Vec<crate::app::StartServer>>>,
   /// Listing output format (`--list --format pretty|terse|json`).
@@ -303,7 +306,7 @@ impl RunStop {
 
   /// Whether a stop was asked for — the difference between a run that
   /// finished and one that was cut short.
-  fn is_requested(&self) -> bool {
+  pub(crate) fn is_requested(&self) -> bool {
     *self.0.borrow() != StopLevel::Running
   }
 
@@ -361,6 +364,7 @@ impl TestRunner {
       project_roster: None,
       timings: None,
       seeded_global_fixtures: Arc::new(FxHashMap::default()),
+      run_output_dir: None,
       app_servers: Arc::default(),
       list_format,
       ignored_mode: IgnoredMode::Normal,
@@ -596,6 +600,7 @@ impl TestRunner {
       project_roster: None,
       timings: self.timings.clone(),
       seeded_global_fixtures: Arc::clone(&self.seeded_global_fixtures),
+      run_output_dir: self.run_output_dir.clone(),
       app_servers: Arc::clone(&self.app_servers),
       list_format: self.list_format,
       ignored_mode: self.ignored_mode,
@@ -746,7 +751,7 @@ impl TestRunner {
 
       // ── Single-project path ──
       let mut plan = plan;
-      plan.expand_repetitions(self.config.repeat_each);
+      plan.expand_repetitions(self.config.repetitions());
       match self.preprocess_corpus(&plan).await {
         Ok(edits) => {
           let project = self.config.name.clone().unwrap_or_default();
@@ -936,12 +941,12 @@ impl TestRunner {
     self.apply_non_shard_filters(plan, project);
     crate::discovery::filter_by_only(plan);
     if self.overrides.last_failed {
-      let rerun_path = self.config.output_dir.join("@rerun.txt");
-      crate::discovery::filter_by_rerun(plan, &rerun_path);
+      let recorded_in = self.run_output_dir.as_ref().unwrap_or(&self.config.output_dir);
+      crate::discovery::filter_by_rerun(plan, &recorded_in.join("@rerun.txt"));
     }
     let matched_before_shard = plan.total_tests;
     self.apply_shard_filter(plan, project)?;
-    plan.expand_repetitions(self.config.repeat_each);
+    plan.expand_repetitions(self.config.repetitions());
     Ok(matched_before_shard)
   }
 
@@ -1495,10 +1500,11 @@ impl TestRunner {
       // and goes first, in plan order.
       // Tests that need the same kind of worker stay together, since each
       // change of kind starts another.
+      // Scenarios put in a random order stay in it.
+      let as_planned = self.config.order.starts_with("random");
       groups.sort_by_cached_key(|group| {
-        let (known, longest) = timings
-          .estimate(group, &project)
-          .map_or((false, std::cmp::Reverse(0)), |ms| (true, std::cmp::Reverse(ms)));
+        let estimate = timings.estimate(group, &project).filter(|_| !as_planned);
+        let (known, longest) = estimate.map_or((false, std::cmp::Reverse(0)), |ms| (true, std::cmp::Reverse(ms)));
         (
           group.worker_options().map(|options| options.to_string()),
           known,
@@ -1618,7 +1624,7 @@ impl TestRunner {
           // A worker that died took nothing but its own tests with it;
           // others run what it left, as long as that gets less.
           let left = dispatcher.queue().len();
-          if left == 0 || left >= left_behind || dispatcher.is_stopped() {
+          if left == 0 || left >= left_behind || dispatcher.is_stopped() || self.run_stop.is_requested() {
             break;
           }
           left_behind = left;
@@ -1683,7 +1689,7 @@ impl TestRunner {
           retry(next);
         }
       }
-      if !dispatcher.is_stopped() {
+      if !dispatcher.is_stopped() && !self.run_stop.is_requested() {
         enlist(worker_handles);
       }
     }

@@ -776,6 +776,7 @@ pub fn resolve_config_from(mut config: TestConfig, overrides: &CliOverrides) -> 
   apply_browser_overrides(&mut config, overrides);
   apply_run_overrides(&mut config, overrides)?;
   apply_late_env(&mut config);
+  config.apply_command_line();
 
   config.workers = Some(config.worker_count());
 
@@ -867,10 +868,21 @@ fn apply_reporter_overrides(config: &mut TestConfig, overrides: &CliOverrides) {
 
 /// Flags that choose and configure the browser.
 fn apply_browser_overrides(config: &mut TestConfig, overrides: &CliOverrides) {
+  let mut used = ferridriver_config::test::ContextConfig {
+    headless: overrides.headless_override,
+    base_url: overrides.base_url.clone(),
+    is_mobile: overrides.is_mobile,
+    has_touch: overrides.has_touch,
+    color_scheme: overrides.color_scheme.clone().map(ColorSchemeSetting::Scheme),
+    locale: overrides.locale.clone(),
+    offline: overrides.offline,
+    bypass_csp: overrides.bypass_csp,
+    storage_state: overrides.storage_state.clone().map(StorageStateSetting::Path),
+    ..Default::default()
+  };
   if let Some(headless) = overrides.headless_override {
     config.browser.headless = headless;
     config.browser.headless_override = Some(headless);
-    config.browser.use_options.headless = Some(headless);
   }
   if let Some(ref b) = overrides.browser {
     config.browser.browser.clone_from(b);
@@ -919,26 +931,9 @@ fn apply_browser_overrides(config: &mut TestConfig, overrides: &CliOverrides) {
     if let Some(height) = overrides.viewport_height {
       viewport.height = height;
     }
-    config.browser.viewport = Some(ferridriver_config::browser::ViewportOverride::Size(viewport));
+    used.viewport = Some(ferridriver_config::browser::ViewportOverride::Size(viewport));
   }
-  if let Some(m) = overrides.is_mobile {
-    config.browser.use_options.is_mobile = m;
-  }
-  if let Some(t) = overrides.has_touch {
-    config.browser.use_options.has_touch = t;
-  }
-  if let Some(ref cs) = overrides.color_scheme {
-    config.browser.use_options.color_scheme = Some(ColorSchemeSetting::Scheme(cs.clone()));
-  }
-  if let Some(ref l) = overrides.locale {
-    config.browser.use_options.locale = Some(l.clone());
-  }
-  if let Some(o) = overrides.offline {
-    config.browser.use_options.offline = o;
-  }
-  if let Some(b) = overrides.bypass_csp {
-    config.browser.use_options.bypass_csp = b;
-  }
+  config.command_line.use_options = used;
 }
 
 /// Flags that shape the run itself.
@@ -947,27 +942,23 @@ fn apply_run_overrides(config: &mut TestConfig, overrides: &CliOverrides) -> fer
   if let Some(w) = overrides.workers {
     config.workers = Some(w);
   }
-  if let Some(t) = overrides.timeout {
-    config.timeout = t;
-  }
-  if let Some(r) = overrides.retries {
-    config.retries = Retries::Count(r);
-  }
-  if let Some(dir) = &overrides.output_dir {
-    config.output_dir = PathBuf::from(dir);
-  }
+  *config.command_line = ferridriver_config::test::CommandLine {
+    timeout: overrides.timeout,
+    retries: overrides.retries.map(Retries::Count),
+    output_dir: overrides.output_dir.as_ref().map(PathBuf::from),
+    fully_parallel: overrides.fully_parallel,
+    repeat_each: overrides.repeat_each,
+    step_timeout: overrides.bdd_step_timeout,
+    trace: overrides.trace.as_deref().map(TraceMode::parse_label),
+    video: overrides.video.as_deref().map(VideoMode::parse_label),
+    use_options: std::mem::take(&mut config.command_line.use_options),
+  };
   config.quiet |= overrides.quiet;
   if let Some(ref patterns) = overrides.test_match {
     config.test_match.clone_from(patterns);
   }
   if overrides.forbid_only {
     config.forbid_only = true;
-  }
-  if let Some(video) = &overrides.video {
-    config.video.mode = VideoMode::parse_label(video);
-  }
-  if let Some(trace) = &overrides.trace {
-    config.trace = TraceMode::parse_label(trace);
   }
   if let Some(ref ss) = overrides.storage_state {
     config.storage_state = Some(ss.clone());
@@ -980,9 +971,6 @@ fn apply_run_overrides(config: &mut TestConfig, overrides: &CliOverrides) -> fer
   }
   if let Some(n) = overrides.max_failures {
     config.max_failures = n;
-  }
-  if let Some(n) = overrides.repeat_each {
-    config.repeat_each = n;
   }
   if overrides.fail_fast {
     config.fail_fast = true;
@@ -1001,9 +989,6 @@ fn apply_run_overrides(config: &mut TestConfig, overrides: &CliOverrides) -> fer
   }
   if let Some(ref n) = overrides.name {
     config.name = Some(n.clone());
-  }
-  if let Some(p) = overrides.fully_parallel {
-    config.fully_parallel = p;
   }
   if overrides.fail_on_flaky_tests {
     config.fail_on_flaky_tests = true;
@@ -1030,10 +1015,10 @@ fn apply_late_env(config: &mut TestConfig) {
     config.global_timeout = v;
   }
   if let Ok(v) = std::env::var("FERRIDRIVER_VIDEO") {
-    config.video.mode = VideoMode::parse_label(&v);
+    config.command_line.video = Some(VideoMode::parse_label(&v));
   }
   if let Ok(t) = std::env::var("FERRIDRIVER_TRACE") {
-    config.trace = TraceMode::parse_label(&t);
+    config.command_line.trace = Some(TraceMode::parse_label(&t));
   }
 }
 
@@ -1057,6 +1042,64 @@ fn json_merge(base: &mut serde_json::Value, overlay: &serde_json::Value) {
 #[cfg(test)]
 mod tests {
   use super::{CliOverrides, TestConfig, resolve_config_from};
+
+  #[test]
+  fn a_flag_goes_over_every_project() {
+    let mut config: TestConfig = serde_json::from_value(serde_json::json!({
+      "projects": [{
+        "name": "own",
+        "retries": 3,
+        "timeout": 1000,
+        "outputDir": "own",
+        "fullyParallel": true,
+        "use": {
+          "baseURL": "http://project.example.com",
+          "headless": false,
+          "trace": { "mode": "off", "screenshots": false },
+          "video": "off",
+          "locale": "de-DE",
+          "hasTouch": true,
+        },
+      }],
+    }))
+    .expect("config");
+    config.timeout = 2000;
+    let resolved = |overrides: &CliOverrides| {
+      let config = resolve_config_from(config.clone(), overrides).expect("resolve");
+      config.merge_project(&config.projects[0])
+    };
+
+    let own = resolved(&CliOverrides::default());
+    assert_eq!((own.timeout, own.retries.most(), own.fully_parallel), (1000, 3, true));
+    assert_eq!(own.output_dir, std::path::Path::new("own"));
+    assert_eq!(own.base_url.as_deref(), Some("http://project.example.com"));
+
+    let flagged = resolved(&CliOverrides {
+      timeout: Some(3000),
+      retries: Some(0),
+      output_dir: Some("flag".into()),
+      fully_parallel: Some(false),
+      base_url: Some("http://flag.example.com".into()),
+      headless_override: Some(true),
+      trace: Some("on".into()),
+      video: Some("on".into()),
+      has_touch: Some(false),
+      ..CliOverrides::default()
+    });
+    assert_eq!(
+      (flagged.timeout, flagged.retries.most(), flagged.fully_parallel),
+      (3000, 0, false)
+    );
+    assert_eq!(flagged.output_dir, std::path::Path::new("flag"));
+    assert_eq!(flagged.base_url.as_deref(), Some("http://flag.example.com"));
+    assert!(flagged.browser.headless);
+    assert_eq!(flagged.trace, super::TraceMode::On);
+    assert_eq!(flagged.video.mode, super::VideoMode::On);
+    let used = &flagged.browser.use_options;
+    assert_eq!((used.has_touch, used.locale.as_deref()), (Some(false), Some("de-DE")));
+    let trace = used.trace.as_ref().expect("trace");
+    assert_eq!(trace.screenshots, Some(false), "a mode leaves what is recorded alone");
+  }
 
   #[test]
   fn module_alias_flags_merge_over_config() {

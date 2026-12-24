@@ -110,7 +110,7 @@ pub(super) fn build_launch_plan(browser_config: &crate::config::BrowserConfig) -
   // `use.proxy` is a per-context option, as Playwright's `proxy` fixture
   // is (`build_context_options`), not a launch flag.
   // Ignore HTTPS errors launch arg.
-  if browser_config.use_options.ignore_https_errors {
+  if browser_config.use_options.ignore_https_errors == Some(true) {
     args.push("--ignore-certificate-errors".to_string());
   }
   if !browser_config.use_options.ca_certs.is_empty() && kind == ferridriver::options::BrowserKind::Chromium {

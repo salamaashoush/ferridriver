@@ -780,12 +780,12 @@ fn holds(condition: &str, browser: &crate::config::BrowserConfig) -> Option<bool
     "headless" => browser.headless,
 
     // Context options (Playwright's use block fixtures).
-    "mobile" => browser.use_options.is_mobile,
-    "touch" => browser.use_options.has_touch,
+    "mobile" => browser.use_options.is_mobile == Some(true),
+    "touch" => browser.use_options.has_touch == Some(true),
     "dark" => browser.use_options.color_scheme_fixture() == Some("dark"),
     "light" => browser.use_options.color_scheme_fixture() == Some("light"),
-    "offline" => browser.use_options.offline,
-    "bypass-csp" => browser.use_options.bypass_csp,
+    "offline" => browser.use_options.offline == Some(true),
+    "bypass-csp" => browser.use_options.bypass_csp == Some(true),
 
     // Environment.
     "ci" => std::env::var("CI").is_ok(),

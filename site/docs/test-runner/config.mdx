@@ -200,7 +200,7 @@ export const test = base.extend<{ profile: string }>({
 });
 ```
 
-**Option precedence (highest to lowest):** `test.use(...)` inside a spec (which also accepts `device`) → project `use` → top-level `[test.use]` → the fixture's default value. Each layer merges key by key.
+**Option precedence (highest to lowest):** `test.use(...)` inside a spec (which also accepts `device`) → command-line flag → project `use` → top-level `[test.use]` → the fixture's default value. Each layer merges key by key.
 
 :::warning Non-option fixture keys
 Setting a key in `use` that names a non-option fixture (including `page`, `context`, `request`, or `browser`) fails the run. A key that matches no known option or fixture is reported as `use.unknownKey` and ignored.

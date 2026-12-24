@@ -411,11 +411,13 @@ pub fn full_config(config: &TestConfig) -> serde_json::Value {
 #[must_use]
 pub fn full_project(config: &TestConfig, project: Option<&ProjectConfig>) -> serde_json::Value {
   let root_dir = root_dir(config);
+  let merged = project.map(|project| config.merge_project(project));
+  let config = merged.as_ref().unwrap_or(config);
   let (mut value, workers) = match project {
     None => (
       serde_json::json!({
         "outputDir": config.output_dir,
-        "repeatEach": config.repeat_each,
+        "repeatEach": config.repetitions(),
         "retries": config.retries.most(),
         "metadata": config.metadata,
         "id": config.name.clone().unwrap_or_default(),
@@ -430,16 +432,16 @@ pub fn full_project(config: &TestConfig, project: Option<&ProjectConfig>) -> ser
     ),
     Some(project) => (
       serde_json::json!({
-        "outputDir": project.output_dir.clone().unwrap_or_else(|| config.output_dir.display().to_string()),
-        "repeatEach": project.repeat_each.unwrap_or(config.repeat_each),
-        "retries": project.retries.as_ref().unwrap_or(&config.retries).most(),
+        "outputDir": config.output_dir,
+        "repeatEach": config.repetitions(),
+        "retries": config.retries.most(),
         "metadata": serde_json::json!({ "project": project.name }),
         "id": project.name,
         "name": project.name,
         "testDir": project.test_dir.clone().unwrap_or_else(|| root_dir.clone()),
         "testIgnore": project.test_ignore.clone().unwrap_or_else(|| config.test_ignore.clone()),
         "testMatch": project.test_match.clone().unwrap_or_else(|| config.test_match.clone()),
-        "timeout": project.timeout.unwrap_or(config.timeout),
+        "timeout": config.timeout,
         "webServer": project.web_server,
       }),
       project.workers,
@@ -449,11 +451,7 @@ pub fn full_project(config: &TestConfig, project: Option<&ProjectConfig>) -> ser
     if let Some(workers) = workers {
       map.insert("workers".into(), serde_json::json!(workers));
     }
-    let used = match project {
-      None => used_options(config),
-      Some(project) => used_options(&config.merge_project(project)),
-    };
-    map.insert("use".into(), used);
+    map.insert("use".into(), used_options(config));
   }
   value
 }
