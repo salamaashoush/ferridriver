@@ -39,8 +39,10 @@ test-node *args:
 test-types:
   cargo gate test --only types
 
-test-fast *args:
-  cargo gate test {{args}}
+# The checks that what differs from REF (HEAD by default) can break, for use
+# between edits. A commit needs `just test`.
+test-fast *ref:
+  cargo gate test --changed {{ref}}
 
 test-integration *args:
   cargo build --locked --workspace --bins --lib

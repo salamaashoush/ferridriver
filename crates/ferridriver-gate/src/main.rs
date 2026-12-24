@@ -1,3 +1,4 @@
+mod changed;
 mod process;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -590,7 +591,8 @@ async fn main() -> Result<()> {
   let mut mode = "ready".to_string();
   let mut selected = Vec::new();
   let mut projects = Vec::new();
-  let mut args = std::env::args().skip(1);
+  let mut since = None;
+  let mut args = std::env::args().skip(1).peekable();
   while let Some(arg) = args.next() {
     match arg.as_str() {
       "ready" | "test" => mode = arg,
@@ -598,10 +600,24 @@ async fn main() -> Result<()> {
       "--jobs" | "-j" => parallel = positive(&args.next().context("--jobs needs a value")?)?,
       "--only" => selected.push(args.next().context("--only needs a check name")?),
       "--project" => projects.push(args.next().context("--project needs a project name")?),
+      "--changed" => {
+        let named = args.next_if(|value| !value.starts_with('-'));
+        since = Some(named.unwrap_or_else(|| "HEAD".into()));
+      },
       _ => bail!(
-        "unknown argument {arg}; usage: cargo gate [ready|test] [--workers N] [--jobs N] [--only NAME] [--project NAME]"
+        "unknown argument {arg}; usage: cargo gate [ready|test] [--workers N] [--jobs N] [--only NAME] [--project NAME] \
+         [--changed [REF]]"
       ),
     }
+  }
+  let selection = match since {
+    Some(since) if selected.is_empty() && projects.is_empty() => select_changed(&root, &since)?,
+    Some(_) => bail!("--changed chooses the checks and projects itself; leave out --only and --project"),
+    None => None,
+  };
+  if let Some(selection) = &selection {
+    selected = selection.checks.iter().cloned().collect();
+    projects = selection.projects.iter().cloned().collect();
   }
   let exclusive = selected
     .iter()
@@ -620,8 +636,99 @@ async fn main() -> Result<()> {
     has_rust_build: selected.is_empty() || selected.iter().any(|name| name == "rust-build"),
     projects: &projects,
   };
-  let jobs = select_jobs(jobs(&root, &plan)?, &selected)?;
-  run_gate(&root, workers, parallel, jobs).await
+  let all = jobs(&root, &plan)?;
+  let jobs = match &selection {
+    Some(selection) => changed_jobs(all, selection, &mut selected, workers)?,
+    None => select_jobs(all, &selected)?,
+  };
+  if jobs.is_empty() {
+    eprintln!("Nothing that changed is checked by the gate.");
+    return Ok(());
+  }
+  let packages = selection.as_ref().map(|selection| &selection.packages);
+  run_gate(&root, workers, parallel, packages, jobs).await
+}
+
+/// What the files that differ from `since` can break, or `None` for the
+/// whole gate.
+fn select_changed(root: &Path, since: &str) -> Result<Option<changed::Selection>> {
+  let files = changed::files(root, since)?;
+  let selection = changed::select(&files, &changed::dependents(root)?);
+  match &selection {
+    Some(selection) => eprintln!(
+      "{} files differ from {since}; checking {}. The whole gate is what a commit needs.",
+      files.len(),
+      if selection.packages.is_empty() {
+        "the suites they are in".to_owned()
+      } else {
+        format!("{} packages and the suites they are in", selection.packages.len())
+      }
+    ),
+    None => eprintln!("A file that differs from {since} can break anything; running the whole gate."),
+  }
+  Ok(selection)
+}
+
+/// The jobs of `selection`, with the specs that changed run as jobs of their
+/// own.
+fn changed_jobs(
+  mut jobs: Vec<Job>,
+  selection: &changed::Selection,
+  selected: &mut Vec<String>,
+  workers: usize,
+) -> Result<Vec<Job>> {
+  if !selection.e2e.is_empty() {
+    let left: Vec<String> = GATED_PROJECTS
+      .iter()
+      .filter(|project| !selection.projects.contains(**project))
+      .map(ToString::to_string)
+      .collect();
+    if !left.is_empty() {
+      let mut specs = e2e_job(workers, &left);
+      specs.name = "e2e-specs".into();
+      specs.command.extend(selection.e2e.iter().cloned());
+      selected.push(specs.name.clone());
+      jobs.push(specs);
+    }
+  }
+  if !selection.napi.is_empty() && !selection.checks.contains("napi") {
+    let mut specs = Job::new(
+      "napi/changed",
+      &["bun", "test", "--timeout", "30000"],
+      &["napi-build", "types"],
+    );
+    specs
+      .command
+      .extend(selection.napi.iter().map(|name| format!("test/{name}")));
+    specs.cwd = "crates/ferridriver-node".into();
+    specs.browsers = workers.min(2);
+    selected.push(specs.name.clone());
+    jobs.push(specs);
+  }
+  if selected.is_empty() {
+    return Ok(Vec::new());
+  }
+  let mut jobs = select_jobs(jobs, selected)?;
+  if !selection.integration.contains(changed::INTEGRATION_SUITE) {
+    let (cargo, rest): (Vec<_>, Vec<_>) = selection
+      .integration
+      .iter()
+      .cloned()
+      .partition(|file| file.contains(RUNS_CARGO));
+    jobs.retain(|job| match job.name.as_str() {
+      "integration" => !rest.is_empty(),
+      "integration-cargo" => !cargo.is_empty(),
+      _ => true,
+    });
+    for job in &mut jobs {
+      match job.name.as_str() {
+        "integration" => job.command.extend(rest.iter().cloned()),
+        "integration-cargo" => job.command.extend(cargo.iter().cloned()),
+        _ => {},
+      }
+    }
+  }
+  Ok(jobs)
 }
 
 fn log_paths(root: &Path) -> Result<(PathBuf, PathBuf)> {
@@ -653,7 +760,13 @@ fn sort_jobs(pending: &mut [Job], timings: &BTreeMap<String, f64>) {
   });
 }
 
-async fn run_gate(root: &Path, workers: usize, parallel: usize, mut pending: Vec<Job>) -> Result<()> {
+async fn run_gate(
+  root: &Path,
+  workers: usize,
+  parallel: usize,
+  packages: Option<&BTreeSet<String>>,
+  mut pending: Vec<Job>,
+) -> Result<()> {
   let (logs, timings_path) = log_paths(root)?;
   let mut timings: BTreeMap<String, f64> = std::fs::read(&timings_path)
     .ok()
@@ -691,7 +804,7 @@ async fn run_gate(root: &Path, workers: usize, parallel: usize, mut pending: Vec
         continue;
       }
       let mut job = pending.remove(index);
-      if matches!(job.name.as_str(), "e2e" | "bdd") && fixture_server.is_none() {
+      if matches!(job.name.as_str(), "e2e" | "e2e-specs" | "bdd") && fixture_server.is_none() {
         fixture_server = Some(process::FixtureServer::start(root, &logs).await?);
       }
       job.env.insert(
@@ -735,12 +848,23 @@ async fn run_gate(root: &Path, workers: usize, parallel: usize, mut pending: Vec
     if job.cargo {
       cargo_busy = false;
     }
-    record_result(job, result, root, workers, &mut pending, &mut completed, &mut timings)?;
+    let built = record_result(&job, result, &mut completed, &mut timings);
+    if let Some(log) = built {
+      let mut tests = rust_jobs(&log, root, workers)?;
+      if let Some(packages) = packages {
+        tests.retain(|job| packages.contains(&job.cwd.to_string_lossy().replace('\\', "/")));
+      }
+      pending.extend(tests);
+    }
   }
   if let Some(server) = &mut fixture_server {
     server.stop().await;
   }
   std::fs::write(&timings_path, serde_json::to_vec_pretty(&timings)?)?;
+  verdict(&completed, started, &logs)
+}
+
+fn verdict(completed: &BTreeMap<String, bool>, started: Instant, logs: &Path) -> Result<()> {
   let failures = completed.values().filter(|&&passed| !passed).count();
   eprintln!(
     "{} checks, {failures} failed or blocked, {:.2}s total",
@@ -771,40 +895,36 @@ fn block_failed_jobs(pending: &mut Vec<Job>, completed: &mut BTreeMap<String, bo
   }
 }
 
+/// Report how `job` went. Returns the log of the build that lists the Rust
+/// test executables, once it has passed.
 fn record_result(
-  job: Job,
+  job: &Job,
   result: Result<process::Finished>,
-  root: &Path,
-  workers: usize,
-  pending: &mut Vec<Job>,
   completed: &mut BTreeMap<String, bool>,
   timings: &mut BTreeMap<String, f64>,
-) -> Result<()> {
-  match result {
-    Ok(result) => {
-      eprintln!(
-        "{} {} ({:.2}s) {}",
-        if result.passed { "PASS" } else { "FAIL" },
-        result.name,
-        result.elapsed,
-        result.log.display()
-      );
-      if result.passed {
-        timings.insert(result.name.clone(), result.elapsed);
-        if result.name == "rust-build" {
-          pending.extend(rust_jobs(&result.log, root, workers)?);
-        }
-      } else {
-        let text = std::fs::read_to_string(&result.log).unwrap_or_default();
-        let lines: Vec<_> = text.lines().collect();
-        eprintln!("{}", lines[lines.len().saturating_sub(30)..].join("\n"));
-      }
-      completed.insert(result.name, result.passed);
-    },
+) -> Option<PathBuf> {
+  let result = match result {
+    Ok(result) => result,
     Err(error) => {
       eprintln!("FAIL {}: {error:#}", job.name);
-      completed.insert(job.name, false);
+      completed.insert(job.name.clone(), false);
+      return None;
     },
+  };
+  eprintln!(
+    "{} {} ({:.2}s) {}",
+    if result.passed { "PASS" } else { "FAIL" },
+    result.name,
+    result.elapsed,
+    result.log.display()
+  );
+  if result.passed {
+    timings.insert(result.name.clone(), result.elapsed);
+  } else {
+    let text = std::fs::read_to_string(&result.log).unwrap_or_default();
+    let lines: Vec<_> = text.lines().collect();
+    eprintln!("{}", lines[lines.len().saturating_sub(30)..].join("\n"));
   }
-  Ok(())
+  completed.insert(result.name.clone(), result.passed);
+  (result.passed && result.name == "rust-build").then_some(result.log)
 }
