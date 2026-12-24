@@ -755,12 +755,15 @@ const waits = new Map<number, () => void>();
  * Playwright's `waitForFunctionExpression` loop (`server/frames.ts`): call
  * `source` every animation frame, or every `polling` milliseconds, until it
  * answers with something truthy, and resolve with that very answer. The host
- * ends a wait it gave up on with `stopWaiting(id)`.
+ * ends a wait it gave up on with `stopWaiting(id)`. With `again`, call it once
+ * and answer with that text when it is not truthy yet, for a host whose other
+ * commands would have to wait for this one.
  */
 function pollFunction(
   id: number,
   polling: number | null,
   isFunction: boolean | null,
+  again: string | null,
   source: any,
   arg: unknown,
 ): Promise<unknown> {
@@ -774,12 +777,12 @@ function pollFunction(
       try {
         let answer = source(arg);
         if (isFunction === null && typeof answer === 'function') answer = answer(arg);
-        if (!answer) {
+        if (!answer && again === null) {
           if (polling === null) builtins.requestAnimationFrame(next);
           else builtins.setTimeout(next, polling);
           return;
         }
-        resolve(answer);
+        resolve(answer || again);
       } catch (error) {
         reject(error);
       }

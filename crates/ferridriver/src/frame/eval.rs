@@ -217,7 +217,15 @@ impl Frame {
     let main = self.is_main_frame();
     let mut poll = PageWait::new(self, main);
     let id = poll.id;
-    let poll_js = format!("arg => window.__fd.pollFunction({id}, {interval}, {is_function}, {source}, arg)");
+    // Classic runs one command of a session at a time: a wait that stayed in
+    // the page would hold back what it waits for.
+    let one_at_a_time = self.page.inner.kind() == crate::backend::BackendKind::WebDriver;
+    let again = if one_at_a_time {
+      format!("'{POLL_AGAIN}'")
+    } else {
+      "null".to_string()
+    };
+    let poll_js = format!("arg => window.__fd.pollFunction({id}, {interval}, {is_function}, {again}, {source}, arg)");
     let waited = crate::operation_budget::scoped(timeout, || format!("waiting for function: {fn_source}"), async {
       let mut events = self.page.events().subscribe();
       loop {
@@ -233,7 +241,9 @@ impl Frame {
           Err(crate::error::FerriError::TargetClosed { .. }) if !main && !self.page.is_closed() => None,
           settled => settled?,
         };
-        if let Some(answer) = settled {
+        if let Some(answer) = settled
+          && !(one_at_a_time && is_poll_again(&answer))
+        {
           return Ok(answer);
         }
         if let Ok(left) = tokio::time::timeout(pause, self.document_left(main, &mut events)).await {
@@ -531,6 +541,13 @@ impl Frame {
       .as_element()
       .ok_or_else(|| crate::error::FerriError::evaluation("the added tag did not come back as an element"))
   }
+}
+
+/// What the page answers when a function called once was not truthy yet.
+const POLL_AGAIN: &str = "ferridriver:poll-again";
+
+fn is_poll_again(answer: &crate::js_handle::JSHandle) -> bool {
+  matches!(answer.value(), Some(crate::protocol::SerializedValue::Str(text)) if text == POLL_AGAIN)
 }
 
 /// Names a wait to the page it runs in.
