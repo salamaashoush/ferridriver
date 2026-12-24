@@ -40,8 +40,8 @@ fn seeded_users() -> Fixture<Vec<String>> {
 #[ferritest]
 async fn lists_seeded_users(
   page: &Page,
-  seeded_users: &Vec<String>,
-  default_labels: &Vec<String>,
+  seeded_users: &[String],
+  default_labels: &[String],
 ) -> ferridriver_test::Result<()> {
   page
     .goto("data:text/html,<ul><li>alice</li><li>bob</li></ul><h1>Users</h1>")

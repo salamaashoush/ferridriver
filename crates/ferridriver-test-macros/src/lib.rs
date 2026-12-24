@@ -542,7 +542,10 @@ enum ParamBinding {
   Context,
   /// `page: Arc<Page>` or `page: &Page` — resolves the fixture by name.
   Fixture {
+    /// The type the fixture's value has.
     inner: Box<Type>,
+    /// The type the parameter declares behind `&` or `Arc`.
+    declared: Box<Type>,
     name: String,
     mode: FixturePassMode,
   },
@@ -612,6 +615,20 @@ fn is_unsized_data_ref_target(ty: &Type) -> bool {
     Type::Slice(_) => true,
     Type::Path(tp) => tp.path.is_ident("str"),
     _ => false,
+  }
+}
+
+/// The type of the fixture behind a `&target` parameter: a function takes
+/// `&[T]` and `&str`, and a fixture returns the `Vec<T>` and `String` they
+/// borrow from.
+fn owned_fixture_type(target: &Type) -> Type {
+  match target {
+    Type::Slice(slice) => {
+      let element = &slice.elem;
+      parse_quote!(::std::vec::Vec<#element>)
+    },
+    Type::Path(path) if path.path.is_ident("str") => parse_quote!(::std::string::String),
+    other => other.clone(),
   }
 }
 
@@ -691,6 +708,7 @@ fn classify_param(arg: &mut FnArg, allow_data: bool) -> syn::Result<BoundParam> 
           };
           let name = resolve_fixture_name(from_override, pt.pat.as_ref(), &inner, pat_span)?;
           ParamBinding::Fixture {
+            declared: Box::new(inner.clone()),
             inner: Box::new(inner),
             name,
             mode: FixturePassMode::Arc,
@@ -716,10 +734,11 @@ fn classify_param(arg: &mut FnArg, allow_data: bool) -> syn::Result<BoundParam> 
           "fixture parameters cannot be mutable references (`&mut T`); fixtures are shared — use `&T` or `Arc<T>`",
         ));
       } else {
-        let inner = tr.elem.as_ref().clone();
+        let inner = owned_fixture_type(&tr.elem);
         let name = resolve_fixture_name(from_override, pt.pat.as_ref(), &inner, pat_span)?;
         ParamBinding::Fixture {
           inner: Box::new(inner),
+          declared: tr.elem.clone(),
           name,
           mode: FixturePassMode::Ref,
         }
@@ -768,6 +787,7 @@ fn fixture_binding_stmts(params: &[BoundParam]) -> (Vec<proc_macro2::TokenStream
         inner,
         name,
         mode: FixturePassMode::Arc,
+        ..
       } => {
         names.push(name.clone());
         stmts.push(quote! {
@@ -776,6 +796,7 @@ fn fixture_binding_stmts(params: &[BoundParam]) -> (Vec<proc_macro2::TokenStream
       },
       ParamBinding::Fixture {
         inner,
+        declared,
         name,
         mode: FixturePassMode::Ref,
       } => {
@@ -793,7 +814,7 @@ fn fixture_binding_stmts(params: &[BoundParam]) -> (Vec<proc_macro2::TokenStream
         } else {
           stmts.push(quote! {
             let #arc_ident: ::std::sync::Arc<#inner> = __ferri_ctx.get::<#inner>(#name).await?;
-            let #pat: &#inner = ::std::ops::Deref::deref(&#arc_ident);
+            let #pat: &#declared = ::std::ops::Deref::deref(&#arc_ident);
           });
         }
       },
@@ -831,8 +852,9 @@ fn body_eval_tokens(output: &syn::ReturnType, block: &syn::Block) -> proc_macro2
 /// - `page: &Page` / `page: Arc<Page>`, `context: &BrowserContext`,
 ///   `browser: &Browser`, `request: &HttpClient`, `test_info: &TestInfo` —
 ///   built-in fixtures, resolved by parameter name (or `#[from("name")]`).
-/// - `seeded_users: &Vec<User>` / `Arc<Vec<User>>` — a custom `#[fixture]`,
-///   resolved by parameter name (or `#[from("name")]`).
+/// - `seeded_users: &[User]` / `&Vec<User>` / `Arc<Vec<User>>` — a custom
+///   `#[fixture]`, resolved by parameter name (or `#[from("name")]`). `&[T]`
+///   borrows from a `Vec<T>` fixture and `&str` from a `String` one.
 ///
 /// Supports both implicit `?` bodies (no return type) and explicit return types
 /// implementing `IntoTestResult` (`()`, `ferridriver_test::Result<()>`,
@@ -841,7 +863,7 @@ fn body_eval_tokens(output: &syn::ReturnType, block: &syn::Block) -> proc_macro2
 ///
 /// ```ignore
 /// #[ferritest]
-/// async fn shows_dashboard(page: &Page, seeded_users: &Vec<User>) {
+/// async fn shows_dashboard(page: &Page, seeded_users: &[User]) {
 ///     page.goto("/dashboard").await?;
 ///     expect(&page.locator("h1")).to_have_text(&seeded_users[0].name).await?;
 /// }
@@ -1363,6 +1385,7 @@ fn fixture_setup_bindings(
         inner,
         name,
         mode: FixturePassMode::Arc,
+        ..
       } => {
         dependency_names.push(name.clone());
         setup_stmts.push(quote! {
@@ -1375,6 +1398,7 @@ fn fixture_setup_bindings(
       },
       ParamBinding::Fixture {
         inner,
+        declared,
         name,
         mode: FixturePassMode::Ref,
       } => {
@@ -1386,7 +1410,7 @@ fn fixture_setup_bindings(
               "fixture '{}' dependency '{}' failed: {}", #fn_name_str, #name, __e
             ))
           })?;
-          let #arg_ident: &#inner = ::std::ops::Deref::deref(&#arc_ident);
+          let #arg_ident: &#declared = ::std::ops::Deref::deref(&#arc_ident);
         });
       },
       ParamBinding::Data => {},
@@ -1414,7 +1438,7 @@ fn fixture_setup_bindings(
 /// }
 ///
 /// #[ferritest]
-/// async fn shows_users(seeded_users: &Vec<String>) {
+/// async fn shows_users(seeded_users: &[String]) {
 ///     assert_eq!(seeded_users.len(), 2);
 /// }
 /// ```
@@ -1470,14 +1494,13 @@ pub fn fixture(attr: TokenStream, item: TokenStream) -> TokenStream {
   let unwrap_guard = if ret_info.is_fixture_guard {
     quote! {
       let (__value, __teardown) = __value.into_parts();
-      let __value: ::std::sync::Arc<dyn ::std::any::Any + ::std::marker::Send + ::std::marker::Sync> =
-        ::std::sync::Arc::new(__value);
+      let __value = ::ferridriver_test::fixture::erase(::std::sync::Arc::new(__value));
       if let ::std::option::Option::Some(__td) = __teardown {
         __pool.register_teardown(#fn_name_str, ::std::sync::Arc::clone(&__value), __td);
       }
     }
   } else {
-    quote! { let __value = ::std::sync::Arc::new(__value); }
+    quote! { let __value = ::ferridriver_test::fixture::erase(::std::sync::Arc::new(__value)); }
   };
 
   let expanded = quote! {
@@ -1495,9 +1518,7 @@ pub fn fixture(attr: TokenStream, item: TokenStream) -> TokenStream {
             #(#setup_stmts)*
             #invoke_expr
             #unwrap_guard
-            ::std::result::Result::Ok(
-              __value as ::std::sync::Arc<dyn ::std::any::Any + ::std::marker::Send + ::std::marker::Sync>,
-            )
+            ::std::result::Result::Ok(__value)
           })
         }),
         teardown: ::std::option::Option::None,
@@ -1970,6 +1991,28 @@ mod tests {
     // Verify `#[from]` was stripped from the AST parameter attributes.
     if let FnArg::Typed(pt) = &f.sig.inputs[4] {
       assert_eq!(pt.attrs.len(), 0);
+    }
+  }
+
+  #[test]
+  fn a_borrowed_slice_or_str_asks_for_the_owned_fixture() {
+    let mut f: ItemFn = parse_str("async fn t(users: &[User], token: &str, count: &u32) {}").unwrap();
+    let types: Vec<(String, String)> = f
+      .sig
+      .inputs
+      .iter_mut()
+      .map(|arg| match classify_param(arg, false).unwrap().binding {
+        ParamBinding::Fixture { inner, declared, .. } => (quote!(#inner).to_string(), quote!(#declared).to_string()),
+        _ => panic!("a fixture parameter"),
+      })
+      .collect();
+    let expected = [
+      (":: std :: vec :: Vec < User >", "[User]"),
+      (":: std :: string :: String", "str"),
+      ("u32", "u32"),
+    ];
+    for ((inner, declared), (want_inner, want_declared)) in types.iter().zip(expected) {
+      assert_eq!((inner.as_str(), declared.as_str()), (want_inner, want_declared));
     }
   }
 

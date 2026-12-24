@@ -200,7 +200,7 @@ fn seeded_users() -> Vec<String> {
 }
 
 #[ferritest]
-async fn lists_users(page: &Page, db: &DbHandle, seeded_users: &Vec<String>) {
+async fn lists_users(page: &Page, db: &DbHandle, seeded_users: &[String]) {
     /* ... */
 }
 ```

@@ -383,16 +383,15 @@ impl Harness {
   /// Seed a pre-constructed value into the run's shared `Global` fixture pool
   /// so any `#[ferritest]` or `#[fixture]` can inject it by `name`.
   #[must_use]
-  pub fn fixture<T: Send + Sync + 'static>(mut self, name: impl Into<String>, value: T) -> Self {
-    self.seeded_fixtures.insert(name.into(), Arc::new(value));
-    self
+  pub fn fixture<T: Send + Sync + 'static>(self, name: impl Into<String>, value: T) -> Self {
+    self.fixture_arc(name, Arc::new(value))
   }
 
   /// Seed an already-`Arc`-wrapped value into the run's shared `Global`
   /// fixture pool.
   #[must_use]
   pub fn fixture_arc<T: Send + Sync + 'static>(mut self, name: impl Into<String>, value: Arc<T>) -> Self {
-    self.seeded_fixtures.insert(name.into(), value);
+    self.seeded_fixtures.insert(name.into(), crate::fixture::erase(value));
     self
   }
 

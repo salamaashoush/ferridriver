@@ -84,6 +84,45 @@ fn tracked_resource(_ctx: TestContext) -> ferridriver_test::Result<Fixture<Strin
   }))
 }
 
+/// `&[T]` and `&str` borrow from the `Vec<T>` and `String` a fixture returns,
+/// in a fixture as in a test.
+#[fixture(scope = "test")]
+fn greeting(seeded_users: &[String], first_user: &str) -> String {
+  format!("{first_user} of {}", seeded_users.len())
+}
+
+#[ferritest]
+async fn borrowed_params_test(seeded_users: &[String], greeting: &str) {
+  assert!(matches!(seeded_users, [first, _] if first == "alice"));
+  assert_eq!(greeting, "alice of 2");
+}
+
+#[tokio::test]
+async fn borrowed_parameters_resolve_the_owned_fixtures() {
+  let registration = inventory::iter::<ferridriver_test::TestRegistration>
+    .into_iter()
+    .find(|reg| reg.name == "borrowed_params_test")
+    .expect("registered");
+  (registration.test_fn)(pool_with_custom_fixtures(FixtureScope::Test))
+    .await
+    .expect("the body's assertions hold");
+}
+
+#[tokio::test]
+async fn a_type_mismatch_names_what_the_fixture_is_and_what_was_asked() {
+  let pool = pool_with_custom_fixtures(FixtureScope::Test);
+  let error = pool.get::<Vec<u8>>("seeded_users").await.unwrap_err().to_string();
+  assert!(
+    error.contains("fixture 'seeded_users' is a `alloc::vec::Vec<alloc::string::String>`"),
+    "{error}"
+  );
+  assert!(error.contains("requested as a `alloc::vec::Vec<u8>`"), "{error}");
+
+  pool.inject("port", Arc::new(80_u16));
+  let error = pool.get::<u32>("port").await.unwrap_err().to_string();
+  assert!(error.contains("is a `u16`") && error.contains("as a `u32`"), "{error}");
+}
+
 fn pool_with_custom_fixtures(scope: FixtureScope) -> FixturePool {
   FixturePool::new(ferridriver_test::collect_rust_fixtures(), scope)
 }

@@ -37,13 +37,13 @@ flowchart TB
 - **`Worker` (`FixtureScope::Worker`)**: One instance per parallel worker, reused across all tests dispatched to that worker, and torn down in LIFO order on worker shutdown.
 - **`Test` (`FixtureScope::Test`, default)**: Fresh instance per test, torn down in LIFO order right after the test body and `#[after_each]` hooks finish.
 
-`pool.get::<T>("name")` walks the scope chain, resolves dependencies recursively, caches values, and registers teardowns. The fixture DAG and scope rules (for example, a worker fixture cannot depend on a test-scoped fixture) are validated at startup before any test executes.
+`pool.get::<T>("name")` walks the scope chain, resolves dependencies recursively, caches values, and registers teardowns. The fixture DAG and scope rules (for example, a worker fixture cannot depend on a test-scoped fixture, and a name belongs to one fixture in the whole binary) are validated at startup before any test executes.
 
 ## Injecting fixtures (`&T`, `Arc<T>`, `#[from("...")]`)
 
 Tests, hooks, and custom fixtures declare dependencies directly in their parameter list:
 
-- **`&T`** (idiomatic default): borrows the resolved fixture value directly (`page: &Page`, `request: &HttpClient`, `db: &SqlitePool`).
+- **`&T`** (idiomatic default): borrows the resolved fixture value directly (`page: &Page`, `request: &HttpClient`, `db: &SqlitePool`). `&[T]` borrows from a fixture returning `Vec<T>`, `&str` from one returning `String`.
 - **`Arc<T>`**: receives the shared `Arc<T>` handle (handy when cloning into a spawned task or when a custom `#[fixture]` depends on `page: Arc<Page>`).
 - **`#[from("fixture_name")]`**: binds a fixture under a different local parameter name, or resolves a wildcard parameter.
 - **`ctx: TestContext`**: dynamic/lazy access (`ctx.page().await?`, `ctx.request().await?`, `ctx.get::<T>("name").await?`).
@@ -53,7 +53,7 @@ Tests, hooks, and custom fixtures declare dependencies directly in their paramet
 async fn creates_order(
     page: &Page,
     request: &HttpClient,
-    #[from("seeded_users")] users: &Vec<String>,
+    #[from("seeded_users")] users: &[String],
 ) -> ferridriver_test::Result<()> {
     let resp = request.get("/api/users").await?;
     expect(&resp).to_have_status(200)?;

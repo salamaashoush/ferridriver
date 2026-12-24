@@ -99,7 +99,8 @@ declaration order.
 `#[ferritest]` functions declare what they need as parameters:
 
 - `name: &T` (idiomatic default) or `name: Arc<T>` — resolves the fixture named
-  `name` (built-in or custom) and injects it. Override the fixture name with
+  `name` (built-in or custom) and injects it. `&[T]` borrows from a fixture
+  returning `Vec<T>`, and `&str` from one returning `String`. Override the fixture name with
   `#[from("fixture_name")]` when you want a different local variable name.
 - `ctx: TestContext` — dynamic access to any fixture plus runner services.
 
@@ -217,7 +218,7 @@ fn default_tags() -> Vec<String> {
 }
 
 #[ferritest]
-async fn lists_users(page: &Page, seeded_users: &Vec<User>) -> ferridriver_test::Result<()> {
+async fn lists_users(page: &Page, seeded_users: &[User]) -> ferridriver_test::Result<()> {
     page.goto("/users").await?;
     expect(page.locator("li")).to_have_count(seeded_users.len()).await?;
     Ok(())
@@ -227,9 +228,9 @@ async fn lists_users(page: &Page, seeded_users: &Vec<User>) -> ferridriver_test:
 Custom fixtures may depend on any built-in (`request`, `test_info`, `browser`,
 `context`, `page` — note that a `#[fixture]` depending on `page` should take
 `page: Arc<Page>` because the macro keeps the original function signature
-callable). Scope rules are validated at startup: a worker or global fixture
-cannot depend on a test-scoped one, and cycles abort the run before any test
-starts.
+callable). Fixtures are validated at startup: a worker or global fixture
+cannot depend on a test-scoped one, and a cycle, or two fixtures of one
+name anywhere in the binary, aborts the run before any test starts.
 
 - `scope = "global"` creates one instance shared across all workers for the
   entire run and tears it down in LIFO order after all workers finish.

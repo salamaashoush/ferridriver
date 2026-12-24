@@ -1225,7 +1225,9 @@ impl TestRunner {
       fixture_defs.insert(name.clone(), def.clone());
     }
     let seeded_names: Vec<String> = self.seeded_global_fixtures.keys().cloned().collect();
-    if let Err(e) = validate_dag_with_globals(&fixture_defs, &seeded_names) {
+    let valid =
+      crate::discovery::check_fixture_names().and_then(|()| validate_dag_with_globals(&fixture_defs, &seeded_names));
+    if let Err(e) = valid {
       tracing::error!(target: "ferridriver::fixture", "fixture DAG error: {e}");
       // Nothing has run yet; without this the run exits non-zero with
       // no output at all, the reason only reachable through RUST_LOG.

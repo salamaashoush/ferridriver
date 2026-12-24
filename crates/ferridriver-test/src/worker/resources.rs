@@ -527,7 +527,7 @@ pub(super) fn build_worker_browser_def(handle: Arc<crate::runner::BrowserHandle>
       let handle = Arc::clone(&handle);
       Box::pin(async move {
         let browser = handle.get().await?;
-        Ok(browser as Arc<dyn std::any::Any + Send + Sync>)
+        Ok(crate::fixture::erase(browser))
       })
     }),
     teardown: None,
@@ -568,7 +568,7 @@ fn build_browser_fixture_defs(
               resources.set_base_url_override(url);
             }
             let browser = Box::pin(resources.browser()).await?;
-            Ok(browser as Arc<dyn std::any::Any + Send + Sync>)
+            Ok(crate::fixture::erase(browser))
           })
         }
       }),
@@ -593,7 +593,7 @@ fn build_browser_fixture_defs(
               resources.set_base_url_override(url);
             }
             let ctx = Box::pin(resources.context()).await?;
-            Ok(ctx as Arc<dyn std::any::Any + Send + Sync>)
+            Ok(crate::fixture::erase(ctx))
           })
         }
       }),
@@ -618,7 +618,7 @@ fn build_browser_fixture_defs(
               resources.set_base_url_override(url);
             }
             let page = Box::pin(resources.page()).await?;
-            Ok(page as Arc<dyn std::any::Any + Send + Sync>)
+            Ok(crate::fixture::erase(page))
           })
         }
       }),
@@ -651,7 +651,7 @@ fn build_request_def(resources: &Arc<TestBrowserResources>, scope: FixtureScope)
         }
         let (options, storage) = build_request_options(&resources.effective_config())?;
         let client = ferridriver::http_client::HttpClient::try_new(options, storage)?;
-        Ok(Arc::new(client) as Arc<dyn std::any::Any + Send + Sync>)
+        Ok(crate::fixture::erase(Arc::new(client)))
       })
     }),
     teardown: None,

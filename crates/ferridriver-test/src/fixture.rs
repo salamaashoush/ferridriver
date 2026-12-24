@@ -27,6 +27,31 @@ pub use ferrijs_test::fixture::FixtureScope;
 /// Type-erased fixture value stored in the pool.
 type ArcValue = Arc<dyn Any + Send + Sync>;
 
+/// What an erased value is called, for the error a wrong request gets.
+/// `Any` keeps a type's id but not its name.
+static TYPE_NAMES: std::sync::LazyLock<DashMap<std::any::TypeId, &'static str>> =
+  std::sync::LazyLock::new(DashMap::new);
+
+/// Erase a fixture value's type, remembering its name.
+#[must_use]
+pub fn erase<T: Any + Send + Sync>(value: Arc<T>) -> ArcValue {
+  TYPE_NAMES
+    .entry(std::any::TypeId::of::<T>())
+    .or_insert_with(std::any::type_name::<T>);
+  value
+}
+
+fn downcast<T: Any + Send + Sync>(name: &str, value: ArcValue) -> ferridriver::error::Result<Arc<T>> {
+  value.downcast::<T>().map_err(|value| {
+    let requested = std::any::type_name::<T>();
+    let actual = TYPE_NAMES.get(&value.as_ref().type_id());
+    let actual = actual.as_deref().copied().unwrap_or("another type");
+    ferridriver::FerriError::backend(format!(
+      "fixture '{name}' is a `{actual}`, but it was requested as a `{requested}`"
+    ))
+  })
+}
+
 /// Async setup function: receives the `FixturePool` (to resolve deps), returns the value.
 pub type SetupFn =
   Arc<dyn Fn(FixturePool) -> Pin<Box<dyn Future<Output = ferridriver::error::Result<ArcValue>> + Send>> + Send + Sync>;
@@ -339,11 +364,10 @@ impl FixturePool {
     Box::pin(async move {
       use ferridriver::FerriError;
       ensure_resolved(&pool, &name).await?;
-      pool
+      let value = pool
         .cached_value(&name)
-        .ok_or_else(|| FerriError::backend(format!("fixture '{name}' not defined")))?
-        .downcast::<T>()
-        .map_err(|_| FerriError::backend(format!("fixture '{name}' type mismatch")))
+        .ok_or_else(|| FerriError::backend(format!("fixture '{name}' not defined")))?;
+      downcast(&name, value)
     })
   }
 
@@ -386,7 +410,7 @@ impl FixturePool {
   /// Inject a pre-created fixture value into the pool (skips setup).
   /// Lock-free `DashMap` insert — no async needed.
   pub fn inject<T: Any + Send + Sync>(&self, name: &str, value: Arc<T>) {
-    self.inner.values.insert(name.to_string(), value as ArcValue);
+    self.inner.values.insert(name.to_string(), erase(value));
   }
 
   /// Inject a type-erased pre-created fixture value into the pool.
@@ -764,7 +788,7 @@ pub fn builtin_fixtures(browser_config: &BrowserConfig) -> ferridriver::error::R
         Box::pin(async move {
           let browser: Arc<Browser> = pool.get("browser").await?;
           let context = browser.new_context().await?;
-          Ok(Arc::new(context) as ArcValue)
+          Ok(erase(Arc::new(context)))
         })
       }),
       teardown: Some(Arc::new(|val| {
@@ -791,7 +815,7 @@ pub fn builtin_fixtures(browser_config: &BrowserConfig) -> ferridriver::error::R
         Box::pin(async move {
           let context: Arc<ferridriver::ContextRef> = pool.get("context").await?;
           let page = context.new_page().await?;
-          Ok(Arc::new(page) as ArcValue)
+          Ok(erase(Arc::new(page)))
         })
       }),
       teardown: None,
@@ -848,7 +872,7 @@ fn browser_fixture(browser_config: &BrowserConfig) -> ferridriver::error::Result
         let mut state = BrowserState::with_plan(ConnectMode::Launch, plan);
         Box::pin(state.ensure_browser()).await?;
         let browser = Browser::from_state(state);
-        Ok(Arc::new(browser) as ArcValue)
+        Ok(erase(Arc::new(browser)))
       })
     }),
     teardown: Some(Arc::new(|val| {

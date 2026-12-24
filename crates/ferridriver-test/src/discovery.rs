@@ -105,6 +105,33 @@ pub fn collect_rust_fixtures() -> rustc_hash::FxHashMap<String, crate::fixture::
   defs
 }
 
+/// Refuse two `#[fixture]` functions of one name: a parameter names its
+/// fixture and nothing else, so only one of them could ever be meant.
+///
+/// # Errors
+///
+/// The duplicate, with the modules defining it.
+pub(crate) fn check_fixture_names() -> Result<(), String> {
+  unique_fixture_names(
+    inventory::iter::<FixtureRegistration>
+      .into_iter()
+      .map(|reg| (reg.name, reg.module_path)),
+  )
+}
+
+fn unique_fixture_names<'a>(fixtures: impl Iterator<Item = (&'a str, &'a str)>) -> Result<(), String> {
+  let mut fixtures: Vec<(&str, &str)> = fixtures.collect();
+  fixtures.sort_unstable();
+  let duplicate = fixtures.windows(2).find(|pair| pair[0].0 == pair[1].0);
+  match duplicate {
+    None => Ok(()),
+    Some(pair) => Err(format!(
+      "fixture '{}' is defined in both `{}` and `{}`; fixture names are shared by the whole binary, so rename one",
+      pair[0].0, pair[0].1, pair[1].1
+    )),
+  }
+}
+
 // ── Discovery ──
 
 /// Derive suite name from `module_path!()`.
@@ -754,6 +781,18 @@ mod tests {
     assert!(module_applies_to_suite("my_e2e::auth", "auth::login"));
     assert!(!module_applies_to_suite("my_e2e::auth", "auth_other"));
     assert!(!module_applies_to_suite("my_e2e::auth", "billing::checkout"));
+  }
+
+  #[test]
+  fn a_fixture_name_used_twice_is_refused_with_both_modules() {
+    let distinct = [("db", "e2e::auth"), ("users", "e2e::auth")];
+    assert_eq!(unique_fixture_names(distinct.into_iter()), Ok(()));
+    let twice = [("db", "e2e::billing"), ("users", "e2e"), ("db", "e2e::auth")];
+    let error = unique_fixture_names(twice.into_iter()).unwrap_err();
+    assert!(
+      error.starts_with("fixture 'db' is defined in both `e2e::auth` and `e2e::billing`"),
+      "{error}"
+    );
   }
 
   #[test]
