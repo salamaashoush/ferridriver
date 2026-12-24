@@ -192,33 +192,6 @@ pub fn usize_to_f64(v: usize) -> f64 {
   u64_to_f64(u64::try_from(v).unwrap_or(u64::MAX))
 }
 
-/// Parse a `waitForEvent`-style trailing argument: a bare timeout
-/// number (documented ferridriver extension) or Playwright's
-/// `{ timeout }` options bag. Returns `None` when omitted so callers
-/// apply their own default.
-///
-/// # Errors
-///
-/// A `TypeError` when the options bag is malformed.
-pub fn parse_timeout_number_or_bag<'js>(
-  ctx: &Ctx<'js>,
-  options: rquickjs::function::Opt<rquickjs::Value<'js>>,
-) -> rquickjs::Result<Option<u64>> {
-  match options.0 {
-    Some(v) if v.is_number() => Ok(v.as_number().map(ms_f64_to_u64)),
-    Some(v) if v.is_object() => {
-      #[derive(serde::Deserialize, Default)]
-      #[serde(rename_all = "camelCase", default)]
-      struct JsTimeoutBag {
-        timeout: Option<f64>,
-      }
-      let parsed: JsTimeoutBag = serde_from_js(ctx, v)?;
-      Ok(parsed.timeout.map(ms_f64_to_u64))
-    },
-    _ => Ok(None),
-  }
-}
-
 /// Bytes as Playwright hands them: a Node `Buffer` over `buffer`'s memory,
 /// no copy. A `Buffer` is a `Uint8Array` subclass, so `includes` finds a
 /// byte sequence and `toString('base64')` encodes, as a Node spec expects;

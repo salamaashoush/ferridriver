@@ -18,6 +18,7 @@ pub(crate) use callbacks::*;
 pub(crate) use events::*;
 pub(crate) use options::*;
 pub use profiler::TouchscreenJs;
+pub(crate) use waits::WaitOptions;
 
 use std::sync::Arc;
 
@@ -1699,7 +1700,7 @@ crate::bindings::macros::qjs_impl! {
     url: rquickjs::Value<'js>,
     options: Opt<rquickjs::Value<'js>>,
   ) -> rquickjs::promise::Promised<
-    impl std::future::Future<Output = rquickjs::Result<crate::bindings::identity::RequestObject>> + 'js,
+    impl std::future::Future<Output = rquickjs::Result<rquickjs::Value<'js>>> + 'js,
   > {
     self.wait_for_request_impl(call_site, ctx, &url, options)
   }
@@ -1715,7 +1716,7 @@ crate::bindings::macros::qjs_impl! {
     url: rquickjs::Value<'js>,
     options: Opt<rquickjs::Value<'js>>,
   ) -> rquickjs::promise::Promised<
-    impl std::future::Future<Output = rquickjs::Result<crate::bindings::identity::ResponseObject>> + 'js,
+    impl std::future::Future<Output = rquickjs::Result<rquickjs::Value<'js>>> + 'js,
   > {
     self.wait_for_response_impl(call_site, ctx, &url, options)
   }

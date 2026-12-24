@@ -30,6 +30,22 @@ describe(`[${backend}] context dialog event`, () => {
     await context.close();
   });
 
+  it("a wait with a predicate keeps the dialog open", async () => {
+    const context = browser.newContext();
+    const page = await context.newPage();
+    const predicate = (dialog: unknown) => (dialog as Dialog).message() === "hey?";
+    for (const wait of [
+      () => page.waitForEvent("dialog", { predicate, timeout: 3000 }),
+      () => context.waitForEvent("dialog", { predicate, timeout: 3000 }),
+    ]) {
+      const opened = wait();
+      const answered = page.evaluate("prompt('hey?')");
+      await ((await opened) as Dialog).accept("hello");
+      expect(await answered).toBe("hello");
+    }
+    await context.close();
+  });
+
   it("a context listener alone handles the dialog", async () => {
     const context = browser.newContext();
     const page = await context.newPage();

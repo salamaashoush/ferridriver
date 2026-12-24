@@ -89,13 +89,6 @@ impl Worker {
   }
 }
 
-/// Options for `worker.waitForEvent(event, { timeout? })`.
-#[napi(object, object_to_js = false)]
-pub struct WorkerWaitOptions {
-  /// Maximum wait in milliseconds; 0 waits forever.
-  pub timeout: Option<f64>,
-}
-
 #[napi]
 #[expect(
   clippy::needless_pass_by_value,
@@ -257,28 +250,20 @@ impl Worker {
     Ok(crate::js_handle::JSHandle::wrap(handle))
   }
 
-  /// Playwright: `worker.waitForEvent('close' | 'console', optionsOrTimeout?)`.
+  /// Playwright: `worker.waitForEvent('close' | 'console', optionsOrPredicate?)`.
   #[napi(
-    ts_args_type = "event: 'close' | 'console', optionsOrTimeout?: number | { timeout?: number }",
+    ts_args_type = "event: 'close' | 'console', optionsOrPredicate?: number | ((data: Worker | ConsoleMessage) => boolean | Promise<boolean>) | { predicate?: (data: Worker | ConsoleMessage) => boolean | Promise<boolean>; timeout?: number; signal?: AbortSignal }",
     ts_return_type = "Promise<Worker | ConsoleMessage>"
   )]
   pub fn wait_for_event(
     &self,
-    env: Env,
+    env: napi::Env,
     event: String,
-    options: Option<napi::Either<f64, WorkerWaitOptions>>,
+    options_or_predicate: crate::page::WaitOptionsArg<'_, WorkerEventArg>,
   ) -> Result<napi::bindgen_prelude::AsyncBlock<WorkerEventArg>> {
-    let timeout_ms = match options {
-      Some(napi::Either::A(ms)) => Some(ms),
-      Some(napi::Either::B(bag)) => bag.timeout,
-      None => None,
-    };
     // Listening from the call, before the promise is returned.
-    let mut next = self.inner.wait_for_event(&event);
-    if let Some(timeout) = timeout_ms {
-      next = next.timeout(crate::types::f64_to_u64(timeout));
-    }
-    napi::bindgen_prelude::AsyncBlockBuilder::new(async move { Ok(WorkerEventArg(next.await.into_napi()?)) })
-      .build(&env)
+    let wait = self.inner.wait_for_event(event);
+    let options = crate::page::WaitOptions::parse(options_or_predicate)?;
+    napi::bindgen_prelude::AsyncBlockBuilder::new(async move { options.first(wait, WorkerEventArg).await }).build(&env)
   }
 }

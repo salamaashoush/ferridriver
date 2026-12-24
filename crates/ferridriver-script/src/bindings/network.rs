@@ -672,70 +672,24 @@ impl WebSocketJs {
   /// the next `event` the predicate accepts, in the shape a listener
   /// gets. Waiting for anything but `close` fails once the socket closes.
   #[qjs(rename = "waitForEvent")]
+  #[must_use]
   pub fn wait_for_event<'js>(
     &self,
+    call_site: crate::bindings::CallSite,
     ctx: Ctx<'js>,
     event: String,
     options: rquickjs::function::Opt<Value<'js>>,
   ) -> rquickjs::promise::Promised<impl std::future::Future<Output = rquickjs::Result<Value<'js>>> + 'js> {
-    use ferridriver::events::EmitterEvent;
     // Listening from the call, before the promise is first awaited.
-    let mut events = self.inner.subscribe();
+    let wait = self.inner.wait_for_event(event);
+    let options = crate::bindings::convert::arm_now(&ctx, || crate::bindings::page::WaitOptions::parse(options));
     let socket = self.inner.clone();
-    let options = crate::bindings::convert::arm_now(&ctx, || {
-      let mut timeout_ms: Option<f64> = None;
-      let mut predicate: Option<rquickjs::Function<'js>> = None;
-      if let Some(value) = options.0 {
-        if let Some(n) = value.as_number() {
-          timeout_ms = Some(n);
-        } else if let Some(f) = value.as_function() {
-          predicate = Some(f.clone());
-        } else if let Some(bag) = value.as_object() {
-          let timeout: Value<'js> = bag.get("timeout")?;
-          timeout_ms = timeout.as_number();
-          let found: Value<'js> = bag.get("predicate")?;
-          predicate = found.as_function().cloned();
-        }
-      }
-      Ok((
-        timeout_ms.map_or_else(|| socket.default_timeout(), crate::bindings::convert::ms_f64_to_u64),
-        predicate,
-      ))
-    });
-    rquickjs::promise::Promised::from(async move {
-      let (timeout, predicate) = options.map_err(|deferred| deferred.raise(&ctx))?;
-      if event != "close" && socket.is_closed() {
-        return Err(throw_named(&ctx, "Error", "Socket closed"));
-      }
-      let deadline = (timeout != 0).then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(timeout));
-      loop {
-        let next = match deadline {
-          Some(deadline) => tokio::time::timeout_at(deadline, events.recv()).await.ok(),
-          None => Some(events.recv().await),
-        };
-        let Some(Some(ev)) = next else {
-          return Err(throw_named(
-            &ctx,
-            "TimeoutError",
-            format!("Timeout {timeout}ms exceeded while waiting for event \"{event}\""),
-          ));
-        };
-        if !WebSocketEvent::matches_name(&event, &ev) {
-          if matches!(ev, WebSocketEvent::Close) {
-            return Err(throw_named(&ctx, "Error", "Socket closed"));
-          }
-          continue;
-        }
-        let arg = socket_event_to_js(&ctx, ev.clone(), socket.clone())?;
-        let accepted = match &predicate {
-          None => true,
-          Some(predicate) => crate::bindings::page::call_predicate_truthy(predicate, arg.clone(), &ctx).await?,
-        };
-        if accepted {
-          return Ok(arg);
-        }
-      }
-    })
+    rquickjs::promise::Promised::from(call_site.scope(async move {
+      let options = options.map_err(|deferred| deferred.raise(&ctx))?;
+      options
+        .first(&ctx, wait, |event| socket_event_to_js(&ctx, event, socket.clone()))
+        .await
+    }))
   }
 }
 

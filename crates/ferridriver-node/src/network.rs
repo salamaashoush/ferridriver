@@ -597,78 +597,19 @@ impl WebSocket {
   )]
   pub fn wait_for_event(
     &self,
-    env: Env,
+    env: napi::Env,
     event: String,
-    options_or_predicate: Option<Either3<f64, Function<'_, WebSocketEventArg, crate::page::PredReturn>, Object<'_>>>,
-  ) -> Result<AsyncBlock<WebSocketEventArg>> {
-    let mut timeout_ms: Option<f64> = None;
-    let mut predicate = None;
-    let mut signal = None;
-    match options_or_predicate {
-      None => {},
-      Some(Either3::A(timeout)) => timeout_ms = Some(timeout),
-      Some(Either3::B(f)) => {
-        predicate = Some(
-          f.build_threadsafe_function::<WebSocketEventArg>()
-            .callee_handled::<false>()
-            .weak::<false>()
-            .max_queue_size::<0>()
-            .build()?,
-        );
-      },
-      Some(Either3::C(bag)) => {
-        timeout_ms = bag.get::<f64>("timeout")?;
-        signal = crate::abort::take(&mut Some(bag.get::<crate::abort::Signal>("signal")?));
-        if let Some(f) = bag.get::<Function<'_, WebSocketEventArg, crate::page::PredReturn>>("predicate")? {
-          predicate = Some(
-            f.build_threadsafe_function::<WebSocketEventArg>()
-              .callee_handled::<false>()
-              .weak::<false>()
-              .max_queue_size::<0>()
-              .build()?,
-          );
-        }
-      },
-    }
-    let timeout = timeout_ms.map_or_else(|| self.inner.default_timeout(), crate::types::f64_to_u64);
+    options_or_predicate: crate::page::WaitOptionsArg<'_, WebSocketEventArg>,
+  ) -> Result<napi::bindgen_prelude::AsyncBlock<WebSocketEventArg>> {
+    // Listening from the call, before the promise is returned.
+    let wait = self.inner.wait_for_event(event);
+    let options = crate::page::WaitOptions::parse(options_or_predicate)?;
     let socket = self.inner.clone();
-    let mut events = self.inner.subscribe();
-    AsyncBlockBuilder::new(crate::abort::race(signal, async move {
-      use ferridriver::events::EmitterEvent;
-      if event != "close" && socket.is_closed() {
-        return Err(napi::Error::from_reason("Socket closed"));
-      }
-      let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout);
-      loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let next = if timeout == 0 {
-          Ok(events.recv().await)
-        } else {
-          tokio::time::timeout(remaining, events.recv()).await
-        };
-        let Ok(Some(ev)) = next else {
-          return Err(napi::Error::from_reason(format!(
-            "Timeout {timeout}ms exceeded while waiting for event \"{event}\""
-          )));
-        };
-        if !WebSocketEvent::matches_name(&event, &ev) {
-          if matches!(ev, WebSocketEvent::Close) {
-            return Err(napi::Error::from_reason("Socket closed"));
-          }
-          continue;
-        }
-        let Some(predicate) = &predicate else {
-          return Ok(WebSocketEventArg::from_event(ev, &socket));
-        };
-        let accepted = predicate
-          .call_async(WebSocketEventArg::from_event(ev.clone(), &socket))
-          .await
-          .map_err(|e| napi::Error::from_reason(e.to_string()))?;
-        if crate::page::resolve_pred(accepted).await {
-          return Ok(WebSocketEventArg::from_event(ev, &socket));
-        }
-      }
-    }))
+    napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
+      options
+        .first(wait, |event| WebSocketEventArg::from_event(event, &socket))
+        .await
+    })
     .build(&env)
   }
 }

@@ -241,35 +241,27 @@ impl WorkerJs {
   }
 
   /// Playwright: `worker.waitForEvent('close' | 'console',
-  /// optionsOrTimeout?)`. The second argument is a timeout in ms or a
-  /// `{ timeout? }` bag.
+  /// optionsOrPredicate?)`.
   ///
   /// # Errors
   ///
   /// Rejects with the core error for an event a worker does not emit, a `TimeoutError` when it does
   /// not come in time, or when the worker closes first.
   #[qjs(rename = "waitForEvent")]
+  #[must_use]
   pub fn wait_for_event<'js>(
     &self,
+    call_site: crate::bindings::CallSite,
     ctx: Ctx<'js>,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs extracts JS arguments by value; a `&T` parameter would mean a borrowed class instance"
-    )]
     event: String,
     options: Opt<Value<'js>>,
   ) -> rquickjs::promise::Promised<impl std::future::Future<Output = rquickjs::Result<Value<'js>>> + 'js> {
-    let timeout_ms = match options.0 {
-      Some(v) if v.is_number() => v.as_number(),
-      Some(v) => v
-        .as_object()
-        .and_then(|bag| bag.get::<_, Option<f64>>("timeout").ok().flatten()),
-      None => None,
-    };
-    let mut next = self.inner.wait_for_event(&event);
-    if let Some(timeout) = timeout_ms {
-      next = next.timeout(crate::bindings::convert::ms_f64_to_u64(timeout));
-    }
-    rquickjs::promise::Promised::from(async move { worker_event_to_js(&ctx, next.await.into_js_with(&ctx)?) })
+    // Listening from the call, before the promise is first awaited.
+    let wait = self.inner.wait_for_event(event);
+    let options = crate::bindings::convert::arm_now(&ctx, || crate::bindings::page::WaitOptions::parse(options));
+    rquickjs::promise::Promised::from(call_site.scope(async move {
+      let options = options.map_err(|deferred| deferred.raise(&ctx))?;
+      options.first(&ctx, wait, |event| worker_event_to_js(&ctx, event)).await
+    }))
   }
 }

@@ -830,8 +830,8 @@ impl<E: EmitterEvent> EventSubscription<E> {
   ///
   /// # Errors
   ///
-  /// The timeout, or the emitter being dropped. What `accept` itself fails
-  /// with is the inner error.
+  /// The timeout, the call's signal, or the emitter being dropped. What
+  /// `accept` itself fails with is the inner error.
   pub async fn first_accepted<T, X, F, Fut>(
     &mut self,
     awaited: &str,
@@ -854,17 +854,20 @@ impl<E: EmitterEvent> EventSubscription<E> {
         "event channel closed".into(),
       )))
     };
-    if timeout_ms == 0 {
-      return accepted.await;
-    }
-    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), accepted)
-      .await
-      .unwrap_or_else(|_| {
-        Err(crate::error::FerriError::timeout(
-          format!("waiting for {awaited}"),
-          timeout_ms,
-        ))
-      })
+    let limited = async {
+      if timeout_ms == 0 {
+        return accepted.await;
+      }
+      tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), accepted)
+        .await
+        .unwrap_or_else(|_| {
+          Err(crate::error::FerriError::timeout(
+            format!("waiting for {awaited}"),
+            timeout_ms,
+          ))
+        })
+    };
+    crate::abort::guard(limited).await
   }
 }
 

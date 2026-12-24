@@ -573,24 +573,20 @@ impl BrowserContext {
   /// `browserContext.waitForEvent(event, options?)`; resolves with the
   /// matching live class instance.
   #[napi(
-    ts_args_type = "event: 'page' | 'weberror' | 'download' | 'frameattached' | 'framedetached' | 'framenavigated' | 'pageclose' | 'pageload' | 'dialog' | 'dialogclosed' | 'console' | 'request' | 'response' | 'requestfinished' | 'requestfailed' | 'serviceworker' | 'close', timeoutMs?: number",
+    ts_args_type = "event: 'page' | 'weberror' | 'download' | 'frameattached' | 'framedetached' | 'framenavigated' | 'pageclose' | 'pageload' | 'dialog' | 'dialogclosed' | 'console' | 'request' | 'response' | 'requestfinished' | 'requestfailed' | 'serviceworker' | 'close', optionsOrPredicate?: number | ((arg: WebError | Download | Frame | Page | Dialog | ConsoleMessage | Request | Response | Worker | BrowserContext) => boolean | Promise<boolean>) | { predicate?: (arg: WebError | Download | Frame | Page | Dialog | ConsoleMessage | Request | Response | Worker | BrowserContext) => boolean | Promise<boolean>; timeout?: number; signal?: AbortSignal }",
     ts_return_type = "Promise<WebError | Download | Frame | Page | Dialog | ConsoleMessage | Request | Response | Worker | BrowserContext>"
   )]
   pub fn wait_for_event(
     &self,
     env: napi::Env,
     event: String,
-    timeout_ms: Option<f64>,
+    options_or_predicate: crate::page::WaitOptionsArg<'_, ContextEventArg>,
   ) -> Result<napi::bindgen_prelude::AsyncBlock<ContextEventArg>> {
     // Listening from the call, before the promise is returned.
-    let mut next = self.inner.wait_for_event(&event);
-    if let Some(timeout) = timeout_ms {
-      next = next.timeout(crate::types::f64_to_u64(timeout));
-    }
-    napi::bindgen_prelude::AsyncBlockBuilder::new(
-      async move { Ok(ContextEventArg::from_event(next.await.into_napi()?)) },
-    )
-    .build(&env)
+    let wait = self.inner.wait_for_event(event);
+    let options = crate::page::WaitOptions::parse(options_or_predicate)?;
+    napi::bindgen_prelude::AsyncBlockBuilder::new(async move { options.first(wait, ContextEventArg::from_event).await })
+      .build(&env)
   }
 
   // ── Exposed bindings / functions ──

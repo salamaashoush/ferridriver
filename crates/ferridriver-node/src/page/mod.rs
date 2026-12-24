@@ -6,7 +6,7 @@ mod network;
 mod screencast;
 
 pub(crate) use events::JsUrl;
-pub(crate) use events::{MatcherSpec, PredReturn, UrlArg, resolve_pred, url_condition};
+pub(crate) use events::{MatcherSpec, PredReturn, UrlArg, WaitOptions, WaitOptionsArg, resolve_pred, url_condition};
 pub(crate) use input::{Keyboard, Mouse, ScreencastFrame, SnapshotForAiResult, Touchscreen};
 pub(crate) use network::{RouteFromHarOptionsJs, UnrouteAllOptions};
 pub(crate) use network::{parse_har_options, parse_unroute_behavior};
@@ -1112,7 +1112,7 @@ impl Page {
   /// typically the `page.evaluate("fetch(...)")` that triggers the
   /// request, and the listener must be armed before that line runs.
   #[napi(
-    ts_args_type = "urlOrPredicate: string | RegExp | ((request: Request) => boolean | Promise<boolean>), timeoutMs?: number",
+    ts_args_type = "urlOrPredicate: string | RegExp | ((request: Request) => boolean | Promise<boolean>), options?: number | { timeout?: number; signal?: AbortSignal }",
     ts_return_type = "Promise<Request>"
   )]
   pub fn wait_for_request(
@@ -1123,18 +1123,14 @@ impl Page {
       crate::types::JsRegExpLike,
       napi::bindgen_prelude::Function<'_, crate::identity::RequestObject, PredReturn>,
     >,
-    timeout_ms: Option<f64>,
+    options: events::WaitTimeout,
   ) -> Result<napi::bindgen_prelude::AsyncBlock<crate::identity::RequestObject>> {
     events::wait_for_exchange(
       &self.inner,
       env,
-      "request",
+      self.inner.wait_for_event(ferridriver::event::Request),
       url,
-      timeout_ms,
-      |event| match event {
-        ferridriver::events::PageEvent::Request(request) => Some(request),
-        _ => None,
-      },
+      options,
       ferridriver::network::Request::url,
       crate::identity::RequestObject::of_page,
     )

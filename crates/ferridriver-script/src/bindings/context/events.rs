@@ -7,7 +7,6 @@ use rquickjs::function::{Opt, This};
 use rquickjs::{Ctx, Value};
 
 use super::BrowserContextJs;
-use crate::bindings::convert::FerriResultCtxExt;
 use crate::bindings::listeners::{self, Emitter, Mode};
 
 /// Lift a context event into the live class instance Playwright hands a
@@ -117,44 +116,19 @@ impl BrowserContextJs {
 
   pub(super) fn wait_for_event_impl<'js>(
     &self,
+    call_site: crate::bindings::CallSite,
     ctx: Ctx<'js>,
     event: String,
     options: Opt<Value<'js>>,
   ) -> rquickjs::promise::Promised<impl std::future::Future<Output = rquickjs::Result<Value<'js>>> + 'js> {
-    let armed = crate::bindings::convert::arm_now(&ctx, || {
-      let mut timeout_ms: Option<f64> = None;
-      let mut predicate: Option<rquickjs::Function<'js>> = None;
-      if let Some(value) = options.0 {
-        if let Some(n) = value.as_number() {
-          timeout_ms = Some(n);
-        } else if let Some(f) = value.as_function() {
-          predicate = Some(f.clone());
-        } else if let Some(bag) = value.as_object() {
-          let timeout: Value<'js> = bag.get("timeout")?;
-          timeout_ms = timeout.as_number();
-          let found: Value<'js> = bag.get("predicate")?;
-          predicate = found.as_function().cloned();
-        }
-      }
-      let mut wait = self.inner.wait_for_event(event);
-      if let Some(timeout) = timeout_ms {
-        wait = wait.timeout(crate::bindings::convert::ms_f64_to_u64(timeout));
-      }
-      Ok((wait, predicate))
-    });
-    rquickjs::promise::Promised::from(async move {
-      let (wait, predicate) = armed.map_err(|deferred| deferred.raise(&ctx))?;
-      let Some(predicate) = predicate else {
-        return context_event_to_js(&ctx, wait.await.into_js_with(&ctx)?);
-      };
-      wait
-        .first_accepted(async |ev| {
-          let arg = context_event_to_js(&ctx, ev)?;
-          let accepted = crate::bindings::page::call_predicate_truthy(&predicate, arg.clone(), &ctx).await?;
-          Ok(accepted.then_some(arg))
-        })
+    // Listening from the call, before the promise is first awaited.
+    let wait = self.inner.wait_for_event(event);
+    let options = crate::bindings::convert::arm_now(&ctx, || crate::bindings::page::WaitOptions::parse(options));
+    rquickjs::promise::Promised::from(call_site.scope(async move {
+      let options = options.map_err(|deferred| deferred.raise(&ctx))?;
+      options
+        .first(&ctx, wait, |event| context_event_to_js(&ctx, event))
         .await
-        .into_js_with(&ctx)?
-    })
+    }))
   }
 }

@@ -138,31 +138,24 @@ crate::bindings::macros::qjs_impl! {
     listeners::listeners(&ctx, &Emitter::Browser, &event)
   }
 
-  /// Playwright: `browser.waitForEvent(event, options?)`. Supports
-  /// `'context'` — resolves with the live `BrowserContext` created by
-  /// the next `browser.newContext(...)`.
+  /// `browser.waitForEvent('context' | 'disconnected', optionsOrPredicate?)`,
+  /// resolving with the object a listener of the event is given.
   #[qjs(rename = "waitForEvent")]
   #[must_use]
   pub fn wait_for_event<'js>(
     &self,
+    call_site: crate::bindings::CallSite,
     ctx: Ctx<'js>,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs extracts JS arguments by value; a `&T` parameter would mean a borrowed class instance"
-    )]
     event: String,
     options: Opt<Value<'js>>,
   ) -> rquickjs::promise::Promised<impl std::future::Future<Output = rquickjs::Result<Value<'js>>> + 'js> {
     // Listening from the call, before the promise is first awaited.
-    let next = crate::bindings::convert::arm_now(&ctx, || {
-      let timeout = crate::bindings::convert::parse_timeout_number_or_bag(&ctx, options)?.unwrap_or(30000);
-      Ok(self.inner.wait_for_event(&event).timeout(timeout))
-    });
-    rquickjs::promise::Promised::from(async move {
-      let next = next.map_err(|deferred| deferred.raise(&ctx))?;
-      let ev = next.await.into_js_with(&ctx)?;
-      browser_event_to_js(&ctx, ev)
-    })
+    let wait = self.inner.wait_for_event(event);
+    let options = crate::bindings::convert::arm_now(&ctx, || crate::bindings::page::WaitOptions::parse(options));
+    rquickjs::promise::Promised::from(call_site.scope(async move {
+      let options = options.map_err(|deferred| deferred.raise(&ctx))?;
+      options.first(&ctx, wait, |event| browser_event_to_js(&ctx, event)).await
+    }))
   }
 
   /// Playwright: `browser.contexts()`. Returns the list of contexts as

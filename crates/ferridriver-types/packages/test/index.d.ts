@@ -2812,8 +2812,8 @@ export interface Worker {
   evaluate<R>(pageFunction: PageFunction<void, R>, arg?: undefined): Promise<NoInfer<R>>;
   evaluateHandle<R, Arg>(pageFunction: PageFunction<Arg, R>, arg: Arg): Promise<JSHandle<R>>;
   evaluateHandle<R>(pageFunction: PageFunction<void, R>, arg?: undefined): Promise<JSHandle<R>>;
-  waitForEvent(event: 'close', optionsOrTimeout?: number | { timeout?: number }): Promise<Worker>;
-  waitForEvent(event: 'console', optionsOrTimeout?: number | { timeout?: number }): Promise<ConsoleMessage>;
+  waitForEvent(event: 'close', optionsOrPredicate?: number | ((worker: Worker) => boolean | Promise<boolean>) | { predicate?: (worker: Worker) => boolean | Promise<boolean>; timeout?: number; signal?: AbortSignal }): Promise<Worker>;
+  waitForEvent(event: 'console', optionsOrPredicate?: number | ((message: ConsoleMessage) => boolean | Promise<boolean>) | { predicate?: (message: ConsoleMessage) => boolean | Promise<boolean>; timeout?: number; signal?: AbortSignal }): Promise<ConsoleMessage>;
   on(event: 'close', listener: (worker: Worker) => void): this;
   on(event: 'console', listener: (message: ConsoleMessage) => void): this;
   addListener(event: 'close', listener: (worker: Worker) => void): this;
@@ -3225,8 +3225,8 @@ export interface Page {
   waitForNavigation(options?: WaitForNavigationOptions): Promise<Response | null>;
   waitForTimeout(timeout: number): Promise<void>;
   waitForEvent<K extends keyof PageEventMap>(event: K, optionsOrPredicate?: number | ((event: PageEventMap[K]) => boolean | Promise<boolean>) | { predicate?: (event: PageEventMap[K]) => boolean | Promise<boolean>; timeout?: number; signal?: AbortSignal }): Promise<PageEventMap[K]>;
-  waitForRequest(urlOrPredicate: string | RegExp | ((request: Request) => boolean), options?: TimeoutOption): Promise<Request>;
-  waitForResponse(urlOrPredicate: string | RegExp | ((response: Response) => boolean), options?: TimeoutOption): Promise<Response>;
+  waitForRequest(urlOrPredicate: string | RegExp | ((request: Request) => boolean | Promise<boolean>), options?: TimeoutOption): Promise<Request>;
+  waitForResponse(urlOrPredicate: string | RegExp | ((response: Response) => boolean | Promise<boolean>), options?: TimeoutOption): Promise<Response>;
 
   // Page-level route returns a Disposable that reverses the
   // registration (a ferridriver extension mirroring Playwright's
@@ -3881,7 +3881,7 @@ export interface Browser {
   newBrowserCDPSession(): Promise<CDPSession>;
   startTracing(page?: Page, options?: { path?: string; screenshots?: boolean; categories?: string[] }): Promise<void>;
   stopTracing(): Promise<Buffer>;
-  waitForEvent(event: 'context' | 'disconnected', optionsOrPredicate?: number | ((event: unknown) => boolean) | { predicate?: (event: unknown) => boolean; timeout?: number; signal?: AbortSignal }): Promise<unknown>;
+  waitForEvent(event: 'context' | 'disconnected', optionsOrPredicate?: number | ((event: unknown) => boolean | Promise<boolean>) | { predicate?: (event: unknown) => boolean | Promise<boolean>; timeout?: number; signal?: AbortSignal }): Promise<unknown>;
   on(event: 'context' | 'disconnected', handler: (arg: unknown) => void): this;
   addListener(event: 'context' | 'disconnected', handler: (arg: unknown) => void): this;
   once(event: 'context' | 'disconnected', handler: (arg: unknown) => void): this;

@@ -1,4 +1,4 @@
-import { test, expect } from '@ferridriver/test';
+import { test, expect, type Page } from '@ferridriver/test';
 
 const METHODS = ['on', 'once', 'addListener', 'prependListener', 'off', 'removeListener'];
 
@@ -52,7 +52,7 @@ test('the debugger has them', async ({ context }) => {
 });
 
 test('removeAllListeners waits for the listeners that are running', async ({ page, context }) => {
-  for (const emitter of [page, context]) {
+  for (const emitter of [page, context as unknown as Page]) {
     let heard = () => {};
     const running = new Promise<void>(resolve => (heard = resolve));
     let finish = () => {};

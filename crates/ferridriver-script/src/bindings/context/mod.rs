@@ -1144,11 +1144,12 @@ crate::bindings::macros::qjs_impl! {
   #[must_use]
   pub fn wait_for_event<'js>(
     &self,
+    call_site: crate::bindings::CallSite,
     ctx: Ctx<'js>,
     event: String,
     options: Opt<Value<'js>>,
   ) -> rquickjs::promise::Promised<impl std::future::Future<Output = rquickjs::Result<Value<'js>>> + 'js> {
-    self.wait_for_event_impl(ctx, event, options)
+    self.wait_for_event_impl(call_site, ctx, event, options)
   }
 }
 }

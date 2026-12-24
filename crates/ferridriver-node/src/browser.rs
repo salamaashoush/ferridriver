@@ -259,22 +259,20 @@ impl Browser {
   /// Wait for a browser-level event. Playwright:
   /// `browser.waitForEvent(event, options?)`.
   #[napi(
-    ts_args_type = "event: 'context' | 'disconnected', timeoutMs?: number",
+    ts_args_type = "event: 'context' | 'disconnected', optionsOrPredicate?: number | ((arg: BrowserContext | Browser) => boolean | Promise<boolean>) | { predicate?: (arg: BrowserContext | Browser) => boolean | Promise<boolean>; timeout?: number; signal?: AbortSignal }",
     ts_return_type = "Promise<BrowserContext | Browser>"
   )]
   pub fn wait_for_event(
     &self,
     env: napi::Env,
     event: String,
-    timeout_ms: Option<f64>,
+    options_or_predicate: crate::page::WaitOptionsArg<'_, BrowserEventArg>,
   ) -> Result<napi::bindgen_prelude::AsyncBlock<BrowserEventArg>> {
-    let timeout = crate::types::f64_to_u64(timeout_ms.unwrap_or(30000.0));
     // Listening from the call, before the promise is returned.
-    let next = self.inner.wait_for_event(&event).timeout(timeout);
-    napi::bindgen_prelude::AsyncBlockBuilder::new(
-      async move { Ok(BrowserEventArg::from_event(next.await.into_napi()?)) },
-    )
-    .build(&env)
+    let wait = self.inner.wait_for_event(event);
+    let options = crate::page::WaitOptions::parse(options_or_predicate)?;
+    napi::bindgen_prelude::AsyncBlockBuilder::new(async move { options.first(wait, BrowserEventArg::from_event).await })
+      .build(&env)
   }
 
   /// Close the browser. Accepts Playwright's `{ reason? }` options shape;

@@ -1,5 +1,4 @@
-//! Page-event plumbing: event → live JS object conversion, and the
-//! predicate wait loops.
+//! Page-event plumbing: listeners, and event → live JS object conversion.
 
 use crate::bindings::listeners::{self, Emitter, Mode};
 
@@ -157,66 +156,6 @@ where
     (Err(_), Some(exception)) => Err(ctx.throw(exception)),
     (waited, _) => waited.into_js_with(ctx),
   }
-}
-
-/// Binding-side wait loop for a `(Request) => boolean` predicate: the
-/// predicate needs a live `Request`, so it runs in the JS runtime
-/// while the loop drains the page event broadcast.
-pub(crate) async fn wait_request_predicate<'js>(
-  ctx: rquickjs::Ctx<'js>,
-  page: Page,
-  mut rx: ferridriver::EventSubscription<ferridriver::events::PageEvent>,
-  pred: rquickjs::Function<'js>,
-  timeout_ms: u64,
-) -> rquickjs::Result<crate::bindings::identity::RequestObject> {
-  use crate::bindings::identity::RequestObject;
-  use ferridriver::events::PageEvent;
-  let request: rquickjs::Result<_> = rx
-    .first_accepted("request", timeout_ms, async |event| {
-      let PageEvent::Request(request) = event else {
-        return Ok(None);
-      };
-      let shown = RequestObject {
-        request: request.clone(),
-        page: Some(page.clone()),
-      };
-      Ok(call_predicate_truthy(&pred, shown, &ctx).await?.then_some(request))
-    })
-    .await
-    .into_js_with(&ctx)?;
-  Ok(RequestObject {
-    request: request?,
-    page: Some(page),
-  })
-}
-
-/// Response-side twin of [`wait_request_predicate`].
-pub(crate) async fn wait_response_predicate<'js>(
-  ctx: rquickjs::Ctx<'js>,
-  page: Page,
-  mut rx: ferridriver::EventSubscription<ferridriver::events::PageEvent>,
-  pred: rquickjs::Function<'js>,
-  timeout_ms: u64,
-) -> rquickjs::Result<crate::bindings::identity::ResponseObject> {
-  use crate::bindings::identity::ResponseObject;
-  use ferridriver::events::PageEvent;
-  let response: rquickjs::Result<_> = rx
-    .first_accepted("response", timeout_ms, async |event| {
-      let PageEvent::Response(response) = event else {
-        return Ok(None);
-      };
-      let shown = ResponseObject {
-        response: response.clone(),
-        page: Some(page.clone()),
-      };
-      Ok(call_predicate_truthy(&pred, shown, &ctx).await?.then_some(response))
-    })
-    .await
-    .into_js_with(&ctx)?;
-  Ok(ResponseObject {
-    response: response?,
-    page: Some(page),
-  })
 }
 
 impl super::PageJs {

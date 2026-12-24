@@ -1,10 +1,13 @@
 //! Page event registration, wait helpers, and URL/predicate matchers.
 
+use std::pin::Pin;
 use std::sync::Arc;
 
 use napi::Result;
 use napi::bindgen_prelude::{JsObjectValue as _, JsValue as _};
 use napi_derive::napi;
+
+use ferridriver::events::EventWait;
 
 use crate::error::IntoNapi;
 
@@ -196,19 +199,96 @@ where
   }
 }
 
-/// `waitForRequest` / `waitForResponse`: the first thing `pick` finds that
+/// `optionsOrPredicate` of a `waitForEvent`: a bare timeout in milliseconds, a
+/// predicate, or a `{ predicate?, timeout?, signal? }` bag.
+pub(crate) type WaitOptionsArg<'a, A> = Option<
+  napi::bindgen_prelude::Either3<
+    f64,
+    napi::bindgen_prelude::Function<'a, A, PredReturn>,
+    napi::bindgen_prelude::Object<'a>,
+  >,
+>;
+
+pub(crate) struct WaitOptions<A: napi::bindgen_prelude::JsValuesTupleIntoVec + 'static> {
+  timeout: Option<u64>,
+  signal: Option<ferridriver::abort::AbortSignal>,
+  predicate: Option<PredTsfn<A>>,
+}
+
+impl<A> WaitOptions<A>
+where
+  A: napi::bindgen_prelude::JsValuesTupleIntoVec + Send + 'static,
+{
+  pub(crate) fn parse(options: WaitOptionsArg<'_, A>) -> Result<Self> {
+    use napi::bindgen_prelude::{Either3, Function};
+    let mut wait = Self {
+      timeout: None,
+      signal: None,
+      predicate: None,
+    };
+    match options {
+      None => {},
+      Some(Either3::A(timeout)) => wait.timeout = Some(crate::types::f64_to_u64(timeout)),
+      Some(Either3::B(predicate)) => wait.predicate = Some(predicate_tsfn(&predicate)?),
+      Some(Either3::C(bag)) => {
+        wait.timeout = bag.get::<f64>("timeout")?.map(crate::types::f64_to_u64);
+        wait.signal = crate::abort::take(&mut Some(bag.get::<crate::abort::Signal>("signal")?));
+        let predicate = bag.get::<Function<'_, A, PredReturn>>("predicate")?;
+        wait.predicate = predicate.as_ref().map(predicate_tsfn).transpose()?;
+      },
+    }
+    Ok(wait)
+  }
+
+  /// What `wait` brings, as `show` hands it to the predicate and to the
+  /// caller.
+  pub(crate) fn first<E, T>(
+    self,
+    wait: EventWait<E, T>,
+    show: impl Fn(T) -> A,
+  ) -> Pin<Box<impl Future<Output = Result<A>>>>
+  where
+    E: ferridriver::EmitterEvent,
+    T: Clone + Send + 'static,
+  {
+    Box::pin(async move {
+      let wait = match self.timeout {
+        Some(timeout) => wait.timeout(timeout),
+        None => wait,
+      };
+      let show = &show;
+      crate::abort::race(self.signal, async move {
+        let Some(predicate) = self.predicate else {
+          return Ok(show(wait.await.into_napi()?));
+        };
+        let predicate = &predicate;
+        let found = wait.first_accepted(|event| async move {
+          let accepted = accepts(predicate, show(event.clone())).await?;
+          Ok::<_, napi::Error>(accepted.then_some(event))
+        });
+        Ok(show(found.await.into_napi()??))
+      })
+      .await
+    })
+  }
+}
+
+/// `options` of `waitForRequest` and `waitForResponse`: Playwright's bag, or a
+/// bare timeout in milliseconds.
+pub(crate) type WaitTimeout = Option<napi::Either<f64, crate::types::TimeoutOptions>>;
+
+/// `waitForRequest` / `waitForResponse`: the first thing `wait` brings that
 /// the URL matcher or the predicate takes.
 pub(super) fn wait_for_exchange<T, A>(
   page: &ferridriver::Page,
   env: napi::Env,
-  awaited: &'static str,
+  wait: EventWait<ferridriver::events::PageEvent, T>,
   url: napi::bindgen_prelude::Either3<
     String,
     crate::types::JsRegExpLike,
     napi::bindgen_prelude::Function<'_, A, PredReturn>,
   >,
-  timeout_ms: Option<f64>,
-  pick: fn(ferridriver::events::PageEvent) -> Option<T>,
+  options: WaitTimeout,
   url_of: fn(&T) -> &str,
   lift: fn(T, ferridriver::Page) -> A,
 ) -> Result<napi::bindgen_prelude::AsyncBlock<A>>
@@ -217,40 +297,34 @@ where
   A: napi::bindgen_prelude::JsValuesTupleIntoVec + napi::bindgen_prelude::ToNapiValue + Send + 'static,
 {
   use napi::bindgen_prelude::Either3;
-  enum Wanted<A: napi::bindgen_prelude::JsValuesTupleIntoVec + 'static> {
-    Url(MatcherSpec),
-    Predicate(PredTsfn<A>),
-  }
-  let mut events = page.events().subscribe();
-  let timeout = timeout_ms.map_or_else(|| page.default_timeout(), crate::types::f64_to_u64);
-  let page = page.clone();
-  let wanted = match url {
-    Either3::A(glob) => Wanted::Url(MatcherSpec::Glob(glob)),
-    Either3::B(regex) => Wanted::Url(MatcherSpec::Regex {
+  let (timeout, signal) = match options {
+    Some(napi::Either::A(timeout)) => (Some(timeout), None),
+    Some(napi::Either::B(bag)) => (bag.timeout, crate::abort::take(&mut Some(bag.signal))),
+    None => (None, None),
+  };
+  let mut options = WaitOptions {
+    timeout: timeout.map(crate::types::f64_to_u64),
+    signal,
+    predicate: None,
+  };
+  let matcher = match url {
+    Either3::A(glob) => Some(MatcherSpec::Glob(glob)),
+    Either3::B(regex) => Some(MatcherSpec::Regex {
       source: regex.source,
       flags: regex.flags,
     }),
-    Either3::C(predicate) => Wanted::Predicate(predicate_tsfn(&predicate)?),
+    Either3::C(predicate) => {
+      options.predicate = Some(predicate_tsfn(&predicate)?);
+      None
+    },
   };
+  let page = page.clone();
   napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
-    let found = match wanted {
-      Wanted::Url(spec) => {
-        let matcher = spec.build()?;
-        let matching = |event| std::future::ready(Ok(pick(event).filter(|found| matcher.matches(url_of(found)))));
-        events.first_accepted(awaited, timeout, matching).await
-      },
-      Wanted::Predicate(predicate) => {
-        let predicate = &predicate;
-        let page = &page;
-        let asking = |event| async move {
-          let Some(found) = pick(event) else { return Ok(None) };
-          let accepted = accepts(predicate, lift(found.clone(), page.clone())).await?;
-          Ok::<_, napi::Error>(accepted.then_some(found))
-        };
-        events.first_accepted(awaited, timeout, asking).await
-      },
+    let wait = match matcher.map(MatcherSpec::build).transpose()? {
+      Some(matcher) => wait.matching(move |found| matcher.matches(url_of(found))),
+      None => wait,
     };
-    Ok(lift(found.into_napi()??, page))
+    options.first(wait, |found| lift(found, page.clone())).await
   })
   .build(&env)
 }
@@ -313,53 +387,17 @@ impl Page {
     &self,
     env: napi::Env,
     event: String,
-    options_or_predicate: Option<
-      napi::bindgen_prelude::Either3<
-        f64,
-        napi::bindgen_prelude::Function<'_, PageWaitForEventResult, PredReturn>,
-        napi::bindgen_prelude::Object<'_>,
-      >,
-    >,
+    options_or_predicate: WaitOptionsArg<'_, PageWaitForEventResult>,
   ) -> Result<napi::bindgen_prelude::AsyncBlock<PageWaitForEventResult>> {
-    use napi::bindgen_prelude::Either3;
-    let mut timeout_ms: Option<f64> = None;
-    let mut predicate = None;
-    let mut signal = None;
-    match options_or_predicate {
-      None => {},
-      Some(Either3::A(t)) => timeout_ms = Some(t),
-      Some(Either3::B(f)) => {
-        predicate = Some(predicate_tsfn(&f)?);
-      },
-      Some(Either3::C(obj)) => {
-        timeout_ms = obj.get::<f64>("timeout")?;
-        signal = crate::abort::take(&mut Some(obj.get::<crate::abort::Signal>("signal")?));
-        if let Some(f) =
-          obj.get::<napi::bindgen_prelude::Function<'_, PageWaitForEventResult, PredReturn>>("predicate")?
-        {
-          predicate = Some(predicate_tsfn(&f)?);
-        }
-      },
-    }
     let page = self.inner.clone();
     let mut event = event;
     event.make_ascii_lowercase();
     // Listening from the call, before the promise is returned.
-    let mut wait = page.wait_for_event(event);
-    if let Some(timeout) = timeout_ms {
-      wait = wait.timeout(crate::types::f64_to_u64(timeout));
-    }
-    napi::bindgen_prelude::AsyncBlockBuilder::new(crate::abort::race(signal, async move {
-      let Some(predicate) = predicate else {
-        return Ok(live_event_arg(&page, wait.await.into_napi()?));
-      };
-      let (predicate, page) = (&predicate, &page);
-      let found = wait.first_accepted(|ev| async move {
-        let accepted = accepts(predicate, live_event_arg(page, ev.clone())).await?;
-        Ok::<_, napi::Error>(accepted.then_some(ev))
-      });
-      Ok(live_event_arg(page, found.await.into_napi()??))
-    }))
+    let wait = page.wait_for_event(event);
+    let options = WaitOptions::parse(options_or_predicate)?;
+    napi::bindgen_prelude::AsyncBlockBuilder::new(async move {
+      options.first(wait, |event| live_event_arg(&page, event)).await
+    })
     .build(&env)
   }
 
@@ -379,7 +417,7 @@ impl Page {
   /// `helper.waitForEvent` in
   /// `packages/playwright-core/src/server/helper.ts`.
   #[napi(
-    ts_args_type = "urlOrPredicate: string | RegExp | ((response: Response) => boolean | Promise<boolean>), timeoutMs?: number",
+    ts_args_type = "urlOrPredicate: string | RegExp | ((response: Response) => boolean | Promise<boolean>), options?: number | { timeout?: number; signal?: AbortSignal }",
     ts_return_type = "Promise<Response>"
   )]
   pub fn wait_for_response(
@@ -390,18 +428,14 @@ impl Page {
       crate::types::JsRegExpLike,
       napi::bindgen_prelude::Function<'_, crate::identity::ResponseObject, PredReturn>,
     >,
-    timeout_ms: Option<f64>,
+    options: WaitTimeout,
   ) -> Result<napi::bindgen_prelude::AsyncBlock<crate::identity::ResponseObject>> {
     wait_for_exchange(
       &self.inner,
       env,
-      "response",
+      self.inner.wait_for_event(ferridriver::event::Response),
       url,
-      timeout_ms,
-      |event| match event {
-        ferridriver::events::PageEvent::Response(response) => Some(response),
-        _ => None,
-      },
+      options,
       ferridriver::network::Response::url,
       crate::identity::ResponseObject::of_page,
     )
