@@ -154,6 +154,12 @@ struct StampedEvent<E> {
 
 static EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
+/// This moment among the events of every emitter: later than all that were
+/// emitted, earlier than all to come.
+pub(crate) fn now() -> u64 {
+  EVENT_SEQUENCE.fetch_add(1, Ordering::SeqCst)
+}
+
 /// One count for every emitter: the bindings keep the callbacks of all
 /// pages, contexts and browsers by listener id alone.
 static NEXT_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
@@ -794,7 +800,7 @@ impl<E: EmitterEvent> EventSubscription<E> {
     self.rx.recv().await.map(|stamped| stamped.event)
   }
 
-  #[cfg(test)]
+  /// [`Self::recv`] with when it was emitted, to compare with [`now`].
   pub(crate) async fn recv_stamped(&mut self) -> Option<(E, u64)> {
     self.rx.recv().await.map(|stamped| (stamped.event, stamped.sequence))
   }

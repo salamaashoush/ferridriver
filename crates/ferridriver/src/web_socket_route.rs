@@ -169,6 +169,8 @@ struct WsRouteState {
   frame_id: Option<String>,
   callbacks: Mutex<WsCallbacks>,
   connected: AtomicBool,
+  /// When it was made, by [`crate::events::now`].
+  made: u64,
 }
 
 impl WsRouteState {
@@ -222,6 +224,7 @@ impl WebSocketRoute {
         frame_id,
         callbacks: Mutex::new(WsCallbacks::default()),
         connected: AtomicBool::new(false),
+        made: crate::events::now(),
       }),
     }
   }
@@ -564,21 +567,20 @@ impl PageWsRouter {
   /// the page closes — the page-side mock is gone, so close the route's
   /// user-facing side cleanly and drop it from the active map. Holds a
   /// `Weak` so the listener never extends the router's life (the durable
-  /// owner stays the exposed-binding closure). Every event is handled
-  /// synchronously — a blocked listener would process a navigation event
-  /// late and tear down a route the NEW document just created.
+  /// owner stays the exposed-binding closure). It may hear of a navigation
+  /// only after the new document has made a socket, which stays.
   fn spawn_lifecycle_listener(router: &Arc<Self>) {
     let mut rx = router.page.events().subscribe();
     let weak = Arc::downgrade(router);
     tokio::spawn(async move {
-      while let Some(event) = rx.recv().await {
+      while let Some((event, emitted)) = rx.recv_stamped().await {
         let Some(router) = weak.upgrade() else { break };
         match event {
           crate::events::PageEvent::FrameNavigated(info) => {
-            router.frame_context_gone(&info.frame_id);
+            router.frame_context_gone(&info.frame_id, emitted);
           },
           crate::events::PageEvent::FrameDetached { frame_id } => {
-            router.frame_context_gone(&frame_id);
+            router.frame_context_gone(&frame_id, emitted);
           },
           crate::events::PageEvent::Close => {
             router.all_contexts_gone();
@@ -590,12 +592,12 @@ impl PageWsRouter {
     });
   }
 
-  fn frame_context_gone(&self, frame_id: &str) {
+  fn frame_context_gone(&self, frame_id: &str, when: u64) {
     let gone: Vec<WebSocketRoute> = {
       let mut active = self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
       let ids: Vec<String> = active
         .iter()
-        .filter(|(_, r)| r.inner.frame_id.as_deref() == Some(frame_id))
+        .filter(|(_, r)| r.inner.frame_id.as_deref() == Some(frame_id) && r.inner.made < when)
         .map(|(id, _)| id.clone())
         .collect();
       ids.iter().filter_map(|id| active.remove(id)).collect()
