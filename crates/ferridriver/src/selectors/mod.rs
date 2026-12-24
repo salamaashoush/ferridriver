@@ -374,6 +374,17 @@ pub(crate) async fn ensure_aria_support(page: &AnyPage, frame_id: Option<&str>) 
 
 // ─── Query functions ────────────────────────────────────────────────────────
 
+/// `error`, which the engine threw while it ran `selector`: an
+/// [`FerriError::InvalidSelector`] where the selector was the reason.
+pub(crate) fn thrown_over(selector: &str, error: FerriError) -> FerriError {
+  let message = error.to_string();
+  let Some((_, reason)) = message.split_once("Invalid selector: ") else {
+    return error;
+  };
+  // Firefox's protocol appends a stack to a message that has none.
+  FerriError::invalid_selector(selector, reason.lines().next().unwrap_or_default())
+}
+
 /// Query all elements matching a rich selector inside the execution
 /// context of `frame_id` (or the main frame when `None`). Returns
 /// lightweight info; injects the engine JS on first use.
@@ -399,7 +410,7 @@ pub async fn query_all(page: &AnyPage, selector: &str, frame_id: Option<&str>) -
     let val: serde_json::Value =
       serde_json::from_str(&result_str).map_err(|e| FerriError::Backend(format!("Parse selector results: {e}")))?;
     if let Some(err) = val.get("error").and_then(|e| e.as_str()) {
-      return Err(FerriError::evaluation(err.to_string()));
+      return Err(thrown_over(selector, FerriError::evaluation(err)));
     }
   }
   let elements: Vec<MatchedElement> =
@@ -447,7 +458,16 @@ pub async fn query_one(page: &AnyPage, selector: &str, strict: bool, frame_id: O
   page
     .evaluate_to_element(&js, frame_id)
     .await
-    .map_err(|_| FerriError::element_not_found(selector))
+    .map_err(|error| not_found_or_invalid(selector, error))
+}
+
+/// What a lookup that got no element says: that there is none, unless the
+/// engine could not run the selector.
+fn not_found_or_invalid(selector: &str, error: FerriError) -> FerriError {
+  match thrown_over(selector, error) {
+    error @ FerriError::InvalidSelector { .. } => error,
+    _ => FerriError::element_not_found(selector),
+  }
 }
 
 /// Query a single element using pre-built JS (avoids re-parsing the selector).
@@ -477,7 +497,7 @@ pub async fn query_one_prebuilt(
     if msg.contains("strict mode violation") {
       err
     } else {
-      FerriError::element_not_found(selector_display)
+      not_found_or_invalid(selector_display, err)
     }
   })
 }
@@ -560,7 +580,8 @@ pub async fn normalize_selector(page: &AnyPage, selector: &str, frame_id: Option
     Some(fid) => page.evaluate_in_frame(&js, fid).await,
     None => page.evaluate(&js).await,
   };
-  match decode_resolve_one(result?, selector) {
+  let resolved = result.map_err(|error| thrown_over(selector, error))?;
+  match decode_resolve_one(resolved, selector) {
     Err(error) => Err(matches_named(error, page, selector, frame_id).await),
     resolved => resolved,
   }
@@ -596,7 +617,8 @@ pub async fn generate_locator(
     Some(fid) => page.evaluate_in_frame(&js, fid).await,
     None => page.evaluate(&js).await,
   };
-  match decode_resolve_one(result?, selector) {
+  let resolved = result.map_err(|error| thrown_over(selector, error))?;
+  match decode_resolve_one(resolved, selector) {
     Err(error) => Err(matches_named(error, page, selector, frame_id).await),
     resolved => resolved,
   }
@@ -665,9 +687,11 @@ pub async fn set_highlights(
   frame_id: Option<&str>,
 ) -> Result<()> {
   let mut list = Vec::with_capacity(entries.len());
+  let mut selectors = Vec::with_capacity(entries.len());
   for (selector, style) in entries {
     let parts: serde_json::Value = serde_json::from_str(&build_parts_json(&parse(selector)?))?;
     list.push(serde_json::json!({ "parts": parts, "cssStyle": style }));
+    selectors.push(selector.as_str());
   }
   if !list.is_empty() {
     page.ensure_engine_injected().await?;
@@ -677,7 +701,9 @@ pub async fn set_highlights(
     "window.__fd && window.__fd.setHighlights({})",
     serde_json::Value::Array(list)
   );
-  run_void(page, &js, frame_id).await
+  run_void(page, &js, frame_id)
+    .await
+    .map_err(|error| thrown_over(&selectors.join(", "), error))
 }
 
 /// Hide the element highlight overlay in `frame_id`'s execution context.
@@ -738,17 +764,17 @@ pub fn build_read_js(parts_json: &str, strict: bool, js_body: &str, fd: &str) ->
   // backend then serialised that again.
   if !strict {
     return format!(
-      "(function() {{ var el = {fd}.selOne({parts_json}); if (!el) return {{{MISSING_KEY}: 1}}; \
-       try {{ {js_body} }} catch (e) {{ return {{{ERROR_KEY}: String(e && e.message || e)}}; }} }})()"
+      "(function() {{ try {{ var el = {fd}.selOne({parts_json}); if (!el) return {{{MISSING_KEY}: 1}}; \
+       {js_body} }} catch (e) {{ return {{{ERROR_KEY}: String(e && e.message || e)}}; }} }})()"
     );
   }
   format!(
-    "(function() {{ \
+    "(function() {{ try {{ \
        var __a = {fd}.selAll({parts_json}); \
        if (__a.length > 1) return {{{STRICT_KEY}: __a.length}}; \
        if (!__a.length) return {{{MISSING_KEY}: 1}}; \
        var el = __a[0]; \
-       try {{ return {{{VALUE_KEY}: (function() {{ {js_body} }})()}}; }} \
+       return {{{VALUE_KEY}: (function() {{ {js_body} }})()}}; }} \
        catch (e) {{ return {{{ERROR_KEY}: String(e && e.message || e)}}; }} \
      }})()"
   )
@@ -780,7 +806,7 @@ pub fn decode_read_result(raw: Option<serde_json::Value>, selector: &str) -> Res
     return Ok(None);
   }
   if let Some(message) = value.get(ERROR_KEY).and_then(serde_json::Value::as_str) {
-    return Err(FerriError::evaluation(message));
+    return Err(thrown_over(selector, FerriError::evaluation(message)));
   }
   if let Some(count) = value.get(STRICT_KEY).and_then(serde_json::Value::as_u64) {
     return Err(FerriError::strict(

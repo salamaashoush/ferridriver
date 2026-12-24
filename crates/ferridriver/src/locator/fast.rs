@@ -390,7 +390,10 @@ impl Locator {
               return Err(Box::pin(self.strict_violation(count)).await);
             }
             if let Some(error) = answer.error {
-              return Err(crate::error::FerriError::backend(error));
+              return Err(selectors::thrown_over(
+                &self.selector,
+                crate::error::FerriError::backend(error),
+              ));
             }
             let inner = rframe.page().inner();
             match answer.result.as_deref() {
@@ -676,7 +679,10 @@ impl Locator {
       return Ok(PointerPrepVerdict::AlreadyDone);
     }
     if let Some(err) = parsed.error {
-      return Err(crate::error::FerriError::backend(err));
+      return Err(selectors::thrown_over(
+        &self.selector,
+        crate::error::FerriError::backend(err),
+      ));
     }
     if parsed.actionable != Some(true) {
       let reason = parsed.reason.as_deref().unwrap_or("notfound");

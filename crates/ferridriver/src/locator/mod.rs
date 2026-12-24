@@ -238,6 +238,9 @@ macro_rules! retry_resolve {
                       },
                     }
                   },
+                  ::std::result::Result::Err(__err @ $crate::error::FerriError::InvalidSelector { .. }) => {
+                    break 'retry ::std::result::Result::Err(__err);
+                  },
                   ::std::result::Result::Err(__err) => {
                     // Strict-mode violation: the engine threw
                     // `strict mode violation: <count>` from inside `selOne`.
@@ -995,7 +998,11 @@ impl Locator {
         // A strict-mode breach is settled: more elements will not
         // become fewer, so retrying only burns the timeout before
         // reporting the same thing.
-        Err(e) if e.is_strict_mode_violation() => return Err(e),
+        Err(
+          e @ (crate::error::FerriError::StrictModeViolation { .. } | crate::error::FerriError::InvalidSelector { .. }),
+        ) => {
+          return Err(e);
+        },
         // Element not found, frame not ready, or eval failed -- retry
         // if attempts remain.
         Ok(Some(serde_json::Value::Null) | None) | Err(_) if i < Self::RETRY_BACKOFFS_MS.len() - 1 => {},

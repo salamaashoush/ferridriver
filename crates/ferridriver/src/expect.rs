@@ -179,7 +179,10 @@ async fn judge(
     return Err(crate::selectors::matches_named(error, page.inner(), effective, frame_id).await);
   }
   if let Some(message) = envelope.error {
-    return Err(FerriError::evaluation(message));
+    return Err(crate::selectors::thrown_over(
+      effective,
+      FerriError::evaluation(message),
+    ));
   }
   let mut outcome = if envelope.missing == Some(true) {
     expect_nothing_matched(params)

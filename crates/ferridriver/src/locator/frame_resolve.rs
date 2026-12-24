@@ -82,14 +82,19 @@ pub(super) async fn resolve_in_any_frame(
   }
   let mut matched: Vec<(crate::frame::Frame, String)> = Vec::new();
   for start in starts {
-    let Ok((frame, rest)) = resolve_frame_hops(start, selector).await else {
-      continue;
+    let (frame, rest) = match resolve_frame_hops(start, selector).await {
+      Ok(resolved) => resolved,
+      Err(error @ crate::error::FerriError::InvalidSelector { .. }) => return Err(error),
+      Err(_) => continue,
     };
     if matched.iter().any(|(seen, _)| seen.id() == frame.id()) {
       continue;
     }
-    if count_in(&frame, &rest).await.is_ok_and(|n| n > 0) {
-      matched.push((frame, rest));
+    match count_in(&frame, &rest).await {
+      Ok(0) => {},
+      Ok(_) => matched.push((frame, rest)),
+      Err(error @ crate::error::FerriError::InvalidSelector { .. }) => return Err(error),
+      Err(_) => {},
     }
   }
   if matched.len() > 1 {
@@ -128,7 +133,8 @@ pub(super) async fn count_in(frame: &crate::frame::Frame, selector: &str) -> Res
     inner.evaluate(&js).await
   } else {
     inner.evaluate_in_frame(&js, frame.id()).await
-  }?
+  }
+  .map_err(|error| selectors::thrown_over(selector, error))?
   .and_then(|v| v.as_u64())
   .unwrap_or(0);
   Ok(usize::try_from(val).unwrap_or(usize::MAX))

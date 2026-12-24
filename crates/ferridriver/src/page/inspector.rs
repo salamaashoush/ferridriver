@@ -134,12 +134,17 @@ impl Page {
       let mut entries = self.lock_highlights();
       entries.retain(|e| !(e.frame_id == frame_id && e.selector == selector));
       entries.push(HighlightEntry {
-        frame_id,
+        frame_id: Arc::clone(&frame_id),
         selector: selector.to_string(),
         style,
       });
     }
-    self.apply_highlights().await?;
+    let applied = self.apply_highlights().await;
+    if let Err(error @ crate::error::FerriError::InvalidSelector { .. }) = applied {
+      self.remove_highlight(&frame_id, selector).await?;
+      return Err(error);
+    }
+    applied?;
     self.keep_highlights_applied();
     Ok(())
   }

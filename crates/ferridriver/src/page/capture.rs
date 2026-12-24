@@ -442,7 +442,7 @@ impl Page {
   ///
   /// Returns an error if the element is not found.
   pub async fn find_element(&self, selector: &str) -> Result<crate::backend::AnyElement> {
-    self.shared.inner.find_element(selector).await
+    crate::selectors::query_one(&self.shared.inner, selector, false, None).await
   }
 
   // ── Emulation ───────────────────────────────────────────────────────────

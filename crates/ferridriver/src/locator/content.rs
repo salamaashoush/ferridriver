@@ -740,7 +740,8 @@ impl Locator {
     let probe = format!("() => window.__fd.selAll({parts_json})");
     let array_handle = frame
       .evaluate_handle_serialized(&probe, crate::protocol::SerializedArgument::default(), Some(true))
-      .await?;
+      .await
+      .map_err(|error| selectors::thrown_over(&selector, error))?;
     let result = array_handle.evaluate_serialized(fn_source, arg, is_function).await;
     let _ = array_handle.dispose().await;
     result

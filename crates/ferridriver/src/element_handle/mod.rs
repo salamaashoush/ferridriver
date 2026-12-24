@@ -541,20 +541,21 @@ impl ElementHandle {
     arg: SerializedArgument,
   ) -> Result<SerializedValue> {
     self.ensure_live()?;
-    let sel_escaped =
-      serde_json::to_string(selector).map_err(|e| FerriError::Backend(format!("$eval selector escape: {e}")))?;
+    let found = self.subtree_query(selector).await?;
+    let sel_escaped = serde_json::to_string(selector)?;
     // Probe expression returns the matched element as a handle or
     // throws — identical error shape to Playwright's server-side
     // evalOnSelector handler.
     let probe = format!(
-      "el => {{ const r = el.querySelector({sel_escaped}); \
+      "el => {{ const r = {found}[0]; \
         if (!r) throw new Error('failed to find element matching selector ' + {sel_escaped}); \
         return r; }}"
     );
     let match_handle = self
       .js_handle
       .evaluate_handle_serialized(&probe, SerializedArgument::default(), Some(true))
-      .await?;
+      .await
+      .map_err(|error| crate::selectors::thrown_over(selector, error))?;
     let result = match_handle.evaluate_serialized(fn_source, arg, None).await;
     // Best-effort intermediate cleanup — do not let a dispose error
     // mask the primary outcome.
@@ -603,19 +604,26 @@ impl ElementHandle {
     arg: SerializedArgument,
   ) -> Result<SerializedValue> {
     self.ensure_live()?;
-    let sel_escaped =
-      serde_json::to_string(selector).map_err(|e| FerriError::Backend(format!("$$eval selector escape: {e}")))?;
-    let probe = format!("el => Array.from(el.querySelectorAll({sel_escaped}))");
+    let probe = format!("el => {}", self.subtree_query(selector).await?);
     let array_handle = self
       .js_handle
       .evaluate_handle_serialized(&probe, SerializedArgument::default(), Some(true))
-      .await?;
+      .await
+      .map_err(|error| crate::selectors::thrown_over(selector, error))?;
     let result = array_handle.evaluate_serialized(fn_source, arg, None).await;
     let _ = array_handle.dispose().await;
     result
   }
 
   // ── $ / $$ (Playwright: elementHandle.$ / $$) ─────────────────────────
+
+  /// The array of what `selector` matches below `el`, as an expression for
+  /// a function of this element.
+  async fn subtree_query(&self, selector: &str) -> Result<String> {
+    let parts = crate::selectors::build_parts_json(&crate::selectors::parse(selector)?);
+    self.page().inner().ensure_engine_injected().await?;
+    Ok(format!("window.__fd._exec({parts}, el)"))
+  }
 
   /// Playwright: `elementHandle.$(selector): Promise<ElementHandle | null>`
   /// (`packages/playwright-core/src/client/elementHandle.ts`).
@@ -633,13 +641,12 @@ impl ElementHandle {
 
   async fn query_selector_named(&self, selector: &str) -> Result<Option<ElementHandle>> {
     self.ensure_live()?;
-    let sel_escaped = serde_json::to_string(selector)
-      .map_err(|e| FerriError::Backend(format!("query_selector selector escape: {e}")))?;
-    let expr = format!("el => el.querySelector({sel_escaped})");
+    let expr = format!("el => {}[0] ?? null", self.subtree_query(selector).await?);
     let handle = self
       .js_handle
       .evaluate_handle_serialized(&expr, SerializedArgument::default(), Some(true))
-      .await?;
+      .await
+      .map_err(|error| crate::selectors::thrown_over(selector, error))?;
     if let Some(eh) = handle.as_element() {
       return Ok(Some(eh));
     }
@@ -665,13 +672,12 @@ impl ElementHandle {
 
   async fn query_selector_all_named(&self, selector: &str) -> Result<Vec<ElementHandle>> {
     self.ensure_live()?;
-    let sel_escaped = serde_json::to_string(selector)
-      .map_err(|e| FerriError::Backend(format!("query_selector_all selector escape: {e}")))?;
-    let expr = format!("el => Array.from(el.querySelectorAll({sel_escaped}))");
+    let expr = format!("el => {}", self.subtree_query(selector).await?);
     let array_handle = self
       .js_handle
       .evaluate_handle_serialized(&expr, SerializedArgument::default(), Some(true))
-      .await?;
+      .await
+      .map_err(|error| crate::selectors::thrown_over(selector, error))?;
     // The array's own enumerable properties are its numeric indices;
     // each indexed property handle is a DOM element. Non-element
     // properties (e.g. `length`, which is non-enumerable on arrays and
@@ -915,7 +921,7 @@ impl ElementHandle {
 
   /// Playwright: `elementHandle.waitForSelector(selector, options?)`
   /// (`packages/playwright-core/src/client/elementHandle.ts`).
-  /// Polls `el.querySelector(selector)` within this element's subtree
+  /// Looks for `selector` within this element's subtree
   /// until it returns a non-null result or the timeout fires. Returns
   /// `None` only for the `state: 'detached' | 'hidden'` variants; our
   /// MVP implements the default `state: 'visible' | 'attached'` path —
@@ -954,9 +960,7 @@ impl ElementHandle {
       Some(tokio::time::Instant::now() + std::time::Duration::from_millis(resolved_timeout))
     };
 
-    let sel_escaped =
-      serde_json::to_string(selector).map_err(|e| FerriError::Backend(format!("wait_for_selector escape: {e}")))?;
-    let probe_expr = format!("el => el.querySelector({sel_escaped})");
+    let probe_expr = format!("el => {}[0] ?? null", self.subtree_query(selector).await?);
 
     let backoffs_ms: [u64; 7] = [0, 0, 20, 50, 100, 100, 500];
     let mut idx: usize = 0;
@@ -995,7 +999,8 @@ impl ElementHandle {
           let result = self
             .js_handle
             .evaluate_handle_serialized(&probe_expr, SerializedArgument::default(), Some(true))
-            .await?;
+            .await
+            .map_err(|error| crate::selectors::thrown_over(selector, error))?;
           if let Some(eh) = result.as_element() {
             return Ok(Some(eh));
           }

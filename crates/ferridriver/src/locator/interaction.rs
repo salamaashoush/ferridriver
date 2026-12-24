@@ -927,6 +927,7 @@ impl Locator {
               Err(_) => None,
             }
           },
+          Err(error @ crate::error::FerriError::InvalidSelector { .. }) => return Err(error),
           Err(_) => None,
         };
         let answer = answer
@@ -951,6 +952,14 @@ impl Locator {
           .and_then(serde_json::Value::as_u64)
         {
           return Err(Box::pin(self.strict_violation(count)).await);
+        }
+        if let Some(error) = answer
+          .as_ref()
+          .and_then(|answer| answer.get("error"))
+          .and_then(serde_json::Value::as_str)
+        {
+          let error = crate::error::FerriError::evaluation(error);
+          return Err(selectors::thrown_over(&self.selector, error));
         }
         // No frame, no engine or no document to ask: nothing is attached.
         if matches!(

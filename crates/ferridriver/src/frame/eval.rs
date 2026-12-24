@@ -385,7 +385,8 @@ impl Frame {
     );
     let match_handle = self
       .evaluate_handle_untraced(&probe, crate::protocol::SerializedArgument::default(), Some(true))
-      .await?;
+      .await
+      .map_err(|error| crate::selectors::thrown_over(selector, error))?;
     let result = match_handle.evaluate_serialized(fn_source, arg, is_function).await;
     let _ = match_handle.dispose().await;
     result
@@ -437,7 +438,8 @@ impl Frame {
     let probe = format!("() => window.__fd.selAll({parts_json})");
     let array_handle = self
       .evaluate_handle_untraced(&probe, crate::protocol::SerializedArgument::default(), Some(true))
-      .await?;
+      .await
+      .map_err(|error| crate::selectors::thrown_over(selector, error))?;
     let result = array_handle.evaluate_serialized(fn_source, arg, is_function).await;
     let _ = array_handle.dispose().await;
     result

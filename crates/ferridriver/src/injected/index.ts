@@ -101,6 +101,7 @@ function partToSelectorString(p: SelectorPart): string {
 
     switch (engine) {
       case 'text':
+        if (body.startsWith('/') && body.lastIndexOf('/') > 0) return `text=${body}`;
         return `internal:text=${escapeForTextSelector(rawBody, isExact)}`;
       case 'label':
         return `internal:label=${escapeForTextSelector(rawBody, isExact)}`;
@@ -182,45 +183,17 @@ function parseSelectorCached(inj: InjectedScript, selectorStr: string): ParsedSe
   return parsed;
 }
 
+/** The host reads the words before the reason: `selectors::thrown_over`. */
+function invalidSelector(inj: InjectedScript, e: any): Error {
+  return inj.createStacklessError('Invalid selector: ' + String(e && e.message || e));
+}
+
 function executeSelector(parts: SelectorPart[], root: Node): Element[] {
-  const selectorStr = partsToSelectorString(parts);
+  const inj = getInjected();
   try {
-    const inj = getInjected();
-    const parsed = parseSelectorCached(inj, selectorStr);
-    return inj.querySelectorAll(parsed, root);
-  } catch {
-    // Fallback: try each part as CSS
-    let current: Element[] = root === document ? [document.documentElement] : [root as Element];
-    for (const part of parts) {
-      if (part.engine === 'nth') {
-        const idx = parseInt(part.body, 10);
-        current = (idx >= 0 && idx < current.length) ? [current[idx]] : [];
-        continue;
-      }
-      const next: Element[] = [];
-      const seen = new Set<Element>();
-      for (const el of current) {
-        let found: Element[] = [];
-        try {
-          if (part.engine === 'css') found = [...el.querySelectorAll(part.body)];
-          else if (part.engine === 'xpath') {
-            const doc = el.ownerDocument || document;
-            const it = doc.evaluate(part.body.startsWith('/') ? '.' + part.body : part.body, el, null, XPathResult.ORDERED_NODE_ITERATOR_TYPE);
-            for (let n = it.iterateNext(); n; n = it.iterateNext()) {
-              if (n.nodeType === Node.ELEMENT_NODE) found.push(n as Element);
-            }
-          } else if (part.engine === 'id') {
-            const e = document.getElementById(part.body);
-            if (e) found = [e];
-          }
-        } catch {}
-        for (const f of found) {
-          if (!seen.has(f)) { seen.add(f); next.push(f); }
-        }
-      }
-      current = next;
-    }
-    return current;
+    return inj.querySelectorAll(parseSelectorCached(inj, partsToSelectorString(parts)), root);
+  } catch (e: any) {
+    throw invalidSelector(inj, e);
   }
 }
 
@@ -1217,35 +1190,6 @@ if (!(window.__fd instanceof Object)) {
       return JSON.stringify({ hit: 'done', changed: checkedOf(el) === targetChecked });
     },
 
-    /**
-     * Paint `color` over every element a screenshot `mask` selector
-     * resolves to, tagging each overlay with `tag` so the teardown can
-     * remove exactly what it added. Mirrors Playwright's
-     * `injected.addMaskedElements(elements, color)`, driven from
-     * `server/screenshotter.ts::_maskElements`.
-     *
-     * Resolution goes through the selector engine, not
-     * `document.querySelectorAll`: a mask takes Locators, so `getByRole`,
-     * `internal:has-text`, `xpath=` and every other engine has to resolve
-     * here. A DOM-only query silently matched nothing for all of them and
-     * the capture came back unmasked.
-     */
-    addMaskedElements(selector: string, color: string, tag: string) {
-      let elements: Element[] = [];
-      try {
-        const inj = getInjected();
-        elements = inj.querySelectorAll(inj.parseSelector(selector), document);
-      } catch {
-        try { elements = [...document.querySelectorAll(selector)]; } catch { return; }
-      }
-      for (const el of elements) {
-        const r = el.getBoundingClientRect();
-        const o = document.createElement('div');
-        o.className = tag;
-        o.style.cssText = `all: initial; position: fixed; left: ${r.left}px; top: ${r.top}px; width: ${r.width}px; height: ${r.height}px; background: ${color}; z-index: 2147483647; pointer-events: none;`;
-        document.body.appendChild(o);
-      }
-    },
     selCount(parts: SelectorPart[]) { return executeSelector(parts, document).length; },
     scrollInfo() {
       return JSON.stringify({ scrollY: window.scrollY, scrollHeight: document.documentElement.scrollHeight, viewportHeight: window.innerHeight });
@@ -1296,10 +1240,14 @@ if (!(window.__fd instanceof Object)) {
     // a CSS string.
     setHighlights(entries: { parts: SelectorPart[]; cssStyle?: string }[]) {
       const inj = getInjected();
-      inj.setHighlights(entries.map(e => ({
-        selector: inj.parseSelector(partsToSelectorString(e.parts)),
-        cssStyle: e.cssStyle,
-      })));
+      const parse = (parts: SelectorPart[]) => {
+        try {
+          return inj.parseSelector(partsToSelectorString(parts));
+        } catch (e: any) {
+          throw invalidSelector(inj, e);
+        }
+      };
+      inj.setHighlights(entries.map(e => ({ selector: parse(e.parts), cssStyle: e.cssStyle })));
     },
     hideHighlight() {
       if (_injected) _injected.hideHighlight();
