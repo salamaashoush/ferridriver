@@ -91,6 +91,12 @@ impl<O> From<LocatorBuilder<O>> for Locator {
   }
 }
 
+impl<O> From<&LocatorBuilder<O>> for Locator {
+  fn from(builder: &LocatorBuilder<O>) -> Self {
+    (**builder).clone()
+  }
+}
+
 macro_rules! lazy_setter {
   ($opts:path, $name:ident, $ty:ty) => {
     impl LocatorBuilder<$opts> {

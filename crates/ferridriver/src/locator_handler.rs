@@ -35,7 +35,7 @@ impl crate::page::Page {
   /// # use ferridriver::prelude::*;
   /// # async fn example(browser: Browser, context: BrowserContext, page: Page, locator: Locator, frame: Frame) -> Result<()> {
   /// page
-  ///   .add_locator_handler(&page.get_by_text("Subscribe?"), |overlay| async move {
+  ///   .add_locator_handler(page.get_by_text("Subscribe?"), |overlay| async move {
   ///     overlay.get_by_role("button").name("No thanks").click().await
   ///   })
   ///   .times(1)
@@ -50,10 +50,10 @@ impl crate::page::Page {
   #[track_caller]
   pub fn add_locator_handler<Fut: Future<Output = Result<()>> + Send + 'static>(
     &self,
-    locator: &Locator,
+    locator: impl Into<Locator>,
     handler: impl Fn(Locator) -> Fut + Send + Sync + 'static,
   ) -> crate::action::Action<'_, AddLocatorHandlerOptions, crate::disposable::Disposable> {
-    let locator = locator.clone();
+    let locator = locator.into();
     crate::action::Action::new(move |options| {
       let handler: LocatorHandlerFn = Arc::new(move |overlay| Box::pin(handler(overlay)));
       Box::pin(async move { self.register_locator_handler(&locator, handler, options) })

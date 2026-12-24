@@ -225,3 +225,41 @@ pub(crate) async fn conversions(browser: &Browser) -> anyhow::Result<()> {
   elsewhere.close().await?;
   Ok(())
 }
+
+/// A locator goes in by value or by reference, one just built included, and
+/// so does what a page function is called with.
+pub(crate) async fn references(context: &BrowserContext) -> anyhow::Result<()> {
+  let page = context.new_page().await?;
+  page
+    .set_content(
+      "<button>Save</button><i>note</i><ul><li><b>x</b></li><li></li></ul>
+      <p draggable=true style='width:40px;height:20px'>drag</p><div style='width:80px;height:40px'>drop</div>
+      <script>document.querySelector('div').ondragover = event => event.preventDefault();
+      document.querySelector('div').ondrop = () => window.drops = (window.drops ?? 0) + 1;</script>",
+    )
+    .await?;
+  let (button, note) = (page.locator("button"), page.locator("i"));
+  ensure!(button.or(&note).count().await? == 2);
+  ensure!(button.or(note).count().await? == 2);
+  ensure!(button.and(page.get_by_role("button").name("Save")).count().await? == 1);
+  ensure!(button.and(&page.get_by_text("Save")).count().await? == 1);
+  let (items, bold) = (page.locator("li"), page.locator("b"));
+  ensure!(items.filter().has(&bold).count().await? == 1);
+  ensure!(items.filter().has(bold).count().await? == 1);
+  let target = page.locator("div");
+  page.locator("p").drag_to(&target).await?;
+  page.locator("p").drag_to(target).await?;
+  ensure!(page.evaluate::<u8>("() => window.drops").await? == 2);
+
+  let name = String::from("Ada");
+  for greeting in [
+    page.evaluate::<String>("name => 'hi ' + name").arg(&name).await?,
+    page.evaluate("name => 'hi ' + name").arg("Ada").await?,
+    page.evaluate("([name]) => 'hi ' + name").arg([name]).await?,
+  ] {
+    ensure!(greeting == "hi Ada");
+  }
+  ensure!(page.evaluate::<i32>("n => n + 1").arg(2).await? == 3);
+  page.close().await?;
+  Ok(())
+}

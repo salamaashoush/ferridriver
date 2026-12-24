@@ -6,7 +6,7 @@
 //! page.evaluate::<()>("() => window.scrollTo(0, 0)").await?;
 //!
 //! let list = page.evaluate_handle("() => window.list").await?;
-//! let third: Option<String> = page.evaluate("([list, n]) => list[n]").arg(&(&list, 2)).await?;
+//! let third: Option<String> = page.evaluate("([list, n]) => list[n]").arg((&list, 2)).await?;
 //! ```
 //!
 //! The source is a function or an expression. Its result has to fit the
@@ -37,8 +37,8 @@ impl<O, T> Action<'_, PageCall<O>, T> {
   ///
   /// Where the function is called with an element or an object of its own,
   /// the argument comes after it: `(element, arg) => ...`.
-  pub fn arg(self, arg: &(impl Serialize + ?Sized)) -> Self {
-    self.with(|call| call.arg = Some(argument_from_serde(arg)))
+  pub fn arg(self, arg: impl Serialize) -> Self {
+    self.with(|call| call.arg = Some(argument_from_serde(&arg)))
   }
 }
 

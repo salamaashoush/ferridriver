@@ -479,7 +479,7 @@ impl Locator {
   /// cannot be resolved within the configured timeout, or forwards
   /// the page-side evaluate error.
   ///
-  /// The argument and the options chain as setters: `.arg(&3)`,
+  /// The argument and the options chain as setters: `.arg(3)`,
   /// `.timeout(5_000)`.
   #[track_caller]
   pub fn evaluate<'a, T: serde::de::DeserializeOwned + 'a>(

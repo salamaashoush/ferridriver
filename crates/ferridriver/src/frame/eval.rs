@@ -189,7 +189,7 @@ impl Frame {
   /// turns truthy before the deadline; page-side exceptions from the
   /// function itself are forwarded.
   ///
-  /// The argument and the options chain as setters: `.arg(&3)`,
+  /// The argument and the options chain as setters: `.arg(3)`,
   /// `.polling(100)`, `.timeout(5_000)`.
   #[track_caller]
   pub fn wait_for_function(

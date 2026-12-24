@@ -272,6 +272,12 @@ macro_rules! retry_resolve {
   }};
 }
 
+impl From<&Locator> for Locator {
+  fn from(locator: &Locator) -> Self {
+    locator.clone()
+  }
+}
+
 /// Outcome of [`Locator::match_aria_snapshot`] — whether the template
 /// matched, plus the rendered live tree for the failure message.
 #[derive(Debug, Clone)]
@@ -750,11 +756,8 @@ impl Locator {
   /// Unlike CSS `:is()`, this works for every selector engine including
   /// `text=`, `role=`, `label=`, `testid=`, and chained rich selectors.
   #[must_use]
-  pub fn or(&self, other: &Locator) -> Locator {
-    self.chain(&format!(
-      "internal:or={}",
-      serde_json::to_string(&other.selector).unwrap_or_else(|_| format!("{:?}", other.selector))
-    ))
+  pub fn or(&self, other: impl Into<Locator>) -> Locator {
+    self.chain(&format!("internal:or={}", json_quote(&other.into().selector)))
   }
 
   /// Creates a new locator that matches elements matched by **both** this
@@ -765,11 +768,8 @@ impl Locator {
   /// which narrows scope to descendants; `and` requires the same element to
   /// satisfy both selectors.
   #[must_use]
-  pub fn and(&self, other: &Locator) -> Locator {
-    self.chain(&format!(
-      "internal:and={}",
-      serde_json::to_string(&other.selector).unwrap_or_else(|_| format!("{:?}", other.selector))
-    ))
+  pub fn and(&self, other: impl Into<Locator>) -> Locator {
+    self.chain(&format!("internal:and={}", json_quote(&other.into().selector)))
   }
 
   // ── All matches ─────────────────────────────────────────────────────────

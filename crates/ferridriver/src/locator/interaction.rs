@@ -1113,9 +1113,16 @@ impl Locator {
   /// Returns an error if either element cannot be found, bounding box
   /// coordinates cannot be read, or the drag operation fails.
   #[track_caller]
-  pub fn drag_to(&self, target: &Locator) -> crate::action::Action<'static, crate::options::DragAndDropOptions, ()> {
+  pub fn drag_to(
+    &self,
+    target: impl Into<Locator>,
+  ) -> crate::action::Action<'static, crate::options::DragAndDropOptions, ()> {
+    self.drag_to_action(target.into())
+  }
+
+  #[track_caller]
+  fn drag_to_action(&self, target: Locator) -> crate::action::Action<'static, crate::options::DragAndDropOptions, ()> {
     let locator = self.clone();
-    let target = target.clone();
     crate::action::Action::new(move |opts| Box::pin(async move { locator.drag_to_impl(&target, Some(opts)).await }))
   }
 

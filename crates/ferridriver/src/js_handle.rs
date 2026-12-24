@@ -361,7 +361,7 @@ impl JSHandle {
   /// The function is called with the object, then with the argument:
   ///
   /// ```ignore
-  /// let nth: String = list.evaluate("(list, n) => list[n]").arg(&2).await?;
+  /// let nth: String = list.evaluate("(list, n) => list[n]").arg(2).await?;
   /// ```
   ///
   /// # Errors
