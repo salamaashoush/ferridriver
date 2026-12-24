@@ -2,10 +2,11 @@
 
 use std::sync::Arc;
 
+use futures::FutureExt as _;
+
 use crate::error::Result;
 
 use super::Frame;
-use super::navigation::deadline_after;
 
 impl Frame {
   // ── Evaluation (frame-scoped) ────────────────────────────────────────
@@ -132,10 +133,10 @@ impl Frame {
   /// truthy value, then returns that value as a
   /// [`crate::js_handle::JSHandle`]. `options.polling` is `'raf'`
   /// (default) — one poll per animation frame — or a number of
-  /// milliseconds between polls. Probe errors from a navigating frame
-  /// (context destroyed) re-poll against the new document, mirroring
-  /// Playwright's rerunnable-task re-install; other page-side
-  /// exceptions propagate immediately.
+  /// milliseconds between polls. The page polls by itself, so a wait is
+  /// one round trip and the function is not called again after its truthy
+  /// answer. A navigation starts the poll over in the new document;
+  /// page-side exceptions propagate immediately.
   ///
   /// # Errors
   ///
@@ -200,66 +201,65 @@ impl Frame {
     options: Option<crate::options::WaitForFunctionOptions>,
   ) -> Result<crate::js_handle::JSHandle> {
     let opts = options.unwrap_or_default();
-    let polling = opts.polling.unwrap_or(crate::options::Polling::Raf);
-    let timeout = opts.timeout.unwrap_or_else(|| self.page.default_timeout());
-    let deadline = deadline_after(timeout);
-    // Truthiness is decided page-side (`!!`) so objects, NaN, and
-    // empty-string edge cases follow JS semantics exactly instead of a
-    // lossy serialized-value reconstruction.
-    // `None` auto-detects as Playwright's predicate does: a source that
-    // evaluates to a function is called with `arg`, anything else is the
-    // value itself (`server/frames.ts::waitForFunctionExpression`).
-    let probe = match is_function {
-      Some(true) => format!("arg => !!(({fn_source})(arg))"),
-      Some(false) => format!("!!({fn_source})"),
-      None => format!("arg => {{ const r = ({fn_source}); return !!(typeof r === 'function' ? r(arg) : r); }}"),
+    let (interval, pause) = match opts.polling.unwrap_or(crate::options::Polling::Raf) {
+      crate::options::Polling::Raf => ("null".to_string(), std::time::Duration::from_millis(16)),
+      crate::options::Polling::Interval(ms) => (ms.max(1).to_string(), std::time::Duration::from_millis(ms.max(1))),
     };
-    let probe_is_function = is_function != Some(false);
-    let expired = || deadline.is_some_and(|d| tokio::time::Instant::now() >= d);
-    let timed_out = || crate::error::FerriError::timeout(format!("waiting for function: {fn_source}"), timeout);
-    crate::operation_budget::scoped(timeout, || format!("waiting for function: {fn_source}"), async move {
+    let timeout = opts.timeout.unwrap_or_else(|| self.page.default_timeout());
+    // The caller's source is part of the evaluated text, so it is compiled
+    // once and a page whose policy forbids `eval` can still run it again.
+    let source = crate::js_handle::normalize_evaluation_expression(fn_source, is_function);
+    let source = match is_function {
+      Some(true) => format!("({source}\n)"),
+      Some(false) | None => format!("() => ({source}\n)"),
+    };
+    let is_function = is_function.map_or("null", |is| if is { "true" } else { "false" });
+    let main = self.is_main_frame();
+    let mut poll = PagePoll::new(self, main);
+    let id = poll.id;
+    let poll_js = format!("arg => window.__fd.pollFunction({id}, {interval}, {is_function}, {source}, arg)");
+    let waited = crate::operation_budget::scoped(timeout, || format!("waiting for function: {fn_source}"), async {
+      let mut events = self.page.events().subscribe();
       loop {
-        if expired() {
-          return Err(timed_out());
+        let frame = self.live(main);
+        let mut attempt = std::pin::pin!(self.page.traced_as(
+          "Frame",
+          "evaluateHandle",
+          serde_json::json!({ "expression": fn_source }),
+          frame.evaluate_handle_untraced(&poll_js, arg.clone(), Some(true)),
+        ));
+        let settled = loop {
+          tokio::select! {
+            biased;
+            settled = &mut attempt => break Some(settled),
+            left = self.document_left(main, &mut events) => left?,
+          }
+          // WebKit never answers a call whose document went away. The page
+          // answers in order, so once it says that nothing polls here, an
+          // answer to the attempt has come or never will.
+          let polling = frame
+            .backend_eval_expr(&format!("!!window.__fd && window.__fd.isPolling({id})"))
+            .await;
+          if !matches!(polling, Ok(Some(serde_json::Value::Bool(true)))) {
+            break attempt.as_mut().now_or_never();
+          }
+        };
+        match settled {
+          Some(Err(e)) if left_its_document(&e) => {},
+          Some(settled) => return settled,
+          None => {},
         }
-        match self.evaluate(&probe, arg.clone(), Some(probe_is_function)).await {
-          Ok(value) => {
-            if crate::protocol::result_to_serde::<bool>(&value).unwrap_or(false) {
-              break;
-            }
-          },
-          Err(e) => {
-            if !crate::locator::is_retryable_action_error(&e.to_string()) {
-              return Err(e);
-            }
-          },
-        }
-        match polling {
-          crate::options::Polling::Interval(ms) => {
-            tokio::time::sleep(std::time::Duration::from_millis(ms.max(1))).await;
-          },
-          crate::options::Polling::Raf => {
-            // One animation frame between polls; a failing round-trip
-            // (frame mid-navigation) degrades to a frame-length sleep.
-            if self
-              .evaluate(
-                "() => new Promise(f => requestAnimationFrame(() => f(1)))",
-                crate::protocol::SerializedArgument::default(),
-                Some(true),
-              )
-              .await
-              .is_err()
-            {
-              tokio::time::sleep(std::time::Duration::from_millis(16)).await;
-            }
-          },
+        if let Ok(left) = tokio::time::timeout(pause, self.document_left(main, &mut events)).await {
+          left?;
         }
       }
-      // Materialize the truthy result as a handle. The function runs once
-      // more; waitForFunction predicates are truthy-stable by contract.
-      self.evaluate_handle(fn_source, arg, is_function).await
     })
-    .await
+    .await;
+    match &waited {
+      Err(crate::error::FerriError::Timeout { .. } | crate::error::FerriError::Aborted { .. }) => poll.stop().await,
+      _ => poll.settled(),
+    }
+    waited
   }
 
   /// Playwright: `frame.$eval(selector, pageFunction, arg?): Promise<R>`
@@ -510,6 +510,65 @@ impl Frame {
       .as_element()
       .ok_or_else(|| crate::error::FerriError::evaluation("the added tag did not come back as an element"))
   }
+}
+
+/// Whether an evaluation ended because its document did.
+fn left_its_document(error: &crate::error::FerriError) -> bool {
+  let message = error.to_string();
+  crate::locator::is_retryable_action_error(&message)
+    || message.contains("navigated or closed")
+    || message.contains("connection closed before reply")
+    || message.contains("Missing injected script")
+}
+
+/// A `pollFunction` running in a frame. It is told to stop when the wait it
+/// belongs to is given up, also by dropping it, so that the caller's function
+/// is not called any more.
+struct PagePoll {
+  frame: Frame,
+  main: bool,
+  id: u64,
+  running: bool,
+}
+
+impl PagePoll {
+  /// How long a page that does not answer holds back the error of the wait.
+  /// The order to stop is on the wire by then, ahead of whatever comes next.
+  const STOP_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
+
+  fn new(frame: &Frame, main: bool) -> Self {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    Self {
+      frame: frame.clone(),
+      main,
+      id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+      running: true,
+    }
+  }
+
+  fn settled(&mut self) {
+    self.running = false;
+  }
+
+  async fn stop(&mut self) {
+    let _ = tokio::time::timeout(Self::STOP_GRACE, stop_polling(self.frame.live(self.main), self.id)).await;
+    self.settled();
+  }
+}
+
+impl Drop for PagePoll {
+  fn drop(&mut self) {
+    if self.running
+      && let Ok(runtime) = tokio::runtime::Handle::try_current()
+    {
+      runtime.spawn(stop_polling(self.frame.live(self.main), self.id));
+    }
+  }
+}
+
+async fn stop_polling(frame: Frame, id: u64) {
+  let stop = format!("window.__fd && window.__fd.stopPolling({id})");
+  let _ = frame.backend_eval_expr(&stop).await;
 }
 
 fn missing_tag_source() -> crate::error::FerriError {

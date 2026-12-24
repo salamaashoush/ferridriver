@@ -749,6 +749,52 @@ function waitForChange(budgetMs: number): Promise<boolean> {
   });
 }
 
+const polls = new Map<number, () => void>();
+
+/**
+ * Playwright's `waitForFunctionExpression` loop (`server/frames.ts`): call
+ * `source` every animation frame, or every `polling` milliseconds, until it
+ * answers with something truthy, and resolve with that very answer. The host
+ * ends a wait it gave up on with `stopPolling(id)`.
+ */
+function pollFunction(
+  id: number,
+  polling: number | null,
+  isFunction: boolean | null,
+  source: any,
+  arg: unknown,
+): Promise<unknown> {
+  const builtins = (window as any).__pwClock?.builtins ?? initialBuiltins;
+  stopPolling(id);
+  return new Promise((resolve, reject) => {
+    const stop = () => resolve(undefined);
+    polls.set(id, stop);
+    const next = () => {
+      if (polls.get(id) !== stop) return;
+      try {
+        let answer = source(arg);
+        if (isFunction === null && typeof answer === 'function') answer = answer(arg);
+        if (!answer) {
+          if (polling === null) builtins.requestAnimationFrame(next);
+          else builtins.setTimeout(next, polling);
+          return;
+        }
+        resolve(answer);
+      } catch (error) {
+        reject(error);
+      }
+      polls.delete(id);
+    };
+    next();
+  });
+}
+
+function stopPolling(id: number): void {
+  const stop = polls.get(id);
+  polls.delete(id);
+  stop?.();
+}
+
 /**
  * Count requests that are STILL IN FLIGHT.
  *
@@ -1255,6 +1301,9 @@ if (!(window.__fd instanceof Object)) {
     awaitStates,
     waitForState,
     waitForChange,
+    pollFunction,
+    stopPolling,
+    isPolling: (id: number) => polls.has(id),
     selectOption,
     selectOptions,
     getOptions,

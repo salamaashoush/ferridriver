@@ -173,6 +173,26 @@ impl Frame {
     info.frame_id == *self.id || (main && info.parent_frame_id.is_none())
   }
 
+  /// Returns when this frame's document is replaced, and fails when the
+  /// frame is detached or the page closes. `main` as for [`Self::live`].
+  pub(super) async fn document_left(
+    &self,
+    main: bool,
+    events: &mut crate::events::EventSubscription<crate::events::PageEvent>,
+  ) -> Result<()> {
+    use crate::events::PageEvent;
+    loop {
+      match events.recv().await {
+        Some(PageEvent::FrameNavigated(info)) if self.is_described_by(&info, main) => return Ok(()),
+        Some(PageEvent::FrameDetached { frame_id }) if !main && frame_id == *self.id => {
+          return Err(crate::error::FerriError::backend("Frame was detached"));
+        },
+        Some(PageEvent::Close) | None => return Err(crate::error::FerriError::target_closed(None)),
+        Some(_) => {},
+      }
+    }
+  }
+
   async fn navigated(
     &self,
     mut events: crate::events::EventSubscription<crate::events::PageEvent>,
