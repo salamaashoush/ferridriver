@@ -677,7 +677,7 @@ impl Worker {
       });
     }
 
-    let (outcome, should_retry) = Box::pin(self.run_attempt(browser, custom_pool, &assignment, max_attempts)).await;
+    let (outcome, should_retry) = Box::pin(self.run_attempt(browser, custom_pool, &assignment)).await;
     self.finish(outcome, should_retry, assignment)
   }
 
@@ -958,7 +958,6 @@ impl Worker {
     browser: &Arc<crate::runner::BrowserHandle>,
     custom_pool: &FixturePool,
     assignment: &TestAssignment,
-    max_attempts: u32,
   ) -> (TestOutcome, bool) {
     let test = &assignment.test;
     let test_id = &test.id;
@@ -1054,7 +1053,6 @@ impl Worker {
     let settled = Settled {
       start,
       started_at,
-      max_attempts,
       interrupted,
       artifacts,
       teardown_errors,
@@ -1507,7 +1505,6 @@ impl Worker {
     let Settled {
       start,
       started_at,
-      max_attempts,
       interrupted,
       artifacts,
       teardown_errors,
@@ -1948,7 +1945,6 @@ struct AttemptEnd {
 struct Settled {
   start: Instant,
   started_at: SystemTime,
-  max_attempts: u32,
   /// The browser calls a timeout interrupted.
   interrupted: Vec<ferridriver::trace::PendingCall>,
   artifacts: Artifacts,

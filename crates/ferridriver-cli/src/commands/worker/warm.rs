@@ -85,7 +85,9 @@ impl WorkerState {
       guard.drain().map(|(_, cached)| cached.session_pool).collect()
     };
     for session_pool in pools {
-      session_pool.teardown().await;
+      if let Err(error) = session_pool.teardown().await {
+        tracing::warn!(target: "ferridriver::worker", "{error}");
+      }
     }
   }
 

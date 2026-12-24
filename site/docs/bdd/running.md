@@ -66,6 +66,7 @@ ferridriver init --bdd
 | `--step-timeout MS` | Override per-step timeout in milliseconds |
 | `--max-failures N` | Stop the run after `N` failures |
 | `--fail-fast` | Stop immediately after the first failure |
+| `--pass-with-no-tests` | Succeed when no scenario matches, which otherwise fails the run |
 | `--repeat-each N` | Run each scenario `N` times |
 | `--forbid-only` | Fail the run when any scenario is tagged `@only` (CI guard) |
 | `--shuffle [SEED]` | Run scenarios in random order, optionally with a reproducible seed |

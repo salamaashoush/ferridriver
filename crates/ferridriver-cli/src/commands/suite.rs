@@ -36,6 +36,7 @@ pub(crate) fn apply_shared(
 ) -> anyhow::Result<()> {
   overrides.project_filter.clone_from(&runner.project);
   overrides.workers = runner.workers;
+  overrides.pass_with_no_tests = runner.pass_with_no_tests;
   overrides.update_snapshots = runner.update_snapshots;
   overrides.update_source_method = runner.update_source_method;
   overrides.ignore_snapshots = runner.ignore_snapshots;

@@ -200,7 +200,8 @@ When multiple hooks share the same `order` (including the default `0`), `Before*
 
 - **Failing `Before` hook:** The scenario is marked failed, its steps do not execute, and all matching `After` hooks still run.
 - **Failing `After` hook:** The scenario is marked failed even if every step passed, and subsequent `After` hooks still run.
-- **`BeforeAll` / `AfterAll` failures:** Failures stay isolated and do not cascade into unrelated suites.
+- **Failing `BeforeAll` hook:** The scenarios it was to prepare fail with its error.
+- **Failing `AfterAll` hook or worker fixture teardown:** The run fails with its error, whatever its scenarios did.
 
 ## Learn more
 

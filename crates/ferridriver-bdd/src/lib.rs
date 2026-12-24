@@ -220,8 +220,11 @@ async fn run_bdd(mut run: Box<HarnessRun>) -> i32 {
     issues,
   } = plans;
   if plan.total_tests == 0 && project_plans.values().all(|p| p.total_tests == 0) && !overrides.list_only {
-    eprintln!("no scenarios found");
-    return 0;
+    if overrides.pass_with_no_tests || config.pass_with_no_tests {
+      return ferridriver_test::exit::PASSED;
+    }
+    eprintln!("Error: No tests found");
+    return ferridriver_test::exit::FAILED;
   }
 
   let strict = config.strict;
@@ -241,8 +244,19 @@ async fn run_bdd(mut run: Box<HarnessRun>) -> i32 {
     return list_scenarios(&runner, &plan, &issues, strict, list_format);
   }
   let code = runner.run_with_signals(plan).await;
-  js::teardown_worker_sessions().await;
-  code
+  finish_sessions(code).await
+}
+
+/// Tear down the step VMs still alive after the run. `code` is the run's
+/// status, which a teardown that fails makes an infrastructure failure.
+async fn finish_sessions(code: i32) -> i32 {
+  match js::teardown_worker_sessions().await {
+    Ok(()) => code,
+    Err(error) => {
+      eprintln!("Error: {error}");
+      ferridriver_test::exit::worst(code, ferridriver_test::exit::INFRASTRUCTURE)
+    },
+  }
 }
 
 /// Fold the BDD-only environment variables and flags into `config`.
@@ -379,8 +393,7 @@ async fn run_bdd_watch(
   };
   // Worker VMs outlive the individual cycles, so their `AfterAll`
   // hooks and worker-scoped fixtures are torn down once, here.
-  js::teardown_worker_sessions().await;
-  code
+  finish_sessions(code).await
 }
 
 /// `bdd --list`: the scenarios a run would execute, each with the steps no
@@ -603,9 +616,8 @@ pub async fn build_bdd_plan(
     feature::FeatureSet::discover_and_parse_with_language(&patterns, &config.test_ignore, config.language.as_deref())
       .map_err(|e| PlanError::Usage(format!("feature discovery error: {e}")))?;
   if feature_set.features.is_empty() {
-    // Not an error: one-shot runs report "no scenarios found" and exit
-    // 0 (pre-watch behavior); watch cycles simply idle until the next
-    // change.
+    // Not an error here: a watch cycle idles until the next change, and a
+    // one-shot run decides on the plans of every project together.
     eprintln!("no feature files found matching: {patterns:?}");
     return Ok(BddPlan {
       plan: ferridriver_test::model::TestPlan::default(),

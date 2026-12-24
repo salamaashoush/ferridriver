@@ -96,6 +96,7 @@ Shared by `test` and `bdd`:
 --test-id ID               Run only the test matching this stable ID from `--list --format json` (repeatable)
 --test-list FILE           File of stable test IDs to run, one per line
 --fail-fast                Stop after the first failure
+--pass-with-no-tests       Succeed when the selection holds no tests, which otherwise fails
 --reporter SPEC            Replace configured reporters (`list`, `line`, `dot`, `progress`, `github`, `tap`,
                            `tap-flat`, `teamcity`, `usage`, `null`, `json`, `junit`, `html`, `blob`, `markdown`,
                            `ctrf`, `perfetto`, `allure`, `rerun`, `cucumber-json`, `messages`, `stream`;

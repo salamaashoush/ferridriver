@@ -1642,6 +1642,11 @@ type WorkerSessions = DashMap<SessionKey, Arc<WorkerSessionCell>>;
 type SessionKey = (u32, u64, Option<Arc<str>>);
 static WORKER_SESSIONS: OnceLock<WorkerSessions> = OnceLock::new();
 
+/// What went wrong tearing down a VM the worker had moved on from, by worker
+/// and step graph. The scenario running by then is not to blame, so it
+/// waits for the worker's own teardown.
+static EVICTION_ERRORS: OnceLock<DashMap<(u32, u64), Vec<String>>> = OnceLock::new();
+
 /// Content key for a compiled step bundle.
 fn bundle_key(bundle: &CompiledBundle) -> u64 {
   use std::hash::{Hash, Hasher};
@@ -1721,36 +1726,52 @@ pub fn bdd_sidecars() -> Vec<ferridriver_script::sidecar::SidecarSpec> {
 
 /// Finish sessions left after an interrupted run. Normal workers register
 /// cleanup with their fixture scope, before their browser closes.
-pub async fn teardown_worker_sessions() {
-  let Some(map) = WORKER_SESSIONS.get() else { return };
-  let keys: Vec<SessionKey> = map.iter().map(|entry| entry.key().clone()).collect();
-  for key in keys {
-    teardown_worker_session(key).await;
-  }
+///
+/// # Errors
+///
+/// Every `AfterAll` hook and worker fixture teardown that failed, joined.
+pub async fn teardown_worker_sessions() -> Result<(), String> {
+  teardown_sessions_where(|_| true).await
 }
 
-async fn teardown_worker_sessions_for(worker_index: u32, bundle_key: u64) {
-  let Some(map) = WORKER_SESSIONS.get() else { return };
+/// Tear down every session whose key `chosen` picks, all of them even when
+/// one fails.
+async fn teardown_sessions_where(chosen: impl Fn(&SessionKey) -> bool) -> Result<(), String> {
+  let Some(map) = WORKER_SESSIONS.get() else {
+    return Ok(());
+  };
   let keys: Vec<SessionKey> = map
     .iter()
     .map(|entry| entry.key().clone())
-    .filter(|k| k.0 == worker_index && k.1 == bundle_key)
+    .filter(|key| chosen(key))
     .collect();
+  let mut errors = Vec::new();
   for key in keys {
-    teardown_worker_session(key).await;
+    errors.extend(teardown_worker_session(key).await.err());
+  }
+  if errors.is_empty() {
+    Ok(())
+  } else {
+    Err(errors.join("; "))
   }
 }
 
-async fn teardown_worker_session(key: SessionKey) {
-  let Some(map) = WORKER_SESSIONS.get() else { return };
-  let Some((_, cell)) = map.remove(&key) else { return };
-  let Some(session) = cell.get() else { return };
-  let worker = key.0;
-  if let Err(e) = session.after_all().await {
-    tracing::warn!(target: "ferridriver::bdd", worker, error = %e, "AfterAll hook failed");
-  }
-  if let Err(e) = session.teardown_worker_fixtures().await {
-    tracing::warn!(target: "ferridriver::bdd", worker, error = %e, "worker fixture teardown failed");
+async fn teardown_worker_session(key: SessionKey) -> Result<(), String> {
+  let Some((_, cell)) = WORKER_SESSIONS.get().and_then(|map| map.remove(&key)) else {
+    return Ok(());
+  };
+  let Some(session) = cell.get() else { return Ok(()) };
+  let hooks = session
+    .after_all()
+    .await
+    .map_err(|e| format!("AfterAll hook failed: {e}"));
+  let fixtures = session
+    .teardown_worker_fixtures()
+    .await
+    .map_err(|e| format!("worker fixture teardown failed: {e}"));
+  match (hooks, fixtures) {
+    (Err(hooks), Err(fixtures)) => Err(format!("{hooks}; {fixtures}")),
+    (hooks, fixtures) => hooks.and(fixtures),
   }
 }
 
@@ -1786,8 +1807,17 @@ async fn worker_session(
       token as _,
       Arc::new(move |_| {
         Box::pin(async move {
-          teardown_worker_sessions_for(worker_index, bundle_key).await;
-          Ok(())
+          let last = teardown_sessions_where(|key| key.0 == worker_index && key.1 == bundle_key).await;
+          let earlier = EVICTION_ERRORS
+            .get()
+            .and_then(|errors| errors.remove(&(worker_index, bundle_key)))
+            .map_or_default(|(_, errors)| errors);
+          let errors: Vec<String> = earlier.into_iter().chain(last.err()).collect();
+          if errors.is_empty() {
+            Ok(())
+          } else {
+            Err(ferridriver::FerriError::backend(errors.join("; ")))
+          }
         })
       }),
     );
@@ -1805,13 +1835,14 @@ async fn worker_session(
     // A worker runs one feature/scenario at a time: any previous VM for this
     // `(worker_index, bundle_key)` is finished, so tear it down and drop its
     // OS thread immediately (at most 1 live VM per worker).
-    let finished: Vec<SessionKey> = map
-      .iter()
-      .map(|entry| entry.key().clone())
-      .filter(|key| key.0 == worker_index && key.1 == bundle_key && key.2 != scope_key)
-      .collect();
-    for key in finished {
-      teardown_worker_session(key).await;
+    let finished =
+      teardown_sessions_where(|key| key.0 == worker_index && key.1 == bundle_key && key.2 != scope_key).await;
+    if let Err(error) = finished {
+      EVICTION_ERRORS
+        .get_or_init(DashMap::new)
+        .entry((worker_index, bundle_key))
+        .or_default()
+        .push(error);
     }
   }
 
@@ -2103,7 +2134,8 @@ fn build_js_test_case(
 
       if scenario_isolated {
         drop(session);
-        teardown_worker_session(session_key).await;
+        let teardown = teardown_worker_session(session_key).await.map_err(TestFailure::msg);
+        return outcome.and(teardown);
       }
       outcome
     })

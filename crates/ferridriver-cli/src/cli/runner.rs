@@ -83,6 +83,10 @@ pub(crate) struct RunnerArgs {
   #[arg(long, help_heading = "Run")]
   pub fail_fast: bool,
 
+  /// Succeed when the selection holds no tests, which otherwise fails.
+  #[arg(long, help_heading = "Selection")]
+  pub pass_with_no_tests: bool,
+
   /// Reporter name, repeatable (e.g. `--reporter line --reporter junit`),
   /// optionally with a target: `--reporter junit=results.xml`.
   ///

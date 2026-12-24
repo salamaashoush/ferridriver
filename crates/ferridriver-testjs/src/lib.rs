@@ -429,8 +429,10 @@ impl SessionPool {
           Arc::new(move |_| {
             let sessions = Arc::clone(&sessions);
             Box::pin(async move {
-              sessions.teardown_worker(worker_index).await;
-              Ok(())
+              sessions
+                .teardown_worker(worker_index)
+                .await
+                .map_err(ferridriver::FerriError::backend)
             })
           }),
         );
@@ -465,27 +467,36 @@ impl SessionPool {
 
   /// Resume every suspended worker-scoped fixture and drop the cached
   /// sessions. Call once after `TestRunner::run` returns.
-  pub async fn teardown(&self) {
+  ///
+  /// # Errors
+  ///
+  /// Every worker fixture teardown that failed, joined.
+  pub async fn teardown(&self) -> Result<(), String> {
     let _ = self
       .seed
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
       .take();
     let workers: Vec<u32> = self.slots.iter().map(|entry| *entry.key()).collect();
+    let mut errors = Vec::new();
     for worker in workers {
-      self.teardown_worker(worker).await;
+      errors.extend(self.teardown_worker(worker).await.err());
+    }
+    if errors.is_empty() {
+      Ok(())
+    } else {
+      Err(errors.join("; "))
     }
   }
 
-  async fn teardown_worker(&self, worker: u32) {
+  async fn teardown_worker(&self, worker: u32) -> Result<(), String> {
     let Some((_, cell)) = self.slots.remove(&worker) else {
-      return;
+      return Ok(());
     };
-    if let Some(session) = cell.get()
-      && let Err(e) = ferridriver_script::teardown_worker_fixtures(&session.vm_handle()).await
-    {
-      tracing::warn!(target: "ferridriver::testjs", worker, error = %e.message, "worker fixture teardown failed");
-    }
+    let Some(session) = cell.get() else { return Ok(()) };
+    ferridriver_script::teardown_worker_fixtures(&session.vm_handle())
+      .await
+      .map_err(|e| format!("worker fixture teardown failed: {}", self.bundle.format_error(&e)))
   }
 }
 
@@ -682,8 +693,10 @@ pub async fn run_ts_tests_with(mut config: TestConfig, overrides: CliOverrides) 
           .lock()
           .unwrap_or_else(std::sync::PoisonError::into_inner)
           .take();
-        if let Some(pool) = previous {
-          pool.teardown().await;
+        if let Some(pool) = previous
+          && let Err(error) = pool.teardown().await
+        {
+          eprintln!("Error: {error}");
         }
         match build_ts_plan(&config, &cwd).await {
           Ok(Some((plan, pool))) => {
@@ -741,8 +754,13 @@ pub async fn run_ts_tests_with(mut config: TestConfig, overrides: CliOverrides) 
   let code = ferridriver_test::runner::TestRunner::with_hooks(config, hooks, overrides)
     .run_with_signals(plan)
     .await;
-  pool.teardown().await;
-  code
+  match pool.teardown().await {
+    Ok(()) => code,
+    Err(error) => {
+      eprintln!("Error: {error}");
+      ferridriver_test::exit::worst(code, ferridriver_test::exit::INFRASTRUCTURE)
+    },
+  }
 }
 
 #[cfg(test)]

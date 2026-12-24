@@ -95,19 +95,21 @@ pub fn translate_features(
 
 fn build_feature_hooks(registry: &Arc<StepRegistry>, feature_tags: &[String], config: &TestConfig) -> Hooks {
   Hooks {
-    before_all: suite_hook(registry, HookPoint::BeforeAll, feature_tags, config)
+    before_all: [HookPoint::BeforeAll, HookPoint::BeforeFeature]
       .into_iter()
+      .filter_map(|point| suite_hook(registry, point, feature_tags, config))
       .collect(),
-    after_all: suite_hook(registry, HookPoint::AfterAll, feature_tags, config)
+    after_all: [HookPoint::AfterFeature, HookPoint::AfterAll]
       .into_iter()
+      .filter_map(|point| suite_hook(registry, point, feature_tags, config))
       .collect(),
     before_each: Vec::new(),
     after_each: Vec::new(),
   }
 }
 
-/// The feature's `BeforeAll`/`AfterAll` hook, or `None` when no registered
-/// hook applies to it, so the runner opens no suite browser context for a
+/// The hooks of `point` around the feature, or `None` when no registered
+/// one applies to it, so the runner opens no suite browser context for a
 /// feature that has nothing to run there.
 fn suite_hook(
   registry: &Arc<StepRegistry>,

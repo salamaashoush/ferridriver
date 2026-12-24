@@ -268,8 +268,10 @@ async fn load_or_get_spec_plan(
       )
       .map(|old| old.session_pool)
   };
-  if let Some(old_pool) = evicted_pool {
-    old_pool.teardown().await;
+  if let Some(old_pool) = evicted_pool
+    && let Err(error) = old_pool.teardown().await
+  {
+    tracing::warn!(target: "ferridriver::worker", "{error}");
   }
   Ok(plan)
 }
