@@ -247,21 +247,24 @@ fn dispatch_event<E: EmitterEvent>(
       shared.consumers.fetch_sub(removed, Ordering::SeqCst);
     }
   }
+  let call = |cb: Arc<dyn Fn(E) + Send + Sync>, event: E| {
+    let _ = crate::callback::contained(|| cb(event));
+  };
   // No lock held while invoking callbacks — they may reenter the
   // emitter (on/off/subscribe/emit).
   if lock_or_recover(&shared.subscribers).is_empty() {
     // No raw subscribers: the last listener takes the event by move.
     let last = fired.pop();
     for cb in fired.drain(..) {
-      cb(event.clone());
+      call(cb, event.clone());
     }
     if let Some(cb) = last {
-      cb(event);
+      call(cb, event);
     }
     return;
   }
   for cb in fired.drain(..) {
-    cb(event.clone());
+    call(cb, event.clone());
   }
   let mut subscribers = lock_or_recover(&shared.subscribers);
   let before = subscribers.len();

@@ -548,7 +548,7 @@ fn emit_close(inner: &SessionInner) {
     registry.close.drain(..).map(|l| l.callback).collect()
   };
   for cb in close_cbs {
-    cb();
+    let _ = crate::callback::contained(|| cb());
   }
 }
 
@@ -597,7 +597,7 @@ fn dispatch(inner: &SessionInner, message: &CdpMessage) {
     && let Some(event) = message.event()
   {
     for callback in typed {
-      callback(event);
+      let _ = crate::callback::contained(|| callback(event));
     }
   }
   if method_cbs.is_empty() && wildcard_cbs.is_empty() {
@@ -608,27 +608,27 @@ fn dispatch(inner: &SessionInner, message: &CdpMessage) {
   let wildcard_count = wildcard_cbs.len();
   if method_count == 1 && wildcard_count == 0 {
     if let Some(cb) = method_cbs.into_iter().next() {
-      cb(params);
+      let _ = crate::callback::contained(|| cb(params));
     }
     return;
   }
   if method_count == 0 && wildcard_count == 1 {
     if let Some(cb) = wildcard_cbs.into_iter().next() {
-      cb(method.to_string(), params);
+      let _ = crate::callback::contained(|| cb(method.to_string(), params));
     }
     return;
   }
   for cb in method_cbs {
-    cb(params.clone());
+    let _ = crate::callback::contained(|| cb(params.clone()));
   }
   if !wildcard_cbs.is_empty() {
     let method_owned = method.to_string();
     for (idx, cb) in wildcard_cbs.into_iter().enumerate() {
       if idx + 1 == wildcard_count {
-        cb(method_owned, params);
+        let _ = crate::callback::contained(|| cb(method_owned, params));
         break;
       }
-      cb(method_owned.clone(), params.clone());
+      let _ = crate::callback::contained(|| cb(method_owned.clone(), params.clone()));
     }
   }
 }

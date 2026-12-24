@@ -1,7 +1,10 @@
 //! A panic in a caller's callback is the caller's: the request is
-//! aborted, and the page's call is rejected. Only a Rust program can panic here, the script and Node
+//! aborted, the page's call is rejected, and the listeners behind it hear the
+//! event. Only a Rust program can panic here, the script and Node
 //! bindings answer with the error a callback threw.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ferridriver::prelude::*;
@@ -71,6 +74,35 @@ async fn callbacks(browser: BrowserType) -> anyhow::Result<()> {
   Ok(())
 }
 
+async fn listeners(browser: BrowserType) -> anyhow::Result<()> {
+  let browser = browser.launch().headless(true).await?;
+  let context = browser.new_context().await?;
+  let page = context.new_page().await?;
+  let (first, second) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let (seen, heard) = (Arc::clone(&first), Arc::clone(&second));
+  page.on(event::Console, move |message| {
+    seen.fetch_add(1, Ordering::SeqCst);
+    assert!(message.text() != "one", "a listener");
+  });
+  page.on(event::Console, move |_| {
+    heard.fetch_add(1, Ordering::SeqCst);
+  });
+  let last = page
+    .wait_for_event(event::Console)
+    .matching(|message| message.text() == "three");
+  page
+    .evaluate::<()>("() => { console.log('one'); console.log('two'); console.log('three'); }")
+    .await?;
+  soon("the last message", last).await??;
+  // The page's other events come over the same dispatcher.
+  let popup = page.expect_popup(|| page.evaluate::<()>("() => { window.open('about:blank'); }"));
+  soon("the popup", popup).await??;
+  assert_eq!(first.load(Ordering::SeqCst), 3);
+  assert_eq!(second.load(Ordering::SeqCst), 3);
+  browser.close().await?;
+  Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_callback_that_panics_holds_nobody_up_in_chromium() -> anyhow::Result<()> {
   callbacks(chromium()).await
@@ -84,4 +116,19 @@ async fn a_callback_that_panics_holds_nobody_up_in_firefox() -> anyhow::Result<(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_callback_that_panics_holds_nobody_up_in_webkit() -> anyhow::Result<()> {
   callbacks(webkit()).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listener_that_panics_leaves_the_others_theirs_in_chromium() -> anyhow::Result<()> {
+  listeners(chromium()).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listener_that_panics_leaves_the_others_theirs_in_firefox() -> anyhow::Result<()> {
+  listeners(firefox()).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listener_that_panics_leaves_the_others_theirs_in_webkit() -> anyhow::Result<()> {
+  listeners(webkit()).await
 }
