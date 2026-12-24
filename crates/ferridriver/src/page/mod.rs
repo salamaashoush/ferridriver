@@ -126,7 +126,6 @@ pub(crate) struct PageShared {
   context_ref: Option<crate::context::BrowserContext>,
   /// Human-readable `reason` passed to the last `close({ reason })` call,
   /// surfaced on subsequent `TargetClosed` errors — Playwright parity.
-  close_reason: Mutex<Option<String>>,
   /// Client-side frame tree cache. Playwright keeps `Page._frames`,
   /// `Frame._parentFrame`, `Frame._url`, `Frame._detached` etc. up to
   /// date via wire-level `frameAttached`/`frameDetached`/`frameNavigated`
@@ -209,7 +208,6 @@ impl Page {
       strict_selectors: std::sync::atomic::AtomicBool::new(false),
       locate_only_visible: std::sync::atomic::AtomicBool::new(false),
       context_ref,
-      close_reason: Mutex::new(None),
       frame_cache,
       video: Mutex::new(None),
       locator_handlers: crate::locator_handler::LocatorHandlerRegistry::default(),
@@ -541,11 +539,11 @@ impl Page {
   /// Costs nothing when nobody is recording, observing or gating —
   /// [`crate::trace::begin_action`] returns `None` and the future is
   /// awaited as-is.
-  pub(crate) fn traced<'a, T: 'a>(
+  pub(crate) fn traced<'a, T: Send + 'a>(
     &'a self,
     method: &'a str,
     params: serde_json::Value,
-    op: impl std::future::Future<Output = Result<T>> + 'a,
+    op: impl std::future::Future<Output = Result<T>> + Send + 'a,
   ) -> impl std::future::Future<Output = Result<T>> + 'a {
     self.traced_as("Page", method, params, op)
   }
@@ -555,12 +553,12 @@ impl Page {
   /// Boxed rather than `async fn`: every wrapped call would otherwise
   /// carry the span machinery inside its own state machine, and the
   /// futures of the whole page API would grow by kilobytes each.
-  pub(crate) fn traced_as<'a, T: 'a>(
+  pub(crate) fn traced_as<'a, T: Send + 'a>(
     &'a self,
     class: &'static str,
     method: &'a str,
     params: serde_json::Value,
-    op: impl std::future::Future<Output = Result<T>> + 'a,
+    op: impl std::future::Future<Output = Result<T>> + Send + 'a,
   ) -> impl std::future::Future<Output = Result<T>> + 'a {
     Box::pin(async move {
       let span = if crate::trace::call_origins_wanted() {
@@ -580,13 +578,21 @@ impl Page {
       } else {
         None
       };
-      let result = crate::trace::within_action(crate::abort::guard(op)).await;
+      let result = crate::trace::within_action(crate::abort::guard(self.while_open(op))).await;
       if let Some(span) = span {
         self.snapshot_after_and_finish(span, result.as_ref().err()).await;
       }
       self.slow_mo_pause(class, method).await;
       result
     })
+  }
+
+  /// [`crate::backend::SharedPageState::while_open`] of this page.
+  pub(crate) fn while_open<'a, T: Send + 'a>(
+    &'a self,
+    work: impl std::future::Future<Output = Result<T>> + Send + 'a,
+  ) -> crate::action::ActionFuture<'a, T> {
+    self.shared.inner.shared().while_open(work)
   }
 
   /// Wait out the browser's `slowMo` after an action Playwright slows down:
@@ -952,12 +958,7 @@ impl Page {
     }
     let opts = opts.unwrap_or_default();
     if let Some(reason) = opts.reason.clone() {
-      // Poisoned mutex is recoverable here — the stored reason is just
-      // metadata for downstream `TargetClosed` errors, not a correctness-
-      // critical invariant.
-      if let Ok(mut guard) = self.shared.close_reason.lock() {
-        *guard = Some(reason);
-      }
+      self.shared.inner.shared().set_close_reason(&reason);
     }
     let asks_first = opts.run_before_unload == Some(true);
     self.shared.inner.close_page(opts).await?;
@@ -997,7 +998,7 @@ impl Page {
   /// `TargetClosed` errors emitted after close.
   #[must_use]
   pub fn close_reason(&self) -> Option<String> {
-    self.shared.close_reason.lock().ok().and_then(|g| g.clone())
+    self.shared.inner.shared().close_reason()
   }
 
   /// Check if this page has been closed.

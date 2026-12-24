@@ -574,13 +574,18 @@ impl Page {
     self.main_frame().wait_for_url_impl(condition, opts).await
   }
 
-  pub async fn wait_for_timeout(&self, ms: u64) {
-    let _ = self
+  /// Playwright: `page.waitForTimeout(timeout): Promise<void>`.
+  ///
+  /// # Errors
+  ///
+  /// `TargetClosed` when the page closes first.
+  pub async fn wait_for_timeout(&self, ms: u64) -> Result<()> {
+    self
       .traced("waitForTimeout", serde_json::json!({ "timeout": ms }), async {
         tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
         Ok(())
       })
-      .await;
+      .await
   }
 
   /// Wait for a specific load state. Supported states:
@@ -806,9 +811,6 @@ impl Page {
   pub async fn bring_to_front(&self) -> Result<()> {
     self
       .traced("bringToFront", serde_json::json!({}), async {
-        if self.is_closed() {
-          return Err(crate::FerriError::target_closed(None));
-        }
         self.shared.inner.bring_to_front().await
       })
       .await

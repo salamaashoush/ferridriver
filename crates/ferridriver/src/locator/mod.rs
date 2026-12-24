@@ -92,179 +92,176 @@ macro_rules! retry_resolve {
     let __result = match __budget {
       ::std::result::Result::Err(__e) => ::std::result::Result::Err(__e),
       ::std::result::Result::Ok(__budget) => {
-        __budget
-          .scope(async {
-            'retry: {
-              let __signal = $crate::abort::current();
+        let __attempts = __budget.scope(async {
+          'retry: {
+            let __signal = $crate::abort::current();
+            if let ::std::option::Option::Some(__signal) = __signal.as_ref()
+              && __signal.was_refused()
+            {
+              break 'retry ::std::result::Result::Err(__signal.error());
+            }
+            let mut __idx: usize = 0;
+            // Tries of the action itself (an element was found and acted on),
+            // which pick each pointer try's scroll alignment.
+            let mut __tries: usize = 0;
+            loop {
               if let ::std::option::Option::Some(__signal) = __signal.as_ref()
-                && __signal.was_refused()
+                && __signal.is_aborted()
               {
-                break 'retry ::std::result::Result::Err(__signal.error());
+                let __error = __signal.error();
+                __call_log.push_aborted(&__error);
+                break 'retry ::std::result::Result::Err(__error.with_call_log(__call_log.into_vec()));
               }
-              let mut __idx: usize = 0;
-              // Tries of the action itself (an element was found and acted on),
-              // which pick each pointer try's scroll alignment.
-              let mut __tries: usize = 0;
-              loop {
-                if let ::std::option::Option::Some(__signal) = __signal.as_ref()
-                  && __signal.is_aborted()
-                {
-                  let __error = __signal.error();
-                  __call_log.push_aborted(&__error);
-                  break 'retry ::std::result::Result::Err(__error.with_call_log(__call_log.into_vec()));
+              // Deadline check up-front so we never race into one more attempt after
+              // time has already run out.
+              if __expired() {
+                break 'retry ::std::result::Result::Err(
+                  $crate::error::FerriError::call_timeout(__op_name.to_string(), __resolved_timeout)
+                    .with_call_log(__call_log.into_vec()),
+                );
+              }
+
+              // Action pre-checks: run registered locator handlers if any of their
+              // overlays are currently visible (Playwright `performActionPreChecks`).
+              $crate::locator_handler::perform_checkpoint($self.frame.page()).await;
+
+              let __delay_ms = Locator::RETRY_BACKOFFS_MS[__idx.min(Locator::RETRY_BACKOFFS_MS.len() - 1)];
+              __idx = __idx.saturating_add(1);
+              if __delay_ms > 0 {
+                // Clamp the sleep to whatever's left on the deadline so the timeout
+                // error fires on time rather than after an overshoot sleep.
+                let __sleep_ms = match __deadline {
+                  ::std::option::Option::Some(__d) => {
+                    let __left = u64::try_from(__d.saturating_duration_since(::std::time::Instant::now()).as_millis())
+                      .unwrap_or(__delay_ms);
+                    __delay_ms.min(__left)
+                  },
+                  ::std::option::Option::None => __delay_ms,
+                };
+                if __sleep_ms > 0 {
+                  $self
+                    .frame
+                    .pause_until_change(::std::time::Duration::from_millis(__sleep_ms))
+                    .await;
                 }
-                // Deadline check up-front so we never race into one more attempt after
-                // time has already run out.
+              }
+
+              // Resolve `frameLocator` enter-frame hops to the real child frame
+              // + trailing selector (a no-op clone for plain selectors). This
+              // is INSIDE the loop because an `<iframe>` swaps documents: a
+              // chain resolved once, before the frame finished loading, would
+              // keep querying a dead frame for the rest of the deadline (and
+              // an unknown frame id falls back to the main document, so the
+              // selector silently matches the WRONG page).
+              // A failure here means the iframe itself is not there yet — same
+              // retry semantics as a missing element.
+              let (__rframe, __rsel) = match $self.resolved().await {
+                ::std::result::Result::Ok(resolved) => resolved,
+                ::std::result::Result::Err(e @ $crate::error::FerriError::InvalidSelector { .. }) => {
+                  break 'retry ::std::result::Result::Err(e);
+                },
+                ::std::result::Result::Err(_) => continue,
+              };
+              let $page: &$crate::backend::AnyPage = __rframe.page().inner();
+              if let ::std::result::Result::Err(e) = $page.ensure_engine_injected().await {
                 if __expired() {
-                  break 'retry ::std::result::Result::Err(
-                    $crate::error::FerriError::call_timeout(__op_name.to_string(), __resolved_timeout)
-                      .with_call_log(__call_log.into_vec()),
-                  );
+                  continue;
                 }
-
-                // Action pre-checks: run registered locator handlers if any of their
-                // overlays are currently visible (Playwright `performActionPreChecks`).
-                $crate::locator_handler::perform_checkpoint($self.frame.page()).await;
-
-                let __delay_ms = Locator::RETRY_BACKOFFS_MS[__idx.min(Locator::RETRY_BACKOFFS_MS.len() - 1)];
-                __idx = __idx.saturating_add(1);
-                if __delay_ms > 0 {
-                  // Clamp the sleep to whatever's left on the deadline so the timeout
-                  // error fires on time rather than after an overshoot sleep.
-                  let __sleep_ms = match __deadline {
-                    ::std::option::Option::Some(__d) => {
-                      let __left =
-                        u64::try_from(__d.saturating_duration_since(::std::time::Instant::now()).as_millis())
-                          .unwrap_or(__delay_ms);
-                      __delay_ms.min(__left)
-                    },
-                    ::std::option::Option::None => __delay_ms,
-                  };
-                  if __sleep_ms > 0 {
-                    $self
-                      .frame
-                      .pause_until_change(::std::time::Duration::from_millis(__sleep_ms))
-                      .await;
-                  }
-                }
-
-                // Resolve `frameLocator` enter-frame hops to the real child frame
-                // + trailing selector (a no-op clone for plain selectors). This
-                // is INSIDE the loop because an `<iframe>` swaps documents: a
-                // chain resolved once, before the frame finished loading, would
-                // keep querying a dead frame for the rest of the deadline (and
-                // an unknown frame id falls back to the main document, so the
-                // selector silently matches the WRONG page).
-                // A failure here means the iframe itself is not there yet — same
-                // retry semantics as a missing element.
-                let (__rframe, __rsel) = match $self.resolved().await {
-                  ::std::result::Result::Ok(resolved) => resolved,
-                  ::std::result::Result::Err(e @ $crate::error::FerriError::InvalidSelector { .. }) => {
-                    break 'retry ::std::result::Result::Err(e);
-                  },
-                  ::std::result::Result::Err(_) => continue,
-                };
-                let $page: &$crate::backend::AnyPage = __rframe.page().inner();
-                if let ::std::result::Result::Err(e) = $page.ensure_engine_injected().await {
-                  if __expired() {
-                    continue;
-                  }
+                break 'retry ::std::result::Result::Err($crate::error::FerriError::from(e));
+              }
+              let __sel_js = match $crate::selectors::build_selone_js(&__rsel, "window.__fd", $self.strict) {
+                ::std::result::Result::Ok(v) => v,
+                ::std::result::Result::Err(e) => {
                   break 'retry ::std::result::Result::Err($crate::error::FerriError::from(e));
-                }
-                let __sel_js = match $crate::selectors::build_selone_js(&__rsel, "window.__fd", $self.strict) {
-                  ::std::result::Result::Ok(v) => v,
-                  ::std::result::Result::Err(e) => {
-                    break 'retry ::std::result::Result::Err($crate::error::FerriError::from(e));
-                  },
-                };
-                // Pass `None` for main-frame locators so the backend skips a
-                // `frame_contexts` lookup; child frames thread their cached id.
-                let __frame_id: ::std::option::Option<&str> = if __rframe.is_main_frame() {
-                  ::std::option::Option::None
-                } else {
-                  ::std::option::Option::Some(__rframe.id())
-                };
+                },
+              };
+              // Pass `None` for main-frame locators so the backend skips a
+              // `frame_contexts` lookup; child frames thread their cached id.
+              let __frame_id: ::std::option::Option<&str> = if __rframe.is_main_frame() {
+                ::std::option::Option::None
+              } else {
+                ::std::option::Option::Some(__rframe.id())
+              };
 
-                // Strict mode (the default) is folded into the same engine-side
-                // `selOne(parts, strict)` call below — the JS throws
-                // `strict mode violation: <count>` when the selector matches more
-                // than one element, the host catches the exception and converts
-                // to a typed `FerriError::StrictModeViolation`. Saves the
-                // separate `query_all` + `cleanup_tags` round-trips the previous
-                // implementation paid on every retry attempt (~2 RTTs).
-                match $crate::selectors::query_one_prebuilt($page, &__sel_js, &$self.selector, __frame_id).await {
-                  ::std::result::Result::Ok($el) => {
-                    __call_log.mark_attempted();
-                    if __trace_input_pending {
-                      __trace_input_pending = false;
-                      if let ::std::option::Option::Some(__s) = __trace_span.as_ref() {
-                        ::std::boxed::Box::pin(__trace_page.trace_capture_input(__s, &$el, $op)).await;
-                      }
+              // Strict mode (the default) is folded into the same engine-side
+              // `selOne(parts, strict)` call below — the JS throws
+              // `strict mode violation: <count>` when the selector matches more
+              // than one element, the host catches the exception and converts
+              // to a typed `FerriError::StrictModeViolation`. Saves the
+              // separate `query_all` + `cleanup_tags` round-trips the previous
+              // implementation paid on every retry attempt (~2 RTTs).
+              match $crate::selectors::query_one_prebuilt($page, &__sel_js, &$self.selector, __frame_id).await {
+                ::std::result::Result::Ok($el) => {
+                  __call_log.mark_attempted();
+                  if __trace_input_pending {
+                    __trace_input_pending = false;
+                    if let ::std::option::Option::Some(__s) = __trace_span.as_ref() {
+                      ::std::boxed::Box::pin(__trace_page.trace_capture_input(__s, &$el, $op)).await;
                     }
-                    // Boxed: the guarded attempt would otherwise sit inline in the
-                    // state machine of every action this macro expands into.
-                    let __try = __tries;
-                    __tries = __tries.saturating_add(1);
-                    match ::std::boxed::Box::pin($crate::actions::with_pointer_context(
-                      __try,
-                      (!__rframe.is_main_frame()).then(|| __rframe.clone()),
-                      $crate::abort::guard($body),
-                    ))
-                    .await
-                    {
-                      ::std::result::Result::Ok(val) => break 'retry ::std::result::Result::Ok(val),
-                      ::std::result::Result::Err(e @ $crate::error::FerriError::Aborted { .. }) => {
-                        __call_log.push_aborted(&e);
-                        break 'retry ::std::result::Result::Err(e.with_call_log(__call_log.into_vec()));
-                      },
-                      ::std::result::Result::Err(e) => {
-                        let __msg = e.to_string();
-                        if $crate::locator::retries(&e) {
-                          // Retriable: actionability signals
-                          // (`error:notvisible` / `error:notenabled` / ...) plus
-                          // stale-handle backend errors (the node detached
-                          // mid-action). Keep re-resolving until the deadline.
-                          let __line = $crate::locator::action_log_line(&__msg);
-                          if __call_log.record_retry(&__line)
-                            && let ::std::option::Option::Some(__s) = __trace_span.as_ref()
-                          {
-                            __s.log(__line);
-                          }
-                        } else if !__expired() {
-                          break 'retry ::std::result::Result::Err($crate::error::FerriError::from(e));
+                  }
+                  // Boxed: the guarded attempt would otherwise sit inline in the
+                  // state machine of every action this macro expands into.
+                  let __try = __tries;
+                  __tries = __tries.saturating_add(1);
+                  match ::std::boxed::Box::pin($crate::actions::with_pointer_context(
+                    __try,
+                    (!__rframe.is_main_frame()).then(|| __rframe.clone()),
+                    $crate::abort::guard($body),
+                  ))
+                  .await
+                  {
+                    ::std::result::Result::Ok(val) => break 'retry ::std::result::Result::Ok(val),
+                    ::std::result::Result::Err(e @ $crate::error::FerriError::Aborted { .. }) => {
+                      __call_log.push_aborted(&e);
+                      break 'retry ::std::result::Result::Err(e.with_call_log(__call_log.into_vec()));
+                    },
+                    ::std::result::Result::Err(e) => {
+                      let __msg = e.to_string();
+                      if $crate::locator::retries(&e) {
+                        // Retriable: actionability signals
+                        // (`error:notvisible` / `error:notenabled` / ...) plus
+                        // stale-handle backend errors (the node detached
+                        // mid-action). Keep re-resolving until the deadline.
+                        let __line = $crate::locator::action_log_line(&__msg);
+                        if __call_log.record_retry(&__line)
+                          && let ::std::option::Option::Some(__s) = __trace_span.as_ref()
+                        {
+                          __s.log(__line);
                         }
-                        // Otherwise a command the deadline cut off: the loop's own
-                        // check reports the action timing out, with its call log.
-                      },
-                    }
-                  },
-                  ::std::result::Result::Err(__err @ $crate::error::FerriError::InvalidSelector { .. }) => {
-                    break 'retry ::std::result::Result::Err(__err);
-                  },
-                  ::std::result::Result::Err(__err) => {
-                    // Strict-mode violation: the engine threw
-                    // `strict mode violation: <count>` from inside `selOne`.
-                    // Surface it as a typed error rather than a retry signal.
-                    if let ::std::option::Option::Some(__count) =
-                      $crate::selectors::parse_strict_violation_count(&__err)
-                    {
-                      break 'retry ::std::result::Result::Err(
-                        $crate::selectors::matches_named(
-                          $crate::error::FerriError::strict($self.selector.clone(), __count),
-                          $page,
-                          &__rsel,
-                          __frame_id,
-                        )
-                        .await,
-                      );
-                    }
-                    // Otherwise: element not found this iteration; retry until deadline.
-                  },
-                }
+                      } else if !__expired() {
+                        break 'retry ::std::result::Result::Err($crate::error::FerriError::from(e));
+                      }
+                      // Otherwise a command the deadline cut off: the loop's own
+                      // check reports the action timing out, with its call log.
+                    },
+                  }
+                },
+                ::std::result::Result::Err(__err @ $crate::error::FerriError::InvalidSelector { .. }) => {
+                  break 'retry ::std::result::Result::Err(__err);
+                },
+                ::std::result::Result::Err(__err) => {
+                  // Strict-mode violation: the engine threw
+                  // `strict mode violation: <count>` from inside `selOne`.
+                  // Surface it as a typed error rather than a retry signal.
+                  if let ::std::option::Option::Some(__count) = $crate::selectors::parse_strict_violation_count(&__err)
+                  {
+                    break 'retry ::std::result::Result::Err(
+                      $crate::selectors::matches_named(
+                        $crate::error::FerriError::strict($self.selector.clone(), __count),
+                        $page,
+                        &__rsel,
+                        __frame_id,
+                      )
+                      .await,
+                    );
+                  }
+                  // Otherwise: element not found this iteration; retry until deadline.
+                },
               }
             }
-          })
-          .await
+          }
+        });
+        $self.frame.page().while_open(__attempts).await
       },
     };
     if let ::std::option::Option::Some(__s) = __trace_span {

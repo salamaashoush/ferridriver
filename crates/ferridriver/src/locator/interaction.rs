@@ -891,7 +891,7 @@ impl Locator {
     let deadline = (timeout != 0).then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(timeout));
     let timed_out = || format!("waiting for '{}' to be {state}", self.selector);
 
-    crate::operation_budget::scoped(timeout, timed_out, async move {
+    let waited = crate::operation_budget::scoped(timeout, timed_out, async move {
       loop {
         if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
           return Err(crate::error::FerriError::timeout(timed_out(), timeout));
@@ -961,6 +961,10 @@ impl Locator {
           let error = crate::error::FerriError::evaluation(error);
           return Err(selectors::thrown_over(&self.selector, error));
         }
+        // A closed page has no element either, and that is no answer.
+        if self.frame.page().is_closed() {
+          return Err(crate::error::FerriError::target_closed(None));
+        }
         // No frame, no engine or no document to ask: nothing is attached.
         if matches!(
           state,
@@ -970,8 +974,8 @@ impl Locator {
         }
         crate::abort::sleep(std::time::Duration::from_millis(10)).await;
       }
-    })
-    .await
+    });
+    self.frame.page().while_open(waited).await
   }
 
   // ── Screenshot ────────────────────────────────────────────────────────────

@@ -426,7 +426,11 @@ impl Page {
     // awaiting, and awaited with the wait, for a browser that cannot.
     self.lazy_enable_for_event(event.name());
     let reporting = self.reporting(event.name());
+    let ends_open = event.name() != "close";
     let wait = self.shared.inner.events().wait_for_event(event, self.default_timeout());
+    if ends_open && self.is_closed() {
+      return wait.settled(Err(self.shared.inner.shared().closed_error()));
+    }
     match reporting {
       Some(reporting) => wait.once_ready(reporting),
       None => wait,

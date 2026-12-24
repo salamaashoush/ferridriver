@@ -621,16 +621,26 @@ macro_rules! qjs_impl {
       }
 
       /// Playwright: `waitForTimeout(timeout)`.
+      ///
+      /// # Errors
+      ///
+      /// Rejects with a `TargetClosedError` when the page closes first.
       #[qjs(rename = "waitForTimeout")]
-      pub async fn wait_for_timeout(&self, call_site: $crate::bindings::CallSite, timeout: f64) {
+      pub async fn wait_for_timeout(
+        &self,
+        call_site: $crate::bindings::CallSite,
+        ctx: rquickjs::Ctx<'_>,
+        timeout: f64,
+      ) -> rquickjs::Result<()> {
         call_site
           .scope(async move {
-            self
+            let waited = self
               .inner
               .wait_for_timeout($crate::bindings::convert::f64_to_u64(timeout))
               .await;
+            $crate::bindings::convert::FerriResultCtxExt::into_js_with(waited, &ctx)
           })
-          .await;
+          .await
       }
 
       /// Playwright: `waitForSelector(selector, options?)`.

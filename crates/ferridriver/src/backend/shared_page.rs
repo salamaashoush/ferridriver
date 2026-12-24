@@ -7,6 +7,7 @@
 //! and closed flag without duplicating fields or match arms per backend.
 
 use std::any::Any;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -21,6 +22,7 @@ use crate::console_message::{ConsoleMessage, ConsoleMessageLocation};
 use crate::dialog::{Dialog, DialogManager, DialogResponder, DialogType};
 use crate::download::{Download, DownloadCanceler, DownloadManager};
 use crate::element_handle::ElementHandle;
+use crate::error::{FerriError, Result};
 use crate::events::{EventEmitter, PageEvent};
 use crate::file_chooser::{FileChooser, FileChooserManager};
 use crate::frame_cache::FrameCache;
@@ -119,6 +121,10 @@ pub struct SharedPageState {
   exposed_scripts: Arc<std::sync::Mutex<rustc_hash::FxHashMap<String, String>>>,
   /// Whether this page has been closed.
   pub(crate) closed: Arc<AtomicBool>,
+  /// Wakes what waits on an open page.
+  closing: Arc<tokio::sync::Notify>,
+  /// Why the page was closed, where its closer said.
+  close_reason: Arc<std::sync::Mutex<Option<String>>>,
   /// What [`Self::announce_close`] stops.
   tasks: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
   /// Active [`crate::secret_fill::ScopedSecretStore`] attached to this page's
@@ -168,6 +174,8 @@ impl SharedPageState {
       timeouts: Arc::default(),
       exposed_scripts: Arc::default(),
       closed: Arc::new(AtomicBool::new(false)),
+      closing: Arc::default(),
+      close_reason: Arc::default(),
       tasks: Arc::default(),
       scoped_secrets: Arc::new(arc_swap::ArcSwapOption::empty()),
       internal_routes_installed: Arc::new(AtomicBool::new(false)),
@@ -218,6 +226,71 @@ impl SharedPageState {
     self.closed.load(Ordering::Acquire)
   }
 
+  /// Say why the page is about to be closed; the first reason stays.
+  pub(crate) fn set_close_reason(&self, reason: &str) {
+    self
+      .close_reason
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .get_or_insert_with(|| reason.to_owned());
+  }
+
+  /// The reason the page was closed with.
+  pub(crate) fn close_reason(&self) -> Option<String> {
+    self
+      .close_reason
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .clone()
+  }
+
+  /// What an operation on this page fails with once it is closed.
+  pub(crate) fn closed_error(&self) -> FerriError {
+    FerriError::target_closed(self.close_reason())
+  }
+
+  /// Run `work`, which needs the page open. Once the page closes it fails
+  /// with `TargetClosed`, whether `work` would have gone on waiting or the
+  /// browser refused a command in words of its own.
+  ///
+  /// # Errors
+  ///
+  /// `TargetClosed`, or what `work` fails with while the page is open.
+  pub(crate) fn while_open<'a, T: Send + 'a>(
+    &'a self,
+    work: impl Future<Output = Result<T>> + Send + 'a,
+  ) -> crate::action::ActionFuture<'a, T> {
+    // Operations nest, and each would hold the whole of the next in its own
+    // state, which a thread's stack has no room for.
+    let work: crate::action::ActionFuture<'a, T> = Box::pin(work);
+    Box::pin(async move {
+      let closing = self.closing.notified();
+      tokio::pin!(closing);
+      closing.as_mut().enable();
+      if self.is_closed() {
+        return Err(self.closed_error());
+      }
+      let outcome = tokio::select! {
+        biased;
+        outcome = work => outcome,
+        () = closing => return Err(self.closed_error()),
+      };
+      match outcome {
+        Err(
+          FerriError::Backend(_)
+          | FerriError::Protocol { .. }
+          | FerriError::Closed(_)
+          | FerriError::Detached(_)
+          | FerriError::NotConnected
+          | FerriError::ElementNotFound { .. }
+          | FerriError::TargetClosed { .. }
+          | FerriError::Timeout { .. },
+        ) if self.is_closed() => Err(self.closed_error()),
+        outcome => outcome,
+      }
+    })
+  }
+
   /// Stop `task` when this page closes.
   pub(crate) fn abort_task_on_close(&self, task: tokio::task::AbortHandle) {
     let mut tasks = self.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -233,6 +306,7 @@ impl SharedPageState {
   /// `closed`, which makes it happen once.
   pub(crate) fn announce_close(&self) {
     self.events.emit(PageEvent::Close);
+    self.closing.notify_waiters();
     let mut tasks = self.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     for task in tasks.drain(..) {
       task.abort();

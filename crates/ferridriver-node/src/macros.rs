@@ -558,8 +558,8 @@ macro_rules! napi_selector_surface {
       }
 
       #[napi]
-      pub async fn wait_for_timeout(&self, timeout: f64) {
-        self.inner.wait_for_timeout($crate::types::f64_to_u64(timeout)).await;
+      pub async fn wait_for_timeout(&self, timeout: f64) -> napi::Result<()> {
+        $crate::error::IntoNapi::into_napi(self.inner.wait_for_timeout($crate::types::f64_to_u64(timeout)).await)
       }
 
       #[napi(

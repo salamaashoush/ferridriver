@@ -57,6 +57,13 @@ macro_rules! page_dispatch {
   };
 }
 
+/// [`page_dispatch!`] for what only an open page can do.
+macro_rules! open_page_dispatch {
+  ($self:expr, $method:ident ( $($arg:expr),* $(,)? )) => {
+    $self.shared().while_open(async { page_dispatch!($self, $method($($arg),*)) }).await
+  };
+}
+
 /// Dispatch a synchronous method call uniformly across all `AnyPage` variants.
 macro_rules! page_dispatch_sync {
   ($self:expr, $method:ident ( $($arg:expr),* $(,)? )) => {
@@ -431,14 +438,14 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `evaluate_in_frame`.
   pub async fn evaluate_in_frame(&self, expression: &str, frame_id: &str) -> Result<Option<serde_json::Value>> {
-    page_dispatch!(self, evaluate_in_frame(expression, frame_id))
+    open_page_dispatch!(self, evaluate_in_frame(expression, frame_id))
   }
 
   /// # Errors
   ///
   /// Forwards the error of the active backend's `bring_to_front`.
   pub async fn bring_to_front(&self) -> Result<()> {
-    page_dispatch!(self, bring_to_front())
+    open_page_dispatch!(self, bring_to_front())
   }
 
   /// Bring the page to the front and return once it is drawn there, for
@@ -520,7 +527,7 @@ impl AnyPage {
     timeout_ms: u64,
     referer: Option<&str>,
   ) -> Result<Option<crate::network::Response>> {
-    Box::pin(async move { page_dispatch!(self, goto(url, lifecycle, timeout_ms, referer)) }).await
+    Box::pin(async move { open_page_dispatch!(self, goto(url, lifecycle, timeout_ms, referer)) }).await
   }
 
   /// Snapshot navigation state before an input action (cheap, no RTT).
@@ -547,21 +554,21 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `reload`.
   pub async fn reload(&self, lifecycle: NavLifecycle, timeout_ms: u64) -> Result<Option<crate::network::Response>> {
-    page_dispatch!(self, reload(lifecycle, timeout_ms))
+    open_page_dispatch!(self, reload(lifecycle, timeout_ms))
   }
 
   /// # Errors
   ///
   /// Forwards the error of the active backend's `go_back`.
   pub async fn go_back(&self, lifecycle: NavLifecycle, timeout_ms: u64) -> Result<Option<crate::network::Response>> {
-    page_dispatch!(self, go_back(lifecycle, timeout_ms))
+    open_page_dispatch!(self, go_back(lifecycle, timeout_ms))
   }
 
   /// # Errors
   ///
   /// Forwards the error of the active backend's `go_forward`.
   pub async fn go_forward(&self, lifecycle: NavLifecycle, timeout_ms: u64) -> Result<Option<crate::network::Response>> {
-    page_dispatch!(self, go_forward(lifecycle, timeout_ms))
+    open_page_dispatch!(self, go_forward(lifecycle, timeout_ms))
   }
 
   /// # Errors
@@ -575,7 +582,7 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `title`.
   pub async fn title(&self) -> Result<Option<String>> {
-    page_dispatch!(self, title())
+    open_page_dispatch!(self, title())
   }
 
   // ── JavaScript ──
@@ -587,7 +594,7 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `injected_script`.
   pub async fn injected_script(&self) -> Result<String> {
-    page_dispatch!(self, injected_script())
+    open_page_dispatch!(self, injected_script())
   }
 
   /// Call `function` on `element` in its frame's utility world, where the
@@ -655,7 +662,7 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `ensure_engine_injected`.
   pub async fn ensure_engine_injected(&self) -> Result<()> {
-    page_dispatch!(self, ensure_engine_injected())
+    open_page_dispatch!(self, ensure_engine_injected())
   }
 
   /// The engine a frame was given is gone or belongs to another realm, so
@@ -678,7 +685,7 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `evaluate`.
   pub async fn evaluate(&self, expression: &str) -> Result<Option<serde_json::Value>> {
-    page_dispatch!(self, evaluate(expression))
+    open_page_dispatch!(self, evaluate(expression))
   }
 
   // ── Elements ──
@@ -718,24 +725,27 @@ impl AnyPage {
   /// Forwards the error of the active backend's `evaluate_to_element`, and on Classic `WebDriver` the
   /// error of switching to `frame_id`.
   pub async fn evaluate_to_element(&self, js: &str, frame_id: Option<&str>) -> Result<AnyElement> {
-    match self {
-      Self::Cdp(page) => page.evaluate_to_element(js, frame_id).await,
-      #[cfg(feature = "webkit")]
-      Self::WebKit(page) => page.evaluate_to_element(js, frame_id).await,
-      #[cfg(feature = "firefox")]
-      Self::Juggler(page) => page
-        .evaluate_to_element(js, frame_id)
-        .await
-        .map(|element| AnyElement::Juggler(juggler::JugglerElement::new(page.clone(), element))),
-      #[cfg(feature = "webdriver")]
-      Self::Bidi(page) => page.evaluate_to_element(js, frame_id).await,
-      #[cfg(feature = "webdriver")]
-      Self::WebDriver(page) => page
-        .in_frame(frame_id)?
-        .evaluate_to_element(js)
-        .await
-        .map(AnyElement::WebDriver),
-    }
+    let found = async {
+      match self {
+        Self::Cdp(page) => page.evaluate_to_element(js, frame_id).await,
+        #[cfg(feature = "webkit")]
+        Self::WebKit(page) => page.evaluate_to_element(js, frame_id).await,
+        #[cfg(feature = "firefox")]
+        Self::Juggler(page) => page
+          .evaluate_to_element(js, frame_id)
+          .await
+          .map(|element| AnyElement::Juggler(juggler::JugglerElement::new(page.clone(), element))),
+        #[cfg(feature = "webdriver")]
+        Self::Bidi(page) => page.evaluate_to_element(js, frame_id).await,
+        #[cfg(feature = "webdriver")]
+        Self::WebDriver(page) => page
+          .in_frame(frame_id)?
+          .evaluate_to_element(js)
+          .await
+          .map(AnyElement::WebDriver),
+      }
+    };
+    self.shared().while_open(found).await
   }
 
   // ── Content ──
@@ -744,14 +754,14 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `content`.
   pub async fn content(&self) -> Result<String> {
-    page_dispatch!(self, content())
+    open_page_dispatch!(self, content())
   }
 
   /// # Errors
   ///
   /// Forwards the error of the active backend's `set_content`.
   pub async fn set_content(&self, html: &str) -> Result<()> {
-    page_dispatch!(self, set_content(html))
+    open_page_dispatch!(self, set_content(html))
   }
 
   /// Set the main frame's HTML and probe `document.readyState` + iframe
@@ -766,23 +776,26 @@ impl AnyPage {
     } else {
       "(() => document.readyState === 'complete' ? (document.querySelector('iframe,frame') ? 2 : 1) : 0)()"
     };
-    match self {
-      Self::Cdp(p) => p.set_content_and_check(html, check_js).await,
-      #[cfg(feature = "webdriver")]
-      Self::Bidi(p) => p.set_content_and_check(html, dom_content_loaded).await,
-      #[cfg(feature = "webkit")]
-      Self::WebKit(p) => p.set_content_and_check(html, dom_content_loaded).await,
-      #[cfg(feature = "firefox")]
-      Self::Juggler(p) => {
-        p.set_content(html).await?;
-        p.evaluate(check_js).await
-      },
-      #[cfg(feature = "webdriver")]
-      Self::WebDriver(p) => {
-        p.set_content(html).await?;
-        Ok(p.evaluate(check_js).await.ok().flatten())
-      },
-    }
+    let written = async {
+      match self {
+        Self::Cdp(p) => p.set_content_and_check(html, check_js).await,
+        #[cfg(feature = "webdriver")]
+        Self::Bidi(p) => p.set_content_and_check(html, dom_content_loaded).await,
+        #[cfg(feature = "webkit")]
+        Self::WebKit(p) => p.set_content_and_check(html, dom_content_loaded).await,
+        #[cfg(feature = "firefox")]
+        Self::Juggler(p) => {
+          p.set_content(html).await?;
+          p.evaluate(check_js).await
+        },
+        #[cfg(feature = "webdriver")]
+        Self::WebDriver(p) => {
+          p.set_content(html).await?;
+          Ok(p.evaluate(check_js).await.ok().flatten())
+        },
+      }
+    };
+    self.shared().while_open(written).await
   }
 
   // ── Screenshots ──
@@ -793,7 +806,7 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `take_screenshot`.
   pub async fn take_screenshot(&self, capture: ScreenshotCapture) -> Result<Vec<u8>> {
-    page_dispatch!(self, take_screenshot(capture))
+    open_page_dispatch!(self, take_screenshot(capture))
   }
 
   /// `PageDelegate.setBackgroundColor`: `None` restores the default.
@@ -858,7 +871,7 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `click_at`.
   pub async fn click_at(&self, x: f64, y: f64) -> Result<()> {
-    let moved: Result<()> = page_dispatch!(self, click_at(x, y));
+    let moved: Result<()> = open_page_dispatch!(self, click_at(x, y));
     self.moved_to(moved, x, y)
   }
 
@@ -866,7 +879,7 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `click_at_opts`.
   pub async fn click_at_opts(&self, x: f64, y: f64, button: &str, click_count: u32) -> Result<()> {
-    let moved: Result<()> = page_dispatch!(self, click_at_opts(x, y, button, click_count));
+    let moved: Result<()> = open_page_dispatch!(self, click_at_opts(x, y, button, click_count));
     self.moved_to(moved, x, y)
   }
 
@@ -880,7 +893,7 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `click_at_with`.
   pub async fn click_at_with(&self, x: f64, y: f64, args: &BackendClickArgs) -> Result<()> {
-    let moved: Result<()> = page_dispatch!(self, click_at_with(x, y, args));
+    let moved: Result<()> = open_page_dispatch!(self, click_at_with(x, y, args));
     self.moved_to(moved, x, y)
   }
 
@@ -891,7 +904,7 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `hover_at_with`.
   pub async fn hover_at_with(&self, x: f64, y: f64, args: &BackendHoverArgs) -> Result<()> {
-    let moved: Result<()> = page_dispatch!(self, hover_at_with(x, y, args));
+    let moved: Result<()> = open_page_dispatch!(self, hover_at_with(x, y, args));
     self.moved_to(moved, x, y)
   }
 
@@ -903,7 +916,7 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `tap_at_with`.
   pub async fn tap_at_with(&self, x: f64, y: f64) -> Result<()> {
-    page_dispatch!(self, tap_at_with(x, y))
+    open_page_dispatch!(self, tap_at_with(x, y))
   }
 
   /// Where the part of the page a phone's screen shows starts within the layout viewport, which
@@ -954,7 +967,7 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `move_mouse`.
   pub async fn move_mouse(&self, x: f64, y: f64) -> Result<()> {
-    let moved: Result<()> = page_dispatch!(self, move_mouse(x, y));
+    let moved: Result<()> = open_page_dispatch!(self, move_mouse(x, y));
     self.moved_to(moved, x, y)
   }
 
@@ -962,7 +975,7 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `move_mouse_smooth`.
   pub async fn move_mouse_smooth(&self, from_x: f64, from_y: f64, to_x: f64, to_y: f64, steps: u32) -> Result<()> {
-    let moved: Result<()> = page_dispatch!(self, move_mouse_smooth(from_x, from_y, to_x, to_y, steps));
+    let moved: Result<()> = open_page_dispatch!(self, move_mouse_smooth(from_x, from_y, to_x, to_y, steps));
     self.moved_to(moved, to_x, to_y)
   }
 
@@ -973,14 +986,14 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `mouse_wheel`.
   pub async fn mouse_wheel(&self, x: f64, y: f64, delta_x: f64, delta_y: f64) -> Result<()> {
-    page_dispatch!(self, mouse_wheel(x, y, delta_x, delta_y))
+    open_page_dispatch!(self, mouse_wheel(x, y, delta_x, delta_y))
   }
 
   /// # Errors
   ///
   /// Forwards the error of the active backend's `mouse_down`.
   pub async fn mouse_down(&self, x: f64, y: f64, button: &str, click_count: u32) -> Result<()> {
-    let moved: Result<()> = page_dispatch!(self, mouse_down(x, y, button, click_count));
+    let moved: Result<()> = open_page_dispatch!(self, mouse_down(x, y, button, click_count));
     self.moved_to(moved, x, y)
   }
 
@@ -988,7 +1001,7 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `mouse_up`.
   pub async fn mouse_up(&self, x: f64, y: f64, button: &str, click_count: u32) -> Result<()> {
-    let moved: Result<()> = page_dispatch!(self, mouse_up(x, y, button, click_count));
+    let moved: Result<()> = open_page_dispatch!(self, mouse_up(x, y, button, click_count));
     self.moved_to(moved, x, y)
   }
 
@@ -999,7 +1012,7 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `insert_text`.
   pub async fn insert_text(&self, text: &str) -> Result<()> {
-    page_dispatch!(self, insert_text(text))
+    open_page_dispatch!(self, insert_text(text))
   }
 
   /// Press `key` and keep it held. A held modifier applies to every
@@ -1011,7 +1024,7 @@ impl AnyPage {
   pub async fn key_down(&self, key: &str) -> Result<()> {
     let stroke = self.keyboard().down(key)?;
     let name = ferridriver_types::keyboard::resolve_control_or_meta(key, keyboard::MAC);
-    page_dispatch!(self, dispatch_key_down(name, &stroke))
+    open_page_dispatch!(self, dispatch_key_down(name, &stroke))
   }
 
   /// Release `key`.
@@ -1022,7 +1035,7 @@ impl AnyPage {
   pub async fn key_up(&self, key: &str) -> Result<()> {
     let stroke = self.keyboard().up(key)?;
     let name = ferridriver_types::keyboard::resolve_control_or_meta(key, keyboard::MAC);
-    page_dispatch!(self, dispatch_key_up(name, &stroke))
+    open_page_dispatch!(self, dispatch_key_up(name, &stroke))
   }
 
   /// Press a key or a `+` combination (`"Control+a"`): every key goes
@@ -1172,7 +1185,7 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `emulate_viewport`.
   pub async fn emulate_viewport(&self, config: &crate::options::ViewportConfig) -> Result<()> {
-    page_dispatch!(self, emulate_viewport(config))
+    open_page_dispatch!(self, emulate_viewport(config))
   }
 
   /// Whether the page is in a window on the screen that is sized apart from its viewport.
@@ -1251,7 +1264,7 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `set_extra_http_headers`.
   pub async fn set_extra_http_headers(&self, headers: &rustc_hash::FxHashMap<String, String>) -> Result<()> {
-    page_dispatch!(self, set_extra_http_headers(headers))
+    open_page_dispatch!(self, set_extra_http_headers(headers))
   }
 
   /// Backs [`crate::BrowserContext::set_geolocation`]. `None` takes the
@@ -1644,7 +1657,7 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `route`.
   pub async fn route(&self, route: crate::route::RegisteredRoute) -> Result<()> {
-    page_dispatch!(self, route(route))
+    open_page_dispatch!(self, route(route))
   }
 
   /// # Errors
@@ -1727,7 +1740,7 @@ impl AnyPage {
   /// Forwards the error of the active backend's `expose_binding`.
   pub async fn expose_binding(&self, name: &str, binding: crate::events::ExposedBinding) -> Result<()> {
     let binding = self.page_binding(binding);
-    page_dispatch!(self, expose_binding(name, binding))
+    open_page_dispatch!(self, expose_binding(name, binding))
   }
 
   /// `binding` as the backend runs it: what it returns becomes the
@@ -1826,7 +1839,7 @@ impl AnyPage {
   /// Forwards the error of the active backend's `expose_callback`.
   pub async fn expose_callback(&self, name: &str, binding: crate::events::ExposedBinding) -> Result<()> {
     let binding = self.page_binding(binding);
-    page_dispatch!(self, expose_callback(name, binding))
+    open_page_dispatch!(self, expose_callback(name, binding))
   }
 
   /// [`Self::expose_callback`] for a popup whose first document has not run
@@ -1869,7 +1882,7 @@ impl AnyPage {
   ///
   /// Forwards the error of the active backend's `add_init_script`.
   pub async fn add_init_script(&self, source: &str) -> Result<String> {
-    page_dispatch!(self, add_init_script(source))
+    open_page_dispatch!(self, add_init_script(source))
   }
 
   /// # Errors
@@ -1901,7 +1914,7 @@ impl AnyPage {
   ) -> crate::error::Result<crate::js_handle::EvaluateResult> {
     let expression = crate::js_handle::normalize_evaluation_expression(fn_source, is_function);
     let fn_source = expression.as_str();
-    page_dispatch!(
+    open_page_dispatch!(
       self,
       call_utility_evaluate(fn_source, args, handles, frame_id, is_function, return_by_value)
     )

@@ -354,75 +354,74 @@ impl Locator {
       span.log(call_log.waiting_line().to_owned());
     }
     let budget = crate::operation_budget::OperationBudget::operation(timeout)?;
-    budget
-      .scope(async {
-        if let Some(sig) = crate::abort::current()
-          && sig.was_refused()
-        {
-          return Err(sig.error());
-        }
-        let outcome = Box::pin(crate::abort::guard(async {
-          let mut idx = 0usize;
-          let mut cached_parts = None;
-          loop {
-            if expired() {
-              return Err(crate::error::FerriError::call_timeout("fill", timeout));
-            }
-            crate::locator_handler::perform_checkpoint(self.frame.page()).await;
-            self.backoff_pause(idx, deadline).await;
-            idx = idx.saturating_add(1);
-            let (rframe, rsel) = match self.resolved().await {
-              Ok(resolved) => resolved,
-              Err(e @ crate::error::FerriError::InvalidSelector { .. }) => return Err(e),
-              Err(_) => continue,
-            };
-            let (parts, plain_css_lit) = cached_selector(&mut cached_parts, &rsel)?;
-            let raw = match self
-              .eval_fill_once(&rframe, parts, plain_css_lit, &value_lit, force)
-              .await
-            {
-              Some(Ok(r)) => r,
-              Some(Err(e)) if !expired() && !retries(&e) => return Err(e),
-              _ => continue,
-            };
-            let answer = parse_fill_reply(&raw);
-            if let Some(count) = answer.strict {
-              return Err(Box::pin(self.strict_violation(count)).await);
-            }
-            if let Some(error) = answer.error {
-              return Err(selectors::thrown_over(
-                &self.selector,
-                crate::error::FerriError::backend(error),
-              ));
-            }
-            let inner = rframe.page().inner();
-            match answer.result.as_deref() {
-              Some("done") => return Ok(()),
-              Some("needsinput") if value.is_empty() => return inner.press_key("Delete", 0).await,
-              Some("needsinput") => return inner.insert_text(value).await,
-              Some("error:notfound") | None => {},
-              Some(state) => {
-                let line = action_log_line(state);
-                if call_log.record_retry(&line)
-                  && let Some(span) = trace_span
-                {
-                  span.log(line);
-                }
-              },
-            }
+    let attempts = budget.scope(async {
+      if let Some(sig) = crate::abort::current()
+        && sig.was_refused()
+      {
+        return Err(sig.error());
+      }
+      let outcome = Box::pin(crate::abort::guard(async {
+        let mut idx = 0usize;
+        let mut cached_parts = None;
+        loop {
+          if expired() {
+            return Err(crate::error::FerriError::call_timeout("fill", timeout));
           }
-        }))
-        .await;
-        match outcome {
-          Err(e @ crate::error::FerriError::Aborted { .. }) => {
-            call_log.push_aborted(&e);
-            Err(e.with_call_log(call_log.into_vec()))
-          },
-          Err(e @ crate::error::FerriError::Timeout { .. }) => Err(e.with_call_log(call_log.into_vec())),
-          other => other,
+          crate::locator_handler::perform_checkpoint(self.frame.page()).await;
+          self.backoff_pause(idx, deadline).await;
+          idx = idx.saturating_add(1);
+          let (rframe, rsel) = match self.resolved().await {
+            Ok(resolved) => resolved,
+            Err(e @ crate::error::FerriError::InvalidSelector { .. }) => return Err(e),
+            Err(_) => continue,
+          };
+          let (parts, plain_css_lit) = cached_selector(&mut cached_parts, &rsel)?;
+          let raw = match self
+            .eval_fill_once(&rframe, parts, plain_css_lit, &value_lit, force)
+            .await
+          {
+            Some(Ok(r)) => r,
+            Some(Err(e)) if !expired() && !retries(&e) => return Err(e),
+            _ => continue,
+          };
+          let answer = parse_fill_reply(&raw);
+          if let Some(count) = answer.strict {
+            return Err(Box::pin(self.strict_violation(count)).await);
+          }
+          if let Some(error) = answer.error {
+            return Err(selectors::thrown_over(
+              &self.selector,
+              crate::error::FerriError::backend(error),
+            ));
+          }
+          let inner = rframe.page().inner();
+          match answer.result.as_deref() {
+            Some("done") => return Ok(()),
+            Some("needsinput") if value.is_empty() => return inner.press_key("Delete", 0).await,
+            Some("needsinput") => return inner.insert_text(value).await,
+            Some("error:notfound") | None => {},
+            Some(state) => {
+              let line = action_log_line(state);
+              if call_log.record_retry(&line)
+                && let Some(span) = trace_span
+              {
+                span.log(line);
+              }
+            },
+          }
         }
-      })
-      .await
+      }))
+      .await;
+      match outcome {
+        Err(e @ crate::error::FerriError::Aborted { .. }) => {
+          call_log.push_aborted(&e);
+          Err(e.with_call_log(call_log.into_vec()))
+        },
+        Err(e @ crate::error::FerriError::Timeout { .. }) => Err(e.with_call_log(call_log.into_vec())),
+        other => other,
+      }
+    });
+    self.frame.page().while_open(attempts).await
   }
 
   /// Fast single-eval pointer action (`click` / `dblclick` / `setChecked` /
@@ -727,78 +726,76 @@ impl Locator {
       span.log(call_log.waiting_line().to_owned());
     }
     let budget = crate::operation_budget::OperationBudget::operation(timeout)?;
-    budget
-      .scope(async {
-        if let Some(sig) = crate::abort::current()
-          && sig.was_refused()
-        {
-          return Err(sig.error());
-        }
-        let outcome = Box::pin(crate::abort::guard(async {
-          let mut idx = 0usize;
-          let mut tries = 0usize;
-          let mut cached_parts = None;
-          loop {
-            if expired() {
-              return Err(crate::error::FerriError::call_timeout(op_name, timeout));
-            }
-            crate::locator_handler::perform_checkpoint(self.frame.page()).await;
-            self.backoff_pause(idx, deadline).await;
-            idx = idx.saturating_add(1);
-            let (rframe, rsel) = match self.resolved().await {
-              Ok(resolved) => resolved,
-              Err(e @ crate::error::FerriError::InvalidSelector { .. }) => return Err(e),
-              Err(_) => continue,
-            };
-            let parts = cached_parts_json(&mut cached_parts, &rsel)?;
-            let (point, interceptor_installed) = match self.eval_pointer_prep(&rframe, parts, opts, target, tries).await
-            {
-              Ok(PointerPrepVerdict::AlreadyDone) => return Ok(()),
-              Ok(PointerPrepVerdict::Retry(line)) => {
-                tries = tries.saturating_add(1);
-                log_retry(&mut call_log, trace_span, line);
-                continue;
-              },
-              Ok(PointerPrepVerdict::Ready {
-                point,
-                interceptor_installed,
-              }) => (point, interceptor_installed),
-              Err(e) if !expired() && !retries(&e) => return Err(e),
-              Ok(PointerPrepVerdict::NotFound) | Err(_) => continue,
-            };
-            call_log.mark_attempted();
-            let state = (interceptor_installed, tries);
-            let outcome = match target {
-              PointerTarget::Hover => Self::dispatch_prepared_hover(&rframe, opts, point, state).await,
-              PointerTarget::Click => {
-                Self::dispatch_prepared_pointer(&rframe, opts, &args, op_name, None, point, state).await
-              },
-              PointerTarget::Check(checked) => {
-                Self::dispatch_prepared_pointer(&rframe, opts, &args, op_name, Some(checked), point, state).await
-              },
-            };
-            tries = tries.saturating_add(1);
-            match outcome {
-              Ok(()) => return Ok(()),
-              Err(e) if retries(&e) => {
-                log_retry(&mut call_log, trace_span, action_log_line(&e.to_string()));
-              },
-              Err(e) if !expired() => return Err(e),
-              Err(_) => {},
-            }
+    let attempts = budget.scope(async {
+      if let Some(sig) = crate::abort::current()
+        && sig.was_refused()
+      {
+        return Err(sig.error());
+      }
+      let outcome = Box::pin(crate::abort::guard(async {
+        let mut idx = 0usize;
+        let mut tries = 0usize;
+        let mut cached_parts = None;
+        loop {
+          if expired() {
+            return Err(crate::error::FerriError::call_timeout(op_name, timeout));
           }
-        }))
-        .await;
-        match outcome {
-          Err(e @ crate::error::FerriError::Aborted { .. }) => {
-            call_log.push_aborted(&e);
-            Err(e.with_call_log(call_log.into_vec()))
-          },
-          Err(e @ crate::error::FerriError::Timeout { .. }) => Err(e.with_call_log(call_log.into_vec())),
-          other => other,
+          crate::locator_handler::perform_checkpoint(self.frame.page()).await;
+          self.backoff_pause(idx, deadline).await;
+          idx = idx.saturating_add(1);
+          let (rframe, rsel) = match self.resolved().await {
+            Ok(resolved) => resolved,
+            Err(e @ crate::error::FerriError::InvalidSelector { .. }) => return Err(e),
+            Err(_) => continue,
+          };
+          let parts = cached_parts_json(&mut cached_parts, &rsel)?;
+          let (point, interceptor_installed) = match self.eval_pointer_prep(&rframe, parts, opts, target, tries).await {
+            Ok(PointerPrepVerdict::AlreadyDone) => return Ok(()),
+            Ok(PointerPrepVerdict::Retry(line)) => {
+              tries = tries.saturating_add(1);
+              log_retry(&mut call_log, trace_span, line);
+              continue;
+            },
+            Ok(PointerPrepVerdict::Ready {
+              point,
+              interceptor_installed,
+            }) => (point, interceptor_installed),
+            Err(e) if !expired() && !retries(&e) => return Err(e),
+            Ok(PointerPrepVerdict::NotFound) | Err(_) => continue,
+          };
+          call_log.mark_attempted();
+          let state = (interceptor_installed, tries);
+          let outcome = match target {
+            PointerTarget::Hover => Self::dispatch_prepared_hover(&rframe, opts, point, state).await,
+            PointerTarget::Click => {
+              Self::dispatch_prepared_pointer(&rframe, opts, &args, op_name, None, point, state).await
+            },
+            PointerTarget::Check(checked) => {
+              Self::dispatch_prepared_pointer(&rframe, opts, &args, op_name, Some(checked), point, state).await
+            },
+          };
+          tries = tries.saturating_add(1);
+          match outcome {
+            Ok(()) => return Ok(()),
+            Err(e) if retries(&e) => {
+              log_retry(&mut call_log, trace_span, action_log_line(&e.to_string()));
+            },
+            Err(e) if !expired() => return Err(e),
+            Err(_) => {},
+          }
         }
-      })
-      .await
+      }))
+      .await;
+      match outcome {
+        Err(e @ crate::error::FerriError::Aborted { .. }) => {
+          call_log.push_aborted(&e);
+          Err(e.with_call_log(call_log.into_vec()))
+        },
+        Err(e @ crate::error::FerriError::Timeout { .. }) => Err(e.with_call_log(call_log.into_vec())),
+        other => other,
+      }
+    });
+    self.frame.page().while_open(attempts).await
   }
 }
 
