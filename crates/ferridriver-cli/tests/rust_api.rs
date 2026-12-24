@@ -796,7 +796,17 @@ async fn page_functions(page: &Page) -> anyhow::Result<()> {
   page
     .evaluate::<()>("() => { window.worker = new Worker('data:text/javascript,self.base = 40'); }")
     .await?;
-  let sum: i32 = worker.await?.evaluate("n => self.base + n").arg(&2).await?;
+  // The worker is there before its script has run.
+  let sum: i32 = worker
+    .await?
+    .evaluate(
+      "async n => {
+        while (self.base === undefined) await new Promise(done => setTimeout(done, 10));
+        return self.base + n;
+      }",
+    )
+    .arg(&2)
+    .await?;
   ensure!(sum == 42, "the worker gave {sum}");
 
   let refused = page
