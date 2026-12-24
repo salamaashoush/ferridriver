@@ -209,7 +209,7 @@ pub async fn start(options: TestServerOptions) -> ferridriver::error::Result<Tes
     .local_addr()
     .map_err(|e| FerriError::backend(format!("test server local_addr: {e}")))?;
 
-  let base = format!("http://{}", displayable(addr));
+  let base = format!("http://{}", ferridriver_viewer::browsable(addr));
   let url = ferridriver_viewer::app_url(
     &base,
     "uiMode.html",
@@ -245,15 +245,6 @@ pub async fn start(options: TestServerOptions) -> ferridriver::error::Result<Tes
     requests: requests_rx,
     events,
   })
-}
-
-/// `0.0.0.0` is a bind address, not a place a browser can go.
-fn displayable(addr: SocketAddr) -> String {
-  if addr.ip().is_unspecified() {
-    format!("127.0.0.1:{}", addr.port())
-  } else {
-    addr.to_string()
-  }
 }
 
 /// Unguessable websocket path segment. Not a cryptographic identity —

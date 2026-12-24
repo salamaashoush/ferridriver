@@ -108,6 +108,17 @@ pub fn trace_param(trace: &std::path::Path) -> String {
   files::file_path_url(trace)
 }
 
+/// Where a browser finds a server bound to `addr`: `0.0.0.0` is not somewhere it can go.
+#[must_use]
+#[cfg(feature = "server")]
+pub fn browsable(addr: std::net::SocketAddr) -> String {
+  if addr.ip().is_unspecified() {
+    format!("127.0.0.1:{}", addr.port())
+  } else {
+    addr.to_string()
+  }
+}
+
 /// Open `url` in a chromium app window and return when it is closed.
 ///
 /// An application window rather than a browser tab, because that is what

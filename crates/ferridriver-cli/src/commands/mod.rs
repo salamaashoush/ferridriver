@@ -5,6 +5,7 @@
 //! single function past the point anyone can read it.
 
 pub(crate) mod annotate;
+pub(crate) mod app_window;
 pub(crate) mod audit;
 pub(crate) mod bdd;
 pub(crate) mod bootstrap;

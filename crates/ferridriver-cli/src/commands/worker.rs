@@ -413,16 +413,9 @@ pub(crate) struct FinishSuiteResultPayload {
   pub active_suites: usize,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct RunScriptJobArgs {
-  #[serde(default)]
-  code: Option<String>,
-  #[serde(default, alias = "scriptPath")]
-  script_path: Option<PathBuf>,
-  #[serde(default, alias = "isTypeScript")]
-  is_typescript: bool,
-  #[serde(default)]
-  args: Vec<serde_json::Value>,
+/// The browser a job wants and the context it runs in.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct JobLaunch {
   #[serde(default)]
   browser: Option<BrowserKind>,
   #[serde(default)]
@@ -437,6 +430,68 @@ struct RunScriptJobArgs {
   proxy: Option<WireProxyConfig>,
   #[serde(default, alias = "contextOptions")]
   context_options: Option<WireContextOptions>,
+}
+
+impl JobLaunch {
+  /// The browser to take from the pool and the options of the context to open in it.
+  fn resolve(self, config: &FerridriverConfig) -> anyhow::Result<(LaunchFingerprint, BrowserContextOptions)> {
+    let (configured_browser, _) = config.mcp.browser_choices();
+    let browser_kind = self.browser.or(configured_browser).unwrap_or(BrowserKind::Chromium);
+    let is_headless = self.headless.unwrap_or_else(|| config.mcp.headless());
+
+    let mut ctx_opts = match self.context_options {
+      Some(opts) => opts.into_core()?,
+      None => BrowserContextOptions::default(),
+    };
+
+    let mut combined_ca = self.ca_certs;
+    combined_ca.extend(ctx_opts.ca_certs.iter().cloned());
+
+    let job_proxy = self.proxy.map(WireProxyConfig::into_core).transpose()?;
+    let effective_proxy = job_proxy.or_else(|| ctx_opts.proxy.clone());
+
+    // Chromium accepts per-context proxies via Target.createBrowserContext, so
+    // keep the warm browser proxy-free to share across different proxy targets.
+    // Other engines require a browser-level proxy launch flag.
+    let launch_proxy = match (browser_kind, effective_proxy) {
+      (BrowserKind::Chromium, Some(p)) => {
+        ctx_opts.proxy = Some(p);
+        None
+      },
+      (_, Some(p)) => {
+        ctx_opts.proxy = Some(p.clone());
+        Some(p)
+      },
+      (_, None) => None,
+    };
+
+    let mut fp = LaunchFingerprint {
+      browser: browser_kind,
+      headless: is_headless,
+      proxy: launch_proxy,
+      extra_args: self.extra_args,
+      ca_spki_list: Vec::new(),
+      executable_path: self.executable_path,
+    };
+    if !combined_ca.is_empty() {
+      fp = fp.with_ca_certs(&combined_ca)?;
+    }
+    Ok((fp, ctx_opts))
+  }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RunScriptJobArgs {
+  #[serde(default)]
+  code: Option<String>,
+  #[serde(default, alias = "scriptPath")]
+  script_path: Option<PathBuf>,
+  #[serde(default, alias = "isTypeScript")]
+  is_typescript: bool,
+  #[serde(default)]
+  args: Vec<serde_json::Value>,
+  #[serde(flatten)]
+  launch: JobLaunch,
   #[serde(default)]
   secrets: BTreeMap<String, String>,
   #[serde(default)]
@@ -466,20 +521,8 @@ struct AuditJobArgs {
   save_trace_path: Option<PathBuf>,
   #[serde(default = "default_true", alias = "emulateViewport")]
   emulate_viewport: bool,
-  #[serde(default)]
-  browser: Option<BrowserKind>,
-  #[serde(default)]
-  headless: Option<bool>,
-  #[serde(default, alias = "executablePath")]
-  executable_path: Option<PathBuf>,
-  #[serde(default, alias = "extraArgs")]
-  extra_args: Vec<String>,
-  #[serde(default, alias = "caCerts")]
-  ca_certs: Vec<String>,
-  #[serde(default)]
-  proxy: Option<WireProxyConfig>,
-  #[serde(default, alias = "contextOptions")]
-  context_options: Option<WireContextOptions>,
+  #[serde(flatten)]
+  launch: JobLaunch,
   #[serde(default, alias = "timeoutMs")]
   timeout_ms: Option<u64>,
 }
@@ -501,20 +544,8 @@ struct HeapCheckJobArgs {
   max_retaining_paths: Option<usize>,
   #[serde(default, alias = "maxPathDepth")]
   max_path_depth: Option<usize>,
-  #[serde(default)]
-  browser: Option<BrowserKind>,
-  #[serde(default)]
-  headless: Option<bool>,
-  #[serde(default, alias = "executablePath")]
-  executable_path: Option<PathBuf>,
-  #[serde(default, alias = "extraArgs")]
-  extra_args: Vec<String>,
-  #[serde(default, alias = "caCerts")]
-  ca_certs: Vec<String>,
-  #[serde(default)]
-  proxy: Option<WireProxyConfig>,
-  #[serde(default, alias = "contextOptions")]
-  context_options: Option<WireContextOptions>,
+  #[serde(flatten)]
+  launch: JobLaunch,
   #[serde(default)]
   secrets: BTreeMap<String, String>,
   #[serde(default)]
@@ -910,60 +941,6 @@ async fn dispatch_command(
   }
 }
 
-fn build_fingerprint_and_context(
-  browser: Option<BrowserKind>,
-  headless: Option<bool>,
-  executable_path: Option<PathBuf>,
-  extra_args: Vec<String>,
-  ca_certs: Vec<String>,
-  proxy: Option<WireProxyConfig>,
-  context_options: Option<WireContextOptions>,
-  config: &FerridriverConfig,
-) -> anyhow::Result<(LaunchFingerprint, BrowserContextOptions)> {
-  let (configured_browser, _) = config.mcp.browser_choices();
-  let browser_kind = browser.or(configured_browser).unwrap_or(BrowserKind::Chromium);
-  let is_headless = headless.unwrap_or_else(|| config.mcp.headless());
-
-  let mut ctx_opts = match context_options {
-    Some(opts) => opts.into_core()?,
-    None => BrowserContextOptions::default(),
-  };
-
-  let mut combined_ca = ca_certs;
-  combined_ca.extend(ctx_opts.ca_certs.iter().cloned());
-
-  let job_proxy = proxy.map(WireProxyConfig::into_core).transpose()?;
-  let effective_proxy = job_proxy.or_else(|| ctx_opts.proxy.clone());
-
-  // Chromium accepts per-context proxies via Target.createBrowserContext, so
-  // keep the warm browser proxy-free to share across different proxy targets.
-  // Other engines require a browser-level proxy launch flag.
-  let launch_proxy = match (browser_kind, effective_proxy) {
-    (BrowserKind::Chromium, Some(p)) => {
-      ctx_opts.proxy = Some(p);
-      None
-    },
-    (_, Some(p)) => {
-      ctx_opts.proxy = Some(p.clone());
-      Some(p)
-    },
-    (_, None) => None,
-  };
-
-  let mut fp = LaunchFingerprint {
-    browser: browser_kind,
-    headless: is_headless,
-    proxy: launch_proxy,
-    extra_args,
-    ca_spki_list: Vec::new(),
-    executable_path,
-  };
-  if !combined_ca.is_empty() {
-    fp = fp.with_ca_certs(&combined_ca)?;
-  }
-  Ok((fp, ctx_opts))
-}
-
 async fn handle_run_script(
   state: Arc<WorkerState>,
   job_id: u64,
@@ -996,16 +973,7 @@ async fn handle_run_script(
     },
   };
 
-  let (fingerprint, ctx_opts) = match build_fingerprint_and_context(
-    job.browser,
-    job.headless,
-    job.executable_path,
-    job.extra_args,
-    job.ca_certs,
-    job.proxy,
-    job.context_options,
-    &state.config,
-  ) {
+  let (fingerprint, ctx_opts) = match job.launch.resolve(&state.config) {
     Ok(pair) => pair,
     Err(err) => return WorkerResponse::err(job_id, WorkerErrorCode::InvalidArgs, err.to_string()),
   };
@@ -1565,16 +1533,7 @@ async fn handle_audit(state: Arc<WorkerState>, job_id: u64, raw_args: serde_json
     Err(err) => return WorkerResponse::err(job_id, WorkerErrorCode::InvalidArgs, err.to_string()),
   };
 
-  let (fingerprint, mut ctx_opts) = match build_fingerprint_and_context(
-    job.browser,
-    job.headless,
-    job.executable_path,
-    job.extra_args,
-    job.ca_certs,
-    job.proxy,
-    job.context_options,
-    &state.config,
-  ) {
+  let (fingerprint, mut ctx_opts) = match job.launch.resolve(&state.config) {
     Ok(pair) => pair,
     Err(err) => return WorkerResponse::err(job_id, WorkerErrorCode::InvalidArgs, err.to_string()),
   };
@@ -1652,16 +1611,7 @@ async fn handle_heap_check(
     Err(err) => return WorkerResponse::err(job_id, WorkerErrorCode::InvalidArgs, err.to_string()),
   };
 
-  let (fingerprint, ctx_opts) = match build_fingerprint_and_context(
-    job.browser,
-    job.headless,
-    job.executable_path,
-    job.extra_args,
-    job.ca_certs,
-    job.proxy,
-    job.context_options,
-    &state.config,
-  ) {
+  let (fingerprint, ctx_opts) = match job.launch.resolve(&state.config) {
     Ok(pair) => pair,
     Err(err) => return WorkerResponse::err(job_id, WorkerErrorCode::InvalidArgs, err.to_string()),
   };
@@ -2061,44 +2011,10 @@ async fn run_listener(
   let listener = TcpListener::bind(addr).await?;
   let bound = listener.local_addr()?;
   tracing::info!(target: "ferridriver::worker", %bound, "ferridriver worker listening");
-
-  let stdin = if exit_with_stdin {
-    futures::future::Either::Left(super::lifetime::stdin_closed()?)
-  } else {
-    futures::future::Either::Right(std::future::pending())
-  };
-  let mut term = super::lifetime::Termination::new()?;
-
-  tokio::pin!(stdin);
-  loop {
-    tokio::select! {
-      accepted = listener.accept() => {
-        let (stream, _peer) = accepted?;
-        let conn_state = Arc::clone(&state);
-        let conn_token = token.clone();
-        tokio::spawn(async move {
-          let (reader, writer) = stream.into_split();
-          if let Err(err) = serve_stream(conn_state, reader, writer, conn_token).await {
-            tracing::debug!(target: "ferridriver::worker", error = %err, "TCP worker connection ended with error");
-          }
-        });
-      }
-      () = state.shutdown.notified() => break,
-      () = &mut stdin => {
-        state.begin_shutdown();
-        break;
-      }
-      _ = tokio::signal::ctrl_c() => {
-        state.begin_shutdown();
-        break;
-      }
-      () = term.recv() => {
-        state.begin_shutdown();
-        break;
-      }
-    }
-  }
-  Ok(())
+  serve_connections(state, token, exit_with_stdin, async || {
+    listener.accept().await.map(|(stream, _peer)| stream.into_split())
+  })
+  .await
 }
 
 #[cfg(unix)]
@@ -2118,7 +2034,26 @@ async fn run_unix_listener(
   }
   let listener = tokio::net::UnixListener::bind(path)?;
   tracing::info!(target: "ferridriver::worker", socket = %path.display(), "ferridriver worker listening");
+  let served = serve_connections(state, token, exit_with_stdin, async || {
+    listener.accept().await.map(|(stream, _peer)| stream.into_split())
+  })
+  .await;
+  let _ = tokio::fs::remove_file(path).await;
+  served
+}
 
+/// Serve every connection `accept` comes back with until the worker is told to stop: by a client,
+/// a signal, or the end of standard input when that is watched.
+async fn serve_connections<R, W>(
+  state: Arc<WorkerState>,
+  token: Option<Arc<str>>,
+  exit_with_stdin: bool,
+  accept: impl AsyncFn() -> std::io::Result<(R, W)>,
+) -> anyhow::Result<()>
+where
+  R: AsyncRead + Unpin + Send + 'static,
+  W: AsyncWrite + Unpin + Send + 'static,
+{
   let stdin = if exit_with_stdin {
     futures::future::Either::Left(super::lifetime::stdin_closed()?)
   } else {
@@ -2129,14 +2064,13 @@ async fn run_unix_listener(
   tokio::pin!(stdin);
   loop {
     tokio::select! {
-      accepted = listener.accept() => {
-        let (stream, _peer) = accepted?;
+      accepted = accept() => {
+        let (reader, writer) = accepted?;
         let conn_state = Arc::clone(&state);
         let conn_token = token.clone();
         tokio::spawn(async move {
-          let (reader, writer) = stream.into_split();
           if let Err(err) = serve_stream(conn_state, reader, writer, conn_token).await {
-            tracing::debug!(target: "ferridriver::worker", error = %err, "Unix worker connection ended with error");
+            tracing::debug!(target: "ferridriver::worker", error = %err, "worker connection ended with error");
           }
         });
       }
@@ -2155,7 +2089,6 @@ async fn run_unix_listener(
       }
     }
   }
-  let _ = tokio::fs::remove_file(path).await;
   Ok(())
 }
 
@@ -2399,6 +2332,41 @@ mod tests {
     assert_eq!(responses[2].id, 12);
     assert_eq!(responses[1].result.as_ref().unwrap()["ok"], true);
     assert_eq!(responses[2].result.as_ref().unwrap()["total_runs"], 0);
+  }
+
+  #[test]
+  fn every_job_takes_its_browser_and_context_the_same_way() {
+    let job = serde_json::json!({
+      "url": "https://example.com",
+      "actionScript": "",
+      "browser": "firefox",
+      "headless": false,
+      "executablePath": "/opt/firefox",
+      "extraArgs": ["-foo"],
+      "proxy": {"server": "http://127.0.0.1:3128"},
+      "contextOptions": {"userAgent": "acme", "viewport": {"width": 800, "height": 600}},
+    });
+    let launches = [
+      serde_json::from_value::<RunScriptJobArgs>(job.clone()).unwrap().launch,
+      serde_json::from_value::<AuditJobArgs>(job.clone()).unwrap().launch,
+      serde_json::from_value::<HeapCheckJobArgs>(job).unwrap().launch,
+    ];
+    for launch in launches {
+      let (fingerprint, context) = launch.resolve(&FerridriverConfig::default()).unwrap();
+      assert_eq!(fingerprint.browser, BrowserKind::Firefox);
+      assert!(!fingerprint.headless);
+      assert_eq!(fingerprint.executable_path.as_deref(), Some(Path::new("/opt/firefox")));
+      assert_eq!(fingerprint.extra_args, ["-foo"]);
+      assert_eq!(fingerprint.proxy.unwrap().server, "http://127.0.0.1:3128");
+      assert_eq!(context.user_agent.as_deref(), Some("acme"));
+      assert!(matches!(
+        context.viewport,
+        ViewportOption::Size {
+          width: 800,
+          height: 600
+        }
+      ));
+    }
   }
 
   #[test]

@@ -826,7 +826,7 @@ impl McpServer {
 /// Best-effort MIME type from a file extension, for `artifact://` resources.
 /// Covers the formats the scripting layer actually emits (screenshots, PDFs,
 /// traces, text); everything else falls back to `application/octet-stream`.
-fn mime_for_path(path: &str) -> String {
+pub(crate) fn mime_for_path(path: &str) -> String {
   let ext = std::path::Path::new(path)
     .extension()
     .and_then(|e| e.to_str())

@@ -408,7 +408,7 @@ impl McpServer {
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         let uri = format!("artifact://{rel_str}");
         let link = Resource::new(uri, rel_str.clone())
-          .with_mime_type(artifact_mime_type(&rel_str))
+          .with_mime_type(crate::server::resources::mime_for_path(&rel_str))
           .with_size(meta.len());
         artifact_links.push(ContentBlock::ResourceLink(link));
       }
@@ -542,29 +542,6 @@ fn is_ident_start(b: u8) -> bool {
 
 fn is_ident_continue(b: u8) -> bool {
   b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
-}
-
-fn artifact_mime_type(path: &str) -> String {
-  let ext = std::path::Path::new(path)
-    .extension()
-    .and_then(|e| e.to_str())
-    .unwrap_or("")
-    .to_ascii_lowercase();
-  match ext.as_str() {
-    "png" => "image/png",
-    "jpg" | "jpeg" => "image/jpeg",
-    "webp" => "image/webp",
-    "gif" => "image/gif",
-    "svg" => "image/svg+xml",
-    "pdf" => "application/pdf",
-    "json" | "trace" => "application/json",
-    "txt" | "log" => "text/plain",
-    "html" | "htm" => "text/html",
-    "csv" => "text/csv",
-    "zip" => "application/zip",
-    _ => "application/octet-stream",
-  }
-  .to_string()
 }
 
 /// Resolve and validate a `run_script` `path` argument.

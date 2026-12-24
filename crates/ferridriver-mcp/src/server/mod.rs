@@ -5,7 +5,7 @@ mod event_bridge;
 mod extensions;
 mod handler;
 pub(crate) mod remote_annotate;
-mod resources;
+pub(crate) mod resources;
 mod session;
 mod state;
 mod usage;

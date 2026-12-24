@@ -21,6 +21,7 @@ use ferridriver_viewer::model::{TraceModel, TraceSource};
 use ferridriver_viewer::{App, FileRoots, dump};
 
 use crate::cli;
+use crate::commands::app_window;
 use crate::ui;
 
 pub(crate) async fn run(config: &FerridriverConfig, args: cli::TraceArgs) -> anyhow::Result<()> {
@@ -74,7 +75,8 @@ async fn view_trace(config: &FerridriverConfig, args: cli::TraceViewArgs) -> any
   }
 
   ui::say(&ui::info(&format!("opening {}", ui::url(&url))));
-  open_app_window(&url).await
+  app_window::open(&url).await;
+  Ok(())
 }
 
 /// Bind a server that serves `app` plus the trace file route, and return the
@@ -93,7 +95,7 @@ async fn serve_viewer(
     .with_context(|| format!("bind trace viewer on {addr}"))?;
   let local = listener.local_addr()?;
 
-  let base = format!("http://{}", displayable(local));
+  let base = format!("http://{}", ferridriver_viewer::browsable(local));
   let url = ferridriver_viewer::app_url(&base, web_app, params);
   let redirect = url.clone();
   let router = ferridriver_viewer::router(App::TraceViewer, roots).route(
@@ -107,55 +109,6 @@ async fn serve_viewer(
     let _ = axum::serve(listener, router).await;
   });
   Ok(url)
-}
-
-/// `0.0.0.0` is a bind address, not somewhere a browser can go.
-fn displayable(addr: SocketAddr) -> String {
-  if addr.ip().is_unspecified() {
-    format!("127.0.0.1:{}", addr.port())
-  } else {
-    addr.to_string()
-  }
-}
-
-/// Open `url` in a chromium app window and stay up until it is closed —
-/// Playwright's `openTraceViewerApp`, which is why the viewer feels like an
-/// application rather than a browser tab.
-async fn open_app_window(url: &str) -> anyhow::Result<()> {
-  use ferridriver::chromium;
-  use ferridriver::options::LaunchOptions;
-
-  let browser = chromium()
-    .launch()
-    .options(LaunchOptions {
-      headless: Some(false),
-      args: vec![format!("--app={url}"), "--window-size=1280,800".to_string()],
-      ..LaunchOptions::default()
-    })
-    .await;
-
-  let browser = match browser {
-    Ok(browser) => browser,
-    Err(e) => {
-      // No browser installed is a normal state for someone who only wanted
-      // to read a trace, so say where it is instead of failing.
-      ui::say(&ui::warning(&format!("could not open a browser window ({e})")));
-      let url = ui::url(url);
-      ui::say(&format!("  open it yourself: {url}"));
-      tokio::signal::ctrl_c().await.ok();
-      return Ok(());
-    },
-  };
-
-  // `--app` already opened the window; `page()` adopts it rather than
-  // opening a second one.
-  let page = Box::pin(browser.page()).await?;
-  tokio::select! {
-    _ = page.wait_for_event("close").timeout(86_400_000) => {},
-    _ = tokio::signal::ctrl_c() => {},
-  }
-  let _ = browser.close().await;
-  Ok(())
 }
 
 // ── show ────────────────────────────────────────────────────────────────
@@ -370,7 +323,13 @@ mod tests {
 
   #[test]
   fn unspecified_bind_addresses_are_printed_as_loopback() {
-    assert_eq!(displayable("0.0.0.0:9323".parse().expect("addr")), "127.0.0.1:9323");
-    assert_eq!(displayable("127.0.0.1:9323".parse().expect("addr")), "127.0.0.1:9323");
+    assert_eq!(
+      ferridriver_viewer::browsable("0.0.0.0:9323".parse().expect("addr")),
+      "127.0.0.1:9323"
+    );
+    assert_eq!(
+      ferridriver_viewer::browsable("127.0.0.1:9323".parse().expect("addr")),
+      "127.0.0.1:9323"
+    );
   }
 }

@@ -20,6 +20,7 @@ use ferridriver_config::FerridriverConfig;
 use rustc_hash::FxHashMap;
 
 use crate::cli;
+use crate::commands::app_window;
 use crate::ui;
 
 const DEFAULT_REPORT_PORT: u16 = 9323;
@@ -88,7 +89,7 @@ pub(crate) async fn run(config: &FerridriverConfig, args: cli::ShowReportArgs) -
   };
 
   let local = listener.local_addr()?;
-  let url = format!("http://{}", displayable(local));
+  let url = format!("http://{}", ferridriver_viewer::browsable(local));
   let router = build_router(source);
 
   let server = tokio::spawn(async move {
@@ -108,7 +109,7 @@ pub(crate) async fn run(config: &FerridriverConfig, args: cli::ShowReportArgs) -
   }
 
   ui::say(&ui::info(&format!("opening {}", ui::url(&url))));
-  open_report_window(&url).await?;
+  app_window::open(&url).await;
   server.abort();
   Ok(())
 }
@@ -397,47 +398,6 @@ fn resolve_report_path(config: &FerridriverConfig, explicit: Option<PathBuf>) ->
     "no report found at `playwright-report` or `ferridriver-report` — pass a report directory or `.zip` archive: \
      `ferridriver show-report <path>`"
   );
-}
-
-fn displayable(addr: SocketAddr) -> String {
-  if addr.ip().is_unspecified() {
-    format!("127.0.0.1:{}", addr.port())
-  } else {
-    addr.to_string()
-  }
-}
-
-async fn open_report_window(url: &str) -> anyhow::Result<()> {
-  use ferridriver::chromium;
-  use ferridriver::options::LaunchOptions;
-
-  let browser = chromium()
-    .launch()
-    .options(LaunchOptions {
-      headless: Some(false),
-      args: vec![format!("--app={url}"), "--window-size=1280,800".to_string()],
-      ..LaunchOptions::default()
-    })
-    .await;
-
-  let browser = match browser {
-    Ok(browser) => browser,
-    Err(e) => {
-      ui::say(&ui::warning(&format!("could not open a browser window ({e})")));
-      let url = ui::url(url);
-      ui::say(&format!("  open it yourself: {url}"));
-      tokio::signal::ctrl_c().await.ok();
-      return Ok(());
-    },
-  };
-
-  let page = Box::pin(browser.page()).await?;
-  tokio::select! {
-    _ = page.wait_for_event("close").timeout(86_400_000) => {},
-    _ = tokio::signal::ctrl_c() => {},
-  }
-  let _ = browser.close().await;
-  Ok(())
 }
 
 #[cfg(test)]
