@@ -430,7 +430,8 @@ failure (with screenshot-on-failure), like any other assertion error.
 helper returning `ferridriver_test::Result<T>`, the way any throw fails
 a Playwright test. Browser errors keep their Playwright class name
 (`TimeoutError: ...`), assertion failures their diff, and other errors
-their `source()` chain. `Context` (in the prelude) explains a failure or
+their `source()` chain. The report names the line of the `?` (or of the
+`.context(...)`) that raised it. `Context` (in the prelude) explains a failure or
 a missing value; `TestFailure::msg` builds one from text:
 
 ```rust

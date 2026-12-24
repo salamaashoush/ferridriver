@@ -141,18 +141,43 @@ impl fmt::Display for TestFailure {
   }
 }
 
+/// The frame of the line that called into this crate, unless ferridriver
+/// itself did: a failure it raises on its own behalf (a fixture that timed
+/// out, a script that threw) has no line of the suite to show, and one in
+/// its sources would be taken for the failing one. The same goes for the
+/// standard library, which is the caller in `map_err(TestFailure::msg)`.
+#[track_caller]
+fn caller_frame() -> Option<String> {
+  let location = std::panic::Location::caller();
+  let parts: Vec<&str> = location.file().split(['/', '\\']).collect();
+  let ours = parts
+    .windows(2)
+    .any(|pair| (pair[0].starts_with("ferridriver-") && pair[1] == "src") || pair == ["library", "core"]);
+  (!ours).then(|| format!("at {}", ferridriver_expect::CallerLocation::from_std(location)))
+}
+
 impl TestFailure {
-  /// A failure carrying only a message: what `throw new Error(message)`
-  /// is in a Playwright test.
+  /// A failure carrying only a message, raised at the calling line: what
+  /// `throw new Error(message)` is in a Playwright test.
   #[must_use]
+  #[track_caller]
   pub fn msg(message: impl fmt::Display) -> Self {
     Self {
       message: message.to_string(),
-      stack: None,
+      stack: caller_frame(),
       diff: None,
       screenshot: None,
       error_context: None,
     }
+  }
+
+  /// Point a failure that names no line at the calling one.
+  #[track_caller]
+  fn located(mut self) -> Self {
+    if self.stack.is_none() {
+      self.stack = caller_frame();
+    }
+    self
   }
 
   /// Wrap a [`ferridriver::FerriError`] with a contextual prefix while
@@ -161,6 +186,7 @@ impl TestFailure {
   /// variants and `"<prefix>: <message>"` for unnamed ones, so consumers
   /// that match on `TimeoutError:` still see the marker after the prefix.
   #[must_use]
+  #[track_caller]
   pub fn wrap(prefix: impl fmt::Display, err: &ferridriver::FerriError) -> Self {
     Self::msg(format!("{prefix}: {}", err.display_named()))
   }
@@ -178,11 +204,13 @@ impl TestFailure {
   /// message, so the TS bridge can re-hydrate a real class instance from
   /// the `<Name>: <message>` shape, the convention
   /// `ferridriver-node::error::to_napi` uses on the NAPI surface.
+  #[track_caller]
   fn from_ferri(err: &ferridriver::FerriError) -> Self {
     Self::msg(err.display_named())
   }
 
   /// Any other error: its message, then each `source()` underneath it.
+  #[track_caller]
   fn from_error(err: &(dyn std::error::Error + 'static)) -> Self {
     let mut message = err.to_string();
     let mut source = err.source();
@@ -208,6 +236,7 @@ impl<E> From<E> for TestFailure
 where
   E: std::error::Error + Send + Sync + 'static,
 {
+  #[track_caller]
   fn from(err: E) -> Self {
     let mut slot = Some(err);
     let any: &mut dyn std::any::Any = &mut slot;
@@ -221,7 +250,7 @@ where
       .downcast_mut::<Option<ferridriver_expect::AssertionFailure>>()
       .and_then(Option::take)
     {
-      return crate::expect::value::assertion_failure(assertion);
+      return crate::expect::value::assertion_failure(assertion).located();
     }
     match slot {
       Some(err) => Self::from_error(&err),
@@ -308,6 +337,7 @@ pub trait Context<T> {
   /// # Errors
   ///
   /// The underlying failure, prefixed.
+  #[track_caller]
   fn context(self, context: impl fmt::Display) -> std::result::Result<T, TestFailure>;
 
   /// [`Self::context`] with the text built only on failure.
@@ -315,29 +345,48 @@ pub trait Context<T> {
   /// # Errors
   ///
   /// The underlying failure, prefixed.
+  #[track_caller]
   fn with_context<C: fmt::Display>(self, context: impl FnOnce() -> C) -> std::result::Result<T, TestFailure>;
 }
 
+// Matched rather than mapped: a closure is a caller of its own, and the
+// failure would name its line instead of the test's.
 impl<T, E> Context<T> for std::result::Result<T, E>
 where
   TestFailure: From<E>,
 {
+  #[track_caller]
   fn context(self, context: impl fmt::Display) -> std::result::Result<T, TestFailure> {
-    self.map_err(|e| TestFailure::from(e).context(context))
+    match self {
+      Ok(value) => Ok(value),
+      Err(e) => Err(TestFailure::from(e).located().context(context)),
+    }
   }
 
+  #[track_caller]
   fn with_context<C: fmt::Display>(self, context: impl FnOnce() -> C) -> std::result::Result<T, TestFailure> {
-    self.map_err(|e| TestFailure::from(e).context(context()))
+    match self {
+      Ok(value) => Ok(value),
+      Err(e) => Err(TestFailure::from(e).located().context(context())),
+    }
   }
 }
 
 impl<T> Context<T> for Option<T> {
+  #[track_caller]
   fn context(self, context: impl fmt::Display) -> std::result::Result<T, TestFailure> {
-    self.ok_or_else(|| TestFailure::msg(context))
+    match self {
+      Some(value) => Ok(value),
+      None => Err(TestFailure::msg(context)),
+    }
   }
 
+  #[track_caller]
   fn with_context<C: fmt::Display>(self, context: impl FnOnce() -> C) -> std::result::Result<T, TestFailure> {
-    self.ok_or_else(|| TestFailure::msg(context()))
+    match self {
+      Some(value) => Ok(value),
+      None => Err(TestFailure::msg(context())),
+    }
   }
 }
 

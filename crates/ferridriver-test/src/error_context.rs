@@ -105,13 +105,11 @@ fn relative_file_path(file: &str, cwd: &Path) -> String {
 /// stack that is not a dependency, with a caret under the failing column.
 fn code_frame(error: &TestFailure, cwd: &Path) -> Option<String> {
   let (file, line, column) = error.stack.as_deref().and_then(first_user_frame)?;
-  let path = Path::new(&file);
-  let path = if path.is_absolute() {
-    path.to_path_buf()
-  } else {
-    cwd.join(path)
-  };
-  let source = std::fs::read_to_string(path).ok()?;
+  // rustc names a workspace member's file from the workspace root, and
+  // Cargo runs its tests in the member's own directory below it.
+  let source = cwd
+    .ancestors()
+    .find_map(|dir| std::fs::read_to_string(dir.join(&file)).ok())?;
   let source_lines: Vec<&str> = source.split('\n').collect();
   let line = usize::try_from(line).ok()?;
   let start = line.saturating_sub(CODE_FRAME_RADIUS + 1);
@@ -288,5 +286,16 @@ mod tests {
       first_user_frame("panicked at tests/e2e.rs:25:9\nstack backtrace:"),
       Some(("tests/e2e.rs".to_string(), 25, 9))
     );
+  }
+
+  #[test]
+  fn a_frame_named_from_the_workspace_root_is_found_from_the_member() {
+    let root = tempfile::tempdir().unwrap();
+    let member = root.path().join("app");
+    std::fs::create_dir_all(member.join("tests")).unwrap();
+    std::fs::write(member.join("tests/e2e.rs"), "fn a() {\n  fails()?;\n}\n").unwrap();
+    let error = failure("no rows", Some("at app/tests/e2e.rs:2:10"), None);
+    let frame = code_frame(&error, &member).expect("source");
+    assert!(frame.contains("> 2 |   fails()?;"), "{frame}");
   }
 }
