@@ -46,505 +46,310 @@ pub(super) fn install_web_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) -> 
   Ok(())
 }
 
-#[expect(
-  clippy::too_many_lines,
-  reason = "registers 10 Playwright locator state matchers on Expect.prototype"
-)]
+/// Installs `$name(...$arg, options?)` on `$proto`: a matcher that waits for `$target` of the
+/// expectation to pass. `$given` reads the arguments and the options before the subject is looked
+/// at, and `$check` is awaited with what it gave.
+macro_rules! web_matcher {
+  (
+    $install:ident, $proto:ident, $target:ident,
+    $name:literal($($arg:ident: $ty:ty),*),
+    |$ctx:ident, $options:ident| $given:expr,
+    |$web:ident, $read:pat_param| $check:expr $(,)?
+  ) => {
+    set_fn(
+      $install,
+      $proto,
+      $name,
+      Async(
+        |this: This<Class<'js, ExpectJs>>,
+         call_site: CallSite,
+         call_stack: CallStack,
+         ctx: Ctx<'js>,
+         $($arg: $ty,)*
+         options: Opt<Value<'js>>| async move {
+          call_site
+            .scope(async move {
+              let bag = opts_obj(&options);
+              let ($ctx, $options) = (&ctx, bag.as_ref());
+              let $read = $given;
+              let (target, state) = {
+                let e = this.0.borrow();
+                (
+                  $target($ctx, &e, $name)?,
+                  WebExpectState::from_expect(&e, $options, &call_stack),
+                )
+              };
+              let $web = state.build(&target);
+              $check.await.or_else(|e| state.fail($ctx, e))
+            })
+            .await
+        },
+      ),
+    )?;
+  };
+}
+
+/// `toBeHidden(options?)`: nothing but whether the element is so.
+macro_rules! state_matcher {
+  ($ctx:ident, $proto:ident, $name:literal, $method:ident) => {
+    web_matcher!($ctx, $proto, locator_target, $name(), |_ctx, _options| (), |web, ()| {
+      web.$method()
+    });
+  };
+}
+
+/// `toBeVisible({ visible? })`: the option of the matcher's own name asks for the opposite.
+macro_rules! flag_matcher {
+  ($ctx:ident, $proto:ident, $name:literal, $method:ident, $flag:ident) => {
+    web_matcher!(
+      $ctx,
+      $proto,
+      locator_target,
+      $name(),
+      |_ctx, options| bool_field(options, stringify!($flag)).unwrap_or(true),
+      |web, wanted| web.$method().$flag(wanted),
+    );
+  };
+}
+
+/// `toHaveId(expected, options?)`: one string or regular expression.
+macro_rules! text_matcher {
+  ($ctx:ident, $proto:ident, $target:ident, $name:literal, $method:ident) => {
+    web_matcher!(
+      $ctx,
+      $proto,
+      $target,
+      $name(expected: Value<'js>),
+      |ctx, _options| parse_string_or_regex(ctx, &expected)?,
+      |web, expected| web.$method(expected),
+    );
+  };
+}
+
+/// `toHaveURL(expected, { ignoreCase? })`.
+macro_rules! cased_text_matcher {
+  ($ctx:ident, $proto:ident, $target:ident, $name:literal, $method:ident) => {
+    web_matcher!(
+      $ctx,
+      $proto,
+      $target,
+      $name(expected: Value<'js>),
+      |ctx, options| (
+        parse_string_or_regex(ctx, &expected)?,
+        bool_field(options, "ignoreCase").unwrap_or(false),
+      ),
+      |web, (expected, ignore_case)| web.$method(expected).ignore_case(ignore_case),
+    );
+  };
+}
+
+/// `toHaveText(expected | expected[], { ignoreCase?, useInnerText? })`: an array is a list of
+/// elements.
+macro_rules! texts_matcher {
+  ($ctx:ident, $proto:ident, $name:literal, $method:ident) => {
+    web_matcher!(
+      $ctx,
+      $proto,
+      locator_target,
+      $name(expected: Value<'js>),
+      |ctx, options| (Texts::parse(ctx, &expected)?, text_match_options(options)),
+      |web, (expected, how)| async {
+        match expected {
+          Texts::One(text) => web.$method(text).options(how).await,
+          Texts::Each(texts) => web.$method(&texts[..]).options(how).await,
+        }
+      },
+    );
+  };
+}
+
+/// What a text matcher expects: of the one element, or of each in turn.
+enum Texts {
+  One(StringOrRegex),
+  Each(Vec<StringOrRegex>),
+}
+
+impl Texts {
+  fn parse<'js>(ctx: &Ctx<'js>, expected: &Value<'js>) -> rquickjs::Result<Self> {
+    match parse_string_or_regex_array(ctx, expected)? {
+      Some(texts) => Ok(Self::Each(texts)),
+      None => parse_string_or_regex(ctx, expected).map(Self::One),
+    }
+  }
+}
+
+/// What `toContainClass` expects: class names, never patterns.
+enum Classes {
+  One(String),
+  Each(Vec<String>),
+}
+
+impl Classes {
+  fn parse<'js>(ctx: &Ctx<'js>, expected: &Value<'js>) -> rquickjs::Result<Self> {
+    let refused = |what: &str| type_error(ctx, format!("\"expected\" argument in toContainClass cannot {what}"));
+    let Some(list) = expected.as_array() else {
+      let class = expected.as_string().ok_or_else(|| refused("be a RegExp value"))?;
+      return class.to_string().map(Self::One);
+    };
+    let mut classes = Vec::with_capacity(list.len());
+    for item in list.iter::<Value<'js>>() {
+      let item = item?;
+      let class = item.as_string().ok_or_else(|| refused("contain RegExp values"))?;
+      classes.push(class.to_string()?);
+    }
+    Ok(Self::Each(classes))
+  }
+}
+
+fn css_options<'js>(
+  ctx: &Ctx<'js>,
+  options: Option<&Object<'js>>,
+) -> rquickjs::Result<ferridriver_expect::HaveCssOptions> {
+  let pseudo = match options {
+    Some(options) => options.get::<_, Option<String>>("pseudo")?,
+    None => None,
+  };
+  let pseudo = pseudo
+    .map(|pseudo| pseudo.parse::<ferridriver_expect::CssPseudo>())
+    .transpose()
+    .map_err(|e| type_error(ctx, e))?;
+  Ok(ferridriver_expect::HaveCssOptions { pseudo })
+}
+
 fn install_locator_state_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) -> rquickjs::Result<()> {
-  set_fn(
+  flag_matcher!(ctx, proto, "toBeVisible", to_be_visible, visible);
+  flag_matcher!(ctx, proto, "toBeEnabled", to_be_enabled, enabled);
+  flag_matcher!(ctx, proto, "toBeEditable", to_be_editable, editable);
+  flag_matcher!(ctx, proto, "toBeAttached", to_be_attached, attached);
+  state_matcher!(ctx, proto, "toBeHidden", to_be_hidden);
+  state_matcher!(ctx, proto, "toBeDisabled", to_be_disabled);
+  state_matcher!(ctx, proto, "toBeEmpty", to_be_empty);
+  state_matcher!(ctx, proto, "toBeFocused", to_be_focused);
+  web_matcher!(
     ctx,
     proto,
-    "toBeVisible",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let o = opts_obj(&options);
-            let want_visible = bool_field(o.as_ref(), "visible").unwrap_or(true);
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toBeVisible")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            state
-              .build(&loc)
-              .to_be_visible()
-              .visible(want_visible)
-              .await
-              .or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  set_fn(
+    locator_target,
+    "toBeChecked"(),
+    |_ctx, options| ferridriver_expect::CheckedOptions {
+      checked: bool_field(options, "checked"),
+      indeterminate: bool_field(options, "indeterminate"),
+    },
+    |web, how| web.to_be_checked().options(how),
+  );
+  web_matcher!(
     ctx,
     proto,
-    "toBeHidden",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let o = opts_obj(&options);
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toBeHidden")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            state.build(&loc).to_be_hidden().await.or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  set_fn(
-    ctx,
-    proto,
-    "toBeEnabled",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let o = opts_obj(&options);
-            let want_enabled = bool_field(o.as_ref(), "enabled").unwrap_or(true);
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toBeEnabled")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            state
-              .build(&loc)
-              .to_be_enabled()
-              .enabled(want_enabled)
-              .await
-              .or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  set_fn(
-    ctx,
-    proto,
-    "toBeDisabled",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let o = opts_obj(&options);
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toBeDisabled")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            state
-              .build(&loc)
-              .to_be_disabled()
-              .await
-              .or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  set_fn(
-    ctx,
-    proto,
-    "toBeChecked",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let o = opts_obj(&options);
-            let checked_opts = ferridriver_expect::CheckedOptions {
-              checked: bool_field(o.as_ref(), "checked"),
-              indeterminate: bool_field(o.as_ref(), "indeterminate"),
-            };
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toBeChecked")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            state
-              .build(&loc)
-              .to_be_checked()
-              .options(checked_opts)
-              .await
-              .or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  set_fn(
-    ctx,
-    proto,
-    "toBeEditable",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let o = opts_obj(&options);
-            let want_editable = bool_field(o.as_ref(), "editable").unwrap_or(true);
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toBeEditable")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            state
-              .build(&loc)
-              .to_be_editable()
-              .editable(want_editable)
-              .await
-              .or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  set_fn(
-    ctx,
-    proto,
-    "toBeAttached",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let o = opts_obj(&options);
-            let want_attached = bool_field(o.as_ref(), "attached").unwrap_or(true);
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toBeAttached")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            state
-              .build(&loc)
-              .to_be_attached()
-              .attached(want_attached)
-              .await
-              .or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  set_fn(
-    ctx,
-    proto,
-    "toBeEmpty",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let o = opts_obj(&options);
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toBeEmpty")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            state.build(&loc).to_be_empty().await.or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  set_fn(
-    ctx,
-    proto,
-    "toBeFocused",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let o = opts_obj(&options);
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toBeFocused")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            state.build(&loc).to_be_focused().await.or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  set_fn(
-    ctx,
-    proto,
-    "toBeInViewport",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let o = opts_obj(&options);
-            let opts = ferridriver_expect::InViewportOptions {
-              ratio: f64_field(o.as_ref(), "ratio"),
-            };
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toBeInViewport")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            state
-              .build(&loc)
-              .to_be_in_viewport()
-              .options(opts)
-              .await
-              .or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
+    locator_target,
+    "toBeInViewport"(),
+    |_ctx, options| ferridriver_expect::InViewportOptions {
+      ratio: f64_field(options, "ratio"),
+    },
+    |web, how| web.to_be_in_viewport().options(how),
+  );
   Ok(())
 }
 
-#[expect(
-  clippy::too_many_lines,
-  reason = "registers 15 Playwright locator content matchers on Expect.prototype"
-)]
 fn install_locator_content_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) -> rquickjs::Result<()> {
-  set_fn(
+  texts_matcher!(ctx, proto, "toHaveText", to_have_text);
+  texts_matcher!(ctx, proto, "toContainText", to_contain_text);
+  text_matcher!(ctx, proto, locator_target, "toHaveValue", to_have_value);
+  text_matcher!(ctx, proto, locator_target, "toHaveId", to_have_id);
+  cased_text_matcher!(
     ctx,
     proto,
-    "toHaveText",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       expected: Value<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let o = opts_obj(&options);
-            let text_opts = text_match_options(o.as_ref());
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toHaveText")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            let res = if let Some(list) = parse_string_or_regex_array(&ctx, &expected)? {
-              state.build(&loc).to_have_text(&list[..]).options(text_opts).await
-            } else {
-              let exp = parse_string_or_regex(&ctx, &expected)?;
-              state.build(&loc).to_have_text(exp).options(text_opts).await
-            };
-            res.or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  set_fn(
+    locator_target,
+    "toHaveAccessibleName",
+    to_have_accessible_name
+  );
+  cased_text_matcher!(
     ctx,
     proto,
-    "toContainText",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       expected: Value<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let o = opts_obj(&options);
-            let text_opts = text_match_options(o.as_ref());
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toContainText")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            let res = if let Some(list) = parse_string_or_regex_array(&ctx, &expected)? {
-              state.build(&loc).to_contain_text(&list[..]).options(text_opts).await
-            } else {
-              let exp = parse_string_or_regex(&ctx, &expected)?;
-              state.build(&loc).to_contain_text(exp).options(text_opts).await
-            };
-            res.or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  set_fn(
+    locator_target,
+    "toHaveAccessibleDescription",
+    to_have_accessible_description
+  );
+  cased_text_matcher!(
     ctx,
     proto,
-    "toHaveValue",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       expected: Value<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let exp = parse_string_or_regex(&ctx, &expected)?;
-            let o = opts_obj(&options);
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toHaveValue")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            state
-              .build(&loc)
-              .to_have_value(exp)
-              .await
-              .or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  set_fn(
+    locator_target,
+    "toHaveAccessibleErrorMessage",
+    to_have_accessible_error_message
+  );
+  web_matcher!(
     ctx,
     proto,
-    "toHaveValues",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       expected: Vec<Value<'js>>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let values = expected
-              .iter()
-              .map(|v| parse_string_or_regex(&ctx, v))
-              .collect::<rquickjs::Result<Vec<_>>>()?;
-            let o = opts_obj(&options);
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toHaveValues")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            state
-              .build(&loc)
-              .to_have_values(&values)
-              .await
-              .or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  set_fn(
+    locator_target,
+    "toHaveValues"(expected: Vec<Value<'js>>),
+    |ctx, _options| expected
+      .iter()
+      .map(|value| parse_string_or_regex(ctx, value))
+      .collect::<rquickjs::Result<Vec<_>>>()?,
+    |web, values| web.to_have_values(&values),
+  );
+  web_matcher!(
     ctx,
     proto,
-    "toHaveCount",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       expected: u32,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let o = opts_obj(&options);
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toHaveCount")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            state
-              .build(&loc)
-              .to_have_count(expected as usize)
-              .await
-              .or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
+    locator_target,
+    "toHaveCount"(expected: u32),
+    |_ctx, _options| (),
+    |web, ()| web.to_have_count(expected as usize),
+  );
+  web_matcher!(
+    ctx,
+    proto,
+    locator_target,
+    "toHaveClass"(expected: Value<'js>),
+    |ctx, _options| Texts::parse(ctx, &expected)?,
+    |web, expected| async {
+      match expected {
+        Texts::One(class) => web.to_have_class(class).await,
+        Texts::Each(classes) => web.to_have_class(&classes[..]).await,
+      }
+    },
+  );
+  web_matcher!(
+    ctx,
+    proto,
+    locator_target,
+    "toContainClass"(expected: Value<'js>),
+    |ctx, _options| Classes::parse(ctx, &expected)?,
+    |web, expected| async {
+      match expected {
+        Classes::One(class) => web.to_contain_class(&class).await,
+        Classes::Each(classes) => web.to_contain_class(&classes[..]).await,
+      }
+    },
+  );
+  web_matcher!(
+    ctx,
+    proto,
+    locator_target,
+    "toHaveCSS"(name: String, expected: Value<'js>),
+    |ctx, options| (parse_string_or_regex(ctx, &expected)?, css_options(ctx, options)?),
+    |web, (expected, how)| web.to_have_css(&name, expected).options(how),
+  );
+  web_matcher!(
+    ctx,
+    proto,
+    locator_target,
+    "toHaveRole"(expected: String),
+    |_ctx, _options| StringOrRegex::String(expected),
+    |web, role| web.to_have_role(role),
+  );
+  web_matcher!(
+    ctx,
+    proto,
+    locator_target,
+    "toHaveJSProperty"(name: String, expected: Value<'js>),
+    |ctx, _options| serde_from_js::<JsonValue>(ctx, expected)?,
+    |web, expected| web.to_have_js_property(&name, expected),
+  );
+  install_to_have_attribute(ctx, proto)
+}
 
+/// `toHaveAttribute(name, options?)` or `(name, value, options?)`: whether the second argument is
+/// the value or the options shows only in what it is.
+fn install_to_have_attribute<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) -> rquickjs::Result<()> {
   set_fn(
     ctx,
     proto,
@@ -597,418 +402,12 @@ fn install_locator_content_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) ->
           .await
       },
     ),
-  )?;
-
-  set_fn(
-    ctx,
-    proto,
-    "toHaveClass",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       expected: Value<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let o = opts_obj(&options);
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toHaveClass")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            let res = if let Some(list) = parse_string_or_regex_array(&ctx, &expected)? {
-              state.build(&loc).to_have_class(&list[..]).await
-            } else {
-              let exp = parse_string_or_regex(&ctx, &expected)?;
-              state.build(&loc).to_have_class(exp).await
-            };
-            res.or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  set_fn(
-    ctx,
-    proto,
-    "toContainClass",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       expected: Value<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let o = opts_obj(&options);
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toContainClass")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            if let Some(list) = expected.as_array() {
-              let mut classes = Vec::with_capacity(list.len());
-              for item in list.iter::<Value<'js>>() {
-                match item?.as_string() {
-                  Some(s) => classes.push(s.to_string()?),
-                  None => {
-                    return Err(type_error(
-                      &ctx,
-                      "\"expected\" argument in toContainClass cannot contain RegExp values",
-                    ));
-                  },
-                }
-              }
-              return state
-                .build(&loc)
-                .to_contain_class(&classes[..])
-                .await
-                .or_else(|e| state.fail(&ctx, e));
-            }
-            let Some(class) = expected.as_string() else {
-              return Err(type_error(
-                &ctx,
-                "\"expected\" argument in toContainClass cannot be a RegExp value",
-              ));
-            };
-            state
-              .build(&loc)
-              .to_contain_class(&class.to_string()?)
-              .await
-              .or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  set_fn(
-    ctx,
-    proto,
-    "toHaveCSS",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       name: String,
-       expected: Value<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let exp = parse_string_or_regex(&ctx, &expected)?;
-            let o = opts_obj(&options);
-            let pseudo = match o
-              .as_ref()
-              .map(|o| o.get::<_, Option<String>>("pseudo"))
-              .transpose()?
-              .flatten()
-            {
-              Some(p) => Some(
-                p.parse::<ferridriver_expect::CssPseudo>()
-                  .map_err(|e| type_error(&ctx, e))?,
-              ),
-              None => None,
-            };
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toHaveCSS")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            state
-              .build(&loc)
-              .to_have_css(&name, exp)
-              .options(ferridriver_expect::HaveCssOptions { pseudo })
-              .await
-              .or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  set_fn(
-    ctx,
-    proto,
-    "toHaveId",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       expected: Value<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let exp = parse_string_or_regex(&ctx, &expected)?;
-            let o = opts_obj(&options);
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toHaveId")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            state.build(&loc).to_have_id(exp).await.or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  set_fn(
-    ctx,
-    proto,
-    "toHaveRole",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       expected: String,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let o = opts_obj(&options);
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toHaveRole")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            state
-              .build(&loc)
-              .to_have_role(StringOrRegex::String(expected))
-              .await
-              .or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  set_fn(
-    ctx,
-    proto,
-    "toHaveJSProperty",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       name: String,
-       expected: Value<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let exp: JsonValue = serde_from_js(&ctx, expected)?;
-            let o = opts_obj(&options);
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toHaveJSProperty")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            state
-              .build(&loc)
-              .to_have_js_property(&name, exp)
-              .await
-              .or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  set_fn(
-    ctx,
-    proto,
-    "toHaveAccessibleName",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       expected: Value<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let exp = parse_string_or_regex(&ctx, &expected)?;
-            let o = opts_obj(&options);
-            let ignore_case = bool_field(o.as_ref(), "ignoreCase").unwrap_or(false);
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toHaveAccessibleName")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            state
-              .build(&loc)
-              .to_have_accessible_name(exp)
-              .ignore_case(ignore_case)
-              .await
-              .or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  set_fn(
-    ctx,
-    proto,
-    "toHaveAccessibleDescription",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       expected: Value<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let exp = parse_string_or_regex(&ctx, &expected)?;
-            let o = opts_obj(&options);
-            let ignore_case = bool_field(o.as_ref(), "ignoreCase").unwrap_or(false);
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toHaveAccessibleDescription")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            state
-              .build(&loc)
-              .to_have_accessible_description(exp)
-              .ignore_case(ignore_case)
-              .await
-              .or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  set_fn(
-    ctx,
-    proto,
-    "toHaveAccessibleErrorMessage",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       expected: Value<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let exp = parse_string_or_regex(&ctx, &expected)?;
-            let o = opts_obj(&options);
-            let ignore_case = bool_field(o.as_ref(), "ignoreCase").unwrap_or(false);
-            let (loc, state) = {
-              let e = this.0.borrow();
-              (
-                locator_target(&ctx, &e, "toHaveAccessibleErrorMessage")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            state
-              .build(&loc)
-              .to_have_accessible_error_message(exp)
-              .ignore_case(ignore_case)
-              .await
-              .or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  Ok(())
+  )
 }
 
 fn install_page_and_api_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) -> rquickjs::Result<()> {
-  set_fn(
-    ctx,
-    proto,
-    "toHaveTitle",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       expected: Value<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let exp = parse_string_or_regex(&ctx, &expected)?;
-            let o = opts_obj(&options);
-            let (page, state) = {
-              let e = this.0.borrow();
-              (
-                page_target(&ctx, &e, "toHaveTitle")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            state
-              .build(&page)
-              .to_have_title(exp)
-              .await
-              .or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
-  set_fn(
-    ctx,
-    proto,
-    "toHaveURL",
-    Async(
-      |this: This<Class<'js, ExpectJs>>,
-       call_site: CallSite,
-       call_stack: CallStack,
-       ctx: Ctx<'js>,
-       expected: Value<'js>,
-       options: Opt<Value<'js>>| async move {
-        call_site
-          .scope(async move {
-            let exp = parse_string_or_regex(&ctx, &expected)?;
-            let o = opts_obj(&options);
-            let ignore_case = bool_field(o.as_ref(), "ignoreCase").unwrap_or(false);
-            let (page, state) = {
-              let e = this.0.borrow();
-              (
-                page_target(&ctx, &e, "toHaveURL")?,
-                WebExpectState::from_expect(&e, o.as_ref(), &call_stack),
-              )
-            };
-            state
-              .build(&page)
-              .to_have_url(exp)
-              .ignore_case(ignore_case)
-              .await
-              .or_else(|e| state.fail(&ctx, e))
-          })
-          .await
-      },
-    ),
-  )?;
-
+  text_matcher!(ctx, proto, page_target, "toHaveTitle", to_have_title);
+  cased_text_matcher!(ctx, proto, page_target, "toHaveURL", to_have_url);
   set_fn(
     ctx,
     proto,

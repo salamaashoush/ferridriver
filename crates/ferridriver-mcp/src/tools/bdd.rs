@@ -177,6 +177,26 @@ impl BddRunResult {
       scenarios: Vec::new(),
     }
   }
+
+  fn of(scenarios: Vec<ScenarioJson>) -> Self {
+    let count = |wanted: &[ScenarioOutcome]| scenarios.iter().filter(|s| wanted.contains(&s.status)).count();
+    let passed = count(&[ScenarioOutcome::Passed]);
+    let failed = count(&[ScenarioOutcome::Failed, ScenarioOutcome::Undefined]);
+    let total = scenarios.len();
+    Self {
+      status: if failed == 0 {
+        RunOutcome::Passed
+      } else {
+        RunOutcome::Failed
+      },
+      total,
+      passed,
+      failed,
+      skipped: total - passed - failed,
+      duration_ms: scenarios.iter().map(|s| s.duration_ms).sum(),
+      scenarios,
+    }
+  }
 }
 
 impl From<ScenarioResult> for ScenarioJson {
@@ -283,66 +303,19 @@ impl McpServer {
       self.check_session_open(p.session.as_opt()).await?;
     }
 
-    let strict_roots: Option<(PathBuf, PathBuf)> = if self.config.strict_sandbox() {
-      let Some(root) = self.script_root.as_ref() else {
-        return Err(McpServer::err(
-          "run_bdd rejected in strict sandbox: script_root is unavailable",
-        ));
+    let roots = self.bdd_strict_roots()?;
+    let feature_set =
+      match self.bdd_features(p.gherkin.as_deref(), p.features, p.language.as_deref(), roots.as_ref())? {
+        Features::Parsed(set) => set,
+        Features::NoFiles { globs } => {
+          return Ok(finish(
+            self,
+            format!("run_bdd: no .feature files matched {globs:?}"),
+            &BddRunResult::empty(),
+          ));
+        },
       };
-      let canonical =
-        std::fs::canonicalize(root).map_err(|e| McpServer::err(format!("run_bdd script_root unavailable: {e}")))?;
-      Some((root.clone(), canonical))
-    } else {
-      None
-    };
-
-    // ── 1. Parse features (inline text OR file globs). ──
-    let feature_set = if let Some(text) = p.gherkin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-      if p.features.as_ref().is_some_and(|f| !f.is_empty()) {
-        return Err(McpServer::err("run_bdd accepts `gherkin` OR `features`, not both"));
-      }
-      FeatureSet::parse_text(text).map_err(|e| McpServer::err(format!("invalid Gherkin: {e}")))?
-    } else {
-      let raw_globs = match p.features {
-        Some(f) if !f.is_empty() => f,
-        _ => self.test_config.features.clone(),
-      };
-      if raw_globs.is_empty() {
-        return Err(McpServer::err(
-          "run_bdd needs `gherkin`, `features`, or a configured [test].features list",
-        ));
-      }
-      let globs = if let Some((ref root, ref canonical_root)) = strict_roots {
-        confine_bdd_patterns(&raw_globs, root, canonical_root, "features")?
-      } else {
-        raw_globs
-      };
-      let files = FeatureSet::discover(&globs, &self.test_config.test_ignore)
-        .map_err(|e| McpServer::err(format!("feature discovery: {e}")))?;
-      if let Some((_, ref canonical_root)) = strict_roots {
-        verify_paths_confined(&files, canonical_root, "features")?;
-      }
-      if files.is_empty() {
-        return Ok(finish(
-          self,
-          format!("run_bdd: no .feature files matched {globs:?}"),
-          &BddRunResult::empty(),
-        ));
-      }
-      FeatureSet::parse_with_language(files, p.language.as_deref())
-        .map_err(|e| McpServer::err(format!("feature parse: {e}")))?
-    };
-
-    // ── 2. Expand + filter scenarios. ──
-    let mut scenarios: Vec<ScenarioExecution> = feature_set.features.iter().flat_map(expand_feature).collect();
-    if let Some(g) = p.grep.as_deref() {
-      let lower = g.to_lowercase();
-      scenarios.retain(|s| s.name.to_lowercase().contains(&lower));
-    }
-    if let Some(expr) = p.tags.as_deref() {
-      let parsed = TagExpression::parse(expr).map_err(|e| McpServer::err(format!("invalid tag expression: {e}")))?;
-      scenarios.retain(|s| parsed.matches(&s.tags));
-    }
+    let scenarios = select_scenarios(&feature_set, p.grep.as_deref(), p.tags.as_deref())?;
     if scenarios.is_empty() {
       return Ok(finish(
         self,
@@ -350,54 +323,187 @@ impl McpServer {
         &BddRunResult::empty(),
       ));
     }
-
-    // ── 3. Dry run: report the plan without executing or touching the browser. ──
     if p.dry_run.unwrap_or(false) {
-      let plan: Vec<ScenarioJson> = scenarios
-        .iter()
-        .map(|s| ScenarioJson {
-          name: s.name.clone(),
-          status: ScenarioOutcome::Skipped,
-          duration_ms: 0,
-          tags: s.tags.clone(),
-          steps: s
-            .steps
-            .iter()
-            .map(|st| StepJson {
-              keyword: st.keyword.clone(),
-              text: st.text.clone(),
-              status: StepOutcome::Skipped,
-              duration_ms: 0,
-              error: None,
-            })
-            .collect(),
-          error: None,
-        })
-        .collect();
-      let total = plan.len();
-      let result = BddRunResult {
-        status: RunOutcome::Passed,
-        total,
-        passed: 0,
-        failed: 0,
-        skipped: total,
-        duration_ms: 0,
-        scenarios: plan,
-      };
+      let plan = dry_run(&scenarios);
       return Ok(finish(
         self,
-        format!("BDD dry-run: {total} scenario(s) parsed"),
-        &result,
+        format!("BDD dry-run: {} scenario(s) parsed", plan.total),
+        &plan,
       ));
     }
 
-    // ── 4. Build a BrowserWorld from the session's live handles. ──
-    let (page, ctx_ref) = Box::pin(self.page_and_context(&session)).await?;
+    let mut world = self.bdd_world(&session).await?;
+    let js_steps = self.bdd_step_globs(p.steps, roots.as_ref())?;
+    let run = BddRun {
+      scenarios: &scenarios,
+      fail_fast: p.fail_fast.unwrap_or(false),
+      peer: &peer,
+      progress: progress.as_ref(),
+    };
+    run.report(0, &format!("running {} scenario(s)", scenarios.len())).await;
+    let out = if js_steps.is_empty() && self.extension_specs.is_empty() {
+      let step_timeout = Duration::from_millis(p.step_timeout.unwrap_or(self.test_config.timeout));
+      let strict = p.strict.unwrap_or(self.test_config.strict);
+      self.run_builtin_steps(&run, &mut world, step_timeout, strict).await
+    } else {
+      let world_params = p
+        .world_parameters
+        .unwrap_or_else(|| self.test_config.world_parameters.clone());
+      Box::pin(self.run_js_steps(&run, &mut world, &js_steps, world_params, roots.as_ref())).await?
+    };
+
+    let result = BddRunResult::of(out);
+    let summary = bdd_summary(&result);
+    Ok(finish(self, summary, &result))
+  }
+}
+
+// ── Steps of a run ──────────────────────────────────────────────────────────
+
+/// `script_root` as configured and as it resolves, under `--sandbox strict`.
+struct StrictRoots {
+  configured: PathBuf,
+  canonical: PathBuf,
+}
+
+enum Features {
+  Parsed(FeatureSet),
+  NoFiles { globs: Vec<String> },
+}
+
+/// The scenarios of a run, and whom to tell how far it is.
+struct BddRun<'a> {
+  scenarios: &'a [ScenarioExecution],
+  fail_fast: bool,
+  peer: &'a rmcp::service::Peer<rmcp::RoleServer>,
+  progress: Option<&'a rmcp::model::ProgressToken>,
+}
+
+impl BddRun<'_> {
+  async fn report(&self, done: usize, message: &str) {
+    let total = as_progress(self.scenarios.len());
+    McpServer::emit_progress(self.peer, self.progress, as_progress(done), Some(total), message).await;
+  }
+}
+
+fn select_scenarios(
+  feature_set: &FeatureSet,
+  grep: Option<&str>,
+  tags: Option<&str>,
+) -> Result<Vec<ScenarioExecution>, ErrorData> {
+  let mut scenarios: Vec<ScenarioExecution> = feature_set.features.iter().flat_map(expand_feature).collect();
+  if let Some(grep) = grep {
+    let lower = grep.to_lowercase();
+    scenarios.retain(|s| s.name.to_lowercase().contains(&lower));
+  }
+  if let Some(expr) = tags {
+    let parsed = TagExpression::parse(expr).map_err(|e| McpServer::err(format!("invalid tag expression: {e}")))?;
+    scenarios.retain(|s| parsed.matches(&s.tags));
+  }
+  Ok(scenarios)
+}
+
+/// What would run. Touches neither the steps nor the browser.
+fn dry_run(scenarios: &[ScenarioExecution]) -> BddRunResult {
+  let plan: Vec<ScenarioJson> = scenarios
+    .iter()
+    .map(|s| ScenarioJson {
+      name: s.name.clone(),
+      status: ScenarioOutcome::Skipped,
+      duration_ms: 0,
+      tags: s.tags.clone(),
+      steps: s
+        .steps
+        .iter()
+        .map(|st| StepJson {
+          keyword: st.keyword.clone(),
+          text: st.text.clone(),
+          status: StepOutcome::Skipped,
+          duration_ms: 0,
+          error: None,
+        })
+        .collect(),
+      error: None,
+    })
+    .collect();
+  BddRunResult::of(plan)
+}
+
+impl McpServer {
+  fn bdd_strict_roots(&self) -> Result<Option<StrictRoots>, ErrorData> {
+    if !self.config.strict_sandbox() {
+      return Ok(None);
+    }
+    let Some(root) = self.script_root.as_ref() else {
+      return Err(McpServer::err(
+        "run_bdd rejected in strict sandbox: script_root is unavailable",
+      ));
+    };
+    let canonical =
+      std::fs::canonicalize(root).map_err(|e| McpServer::err(format!("run_bdd script_root unavailable: {e}")))?;
+    Ok(Some(StrictRoots {
+      configured: root.clone(),
+      canonical,
+    }))
+  }
+
+  /// Parse the inline text, or the files the given or configured globs find.
+  fn bdd_features(
+    &self,
+    gherkin: Option<&str>,
+    features: Option<Vec<String>>,
+    language: Option<&str>,
+    roots: Option<&StrictRoots>,
+  ) -> Result<Features, ErrorData> {
+    let features = features.filter(|globs| !globs.is_empty());
+    if let Some(text) = gherkin.map(str::trim).filter(|s| !s.is_empty()) {
+      if features.is_some() {
+        return Err(McpServer::err("run_bdd accepts `gherkin` OR `features`, not both"));
+      }
+      let set = FeatureSet::parse_text(text).map_err(|e| McpServer::err(format!("invalid Gherkin: {e}")))?;
+      return Ok(Features::Parsed(set));
+    }
+    let mut globs = features.unwrap_or_else(|| self.test_config.features.clone());
+    if globs.is_empty() {
+      return Err(McpServer::err(
+        "run_bdd needs `gherkin`, `features`, or a configured [test].features list",
+      ));
+    }
+    if let Some(roots) = roots {
+      globs = confine_bdd_patterns(&globs, &roots.configured, &roots.canonical, "features")?;
+    }
+    let files = FeatureSet::discover(&globs, &self.test_config.test_ignore)
+      .map_err(|e| McpServer::err(format!("feature discovery: {e}")))?;
+    if let Some(roots) = roots {
+      verify_paths_confined(&files, &roots.canonical, "features")?;
+    }
+    if files.is_empty() {
+      return Ok(Features::NoFiles { globs });
+    }
+    FeatureSet::parse_with_language(files, language)
+      .map(Features::Parsed)
+      .map_err(|e| McpServer::err(format!("feature parse: {e}")))
+  }
+
+  /// Globs of the JS/TS step files, given or configured.
+  fn bdd_step_globs(&self, steps: Option<Vec<String>>, roots: Option<&StrictRoots>) -> Result<Vec<String>, ErrorData> {
+    let globs = steps
+      .filter(|globs| !globs.is_empty())
+      .unwrap_or_else(|| self.test_config.steps.clone());
+    match roots {
+      Some(roots) if !globs.is_empty() => confine_bdd_patterns(&globs, &roots.configured, &roots.canonical, "steps"),
+      _ => Ok(globs),
+    }
+  }
+
+  /// A world around the page the session is on.
+  async fn bdd_world(&self, session: &str) -> Result<BrowserWorld, ErrorData> {
+    let (page, ctx_ref) = Box::pin(self.page_and_context(session)).await?;
     let request = Arc::new(ferridriver::http_client::HttpClient::new(
       ferridriver::http_client::HttpClientOptions::default(),
     ));
     let browser = self.inherited_browser(&ctx_ref).await;
-    let fixtures = TestFixtures {
+    Ok(BrowserWorld::new(TestFixtures {
       browser,
       page,
       context: Arc::new(ctx_ref),
@@ -408,140 +514,80 @@ impl McpServer {
       bdd_args: None,
       bdd_data_table: None,
       bdd_doc_string: None,
-    };
-    let mut world = BrowserWorld::new(fixtures);
+    }))
+  }
 
-    let strict = p.strict.unwrap_or(self.test_config.strict);
-    let step_timeout = Duration::from_millis(p.step_timeout.unwrap_or(self.test_config.timeout));
-    let fail_fast = p.fail_fast.unwrap_or(false);
-    let world_params = p
-      .world_parameters
-      .unwrap_or_else(|| self.test_config.world_parameters.clone());
-
-    // ── 5. Choose the step engine: JS/TS bundle, or built-in Rust steps. ──
-    let raw_js_globs = match p.steps {
-      Some(s) if !s.is_empty() => s,
-      _ => self.test_config.steps.clone(),
-    };
-    let js_globs = if let Some((ref root, ref canonical_root)) = strict_roots {
-      if raw_js_globs.is_empty() {
-        raw_js_globs
-      } else {
-        confine_bdd_patterns(&raw_js_globs, root, canonical_root, "steps")?
-      }
-    } else {
-      raw_js_globs
-    };
-    let extensions = self.extension_specs.clone();
-    let use_js = !js_globs.is_empty() || !extensions.is_empty();
-
-    let mut out: Vec<ScenarioJson> = Vec::with_capacity(scenarios.len());
-    let total_scenarios = as_progress(scenarios.len());
-    McpServer::emit_progress(
-      &peer,
-      progress.as_ref(),
-      0.0,
-      Some(total_scenarios),
-      &format!("running {} scenario(s)", scenarios.len()),
-    )
-    .await;
-
-    if use_js {
-      // Thread effective (sandbox-attenuated) scripting caps + declared
-      // sidecars into the BDD step VM.
-      set_bdd_script_caps(self.effective_script_caps());
-      set_bdd_sidecars(self.script_engine.config().sidecars.clone());
-      let cwd = if let Some((_, ref canonical_root)) = strict_roots {
-        if !js_globs.is_empty() {
-          let discovered = discover_step_files(&js_globs, canonical_root);
-          verify_paths_confined(&discovered, canonical_root, "steps")?;
+  /// Run with JS/TS steps on top of the built-in ones, in the VM kept between calls.
+  async fn run_js_steps(
+    &self,
+    run: &BddRun<'_>,
+    world: &mut BrowserWorld,
+    globs: &[String],
+    world_params: serde_json::Value,
+    roots: Option<&StrictRoots>,
+  ) -> Result<Vec<ScenarioJson>, ErrorData> {
+    // The step VM gets the scripting caps the sandbox leaves, and the declared sidecars.
+    set_bdd_script_caps(self.effective_script_caps());
+    set_bdd_sidecars(self.script_engine.config().sidecars.clone());
+    let cwd = match roots {
+      Some(roots) => {
+        if !globs.is_empty() {
+          verify_paths_confined(&discover_step_files(globs, &roots.canonical), &roots.canonical, "steps")?;
         }
-        canonical_root.clone()
-      } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-      };
+        roots.canonical.clone()
+      },
+      None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
 
-      // Lock the single cached engine. The lock is the build+run guard: a
-      // single VM (one global world binding) can't run scenarios
-      // concurrently, so all run_bdd JS calls serialize here. `ensure`
-      // reuses the warm engine when the step-set + sources are unchanged
-      // (mtime fast-path) and reloads only on a step-set or source change.
-      let key = logical_key(&js_globs, &extensions, &world_params);
-      let mut engine = self.bdd_engine.lock().await;
-      let session = engine
-        .ensure(key, &js_globs, &extensions, world_params, &cwd)
-        .await
-        .map_err(|e| McpServer::err(format!("step engine: {e}")))?;
-      for sc in &scenarios {
-        world.reset_scenario_state();
-        let r = Box::pin(session.run_scenario(sc, &mut world)).await;
-        let failed = !r.passed;
-        out.push(r.into());
-        McpServer::emit_progress(
-          &peer,
-          progress.as_ref(),
-          as_progress(out.len()),
-          Some(total_scenarios),
-          &sc.name,
-        )
-        .await;
-        if fail_fast && failed {
-          break;
-        }
-      }
-      // Hold `engine` until here: the lock is the run guard.
-      drop(engine);
-    } else {
-      // Built-in Rust steps: reuse the process-wide immutable registry.
-      let executor = ScenarioExecutor::new(
-        self.builtin_registry(),
-        step_timeout,
-        strict,
-        self.test_config.screenshot_on_failure,
-      );
-      for sc in &scenarios {
-        world.reset_scenario_state();
-        let r = executor.run_scenario(&mut world, sc).await;
-        let failed = matches!(r.status, ScenarioStatus::Failed | ScenarioStatus::Undefined);
-        out.push(r.into());
-        McpServer::emit_progress(
-          &peer,
-          progress.as_ref(),
-          as_progress(out.len()),
-          Some(total_scenarios),
-          &sc.name,
-        )
-        .await;
-        if fail_fast && failed {
-          break;
-        }
+    // Held for the whole run: the one VM has one global world binding and
+    // cannot run scenarios concurrently. `ensure` reuses the warm engine when
+    // the step set and its sources are unchanged.
+    let key = logical_key(globs, &self.extension_specs, &world_params);
+    let mut engine = self.bdd_engine.lock().await;
+    let session = engine
+      .ensure(key, globs, &self.extension_specs, world_params, &cwd)
+      .await
+      .map_err(|e| McpServer::err(format!("step engine: {e}")))?;
+    let mut out = Vec::with_capacity(run.scenarios.len());
+    for scenario in run.scenarios {
+      world.reset_scenario_state();
+      let ran = Box::pin(session.run_scenario(scenario, world)).await;
+      let failed = !ran.passed;
+      out.push(ran.into());
+      run.report(out.len(), &scenario.name).await;
+      if run.fail_fast && failed {
+        break;
       }
     }
+    Ok(out)
+  }
 
-    // ── 6. Aggregate + return. ──
-    let passed = out.iter().filter(|s| s.status == ScenarioOutcome::Passed).count();
-    let failed = out
-      .iter()
-      .filter(|s| matches!(s.status, ScenarioOutcome::Failed | ScenarioOutcome::Undefined))
-      .count();
-    let total = out.len();
-    let skipped = total - passed - failed;
-    let duration_ms: u128 = out.iter().map(|s| s.duration_ms).sum();
-    let result = BddRunResult {
-      status: if failed == 0 {
-        RunOutcome::Passed
-      } else {
-        RunOutcome::Failed
-      },
-      total,
-      passed,
-      failed,
-      skipped,
-      duration_ms,
-      scenarios: out,
-    };
-    let summary = bdd_summary(&result);
-    Ok(finish(self, summary, &result))
+  /// Run with the built-in Rust steps only.
+  async fn run_builtin_steps(
+    &self,
+    run: &BddRun<'_>,
+    world: &mut BrowserWorld,
+    step_timeout: Duration,
+    strict: bool,
+  ) -> Vec<ScenarioJson> {
+    let executor = ScenarioExecutor::new(
+      self.builtin_registry(),
+      step_timeout,
+      strict,
+      self.test_config.screenshot_on_failure,
+    );
+    let mut out = Vec::with_capacity(run.scenarios.len());
+    for scenario in run.scenarios {
+      world.reset_scenario_state();
+      let ran = executor.run_scenario(world, scenario).await;
+      let failed = matches!(ran.status, ScenarioStatus::Failed | ScenarioStatus::Undefined);
+      out.push(ran.into());
+      run.report(out.len(), &scenario.name).await;
+      if run.fail_fast && failed {
+        break;
+      }
+    }
+    out
   }
 }
 

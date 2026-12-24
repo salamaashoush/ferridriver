@@ -4,7 +4,8 @@
 use std::fmt::Write as _;
 
 use ferridriver_annotate::{
-  Annotation, AnnotationBatch, AnnotationBatchState, AnnotationIntent, MessageRole, PinStatus,
+  Annotation, AnnotationBatch, AnnotationBatchState, AnnotationIntent, CausalContext, CssProvenance, MessageRole,
+  PinStatus, PinTarget, SourceProvenance,
 };
 use rmcp::{ErrorData, model::CallToolResult};
 
@@ -156,10 +157,6 @@ pub(crate) fn format_annotation_reply(server: &McpServer, batch: &AnnotationBatc
 /// Format an [`AnnotationBatch`] for MCP tool responses with structural separation:
 /// verified `trusted_human_input` notes live inside `<human-annotation-note>`,
 /// while all page-derived metadata lives inside `<untrusted-page-content origin="...">`.
-#[expect(
-  clippy::too_many_lines,
-  reason = "formats all provenance tiers with strict trusted/untrusted boundary separation"
-)]
 pub(crate) fn format_annotation_batch_for_mcp(server: &McpServer, batch: &AnnotationBatch) -> String {
   let mut out = String::with_capacity(1024);
   let _ = writeln!(
@@ -189,251 +186,275 @@ pub(crate) fn format_annotation_batch_for_mcp(server: &McpServer, batch: &Annota
   out.push('\n');
 
   for pin in &batch.pins {
-    if let Some(ref author) = pin.author
-      && !author.name.trim().is_empty()
-    {
-      let _ = writeln!(
-        out,
-        "\n## #{} [{}] [by {}]",
-        pin.number,
-        intent_label(pin.intent),
-        truncate_chars(author.name.trim(), 64)
-      );
-    } else {
-      let _ = writeln!(out, "\n## #{} [{}]", pin.number, intent_label(pin.intent));
-    }
-    let trimmed_note = pin.note.trim();
-    if pin.trusted_human_input {
-      let safe_note = if trimmed_note.is_empty() {
-        "(no note)".to_string()
-      } else {
-        neutralize_human_note_close(trimmed_note)
-      };
-      let _ = writeln!(out, "<human-annotation-note>{safe_note}</human-annotation-note>");
-    }
-
+    write_pin_heading(&mut out, pin);
     write_thread(&mut out, pin);
-
-    let mut page_meta = String::new();
-    if !pin.trusted_human_input {
-      let _ = writeln!(
-        page_meta,
-        "- Unverified note: {}",
-        if trimmed_note.is_empty() {
-          "(no note)"
-        } else {
-          trimmed_note
-        }
-      );
-    }
-
-    if let Some(ref url) = pin.page_url
-      && *url != batch.url
-    {
-      let _ = writeln!(page_meta, "- Page: {url}");
-    }
-    if let Some(ref uri) = pin.drop_crop_artifact {
-      let _ = writeln!(page_meta, "- Screenshot of this pin: `{uri}`");
-    }
     if !pin.edits.is_empty() {
       out.push_str("Requested changes, tried live by the person (computed before -> after):\n");
-      for edit in &pin.edits {
-        let _ = writeln!(
-          page_meta,
-          "- Change `{}`: `{}` -> `{}`",
-          edit.property,
-          truncate_chars(&edit.before, MAX_TEXT_CHARS),
-          truncate_chars(&edit.after, MAX_TEXT_CHARS)
-        );
-      }
-      if let Some(ref uri) = pin.proposed_image_uri {
-        let _ = writeln!(page_meta, "- Screenshot with the changes applied: `{uri}`");
-      }
     }
-    if !pin.strokes.is_empty() {
-      let _ = writeln!(
-        page_meta,
-        "- Drawn by hand: see the pin's strokes on the annotated screenshot"
-      );
-    }
-    for (index, related) in pin.related.iter().enumerate() {
-      let _ = write!(
-        page_meta,
-        "- Also about element {}: `<{}>`",
-        index + 2,
-        related.target.tag
-      );
-      if let Some(ref selector) = related.target.exact_selector {
-        let _ = write!(page_meta, " `{selector}`");
-      }
-      if let Some(frame) = related.source.as_ref().and_then(|source| source.component.as_ref()) {
-        let file = frame.workspace_file.as_ref().or(frame.untrusted_source_url.as_ref());
-        let _ = write!(page_meta, " in `<{}>`", frame.component);
-        if let Some(file) = file {
-          let _ = write!(page_meta, " ({file}:{})", frame.line.unwrap_or_default());
-        }
-      }
-      page_meta.push('\n');
-    }
-    if let Some(ref src) = pin.source {
-      if let Some(ref fw) = src.framework {
-        let _ = writeln!(page_meta, "- Framework: {fw}");
-      }
-      if let Some(ref comp) = src.component {
-        let _ = write!(page_meta, "- Component: `<{}>`", comp.component);
-        if let Some(ref file) = comp.workspace_file {
-          let _ = write!(page_meta, " (`{file}`");
-          if let Some(line) = comp.line {
-            let _ = write!(page_meta, ":{line}");
-          }
-          page_meta.push(')');
-        } else if let Some(ref url) = comp.untrusted_source_url {
-          let _ = write!(page_meta, " (`{url}`");
-          if let Some(line) = comp.line {
-            let _ = write!(page_meta, ":{line}");
-          }
-          page_meta.push(')');
-        }
-        page_meta.push('\n');
-      }
-      if !src.owner_stack.is_empty() {
-        let chain: Vec<String> = src
-          .owner_stack
-          .iter()
-          .take(5)
-          .map(
-            |frame| match (&frame.workspace_file, &frame.untrusted_source_url, frame.line) {
-              (Some(f), _, Some(l)) => format!("{} ({f}:{l})", frame.component),
-              (Some(f), _, None) => format!("{} ({f})", frame.component),
-              (None, Some(u), Some(l)) => format!("{} ({u}:{l})", frame.component),
-              (None, Some(u), None) => format!("{} ({u})", frame.component),
-              _ => frame.component.clone(),
-            },
-          )
-          .collect();
-        let _ = writeln!(page_meta, "- Owner stack: {}", chain.join(" -> "));
-      }
-      if !src.handlers.is_empty() {
-        for handler in src.handlers.iter().take(4) {
-          let loc = match (&handler.workspace_file, &handler.untrusted_source_url, handler.line) {
-            (Some(f), _, Some(l)) => format!(" ({f}:{l})"),
-            (Some(f), _, None) => format!(" ({f})"),
-            (None, Some(u), Some(l)) => format!(" ({u}:{l})"),
-            (None, Some(u), None) => format!(" ({u})"),
-            _ => String::new(),
-          };
-          let _ = writeln!(page_meta, "- Handler `{}` [{}]{loc}", handler.event, handler.source);
-        }
-      }
-    }
-
-    let t = &pin.target;
-    if let Some(ref loc) = t.interactive_locator {
-      let _ = writeln!(page_meta, "- Locator: `{loc}`");
-    }
-    if let Some(ref sel) = t.exact_selector {
-      let _ = writeln!(page_meta, "- Exact selector: `{sel}`");
-    }
-    if !t.frame_path.is_empty() {
-      let _ = writeln!(page_meta, "- Frame path: `{}`", t.frame_path.join(" >> "));
-    }
-    let _ = writeln!(
-      page_meta,
-      "- Element: `<{}>` rect=({:.0},{:.0} {:.0}x{:.0})",
-      t.tag, t.rect.x, t.rect.y, t.rect.width, t.rect.height
-    );
-    if let Some(ref role) = t.role {
-      match t.accessible_name.as_deref() {
-        Some(name) if !name.is_empty() => {
-          let _ = writeln!(
-            page_meta,
-            "- ARIA: role=`{role}` name=\"{}\"",
-            truncate_chars(name, MAX_TEXT_CHARS)
-          );
-        },
-        _ => {
-          let _ = writeln!(page_meta, "- ARIA: role=`{role}`");
-        },
-      }
-    }
-    if let Some(ref selected) = t.selected_text
-      && !selected.trim().is_empty()
-    {
-      let _ = writeln!(
-        page_meta,
-        "- Selected text: \"{}\"",
-        truncate_chars(selected.trim(), MAX_TEXT_CHARS)
-      );
-    } else if let Some(ref inner) = t.inner_text
-      && !inner.trim().is_empty()
-    {
-      let _ = writeln!(
-        page_meta,
-        "- Inner text: \"{}\"",
-        truncate_chars(inner.trim(), MAX_TEXT_CHARS)
-      );
-    }
-    if let Some(ref html) = t.outer_html
-      && !html.trim().is_empty()
-    {
-      let _ = writeln!(
-        page_meta,
-        "- Outer HTML: `{}`",
-        truncate_chars(html.trim(), MAX_OUTER_HTML_CHARS)
-      );
-    }
-
-    if let Some(ref css) = pin.css {
-      if !css.classes.is_empty() {
-        let _ = writeln!(page_meta, "- Classes: `{}`", css.classes.join(" "));
-      }
-      if !css.computed.is_empty() {
-        let summary: Vec<String> = css.computed.iter().take(10).map(|(k, v)| format!("{k}: {v}")).collect();
-        let _ = writeln!(page_meta, "- Computed: {}", summary.join("; "));
-      }
-      if let Some(ratio) = css.contrast_ratio {
-        let _ = writeln!(page_meta, "- Contrast ratio: {ratio:.2}:1");
-      }
-      if !css.tokens.is_empty() {
-        let toks: Vec<String> = css
-          .tokens
-          .iter()
-          .take(6)
-          .map(|tok| format!("{}={}", tok.name, tok.value))
-          .collect();
-        let _ = writeln!(page_meta, "- Design tokens: {}", toks.join(", "));
-      }
-    }
-
-    if let Some(ref causal) = pin.causal {
-      for req in causal.failed_requests.iter().take(3) {
-        let _ = writeln!(
-          page_meta,
-          "- Causal network failure: {} {} ({})",
-          req.method, req.url, req.status
-        );
-      }
-      for err in causal.console_errors.iter().take(3) {
-        let _ = writeln!(
-          page_meta,
-          "- Causal console {}: {}",
-          err.kind,
-          truncate_chars(&err.text, MAX_TEXT_CHARS)
-        );
-      }
-    }
-
-    if let Some(ref flow) = pin.flow {
-      ferridriver_annotate::write_flow(&mut page_meta, flow, pin);
-    }
-
-    if !page_meta.is_empty() {
-      out.push_str(&server.frame_untrusted_text(&batch.url, page_meta.trim_end()));
+    let from_page = pin_page_text(batch, pin);
+    if !from_page.is_empty() {
+      out.push_str(&server.frame_untrusted_text(&batch.url, from_page.trim_end()));
       out.push('\n');
     }
   }
 
   out
+}
+
+/// Number, intent and author of a pin, and its note where a person is known to have written it.
+fn write_pin_heading(out: &mut String, pin: &Annotation) {
+  if let Some(ref author) = pin.author
+    && !author.name.trim().is_empty()
+  {
+    let _ = writeln!(
+      out,
+      "\n## #{} [{}] [by {}]",
+      pin.number,
+      intent_label(pin.intent),
+      truncate_chars(author.name.trim(), 64)
+    );
+  } else {
+    let _ = writeln!(out, "\n## #{} [{}]", pin.number, intent_label(pin.intent));
+  }
+  let trimmed_note = pin.note.trim();
+  if pin.trusted_human_input {
+    let safe_note = if trimmed_note.is_empty() {
+      "(no note)".to_string()
+    } else {
+      neutralize_human_note_close(trimmed_note)
+    };
+    let _ = writeln!(out, "<human-annotation-note>{safe_note}</human-annotation-note>");
+  }
+}
+
+/// All of a pin that the page could have had a hand in.
+fn pin_page_text(batch: &AnnotationBatch, pin: &Annotation) -> String {
+  let mut out = String::new();
+  write_request(&mut out, batch, pin);
+  write_related(&mut out, pin);
+  if let Some(ref src) = pin.source {
+    write_source(&mut out, src);
+  }
+  write_target(&mut out, &pin.target);
+  if let Some(ref css) = pin.css {
+    write_css(&mut out, css);
+  }
+  if let Some(ref causal) = pin.causal {
+    write_causal(&mut out, causal);
+  }
+  if let Some(ref flow) = pin.flow {
+    ferridriver_annotate::write_flow(&mut out, flow, pin);
+  }
+  out
+}
+
+fn write_request(out: &mut String, batch: &AnnotationBatch, pin: &Annotation) {
+  if !pin.trusted_human_input {
+    let trimmed_note = pin.note.trim();
+    let _ = writeln!(
+      out,
+      "- Unverified note: {}",
+      if trimmed_note.is_empty() {
+        "(no note)"
+      } else {
+        trimmed_note
+      }
+    );
+  }
+
+  if let Some(ref url) = pin.page_url
+    && *url != batch.url
+  {
+    let _ = writeln!(out, "- Page: {url}");
+  }
+  if let Some(ref uri) = pin.drop_crop_artifact {
+    let _ = writeln!(out, "- Screenshot of this pin: `{uri}`");
+  }
+  if !pin.edits.is_empty() {
+    for edit in &pin.edits {
+      let _ = writeln!(
+        out,
+        "- Change `{}`: `{}` -> `{}`",
+        edit.property,
+        truncate_chars(&edit.before, MAX_TEXT_CHARS),
+        truncate_chars(&edit.after, MAX_TEXT_CHARS)
+      );
+    }
+    if let Some(ref uri) = pin.proposed_image_uri {
+      let _ = writeln!(out, "- Screenshot with the changes applied: `{uri}`");
+    }
+  }
+  if !pin.strokes.is_empty() {
+    let _ = writeln!(
+      out,
+      "- Drawn by hand: see the pin's strokes on the annotated screenshot"
+    );
+  }
+}
+
+/// The other elements a pin is about.
+fn write_related(out: &mut String, pin: &Annotation) {
+  for (index, related) in pin.related.iter().enumerate() {
+    let _ = write!(out, "- Also about element {}: `<{}>`", index + 2, related.target.tag);
+    if let Some(ref selector) = related.target.exact_selector {
+      let _ = write!(out, " `{selector}`");
+    }
+    if let Some(frame) = related.source.as_ref().and_then(|source| source.component.as_ref()) {
+      let file = frame.workspace_file.as_ref().or(frame.untrusted_source_url.as_ref());
+      let _ = write!(out, " in `<{}>`", frame.component);
+      if let Some(file) = file {
+        let _ = write!(out, " ({file}:{})", frame.line.unwrap_or_default());
+      }
+    }
+    out.push('\n');
+  }
+}
+
+/// ` (file:line)`, as far as it is known.
+fn written_at(file: Option<&str>, url: Option<&str>, line: Option<u32>) -> String {
+  match (file.or(url), line) {
+    (Some(place), Some(line)) => format!(" ({place}:{line})"),
+    (Some(place), None) => format!(" ({place})"),
+    (None, _) => String::new(),
+  }
+}
+
+fn write_source(out: &mut String, src: &SourceProvenance) {
+  if let Some(ref fw) = src.framework {
+    let _ = writeln!(out, "- Framework: {fw}");
+  }
+  if let Some(ref comp) = src.component {
+    let _ = write!(out, "- Component: `<{}>`", comp.component);
+    if let Some(place) = comp.workspace_file.as_ref().or(comp.untrusted_source_url.as_ref()) {
+      let _ = write!(out, " (`{place}`");
+      if let Some(line) = comp.line {
+        let _ = write!(out, ":{line}");
+      }
+      out.push(')');
+    }
+    out.push('\n');
+  }
+  if !src.owner_stack.is_empty() {
+    let chain: Vec<String> = src
+      .owner_stack
+      .iter()
+      .take(5)
+      .map(|frame| {
+        let place = written_at(
+          frame.workspace_file.as_deref(),
+          frame.untrusted_source_url.as_deref(),
+          frame.line,
+        );
+        format!("{}{place}", frame.component)
+      })
+      .collect();
+    let _ = writeln!(out, "- Owner stack: {}", chain.join(" -> "));
+  }
+  for handler in src.handlers.iter().take(4) {
+    let place = written_at(
+      handler.workspace_file.as_deref(),
+      handler.untrusted_source_url.as_deref(),
+      handler.line,
+    );
+    let _ = writeln!(out, "- Handler `{}` [{}]{place}", handler.event, handler.source);
+  }
+}
+
+fn write_target(out: &mut String, t: &PinTarget) {
+  if let Some(ref loc) = t.interactive_locator {
+    let _ = writeln!(out, "- Locator: `{loc}`");
+  }
+  if let Some(ref sel) = t.exact_selector {
+    let _ = writeln!(out, "- Exact selector: `{sel}`");
+  }
+  if !t.frame_path.is_empty() {
+    let _ = writeln!(out, "- Frame path: `{}`", t.frame_path.join(" >> "));
+  }
+  let _ = writeln!(
+    out,
+    "- Element: `<{}>` rect=({:.0},{:.0} {:.0}x{:.0})",
+    t.tag, t.rect.x, t.rect.y, t.rect.width, t.rect.height
+  );
+  if let Some(ref role) = t.role {
+    match t.accessible_name.as_deref() {
+      Some(name) if !name.is_empty() => {
+        let _ = writeln!(
+          out,
+          "- ARIA: role=`{role}` name=\"{}\"",
+          truncate_chars(name, MAX_TEXT_CHARS)
+        );
+      },
+      _ => {
+        let _ = writeln!(out, "- ARIA: role=`{role}`");
+      },
+    }
+  }
+  if let Some(ref selected) = t.selected_text
+    && !selected.trim().is_empty()
+  {
+    let _ = writeln!(
+      out,
+      "- Selected text: \"{}\"",
+      truncate_chars(selected.trim(), MAX_TEXT_CHARS)
+    );
+  } else if let Some(ref inner) = t.inner_text
+    && !inner.trim().is_empty()
+  {
+    let _ = writeln!(
+      out,
+      "- Inner text: \"{}\"",
+      truncate_chars(inner.trim(), MAX_TEXT_CHARS)
+    );
+  }
+  if let Some(ref html) = t.outer_html
+    && !html.trim().is_empty()
+  {
+    let _ = writeln!(
+      out,
+      "- Outer HTML: `{}`",
+      truncate_chars(html.trim(), MAX_OUTER_HTML_CHARS)
+    );
+  }
+}
+
+fn write_css(out: &mut String, css: &CssProvenance) {
+  if !css.classes.is_empty() {
+    let _ = writeln!(out, "- Classes: `{}`", css.classes.join(" "));
+  }
+  if !css.computed.is_empty() {
+    let summary: Vec<String> = css.computed.iter().take(10).map(|(k, v)| format!("{k}: {v}")).collect();
+    let _ = writeln!(out, "- Computed: {}", summary.join("; "));
+  }
+  if let Some(ratio) = css.contrast_ratio {
+    let _ = writeln!(out, "- Contrast ratio: {ratio:.2}:1");
+  }
+  if !css.tokens.is_empty() {
+    let toks: Vec<String> = css
+      .tokens
+      .iter()
+      .take(6)
+      .map(|tok| format!("{}={}", tok.name, tok.value))
+      .collect();
+    let _ = writeln!(out, "- Design tokens: {}", toks.join(", "));
+  }
+}
+
+fn write_causal(out: &mut String, causal: &CausalContext) {
+  for req in causal.failed_requests.iter().take(3) {
+    let _ = writeln!(
+      out,
+      "- Causal network failure: {} {} ({})",
+      req.method, req.url, req.status
+    );
+  }
+  for err in causal.console_errors.iter().take(3) {
+    let _ = writeln!(
+      out,
+      "- Causal console {}: {}",
+      err.kind,
+      truncate_chars(&err.text, MAX_TEXT_CHARS)
+    );
+  }
 }
 
 impl McpServer {

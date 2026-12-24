@@ -172,6 +172,170 @@ impl PreparedScript {
   }
 }
 
+/// The lines of code that repeat what a session does, while it does it.
+struct CodeEchoing {
+  lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+  observer: ferridriver::trace::SessionObserverGuard,
+}
+
+impl CodeEchoing {
+  fn finish(self) -> Vec<String> {
+    // Unregistered first, so that no late action adds to what has been read.
+    drop(self.observer);
+    std::mem::take(&mut *self.lines.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+  }
+}
+
+// ── Steps of a run ──────────────────────────────────────────────────────────
+
+impl McpServer {
+  async fn prepare_inline(
+    &self,
+    script_root: &std::path::Path,
+    src: &str,
+    is_ts: bool,
+  ) -> Result<PreparedScript, ErrorData> {
+    let confine_root = self.config.strict_sandbox().then_some(script_root);
+    let is_esm = ferridriver_script::source_is_es_module(src);
+    if is_ts || is_esm {
+      // Non-ESM inline TypeScript (e.g. `const x: number = 1; return x;`)
+      // uses classic function-body semantics (`return`, top-level `await`),
+      // so wrap it in an async IIFE default export before oxc transpilation.
+      let inline_module = if is_ts && !is_esm {
+        format!("export default await (async () => {{\n{src}\n}})();\n")
+      } else {
+        src.to_string()
+      };
+      let bundle = ferridriver_script::bundle_inline_source(&inline_module, script_root, is_ts, confine_root)
+        .await
+        .map_err(|e| McpServer::err(format!("run_script bundle inline: {}", e.message)))?;
+      Ok(PreparedScript::Module {
+        source: src.to_string(),
+        bundle,
+      })
+    } else {
+      Ok(PreparedScript::Script(src.to_string()))
+    }
+  }
+
+  async fn prepare_file(&self, script_root: &std::path::Path, rel: &str) -> Result<PreparedScript, ErrorData> {
+    let confine_root = self.config.strict_sandbox().then_some(script_root);
+    let resolved = resolve_script_path(script_root, rel, self.config.strict_sandbox())?;
+    let src = tokio::fs::read_to_string(&resolved)
+      .await
+      .map_err(|e| McpServer::err(format!("run_script read '{rel}': {e}")))?;
+    if ferridriver_script::is_typescript_path(&resolved) || ferridriver_script::source_is_es_module(&src) {
+      let bundle_cwd = resolved
+        .parent()
+        .map_or_else(|| script_root.to_path_buf(), std::path::Path::to_path_buf);
+      let bundle =
+        ferridriver_script::bundle_and_compile_confined(std::slice::from_ref(&resolved), &bundle_cwd, confine_root)
+          .await
+          .map_err(|e| McpServer::err(format!("run_script bundle {}: {}", resolved.display(), e.message)))?;
+      Ok(PreparedScript::Module { source: src, bundle })
+    } else {
+      Ok(PreparedScript::Script(src))
+    }
+  }
+
+  /// Collect the code of what `session` does from now on. The session's composite key is the one
+  /// every action carries, so concurrent sessions never collect each other's lines.
+  async fn echo_code(&self, session: &str, language: CodeLanguage) -> CodeEchoing {
+    let lines = std::sync::Arc::<std::sync::Mutex<Vec<String>>>::default();
+    let sink = std::sync::Arc::clone(&lines);
+    let echo = ferridriver_codegen::echo::CodeEcho::new(language.as_output_language(), move |line| {
+      if let Ok(mut lines) = sink.lock() {
+        lines.push(line);
+      }
+    })
+    .with_secrets(self.secrets.clone());
+    let observer = ferridriver::trace::observe_session_actions(
+      &self.state.session_key(session).await.to_composite(),
+      std::sync::Arc::new(echo),
+    );
+    CodeEchoing { lines, observer }
+  }
+
+  /// `artifact://` links to what was written since `cursor` and still exists. Enforces the
+  /// configured byte ceiling first, at the cost of files from earlier calls.
+  async fn artifact_links(&self, cursor: usize) -> Vec<ContentBlock> {
+    let Some(sandbox) = self.artifacts_dir.as_ref() else {
+      return Vec::new();
+    };
+    let mut links = Vec::new();
+    let (mine, _) = sandbox.written_since(cursor);
+    if let Some(budget) = self.artifacts_budget {
+      let evicted = budget.enforce(sandbox.root(), &mine).await;
+      if evicted.files > 0 {
+        let _ = sandbox.prune_missing();
+        tracing::info!(
+          files = evicted.files,
+          bytes = evicted.bytes,
+          "artifacts budget: evicted least-recently-modified outputs"
+        );
+      }
+    }
+    for path in &mine {
+      let Ok(meta) = tokio::fs::metadata(path).await else {
+        continue;
+      };
+      if !meta.is_file() {
+        continue;
+      }
+      let Ok(rel) = path.strip_prefix(sandbox.root()) else {
+        continue;
+      };
+      let rel_str = rel.to_string_lossy().replace('\\', "/");
+      let uri = format!("artifact://{rel_str}");
+      let link = Resource::new(uri, rel_str.clone())
+        .with_mime_type(crate::server::resources::mime_for_path(&rel_str))
+        .with_size(meta.len());
+      links.push(ContentBlock::ResourceLink(link));
+    }
+    links
+  }
+
+  /// The tabs, unless there is only one, and the state of the active page.
+  async fn where_script_left(
+    &self,
+    session: &str,
+  ) -> (
+    Option<Vec<ferridriver::response::TabState>>,
+    Option<ferridriver::response::PageState>,
+  ) {
+    self.opened_tabs_settled(session).await;
+    tokio::join!(self.open_tabs_if_not_single(session), async {
+      match Box::pin(self.page(session)).await {
+        Ok(page) => Some(ferridriver::response::PageState::capture(&page).await),
+        Err(e) => {
+          tracing::debug!(error = ?e, "page state unavailable for the response");
+          None
+        },
+      }
+    })
+  }
+
+  fn run_script_summary(&self, result: &ferridriver_script::ScriptResult, sections: String) -> String {
+    match &result.outcome {
+      ferridriver_script::Outcome::Error { error } => {
+        let summary = self.redact_str(&format!(
+          "[{}] {} ({}ms)",
+          error.kind, error.message, result.duration_ms
+        ));
+        if sections.is_empty() {
+          summary
+        } else {
+          format!("{summary}\n\n{sections}")
+        }
+      },
+      ferridriver_script::Outcome::Ok { .. } if sections.is_empty() => {
+        format!("Script completed ({}ms).", result.duration_ms)
+      },
+      ferridriver_script::Outcome::Ok { .. } => sections,
+    }
+  }
+}
+
 // ── Response sections ───────────────────────────────────────────────────────
 
 impl McpServer {
@@ -261,7 +425,6 @@ impl McpServer {
 
     // Resolve, read, and bundle BEFORE acquiring the per-session lock so disk
     // I/O and rolldown transpilation never stall concurrent session work.
-    let confine_root = self.config.strict_sandbox().then_some(script_root.as_path());
     let prepared = match (p.source.as_deref(), p.path.as_deref()) {
       (Some(_), Some(_)) => {
         return Err(McpServer::err("run_script accepts `source` OR `path`, not both"));
@@ -272,46 +435,11 @@ impl McpServer {
         ));
       },
       (Some(src), None) => {
-        let is_ts = p.lang == Some(ScriptLang::Ts);
-        let is_esm = ferridriver_script::source_is_es_module(src);
-        if is_ts || is_esm {
-          // Non-ESM inline TypeScript (e.g. `const x: number = 1; return x;`)
-          // uses classic function-body semantics (`return`, top-level `await`),
-          // so wrap it in an async IIFE default export before oxc transpilation.
-          let inline_module = if is_ts && !is_esm {
-            format!("export default await (async () => {{\n{src}\n}})();\n")
-          } else {
-            src.to_string()
-          };
-          let bundle = ferridriver_script::bundle_inline_source(&inline_module, &script_root, is_ts, confine_root)
-            .await
-            .map_err(|e| McpServer::err(format!("run_script bundle inline: {}", e.message)))?;
-          PreparedScript::Module {
-            source: src.to_string(),
-            bundle,
-          }
-        } else {
-          PreparedScript::Script(src.to_string())
-        }
+        self
+          .prepare_inline(&script_root, src, p.lang == Some(ScriptLang::Ts))
+          .await?
       },
-      (None, Some(rel)) => {
-        let resolved = resolve_script_path(&script_root, rel, self.config.strict_sandbox())?;
-        let src = tokio::fs::read_to_string(&resolved)
-          .await
-          .map_err(|e| McpServer::err(format!("run_script read '{rel}': {e}")))?;
-        if ferridriver_script::is_typescript_path(&resolved) || ferridriver_script::source_is_es_module(&src) {
-          let bundle_cwd = resolved
-            .parent()
-            .map_or_else(|| script_root.clone(), std::path::Path::to_path_buf);
-          let bundle =
-            ferridriver_script::bundle_and_compile_confined(std::slice::from_ref(&resolved), &bundle_cwd, confine_root)
-              .await
-              .map_err(|e| McpServer::err(format!("run_script bundle {}: {}", resolved.display(), e.message)))?;
-          PreparedScript::Module { source: src, bundle }
-        } else {
-          PreparedScript::Script(src)
-        }
-      },
+      (None, Some(rel)) => self.prepare_file(&script_root, rel).await?,
     };
 
     let options = clamp_run_options(self.script_engine.config(), p.timeout_ms, p.memory_limit_mb);
@@ -342,26 +470,9 @@ impl McpServer {
       self.mcp_compute_run_context(&session).await?
     };
 
-    // Code echo, scoped to this session's composite key — the one every
-    // action carries — so concurrent sessions never collect each other's
-    // lines. Nothing is installed unless the caller asked.
-    let collected_code = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let echo_guard = match p.code_language {
+    let echo = match p.code_language {
+      Some(language) => Some(self.echo_code(&session, language).await),
       None => None,
-      Some(language) => {
-        let sink = std::sync::Arc::clone(&collected_code);
-        Some(ferridriver::trace::observe_session_actions(
-          &self.state.session_key(&session).await.to_composite(),
-          std::sync::Arc::new(
-            ferridriver_codegen::echo::CodeEcho::new(language.as_output_language(), move |line| {
-              if let Ok(mut lines) = sink.lock() {
-                lines.push(line);
-              }
-            })
-            .with_secrets(self.secrets.clone()),
-          ),
-        ))
-      },
     };
 
     let result = match &prepared {
@@ -373,68 +484,13 @@ impl McpServer {
       },
     };
 
-    // Dropping the guard here (rather than at end of scope) unregisters the
-    // observer before the reply is built, so no late action can append to a
-    // vector that has already been read.
-    drop(echo_guard);
-
-    // Track this call's newly written artifacts, enforce any configured byte
-    // ceiling (keeping this call's files), prune evicted paths, and emit
-    // `artifact://` ResourceLinks for outputs that still exist on disk.
-    let mut artifact_links: Vec<ContentBlock> = Vec::new();
-    if let Some(sandbox) = self.artifacts_dir.as_ref() {
-      let (mine, _) = sandbox.written_since(artifacts_cursor);
-      if let Some(budget) = self.artifacts_budget {
-        let evicted = budget.enforce(sandbox.root(), &mine).await;
-        if evicted.files > 0 {
-          let _ = sandbox.prune_missing();
-          tracing::info!(
-            files = evicted.files,
-            bytes = evicted.bytes,
-            "artifacts budget: evicted least-recently-modified outputs"
-          );
-        }
-      }
-      for path in &mine {
-        let Ok(meta) = tokio::fs::metadata(path).await else {
-          continue;
-        };
-        if !meta.is_file() {
-          continue;
-        }
-        let Ok(rel) = path.strip_prefix(sandbox.root()) else {
-          continue;
-        };
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let uri = format!("artifact://{rel_str}");
-        let link = Resource::new(uri, rel_str.clone())
-          .with_mime_type(crate::server::resources::mime_for_path(&rel_str))
-          .with_size(meta.len());
-        artifact_links.push(ContentBlock::ResourceLink(link));
-      }
-    }
-
-    // Where the script left the session. Skipped entirely on pure-compute runs
-    // with no open browser page to avoid unnecessary CDP RPCs or browser launch.
+    let code = echo.map_or_default(CodeEchoing::finish);
+    let artifact_links = self.artifact_links(artifacts_cursor).await;
     let (tabs, page_state) = if use_browser || self.existing_page(&session).await.is_some() {
-      self.opened_tabs_settled(&session).await;
-      tokio::join!(self.open_tabs_if_not_single(&session), async {
-        match Box::pin(self.page(&session)).await {
-          Ok(page) => Some(ferridriver::response::PageState::capture(&page).await),
-          Err(e) => {
-            tracing::debug!(error = ?e, "page state unavailable for the response");
-            None
-          },
-        }
-      })
+      self.where_script_left(&session).await
     } else {
       (None, None)
     };
-
-    let code = collected_code
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .clone();
     let output = RunScriptOutput {
       result,
       code: code.clone(),
@@ -450,29 +506,14 @@ impl McpServer {
     // the tool added around them (page URL, title, tabs, ephemeral TOTP).
     self.redact_json(&mut value);
 
-    // Compact markdown summary in `content[0]`; structured JSON travels ONLY in
-    // `structuredContent` (no duplicate pretty-printed JSON text block).
+    // The structured JSON travels only in `structuredContent`, not again as text.
     let sections =
       self.redact_str(&self.run_script_sections(result, &code, p.code_language, tabs.as_deref(), page_state.as_ref()));
+    let summary = self.run_script_summary(result, sections);
     let failed = matches!(result.outcome, ferridriver_script::Outcome::Error { .. });
-    let primary_text = if let ferridriver_script::Outcome::Error { ref error } = result.outcome {
-      let summary = self.redact_str(&format!(
-        "[{}] {} ({}ms)",
-        error.kind, error.message, result.duration_ms
-      ));
-      if sections.is_empty() {
-        summary
-      } else {
-        format!("{summary}\n\n{sections}")
-      }
-    } else if !sections.is_empty() {
-      sections
-    } else {
-      format!("Script completed ({}ms).", result.duration_ms)
-    };
 
     let mut contents = Vec::with_capacity(1 + artifact_links.len());
-    contents.push(ContentBlock::text(primary_text));
+    contents.push(ContentBlock::text(summary));
     contents.extend(artifact_links);
 
     McpServer::emit_progress(&peer, token.as_ref(), 1.0, Some(1.0), "done").await;
