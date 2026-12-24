@@ -737,6 +737,7 @@ fn handle_download_event(
       let Some(page) = find_page(pages, &created.page_proxy_id) else {
         return;
       };
+      page.navigations.given_up();
       let Some(arc_page) = page.page_backref.upgrade() else {
         return;
       };

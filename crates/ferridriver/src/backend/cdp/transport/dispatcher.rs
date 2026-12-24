@@ -720,9 +720,19 @@ impl CdpDispatcher {
         navigations.pending(&event.request_id, &event.loader_id);
       },
       CdpEvent::NetworkLoadingFailed(event) => navigations.request_failed(&event.request_id, &event.error_text),
-      // Of any frame: which one is waited for is up to whoever asks, and a
-      // child's costs it no more than its bounded wait.
-      CdpEvent::PageFrameStartedNavigating(_) => navigations.started("", ""),
+      // A form or a script asks for its navigation, and this says so before
+      // the input is answered; it starts only later.
+      CdpEvent::PageFrameRequestedNavigation(event)
+        if event.disposition == ferridriver_cdp_proto::page::ClientNavigationDisposition::CurrentTab
+          && *lock_or_recover(&tracker.frames).main_frame_id() == *event.frame_id =>
+      {
+        navigations.started("", "");
+      },
+      CdpEvent::PageFrameStartedNavigating(event)
+        if *lock_or_recover(&tracker.frames).main_frame_id() == *event.frame_id =>
+      {
+        navigations.started("", "");
+      },
       CdpEvent::PageLifecycleEvent(event) => match event.name.as_str() {
         "DOMContentLoaded" => navigations.fired_in(&event.loader_id, NavLifecycle::DomContentLoaded),
         "load" => navigations.fired_in(&event.loader_id, NavLifecycle::Load),
@@ -762,6 +772,7 @@ fn is_tracked(method: &str) -> bool {
     "Page.frameAttached"
       | "Page.frameNavigated"
       | "Page.navigatedWithinDocument"
+      | "Page.frameRequestedNavigation"
       | "Page.frameStartedNavigating"
       | "Page.lifecycleEvent"
       | "Network.requestWillBeSent"

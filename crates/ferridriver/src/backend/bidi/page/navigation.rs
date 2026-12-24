@@ -8,11 +8,15 @@ use ferridriver_bidi_proto::browsing_context::{
 use ferridriver_bidi_proto::network::{Header, SetExtraHeaders};
 use ferridriver_bidi_proto::script::{CallFunction, Evaluate, LocalValue, ResultOwnership, Target};
 
-use crate::backend::navigation::{Mark, Moved, within};
+use crate::backend::navigation::{Mark, Moved, Navigations, within};
 
 use super::{BidiPage, FerriError, FrameInfo, NavLifecycle, Response, Result, collect_frames};
 
 impl BidiPage {
+  pub(crate) fn navigations(&self) -> &Navigations {
+    &self.navigations
+  }
+
   // ── Frames ──────────────────────────────────────────────────────────────
 
   /// # Errors

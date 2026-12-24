@@ -13,7 +13,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::watch;
 
 use super::protocol::JugglerEvent;
-use super::protocol::page::{FiredName, NavigationCommittedEvent};
+use super::protocol::page::{FiredName, LinkClickedPhase, NavigationCommittedEvent};
 use crate::backend::navigation::Navigations;
 use crate::backend::{FrameInfo, NavLifecycle};
 use crate::error::{FerriError, Result};
@@ -82,6 +82,13 @@ impl Documents {
         lock(&self.frames).detach(&frame.frame_id);
         lock(&self.contexts).current.remove(&frame.frame_id);
         self.changed.send_modify(|changes| *changes += 1);
+      },
+      JugglerEvent::PageLinkClicked(clicked) => match clicked.phase {
+        LinkClickedPhase::Before => self.navigations.follows_link(),
+        LinkClickedPhase::After => self.navigations.followed_link(),
+      },
+      JugglerEvent::PageNavigationStarted(started) if self.is_main(&started.frame_id) => {
+        self.navigations.started(&started.navigation_id, "");
       },
       JugglerEvent::PageNavigationCommitted(document) => self.committed(document),
       JugglerEvent::PageSameDocumentNavigation(moved) => {

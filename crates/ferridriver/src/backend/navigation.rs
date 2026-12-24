@@ -65,6 +65,11 @@ struct Progress {
   loaded: bool,
   /// The request for the main frame's next document, and its navigation.
   pending: Option<(String, String)>,
+  /// How many had started when one last led somewhere or came to nothing:
+  /// as many as ever did, unless the latest is under way.
+  settled: u64,
+  /// Links clicked that the browser has yet to follow.
+  following: u32,
   crashed: bool,
 }
 
@@ -107,6 +112,7 @@ impl Navigations {
       progress.content_loaded = false;
       progress.loaded = false;
       progress.pending = None;
+      progress.settled = progress.at.started;
     });
   }
 
@@ -115,6 +121,7 @@ impl Navigations {
   pub(crate) fn moved_within(&self, navigation: &str) {
     self.progress.send_modify(|progress| {
       progress.at.moves += 1;
+      progress.settled = progress.at.started;
       remember(&mut progress.moves, navigation, ());
     });
   }
@@ -144,6 +151,30 @@ impl Navigations {
       progress.at.started += 1;
       remember(&mut progress.started, navigation, url.to_string());
     });
+  }
+
+  /// The one started last goes on elsewhere, if at all: in another tab, or as
+  /// a download. Nothing has failed for whoever asked for it.
+  #[cfg(any(feature = "webkit", feature = "webdriver"))]
+  pub(crate) fn given_up(&self) {
+    self
+      .progress
+      .send_modify(|progress| progress.settled = progress.at.started);
+  }
+
+  /// A link was clicked, which may yet start a navigation.
+  #[cfg(any(test, feature = "firefox"))]
+  pub(crate) fn follows_link(&self) {
+    self.progress.send_modify(|progress| progress.following += 1);
+  }
+
+  /// The link of an earlier [`Self::follows_link`] has started whatever it
+  /// was going to.
+  #[cfg(any(test, feature = "firefox"))]
+  pub(crate) fn followed_link(&self) {
+    self
+      .progress
+      .send_modify(|progress| progress.following = progress.following.saturating_sub(1));
   }
 
   /// [`Self::fired_in`] of the document at `url`, for a browser that may name
@@ -319,8 +350,19 @@ impl Navigations {
     request.response().await.ok().flatten()
   }
 
-  pub(crate) fn started_since(&self, since: Mark) -> bool {
-    self.progress.borrow().at.started != since.started
+  /// Wait for the navigation started after `since`, if there was one, to lead
+  /// somewhere or come to nothing: Playwright's `SignalBarrier`. An input
+  /// command is answered after what the page did about it, so by then nothing
+  /// more has to be asked to know whether there is something to wait for.
+  pub(crate) async fn settled_since(&self, since: Mark) {
+    let settled = |now: &Progress| {
+      let waits = now.at.started != since.started && now.at.started != now.settled;
+      now.crashed || !(waits || now.following > 0)
+    };
+    if self.progress.subscribe().wait_for(settled).await.is_err() {
+      // Only without a sender, which `self` holds.
+      std::future::pending::<()>().await;
+    }
   }
 
   /// Wait for a document to commit after `since`, or for the page to crash.
@@ -387,6 +429,10 @@ impl Progress {
     if documents.any(|(id, _)| id == navigation && !id.is_empty()) {
       // It has its document. Only the rest of that is not loaded.
       return;
+    }
+    let latest = self.started.back().map_or("", |(id, _)| id);
+    if navigation.is_empty() || latest.is_empty() || latest == navigation {
+      self.settled = self.at.started;
     }
     self.at.failed += 1;
     remember(&mut self.failures, navigation, error.to_string());
@@ -477,6 +523,40 @@ mod tests {
     );
     page.fired_in("next", Load);
     assert_eq!(loaded.await.expect("loaded"), new("next"));
+  }
+
+  #[tokio::test]
+  async fn an_action_waits_for_the_navigation_it_started_alone() {
+    let page = page();
+    page.started("before", URL);
+    let since = page.mark();
+    let waits = || page.settled_since(since).now_or_never().is_none();
+    assert!(!waits(), "one started before");
+
+    page.started("first", URL);
+    assert!(waits());
+    page.failed("before", "too late");
+    assert!(waits(), "another one failed");
+    page.committed("first", URL);
+    assert!(!waits());
+
+    page.started("second", URL);
+    assert!(waits());
+    page.failed("second", "no answer");
+    assert!(!waits());
+
+    page.follows_link();
+    assert!(waits());
+    page.started("", "");
+    page.followed_link();
+    assert!(waits());
+    page.moved_within("");
+    assert!(!waits());
+
+    page.started("last", URL);
+    assert!(waits());
+    page.crashed();
+    assert!(!waits());
   }
 
   #[tokio::test]

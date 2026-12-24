@@ -364,7 +364,8 @@ impl WebKitPage {
       // The target id stands in for the main frame only until the resource
       // tree below (or the first frame event) reports the frame's own id.
       let frame_cache = Arc::new(std::sync::Mutex::new(crate::frame_cache::FrameCache::new(&target_id)));
-      let frames = super::events::FrameTracker::new(Arc::clone(&frame_cache));
+      let navigations = Arc::<crate::backend::navigation::Navigations>::default();
+      let frames = super::events::FrameTracker::new(Arc::clone(&frame_cache), Arc::clone(&navigations));
       frames.track_target(&target);
       frames.track_proxy(&proxy);
 
@@ -390,7 +391,6 @@ impl WebKitPage {
         .seed(frames);
 
       let shared = crate::backend::SharedPageState::with_frame_cache(frame_cache);
-      let navigations = Arc::default();
       let requests = shared.requests(Arc::from(proxy_id.as_str()), &navigations);
       let page = WebKitPage(Arc::new(WebKitPageInner {
         shared,

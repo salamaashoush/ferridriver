@@ -14,7 +14,7 @@ use super::protocol::runtime::{
 };
 use super::protocol::{Command, heap, page};
 use crate::backend::common::{ENGINE_ATTEMPTS, UTILITY_EVAL_WRAPPER};
-use crate::backend::navigation::{Mark, within};
+use crate::backend::navigation::{Mark, Navigations, within};
 use crate::backend::refusal::{Refusal, engine_missing};
 use crate::backend::{FrameInfo, NavLifecycle, SharedPageState};
 use crate::error::{FerriError, Result};
@@ -77,6 +77,10 @@ pub struct Remote {
 }
 
 impl JugglerPage {
+  pub(crate) fn navigations(&self) -> &Navigations {
+    &self.documents.navigations
+  }
+
   /// The page `session` was attached for. It is to be used once it is
   /// [`Self::ready`].
   #[must_use]

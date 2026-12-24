@@ -8,9 +8,13 @@ use ferridriver_cdp_proto::page::{
 
 use super::*;
 use crate::backend::NavLifecycle;
-use crate::backend::navigation::{Mark, within};
+use crate::backend::navigation::{Navigations, within};
 
 impl CdpPage {
+  pub(crate) fn navigations(&self) -> &Navigations {
+    &self.navigations
+  }
+
   // ---- Navigation ----
 
   /// The navigation timeout guards the WHOLE navigation, `Page.navigate`
@@ -71,23 +75,6 @@ impl CdpPage {
       Ok(self.navigations.response(moved).await)
     };
     within(timeout_ms, format!("navigating to {url}"), goto).await
-  }
-
-  /// Where the page's navigations are before an input action.
-  #[must_use]
-  pub(crate) fn nav_snapshot(&self) -> Mark {
-    self.navigations.mark()
-  }
-
-  /// Playwright `waitForSignalsCreatedBy`: if the just-completed action
-  /// started a navigation since `since`, wait for the next commit, a reload's
-  /// too. One that never commits (cancelled, or a child frame's) costs at most
-  /// `timeout_ms`, and an action that started none costs nothing.
-  pub(crate) async fn settle_navigation(&self, since: Mark, timeout_ms: u64) {
-    if self.navigations.started_since(since) {
-      let committed = self.navigations.committed_since(since);
-      let _ = tokio::time::timeout_at(crate::backend::deadline_for(timeout_ms), committed).await;
-    }
   }
 
   /// Force a GC pass in the page's JS engine. Mirrors Playwright's

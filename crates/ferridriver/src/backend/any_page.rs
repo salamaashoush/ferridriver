@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-use crate::backend::navigation::Mark;
+use crate::backend::navigation::Navigations;
 use crate::console_message::ConsoleMessage;
 use crate::error::{FerriError, Result};
 use crate::events::EventEmitter;
@@ -530,24 +530,44 @@ impl AnyPage {
     Box::pin(async move { open_page_dispatch!(self, goto(url, lifecycle, timeout_ms, referer)) }).await
   }
 
-  /// Snapshot navigation state before an input action (cheap, no RTT).
-  /// CDP-only; returns a trivial snapshot on other backends.
-  #[must_use]
-  pub(crate) fn nav_snapshot(&self) -> Mark {
+  /// `None` for Classic `WebDriver`, which tells of no navigation and holds
+  /// back the next command itself.
+  fn navigations(&self) -> Option<&Navigations> {
     match self {
-      AnyPage::Cdp(p) => p.nav_snapshot(),
-      _ => Mark::default(),
+      Self::Cdp(page) => Some(page.navigations()),
+      #[cfg(feature = "webkit")]
+      Self::WebKit(page) => Some(&page.navigations),
+      #[cfg(feature = "firefox")]
+      Self::Juggler(page) => Some(page.navigations()),
+      #[cfg(feature = "webdriver")]
+      Self::Bidi(page) => Some(page.navigations()),
+      #[cfg(feature = "webdriver")]
+      Self::WebDriver(_) => None,
     }
   }
 
-  /// Wait (bounded, best-effort) for a navigation the just-completed action
-  /// started to commit — Playwright's `waitForSignalsCreatedBy`. Zero cost
-  /// when no navigation started; no-op on non-CDP backends (their
-  /// auto-retrying locators cover the same case).
-  pub(crate) async fn settle_navigation(&self, since: Mark, timeout_ms: u64) {
-    if let AnyPage::Cdp(p) = self {
-      p.settle_navigation(since, timeout_ms).await;
+  /// Run `action`, and wait for the navigation of the main frame it started
+  /// to settle: Playwright's `waitForSignalsCreatedBy` (`server/frames.ts`).
+  /// An action that started none waits for nothing.
+  ///
+  /// # Errors
+  ///
+  /// That of `action`, or a timeout once the operation's budget is spent.
+  pub(crate) async fn with_navigations_settled<T>(&self, action: impl Future<Output = Result<T>>) -> Result<T> {
+    let Some(navigations) = self.navigations() else {
+      return action.await;
+    };
+    let since = navigations.mark();
+    let done = action.await?;
+    let settled = navigations.settled_since(since);
+    match crate::operation_budget::OperationBudget::capture() {
+      Some(budget) => budget
+        .wait(settled)
+        .await
+        .map_err(|expired| expired.error("waiting for scheduled navigations to finish"))?,
+      None => settled.await,
     }
+    Ok(done)
   }
 
   /// # Errors

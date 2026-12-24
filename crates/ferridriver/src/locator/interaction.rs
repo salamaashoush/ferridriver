@@ -20,11 +20,8 @@ impl Locator {
   /// Click the element matched by this locator with the full
   /// [`crate::options::ClickOptions`] surface.
   ///
-  /// All options (`button`, `click_count`, `delay`, `force`, `modifiers`,
-  /// `position`, `steps`, `trial`, `timeout`) are honored across all
-  /// four backends; `no_wait_after` is accepted for signature parity
-  /// but has no effect (ferridriver does not implicitly wait for
-  /// navigation after click).
+  /// A navigation of the page the click started has committed, or come to
+  /// nothing, once this returns; `no_wait_after` returns before.
   ///
   /// # Errors
   ///
@@ -56,13 +53,14 @@ impl Locator {
     if !self.is_recorded() {
       return self.click_fast(opts, op).await;
     }
+    let waits = op == "click" && !opts.is_trial() && opts.no_wait_after != Some(true);
     retry_resolve!(self, opts.timeout, op, |el, page| async move {
-      let snap = page.nav_snapshot();
-      actions::click_with_opts(&el, page, opts).await?;
-      if !opts.is_trial() {
-        page.settle_navigation(snap, 2_000).await;
+      let clicked = actions::click_with_opts(&el, page, opts);
+      if waits {
+        page.with_navigations_settled(clicked).await
+      } else {
+        clicked.await
       }
-      Ok::<(), crate::error::FerriError>(())
     })
   }
 
@@ -341,6 +339,7 @@ impl Locator {
   async fn press_once(&self, key: &str, opts: &crate::options::PressOptions) -> Result<()> {
     let delay_ms = opts.resolved_delay_ms();
     let timeout_ms = opts.timeout;
+    let waits = opts.no_wait_after != Some(true);
     retry_resolve!(
       self,
       timeout_ms,
@@ -348,8 +347,15 @@ impl Locator {
       ::serde_json::json!({ "key": key }),
       |el, page| async move {
         actions::focus(&el, true).await?;
-        let pressed = page.press_key(key, delay_ms).await;
-        pressed.map_err(|error| actions::once_sent("press", error))
+        let press = async {
+          let pressed = page.press_key(key, delay_ms).await;
+          pressed.map_err(|error| actions::once_sent("press", error))
+        };
+        if waits {
+          page.with_navigations_settled(press).await
+        } else {
+          press.await
+        }
       }
     )
   }

@@ -551,7 +551,6 @@ impl Locator {
       tries,
       (!rframe.is_main_frame()).then(|| rframe.clone()),
       async {
-        let snap = inner.nav_snapshot();
         let restore = actions::hold_modifiers(inner, &opts.modifiers).await?;
         let dispatch = if trial {
           Ok(())
@@ -603,11 +602,12 @@ impl Locator {
           }
           return Ok(());
         }
-        if interceptor_installed && let Some(target) = Self::finalize_hit(rframe).await {
+        if interceptor_installed && opts.no_wait_after == Some(true) {
+          // The page may answer only once the navigation has committed.
+          let frame = rframe.clone();
+          tokio::spawn(async move { Self::finalize_hit(&frame).await });
+        } else if interceptor_installed && let Some(target) = Self::finalize_hit(rframe).await {
           return Err(actions::intercepted(&target));
-        }
-        if !trial {
-          inner.settle_navigation(snap, 2_000).await;
         }
         Ok(())
       },
@@ -768,7 +768,12 @@ impl Locator {
           let outcome = match target {
             PointerTarget::Hover => Self::dispatch_prepared_hover(&rframe, opts, point, state).await,
             PointerTarget::Click => {
-              Self::dispatch_prepared_pointer(&rframe, opts, &args, op_name, None, point, state).await
+              let click = Self::dispatch_prepared_pointer(&rframe, opts, &args, op_name, None, point, state);
+              if op_name == "click" && !opts.is_trial() && opts.no_wait_after != Some(true) {
+                Box::pin(rframe.page().inner().with_navigations_settled(click)).await
+              } else {
+                click.await
+              }
             },
             PointerTarget::Check(checked) => {
               Self::dispatch_prepared_pointer(&rframe, opts, &args, op_name, Some(checked), point, state).await

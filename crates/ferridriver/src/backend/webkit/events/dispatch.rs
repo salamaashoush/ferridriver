@@ -56,25 +56,46 @@ pub(super) async fn handle_exec_context_created(
 #[derive(Clone)]
 pub(crate) struct FrameTracker {
   cache: FrameCache,
+  navigations: Arc<crate::backend::navigation::Navigations>,
   provisional: Arc<std::sync::Mutex<rustc_hash::FxHashMap<String, Vec<WebKitEvent>>>>,
 }
 
 impl FrameTracker {
-  pub(crate) fn new(cache: FrameCache) -> Self {
+  pub(crate) fn new(cache: FrameCache, navigations: Arc<crate::backend::navigation::Navigations>) -> Self {
     Self {
       cache,
+      navigations,
       provisional: Arc::default(),
     }
   }
 
   /// Track the frames of the committed target `target`.
   pub(crate) fn track_target(&self, target: &Session) {
-    let cache = Arc::clone(&self.cache);
+    let tracker = self.clone();
     target.observe(Arc::new(move |env| {
       if let Some(event) = frame_event(env) {
-        apply_frame_event(&mut lock_cache(&cache), &event);
+        tracker.navigation_checked(&event);
+        apply_frame_event(&mut lock_cache(&tracker.cache), &event);
       }
     }));
+  }
+
+  /// Tell of a navigation once `WebKit` considers it, which it does before it
+  /// answers the input that led to it. One that goes on in another process is
+  /// reported as cancelled in this one, which then has no more say in it.
+  fn navigation_checked(&self, event: &WebKitEvent) {
+    let frame = match event {
+      WebKitEvent::PageWillCheckNavigationPolicy(check) => &check.frame_id,
+      WebKitEvent::PageDidCheckNavigationPolicy(check) if check.cancel == Some(true) => &check.frame_id,
+      _ => return,
+    };
+    if !lock_provisional(&self.provisional).is_empty() || *lock_cache(&self.cache).main_frame_id() != **frame {
+      return;
+    }
+    match event {
+      WebKitEvent::PageWillCheckNavigationPolicy(_) => self.navigations.started("", ""),
+      _ => self.navigations.given_up(),
+    }
   }
 
   /// Track the provisional targets `proxy` announces and their commits.
@@ -89,6 +110,12 @@ impl FrameTracker {
         }
       },
       Some(WebKitEvent::TargetDidCommitProvisionalTarget(committed)) => tracker.commit(&committed.new_target_id),
+      Some(WebKitEvent::TargetTargetDestroyed(gone)) => {
+        let abandoned = lock_provisional(&tracker.provisional).remove(&gone.target_id);
+        if abandoned.is_some() {
+          tracker.navigations.given_up();
+        }
+      },
       _ => {},
     }));
   }
@@ -108,6 +135,7 @@ impl FrameTracker {
         held.push(event);
         return;
       }
+      tracker.navigation_checked(&event);
       apply_frame_event(&mut lock_cache(&tracker.cache), &event);
     }));
   }
@@ -142,7 +170,12 @@ fn frame_event(env: &Envelope) -> Option<WebKitEvent> {
   let method = env.method.as_deref()?;
   let frames = matches!(
     method,
-    "Page.frameAttached" | "Page.frameNavigated" | "Page.navigatedWithinDocument" | "Page.frameDetached"
+    "Page.frameAttached"
+      | "Page.frameNavigated"
+      | "Page.navigatedWithinDocument"
+      | "Page.frameDetached"
+      | "Page.willCheckNavigationPolicy"
+      | "Page.didCheckNavigationPolicy"
   );
   frames.then(|| env.event()).flatten()
 }

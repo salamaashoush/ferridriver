@@ -111,6 +111,20 @@ fn main_frame_moved(context: &str, navigations: &Navigations, event: &BidiEvent)
       navigations.moved_within(&name(&to.navigation));
     },
     BidiEvent::BrowsingContextHistoryUpdated(to) if to.context == context => navigations.moved_within(""),
+    // Firefox says no more of a navigation whose answer brings no document.
+    BidiEvent::NetworkFetchError(failed)
+      if failed.context.as_deref() == Some(context) && failed.navigation.is_some() =>
+    {
+      navigations.given_up();
+    },
+    BidiEvent::NetworkResponseCompleted(answer)
+      if answer.context.as_deref() == Some(context)
+        && answer.navigation.is_some()
+        && matches!(answer.response.status, 204 | 205) =>
+    {
+      navigations.given_up();
+    },
+    BidiEvent::BrowsingContextDownloadWillBegin(begins) if begins.context == context => navigations.given_up(),
     BidiEvent::BrowsingContextNavigationAborted(ended) if ended.context == context => {
       navigations.failed(&name(&ended.navigation), "Navigation aborted");
     },

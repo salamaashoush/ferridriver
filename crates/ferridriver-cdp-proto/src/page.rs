@@ -910,6 +910,62 @@ pub struct FrameStartedNavigatingEvent {
   pub navigation_type: FrameStartedNavigatingNavigationType,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientNavigationReason {
+  #[serde(rename = "anchorClick")]
+  AnchorClick,
+  #[serde(rename = "formSubmissionGet")]
+  FormSubmissionGet,
+  #[serde(rename = "formSubmissionPost")]
+  FormSubmissionPost,
+  #[serde(rename = "httpHeaderRefresh")]
+  HttpHeaderRefresh,
+  #[serde(rename = "initialFrameNavigation")]
+  InitialFrameNavigation,
+  #[serde(rename = "metaTagRefresh")]
+  MetaTagRefresh,
+  #[serde(rename = "other")]
+  Other,
+  #[serde(rename = "pageBlockInterstitial")]
+  PageBlockInterstitial,
+  #[serde(rename = "reload")]
+  Reload,
+  #[serde(rename = "scriptInitiated")]
+  ScriptInitiated,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientNavigationDisposition {
+  #[serde(rename = "currentTab")]
+  CurrentTab,
+  #[serde(rename = "newTab")]
+  NewTab,
+  #[serde(rename = "newWindow")]
+  NewWindow,
+  #[serde(rename = "download")]
+  Download,
+  /// One this protocol does not have.
+  #[default]
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameRequestedNavigationEvent {
+  pub frame_id: String,
+  #[serde(default, deserialize_with = "crate::or_default")]
+  pub reason: ClientNavigationReason,
+  #[serde(default, deserialize_with = "crate::or_default")]
+  pub url: String,
+  #[serde(default, deserialize_with = "crate::or_default")]
+  pub disposition: ClientNavigationDisposition,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JavascriptDialogClosedEvent {

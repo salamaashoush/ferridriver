@@ -100,6 +100,14 @@ pub struct WillCheckNavigationPolicyEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DidCheckNavigationPolicyEvent {
+  pub frame_id: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub cancel: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FileChooserOpenedEvent {
   pub frame_id: String,
   pub element: crate::runtime::RemoteObject,

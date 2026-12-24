@@ -20,8 +20,7 @@ pub struct ClickOptions {
   /// Modifier keys held during the click. Pressed before the mouse
   /// events and released after, regardless of `trial`.
   pub modifiers: Vec<Modifier>,
-  /// Deprecated — accepted for signature parity; no effect in
-  /// ferridriver (we don't implicitly wait for navigation after click).
+  /// Do not wait for a navigation the click started to commit.
   pub no_wait_after: Option<bool>,
   /// Click position relative to the element's padding-box top-left.
   /// `None` → element's visible center.
@@ -109,6 +108,7 @@ impl FillOptions {
 pub struct PressOptions {
   /// Milliseconds to hold the key down between `keydown` and `keyup`.
   pub delay: Option<u64>,
+  /// Do not wait for a navigation the key started to commit.
   pub no_wait_after: Option<bool>,
   pub timeout: Option<u64>,
 }
