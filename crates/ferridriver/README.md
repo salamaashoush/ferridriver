@@ -29,6 +29,7 @@ server, CLI binary, or Node binding, depend on `ferridriver-test`,
 
 ```rust
 use ferridriver::browser_type::chromium;
+use ferridriver::options::LoadState;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -39,9 +40,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let title = page.title().await?;
     println!("{title}");
 
-    page.locator("#search").fill("rust").await?;
-    page.locator("button[type=submit]").click().await?;
-    page.wait_for_load_state().state(LoadState::NetworkIdle).await?;
+    page.get_by_role("link").click().await?;
+    page.wait_for_load_state().state(LoadState::Load).await?;
+    println!("{}", page.url());
 
     browser.close().await?;
     Ok(())
