@@ -5,11 +5,7 @@ use rquickjs::function::Opt;
 use rquickjs::{Ctx, JsLifetime, Value};
 
 use crate::bindings::convert::FerriResultCtxExt;
-
-/// Bound on the worker-listener pump, like the page-event pump.
-const WORKER_PUMP_CAPACITY: usize = 64;
-
-type WorkerPumpMsg = (u64, ferridriver::worker::WorkerEvent);
+use crate::bindings::listeners::{self, Emitter, Mode, ObjectId};
 
 /// What a listener of `event` is given.
 fn worker_event_to_js<'js>(ctx: &Ctx<'js>, event: ferridriver::worker::WorkerEvent) -> rquickjs::Result<Value<'js>> {
@@ -27,42 +23,13 @@ fn worker_event_to_js<'js>(ctx: &Ctx<'js>, event: ferridriver::worker::WorkerEve
   }
 }
 
-#[derive(JsLifetime)]
-struct WorkerEventPumpUd(tokio::sync::mpsc::Sender<WorkerPumpMsg>);
-
-/// Get (or lazily start) this context's worker-listener pump: listeners
-/// run on the interpreter thread, never on the backend thread.
-fn ensure_worker_pump(ctx: &Ctx<'_>) -> tokio::sync::mpsc::Sender<WorkerPumpMsg> {
-  if let Some(ud) = ctx.userdata::<WorkerEventPumpUd>() {
-    return ud.0.clone();
-  }
-  let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkerPumpMsg>(WORKER_PUMP_CAPACITY);
-  let pump_ctx = ctx.clone();
-  ctx.spawn(async move {
-    while let Some((id, event)) = rx.recv().await {
-      let Ok(Some(saved)) = crate::bindings::page::with_page_callbacks(&pump_ctx, |r| r.get_object_listener(id)) else {
-        continue;
-      };
-      let Ok(f) = saved.restore(&pump_ctx) else { continue };
-      let Ok(arg) = worker_event_to_js(&pump_ctx, event) else {
-        continue;
-      };
-      let _: rquickjs::Result<Value<'_>> = f.call((arg,));
-    }
-  });
-  let _ = ctx.store_userdata(WorkerEventPumpUd(tx.clone()));
-  tx
-}
-
 #[derive(JsLifetime, Trace)]
 #[rquickjs::class(rename = "Worker")]
 pub struct WorkerJs {
   #[qjs(skip_trace)]
   inner: ferridriver::worker::Worker,
-  /// `(registry id, event, core listener)` for each listener registered
-  /// through this worker, so `off(event, fn)` can release it.
   #[qjs(skip_trace)]
-  listeners: std::cell::RefCell<Vec<(u64, String, ferridriver::events::ListenerId)>>,
+  id: ObjectId,
 }
 
 impl WorkerJs {
@@ -70,32 +37,31 @@ impl WorkerJs {
   pub(crate) fn new(inner: ferridriver::worker::Worker) -> Self {
     Self {
       inner,
-      listeners: std::cell::RefCell::new(Vec::new()),
+      id: ObjectId::next(),
     }
   }
 
   fn register<'js>(
     &self,
     ctx: &Ctx<'js>,
-    event: String,
+    event: &str,
     handler: rquickjs::Function<'js>,
     once: bool,
     front: bool,
   ) -> rquickjs::Result<()> {
-    let id = crate::bindings::page::with_page_callbacks(ctx, crate::bindings::page::PageCallbacks::next_route_id)?;
-    let saved = crate::bindings::page::SavedCallback::save(ctx, handler);
-    crate::bindings::page::with_page_callbacks(ctx, |r| r.insert_object_listener(id, saved))?;
-    let pump = ensure_worker_pump(ctx);
-    let callback = move |event: ferridriver::worker::WorkerEvent| {
-      let _ = pump.try_send((id, event));
-    };
-    let core = match (once, front) {
-      (true, _) => self.inner.events().once(&event, callback),
-      (false, true) => self.inner.events().prepend(&event, callback),
-      (false, false) => self.inner.events().on(&event, callback),
-    };
-    self.listeners.borrow_mut().push((id, event, core));
-    Ok(())
+    let worker = self.inner.clone();
+    let mode = Mode { once, front };
+    listeners::listen(ctx, Emitter::Worker(self.id), event, handler, mode, |delivery| {
+      let callback = move |happened: ferridriver::worker::WorkerEvent| {
+        delivery.send(move |ctx| Ok(vec![worker_event_to_js(ctx, happened)?]));
+      };
+      let id = match (once, front) {
+        (true, _) => worker.events().once(event, callback),
+        (false, true) => worker.events().prepend(event, callback),
+        (false, false) => worker.events().on(event, callback),
+      };
+      Box::new(move || worker.events().off(id))
+    })
   }
 }
 
@@ -123,7 +89,7 @@ impl WorkerJs {
     event: String,
     handler: rquickjs::Function<'js>,
   ) -> rquickjs::Result<rquickjs::class::Class<'js, Self>> {
-    this.0.borrow().register(&ctx, event, handler, false, false)?;
+    this.0.borrow().register(&ctx, &event, handler, false, false)?;
     Ok(this.0)
   }
 
@@ -158,7 +124,7 @@ impl WorkerJs {
     event: String,
     handler: rquickjs::Function<'js>,
   ) -> rquickjs::Result<rquickjs::class::Class<'js, Self>> {
-    this.0.borrow().register(&ctx, event, handler, false, true)?;
+    this.0.borrow().register(&ctx, &event, handler, false, true)?;
     Ok(this.0)
   }
 
@@ -178,7 +144,7 @@ impl WorkerJs {
     event: String,
     handler: rquickjs::Function<'js>,
   ) -> rquickjs::Result<rquickjs::class::Class<'js, Self>> {
-    this.0.borrow().register(&ctx, event, handler, true, false)?;
+    this.0.borrow().register(&ctx, &event, handler, true, false)?;
     Ok(this.0)
   }
 
@@ -208,28 +174,7 @@ impl WorkerJs {
     )]
     handler: Opt<rquickjs::Function<'js>>,
   ) -> rquickjs::Result<rquickjs::class::Class<'js, Self>> {
-    {
-      let worker = this.0.borrow();
-      let mut listeners = worker.listeners.borrow_mut();
-      let mut kept = Vec::with_capacity(listeners.len());
-      for (id, name, core) in listeners.drain(..) {
-        let hit = name == event
-          && match &handler.0 {
-            None => true,
-            Some(handler) => crate::bindings::page::with_page_callbacks(&ctx, |r| r.get_object_listener(id))?
-              .map(|saved| saved.restore(&ctx))
-              .transpose()?
-              .is_some_and(|stored| stored.as_value() == handler.as_value()),
-          };
-        if hit {
-          crate::bindings::page::with_page_callbacks(&ctx, |r| r.remove_object_listener(id))?;
-          worker.inner.events().off(core);
-        } else {
-          kept.push((id, name, core));
-        }
-      }
-      *listeners = kept;
-    }
+    listeners::off(&ctx, &Emitter::Worker(this.0.borrow().id), &event, handler.0.as_ref())?;
     Ok(this.0)
   }
 

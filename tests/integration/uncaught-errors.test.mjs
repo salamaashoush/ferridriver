@@ -38,9 +38,37 @@ test('a route handler that fails after answering', async ({ page }) => {
   await hang();
 });
 
+test('a listener', async ({ page }) => {
+  page.on('console', () => { throw new Error('boom in listener'); });
+  await page.evaluate(() => console.log('hello'));
+  await hang();
+});
+
+test('an async listener', async ({ page }) => {
+  page.on('console', async () => { throw new Error('boom in async listener'); });
+  await page.evaluate(() => console.log('hello'));
+  await hang();
+});
+
 test('a timer', async () => {
   setTimeout(() => { throw new Error('boom in timer'); }, 10);
   await hang();
+});
+
+test('a promise a listener returns', async ({ page }) => {
+  page.on('console', () => Promise.reject(new Error('boom in returned promise')));
+  await page.evaluate(() => console.log('hello'));
+  await hang();
+});
+
+test('a listener told to be ignored', async ({ page }) => {
+  let fail;
+  page.on('console', () => new Promise((_, reject) => (fail = reject)));
+  await page.evaluate(() => console.log('hello'));
+  while (!fail) await new Promise(resolve => setTimeout(resolve, 10));
+  await page.removeAllListeners('console', { behavior: 'ignoreErrors' });
+  fail(new Error('ignored'));
+  await new Promise(resolve => setTimeout(resolve, 50));
 });
 
 test('the next test', async () => {});
@@ -70,6 +98,9 @@ test('a failure in a callback nothing awaits fails the running test', async () =
     'throwing route handler': 'boom in route',
     'rejecting route handler': 'boom in route',
     'a route handler that fails after answering': 'boom after the answer',
+    'a listener': 'boom in listener',
+    'an async listener': 'boom in async listener',
+    'a promise a listener returns': 'boom in returned promise',
     'a timer': 'boom in timer',
   };
   for (const [title, message] of Object.entries(failed)) {
@@ -81,5 +112,6 @@ test('a failure in a callback nothing awaits fails the running test', async () =
     'request of rejecting route handler: aborted',
     'request of a route handler that fails after answering: 200',
   ]) assert.ok(ran.text.includes(line), `${line}\n${ran.text}`);
+  assert.equal(results['a listener told to be ignored'][0], 'passed');
   assert.equal(results['the next test'][0], 'passed');
 });

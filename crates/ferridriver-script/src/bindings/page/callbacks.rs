@@ -1,12 +1,9 @@
 //! The session-shared callback registry (`PageCallbacks` userdata),
-//! route/listener entries, and the bounded `page.on` event pump —
-//! including the canonical VM re-entry discipline notes.
+//! route entries, and exposed functions. Event listeners are in
+//! [`crate::bindings::listeners`].
 
 use std::sync::Arc;
 
-use ferridriver::Page;
-
-use super::page_event_to_js;
 use crate::bindings::convert::throw_named;
 
 /// A persisted JS callback. Every callback dispatched outside its
@@ -79,17 +76,7 @@ pub(crate) struct PageCallbacks {
   /// `addLocatorHandler` JS callbacks, keyed by core-registry uid so the
   /// cross-task dispatch bridge can restore the persisted function.
   locator_handlers: rustc_hash::FxHashMap<u64, SavedCallback>,
-  /// `page.on` / `page.once` JS listeners, keyed by the core
-  /// `ListenerId` and carrying the event name (so `off(event, fn)` can
-  /// match by JS function identity) plus the backend-page identity (so
-  /// a page's registrations can be released when it closes — the
-  /// session VM outlives pages, and orphaned `Persistent`s would
-  /// otherwise accumulate for the VM's life). The event pump restores
-  /// the persisted function by id and invokes it with the live event
-  /// object.
-  event_listeners: rustc_hash::FxHashMap<u64, EventListenerEntry>,
-  /// `routeWebSocket` handlers + per-route `onMessage`/`onClose` JS
-  /// callbacks, keyed by a registry-global id. Restored by id inside
+  /// `routeWebSocket` handlers, keyed by a registry-global id. Restored by id inside
   /// `async_with` from the cross-task WS dispatch (never moved across
   /// threads — same discipline as `routes`).
   ws_callbacks: rustc_hash::FxHashMap<u64, SavedCallback>,
@@ -99,13 +86,6 @@ pub(crate) struct PageCallbacks {
   /// Ids registered via `page.exposeFunction`, per backend page id: page
   /// close is what releases the persisted callbacks.
   exposed_by_page: rustc_hash::FxHashMap<usize, Vec<u64>>,
-  /// `cdpSession.on/once` JS listeners, keyed by a registry-global id
-  /// and carrying the event name so `off(event, fn)` can match by JS
-  /// function identity. Restored by the CDP event pump.
-  cdp_listeners: rustc_hash::FxHashMap<u64, (String, SavedCallback)>,
-  /// `on/once` JS listeners of the small emitters (`WebSocket`,
-  /// `Worker`), keyed by a registry-global id. Restored by their pumps.
-  object_listeners: rustc_hash::FxHashMap<u64, SavedCallback>,
 }
 
 /// Identity of the object a route was registered through, so
@@ -180,8 +160,7 @@ impl PageCallbacks {
     self.routes.get(&id).map(|e| e.handler.clone())
   }
 
-  /// Store a `routeWebSocket` handler / `onMessage` / `onClose`
-  /// callback under its owning page/context, so close-time cleanup can
+  /// Store a `routeWebSocket` handler under its owning page/context, so close-time cleanup can
   /// release it.
   pub(crate) fn insert_ws_callback(&mut self, id: u64, owner: RouteOwner, cb: SavedCallback) {
     self.ws_owners.insert(id, owner);
@@ -212,43 +191,6 @@ impl PageCallbacks {
   /// Restore a WS callback by id (inside `async_with`).
   pub(crate) fn get_ws_callback(&self, id: u64) -> Option<SavedCallback> {
     self.ws_callbacks.get(&id).cloned()
-  }
-
-  /// Store a `cdpSession.on/once` listener under a registry-global id.
-  pub(crate) fn insert_cdp_listener(&mut self, id: u64, event: String, cb: SavedCallback) {
-    self.cdp_listeners.insert(id, (event, cb));
-  }
-
-  /// Restore a CDP listener by id (inside the VM pump).
-  pub(crate) fn get_cdp_listener(&self, id: u64) -> Option<SavedCallback> {
-    self.cdp_listeners.get(&id).map(|(_, cb)| cb.clone())
-  }
-
-  pub(crate) fn remove_cdp_listener(&mut self, id: u64) {
-    self.cdp_listeners.remove(&id);
-  }
-
-  /// `(id, callback)` pairs registered for `event`, for `off(event, fn)`
-  /// identity matching.
-  pub(crate) fn cdp_listeners_for_event(&self, event: &str) -> Vec<(u64, SavedCallback)> {
-    self
-      .cdp_listeners
-      .iter()
-      .filter(|(_, (e, _))| e == event)
-      .map(|(id, (_, cb))| (*id, cb.clone()))
-      .collect()
-  }
-
-  pub(crate) fn insert_object_listener(&mut self, id: u64, cb: SavedCallback) {
-    self.object_listeners.insert(id, cb);
-  }
-
-  pub(crate) fn get_object_listener(&self, id: u64) -> Option<SavedCallback> {
-    self.object_listeners.get(&id).cloned()
-  }
-
-  pub(crate) fn remove_object_listener(&mut self, id: u64) {
-    self.object_listeners.remove(&id);
   }
 
   pub(crate) fn get_route_pred(&self, id: u64) -> Option<SavedCallback> {
@@ -292,207 +234,10 @@ impl PageCallbacks {
   pub(crate) fn remove_locator_handler(&mut self, id: u64) {
     self.locator_handlers.remove(&id);
   }
-
-  pub(crate) fn insert_event_listener(&mut self, id: u64, event: String, page_key: usize, f: SavedCallback) {
-    self.event_listeners.insert(
-      id,
-      EventListenerEntry {
-        event,
-        page_key,
-        listener: f,
-      },
-    );
-  }
-
-  pub(crate) fn get_event_listener(&self, id: u64) -> Option<SavedCallback> {
-    self.event_listeners.get(&id).map(|e| e.listener.clone())
-  }
-
-  pub(crate) fn remove_event_listener(&mut self, id: u64) {
-    self.event_listeners.remove(&id);
-  }
-
-  /// Drop every listener `page_key` registered for `event`; returns the
-  /// removed core listener ids so the caller can detach them from the
-  /// emitter.
-  pub(crate) fn remove_event_listeners_named(&mut self, page_key: usize, event: &str) -> Vec<u64> {
-    let ids: Vec<u64> = self
-      .event_listeners
-      .iter()
-      .filter(|(_, e)| e.page_key == page_key && e.event == event)
-      .map(|(id, _)| *id)
-      .collect();
-    for id in &ids {
-      self.event_listeners.remove(id);
-    }
-    ids
-  }
-
-  /// Drop every listener registered through the page identified by
-  /// `page_key` (see `ferridriver::Page::backend_page_id`); returns the
-  /// removed core listener ids. Called when that page closes so its
-  /// persisted callbacks don't outlive it on the session VM.
-  pub(crate) fn remove_event_listeners_for_page(&mut self, page_key: usize) -> Vec<u64> {
-    let ids: Vec<u64> = self
-      .event_listeners
-      .iter()
-      .filter(|(_, e)| e.page_key == page_key)
-      .map(|(id, _)| *id)
-      .collect();
-    for id in &ids {
-      self.event_listeners.remove(id);
-    }
-    ids
-  }
-
-  /// `(id, listener)` pairs `page_key` registered for `event` — the `off(event,
-  /// fn)` binding restores each and compares against the given function
-  /// by JS identity.
-  pub(crate) fn event_listeners_named(&self, page_key: usize, event: &str) -> Vec<(u64, SavedCallback)> {
-    self
-      .event_listeners
-      .iter()
-      .filter(|(_, e)| e.page_key == page_key && e.event == event)
-      .map(|(id, e)| (*id, e.listener.clone()))
-      .collect()
-  }
-}
-
-/// One `page.on` / `page.once` registration in [`PageCallbacks`].
-pub(crate) struct EventListenerEntry {
-  event: String,
-  /// `ferridriver::Page::backend_page_id()` of the registering page.
-  page_key: usize,
-  listener: SavedCallback,
 }
 
 #[derive(rquickjs::JsLifetime)]
 pub(crate) struct PageCallbacksUd(std::cell::RefCell<PageCallbacks>);
-
-/// One `(listener_id, remove_after_dispatch, event)` message from a core
-/// listener (backend task) to the context's event pump.
-pub(crate) enum PageEventMsg {
-  /// One event for one listener id; `remove_after` is a `once`
-  /// registration retiring itself.
-  Event {
-    id: u64,
-    remove_after: bool,
-    page: Page,
-    event: ferridriver::events::PageEvent,
-  },
-  /// A marker the pump answers when it reaches it. Everything queued
-  /// BEFORE it has been dispatched by then, which is what
-  /// `removeAllListeners(type, { behavior: 'wait' })` waits for.
-  Drain(tokio::sync::oneshot::Sender<()>),
-}
-
-/// Capacity of the page-event pump channel. The session's VM event loop
-/// drains the pump even between `run_script` calls, but a chatty page
-/// with a registered listener can still outrun it. The bound turns that
-/// from unbounded memory growth into bounded loss: when full, the
-/// newest event is dropped with a warning (matching the broadcast
-/// `Lagged` policy elsewhere).
-pub(crate) const PAGE_EVENT_PUMP_CAPACITY: usize = 1024;
-
-/// Per-context sender feeding the single `page.on` event pump.
-///
-/// ## VM re-entry discipline (canonical statement)
-///
-/// Three ways code outside an `execute` can reach the VM; only the
-/// first two are allowed:
-///
-/// 1. **`ctx.spawn` pump** (this type; sidecars; screencast): for a
-///    LONG-LIVED loop that calls plain JS callbacks. The pump future
-///    lives on the runtime's own schedular, which only the session's
-///    single VM event loop (`crate::vm`) ever polls — it stays on the
-///    interpreter's execution context by construction. The loop keeps
-///    pumps advancing while the VM idles between executes AND while a
-///    script execute is parked on a host await (the shape that lets a
-///    single awaited `page.evaluate` observe a driver→page dispatch).
-/// 2. **`VmHandle` job** (route dispatch, `exposeFunction` /
-///    `exposeBinding` calls, script executes themselves): for anything
-///    that must re-enter the VM from another task. `vm_with!` submits
-///    the closure to the event loop, which `ctx.spawn`s it — so jobs
-///    interleave with each other and with parked executes. Never create
-///    an `async_with!` against a session runtime: a transient
-///    `WithFuture` polls the schedular, steals its single wake-queue
-///    waker slot, and dies with it — every later schedular-task wake
-///    (backend response resolving an awaited `page.evaluate`, a pump
-///    message) is then silently lost.
-/// 3. **Touching `Ctx` / restoring a `Persistent` directly from a
-///    backend thread**: never. Core event callbacks fire on backend
-///    tokio threads concurrently with the script's execute; they may
-///    only `send` into a channel.
-///
-/// History: long-lived `tokio::spawn` + per-event `async_with` loops
-/// (the old event dispatch, the old sidecar pump) crashed with silent
-/// SIGSEGVs ("event-listener slab entered unreachable code") under
-/// multi-thread runtimes — a long-lived second-thread loop resolving
-/// plain JS promises interleaves with a busy execute in ways the
-/// one-shot dispatch shape does not. Hence rule 1 for anything
-/// loop-shaped, rule 2 only for one-shot dispatch.
-#[derive(rquickjs::JsLifetime)]
-pub(crate) struct PageEventPumpUd(tokio::sync::mpsc::Sender<PageEventMsg>);
-
-/// Get (or lazily start) this context's page-event pump and return its
-/// sender. The pump future lives on the `QuickJS` runtime executor,
-/// polled by the session's VM event loop — so events keep flowing while
-/// a script is parked on an await and between executes.
-pub(crate) fn ensure_event_pump(ctx: &rquickjs::Ctx<'_>) -> tokio::sync::mpsc::Sender<PageEventMsg> {
-  if let Some(ud) = ctx.userdata::<PageEventPumpUd>() {
-    return ud.0.clone();
-  }
-  let (tx, mut rx) = tokio::sync::mpsc::channel::<PageEventMsg>(PAGE_EVENT_PUMP_CAPACITY);
-  let pump_ctx = ctx.clone();
-  ctx.spawn(async move {
-    while let Some(msg) = rx.recv().await {
-      let PageEventMsg::Event {
-        id,
-        remove_after,
-        page,
-        event: ev,
-      } = msg
-      else {
-        if let PageEventMsg::Drain(done) = msg {
-          let _ = done.send(());
-        }
-        continue;
-      };
-      let Ok(Some(f)) = with_page_callbacks(&pump_ctx, |r| {
-        let f = r.get_event_listener(id);
-        if remove_after {
-          r.remove_event_listener(id);
-        }
-        f
-      }) else {
-        continue;
-      };
-      // Already on the interpreter thread — restore + invoke directly,
-      // under the listener's registration-time net policy. A throwing
-      // listener is swallowed so one bad callback can't kill the pump
-      // (matches the NAPI threadsafe-function listeners).
-      let Ok(arg) = page_event_to_js(&pump_ctx, &page, ev) else {
-        continue;
-      };
-      let _: rquickjs::Result<rquickjs::Value<'_>> = f.call_bracketed(&pump_ctx, (arg,));
-    }
-  });
-  let _ = ctx.store_userdata(PageEventPumpUd(tx.clone()));
-  tx
-}
-
-/// Wait until every event already queued on this context's page-event pump has
-/// been dispatched to its JS listeners. No-op when no page listener has been
-/// registered yet.
-pub(crate) async fn drain_event_pump(ctx: &rquickjs::Ctx<'_>) {
-  let tx = ctx.userdata::<PageEventPumpUd>().map(|ud| ud.0.clone());
-  if let Some(tx) = tx {
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    if tx.send(PageEventMsg::Drain(done_tx)).await.is_ok() {
-      let _ = done_rx.await;
-    }
-  }
-}
 
 /// Ensure the page-callbacks userdata exists on this context.
 /// Idempotent; called at `Session::create` and defensively from the
@@ -650,4 +395,9 @@ fn exposed_outcome<E: std::fmt::Display, F: std::fmt::Display>(
 /// Drop a stashed exposed-binding callback (binding disposed).
 pub(crate) fn remove_exposed_callback(ctx: &rquickjs::Ctx<'_>, id: u64) {
   let _ = with_page_callbacks(ctx, |r| r.exposed.remove(&id));
+}
+
+/// Release what routed sockets of `owner` were given to call.
+pub(crate) fn release_socket_routes(ctx: &rquickjs::Ctx<'_>, owner: RouteOwner) -> rquickjs::Result<()> {
+  crate::bindings::listeners::remove_all(ctx, &crate::bindings::listeners::Emitter::SocketRoute(owner), None)
 }

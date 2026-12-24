@@ -13,81 +13,15 @@ use rquickjs::function::{Opt, This};
 use rquickjs::{Ctx, JsLifetime, Value, class::Trace};
 
 use crate::bindings::convert::{FerriResultCtxExt, json_to_js, serde_from_js};
-use crate::bindings::page::{PageCallbacks, with_page_callbacks};
-
-/// Bounded per-context CDP-event pump queue: protocol events can storm
-/// (e.g. `Network.*` with all domains enabled); `try_send` drops beyond
-/// this rather than exhausting memory — same policy as the page-event
-/// pump.
-const CDP_PUMP_CAPACITY: usize = 1024;
-
-enum CdpPumpPayload {
-  Json(serde_json::Value),
-  Close(ferridriver::CdpSession),
-}
-
-type CdpPumpMsg = (u64, bool, CdpPumpPayload);
-
-#[derive(JsLifetime)]
-struct CdpEventPumpUd(tokio::sync::mpsc::Sender<CdpPumpMsg>);
-
-/// Get (or lazily start) this context's CDP-listener pump. Same
-/// single-owner-VM discipline as the WS pump: the pump future runs on
-/// the session's VM event loop, so JS callbacks never execute off the
-/// interpreter thread.
-fn ensure_cdp_pump(ctx: &Ctx<'_>) -> tokio::sync::mpsc::Sender<CdpPumpMsg> {
-  if let Some(ud) = ctx.userdata::<CdpEventPumpUd>() {
-    return ud.0.clone();
-  }
-  let (tx, mut rx) = tokio::sync::mpsc::channel::<CdpPumpMsg>(CDP_PUMP_CAPACITY);
-  let pump_ctx = ctx.clone();
-  ctx.spawn(async move {
-    while let Some((id, remove_after, payload)) = rx.recv().await {
-      let Ok(Some(saved)) = with_page_callbacks(&pump_ctx, |r| {
-        let cb = r.get_cdp_listener(id);
-        if remove_after {
-          r.remove_cdp_listener(id);
-        }
-        cb
-      }) else {
-        continue;
-      };
-      let Ok(f) = saved.restore(&pump_ctx) else { continue };
-      let Ok(arg) = (match payload {
-        CdpPumpPayload::Json(value) => json_to_js(&pump_ctx, &value),
-        CdpPumpPayload::Close(session) => {
-          rquickjs::class::Class::instance(pump_ctx.clone(), CdpSessionJs::new(session))
-            .and_then(|instance| rquickjs::IntoJs::into_js(instance, &pump_ctx))
-        },
-      }) else {
-        continue;
-      };
-      // A throwing listener is swallowed so one bad handler can't kill
-      // the pump (same policy as the page-event pump).
-      let fut = async {
-        let ret: rquickjs::Result<Value<'_>> = f.call((arg,));
-        if let Ok(v) = ret
-          && let Some(promise) = v.as_promise()
-        {
-          let _ = promise.clone().into_future::<Value<'_>>().await;
-        }
-      };
-      fut.await;
-    }
-  });
-  let _ = ctx.store_userdata(CdpEventPumpUd(tx.clone()));
-  tx
-}
+use crate::bindings::listeners::{self, Emitter, Mode, ObjectId};
 
 #[derive(JsLifetime, Trace)]
 #[rquickjs::class(rename = "CDPSession")]
 pub struct CdpSessionJs {
   #[qjs(skip_trace)]
   inner: ferridriver::CdpSession,
-  /// Core listener ids registered through THIS wrapper, so a dropped
-  /// session's listeners can be released via `off`.
   #[qjs(skip_trace)]
-  core_ids: std::cell::RefCell<Vec<(u64, ferridriver::cdp_session::CdpListenerId)>>,
+  id: ObjectId,
 }
 
 impl CdpSessionJs {
@@ -95,7 +29,7 @@ impl CdpSessionJs {
   pub fn new(inner: ferridriver::CdpSession) -> Self {
     Self {
       inner,
-      core_ids: std::cell::RefCell::new(Vec::new()),
+      id: ObjectId::next(),
     }
   }
 }
@@ -180,7 +114,7 @@ impl CdpSessionJs {
     event: String,
     handler: rquickjs::Function<'js>,
   ) -> rquickjs::Result<Class<'js, Self>> {
-    this.0.borrow().register(&ctx, &event, handler, false)?;
+    this.0.borrow().register(&ctx, &event, handler, Mode::default())?;
     Ok(this.0)
   }
 
@@ -196,7 +130,7 @@ impl CdpSessionJs {
     event: String,
     handler: rquickjs::Function<'js>,
   ) -> rquickjs::Result<Class<'js, Self>> {
-    this.0.borrow().register(&ctx, &event, handler, false)?;
+    this.0.borrow().register(&ctx, &event, handler, Mode::default())?;
     Ok(this.0)
   }
 
@@ -212,11 +146,11 @@ impl CdpSessionJs {
     event: String,
     handler: rquickjs::Function<'js>,
   ) -> rquickjs::Result<Class<'js, Self>> {
-    {
-      let session = this.0.borrow();
-      let id = session.register(&ctx, &event, handler, false)?;
-      session.inner.bring_to_front(id);
-    }
+    let mode = Mode {
+      front: true,
+      ..Mode::default()
+    };
+    this.0.borrow().register(&ctx, &event, handler, mode)?;
     Ok(this.0)
   }
 
@@ -232,7 +166,11 @@ impl CdpSessionJs {
     event: String,
     handler: rquickjs::Function<'js>,
   ) -> rquickjs::Result<Class<'js, Self>> {
-    this.0.borrow().register(&ctx, &event, handler, true)?;
+    let mode = Mode {
+      once: true,
+      ..Mode::default()
+    };
+    this.0.borrow().register(&ctx, &event, handler, mode)?;
     Ok(this.0)
   }
 
@@ -249,7 +187,7 @@ impl CdpSessionJs {
     event: String,
     handler: Opt<rquickjs::Function<'js>>,
   ) -> rquickjs::Result<Class<'js, Self>> {
-    this.0.borrow().unregister(&ctx, &event, handler.0.as_ref())?;
+    listeners::off(&ctx, &Emitter::Cdp(this.0.borrow().id), &event, handler.0.as_ref())?;
     Ok(this.0)
   }
 
@@ -265,80 +203,55 @@ impl CdpSessionJs {
     event: String,
     handler: Opt<rquickjs::Function<'js>>,
   ) -> rquickjs::Result<Class<'js, Self>> {
-    this.0.borrow().unregister(&ctx, &event, handler.0.as_ref())?;
+    listeners::off(&ctx, &Emitter::Cdp(this.0.borrow().id), &event, handler.0.as_ref())?;
     Ok(this.0)
   }
 }
 
 impl CdpSessionJs {
-  fn unregister<'js>(
-    &self,
-    ctx: &Ctx<'js>,
-    event: &str,
-    handler: Option<&rquickjs::Function<'js>>,
-  ) -> rquickjs::Result<()> {
-    for (id, saved) in with_page_callbacks(ctx, |r| r.cdp_listeners_for_event(event))? {
-      if let Some(handler) = handler
-        && saved.restore(ctx)?.as_value() != handler.as_value()
-      {
-        continue;
-      }
-      // One registered through another session stays.
-      let mut core_ids = self.core_ids.borrow_mut();
-      if let Some(position) = core_ids.iter().position(|(known, _)| *known == id) {
-        let (_, core_id) = core_ids.remove(position);
-        self.inner.off(core_id);
-        with_page_callbacks(ctx, |r| r.remove_cdp_listener(id))?;
-      }
-    }
-    Ok(())
-  }
-
   fn register<'js>(
     &self,
     ctx: &Ctx<'js>,
     event: &str,
     handler: rquickjs::Function<'js>,
-    once: bool,
-  ) -> rquickjs::Result<ferridriver::cdp_session::CdpListenerId> {
-    let id = with_page_callbacks(ctx, PageCallbacks::next_route_id)?;
-    let saved = crate::bindings::page::SavedCallback::save(ctx, handler);
-    with_page_callbacks(ctx, |r| r.insert_cdp_listener(id, event.to_string(), saved))?;
-    let pump = ensure_cdp_pump(ctx);
-    let core_id = match event {
-      "close" => {
-        let session = self.inner.clone();
-        let cb = move || {
-          // Close fires at most once, so always release the saved callback.
-          let _ = pump.try_send((id, true, CdpPumpPayload::Close(session.clone())));
-        };
-        self.inner.on_close(cb)
-      },
-      "event" => {
-        let cb = move |method: String, params: serde_json::Value| {
-          let payload = serde_json::json!({ "method": method, "params": params });
-          let _ = pump.try_send((id, once, CdpPumpPayload::Json(payload)));
-        };
-        if once {
-          self.inner.once_event(cb)
-        } else {
-          self.inner.on_event(cb)
-        }
-      },
-      _ => {
-        let cb = move |payload: serde_json::Value| {
-          // Backend thread — never touch the VM here; buffer through the
-          // pump (dropped beyond capacity, same as the page-event pump).
-          let _ = pump.try_send((id, once, CdpPumpPayload::Json(payload)));
-        };
-        if once {
-          self.inner.once(event, cb)
-        } else {
-          self.inner.on(event, cb)
-        }
-      },
-    };
-    self.core_ids.borrow_mut().push((id, core_id));
-    Ok(core_id)
+    mode: Mode,
+  ) -> rquickjs::Result<()> {
+    let (session, id) = (self.inner.clone(), self.id);
+    listeners::listen(ctx, Emitter::Cdp(id), event, handler, mode, |delivery| {
+      let core_id = match event {
+        "close" => {
+          let closed = session.clone();
+          session.on_close(move || {
+            let inner = closed.clone();
+            delivery.send(move |ctx| Ok(vec![Class::instance(ctx.clone(), Self { inner, id })?.into_value()]));
+          })
+        },
+        "event" => {
+          let callback = move |method: String, params: serde_json::Value| {
+            let payload = serde_json::json!({ "method": method, "params": params });
+            delivery.send(move |ctx| Ok(vec![json_to_js(ctx, &payload)?]));
+          };
+          if mode.once {
+            session.once_event(callback)
+          } else {
+            session.on_event(callback)
+          }
+        },
+        _ => {
+          let callback = move |payload: serde_json::Value| {
+            delivery.send(move |ctx| Ok(vec![json_to_js(ctx, &payload)?]));
+          };
+          if mode.once {
+            session.once(event, callback)
+          } else {
+            session.on(event, callback)
+          }
+        },
+      };
+      if mode.front {
+        session.bring_to_front(core_id);
+      }
+      Box::new(move || session.off(core_id))
+    })
   }
 }

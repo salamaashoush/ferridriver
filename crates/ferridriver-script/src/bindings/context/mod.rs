@@ -3,7 +3,6 @@
 mod events;
 mod helpers;
 
-pub(crate) use events::drain_context_event_pump;
 pub(crate) use helpers::{clear_cookie_options, cookie_urls};
 
 use std::sync::Arc;
@@ -68,7 +67,7 @@ crate::bindings::macros::qjs_impl! {
   #[qjs(get, rename = "debugger")]
   #[must_use]
   pub fn debugger(&self) -> crate::bindings::debugger::DebuggerJs {
-    crate::bindings::debugger::DebuggerJs::new(self.inner.debugger())
+    crate::bindings::debugger::DebuggerJs::new(self.inner.debugger(), self.inner.name().to_string())
   }
 
   /// `context.credentials` — the virtual WebAuthn authenticator.
@@ -901,11 +900,8 @@ crate::bindings::macros::qjs_impl! {
     call_site
       .scope(async move {
         self.inner.close().await.into_js_with(&ctx)?;
-        // Drain any page/context close events queued on this VM's pumps before
-        // resolving `context.close()` so `context.on('close', ...)` listeners
-        // have observed the close before the caller resumes.
-        crate::bindings::page::drain_event_pump(&ctx).await;
-        drain_context_event_pump(&ctx).await;
+        // The `close` listeners run before this resolves.
+        crate::bindings::listeners::drain(&ctx).await;
         // Release this context's persisted route / WS handlers — the
         // session VM outlives the context, so without this each closed
         // context leaks its `Persistent`s for the VM's remaining life.
@@ -914,7 +910,7 @@ crate::bindings::macros::qjs_impl! {
           r.remove_routes_for_owner(&owner);
           r.remove_ws_callbacks_for_owner(&owner);
         })?;
-        Ok(())
+        crate::bindings::page::release_socket_routes(&ctx, owner)
       })
       .await
   }

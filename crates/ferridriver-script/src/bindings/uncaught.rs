@@ -8,8 +8,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rquickjs::atom::PredefinedAtom;
-use rquickjs::{Ctx, Function, JsLifetime, Value};
+use rquickjs::{Ctx, JsLifetime};
 use tokio::sync::watch;
 
 use crate::error::ScriptError;
@@ -49,26 +48,5 @@ impl RunningTest {
 pub(crate) fn set_running_test(ctx: &Ctx<'_>, test: Option<Interrupt>) {
   if let Some(running) = ctx.userdata::<RunningTestUd>() {
     *running.0.0.lock().unwrap_or_else(PoisonError::into_inner) = test;
-  }
-}
-
-/// Settle the call of a listener, which is not awaited. What it throws is
-/// uncaught. So is the rejection of an async function, whose promise its
-/// caller alone has; any other promise it returns may be handled elsewhere.
-pub(crate) fn settle_listener<'js>(ctx: &Ctx<'js>, listener: &Function<'js>, returned: rquickjs::Result<Value<'js>>) {
-  let promise = match returned {
-    Ok(value) => value.into_promise(),
-    Err(error) => return ferrijs_std::uncaught::report_error(ctx, &error),
-  };
-  let is_async = listener
-    .get::<_, Option<String>>(PredefinedAtom::SymbolToStringTag)
-    .is_ok_and(|tag| tag.as_deref() == Some("AsyncFunction"));
-  if let Some(promise) = promise.filter(|_| is_async) {
-    let task_ctx = ctx.clone();
-    ctx.spawn(async move {
-      if let Err(error) = promise.into_future::<Value<'js>>().await {
-        ferrijs_std::uncaught::report_error(&task_ctx, &error);
-      }
-    });
   }
 }

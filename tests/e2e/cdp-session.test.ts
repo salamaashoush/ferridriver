@@ -64,4 +64,33 @@ describe('cdp session', () => {
     await session.detach();
     expect(String(version.product ?? '').includes('Chrome')).toBe(true);
   });
+
+  test('a listener may await a later event', async ({ page, context, browserName }) => {
+    test.skip(browserName !== 'chromium' && browserName !== 'lightpanda', 'raw CDP is Chromium-only');
+    await page.goto('data:text/html,<body>cdp</body>');
+    const session = await context.newCDPSession(page);
+    await session.send('Runtime.enable');
+    const logged = (params: unknown) => (params as { args: { value: string }[] }).args[0].value;
+    let tellSecond = () => {};
+    const second = new Promise<void>(resolve => (tellSecond = resolve));
+    const order: string[] = [];
+    session.on('Runtime.consoleAPICalled', params => {
+      if (logged(params) === 'second') tellSecond();
+    });
+    const settled = new Promise<void>(resolve => {
+      session.once('Runtime.consoleAPICalled', async params => {
+        order.push(logged(params));
+        await second;
+        order.push('after second');
+        resolve();
+      });
+    });
+    await page.evaluate(() => {
+      console.log('first');
+      console.log('second');
+    });
+    await settled;
+    expect(order).toEqual(['first', 'after second']);
+    await session.detach();
+  });
 });

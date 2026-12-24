@@ -50,3 +50,26 @@ test('the debugger has them', async ({ context }) => {
   const listener = () => {};
   expect(paused.on('pausedstatechanged', listener).prependListener('pausedstatechanged', listener).off('pausedstatechanged')).toBe(paused);
 });
+
+test('removeAllListeners waits for the listeners that are running', async ({ page, context }) => {
+  for (const emitter of [page, context]) {
+    let heard = () => {};
+    const running = new Promise<void>(resolve => (heard = resolve));
+    let finish = () => {};
+    let finished = false;
+    emitter.on('console', async () => {
+      heard();
+      await new Promise<void>(resolve => (finish = resolve));
+      finished = true;
+    });
+    await page.evaluate(() => console.log('x'));
+    await running;
+    let waited = false;
+    const removed = emitter.removeAllListeners('console', { behavior: 'wait' }).then(() => (waited = true));
+    await page.evaluate(() => 0);
+    expect(waited).toBe(false);
+    finish();
+    await removed;
+    expect(finished).toBe(true);
+  }
+});

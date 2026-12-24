@@ -7,85 +7,29 @@
 //! (`on` / `addListener` / `once` / `off` / `removeListener`).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use ferridriver::debugger::{ContextDebugger, DebuggerListenerId, DebuggerLocation};
+use ferridriver::debugger::{ContextDebugger, DebuggerLocation};
 use rquickjs::class::{Class, Trace};
 use rquickjs::function::{Opt, This};
 use rquickjs::{Ctx, JsLifetime, Value};
-use rustc_hash::FxHashMap;
 
-use crate::bindings::convert::{serde_from_js, serde_to_js, throw_named};
-use crate::bindings::page::SavedCallback;
-
-const DEBUGGER_PUMP_CAPACITY: usize = 256;
-
-struct DebuggerListenerEntry {
-  event: String,
-  core_id: Option<DebuggerListenerId>,
-  callback: SavedCallback,
-}
-
-#[derive(Default)]
-struct DebuggerCallbacks {
-  next_id: u64,
-  listeners: FxHashMap<u64, DebuggerListenerEntry>,
-}
-
-#[derive(JsLifetime)]
-struct DebuggerCallbacksUd(std::cell::RefCell<DebuggerCallbacks>);
-
-fn with_debugger_callbacks<R>(ctx: &Ctx<'_>, f: impl FnOnce(&mut DebuggerCallbacks) -> R) -> rquickjs::Result<R> {
-  if ctx.userdata::<DebuggerCallbacksUd>().is_none() {
-    let _ = ctx.store_userdata(DebuggerCallbacksUd(std::cell::RefCell::new(
-      DebuggerCallbacks::default(),
-    )));
-  }
-  let ud = ctx
-    .userdata::<DebuggerCallbacksUd>()
-    .ok_or_else(|| throw_named(ctx, "Error", "debugger callbacks registry missing"))?;
-  let mut reg = ud.0.borrow_mut();
-  Ok(f(&mut reg))
-}
-
-#[derive(JsLifetime)]
-struct DebuggerEventPumpUd(tokio::sync::mpsc::Sender<(u64, bool)>);
-
-fn ensure_debugger_pump(ctx: &Ctx<'_>) -> tokio::sync::mpsc::Sender<(u64, bool)> {
-  if let Some(ud) = ctx.userdata::<DebuggerEventPumpUd>() {
-    return ud.0.clone();
-  }
-  let (tx, mut rx) = tokio::sync::mpsc::channel::<(u64, bool)>(DEBUGGER_PUMP_CAPACITY);
-  let pump_ctx = ctx.clone();
-  ctx.spawn(async move {
-    while let Some((id, remove_after)) = rx.recv().await {
-      let Ok(Some(saved)) = with_debugger_callbacks(&pump_ctx, |r| {
-        let cb = r.listeners.get(&id).map(|e| e.callback.clone());
-        if remove_after {
-          r.listeners.remove(&id);
-        }
-        cb
-      }) else {
-        continue;
-      };
-      let _: rquickjs::Result<Value<'_>> = saved.call_bracketed(&pump_ctx, ());
-    }
-  });
-  let _ = ctx.store_userdata(DebuggerEventPumpUd(tx.clone()));
-  tx
-}
+use crate::bindings::convert::{serde_from_js, serde_to_js};
+use crate::bindings::listeners::{self, Emitter, Mode};
 
 #[derive(JsLifetime, Trace)]
 #[rquickjs::class(rename = "Debugger")]
 pub struct DebuggerJs {
   #[qjs(skip_trace)]
   inner: ContextDebugger,
+  /// The name of its context.
+  #[qjs(skip_trace)]
+  context: String,
 }
 
 impl DebuggerJs {
   #[must_use]
-  pub fn new(inner: ContextDebugger) -> Self {
-    Self { inner }
+  pub(crate) fn new(inner: ContextDebugger, context: String) -> Self {
+    Self { inner, context }
   }
 }
 
@@ -152,7 +96,7 @@ impl DebuggerJs {
     event: String,
     handler: rquickjs::Function<'js>,
   ) -> rquickjs::Result<Class<'js, Self>> {
-    this.0.borrow().register(&ctx, &event, handler, false)?;
+    this.0.borrow().register(&ctx, &event, handler, Mode::default())?;
     Ok(this.0)
   }
 
@@ -168,7 +112,7 @@ impl DebuggerJs {
     event: String,
     handler: rquickjs::Function<'js>,
   ) -> rquickjs::Result<Class<'js, Self>> {
-    this.0.borrow().register(&ctx, &event, handler, false)?;
+    this.0.borrow().register(&ctx, &event, handler, Mode::default())?;
     Ok(this.0)
   }
 
@@ -184,12 +128,11 @@ impl DebuggerJs {
     event: String,
     handler: rquickjs::Function<'js>,
   ) -> rquickjs::Result<Class<'js, Self>> {
-    {
-      let debugger = this.0.borrow();
-      if let Some(id) = debugger.register(&ctx, &event, handler, false)? {
-        debugger.inner.bring_to_front(id);
-      }
-    }
+    let mode = Mode {
+      front: true,
+      ..Mode::default()
+    };
+    this.0.borrow().register(&ctx, &event, handler, mode)?;
     Ok(this.0)
   }
 
@@ -205,7 +148,11 @@ impl DebuggerJs {
     event: String,
     handler: rquickjs::Function<'js>,
   ) -> rquickjs::Result<Class<'js, Self>> {
-    this.0.borrow().register(&ctx, &event, handler, true)?;
+    let mode = Mode {
+      once: true,
+      ..Mode::default()
+    };
+    this.0.borrow().register(&ctx, &event, handler, mode)?;
     Ok(this.0)
   }
 
@@ -221,7 +168,7 @@ impl DebuggerJs {
     event: String,
     handler: Opt<rquickjs::Function<'js>>,
   ) -> rquickjs::Result<Class<'js, Self>> {
-    this.0.borrow().unregister(&ctx, &event, handler.0)?;
+    listeners::off(&ctx, &this.0.borrow().emitter(), &event, handler.0.as_ref())?;
     Ok(this.0)
   }
 
@@ -237,76 +184,39 @@ impl DebuggerJs {
     event: String,
     handler: Opt<rquickjs::Function<'js>>,
   ) -> rquickjs::Result<Class<'js, Self>> {
-    this.0.borrow().unregister(&ctx, &event, handler.0)?;
+    listeners::off(&ctx, &this.0.borrow().emitter(), &event, handler.0.as_ref())?;
     Ok(this.0)
   }
 }
 
 impl DebuggerJs {
+  fn emitter(&self) -> Emitter {
+    Emitter::Debugger(self.context.clone())
+  }
+
   fn register<'js>(
     &self,
     ctx: &Ctx<'js>,
     event: &str,
     handler: rquickjs::Function<'js>,
-    once: bool,
-  ) -> rquickjs::Result<Option<DebuggerListenerId>> {
-    let saved = SavedCallback::save(ctx, handler);
-    let id = with_debugger_callbacks(ctx, |r| {
-      r.next_id = r.next_id.wrapping_add(1);
-      r.next_id
-    })?;
-
-    let core_id = if event == "pausedstatechanged" {
-      let tx = ensure_debugger_pump(ctx);
-      let id_slot = Arc::new(AtomicU64::new(id));
-      let cb: ferridriver::debugger::PausedStateCallback = Arc::new(move || {
-        let _ = tx.try_send((id_slot.load(Ordering::Relaxed), once));
-      });
-      Some(if once {
-        self.inner.once_paused_state_changed(cb)
-      } else {
-        self.inner.on_paused_state_changed(cb)
-      })
-    } else {
-      None
-    };
-
-    with_debugger_callbacks(ctx, |r| {
-      r.listeners.insert(
-        id,
-        DebuggerListenerEntry {
-          event: event.to_string(),
-          core_id,
-          callback: saved,
-        },
-      );
-    })?;
-    Ok(core_id)
-  }
-
-  fn unregister<'js>(
-    &self,
-    ctx: &Ctx<'js>,
-    event: &str,
-    handler: Option<rquickjs::Function<'js>>,
+    mode: Mode,
   ) -> rquickjs::Result<()> {
-    let target = handler.map(rquickjs::Function::into_value);
-    let entries: Vec<(u64, Option<DebuggerListenerId>, SavedCallback)> = with_debugger_callbacks(ctx, |r| {
-      r.listeners
-        .iter()
-        .filter(|(_, e)| e.event == event)
-        .map(|(id, e)| (*id, e.core_id, e.callback.clone()))
-        .collect()
-    })?;
-    for (id, core_id, cb) in entries {
-      if target.is_none() || Some(cb.restore(ctx)?.into_value()) == target {
-        with_debugger_callbacks(ctx, |r| r.listeners.remove(&id))?;
-        if let Some(core_id) = core_id {
-          self.inner.off_paused_state_changed(core_id);
-        }
+    let debugger = self.inner.clone();
+    listeners::listen(ctx, self.emitter(), event, handler, mode, |delivery| {
+      if event != "pausedstatechanged" {
+        return Box::new(|| {});
       }
-    }
-    Ok(())
+      let callback: ferridriver::debugger::PausedStateCallback = Arc::new(move || delivery.send(|_| Ok(Vec::new())));
+      let id = if mode.once {
+        debugger.once_paused_state_changed(callback)
+      } else {
+        debugger.on_paused_state_changed(callback)
+      };
+      if mode.front {
+        debugger.bring_to_front(id);
+      }
+      Box::new(move || debugger.off_paused_state_changed(id))
+    })
   }
 }
 

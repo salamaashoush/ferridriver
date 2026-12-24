@@ -29,6 +29,7 @@ use rquickjs::promise::Promised;
 use rquickjs::{Class, Ctx, Function, JsLifetime, Persistent, Value};
 
 use crate::bindings::convert::{FerriResultCtxExt, ms_f64_to_u64, serde_from_js, serde_to_js, type_error};
+use crate::bindings::listeners::{self, Emitter, Mode, ObjectId};
 
 #[derive(JsLifetime, Trace)]
 #[rquickjs::class(rename = "Android")]
@@ -215,58 +216,16 @@ impl AndroidJs {
   }
 }
 
-/// The listeners a script put on one object. They are called on the
-/// interpreter's own thread, by a pump that reads the object's events.
-#[derive(Default)]
-struct Listeners {
-  entries: RefCell<Vec<(String, Persistent<Function<'static>>, bool)>>,
-}
-
-impl Listeners {
-  fn add<'js>(&self, ctx: &Ctx<'js>, event: String, listener: Function<'js>, once: bool) {
-    self
-      .entries
-      .borrow_mut()
-      .push((event, Persistent::save(ctx, listener), once));
-  }
-
-  fn remove<'js>(&self, ctx: &Ctx<'js>, event: &str, listener: &Function<'js>) -> rquickjs::Result<()> {
-    let mut kept = Vec::new();
-    for (name, saved, once) in self.entries.take() {
-      let same = name == event && saved.clone().restore(ctx)?.as_value() == listener.as_value();
-      if !same {
-        kept.push((name, saved, once));
-      }
-    }
-    // Anything registered while the list was out is kept as well.
-    kept.append(&mut self.entries.borrow_mut());
-    *self.entries.borrow_mut() = kept;
-    Ok(())
-  }
-
-  /// Call every listener of `event` with `argument`, in the order they
-  /// were added. One that throws does not stop the rest.
-  async fn emit<'js>(&self, ctx: &Ctx<'js>, event: &str, argument: Value<'js>) {
-    let due: Vec<Persistent<Function<'static>>> = {
-      let mut entries = self.entries.borrow_mut();
-      let due = entries
-        .iter()
-        .filter(|(name, _, _)| name == event)
-        .map(|(_, saved, _)| saved.clone())
-        .collect();
-      entries.retain(|(name, _, once)| !(name == event && *once));
-      due
-    };
-    for saved in due {
-      let Ok(listener) = saved.restore(ctx) else { continue };
-      let returned: rquickjs::Result<Value<'js>> = listener.call((argument.clone(),));
-      if let Ok(value) = returned
-        && let Some(promise) = value.as_promise()
-      {
-        let _ = promise.clone().into_future::<Value<'js>>().await;
-      }
-    }
-  }
+/// Add a listener of an event read in the VM itself.
+fn add_listener<'js>(
+  ctx: &Ctx<'js>,
+  id: ObjectId,
+  event: &str,
+  listener: Function<'js>,
+  once: bool,
+) -> rquickjs::Result<()> {
+  let mode = Mode { once, front: false };
+  listeners::listen(ctx, Emitter::Android(id), event, listener, mode, |_| Box::new(|| {}))
 }
 
 /// One JS object per web view of a device, as Playwright's
@@ -290,7 +249,7 @@ fn view_object<'js>(
     ctx.clone(),
     AndroidWebViewJs {
       inner: view.clone(),
-      listeners: Rc::default(),
+      id: ObjectId::next(),
       pumping: Cell::new(false),
     },
   )?;
@@ -312,7 +271,7 @@ pub struct AndroidDeviceJs {
   #[qjs(skip_trace)]
   inner: AndroidDevice,
   #[qjs(skip_trace)]
-  listeners: Rc<Listeners>,
+  id: ObjectId,
   #[qjs(skip_trace)]
   views: ViewObjects,
   #[qjs(skip_trace)]
@@ -324,7 +283,7 @@ impl AndroidDeviceJs {
   pub fn new(inner: AndroidDevice) -> Self {
     Self {
       inner,
-      listeners: Rc::default(),
+      id: ObjectId::next(),
       views: Rc::default(),
       pumping: Cell::new(false),
     }
@@ -337,20 +296,20 @@ impl AndroidDeviceJs {
     }
     let mut events = self.inner.subscribe();
     let device = self.inner.clone();
-    let listeners = Rc::clone(&self.listeners);
+    let emitter = Emitter::Android(self.id);
     let views = Rc::clone(&self.views);
     ctx.clone().spawn(async move {
       loop {
         match events.recv().await {
           Ok(AndroidDeviceEvent::WebView(view)) => {
             if let Ok(object) = view_object(&ctx, &views, view) {
-              listeners.emit(&ctx, "webview", object.into_value()).await;
+              let _ = listeners::emit(&ctx, &emitter, "webview", &object.into_value());
             }
           },
           Ok(AndroidDeviceEvent::Close) => {
             let this = crate::bindings::identity::android_device_object(&ctx, device.clone())
               .map_or_else(|_| Value::new_undefined(ctx.clone()), Class::into_value);
-            listeners.emit(&ctx, "close", this).await;
+            let _ = listeners::emit(&ctx, &emitter, "close", &this);
             return;
           },
           Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
@@ -469,17 +428,27 @@ impl AndroidDeviceJs {
   }
 
   /// Playwright: `androidDevice.on(event: 'webview' | 'close', listener)`.
+  ///
+  /// # Errors
+  ///
+  /// Throws when the listener registry is missing from this context.
   #[qjs(rename = "on")]
-  pub fn on<'js>(&self, ctx: Ctx<'js>, event: String, listener: Function<'js>) {
-    self.listeners.add(&ctx, event, listener, false);
+  pub fn on<'js>(&self, ctx: Ctx<'js>, event: String, listener: Function<'js>) -> rquickjs::Result<()> {
+    add_listener(&ctx, self.id, &event, listener, false)?;
     self.pump(ctx);
+    Ok(())
   }
 
   /// Playwright: `androidDevice.once(event, listener)`.
+  ///
+  /// # Errors
+  ///
+  /// Throws when the listener registry is missing from this context.
   #[qjs(rename = "once")]
-  pub fn once<'js>(&self, ctx: Ctx<'js>, event: String, listener: Function<'js>) {
-    self.listeners.add(&ctx, event, listener, true);
+  pub fn once<'js>(&self, ctx: Ctx<'js>, event: String, listener: Function<'js>) -> rquickjs::Result<()> {
+    add_listener(&ctx, self.id, &event, listener, true)?;
     self.pump(ctx);
+    Ok(())
   }
 
   /// Playwright: `androidDevice.off(event, listener)`.
@@ -506,7 +475,7 @@ impl AndroidDeviceJs {
     )]
     listener: Function<'js>,
   ) -> rquickjs::Result<()> {
-    self.listeners.remove(&ctx, &event, &listener)
+    listeners::off(&ctx, &Emitter::Android(self.id), &event, Some(&listener))
   }
 
   /// Playwright: `androidDevice.waitForEvent(event, optionsOrPredicate?)`.
@@ -665,7 +634,7 @@ impl AndroidDeviceJs {
       ctx,
       AndroidSocketJs {
         inner: Rc::new(socket),
-        listeners: Rc::default(),
+        id: ObjectId::next(),
         pumping: Cell::new(false),
       },
     )
@@ -1011,23 +980,24 @@ pub struct AndroidWebViewJs {
   #[qjs(skip_trace)]
   inner: AndroidWebView,
   #[qjs(skip_trace)]
-  listeners: Rc<Listeners>,
+  id: ObjectId,
   #[qjs(skip_trace)]
   pumping: Cell<bool>,
 }
 
 impl AndroidWebViewJs {
-  fn listen<'js>(&self, ctx: Ctx<'js>, event: String, listener: Function<'js>, once: bool) {
-    self.listeners.add(&ctx, event, listener, once);
+  fn listen<'js>(&self, ctx: Ctx<'js>, event: &str, listener: Function<'js>, once: bool) -> rquickjs::Result<()> {
+    add_listener(&ctx, self.id, event, listener, once)?;
     if self.pumping.replace(true) {
-      return;
+      return Ok(());
     }
     let view = self.inner.clone();
-    let listeners = Rc::clone(&self.listeners);
+    let emitter = Emitter::Android(self.id);
     ctx.clone().spawn(async move {
       view.closed().await;
-      listeners.emit(&ctx, "close", Value::new_undefined(ctx.clone())).await;
+      let _ = listeners::emit(&ctx, &emitter, "close", &Value::new_undefined(ctx.clone()));
     });
+    Ok(())
   }
 }
 
@@ -1057,15 +1027,23 @@ impl AndroidWebViewJs {
   }
 
   /// Playwright: `androidWebView.on('close', listener)`.
+  ///
+  /// # Errors
+  ///
+  /// Throws when the listener registry is missing from this context.
   #[qjs(rename = "on")]
-  pub fn on<'js>(&self, ctx: Ctx<'js>, event: String, listener: Function<'js>) {
-    self.listen(ctx, event, listener, false);
+  pub fn on<'js>(&self, ctx: Ctx<'js>, event: String, listener: Function<'js>) -> rquickjs::Result<()> {
+    self.listen(ctx, &event, listener, false)
   }
 
   /// Playwright: `androidWebView.once('close', listener)`.
+  ///
+  /// # Errors
+  ///
+  /// Throws when the listener registry is missing from this context.
   #[qjs(rename = "once")]
-  pub fn once<'js>(&self, ctx: Ctx<'js>, event: String, listener: Function<'js>) {
-    self.listen(ctx, event, listener, true);
+  pub fn once<'js>(&self, ctx: Ctx<'js>, event: String, listener: Function<'js>) -> rquickjs::Result<()> {
+    self.listen(ctx, &event, listener, true)
   }
 
   /// Playwright: `androidWebView.off('close', listener)`.
@@ -1092,7 +1070,7 @@ impl AndroidWebViewJs {
     )]
     listener: Function<'js>,
   ) -> rquickjs::Result<()> {
-    self.listeners.remove(&ctx, &event, &listener)
+    listeners::off(&ctx, &Emitter::Android(self.id), &event, Some(&listener))
   }
 }
 
@@ -1103,7 +1081,7 @@ pub struct AndroidSocketJs {
   #[qjs(skip_trace)]
   inner: Rc<AndroidSocket>,
   #[qjs(skip_trace)]
-  listeners: Rc<Listeners>,
+  id: ObjectId,
   #[qjs(skip_trace)]
   pumping: Cell<bool>,
 }
@@ -1111,21 +1089,22 @@ pub struct AndroidSocketJs {
 impl AndroidSocketJs {
   /// What the device sent is held until the first listener asks, then
   /// delivered in order: `data` a chunk at a time, `close` at the end.
-  fn listen<'js>(&self, ctx: Ctx<'js>, event: String, listener: Function<'js>, once: bool) {
-    self.listeners.add(&ctx, event, listener, once);
+  fn listen<'js>(&self, ctx: Ctx<'js>, event: &str, listener: Function<'js>, once: bool) -> rquickjs::Result<()> {
+    add_listener(&ctx, self.id, event, listener, once)?;
     if self.pumping.replace(true) {
-      return;
+      return Ok(());
     }
     let socket = Rc::clone(&self.inner);
-    let listeners = Rc::clone(&self.listeners);
+    let emitter = Emitter::Android(self.id);
     ctx.clone().spawn(async move {
       while let Some(chunk) = socket.next_data().await {
         if let Ok(data) = rquickjs::IntoJs::into_js(chunk, &ctx) {
-          listeners.emit(&ctx, "data", data).await;
+          let _ = listeners::emit(&ctx, &emitter, "data", &data);
         }
       }
-      listeners.emit(&ctx, "close", Value::new_undefined(ctx.clone())).await;
+      let _ = listeners::emit(&ctx, &emitter, "close", &Value::new_undefined(ctx.clone()));
     });
+    Ok(())
   }
 }
 
@@ -1150,15 +1129,23 @@ impl AndroidSocketJs {
   }
 
   /// Playwright: `androidSocket.on(event: 'data' | 'close', listener)`.
+  ///
+  /// # Errors
+  ///
+  /// Throws when the listener registry is missing from this context.
   #[qjs(rename = "on")]
-  pub fn on<'js>(&self, ctx: Ctx<'js>, event: String, listener: Function<'js>) {
-    self.listen(ctx, event, listener, false);
+  pub fn on<'js>(&self, ctx: Ctx<'js>, event: String, listener: Function<'js>) -> rquickjs::Result<()> {
+    self.listen(ctx, &event, listener, false)
   }
 
   /// Playwright: `androidSocket.once(event, listener)`.
+  ///
+  /// # Errors
+  ///
+  /// Throws when the listener registry is missing from this context.
   #[qjs(rename = "once")]
-  pub fn once<'js>(&self, ctx: Ctx<'js>, event: String, listener: Function<'js>) {
-    self.listen(ctx, event, listener, true);
+  pub fn once<'js>(&self, ctx: Ctx<'js>, event: String, listener: Function<'js>) -> rquickjs::Result<()> {
+    self.listen(ctx, &event, listener, true)
   }
 
   /// Playwright: `androidSocket.off(event, listener)`.
@@ -1185,7 +1172,7 @@ impl AndroidSocketJs {
     )]
     listener: Function<'js>,
   ) -> rquickjs::Result<()> {
-    self.listeners.remove(&ctx, &event, &listener)
+    listeners::off(&ctx, &Emitter::Android(self.id), &event, Some(&listener))
   }
 }
 

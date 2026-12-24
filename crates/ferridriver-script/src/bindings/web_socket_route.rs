@@ -1,14 +1,5 @@
 //! `WebSocketRouteJs` / `WebSocketRouteServerJs` — `QuickJS` bindings for
 //! `page.routeWebSocket` / `context.routeWebSocket` (Playwright 1.60).
-//!
-//! `onMessage` / `onClose` callbacks fire repeatedly over a socket's
-//! lifetime, from a backend thread, at arbitrary points relative to the
-//! script's own `execute`. That is the loop-shaped case of the VM
-//! re-entry discipline (see `page/callbacks.rs`): they MUST hand the
-//! event to a `ctx.spawn` pump on the interpreter thread, never drive the
-//! VM from the backend thread via `tokio::spawn` + `async_with!`. The JS
-//! callbacks are stashed as `Persistent` keyed by id in the page-callbacks
-//! userdata and restored inside the pump.
 
 use std::sync::Arc;
 
@@ -16,73 +7,14 @@ use ferridriver::web_socket_route::{WebSocketRoute as CoreRoute, WebSocketRouteS
 use rquickjs::function::Opt;
 use rquickjs::{Ctx, Function, IntoJs, JsLifetime, Value, class::Trace};
 
-use crate::bindings::page::callbacks::{PageCallbacks, RouteOwner, with_page_callbacks};
-
-/// Bound mirroring `PAGE_EVENT_PUMP_CAPACITY`: the session's VM event
-/// loop drains the pump even between executes, but a burst can still
-/// outrun it; when full the newest message is dropped with a warning
-/// rather than growing unbounded.
-const WS_PUMP_CAPACITY: usize = 1024;
-
-/// One WS event headed for a JS callback, tagged with the callback id the
-/// pump restores it by. Only `Send` data crosses the thread boundary.
-enum WsPumpEvent {
-  Message(WsMessage),
-  Close(Option<u32>, Option<String>),
-}
-
-type WsPumpMsg = (u64, WsPumpEvent);
-
-/// Per-context sender feeding the single WS-callback pump. Sibling of
-/// `PageEventPumpUd`; same rationale (a long-lived loop resolving
-/// plain JS callbacks must stay on the interpreter thread).
-#[derive(JsLifetime)]
-struct WsEventPumpUd(tokio::sync::mpsc::Sender<WsPumpMsg>);
-
-/// Get (or lazily start) this context's WS-callback pump. The pump future
-/// lives on the `QuickJS` runtime executor, polled only by the session's VM
-/// event loop. Callback invocations retain arrival order; their async
-/// continuations may interleave with later callbacks and script runs.
-fn ensure_ws_pump(ctx: &Ctx<'_>) -> tokio::sync::mpsc::Sender<WsPumpMsg> {
-  if let Some(ud) = ctx.userdata::<WsEventPumpUd>() {
-    return ud.0.clone();
-  }
-  let (tx, mut rx) = tokio::sync::mpsc::channel::<WsPumpMsg>(WS_PUMP_CAPACITY);
-  let pump_ctx = ctx.clone();
-  ctx.spawn(async move {
-    while let Some((id, ev)) = rx.recv().await {
-      let Ok(Some(saved)) = with_page_callbacks(&pump_ctx, |r| r.get_ws_callback(id)) else {
-        continue;
-      };
-      let Ok(f) = saved.restore(&pump_ctx) else { continue };
-      let ret: rquickjs::Result<Value<'_>> = match ev {
-        WsPumpEvent::Message(msg) => match ws_message_to_js(&pump_ctx, msg) {
-          Ok(arg) => f.call((arg,)),
-          Err(_) => continue,
-        },
-        WsPumpEvent::Close(code, reason) => f.call((code, reason)),
-      };
-      if let Ok(v) = ret
-        && let Some(promise) = v.as_promise()
-      {
-        // Playwright does not await message handlers: a handler may
-        // depend on the next message or another socket's callback.
-        let promise = promise.clone();
-        pump_ctx.spawn(async move {
-          let _ = promise.into_future::<Value<'_>>().await;
-        });
-      }
-    }
-  });
-  let _ = ctx.store_userdata(WsEventPumpUd(tx.clone()));
-  tx
-}
+use crate::bindings::listeners::{self, Emitter};
+use crate::bindings::page::callbacks::{RouteOwner, with_page_callbacks};
 
 /// Build a core WS route handler that dispatches to the JS handler saved
 /// under `handler_id`. Shared by `page.routeWebSocket` and
 /// `context.routeWebSocket`.
 ///
-/// The dispatch is a VM-loop job (see the re-entry discipline on `PageEventPumpUd`): the
+/// The dispatch is a VM-loop job (see [`crate::bindings::listeners`]): the
 /// loop is always alive, so this works while the VM idles between executes
 /// AND while a script is parked on a host await, and the awaited job blocks
 /// the returned future until the JS handler (where `connectToServer()` /
@@ -102,7 +34,7 @@ pub(crate) fn build_ws_route_handler(
         if let Some(saved) = with_page_callbacks(&ctx, |r| r.get_ws_callback(handler_id))? {
           let f = saved.restore(&ctx)?;
           let route_class = Class::instance(ctx.clone(), WebSocketRouteJs::new(route, owner))?;
-          async {
+          let settled = async {
               let ret: Value<'_> = f.call((route_class,))?;
               // Await an async route handler so `connectToServer()` /
               // `onMessage` set up inside it are observed before
@@ -112,7 +44,10 @@ pub(crate) fn build_ws_route_handler(
               }
               rquickjs::Result::Ok(())
             }
-          .await?;
+          .await;
+          if let Err(error) = settled {
+            ferrijs_std::uncaught::report_error(&ctx, &error);
+          }
         }
         Ok(())
       })
@@ -160,22 +95,15 @@ fn parse_close(options: &Opt<Value<'_>>) -> ferridriver::web_socket_route::WebSo
   ferridriver::web_socket_route::WebSocketCloseOptions { code, reason }
 }
 
-/// Stash a JS message callback and return a core handler that forwards
-/// each message to the interpreter-thread pump (never touches the VM from
-/// the backend thread — see the re-entry discipline on `PageEventPumpUd`).
+/// A core callback that calls `cb` with each message.
 fn make_msg_cb<'js>(
   ctx: &Ctx<'js>,
   cb: Function<'js>,
   owner: RouteOwner,
 ) -> rquickjs::Result<Arc<dyn Fn(WsMessage) + Send + Sync>> {
-  let id = with_page_callbacks(ctx, PageCallbacks::next_route_id)?;
-  let saved = crate::bindings::page::callbacks::SavedCallback::save(ctx, cb);
-  with_page_callbacks(ctx, |r| r.insert_ws_callback(id, owner, saved))?;
-  let tx = ensure_ws_pump(ctx);
-  Ok(Arc::new(move |msg: WsMessage| {
-    if tx.try_send((id, WsPumpEvent::Message(msg))).is_err() {
-      tracing::warn!(callback_id = id, "WS message pump full (VM idle?); dropping message");
-    }
+  let delivery = listeners::callback(ctx, Emitter::SocketRoute(owner), cb)?;
+  Ok(Arc::new(move |message: WsMessage| {
+    delivery.send(move |ctx| Ok(vec![ws_message_to_js(ctx, message)?]));
   }))
 }
 
@@ -184,14 +112,9 @@ type WsCloseCallback = Arc<dyn Fn(Option<u32>, Option<String>) + Send + Sync>;
 /// Stash a JS close callback `(code?, reason?) => ...` (matches
 /// Playwright's two-argument `onClose` handler).
 fn make_close_cb<'js>(ctx: &Ctx<'js>, cb: Function<'js>, owner: RouteOwner) -> rquickjs::Result<WsCloseCallback> {
-  let id = with_page_callbacks(ctx, PageCallbacks::next_route_id)?;
-  let saved = crate::bindings::page::callbacks::SavedCallback::save(ctx, cb);
-  with_page_callbacks(ctx, |r| r.insert_ws_callback(id, owner, saved))?;
-  let tx = ensure_ws_pump(ctx);
+  let delivery = listeners::callback(ctx, Emitter::SocketRoute(owner), cb)?;
   Ok(Arc::new(move |code: Option<u32>, reason: Option<String>| {
-    if tx.try_send((id, WsPumpEvent::Close(code, reason))).is_err() {
-      tracing::warn!(callback_id = id, "WS close pump full (VM idle?); dropping close");
-    }
+    delivery.send(move |ctx| Ok(vec![code.into_js(ctx)?, reason.into_js(ctx)?]));
   }))
 }
 

@@ -451,7 +451,7 @@ crate::bindings::macros::qjs_impl! {
     event: Opt<String>,
     options: Opt<rquickjs::Value<'js>>,
   ) -> rquickjs::Result<rquickjs::Value<'js>> {
-    Self::remove_all_listeners_impl(this, &ctx, event, options)
+    Self::remove_all_listeners_impl(this, &ctx, event.0.as_deref(), options)
   }
 
   // ── Misc page surface (Playwright parity) ────────────────────────────────
@@ -1180,27 +1180,21 @@ crate::bindings::macros::qjs_impl! {
       .scope(async move {
         let opts = parse_page_close_options(&ctx, options)?;
         self.inner.close().maybe_options(opts).await.into_js_with(&ctx)?;
-        // Drain the page and context event pumps (FIFO barrier) so `'close'`
-        // listeners — including `context.on('close')` for a `browser.newPage()`
-        // owned context — have already run before `page.close()` resolves and
-        // before we release this page's persisted callbacks from the registry.
-        drain_event_pump(&ctx).await;
-        crate::bindings::context::drain_context_event_pump(&ctx).await;
+        // The `close` listeners, those of a context this page owns too, run
+        // before this resolves, and before they are let go below.
+        crate::bindings::listeners::drain(&ctx).await;
         // One that asked its user first may be open still, and in use.
         if !self.inner.is_closed() {
           return Ok(());
         }
         let page_key = self.inner.backend_page_id();
-        let ids = with_page_callbacks(&ctx, |r| {
+        with_page_callbacks(&ctx, |r| {
           r.remove_routes_for_owner(&RouteOwner::Page(page_key));
           r.remove_ws_callbacks_for_owner(&RouteOwner::Page(page_key));
           r.remove_exposed_for_page(page_key);
-          r.remove_event_listeners_for_page(page_key)
         })?;
-        for id in ids {
-          self.inner.off(ferridriver::events::ListenerId(id));
-        }
-        Ok(())
+        release_socket_routes(&ctx, RouteOwner::Page(page_key))?;
+        crate::bindings::listeners::remove_all(&ctx, &crate::bindings::listeners::Emitter::Page(page_key), None)
       })
       .await
   }

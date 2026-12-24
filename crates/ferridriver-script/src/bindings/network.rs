@@ -15,6 +15,7 @@ use std::sync::Mutex as StdMutex;
 use crate::bindings::convert::{FerriResultCtxExt, Null, serde_from_js, serde_to_js, settled_promise};
 use crate::bindings::convert::{throw_named, type_error};
 use crate::bindings::identity::{RequestObject, ResponseObject};
+use crate::bindings::listeners::{self, Emitter, Mode, ObjectId};
 
 // ── RequestJs ────────────────────────────────────────────────────────────────
 
@@ -491,40 +492,6 @@ impl ResponseJs {
 
 // ── WebSocketJs ──────────────────────────────────────────────────────────────
 
-/// Bound on the socket-listener pump, like the page-event pump: a frame
-/// storm beyond it drops the newest event with a warning.
-const SOCKET_PUMP_CAPACITY: usize = 1024;
-
-type SocketPumpMsg = (u64, WebSocketEvent, CoreWebSocket);
-
-#[derive(JsLifetime)]
-struct SocketEventPumpUd(tokio::sync::mpsc::Sender<SocketPumpMsg>);
-
-/// Get (or lazily start) this context's socket-listener pump. Listeners
-/// run on the interpreter thread, never on the backend thread that
-/// emitted the frame.
-fn ensure_socket_pump(ctx: &Ctx<'_>) -> tokio::sync::mpsc::Sender<SocketPumpMsg> {
-  if let Some(ud) = ctx.userdata::<SocketEventPumpUd>() {
-    return ud.0.clone();
-  }
-  let (tx, mut rx) = tokio::sync::mpsc::channel::<SocketPumpMsg>(SOCKET_PUMP_CAPACITY);
-  let pump_ctx = ctx.clone();
-  ctx.spawn(async move {
-    while let Some((id, event, socket)) = rx.recv().await {
-      let Ok(Some(saved)) = crate::bindings::page::with_page_callbacks(&pump_ctx, |r| r.get_object_listener(id)) else {
-        continue;
-      };
-      let Ok(f) = saved.restore(&pump_ctx) else { continue };
-      let Ok(arg) = socket_event_to_js(&pump_ctx, event, socket) else {
-        continue;
-      };
-      let _: rquickjs::Result<Value<'_>> = f.call((arg,));
-    }
-  });
-  let _ = ctx.store_userdata(SocketEventPumpUd(tx.clone()));
-  tx
-}
-
 /// What a listener receives: `{ payload }` for a frame (a string, or the
 /// bytes of a binary frame), the error text, or the socket on `close`.
 fn socket_event_to_js<'js>(
@@ -552,10 +519,8 @@ fn socket_event_to_js<'js>(
 pub struct WebSocketJs {
   #[qjs(skip_trace)]
   inner: CoreWebSocket,
-  /// `(registry id, event, core listener)` for each listener registered
-  /// through this wrapper, so `off(event, fn)` can release it.
   #[qjs(skip_trace)]
-  listeners: std::cell::RefCell<Vec<(u64, String, ferridriver::events::ListenerId)>>,
+  id: ObjectId,
 }
 
 impl WebSocketJs {
@@ -563,37 +528,32 @@ impl WebSocketJs {
   pub fn new(inner: CoreWebSocket) -> Self {
     Self {
       inner,
-      listeners: std::cell::RefCell::new(Vec::new()),
+      id: ObjectId::next(),
     }
   }
 
   fn register<'js>(
     &self,
     ctx: &Ctx<'js>,
-    event: String,
+    event: &str,
     handler: rquickjs::Function<'js>,
     once: bool,
   ) -> rquickjs::Result<()> {
-    let id = crate::bindings::page::with_page_callbacks(ctx, crate::bindings::page::PageCallbacks::next_route_id)?;
-    let saved = crate::bindings::page::SavedCallback::save(ctx, handler);
-    crate::bindings::page::with_page_callbacks(ctx, |r| r.insert_object_listener(id, saved))?;
-    let pump = ensure_socket_pump(ctx);
     let socket = self.inner.clone();
-    let callback = move |event: WebSocketEvent| {
-      if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = pump.try_send((id, event, socket.clone())) {
-        tracing::warn!(
-          capacity = SOCKET_PUMP_CAPACITY,
-          "WebSocket listener pump full; dropping an event"
-        );
-      }
-    };
-    let core = if once {
-      self.inner.events().once(&event, callback)
-    } else {
-      self.inner.events().on(&event, callback)
-    };
-    self.listeners.borrow_mut().push((id, event, core));
-    Ok(())
+    let mode = Mode { once, front: false };
+    listeners::listen(ctx, Emitter::Socket(self.id), event, handler, mode, |delivery| {
+      let of = socket.clone();
+      let callback = move |happened: WebSocketEvent| {
+        let socket = of.clone();
+        delivery.send(move |ctx| Ok(vec![socket_event_to_js(ctx, happened, socket)?]));
+      };
+      let id = if once {
+        socket.events().once(event, callback)
+      } else {
+        socket.events().on(event, callback)
+      };
+      Box::new(move || socket.events().off(id))
+    })
   }
 }
 
@@ -625,7 +585,7 @@ impl WebSocketJs {
     event: String,
     handler: rquickjs::Function<'js>,
   ) -> rquickjs::Result<rquickjs::class::Class<'js, Self>> {
-    this.0.borrow().register(&ctx, event, handler, false)?;
+    this.0.borrow().register(&ctx, &event, handler, false)?;
     Ok(this.0)
   }
 
@@ -660,7 +620,7 @@ impl WebSocketJs {
     event: String,
     handler: rquickjs::Function<'js>,
   ) -> rquickjs::Result<rquickjs::class::Class<'js, Self>> {
-    this.0.borrow().register(&ctx, event, handler, true)?;
+    this.0.borrow().register(&ctx, &event, handler, true)?;
     Ok(this.0)
   }
 
@@ -689,28 +649,7 @@ impl WebSocketJs {
     )]
     handler: rquickjs::function::Opt<rquickjs::Function<'js>>,
   ) -> rquickjs::Result<rquickjs::class::Class<'js, Self>> {
-    {
-      let socket = this.0.borrow();
-      let mut listeners = socket.listeners.borrow_mut();
-      let mut kept = Vec::with_capacity(listeners.len());
-      for (id, name, core) in listeners.drain(..) {
-        let hit = name == event
-          && match &handler.0 {
-            None => true,
-            Some(handler) => crate::bindings::page::with_page_callbacks(&ctx, |r| r.get_object_listener(id))?
-              .map(|saved| saved.restore(&ctx))
-              .transpose()?
-              .is_some_and(|stored| stored.as_value() == handler.as_value()),
-          };
-        if hit {
-          crate::bindings::page::with_page_callbacks(&ctx, |r| r.remove_object_listener(id))?;
-          socket.inner.events().off(core);
-        } else {
-          kept.push((id, name, core));
-        }
-      }
-      *listeners = kept;
-    }
+    listeners::off(&ctx, &Emitter::Socket(this.0.borrow().id), &event, handler.0.as_ref())?;
     Ok(this.0)
   }
 

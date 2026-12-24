@@ -48,6 +48,7 @@ pub mod http_client;
 pub(crate) mod identity;
 pub mod js_handle;
 pub mod keyboard;
+pub(crate) mod listeners;
 pub mod locator;
 mod macros;
 pub mod mock;

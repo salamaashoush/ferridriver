@@ -19,7 +19,7 @@ use rquickjs::{Ctx, JsLifetime, Value, class::Class, class::Trace};
 
 use crate::bindings::convert::FerriResultCtxExt;
 use crate::bindings::convert::serde_from_js;
-use crate::bindings::convert::throw_named;
+use crate::bindings::listeners::{self, Emitter, Mode};
 
 #[derive(JsLifetime, Trace)]
 #[rquickjs::class(rename = "Browser")]
@@ -107,9 +107,7 @@ crate::bindings::macros::qjs_impl! {
       .close()
       .await
       .map_err(|e| crate::bindings::convert::ferri_throw(&ctx, &e))?;
-    crate::bindings::page::drain_event_pump(&ctx).await;
-    crate::bindings::context::drain_context_event_pump(&ctx).await;
-    drain_browser_event_pump(&ctx).await;
+    listeners::drain(&ctx).await;
     Ok(())
   }
 
@@ -126,24 +124,7 @@ crate::bindings::macros::qjs_impl! {
     ctx: Ctx<'js>,
     event: Opt<String>,
   ) -> rquickjs::Result<Class<'js, Self>> {
-    {
-      let browser = this.0.borrow();
-      let removed = with_browser_callbacks(&ctx, |r| {
-        let ids: Vec<u64> = r
-          .listeners
-          .iter()
-          .filter(|(_, e)| event.0.as_ref().is_none_or(|ev| &e.event == ev))
-          .map(|(id, _)| *id)
-          .collect();
-        for id in &ids {
-          r.listeners.remove(id);
-        }
-        ids
-      })?;
-      for id in removed {
-        browser.inner.off(ferridriver::events::ListenerId(id));
-      }
-    }
+    listeners::remove_all(&ctx, &Emitter::Browser, event.0.as_deref())?;
     Ok(this.0)
   }
 
@@ -154,20 +135,7 @@ crate::bindings::macros::qjs_impl! {
   /// Throws an `Error` when the browser's listener registry is unavailable.
   #[qjs(rename = "listeners")]
   pub fn listeners<'js>(&self, ctx: Ctx<'js>, event: String) -> rquickjs::Result<Vec<Value<'js>>> {
-    let saved = with_browser_callbacks(&ctx, |r| {
-      r.listeners
-        .iter()
-        .filter(|(_, e)| e.event == event)
-        .map(|(id, e)| (*id, e.listener.clone()))
-        .collect::<Vec<_>>()
-    })?;
-    let mut out = Vec::with_capacity(saved.len());
-    for id in self.inner.listener_ids_named(&event) {
-      if let Some((_, cb)) = saved.iter().find(|(saved_id, _)| *saved_id == id.0) {
-        out.push(cb.restore(&ctx)?.into_value());
-      }
-    }
-    Ok(out)
+    listeners::listeners(&ctx, &Emitter::Browser, &event)
   }
 
   /// Playwright: `browser.waitForEvent(event, options?)`. Supports
@@ -699,95 +667,6 @@ impl JsBrowserContextOptions {
 
 // ── Browser event emitter plumbing ───────────────────────────────────
 
-/// One `browser.on` / `browser.once` registration.
-struct BrowserListenerEntry {
-  event: String,
-  listener: crate::bindings::page::SavedCallback,
-}
-
-#[derive(Default)]
-struct BrowserCallbacks {
-  listeners: rustc_hash::FxHashMap<u64, BrowserListenerEntry>,
-}
-
-#[derive(JsLifetime)]
-struct BrowserCallbacksUd(std::cell::RefCell<BrowserCallbacks>);
-
-fn with_browser_callbacks<R>(ctx: &Ctx<'_>, f: impl FnOnce(&mut BrowserCallbacks) -> R) -> rquickjs::Result<R> {
-  if ctx.userdata::<BrowserCallbacksUd>().is_none() {
-    let _ = ctx.store_userdata(BrowserCallbacksUd(std::cell::RefCell::new(BrowserCallbacks::default())));
-  }
-  let ud = ctx
-    .userdata::<BrowserCallbacksUd>()
-    .ok_or_else(|| throw_named(ctx, "Error", "browser callbacks registry missing"))?;
-  let mut reg = ud.0.borrow_mut();
-  Ok(f(&mut reg))
-}
-
-enum BrowserEventMsg {
-  Event {
-    id: u64,
-    remove_after: bool,
-    event: ferridriver::events::BrowserEvent,
-  },
-  Drain(tokio::sync::oneshot::Sender<()>),
-}
-
-#[derive(JsLifetime)]
-struct BrowserEventPumpUd(tokio::sync::mpsc::Sender<BrowserEventMsg>);
-
-/// Browser events are rare (a context opening, the browser going away),
-/// so the pump is bounded well below the page one.
-const BROWSER_EVENT_PUMP_CAPACITY: usize = 256;
-
-fn ensure_browser_event_pump(ctx: &Ctx<'_>) -> tokio::sync::mpsc::Sender<BrowserEventMsg> {
-  if let Some(ud) = ctx.userdata::<BrowserEventPumpUd>() {
-    return ud.0.clone();
-  }
-  let (tx, mut rx) = tokio::sync::mpsc::channel::<BrowserEventMsg>(BROWSER_EVENT_PUMP_CAPACITY);
-  let pump_ctx = ctx.clone();
-  ctx.spawn(async move {
-    while let Some(msg) = rx.recv().await {
-      let BrowserEventMsg::Event {
-        id,
-        remove_after,
-        event,
-      } = msg
-      else {
-        if let BrowserEventMsg::Drain(done) = msg {
-          let _ = done.send(());
-        }
-        continue;
-      };
-      let Ok(Some(f)) = with_browser_callbacks(&pump_ctx, |r| {
-        let entry = r.listeners.get(&id).map(|e| e.listener.clone());
-        if remove_after {
-          r.listeners.remove(&id);
-        }
-        entry
-      }) else {
-        continue;
-      };
-      let Ok(arg) = browser_event_to_js(&pump_ctx, event) else {
-        continue;
-      };
-      let _: rquickjs::Result<Value<'_>> = f.call_bracketed(&pump_ctx, (arg,));
-    }
-  });
-  let _ = ctx.store_userdata(BrowserEventPumpUd(tx.clone()));
-  tx
-}
-
-async fn drain_browser_event_pump(ctx: &Ctx<'_>) {
-  let tx = ctx.userdata::<BrowserEventPumpUd>().map(|ud| ud.0.clone());
-  if let Some(tx) = tx {
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    if tx.send(BrowserEventMsg::Drain(done_tx)).await.is_ok() {
-      let _ = done_rx.await;
-    }
-  }
-}
-
 /// The class instance a browser event hands its listener.
 fn browser_event_to_js<'js>(ctx: &Ctx<'js>, event: ferridriver::events::BrowserEvent) -> rquickjs::Result<Value<'js>> {
   match event {
@@ -809,78 +688,28 @@ impl BrowserJs {
     once: bool,
     front: bool,
   ) -> rquickjs::Result<()> {
-    let saved = crate::bindings::page::SavedCallback::save(ctx, listener);
-    let tx = ensure_browser_event_pump(ctx);
-    let id_slot = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let id_slot_cb = Arc::clone(&id_slot);
-    let callback = move |ev: ferridriver::events::BrowserEvent| {
-      let id = id_slot_cb.load(std::sync::atomic::Ordering::Relaxed);
-      let msg = BrowserEventMsg::Event {
-        id,
-        remove_after: once,
-        event: ev,
+    let browser = self.inner.clone();
+    let mode = Mode { once, front };
+    listeners::listen(ctx, Emitter::Browser, event, listener, mode, |delivery| {
+      let callback = move |happened: ferridriver::events::BrowserEvent| {
+        delivery.send(move |ctx| Ok(vec![browser_event_to_js(ctx, happened)?]));
       };
-      if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = tx.try_send(msg) {
-        tracing::warn!(
-          listener_id = id,
-          capacity = BROWSER_EVENT_PUMP_CAPACITY,
-          "browser event pump full (VM idle between scripts?); dropping event"
-        );
-      }
-    };
-    let id = match (once, front) {
-      (false, false) => self.inner.on(event, callback),
-      (true, false) => self.inner.once(event, callback),
-      (false, true) => self.inner.prepend_listener(event, callback),
-      (true, true) => self.inner.prepend_once_listener(event, callback),
-    };
-    id_slot.store(id.0, std::sync::atomic::Ordering::Relaxed);
-    with_browser_callbacks(ctx, |r| {
-      r.listeners.insert(
-        id.0,
-        BrowserListenerEntry {
-          event: event.to_string(),
-          listener: saved,
-        },
-      );
-    })?;
-    Ok(())
+      let id = match (once, front) {
+        (false, false) => browser.on(event, callback),
+        (true, false) => browser.once(event, callback),
+        (false, true) => browser.prepend_listener(event, callback),
+        (true, true) => browser.prepend_once_listener(event, callback),
+      };
+      Box::new(move || browser.off(id))
+    })
   }
 
+  #[expect(
+    clippy::unused_self,
+    reason = "the emitter mixin calls it on the object it is mixed into"
+  )]
   fn off_impl<'js>(&self, ctx: &Ctx<'js>, event: &str, listener: Option<&Value<'js>>) -> rquickjs::Result<()> {
-    let Some(listener_fn) = listener.and_then(|v| v.as_function().cloned()) else {
-      let ids = with_browser_callbacks(ctx, |r| {
-        let ids: Vec<u64> = r
-          .listeners
-          .iter()
-          .filter(|(_, e)| e.event == event)
-          .map(|(id, _)| *id)
-          .collect();
-        for id in &ids {
-          r.listeners.remove(id);
-        }
-        ids
-      })?;
-      for id in ids {
-        self.inner.off(ferridriver::events::ListenerId(id));
-      }
-      return Ok(());
-    };
-    let target: Value<'js> = listener_fn.into_value();
-    let saved = with_browser_callbacks(ctx, |r| {
-      r.listeners
-        .iter()
-        .filter(|(_, e)| e.event == event)
-        .map(|(id, e)| (*id, e.listener.clone()))
-        .collect::<Vec<_>>()
-    })?;
-    for (id, cb) in saved {
-      if cb.restore(ctx)?.into_value() == target {
-        self.inner.off(ferridriver::events::ListenerId(id));
-        with_browser_callbacks(ctx, |r| r.listeners.remove(&id))?;
-      }
-    }
-    Ok(())
+    listeners::off(ctx, &Emitter::Browser, event, listener.and_then(Value::as_function))
   }
 }
 

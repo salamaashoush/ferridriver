@@ -1,7 +1,7 @@
 //! Page-event plumbing: event → live JS object conversion, and the
 //! predicate wait loops.
 
-use std::sync::Arc;
+use crate::bindings::listeners::{self, Emitter, Mode};
 
 use ferridriver::Page;
 
@@ -220,35 +220,22 @@ pub(crate) async fn wait_response_predicate<'js>(
 }
 
 impl super::PageJs {
+  fn emitter(&self) -> Emitter {
+    Emitter::Page(self.inner.backend_page_id())
+  }
+
   pub(super) fn off_impl<'js>(
     &self,
     ctx: &rquickjs::Ctx<'js>,
     event: &str,
     listener: Option<&rquickjs::Value<'js>>,
   ) -> rquickjs::Result<()> {
-    let listener_fn = listener.and_then(|v| v.as_function().cloned());
-    let Some(listener_fn) = listener_fn else {
-      // Lenient `off(event)` — drop every listener for that event
-      // (matches `removeAllListeners(event)` semantics).
-      let ids = super::with_page_callbacks(ctx, |r| {
-        r.remove_event_listeners_named(self.inner.backend_page_id(), event)
-      })?;
-      for id in ids {
-        self.inner.off(ferridriver::events::ListenerId(id));
-      }
-      return Ok(());
-    };
-    let target_value: rquickjs::Value<'js> = listener_fn.into_value();
-    for (id, saved) in
-      super::with_page_callbacks(ctx, |r| r.event_listeners_named(self.inner.backend_page_id(), event))?
-    {
-      let restored = saved.restore(ctx)?;
-      if restored.into_value() == target_value {
-        self.inner.off(ferridriver::events::ListenerId(id));
-        super::with_page_callbacks(ctx, |r| r.remove_event_listener(id))?;
-      }
-    }
-    Ok(())
+    listeners::off(
+      ctx,
+      &self.emitter(),
+      event,
+      listener.and_then(rquickjs::Value::as_function),
+    )
   }
 
   /// Shared core for `page.on` / `page.once` / `prependListener` / `prependOnceListener`.
@@ -260,41 +247,22 @@ impl super::PageJs {
     once: bool,
     front: bool,
   ) -> rquickjs::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    let saved = super::SavedCallback::save(ctx, listener);
-    let tx = super::ensure_event_pump(ctx);
-    let id_slot = Arc::new(AtomicU64::new(0));
-    let id_slot_cb = Arc::clone(&id_slot);
-    let page_for_cb = self.inner.clone();
-    let callback = move |ev: ferridriver::events::PageEvent| {
-      let id = id_slot_cb.load(Ordering::Relaxed);
-      let msg = super::callbacks::PageEventMsg::Event {
-        id,
-        remove_after: once,
-        page: page_for_cb.clone(),
-        event: ev,
+    let page = self.inner.clone();
+    let mode = Mode { once, front };
+    listeners::listen(ctx, self.emitter(), event, listener, mode, |delivery| {
+      let of = page.clone();
+      let callback = move |happened: ferridriver::events::PageEvent| {
+        let page = of.clone();
+        delivery.send(move |ctx| Ok(vec![super::page_event_to_js(ctx, &page, happened)?]));
       };
-      if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = tx.try_send(msg) {
-        tracing::warn!(
-          listener_id = id,
-          capacity = super::PAGE_EVENT_PUMP_CAPACITY,
-          "page event pump full (VM idle between scripts?); dropping event"
-        );
-      }
-    };
-    let id = match (once, front) {
-      (false, false) => self.inner.on(event, callback),
-      (true, false) => self.inner.once(event, callback),
-      (false, true) => self.inner.prepend_listener(event, callback),
-      (true, true) => self.inner.prepend_once_listener(event, callback),
-    };
-    id_slot.store(id.0, Ordering::Relaxed);
-    let page_key = self.inner.backend_page_id();
-    super::with_page_callbacks(ctx, |r| {
-      r.insert_event_listener(id.0, event.to_string(), page_key, saved);
-    })?;
-    Ok(())
+      let id = match (once, front) {
+        (false, false) => page.on(event, callback),
+        (true, false) => page.once(event, callback),
+        (false, true) => page.prepend_listener(event, callback),
+        (true, true) => page.prepend_once_listener(event, callback),
+      };
+      Box::new(move || page.off(id))
+    })
   }
 
   pub(super) fn listeners_impl<'js>(
@@ -302,55 +270,29 @@ impl super::PageJs {
     ctx: &rquickjs::Ctx<'js>,
     event: &str,
   ) -> rquickjs::Result<Vec<rquickjs::Value<'js>>> {
-    let saved = super::with_page_callbacks(ctx, |r| r.event_listeners_named(self.inner.backend_page_id(), event))?;
-    let mut out = Vec::with_capacity(saved.len());
-    // Dispatch order lives in core; the registry is a map.
-    for id in self.inner.listener_ids_named(event) {
-      if let Some((_, cb)) = saved.iter().find(|(saved_id, _)| *saved_id == id.0) {
-        out.push(cb.restore(ctx)?.into_value());
-      }
-    }
-    Ok(out)
+    listeners::listeners(ctx, &self.emitter(), event)
   }
 
   pub(super) fn remove_all_listeners_impl<'js>(
     this: rquickjs::function::This<rquickjs::class::Class<'js, Self>>,
     ctx: &rquickjs::Ctx<'js>,
-    event: rquickjs::function::Opt<String>,
+    event: Option<&str>,
     options: rquickjs::function::Opt<rquickjs::Value<'js>>,
   ) -> rquickjs::Result<rquickjs::Value<'js>> {
-    {
+    let emitter = {
       let page = this.0.borrow();
-      let page_key = page.inner.backend_page_id();
-      if let Some(ev) = event.0 {
-        let ids = super::with_page_callbacks(ctx, |r| r.remove_event_listeners_named(page_key, &ev))?;
-        for id in ids {
-          page.inner.off(ferridriver::events::ListenerId(id));
-        }
-        page.inner.remove_listeners_named(&ev);
-      } else {
-        page.inner.remove_all_listeners();
-        super::with_page_callbacks(ctx, |r| r.remove_event_listeners_for_page(page_key))?;
+      let emitter = page.emitter();
+      listeners::remove_all(ctx, &emitter, event)?;
+      match event {
+        Some(event) => page.inner.remove_listeners_named(event),
+        None => page.inner.remove_all_listeners(),
       }
-    }
-    let Some(options) = options.0.filter(|v| !v.is_undefined() && !v.is_null()) else {
-      return Ok(this.0.into_value());
+      emitter
     };
-    let wait = options
-      .as_object()
-      .and_then(|o| o.get::<_, Option<String>>("behavior").ok().flatten())
-      .is_some_and(|behavior| behavior == "wait");
-    let tx = super::ensure_event_pump(ctx);
-    let promise = rquickjs::promise::Promise::wrap_future(ctx, async move {
-      if wait {
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        if tx.send(super::callbacks::PageEventMsg::Drain(done_tx)).await.is_ok() {
-          let _ = done_rx.await;
-        }
-      }
-      Ok::<(), rquickjs::Error>(())
-    })?;
-    Ok(promise.into_value())
+    match options.0.filter(|v| !v.is_undefined() && !v.is_null()) {
+      Some(options) => listeners::quiesce(ctx, &emitter, event, &options),
+      None => Ok(this.0.into_value()),
+    }
   }
 
   pub(super) fn console_messages_impl<'js>(
