@@ -538,6 +538,8 @@ pub struct BddSessionSetup {
   /// Default per-step timeout (ms) from `--step-timeout` / `[test].timeout`,
   /// seeded into the VM unless the suite called `setDefaultTimeout(...)`.
   pub default_step_timeout_ms: Option<u64>,
+  /// What the worker's own cleanup may take (ms), zero for as long as it does.
+  pub cleanup_timeout_ms: u64,
   /// Browser name exposed to worker hooks (`BeforeWorker` / `AfterWorker`).
   pub browser_name: String,
   /// Optional project name exposed on `$workerInfo.project.name`.
@@ -558,6 +560,7 @@ impl Default for BddSessionSetup {
       isolate: ferridriver_test::config::BddIsolation::Worker,
       worker_index: None,
       default_step_timeout_ms: None,
+      cleanup_timeout_ms: 0,
       browser_name: String::new(),
       project_name: None,
       caps: configured_caps(),
@@ -855,10 +858,7 @@ impl JsBddSession {
     let worker_browser = before_all_browser.as_ref().map(Arc::downgrade);
 
     let session = Self {
-      hook_limit: setup
-        .default_step_timeout_ms
-        .filter(|ms| *ms > 0)
-        .map(Duration::from_millis),
+      hook_limit: (setup.cleanup_timeout_ms > 0).then(|| Duration::from_millis(setup.cleanup_timeout_ms)),
       session,
       registry: Arc::new(registry),
       hooks,
@@ -2204,7 +2204,8 @@ pub fn translate_features_js_with_probe(
       builtin_steps: config.builtin_steps,
       isolate: config.isolate,
       worker_index: None,
-      default_step_timeout_ms: Some(config.timeout),
+      default_step_timeout_ms: Some(config.step_timeout()),
+      cleanup_timeout_ms: config.timeout,
       browser_name: config.browser.browser.clone(),
       project_name: config.name.clone(),
       caps: configured_caps(),

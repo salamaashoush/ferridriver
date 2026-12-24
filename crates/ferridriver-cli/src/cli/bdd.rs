@@ -90,7 +90,8 @@ pub(crate) struct BddArgs {
   #[arg(long = "no-strict", overrides_with = "strict", help_heading = "Gherkin")]
   pub no_strict: bool,
 
-  /// Per-step timeout in milliseconds.
+  /// What one step may take, in milliseconds; its scenario keeps the test
+  /// timeout.
   #[arg(long, help_heading = "Gherkin")]
   pub step_timeout: Option<u64>,
 

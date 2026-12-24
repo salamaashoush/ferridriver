@@ -66,6 +66,14 @@ fn is_exact_literal_step(def: &StepDef) -> bool {
     && pattern.get(1..pattern.len() - 1) == Some(escaped.as_str())
 }
 
+/// Whether `file` registers steps of this crate's library.
+fn is_builtin(file: &str) -> bool {
+  let source = file!().strip_suffix("registry.rs");
+  source
+    .and_then(|source| file.strip_prefix(source))
+    .is_some_and(|file| file.starts_with("steps"))
+}
+
 /// Central registry of step definitions and hooks.
 pub struct StepRegistry {
   steps: Vec<StepDef>,
@@ -94,8 +102,15 @@ impl StepRegistry {
     }
   }
 
-  /// Build the registry from inventory-collected registrations.
+  /// Every step, hook and parameter type registered in Rust.
+  #[must_use]
   pub fn build() -> Self {
+    Self::with_builtin_steps(true)
+  }
+
+  /// [`Self::build`], with this crate's own steps only when `builtin`.
+  #[must_use]
+  pub fn with_builtin_steps(builtin: bool) -> Self {
     let mut registry = Self::empty();
 
     // Collect custom parameter type registrations from inventory.
@@ -109,6 +124,9 @@ impl StepRegistry {
 
     // Collect step registrations from #[given], #[when], #[then], #[step] macros.
     for reg in inventory::iter::<StepRegistration> {
+      if !builtin && is_builtin(reg.file) {
+        continue;
+      }
       let location = StepLocation::new(reg.file, reg.line);
       if let Err(e) = registry.push_step(
         reg.kind,

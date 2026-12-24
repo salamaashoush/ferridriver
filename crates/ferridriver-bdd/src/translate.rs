@@ -521,7 +521,7 @@ async fn scenario_world(
 }
 
 fn translate_scenario(scenario: ScenarioExecution, registry: Arc<StepRegistry>, config: &TestConfig) -> TestCase {
-  let step_timeout = Duration::from_millis(config.timeout);
+  let step_timeout = Duration::from_millis(config.step_timeout());
   let screenshot_on_failure = config.screenshot_on_failure;
   let strict = config.strict;
   let browser_config = Arc::new(config.browser.clone());

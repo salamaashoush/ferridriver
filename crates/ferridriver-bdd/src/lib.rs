@@ -300,9 +300,6 @@ fn apply_bdd_overrides(
   if overrides.bdd_fail_fast {
     config.fail_fast = true;
   }
-  if let Some(t) = overrides.bdd_step_timeout {
-    config.timeout = t;
-  }
   if let Some(strict) = overrides.bdd_strict {
     config.strict = strict;
   }
@@ -626,7 +623,7 @@ pub async fn build_bdd_plan(
   }
   let root = ferridriver_test::identity::root(config);
   if js_globs.is_empty() && extensions.is_empty() {
-    let registry = Arc::new(registry::StepRegistry::build());
+    let registry = Arc::new(registry::StepRegistry::with_builtin_steps(config.builtin_steps));
     let (mut plan, issues) = if config.dry_run {
       dry_run::translate(&feature_set, &registry, config, &options, true)
     } else {
@@ -673,7 +670,8 @@ pub async fn build_bdd_plan(
       builtin_steps: config.builtin_steps,
       isolate: config.isolate,
       worker_index: None,
-      default_step_timeout_ms: Some(config.timeout),
+      default_step_timeout_ms: Some(config.step_timeout()),
+      cleanup_timeout_ms: config.timeout,
       browser_name: config.browser.browser.clone(),
       project_name: config.name.clone(),
       ..Default::default()
@@ -736,11 +734,7 @@ pub async fn collect_listed_steps(
   let extensions = extension_specs(overrides);
 
   let registry = if js_globs.is_empty() && extensions.is_empty() {
-    if config.builtin_steps {
-      registry::StepRegistry::build()
-    } else {
-      registry::StepRegistry::empty()
-    }
+    registry::StepRegistry::with_builtin_steps(config.builtin_steps)
   } else {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let caps = js::bdd_script_caps();
@@ -763,7 +757,8 @@ pub async fn collect_listed_steps(
       builtin_steps: config.builtin_steps,
       isolate: config.isolate,
       worker_index: None,
-      default_step_timeout_ms: Some(config.timeout),
+      default_step_timeout_ms: Some(config.step_timeout()),
+      cleanup_timeout_ms: config.timeout,
       browser_name: config.browser.browser.clone(),
       project_name: config.name.clone(),
       ..Default::default()

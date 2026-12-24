@@ -64,7 +64,7 @@ ferridriver init --bdd
 | `--project NAME` | Run only the named `[test.projects]` entries (repeatable) |
 | `--retries N` | Retry count for failing scenarios |
 | `--timeout MS` | Per-scenario timeout in milliseconds |
-| `--step-timeout MS` | Override per-step timeout in milliseconds |
+| `--step-timeout MS` | What one step or hook may take in milliseconds. The scenario keeps the test timeout, which is also the default for a step |
 | `--max-failures N` | Stop the run after `N` failures |
 | `--fail-fast` | Stop immediately after the first failure |
 | `--pass-with-no-tests` | Succeed when no scenario matches, which otherwise fails the run |
