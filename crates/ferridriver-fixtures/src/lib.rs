@@ -703,7 +703,7 @@ async fn handle_fx(
     ),
     "slow" => fx_slow(query.as_deref()).await,
     "late-body" => fx_late_body(query.as_deref()),
-    "not-utf8" => fx_build(200, "application/octet-stream", b"caf\xe9".to_vec(), &[]),
+    "not-utf8" => fx_build(200, "application/octet-stream", b"caf\xe9!".to_vec(), &[]),
     "resources" => fx_resources(),
     _ if let Some(name) = path.strip_prefix("resources/") => fx_resource(name),
     "api/users" => fx_json(&serde_json::json!({"users": ["alice", "bob"]})),

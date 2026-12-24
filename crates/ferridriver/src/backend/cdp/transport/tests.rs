@@ -326,8 +326,8 @@ mod dispatcher_tests {
     futures::FutureExt::now_or_never(answer).map(|moved| moved.expect("no navigation failed"))
   }
 
-  fn document(loader: &str) -> Option<Moved> {
-    Some(Moved::NewDocument(loader.into()))
+  fn document(loader: &str) -> Moved {
+    Moved::NewDocument(loader.into())
   }
 
   #[test]
@@ -337,7 +337,7 @@ mod dispatcher_tests {
     dispatcher.dispatch_message(
       br#"{"method":"Page.frameNavigated","sessionId":"s1","params":{"frame":{"id":"f1","loaderId":"L1","url":"https://example.test/"}}}"#,
     );
-    assert_eq!(now(navigations.replaced(Mark::default(), Commit)), document("L1"));
+    assert_eq!(now(navigations.replaced(Mark::default(), Commit)), Some(document("L1")));
     let shown = navigations.mark();
     assert_eq!(
       lock_or_recover(&cache).record("f1").unwrap().info.url,
@@ -433,13 +433,13 @@ mod dispatcher_tests {
     dispatcher.dispatch_message(
       br#"{"method":"Page.frameNavigated","sessionId":"s1","params":{"frame":{"id":"f1","loaderId":"L1","url":"https://example.test/"}}}"#,
     );
-    assert_eq!(now(navigations.replaced(Mark::default(), Commit)), document("L1"));
+    assert_eq!(now(navigations.replaced(Mark::default(), Commit)), Some(document("L1")));
     assert_eq!(now(navigations.replaced(Mark::default(), Load)), None);
 
     dispatcher.dispatch_message(
       br#"{"method":"Page.lifecycleEvent","sessionId":"s1","params":{"frameId":"f1","loaderId":"L1","name":"load"}}"#,
     );
-    assert_eq!(now(navigations.replaced(Mark::default(), Load)), document("L1"));
+    assert_eq!(now(navigations.replaced(Mark::default(), Load)), Some(document("L1")));
   }
 
   #[test]
@@ -456,7 +456,7 @@ mod dispatcher_tests {
     );
     let shown = navigations.mark();
     assert_eq!(now(navigations.replaced(shown, Commit)), None);
-    assert_eq!(now(navigations.replaced(Mark::default(), Commit)), document("L1"));
+    assert_eq!(now(navigations.replaced(Mark::default(), Commit)), Some(document("L1")));
   }
 
   #[test]

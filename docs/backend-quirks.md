@@ -157,6 +157,9 @@ the layer you are about to change.
 
 - **The `wait` of `browsingContext.navigate` is for that one document.** A
   navigation is sent with `none` and waited for by its events.
+- **Firefox leaves out an unfinished UTF-8 character at the end of a body.**
+  `network.getData` calls such a body a string and gives it without those
+  bytes; anywhere else they make it base64.
 - **Firefox tells the page nothing of a mouse move to where the mouse is.**
 - **BiDi marks referenced elements with `data-fdref="<id>"`.** `innerHTML`
   serialises as `<b data-fdref="4">world</b>` where CDP and WebKit return

@@ -56,8 +56,8 @@ test('text() of a body that is no UTF-8 replaces what it cannot read', async ({ 
     page.waitForResponse('**/fx/not-utf8'),
     page.evaluate(() => fetch('/fx/not-utf8').then(answer => answer.arrayBuffer())).then(() => null),
   ]);
-  expect([...(await response.body())]).toEqual([99, 97, 102, 233]);
-  expect(await response.text()).toBe('caf\ufffd');
+  expect([...(await response.body())]).toEqual([99, 97, 102, 233, 33]);
+  expect(await response.text()).toBe('caf\ufffd!');
 });
 
 test('a response from the cache is not one from a service worker', async ({ page }) => {
