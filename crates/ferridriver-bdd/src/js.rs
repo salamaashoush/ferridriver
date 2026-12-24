@@ -20,7 +20,7 @@
 //! scenario that worker runs.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -466,6 +466,10 @@ pub struct BddSessionSetup {
   pub browser_name: String,
   /// Optional project name exposed on `$workerInfo.project.name`.
   pub project_name: Option<String>,
+  /// What the step VM may do.
+  pub caps: ferridriver_script::ScriptCaps,
+  /// What `sidecars.connect(name)` finds.
+  pub sidecars: Vec<ferridriver_script::sidecar::SidecarSpec>,
 }
 
 impl Default for BddSessionSetup {
@@ -480,6 +484,8 @@ impl Default for BddSessionSetup {
       default_step_timeout_ms: None,
       browser_name: String::new(),
       project_name: None,
+      caps: configured_caps(),
+      sidecars: bdd_sidecars(),
     }
   }
 }
@@ -724,12 +730,12 @@ impl JsBddSession {
       browser: None,
       extensions: setup.extensions.to_vec(),
       host: ferridriver_script::ExtensionHost::Bdd,
-      caps: bdd_caps(),
+      caps: ferridriver_script::global_hooks::caps_with_suite_env(setup.caps.clone()),
       session: None,
     };
 
     let engine_config = ScriptEngineConfig {
-      sidecars: BDD_SIDECARS.get().cloned().unwrap_or_default(),
+      sidecars: setup.sidecars.clone(),
       sidecar_pool: Some(bdd_sidecar_pool(setup.worker_index)),
       env: ferridriver_test::config::run_env(),
       ..Default::default()
@@ -1521,11 +1527,11 @@ pub async fn collect_plan_probe(
     browser: None,
     extensions: setup.extensions.to_vec(),
     host: ferridriver_script::ExtensionHost::Bdd,
-    caps: bdd_caps(),
+    caps: ferridriver_script::global_hooks::caps_with_suite_env(setup.caps.clone()),
     session: None,
   };
   let engine_config = ScriptEngineConfig {
-    sidecars: BDD_SIDECARS.get().cloned().unwrap_or_default(),
+    sidecars: setup.sidecars.clone(),
     sidecar_pool: Some(bdd_sidecar_pool(None)),
     env: ferridriver_test::config::run_env(),
     ..Default::default()
@@ -1645,8 +1651,12 @@ fn bundle_key(bundle: &CompiledBundle) -> u64 {
   h.finish()
 }
 
+fn configured_caps() -> ferridriver_script::ScriptCaps {
+  BDD_SCRIPT_CAPS.read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
 fn bdd_caps() -> ferridriver_script::ScriptCaps {
-  ferridriver_script::global_hooks::caps_with_suite_env(BDD_SCRIPT_CAPS.get().cloned().unwrap_or_default())
+  ferridriver_script::global_hooks::caps_with_suite_env(configured_caps())
 }
 
 /// The `globalSetup` and `globalTeardown` of `config`.
@@ -1656,31 +1666,25 @@ pub(crate) async fn global_hooks(
   let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
   let realm = ferridriver_script::global_hooks::HookRealm {
     caps: bdd_caps(),
-    sidecars: BDD_SIDECARS.get().cloned().unwrap_or_default(),
+    sidecars: bdd_sidecars(),
     extensions: Vec::new(),
     host: ferridriver_script::ExtensionHost::Bdd,
   };
   ferridriver_script::global_hooks::load(config, &cwd, realm).await
 }
 
-/// The `[scripting]` sandbox caps the BDD step VM runs with. Set once
-/// by the `ferridriver bdd` entry point from resolved config (mirrors
-/// how the MCP server threads them); unset ⇒ locked down
-/// ([`ScriptCaps::default`]), the safe default for the macro/harness
-/// path that has no config.
-static BDD_SCRIPT_CAPS: OnceLock<ferridriver_script::ScriptCaps> = OnceLock::new();
+/// The `[scripting]` caps a [`BddSessionSetup`] starts with, resolved from
+/// config by the entry point of a run. A process may do several runs, each
+/// with its own.
+static BDD_SCRIPT_CAPS: LazyLock<RwLock<ferridriver_script::ScriptCaps>> = LazyLock::new(RwLock::default);
 
-/// Install the BDD step VM sandbox caps (the env allow-list). Call
-/// before the run; idempotent (first set wins).
+/// Say what the step VMs of the runs built from now on may do.
 pub fn set_bdd_script_caps(caps: ferridriver_script::ScriptCaps) {
-  let _ = BDD_SCRIPT_CAPS.set(caps);
+  *BDD_SCRIPT_CAPS.write().unwrap_or_else(PoisonError::into_inner) = caps;
 }
 
-/// Declared sidecar specs the BDD step VM exposes as
-/// `sidecars.connect(name)`. Set once by the `ferridriver bdd` entry from
-/// resolved config (same threading as [`BDD_SCRIPT_CAPS`]); unset ⇒ no
-/// declared sidecars (`sidecars.connect` rejects every name).
-static BDD_SIDECARS: OnceLock<Vec<ferridriver_script::sidecar::SidecarSpec>> = OnceLock::new();
+/// The sidecars a [`BddSessionSetup`] starts with, as [`BDD_SCRIPT_CAPS`].
+static BDD_SIDECARS: RwLock<Vec<ferridriver_script::sidecar::SidecarSpec>> = RwLock::new(Vec::new());
 
 /// The sidecar pool of a worker. Every step VM the worker builds (one per
 /// feature or scenario under `isolate`) talks to the same warm process, and
@@ -1697,10 +1701,9 @@ fn bdd_sidecar_pool(worker: Option<u32>) -> ferridriver_script::bindings::Sideca
     .clone()
 }
 
-/// Install the declared sidecar specs for the BDD step VM. Call before the
-/// run; idempotent (first set wins).
+/// Say which sidecars the step VMs of the runs built from now on may use.
 pub fn set_bdd_sidecars(sidecars: Vec<ferridriver_script::sidecar::SidecarSpec>) {
-  let _ = BDD_SIDECARS.set(sidecars);
+  *BDD_SIDECARS.write().unwrap_or_else(PoisonError::into_inner) = sidecars;
 }
 
 /// The caps a BDD step VM runs with — also what the extension gate is
@@ -1713,7 +1716,7 @@ pub fn bdd_script_caps() -> ferridriver_script::ScriptCaps {
 
 #[must_use]
 pub fn bdd_sidecars() -> Vec<ferridriver_script::sidecar::SidecarSpec> {
-  BDD_SIDECARS.get().cloned().unwrap_or_default()
+  BDD_SIDECARS.read().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 /// Finish sessions left after an interrupted run. Normal workers register
@@ -2172,6 +2175,8 @@ pub fn translate_features_js_with_probe(
       default_step_timeout_ms: Some(config.timeout),
       browser_name: config.browser.browser.clone(),
       project_name: config.name.clone(),
+      caps: configured_caps(),
+      sidecars: bdd_sidecars(),
     }),
     cached_config_use: serde_json::to_value(&config.browser.use_options).ok().map(Arc::new),
     browser_config: Arc::new(config.browser.clone()),
@@ -2269,6 +2274,44 @@ mod tests {
       location: "demo.feature:2".into(),
       example_values: None,
       source: crate::scenario::ScenarioSource::default(),
+    }
+  }
+
+  #[tokio::test]
+  async fn a_run_has_the_caps_it_was_set_up_with_not_those_of_the_first_run() {
+    let bundle = Arc::new(
+      ferridriver_script::compile_bundled_source(
+        "Given('only {word} is set', name => {
+          const seen = ['PATH', 'HOME'].filter(known => process.env[known]).join();
+          if (seen !== name) throw new Error(`sees ${seen}`);
+        });",
+        "steps.ts",
+        None,
+      )
+      .await
+      .expect("compile steps"),
+    );
+    let mut setups = Vec::new();
+    for name in ["PATH", "HOME"] {
+      set_bdd_script_caps(ferridriver_script::ScriptCaps::resolve(&[name.to_string()]));
+      setups.push((
+        name,
+        BddSessionSetup {
+          builtin_steps: false,
+          ..Default::default()
+        },
+      ));
+    }
+    set_bdd_script_caps(ferridriver_script::ScriptCaps::default());
+    for (name, setup) in &setups {
+      let session = JsBddSession::load(Arc::clone(&bundle), Path::new("."), setup)
+        .await
+        .expect("load session");
+      let step = format!("only {name} is set");
+      let result = session
+        .run_scenario(&simple_scenario(&[("Given ", &step)], &[]), &mut dummy_world())
+        .await;
+      assert!(result.passed, "{name}: {:?}", result.steps);
     }
   }
 

@@ -664,6 +664,7 @@ pub async fn build_bdd_plan(
       default_step_timeout_ms: Some(config.timeout),
       browser_name: config.browser.browser.clone(),
       project_name: config.name.clone(),
+      ..Default::default()
     };
     let (mut plan, issues) = if config.dry_run {
       let registry = js::collect_step_registry(bundle, &cwd, &setup)
@@ -753,6 +754,7 @@ pub async fn collect_listed_steps(
       default_step_timeout_ms: Some(config.timeout),
       browser_name: config.browser.browser.clone(),
       project_name: config.name.clone(),
+      ..Default::default()
     };
     js::collect_step_registry(bundle, &cwd, &setup)
       .await
