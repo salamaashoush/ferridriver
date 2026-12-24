@@ -55,7 +55,7 @@ impl Locator {
   }
 
   async fn click_once(&self, opts: &crate::options::ClickOptions, op: &'static str) -> Result<()> {
-    if !self.is_tracing_active() {
+    if !self.is_recorded() {
       return self.click_fast(opts, op).await;
     }
     retry_resolve!(self, opts.timeout, op, |el, page| async move {
@@ -384,6 +384,9 @@ impl Locator {
   }
 
   async fn hover_once(&self, opts: &crate::options::HoverOptions) -> Result<()> {
+    if !self.is_recorded() {
+      return self.hover_fast(opts).await;
+    }
     retry_resolve!(self, opts.timeout, "hover", |el, page| async move {
       actions::hover_with_opts(&el, page, opts).await
     })
@@ -478,7 +481,7 @@ impl Locator {
   }
 
   async fn set_checked_once(&self, checked: bool, opts: &crate::options::CheckOptions) -> Result<()> {
-    if !self.is_tracing_active() {
+    if !self.is_recorded() {
       return self.set_checked_fast(checked, opts).await;
     }
     let trial = opts.is_trial();

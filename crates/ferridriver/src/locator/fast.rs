@@ -1,5 +1,5 @@
 //! Single-eval fast paths for `Locator::fill`, `Locator::click`, `Locator::dblclick`,
-//! and `Locator::set_checked` that avoid main-world `RemoteObjectId` materialization.
+//! `Locator::hover` and `Locator::set_checked` that avoid main-world `RemoteObjectId` materialization.
 
 use serde::Deserialize;
 
@@ -8,6 +8,14 @@ use crate::error::Result;
 use crate::selectors;
 
 use super::{LazyCallLog, Locator, action_log_line, retries};
+
+/// What a prepared pointer action does at its point.
+#[derive(Clone, Copy)]
+enum PointerTarget {
+  Click,
+  Check(bool),
+  Hover,
+}
 
 enum PointerPrepVerdict {
   AlreadyDone,
@@ -62,6 +70,21 @@ enum HitReply {
 struct FinalizeCheckReply {
   hit: Option<HitReply>,
   changed: Option<bool>,
+  gone: Option<bool>,
+}
+
+fn intercepted(by: &str) -> crate::error::FerriError {
+  crate::error::FerriError::Backend(format!("{by} intercepts pointer events"))
+}
+
+/// Log a try that found the element and could not act on it.
+fn log_retry(call_log: &mut LazyCallLog<'_>, span: Option<&crate::trace::ActionSpan>, line: String) {
+  call_log.mark_attempted();
+  if call_log.record_retry(&line)
+    && let Some(span) = span
+  {
+    span.log(line);
+  }
 }
 
 /// Fast-path parser for `window.__fd.resolveAndFill` JSON replies.
@@ -240,14 +263,7 @@ impl Locator {
   /// via `begin_locator_trace` + `within_action`.
   pub(super) async fn fill_fast(&self, value: &str, opts: &crate::options::FillOptions) -> Option<Result<()>> {
     let page_arc = self.frame.page_arc();
-    if !matches!(page_arc.inner(), crate::backend::AnyPage::Cdp(_)) {
-      return None;
-    }
-    if page_arc
-      .context()
-      .and_then(|c| crate::trace::recorder_for(&c.composite()))
-      .is_some()
-    {
+    if !matches!(page_arc.inner(), crate::backend::AnyPage::Cdp(_)) || self.is_recorded() {
       return None;
     }
     let trace_span = if crate::trace::call_origins_wanted() {
@@ -413,22 +429,114 @@ impl Locator {
       .await
   }
 
-  /// Fast single-eval pointer action (`click` / `dblclick` / `setChecked`)
-  /// using `window.__fd.resolveAndClickPrep` or `resolveAndCheckPrep` so no
-  /// `RemoteObjectId` is created.
+  /// Fast single-eval pointer action (`click` / `dblclick` / `setChecked` /
+  /// `hover`) using `window.__fd.resolveAndClickPrep` or `resolveAndCheckPrep`
+  /// so no `RemoteObjectId` is created.
   pub(super) async fn click_fast(&self, opts: &crate::options::ClickOptions, op_name: &'static str) -> Result<()> {
+    self.pointer_fast(opts, op_name, PointerTarget::Click).await
+  }
+
+  pub(super) async fn set_checked_fast(&self, checked: bool, opts: &crate::options::CheckOptions) -> Result<()> {
+    let click_opts = opts.clone().into_click_options();
+    self
+      .pointer_fast(&click_opts, "check", PointerTarget::Check(checked))
+      .await
+  }
+
+  pub(super) async fn hover_fast(&self, opts: &crate::options::HoverOptions) -> Result<()> {
+    let click_opts = crate::options::ClickOptions {
+      force: opts.force,
+      modifiers: opts.modifiers.clone(),
+      position: opts.position,
+      timeout: opts.timeout,
+      trial: opts.trial,
+      scroll: opts.scroll,
+      ..Default::default()
+    };
+    self.pointer_fast(&click_opts, "hover", PointerTarget::Hover).await
+  }
+
+  /// Run the pointer action inside the span of whoever watches the action
+  /// stream (the runner's `pw:api` steps, a debugger's gate, pending-call
+  /// tracking).
+  async fn pointer_fast(
+    &self,
+    opts: &crate::options::ClickOptions,
+    op_name: &'static str,
+    target: PointerTarget,
+  ) -> Result<()> {
     let page_arc = self.frame.page_arc();
-    let res = Box::pin(self.pointer_action_fast(opts, op_name, None)).await;
+    let span = if crate::trace::call_origins_wanted() {
+      Box::pin(super::begin_locator_trace(
+        page_arc,
+        &self.selector,
+        op_name,
+        serde_json::json!({}),
+      ))
+      .await
+    } else {
+      None
+    };
+    let res = Box::pin(self.pointer_action_fast(opts, op_name, target, span.as_ref())).await;
+    if let Some(span) = span {
+      span.finish(res.as_ref().err());
+    }
     page_arc.slow_mo_pause("Locator", op_name).await;
     res
   }
 
-  pub(super) async fn set_checked_fast(&self, checked: bool, opts: &crate::options::CheckOptions) -> Result<()> {
-    let page_arc = self.frame.page_arc();
-    let click_opts = opts.clone().into_click_options();
-    let res = Box::pin(self.pointer_action_fast(&click_opts, "check", Some(checked))).await;
-    page_arc.slow_mo_pause("Locator", "check").await;
-    res
+  /// `hover_with_opts`' dispatch: the bare move, whose failure the retry
+  /// loop judges like any other, there being no press to send twice.
+  async fn dispatch_prepared_hover(
+    rframe: &crate::frame::Frame,
+    opts: &crate::options::ClickOptions,
+    point: (f64, f64),
+    state: (bool, usize),
+  ) -> Result<()> {
+    let (interceptor_installed, tries) = state;
+    let inner = rframe.page_arc().inner();
+    let (x, y) = point;
+    Box::pin(actions::with_pointer_context(
+      tries,
+      (!rframe.is_main_frame()).then(|| rframe.clone()),
+      async {
+        let restore = actions::hold_modifiers(inner, &opts.modifiers).await?;
+        let moved = if opts.is_trial() {
+          Ok(())
+        } else {
+          match actions::input_offset(inner).await {
+            Ok((dx, dy)) => {
+              inner
+                .hover_at_with(x + dx, y + dy, &crate::backend::BackendHoverArgs { steps: 1 })
+                .await
+            },
+            Err(error) => Err(error),
+          }
+        };
+        let moved = moved.and(actions::restore_modifiers(inner, restore).await);
+        if interceptor_installed {
+          let missed = Self::finalize_hit(rframe).await;
+          moved?;
+          return missed.map_or(Ok(()), |target| Err(intercepted(&target)));
+        }
+        moved
+      },
+    ))
+    .await
+  }
+
+  /// Take the hit-target interceptor down. The description of whatever took
+  /// the events instead of the target; `None` also when the document left
+  /// before it could say.
+  async fn finalize_hit(rframe: &crate::frame::Frame) -> Option<String> {
+    let answer = Self::eval_in_resolved_frame(rframe, "JSON.stringify(window.__fd.finalizeHitInterceptor())")
+      .await
+      .ok()??;
+    let raw = answer.as_str()?;
+    if raw == "\"done\"" {
+      return None;
+    }
+    serde_json::from_str::<HitIntercept>(raw).ok()?.hit_target_description
   }
 
   async fn dispatch_prepared_pointer(
@@ -459,7 +567,7 @@ impl Locator {
         let dispatch = dispatch.and(actions::restore_modifiers(inner, restore).await);
         if let Err(e) = dispatch {
           if interceptor_installed {
-            let _ = Self::eval_in_resolved_frame(rframe, "JSON.stringify(window.__fd.finalizeHitInterceptor())").await;
+            let _ = Self::finalize_hit(rframe).await;
           }
           if trial {
             return Err(e);
@@ -486,11 +594,12 @@ impl Locator {
             Some(HitReply::Intercept(HitIntercept {
               hit_target_description: Some(desc),
             })) => {
-              return Err(crate::error::FerriError::Backend(format!(
-                "{desc} intercepts pointer events"
-              )));
+              return Err(intercepted(&desc));
             },
             Some(HitReply::Intercept(_) | HitReply::Other(_)) | None => {},
+          }
+          if fin.gone == Some(true) {
+            return Err(crate::error::FerriError::backend("error:notconnected"));
           }
           if fin.changed != Some(true) {
             return Err(crate::error::FerriError::backend(
@@ -499,18 +608,8 @@ impl Locator {
           }
           return Ok(());
         }
-        if interceptor_installed
-          && let Ok(fin_val) =
-            Self::eval_in_resolved_frame(rframe, "JSON.stringify(window.__fd.finalizeHitInterceptor())").await
-          && let Some(raw_fin) = fin_val.as_ref().and_then(serde_json::Value::as_str)
-          && raw_fin != "\"done\""
-          && let Ok(HitIntercept {
-            hit_target_description: Some(desc),
-          }) = serde_json::from_str::<HitIntercept>(raw_fin)
-        {
-          return Err(crate::error::FerriError::Backend(format!(
-            "{desc} intercepts pointer events"
-          )));
+        if interceptor_installed && let Some(target) = Self::finalize_hit(rframe).await {
+          return Err(intercepted(&target));
         }
         if !trial {
           inner.settle_navigation(snap, 2_000).await;
@@ -526,7 +625,7 @@ impl Locator {
     rframe: &crate::frame::Frame,
     parts: &str,
     opts: &crate::options::ClickOptions,
-    target_checked: Option<bool>,
+    target: PointerTarget,
     tries: usize,
   ) -> Result<PointerPrepVerdict> {
     rframe.page_arc().inner().ensure_engine_injected().await?;
@@ -538,19 +637,23 @@ impl Locator {
     let stable = actions::stable_check().state();
     let force = opts.is_force();
     let trial = opts.is_trial();
-    let hit_lit = if !force && !trial { "'mouse'" } else { "null" };
+    let (states, hit_action) = match target {
+      PointerTarget::Hover => ("'visible','non-inert'", "'hover'"),
+      PointerTarget::Click | PointerTarget::Check(_) => ("'visible','enabled','non-inert'", "'mouse'"),
+    };
+    let hit_lit = if !force && !trial { hit_action } else { "null" };
     let scroll_lit = if opts.scrolls() {
       actions::scroll_alignment(tries).unwrap_or("null")
     } else {
       "false"
     };
-    let prep_js = match target_checked {
-      Some(checked) => format!(
-        "window.__fd.resolveAndCheckPrep({parts}, {}, {checked}, {pos_lit}, ['visible','enabled','non-inert','{stable}'], {scroll_lit}, {hit_lit}, {force}, {trial})",
+    let prep_js = match target {
+      PointerTarget::Check(checked) => format!(
+        "window.__fd.resolveAndCheckPrep({parts}, {}, {checked}, {pos_lit}, [{states},'{stable}'], {scroll_lit}, {hit_lit}, {force}, {trial})",
         self.strict
       ),
-      None => format!(
-        "window.__fd.resolveAndClickPrep({parts}, {}, {pos_lit}, ['visible','enabled','non-inert','{stable}'], {scroll_lit}, {hit_lit}, {force}, {trial})",
+      PointerTarget::Click | PointerTarget::Hover => format!(
+        "window.__fd.resolveAndClickPrep({parts}, {}, {pos_lit}, [{states},'{stable}'], {scroll_lit}, {hit_lit}, {force}, {trial})",
         self.strict
       ),
     };
@@ -606,13 +709,17 @@ impl Locator {
     &self,
     opts: &crate::options::ClickOptions,
     op_name: &'static str,
-    target_checked: Option<bool>,
+    target: PointerTarget,
+    trace_span: Option<&crate::trace::ActionSpan>,
   ) -> Result<()> {
     let timeout = opts.timeout.unwrap_or_else(|| self.frame.page_arc().default_timeout());
     let deadline = (timeout != 0).then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout));
     let expired = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
     let args = crate::backend::BackendClickArgs::from_options(opts);
     let mut call_log = LazyCallLog::new(&self.selector, op_name);
+    if let Some(span) = trace_span {
+      span.log(call_log.waiting_line().to_owned());
+    }
     let budget = crate::operation_budget::OperationBudget::operation(timeout)?;
     budget
       .scope(async {
@@ -638,14 +745,12 @@ impl Locator {
               Err(_) => continue,
             };
             let parts = cached_parts_json(&mut cached_parts, &rsel)?;
-            let (point, interceptor_installed) = match self
-              .eval_pointer_prep(&rframe, parts, opts, target_checked, tries)
-              .await
+            let (point, interceptor_installed) = match self.eval_pointer_prep(&rframe, parts, opts, target, tries).await
             {
               Ok(PointerPrepVerdict::AlreadyDone) => return Ok(()),
               Ok(PointerPrepVerdict::Retry(line)) => {
                 tries = tries.saturating_add(1);
-                call_log.record_retry(&line);
+                log_retry(&mut call_log, trace_span, line);
                 continue;
               },
               Ok(PointerPrepVerdict::Ready {
@@ -655,21 +760,22 @@ impl Locator {
               Err(e) if !expired() && !retries(&e) => return Err(e),
               Ok(PointerPrepVerdict::NotFound) | Err(_) => continue,
             };
-            let outcome = Self::dispatch_prepared_pointer(
-              &rframe,
-              opts,
-              &args,
-              op_name,
-              target_checked,
-              point,
-              (interceptor_installed, tries),
-            )
-            .await;
+            call_log.mark_attempted();
+            let state = (interceptor_installed, tries);
+            let outcome = match target {
+              PointerTarget::Hover => Self::dispatch_prepared_hover(&rframe, opts, point, state).await,
+              PointerTarget::Click => {
+                Self::dispatch_prepared_pointer(&rframe, opts, &args, op_name, None, point, state).await
+              },
+              PointerTarget::Check(checked) => {
+                Self::dispatch_prepared_pointer(&rframe, opts, &args, op_name, Some(checked), point, state).await
+              },
+            };
             tries = tries.saturating_add(1);
             match outcome {
               Ok(()) => return Ok(()),
               Err(e) if retries(&e) => {
-                call_log.record_retry(&action_log_line(&e.to_string()));
+                log_retry(&mut call_log, trace_span, action_log_line(&e.to_string()));
               },
               Err(e) if !expired() => return Err(e),
               Err(_) => {},

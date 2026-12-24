@@ -1145,8 +1145,9 @@ if (!(window.__fd instanceof Object)) {
           return JSON.stringify({ hit });
         }
       }
-      const cur = el ? checkedOf(el) : 'error';
-      return JSON.stringify({ hit: 'done', changed: cur === targetChecked });
+      // The click replaced the document that held the element.
+      if (!el) return JSON.stringify({ gone: true });
+      return JSON.stringify({ hit: 'done', changed: checkedOf(el) === targetChecked });
     },
 
     /**

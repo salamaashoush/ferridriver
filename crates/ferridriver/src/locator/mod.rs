@@ -71,8 +71,8 @@ macro_rules! retry_resolve {
       __s.log(__call_log.waiting_line().to_owned());
     }
     // Input-time capture (target mark + input@ snapshot + point) fires
-    // once, on the first successful resolution.
-    let mut __trace_input_pending = __trace_span.is_some();
+    // once, on the first successful resolution. Only a recording keeps it.
+    let mut __trace_input_pending = __trace_span.is_some() && $self.is_recorded();
     let __resolved_timeout: u64 = $timeout_ms.unwrap_or_else(|| $self.frame.page_arc().default_timeout());
     let __deadline: ::std::option::Option<::std::time::Instant> = if __resolved_timeout == 0 {
       ::std::option::Option::None
@@ -1157,14 +1157,13 @@ impl Locator {
   }
 
   /// Whether a trace recorder is currently attached to this page's context.
-  fn is_tracing_active(&self) -> bool {
-    crate::trace::has_action_observer_or_gate()
-      || self
-        .frame
-        .page_arc()
-        .context()
-        .and_then(|c| crate::trace::recorder_for(&c.composite()))
-        .is_some()
+  fn is_recorded(&self) -> bool {
+    self
+      .frame
+      .page_arc()
+      .context()
+      .and_then(|c| crate::trace::recorder_for(&c.composite()))
+      .is_some()
   }
 
   /// Legacy: non-retrying eval for callers that handle retry themselves.
