@@ -13,7 +13,7 @@ use ferridriver_transport::pipe::Transport;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-/// Knobs for [`spawn`]. `headless` toggles `--headless`; `user_data_dir`
+/// Knobs for `spawn`. `headless` toggles `--headless`; `user_data_dir`
 /// switches the launch to persistent-context mode (passes
 /// `--user-data-dir=...` and drops `--no-startup-window`).
 #[derive(Debug, Default, Clone)]

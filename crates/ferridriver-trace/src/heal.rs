@@ -3,7 +3,7 @@
 //! When an interaction (`click`, `fill`, `press`, `check`, `selectOption`,
 //! `hover`, …) fails because a selector drifted, [`rank_heal_candidates`]
 //! scores observed [`DomFingerprint`] elements against the action's recorded
-//! [`LocatorBundle`] / [`DomFingerprint`] using weighted deterministic signals
+//! [`LocatorBundle`](crate::model::LocatorBundle) / [`DomFingerprint`] using weighted deterministic signals
 //! and emits canonical Playwright locator strings.
 //!
 //! Safety invariant: assertion calls (`expect.*`, `assert*`, `toHave*`,
