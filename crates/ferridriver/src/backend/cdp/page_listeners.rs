@@ -401,6 +401,7 @@ impl CdpPage {
             tracker.on_request_will_be_sent(event, &network_log, &emitter).await;
           },
           CdpEvent::NetworkRequestWillBeSentExtraInfo(event) => tracker.on_request_extra_info(event).await,
+          CdpEvent::NetworkRequestServedFromCache(event) => tracker.on_served_from_cache(event),
           CdpEvent::NetworkResponseReceived(event) => tracker.on_response_received(event, &emitter).await,
           CdpEvent::NetworkResponseReceivedExtraInfo(event) => tracker.on_response_extra_info(event).await,
           CdpEvent::NetworkLoadingFinished(event) => tracker.on_loading_finished(event, &emitter).await,

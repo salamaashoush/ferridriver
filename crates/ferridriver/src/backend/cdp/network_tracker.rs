@@ -1,9 +1,10 @@
 //! CDP per-page network request/response tracking, `WebMCP` invocation guard, and cookie conversion.
 
 use ferridriver_cdp_proto::network::{
-  Cookie, CookieParam, CookieSameSite, LoadingFailedEvent, LoadingFinishedEvent, RequestWillBeSentEvent,
-  RequestWillBeSentExtraInfoEvent, ResourceTiming, Response as ToldResponse, ResponseReceivedEvent,
-  ResponseReceivedExtraInfoEvent, WebSocketCreatedEvent, WebSocketFrame, WebSocketFrameErrorEvent,
+  Cookie, CookieParam, CookieSameSite, LoadingFailedEvent, LoadingFinishedEvent, RequestServedFromCacheEvent,
+  RequestWillBeSentEvent, RequestWillBeSentExtraInfoEvent, ResourceTiming, Response as ToldResponse,
+  ResponseReceivedEvent, ResponseReceivedExtraInfoEvent, WebSocketCreatedEvent, WebSocketFrame,
+  WebSocketFrameErrorEvent,
 };
 use ferridriver_types::protocol::name_of;
 
@@ -26,14 +27,190 @@ pub(super) struct NetworkTracker {
   /// its `page_guid` for context-level page attribution (HAR pages,
   /// page-scoped HAR update recording).
   target_id: Arc<str>,
-  requests: std::sync::Mutex<FxHashMap<String, network::Request>>,
-  responses: std::sync::Mutex<FxHashMap<String, Response>>,
+  exchanges: std::sync::Mutex<Exchanges>,
   websockets: std::sync::Mutex<FxHashMap<String, WebSocket>>,
-  // Buffered extra-info events that may arrive before the main events.
-  pending_request_extra: std::sync::Mutex<FxHashMap<String, Vec<HeaderEntry>>>,
-  pending_response_extra: std::sync::Mutex<FxHashMap<String, Vec<HeaderEntry>>>,
   nav_request_slot: crate::network::NavRequestSlot,
   scoped_secrets: Arc<arc_swap::ArcSwapOption<crate::secret_fill::ScopedSecretStore>>,
+}
+
+/// How many exchanges nothing is going on in are kept for extra info that is
+/// still to come, or for the request that extra info is waiting for. Chromium
+/// also tells of requests it never announces, and promises extra info it
+/// never sends.
+const PARKED_EXCHANGES: usize = 256;
+
+/// The requests of the page by CDP id, each until it has ended and the
+/// headers the network saw for it are in.
+#[derive(Default)]
+struct Exchanges {
+  by_id: FxHashMap<String, Exchange>,
+  /// The ones without a request in flight, oldest first.
+  parked: std::collections::VecDeque<String>,
+}
+
+/// Everything under one CDP request id: a request and what it was redirected
+/// to.
+#[derive(Default)]
+struct Exchange {
+  /// The last request, and its response once that has come.
+  current: Option<(network::Request, Option<Response>)>,
+  /// The requests extra info is to be expected of, in order.
+  hops: Vec<Hop>,
+  /// The headers of each trip over the network, there and back. A trip whose
+  /// challenge was answered with credentials is no hop.
+  sent: Vec<Vec<HeaderEntry>>,
+  received: Vec<(i64, Vec<HeaderEntry>)>,
+  served_from_cache: bool,
+  ended: bool,
+  taken_back: Option<RawHeaders>,
+}
+
+struct Hop {
+  request: network::Request,
+  response: Option<Response>,
+  /// Chromium has said that extra info is to come.
+  promised: bool,
+  /// The trips whose headers the two have.
+  sent: Option<usize>,
+  received: Option<usize>,
+}
+
+/// Raw headers to hand to their request or response, once no lock is held.
+enum RawHeaders {
+  Sent(network::Request, Vec<HeaderEntry>),
+  Received(Response, Vec<HeaderEntry>),
+}
+
+async fn hand_over(headers: Vec<RawHeaders>) {
+  for headers in headers {
+    match headers {
+      RawHeaders::Sent(request, headers) => request.set_raw_headers(headers).await,
+      RawHeaders::Received(response, headers) => response.set_raw_headers(headers).await,
+    }
+  }
+}
+
+impl Exchange {
+  fn begin(&mut self, request: &network::Request) {
+    self.current = Some((request.clone(), None));
+    self.served_from_cache = false;
+    self.hops.push(Hop {
+      request: request.clone(),
+      response: None,
+      promised: false,
+      sent: None,
+      received: None,
+    });
+  }
+
+  /// `response` answers the last request. Extra info comes with it unless
+  /// `extra` says otherwise or the cache answered, whatever `extra` says then
+  /// (<https://crbug.com/1340398>).
+  fn respond(&mut self, response: &Response, extra: Option<bool>) {
+    if let Some((_, current)) = &mut self.current {
+      *current = Some(response.clone());
+    }
+    let Some(hop) = self.hops.last_mut() else { return };
+    if hop.response.is_none() && (extra == Some(false) || self.served_from_cache) {
+      if hop.sent.is_some() {
+        // Those were of the request that follows, told of ahead of it.
+        let own = crate::network::headers_map_to_split_array(&hop.request.headers(), "\n", "\n");
+        self.taken_back = Some(RawHeaders::Sent(hop.request.clone(), own));
+      }
+      self.hops.pop();
+    } else {
+      hop.response = Some(response.clone());
+      hop.promised = extra == Some(true);
+      hop.received = None;
+    }
+  }
+
+  /// Match the extra info there is with the hops, and take what a hop does
+  /// not have yet.
+  fn settle(&mut self) -> Vec<RawHeaders> {
+    let mut found = Vec::from_iter(self.taken_back.take());
+    let mut trip = 0;
+    for hop in &mut self.hops {
+      let sent = if let Some(response) = &hop.response {
+        let challenged = |trip| {
+          self
+            .received
+            .get(trip)
+            .is_some_and(|(status, _): &(i64, _)| matches!(status, 401 | 407) && *status != response.status())
+        };
+        while challenged(trip) {
+          trip += 1;
+        }
+        if hop.received != Some(trip)
+          && let Some((_, headers)) = self.received.get(trip)
+        {
+          hop.received = Some(trip);
+          found.push(RawHeaders::Received(response.clone(), headers.clone()));
+        }
+        trip
+      } else {
+        // In flight: its last trip so far.
+        trip.max(self.sent.len().saturating_sub(1))
+      };
+      if hop.sent != Some(sent)
+        && let Some(headers) = self.sent.get(sent)
+      {
+        hop.sent = Some(sent);
+        found.push(RawHeaders::Sent(hop.request.clone(), headers.clone()));
+      }
+      trip = sent + 1;
+    }
+    found
+  }
+
+  /// Nothing more is to come: the request has ended, and every response that
+  /// was promised extra info has it.
+  fn is_over(&self) -> bool {
+    self.ended && self.hops.iter().all(|hop| !hop.promised || hop.received.is_some())
+  }
+}
+
+impl Exchanges {
+  /// Work on the exchange of `id`, making it one if there is none, and let go
+  /// of it once it is over.
+  fn with<R>(&mut self, id: &str, work: impl FnOnce(&mut Exchange) -> R) -> (R, Vec<RawHeaders>) {
+    let exchange = self.by_id.entry(id.to_string()).or_default();
+    let done = work(exchange);
+    let headers = exchange.settle();
+    let over = exchange.is_over();
+    let live = exchange.current.is_some() && !exchange.ended;
+    if over || live {
+      self.parked.retain(|parked| parked != id);
+    } else if !self.parked.iter().any(|parked| parked == id) {
+      self.parked.push_back(id.to_string());
+    }
+    if over {
+      self.by_id.remove(id);
+    }
+    while self.parked.len() > PARKED_EXCHANGES
+      && let Some(oldest) = self.parked.pop_front()
+    {
+      self.by_id.remove(&oldest);
+    }
+    (done, headers)
+  }
+
+  fn current(&self, id: &str) -> Option<(network::Request, Option<Response>)> {
+    let exchange = self.by_id.get(id).filter(|exchange| !exchange.ended)?;
+    exchange.current.clone()
+  }
+
+  /// The request of `id` is done. Answers with it and its response, once.
+  fn end(&mut self, id: &str) -> Option<(network::Request, Option<Response>, Vec<RawHeaders>)> {
+    let (request, response) = self.current(id)?;
+    let ((), headers) = self.with(id, |exchange| exchange.ended = true);
+    Some((request, response, headers))
+  }
+
+  fn forget(&mut self, id: &str) {
+    self.by_id.remove(id);
+    self.parked.retain(|parked| parked != id);
+  }
 }
 
 fn lock_map<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -42,7 +219,7 @@ fn lock_map<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Build an optional raw-headers fallback for provisional CDP headers without
 /// capturing the [`NetworkTracker`] (which would form an `Arc` cycle through
-/// `requests`/`responses`). When no provisional value carries CDP's `\n`
+/// `exchanges`). When no provisional value carries CDP's `\n`
 /// multi-value join, `None` lets [`Request`]/[`Response`] fall back directly
 /// to `provisional_headers` with zero closure allocation.
 fn provisional_raw_headers_fn(headers: &Headers) -> Option<RawHeadersFn> {
@@ -64,11 +241,8 @@ impl NetworkTracker {
       transport,
       session_id,
       target_id,
-      requests: std::sync::Mutex::new(FxHashMap::default()),
-      responses: std::sync::Mutex::new(FxHashMap::default()),
+      exchanges: std::sync::Mutex::default(),
       websockets: std::sync::Mutex::new(FxHashMap::default()),
-      pending_request_extra: std::sync::Mutex::new(FxHashMap::default()),
-      pending_response_extra: std::sync::Mutex::new(FxHashMap::default()),
       nav_request_slot,
       scoped_secrets,
     }
@@ -90,11 +264,15 @@ impl NetworkTracker {
     // Redirect detection: when redirectResponse is set we synthesise a
     // Response on the prior request, then create a NEW request linked
     // to it via redirected_from. Same CDP requestId is reused for the
-    // chain, so we re-key the prior in the tracker map.
+    // chain.
     let redirected_from = if let Some(redirect_resp) = &event.redirect_response {
-      let prev = lock_map(&self.requests).remove(&request_id);
-      if let Some(prev) = prev {
+      let prev = lock_map(&self.exchanges).current(&request_id);
+      if let Some((prev, _)) = prev {
         let synthesised = self.build_response(prev.clone(), redirect_resp, &request_id);
+        let ((), raw) = lock_map(&self.exchanges).with(&request_id, |exchange| {
+          exchange.respond(&synthesised, event.redirect_has_extra_info);
+        });
+        hand_over(raw).await;
         prev.set_response(&synthesised).await;
         synthesised.finish_success().await;
         emitter.emit(crate::events::PageEvent::Response(synthesised));
@@ -132,12 +310,11 @@ impl NetworkTracker {
       raw_headers_fn,
     });
 
-    let extras = lock_map(&self.pending_request_extra).remove(&request_id);
-    if let Some(extras) = extras {
-      new_request.set_raw_headers(extras).await;
-    }
-
-    lock_map(&self.requests).insert(request_id, new_request.clone());
+    let ((), raw) = lock_map(&self.exchanges).with(&request_id, |exchange| {
+      exchange.ended = false;
+      exchange.begin(&new_request);
+    });
+    hand_over(raw).await;
 
     // Main-document navigations: update the per-page slot so
     // `AnyPage::goto` / `reload` / history traversals can resolve the
@@ -166,11 +343,14 @@ impl NetworkTracker {
     if let Some(store) = self.scoped_secrets.load_full() {
       store.scrub_header_entries(&mut raw);
     }
-    let req = lock_map(&self.requests).get(request_id).cloned();
-    if let Some(req) = req {
-      req.set_raw_headers(raw).await;
-    } else {
-      lock_map(&self.pending_request_extra).insert(request_id.to_string(), raw);
+    let ((), raw) = lock_map(&self.exchanges).with(request_id, |exchange| exchange.sent.push(raw));
+    hand_over(raw).await;
+  }
+
+  pub(super) fn on_served_from_cache(self: &Arc<Self>, event: &RequestServedFromCacheEvent) {
+    let mut exchanges = lock_map(&self.exchanges);
+    if exchanges.current(&event.request_id).is_some() {
+      exchanges.with(&event.request_id, |exchange| exchange.served_from_cache = true);
     }
   }
 
@@ -180,15 +360,14 @@ impl NetworkTracker {
     emitter: &crate::events::EventEmitter,
   ) {
     let request_id = event.request_id.as_str();
-    let Some(req) = lock_map(&self.requests).get(request_id).cloned() else {
+    let Some((req, _)) = lock_map(&self.exchanges).current(request_id) else {
       return;
     };
     let response = self.build_response(req.clone(), &event.response, request_id);
-    let extras = lock_map(&self.pending_response_extra).remove(request_id);
-    if let Some(extras) = extras {
-      response.set_raw_headers(extras).await;
-    }
-    lock_map(&self.responses).insert(request_id.to_string(), response.clone());
+    let ((), raw) = lock_map(&self.exchanges).with(request_id, |exchange| {
+      exchange.respond(&response, event.has_extra_info);
+    });
+    hand_over(raw).await;
     req.set_response(&response).await;
     emitter.emit(crate::events::PageEvent::Response(response));
   }
@@ -196,12 +375,10 @@ impl NetworkTracker {
   pub(super) async fn on_response_extra_info(self: &Arc<Self>, event: &ResponseReceivedExtraInfoEvent) {
     let request_id = event.request_id.as_str();
     let raw = raw_headers(&event.headers);
-    let resp = lock_map(&self.responses).get(request_id).cloned();
-    if let Some(resp) = resp {
-      resp.set_raw_headers(raw).await;
-    } else {
-      lock_map(&self.pending_response_extra).insert(request_id.to_string(), raw);
-    }
+    let ((), raw) = lock_map(&self.exchanges).with(request_id, |exchange| {
+      exchange.received.push((event.status_code, raw));
+    });
+    hand_over(raw).await;
   }
 
   pub(super) async fn on_loading_finished(
@@ -210,9 +387,10 @@ impl NetworkTracker {
     emitter: &crate::events::EventEmitter,
   ) {
     let request_id = event.request_id.as_str();
-    let Some(req) = lock_map(&self.requests).get(request_id).cloned() else {
+    let Some((req, resp, raw)) = lock_map(&self.exchanges).end(request_id) else {
       return;
     };
+    hand_over(raw).await;
     let total_encoded = event.encoded_data_length;
     if total_encoded > 0.0 {
       // Best-effort allocation of `encodedDataLength` to body vs
@@ -225,7 +403,6 @@ impl NetworkTracker {
         ..RequestSizes::default()
       });
     }
-    let resp = lock_map(&self.responses).get(request_id).cloned();
     if let Some(resp) = resp {
       resp.finish_success().await;
     }
@@ -238,15 +415,15 @@ impl NetworkTracker {
     emitter: &crate::events::EventEmitter,
   ) {
     let request_id = event.request_id.as_str();
-    let Some(req) = lock_map(&self.requests).get(request_id).cloned() else {
+    let Some((req, resp, raw)) = lock_map(&self.exchanges).end(request_id) else {
       return;
     };
+    hand_over(raw).await;
     let error_text = match event.error_text.as_str() {
       "" => "net::ERR_FAILED".to_string(),
       text => text.to_string(),
     };
     req.set_failure(error_text.clone());
-    let resp = lock_map(&self.responses).get(request_id).cloned();
     if let Some(resp) = resp {
       resp.finish_failure(error_text).await;
     }
@@ -286,6 +463,8 @@ impl NetworkTracker {
   }
 
   pub(super) fn on_websocket_closed(self: &Arc<Self>, request_id: &str) {
+    // The handshake has extra info too, of a request nobody announced.
+    lock_map(&self.exchanges).forget(request_id);
     let ws = lock_map(&self.websockets).remove(request_id);
     if let Some(ws) = ws {
       ws.emit_close();
@@ -555,6 +734,226 @@ mod tests {
       weak.upgrade().is_none(),
       "NetworkTracker must not retain a strong Arc cycle through tracked requests/responses"
     );
+  }
+
+  /// A tracker told of one request at a time, and what it announced.
+  struct Told {
+    tracker: Arc<NetworkTracker>,
+    log: Arc<RwLock<Vec<NetworkRequest>>>,
+    emitter: crate::events::EventEmitter,
+  }
+
+  impl Told {
+    fn new() -> Self {
+      let transport = Arc::new(CdpTransport::from_test_dispatcher(Arc::new(CdpDispatcher::new())));
+      Self {
+        tracker: Arc::new(NetworkTracker::new(
+          transport,
+          None,
+          Arc::from("target"),
+          crate::network::NavRequestSlot::new(),
+          Arc::new(arc_swap::ArcSwapOption::empty()),
+        )),
+        log: Arc::default(),
+        emitter: crate::events::EventEmitter::new(),
+      }
+    }
+
+    fn response(url: &str, status: i64) -> serde_json::Value {
+      json!({ "url": url, "status": status, "statusText": "", "headers": { "seen": "by the page" } })
+    }
+
+    async fn request(&self, id: &str, url: &str) {
+      let event = json!({
+        "requestId": id, "loaderId": "loader", "initiator": { "type": "script" }, "type": "Fetch",
+        "request": { "url": url, "method": "GET", "headers": {} }
+      });
+      self
+        .tracker
+        .on_request_will_be_sent(&told(event), &self.log, &self.emitter)
+        .await;
+    }
+
+    async fn redirect(&self, id: &str, from: (&str, i64, bool), to: &str) {
+      let event = json!({
+        "requestId": id, "loaderId": "loader", "initiator": { "type": "script" }, "type": "Fetch",
+        "request": { "url": to, "method": "GET", "headers": {} },
+        "redirectResponse": Self::response(from.0, from.1), "redirectHasExtraInfo": from.2
+      });
+      self
+        .tracker
+        .on_request_will_be_sent(&told(event), &self.log, &self.emitter)
+        .await;
+    }
+
+    async fn sent(&self, id: &str, cookie: &str) {
+      let event = json!({ "requestId": id, "headers": { "cookie": cookie } });
+      self.tracker.on_request_extra_info(&told(event)).await;
+    }
+
+    async fn received(&self, id: &str, status: i64, cookie: &str) {
+      let event = json!({ "requestId": id, "statusCode": status, "headers": { "set-cookie": cookie } });
+      self.tracker.on_response_extra_info(&told(event)).await;
+    }
+
+    async fn respond(&self, id: &str, url: &str, status: i64, extra: bool) {
+      let event = json!({
+        "requestId": id, "loaderId": "loader", "type": "Fetch",
+        "response": Self::response(url, status), "hasExtraInfo": extra
+      });
+      self.tracker.on_response_received(&told(event), &self.emitter).await;
+    }
+
+    async fn finish(&self, id: &str) {
+      let event = json!({ "requestId": id, "timestamp": 1.0, "encodedDataLength": 1.0 });
+      self.tracker.on_loading_finished(&told(event), &self.emitter).await;
+    }
+
+    async fn fail(&self, id: &str) {
+      let event = json!({ "requestId": id, "timestamp": 1.0, "type": "Fetch", "errorText": "net::ERR_ABORTED" });
+      self.tracker.on_loading_failed(&told(event), &self.emitter).await;
+    }
+
+    /// The `cookie` and `set-cookie` of each request so far.
+    async fn cookies(&self) -> Vec<(Option<String>, Option<String>)> {
+      let mut seen = Vec::new();
+      for request in self.log.read().await.iter() {
+        let received = match request.existing_response().await {
+          Some(response) => response.header_value("set-cookie").await.unwrap(),
+          None => None,
+        };
+        seen.push((request.header_value("cookie").await.unwrap(), received));
+      }
+      seen
+    }
+
+    fn kept(&self) -> usize {
+      let exchanges = lock_map(&self.tracker.exchanges);
+      assert!(exchanges.parked.iter().all(|id| exchanges.by_id.contains_key(id)));
+      exchanges.by_id.len()
+    }
+  }
+
+  fn both(sent: &str, received: &str) -> (Option<String>, Option<String>) {
+    (Some(sent.to_string()), Some(received.to_string()))
+  }
+
+  #[tokio::test]
+  async fn an_ended_request_is_let_go_once_its_extra_info_is_in() {
+    let page = Told::new();
+    page.request("early", "http://a.test/1").await;
+    page.sent("early", "sent").await;
+    page.received("early", 200, "received").await;
+    page.respond("early", "http://a.test/1", 200, true).await;
+    page.finish("early").await;
+    assert_eq!(page.kept(), 0);
+
+    page.request("late", "http://a.test/2").await;
+    page.sent("late", "sent").await;
+    page.respond("late", "http://a.test/2", 200, true).await;
+    page.finish("late").await;
+    assert_eq!(page.kept(), 1);
+    page.received("late", 200, "received").await;
+    assert_eq!(page.kept(), 0);
+
+    page.request("failed", "http://a.test/3").await;
+    page.fail("failed").await;
+    page.request("cached", "http://a.test/4").await;
+    let served = json!({ "requestId": "cached" });
+    page.tracker.on_served_from_cache(&told(served));
+    page.respond("cached", "http://a.test/4", 200, true).await;
+    page.finish("cached").await;
+    assert_eq!(page.kept(), 0);
+
+    assert_eq!(
+      page.cookies().await,
+      [
+        both("sent", "received"),
+        both("sent", "received"),
+        (None, None),
+        (None, None)
+      ]
+    );
+  }
+
+  #[tokio::test]
+  async fn each_hop_of_a_redirect_gets_its_own_extra_info() {
+    let (first, second) = ("http://a.test/first", "http://a.test/second");
+    // In the order the network has them, ahead of the events they belong to,
+    // and after everything else.
+    for order in ["with", "ahead", "after"] {
+      let page = Told::new();
+      page.request("1", first).await;
+      if order != "after" {
+        page.sent("1", "to first").await;
+        page.received("1", 302, "of first").await;
+      }
+      if order == "ahead" {
+        page.sent("1", "to second").await;
+        page.received("1", 200, "of second").await;
+      }
+      page.redirect("1", (first, 302, true), second).await;
+      if order == "with" {
+        page.sent("1", "to second").await;
+        page.received("1", 200, "of second").await;
+      }
+      page.respond("1", second, 200, true).await;
+      page.finish("1").await;
+      if order == "after" {
+        page.sent("1", "to first").await;
+        page.received("1", 302, "of first").await;
+        page.sent("1", "to second").await;
+        page.received("1", 200, "of second").await;
+      }
+      assert_eq!(
+        page.cookies().await,
+        [both("to first", "of first"), both("to second", "of second")],
+        "{order}"
+      );
+      assert_eq!(page.kept(), 0, "{order}");
+    }
+  }
+
+  #[tokio::test]
+  async fn a_hop_without_extra_info_takes_none_of_the_next_ones() {
+    let (first, second) = ("http://a.test/", "https://a.test/");
+    let page = Told::new();
+    page.request("1", first).await;
+    page.sent("1", "to second").await;
+    page.redirect("1", (first, 307, false), second).await;
+    page.received("1", 200, "of second").await;
+    page.respond("1", second, 200, true).await;
+    page.finish("1").await;
+    assert_eq!(page.cookies().await, [(None, None), both("to second", "of second")]);
+    assert_eq!(page.kept(), 0);
+  }
+
+  #[tokio::test]
+  async fn a_response_after_an_answered_challenge_gets_the_last_trip() {
+    let page = Told::new();
+    page.request("1", "http://a.test/").await;
+    page.sent("1", "without credentials").await;
+    page.received("1", 401, "challenge").await;
+    page.sent("1", "with credentials").await;
+    page.respond("1", "http://a.test/", 200, true).await;
+    page.received("1", 200, "answer").await;
+    page.finish("1").await;
+    assert_eq!(page.cookies().await, [both("with credentials", "answer")]);
+    assert_eq!(page.kept(), 0);
+  }
+
+  #[tokio::test]
+  async fn extra_info_that_is_never_matched_does_not_pile_up() {
+    let page = Told::new();
+    for index in 0..PARKED_EXCHANGES * 2 {
+      let id = format!("unannounced-{index}");
+      page.sent(&id, "sent").await;
+      let id = format!("promised-{index}");
+      page.request(&id, "http://a.test/").await;
+      page.respond(&id, "http://a.test/", 200, true).await;
+      page.finish(&id).await;
+    }
+    assert_eq!(page.kept(), PARKED_EXCHANGES);
   }
 
   #[test]

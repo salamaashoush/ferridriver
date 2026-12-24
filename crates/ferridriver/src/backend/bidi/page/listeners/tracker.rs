@@ -233,6 +233,14 @@ impl BidiNetworkTracker {
         .unwrap_or_else(std::sync::PoisonError::into_inner),
       request_id,
     );
+    // A redirect is kept for the request that follows it under the same id.
+    if !matches!(params.response.status, 301 | 302 | 303 | 307 | 308) {
+      self
+        .requests
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(request_id);
+    }
     emitter.emit(PageEvent::RequestFinished(req));
   }
 
@@ -425,4 +433,99 @@ pub(in crate::backend::bidi::page) fn header_entries(headers: &[Header]) -> Vec<
       value: header.value.as_sent().to_owned(),
     })
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+  use futures::{SinkExt as _, StreamExt as _};
+  use serde_json::json;
+  use tokio_tungstenite::tungstenite::Message;
+
+  use super::*;
+
+  /// A session with a browser that has nothing to say.
+  async fn session() -> Arc<crate::backend::bidi::session::BidiSession> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+      let (stream, _) = listener.accept().await.unwrap();
+      let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+      while let Some(Ok(message)) = socket.next().await {
+        let Ok(command) = serde_json::from_str::<serde_json::Value>(message.to_text().unwrap_or_default()) else {
+          continue;
+        };
+        let result = match command["method"].as_str() {
+          Some("session.new") => json!({ "sessionId": "s", "capabilities": { "browserName": "firefox" } }),
+          Some("session.subscribe") => json!({ "subscription": "all" }),
+          Some("browser.getUserContexts") => json!({ "userContexts": [] }),
+          Some("network.addDataCollector") => json!({ "collector": "c" }),
+          Some("network.addIntercept") => json!({ "intercept": "i" }),
+          _ => json!({}),
+        };
+        let answer = json!({ "type": "success", "id": command["id"], "result": result });
+        if socket.send(Message::text(answer.to_string())).await.is_err() {
+          return;
+        }
+      }
+    });
+    let connected = crate::backend::bidi::session::BidiSession::connect_with_proxy(&url, None).await;
+    Arc::new(connected.unwrap())
+  }
+
+  fn told<T: serde::de::DeserializeOwned>(event: serde_json::Value) -> T {
+    serde_json::from_value(event).unwrap()
+  }
+
+  /// What every network event says, with `more` of its own.
+  fn event(id: &str, url: &str, redirects: u64, more: &serde_json::Value) -> serde_json::Value {
+    let mut event = json!({
+      "context": "page", "isBlocked": false, "navigation": null, "redirectCount": redirects, "timestamp": 1,
+      "request": { "request": id, "url": url, "method": "GET", "headers": [], "cookies": [], "headersSize": 0,
+        "bodySize": 0, "destination": "", "initiatorType": "fetch",
+        "timings": { "timeOrigin": 0, "requestTime": 0, "redirectStart": 0, "redirectEnd": 0, "fetchStart": 0,
+          "dnsStart": 0, "dnsEnd": 0, "connectStart": 0, "connectEnd": 0, "tlsStart": 0, "requestStart": 0,
+          "responseStart": 0, "responseEnd": 0 } },
+    });
+    for (name, value) in more.as_object().unwrap() {
+      event[name] = value.clone();
+    }
+    event
+  }
+
+  fn answered(url: &str, status: u16) -> serde_json::Value {
+    json!({ "response": { "url": url, "protocol": "http/1.1", "status": status, "statusText": "", "fromCache": false,
+      "headers": [], "mimeType": "", "bytesReceived": 0, "headersSize": 0, "bodySize": 0, "content": { "size": 0 } } })
+  }
+
+  #[tokio::test]
+  async fn a_finished_request_is_let_go_and_a_redirect_waits_for_the_next() {
+    let tracker = Arc::new(BidiNetworkTracker::new(
+      session().await,
+      Arc::from("page"),
+      crate::network::NavRequestSlot::new(),
+      Arc::default(),
+      Arc::default(),
+      Arc::new(arc_swap::ArcSwapOption::empty()),
+    ));
+    let log = Arc::new(RwLock::new(Vec::new()));
+    let emitter = EventEmitter::new();
+    let kept = || {
+      (
+        tracker.requests.lock().unwrap().len(),
+        tracker.responses.lock().unwrap().len(),
+      )
+    };
+
+    for (url, status, redirects) in [("http://a.test/old", 302, 0), ("http://a.test/new", 200, 1)] {
+      let sent = told(event("1", url, redirects, &json!({})));
+      tracker.on_before_request_sent(&sent, &emitter, &log).await;
+      let started = told(event("1", url, redirects, &answered(url, status)));
+      tracker.on_response_started(&started, &emitter).await;
+      let completed = told(event("1", url, redirects, &answered(url, status)));
+      tracker.on_response_completed(&completed, &emitter).await;
+    }
+    assert_eq!(kept(), (0, 0));
+    let last = log.read().await.last().cloned().unwrap();
+    assert_eq!(last.redirected_from().unwrap().url(), "http://a.test/old");
+  }
 }

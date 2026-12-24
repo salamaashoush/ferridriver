@@ -701,6 +701,12 @@ pub struct LoadingFinishedEvent {
   pub encoded_body_length: Option<f64>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestServedFromCacheEvent {
+  pub request_id: String,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InitiatorType {
   #[serde(rename = "parser")]

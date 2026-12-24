@@ -88,7 +88,8 @@ WebMCP.cancelInvocation WebMCP.enable WebMCP.invokeTool
 Browser.downloadProgress Browser.downloadWillBegin CSS.styleSheetAdded CSS.styleSheetRemoved Debugger.paused
 Debugger.scriptParsed Fetch.authRequired Fetch.requestPaused HeapProfiler.addHeapSnapshotChunk
 Input.dragIntercepted Inspector.detached Inspector.targetCrashed Inspector.workerScriptLoaded
-Network.loadingFailed Network.loadingFinished Network.requestWillBeSent Network.requestWillBeSentExtraInfo
+Network.loadingFailed Network.loadingFinished Network.requestServedFromCache Network.requestWillBeSent
+Network.requestWillBeSentExtraInfo
 Network.responseReceived Network.responseReceivedExtraInfo Network.webSocketClosed Network.webSocketCreated
 Network.webSocketFrameError Network.webSocketFrameReceived Network.webSocketFrameSent
 Page.domContentEventFired Page.fileChooserOpened Page.frameAttached Page.frameDetached Page.frameNavigated
