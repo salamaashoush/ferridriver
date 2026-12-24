@@ -123,7 +123,7 @@ impl JugglerPage {
   /// # Errors
   /// When the page goes away.
   pub async fn click_at_with(&self, x: f64, y: f64, args: &BackendClickArgs) -> Result<()> {
-    self.move_mouse(x, y).await?;
+    self.move_from_corner(x, y, args.steps).await?;
     let pause = std::time::Duration::from_millis(args.delay_ms);
     for count in 1..=args.click_count.max(1) {
       if count > 1 && !pause.is_zero() {
@@ -157,8 +157,14 @@ impl JugglerPage {
 
   /// # Errors
   /// When the page goes away.
-  pub async fn hover_at_with(&self, x: f64, y: f64, _args: &BackendHoverArgs) -> Result<()> {
-    self.move_mouse(x, y).await
+  pub async fn hover_at_with(&self, x: f64, y: f64, args: &BackendHoverArgs) -> Result<()> {
+    self.move_from_corner(x, y, args.steps).await
+  }
+
+  /// Without the prior position the path starts at the corner, as in the
+  /// other browsers.
+  async fn move_from_corner(&self, x: f64, y: f64, steps: u32) -> Result<()> {
+    self.move_mouse_smooth(0.0, 0.0, x, y, steps).await
   }
 
   /// # Errors
